@@ -1417,11 +1417,14 @@ enum {
      * static, skinned and lifted, with or without a world detail or a table. The cover is laid in the world: on
      * anything that moves its noise slides, and it stays on whatever faces up. Without a layer set, or with that
      * layer's amount 0, the bit changes nothing (to the byte). Refused (the present fails with
-     * BTBH_GPU_INVALID_ARGUMENT, naming the batch): both bits; a LIT_PARTICLE or REFRACT batch (their shaders draw no
-     * material); a batch the fast unlit shader draws (unlit, drawn in the transparent pass, no surface variant, no
-     * world detail with a texture, no table with map_layers). While its layer is on, the batch draws with the cover
-     * variant of the scene fragment shader (see btbh_gpu_window_scene_set_cover); while it is off, with the shaders
-     * and pipelines it has without the bit. btbh_gpu_window_scene_prewarm makes both for a batch with a bit. */
+     * BTBH_GPU_INVALID_ARGUMENT, naming the batch): both bits. Ignored (since 0.19.1; 0.18.0 refused them) on a batch
+     * that can't take a cover: a LIT_PARTICLE or REFRACT batch (their shaders draw no material), and a batch the fast
+     * unlit shader would draw (unlit, drawn in the transparent pass, no surface variant, no world detail with a
+     * texture, no table with map_layers; under the radiance cascades too). Such a batch draws, joins runs and is
+     * prewarmed as without the bits, both bits included, so a template's bit may stay on every kind. While its layer is
+     * on, a batch that takes it draws with the cover variant of the scene fragment shader (see
+     * btbh_gpu_window_scene_set_cover); while it is off, with the shaders and pipelines it has without the bit.
+     * btbh_gpu_window_scene_prewarm makes both for a batch with a bit. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 = 1u << 2,
     BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 = 1u << 3
 };

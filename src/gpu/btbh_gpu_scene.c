@@ -5804,37 +5804,55 @@ static void btbh_gpu_scene_refuse_batch(
     btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
 }
 
+/* RFC 0020 (0.19.1): whether a batch's cover bits (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0, _1) count. A lit particle and a
+   refracting batch draw no material, and a batch the fast unlit shader would draw (unlit, in the transparent pass, no
+   surface variant, no world detail texture, no table with map_layers; under the cascades too, where the scene shader
+   may draw it) has no cover variant: such a batch ignores the bits, in presents and prewarms alike (0.18.0 refused
+   them, so a fast unlit kind that inherited a bit from a template failed the prewarm). It draws, runs and prewarms as
+   without them. Every cover decision goes through btbh_gpu_scene_cover_mode. */
+static bool btbh_gpu_scene_batch_takes_cover(const BTBHGPUSceneGeometryBatch *batch) {
+    return !btbh_gpu_particle_lit(batch) &&
+        batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT &&
+        !btbh_gpu_scene_uses_fast_unlit_pipeline(batch);
+}
+
+/* RFC 0020: btbh_cover_batch_mode (the layer a batch's bit picks while that layer is on, and whether it is see-through)
+   for a batch that takes a cover; 0 for one that ignores its bits (btbh_gpu_scene_batch_takes_cover). */
+static uint32_t btbh_gpu_scene_cover_mode(
+    const BTBHGPUSceneCover *cover,
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool see_through
+) {
+    return btbh_gpu_scene_batch_takes_cover(batch) ? btbh_cover_batch_mode(cover, batch, see_through) : 0u;
+}
+
+/* RFC 0020: whether a batch has cover bits that count (the prewarm makes such a batch's cover pipelines whether its
+   layer is on or not). */
+static bool btbh_gpu_scene_batch_cover_bits(const BTBHGPUSceneGeometryBatch *batch) {
+    return (batch->flags2 & (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1)) != 0u &&
+        btbh_gpu_scene_batch_takes_cover(batch);
+}
+
 /* RFC 0020: whether a batch draws with the cover variant of the scene shader (production_model_cover*.frag) this
-   frame: its bit's layer is on, or it is still ice. Every other batch draws with the shaders as before. */
+   frame: its bit's layer is on (and it takes a cover), or it is still ice. Every other batch draws with the shaders as
+   before. */
 static bool btbh_gpu_scene_batch_cover_variant(
     const BTBHGPUSceneCover *cover,
     const BTBHGPUSceneGeometryBatch *batch
 ) {
-    return batch->surface_variant == BTBH_GPU_SCENE_SURFACE_ICE || btbh_cover_batch_mode(cover, batch, false) != 0u;
+    return batch->surface_variant == BTBH_GPU_SCENE_SURFACE_ICE || btbh_gpu_scene_cover_mode(cover, batch, false) != 0u;
 }
 
-/* RFC 0020: why a batch can't take the cover's bits it has (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 or _1), or NULL: both
-   bits; a lit particle or a refracting batch (their shaders draw no material); a batch the fast unlit shader draws,
-   which has no cover variant (so a covered batch always draws with the scene shader, whose cover variant it takes
-   while its layer is on). */
+/* RFC 0020: why a batch can't take the cover's bits it has, or NULL: both bits, on a batch that takes a cover. (A batch
+   that takes none ignores its bits, both included: btbh_gpu_scene_batch_takes_cover.) */
 static const char *btbh_gpu_scene_cover_problem(const BTBHGPUSceneGeometryBatch *batch) {
     const uint32_t bits =
         batch->flags2 & (uint32_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1);
-    if (bits == 0u) {
+    if (bits == 0u || !btbh_gpu_scene_batch_takes_cover(batch)) {
         return NULL;
     }
     if (bits == (uint32_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1)) {
         return "COVER_0 and COVER_1 are both set; a batch takes one layer";
-    }
-    if (btbh_gpu_particle_lit(batch)) {
-        return "a lit particle takes no cover (its shader draws no material)";
-    }
-    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT) {
-        return "a refracting batch takes no cover (it draws no material)";
-    }
-    if (btbh_gpu_scene_uses_fast_unlit_pipeline(batch)) {
-        return "the fast unlit shader draws this batch (unlit, in the transparent pass, no surface variant, no world "
-            "detail texture, no table with map_layers), which has no cover";
     }
     return NULL;
 }
@@ -6047,8 +6065,9 @@ static bool btbh_gpu_scene_batch_uses_geometry(
    index buffers and its draw comes from those fields, from the pass and from what the fields point at (which a
    present doesn't change), so a batch that continues a run binds and pushes nothing new. The passes never let a
    skinned geometry start or continue a run: its bone offsets are its own. RFC 0020: flags2's cover bits compare as
-   the cover the window's layers make of them (btbh_cover_batch_mode with `cover`; NULL: none), so a batch whose layer
-   is off joins the run of one without the bits: it draws with the same pipeline and pushes the same. */
+   the cover the window's layers make of them (btbh_gpu_scene_cover_mode with `cover`; NULL: none), so a batch whose
+   layer is off, or one that ignores its bits (0.19.1: a fast unlit kind), joins the run of one without the bits: it
+   draws with the same pipeline and pushes the same. */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -6059,7 +6078,7 @@ bool btbh_gpu_scene_batch_continues_run(
         (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1);
     return
         (previous->flags2 & (uint8_t)~cover_bits) == (batch->flags2 & (uint8_t)~cover_bits) &&
-        btbh_cover_batch_mode(cover, previous, false) == btbh_cover_batch_mode(cover, batch, false) &&
+        btbh_gpu_scene_cover_mode(cover, previous, false) == btbh_gpu_scene_cover_mode(cover, batch, false) &&
         BTBH_GPU_SCENE_RUN_SAME(instance_buffer) &&
         BTBH_GPU_SCENE_RUN_SAME(albedo_texture) &&
         BTBH_GPU_SCENE_RUN_SAME(normal_texture) &&
@@ -8277,10 +8296,9 @@ static bool btbh_gpu_scene_check_cover_shaders(
     }
     bool needed = false;
     for (uint32_t index = 0u; index < batch_count && !needed; ++index) {
-        needed = btbh_cover_batch_mode(cover, &batches[index], false) != 0u ||
+        needed = btbh_gpu_scene_cover_mode(cover, &batches[index], false) != 0u ||
             batches[index].surface_variant == BTBH_GPU_SCENE_SURFACE_ICE ||
-            (prewarm && (batches[index].flags2 &
-                (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1)) != 0u);
+            (prewarm && btbh_gpu_scene_batch_cover_bits(&batches[index]));
     }
     if (!needed) {
         return true;
@@ -11168,8 +11186,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
            plain one otherwise. A prewarm makes both for a batch with a cover bit (its layer may be on or off by the
            frame), and the cover variant's alone for still ice. */
         const bool ice = batch->surface_variant == BTBH_GPU_SCENE_SURFACE_ICE;
-        const bool cover_bits =
-            (batch->flags2 & (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1)) != 0u;
+        const bool cover_bits = btbh_gpu_scene_batch_cover_bits(batch);
         const bool cover_drawn = btbh_gpu_scene_batch_cover_variant(setup->cover, batch);
         const bool want_cover = cover_drawn || (prewarm && cover_bits);
         const bool want_plain = !ice && (!cover_drawn || prewarm);
@@ -15104,9 +15121,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     );
                     /* RFC 0020: the batch's cover in world_detail_mode.z (its layer when that layer is on, else 0:
                        the shader runs none of the cover), and the window's layers in fragment slot 3 before the pass's
-                       first covered batch. (A covered batch never takes the fast unlit shader: refused.) */
+                       first covered batch. (A covered batch never takes the fast unlit shader: a batch it would draw
+                       ignores its bits.) */
                     extension_uniforms.world_detail_mode[2] =
-                        btbh_cover_batch_mode(setup.cover, batch, transparent_phase);
+                        btbh_gpu_scene_cover_mode(setup.cover, batch, transparent_phase);
                     if (extension_uniforms.world_detail_mode[2] != 0u && !cover_pushed) {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
