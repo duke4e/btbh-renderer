@@ -667,6 +667,17 @@ static const char *btbh_gpu_hdr_fallback_name(uint8_t fallback) {
     }
 }
 
+static const char *btbh_gpu_hdr_cause_name(uint8_t cause) {
+    switch (cause) {
+        case BTBH_GPU_HDR_CAUSE_CLAIM: return "claim";
+        case BTBH_GPU_HDR_CAUSE_HOST: return "host";
+        case BTBH_GPU_HDR_CAUSE_SYSTEM: return "system";
+        case BTBH_GPU_HDR_CAUSE_FALLBACK: return "fallback";
+        case BTBH_GPU_HDR_CAUSE_RECHECK: return "recheck";
+        default: return "?";
+    }
+}
+
 /* SDL's colour space for a composition, by its own tables (SDL_gpu_vulkan.c:258-263, SDL_gpu_metal.m:4596-4602). */
 static const char *btbh_gpu_hdr_colorspace_name(BTBHGPUSwapchainComposition composition) {
 #if defined(__APPLE__)
@@ -928,6 +939,13 @@ static void btbh_gpu_hdr_fill(BTBHGPUWindow *window, bool query) {
     btbh_gpu_hdr_resolve_nits(window, state);
     state->switch_count = window->hdr_switch_count;
     state->last_switch_milliseconds = window->hdr_last_switch_milliseconds;
+    /* (0.19.1: the latest change's cause, which btbh_gpu_hdr_announce and the poll set; and the debug switches.) */
+    state->change_cause = window->hdr_cause;
+    state->overrides = (uint8_t)(
+        (window->hdr_override_mode >= 0 ? BTBH_GPU_HDR_OVERRIDE_MODE : 0u) |
+        (window->hdr_override_paper_white > 0.0f ? BTBH_GPU_HDR_OVERRIDE_NITS : 0u) |
+        (window->hdr_simulate != 0u ? BTBH_GPU_HDR_OVERRIDE_SIMULATE : 0u)
+    );
     uint8_t fallback = BTBH_GPU_HDR_FALLBACK_NONE;
     if (state->mode != BTBH_GPU_HDR_MODE_OFF && !window->hdr_active) {
         if (window->hdr_sticky_fallback != BTBH_GPU_HDR_FALLBACK_NONE) {
@@ -994,12 +1012,24 @@ uint32_t btbh_gpu_window_hdr_describe(
     if (state->fallback != BTBH_GPU_HDR_FALLBACK_NONE && state->message[0] != '\0') {
         (void)snprintf(reason, sizeof(reason), " reason=\"%s\"", state->message);
     }
+    char overrides[32];
+    overrides[0] = '\0';
+    static const char *const override_names[3] = { "mode", "nits", "simulate" };
+    for (uint32_t bit = 0u; bit < 3u; ++bit) {
+        if ((state->overrides & (1u << bit)) != 0u) {
+            if (overrides[0] != '\0') {
+                (void)SDL_strlcat(overrides, ",", sizeof(overrides));
+            }
+            (void)SDL_strlcat(overrides, override_names[bit], sizeof(overrides));
+        }
+    }
     const int written = snprintf(
         buffer,
         capacity,
         "BTBH_GPU_HDR event=%s serial=%u gpu=%s wine=%u simulate=%s display=%u '%s' os_hdr=%u sdr_white=%.3f "
         "(%.0f nits) headroom=%.3f peak_reported=%.0f supported=%s available=%u mode=%s composition=%s swapchain=%s "
-        "colorspace=%s frame=%s target=%s paper=%.0f peak=%.0f P=%.2f metadata=%u%s fallback=%s%s switch_ms=%.1f",
+        "colorspace=%s frame=%s target=%s paper=%.0f peak=%.0f P=%.2f metadata=%u%s fallback=%s%s switch_ms=%.1f "
+        "cause=%s overrides=%s",
         window->hdr_event[0] != '\0' ? window->hdr_event : "state",
         (unsigned)state->serial,
         driver != NULL ? driver : "none",
@@ -1029,7 +1059,9 @@ uint32_t btbh_gpu_window_hdr_describe(
         state->metadata_set != 0u ? "" : " (SDL 3.4.2 has no call)",
         btbh_gpu_hdr_fallback_name(state->fallback),
         reason,
-        state->last_switch_milliseconds
+        state->last_switch_milliseconds,
+        btbh_gpu_hdr_cause_name(state->change_cause),
+        overrides[0] != '\0' ? overrides : "none"
     );
     if (written < 0) {
         buffer[0] = '\0';
@@ -1038,21 +1070,28 @@ uint32_t btbh_gpu_window_hdr_describe(
     return (uint32_t)written < capacity ? (uint32_t)written : capacity - 1u;
 }
 
-/* A new state (its serial; the snapshot's flag when `changed`) and, with BTBH_GPU_HDR_LOG=1, its line. A fall back to
-   SDR the host didn't ask for (events lost and encode) is logged always. */
-static void btbh_gpu_hdr_announce(BTBHGPUWindow *window, const char *event, bool changed) {
+/* The HDR line for `event`, with BTBH_GPU_HDR_LOG=1 (or always when `always`). */
+static void btbh_gpu_hdr_log_line(BTBHGPUWindow *window, const char *event, bool always) {
     (void)snprintf(window->hdr_event, sizeof(window->hdr_event), "%s", event);
-    window->hdr_serial += 1u;
-    window->hdr_state.serial = window->hdr_serial;
-    if (changed) {
-        window->hdr_changed = true;
-    }
-    const bool fell_back = SDL_strcmp(event, "lost") == 0 || SDL_strcmp(event, "encode") == 0;
-    if (window->hdr_log || fell_back) {
+    if (window->hdr_log || always) {
         char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
         (void)btbh_gpu_window_hdr_describe(window, line, sizeof(line));
         SDL_Log("%s", line);
     }
+}
+
+/* A new state (its serial and its cause, BTBHGPUHDRChangeCause; the snapshot's flag when `changed`) and, with
+   BTBH_GPU_HDR_LOG=1, its line. A fall back to SDR the host didn't ask for (events lost and encode) is logged always. */
+static void btbh_gpu_hdr_announce(BTBHGPUWindow *window, const char *event, bool changed, uint8_t cause) {
+    window->hdr_serial += 1u;
+    window->hdr_state.serial = window->hdr_serial;
+    window->hdr_cause = cause;
+    window->hdr_state.change_cause = cause;
+    if (changed) {
+        window->hdr_changed = true;
+    }
+    const bool fell_back = SDL_strcmp(event, "lost") == 0 || SDL_strcmp(event, "encode") == 0;
+    btbh_gpu_hdr_log_line(window, event, fell_back);
 }
 
 /* The fallback's words when the encode pass can't be made. */
@@ -1176,6 +1215,7 @@ static void btbh_gpu_hdr_claimed(BTBHGPUWindow *window) {
     window->hdr_encode_error[0] = '\0';
     window->hdr_acquire_failures = 0u;
     window->hdr_last_check_milliseconds = SDL_GetTicks();
+    window->hdr_cause = BTBH_GPU_HDR_CAUSE_CLAIM;
     btbh_gpu_hdr_read_switches(window);
     btbh_gpu_hdr_fill(window, true);
     if (btbh_gpu_hdr_effective_mode(window) != BTBH_GPU_HDR_MODE_OFF) {
@@ -1183,7 +1223,7 @@ static void btbh_gpu_hdr_claimed(BTBHGPUWindow *window) {
         btbh_gpu_hdr_fill(window, true);
     }
     btbh_gpu_hdr_latch_frame(window);
-    btbh_gpu_hdr_announce(window, "claim", false);
+    btbh_gpu_hdr_announce(window, "claim", false, BTBH_GPU_HDR_CAUSE_CLAIM);
 }
 
 BTBHGPUResult btbh_gpu_window_hdr_state(
@@ -1196,8 +1236,13 @@ BTBHGPUResult btbh_gpu_window_hdr_state(
     }
     if (btbh_gpu_hdr_refill(window, true)) {
         /* What it reports changed with no event the renderer saw (a list SDL changed silently, say): a new serial, and
-           the line. */
-        btbh_gpu_hdr_announce(window, "state", false);
+           the line. With an SDL event not yet taken by a frame start, the change is the event's. */
+        btbh_gpu_hdr_announce(
+            window,
+            "state",
+            false,
+            window->hdr_dirty ? BTBH_GPU_HDR_CAUSE_SYSTEM : BTBH_GPU_HDR_CAUSE_RECHECK
+        );
     }
     *state = window->hdr_state;
     return BTBH_GPU_OK;
@@ -1268,7 +1313,7 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
     if (switch_asked || nits_changed) {
         /* hdr_changed for a mode or composition change; a change of nits takes a new serial only (the host made it,
            and it takes effect from the next frame). */
-        btbh_gpu_hdr_announce(window, encode_fell_back ? "encode" : "set", switch_asked);
+        btbh_gpu_hdr_announce(window, encode_fell_back ? "encode" : "set", switch_asked, BTBH_GPU_HDR_CAUSE_HOST);
     }
     *state = window->hdr_state;
     return BTBH_GPU_OK;
@@ -1312,19 +1357,29 @@ static void btbh_gpu_hdr_recheck(BTBHGPUWindow *window) {
         }
         const bool switched = btbh_gpu_hdr_switch(window, target);
         btbh_gpu_hdr_fill(window, false);
+        const bool encode_fell_back = !switched && window->hdr_encode_failed;
         btbh_gpu_hdr_announce(
             window,
-            !switched && window->hdr_encode_failed ? "encode" : "switch",
-            true
+            encode_fell_back ? "encode" : "switch",
+            true,
+            encode_fell_back
+                ? BTBH_GPU_HDR_CAUSE_FALLBACK
+                : (event ? BTBH_GPU_HDR_CAUSE_SYSTEM : BTBH_GPU_HDR_CAUSE_RECHECK)
         );
         return;
     }
     if (event) {
-        /* (The event itself was in the poll's snapshot already.) */
-        btbh_gpu_hdr_announce(window, pending_event, false);
+        /* (The event itself was in the poll's snapshot already, with a new serial and the cause SYSTEM.) What SDL
+           reports since is the event's too; when nothing changed (a set_hdr since the poll asked SDL already, say) the
+           state, its serial and its cause stay, and only the line is logged. */
+        if (changed) {
+            btbh_gpu_hdr_announce(window, pending_event, false, BTBH_GPU_HDR_CAUSE_SYSTEM);
+        } else {
+            btbh_gpu_hdr_log_line(window, pending_event, false);
+        }
     } else if (changed) {
         /* What SDL reports changed with no event (Wine's lists): for the host's next poll too. */
-        btbh_gpu_hdr_announce(window, "recheck", true);
+        btbh_gpu_hdr_announce(window, "recheck", true, BTBH_GPU_HDR_CAUSE_RECHECK);
     }
 }
 
@@ -1340,7 +1395,7 @@ void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window) {
         window->hdr_sticky_fallback = BTBH_GPU_HDR_FALLBACK_SWITCH_FAILED;
         btbh_gpu_hdr_encode_unavailable_message(window);
         btbh_gpu_hdr_fill(window, true);
-        btbh_gpu_hdr_announce(window, "encode", true);
+        btbh_gpu_hdr_announce(window, "encode", true, BTBH_GPU_HDR_CAUSE_FALLBACK);
     } else {
         btbh_gpu_hdr_recheck(window);
     }
@@ -1386,7 +1441,7 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window) {
         );
     }
     btbh_gpu_hdr_fill(window, true);
-    btbh_gpu_hdr_announce(window, "lost", true);
+    btbh_gpu_hdr_announce(window, "lost", true, BTBH_GPU_HDR_CAUSE_FALLBACK);
     btbh_gpu_hdr_restore_error(&saved);
     return true;
 }
@@ -2052,9 +2107,15 @@ BTBHGPUResult btbh_gpu_window_poll_events(
             event.window.windowID == window_id &&
             window->claimed
         ) {
-            /* RFC 0017: re-checked at the next frame's start (an AUTO window switches there); no GPU work here. */
+            /* RFC 0017: re-checked at the next frame's start (an AUTO window switches there); no GPU work here. Since
+               0.19.1 the event is the state's latest change at once (a new serial, the cause SYSTEM), so that a host
+               that reads the state after this poll doesn't take it for its own set_hdr. */
             window->hdr_dirty = true;
             window->hdr_changed = true;
+            window->hdr_serial += 1u;
+            window->hdr_state.serial = window->hdr_serial;
+            window->hdr_cause = BTBH_GPU_HDR_CAUSE_SYSTEM;
+            window->hdr_state.change_cause = BTBH_GPU_HDR_CAUSE_SYSTEM;
             (void)snprintf(
                 window->hdr_pending_event,
                 sizeof(window->hdr_pending_event),

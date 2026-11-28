@@ -303,6 +303,8 @@ struct BTBHGPUWindow {
     /* A fallback that holds until the next switch (SWITCH_FAILED, LOST; else NONE), its words, and the event the last
        log line named. */
     uint8_t hdr_sticky_fallback;
+    /* What made the state's latest change (BTBHGPUWindowHDRState.change_cause, since 0.19.1). */
+    uint8_t hdr_cause;
     char hdr_message[128];
     char hdr_event[16];
     /* The SDL event (os, display) the next frame start's re-check answers. */

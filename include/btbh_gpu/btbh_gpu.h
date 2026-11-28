@@ -197,8 +197,9 @@ typedef struct BTBHGPUPlatformSnapshot {
     uint8_t cursor_visible;
     /* 1 (since 0.17.0, RFC 0017) when, since the last btbh_gpu_window_poll_events, SDL reported an HDR change, the
        window moved to another display, the renderer switched the window's HDR or fell back to SDR, or (AUTO) its
-       re-check found what SDL reports changed: read btbh_gpu_window_hdr_state. Raised in every mode, OFF included
-       (an option row can show whether HDR is available). A change of nits alone doesn't raise it. */
+       re-check found what SDL reports changed: read btbh_gpu_window_hdr_state (since 0.19.1 its change_cause says
+       which). Raised in every mode, OFF included (an option row can show whether HDR is available). A change of nits
+       alone doesn't raise it. */
     uint8_t hdr_changed;
     uint8_t reserved[4];
 } BTBHGPUPlatformSnapshot;
@@ -2112,11 +2113,41 @@ typedef struct BTBHGPUWindowHDRSettings {
 #define BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS 203.0f
 #define BTBH_GPU_HDR_DEFAULT_PEAK_NITS 1000.0f
 
+/* What made the state's latest change, its serial (BTBHGPUWindowHDRState.change_cause, since 0.19.1). */
+typedef enum BTBHGPUHDRChangeCause {
+    BTBH_GPU_HDR_CAUSE_CLAIM = 0,      /* the claim: nothing has changed since */
+    /* btbh_gpu_window_set_hdr: a mode, composition or nits change the host made (a switch it asked for that fell back
+       to SDR included: fallback and message say why). */
+    BTBH_GPU_HDR_CAUSE_HOST = 1,
+    /* An SDL event: the OS's HDR state changed, or the window moved to another display. Set at the
+       btbh_gpu_window_poll_events that saw the event (with a new serial and hdr_changed), and kept by what the next
+       frame's start makes of it (an AUTO switch, or what SDL then reports). */
+    BTBH_GPU_HDR_CAUSE_SYSTEM = 2,
+    /* The renderer fell back to SDR on its own: the swapchain lost its HDR composition, swapchain acquires kept failing
+       (fallback LOST), or the HDR encode couldn't be made (SWITCH_FAILED, "The HDR encode is unavailable ..."). */
+    BTBH_GPU_HDR_CAUSE_FALLBACK = 3,
+    /* The renderer's own re-check found what SDL reports changed with no event: AUTO's frame-start re-check (once a
+       second, every frame while a change is pending), with the switch it makes, or btbh_gpu_window_hdr_state. */
+    BTBH_GPU_HDR_CAUSE_RECHECK = 4
+} BTBHGPUHDRChangeCause;
+
+/* BTBHGPUWindowHDRState.overrides (since 0.19.1): the debug switches that override what the host asks for. */
+enum {
+    /* BTBH_GPU_HDR sets the mode and composition: the host's (set_hdr's) are kept but don't take effect, and the
+       state's mode is the switch's. */
+    BTBH_GPU_HDR_OVERRIDE_MODE = 1u << 0,
+    /* BTBH_GPU_HDR_NITS sets paper white and peak: the host's nits don't take effect. */
+    BTBH_GPU_HDR_OVERRIDE_NITS = 1u << 1,
+    /* BTBH_GPU_HDR_SIMULATE runs the HDR path with the real swapchain left SDR: the screen shows SDR. */
+    BTBH_GPU_HDR_OVERRIDE_SIMULATE = 1u << 2
+};
+
 /* What the window can do and is doing. 224 bytes on 64-bit: serial 0, composition 4, swapchain_format 8,
    frame_format 12, target_format 16, mode 20, active 21, available 22, os_hdr_enabled 23, supported 24, under_wine 28,
    relative_luminance 29, metadata_set 30, fallback 31, sdr_white_level 32, hdr_headroom 36, display_sdr_white_nits 40,
    display_peak_nits 44, paper_white_nits 48, peak_nits 52, highlight_ratio 56, switch_count 60,
-   last_switch_milliseconds 64, display_id 72, reserved 76, message 96. */
+   last_switch_milliseconds 64, display_id 72, change_cause 76, overrides 77, change_reserved 78, reserved 80,
+   message 96. */
 typedef struct BTBHGPUWindowHDRState {
     uint32_t serial;                           /* from 1; changes whenever anything below changes, when seen */
     BTBHGPUSwapchainComposition composition;   /* in use: SDR, or one of the HDR compositions */
@@ -2152,7 +2183,15 @@ typedef struct BTBHGPUWindowHDRState {
     uint32_t switch_count;                     /* composition switches since the claim */
     double last_switch_milliseconds;           /* the last switch's CPU time (SDL waits for the GPU in it) */
     uint32_t display_id;                       /* SDL_GetDisplayForWindow */
-    uint32_t reserved[5];
+    /* Since 0.19.1, in what was the first reserved word (the state keeps its 224 bytes): what made the latest change
+       (BTBHGPUHDRChangeCause). Read it when BTBHGPUPlatformSnapshot.hdr_changed is 1 to tell the host's own set_hdr
+       from an SDL event, the renderer's fallback or its re-check; or compare serial with the one set_hdr returned. */
+    uint8_t change_cause;
+    /* Since 0.19.1: BTBH_GPU_HDR_OVERRIDE_* bits, the debug switches in force (read at the claim); 0 without any. With
+       BTBH_GPU_HDR_OVERRIDE_MODE an HDR option does nothing: show it as overridden. */
+    uint8_t overrides;
+    uint8_t change_reserved[2];
+    uint32_t reserved[4];
     char message[128];                         /* the last refusal or fallback, in words; empty otherwise */
 } BTBHGPUWindowHDRState;
 
@@ -2191,7 +2230,8 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
    through SDL_Log at the claim and at every change; it prints a fall back to SDR the host didn't ask for (event lost or
    encode) always. One line of key=value fields: event, serial, gpu, wine, simulate,
    display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode, composition, swapchain, colorspace,
-   frame, target, paper, peak, P, metadata, fallback (with reason="..." when not none), switch_ms. */
+   frame, target, paper, peak, P, metadata, fallback (with reason="..." when not none), switch_ms; and since 0.19.1
+   cause (claim, host, system, fallback, recheck) and overrides (none, or mode, nits, simulate joined by commas). */
 #define BTBH_GPU_HDR_DESCRIBE_CAPACITY 512u
 uint32_t btbh_gpu_window_hdr_describe(
     BTBHGPUWindow *window,
@@ -2200,6 +2240,8 @@ uint32_t btbh_gpu_window_hdr_describe(
 );
 /* Defined when the HDR declarations above exist (since 0.17.0). */
 #define BTBH_GPU_HAS_HDR_OUTPUT 1
+/* Defined when BTBHGPUWindowHDRState has change_cause (BTBHGPUHDRChangeCause) and overrides (since 0.19.1). */
+#define BTBH_GPU_HAS_HDR_CHANGE_CAUSE 1
 /* The single-pad view: the snapshot of the roster's lowest occupied slot (see
  * BTBH_GPU_GAMEPAD_CAPACITY), all zeros without a pad. It falls over to the next pad when that one
  * leaves; btbh_gpu_window_gamepad_snapshot_at holds one pad per player. */
