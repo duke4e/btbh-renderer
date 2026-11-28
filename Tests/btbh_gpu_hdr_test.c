@@ -207,8 +207,23 @@ static void check_layout(void) {
     assert(offsetof(BTBHGPUWindowHDRState, switch_count) == 60u);
     assert(offsetof(BTBHGPUWindowHDRState, last_switch_milliseconds) == 64u);
     assert(offsetof(BTBHGPUWindowHDRState, display_id) == 72u);
-    assert(offsetof(BTBHGPUWindowHDRState, reserved) == 76u);
+    /* 0.19.1: change_cause and overrides in what was the first reserved word; the state keeps its 224 bytes. */
+    assert(offsetof(BTBHGPUWindowHDRState, change_cause) == 76u);
+    assert(offsetof(BTBHGPUWindowHDRState, overrides) == 77u);
+    assert(offsetof(BTBHGPUWindowHDRState, change_reserved) == 78u);
+    assert(sizeof(((BTBHGPUWindowHDRState *)0)->change_reserved) == 2u);
+    assert(offsetof(BTBHGPUWindowHDRState, reserved) == 80u);
+    assert(sizeof(((BTBHGPUWindowHDRState *)0)->reserved) == 16u);
     assert(offsetof(BTBHGPUWindowHDRState, message) == 96u);
+    /* 0.19.1: btbh_gpu_texture_info's struct. */
+    assert(sizeof(BTBHGPUTextureInfo) == 32u);
+    assert(offsetof(BTBHGPUTextureInfo, width) == 0u);
+    assert(offsetof(BTBHGPUTextureInfo, height) == 4u);
+    assert(offsetof(BTBHGPUTextureInfo, layer_count) == 8u);
+    assert(offsetof(BTBHGPUTextureInfo, mip_count) == 12u);
+    assert(offsetof(BTBHGPUTextureInfo, format) == 16u);
+    assert(offsetof(BTBHGPUTextureInfo, flags) == 20u);
+    assert(offsetof(BTBHGPUTextureInfo, reserved) == 24u);
     assert(sizeof(BTBHGPUPlatformSnapshot) == 56u);
     assert(offsetof(BTBHGPUPlatformSnapshot, hdr_changed) == 47u);
     assert(offsetof(BTBHGPUPlatformSnapshot, reserved) == 48u);
@@ -217,6 +232,13 @@ static void check_layout(void) {
     assert(BTBH_GPU_SWAPCHAIN_HDR_EXTENDED_LINEAR == 3);
     assert(BTBH_GPU_HDR_MODE_FORCE == 2);
     assert(BTBH_GPU_HDR_FALLBACK_PENDING == 5);
+    assert(BTBH_GPU_HDR_CAUSE_CLAIM == 0 && BTBH_GPU_HDR_CAUSE_HOST == 1 && BTBH_GPU_HDR_CAUSE_SYSTEM == 2);
+    assert(BTBH_GPU_HDR_CAUSE_FALLBACK == 3 && BTBH_GPU_HDR_CAUSE_RECHECK == 4);
+    assert(BTBH_GPU_HDR_OVERRIDE_MODE == 1u && BTBH_GPU_HDR_OVERRIDE_NITS == 2u);
+    assert(BTBH_GPU_HDR_OVERRIDE_SIMULATE == 4u);
+#if !defined(BTBH_GPU_HAS_HDR_CHANGE_CAUSE)
+#error "BTBH_GPU_HAS_HDR_CHANGE_CAUSE"
+#endif
 }
 
 int main(void) {

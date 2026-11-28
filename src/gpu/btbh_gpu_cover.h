@@ -32,9 +32,11 @@
 /* Each octave's share of N as a box of the same variance (production_cover.hlsli): 52/105 and 26/105. */
 #define BTBH_COVER_OCTAVE1_SPREAD (52.0f / 105.0f)
 #define BTBH_COVER_OCTAVE2_SPREAD (26.0f / 105.0f)
-/* production_model.frag's cover_pattern[].y bits. */
+/* production_model.frag's cover_pattern[].y bits. TINT (0.19.1, BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT): the colour is
+   multiplied by the batch's colour factor, which BatchExtension.world_detail_mode.w carries (btbh_cover_batch_tint). */
 #define BTBH_COVER_FLAG_COARSE 1u
 #define BTBH_COVER_FLAG_DEBUG 2u
+#define BTBH_COVER_FLAG_TINT 4u
 /* BatchExtension.world_detail_mode.z: bits 0-1 the layer + 1 (0 none), bit 2 the batch is drawn in the transparent pass
    (its alpha rises to the cover's). */
 #define BTBH_COVER_MODE_LAYER_MASK 3u
@@ -122,7 +124,7 @@ static inline bool btbh_cover_layer_check(
         (void)snprintf(message, capacity, "Cover layer %u: pattern %u is unknown", index, (unsigned)layer->pattern);
         return false;
     }
-    if ((layer->flags & ~(uint8_t)BTBH_GPU_SCENE_COVER_LAYER_COARSE) != 0u) {
+    if ((layer->flags & ~(uint8_t)(BTBH_GPU_SCENE_COVER_LAYER_COARSE | BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT)) != 0u) {
         (void)snprintf(message, capacity, "Cover layer %u: flags has an unknown bit", index);
         return false;
     }
@@ -192,7 +194,8 @@ static inline void btbh_cover_pack(const BTBHGPUSceneCover *cover, bool debug, B
         uniforms->relief[index][0] = coarse ? 0.0f : layer->bump;
         uniforms->relief[index][1] = layer->normal_influence;
         uniforms->pattern[index][0] = layer->pattern;
-        uniforms->pattern[index][1] = (coarse ? BTBH_COVER_FLAG_COARSE : 0u) | (debug ? BTBH_COVER_FLAG_DEBUG : 0u);
+        uniforms->pattern[index][1] = (coarse ? BTBH_COVER_FLAG_COARSE : 0u) | (debug ? BTBH_COVER_FLAG_DEBUG : 0u) |
+            ((layer->flags & BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT) != 0u ? BTBH_COVER_FLAG_TINT : 0u);
     }
 }
 
@@ -221,6 +224,29 @@ static inline uint32_t btbh_cover_batch_mode(
         return 0u;
     }
     return bits | (see_through ? BTBH_COVER_MODE_SEE_THROUGH : 0u);
+}
+
+/* BatchExtension.world_detail_mode.w for a batch (0.19.1): its colour factor's red, green and blue bytes (bits 0-7, 8-15,
+   16-23) when the layer its mode picks has BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT, else 0 (as before: a batch without
+   the flag pushes the same bytes as in 0.18.0). `mode`: btbh_cover_batch_mode's. */
+static inline uint32_t btbh_cover_batch_tint(
+    const BTBHGPUSceneCover *cover,
+    const BTBHGPUSceneGeometryBatch *batch,
+    uint32_t mode
+) {
+    const uint32_t layer = mode & BTBH_COVER_MODE_LAYER_MASK;
+    if (cover == NULL || layer == 0u ||
+        (cover->layers[layer - 1u].flags & BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT) == 0u) {
+        return 0u;
+    }
+    return (uint32_t)batch->albedo_red | ((uint32_t)batch->albedo_green << 8u) | ((uint32_t)batch->albedo_blue << 16u);
+}
+
+/* The colour factor world_detail_mode.w carries, as the shader unpacks it (each byte over 255). */
+static inline void btbh_cover_unpack_tint(uint32_t packed, float tint[3]) {
+    tint[0] = (float)(packed & 0xffu) / 255.0f;
+    tint[1] = (float)((packed >> 8u) & 0xffu) / 255.0f;
+    tint[2] = (float)((packed >> 16u) & 0xffu) / 255.0f;
 }
 
 /* Why a still-ice batch's parameters are refused, or NULL. */
@@ -404,8 +430,9 @@ typedef struct BTBHCoverSample {
    `pixel` world units (the larger of the two screen derivatives' x-z lengths, the LOD bias applied), the vertex normal
    and the shading normal (both unit, turned to the side seen), and the surface's albedo, roughness, metalness and
    occlusion before it. wetness: BTBHGPUSceneLighting.surface_wetness. Past the slope the layer can reach (amount x
-   slope + the noise's reach), the surface is left as it was. */
-static inline BTBHCoverSample btbh_cover_sample(
+   slope + the noise's reach), the surface is left as it was. tint (0.19.1): the batch's colour factor, which multiplies
+   the layer's colour when the block's TINT bit is set for the layer (NULL: white). */
+static inline BTBHCoverSample btbh_cover_sample_tinted(
     const BTBHGPUCoverUniforms *block,
     uint32_t index,
     const float position[3],
@@ -416,10 +443,21 @@ static inline BTBHCoverSample btbh_cover_sample(
     float roughness,
     float metalness,
     float occlusion,
-    float wetness
+    float wetness,
+    const float tint[3]
 ) {
     BTBHCoverSample sample;
-    const float *color_roughness = block->color_roughness[index];
+    float color_roughness[4] = {
+        block->color_roughness[index][0],
+        block->color_roughness[index][1],
+        block->color_roughness[index][2],
+        block->color_roughness[index][3],
+    };
+    if (tint != NULL && (block->pattern[index][1] & BTBH_COVER_FLAG_TINT) != 0u) {
+        color_roughness[0] *= tint[0];
+        color_roughness[1] *= tint[1];
+        color_roughness[2] *= tint[2];
+    }
     const float *facing = block->facing[index];
     const float *relief = block->relief[index];
     const uint32_t pattern = block->pattern[index][0];
@@ -506,6 +544,24 @@ static inline BTBHCoverSample btbh_cover_sample(
     sample.metalness = btbh_cover_lerp(metalness, 0.0f, c);
     sample.occlusion = btbh_cover_lerp(occlusion, 1.0f, c);
     return sample;
+}
+
+/* btbh_cover_sample_tinted without a tint (a batch whose colour factor is white, or a layer without the flag). */
+static inline BTBHCoverSample btbh_cover_sample(
+    const BTBHGPUCoverUniforms *block,
+    uint32_t index,
+    const float position[3],
+    float pixel,
+    const float vertex_normal[3],
+    const float shading_normal[3],
+    const float albedo[3],
+    float roughness,
+    float metalness,
+    float occlusion,
+    float wetness
+) {
+    return btbh_cover_sample_tinted(block, index, position, pixel, vertex_normal, shading_normal, albedo, roughness,
+        metalness, occlusion, wetness, NULL);
 }
 
 /* -------------------------------------------------------------------------------------------------------- still ice */

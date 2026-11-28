@@ -303,6 +303,8 @@ struct BTBHGPUWindow {
     /* A fallback that holds until the next switch (SWITCH_FAILED, LOST; else NONE), its words, and the event the last
        log line named. */
     uint8_t hdr_sticky_fallback;
+    /* What made the state's latest change (BTBHGPUWindowHDRState.change_cause, since 0.19.1). */
+    uint8_t hdr_cause;
     char hdr_message[128];
     char hdr_event[16];
     /* The SDL event (os, display) the next frame start's re-check answers. */
@@ -604,6 +606,14 @@ bool btbh_gpu_scene_uses_transparent_pass(
     BTBHGPUSceneBlendMode mode,
     bool transparency_enabled
 );
+/* RFC 0018 (0.19.1, btbh_gpu_scene.c): BTBH_DEBUG_DISTORTION's box for a view of a clipped frame of width x height
+   (its clip-space plane), or false where no box fits in its half. */
+bool btbh_gpu_scene_distortion_debug_box(
+    const float clip_plane[4],
+    uint32_t width,
+    uint32_t height,
+    SDL_Rect *box
+);
 bool btbh_gpu_scene_uses_fast_unlit_pipeline(
     const BTBHGPUSceneGeometryBatch *batch
 );
@@ -641,6 +651,8 @@ void btbh_gpu_model_normalize_bone_weights(
     float weights[4]
 );
 void btbh_gpu_window_release_textures(BTBHGPUWindow *window);
+/* The public format of an SDL texture format (BTBH_GPU_TEXTURE_FORMAT_INVALID outside BTBHGPUTextureFormat). */
+BTBHGPUTextureFormat btbh_gpu_texture_format(SDL_GPUTextureFormat format);
 void btbh_gpu_window_release_fonts(BTBHGPUWindow *window);
 void btbh_gpu_window_release_models(BTBHGPUWindow *window);
 void btbh_gpu_window_release_instance_buffers(BTBHGPUWindow *window);
@@ -692,6 +704,10 @@ void btbh_gpu_window_scene_volume_blocks(
     const struct BTBHVolumeAnalyticUniforms **analytic,
     const struct BTBHVolumeRecord **records
 );
+/* RFC 0019 (since 0.19.1), for the smokes: the volume passes (each view's froxel and integrate passes, the apply or the
+   analytic pass) the window's last frame encoded; 0 on a frame that drew none, an empty one included, and where the
+   window has no runtime. */
+uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window);
 /* For the smokes: the window's scene colour target (the HDR picture before the post chain; after a frame, the opaque and
    transparent passes' result where neither the SSAO resolve nor the radiance cascades ran) and its format. */
 SDL_GPUTexture *btbh_gpu_window_scene_color_texture(BTBHGPUWindow *window, SDL_GPUTextureFormat *format);
@@ -1213,6 +1229,34 @@ uint64_t btbh_gpu_lazy_creation_clock(void);
 void btbh_gpu_lazy_creation_call_timed(BTBHGPULazyTimedCall call, uint64_t started_ticks);
 /* Frees the window's log (btbh_gpu_window_destroy). */
 void btbh_gpu_lazy_creation_release(BTBHGPUWindow *window);
+/* The prewarm's count (0.19.1, BTBHGPUSceneReport.prewarm_created_count; btbh_gpu_device.c): what the wrappers above
+   and below make on this thread between btbh_gpu_prewarm_count_begin and _end, by kind. Per thread (a C11
+   thread-local), so loading on another thread doesn't count; nested scopes add into the outer one. With
+   BTBH_GPU_LOG_LAZY_CREATION=1 each creation is printed as it is made ("BTBH_GPU_PREWARM_MADE", named as the lazy
+   creation log names it, never kept in a window's log) and _end prints the counts ("BTBH_GPU_PREWARM"). Off, a
+   creation costs one atomic load more. */
+typedef struct BTBHGPUPrewarmCount {
+    uint32_t shaders;
+    uint32_t graphics_pipelines;
+    uint32_t compute_pipelines;
+    uint32_t samplers;
+    uint32_t textures;
+    uint32_t buffers;
+    uint32_t transfer_buffers;
+} BTBHGPUPrewarmCount;
+typedef struct BTBHGPUPrewarmCountScope {
+    BTBHGPUPrewarmCount count;
+    BTBHGPUWindow *window;
+    struct BTBHGPUPrewarmCountScope *previous;
+    uint64_t started_ticks;
+    bool listing;
+    bool active;
+} BTBHGPUPrewarmCountScope;
+void btbh_gpu_prewarm_count_begin(BTBHGPUWindow *window, BTBHGPUPrewarmCountScope *scope);
+/* Ends the scope begun on this thread; returns the GPU objects it made that a frame would keep: graphics and compute
+   pipelines, samplers, textures and buffers (not shaders, released after their pipelines, nor upload buffers). `call`
+   names the prewarm in the line. */
+uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char *call);
 /* For measurements (the stage bench): a timed call is recorded when it takes `nanoseconds` over its usual time
    (default 1 ms); 0 records every timed call. */
 void btbh_gpu_lazy_creation_set_call_threshold(uint64_t nanoseconds);

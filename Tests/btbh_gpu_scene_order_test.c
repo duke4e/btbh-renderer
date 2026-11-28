@@ -574,11 +574,43 @@ static void check_run_key(void) {
     assert(!btbh_gpu_scene_batch_continues_run(&plain, &covered1, &cover));
     assert(!btbh_gpu_scene_batch_continues_run(&covered0, &covered1, &cover));
     assert(btbh_gpu_scene_batch_continues_run(&covered0, &covered0, &cover));
+    /* 0.19.1: a batch that can't take a cover ignores its bits, so with the layers on it still continues the run of one
+       without them: the fast unlit shader's (unlit, see-through, no surface variant), both bits too; a lit particle; a
+       refracting batch. */
+    BTBHGPUSceneGeometryBatch fast_plain = plain;
+    fast_plain.unlit_enabled = 1u;
+    fast_plain.transparency_enabled = 1u;
+    fast_plain.surface_variant = BTBH_GPU_SCENE_SURFACE_NONE;
+    fast_plain.world_detail = NULL;
+    fast_plain.world_detail_table = NULL;
+    BTBHGPUSceneGeometryBatch fast_bits = fast_plain;
+    fast_bits.flags2 = (uint8_t)(fast_plain.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
+    assert(btbh_gpu_scene_batch_continues_run(&fast_plain, &fast_bits, &cover));
+    fast_bits.flags2 = (uint8_t)(fast_plain.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
+        BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1);
+    assert(btbh_gpu_scene_batch_continues_run(&fast_plain, &fast_bits, &cover));
+    /* (Opaque, the same unlit batch takes the scene shader and its cover: the bit parts it.) */
+    BTBHGPUSceneGeometryBatch opaque_plain = fast_plain;
+    opaque_plain.transparency_enabled = 0u;
+    opaque_plain.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
+    BTBHGPUSceneGeometryBatch opaque_bits = opaque_plain;
+    opaque_bits.flags2 = (uint8_t)(opaque_plain.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1);
+    assert(!btbh_gpu_scene_batch_continues_run(&opaque_plain, &opaque_bits, &cover));
+    for (int variant = 0; variant < 2; ++variant) {
+        BTBHGPUSceneGeometryBatch other_plain = plain;
+        other_plain.surface_variant =
+            variant == 0 ? BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE : BTBH_GPU_SCENE_SURFACE_REFRACT;
+        other_plain.transparency_enabled = 1u;
+        BTBHGPUSceneGeometryBatch other_bits = other_plain;
+        other_bits.flags2 = (uint8_t)(other_plain.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
+        assert(btbh_gpu_scene_batch_continues_run(&other_plain, &other_bits, &cover));
+    }
     /* The other flags2 bits still part them. */
     covered1 = plain;
     covered1.flags2 = (uint8_t)(plain.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
     assert(!btbh_gpu_scene_batch_continues_run(&plain, &covered1, NULL));
-    printf("run key: the cover bits as the layers make them (a bit whose layer is off continues a run)\n");
+    printf("run key: the cover bits as the layers make them (a bit whose layer is off continues a run; 0.19.1: so do "
+        "the ignored bits of a fast unlit batch, a lit particle and a refracting batch)\n");
     printf("run key:%u fields over %u bytes (%u of padding); %u bytes break a run, %u keep it (the six fields "
         "and padding)\n", (unsigned)RUN_FIELD_COUNT, (unsigned)sizeof(BTBHGPUSceneGeometryBatch), (unsigned)padding,
         breaking, keeping);

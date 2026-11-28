@@ -6,7 +6,8 @@
  *   without noise (each facet one c), SNOW, SAND and MUD with noise, SNOW COARSE, the second layer through COVER_1, a
  *   normal map leaning the facing (normal_influence), noise finer than a pixel (the edge averaged over it),
  *   BTBH_DEBUG_COVER, and SNOW under the sun's shadow and under the sun's and an omni light's (the cover variants of
- *   each shadow set). Each pixel against the reference at the
+ *   each shadow set); 0.19.1's BATCH_TINT, each facet with its own colour factor, the layer's colour times it (and,
+ *   without the flag, the layer's own). Each pixel against the reference at the
  *   point its ray hits: within 3 levels in 99.5 % of the pixels, 8 everywhere.
  * - The targets the screen-space passes read (lit; the SSAO resolve's reflections and occlusion read the normal target
  *   and the specular target's alpha, the HBAO the normal target): MUD with puddles (wet) and SNOW with relief, the
@@ -22,9 +23,11 @@
  * - Prewarm: a prewarm with the cover's bits and still ice, the layers off, covers a first frame with them on and one
  *   with them off (nothing made); a prewarm without them leaves the cover variants' pipelines to the first covered
  *   frame (made then, marked as a prewarm's).
- * - Refusals: the setter's (a refused call keeps the setting), the batches' (both bits, a lit particle, a refracting
- *   batch, the fast unlit shader's, ICE's parameters), and cover variants of the scene shader that don't name the
- *   cover's block or are missing (shaders from before 0.18.0). */
+ * - Bits that are ignored (0.19.1): a lit particle's, a refracting batch's and those of batches the fast unlit shader
+ *   draws, both bits included, are accepted and change nothing: the same frame to the byte, as many run draws, no
+ *   run-verify mismatch, and a prewarm (and the frames after it) that makes nothing more for them.
+ * - Refusals: the setter's (a refused call keeps the setting), the batches' (both bits, ICE's parameters), and cover
+ *   variants of the scene shader that don't name the cover's block or are missing (shaders from before 0.18.0). */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
@@ -776,6 +779,16 @@ static BTBHGPUSceneCoverLayer snow_layer(void) {
    plain one). */
 static int unlit_shadows;
 
+/* 0.19.1: check_unlit_case gives each facet its own colour factor (albedo_red, _green, _blue: facet_factor), which the
+   surface takes, and a layer with BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT too. */
+static bool tint_batches;
+
+static void facet_factor(uint32_t index, uint8_t factor[3]) {
+    factor[0] = 255u;
+    factor[1] = (uint8_t)(255u - 20u * index);
+    factor[2] = (uint8_t)(128u + 12u * index);
+}
+
 static void identity4(float matrix[16]) {
     memset(matrix, 0, 16u * sizeof(float));
     matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
@@ -810,6 +823,13 @@ static void check_unlit_case(SmokeWindow *smoke, const char *name, const BTBHGPU
         for (uint32_t index = 0u; index < FACETS; ++index) {
             scene.batches[index].normal_texture = smoke->tilt_map;
         }
+    }
+    for (uint32_t index = 0u; tint_batches && index < FACETS; ++index) {
+        uint8_t factor[3];
+        facet_factor(index, factor);
+        scene.batches[index].albedo_red = factor[0];
+        scene.batches[index].albedo_green = factor[1];
+        scene.batches[index].albedo_blue = factor[2];
     }
     if (debug) {
         (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_DEBUG_COVER", "1", true);
@@ -847,8 +867,19 @@ static void check_unlit_case(SmokeWindow *smoke, const char *name, const BTBHGPU
                 }
                 normalize3(shading);
             }
-            const BTBHCoverSample sample = btbh_cover_sample(&block, layer_index, hit.point, hit.footprint,
-                rect->normal, shading, facet_albedo, 1.0f, 0.0f, 1.0f, 0.0f);
+            /* (With tint_batches the surface is the facet's colour times its factor, and so is a BATCH_TINT layer.) */
+            float surface[3] = {facet_albedo[0], facet_albedo[1], facet_albedo[2]};
+            float tint[3] = {1.0f, 1.0f, 1.0f};
+            if (tint_batches) {
+                uint8_t factor[3];
+                facet_factor(hit.rect, factor);
+                for (int channel = 0; channel < 3; ++channel) {
+                    tint[channel] = (float)factor[channel] / 255.0f;
+                    surface[channel] *= tint[channel];
+                }
+            }
+            const BTBHCoverSample sample = btbh_cover_sample_tinted(&block, layer_index, hit.point, hit.footprint,
+                rect->normal, shading, surface, 1.0f, 0.0f, 1.0f, 0.0f, tint);
             float expected[3];
             if (debug) {
                 expected[0] = layer_index == 0u ? sample.c : 0.0f;
@@ -943,6 +974,21 @@ static void check_patterns(SmokeWindow *smoke) {
     unlit_shadows = 2;
     check_unlit_case(smoke, "snow-noise-omni-shadow", &cover, 0u, false, false);
     unlit_shadows = 0;
+    /* 0.19.1: BATCH_TINT. Each facet has its own colour factor; the layer (the second, through COVER_1, as SAND) takes
+       it with the flag, and draws its own colour without (the facets' surfaces tinted either way). */
+    tint_batches = true;
+    cover.layers[1] = cover.layers[0];
+    cover.layers[1].pattern = BTBH_GPU_SCENE_COVER_SAND;
+    cover.layers[1].color[0] = 0.75f;
+    cover.layers[1].color[1] = 0.7f;
+    cover.layers[1].color[2] = 0.6f;
+    cover.layers[1].flags = BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT;
+    check_unlit_case(smoke, "batch-tint", &cover, 1u, false, false);
+    cover.layers[1].flags = (uint8_t)(BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT | BTBH_GPU_SCENE_COVER_LAYER_COARSE);
+    check_unlit_case(smoke, "batch-tint-coarse", &cover, 1u, false, false);
+    cover.layers[1].flags = 0u;
+    check_unlit_case(smoke, "batch-tint-off", &cover, 1u, false, false);
+    tint_batches = false;
 }
 
 /* Without a cover, with a cover and no bits, with bits on every layer at amount 0: the same bytes. */
@@ -1564,6 +1610,108 @@ static void check_prewarm(SmokeWindow *covered, SmokeWindow *bare) {
     two_layers(bare, false);
 }
 
+/* ---- Bits that are ignored (0.19.1) ---- */
+
+/* The facets unlit, the odd ones see-through (the fast unlit shader draws them), facet 2 a lit particle and facet 4
+   refracting; with `bits`, each of those with cover bits (facet 1 both). The opaque unlit facets 0 and 6 have none. */
+static Scene ignored_scene(const SmokeWindow *smoke, bool bits) {
+    Scene scene = facets_scene(smoke, true, 0u);
+    for (uint32_t index = 1u; index < FACETS; index += 2u) {
+        scene.batches[index].transparency_enabled = 1u;
+        scene.batches[index].flags2 = bits ? (uint8_t)(index == 3u ? BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 :
+            BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0) : 0u;
+    }
+    if (bits) {
+        scene.batches[1].flags2 =
+            (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1);
+    }
+    scene.batches[2].surface_variant = BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE;
+    scene.batches[2].unlit_enabled = 0u;
+    scene.batches[2].transparency_enabled = 1u;
+    scene.batches[2].flags2 = bits ? (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 : 0u;
+    scene.batches[4].surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT;
+    scene.batches[4].transparency_enabled = 1u;
+    scene.batches[4].flags2 = bits ? (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 : 0u;
+    return scene;
+}
+
+static BTBHGPUCreationStats creation_stats(void) {
+    BTBHGPUCreationStats stats;
+    btbh_gpu_creation_stats(&stats);
+    return stats;
+}
+
+/* 0.19.1: cover bits on batches that can't take a cover (a lit particle, a refracting batch, a batch the fast unlit
+   shader draws; both bits included) are ignored in presents and prewarms: 0.18.0 refused them, so that a fast unlit
+   kind that inherited a template's bit failed the prewarm. With both layers on, the frame is the one without the bits
+   to the byte, in as many run draws, with no run-verify mismatch; on a fresh window a prewarm with the bits makes
+   nothing a prewarm without them didn't, and neither do the covered frames after it. */
+static void check_ignored_bits(SmokeWindow *smoke, SmokeWindow *fresh, bool verify_requested) {
+    two_layers(smoke, true);
+    const Scene bare = ignored_scene(smoke, false);
+    const Scene bits = ignored_scene(smoke, true);
+    uint8_t *bare_frame = frame_of(smoke, &bare, NULL);
+    BTBHGPUSceneTelemetryReport bare_telemetry;
+    memset(&bare_telemetry, 0, sizeof(bare_telemetry));
+    assert(btbh_gpu_window_scene_read_telemetry(smoke->window, &bare_telemetry) != 0u);
+    uint8_t *bits_frame = frame_of(smoke, &bits, NULL);
+    BTBHGPUSceneTelemetryReport bits_telemetry;
+    memset(&bits_telemetry, 0, sizeof(bits_telemetry));
+    assert(btbh_gpu_window_scene_read_telemetry(smoke->window, &bits_telemetry) != 0u);
+    const bool same = memcmp(bare_frame, bits_frame, (size_t)WIDTH * HEIGHT * 4u) == 0;
+    printf("ignored bits: accepted; the frame %s the one without them, %u and %u run draws\n",
+        same ? "byte for byte" : "NOT", bits_telemetry.geometry_run_draw_count, bare_telemetry.geometry_run_draw_count);
+    assert(same && bits_telemetry.geometry_run_draw_count == bare_telemetry.geometry_run_draw_count);
+    free(bare_frame);
+    free(bits_frame);
+    if (!verify_requested) {
+        (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS", "verify", true);
+        BTBHGPUSceneRunVerifyReport before;
+        memset(&before, 0, sizeof(before));
+        (void)btbh_gpu_window_scene_read_run_verify(smoke->window, &before);
+        uint8_t *frame = frame_of(smoke, &bits, NULL);
+        free(frame);
+        BTBHGPUSceneRunVerifyReport after;
+        memset(&after, 0, sizeof(after));
+        assert(btbh_gpu_window_scene_read_run_verify(smoke->window, &after) != 0u);
+        (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS");
+        printf("ignored bits: verified %llu run draws, %llu mismatches\n",
+            (unsigned long long)(after.checked_draw_count - before.checked_draw_count),
+            (unsigned long long)(after.mismatch_count - before.mismatch_count));
+        assert(after.mismatch_count == before.mismatch_count);
+    }
+    set_cover(smoke, NULL);
+
+    /* The prewarm: the bits make nothing more (0.18.0 refused this call). */
+    two_layers(fresh, true);
+    const Scene fresh_bare = ignored_scene(fresh, false);
+    const Scene fresh_bits = ignored_scene(fresh, true);
+    prewarm(fresh, &fresh_bare);
+    const BTBHGPUCreationStats warmed = creation_stats();
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const ShaderSet *set = &shaders;
+    assert(btbh_gpu_window_scene_prewarm(fresh->window, set->paths[0], set->paths[1], set->paths[2], set->paths[3],
+        set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9], set->paths[10],
+        SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &fresh_bits.lighting, &fresh_bits.post, fresh_bits.batches,
+        fresh_bits.batch_count, &report) == BTBH_GPU_OK);
+    const BTBHGPUCreationStats prewarmed = creation_stats();
+    uint8_t *covered = frame_of(fresh, &fresh_bits, NULL);
+    const BTBHGPUCreationStats presented = creation_stats();
+    uint8_t *plain = frame_of(fresh, &fresh_bare, NULL);
+    printf("ignored bits: a prewarm with them made %llu pipelines more, the covered frame after it %llu; the frame %s "
+        "the one without them\n",
+        (unsigned long long)(prewarmed.graphics_pipelines - warmed.graphics_pipelines),
+        (unsigned long long)(presented.graphics_pipelines - prewarmed.graphics_pipelines),
+        memcmp(covered, plain, (size_t)WIDTH * HEIGHT * 4u) == 0 ? "byte for byte" : "NOT");
+    assert(prewarmed.graphics_pipelines == warmed.graphics_pipelines && prewarmed.shaders == warmed.shaders);
+    assert(presented.graphics_pipelines == prewarmed.graphics_pipelines && presented.shaders == prewarmed.shaders);
+    assert(memcmp(covered, plain, (size_t)WIDTH * HEIGHT * 4u) == 0);
+    free(covered);
+    free(plain);
+    set_cover(fresh, NULL);
+}
+
 /* ---- Refusals ---- */
 
 static void expect_set_refused(SmokeWindow *smoke, const BTBHGPUSceneCover *cover, const char *needle) {
@@ -1627,17 +1775,8 @@ static void check_refusals(SmokeWindow *smoke) {
     Scene refused = facets_scene(smoke, false, (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
         BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1));
     expect_present_refused(smoke, &refused, "flags2 COVER: COVER_0 and COVER_1");
-    refused = facets_scene(smoke, false, (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1);
-    refused.batches[2].surface_variant = BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE;
-    refused.batches[2].transparency_enabled = 1u;
-    expect_present_refused(smoke, &refused, "GPU scene batch 2: flags2 COVER: a lit particle");
-    refused = facets_scene(smoke, false, (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
-    refused.batches[3].surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT;
-    refused.batches[3].transparency_enabled = 1u;
-    expect_present_refused(smoke, &refused, "GPU scene batch 3: flags2 COVER: a refracting batch");
-    refused = facets_scene(smoke, true, (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
-    refused.batches[5].transparency_enabled = 1u;
-    expect_present_refused(smoke, &refused, "GPU scene batch 5: flags2 COVER: the fast unlit shader");
+    /* (A lit particle's, a refracting batch's and the fast unlit shader's batches' bits are ignored since 0.19.1:
+       check_ignored_bits.) */
     refused = ice_scene(smoke, false);
     refused.batches[0].surface_parameters1[0] = 1.5f;
     expect_present_refused(smoke, &refused, "surface_variant ICE");
@@ -1650,8 +1789,7 @@ static void check_refusals(SmokeWindow *smoke) {
     memset(&unknown, 0, sizeof(unknown));
     assert(present(smoke, &refused, &unknown) == BTBH_GPU_INVALID_ARGUMENT);
     set_cover(smoke, NULL);
-    printf("refusals: the setter's (a refused call keeps the setting), both bits, a lit particle, a refracting batch, "
-           "the fast unlit shader's batch, ICE's parameters, flags2 bit 1\n");
+    printf("refusals: the setter's (a refused call keeps the setting), both bits, ICE's parameters, flags2 bit 1\n");
 }
 
 typedef struct ShaderCopy {
@@ -1867,12 +2005,15 @@ int main(void) {
     SmokeWindow c = open_window(device, "BTBH cover smoke C");
     SmokeWindow d = open_window(device, "BTBH cover smoke D");
     check_prewarm(&c, &d);
+    SmokeWindow e = open_window(device, "BTBH cover smoke E");
+    check_ignored_bits(&a, &e, verify_requested);
     smoke_check_runs_verify(a.window, "btbh_gpu_scene_cover_smoke", verify_requested);
 
     close_window(&a);
     close_window(&b);
     close_window(&c);
     close_window(&d);
+    close_window(&e);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
     printf("cover smoke passed\n");

@@ -297,7 +297,9 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
      * noise slides, and it stays on whatever faces up. Without a layer set, or with that layer's amount 0, the bit
      * changes nothing. Refused (the present fails with BTBH_GPU_INVALID_ARGUMENT, naming the batch): both bits; a
      * LIT_PARTICLE or REFRACT batch (their shaders draw no material); a batch the fast unlit shader draws (unlit,
-     * transparent, no surface variant, no world detail with a texture, no table with map_layers). Adds no pipeline. */
+     * transparent, no surface variant, no world detail with a texture, no table with map_layers). Adds no pipeline.
+     * (As built since 0.19.1: the lit particle's, the refracting batch's and the fast unlit batch's bits are ignored,
+     * not refused; item 13.) */
     BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 = 1u << 2,
     BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 = 1u << 3
 
@@ -892,3 +894,61 @@ Where the implementation departs from the text above, and why. Cover phase 1 and
       finds no mismatch, and the order test checks the key's cases.
     - **Metal:** a missing cover variant `.metallib` is refused with the same message as a missing `.spv` (a Metal
       library still isn't read for the block).
+
+After v2's tests of 0.18.0 (0.19.1, `feature/0.19.1-small-asks`):
+
+12. **A layer can follow each batch's tint:** `BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT` (layer flag bit 1) multiplies the
+    layer's colour by the batch's colour factor (`albedo_red`, `_green`, `_blue` over 255, the material colour the
+    scene's vertex shaders multiply the albedo by), so one layer follows each surface's tint; v2 scaled each layer by
+    its mood's tint every frame. The instance's and the vertices' colours and the albedo texture don't tint it.
+    - **How it reaches the shader:** the factor's three bytes in `BatchExtension.world_detail_mode.w` (0 until now),
+      only for a batch whose layer has the flag; every other batch pushes the same bytes as before. The block's
+      `cover_pattern[layer].y` takes bit 2 (`TINT`). Runs are unaffected: the run key compares the albedo bytes already.
+    - **Shader bytes:** only the six `production_model_cover*.frag` variants change (SPIR-V and MSL); the other 99
+      shaders keep theirs. Cover shaders from 0.18.0 or 0.19.0 ignore the flag and draw the layer's own colour (no name
+      to check for: the flag reads a field those shaders already have).
+    - The CPU reference (`btbh_cover_sample_tinted`, `btbh_cover_batch_tint`) and the native test follow; the smoke
+      gives each facet its own factor and checks a tinted layer, `COARSE` and the flag off against the reference (within
+      1 level everywhere).
+13. **Cover bits are ignored on batches that can't take a cover,** instead of refused: a lit particle, a refracting
+    batch and a batch the fast unlit shader would draw (unlit, see-through, no surface variant, no world detail texture,
+    no table with map_layers; under the cascades too, where the scene shader may draw it), both bits included. v2's
+    prewarm failed when a fast unlit kind inherited a bit from a template. Every cover decision (the variant,
+    `world_detail_mode.z`, the run key, the cover shader check, the prewarm's cover pipelines) goes through
+    `btbh_gpu_scene_cover_mode`, so such a batch draws, joins runs and prewarms as without the bits. Both bits on a batch
+    that takes a cover are still refused. The smoke checks the same frame to the byte, as many run draws, no run-verify
+    mismatch, and a prewarm (and the covered frames after it) that makes nothing more; the order test the run key.
+14. **Why `COARSE` saves little in v2's scenes (investigated, not changed).** On the frame bench `COARSE` saved about 0.1
+    ms at 4K; in v2's scenes 0.04 at 4K and 0.005 on the Deck. The bench's new options (`+tiny`, `+nobump`, `+nonoise`,
+    `+walls`) and three experimental builds of the cover variants (not in the release) take the cost apart. This PC's
+    RTX 3070 Ti, the bench's city with `COVER_0` on every kit piece and the ground, five windows interleaved over 60
+    rounds of 8 frames, under the machine's perf lock (15:27 to 15:39); main pass against the cover off, paired medians:
+
+    | | 4K High (2560 x 1440 to 3840 x 2160) | Deck preset (960 x 600 to 1280 x 800) |
+    | --- | --- | --- |
+    | full (v2's starting snow) / `COARSE` | +0.405 / +0.290 ms (saves 0.115) | +0.087 / +0.060 (`+walls` run; saves 0.027) |
+    | full without relief (`+nobump`) | +0.388 | - |
+    | no noise (`+nonoise`), full / `COARSE` | +0.216 / +0.230 | +0.038 / +0.034 |
+    | every covered face past the reach (`+tiny`) | +0.214, +0.199 (two takes) | +0.091, +0.085 |
+    | `+tiny`, the code after the early-out not compiled | +0.060, +0.055 | +0.052, +0.047 |
+    | `+tiny`, `apply_cover` never called | -0.059, -0.080 | +0.027, +0.032 |
+    | `+tiny`, still ice's code not compiled | +0.232, +0.239 | +0.069, +0.066 |
+
+    - **About half the full cover's cost is fixed:** a covered batch's pixel pays about 0.2 ms at 4K (0.09 at the Deck
+      preset) for a frame of them even when it leaves at the early-out, and three quarters of that is the noise, edge
+      and relief code merely being compiled into the variant (the shader's register footprint: the "not compiled"
+      build drops it to 0.06), not running. `COARSE` is a uniform flag in the same shader, so it can't touch it; still
+      ice's code costs nothing at 4K (0.02 at the Deck).
+    - **`COARSE` saves only on pixels inside the reach with noise on:** the second octave and the relief, 0.115 ms at 4K
+      for the bench's mostly level city (the relief alone 0.02). Without noise there is nothing for it to drop.
+    - **So in v2's scenes** its saving is that 0.115 (0.03 at the Deck preset) times the share of covered pixels inside
+      the reach: 0.04 at 4K means about a third of them (walls, steep roofs and faces turned away leave at the
+      early-out), and the Deck's 0.005 is within the noise of a 0.03 ceiling. The bench's Deck-preset runs also vary by
+      up to 0.25 ms a window from run to run (two of six runs were disturbed); only the steady runs are used.
+    - **What would make `COARSE` matter:** a `COARSE` shader variant (six more files: the cover variants compiled without
+      the second octave, the relief and MUD's puddles, picked by the layer's flag, so their pipelines double for covered
+      batches that use both kinds of layer). For `COARSE` batches it would cut the fixed cost toward the "not compiled"
+      build's (not down to it: the first octave and the edge stay), at most about 0.15 ms at 4K and 0.04 at the Deck
+      preset on a fully covered frame, on top of today's saving; about a day and a half with its tests, and measured
+      before it is kept. Splitting still ice out of the variants would not help. Setting the bits only on
+      batches with faces that can hold the layer cuts the fixed cost for any layer.

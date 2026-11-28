@@ -2410,7 +2410,13 @@ void apply_cover(
     inout float metalness
 )
 {
-    const float4 color_roughness = cover_color_roughness[layer];
+    float4 color_roughness = cover_color_roughness[layer];
+    if ((cover_pattern[layer].y & btbh_cover_flag_tint) != 0u)
+    {
+        // 0.19.1: the batch's colour factor (its albedo bytes, the material colour the vertex shader multiplies by).
+        const uint tint = world_detail_mode.w;
+        color_roughness.rgb *= float3(tint & 0xffu, (tint >> 8u) & 0xffu, (tint >> 16u) & 0xffu) / 255.0f;
+    }
     const float4 facing = cover_facing[layer];
     const float4 relief = cover_relief[layer];
     const uint pattern = cover_pattern[layer].x;

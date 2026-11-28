@@ -346,6 +346,66 @@ static bool btbh_gpu_lazy_environment_enabled(void) {
     return btbh_gpu_lazy_environment == 1;
 }
 
+/* ---- The prewarm's count (0.19.1, BTBHGPUSceneReport.prewarm_created_count) ---- */
+
+/* How many scopes count now (0: the wrappers read no thread-local), and each thread's innermost scope: a plain C11
+   thread-local (MSVC's __declspec(thread)), which can't fail and allocates nothing (review N1: SDL's TLS could fail, the
+   count then reading 0, and kept a block for every host thread until SDL_CleanupTLS). */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BTBH_GPU_THREAD_LOCAL __declspec(thread)
+#else
+#define BTBH_GPU_THREAD_LOCAL _Thread_local
+#endif
+static SDL_AtomicInt btbh_gpu_prewarm_scopes;
+static BTBH_GPU_THREAD_LOCAL BTBHGPUPrewarmCountScope *btbh_gpu_prewarm_scope_of_thread;
+/* The prewarms that list their creations now, on any thread (under btbh_gpu_lazy_lock): the shader names' table is
+   cleared only when none lists and no present records (review N2: one thread's end cleared another's names). */
+static uint32_t btbh_gpu_prewarm_listing_scopes;
+/* A call value btbh_gpu_lazy_recording gives while a prewarm lists its creations (BTBH_GPU_LOG_LAZY_CREATION=1) and no
+   lazy creation scope records on the thread: btbh_gpu_lazy_record prints the entry and keeps it nowhere. */
+#define BTBH_GPU_LAZY_CALL_PREWARM_LIST 0x40u
+
+static BTBHGPUPrewarmCountScope *btbh_gpu_prewarm_scope(void) {
+    if (SDL_GetAtomicInt(&btbh_gpu_prewarm_scopes) <= 0) {
+        return NULL;
+    }
+    return btbh_gpu_prewarm_scope_of_thread;
+}
+
+/* Counts a creation of `kind` in this thread's scope, if any. */
+static void btbh_gpu_prewarm_count_kind(BTBHGPULazyCreationKind kind) {
+    BTBHGPUPrewarmCountScope *scope = btbh_gpu_prewarm_scope();
+    if (scope == NULL) {
+        return;
+    }
+    switch (kind) {
+        case BTBH_GPU_LAZY_CREATION_SHADER: scope->count.shaders += 1u; break;
+        case BTBH_GPU_LAZY_CREATION_GRAPHICS_PIPELINE: scope->count.graphics_pipelines += 1u; break;
+        case BTBH_GPU_LAZY_CREATION_COMPUTE_PIPELINE: scope->count.compute_pipelines += 1u; break;
+        case BTBH_GPU_LAZY_CREATION_SAMPLER: scope->count.samplers += 1u; break;
+        case BTBH_GPU_LAZY_CREATION_TEXTURE: scope->count.textures += 1u; break;
+        case BTBH_GPU_LAZY_CREATION_BUFFER: scope->count.buffers += 1u; break;
+        case BTBH_GPU_LAZY_CREATION_TRANSFER_BUFFER: scope->count.transfer_buffers += 1u; break;
+        default: break;
+    }
+}
+
+void btbh_gpu_prewarm_count_begin(BTBHGPUWindow *window, BTBHGPUPrewarmCountScope *scope) {
+    SDL_zerop(scope);
+    scope->window = window;
+    scope->previous = btbh_gpu_prewarm_scope_of_thread;
+    scope->listing = window != NULL && btbh_gpu_lazy_environment_enabled();
+    scope->started_ticks = SDL_GetTicksNS();
+    scope->active = true;
+    btbh_gpu_prewarm_scope_of_thread = scope;
+    (void)SDL_AddAtomicInt(&btbh_gpu_prewarm_scopes, 1);
+    if (scope->listing && scope->previous == NULL) {
+        SDL_LockSpinlock(&btbh_gpu_lazy_lock);
+        btbh_gpu_prewarm_listing_scopes += 1u;
+        SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
+    }
+}
+
 static BTBHGPULazyCreationLog *btbh_gpu_lazy_log(BTBHGPUWindow *window) {
     if (window->lazy_creation == NULL) {
         window->lazy_creation = calloc(1u, sizeof(*window->lazy_creation));
@@ -450,19 +510,32 @@ void btbh_gpu_lazy_creation_end(const BTBHGPULazyCreationScope *scope) {
     btbh_gpu_lazy_call = scope->previous_call;
     btbh_gpu_lazy_in_prewarm_step = scope->previous_in_prewarm_step;
     SDL_SetAtomicPointer(&btbh_gpu_lazy_window, scope->previous_window);
-    if (scope->previous_window == NULL) {
+    /* (0.19.1: not while a prewarm lists its creations on another thread; it names its pipelines from the table.) */
+    if (scope->previous_window == NULL && btbh_gpu_prewarm_listing_scopes == 0u) {
         SDL_zeroa(btbh_gpu_lazy_shader_names);
         btbh_gpu_lazy_shader_name_next = 0u;
     }
     SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
 }
 
+/* 0.19.1: the window of this thread's prewarm count scope while it lists its creations (call
+   BTBH_GPU_LAZY_CALL_PREWARM_LIST), or NULL. */
+static BTBHGPUWindow *btbh_gpu_prewarm_listing(uint8_t *call) {
+    const BTBHGPUPrewarmCountScope *scope = btbh_gpu_prewarm_scope();
+    if (scope == NULL || !scope->listing) {
+        return NULL;
+    }
+    *call = (uint8_t)BTBH_GPU_LAZY_CALL_PREWARM_LIST;
+    return scope->window;
+}
+
 /* The window this thread's scope records (and its call, with BTBH_GPU_LAZY_CALL_IN_PREWARM_STEP set inside a step
-   the prewarm shares), or NULL: one atomic load while nothing records. */
+   the prewarm shares), or NULL: one atomic load while nothing records (two since 0.19.1: or a prewarm that lists its
+   creations, btbh_gpu_prewarm_listing). */
 #define BTBH_GPU_LAZY_CALL_IN_PREWARM_STEP 0x80u
 static BTBHGPUWindow *btbh_gpu_lazy_recording(uint8_t *call) {
     if (SDL_GetAtomicPointer(&btbh_gpu_lazy_window) == NULL) {
-        return NULL;
+        return btbh_gpu_prewarm_listing(call);
     }
     const SDL_ThreadID thread = SDL_GetCurrentThreadID();
     SDL_LockSpinlock(&btbh_gpu_lazy_lock);
@@ -470,7 +543,7 @@ static BTBHGPUWindow *btbh_gpu_lazy_recording(uint8_t *call) {
         btbh_gpu_lazy_thread == thread ? (BTBHGPUWindow *)SDL_GetAtomicPointer(&btbh_gpu_lazy_window) : NULL;
     *call = (uint8_t)(btbh_gpu_lazy_call | (btbh_gpu_lazy_in_prewarm_step ? BTBH_GPU_LAZY_CALL_IN_PREWARM_STEP : 0u));
     SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
-    return window;
+    return window != NULL ? window : btbh_gpu_prewarm_listing(call);
 }
 
 void btbh_gpu_lazy_creation_prewarm_step(bool entering) {
@@ -498,6 +571,16 @@ static void btbh_gpu_lazy_record(
     uint64_t nanoseconds,
     const char *name
 ) {
+    if (call == BTBH_GPU_LAZY_CALL_PREWARM_LIST) {
+        /* 0.19.1: a prewarm's creation, listed (BTBH_GPU_LOG_LAZY_CREATION=1); no window's log keeps it. */
+        SDL_Log(
+            "BTBH_GPU_PREWARM_MADE kind=%s ms=%.3f %s",
+            btbh_gpu_lazy_kind_names[kind],
+            (double)nanoseconds / 1000000.0,
+            name
+        );
+        return;
+    }
     BTBHGPULazyCreationLog *log = window->lazy_creation;
     BTBHGPULazyCreationEntry entry;
     SDL_zero(entry);
@@ -652,6 +735,9 @@ SDL_GPUShader *btbh_gpu_create_shader_from(
     const uint64_t started_ticks = SDL_GetTicksNS();
     SDL_GPUShader *shader = SDL_CreateGPUShader(device, info);
     btbh_gpu_count_creation(&btbh_gpu_creation_totals.shaders, started_ticks);
+    if (shader != NULL) {
+        btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_SHADER);
+    }
     uint8_t call = 0u;
     BTBHGPUWindow *window = btbh_gpu_lazy_recording(&call);
     if (window != NULL && shader != NULL) {
@@ -693,6 +779,9 @@ SDL_GPUGraphicsPipeline *btbh_gpu_create_graphics_pipeline_at(
     const uint64_t started_ticks = SDL_GetTicksNS();
     SDL_GPUGraphicsPipeline *pipeline = SDL_CreateGPUGraphicsPipeline(device, info);
     btbh_gpu_count_creation(&btbh_gpu_creation_totals.graphics_pipelines, started_ticks);
+    if (pipeline != NULL) {
+        btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_GRAPHICS_PIPELINE);
+    }
     uint8_t call = 0u;
     BTBHGPUWindow *window = btbh_gpu_lazy_recording(&call);
     if (window == NULL || pipeline == NULL) {
@@ -818,6 +907,9 @@ SDL_GPUComputePipeline *btbh_gpu_create_compute_pipeline_from(
     const uint64_t started_ticks = SDL_GetTicksNS();
     SDL_GPUComputePipeline *pipeline = SDL_CreateGPUComputePipeline(device, info);
     btbh_gpu_count_creation(&btbh_gpu_creation_totals.compute_pipelines, started_ticks);
+    if (pipeline != NULL) {
+        btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_COMPUTE_PIPELINE);
+    }
     uint8_t call = 0u;
     BTBHGPUWindow *window = btbh_gpu_lazy_recording(&call);
     if (window != NULL && pipeline != NULL) {
@@ -851,6 +943,56 @@ uint64_t btbh_gpu_lazy_creation_clock(void) {
     return btbh_gpu_lazy_recording(&call) != NULL ? SDL_GetTicksNS() : 0u;
 }
 
+uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char *call) {
+    if (scope == NULL || !scope->active) {
+        return 0u;
+    }
+    btbh_gpu_prewarm_scope_of_thread = scope->previous;
+    (void)SDL_AddAtomicInt(&btbh_gpu_prewarm_scopes, -1);
+    scope->active = false;
+    const BTBHGPUPrewarmCount *count = &scope->count;
+    if (scope->previous != NULL) {
+        BTBHGPUPrewarmCount *outer = &scope->previous->count;
+        outer->shaders += count->shaders;
+        outer->graphics_pipelines += count->graphics_pipelines;
+        outer->compute_pipelines += count->compute_pipelines;
+        outer->samplers += count->samplers;
+        outer->textures += count->textures;
+        outer->buffers += count->buffers;
+        outer->transfer_buffers += count->transfer_buffers;
+    }
+    if (scope->listing && scope->previous == NULL) {
+        SDL_LockSpinlock(&btbh_gpu_lazy_lock);
+        btbh_gpu_prewarm_listing_scopes -= 1u;
+        if (btbh_gpu_prewarm_listing_scopes == 0u && SDL_GetAtomicPointer(&btbh_gpu_lazy_window) == NULL) {
+            /* (The listed pipelines' shader names, as a lazy creation scope's end forgets them: once no prewarm lists
+               and no present records, so another thread's listing keeps its names.) */
+            SDL_zeroa(btbh_gpu_lazy_shader_names);
+            btbh_gpu_lazy_shader_name_next = 0u;
+        }
+        SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
+    }
+    const uint32_t made = count->graphics_pipelines + count->compute_pipelines + count->samplers + count->textures +
+        count->buffers;
+    if (scope->listing) {
+        SDL_Log(
+            "BTBH_GPU_PREWARM call=%s made=%u graphics_pipelines=%u compute_pipelines=%u samplers=%u textures=%u "
+            "buffers=%u shaders=%u transfer_buffers=%u ms=%.3f",
+            call != NULL ? call : "?",
+            (unsigned)made,
+            (unsigned)count->graphics_pipelines,
+            (unsigned)count->compute_pipelines,
+            (unsigned)count->samplers,
+            (unsigned)count->textures,
+            (unsigned)count->buffers,
+            (unsigned)count->shaders,
+            (unsigned)count->transfer_buffers,
+            (double)(SDL_GetTicksNS() - scope->started_ticks) / 1000000.0
+        );
+    }
+    return made;
+}
+
 SDL_GPUTexture *btbh_gpu_create_texture_at(
     SDL_GPUDevice *device,
     const SDL_GPUTextureCreateInfo *info,
@@ -858,6 +1000,9 @@ SDL_GPUTexture *btbh_gpu_create_texture_at(
 ) {
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
     SDL_GPUTexture *texture = (SDL_CreateGPUTexture)(device, info);
+    if (texture != NULL) {
+        btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_TEXTURE);
+    }
     if (started_ticks == 0u || texture == NULL) {
         return texture;
     }
@@ -903,6 +1048,9 @@ SDL_GPUSampler *btbh_gpu_create_sampler_at(
 ) {
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
     SDL_GPUSampler *sampler = (SDL_CreateGPUSampler)(device, info);
+    if (sampler != NULL) {
+        btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_SAMPLER);
+    }
     if (started_ticks == 0u || sampler == NULL) {
         return sampler;
     }
@@ -937,6 +1085,9 @@ SDL_GPUBuffer *btbh_gpu_create_buffer_at(
 ) {
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
     SDL_GPUBuffer *buffer = (SDL_CreateGPUBuffer)(device, info);
+    if (buffer != NULL) {
+        btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_BUFFER);
+    }
     if (started_ticks == 0u || buffer == NULL) {
         return buffer;
     }
@@ -970,6 +1121,9 @@ SDL_GPUTransferBuffer *btbh_gpu_create_transfer_buffer_at(
 ) {
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
     SDL_GPUTransferBuffer *buffer = (SDL_CreateGPUTransferBuffer)(device, info);
+    if (buffer != NULL) {
+        btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_TRANSFER_BUFFER);
+    }
     if (started_ticks == 0u || buffer == NULL) {
         return buffer;
     }
@@ -998,7 +1152,8 @@ void btbh_gpu_lazy_creation_call_timed(BTBHGPULazyTimedCall timed_call, uint64_t
     const uint64_t nanoseconds = SDL_GetTicksNS() - started_ticks;
     uint8_t call = 0u;
     BTBHGPUWindow *window = btbh_gpu_lazy_recording(&call);
-    if (window == NULL) {
+    /* (A prewarm's listing names creations only: its slow calls aren't kept or printed.) */
+    if (window == NULL || call == BTBH_GPU_LAZY_CALL_PREWARM_LIST) {
         return;
     }
     static const char *const names[BTBH_GPU_LAZY_CALL_COUNT] = {

@@ -14,7 +14,9 @@
  * - MUD's puddles: rougher dry than wet, never below the puddle's roughness.
  * - Still ice: the parameters' refusals, the zero values, the plates' border distance (0 on the border, never
  *   negative), a crack 1 on its line and fading below a pixel, the frost's share, the roughness between clear and
- *   frosted. */
+ *   frosted.
+ * - BATCH_TINT (0.19.1): taken by the setter, its bit in the block for its layer only, the batch's colour factor
+ *   packed for world_detail_mode.w only for a layer with the flag, and the reference's colour times that factor. */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
@@ -52,6 +54,8 @@ _Static_assert(BTBH_GPU_SCENE_SURFACE_ICE == 12 && BTBH_GPU_SCENE_SURFACE_COUNT 
 _Static_assert(BTBH_GPU_SCENE_COVER_SNOW == 0 && BTBH_GPU_SCENE_COVER_SAND == 1 && BTBH_GPU_SCENE_COVER_MUD == 2 &&
     BTBH_GPU_SCENE_COVER_PATTERN_COUNT == 3, "the patterns");
 _Static_assert(BTBH_GPU_SCENE_COVER_LAYER_COARSE == 1u, "COARSE is layer flag bit 0");
+_Static_assert(BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT == 2u, "BATCH_TINT is layer flag bit 1 (0.19.1)");
+_Static_assert(BTBH_COVER_FLAG_TINT == 4u, "the block's TINT bit");
 _Static_assert(BTBH_GPU_SCENE_COVER_LAYER_COUNT == 2u, "two layers");
 _Static_assert(sizeof(BTBHGPUCoverUniforms) == 128u, "the block is 128 bytes");
 _Static_assert(offsetof(BTBHGPUCoverUniforms, facing) == 32u && offsetof(BTBHGPUCoverUniforms, relief) == 64u &&
@@ -140,7 +144,7 @@ static void check_refusals(void) {
         changed.layers[layer].pattern = (uint8_t)BTBH_GPU_SCENE_COVER_PATTERN_COUNT;
         expect_refused(&changed, "pattern 3 is unknown");
         changed = cover;
-        changed.layers[layer].flags = 2u;
+        changed.layers[layer].flags = 4u;
         expect_refused(&changed, "flags has an unknown bit");
         changed = cover;
         changed.layers[layer].reserved[1] = 1u;
@@ -658,6 +662,73 @@ static void check_ice(void) {
     printf("ice: refusals, zero values, the plates' borders, the cracks' fade, the frost's share, the roughness\n");
 }
 
+/* 0.19.1: BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT. */
+static void check_tint(void) {
+    BTBHGPUSceneCover cover;
+    memset(&cover, 0, sizeof(cover));
+    for (uint32_t layer = 0u; layer < 2u; ++layer) {
+        cover.layers[layer].color[0] = 0.9f;
+        cover.layers[layer].color[1] = 0.8f;
+        cover.layers[layer].color[2] = 0.7f;
+        cover.layers[layer].amount = 1.0f;
+    }
+    cover.layers[1].flags = (uint8_t)(BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT | BTBH_GPU_SCENE_COVER_LAYER_COARSE);
+    char message[256];
+    message[0] = '\0';
+    assert(btbh_cover_check(&cover, message, sizeof(message)));
+    BTBHGPUCoverUniforms block;
+    btbh_cover_pack(&cover, false, &block);
+    assert(block.pattern[0][1] == 0u);
+    assert(block.pattern[1][1] == (BTBH_COVER_FLAG_TINT | BTBH_COVER_FLAG_COARSE));
+    btbh_cover_pack(&cover, true, &block);
+    assert(block.pattern[1][1] == (BTBH_COVER_FLAG_TINT | BTBH_COVER_FLAG_COARSE | BTBH_COVER_FLAG_DEBUG));
+    btbh_cover_pack(&cover, false, &block);
+    /* The batch's factor goes to world_detail_mode.w only for a layer with the flag (else 0, as before). */
+    BTBHGPUSceneGeometryBatch batch;
+    memset(&batch, 0, sizeof(batch));
+    batch.albedo_red = 200u;
+    batch.albedo_green = 100u;
+    batch.albedo_blue = 50u;
+    batch.albedo_alpha = 7u;
+    batch.flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1;
+    const uint32_t mode = btbh_cover_batch_mode(&cover, &batch, false);
+    assert(mode == 2u);
+    const uint32_t packed = btbh_cover_batch_tint(&cover, &batch, mode);
+    assert(packed == (200u | (100u << 8u) | (50u << 16u)));
+    assert(btbh_cover_batch_tint(&cover, &batch, mode | BTBH_COVER_MODE_SEE_THROUGH) == packed);
+    assert(btbh_cover_batch_tint(&cover, &batch, 1u) == 0u);
+    assert(btbh_cover_batch_tint(&cover, &batch, 0u) == 0u);
+    assert(btbh_cover_batch_tint(NULL, &batch, mode) == 0u);
+    float tint[3];
+    btbh_cover_unpack_tint(packed, tint);
+    assert(tint[0] == 200.0f / 255.0f && tint[1] == 100.0f / 255.0f && tint[2] == 50.0f / 255.0f);
+    /* The reference: well within the reach (c 1, no noise) the albedo is the layer's colour times the factor with the
+       flag; the layer's own without it, or without a tint. */
+    const float position[3] = {1.5f, 0.0f, -2.5f};
+    const float albedo[3] = {0.1f, 0.2f, 0.3f};
+    const BTBHCoverSample tinted = btbh_cover_sample_tinted(&block, 1u, position, 0.01f, up, up, albedo, 0.5f, 0.0f,
+        1.0f, 0.0f, tint);
+    assert(tinted.c == 1.0f);
+    for (int channel = 0; channel < 3; ++channel) {
+        assert(fabsf(tinted.albedo[channel] - cover.layers[1].color[channel] * tint[channel]) < 1.0e-6f);
+    }
+    const BTBHCoverSample untinted = btbh_cover_sample(&block, 1u, position, 0.01f, up, up, albedo, 0.5f, 0.0f, 1.0f,
+        0.0f);
+    const BTBHCoverSample unflagged = btbh_cover_sample_tinted(&block, 0u, position, 0.01f, up, up, albedo, 0.5f, 0.0f,
+        1.0f, 0.0f, tint);
+    for (int channel = 0; channel < 3; ++channel) {
+        assert(untinted.albedo[channel] == cover.layers[1].color[channel]);
+        assert(unflagged.albedo[channel] == cover.layers[0].color[channel]);
+    }
+    /* A white factor is the layer's colour to the bit. */
+    const float white[3] = {1.0f, 1.0f, 1.0f};
+    const BTBHCoverSample white_sample = btbh_cover_sample_tinted(&block, 1u, position, 0.01f, up, up, albedo, 0.5f,
+        0.0f, 1.0f, 0.0f, white);
+    assert(memcmp(&white_sample, &untinted, sizeof(white_sample)) == 0);
+    printf("tint: BATCH_TINT taken, its bit in its layer's block, the batch's factor packed for that layer only, the "
+           "colour times it\n");
+}
+
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     check_refusals();
@@ -667,6 +738,7 @@ int main(void) {
     check_relief_and_puddles();
     check_far_coverage();
     check_ice();
+    check_tint();
     printf("btbh_gpu_cover_test: ok\n");
     return 0;
 }

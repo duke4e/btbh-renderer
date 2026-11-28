@@ -15,6 +15,7 @@
 #define VOLUME_FIELD_INVERT 2u
 #define VOLUME_FIELD_UNLIT 4u
 #define VOLUME_FIELD_NO_LOCAL_LIGHTS 8u
+#define VOLUME_FIELD_BY_HEIGHT 16u
 #define VOLUME_CONTROL_NO_TEMPORAL 1u
 #define VOLUME_CONTROL_GLOBAL_UNLIT 2u
 #define VOLUME_CONTROL_SHADOW 4u
@@ -28,6 +29,9 @@
 #define VOLUME_CURVE_EPSILON 0.0001f
 #define VOLUME_EMPTY 0.000001f
 #define VOLUME_INVERSE_PI 0.318309886183791f
+// (Since 0.19.1) the most light a medium scatters a unit of opacity: half float's largest, so that the RGBA16F scatter
+// grid and the HDR target stay finite whatever the light scales (BTBH_VOLUME_LIGHT_LIMIT).
+#define VOLUME_LIGHT_LIMIT 65504.0f
 
 // One field (btbh_gpu_volumes.h's BTBHVolumeFieldUniforms).
 struct VolumeField
@@ -293,6 +297,64 @@ float volume_height_integral(float4 height, float y0, float dy, float length)
         return height.x * exp(e0) * length;
     }
     return height.x * exp(e0) * (1.0f - exp(-k * length)) / k;
+}
+
+// (Since 0.19.1) the global medium's share at view depth z, from 0 at start to 1 at start + ramp (a step at start
+// without a ramp): btbh_volume_haze_factor. Only asked with a start or a ramp.
+float volume_haze_factor(float start, float ramp, float z)
+{
+    if (ramp > 0.0f)
+    {
+        return saturate((z - start) / ramp);
+    }
+    return z >= start ? 1.0f : 0.0f;
+}
+
+// (Since 0.19.1) the ramp's two shares, (1 - e^-x) / x and (1 - e^-x (1 + x)) / x^2: their series below |x| 0.5,
+// where the closed forms cancel (btbh_volume_ramp_shares).
+float2 volume_ramp_shares(float x)
+{
+    if (abs(x) < 0.5f)
+    {
+        return float2(
+            1.0f + x * (-1.0f / 2.0f + x * (1.0f / 6.0f + x * (-1.0f / 24.0f + x * (1.0f / 120.0f +
+                x * (-1.0f / 720.0f + x * (1.0f / 5040.0f + x * (-1.0f / 40320.0f))))))),
+            1.0f / 2.0f + x * (-1.0f / 3.0f + x * (1.0f / 8.0f + x * (-1.0f / 30.0f + x * (1.0f / 144.0f +
+                x * (-1.0f / 840.0f + x * (1.0f / 5760.0f + x * (-1.0f / 45360.0f))))))));
+    }
+    const float e = exp(-x);
+    return float2((1.0f - e) / x, (1.0f - e * (1.0f + x)) / (x * x));
+}
+
+// (Since 0.19.1) the height fog over a ramp: btbh_volume_height_ramp_integral.
+float volume_height_ramp_integral(float4 height, float y0, float dy, float span, float c, float width)
+{
+    if (!(height.x > 0.0f) || !(span > 0.0f))
+    {
+        return 0.0f;
+    }
+    const float e0 = min(-height.z * (y0 - height.y), VOLUME_HEIGHT_EXPONENT_LIMIT);
+    const float2 shares = volume_ramp_shares(height.z * dy * span);
+    const float integral = c * span * shares.x + span * span * shares.y;
+    return height.x * exp(e0) * integral / width;
+}
+
+// (Since 0.19.1) the global medium's optical depth over a segment, shaped by the start and the ramp:
+// btbh_volume_haze_optical.
+float volume_haze_optical(float density, float4 height, float y0, float dy, float per_depth, float near_distance,
+    float length, float start, float ramp)
+{
+    const float ta = (start - near_distance) * per_depth;
+    const float width = ramp * per_depth;
+    const float a = clamp(ta, 0.0f, length);
+    const float b = clamp(ta + width, 0.0f, length);
+    float optical = density * (length - b) + volume_height_integral(height, y0 + dy * b, dy, length - b);
+    if (b > a && width > 0.0f)
+    {
+        optical += density * ((b - ta) * (b - ta) - (a - ta) * (a - ta)) / (2.0f * width);
+        optical += volume_height_ramp_integral(height, y0 + dy * a, dy, b - a, a - ta, width);
+    }
+    return optical;
 }
 
 // A field's profile integrated along a segment (the analytic tier).

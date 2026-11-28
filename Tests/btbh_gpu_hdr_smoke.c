@@ -526,10 +526,14 @@ static void check_plain_window(BTBHGPUDevice *device) {
     assert(state.highlight_ratio == 1.0f);
     assert(state.paper_white_nits == BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS);
     assert(state.fallback == BTBH_GPU_HDR_FALLBACK_NONE);
+    /* 0.19.1: nothing has changed since the claim, and no debug switch is in force. */
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_CLAIM && state.overrides == 0u);
+    assert(state.change_reserved[0] == 0u && state.change_reserved[1] == 0u);
     char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
     const uint32_t length = btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
     assert(length > 0u && length < sizeof(line) && strncmp(line, "BTBH_GPU_HDR event=claim", 24) == 0);
     assert(strstr(line, "metadata=0 (SDL 3.4.2 has no call)") != NULL);
+    assert(strstr(line, " cause=claim overrides=none") != NULL);
     printf("plain: %s\n", line);
     char tiny[8];
     assert(btbh_gpu_window_hdr_describe(smoke.window, tiny, sizeof(tiny)) == 7u && strlen(tiny) == 7u);
@@ -564,10 +568,14 @@ static void check_plain_window(BTBHGPUDevice *device) {
     settings.peak_nits = INFINITY;
     assert(btbh_gpu_window_set_hdr(smoke.window, &settings, &state) == BTBH_GPU_INVALID_ARGUMENT);
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK && state.mode == BTBH_GPU_HDR_MODE_OFF);
+    /* (A refusal changes nothing: still the claim's.) */
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_CLAIM);
 
     /* AUTO and FORCE: HDR only where this machine's swapchain offers it. */
     const bool offered = state.supported[2] != 0u || state.supported[3] != 0u;
+    const uint32_t claim_serial = state.serial;
     state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST && state.serial != claim_serial);
     printf("plain AUTO: active %u available %u fallback %u (%s)\n", state.active, state.available, state.fallback,
         state.message);
     if (!offered) {
@@ -594,6 +602,14 @@ static void check_plain_window(BTBHGPUDevice *device) {
     BTBHGPUTexture *target = btbh_gpu_window_render_target_create_ex(smoke.window, 8u, 8u,
         BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_RENDER_TARGET_FRAME_FORMAT, &texture_report);
     assert(target != NULL && target->format == smoke.window->sdr_format);
+    /* 0.19.1: in SDR a FRAME_FORMAT target is in the target format, and btbh_gpu_texture_info says so. */
+    BTBHGPUTextureInfo info;
+    assert(btbh_gpu_texture_info(target, &info) == BTBH_GPU_OK);
+    assert(info.format == state.target_format && info.format != BTBH_GPU_TEXTURE_FORMAT_INVALID);
+    assert(info.width == 8u && info.height == 8u && info.flags == BTBH_GPU_TEXTURE_INFO_RENDER_TARGET);
+    memset(&info, 0xff, sizeof(info));
+    assert(btbh_gpu_texture_info(NULL, &info) == BTBH_GPU_INVALID_ARGUMENT && info.width == 0u && info.format == 0);
+    assert(btbh_gpu_texture_info(target, NULL) == BTBH_GPU_INVALID_ARGUMENT);
     btbh_gpu_texture_destroy(target);
     btbh_gpu_window_destroy(smoke.window);
 }
@@ -847,6 +863,10 @@ static void check_encode_unavailable(BTBHGPUDevice *device) {
     assert(state.active == 0u && state.fallback == BTBH_GPU_HDR_FALLBACK_SWITCH_FAILED);
     assert(strstr(state.message, "encode is unavailable") != NULL);
     assert(strstr(line, "event=encode") != NULL);
+    /* 0.19.1: the renderer's own fall back to SDR, in the line too: its cause comes before the long reason, which the
+       line's capacity cuts here. */
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_FALLBACK);
+    assert(strstr(line, " serial=") != NULL && strstr(line, " cause=fallback overrides=simulate gpu=") != NULL);
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
     BTBHGPUCreationStats before;
     btbh_gpu_creation_stats(&before);
@@ -896,19 +916,28 @@ static void check_auto(BTBHGPUDevice *device) {
     uint8_t *sdr = read_rgba8(&smoke);
     BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
     assert(state.active == 1u && state.peak_nits == 1000.0f && state.paper_white_nits == 203.0f);
+    /* 0.19.1: the host's own change; BTBH_GPU_HDR_SIMULATE is a debug switch in force. */
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST && state.overrides == BTBH_GPU_HDR_OVERRIDE_SIMULATE);
+    const uint32_t host_serial = state.serial;
     frame(&smoke, &post);
     BTBHGPUPlatformSnapshot snapshot;
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST && state.serial == host_serial);
 
     smoke.window->hdr_simulate_os_sdr = true;
     push_hdr_event(&smoke);
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
     assert(state.active == 1u && state.available == 0u && state.fallback == BTBH_GPU_HDR_FALLBACK_PENDING);
+    /* 0.19.1: the SDL event is the latest change from the poll that saw it. */
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_SYSTEM && state.serial != host_serial);
     frame(&smoke, &post);
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
     assert(state.active == 0u && state.fallback == BTBH_GPU_HDR_FALLBACK_OS_SDR);
     assert(state.mode == BTBH_GPU_HDR_MODE_AUTO);
+    /* (The frame start's switch the event led to is the system's too.) */
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_SYSTEM);
     uint8_t *after = read_rgba8(&smoke);
     assert(memcmp(sdr, after, smoke.width * smoke.height * 4u) == 0);
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
@@ -923,8 +952,67 @@ static void check_auto(BTBHGPUDevice *device) {
     frame(&smoke, &post);
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
     assert(state.active == 1u && state.fallback == BTBH_GPU_HDR_FALLBACK_NONE);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_SYSTEM);
     (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
+    assert(strstr(line, " cause=system overrides=simulate") != NULL);
     printf("auto, OS back to HDR: %s\n", line);
+
+    /* 0.19.1: an SDL event that changes nothing SDL reports, then the host's own set_hdr (a change of nits) before the
+       next frame: the frame start finds nothing else changed, so the state stays the host's (its serial set_hdr's), not
+       the event's. */
+    push_hdr_event(&smoke);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_SYSTEM);
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 250.0f, 1000.0f);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST);
+    const uint32_t nits_serial = state.serial;
+    frame(&smoke, &post);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST && state.serial == nits_serial && state.active == 1u);
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK);
+
+    /* 0.19.1 (review L2): an event that does change what SDL reports (the simulated display turns SDR), then a set_hdr
+       of nits alone, which doesn't ask SDL: the frame start finds the change and switches to SDR, so the state is the
+       system's, with a serial after set_hdr's (and the next poll reports it). */
+    smoke.window->hdr_simulate_os_sdr = true;
+    push_hdr_event(&smoke);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 250.0f, 1000.0f);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST && state.active == 1u);
+    const uint32_t nits_only_serial = state.serial;
+    frame(&smoke, &post);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_SYSTEM && state.serial != nits_only_serial);
+    assert(state.active == 0u && state.fallback == BTBH_GPU_HDR_FALLBACK_OS_SDR);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
+    /* (Back to HDR, as the system's.) */
+    smoke.window->hdr_simulate_os_sdr = false;
+    push_hdr_event(&smoke);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
+    frame(&smoke, &post);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.active == 1u && state.change_cause == BTBH_GPU_HDR_CAUSE_SYSTEM);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK);
+    /* The same event, then a set_hdr that changes the mode (FORCE), which asks SDL: the frame start finds nothing new,
+       so the state stays the host's, its serial set_hdr's. FORCE keeps HDR on the composition the display offers. */
+    smoke.window->hdr_simulate_os_sdr = true;
+    push_hdr_event(&smoke);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_FORCE, 250.0f, 1000.0f);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST && state.active == 1u && state.available == 0u);
+    const uint32_t mode_serial = state.serial;
+    frame(&smoke, &post);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST && state.serial == mode_serial && state.active == 1u);
+    printf("auto, an event that changes SDL's answer: after a set_hdr of nits the system's (a new serial), after one "
+           "of the mode the host's (its serial)\n");
+    /* (Back to AUTO on an HDR display.) */
+    smoke.window->hdr_simulate_os_sdr = false;
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
+    assert(state.active == 1u);
+    assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK);
 
     /* No event (SDL's answer changes silently, as Wine's lists may): hdr_state sees it (a new serial, PENDING) and the
        next frame switches; with no call at all, the frame start's re-check a second later. */
@@ -935,20 +1023,49 @@ static void check_auto(BTBHGPUDevice *device) {
     smoke.window->hdr_simulate_os_sdr = true;
     assert(btbh_gpu_window_hdr_state(smoke.window, &quiet) == BTBH_GPU_OK);
     assert(quiet.serial != quiet_serial && quiet.active == 1u && quiet.fallback == BTBH_GPU_HDR_FALLBACK_PENDING);
+    assert(quiet.change_cause == BTBH_GPU_HDR_CAUSE_RECHECK);
     frame(&smoke, &post);
     assert(btbh_gpu_window_hdr_state(smoke.window, &quiet) == BTBH_GPU_OK);
     assert(quiet.active == 0u && quiet.fallback == BTBH_GPU_HDR_FALLBACK_OS_SDR);
+    assert(quiet.change_cause == BTBH_GPU_HDR_CAUSE_RECHECK);
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
     smoke.window->hdr_simulate_os_sdr = false;
     frame(&smoke, &post);
     SDL_Delay(1100u);
     frame(&smoke, &post);
     assert(btbh_gpu_window_hdr_state(smoke.window, &quiet) == BTBH_GPU_OK && quiet.active == 1u);
+    assert(quiet.change_cause == BTBH_GPU_HDR_CAUSE_RECHECK);
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
     (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
     printf("auto, no event: PENDING seen by hdr_state, SDR at the next frame, HDR again by the re-check: %s\n", line);
     free(sdr);
     free(after);
+    btbh_gpu_window_destroy(smoke.window);
+}
+
+/* 0.19.1: the debug switches that override the host's settings, in the state's overrides. BTBH_GPU_HDR=off over a
+   simulated HDR10 display: the host's AUTO is kept but the window stays SDR (an option row should say so). */
+static void check_overrides(BTBHGPUDevice *device) {
+    set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
+    set_env("BTBH_GPU_HDR", "off");
+    set_env("BTBH_GPU_HDR_NITS", "300,600");
+    SmokeWindow smoke = open_window(device, "HDR smoke: overrides", true);
+    set_env("BTBH_GPU_HDR_SIMULATE", NULL);
+    set_env("BTBH_GPU_HDR", NULL);
+    set_env("BTBH_GPU_HDR_NITS", NULL);
+    BTBHGPUWindowHDRState state;
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    const uint8_t all = (uint8_t)(BTBH_GPU_HDR_OVERRIDE_MODE | BTBH_GPU_HDR_OVERRIDE_NITS |
+        BTBH_GPU_HDR_OVERRIDE_SIMULATE);
+    assert(state.overrides == all && state.change_cause == BTBH_GPU_HDR_CAUSE_CLAIM);
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    assert(state.overrides == all && state.mode == BTBH_GPU_HDR_MODE_OFF && state.active == 0u);
+    assert(state.paper_white_nits == 300.0f && state.peak_nits == 600.0f);
+    assert(state.change_cause == BTBH_GPU_HDR_CAUSE_HOST);
+    char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
+    (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
+    assert(strstr(line, " cause=host overrides=mode,nits,simulate") != NULL);
+    printf("overrides: %s\n", line);
     btbh_gpu_window_destroy(smoke.window);
 }
 
@@ -967,11 +1084,25 @@ static void check_copies(BTBHGPUDevice *device) {
         BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
     assert(frame_target != NULL && frame_target->format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
     assert(sdr_target != NULL && sdr_target->format == smoke.window->sdr_format);
+    /* 0.19.1: btbh_gpu_texture_info says which format each target got (v2's pause backdrop). */
+    BTBHGPUTextureInfo target_info;
+    assert(btbh_gpu_texture_info(frame_target, &target_info) == BTBH_GPU_OK);
+    assert(target_info.format == BTBH_GPU_TEXTURE_FORMAT_RGBA16_FLOAT && target_info.format == state.frame_format);
+    assert(target_info.width == smoke.width && target_info.height == smoke.height && target_info.layer_count == 0u);
+    assert(target_info.mip_count == 1u && target_info.flags == BTBH_GPU_TEXTURE_INFO_RENDER_TARGET);
+    assert(target_info.reserved[0] == 0u && target_info.reserved[1] == 0u);
+    assert(btbh_gpu_texture_info(sdr_target, &target_info) == BTBH_GPU_OK);
+    assert(target_info.format == state.target_format && target_info.format != BTBH_GPU_TEXTURE_FORMAT_RGBA16_FLOAT);
+    assert(target_info.flags == BTBH_GPU_TEXTURE_INFO_RENDER_TARGET);
 
     BTBHGPUSceneReport report;
     assert(present_scene(&smoke, &post, &report) == BTBH_GPU_OK);
     BTBHGPUTexture *capture = btbh_gpu_window_capture_pending_scene_texture(smoke.window, &texture_report);
     assert(capture != NULL && capture->format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    assert(btbh_gpu_texture_info(capture, &target_info) == BTBH_GPU_OK);
+    assert(target_info.format == BTBH_GPU_TEXTURE_FORMAT_RGBA16_FLOAT);
+    printf("texture info: frame-format target and capture RGBA16_FLOAT, render target format %d, flags %u\n",
+        (int)state.target_format, (unsigned)target_info.flags);
     assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, frame_target, &texture_report) == BTBH_GPU_OK);
     assert(present_scene(&smoke, &post, &report) == BTBH_GPU_OK);
     assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, sdr_target, &texture_report) == BTBH_GPU_OK);
@@ -1208,6 +1339,7 @@ int main(void) {
     check_toggle(device);
     check_frame_nits(device);
     check_auto(device);
+    check_overrides(device);
     check_encode_unavailable(device);
     check_copies(device);
     check_tail(device);

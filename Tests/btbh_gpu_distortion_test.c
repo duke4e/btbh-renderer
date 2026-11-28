@@ -73,6 +73,14 @@ typedef struct OldReport {
     uint8_t upscale_reserved[3];
 } OldReport;
 _Static_assert(sizeof(OldReport) == sizeof(BTBHGPUSceneReport), "the report keeps its size");
+#if UINTPTR_MAX == 0xffffffffffffffffu
+/* 0.19.1: prewarm_created_count in what was the tail padding, after the two reserved bytes; still 560 bytes. */
+_Static_assert(offsetof(BTBHGPUSceneReport, prewarm_created_count) == 556u, "prewarm_created_count at 556");
+_Static_assert(sizeof(BTBHGPUSceneReport) == 560u, "the report is 560 bytes on 64-bit");
+#endif
+#if !defined(BTBH_GPU_HAS_PREWARM_CREATED_COUNT)
+#error "BTBH_GPU_HAS_PREWARM_CREATED_COUNT"
+#endif
 
 static BTBHGPUSceneDistortionSource ring(float radius, float width, float strength) {
     BTBHGPUSceneDistortionSource source;

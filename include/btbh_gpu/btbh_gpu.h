@@ -197,8 +197,9 @@ typedef struct BTBHGPUPlatformSnapshot {
     uint8_t cursor_visible;
     /* 1 (since 0.17.0, RFC 0017) when, since the last btbh_gpu_window_poll_events, SDL reported an HDR change, the
        window moved to another display, the renderer switched the window's HDR or fell back to SDR, or (AUTO) its
-       re-check found what SDL reports changed: read btbh_gpu_window_hdr_state. Raised in every mode, OFF included
-       (an option row can show whether HDR is available). A change of nits alone doesn't raise it. */
+       re-check found what SDL reports changed: read btbh_gpu_window_hdr_state (since 0.19.1 its change_cause says
+       which). Raised in every mode, OFF included (an option row can show whether HDR is available). A change of nits
+       alone doesn't raise it. */
     uint8_t hdr_changed;
     uint8_t reserved[4];
 } BTBHGPUPlatformSnapshot;
@@ -1404,10 +1405,12 @@ enum {
      * premultiplied colour * T + alpha * S, additive colour * T, multiplied lerp(1, colour, T) (a filter fades into the
      * fog in front of it), S and T the volumes' in-scatter and transmittance between the camera and the fragment, from
      * the view's grid at the fragment's depth, or at QUALITY_ANALYTIC the media in closed form. On
-     * a frame without volumes the bit changes nothing (to the byte); with them the batch draws with the shader's
+     * a frame without volumes (an empty frame of a setting included, since 0.19.1) the bit changes nothing (to the
+     * byte); with them the batch draws with the shader's
      * _volumes variant (production_particle_lit_volumes.frag, its _2d_shadows_volumes and _unshadowed_volumes siblings,
      * production_model_unlit_volumes.frag) on pipelines of its own, which btbh_gpu_window_scene_prewarm makes for a
-     * batch with the bit while volumes are set. Refused (the present fails with BTBH_GPU_INVALID_ARGUMENT, naming the
+     * batch with the bit while volumes are set (since 0.19.1, with BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES, for every
+     * batch that could take them). Refused (the present fails with BTBH_GPU_INVALID_ARGUMENT, naming the
      * batch) on a batch drawn in the opaque pass. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES = 1u << 1,
     /* The batch takes the window's first (COVER_0) or second (COVER_1) cover layer where its faces turn up
@@ -1416,11 +1419,14 @@ enum {
      * static, skinned and lifted, with or without a world detail or a table. The cover is laid in the world: on
      * anything that moves its noise slides, and it stays on whatever faces up. Without a layer set, or with that
      * layer's amount 0, the bit changes nothing (to the byte). Refused (the present fails with
-     * BTBH_GPU_INVALID_ARGUMENT, naming the batch): both bits; a LIT_PARTICLE or REFRACT batch (their shaders draw no
-     * material); a batch the fast unlit shader draws (unlit, drawn in the transparent pass, no surface variant, no
-     * world detail with a texture, no table with map_layers). While its layer is on, the batch draws with the cover
-     * variant of the scene fragment shader (see btbh_gpu_window_scene_set_cover); while it is off, with the shaders
-     * and pipelines it has without the bit. btbh_gpu_window_scene_prewarm makes both for a batch with a bit. */
+     * BTBH_GPU_INVALID_ARGUMENT, naming the batch): both bits. Ignored (since 0.19.1; 0.18.0 refused them) on a batch
+     * that can't take a cover: a LIT_PARTICLE or REFRACT batch (their shaders draw no material), and a batch the fast
+     * unlit shader would draw (unlit, drawn in the transparent pass, no surface variant, no world detail with a
+     * texture, no table with map_layers; under the radiance cascades too). Such a batch draws, joins runs and is
+     * prewarmed as without the bits, both bits included, so a template's bit may stay on every kind. While its layer is
+     * on, a batch that takes it draws with the cover variant of the scene fragment shader (see
+     * btbh_gpu_window_scene_set_cover); while it is off, with the shaders and pipelines it has without the bit.
+     * btbh_gpu_window_scene_prewarm makes both for a batch with a bit. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 = 1u << 2,
     BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 = 1u << 3
 };
@@ -1952,6 +1958,15 @@ typedef struct BTBHGPUSceneReport {
        distortion pass ran. */
     uint8_t distortion_sources_drawn;
     uint8_t upscale_reserved[2];
+    /* Since 0.19.1, in what was the report's tail padding (it keeps its 560 bytes on 64-bit), asked for by Be The Bullet
+       Hell v2: in a prewarm's report (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its
+       _view form), the GPU objects the call made: graphics and compute pipelines, samplers, textures and buffers (not
+       the shaders it loaded for its pipelines and released, nor upload buffers). 0 when it found everything made
+       already (a second call with the same arguments): above 0, the call covered something new. A call that fails part
+       way counts what it made before; a present's report has 0. With BTBH_GPU_LOG_LAZY_CREATION=1 a prewarm prints a
+       line for each creation as it makes it ("BTBH_GPU_PREWARM_MADE kind=... ms=..." and the lazy creation log's name;
+       no window's log keeps them) and one with the counts by kind ("BTBH_GPU_PREWARM call=... made=..."). */
+    uint32_t prewarm_created_count;
 } BTBHGPUSceneReport;
 
 typedef struct BTBHGPUFrameTelemetrySample {
@@ -2112,11 +2127,44 @@ typedef struct BTBHGPUWindowHDRSettings {
 #define BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS 203.0f
 #define BTBH_GPU_HDR_DEFAULT_PEAK_NITS 1000.0f
 
+/* What made the state's latest change, its serial (BTBHGPUWindowHDRState.change_cause, since 0.19.1). */
+typedef enum BTBHGPUHDRChangeCause {
+    BTBH_GPU_HDR_CAUSE_CLAIM = 0,      /* the claim: nothing has changed since */
+    /* btbh_gpu_window_set_hdr: a mode, composition or nits change the host made (a switch it asked for that fell back
+       to SDR included: fallback and message say why). */
+    BTBH_GPU_HDR_CAUSE_HOST = 1,
+    /* An SDL event: the OS's HDR state changed, or the window moved to another display. Set at the
+       btbh_gpu_window_poll_events that saw the event (with a new serial and hdr_changed), and kept by what the next
+       frame's start makes of it (an AUTO switch, or what SDL then reports). A set_hdr between that poll and the frame
+       start makes the state HOST. The frame start then takes SYSTEM again, with another serial, only if the event
+       changed what SDL reports and the set_hdr didn't ask SDL: a set_hdr that changes the mode or composition asks it
+       (the state stays HOST, its serial set_hdr's), one of nits alone doesn't. */
+    BTBH_GPU_HDR_CAUSE_SYSTEM = 2,
+    /* The renderer fell back to SDR on its own: the swapchain lost its HDR composition, swapchain acquires kept failing
+       (fallback LOST), or the HDR encode couldn't be made (SWITCH_FAILED, "The HDR encode is unavailable ..."). */
+    BTBH_GPU_HDR_CAUSE_FALLBACK = 3,
+    /* The renderer's own re-check found what SDL reports changed with no event: AUTO's frame-start re-check (once a
+       second, every frame while a change is pending), with the switch it makes, or btbh_gpu_window_hdr_state. */
+    BTBH_GPU_HDR_CAUSE_RECHECK = 4
+} BTBHGPUHDRChangeCause;
+
+/* BTBHGPUWindowHDRState.overrides (since 0.19.1): the debug switches that override what the host asks for. */
+enum {
+    /* BTBH_GPU_HDR sets the mode and composition: the host's (set_hdr's) are kept but don't take effect, and the
+       state's mode is the switch's. */
+    BTBH_GPU_HDR_OVERRIDE_MODE = 1u << 0,
+    /* BTBH_GPU_HDR_NITS sets paper white and peak: the host's nits don't take effect. */
+    BTBH_GPU_HDR_OVERRIDE_NITS = 1u << 1,
+    /* BTBH_GPU_HDR_SIMULATE runs the HDR path with the real swapchain left SDR: the screen shows SDR. */
+    BTBH_GPU_HDR_OVERRIDE_SIMULATE = 1u << 2
+};
+
 /* What the window can do and is doing. 224 bytes on 64-bit: serial 0, composition 4, swapchain_format 8,
    frame_format 12, target_format 16, mode 20, active 21, available 22, os_hdr_enabled 23, supported 24, under_wine 28,
    relative_luminance 29, metadata_set 30, fallback 31, sdr_white_level 32, hdr_headroom 36, display_sdr_white_nits 40,
    display_peak_nits 44, paper_white_nits 48, peak_nits 52, highlight_ratio 56, switch_count 60,
-   last_switch_milliseconds 64, display_id 72, reserved 76, message 96. */
+   last_switch_milliseconds 64, display_id 72, change_cause 76, overrides 77, change_reserved 78, reserved 80,
+   message 96. */
 typedef struct BTBHGPUWindowHDRState {
     uint32_t serial;                           /* from 1; changes whenever anything below changes, when seen */
     BTBHGPUSwapchainComposition composition;   /* in use: SDR, or one of the HDR compositions */
@@ -2152,7 +2200,15 @@ typedef struct BTBHGPUWindowHDRState {
     uint32_t switch_count;                     /* composition switches since the claim */
     double last_switch_milliseconds;           /* the last switch's CPU time (SDL waits for the GPU in it) */
     uint32_t display_id;                       /* SDL_GetDisplayForWindow */
-    uint32_t reserved[5];
+    /* Since 0.19.1, in what was the first reserved word (the state keeps its 224 bytes): what made the latest change
+       (BTBHGPUHDRChangeCause). Read it when BTBHGPUPlatformSnapshot.hdr_changed is 1 to tell the host's own set_hdr
+       from an SDL event, the renderer's fallback or its re-check; or compare serial with the one set_hdr returned. */
+    uint8_t change_cause;
+    /* Since 0.19.1: BTBH_GPU_HDR_OVERRIDE_* bits, the debug switches in force (read at the claim); 0 without any. With
+       BTBH_GPU_HDR_OVERRIDE_MODE an HDR option does nothing: show it as overridden. */
+    uint8_t overrides;
+    uint8_t change_reserved[2];
+    uint32_t reserved[4];
     char message[128];                         /* the last refusal or fallback, in words; empty otherwise */
 } BTBHGPUWindowHDRState;
 
@@ -2189,9 +2245,11 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
 /* Writes the window's HDR line into `buffer`, NUL-terminated and truncated to capacity - 1, and returns the characters
    written (0 for NULL arguments). For the host's own log. With BTBH_GPU_HDR_LOG=1 the renderer prints the same line
    through SDL_Log at the claim and at every change; it prints a fall back to SDR the host didn't ask for (event lost or
-   encode) always. One line of key=value fields: event, serial, gpu, wine, simulate,
-   display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode, composition, swapchain, colorspace,
-   frame, target, paper, peak, P, metadata, fallback (with reason="..." when not none), switch_ms. */
+   encode) always. One line of key=value fields: event, serial, cause and overrides (since 0.19.1: the state's
+   change_cause as claim, host, system, fallback or recheck; overrides as none, or mode, nits, simulate joined by
+   commas), gpu, wine, simulate, display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode,
+   composition, swapchain, colorspace, frame, target, paper, peak, P, metadata, fallback (with reason="..." when not
+   none), switch_ms. */
 #define BTBH_GPU_HDR_DESCRIBE_CAPACITY 512u
 uint32_t btbh_gpu_window_hdr_describe(
     BTBHGPUWindow *window,
@@ -2200,6 +2258,8 @@ uint32_t btbh_gpu_window_hdr_describe(
 );
 /* Defined when the HDR declarations above exist (since 0.17.0). */
 #define BTBH_GPU_HAS_HDR_OUTPUT 1
+/* Defined when BTBHGPUWindowHDRState has change_cause (BTBHGPUHDRChangeCause) and overrides (since 0.19.1). */
+#define BTBH_GPU_HAS_HDR_CHANGE_CAUSE 1
 /* The single-pad view: the snapshot of the roster's lowest occupied slot (see
  * BTBH_GPU_GAMEPAD_CAPACITY), all zeros without a pad. It falls over to the next pad when that one
  * leaves; btbh_gpu_window_gamepad_snapshot_at holds one pad per player. */
@@ -2348,6 +2408,42 @@ BTBHGPUTexture *btbh_gpu_window_render_target_create_ex(
     BTBHGPUTextureReport *report
 );
 void btbh_gpu_texture_destroy(BTBHGPUTexture *texture);
+
+/* A texture's description (btbh_gpu_texture_info, since 0.19.1, asked for by Be The Bullet Hell v2: which format its
+   pause backdrop got). 32 bytes, no pointer: width 0, height 4, layer_count 8, mip_count 12, format 16, flags 20,
+   reserved 24. */
+typedef struct BTBHGPUTextureInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t layer_count;           /* 0: a 2D texture; else a 2D array texture of this many layers */
+    uint32_t mip_count;
+    /* RGBA8_UNORM, RGBA8_SRGB, BGRA8_UNORM, BGRA8_SRGB, RGB10A2_UNORM or RGBA16_FLOAT; INVALID for a format outside
+       BTBHGPUTextureFormat (a heightfield's 32-bit float, a font atlas's one channel). A render target is in the
+       window's target format, or with BTBH_GPU_RENDER_TARGET_FRAME_FORMAT in its frame format at the call
+       (RGBA16_FLOAT while HDR was on): this says which it got. */
+    BTBHGPUTextureFormat format;
+    uint32_t flags;                 /* BTBH_GPU_TEXTURE_INFO_* bits */
+    uint32_t reserved[2];           /* 0 */
+} BTBHGPUTextureInfo;
+
+/* BTBHGPUTextureInfo.flags (since 0.19.1). */
+enum {
+    /* A colour target: a render target (btbh_gpu_window_render_target_create, _ex) or a capture
+       (btbh_gpu_window_capture_pending_scene_texture), which scenes, copies and the canvas can draw into. */
+    BTBH_GPU_TEXTURE_INFO_RENDER_TARGET = 1u << 0,
+    /* A heightfield (btbh_gpu_window_heightfield_create). */
+    BTBH_GPU_TEXTURE_INFO_HEIGHTFIELD = 1u << 1
+};
+
+/* Fills `info` with what the texture is: its size, layers, mips, format and kind. It reads the renderer's own record
+   and touches no GPU state: any thread, at any time while the texture lives. NULL texture or info:
+   BTBH_GPU_INVALID_ARGUMENT, with info (when not NULL) zeroed. */
+BTBHGPUResult btbh_gpu_texture_info(
+    const BTBHGPUTexture *texture,
+    BTBHGPUTextureInfo *info
+);
+/* Defined when btbh_gpu_texture_info and BTBHGPUTextureInfo exist (since 0.19.1). */
+#define BTBH_GPU_HAS_TEXTURE_INFO 1
 BTBHGPUFont *btbh_gpu_window_font_load(
     BTBHGPUWindow *window,
     const char *path,
@@ -2862,7 +2958,8 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
    size of 0 return BTBH_GPU_INVALID_ARGUMENT. A shader that can't be loaded, or a pipeline the device refuses,
    returns the present's error with the path or SDL's message; what was made before it stays. On success the
    report holds drawable_width/height, batch_count, prepared_geometry_count and upscale_mode (what the frames will
-   run: FSR 1 where FSR 3 is unavailable); its timings stay 0. */
+   run: FSR 1 where FSR 3 is unavailable); its timings stay 0. Since 0.19.1 its prewarm_created_count says how many GPU
+   objects the call made (0: it covered nothing new). */
 BTBHGPUResult btbh_gpu_window_scene_prewarm(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -2887,6 +2984,8 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
 );
 /* Defined when btbh_gpu_window_scene_prewarm exists (since 0.7.0). */
 #define BTBH_GPU_HAS_SCENE_PREWARM 1
+/* Defined when BTBHGPUSceneReport.prewarm_created_count exists (since 0.19.1). */
+#define BTBH_GPU_HAS_PREWARM_CREATED_COUNT 1
 // The primary directional shadow map's size in texels (256-8192 each way; by default 2048 x 2048), for
 // a light-space region that isn't square. Taken at the next scene presented (the map is made anew).
 uint8_t btbh_gpu_window_scene_set_directional_shadow_size(
@@ -2993,7 +3092,7 @@ BTBHGPUResult btbh_gpu_window_scene_render_to_target(
    Refusals: btbh_gpu_window_scene_prewarm's, and a target btbh_gpu_window_scene_render_to_target refuses (NULL,
    another window's, not a render target, an array), with BTBH_GPU_INVALID_ARGUMENT. On success the report holds
    drawable_width/height (the target's size), batch_count, prepared_geometry_count and upscale_mode (what the
-   renders will run); its timings stay 0. */
+   renders will run); its timings stay 0, and (since 0.19.1) prewarm_created_count is what the call made. */
 BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target(
     BTBHGPUWindow *window,
     BTBHGPUTexture *target,
@@ -3507,7 +3606,14 @@ typedef enum BTBHGPUSceneCoverPattern {
 /* BTBHGPUSceneCoverLayer.flags. */
 enum {
     /* One octave of noise and no relief (bump is ignored): about half the cost, for a Deck-class preset. */
-    BTBH_GPU_SCENE_COVER_LAYER_COARSE = 1u << 0
+    BTBH_GPU_SCENE_COVER_LAYER_COARSE = 1u << 0,
+    /* Since 0.19.1 (asked for by Be The Bullet Hell v2): the layer's colour is multiplied by each batch's colour factor
+       (BTBHGPUSceneGeometryBatch.albedo_red, _green and _blue over 255, the factor the scene shader multiplies the
+       batch's albedo by), so one layer follows each surface's tint (a biome's mood) instead of the host scaling the
+       layer per frame. The instance's and the vertices' colours don't tint it, nor does the albedo texture. A batch
+       whose factor is white (255, 255, 255) draws as without the flag. Draws with the same cover variants and
+       pipelines; needs this release's cover shaders (older ones ignore the flag and draw the layer's own colour). */
+    BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT = 1u << 1
 };
 
 /* One cover layer. 64 bytes, no pointer (the same on 32-bit): color 0, amount 12, slope_degrees 16, edge_degrees 20,
@@ -3585,6 +3691,8 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    BTBH_GPU_SCENE_COVER_LAYER_COARSE and BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 and _1 exist (RFC 0020 phase 1, since
    0.18.0). */
 #define BTBH_GPU_SCENE_HAS_COVER 1
+/* Defined when BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT exists (since 0.19.1). */
+#define BTBH_GPU_SCENE_HAS_COVER_BATCH_TINT 1
 
 /* Lit volumes (RFC 0019 phase 1, asked for by Be The Bullet Hell v2 and CHIMERA, after IO Interactive's Smolder): fog,
    height fog, media the game shapes with a texture over the world (fog of war, gas) and up to 128 small analytic volumes
@@ -3623,8 +3731,15 @@ enum {
     /* Each frame afresh: no history and no jitter (captures, tests, a scripted shot). */
     BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL = 1u << 0,
     /* The global medium (uniform and height fog) takes no light: its emission only. */
-    BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT = 1u << 1
-    /* (Bit 2 and up: refused.) */
+    BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT = 1u << 1,
+    /* (Bit 2: refused; it was the first 0.19.0 build's composite fold, removed.) */
+    /* Since 0.19.1 (asked for by Be The Bullet Hell v2): a prewarm (btbh_gpu_window_scene_prewarm, _prewarm_views) with
+       the volumes set also makes the IN_VOLUMES variants' pipelines of every batch that could take them, with
+       BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES or not: a lit particle not skinned, and a batch the fast unlit shader
+       draws in the transparent pass. So a game that sets the bit on some draws of a kind needs no template with it.
+       Presents ignore it. */
+    BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES = 1u << 3
+    /* (Bit 4 and up: refused.) */
 };
 
 /* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
@@ -3674,7 +3789,7 @@ typedef struct BTBHGPUSceneVolume {
     float emission[3];
     float emission_falloff;   /* 0..1: the emission times 1 - emission_falloff * r (1: strongest at the core) */
     float noise_offset[3];    /* where the noise is read from, moved by the host (wind, rise, churn) */
-    float light_scale;        /* scales the light it scatters, not its emission (0: 1), >= 0 */
+    float light_scale;        /* scales the light it scatters, not its emission (0: 1), >= 0 (limited: see Light) */
     uint8_t shape;            /* BTBHGPUSceneVolumeShape */
     uint8_t flags;            /* BTBH_GPU_SCENE_VOLUME_* */
     uint16_t reserved16;      /* 0 */
@@ -3690,13 +3805,20 @@ enum {
     BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW = 1u << 0,
     BTBH_GPU_SCENE_VOLUME_FIELD_INVERT = 1u << 1,           /* 1 - the texel (a "revealed" texture as it is) */
     BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT = 1u << 2,            /* no light: its emission only, the game's own colour */
-    BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS = 1u << 3   /* the sun and the sky only */
+    BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS = 1u << 3,  /* the sun and the sky only */
+    /* Since 0.19.1 (asked for by Be The Bullet Hell v2): the density counts per unit of height a ray crosses, not per
+       unit of its length (the extinction times the ray direction's |y|), so a ray takes the same from the field
+       whatever its angle, as it would from a stack of horizontal sheets of the field's profile: each sheet at height y,
+       dy thick, takes density * texel * profile(y) * dy of optical depth from any ray that crosses it, at bottom, top
+       and the soft top alike. The fog of war then fogs the screen's top, where rays run flatter and longer, no more
+       than its middle. With ALONG_VIEW the texel is still read where the ray meets anchor_height. */
+    BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT = 1u << 4
 };
 
 /* A medium the game shapes with a texture over the world's x and z. 112 bytes on 64-bit: texture 0, previous_texture 8,
    world_rect 16, bottom 32, top 36, top_softness 40, density 44, profile_exponent 48, albedo 52, phase_g 64, emission 68,
    anchor_height 80, noise_offset 84, noise_strength 96, noise_frequency 100, write_blend 104, channel 108, flags 109,
-   reserved 110. Zeroed (density 0): no field. */
+   light_scale_256 110 (reserved until 0.19.1). Zeroed (density 0): no field. */
 typedef struct BTBHGPUSceneVolumeField {
     /* A linear RGBA8 2D texture of this window (btbh_gpu_window_texture_create_rgba8_ex, BTBH_GPU_TEXTURE_COLOR_SPACE_
        LINEAR), borrowed: btbh_gpu_texture_destroy of it drops the field from the window's setting (of
@@ -3725,11 +3847,16 @@ typedef struct BTBHGPUSceneVolumeField {
     float write_blend;        /* 0..1: how far the field has moved from previous_texture to texture (ignored without it) */
     uint8_t channel;          /* 0..3: the texel's r, g, b or a */
     uint8_t flags;            /* BTBH_GPU_SCENE_VOLUME_FIELD_* */
-    uint8_t reserved[2];      /* 0 */
+    /* Since 0.19.1 (was reserved, 0): scales the light the field scatters, not its emission, by light_scale_256 / 256
+       (0: 1, as before; 512 twice, 64 a quarter; up to 256 times): a palette's dark albedo can light up without leaving
+       0..1. The scattered light stops at its limit (btbh_gpu_window_scene_set_volumes, Light). Not refused when not 0
+       (0.19.0 refused reserved unless 0): zero the field. */
+    uint16_t light_scale_256;
 } BTBHGPUSceneVolumeField;
 
 /* What the window's scene presents draw as volumes (btbh_gpu_window_scene_set_volumes). 328 bytes on 64-bit: quality 0,
-   flags 1, grid_width 2, grid_depth 4, reserved16 6, near_distance 8, far_distance 12, slice_curve 16, temporal_blend 20,
+   flags 1, grid_width 2, grid_depth 4, global_start 6, global_ramp 7 (reserved16 until 0.19.1), near_distance 8,
+   far_distance 12, slice_curve 16, temporal_blend 20,
    maximum_opacity 24, reactive_scale 28, global_albedo 32, global_density 44, global_emission 48, global_phase_g 60,
    height_density 64, height_base 68, height_falloff 72, sky_scale 76, local_light_scale 80, cascade_scale 84,
    cascade_height 88, volume_count 92, volumes 96, fields 104 and 216. Zeroed: QUALITY_OFF. */
@@ -3738,7 +3865,22 @@ typedef struct BTBHGPUSceneVolumes {
     uint8_t flags;              /* BTBH_GPU_SCENE_VOLUMES_* */
     uint16_t grid_width;        /* froxels across, 16..256 (0: the quality's); the grid's rows follow the render aspect */
     uint16_t grid_depth;        /* slices, 8..128 (0: the quality's) */
-    uint16_t reserved16;        /* 0 */
+    /* Since 0.19.1 (asked for by Be The Bullet Hell v2, so that its volumes can carry the distance haze; was
+       reserved16, 0): the global medium (global_density and the height fog) starts at view depth
+       far_distance * global_start / 255 and rises linearly from nothing to its full density over the next
+       far_distance * global_ramp / 255 of view depth (0: at once), at every quality, ANALYTIC and the IN_VOLUMES
+       variants included. Both 0: from near_distance, as before, to the byte. The fields, the local volumes and the
+       height fog's dimming of the sun aren't shaped by it. The HDR composite's distance fog (BTBHGPUScenePost.fog_*)
+       takes 1 - exp(-((depth - fog_start_distance) * fog_density)^2) at a view depth: the same as this with
+       global_density 2 * ramp * fog_density^2, the start fog_start_distance and the ramp reaching far_distance
+       (global_ramp = 255 - global_start), along the view's axis, with these limits: off the axis a ray crosses more
+       of the medium, which the composite's fog doesn't count; the background takes the volumes' haze up to
+       far_distance, where the composite leaves it unfogged; a surface past far_distance gains no more haze from the
+       volumes, where the composite's keeps growing; and the start goes in steps of far_distance / 255, so a
+       fog_start_distance between two steps isn't matched exactly. Not refused when not 0 (0.19.0 refused reserved16
+       unless 0): zero the struct. */
+    uint8_t global_start;
+    uint8_t global_ramp;
     float near_distance;        /* view depth the volumes start at (0: the camera's near plane) */
     /* View depth they end at, > near_distance (required). A surface past it, and the background, take everything up to
        it. The grid's slices lie between the two: bracket the ground the camera sees. */
@@ -3770,22 +3912,33 @@ enum {
     BTBH_GPU_SCENE_VOLUME_FALLBACK_NONE = 0,
     BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE = 1,         /* no 3D RGBA16F storage texture: ANALYTIC instead of the grid */
     BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW = 2,     /* the radiance cascades' debug views draw no volumes */
-    BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC = 3    /* a view that isn't perspective drew none */
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC = 3,   /* a view that isn't perspective drew none */
+    /* An empty frame (since 0.19.1, btbh_gpu_window_scene_set_volumes): nothing of the setting showed at the frame's
+       quality, so no volume pass ran (it takes the place of ORTHOGRAPHIC where nothing could show at all). On the
+       DEVICE fallback, where the ANALYTIC tier can't draw what the setting would show at the asked quality (local
+       volumes, fields not along the view), the empty frame says DEVICE, with quality ANALYTIC and view_count 0. */
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY = 4
 };
 
 /* What the window's last scene present drew of its volumes (btbh_gpu_window_scene_volume_report). 32 bytes: quality 0,
    fallback_reason 1, grid_width 2, grid_height 4, grid_depth 6, view_count 8, volumes_drawn 12, volumes_culled 16,
    history_reset 20, cpu_encode_milliseconds 24. */
 typedef struct BTBHGPUSceneVolumeReport {
-    uint8_t quality;            /* what ran: the asked quality, ANALYTIC on a fallback, OFF when none drew */
+    uint8_t quality;            /* what ran: the asked quality, ANALYTIC on a fallback, OFF when none drew (or empty) */
     uint8_t fallback_reason;    /* BTBH_GPU_SCENE_VOLUME_FALLBACK_* */
     uint16_t grid_width;        /* 0 at ANALYTIC and OFF */
     uint16_t grid_height;
     uint16_t grid_depth;
     uint32_t view_count;        /* the views that drew them */
     uint32_t volumes_drawn;     /* local volumes that reached some view's grid (CLEARS ones included) */
-    uint32_t volumes_culled;    /* the others: density 0, outside every view's grid, or at ANALYTIC */
-    uint32_t history_reset;     /* 1 when a view started its history afresh this frame */
+    /* The others: density 0, outside every view's grid, or at ANALYTIC; on a frame that drew none (an empty one
+       included) every one. */
+    uint32_t volumes_culled;
+    /* 1 when a view started its history afresh this frame (after a frame without volumes, say; since 0.19.1 an empty
+       stretch keeps it, up to 60 frames) */
+    uint32_t history_reset;
+    /* The CPU the frame's volumes took to pack and encode (the cost log's waits not included, since 0.19.1); an empty
+       frame's, what finding it empty took (about 0); 0 on other frames that drew none. */
     double cpu_encode_milliseconds;
 } BTBHGPUSceneVolumeReport;
 
@@ -3806,18 +3959,45 @@ typedef struct BTBHGPUSceneVolumeReport {
      sun-ward transmittance, times 4 pi times Henyey-Greenstein's phase over pi, as a lit surface takes the sun; the sky
      (the irradiance SH's mean with image-based lighting, else the ambient colour, times ambient_energy and sky_scale);
      each street lamp in reach (its falloff, the phase, 1 / pi) and point light (its falloff squared and the phase, eased
-     under point_light_ceiling) times local_light_scale. A view's own lamps and point lights light its grid.
+     under point_light_ceiling) times local_light_scale. A view's own lamps and point lights light its grid. Since
+     0.19.1 the light a medium scatters stops at 65504 (half float's largest) a unit of opacity, so that no light scale
+     (a volume's light_scale, a field's light_scale_256, sky_scale, local_light_scale) writes an infinity into the grid
+     or the picture for the temporal history and bloom to spread; emission isn't limited.
    - The grid reads the sun map once a froxel, at a point jittered within it, and blends that visibility with the last
      frame's at the same place (temporal_blend; reprojected through the view's last camera; outside the last grid, the
      new one alone): its god rays settle over a few frames. Nothing else is kept: the extinction, the emission and every
      other light are this frame's, so a moving or growing volume, a flickering light or a colour change shows at once. A
-     history starts afresh after a frame without volumes, a camera cut (post->temporal_reset, a view's
-     BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET), a change of grid, or of near, far or slice curve by more than a thousandth
-     (a near plane taken from the camera, near_distance 0, keeps it as the camera moves), and always with
-     BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL (no jitter either). The kept visibility is dithered by half a level of its 8
-     bits, so that a small temporal_blend reaches its value on average.
+     history starts afresh after a frame without volumes (an empty frame keeps it, below), a camera cut
+     (post->temporal_reset, a view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET), a change of grid, or of near, far or slice
+     curve by more than a thousandth (a near plane taken from the camera, near_distance 0, keeps it as the camera
+     moves), and always with BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL (no jitter either). The kept visibility is dithered
+     by half a level of its 8 bits, so that a small temporal_blend reaches its value on average.
    - FSR 3: from QUALITY_LOW up, the local volumes' opacity at each pixel times reactive_scale goes into its reactive
      mask (the strongest value written stays).
+   - An empty frame (since 0.19.1, asked for by Be The Bullet Hell v2, which keeps its volumes on through stages without
+     fog) runs none of the volumes' passes (the froxel and integrate passes, the apply pass and its reactive form, the
+     analytic pass) and draws as a frame without volumes, to the byte, IN_VOLUMES batches on their plain pipelines. A
+     frame is empty when its setting, at the quality the frame runs (ANALYTIC on the DEVICE fallback), has:
+     - no global_density and no height_density;
+     - no field with a density, with a texture or without one (a slab); at QUALITY_ANALYTIC no ALONG_VIEW field with
+       one (the tier draws no other). A field with a density counts whatever its texture holds and wherever its
+       world_rect lies;
+     - and no local volume with a density, not CLEARS, that reaches a view's grid (the report's volumes_drawn less the
+       clearings; none does when no view has slices, near past far); at QUALITY_ANALYTIC none counts, the tier drawing
+       no local volume.
+     Emission is emitted per unit of density (density * emission), so a setting without a density shows no emission;
+     a CLEARS volume only thins the global medium and the fields, so it shows nothing on its own. The decision is the
+     frame's: one view with something to draw draws every view's grid. The report says
+     BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY, with quality OFF (DEVICE and ANALYTIC on the device fallback where the
+     setting would show at the asked quality). An empty frame still makes (once) what a frame of its setting that draws
+     makes, so the frame after it makes nothing, and a prewarm with an empty setting covers the frames that draw at its
+     quality and grid; what the setting made (grids, pipelines, buffers) stays through an empty stretch. The grid's
+     history (the sun's visibility, which doesn't depend on the medium) is kept through it too, as 0.19.0, which ran
+     the grid on such frames, kept it converged: the first frame that draws reprojects the last drawn frame's through
+     its camera. Not past 60 empty frames in a row (1 s at 60 Hz: shadows that moved meanwhile would linger in the god
+     rays while it settles), nor across a camera cut on an empty frame; the frame that draws resets it on its own rules
+     above. A setting with nothing that can show anywhere (no density at all, as above) isn't even packed: its CPU is
+     about 0.
    - Needs production_volume_froxel.comp, production_volume_integrate.comp, production_volume_apply.frag,
      production_volume_apply_reactive.frag and production_volume_analytic.frag beside the present's post fragment
      shader, and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader
@@ -3825,8 +4005,10 @@ typedef struct BTBHGPUSceneVolumeReport {
      with BTBH_GPU_INVALID_ARGUMENT, naming it.
    - Prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views) make the volumes' pipelines, grids and buffers for the
      setting set when they run, and the views they are given: set the volumes first, for each setting a preset uses.
+     With BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES they also make the IN_VOLUMES variants of every batch that could
+     take them (since 0.19.1).
    - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the setting it had: a NULL window; a quality, shape or flag the
-     renderer doesn't know; a reserved field or source not 0; a value that isn't finite; far_distance not above
+     renderer doesn't know; a volume's reserved field or source not 0; a value that isn't finite; far_distance not above
      near_distance (from ANALYTIC up); near_distance below 0; grid_width outside 16..256 or grid_depth outside 8..128
      (when not 0); slice_curve, temporal_blend, maximum_opacity, an albedo, edge_softness, noise_strength,
      emission_falloff or write_blend outside 0..1; a phase_g outside -0.95..0.95; a negative density, emission, scale,
@@ -3844,8 +4026,9 @@ BTBHGPUResult btbh_gpu_window_scene_set_volumes(
     BTBHGPUSceneReport *report
 );
 
-/* The window's last scene present's volumes (all zero before one, or after a present that drew none). NULL window or
-   report: BTBH_GPU_INVALID_ARGUMENT. */
+/* The window's last scene present's volumes (all zero before one; after a present that drew none, zero but for its
+   fallback_reason and volumes_culled, and an empty frame's cpu_encode_milliseconds). NULL window or report:
+   BTBH_GPU_INVALID_ARGUMENT. */
 BTBHGPUResult btbh_gpu_window_scene_volume_report(
     BTBHGPUWindow *window,
     BTBHGPUSceneVolumeReport *report
@@ -3854,6 +4037,11 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 /* Defined when btbh_gpu_window_scene_set_volumes, btbh_gpu_window_scene_volume_report, their structs and enums and
    BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES exist (RFC 0019 phase 1). */
 #define BTBH_GPU_SCENE_HAS_VOLUMES 1
+/* Defined when an empty frame runs no volume pass and BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY says so (since 0.19.1). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY 1
+/* Defined when BTBHGPUSceneVolumes.global_start and global_ramp, BTBHGPUSceneVolumeField.light_scale_256,
+   BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT and BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES exist (since 0.19.1). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_HAZE 1
 
 /* The lazy creation log (since 0.11.0, asked for by Be The Bullet Hell v2): what a window's scene presents, renders to
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls

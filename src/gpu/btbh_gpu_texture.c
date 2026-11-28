@@ -1466,6 +1466,27 @@ BTBHGPUTexture *btbh_gpu_window_heightfield_create(
     return resource;
 }
 
+/* 0.19.1 (btbh_gpu.h): what a texture is, from the renderer's own record. */
+BTBHGPUResult btbh_gpu_texture_info(
+    const BTBHGPUTexture *texture,
+    BTBHGPUTextureInfo *info
+) {
+    if (info != NULL) {
+        (void)memset(info, 0, sizeof(*info));
+    }
+    if (texture == NULL || info == NULL) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    info->width = texture->width;
+    info->height = texture->height;
+    info->layer_count = texture->layer_count;
+    info->mip_count = texture->mip_count;
+    info->format = btbh_gpu_texture_format(texture->format);
+    info->flags = (texture->color_target ? (uint32_t)BTBH_GPU_TEXTURE_INFO_RENDER_TARGET : 0u) |
+        (btbh_gpu_texture_is_heightfield(texture) ? (uint32_t)BTBH_GPU_TEXTURE_INFO_HEIGHTFIELD : 0u);
+    return BTBH_GPU_OK;
+}
+
 void btbh_gpu_texture_destroy(BTBHGPUTexture *texture) {
     /* A texture models share belongs to the share (btbh_gpu_model.c), which frees it when the last
        model lets go: a host's destroy of it, from BTBHGPUModelMaterialInfo, must not free it twice. */

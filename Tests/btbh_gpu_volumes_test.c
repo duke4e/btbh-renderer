@@ -2,7 +2,8 @@
  * (btbh_volume_check; the textures' kind is the GPU smoke's), and the CPU reference the shaders follow
  * (btbh_gpu_volumes.h): the slices and their inverse, the noise, the shapes and the records' inverse frames, the froxel
  * boxes, a uniform medium's integration against its closed form, the analytic tier's integrals against quadrature and
- * against the grid's integration of the same medium, the opacity cap, halves. */
+ * against the grid's integration of the same medium, the opacity cap, halves; what shows, from which the present tells
+ * an empty frame (0.19.1). */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
@@ -18,6 +19,15 @@
 #if !defined(BTBH_GPU_SCENE_HAS_VOLUMES)
 #error "BTBH_GPU_SCENE_HAS_VOLUMES"
 #endif
+#if !defined(BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY)
+#error "BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY"
+#endif
+#if !defined(BTBH_GPU_SCENE_HAS_VOLUME_HAZE)
+#error "BTBH_GPU_SCENE_HAS_VOLUME_HAZE"
+#endif
+_Static_assert(BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES == 8 && BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT == 16,
+    "the volumes' prewarm flag and the field's height flag (0.19.1)");
+_Static_assert(BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY == 4, "the empty frame's fallback reason (0.19.1)");
 
 _Static_assert(sizeof(BTBHGPUSceneVolume) == 128u, "BTBHGPUSceneVolume is 128 bytes");
 _Static_assert(offsetof(BTBHGPUSceneVolume, center) == 0u, "center");
@@ -59,13 +69,14 @@ _Static_assert(offsetof(BTBHGPUSceneVolumeField, noise_frequency) == 100u, "nois
 _Static_assert(offsetof(BTBHGPUSceneVolumeField, write_blend) == 104u, "write_blend");
 _Static_assert(offsetof(BTBHGPUSceneVolumeField, channel) == 108u, "channel");
 _Static_assert(offsetof(BTBHGPUSceneVolumeField, flags) == 109u, "flags");
-_Static_assert(offsetof(BTBHGPUSceneVolumeField, reserved) == 110u, "reserved");
+_Static_assert(offsetof(BTBHGPUSceneVolumeField, light_scale_256) == 110u, "light_scale_256 (0.19.1)");
 _Static_assert(sizeof(BTBHGPUSceneVolumes) == 328u, "BTBHGPUSceneVolumes is 328 bytes on 64-bit");
 _Static_assert(offsetof(BTBHGPUSceneVolumes, quality) == 0u, "quality");
 _Static_assert(offsetof(BTBHGPUSceneVolumes, flags) == 1u, "flags");
 _Static_assert(offsetof(BTBHGPUSceneVolumes, grid_width) == 2u, "grid_width");
 _Static_assert(offsetof(BTBHGPUSceneVolumes, grid_depth) == 4u, "grid_depth");
-_Static_assert(offsetof(BTBHGPUSceneVolumes, reserved16) == 6u, "reserved16");
+_Static_assert(offsetof(BTBHGPUSceneVolumes, global_start) == 6u, "global_start (0.19.1)");
+_Static_assert(offsetof(BTBHGPUSceneVolumes, global_ramp) == 7u, "global_ramp (0.19.1)");
 _Static_assert(offsetof(BTBHGPUSceneVolumes, near_distance) == 8u, "near_distance");
 _Static_assert(offsetof(BTBHGPUSceneVolumes, far_distance) == 12u, "far_distance");
 _Static_assert(offsetof(BTBHGPUSceneVolumes, slice_curve) == 16u, "slice_curve");
@@ -166,7 +177,7 @@ static void check_refusals(void) {
     } while (0)
     REFUSE(v.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT, "quality is unknown");
     REFUSE(v.flags = 0x80u, "flags has an unknown bit");
-    REFUSE(v.reserved16 = 1u, "reserved16");
+    REFUSE(v.flags = 0x10u, "flags has an unknown bit");
     REFUSE(v.grid_width = 8u, "grid_width");
     REFUSE(v.grid_width = 300u, "grid_width");
     REFUSE(v.grid_depth = 4u, "grid_depth");
@@ -213,8 +224,7 @@ static void check_refusals(void) {
     REFUSE(v.fields[0].density = 1.0f, "Volume field 0: top is not above bottom");
     REFUSE(v.fields[1].density = 1.0f; v.fields[1].top = 1.0f; v.fields[1].world_rect[2] = 1.0f, "Volume field 1: world_rect");
     REFUSE(v.fields[0].channel = 4u, "channel is above 3");
-    REFUSE(v.fields[0].flags = 0x10u, "Volume field 0: flags has an unknown bit");
-    REFUSE(v.fields[0].reserved[1] = 1u, "Volume field 0: reserved");
+    REFUSE(v.fields[0].flags = 0x20u, "Volume field 0: flags has an unknown bit");
     REFUSE(v.fields[0].previous_texture = (BTBHGPUTexture *)&v, "previous_texture is set without a texture");
     REFUSE(v.fields[0].density = -1.0f, "Volume field 0: density is below 0");
     REFUSE(v.fields[0].top_softness = -1.0f, "top_softness");
@@ -778,6 +788,360 @@ static void check_second_pass(void) {
            "and leave no pixel; the IN_VOLUMES colour by blend\n", error, old_error);
 }
 
+/* 0.19.1: what shows (btbh_volume_media_show, btbh_volume_shows), from which the present tells an empty frame. */
+static void check_empty(void) {
+    static const uint8_t qualities[4] = {
+        BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM,
+        BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH,
+    };
+    BTBHGPUSceneVolume list[1] = {volume_default()};
+    BTBHGPUSceneVolumes volumes = volumes_default(list, 1u);
+    /* Emission, albedo, phase, scales, a field's emission and a texture without a density: nothing shows. (The
+       texture is never read: any pointer stands for one.) */
+    volumes.global_emission[0] = 2.0f;
+    volumes.global_albedo[1] = 0.8f;
+    volumes.global_phase_g = 0.3f;
+    volumes.sky_scale = 2.0f;
+    volumes.height_base = 3.0f;
+    volumes.height_falloff = 0.5f;
+    volumes.fields[0].emission[2] = 1.0f;
+    volumes.fields[0].texture = (BTBHGPUTexture *)(uintptr_t)64u;
+    volumes.fields[0].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    volumes.fields[1].albedo[0] = 1.0f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(!btbh_volume_media_show(&volumes, qualities[index]));
+    }
+    /* Global fog, height fog, a field with a density (with a texture or without): from LOW up every one; at ANALYTIC
+       the field only along the view. */
+    BTBHGPUSceneVolumes shown = volumes;
+    shown.global_density = 0.001f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    shown = volumes;
+    shown.height_density = 0.001f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    shown = volumes;
+    shown.fields[1].density = 0.2f;
+    assert(!btbh_volume_media_show(&shown, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    for (uint32_t index = 1u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    shown.fields[1].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    assert(btbh_volume_media_show(&shown, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    shown = volumes;
+    shown.fields[0].density = 0.2f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    /* A local volume shows with a density and without CLEARS (a clearing's density and emission are ignored). */
+    BTBHGPUSceneVolume volume = volume_default();
+    assert(btbh_volume_shows(&volume));
+    volume.emission[0] = 5.0f;
+    volume.density = 0.0f;
+    assert(!btbh_volume_shows(&volume) && !btbh_volume_counts(&volume));
+    volume.flags = BTBH_GPU_SCENE_VOLUME_CLEARS;
+    assert(!btbh_volume_shows(&volume) && btbh_volume_counts(&volume));
+    volume.density = 1.0f;
+    assert(!btbh_volume_shows(&volume));
+    volume.flags = BTBH_GPU_SCENE_VOLUME_UNLIT;
+    assert(btbh_volume_shows(&volume));
+    printf("empty: emission, albedo and a texture without a density show nothing; global fog, height fog and a field "
+           "with a density show (at ANALYTIC the field along the view only); a volume with a density shows unless it "
+           "clears\n");
+}
+
+/* 0.19.1 (Be The Bullet Hell v2's asks): the global medium's start and ramp against quadrature, a field by height
+   against a stack of thin sheets, the field's light scale, the new flags accepted. */
+static float haze_quadrature(float density, const float height[4], float y0, float dy, float per_depth, float near,
+    float length, float start, float ramp) {
+    const uint32_t steps = 200000u;
+    double sum = 0.0;
+    for (uint32_t step = 0u; step < steps; ++step) {
+        const float t = ((float)step + 0.5f) * length / (float)steps;
+        const float z = near + t / per_depth;
+        float sigma = density;
+        if (height[0] > 0.0f) {
+            float e = -height[2] * (y0 + dy * t - height[1]);
+            e = e < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? e : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
+            sigma += height[0] * expf(e);
+        }
+        sum += (double)(sigma * btbh_volume_haze_factor(start, ramp, z)) * (double)(length / (float)steps);
+    }
+    return (float)sum;
+}
+
+static void check_asks(void) {
+    /* The start and the ramp: closed form against quadrature (a uniform medium and height fog above and below its base,
+       rays up, down and level, the start before near, inside the segment and past it, with and without a ramp). */
+    const float heights[3][4] = {{0.0f, 0.0f, 1.0f, 0.0f}, {0.3f, 1.0f, 0.6f, 0.0f}, {0.2f, 4.0f, 1.5f, 0.0f}};
+    const float starts[5][2] = {{0.0f, 10.0f}, {6.0f, 0.0f}, {6.0f, 8.0f}, {1.0f, 30.0f}, {60.0f, 5.0f}};
+    /* (Rays stay where the height fog's exponent is under its cap, e^30: btbh_volume_height_integral caps it at the
+       segment's start only, as 0.19.0 did, so past the cap the closed form and a capped quadrature part.) */
+    const float slopes[4] = {-0.4f, -0.05f, 0.0f, 0.4f};
+    float worst = 0.0f;
+    uint32_t cases = 0u;
+    for (uint32_t h = 0u; h < 3u; ++h) {
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                const float near = 2.0f;
+                const float per_depth = 1.25f;
+                const float length = 40.0f;
+                const float y0 = 3.0f;
+                const float closed = btbh_volume_haze_optical(0.02f, heights[h], y0, slopes[d], per_depth, near, length,
+                    starts[k][0], starts[k][1]);
+                const float numeric = haze_quadrature(0.02f, heights[h], y0, slopes[d], per_depth, near, length,
+                    starts[k][0], starts[k][1]);
+                const float error = fabsf(closed - numeric) / (fabsf(numeric) + 1.0e-3f);
+                if (error > 2.0e-3f) {
+                    fprintf(stderr, "haze case h%u k%u d%u: closed %.6f numeric %.6f\n", h, k, d, (double)closed,
+                        (double)numeric);
+                }
+                worst = error > worst ? error : worst;
+                cases += 1u;
+            }
+        }
+    }
+    assert(worst < 5.0e-5f);
+    /* With neither, the analytic tier is the 0.19.0 formula exactly (the start's branch isn't taken). */
+    BTBHVolumeAnalyticUniforms analytic;
+    memset(&analytic, 0, sizeof(analytic));
+    analytic.camera_position[1] = 8.0f;
+    analytic.camera_position[3] = 1.0f;
+    analytic.depth[0] = 1.0f;
+    analytic.depth[1] = 40.0f;
+    analytic.global_albedo_density[3] = 0.03f;
+    analytic.height[0] = 0.2f;
+    analytic.height[1] = 1.0f;
+    analytic.height[2] = 0.8f;
+    const float point[3] = {0.0f, 0.0f, -8.0f};
+    float without[4];
+    btbh_volume_analytic(&analytic, point, 11.0f, no_field, NULL, without);
+    const float length = (11.0f - 1.0f) * (sqrtf(64.0f + 64.0f) / 11.0f);
+    const float expected = expf(-(0.03f * length + btbh_volume_height_integral(analytic.height,
+        8.0f - 1.0f * (sqrtf(64.0f + 64.0f) / 11.0f) * (8.0f / sqrtf(128.0f)), -8.0f / sqrtf(128.0f), length)));
+    assert(fabsf(without[3] - expected) < 1.0e-4f);
+    /* ... and a start halfway thins it. */
+    analytic.depth[2] = 6.0f;
+    analytic.depth[3] = 2.0f;
+    float with_start[4];
+    btbh_volume_analytic(&analytic, point, 11.0f, no_field, NULL, with_start);
+    assert(with_start[3] > without[3] + 0.01f);
+    /* A field by height against sheets: 4000 sheets of the field's profile (v2's fog of war: bottom -1, top 4.6, h^1.5,
+       3 soft above), each dy thick and taking density * profile * dy from any ray that crosses it, for rays from 8 up
+       to the ground at 10 angles, from near (the analytic tier's segment). */
+    BTBHGPUSceneVolumeField fog;
+    memset(&fog, 0, sizeof(fog));
+    fog.bottom = -1.0f;
+    fog.top = 4.6f;
+    fog.top_softness = 3.0f;
+    fog.density = 0.32f;
+    fog.profile_exponent = 1.5f;
+    fog.flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT |
+        BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT;
+    memset(&analytic, 0, sizeof(analytic));
+    analytic.camera_position[1] = 8.0f;
+    analytic.camera_position[3] = 1.0f;
+    analytic.depth[0] = 0.5f;
+    analytic.depth[1] = 200.0f;
+    btbh_volume_pack_field(&fog, &analytic.fields[0]);
+    float sheets_worst = 0.0f;
+    float flat_ratio = 0.0f;
+    for (uint32_t angle = 0u; angle < 10u; ++angle) {
+        /* The ground point straight ahead along -z, at 3 to 30 units out (the view along the ray: depth = distance). */
+        const float out = 3.0f + 3.0f * (float)angle;
+        const float ground[3] = {0.0f, 0.0f, -out};
+        const float distance = sqrtf(64.0f + out * out);
+        const float z = distance;
+        float result[4];
+        btbh_volume_analytic(&analytic, ground, z, no_field, NULL, result);
+        const float dy = -8.0f / distance;
+        const float y_start = 8.0f + dy * analytic.depth[0];
+        double sheets = 0.0;
+        const uint32_t count = 4000u;
+        const float bottom = fog.bottom;
+        const float span = fog.top + fog.top_softness - bottom;
+        for (uint32_t sheet = 0u; sheet < count; ++sheet) {
+            const float y = bottom + ((float)sheet + 0.5f) * span / (float)count;
+            if (y >= 0.0f && y <= y_start) {
+                sheets += (double)(fog.density * btbh_volume_profile(&analytic.fields[0], y) * span / (float)count);
+            }
+        }
+        const float field_optical = -logf(result[3]);
+        const float error = fabsf(field_optical - (float)sheets) / (float)sheets;
+        sheets_worst = error > sheets_worst ? error : sheets_worst;
+        if (angle == 9u) {
+            /* Without the flag the flattest ray takes 1 / |dy| times as much. */
+            BTBHGPUSceneVolumeField by_length = fog;
+            by_length.flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT;
+            BTBHVolumeAnalyticUniforms plain = analytic;
+            btbh_volume_pack_field(&by_length, &plain.fields[0]);
+            float longer[4];
+            btbh_volume_analytic(&plain, ground, z, no_field, NULL, longer);
+            flat_ratio = -logf(longer[3]) / field_optical;
+            assert(fabsf(flat_ratio - 1.0f / fabsf(dy)) < 0.01f * flat_ratio);
+        }
+    }
+    assert(sheets_worst < 1.0e-4f);
+    /* The light scale folds into the packed albedo: 0 is 1 to the bit, 512 twice, 64 a quarter. */
+    BTBHGPUSceneVolumeField lit;
+    memset(&lit, 0, sizeof(lit));
+    lit.albedo[0] = 0.4f;
+    lit.albedo[1] = 0.22f;
+    lit.albedo[2] = 0.7f;
+    BTBHVolumeFieldUniforms packed;
+    btbh_volume_pack_field(&lit, &packed);
+    assert(memcmp(packed.albedo_density, lit.albedo, sizeof(lit.albedo)) == 0);
+    lit.light_scale_256 = 512u;
+    btbh_volume_pack_field(&lit, &packed);
+    assert(packed.albedo_density[0] == 0.8f && packed.albedo_density[1] == 0.44f && packed.albedo_density[2] == 1.4f);
+    lit.light_scale_256 = 64u;
+    btbh_volume_pack_field(&lit, &packed);
+    assert(packed.albedo_density[0] == 0.1f && packed.albedo_density[2] == 0.175f);
+    /* (The review) the light's limit: a medium lit past float's range (the light infinite) scatters 65504 a unit of
+       opacity, not an infinity; one lit within it, what it did. */
+    memset(&analytic, 0, sizeof(analytic));
+    analytic.camera_position[1] = 8.0f;
+    analytic.camera_position[3] = 1.0f;
+    analytic.depth[0] = 1.0f;
+    analytic.depth[1] = 40.0f;
+    analytic.global_albedo_density[0] = 256.0f;
+    analytic.global_albedo_density[1] = 256.0f;
+    analytic.global_albedo_density[2] = 256.0f;
+    analytic.global_albedo_density[3] = 0.05f;
+    analytic.sky[0] = 0.3f;
+    analytic.sky[1] = 0.3f;
+    analytic.sky[2] = 0.3f;
+    analytic.scales[0] = 1.0e38f;
+    float limited[4];
+    btbh_volume_analytic(&analytic, point, 11.0f, no_field, NULL, limited);
+    const float limit = BTBH_VOLUME_LIGHT_LIMIT * (1.0f - limited[3]);
+    assert(isfinite(limited[0]) && limited[0] <= limit && limited[0] >= 0.999999f * limit && limited[3] < 0.9f);
+    analytic.scales[0] = 1.0f;
+    btbh_volume_analytic(&analytic, point, 11.0f, no_field, NULL, limited);
+    assert(limited[0] > 0.0f && limited[0] < 0.01f * BTBH_VOLUME_LIGHT_LIMIT);
+    /* The new bits and bytes are accepted: the prewarm flag, the field's height flag, any start, ramp, light scale. */
+    BTBHGPUSceneVolume list[1] = {volume_default()};
+    BTBHGPUSceneVolumes volumes = volumes_default(list, 1u);
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES;
+    volumes.global_start = 255u;
+    volumes.global_ramp = 255u;
+    volumes.fields[0].flags = BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT;
+    volumes.fields[0].light_scale_256 = 65535u;
+    char message[256];
+    message[0] = '\0';
+    assert(btbh_volume_check(&volumes, message, sizeof(message)));
+    printf("asks: the start and ramp's closed form within %.1e of quadrature (%u cases), the 0.19.0 formula without "
+           "them; a field by height within %.1e of 4000 sheets at 10 angles (by length, the flattest ray takes %.2f "
+           "times as much); the light scale folds into the albedo; the light stops at its limit; the new bits "
+           "accepted\n", (double)worst, cases, (double)sheets_worst, (double)flat_ratio);
+}
+
+/* (The review of the asks) the ramp's height fog near level rays. The closed form (1 - e^-x (1 + x)) / x^2 cancelled
+   just past the old series' limit, |x| 1e-3 (17 % off with a correctly rounded exp, below 0 with one 4-5 ulp off,
+   which Vulkan allows): btbh_volume_height_ramp_integral against a double Simpson integral at slopes around 2e-4, at
+   the new limit and past it; btbh_volume_ramp_shares, with e^-x up to 6 ulp off either way, against double closed
+   forms over |x| from 1e-6 to 4. */
+static double ramp_reference(const float height[4], float y0, float dy, float span, float c, float width) {
+    const double k = (double)height[2] * (double)dy;
+    const double e0 = -(double)height[2] * ((double)y0 - (double)height[1]);
+    const uint32_t intervals = 4000u;
+    const double h = (double)span / (double)intervals;
+    double sum = 0.0;
+    for (uint32_t index = 0u; index <= intervals; ++index) {
+        const double u = h * (double)index;
+        const double weight = index == 0u || index == intervals ? 1.0 : ((index % 2u) != 0u ? 4.0 : 2.0);
+        sum += weight * (u + (double)c) * exp(-k * u);
+    }
+    return (double)height[0] * exp(e0) * sum * h / 3.0 / (double)width;
+}
+
+static double share_reference(double x, uint32_t which) {
+    if (fabs(x) < 1.0e-2) {
+        /* sum (-x)^n / (n + 1)! and sum (-x)^n (n + 1) / (n + 2)!. */
+        double power = 1.0;
+        double factorial = which == 0u ? 1.0 : 2.0;
+        double sum = 0.0;
+        for (uint32_t n = 0u; n < 14u; ++n) {
+            sum += power * (which == 0u ? 1.0 : (double)(n + 1u)) / factorial;
+            power *= -x;
+            factorial *= (double)(n + 2u + which);
+        }
+        return sum;
+    }
+    const double e = exp(-x);
+    return which == 0u ? -expm1(-x) / x : (-expm1(-x) - x * e) / (x * x);
+}
+
+static float exp_off_by(float x, int ulps) {
+    float e = expf(x);
+    for (int step = 0; step < (ulps < 0 ? -ulps : ulps); ++step) {
+        e = nextafterf(e, ulps > 0 ? INFINITY : 0.0f);
+    }
+    return e;
+}
+
+static void check_ramp_precision(void) {
+    const float height[4] = {0.3f, 1.0f, 0.6f, 0.0f};
+    const float slopes[] = {1.0e-4f, 2.0e-4f, 2.7e-4f, 1.0e-3f, 0.0133f, 0.0666f, 0.0667f, 0.0668f, 0.2f, 0.6f};
+    const float offsets[2] = {0.0f, 3.5f};
+    const float widths[2] = {12.5f, 20.0f};
+    float worst = 0.0f;
+    uint32_t cases = 0u;
+    for (uint32_t slope = 0u; slope < sizeof(slopes) / sizeof(slopes[0]); ++slope) {
+        for (int sign = -1; sign <= 1; sign += 2) {
+            const float dy = (float)sign * slopes[slope];
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                for (uint32_t w = 0u; w < 2u; ++w) {
+                    const float closed = btbh_volume_height_ramp_integral(height, 2.0f, dy, 12.5f, offsets[c],
+                        widths[w]);
+                    const double reference = ramp_reference(height, 2.0f, dy, 12.5f, offsets[c], widths[w]);
+                    const float error = (float)(fabs((double)closed - reference) / reference);
+                    if (error > 5.0e-6f) {
+                        fprintf(stderr, "ramp dy %g c %g width %g: %.9g against %.9g\n", (double)dy,
+                            (double)offsets[c], (double)widths[w], (double)closed, reference);
+                    }
+                    worst = error > worst ? error : worst;
+                    cases += 1u;
+                }
+            }
+        }
+    }
+    assert(worst < 5.0e-6f);
+    /* The shares with e^-x off by up to 6 ulp, and the old closed form (its series below 1e-3) with the same e. */
+    float sloppy_worst = 0.0f;
+    float old_worst = 0.0f;
+    for (uint32_t index = 0u; index <= 2400u; ++index) {
+        const float magnitude = 1.0e-6f * powf(4.0e6f, (float)index / 2400.0f);
+        for (int sign = -1; sign <= 1; sign += 2) {
+            const float x = (float)sign * magnitude;
+            const double reference[2] = {share_reference((double)x, 0u), share_reference((double)x, 1u)};
+            for (int ulps = -6; ulps <= 6; ++ulps) {
+                const float e = exp_off_by(-x, ulps);
+                float shares[2];
+                btbh_volume_ramp_shares(x, e, shares);
+                for (uint32_t which = 0u; which < 2u; ++which) {
+                    const float error = (float)(fabs((double)shares[which] - reference[which]) /
+                        fabs(reference[which]));
+                    sloppy_worst = error > sloppy_worst ? error : sloppy_worst;
+                }
+                if (fabsf(x) >= 1.0e-3f) {
+                    const float old_share = (1.0f - e * (1.0f + x)) / (x * x);
+                    const float error = (float)(fabs((double)old_share - reference[1]) / fabs(reference[1]));
+                    old_worst = error > old_worst ? error : old_worst;
+                }
+            }
+        }
+    }
+    assert(sloppy_worst < 2.0e-5f && old_worst > 0.5f);
+    printf("ramp precision: the ramp's height fog within %.1e of a double integral (%u cases, slopes 1e-4 to 0.6 up "
+           "and down, the series' limit at 0.0667); its shares within %.1e of double with exp up to 6 ulp off, where "
+           "the closed form alone (0.19.1's first build past |x| 1e-3) was %.0f %% off\n", (double)worst, cases,
+        (double)sloppy_worst, (double)old_worst * 100.0);
+}
+
 static void check_halves(void) {
     const float values[] = {0.0f, 1.0f, 0.1f, 0.333333f, 65504.0f, 6.1e-5f, 1.0e-6f, -2.5f, 1234.567f};
     for (size_t index = 0u; index < sizeof(values) / sizeof(values[0]); ++index) {
@@ -797,6 +1161,9 @@ int main(void) {
     check_analytic();
     check_halves();
     check_second_pass();
+    check_empty();
+    check_asks();
+    check_ramp_precision();
     printf("volumes test passed\n");
     return 0;
 }
