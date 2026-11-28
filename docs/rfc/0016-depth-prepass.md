@@ -1,8 +1,8 @@
 # RFC 0016: A depth prepass: the occluders' depth first, so the opaque pass shades a pixel about once
 
-- **Status:** Draft, 2026-11-28. Questions open for v2 ("Open questions for v2"). Ordered after volumetrics phase 1
-  (RFC 0019) and half-resolution SSR, and before RFC 0011 phase 2 (multi-draw indirect): RFC 0011's submit cost was
-  measured on 2026-11-28 and is not real, so phase 2 waits until after this RFC (decision 3 on its refresh)
+- **Status:** Accepted, 2026-11-28: v2 took the recommendation on all 13 questions ("Decisions (v2, 2026-11-28)" at the
+              end). After half-resolution SSR (RFC 0021) and before RFC 0011 phase 2 (multi-draw indirect), whose submit
+              cost was measured on 2026-11-28 and is not real (decision 3 on its refresh).
 - **Requested by:** Be The Bullet Hell v2's order of renderer work (`CONSUMERS.md:156`, RFC 0011 decision 3). v2 asked
   for nothing more specific. Its perf round of 2026-11-27 measured the overdraw and reordered its kit to cut it
   (`v2/crates/v2-render/src/kitorder.rs:1-20`)
@@ -526,3 +526,28 @@ Each has the renderer's recommendation; v2 answers per number.
    - skinned and alpha-tested batches;
    - depth writes off for prepassed batches;
    - lists in the prepass, which arrive with RFC 0011 phase 2 itself.
+
+## Decisions (v2, 2026-11-28)
+
+v2 took the recommendation on all 13 questions; the order after 0.19.1 is RFC 0021, then this RFC, then RFC 0011
+phase 2.
+
+1. **Which batches:** the kit's chunk draws (walls, roofs, glass, lit panes, lifted street pieces), plus landmark and
+   set-piece meshes. The moat's banks and the boulevard get the bit if they're separate big opaque meshes and the A/B
+   shows a gain.
+2. **Presets:** on at 4K High, Medium and render scale 1; off at the Deck preset and Low. The A/B decides each.
+3. **The main pass's test:** `LESS_EQUAL`, with depth writes kept on in phase 1.
+4. **Invariance:** no `precise` in phase 1. RADV's hole check needs the owner at the Machine: v2 deploys and captures
+   with gamescopectl.
+5. **Batches that can't be prepassed:** refused, not ignored.
+6. **Skinned meshes:** refused in phase 1.
+7. **The kaiju's stencil mark:** accepted; v2 checks the x-ray and the outlines.
+8. **Exact depth ties:** accepted (the later-drawn surface wins).
+9. **MDI:** one draw helper, so RFC 0011 phase 2's lists slot in later.
+10. **The split:** each view's prepass in turn, in one pass.
+11. **Reporting:** the prepass's draws count in `draw_call_count` (v2's `calls`), since they're real GPU calls; `draws`
+    stays meshes. The cost log gets `prepass_ms`.
+12. **Prewarm:** v2 sets the bit in its prewarm batches per preset.
+13. **The A/B:** the boss fight, the stage-3 fight and the title at 4K High and at render scale 1 (main_ms + prepass_ms,
+    and the frame), plus the Deck preset to confirm it stays off; the presets where the frame gains 0.2 ms or more keep
+    it. `BTBH_GPU_SCENE_PREPASS=0` switches it off for the comparison.
