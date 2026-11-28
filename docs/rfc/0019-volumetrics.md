@@ -1507,3 +1507,97 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       item 17's ring reads "more than the 3 frames SDL allows a window its swapchain throttles": a hidden or minimized
       window's frames aren't throttled, a slot may still be in flight there, and the map's `cycle` true keeps it correct
       at the price of a 32 KiB copy; the smoke's split empty frames carry the `IN_VOLUMES` quads.
+19. **v2's volume asks** (after 0.19.0's release; v2 builds from `v0.19.0`). Four additions and a CPU question, all in
+    reserved bytes and bits, no struct changing size: a game that sets none of them draws 0.19.0's frames (and 0.19.1's
+    empty ones) to the byte and makes no new pipeline, allocation or wait. `BTBH_GPU_SCENE_HAS_VOLUME_HAZE` names them.
+    The shaders that change bytes: `production_volume_froxel.comp`, `production_volume_analytic.frag`, and the
+    `IN_VOLUMES` variants that hold the analytic tier (`production_particle_lit_volumes.frag`, its `_2d_shadows_volumes`
+    and `_unshadowed_volumes` siblings, `production_model_unlit_volumes.frag`); with the new fields at 0 they draw what
+    0.19.0's do (the smoke: 0 pixels differ over grid, analytic and `IN_VOLUMES` frames).
+    - **The global medium's start and ramp** (`global_start` and `global_ramp`, offsets 6 and 7, the old `reserved16`).
+      v2 draws its distance haze with the composite's fog and wanted its volumes to carry it, lit and shadowed like the
+      rest of the medium. Two bytes only, so fractions of `far_distance` in 255ths (at 400 m, steps of 1.6 m): the
+      global medium (uniform and height fog) is 0 before `far * start / 255` and rises linearly to its full density over
+      `far * ramp / 255` of view depth (a step without a ramp). The froxel pass multiplies it by
+      `saturate((z - start) / ramp)` at each froxel's view depth (`mul(view_projection, p).w`, so a split's views each
+      take their own); the analytic tier, and so the `IN_VOLUMES` variants at `ANALYTIC`, integrate it in closed form,
+      splitting the segment at the start and the ramp's end: nothing before, the uniform part's
+      `density * t^2 / (2 * width)` and the height fog's ramp-weighted exponential (`volume_height_ramp_integral`, with
+      a series where the exponent is small) over the ramp, 0.19.0's formula past it. Both run in a branch taken only
+      with a start or a ramp, so without them the shaders compute what they did. Not shaped: the fields, the local
+      volumes and the height fog's dimming of the sun (the medium between a point and the sun, not the camera).
+      - **Matching the composite's fog:** its opacity at view depth `d` is `1 - exp(-((d - s) * k)^2)` (`s` the
+        `fog_start_distance`, `k` the `fog_density`); a medium rising as `D * (z - s) / R` has optical depth
+        `D * (d - s)^2 / (2 * R)` along the view's axis up to `s + R`, so `global_density = 2 * R * k^2` with the ramp
+        reaching `far_distance` (`global_ramp = 255 - global_start`) gives the same opacity at the screen's centre. Off
+        the axis a ray crosses `1 / cos` more of it (1.15 at the edge of a 60-degree vertical field, 1.54 in a 16:9
+        frame's corners), which the composite's fog, a function of depth, doesn't count. `fog_maximum_opacity`
+        corresponds to `maximum_opacity` (which caps every medium), the edge fade has no counterpart, and the background
+        takes the haze up to `far_distance` where the composite leaves it to the clear colour. The volumes' haze is lit
+        (albedo, phase, the sun's shadow, the sky) where the composite's is a flat colour: a game moving its haze into
+        the volumes turns the composite's down for the same frames.
+    - **Fields by height** (`BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT`, field flag bit 4). v2 drew its fog of war as
+      stacked horizontal sheets, which fog a ray by the height it crosses; a field counts the length, so the top of the
+      screen, where rays run flatter and longer, fogged more (the smoke's ground: 0.963 of it fogged in the top tenth of
+      the screen, 0.752 in the bottom one, where sheets fog 0.695 everywhere). The flag multiplies the field's
+      extinction by the ray's `|y|` (the froxel pass by the camera-to-froxel direction's, the analytic tier by the
+      ray's), and `integral of sigma(y(t)) * |dy/dt| dt` is `integral of sigma(y) dy`, the sheets' sum, at any angle.
+      Emission is per unit of density, so the field's own light follows it; a level ray takes nothing, as from sheets.
+      With `ALONG_VIEW` the texel is still read where the ray meets `anchor_height`.
+    - **A field's light scale** (`light_scale_256`, offset 110, the old `reserved[2]`): the field's scattered light is
+      its albedo times the light everywhere the shaders read it, so the renderer packs `albedo * light_scale_256 / 256`
+      (0 packs the albedo's own bits) and no shader changes. The albedo is still checked against 0..1; the product may
+      pass 1.
+    - **No global light scale:** `BTBHGPUSceneVolumes` has no bytes left once the start and the ramp took `reserved16`,
+      and `cascade_scale` and `cascade_height` belong to phase 2. `global_albedo` reaches 1, `sky_scale` and
+      `local_light_scale` scale those lights for every medium and `global_emission` brightens the haze; a scale on the
+      sun's light for the global medium waits for a struct change.
+    - **The prewarm of the `IN_VOLUMES` variants** (`BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES`, volumes flag bit 3; bit
+      2, the first build's composite fold, stays refused so that an old binding's value still fails). v2 sets the bit on
+      some lit smoke draws and not on others of the same kind, so its templates didn't cover them. During a prewarm with
+      the flag, the model pipelines' ensure treats every batch as having the bit, and its own rules pick those that take
+      a variant (a lit particle not skinned, a batch the fast unlit shader draws in the transparent pass); an opaque
+      batch isn't refused, as it doesn't carry the bit. `prewarm_created_count` counts what it made. Presents ignore the
+      flag, so a frame pays nothing for it.
+    - **The renderer's CPU** (v2: "renderer cpu" +0.115 ms at 4K High with volumes on). v2's figure is the scene
+      report's prepare, upload, shadow, geometry and post encode (`v2-platform`'s `gpu.rs`); the grids' passes are
+      encoded outside these (the volume report's `cpu_encode_milliseconds`), the apply pass and the `IN_VOLUMES` draws
+      inside the geometry encode. The bench's new puffs and shots measured it with the typical setting (height fog and
+      six volumes) and 6 lit smoke puffs among 40 fast unlit shots (medians of 192 frames, ms, volumes off / on):
+
+      | v2's sum | The Deck preset, one view | split | 4K High, one view | split |
+      | --- | --- | --- | --- | --- |
+      | Puffs without `IN_VOLUMES` | 0.0689 / 0.0699 | 0.0852 / 0.0825 | 0.0961 / 0.0995 | 0.0926 / 0.0918 |
+      | Puffs with `IN_VOLUMES` | 0.0665 / 0.0611 | 0.0812 / 0.0784 | 0.0915 / 0.0960 | 0.0844 / 0.0879 |
+      | The grids' encode (outside the sum) | 0.009-0.012 | 0.014-0.016 | 0.010-0.011 | 0.016 |
+
+      With the cost log off, nothing near 0.115 ms: the geometry encode grows by 0.001-0.005 ms (the apply's encode and
+      the variants' binds), the puffs' bit costs nothing measurable, and the rest is noise. With the log on it did: the
+      log's splits inside the geometry phase (the SSAO's, the apply's, the second view's) submit and wait for the GPU,
+      and the phase's timer took them in, so volumes, which add the apply's split, added 0.10 ms at the Deck preset and
+      0.155 at 4K High. `btbh_gpu_scene_cost_split` now times itself and the phase leaves its splits out (0.023 and
+      0.010 remain with the log, the waits leaving the caches colder). That is the likeliest source of v2's figure;
+      nothing else cheap showed.
+    - **Measured** (the volumes bench under the perf lock, 24 rounds of 8 frames, paired on-off medians of the full
+      setting with each ask, one view / split, ms; the start and the ramp at 64 and 191, both fields' light scale 512):
+
+      | | Full | Start and ramp | Fog of war by height | Light scale |
+      | --- | --- | --- | --- | --- |
+      | `LOW`, the Deck preset | 0.070 / 0.129 | 0.071 / 0.121 | 0.074 / 0.130 | 0.072 / 0.132 |
+      | `HIGH`, 4K High | 0.491 / 0.824 | 0.443 / 0.714 | 0.488 / 0.841 | 0.492 / 0.825 |
+      | `ANALYTIC`, 1440p, one view | 0.212 | 0.231 | 0.215 | (no shader change) |
+
+      Each within the others' 10th-90th percentiles: the asks cost nothing measurable.
+    - **Tests:** the volumes test checks the start and the ramp's closed form against a 200000-step quadrature (a
+      uniform medium and height fog above and below its base, rays up, level and down, the start before near, inside the
+      segment and past it, with and without a ramp: 60 cases, within 5e-6 relative), that without them the analytic tier
+      is 0.19.0's formula, a field by height against 4000 sheets of v2's fog of war profile at 10 angles (within 1e-5
+      relative; by length the flattest ray takes 3.88 times as much), the light scale's packing (0 the albedo's bits,
+      512 twice, 64 a quarter) and the new bits accepted. The smoke draws each on the GPU against the CPU reference: the
+      start and the ramp at `LOW` (froxels, integration, the apply), `ANALYTIC` and the `IN_VOLUMES` quads at both, the
+      near ground clearer (22.2 % of the fog without them); the fog of war by height per tenth of the screen against a
+      CPU sum over sheets (0.695 in every tenth, worst 0.0002 at `ANALYTIC`, 0.0004 at `LOW`); a light scale of 512
+      drawing as the albedo doubled and 256 as 0, to the byte, at `LOW` and `ANALYTIC`; the prewarm flag making 52
+      things where its absence makes 48 (the four `_volumes` pipelines of its batches), after which frames with the bit
+      make 0 (12 without the flag); and, against the shaders before the asks, five frames (grid `LOW` and `HIGH`,
+      `ANALYTIC`, `IN_VOLUMES` quads at `LOW` and `ANALYTIC`) with the new fields at 0: 0 pixels differ.
