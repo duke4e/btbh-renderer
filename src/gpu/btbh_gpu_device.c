@@ -348,9 +348,19 @@ static bool btbh_gpu_lazy_environment_enabled(void) {
 
 /* ---- The prewarm's count (0.19.1, BTBHGPUSceneReport.prewarm_created_count) ---- */
 
-/* How many threads count now (0: the wrappers read no thread-local storage), and each thread's innermost scope. */
+/* How many scopes count now (0: the wrappers read no thread-local), and each thread's innermost scope: a plain C11
+   thread-local (MSVC's __declspec(thread)), which can't fail and allocates nothing (review N1: SDL's TLS could fail, the
+   count then reading 0, and kept a block for every host thread until SDL_CleanupTLS). */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BTBH_GPU_THREAD_LOCAL __declspec(thread)
+#else
+#define BTBH_GPU_THREAD_LOCAL _Thread_local
+#endif
 static SDL_AtomicInt btbh_gpu_prewarm_scopes;
-static SDL_TLSID btbh_gpu_prewarm_tls;
+static BTBH_GPU_THREAD_LOCAL BTBHGPUPrewarmCountScope *btbh_gpu_prewarm_scope_of_thread;
+/* The prewarms that list their creations now, on any thread (under btbh_gpu_lazy_lock): the shader names' table is
+   cleared only when none lists and no present records (review N2: one thread's end cleared another's names). */
+static uint32_t btbh_gpu_prewarm_listing_scopes;
 /* A call value btbh_gpu_lazy_recording gives while a prewarm lists its creations (BTBH_GPU_LOG_LAZY_CREATION=1) and no
    lazy creation scope records on the thread: btbh_gpu_lazy_record prints the entry and keeps it nowhere. */
 #define BTBH_GPU_LAZY_CALL_PREWARM_LIST 0x40u
@@ -359,7 +369,7 @@ static BTBHGPUPrewarmCountScope *btbh_gpu_prewarm_scope(void) {
     if (SDL_GetAtomicInt(&btbh_gpu_prewarm_scopes) <= 0) {
         return NULL;
     }
-    return (BTBHGPUPrewarmCountScope *)SDL_GetTLS(&btbh_gpu_prewarm_tls);
+    return btbh_gpu_prewarm_scope_of_thread;
 }
 
 /* Counts a creation of `kind` in this thread's scope, if any. */
@@ -383,12 +393,16 @@ static void btbh_gpu_prewarm_count_kind(BTBHGPULazyCreationKind kind) {
 void btbh_gpu_prewarm_count_begin(BTBHGPUWindow *window, BTBHGPUPrewarmCountScope *scope) {
     SDL_zerop(scope);
     scope->window = window;
-    scope->previous = (BTBHGPUPrewarmCountScope *)SDL_GetTLS(&btbh_gpu_prewarm_tls);
+    scope->previous = btbh_gpu_prewarm_scope_of_thread;
     scope->listing = window != NULL && btbh_gpu_lazy_environment_enabled();
     scope->started_ticks = SDL_GetTicksNS();
-    scope->active = SDL_SetTLS(&btbh_gpu_prewarm_tls, scope, NULL);
-    if (scope->active) {
-        (void)SDL_AddAtomicInt(&btbh_gpu_prewarm_scopes, 1);
+    scope->active = true;
+    btbh_gpu_prewarm_scope_of_thread = scope;
+    (void)SDL_AddAtomicInt(&btbh_gpu_prewarm_scopes, 1);
+    if (scope->listing && scope->previous == NULL) {
+        SDL_LockSpinlock(&btbh_gpu_lazy_lock);
+        btbh_gpu_prewarm_listing_scopes += 1u;
+        SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
     }
 }
 
@@ -496,7 +510,8 @@ void btbh_gpu_lazy_creation_end(const BTBHGPULazyCreationScope *scope) {
     btbh_gpu_lazy_call = scope->previous_call;
     btbh_gpu_lazy_in_prewarm_step = scope->previous_in_prewarm_step;
     SDL_SetAtomicPointer(&btbh_gpu_lazy_window, scope->previous_window);
-    if (scope->previous_window == NULL) {
+    /* (0.19.1: not while a prewarm lists its creations on another thread; it names its pipelines from the table.) */
+    if (scope->previous_window == NULL && btbh_gpu_prewarm_listing_scopes == 0u) {
         SDL_zeroa(btbh_gpu_lazy_shader_names);
         btbh_gpu_lazy_shader_name_next = 0u;
     }
@@ -932,7 +947,7 @@ uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char 
     if (scope == NULL || !scope->active) {
         return 0u;
     }
-    (void)SDL_SetTLS(&btbh_gpu_prewarm_tls, scope->previous, NULL);
+    btbh_gpu_prewarm_scope_of_thread = scope->previous;
     (void)SDL_AddAtomicInt(&btbh_gpu_prewarm_scopes, -1);
     scope->active = false;
     const BTBHGPUPrewarmCount *count = &scope->count;
@@ -948,8 +963,10 @@ uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char 
     }
     if (scope->listing && scope->previous == NULL) {
         SDL_LockSpinlock(&btbh_gpu_lazy_lock);
-        if (SDL_GetAtomicPointer(&btbh_gpu_lazy_window) == NULL) {
-            /* (The listed pipelines' shader names, as a lazy creation scope's end forgets them.) */
+        btbh_gpu_prewarm_listing_scopes -= 1u;
+        if (btbh_gpu_prewarm_listing_scopes == 0u && SDL_GetAtomicPointer(&btbh_gpu_lazy_window) == NULL) {
+            /* (The listed pipelines' shader names, as a lazy creation scope's end forgets them: once no prewarm lists
+               and no present records, so another thread's listing keeps its names.) */
             SDL_zeroa(btbh_gpu_lazy_shader_names);
             btbh_gpu_lazy_shader_name_next = 0u;
         }

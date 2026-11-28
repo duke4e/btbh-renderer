@@ -1226,8 +1226,8 @@ void btbh_gpu_lazy_creation_call_timed(BTBHGPULazyTimedCall call, uint64_t start
 /* Frees the window's log (btbh_gpu_window_destroy). */
 void btbh_gpu_lazy_creation_release(BTBHGPUWindow *window);
 /* The prewarm's count (0.19.1, BTBHGPUSceneReport.prewarm_created_count; btbh_gpu_device.c): what the wrappers above
-   and below make on this thread between btbh_gpu_prewarm_count_begin and _end, by kind. Per thread (SDL's thread-local
-   storage), so loading on another thread doesn't count; nested scopes add into the outer one. With
+   and below make on this thread between btbh_gpu_prewarm_count_begin and _end, by kind. Per thread (a C11
+   thread-local), so loading on another thread doesn't count; nested scopes add into the outer one. With
    BTBH_GPU_LOG_LAZY_CREATION=1 each creation is printed as it is made ("BTBH_GPU_PREWARM_MADE", named as the lazy
    creation log names it, never kept in a window's log) and _end prints the counts ("BTBH_GPU_PREWARM"). Off, a
    creation costs one atomic load more. */
