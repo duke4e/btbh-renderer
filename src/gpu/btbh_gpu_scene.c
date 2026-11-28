@@ -365,10 +365,17 @@ typedef struct BTBHGPUSceneVolumeView {
     float previous_depth[4];
 } BTBHGPUSceneVolumeView;
 
+/* RFC 0019 (since 0.19.1): the records' transfer buffers, one a frame in turn: more than the 3 frames in flight SDL
+   allows (SDL_SetGPUAllowedFramesInFlight), so that the one a frame maps is never still in flight in a game that
+   presents and SDL never has to make a copy of it (it maps with cycle true all the same, in case it is). */
+#define BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS 4u
+
 /* RFC 0019: what the window's volumes made (by the first frame that draws them, or a prewarm with them set), and what a
    frame packs: each view's records (the window's volumes culled by its grid, with their froxel boxes) one after the
    other in the storage buffer (record_first, record_count), the views' blocks. storage: whether the device makes 3D
-   RGBA16F and RGBA8 storage textures. */
+   RGBA16F and RGBA8 storage textures. Since 0.19.1 nothing of it is written with cycle true (SDL kept a copy of each
+   grid texture, and of the records' buffers, per frame in flight, made on a grid's next frames) but the records'
+   transfer buffers, which take turns (record_transfer_next). */
 typedef struct BTBHGPUSceneVolumeRuntime {
     BTBHGPUSceneVolumeView views[BTBH_GPU_SCENE_MAX_VIEWS];
     SDL_GPUComputePipeline *froxel_pipeline;
@@ -382,7 +389,8 @@ typedef struct BTBHGPUSceneVolumeRuntime {
     SDL_GPUTexture *fallback_shadow;
     SDL_GPUTexture *fallback_history;
     SDL_GPUBuffer *record_buffer;
-    SDL_GPUTransferBuffer *record_transfer;
+    SDL_GPUTransferBuffer *record_transfers[BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS];
+    uint32_t record_transfer_next;
     BTBHVolumeRecord records[BTBH_VOLUME_RECORD_CAPACITY];
     uint32_t record_first[BTBH_GPU_SCENE_MAX_VIEWS];
     uint32_t record_count[BTBH_GPU_SCENE_MAX_VIEWS];
@@ -11745,8 +11753,10 @@ static void btbh_gpu_scene_release_volumes(SDL_GPUDevice *device, BTBHGPUSceneVo
     if (volumes->record_buffer != NULL) {
         SDL_ReleaseGPUBuffer(device, volumes->record_buffer);
     }
-    if (volumes->record_transfer != NULL) {
-        SDL_ReleaseGPUTransferBuffer(device, volumes->record_transfer);
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS; ++index) {
+        if (volumes->record_transfers[index] != NULL) {
+            SDL_ReleaseGPUTransferBuffer(device, volumes->record_transfers[index]);
+        }
     }
     const int storage = volumes->storage;
     SDL_zerop(volumes);
@@ -12021,14 +12031,20 @@ static bool btbh_gpu_scene_ensure_volumes(
             info.size = (uint32_t)sizeof(volumes->records);
             volumes->record_buffer = SDL_CreateGPUBuffer(device, &info);
         }
-        if (volumes->record_transfer == NULL) {
-            SDL_GPUTransferBufferCreateInfo info;
-            SDL_zero(info);
-            info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-            info.size = (uint32_t)sizeof(volumes->records);
-            volumes->record_transfer = SDL_CreateGPUTransferBuffer(device, &info);
+        for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS; ++index) {
+            if (volumes->record_transfers[index] == NULL) {
+                SDL_GPUTransferBufferCreateInfo info;
+                SDL_zero(info);
+                info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                info.size = (uint32_t)sizeof(volumes->records);
+                volumes->record_transfers[index] = SDL_CreateGPUTransferBuffer(device, &info);
+            }
+            if (volumes->record_transfers[index] == NULL) {
+                btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+                return false;
+            }
         }
-        if (volumes->record_buffer == NULL || volumes->record_transfer == NULL) {
+        if (volumes->record_buffer == NULL) {
             btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
             return false;
         }
@@ -12385,7 +12401,17 @@ static SDL_GPUTexture *btbh_gpu_scene_volume_field_texture(const BTBHGPUSceneVol
 }
 
 /* The grids: the records' upload, then per view drawing them the froxel pass and the integrate pass. False, with SDL's
-   error set, when a pass failed. */
+   error set, when a pass failed.
+   Since 0.19.1 nothing here is written with cycle true but the records' transfer buffer (one of the ring's, which a
+   game's frames in flight never still hold): SDL kept a copy of every grid texture and of the records' buffer per
+   frame in flight, made on a grid's next frames and kept (at two in flight, the grid's memory twice over). Without
+   cycling SDL orders each write after the reads before it: on Vulkan every storage write begins with the texture's
+   (or the buffer's) barrier from its default use, the same as when it cycled, and a compute pass's sampled reads (the
+   integrate pass's of scatter and emission, the froxel pass's of the last visibility) are ordered before the next
+   frame's writes by the barriers that pass's own writes end with (compute to the vertex and fragment stages, which the
+   next write's barrier waits on); on Metal the textures and buffers are hazard-tracked on the one queue. The ping-pong
+   history is never read and written by one pass: the froxel pass reads visibility[visibility_index] (or the fallback)
+   and writes the other. */
 static bool btbh_gpu_scene_encode_volume_grids(
     SDL_GPUCommandBuffer *command,
     BTBHGPUWindow *window,
@@ -12403,24 +12429,26 @@ static bool btbh_gpu_scene_encode_volume_grids(
         }
     }
     if (record_total > 0u) {
-        void *mapped = SDL_MapGPUTransferBuffer(device, volumes->record_transfer, true);
+        SDL_GPUTransferBuffer *transfer = volumes->record_transfers[volumes->record_transfer_next];
+        volumes->record_transfer_next = (volumes->record_transfer_next + 1u) % BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS;
+        void *mapped = SDL_MapGPUTransferBuffer(device, transfer, true);
         if (mapped == NULL) {
             return false;
         }
         memcpy(mapped, volumes->records, sizeof(BTBHVolumeRecord) * record_total);
-        SDL_UnmapGPUTransferBuffer(device, volumes->record_transfer);
+        SDL_UnmapGPUTransferBuffer(device, transfer);
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
         if (copy == NULL) {
             return false;
         }
         SDL_GPUTransferBufferLocation source;
         SDL_zero(source);
-        source.transfer_buffer = volumes->record_transfer;
+        source.transfer_buffer = transfer;
         SDL_GPUBufferRegion destination;
         SDL_zero(destination);
         destination.buffer = volumes->record_buffer;
         destination.size = (uint32_t)(sizeof(BTBHVolumeRecord) * record_total);
-        SDL_UploadToGPUBuffer(copy, &source, &destination, true);
+        SDL_UploadToGPUBuffer(copy, &source, &destination, false);
         SDL_EndGPUCopyPass(copy);
     }
     const BTBHGPUSceneVolumes *setting = &window->volumes;
@@ -12435,11 +12463,11 @@ static bool btbh_gpu_scene_encode_volume_grids(
         SDL_GPUStorageTextureReadWriteBinding outputs[3];
         SDL_zeroa(outputs);
         outputs[0].texture = view->scatter;
-        outputs[0].cycle = true;
+        outputs[0].cycle = false;
         outputs[1].texture = view->emission;
-        outputs[1].cycle = true;
+        outputs[1].cycle = false;
         outputs[2].texture = view->visibility[write];
-        outputs[2].cycle = true;
+        outputs[2].cycle = false;
         SDL_GPUComputePass *pass = SDL_BeginGPUComputePass(command, outputs, 3u, NULL, 0u);
         if (pass == NULL) {
             return false;
@@ -12475,9 +12503,9 @@ static bool btbh_gpu_scene_encode_volume_grids(
         SDL_GPUStorageTextureReadWriteBinding integrated[2];
         SDL_zeroa(integrated);
         integrated[0].texture = view->integrated;
-        integrated[0].cycle = true;
+        integrated[0].cycle = false;
         integrated[1].texture = view->local;
-        integrated[1].cycle = true;
+        integrated[1].cycle = false;
         pass = SDL_BeginGPUComputePass(command, integrated, 2u, NULL, 0u);
         if (pass == NULL) {
             return false;

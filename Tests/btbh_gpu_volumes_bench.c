@@ -20,11 +20,14 @@
  * fog); typical (height fog and six of the local volumes, two of them emissive; no global fog, no field).
  *
  * BTBH_VOLUMES_BENCH_FIRST=<trials> (0.19.1) measures a new grid's first frames instead of the rounds: each trial gives
- * the grid a new size (grid_width the quality's, then 8 froxels more and back), prewarms one view, waits for the GPU and
- * presents 8 frames as a game does (each ending with a canvas present, so that SDL bounds the frames in flight). It
+ * the grid a new size (grid_width the quality's, then 8 froxels more and back), prewarms one view, waits for the GPU
+ * and presents 8 frames back to back, each ending with a canvas present (a hidden window's presents don't wait for a
+ * swapchain image, so the frames in flight aren't bounded as a visible window's 2 or 3 are). It
  * prints each frame's volume CPU encode (the report's cpu_encode_milliseconds) and the process's local video memory
  * after it against after the prewarm (DXGI's QueryVideoMemoryInfo on Windows; SDL takes video memory in pages of 16 or
  * 64 MiB, so it moves in those steps). Run it in a fresh process for the memory: the first trial's figures are clean.
+ * BTBH_VOLUMES_BENCH_FIRST_WAIT=<n> waits for the GPU after every n frames there, as a visible window's 2 or 3 frames
+ * in flight would (0 or unset: never).
  *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
@@ -738,8 +741,10 @@ int main(void) {
         for (int index = 0; index < 11; ++index) {
             p[index] = shader_paths[index];
         }
-        printf("BENCH first size=%ux%u render=%ux%u quality=%u set=%s trials=%u (video memory in MiB, -1: unread)\n",
-            width, height, render_width, render_height, quality, set_name, first_trials);
+        const char *wait_text = SDL_getenv("BTBH_VOLUMES_BENCH_FIRST_WAIT");
+        const uint32_t wait_every = wait_text != NULL && atoi(wait_text) > 0 ? (uint32_t)atoi(wait_text) : 0u;
+        printf("BENCH first size=%ux%u render=%ux%u quality=%u set=%s trials=%u wait=%u (video memory in MiB, -1: "
+            "unread)\n", width, height, render_width, render_height, quality, set_name, first_trials, wait_every);
         for (uint32_t trial = 0u; trial < first_trials && trial < 64u; ++trial) {
             const uint32_t grid_width = trial % 2u == 0u ? base_width : base_width + 8u;
             scene.volumes.grid_width = (uint16_t)grid_width;
@@ -767,6 +772,9 @@ int main(void) {
                 (void)btbh_gpu_window_scene_volume_report(scene.window, &volume_report);
                 encode[frame] = volume_report.cpu_encode_milliseconds;
                 memory[frame] = process_video_memory();
+                if (wait_every > 0u && (frame + 1u) % wait_every == 0u) {
+                    (void)SDL_WaitForGPUIdle(scene.window->device->gpu);
+                }
             }
             (void)SDL_WaitForGPUIdle(scene.window->device->gpu);
             const double memory_settled = process_video_memory();

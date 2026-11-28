@@ -38,6 +38,9 @@
  *   its volumes and other fields are empty. After a prewarm that draws, frames toggling empty and drawn make nothing,
  *   the first drawn frame after an empty one starts its history afresh and the next keeps it; after a prewarm with an
  *   empty setting the first drawn frame makes nothing.
+ * - The grids written without cycling (0.19.1): the same frames of a moving camera with the history, on two prewarmed
+ *   windows, waited on one by one and submitted back to back (in flight together), are the same to the byte, and the
+ *   back-to-back window makes nothing after its first frame.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -2562,6 +2565,100 @@ static void check_empty_toggle(BTBHGPUDevice *device) {
     }
 }
 
+/* ---- 0.19.1: the grids written without cycling ---- */
+
+#define B2B_FRAMES 6u
+
+/* Two fresh windows, each prewarmed, draw the same 6 frames of a moving camera with the grid's history (HIGH, the
+   case's media and volumes, the IN_VOLUMES quads): one waits for every frame, the other submits all 6 back to back and
+   reads them at the end, so its frames are in flight together and each frame's grid writes follow the last frame's
+   reads only by SDL's ordering (nothing is written with cycle true any more). Every frame is the same to the byte, and
+   after the prewarm the back-to-back window makes nothing. (What SDL itself allocates can't be seen through its API;
+   the bench's BTBH_VOLUMES_BENCH_FIRST measures it.) */
+static void check_back_to_back(BTBHGPUDevice *device) {
+    const ShaderSet *set = &shaders;
+    uint8_t *pixels[2][B2B_FRAMES];
+    uint32_t made_after_prewarm = 0u;
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        SmokeWindow smoke = open_window(device, which == 0u ? "BTBH volumes smoke (frames waited)" :
+            "BTBH volumes smoke (frames back to back)");
+        InScene scene;
+        in_scene_create(&smoke, &scene);
+        GridCase grid;
+        grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, false);
+        grid.volumes.fields[0].density = 0.0f;
+        set_volumes(&smoke, &grid.volumes);
+        BTBHGPUTexture *targets[B2B_FRAMES];
+        for (uint32_t frame = 0u; frame < B2B_FRAMES; ++frame) {
+            BTBHGPUTextureReport texture_report;
+            targets[frame] = btbh_gpu_window_render_target_create(smoke.window, WIDTH, HEIGHT,
+                BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+            assert(targets[frame] != NULL);
+        }
+        Params params = params_default();
+        params.local_lights = true;
+        params.extra_batches = scene.batches;
+        params.extra_instances = &scene.instances[0][0];
+        params.extra_count = IN_QUADS;
+        const BTBHGPUSceneLighting lighting = lighting_of(&params);
+        const BTBHGPUScenePost post = post_plain(BTBH_GPU_SCENE_UPSCALE_LINEAR);
+        BTBHGPUSceneGeometryBatch batches[1u + IN_QUADS];
+        batches[0] = mesh_batch(smoke.ground, 0u);
+        for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+            batches[1u + index] = scene.batches[index];
+            batches[1u + index].first_instance = 2u + index;
+        }
+        BTBHGPUSceneReport report;
+        assert(btbh_gpu_window_scene_prewarm(smoke.window, set->paths[0], set->paths[1], set->paths[2],
+            set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
+            set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post, batches, 1u + IN_QUADS, &report) ==
+            BTBH_GPU_OK);
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+        uint32_t covered = 0u;
+        (void)made_entries(smoke.window, &covered, false);
+        for (uint32_t frame = 0u; frame < B2B_FRAMES; ++frame) {
+            camera_eye_z_shift = 0.3f * (float)frame;
+            assert(present(&smoke, &params, &report) == BTBH_GPU_OK);
+            BTBHGPUTextureReport copied;
+            assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, targets[frame], &copied) == BTBH_GPU_OK);
+            if (which == 0u) {
+                pixels[0][frame] = read_gpu_texture(smoke.window, targets[frame]->texture, WIDTH, HEIGHT, 1u, 4u);
+            }
+            if (which == 1u && frame == 0u) {
+                /* (The first frame may grow the instance buffers, which no prewarm makes.) */
+                (void)made_entries(smoke.window, &covered, false);
+            }
+        }
+        if (which == 1u) {
+            made_after_prewarm = made_entries(smoke.window, &covered, true);
+            for (uint32_t frame = 0u; frame < B2B_FRAMES; ++frame) {
+                pixels[1][frame] = read_gpu_texture(smoke.window, targets[frame]->texture, WIDTH, HEIGHT, 1u, 4u);
+            }
+        }
+        BTBHGPUSceneVolumeReport volume_report;
+        assert(btbh_gpu_window_scene_volume_report(smoke.window, &volume_report) == BTBH_GPU_OK);
+        assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH && volume_report.history_reset == 0u);
+        camera_eye_z_shift = 0.0f;
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
+        set_volumes(&smoke, NULL);
+        for (uint32_t frame = 0u; frame < B2B_FRAMES; ++frame) {
+            btbh_gpu_texture_destroy(targets[frame]);
+        }
+        in_scene_destroy(&scene);
+        close_window(&smoke);
+    }
+    uint32_t differ = 0u;
+    for (uint32_t frame = 0u; frame < B2B_FRAMES; ++frame) {
+        differ += differing_pixels(pixels[0][frame], pixels[1][frame]);
+        free(pixels[0][frame]);
+        free(pixels[1][frame]);
+    }
+    printf("back to back: 6 frames of a moving camera with the grid's history (HIGH, IN_VOLUMES quads) in flight "
+           "together are the frames waited on one by one, %u pixels differing; frames 2-6 after the prewarm made %u "
+           "things\n", differ, made_after_prewarm);
+    assert(differ == 0u && made_after_prewarm == 0u);
+}
+
 typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
@@ -2736,6 +2833,7 @@ int main(void) {
     check_in_volumes(&a, &current, &previous);
     check_empty(&a, &current);
     check_empty_toggle(device);
+    check_back_to_back(device);
     check_reactive(&b);
     check_setter(&a, &b, &current);
     check_fallbacks(device, &a);
