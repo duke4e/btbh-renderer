@@ -1,0 +1,2433 @@
+/* Lit volumes (btbh_gpu_window_scene_set_volumes, RFC 0019 phase 1). Hidden windows; each grid is read back through the
+ * core's btbh_gpu_window_scene_volume_textures, the blocks the frame packed through btbh_gpu_window_scene_volume_blocks,
+ * the HDR picture through btbh_gpu_window_scene_color_texture, and every value is checked against the CPU reference
+ * (btbh_gpu_volumes.h).
+ *
+ * The scene: an unlit ground under a camera looking down at 45 degrees (its colours a smooth pattern), nothing in the
+ * post chain but the tone map, so the scene colour target holds the opaque picture with the volumes laid over it.
+ *
+ * - Identity: never set, set to QUALITY_OFF, set and then cleared (NULL), and set but drawn into a target: each frame is
+ *   byte for byte the frame without volumes.
+ * - The grid (QUALITY_LOW, NO_TEMPORAL): the global medium and height fog, a field read along the view from a texture
+ *   blended between its two writes (CHIMERA's decision), a textureless world field, an ellipsoid with noise, a turned
+ *   box, an emissive Gaussian, an UNLIT, a NO_LOCAL_LIGHTS and a CLEARS volume, lit by the sun, the sky, three lamps and
+ *   two point lights: every froxel's scattered light per extinction and extinction, and its emission and local
+ *   extinction against btbh_volume_froxel on the blocks the frame packed (whose fields are checked against the setting),
+ *   every column's integration against btbh_volume_integrate_column on the froxels read back, and every pixel of the
+ *   picture against the opaque picture times T plus S read from the read-back grid as the apply pass reads it.
+ * - The field's blend: write_blend 0, 0.5 and 1 move the extinction from the previous write's to the current's.
+ * - QUALITY_MEDIUM and HIGH grids' sizes, and a HIGH grid's froxels (four shadow taps, three octaves) against the CPU.
+ * - QUALITY_ANALYTIC: every pixel against btbh_volume_analytic.
+ * - The sun's shadow: a plate over the ground; under it the froxels' light is the sky's alone, beside it the sun's too.
+ * - Scene views: two cameras split down the middle, each view's grid against its own CPU reference, each half of the
+ *   picture against its view's grid.
+ * - Temporal: the sun's shadow read at jittered points and blended over frames settles to the reference's; a moving
+ *   volume's extinction and light are this frame's (no trail); the report's history_reset.
+ * - FSR 3's reactive mask (where the device has FSR 3): the local volumes' opacity times reactive_scale, per pixel.
+ * - The setter: the texture refusals (an array, a render target, another window's, an sRGB texture, a previous write of
+ *   another size), the setting kept after a refusal; a destroyed field texture drops the field.
+ * - The report: quality, grid, views, drawn and culled; the fallbacks (BTBH_DEBUG_VOLUMES_NO_STORAGE=1: ANALYTIC; an
+ *   orthographic camera).
+ * - Prewarm: after a prewarm with the volumes set, the first frame makes nothing; without it, the lazy creation log
+ *   names the volumes' pipelines and grids, each one a prewarm makes.
+ * - A shader directory without production_volume_froxel.comp fails a frame with a grid, naming the file.
+ *
+ * It needs a GPU and the production shaders; with no device it is skipped (77). */
+#undef NDEBUG
+
+#include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_internal.h"
+#include "btbh_gpu_volumes.h"
+
+#include <SDL3/SDL_gpu.h>
+#include <SDL3/SDL_hints.h>
+
+#include <assert.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(BTBH_GPU_SCENE_HAS_VOLUMES)
+#error "BTBH_GPU_SCENE_HAS_VOLUMES"
+#endif
+
+#define SMOKE_SKIP 77
+#define WIDTH 320u
+#define HEIGHT 180u
+
+#if defined(__APPLE__)
+#define SMOKE_SHADER_EXTENSION ".metallib"
+#define SMOKE_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_METALLIB
+#define SMOKE_BACKEND BTBH_GPU_BACKEND_METAL
+#else
+#define SMOKE_SHADER_EXTENSION ".spv"
+#define SMOKE_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_SPIRV
+#define SMOKE_BACKEND BTBH_GPU_BACKEND_VULKAN
+#endif
+
+static const char *const shader_names[11] = {
+    "production_model.vert",
+    "production_animated_model.vert",
+    "production_shadow_fast.vert",
+    "production_shadow_fast.frag",
+    "production_shadow.vert",
+    "production_animated_shadow.vert",
+    "production_shadow.frag",
+    "production_model.frag",
+    "production_model_unshadowed.frag",
+    "production_post.vert",
+    "production_post.frag",
+};
+
+typedef struct ShaderSet {
+    char paths[11][1200];
+} ShaderSet;
+
+static ShaderSet shaders;
+
+static void shader_set_in(ShaderSet *set, const char *directory) {
+    for (int index = 0; index < 11; ++index) {
+        (void)snprintf(set->paths[index], sizeof(set->paths[index]), "%s/%s%s", directory, shader_names[index],
+            SMOKE_SHADER_EXTENSION);
+    }
+}
+
+typedef struct SmokeWindow {
+    BTBHGPUWindow *window;
+    BTBHGPUCustomMesh *ground;
+    BTBHGPUCustomMesh *plate;
+    BTBHGPUTexture *frame;
+    BTBHGPUTexture *portrait;
+} SmokeWindow;
+
+/* ---- Cameras ---- */
+
+typedef struct SmokeCamera {
+    float view_projection[16];
+    float inverse[16];
+    float right[3];
+    float up[3];
+    float position[3];
+} SmokeCamera;
+
+#define CAMERA_NEAR 0.1f
+#define CAMERA_FAR 60.0f
+#define CAMERA_FOV 0.85f
+
+static void multiply(const float a[16], const float b[16], float out[16]) {
+    for (int column = 0; column < 4; ++column) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[k * 4 + row] * b[column * 4 + k];
+            }
+            out[column * 4 + row] = sum;
+        }
+    }
+}
+
+static void invert(const float m[16], float out[16]) {
+    double a[4][8];
+    for (int row = 0; row < 4; ++row) {
+        for (int column = 0; column < 4; ++column) {
+            a[row][column] = m[column * 4 + row];
+            a[row][column + 4] = row == column ? 1.0 : 0.0;
+        }
+    }
+    for (int pivot = 0; pivot < 4; ++pivot) {
+        int best = pivot;
+        for (int row = pivot + 1; row < 4; ++row) {
+            if (fabs(a[row][pivot]) > fabs(a[best][pivot])) {
+                best = row;
+            }
+        }
+        for (int column = 0; column < 8; ++column) {
+            const double swap = a[pivot][column];
+            a[pivot][column] = a[best][column];
+            a[best][column] = swap;
+        }
+        const double scale = a[pivot][pivot];
+        assert(fabs(scale) > 1.0e-12);
+        for (int column = 0; column < 8; ++column) {
+            a[pivot][column] /= scale;
+        }
+        for (int row = 0; row < 4; ++row) {
+            if (row != pivot) {
+                const double factor = a[row][pivot];
+                for (int column = 0; column < 8; ++column) {
+                    a[row][column] -= factor * a[pivot][column];
+                }
+            }
+        }
+    }
+    for (int row = 0; row < 4; ++row) {
+        for (int column = 0; column < 4; ++column) {
+            out[column * 4 + row] = (float)a[row][column + 4];
+        }
+    }
+}
+
+static void cross3(const float a[3], const float b[3], float out[3]) {
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static void normalize3(float v[3]) {
+    const float length = sqrtf(btbh_volume_dot3(v, v));
+    v[0] /= length;
+    v[1] /= length;
+    v[2] /= length;
+}
+
+/* Looking down at 45 degrees on (eye_x, 0, 0) from 8 up and 8 back; orthographic: an orthographic one of the same. */
+/* (The pan case's: the camera moved along z.) */
+static float camera_eye_z_shift = 0.0f;
+
+static SmokeCamera camera_of(float eye_x, uint32_t width, uint32_t height, bool orthographic) {
+    SmokeCamera camera;
+    memset(&camera, 0, sizeof(camera));
+    const float eye[3] = {eye_x, 8.0f, 8.0f + camera_eye_z_shift};
+    float forward[3] = {0.0f, -8.0f, -8.0f};
+    normalize3(forward);
+    const float world_up[3] = {0.0f, 1.0f, 0.0f};
+    float side[3];
+    cross3(forward, world_up, side);
+    normalize3(side);
+    float up[3];
+    cross3(side, forward, up);
+    const float view[16] = {
+        side[0], up[0], -forward[0], 0.0f,
+        side[1], up[1], -forward[1], 0.0f,
+        side[2], up[2], -forward[2], 0.0f,
+        -btbh_volume_dot3(eye, side), -btbh_volume_dot3(eye, up), btbh_volume_dot3(eye, forward), 1.0f,
+    };
+    const float aspect = (float)width / (float)height;
+    if (orthographic) {
+        const float half = 8.0f;
+        const float projection[16] = {
+            1.0f / (half * aspect), 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f / half, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f / (CAMERA_NEAR - CAMERA_FAR), 0.0f,
+            0.0f, 0.0f, CAMERA_NEAR / (CAMERA_NEAR - CAMERA_FAR), 1.0f,
+        };
+        multiply(projection, view, camera.view_projection);
+    } else {
+        const float h = 1.0f / tanf(0.5f * CAMERA_FOV);
+        const float r = CAMERA_FAR / (CAMERA_NEAR - CAMERA_FAR);
+        const float projection[16] = {
+            h / aspect, 0.0f, 0.0f, 0.0f,
+            0.0f, h, 0.0f, 0.0f,
+            0.0f, 0.0f, r, -1.0f,
+            0.0f, 0.0f, r * CAMERA_NEAR, 0.0f,
+        };
+        multiply(projection, view, camera.view_projection);
+    }
+    invert(camera.view_projection, camera.inverse);
+    memcpy(camera.right, side, sizeof(side));
+    memcpy(camera.up, up, sizeof(up));
+    memcpy(camera.position, eye, sizeof(eye));
+    return camera;
+}
+
+/* ---- The scene ---- */
+
+static BTBHGPUSceneLighting lighting_plain(void) {
+    BTBHGPUSceneLighting lighting;
+    memset(&lighting, 0, sizeof(lighting));
+    lighting.ambient_red = 0.6f;
+    lighting.ambient_green = 0.7f;
+    lighting.ambient_blue = 0.9f;
+    lighting.ambient_energy = 0.35f;
+    lighting.directional_energy = 2.0f;
+    lighting.directional_red = 1.0f;
+    lighting.directional_green = 0.9f;
+    lighting.directional_blue = 0.8f;
+    lighting.directional_x = 0.3f;
+    lighting.directional_y = -1.0f;
+    lighting.directional_z = 0.2f;
+    lighting.spot_range = 8.0f;
+    lighting.spot_falloff = 1.0f;
+    lighting.spot_inner_cutoff = 1.0f;
+    return lighting;
+}
+
+/* The lamps and point lights of the grid's case. */
+static void add_local_lights(BTBHGPUSceneLighting *lighting) {
+    lighting->lamp_count = 3u;
+    lighting->lamp_core_radius = 0.8f;
+    const float lamps[3][8] = {
+        {-2.0f, 1.5f, -1.0f, 4.0f, 1.0f, 0.7f, 0.4f, 3.0f},
+        {2.5f, 1.0f, -3.0f, 5.0f, 0.4f, 0.6f, 1.0f, 2.0f},
+        {0.0f, 2.0f, -6.0f, 3.0f, 1.0f, 1.0f, 1.0f, 4.0f},
+    };
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        memcpy(lighting->lamp_position_reach[index], &lamps[index][0], 4u * sizeof(float));
+        memcpy(lighting->lamp_color_energy[index], &lamps[index][4], 4u * sizeof(float));
+    }
+    lighting->point_light_count = 2u;
+    const float points[2][8] = {
+        {0.0f, 1.5f, -4.0f, 4.0f, 1.0f, 0.5f, 0.2f, 3.0f},
+        {-3.0f, 0.5f, 1.0f, 3.0f, 0.2f, 0.4f, 1.0f, 1.5f},
+    };
+    memcpy(lighting->point_lights, points, sizeof(points));
+    lighting->point_light_ceiling = 1.5f;
+}
+
+static BTBHGPUScenePost post_plain(uint8_t upscale_mode) {
+    BTBHGPUScenePost post;
+    memset(&post, 0, sizeof(post));
+    post.tonemap_white = 1.0f;
+    post.exposure = 1.0f;
+    post.contrast = 1.0f;
+    post.saturation = 1.0f;
+    post.blur_curve = 1.0f;
+    post.tonemap_mode = BTBH_GPU_SCENE_TONEMAP_ACES;
+    post.upscale_mode = upscale_mode;
+    post.temporal_camera_near = CAMERA_NEAR;
+    post.temporal_camera_far = CAMERA_FAR;
+    post.temporal_vertical_fov = CAMERA_FOV;
+    post.temporal_frame_seconds = 1.0f / 60.0f;
+    post.temporal_meters_per_unit = 1.0f;
+    post.temporal_reactive_scale = 0.8f;
+    return post;
+}
+
+static void ground_colour(float x, float z, float out[3]) {
+    out[0] = 0.45f + 0.33f * sinf(0.9f * x + 0.3f * z);
+    out[1] = 0.45f + 0.33f * sinf(0.75f * z - 0.2f * x + 1.0f);
+    out[2] = 0.45f + 0.33f * sinf(0.55f * (x + z) + 2.0f);
+}
+
+#define GRID 96u
+#define GROUND_EXTENT 30.0f
+
+/* A grid over x, z in -extent..extent at height y, facing up, its vertex colours ground_colour (or white). */
+static BTBHGPUCustomMesh *create_quad_grid(BTBHGPUWindow *window, float x0, float z0, float x1, float z1, float y,
+    uint32_t cells, bool coloured) {
+    const uint32_t side = cells + 1u;
+    float *vertices = calloc((size_t)side * side * 24u, sizeof(float));
+    uint32_t *indices = calloc((size_t)cells * cells * 6u, sizeof(uint32_t));
+    assert(vertices != NULL && indices != NULL);
+    for (uint32_t row = 0u; row < side; ++row) {
+        for (uint32_t column = 0u; column < side; ++column) {
+            float *vertex = &vertices[((size_t)row * side + column) * 24u];
+            const float x = x0 + (x1 - x0) * (float)column / (float)cells;
+            const float z = z0 + (z1 - z0) * (float)row / (float)cells;
+            vertex[0] = x;
+            vertex[1] = y;
+            vertex[2] = z;
+            vertex[4] = 1.0f;
+            vertex[6] = (float)column / (float)cells;
+            vertex[7] = (float)row / (float)cells;
+            vertex[8] = 1.0f;
+            vertex[11] = 1.0f;
+            float colour[3] = {1.0f, 1.0f, 1.0f};
+            if (coloured) {
+                ground_colour(x, z, colour);
+            }
+            vertex[12] = colour[0];
+            vertex[13] = colour[1];
+            vertex[14] = colour[2];
+            vertex[15] = 1.0f;
+            vertex[20] = 1.0f;
+        }
+    }
+    uint32_t *index = indices;
+    for (uint32_t row = 0u; row < cells; ++row) {
+        for (uint32_t column = 0u; column < cells; ++column) {
+            const uint32_t a = row * side + column;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + side;
+            const uint32_t d = c + 1u;
+            const uint32_t quad[6] = {a, c, b, b, c, d};
+            memcpy(index, quad, sizeof(quad));
+            index += 6;
+        }
+    }
+    BTBHGPUCustomMeshReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUCustomMesh *mesh = btbh_gpu_window_custom_mesh_create(window, vertices,
+        (uint32_t)((size_t)side * side * 24u * sizeof(float)), side * side, indices, cells * cells * 6u, &report);
+    if (mesh == NULL) {
+        fprintf(stderr, "mesh: %s\n", report.message);
+    }
+    assert(mesh != NULL);
+    free(vertices);
+    free(indices);
+    return mesh;
+}
+
+static void instance(float out[24], const float colour[4]) {
+    memset(out, 0, 24 * sizeof(float));
+    out[0] = 1.0f;
+    out[5] = 1.0f;
+    out[10] = 1.0f;
+    out[15] = 1.0f;
+    memcpy(&out[16], colour, 4 * sizeof(float));
+}
+
+static BTBHGPUSceneGeometryBatch mesh_batch(BTBHGPUCustomMesh *mesh, uint32_t first) {
+    BTBHGPUSceneGeometryBatch batch;
+    memset(&batch, 0, sizeof(batch));
+    batch.kind = BTBH_GPU_SCENE_GEOMETRY_CUSTOM_MESH;
+    batch.custom_mesh = mesh;
+    batch.material_slot = -1;
+    batch.first_instance = first;
+    batch.instance_count = 1u;
+    batch.albedo_red = 255u;
+    batch.albedo_green = 255u;
+    batch.albedo_blue = 255u;
+    batch.albedo_alpha = 255u;
+    batch.uv_scale_x = 1.0f;
+    batch.uv_scale_y = 1.0f;
+    batch.roughness = 0.5f;
+    batch.occlusion = 1.0f;
+    batch.unlit_enabled = 1u;
+    batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS;
+    batch.cull_mode = BTBH_GPU_SCENE_CULL_NONE;
+    batch.stencil_pass = BTBH_GPU_SCENE_STENCIL_REPLACE;
+    return batch;
+}
+
+typedef struct Params {
+    const ShaderSet *shaders;
+    uint8_t upscale_mode;
+    uint32_t render_width;
+    uint32_t render_height;
+    float eye_x;
+    /* Two views split down the middle, view 1's camera this far along x (0: one view). */
+    bool split;
+    float view1_offset;
+    bool orthographic;
+    /* With the plate (the shadow's case): the sun straight down through a map over the scene. */
+    bool plate;
+    bool local_lights;
+    /* post->temporal_reset. */
+    bool reset;
+    /* Transparent batches drawn after the ground (RFC 0019's IN_VOLUMES cases), each with its instance (24 floats). */
+    const BTBHGPUSceneGeometryBatch *extra_batches;
+    const float *extra_instances;
+    uint32_t extra_count;
+    /* With split: the line between the views at this angle from vertical (radians; 0: vertical). */
+    float split_angle;
+    /* With split: the second view's clip near, not exactly, the first's negation (turned by 1e-4 rad and moved by 0.3
+       px). */
+    bool split_skew;
+} Params;
+
+#define MAX_EXTRA 12u
+
+/* The split's first view's half (output pixels: kept where c[0] x + c[1] y + c[2] >= 0); the second view's is its
+   negation. */
+static void split_clip(const Params *params, float clip[3]) {
+    const float nx = cosf(params->split_angle);
+    const float ny = sinf(params->split_angle);
+    clip[0] = -nx;
+    clip[1] = -ny;
+    clip[2] = nx * 0.5f * (float)WIDTH + ny * 0.5f * (float)HEIGHT;
+}
+
+static Params params_default(void) {
+    Params params;
+    memset(&params, 0, sizeof(params));
+    params.shaders = &shaders;
+    params.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+    params.render_width = WIDTH;
+    params.render_height = HEIGHT;
+    return params;
+}
+
+static BTBHGPUSceneLighting lighting_of(const Params *params) {
+    BTBHGPUSceneLighting lighting = lighting_plain();
+    if (params->local_lights) {
+        add_local_lights(&lighting);
+    }
+    if (params->plate) {
+        lighting.directional_x = 0.0f;
+        lighting.directional_y = -1.0f;
+        lighting.directional_z = 0.0f;
+        lighting.ambient_energy = 0.0f;
+        lighting.directional_shadow_enabled = 1u;
+        /* Orthographic, straight down: x and z over -10..10, depth 0 at y = 10 to 1 at y = -2. */
+        const float shadow[16] = {
+            0.1f, 0.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, -1.0f / 12.0f, 0.0f,
+            0.0f, -0.1f, 0.0f, 0.0f,
+            0.0f, 0.0f, 10.0f / 12.0f, 1.0f,
+        };
+        memcpy(lighting.directional_shadow_view_projection, shadow, sizeof(shadow));
+    }
+    return lighting;
+}
+
+static BTBHGPUResult present(SmokeWindow *smoke, const Params *params, BTBHGPUSceneReport *report) {
+    float instances[2u + MAX_EXTRA][24];
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    instance(instances[0], white);
+    instance(instances[1], white);
+    BTBHGPUSceneGeometryBatch batches[2u + MAX_EXTRA];
+    batches[0] = mesh_batch(smoke->ground, 0u);
+    batches[1] = mesh_batch(smoke->plate, 1u);
+    uint32_t batch_count = params->plate ? 2u : 1u;
+    assert(params->extra_count <= MAX_EXTRA);
+    for (uint32_t index = 0u; index < params->extra_count; ++index) {
+        memcpy(instances[2u + index], &params->extra_instances[index * 24u], sizeof(instances[0]));
+        batches[batch_count] = params->extra_batches[index];
+        batches[batch_count].first_instance = 2u + index;
+        batch_count += 1u;
+    }
+    const uint32_t instance_count = 2u + params->extra_count;
+    const BTBHGPUSceneLighting lighting = lighting_of(params);
+    BTBHGPUScenePost post = post_plain(params->upscale_mode);
+    post.temporal_reset = params->reset ? 1u : 0u;
+    const SmokeCamera camera = camera_of(params->eye_x, WIDTH, HEIGHT, params->orthographic);
+    const ShaderSet *set = params->shaders;
+    if (!params->split) {
+        return btbh_gpu_window_scene_present_instances(smoke->window, set->paths[0], set->paths[1], set->paths[2],
+            set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
+            set->paths[10], SMOKE_SHADER_FORMAT, params->render_width, params->render_height, camera.view_projection,
+            camera.right, camera.up, camera.position, &lighting, &post, &instances[0][0], instance_count,
+            instance_count, batches, batch_count, 23u, 41u, 67u, 255u, report);
+    }
+    BTBHGPUSceneView views[2];
+    memset(views, 0, sizeof(views));
+    const SmokeCamera second = camera_of(params->eye_x + params->view1_offset, WIDTH, HEIGHT, false);
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const SmokeCamera *view_camera = index == 0u ? &camera : &second;
+        memcpy(views[index].view_projection, view_camera->view_projection, sizeof(views[index].view_projection));
+        memcpy(views[index].right, view_camera->right, sizeof(views[index].right));
+        memcpy(views[index].up, view_camera->up, sizeof(views[index].up));
+        memcpy(views[index].position, view_camera->position, sizeof(views[index].position));
+        float clip[3];
+        split_clip(params, clip);
+        const float sign = index == 0u ? 1.0f : -1.0f;
+        views[index].clip[0] = sign * clip[0];
+        views[index].clip[1] = sign * clip[1];
+        views[index].clip[2] = sign * clip[2];
+        if (index == 1u && params->split_skew) {
+            const float turn = 1.0e-4f;
+            const float x = views[1].clip[0];
+            const float y = views[1].clip[1];
+            views[1].clip[0] = x * cosf(turn) - y * sinf(turn);
+            views[1].clip[1] = x * sinf(turn) + y * cosf(turn);
+            views[1].clip[2] += 0.3f;
+        }
+    }
+    BTBHGPUSceneViewReport view_reports[2];
+    return btbh_gpu_window_scene_present_views(smoke->window, set->paths[0], set->paths[1], set->paths[2],
+        set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
+        set->paths[10], SMOKE_SHADER_FORMAT, params->render_width, params->render_height, views, 2u, &lighting, &post,
+        &instances[0][0], instance_count, instance_count, batches, NULL, NULL, batch_count, 23u, 41u, 67u, 255u,
+        view_reports, report);
+}
+
+/* ---- Read-backs ---- */
+
+static uint8_t *read_gpu_texture(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
+    uint32_t depth, uint32_t texel) {
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t size = width * height * depth * texel;
+    SDL_GPUTransferBufferCreateInfo info;
+    SDL_zero(info);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    info.size = size;
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    assert(transfer != NULL);
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    assert(command != NULL);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    SDL_GPUTextureRegion region;
+    SDL_zero(region);
+    region.texture = texture;
+    region.w = width;
+    region.h = height;
+    region.d = depth;
+    SDL_GPUTextureTransferInfo destination;
+    SDL_zero(destination);
+    destination.transfer_buffer = transfer;
+    SDL_DownloadFromGPUTexture(copy, &region, &destination);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    assert(fence != NULL);
+    assert(SDL_WaitForGPUFences(device, true, &fence, 1u));
+    SDL_ReleaseGPUFence(device, fence);
+    uint8_t *bytes = malloc(size);
+    assert(bytes != NULL);
+    const void *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    assert(mapped != NULL);
+    memcpy(bytes, mapped, size);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    return bytes;
+}
+
+/* An RGBA16F texture read back as floats. */
+static float *read_halves(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
+    uint32_t depth) {
+    uint8_t *bytes = read_gpu_texture(window, texture, width, height, depth, 8u);
+    const size_t count = (size_t)width * height * depth * 4u;
+    float *values = malloc(count * sizeof(float));
+    assert(values != NULL);
+    for (size_t index = 0u; index < count; ++index) {
+        uint16_t half = 0u;
+        memcpy(&half, bytes + index * 2u, 2u);
+        values[index] = btbh_volume_half_to_float(half);
+    }
+    free(bytes);
+    return values;
+}
+
+/* An RGBA8 3D texture read back as floats (0..1). */
+static float *read_unorm(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
+    uint32_t depth) {
+    uint8_t *bytes = read_gpu_texture(window, texture, width, height, depth, 4u);
+    const size_t count = (size_t)width * height * depth * 4u;
+    float *values = malloc(count * sizeof(float));
+    assert(values != NULL);
+    for (size_t index = 0u; index < count; ++index) {
+        values[index] = (float)bytes[index] / 255.0f;
+    }
+    free(bytes);
+    return values;
+}
+
+/* The HDR picture (the scene colour target) after the last frame, as floats (four a pixel). */
+static float *read_hdr(SmokeWindow *smoke) {
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUTexture *texture = btbh_gpu_window_scene_color_texture(smoke->window, &format);
+    assert(texture != NULL && format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    return read_halves(smoke->window, texture, WIDTH, HEIGHT, 1u);
+}
+
+static uint8_t *read_frame(SmokeWindow *smoke) {
+    BTBHGPUTexture *texture = smoke->frame;
+    return read_gpu_texture(smoke->window, texture->texture, texture->width, texture->height, 1u, 4u);
+}
+
+/* Presents (which must succeed) and copies the frame out; returns the frame's pixels. */
+static uint8_t *frame_pixels(SmokeWindow *smoke, const Params *params, BTBHGPUSceneReport *out_report) {
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = present(smoke, params, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "present: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    BTBHGPUTextureReport copied;
+    const BTBHGPUResult copy_result = btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied);
+    if (copy_result != BTBH_GPU_OK) {
+        fprintf(stderr, "copy: %s\n", copied.message);
+    }
+    assert(copy_result == BTBH_GPU_OK);
+    if (out_report != NULL) {
+        *out_report = report;
+    }
+    return read_frame(smoke);
+}
+
+static void set_volumes(SmokeWindow *smoke, const BTBHGPUSceneVolumes *volumes) {
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_set_volumes(smoke->window, volumes, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "set_volumes: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK && report.result == BTBH_GPU_OK);
+}
+
+static uint32_t differing_pixels(const uint8_t *a, const uint8_t *b) {
+    uint32_t count = 0u;
+    for (uint32_t index = 0u; index < WIDTH * HEIGHT; ++index) {
+        if (memcmp(a + index * 4u, b + index * 4u, 4u) != 0) {
+            count += 1u;
+        }
+    }
+    return count;
+}
+
+/* ---- The fields' textures, on the GPU and on the CPU ---- */
+
+#define FIELD_SIZE 64u
+
+typedef struct FieldTexture {
+    BTBHGPUTexture *texture;
+    uint8_t pixels[FIELD_SIZE * FIELD_SIZE * 4u];
+} FieldTexture;
+
+/* A texture whose alpha is 255 (fog) outside a disc round (cx, cy) texels of radius r, 0 inside it with a soft rim; red a
+   gradient. */
+static void field_pixels(uint8_t *pixels, float cx, float cy, float r) {
+    for (uint32_t y = 0u; y < FIELD_SIZE; ++y) {
+        for (uint32_t x = 0u; x < FIELD_SIZE; ++x) {
+            uint8_t *texel = &pixels[(y * FIELD_SIZE + x) * 4u];
+            const float d = sqrtf(((float)x - cx) * ((float)x - cx) + ((float)y - cy) * ((float)y - cy));
+            const float fog = btbh_volume_smoothstep(r - 3.0f, r + 3.0f, d);
+            texel[0] = (uint8_t)(x * 4u);
+            texel[1] = (uint8_t)(y * 4u);
+            texel[2] = 128u;
+            texel[3] = (uint8_t)(fog * 255.0f + 0.5f);
+        }
+    }
+}
+
+static void field_create(SmokeWindow *smoke, FieldTexture *field, float cx, float cy, float r) {
+    field_pixels(field->pixels, cx, cy, r);
+    BTBHGPUTextureReport report;
+    memset(&report, 0, sizeof(report));
+    field->texture = btbh_gpu_window_texture_create_rgba8_ex(smoke->window, field->pixels, FIELD_SIZE, FIELD_SIZE, 0u,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &report);
+    if (field->texture == NULL) {
+        fprintf(stderr, "field texture: %s\n", report.message);
+    }
+    assert(field->texture != NULL);
+}
+
+/* The CPU's read of a field (bilinear, clamped), its channel: the reference's BTBHVolumeFieldReader. */
+typedef struct FieldContext {
+    const FieldTexture *textures[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT][2];
+    const BTBHVolumeFieldUniforms *fields;
+} FieldContext;
+
+static float field_read(void *context, uint32_t field, uint32_t which, float u, float v) {
+    const FieldContext *fields = (const FieldContext *)context;
+    const FieldTexture *texture = fields->textures[field][which];
+    assert(texture != NULL);
+    const uint32_t channel = fields->fields[field].info[0];
+    const float x = u * (float)FIELD_SIZE - 0.5f;
+    const float y = v * (float)FIELD_SIZE - 0.5f;
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float tx = x - fx;
+    const float ty = y - fy;
+    float corners[4];
+    for (int corner = 0; corner < 4; ++corner) {
+        int cx = (int)fx + (corner & 1);
+        int cy = (int)fy + ((corner >> 1) & 1);
+        cx = cx < 0 ? 0 : (cx >= (int)FIELD_SIZE ? (int)FIELD_SIZE - 1 : cx);
+        cy = cy < 0 ? 0 : (cy >= (int)FIELD_SIZE ? (int)FIELD_SIZE - 1 : cy);
+        corners[corner] = (float)texture->pixels[((uint32_t)cy * FIELD_SIZE + (uint32_t)cx) * 4u + channel] / 255.0f;
+    }
+    const float top = corners[0] + (corners[1] - corners[0]) * tx;
+    const float bottom = corners[2] + (corners[3] - corners[2]) * tx;
+    return top + (bottom - top) * ty;
+}
+
+/* ---- The grid's case ---- */
+
+static BTBHGPUSceneVolume volume_of(uint8_t shape, float x, float y, float z, float size) {
+    BTBHGPUSceneVolume volume;
+    memset(&volume, 0, sizeof(volume));
+    volume.shape = shape;
+    volume.center[0] = x;
+    volume.center[1] = y;
+    volume.center[2] = z;
+    volume.density = 0.9f;
+    volume.axis_x[0] = size;
+    volume.axis_y[1] = size * 0.7f;
+    volume.axis_z[2] = size;
+    volume.albedo[0] = 0.7f;
+    volume.albedo[1] = 0.65f;
+    volume.albedo[2] = 0.6f;
+    volume.phase_g = 0.3f;
+    return volume;
+}
+
+#define CASE_VOLUMES 7u
+
+typedef struct GridCase {
+    BTBHGPUSceneVolume list[CASE_VOLUMES];
+    BTBHGPUSceneVolumes volumes;
+} GridCase;
+
+static void grid_case(GridCase *grid, const FieldTexture *current, const FieldTexture *previous, uint8_t quality,
+    bool no_temporal) {
+    memset(grid, 0, sizeof(*grid));
+    BTBHGPUSceneVolume *list = grid->list;
+    list[0] = volume_of(BTBH_GPU_SCENE_VOLUME_ELLIPSOID, -2.0f, 1.0f, -2.0f, 1.4f);
+    list[0].edge_softness = 0.6f;
+    list[0].noise_strength = 0.6f;
+    list[0].noise_frequency = 1.3f;
+    list[0].noise_offset[1] = 0.37f;
+    list[1] = volume_of(BTBH_GPU_SCENE_VOLUME_BOX, 2.0f, 0.8f, -1.0f, 1.0f);
+    list[1].axis_x[0] = 1.2f * cosf(0.5f);
+    list[1].axis_x[2] = 1.2f * sinf(0.5f);
+    list[1].axis_z[0] = -0.9f * sinf(0.5f);
+    list[1].axis_z[2] = 0.9f * cosf(0.5f);
+    list[1].edge_softness = 0.3f;
+    list[2] = volume_of(BTBH_GPU_SCENE_VOLUME_GAUSSIAN, 0.0f, 1.5f, -4.0f, 1.6f);
+    list[2].density = 2.0f;
+    list[2].emission[0] = 4.0f;
+    list[2].emission[1] = 1.6f;
+    list[2].emission[2] = 0.4f;
+    list[2].emission_falloff = 1.0f;
+    list[3] = volume_of(BTBH_GPU_SCENE_VOLUME_ELLIPSOID, -3.5f, 0.6f, 0.5f, 0.8f);
+    list[3].flags = BTBH_GPU_SCENE_VOLUME_UNLIT;
+    list[3].emission[1] = 0.6f;
+    list[4] = volume_of(BTBH_GPU_SCENE_VOLUME_ELLIPSOID, 3.0f, 1.2f, -5.0f, 1.2f);
+    list[4].flags = BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS;
+    list[4].light_scale = 0.5f;
+    list[5] = volume_of(BTBH_GPU_SCENE_VOLUME_ELLIPSOID, 0.5f, 0.5f, -0.5f, 1.3f);
+    list[5].flags = BTBH_GPU_SCENE_VOLUME_CLEARS;
+    list[5].density = 0.0f;
+    list[5].edge_softness = 0.5f;
+    /* Off in the distance, out of every grid (culled). */
+    list[6] = volume_of(BTBH_GPU_SCENE_VOLUME_ELLIPSOID, 40.0f, 1.0f, 40.0f, 1.0f);
+    BTBHGPUSceneVolumes *volumes = &grid->volumes;
+    volumes->quality = quality;
+    volumes->flags = no_temporal ? BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL : 0u;
+    volumes->near_distance = 2.0f;
+    volumes->far_distance = 24.0f;
+    volumes->slice_curve = 0.5f;
+    volumes->global_albedo[0] = 0.8f;
+    volumes->global_albedo[1] = 0.85f;
+    volumes->global_albedo[2] = 0.9f;
+    volumes->global_density = 0.02f;
+    volumes->global_phase_g = 0.2f;
+    volumes->height_density = 0.15f;
+    volumes->height_base = 0.5f;
+    volumes->height_falloff = 1.2f;
+    volumes->reactive_scale = 0.6f;
+    volumes->volume_count = CASE_VOLUMES;
+    volumes->volumes = list;
+    /* Field 0: the fog of war, read along the view, blended between its two writes. */
+    BTBHGPUSceneVolumeField *fog = &volumes->fields[0];
+    fog->texture = current != NULL ? current->texture : NULL;
+    fog->previous_texture = previous != NULL ? previous->texture : NULL;
+    fog->world_rect[0] = -8.0f;
+    fog->world_rect[1] = -12.0f;
+    fog->world_rect[2] = 8.0f;
+    fog->world_rect[3] = 4.0f;
+    fog->bottom = -1.0f;
+    fog->top = 2.0f;
+    fog->top_softness = 0.5f;
+    fog->density = 0.4f;
+    fog->profile_exponent = 1.0f;
+    fog->emission[0] = 0.02f;
+    fog->emission[1] = 0.03f;
+    fog->emission[2] = 0.05f;
+    fog->noise_strength = 0.3f;
+    fog->noise_frequency = 0.8f;
+    fog->write_blend = 0.3f;
+    fog->channel = 3u;
+    fog->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT;
+    /* Field 1: a textureless slab inside a rectangle, at each point's own x, z, lit. */
+    BTBHGPUSceneVolumeField *slab = &volumes->fields[1];
+    slab->world_rect[0] = -3.0f;
+    slab->world_rect[1] = -6.0f;
+    slab->world_rect[2] = 3.0f;
+    slab->world_rect[3] = 0.0f;
+    slab->bottom = 0.0f;
+    slab->top = 1.0f;
+    slab->top_softness = 0.3f;
+    slab->density = 0.3f;
+    slab->albedo[0] = 0.9f;
+    slab->albedo[1] = 0.8f;
+    slab->albedo[2] = 0.5f;
+    slab->phase_g = -0.2f;
+    slab->noise_strength = 0.5f;
+    slab->noise_frequency = 1.1f;
+}
+
+/* ---- Comparisons ---- */
+
+typedef struct Errors {
+    double worst;
+    uint32_t outliers;
+    uint32_t compared;
+} Errors;
+
+/* |gpu - cpu| within relative * max(|cpu|, floor) + absolute; a miss is an outlier. */
+static void compare_value(Errors *errors, float gpu, float cpu, float relative, float absolute, float floor_value) {
+    const float scale = fabsf(cpu) > floor_value ? fabsf(cpu) : floor_value;
+    const float error = fabsf(gpu - cpu);
+    const double normalised = (double)error / (double)(relative * scale + absolute);
+    errors->worst = normalised > errors->worst ? normalised : errors->worst;
+    errors->compared += 1u;
+    if (error > relative * scale + absolute) {
+        errors->outliers += 1u;
+    }
+}
+
+typedef struct Grid {
+    uint32_t size[3];
+    float *scatter;
+    float *emission;
+    float *integrated;
+    float *local;
+} Grid;
+
+static Grid read_grid(SmokeWindow *smoke, uint32_t view) {
+    Grid grid;
+    memset(&grid, 0, sizeof(grid));
+    SDL_GPUTexture *scatter = NULL;
+    SDL_GPUTexture *emission = NULL;
+    SDL_GPUTexture *integrated = NULL;
+    SDL_GPUTexture *local = NULL;
+    btbh_gpu_window_scene_volume_textures(smoke->window, view, &scatter, &emission, &integrated, &local, grid.size);
+    assert(scatter != NULL && emission != NULL && integrated != NULL && local != NULL && grid.size[0] > 0u);
+    grid.scatter = read_halves(smoke->window, scatter, grid.size[0], grid.size[1], grid.size[2]);
+    grid.emission = read_halves(smoke->window, emission, grid.size[0], grid.size[1], grid.size[2]);
+    grid.integrated = read_halves(smoke->window, integrated, grid.size[0], grid.size[1], grid.size[2]);
+    grid.local = read_unorm(smoke->window, local, grid.size[0], grid.size[1], grid.size[2]);
+    return grid;
+}
+
+static void free_grid(Grid *grid) {
+    free(grid->scatter);
+    free(grid->emission);
+    free(grid->integrated);
+    free(grid->local);
+}
+
+static size_t texel_index(const uint32_t size[3], uint32_t i, uint32_t j, uint32_t k) {
+    return (((size_t)k * size[1] + j) * size[0] + i) * 4u;
+}
+
+/* A sun visibility for the reference (1, or the plate's shadow: 0 under it, 1 clear of it, -1 near its edge). */
+typedef float (*SunVisibility)(const float p[3]);
+
+static float sun_clear(const float p[3]) {
+    (void)p;
+    return 1.0f;
+}
+
+/* Every froxel of view `view` against btbh_volume_froxel on the blocks the frame packed; then every column's integration
+   against btbh_volume_integrate_column on the froxels read back. Returns the grid (read back). */
+static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, SunVisibility visibility,
+    const char *name) {
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, view, &u, &integrate, &apply, &analytic, &records);
+    assert(u != NULL && records != NULL);
+    fields->fields = u->fields;
+    Grid grid = read_grid(smoke, view);
+    assert(grid.size[0] == u->grid[0] && grid.size[1] == u->grid[1] && grid.size[2] == u->grid[2]);
+    Errors light = {0.0, 0u, 0u};
+    Errors extinction = {0.0, 0u, 0u};
+    Errors emission = {0.0, 0u, 0u};
+    uint32_t skipped = 0u;
+    uint32_t nonempty = 0u;
+    for (uint32_t k = 0u; k < grid.size[2]; ++k) {
+        for (uint32_t j = 0u; j < grid.size[1]; ++j) {
+            for (uint32_t i = 0u; i < grid.size[0]; ++i) {
+                float p[3];
+                assert(btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, grid.size, u->depth,
+                    (float)i + 0.5f, (float)j + 0.5f, (float)k + 0.5f, p));
+                const float sun = visibility(p);
+                if (sun < 0.0f) {
+                    skipped += 1u;
+                    continue;
+                }
+                float history[4];
+                float emitted[4];
+                btbh_volume_froxel(u, records, i, j, k, sun, field_read, fields, history, emitted);
+                const size_t at = texel_index(grid.size, i, j, k);
+                for (int channel = 0; channel < 3; ++channel) {
+                    compare_value(&light, grid.scatter[at + (size_t)channel], history[channel], 0.02f, 3.0e-4f, 0.05f);
+                    compare_value(&emission, grid.emission[at + (size_t)channel], emitted[channel], 0.02f, 3.0e-4f,
+                        0.01f);
+                }
+                compare_value(&extinction, grid.scatter[at + 3u], history[3], 0.02f, 2.0e-4f, 0.02f);
+                compare_value(&extinction, grid.emission[at + 3u], emitted[3], 0.02f, 2.0e-4f, 0.02f);
+                nonempty += history[3] > 0.0f ? 1u : 0u;
+            }
+        }
+    }
+    /* The integration on the froxels read back: the column's own inputs, so only the pass's arithmetic counts. */
+    Errors integrated = {0.0, 0u, 0u};
+    const size_t column_size = (size_t)grid.size[2] * 4u;
+    float *history_column = malloc(column_size * sizeof(float));
+    float *emission_column = malloc(column_size * sizeof(float));
+    float *integrated_column = malloc(column_size * sizeof(float));
+    float *local_column = malloc(column_size * sizeof(float));
+    assert(history_column != NULL && emission_column != NULL && integrated_column != NULL && local_column != NULL);
+    for (uint32_t j = 0u; j < grid.size[1]; ++j) {
+        for (uint32_t i = 0u; i < grid.size[0]; ++i) {
+            for (uint32_t k = 0u; k < grid.size[2]; ++k) {
+                memcpy(&history_column[k * 4u], &grid.scatter[texel_index(grid.size, i, j, k)], 4u * sizeof(float));
+                memcpy(&emission_column[k * 4u], &grid.emission[texel_index(grid.size, i, j, k)], 4u * sizeof(float));
+            }
+            btbh_volume_integrate_column(integrate, i, j, history_column, emission_column, 4u, integrated_column,
+                local_column);
+            for (uint32_t k = 0u; k < grid.size[2]; ++k) {
+                const size_t at = texel_index(grid.size, i, j, k);
+                for (int channel = 0; channel < 4; ++channel) {
+                    compare_value(&integrated, grid.integrated[at + (size_t)channel],
+                        integrated_column[k * 4u + (uint32_t)channel], 0.004f, 2.0e-4f, 0.05f);
+                }
+                compare_value(&integrated, grid.local[at], local_column[k * 4u], 0.0f, 2.5f / 255.0f, 1.0f);
+            }
+        }
+    }
+    free(history_column);
+    free(emission_column);
+    free(integrated_column);
+    free(local_column);
+    printf("%s: grid %ux%ux%u, %u records, %u froxels with a medium; froxels' light worst %.2f of the tolerance (%u "
+           "outliers of %u), extinction %.2f (%u), emission %.2f (%u); integration %.2f (%u of %u); %u near the "
+           "shadow's edge skipped\n",
+        name, grid.size[0], grid.size[1], grid.size[2], u->grid[3], nonempty, light.worst, light.outliers,
+        light.compared, extinction.worst, extinction.outliers, emission.worst, emission.outliers, integrated.worst,
+        integrated.outliers, integrated.compared, skipped);
+    /* (A froxel on a noise cell's or a shape's edge may land a hair the other way on the GPU.) */
+    assert(light.outliers <= light.compared / 500u);
+    assert(extinction.outliers <= extinction.compared / 500u);
+    assert(emission.outliers <= emission.compared / 500u);
+    assert(integrated.outliers == 0u);
+    assert(nonempty > 0u);
+    return grid;
+}
+
+/* The integrated grid read as the apply pass reads it (trilinear at the pixel's uv and slice coordinate). */
+static void sample_grid(const Grid *grid, const float *values, float u, float v, float w, float out[4]) {
+    const float coordinate[3] = {u * (float)grid->size[0] - 0.5f, v * (float)grid->size[1] - 0.5f,
+        w * (float)grid->size[2] - 0.5f};
+    int base[3];
+    float t[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        const float f = floorf(coordinate[axis]);
+        base[axis] = (int)f;
+        t[axis] = coordinate[axis] - f;
+    }
+    memset(out, 0, 4u * sizeof(float));
+    for (int corner = 0; corner < 8; ++corner) {
+        float weight = 1.0f;
+        uint32_t index[3];
+        for (int axis = 0; axis < 3; ++axis) {
+            const int offset = (corner >> axis) & 1;
+            int c = base[axis] + offset;
+            c = c < 0 ? 0 : (c >= (int)grid->size[axis] ? (int)grid->size[axis] - 1 : c);
+            index[axis] = (uint32_t)c;
+            weight *= offset != 0 ? t[axis] : 1.0f - t[axis];
+        }
+        const float *texel = &values[texel_index(grid->size, index[0], index[1], index[2])];
+        for (int channel = 0; channel < 4; ++channel) {
+            out[channel] += weight * texel[channel];
+        }
+    }
+}
+
+/* Where the pixel (x, y) (centres at +0.5) of a camera meets the ground (y = 0): the point and its view depth. */
+static bool ground_hit(const SmokeCamera *camera, float x, float y, float point[3], float *z) {
+    const float ndc_x = 2.0f * x / (float)WIDTH - 1.0f;
+    const float ndc_y = 1.0f - 2.0f * y / (float)HEIGHT;
+    BTBHVolumeRay ray;
+    if (!btbh_volume_ray(camera->inverse, camera->view_projection, ndc_x, ndc_y, &ray) || ray.direction[1] >= 0.0f) {
+        return false;
+    }
+    const float t = -ray.origin[1] / ray.direction[1];
+    point[0] = ray.origin[0] + ray.direction[0] * t;
+    point[1] = 0.0f;
+    point[2] = ray.origin[2] + ray.direction[2] * t;
+    *z = btbh_volume_view_depth(camera->view_projection, point);
+    return true;
+}
+
+/* Each pixel of the picture (columns x0..x1) against the opaque picture times T plus S, (S, T) from view `view`'s
+   read-back grid where its apply pass reads it (or the analytic tier's per pixel). */
+static void check_apply(SmokeWindow *smoke, const float *opaque, const float *picture, const Grid *grid,
+    const SmokeCamera *camera, uint32_t view, uint32_t x0, uint32_t x1, FieldContext *fields, const char *name) {
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, view, &u, &integrate, &apply, &analytic, &records);
+    fields->fields = grid != NULL ? u->fields : analytic->fields;
+    Errors errors = {0.0, 0u, 0u};
+    double strongest = 0.0;
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            float point[3];
+            float z = 0.0f;
+            assert(ground_hit(camera, (float)x + 0.5f, (float)y + 0.5f, point, &z));
+            float result[4];
+            if (grid != NULL) {
+                float w = 0.0f;
+                float share = 0.0f;
+                btbh_volume_lookup(apply->depth, grid->size[2], z, &w, &share);
+                float fetched[4];
+                sample_grid(grid, grid->integrated, ((float)x + 0.5f) / (float)WIDTH, ((float)y + 0.5f) / (float)HEIGHT,
+                    w, fetched);
+                result[0] = fetched[0] * share;
+                result[1] = fetched[1] * share;
+                result[2] = fetched[2] * share;
+                result[3] = 1.0f + (fetched[3] - 1.0f) * share;
+                btbh_volume_cap(apply->depth[3], result);
+            } else {
+                btbh_volume_analytic(analytic, point, z, field_read, fields, result);
+            }
+            const size_t at = ((size_t)y * WIDTH + x) * 4u;
+            for (int channel = 0; channel < 3; ++channel) {
+                const float expected = opaque[at + (size_t)channel] * result[3] + result[channel];
+                compare_value(&errors, picture[at + (size_t)channel], expected, 0.01f, 2.0e-3f, 0.05f);
+            }
+            strongest = 1.0 - result[3] > strongest ? 1.0 - result[3] : strongest;
+        }
+    }
+    printf("%s: %u pixel values against the opaque picture times T plus S, worst %.2f of the tolerance, %u outliers; "
+           "opacity up to %.3f\n", name, errors.compared, errors.worst, errors.outliers, strongest);
+    assert(errors.outliers <= errors.compared / 1000u);
+    assert(strongest > 0.05);
+}
+
+/* ---- The checks ---- */
+
+static void check_identity(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    params.local_lights = true;
+    BTBHGPUSceneReport report;
+    uint8_t *reference = frame_pixels(smoke, &params, &report);
+    /* QUALITY_OFF, with everything else set. */
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_OFF, true);
+    set_volumes(smoke, &grid.volumes);
+    uint8_t *off = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(reference, off) == 0u);
+    BTBHGPUSceneVolumeReport volume_report;
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_OFF);
+    /* Set, then cleared. */
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    uint8_t *on = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(reference, on) > WIDTH * HEIGHT / 4u);
+    set_volumes(smoke, NULL);
+    uint8_t *cleared = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(reference, cleared) == 0u);
+    /* Set, but a render into a target: no volumes there. */
+    BTBHGPUSceneReport target_report;
+    const BTBHGPUSceneLighting lighting = lighting_of(&params);
+    const BTBHGPUScenePost post = post_plain(BTBH_GPU_SCENE_UPSCALE_LINEAR);
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    float instances[24];
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    instance(instances, white);
+    const BTBHGPUSceneGeometryBatch batch = mesh_batch(smoke->ground, 0u);
+    const ShaderSet *set = &shaders;
+    BTBHGPUResult result = btbh_gpu_window_scene_render_to_target(smoke->window, smoke->portrait, set->paths[0],
+        set->paths[1], set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+        set->paths[8], set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, 160u, 90u, camera.view_projection,
+        camera.right, camera.up, camera.position, &lighting, &post, instances, 1u, 1u, &batch, NULL, NULL, 1u, 23u, 41u,
+        67u, 255u, &target_report);
+    assert(result == BTBH_GPU_OK);
+    uint8_t *portrait_without = read_gpu_texture(smoke->window, smoke->portrait->texture, 160u, 90u, 1u, 4u);
+    set_volumes(smoke, &grid.volumes);
+    result = btbh_gpu_window_scene_render_to_target(smoke->window, smoke->portrait, set->paths[0], set->paths[1],
+        set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8],
+        set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, 160u, 90u, camera.view_projection, camera.right, camera.up,
+        camera.position, &lighting, &post, instances, 1u, 1u, &batch, NULL, NULL, 1u, 23u, 41u, 67u, 255u,
+        &target_report);
+    assert(result == BTBH_GPU_OK);
+    uint8_t *portrait_with = read_gpu_texture(smoke->window, smoke->portrait->texture, 160u, 90u, 1u, 4u);
+    assert(memcmp(portrait_without, portrait_with, 160u * 90u * 4u) == 0);
+    set_volumes(smoke, NULL);
+    free(reference);
+    free(off);
+    free(on);
+    free(cleared);
+    free(portrait_without);
+    free(portrait_with);
+    printf("identity: never set, QUALITY_OFF, set then cleared, and a render into a target are the frame without "
+           "volumes, byte for byte\n");
+}
+
+static void check_grid_case(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    params.local_lights = true;
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    float *picture = read_hdr(smoke);
+    free(frame);
+    /* The blocks the frame packed, against the setting. */
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    assert(u->grid[0] == 64u && u->grid[1] == 36u && u->grid[2] == 32u);
+    assert(u->depth[0] == 2.0f && u->depth[1] == 24.0f &&
+        fabsf(u->depth[2] - btbh_volume_curve(2.0f, 24.0f, 0.5f)) < 1.0e-6f);
+    assert(memcmp(u->view_projection, camera.view_projection, sizeof(camera.view_projection)) == 0);
+    assert(u->camera_position[0] == camera.position[0] && u->camera_position[3] == 0.0f);
+    assert(u->jitter[0] == 0.0f && u->jitter[1] == 0.0f && u->jitter[2] == 0.0f);
+    assert((u->controls[2] & BTBH_VOLUME_CONTROL_NO_TEMPORAL) != 0u && u->controls[1] == 1u);
+    assert(u->lamp_controls[0] == 3.0f && u->point_controls[0] == 2.0f && u->scales[2] == 1.5f);
+    assert(u->fields[0].info[2] == 1u && u->fields[0].info[3] == 1u && u->fields[0].misc[2] == 0.3f);
+    assert(u->fields[1].info[2] == 0u && u->fields[1].albedo_density[3] == 0.3f);
+    assert(u->grid[3] == CASE_VOLUMES - 1u);   /* the distant one culled */
+    BTBHGPUSceneVolumeReport volume_report;
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_LOW && volume_report.grid_width == 64u &&
+        volume_report.grid_height == 36u && volume_report.grid_depth == 32u && volume_report.view_count == 1u &&
+        volume_report.volumes_drawn == CASE_VOLUMES - 1u && volume_report.volumes_culled == 1u &&
+        volume_report.fallback_reason == BTBH_GPU_SCENE_VOLUME_FALLBACK_NONE && volume_report.history_reset == 1u);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.textures[0][0] = current;
+    fields.textures[0][1] = previous;
+    Grid read = check_grid(smoke, 0u, &fields, sun_clear, "grid (LOW)");
+    check_apply(smoke, opaque, picture, &read, &camera, 0u, 0u, WIDTH, &fields, "apply (LOW)");
+    free_grid(&read);
+    /* The field's blend between its writes: the extinction where only the fog of war lies moves from the previous
+       write's to the current's. */
+    const float blends[3] = {0.0f, 0.5f, 1.0f};
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        grid.volumes.fields[0].write_blend = blends[index];
+        set_volumes(smoke, &grid.volumes);
+        frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        Grid blended = check_grid(smoke, 0u, &fields, sun_clear, index == 0u ? "blend 0" : (index == 1u ? "blend 0.5" :
+            "blend 1"));
+        free_grid(&blended);
+    }
+    free(opaque);
+    free(picture);
+    /* MEDIUM's and HIGH's sizes, and HIGH's froxels (its four shadow taps have no map here, its three octaves). */
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.grid_width == 96u && volume_report.grid_height == 54u && volume_report.grid_depth == 48u);
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.grid_width == 160u && volume_report.grid_height == 90u && volume_report.grid_depth == 64u);
+    Grid high = check_grid(smoke, 0u, &fields, sun_clear, "grid (HIGH)");
+    free_grid(&high);
+    set_volumes(smoke, NULL);
+}
+
+/* ---- RFC 0019's second pass: QUALITY_ANALYTIC in the composite, IN_VOLUMES, the split's owner, the history ---- */
+
+static void check_analytic(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true);
+    grid.volumes.maximum_opacity = 0.9f;
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    float *picture = read_hdr(smoke);
+    free(frame);
+    BTBHGPUSceneVolumeReport volume_report;
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC && volume_report.grid_width == 0u &&
+        volume_report.volumes_culled == CASE_VOLUMES && volume_report.history_reset == 0u);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.textures[0][0] = current;
+    fields.textures[0][1] = previous;
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    check_apply(smoke, opaque, picture, NULL, &camera, 0u, 0u, WIDTH, &fields, "analytic");
+    free(opaque);
+    free(picture);
+    /* The flags' bit 2 (the first build's composite fold, removed) is refused. */
+    grid.volumes.flags |= 1u << 2;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_window_scene_set_volumes(smoke->window, &grid.volumes, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    set_volumes(smoke, NULL);
+}
+
+/* IN_VOLUMES's quads: horizontal, over the ground, in three columns of height (in front of the case's box volume,
+   inside it, behind it as the camera sees it) and four rows of kind (0 the fast unlit shader with straight alpha, 1 a
+   lit particle, 2 the fast unlit shader added, 3 the fast unlit shader multiplied). */
+typedef struct InQuad {
+    float x0;
+    float z0;
+    float x1;
+    float z1;
+    float y;
+    uint32_t kind;
+} InQuad;
+
+#define IN_QUADS 12u
+static const float in_heights[3] = {2.7f, 1.05f, 0.12f};
+static const char *const in_places[3] = {"in front", "inside", "behind"};
+static const float in_alpha[4] = {0.6f, 0.6f, 1.0f, 1.0f};
+
+static InQuad in_quad(uint32_t index) {
+    const uint32_t column = index % 3u;
+    const uint32_t row = index / 3u;
+    InQuad quad;
+    quad.x0 = -5.2f + 2.4f * (float)column;
+    quad.x1 = quad.x0 + 1.5f;
+    quad.z0 = -1.4f - 1.5f * (float)row;
+    quad.z1 = quad.z0 + 1.0f;
+    quad.y = in_heights[column];
+    quad.kind = row;
+    return quad;
+}
+
+/* Where the pixel (x, y) of a camera meets the plane at height h: the point and its view depth. */
+static bool plane_hit(const SmokeCamera *camera, float x, float y, float h, float point[3], float *z) {
+    const float ndc_x = 2.0f * x / (float)WIDTH - 1.0f;
+    const float ndc_y = 1.0f - 2.0f * y / (float)HEIGHT;
+    BTBHVolumeRay ray;
+    if (!btbh_volume_ray(camera->inverse, camera->view_projection, ndc_x, ndc_y, &ray) || ray.direction[1] >= 0.0f) {
+        return false;
+    }
+    const float t = (h - ray.origin[1]) / ray.direction[1];
+    point[0] = ray.origin[0] + ray.direction[0] * t;
+    point[1] = h;
+    point[2] = ray.origin[2] + ray.direction[2] * t;
+    *z = btbh_volume_view_depth(camera->view_projection, point);
+    return t > 0.0f;
+}
+
+/* The quad a pixel shows alone, well inside it and clear of every other quad's edge (-1: none). */
+static int in_pixel_quad(const SmokeCamera *camera, uint32_t x, uint32_t y, float point[3], float *z) {
+    int found = -1;
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        const InQuad quad = in_quad(index);
+        float p[3];
+        float depth = 0.0f;
+        if (!plane_hit(camera, (float)x + 0.5f, (float)y + 0.5f, quad.y, p, &depth)) {
+            continue;
+        }
+        const float outer = 0.12f;
+        if (p[0] < quad.x0 - outer || p[0] > quad.x1 + outer || p[2] < quad.z0 - outer || p[2] > quad.z1 + outer) {
+            continue;
+        }
+        const float inner = 0.12f;
+        if (found >= 0 || p[0] < quad.x0 + inner || p[0] > quad.x1 - inner || p[2] < quad.z0 + inner ||
+            p[2] > quad.z1 - inner) {
+            return -1;
+        }
+        found = (int)index;
+        memcpy(point, p, sizeof(p));
+        *z = depth;
+    }
+    return found;
+}
+
+typedef struct InScene {
+    BTBHGPUCustomMesh *meshes[IN_QUADS];
+    BTBHGPUSceneGeometryBatch batches[IN_QUADS];
+    float instances[IN_QUADS][24];
+} InScene;
+
+static void in_scene_create(SmokeWindow *smoke, InScene *scene) {
+    static const float colours[4][4] = {
+        {0.9f, 0.5f, 0.2f, 0.6f},
+        {0.8f, 0.8f, 0.8f, 0.6f},
+        {0.3f, 0.4f, 0.6f, 1.0f},
+        {0.5f, 0.7f, 0.9f, 1.0f},
+    };
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        const InQuad quad = in_quad(index);
+        scene->meshes[index] = create_quad_grid(smoke->window, quad.x0, quad.z0, quad.x1, quad.z1, quad.y, 1u, false);
+        BTBHGPUSceneGeometryBatch batch = mesh_batch(scene->meshes[index], 0u);
+        batch.transparency_enabled = 1u;
+        batch.flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES;
+        if (quad.kind == 1u) {
+            batch.unlit_enabled = 0u;
+            batch.surface_variant = BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE;
+        } else if (quad.kind == 2u) {
+            batch.blend_mode = BTBH_GPU_SCENE_BLEND_ADDITIVE;
+        } else if (quad.kind == 3u) {
+            batch.blend_mode = BTBH_GPU_SCENE_BLEND_MULTIPLIED;
+        }
+        scene->batches[index] = batch;
+        instance(scene->instances[index], colours[quad.kind]);
+    }
+}
+
+static void in_scene_destroy(InScene *scene) {
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        btbh_gpu_custom_mesh_destroy(scene->meshes[index]);
+    }
+}
+
+/* One quality's IN_VOLUMES frame against the reference: each covered pixel's colour (measured from the frame without
+   volumes over the opaque one) seen through the media in front of it at its own depth, by its blend. */
+static void check_in_quality(SmokeWindow *smoke, InScene *scene, FieldTexture *current, FieldTexture *previous,
+    uint8_t quality, const char *name) {
+    Params plain = params_default();
+    Params with = params_default();
+    with.extra_batches = scene->batches;
+    with.extra_instances = &scene->instances[0][0];
+    with.extra_count = IN_QUADS;
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &plain, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    frame = frame_pixels(smoke, &with, &report);
+    float *particles = read_hdr(smoke);
+    free(frame);
+    GridCase grid;
+    grid_case(&grid, current, previous, quality, true);
+    /* The case's box: in front of the first column, round the second, over the third. */
+    grid.list[0] = volume_of(BTBH_GPU_SCENE_VOLUME_BOX, -1.75f, 1.05f, -2.4f, 1.0f);
+    grid.list[0].axis_x[0] = 4.2f;
+    grid.list[0].axis_y[1] = 0.75f;
+    grid.list[0].axis_z[2] = 2.4f;
+    grid.list[0].edge_softness = 0.15f;
+    grid.list[0].density = 0.7f;
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &plain, &report);
+    float *dst = read_hdr(smoke);
+    free(frame);
+    frame = frame_pixels(smoke, &with, &report);
+    float *picture = read_hdr(smoke);
+    free(frame);
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.textures[0][0] = current;
+    fields.textures[0][1] = previous;
+    fields.fields = analytic->fields;
+    Grid read = {{0u, 0u, 0u}, NULL, NULL, NULL, NULL};
+    const bool grid_tier = quality >= BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    if (grid_tier) {
+        read = read_grid(smoke, 0u);
+    }
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    Errors errors[3] = {{0.0, 0u, 0u}, {0.0, 0u, 0u}, {0.0, 0u, 0u}};
+    float thickest[3] = {0.0f, 0.0f, 0.0f};
+    uint32_t pixels = 0u;
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            float point[3];
+            float z = 0.0f;
+            const int index = in_pixel_quad(&camera, x, y, point, &z);
+            if (index < 0) {
+                continue;
+            }
+            const InQuad quad = in_quad((uint32_t)index);
+            const uint32_t column = (uint32_t)index % 3u;
+            float own[4];
+            if (grid_tier) {
+                float w = 0.0f;
+                float share = 0.0f;
+                btbh_volume_lookup(apply->depth, read.size[2], z, &w, &share);
+                float fetched[4];
+                sample_grid(&read, read.integrated, ((float)x + 0.5f) / (float)WIDTH,
+                    ((float)y + 0.5f) / (float)HEIGHT, w, fetched);
+                own[0] = fetched[0] * share;
+                own[1] = fetched[1] * share;
+                own[2] = fetched[2] * share;
+                own[3] = 1.0f + (fetched[3] - 1.0f) * share;
+                btbh_volume_cap(apply->depth[3], own);
+            } else {
+                btbh_volume_analytic(analytic, point, z, field_read, &fields, own);
+            }
+            const float alpha = in_alpha[quad.kind];
+            const size_t at = ((size_t)y * WIDTH + x) * 4u;
+            for (int channel = 0; channel < 3; ++channel) {
+                const float o = opaque[at + (size_t)channel];
+                const float p0 = particles[at + (size_t)channel];
+                /* The fragment's colour, as the frame without volumes shows it over the opaque picture. */
+                const float colour = quad.kind == 2u
+                    ? p0 - o
+                    : (quad.kind == 3u ? p0 / (o > 1.0e-3f ? o : 1.0e-3f) : (p0 - o * (1.0f - alpha)) / alpha);
+                const float under = dst[at + (size_t)channel];
+                float expected;
+                if (quad.kind == 2u) {
+                    expected = under + colour * own[3];
+                } else if (quad.kind == 3u) {
+                    /* (A filter fades into the fog in front of it: lerp(1, colour, T).) */
+                    expected = under * (1.0f - own[3] * (1.0f - colour));
+                } else {
+                    expected = under * (1.0f - alpha) + (colour * own[3] + own[channel]) * alpha;
+                }
+                compare_value(&errors[column], picture[at + (size_t)channel], expected, 0.02f, 4.0e-3f, 0.05f);
+            }
+            thickest[column] = 1.0f - own[3] > thickest[column] ? 1.0f - own[3] : thickest[column];
+            pixels += 1u;
+        }
+    }
+    printf("%s: %u pixels of 12 quads against the reference;", name, pixels);
+    for (uint32_t column = 0u; column < 3u; ++column) {
+        printf(" %s worst %.2f (%u outliers, opacity up to %.2f)%s", in_places[column], errors[column].worst,
+            errors[column].outliers, thickest[column], column < 2u ? "," : "\n");
+        assert(errors[column].compared > 300u);
+        assert(errors[column].outliers <= errors[column].compared / 1000u);
+    }
+    /* The media in front of the far quads are thicker than in front of the near ones. */
+    assert(thickest[2] > thickest[0] + 0.05f);
+    if (grid_tier) {
+        free_grid(&read);
+    }
+    free(opaque);
+    free(particles);
+    free(dst);
+    free(picture);
+    set_volumes(smoke, NULL);
+}
+
+static void check_in_volumes(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    InScene scene;
+    in_scene_create(smoke, &scene);
+    /* Without volumes the bit changes nothing, to the byte. */
+    Params with = params_default();
+    with.extra_batches = scene.batches;
+    with.extra_instances = &scene.instances[0][0];
+    with.extra_count = IN_QUADS;
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *flagged = frame_pixels(smoke, &with, &report);
+    InScene unflagged = scene;
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        unflagged.batches[index].flags2 = 0u;
+    }
+    with.extra_batches = unflagged.batches;
+    uint8_t *plain = frame_pixels(smoke, &with, &report);
+    assert(differing_pixels(flagged, plain) == 0u);
+    free(flagged);
+    free(plain);
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, "in volumes (LOW)");
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, "in volumes (MEDIUM)");
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, "in volumes (HIGH)");
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, "in volumes (ANALYTIC)");
+    /* An opaque batch with the bit is refused, naming it. */
+    BTBHGPUSceneGeometryBatch opaque = scene.batches[0];
+    opaque.transparency_enabled = 0u;
+    with.extra_batches = &opaque;
+    with.extra_count = 1u;
+    assert(present(smoke, &with, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    assert(strstr(report.message, "IN_VOLUMES") != NULL);
+    in_scene_destroy(&scene);
+    printf("in volumes: without volumes the bit changes nothing; an opaque batch with it refused\n");
+}
+
+/* Two identical cameras split by a line at 0.5 radians: every pixel takes one view's volumes, also by the line (the
+   widened clip alone fogged a pixel there twice). */
+static void check_split_owner(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous, bool skew) {
+    Params params = params_default();
+    params.split = true;
+    params.view1_offset = 0.0f;
+    params.split_angle = 0.5f;
+    params.split_skew = skew;
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    float *picture = read_hdr(smoke);
+    free(frame);
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    Grid read = read_grid(smoke, 0u);
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    float clip[3];
+    split_clip(&params, clip);
+    Errors all = {0.0, 0u, 0u};
+    Errors band = {0.0, 0u, 0u};
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            float point[3];
+            float z = 0.0f;
+            assert(ground_hit(&camera, (float)x + 0.5f, (float)y + 0.5f, point, &z));
+            float w = 0.0f;
+            float share = 0.0f;
+            btbh_volume_lookup(apply->depth, read.size[2], z, &w, &share);
+            float fetched[4];
+            sample_grid(&read, read.integrated, ((float)x + 0.5f) / (float)WIDTH, ((float)y + 0.5f) / (float)HEIGHT, w,
+                fetched);
+            float result[4] = {fetched[0] * share, fetched[1] * share, fetched[2] * share,
+                1.0f + (fetched[3] - 1.0f) * share};
+            btbh_volume_cap(apply->depth[3], result);
+            const double d = (double)clip[0] * ((double)x + 0.5) + (double)clip[1] * ((double)y + 0.5) +
+                (double)clip[2];
+            const size_t at = ((size_t)y * WIDTH + x) * 4u;
+            for (int channel = 0; channel < 3; ++channel) {
+                const float expected = opaque[at + (size_t)channel] * result[3] + result[channel];
+                compare_value(fabs(d) < 1.0 ? &band : &all, picture[at + (size_t)channel], expected, 0.01f, 2.0e-3f,
+                    0.05f);
+            }
+        }
+    }
+    printf("split by an angled line%s: %u pixel values away from it worst %.2f of the tolerance (%u outliers), %u within a "
+           "pixel of it worst %.2f (%u outliers)\n", skew ? " (the second view's half near, not exactly, the first's "
+           "negation)" : "", all.compared, all.worst, all.outliers, band.compared, band.worst, band.outliers);
+    assert(band.compared > 300u && band.outliers == 0u);
+    assert(all.outliers <= all.compared / 1000u);
+    free_grid(&read);
+    free(opaque);
+    free(picture);
+    set_volumes(smoke, NULL);
+}
+
+/* A transparent batch with a world-detail table (A), an IN_VOLUMES puff (B), then another batch with the same table (C):
+   B's block in fragment slot 2 must not stand for C's table entries (the table cache is dropped after it), so C's pixels
+   are the frame's without B's bit. Run-verify can't see it: it checks only runs' continuations. */
+static void check_table_after_puff(SmokeWindow *smoke) {
+    uint8_t layer[16u * 16u * 4u];
+    for (uint32_t index = 0u; index < 16u * 16u; ++index) {
+        layer[index * 4u + 0u] = 255u;
+        layer[index * 4u + 1u] = 200u;
+        layer[index * 4u + 2u] = (uint8_t)(40u + (index % 16u) * 12u);
+        layer[index * 4u + 3u] = 255u;
+    }
+    const uint8_t *layers[1] = {layer};
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *array = btbh_gpu_window_texture_array_create_rgba8_ex(smoke->window, layers, 16u, 16u, 1u, 0u,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+        &texture_report);
+    assert(array != NULL);
+    BTBHGPUSceneWorldDetailTableEntry entries[2];
+    memset(entries, 0, sizeof(entries));
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        entries[index].level_tile[0] = 0.7f + 0.6f * (float)index;
+        entries[index].level_tile[1] = 0.7f + 0.6f * (float)index;
+        entries[index].wall_tile[0] = 1.0f;
+        entries[index].wall_tile[1] = 1.0f;
+        entries[index].albedo_scale = 2.0f;
+        entries[index].normal_layer = (uint8_t)BTBH_GPU_SCENE_WORLD_DETAIL_NO_LAYER;
+        entries[index].orm_layer = 0u;
+    }
+    BTBHGPUSceneWorldDetailTable table;
+    memset(&table, 0, sizeof(table));
+    table.map_layers = array;
+    table.entries = entries;
+    table.entry_count = 2u;
+    BTBHGPUCustomMesh *meshes[3] = {
+        create_quad_grid(smoke->window, -2.0f, -4.4f, 2.0f, -3.4f, 0.4f, 4u, false),
+        create_quad_grid(smoke->window, -2.0f, -2.9f, 2.0f, -1.9f, 0.4f, 1u, false),
+        create_quad_grid(smoke->window, -2.0f, -1.4f, 2.0f, -0.4f, 0.4f, 4u, false),
+    };
+    BTBHGPUSceneGeometryBatch batches[3];
+    float instances[3][24];
+    const float colours[3][4] = {{0.9f, 0.9f, 0.9f, 0.7f}, {0.3f, 0.5f, 0.8f, 0.6f}, {0.9f, 0.9f, 0.9f, 0.7f}};
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        batches[index] = mesh_batch(meshes[index], 0u);
+        batches[index].transparency_enabled = 1u;
+        if (index != 1u) {
+            batches[index].world_detail_table = &table;
+        }
+        instance(instances[index], colours[index]);
+    }
+    batches[1].flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES;
+    GridCase grid;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    grid.volumes.fields[0].density = 0.0f;
+    set_volumes(smoke, &grid.volumes);
+    Params params = params_default();
+    params.extra_batches = batches;
+    params.extra_instances = &instances[0][0];
+    params.extra_count = 3u;
+    BTBHGPUSceneReport report;
+    uint8_t *flagged = frame_pixels(smoke, &params, &report);
+    batches[1].flags2 = 0u;
+    uint8_t *plain = frame_pixels(smoke, &params, &report);
+    /* C's rows (the nearest quad, the bottom of the frame) and A's: the same; B's own rows differ (it takes the volumes
+       or not). */
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    uint32_t compared = 0u;
+    uint32_t differ = 0u;
+    uint32_t puff_differ = 0u;
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            float point[3];
+            float z = 0.0f;
+            if (!plane_hit(&camera, (float)x + 0.5f, (float)y + 0.5f, 0.4f, point, &z) || point[0] < -1.9f ||
+                point[0] > 1.9f) {
+                continue;
+            }
+            const size_t at = ((size_t)y * WIDTH + x) * 4u;
+            const bool same = memcmp(&flagged[at], &plain[at], 4u) == 0;
+            if ((point[2] > -4.3f && point[2] < -3.5f) || (point[2] > -1.3f && point[2] < -0.5f)) {
+                compared += 1u;
+                differ += same ? 0u : 1u;
+            } else if (point[2] > -2.8f && point[2] < -2.0f) {
+                puff_differ += same ? 0u : 1u;
+            }
+        }
+    }
+    printf("a table batch after an IN_VOLUMES puff: %u pixels of the two table batches, %u differ from the frame without "
+           "the puff's bit (the puff itself: %u differ)\n", compared, differ, puff_differ);
+    assert(compared > 500u && differ == 0u && puff_differ > 100u);
+    free(flagged);
+    free(plain);
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        btbh_gpu_custom_mesh_destroy(meshes[index]);
+    }
+    btbh_gpu_texture_destroy(array);
+    set_volumes(smoke, NULL);
+}
+
+/* near_distance 0 (the camera's near plane) under a camera panning 311 units out: the history is kept frame to frame,
+   although the near plane's last bits drift there (they must, for the case to count). */
+static void check_pan_history(SmokeWindow *smoke) {
+    GridCase grid;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, false);
+    grid.volumes.near_distance = 0.0f;
+    grid.volumes.fields[0].density = 0.0f;
+    Params params = params_default();
+    params.plate = true;
+    BTBHGPUSceneReport report;
+    BTBHGPUSceneVolumeReport volume_report;
+    set_volumes(smoke, NULL);
+    uint8_t *cleared = frame_pixels(smoke, &params, &report);
+    free(cleared);
+    set_volumes(smoke, &grid.volumes);
+    float nears[12];
+    uint32_t distinct = 0u;
+    for (uint32_t frame_index = 0u; frame_index < 12u; ++frame_index) {
+        camera_eye_z_shift = 311.0f + 0.137f * (float)frame_index;
+        uint8_t *frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+        assert(volume_report.history_reset == (frame_index == 0u ? 1u : 0u));
+        const BTBHVolumeFroxelUniforms *u = NULL;
+        const BTBHVolumeIntegrateUniforms *integrate = NULL;
+        const BTBHVolumeApplyUniforms *apply = NULL;
+        const BTBHVolumeAnalyticUniforms *analytic = NULL;
+        const BTBHVolumeRecord *records = NULL;
+        btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+        nears[frame_index] = u->depth[0];
+        bool seen = false;
+        for (uint32_t earlier = 0u; earlier < frame_index; ++earlier) {
+            seen = seen || nears[earlier] == nears[frame_index];
+        }
+        distinct += seen ? 0u : 1u;
+    }
+    printf("pan with near_distance 0: the history kept over 11 moving frames (the near plane took %u distinct values)\n",
+        distinct);
+    assert(distinct > 1u);
+    camera_eye_z_shift = 0.0f;
+    set_volumes(smoke, NULL);
+}
+
+/* The plate: x in -1.5..1.5, z in -5..-2 at y = 3. Under it (inside by a margin, below it) the sun is gone; clear of it
+   (outside by a margin, or above it) it shines; near its edge the reference makes no claim (-1). */
+static float sun_plate(const float p[3]) {
+    const float margin = 0.35f;
+    /* Below the ground (beyond it along the view) the ground itself shades the sun: no claim there. */
+    if (p[1] < margin) {
+        return -1.0f;
+    }
+    const bool inside = p[0] > -1.5f + margin && p[0] < 1.5f - margin && p[2] > -5.0f + margin && p[2] < -2.0f - margin;
+    const bool outside = p[0] < -1.5f - margin || p[0] > 1.5f + margin || p[2] < -5.0f - margin ||
+        p[2] > -2.0f + margin;
+    if (p[1] > 3.0f + margin || outside) {
+        return 1.0f;
+    }
+    if (inside && p[1] < 3.0f - margin) {
+        return 0.0f;
+    }
+    return -1.0f;
+}
+
+static void check_shadow(SmokeWindow *smoke) {
+    Params params = params_default();
+    params.plate = true;
+    BTBHGPUSceneVolumes volumes;
+    memset(&volumes, 0, sizeof(volumes));
+    volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+    volumes.near_distance = 2.0f;
+    volumes.far_distance = 24.0f;
+    volumes.global_albedo[0] = 1.0f;
+    volumes.global_albedo[1] = 1.0f;
+    volumes.global_albedo[2] = 1.0f;
+    volumes.global_density = 0.1f;
+    set_volumes(smoke, &volumes);
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    assert((u->controls[2] & BTBH_VOLUME_CONTROL_SHADOW) != 0u);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    Grid grid = check_grid(smoke, 0u, &fields, sun_plate, "sun's shadow");
+    /* Both sides are there: froxels under the plate are dark, froxels clear of it lit. */
+    uint32_t dark = 0u;
+    uint32_t lit = 0u;
+    for (uint32_t k = 0u; k < grid.size[2]; ++k) {
+        for (uint32_t j = 0u; j < grid.size[1]; ++j) {
+            for (uint32_t i = 0u; i < grid.size[0]; ++i) {
+                float p[3];
+                (void)btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, grid.size, u->depth,
+                    (float)i + 0.5f, (float)j + 0.5f, (float)k + 0.5f, p);
+                const float sun = sun_plate(p);
+                const float value = grid.scatter[texel_index(grid.size, i, j, k)];
+                if (sun == 0.0f) {
+                    dark += 1u;
+                    assert(value < 1.0e-3f);
+                } else if (sun == 1.0f && p[1] < 3.0f) {
+                    lit += value > 0.1f ? 1u : 0u;
+                }
+            }
+        }
+    }
+    printf("sun's shadow: %u froxels under the plate unlit, %u beside it lit\n", dark, lit);
+    assert(dark > 20u && lit > 200u);
+    free_grid(&grid);
+    /* With the history: the visibility read at jittered points and blended over 16 frames, the same away from the edge. */
+    volumes.flags = 0u;
+    set_volumes(smoke, &volumes);
+    for (uint32_t frame_index = 0u; frame_index < 16u; ++frame_index) {
+        frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+    }
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    assert(u->camera_position[3] == 1.0f);
+    Grid settled = check_grid(smoke, 0u, &fields, sun_plate, "sun's shadow over 16 frames");
+    free_grid(&settled);
+    set_volumes(smoke, NULL);
+}
+
+static void check_views(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    params.split = true;
+    params.view1_offset = 3.0f;
+    params.local_lights = true;
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    float *picture = read_hdr(smoke);
+    free(frame);
+    BTBHGPUSceneVolumeReport volume_report;
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.view_count == 2u);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.textures[0][0] = current;
+    fields.textures[0][1] = previous;
+    Grid first = check_grid(smoke, 0u, &fields, sun_clear, "view 0's grid");
+    Grid second = check_grid(smoke, 1u, &fields, sun_clear, "view 1's grid");
+    const SmokeCamera camera0 = camera_of(0.0f, WIDTH, HEIGHT, false);
+    const SmokeCamera camera1 = camera_of(3.0f, WIDTH, HEIGHT, false);
+    check_apply(smoke, opaque, picture, &first, &camera0, 0u, 0u, WIDTH / 2u - 1u, &fields, "view 0's half");
+    check_apply(smoke, opaque, picture, &second, &camera1, 1u, WIDTH / 2u + 1u, WIDTH, &fields, "view 1's half");
+    free_grid(&first);
+    free_grid(&second);
+    free(opaque);
+    free(picture);
+    set_volumes(smoke, NULL);
+}
+
+static void check_temporal(SmokeWindow *smoke) {
+    /* A light that doesn't vary in space (the sun without a shadow, the sky): the history keeps the reference's light. */
+    Params params = params_default();
+    GridCase grid;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, false);
+    grid.volumes.fields[0].density = 0.0f;
+    grid.volumes.height_density = 0.0f;
+    /* (Isotropic, so that the jittered sample's view of the eye changes nothing.) */
+    grid.volumes.global_phase_g = 0.0f;
+    grid.volumes.fields[1].phase_g = 0.0f;
+    for (uint32_t index = 0u; index < CASE_VOLUMES; ++index) {
+        grid.list[index].phase_g = 0.0f;
+    }
+    BTBHGPUSceneReport report;
+    BTBHGPUSceneVolumeReport volume_report;
+    /* A frame without volumes drops every history (the last check's grid would otherwise be this one's). */
+    set_volumes(smoke, NULL);
+    uint8_t *cleared = frame_pixels(smoke, &params, &report);
+    free(cleared);
+    set_volumes(smoke, &grid.volumes);
+    for (uint32_t frame_index = 0u; frame_index < 12u; ++frame_index) {
+        uint8_t *frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+        assert(volume_report.history_reset == (frame_index == 0u ? 1u : 0u));
+    }
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    assert(u->camera_position[3] == 1.0f && (u->jitter[0] != 0.0f || u->jitter[1] != 0.0f));
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    Grid kept = check_grid(smoke, 0u, &fields, sun_clear, "temporal (a still camera)");
+    free_grid(&kept);
+    /* A volume moved: its extinction is this frame's alone. */
+    grid.list[0].center[0] += 1.5f;
+    grid.list[1].center[2] -= 1.0f;
+    set_volumes(smoke, &grid.volumes);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    Grid moved = check_grid(smoke, 0u, &fields, sun_clear, "temporal (two volumes moved)");
+    free_grid(&moved);
+    /* A camera cut starts the history afresh. */
+    params.reset = true;
+    frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.history_reset == 1u);
+    printf("temporal: the history kept the reference's light over 12 frames, a moved volume left no trail, a cut "
+           "started afresh\n");
+    set_volumes(smoke, NULL);
+}
+
+static void check_reactive(SmokeWindow *smoke) {
+    Params params = params_default();
+    params.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR3;
+    GridCase grid;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    grid.volumes.fields[0].density = 0.0f;
+    set_volumes(smoke, &grid.volumes);
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    if (report.upscale_mode != BTBH_GPU_SCENE_UPSCALE_FSR3) {
+        printf("reactive mask: skipped (no FSR 3 on this device)\n");
+        set_volumes(smoke, NULL);
+        return;
+    }
+    SDL_GPUTexture *field = NULL;
+    SDL_GPUTexture *reactive = NULL;
+    uint32_t field_width = 0u;
+    uint32_t field_height = 0u;
+    btbh_gpu_window_scene_distortion_textures(smoke->window, &field, &field_width, &field_height, &reactive);
+    assert(reactive != NULL);
+    uint8_t *mask = read_gpu_texture(smoke->window, reactive, WIDTH, HEIGHT, 1u, 1u);
+    Grid read = read_grid(smoke, 0u);
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    uint32_t marked = 0u;
+    uint32_t wrong = 0u;
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            float point[3];
+            float z = 0.0f;
+            assert(ground_hit(&camera, (float)x + 0.5f, (float)y + 0.5f, point, &z));
+            float w = 0.0f;
+            float share = 0.0f;
+            btbh_volume_lookup(apply->depth, read.size[2], z, &w, &share);
+            float local[4];
+            sample_grid(&read, read.local, ((float)x + 0.5f) / (float)WIDTH, ((float)y + 0.5f) / (float)HEIGHT, w,
+                local);
+            const float transmittance = 1.0f + (local[0] - 1.0f) * share;
+            const float expected = btbh_volume_saturate((1.0f - transmittance) * 0.6f);
+            const float got = (float)mask[y * WIDTH + x] / 255.0f;
+            /* (The jittered picture's pixel sits up to half a pixel off the grid's.) */
+            if (fabsf(got - expected) > 0.04f) {
+                wrong += 1u;
+            }
+            marked += got > 0.02f ? 1u : 0u;
+        }
+    }
+    printf("reactive mask: %u pixels marked, %u off the local volumes' opacity times 0.6 by more than 0.04\n", marked,
+        wrong);
+    assert(marked > 500u && wrong <= WIDTH * HEIGHT / 200u);
+    free(mask);
+    free_grid(&read);
+    set_volumes(smoke, NULL);
+}
+
+static void check_setter(SmokeWindow *smoke, SmokeWindow *other, FieldTexture *current) {
+    GridCase grid;
+    grid_case(&grid, current, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    uint8_t *kept = frame_pixels(smoke, &params, &report);
+    /* The textures it refuses. */
+    BTBHGPUTextureReport texture_report;
+    const uint8_t *layers[2] = {current->pixels, current->pixels};
+    BTBHGPUTexture *array = btbh_gpu_window_texture_array_create_rgba8_ex(smoke->window, layers, FIELD_SIZE,
+        FIELD_SIZE, 2u, 0u, BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP,
+        BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &texture_report);
+    BTBHGPUTexture *srgb = btbh_gpu_window_texture_create_rgba8_ex(smoke->window, current->pixels, FIELD_SIZE,
+        FIELD_SIZE, 0u, BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_SRGB,
+        &texture_report);
+    BTBHGPUTexture *foreign = btbh_gpu_window_texture_create_rgba8_ex(other->window, current->pixels, FIELD_SIZE,
+        FIELD_SIZE, 0u, BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP,
+        BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &texture_report);
+    uint8_t small_pixels[16u * 16u * 4u];
+    memset(small_pixels, 255, sizeof(small_pixels));
+    BTBHGPUTexture *small = btbh_gpu_window_texture_create_rgba8_ex(smoke->window, small_pixels, 16u, 16u, 0u,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+        &texture_report);
+    assert(array != NULL && srgb != NULL && foreign != NULL && small != NULL);
+    struct {
+        BTBHGPUTexture *texture;
+        BTBHGPUTexture *previous;
+        const char *expected;
+    } cases[5] = {
+        {array, NULL, "Volume field 0: texture is not a linear RGBA8 2D texture"},
+        {smoke->frame, NULL, "Volume field 0: texture is not a linear RGBA8 2D texture"},
+        {foreign, NULL, "Volume field 0: texture is not this window's"},
+        {srgb, NULL, "Volume field 0: texture is not a linear RGBA8 2D texture"},
+        {current->texture, small, "Volume field 0: previous_texture is not of texture's size"},
+    };
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        GridCase bad;
+        grid_case(&bad, current, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+        bad.volumes.fields[0].texture = cases[index].texture;
+        bad.volumes.fields[0].previous_texture = cases[index].previous;
+        memset(&report, 0, sizeof(report));
+        assert(btbh_gpu_window_scene_set_volumes(smoke->window, &bad.volumes, &report) == BTBH_GPU_INVALID_ARGUMENT);
+        if (strstr(report.message, cases[index].expected) == NULL) {
+            fprintf(stderr, "refusal %u: \"%s\"\n", index, report.message);
+            assert(false);
+        }
+    }
+    /* A number refused too (the setter runs btbh_volume_check). */
+    GridCase bad;
+    grid_case(&bad, current, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    bad.list[2].phase_g = 2.0f;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_window_scene_set_volumes(smoke->window, &bad.volumes, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    assert(strstr(report.message, "Volume 2: phase_g") != NULL);
+    /* The setting it had stays. */
+    uint8_t *after = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(kept, after) == 0u);
+    /* A destroyed field texture drops the field: the frame is the setting's without it. */
+    FieldTexture doomed;
+    field_create(smoke, &doomed, 20.0f, 30.0f, 12.0f);
+    GridCase without_field;
+    grid_case(&without_field, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    without_field.volumes.fields[0].density = 0.0f;
+    set_volumes(smoke, &without_field.volumes);
+    uint8_t *reference = frame_pixels(smoke, &params, &report);
+    GridCase with_field;
+    grid_case(&with_field, &doomed, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &with_field.volumes);
+    uint8_t *fogged = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(reference, fogged) > 0u);
+    btbh_gpu_texture_destroy(doomed.texture);
+    uint8_t *dropped = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(reference, dropped) == 0u);
+    /* A destroyed previous_texture leaves the field reading its texture alone (not dropped). */
+    FieldTexture older;
+    field_create(smoke, &older, 25.0f, 30.0f, 9.0f);
+    GridCase alone;
+    grid_case(&alone, current, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &alone.volumes);
+    uint8_t *alone_frame = frame_pixels(smoke, &params, &report);
+    GridCase blended;
+    grid_case(&blended, current, &older, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &blended.volumes);
+    uint8_t *blended_frame = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(alone_frame, blended_frame) > 0u);
+    btbh_gpu_texture_destroy(older.texture);
+    uint8_t *older_gone = frame_pixels(smoke, &params, &report);
+    assert(differing_pixels(alone_frame, older_gone) == 0u);
+    free(alone_frame);
+    free(blended_frame);
+    free(older_gone);
+    btbh_gpu_texture_destroy(array);
+    btbh_gpu_texture_destroy(srgb);
+    btbh_gpu_texture_destroy(foreign);
+    btbh_gpu_texture_destroy(small);
+    free(kept);
+    free(after);
+    free(reference);
+    free(fogged);
+    free(dropped);
+    set_volumes(smoke, NULL);
+    printf("setter: an array, a render target, another window's, an sRGB texture and a previous write of another size "
+           "refused, naming the field; the setting kept; a destroyed texture drops its field, a destroyed previous "
+           "write leaves the field on its texture alone\n");
+}
+
+static void check_fallbacks(BTBHGPUDevice *device, SmokeWindow *smoke);
+
+/* The lazy creation log's entries that name the volumes ("volume": their shaders, pipelines and grids). */
+static uint32_t volume_entries(BTBHGPUWindow *window, uint32_t *covered, bool print) {
+    BTBHGPULazyCreationEntry entries[64];
+    uint32_t found = 0u;
+    *covered = 0u;
+    for (;;) {
+        uint32_t count = 0u;
+        assert(btbh_gpu_window_lazy_creation_report(window, entries, 64u, &count) == BTBH_GPU_OK);
+        for (uint32_t index = 0u; index < count; ++index) {
+            if (strstr(entries[index].name, "volume") != NULL) {
+                found += 1u;
+                if (print) {
+                    printf("  made: %s%s\n", entries[index].name, entries[index].prewarm_covers != 0u ? "" :
+                        " (no prewarm makes it)");
+                }
+                *covered += entries[index].prewarm_covers != 0u ? 1u : 0u;
+            }
+        }
+        if (count < 64u) {
+            break;
+        }
+    }
+    return found;
+}
+
+static void check_prewarm(SmokeWindow *with, SmokeWindow *without, FieldTexture *with_field,
+    FieldTexture *without_field) {
+    SmokeWindow *windows[2] = {with, without};
+    FieldTexture *fields[2] = {with_field, without_field};
+    const ShaderSet *set = &shaders;
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        SmokeWindow *smoke = windows[which];
+        GridCase grid;
+        grid_case(&grid, fields[which], NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, false);
+        set_volumes(smoke, &grid.volumes);
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 1u);
+        Params params = params_default();
+        params.local_lights = true;
+        const BTBHGPUSceneLighting lighting = lighting_of(&params);
+        const BTBHGPUScenePost post = post_plain(BTBH_GPU_SCENE_UPSCALE_LINEAR);
+        const BTBHGPUSceneGeometryBatch batch = mesh_batch(smoke->ground, 0u);
+        BTBHGPUSceneReport report;
+        if (which == 0u) {
+            /* One view and two views. */
+            BTBHGPUResult prewarmed = btbh_gpu_window_scene_prewarm(smoke->window, set->paths[0], set->paths[1],
+                set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+                set->paths[8], set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post,
+                &batch, 1u, &report);
+            if (prewarmed != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm: %s\n", report.message);
+            }
+            assert(prewarmed == BTBH_GPU_OK);
+            BTBHGPUSceneView views[2];
+            memset(views, 0, sizeof(views));
+            const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                memcpy(views[index].view_projection, camera.view_projection, sizeof(camera.view_projection));
+                memcpy(views[index].right, camera.right, sizeof(camera.right));
+                memcpy(views[index].up, camera.up, sizeof(camera.up));
+                memcpy(views[index].position, camera.position, sizeof(camera.position));
+                views[index].clip[0] = index == 0u ? -1.0f : 1.0f;
+                views[index].clip[2] = (index == 0u ? 0.5f : -0.5f) * (float)WIDTH;
+            }
+            prewarmed = btbh_gpu_window_scene_prewarm_views(smoke->window, set->paths[0], set->paths[1],
+                set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+                set->paths[8], set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, views, 2u,
+                &lighting, &post, &batch, 1u, &report);
+            if (prewarmed != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm views: %s\n", report.message);
+            }
+            assert(prewarmed == BTBH_GPU_OK);
+        }
+        uint32_t covered = 0u;
+        (void)volume_entries(smoke->window, &covered, false);
+        uint8_t *frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        params.split = true;
+        params.view1_offset = 2.0f;
+        frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        const uint32_t made = volume_entries(smoke->window, &covered, which == 1u);
+        printf("prewarm %s the volumes: the first frames (one view, two views) made %u things of the volumes' (%u a "
+               "prewarm makes)\n", which == 0u ? "with" : "without", made, covered);
+        if (which == 0u) {
+            assert(made == 0u);
+        } else {
+            assert(made >= 6u && covered == made);
+        }
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 0u);
+        set_volumes(smoke, NULL);
+    }
+}
+
+/* The prewarm with QUALITY_ANALYTIC and IN_VOLUMES batches (the fast unlit shader straight, added and multiplied, a lit
+   particle): it makes the analytic pass (one view, two views) and the batches' _volumes variants, so that the first
+   frames make nothing of them. */
+static void check_prewarm_in(SmokeWindow *with, SmokeWindow *without, FieldTexture *with_field,
+    FieldTexture *without_field) {
+    SmokeWindow *windows[2] = {with, without};
+    FieldTexture *fields[2] = {with_field, without_field};
+    const ShaderSet *set = &shaders;
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        SmokeWindow *smoke = windows[which];
+        InScene scene;
+        in_scene_create(smoke, &scene);
+        GridCase grid;
+        grid_case(&grid, fields[which], NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, false);
+        set_volumes(smoke, &grid.volumes);
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 1u);
+        Params params = params_default();
+        params.extra_batches = scene.batches;
+        params.extra_instances = &scene.instances[0][0];
+        params.extra_count = IN_QUADS;
+        const BTBHGPUSceneLighting lighting = lighting_of(&params);
+        const BTBHGPUScenePost post = post_plain(BTBH_GPU_SCENE_UPSCALE_LINEAR);
+        BTBHGPUSceneGeometryBatch batches[1u + IN_QUADS];
+        batches[0] = mesh_batch(smoke->ground, 0u);
+        for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+            batches[1u + index] = scene.batches[index];
+            batches[1u + index].first_instance = 2u + index;
+        }
+        BTBHGPUSceneReport report;
+        if (which == 0u) {
+            BTBHGPUResult prewarmed = btbh_gpu_window_scene_prewarm(smoke->window, set->paths[0], set->paths[1],
+                set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+                set->paths[8], set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post,
+                batches, 1u + IN_QUADS, &report);
+            if (prewarmed != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm: %s\n", report.message);
+            }
+            assert(prewarmed == BTBH_GPU_OK);
+            BTBHGPUSceneView views[2];
+            memset(views, 0, sizeof(views));
+            const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                memcpy(views[index].view_projection, camera.view_projection, sizeof(camera.view_projection));
+                memcpy(views[index].right, camera.right, sizeof(camera.right));
+                memcpy(views[index].up, camera.up, sizeof(camera.up));
+                memcpy(views[index].position, camera.position, sizeof(camera.position));
+                views[index].clip[0] = index == 0u ? -1.0f : 1.0f;
+                views[index].clip[2] = (index == 0u ? 0.5f : -0.5f) * (float)WIDTH;
+            }
+            prewarmed = btbh_gpu_window_scene_prewarm_views(smoke->window, set->paths[0], set->paths[1],
+                set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+                set->paths[8], set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, views, 2u,
+                &lighting, &post, batches, 1u + IN_QUADS, &report);
+            if (prewarmed != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm views: %s\n", report.message);
+            }
+            assert(prewarmed == BTBH_GPU_OK);
+        }
+        uint32_t covered = 0u;
+        (void)volume_entries(smoke->window, &covered, false);
+        uint8_t *frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        params.split = true;
+        params.view1_offset = 2.0f;
+        frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        const uint32_t made = volume_entries(smoke->window, &covered, which == 1u);
+        printf("prewarm %s the volumes (ANALYTIC, IN_VOLUMES batches): the first frames (one view, two views) made %u "
+               "things of the volumes' (%u a prewarm makes)\n", which == 0u ? "with" : "without", made, covered);
+        if (which == 0u) {
+            assert(made == 0u);
+        } else {
+            assert(made >= 4u && covered == made);
+        }
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 0u);
+        set_volumes(smoke, NULL);
+        in_scene_destroy(&scene);
+    }
+}
+
+typedef struct ShaderCopy {
+    char from[1100];
+    char to[1100];
+    uint32_t copied;
+} ShaderCopy;
+
+static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char *dirname, const char *fname) {
+    ShaderCopy *copy = (ShaderCopy *)userdata;
+    (void)dirname;
+    if (strstr(fname, "production_volume_froxel.comp") != NULL) {
+        return SDL_ENUM_CONTINUE;
+    }
+    char from[2300];
+    char to[2300];
+    (void)snprintf(from, sizeof(from), "%s/%s", copy->from, fname);
+    (void)snprintf(to, sizeof(to), "%s/%s", copy->to, fname);
+    SDL_PathInfo info;
+    if (SDL_GetPathInfo(from, &info) && info.type == SDL_PATHTYPE_FILE) {
+        assert(SDL_CopyFile(from, to));
+        copy->copied += 1u;
+    }
+    return SDL_ENUM_CONTINUE;
+}
+
+static SmokeWindow open_window(BTBHGPUDevice *device, const char *title) {
+    SmokeWindow smoke;
+    memset(&smoke, 0, sizeof(smoke));
+    const BTBHGPUWindowDescriptor descriptor = {
+        .title = title,
+        .width = WIDTH,
+        .height = HEIGHT,
+        .hidden = 1,
+        .high_pixel_density = 0,
+    };
+    BTBHGPUWindowReport report;
+    memset(&report, 0, sizeof(report));
+    smoke.window = btbh_gpu_window_create(&descriptor, &report);
+    assert(smoke.window != NULL);
+    assert(btbh_gpu_window_claim(device, smoke.window, &report) == BTBH_GPU_OK);
+    smoke.ground = create_quad_grid(smoke.window, -GROUND_EXTENT, -GROUND_EXTENT, GROUND_EXTENT, GROUND_EXTENT, 0.0f,
+        GRID, true);
+    smoke.plate = create_quad_grid(smoke.window, -1.5f, -5.0f, 1.5f, -2.0f, 3.0f, 4u, false);
+    BTBHGPUTextureReport texture_report;
+    smoke.frame = btbh_gpu_window_render_target_create(smoke.window, WIDTH, HEIGHT, BTBH_GPU_TEXTURE_FILTER_LINEAR,
+        &texture_report);
+    assert(smoke.frame != NULL);
+    smoke.portrait = btbh_gpu_window_render_target_create(smoke.window, 160u, 90u, BTBH_GPU_TEXTURE_FILTER_LINEAR,
+        &texture_report);
+    assert(smoke.portrait != NULL);
+    return smoke;
+}
+
+static void close_window(SmokeWindow *smoke) {
+    btbh_gpu_texture_destroy(smoke->frame);
+    btbh_gpu_texture_destroy(smoke->portrait);
+    btbh_gpu_custom_mesh_destroy(smoke->ground);
+    btbh_gpu_custom_mesh_destroy(smoke->plate);
+    btbh_gpu_window_destroy(smoke->window);
+}
+
+static void check_missing_shader(BTBHGPUDevice *device) {
+    ShaderCopy copy;
+    memset(&copy, 0, sizeof(copy));
+    (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
+    const char *base = SDL_GetPrefPath("btbh", "volumes-smoke");
+    assert(base != NULL);
+    (void)snprintf(copy.to, sizeof(copy.to), "%sshaders", base);
+    SDL_free((void *)base);
+    (void)SDL_CreateDirectory(copy.to);
+    assert(SDL_EnumerateDirectory(copy.from, copy_shader_file, &copy));
+    assert(copy.copied > 20u);
+    ShaderSet missing;
+    shader_set_in(&missing, copy.to);
+    SmokeWindow smoke = open_window(device, "BTBH volumes smoke (missing shader)");
+    Params params = params_default();
+    params.shaders = &missing;
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(&smoke, &params, &report);
+    free(frame);
+    GridCase grid;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(&smoke, &grid.volumes);
+    const BTBHGPUResult result = present(&smoke, &params, &report);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "production_volume_froxel.comp") != NULL);
+    /* The analytic tier needs no compute shader. */
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true);
+    set_volumes(&smoke, &grid.volumes);
+    frame = frame_pixels(&smoke, &params, &report);
+    free(frame);
+    close_window(&smoke);
+    printf("missing shader: a frame with a grid fails naming production_volume_froxel.comp; ANALYTIC draws\n");
+}
+
+static void check_fallbacks(BTBHGPUDevice *device, SmokeWindow *smoke) {
+    /* An orthographic camera draws none. */
+    GridCase grid;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    Params params = params_default();
+    params.orthographic = true;
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    BTBHGPUSceneVolumeReport volume_report;
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_OFF &&
+        volume_report.fallback_reason == BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC);
+    set_volumes(smoke, NULL);
+    /* No storage textures: ANALYTIC, said so. */
+    (void)SDL_setenv_unsafe("BTBH_DEBUG_VOLUMES_NO_STORAGE", "1", 1);
+    SmokeWindow fresh = open_window(device, "BTBH volumes smoke (no storage)");
+    set_volumes(&fresh, &grid.volumes);
+    params = params_default();
+    frame = frame_pixels(&fresh, &params, &report);
+    free(frame);
+    assert(btbh_gpu_window_scene_volume_report(fresh.window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC &&
+        volume_report.fallback_reason == BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE);
+    (void)SDL_unsetenv_unsafe("BTBH_DEBUG_VOLUMES_NO_STORAGE");
+    close_window(&fresh);
+    printf("fallbacks: an orthographic camera draws none; without storage textures ANALYTIC runs, said so\n");
+}
+
+int main(void) {
+    (void)setvbuf(stdout, NULL, _IONBF, 0);
+    shader_set_in(&shaders, BTBH_GPU_SMOKE_SHADER_DIR);
+    for (int index = 0; index < 11; ++index) {
+        FILE *file = fopen(shaders.paths[index], "rb");
+        if (file == NULL) {
+            fprintf(stderr, "skipped: no shader %s\n", shaders.paths[index]);
+            return SMOKE_SKIP;
+        }
+        fclose(file);
+    }
+    (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    const BTBHGPUDeviceDescriptor device_descriptor = {
+        .backend = SMOKE_BACKEND,
+        .required_features = BTBH_GPU_REQUIRED_FEATURES,
+        .debug_mode = 1,
+    };
+    BTBHGPUDeviceReport device_report;
+    memset(&device_report, 0, sizeof(device_report));
+    BTBHGPUDevice *device = btbh_gpu_device_create(&device_descriptor, &device_report);
+    if (device == NULL) {
+        fprintf(stderr, "skipped: no device (%s)\n", device_report.message);
+        return SMOKE_SKIP;
+    }
+    SmokeWindow a = open_window(device, "BTBH volumes smoke A");
+    SmokeWindow b = open_window(device, "BTBH volumes smoke B");
+    SmokeWindow c = open_window(device, "BTBH volumes smoke C");
+    FieldTexture current;
+    FieldTexture previous;
+    field_create(&a, &current, 40.0f, 44.0f, 14.0f);
+    field_create(&a, &previous, 30.0f, 40.0f, 10.0f);
+    FieldTexture field_b;
+    FieldTexture field_c;
+    field_create(&b, &field_b, 40.0f, 44.0f, 14.0f);
+    field_create(&c, &field_c, 40.0f, 44.0f, 14.0f);
+
+    check_identity(&a, &current, &previous);
+    check_prewarm(&b, &c, &field_b, &field_c);
+    check_prewarm_in(&b, &c, &field_b, &field_c);
+    check_grid_case(&a, &current, &previous);
+    check_analytic(&a, &current, &previous);
+    check_shadow(&a);
+    check_views(&a, &current, &previous);
+    check_split_owner(&a, &current, &previous, false);
+    check_split_owner(&a, &current, &previous, true);
+    check_table_after_puff(&a);
+    check_temporal(&a);
+    check_pan_history(&a);
+    check_in_volumes(&a, &current, &previous);
+    check_reactive(&b);
+    check_setter(&a, &b, &current);
+    check_fallbacks(device, &a);
+    check_missing_shader(device);
+
+    btbh_gpu_texture_destroy(current.texture);
+    btbh_gpu_texture_destroy(previous.texture);
+    btbh_gpu_texture_destroy(field_b.texture);
+    btbh_gpu_texture_destroy(field_c.texture);
+    close_window(&a);
+    close_window(&b);
+    close_window(&c);
+    btbh_gpu_device_shutdown(device);
+    btbh_gpu_device_destroy(device);
+    printf("volumes smoke passed\n");
+    return 0;
+}

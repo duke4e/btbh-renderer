@@ -3,7 +3,8 @@
 - **Status:** Accepted on 2026-11-28 for phase 1: v2 answered its 13 questions as recommended, and CHIMERA's session
   agreed on the technical side with one added requirement (the fog field interpolated between writes). CHIMERA's
   look (its questions 1, 3, 5) and its pin bump (9) wait for its author. See "Decisions". Phase 1 follows HDR
-  output and the distortion pass
+  output and the distortion pass. Phase 1 implemented on `feature/0.19.0-volumetrics` for 0.19.0, not yet released;
+  where it departs from this text, see "Phase 1 as built"
 - **Requested by:** the owner, through Be The Bullet Hell v2's coordinator (2026-11-28): recent SIGGRAPH volumetric
   work as one shared feature for both games, for fog and mist, weapons and fog of war, "and surely more places". The
   owner confirmed the source to build on: IO Interactive's Smolder (SIGGRAPH 2026). The Volumetric Gaussian Primitives
@@ -1242,3 +1243,115 @@ asked by its session.
 9. **Adopting:** the author decides the bump past 0.14.2 (which also brings HDR output and the distortion pass) and
    wants screenshots of contrast and the night look before and after. CHIMERA would adopt in one step after phase 1:
    the fog of war and the abyss first, plus the three shader names.
+
+## Phase 1 as built (feature/0.19.0-volumetrics)
+
+Where the implementation departs from the text above, and why.
+
+1. **`IN_VOLUMES` is built as shader variants; no existing shader changes.** A transparent batch with
+   `BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES` that the lit particle or the fast unlit shader draws takes, on a frame with
+   volumes, the shader's `_volumes` variant: `production_particle_lit_volumes.frag`, `_2d_shadows_volumes`,
+   `_unshadowed_volumes` and `production_model_unlit_volumes.frag`, their sources with `BTBH_IN_VOLUMES 1` (the sources
+   gain preprocessor blocks only; the four files compile to the bytes they had) and `production_volume_in.hlsli`. The
+   variants read the view's integrated grid at the fragment's own depth (pixel uv, view depth) with the apply's lookup,
+   or at `ANALYTIC` the media in closed form (`production_volume_analytic.hlsli`, shared with the analytic pass), and
+   write straight alpha `colour * T + S`, premultiplied `colour * T + alpha * S`, additive `colour * T`, multiplied
+   `lerp(1, colour, T)` (the exact `c * dst + S (1 - c)` isn't a multiply; this fades a filter into the fog in front of
+   it, where drawing it as before darkened the fog's light by `c`). The lit particle takes the media before its fog.
+   Their textures follow each shader's own (the grid and the four field textures) and their block takes fragment slot
+   2 (`BTBHVolumeInUniforms`, 528 bytes, the view's, its blend set per batch). After either push the transparent pass
+   drops its cache of the world-detail table it last pushed into slot 2 (the review's high finding: a table batch after
+   an `IN_VOLUMES` puff read the puff's block as its entries). On a frame without volumes the bit changes nothing, to
+   the byte (the batch draws with the plain shader); an opaque-pass batch with the bit is refused; it is silently
+   ignored on a soft particle, a batch the full scene shader draws, and an unlit batch under the radiance cascades
+   unless the fast unlit shader draws it (`ADDITIVE_CASCADES_KEEP_HBAO`'s transparent part, without
+   `KEEP_CASCADES_LOOK`). The variants draw on pipelines of their own (`BTBHGPUSceneVolumePipelines`, made lazily or by
+   the prewarm for a batch with the bit while volumes are set). `production_volume_light.hlsli` wasn't needed: the
+   variants keep the lit particle's own light code.
+2. **`ANALYTIC` has its own pass before the transparent pass, as the RFC has it.** Shots, telegraphs, discs and pickups
+   stay over the volumes at every tier (v2's decision 4, binding). A fold into the HDR composite was built and measured
+   (`85585022`: 0.151 ms against the pass's 0.199 at 1440p with bloom on, nothing saved with the composite otherwise
+   off) and removed (`6c4328bf`), on the review's findings: it laid the media over every transparent batch, the
+   made-up colour of an `IN_VOLUMES` batch divided by the transmittance behind it (unbounded behind opaque fog of war:
+   gone, or past RGBA16F to infinity and NaN in bloom, FSR 3 and the history), and bloom read the scene before it, so an
+   emissive behind opaque fog of war bloomed through. Flags bit 2 is refused again; the composite's source is 0.18.0's,
+   to the byte.
+3. **The setter takes a report:** `btbh_gpu_window_scene_set_volumes(window, volumes, report)`, as the cover's and the
+   distortion's setters do; the report's message names the refused field. `report` may be NULL.
+4. **CHIMERA's two-write blend** (its decision 1): `BTBHGPUSceneVolumeField` gained `previous_texture` (offset 8) and
+   `write_blend` (104), so the field is 112 bytes (was 104) and `BTBHGPUSceneVolumes` 328 (was 312), fields at 104 and
+   216. The field is read as `lerp(previous_texture, texture, write_blend)`, both bilinear, before INVERT. A
+   `previous_texture` must be of `texture`'s size and needs a `texture`; `write_blend` is 0..1. Destroying
+   `previous_texture` clears it alone (the field reads `texture`); destroying `texture` drops the field.
+5. **Only the sun's visibility is kept over frames.** The first build blended the froxels' whole light with the last
+   frame's, which trailed moving volumes (their light reprojected from where they were) and lagged a lamp that
+   switched. Now each froxel's extinction, emission and its light from the sky, lamps and point lights are the frame's
+   own; the sun map's share is read at a point jittered within the froxel (Halton 2, 3, 5 over 64 frames) and blended
+   with the last frame's at the reprojected point (`temporal_blend`, RGBA8 ping-pong per view). Lighting is computed at
+   the froxel's centre. The kept value is dithered by half an 8-bit level (a hash of the froxel and the frame), so that
+   a small `temporal_blend` reaches its value on average instead of stalling about 0.02 short (the review's; cheaper
+   than a 16-bit format, which would also have to join the device check). A history is kept while near, far and the
+   curve's constant stay within a relative thousandth (a near plane taken from the camera, `near_distance` 0, drifts in
+   its last bits as the camera moves: the first build reset the history on most moving frames there).
+6. **The Gaussian is continuous at its shell:** `(exp(-4.5 r^2) - exp(-4.5)) / (1 - exp(-4.5))`, 1 at the centre and 0
+   at r = 1. The truncated `exp(-4.5 r^2)` stepped by 0.011 at the shell, which the grid and the CPU reference disagreed
+   on at the froxels it crossed.
+7. **A column's ray starts at the camera:** the camera is the inverse view-projection's third column, the direction the
+   unit way to the column's point on the far plane, the depth step its view depth per unit. The first build took two
+   points by the near plane (ndc depth 0 and 0.5) and extrapolated them to `far_distance`, which put far froxels
+   centimetres off with the camera hundreds of units out (the native test: 11.7 mm at 90 deep with the camera 500 out,
+   now 3.7 mm, the float matrix's own rounding).
+8. **Nine shaders, not three:** `production_volume_froxel.comp`, `production_volume_integrate.comp`,
+   `production_volume_apply.frag`, `production_volume_apply_reactive.frag` (FSR 3's mask as a second target),
+   `production_volume_analytic.frag` and the four `IN_VOLUMES` variants. Three includes: `production_volume.hlsli`,
+   `production_volume_analytic.hlsli`, `production_volume_in.hlsli`. 105 shaders are built; the 96 before compile to
+   the same SPIR-V.
+9. **Memory is 36 bytes a froxel a view:** scatter and emission RGBA16F (written by the froxel pass), two RGBA8
+   visibility textures (the ping-pong), integrated RGBA16F and the local volumes' transmittance in RGBA8 (RGBA8 for
+   the storage format's support). `LOW` 64 x 36 x 32: 2.5 MiB; `MEDIUM` 96 x 54 x 48: 8.5 MiB; `HIGH` 160 x 90 x 64:
+   31.6 MiB; a second view doubles it. The records' buffer and its transfer buffer are 32 KiB each (256 records: 128 a
+   view).
+10. **Fallback reasons:** NONE 0, DEVICE 1, DEBUG_VIEW 2, ORTHOGRAPHIC 3 (a view that isn't perspective draws none:
+    the slices need a view depth). There is no RENDER_TO_TARGET reason: renders into targets never draw volumes and
+    don't touch the window's report or the grids' history.
+11. **The device check** asks for both 3D RGBA16F and 3D RGBA8 with sampler and compute storage write;
+    `BTBH_DEBUG_VOLUMES_NO_STORAGE=1` forces the ANALYTIC fallback for the tests.
+12. **Each pixel takes one view's apply.** The apply (and the analytic pass) blends in place, so the views' widened
+    clip planes (a quarter pixel each way, so that no pixel is drawn by neither) fogged the pixels by an angled split
+    line twice (the review's). The pass now discards a pixel another view owns: with two views the pixel is the view's
+    whose half's plane gives it the larger signed distance, the first view's on a tie (`btbh_volume_owner_keeps`). Both
+    draws evaluate the same two sums from both planes in view order, so exactly one keeps each pixel whatever the pair,
+    the second's plane exactly the first's negation or not (the second review's: the first fix relied on exact
+    negation, which the API only asks for). One view keeps its own half; the widened hardware clip only bounds the
+    triangle. Otherwise the apply doesn't discard: where T is about 1 and S about 0 the blend changes nothing.
+13. **The cost log:** the grids' piece follows the shadow split; the apply is its own piece after the distance pass
+    (which stays in `transparent_ms`), so `volume_ms` is two pieces (one with the analytic pass) and carries their
+    submit floors.
+14. **Contract tests** are in `Tests/btbh_gpu_volumes_test.c` (layouts, 62 refusals, the CPU reference
+    `src/gpu/btbh_gpu_volumes.h`), not in `btbh_gpu_scene_order_test.c`.
+
+**Measured cost** (this PC, RTX 3070 Ti, the cost log under the perf lock, 13:39-13:41 and 13:47 for MEDIUM at 1440p
+again, on `85585022`; `Tests/btbh_gpu_volumes_bench.c`: a 48 x 48 city, the sun with its map, 40 lamps, 32 point
+lights, global and height fog, an along-view fog of war over most of the city, a mist slab and 24 noisy local volumes;
+`volume_ms` less its pieces' submit floor (0.054-0.061 ms each); medians with the 10th-90th percentiles; 24 rounds of 8
+frames a configuration; `6c4328bf` changed no pass's work on the GPU beyond the IN_VOLUMES variants and the apply's
+owner test (one more comparison a pixel with two views), so these stand):
+
+| Tier, setting | One view | Split | Target, one view | Frame, one view, off |
+| --- | --- | --- | --- | --- |
+| `ANALYTIC`, 2560 x 1440, its own pass, bloom on | 0.199 ms (0.190-0.212) | 0.192 | ≤ 0.03 | 5.60 ms |
+| `LOW`, the Deck preset (960 x 600 to 1280 x 800, FSR 1) | **0.069** (0.057-0.091) | 0.124 | ≤ 0.10 | 2.51 |
+| `MEDIUM`, 1920 x 1080 | **0.169** (0.156-0.210) | 0.294 | ≤ 0.25 | 4.11 |
+| `MEDIUM`, 2560 x 1440 | **0.198** (0.182-0.280) | 0.333 | ≤ 0.25 | 5.38 |
+| `HIGH`, v2's 4K High (2560 x 1440 to 3840 x 2160, FSR 3) | **0.468** (0.450-0.548) | 0.844 | ≤ 0.6 | 8.56 |
+| `HIGH`, 3840 x 2160 native, FSR 3 | **0.573** (0.551-0.639) | 0.931 | ≤ 0.6 | 14.33 |
+
+- **The grid's tiers meet their one-view targets** (the first build's figures were within 0.02 ms of these: 0.079,
+  0.167, 0.216, 0.496, 0.586). MEDIUM at 1440p's 90th percentile (0.28) is another process on the GPU during both runs
+  (the GPU was 37 % busy when the lock was taken). A split frame draws two grids: 1.6 to 1.8 times one view.
+- **`ANALYTIC` doesn't reach 0.03:** 0.2 ms at 1440p. Its own pass reads and blends the RGBA16F scene colour (about
+  0.05 ms) and evaluates the closed-form media per pixel (about 0.05 ms for the fog of war's noise, 0.09 for the two
+  segments' integrals, the field's texels and three phases; measured with the fold, item 2). If v2 or CHIMERA need it
+  cheaper, phase 2's path is a quarter-size media pass upsampled by depth (or a baked field and noise).
+- Whole frames agree (on less off, one view): 0.181 (ANALYTIC), 0.073 (LOW), 0.161 (MEDIUM 1080p), 0.468 and 0.477
+  (HIGH).

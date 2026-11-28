@@ -1,0 +1,1700 @@
+#ifndef BTBH_GPU_VOLUMES_H
+#define BTBH_GPU_VOLUMES_H
+
+/* Lit volumes on the CPU (RFC 0019 phase 1): the reference the shaders (production_volume.hlsli,
+   production_volume_froxel.comp, production_volume_integrate.comp, production_volume_apply.frag and
+   production_volume_analytic.frag) follow, used by the renderer (the setter's checks of the numbers, the grid's size,
+   each view's volume records and froxel boxes, the blocks the passes take) and by the tests (each froxel, each column's
+   integration, each pixel against the GPU's). Header only, no SDL. */
+
+#include "btbh_gpu/btbh_gpu.h"
+
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* The froxel pass's threads a group (production_volume_froxel.comp) and the integrate pass's (one per column). */
+#define BTBH_VOLUME_FROXEL_GROUP 4u
+#define BTBH_VOLUME_INTEGRATE_GROUP 8u
+/* The grid's limits (a host's grid_width, grid_depth) and the rows' (they follow the render aspect). */
+#define BTBH_VOLUME_GRID_MIN_WIDTH 16u
+#define BTBH_VOLUME_GRID_MAX_WIDTH 256u
+#define BTBH_VOLUME_GRID_MIN_DEPTH 8u
+#define BTBH_VOLUME_GRID_MAX_DEPTH 128u
+#define BTBH_VOLUME_GRID_MIN_HEIGHT 8u
+#define BTBH_VOLUME_GRID_MAX_HEIGHT 256u
+/* A froxel box packs each corner as 10 bits a coordinate (the grid is at most 256 x 256 x 128). */
+#define BTBH_VOLUME_BOX_BITS 10u
+/* The sun visibility's blend with the last frame's when temporal_blend is 0. */
+#define BTBH_VOLUME_DEFAULT_BLEND 0.1f
+/* The height fog's exponent is capped (its density at most e^30 times height_density). */
+#define BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT 30.0f
+/* The sun-ward height fog takes a sun no lower than this (its sine). */
+#define BTBH_VOLUME_SUN_MIN_RISE 0.02f
+/* The Gaussian's exponent: exp(-4.5 r^2), r = 1 at 3 sigma; lowered by its value there (and scaled back to 1 at the
+   centre) so that it meets 0 at the shell without a step. */
+#define BTBH_VOLUME_GAUSSIAN_K 4.5f
+#define BTBH_VOLUME_GAUSSIAN_FLOOR 0.011108996538242f
+/* A slice curve's constant below this is taken as even slices. */
+#define BTBH_VOLUME_CURVE_EPSILON 1.0e-4f
+/* An extinction below this is empty: no light, and the column's step is the source times the length. */
+#define BTBH_VOLUME_EMPTY 1.0e-6f
+/* The views' records: each view's culled list in the storage buffer, after the one before. */
+#define BTBH_VOLUME_RECORD_CAPACITY (BTBH_GPU_SCENE_MAX_VOLUMES * BTBH_GPU_SCENE_MAX_VIEWS)
+
+#define BTBH_VOLUME_PI 3.14159265358979f
+#define BTBH_VOLUME_INVERSE_PI 0.318309886183791f
+
+/* BTBHVolumeFroxelUniforms.controls[2]'s bits. */
+#define BTBH_VOLUME_CONTROL_NO_TEMPORAL 1u
+#define BTBH_VOLUME_CONTROL_GLOBAL_UNLIT 2u
+#define BTBH_VOLUME_CONTROL_SHADOW 4u
+#define BTBH_VOLUME_CONTROL_FOUR_TAPS 8u
+
+/* BTBHVolumeFieldUniforms.info[1] is the field's flags; info[2] 1 with a texture, info[3] 1 with a previous one. */
+
+/* One local volume as the froxel pass reads it (production_volume_froxel.comp's VolumeRecord): 128 bytes. */
+typedef struct BTBHVolumeRecord {
+    float center_density[4];     /* center xyz, density */
+    float inverse_x[4];          /* the inverse frame's first row (local x = row . (p - center)), edge_softness */
+    float inverse_y[4];          /* its second row, noise_strength */
+    float inverse_z[4];          /* its third row, noise_frequency (resolved) */
+    float albedo_g[4];           /* albedo rgb, phase_g */
+    float emission_falloff[4];   /* emission rgb, emission_falloff */
+    float noise_light[4];        /* noise_offset xyz, light_scale (resolved) */
+    uint32_t info[4];            /* shape, flags, the froxel box's corners (btbh_volume_box_pack) */
+} BTBHVolumeRecord;
+
+/* One field as the passes read it: 7 float4 (112 bytes). */
+typedef struct BTBHVolumeFieldUniforms {
+    float rect[4];               /* min x, min z, max x, max z (all 0 without a texture: everywhere) */
+    float profile[4];            /* bottom, top, top_softness, profile_exponent */
+    float albedo_density[4];     /* albedo rgb, density (0: no field) */
+    float emission_g[4];         /* emission rgb, phase_g */
+    float noise[4];              /* noise_offset xyz, noise_strength */
+    float misc[4];               /* noise_frequency (resolved), anchor_height, write_blend, 0 */
+    uint32_t info[4];            /* channel, flags, has texture, has previous texture */
+} BTBHVolumeFieldUniforms;
+
+/* The froxel pass's block (production_volume_froxel.comp's FroxelUniforms), one per view: 3,056 bytes. */
+typedef struct BTBHVolumeFroxelUniforms {
+    float inverse_view_projection[16];   /* the view's camera, as the host gave it (no FSR 3 jitter) */
+    float view_projection[16];
+    float previous_view_projection[16];  /* its last frame's (the history's) */
+    float camera_position[4];            /* xyz, w 1 when the history is valid */
+    uint32_t grid[4];                    /* width, height, depth, the view's record count */
+    uint32_t controls[4];                /* the view's first record, noise octaves, BTBH_VOLUME_CONTROL_* bits, 0 */
+    float depth[4];                      /* near, far, the slice curve's constant (btbh_volume_curve), temporal blend */
+    float jitter[4];                     /* the sun map's sample offset in froxels (x, y, slice), 0 */
+    float global_albedo_density[4];
+    float global_emission_g[4];
+    float height[4];                     /* height_density, height_base, height_falloff, 0 */
+    float scales[4];                     /* sky_scale, local_light_scale (resolved), point_light_ceiling, 0 */
+    BTBHVolumeFieldUniforms fields[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
+    float sun_direction_energy[4];       /* the light's travel direction, its energy */
+    float sun_color[4];
+    float sun_shadow_matrix[16];         /* the view's sun map's matrix as its receivers read it */
+    float shadow_controls[4];            /* 1 / map width, 1 / map height, 0, 0 */
+    float cloud_controls[4];             /* the lighting's cloud_offset xy, cloud_frequency, cloud_strength */
+    float cloud_shape[4];                /* cloud_coverage, cloud_softness, cloud_height, 0 */
+    float sky[4];                        /* the sky's light (rgb, resolved: btbh_volume_sky) */
+    float lamp_controls[4];              /* lamp count, lamp core radius */
+    float lamp_position_reach[BTBH_GPU_SCENE_MAX_LAMPS][4];
+    float lamp_color_energy[BTBH_GPU_SCENE_MAX_LAMPS][4];
+    float point_controls[4];             /* point light count */
+    float point_lights[BTBH_GPU_SCENE_POINT_LIGHTS * 2][4];
+} BTBHVolumeFroxelUniforms;
+
+/* The integrate pass's block (production_volume_integrate.comp). */
+typedef struct BTBHVolumeIntegrateUniforms {
+    float inverse_view_projection[16];
+    float view_projection[16];
+    uint32_t grid[4];
+    float depth[4];
+} BTBHVolumeIntegrateUniforms;
+
+/* The grid's apply pass's block (production_volume_apply.frag, and _reactive). */
+typedef struct BTBHVolumeApplyUniforms {
+    float inverse_view_projection[16];
+    uint32_t grid[4];
+    float depth[4];                      /* near, far, the curve's constant, the opacity cap (resolved) */
+    float controls[4];                   /* reactive_scale, 0, 0, 0 */
+    /* The pixels this view's apply owns (btbh_volume_owner_keeps): the first and the second view's planes. */
+    float owner_first[4];
+    float owner_second[4];
+} BTBHVolumeApplyUniforms;
+
+/* The analytic tier's block (production_volume_analytic.frag). */
+typedef struct BTBHVolumeAnalyticUniforms {
+    float inverse_view_projection[16];
+    float camera_position[4];            /* xyz, w the opacity cap (resolved) */
+    float depth[4];                      /* near, far, 0, 0 */
+    float global_albedo_density[4];
+    float global_emission_g[4];
+    float height[4];                     /* density, base, falloff, 1 with GLOBAL_UNLIT */
+    float scales[4];                     /* sky_scale (resolved), 0, 0, 0 */
+    BTBHVolumeFieldUniforms fields[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
+    float sun_direction_energy[4];
+    float sun_color[4];
+    float sky[4];
+    uint32_t controls[4];                /* noise octaves, 0, 0, 0 */
+    /* The analytic pass's pixels (btbh_volume_owner_keeps); unread by the IN_VOLUMES variants. */
+    float owner_first[4];
+    float owner_second[4];
+} BTBHVolumeAnalyticUniforms;
+
+/* BTBHVolumeInUniforms.frame[0], the IN_VOLUMES variants' mode (production_volume_in.hlsli's VOLUME_IN_*), and [1] the
+   batch's blend as they take it. */
+enum {
+    BTBH_VOLUME_IN_NONE = 0,
+    BTBH_VOLUME_IN_GRID = 1,
+    BTBH_VOLUME_IN_ANALYTIC = 2,
+    BTBH_VOLUME_IN_BLEND_ALPHA = 0,
+    BTBH_VOLUME_IN_BLEND_PREMULTIPLIED = 1,
+    BTBH_VOLUME_IN_BLEND_ADDITIVE = 2,
+    BTBH_VOLUME_IN_BLEND_MULTIPLIED = 3
+};
+
+/* The IN_VOLUMES variants' block, the view's (production_volume_in.hlsli; fragment slot 2): the mode, the blend, the
+   grid's slices; the grid's near, far and curve's constant; 1 / the render size and the opacity cap; and the analytic
+   media (their inverse_view_projection and camera in every mode). */
+typedef struct BTBHVolumeInUniforms {
+    uint32_t frame[4];
+    float grid[4];
+    float pixel[4];
+    BTBHVolumeAnalyticUniforms analytic;
+} BTBHVolumeInUniforms;
+
+/* ---- Small helpers ---- */
+
+static inline float btbh_volume_dot3(const float a[3], const float b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static inline float btbh_volume_clamp(float value, float low, float high) {
+    return value < low ? low : (value > high ? high : value);
+}
+
+static inline float btbh_volume_saturate(float value) {
+    return btbh_volume_clamp(value, 0.0f, 1.0f);
+}
+
+static inline float btbh_volume_smoothstep(float edge0, float edge1, float x) {
+    const float t = btbh_volume_saturate((x - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* m (column-major, m[column * 4 + row]) times (x, y, z, w). */
+static inline void btbh_volume_transform(const float m[16], float x, float y, float z, float w, float out[4]) {
+    for (int row = 0; row < 4; ++row) {
+        out[row] = m[0 * 4 + row] * x + m[1 * 4 + row] * y + m[2 * 4 + row] * z + m[3 * 4 + row] * w;
+    }
+}
+
+/* The view depth of a world point: its clip w (perspective: the distance along the camera's axis). */
+static inline float btbh_volume_view_depth(const float view_projection[16], const float p[3]) {
+    return view_projection[3] * p[0] + view_projection[7] * p[1] + view_projection[11] * p[2] + view_projection[15];
+}
+
+/* Whether a view-projection is perspective: its clip w grows along the view (an orthographic one's is constant). */
+static inline bool btbh_volume_perspective(const float view_projection[16]) {
+    const float w = fabsf(view_projection[3]) + fabsf(view_projection[7]) + fabsf(view_projection[11]);
+    return w > 1.0e-6f;
+}
+
+/* Float to half (round to nearest even), as the GPU stores an RGBA16F texel. */
+static inline uint16_t btbh_volume_float_to_half(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t exponent = (bits >> 23) & 0xffu;
+    uint32_t mantissa = bits & 0x7fffffu;
+    if (exponent == 0xffu) {
+        return (uint16_t)(sign | 0x7c00u | (mantissa != 0u ? 0x200u : 0u));
+    }
+    const int32_t e = (int32_t)exponent - 127 + 15;
+    if (e >= 31) {
+        return (uint16_t)(sign | 0x7c00u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return (uint16_t)sign;
+        }
+        mantissa |= 0x800000u;
+        const uint32_t shift = (uint32_t)(14 - e);
+        uint32_t half_mantissa = mantissa >> shift;
+        const uint32_t remainder = mantissa & ((1u << shift) - 1u);
+        const uint32_t halfway = 1u << (shift - 1u);
+        if (remainder > halfway || (remainder == halfway && (half_mantissa & 1u) != 0u)) {
+            half_mantissa += 1u;
+        }
+        return (uint16_t)(sign | half_mantissa);
+    }
+    uint32_t half = sign | ((uint32_t)e << 10) | (mantissa >> 13);
+    const uint32_t remainder = mantissa & 0x1fffu;
+    if (remainder > 0x1000u || (remainder == 0x1000u && (half & 1u) != 0u)) {
+        half += 1u;
+    }
+    return (uint16_t)half;
+}
+
+static inline float btbh_volume_half_to_float(uint16_t half) {
+    const uint32_t sign = (uint32_t)(half & 0x8000u) << 16;
+    const uint32_t exponent = (half >> 10) & 0x1fu;
+    const uint32_t mantissa = half & 0x3ffu;
+    uint32_t bits;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            bits = sign;
+        } else {
+            const float value = (float)mantissa * (1.0f / 16777216.0f);
+            return sign != 0u ? -value : value;
+        }
+    } else if (exponent == 31u) {
+        bits = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+        bits = sign | ((exponent + 112u) << 23) | (mantissa << 13);
+    }
+    float result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+static inline float btbh_volume_round_half(float value) {
+    return btbh_volume_half_to_float(btbh_volume_float_to_half(value));
+}
+
+/* ---- The setter's checks (the numbers; the textures are the renderer's) ---- */
+
+static inline bool btbh_volume_finite3(const float v[3]) {
+    return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
+}
+
+static inline bool btbh_volume_unit3(const float v[3]) {
+    return v[0] >= 0.0f && v[0] <= 1.0f && v[1] >= 0.0f && v[1] <= 1.0f && v[2] >= 0.0f && v[2] <= 1.0f;
+}
+
+static inline bool btbh_volume_nonnegative3(const float v[3]) {
+    return v[0] >= 0.0f && v[1] >= 0.0f && v[2] >= 0.0f;
+}
+
+/* The determinant of the frame whose columns are the three half-axes. */
+static inline float btbh_volume_determinant(const BTBHGPUSceneVolume *volume) {
+    const float *a = volume->axis_x;
+    const float *b = volume->axis_y;
+    const float *c = volume->axis_z;
+    return a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) +
+        c[0] * (a[1] * b[2] - a[2] * b[1]);
+}
+
+/* Whether the half-axes span space: the determinant against the product of their lengths (a sliver of a thousandth). */
+static inline bool btbh_volume_axes_span(const BTBHGPUSceneVolume *volume) {
+    const float la = sqrtf(btbh_volume_dot3(volume->axis_x, volume->axis_x));
+    const float lb = sqrtf(btbh_volume_dot3(volume->axis_y, volume->axis_y));
+    const float lc = sqrtf(btbh_volume_dot3(volume->axis_z, volume->axis_z));
+    const float scale = la * lb * lc;
+    return scale > 1.0e-12f && fabsf(btbh_volume_determinant(volume)) > 1.0e-3f * scale;
+}
+
+/* A volume drawn: a density, or CLEARS. */
+static inline bool btbh_volume_counts(const BTBHGPUSceneVolume *volume) {
+    return volume->density > 0.0f || (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) != 0u;
+}
+
+static inline bool btbh_volume_check_one(const BTBHGPUSceneVolume *volume, uint32_t index, char *message,
+    size_t capacity) {
+    const struct {
+        const char *name;
+        float value;
+    } floats[] = {
+        {"center[0]", volume->center[0]}, {"center[1]", volume->center[1]}, {"center[2]", volume->center[2]},
+        {"density", volume->density}, {"axis_x[0]", volume->axis_x[0]}, {"axis_x[1]", volume->axis_x[1]},
+        {"axis_x[2]", volume->axis_x[2]}, {"edge_softness", volume->edge_softness}, {"axis_y[0]", volume->axis_y[0]},
+        {"axis_y[1]", volume->axis_y[1]}, {"axis_y[2]", volume->axis_y[2]}, {"noise_strength", volume->noise_strength},
+        {"axis_z[0]", volume->axis_z[0]}, {"axis_z[1]", volume->axis_z[1]}, {"axis_z[2]", volume->axis_z[2]},
+        {"noise_frequency", volume->noise_frequency}, {"albedo[0]", volume->albedo[0]},
+        {"albedo[1]", volume->albedo[1]}, {"albedo[2]", volume->albedo[2]}, {"phase_g", volume->phase_g},
+        {"emission[0]", volume->emission[0]}, {"emission[1]", volume->emission[1]},
+        {"emission[2]", volume->emission[2]}, {"emission_falloff", volume->emission_falloff},
+        {"noise_offset[0]", volume->noise_offset[0]}, {"noise_offset[1]", volume->noise_offset[1]},
+        {"noise_offset[2]", volume->noise_offset[2]}, {"light_scale", volume->light_scale},
+    };
+    for (size_t field = 0u; field < sizeof(floats) / sizeof(floats[0]); ++field) {
+        if (!isfinite(floats[field].value)) {
+            (void)snprintf(message, capacity, "Volume %u: %s is not finite", index, floats[field].name);
+            return false;
+        }
+    }
+    const uint32_t known = BTBH_GPU_SCENE_VOLUME_UNLIT | BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS |
+        BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_SUN_SHADOW | BTBH_GPU_SCENE_VOLUME_HERO;
+    const char *problem = NULL;
+    if (volume->shape >= (uint8_t)BTBH_GPU_SCENE_VOLUME_SHAPE_COUNT) {
+        problem = "shape is unknown";
+    } else if ((volume->flags & ~known) != 0u) {
+        problem = "flags has an unknown bit";
+    } else if (volume->reserved16 != 0u || volume->reserved[0] != 0u || volume->reserved[1] != 0u) {
+        problem = "reserved is not 0";
+    } else if (volume->source != 0u) {
+        problem = "source is not 0 (RFC 0019 phase 3's)";
+    } else if (volume->density < 0.0f) {
+        problem = "density is below 0";
+    } else if (volume->edge_softness < 0.0f || volume->edge_softness > 1.0f) {
+        problem = "edge_softness is outside 0..1";
+    } else if (volume->noise_strength < 0.0f || volume->noise_strength > 1.0f) {
+        problem = "noise_strength is outside 0..1";
+    } else if (volume->noise_frequency < 0.0f) {
+        problem = "noise_frequency is below 0";
+    } else if (!btbh_volume_unit3(volume->albedo)) {
+        problem = "albedo is outside 0..1";
+    } else if (volume->phase_g < -0.95f || volume->phase_g > 0.95f) {
+        problem = "phase_g is outside -0.95..0.95";
+    } else if (!btbh_volume_nonnegative3(volume->emission)) {
+        problem = "emission is below 0";
+    } else if (volume->emission_falloff < 0.0f || volume->emission_falloff > 1.0f) {
+        problem = "emission_falloff is outside 0..1";
+    } else if (volume->light_scale < 0.0f) {
+        problem = "light_scale is below 0";
+    } else if (btbh_volume_counts(volume) && !btbh_volume_axes_span(volume)) {
+        problem = "its half-axes don't span space";
+    }
+    if (problem != NULL) {
+        (void)snprintf(message, capacity, "Volume %u: %s", index, problem);
+        return false;
+    }
+    return true;
+}
+
+/* A field's numbers (its textures' kind and size are the renderer's to check). */
+static inline bool btbh_volume_check_field(const BTBHGPUSceneVolumeField *field, uint32_t index, char *message,
+    size_t capacity) {
+    const struct {
+        const char *name;
+        float value;
+    } floats[] = {
+        {"world_rect[0]", field->world_rect[0]}, {"world_rect[1]", field->world_rect[1]},
+        {"world_rect[2]", field->world_rect[2]}, {"world_rect[3]", field->world_rect[3]}, {"bottom", field->bottom},
+        {"top", field->top}, {"top_softness", field->top_softness}, {"density", field->density},
+        {"profile_exponent", field->profile_exponent}, {"albedo[0]", field->albedo[0]},
+        {"albedo[1]", field->albedo[1]}, {"albedo[2]", field->albedo[2]}, {"phase_g", field->phase_g},
+        {"emission[0]", field->emission[0]}, {"emission[1]", field->emission[1]},
+        {"emission[2]", field->emission[2]}, {"anchor_height", field->anchor_height},
+        {"noise_offset[0]", field->noise_offset[0]}, {"noise_offset[1]", field->noise_offset[1]},
+        {"noise_offset[2]", field->noise_offset[2]}, {"noise_strength", field->noise_strength},
+        {"noise_frequency", field->noise_frequency}, {"write_blend", field->write_blend},
+    };
+    for (size_t entry = 0u; entry < sizeof(floats) / sizeof(floats[0]); ++entry) {
+        if (!isfinite(floats[entry].value)) {
+            (void)snprintf(message, capacity, "Volume field %u: %s is not finite", index, floats[entry].name);
+            return false;
+        }
+    }
+    const uint32_t known = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_INVERT |
+        BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT | BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS;
+    const bool rect_zero = field->world_rect[0] == 0.0f && field->world_rect[1] == 0.0f &&
+        field->world_rect[2] == 0.0f && field->world_rect[3] == 0.0f;
+    const bool rect_area = field->world_rect[2] > field->world_rect[0] && field->world_rect[3] > field->world_rect[1];
+    const bool used = field->density > 0.0f || field->texture != NULL;
+    const char *problem = NULL;
+    if ((field->flags & ~known) != 0u) {
+        problem = "flags has an unknown bit";
+    } else if (field->reserved[0] != 0u || field->reserved[1] != 0u) {
+        problem = "reserved is not 0";
+    } else if (field->channel > 3u) {
+        problem = "channel is above 3";
+    } else if (field->previous_texture != NULL && field->texture == NULL) {
+        problem = "previous_texture is set without a texture";
+    } else if (field->density < 0.0f) {
+        problem = "density is below 0";
+    } else if (field->top_softness < 0.0f) {
+        problem = "top_softness is below 0";
+    } else if (field->profile_exponent < 0.0f || field->profile_exponent > 8.0f) {
+        problem = "profile_exponent is outside 0..8";
+    } else if (!btbh_volume_unit3(field->albedo)) {
+        problem = "albedo is outside 0..1";
+    } else if (field->phase_g < -0.95f || field->phase_g > 0.95f) {
+        problem = "phase_g is outside -0.95..0.95";
+    } else if (!btbh_volume_nonnegative3(field->emission)) {
+        problem = "emission is below 0";
+    } else if (field->noise_strength < 0.0f || field->noise_strength > 1.0f) {
+        problem = "noise_strength is outside 0..1";
+    } else if (field->noise_frequency < 0.0f) {
+        problem = "noise_frequency is below 0";
+    } else if (field->write_blend < 0.0f || field->write_blend > 1.0f) {
+        problem = "write_blend is outside 0..1";
+    } else if (used && !(field->top > field->bottom)) {
+        problem = "top is not above bottom";
+    } else if (field->texture != NULL && !rect_area) {
+        problem = "world_rect has no area";
+    } else if (used && field->texture == NULL && !rect_zero && !rect_area) {
+        problem = "world_rect has no area (all four 0 is everywhere)";
+    }
+    if (problem != NULL) {
+        (void)snprintf(message, capacity, "Volume field %u: %s", index, problem);
+        return false;
+    }
+    return true;
+}
+
+/* The setting's numbers: true, or false with `message` naming the field (the textures aren't looked at). */
+static inline bool btbh_volume_check(const BTBHGPUSceneVolumes *volumes, char *message, size_t capacity) {
+    const struct {
+        const char *name;
+        float value;
+    } floats[] = {
+        {"near_distance", volumes->near_distance}, {"far_distance", volumes->far_distance},
+        {"slice_curve", volumes->slice_curve}, {"temporal_blend", volumes->temporal_blend},
+        {"maximum_opacity", volumes->maximum_opacity}, {"reactive_scale", volumes->reactive_scale},
+        {"global_albedo[0]", volumes->global_albedo[0]}, {"global_albedo[1]", volumes->global_albedo[1]},
+        {"global_albedo[2]", volumes->global_albedo[2]}, {"global_density", volumes->global_density},
+        {"global_emission[0]", volumes->global_emission[0]}, {"global_emission[1]", volumes->global_emission[1]},
+        {"global_emission[2]", volumes->global_emission[2]}, {"global_phase_g", volumes->global_phase_g},
+        {"height_density", volumes->height_density}, {"height_base", volumes->height_base},
+        {"height_falloff", volumes->height_falloff}, {"sky_scale", volumes->sky_scale},
+        {"local_light_scale", volumes->local_light_scale}, {"cascade_scale", volumes->cascade_scale},
+        {"cascade_height", volumes->cascade_height},
+    };
+    for (size_t entry = 0u; entry < sizeof(floats) / sizeof(floats[0]); ++entry) {
+        if (!isfinite(floats[entry].value)) {
+            (void)snprintf(message, capacity, "Volumes: %s is not finite", floats[entry].name);
+            return false;
+        }
+    }
+    /* (Bit 2 is free: the first build's composite fold, removed, refused as unknown.) */
+    const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT;
+    const char *problem = NULL;
+    if (volumes->quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT) {
+        problem = "quality is unknown";
+    } else if ((volumes->flags & ~known) != 0u) {
+        problem = "flags has an unknown bit";
+    } else if (volumes->reserved16 != 0u) {
+        problem = "reserved16 is not 0";
+    } else if (volumes->grid_width != 0u &&
+               (volumes->grid_width < BTBH_VOLUME_GRID_MIN_WIDTH || volumes->grid_width > BTBH_VOLUME_GRID_MAX_WIDTH)) {
+        problem = "grid_width is outside 16..256";
+    } else if (volumes->grid_depth != 0u &&
+               (volumes->grid_depth < BTBH_VOLUME_GRID_MIN_DEPTH || volumes->grid_depth > BTBH_VOLUME_GRID_MAX_DEPTH)) {
+        problem = "grid_depth is outside 8..128";
+    } else if (volumes->near_distance < 0.0f) {
+        problem = "near_distance is below 0";
+    } else if (volumes->quality != (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_OFF &&
+               !(volumes->far_distance > volumes->near_distance)) {
+        problem = "far_distance is not above near_distance";
+    } else if (volumes->slice_curve < 0.0f || volumes->slice_curve > 1.0f) {
+        problem = "slice_curve is outside 0..1";
+    } else if (volumes->temporal_blend < 0.0f || volumes->temporal_blend > 1.0f) {
+        problem = "temporal_blend is outside 0..1";
+    } else if (volumes->maximum_opacity < 0.0f || volumes->maximum_opacity > 1.0f) {
+        problem = "maximum_opacity is outside 0..1";
+    } else if (volumes->reactive_scale < 0.0f) {
+        problem = "reactive_scale is below 0";
+    } else if (!btbh_volume_unit3(volumes->global_albedo)) {
+        problem = "global_albedo is outside 0..1";
+    } else if (volumes->global_density < 0.0f) {
+        problem = "global_density is below 0";
+    } else if (!btbh_volume_nonnegative3(volumes->global_emission)) {
+        problem = "global_emission is below 0";
+    } else if (volumes->global_phase_g < -0.95f || volumes->global_phase_g > 0.95f) {
+        problem = "global_phase_g is outside -0.95..0.95";
+    } else if (volumes->height_density < 0.0f) {
+        problem = "height_density is below 0";
+    } else if (volumes->height_density > 0.0f && !(volumes->height_falloff > 0.0f)) {
+        problem = "height_falloff is not above 0 with a height_density";
+    } else if (volumes->height_falloff < 0.0f) {
+        problem = "height_falloff is below 0";
+    } else if (volumes->sky_scale < 0.0f) {
+        problem = "sky_scale is below 0";
+    } else if (volumes->local_light_scale < 0.0f) {
+        problem = "local_light_scale is below 0";
+    } else if (volumes->cascade_scale < 0.0f) {
+        problem = "cascade_scale is below 0";
+    } else if (volumes->cascade_height < 0.0f) {
+        problem = "cascade_height is below 0";
+    } else if (volumes->volume_count > BTBH_GPU_SCENE_MAX_VOLUMES) {
+        problem = "volume_count is above BTBH_GPU_SCENE_MAX_VOLUMES (128)";
+    } else if (volumes->volumes == NULL && volumes->volume_count > 0u) {
+        problem = "volumes is NULL with a volume_count";
+    }
+    if (problem != NULL) {
+        (void)snprintf(message, capacity, "Volumes: %s", problem);
+        return false;
+    }
+    for (uint32_t index = 0u; index < volumes->volume_count; ++index) {
+        if (!btbh_volume_check_one(&volumes->volumes[index], index, message, capacity)) {
+            return false;
+        }
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        if (!btbh_volume_check_field(&volumes->fields[index], index, message, capacity)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ---- The grid ---- */
+
+/* The grid's width, height and depth for a quality at a render size (0s for OFF and ANALYTIC). */
+static inline void btbh_volume_grid_size(const BTBHGPUSceneVolumes *volumes, uint8_t quality, uint32_t render_width,
+    uint32_t render_height, uint32_t grid[3]) {
+    grid[0] = 0u;
+    grid[1] = 0u;
+    grid[2] = 0u;
+    uint32_t width = 0u;
+    uint32_t depth = 0u;
+    switch (quality) {
+    case BTBH_GPU_SCENE_VOLUME_QUALITY_LOW:
+        width = 64u;
+        depth = 32u;
+        break;
+    case BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM:
+        width = 96u;
+        depth = 48u;
+        break;
+    case BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH:
+        width = 160u;
+        depth = 64u;
+        break;
+    default:
+        return;
+    }
+    if (volumes->grid_width != 0u) {
+        width = volumes->grid_width;
+    }
+    if (volumes->grid_depth != 0u) {
+        depth = volumes->grid_depth;
+    }
+    const float aspect = render_width > 0u ? (float)render_height / (float)render_width : 0.5625f;
+    uint32_t height = (uint32_t)floorf((float)width * aspect + 0.5f);
+    height = height < BTBH_VOLUME_GRID_MIN_HEIGHT ? BTBH_VOLUME_GRID_MIN_HEIGHT : height;
+    height = height > BTBH_VOLUME_GRID_MAX_HEIGHT ? BTBH_VOLUME_GRID_MAX_HEIGHT : height;
+    grid[0] = width;
+    grid[1] = height;
+    grid[2] = depth;
+}
+
+/* The noise octaves of a quality. */
+static inline uint32_t btbh_volume_octaves(uint8_t quality) {
+    return quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH
+        ? 3u
+        : (quality == (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM ? 2u : 1u);
+}
+
+/* The slice curve's constant: slice_curve * ln(far / near). */
+static inline float btbh_volume_curve(float near_distance, float far_distance, float slice_curve) {
+    if (!(near_distance > 0.0f) || !(far_distance > near_distance)) {
+        return 0.0f;
+    }
+    return slice_curve * logf(far_distance / near_distance);
+}
+
+/* The view depth at s (0..1 across the slices): near + (far - near) (e^{c s} - 1) / (e^c - 1), even for c ~ 0. */
+static inline float btbh_volume_depth_at(const float depth[4], float s) {
+    const float near_distance = depth[0];
+    const float far_distance = depth[1];
+    const float c = depth[2];
+    if (c < BTBH_VOLUME_CURVE_EPSILON) {
+        return near_distance + (far_distance - near_distance) * s;
+    }
+    return near_distance + (far_distance - near_distance) * (expf(c * s) - 1.0f) / (expf(c) - 1.0f);
+}
+
+/* Its inverse: where a view depth lies across the slices (0 at near, 1 at far). */
+static inline float btbh_volume_slice_of(const float depth[4], float z) {
+    const float near_distance = depth[0];
+    const float far_distance = depth[1];
+    const float c = depth[2];
+    const float t = (z - near_distance) / (far_distance - near_distance);
+    if (c < BTBH_VOLUME_CURVE_EPSILON) {
+        return t;
+    }
+    return logf(1.0f + t * (expf(c) - 1.0f)) / c;
+}
+
+/* The camera's near plane's view depth (where clip z is 0 on the axis), for near_distance 0. */
+static inline float btbh_volume_camera_near(const float inverse_view_projection[16], const float view_projection[16]) {
+    float h[4];
+    btbh_volume_transform(inverse_view_projection, 0.0f, 0.0f, 0.0f, 1.0f, h);
+    if (h[3] == 0.0f) {
+        return 0.0f;
+    }
+    const float p[3] = {h[0] / h[3], h[1] / h[3], h[2] / h[3]};
+    return btbh_volume_view_depth(view_projection, p);
+}
+
+/* Whether two frames' slices are the same for the history (near, far, the curve's constant): within a relative 1e-3,
+   so that a near plane taken from the camera (near_distance 0), whose last bits drift as the camera moves, keeps the
+   history; a real change of the near plane or the range is far larger. */
+static inline bool btbh_volume_same_slices(const float a[3], const float b[3]) {
+    for (int index = 0; index < 3; ++index) {
+        const float scale = fabsf(a[index]) > fabsf(b[index]) ? fabsf(a[index]) : fabsf(b[index]);
+        if (!(fabsf(a[index] - b[index]) <= 1.0e-3f * scale)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A grid column's ray from the camera: origin the camera (the inverse's third column, clip (0, 0, 1, 0)), direction the
+   unit way to the column's point on the far plane (ndc depth 1; with an infinite far plane the inverse's direction),
+   origin_depth its view depth (0) and depth_step the view depth gained per unit along it. Built from the camera and a
+   far point rather than from two points by the near plane, so that a point far along it carries no extrapolated
+   error (the review's: centimetres at 90 units with the camera 500 out). */
+typedef struct BTBHVolumeRay {
+    float origin[3];
+    float direction[3];     /* unit length */
+    float origin_depth;
+    float depth_step;       /* the view depth gained per unit along direction */
+} BTBHVolumeRay;
+
+static inline bool btbh_volume_ray(const float inverse_view_projection[16], const float view_projection[16],
+    float ndc_x, float ndc_y, BTBHVolumeRay *ray) {
+    float c[4];
+    float f[4];
+    btbh_volume_transform(inverse_view_projection, 0.0f, 0.0f, 1.0f, 0.0f, c);
+    btbh_volume_transform(inverse_view_projection, ndc_x, ndc_y, 1.0f, 1.0f, f);
+    if (c[3] == 0.0f) {
+        return false;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        ray->origin[axis] = c[axis] / c[3];
+    }
+    float direction[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        direction[axis] = fabsf(f[3]) > 1.0e-20f ? f[axis] / f[3] - ray->origin[axis] : f[axis];
+    }
+    const float length = sqrtf(btbh_volume_dot3(direction, direction));
+    if (!(length > 0.0f)) {
+        return false;
+    }
+    float row[3] = {view_projection[3], view_projection[7], view_projection[11]};
+    float step = (row[0] * direction[0] + row[1] * direction[1] + row[2] * direction[2]) / length;
+    const float sign = step < 0.0f ? -1.0f : 1.0f;
+    for (int axis = 0; axis < 3; ++axis) {
+        ray->direction[axis] = sign * direction[axis] / length;
+    }
+    step *= sign;
+    ray->origin_depth = btbh_volume_view_depth(view_projection, ray->origin);
+    ray->depth_step = step;
+    return ray->depth_step > 1.0e-12f;
+}
+
+/* The point of the ray at view depth z. */
+static inline void btbh_volume_ray_at(const BTBHVolumeRay *ray, float z, float out[3]) {
+    const float t = (z - ray->origin_depth) / ray->depth_step;
+    out[0] = ray->origin[0] + ray->direction[0] * t;
+    out[1] = ray->origin[1] + ray->direction[1] * t;
+    out[2] = ray->origin[2] + ray->direction[2] * t;
+}
+
+/* The world length along the ray per unit of view depth. */
+static inline float btbh_volume_ray_length_per_depth(const BTBHVolumeRay *ray) {
+    return sqrtf(btbh_volume_dot3(ray->direction, ray->direction)) / ray->depth_step;
+}
+
+/* A froxel's sample in the world: its column's ray at (i + 0.5 + jx) / W, (j + 0.5 + jy) / H (y down from the top, as a
+   texture), at the view depth of slice (k + 0.5 + jz) / D. */
+static inline bool btbh_volume_froxel_point(const float inverse_view_projection[16], const float view_projection[16],
+    const uint32_t grid[3], const float depth[4], float i, float j, float k, float out[3]) {
+    const float u = i / (float)grid[0];
+    const float v = j / (float)grid[1];
+    BTBHVolumeRay ray;
+    if (!btbh_volume_ray(inverse_view_projection, view_projection, 2.0f * u - 1.0f, 1.0f - 2.0f * v, &ray)) {
+        return false;
+    }
+    btbh_volume_ray_at(&ray, btbh_volume_depth_at(depth, k / (float)grid[2]), out);
+    return true;
+}
+
+/* ---- Noise (production_volume.hlsli's volume_noise) ---- */
+
+static inline uint32_t btbh_volume_hash3(int32_t x, int32_t y, int32_t z) {
+    uint32_t hash = (uint32_t)x * 0x8da6b343u ^ (uint32_t)y * 0xd8163841u ^ (uint32_t)z * 0xcb1ab31fu;
+    hash ^= hash >> 15;
+    hash *= 0x2c1b3c6du;
+    hash ^= hash >> 12;
+    hash *= 0x297a2d39u;
+    hash ^= hash >> 15;
+    return hash;
+}
+
+/* -1..1 at an integer lattice point. */
+static inline float btbh_volume_lattice(int32_t x, int32_t y, int32_t z) {
+    return (float)(btbh_volume_hash3(x, y, z) & 0x00ffffffu) * (2.0f / 16777216.0f) - 1.0f;
+}
+
+/* Value noise in -1..1, trilinear between the lattice's values through a smoothstep. */
+static inline float btbh_volume_value_noise(float x, float y, float z) {
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float fz = floorf(z);
+    const int32_t ix = (int32_t)fx;
+    const int32_t iy = (int32_t)fy;
+    const int32_t iz = (int32_t)fz;
+    const float tx = x - fx;
+    const float ty = y - fy;
+    const float tz = z - fz;
+    const float wx = tx * tx * (3.0f - 2.0f * tx);
+    const float wy = ty * ty * (3.0f - 2.0f * ty);
+    const float wz = tz * tz * (3.0f - 2.0f * tz);
+    const float c000 = btbh_volume_lattice(ix, iy, iz);
+    const float c100 = btbh_volume_lattice(ix + 1, iy, iz);
+    const float c010 = btbh_volume_lattice(ix, iy + 1, iz);
+    const float c110 = btbh_volume_lattice(ix + 1, iy + 1, iz);
+    const float c001 = btbh_volume_lattice(ix, iy, iz + 1);
+    const float c101 = btbh_volume_lattice(ix + 1, iy, iz + 1);
+    const float c011 = btbh_volume_lattice(ix, iy + 1, iz + 1);
+    const float c111 = btbh_volume_lattice(ix + 1, iy + 1, iz + 1);
+    const float x00 = c000 + (c100 - c000) * wx;
+    const float x10 = c010 + (c110 - c010) * wx;
+    const float x01 = c001 + (c101 - c001) * wx;
+    const float x11 = c011 + (c111 - c011) * wx;
+    const float y0 = x00 + (x10 - x00) * wy;
+    const float y1 = x01 + (x11 - x01) * wy;
+    return y0 + (y1 - y0) * wz;
+}
+
+/* octaves of value noise, each at twice the frequency and half the amplitude of the one before and moved by 17.31
+   cells a step, normalised to -1..1. */
+static inline float btbh_volume_noise(float x, float y, float z, uint32_t octaves) {
+    float sum = 0.0f;
+    float weight = 0.0f;
+    float amplitude = 1.0f;
+    float scale = 1.0f;
+    for (uint32_t octave = 0u; octave < octaves; ++octave) {
+        const float shift = 17.31f * (float)octave;
+        sum += amplitude * btbh_volume_value_noise(x * scale + shift, y * scale + shift, z * scale + shift);
+        weight += amplitude;
+        amplitude *= 0.5f;
+        scale *= 2.0f;
+    }
+    return weight > 0.0f ? sum / weight : 0.0f;
+}
+
+/* The noise's factor on a density: max(0, 1 + strength * n). */
+static inline float btbh_volume_noise_factor(float strength, float frequency, const float offset[3], const float p[3],
+    uint32_t octaves) {
+    if (strength <= 0.0f) {
+        return 1.0f;
+    }
+    const float n = btbh_volume_noise(p[0] * frequency + offset[0], p[1] * frequency + offset[1],
+        p[2] * frequency + offset[2], octaves);
+    const float factor = 1.0f + strength * n;
+    return factor > 0.0f ? factor : 0.0f;
+}
+
+/* The cloud layer's 2D value noise (production_surface.hlsli's btbh_detail_noise). */
+static inline float btbh_volume_cloud_hash(float x, float y) {
+    const int32_t cx = (int32_t)x;
+    const int32_t cy = (int32_t)y;
+    uint32_t hash = (uint32_t)cx * 0x8da6b343u ^ (uint32_t)cy * 0xd8163841u;
+    hash ^= hash >> 15;
+    hash *= 0x2c1b3c6du;
+    hash ^= hash >> 12;
+    hash *= 0x297a2d39u;
+    hash ^= hash >> 15;
+    return (float)(hash & 0x00ffffffu) * (1.0f / 16777216.0f);
+}
+
+static inline float btbh_volume_cloud_noise(float x, float y) {
+    const float cx = floorf(x);
+    const float cy = floorf(y);
+    const float fx = x - cx;
+    const float fy = y - cy;
+    const float wx = fx * fx * (3.0f - 2.0f * fx);
+    const float wy = fy * fy * (3.0f - 2.0f * fy);
+    const float a = btbh_volume_cloud_hash(cx, cy);
+    const float b = btbh_volume_cloud_hash(cx + 1.0f, cy);
+    const float c = btbh_volume_cloud_hash(cx, cy + 1.0f);
+    const float d = btbh_volume_cloud_hash(cx + 1.0f, cy + 1.0f);
+    const float top = a + (b - a) * wx;
+    const float bottom = c + (d - c) * wx;
+    return top + (bottom - top) * wy;
+}
+
+/* The share of the sun a cloud layer's shadow leaves at a point (production_model.frag's btbh_cloud_light). */
+static inline float btbh_volume_cloud_light(const BTBHVolumeFroxelUniforms *u, const float p[3]) {
+    const float strength = u->cloud_controls[3];
+    const float to_sun[3] = {-u->sun_direction_energy[0], -u->sun_direction_energy[1], -u->sun_direction_energy[2]};
+    if (strength <= 0.0f || to_sun[1] <= 0.05f) {
+        return 1.0f;
+    }
+    const float rise = u->cloud_shape[2] - p[1] > 0.0f ? u->cloud_shape[2] - p[1] : 0.0f;
+    const float lx = (p[0] + to_sun[0] * (rise / to_sun[1]) + u->cloud_controls[0]) * u->cloud_controls[2];
+    const float ly = (p[2] + to_sun[2] * (rise / to_sun[1]) + u->cloud_controls[1]) * u->cloud_controls[2];
+    const float density = 0.5f * btbh_volume_cloud_noise(lx, ly) +
+        0.3f * btbh_volume_cloud_noise(lx * 2.13f + 17.3f, ly * 2.13f + 5.9f) +
+        0.2f * btbh_volume_cloud_noise(lx * 4.37f + 3.1f, ly * 4.37f + 23.7f);
+    const float threshold = 1.0f - u->cloud_shape[0];
+    const float cover = btbh_volume_smoothstep(threshold - u->cloud_shape[1], threshold + u->cloud_shape[1], density);
+    return 1.0f - strength * cover;
+}
+
+/* ---- Shapes, profiles, phase ---- */
+
+/* Henyey-Greenstein's phase times 4 pi (1 at every angle for g = 0); cos_theta between the light's travel and the way to
+   the eye. */
+static inline float btbh_volume_phase(float g, float cos_theta) {
+    const float g2 = g * g;
+    float d = 1.0f + g2 - 2.0f * g * cos_theta;
+    d = d > 1.0e-4f ? d : 1.0e-4f;
+    return (1.0f - g2) / (d * sqrtf(d));
+}
+
+/* A volume's weight at p (0 outside), and r (its distance from the centre in its own frame; BOX the largest axis). */
+static inline float btbh_volume_shape_weight(const BTBHVolumeRecord *record, const float p[3], float *r_out) {
+    const float d[3] = {
+        p[0] - record->center_density[0], p[1] - record->center_density[1], p[2] - record->center_density[2],
+    };
+    const float q[3] = {
+        btbh_volume_dot3(record->inverse_x, d), btbh_volume_dot3(record->inverse_y, d),
+        btbh_volume_dot3(record->inverse_z, d),
+    };
+    const uint32_t shape = record->info[0];
+    const float edge = record->inverse_x[3];
+    float weight = 0.0f;
+    float r = 0.0f;
+    if (shape == (uint32_t)BTBH_GPU_SCENE_VOLUME_BOX) {
+        const float ax = fabsf(q[0]);
+        const float ay = fabsf(q[1]);
+        const float az = fabsf(q[2]);
+        r = ax > ay ? (ax > az ? ax : az) : (ay > az ? ay : az);
+        if (r < 1.0f) {
+            weight = 1.0f;
+            if (edge > 0.0f) {
+                weight = (1.0f - btbh_volume_smoothstep(1.0f - edge, 1.0f, ax)) *
+                    (1.0f - btbh_volume_smoothstep(1.0f - edge, 1.0f, ay)) *
+                    (1.0f - btbh_volume_smoothstep(1.0f - edge, 1.0f, az));
+            }
+        }
+    } else {
+        const float r2 = btbh_volume_dot3(q, q);
+        r = sqrtf(r2);
+        if (r2 < 1.0f) {
+            if (shape == (uint32_t)BTBH_GPU_SCENE_VOLUME_GAUSSIAN) {
+                weight = (expf(-BTBH_VOLUME_GAUSSIAN_K * r2) - BTBH_VOLUME_GAUSSIAN_FLOOR) /
+                    (1.0f - BTBH_VOLUME_GAUSSIAN_FLOOR);
+            } else {
+                weight = edge > 0.0f ? 1.0f - btbh_volume_smoothstep(1.0f - edge, 1.0f, r) : 1.0f;
+            }
+        }
+    }
+    *r_out = r;
+    return weight;
+}
+
+/* A field's height profile at y: (y - bottom) / (top - bottom) to the profile_exponent up to top, fading over
+   top_softness above. */
+static inline float btbh_volume_profile(const BTBHVolumeFieldUniforms *field, float y) {
+    const float bottom = field->profile[0];
+    const float top = field->profile[1];
+    const float softness = field->profile[2];
+    const float exponent = field->profile[3];
+    if (y < bottom) {
+        return 0.0f;
+    }
+    if (y <= top) {
+        if (exponent <= 0.0f) {
+            return 1.0f;
+        }
+        return powf((y - bottom) / (top - bottom), exponent);
+    }
+    if (softness <= 0.0f) {
+        return 0.0f;
+    }
+    return 1.0f - btbh_volume_smoothstep(top, top + softness, y);
+}
+
+/* Where a field's texture is read for a point p (camera at c): its own x, z, or (ALONG_VIEW) where the ray from c
+   through p meets y = anchor (its own x, z when the ray runs level or away from the plane). */
+static inline void btbh_volume_field_point(const BTBHVolumeFieldUniforms *field, const float c[3], const float p[3],
+    float out[2]) {
+    out[0] = p[0];
+    out[1] = p[2];
+    if ((field->info[1] & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) == 0u) {
+        return;
+    }
+    const float anchor = field->misc[1];
+    const float dy = p[1] - c[1];
+    if (fabsf(dy) < 1.0e-6f) {
+        return;
+    }
+    const float t = (anchor - c[1]) / dy;
+    if (!(t > 0.0f)) {
+        return;
+    }
+    out[0] = c[0] + (p[0] - c[0]) * t;
+    out[1] = c[2] + (p[2] - c[2]) * t;
+}
+
+/* A field's texture coordinate for a world x, z; false outside world_rect (or with a texture-less field everywhere when
+   its rect is zero: *uv untouched, true). */
+static inline bool btbh_volume_field_uv(const BTBHVolumeFieldUniforms *field, const float xz[2], float uv[2]) {
+    const float *rect = field->rect;
+    if (field->info[2] == 0u && rect[0] == 0.0f && rect[1] == 0.0f && rect[2] == 0.0f && rect[3] == 0.0f) {
+        uv[0] = 0.5f;
+        uv[1] = 0.5f;
+        return true;
+    }
+    uv[0] = (xz[0] - rect[0]) / (rect[2] - rect[0]);
+    uv[1] = (xz[1] - rect[1]) / (rect[3] - rect[1]);
+    return uv[0] >= 0.0f && uv[0] <= 1.0f && uv[1] >= 0.0f && uv[1] <= 1.0f;
+}
+
+/* A field's texel value (its channel, filtered, blended between its writes, inverted) at uv: the tests' copy of the GPU's
+   read. Returns 0..1. */
+typedef float (*BTBHVolumeFieldReader)(void *context, uint32_t field, uint32_t which, float u, float v);
+
+static inline float btbh_volume_field_value(const BTBHVolumeFieldUniforms *field, uint32_t index, const float uv[2],
+    BTBHVolumeFieldReader reader, void *context) {
+    float value = 1.0f;
+    if (field->info[2] != 0u) {
+        value = reader(context, index, 0u, uv[0], uv[1]);
+        if (field->info[3] != 0u) {
+            const float previous = reader(context, index, 1u, uv[0], uv[1]);
+            value = previous + (value - previous) * field->misc[2];
+        }
+    }
+    if ((field->info[1] & BTBH_GPU_SCENE_VOLUME_FIELD_INVERT) != 0u) {
+        value = 1.0f - value;
+    }
+    return value;
+}
+
+/* ---- The medium at a point ---- */
+
+typedef struct BTBHVolumeMedium {
+    float extinction;          /* sigma_t */
+    float scatter[3];          /* sum of lit media's density * albedo * light_scale */
+    float scatter_local[3];    /* those that take the local lights */
+    float phase_weight;        /* sum of density * mean albedo, for the phase */
+    float phase_sum;           /* sum of that times g */
+    float emission[3];         /* sum of density * emission (emission per unit length) */
+    float local_extinction;    /* the local volumes' share of sigma_t */
+} BTBHVolumeMedium;
+
+static inline void btbh_volume_medium_add(BTBHVolumeMedium *medium, float sigma, const float albedo[3], float g,
+    const float emission[3], float light_scale, bool lit, bool local_lights) {
+    if (sigma <= 0.0f) {
+        return;
+    }
+    medium->extinction += sigma;
+    medium->emission[0] += sigma * emission[0];
+    medium->emission[1] += sigma * emission[1];
+    medium->emission[2] += sigma * emission[2];
+    if (!lit) {
+        return;
+    }
+    const float s[3] = {sigma * albedo[0] * light_scale, sigma * albedo[1] * light_scale,
+        sigma * albedo[2] * light_scale};
+    medium->scatter[0] += s[0];
+    medium->scatter[1] += s[1];
+    medium->scatter[2] += s[2];
+    if (local_lights) {
+        medium->scatter_local[0] += s[0];
+        medium->scatter_local[1] += s[1];
+        medium->scatter_local[2] += s[2];
+    }
+    const float weight = (s[0] + s[1] + s[2]) * (1.0f / 3.0f);
+    medium->phase_weight += weight;
+    medium->phase_sum += weight * g;
+}
+
+/* A froxel box: each corner's coordinates in BTBH_VOLUME_BOX_BITS bits. */
+static inline uint32_t btbh_volume_box_pack(uint32_t x, uint32_t y, uint32_t z) {
+    return x | (y << BTBH_VOLUME_BOX_BITS) | (z << (2u * BTBH_VOLUME_BOX_BITS));
+}
+
+static inline bool btbh_volume_box_holds(const BTBHVolumeRecord *record, uint32_t i, uint32_t j, uint32_t k) {
+    const uint32_t mask = (1u << BTBH_VOLUME_BOX_BITS) - 1u;
+    const uint32_t low = record->info[2];
+    const uint32_t high = record->info[3];
+    return i >= (low & mask) && i <= (high & mask) &&
+        j >= ((low >> BTBH_VOLUME_BOX_BITS) & mask) && j <= ((high >> BTBH_VOLUME_BOX_BITS) & mask) &&
+        k >= ((low >> (2u * BTBH_VOLUME_BOX_BITS)) & mask) && k <= ((high >> (2u * BTBH_VOLUME_BOX_BITS)) & mask);
+}
+
+/* The medium at froxel (i, j, k)'s centre p: the global medium and the fields (thinned by CLEARS volumes), the local
+   volumes whose box holds the froxel. */
+static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
+    uint32_t i, uint32_t j, uint32_t k, const float p[3], BTBHVolumeFieldReader reader, void *context,
+    BTBHVolumeMedium *out) {
+    memset(out, 0, sizeof(*out));
+    const uint32_t octaves = u->controls[1];
+    const uint32_t first = u->controls[0];
+    const uint32_t count = u->grid[3];
+    float clear = 1.0f;
+    for (uint32_t index = 0u; index < count; ++index) {
+        const BTBHVolumeRecord *record = &records[first + index];
+        if ((record->info[1] & BTBH_GPU_SCENE_VOLUME_CLEARS) == 0u || !btbh_volume_box_holds(record, i, j, k)) {
+            continue;
+        }
+        float r = 0.0f;
+        float w = btbh_volume_shape_weight(record, p, &r);
+        if (w > 0.0f) {
+            w *= btbh_volume_noise_factor(record->inverse_y[3], record->inverse_z[3], record->noise_light, p, octaves);
+            clear *= 1.0f - btbh_volume_saturate(w);
+        }
+    }
+    const float camera[3] = {u->camera_position[0], u->camera_position[1], u->camera_position[2]};
+    const bool global_lit = (u->controls[2] & BTBH_VOLUME_CONTROL_GLOBAL_UNLIT) == 0u;
+    float global = u->global_albedo_density[3];
+    if (u->height[0] > 0.0f) {
+        float exponent = -u->height[2] * (p[1] - u->height[1]);
+        exponent = exponent < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? exponent : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
+        global += u->height[0] * expf(exponent);
+    }
+    btbh_volume_medium_add(out, global * clear, u->global_albedo_density, u->global_emission_g[3],
+        u->global_emission_g, 1.0f, global_lit, true);
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        const BTBHVolumeFieldUniforms *field = &u->fields[index];
+        if (!(field->albedo_density[3] > 0.0f)) {
+            continue;
+        }
+        const float profile = btbh_volume_profile(field, p[1]);
+        if (profile <= 0.0f) {
+            continue;
+        }
+        float xz[2];
+        float uv[2];
+        btbh_volume_field_point(field, camera, p, xz);
+        if (!btbh_volume_field_uv(field, xz, uv)) {
+            continue;
+        }
+        const float value = btbh_volume_field_value(field, index, uv, reader, context);
+        if (value <= 0.0f) {
+            continue;
+        }
+        const float noise = btbh_volume_noise_factor(field->noise[3], field->misc[0], field->noise, p, octaves);
+        const float sigma = field->albedo_density[3] * value * profile * noise * clear;
+        const uint32_t flags = field->info[1];
+        btbh_volume_medium_add(out, sigma, field->albedo_density, field->emission_g[3], field->emission_g, 1.0f,
+            (flags & BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT) == 0u,
+            (flags & BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS) == 0u);
+    }
+    for (uint32_t index = 0u; index < count; ++index) {
+        const BTBHVolumeRecord *record = &records[first + index];
+        if ((record->info[1] & BTBH_GPU_SCENE_VOLUME_CLEARS) != 0u || !btbh_volume_box_holds(record, i, j, k)) {
+            continue;
+        }
+        float r = 0.0f;
+        const float w = btbh_volume_shape_weight(record, p, &r);
+        if (w <= 0.0f) {
+            continue;
+        }
+        const float noise = btbh_volume_noise_factor(record->inverse_y[3], record->inverse_z[3], record->noise_light,
+            p, octaves);
+        const float sigma = record->center_density[3] * w * noise;
+        if (sigma <= 0.0f) {
+            continue;
+        }
+        const float glow = 1.0f - record->emission_falloff[3] * r;
+        const float emission[3] = {
+            record->emission_falloff[0] * glow, record->emission_falloff[1] * glow, record->emission_falloff[2] * glow,
+        };
+        const uint32_t flags = record->info[1];
+        btbh_volume_medium_add(out, sigma, record->albedo_g, record->albedo_g[3], emission, record->noise_light[3],
+            (flags & BTBH_GPU_SCENE_VOLUME_UNLIT) == 0u, (flags & BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS) == 0u);
+        out->local_extinction += sigma;
+    }
+}
+
+/* ---- Light ---- */
+
+/* The height fog's transmittance from p to the sun (a sun at least BTBH_VOLUME_SUN_MIN_RISE high). */
+static inline float btbh_volume_height_sun_transmittance(const BTBHVolumeFroxelUniforms *u, const float p[3]) {
+    if (!(u->height[0] > 0.0f)) {
+        return 1.0f;
+    }
+    float rise = -u->sun_direction_energy[1];
+    rise = rise > BTBH_VOLUME_SUN_MIN_RISE ? rise : BTBH_VOLUME_SUN_MIN_RISE;
+    float exponent = -u->height[2] * (p[1] - u->height[1]);
+    exponent = exponent < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? exponent : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
+    const float optical = u->height[0] * expf(exponent) / (u->height[2] * rise);
+    return expf(-optical);
+}
+
+/* The sky's light a medium takes (rgb): the irradiance SH's mean with image-based lighting, else the ambient colour, both
+   times ambient_energy. */
+static inline void btbh_volume_sky(const BTBHGPUSceneLighting *lighting, float out[3]) {
+    if (lighting->ibl_enabled != 0u) {
+        for (int channel = 0; channel < 3; ++channel) {
+            const float mean = 0.2820948f * lighting->irradiance_sh[channel];
+            out[channel] = (mean > 0.0f ? mean : 0.0f) * lighting->ambient_energy;
+        }
+    } else {
+        out[0] = lighting->ambient_red * lighting->ambient_energy;
+        out[1] = lighting->ambient_green * lighting->ambient_energy;
+        out[2] = lighting->ambient_blue * lighting->ambient_energy;
+    }
+}
+
+/* The light a point receives, before its scattering: sun_and_sky (sun at `sun_visibility` and the sky) and local (the
+   lamps and point lights, times local_light_scale); `view` the unit way from p to the eye. The point lights are eased
+   against the rest by `base_luminance` as a lit surface eases them (the caller's medium-weighted luminance). */
+static inline void btbh_volume_light(const BTBHVolumeFroxelUniforms *u, const float p[3], const float view[3], float g,
+    float sun_visibility, float sun_and_sky[3], float lamps[3], float points[3]) {
+    for (int channel = 0; channel < 3; ++channel) {
+        sun_and_sky[channel] = u->sky[channel] * u->scales[0];
+        lamps[channel] = 0.0f;
+        points[channel] = 0.0f;
+    }
+    const float energy = u->sun_direction_energy[3];
+    if (energy > 0.0f) {
+        float travel[3] = {u->sun_direction_energy[0], u->sun_direction_energy[1], u->sun_direction_energy[2]};
+        const float length = sqrtf(btbh_volume_dot3(travel, travel));
+        if (length > 1.0e-8f) {
+            travel[0] /= length;
+            travel[1] /= length;
+            travel[2] /= length;
+            const float phase = btbh_volume_phase(g, btbh_volume_dot3(travel, view));
+            const float shade = sun_visibility * btbh_volume_cloud_light(u, p) * btbh_volume_height_sun_transmittance(u, p);
+            for (int channel = 0; channel < 3; ++channel) {
+                sun_and_sky[channel] += u->sun_color[channel] * energy * shade * phase * BTBH_VOLUME_INVERSE_PI;
+            }
+        }
+    }
+    const uint32_t lamp_count = (uint32_t)(u->lamp_controls[0] + 0.5f) < BTBH_GPU_SCENE_MAX_LAMPS
+        ? (uint32_t)(u->lamp_controls[0] + 0.5f)
+        : BTBH_GPU_SCENE_MAX_LAMPS;
+    const float core = u->lamp_controls[1];
+    const float core_squared = core * core > 0.0001f ? core * core : 0.0001f;
+    for (uint32_t index = 0u; index < lamp_count; ++index) {
+        const float *lamp = u->lamp_position_reach[index];
+        const float delta[3] = {lamp[0] - p[0], lamp[1] - p[1], lamp[2] - p[2]};
+        const float distance_squared = btbh_volume_dot3(delta, delta);
+        const float reach_squared = lamp[3] * lamp[3];
+        const float lamp_energy = u->lamp_color_energy[index][3];
+        if (distance_squared >= reach_squared || lamp_energy <= 0.0f) {
+            continue;
+        }
+        const float fade = 1.0f - distance_squared / reach_squared;
+        const float falloff = fade * fade * core_squared / (distance_squared + core_squared);
+        const float distance = sqrtf(distance_squared);
+        const float to_lamp[3] = {
+            distance > 1.0e-4f ? delta[0] / distance : 0.0f,
+            distance > 1.0e-4f ? delta[1] / distance : 1.0f,
+            distance > 1.0e-4f ? delta[2] / distance : 0.0f,
+        };
+        const float travel[3] = {-to_lamp[0], -to_lamp[1], -to_lamp[2]};
+        const float phase = btbh_volume_phase(g, btbh_volume_dot3(travel, view));
+        for (int channel = 0; channel < 3; ++channel) {
+            lamps[channel] += u->lamp_color_energy[index][channel] * lamp_energy * falloff * phase *
+                BTBH_VOLUME_INVERSE_PI;
+        }
+    }
+    const uint32_t point_count = (uint32_t)(u->point_controls[0] + 0.5f) < BTBH_GPU_SCENE_POINT_LIGHTS
+        ? (uint32_t)(u->point_controls[0] + 0.5f)
+        : BTBH_GPU_SCENE_POINT_LIGHTS;
+    for (uint32_t index = 0u; index < point_count; ++index) {
+        const float *position_radius = u->point_lights[index * 2u];
+        const float delta[3] = {position_radius[0] - p[0], position_radius[1] - p[1], position_radius[2] - p[2]};
+        const float distance = sqrtf(btbh_volume_dot3(delta, delta));
+        if (distance >= position_radius[3]) {
+            continue;
+        }
+        const float *color_energy = u->point_lights[index * 2u + 1u];
+        const float falloff = 1.0f - distance / position_radius[3];
+        const float to_light[3] = {
+            delta[0] / (distance > 1.0e-4f ? distance : 1.0e-4f),
+            delta[1] / (distance > 1.0e-4f ? distance : 1.0e-4f),
+            delta[2] / (distance > 1.0e-4f ? distance : 1.0e-4f),
+        };
+        const float travel[3] = {-to_light[0], -to_light[1], -to_light[2]};
+        const float phase = btbh_volume_phase(g, btbh_volume_dot3(travel, view));
+        for (int channel = 0; channel < 3; ++channel) {
+            points[channel] += color_energy[channel] * color_energy[3] * falloff * falloff * phase;
+        }
+    }
+    for (int channel = 0; channel < 3; ++channel) {
+        lamps[channel] *= u->scales[1];
+        points[channel] *= u->scales[1];
+    }
+}
+
+/* The point lights' light added to a medium already this bright (its luminance), eased under the ceiling (the scene's
+   ease_point_light). */
+static inline void btbh_volume_ease_points(float ceiling, float base_luminance, float added[3]) {
+    const float added_luminance = 0.299f * added[0] + 0.587f * added[1] + 0.114f * added[2];
+    if (ceiling <= 0.0f || added_luminance <= 0.0001f) {
+        return;
+    }
+    float room = ceiling - base_luminance;
+    room = room > ceiling * 0.2f ? room : ceiling * 0.2f;
+    const float scale = room * (1.0f - expf(-added_luminance / room)) / added_luminance;
+    added[0] *= scale;
+    added[1] *= scale;
+    added[2] *= scale;
+}
+
+/* A froxel's lit radiance per unit extinction (rgb; 0 for an empty one) from its medium, lit at p with `view` to the
+   eye. */
+static inline void btbh_volume_lit(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeMedium *medium, const float p[3],
+    const float view[3], float sun_visibility, float out[3]) {
+    out[0] = 0.0f;
+    out[1] = 0.0f;
+    out[2] = 0.0f;
+    if (!(medium->extinction > BTBH_VOLUME_EMPTY) ||
+        !(medium->scatter[0] > 0.0f || medium->scatter[1] > 0.0f || medium->scatter[2] > 0.0f)) {
+        return;
+    }
+    const float g = medium->phase_weight > 0.0f ? medium->phase_sum / medium->phase_weight : 0.0f;
+    float sun_and_sky[3];
+    float lamps[3];
+    float points[3];
+    btbh_volume_light(u, p, view, g, sun_visibility, sun_and_sky, lamps, points);
+    float base[3];
+    float added[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        base[channel] = medium->scatter[channel] * sun_and_sky[channel] +
+            medium->scatter_local[channel] * lamps[channel];
+        added[channel] = medium->scatter_local[channel] * points[channel];
+    }
+    const float inverse = 1.0f / medium->extinction;
+    const float base_luminance = (0.299f * base[0] + 0.587f * base[1] + 0.114f * base[2]) * inverse;
+    float added_per[3] = {added[0] * inverse, added[1] * inverse, added[2] * inverse};
+    btbh_volume_ease_points(u->scales[2], base_luminance, added_per);
+    for (int channel = 0; channel < 3; ++channel) {
+        out[channel] = base[channel] * inverse + added_per[channel];
+    }
+}
+
+/* ---- One froxel, one column (the reference of the two compute passes) ---- */
+
+/* The froxel pass at (i, j, k) for a given sun visibility (the sun map's share, which the GPU reads at a jittered point
+   and blends with the last frame's; 1 without a shadow): scatter = (light scattered per unit extinction, extinction),
+   emission = (emission per unit length, the local volumes' extinction), as the GPU stores them (halves). */
+static inline void btbh_volume_froxel(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records, uint32_t i,
+    uint32_t j, uint32_t k, float sun_visibility, BTBHVolumeFieldReader reader, void *context, float scatter[4],
+    float emission[4]) {
+    const uint32_t grid[3] = {u->grid[0], u->grid[1], u->grid[2]};
+    float p[3];
+    memset(scatter, 0, 4u * sizeof(float));
+    memset(emission, 0, 4u * sizeof(float));
+    if (!btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, grid, u->depth, (float)i + 0.5f,
+            (float)j + 0.5f, (float)k + 0.5f, p)) {
+        return;
+    }
+    BTBHVolumeMedium medium;
+    btbh_volume_medium_at(u, records, i, j, k, p, reader, context, &medium);
+    float view[3] = {u->camera_position[0] - p[0], u->camera_position[1] - p[1], u->camera_position[2] - p[2]};
+    const float length = sqrtf(btbh_volume_dot3(view, view));
+    if (length > 1.0e-6f) {
+        view[0] /= length;
+        view[1] /= length;
+        view[2] /= length;
+    } else {
+        view[0] = 0.0f;
+        view[1] = 1.0f;
+        view[2] = 0.0f;
+    }
+    float lit[3];
+    btbh_volume_lit(u, &medium, p, view, sun_visibility, lit);
+    scatter[0] = btbh_volume_round_half(lit[0]);
+    scatter[1] = btbh_volume_round_half(lit[1]);
+    scatter[2] = btbh_volume_round_half(lit[2]);
+    scatter[3] = btbh_volume_round_half(medium.extinction);
+    emission[0] = btbh_volume_round_half(medium.emission[0]);
+    emission[1] = btbh_volume_round_half(medium.emission[1]);
+    emission[2] = btbh_volume_round_half(medium.emission[2]);
+    emission[3] = btbh_volume_round_half(medium.local_extinction);
+}
+
+/* The integrate pass down column (i, j): scatter and emission as the froxel pass wrote them (4 floats a froxel, slice
+   k at [k * stride]), integrated (S rgb, T) and local (the local volumes' T) per slice, each at the slice's far end. */
+static inline void btbh_volume_integrate_column(const BTBHVolumeIntegrateUniforms *u, uint32_t i, uint32_t j,
+    const float *scatter, const float *emission, size_t stride, float *integrated, float *local) {
+    const uint32_t depth_count = u->grid[2];
+    BTBHVolumeRay ray;
+    const float u_coordinate = ((float)i + 0.5f) / (float)u->grid[0];
+    const float v_coordinate = ((float)j + 0.5f) / (float)u->grid[1];
+    const bool ok = btbh_volume_ray(u->inverse_view_projection, u->view_projection, 2.0f * u_coordinate - 1.0f,
+        1.0f - 2.0f * v_coordinate, &ray);
+    const float length_per_depth = ok ? btbh_volume_ray_length_per_depth(&ray) : 0.0f;
+    float scattered[3] = {0.0f, 0.0f, 0.0f};
+    float transmittance = 1.0f;
+    float local_transmittance = 1.0f;
+    for (uint32_t k = 0u; k < depth_count; ++k) {
+        const float *h = scatter + (size_t)k * stride;
+        const float *e = emission + (size_t)k * stride;
+        const float z0 = btbh_volume_depth_at(u->depth, (float)k / (float)depth_count);
+        const float z1 = btbh_volume_depth_at(u->depth, (float)(k + 1u) / (float)depth_count);
+        const float step = (z1 - z0) * length_per_depth;
+        const float sigma = h[3];
+        float slice_transmittance = 1.0f;
+        float slice[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            const float source = sigma * h[channel] + e[channel];
+            slice[channel] = source * step;
+        }
+        if (sigma > BTBH_VOLUME_EMPTY) {
+            slice_transmittance = expf(-sigma * step);
+            const float share = (1.0f - slice_transmittance) / sigma;
+            for (int channel = 0; channel < 3; ++channel) {
+                slice[channel] = (sigma * h[channel] + e[channel]) * share;
+            }
+        }
+        for (int channel = 0; channel < 3; ++channel) {
+            scattered[channel] += transmittance * slice[channel];
+        }
+        transmittance *= slice_transmittance;
+        local_transmittance *= expf(-e[3] * step);
+        float *out = integrated + (size_t)k * stride;
+        out[0] = scattered[0];
+        out[1] = scattered[1];
+        out[2] = scattered[2];
+        out[3] = transmittance;
+        if (local != NULL) {
+            local[(size_t)k * stride] = local_transmittance;
+        }
+    }
+}
+
+/* The apply pass's lookup: where a pixel's view depth z lies in the integrated grid, as a continuous slice boundary q
+   (0 at near: nothing yet; texel k holds boundary k + 1); and the w texture coordinate the shader fetches at, with the
+   share of that fetch (below boundary 1 the value fades to nothing ahead of it). */
+static inline void btbh_volume_lookup(const float depth[4], uint32_t depth_count, float z, float *w, float *share) {
+    float q = btbh_volume_slice_of(depth, z) * (float)depth_count;
+    q = btbh_volume_clamp(q, 0.0f, (float)depth_count);
+    const float boundary = q > 1.0f ? q : 1.0f;
+    *w = (boundary - 0.5f) / (float)depth_count;
+    *share = q < 1.0f ? q : 1.0f;
+}
+
+/* The pixels a view's full-screen pass owns (production_volume.hlsli's volume_owner_keeps): first and second are the
+   first and the second view's halves as planes a u + b v + c (their clips in output pixels at the pixel's uv), w of
+   first the drawing view's index, w of second 1 with two views. With two views the pixel is the one whose plane gives
+   the larger signed distance, the first view's on a tie, whatever the pair (both draws evaluate the same two sums, so
+   exactly one keeps each pixel; the hardware clip, widened by a quarter pixel, only bounds the triangle). One view keeps
+   its own half (zero planes: every pixel). */
+static inline bool btbh_volume_owner_keeps(const float first[4], const float second[4], float u, float v) {
+    const float a = first[0] * u + first[1] * v + first[2];
+    if (second[3] < 0.5f) {
+        return a >= 0.0f;
+    }
+    const float b = second[0] * u + second[1] * v + second[2];
+    return first[3] < 0.5f ? a >= b : b > a;
+}
+
+/* The colour an IN_VOLUMES fragment writes (production_volume_in.hlsli's volume_in_colour), seen through the media (S,
+   T) in front of it, by its blend: straight alpha colour * T + S, premultiplied colour * T + alpha * S, additive
+   colour * T, multiplied lerp(1, colour, T). */
+static inline void btbh_volume_in_colour(uint32_t blend, const float colour[3], float alpha, const float media[4],
+    float out[3]) {
+    for (int channel = 0; channel < 3; ++channel) {
+        if (blend == BTBH_VOLUME_IN_BLEND_ALPHA) {
+            out[channel] = colour[channel] * media[3] + media[channel];
+        } else if (blend == BTBH_VOLUME_IN_BLEND_PREMULTIPLIED) {
+            out[channel] = colour[channel] * media[3] + alpha * media[channel];
+        } else if (blend == BTBH_VOLUME_IN_BLEND_ADDITIVE) {
+            out[channel] = colour[channel] * media[3];
+        } else {
+            out[channel] = 1.0f - media[3] * (1.0f - colour[channel]);
+        }
+    }
+}
+
+/* The opacity cap: (S, T) scaled so that 1 - T is at most cap. */
+static inline void btbh_volume_cap(float cap, float result[4]) {
+    const float opacity = 1.0f - result[3];
+    if (opacity > cap && opacity > 1.0e-6f) {
+        const float scale = cap / opacity;
+        result[0] *= scale;
+        result[1] *= scale;
+        result[2] *= scale;
+        result[3] = 1.0f - cap;
+    }
+}
+
+/* ---- The analytic tier (production_volume_analytic.frag) ---- */
+
+/* The integral of a field's profile along the segment from y0, rising dy per unit length, over `length` units. */
+static inline float btbh_volume_profile_integral(const BTBHVolumeFieldUniforms *field, float y0, float dy,
+    float length) {
+    if (fabsf(dy) < 1.0e-5f) {
+        return btbh_volume_profile(field, y0) * length;
+    }
+    float ya = y0;
+    float yb = y0 + dy * length;
+    if (ya > yb) {
+        const float swap = ya;
+        ya = yb;
+        yb = swap;
+    }
+    const float bottom = field->profile[0];
+    const float top = field->profile[1];
+    const float softness = field->profile[2];
+    const float exponent = field->profile[3];
+    float sum = 0.0f;
+    /* The slab: (y - bottom) / span to the exponent, integrated in y. */
+    const float a = ya > bottom ? ya : bottom;
+    const float b = yb < top ? yb : top;
+    if (b > a) {
+        const float span = top - bottom;
+        const float ha = (a - bottom) / span;
+        const float hb = (b - bottom) / span;
+        sum += span * (powf(hb, exponent + 1.0f) - powf(ha, exponent + 1.0f)) / (exponent + 1.0f);
+    }
+    /* The soft top: 1 - smoothstep, whose integral over u is u - u^3 + u^4 / 2. */
+    if (softness > 0.0f) {
+        const float c = ya > top ? ya : top;
+        const float d = yb < top + softness ? yb : top + softness;
+        if (d > c) {
+            const float uc = (c - top) / softness;
+            const float ud = (d - top) / softness;
+            const float fc = uc - uc * uc * uc + 0.5f * uc * uc * uc * uc;
+            const float fd = ud - ud * ud * ud + 0.5f * ud * ud * ud * ud;
+            sum += softness * (fd - fc);
+        }
+    }
+    return sum / fabsf(dy);
+}
+
+/* The height fog's optical depth along a segment (density * exp(-falloff (y - base)), capped as the grid's). */
+static inline float btbh_volume_height_integral(const float height[4], float y0, float dy, float length) {
+    if (!(height[0] > 0.0f)) {
+        return 0.0f;
+    }
+    float e0 = -height[2] * (y0 - height[1]);
+    e0 = e0 < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? e0 : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
+    const float k = height[2] * dy;
+    if (fabsf(k * length) < 1.0e-4f) {
+        return height[0] * expf(e0) * length;
+    }
+    return height[0] * expf(e0) * (1.0f - expf(-k * length)) / k;
+}
+
+/* One pixel at the analytic tier: (S rgb, T) for the segment of the eye's ray from view depth near to `z` (the surface,
+   or far for the background); `point` any world point on the ray beyond the camera (the surface's). */
+static inline void btbh_volume_analytic(const BTBHVolumeAnalyticUniforms *u, const float point[3], float z,
+    BTBHVolumeFieldReader reader, void *context, float out[4]) {
+    out[0] = 0.0f;
+    out[1] = 0.0f;
+    out[2] = 0.0f;
+    out[3] = 1.0f;
+    const float camera[3] = {u->camera_position[0], u->camera_position[1], u->camera_position[2]};
+    float direction[3] = {point[0] - camera[0], point[1] - camera[1], point[2] - camera[2]};
+    const float point_distance = sqrtf(btbh_volume_dot3(direction, direction));
+    if (!(point_distance > 1.0e-6f) || !(z > 0.0f)) {
+        return;
+    }
+    direction[0] /= point_distance;
+    direction[1] /= point_distance;
+    direction[2] /= point_distance;
+    /* The view depth grows with the distance along the ray in proportion. */
+    const float per_depth = point_distance / z;
+    const float near_distance = u->depth[0];
+    const float far_distance = u->depth[1];
+    const float end = z < far_distance ? z : far_distance;
+    if (!(end > near_distance)) {
+        return;
+    }
+    const float start_distance = near_distance * per_depth;
+    const float length = (end - near_distance) * per_depth;
+    const float start[3] = {
+        camera[0] + direction[0] * start_distance, camera[1] + direction[1] * start_distance,
+        camera[2] + direction[2] * start_distance,
+    };
+    const uint32_t octaves = u->controls[0];
+    float optical[3] = {0.0f, 0.0f, 0.0f};
+    float colour[3][3];
+    memset(colour, 0, sizeof(colour));
+    float sun_travel[3] = {u->sun_direction_energy[0], u->sun_direction_energy[1], u->sun_direction_energy[2]};
+    const float sun_length = sqrtf(btbh_volume_dot3(sun_travel, sun_travel));
+    const float to_eye[3] = {-direction[0], -direction[1], -direction[2]};
+    if (sun_length > 1.0e-8f) {
+        sun_travel[0] /= sun_length;
+        sun_travel[1] /= sun_length;
+        sun_travel[2] /= sun_length;
+    }
+    const float sun_cos = btbh_volume_dot3(sun_travel, to_eye);
+    /* 0: the global medium, 1 and 2: the fields. */
+    optical[0] = u->global_albedo_density[3] * length +
+        btbh_volume_height_integral(u->height, start[1], direction[1], length);
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        const BTBHVolumeFieldUniforms *field = &u->fields[index];
+        if (!(field->albedo_density[3] > 0.0f) ||
+            (field->info[1] & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) == 0u) {
+            continue;
+        }
+        float xz[2];
+        btbh_volume_field_point(field, camera, point, xz);
+        float uv[2];
+        if (!btbh_volume_field_uv(field, xz, uv)) {
+            continue;
+        }
+        const float value = btbh_volume_field_value(field, index, uv, reader, context);
+        const float anchor_point[3] = {xz[0], field->misc[1], xz[1]};
+        const float noise = btbh_volume_noise_factor(field->noise[3], field->misc[0], field->noise, anchor_point,
+            octaves);
+        optical[index + 1u] = field->albedo_density[3] * value * noise *
+            btbh_volume_profile_integral(field, start[1], direction[1], length);
+    }
+    /* Each medium's flat colour: emission, plus albedo times the sky and the unshadowed sun when lit. */
+    for (uint32_t medium = 0u; medium < 3u; ++medium) {
+        const float *albedo = medium == 0u ? u->global_albedo_density : u->fields[medium - 1u].albedo_density;
+        const float *emission_g = medium == 0u ? u->global_emission_g : u->fields[medium - 1u].emission_g;
+        const bool lit = medium == 0u
+            ? u->height[3] < 0.5f
+            : (u->fields[medium - 1u].info[1] & BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT) == 0u;
+        for (int channel = 0; channel < 3; ++channel) {
+            colour[medium][channel] = emission_g[channel];
+            if (lit) {
+                float light = u->sky[channel] * u->scales[0];
+                if (sun_length > 1.0e-8f && u->sun_direction_energy[3] > 0.0f) {
+                    light += u->sun_color[channel] * u->sun_direction_energy[3] *
+                        btbh_volume_phase(emission_g[3], sun_cos) * BTBH_VOLUME_INVERSE_PI;
+                }
+                colour[medium][channel] += albedo[channel] * light;
+            }
+        }
+    }
+    const float total = optical[0] + optical[1] + optical[2];
+    if (!(total > 0.0f)) {
+        return;
+    }
+    const float transmittance = expf(-total);
+    const float opacity = 1.0f - transmittance;
+    for (int channel = 0; channel < 3; ++channel) {
+        out[channel] = opacity * (optical[0] * colour[0][channel] + optical[1] * colour[1][channel] +
+            optical[2] * colour[2][channel]) / total;
+    }
+    out[3] = transmittance;
+    btbh_volume_cap(u->camera_position[3], out);
+}
+
+/* ---- Packing (the renderer's, from the host's setting) ---- */
+
+/* A field's block, from the host's field (the texture flags are the renderer's to set: has_texture, has_previous). */
+static inline void btbh_volume_pack_field(const BTBHGPUSceneVolumeField *field, BTBHVolumeFieldUniforms *out) {
+    memset(out, 0, sizeof(*out));
+    memcpy(out->rect, field->world_rect, sizeof(out->rect));
+    out->profile[0] = field->bottom;
+    out->profile[1] = field->top;
+    out->profile[2] = field->top_softness;
+    out->profile[3] = field->profile_exponent;
+    memcpy(out->albedo_density, field->albedo, sizeof(field->albedo));
+    out->albedo_density[3] = field->density;
+    memcpy(out->emission_g, field->emission, sizeof(field->emission));
+    out->emission_g[3] = field->phase_g;
+    memcpy(out->noise, field->noise_offset, sizeof(field->noise_offset));
+    out->noise[3] = field->noise_strength;
+    out->misc[0] = field->noise_frequency > 0.0f ? field->noise_frequency : 1.0f;
+    out->misc[1] = field->anchor_height;
+    out->misc[2] = field->write_blend;
+    out->info[0] = field->channel;
+    out->info[1] = field->flags;
+    out->info[2] = field->texture != NULL ? 1u : 0u;
+    out->info[3] = field->texture != NULL && field->previous_texture != NULL ? 1u : 0u;
+}
+
+/* A volume's record, without its froxel box (btbh_volume_box). */
+static inline void btbh_volume_pack_record(const BTBHGPUSceneVolume *volume, BTBHVolumeRecord *out) {
+    memset(out, 0, sizeof(*out));
+    memcpy(out->center_density, volume->center, sizeof(volume->center));
+    out->center_density[3] = volume->density;
+    /* The inverse of the frame whose columns are the half-axes: its rows are the cofactor rows over the determinant. */
+    const float *a = volume->axis_x;
+    const float *b = volume->axis_y;
+    const float *c = volume->axis_z;
+    const float determinant = btbh_volume_determinant(volume);
+    const float inverse = determinant != 0.0f ? 1.0f / determinant : 0.0f;
+    out->inverse_x[0] = (b[1] * c[2] - b[2] * c[1]) * inverse;
+    out->inverse_x[1] = (b[2] * c[0] - b[0] * c[2]) * inverse;
+    out->inverse_x[2] = (b[0] * c[1] - b[1] * c[0]) * inverse;
+    out->inverse_y[0] = (c[1] * a[2] - c[2] * a[1]) * inverse;
+    out->inverse_y[1] = (c[2] * a[0] - c[0] * a[2]) * inverse;
+    out->inverse_y[2] = (c[0] * a[1] - c[1] * a[0]) * inverse;
+    out->inverse_z[0] = (a[1] * b[2] - a[2] * b[1]) * inverse;
+    out->inverse_z[1] = (a[2] * b[0] - a[0] * b[2]) * inverse;
+    out->inverse_z[2] = (a[0] * b[1] - a[1] * b[0]) * inverse;
+    out->inverse_x[3] = volume->edge_softness;
+    out->inverse_y[3] = volume->noise_strength;
+    float frequency = volume->noise_frequency;
+    if (!(frequency > 0.0f)) {
+        const float la = sqrtf(btbh_volume_dot3(a, a));
+        const float lb = sqrtf(btbh_volume_dot3(b, b));
+        const float lc = sqrtf(btbh_volume_dot3(c, c));
+        float shortest = la < lb ? la : lb;
+        shortest = shortest < lc ? shortest : lc;
+        frequency = shortest > 1.0e-6f ? 1.0f / shortest : 1.0f;
+    }
+    out->inverse_z[3] = frequency;
+    memcpy(out->albedo_g, volume->albedo, sizeof(volume->albedo));
+    out->albedo_g[3] = volume->phase_g;
+    memcpy(out->emission_falloff, volume->emission, sizeof(volume->emission));
+    out->emission_falloff[3] = volume->emission_falloff;
+    memcpy(out->noise_light, volume->noise_offset, sizeof(volume->noise_offset));
+    out->noise_light[3] = volume->light_scale > 0.0f ? volume->light_scale : 1.0f;
+    out->info[0] = volume->shape;
+    out->info[1] = volume->flags;
+}
+
+/* A volume's froxel box in one view (inclusive corners), or false where it reaches no froxel: the eight corners of its
+   world bounding box projected; a corner behind the near distance spreads the box over the whole frame (its depths
+   still bound it). */
+static inline bool btbh_volume_box(const BTBHGPUSceneVolume *volume, const float view_projection[16],
+    const uint32_t grid[3], const float depth[4], uint32_t *low, uint32_t *high) {
+    float extent[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        extent[axis] = fabsf(volume->axis_x[axis]) + fabsf(volume->axis_y[axis]) + fabsf(volume->axis_z[axis]);
+    }
+    float u_min = 2.0f;
+    float u_max = -1.0f;
+    float v_min = 2.0f;
+    float v_max = -1.0f;
+    float z_min = INFINITY;
+    float z_max = -INFINITY;
+    bool spread = false;
+    for (int corner = 0; corner < 8; ++corner) {
+        const float p[3] = {
+            volume->center[0] + ((corner & 1) != 0 ? extent[0] : -extent[0]),
+            volume->center[1] + ((corner & 2) != 0 ? extent[1] : -extent[1]),
+            volume->center[2] + ((corner & 4) != 0 ? extent[2] : -extent[2]),
+        };
+        float clip[4];
+        btbh_volume_transform(view_projection, p[0], p[1], p[2], 1.0f, clip);
+        z_min = clip[3] < z_min ? clip[3] : z_min;
+        z_max = clip[3] > z_max ? clip[3] : z_max;
+        if (!(clip[3] > depth[0] * 0.5f) || !(clip[3] > 1.0e-6f)) {
+            spread = true;
+            continue;
+        }
+        const float u = 0.5f * clip[0] / clip[3] + 0.5f;
+        const float v = 0.5f - 0.5f * clip[1] / clip[3];
+        u_min = u < u_min ? u : u_min;
+        u_max = u > u_max ? u : u_max;
+        v_min = v < v_min ? v : v_min;
+        v_max = v > v_max ? v : v_max;
+    }
+    if (z_max < depth[0] || z_min > depth[1]) {
+        return false;
+    }
+    if (spread) {
+        u_min = 0.0f;
+        u_max = 1.0f;
+        v_min = 0.0f;
+        v_max = 1.0f;
+    }
+    if (u_max < 0.0f || u_min > 1.0f || v_max < 0.0f || v_min > 1.0f) {
+        return false;
+    }
+    const float width = (float)grid[0];
+    const float height = (float)grid[1];
+    const float slices = (float)grid[2];
+    const int32_t x0 = (int32_t)btbh_volume_clamp(floorf(u_min * width), 0.0f, width - 1.0f);
+    const int32_t x1 = (int32_t)btbh_volume_clamp(floorf(u_max * width), 0.0f, width - 1.0f);
+    const int32_t y0 = (int32_t)btbh_volume_clamp(floorf(v_min * height), 0.0f, height - 1.0f);
+    const int32_t y1 = (int32_t)btbh_volume_clamp(floorf(v_max * height), 0.0f, height - 1.0f);
+    const float s0 = btbh_volume_slice_of(depth, z_min > depth[0] ? z_min : depth[0]);
+    const float s1 = btbh_volume_slice_of(depth, z_max < depth[1] ? z_max : depth[1]);
+    const int32_t k0 = (int32_t)btbh_volume_clamp(floorf(s0 * slices), 0.0f, slices - 1.0f);
+    const int32_t k1 = (int32_t)btbh_volume_clamp(floorf(s1 * slices), 0.0f, slices - 1.0f);
+    *low = btbh_volume_box_pack((uint32_t)x0, (uint32_t)y0, (uint32_t)k0);
+    *high = btbh_volume_box_pack((uint32_t)x1, (uint32_t)y1, (uint32_t)k1);
+    return true;
+}
+
+#endif

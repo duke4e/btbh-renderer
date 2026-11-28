@@ -1392,7 +1392,24 @@ enum {
      * - The batch takes the pipeline it takes under the cascades without KEEP_HBAO: no new one, and
      *   btbh_gpu_window_scene_prewarm makes it for a batch with the bit. Needs no new shader. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK = 1u << 0,
-    /* (Bit 1 is RFC 0019's, volumetrics; not yet in this release, and refused.) */
+    /* RFC 0019 (lit volumes, btbh_gpu_window_scene_set_volumes): a transparent batch takes the volumes in front of it at
+     * its own depth instead of drawing over them (v2's lit smoke and flamethrower and plasma puffs; its shots,
+     * telegraphs, discs and pickups stay over them). Honoured where the batch draws with the lit particle shader
+     * (BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE) or the fast unlit shader (unlit, drawn in the transparent pass, no surface
+     * variant, no world detail texture, no table with map_layers). Elsewhere it is silently ignored and the batch draws
+     * as without it: a soft particle, a batch the full scene shader draws, and an unlit batch under the radiance
+     * cascades (which take the cascades' scene shader for it) unless they draw it with the fast unlit shader
+     * (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO's transparent part) and it has no
+     * BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK. By the batch's blend: straight alpha writes colour * T + S,
+     * premultiplied colour * T + alpha * S, additive colour * T, multiplied lerp(1, colour, T) (a filter fades into the
+     * fog in front of it), S and T the volumes' in-scatter and transmittance between the camera and the fragment, from
+     * the view's grid at the fragment's depth, or at QUALITY_ANALYTIC the media in closed form. On
+     * a frame without volumes the bit changes nothing (to the byte); with them the batch draws with the shader's
+     * _volumes variant (production_particle_lit_volumes.frag, its _2d_shadows_volumes and _unshadowed_volumes siblings,
+     * production_model_unlit_volumes.frag) on pipelines of its own, which btbh_gpu_window_scene_prewarm makes for a
+     * batch with the bit while volumes are set. Refused (the present fails with BTBH_GPU_INVALID_ARGUMENT, naming the
+     * batch) on a batch drawn in the opaque pass. */
+    BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES = 1u << 1,
     /* The batch takes the window's first (COVER_0) or second (COVER_1) cover layer where its faces turn up
      * (btbh_gpu_window_scene_set_cover, RFC 0020, since 0.18.0, asked for by Be The Bullet Hell v2 for its biomes).
      * Every pass that draws it with the scene's fragment shader takes it: opaque and transparent, lit and unlit,
@@ -3568,6 +3585,275 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    BTBH_GPU_SCENE_COVER_LAYER_COARSE and BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 and _1 exist (RFC 0020 phase 1, since
    0.18.0). */
 #define BTBH_GPU_SCENE_HAS_COVER 1
+
+/* Lit volumes (RFC 0019 phase 1, asked for by Be The Bullet Hell v2 and CHIMERA, after IO Interactive's Smolder): fog,
+   height fog, media the game shapes with a texture over the world (fog of war, gas) and up to 128 small analytic volumes
+   (smoke, steam, dust, explosions lit from inside), lit by the frame's sun with its shadow map, the sky, the street
+   lamps and the point lights. They live in a camera-aligned froxel grid per view (QUALITY_LOW and up: lit, integrated
+   front to back, its sun shadow smoothed over a few frames) or, at QUALITY_ANALYTIC, in closed form per pixel. The grid
+   (and QUALITY_ANALYTIC) is laid over the opaque picture before the transparent pass: transparent batches draw over the
+   volumes (or, with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES, take them at their own depth), bloom and the HDR composite
+   see them. A window that never sets them draws byte for byte as before. All lengths are world (render) units; a
+   density is an extinction per unit. */
+
+/* The most local volumes one setting holds. */
+#define BTBH_GPU_SCENE_MAX_VOLUMES 128u
+/* The fields one setting holds. */
+#define BTBH_GPU_SCENE_VOLUME_FIELD_COUNT 2u
+
+/* BTBHGPUSceneVolumes.quality. */
+typedef enum BTBHGPUSceneVolumeQuality {
+    /* Nothing (as without the call). */
+    BTBH_GPU_SCENE_VOLUME_QUALITY_OFF = 0,
+    /* No grid: each pixel takes the global medium and the ALONG_VIEW fields in closed form, unshadowed; local volumes and
+       other fields aren't drawn. Laid over the opaque picture in a pass of its own before the transparent pass, as the
+       grid is. The fallback on a device without 3D RGBA16F and RGBA8 storage textures. */
+    BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC = 1,
+    /* The grid: 64 froxels across, 32 slices; one shadow tap; one noise octave. */
+    BTBH_GPU_SCENE_VOLUME_QUALITY_LOW = 2,
+    /* 96 across, 48 slices; two noise octaves. */
+    BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM = 3,
+    /* 160 across, 64 slices; four shadow taps; three noise octaves. */
+    BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH = 4,
+    BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT = 5
+} BTBHGPUSceneVolumeQuality;
+
+/* BTBHGPUSceneVolumes.flags. */
+enum {
+    /* Each frame afresh: no history and no jitter (captures, tests, a scripted shot). */
+    BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL = 1u << 0,
+    /* The global medium (uniform and height fog) takes no light: its emission only. */
+    BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT = 1u << 1
+    /* (Bit 2 and up: refused.) */
+};
+
+/* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
+typedef enum BTBHGPUSceneVolumeShape {
+    BTBH_GPU_SCENE_VOLUME_ELLIPSOID = 0,  /* full inside, fading over edge_softness to 0 at the shell (r = 1) */
+    BTBH_GPU_SCENE_VOLUME_BOX = 1,        /* full inside, fading over edge_softness to 0 at each face */
+    /* exp(-4.5 r^2) inside the shell (r = 1 is 3 sigma), lowered by its value at the shell and scaled back to 1 at the
+       centre, so it meets 0 there smoothly; edge_softness unused. */
+    BTBH_GPU_SCENE_VOLUME_GAUSSIAN = 2,
+    BTBH_GPU_SCENE_VOLUME_SHAPE_COUNT = 3
+} BTBHGPUSceneVolumeShape;
+
+/* BTBHGPUSceneVolume.flags. */
+enum {
+    BTBH_GPU_SCENE_VOLUME_UNLIT = 1u << 0,            /* no light: its emission only */
+    BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS = 1u << 1,  /* the sun and the sky only (no lamps or point lights) */
+    /* Inside its shape the global medium and the fields thin by (1 - w), w its shape's weight times its noise; its
+       density, albedo, emission and light_scale are ignored (a clearing: the kaiju's presence, a vent parting mist). */
+    BTBH_GPU_SCENE_VOLUME_CLEARS = 1u << 2,
+    /* RFC 0019 phase 2 (its sun-ward optical depth in the particle transmittance map). Accepted; nothing more yet. */
+    BTBH_GPU_SCENE_VOLUME_SUN_SHADOW = 1u << 3,
+    /* RFC 0019 phase 3 (raymarched per pixel at QUALITY_HIGH). Accepted; drawn in the grid as every volume is. */
+    BTBH_GPU_SCENE_VOLUME_HERO = 1u << 4
+};
+
+/* One local volume. 128 bytes, no pointer (the same on 32-bit): center 0, density 12, axis_x 16, edge_softness 28,
+   axis_y 32, noise_strength 44, axis_z 48, noise_frequency 60, albedo 64, phase_g 76, emission 80, emission_falloff 92,
+   noise_offset 96, light_scale 108, shape 112, flags 113, reserved16 114, source 116, reserved 120. A volume of density
+   0 (and not CLEARS) is skipped. */
+typedef struct BTBHGPUSceneVolume {
+    float center[3];          /* world position */
+    float density;            /* extinction at the core, >= 0 */
+    /* The half-axes (each a direction times its half-extent, world units): any orientation and scale, but with a density
+       (or CLEARS) the three must span space. */
+    float axis_x[3];
+    float edge_softness;      /* 0..1: the share of the half-extent ELLIPSOID and BOX fade over (0: a hard edge) */
+    float axis_y[3];
+    /* 0..1: the noise's reach, the density times max(0, 1 + noise_strength * n), n a three-dimensional value noise in
+       -1..1 (the quality's octaves) read at position * noise_frequency + noise_offset (0: none). */
+    float noise_strength;
+    float axis_z[3];
+    float noise_frequency;    /* noise cells per world unit (0: one across the shortest half-axis) */
+    float albedo[3];          /* single-scattering albedo, linear, 0..1 */
+    float phase_g;            /* Henyey-Greenstein asymmetry, -0.95..0.95 (0 isotropic, above 0 forward) */
+    /* The linear radiance a thick, black core shows by its own light (energy folded in), >= 0: the medium emits
+       density * emission per unit length, so a thin volume glows less than a thick one. */
+    float emission[3];
+    float emission_falloff;   /* 0..1: the emission times 1 - emission_falloff * r (1: strongest at the core) */
+    float noise_offset[3];    /* where the noise is read from, moved by the host (wind, rise, churn) */
+    float light_scale;        /* scales the light it scatters, not its emission (0: 1), >= 0 */
+    uint8_t shape;            /* BTBHGPUSceneVolumeShape */
+    uint8_t flags;            /* BTBH_GPU_SCENE_VOLUME_* */
+    uint16_t reserved16;      /* 0 */
+    uint32_t source;          /* 0 (RFC 0019 phase 3: a density source) */
+    uint32_t reserved[2];     /* 0 */
+} BTBHGPUSceneVolume;
+
+/* BTBHGPUSceneVolumeField.flags. */
+enum {
+    /* The texture is read where the eye's ray meets the plane y = anchor_height, so every point along a pixel's ray takes
+       one value: the clear ground on screen is the revealed ground, and cliffs, roofs and props dim alike (fog of war).
+       Without it the texture is read at each point's own x and z (a dust storm that walls off where it ends). */
+    BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW = 1u << 0,
+    BTBH_GPU_SCENE_VOLUME_FIELD_INVERT = 1u << 1,           /* 1 - the texel (a "revealed" texture as it is) */
+    BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT = 1u << 2,            /* no light: its emission only, the game's own colour */
+    BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS = 1u << 3   /* the sun and the sky only */
+};
+
+/* A medium the game shapes with a texture over the world's x and z. 112 bytes on 64-bit: texture 0, previous_texture 8,
+   world_rect 16, bottom 32, top 36, top_softness 40, density 44, profile_exponent 48, albedo 52, phase_g 64, emission 68,
+   anchor_height 80, noise_offset 84, noise_strength 96, noise_frequency 100, write_blend 104, channel 108, flags 109,
+   reserved 110. Zeroed (density 0): no field. */
+typedef struct BTBHGPUSceneVolumeField {
+    /* A linear RGBA8 2D texture of this window (btbh_gpu_window_texture_create_rgba8_ex, BTBH_GPU_TEXTURE_COLOR_SPACE_
+       LINEAR), borrowed: btbh_gpu_texture_destroy of it drops the field from the window's setting (of
+       previous_texture, only previous_texture: the field reads texture alone). Read bilinearly,
+       clamped; channel picks r, g, b or a. NULL: 1 everywhere inside world_rect (all four 0: everywhere), a mist slab
+       or a blizzard. */
+    BTBHGPUTexture *texture;
+    /* The write before texture's, of its size (RFC 0019's decision for CHIMERA: a field the game writes at 10 Hz is read
+       as lerp(previous_texture, texture, write_blend), so its edges don't step). NULL: texture alone. */
+    BTBHGPUTexture *previous_texture;
+    float world_rect[4];      /* min x, min z, max x, max z the texture spans edge to edge; 0 outside it */
+    float bottom;             /* world y the medium starts at (nothing below) */
+    float top;                /* world y it reaches full density at, > bottom */
+    float top_softness;       /* world units above top over which it fades to 0 (0: a hard top) */
+    float density;            /* extinction at top, for a texel of 1, >= 0 */
+    /* 0..8: the density climbs from bottom to top as h^profile_exponent, h = (y - bottom) / (top - bottom); 0 even through
+       the slab, 1-2 top-heavy (a lid over the blocks). */
+    float profile_exponent;
+    float albedo[3];          /* 0..1 */
+    float phase_g;            /* -0.95..0.95 */
+    float emission[3];        /* as BTBHGPUSceneVolume.emission: an UNLIT field's colour, a lit field's glow */
+    float anchor_height;      /* ALONG_VIEW's plane (world y) */
+    float noise_offset[3];    /* the noise, as BTBHGPUSceneVolume's, read at each point's own position */
+    float noise_strength;     /* 0..1 */
+    float noise_frequency;    /* cells per world unit (0: 1) */
+    float write_blend;        /* 0..1: how far the field has moved from previous_texture to texture (ignored without it) */
+    uint8_t channel;          /* 0..3: the texel's r, g, b or a */
+    uint8_t flags;            /* BTBH_GPU_SCENE_VOLUME_FIELD_* */
+    uint8_t reserved[2];      /* 0 */
+} BTBHGPUSceneVolumeField;
+
+/* What the window's scene presents draw as volumes (btbh_gpu_window_scene_set_volumes). 328 bytes on 64-bit: quality 0,
+   flags 1, grid_width 2, grid_depth 4, reserved16 6, near_distance 8, far_distance 12, slice_curve 16, temporal_blend 20,
+   maximum_opacity 24, reactive_scale 28, global_albedo 32, global_density 44, global_emission 48, global_phase_g 60,
+   height_density 64, height_base 68, height_falloff 72, sky_scale 76, local_light_scale 80, cascade_scale 84,
+   cascade_height 88, volume_count 92, volumes 96, fields 104 and 216. Zeroed: QUALITY_OFF. */
+typedef struct BTBHGPUSceneVolumes {
+    uint8_t quality;            /* BTBHGPUSceneVolumeQuality */
+    uint8_t flags;              /* BTBH_GPU_SCENE_VOLUMES_* */
+    uint16_t grid_width;        /* froxels across, 16..256 (0: the quality's); the grid's rows follow the render aspect */
+    uint16_t grid_depth;        /* slices, 8..128 (0: the quality's) */
+    uint16_t reserved16;        /* 0 */
+    float near_distance;        /* view depth the volumes start at (0: the camera's near plane) */
+    /* View depth they end at, > near_distance (required). A surface past it, and the background, take everything up to
+       it. The grid's slices lie between the two: bracket the ground the camera sees. */
+    float far_distance;
+    float slice_curve;          /* 0..1: 0 even slices, 1 exponential (thin near the camera) */
+    float temporal_blend;       /* 0..1: the new frame's share of the grid's sun visibility (0: 0.1; 1: no history) */
+    float maximum_opacity;      /* 0..1: the most any pixel loses to the volumes, their light scaled with it (0: 1) */
+    float reactive_scale;       /* >= 0: FSR 3's reactive mask from the local volumes' opacity times this (0: none) */
+    float global_albedo[3];     /* 0..1 */
+    float global_density;       /* uniform extinction everywhere between near_distance and far_distance */
+    float global_emission[3];
+    float global_phase_g;       /* -0.95..0.95 */
+    /* Height fog: height_density * exp(-height_falloff * (y - height_base)) more extinction, growing below height_base
+       (capped at e^30 times); it dims the sun's light by its closed-form sun-ward transmittance. */
+    float height_density;
+    float height_base;
+    float height_falloff;       /* 1 / world units, > 0 with a height_density */
+    float sky_scale;            /* the sky's share of the light (0: 1), >= 0 */
+    float local_light_scale;    /* the lamps' and point lights' share (0: 1), >= 0 */
+    float cascade_scale;        /* RFC 0019 phase 2 (the radiance cascades' share): >= 0, accepted and not read yet */
+    float cascade_height;       /* RFC 0019 phase 2: >= 0, accepted and not read yet */
+    uint32_t volume_count;      /* 0..BTBH_GPU_SCENE_MAX_VOLUMES */
+    const BTBHGPUSceneVolume *volumes;   /* volume_count of them, copied at the call */
+    BTBHGPUSceneVolumeField fields[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
+} BTBHGPUSceneVolumes;
+
+/* BTBHGPUSceneVolumeReport.fallback_reason. */
+enum {
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_NONE = 0,
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE = 1,         /* no 3D RGBA16F storage texture: ANALYTIC instead of the grid */
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW = 2,     /* the radiance cascades' debug views draw no volumes */
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC = 3    /* a view that isn't perspective drew none */
+};
+
+/* What the window's last scene present drew of its volumes (btbh_gpu_window_scene_volume_report). 32 bytes: quality 0,
+   fallback_reason 1, grid_width 2, grid_height 4, grid_depth 6, view_count 8, volumes_drawn 12, volumes_culled 16,
+   history_reset 20, cpu_encode_milliseconds 24. */
+typedef struct BTBHGPUSceneVolumeReport {
+    uint8_t quality;            /* what ran: the asked quality, ANALYTIC on a fallback, OFF when none drew */
+    uint8_t fallback_reason;    /* BTBH_GPU_SCENE_VOLUME_FALLBACK_* */
+    uint16_t grid_width;        /* 0 at ANALYTIC and OFF */
+    uint16_t grid_height;
+    uint16_t grid_depth;
+    uint32_t view_count;        /* the views that drew them */
+    uint32_t volumes_drawn;     /* local volumes that reached some view's grid (CLEARS ones included) */
+    uint32_t volumes_culled;    /* the others: density 0, outside every view's grid, or at ANALYTIC */
+    uint32_t history_reset;     /* 1 when a view started its history afresh this frame */
+    double cpu_encode_milliseconds;
+} BTBHGPUSceneVolumeReport;
+
+/* Sets the volumes of the window's scene presents (btbh_gpu_window_scene_present_instances, _with_visibility and
+   btbh_gpu_window_scene_present_views) and prewarms. The struct and its volumes are copied at the call; the field
+   textures are borrowed. The setting stays until the next call: call it every frame things move (a few kilobytes at
+   most). NULL, or QUALITY_OFF, turns them off; what they made is kept for a later frame and freed with the window.
+   - Renders into targets never draw them, nor do the radiance cascades' debug views or a view that isn't perspective.
+   - Order: the grid is built after the shadow maps and laid over the opaque picture (and the background) after the
+     ambient occlusion, the reflections and the distance pass, before the transparent pass. Transparent and refracting
+     batches draw over the volumes (a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES takes them at its own depth);
+     bloom, the HDR composite (its distance fog and world-edge fade still at the opaque depth), the grading and the
+     upscalers see them. QUALITY_ANALYTIC takes the same order. Each view of btbh_gpu_window_scene_present_views has its
+     own grid and history; each pixel takes one view's volumes (the view whose half's plane gives it the larger signed
+     distance, the first on a tie), so no pixel by the line takes both or neither.
+   - Light: a lit medium scatters albedo times the light it receives: the sun (direction_*, colour and energy of the
+     lighting's primary directional light) through its shadow map, the cloud layer's shadow and the height fog's
+     sun-ward transmittance, times 4 pi times Henyey-Greenstein's phase over pi, as a lit surface takes the sun; the sky
+     (the irradiance SH's mean with image-based lighting, else the ambient colour, times ambient_energy and sky_scale);
+     each street lamp in reach (its falloff, the phase, 1 / pi) and point light (its falloff squared and the phase, eased
+     under point_light_ceiling) times local_light_scale. A view's own lamps and point lights light its grid.
+   - The grid reads the sun map once a froxel, at a point jittered within it, and blends that visibility with the last
+     frame's at the same place (temporal_blend; reprojected through the view's last camera; outside the last grid, the
+     new one alone): its god rays settle over a few frames. Nothing else is kept: the extinction, the emission and every
+     other light are this frame's, so a moving or growing volume, a flickering light or a colour change shows at once. A
+     history starts afresh after a frame without volumes, a camera cut (post->temporal_reset, a view's
+     BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET), a change of grid, or of near, far or slice curve by more than a thousandth
+     (a near plane taken from the camera, near_distance 0, keeps it as the camera moves), and always with
+     BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL (no jitter either). The kept visibility is dithered by half a level of its 8
+     bits, so that a small temporal_blend reaches its value on average.
+   - FSR 3: from QUALITY_LOW up, the local volumes' opacity at each pixel times reactive_scale goes into its reactive
+     mask (the strongest value written stays).
+   - Needs production_volume_froxel.comp, production_volume_integrate.comp, production_volume_apply.frag,
+     production_volume_apply_reactive.frag and production_volume_analytic.frag beside the present's post fragment
+     shader, and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader
+     (.spv or .metallib, of this release). A present or prewarm that would draw volumes without the file it needs fails
+     with BTBH_GPU_INVALID_ARGUMENT, naming it.
+   - Prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views) make the volumes' pipelines, grids and buffers for the
+     setting set when they run, and the views they are given: set the volumes first, for each setting a preset uses.
+   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the setting it had: a NULL window; a quality, shape or flag the
+     renderer doesn't know; a reserved field or source not 0; a value that isn't finite; far_distance not above
+     near_distance (from ANALYTIC up); near_distance below 0; grid_width outside 16..256 or grid_depth outside 8..128
+     (when not 0); slice_curve, temporal_blend, maximum_opacity, an albedo, edge_softness, noise_strength,
+     emission_falloff or write_blend outside 0..1; a phase_g outside -0.95..0.95; a negative density, emission, scale,
+     noise_frequency or top_softness; height_falloff not above 0 with a height_density; volume_count above
+     BTBH_GPU_SCENE_MAX_VOLUMES, or volumes NULL with a count; a volume with a density (or CLEARS) whose half-axes don't
+     span space; a field's texture or previous_texture that isn't a linear RGBA8 2D texture of this window, a
+     previous_texture without a texture or of another size, a world_rect with no area (with a texture, or with a
+     density unless all four are 0), top not above bottom, a profile_exponent outside 0..8, a channel above 3.
+     report may be NULL. Otherwise only its result and message are written; the message names the volume or field and
+     the field.
+   Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_volumes(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneVolumes *volumes,
+    BTBHGPUSceneReport *report
+);
+
+/* The window's last scene present's volumes (all zero before one, or after a present that drew none). NULL window or
+   report: BTBH_GPU_INVALID_ARGUMENT. */
+BTBHGPUResult btbh_gpu_window_scene_volume_report(
+    BTBHGPUWindow *window,
+    BTBHGPUSceneVolumeReport *report
+);
+
+/* Defined when btbh_gpu_window_scene_set_volumes, btbh_gpu_window_scene_volume_report, their structs and enums and
+   BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES exist (RFC 0019 phase 1). */
+#define BTBH_GPU_SCENE_HAS_VOLUMES 1
 
 /* The lazy creation log (since 0.11.0, asked for by Be The Bullet Hell v2): what a window's scene presents, renders to
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls

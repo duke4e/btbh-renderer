@@ -338,6 +338,13 @@ struct BTBHGPUWindow {
        (copied), kept until the next call, for every scene present and render into a target; cover_set false: none. */
     BTBHGPUSceneCover cover;
     bool cover_set;
+    /* Lit volumes (RFC 0019 phase 1; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volumes set (copied, its volumes
+       into volume_list, which volumes.volumes then points at), kept until the next call, for the window's frames;
+       volumes_set false: none. volume_report: what the window's last frame drew of them. */
+    BTBHGPUSceneVolumes volumes;
+    BTBHGPUSceneVolume volume_list[BTBH_GPU_SCENE_MAX_VOLUMES];
+    bool volumes_set;
+    BTBHGPUSceneVolumeReport volume_report;
 };
 
 struct BTBHGPUTexture {
@@ -656,6 +663,40 @@ void btbh_gpu_window_scene_distortion_textures(
     uint32_t *field_height,
     SDL_GPUTexture **reactive
 );
+/* RFC 0019 (lit volumes), for the smokes: one view's grid (view 0 or 1): scatter, the froxels' scattered light per
+   extinction and extinction (RGBA16F), the emission per unit length and the local volumes' extinction (RGBA16F), the
+   integrated (scattered light, transmittance) (RGBA16F) and the local volumes' transmittance (RGBA8, in r), and the
+   grid's size; NULL and 0 where the window's runtime hasn't made them. Read after a frame is drawn. */
+void btbh_gpu_window_scene_volume_textures(
+    BTBHGPUWindow *window,
+    uint32_t view,
+    SDL_GPUTexture **scatter,
+    SDL_GPUTexture **emission,
+    SDL_GPUTexture **integrated,
+    SDL_GPUTexture **local,
+    uint32_t grid[3]
+);
+/* RFC 0019, for the smokes: one view's blocks and the records the last frame packed (btbh_gpu_volumes.h's types, passed
+   as void pointers' worth: include btbh_gpu_volumes.h to read them); NULL where the window has no runtime. */
+struct BTBHVolumeFroxelUniforms;
+struct BTBHVolumeIntegrateUniforms;
+struct BTBHVolumeApplyUniforms;
+struct BTBHVolumeAnalyticUniforms;
+struct BTBHVolumeRecord;
+void btbh_gpu_window_scene_volume_blocks(
+    BTBHGPUWindow *window,
+    uint32_t view,
+    const struct BTBHVolumeFroxelUniforms **froxel,
+    const struct BTBHVolumeIntegrateUniforms **integrate,
+    const struct BTBHVolumeApplyUniforms **apply,
+    const struct BTBHVolumeAnalyticUniforms **analytic,
+    const struct BTBHVolumeRecord **records
+);
+/* For the smokes: the window's scene colour target (the HDR picture before the post chain; after a frame, the opaque and
+   transparent passes' result where neither the SSAO resolve nor the radiance cascades ran) and its format. */
+SDL_GPUTexture *btbh_gpu_window_scene_color_texture(BTBHGPUWindow *window, SDL_GPUTextureFormat *format);
+/* RFC 0019: btbh_gpu_texture_destroy's: drops the window's volume fields that name the texture. */
+void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPUTexture *texture);
 /* RFC 0020 (the cover, since 0.18.0), for the smokes: the window's opaque targets the screen-space passes read, at the
    render size: ambient (RGBA, the scene colour's format: the ambient light, or under the radiance cascades the albedo
    and metalness), ambient_specular (rgb the ambient specular or F0, a the roughness) and normal (RGBA8: the normal,
@@ -756,7 +797,10 @@ typedef enum BTBHGPUCostGroup {
        first view's are main and transparent. Printed only when a frame drew a second view. */
     BTBH_GPU_COST_GROUP_VIEW1_MAIN = 10,
     BTBH_GPU_COST_GROUP_VIEW1_TRANSPARENT = 11,
-    BTBH_GPU_COST_GROUP_COUNT = 12
+    /* RFC 0019 (lit volumes): the grids' froxel and integrate passes after the shadow maps, and the apply pass before the
+       transparent pass (the two pieces add up). Printed only when a frame drew volumes. */
+    BTBH_GPU_COST_GROUP_VOLUME = 12,
+    BTBH_GPU_COST_GROUP_COUNT = 13
 } BTBHGPUCostGroup;
 /* Starts a scene frame; with the cost log about every other one is split. */
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device);

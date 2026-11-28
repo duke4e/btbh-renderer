@@ -8,6 +8,7 @@
 #include "btbh_gpu_particle.h"
 #include "btbh_gpu_distortion.h"
 #include "btbh_gpu_cover.h"
+#include "btbh_gpu_volumes.h"
 
 #include <float.h>
 #include <math.h>
@@ -328,6 +329,74 @@ enum {
     BTBH_GPU_SCENE_DISTORTION_COMPOSITE_COUNT = 3
 };
 
+/* RFC 0019 (lit volumes, phase 1): the apply pass's pipelines, each for the grid (production_volume_apply.frag, with
+   _reactive.frag under FSR 3) and the analytic tier (production_volume_analytic.frag, which writes no reactive mask):
+   production_post.vert, and production_post_view.vert for scene views. */
+enum {
+    BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN = 0,
+    BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE = 1,
+    BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS = 2,
+    BTBH_GPU_SCENE_VOLUME_APPLY_COUNT = 3
+};
+_Static_assert(sizeof(BTBHVolumeRecord) == 128u, "a volume record is eight float4");
+_Static_assert(sizeof(BTBHVolumeFieldUniforms) == 112u, "a volume field's block is seven float4");
+_Static_assert(sizeof(BTBHVolumeFroxelUniforms) == 3056u, "the froxel pass's block");
+_Static_assert(sizeof(BTBHVolumeInUniforms) % 16u == 0u, "the IN_VOLUMES block is whole float4");
+_Static_assert(sizeof(BTBHVolumeFroxelUniforms) % 16u == 0u && sizeof(BTBHVolumeAnalyticUniforms) % 16u == 0u &&
+    sizeof(BTBHVolumeApplyUniforms) % 16u == 0u && sizeof(BTBHVolumeIntegrateUniforms) % 16u == 0u,
+    "the volumes' blocks are whole float4");
+
+/* RFC 0019: one view's grid. The froxel pass writes scatter (the light scattered per unit extinction, extinction),
+   emission (per unit length, the local volumes' extinction) and visibility[1 - visibility_index] (the sun map's share,
+   blended with visibility[visibility_index], the last frame's, in r); the integrate pass integrated (scattered light,
+   transmittance) and local (the local volumes' transmittance in r). The history is valid when the last frame drew this
+   view's grid at the same size and slices (previous_depth: near, far, the curve's constant), its camera then
+   previous_view_projection. */
+typedef struct BTBHGPUSceneVolumeView {
+    SDL_GPUTexture *scatter;
+    SDL_GPUTexture *emission;
+    SDL_GPUTexture *visibility[2];
+    SDL_GPUTexture *integrated;
+    SDL_GPUTexture *local;
+    uint32_t grid[3];
+    uint32_t visibility_index;
+    bool history_valid;
+    float previous_view_projection[16];
+    float previous_depth[4];
+} BTBHGPUSceneVolumeView;
+
+/* RFC 0019: what the window's volumes made (by the first frame that draws them, or a prewarm with them set), and what a
+   frame packs: each view's records (the window's volumes culled by its grid, with their froxel boxes) one after the
+   other in the storage buffer (record_first, record_count), the views' blocks. storage: whether the device makes 3D
+   RGBA16F and RGBA8 storage textures. */
+typedef struct BTBHGPUSceneVolumeRuntime {
+    BTBHGPUSceneVolumeView views[BTBH_GPU_SCENE_MAX_VIEWS];
+    SDL_GPUComputePipeline *froxel_pipeline;
+    SDL_GPUComputePipeline *integrate_pipeline;
+    SDL_GPUGraphicsPipeline *apply_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
+    SDL_GPUGraphicsPipeline *analytic_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
+    SDL_GPUSampler *linear_sampler;
+    SDL_GPUSampler *nearest_sampler;
+    SDL_GPUSampler *compare_sampler;
+    SDL_GPUTexture *fallback_field;
+    SDL_GPUTexture *fallback_shadow;
+    SDL_GPUTexture *fallback_history;
+    SDL_GPUBuffer *record_buffer;
+    SDL_GPUTransferBuffer *record_transfer;
+    BTBHVolumeRecord records[BTBH_VOLUME_RECORD_CAPACITY];
+    uint32_t record_first[BTBH_GPU_SCENE_MAX_VIEWS];
+    uint32_t record_count[BTBH_GPU_SCENE_MAX_VIEWS];
+    BTBHVolumeFroxelUniforms froxel_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
+    BTBHVolumeIntegrateUniforms integrate_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
+    BTBHVolumeApplyUniforms apply_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
+    BTBHVolumeAnalyticUniforms analytic_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
+    /* The IN_VOLUMES variants' blocks, each view's (its blend set per batch). */
+    BTBHVolumeInUniforms in_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
+    uint64_t frame_index;
+    /* 0: not asked yet, 1: yes, 2: no. */
+    int storage;
+} BTBHGPUSceneVolumeRuntime;
+
 /* One skinned pose's bone palette as a temporal frame drew it (the next frame's previous palette). */
 typedef struct BTBHGPUSceneTemporalPalette {
     const BTBHGPUAnimationPose *pose;
@@ -362,6 +431,18 @@ typedef struct BTBHGPUSceneLiftPipelines {
 typedef struct BTBHGPUSceneCoverPipelines {
     BTBHGPUSceneModelPipelineSet sets[5][3];
 } BTBHGPUSceneCoverPipelines;
+
+/* RFC 0019: the IN_VOLUMES variants' pipelines (BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES on a frame with volumes): the
+   fast unlit shader's (production_model_unlit_volumes.frag) [0 static, 1 skinned, 2 lifted], indexed within as
+   model_pipelines (fast unlit only), and the lit particle's (production_particle_lit*_volumes.frag) as
+   lit_particle_pipelines. Made by the first such batch, or a prewarm with volumes set and a batch with the bit. */
+typedef struct BTBHGPUSceneVolumePipelines {
+    BTBHGPUSceneModelPipelineSet unlit[3];
+    SDL_GPUGraphicsPipeline *lit_particle[3][2]
+        [BTBH_GPU_SCENE_DEPTH_COUNT]
+        [BTBH_GPU_SCENE_CULL_COUNT]
+        [BTBH_GPU_SCENE_STENCIL_VARIANT_COUNT];
+} BTBHGPUSceneVolumePipelines;
 
 typedef struct BTBHGPUSceneRunVerify BTBHGPUSceneRunVerify;
 
@@ -468,6 +549,7 @@ struct BTBHGPUSceneRuntime {
     [BTBH_GPU_SCENE_UNLIT_VARIANT_COUNT];
     BTBHGPUSceneLiftPipelines *lift_pipelines;
     BTBHGPUSceneCoverPipelines *cover_pipelines;
+    BTBHGPUSceneVolumePipelines *volume_pipelines;
     /* RFC 0013: the lit particles' pipelines (production_model.vert with production_particle_lit.frag, its
        _2d_shadows or its _unshadowed sibling), [0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed]
        [1 while the temporal upscaler runs][depth][cull][stencil]: always transparent with straight alpha, so their
@@ -700,6 +782,8 @@ struct BTBHGPUSceneRuntime {
     BTBHDistortionRecord distortion_records[BTBH_GPU_SCENE_MAX_VIEWS][BTBH_GPU_SCENE_MAX_DISTORTION_SOURCES];
     uint32_t distortion_record_counts[BTBH_GPU_SCENE_MAX_VIEWS];
     int distortion_debug_view;
+    /* RFC 0019 (lit volumes, phase 1). */
+    BTBHGPUSceneVolumeRuntime volumes;
 };
 
 /* A target view's rect (BTBHGPUSceneTargetView, since 0.15.0): the part of the target a scene rendered into it shades,
@@ -1038,7 +1122,7 @@ static void btbh_gpu_cost_emit_models(void) {
 /* The per-pass split (see `BTBHGPUCostGroup`): the device is set while the current frame is split. */
 static const char *const btbh_gpu_cost_group_names[BTBH_GPU_COST_GROUP_COUNT] = {
     "upload", "shadow", "main", "rc_src", "rc_field", "rc_screen", "ssao", "transparent", "post", "ui",
-    "view1_main", "view1_transparent"
+    "view1_main", "view1_transparent", "volume"
 };
 static SDL_GPUDevice *btbh_gpu_cost_split_device;
 static uint64_t btbh_gpu_cost_frame_serial;
@@ -3575,7 +3659,8 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     bool animated,
     const BTBHGPUSceneGeometryBatch *batch,
     BTBHGPUSceneStencilVariant stencil_variant,
-    bool cover
+    bool cover,
+    bool volumes
 ) {
     const uint32_t blend = (uint32_t)batch->blend_mode;
     const uint32_t depth = (uint32_t)batch->depth_compare;
@@ -3592,6 +3677,20 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
         (temporal ? 4u : 0u) +
         (radiance_cascades_active ? 2u : 0u) +
         (auxiliary_geometry_outputs ? 1u : 0u);
+    if (volumes) {
+        /* RFC 0019: the IN_VOLUMES variants' pipelines (a lit particle's or a fast unlit batch's); NULL until the first
+           batch that draws one made their sets (btbh_gpu_scene_ensure_model_pipeline). */
+        BTBHGPUSceneVolumePipelines *sets = runtime->volume_pipelines;
+        if (sets == NULL) {
+            return NULL;
+        }
+        if (!animated && btbh_gpu_particle_lit(batch)) {
+            const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+            return &sets->lit_particle[shadow_set][temporal ? 1u : 0u][depth][cull][stencil];
+        }
+        const uint32_t kind = animated ? 1u : (btbh_gpu_height_lift_active(batch) ? 2u : 0u);
+        return &sets->unlit[kind][color_target_variant][blend][depth][transparent][cull][stencil][fast_unlit];
+    }
     if (!animated && btbh_gpu_particle_lit(batch)) {
         /* RFC 0013: a lit particle's pipeline (always transparent, straight alpha, never lifted or with a table). */
         const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
@@ -3874,6 +3973,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     bool animated,
     const BTBHGPUSceneGeometryBatch *batch,
     bool cover,
+    bool volumes,
     BTBHGPUSceneReport *report
 ) {
     BTBHGPUSceneStencilVariant stencil_variant;
@@ -3896,10 +3996,38 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         animated,
         batch,
         stencil_variant,
-        cover
+        cover,
+        volumes
     );
     if (slot != NULL && *slot != NULL) {
         return true;
+    }
+    if (slot == NULL && volumes) {
+        /* RFC 0019: the first batch that draws an IN_VOLUMES variant makes their sets. */
+        window->scene_runtime->volume_pipelines =
+            (BTBHGPUSceneVolumePipelines *)calloc(1u, sizeof(BTBHGPUSceneVolumePipelines));
+        if (window->scene_runtime->volume_pipelines == NULL) {
+            btbh_gpu_scene_error(
+                report,
+                BTBH_GPU_PLATFORM_FAILURE,
+                "Could not allocate the IN_VOLUMES variants' pipelines"
+            );
+            return false;
+        }
+        slot = btbh_gpu_scene_pipeline_slot(
+            window->scene_runtime,
+            auxiliary_geometry_outputs,
+            temporal,
+            radiance_cascades_active,
+            cascades_fast_unlit,
+            shadows_active,
+            omni_shadows_active,
+            animated,
+            batch,
+            stencil_variant,
+            cover,
+            volumes
+        );
     }
     if (!animated && btbh_gpu_particle_lit(batch)) {
         /* RFC 0013: production_particle_lit.frag (its _2d_shadows or _unshadowed sibling by the frame's shadows),
@@ -3913,10 +4041,11 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             filename,
             sizeof(filename),
             !shadows_active
-                ? "production_particle_lit_unshadowed.frag.%s"
+                ? (volumes ? "production_particle_lit_unshadowed_volumes.frag.%s" : "production_particle_lit_unshadowed.frag.%s")
                 : (omni_shadows_active
-                    ? "production_particle_lit.frag.%s"
-                    : "production_particle_lit_2d_shadows.frag.%s"),
+                    ? (volumes ? "production_particle_lit_volumes.frag.%s" : "production_particle_lit.frag.%s")
+                    : (volumes ? "production_particle_lit_2d_shadows_volumes.frag.%s"
+                        : "production_particle_lit_2d_shadows.frag.%s")),
             project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
         );
         if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, particle_path)) {
@@ -3933,9 +4062,10 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             project_format,
             false,
             false,
-            /* (RFC 0013 phase 2: the shadowed variants' last, the particle transmittance map.) */
-            !shadows_active ? 5u : (omni_shadows_active ? 10u : 9u),
-            2u,
+            /* (RFC 0013 phase 2: the shadowed variants' last, the particle transmittance map. RFC 0019: the IN_VOLUMES
+               variants' five more, the grid and the fields, and their block.) */
+            (!shadows_active ? 5u : (omni_shadows_active ? 10u : 9u)) + (volumes ? 5u : 0u),
+            volumes ? 3u : 2u,
             /* Transparent: the pass's own targets, with the auxiliary outputs or without. */
             false,
             temporal,
@@ -3969,7 +4099,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             animated,
             batch,
             stencil_variant,
-            cover
+            cover,
+            volumes
         );
     }
     if (slot == NULL) {
@@ -3995,7 +4126,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             animated,
             batch,
             stencil_variant,
-            cover
+            cover,
+            volumes
         );
     }
     const bool fast_unlit = btbh_gpu_scene_batch_fast_unlit(
@@ -4033,7 +4165,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         (void)snprintf(
             filename,
             sizeof(filename),
-            "production_model_unlit.frag.%s",
+            volumes ? "production_model_unlit_volumes.frag.%s" : "production_model_unlit.frag.%s",
             extension
         );
         if (!btbh_gpu_scene_sibling_path(
@@ -4106,12 +4238,13 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
            transmittance map (RFC 0013 phase 2: the full variant's 16th and last); the last five not in the fast unlit
            shader. */
         fast_unlit
-            ? 3u
+            ? (volumes ? 8u : 3u)
             : (shadows_active
                 ? (omni_shadows_active ? 16u : 15u)
                 : 10u),
-        /* (RFC 0020: the cover variants' fourth, the cover's block.) */
-        fast_unlit ? 2u : (cover ? 4u : 3u),
+        /* (RFC 0020: the cover variants' fourth, the cover's block. RFC 0019: the fast unlit IN_VOLUMES variant's five more
+           textures, the grid and the fields, and its third block.) */
+        fast_unlit ? (volumes ? 3u : 2u) : (cover ? 4u : 3u),
         auxiliary_geometry_outputs,
         temporal,
         batch,
@@ -5589,6 +5722,7 @@ static bool btbh_gpu_scene_validate_batches(
             )) == 0u &&
             (batch->flags2 & ~(uint32_t)(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK |
+                BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1
             )) == 0u &&
@@ -5770,6 +5904,13 @@ static bool btbh_gpu_scene_validate_world_details(
                 btbh_gpu_scene_refuse_batch(report, index, "flags PARTICLE_SHADOW", problem);
                 return false;
             }
+        }
+        /* RFC 0019: IN_VOLUMES on a batch the transparent pass draws only (the volumes are laid over the opaque pass). */
+        if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u &&
+            !btbh_gpu_scene_uses_transparent_pass(batch->blend_mode, batch->transparency_enabled != 0u)) {
+            btbh_gpu_scene_refuse_batch(report, index, "flags2 IN_VOLUMES",
+                "the opaque pass draws this batch, and the volumes are laid over it (only a transparent batch takes them)");
+            return false;
         }
         /* RFC 0020: what may take the cover's bits, and still ice's parameters. */
         if ((batch->flags2 & (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1)) != 0u) {
@@ -6154,6 +6295,14 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_table_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUWorldDetailTableUniforms, count),
 };
 
+/* (RFC 0019: the IN_VOLUMES variants' block, fragment slot 2.) */
+static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_volume_in_fields[] = {
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHVolumeInUniforms, frame),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHVolumeInUniforms, grid),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHVolumeInUniforms, pixel),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHVolumeInUniforms, analytic),
+};
+
 /* (RFC 0020, 0.18.0: the cover's block, fragment slot 3.) */
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, color_roughness),
@@ -6193,6 +6342,8 @@ static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_particle_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneParticleFrameUniforms", btbh_gpu_scene_run_particle_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_cover_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUCoverUniforms", btbh_gpu_scene_run_cover_fields);
+static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_volume_in_layout =
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHVolumeInUniforms", btbh_gpu_scene_run_volume_in_fields);
 
 #undef BTBH_GPU_SCENE_RUN_LAYOUT
 #undef BTBH_GPU_SCENE_RUN_FIELD
@@ -8297,9 +8448,11 @@ static void btbh_gpu_scene_bind_lit_particle(
     bool particle_shadow_active,
     SDL_GPUTexture *sun_map,
     SDL_GPUTexture *spot_map,
-    SDL_GPUTexture *transmittance_map
+    SDL_GPUTexture *transmittance_map,
+    const SDL_GPUTextureSamplerBinding *volume_bindings,
+    uint32_t volume_binding_count
 ) {
-    SDL_GPUTextureSamplerBinding samplers[10];
+    SDL_GPUTextureSamplerBinding samplers[16];
     SDL_zeroa(samplers);
     samplers[0].texture = albedo->texture;
     samplers[0].sampler = albedo->sampler;
@@ -8345,7 +8498,57 @@ static void btbh_gpu_scene_bind_lit_particle(
             : runtime->fallback_texture->sampler;
         count += 1u;
     }
+    /* RFC 0019: the IN_VOLUMES variants' grid and fields after the variant's own. */
+    for (uint32_t index = 0u; index < volume_binding_count && count < 16u; ++index) {
+        samplers[count] = volume_bindings[index];
+        count += 1u;
+    }
     btbh_gpu_scene_run_bind_fragment_samplers(verify, pass, samplers, count);
+}
+
+/* RFC 0019: the IN_VOLUMES variants' textures (production_volume_in.hlsli): the view's integrated grid (the 3D fallback
+   without one), then the four field textures (their fallback where a field has none). Returns how many it wrote. */
+static uint32_t btbh_gpu_scene_volume_in_bindings(
+    const BTBHGPUWindow *window,
+    const BTBHGPUSceneRuntime *runtime,
+    uint32_t view_index,
+    uint8_t mode,
+    SDL_GPUTextureSamplerBinding out[5]
+) {
+    const BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
+    uint32_t count = 0u;
+    out[count].texture = mode == (uint8_t)BTBH_VOLUME_IN_GRID && volumes->views[view_index].integrated != NULL
+        ? volumes->views[view_index].integrated
+        : volumes->fallback_history;
+    out[count].sampler = volumes->linear_sampler;
+    count += 1u;
+    for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
+        const BTBHGPUTexture *textures[2] = {
+            window->volumes.fields[field].texture, window->volumes.fields[field].previous_texture,
+        };
+        for (uint32_t which = 0u; which < 2u; ++which) {
+            out[count].texture = textures[which] != NULL && textures[which]->texture != NULL
+                ? textures[which]->texture
+                : volumes->fallback_field;
+            out[count].sampler = volumes->linear_sampler;
+            count += 1u;
+        }
+    }
+    return count;
+}
+
+/* RFC 0019: how an IN_VOLUMES variant takes a batch's blend (production_volume_in.hlsli's VOLUME_IN_BLEND_*). */
+static uint32_t btbh_gpu_scene_volume_in_blend(const BTBHGPUSceneGeometryBatch *batch) {
+    switch (batch->blend_mode) {
+    case BTBH_GPU_SCENE_BLEND_ALPHA:
+        return BTBH_VOLUME_IN_BLEND_ALPHA;
+    case BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA:
+        return BTBH_VOLUME_IN_BLEND_PREMULTIPLIED;
+    case BTBH_GPU_SCENE_BLEND_ADDITIVE:
+        return BTBH_VOLUME_IN_BLEND_ADDITIVE;
+    default:
+        return BTBH_VOLUME_IN_BLEND_MULTIPLIED;
+    }
 }
 
 /* RFC 0013 phase 2: production_particle_transmittance.vert.hlsl's TransmittanceUniforms (the vertex block; 112
@@ -9482,6 +9685,16 @@ typedef struct BTBHGPUSceneFrameSetup {
        once a present), the same for every pass and view of the frame. */
     const BTBHGPUSceneCover *cover;
     BTBHGPUCoverUniforms cover_uniforms;
+    /* RFC 0019 (lit volumes, phase 1): the window's volumes are drawn (set with a quality, the window's frame, not the
+       cascades' debug views), at volume_quality (the setting's, or ANALYTIC on a device without 3D storage textures:
+       volume_fallback), for volume_view_count views (the present's or the prewarm's, set after
+       btbh_gpu_scene_prepare_frame). */
+    bool volumes_active;
+    uint8_t volume_quality;
+    uint8_t volume_fallback;
+    uint32_t volume_view_count;
+    /* RFC 0019: how IN_VOLUMES batches take them (BTBH_VOLUME_IN_*: the grid or the analytic media). */
+    uint8_t volume_in_mode;
 } BTBHGPUSceneFrameSetup;
 
 /* The horizon-based occlusion's passes (BTBHGPUScenePost.ssao_enabled 2): the HBAO at half resolution, its denoise,
@@ -10579,6 +10792,23 @@ static void btbh_gpu_scene_select_tail_class(
     runtime->tail_format = frame_format;
 }
 
+/* RFC 0019: whether the device makes the grid's 3D storage textures (RGBA16F and RGBA8, sampled and written by compute),
+   asked once a runtime; BTBH_DEBUG_VOLUMES_NO_STORAGE=1 says no (the ANALYTIC fallback, for tests). */
+static bool btbh_gpu_scene_volume_storage(SDL_GPUDevice *device, BTBHGPUSceneRuntime *runtime) {
+    if (runtime->volumes.storage == 0) {
+        const SDL_GPUTextureUsageFlags usage =
+            SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        const char *debug = SDL_getenv("BTBH_DEBUG_VOLUMES_NO_STORAGE");
+        const bool supported =
+            !(debug != NULL && debug[0] == '1') &&
+            SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_3D,
+                usage) &&
+            SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_3D, usage);
+        runtime->volumes.storage = supported ? 1 : 2;
+    }
+    return runtime->volumes.storage == 1;
+}
+
 static bool btbh_gpu_scene_prepare_frame(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -10876,6 +11106,25 @@ static bool btbh_gpu_scene_prepare_frame(
         output_width == 0u &&
         !radiance_cascades_debug_output;
     setup->cover = window->cover_set ? &window->cover : NULL;
+    /* RFC 0019: the window's volumes, at a quality the device can draw. */
+    setup->volumes_active =
+        window->volumes_set &&
+        window->volumes.quality != (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_OFF &&
+        output_width == 0u &&
+        !radiance_cascades_debug_output;
+    setup->volume_quality = setup->volumes_active ? window->volumes.quality : (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_OFF;
+    setup->volume_fallback = (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_NONE;
+    if (setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW &&
+        !btbh_gpu_scene_volume_storage(window->device->gpu, runtime)) {
+        setup->volume_quality = (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
+        setup->volume_fallback = (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE;
+    }
+    setup->volume_view_count = 1u;
+    setup->volume_in_mode = !setup->volumes_active
+        ? (uint8_t)BTBH_VOLUME_IN_NONE
+        : (setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW
+            ? (uint8_t)BTBH_VOLUME_IN_GRID
+            : (uint8_t)BTBH_VOLUME_IN_ANALYTIC);
     const char *cover_debug = SDL_getenv("BTBH_DEBUG_COVER");
     btbh_cover_pack(setup->cover, cover_debug != NULL && cover_debug[0] == '1', &setup->cover_uniforms);
     return true;
@@ -10924,6 +11173,9 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
         const bool cover_drawn = btbh_gpu_scene_batch_cover_variant(setup->cover, batch);
         const bool want_cover = cover_drawn || (prewarm && cover_bits);
         const bool want_plain = !ice && (!cover_drawn || prewarm);
+        /* RFC 0019: a batch with IN_VOLUMES that the lit particle or the fast unlit shader draws takes their _volumes
+           variant on a frame with volumes (and the plain pipeline when a frame's views draw none). */
+        const bool in_volumes_bit = (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u;
         for (uint32_t geometry_index = 0u;
              geometry_index < geometry_count;
              ++geometry_index) {
@@ -10936,9 +11188,15 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
             const bool animated =
                 bone_offsets[pipeline_geometry_cursor] != UINT32_MAX;
             pipeline_geometry_cursor += 1u;
-            for (uint32_t variant = 0u; variant < 2u; ++variant) {
+            const bool want_volumes =
+                in_volumes_bit &&
+                setup->volumes_active &&
+                ((!animated && btbh_gpu_particle_lit(batch)) ||
+                 btbh_gpu_scene_batch_fast_unlit(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit));
+            for (uint32_t variant = 0u; variant < 3u; ++variant) {
                 const bool cover = variant == 1u;
-                if (cover ? !want_cover : !want_plain) {
+                const bool volumes = variant == 2u;
+                if (variant == 0u ? !want_plain : (cover ? !want_cover : !want_volumes)) {
                     continue;
                 }
                 if (!btbh_gpu_scene_ensure_model_pipeline(
@@ -10957,6 +11215,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         animated,
                         batch,
                         cover,
+                        volumes,
                         report
                     )) {
                     return false;
@@ -10983,6 +11242,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         animated,
                         batch,
                         cover,
+                        volumes,
                         report
                     )
                 ) {
@@ -11305,6 +11565,919 @@ static bool btbh_gpu_scene_render_fullscreen_reactive(
     return true;
 }
 
+/* ---- RFC 0019 (lit volumes, phase 1) ---- */
+
+static void btbh_gpu_scene_release_volume_view(SDL_GPUDevice *device, BTBHGPUSceneVolumeView *view) {
+    SDL_GPUTexture *textures[6] = {
+        view->scatter, view->emission, view->visibility[0], view->visibility[1], view->integrated, view->local,
+    };
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        if (textures[index] != NULL) {
+            SDL_ReleaseGPUTexture(device, textures[index]);
+        }
+    }
+    SDL_zerop(view);
+}
+
+/* Frees what the window's volumes made (the window's release). */
+static void btbh_gpu_scene_release_volumes(SDL_GPUDevice *device, BTBHGPUSceneVolumeRuntime *volumes) {
+    for (uint32_t view = 0u; view < BTBH_GPU_SCENE_MAX_VIEWS; ++view) {
+        btbh_gpu_scene_release_volume_view(device, &volumes->views[view]);
+    }
+    if (volumes->froxel_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->froxel_pipeline);
+    }
+    if (volumes->integrate_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->integrate_pipeline);
+    }
+    for (uint32_t form = 0u; form < BTBH_GPU_SCENE_VOLUME_APPLY_COUNT; ++form) {
+        if (volumes->apply_pipelines[form] != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(device, volumes->apply_pipelines[form]);
+        }
+        if (volumes->analytic_pipelines[form] != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(device, volumes->analytic_pipelines[form]);
+        }
+    }
+    SDL_GPUSampler *samplers[3] = {volumes->linear_sampler, volumes->nearest_sampler, volumes->compare_sampler};
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        if (samplers[index] != NULL) {
+            SDL_ReleaseGPUSampler(device, samplers[index]);
+        }
+    }
+    SDL_GPUTexture *textures[3] = {volumes->fallback_field, volumes->fallback_shadow, volumes->fallback_history};
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        if (textures[index] != NULL) {
+            SDL_ReleaseGPUTexture(device, textures[index]);
+        }
+    }
+    if (volumes->record_buffer != NULL) {
+        SDL_ReleaseGPUBuffer(device, volumes->record_buffer);
+    }
+    if (volumes->record_transfer != NULL) {
+        SDL_ReleaseGPUTransferBuffer(device, volumes->record_transfer);
+    }
+    const int storage = volumes->storage;
+    SDL_zerop(volumes);
+    volumes->storage = storage;
+}
+
+/* A volume shader beside the post fragment shader (stem: its name without the extension). */
+static bool btbh_gpu_scene_volume_path(
+    const char *reference,
+    const char *stem,
+    BTBHGPUShaderFormat shader_format,
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY],
+    BTBHGPUSceneReport *report
+) {
+    char filename[128];
+    (void)snprintf(filename, sizeof(filename), "%s.%s", stem,
+        shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    if (!btbh_gpu_scene_sibling_path(reference, filename, path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "The volumes' shader path is too long");
+        return false;
+    }
+    return true;
+}
+
+/* One of the volumes' compute pipelines: a missing file fails with BTBH_GPU_INVALID_ARGUMENT naming it. */
+static SDL_GPUComputePipeline *btbh_gpu_scene_volume_compute_pipeline(
+    SDL_GPUDevice *device,
+    const char *path,
+    BTBHGPUShaderFormat shader_format,
+    uint32_t sampler_count,
+    uint32_t storage_buffer_count,
+    uint32_t storage_texture_count,
+    uint32_t threads_x,
+    uint32_t threads_y,
+    uint32_t threads_z,
+    BTBHGPUSceneReport *report
+) {
+    const uint64_t load_started_ticks = btbh_gpu_lazy_creation_clock();
+    size_t byte_count = 0u;
+    void *bytes = SDL_LoadFile(path, &byte_count);
+    if (bytes == NULL || byte_count == 0u) {
+        SDL_free(bytes);
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, path);
+        return NULL;
+    }
+    SDL_GPUComputePipelineCreateInfo info;
+    SDL_zero(info);
+    info.code = bytes;
+    info.code_size = byte_count;
+    info.entrypoint = shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
+    info.format = btbh_gpu_scene_shader_format(shader_format);
+    info.num_samplers = sampler_count;
+    info.num_readonly_storage_buffers = storage_buffer_count;
+    info.num_readwrite_storage_textures = storage_texture_count;
+    info.num_uniform_buffers = 1u;
+    info.threadcount_x = threads_x;
+    info.threadcount_y = threads_y;
+    info.threadcount_z = threads_z;
+    SDL_GPUComputePipeline *pipeline =
+        btbh_gpu_create_compute_pipeline_from(device, &info, path, load_started_ticks, NULL);
+    SDL_free(bytes);
+    if (pipeline == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+    }
+    return pipeline;
+}
+
+/* The apply pass's pipeline: dst * T + S over the scene colour (colour ONE, SRC_ALPHA; its alpha kept), and FSR 3's
+   reactive mask (the strongest value kept) when reactive. */
+static bool btbh_gpu_scene_volume_apply_pipeline(
+    BTBHGPUWindow *window,
+    const char *vertex_path,
+    uint32_t vertex_uniform_count,
+    const char *fragment_path,
+    uint32_t sampler_count,
+    bool reactive,
+    BTBHGPUShaderFormat project_format,
+    SDL_GPUGraphicsPipeline **pipeline,
+    BTBHGPUSceneReport *report
+) {
+    SDL_GPUDevice *device = window->device->gpu;
+    const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
+    const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
+    SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(device, vertex_path, entrypoint, format,
+        SDL_GPU_SHADERSTAGE_VERTEX, 0u, 0u, vertex_uniform_count, report);
+    if (vertex_shader == NULL) {
+        return false;
+    }
+    SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(device, fragment_path, entrypoint, format,
+        SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, sampler_count, 1u, report);
+    if (fragment_shader == NULL) {
+        SDL_ReleaseGPUShader(device, vertex_shader);
+        return false;
+    }
+    SDL_GPUColorTargetDescription targets[2];
+    SDL_zeroa(targets);
+    targets[0].format = window->scene_runtime->scene_color_format;
+    targets[0].blend_state.enable_blend = true;
+    targets[0].blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    targets[0].blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    targets[0].blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[0].blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    targets[0].blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+    targets[0].blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[0].blend_state.color_write_mask = 0x0fu;
+    targets[1].format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+    targets[1].blend_state.enable_blend = true;
+    targets[1].blend_state.color_blend_op = SDL_GPU_BLENDOP_MAX;
+    targets[1].blend_state.alpha_blend_op = SDL_GPU_BLENDOP_MAX;
+    targets[1].blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    targets[1].blend_state.color_write_mask = 0x01u;
+    SDL_GPUGraphicsPipelineCreateInfo info;
+    SDL_zero(info);
+    info.vertex_shader = vertex_shader;
+    info.fragment_shader = fragment_shader;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    info.target_info.color_target_descriptions = targets;
+    info.target_info.num_color_targets = reactive ? 2u : 1u;
+    *pipeline = btbh_gpu_create_graphics_pipeline(device, &info);
+    SDL_ReleaseGPUShader(device, fragment_shader);
+    SDL_ReleaseGPUShader(device, vertex_shader);
+    if (*pipeline == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+/* A 3D texture of a grid's size. */
+static SDL_GPUTexture *btbh_gpu_scene_volume_texture(
+    SDL_GPUDevice *device,
+    SDL_GPUTextureFormat format,
+    const uint32_t grid[3],
+    bool storage
+) {
+    SDL_GPUTextureCreateInfo info;
+    SDL_zero(info);
+    info.type = SDL_GPU_TEXTURETYPE_3D;
+    info.format = format;
+    info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (storage ? SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE : 0u);
+    info.width = grid[0];
+    info.height = grid[1];
+    info.layer_count_or_depth = grid[2];
+    info.num_levels = 1u;
+    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    return SDL_CreateGPUTexture(device, &info);
+}
+
+/* What a frame (or prewarm) that draws the window's volumes needs, made where missing: the samplers and fallbacks; at
+   the grid's qualities the froxel and integrate pipelines, the records' buffers and each view's grid at the quality's
+   size for this render size (made anew, its history dropped, when that changes); the apply pass's pipeline in the
+   frame's form (scene views, FSR 3's reactive mask, or plain). */
+static bool btbh_gpu_scene_ensure_volumes(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneFrameSetup *setup,
+    const char *post_vertex_shader_path,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    uint32_t render_width,
+    uint32_t render_height,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
+    SDL_GPUDevice *device = window->device->gpu;
+    if (volumes->linear_sampler == NULL || volumes->nearest_sampler == NULL || volumes->compare_sampler == NULL) {
+        SDL_GPUSamplerCreateInfo sampler_info;
+        SDL_zero(sampler_info);
+        sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
+        sampler_info.mag_filter = SDL_GPU_FILTER_LINEAR;
+        sampler_info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        if (volumes->linear_sampler == NULL) {
+            volumes->linear_sampler = SDL_CreateGPUSampler(device, &sampler_info);
+        }
+        sampler_info.enable_compare = true;
+        sampler_info.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+        if (volumes->compare_sampler == NULL) {
+            volumes->compare_sampler = SDL_CreateGPUSampler(device, &sampler_info);
+        }
+        sampler_info.enable_compare = false;
+        sampler_info.min_filter = SDL_GPU_FILTER_NEAREST;
+        sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
+        if (volumes->nearest_sampler == NULL) {
+            volumes->nearest_sampler = SDL_CreateGPUSampler(device, &sampler_info);
+        }
+        if (volumes->linear_sampler == NULL || volumes->nearest_sampler == NULL || volumes->compare_sampler == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return false;
+        }
+    }
+    if (volumes->fallback_field == NULL) {
+        SDL_GPUTextureCreateInfo info;
+        SDL_zero(info);
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = 1u;
+        info.height = 1u;
+        info.layer_count_or_depth = 1u;
+        info.num_levels = 1u;
+        volumes->fallback_field = SDL_CreateGPUTexture(device, &info);
+        if (volumes->fallback_field == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return false;
+        }
+    }
+    const bool grid = setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (volumes->fallback_history == NULL) {
+        /* (The grid's history before it has one, and the IN_VOLUMES variants' grid slot without a grid.) */
+        const uint32_t one[3] = {1u, 1u, 1u};
+        volumes->fallback_history =
+            btbh_gpu_scene_volume_texture(device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, one, false);
+        if (volumes->fallback_history == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return false;
+        }
+    }
+    if (grid) {
+        if (volumes->fallback_shadow == NULL) {
+            SDL_GPUTextureCreateInfo info;
+            SDL_zero(info);
+            info.type = SDL_GPU_TEXTURETYPE_2D;
+            info.format = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
+            info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+            info.width = 1u;
+            info.height = 1u;
+            info.layer_count_or_depth = 1u;
+            info.num_levels = 1u;
+            volumes->fallback_shadow = SDL_CreateGPUTexture(device, &info);
+        }
+        if (volumes->fallback_shadow == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return false;
+        }
+        if (volumes->froxel_pipeline == NULL) {
+            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, "production_volume_froxel.comp", shader_format,
+                    path, report)) {
+                return false;
+            }
+            volumes->froxel_pipeline = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, 6u, 1u,
+                3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, report);
+            if (volumes->froxel_pipeline == NULL) {
+                return false;
+            }
+        }
+        if (volumes->integrate_pipeline == NULL) {
+            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, "production_volume_integrate.comp",
+                    shader_format, path, report)) {
+                return false;
+            }
+            volumes->integrate_pipeline = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, 2u, 0u,
+                2u, BTBH_VOLUME_INTEGRATE_GROUP, BTBH_VOLUME_INTEGRATE_GROUP, 1u, report);
+            if (volumes->integrate_pipeline == NULL) {
+                return false;
+            }
+        }
+        if (volumes->record_buffer == NULL) {
+            SDL_GPUBufferCreateInfo info;
+            SDL_zero(info);
+            info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+            info.size = (uint32_t)sizeof(volumes->records);
+            volumes->record_buffer = SDL_CreateGPUBuffer(device, &info);
+        }
+        if (volumes->record_transfer == NULL) {
+            SDL_GPUTransferBufferCreateInfo info;
+            SDL_zero(info);
+            info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            info.size = (uint32_t)sizeof(volumes->records);
+            volumes->record_transfer = SDL_CreateGPUTransferBuffer(device, &info);
+        }
+        if (volumes->record_buffer == NULL || volumes->record_transfer == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return false;
+        }
+        uint32_t size[3];
+        btbh_volume_grid_size(&window->volumes, setup->volume_quality, render_width, render_height, size);
+        const uint32_t view_count = SDL_min(SDL_max(setup->volume_view_count, 1u), BTBH_GPU_SCENE_MAX_VIEWS);
+        for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+            BTBHGPUSceneVolumeView *view = &volumes->views[view_index];
+            if (view->scatter != NULL && memcmp(view->grid, size, sizeof(size)) != 0) {
+                btbh_gpu_scene_release_volume_view(device, view);
+            }
+            if (view->scatter == NULL) {
+                view->scatter =
+                    btbh_gpu_scene_volume_texture(device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, size, true);
+                view->emission =
+                    btbh_gpu_scene_volume_texture(device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, size, true);
+                view->visibility[0] =
+                    btbh_gpu_scene_volume_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, size, true);
+                view->visibility[1] =
+                    btbh_gpu_scene_volume_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, size, true);
+                view->integrated =
+                    btbh_gpu_scene_volume_texture(device, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, size, true);
+                view->local = btbh_gpu_scene_volume_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, size, true);
+                memcpy(view->grid, size, sizeof(size));
+                view->visibility_index = 0u;
+                view->history_valid = false;
+                if (view->scatter == NULL || view->emission == NULL || view->visibility[0] == NULL ||
+                    view->visibility[1] == NULL || view->integrated == NULL || view->local == NULL) {
+                    btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+                    btbh_gpu_scene_release_volume_view(device, view);
+                    return false;
+                }
+            }
+        }
+    }
+    const uint32_t form = setup->views_clipped
+        ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS
+        : (grid && setup->temporal_active
+            ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE
+            : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
+    SDL_GPUGraphicsPipeline **pipeline = grid ? &volumes->apply_pipelines[form] : &volumes->analytic_pipelines[form];
+    if (*pipeline == NULL) {
+        const bool views = form == (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS;
+        const bool reactive = form == (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE;
+        char vertex_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+        const char *apply_vertex_path = post_vertex_shader_path;
+        if (views) {
+            char view_name[128];
+            (void)snprintf(view_name, sizeof(view_name), "production_post_view.vert.%s",
+                shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+            if (!btbh_gpu_scene_sibling_path(post_vertex_shader_path, view_name, vertex_path)) {
+                btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "The volumes' shader path is too long");
+                return false;
+            }
+            apply_vertex_path = vertex_path;
+        }
+        const char *stem = !grid
+            ? "production_volume_analytic.frag"
+            : (reactive ? "production_volume_apply_reactive.frag" : "production_volume_apply.frag");
+        if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, stem, shader_format, path, report) ||
+            !btbh_gpu_scene_volume_apply_pipeline(window, apply_vertex_path, views ? 1u : 0u, path,
+                !grid ? 5u : (reactive ? 3u : 2u), reactive, shader_format, pipeline, report)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The Halton sequence's n-th value in a base (the lighting sample's jitter). */
+static float btbh_gpu_scene_volume_halton(uint64_t index, uint32_t base) {
+    float fraction = 1.0f;
+    float result = 0.0f;
+    uint64_t value = index;
+    while (value > 0u) {
+        fraction /= (float)base;
+        result += fraction * (float)(value % base);
+        value /= base;
+    }
+    return result;
+}
+
+/* What one frame's volumes draw, worked out by btbh_gpu_scene_pack_volumes: the views that draw them (view_mask's bits;
+   a view that isn't perspective, or whose near distance reaches past far, draws none) and the report's numbers. */
+typedef struct BTBHGPUSceneVolumeFrame {
+    uint32_t view_mask;
+    uint32_t drawn;
+    uint32_t culled;
+    bool history_reset;
+    bool orthographic;
+} BTBHGPUSceneVolumeFrame;
+
+/* Each view's records (the window's volumes, culled by its grid, with their froxel boxes) and blocks, from the window's
+   setting, the call's lighting (the sun, the sky, the clouds) and each view's (its lamps and point lights, its sun
+   map's matrix). */
+static void btbh_gpu_scene_pack_volumes(
+    BTBHGPUWindow *window,
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneView *views,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUScenePost *post,
+    uint32_t render_width,
+    uint32_t render_height,
+    BTBHGPUSceneVolumeFrame *frame
+) {
+    const BTBHGPUSceneVolumes *setting = &window->volumes;
+    BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
+    SDL_zerop(frame);
+    const bool grid = setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    const bool no_temporal = (setting->flags & BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL) != 0u;
+    uint32_t size[3];
+    btbh_volume_grid_size(setting, setup->volume_quality, render_width, render_height, size);
+    const uint32_t octaves = btbh_volume_octaves(setup->volume_quality);
+    float jitter[3] = {0.0f, 0.0f, 0.0f};
+    if (!no_temporal) {
+        const uint64_t index = (volumes->frame_index % 64u) + 1u;
+        jitter[0] = btbh_gpu_scene_volume_halton(index, 2u) - 0.5f;
+        jitter[1] = btbh_gpu_scene_volume_halton(index, 3u) - 0.5f;
+        jitter[2] = btbh_gpu_scene_volume_halton(index, 5u) - 0.5f;
+    }
+    BTBHVolumeFieldUniforms fields[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        btbh_volume_pack_field(&setting->fields[index], &fields[index]);
+    }
+    float sky[3];
+    btbh_volume_sky(lighting, sky);
+    const float sky_scale = setting->sky_scale > 0.0f ? setting->sky_scale : 1.0f;
+    const float local_scale = setting->local_light_scale > 0.0f ? setting->local_light_scale : 1.0f;
+    const float cap = setting->maximum_opacity > 0.0f ? setting->maximum_opacity : 1.0f;
+    const float blend = setting->temporal_blend > 0.0f ? setting->temporal_blend : BTBH_VOLUME_DEFAULT_BLEND;
+    uint8_t drawn_anywhere[BTBH_GPU_SCENE_MAX_VOLUMES];
+    SDL_zeroa(drawn_anywhere);
+    uint32_t record_cursor = 0u;
+    SDL_zeroa(volumes->in_uniforms);
+    for (uint32_t view_index = 0u; view_index < view_count && view_index < BTBH_GPU_SCENE_MAX_VIEWS; ++view_index) {
+        volumes->record_first[view_index] = record_cursor;
+        volumes->record_count[view_index] = 0u;
+        const float *view_projection = views[view_index].view_projection;
+        float inverse[16];
+        if (!btbh_volume_perspective(view_projection) ||
+            !btbh_gpu_scene_invert_matrix4(view_projection, inverse)) {
+            frame->orthographic = true;
+            continue;
+        }
+        const float near_distance = setting->near_distance > 0.0f
+            ? setting->near_distance
+            : btbh_volume_camera_near(inverse, view_projection);
+        if (!(near_distance > 0.0f) || !(setting->far_distance > near_distance)) {
+            continue;
+        }
+        const float depth[4] = {
+            near_distance,
+            setting->far_distance,
+            btbh_volume_curve(near_distance, setting->far_distance, setting->slice_curve),
+            blend,
+        };
+        frame->view_mask |= 1u << view_index;
+        BTBHGPUSceneVolumeView *view = &volumes->views[view_index];
+        const BTBHGPUSceneViewFrame *view_frame = &view_frames[view_index];
+        const BTBHGPUSceneLighting *view_lighting = view_frame->lighting;
+        if (grid) {
+            for (uint32_t index = 0u; index < setting->volume_count; ++index) {
+                const BTBHGPUSceneVolume *volume = &window->volume_list[index];
+                if (!btbh_volume_counts(volume)) {
+                    continue;
+                }
+                uint32_t low = 0u;
+                uint32_t high = 0u;
+                if (!btbh_volume_box(volume, view_projection, size, depth, &low, &high)) {
+                    continue;
+                }
+                BTBHVolumeRecord *record = &volumes->records[record_cursor];
+                btbh_volume_pack_record(volume, record);
+                record->info[2] = low;
+                record->info[3] = high;
+                record_cursor += 1u;
+                volumes->record_count[view_index] += 1u;
+                drawn_anywhere[index] = 1u;
+            }
+            /* The history: the last frame's grid at this size and these slices, unbroken. */
+            const bool history_valid =
+                !no_temporal &&
+                view->history_valid &&
+                post->temporal_reset == 0u &&
+                (views[view_index].flags & BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET) == 0u &&
+                btbh_volume_same_slices(view->previous_depth, depth);
+            if (!history_valid) {
+                frame->history_reset = true;
+            }
+            BTBHVolumeFroxelUniforms *u = &volumes->froxel_uniforms[view_index];
+            SDL_zerop(u);
+            memcpy(u->inverse_view_projection, inverse, sizeof(inverse));
+            memcpy(u->view_projection, view_projection, sizeof(u->view_projection));
+            memcpy(u->previous_view_projection, history_valid ? view->previous_view_projection : view_projection,
+                sizeof(u->previous_view_projection));
+            memcpy(u->camera_position, views[view_index].position, sizeof(float) * 3u);
+            u->camera_position[3] = history_valid ? 1.0f : 0.0f;
+            u->grid[0] = size[0];
+            u->grid[1] = size[1];
+            u->grid[2] = size[2];
+            u->grid[3] = volumes->record_count[view_index];
+            u->controls[0] = volumes->record_first[view_index];
+            u->controls[1] = octaves;
+            /* (The kept visibility's dither, by the frame.) */
+            u->controls[3] = (uint32_t)(volumes->frame_index & 0xffffu);
+            const bool shadow = lighting->directional_shadow_enabled != 0u && setup->shadow_enabled[0] != 0u &&
+                view_frame->sun_map != NULL && view_frame->sun_matrix != NULL;
+            u->controls[2] = (no_temporal ? BTBH_VOLUME_CONTROL_NO_TEMPORAL : 0u) |
+                ((setting->flags & BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT) != 0u ? BTBH_VOLUME_CONTROL_GLOBAL_UNLIT : 0u) |
+                (shadow ? BTBH_VOLUME_CONTROL_SHADOW : 0u) |
+                (setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH ? BTBH_VOLUME_CONTROL_FOUR_TAPS : 0u);
+            memcpy(u->depth, depth, sizeof(depth));
+            memcpy(u->jitter, jitter, sizeof(jitter));
+            memcpy(u->global_albedo_density, setting->global_albedo, sizeof(setting->global_albedo));
+            u->global_albedo_density[3] = setting->global_density;
+            memcpy(u->global_emission_g, setting->global_emission, sizeof(setting->global_emission));
+            u->global_emission_g[3] = setting->global_phase_g;
+            u->height[0] = setting->height_density;
+            u->height[1] = setting->height_base;
+            u->height[2] = setting->height_falloff;
+            u->scales[0] = sky_scale;
+            u->scales[1] = local_scale;
+            u->scales[2] = SDL_max(lighting->point_light_ceiling, 0.0f);
+            memcpy(u->fields, fields, sizeof(fields));
+            u->sun_direction_energy[0] = lighting->directional_x;
+            u->sun_direction_energy[1] = lighting->directional_y;
+            u->sun_direction_energy[2] = lighting->directional_z;
+            u->sun_direction_energy[3] = lighting->directional_energy;
+            u->sun_color[0] = lighting->directional_red;
+            u->sun_color[1] = lighting->directional_green;
+            u->sun_color[2] = lighting->directional_blue;
+            if (shadow) {
+                memcpy(u->sun_shadow_matrix, view_frame->sun_matrix, sizeof(u->sun_shadow_matrix));
+                u->shadow_controls[0] = 1.0f / (float)SDL_max(runtime->directional_shadow_width, 1u);
+                u->shadow_controls[1] = 1.0f / (float)SDL_max(runtime->directional_shadow_height, 1u);
+            }
+            u->cloud_controls[0] = lighting->cloud_offset[0];
+            u->cloud_controls[1] = lighting->cloud_offset[1];
+            u->cloud_controls[2] = lighting->cloud_frequency;
+            u->cloud_controls[3] = lighting->cloud_strength;
+            u->cloud_shape[0] = lighting->cloud_coverage;
+            u->cloud_shape[1] = lighting->cloud_softness;
+            u->cloud_shape[2] = lighting->cloud_height;
+            memcpy(u->sky, sky, sizeof(sky));
+            const uint32_t lamp_count = SDL_min(view_lighting->lamp_count, BTBH_GPU_SCENE_MAX_LAMPS);
+            u->lamp_controls[0] = (float)lamp_count;
+            u->lamp_controls[1] = view_lighting->lamp_core_radius;
+            if (lamp_count > 0u) {
+                memcpy(u->lamp_position_reach, view_lighting->lamp_position_reach, sizeof(float) * 4u * lamp_count);
+                memcpy(u->lamp_color_energy, view_lighting->lamp_color_energy, sizeof(float) * 4u * lamp_count);
+            }
+            const uint32_t point_count = SDL_min(view_lighting->point_light_count, (uint32_t)BTBH_GPU_SCENE_POINT_LIGHTS);
+            u->point_controls[0] = (float)point_count;
+            for (uint32_t light = 0u; light < point_count; ++light) {
+                memcpy(u->point_lights[light * 2u], &view_lighting->point_lights[light][0], 4u * sizeof(float));
+                memcpy(u->point_lights[light * 2u + 1u], &view_lighting->point_lights[light][4], 4u * sizeof(float));
+            }
+            BTBHVolumeIntegrateUniforms *integrate = &volumes->integrate_uniforms[view_index];
+            SDL_zerop(integrate);
+            memcpy(integrate->inverse_view_projection, inverse, sizeof(inverse));
+            memcpy(integrate->view_projection, view_projection, sizeof(integrate->view_projection));
+            memcpy(integrate->grid, u->grid, sizeof(integrate->grid));
+            memcpy(integrate->depth, depth, sizeof(depth));
+            BTBHVolumeApplyUniforms *apply = &volumes->apply_uniforms[view_index];
+            SDL_zerop(apply);
+            memcpy(apply->inverse_view_projection, inverse, sizeof(inverse));
+            memcpy(apply->grid, u->grid, sizeof(apply->grid));
+            memcpy(apply->depth, depth, sizeof(depth));
+            apply->depth[3] = cap;
+            apply->controls[0] = setting->reactive_scale;
+        } else {
+            BTBHVolumeAnalyticUniforms *a = &volumes->analytic_uniforms[view_index];
+            SDL_zerop(a);
+            memcpy(a->inverse_view_projection, inverse, sizeof(inverse));
+            memcpy(a->camera_position, views[view_index].position, sizeof(float) * 3u);
+            a->camera_position[3] = cap;
+            a->depth[0] = near_distance;
+            a->depth[1] = setting->far_distance;
+            memcpy(a->global_albedo_density, setting->global_albedo, sizeof(setting->global_albedo));
+            a->global_albedo_density[3] = setting->global_density;
+            memcpy(a->global_emission_g, setting->global_emission, sizeof(setting->global_emission));
+            a->global_emission_g[3] = setting->global_phase_g;
+            a->height[0] = setting->height_density;
+            a->height[1] = setting->height_base;
+            a->height[2] = setting->height_falloff;
+            a->height[3] = (setting->flags & BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT) != 0u ? 1.0f : 0.0f;
+            a->scales[0] = sky_scale;
+            memcpy(a->fields, fields, sizeof(fields));
+            a->sun_direction_energy[0] = lighting->directional_x;
+            a->sun_direction_energy[1] = lighting->directional_y;
+            a->sun_direction_energy[2] = lighting->directional_z;
+            a->sun_direction_energy[3] = lighting->directional_energy;
+            a->sun_color[0] = lighting->directional_red;
+            a->sun_color[1] = lighting->directional_green;
+            a->sun_color[2] = lighting->directional_blue;
+            memcpy(a->sky, sky, sizeof(sky));
+            a->controls[0] = octaves;
+        }
+        /* RFC 0019: the IN_VOLUMES variants' block (its blend set per batch): the mode, the grid's mapping and slices,
+           1 / the render size, the cap, and the analytic media (their matrix and camera in every mode). */
+        BTBHVolumeInUniforms *in = &volumes->in_uniforms[view_index];
+        in->frame[0] = setup->volume_in_mode;
+        in->frame[2] = size[2];
+        in->grid[0] = depth[0];
+        in->grid[1] = depth[1];
+        in->grid[2] = depth[2];
+        in->pixel[0] = 1.0f / (float)SDL_max(render_width, 1u);
+        in->pixel[1] = 1.0f / (float)SDL_max(render_height, 1u);
+        in->pixel[2] = cap;
+        if (grid) {
+            memcpy(in->analytic.inverse_view_projection, inverse, sizeof(inverse));
+            memcpy(in->analytic.camera_position, views[view_index].position, sizeof(float) * 3u);
+            in->analytic.camera_position[3] = cap;
+            in->analytic.depth[0] = near_distance;
+            in->analytic.depth[1] = setting->far_distance;
+        } else {
+            in->analytic = volumes->analytic_uniforms[view_index];
+        }
+    }
+    for (uint32_t index = 0u; index < setting->volume_count; ++index) {
+        if (drawn_anywhere[index] != 0u) {
+            frame->drawn += 1u;
+        } else {
+            frame->culled += 1u;
+        }
+    }
+}
+
+/* A field's texture for the passes (its own or the fallback, never read without one). */
+static SDL_GPUTexture *btbh_gpu_scene_volume_field_texture(const BTBHGPUSceneVolumeRuntime *volumes,
+    const BTBHGPUTexture *texture) {
+    return texture != NULL && texture->texture != NULL ? texture->texture : volumes->fallback_field;
+}
+
+/* The grids: the records' upload, then per view drawing them the froxel pass and the integrate pass. False, with SDL's
+   error set, when a pass failed. */
+static bool btbh_gpu_scene_encode_volume_grids(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUWindow *window,
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    uint32_t view_mask
+) {
+    BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
+    SDL_GPUDevice *device = window->device->gpu;
+    uint32_t record_total = 0u;
+    for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+        if ((view_mask & (1u << view_index)) != 0u) {
+            record_total = SDL_max(record_total, volumes->record_first[view_index] + volumes->record_count[view_index]);
+        }
+    }
+    if (record_total > 0u) {
+        void *mapped = SDL_MapGPUTransferBuffer(device, volumes->record_transfer, true);
+        if (mapped == NULL) {
+            return false;
+        }
+        memcpy(mapped, volumes->records, sizeof(BTBHVolumeRecord) * record_total);
+        SDL_UnmapGPUTransferBuffer(device, volumes->record_transfer);
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+        if (copy == NULL) {
+            return false;
+        }
+        SDL_GPUTransferBufferLocation source;
+        SDL_zero(source);
+        source.transfer_buffer = volumes->record_transfer;
+        SDL_GPUBufferRegion destination;
+        SDL_zero(destination);
+        destination.buffer = volumes->record_buffer;
+        destination.size = (uint32_t)(sizeof(BTBHVolumeRecord) * record_total);
+        SDL_UploadToGPUBuffer(copy, &source, &destination, true);
+        SDL_EndGPUCopyPass(copy);
+    }
+    const BTBHGPUSceneVolumes *setting = &window->volumes;
+    for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+        if ((view_mask & (1u << view_index)) == 0u) {
+            continue;
+        }
+        BTBHGPUSceneVolumeView *view = &volumes->views[view_index];
+        const BTBHVolumeFroxelUniforms *u = &volumes->froxel_uniforms[view_index];
+        const uint32_t write = 1u - view->visibility_index;
+        SDL_InsertGPUDebugLabel(command, view_index == 0u ? "BTBH Volume Froxels" : "BTBH Volume Froxels View 1");
+        SDL_GPUStorageTextureReadWriteBinding outputs[3];
+        SDL_zeroa(outputs);
+        outputs[0].texture = view->scatter;
+        outputs[0].cycle = true;
+        outputs[1].texture = view->emission;
+        outputs[1].cycle = true;
+        outputs[2].texture = view->visibility[write];
+        outputs[2].cycle = true;
+        SDL_GPUComputePass *pass = SDL_BeginGPUComputePass(command, outputs, 3u, NULL, 0u);
+        if (pass == NULL) {
+            return false;
+        }
+        SDL_GPUTextureSamplerBinding samplers[6];
+        SDL_zeroa(samplers);
+        for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
+            samplers[field * 2u].texture = btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].texture);
+            samplers[field * 2u].sampler = volumes->linear_sampler;
+            samplers[field * 2u + 1u].texture =
+                btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].previous_texture);
+            samplers[field * 2u + 1u].sampler = volumes->linear_sampler;
+        }
+        samplers[4].texture =
+            u->camera_position[3] > 0.5f ? view->visibility[view->visibility_index] : volumes->fallback_history;
+        samplers[4].sampler = volumes->linear_sampler;
+        samplers[5].texture = (u->controls[2] & BTBH_VOLUME_CONTROL_SHADOW) != 0u
+            ? view_frames[view_index].sun_map
+            : volumes->fallback_shadow;
+        samplers[5].sampler = volumes->compare_sampler;
+        SDL_BindGPUComputePipeline(pass, volumes->froxel_pipeline);
+        SDL_BindGPUComputeSamplers(pass, 0u, samplers, 6u);
+        SDL_BindGPUComputeStorageBuffers(pass, 0u, &volumes->record_buffer, 1u);
+        SDL_PushGPUComputeUniformData(command, 0u, u, (uint32_t)sizeof(*u));
+        SDL_DispatchGPUCompute(
+            pass,
+            (u->grid[0] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP,
+            (u->grid[1] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP,
+            (u->grid[2] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP
+        );
+        SDL_EndGPUComputePass(pass);
+        SDL_InsertGPUDebugLabel(command, view_index == 0u ? "BTBH Volume Integrate" : "BTBH Volume Integrate View 1");
+        SDL_GPUStorageTextureReadWriteBinding integrated[2];
+        SDL_zeroa(integrated);
+        integrated[0].texture = view->integrated;
+        integrated[0].cycle = true;
+        integrated[1].texture = view->local;
+        integrated[1].cycle = true;
+        pass = SDL_BeginGPUComputePass(command, integrated, 2u, NULL, 0u);
+        if (pass == NULL) {
+            return false;
+        }
+        SDL_GPUTextureSamplerBinding inputs[2];
+        SDL_zeroa(inputs);
+        inputs[0].texture = view->scatter;
+        inputs[0].sampler = volumes->nearest_sampler;
+        inputs[1].texture = view->emission;
+        inputs[1].sampler = volumes->nearest_sampler;
+        SDL_BindGPUComputePipeline(pass, volumes->integrate_pipeline);
+        SDL_BindGPUComputeSamplers(pass, 0u, inputs, 2u);
+        const BTBHVolumeIntegrateUniforms *integrate = &volumes->integrate_uniforms[view_index];
+        SDL_PushGPUComputeUniformData(command, 0u, integrate, (uint32_t)sizeof(*integrate));
+        SDL_DispatchGPUCompute(
+            pass,
+            (integrate->grid[0] + BTBH_VOLUME_INTEGRATE_GROUP - 1u) / BTBH_VOLUME_INTEGRATE_GROUP,
+            (integrate->grid[1] + BTBH_VOLUME_INTEGRATE_GROUP - 1u) / BTBH_VOLUME_INTEGRATE_GROUP,
+            1u
+        );
+        SDL_EndGPUComputePass(pass);
+    }
+    return true;
+}
+
+/* The apply pass over `target` (the opaque picture, before the transparent pass): each view drawing volumes, clipped to
+   its half for scene views; FSR 3's reactive mask cleared and written first when `reactive` (the transparent pass then
+   loads it). False, with SDL's error set, when the pass failed. */
+static bool btbh_gpu_scene_encode_volume_apply(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUWindow *window,
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneFrameSetup *setup,
+    SDL_GPUTexture *target,
+    bool reactive,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    uint32_t view_mask
+) {
+    BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
+    const bool grid = setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    const uint32_t form = setup->views_clipped
+        ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS
+        : (reactive ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
+    SDL_GPUGraphicsPipeline *pipeline = grid ? volumes->apply_pipelines[form] : volumes->analytic_pipelines[form];
+    SDL_InsertGPUDebugLabel(command, setup->views_clipped ? "BTBH Volume Apply Views" : "BTBH Volume Apply");
+    SDL_GPUColorTargetInfo targets[2];
+    SDL_zeroa(targets);
+    targets[0].texture = target;
+    targets[0].load_op = SDL_GPU_LOADOP_LOAD;
+    targets[0].store_op = SDL_GPU_STOREOP_STORE;
+    targets[1].texture = runtime->reactive_texture;
+    targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
+    targets[1].store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, targets, reactive ? 2u : 1u, NULL);
+    if (pass == NULL) {
+        return false;
+    }
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    const BTBHGPUSceneVolumes *setting = &window->volumes;
+    for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+        if ((view_mask & (1u << view_index)) == 0u) {
+            continue;
+        }
+        SDL_GPUTextureSamplerBinding samplers[5];
+        SDL_zeroa(samplers);
+        samplers[0].texture = runtime->depth_texture;
+        samplers[0].sampler = volumes->nearest_sampler;
+        uint32_t sampler_count = 1u;
+        if (grid) {
+            samplers[1].texture = volumes->views[view_index].integrated;
+            samplers[1].sampler = volumes->linear_sampler;
+            samplers[2].texture = volumes->views[view_index].local;
+            samplers[2].sampler = volumes->linear_sampler;
+            sampler_count = reactive ? 3u : 2u;
+        } else {
+            for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
+                samplers[1u + field * 2u].texture =
+                    btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].texture);
+                samplers[1u + field * 2u].sampler = volumes->linear_sampler;
+                samplers[2u + field * 2u].texture =
+                    btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].previous_texture);
+                samplers[2u + field * 2u].sampler = volumes->linear_sampler;
+            }
+            sampler_count = 5u;
+        }
+        SDL_BindGPUFragmentSamplers(pass, 0u, samplers, sampler_count);
+        /* The pixels this view owns (btbh_volume_owner_keeps): with two views the one whose half's plane gives the pixel
+           the larger signed distance, the first on a tie, from both views' planes in view order (so that both draws make
+           the same sums and exactly one keeps each pixel, whatever the pair); one view its own half. The hardware clip
+           below is widened by a quarter pixel and only bounds the triangle. */
+        float owner_first[4] = {0.0f, 0.0f, 0.0f, (float)view_index};
+        float owner_second[4] = {0.0f, 0.0f, 0.0f, view_count > 1u ? 1.0f : 0.0f};
+        if (setup->views_clipped) {
+            SDL_PushGPUVertexUniformData(command, 0u, view_frames[view_index].clip_plane,
+                (uint32_t)sizeof(view_frames[view_index].clip_plane));
+            owner_first[0] = view_frames[0].uv_plane[1];
+            owner_first[1] = view_frames[0].uv_plane[2];
+            owner_first[2] = view_frames[0].view->clip[2];
+            if (view_count > 1u) {
+                owner_second[0] = view_frames[1].uv_plane[1];
+                owner_second[1] = view_frames[1].uv_plane[2];
+                owner_second[2] = view_frames[1].view->clip[2];
+            }
+        } else {
+            owner_second[3] = 0.0f;
+        }
+        if (grid) {
+            BTBHVolumeApplyUniforms apply = volumes->apply_uniforms[view_index];
+            memcpy(apply.owner_first, owner_first, sizeof(owner_first));
+            memcpy(apply.owner_second, owner_second, sizeof(owner_second));
+            SDL_PushGPUFragmentUniformData(command, 0u, &apply, (uint32_t)sizeof(apply));
+        } else {
+            BTBHVolumeAnalyticUniforms analytic = volumes->analytic_uniforms[view_index];
+            memcpy(analytic.owner_first, owner_first, sizeof(owner_first));
+            memcpy(analytic.owner_second, owner_second, sizeof(owner_second));
+            SDL_PushGPUFragmentUniformData(command, 0u, &analytic, (uint32_t)sizeof(analytic));
+        }
+        SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+    }
+    SDL_EndGPURenderPass(pass);
+    return true;
+}
+
+/* After a frame of the window's: each view that drew its grid keeps its sun visibility as the next frame's history (the
+   camera, the slices); every other view's history is dropped. */
+static void btbh_gpu_scene_finish_volumes(
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneView *views,
+    uint32_t view_mask
+) {
+    BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
+    const bool grid = setup->volumes_active && setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    for (uint32_t view_index = 0u; view_index < BTBH_GPU_SCENE_MAX_VIEWS; ++view_index) {
+        BTBHGPUSceneVolumeView *view = &volumes->views[view_index];
+        if (!grid || (view_mask & (1u << view_index)) == 0u || view->scatter == NULL) {
+            view->history_valid = false;
+            continue;
+        }
+        view->visibility_index = 1u - view->visibility_index;
+        view->history_valid = true;
+        memcpy(view->previous_view_projection, views[view_index].view_projection,
+            sizeof(view->previous_view_projection));
+        memcpy(view->previous_depth, volumes->froxel_uniforms[view_index].depth, sizeof(view->previous_depth));
+    }
+    if (setup->volumes_active) {
+        volumes->frame_index += 1u;
+    }
+}
+
 static bool btbh_gpu_scene_ensure_frame_targets(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -11464,6 +12637,18 @@ static bool btbh_gpu_scene_ensure_frame_targets(
         /* RFC 0018: the offset field and the distortion's pipelines. */
         (!setup->distortion_active ||
          btbh_gpu_scene_ensure_distortion(
+             window,
+             setup,
+             post_vertex_shader_path,
+             post_fragment_shader_path,
+             shader_format,
+             render_width,
+             render_height,
+             report
+         )) &&
+        /* RFC 0019: the volumes' pipelines, grids and buffers. */
+        (!setup->volumes_active ||
+         btbh_gpu_scene_ensure_volumes(
              window,
              setup,
              post_vertex_shader_path,
@@ -11747,6 +12932,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     if (!frame_prepared) {
         return report->result;
     }
+    setup.volume_view_count = view_count;
     BTBHGPUSceneTelemetryReport *telemetry =
         &window->scene_telemetry;
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
@@ -12715,6 +13901,37 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     if (views_clipped) {
         scene_distance_ready = scene_distance_ready && view_distance_ready;
     }
+    /* RFC 0019: the volumes' grids (each view's records and blocks, the froxel and integrate passes), after the shadow
+       maps; the apply pass lays them over the opaque picture before the transparent pass. */
+    BTBHGPUSceneVolumeFrame volume_frame;
+    SDL_zero(volume_frame);
+    const uint64_t volume_started_ticks = SDL_GetTicksNS();
+    if (setup.volumes_active) {
+        btbh_gpu_scene_pack_volumes(window, runtime, &setup, views, view_frames, view_count, lighting, post,
+            render_width, render_height, &volume_frame);
+        if (volume_frame.view_mask == 0u) {
+            setup.volumes_active = false;
+        }
+    }
+    const bool volumes_active = setup.volumes_active;
+    /* RFC 0019: how this frame's IN_VOLUMES batches take them (none when no view draws volumes). */
+    const uint8_t volume_in_mode = volumes_active ? setup.volume_in_mode : (uint8_t)BTBH_VOLUME_IN_NONE;
+    if (volumes_active && setup.volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW) {
+        if (!btbh_gpu_scene_encode_volume_grids(command, window, runtime, view_frames, view_count,
+                volume_frame.view_mask)) {
+            btbh_gpu_scene_cancel_submission(window, command);
+            free(bone_offsets);
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return report->result;
+        }
+        if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_VOLUME, report)) {
+            free(bone_offsets);
+            return report->result;
+        }
+    }
+    double volume_encode_milliseconds = (double)(SDL_GetTicksNS() - volume_started_ticks) / 1000000.0;
+    /* RFC 0019: the apply pass wrote FSR 3's reactive mask (the transparent pass then loads it). */
+    bool volume_reactive_written = false;
     /* A target view's rect (since 0.15.0) for the passes at the render size, at half of it (the SSAO's and the
        HBAO's) and at the output size (the upscalers'); all NULL without one. The shadow maps are never limited. */
     SDL_Rect render_scissor_rect;
@@ -13211,6 +14428,29 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 return report->result;
             }
         }
+        if (transparency_phase == 1u && volumes_active) {
+            /* RFC 0019: the volumes over the opaque picture (the distance pass's time stays the transparent group's). */
+            if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_TRANSPARENT, report)) {
+                free(bone_offsets);
+                return report->result;
+            }
+            const uint64_t apply_started_ticks = SDL_GetTicksNS();
+            const bool volume_reactive =
+                temporal_active && setup.volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+            if (!btbh_gpu_scene_encode_volume_apply(command, window, runtime, &setup, radiance_cascades_post_input,
+                    volume_reactive, view_frames, view_count, volume_frame.view_mask)) {
+                btbh_gpu_scene_cancel_submission(window, command);
+                free(bone_offsets);
+                btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+                return report->result;
+            }
+            volume_reactive_written = volume_reactive;
+            volume_encode_milliseconds += (double)(SDL_GetTicksNS() - apply_started_ticks) / 1000000.0;
+            if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_VOLUME, report)) {
+                free(bone_offsets);
+                return report->result;
+            }
+        }
         if (refraction_phase) {
             if (!btbh_gpu_scene_ensure_refraction_target(
                     window,
@@ -13241,8 +14481,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         transparent_targets[0].load_op = SDL_GPU_LOADOP_LOAD;
         transparent_targets[0].store_op = SDL_GPU_STOREOP_STORE;
         transparent_targets[1].texture = runtime->reactive_texture;
-        /* The refraction pass adds to the transparent pass's reactive mask. */
-        transparent_targets[1].load_op = refraction_phase
+        /* The refraction pass adds to the transparent pass's reactive mask, and the transparent pass to the volumes'
+           (RFC 0019). */
+        transparent_targets[1].load_op = refraction_phase || volume_reactive_written
             ? SDL_GPU_LOADOP_LOAD
             : SDL_GPU_LOADOP_CLEAR;
         transparent_targets[1].store_op = SDL_GPU_STOREOP_STORE;
@@ -13627,6 +14868,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     pass,
                     batch->stencil_reference
                 );
+                /* RFC 0019: an IN_VOLUMES batch the lit particle or the fast unlit shader draws, on a frame whose views
+                   draw volumes, takes their _volumes variant. */
+                const bool batch_volume_variant =
+                    volume_in_mode != (uint8_t)BTBH_VOLUME_IN_NONE &&
+                    transparent_phase &&
+                    (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u &&
+                    ((!animated && btbh_gpu_particle_lit(batch)) ||
+                     btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit));
                 SDL_GPUGraphicsPipeline *model_pipeline =
                     *btbh_gpu_scene_pipeline_slot(
                         window->scene_runtime,
@@ -13639,7 +14888,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         animated,
                         batch,
                         stencil_variant,
-                        btbh_gpu_scene_batch_cover_variant(setup.cover, batch)
+                        btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
+                        batch_volume_variant
                     );
                 if (run_check) {
                     btbh_gpu_scene_run_verify_pipeline(run_verify, model_pipeline, bound_model_pipeline);
@@ -13721,6 +14971,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     batch->orm_texture != NULL
                         ? batch->orm_texture
                         : window->scene_runtime->fallback_texture;
+                SDL_GPUTextureSamplerBinding volume_bindings[5];
+                SDL_zeroa(volume_bindings);
                 if (btbh_gpu_particle_lit(batch)) {
                     /* RFC 0013: the lit particle's textures (production_particle_lit.frag's), and the pass's particle
                        block in fragment slot 1 when another batch's block took it since. */
@@ -13738,8 +14990,29 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         setup.particle_shadow_active,
                         view_frame->sun_map,
                         view_frame->spot_map,
-                        view_frame->transmittance_map
+                        view_frame->transmittance_map,
+                        volume_bindings,
+                        batch_volume_variant
+                            ? btbh_gpu_scene_volume_in_bindings(window, runtime, view_index, volume_in_mode,
+                                volume_bindings)
+                            : 0u
                     );
+                    if (batch_volume_variant) {
+                        BTBHVolumeInUniforms in_uniforms = runtime->volumes.in_uniforms[view_index];
+                        in_uniforms.frame[1] = btbh_gpu_scene_volume_in_blend(batch);
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            2u,
+                            &in_uniforms,
+                            (uint32_t)sizeof(in_uniforms),
+                            &btbh_gpu_scene_run_volume_in_layout
+                        );
+                        /* (Fragment slot 2 held the last table batch's entries: the next one pushes its own again.) */
+                        if (!run_check) {
+                            pushed_table = NULL;
+                        }
+                    }
                     if (!particle_frame_pushed) {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
@@ -13887,6 +15160,25 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             if (!run_check) {
                                 pushed_table = batch->world_detail_table;
                             }
+                        }
+                    }
+                    if (batch_fast_unlit && batch_volume_variant) {
+                        /* RFC 0019: the fast unlit IN_VOLUMES variant's textures after the dig mask, and its block. */
+                        bound_sampler_count += btbh_gpu_scene_volume_in_bindings(window, runtime, view_index,
+                            volume_in_mode, &samplers[bound_sampler_count]);
+                        BTBHVolumeInUniforms in_uniforms = runtime->volumes.in_uniforms[view_index];
+                        in_uniforms.frame[1] = btbh_gpu_scene_volume_in_blend(batch);
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            2u,
+                            &in_uniforms,
+                            (uint32_t)sizeof(in_uniforms),
+                            &btbh_gpu_scene_run_volume_in_layout
+                        );
+                        /* (Fragment slot 2 held the last table batch's entries: the next one pushes its own again.) */
+                        if (!run_check) {
+                            pushed_table = NULL;
                         }
                     }
                     btbh_gpu_scene_run_push_fragment_uniforms(
@@ -14969,6 +16261,36 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
 
     /* Only an unbroken run of temporal frames reprojects; any other frame restarts the history. */
     runtime->temporal_previous_valid = temporal_active;
+    /* RFC 0019: the volumes' histories, and the window's report (the window's frame only). */
+    if (output_width == 0u) {
+        btbh_gpu_scene_finish_volumes(runtime, &setup, views, volumes_active ? volume_frame.view_mask : 0u);
+        BTBHGPUSceneVolumeReport *volume_report = &window->volume_report;
+        SDL_zerop(volume_report);
+        if (volumes_active) {
+            uint32_t grid_size[3] = {0u, 0u, 0u};
+            btbh_volume_grid_size(&window->volumes, setup.volume_quality, render_width, render_height, grid_size);
+            volume_report->quality = setup.volume_quality;
+            volume_report->fallback_reason = setup.volume_fallback;
+            volume_report->grid_width = (uint16_t)grid_size[0];
+            volume_report->grid_height = (uint16_t)grid_size[1];
+            volume_report->grid_depth = (uint16_t)grid_size[2];
+            for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+                volume_report->view_count += (volume_frame.view_mask >> view_index) & 1u;
+            }
+            volume_report->volumes_drawn = volume_frame.drawn;
+            volume_report->volumes_culled = volume_frame.culled;
+            volume_report->history_reset =
+                setup.volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW && volume_frame.history_reset
+                    ? 1u
+                    : 0u;
+            volume_report->cpu_encode_milliseconds = volume_encode_milliseconds;
+        } else if (window->volumes_set && window->volumes.quality != (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_OFF) {
+            volume_report->fallback_reason = volume_frame.orthographic
+                ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC
+                : (radiance_cascades_debug_output ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW : 0u);
+            volume_report->volumes_culled = window->volumes.volume_count;
+        }
+    }
     /* RFC 0014: a clipped frame of views, drawn, leaves the cascades' history behind (the next frame that runs them
        starts a new one); a refused one, or a prewarm, keeps it. */
     if (setup.radiance_cascades_held_for_views) {
@@ -15329,6 +16651,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
         )) {
         return report->result;
     }
+    /* RFC 0019: the volumes' grids for the views given. */
+    setup.volume_view_count = views != NULL ? view_count : 1u;
     /* Which geometries are skinned, as the present finds them (the poses are sampled and dropped; no temporal
        palette is kept). */
     uint32_t *bone_offsets = NULL;
@@ -15583,6 +16907,150 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
         0u,
         report
     );
+}
+
+/* RFC 0019: whether a field texture is one the volumes take: a linear RGBA8 2D texture of this window. */
+static const char *btbh_gpu_scene_volume_texture_problem(const BTBHGPUWindow *window, const BTBHGPUTexture *texture) {
+    if (texture->owner != window) {
+        return "is not this window's";
+    }
+    if (texture->layer_count != 0u || texture->heights != NULL || texture->color_target ||
+        texture->format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM || texture->texture == NULL) {
+        return "is not a linear RGBA8 2D texture (btbh_gpu_window_texture_create_rgba8_ex, linear colour space)";
+    }
+    return NULL;
+}
+
+/* RFC 0019 (lit volumes, phase 1): btbh_gpu.h. */
+BTBHGPUResult btbh_gpu_window_scene_set_volumes(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneVolumes *volumes,
+    BTBHGPUSceneReport *report
+) {
+    char message[256];
+    message[0] = '\0';
+    if (window == NULL) {
+        (void)snprintf(message, sizeof(message), "Volumes: the window is NULL");
+    } else if (volumes != NULL && btbh_volume_check(volumes, message, sizeof(message))) {
+        for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT && message[0] == '\0'; ++index) {
+            const BTBHGPUSceneVolumeField *field = &volumes->fields[index];
+            const char *problem = NULL;
+            if (field->texture != NULL) {
+                problem = btbh_gpu_scene_volume_texture_problem(window, field->texture);
+                if (problem != NULL) {
+                    (void)snprintf(message, sizeof(message), "Volume field %u: texture %s", index, problem);
+                    break;
+                }
+            }
+            if (field->previous_texture != NULL) {
+                problem = btbh_gpu_scene_volume_texture_problem(window, field->previous_texture);
+                if (problem == NULL && (field->previous_texture->width != field->texture->width ||
+                        field->previous_texture->height != field->texture->height)) {
+                    problem = "is not of texture's size";
+                }
+                if (problem != NULL) {
+                    (void)snprintf(message, sizeof(message), "Volume field %u: previous_texture %s", index, problem);
+                    break;
+                }
+            }
+        }
+    }
+    if (message[0] != '\0') {
+        if (report != NULL) {
+            report->result = BTBH_GPU_INVALID_ARGUMENT;
+            (void)snprintf(report->message, sizeof(report->message), "%s", message);
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (volumes == NULL || volumes->quality == (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_OFF) {
+        window->volumes_set = false;
+        SDL_zero(window->volumes);
+    } else {
+        window->volumes = *volumes;
+        if (volumes->volume_count > 0u) {
+            (void)memcpy(window->volume_list, volumes->volumes, sizeof(*volumes->volumes) * volumes->volume_count);
+        }
+        window->volumes.volumes = window->volume_list;
+        window->volumes_set = true;
+    }
+    if (report != NULL) {
+        report->result = BTBH_GPU_OK;
+        report->message[0] = '\0';
+    }
+    return BTBH_GPU_OK;
+}
+
+BTBHGPUResult btbh_gpu_window_scene_volume_report(
+    BTBHGPUWindow *window,
+    BTBHGPUSceneVolumeReport *report
+) {
+    if (window == NULL || report == NULL) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    *report = window->volume_report;
+    return BTBH_GPU_OK;
+}
+
+/* RFC 0019: a texture going away leaves the window's volumes (btbh_gpu_texture_destroy): a field whose texture it is is
+   dropped from the setting; one whose previous_texture it is reads its texture alone from then on. */
+void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPUTexture *texture) {
+    if (window == NULL || texture == NULL) {
+        return;
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        BTBHGPUSceneVolumeField *field = &window->volumes.fields[index];
+        if (field->texture == texture) {
+            SDL_zerop(field);
+        } else if (field->previous_texture == texture) {
+            /* (The older write going first: the field reads texture alone.) */
+            field->previous_texture = NULL;
+        }
+    }
+}
+
+void btbh_gpu_window_scene_volume_textures(
+    BTBHGPUWindow *window,
+    uint32_t view,
+    SDL_GPUTexture **scatter,
+    SDL_GPUTexture **emission,
+    SDL_GPUTexture **integrated,
+    SDL_GPUTexture **local,
+    uint32_t grid[3]
+) {
+    BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
+    const BTBHGPUSceneVolumeView *volume_view =
+        runtime != NULL && view < BTBH_GPU_SCENE_MAX_VIEWS ? &runtime->volumes.views[view] : NULL;
+    *scatter = volume_view != NULL ? volume_view->scatter : NULL;
+    *emission = volume_view != NULL ? volume_view->emission : NULL;
+    *integrated = volume_view != NULL ? volume_view->integrated : NULL;
+    *local = volume_view != NULL ? volume_view->local : NULL;
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+        grid[axis] = volume_view != NULL ? volume_view->grid[axis] : 0u;
+    }
+}
+
+void btbh_gpu_window_scene_volume_blocks(
+    BTBHGPUWindow *window,
+    uint32_t view,
+    const BTBHVolumeFroxelUniforms **froxel,
+    const BTBHVolumeIntegrateUniforms **integrate,
+    const BTBHVolumeApplyUniforms **apply,
+    const BTBHVolumeAnalyticUniforms **analytic,
+    const BTBHVolumeRecord **records
+) {
+    BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
+    const bool ok = runtime != NULL && view < BTBH_GPU_SCENE_MAX_VIEWS;
+    *froxel = ok ? &runtime->volumes.froxel_uniforms[view] : NULL;
+    *integrate = ok ? &runtime->volumes.integrate_uniforms[view] : NULL;
+    *apply = ok ? &runtime->volumes.apply_uniforms[view] : NULL;
+    *analytic = ok ? &runtime->volumes.analytic_uniforms[view] : NULL;
+    *records = ok ? runtime->volumes.records : NULL;
+}
+
+SDL_GPUTexture *btbh_gpu_window_scene_color_texture(BTBHGPUWindow *window, SDL_GPUTextureFormat *format) {
+    BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
+    *format = runtime != NULL ? runtime->scene_color_format : SDL_GPU_TEXTUREFORMAT_INVALID;
+    return runtime != NULL ? runtime->scene_color_texture : NULL;
 }
 
 /* RFC 0014 (since 0.16.0): the present with views (btbh_gpu.h). */
@@ -17328,6 +18796,8 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 window->scene_runtime->refraction_texture
             );
         }
+        /* RFC 0019: the volumes' pipelines, grids and buffers. */
+        btbh_gpu_scene_release_volumes(device, &window->scene_runtime->volumes);
         /* RFC 0018: the offset field and the distortion's pipelines. */
         if (window->scene_runtime->distortion_field != NULL) {
             SDL_ReleaseGPUTexture(device, window->scene_runtime->distortion_field);
@@ -17675,6 +19145,21 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 }
             }
         }
+        if (window->scene_runtime->volume_pipelines != NULL) {
+            /* RFC 0019: the IN_VOLUMES variants'. */
+            for (uint32_t kind = 0u; kind < 3u; ++kind) {
+                btbh_gpu_scene_release_pipeline_array(
+                    device,
+                    &window->scene_runtime->volume_pipelines->unlit[kind][0][0][0][0][0][0][0],
+                    pipeline_count
+                );
+            }
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->volume_pipelines->lit_particle[0][0][0][0][0],
+                sizeof(window->scene_runtime->volume_pipelines->lit_particle) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
         if (window->scene_runtime->cover_pipelines != NULL) {
             for (uint32_t kind = 0u; kind < 5u; ++kind) {
                 for (uint32_t shadow_set = 0u; shadow_set < 3u; ++shadow_set) {
@@ -17696,6 +19181,8 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     window->scene_runtime->lift_pipelines = NULL;
     free(window->scene_runtime->cover_pipelines);
     window->scene_runtime->cover_pipelines = NULL;
+    free(window->scene_runtime->volume_pipelines);
+    window->scene_runtime->volume_pipelines = NULL;
     if (window->scene_runtime->fallback_texture != NULL) {
         btbh_gpu_texture_destroy(
             window->scene_runtime->fallback_texture
