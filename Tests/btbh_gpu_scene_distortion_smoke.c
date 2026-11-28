@@ -20,7 +20,8 @@
  *   is culled: the frame is the frame without it, byte for byte, and none is counted.
  * - BTBH_DEBUG_DISTORTION on that split (0.19.1, a window of its own: the switch is read at its first distortion frame):
  *   each view's field shows in a box a third of the frame each way in its half's top corner (top left for view 0, top
- *   right for view 1), and every pixel outside the boxes is the split frame without the debug view, byte for byte.
+ *   right for view 1), and every pixel outside the boxes is the split frame without the debug view, byte for byte. The
+ *   same on a top and bottom split, whose boxes lie in the top left and bottom left corners.
  * - FSR 3 (from half the size, where the device has it): the reactive mask holds min(1, |d| / 6) times the frame's
  *   reactive scale (d: the field's summed displacement read bilinearly and clamped) where the field displaces, 0
  *   elsewhere; a ring that grows over 30 frames under a panning camera presents every frame.
@@ -359,8 +360,9 @@ static BTBHGPUSceneGeometryBatch ground_batch(BTBHGPUCustomMesh *ground, uint32_
 typedef struct Params {
     const ShaderSet *shaders;
     bool flag;
-    /* Two views of one camera, split at the frame's middle (view 0 left). */
+    /* Two views of one camera, split at the frame's middle (view 0 left; with split_horizontal, view 0 on top). */
     bool split;
+    bool split_horizontal;
     /* With the split: view 0 sees a red ground, view 1 a blue one. */
     bool colour_split;
     uint8_t upscale_mode;
@@ -416,9 +418,9 @@ static BTBHGPUResult present(SmokeWindow *smoke, const Params *params, BTBHGPUSc
         memcpy(views[index].up, view_camera->up, sizeof(views[index].up));
         memcpy(views[index].position, view_camera->position, sizeof(views[index].position));
         const float sign = index == 0u ? -1.0f : 1.0f;
-        views[index].clip[0] = sign;
-        views[index].clip[1] = 0.0f;
-        views[index].clip[2] = -sign * 0.5f * (float)WIDTH;
+        views[index].clip[0] = params->split_horizontal ? 0.0f : sign;
+        views[index].clip[1] = params->split_horizontal ? sign : 0.0f;
+        views[index].clip[2] = -sign * 0.5f * (float)(params->split_horizontal ? HEIGHT : WIDTH);
         if (params->colour_split) {
             views[index].visibility = index == 0u ? only_red : only_blue;
         }
@@ -1316,12 +1318,13 @@ static void check_missing_shader(BTBHGPUDevice *device) {
 /* 0.19.1: BTBH_DEBUG_DISTORTION on a split frame (`debug_window`'s first distortion frame reads the switch): each view's
    field in a box in its half's top corner (btbh_gpu_scene_distortion_debug_box), the scene round it as `plain_window`
    draws it without the debug view, to the byte. */
-static void check_debug_views(SmokeWindow *plain_window, SmokeWindow *debug_window) {
+static void check_debug_views(SmokeWindow *plain_window, SmokeWindow *debug_window, bool horizontal) {
     BTBHGPUSceneDistortionSource ring_source = source_of(BTBH_GPU_SCENE_DISTORTION_RING, BTBH_GPU_SCENE_DISTORTION_PUSH,
         true, 0.0f, 0.0f);
     ring_source.chroma = 0.4f;
     Params split = params_default();
     split.split = true;
+    split.split_horizontal = horizontal;
     set_sources(plain_window, &ring_source, 1u, 0.0f);
     uint8_t *plain = frame_pixels(plain_window, &split, NULL);
     (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_DEBUG_DISTORTION", "1", true);
@@ -1330,18 +1333,27 @@ static void check_debug_views(SmokeWindow *plain_window, SmokeWindow *debug_wind
     uint8_t *debug = frame_pixels(debug_window, &split, &report);
     (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_DEBUG_DISTORTION");
     assert(report.distortion_sources_drawn == 1u);
-    dump("debug-views", debug, WIDTH, HEIGHT);
-    /* The boxes the renderer takes, from each view's planes as the present makes them. */
+    dump(horizontal ? "debug-views-horizontal" : "debug-views", debug, WIDTH, HEIGHT);
+    /* The boxes the renderer takes, from each view's planes as the present makes them: the top corners of a left and
+       right split (view 0 left), the top left and bottom left corners of a top and bottom one (view 0 on top). */
     SDL_Rect boxes[2];
     for (uint32_t index = 0u; index < 2u; ++index) {
         const float sign = index == 0u ? -1.0f : 1.0f;
-        const float clip[3] = {sign, 0.0f, -sign * 0.5f * (float)WIDTH};
+        const float clip[3] = {
+            horizontal ? 0.0f : sign,
+            horizontal ? sign : 0.0f,
+            -sign * 0.5f * (float)(horizontal ? HEIGHT : WIDTH),
+        };
         float clip_plane[4];
         float uv_plane[4];
         btbh_gpu_scene_view_planes(clip, WIDTH, HEIGHT, WIDTH, HEIGHT, clip_plane, uv_plane);
         assert(btbh_gpu_scene_distortion_debug_box(clip_plane, WIDTH, HEIGHT, &boxes[index]));
-        assert(boxes[index].y == 0 && boxes[index].w == (int)(WIDTH / 3u) && boxes[index].h == (int)(HEIGHT / 3u));
-        assert(boxes[index].x == (index == 0u ? 0 : (int)(WIDTH - WIDTH / 3u)));
+        assert(boxes[index].w == (int)(WIDTH / 3u) && boxes[index].h == (int)(HEIGHT / 3u));
+        if (horizontal) {
+            assert(boxes[index].x == 0 && boxes[index].y == (index == 0u ? 0 : (int)(HEIGHT - HEIGHT / 3u)));
+        } else {
+            assert(boxes[index].y == 0 && boxes[index].x == (index == 0u ? 0 : (int)(WIDTH - WIDTH / 3u)));
+        }
     }
     uint32_t outside_changed = 0u;
     uint32_t inside = 0u;
@@ -1362,9 +1374,10 @@ static void check_debug_views(SmokeWindow *plain_window, SmokeWindow *debug_wind
             }
         }
     }
-    printf("debug view, split: boxes %dx%d at (%d, %d) and (%d, %d); %u of %u pixels in them show the field, %u outside "
-           "differ from the frame without the debug view\n", boxes[0].w, boxes[0].h, boxes[0].x, boxes[0].y,
-        boxes[1].x, boxes[1].y, inside_changed, inside, outside_changed);
+    printf("debug view, %s split: boxes %dx%d at (%d, %d) and (%d, %d); %u of %u pixels in them show the field, %u "
+           "outside differ from the frame without the debug view\n", horizontal ? "top and bottom" : "left and right",
+        boxes[0].w, boxes[0].h, boxes[0].x, boxes[0].y, boxes[1].x, boxes[1].y, inside_changed, inside,
+        outside_changed);
     assert(outside_changed == 0u);
     /* (Each box shows its view's half of the field; its other half, the other view's side, stays the scene.) */
     assert(inside_changed * 3u >= inside);
@@ -1434,7 +1447,8 @@ int main(void) {
     check_setter(&a);
     check_missing_shader(device);
     SmokeWindow d = open_window(device, "BTBH distortion smoke D (debug view)");
-    check_debug_views(&a, &d);
+    check_debug_views(&a, &d, false);
+    check_debug_views(&a, &d, true);
 
     SmokeWindow *windows[4] = {&a, &b, &c, &d};
     for (uint32_t index = 0u; index < 4u; ++index) {
