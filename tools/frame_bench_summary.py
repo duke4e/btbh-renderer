@@ -6,7 +6,8 @@ A configuration is a window's shader directory and mode ("BENCH window" lines); 
 windows in order, and the first is the reference. The logs may give the configurations to other windows (a run that
 rotates them cancels what a window's own resources cost). Per turn the first --skip frames are dropped (the
 window's caches are cold after another window's turn); the rest give main_ms (split frames: the opaque pass; --group
-picks another of the split frame's fields, or a sum of them: --group rc_src+rc_field+rc_screen) and gpu_ms (whole
+picks another of the split frame's fields, or a sum of them: --group rc_src+rc_field+rc_screen, --group main+prepass
+for RFC 0016's opaque geometry with its depth prepass; a field a line doesn't print counts 0) and gpu_ms (whole
 frames).
 
 - Paired: each turn against the reference's turn of the same round. A round with a turn over --limit times the 10th
@@ -50,8 +51,10 @@ def parse(paths, skip, group="main"):
                 if seen <= skip:
                     continue
                 if "split=1" in line:
+                    # (A group the line doesn't print counts 0: prepass_ms, the volumes', the second view's.)
                     turns[current]["main"].append(sum(
-                        float(re.search(name + r"_ms=([\d.]+)", line).group(1)) for name in group.split("+")))
+                        float(found.group(1)) if (found := re.search(name + r"_ms=([\d.]+)", line)) else 0.0
+                        for name in group.split("+")))
                 else:
                     turns[current]["frame"].append(float(re.search(r"gpu_ms=([\d.]+)", line).group(1)))
         configurations.append([windows[index] for index in sorted(windows)])

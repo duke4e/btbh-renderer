@@ -60,6 +60,7 @@
  *   Deck preset's 960 x 600 upscaled to 1280 x 800. BTBH_FRAME_BENCH_SUN_MAP=<size>: the sun map's size (256 to 8192;
  *   default the renderer's 2048). BTBH_FRAME_BENCH_PRESET=4k (0.18.0's bench): Be The Bullet Hell v2's 4K High, 3840 x
  *   2160 from a 2560 x 1440 render (FSR 3 Quality, which replaces the anti-aliasing; FSR 1 where the device lacks it).
+ *   BTBH_FRAME_BENCH_PRESET=4k-native (0.20.0's bench): the same at render scale 1, 3840 x 2160 through FSR 3.
  * - RFC 0018's distortion (0.18.0's bench): dist-none, dist-off, dist-typical and dist-worst add bloom (v2's 0.6: its
  *   frames run the HDR composite) and: dist-none nothing more; dist-off BTBH_GPU_SCENE_POST_DISTORTION with no source;
  *   dist-typical the flag and, each frame, 2 flat rings (radius 18, width 6, 16 px, chroma 0.3), 6 facing haze discs
@@ -107,7 +108,9 @@
  *   BTBH_GPU_SCENE_OPAQUE_SORT_FRONT_TO_BACK; the kit's draws are movable), and RFC 0016's emulated prepass: +pre (each
  *   opaque draw first as a cheap copy, unlit, untextured, casting nothing, all copies before every original; the
  *   originals then draw with depth LESS_EQUAL and shade only what is in front: an upper bound of a depth prepass's
- *   cost, as the copies still shade and write the colour targets), +preonly (the copies alone).
+ *   cost, as the copies still shade and write the colour targets), +preonly (the copies alone). And (0.20.0's bench)
+ *   RFC 0016's real one: +prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS on every kit draw, the ground without it;
+ *   the cost log's prepass_ms is the depth-only pass, main_ms the opaque pass after it; nothing before 0.20.0).
  * - BTBH_FRAME_BENCH_VIEWS=2 (0.19.0's bench; 0.16.0 and later): every window presents two views
  *   (btbh_gpu_window_scene_present_views), Be The Bullet Hell v2's co-op split: two cameras 16 units apart, the frame
  *   split vertically at its middle, every batch drawn in both views (no culling by view). Two views run FSR 1 and no
@@ -145,7 +148,7 @@ static uint32_t BENCH_WIDTH = 1280u;
 static uint32_t BENCH_HEIGHT = 800u;
 static uint32_t BENCH_RENDER_WIDTH = 960u;
 static uint32_t BENCH_RENDER_HEIGHT = 600u;
-#define BENCH_MAX_RENDER_PIXELS (2560u * 1440u)
+#define BENCH_MAX_RENDER_PIXELS (3840u * 2160u)
 #define BENCH_PIECES 32u
 #define BENCH_MAX_WINDOWS 10u
 #define BENCH_FLOATS 24u
@@ -211,6 +214,7 @@ typedef struct BenchKit {
     bool f2b;
     bool pre;
     bool pre_only;
+    bool prepass;              /* RFC 0016's depth prepass: the bit on every kit draw (not the ground) */
     uint32_t pre_count;        /* the batches before the originals: the emulated prepass's copies */
     uint32_t original_count;   /* the originals (with +pre after the copies; with +preonly 0) */
 } BenchKit;
@@ -644,6 +648,11 @@ static void build_kit(BenchWindow *bench) {
 #if defined(BTBH_GPU_SCENE_HAS_WORLD_DETAIL_TABLE)
             if (kit->table) {
                 batch->world_detail_table = &bench->table;
+            }
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_DEPTH_PREPASS)
+            if (kit->prepass) {
+                batch->flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
             }
 #endif
             draw += 1u;
@@ -1365,6 +1374,7 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
         kit->f2b = mode_has(bench->mode, "f2b");
         kit->pre = mode_has(bench->mode, "pre");
         kit->pre_only = mode_has(bench->mode, "preonly");
+        kit->prepass = mode_has(bench->mode, "prepass");
     }
     bench->rc = mode_has(bench->mode, "rc");
     bench->rc_low = mode_has(bench->mode, "low");
@@ -2304,12 +2314,13 @@ int main(void) {
         BENCH_RENDER_WIDTH = 1920u;
         BENCH_RENDER_HEIGHT = 1080u;
     }
-    const bool preset_4k = preset != NULL && strcmp(preset, "4k") == 0;
+    const bool preset_4k_native = preset != NULL && strcmp(preset, "4k-native") == 0;
+    const bool preset_4k = (preset != NULL && strcmp(preset, "4k") == 0) || preset_4k_native;
     if (preset_4k) {
         BENCH_WIDTH = 3840u;
         BENCH_HEIGHT = 2160u;
-        BENCH_RENDER_WIDTH = 2560u;
-        BENCH_RENDER_HEIGHT = 1440u;
+        BENCH_RENDER_WIDTH = preset_4k_native ? 3840u : 2560u;
+        BENCH_RENDER_HEIGHT = preset_4k_native ? 2160u : 1440u;
     }
     printf("BENCH preset %s: %ux%u rendered at %ux%u, sun map %d\n", preset != NULL ? preset : "deck", BENCH_WIDTH,
         BENCH_HEIGHT, BENCH_RENDER_WIDTH, BENCH_RENDER_HEIGHT,
@@ -2350,7 +2361,7 @@ int main(void) {
     const BTBHGPUSceneLighting lighting = bench_lighting();
     BTBHGPUScenePost post = bench_post();
     if (preset_4k) {
-        /* v2's 4K High: FSR 3 Quality, which replaces the anti-aliasing. */
+        /* v2's 4K High: FSR 3 Quality, which replaces the anti-aliasing (4k-native: FSR 3 at render scale 1). */
         post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR3;
         post.anti_aliasing = 0u;
         post.temporal_camera_near = 1.0f;
