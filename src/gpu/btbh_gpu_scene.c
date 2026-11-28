@@ -11380,6 +11380,9 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 if (variant == 0u ? !want_plain : (cover ? !want_cover : !want_volumes)) {
                     continue;
                 }
+                /* RFC 0019: a present draws an IN_VOLUMES variant only in the transparent pass, which has no auxiliary
+                   outputs, so (since 0.19.1) only that pipeline is made for it (0.19.0 also made one with them). */
+                const bool variant_auxiliary_outputs = setup->auxiliary_geometry_outputs && !volumes;
                 if (!btbh_gpu_scene_ensure_model_pipeline(
                         window,
                         vertex_shader_path,
@@ -11387,7 +11390,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         fragment_shader_path,
                         unshadowed_fragment_shader_path,
                         shader_format,
-                        setup->auxiliary_geometry_outputs,
+                        variant_auxiliary_outputs,
                         setup->temporal_active,
                         setup->radiance_cascades_active,
                         setup->cascades_fast_unlit,
@@ -11402,7 +11405,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                     return false;
                 }
                 if (
-                    setup->auxiliary_geometry_outputs &&
+                    variant_auxiliary_outputs &&
                     btbh_gpu_scene_uses_transparent_pass(
                         batch->blend_mode,
                         batch->transparency_enabled != 0u

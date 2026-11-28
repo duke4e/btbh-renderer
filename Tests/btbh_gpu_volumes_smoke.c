@@ -3158,64 +3158,96 @@ static void check_asks_light_limit(BTBHGPUDevice *device, SmokeWindow *smoke) {
 
 /* PREWARM_IN_VOLUMES: on fresh windows, a prewarm of batches without the IN_VOLUMES bit (the fast unlit shader
    straight, added and multiplied, and a lit particle) with the flag makes their _volumes variants, so frames with the
-   bit on them make nothing; without the flag those frames make them. The prewarm's count says how many it added. */
-static void check_asks_prewarm(BTBHGPUDevice *device) {
+   bit on them make nothing; without the flag those frames make them; a prewarm of the batches with the bit (0.19.0's
+   way) makes the same. The prewarm's count says how many it added. Without the auxiliary outputs (LINEAR) and with them
+   (FSR 3: temporal), which the transparent pass doesn't write: since the review the flag adds as many pipelines either
+   way (it made the fast unlit kinds' twice, with the outputs too, before). */
+static void prewarm_in_case(BTBHGPUDevice *device, uint8_t upscale_mode, uint32_t mode, uint32_t *created,
+    uint32_t *made, uint8_t *upscaled) {
+    static const char *const titles[3] = {
+        "BTBH volumes smoke (prewarm all)", "BTBH volumes smoke (prewarm without)",
+        "BTBH volumes smoke (prewarm the bits)",
+    };
     const ShaderSet *set = &shaders;
-    uint32_t created[2] = {0u, 0u};
-    uint32_t made[2] = {0u, 0u};
-    for (uint32_t which = 0u; which < 2u; ++which) {
-        SmokeWindow smoke = open_window(device, which == 0u ? "BTBH volumes smoke (prewarm all)" :
-            "BTBH volumes smoke (prewarm the bits only)");
-        InScene scene;
-        in_scene_create(&smoke, &scene);
-        BTBHGPUSceneVolumes volumes = empty_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
-        volumes.global_density = 0.03f;
-        volumes.flags = which == 0u ? BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES : 0u;
-        set_volumes(&smoke, &volumes);
-        Params params = params_default();
-        params.extra_batches = scene.batches;
-        params.extra_instances = &scene.instances[0][0];
-        params.extra_count = IN_QUADS;
-        const BTBHGPUSceneLighting lighting = lighting_of(&params);
-        const BTBHGPUScenePost post = post_plain(BTBH_GPU_SCENE_UPSCALE_LINEAR);
-        BTBHGPUSceneGeometryBatch batches[1u + IN_QUADS];
-        batches[0] = mesh_batch(smoke.ground, 0u);
-        for (uint32_t index = 0u; index < IN_QUADS; ++index) {
-            batches[1u + index] = scene.batches[index];
-            batches[1u + index].first_instance = 2u + index;
-            batches[1u + index].flags2 = 0u;
-        }
-        BTBHGPUSceneReport report;
-        memset(&report, 0, sizeof(report));
-        assert(btbh_gpu_window_scene_prewarm(smoke.window, set->paths[0], set->paths[1], set->paths[2],
-            set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
-            set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post, batches, 1u + IN_QUADS, &report) ==
-            BTBH_GPU_OK);
-        created[which] = report.prewarm_created_count;
-        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
-        uint32_t covered = 0u;
-        /* (The first frame without bits flushes what no prewarm makes: the instance buffers.) */
-        for (uint32_t index = 0u; index < IN_QUADS; ++index) {
-            scene.batches[index].flags2 = 0u;
-        }
-        uint8_t *frame = frame_pixels(&smoke, &params, &report);
-        free(frame);
-        (void)made_entries(smoke.window, &covered, false);
-        for (uint32_t index = 0u; index < IN_QUADS; ++index) {
-            scene.batches[index].flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES;
-        }
-        frame = frame_pixels(&smoke, &params, &report);
-        free(frame);
-        made[which] = made_entries(smoke.window, &covered, false);
-        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
-        set_volumes(&smoke, NULL);
-        in_scene_destroy(&scene);
-        close_window(&smoke);
+    SmokeWindow smoke = open_window(device, titles[mode]);
+    InScene scene;
+    in_scene_create(&smoke, &scene);
+    BTBHGPUSceneVolumes volumes = empty_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
+    volumes.global_density = 0.03f;
+    volumes.flags = mode == 0u ? BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES : 0u;
+    set_volumes(&smoke, &volumes);
+    Params params = params_default();
+    params.upscale_mode = upscale_mode;
+    params.extra_batches = scene.batches;
+    params.extra_instances = &scene.instances[0][0];
+    params.extra_count = IN_QUADS;
+    const BTBHGPUSceneLighting lighting = lighting_of(&params);
+    const BTBHGPUScenePost post = post_plain(upscale_mode);
+    BTBHGPUSceneGeometryBatch batches[1u + IN_QUADS];
+    batches[0] = mesh_batch(smoke.ground, 0u);
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        batches[1u + index] = scene.batches[index];
+        batches[1u + index].first_instance = 2u + index;
+        batches[1u + index].flags2 = mode == 2u ? BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES : 0u;
     }
-    printf("prewarm IN_VOLUMES: the flag's prewarm made %u things (%u without it: %u more, the _volumes pipelines); "
-           "frames with the bit made %u after it and %u without it\n", created[0], created[1], created[0] - created[1],
-        made[0], made[1]);
-    assert(made[0] == 0u && made[1] > 0u && created[0] > created[1]);
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_window_scene_prewarm(smoke.window, set->paths[0], set->paths[1], set->paths[2],
+        set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
+        set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post, batches, 1u + IN_QUADS, &report) ==
+        BTBH_GPU_OK);
+    *created = report.prewarm_created_count;
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+    uint32_t covered = 0u;
+    /* (The first frame without bits flushes what no prewarm makes: the instance buffers.) */
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        scene.batches[index].flags2 = 0u;
+    }
+    uint8_t *frame = frame_pixels(&smoke, &params, &report);
+    free(frame);
+    *upscaled = report.upscale_mode;
+    (void)made_entries(smoke.window, &covered, false);
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        scene.batches[index].flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES;
+    }
+    frame = frame_pixels(&smoke, &params, &report);
+    free(frame);
+    *made = made_entries(smoke.window, &covered, false);
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
+    set_volumes(&smoke, NULL);
+    in_scene_destroy(&scene);
+    close_window(&smoke);
+}
+
+static void check_asks_prewarm(BTBHGPUDevice *device) {
+    static const uint8_t upscales[2] = {BTBH_GPU_SCENE_UPSCALE_LINEAR, BTBH_GPU_SCENE_UPSCALE_FSR3};
+    /* [without, with the auxiliary outputs][the flag, neither, the bits] */
+    uint32_t created[2][3];
+    uint32_t made[2][3];
+    uint8_t upscaled[2][3];
+    for (uint32_t outputs = 0u; outputs < 2u; ++outputs) {
+        for (uint32_t mode = 0u; mode < 3u; ++mode) {
+            prewarm_in_case(device, upscales[outputs], mode, &created[outputs][mode], &made[outputs][mode],
+                &upscaled[outputs][mode]);
+        }
+    }
+    const bool fsr3 = upscaled[1][0] == BTBH_GPU_SCENE_UPSCALE_FSR3;
+    for (uint32_t outputs = 0u; outputs < (fsr3 ? 2u : 1u); ++outputs) {
+        printf("prewarm IN_VOLUMES (%s): the flag's prewarm made %u things (%u without it: %u more, the _volumes "
+               "pipelines; the bits' prewarm %u more); frames with the bit made %u after it, %u after the bits' and %u "
+               "after neither\n", outputs == 0u ? "no auxiliary outputs" : "auxiliary outputs, FSR 3",
+            created[outputs][0], created[outputs][1], created[outputs][0] - created[outputs][1],
+            created[outputs][2] - created[outputs][1], made[outputs][0], made[outputs][2], made[outputs][1]);
+        assert(made[outputs][0] == 0u && made[outputs][2] == 0u && made[outputs][1] > 0u &&
+            created[outputs][0] > created[outputs][1] &&
+            created[outputs][0] - created[outputs][1] == created[outputs][2] - created[outputs][1]);
+    }
+    if (fsr3) {
+        /* The transparent pass writes no auxiliary output, so its variants are the same pipelines either way. */
+        assert(created[1][0] - created[1][1] == created[0][0] - created[0][1]);
+    } else {
+        printf("prewarm IN_VOLUMES (auxiliary outputs): skipped (no FSR 3 on this device)\n");
+    }
 }
 
 /* (BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS=<a shader directory of 0.19.0's volume shaders>: the new fields at 0 draw the
