@@ -1480,6 +1480,8 @@ void btbh_gpu_texture_destroy(BTBHGPUTexture *texture) {
     ) {
         device = texture->owner->device->gpu;
     }
+    /* RFC 0019: a field of the window's volumes that names it is dropped. */
+    btbh_gpu_window_volumes_forget_texture(texture->owner, texture);
     btbh_gpu_texture_release_handles(texture, device);
     btbh_gpu_texture_unlink(texture);
     free(texture->heights);

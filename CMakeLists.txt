@@ -331,6 +331,13 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_cover_rc.frag|fragment"
         "production_model_cover_rc_2d_shadows.frag|fragment"
         "production_model_cover_rc_unshadowed.frag|fragment"
+        # Lit volumes (RFC 0019 phase 1): the froxel and integrate passes of a view's grid, the grid laid over the opaque
+        # picture (and with FSR 3's reactive mask: the same source with BTBH_VOLUME_REACTIVE), and the analytic tier.
+        "production_volume_froxel.comp|compute"
+        "production_volume_integrate.comp|compute"
+        "production_volume_apply.frag|fragment"
+        "production_volume_apply_reactive.frag|fragment"
+        "production_volume_analytic.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -521,6 +528,21 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hdr_composite.frag.hlsl"
+            )
+        endif()
+        # RFC 0019: the volumes' helpers, and the reactive apply's source.
+        if(_shader_name MATCHES "^production_volume_")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume.hlsli"
+            )
+        endif()
+        if(_shader_name STREQUAL "production_volume_apply_reactive.frag")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_apply.frag.hlsl"
             )
         endif()
         # RFC 0017: an HDR variant is its SDR source with BTBH_HDR_OUTPUT, and the HDR helpers.
@@ -820,6 +842,28 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(
             NAME btbh_gpu_distortion
             COMMAND btbh_gpu_distortion_test
+        )
+
+        # RFC 0019: lit volumes on the CPU (btbh_gpu_volumes.h: the setter's checks of the numbers, the slices, the noise,
+        # the shapes, the integration, the analytic tier) and the public structs' layout, without a GPU.
+        add_executable(btbh_gpu_volumes_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volumes_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_volumes_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(btbh_gpu_volumes_test PRIVATE btbh_gpu)
+        if(MSVC)
+            target_compile_options(btbh_gpu_volumes_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_volumes_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(
+            NAME btbh_gpu_volumes
+            COMMAND btbh_gpu_volumes_test
         )
 
         # RFC 0020: the cover laid by facing and still ice on the CPU (btbh_gpu_cover.h: the setter's checks, the block,
@@ -1382,6 +1426,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_scene_distortion_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_scene_distortion_smoke COMMAND btbh_gpu_scene_distortion_smoke)
         set_tests_properties(btbh_gpu_scene_distortion_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # Lit volumes (btbh_gpu_window_scene_set_volumes, RFC 0019 phase 1): identity without them, every froxel, column
+        # and pixel of the grid against the CPU reference (the global medium, the fields with the blend between writes,
+        # the local volumes, the sun, sky, lamps and point lights), the analytic tier, the sun's shadow, scene views, the
+        # history, FSR 3's reactive mask, the refusals, the report and fallbacks, prewarm, a missing shader; hidden windows.
+        add_executable(btbh_gpu_volumes_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volumes_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_volumes_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_volumes_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_volumes_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_volumes_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_volumes_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_volumes_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_volumes_smoke COMMAND btbh_gpu_volumes_smoke)
+        set_tests_properties(btbh_gpu_volumes_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The cover laid by facing and still ice (btbh_gpu_window_scene_set_cover, BTBH_GPU_SCENE_SURFACE_ICE, RFC 0020,
         # since 0.18.0): identity without them, each pattern and COARSE against the CPU reference, the targets the

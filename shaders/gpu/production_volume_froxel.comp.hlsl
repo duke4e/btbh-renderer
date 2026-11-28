@@ -1,0 +1,500 @@
+// Lit volumes (RFC 0019 phase 1): the froxel pass, one thread a froxel of one view's grid. At the froxel's centre it
+// takes the medium (the global medium and height fog, the two fields, the local volumes whose froxel box holds it, the
+// CLEARS volumes thinning the first two) and the light (the sun through its shadow map, the clouds and the height fog's
+// sun-ward transmittance; the sky; the lamps and point lights). The sun map is read once a froxel at a point jittered
+// within it, and that visibility is blended with the last frame's (reprojected through the view's last camera): the
+// only thing the grid keeps over frames, so a moving volume, a changing light or a new colour shows at once. Writes
+// scatter_output = (light scattered per unit extinction, extinction), emission_output = (emission per unit length, the
+// local volumes' extinction) and visibility_output.r. btbh_gpu_volumes.h's btbh_volume_froxel is the reference (for a
+// given visibility).
+
+#include "production_volume.hlsli"
+
+Texture2D<float4> field0_texture : register(t0, space0);
+SamplerState field0_sampler : register(s0, space0);
+Texture2D<float4> field0_previous_texture : register(t1, space0);
+SamplerState field0_previous_sampler : register(s1, space0);
+Texture2D<float4> field1_texture : register(t2, space0);
+SamplerState field1_sampler : register(s2, space0);
+Texture2D<float4> field1_previous_texture : register(t3, space0);
+SamplerState field1_previous_sampler : register(s3, space0);
+// The last frame's sun visibility (r), or a fallback never read (camera_position.w 0).
+Texture3D<float4> visibility_texture : register(t4, space0);
+SamplerState visibility_sampler : register(s4, space0);
+// The view's sun map through a comparison sampler, or a fallback never read (no VOLUME_CONTROL_SHADOW).
+Texture2D<float> shadow_texture : register(t5, space0);
+SamplerComparisonState shadow_sampler : register(s5, space0);
+
+// btbh_gpu_volumes.h's BTBHVolumeRecord.
+struct VolumeRecord
+{
+    float4 center_density;
+    float4 inverse_x;
+    float4 inverse_y;
+    float4 inverse_z;
+    float4 albedo_g;
+    float4 emission_falloff;
+    float4 noise_light;
+    uint4 info;
+};
+StructuredBuffer<VolumeRecord> records : register(t6, space0);
+
+[[vk::image_format("rgba16f")]] RWTexture3D<float4> scatter_output : register(u0, space1);
+[[vk::image_format("rgba16f")]] RWTexture3D<float4> emission_output : register(u1, space1);
+[[vk::image_format("rgba8")]] RWTexture3D<float4> visibility_output : register(u2, space1);
+
+// btbh_gpu_volumes.h's BTBHVolumeFroxelUniforms.
+cbuffer FroxelUniforms : register(b0, space2)
+{
+    float4x4 inverse_view_projection;
+    float4x4 view_projection;
+    float4x4 previous_view_projection;
+    // xyz the camera, w 1 when the history is valid
+    float4 camera_position;
+    // width, height, depth, the view's record count
+    uint4 grid;
+    // the view's first record, noise octaves, VOLUME_CONTROL_* bits, 0
+    uint4 controls;
+    // near, far, the slice curve's constant, temporal blend
+    float4 depth;
+    // the sun map's sample offset in froxels
+    float4 jitter;
+    float4 global_albedo_density;
+    float4 global_emission_g;
+    // height_density, height_base, height_falloff, 0
+    float4 height;
+    // sky_scale, local_light_scale, point_light_ceiling, 0
+    float4 scales;
+    VolumeField fields[2];
+    // the sun's travel direction, its energy
+    float4 sun_direction_energy;
+    float4 sun_color;
+    float4x4 sun_shadow_matrix;
+    // 1 / map width, 1 / map height
+    float4 shadow_controls;
+    float4 cloud_controls;
+    float4 cloud_shape;
+    float4 sky;
+    float4 lamp_controls;
+    float4 lamp_position_reach[40];
+    float4 lamp_color_energy[40];
+    float4 point_controls;
+    float4 point_lights[64];
+};
+
+float volume_field_texel(uint index, bool previous, float2 uv)
+{
+    float4 texel;
+    if (index == 0u)
+    {
+        texel = previous
+            ? field0_previous_texture.SampleLevel(field0_previous_sampler, uv, 0.0f)
+            : field0_texture.SampleLevel(field0_sampler, uv, 0.0f);
+    }
+    else
+    {
+        texel = previous
+            ? field1_previous_texture.SampleLevel(field1_previous_sampler, uv, 0.0f)
+            : field1_texture.SampleLevel(field1_sampler, uv, 0.0f);
+    }
+    return volume_channel(texel, fields[index].info.x);
+}
+
+float volume_field_value(uint index, float2 uv)
+{
+    const VolumeField field = fields[index];
+    float value = 1.0f;
+    if (field.info.z != 0u)
+    {
+        value = volume_field_texel(index, false, uv);
+        if (field.info.w != 0u)
+        {
+            const float previous = volume_field_texel(index, true, uv);
+            value = previous + (value - previous) * field.misc.z;
+        }
+    }
+    if ((field.info.y & VOLUME_FIELD_INVERT) != 0u)
+    {
+        value = 1.0f - value;
+    }
+    return value;
+}
+
+bool volume_box_holds(uint4 info, uint3 froxel)
+{
+    const uint3 low = uint3(info.z & VOLUME_BOX_MASK, (info.z >> VOLUME_BOX_BITS) & VOLUME_BOX_MASK,
+        (info.z >> (2u * VOLUME_BOX_BITS)) & VOLUME_BOX_MASK);
+    const uint3 high = uint3(info.w & VOLUME_BOX_MASK, (info.w >> VOLUME_BOX_BITS) & VOLUME_BOX_MASK,
+        (info.w >> (2u * VOLUME_BOX_BITS)) & VOLUME_BOX_MASK);
+    return all(froxel >= low) && all(froxel <= high);
+}
+
+float volume_shape_weight(VolumeRecord record, float3 p, out float r)
+{
+    const float3 d = p - record.center_density.xyz;
+    const float3 q = float3(dot(record.inverse_x.xyz, d), dot(record.inverse_y.xyz, d), dot(record.inverse_z.xyz, d));
+    const float edge = record.inverse_x.w;
+    float weight = 0.0f;
+    if (record.info.x == VOLUME_SHAPE_BOX)
+    {
+        const float3 a = abs(q);
+        r = max(a.x, max(a.y, a.z));
+        if (r < 1.0f)
+        {
+            weight = 1.0f;
+            if (edge > 0.0f)
+            {
+                weight = (1.0f - volume_smoothstep(1.0f - edge, 1.0f, a.x)) *
+                    (1.0f - volume_smoothstep(1.0f - edge, 1.0f, a.y)) *
+                    (1.0f - volume_smoothstep(1.0f - edge, 1.0f, a.z));
+            }
+        }
+    }
+    else
+    {
+        const float r2 = dot(q, q);
+        r = sqrt(r2);
+        if (r2 < 1.0f)
+        {
+            weight = record.info.x == VOLUME_SHAPE_GAUSSIAN
+                ? (exp(-VOLUME_GAUSSIAN_K * r2) - VOLUME_GAUSSIAN_FLOOR) / (1.0f - VOLUME_GAUSSIAN_FLOOR)
+                : (edge > 0.0f ? 1.0f - volume_smoothstep(1.0f - edge, 1.0f, r) : 1.0f);
+        }
+    }
+    return weight;
+}
+
+struct VolumeMedium
+{
+    float extinction;
+    float3 scatter;
+    float3 scatter_local;
+    float phase_weight;
+    float phase_sum;
+    float3 emission;
+    float local_extinction;
+};
+
+void volume_medium_add(inout VolumeMedium medium, float sigma, float3 albedo, float g, float3 emission,
+    float light_scale, bool lit, bool local_lights)
+{
+    if (sigma <= 0.0f)
+    {
+        return;
+    }
+    medium.extinction += sigma;
+    medium.emission += sigma * emission;
+    if (!lit)
+    {
+        return;
+    }
+    const float3 s = float3(sigma * albedo.x * light_scale, sigma * albedo.y * light_scale,
+        sigma * albedo.z * light_scale);
+    medium.scatter += s;
+    if (local_lights)
+    {
+        medium.scatter_local += s;
+    }
+    const float weight = (s.x + s.y + s.z) * (1.0f / 3.0f);
+    medium.phase_weight += weight;
+    medium.phase_sum += weight * g;
+}
+
+VolumeMedium volume_medium_at(uint3 froxel, float3 p)
+{
+    VolumeMedium medium;
+    medium.extinction = 0.0f;
+    medium.scatter = 0.0f;
+    medium.scatter_local = 0.0f;
+    medium.phase_weight = 0.0f;
+    medium.phase_sum = 0.0f;
+    medium.emission = 0.0f;
+    medium.local_extinction = 0.0f;
+    const uint octaves = controls.y;
+    const uint first = controls.x;
+    const uint count = grid.w;
+    float clear = 1.0f;
+    [loop]
+    for (uint index = 0u; index < count; ++index)
+    {
+        const VolumeRecord record = records[first + index];
+        if ((record.info.y & VOLUME_FLAG_CLEARS) == 0u || !volume_box_holds(record.info, froxel))
+        {
+            continue;
+        }
+        float r;
+        float w = volume_shape_weight(record, p, r);
+        if (w > 0.0f)
+        {
+            w *= volume_noise_factor(record.inverse_y.w, record.inverse_z.w, record.noise_light.xyz, p, octaves);
+            clear *= 1.0f - saturate(w);
+        }
+    }
+    const bool global_lit = (controls.z & VOLUME_CONTROL_GLOBAL_UNLIT) == 0u;
+    float global = global_albedo_density.w;
+    if (height.x > 0.0f)
+    {
+        global += height.x * exp(min(-height.z * (p.y - height.y), VOLUME_HEIGHT_EXPONENT_LIMIT));
+    }
+    volume_medium_add(medium, global * clear, global_albedo_density.xyz, global_emission_g.w,
+        global_emission_g.xyz, 1.0f, global_lit, true);
+    [unroll]
+    for (uint field_index = 0u; field_index < 2u; ++field_index)
+    {
+        const VolumeField field = fields[field_index];
+        if (!(field.albedo_density.w > 0.0f))
+        {
+            continue;
+        }
+        const float profile = volume_profile(field, p.y);
+        if (profile <= 0.0f)
+        {
+            continue;
+        }
+        float2 uv;
+        if (!volume_field_uv(field, volume_field_point(field, camera_position.xyz, p), uv))
+        {
+            continue;
+        }
+        const float value = volume_field_value(field_index, uv);
+        if (value <= 0.0f)
+        {
+            continue;
+        }
+        const float noise = volume_noise_factor(field.noise.w, field.misc.x, field.noise.xyz, p, octaves);
+        const float sigma = field.albedo_density.w * value * profile * noise * clear;
+        volume_medium_add(medium, sigma, field.albedo_density.xyz, field.emission_g.w, field.emission_g.xyz, 1.0f,
+            (field.info.y & VOLUME_FIELD_UNLIT) == 0u, (field.info.y & VOLUME_FIELD_NO_LOCAL_LIGHTS) == 0u);
+    }
+    [loop]
+    for (uint volume_index = 0u; volume_index < count; ++volume_index)
+    {
+        const VolumeRecord record = records[first + volume_index];
+        if ((record.info.y & VOLUME_FLAG_CLEARS) != 0u || !volume_box_holds(record.info, froxel))
+        {
+            continue;
+        }
+        float r;
+        const float w = volume_shape_weight(record, p, r);
+        if (w <= 0.0f)
+        {
+            continue;
+        }
+        const float noise = volume_noise_factor(record.inverse_y.w, record.inverse_z.w, record.noise_light.xyz, p,
+            octaves);
+        const float sigma = record.center_density.w * w * noise;
+        if (sigma <= 0.0f)
+        {
+            continue;
+        }
+        const float glow = 1.0f - record.emission_falloff.w * r;
+        volume_medium_add(medium, sigma, record.albedo_g.xyz, record.albedo_g.w, record.emission_falloff.xyz * glow,
+            record.noise_light.w, (record.info.y & VOLUME_FLAG_UNLIT) == 0u,
+            (record.info.y & VOLUME_FLAG_NO_LOCAL_LIGHTS) == 0u);
+        medium.local_extinction += sigma;
+    }
+    return medium;
+}
+
+float volume_cloud_light(float3 p)
+{
+    const float strength = cloud_controls.w;
+    const float3 to_sun = -sun_direction_energy.xyz;
+    if (strength <= 0.0f || to_sun.y <= 0.05f)
+    {
+        return 1.0f;
+    }
+    const float rise = max(cloud_shape.z - p.y, 0.0f);
+    const float2 layer = (p.xz + to_sun.xz * (rise / to_sun.y) + cloud_controls.xy) * cloud_controls.z;
+    const float density = 0.5f * volume_cloud_noise(layer) +
+        0.3f * volume_cloud_noise(layer * 2.13f + float2(17.3f, 5.9f)) +
+        0.2f * volume_cloud_noise(layer * 4.37f + float2(3.1f, 23.7f));
+    const float threshold = 1.0f - cloud_shape.x;
+    const float cover = volume_smoothstep(threshold - cloud_shape.y, threshold + cloud_shape.y, density);
+    return 1.0f - strength * cover;
+}
+
+float volume_height_sun_transmittance(float3 p)
+{
+    if (!(height.x > 0.0f))
+    {
+        return 1.0f;
+    }
+    const float rise = max(-sun_direction_energy.y, VOLUME_SUN_MIN_RISE);
+    const float optical = height.x * exp(min(-height.z * (p.y - height.y), VOLUME_HEIGHT_EXPONENT_LIMIT)) /
+        (height.z * rise);
+    return exp(-optical);
+}
+
+// The sun map's share at p (production_particle_lit.frag's particle_sun_visibility: a bias of a texel and a half; one
+// comparison tap, or four half a texel round it).
+float volume_sun_visibility(float3 p)
+{
+    if ((controls.z & VOLUME_CONTROL_SHADOW) == 0u)
+    {
+        return 1.0f;
+    }
+    const float4 clip = mul(sun_shadow_matrix, float4(p, 1.0f));
+    if (clip.w <= 0.0f)
+    {
+        return 1.0f;
+    }
+    const float3 projected = clip.xyz / clip.w;
+    if (projected.x < -1.0f || projected.x > 1.0f || projected.y < -1.0f || projected.y > 1.0f ||
+        projected.z < 0.0f || projected.z > 1.0f)
+    {
+        return 1.0f;
+    }
+    const float2 uv = float2(projected.x * 0.5f + 0.5f, -projected.y * 0.5f + 0.5f);
+    const float2 texel = shadow_controls.xy;
+    const float2 uv_per_world = 0.5f * float2(length(sun_shadow_matrix[0].xyz), length(sun_shadow_matrix[1].xyz));
+    const float texel_world = max(texel.x / uv_per_world.x, texel.y / uv_per_world.y);
+    const float reference = projected.z - 1.5f * texel_world * length(sun_shadow_matrix[2].xyz);
+    if ((controls.z & VOLUME_CONTROL_FOUR_TAPS) == 0u)
+    {
+        return shadow_texture.SampleCmpLevelZero(shadow_sampler, uv, reference);
+    }
+    float lit = 0.0f;
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        const float2 tap = float2(i & 1 ? 0.5f : -0.5f, i & 2 ? 0.5f : -0.5f) * texel;
+        lit += shadow_texture.SampleCmpLevelZero(shadow_sampler, uv + tap, reference);
+    }
+    return lit * 0.25f;
+}
+
+// The light at p before its scattering (btbh_gpu_volumes.h's btbh_volume_light).
+void volume_light(float3 p, float3 view, float g, float sun_visibility, out float3 sun_and_sky, out float3 lamps,
+    out float3 points)
+{
+    sun_and_sky = sky.rgb * scales.x;
+    lamps = 0.0f;
+    points = 0.0f;
+    const float energy = sun_direction_energy.w;
+    const float sun_length = length(sun_direction_energy.xyz);
+    if (energy > 0.0f && sun_length > 0.00000001f)
+    {
+        const float3 travel = sun_direction_energy.xyz / sun_length;
+        const float phase = volume_phase(g, dot(travel, view));
+        const float shade = sun_visibility * volume_cloud_light(p) * volume_height_sun_transmittance(p);
+        sun_and_sky += sun_color.rgb * (energy * shade * phase * VOLUME_INVERSE_PI);
+    }
+    const uint lamp_count = min((uint)(lamp_controls.x + 0.5f), 40u);
+    const float core_squared = max(lamp_controls.y * lamp_controls.y, 0.0001f);
+    [loop]
+    for (uint lamp_index = 0u; lamp_index < lamp_count; ++lamp_index)
+    {
+        const float4 lamp = lamp_position_reach[lamp_index];
+        const float3 delta = lamp.xyz - p;
+        const float distance_squared = dot(delta, delta);
+        const float reach_squared = lamp.w * lamp.w;
+        const float lamp_energy = lamp_color_energy[lamp_index].w;
+        if (distance_squared >= reach_squared || lamp_energy <= 0.0f)
+        {
+            continue;
+        }
+        const float fade = 1.0f - distance_squared / reach_squared;
+        const float falloff = fade * fade * core_squared / (distance_squared + core_squared);
+        const float distance = sqrt(distance_squared);
+        const float3 to_lamp = distance > 0.0001f ? delta / distance : float3(0.0f, 1.0f, 0.0f);
+        const float phase = volume_phase(g, dot(-to_lamp, view));
+        lamps += lamp_color_energy[lamp_index].rgb * (lamp_energy * falloff * phase * VOLUME_INVERSE_PI);
+    }
+    const uint point_count = min((uint)(point_controls.x + 0.5f), 32u);
+    [loop]
+    for (uint point_index = 0u; point_index < point_count; ++point_index)
+    {
+        const float4 position_radius = point_lights[point_index * 2u];
+        const float3 delta = position_radius.xyz - p;
+        const float distance = length(delta);
+        if (distance >= position_radius.w)
+        {
+            continue;
+        }
+        const float4 color_energy = point_lights[point_index * 2u + 1u];
+        const float falloff = 1.0f - distance / position_radius.w;
+        const float3 to_light = delta / max(distance, 0.0001f);
+        const float phase = volume_phase(g, dot(-to_light, view));
+        points += color_energy.rgb * (color_energy.w * falloff * falloff * phase);
+    }
+    lamps *= scales.y;
+    points *= scales.y;
+}
+
+float3 volume_ease_points(float base_luminance, float3 added)
+{
+    const float ceiling = scales.z;
+    const float added_luminance = dot(added, float3(0.299f, 0.587f, 0.114f));
+    if (ceiling <= 0.0f || added_luminance <= 0.0001f)
+    {
+        return added;
+    }
+    const float room = max(ceiling - base_luminance, ceiling * 0.2f);
+    return added * (room * (1.0f - exp(-added_luminance / room)) / added_luminance);
+}
+
+float3 volume_lit(VolumeMedium medium, float3 p, float3 view, float sun_visibility)
+{
+    if (!(medium.extinction > VOLUME_EMPTY) || !any(medium.scatter > 0.0f))
+    {
+        return 0.0f;
+    }
+    const float g = medium.phase_weight > 0.0f ? medium.phase_sum / medium.phase_weight : 0.0f;
+    float3 sun_and_sky;
+    float3 lamps;
+    float3 points;
+    volume_light(p, view, g, sun_visibility, sun_and_sky, lamps, points);
+    const float3 base = medium.scatter * sun_and_sky + medium.scatter_local * lamps;
+    const float3 added = medium.scatter_local * points;
+    const float inverse = 1.0f / medium.extinction;
+    const float base_luminance = dot(base, float3(0.299f, 0.587f, 0.114f)) * inverse;
+    return base * inverse + volume_ease_points(base_luminance, added * inverse);
+}
+
+[numthreads(4, 4, 4)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= grid.xyz))
+    {
+        return;
+    }
+    const float3 centre = volume_froxel_point(inverse_view_projection, view_projection, grid.xyz, depth,
+        float3(id) + 0.5f);
+    const VolumeMedium medium = volume_medium_at(id, centre);
+    // The sun map's share, read at a point jittered within the froxel (none with VOLUME_CONTROL_NO_TEMPORAL) and blended
+    // with the last frame's at this point.
+    float visibility = 1.0f;
+    [branch]
+    if ((controls.z & VOLUME_CONTROL_SHADOW) != 0u)
+    {
+        visibility = volume_sun_visibility(volume_froxel_point(inverse_view_projection, view_projection, grid.xyz,
+            depth, float3(id) + 0.5f + jitter.xyz));
+        if (camera_position.w > 0.5f)
+        {
+            const float4 clip = mul(previous_view_projection, float4(centre, 1.0f));
+            if (clip.w > 0.000001f)
+            {
+                const float2 uv = float2(clip.x / clip.w * 0.5f + 0.5f, 0.5f - clip.y / clip.w * 0.5f);
+                const float s = volume_slice_of(depth, clip.w);
+                if (all(uv >= 0.0f) && all(uv <= 1.0f) && s >= 0.0f && s <= 1.0f)
+                {
+                    const float history = visibility_texture.SampleLevel(visibility_sampler, float3(uv, s), 0.0f).r;
+                    visibility = lerp(history, visibility, depth.w);
+                }
+            }
+        }
+    }
+    float3 lit = 0.0f;
+    [branch]
+    if (medium.extinction > VOLUME_EMPTY && any(medium.scatter > 0.0f))
+    {
+        const float3 to_eye = camera_position.xyz - centre;
+        const float to_eye_length = length(to_eye);
+        const float3 view = to_eye_length > 0.000001f ? to_eye / to_eye_length : float3(0.0f, 1.0f, 0.0f);
+        lit = volume_lit(medium, centre, view, visibility);
+    }
+    scatter_output[id] = float4(lit, medium.extinction);
+    emission_output[id] = float4(medium.emission, medium.local_extinction);
+    visibility_output[id] = float4(visibility, 0.0f, 0.0f, 1.0f);
+}
