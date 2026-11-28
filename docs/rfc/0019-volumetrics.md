@@ -1381,9 +1381,8 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       so frames that switch between empty and drawn make nothing, and no shader changes. An empty frame still runs the
       ensures as a drawn one does, so its grids, pipelines and buffers are made once and kept through an empty stretch,
       and a prewarm with an empty setting covers the frames that draw at its quality and grid.
-    - **History:** `btbh_gpu_scene_finish_volumes` drops every view's history on an empty frame, as after a frame
-      without volumes. The first frame that draws after one starts afresh (`history_reset` 1) and reads no stale grid;
-      the jitter's frame count holds still meanwhile.
+    - **History:** first built to drop every view's history on an empty frame, as after a frame without volumes; the
+      review's finding 1 made it keep it (item 18).
     - **The report:** `BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY` (4) in `fallback_reason`, quality `OFF`, no grid or view,
       every volume in `volumes_culled`, and `cpu_encode_milliseconds` what deciding took. The struct is still 32 bytes;
       `BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY` names the value. `EMPTY` takes the place of `DEVICE`, and of
@@ -1453,9 +1452,10 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       on one command queue: a write is ordered after the encoders that read the resource before it (not run here).
     - **The records' transfer buffer** can't simply stop cycling: the CPU writes it while the last frame's copy may
       still read it, and SDL doesn't wait. So there are four, used in turn (`BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS`):
-      more than the 3 frames in flight SDL allows a presenting window, so in a game the one a frame maps was retired
-      long ago; each is still mapped with `cycle` true for a flow that keeps more in flight (where SDL makes a 32 KiB
-      copy, which lands in an existing small page). The ensure (and so the prewarm) makes all four.
+      more than the 3 frames in flight SDL allows a window its swapchain throttles, so there the one a frame maps is
+      no longer in flight. A hidden or minimized window's frames aren't throttled: a slot may still be in flight
+      there, so each is mapped with `cycle` true, and SDL then makes a 32 KiB copy (into an existing small page). The
+      ensure (and so the prewarm) makes all four.
     - **Measured** (the bench's new `BTBH_VOLUMES_BENCH_FIRST`: a new grid, a prewarm, 8 frames with canvas presents,
       each frame's volume CPU and the process's local video memory from DXGI; 5 fresh processes a configuration, under
       the perf lock; SDL takes video memory in 16 MiB pages for resources up to 2 MiB and 64 MiB ones above):
@@ -1478,3 +1478,32 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       prewarmed windows, one waiting for each frame and one submitting all six back to back: every frame is the same to
       the byte, and the back-to-back window makes nothing after its first frame. What SDL allocates inside can't be seen
       through its API, so the memory and the CPU above are the bench's.
+18. **The review's fixes** (an independent review of `ed39d820`; nothing serious).
+    - **The history is kept through empty frames** (its finding 1). 0.19.0 ran the grid on frames whose volumes were all
+      culled, so the sun's visibility history (the only thing kept: it doesn't depend on the medium, the scattering is
+      each frame's) came back converged; item 15's first build dropped it, so each return from empty (a puff crossing
+      the frustum's edge, a pulsing density reaching 0) re-settled the god rays over about 20 frames.
+      `btbh_gpu_scene_finish_volumes` now keeps every view's history on an empty frame: nothing wrote the grid, so the
+      last visibility, camera and slices are the last drawn frame's, and the frame that draws reprojects them through
+      its camera as it does any history. Empty frames advance the jitter's frame count, as 0.19.0's did.
+      - **The bound:** 60 empty frames in a row (`BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES`, 1 s at 60 Hz). A history
+        settles over about 20 frames at the default blend, so a stale one fades as fast as a fresh one converges, but
+        shadows that moved meanwhile (the kaiju, a falling block, the sun) would show at first; past a second a fresh
+        start is the better bet, as after Off. A frame count, not a time, so that it is deterministic and needs no
+        frame time. A camera cut on an empty frame drops it too; the frame that draws drops it on its own rules (a new
+        grid, a resize or quality change that changes it, near, far or curve past a thousandth, `NO_TEMPORAL`, a cut).
+      - **Measured** (the smoke; `BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP=1` runs 0.19.0's path, its empty frames running the
+        grid): the sun straight down through a plate onto a box of local volume, 16 drawn frames, 10 empty (the box out
+        of every grid), 1 drawn; the last frame's HDR picture differs from 0.19.0's by 0.00015 on average and 0.010 at
+        most, where the same frame with its history reset (item 15's first build) differs by 0.0013 and 0.089. 60 empty
+        frames keep the history, 61 drop it, and so does a cut on an empty frame.
+    - **`DEVICE` stays in the report** (finding 2): on a device without 3D storage, where `ANALYTIC` can't draw what the
+      setting would show at the asked quality (local volumes, fields not along the view), the frame is still empty
+      (no pass) but says `DEVICE` with quality `ANALYTIC` and `view_count` 0, as a game testing for `DEVICE` expects.
+    - **Views with no slices** (finding 6): near past far in every view (a camera near over a tiny `far_distance`) with
+      only local volumes reports `EMPTY` (it said reason 0); with a global medium or a field nothing draws either, and
+      the reason stays 0, as before.
+    - **Docs and tests** (findings 3-5): the CHANGELOG says the empty frame changes behaviour for games with volumes on;
+      item 17's ring reads "more than the 3 frames SDL allows a window its swapchain throttles": a hidden or minimized
+      window's frames aren't throttled, a slot may still be in flight there, and the map's `cycle` true keeps it correct
+      at the price of a 32 KiB copy; the smoke's split empty frames carry the `IN_VOLUMES` quads.
