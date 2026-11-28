@@ -41,6 +41,10 @@
  * - The grids written without cycling (0.19.1): the same frames of a moving camera with the history, on two prewarmed
  *   windows, waited on one by one and submitted back to back (in flight together), are the same to the byte, and the
  *   back-to-back window makes nothing after its first frame.
+ * - The history over empty frames (0.19.1): drawn, empty and drawn frames keep it, close to 0.19.0's path
+ *   (BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP=1) and far closer than a reset; 60 empty frames keep it, 61 or a cut drop it.
+ *   Without storage textures, local volumes alone keep DEVICE in the report. Views with no slices and only local
+ *   volumes are empty.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -64,6 +68,9 @@
 #endif
 
 #define SMOKE_SKIP 77
+/* The core's BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES (btbh_gpu_scene.c, 0.19.1): the empty frames a history
+   outlives. */
+#define BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES_SMOKE 60u
 #define WIDTH 320u
 #define HEIGHT 180u
 
@@ -2078,6 +2085,8 @@ static void check_setter(SmokeWindow *smoke, SmokeWindow *other, FieldTexture *c
 }
 
 static void check_fallbacks(BTBHGPUDevice *device, SmokeWindow *smoke);
+static BTBHGPUSceneVolumes empty_setting(uint8_t quality);
+static void expect_empty(SmokeWindow *smoke, uint32_t volume_count, const char *what);
 
 /* The lazy creation log's entries that name the volumes ("volume": their shaders, pipelines and grids). */
 static uint32_t volume_entries(BTBHGPUWindow *window, uint32_t *covered, bool print) {
@@ -2324,6 +2333,9 @@ static void check_empty(SmokeWindow *smoke, FieldTexture *current) {
     Params split = params_default();
     split.split = true;
     split.view1_offset = 3.0f;
+    split.extra_batches = scene.batches;
+    split.extra_instances = &scene.instances[0][0];
+    split.extra_count = IN_QUADS;
     BTBHGPUSceneReport report;
     set_volumes(smoke, NULL);
     uint8_t *off_plain = frame_pixels(smoke, &plain, &report);
@@ -2349,7 +2361,7 @@ static void check_empty(SmokeWindow *smoke, FieldTexture *current) {
         expect_empty(smoke, 0u, what);
         free(frame);
         frame = frame_pixels(smoke, &split, &report);
-        (void)snprintf(what, sizeof(what), "empty %s, split", quality_names[index]);
+        (void)snprintf(what, sizeof(what), "empty %s, split, IN_VOLUMES quads", quality_names[index]);
         assert(differing_pixels(off_split, frame) == 0u);
         expect_empty(smoke, 0u, what);
         free(frame);
@@ -2385,6 +2397,19 @@ static void check_empty(SmokeWindow *smoke, FieldTexture *current) {
     assert(differing_pixels(off_split, frame) == 0u);
     expect_empty(smoke, 3u, "volumes culled (split)");
     free(frame);
+    /* Views with no slices (near from the camera, 0.1, past a far of 0.05) and only local volumes: empty too. */
+    BTBHGPUSceneVolumes sliceless = culled;
+    sliceless.near_distance = 0.0f;
+    sliceless.far_distance = 0.05f;
+    list[0].center[0] = -1.0f;
+    list[0].center[2] = -3.0f;
+    set_volumes(smoke, &sliceless);
+    frame = frame_pixels(smoke, &with, &report);
+    assert(differing_pixels(off_with, frame) == 0u);
+    expect_empty(smoke, 3u, "a volume in view, but no view with slices");
+    free(frame);
+    list[0].center[0] = 40.0f;
+    list[0].center[2] = 40.0f;
     /* Each of these shows: the frame draws and differs from the frame without volumes. */
     for (uint32_t which = 0u; which < 5u; ++which) {
         BTBHGPUSceneVolumes shown = culled;
@@ -2474,9 +2499,9 @@ static uint32_t made_entries(BTBHGPUWindow *window, uint32_t *covered, bool prin
 
 /* On fresh windows, with IN_VOLUMES quads and a camera that moves every frame: after a prewarm with a setting that
    draws (LOW, the grid case), frames that go empty, drawn, empty, drawn, drawn, empty make nothing a prewarm covers
-   (and after the first, which may grow the instance buffers, nothing at all); the first drawn frame after an empty one
-   starts its history afresh (the froxel pass reads no history), the next keeps it. After a prewarm with an empty
-   setting of the same quality, the first drawn frame makes nothing either. */
+   (and after the first, which may grow the instance buffers, nothing at all); the window's first drawn frame starts its
+   history afresh (the froxel pass reads no history), and the drawn frames after it keep it, across the empty one too.
+   After a prewarm with an empty setting of the same quality, the first drawn frame makes nothing either. */
 static void check_empty_toggle(BTBHGPUDevice *device) {
     const ShaderSet *set = &shaders;
     for (uint32_t which = 0u; which < 2u; ++which) {
@@ -2521,6 +2546,7 @@ static void check_empty_toggle(BTBHGPUDevice *device) {
         const uint32_t steps = which == 0u ? 6u : 2u;
         uint32_t made_later = 0u;
         uint32_t covered_all = 0u;
+        bool drawn_before = false;
         for (uint32_t step = 0u; step < steps; ++step) {
             set_volumes(&smoke, drawn[step] ? &grid.volumes : &empty);
             camera_eye_z_shift = 0.2f * (float)step;
@@ -2530,7 +2556,10 @@ static void check_empty_toggle(BTBHGPUDevice *device) {
             (void)snprintf(what, sizeof(what), "%s, frame %u", which == 0u ? "toggle" : "empty prewarm", step);
             if (drawn[step]) {
                 expect_drawn(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, 1u, what);
-                const bool fresh = step == 0u || !drawn[step - 1u];
+                /* (Since the review: an empty stretch keeps the history, so only the window's first drawn frame
+                   starts afresh.) */
+                const bool fresh = !drawn_before;
+                drawn_before = true;
                 BTBHGPUSceneVolumeReport r;
                 assert(btbh_gpu_window_scene_volume_report(smoke.window, &r) == BTBH_GPU_OK);
                 const BTBHVolumeFroxelUniforms *u = NULL;
@@ -2659,6 +2688,141 @@ static void check_back_to_back(BTBHGPUDevice *device) {
     assert(differ == 0u && made_after_prewarm == 0u);
 }
 
+/* ---- 0.19.1 (the review's): the history over empty frames ---- */
+
+/* One drawn-or-empty frame of the history case; returns its HDR picture when keep is set. */
+static float *history_frame(SmokeWindow *smoke, const BTBHGPUSceneVolumes *setting, bool reset, bool keep) {
+    Params params = params_default();
+    params.plate = true;
+    params.reset = reset;
+    set_volumes(smoke, setting);
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    free(frame);
+    return keep ? read_hdr(smoke) : NULL;
+}
+
+/* drawn frames, then empties, then one drawn frame (its history reset with reset_last): that frame's picture and its
+   report's history_reset. */
+static float *history_sequence(SmokeWindow *smoke, const BTBHGPUSceneVolumes *shown, const BTBHGPUSceneVolumes *empty,
+    uint32_t drawn, uint32_t empties, bool reset_last, uint32_t *history_reset) {
+    for (uint32_t frame = 0u; frame < drawn; ++frame) {
+        (void)history_frame(smoke, shown, false, false);
+    }
+    for (uint32_t frame = 0u; frame < empties; ++frame) {
+        (void)history_frame(smoke, empty, false, false);
+    }
+    float *picture = history_frame(smoke, shown, reset_last, true);
+    BTBHGPUSceneVolumeReport r;
+    assert(btbh_gpu_window_scene_volume_report(smoke->window, &r) == BTBH_GPU_OK);
+    *history_reset = r.history_reset;
+    return picture;
+}
+
+/* The mean and the largest difference of two HDR pictures' colour channels. */
+static double mean_difference(const float *a, const float *b, double *largest) {
+    double sum = 0.0;
+    *largest = 0.0;
+    for (size_t index = 0u; index < (size_t)WIDTH * HEIGHT * 4u; index += 4u) {
+        for (size_t channel = 0u; channel < 3u; ++channel) {
+            const double difference = fabs((double)a[index + channel] - (double)b[index + channel]);
+            sum += difference;
+            *largest = difference > *largest ? difference : *largest;
+        }
+    }
+    return sum / ((double)WIDTH * HEIGHT * 3.0);
+}
+
+/* The sun straight down through the plate onto a box of local volume (no global medium, so moving the box out of every
+   grid empties the frame): the plate's shadow edges cross the box, so its god rays are what the history settles. Two
+   fresh windows draw the same frames: 16 drawn, 10 empty, 1 drawn. On one the empty frames skip their passes and keep
+   the history; the other runs 0.19.0's path (BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP=1: the empty frames run the grid, its
+   visibility history converging on). Their last frames differ far less than the same frame with its history reset
+   (the 0.19.1 branch before the review) differs from 0.19.0's. Then the cap: 60 empty frames keep the history, 61
+   drop it, and a cut on an empty frame drops it. */
+static void check_empty_history(BTBHGPUDevice *device) {
+    BTBHGPUSceneVolume box = volume_of(BTBH_GPU_SCENE_VOLUME_BOX, 0.0f, 1.6f, -3.5f, 1.0f);
+    box.axis_x[0] = 3.0f;
+    box.axis_y[1] = 1.4f;
+    box.axis_z[2] = 2.6f;
+    box.density = 0.5f;
+    box.edge_softness = 0.2f;
+    box.albedo[0] = 0.9f;
+    box.albedo[1] = 0.9f;
+    box.albedo[2] = 0.9f;
+    BTBHGPUSceneVolume away = box;
+    away.center[0] = 40.0f;
+    away.center[2] = 40.0f;
+    BTBHGPUSceneVolumes shown = empty_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
+    shown.volume_count = 1u;
+    shown.volumes = &box;
+    BTBHGPUSceneVolumes empty = shown;
+    empty.volumes = &away;
+    SmokeWindow kept = open_window(device, "BTBH volumes smoke (history kept)");
+    SmokeWindow path = open_window(device, "BTBH volumes smoke (0.19.0's path)");
+    /* The window that keeps the history decides with the skip on (its first frame asks once)... */
+    uint32_t kept_reset = 0u;
+    float *kept_picture = history_sequence(&kept, &shown, &empty, 16u, 10u, false, &kept_reset);
+    expect_drawn(&kept, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, 1u, "history kept, the last frame");
+    /* ... and the other with it off. */
+    (void)SDL_setenv_unsafe("BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP", "1", 1);
+    (void)history_frame(&path, &shown, false, false);
+    (void)SDL_unsetenv_unsafe("BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP");
+    (void)history_frame(&path, &empty, false, false);
+    expect_drawn(&path, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, 1u, "0.19.0's path, an empty frame");
+    uint32_t path_reset = 0u;
+    float *path_picture = history_sequence(&path, &shown, &empty, 15u, 9u, false, &path_reset);
+    /* The same again, the kept window's last frame with its history reset. */
+    uint32_t reset_reset = 0u;
+    float *reset_picture = history_sequence(&kept, &shown, &empty, 16u, 10u, true, &reset_reset);
+    uint32_t path_reset_2 = 0u;
+    float *path_picture_2 = history_sequence(&path, &shown, &empty, 16u, 10u, false, &path_reset_2);
+    double kept_largest = 0.0;
+    double reset_largest = 0.0;
+    const double kept_difference = mean_difference(kept_picture, path_picture, &kept_largest);
+    const double reset_difference = mean_difference(reset_picture, path_picture_2, &reset_largest);
+    printf("history over 10 empty frames: kept (history_reset %u) against 0.19.0's path (%u), mean difference %.6f "
+           "(largest %.4f); reset (%u) against 0.19.0's path (%u), %.6f (largest %.4f)\n", kept_reset, path_reset,
+        kept_difference, kept_largest, reset_reset, path_reset_2, reset_difference, reset_largest);
+    assert(kept_reset == 0u && path_reset == 0u && reset_reset == 1u && path_reset_2 == 0u);
+    assert(reset_difference > 1.0e-4 && kept_difference < 0.5 * reset_difference && kept_largest < 0.5 * reset_largest);
+    free(kept_picture);
+    free(path_picture);
+    free(reset_picture);
+    free(path_picture_2);
+    /* The cap: 60 empty frames keep it, 61 drop it; a cut on an empty frame drops it. */
+    const uint32_t stretches[2] = {BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES_SMOKE,
+        BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES_SMOKE + 1u};
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        (void)history_frame(&kept, &shown, false, false);
+        const uint32_t empties = which < 2u ? stretches[which] : 1u;
+        for (uint32_t frame = 0u; frame < empties; ++frame) {
+            (void)history_frame(&kept, &empty, which == 2u, false);
+        }
+        (void)history_frame(&kept, &shown, false, false);
+        BTBHGPUSceneVolumeReport r;
+        assert(btbh_gpu_window_scene_volume_report(kept.window, &r) == BTBH_GPU_OK);
+        const BTBHVolumeFroxelUniforms *u = NULL;
+        const BTBHVolumeIntegrateUniforms *integrate = NULL;
+        const BTBHVolumeApplyUniforms *apply = NULL;
+        const BTBHVolumeAnalyticUniforms *analytic = NULL;
+        const BTBHVolumeRecord *records = NULL;
+        btbh_gpu_window_scene_volume_blocks(kept.window, 0u, &u, &integrate, &apply, &analytic, &records);
+        const uint32_t expected = which == 0u ? 0u : 1u;
+        if (r.history_reset != expected || u->camera_position[3] != (expected != 0u ? 0.0f : 1.0f)) {
+            fprintf(stderr, "history cap case %u: history_reset %u, history read %.0f\n", which, r.history_reset,
+                (double)u->camera_position[3]);
+            assert(false);
+        }
+    }
+    printf("history cap: %u empty frames keep it, %u drop it, a cut on an empty frame drops it\n",
+        BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES_SMOKE, BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES_SMOKE + 1u);
+    set_volumes(&kept, NULL);
+    set_volumes(&path, NULL);
+    close_window(&kept);
+    close_window(&path);
+}
+
 typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
@@ -2777,9 +2941,27 @@ static void check_fallbacks(BTBHGPUDevice *device, SmokeWindow *smoke) {
     assert(btbh_gpu_window_scene_volume_report(fresh.window, &volume_report) == BTBH_GPU_OK);
     assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC &&
         volume_report.fallback_reason == BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE);
+    /* Local volumes alone, which ANALYTIC can't draw: no pass, but the report keeps DEVICE and ANALYTIC (the setting
+       would show at LOW); a setting with nothing says EMPTY. */
+    BTBHGPUSceneVolumes local = empty_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
+    local.volume_count = grid.volumes.volume_count;
+    local.volumes = grid.volumes.volumes;
+    set_volumes(&fresh, &local);
+    frame = frame_pixels(&fresh, &params, &report);
+    free(frame);
+    assert(btbh_gpu_window_scene_volume_report(fresh.window, &volume_report) == BTBH_GPU_OK);
+    assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC &&
+        volume_report.fallback_reason == BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE && volume_report.view_count == 0u &&
+        btbh_gpu_window_scene_volume_passes(fresh.window) == 0u);
+    const BTBHGPUSceneVolumes nothing = empty_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
+    set_volumes(&fresh, &nothing);
+    frame = frame_pixels(&fresh, &params, &report);
+    free(frame);
+    expect_empty(&fresh, 0u, "no storage, nothing set");
     (void)SDL_unsetenv_unsafe("BTBH_DEBUG_VOLUMES_NO_STORAGE");
     close_window(&fresh);
-    printf("fallbacks: an orthographic camera draws none; without storage textures ANALYTIC runs, said so\n");
+    printf("fallbacks: an orthographic camera draws none; without storage textures ANALYTIC runs, said so; local "
+           "volumes alone there run no pass and still say DEVICE, nothing at all says EMPTY\n");
 }
 
 int main(void) {
@@ -2834,6 +3016,7 @@ int main(void) {
     check_empty(&a, &current);
     check_empty_toggle(device);
     check_back_to_back(device);
+    check_empty_history(device);
     check_reactive(&b);
     check_setter(&a, &b, &current);
     check_fallbacks(device, &a);

@@ -351,7 +351,8 @@ _Static_assert(sizeof(BTBHVolumeFroxelUniforms) % 16u == 0u && sizeof(BTBHVolume
    blended with visibility[visibility_index], the last frame's, in r); the integrate pass integrated (scattered light,
    transmittance) and local (the local volumes' transmittance in r). The history is valid when the last frame drew this
    view's grid at the same size and slices (previous_depth: near, far, the curve's constant), its camera then
-   previous_view_projection. */
+   previous_view_projection. Since 0.19.1 empty frames keep it (they write nothing of the grid), empty_frames of them
+   since the last drawn one, at most BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES. */
 typedef struct BTBHGPUSceneVolumeView {
     SDL_GPUTexture *scatter;
     SDL_GPUTexture *emission;
@@ -361,14 +362,21 @@ typedef struct BTBHGPUSceneVolumeView {
     uint32_t grid[3];
     uint32_t visibility_index;
     bool history_valid;
+    uint32_t empty_frames;
     float previous_view_projection[16];
     float previous_depth[4];
 } BTBHGPUSceneVolumeView;
 
 /* RFC 0019 (since 0.19.1): the records' transfer buffers, one a frame in turn: more than the 3 frames in flight SDL
-   allows (SDL_SetGPUAllowedFramesInFlight), so that the one a frame maps is never still in flight in a game that
-   presents and SDL never has to make a copy of it (it maps with cycle true all the same, in case it is). */
+   allows a window whose frames its swapchain throttles (SDL_SetGPUAllowedFramesInFlight), so that there the one a
+   frame maps is no longer in flight and SDL makes no copy of it. A hidden or minimized window's frames aren't
+   throttled: there a slot can still be in flight, and the map's cycle true keeps it correct (SDL makes a 32 KiB
+   copy). */
 #define BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS 4u
+/* RFC 0019 (since 0.19.1): the most empty frames in a row a view's history outlives (1 s at 60 Hz): past them the next
+   frame that draws starts afresh, as after a frame without volumes, so that shadows that moved meanwhile (the sun, the
+   casters) don't linger in its god rays for the 20 or so frames a history takes to settle. */
+#define BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES 60u
 
 /* RFC 0019: what the window's volumes made (by the first frame that draws them, or a prewarm with them set), and what a
    frame packs: each view's records (the window's volumes culled by its grid, with their froxel boxes) one after the
@@ -406,6 +414,8 @@ typedef struct BTBHGPUSceneVolumeRuntime {
     uint32_t encoded_passes;
     /* 0: not asked yet, 1: yes, 2: no. */
     int storage;
+    /* Since 0.19.1: whether empty frames skip their passes (btbh_gpu_scene_volume_empty_skip), as storage. */
+    int empty_skip;
 } BTBHGPUSceneVolumeRuntime;
 
 /* One skinned pose's bone palette as a temporal frame drew it (the next frame's previous palette). */
@@ -10950,6 +10960,17 @@ static bool btbh_gpu_scene_volume_storage(SDL_GPUDevice *device, BTBHGPUSceneRun
     return runtime->volumes.storage == 1;
 }
 
+/* RFC 0019 (since 0.19.1): whether an empty frame skips the volumes' passes, asked once a runtime;
+   BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP=1 says no (0.19.0's path: an empty frame runs its grid or analytic pass and drops
+   the history after it, for tests). */
+static bool btbh_gpu_scene_volume_empty_skip(BTBHGPUSceneRuntime *runtime) {
+    if (runtime->volumes.empty_skip == 0) {
+        const char *debug = SDL_getenv("BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP");
+        runtime->volumes.empty_skip = debug != NULL && debug[0] == '1' ? 2 : 1;
+    }
+    return runtime->volumes.empty_skip == 1;
+}
+
 static bool btbh_gpu_scene_prepare_frame(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -11759,8 +11780,10 @@ static void btbh_gpu_scene_release_volumes(SDL_GPUDevice *device, BTBHGPUSceneVo
         }
     }
     const int storage = volumes->storage;
+    const int empty_skip = volumes->empty_skip;
     SDL_zerop(volumes);
     volumes->storage = storage;
+    volumes->empty_skip = empty_skip;
 }
 
 /* A volume shader beside the post fragment shader (stem: its name without the extension). */
@@ -12633,29 +12656,48 @@ static bool btbh_gpu_scene_encode_volume_apply(
 }
 
 /* After a frame of the window's: each view that drew its grid keeps its sun visibility as the next frame's history (the
-   camera, the slices); every other view's history is dropped (an empty frame's every view, since 0.19.1, so that the
-   next frame that draws reads no stale grid). */
+   camera, the slices); every other view's history is dropped. Since 0.19.1 an empty frame (empty) keeps every view's
+   history for the next frame that draws: the visibility doesn't depend on the medium, and nothing wrote the grid, so
+   the last visibility, camera and slices are still the last drawn frame's, reprojected by the frame that draws (0.19.0
+   ran the grid on such frames and kept it converged). It is dropped past BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES
+   empty frames, and on a camera cut (post->temporal_reset, the view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET); the frame
+   that draws drops it on its own rules (a new grid, other slices, NO_TEMPORAL, a cut). An empty frame advances the
+   jitter's frame count, as 0.19.0's did. */
 static void btbh_gpu_scene_finish_volumes(
     BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneFrameSetup *setup,
     const BTBHGPUSceneView *views,
-    uint32_t view_mask
+    uint32_t view_count,
+    const BTBHGPUScenePost *post,
+    uint32_t view_mask,
+    bool empty
 ) {
     BTBHGPUSceneVolumeRuntime *volumes = &runtime->volumes;
     const bool grid = setup->volumes_active && setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
     for (uint32_t view_index = 0u; view_index < BTBH_GPU_SCENE_MAX_VIEWS; ++view_index) {
         BTBHGPUSceneVolumeView *view = &volumes->views[view_index];
+        if (empty) {
+            const bool cut = post->temporal_reset != 0u ||
+                (view_index < view_count && (views[view_index].flags & BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET) != 0u);
+            if (view->history_valid && !cut && view->empty_frames < BTBH_GPU_SCENE_VOLUME_EMPTY_HISTORY_FRAMES) {
+                view->empty_frames += 1u;
+            } else {
+                view->history_valid = false;
+            }
+            continue;
+        }
         if (!grid || (view_mask & (1u << view_index)) == 0u || view->scatter == NULL) {
             view->history_valid = false;
             continue;
         }
         view->visibility_index = 1u - view->visibility_index;
         view->history_valid = true;
+        view->empty_frames = 0u;
         memcpy(view->previous_view_projection, views[view_index].view_projection,
             sizeof(view->previous_view_projection));
         memcpy(view->previous_depth, volumes->froxel_uniforms[view_index].depth, sizeof(view->previous_depth));
     }
-    if (setup->volumes_active) {
+    if (setup->volumes_active || empty) {
         volumes->frame_index += 1u;
     }
 }
@@ -14087,8 +14129,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        maps; the apply pass lays them over the opaque picture before the transparent pass. Since 0.19.1 an empty frame
        (btbh_gpu.h: nothing of the setting shows at the frame's quality, or nothing that shows reaches a view's grid)
        draws as a frame without volumes: no pass, IN_VOLUMES batches on their plain pipelines. What the setting made
-       stays (the ensures above made it as for a frame that draws), and btbh_gpu_scene_finish_volumes drops every view's
-       history, so the next frame that draws starts afresh. A setting with nothing that can show isn't packed. */
+       stays (the ensures above made it as for a frame that draws), and btbh_gpu_scene_finish_volumes keeps every view's
+       history for the next frame that draws (for a while). A setting with nothing that can show isn't packed; a frame
+       whose views have no slices (near past far) and only local volumes is empty too. */
     BTBHGPUSceneVolumeFrame volume_frame;
     SDL_zero(volume_frame);
     const uint64_t volume_started_ticks = SDL_GetTicksNS();
@@ -14096,13 +14139,15 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         runtime->volumes.encoded_passes = 0u;
     }
     if (setup.volumes_active) {
+        const bool skip = btbh_gpu_scene_volume_empty_skip(runtime);
         const bool media_show = btbh_volume_media_show(&window->volumes, setup.volume_quality);
-        if (!media_show && !btbh_gpu_scene_volume_list_shows(window, setup.volume_quality)) {
+        if (skip && !media_show && !btbh_gpu_scene_volume_list_shows(window, setup.volume_quality)) {
             volume_frame.empty = true;
         } else {
             btbh_gpu_scene_pack_volumes(window, runtime, &setup, views, view_frames, view_count, lighting, post,
                 render_width, render_height, &volume_frame);
-            volume_frame.empty = volume_frame.view_mask != 0u && !media_show && volume_frame.shown == 0u;
+            volume_frame.empty = skip && !media_show && volume_frame.shown == 0u &&
+                (volume_frame.view_mask != 0u || !volume_frame.orthographic);
         }
         if (volume_frame.view_mask == 0u || volume_frame.empty) {
             setup.volumes_active = false;
@@ -16490,7 +16535,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     runtime->temporal_previous_valid = temporal_active;
     /* RFC 0019: the volumes' histories, and the window's report (the window's frame only). */
     if (output_width == 0u) {
-        btbh_gpu_scene_finish_volumes(runtime, &setup, views, volumes_active ? volume_frame.view_mask : 0u);
+        btbh_gpu_scene_finish_volumes(runtime, &setup, views, view_count, post,
+            volumes_active ? volume_frame.view_mask : 0u, volume_frame.empty);
         BTBHGPUSceneVolumeReport *volume_report = &window->volume_report;
         SDL_zerop(volume_report);
         if (volumes_active) {
@@ -16512,12 +16558,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     : 0u;
             volume_report->cpu_encode_milliseconds = volume_encode_milliseconds;
         } else if (window->volumes_set && window->volumes.quality != (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_OFF) {
-            /* (Since 0.19.1 an empty frame says so, with the CPU it took to find out.) */
-            volume_report->fallback_reason = volume_frame.empty
-                ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY
-                : (volume_frame.orthographic
-                    ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC
-                    : (radiance_cascades_debug_output ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW : 0u));
+            /* (Since 0.19.1 an empty frame says so, with the CPU it took to find out; one the device's ANALYTIC
+               fallback empties, its setting showing at the asked quality, says DEVICE, with ANALYTIC.) */
+            const bool device_empty = volume_frame.empty &&
+                setup.volume_fallback == (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE &&
+                (btbh_volume_media_show(&window->volumes, window->volumes.quality) ||
+                    btbh_gpu_scene_volume_list_shows(window, window->volumes.quality));
+            volume_report->quality = device_empty ? (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC : 0u;
+            volume_report->fallback_reason = device_empty
+                ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE
+                : (volume_frame.empty
+                    ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY
+                    : (volume_frame.orthographic
+                        ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC
+                        : (radiance_cascades_debug_output ? (uint8_t)BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW : 0u)));
             volume_report->volumes_culled = window->volumes.volume_count;
             volume_report->cpu_encode_milliseconds = volume_frame.empty ? volume_encode_milliseconds : 0.0;
         }

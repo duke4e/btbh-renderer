@@ -3875,8 +3875,9 @@ enum {
     BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW = 2,     /* the radiance cascades' debug views draw no volumes */
     BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC = 3,   /* a view that isn't perspective drew none */
     /* An empty frame (since 0.19.1, btbh_gpu_window_scene_set_volumes): nothing of the setting showed at the frame's
-       quality, so no volume pass ran (it takes the place of DEVICE, and of ORTHOGRAPHIC where nothing could show at
-       all). */
+       quality, so no volume pass ran (it takes the place of ORTHOGRAPHIC where nothing could show at all). On the
+       DEVICE fallback, where the ANALYTIC tier can't draw what the setting would show at the asked quality (local
+       volumes, fields not along the view), the empty frame says DEVICE, with quality ANALYTIC and view_count 0. */
     BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY = 4
 };
 
@@ -3894,8 +3895,8 @@ typedef struct BTBHGPUSceneVolumeReport {
     /* The others: density 0, outside every view's grid, or at ANALYTIC; on a frame that drew none (an empty one
        included) every one. */
     uint32_t volumes_culled;
-    /* 1 when a view started its history afresh this frame (the first frame that draws after an empty frame, as after a
-       frame without volumes, included) */
+    /* 1 when a view started its history afresh this frame (after a frame without volumes, say; since 0.19.1 an empty
+       stretch keeps it, up to 60 frames) */
     uint32_t history_reset;
     /* The CPU the frame's volumes took to pack and encode (the cost log's waits not included, since 0.19.1); an empty
        frame's, what finding it empty took (about 0); 0 on other frames that drew none. */
@@ -3924,11 +3925,11 @@ typedef struct BTBHGPUSceneVolumeReport {
      frame's at the same place (temporal_blend; reprojected through the view's last camera; outside the last grid, the
      new one alone): its god rays settle over a few frames. Nothing else is kept: the extinction, the emission and every
      other light are this frame's, so a moving or growing volume, a flickering light or a colour change shows at once. A
-     history starts afresh after a frame without volumes (an empty frame included), a camera cut (post->temporal_reset,
-     a view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET), a change of grid, or of near, far or slice curve by more than a
-     thousandth (a near plane taken from the camera, near_distance 0, keeps it as the camera moves), and always with
-     BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL (no jitter either). The kept visibility is dithered by half a level of its 8
-     bits, so that a small temporal_blend reaches its value on average.
+     history starts afresh after a frame without volumes (an empty frame keeps it, below), a camera cut
+     (post->temporal_reset, a view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET), a change of grid, or of near, far or slice
+     curve by more than a thousandth (a near plane taken from the camera, near_distance 0, keeps it as the camera
+     moves), and always with BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL (no jitter either). The kept visibility is dithered
+     by half a level of its 8 bits, so that a small temporal_blend reaches its value on average.
    - FSR 3: from QUALITY_LOW up, the local volumes' opacity at each pixel times reactive_scale goes into its reactive
      mask (the strongest value written stays).
    - An empty frame (since 0.19.1, asked for by Be The Bullet Hell v2, which keeps its volumes on through stages without
@@ -3940,16 +3941,21 @@ typedef struct BTBHGPUSceneVolumeReport {
        one (the tier draws no other). A field with a density counts whatever its texture holds and wherever its
        world_rect lies;
      - and no local volume with a density, not CLEARS, that reaches a view's grid (the report's volumes_drawn less the
-       clearings); at QUALITY_ANALYTIC none counts, the tier drawing no local volume.
+       clearings; none does when no view has slices, near past far); at QUALITY_ANALYTIC none counts, the tier drawing
+       no local volume.
      Emission is emitted per unit of density (density * emission), so a setting without a density shows no emission;
      a CLEARS volume only thins the global medium and the fields, so it shows nothing on its own. The decision is the
      frame's: one view with something to draw draws every view's grid. The report says
-     BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY, with quality OFF. An empty frame still makes (once) what a frame of its
-     setting that draws makes, so the frame after it makes nothing, and a prewarm with an empty setting covers the
-     frames that draw at its quality and grid; what the setting made (grids, pipelines, buffers) stays through an empty
-     stretch, and the first frame that draws after one starts every history afresh (history_reset 1), as after a frame
-     without volumes, reading no stale grid. A setting with nothing that can show anywhere (no density at all, as
-     above) isn't even packed: its CPU is about 0.
+     BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY, with quality OFF (DEVICE and ANALYTIC on the device fallback where the
+     setting would show at the asked quality). An empty frame still makes (once) what a frame of its setting that draws
+     makes, so the frame after it makes nothing, and a prewarm with an empty setting covers the frames that draw at its
+     quality and grid; what the setting made (grids, pipelines, buffers) stays through an empty stretch. The grid's
+     history (the sun's visibility, which doesn't depend on the medium) is kept through it too, as 0.19.0, which ran
+     the grid on such frames, kept it converged: the first frame that draws reprojects the last drawn frame's through
+     its camera. Not past 60 empty frames in a row (1 s at 60 Hz: shadows that moved meanwhile would linger in the god
+     rays while it settles), nor across a camera cut on an empty frame; the frame that draws resets it on its own rules
+     above. A setting with nothing that can show anywhere (no density at all, as above) isn't even packed: its CPU is
+     about 0.
    - Needs production_volume_froxel.comp, production_volume_integrate.comp, production_volume_apply.frag,
      production_volume_apply_reactive.frag and production_volume_analytic.frag beside the present's post fragment
      shader, and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader
