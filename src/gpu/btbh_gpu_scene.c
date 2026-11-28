@@ -11335,8 +11335,12 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
         const bool want_cover = cover_drawn || (prewarm && cover_bits);
         const bool want_plain = !ice && (!cover_drawn || prewarm);
         /* RFC 0019: a batch with IN_VOLUMES that the lit particle or the fast unlit shader draws takes their _volumes
-           variant on a frame with volumes (and the plain pipeline when a frame's views draw none). */
-        const bool in_volumes_bit = (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u;
+           variant on a frame with volumes (and the plain pipeline when a frame's views draw none). Since 0.19.1 a
+           prewarm with BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES makes the variant for every such batch, with the bit
+           or not. */
+        const bool in_volumes_bit = (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u ||
+            (prewarm && window->volumes_set &&
+                (window->volumes.flags & BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES) != 0u);
         for (uint32_t geometry_index = 0u;
              geometry_index < geometry_count;
              ++geometry_index) {
@@ -12218,6 +12222,10 @@ static void btbh_gpu_scene_pack_volumes(
     const float local_scale = setting->local_light_scale > 0.0f ? setting->local_light_scale : 1.0f;
     const float cap = setting->maximum_opacity > 0.0f ? setting->maximum_opacity : 1.0f;
     const float blend = setting->temporal_blend > 0.0f ? setting->temporal_blend : BTBH_VOLUME_DEFAULT_BLEND;
+    /* (Since 0.19.1: the global medium's start and ramp as view depths; both 0 without them.) */
+    float haze_start = 0.0f;
+    float haze_ramp = 0.0f;
+    btbh_volume_haze(setting, &haze_start, &haze_ramp);
     uint8_t drawn_anywhere[BTBH_GPU_SCENE_MAX_VOLUMES];
     SDL_zeroa(drawn_anywhere);
     uint32_t record_cursor = 0u;
@@ -12309,6 +12317,8 @@ static void btbh_gpu_scene_pack_volumes(
             u->height[0] = setting->height_density;
             u->height[1] = setting->height_base;
             u->height[2] = setting->height_falloff;
+            u->height[3] = haze_start;
+            u->scales[3] = haze_ramp;
             u->scales[0] = sky_scale;
             u->scales[1] = local_scale;
             u->scales[2] = SDL_max(lighting->point_light_ceiling, 0.0f);
@@ -12367,6 +12377,8 @@ static void btbh_gpu_scene_pack_volumes(
             a->camera_position[3] = cap;
             a->depth[0] = near_distance;
             a->depth[1] = setting->far_distance;
+            a->depth[2] = haze_start;
+            a->depth[3] = haze_ramp;
             memcpy(a->global_albedo_density, setting->global_albedo, sizeof(setting->global_albedo));
             a->global_albedo_density[3] = setting->global_density;
             memcpy(a->global_emission_g, setting->global_emission, sizeof(setting->global_emission));

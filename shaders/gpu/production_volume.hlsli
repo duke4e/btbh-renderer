@@ -15,6 +15,7 @@
 #define VOLUME_FIELD_INVERT 2u
 #define VOLUME_FIELD_UNLIT 4u
 #define VOLUME_FIELD_NO_LOCAL_LIGHTS 8u
+#define VOLUME_FIELD_BY_HEIGHT 16u
 #define VOLUME_CONTROL_NO_TEMPORAL 1u
 #define VOLUME_CONTROL_GLOBAL_UNLIT 2u
 #define VOLUME_CONTROL_SHADOW 4u
@@ -293,6 +294,58 @@ float volume_height_integral(float4 height, float y0, float dy, float length)
         return height.x * exp(e0) * length;
     }
     return height.x * exp(e0) * (1.0f - exp(-k * length)) / k;
+}
+
+// (Since 0.19.1) the global medium's share at view depth z, from 0 at start to 1 at start + ramp (a step at start
+// without a ramp): btbh_volume_haze_factor. Only asked with a start or a ramp.
+float volume_haze_factor(float start, float ramp, float z)
+{
+    if (ramp > 0.0f)
+    {
+        return saturate((z - start) / ramp);
+    }
+    return z >= start ? 1.0f : 0.0f;
+}
+
+// (Since 0.19.1) the height fog over a ramp: btbh_volume_height_ramp_integral.
+float volume_height_ramp_integral(float4 height, float y0, float dy, float span, float c, float width)
+{
+    if (!(height.x > 0.0f) || !(span > 0.0f))
+    {
+        return 0.0f;
+    }
+    const float e0 = min(-height.z * (y0 - height.y), VOLUME_HEIGHT_EXPONENT_LIMIT);
+    const float k = height.z * dy;
+    const float x = k * span;
+    float integral;
+    if (abs(x) < 0.001f)
+    {
+        integral = c * (span - 0.5f * k * span * span) + span * span * (0.5f - k * span / 3.0f);
+    }
+    else
+    {
+        const float e = exp(-x);
+        integral = c * (1.0f - e) / k + (1.0f - e * (1.0f + x)) / (k * k);
+    }
+    return height.x * exp(e0) * integral / width;
+}
+
+// (Since 0.19.1) the global medium's optical depth over a segment, shaped by the start and the ramp:
+// btbh_volume_haze_optical.
+float volume_haze_optical(float density, float4 height, float y0, float dy, float per_depth, float near_distance,
+    float length, float start, float ramp)
+{
+    const float ta = (start - near_distance) * per_depth;
+    const float width = ramp * per_depth;
+    const float a = clamp(ta, 0.0f, length);
+    const float b = clamp(ta + width, 0.0f, length);
+    float optical = density * (length - b) + volume_height_integral(height, y0 + dy * b, dy, length - b);
+    if (b > a && width > 0.0f)
+    {
+        optical += density * ((b - ta) * (b - ta) - (a - ta) * (a - ta)) / (2.0f * width);
+        optical += volume_height_ramp_integral(height, y0 + dy * a, dy, b - a, a - ta, width);
+    }
+    return optical;
 }
 
 // A field's profile integrated along a segment (the analytic tier).
