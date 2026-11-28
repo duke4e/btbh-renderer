@@ -29,6 +29,15 @@
  * BTBH_VOLUMES_BENCH_FIRST_WAIT=<n> waits for the GPU after every n frames there, as a visible window's 2 or 3 frames
  * in flight would (0 or unset: never).
  *
+ * BTBH_VOLUMES_BENCH_PUFFS=<n> and BTBH_VOLUMES_BENCH_SHOTS=<m> (0.19.1) add n lit particle puffs (lit smoke, alpha)
+ * among m fast unlit shots (added), transparent cubes over the city in turn; BTBH_VOLUMES_BENCH_PUFF_BITS=1 gives the
+ * puffs BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES. The bench then also prints each configuration's renderer CPU from the
+ * scene report: the sum Be The Bullet Hell v2 reads (prepare, upload, shadow, geometry, post encode), each of them,
+ * the target ensure and the volumes' encode (medians over the timed frames).
+ * BTBH_VOLUMES_BENCH_HAZE=<start>,<ramp> sets global_start and global_ramp; BTBH_VOLUMES_BENCH_BY_HEIGHT=1 the fog of
+ * war's BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT; BTBH_VOLUMES_BENCH_LIGHT_SCALE=<n> both fields' light_scale_256
+ * (0.19.1).
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -65,6 +74,8 @@
 #define BENCH_SKIP 77
 #define GRID 48u
 #define BATCHES 96u
+/* (0.19.1) the most puffs and shots. */
+#define EXTRA_BATCHES 64u
 #define CONFIGS 4u
 #define VOLUMES 24u
 
@@ -101,6 +112,14 @@ static char canvas_shader_paths[3][1024];
 /* BTBH_GPU_COST_LOG=1: each frame ends with a canvas present (the cost log times it) instead of the copy. */
 static bool cost_log_mode;
 static const char *const names[CONFIGS] = {"one-off", "one-on", "split-off", "split-on"};
+
+/* (0.19.1) the timed frames' renderer CPU per configuration: [config][frame][the v2 sum, prepare, upload, shadow,
+   geometry, post, target ensure, the volumes' encode]. */
+#define CPU_CAPACITY 1024u
+#define CPU_FIELDS 8u
+static double cpu_samples[4][CPU_CAPACITY][CPU_FIELDS];
+static uint32_t cpu_counts[4];
+static bool cpu_recording;
 
 /* BTBH_VOLUMES_BENCH_FIRST (0.19.1): each frame ends with a canvas present, as with the cost log. */
 static bool first_mode;
@@ -336,7 +355,8 @@ typedef struct BenchScene {
     BTBHGPUTexture *fog;
     float *instances;
     uint32_t instance_count;
-    BTBHGPUSceneGeometryBatch batches[BATCHES + 1u];
+    BTBHGPUSceneGeometryBatch batches[BATCHES + 1u + EXTRA_BATCHES];
+    uint32_t batch_count;
     BTBHGPUSceneLighting lighting;
     BTBHGPUScenePost post;
     BTBHGPUSceneView views[2];
@@ -362,10 +382,27 @@ static bool bench_frame(BenchScene *scene, uint32_t config) {
     const BTBHGPUResult result = btbh_gpu_window_scene_present_views(scene->window, p[0], p[1], p[2], p[3], p[4],
         p[5], p[6], p[7], p[8], p[9], p[10], BENCH_SHADER_FORMAT, scene->render_width, scene->render_height,
         scene->views, split ? 2u : 1u, &scene->lighting, &scene->post, scene->instances, scene->instance_count,
-        scene->instance_count, scene->batches, NULL, NULL, BATCHES + 1u, 30u, 40u, 55u, 255u, view_reports, &report);
+        scene->instance_count, scene->batches, NULL, NULL, scene->batch_count, 30u, 40u, 55u, 255u, view_reports,
+        &report);
     if (result != BTBH_GPU_OK) {
         fprintf(stderr, "%s: present: %s\n", names[config], report.message);
         return false;
+    }
+    if (cpu_recording && cpu_counts[config] < CPU_CAPACITY) {
+        double *row = cpu_samples[config][cpu_counts[config]];
+        row[0] = report.cpu_prepare_milliseconds + report.cpu_upload_milliseconds +
+            report.cpu_shadow_encode_milliseconds + report.cpu_geometry_encode_milliseconds +
+            report.cpu_post_encode_milliseconds;
+        row[1] = report.cpu_prepare_milliseconds;
+        row[2] = report.cpu_upload_milliseconds;
+        row[3] = report.cpu_shadow_encode_milliseconds;
+        row[4] = report.cpu_geometry_encode_milliseconds;
+        row[5] = report.cpu_post_encode_milliseconds;
+        row[6] = report.cpu_target_ensure_milliseconds;
+        BTBHGPUSceneVolumeReport volume_cpu;
+        (void)btbh_gpu_window_scene_volume_report(scene->window, &volume_cpu);
+        row[7] = on ? volume_cpu.cpu_encode_milliseconds : 0.0;
+        cpu_counts[config] += 1u;
     }
     if (on) {
         BTBHGPUSceneVolumeReport volume_report;
@@ -500,7 +537,15 @@ int main(void) {
         return 1;
     }
     /* The city: boxes in rows, half a row a batch, the ground last. */
-    scene.instance_count = GRID * GRID + 1u;
+    const char *puffs_text = SDL_getenv("BTBH_VOLUMES_BENCH_PUFFS");
+    const char *shots_text = SDL_getenv("BTBH_VOLUMES_BENCH_SHOTS");
+    const char *bits_text = SDL_getenv("BTBH_VOLUMES_BENCH_PUFF_BITS");
+    uint32_t puffs = puffs_text != NULL && atoi(puffs_text) > 0 ? (uint32_t)atoi(puffs_text) : 0u;
+    uint32_t shots = shots_text != NULL && atoi(shots_text) > 0 ? (uint32_t)atoi(shots_text) : 0u;
+    puffs = puffs < EXTRA_BATCHES ? puffs : EXTRA_BATCHES;
+    shots = shots < EXTRA_BATCHES - puffs ? shots : EXTRA_BATCHES - puffs;
+    const bool puff_bits = bits_text != NULL && strcmp(bits_text, "1") == 0;
+    scene.instance_count = GRID * GRID + 1u + puffs + shots;
     scene.instances = calloc((size_t)scene.instance_count * 24u, sizeof(float));
     const float spacing = 1.5f;
     const float half = 0.5f * spacing * (float)GRID;
@@ -513,6 +558,14 @@ int main(void) {
             instance(&scene.instances[(size_t)at * 24u], -half + spacing * ((float)column + 0.5f), 0.5f * h,
                 -half + spacing * ((float)row + 0.5f), 1.0f, h, 1.0f, colour);
         }
+    }
+    /* (0.19.1) the puffs and shots: small transparent cubes over the city, in turn. */
+    for (uint32_t extra = 0u; extra < puffs + shots; ++extra) {
+        const float colour[4] = {0.6f, 0.58f, 0.55f, 0.5f};
+        const float x = -18.0f + 1.7f * (float)(extra % 22u);
+        const float z = -8.0f + 3.1f * (float)(extra / 22u);
+        instance(&scene.instances[(size_t)(GRID * GRID + 1u + extra) * 24u], x, 6.5f + (float)(extra % 3u), z, 1.4f,
+            1.4f, 1.4f, colour);
     }
     const float ground_colour[4] = {0.35f, 0.36f, 0.33f, 1.0f};
     instance(&scene.instances[(size_t)(GRID * GRID) * 24u], 0.0f, -0.05f, 0.0f, 4.0f * half, 0.1f, 4.0f * half,
@@ -536,6 +589,30 @@ int main(void) {
         b->depth_compare = BTBH_GPU_SCENE_DEPTH_LESS;
         b->cull_mode = BTBH_GPU_SCENE_CULL_BACK;
         b->stencil_pass = BTBH_GPU_SCENE_STENCIL_REPLACE;
+    }
+    scene.batch_count = BATCHES + 1u;
+    uint32_t puffs_made = 0u;
+    uint32_t shots_made = 0u;
+    for (uint32_t extra = 0u; extra < puffs + shots; ++extra) {
+        /* Puffs and shots in turn while both last. */
+        const bool puff = puffs_made < puffs && (shots_made >= shots || (extra % 2u) == 0u);
+        BTBHGPUSceneGeometryBatch *b = &scene.batches[scene.batch_count];
+        *b = scene.batches[0];
+        b->first_instance = GRID * GRID + 1u + extra;
+        b->instance_count = 1u;
+        b->transparency_enabled = 1u;
+        b->cull_mode = BTBH_GPU_SCENE_CULL_NONE;
+        if (puff) {
+            b->surface_variant = BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE;
+            b->unlit_enabled = 0u;
+            b->flags2 = puff_bits ? BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES : 0u;
+            puffs_made += 1u;
+        } else {
+            b->unlit_enabled = 1u;
+            b->blend_mode = BTBH_GPU_SCENE_BLEND_ADDITIVE;
+            shots_made += 1u;
+        }
+        scene.batch_count += 1u;
     }
     /* Light: the sun with its map, the sky, 40 lamps and 32 point lights over the city. */
     BTBHGPUSceneLighting *lighting = &scene.lighting;
@@ -756,7 +833,7 @@ int main(void) {
             const double memory_before = process_video_memory();
             if (btbh_gpu_window_scene_prewarm_views(scene.window, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8],
                     p[9], p[10], BENCH_SHADER_FORMAT, render_width, render_height, scene.views, 1u, &scene.lighting,
-                    &scene.post, scene.batches, BATCHES + 1u, &report) != BTBH_GPU_OK) {
+                    &scene.post, scene.batches, scene.batch_count, &report) != BTBH_GPU_OK) {
                 fprintf(stderr, "prewarm: %s\n", report.message);
                 return 1;
             }
@@ -798,6 +875,23 @@ int main(void) {
         btbh_gpu_device_destroy(device);
         return 0;
     }
+    /* (0.19.1: the asks' options.) */
+    const char *haze_text = SDL_getenv("BTBH_VOLUMES_BENCH_HAZE");
+    if (haze_text != NULL) {
+        char *end = NULL;
+        const unsigned long start = strtoul(haze_text, &end, 10);
+        const unsigned long ramp = end != NULL && *end == ',' ? strtoul(end + 1, NULL, 10) : 0ul;
+        volumes->global_start = (uint8_t)(start < 255ul ? start : 255ul);
+        volumes->global_ramp = (uint8_t)(ramp < 255ul ? ramp : 255ul);
+    }
+    if (SDL_getenv("BTBH_VOLUMES_BENCH_BY_HEIGHT") != NULL) {
+        volumes->fields[0].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT;
+    }
+    const char *light_text = SDL_getenv("BTBH_VOLUMES_BENCH_LIGHT_SCALE");
+    if (light_text != NULL && atoi(light_text) > 0) {
+        volumes->fields[0].light_scale_256 = (uint16_t)atoi(light_text);
+        volumes->fields[1].light_scale_256 = (uint16_t)atoi(light_text);
+    }
     /* Warm up every configuration (its pipelines and grids), then time the rounds. */
     double samples[CONFIGS][64];
     uint32_t sample_count = 0u;
@@ -819,11 +913,13 @@ int main(void) {
                 printf("BENCH sample %s %u\n", names[config], round);
             }
             const uint64_t started = SDL_GetTicksNS();
+            cpu_recording = round >= 4u;
             for (uint32_t frame = 0u; frame < frames_per_sample; ++frame) {
                 if (!bench_frame(&scene, config)) {
                     return 1;
                 }
             }
+            cpu_recording = false;
             (void)SDL_WaitForGPUIdle(scene.window->device->gpu);
             if (cost_log_mode) {
                 printf("BENCH end\n");
@@ -874,6 +970,21 @@ int main(void) {
     }
     printf("BENCH encode first %.4f ms (history_reset %u); %u of %u \"on\" frames empty\n", first_encode,
         first_encode_reset, empty_frames, on_frames);
+    if (puffs + shots > 0u || SDL_getenv("BTBH_VOLUMES_BENCH_CPU") != NULL) {
+        printf("BENCH cpu (%u puffs%s, %u shots; medians, ms): config v2-sum prepare upload shadow geometry post "
+            "targets volume-encode\n", puffs, puff_bits ? " with IN_VOLUMES" : "", shots);
+        for (uint32_t config = 0u; config < CONFIGS; ++config) {
+            printf("BENCH cpu %-10s", names[config]);
+            for (uint32_t field = 0u; field < CPU_FIELDS; ++field) {
+                static double column[CPU_CAPACITY];
+                for (uint32_t index = 0u; index < cpu_counts[config]; ++index) {
+                    column[index] = cpu_samples[config][index][field];
+                }
+                printf(" %.4f", cpu_counts[config] > 0u ? percentile(column, cpu_counts[config], 0.5) : 0.0);
+            }
+            printf(" (n=%u)\n", cpu_counts[config]);
+        }
+    }
     btbh_gpu_texture_destroy(scene.fog);
     btbh_gpu_texture_destroy(scene.frame);
     btbh_gpu_custom_mesh_destroy(cube);

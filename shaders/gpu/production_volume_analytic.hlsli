@@ -7,7 +7,8 @@
 //   volume_field1_previous_texture (Texture2D<float4>) and their samplers (..._sampler);
 // - in one of its cbuffers, btbh_gpu_volumes.h's BTBHVolumeAnalyticUniforms under these names:
 //   float4x4 volume_inverse_view_projection; float4 volume_camera_cap (xyz the camera, w the opacity cap);
-//   float4 volume_range (near, far); float4 volume_global_albedo_density; float4 volume_global_emission_g;
+//   float4 volume_range (near, far, since 0.19.1 the global medium's start and ramp);
+//   float4 volume_global_albedo_density; float4 volume_global_emission_g;
 //   float4 volume_height (density, base, falloff, 1 with GLOBAL_UNLIT); float4 volume_scales (x the sky's);
 //   VolumeField volume_fields[2]; float4 volume_sun_direction_energy; float4 volume_sun_color; float4 volume_sky;
 //   uint4 volume_controls (x the noise octaves).
@@ -123,8 +124,18 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
     }
     const float length_along = (end - volume_range.x) * ray.per_depth;
     float optical[3];
-    optical[0] = volume_global_albedo_density.w * length_along +
-        volume_height_integral(volume_height, ray.start.y, ray.direction.y, length_along);
+    [branch]
+    if (volume_range.z > 0.0f || volume_range.w > 0.0f)
+    {
+        // (Since 0.19.1: the start and the ramp, volume_range.z and w.)
+        optical[0] = volume_haze_optical(volume_global_albedo_density.w, volume_height, ray.start.y, ray.direction.y,
+            ray.per_depth, volume_range.x, length_along, volume_range.z, volume_range.w);
+    }
+    else
+    {
+        optical[0] = volume_global_albedo_density.w * length_along +
+            volume_height_integral(volume_height, ray.start.y, ray.direction.y, length_along);
+    }
     [unroll]
     for (uint index = 0u; index < 2u; ++index)
     {
@@ -132,6 +143,12 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
             ? ray.field_density[index] *
                 volume_profile_integral(volume_fields[index], ray.start.y, ray.direction.y, length_along)
             : 0.0f;
+        // (Since 0.19.1: by height crossed, the ray direction's |y|.)
+        [branch]
+        if ((volume_fields[index].info.y & VOLUME_FIELD_BY_HEIGHT) != 0u)
+        {
+            optical[index + 1u] *= abs(ray.direction.y);
+        }
     }
     const float total = optical[0] + optical[1] + optical[2];
     if (!(total > 0.0f))
@@ -166,7 +183,10 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
         colour += optical[medium] * medium_colour;
     }
     const float transmittance = exp(-total);
-    return volume_cap(float4((1.0f - transmittance) * colour / total, transmittance), volume_camera_cap.w);
+    // (Since 0.19.1 at most VOLUME_LIGHT_LIMIT a unit of opacity, so that the target stays finite.)
+    const float3 scattered =
+        min((1.0f - transmittance) * colour / total, VOLUME_LIGHT_LIMIT * (1.0f - transmittance));
+    return volume_cap(float4(scattered, transmittance), volume_camera_cap.w);
 }
 
 // A pixel's ray from its opaque depth (ndc depth stored_depth; the background, 1: the ray at ndc depth 0.5, to far):

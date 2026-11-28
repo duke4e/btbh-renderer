@@ -1507,3 +1507,157 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       item 17's ring reads "more than the 3 frames SDL allows a window its swapchain throttles": a hidden or minimized
       window's frames aren't throttled, a slot may still be in flight there, and the map's `cycle` true keeps it correct
       at the price of a 32 KiB copy; the smoke's split empty frames carry the `IN_VOLUMES` quads.
+19. **v2's volume asks** (after 0.19.0's release; v2 builds from `v0.19.0`). Four additions and a CPU question, all in
+    reserved bytes and bits, no struct changing size: a game that sets none of them draws 0.19.0's frames (and 0.19.1's
+    empty ones) to the byte and makes no new pipeline, allocation or wait. `BTBH_GPU_SCENE_HAS_VOLUME_HAZE` names them.
+    The shaders that change bytes: `production_volume_froxel.comp`, `production_volume_analytic.frag`, and the
+    `IN_VOLUMES` variants that hold the analytic tier (`production_particle_lit_volumes.frag`, its `_2d_shadows_volumes`
+    and `_unshadowed_volumes` siblings, `production_model_unlit_volumes.frag`); with the new fields at 0 they draw what
+    0.19.0's do (the smoke: 0 pixels differ over grid, analytic and `IN_VOLUMES` frames).
+    - **The global medium's start and ramp** (`global_start` and `global_ramp`, offsets 6 and 7, the old `reserved16`).
+      v2 draws its distance haze with the composite's fog and wanted its volumes to carry it, lit and shadowed like the
+      rest of the medium. Two bytes only, so fractions of `far_distance` in 255ths (at 400 m, steps of 1.6 m): the
+      global medium (uniform and height fog) is 0 before `far * start / 255` and rises linearly to its full density over
+      `far * ramp / 255` of view depth (a step without a ramp). The froxel pass multiplies it by
+      `saturate((z - start) / ramp)` at each froxel's view depth (`mul(view_projection, p).w`, so a split's views each
+      take their own); the analytic tier, and so the `IN_VOLUMES` variants at `ANALYTIC`, integrate it in closed form,
+      splitting the segment at the start and the ramp's end: nothing before, the uniform part's
+      `density * t^2 / (2 * width)` and the height fog's ramp-weighted exponential (`volume_height_ramp_integral`, with
+      a series where the exponent is small) over the ramp, 0.19.0's formula past it. Both run in a branch taken only
+      with a start or a ramp, so without them the shaders compute what they did. Not shaped: the fields, the local
+      volumes and the height fog's dimming of the sun (the medium between a point and the sun, not the camera).
+      - **Matching the composite's fog:** its opacity at view depth `d` is `1 - exp(-((d - s) * k)^2)` (`s` the
+        `fog_start_distance`, `k` the `fog_density`); a medium rising as `D * (z - s) / R` has optical depth
+        `D * (d - s)^2 / (2 * R)` along the view's axis up to `s + R`, so `global_density = 2 * R * k^2` with the ramp
+        reaching `far_distance` (`global_ramp = 255 - global_start`) gives the same opacity at the screen's centre. Off
+        the axis a ray crosses `1 / cos` more of it (1.15 at the edge of a 60-degree vertical field, 1.54 in a 16:9
+        frame's corners), which the composite's fog, a function of depth, doesn't count. `fog_maximum_opacity`
+        corresponds to `maximum_opacity` (which caps every medium), the edge fade has no counterpart, and the background
+        takes the haze up to `far_distance` where the composite leaves it to the clear colour. The volumes' haze is lit
+        (albedo, phase, the sun's shadow, the sky) where the composite's is a flat colour: a game moving its haze into
+        the volumes turns the composite's down for the same frames.
+    - **Fields by height** (`BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT`, field flag bit 4). v2 drew its fog of war as
+      stacked horizontal sheets, which fog a ray by the height it crosses; a field counts the length, so the top of the
+      screen, where rays run flatter and longer, fogged more (the smoke's ground: 0.963 of it fogged in the top tenth of
+      the screen, 0.752 in the bottom one, where sheets fog 0.695 everywhere). The flag multiplies the field's
+      extinction by the ray's `|y|` (the froxel pass by the camera-to-froxel direction's, the analytic tier by the
+      ray's), and `integral of sigma(y(t)) * |dy/dt| dt` is `integral of sigma(y) dy`, the sheets' sum, at any angle.
+      Emission is per unit of density, so the field's own light follows it; a level ray takes nothing, as from sheets.
+      With `ALONG_VIEW` the texel is still read where the ray meets `anchor_height`.
+    - **A field's light scale** (`light_scale_256`, offset 110, the old `reserved[2]`): the field's scattered light is
+      its albedo times the light everywhere the shaders read it, so the renderer packs `albedo * light_scale_256 / 256`
+      (0 packs the albedo's own bits) and no shader changes. The albedo is still checked against 0..1; the product may
+      pass 1.
+    - **No global light scale:** `BTBHGPUSceneVolumes` has no bytes left once the start and the ramp took `reserved16`,
+      and `cascade_scale` and `cascade_height` belong to phase 2. `global_albedo` reaches 1, `sky_scale` and
+      `local_light_scale` scale those lights for every medium and `global_emission` brightens the haze; a scale on the
+      sun's light for the global medium waits for a struct change.
+    - **The prewarm of the `IN_VOLUMES` variants** (`BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES`, volumes flag bit 3; bit
+      2, the first build's composite fold, stays refused so that an old binding's value still fails). v2 sets the bit on
+      some lit smoke draws and not on others of the same kind, so its templates didn't cover them. During a prewarm with
+      the flag, the model pipelines' ensure treats every batch as having the bit, and its own rules pick those that take
+      a variant (a lit particle not skinned, a batch the fast unlit shader draws in the transparent pass); an opaque
+      batch isn't refused, as it doesn't carry the bit. `prewarm_created_count` counts what it made. Presents ignore the
+      flag, so a frame pays nothing for it.
+    - **The renderer's CPU** (v2: "renderer cpu" +0.115 ms at 4K High with volumes on). v2's figure is the scene
+      report's prepare, upload, shadow, geometry and post encode (`v2-platform`'s `gpu.rs`); the grids' passes are
+      encoded outside these (the volume report's `cpu_encode_milliseconds`), the apply pass and the `IN_VOLUMES` draws
+      inside the geometry encode. The bench's new puffs and shots measured it with the typical setting (height fog and
+      six volumes) and 6 lit smoke puffs among 40 fast unlit shots (medians of 192 frames, ms, volumes off / on):
+
+      | v2's sum | The Deck preset, one view | split | 4K High, one view | split |
+      | --- | --- | --- | --- | --- |
+      | Puffs without `IN_VOLUMES` | 0.0689 / 0.0699 | 0.0852 / 0.0825 | 0.0961 / 0.0995 | 0.0926 / 0.0918 |
+      | Puffs with `IN_VOLUMES` | 0.0665 / 0.0611 | 0.0812 / 0.0784 | 0.0915 / 0.0960 | 0.0844 / 0.0879 |
+      | The grids' encode (outside the sum) | 0.009-0.012 | 0.014-0.016 | 0.010-0.011 | 0.016 |
+
+      With the cost log off, nothing near 0.115 ms: the geometry encode grows by 0.001-0.005 ms (the apply's encode and
+      the variants' binds), the puffs' bit costs nothing measurable, and the rest is noise. With the log on it did: the
+      log's splits inside the geometry phase (the SSAO's, the apply's, the second view's) submit and wait for the GPU,
+      and the phase's timer took them in, so volumes, which add the apply's split, added 0.10 ms at the Deck preset and
+      0.155 at 4K High. `btbh_gpu_scene_cost_split` now times itself and the phase leaves its splits out (0.023 and
+      0.010 remain with the log, the waits leaving the caches colder). That is the likeliest source of v2's figure;
+      nothing else cheap showed.
+    - **Measured** (the volumes bench under the perf lock, 24 rounds of 8 frames, paired on-off medians of the full
+      setting with each ask, one view / split, ms; the start and the ramp at 64 and 191, both fields' light scale 512):
+
+      | | Full | Start and ramp | Fog of war by height | Light scale |
+      | --- | --- | --- | --- | --- |
+      | `LOW`, the Deck preset | 0.070 / 0.129 | 0.071 / 0.121 | 0.074 / 0.130 | 0.072 / 0.132 |
+      | `HIGH`, 4K High | 0.491 / 0.824 | 0.443 / 0.714 | 0.488 / 0.841 | 0.492 / 0.825 |
+      | `ANALYTIC`, 1440p, one view | 0.212 | 0.231 | 0.215 | (no shader change) |
+
+      Each within the others' 10th-90th percentiles: the asks cost nothing measurable.
+    - **Tests:** the volumes test checks the start and the ramp's closed form against a 200000-step quadrature (a
+      uniform medium and height fog above and below its base, rays up, level and down, the start before near, inside the
+      segment and past it, with and without a ramp: 60 cases, within 5e-6 relative), that without them the analytic tier
+      is 0.19.0's formula, a field by height against 4000 sheets of v2's fog of war profile at 10 angles (within 1e-5
+      relative; by length the flattest ray takes 3.88 times as much), the light scale's packing (0 the albedo's bits,
+      512 twice, 64 a quarter) and the new bits accepted. The smoke draws each on the GPU against the CPU reference: the
+      start and the ramp at `LOW` (froxels, integration, the apply), `ANALYTIC` and the `IN_VOLUMES` quads at both, the
+      near ground clearer (22.2 % of the fog without them); the fog of war by height per tenth of the screen against a
+      CPU sum over sheets (0.695 in every tenth, worst 0.0002 at `ANALYTIC`, 0.0004 at `LOW`); a light scale of 512
+      drawing as the albedo doubled and 256 as 0, to the byte, at `LOW` and `ANALYTIC`; the prewarm flag making 52
+      things where its absence makes 48 (the four `_volumes` pipelines of its batches), after which frames with the bit
+      make 0 (12 without the flag); and, against the shaders before the asks, five frames (grid `LOW` and `HIGH`,
+      `ANALYTIC`, `IN_VOLUMES` quads at `LOW` and `ANALYTIC`) with the new fields at 0: 0 pixels differ.
+20. **The review's fixes (volume asks)** (an independent review of `13d1d6d2..3dd19286`; nothing serious).
+    - **The ramp's height fog near level rays** (its finding 1). Over the ramp the height fog's optical depth is
+      `c * span * (1 - e^-x) / x + span^2 * (1 - e^-x (1 + x)) / x^2` at `x = falloff * dy * span`; item 19's build took
+      the closed forms past `|x|` 1e-3, where the second cancels (it loses `ulp(e^-x) / x^2`): 17 % off just past the
+      limit with a correctly rounded exp, and below 0 with one 4-5 ulp off, which Vulkan allows (`exp`: 3 + 2|x| ulp).
+      That is a band of near-level rays at `ANALYTIC` (and the `IN_VOLUMES` variants there) with height fog and a start
+      or ramp: with `height_falloff` 0.005 and a 50 m ramp, rays 0.1-0.35 degrees below the horizon. Both shares now
+      take their series to `x^7` below `|x|` 0.5 (`btbh_volume_ramp_shares`, `volume_ramp_shares`; within 2e-7 there)
+      and the closed forms above it, where an exp 6 ulp off moves them by under 1e-5 (a float emulation over `|x|` from
+      1e-6 to 4 put the cutoff and the degree there: 0.1 with the series to `x^4` left 1.3e-4). The volumes test checks
+      the ramp against a double Simpson integral at slopes 1e-4 to 0.6, up and down, around the old and the new limits
+      (within 9.7e-7 in 80 cases; the old form failed it, 5.9 % off at slope -2e-4), and the shares with exp up to 6 ulp
+      off either way against double (within 6.7e-6, where the old closed form was 151 % off). Its other asks' asserts
+      now hold them near their measured size (the start and ramp's closed form within 5e-5 of quadrature, measured
+      7.2e-7; by height within 1e-4 of the sheets, measured 5.2e-6).
+    - **The CPU timers leave out every wait of the cost log** (findings 2 and 3). Item 19 took the log's splits out of
+      the geometry phase only. The second view's timer still held the split before it, so a view could take longer than
+      the frame; a pass frame's steps (`BTBH_GPU_COST_PASSES=1`: AO and SSR in the geometry phase, each post step,
+      FSR 3's) still counted, and so did the cascades' `RC_SOURCE` and `RC_FIELD` splits and, in the upload's timer, the
+      log's frame start (it waits out its warming and the GPU: about 10 ms). Now `btbh_gpu_cost_submit_piece`, which
+      every split and step goes through, and `btbh_gpu_cost_begin_frame` add their time to one counter, and the upload,
+      geometry, per-view, cascades and post timers leave out what it grew by inside them (`btbh_gpu_cost_less_waits`);
+      the runtime's own split counter goes. Without the log nothing changes. Measured with the volumes bench's typical
+      setting with 6 lit smoke puffs among 40 shots (medians of 192 frames, under the perf lock): with the cost log on,
+      the upload 0.021 ms against 10.44-10.65 before (the log's frame start), the sum v2 reads 0.15-0.22 ms against
+      10.6-10.9, and the geometry encode's volumes on-off difference 0.010 / 0.013 ms at the Deck preset and
+      0.024 / 0.024 at 4K High (one view / split), 0.021 / 0.016 and 0.013 / 0.016 with pass frames; without the log as
+      before (v2's sum 0.067-0.110 ms, volumes on within 0.01 of off).
+    - **Only the `IN_VOLUMES` pipelines a present draws** (finding 4). A present draws a variant only in the transparent
+      pass, which writes no auxiliary output, but with the outputs on (TAA, FSR 3, SSAO, HBAO, cascades) the model
+      pipelines' ensure made a fast unlit batch's variant with them too: since 0.19.0 for the batches with the bit
+      (their first frame, their prewarm), and with `PREWARM_IN_VOLUMES` for every eligible batch. The lit particle's
+      slot ignores the outputs, so only fast unlit kinds paid. Now the variant is made without them alone; what a
+      present picks doesn't change, so no present makes anything after the prewarm. In the smoke (its 12 quads: 3 fast
+      unlit kinds and a lit particle), without the outputs the flag's prewarm adds 4 pipelines (52 against 48), with
+      FSR 3 also 4 (95 against 91; 7 before the fix), and a prewarm of the batches with the bit the same; frames with
+      the bit then make 0, and a first frame with the bit and no prewarm makes 12 things with FSR 3 (21 before).
+    - **The light's limit** (finding 5). A field's `light_scale_256` reaches 256 times, and a volume's `light_scale`,
+      `sky_scale` and `local_light_scale` have no bound, so a lit medium could scatter past half float's 65504; where a
+      GPU's stores to half float round to infinity (Vulkan leaves it to the implementation), the scatter grid or the
+      picture took an Inf, which the temporal history and bloom spread. The froxel pass now writes at most 65504 of
+      scattered light per unit of extinction (`VOLUME_LIGHT_LIMIT`), so the integrated light is at most that per unit of
+      opacity (it is the light weighted by each slice's share of the opacity), and the analytic tier clamps its light at
+      65504 times its opacity: a pixel's blend `dst T + S` then stays within `max(dst, 65504)`. Below the limit the
+      values are the same bits, so the reference-shader smoke still finds 0 pixels different. Emission isn't limited.
+      The volumes test checks the CPU reference with an infinite light; the smoke draws a slab at `light_scale_256`
+      65535 under `sky_scale` 1000 and 1e38 at `LOW` and `ANALYTIC`: finite, the slab at 65472. On this PC the old
+      shaders' picture is finite too (the RTX 3070 Ti's stores to half float saturate, infinities included), so the case
+      shows the guarantee, not a failure here.
+    - **Docs** (findings 6-8): the header and the CHANGELOG state where the composite fog's match ends (off the axis;
+      the background, which the volumes haze up to `far_distance` and the composite doesn't fog; surfaces past
+      `far_distance`, which the volumes stop hazing; a start in steps of `far_distance / 255`), the froxel and analytic
+      blocks' comments name the start and ramp lanes, and the header and the CHANGELOG say that the old reserved bytes
+      aren't refused any more, so a host must zero them.
+    - **Shaders that change bytes again:** `production_volume_froxel.comp` (the limit),
+      `production_volume_analytic.frag` and the four `IN_VOLUMES` variants (the ramp's series and the limit). Measured
+      again (the volumes bench under the perf lock, paired on-off medians, one view / split): the full setting at the
+      Deck preset 0.071 / 0.130 ms, with the start and the ramp (64, 191) 0.070 / 0.118; at 4K High 0.477 / 0.833 and
+      0.447 / 0.720; `ANALYTIC` at 1440p 0.204 and 0.226 (one view). The asks measured 0.070 / 0.129, 0.071 / 0.121,
+      0.491 / 0.824, 0.443 / 0.714, 0.212 and 0.231: the same within noise.

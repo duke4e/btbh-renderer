@@ -61,9 +61,9 @@ cbuffer FroxelUniforms : register(b0, space2)
     float4 jitter;
     float4 global_albedo_density;
     float4 global_emission_g;
-    // height_density, height_base, height_falloff, 0
+    // height_density, height_base, height_falloff, the global medium's start (since 0.19.1; 0 without)
     float4 height;
-    // sky_scale, local_light_scale, point_light_ceiling, 0
+    // sky_scale, local_light_scale, point_light_ceiling, the global medium's ramp (since 0.19.1; 0 without)
     float4 scales;
     VolumeField fields[2];
     // the sun's travel direction, its energy
@@ -236,6 +236,12 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
     {
         global += height.x * exp(min(-height.z * (p.y - height.y), VOLUME_HEIGHT_EXPONENT_LIMIT));
     }
+    // (Since 0.19.1: the start and the ramp, height.w and scales.w, at the point's view depth.)
+    [branch]
+    if (height.w > 0.0f || scales.w > 0.0f)
+    {
+        global *= volume_haze_factor(height.w, scales.w, mul(view_projection, float4(p, 1.0f)).w);
+    }
     volume_medium_add(medium, global * clear, global_albedo_density.xyz, global_emission_g.w,
         global_emission_g.xyz, 1.0f, global_lit, true);
     [unroll]
@@ -262,7 +268,15 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
             continue;
         }
         const float noise = volume_noise_factor(field.noise.w, field.misc.x, field.noise.xyz, p, octaves);
-        const float sigma = field.albedo_density.w * value * profile * noise * clear;
+        float sigma = field.albedo_density.w * value * profile * noise * clear;
+        [branch]
+        if ((field.info.y & VOLUME_FIELD_BY_HEIGHT) != 0u)
+        {
+            // (Since 0.19.1: the density by height crossed, the ray direction's |y|.)
+            const float3 to_point = p - camera_position.xyz;
+            const float to_point_length = length(to_point);
+            sigma *= to_point_length > 0.000001f ? abs(to_point.y) / to_point_length : 1.0f;
+        }
         volume_medium_add(medium, sigma, field.albedo_density.xyz, field.emission_g.w, field.emission_g.xyz, 1.0f,
             (field.info.y & VOLUME_FIELD_UNLIT) == 0u, (field.info.y & VOLUME_FIELD_NO_LOCAL_LIGHTS) == 0u);
     }
@@ -494,7 +508,8 @@ void main(uint3 id : SV_DispatchThreadID)
         const float3 view = to_eye_length > 0.000001f ? to_eye / to_eye_length : float3(0.0f, 1.0f, 0.0f);
         lit = volume_lit(medium, centre, view, visibility);
     }
-    scatter_output[id] = float4(lit, medium.extinction);
+    // (Since 0.19.1 within half float's range: a light scale can't write Inf into the grid.)
+    scatter_output[id] = float4(min(lit, VOLUME_LIGHT_LIMIT), medium.extinction);
     emission_output[id] = float4(medium.emission, medium.local_extinction);
     // The kept visibility dithered by half a level of RGBA8 (a hash of the froxel and the frame), so that a history
     // blended by a small temporal_blend reaches its value on average instead of stalling short of it by the rounding.

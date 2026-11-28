@@ -45,6 +45,11 @@
  *   (BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP=1) and far closer than a reset; 60 empty frames keep it, 61 or a cut drop it.
  *   Without storage textures, local volumes alone keep DEVICE in the report. Views with no slices and only local
  *   volumes are empty.
+ * - Be The Bullet Hell v2's asks (0.19.1): the global medium's start and ramp at LOW (froxels, picture) and ANALYTIC,
+ *   with IN_VOLUMES quads; a fog of war BY_HEIGHT against a stack of sheets per tenth of the screen; a field's light
+ *   scale byte for byte against its albedo; PREWARM_IN_VOLUMES; with BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS, the new
+ *   fields at 0 against older volume shaders, to the byte. After the review: the light's limit keeps a picture lit
+ *   past half float's range finite.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -752,6 +757,9 @@ static BTBHGPUSceneVolume volume_of(uint8_t shape, float x, float y, float z, fl
 }
 
 #define CASE_VOLUMES 7u
+/* (0.19.1) the global medium's start and ramp every grid_case takes (0: none, as before). */
+static uint8_t case_global_start = 0u;
+static uint8_t case_global_ramp = 0u;
 
 typedef struct GridCase {
     BTBHGPUSceneVolume list[CASE_VOLUMES];
@@ -808,6 +816,8 @@ static void grid_case(GridCase *grid, const FieldTexture *current, const FieldTe
     volumes->reactive_scale = 0.6f;
     volumes->volume_count = CASE_VOLUMES;
     volumes->volumes = list;
+    volumes->global_start = case_global_start;
+    volumes->global_ramp = case_global_ramp;
     /* Field 0: the fog of war, read along the view, blended between its two writes. */
     BTBHGPUSceneVolumeField *fog = &volumes->fields[0];
     fog->texture = current != NULL ? current->texture : NULL;
@@ -2823,6 +2833,477 @@ static void check_empty_history(BTBHGPUDevice *device) {
     close_window(&path);
 }
 
+/* ---- 0.19.1: Be The Bullet Hell v2's asks ---- */
+
+/* The global medium's start and ramp (global_start 64, global_ramp 51 of 255: from 6.0 to 10.8 deep of far 24): the
+   grid's froxels and its picture at LOW, the analytic tier's picture, and the IN_VOLUMES quads at LOW and ANALYTIC,
+   against the CPU reference (which takes them from the packed blocks); the near ground clears of the global fog. */
+static void check_asks_start(SmokeWindow *smoke, FieldTexture *current, FieldTexture *previous) {
+    Params params = params_default();
+    params.local_lights = true;
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    float *without = read_hdr(smoke);
+    free(frame);
+    case_global_start = 64u;
+    case_global_ramp = 51u;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    float *picture = read_hdr(smoke);
+    free(frame);
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    assert(fabsf(u->height[3] - 24.0f * 64.0f / 255.0f) < 1.0e-5f &&
+        fabsf(u->scales[3] - 24.0f * 51.0f / 255.0f) < 1.0e-5f);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.textures[0][0] = current;
+    fields.textures[0][1] = previous;
+    Grid read = check_grid(smoke, 0u, &fields, sun_clear, "start and ramp, grid (LOW)");
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    check_apply(smoke, opaque, picture, &read, &camera, 0u, 0u, WIDTH, &fields, "start and ramp, apply (LOW)");
+    free_grid(&read);
+    /* The bottom rows (the near ground, under the start) are clearer than without it. */
+    double clearer = 0.0;
+    double before = 0.0;
+    for (uint32_t y = HEIGHT - 20u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            const size_t at = ((size_t)y * WIDTH + x) * 4u;
+            clearer += fabs((double)picture[at + 1u] - (double)opaque[at + 1u]);
+            before += fabs((double)without[at + 1u] - (double)opaque[at + 1u]);
+        }
+    }
+    assert(clearer < 0.9 * before);
+    free(picture);
+    free(without);
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true);
+    set_volumes(smoke, &grid.volumes);
+    frame = frame_pixels(smoke, &params, &report);
+    picture = read_hdr(smoke);
+    free(frame);
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    assert(analytic->depth[2] > 6.0f && analytic->depth[3] > 4.7f);
+    check_apply(smoke, opaque, picture, NULL, &camera, 0u, 0u, WIDTH, &fields, "start and ramp, analytic");
+    free(picture);
+    free(opaque);
+    InScene scene;
+    in_scene_create(smoke, &scene);
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW,
+        "start and ramp, in volumes (LOW)");
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
+        "start and ramp, in volumes (ANALYTIC)");
+    in_scene_destroy(&scene);
+    case_global_start = 0u;
+    case_global_ramp = 0u;
+    set_volumes(smoke, NULL);
+    printf("start and ramp: the near ground clearer (%.1f %% of the fog without them), grid, picture, analytic and "
+           "IN_VOLUMES quads against the reference\n", 100.0 * clearer / before);
+}
+
+/* The fog of war by height against sheets: v2's field (unlit and black, so T is the picture over the opaque one; bottom
+   -1, top 4.6, h^1.5, 3 soft above, density 0.32, ALONG_VIEW at the ground), the fogged share (1 - T) per tenth of
+   the screen, top down, against a stack of 2000 horizontal sheets of the same profile (each dy thick, density *
+   profile * dy of optical depth from any ray crossing it; those the ray crosses from view depth near down to the
+   ground). With BY_HEIGHT the field matches the sheets at ANALYTIC and LOW; by length it fogs the top more. */
+static void by_height_shares(SmokeWindow *smoke, uint8_t quality, bool by_height, const float *opaque, double out[10]) {
+    BTBHGPUSceneVolumes volumes = empty_setting(quality);
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+    volumes.near_distance = 0.5f;
+    volumes.far_distance = 40.0f;
+    BTBHGPUSceneVolumeField *fog = &volumes.fields[0];
+    fog->bottom = -1.0f;
+    fog->top = 4.6f;
+    fog->top_softness = 3.0f;
+    fog->density = 0.32f;
+    fog->profile_exponent = 1.5f;
+    fog->flags = (uint8_t)(BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT |
+        (by_height ? BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT : 0u));
+    set_volumes(smoke, &volumes);
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *picture = read_hdr(smoke);
+    free(frame);
+    for (uint32_t band = 0u; band < 10u; ++band) {
+        double sum = 0.0;
+        uint32_t count = 0u;
+        for (uint32_t y = band * HEIGHT / 10u; y < (band + 1u) * HEIGHT / 10u; ++y) {
+            for (uint32_t x = 0u; x < WIDTH; ++x) {
+                const size_t at = ((size_t)y * WIDTH + x) * 4u;
+                for (size_t channel = 0u; channel < 3u; ++channel) {
+                    sum += 1.0 - (double)picture[at + channel] / (double)opaque[at + channel];
+                    count += 1u;
+                }
+            }
+        }
+        out[band] = sum / (double)count;
+    }
+    free(picture);
+}
+
+static void check_asks_by_height(SmokeWindow *smoke) {
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    /* The sheets: each pixel's ray from the camera, from view depth near (0.5) down to the ground (y 0). */
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    BTBHVolumeFieldUniforms profile;
+    BTBHGPUSceneVolumeField fog;
+    memset(&fog, 0, sizeof(fog));
+    fog.bottom = -1.0f;
+    fog.top = 4.6f;
+    fog.top_softness = 3.0f;
+    fog.density = 0.32f;
+    fog.profile_exponent = 1.5f;
+    btbh_volume_pack_field(&fog, &profile);
+    double sheets[10];
+    for (uint32_t band = 0u; band < 10u; ++band) {
+        double sum = 0.0;
+        uint32_t count = 0u;
+        for (uint32_t y = band * HEIGHT / 10u; y < (band + 1u) * HEIGHT / 10u; ++y) {
+            for (uint32_t x = 0u; x < WIDTH; x += 4u) {
+                float point[3];
+                float z = 0.0f;
+                assert(ground_hit(&camera, (float)x + 0.5f, (float)y + 0.5f, point, &z));
+                const float d[3] = {point[0] - camera.position[0], point[1] - camera.position[1],
+                    point[2] - camera.position[2]};
+                const float distance = sqrtf(btbh_volume_dot3(d, d));
+                const float y_start = camera.position[1] + d[1] / distance * (0.5f * distance / z);
+                double optical = 0.0;
+                const uint32_t layers = 2000u;
+                const float span = fog.top + fog.top_softness - fog.bottom;
+                for (uint32_t layer = 0u; layer < layers; ++layer) {
+                    const float h = fog.bottom + ((float)layer + 0.5f) * span / (float)layers;
+                    if (h >= 0.0f && h <= y_start) {
+                        optical += (double)(fog.density * btbh_volume_profile(&profile, h) * span / (float)layers);
+                    }
+                }
+                sum += 1.0 - exp(-optical);
+                count += 1u;
+            }
+        }
+        sheets[band] = sum / (double)count;
+    }
+    double analytic[10];
+    double grid[10];
+    double by_length[10];
+    by_height_shares(smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true, opaque, analytic);
+    by_height_shares(smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true, opaque, grid);
+    by_height_shares(smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, false, opaque, by_length);
+    printf("by height, fogged share per tenth of the screen, top down (sheets / ANALYTIC by height / LOW by height / "
+           "ANALYTIC by length):");
+    double worst_analytic = 0.0;
+    double worst_grid = 0.0;
+    for (uint32_t band = 0u; band < 10u; ++band) {
+        printf(" %.3f/%.3f/%.3f/%.3f", sheets[band], analytic[band], grid[band], by_length[band]);
+        worst_analytic = fmax(worst_analytic, fabs(analytic[band] - sheets[band]));
+        worst_grid = fmax(worst_grid, fabs(grid[band] - sheets[band]));
+    }
+    printf("; worst %.4f (ANALYTIC), %.4f (LOW)\n", worst_analytic, worst_grid);
+    assert(worst_analytic < 0.005 && worst_grid < 0.03);
+    /* By length the top tenth (the flattest rays) fogs well past the sheets. */
+    assert(by_length[0] > sheets[0] + 0.05);
+    free(opaque);
+    set_volumes(smoke, NULL);
+}
+
+/* The field's light scale: a lit field along the view with albedo 0.4 and light_scale_256 512 draws its albedo 0.8
+   without one, to the byte; 256 draws as 0; 512 brightens; at LOW and ANALYTIC. */
+static void check_asks_light_scale(SmokeWindow *smoke) {
+    static const uint8_t qualities[2] = {BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC};
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        BTBHGPUSceneVolumes volumes = empty_setting(qualities[index]);
+        volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+        BTBHGPUSceneVolumeField *mist = &volumes.fields[0];
+        mist->bottom = -1.0f;
+        mist->top = 1.5f;
+        mist->top_softness = 1.0f;
+        mist->density = 0.3f;
+        mist->albedo[0] = 0.4f;
+        mist->albedo[1] = 0.4f;
+        mist->albedo[2] = 0.4f;
+        mist->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+        set_volumes(smoke, &volumes);
+        uint8_t *plain = frame_pixels(smoke, &params, &report);
+        mist->light_scale_256 = 256u;
+        set_volumes(smoke, &volumes);
+        uint8_t *unit = frame_pixels(smoke, &params, &report);
+        mist->light_scale_256 = 512u;
+        set_volumes(smoke, &volumes);
+        uint8_t *doubled = frame_pixels(smoke, &params, &report);
+        mist->light_scale_256 = 0u;
+        mist->albedo[0] = 0.8f;
+        mist->albedo[1] = 0.8f;
+        mist->albedo[2] = 0.8f;
+        set_volumes(smoke, &volumes);
+        uint8_t *albedo = frame_pixels(smoke, &params, &report);
+        const uint32_t brighter = differing_pixels(plain, doubled);
+        assert(differing_pixels(plain, unit) == 0u && differing_pixels(doubled, albedo) == 0u && brighter > 1000u);
+        free(plain);
+        free(unit);
+        free(doubled);
+        free(albedo);
+    }
+    set_volumes(smoke, NULL);
+    printf("light scale: 512 draws the albedo doubled to the byte, 256 draws as 0, at LOW and ANALYTIC\n");
+}
+
+/* (The review of the asks) the light's limit: a lit slab with light_scale_256 65535 under sky_scale 1000 scatters
+   about 77000 a unit of opacity, past half float's 65504, and under sky_scale 1e38 past float's range (the light itself
+   infinite). The HDR picture stays finite at LOW and ANALYTIC, the slab near the limit. With
+   BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS a fresh window draws the same with the shaders before the limit and counts the
+   values its picture holds that aren't finite (reported, not required: on the RTX 3070 Ti the 0.19.1 work was
+   measured on, the stores to half float saturate, infinities included, so the old shaders' picture stays finite too;
+   Vulkan doesn't promise it). The volumes test checks the CPU reference's limit. */
+static uint32_t picture_not_finite(const float *values, float *largest) {
+    uint32_t count = 0u;
+    for (size_t index = 0u; index < (size_t)WIDTH * HEIGHT; ++index) {
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            const float value = values[index * 4u + channel];
+            if (!isfinite(value)) {
+                count += 1u;
+            } else if (value > *largest) {
+                *largest = value;
+            }
+        }
+    }
+    return count;
+}
+
+static void check_asks_light_limit(BTBHGPUDevice *device, SmokeWindow *smoke) {
+    static const uint8_t qualities[2] = {BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC};
+    static const float sky_scales[2] = {1000.0f, 1.0e38f};
+    const char *directory = SDL_getenv("BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS");
+    const bool with_reference = directory != NULL && directory[0] != '\0';
+    ShaderSet reference;
+    if (with_reference) {
+        shader_set_in(&reference, directory);
+    }
+    /* [shaders: now, before][the sky scale][the quality] */
+    uint32_t infinite[2][2][2];
+    float largest[2][2][2];
+    memset(infinite, 0, sizeof(infinite));
+    memset(largest, 0, sizeof(largest));
+    for (uint32_t which = 0u; which < (with_reference ? 2u : 1u); ++which) {
+        SmokeWindow before;
+        SmokeWindow *window = smoke;
+        if (which == 1u) {
+            before = open_window(device, "BTBH volumes smoke (the light's limit, shaders before it)");
+            window = &before;
+        }
+        for (uint32_t sky = 0u; sky < 2u; ++sky) {
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                BTBHGPUSceneVolumes volumes = empty_setting(qualities[index]);
+                volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+                volumes.sky_scale = sky_scales[sky];
+                BTBHGPUSceneVolumeField *mist = &volumes.fields[0];
+                mist->bottom = -1.0f;
+                mist->top = 1.5f;
+                mist->top_softness = 1.0f;
+                mist->density = 2.0f;
+                mist->albedo[0] = 1.0f;
+                mist->albedo[1] = 1.0f;
+                mist->albedo[2] = 1.0f;
+                mist->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+                mist->light_scale_256 = 65535u;
+                set_volumes(window, &volumes);
+                Params params = params_default();
+                params.shaders = which == 0u ? &shaders : &reference;
+                BTBHGPUSceneReport report;
+                uint8_t *frame = frame_pixels(window, &params, &report);
+                free(frame);
+                float *picture = read_hdr(window);
+                infinite[which][sky][index] = picture_not_finite(picture, &largest[which][sky][index]);
+                free(picture);
+            }
+        }
+        set_volumes(window, NULL);
+        if (which == 1u) {
+            close_window(&before);
+        }
+    }
+    printf("light limit: light_scale_256 65535 under sky_scale 1000 (about 77000 a unit of opacity) and 1e38 draws a "
+           "finite picture at LOW (largest %.0f, %.0f) and ANALYTIC (%.0f, %.0f)", (double)largest[0][0][0],
+        (double)largest[0][1][0], (double)largest[0][0][1], (double)largest[0][1][1]);
+    if (with_reference) {
+        printf("; the shaders before the limit: %u, %u values not finite at LOW and %u, %u at ANALYTIC (largest "
+               "finite %.0f)\n", infinite[1][0][0], infinite[1][1][0], infinite[1][0][1], infinite[1][1][1],
+            (double)largest[1][0][0]);
+    } else {
+        printf("\n");
+    }
+    for (uint32_t sky = 0u; sky < 2u; ++sky) {
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            assert(infinite[0][sky][index] == 0u && largest[0][sky][index] > 60000.0f);
+        }
+    }
+}
+
+/* PREWARM_IN_VOLUMES: on fresh windows, a prewarm of batches without the IN_VOLUMES bit (the fast unlit shader
+   straight, added and multiplied, and a lit particle) with the flag makes their _volumes variants, so frames with the
+   bit on them make nothing; without the flag those frames make them; a prewarm of the batches with the bit (0.19.0's
+   way) makes the same. The prewarm's count says how many it added. Without the auxiliary outputs (LINEAR) and with them
+   (FSR 3: temporal), which the transparent pass doesn't write: since the review the flag adds as many pipelines either
+   way (it made the fast unlit kinds' twice, with the outputs too, before). */
+static void prewarm_in_case(BTBHGPUDevice *device, uint8_t upscale_mode, uint32_t mode, uint32_t *created,
+    uint32_t *made, uint8_t *upscaled) {
+    static const char *const titles[3] = {
+        "BTBH volumes smoke (prewarm all)", "BTBH volumes smoke (prewarm without)",
+        "BTBH volumes smoke (prewarm the bits)",
+    };
+    const ShaderSet *set = &shaders;
+    SmokeWindow smoke = open_window(device, titles[mode]);
+    InScene scene;
+    in_scene_create(&smoke, &scene);
+    BTBHGPUSceneVolumes volumes = empty_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
+    volumes.global_density = 0.03f;
+    volumes.flags = mode == 0u ? BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES : 0u;
+    set_volumes(&smoke, &volumes);
+    Params params = params_default();
+    params.upscale_mode = upscale_mode;
+    params.extra_batches = scene.batches;
+    params.extra_instances = &scene.instances[0][0];
+    params.extra_count = IN_QUADS;
+    const BTBHGPUSceneLighting lighting = lighting_of(&params);
+    const BTBHGPUScenePost post = post_plain(upscale_mode);
+    BTBHGPUSceneGeometryBatch batches[1u + IN_QUADS];
+    batches[0] = mesh_batch(smoke.ground, 0u);
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        batches[1u + index] = scene.batches[index];
+        batches[1u + index].first_instance = 2u + index;
+        batches[1u + index].flags2 = mode == 2u ? BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES : 0u;
+    }
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_window_scene_prewarm(smoke.window, set->paths[0], set->paths[1], set->paths[2],
+        set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
+        set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post, batches, 1u + IN_QUADS, &report) ==
+        BTBH_GPU_OK);
+    *created = report.prewarm_created_count;
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+    uint32_t covered = 0u;
+    /* (The first frame without bits flushes what no prewarm makes: the instance buffers.) */
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        scene.batches[index].flags2 = 0u;
+    }
+    uint8_t *frame = frame_pixels(&smoke, &params, &report);
+    free(frame);
+    *upscaled = report.upscale_mode;
+    (void)made_entries(smoke.window, &covered, false);
+    for (uint32_t index = 0u; index < IN_QUADS; ++index) {
+        scene.batches[index].flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES;
+    }
+    frame = frame_pixels(&smoke, &params, &report);
+    free(frame);
+    *made = made_entries(smoke.window, &covered, false);
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
+    set_volumes(&smoke, NULL);
+    in_scene_destroy(&scene);
+    close_window(&smoke);
+}
+
+static void check_asks_prewarm(BTBHGPUDevice *device) {
+    static const uint8_t upscales[2] = {BTBH_GPU_SCENE_UPSCALE_LINEAR, BTBH_GPU_SCENE_UPSCALE_FSR3};
+    /* [without, with the auxiliary outputs][the flag, neither, the bits] */
+    uint32_t created[2][3];
+    uint32_t made[2][3];
+    uint8_t upscaled[2][3];
+    for (uint32_t outputs = 0u; outputs < 2u; ++outputs) {
+        for (uint32_t mode = 0u; mode < 3u; ++mode) {
+            prewarm_in_case(device, upscales[outputs], mode, &created[outputs][mode], &made[outputs][mode],
+                &upscaled[outputs][mode]);
+        }
+    }
+    const bool fsr3 = upscaled[1][0] == BTBH_GPU_SCENE_UPSCALE_FSR3;
+    for (uint32_t outputs = 0u; outputs < (fsr3 ? 2u : 1u); ++outputs) {
+        printf("prewarm IN_VOLUMES (%s): the flag's prewarm made %u things (%u without it: %u more, the _volumes "
+               "pipelines; the bits' prewarm %u more); frames with the bit made %u after it, %u after the bits' and %u "
+               "after neither\n", outputs == 0u ? "no auxiliary outputs" : "auxiliary outputs, FSR 3",
+            created[outputs][0], created[outputs][1], created[outputs][0] - created[outputs][1],
+            created[outputs][2] - created[outputs][1], made[outputs][0], made[outputs][2], made[outputs][1]);
+        assert(made[outputs][0] == 0u && made[outputs][2] == 0u && made[outputs][1] > 0u &&
+            created[outputs][0] > created[outputs][1] &&
+            created[outputs][0] - created[outputs][1] == created[outputs][2] - created[outputs][1]);
+    }
+    if (fsr3) {
+        /* The transparent pass writes no auxiliary output, so its variants are the same pipelines either way. */
+        assert(created[1][0] - created[1][1] == created[0][0] - created[0][1]);
+    } else {
+        printf("prewarm IN_VOLUMES (auxiliary outputs): skipped (no FSR 3 on this device)\n");
+    }
+}
+
+/* (BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS=<a shader directory of 0.19.0's volume shaders>: the new fields at 0 draw the
+   frames those shaders draw, to the byte: the grid case at LOW and HIGH, ANALYTIC, and the IN_VOLUMES quads at LOW and
+   ANALYTIC, each on two fresh windows, one per shader set. Not run otherwise.) */
+static void check_asks_reference_shaders(BTBHGPUDevice *device) {
+    const char *directory = SDL_getenv("BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS");
+    if (directory == NULL || directory[0] == '\0') {
+        printf("reference shaders: skipped (BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS not set)\n");
+        return;
+    }
+    ShaderSet reference;
+    shader_set_in(&reference, directory);
+    static const uint8_t qualities[5] = {
+        BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
+        BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
+    };
+    uint8_t *frames[2][5];
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        SmokeWindow smoke = open_window(device, which == 0u ? "BTBH volumes smoke (shaders)" :
+            "BTBH volumes smoke (reference shaders)");
+        FieldTexture field;
+        field_create(&smoke, &field, 40.0f, 44.0f, 14.0f);
+        InScene scene;
+        in_scene_create(&smoke, &scene);
+        for (uint32_t index = 0u; index < 5u; ++index) {
+            GridCase grid;
+            grid_case(&grid, &field, NULL, qualities[index], true);
+            set_volumes(&smoke, &grid.volumes);
+            Params params = params_default();
+            params.shaders = which == 0u ? &shaders : &reference;
+            params.local_lights = true;
+            if (index >= 3u) {
+                params.extra_batches = scene.batches;
+                params.extra_instances = &scene.instances[0][0];
+                params.extra_count = IN_QUADS;
+            }
+            BTBHGPUSceneReport report;
+            frames[which][index] = frame_pixels(&smoke, &params, &report);
+        }
+        set_volumes(&smoke, NULL);
+        in_scene_destroy(&scene);
+        btbh_gpu_texture_destroy(field.texture);
+        close_window(&smoke);
+    }
+    uint32_t differ = 0u;
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        differ += differing_pixels(frames[0][index], frames[1][index]);
+        free(frames[0][index]);
+        free(frames[1][index]);
+    }
+    printf("reference shaders: 5 frames (grid LOW and HIGH, ANALYTIC, IN_VOLUMES quads at LOW and ANALYTIC) with the "
+           "new fields at 0 against %s's shaders: %u pixels differ\n", directory, differ);
+    assert(differ == 0u);
+}
+
 typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
@@ -3017,6 +3498,12 @@ int main(void) {
     check_empty_toggle(device);
     check_back_to_back(device);
     check_empty_history(device);
+    check_asks_start(&a, &current, &previous);
+    check_asks_by_height(&a);
+    check_asks_light_scale(&a);
+    check_asks_light_limit(device, &a);
+    check_asks_prewarm(device);
+    check_asks_reference_shaders(device);
     check_reactive(&b);
     check_setter(&a, &b, &current);
     check_fallbacks(device, &a);
