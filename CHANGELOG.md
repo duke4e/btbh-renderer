@@ -19,7 +19,8 @@ bytes take its first reserved word, the scene report's count its tail padding, t
 fallback value, the volumes' start and ramp their `reserved16`, a field's light scale its reserved bytes). Rust
 bindings: `BTBHGPUWindowHDRState.reserved` is `[u32; 4]` now (was 5), after the new bytes; `BTBHGPUSceneReport` gains a
 field at its end; `BTBHGPUSceneVolumes.reserved16` is `global_start: u8` and `global_ramp: u8` now, and
-`BTBHGPUSceneVolumeField.reserved: [u8; 2]` is `light_scale_256: u16`.
+`BTBHGPUSceneVolumeField.reserved: [u8; 2]` is `light_scale_256: u16`. 0.19.0 refused those bytes unless 0 and 0.19.1
+reads them: a host that leaves them uninitialised now draws a garbage start, ramp or light scale, so zero the structs.
 
 #### Added
 - **HDR: the cause of the last change** (`BTBH_GPU_HAS_HDR_CHANGE_CAUSE`, RFC 0017 as built item 24):
@@ -67,7 +68,8 @@ field at its end; `BTBHGPUSceneVolumes.reserved16` is `global_start: u8` and `gl
   height fog's dimming of the sun aren't shaped by it. The HDR composite's distance fog (opacity
   `1 - exp(-((depth - fog_start_distance) * fog_density)^2)` at a view depth) is this medium with
   `global_density = 2 * ramp * fog_density^2`, the same start and the ramp reaching `far_distance`
-  (`global_ramp = 255 - global_start`), along the view's axis (Known).
+  (`global_ramp = 255 - global_start`), along the view's axis, short of `far_distance`, off the background and at a
+  start in steps of `far_distance / 255` (Known).
 - **Lit volumes: `BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT`** (field flag bit 4): the field's density counts per unit of
   height a ray crosses, not per unit of its length (its extinction times the ray direction's `|y|`), so a ray takes
   from the field what it would from a stack of horizontal sheets of the field's profile, whatever its angle: the fog
@@ -76,7 +78,7 @@ field at its end; `BTBHGPUSceneVolumes.reserved16` is `global_start: u8` and `gl
 - **Lit volumes: `BTBHGPUSceneVolumeField.light_scale_256`** (offset 110, in what was `reserved[2]`): scales the light
   the field scatters, not its emission, by `light_scale_256 / 256` (0: 1, as before; 512 twice, 64 a quarter), so a
   palette's dark albedo can light up without leaving 0..1. The renderer folds it into the albedo it packs for the
-  shaders, which don't change for it.
+  shaders, which don't change for it. The scattered light stops at 65504 (Fixed).
 - **Lit volumes: `BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES`** (volumes flag bit 3; bit 2, the first 0.19.0 build's
   composite fold, stays refused): a prewarm with the volumes set also makes the `IN_VOLUMES` variants' pipelines of
   every batch that could take them, with the bit or not (a lit particle not skinned, a batch the fast unlit shader
@@ -120,12 +122,28 @@ field at its end; `BTBHGPUSceneVolumes.reserved16` is `global_start: u8` and `gl
   prewarm), so that such frames make none; a hidden or minimized window's frames aren't throttled, and there a slot
   may still be in flight, so each is mapped with `cycle` true and SDL then makes a 32 KiB copy. The volumes' memory is
   now what 0.19.0 stated (36 bytes a froxel a view, `HIGH` 31.6 MiB), plus 96 KiB for the three more transfer buffers.
-- **The scene report's `cpu_geometry_encode_milliseconds` with the cost log** (RFC 0019 item 19): with
-  `BTBH_GPU_COST_LOG=1` the geometry phase's time took in the submits and waits of the log's splits inside it (the
-  SSAO's, the volumes' apply's, the second view's), so turning volumes on (and so the apply's split) added 0.10 ms at
-  the Deck preset and 0.155 at 4K High that the CPU didn't spend encoding. It now leaves them out: volumes add 0.023
-  and 0.010 ms to it with the log on, 0.001-0.002 and 0.004-0.005 without it (where nothing changes). Most likely the
-  source of v2's renderer CPU +0.115 ms at 4K High (Known).
+- **The scene report's CPU timers with the cost log** (RFC 0019 items 19-20): with `BTBH_GPU_COST_LOG=1` they took in
+  the log's waits: the geometry phase the submits and waits of its splits (the SSAO's, the volumes' apply's, the second
+  view's) and of a pass frame's steps (`BTBH_GPU_COST_PASSES=1`: AO, SSR), a view's time its split, the post its steps
+  (FSR 3's too), the cascades' encode their `RC_SOURCE` and `RC_FIELD` splits, and the upload the log's frame start,
+  which waits out its warming and the GPU (about 10 ms). So turning volumes on (and so the apply's split) added 0.10 ms
+  at the Deck preset and 0.155 at 4K High to the geometry encode that the CPU didn't spend encoding. Every timer now
+  leaves the log's waits out (one counter that the log's submits and frame starts add to): with the log on the upload
+  takes 0.021 ms (10.4 before, the warming), v2's sum 0.15-0.22 ms (10.6-10.9 before), and volumes add 0.010-0.024 ms to
+  the geometry encode, pass frames included (the log's waits leave the caches colder: with it the geometry encode takes
+  0.06-0.13 ms, 0.03-0.06 without it). Without the log nothing changes. Most likely the source of v2's renderer CPU
+  +0.115 ms at 4K High (Known).
+- **Lit volumes: the scattered light stops at half float's largest** (RFC 0019 item 20): a light scale (a volume's
+  `light_scale`, a field's `light_scale_256`, `sky_scale`, `local_light_scale`) could make a medium scatter past 65504,
+  and where a GPU's stores to half float round to infinity (Vulkan leaves it open; this PC's saturate) the grid or the
+  picture took an Inf for the temporal history and bloom to spread. The froxel pass now writes at most 65504 per unit of
+  extinction and the analytic tier (with the `IN_VOLUMES` variants at `ANALYTIC`) at most that per unit of opacity, so a
+  pixel stays finite; below the limit the values are the same bits. Emission isn't limited.
+- **Lit volumes: no `_volumes` pipeline with the auxiliary outputs** (a 0.19.0 waste; RFC 0019 item 20): with TAA,
+  FSR 3, SSAO, HBAO or the cascades on, a fast unlit batch with `IN_VOLUMES` got its variant made twice, the second with
+  the auxiliary outputs, which the transparent pass (the only one that draws the variants) never writes: at its first
+  frame (with FSR 3 the smoke's first frame with the bit made 21 things, now 12) and its prewarm, and with
+  `PREWARM_IN_VOLUMES` for every such batch. It is made once now.
 - **Cover bits on batches that can't take a cover are ignored, not refused** (RFC 0020 item 13): a lit particle, a
   refracting batch and a batch the fast unlit shader would draw (both bits included) draw, join runs and prewarm as
   without them, so a fast unlit kind may inherit a template's bit (its prewarm failed). Both bits on a batch that takes
@@ -171,11 +189,13 @@ field at its end; `BTBHGPUSceneVolumes.reserved16` is `global_start: u8` and `gl
   took the start and the ramp) and keeps its size. `global_albedo` goes to 1, `sky_scale` and `local_light_scale`
   scale those lights for every medium, and `global_emission` can brighten the haze; a scale on the sun's light would
   need the struct to grow.
-- **Lit volumes: the start and the ramp go in 255ths of `far_distance`** (at 400 m, steps of 1.6 m), and the
-  composite's fog matches the volumes' haze along the view's axis only: a ray off it crosses more of the medium, which
-  the volumes count and the composite's fog (a function of depth) doesn't: 1.15 times the optical depth at the edge of
-  a 60-degree vertical field, 1.54 in a 16:9 frame's corners. The volumes' haze is also lit and shadowed, where the
-  composite's is a flat colour.
+- **Lit volumes: where the volumes' haze and the composite's fog part:** the match holds along the view's axis only: a
+  ray off it crosses more of the medium, which the volumes count and the composite's fog (a function of depth) doesn't
+  (1.15 times the optical depth at the edge of a 60-degree vertical field, 1.54 in a 16:9 frame's corners). The
+  background takes the volumes' haze up to `far_distance`, where the composite leaves it unfogged; a surface past
+  `far_distance` gains no more haze from the volumes, where the composite's keeps growing; and the start goes in 255ths
+  of `far_distance` (at 400 m, steps of 1.6 m), so a `fog_start_distance` between two steps isn't matched exactly. The
+  volumes' haze is also lit and shadowed, where the composite's is a flat colour.
 
 #### Measured
 On `feature/0.19.1-small-asks` (Windows, Vulkan, RTX 3070 Ti):
@@ -271,6 +291,36 @@ frames, paired on-off medians, one view / split):
   both) with the new fields at 0 against the shaders before the asks (`BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS`): 0 pixels
   differ. Before the change the new bits and bytes were refused, so the checks that set them fail without it; the two
   identity checks (0.19.0's formula, the old shaders) guard the other way.
+
+On `feature/0.19.1-empty-volumes`, the volume asks' review fixes (the same PC):
+- **The ramp's precision:** the volumes test's ramp within 9.7e-7 of a double Simpson integral (80 cases: slopes 1e-4 to
+  0.6 up and down, around the old limit and the new; the old form fails it: 5.9 % off at slope -2e-4 in a float
+  emulation), its shares within 6.7e-6 of double with exp up to 6 ulp off either way (the old closed form 151 % off);
+  the asks' asserts now near their measured size (the start and ramp within 5e-5 of quadrature, measured 7.2e-7; by
+  height within 1e-4 of the sheets, 5.2e-6).
+- **The CPU timers:** the volumes bench's typical setting with 6 lit smoke puffs among 40 shots (medians of 192 frames,
+  under the perf lock), with the cost log on: the upload 0.021 ms against 10.44-10.65 before (the log's frame start),
+  the sum v2 reads 0.15-0.22 ms against 10.6-10.9, and the geometry encode's volumes on-off difference 0.010 / 0.013 ms
+  at the Deck preset and 0.024 / 0.024 at 4K High (one view / split), 0.021 / 0.016 and 0.013 / 0.016 with pass frames;
+  without the log as before (v2's sum 0.067-0.110 ms, volumes on within 0.01 of off).
+- **The pipelines:** the smoke's 12 `IN_VOLUMES` quads (3 fast unlit kinds and a lit particle): the flag's prewarm adds
+  4 pipelines without the auxiliary outputs (52 against 48) and 4 with them, FSR 3 (95 against 91; 7 before the fix), as
+  a prewarm of the batches with the bit does; frames with the bit then make 0.
+- **The light's limit:** the volumes test's CPU reference with an infinite light scatters 65504 a unit of opacity; the
+  smoke's slab at `light_scale_256` 65535 under `sky_scale` 1000 and 1e38 draws a finite picture at `LOW` and `ANALYTIC`
+  (largest 65472); the old shaders' picture is finite on this PC too, its stores to half float saturating.
+- **GPU cost** (the volumes bench under the perf lock, paired on-off medians, one view / split): the full setting at the
+  Deck preset 0.071 / 0.130 ms, with the start and the ramp (64, 191) 0.070 / 0.118; at 4K High 0.477 / 0.833 and
+  0.447 / 0.720; `ANALYTIC` at 1440p 0.204 and 0.226 (one view). The asks measured 0.070 / 0.129, 0.071 / 0.121,
+  0.491 / 0.824, 0.443 / 0.714, 0.212 and 0.231: the same within noise.
+- **Checks:** `check.ps1` 55/55 (105 shaders) and the Swift suite 306 tests (2 skipped, 0 failures); identity against
+  0.16.0's build, the ten runs (plain, shared meshes, no runs and run verify, the same four through `present_views`,
+  plain and verify with the cost log and its pass frames): 421 images each, 0 px different, 0 run-verify mismatches, 54
+  frame lines and 8 pass frames, none with `volume_ms`; the views smoke in the four modes; the volumes smoke with the
+  shaders before the asks: 0 pixels differ.
+- **Shader bytes:** against the build before the asks, the same six differ as after the asks (their bytes changed again:
+  the froxel pass for the limit, the analytic pass and the four `IN_VOLUMES` variants for the ramp's series and the
+  limit); the other 99 are the same (the three FSR 3 MSL files that change every build aside).
 
 ### Added
 - **Lit volumes** (RFC 0019 phase 1, `BTBH_GPU_SCENE_HAS_VOLUMES`; asked for by Be The Bullet Hell v2 and CHIMERA, after

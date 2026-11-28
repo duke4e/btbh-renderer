@@ -3845,7 +3845,8 @@ typedef struct BTBHGPUSceneVolumeField {
     uint8_t flags;            /* BTBH_GPU_SCENE_VOLUME_FIELD_* */
     /* Since 0.19.1 (was reserved, 0): scales the light the field scatters, not its emission, by light_scale_256 / 256
        (0: 1, as before; 512 twice, 64 a quarter; up to 256 times): a palette's dark albedo can light up without leaving
-       0..1. The scattered light stops at its limit (btbh_gpu_window_scene_set_volumes, Light). */
+       0..1. The scattered light stops at its limit (btbh_gpu_window_scene_set_volumes, Light). Not refused when not 0
+       (0.19.0 refused reserved unless 0): zero the field. */
     uint16_t light_scale_256;
 } BTBHGPUSceneVolumeField;
 
@@ -3868,8 +3869,12 @@ typedef struct BTBHGPUSceneVolumes {
        height fog's dimming of the sun aren't shaped by it. The HDR composite's distance fog (BTBHGPUScenePost.fog_*)
        takes 1 - exp(-((depth - fog_start_distance) * fog_density)^2) at a view depth: the same as this with
        global_density 2 * ramp * fog_density^2, the start fog_start_distance and the ramp reaching far_distance
-       (global_ramp = 255 - global_start), along the view's axis (off it a ray crosses more of the medium, which the
-       composite's fog doesn't count). */
+       (global_ramp = 255 - global_start), along the view's axis, with these limits: off the axis a ray crosses more
+       of the medium, which the composite's fog doesn't count; the background takes the volumes' haze up to
+       far_distance, where the composite leaves it unfogged; a surface past far_distance gains no more haze from the
+       volumes, where the composite's keeps growing; and the start goes in steps of far_distance / 255, so a
+       fog_start_distance between two steps isn't matched exactly. Not refused when not 0 (0.19.0 refused reserved16
+       unless 0): zero the struct. */
     uint8_t global_start;
     uint8_t global_ramp;
     float near_distance;        /* view depth the volumes start at (0: the camera's near plane) */
