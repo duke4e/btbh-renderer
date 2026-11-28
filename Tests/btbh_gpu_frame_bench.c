@@ -73,7 +73,11 @@
  *   the ground, no layer set (the cover off); cover-full the bit and a snow layer (v2's starting values: amount 0.8,
  *   slope 55, edge 6, noise 14 degrees at 1.6 cells a unit, bump 0.4); cover-coarse the same with
  *   BTBH_GPU_SCENE_COVER_LAYER_COARSE; cover-ice the river as still ice (frost 0.35, the other parameters their
- *   defaults) and no cover. Before 0.18.0 they all draw as cover-off.
+ *   defaults) and no cover. Before 0.18.0 they all draw as cover-off. 0.19.1's options for cover-full and
+ *   cover-coarse, to take COARSE's saving apart: +tiny (amount 0.001, no noise: every covered face draws with the
+ *   cover variant and leaves at its early-out, the variant's fixed cost), +nobump (bump 0: no relief), +nonoise
+ *   (edge_noise_degrees 0: no noise at all, a clean line), +walls (amount 0.25: level faces only, so the roofs and the
+ *   ground take it and the walls leave early).
  * - The light factor (0.11.0's bench): light-off, light and light-mixed light the frame's draws as Be The Bullet Hell
  *   v2's lit kit at night: every piece's draw glows (emission 1.5) and every fourth is glass (pattern 5, half its
  *   panes lit, under window_glow 1.5) instead of pattern 7. light flags every draw with
@@ -1226,6 +1230,20 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
             snow->bump = 0.4f;
             snow->pattern = BTBH_GPU_SCENE_COVER_SNOW;
             snow->flags = bench->cover == 3 ? (uint8_t)BTBH_GPU_SCENE_COVER_LAYER_COARSE : 0u;
+            /* (0.19.1: the options that take COARSE's saving apart.) */
+            if (mode_has(bench->mode, "tiny")) {
+                snow->amount = 0.001f;
+                snow->edge_noise_degrees = 0.0f;
+            }
+            if (mode_has(bench->mode, "nobump")) {
+                snow->bump = 0.0f;
+            }
+            if (mode_has(bench->mode, "nonoise")) {
+                snow->edge_noise_degrees = 0.0f;
+            }
+            if (mode_has(bench->mode, "walls")) {
+                snow->amount = 0.25f;
+            }
         }
         BTBHGPUSceneReport cover_report;
         if (btbh_gpu_window_scene_set_cover(bench->window, &cover, &cover_report) != BTBH_GPU_OK) {
