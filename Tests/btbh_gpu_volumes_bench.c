@@ -31,8 +31,8 @@
  * Output: one line a configuration (median, 10th and 90th percentiles in ms a frame), then the volumes' cost, one view
  * and split (the differences of the paired rounds: their median, 10th and 90th percentiles), then (0.19.1) the volumes'
  * CPU encode of the "on" frames (the report's cpu_encode_milliseconds), one view and split, apart for the frames whose
- * history started afresh (history_reset: the first after an "off" sample) and the others, and the run's very first "on"
- * frame (its grids' first). With no device it is skipped (77). */
+ * history started afresh (history_reset: the first after an "off" sample) and the others, the run's very first "on"
+ * frame (its grids' first), and how many "on" frames the report called empty. With no device it is skipped (77). */
 #include "btbh_gpu/btbh_gpu.h"
 #include "btbh_gpu_internal.h"
 
@@ -92,6 +92,9 @@ static double encode_samples[2][2][ENCODE_CAPACITY];
 static uint32_t encode_counts[2][2];
 static double first_encode = -1.0;
 static uint32_t first_encode_reset;
+/* The "on" frames, and those the report called empty (BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY, since 0.19.1). */
+static uint32_t on_frames;
+static uint32_t empty_frames;
 
 static void multiply(const float a[16], const float b[16], float out[16]) {
     for (int column = 0; column < 4; ++column) {
@@ -322,6 +325,10 @@ static bool bench_frame(BenchScene *scene, uint32_t config) {
             first_encode = volume_report.cpu_encode_milliseconds;
             first_encode_reset = reset;
         }
+        on_frames += 1u;
+#if defined(BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY)
+        empty_frames += volume_report.fallback_reason == BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY ? 1u : 0u;
+#endif
     }
     if (cost_log_mode) {
         BTBHGPUCanvasPass pass;
@@ -740,7 +747,8 @@ int main(void) {
                 percentile(encode_samples[split][reset], count, 0.9), count);
         }
     }
-    printf("BENCH encode first %.4f ms (history_reset %u)\n", first_encode, first_encode_reset);
+    printf("BENCH encode first %.4f ms (history_reset %u); %u of %u \"on\" frames empty\n", first_encode,
+        first_encode_reset, empty_frames, on_frames);
     btbh_gpu_texture_destroy(scene.fog);
     btbh_gpu_texture_destroy(scene.frame);
     btbh_gpu_custom_mesh_destroy(cube);

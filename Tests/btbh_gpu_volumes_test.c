@@ -2,7 +2,8 @@
  * (btbh_volume_check; the textures' kind is the GPU smoke's), and the CPU reference the shaders follow
  * (btbh_gpu_volumes.h): the slices and their inverse, the noise, the shapes and the records' inverse frames, the froxel
  * boxes, a uniform medium's integration against its closed form, the analytic tier's integrals against quadrature and
- * against the grid's integration of the same medium, the opacity cap, halves. */
+ * against the grid's integration of the same medium, the opacity cap, halves; what shows, from which the present tells
+ * an empty frame (0.19.1). */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
@@ -18,6 +19,10 @@
 #if !defined(BTBH_GPU_SCENE_HAS_VOLUMES)
 #error "BTBH_GPU_SCENE_HAS_VOLUMES"
 #endif
+#if !defined(BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY)
+#error "BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY"
+#endif
+_Static_assert(BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY == 4, "the empty frame's fallback reason (0.19.1)");
 
 _Static_assert(sizeof(BTBHGPUSceneVolume) == 128u, "BTBHGPUSceneVolume is 128 bytes");
 _Static_assert(offsetof(BTBHGPUSceneVolume, center) == 0u, "center");
@@ -778,6 +783,71 @@ static void check_second_pass(void) {
            "and leave no pixel; the IN_VOLUMES colour by blend\n", error, old_error);
 }
 
+/* 0.19.1: what shows (btbh_volume_media_show, btbh_volume_shows), from which the present tells an empty frame. */
+static void check_empty(void) {
+    static const uint8_t qualities[4] = {
+        BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM,
+        BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH,
+    };
+    BTBHGPUSceneVolume list[1] = {volume_default()};
+    BTBHGPUSceneVolumes volumes = volumes_default(list, 1u);
+    /* Emission, albedo, phase, scales, a field's emission and a texture without a density: nothing shows. (The
+       texture is never read: any pointer stands for one.) */
+    volumes.global_emission[0] = 2.0f;
+    volumes.global_albedo[1] = 0.8f;
+    volumes.global_phase_g = 0.3f;
+    volumes.sky_scale = 2.0f;
+    volumes.height_base = 3.0f;
+    volumes.height_falloff = 0.5f;
+    volumes.fields[0].emission[2] = 1.0f;
+    volumes.fields[0].texture = (BTBHGPUTexture *)(uintptr_t)64u;
+    volumes.fields[0].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    volumes.fields[1].albedo[0] = 1.0f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(!btbh_volume_media_show(&volumes, qualities[index]));
+    }
+    /* Global fog, height fog, a field with a density (with a texture or without): from LOW up every one; at ANALYTIC
+       the field only along the view. */
+    BTBHGPUSceneVolumes shown = volumes;
+    shown.global_density = 0.001f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    shown = volumes;
+    shown.height_density = 0.001f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    shown = volumes;
+    shown.fields[1].density = 0.2f;
+    assert(!btbh_volume_media_show(&shown, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    for (uint32_t index = 1u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    shown.fields[1].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    assert(btbh_volume_media_show(&shown, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    shown = volumes;
+    shown.fields[0].density = 0.2f;
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        assert(btbh_volume_media_show(&shown, qualities[index]));
+    }
+    /* A local volume shows with a density and without CLEARS (a clearing's density and emission are ignored). */
+    BTBHGPUSceneVolume volume = volume_default();
+    assert(btbh_volume_shows(&volume));
+    volume.emission[0] = 5.0f;
+    volume.density = 0.0f;
+    assert(!btbh_volume_shows(&volume) && !btbh_volume_counts(&volume));
+    volume.flags = BTBH_GPU_SCENE_VOLUME_CLEARS;
+    assert(!btbh_volume_shows(&volume) && btbh_volume_counts(&volume));
+    volume.density = 1.0f;
+    assert(!btbh_volume_shows(&volume));
+    volume.flags = BTBH_GPU_SCENE_VOLUME_UNLIT;
+    assert(btbh_volume_shows(&volume));
+    printf("empty: emission, albedo and a texture without a density show nothing; global fog, height fog and a field "
+           "with a density show (at ANALYTIC the field along the view only); a volume with a density shows unless it "
+           "clears\n");
+}
+
 static void check_halves(void) {
     const float values[] = {0.0f, 1.0f, 0.1f, 0.333333f, 65504.0f, 6.1e-5f, 1.0e-6f, -2.5f, 1234.567f};
     for (size_t index = 0u; index < sizeof(values) / sizeof(values[0]); ++index) {
@@ -797,6 +867,7 @@ int main(void) {
     check_analytic();
     check_halves();
     check_second_pass();
+    check_empty();
     printf("volumes test passed\n");
     return 0;
 }
