@@ -1478,6 +1478,46 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_volumes_smoke COMMAND btbh_gpu_volumes_smoke)
         set_tests_properties(btbh_gpu_volumes_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # The depth prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS, RFC 0016, since 0.20.0): a kit city flagged and not,
+        # byte for byte through four post chains, the opaque sort, the ground first and last, FSR 3 and FSR 1, two split
+        # views, renders into a target and a target view; exact ties; BTBH_GPU_SCENE_PREPASS=0; the refusals; the reports
+        # and telemetry; the prewarms; hidden windows. Again with BTBH_GPU_SCENE_RUNS=verify (the prepass's run key), and
+        # with the cost log (its prepass fields).
+        add_executable(btbh_gpu_scene_prepass_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_prepass_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_prepass_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_prepass_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_prepass_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_prepass_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_prepass_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_prepass_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_prepass_smoke COMMAND btbh_gpu_scene_prepass_smoke)
+        set_tests_properties(btbh_gpu_scene_prepass_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_scene_prepass_smoke_cost_log COMMAND btbh_gpu_scene_prepass_smoke)
+        set_tests_properties(btbh_gpu_scene_prepass_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_PREPASS_SMOKE_COST_LOG=1"
+        )
+
         # The cover laid by facing and still ice (btbh_gpu_window_scene_set_cover, BTBH_GPU_SCENE_SURFACE_ICE, RFC 0020,
         # since 0.18.0): identity without them, each pattern and COARSE against the CPU reference, the targets the
         # screen-space passes and the radiance cascades read, SSR, see-through batches, still ice, runs, scene views, a
@@ -1792,7 +1832,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         # 0.10.0 (lifted, light factor, UV rect, flags2, lit particles); the others add tables, dig masks, the
         # cascades' sources with tops, queued mesh updates and the lazy creation log's scenes, and (0.14.0) the lit
         # particle smoke runs of lit particles with RFC 0013 phase 2's particle shadow, interleaved with unflagged ones,
-        # and (0.18.0) the cover smoke runs of covered batches.
+        # and (0.18.0) the cover smoke runs of covered batches, and (0.20.0) the prepass smoke the depth prepass's runs.
         # (The height lift and prewarm smokes draw no run.)
         foreach(_verify_smoke
             btbh_gpu_scene_runs_smoke
@@ -1805,6 +1845,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_lazy_creation_smoke
             btbh_gpu_lit_particle_smoke
             btbh_gpu_scene_cover_smoke
+            btbh_gpu_scene_prepass_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES

@@ -15,6 +15,10 @@ typedef struct BTBHGPUSceneTelemetryReport {
     uint32_t shadow_pipeline_bind_skip_count;
     uint32_t geometry_pipeline_bind_count;
     uint32_t geometry_pipeline_bind_skip_count;
+    /* RFC 0016 (since 0.20.0, in what was padding: the struct keeps its size on 64-bit): the depth prepass's draws that
+       continued its run (btbh_gpu_scene_batch_continues_prepass_run), binding nothing but their vertex and index
+       buffers. Its draws are the scene report's draw_call_count - primitive_draw_count. */
+    uint32_t prepass_run_draw_count;
     double cpu_prepare_setup_milliseconds;
     double cpu_prepare_bones_milliseconds;
     double cpu_prepare_bone_count_milliseconds;

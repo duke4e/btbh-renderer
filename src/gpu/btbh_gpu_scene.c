@@ -465,6 +465,18 @@ typedef struct BTBHGPUSceneVolumePipelines {
         [BTBH_GPU_SCENE_STENCIL_VARIANT_COUNT];
 } BTBHGPUSceneVolumePipelines;
 
+/* RFC 0016: the depth prepass's static vertex shaders (btbh_gpu_scene_prepass_kind). */
+#define BTBH_GPU_SCENE_PREPASS_KIND_COUNT 4u
+
+/* RFC 0016: the depth prepass's pipelines: a static vertex shader with production_shadow_fast.frag, no colour target,
+   the scene's depth format, depth LESS with writes, no stencil test, [0 production_model.vert, 1
+   production_model_detail_table.vert, 2 production_model_lift.vert, 3 production_model_detail_table_lift.vert][cull].
+   Made by the first frame (or prewarm) with a batch that draws in the prepass, so a host that flags nothing never holds
+   them. */
+typedef struct BTBHGPUScenePrepassPipelines {
+    SDL_GPUGraphicsPipeline *pipelines[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+} BTBHGPUScenePrepassPipelines;
+
 typedef struct BTBHGPUSceneRunVerify BTBHGPUSceneRunVerify;
 
 /* RFC 0014 (scene views, since 0.16.0): the screen-space passes that read a view's camera, drawn clipped to each view's
@@ -571,6 +583,8 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUSceneLiftPipelines *lift_pipelines;
     BTBHGPUSceneCoverPipelines *cover_pipelines;
     BTBHGPUSceneVolumePipelines *volume_pipelines;
+    /* RFC 0016: NULL until a flagged batch made them. */
+    BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0013: the lit particles' pipelines (production_model.vert with production_particle_lit.frag, its
        _2d_shadows or its _unshadowed sibling), [0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed]
        [1 while the temporal upscaler runs][depth][cull][stencil]: always transparent with straight alpha, so their
@@ -1143,7 +1157,7 @@ static void btbh_gpu_cost_emit_models(void) {
 /* The per-pass split (see `BTBHGPUCostGroup`): the device is set while the current frame is split. */
 static const char *const btbh_gpu_cost_group_names[BTBH_GPU_COST_GROUP_COUNT] = {
     "upload", "shadow", "main", "rc_src", "rc_field", "rc_screen", "ssao", "transparent", "post", "ui",
-    "view1_main", "view1_transparent", "volume"
+    "view1_main", "view1_transparent", "volume", "prepass"
 };
 static SDL_GPUDevice *btbh_gpu_cost_split_device;
 static uint64_t btbh_gpu_cost_frame_serial;
@@ -1490,7 +1504,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         return;
     }
     /* A split frame's last piece is the canvas's; its gpu_ms is the sum of the pieces. */
-    char groups[320] = "split=0";
+    char groups[384] = "split=0";
     if (btbh_gpu_cost_split_device != NULL) {
         btbh_gpu_cost_group_milliseconds[BTBH_GPU_COST_GROUP_UI] += gpu_milliseconds;
         gpu_milliseconds = 0.0;
@@ -1498,7 +1512,8 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         for (uint32_t group = 0u; group < BTBH_GPU_COST_GROUP_COUNT; ++group) {
             gpu_milliseconds += btbh_gpu_cost_group_milliseconds[group];
             if (group >= BTBH_GPU_COST_GROUP_VIEW1_MAIN && btbh_gpu_cost_group_milliseconds[group] == 0.0) {
-                /* (RFC 0014's second view's groups: only on frames that drew one.) */
+                /* (RFC 0014's second view's groups, RFC 0019's volumes and RFC 0016's prepass: only on frames that drew
+                   them.) */
                 continue;
             }
             if (length > 0 && (size_t)length < sizeof(groups)) {
@@ -1513,6 +1528,21 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         }
         btbh_gpu_cost_split_device = NULL;
     }
+    /* RFC 0016: the depth prepass's triangles and draws, at the line's end, only on frames that drew one (a frame
+       without keeps its line as before). */
+    char prepass[96] = "";
+    const uint64_t prepass_draws =
+        btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_PREPASS][0] + btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_PREPASS][1];
+    if (prepass_draws > 0u) {
+        (void)snprintf(
+            prepass,
+            sizeof(prepass),
+            " prepass_tris=%llu prepass_draws=%llu",
+            (unsigned long long)(btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_PREPASS][0] +
+                btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_PREPASS][1]),
+            (unsigned long long)prepass_draws
+        );
+    }
     (void)fprintf(
         stdout,
         "BTBH_GPU_COST gpu_ms=%.4f %s "
@@ -1520,7 +1550,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         "shadow_city_tris=%llu shadow_other_tris=%llu "
         "rc_city_tris=%llu rc_other_tris=%llu "
         "main_city_draws=%llu main_other_draws=%llu "
-        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u\n",
+        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s\n",
         gpu_milliseconds,
         groups,
         (unsigned long long)btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_MAIN][1],
@@ -1533,7 +1563,8 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         (unsigned long long)btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_MAIN][0],
         (unsigned long long)btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_SHADOW][1],
         (unsigned long long)btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_SHADOW][0],
-        btbh_gpu_cost_rc_emitters
+        btbh_gpu_cost_rc_emitters,
+        prepass
     );
     (void)fflush(stdout);
     SDL_zeroa(btbh_gpu_cost_triangles);
@@ -5761,7 +5792,8 @@ static bool btbh_gpu_scene_validate_batches(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
-                BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1
+                BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 |
+                BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS
             )) == 0u &&
             btbh_gpu_scene_detail_parameters_valid(batch->detail_parameters) &&
             (batch->albedo_texture == NULL ||
@@ -5896,6 +5928,41 @@ static const char *btbh_gpu_scene_cover_problem(const BTBHGPUSceneGeometryBatch 
     return NULL;
 }
 
+/* RFC 0016: why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed (btbh_gpu_internal.h). What
+   the depth-only pass draws must be what the opaque pass draws: the same depth from the same vertex shader, with every
+   fragment kept. */
+const char *btbh_gpu_scene_prepass_problem(const BTBHGPUSceneGeometryBatch *batch) {
+    if (batch == NULL || (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) == 0u) {
+        return NULL;
+    }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT ||
+        btbh_gpu_scene_uses_transparent_pass(batch->blend_mode, batch->transparency_enabled != 0u)) {
+        return "the transparent or refraction pass draws this batch (only an opaque batch is prepassed)";
+    }
+    if (batch->depth_compare != BTBH_GPU_SCENE_DEPTH_LESS) {
+        return "depth_compare isn't LESS (the opaque pass draws a prepassed batch with LESS_EQUAL)";
+    }
+    BTBHGPUSceneStencilVariant stencil_variant;
+    if (!btbh_gpu_scene_stencil_variant(batch, &stencil_variant) ||
+        stencil_variant != BTBH_GPU_SCENE_STENCIL_DISABLED) {
+        return "the batch has a stencil (a prepassed batch keeps reference 0, compare ALWAYS, KEEP, KEEP, REPLACE)";
+    }
+    if (batch->alpha_cutoff > 0.0f) {
+        return "alpha_cutoff is above 0 (its fragments are cut, and the depth-only pass would write them solid)";
+    }
+    if (batch->dug_by != NULL) {
+        return "dug_by is set (its fragments are cut where the terrain digs)";
+    }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_DISSOLVE ||
+        batch->surface_variant == BTBH_GPU_SCENE_SURFACE_SHATTER) {
+        return "the DISSOLVE and SHATTER surfaces aren't prepassed (their vertices move and their fragments are cut)";
+    }
+    if (batch->animation_library != NULL || batch->animation_pose != NULL) {
+        return "an animated model isn't prepassed (its skinning would run twice; RFC 0016 phase 1)";
+    }
+    return NULL;
+}
+
 /* RFC 0008: each batch's world detail, and RFC 0009: its world-detail table, and no array texture in a 2D slot.
    RFC 0012: its height lift, and no heightfield in any other slot. RFC 0013: what a lit particle and a batch with the
    UV rect may be; and (0.11.0) one with the light factor; and (phase 2, 0.14.0) one with the particle shadow. Batches
@@ -5968,6 +6035,14 @@ static bool btbh_gpu_scene_validate_world_details(
             btbh_gpu_scene_refuse_batch(report, index, "flags2 IN_VOLUMES",
                 "the opaque pass draws this batch, and the volumes are laid over it (only a transparent batch takes them)");
             return false;
+        }
+        /* RFC 0016: what may be prepassed (refused rather than ignored: a batch the prepass can't draw fails loudly). */
+        if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) != 0u) {
+            const char *problem = btbh_gpu_scene_prepass_problem(batch);
+            if (problem != NULL) {
+                btbh_gpu_scene_refuse_batch(report, index, "flags2 DEPTH_PREPASS", problem);
+                return false;
+            }
         }
         /* RFC 0020: what may take the cover's bits, and still ice's parameters. */
         if ((batch->flags2 & (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1)) != 0u) {
@@ -6172,6 +6247,33 @@ bool btbh_gpu_scene_batch_continues_run(
         BTBH_GPU_SCENE_RUN_SAME(animation_pose) &&
         BTBH_GPU_SCENE_RUN_SAME(animation_index) &&
         BTBH_GPU_SCENE_RUN_SAME(animation_time);
+#undef BTBH_GPU_SCENE_RUN_SAME
+}
+
+/* RFC 0016: the static vertex shader a batch draws with, as btbh_gpu_scene_ensure_model_pipeline picks it for an
+   unanimated batch, and the depth prepass's pipeline index: 0 production_model.vert, 1 production_model_detail_table.vert
+   (a table with map_layers), 2 production_model_lift.vert (a lift with a heightfield), 3
+   production_model_detail_table_lift.vert. */
+static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *batch) {
+    return (btbh_gpu_height_lift_active(batch) ? 2u : 0u) + (btbh_gpu_world_detail_table_active(batch) ? 1u : 0u);
+}
+
+/* RFC 0016, the depth prepass's run key (btbh_gpu_internal.h). */
+bool btbh_gpu_scene_batch_continues_prepass_run(
+    const BTBHGPUSceneGeometryBatch *previous,
+    const BTBHGPUSceneGeometryBatch *batch
+) {
+#define BTBH_GPU_SCENE_RUN_SAME(field) (memcmp(&previous->field, &batch->field, sizeof(batch->field)) == 0)
+    return
+        btbh_gpu_scene_prepass_kind(previous) == btbh_gpu_scene_prepass_kind(batch) &&
+        (!btbh_gpu_height_lift_active(batch) || BTBH_GPU_SCENE_RUN_SAME(height_lift)) &&
+        BTBH_GPU_SCENE_RUN_SAME(cull_mode) &&
+        BTBH_GPU_SCENE_RUN_SAME(instance_buffer) &&
+        BTBH_GPU_SCENE_RUN_SAME(billboard_mode) &&
+        BTBH_GPU_SCENE_RUN_SAME(surface_variant) &&
+        BTBH_GPU_SCENE_RUN_SAME(surface_time) &&
+        BTBH_GPU_SCENE_RUN_SAME(surface_parameters0) &&
+        BTBH_GPU_SCENE_RUN_SAME(surface_parameters1);
 #undef BTBH_GPU_SCENE_RUN_SAME
 }
 
@@ -9752,7 +9854,32 @@ typedef struct BTBHGPUSceneFrameSetup {
     uint32_t volume_view_count;
     /* RFC 0019: how IN_VOLUMES batches take them (BTBH_VOLUME_IN_*: the grid or the analytic media). */
     uint8_t volume_in_mode;
+    /* RFC 0016: batches with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS draw in the depth prepass (BTBH_GPU_SCENE_PREPASS
+       isn't 0; read once a present or prewarm). Off, the bit is ignored (btbh_gpu_scene_batch_prepassed). */
+    bool prepass;
 } BTBHGPUSceneFrameSetup;
+
+/* RFC 0016: whether a batch draws in the depth prepass (and then at LESS_EQUAL in the opaque pass) this frame: it has
+   the bit, and BTBH_GPU_SCENE_PREPASS doesn't ignore it. The present and the prewarms refused the batches the prepass
+   can't draw (btbh_gpu_scene_prepass_problem), so such a batch is opaque, static, LESS and without a stencil. */
+static bool btbh_gpu_scene_batch_prepassed(const BTBHGPUSceneFrameSetup *setup, const BTBHGPUSceneGeometryBatch *batch) {
+    return setup->prepass && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) != 0u;
+}
+
+/* RFC 0016: the batch whose pipelines a prepassed batch draws with in the opaque pass: a copy with depth LESS_EQUAL
+   (the same cache's [depth] index), in `storage`; any other batch as it is. */
+static const BTBHGPUSceneGeometryBatch *btbh_gpu_scene_opaque_pipeline_batch(
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneGeometryBatch *storage
+) {
+    if (!btbh_gpu_scene_batch_prepassed(setup, batch)) {
+        return batch;
+    }
+    *storage = *batch;
+    storage->depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+    return storage;
+}
 
 /* The horizon-based occlusion's passes (BTBHGPUScenePost.ssao_enabled 2): the HBAO at half resolution, its denoise,
    and its resolve laid over `target` (production_hbao_resolve.frag's blend). mode: what it darkens (1 the ambient
@@ -11307,6 +11434,161 @@ static bool btbh_gpu_scene_prepare_frame(
             : (uint8_t)BTBH_VOLUME_IN_ANALYTIC);
     const char *cover_debug = SDL_getenv("BTBH_DEBUG_COVER");
     btbh_cover_pack(setup->cover, cover_debug != NULL && cover_debug[0] == '1', &setup->cover_uniforms);
+    /* RFC 0016: BTBH_GPU_SCENE_PREPASS=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS (for measuring). */
+    const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
+    setup->prepass = !(prepass != NULL && strcmp(prepass, "0") == 0);
+    return true;
+}
+
+/* RFC 0016: the depth prepass's pipeline for a prepassed batch (btbh_gpu_scene_prepass_kind's vertex shader and its cull
+   mode), made where missing: the static vertex shader the opaque pass draws the batch with, picked as
+   btbh_gpu_scene_ensure_model_pipeline picks it (beside the host's vertex shader; a lifted one checked by name), with
+   the same resources and vertex input, so that both passes run the same vertex code on the same data; the host's
+   production_shadow_fast.frag (no resources, writes nothing); no colour target; the scene's depth and stencil format;
+   depth LESS with writes, no stencil test, the batch's cull mode. False with the report set when a shader can't be
+   loaded or the pipeline made. */
+static bool btbh_gpu_scene_ensure_prepass_pipeline(
+    BTBHGPUWindow *window,
+    const char *vertex_shader_path,
+    const char *fast_shadow_fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    const uint32_t kind = btbh_gpu_scene_prepass_kind(batch);
+    const uint32_t cull = (uint32_t)batch->cull_mode;
+    if (runtime->prepass_pipelines != NULL && runtime->prepass_pipelines->pipelines[kind][cull] != NULL) {
+        return true;
+    }
+    if (runtime->prepass_pipelines == NULL) {
+        runtime->prepass_pipelines =
+            (BTBHGPUScenePrepassPipelines *)calloc(1u, sizeof(BTBHGPUScenePrepassPipelines));
+        if (runtime->prepass_pipelines == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the depth prepass's pipelines");
+            return false;
+        }
+    }
+    const bool lifted = btbh_gpu_height_lift_active(batch);
+    const bool table = btbh_gpu_world_detail_table_active(batch);
+    const char *selected_vertex_shader_path = vertex_shader_path;
+    char static_vertex_shader_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (lifted || table) {
+        /* (As btbh_gpu_scene_ensure_model_pipeline picks an unanimated batch's.) */
+        char filename[128];
+        (void)snprintf(
+            filename,
+            sizeof(filename),
+            lifted
+                ? (table ? "production_model_detail_table_lift.vert.%s" : "production_model_lift.vert.%s")
+                : "production_model_detail_table.vert.%s",
+            project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
+        );
+        if (!btbh_gpu_scene_sibling_path(vertex_shader_path, filename, static_vertex_shader_path)) {
+            btbh_gpu_scene_error(
+                report,
+                BTBH_GPU_INVALID_ARGUMENT,
+                lifted ? "Lifted vertex shader path is too long" : "World-detail table vertex shader path is too long"
+            );
+            return false;
+        }
+        selected_vertex_shader_path = static_vertex_shader_path;
+    }
+    if (lifted && !btbh_gpu_scene_check_lift_shader(selected_vertex_shader_path, project_format, report)) {
+        return false;
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
+    const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
+    /* (The resources btbh_gpu_scene_create_model_pipeline declares for a static vertex shader.) */
+    SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(
+        device,
+        selected_vertex_shader_path,
+        entrypoint,
+        format,
+        SDL_GPU_SHADERSTAGE_VERTEX,
+        2u,
+        lifted ? 1u : 0u,
+        lifted ? 2u : 1u,
+        report
+    );
+    if (vertex_shader == NULL) {
+        return false;
+    }
+    SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(
+        device,
+        fast_shadow_fragment_shader_path,
+        entrypoint,
+        format,
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        0u,
+        0u,
+        0u,
+        report
+    );
+    if (fragment_shader == NULL) {
+        SDL_ReleaseGPUShader(device, vertex_shader);
+        return false;
+    }
+    /* (btbh_gpu_scene_create_model_pipeline's static vertex input, attribute for attribute.) */
+    SDL_GPUVertexBufferDescription vertex_buffer;
+    SDL_GPUVertexAttribute attributes[6];
+    SDL_GPUGraphicsPipelineCreateInfo info;
+    SDL_zero(vertex_buffer);
+    SDL_zeroa(attributes);
+    SDL_zero(info);
+    vertex_buffer.slot = 0u;
+    vertex_buffer.pitch = BTBH_GPU_MODEL_VERTEX_STRIDE;
+    vertex_buffer.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+    vertex_buffer.instance_step_rate = 0u;
+    attributes[0].location = 0u;
+    attributes[0].buffer_slot = 0u;
+    attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[0].offset = 0u;
+    attributes[1].location = 1u;
+    attributes[1].buffer_slot = 0u;
+    attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[1].offset = BTBH_GPU_MODEL_COLOR_OFFSET;
+    attributes[2].location = 2u;
+    attributes[2].buffer_slot = 0u;
+    attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    attributes[2].offset = 24u;
+    attributes[3].location = 3u;
+    attributes[3].buffer_slot = 0u;
+    attributes[3].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[3].offset = BTBH_GPU_MODEL_NORMAL_OFFSET;
+    attributes[4].location = 4u;
+    attributes[4].buffer_slot = 0u;
+    attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attributes[4].offset = BTBH_GPU_MODEL_TANGENT_OFFSET;
+    attributes[5].location = 5u;
+    attributes[5].buffer_slot = 0u;
+    attributes[5].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT;
+    attributes[5].offset = BTBH_GPU_MODEL_JOINTS_OFFSET;
+    info.vertex_shader = vertex_shader;
+    info.fragment_shader = fragment_shader;
+    info.vertex_input_state.vertex_buffer_descriptions = &vertex_buffer;
+    info.vertex_input_state.num_vertex_buffers = 1u;
+    info.vertex_input_state.vertex_attributes = attributes;
+    info.vertex_input_state.num_vertex_attributes = 6u;
+    info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.rasterizer_state.cull_mode = btbh_gpu_scene_cull_mode(batch->cull_mode);
+    info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
+    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    info.depth_stencil_state.enable_depth_test = true;
+    info.depth_stencil_state.enable_depth_write = true;
+    info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+    info.target_info.num_color_targets = 0u;
+    info.target_info.depth_stencil_format = runtime->depth_format;
+    info.target_info.has_depth_stencil_target = true;
+    runtime->prepass_pipelines->pipelines[kind][cull] = btbh_gpu_create_graphics_pipeline(device, &info);
+    SDL_ReleaseGPUShader(device, fragment_shader);
+    SDL_ReleaseGPUShader(device, vertex_shader);
+    if (runtime->prepass_pipelines->pipelines[kind][cull] == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
+    }
     return true;
 }
 
@@ -11314,11 +11596,14 @@ static bool btbh_gpu_scene_prepare_frame(
    outputs too), and (RFC 0013 phase 2) the particle transmittance map's, made where missing: shared by the present and
    btbh_gpu_window_scene_prewarm. bone_offsets is
    btbh_gpu_scene_prepare_bones' (UINT32_MAX for a geometry drawn without bones). opaque_geometry_base, when not
-   NULL, gets where each batch's geometries start among them (for the opaque order). */
+   NULL, gets where each batch's geometries start among them (for the opaque order). RFC 0016: a prepassed batch
+   (btbh_gpu_scene_batch_prepassed) takes its depth prepass pipeline (fast_shadow_fragment_shader_path's fragment
+   shader) and its opaque pipelines with LESS_EQUAL instead of its LESS ones, in presents and prewarms alike. */
 static bool btbh_gpu_scene_ensure_model_pipelines(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
     const char *animated_vertex_shader_path,
+    const char *fast_shadow_fragment_shader_path,
     const char *fragment_shader_path,
     const char *unshadowed_fragment_shader_path,
     BTBHGPUShaderFormat shader_format,
@@ -11359,6 +11644,21 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
         const bool in_volumes_bit = (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u ||
             (prewarm && window->volumes_set &&
                 (window->volumes.flags & BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES) != 0u);
+        /* RFC 0016: a prepassed batch's depth-only pipeline, and its opaque pipelines with LESS_EQUAL (the copy). */
+        BTBHGPUSceneGeometryBatch prepassed_storage;
+        const BTBHGPUSceneGeometryBatch *pipeline_batch =
+            btbh_gpu_scene_opaque_pipeline_batch(setup, batch, &prepassed_storage);
+        if (pipeline_batch != batch &&
+            !btbh_gpu_scene_ensure_prepass_pipeline(
+                window,
+                vertex_shader_path,
+                fast_shadow_fragment_shader_path,
+                shader_format,
+                batch,
+                report
+            )) {
+            return false;
+        }
         for (uint32_t geometry_index = 0u;
              geometry_index < geometry_count;
              ++geometry_index) {
@@ -11399,7 +11699,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         setup->shadows_active,
                         setup->omni_shadows_active,
                         animated,
-                        batch,
+                        pipeline_batch,
                         cover,
                         volumes,
                         report
@@ -12973,6 +13273,281 @@ static const void *btbh_gpu_scene_rcas_uniforms(
     return hdr;
 }
 
+/* ---- RFC 0016: the depth prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) ---- */
+
+/* Whether a frame draws a depth prepass: a prepassed batch (btbh_gpu_scene_batch_prepassed) that the call's visibility
+   and some view's let in. Without one the frame encodes no prepass, and the opaque pass clears the depth as before. */
+static bool btbh_gpu_scene_prepass_takes_part(
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count
+) {
+    if (!setup->prepass) {
+        return false;
+    }
+    for (uint32_t index = 0u; index < batch_count; ++index) {
+        if ((batches[index].flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) == 0u ||
+            (scene_visibility != NULL && scene_visibility[index] == 0u)) {
+            continue;
+        }
+        for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+            if (view_frames[view_index].visibility == NULL || view_frames[view_index].visibility[index] != 0u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* One prepassed geometry's draw, the prepass's only draw site (RFC 0016 decision 9: RFC 0011 phase 2's lists will draw
+   their groups' indirect commands here, after the run's binds): its vertex and index buffers where the pass hasn't bound
+   them, then the draw over the batch's instances, counted in the cost log's prepass. BTBH_GPU_COST_SKIP_MODEL's models
+   aren't drawn, as in the other passes. */
+static void btbh_gpu_scene_prepass_draw(
+    SDL_GPURenderPass *pass,
+    const BTBHGPUSceneGeometryBatch *batch,
+    uint32_t geometry_index,
+    SDL_GPUBuffer **bound_vertex_buffer,
+    SDL_GPUBuffer **bound_index_buffer
+) {
+    const BTBHGPUSceneGeometryDraw geometry = btbh_gpu_scene_geometry_draw(batch, geometry_index);
+    if (geometry.vertex_buffer != *bound_vertex_buffer) {
+        SDL_GPUBufferBinding vertex_binding;
+        SDL_zero(vertex_binding);
+        vertex_binding.buffer = geometry.vertex_buffer;
+        SDL_BindGPUVertexBuffers(pass, 0u, &vertex_binding, 1u);
+        *bound_vertex_buffer = geometry.vertex_buffer;
+    }
+    const BTBHGPUModel *model = batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL ? batch->model : NULL;
+    if (btbh_gpu_cost_skips_model(model)) {
+        return;
+    }
+    const bool indexed = geometry.index_buffer != NULL && geometry.index_count > 0u;
+    if (indexed) {
+        if (geometry.index_buffer != *bound_index_buffer) {
+            SDL_GPUBufferBinding index_binding;
+            SDL_zero(index_binding);
+            index_binding.buffer = geometry.index_buffer;
+            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            *bound_index_buffer = geometry.index_buffer;
+        }
+        SDL_DrawGPUIndexedPrimitives(
+            pass,
+            geometry.index_count,
+            batch->instance_count,
+            geometry.first_index,
+            geometry.vertex_base,
+            batch->first_instance
+        );
+    } else {
+        SDL_DrawGPUPrimitives(
+            pass,
+            geometry.vertex_count,
+            batch->instance_count,
+            (uint32_t)geometry.vertex_base,
+            batch->first_instance
+        );
+    }
+    btbh_gpu_cost_record_draw(
+        BTBH_GPU_COST_PASS_PREPASS,
+        indexed ? geometry.index_count : geometry.vertex_count,
+        batch->instance_count,
+        batch->instance_buffer != NULL,
+        model,
+        model == NULL ? batch->custom_mesh : NULL
+    );
+}
+
+/* The depth prepass ("BTBH Scene Depth Prepass"), before the opaque pass: the scene's depth and stencil cleared (to 1
+   and 0, stored, cycled, as the opaque pass cleared them before), and each view in turn (its frame block: camera, clip,
+   jitter; its visibility; its opaque order when the opaque sort runs, else the batches' order) drawing its prepassed
+   batches' geometries with their depth-only pipelines (btbh_gpu_scene_ensure_prepass_pipeline). Each batch pushes the
+   vertex block the opaque pass pushes for it (btbh_gpu_scene_frame_uniforms with the view's arguments, then the batch's
+   fields), with the material's fields (colour, UV transform, unlit, the UV rect) and the instances' motion at 0, which
+   move no vertex; binds its instance buffer (in the motion slot too, unread), and a lifted batch its heightfield and
+   lift block. Runs follow btbh_gpu_scene_batch_continues_prepass_run (checked under BTBH_GPU_SCENE_RUNS=verify as the
+   "prepass" pass). The pass holds its own slot caches (the lift's block), reset at each view; the opaque pass after it
+   resets its own, so nothing it pushes is taken for something else. Adds each view's encode to its view frame and its
+   draws to *draw_count. False, with SDL's error set, when the render pass can't begin. */
+static bool btbh_gpu_scene_encode_prepass(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUScenePost *post,
+    const BTBHGPUSceneView *views,
+    BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    const float previous_world_curvature[4],
+    const float temporal_controls[4],
+    float temporal_lod_bias,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    bool opaque_sorted,
+    SDL_GPUBuffer *transient_instance_buffer,
+    const SDL_Rect *render_scissor,
+    bool runs_enabled,
+    BTBHGPUSceneRunVerify *run_verify,
+    BTBHGPUSceneTelemetryReport *telemetry,
+    uint32_t *draw_count
+) {
+    SDL_GPUDepthStencilTargetInfo depth_target;
+    SDL_zero(depth_target);
+    depth_target.texture = runtime->depth_texture;
+    depth_target.clear_depth = 1.0f;
+    depth_target.clear_stencil = 0u;
+    depth_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth_target.store_op = SDL_GPU_STOREOP_STORE;
+    depth_target.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+    depth_target.stencil_store_op = SDL_GPU_STOREOP_STORE;
+    depth_target.cycle = true;
+    SDL_InsertGPUDebugLabel(command, "BTBH Scene Depth Prepass");
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, NULL, 0u, &depth_target);
+    if (pass == NULL) {
+        return false;
+    }
+    if (render_scissor != NULL) {
+        /* A target view's rect: the depth is cleared whole, the draws touch the rect alone (as the opaque pass's). */
+        SDL_SetGPUScissor(pass, render_scissor);
+    }
+    btbh_gpu_scene_run_verify_begin_pass(run_verify, "prepass");
+    SDL_GPUGraphicsPipeline *bound_pipeline = NULL;
+    SDL_GPUBuffer *bound_vertex_buffer = NULL;
+    SDL_GPUBuffer *bound_index_buffer = NULL;
+    for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+        BTBHGPUSceneViewFrame *const view_frame = &view_frames[view_index];
+        const uint64_t view_started_ticks = SDL_GetTicksNS();
+        const uint64_t view_waited = btbh_gpu_cost_waited_nanoseconds;
+        /* The view's frame block, as the opaque pass fills it (its fragment part is dropped). */
+        BTBHGPUSceneUniforms uniforms;
+        BTBHGPUSceneFragmentUniforms fragment_uniforms;
+        btbh_gpu_scene_frame_uniforms(
+            runtime,
+            lighting,
+            view_frame->lighting,
+            post,
+            setup,
+            view_frame->view_projection,
+            views[view_index].right,
+            views[view_index].up,
+            views[view_index].position,
+            view_frame->previous_view_projection,
+            previous_world_curvature,
+            temporal_controls,
+            temporal_lod_bias,
+            view_frame->clip_plane,
+            view_frame->sun_matrix,
+            view_frame->spot_matrix,
+            &uniforms,
+            &fragment_uniforms
+        );
+        /* The batch whose state the pass holds in this view, and the lift whose block vertex uniform slot 1 holds. */
+        const BTBHGPUSceneGeometryBatch *run_batch = NULL;
+        const BTBHGPUSceneHeightLift *pushed_lift = NULL;
+        const uint32_t view_batch_count = opaque_sorted ? view_frame->opaque_order_count : batch_count;
+        for (uint32_t position = 0u; position < view_batch_count; ++position) {
+            const uint32_t batch_index = opaque_sorted ? view_frame->opaque_order[position] : position;
+            const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
+            if (!btbh_gpu_scene_batch_prepassed(setup, batch) ||
+                (scene_visibility != NULL && scene_visibility[batch_index] == 0u) ||
+                (view_frame->visibility != NULL && view_frame->visibility[batch_index] == 0u)) {
+                continue;
+            }
+            SDL_GPUBuffer *instance_buffer =
+                batch->instance_buffer != NULL ? batch->instance_buffer->buffer : transient_instance_buffer;
+            const uint32_t geometry_count =
+                batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL ? batch->model->primitive_count : 1u;
+            for (uint32_t geometry_index = 0u; geometry_index < geometry_count; ++geometry_index) {
+                if (!btbh_gpu_scene_batch_uses_geometry(batch, geometry_index)) {
+                    continue;
+                }
+                const bool continues_run =
+                    runs_enabled &&
+                    run_batch != NULL &&
+                    (run_batch == batch || btbh_gpu_scene_batch_continues_prepass_run(run_batch, batch));
+                const bool run_check = continues_run && run_verify != NULL;
+                if (continues_run) {
+                    telemetry->prepass_run_draw_count += 1u;
+                }
+                if (!continues_run || run_check) {
+                    btbh_gpu_scene_run_verify_draw(run_verify, batch_index, run_check);
+                    /* The opaque pass's vertex block for the batch, but for what moves no vertex. */
+                    SDL_zeroa(uniforms.material_color);
+                    SDL_zeroa(uniforms.uv_transform);
+                    uniforms.bone_offset = 0u;
+                    uniforms.previous_bone_offset = 0u;
+                    uniforms.billboard_mode = (uint32_t)batch->billboard_mode;
+                    uniforms.instance_uv_rect = 0u;
+                    uniforms.unlit_enabled = 0u;
+                    uniforms.surface_variant = (uint32_t)batch->surface_variant;
+                    uniforms.surface_controls[0] = batch->surface_time;
+                    (void)memcpy(uniforms.surface_parameters0, batch->surface_parameters0,
+                        sizeof(uniforms.surface_parameters0));
+                    (void)memcpy(uniforms.surface_parameters1, batch->surface_parameters1,
+                        sizeof(uniforms.surface_parameters1));
+                    uniforms.temporal_controls[2] = 0.0f;
+                    btbh_gpu_scene_run_push_vertex_uniforms(
+                        run_verify,
+                        command,
+                        0u,
+                        &uniforms,
+                        (uint32_t)sizeof(uniforms),
+                        &btbh_gpu_scene_run_vertex_layout
+                    );
+                    SDL_GPUGraphicsPipeline *pipeline = runtime->prepass_pipelines->pipelines
+                        [btbh_gpu_scene_prepass_kind(batch)][(uint32_t)batch->cull_mode];
+                    if (run_check) {
+                        btbh_gpu_scene_run_verify_pipeline(run_verify, pipeline, bound_pipeline);
+                    } else if (pipeline != bound_pipeline) {
+                        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+                        bound_pipeline = pipeline;
+                    }
+                    SDL_GPUBuffer *storage_buffers[2] = { instance_buffer, instance_buffer };
+                    btbh_gpu_scene_run_bind_vertex_storage_buffers(run_verify, pass, storage_buffers, 2u);
+                    if (btbh_gpu_height_lift_active(batch)) {
+                        /* RFC 0012: the lifted vertex shader's heightfield and block, as the opaque pass binds them. */
+                        const BTBHGPUTexture *field = batch->height_lift->heightfield;
+                        SDL_GPUTextureSamplerBinding field_binding;
+                        SDL_zero(field_binding);
+                        field_binding.texture = field->texture;
+                        field_binding.sampler = field->sampler;
+                        btbh_gpu_scene_run_bind_vertex_samplers(run_verify, pass, &field_binding, 1u);
+                        if (batch->height_lift != pushed_lift) {
+                            BTBHGPUHeightLiftUniforms lift_uniforms;
+                            btbh_gpu_height_lift_pack(batch->height_lift, field->width, field->height, &lift_uniforms);
+                            btbh_gpu_scene_run_push_vertex_uniforms(
+                                run_verify,
+                                command,
+                                1u,
+                                &lift_uniforms,
+                                (uint32_t)sizeof(lift_uniforms),
+                                &btbh_gpu_scene_run_lift_layout
+                            );
+                            if (!run_check) {
+                                pushed_lift = batch->height_lift;
+                            }
+                        }
+                    }
+                    if (run_check) {
+                        run_verify->checking = false;
+                    } else {
+                        run_batch = batch;
+                    }
+                }
+                btbh_gpu_scene_prepass_draw(pass, batch, geometry_index, &bound_vertex_buffer, &bound_index_buffer);
+                *draw_count += 1u;
+            }
+        }
+        view_frame->encode_nanoseconds += btbh_gpu_cost_less_waits(view_started_ticks, view_waited);
+    }
+    SDL_EndGPURenderPass(pass);
+    return true;
+}
+
 static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -13551,6 +14126,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             window,
             vertex_shader_path,
             animated_vertex_shader_path,
+            fast_shadow_fragment_shader_path,
             fragment_shader_path,
             unshadowed_fragment_shader_path,
             shader_format,
@@ -14295,6 +14871,50 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     SDL_InsertGPUDebugLabel(command, "BTBH Scene Geometry");
     uint32_t primitive_draw_count = 0u;
     uint64_t geometry_encode_nanoseconds = 0u;
+    /* RFC 0016: the depth prepass, on a frame with a prepassed batch that a view lets in (its encode counts as geometry,
+       its GPU time in the cost log's prepass group). The opaque pass then loads the depth and stencil it cleared and
+       wrote. A frame without draws as before. */
+    uint32_t prepass_draw_count = 0u;
+    if (btbh_gpu_scene_prepass_takes_part(&setup, batches, batch_count, scene_visibility, view_frames, view_count)) {
+        const uint64_t prepass_started_ticks = SDL_GetTicksNS();
+        const uint64_t prepass_waited = btbh_gpu_cost_waited_nanoseconds;
+        if (!btbh_gpu_scene_encode_prepass(
+                command,
+                runtime,
+                &setup,
+                lighting,
+                post,
+                views,
+                view_frames,
+                view_count,
+                previous_world_curvature,
+                temporal_controls,
+                temporal_lod_bias,
+                batches,
+                batch_count,
+                scene_visibility,
+                opaque_sorted,
+                transient_instance_buffer,
+                render_scissor,
+                runs_enabled,
+                run_verify,
+                telemetry,
+                &prepass_draw_count
+            )) {
+            btbh_gpu_scene_cancel_submission(window, command);
+            free(bone_offsets);
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+            return report->result;
+        }
+        geometry_encode_nanoseconds += btbh_gpu_cost_less_waits(prepass_started_ticks, prepass_waited);
+        if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_PREPASS, report)) {
+            free(bone_offsets);
+            return report->result;
+        }
+        depth_target.load_op = SDL_GPU_LOADOP_LOAD;
+        depth_target.stencil_load_op = SDL_GPU_LOADOP_LOAD;
+        depth_target.cycle = false;
+    }
     SDL_GPUTexture *radiance_cascades_post_input =
         runtime->scene_color_texture;
     /* RFC 0013: the cascades ran this frame (not their fallback view): the lit particles take their light. */
@@ -15157,6 +15777,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u &&
                     ((!animated && btbh_gpu_particle_lit(batch)) ||
                      btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit));
+                /* RFC 0016: a prepassed batch draws with its LESS_EQUAL pipeline (the depth its prepass wrote passes). */
+                BTBHGPUSceneGeometryBatch prepassed_storage;
                 SDL_GPUGraphicsPipeline *model_pipeline =
                     *btbh_gpu_scene_pipeline_slot(
                         window->scene_runtime,
@@ -15167,7 +15789,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         shadows_active,
                         omni_shadows_active,
                         animated,
-                        batch,
+                        btbh_gpu_scene_opaque_pipeline_batch(&setup, batch, &prepassed_storage),
                         stencil_variant,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         batch_volume_variant
@@ -16647,6 +17269,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     report->drawable_height = drawable_height;
     report->batch_count = batch_count;
     report->primitive_draw_count = primitive_draw_count;
+    /* RFC 0016: every draw call of the geometry passes, the depth prepass's among them. */
+    report->draw_call_count = primitive_draw_count + prepass_draw_count;
     report->prepared_geometry_count = prepared_geometry_count;
     uint32_t persistent_batch_count = 0u;
     for (uint32_t index = 0u; index < batch_count; ++index) {
@@ -17070,6 +17694,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
             window,
             vertex_shader_path,
             animated_vertex_shader_path,
+            fast_shadow_fragment_shader_path,
             fragment_shader_path,
             unshadowed_fragment_shader_path,
             shader_format,
@@ -19539,7 +20164,17 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
             &window->scene_runtime->lit_particle_pipelines[0][0][0][0][0],
             sizeof(window->scene_runtime->lit_particle_pipelines) / sizeof(SDL_GPUGraphicsPipeline *)
         );
+        if (window->scene_runtime->prepass_pipelines != NULL) {
+            /* RFC 0016: the depth prepass's. */
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->prepass_pipelines->pipelines[0][0],
+                sizeof(window->scene_runtime->prepass_pipelines->pipelines) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
     }
+    free(window->scene_runtime->prepass_pipelines);
+    window->scene_runtime->prepass_pipelines = NULL;
     free(window->scene_runtime->lift_pipelines);
     window->scene_runtime->lift_pipelines = NULL;
     free(window->scene_runtime->cover_pipelines);
