@@ -9718,7 +9718,7 @@ typedef struct BTBHGPUSceneFrameSetup {
     uint32_t volume_view_count;
     /* RFC 0019: how IN_VOLUMES batches take them (BTBH_VOLUME_IN_*: the grid, the analytic media, or the analytic media
        made up for the HDR composite's), QUALITY_ANALYTIC laid in the composite (volume_analytic_composite: without
-       BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT), and the distance pass for the fast unlit IN_VOLUMES batches
+       BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE), and the distance pass for the fast unlit IN_VOLUMES batches
        that then need the opaque depth behind them. */
     uint8_t volume_in_mode;
     bool volume_analytic_composite;
@@ -11152,7 +11152,7 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->volume_analytic_composite =
         setup->volumes_active &&
         setup->volume_quality == (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC &&
-        (window->volumes.flags & BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT) == 0u;
+        (window->volumes.flags & BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE) != 0u;
     setup->volume_in_mode = !setup->volumes_active
         ? (uint8_t)BTBH_VOLUME_IN_NONE
         : (setup->volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW

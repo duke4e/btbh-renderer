@@ -460,7 +460,7 @@ static inline bool btbh_volume_check(const BTBHGPUSceneVolumes *volumes, char *m
         }
     }
     const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
-        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT;
+        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
     const char *problem = NULL;
     if (volumes->quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT) {
         problem = "quality is unknown";

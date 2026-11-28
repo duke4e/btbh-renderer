@@ -1,5 +1,5 @@
-// Lit volumes (RFC 0019 phase 1): QUALITY_ANALYTIC laid over the opaque picture before the transparent pass, with
-// BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT (without it the HDR composite's volumes variant takes the media).
+// Lit volumes (RFC 0019 phase 1): QUALITY_ANALYTIC laid over the opaque picture before the transparent pass (with
+// BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE the HDR composite's volumes variant takes the media instead).
 // Each pixel takes, along the eye's ray from view depth near to the opaque surface (the background: far), the global
 // medium (uniform and height fog, in closed form) and the ALONG_VIEW fields (production_volume_analytic.hlsli). Blended
 // as the grid's apply (dst * T + S), with the opacity capped. One view's (production_post.vert or

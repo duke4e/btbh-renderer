@@ -3587,10 +3587,9 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    (smoke, steam, dust, explosions lit from inside), lit by the frame's sun with its shadow map, the sky, the street
    lamps and the point lights. They live in a camera-aligned froxel grid per view (QUALITY_LOW and up: lit, integrated
    front to back, its sun shadow smoothed over a few frames) or, at QUALITY_ANALYTIC, in closed form per pixel. The grid
-   is laid over the opaque picture before the transparent pass: transparent batches draw over the volumes (or, with
-   BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES, take them at their own depth), bloom and the HDR composite see them.
-   QUALITY_ANALYTIC is laid in the HDR composite instead, over every batch (see BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_
-   TRANSPARENT). A window that never sets them draws byte for byte as before. All lengths are world (render) units; a
+   (and QUALITY_ANALYTIC) is laid over the opaque picture before the transparent pass: transparent batches draw over the
+   volumes (or, with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES, take them at their own depth), bloom and the HDR composite
+   see them. A window that never sets them draws byte for byte as before. All lengths are world (render) units; a
    density is an extinction per unit. */
 
 /* The most local volumes one setting holds. */
@@ -3603,9 +3602,9 @@ typedef enum BTBHGPUSceneVolumeQuality {
     /* Nothing (as without the call). */
     BTBH_GPU_SCENE_VOLUME_QUALITY_OFF = 0,
     /* No grid: each pixel takes the global medium and the ALONG_VIEW fields in closed form, unshadowed; local volumes and
-       other fields aren't drawn. Laid in the HDR composite (which then runs whatever fog, bloom and the vignette say),
-       at the opaque depth over the transparent batches too, unless BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT.
-       The fallback on a device without 3D RGBA16F and RGBA8 storage textures. */
+       other fields aren't drawn. Laid over the opaque picture in a pass of its own before the transparent pass, as the
+       grid is (or in the HDR composite with BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE). The fallback on a device
+       without 3D RGBA16F and RGBA8 storage textures. */
     BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC = 1,
     /* The grid: 64 froxels across, 32 slices; one shadow tap; one noise octave. */
     BTBH_GPU_SCENE_VOLUME_QUALITY_LOW = 2,
@@ -3622,13 +3621,15 @@ enum {
     BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL = 1u << 0,
     /* The global medium (uniform and height fog) takes no light: its emission only. */
     BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT = 1u << 1,
-    /* At QUALITY_ANALYTIC (asked for or the device's fallback): lay the media over the opaque picture in a pass of their
-       own before the transparent pass, as the grid is, so that transparent batches draw over them (the RFC's order).
-       Without it the HDR composite lays them, which saves that pass (about 0.2 ms at 1440p on an RTX 3070 Ti) but
-       fogs every transparent batch at the opaque depth behind it (as the composite's distance fog does); a batch with
-       BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES is made up for it and shows the media at its own depth. No effect on the
-       grid's qualities. */
-    BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT = 1u << 2
+    /* At QUALITY_ANALYTIC (asked for or the device's fallback): lay the media in the HDR composite, before its fog,
+       instead of in their own pass before the transparent pass. That saves the pass's read and blend of the scene colour
+       (about 0.05 ms at 1440p on an RTX 3070 Ti with bloom on, when the composite runs anyway; with bloom, fog and the
+       vignette all off the composite runs for the volumes alone and saves nothing), but the composite lays them at the
+       opaque depth over everything the transparent pass drew: it ALSO FOGS EVERY TRANSPARENT BATCH THAT DIDN'T OPT IN
+       (shots, telegraphs, pickups), as the composite's distance fog does, instead of leaving it over the volumes. A batch
+       with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES is made up for it and shows the media at its own depth. No effect on the
+       grid's qualities. Without it the composite's volumes variants are never made. */
+    BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE = 1u << 2
 };
 
 /* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
@@ -3802,8 +3803,8 @@ typedef struct BTBHGPUSceneVolumeReport {
      ambient occlusion, the reflections and the distance pass, before the transparent pass. Transparent and refracting
      batches draw over the volumes (a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES takes them at its own depth);
      bloom, the HDR composite (its distance fog and world-edge fade still at the opaque depth), the grading and the
-     upscalers see them. QUALITY_ANALYTIC is laid in the HDR composite before its fog, over everything the transparent
-     pass drew (BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT keeps the grid's order). Each view of
+     upscalers see them. QUALITY_ANALYTIC takes the same order, unless BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE lays
+     it in the HDR composite over everything the transparent pass drew. Each view of
      btbh_gpu_window_scene_present_views has its own grid and history; each pixel takes one view's volumes (the first
      view keeps its own half and the line, the second its own half only).
    - Light: a lit medium scatters albedo times the light it receives: the sun (direction_*, colour and energy of the

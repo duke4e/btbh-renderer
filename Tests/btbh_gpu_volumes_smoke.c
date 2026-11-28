@@ -1219,8 +1219,8 @@ static void check_analytic(SmokeWindow *smoke, FieldTexture *current, FieldTextu
     fields.textures[0][1] = previous;
     const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
     for (uint32_t mode = 0u; mode < 2u; ++mode) {
-        /* 0: BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT (its own pass over the opaque picture); 1: in the HDR
-           composite (the scene colour as without volumes, the composite's picture with them). */
+        /* 0: the default, its own pass over the opaque picture; 1: BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE, in the
+           HDR composite (the scene colour as without volumes, the composite's picture with them). */
         const bool before = mode == 0u;
         Params params = params_default();
         BTBHGPUSceneReport report;
@@ -1231,8 +1231,8 @@ static void check_analytic(SmokeWindow *smoke, FieldTexture *current, FieldTextu
         GridCase grid;
         grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true);
         grid.volumes.maximum_opacity = 0.9f;
-        if (before) {
-            grid.volumes.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT;
+        if (!before) {
+            grid.volumes.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
         }
         set_volumes(smoke, &grid.volumes);
         frame = frame_pixels(smoke, &params, &report);
@@ -1373,7 +1373,7 @@ static void in_scene_destroy(InScene *scene) {
    volumes over the opaque one) seen through the media in front of it at its own depth, by its blend; at
    QUALITY_ANALYTIC in the composite, made up for the media the composite lays at the opaque depth. */
 static void check_in_quality(SmokeWindow *smoke, InScene *scene, FieldTexture *current, FieldTexture *previous,
-    uint8_t quality, bool before, const char *name) {
+    uint8_t quality, bool in_composite, const char *name) {
     Params plain = params_default();
     Params with = params_default();
     with.extra_batches = scene->batches;
@@ -1396,10 +1396,10 @@ static void check_in_quality(SmokeWindow *smoke, InScene *scene, FieldTexture *c
     grid.list[0].axis_z[2] = 2.4f;
     grid.list[0].edge_softness = 0.15f;
     grid.list[0].density = 0.7f;
-    if (before) {
-        grid.volumes.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT;
+    if (in_composite) {
+        grid.volumes.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
     }
-    const bool composite = quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC && !before;
+    const bool composite = quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC && in_composite;
     set_volumes(smoke, &grid.volumes);
     frame = frame_pixels(smoke, &plain, &report);
     float *dst = composite ? read_post(smoke) : read_hdr(smoke);
@@ -1528,9 +1528,9 @@ static void check_in_volumes(SmokeWindow *smoke, FieldTexture *current, FieldTex
     check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, false,
         "in volumes (MEDIUM)");
     check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, false, "in volumes (HIGH)");
-    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true,
-        "in volumes (ANALYTIC, before the transparent pass)");
     check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, false,
+        "in volumes (ANALYTIC, before the transparent pass)");
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true,
         "in volumes (ANALYTIC, in the composite)");
     /* An opaque batch with the bit is refused, naming it. */
     BTBHGPUSceneGeometryBatch opaque = scene.batches[0];
@@ -1996,6 +1996,9 @@ static void check_setter(SmokeWindow *smoke, SmokeWindow *other, FieldTexture *c
 
 static void check_fallbacks(BTBHGPUDevice *device, SmokeWindow *smoke);
 
+/* The lazy creation log's entries of the HDR composite's volumes variants seen by volume_entries so far. */
+static uint32_t composite_variant_entries = 0u;
+
 /* The lazy creation log's entries that name the volumes ("volume": their shaders, pipelines and grids). */
 static uint32_t volume_entries(BTBHGPUWindow *window, uint32_t *covered, bool print) {
     BTBHGPULazyCreationEntry entries[64];
@@ -2007,6 +2010,7 @@ static uint32_t volume_entries(BTBHGPUWindow *window, uint32_t *covered, bool pr
         for (uint32_t index = 0u; index < count; ++index) {
             if (strstr(entries[index].name, "volume") != NULL) {
                 found += 1u;
+                composite_variant_entries += strstr(entries[index].name, "composite_volumes") != NULL ? 1u : 0u;
                 if (print) {
                     printf("  made: %s%s\n", entries[index].name, entries[index].prewarm_covers != 0u ? "" :
                         " (no prewarm makes it)");
@@ -2089,11 +2093,12 @@ static void check_prewarm(SmokeWindow *with, SmokeWindow *without, FieldTexture 
     }
 }
 
-/* The prewarm with QUALITY_ANALYTIC laid in the composite and IN_VOLUMES batches (the fast unlit shader straight and
-   added, a lit particle): it makes the composite's volumes variants (one view, two views) and the batches' _volumes
-   variants, so that the first frames make nothing of them. */
+/* The prewarm with QUALITY_ANALYTIC and IN_VOLUMES batches (the fast unlit shader straight and added, a lit particle):
+   it makes the analytic pass (by default) or the composite's volumes variants (one view, two views; with
+   BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE) and the batches' _volumes variants, so that the first frames make
+   nothing of them; without the flag no composite variant is made at all. */
 static void check_prewarm_in(SmokeWindow *with, SmokeWindow *without, FieldTexture *with_field,
-    FieldTexture *without_field) {
+    FieldTexture *without_field, bool in_composite) {
     SmokeWindow *windows[2] = {with, without};
     FieldTexture *fields[2] = {with_field, without_field};
     const ShaderSet *set = &shaders;
@@ -2103,8 +2108,12 @@ static void check_prewarm_in(SmokeWindow *with, SmokeWindow *without, FieldTextu
         in_scene_create(smoke, &scene);
         GridCase grid;
         grid_case(&grid, fields[which], NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, false);
+        if (in_composite) {
+            grid.volumes.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
+        }
         set_volumes(smoke, &grid.volumes);
         btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 1u);
+        composite_variant_entries = 0u;
         Params params = params_default();
         params.extra_batches = scene.batches;
         params.extra_instances = &scene.instances[0][0];
@@ -2156,14 +2165,16 @@ static void check_prewarm_in(SmokeWindow *with, SmokeWindow *without, FieldTextu
         frame = frame_pixels(smoke, &params, &report);
         free(frame);
         const uint32_t made = volume_entries(smoke->window, &covered, which == 1u);
-        printf("prewarm %s the volumes (ANALYTIC in the composite, IN_VOLUMES batches): the first frames (one view, two "
-               "views) made %u things of the volumes' (%u a prewarm makes)\n", which == 0u ? "with" : "without", made,
-            covered);
+        printf("prewarm %s the volumes (ANALYTIC %s, IN_VOLUMES batches): the first frames (one view, two views) made %u "
+               "things of the volumes' (%u a prewarm makes), %u of them the composite's variants\n",
+            which == 0u ? "with" : "without", in_composite ? "in the composite" : "in its own pass", made, covered,
+            composite_variant_entries);
         if (which == 0u) {
             assert(made == 0u);
         } else {
-            assert(made >= 4u && covered == made);
+            assert(made >= 2u && covered == made);
         }
+        assert(in_composite ? (which == 0u || composite_variant_entries > 0u) : composite_variant_entries == 0u);
         btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 0u);
         set_volumes(smoke, NULL);
         in_scene_destroy(&scene);
@@ -2331,7 +2342,8 @@ int main(void) {
 
     check_identity(&a, &current, &previous);
     check_prewarm(&b, &c, &field_b, &field_c);
-    check_prewarm_in(&b, &c, &field_b, &field_c);
+    check_prewarm_in(&b, &c, &field_b, &field_c, false);
+    check_prewarm_in(&b, &c, &field_b, &field_c, true);
     check_grid_case(&a, &current, &previous);
     check_analytic(&a, &current, &previous);
     check_shadow(&a);

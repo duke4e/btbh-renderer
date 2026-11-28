@@ -159,11 +159,11 @@ All notable changes to this project are documented here. The format follows
     `colour * T + alpha * S`, additive `colour * T` (a multiplied batch draws as without it), from the view's grid at the
     fragment's depth or the analytic media. It draws with the shader's `_volumes` variant on pipelines of its own; on a
     frame without volumes the bit changes nothing, to the byte. Refused on a batch the opaque pass draws.
-  - **`ANALYTIC` in the composite:** `QUALITY_ANALYTIC` is laid in the HDR composite (its volumes variants), which saves
-    its own full-screen pass; the composite then runs whatever fog, bloom and the vignette say. It lays the media at the
-    opaque depth over the transparent batches too, as the distance fog does; `IN_VOLUMES` batches are made up for it.
-    **`BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT`** (flags bit 2) keeps their own pass before the transparent
-    pass, as the grid's.
+  - **`ANALYTIC`** is laid by its own pass before the transparent pass, as the grid is (transparent batches draw over
+    it). **`BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE`** (flags bit 2, opt-in) lays it in the HDR composite instead
+    (its volumes variants, made only with the flag), which saves the pass's read and blend when the composite runs
+    anyway (it then runs whatever fog, bloom and the vignette say), but also fogs every transparent batch that didn't
+    opt in, at the opaque depth, as the distance fog does; `IN_VOLUMES` batches are made up for it.
   - **Over time:** only the sun map's share is kept: read at a point jittered within the froxel and blended with the
     last frame's at the reprojected point (`temporal_blend`, the kept value dithered by half an 8-bit level; dropped when
     the grid, the camera's history or the slices break, the slices compared within a thousandth so that a near plane
@@ -217,10 +217,9 @@ All notable changes to this project are documented here. The format follows
   smoke draws them covered; nor does one pan a camera over the ice at the Deck preset's size for crack aliasing.
 - **Cover and ice, not run on Metal:** their shaders build to MSL (the Mac's metallibs come from its `check.sh`); the
   smoke runs on Windows/Vulkan only.
-- **Volumes at `ANALYTIC` fog every transparent batch** (laid in the HDR composite at the opaque depth, as its distance
-  fog): only `IN_VOLUMES` batches show them at their own depth there; v2's shots and telegraphs draw over the volumes
-  on the grid's tiers, and at `ANALYTIC` with `BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT` (its own pass). The
-  default is the renderer's choice for the cost (RFC 0019, "Phase 1 as built").
+- **`ANALYTIC_IN_COMPOSITE` fogs every transparent batch** that didn't opt in (laid in the HDR composite at the opaque
+  depth, as its distance fog): off by default, so shots, telegraphs, discs and pickups stay over the volumes at every
+  tier (v2's decision 4).
 - **`IN_VOLUMES` on soft particles and the full scene shader** isn't honoured (RFC 0019 phase 2): such a batch draws as
   without the bit.
 - **Volumes, not run on Metal:** their shaders build to MSL (compute on 3D storage textures and a comparison sampler in
@@ -228,10 +227,9 @@ All notable changes to this project are documented here. The format follows
 - **Volumes' memory** is 36 bytes a froxel a view (`HIGH` 31.6 MiB a view), above RFC 0019's 24 MiB estimate.
 - **The fog of war's plane on hills:** `ALONG_VIEW` reads the texture at one height, so on terrain with relief the
   ground and the plane part by the hill's height (RFC 0019 phase 2's heightfield anchor).
-- **`ANALYTIC` costs 0.15 ms at 1440p in the composite** (with bloom on; 0.21 with nothing else running the composite;
-  0.20 as its own pass), not RFC 0019's 0.03: folding it into the composite saved the read and blend, but the closed-form
-  media's arithmetic per pixel stays (0.05 of it the fog of war's noise). A lower-rate evaluation or a baked field would
-  be the next step.
+- **`ANALYTIC` costs 0.20 ms at 1440p** as its own pass (the default; 0.15 in the composite with bloom on, 0.21 with
+  nothing else running the composite), not RFC 0019's 0.03: the closed-form media's arithmetic per pixel stays wherever
+  it runs (0.05 of it the fog of war's noise). A lower-rate evaluation or a baked field would be the next step.
 
 ### Measured
 Screen-space distortion, on `feature/0.18.0-distortion` with the review's fixes (Windows, Vulkan, RTX 3070 Ti):
@@ -297,7 +295,8 @@ round against the cover off on 0.18.0-distortion's shaders; medians with the 10t
   +0.062). The ice costs 0.01-0.02 ms, as estimated.
 
 Lit volumes, on `feature/0.19.0-volumetrics` (Windows, Vulkan, RTX 3070 Ti), on `85585022` (IN_VOLUMES, ANALYTIC in the
-composite and the review's fixes):
+composite and the review's fixes); after ANALYTIC's default went back to its own pass (`ANALYTIC_IN_COMPOSITE` opt-in),
+`check.ps1` 55/55 with the volumes smoke in both orders, and identity in plain and verify (0 px, 0 mismatches), again:
 - **Checks:** `check.ps1` 55/55 (the 53, `btbh_gpu_volumes_test` and `btbh_gpu_volumes_smoke`; 108 shaders) and the
   Swift suite 306 tests (2 skipped, 0 failures).
 - **Identity** without volumes against 0.16.0's build in the four modes: 421 images a mode, 0 px different, 0 run-verify
@@ -317,17 +316,19 @@ composite and the review's fixes):
   plate unlit, 12,892 beside it lit) and its history settled over 16 frames; a pan 311 units out with `near_distance`
   0 keeps the history over 11 moving frames (the near plane took 3 values); a moved volume leaves no trail; the
   reactive mask within 0.04; a destroyed previous write leaves the field on its texture. Prewarms leave nothing to make
-  for a first frame, with one view or two (26 things without them), also with `ANALYTIC` in the composite and
-  `IN_VOLUMES` batches (10 without).
+  for a first frame, with one view or two (26 things without them), also with `ANALYTIC` in either order and
+  `IN_VOLUMES` batches (10 and 4 without); without `ANALYTIC_IN_COMPOSITE` no composite variant is made.
 - **The native test:** a column's ray 3.7 mm off at 90 deep with the camera 500 out (the first build's 11.7); the owner
   rule leaves no pixel shared or unowned; the `IN_VOLUMES` colour made up for the composite, by blend, exact.
 
 The cost (`btbh_gpu_volumes_bench`: a 48 x 48 city under the sun with its map, 40 lamps and 32 point lights; global and
 height fog, an along-view fog of war over most of it, a mist slab and 24 noisy local volumes; the cost log under the
-machine's perf lock, 13:39 to 13:47, 24 rounds; the grid's `volume_ms` less its pieces' submit floor, `ANALYTIC` in the
-composite as the composite's step on less off; medians with the 10th and 90th percentiles; one view, then split):
-- **`ANALYTIC`** at 2560 x 1440: in the composite 0.151 ms (0.120-0.182) with bloom on, split 0.140; 0.092 without the
-  fog of war's noise; 0.211 with bloom off; as its own pass 0.199 (0.190-0.212). RFC 0019 estimated 0.03 (Known).
+machine's perf lock, 13:39 to 13:47, 24 rounds; the grid's and the analytic pass's `volume_ms` less their pieces'
+submit floor, `ANALYTIC` in the composite as the composite's step on less off; medians with the 10th and 90th
+percentiles; one view, then split):
+- **`ANALYTIC`** at 2560 x 1440, bloom on: its own pass (the default) 0.199 ms (0.190-0.212), split 0.192; with
+  `ANALYTIC_IN_COMPOSITE` 0.151 (0.120-0.182), split 0.140, 0.092 without the fog of war's noise, 0.211 with bloom off.
+  RFC 0019 estimated 0.03 (Known).
 - **`LOW`** at the Deck preset (960 x 600 to 1280 x 800): 0.069 ms (0.057-0.091), split 0.124; the target 0.10.
 - **`MEDIUM`** at 1920 x 1080: 0.169 ms (0.156-0.210), split 0.294; at 2560 x 1440 0.198 (0.182-0.280, another process
   on the GPU at the 90th), split 0.333; the target 0.25.

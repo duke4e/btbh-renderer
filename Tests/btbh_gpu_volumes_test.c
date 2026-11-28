@@ -763,7 +763,7 @@ static void check_second_pass(void) {
     memset(&volumes, 0, sizeof(volumes));
     volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
     volumes.far_distance = 10.0f;
-    volumes.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT;
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
     char message[256];
     message[0] = '\0';
     assert(btbh_volume_check(&volumes, message, sizeof(message)));
