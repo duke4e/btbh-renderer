@@ -8,9 +8,12 @@
 static const uint btbh_cover_pattern_snow = 0u;
 static const uint btbh_cover_pattern_sand = 1u;
 static const uint btbh_cover_pattern_mud = 2u;
-// cover_pattern[layer].y bits: 1 COARSE (one octave, no relief); 2 BTBH_DEBUG_COVER (c shown in place of the colour).
+// cover_pattern[layer].y bits: 1 COARSE (one octave, no relief); 2 BTBH_DEBUG_COVER (c shown in place of the colour);
+// 4 (0.19.1) BATCH_TINT: the colour times the batch's colour factor, whose bytes BatchExtension.world_detail_mode.w
+// carries.
 static const uint btbh_cover_flag_coarse = 1u;
 static const uint btbh_cover_flag_debug = 2u;
+static const uint btbh_cover_flag_tint = 4u;
 // The second octave: its frequency over the first's and its offset (so the two don't line up).
 static const float btbh_cover_octave_scale = 2.03f;
 static const float btbh_cover_octave_offset = 17.31f;

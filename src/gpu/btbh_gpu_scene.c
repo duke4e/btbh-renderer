@@ -15125,6 +15125,12 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                        ignores its bits.) */
                     extension_uniforms.world_detail_mode[2] =
                         btbh_gpu_scene_cover_mode(setup.cover, batch, transparent_phase);
+                    /* (0.19.1: the batch's colour factor for a layer with BATCH_TINT; 0, as before, otherwise.) */
+                    extension_uniforms.world_detail_mode[3] = btbh_cover_batch_tint(
+                        setup.cover,
+                        batch,
+                        extension_uniforms.world_detail_mode[2]
+                    );
                     if (extension_uniforms.world_detail_mode[2] != 0u && !cover_pushed) {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,

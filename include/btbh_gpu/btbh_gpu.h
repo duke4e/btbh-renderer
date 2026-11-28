@@ -3588,7 +3588,14 @@ typedef enum BTBHGPUSceneCoverPattern {
 /* BTBHGPUSceneCoverLayer.flags. */
 enum {
     /* One octave of noise and no relief (bump is ignored): about half the cost, for a Deck-class preset. */
-    BTBH_GPU_SCENE_COVER_LAYER_COARSE = 1u << 0
+    BTBH_GPU_SCENE_COVER_LAYER_COARSE = 1u << 0,
+    /* Since 0.19.1 (asked for by Be The Bullet Hell v2): the layer's colour is multiplied by each batch's colour factor
+       (BTBHGPUSceneGeometryBatch.albedo_red, _green and _blue over 255, the factor the scene shader multiplies the
+       batch's albedo by), so one layer follows each surface's tint (a biome's mood) instead of the host scaling the
+       layer per frame. The instance's and the vertices' colours don't tint it, nor does the albedo texture. A batch
+       whose factor is white (255, 255, 255) draws as without the flag. Draws with the same cover variants and
+       pipelines; needs this release's cover shaders (older ones ignore the flag and draw the layer's own colour). */
+    BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT = 1u << 1
 };
 
 /* One cover layer. 64 bytes, no pointer (the same on 32-bit): color 0, amount 12, slope_degrees 16, edge_degrees 20,
@@ -3666,6 +3673,8 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    BTBH_GPU_SCENE_COVER_LAYER_COARSE and BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 and _1 exist (RFC 0020 phase 1, since
    0.18.0). */
 #define BTBH_GPU_SCENE_HAS_COVER 1
+/* Defined when BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT exists (since 0.19.1). */
+#define BTBH_GPU_SCENE_HAS_COVER_BATCH_TINT 1
 
 /* Lit volumes (RFC 0019 phase 1, asked for by Be The Bullet Hell v2 and CHIMERA, after IO Interactive's Smolder): fog,
    height fog, media the game shapes with a texture over the world (fog of war, gas) and up to 128 small analytic volumes

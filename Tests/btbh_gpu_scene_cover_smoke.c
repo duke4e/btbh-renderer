@@ -6,7 +6,8 @@
  *   without noise (each facet one c), SNOW, SAND and MUD with noise, SNOW COARSE, the second layer through COVER_1, a
  *   normal map leaning the facing (normal_influence), noise finer than a pixel (the edge averaged over it),
  *   BTBH_DEBUG_COVER, and SNOW under the sun's shadow and under the sun's and an omni light's (the cover variants of
- *   each shadow set). Each pixel against the reference at the
+ *   each shadow set); 0.19.1's BATCH_TINT, each facet with its own colour factor, the layer's colour times it (and,
+ *   without the flag, the layer's own). Each pixel against the reference at the
  *   point its ray hits: within 3 levels in 99.5 % of the pixels, 8 everywhere.
  * - The targets the screen-space passes read (lit; the SSAO resolve's reflections and occlusion read the normal target
  *   and the specular target's alpha, the HBAO the normal target): MUD with puddles (wet) and SNOW with relief, the
@@ -778,6 +779,16 @@ static BTBHGPUSceneCoverLayer snow_layer(void) {
    plain one). */
 static int unlit_shadows;
 
+/* 0.19.1: check_unlit_case gives each facet its own colour factor (albedo_red, _green, _blue: facet_factor), which the
+   surface takes, and a layer with BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT too. */
+static bool tint_batches;
+
+static void facet_factor(uint32_t index, uint8_t factor[3]) {
+    factor[0] = 255u;
+    factor[1] = (uint8_t)(255u - 20u * index);
+    factor[2] = (uint8_t)(128u + 12u * index);
+}
+
 static void identity4(float matrix[16]) {
     memset(matrix, 0, 16u * sizeof(float));
     matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
@@ -812,6 +823,13 @@ static void check_unlit_case(SmokeWindow *smoke, const char *name, const BTBHGPU
         for (uint32_t index = 0u; index < FACETS; ++index) {
             scene.batches[index].normal_texture = smoke->tilt_map;
         }
+    }
+    for (uint32_t index = 0u; tint_batches && index < FACETS; ++index) {
+        uint8_t factor[3];
+        facet_factor(index, factor);
+        scene.batches[index].albedo_red = factor[0];
+        scene.batches[index].albedo_green = factor[1];
+        scene.batches[index].albedo_blue = factor[2];
     }
     if (debug) {
         (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_DEBUG_COVER", "1", true);
@@ -849,8 +867,19 @@ static void check_unlit_case(SmokeWindow *smoke, const char *name, const BTBHGPU
                 }
                 normalize3(shading);
             }
-            const BTBHCoverSample sample = btbh_cover_sample(&block, layer_index, hit.point, hit.footprint,
-                rect->normal, shading, facet_albedo, 1.0f, 0.0f, 1.0f, 0.0f);
+            /* (With tint_batches the surface is the facet's colour times its factor, and so is a BATCH_TINT layer.) */
+            float surface[3] = {facet_albedo[0], facet_albedo[1], facet_albedo[2]};
+            float tint[3] = {1.0f, 1.0f, 1.0f};
+            if (tint_batches) {
+                uint8_t factor[3];
+                facet_factor(hit.rect, factor);
+                for (int channel = 0; channel < 3; ++channel) {
+                    tint[channel] = (float)factor[channel] / 255.0f;
+                    surface[channel] *= tint[channel];
+                }
+            }
+            const BTBHCoverSample sample = btbh_cover_sample_tinted(&block, layer_index, hit.point, hit.footprint,
+                rect->normal, shading, surface, 1.0f, 0.0f, 1.0f, 0.0f, tint);
             float expected[3];
             if (debug) {
                 expected[0] = layer_index == 0u ? sample.c : 0.0f;
@@ -945,6 +974,21 @@ static void check_patterns(SmokeWindow *smoke) {
     unlit_shadows = 2;
     check_unlit_case(smoke, "snow-noise-omni-shadow", &cover, 0u, false, false);
     unlit_shadows = 0;
+    /* 0.19.1: BATCH_TINT. Each facet has its own colour factor; the layer (the second, through COVER_1, as SAND) takes
+       it with the flag, and draws its own colour without (the facets' surfaces tinted either way). */
+    tint_batches = true;
+    cover.layers[1] = cover.layers[0];
+    cover.layers[1].pattern = BTBH_GPU_SCENE_COVER_SAND;
+    cover.layers[1].color[0] = 0.75f;
+    cover.layers[1].color[1] = 0.7f;
+    cover.layers[1].color[2] = 0.6f;
+    cover.layers[1].flags = BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT;
+    check_unlit_case(smoke, "batch-tint", &cover, 1u, false, false);
+    cover.layers[1].flags = (uint8_t)(BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT | BTBH_GPU_SCENE_COVER_LAYER_COARSE);
+    check_unlit_case(smoke, "batch-tint-coarse", &cover, 1u, false, false);
+    cover.layers[1].flags = 0u;
+    check_unlit_case(smoke, "batch-tint-off", &cover, 1u, false, false);
+    tint_batches = false;
 }
 
 /* Without a cover, with a cover and no bits, with bits on every layer at amount 0: the same bytes. */
