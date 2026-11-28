@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-11-29
+
+0.19.1: a patch on 0.19.0 from Be The Bullet Hell v2's tests. The lit volumes skip a frame with nothing to draw (no
+pass, `BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY`, the history kept through the gap for up to 60 frames) and write their
+grids without cycling (a 0.19.0 bug: SDL's extra copies, about 70 MiB on a new 4K High grid); they gain a start and ramp
+for the global and height fog, fields counted by height spanned, a light scale on fields and an opt-in prewarm of the
+`IN_VOLUMES` variants. With them come the small asks from 0.17.0 and 0.18.0: the HDR state's change cause and overrides,
+`btbh_gpu_texture_info`, the cover's batch tint, cover bits ignored where a batch can't take a cover, the prewarm's
+created count and the distortion debug view per view; and the cost log's CPU timers no longer count its own GPU waits.
+Rust bindings: see the paragraph after v2's. Shaders: rebuild them (105, no new names; 12 change bytes).
+
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on the merged release: `check.ps1` 55/55, the Swift suite 306 tests
+(2 skipped, 0 failures), and identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs
+verified): 421 images a mode, 0 px different, 0 run-verify mismatches, the same through `present_views` with one view
+and with the cost log and its pass frames on; the views smoke passes in the four modes. Three independent reviews (the
+small asks; the empty frames with the grids' cycling; v2's volume asks) found nothing high or medium; their low findings
+(the HDR line's truncation, the history restarting after a gap, `EMPTY` hiding `DEVICE`, the fog ramp's precision near
+the horizon, the cost log's waits in the timers) and nits were fixed before the candidate.
+
+Be The Bullet Hell v2's test of the candidate (`20a5aec3`; Windows, Vulkan, RTX 3070 Ti, under the perf lock) passed,
+and v2 adopts it. `shaders-191`: exactly the 12 files named changed. Its pixel scenes equal 0.19.0's within its
+run-to-run noise, 887 tests and its golden hashes pass, and a 0.19.0 two-player replay plays the same. The small asks
+all work: `change_cause` drives its "Restart to apply" and `overrides` its "Test switch in force" note,
+`btbh_gpu_texture_info` shows its HDR pause backdrop in `RGBA16_FLOAT` (`BGRA8_UNORM` in SDR), and with
+`BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES` always on its template copies and its second prewarm are gone: one prewarm
+makes 162 objects at High and 155 on the Deck preset, and nothing is made after frame 1 at High, on the Deck preset, on
+a stage empty until its first blast or in the split. An empty frame reports `EMPTY` and costs what volumes off cost (4K
+7.749 against 7.751 ms, Deck 1.329 against 1.330), so its Off workaround is gone; a 4K High run's video memory no longer
+grows by the grid copies. Its distance haze now runs on the volumes with `global_start` and `global_ramp` from the
+composite's fog start, within 1.4 levels of the composite over the top half by day on its classic camera, for 0.002 ms
+on the Deck preset and 0.030 at 4K; its fog of war on `BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT` measures 0.046 / 0.086 /
+0.204 per tenth of the screen against its old sheets' 0.045 / 0.09 / 0.2, the bottom corners included. `light_scale_256`
+works and stays at 1 in its looks; `BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT` works, and v2 keeps its own tint for now.
+With volumes off its frames equal the adoption build's, no trail shows under FSR 3 at 4K, the split shows no seam, and
+no look's heavy-fight salience falls more than 0.03 under the plain city.
+
 From v2's tests of 0.17.0 and 0.18.0, on `feature/0.19.1-small-asks` (from `release/0.19.0`), and of 0.19.0's volumes,
 on `feature/0.19.1-empty-volumes` (from the small asks), with v2's volume asks after 0.19.0's release (the global
 medium's start and ramp, fields by height, a field's light scale, the `IN_VOLUMES` prewarm). All additive and opt-in but
