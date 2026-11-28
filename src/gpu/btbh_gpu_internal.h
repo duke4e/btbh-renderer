@@ -643,6 +643,8 @@ void btbh_gpu_model_normalize_bone_weights(
     float weights[4]
 );
 void btbh_gpu_window_release_textures(BTBHGPUWindow *window);
+/* The public format of an SDL texture format (BTBH_GPU_TEXTURE_FORMAT_INVALID outside BTBHGPUTextureFormat). */
+BTBHGPUTextureFormat btbh_gpu_texture_format(SDL_GPUTextureFormat format);
 void btbh_gpu_window_release_fonts(BTBHGPUWindow *window);
 void btbh_gpu_window_release_models(BTBHGPUWindow *window);
 void btbh_gpu_window_release_instance_buffers(BTBHGPUWindow *window);

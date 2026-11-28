@@ -319,7 +319,8 @@ static bool btbh_gpu_refresh_window_sizes(
     return true;
 }
 
-static BTBHGPUTextureFormat btbh_gpu_texture_format(
+/* (Also btbh_gpu_texture_info's, btbh_gpu_texture.c.) */
+BTBHGPUTextureFormat btbh_gpu_texture_format(
     SDL_GPUTextureFormat format
 ) {
     switch (format) {

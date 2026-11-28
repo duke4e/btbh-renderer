@@ -215,6 +215,15 @@ static void check_layout(void) {
     assert(offsetof(BTBHGPUWindowHDRState, reserved) == 80u);
     assert(sizeof(((BTBHGPUWindowHDRState *)0)->reserved) == 16u);
     assert(offsetof(BTBHGPUWindowHDRState, message) == 96u);
+    /* 0.19.1: btbh_gpu_texture_info's struct. */
+    assert(sizeof(BTBHGPUTextureInfo) == 32u);
+    assert(offsetof(BTBHGPUTextureInfo, width) == 0u);
+    assert(offsetof(BTBHGPUTextureInfo, height) == 4u);
+    assert(offsetof(BTBHGPUTextureInfo, layer_count) == 8u);
+    assert(offsetof(BTBHGPUTextureInfo, mip_count) == 12u);
+    assert(offsetof(BTBHGPUTextureInfo, format) == 16u);
+    assert(offsetof(BTBHGPUTextureInfo, flags) == 20u);
+    assert(offsetof(BTBHGPUTextureInfo, reserved) == 24u);
     assert(sizeof(BTBHGPUPlatformSnapshot) == 56u);
     assert(offsetof(BTBHGPUPlatformSnapshot, hdr_changed) == 47u);
     assert(offsetof(BTBHGPUPlatformSnapshot, reserved) == 48u);

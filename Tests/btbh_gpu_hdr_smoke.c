@@ -602,6 +602,14 @@ static void check_plain_window(BTBHGPUDevice *device) {
     BTBHGPUTexture *target = btbh_gpu_window_render_target_create_ex(smoke.window, 8u, 8u,
         BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_RENDER_TARGET_FRAME_FORMAT, &texture_report);
     assert(target != NULL && target->format == smoke.window->sdr_format);
+    /* 0.19.1: in SDR a FRAME_FORMAT target is in the target format, and btbh_gpu_texture_info says so. */
+    BTBHGPUTextureInfo info;
+    assert(btbh_gpu_texture_info(target, &info) == BTBH_GPU_OK);
+    assert(info.format == state.target_format && info.format != BTBH_GPU_TEXTURE_FORMAT_INVALID);
+    assert(info.width == 8u && info.height == 8u && info.flags == BTBH_GPU_TEXTURE_INFO_RENDER_TARGET);
+    memset(&info, 0xff, sizeof(info));
+    assert(btbh_gpu_texture_info(NULL, &info) == BTBH_GPU_INVALID_ARGUMENT && info.width == 0u && info.format == 0);
+    assert(btbh_gpu_texture_info(target, NULL) == BTBH_GPU_INVALID_ARGUMENT);
     btbh_gpu_texture_destroy(target);
     btbh_gpu_window_destroy(smoke.window);
 }
@@ -1032,11 +1040,25 @@ static void check_copies(BTBHGPUDevice *device) {
         BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
     assert(frame_target != NULL && frame_target->format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
     assert(sdr_target != NULL && sdr_target->format == smoke.window->sdr_format);
+    /* 0.19.1: btbh_gpu_texture_info says which format each target got (v2's pause backdrop). */
+    BTBHGPUTextureInfo target_info;
+    assert(btbh_gpu_texture_info(frame_target, &target_info) == BTBH_GPU_OK);
+    assert(target_info.format == BTBH_GPU_TEXTURE_FORMAT_RGBA16_FLOAT && target_info.format == state.frame_format);
+    assert(target_info.width == smoke.width && target_info.height == smoke.height && target_info.layer_count == 0u);
+    assert(target_info.mip_count == 1u && target_info.flags == BTBH_GPU_TEXTURE_INFO_RENDER_TARGET);
+    assert(target_info.reserved[0] == 0u && target_info.reserved[1] == 0u);
+    assert(btbh_gpu_texture_info(sdr_target, &target_info) == BTBH_GPU_OK);
+    assert(target_info.format == state.target_format && target_info.format != BTBH_GPU_TEXTURE_FORMAT_RGBA16_FLOAT);
+    assert(target_info.flags == BTBH_GPU_TEXTURE_INFO_RENDER_TARGET);
 
     BTBHGPUSceneReport report;
     assert(present_scene(&smoke, &post, &report) == BTBH_GPU_OK);
     BTBHGPUTexture *capture = btbh_gpu_window_capture_pending_scene_texture(smoke.window, &texture_report);
     assert(capture != NULL && capture->format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    assert(btbh_gpu_texture_info(capture, &target_info) == BTBH_GPU_OK);
+    assert(target_info.format == BTBH_GPU_TEXTURE_FORMAT_RGBA16_FLOAT);
+    printf("texture info: frame-format target and capture RGBA16_FLOAT, render target format %d, flags %u\n",
+        (int)state.target_format, (unsigned)target_info.flags);
     assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, frame_target, &texture_report) == BTBH_GPU_OK);
     assert(present_scene(&smoke, &post, &report) == BTBH_GPU_OK);
     assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, sdr_target, &texture_report) == BTBH_GPU_OK);

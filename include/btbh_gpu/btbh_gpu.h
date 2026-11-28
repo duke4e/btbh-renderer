@@ -2390,6 +2390,42 @@ BTBHGPUTexture *btbh_gpu_window_render_target_create_ex(
     BTBHGPUTextureReport *report
 );
 void btbh_gpu_texture_destroy(BTBHGPUTexture *texture);
+
+/* A texture's description (btbh_gpu_texture_info, since 0.19.1, asked for by Be The Bullet Hell v2: which format its
+   pause backdrop got). 32 bytes, no pointer: width 0, height 4, layer_count 8, mip_count 12, format 16, flags 20,
+   reserved 24. */
+typedef struct BTBHGPUTextureInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t layer_count;           /* 0: a 2D texture; else a 2D array texture of this many layers */
+    uint32_t mip_count;
+    /* RGBA8_UNORM, RGBA8_SRGB, BGRA8_UNORM, BGRA8_SRGB, RGB10A2_UNORM or RGBA16_FLOAT; INVALID for a format outside
+       BTBHGPUTextureFormat (a heightfield's 32-bit float, a font atlas's one channel). A render target is in the
+       window's target format, or with BTBH_GPU_RENDER_TARGET_FRAME_FORMAT in its frame format at the call
+       (RGBA16_FLOAT while HDR was on): this says which it got. */
+    BTBHGPUTextureFormat format;
+    uint32_t flags;                 /* BTBH_GPU_TEXTURE_INFO_* bits */
+    uint32_t reserved[2];           /* 0 */
+} BTBHGPUTextureInfo;
+
+/* BTBHGPUTextureInfo.flags (since 0.19.1). */
+enum {
+    /* A colour target: a render target (btbh_gpu_window_render_target_create, _ex) or a capture
+       (btbh_gpu_window_capture_pending_scene_texture), which scenes, copies and the canvas can draw into. */
+    BTBH_GPU_TEXTURE_INFO_RENDER_TARGET = 1u << 0,
+    /* A heightfield (btbh_gpu_window_heightfield_create). */
+    BTBH_GPU_TEXTURE_INFO_HEIGHTFIELD = 1u << 1
+};
+
+/* Fills `info` with what the texture is: its size, layers, mips, format and kind. It reads the renderer's own record
+   and touches no GPU state: any thread, at any time while the texture lives. NULL texture or info:
+   BTBH_GPU_INVALID_ARGUMENT, with info (when not NULL) zeroed. */
+BTBHGPUResult btbh_gpu_texture_info(
+    const BTBHGPUTexture *texture,
+    BTBHGPUTextureInfo *info
+);
+/* Defined when btbh_gpu_texture_info and BTBHGPUTextureInfo exist (since 0.19.1). */
+#define BTBH_GPU_HAS_TEXTURE_INFO 1
 BTBHGPUFont *btbh_gpu_window_font_load(
     BTBHGPUWindow *window,
     const char *path,
