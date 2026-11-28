@@ -183,7 +183,10 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
         colour += optical[medium] * medium_colour;
     }
     const float transmittance = exp(-total);
-    return volume_cap(float4((1.0f - transmittance) * colour / total, transmittance), volume_camera_cap.w);
+    // (Since 0.19.1 at most VOLUME_LIGHT_LIMIT a unit of opacity, so that the target stays finite.)
+    const float3 scattered =
+        min((1.0f - transmittance) * colour / total, VOLUME_LIGHT_LIMIT * (1.0f - transmittance));
+    return volume_cap(float4(scattered, transmittance), volume_camera_cap.w);
 }
 
 // A pixel's ray from its opaque depth (ndc depth stored_depth; the background, 1: the ray at ndc depth 0.5, to far):

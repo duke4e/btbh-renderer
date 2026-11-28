@@ -29,6 +29,9 @@
 #define VOLUME_CURVE_EPSILON 0.0001f
 #define VOLUME_EMPTY 0.000001f
 #define VOLUME_INVERSE_PI 0.318309886183791f
+// (Since 0.19.1) the most light a medium scatters a unit of opacity: half float's largest, so that the RGBA16F scatter
+// grid and the HDR target stay finite whatever the light scales (BTBH_VOLUME_LIGHT_LIMIT).
+#define VOLUME_LIGHT_LIMIT 65504.0f
 
 // One field (btbh_gpu_volumes.h's BTBHVolumeFieldUniforms).
 struct VolumeField

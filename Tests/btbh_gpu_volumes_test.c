@@ -1000,6 +1000,28 @@ static void check_asks(void) {
     lit.light_scale_256 = 64u;
     btbh_volume_pack_field(&lit, &packed);
     assert(packed.albedo_density[0] == 0.1f && packed.albedo_density[2] == 0.175f);
+    /* (The review) the light's limit: a medium lit past float's range (the light infinite) scatters 65504 a unit of
+       opacity, not an infinity; one lit within it, what it did. */
+    memset(&analytic, 0, sizeof(analytic));
+    analytic.camera_position[1] = 8.0f;
+    analytic.camera_position[3] = 1.0f;
+    analytic.depth[0] = 1.0f;
+    analytic.depth[1] = 40.0f;
+    analytic.global_albedo_density[0] = 256.0f;
+    analytic.global_albedo_density[1] = 256.0f;
+    analytic.global_albedo_density[2] = 256.0f;
+    analytic.global_albedo_density[3] = 0.05f;
+    analytic.sky[0] = 0.3f;
+    analytic.sky[1] = 0.3f;
+    analytic.sky[2] = 0.3f;
+    analytic.scales[0] = 1.0e38f;
+    float limited[4];
+    btbh_volume_analytic(&analytic, point, 11.0f, no_field, NULL, limited);
+    const float limit = BTBH_VOLUME_LIGHT_LIMIT * (1.0f - limited[3]);
+    assert(isfinite(limited[0]) && limited[0] <= limit && limited[0] >= 0.999999f * limit && limited[3] < 0.9f);
+    analytic.scales[0] = 1.0f;
+    btbh_volume_analytic(&analytic, point, 11.0f, no_field, NULL, limited);
+    assert(limited[0] > 0.0f && limited[0] < 0.01f * BTBH_VOLUME_LIGHT_LIMIT);
     /* The new bits and bytes are accepted: the prewarm flag, the field's height flag, any start, ramp, light scale. */
     BTBHGPUSceneVolume list[1] = {volume_default()};
     BTBHGPUSceneVolumes volumes = volumes_default(list, 1u);
@@ -1013,8 +1035,8 @@ static void check_asks(void) {
     assert(btbh_volume_check(&volumes, message, sizeof(message)));
     printf("asks: the start and ramp's closed form within %.1e of quadrature (%u cases), the 0.19.0 formula without "
            "them; a field by height within %.1e of 4000 sheets at 10 angles (by length, the flattest ray takes %.2f "
-           "times as much); the light scale folds into the albedo; the new bits accepted\n", (double)worst, cases,
-        (double)sheets_worst, (double)flat_ratio);
+           "times as much); the light scale folds into the albedo; the light stops at its limit; the new bits "
+           "accepted\n", (double)worst, cases, (double)sheets_worst, (double)flat_ratio);
 }
 
 /* (The review of the asks) the ramp's height fog near level rays. The closed form (1 - e^-x (1 + x)) / x^2 cancelled

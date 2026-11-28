@@ -3785,7 +3785,7 @@ typedef struct BTBHGPUSceneVolume {
     float emission[3];
     float emission_falloff;   /* 0..1: the emission times 1 - emission_falloff * r (1: strongest at the core) */
     float noise_offset[3];    /* where the noise is read from, moved by the host (wind, rise, churn) */
-    float light_scale;        /* scales the light it scatters, not its emission (0: 1), >= 0 */
+    float light_scale;        /* scales the light it scatters, not its emission (0: 1), >= 0 (limited: see Light) */
     uint8_t shape;            /* BTBHGPUSceneVolumeShape */
     uint8_t flags;            /* BTBH_GPU_SCENE_VOLUME_* */
     uint16_t reserved16;      /* 0 */
@@ -3844,7 +3844,8 @@ typedef struct BTBHGPUSceneVolumeField {
     uint8_t channel;          /* 0..3: the texel's r, g, b or a */
     uint8_t flags;            /* BTBH_GPU_SCENE_VOLUME_FIELD_* */
     /* Since 0.19.1 (was reserved, 0): scales the light the field scatters, not its emission, by light_scale_256 / 256
-       (0: 1, as before; 512 twice, 64 a quarter): a palette's dark albedo can light up without leaving 0..1. */
+       (0: 1, as before; 512 twice, 64 a quarter; up to 256 times): a palette's dark albedo can light up without leaving
+       0..1. The scattered light stops at its limit (btbh_gpu_window_scene_set_volumes, Light). */
     uint16_t light_scale_256;
 } BTBHGPUSceneVolumeField;
 
@@ -3949,7 +3950,10 @@ typedef struct BTBHGPUSceneVolumeReport {
      sun-ward transmittance, times 4 pi times Henyey-Greenstein's phase over pi, as a lit surface takes the sun; the sky
      (the irradiance SH's mean with image-based lighting, else the ambient colour, times ambient_energy and sky_scale);
      each street lamp in reach (its falloff, the phase, 1 / pi) and point light (its falloff squared and the phase, eased
-     under point_light_ceiling) times local_light_scale. A view's own lamps and point lights light its grid.
+     under point_light_ceiling) times local_light_scale. A view's own lamps and point lights light its grid. Since
+     0.19.1 the light a medium scatters stops at 65504 (half float's largest) a unit of opacity, so that no light scale
+     (a volume's light_scale, a field's light_scale_256, sky_scale, local_light_scale) writes an infinity into the grid
+     or the picture for the temporal history and bloom to spread; emission isn't limited.
    - The grid reads the sun map once a froxel, at a point jittered within it, and blends that visibility with the last
      frame's at the same place (temporal_blend; reprojected through the view's last camera; outside the last grid, the
      new one alone): its god rays settle over a few frames. Nothing else is kept: the extinction, the emission and every

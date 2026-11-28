@@ -508,7 +508,8 @@ void main(uint3 id : SV_DispatchThreadID)
         const float3 view = to_eye_length > 0.000001f ? to_eye / to_eye_length : float3(0.0f, 1.0f, 0.0f);
         lit = volume_lit(medium, centre, view, visibility);
     }
-    scatter_output[id] = float4(lit, medium.extinction);
+    // (Since 0.19.1 within half float's range: a light scale can't write Inf into the grid.)
+    scatter_output[id] = float4(min(lit, VOLUME_LIGHT_LIMIT), medium.extinction);
     emission_output[id] = float4(medium.emission, medium.local_extinction);
     // The kept visibility dithered by half a level of RGBA8 (a hash of the froxel and the frame), so that a history
     // blended by a small temporal_blend reaches its value on average instead of stalling short of it by the rounding.

@@ -48,7 +48,8 @@
  * - Be The Bullet Hell v2's asks (0.19.1): the global medium's start and ramp at LOW (froxels, picture) and ANALYTIC,
  *   with IN_VOLUMES quads; a fog of war BY_HEIGHT against a stack of sheets per tenth of the screen; a field's light
  *   scale byte for byte against its albedo; PREWARM_IN_VOLUMES; with BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS, the new
- *   fields at 0 against older volume shaders, to the byte.
+ *   fields at 0 against older volume shaders, to the byte. After the review: the light's limit keeps a picture lit
+ *   past half float's range finite.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -3064,6 +3065,97 @@ static void check_asks_light_scale(SmokeWindow *smoke) {
     printf("light scale: 512 draws the albedo doubled to the byte, 256 draws as 0, at LOW and ANALYTIC\n");
 }
 
+/* (The review of the asks) the light's limit: a lit slab with light_scale_256 65535 under sky_scale 1000 scatters
+   about 77000 a unit of opacity, past half float's 65504, and under sky_scale 1e38 past float's range (the light itself
+   infinite). The HDR picture stays finite at LOW and ANALYTIC, the slab near the limit. With
+   BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS a fresh window draws the same with the shaders before the limit and counts the
+   values its picture holds that aren't finite (reported, not required: on the RTX 3070 Ti the 0.19.1 work was
+   measured on, the stores to half float saturate, infinities included, so the old shaders' picture stays finite too;
+   Vulkan doesn't promise it). The volumes test checks the CPU reference's limit. */
+static uint32_t picture_not_finite(const float *values, float *largest) {
+    uint32_t count = 0u;
+    for (size_t index = 0u; index < (size_t)WIDTH * HEIGHT; ++index) {
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            const float value = values[index * 4u + channel];
+            if (!isfinite(value)) {
+                count += 1u;
+            } else if (value > *largest) {
+                *largest = value;
+            }
+        }
+    }
+    return count;
+}
+
+static void check_asks_light_limit(BTBHGPUDevice *device, SmokeWindow *smoke) {
+    static const uint8_t qualities[2] = {BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC};
+    static const float sky_scales[2] = {1000.0f, 1.0e38f};
+    const char *directory = SDL_getenv("BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS");
+    const bool with_reference = directory != NULL && directory[0] != '\0';
+    ShaderSet reference;
+    if (with_reference) {
+        shader_set_in(&reference, directory);
+    }
+    /* [shaders: now, before][the sky scale][the quality] */
+    uint32_t infinite[2][2][2];
+    float largest[2][2][2];
+    memset(infinite, 0, sizeof(infinite));
+    memset(largest, 0, sizeof(largest));
+    for (uint32_t which = 0u; which < (with_reference ? 2u : 1u); ++which) {
+        SmokeWindow before;
+        SmokeWindow *window = smoke;
+        if (which == 1u) {
+            before = open_window(device, "BTBH volumes smoke (the light's limit, shaders before it)");
+            window = &before;
+        }
+        for (uint32_t sky = 0u; sky < 2u; ++sky) {
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                BTBHGPUSceneVolumes volumes = empty_setting(qualities[index]);
+                volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+                volumes.sky_scale = sky_scales[sky];
+                BTBHGPUSceneVolumeField *mist = &volumes.fields[0];
+                mist->bottom = -1.0f;
+                mist->top = 1.5f;
+                mist->top_softness = 1.0f;
+                mist->density = 2.0f;
+                mist->albedo[0] = 1.0f;
+                mist->albedo[1] = 1.0f;
+                mist->albedo[2] = 1.0f;
+                mist->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+                mist->light_scale_256 = 65535u;
+                set_volumes(window, &volumes);
+                Params params = params_default();
+                params.shaders = which == 0u ? &shaders : &reference;
+                BTBHGPUSceneReport report;
+                uint8_t *frame = frame_pixels(window, &params, &report);
+                free(frame);
+                float *picture = read_hdr(window);
+                infinite[which][sky][index] = picture_not_finite(picture, &largest[which][sky][index]);
+                free(picture);
+            }
+        }
+        set_volumes(window, NULL);
+        if (which == 1u) {
+            close_window(&before);
+        }
+    }
+    printf("light limit: light_scale_256 65535 under sky_scale 1000 (about 77000 a unit of opacity) and 1e38 draws a "
+           "finite picture at LOW (largest %.0f, %.0f) and ANALYTIC (%.0f, %.0f)", (double)largest[0][0][0],
+        (double)largest[0][1][0], (double)largest[0][0][1], (double)largest[0][1][1]);
+    if (with_reference) {
+        printf("; the shaders before the limit: %u, %u values not finite at LOW and %u, %u at ANALYTIC (largest "
+               "finite %.0f)\n", infinite[1][0][0], infinite[1][1][0], infinite[1][0][1], infinite[1][1][1],
+            (double)largest[1][0][0]);
+    } else {
+        printf("\n");
+    }
+    for (uint32_t sky = 0u; sky < 2u; ++sky) {
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            assert(infinite[0][sky][index] == 0u && largest[0][sky][index] > 60000.0f);
+        }
+    }
+}
+
 /* PREWARM_IN_VOLUMES: on fresh windows, a prewarm of batches without the IN_VOLUMES bit (the fast unlit shader
    straight, added and multiplied, and a lit particle) with the flag makes their _volumes variants, so frames with the
    bit on them make nothing; without the flag those frames make them. The prewarm's count says how many it added. */
@@ -3377,6 +3469,7 @@ int main(void) {
     check_asks_start(&a, &current, &previous);
     check_asks_by_height(&a);
     check_asks_light_scale(&a);
+    check_asks_light_limit(device, &a);
     check_asks_prewarm(device);
     check_asks_reference_shaders(device);
     check_reactive(&b);

@@ -47,6 +47,10 @@
 
 #define BTBH_VOLUME_PI 3.14159265358979f
 #define BTBH_VOLUME_INVERSE_PI 0.318309886183791f
+/* (Since 0.19.1) the most light a medium scatters a unit of opacity, the froxels' and the analytic tier's: half float's
+   largest, so that the RGBA16F scatter grid and the HDR target stay finite whatever the light scales (a field's
+   light_scale_256, a volume's light_scale, sky_scale, local_light_scale) make of it. Emission isn't limited. */
+#define BTBH_VOLUME_LIGHT_LIMIT 65504.0f
 
 /* BTBHVolumeFroxelUniforms.controls[2]'s bits. */
 #define BTBH_VOLUME_CONTROL_NO_TEMPORAL 1u
@@ -1317,7 +1321,7 @@ static inline void btbh_volume_lit(const BTBHVolumeFroxelUniforms *u, const BTBH
     float added_per[3] = {added[0] * inverse, added[1] * inverse, added[2] * inverse};
     btbh_volume_ease_points(u->scales[2], base_luminance, added_per);
     for (int channel = 0; channel < 3; ++channel) {
-        out[channel] = base[channel] * inverse + added_per[channel];
+        out[channel] = fminf(base[channel] * inverse + added_per[channel], BTBH_VOLUME_LIGHT_LIMIT);
     }
 }
 
@@ -1680,8 +1684,8 @@ static inline void btbh_volume_analytic(const BTBHVolumeAnalyticUniforms *u, con
     const float transmittance = expf(-total);
     const float opacity = 1.0f - transmittance;
     for (int channel = 0; channel < 3; ++channel) {
-        out[channel] = opacity * (optical[0] * colour[0][channel] + optical[1] * colour[1][channel] +
-            optical[2] * colour[2][channel]) / total;
+        out[channel] = fminf(opacity * (optical[0] * colour[0][channel] + optical[1] * colour[1][channel] +
+            optical[2] * colour[2][channel]) / total, BTBH_VOLUME_LIGHT_LIMIT * opacity);
     }
     out[3] = transmittance;
     btbh_volume_cap(u->camera_position[3], out);
