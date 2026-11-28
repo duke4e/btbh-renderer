@@ -1355,3 +1355,83 @@ owner test (one more comparison a pixel with two views), so these stand):
   cheaper, phase 2's path is a quarter-size media pass upsampled by depth (or a baked field and noise).
 - Whole frames agree (on less off, one view): 0.181 (ANALYTIC), 0.073 (LOW), 0.161 (MEDIUM 1080p), 0.468 and 0.477
   (HIGH).
+
+After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
+
+15. **An empty frame runs no volume pass.** v2 keeps its volumes on for a whole run, so a stage without fog paid the
+    grid every frame: on its stage-3 fight with an empty setting, the `volume` group took 0.133 ms at the Deck preset,
+    0.261 at 4K High and 0.212 at 4K at `MEDIUM`.
+    - **What empty means:** at the quality the frame runs (`ANALYTIC` on the device fallback), the setting has no
+      `global_density`, no `height_density`, no field with a `density` and no local volume with a `density`, not
+      `CLEARS`, that reaches a view's grid. A field counts with a texture or without one (a slab); at `ANALYTIC` only an
+      `ALONG_VIEW` field counts and no local volume does, the tier drawing neither of the others. Every medium emits
+      density times its emission, so emission alone shows nothing; a clearing only thins the global medium and the
+      fields. A field's texture isn't read to decide, nor its rectangle placed: a field with a density counts. The CPU
+      reference is `btbh_volume_media_show` and `btbh_volume_shows` (`btbh_gpu_volumes.h`). The present asks before the
+      grids: a setting with no density anywhere isn't even packed, and otherwise the pack's culling decides (the records
+      of local volumes that show, over the views that draw).
+    - **What the frame does:** it turns the frame's volumes off, as a frame whose views draw none already did. No
+      froxel, integrate, apply (or reactive apply) or analytic pass runs, the cost log has no `volume` group, the
+      transparent pass clears FSR 3's reactive mask, and `IN_VOLUMES` batches draw with their plain pipelines. The frame
+      is the frame without volumes to the byte: the smoke checks `LOW`, `MEDIUM`, `HIGH` and `ANALYTIC`, one view,
+      split, and every kind of `IN_VOLUMES` quad. Without the skip the opaque picture was already the same (T is 1 and S
+      0 exactly), but the `IN_VOLUMES` quads were not: 10 of the smoke's pixels differed.
+    - **No new pipeline:** the plain pipeline is the batch's own, made by every frame with volumes and by the prewarm,
+      so frames that switch between empty and drawn make nothing, and no shader changes. An empty frame still runs the
+      ensures as a drawn one does, so its grids, pipelines and buffers are made once and kept through an empty stretch,
+      and a prewarm with an empty setting covers the frames that draw at its quality and grid.
+    - **History:** `btbh_gpu_scene_finish_volumes` drops every view's history on an empty frame, as after a frame
+      without volumes. The first frame that draws after one starts afresh (`history_reset` 1) and reads no stale grid;
+      the jitter's frame count holds still meanwhile.
+    - **The report:** `BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY` (4) in `fallback_reason`, quality `OFF`, no grid or view,
+      every volume in `volumes_culled`, and `cpu_encode_milliseconds` what deciding took. The struct is still 32 bytes;
+      `BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY` names the value. `EMPTY` takes the place of `DEVICE`, and of
+      `ORTHOGRAPHIC` when nothing could show at all.
+    - **The whole frame decides:** a split with something to draw in one view draws both views' grids.
+    - **Measured** (the volumes bench's new `BTBH_VOLUMES_BENCH_SET=empty`, this PC's RTX 3070 Ti, under the perf lock,
+      24 rounds of 8 frames, the paired on-off medians with the 10th-90th percentiles; before is `cb815f34`'s renderer
+      with the same bench):
+
+      | Empty setting | One view, before | One view, after | Split, before | Split, after |
+      | --- | --- | --- | --- | --- |
+      | `LOW`, the Deck preset (960 x 600 to 1280 x 800) | 0.041 ms (0.031-0.053) | 0.002 (-0.004-0.011) | 0.062 | -0.001 |
+      | `HIGH`, 4K High (2560 x 1440 to 3840 x 2160, FSR 3) | 0.212 (0.145-0.279) | 0.029 (-0.022-0.070) | 0.279 | -0.009 |
+      | `MEDIUM`, the same 4K | 0.140 (0.080-0.198) | 0.023 (-0.047-0.105) | 0.147 | -0.009 |
+
+      With the cost log, the empty setting's `volume_ms` (two pieces, their submit floors included, as v2 read it) was
+      0.159 ms at the Deck preset and 0.321 at 4K High (v2: 0.133 and 0.261) and is now absent; the whole frame's
+      on-off delta went from 0.034 to 0.002 ms and from 0.149 to -0.005 (both noise). After the change every "on" frame
+      of the empty runs reported `EMPTY` (560 of 560), with a CPU encode below 0.0001 ms (the smoke's worst 0.004). The
+      typical setting (height fog and six volumes) costs what it did: 0.056 and 0.059 ms at the Deck preset, 0.334 and
+      0.326 at 4K High, before and after.
+16. **The CPU encode, measured; its time leaves out the cost log's wait.** The bench prints the report's
+    `cpu_encode_milliseconds` of every "on" frame (medians, one view, ms, before / after; a split adds 0.005-0.01):
+
+    | Setting | Steady | Reset (the first after an "off" sample) | The window's first grid frame |
+    | --- | --- | --- | --- |
+    | Empty, `LOW`, the Deck preset | 0.013 / 0.0000 | 0.030 / none (no history) | 0.54 / 0.0002 |
+    | Empty, `HIGH`, 4K High | 0.017 / 0.0000 | 0.050 / none | 0.58 / 0.0003 |
+    | Empty, `MEDIUM`, 4K | 0.012 / 0.0000 | 0.028 / none | 0.32 / 0.0001 |
+    | Typical, `LOW`, the Deck preset | 0.014 / 0.012 | 0.034 / 0.023 | 0.44 / 0.50 |
+    | Typical, `HIGH`, 4K High | 0.016 / 0.016 | 0.044 / 0.044 | 0.52 / 0.65 |
+
+    - **Steady and reset frames have nothing to cut:** a temporary probe (not kept) timed the pack at 2-4 us, the
+      records' upload at 2-4 us and each pass's encode at 10-60 us. A reset frame differs from a steady one only in the
+      history it binds (the fallback instead of the last visibility); its extra 0.01-0.03 ms has no counterpart in the
+      renderer's code, and is most likely code and data gone cold over the "off" frames.
+    - **v2's 0.41-0.52 ms is the window's first grid frame,** not the history reset: the probe put 0.48 ms of it in the
+      froxel pass's first encode, whose renderer side is the same on every frame, so it is SDL's work on its first use
+      of the pipeline and the grids (its descriptor pools, the textures' first transitions), which the renderer can't do
+      earlier. On the next frames SDL makes cycled copies of the grid textures and the records' transfer buffer while
+      the last frame still holds them (`cycle` true on their writes, SDL 3.4.2's `VULKAN_INTERNAL_CycleActiveTexture`):
+      spikes of 0.1-1.3 ms in the bench, which keeps many frames in flight, once for each frame in flight. See Known
+      below.
+    - **The cost log's wait:** with `BTBH_GPU_COST_LOG=1` the encode's time took in the log's split after the grids'
+      passes (a submit and a wait for the GPU): the steady medians were 0.10-0.30 ms at the Deck preset and 4K High, the
+      GPU's time. The time now stops before the split: 0.036-0.040 ms with the log on (0.012-0.016 without it, the log's
+      waits leaving the caches colder).
+    - **Known:** the grids' textures are written with `cycle` true, so SDL keeps one copy of each per frame in flight
+      (`HIGH` at two frames in flight: up to twice the 31.6 MiB of item 9 a view) and makes the copies on a grid's
+      second and third frames. Writing them without cycling (SDL then orders the next frame's writes after the last
+      frame's reads) would keep one copy and drop those spikes, at the price of that ordering; not changed here, to be
+      measured first.
