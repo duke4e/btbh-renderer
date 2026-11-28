@@ -1,7 +1,7 @@
 # RFC 0021: Half-resolution screen-space reflections: the trace at half the render size, evened out, and taken up by depth and normal over the scene
 
-- **Status:** Draft (2026-11-28). Measured on this PC with an experiment that isn't on this branch; v2 answers the
-  questions at the end
+- **Status:** Accepted (2026-11-28): v2 took the recommendation on all 11 questions ("Decisions (v2, 2026-11-28)"
+  at the end). For the release after 0.19.1, before RFC 0016 and RFC 0011 phase 2.
 - **Requested by:** Be The Bullet Hell v2. Its perf round of 2026-11-27 (`v2/docs/perf-2026-11-27.md:330`, item 3:
   "Trace SSR at half resolution with a depth-aware upscale ... -1 to -1.5 ms at 4K", for SSR and HBAO together) and
   its coordinator's handoff (`v2/docs/handoff-2026-11-25.md:16`: "Next at the renderer: 0.19.1 ..., then half-res SSR")
@@ -590,3 +590,22 @@ Each has the renderer's recommendation; v2 answers per number.
 10. **Thin things in the reflection.** A reflected pole or railing one or two pixels wide is found by a quarter of the
     rays: it may break up, and shimmer under FSR 3. Recommended: accept; v2 looks at a street's lamp posts in a puddle.
 11. **The order.** Recommended: the release after 0.19.1, as v2's handoff lists it, before MDI; about 6 days.
+
+## Decisions (v2, 2026-11-28)
+
+v2 took the recommendation on all 11 questions; the order after 0.19.1 is this RFC, then RFC 0016, then RFC 0011
+phase 2.
+
+1. **A post flag, half only:** `BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION`, refused by older renderers.
+2. **Where it's on:** High and Medium whenever the output is 4K; off at 1440p and below. v2 adds a Graphics row
+   "Reflections: Auto / Full / Half / Off", Auto being that rule; it needs nothing more from the renderer.
+3. **The Deck preset:** off. Revisited with the Machine's cost log, wet stages first, if the look asks.
+4. **The split:** follows the one-view setting.
+5. **FSR 3's shimmer:** v2 judges it by eye: a still and a slow pan at 4K High over wet streets and glass, and the flood
+   biome. If it sparkles, v2 asks for the phase 2 temporal filter.
+6. **The traced pixel:** stays fixed in its block.
+7. **FSR 3's reactive mask:** nothing reactive.
+8. **A pixel no texel matches:** takes no reflection rather than bleeding across a silhouette.
+9. **The cost log:** all three passes in `ssr`, so `ssr_ms` keeps its meaning.
+10. **Thin things in the reflection:** accepted; v2 looks at lamp posts in puddles.
+11. **The order:** the release after 0.19.1, about 6 days.
