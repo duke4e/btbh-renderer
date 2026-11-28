@@ -805,6 +805,9 @@ struct BTBHGPUSceneRuntime {
     int distortion_debug_view;
     /* RFC 0019 (lit volumes, phase 1). */
     BTBHGPUSceneVolumeRuntime volumes;
+    /* (Since 0.19.1) the time btbh_gpu_scene_cost_split has spent, so far (a split submits and waits for the GPU with
+       the cost log on; nothing without it), so that the CPU timers around a split can leave it out. */
+    uint64_t cost_split_nanoseconds;
 };
 
 /* A target view's rect (BTBHGPUSceneTargetView, since 0.15.0): the part of the target a scene rendered into it shades,
@@ -1649,7 +1652,12 @@ static bool btbh_gpu_scene_cost_split(
     BTBHGPUCostGroup finished_group,
     BTBHGPUSceneReport *report
 ) {
-    if (btbh_gpu_cost_split(command, finished_group)) {
+    const uint64_t started = SDL_GetTicksNS();
+    const bool split = btbh_gpu_cost_split(command, finished_group);
+    if (window->scene_runtime != NULL) {
+        window->scene_runtime->cost_split_nanoseconds += SDL_GetTicksNS() - started;
+    }
+    if (split) {
         return true;
     }
     btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
@@ -14387,6 +14395,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
          transparency_phase < geometry_phase_count;
          ++transparency_phase) {
         const uint64_t geometry_phase_started_ticks = SDL_GetTicksNS();
+        /* (Since 0.19.1 the phase's time leaves out the cost log's splits inside it, the SSAO's, the volumes' apply's
+           and the second view's, which wait for the GPU: with the log on they counted as geometry encode.) */
+        const uint64_t geometry_phase_split_nanoseconds = runtime->cost_split_nanoseconds;
         const bool transparent_phase = transparency_phase != 0u;
         const bool refraction_phase =
             transparency_phase == BTBH_GPU_SCENE_TRANSPARENCY_COUNT;
@@ -15561,8 +15572,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         view_frame->encode_nanoseconds += SDL_GetTicksNS() - view_started_ticks;
         }
         SDL_EndGPURenderPass(pass);
-        geometry_encode_nanoseconds +=
-            SDL_GetTicksNS() - geometry_phase_started_ticks;
+        geometry_encode_nanoseconds += SDL_GetTicksNS() - geometry_phase_started_ticks -
+            (runtime->cost_split_nanoseconds - geometry_phase_split_nanoseconds);
         if (!btbh_gpu_scene_cost_split(
                 window,
                 &command,
