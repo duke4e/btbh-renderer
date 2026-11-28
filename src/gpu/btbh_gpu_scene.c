@@ -5817,13 +5817,15 @@ static bool btbh_gpu_scene_batch_takes_cover(const BTBHGPUSceneGeometryBatch *ba
 }
 
 /* RFC 0020: btbh_cover_batch_mode (the layer a batch's bit picks while that layer is on, and whether it is see-through)
-   for a batch that takes a cover; 0 for one that ignores its bits (btbh_gpu_scene_batch_takes_cover). */
+   for a batch that takes a cover; 0 for one that ignores its bits (btbh_gpu_scene_batch_takes_cover). The bits first: a
+   batch without a bit, or whose layer is off, runs none of the batch checks (review N3). */
 static uint32_t btbh_gpu_scene_cover_mode(
     const BTBHGPUSceneCover *cover,
     const BTBHGPUSceneGeometryBatch *batch,
     bool see_through
 ) {
-    return btbh_gpu_scene_batch_takes_cover(batch) ? btbh_cover_batch_mode(cover, batch, see_through) : 0u;
+    const uint32_t mode = btbh_cover_batch_mode(cover, batch, see_through);
+    return mode != 0u && btbh_gpu_scene_batch_takes_cover(batch) ? mode : 0u;
 }
 
 /* RFC 0020: whether a batch has cover bits that count (the prewarm makes such a batch's cover pipelines whether its
