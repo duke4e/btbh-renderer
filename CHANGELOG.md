@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-11-28
+
+0.19.0: lit volumes (RFC 0019 phase 1), asked for by Be The Bullet Hell v2 and CHIMERA, opt-in. Global and height fog,
+up to two fields the game shapes with a texture over the world (fog of war with a blend between its writes, gas) and up
+to 128 small analytic volumes (smoke, steam, dust, explosions lit from inside), lit by the sun through its shadow map
+and the clouds, the sky, the lamps and the point lights. A froxel grid per view at LOW, MEDIUM and HIGH, and a per-pixel
+ANALYTIC tier, also the fallback without 3D storage textures; applied to the opaque image before the transparent pass,
+with `BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES` for lit particles and fast-unlit transparent batches that take the volumes
+at their own depth. A game that never calls `btbh_gpu_window_scene_set_volumes` and sets no `IN_VOLUMES` bit draws every
+frame byte for byte as 0.18.0. Shaders: rebuild them. 105 are built (0.18.0's 96, whose bytes are unchanged, and 9 new
+ones a game adds to its list).
+
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on the merged release: `check.ps1` 55/55, the Swift suite 306 tests
+(2 skipped, 0 failures), and identity against 0.18.0 in four modes (plain, shared meshes, no runs, runs verified): 421
+images a mode, 0 px different, 0 run-verify mismatches, the same through `present_views` with one view and with the cost
+log and its pass frames on; the views smoke passes in the four modes. The volumes smoke checks the grid tiers and
+ANALYTIC against a CPU reference (0 outliers at HIGH), the fog of war's blend, a shadow under a plate, no trail behind a
+moving volume, the reactive mask, `IN_VOLUMES` quads in front of, inside and behind a volume, and a diagonal and a
+near-negated split with 0 outliers at the line. Two independent reviews: the first's history reset and four small
+findings, and the second's high one (an `IN_VOLUMES` push left the next table batch's cached uniform stale, now caught
+by a test) were fixed before the candidate; the second also led to the composite fold's removal.
+
+Be The Bullet Hell v2's test of the candidate (`16821cde`; Windows, Vulkan, RTX 3070 Ti, under the perf lock) passed,
+and v2 adopts it. With volumes off: `shaders-190` (105) all in its list, no pipeline after frame 1 at High by day and
+night or on the Deck preset, its pixel scenes equal below 4K and within 0.18.0's own run-to-run noise at 4K, 879 tests
+and its golden hashes pass, and a two-player replay from 0.18.0 plays the same. With volumes on: its fog of war is now
+field 0 (unlit, replacing five sheets, matched on screen within 0.05 of clear light per tenth of the screen, the heavy
+fight's salience within 0.001), Egypt's khamsin a lit field with wind noise, each biome's air a slab or a lit haze
+(jungle mist, desert storm, blizzard, flood haze, a lamp-lit night mist), and the local effects volumes (explosions as
+growing Gaussians, the breath and the flamethrower as chains of ellipsoids, collapse dust, ice steam, Gas Leak as boxes,
+lit smoke `IN_VOLUMES`; 33 at a heavy fight's peak, 64 with Gas Leak). Nothing trails under FSR 3 at 4K, the split shows
+no seam upright or diagonal, and no pipeline appears after the prewarms with volumes on or off, a fog-free stage turning
+them on at its first blast included. The volume pass costs 0.14-0.16 ms on the Deck preset and 0.31-0.37 ms at 4K High
+with four weapons at +7; the GPU frame rose 0.023 ms on the Deck and fell 0.15 ms at 4K, where the sheets it replaced
+cost 0.23 ms in the transparent pass. Known: an empty setting pays the whole grid (0.13 ms on the Deck, 0.26 at 4K
+High), so v2 sends Off on frames with nothing to draw until 0.19.1 skips them.
+
 ### Added
 - **Lit volumes** (RFC 0019 phase 1, `BTBH_GPU_SCENE_HAS_VOLUMES`; asked for by Be The Bullet Hell v2 and CHIMERA, after
   IO Interactive's Smolder): fog, height fog, media the game shapes with a texture over the world (fog of war, gas) and
