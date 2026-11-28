@@ -1310,7 +1310,8 @@ Where the implementation departs from the text above, and why.
    visibility textures (the ping-pong), integrated RGBA16F and the local volumes' transmittance in RGBA8 (RGBA8 for
    the storage format's support). `LOW` 64 x 36 x 32: 2.5 MiB; `MEDIUM` 96 x 54 x 48: 8.5 MiB; `HIGH` 160 x 90 x 64:
    31.6 MiB; a second view doubles it. The records' buffer and its transfer buffer are 32 KiB each (256 records: 128 a
-   view).
+   view). (Since 0.19.1 these figures hold: until then the grids were written with `cycle` true and SDL kept a copy of
+   each written texture per frame in flight, item 17; the records go up through four transfer buffers, 128 KiB.)
 10. **Fallback reasons:** NONE 0, DEVICE 1, DEBUG_VIEW 2, ORTHOGRAPHIC 3 (a view that isn't perspective draws none:
     the slices need a view depth). There is no RENDER_TO_TARGET reason: renders into targets never draw volumes and
     don't touch the window's report or the grids' history.
@@ -1422,16 +1423,58 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
     - **v2's 0.41-0.52 ms is the window's first grid frame,** not the history reset: the probe put 0.48 ms of it in the
       froxel pass's first encode, whose renderer side is the same on every frame, so it is SDL's work on its first use
       of the pipeline and the grids (its descriptor pools, the textures' first transitions), which the renderer can't do
-      earlier. On the next frames SDL makes cycled copies of the grid textures and the records' transfer buffer while
-      the last frame still holds them (`cycle` true on their writes, SDL 3.4.2's `VULKAN_INTERNAL_CycleActiveTexture`):
-      spikes of 0.1-1.3 ms in the bench, which keeps many frames in flight, once for each frame in flight. See Known
-      below.
+      earlier. The next frames pay it again until SDL has encoded these passes in each of its command buffers (0.1-1.3
+      ms in the bench, which keeps many frames in flight; item 17's probe found it in the binds, pushes and dispatches),
+      and until item 17 SDL also made cycled copies of the grid textures and the records' buffers on them.
     - **The cost log's wait:** with `BTBH_GPU_COST_LOG=1` the encode's time took in the log's split after the grids'
       passes (a submit and a wait for the GPU): the steady medians were 0.10-0.30 ms at the Deck preset and 4K High, the
       GPU's time. The time now stops before the split: 0.036-0.040 ms with the log on (0.012-0.016 without it, the log's
       waits leaving the caches colder).
-    - **Known:** the grids' textures are written with `cycle` true, so SDL keeps one copy of each per frame in flight
-      (`HIGH` at two frames in flight: up to twice the 31.6 MiB of item 9 a view) and makes the copies on a grid's
-      second and third frames. Writing them without cycling (SDL then orders the next frame's writes after the last
-      frame's reads) would keep one copy and drop those spikes, at the price of that ordering; not changed here, to be
-      measured first.
+    - **The copies:** the grids' textures were written with `cycle` true, so SDL kept one copy of each per frame in
+      flight and made them on a grid's next frames. Fixed: item 17.
+17. **The grids are written without cycling** (a 0.19.0 bug, found measuring item 16). The froxel pass wrote `scatter`,
+    `emission` and the visibility it writes, the integrate pass `integrated` and `local`, each with `cycle` true, and
+    the records' upload wrote the records' buffer with `cycle` true; the records' transfer buffer was mapped with
+    `cycle` true. SDL 3.4.2 makes a new texture or buffer for a cycled write whenever the last one is still referenced
+    by a command buffer it hasn't retired (`VULKAN_INTERNAL_CycleActiveTexture`, `_CycleActiveBuffer`; Metal's
+    `METAL_INTERNAL_PrepareTextureForWrite` the same), and keeps it: a grid's second frame made a whole second grid
+    (`HIGH`: 29.5 MiB a view, and the other visibility's copy the frame after: the grid's 31.6 MiB again), and a flow
+    SDL doesn't throttle (a hidden window, a bench that submits frames back to back) one a frame in flight.
+    - **Now:** the five textures and the records' buffer are written with `cycle` false. On Vulkan SDL begins every
+      storage write (and the copy into the buffer) with the barrier from the resource's default use whether it cycles or
+      not (`VULKAN_INTERNAL_PrepareTextureSubresourceForWrite`: "always do barrier because of layout transitions"), so
+      the GPU waits on nothing it didn't wait on before. That barrier comes from the sampler use, whose stages are the
+      vertex and fragment shaders: the reads in fragment shaders (the apply, the `IN_VOLUMES` variants) are ordered by
+      it directly, and the reads in compute (the integrate pass's of `scatter` and `emission`, the froxel pass's of the
+      last visibility) through the barriers those passes end with (`VULKAN_EndComputePass` takes their own outputs from
+      compute to the vertex and fragment stages: the two barriers chain), which every froxel and integrate pass emits.
+      The ping-pong history is never read and written in one pass (`visibility[visibility_index]`, or the fallback, is
+      read; the other is written). On Metal SDL makes textures and buffers without a hazard-tracking mode, so tracked,
+      on one command queue: a write is ordered after the encoders that read the resource before it (not run here).
+    - **The records' transfer buffer** can't simply stop cycling: the CPU writes it while the last frame's copy may
+      still read it, and SDL doesn't wait. So there are four, used in turn (`BTBH_GPU_SCENE_VOLUME_RECORD_TRANSFERS`):
+      more than the 3 frames in flight SDL allows a presenting window, so in a game the one a frame maps was retired
+      long ago; each is still mapped with `cycle` true for a flow that keeps more in flight (where SDL makes a 32 KiB
+      copy, which lands in an existing small page). The ensure (and so the prewarm) makes all four.
+    - **Measured** (the bench's new `BTBH_VOLUMES_BENCH_FIRST`: a new grid, a prewarm, 8 frames with canvas presents,
+      each frame's volume CPU and the process's local video memory from DXGI; 5 fresh processes a configuration, under
+      the perf lock; SDL takes video memory in 16 MiB pages for resources up to 2 MiB and 64 MiB ones above):
+
+      | New grid, 8 frames, memory after each against the prewarm | Before (`cycle` true) | After |
+      | --- | --- | --- |
+      | `HIGH`, 4K High, two frames in flight (`FIRST_WAIT=2`) | +70 MiB from frame 2, every run | +6 MiB |
+      | `LOW`, the Deck preset, two frames in flight | +2 MiB | +2 MiB (its copies, 3 MB, fit in pages already there) |
+      | `HIGH`, 4K High, unthrottled (a hidden window's presents) | +334 MiB, every run | +142 to +208 (other passes) |
+
+      The steady GPU cost of the full setting (the bench's rounds) is the same: 0.072 and 0.069 ms at the Deck preset,
+      0.488 and 0.496 at 4K High, one view; 0.129 and 0.133, 0.842 and 0.850 split (before and after), within noise.
+    - **What the fix doesn't change:** the volume CPU of a grid's first frames. At two frames in flight frames 1 and 2
+      take 0.25-1 ms, before and after, and frames 3-8 0.01-0.05. A probe (not kept) put it in the binds, pushes and
+      dispatches of a command buffer SDL hadn't encoded these passes in yet (its uniform buffers and descriptor pools,
+      filled once a command buffer; 0.1-2.8 ms then, 3 us after), which every pass of the renderer pays; the froxel
+      pass's begin, where SDL made the copies, now takes 1-4 us. Only a prewarm that encoded the passes in each of SDL's
+      command buffers could take it earlier.
+    - **Test:** the smoke draws 6 frames of a moving camera with the history (`HIGH`, `IN_VOLUMES` quads) on two fresh
+      prewarmed windows, one waiting for each frame and one submitting all six back to back: every frame is the same to
+      the byte, and the back-to-back window makes nothing after its first frame. What SDL allocates inside can't be seen
+      through its API, so the memory and the CPU above are the bench's.
