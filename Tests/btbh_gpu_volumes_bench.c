@@ -585,7 +585,8 @@ int main(void) {
     fog->emission[0] = 0.02f;
     fog->emission[1] = 0.025f;
     fog->emission[2] = 0.04f;
-    fog->noise_strength = 0.3f;
+    /* (BTBH_VOLUMES_BENCH_NO_NOISE set: the fog of war without its noise, to see the noise's share.) */
+    fog->noise_strength = SDL_getenv("BTBH_VOLUMES_BENCH_NO_NOISE") != NULL ? 0.0f : 0.3f;
     fog->noise_frequency = 0.3f;
     fog->channel = 3u;
     fog->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT;
