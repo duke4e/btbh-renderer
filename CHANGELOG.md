@@ -118,6 +118,62 @@ All notable changes to this project are documented here. The format follows
     identity runs; the frame bench takes the modes `cover-off`, `cover-bits`, `cover-full`, `cover-coarse` and
     `cover-ice`. `btbh_gpu_phase2_shader_test` checks the cover variants' reflection (16, 15 and 10 samplers, four
     uniform buffers) and the scene shaders' three.
+- **Lit volumes** (RFC 0019 phase 1, `BTBH_GPU_SCENE_HAS_VOLUMES`; asked for by Be The Bullet Hell v2 and CHIMERA, after
+  IO Interactive's Smolder): fog, height fog, media the game shapes with a texture over the world (fog of war, gas) and
+  up to 128 small analytic volumes (smoke, steam, dust, explosions lit from inside), lit by the frame's own sun (with
+  its shadow map), clouds, sky, street lamps and point lights. A window that never sets them makes no new pass,
+  pipeline or texture and draws byte for byte as before (below).
+  - **API:** **`btbh_gpu_window_scene_set_volumes(window, volumes, report)`** keeps a **`BTBHGPUSceneVolumes`** (328
+    bytes) on the window for its scene presents (`present_instances`, `_with_visibility`, `present_views`) and its
+    prewarms, copied at the call with its volumes; NULL or `QUALITY_OFF` turns them off.
+    **`btbh_gpu_window_scene_volume_report`** says what the last frame drew (**`BTBHGPUSceneVolumeReport`**, 32 bytes:
+    the quality that ran, a fallback reason, the grid, the views, volumes drawn and culled, a history reset, the CPU).
+    **`BTBHGPUSceneVolumeQuality`**: `OFF`, `ANALYTIC` (no grid: the global medium and the along-view fields in closed
+    form per pixel, unshadowed), `LOW` (64 froxels across, 32 slices), `MEDIUM` (96, 48), `HIGH` (160, 64, four shadow
+    taps); a host may set the grid's width and depth. **`BTBHGPUSceneVolume`** (128 bytes): an ellipsoid, a box or a
+    Gaussian on any three half-axes, its density, edge, noise (strength, frequency, an offset the host moves), albedo,
+    Henyey-Greenstein phase, emission with a falloff, a light scale, and the flags `UNLIT`, `NO_LOCAL_LIGHTS`, `CLEARS`
+    (it thins the global medium and the fields: a clearing), `SUN_SHADOW` and `HERO` (accepted for phases 2 and 3).
+    **`BTBHGPUSceneVolumeField`** (112 bytes, two a setting): a linear RGBA8 texture of the window over a world
+    rectangle (or none: a slab), a channel, a height profile (bottom, top, soft top, `h^k`), albedo, phase, emission,
+    noise, and `ALONG_VIEW` (read where the eye's ray meets `y = anchor_height`, so every point along a pixel's ray
+    takes one value: fog of war), `INVERT`, `UNLIT`, `NO_LOCAL_LIGHTS`. **CHIMERA's requirement:** `previous_texture`
+    and `write_blend` read the field as `lerp(previous_texture, texture, write_blend)`, so a field written at 10 Hz
+    doesn't step. The setting also holds the global medium (albedo, density, emission, phase), the height fog (density,
+    base, falloff), the slices (`near_distance`, `far_distance`, `slice_curve`), `temporal_blend`, `maximum_opacity`,
+    `reactive_scale`, `sky_scale`, `local_light_scale` and the flags `NO_TEMPORAL` and `GLOBAL_UNLIT`. Refusals name
+    the field, the volume or the field by index and leave the setting as it was. A field's texture going away
+    (`btbh_gpu_texture_destroy`) drops that field.
+  - **What it does:** per view, a froxel pass (`[numthreads(4, 4, 4)]`) evaluates the media at each froxel's centre
+    (the local volumes culled by their boxes on the CPU) and lights them: the sun through its shadow map and the
+    clouds, with the height fog's sun-ward transmittance and a Henyey-Greenstein phase; the sky (its SH band 0, or the
+    flat ambient); the lamps and point lights as the lit particles take them. An integrate pass (`[numthreads(8, 8, 1)]`)
+    sums each column front to back (energy-conserving). The apply pass then lays the result over the opaque picture
+    before the transparent pass (after the SSAO resolve and the distance pass): `dst * T + S`, with the opacity capped.
+    Transparent batches draw over the volumes; bloom and the HDR composite see them. Under FSR 3 the apply also writes
+    the reactive mask from the local volumes' opacity times `reactive_scale` (the transparent pass then adds to it).
+  - **Over time:** only the sun map's share is kept: read at a point jittered within the froxel and blended with the
+    last frame's at the reprojected point (`temporal_blend`; dropped when the grid, the slices or the camera's history
+    break). Extinction, emission and every other light are each frame's own, so a moving volume leaves no trail.
+  - **Scene views:** a grid per view, each view's apply clipped to its half. Views that aren't perspective draw none
+    (reported).
+  - **Fallback:** a device without 3D RGBA16F and RGBA8 storage textures runs `ANALYTIC` and reports it
+    (`BTBH_DEBUG_VOLUMES_NO_STORAGE=1` forces it). Renders into targets draw no volumes and leave the frame's history
+    alone.
+  - **Shaders:** five new built files, `production_volume_froxel.comp`, `production_volume_integrate.comp`,
+    `production_volume_apply.frag`, `production_volume_apply_reactive.frag` and `production_volume_analytic.frag`, with
+    `production_volume.hlsli`. No existing shader changes: the 96 compile to the same SPIR-V. 101 shaders are built. A
+    missing volume shader fails the present, naming it.
+  - **Prewarm:** the prewarm with volumes set makes their pipelines (compute, the apply in the frame's form), the grids
+    for its views and the buffers; a first frame then makes nothing.
+  - **The cost log:** a new group `volume` (the grids after the shadow maps, plus the apply), printed only on frames
+    that draw volumes, so every other line keeps its fields.
+  - **Memory:** 36 bytes a froxel a view (`LOW` 2.5 MiB, `MEDIUM` 8.5, `HIGH` 31.6), 64 KiB of buffers.
+  - **Tests:** `btbh_gpu_volumes_test` (the layouts, 62 refusals, the CPU reference `src/gpu/btbh_gpu_volumes.h`: slices,
+    noise, shapes, fields, integration, the analytic integrals) and `btbh_gpu_volumes_smoke` (the GPU's grids, picture
+    and analytic tier against the CPU reference; the sun's shadow and its settled history; views; the temporal rules;
+    the reactive mask; refusals; the fallbacks; prewarm; a missing shader; identity without volumes).
+    `btbh_gpu_volumes_bench` measures the cost per tier, one view and split.
 
 ### Known
 - **Distortion, not run on Metal:** its shaders build to MSL (and the Mac's metallibs come from its `check.sh`); the
@@ -135,6 +191,17 @@ All notable changes to this project are documented here. The format follows
   smoke draws them covered; nor does one pan a camera over the ice at the Deck preset's size for crack aliasing.
 - **Cover and ice, not run on Metal:** their shaders build to MSL (the Mac's metallibs come from its `check.sh`); the
   smoke runs on Windows/Vulkan only.
+- **Volumes: transparent batches draw over them.** RFC 0019's `IN_VOLUMES` (a lit particle or unlit batch taking the
+  volumes in front of it at its depth) is not in this build: `flags2` bit 1 stays free for it, and no existing shader
+  changed. v2's lit smoke and flamethrower and plasma puffs draw over the fog until it lands (RFC 0019, "Phase 1 as
+  built").
+- **Volumes, not run on Metal:** their shaders build to MSL (compute on 3D storage textures and a comparison sampler in
+  compute are new there); the smoke runs on Windows/Vulkan only.
+- **Volumes' memory** is 36 bytes a froxel a view (`HIGH` 31.6 MiB a view), above RFC 0019's 24 MiB estimate.
+- **The fog of war's plane on hills:** `ALONG_VIEW` reads the texture at one height, so on terrain with relief the
+  ground and the plane part by the hill's height (RFC 0019 phase 2's heightfield anchor).
+- **`ANALYTIC` costs 0.2 ms at 1440p,** not RFC 0019's 0.03: a full-screen pass that reads and blends the RGBA16F scene
+  colour costs about 0.12 ms there before any maths. Folding the apply into the composite would save it.
 
 ### Measured
 Screen-space distortion, on `feature/0.18.0-distortion` with the review's fixes (Windows, Vulkan, RTX 3070 Ti):
@@ -198,6 +265,35 @@ round against the cover off on 0.18.0-distortion's shaders; medians with the 10t
   0.33 ms (0.23) at 4K: three to five times RFC 0020's estimates (Known). The early-out for faces past the reach took
   about 0.1 ms off 4K (the first build: +0.432 and +0.309) and nothing measurable off the Deck preset (+0.086 and
   +0.062). The ice costs 0.01-0.02 ms, as estimated.
+
+Lit volumes, on `feature/0.19.0-volumetrics` (Windows, Vulkan, RTX 3070 Ti):
+- **Checks:** `check.ps1` 55/55 (the 53, `btbh_gpu_volumes_test` and `btbh_gpu_volumes_smoke`; 101 shaders) and the
+  Swift suite 306 tests (2 skipped, 0 failures).
+- **Identity** without volumes against 0.16.0's build in the four modes: 421 images a mode, 0 px different, 0 run-verify
+  mismatches; the same through `present_views` with one view, and in plain and verify with the cost log and its pass
+  frames (54 frame lines and 8 pass frames each, none with `volume_ms`). The views smoke passes in the four modes, and so
+  do HDR's, distortion's and the cover's smokes. The 96 shaders built before compile to the same SPIR-V (and MSL, but
+  for three FSR 3 files whose MSL numbers an atomic's buffer differently in every build, this branch or not).
+- **The volumes smoke** (against the CPU reference): at `LOW` every froxel's light within 0.09 of its tolerance,
+  extinction 0.23, emission 0.05, the integration 0.22 and the picture 0.34 (73,718 froxels with a medium, 0
+  outliers); the field's two-write blend at 0, 0.5 and 1 the same; at `HIGH` 3 light and 2 extinction outliers of
+  2.76 million froxels (the centres that fall on a hard shell); `ANALYTIC` 0.10; each view's grid and half in a split
+  0.08-0.34; the sun's shadow (184 froxels under a plate unlit, 12,892 beside it lit) and its history settled over 16
+  frames; a moved volume leaves no trail; the reactive mask on 5,703 pixels within 0.04. A prewarm with volumes leaves
+  nothing to make for a first frame with one view or two (without it, 26 things).
+
+The cost (`btbh_gpu_volumes_bench`: a 48 x 48 city under the sun with its map, 40 lamps and 32 point lights; global and
+height fog, an along-view fog of war over most of it, a mist slab and 24 noisy local volumes; the cost log's
+`volume_ms` less its pieces' submit floor, under the machine's perf lock, 12:32 to 12:35, 24 rounds; medians with the
+10th and 90th percentiles; one view, then split):
+- **`ANALYTIC`** at 2560 x 1440: 0.198 ms (0.182-0.215), split 0.191. RFC 0019 estimated 0.03 (Known).
+- **`LOW`** at the Deck preset (960 x 600 to 1280 x 800): 0.079 ms (0.059-0.103), split 0.132; the target 0.10.
+- **`MEDIUM`** at 1920 x 1080: 0.167 ms (0.153-0.227), split 0.297; at 2560 x 1440 0.216 (0.182-0.240), split 0.324;
+  the target 0.25.
+- **`HIGH`** at v2's 4K High (2560 x 1440 to 3840 x 2160, FSR 3): 0.496 ms (0.456-0.523), split 0.856; at 3840 x 2160
+  native 0.586 (0.548-0.699), split 0.935; the target 0.6.
+- So about 3 % of the Deck preset's frame, 4 % of a 1440p frame at `MEDIUM` and 6 % of v2's 4K High; a split frame
+  draws two grids, 1.5 to 1.8 times one view.
 
 ## [0.17.0] — 2026-11-28
 

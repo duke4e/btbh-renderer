@@ -3,7 +3,9 @@
 - **Status:** Accepted on 2026-11-28 for phase 1: v2 answered its 13 questions as recommended, and CHIMERA's session
   agreed on the technical side with one added requirement (the fog field interpolated between writes). CHIMERA's
   look (its questions 1, 3, 5) and its pin bump (9) wait for its author. See "Decisions". Phase 1 follows HDR
-  output and the distortion pass
+  output and the distortion pass. Phase 1 implemented on `feature/0.19.0-volumetrics` for 0.19.0, not yet released,
+  without `IN_VOLUMES` (the subset the build's scope rule allowed); where it departs from this text, see "Phase 1 as
+  built"
 - **Requested by:** the owner, through Be The Bullet Hell v2's coordinator (2026-11-28): recent SIGGRAPH volumetric
   work as one shared feature for both games, for fog and mist, weapons and fog of war, "and surely more places". The
   owner confirmed the source to build on: IO Interactive's Smolder (SIGGRAPH 2026). The Volumetric Gaussian Primitives
@@ -1242,3 +1244,77 @@ asked by its session.
 9. **Adopting:** the author decides the bump past 0.14.2 (which also brings HDR output and the distortion pass) and
    wants screenshots of contrast and the night look before and after. CHIMERA would adopt in one step after phase 1:
    the fog of war and the abyss first, plus the three shader names.
+
+## Phase 1 as built (feature/0.19.0-volumetrics)
+
+Where the implementation departs from the text above, and why.
+
+1. **`IN_VOLUMES` and the four changed shaders are not in phase 1.** `BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES` is not
+   declared (flags2 bit 1 stays free for it), and `production_particle_lit*.frag` and `production_model_unlit.frag` are
+   unchanged: every transparent batch draws over the volumes. No existing shader changes (all 96 compile to the same
+   SPIR-V), and `production_volume_light.hlsli` was not split out. The scope rule for this build (the coherent subset:
+   global and height fog, the fog of war with its two-write blend, local volumes, sun-shadowed light) left it out; it
+   is what remains of phase 1 (v2's decision 4: lit smoke and flamethrower and plasma puffs that opt in).
+2. **The setter takes a report:** `btbh_gpu_window_scene_set_volumes(window, volumes, report)`, as the cover's and the
+   distortion's setters do; the report's message names the refused field. `report` may be NULL.
+3. **CHIMERA's two-write blend** (its decision 1): `BTBHGPUSceneVolumeField` gained `previous_texture` (offset 8) and
+   `write_blend` (104), so the field is 112 bytes (was 104) and `BTBHGPUSceneVolumes` 328 (was 312), fields at 104 and
+   216. The field is read as `lerp(previous_texture, texture, write_blend)`, both bilinear, before INVERT. A
+   `previous_texture` must be of `texture`'s size and needs a `texture`; `write_blend` is 0..1.
+4. **Only the sun's visibility is kept over frames.** The first build blended the froxels' whole light with the last
+   frame's, which trailed moving volumes (their light reprojected from where they were) and lagged a lamp that
+   switched. Now each froxel's extinction, emission and its light from the sky, lamps and point lights are the frame's
+   own; the sun map's share is read at a point jittered within the froxel (Halton 2, 3, 5 over 64 frames) and blended
+   with the last frame's at the reprojected point (`temporal_blend`, RGBA8 ping-pong per view). Lighting is computed at
+   the froxel's centre. `temporal_blend` is documented as the new frame's share of the sun visibility.
+5. **The Gaussian is continuous at its shell:** `(exp(-4.5 r^2) - exp(-4.5)) / (1 - exp(-4.5))`, 1 at the centre and 0
+   at r = 1. The truncated `exp(-4.5 r^2)` stepped by 0.011 at the shell, which the grid and the CPU reference disagreed
+   on at the froxels it crossed.
+6. **Five shaders, not three:** `production_volume_froxel.comp`, `production_volume_integrate.comp`,
+   `production_volume_apply.frag`, `production_volume_apply_reactive.frag` (the apply with `BTBH_VOLUME_REACTIVE` 1:
+   FSR 3's mask as a second target, so the plain apply has one target) and `production_volume_analytic.frag` (the
+   ANALYTIC tier's own fragment shader, which reads the fields, rather than a branch in the apply). One include,
+   `production_volume.hlsli`. 101 shaders are built.
+7. **Memory is 36 bytes a froxel a view:** scatter and emission RGBA16F (written by the froxel pass), two RGBA8
+   visibility textures (the ping-pong), integrated RGBA16F and the local volumes' transmittance in RGBA8 (RGBA8 for
+   the storage format's support). `LOW` 64 x 36 x 32: 2.5 MiB; `MEDIUM` 96 x 54 x 48: 8.5 MiB; `HIGH` 160 x 90 x 64:
+   31.6 MiB; a second view doubles it. The records' buffer and its transfer buffer are 32 KiB each (256 records: 128 a
+   view).
+8. **Fallback reasons:** NONE 0, DEVICE 1, DEBUG_VIEW 2, ORTHOGRAPHIC 3 (a view that isn't perspective draws none:
+   the slices need a view depth). There is no RENDER_TO_TARGET reason: renders into targets never draw volumes and
+   don't touch the window's report or the grids' history.
+9. **The device check** asks for both 3D RGBA16F and 3D RGBA8 with sampler and compute storage write;
+   `BTBH_DEBUG_VOLUMES_NO_STORAGE=1` forces the ANALYTIC fallback for the tests.
+10. **The apply doesn't discard** where T is about 1 and S about 0: the blend leaves those pixels unchanged anyway.
+11. **The cost log:** the grids' piece follows the shadow split; the apply is its own piece after the distance pass
+    (which stays in `transparent_ms`), so `volume_ms` is two pieces (one at ANALYTIC) and carries their submit floors.
+12. **Contract tests** are in `Tests/btbh_gpu_volumes_test.c` (layouts, 62 refusals, the CPU reference
+    `src/gpu/btbh_gpu_volumes.h`), not in `btbh_gpu_scene_order_test.c`.
+
+**Measured cost** (this PC, RTX 3070 Ti, the cost log under the perf lock; `Tests/btbh_gpu_volumes_bench.c`: a 48 x 48
+city, the sun with its map, 40 lamps, 32 point lights, global and height fog, an along-view fog of war over most of the
+city, a mist slab and 24 noisy local volumes; `volume_ms` less its pieces' submit floor, median and 10th-90th
+percentiles):
+
+| Tier, setting | One view | Split (two grids) | Target, one view | Frame, one view, off |
+| --- | --- | --- | --- | --- |
+| `ANALYTIC`, 2560 x 1440 | 0.198 ms (0.182-0.215) | 0.191 (0.175-0.210) | ≤ 0.03 | 5.44 ms |
+| `LOW`, the Deck preset (960 x 600 to 1280 x 800, FSR 1) | **0.079** (0.059-0.103) | 0.132 (0.116-0.162) | ≤ 0.10 | 2.58 |
+| `MEDIUM`, 1920 x 1080 | **0.167** (0.153-0.227) | 0.297 (0.281-0.348) | ≤ 0.25 | 4.12 |
+| `MEDIUM`, 2560 x 1440 | **0.216** (0.182-0.240) | 0.324 (0.306-0.358) | ≤ 0.25 | 5.52 |
+| `HIGH`, v2's 4K High (2560 x 1440 to 3840 x 2160, FSR 3) | **0.496** (0.456-0.523) | 0.856 (0.827-0.882) | ≤ 0.6 | 8.72 |
+| `HIGH`, 3840 x 2160 native, FSR 3 | **0.586** (0.548-0.699) | 0.935 (0.899-1.038) | ≤ 0.6 | 14.40 |
+
+- **The grid tiers meet their one-view targets** at the median: about 3 % of the Deck preset's frame, 4 % of MEDIUM's at
+  1440p, 6 % of v2's 4K High. Native 4K's 90th percentile (0.70) passes 0.6. A split frame draws two grids: 1.5 to 1.8
+  times one view (the apply is one pass either way). Split 4K runs FSR 1 (FSR 3 doesn't run with clipped views).
+- **`ANALYTIC` misses its target by about 6 times.** The target can't be met by a full-screen pass: reading and writing
+  the RGBA16F scene colour and reading depth at 1440p is about 74 MB, about 0.12 ms on this GPU before any maths (the
+  estimate for `HIGH`'s apply, 0.2-0.3 ms at 4K, already implied that). `ANALYTIC` costs about what `MEDIUM`'s grid and
+  apply cost together at that size. Folding the apply into the composite (phase 2's idea for the grid's apply) is the
+  way to save that pass.
+- **Cross-check,** the whole frames' GPU time (one piece, no floors) on less off: 0.155 / 0.188 (ANALYTIC, one / split),
+  0.074 / 0.137 (LOW), 0.174 / 0.307 and 0.169 / 0.316 (MEDIUM), 0.512 / 0.886 and 0.561 / 0.939 (HIGH).
+- The floor is the cost log's empty-submit time, median 0.055-0.056 ms (195 pass frames a run), taken twice (the grids,
+  the apply), once at `ANALYTIC`. 24 rounds of 8 frames a configuration, 46-47 split frames each. 12:32-12:35, the
+  lock held, the GPU idle before the start (another session's jobs had been running).

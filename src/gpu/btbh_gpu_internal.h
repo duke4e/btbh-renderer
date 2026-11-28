@@ -663,14 +663,14 @@ void btbh_gpu_window_scene_distortion_textures(
     uint32_t *field_height,
     SDL_GPUTexture **reactive
 );
-/* RFC 0019 (lit volumes), for the smokes: one view's grid (view 0 or 1): history, the froxels' scattered light per
+/* RFC 0019 (lit volumes), for the smokes: one view's grid (view 0 or 1): scatter, the froxels' scattered light per
    extinction and extinction (RGBA16F), the emission per unit length and the local volumes' extinction (RGBA16F), the
    integrated (scattered light, transmittance) (RGBA16F) and the local volumes' transmittance (RGBA8, in r), and the
    grid's size; NULL and 0 where the window's runtime hasn't made them. Read after a frame is drawn. */
 void btbh_gpu_window_scene_volume_textures(
     BTBHGPUWindow *window,
     uint32_t view,
-    SDL_GPUTexture **history,
+    SDL_GPUTexture **scatter,
     SDL_GPUTexture **emission,
     SDL_GPUTexture **integrated,
     SDL_GPUTexture **local,

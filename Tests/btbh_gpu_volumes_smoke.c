@@ -816,13 +816,13 @@ typedef struct Grid {
 static Grid read_grid(SmokeWindow *smoke, uint32_t view) {
     Grid grid;
     memset(&grid, 0, sizeof(grid));
-    SDL_GPUTexture *history = NULL;
+    SDL_GPUTexture *scatter = NULL;
     SDL_GPUTexture *emission = NULL;
     SDL_GPUTexture *integrated = NULL;
     SDL_GPUTexture *local = NULL;
-    btbh_gpu_window_scene_volume_textures(smoke->window, view, &history, &emission, &integrated, &local, grid.size);
-    assert(history != NULL && emission != NULL && integrated != NULL && local != NULL && grid.size[0] > 0u);
-    grid.scatter = read_halves(smoke->window, history, grid.size[0], grid.size[1], grid.size[2]);
+    btbh_gpu_window_scene_volume_textures(smoke->window, view, &scatter, &emission, &integrated, &local, grid.size);
+    assert(scatter != NULL && emission != NULL && integrated != NULL && local != NULL && grid.size[0] > 0u);
+    grid.scatter = read_halves(smoke->window, scatter, grid.size[0], grid.size[1], grid.size[2]);
     grid.emission = read_halves(smoke->window, emission, grid.size[0], grid.size[1], grid.size[2]);
     grid.integrated = read_halves(smoke->window, integrated, grid.size[0], grid.size[1], grid.size[2]);
     grid.local = read_unorm(smoke->window, local, grid.size[0], grid.size[1], grid.size[2]);

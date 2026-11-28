@@ -1909,6 +1909,35 @@ if(BTBH_BUILD_GPU_SPIKE)
         endif()
         add_dependencies(btbh_gpu_scene_views_bench btbh_gpu_shaders)
 
+        # A measurement, not a test (0.19.0, RFC 0019): lit volumes' cost a frame at a quality, one view and split; see
+        # the file.
+        add_executable(btbh_gpu_volumes_bench
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volumes_bench.c"
+        )
+        target_include_directories(
+            btbh_gpu_volumes_bench
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_volumes_bench
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_volumes_bench
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_volumes_bench PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_volumes_bench PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_volumes_bench btbh_gpu_shaders)
+
         # A measurement, not a test (0.16.0): the bone palettes' CPU for an army of skinned bodies (Be The Bullet Hell
         # v2's enemies); see the file.
         add_executable(btbh_gpu_bone_bench

@@ -16754,7 +16754,7 @@ void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPU
 void btbh_gpu_window_scene_volume_textures(
     BTBHGPUWindow *window,
     uint32_t view,
-    SDL_GPUTexture **history,
+    SDL_GPUTexture **scatter,
     SDL_GPUTexture **emission,
     SDL_GPUTexture **integrated,
     SDL_GPUTexture **local,
@@ -16763,7 +16763,7 @@ void btbh_gpu_window_scene_volume_textures(
     BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
     const BTBHGPUSceneVolumeView *volume_view =
         runtime != NULL && view < BTBH_GPU_SCENE_MAX_VIEWS ? &runtime->volumes.views[view] : NULL;
-    *history = volume_view != NULL ? volume_view->scatter : NULL;
+    *scatter = volume_view != NULL ? volume_view->scatter : NULL;
     *emission = volume_view != NULL ? volume_view->emission : NULL;
     *integrated = volume_view != NULL ? volume_view->integrated : NULL;
     *local = volume_view != NULL ? volume_view->local : NULL;
