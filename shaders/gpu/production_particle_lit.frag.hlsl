@@ -10,6 +10,9 @@
 // put the shadow maps last, so that each variant's are the next one's and some more. RFC 0013 phase 2 (0.14.0) adds
 // the particle transmittance map after them in the two shadowed variants: the sun's share times its transmittance.
 // src/gpu/btbh_gpu_particle.h holds C copies of the wrap, the phase and the fog, for the native tests.
+//
+// RFC 0019: with BTBH_IN_VOLUMES 1 (the _volumes variants, for a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES on a
+// frame with volumes) it also takes the media in front of it at its own depth, joined with the fog's make-up.
 
 #ifndef BTBH_DIRECTIONAL_SHADOWS
 #define BTBH_DIRECTIONAL_SHADOWS 1
@@ -60,6 +63,45 @@ Texture2D<float4> particle_transmittance_texture : register(t8, space2);
 SamplerState particle_transmittance_sampler : register(s8, space2);
 #endif
 #include "production_particle_shadow.hlsli"
+#endif
+#if BTBH_IN_VOLUMES
+// RFC 0019 (BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES): the view's integrated grid and the analytic media's field textures,
+// after each variant's own (production_volume_in.hlsli).
+#include "production_volume.hlsli"
+#if BTBH_DIRECTIONAL_SHADOWS && BTBH_OMNI_SHADOWS
+Texture3D<float4> volume_in_grid_texture : register(t10, space2);
+SamplerState volume_in_grid_sampler : register(s10, space2);
+Texture2D<float4> volume_field0_texture : register(t11, space2);
+SamplerState volume_field0_sampler : register(s11, space2);
+Texture2D<float4> volume_field0_previous_texture : register(t12, space2);
+SamplerState volume_field0_previous_sampler : register(s12, space2);
+Texture2D<float4> volume_field1_texture : register(t13, space2);
+SamplerState volume_field1_sampler : register(s13, space2);
+Texture2D<float4> volume_field1_previous_texture : register(t14, space2);
+SamplerState volume_field1_previous_sampler : register(s14, space2);
+#elif BTBH_DIRECTIONAL_SHADOWS
+Texture3D<float4> volume_in_grid_texture : register(t9, space2);
+SamplerState volume_in_grid_sampler : register(s9, space2);
+Texture2D<float4> volume_field0_texture : register(t10, space2);
+SamplerState volume_field0_sampler : register(s10, space2);
+Texture2D<float4> volume_field0_previous_texture : register(t11, space2);
+SamplerState volume_field0_previous_sampler : register(s11, space2);
+Texture2D<float4> volume_field1_texture : register(t12, space2);
+SamplerState volume_field1_sampler : register(s12, space2);
+Texture2D<float4> volume_field1_previous_texture : register(t13, space2);
+SamplerState volume_field1_previous_sampler : register(s13, space2);
+#else
+Texture3D<float4> volume_in_grid_texture : register(t5, space2);
+SamplerState volume_in_grid_sampler : register(s5, space2);
+Texture2D<float4> volume_field0_texture : register(t6, space2);
+SamplerState volume_field0_sampler : register(s6, space2);
+Texture2D<float4> volume_field0_previous_texture : register(t7, space2);
+SamplerState volume_field0_previous_sampler : register(s7, space2);
+Texture2D<float4> volume_field1_texture : register(t8, space2);
+SamplerState volume_field1_sampler : register(s8, space2);
+Texture2D<float4> volume_field1_previous_texture : register(t9, space2);
+SamplerState volume_field1_previous_sampler : register(s9, space2);
+#endif
 #endif
 
 // The scene fragment shaders' material block (production_model.frag.hlsl's MaterialPBR, BTBHGPUSceneFragmentUniforms),
@@ -142,6 +184,9 @@ cbuffer ParticleFrame : register(b1, space3)
     // (BTBHGPUSceneLighting.particle_shadow 1 or 2), yzw 0
     float4 particle_shadow_controls;
 };
+#if BTBH_IN_VOLUMES
+#include "production_volume_in.hlsli"
+#endif
 
 struct FragmentInput
 {
@@ -658,6 +703,33 @@ FragmentOutput main(FragmentInput input)
     }
     color += emission;
 
+#if BTBH_IN_VOLUMES
+    // RFC 0019: the media in front of it (own) and, where the composite lays them (VOLUME_IN_COMPOSITE), in front of
+    // the opaque depth behind it, joined with the fog at its own depth and behind it: the colour written is the one the
+    // composite's (pixel * T + S) * (1 - fog) + fog colour * fog turns into the puff seen through the media, fogged.
+    float own_fog = 0.0f;
+    float behind_fog = 0.0f;
+    [branch]
+    if (particle_controls.w > 0.5f && has_distance)
+    {
+        own_fog = particle_fog_amount(view_depth, drawn_position.xz);
+        if (scene_distance < 5.0e5f)
+        {
+            const float ratio = scene_distance / max(camera_distance, 0.000001f);
+            behind_fog = particle_fog_amount(
+                view_depth * ratio,
+                camera_position.xz + (drawn_position.xz - camera_position.xz) * ratio
+            );
+        }
+    }
+    float4 own_media;
+    float4 behind_media;
+    volume_in_media(pixel_uv, drawn_position, view_depth, scene_distance, own_media, behind_media);
+    const float3 target =
+        (color * own_media.a + own_media.rgb) * (1.0f - own_fog) + particle_fog_color_density.rgb * own_fog;
+    color = (target - behind_media.rgb * (1.0f - behind_fog) - particle_fog_color_density.rgb * behind_fog) /
+        max(behind_media.a * (1.0f - behind_fog), 0.0001f);
+#else
     // Fog at its own depth (own), made up for the composite's fog at the opaque depth behind it (behind; 0 over the
     // background, which the composite leaves): the composite's lerp(pixel, fog, behind) then leaves the puff fogged
     // at its own depth over the background fogged at its own, for every layer of puffs over the pixel.
@@ -676,6 +748,7 @@ FragmentOutput main(FragmentInput input)
         }
         color = (color * (1.0f - own) + particle_fog_color_density.rgb * (own - behind)) / max(1.0f - behind, 0.0001f);
     }
+#endif
 
     FragmentOutput output;
     output.color = float4(color, alpha);

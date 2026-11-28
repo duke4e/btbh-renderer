@@ -15,6 +15,9 @@
  * (default 8) frames submitted back to back and a wait for the GPU: the GPU's time a frame is the sample's wall time over
  * the batch. BTBH_VOLUMES_BENCH_ROUNDS (default 24) rounds after 4 dropped ones.
  *
+ * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it (the HDR composite then runs anyway: at
+ * QUALITY_ANALYTIC the volumes are laid there); BTBH_VOLUMES_BENCH_BEFORE (set) asks for
+ * BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT (their own pass, as the grid's apply).
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
  *
@@ -501,6 +504,14 @@ int main(void) {
     post->saturation = 1.0f;
     post->blur_curve = 1.0f;
     post->tonemap_mode = BTBH_GPU_SCENE_TONEMAP_ACES;
+    if (SDL_getenv("BTBH_VOLUMES_BENCH_BLOOM") != NULL) {
+        /* (v2's presets run bloom, so the HDR composite runs anyway.) */
+        post->bloom_enabled = 1u;
+        post->bloom_intensity = 0.4f;
+        post->bloom_threshold = 1.0f;
+        post->bloom_soft_knee = 0.5f;
+        post->bloom_scatter = 0.7f;
+    }
     post->upscale_mode = render_width < width ? BTBH_GPU_SCENE_UPSCALE_FSR1 : BTBH_GPU_SCENE_UPSCALE_LINEAR;
     if (fsr3) {
         post->upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR3;
@@ -549,6 +560,9 @@ int main(void) {
     volumes->far_distance = 90.0f;
     volumes->slice_curve = 0.5f;
     volumes->temporal_blend = 0.1f;
+    if (SDL_getenv("BTBH_VOLUMES_BENCH_BEFORE") != NULL) {
+        volumes->flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT;
+    }
     volumes->reactive_scale = 0.3f;
     volumes->global_albedo[0] = 0.85f;
     volumes->global_albedo[1] = 0.88f;

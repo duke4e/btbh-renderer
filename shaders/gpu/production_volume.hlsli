@@ -70,8 +70,9 @@ float volume_slice_of(float4 depth, float z)
     return log(1.0f + t * (exp(depth.z) - 1.0f)) / depth.z;
 }
 
-// A column's ray: the world point at ndc depth 0, the way to the one at 0.5, the view depth of the first and the depth
-// gained along the way (view_projection's fourth row is the clip w).
+// A column's ray from the camera (the inverse's third column, clip (0, 0, 1, 0)): its unit direction to the column's
+// point on the far plane (ndc depth 1; with an infinite far plane the inverse's direction), the camera's view depth (0)
+// and the view depth gained per unit along it (view_projection's fourth row is the clip w). btbh_volume_ray.
 struct VolumeRay
 {
     float3 origin;
@@ -82,13 +83,17 @@ struct VolumeRay
 
 VolumeRay volume_ray(float4x4 inverse_view_projection, float4x4 view_projection, float2 ndc)
 {
-    const float4 a = mul(inverse_view_projection, float4(ndc, 0.0f, 1.0f));
-    const float4 b = mul(inverse_view_projection, float4(ndc, 0.5f, 1.0f));
+    const float4 c = mul(inverse_view_projection, float4(0.0f, 0.0f, 1.0f, 0.0f));
+    const float4 f = mul(inverse_view_projection, float4(ndc, 1.0f, 1.0f));
     VolumeRay ray;
-    ray.origin = a.xyz / a.w;
-    ray.direction = b.xyz / b.w - ray.origin;
+    ray.origin = c.xyz / c.w;
+    const float3 way = abs(f.w) > 1.0e-20f ? f.xyz / f.w - ray.origin : f.xyz;
+    const float way_length = max(length(way), 1.0e-30f);
+    float step = dot(view_projection[3].xyz, way) / way_length;
+    const float side = step < 0.0f ? -1.0f : 1.0f;
+    ray.direction = side * way / way_length;
     ray.origin_depth = dot(view_projection[3], float4(ray.origin, 1.0f));
-    ray.depth_step = dot(view_projection[3], float4(ray.origin + ray.direction, 1.0f)) - ray.origin_depth;
+    ray.depth_step = step * side;
     return ray;
 }
 

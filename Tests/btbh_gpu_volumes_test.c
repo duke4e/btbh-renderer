@@ -100,6 +100,12 @@ _Static_assert(offsetof(BTBHGPUSceneVolumeReport, history_reset) == 20u, "histor
 _Static_assert(offsetof(BTBHGPUSceneVolumeReport, cpu_encode_milliseconds) == 24u, "cpu_encode_milliseconds");
 _Static_assert(sizeof(BTBHVolumeRecord) == 128u, "a record is eight float4");
 _Static_assert(sizeof(BTBHVolumeFroxelUniforms) == 3056u, "the froxel block");
+/* (RFC 0019's second pass: the owner rule in the apply's and the analytic tier's blocks, the IN_VOLUMES block.) */
+_Static_assert(sizeof(BTBHVolumeApplyUniforms) == 128u, "the apply block");
+_Static_assert(sizeof(BTBHVolumeAnalyticUniforms) == 464u, "the analytic block");
+_Static_assert(offsetof(BTBHVolumeAnalyticUniforms, owner) == 448u, "the analytic block's owner");
+_Static_assert(sizeof(BTBHVolumeInUniforms) == 512u, "the IN_VOLUMES block");
+_Static_assert(offsetof(BTBHVolumeInUniforms, analytic) == 48u, "the IN_VOLUMES block's analytic media");
 
 static BTBHGPUSceneVolume volume_default(void) {
     BTBHGPUSceneVolume volume;
@@ -613,6 +619,159 @@ static void check_analytic(void) {
            "grid's closed form; the cap\n");
 }
 
+/* RFC 0019's second pass: the column's ray from the camera far out against double precision; the history's slices'
+   tolerance; the owner rule's halves; the IN_VOLUMES colour by blend. */
+static void check_second_pass(void) {
+    /* The ray: a camera 500 units out, a point 90 deep along a column, against the same in double. */
+    const double eye[3] = {380.0, 9.0, -326.0};
+    const double forward_raw[3] = {0.31, -0.62, -0.72};
+    const double length = sqrt(forward_raw[0] * forward_raw[0] + forward_raw[1] * forward_raw[1] +
+        forward_raw[2] * forward_raw[2]);
+    const double forward[3] = {forward_raw[0] / length, forward_raw[1] / length, forward_raw[2] / length};
+    double side[3] = {forward[1] * 0.0 - forward[2] * 1.0, forward[2] * 0.0 - forward[0] * 0.0,
+        forward[0] * 1.0 - forward[1] * 0.0};
+    const double side_length = sqrt(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]);
+    side[0] /= side_length;
+    side[1] /= side_length;
+    side[2] /= side_length;
+    const double up[3] = {side[1] * forward[2] - side[2] * forward[1], side[2] * forward[0] - side[0] * forward[2],
+        side[0] * forward[1] - side[1] * forward[0]};
+    const double near_plane = 0.2;
+    const double far_plane = 400.0;
+    const double h = 1.0 / tan(0.45);
+    const double aspect = 16.0 / 9.0;
+    const double r = far_plane / (near_plane - far_plane);
+    double view[16] = {
+        side[0], up[0], -forward[0], 0.0, side[1], up[1], -forward[1], 0.0, side[2], up[2], -forward[2], 0.0,
+        -(eye[0] * side[0] + eye[1] * side[1] + eye[2] * side[2]),
+        -(eye[0] * up[0] + eye[1] * up[1] + eye[2] * up[2]),
+        eye[0] * forward[0] + eye[1] * forward[1] + eye[2] * forward[2], 1.0,
+    };
+    const double projection[16] = {
+        h / aspect, 0.0, 0.0, 0.0, 0.0, h, 0.0, 0.0, 0.0, 0.0, r, -1.0, 0.0, 0.0, r * near_plane, 0.0,
+    };
+    float view_projection[16];
+    for (int column = 0; column < 4; ++column) {
+        for (int row = 0; row < 4; ++row) {
+            double sum = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                sum += projection[k * 4 + row] * view[column * 4 + k];
+            }
+            view_projection[column * 4 + row] = (float)sum;
+        }
+    }
+    float inverse[16];
+    invert(view_projection, inverse);
+    const float ndc[2] = {0.37f, -0.21f};
+    BTBHVolumeRay ray;
+    assert(btbh_volume_ray(inverse, view_projection, ndc[0], ndc[1], &ray));
+    float far_point[3];
+    btbh_volume_ray_at(&ray, 90.0f, far_point);
+    /* In double: the camera-space ray through the ndc, at view depth 90. */
+    const double camera_x = ndc[0] * aspect / h * 90.0;
+    const double camera_y = ndc[1] / h * 90.0;
+    double exact[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        exact[axis] = eye[axis] + side[axis] * camera_x + up[axis] * camera_y + forward[axis] * 90.0;
+    }
+    double error = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        error += ((double)far_point[axis] - exact[axis]) * ((double)far_point[axis] - exact[axis]);
+    }
+    error = sqrt(error);
+    /* The first build's: two points at ndc depth 0 and 0.5 (by the near plane), extrapolated. */
+    float a_point[4];
+    float b_point[4];
+    btbh_volume_transform(inverse, ndc[0], ndc[1], 0.0f, 1.0f, a_point);
+    btbh_volume_transform(inverse, ndc[0], ndc[1], 0.5f, 1.0f, b_point);
+    float origin[3];
+    float way[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        origin[axis] = a_point[axis] / a_point[3];
+        way[axis] = b_point[axis] / b_point[3] - origin[axis];
+    }
+    const float origin_depth = btbh_volume_view_depth(view_projection, origin);
+    const float end[3] = {origin[0] + way[0], origin[1] + way[1], origin[2] + way[2]};
+    const float step = btbh_volume_view_depth(view_projection, end) - origin_depth;
+    double old_error = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        const double old = (double)(origin[axis] + way[axis] * ((90.0f - origin_depth) / step));
+        old_error += (old - exact[axis]) * (old - exact[axis]);
+    }
+    old_error = sqrt(old_error);
+    /* (The float matrix's own rounding leaves millimetres.) */
+    assert(error < 5.0e-3 && error < old_error);
+    /* The slices: a drifting near plane keeps the history, a real change doesn't. */
+    const float a[3] = {0.1f, 24.0f, 2.74f};
+    const float b[3] = {0.1f * (1.0f + 3.0e-6f), 24.0f, 2.74f * (1.0f - 2.0e-6f)};
+    const float c[3] = {0.2f, 24.0f, 2.74f};
+    assert(btbh_volume_same_slices(a, a) && btbh_volume_same_slices(a, b) && !btbh_volume_same_slices(a, c));
+    /* The owner rule: two complementary halves share no pixel and leave none, also on the line. */
+    const float first[4] = {-0.877582562f * 320.0f, -0.479425539f * 180.0f, 0.877582562f * 160.0f + 0.479425539f * 90.0f,
+        1.0f};
+    const float second[4] = {-first[0], -first[1], -first[2], 0.0f};
+    uint32_t shared = 0u;
+    uint32_t neither = 0u;
+    for (uint32_t y = 0u; y < 180u; ++y) {
+        for (uint32_t x = 0u; x < 320u; ++x) {
+            const float u = ((float)x + 0.5f) / 320.0f;
+            const float v = ((float)y + 0.5f) / 180.0f;
+            const bool one = btbh_volume_owner_keeps(first, u, v);
+            const bool two = btbh_volume_owner_keeps(second, u, v);
+            shared += one && two ? 1u : 0u;
+            neither += !one && !two ? 1u : 0u;
+        }
+    }
+    const float on_line[4] = {1.0f, 0.0f, -0.5f, 1.0f};
+    const float on_line_second[4] = {-1.0f, 0.0f, 0.5f, 0.0f};
+    assert(shared == 0u && neither == 0u);
+    assert(btbh_volume_owner_keeps(on_line, 0.5f, 0.3f) && !btbh_volume_owner_keeps(on_line_second, 0.5f, 0.3f));
+    const float everyone[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    assert(btbh_volume_owner_keeps(everyone, 0.1f, 0.9f));
+    /* The IN_VOLUMES colour: through (S, T) by blend; made up for the composite's media behind. */
+    const float colour[3] = {0.8f, 0.4f, 0.2f};
+    const float own[4] = {0.1f, 0.2f, 0.3f, 0.5f};
+    const float nothing[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float behind[4] = {0.15f, 0.25f, 0.35f, 0.4f};
+    float out[3];
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ALPHA, colour, 0.6f, own, nothing, out);
+    assert(fabsf(out[0] - 0.5f) < 1.0e-6f && fabsf(out[2] - 0.4f) < 1.0e-6f);
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_PREMULTIPLIED, colour, 0.6f, own, nothing, out);
+    assert(fabsf(out[0] - (0.4f + 0.06f)) < 1.0e-6f);
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ADDITIVE, colour, 0.6f, own, nothing, out);
+    assert(fabsf(out[1] - 0.2f) < 1.0e-6f);
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_NONE, colour, 0.6f, own, behind, out);
+    assert(out[0] == colour[0]);
+    /* Made up: over any opaque value, blending by alpha and laying behind on top gives the colour through own over the
+       opaque value through behind. */
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ALPHA, colour, 0.6f, own, behind, out);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float opaque = 0.7f;
+        const float shown = (out[channel] * 0.6f + opaque * 0.4f) * behind[3] + behind[channel];
+        const float wanted = (colour[channel] * own[3] + own[channel]) * 0.6f + (opaque * behind[3] + behind[channel]) * 0.4f;
+        assert(fabsf(shown - wanted) < 1.0e-5f);
+    }
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ADDITIVE, colour, 1.0f, own, behind, out);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float opaque = 0.7f;
+        const float shown = (out[channel] + opaque) * behind[3] + behind[channel];
+        const float wanted = colour[channel] * own[3] + opaque * behind[3] + behind[channel];
+        assert(fabsf(shown - wanted) < 1.0e-5f);
+    }
+    /* The new flag is known. */
+    BTBHGPUSceneVolumes volumes;
+    memset(&volumes, 0, sizeof(volumes));
+    volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
+    volumes.far_distance = 10.0f;
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT;
+    char message[256];
+    message[0] = '\0';
+    assert(btbh_volume_check(&volumes, message, sizeof(message)));
+    printf("second pass: the ray from the camera 500 out %.4f units off at 90 deep (the first build's two points by the "
+           "near plane: %.4f); slices within a thousandth keep the history; complementary halves share and leave no "
+           "pixel; the IN_VOLUMES colour by blend and made up for the composite\n", error, old_error);
+}
+
 static void check_halves(void) {
     const float values[] = {0.0f, 1.0f, 0.1f, 0.333333f, 65504.0f, 6.1e-5f, 1.0e-6f, -2.5f, 1234.567f};
     for (size_t index = 0u; index < sizeof(values) / sizeof(values[0]); ++index) {
@@ -631,6 +790,7 @@ int main(void) {
     check_integration();
     check_analytic();
     check_halves();
+    check_second_pass();
     printf("volumes test passed\n");
     return 0;
 }

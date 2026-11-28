@@ -695,6 +695,9 @@ void btbh_gpu_window_scene_volume_blocks(
 /* For the smokes: the window's scene colour target (the HDR picture before the post chain; after a frame, the opaque and
    transparent passes' result where neither the SSAO resolve nor the radiance cascades ran) and its format. */
 SDL_GPUTexture *btbh_gpu_window_scene_color_texture(BTBHGPUWindow *window, SDL_GPUTextureFormat *format);
+/* RFC 0019, for the smokes: the HDR composite's target (RGBA16F at the render size; after a frame whose composite ran,
+   its picture, where no later post stage wrote it). */
+SDL_GPUTexture *btbh_gpu_window_scene_post_texture(BTBHGPUWindow *window);
 /* RFC 0019: btbh_gpu_texture_destroy's: drops the window's volume fields that name the texture. */
 void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPUTexture *texture);
 /* RFC 0020 (the cover, since 0.18.0), for the smokes: the window's opaque targets the screen-space passes read, at the

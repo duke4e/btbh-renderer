@@ -338,6 +338,13 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_volume_apply.frag|fragment"
         "production_volume_apply_reactive.frag|fragment"
         "production_volume_analytic.frag|fragment"
+        "production_hdr_composite_volumes.frag|fragment"
+        "production_hdr_composite_distort_volumes.frag|fragment"
+        "production_hdr_composite_distort_reactive_volumes.frag|fragment"
+        "production_particle_lit_volumes.frag|fragment"
+        "production_particle_lit_2d_shadows_volumes.frag|fragment"
+        "production_particle_lit_unshadowed_volumes.frag|fragment"
+        "production_model_unlit_volumes.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -530,12 +537,27 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hdr_composite.frag.hlsl"
             )
         endif()
+        # RFC 0019: the volumes variants (the composite's, the lit particle's, the fast unlit shader's) are their source
+        # with a define, and the volumes' helpers; the analytic tier's shared helpers.
+        if(_shader_name MATCHES "^(production_[a-z0-9_]+)_volumes\\.frag$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_analytic.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_in.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hdr_composite.frag.hlsl"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_particle_lit.frag.hlsl"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model_unlit.frag.hlsl"
+            )
+        endif()
         # RFC 0019: the volumes' helpers, and the reactive apply's source.
         if(_shader_name MATCHES "^production_volume_")
             list(
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_analytic.hlsli"
             )
         endif()
         if(_shader_name STREQUAL "production_volume_apply_reactive.frag")

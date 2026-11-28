@@ -496,5 +496,13 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     scatter_output[id] = float4(lit, medium.extinction);
     emission_output[id] = float4(medium.emission, medium.local_extinction);
-    visibility_output[id] = float4(visibility, 0.0f, 0.0f, 1.0f);
+    // The kept visibility dithered by half a level of RGBA8 (a hash of the froxel and the frame), so that a history
+    // blended by a small temporal_blend reaches its value on average instead of stalling short of it by the rounding.
+    float kept = visibility;
+    if ((controls.z & VOLUME_CONTROL_NO_TEMPORAL) == 0u)
+    {
+        const uint hash = volume_hash3(int3(id) + int3(controls.w, controls.w * 7u, controls.w * 13u));
+        kept = saturate(visibility + ((float)(hash >> 8) * (1.0f / 16777216.0f) - 0.5f) * (1.0f / 255.0f));
+    }
+    visibility_output[id] = float4(kept, 0.0f, 0.0f, 1.0f);
 }

@@ -29,6 +29,10 @@ cbuffer ApplyUniforms : register(b0, space3)
     float4 depth;
     // x the reactive mask's scale
     float4 controls;
+    // The pixels this view's apply owns (btbh_volume_owner_keeps): a u + b v + c (its clip in output pixels at the
+    // pixel's uv), the first view keeping 0 and up, the second only above 0; (0, 0, 0, 1) every pixel. Two views'
+    // halves then share no pixel: the widened hardware clip alone would fog a pixel by the line twice.
+    float4 owner;
 };
 
 struct FragmentInput
@@ -48,6 +52,11 @@ struct FragmentOutput
 FragmentOutput main(FragmentInput input)
 {
     const float2 uv = input.texture_coordinate;
+    const float owned = owner.x * uv.x + owner.y * uv.y + owner.z;
+    if (owner.w > 0.5f ? owned < 0.0f : owned <= 0.0f)
+    {
+        discard;
+    }
     const float stored_depth = depth_texture.SampleLevel(depth_sampler, uv, 0.0f);
     float z = depth.y;
     if (stored_depth < 0.99999f)

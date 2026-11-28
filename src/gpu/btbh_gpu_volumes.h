@@ -122,6 +122,7 @@ typedef struct BTBHVolumeApplyUniforms {
     uint32_t grid[4];
     float depth[4];                      /* near, far, the curve's constant, the opacity cap (resolved) */
     float controls[4];                   /* reactive_scale, 0, 0, 0 */
+    float owner[4];                      /* the pixels this view's apply owns (btbh_volume_owner_keeps) */
 } BTBHVolumeApplyUniforms;
 
 /* The analytic tier's block (production_volume_analytic.frag). */
@@ -138,7 +139,31 @@ typedef struct BTBHVolumeAnalyticUniforms {
     float sun_color[4];
     float sky[4];
     uint32_t controls[4];                /* noise octaves, 0, 0, 0 */
+    float owner[4];                      /* the analytic apply's pixels (btbh_volume_owner_keeps); unread elsewhere */
 } BTBHVolumeAnalyticUniforms;
+
+/* BTBHVolumeInUniforms.frame[0], the IN_VOLUMES variants' mode (production_volume_in.hlsli's VOLUME_IN_*), and [1] the
+   batch's blend as they take it. */
+enum {
+    BTBH_VOLUME_IN_NONE = 0,
+    BTBH_VOLUME_IN_GRID = 1,
+    BTBH_VOLUME_IN_ANALYTIC = 2,
+    BTBH_VOLUME_IN_COMPOSITE = 3,
+    BTBH_VOLUME_IN_BLEND_ALPHA = 0,
+    BTBH_VOLUME_IN_BLEND_PREMULTIPLIED = 1,
+    BTBH_VOLUME_IN_BLEND_ADDITIVE = 2,
+    BTBH_VOLUME_IN_BLEND_NONE = 3
+};
+
+/* The IN_VOLUMES variants' block, the view's (production_volume_in.hlsli; fragment slot 2): the mode, the blend, the
+   grid's slices; the grid's near, far and curve's constant; 1 / the render size and the opacity cap; and the analytic
+   media (their inverse_view_projection and camera in every mode). */
+typedef struct BTBHVolumeInUniforms {
+    uint32_t frame[4];
+    float grid[4];
+    float pixel[4];
+    BTBHVolumeAnalyticUniforms analytic;
+} BTBHVolumeInUniforms;
 
 /* ---- Small helpers ---- */
 
@@ -434,7 +459,8 @@ static inline bool btbh_volume_check(const BTBHGPUSceneVolumes *volumes, char *m
             return false;
         }
     }
-    const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT;
+    const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
+        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_BEFORE_TRANSPARENT;
     const char *problem = NULL;
     if (volumes->quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT) {
         problem = "quality is unknown";
@@ -595,32 +621,60 @@ static inline float btbh_volume_camera_near(const float inverse_view_projection[
     return btbh_volume_view_depth(view_projection, p);
 }
 
-/* A grid column's ray: a world point at ndc depth 0 and one at 0.5, and their view depths. */
+/* Whether two frames' slices are the same for the history (near, far, the curve's constant): within a relative 1e-3,
+   so that a near plane taken from the camera (near_distance 0), whose last bits drift as the camera moves, keeps the
+   history; a real change of the near plane or the range is far larger. */
+static inline bool btbh_volume_same_slices(const float a[3], const float b[3]) {
+    for (int index = 0; index < 3; ++index) {
+        const float scale = fabsf(a[index]) > fabsf(b[index]) ? fabsf(a[index]) : fabsf(b[index]);
+        if (!(fabsf(a[index] - b[index]) <= 1.0e-3f * scale)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A grid column's ray from the camera: origin the camera (the inverse's third column, clip (0, 0, 1, 0)), direction the
+   unit way to the column's point on the far plane (ndc depth 1; with an infinite far plane the inverse's direction),
+   origin_depth its view depth (0) and depth_step the view depth gained per unit along it. Built from the camera and a
+   far point rather than from two points by the near plane, so that a point far along it carries no extrapolated
+   error (the review's: centimetres at 90 units with the camera 500 out). */
 typedef struct BTBHVolumeRay {
     float origin[3];
-    float direction[3];     /* to the 0.5 point */
+    float direction[3];     /* unit length */
     float origin_depth;
-    float depth_step;       /* the view depth gained along direction */
+    float depth_step;       /* the view depth gained per unit along direction */
 } BTBHVolumeRay;
 
 static inline bool btbh_volume_ray(const float inverse_view_projection[16], const float view_projection[16],
     float ndc_x, float ndc_y, BTBHVolumeRay *ray) {
-    float a[4];
-    float b[4];
-    btbh_volume_transform(inverse_view_projection, ndc_x, ndc_y, 0.0f, 1.0f, a);
-    btbh_volume_transform(inverse_view_projection, ndc_x, ndc_y, 0.5f, 1.0f, b);
-    if (a[3] == 0.0f || b[3] == 0.0f) {
+    float c[4];
+    float f[4];
+    btbh_volume_transform(inverse_view_projection, 0.0f, 0.0f, 1.0f, 0.0f, c);
+    btbh_volume_transform(inverse_view_projection, ndc_x, ndc_y, 1.0f, 1.0f, f);
+    if (c[3] == 0.0f) {
         return false;
     }
     for (int axis = 0; axis < 3; ++axis) {
-        ray->origin[axis] = a[axis] / a[3];
-        ray->direction[axis] = b[axis] / b[3] - ray->origin[axis];
+        ray->origin[axis] = c[axis] / c[3];
     }
+    float direction[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        direction[axis] = fabsf(f[3]) > 1.0e-20f ? f[axis] / f[3] - ray->origin[axis] : f[axis];
+    }
+    const float length = sqrtf(btbh_volume_dot3(direction, direction));
+    if (!(length > 0.0f)) {
+        return false;
+    }
+    float row[3] = {view_projection[3], view_projection[7], view_projection[11]};
+    float step = (row[0] * direction[0] + row[1] * direction[1] + row[2] * direction[2]) / length;
+    const float sign = step < 0.0f ? -1.0f : 1.0f;
+    for (int axis = 0; axis < 3; ++axis) {
+        ray->direction[axis] = sign * direction[axis] / length;
+    }
+    step *= sign;
     ray->origin_depth = btbh_volume_view_depth(view_projection, ray->origin);
-    const float end[3] = {
-        ray->origin[0] + ray->direction[0], ray->origin[1] + ray->direction[1], ray->origin[2] + ray->direction[2],
-    };
-    ray->depth_step = btbh_volume_view_depth(view_projection, end) - ray->origin_depth;
+    ray->depth_step = step;
     return ray->depth_step > 1.0e-12f;
 }
 
@@ -1304,6 +1358,34 @@ static inline void btbh_volume_lookup(const float depth[4], uint32_t depth_count
     const float boundary = q > 1.0f ? q : 1.0f;
     *w = (boundary - 0.5f) / (float)depth_count;
     *share = q < 1.0f ? q : 1.0f;
+}
+
+/* The pixels a view's apply owns: owner = (a, b, c, first) for the view's half a u + b v + c (its clip in output pixels
+   at the pixel's uv); the first view (or a lone one) keeps 0 and up, the second only above 0, so two complementary
+   halves share no pixel and leave none (production_volume_apply.frag; the hardware clip, widened by a quarter pixel,
+   only bounds the triangle). (0, 0, 0, 1): every pixel. */
+static inline bool btbh_volume_owner_keeps(const float owner[4], float u, float v) {
+    const float d = owner[0] * u + owner[1] * v + owner[2];
+    return owner[3] > 0.5f ? d >= 0.0f : d > 0.0f;
+}
+
+/* The colour an IN_VOLUMES fragment writes (production_volume_in.hlsli's volume_in_colour): seen through own (S, T in
+   front of it) and made up for behind (what the composite lays on the pixel afterwards; (0, 0, 0, 1) otherwise), by
+   its blend: straight alpha colour * T + S, premultiplied colour * T + alpha * S, additive colour * T, none as it is. */
+static inline void btbh_volume_in_colour(uint32_t blend, const float colour[3], float alpha, const float own[4],
+    const float behind[4], float out[3]) {
+    const float inverse = 1.0f / (behind[3] > 1.0e-4f ? behind[3] : 1.0e-4f);
+    for (int channel = 0; channel < 3; ++channel) {
+        if (blend == BTBH_VOLUME_IN_BLEND_ALPHA) {
+            out[channel] = (colour[channel] * own[3] + own[channel] - behind[channel]) * inverse;
+        } else if (blend == BTBH_VOLUME_IN_BLEND_PREMULTIPLIED) {
+            out[channel] = (colour[channel] * own[3] + alpha * (own[channel] - behind[channel])) * inverse;
+        } else if (blend == BTBH_VOLUME_IN_BLEND_ADDITIVE) {
+            out[channel] = colour[channel] * own[3] * inverse;
+        } else {
+            out[channel] = colour[channel];
+        }
+    }
 }
 
 /* The opacity cap: (S, T) scaled so that 1 - T is at most cap. */

@@ -1,0 +1,193 @@
+// Lit volumes (RFC 0019): the analytic tier's media along one eye ray, for the shaders that evaluate it per pixel
+// (production_volume_analytic.frag, the HDR composite's volumes variants) and per fragment (the IN_VOLUMES variants of
+// the lit particle and the fast unlit shaders). btbh_gpu_volumes.h's btbh_volume_analytic is the reference.
+//
+// The includer declares, before including this (and after production_volume.hlsli):
+// - the field textures volume_field0_texture, volume_field0_previous_texture, volume_field1_texture,
+//   volume_field1_previous_texture (Texture2D<float4>) and their samplers (..._sampler);
+// - in one of its cbuffers, btbh_gpu_volumes.h's BTBHVolumeAnalyticUniforms under these names:
+//   float4x4 volume_inverse_view_projection; float4 volume_camera_cap (xyz the camera, w the opacity cap);
+//   float4 volume_range (near, far); float4 volume_global_albedo_density; float4 volume_global_emission_g;
+//   float4 volume_height (density, base, falloff, 1 with GLOBAL_UNLIT); float4 volume_scales (x the sky's);
+//   VolumeField volume_fields[2]; float4 volume_sun_direction_energy; float4 volume_sun_color; float4 volume_sky;
+//   uint4 volume_controls (x the noise octaves).
+
+#ifndef PRODUCTION_VOLUME_ANALYTIC_HLSLI
+#define PRODUCTION_VOLUME_ANALYTIC_HLSLI
+
+float volume_analytic_texel(uint index, bool previous, float2 uv)
+{
+    float4 texel;
+    if (index == 0u)
+    {
+        texel = previous
+            ? volume_field0_previous_texture.SampleLevel(volume_field0_previous_sampler, uv, 0.0f)
+            : volume_field0_texture.SampleLevel(volume_field0_sampler, uv, 0.0f);
+    }
+    else
+    {
+        texel = previous
+            ? volume_field1_previous_texture.SampleLevel(volume_field1_previous_sampler, uv, 0.0f)
+            : volume_field1_texture.SampleLevel(volume_field1_sampler, uv, 0.0f);
+    }
+    return volume_channel(texel, volume_fields[index].info.x);
+}
+
+float volume_analytic_field_value(uint index, float2 uv)
+{
+    const VolumeField field = volume_fields[index];
+    float value = 1.0f;
+    if (field.info.z != 0u)
+    {
+        value = volume_analytic_texel(index, false, uv);
+        if (field.info.w != 0u)
+        {
+            const float previous = volume_analytic_texel(index, true, uv);
+            value = previous + (value - previous) * field.misc.z;
+        }
+    }
+    if ((field.info.y & VOLUME_FIELD_INVERT) != 0u)
+    {
+        value = 1.0f - value;
+    }
+    return value;
+}
+
+// One eye ray: its direction, the distance a unit of view depth covers along it, where the media start (view depth
+// near), and each ALONG_VIEW field's density times its texel and noise (read once where the ray meets the anchor plane,
+// so the same for every depth on the ray; -1: the field takes no part).
+struct VolumeAnalyticRay
+{
+    bool valid;
+    float3 direction;
+    float per_depth;
+    float3 start;
+    float field_density[2];
+};
+
+// The ray through `ray_point`, a world point beyond the camera at view depth `z` (any point of the ray).
+VolumeAnalyticRay volume_analytic_ray(float3 ray_point, float z)
+{
+    VolumeAnalyticRay ray;
+    ray.valid = false;
+    ray.direction = float3(0.0f, -1.0f, 0.0f);
+    ray.per_depth = 1.0f;
+    ray.start = volume_camera_cap.xyz;
+    ray.field_density[0] = -1.0f;
+    ray.field_density[1] = -1.0f;
+    const float3 camera = volume_camera_cap.xyz;
+    float3 direction = ray_point - camera;
+    const float point_distance = length(direction);
+    if (!(point_distance > 0.000001f) || !(z > 0.0f))
+    {
+        return ray;
+    }
+    ray.valid = true;
+    ray.direction = direction / point_distance;
+    ray.per_depth = point_distance / z;
+    ray.start = camera + ray.direction * (volume_range.x * ray.per_depth);
+    [unroll]
+    for (uint index = 0u; index < 2u; ++index)
+    {
+        const VolumeField field = volume_fields[index];
+        if (!(field.albedo_density.w > 0.0f) || (field.info.y & VOLUME_FIELD_ALONG_VIEW) == 0u)
+        {
+            continue;
+        }
+        const float2 xz = volume_field_point(field, camera, ray_point);
+        float2 field_uv;
+        if (!volume_field_uv(field, xz, field_uv))
+        {
+            continue;
+        }
+        const float value = volume_analytic_field_value(index, field_uv);
+        const float noise = volume_noise_factor(field.noise.w, field.misc.x, field.noise.xyz,
+            float3(xz.x, field.misc.y, xz.y), volume_controls.x);
+        ray.field_density[index] = field.albedo_density.w * value * noise;
+    }
+    return ray;
+}
+
+// (S rgb, T) on the ray from view depth near to `z` (capped at far), the opacity capped: each medium's colour flat (its
+// emission, plus when lit its albedo times the sky and the unshadowed sun through its phase).
+float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
+{
+    if (!ray.valid)
+    {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    const float end = min(z, volume_range.y);
+    if (!(end > volume_range.x))
+    {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    const float length_along = (end - volume_range.x) * ray.per_depth;
+    float optical[3];
+    optical[0] = volume_global_albedo_density.w * length_along +
+        volume_height_integral(volume_height, ray.start.y, ray.direction.y, length_along);
+    [unroll]
+    for (uint index = 0u; index < 2u; ++index)
+    {
+        optical[index + 1u] = ray.field_density[index] >= 0.0f
+            ? ray.field_density[index] *
+                volume_profile_integral(volume_fields[index], ray.start.y, ray.direction.y, length_along)
+            : 0.0f;
+    }
+    const float total = optical[0] + optical[1] + optical[2];
+    if (!(total > 0.0f))
+    {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    const float sun_length = length(volume_sun_direction_energy.xyz);
+    const float3 sun_travel =
+        sun_length > 0.00000001f ? volume_sun_direction_energy.xyz / sun_length : float3(0.0f, -1.0f, 0.0f);
+    const float sun_cos = dot(sun_travel, -ray.direction);
+    float3 colour = 0.0f;
+    [unroll]
+    for (uint medium = 0u; medium < 3u; ++medium)
+    {
+        const float3 albedo =
+            medium == 0u ? volume_global_albedo_density.xyz : volume_fields[medium - 1u].albedo_density.xyz;
+        const float4 emission_g = medium == 0u ? volume_global_emission_g : volume_fields[medium - 1u].emission_g;
+        const bool lit = medium == 0u
+            ? volume_height.w < 0.5f
+            : (volume_fields[medium - 1u].info.y & VOLUME_FIELD_UNLIT) == 0u;
+        float3 medium_colour = emission_g.xyz;
+        if (lit)
+        {
+            float3 light = volume_sky.rgb * volume_scales.x;
+            if (sun_length > 0.00000001f && volume_sun_direction_energy.w > 0.0f)
+            {
+                light += volume_sun_color.rgb *
+                    (volume_sun_direction_energy.w * volume_phase(emission_g.w, sun_cos) * VOLUME_INVERSE_PI);
+            }
+            medium_colour += albedo * light;
+        }
+        colour += optical[medium] * medium_colour;
+    }
+    const float transmittance = exp(-total);
+    return volume_cap(float4((1.0f - transmittance) * colour / total, transmittance), volume_camera_cap.w);
+}
+
+// A pixel's ray from its opaque depth (ndc depth stored_depth; the background, 1: the ray at ndc depth 0.5, to far):
+// the ray's point and that point's view depth.
+void volume_analytic_pixel_point(float2 uv, float stored_depth, out float3 ray_point, out float z)
+{
+    const float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    if (stored_depth < 0.99999f)
+    {
+        const float4 world = mul(volume_inverse_view_projection, float4(ndc, stored_depth, 1.0f));
+        ray_point = world.xyz / world.w;
+        z = abs(1.0f / world.w);
+    }
+    else
+    {
+        const float4 world = mul(volume_inverse_view_projection, float4(ndc, 0.5f, 1.0f));
+        ray_point = world.xyz / world.w;
+        const float point_depth = abs(1.0f / world.w);
+        ray_point = volume_camera_cap.xyz + (ray_point - volume_camera_cap.xyz) * (volume_range.y / point_depth);
+        z = volume_range.y;
+    }
+}
+
+#endif
