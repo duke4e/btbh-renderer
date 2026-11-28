@@ -304,6 +304,34 @@ static inline bool btbh_volume_counts(const BTBHGPUSceneVolume *volume) {
     return volume->density > 0.0f || (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) != 0u;
 }
 
+/* ---- What shows (since 0.19.1: the empty frame, btbh_gpu.h's btbh_gpu_window_scene_set_volumes) ---- */
+
+/* A local volume that shows where it reaches a grid: a density, and not CLEARS (a clearing only thins the global medium
+   and the fields; its density and emission are ignored). */
+static inline bool btbh_volume_shows(const BTBHGPUSceneVolume *volume) {
+    return volume->density > 0.0f && (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) == 0u;
+}
+
+/* Whether a setting's global medium or fields show anything at a quality, wherever the views look: a global or height
+   fog density, or a field with a density (with a texture or without one, a slab; whatever its texture holds, wherever
+   its world_rect lies); at QUALITY_ANALYTIC only an ALONG_VIEW field (the tier draws no other). Every medium emits
+   density times its emission, so without a density its emission shows nothing either. A frame is empty when these show
+   nothing and no local volume that shows (btbh_volume_shows) reaches a view's grid (at QUALITY_ANALYTIC none counts:
+   the tier draws no local volume). */
+static inline bool btbh_volume_media_show(const BTBHGPUSceneVolumes *volumes, uint8_t quality) {
+    if (volumes->global_density > 0.0f || volumes->height_density > 0.0f) {
+        return true;
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        const BTBHGPUSceneVolumeField *field = &volumes->fields[index];
+        if (field->density > 0.0f && (quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW ||
+                (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) != 0u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static inline bool btbh_volume_check_one(const BTBHGPUSceneVolume *volume, uint32_t index, char *message,
     size_t capacity) {
     const struct {

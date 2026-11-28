@@ -704,6 +704,10 @@ void btbh_gpu_window_scene_volume_blocks(
     const struct BTBHVolumeAnalyticUniforms **analytic,
     const struct BTBHVolumeRecord **records
 );
+/* RFC 0019 (since 0.19.1), for the smokes: the volume passes (each view's froxel and integrate passes, the apply or the
+   analytic pass) the window's last frame encoded; 0 on a frame that drew none, an empty one included, and where the
+   window has no runtime. */
+uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window);
 /* For the smokes: the window's scene colour target (the HDR picture before the post chain; after a frame, the opaque and
    transparent passes' result where neither the SSAO resolve nor the radiance cascades ran) and its format. */
 SDL_GPUTexture *btbh_gpu_window_scene_color_texture(BTBHGPUWindow *window, SDL_GPUTextureFormat *format);

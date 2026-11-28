@@ -6,13 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.19.1: Be The Bullet Hell v2's small asks (a patch on 0.19.0; when 0.19.0 is cut, these entries become [0.19.1])
-From v2's tests of 0.17.0 and 0.18.0, on `feature/0.19.1-small-asks` (from `release/0.19.0`). All additive and opt-in:
-a game that uses none of it draws byte for byte as 0.19.0, and no struct changes size (the HDR state's new bytes take
-its first reserved word, the scene report's count its tail padding). Rust bindings: `BTBHGPUWindowHDRState.reserved`
-is `[u32; 4]` now (was 5), after the new bytes, and a host built against 0.19.0's header sees its first reserved word
-non-zero once the state changes (those bytes are `change_cause` and `overrides`); `BTBHGPUSceneReport` gains a field at
-its end.
+### 0.19.1: Be The Bullet Hell v2's small asks and the volumes' empty frames (a patch on 0.19.0; when 0.19.0 is cut, these entries become [0.19.1])
+From v2's tests of 0.17.0 and 0.18.0, on `feature/0.19.1-small-asks` (from `release/0.19.0`), and of 0.19.0's volumes,
+on `feature/0.19.1-empty-volumes` (from the small asks). All additive and opt-in but the volumes' empty frames, which
+apply to every game with volumes on: on a frame with nothing to draw `IN_VOLUMES` batches now draw as without volumes
+(they differed by a few pixels), the volume report says `EMPTY` with quality `OFF` (it said `NONE` with the asked
+quality, or `ORTHOGRAPHIC` where nothing could show), and the grid's history is kept through the empty stretch for up
+to 60 frames (0.19.0 kept it converged by running the grid; past 60 frames it now restarts). A game that uses none of it
+draws byte for byte as 0.19.0, and no struct changes size (the HDR state's new bytes take its first reserved word, the
+scene report's count its tail padding, the volume report's empty frame a new fallback value). Rust bindings:
+`BTBHGPUWindowHDRState.reserved` is `[u32; 4]` now (was 5), after the new bytes, and a host built against 0.19.0's
+header sees its first reserved word non-zero once the state changes (those bytes are `change_cause` and `overrides`);
+`BTBHGPUSceneReport` gains a field at its end.
 
 #### Added
 - **HDR: the cause of the last change** (`BTBH_GPU_HAS_HDR_CHANGE_CAUSE`, RFC 0017 as built item 24):
@@ -40,8 +45,51 @@ its end.
   nothing new; a present's report has 0. Counted per thread. With `BTBH_GPU_LOG_LAZY_CREATION=1` a prewarm prints each
   creation (`BTBH_GPU_PREWARM_MADE kind=... ms=...`, named as the lazy creation log names it, kept in no window's log)
   and the counts by kind (`BTBH_GPU_PREWARM call=... made=...`).
+- **Lit volumes: `BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY`** (4, `BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY`, RFC 0019 item
+  15): the volume report of an empty frame (below): quality `OFF`, no grid or view, every volume in `volumes_culled`,
+  `history_reset` 0, and `cpu_encode_milliseconds` what finding it empty took (about 0.0001 ms; at most 0.004 in the
+  smoke). On the `DEVICE` fallback, where `ANALYTIC` can't draw what the setting would show at the asked quality (local
+  volumes, fields not along the view), it keeps `DEVICE` with quality `ANALYTIC` and `view_count` 0. The report is
+  still 32 bytes.
+- **The volumes bench** takes `BTBH_VOLUMES_BENCH_SET=empty` (the quality, near and far alone) and `typical` (height fog
+  and six local volumes), and prints the "on" frames' CPU encode, apart for the frames whose history started afresh,
+  the run's very first one, and how many were empty. `BTBH_VOLUMES_BENCH_FIRST=<trials>` measures a new grid's first 8
+  frames after a prewarm instead: each one's CPU encode and the process's local video memory (DXGI on Windows);
+  `BTBH_VOLUMES_BENCH_FIRST_WAIT=<n>` waits for the GPU every n frames, as a visible window's frames in flight do.
 
 #### Changed
+- **Lit volumes: an empty frame runs no volume pass** (asked for by Be The Bullet Hell v2, which keeps its volumes on
+  through stages without fog; RFC 0019 item 15). A frame is empty when its setting, at the quality the frame runs, has
+  no `global_density`, no `height_density`, no field with a `density` (with a texture or without one, a slab; at
+  `ANALYTIC` no `ALONG_VIEW` one) and no local volume with a density, not `CLEARS`, that reaches a view's grid (none
+  counts at `ANALYTIC`). Emission is per unit of density and a clearing only thins the global medium and the fields, so
+  neither shows alone. The frame skips the froxel, integrate, apply (and reactive apply) and analytic passes and draws
+  as a frame without volumes, to the byte, `IN_VOLUMES` batches included: they draw with their plain pipelines, which
+  every frame with volumes (and the prewarm) makes anyway, so frames switching between empty and drawn make nothing
+  and no shader changes. What the setting made stays (an empty frame makes it as a drawn one would, so a prewarm with
+  an empty setting covers the drawn frames of its quality). The grid's history (the sun's visibility, which doesn't
+  depend on the medium) is kept through the empty stretch and reprojected by the first frame that draws, as close to
+  0.19.0 (which ran the grid and kept it converged) as costs nothing; past 60 empty frames in a row, or across a camera
+  cut on one, that frame starts afresh (`history_reset` 1). A setting with no density anywhere isn't packed; views with
+  no slices (near past far) and only local volumes are empty too. The decision is the frame's: a split with something
+  in one view draws both grids.
+- **The volume report's `cpu_encode_milliseconds` leaves out the cost log's wait** (RFC 0019 item 16): with
+  `BTBH_GPU_COST_LOG=1` a split frame's figure took in the submit and wait the log makes after the grids' passes (0.2
+  ms at 4K High where the CPU took 0.02).
+
+#### Fixed
+- **Lit volumes: the grids are written without cycling** (a 0.19.0 bug, RFC 0019 item 17). The froxel and integrate
+  passes wrote the grid textures (scatter, emission, the visibility being written, integrated, local) and the upload
+  wrote the records' buffer with `cycle` true, so SDL made a copy of each whenever the last frame still held it, on a
+  grid's second and later frames, and kept them all: one more grid a frame in flight (`HIGH`: up to another 31.6 MiB a
+  view at two frames in flight; more in a flow SDL doesn't throttle).
+  They are now written with `cycle` false: SDL orders each write after the reads before it (on Vulkan with the same
+  barrier it gave a cycled write, so the GPU's time is the same; on Metal the textures are hazard-tracked), and the
+  history's ping-pong never reads and writes one texture in a pass. The records go up through four transfer buffers in
+  turn (more than the 3 frames in flight SDL allows a window its swapchain throttles, made by the ensure and the
+  prewarm), so that such frames make none; a hidden or minimized window's frames aren't throttled, and there a slot
+  may still be in flight, so each is mapped with `cycle` true and SDL then makes a 32 KiB copy. The volumes' memory is
+  now what 0.19.0 stated (36 bytes a froxel a view, `HIGH` 31.6 MiB), plus 96 KiB for the three more transfer buffers.
 - **Cover bits on batches that can't take a cover are ignored, not refused** (RFC 0020 item 13): a lit particle, a
   refracting batch and a batch the fast unlit shader would draw (both bits included) draw, join runs and prewarm as
   without them, so a fast unlit kind may inherit a template's bit (its prewarm failed). Both bits on a batch that takes
@@ -70,6 +118,14 @@ its end.
   the encode fallback's path, which the smoke checks.
 - **Cover shaders from 0.18.0 or 0.19.0 ignore `BATCH_TINT`** and draw the layer's own colour: the flag reads a field
   those shaders already have, so there is no name to check for.
+- **Lit volumes: a grid's first frames still take 0.25-1 ms of CPU each until SDL has used each of its command buffers
+  for them** (v2's 0.41-0.52 ms, which it read on a history reset; RFC 0019 items 16-17): SDL fills a command buffer's
+  uniform buffers and descriptor pools the first time it encodes these passes, as it does for every pass, so at two
+  frames in flight frames 1 and 2 pay it and frame 3 on takes 0.01-0.05 ms. A reset frame takes 0.03-0.05 ms. Nothing
+  the renderer makes is behind it any more (no copies since the fix above); only a prewarm that encoded the passes in
+  each of SDL's command buffers could take it earlier.
+- **Lit volumes: the empty decision is the whole frame's,** so a split with something to draw in one view runs both
+  views' grids.
 
 #### Measured
 On `feature/0.19.1-small-asks` (Windows, Vulkan, RTX 3070 Ti):
@@ -88,6 +144,45 @@ On `feature/0.19.1-small-asks` (Windows, Vulkan, RTX 3070 Ti):
   prewarm smoke's counts (118 for the first prewarm, 51 of them pipelines; 82 for the target's; 0 for each second
   call and every present); the distortion smoke's split debug view (two 106 x 60 boxes at the top corners, 0 pixels
   outside them different); the order test's run-key cases.
+
+On `feature/0.19.1-empty-volumes` (the same PC):
+- **An empty setting's GPU cost** (the volumes bench, `BTBH_VOLUMES_BENCH_SET=empty`, paired on-off medians, one view /
+  split, under the perf lock): `LOW` at the Deck preset 0.041 / 0.062 ms before, 0.002 / -0.001 after; `HIGH` at 4K
+  High 0.212 / 0.279 before, 0.029 / -0.009 after (noise); `MEDIUM` at 4K 0.140 / 0.147 before, 0.023 / -0.009 after.
+  With the cost log, its `volume_ms` was 0.159 and 0.321 ms (v2's figures: 0.133 and 0.261) and is gone; the whole
+  frame's on-off delta went from 0.034 to 0.002 ms and from 0.149 to -0.005. A typical setting (height fog and six
+  volumes) costs what it did (0.056 and 0.059 ms at the Deck preset, 0.334 and 0.326 at 4K High).
+- **The CPU encode** (one view, medians): empty frames 0.0000 ms (below 0.0001; the smoke's worst 0.004), from 0.013
+  (Deck) and 0.017 (4K High) before, and 0.030 and 0.050 on reset frames; a typical setting 0.012-0.016 steady and
+  0.023-0.044 on reset frames, as before; with the cost log on, 0.036-0.040 instead of 0.10-0.30.
+- **Checks:** `check.ps1` 55/55 (105 shaders) and the Swift suite 306 tests (2 skipped, 0 failures). **Shader
+  bytes:** none differ from 0.19.1's small asks (the three FSR 3 MSL files that change every build aside).
+- **Identity** against 0.16.0's build: plain, shared meshes, no runs and run verify, 421 images a mode, 0 px
+  different, 0 run-verify mismatches; the same four through `present_views`; plain and verify with the cost log and
+  its pass frames (54 frame lines and 8 pass frames each, as before, none with `volume_ms`). The views smoke passes in
+  the four modes, and so do the HDR, distortion, cover and volumes smokes.
+- **The grids without cycling** (the bench's `BTBH_VOLUMES_BENCH_FIRST`, 5 fresh processes a configuration, under the
+  perf lock; before is the renderer with `cycle` true): at two frames in flight, the process's video memory after a new
+  `HIGH` grid's 8 frames grew +70 MiB at frame 2 in every run before (the copies, in a new 64 MiB page) and +6 MiB
+  after; at `LOW` +2 both ways (its copies fit in pages already there). Without the throttle (a hidden window's frames
+  aren't bounded) +334 MiB before and +142 to +208 after at `HIGH` (the rest is other passes' copies). The CPU encode is
+  the same: frames 1-2 0.25-1 ms (SDL's first use of each command buffer), frames 3-8 0.01-0.05 ms. The steady GPU cost
+  of the full setting is unchanged: 0.072 / 0.069 ms at the Deck preset, 0.488 / 0.496 at 4K High (one view), 0.129 /
+  0.133 and 0.842 / 0.850 split (before / after).
+- **The new checks:** the volumes test's definition of what shows; the volumes smoke's empty settings at `LOW`,
+  `MEDIUM`, `HIGH` and `ANALYTIC` (one view, every kind of `IN_VOLUMES` quad, split) against the frame without volumes
+  to the byte (without the skip the quads differed in 10 pixels), reported `EMPTY` with no pass; volumes outside the
+  grids with a clearing inside, and at `ANALYTIC` a volume in view and a field that isn't along the view, are empty;
+  height fog, global fog, a slab, a volume in view and `ANALYTIC`'s along-view field are not; after a prewarm that
+  draws, frames going empty, drawn, empty, drawn, drawn, empty make nothing, and the first drawn frame after an empty
+  one keeps its history; after a prewarm with an empty setting the first drawn frame makes nothing;
+  6 frames of a moving camera with the history (`HIGH`, `IN_VOLUMES` quads) submitted back to back, in flight together,
+  are the same to the byte as the frames waited on one by one, and make nothing after the prewarm. The history over 10
+  empty frames against 0.19.0's path (`BTBH_DEBUG_VOLUMES_NO_EMPTY_SKIP=1`, the empty frames running the grid), the
+  sun through a plate onto a box volume: the next drawn frame differs by 0.00015 on average (0.010 at most) in the HDR
+  picture, where the same frame with its history reset differs by 0.0013 (0.089); 60 empty frames keep the history, 61
+  or a cut drop it. Without storage textures, local volumes alone keep `DEVICE`; views with no slices and only local
+  volumes are empty; the split empty frames carry the `IN_VOLUMES` quads too.
 
 ### Added
 - **Lit volumes** (RFC 0019 phase 1, `BTBH_GPU_SCENE_HAS_VOLUMES`; asked for by Be The Bullet Hell v2 and CHIMERA, after

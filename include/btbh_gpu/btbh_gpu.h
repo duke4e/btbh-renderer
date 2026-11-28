@@ -1405,7 +1405,8 @@ enum {
      * premultiplied colour * T + alpha * S, additive colour * T, multiplied lerp(1, colour, T) (a filter fades into the
      * fog in front of it), S and T the volumes' in-scatter and transmittance between the camera and the fragment, from
      * the view's grid at the fragment's depth, or at QUALITY_ANALYTIC the media in closed form. On
-     * a frame without volumes the bit changes nothing (to the byte); with them the batch draws with the shader's
+     * a frame without volumes (an empty frame of a setting included, since 0.19.1) the bit changes nothing (to the
+     * byte); with them the batch draws with the shader's
      * _volumes variant (production_particle_lit_volumes.frag, its _2d_shadows_volumes and _unshadowed_volumes siblings,
      * production_model_unlit_volumes.frag) on pipelines of its own, which btbh_gpu_window_scene_prewarm makes for a
      * batch with the bit while volumes are set. Refused (the present fails with BTBH_GPU_INVALID_ARGUMENT, naming the
@@ -3876,22 +3877,33 @@ enum {
     BTBH_GPU_SCENE_VOLUME_FALLBACK_NONE = 0,
     BTBH_GPU_SCENE_VOLUME_FALLBACK_DEVICE = 1,         /* no 3D RGBA16F storage texture: ANALYTIC instead of the grid */
     BTBH_GPU_SCENE_VOLUME_FALLBACK_DEBUG_VIEW = 2,     /* the radiance cascades' debug views draw no volumes */
-    BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC = 3    /* a view that isn't perspective drew none */
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_ORTHOGRAPHIC = 3,   /* a view that isn't perspective drew none */
+    /* An empty frame (since 0.19.1, btbh_gpu_window_scene_set_volumes): nothing of the setting showed at the frame's
+       quality, so no volume pass ran (it takes the place of ORTHOGRAPHIC where nothing could show at all). On the
+       DEVICE fallback, where the ANALYTIC tier can't draw what the setting would show at the asked quality (local
+       volumes, fields not along the view), the empty frame says DEVICE, with quality ANALYTIC and view_count 0. */
+    BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY = 4
 };
 
 /* What the window's last scene present drew of its volumes (btbh_gpu_window_scene_volume_report). 32 bytes: quality 0,
    fallback_reason 1, grid_width 2, grid_height 4, grid_depth 6, view_count 8, volumes_drawn 12, volumes_culled 16,
    history_reset 20, cpu_encode_milliseconds 24. */
 typedef struct BTBHGPUSceneVolumeReport {
-    uint8_t quality;            /* what ran: the asked quality, ANALYTIC on a fallback, OFF when none drew */
+    uint8_t quality;            /* what ran: the asked quality, ANALYTIC on a fallback, OFF when none drew (or empty) */
     uint8_t fallback_reason;    /* BTBH_GPU_SCENE_VOLUME_FALLBACK_* */
     uint16_t grid_width;        /* 0 at ANALYTIC and OFF */
     uint16_t grid_height;
     uint16_t grid_depth;
     uint32_t view_count;        /* the views that drew them */
     uint32_t volumes_drawn;     /* local volumes that reached some view's grid (CLEARS ones included) */
-    uint32_t volumes_culled;    /* the others: density 0, outside every view's grid, or at ANALYTIC */
-    uint32_t history_reset;     /* 1 when a view started its history afresh this frame */
+    /* The others: density 0, outside every view's grid, or at ANALYTIC; on a frame that drew none (an empty one
+       included) every one. */
+    uint32_t volumes_culled;
+    /* 1 when a view started its history afresh this frame (after a frame without volumes, say; since 0.19.1 an empty
+       stretch keeps it, up to 60 frames) */
+    uint32_t history_reset;
+    /* The CPU the frame's volumes took to pack and encode (the cost log's waits not included, since 0.19.1); an empty
+       frame's, what finding it empty took (about 0); 0 on other frames that drew none. */
     double cpu_encode_milliseconds;
 } BTBHGPUSceneVolumeReport;
 
@@ -3917,13 +3929,37 @@ typedef struct BTBHGPUSceneVolumeReport {
      frame's at the same place (temporal_blend; reprojected through the view's last camera; outside the last grid, the
      new one alone): its god rays settle over a few frames. Nothing else is kept: the extinction, the emission and every
      other light are this frame's, so a moving or growing volume, a flickering light or a colour change shows at once. A
-     history starts afresh after a frame without volumes, a camera cut (post->temporal_reset, a view's
-     BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET), a change of grid, or of near, far or slice curve by more than a thousandth
-     (a near plane taken from the camera, near_distance 0, keeps it as the camera moves), and always with
-     BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL (no jitter either). The kept visibility is dithered by half a level of its 8
-     bits, so that a small temporal_blend reaches its value on average.
+     history starts afresh after a frame without volumes (an empty frame keeps it, below), a camera cut
+     (post->temporal_reset, a view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET), a change of grid, or of near, far or slice
+     curve by more than a thousandth (a near plane taken from the camera, near_distance 0, keeps it as the camera
+     moves), and always with BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL (no jitter either). The kept visibility is dithered
+     by half a level of its 8 bits, so that a small temporal_blend reaches its value on average.
    - FSR 3: from QUALITY_LOW up, the local volumes' opacity at each pixel times reactive_scale goes into its reactive
      mask (the strongest value written stays).
+   - An empty frame (since 0.19.1, asked for by Be The Bullet Hell v2, which keeps its volumes on through stages without
+     fog) runs none of the volumes' passes (the froxel and integrate passes, the apply pass and its reactive form, the
+     analytic pass) and draws as a frame without volumes, to the byte, IN_VOLUMES batches on their plain pipelines. A
+     frame is empty when its setting, at the quality the frame runs (ANALYTIC on the DEVICE fallback), has:
+     - no global_density and no height_density;
+     - no field with a density, with a texture or without one (a slab); at QUALITY_ANALYTIC no ALONG_VIEW field with
+       one (the tier draws no other). A field with a density counts whatever its texture holds and wherever its
+       world_rect lies;
+     - and no local volume with a density, not CLEARS, that reaches a view's grid (the report's volumes_drawn less the
+       clearings; none does when no view has slices, near past far); at QUALITY_ANALYTIC none counts, the tier drawing
+       no local volume.
+     Emission is emitted per unit of density (density * emission), so a setting without a density shows no emission;
+     a CLEARS volume only thins the global medium and the fields, so it shows nothing on its own. The decision is the
+     frame's: one view with something to draw draws every view's grid. The report says
+     BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY, with quality OFF (DEVICE and ANALYTIC on the device fallback where the
+     setting would show at the asked quality). An empty frame still makes (once) what a frame of its setting that draws
+     makes, so the frame after it makes nothing, and a prewarm with an empty setting covers the frames that draw at its
+     quality and grid; what the setting made (grids, pipelines, buffers) stays through an empty stretch. The grid's
+     history (the sun's visibility, which doesn't depend on the medium) is kept through it too, as 0.19.0, which ran
+     the grid on such frames, kept it converged: the first frame that draws reprojects the last drawn frame's through
+     its camera. Not past 60 empty frames in a row (1 s at 60 Hz: shadows that moved meanwhile would linger in the god
+     rays while it settles), nor across a camera cut on an empty frame; the frame that draws resets it on its own rules
+     above. A setting with nothing that can show anywhere (no density at all, as above) isn't even packed: its CPU is
+     about 0.
    - Needs production_volume_froxel.comp, production_volume_integrate.comp, production_volume_apply.frag,
      production_volume_apply_reactive.frag and production_volume_analytic.frag beside the present's post fragment
      shader, and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader
@@ -3950,8 +3986,9 @@ BTBHGPUResult btbh_gpu_window_scene_set_volumes(
     BTBHGPUSceneReport *report
 );
 
-/* The window's last scene present's volumes (all zero before one, or after a present that drew none). NULL window or
-   report: BTBH_GPU_INVALID_ARGUMENT. */
+/* The window's last scene present's volumes (all zero before one; after a present that drew none, zero but for its
+   fallback_reason and volumes_culled, and an empty frame's cpu_encode_milliseconds). NULL window or report:
+   BTBH_GPU_INVALID_ARGUMENT. */
 BTBHGPUResult btbh_gpu_window_scene_volume_report(
     BTBHGPUWindow *window,
     BTBHGPUSceneVolumeReport *report
@@ -3960,6 +3997,8 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 /* Defined when btbh_gpu_window_scene_set_volumes, btbh_gpu_window_scene_volume_report, their structs and enums and
    BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES exist (RFC 0019 phase 1). */
 #define BTBH_GPU_SCENE_HAS_VOLUMES 1
+/* Defined when an empty frame runs no volume pass and BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY says so (since 0.19.1). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_FALLBACK_EMPTY 1
 
 /* The lazy creation log (since 0.11.0, asked for by Be The Bullet Hell v2): what a window's scene presents, renders to
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls
