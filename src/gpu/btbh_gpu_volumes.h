@@ -91,8 +91,10 @@ typedef struct BTBHVolumeFroxelUniforms {
     float jitter[4];                     /* the sun map's sample offset in froxels (x, y, slice), 0 */
     float global_albedo_density[4];
     float global_emission_g[4];
-    float height[4];                     /* height_density, height_base, height_falloff, 0 */
-    float scales[4];                     /* sky_scale, local_light_scale (resolved), point_light_ceiling, 0 */
+    /* height_density, height_base, height_falloff, the global medium's start (a view depth, since 0.19.1; 0 without) */
+    float height[4];
+    /* sky_scale, local_light_scale (resolved), point_light_ceiling, the global medium's ramp (since 0.19.1; 0: none) */
+    float scales[4];
     BTBHVolumeFieldUniforms fields[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
     float sun_direction_energy[4];       /* the light's travel direction, its energy */
     float sun_color[4];
@@ -131,7 +133,7 @@ typedef struct BTBHVolumeApplyUniforms {
 typedef struct BTBHVolumeAnalyticUniforms {
     float inverse_view_projection[16];
     float camera_position[4];            /* xyz, w the opacity cap (resolved) */
-    float depth[4];                      /* near, far, 0, 0 */
+    float depth[4];                      /* near, far, the global medium's start and ramp (since 0.19.1; 0 without) */
     float global_albedo_density[4];
     float global_emission_g[4];
     float height[4];                     /* density, base, falloff, 1 with GLOBAL_UNLIT */
@@ -1524,9 +1526,28 @@ static inline float btbh_volume_height_integral(const float height[4], float y0,
     return height[0] * expf(e0) * (1.0f - expf(-k * length)) / k;
 }
 
+/* (Since 0.19.1) the ramp's two shares of a segment whose exponent changes by x along it: shares[0] =
+   (1 - e^-x) / x and shares[1] = (1 - e^-x (1 + x)) / x^2, from e = e^-x as the caller computed it. Their closed forms
+   cancel as x nears 0 (the second loses ulp(e) / x^2: 17 % at x = 1e-3 with a correctly rounded exp, and less than
+   nothing with an exp a few ulp off, as Vulkan allows), so below |x| 0.5 they take their series to x^7 (within 2e-7
+   there) and leave e alone; above it an e off by 6 ulp moves them by under 1e-5. */
+#define BTBH_VOLUME_RAMP_SERIES_LIMIT 0.5f
+static inline void btbh_volume_ramp_shares(float x, float e, float shares[2]) {
+    if (fabsf(x) < BTBH_VOLUME_RAMP_SERIES_LIMIT) {
+        shares[0] = 1.0f + x * (-1.0f / 2.0f + x * (1.0f / 6.0f + x * (-1.0f / 24.0f + x * (1.0f / 120.0f +
+            x * (-1.0f / 720.0f + x * (1.0f / 5040.0f + x * (-1.0f / 40320.0f)))))));
+        shares[1] = 1.0f / 2.0f + x * (-1.0f / 3.0f + x * (1.0f / 8.0f + x * (-1.0f / 30.0f + x * (1.0f / 144.0f +
+            x * (-1.0f / 840.0f + x * (1.0f / 5760.0f + x * (-1.0f / 45360.0f)))))));
+    } else {
+        shares[0] = (1.0f - e) / x;
+        shares[1] = (1.0f - e * (1.0f + x)) / (x * x);
+    }
+}
+
 /* (Since 0.19.1) the height fog's part over a ramp: its optical depth from y0 over `span` units along the ray (rising
    dy a unit), each point times its share of the ramp, (u + c) / width at u units in; the exponent capped at y0 as
-   btbh_volume_height_integral caps it. */
+   btbh_volume_height_integral caps it. The integral of (u + c) e^(-k u) over the span is c span shares[0] +
+   span^2 shares[1] at x = k span (btbh_volume_ramp_shares). */
 static inline float btbh_volume_height_ramp_integral(const float height[4], float y0, float dy, float span, float c,
     float width) {
     if (!(height[0] > 0.0f) || !(span > 0.0f)) {
@@ -1534,15 +1555,10 @@ static inline float btbh_volume_height_ramp_integral(const float height[4], floa
     }
     float e0 = -height[2] * (y0 - height[1]);
     e0 = e0 < BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT ? e0 : BTBH_VOLUME_HEIGHT_EXPONENT_LIMIT;
-    const float k = height[2] * dy;
-    const float x = k * span;
-    float integral;
-    if (fabsf(x) < 1.0e-3f) {
-        integral = c * (span - 0.5f * k * span * span) + span * span * (0.5f - k * span / 3.0f);
-    } else {
-        const float e = expf(-x);
-        integral = c * (1.0f - e) / k + (1.0f - e * (1.0f + x)) / (k * k);
-    }
+    const float x = height[2] * dy * span;
+    float shares[2];
+    btbh_volume_ramp_shares(x, expf(-x), shares);
+    const float integral = c * span * shares[0] + span * span * shares[1];
     return height[0] * expf(e0) * integral / width;
 }
 

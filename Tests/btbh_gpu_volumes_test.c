@@ -904,7 +904,7 @@ static void check_asks(void) {
             }
         }
     }
-    assert(worst < 2.0e-3f);
+    assert(worst < 5.0e-5f);
     /* With neither, the analytic tier is the 0.19.0 formula exactly (the start's branch isn't taken). */
     BTBHVolumeAnalyticUniforms analytic;
     memset(&analytic, 0, sizeof(analytic));
@@ -984,7 +984,7 @@ static void check_asks(void) {
             assert(fabsf(flat_ratio - 1.0f / fabsf(dy)) < 0.01f * flat_ratio);
         }
     }
-    assert(sheets_worst < 2.0e-3f);
+    assert(sheets_worst < 1.0e-4f);
     /* The light scale folds into the packed albedo: 0 is 1 to the bit, 512 twice, 64 a quarter. */
     BTBHGPUSceneVolumeField lit;
     memset(&lit, 0, sizeof(lit));
@@ -1011,10 +1011,113 @@ static void check_asks(void) {
     char message[256];
     message[0] = '\0';
     assert(btbh_volume_check(&volumes, message, sizeof(message)));
-    printf("asks: the start and ramp's closed form within %.5f of quadrature (%u cases), the 0.19.0 formula without "
-           "them; a field by height within %.5f of 4000 sheets at 10 angles (by length, the flattest ray takes %.2f "
+    printf("asks: the start and ramp's closed form within %.1e of quadrature (%u cases), the 0.19.0 formula without "
+           "them; a field by height within %.1e of 4000 sheets at 10 angles (by length, the flattest ray takes %.2f "
            "times as much); the light scale folds into the albedo; the new bits accepted\n", (double)worst, cases,
         (double)sheets_worst, (double)flat_ratio);
+}
+
+/* (The review of the asks) the ramp's height fog near level rays. The closed form (1 - e^-x (1 + x)) / x^2 cancelled
+   just past the old series' limit, |x| 1e-3 (17 % off with a correctly rounded exp, below 0 with one 4-5 ulp off,
+   which Vulkan allows): btbh_volume_height_ramp_integral against a double Simpson integral at slopes around 2e-4, at
+   the new limit and past it; btbh_volume_ramp_shares, with e^-x up to 6 ulp off either way, against double closed
+   forms over |x| from 1e-6 to 4. */
+static double ramp_reference(const float height[4], float y0, float dy, float span, float c, float width) {
+    const double k = (double)height[2] * (double)dy;
+    const double e0 = -(double)height[2] * ((double)y0 - (double)height[1]);
+    const uint32_t intervals = 4000u;
+    const double h = (double)span / (double)intervals;
+    double sum = 0.0;
+    for (uint32_t index = 0u; index <= intervals; ++index) {
+        const double u = h * (double)index;
+        const double weight = index == 0u || index == intervals ? 1.0 : ((index % 2u) != 0u ? 4.0 : 2.0);
+        sum += weight * (u + (double)c) * exp(-k * u);
+    }
+    return (double)height[0] * exp(e0) * sum * h / 3.0 / (double)width;
+}
+
+static double share_reference(double x, uint32_t which) {
+    if (fabs(x) < 1.0e-2) {
+        /* sum (-x)^n / (n + 1)! and sum (-x)^n (n + 1) / (n + 2)!. */
+        double power = 1.0;
+        double factorial = which == 0u ? 1.0 : 2.0;
+        double sum = 0.0;
+        for (uint32_t n = 0u; n < 14u; ++n) {
+            sum += power * (which == 0u ? 1.0 : (double)(n + 1u)) / factorial;
+            power *= -x;
+            factorial *= (double)(n + 2u + which);
+        }
+        return sum;
+    }
+    const double e = exp(-x);
+    return which == 0u ? -expm1(-x) / x : (-expm1(-x) - x * e) / (x * x);
+}
+
+static float exp_off_by(float x, int ulps) {
+    float e = expf(x);
+    for (int step = 0; step < (ulps < 0 ? -ulps : ulps); ++step) {
+        e = nextafterf(e, ulps > 0 ? INFINITY : 0.0f);
+    }
+    return e;
+}
+
+static void check_ramp_precision(void) {
+    const float height[4] = {0.3f, 1.0f, 0.6f, 0.0f};
+    const float slopes[] = {1.0e-4f, 2.0e-4f, 2.7e-4f, 1.0e-3f, 0.0133f, 0.0666f, 0.0667f, 0.0668f, 0.2f, 0.6f};
+    const float offsets[2] = {0.0f, 3.5f};
+    const float widths[2] = {12.5f, 20.0f};
+    float worst = 0.0f;
+    uint32_t cases = 0u;
+    for (uint32_t slope = 0u; slope < sizeof(slopes) / sizeof(slopes[0]); ++slope) {
+        for (int sign = -1; sign <= 1; sign += 2) {
+            const float dy = (float)sign * slopes[slope];
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                for (uint32_t w = 0u; w < 2u; ++w) {
+                    const float closed = btbh_volume_height_ramp_integral(height, 2.0f, dy, 12.5f, offsets[c],
+                        widths[w]);
+                    const double reference = ramp_reference(height, 2.0f, dy, 12.5f, offsets[c], widths[w]);
+                    const float error = (float)(fabs((double)closed - reference) / reference);
+                    if (error > 5.0e-6f) {
+                        fprintf(stderr, "ramp dy %g c %g width %g: %.9g against %.9g\n", (double)dy,
+                            (double)offsets[c], (double)widths[w], (double)closed, reference);
+                    }
+                    worst = error > worst ? error : worst;
+                    cases += 1u;
+                }
+            }
+        }
+    }
+    assert(worst < 5.0e-6f);
+    /* The shares with e^-x off by up to 6 ulp, and the old closed form (its series below 1e-3) with the same e. */
+    float sloppy_worst = 0.0f;
+    float old_worst = 0.0f;
+    for (uint32_t index = 0u; index <= 2400u; ++index) {
+        const float magnitude = 1.0e-6f * powf(4.0e6f, (float)index / 2400.0f);
+        for (int sign = -1; sign <= 1; sign += 2) {
+            const float x = (float)sign * magnitude;
+            const double reference[2] = {share_reference((double)x, 0u), share_reference((double)x, 1u)};
+            for (int ulps = -6; ulps <= 6; ++ulps) {
+                const float e = exp_off_by(-x, ulps);
+                float shares[2];
+                btbh_volume_ramp_shares(x, e, shares);
+                for (uint32_t which = 0u; which < 2u; ++which) {
+                    const float error = (float)(fabs((double)shares[which] - reference[which]) /
+                        fabs(reference[which]));
+                    sloppy_worst = error > sloppy_worst ? error : sloppy_worst;
+                }
+                if (fabsf(x) >= 1.0e-3f) {
+                    const float old_share = (1.0f - e * (1.0f + x)) / (x * x);
+                    const float error = (float)(fabs((double)old_share - reference[1]) / fabs(reference[1]));
+                    old_worst = error > old_worst ? error : old_worst;
+                }
+            }
+        }
+    }
+    assert(sloppy_worst < 2.0e-5f && old_worst > 0.5f);
+    printf("ramp precision: the ramp's height fog within %.1e of a double integral (%u cases, slopes 1e-4 to 0.6 up "
+           "and down, the series' limit at 0.0667); its shares within %.1e of double with exp up to 6 ulp off, where "
+           "the closed form alone (0.19.1's first build past |x| 1e-3) was %.0f %% off\n", (double)worst, cases,
+        (double)sloppy_worst, (double)old_worst * 100.0);
 }
 
 static void check_halves(void) {
@@ -1038,6 +1141,7 @@ int main(void) {
     check_second_pass();
     check_empty();
     check_asks();
+    check_ramp_precision();
     printf("volumes test passed\n");
     return 0;
 }

@@ -61,9 +61,9 @@ cbuffer FroxelUniforms : register(b0, space2)
     float4 jitter;
     float4 global_albedo_density;
     float4 global_emission_g;
-    // height_density, height_base, height_falloff, 0
+    // height_density, height_base, height_falloff, the global medium's start (since 0.19.1; 0 without)
     float4 height;
-    // sky_scale, local_light_scale, point_light_ceiling, 0
+    // sky_scale, local_light_scale, point_light_ceiling, the global medium's ramp (since 0.19.1; 0 without)
     float4 scales;
     VolumeField fields[2];
     // the sun's travel direction, its energy

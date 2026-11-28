@@ -307,6 +307,22 @@ float volume_haze_factor(float start, float ramp, float z)
     return z >= start ? 1.0f : 0.0f;
 }
 
+// (Since 0.19.1) the ramp's two shares, (1 - e^-x) / x and (1 - e^-x (1 + x)) / x^2: their series below |x| 0.5,
+// where the closed forms cancel (btbh_volume_ramp_shares).
+float2 volume_ramp_shares(float x)
+{
+    if (abs(x) < 0.5f)
+    {
+        return float2(
+            1.0f + x * (-1.0f / 2.0f + x * (1.0f / 6.0f + x * (-1.0f / 24.0f + x * (1.0f / 120.0f +
+                x * (-1.0f / 720.0f + x * (1.0f / 5040.0f + x * (-1.0f / 40320.0f))))))),
+            1.0f / 2.0f + x * (-1.0f / 3.0f + x * (1.0f / 8.0f + x * (-1.0f / 30.0f + x * (1.0f / 144.0f +
+                x * (-1.0f / 840.0f + x * (1.0f / 5760.0f + x * (-1.0f / 45360.0f))))))));
+    }
+    const float e = exp(-x);
+    return float2((1.0f - e) / x, (1.0f - e * (1.0f + x)) / (x * x));
+}
+
 // (Since 0.19.1) the height fog over a ramp: btbh_volume_height_ramp_integral.
 float volume_height_ramp_integral(float4 height, float y0, float dy, float span, float c, float width)
 {
@@ -315,18 +331,8 @@ float volume_height_ramp_integral(float4 height, float y0, float dy, float span,
         return 0.0f;
     }
     const float e0 = min(-height.z * (y0 - height.y), VOLUME_HEIGHT_EXPONENT_LIMIT);
-    const float k = height.z * dy;
-    const float x = k * span;
-    float integral;
-    if (abs(x) < 0.001f)
-    {
-        integral = c * (span - 0.5f * k * span * span) + span * span * (0.5f - k * span / 3.0f);
-    }
-    else
-    {
-        const float e = exp(-x);
-        integral = c * (1.0f - e) / k + (1.0f - e * (1.0f + x)) / (k * k);
-    }
+    const float2 shares = volume_ramp_shares(height.z * dy * span);
+    const float integral = c * span * shares.x + span * span * shares.y;
     return height.x * exp(e0) * integral / width;
 }
 
