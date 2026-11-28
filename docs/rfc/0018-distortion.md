@@ -425,7 +425,8 @@ In `scene.c`:
   group, before
   bloom. The composite keeps `COMPOSITE`. A frame without sources prints no distortion step.
 - **Debug:** `BTBH_DEBUG_DISTORTION=1` shows the field instead of the frame (red and green `0.5 + d / 32 px`, blue the
-  chroma), for tuning.
+  chroma), for tuning. (As built since 0.19.1, a split frame shows each view's field in a corner box of its half, the
+  scene round it: item 15 below.)
 
 **Estimate: 5-7 days.**
 
@@ -686,4 +687,15 @@ is 0.010 over 2.2 million pixel checks, and the smoke's band by the line and its
 the frames without them. The cost in 9 was measured before the fixes and not again: they change no pass's work on the
 GPU (the clamp and the culling run in the pack, 57 microseconds of CPU for 240 sources in two views; the composite only
 skips the keep-inside for undisplaced pixels).
+
+After v2's tests of 0.18.0 (0.19.1, `feature/0.19.1-small-asks`):
+
+15. **`BTBH_DEBUG_DISTORTION` on a split frame draws per view, in a corner box.** It drew the field over both halves and
+    hid the scene. Each view now draws its half as without the debug view, then its field minified into a box in the
+    frame's corner deepest in its half: a third of the frame each way, or a quarter, a fifth or a sixth where a third
+    doesn't lie wholly in the half (none where nothing fits). The box is the draw's viewport, so the composite's
+    texture coordinates span the whole frame there and the view's clip plane, taken in the box, keeps its half of the
+    field; the box's other part shows the scene. No shader changes; a frame without views keeps the whole-frame field.
+    The smoke checks a vertical split: the boxes at the top corners, the field in them, every pixel outside them the
+    frame without the debug view to the byte.
 

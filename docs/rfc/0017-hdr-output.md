@@ -1048,6 +1048,33 @@ After an independent review of the first build (`26ad135a`):
     SDR and HDR resets the temporal history (FSR 3's, the motion palette): the frames before were the other class.
 23. **The window's destroy frees the frame texture and the simulated swapchain** (the texture list only orphaned them).
 
+After v2's tests of 0.17.0 (0.19.1, `feature/0.19.1-small-asks`):
+
+24. **The state names the cause of its latest change.** `BTBHGPUWindowHDRState.change_cause` (offset 76, in what was
+    the first reserved word; the state keeps its 224 bytes) is a `BTBHGPUHDRChangeCause`: `CLAIM` (0, nothing since),
+    `HOST` (`set_hdr`, a switch it asked for that fell back included), `SYSTEM` (an SDL HDR or display event), `FALLBACK`
+    (the renderer's own fall back to SDR: `lost`, failed acquires, the encode unavailable) or `RECHECK` (the renderer's
+    re-check found what SDL reports changed with no event: AUTO's frame-start re-check, with its switch, or
+    `hdr_state`). The line ends with `cause=`. v2 took the first `hdr_changed` after its `set_hdr` as its own; an SDL
+    event a frame late (as the Machine may send) could then read as the player's toggle or the reverse.
+    - **An SDL event is the latest change from the poll that saw it:** `poll_events` takes a new serial and the cause
+      `SYSTEM` when it raises `hdr_changed` for the event (CPU state only, as RFC 0015 asks of the poll). The text above
+      had the frame start announce the event; it still logs it there, but takes a new serial (the cause `SYSTEM`) only
+      when what SDL reports changed since. So an event, then the host's own `set_hdr` before the next frame, leaves the
+      state the host's, its serial the one `set_hdr` returned, instead of the frame start re-labelling it as the
+      event's. A host can also compare `serial` with the one its `set_hdr` returned.
+    - The smoke checks each cause (the encode's fallback, the AUTO re-check's and `hdr_state`'s silent changes, the
+      event's switch both ways) and the event-then-`set_hdr` order. `lost` isn't reachable on this PC (it needs a
+      swapchain that loses its composition); it takes the same path as the encode's fallback.
+25. **The state says when a debug switch overrides the host:** `overrides` (offset 77) holds
+    `BTBH_GPU_HDR_OVERRIDE_MODE` (`BTBH_GPU_HDR` sets the mode and composition), `_NITS` (`BTBH_GPU_HDR_NITS`) and
+    `_SIMULATE` (`BTBH_GPU_HDR_SIMULATE`), read at the claim. With `MODE` an HDR option row does nothing, and v2 can
+    show it as overridden. The line ends with `overrides=`.
+26. **A render target's format is readable:** `btbh_gpu_texture_info` (a new call; `BTBHGPUTextureInfo`, 32 bytes) gives
+    a texture's size, layers, mips, `format` (a `BTBHGPUTextureFormat`) and flags (`RENDER_TARGET`, `HEIGHTFIELD`), so a
+    `BTBH_GPU_RENDER_TARGET_FRAME_FORMAT` pause backdrop shows whether it got `RGBA16_FLOAT` (HDR on at the call) or the
+    target format. `BTBHGPUTextureReport` has no spare bytes and is unchanged.
+
 ## Decisions (v2, 2026-11-28)
 
 v2 took the recommendation on all 14 questions:

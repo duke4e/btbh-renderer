@@ -6,6 +6,86 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.19.1: Be The Bullet Hell v2's small asks (a patch on 0.19.0; when 0.19.0 is cut, these entries become [0.19.1])
+From v2's tests of 0.17.0 and 0.18.0, on `feature/0.19.1-small-asks` (from `release/0.19.0`). All additive and opt-in:
+a game that uses none of it draws byte for byte as 0.19.0, and no struct changes size (the HDR state's new bytes take
+its first reserved word, the scene report's count its tail padding). Rust bindings: `BTBHGPUWindowHDRState.reserved`
+is `[u32; 4]` now (was 5), after the new bytes; `BTBHGPUSceneReport` gains a field at its end.
+
+#### Added
+- **HDR: the cause of the last change** (`BTBH_GPU_HAS_HDR_CHANGE_CAUSE`, RFC 0017 as built item 24):
+  **`BTBHGPUWindowHDRState.change_cause`** (offset 76, in the first reserved word) is a **`BTBHGPUHDRChangeCause`**:
+  `CLAIM` 0 (nothing since the claim), `HOST` 1 (`btbh_gpu_window_set_hdr`, a switch it asked for that fell back
+  included), `SYSTEM` 2 (an SDL HDR or display event), `FALLBACK` 3 (the renderer's own fall back to SDR: `lost`, failed
+  acquires, the encode unavailable), `RECHECK` 4 (the renderer's re-check found what SDL reports changed with no event:
+  AUTO's frame-start re-check with its switch, or `hdr_state`). Read it when the snapshot's `hdr_changed` is 1, or
+  compare `serial` with the one `set_hdr` returned. The HDR line ends with `cause=`.
+- **HDR: the debug overrides** (item 25): **`overrides`** (offset 77) holds `BTBH_GPU_HDR_OVERRIDE_MODE`
+  (`BTBH_GPU_HDR` sets the mode and composition: the host's don't take effect), `_NITS` (`BTBH_GPU_HDR_NITS`) and
+  `_SIMULATE` (`BTBH_GPU_HDR_SIMULATE`). The line ends with `overrides=`. Bytes 78-79 are `change_reserved`.
+- **`btbh_gpu_texture_info(texture, info)`** (`BTBH_GPU_HAS_TEXTURE_INFO`, item 26): **`BTBHGPUTextureInfo`** (32 bytes:
+  width, height, layer_count, mip_count, `format` as a `BTBHGPUTextureFormat`, flags `BTBH_GPU_TEXTURE_INFO_RENDER_TARGET`
+  and `_HEIGHTFIELD`, reserved[2]) from the renderer's own record: a `FRAME_FORMAT` render target says whether it got
+  `RGBA16_FLOAT`. NULL texture or info: `BTBH_GPU_INVALID_ARGUMENT`, info zeroed.
+- **Cover: `BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT`** (layer flag bit 1, `BTBH_GPU_SCENE_HAS_COVER_BATCH_TINT`, RFC 0020
+  item 12): the layer's colour times each batch's colour factor (`albedo_red`, `_green`, `_blue` over 255), so one
+  layer follows each surface's tint. The factor travels in `world_detail_mode.w` only for such a layer's batches.
+  Only the six `production_model_cover*.frag` variants change bytes; older cover shaders ignore the flag.
+- **Prewarm: `BTBHGPUSceneReport.prewarm_created_count`** (`BTBH_GPU_HAS_PREWARM_CREATED_COUNT`; offset 556, in the
+  report's tail padding: still 560 bytes on 64-bit): in the report of `btbh_gpu_window_scene_prewarm`, `_prewarm_views`,
+  `_prewarm_render_to_target` and its `_view` form, the GPU objects the call made (graphics and compute pipelines,
+  samplers, textures, buffers; not the shaders it releases after its pipelines, nor upload buffers). 0: it covered
+  nothing new; a present's report has 0. Counted per thread. With `BTBH_GPU_LOG_LAZY_CREATION=1` a prewarm prints each
+  creation (`BTBH_GPU_PREWARM_MADE kind=... ms=...`, named as the lazy creation log names it, kept in no window's log)
+  and the counts by kind (`BTBH_GPU_PREWARM call=... made=...`).
+
+#### Changed
+- **Cover bits on batches that can't take a cover are ignored, not refused** (RFC 0020 item 13): a lit particle, a
+  refracting batch and a batch the fast unlit shader would draw (both bits included) draw, join runs and prewarm as
+  without them, so a fast unlit kind may inherit a template's bit (its prewarm failed). Both bits on a batch that takes
+  a cover are still refused.
+- **An SDL HDR or display event takes a new serial at the poll that sees it** (cause `SYSTEM`), and the next frame's
+  start takes another only when what SDL reports changed since (it logged the event with a new serial every time). An
+  event, then the host's own `set_hdr` before the next frame, leaves the state the host's.
+- **`BTBH_DEBUG_DISTORTION` on a split frame** (RFC 0018 item 15) shows each view's field in a box in a corner of its
+  half (a third of the frame each way, smaller where a third doesn't fit), the scene round it, instead of over both
+  halves. A frame without views keeps the whole-frame field. Debug only; no shader changes.
+- **The frame bench** takes `+tiny`, `+nobump`, `+nonoise` and `+walls` on `cover-full` and `cover-coarse`, which take
+  `COARSE`'s saving apart (Known).
+
+#### Known
+- **`COARSE` saves little where few covered pixels hold the layer** (investigated, not changed; RFC 0020 item 14): about
+  half the full cover's cost is fixed, paid by every pixel of a covered batch even past the reach, and three quarters of
+  that is the noise code compiled into the cover variant (its register footprint), which a uniform flag can't drop.
+  `COARSE` saves the second octave and the relief inside the reach only: 0.115 ms at 4K and 0.03 at the Deck preset on
+  the bench's mostly level city, so v2's 0.04 at 4K means about a third of its covered pixels lie inside the reach. A
+  `COARSE` shader variant would cut the fixed part for `COARSE` batches (at most about 0.15 ms at 4K, 0.04 at the Deck
+  preset on a fully covered frame); it is the next step if v2 wants it, measured before it is kept.
+- **The HDR line's `cause=` and `overrides=` come last,** after the reason, so a long fallback reason (a shader path)
+  can cut them at the line's 512 characters; the state's fields are whole.
+- **`FALLBACK` from `lost`** isn't reachable on this PC (it needs a swapchain that loses its HDR composition); it takes
+  the encode fallback's path, which the smoke checks.
+- **Cover shaders from 0.18.0 or 0.19.0 ignore `BATCH_TINT`** and draw the layer's own colour: the flag reads a field
+  those shaders already have, so there is no name to check for.
+
+#### Measured
+On `feature/0.19.1-small-asks` (Windows, Vulkan, RTX 3070 Ti):
+- **Checks:** `check.ps1` 55/55 (105 shaders, SPIR-V and MSL) and the Swift suite 306 tests (2 skipped, 0 failures).
+- **Shader bytes:** against 0.19.0's build, only the six `production_model_cover*.frag` variants differ (SPIR-V and
+  MSL); the other 99 are the same (but for the three FSR 3 files whose MSL numbers an atomic's buffer differently in
+  every build, as before).
+- **Identity** against 0.16.0's build in the four modes (plain, shared meshes, no runs, run verify): 421 images a mode,
+  0 px different, 0 run-verify mismatches; the same through `present_views` with one view, in plain and verify with the
+  cost log and its pass frames (54 frame lines and 8 pass frames each, as 0.19.0), and in plain and verify with
+  `BTBH_SMOKE_COVER=1 BTBH_SMOKE_DISTORTION=1`. The views smoke passes in the four modes, and so do the HDR, distortion,
+  cover and volumes smokes.
+- **The new checks:** the HDR smoke's causes and overrides; the texture info of SDR, frame-format and capture
+  textures; the cover smoke's tinted layer (each facet its own factor, within 1 level of the reference), ignored bits
+  (the same frame to the byte, as many run draws, 0 run-verify mismatches, a prewarm that makes nothing more); the
+  prewarm smoke's counts (118 for the first prewarm, 51 of them pipelines; 82 for the target's; 0 for each second
+  call and every present); the distortion smoke's split debug view (two 106 x 60 boxes at the top corners, 0 pixels
+  outside them different); the order test's run-key cases.
+
 ### Added
 - **Lit volumes** (RFC 0019 phase 1, `BTBH_GPU_SCENE_HAS_VOLUMES`; asked for by Be The Bullet Hell v2 and CHIMERA, after
   IO Interactive's Smolder): fog, height fog, media the game shapes with a texture over the world (fog of war, gas) and
