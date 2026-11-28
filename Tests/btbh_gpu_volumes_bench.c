@@ -19,6 +19,13 @@
  * near and far alone: no fog, no field, no volume, as Be The Bullet Hell v2 keeps the volumes on through a stage without
  * fog); typical (height fog and six of the local volumes, two of them emissive; no global fog, no field).
  *
+ * BTBH_VOLUMES_BENCH_FIRST=<trials> (0.19.1) measures a new grid's first frames instead of the rounds: each trial gives
+ * the grid a new size (grid_width the quality's, then 8 froxels more and back), prewarms one view, waits for the GPU and
+ * presents 8 frames as a game does (each ending with a canvas present, so that SDL bounds the frames in flight). It
+ * prints each frame's volume CPU encode (the report's cpu_encode_milliseconds) and the process's local video memory
+ * after it against after the prewarm (DXGI's QueryVideoMemoryInfo on Windows; SDL takes video memory in pages of 16 or
+ * 64 MiB, so it moves in those steps). Run it in a fresh process for the memory: the first trial's figures are clean.
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -45,6 +52,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define COBJMACROS
+#include <initguid.h>
+#include <dxgi1_4.h>
+#endif
 
 #define BENCH_SKIP 77
 #define GRID 48u
@@ -85,6 +98,45 @@ static char canvas_shader_paths[3][1024];
 /* BTBH_GPU_COST_LOG=1: each frame ends with a canvas present (the cost log times it) instead of the copy. */
 static bool cost_log_mode;
 static const char *const names[CONFIGS] = {"one-off", "one-on", "split-off", "split-on"};
+
+/* BTBH_VOLUMES_BENCH_FIRST (0.19.1): each frame ends with a canvas present, as with the cost log. */
+static bool first_mode;
+
+/* The process's local video memory in MiB, summed over the adapters (DXGI's QueryVideoMemoryInfo CurrentUsage), or -1
+   where it can't be read (not Windows, or no DXGI 1.4). */
+static double process_video_memory(void) {
+#if defined(_WIN32)
+    static IDXGIFactory1 *factory = NULL;
+    if (factory == NULL) {
+        HMODULE module = LoadLibraryA("dxgi.dll");
+        typedef HRESULT(WINAPI * CreateFactory)(REFIID, void **);
+        CreateFactory create =
+            module != NULL ? (CreateFactory)(void *)GetProcAddress(module, "CreateDXGIFactory1") : NULL;
+        if (create == NULL || FAILED(create(&IID_IDXGIFactory1, (void **)&factory))) {
+            factory = NULL;
+            return -1.0;
+        }
+    }
+    double total = 0.0;
+    bool any = false;
+    IDXGIAdapter1 *adapter = NULL;
+    for (UINT index = 0u; IDXGIFactory1_EnumAdapters1(factory, index, &adapter) != DXGI_ERROR_NOT_FOUND; ++index) {
+        IDXGIAdapter3 *adapter3 = NULL;
+        if (SUCCEEDED(IDXGIAdapter1_QueryInterface(adapter, &IID_IDXGIAdapter3, (void **)&adapter3))) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info;
+            if (SUCCEEDED(IDXGIAdapter3_QueryVideoMemoryInfo(adapter3, 0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                total += (double)info.CurrentUsage;
+                any = true;
+            }
+            IDXGIAdapter3_Release(adapter3);
+        }
+        IDXGIAdapter1_Release(adapter);
+    }
+    return any ? total / (1024.0 * 1024.0) : -1.0;
+#else
+    return -1.0;
+#endif
+}
 
 /* The "on" frames' CPU encode (0.19.1): [one view, split][history kept, history reset]. */
 #define ENCODE_CAPACITY 2048u
@@ -330,7 +382,7 @@ static bool bench_frame(BenchScene *scene, uint32_t config) {
         empty_frames += volume_report.fallback_reason == BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY ? 1u : 0u;
 #endif
     }
-    if (cost_log_mode) {
+    if (cost_log_mode || first_mode) {
         BTBHGPUCanvasPass pass;
         memset(&pass, 0, sizeof(pass));
         BTBHGPUCanvasReport canvas_report;
@@ -672,6 +724,71 @@ int main(void) {
             scene.volume_list[index] = scene.volume_list[index * 4u];
         }
         volumes->volume_count = 6u;
+    }
+    /* (0.19.1: BTBH_VOLUMES_BENCH_FIRST, a new grid's first frames, one view.) */
+    const char *first_text = SDL_getenv("BTBH_VOLUMES_BENCH_FIRST");
+    const uint32_t first_trials = first_text != NULL && atoi(first_text) > 0 ? (uint32_t)atoi(first_text) : 0u;
+    if (first_trials > 0u && quality >= BTBH_GPU_SCENE_VOLUME_QUALITY_LOW) {
+        first_mode = true;
+        const uint32_t base_width = quality == BTBH_GPU_SCENE_VOLUME_QUALITY_LOW
+            ? 64u
+            : (quality == BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM ? 96u : 160u);
+        SDL_zero(scene.views[0].clip);
+        const char *p[11];
+        for (int index = 0; index < 11; ++index) {
+            p[index] = shader_paths[index];
+        }
+        printf("BENCH first size=%ux%u render=%ux%u quality=%u set=%s trials=%u (video memory in MiB, -1: unread)\n",
+            width, height, render_width, render_height, quality, set_name, first_trials);
+        for (uint32_t trial = 0u; trial < first_trials && trial < 64u; ++trial) {
+            const uint32_t grid_width = trial % 2u == 0u ? base_width : base_width + 8u;
+            scene.volumes.grid_width = (uint16_t)grid_width;
+            BTBHGPUSceneReport report;
+            if (btbh_gpu_window_scene_set_volumes(scene.window, &scene.volumes, &report) != BTBH_GPU_OK) {
+                fprintf(stderr, "set_volumes: %s\n", report.message);
+                return 1;
+            }
+            const double memory_before = process_video_memory();
+            if (btbh_gpu_window_scene_prewarm_views(scene.window, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8],
+                    p[9], p[10], BENCH_SHADER_FORMAT, render_width, render_height, scene.views, 1u, &scene.lighting,
+                    &scene.post, scene.batches, BATCHES + 1u, &report) != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm: %s\n", report.message);
+                return 1;
+            }
+            (void)SDL_WaitForGPUIdle(scene.window->device->gpu);
+            const double memory_prewarmed = process_video_memory();
+            double encode[8];
+            double memory[8];
+            for (uint32_t frame = 0u; frame < 8u; ++frame) {
+                if (!bench_frame(&scene, 1u)) {
+                    return 1;
+                }
+                BTBHGPUSceneVolumeReport volume_report;
+                (void)btbh_gpu_window_scene_volume_report(scene.window, &volume_report);
+                encode[frame] = volume_report.cpu_encode_milliseconds;
+                memory[frame] = process_video_memory();
+            }
+            (void)SDL_WaitForGPUIdle(scene.window->device->gpu);
+            const double memory_settled = process_video_memory();
+            printf("BENCH first trial %u grid_width %u: prewarm %+.0f MiB (from %.0f); encode ms", trial, grid_width,
+                memory_prewarmed - memory_before, memory_before);
+            for (uint32_t frame = 0u; frame < 8u; ++frame) {
+                printf(" %.4f", encode[frame]);
+            }
+            printf("; memory after each frame against the prewarm, MiB");
+            for (uint32_t frame = 0u; frame < 8u; ++frame) {
+                printf(" %+.0f", memory[frame] - memory_prewarmed);
+            }
+            printf("; settled %+.0f\n", memory_settled - memory_prewarmed);
+        }
+        btbh_gpu_texture_destroy(scene.fog);
+        btbh_gpu_texture_destroy(scene.frame);
+        btbh_gpu_custom_mesh_destroy(cube);
+        free(scene.instances);
+        btbh_gpu_window_destroy(scene.window);
+        btbh_gpu_device_shutdown(device);
+        btbh_gpu_device_destroy(device);
+        return 0;
     }
     /* Warm up every configuration (its pipelines and grids), then time the rounds. */
     double samples[CONFIGS][64];
