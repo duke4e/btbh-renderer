@@ -15,6 +15,10 @@
  * (default 8) frames submitted back to back and a wait for the GPU: the GPU's time a frame is the sample's wall time over
  * the batch. BTBH_VOLUMES_BENCH_ROUNDS (default 24) rounds after 4 dropped ones.
  *
+ * BTBH_VOLUMES_BENCH_SET (0.19.1) picks what the "on" configurations set: full (the default, above); empty (the quality,
+ * near and far alone: no fog, no field, no volume, as Be The Bullet Hell v2 keeps the volumes on through a stage without
+ * fog); typical (height fog and six of the local volumes, two of them emissive; no global fog, no field).
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -25,8 +29,10 @@
  * The log waits for every frame, so the bench's own timings mean nothing then, and are not printed.
  *
  * Output: one line a configuration (median, 10th and 90th percentiles in ms a frame), then the volumes' cost, one view
- * and split (the differences of the paired rounds: their median, 10th and 90th percentiles). With no device it is
- * skipped (77). */
+ * and split (the differences of the paired rounds: their median, 10th and 90th percentiles), then (0.19.1) the volumes'
+ * CPU encode of the "on" frames (the report's cpu_encode_milliseconds), one view and split, apart for the frames whose
+ * history started afresh (history_reset: the first after an "off" sample) and the others, and the run's very first "on"
+ * frame (its grids' first). With no device it is skipped (77). */
 #include "btbh_gpu/btbh_gpu.h"
 #include "btbh_gpu_internal.h"
 
@@ -79,6 +85,13 @@ static char canvas_shader_paths[3][1024];
 /* BTBH_GPU_COST_LOG=1: each frame ends with a canvas present (the cost log times it) instead of the copy. */
 static bool cost_log_mode;
 static const char *const names[CONFIGS] = {"one-off", "one-on", "split-off", "split-on"};
+
+/* The "on" frames' CPU encode (0.19.1): [one view, split][history kept, history reset]. */
+#define ENCODE_CAPACITY 2048u
+static double encode_samples[2][2][ENCODE_CAPACITY];
+static uint32_t encode_counts[2][2];
+static double first_encode = -1.0;
+static uint32_t first_encode_reset;
 
 static void multiply(const float a[16], const float b[16], float out[16]) {
     for (int column = 0; column < 4; ++column) {
@@ -295,6 +308,20 @@ static bool bench_frame(BenchScene *scene, uint32_t config) {
     if (result != BTBH_GPU_OK) {
         fprintf(stderr, "%s: present: %s\n", names[config], report.message);
         return false;
+    }
+    if (on) {
+        BTBHGPUSceneVolumeReport volume_report;
+        (void)btbh_gpu_window_scene_volume_report(scene->window, &volume_report);
+        const uint32_t reset = volume_report.history_reset != 0u ? 1u : 0u;
+        uint32_t *count = &encode_counts[split ? 1u : 0u][reset];
+        if (*count < ENCODE_CAPACITY) {
+            encode_samples[split ? 1u : 0u][reset][*count] = volume_report.cpu_encode_milliseconds;
+            *count += 1u;
+        }
+        if (first_encode < 0.0) {
+            first_encode = volume_report.cpu_encode_milliseconds;
+            first_encode_reset = reset;
+        }
     }
     if (cost_log_mode) {
         BTBHGPUCanvasPass pass;
@@ -620,6 +647,25 @@ int main(void) {
     }
     volumes->volumes = scene.volume_list;
     volumes->volume_count = VOLUMES;
+    /* (0.19.1: BTBH_VOLUMES_BENCH_SET empty or typical.) */
+    const char *set_text = SDL_getenv("BTBH_VOLUMES_BENCH_SET");
+    const char *set_name = "full";
+    if (set_text != NULL && strcmp(set_text, "empty") == 0) {
+        set_name = "empty";
+        volumes->global_density = 0.0f;
+        volumes->height_density = 0.0f;
+        SDL_zeroa(volumes->fields);
+        volumes->volume_count = 0u;
+    } else if (set_text != NULL && strcmp(set_text, "typical") == 0) {
+        set_name = "typical";
+        volumes->global_density = 0.0f;
+        SDL_zeroa(volumes->fields);
+        /* Every fourth volume: x -22 to 18 across the city, the first and the fourth (12) emissive. */
+        for (uint32_t index = 0u; index < 6u; ++index) {
+            scene.volume_list[index] = scene.volume_list[index * 4u];
+        }
+        volumes->volume_count = 6u;
+    }
     /* Warm up every configuration (its pipelines and grids), then time the rounds. */
     double samples[CONFIGS][64];
     uint32_t sample_count = 0u;
@@ -661,8 +707,8 @@ int main(void) {
     }
     BTBHGPUSceneVolumeReport volume_report;
     (void)btbh_gpu_window_scene_volume_report(scene.window, &volume_report);
-    printf("BENCH size=%ux%u render=%ux%u quality=%u grid=%ux%ux%u fallback=%u rounds=%u batch=%u%s%s\n", width, height,
-        render_width, render_height, quality, volume_report.grid_width, volume_report.grid_height,
+    printf("BENCH size=%ux%u render=%ux%u quality=%u set=%s grid=%ux%ux%u fallback=%u rounds=%u batch=%u%s%s\n", width,
+        height, render_width, render_height, quality, set_name, volume_report.grid_width, volume_report.grid_height,
         volume_report.grid_depth, volume_report.fallback_reason, sample_count, frames_per_sample, fsr3 ? ", FSR 3" : "",
         cost_log_mode ? ", cost log (canvas presents)" : "");
     for (uint32_t config = 0u; config < CONFIGS && !cost_log_mode; ++config) {
@@ -681,6 +727,20 @@ int main(void) {
             percentile(differences, sample_count, 0.5), percentile(differences, sample_count, 0.1),
             percentile(differences, sample_count, 0.9));
     }
+    for (uint32_t split = 0u; split < 2u; ++split) {
+        for (uint32_t reset = 0u; reset < 2u; ++reset) {
+            const uint32_t count = encode_counts[split][reset];
+            if (count == 0u) {
+                printf("BENCH encode %-5s %-5s none\n", split != 0u ? "split" : "one", reset != 0u ? "reset" : "kept");
+                continue;
+            }
+            printf("BENCH encode %-5s %-5s median %.4f ms  p10 %.4f  p90 %.4f  (n=%u)\n", split != 0u ? "split" : "one",
+                reset != 0u ? "reset" : "kept", percentile(encode_samples[split][reset], count, 0.5),
+                percentile(encode_samples[split][reset], count, 0.1),
+                percentile(encode_samples[split][reset], count, 0.9), count);
+        }
+    }
+    printf("BENCH encode first %.4f ms (history_reset %u)\n", first_encode, first_encode_reset);
     btbh_gpu_texture_destroy(scene.fog);
     btbh_gpu_texture_destroy(scene.frame);
     btbh_gpu_custom_mesh_destroy(cube);
