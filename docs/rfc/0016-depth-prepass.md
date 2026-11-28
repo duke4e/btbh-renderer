@@ -1,8 +1,8 @@
 # RFC 0016: A depth prepass: the occluders' depth first, so the opaque pass shades a pixel about once
 
 - **Status:** Accepted, 2026-11-28: v2 took the recommendation on all 13 questions ("Decisions (v2, 2026-11-28)" at the
-              end). After half-resolution SSR (RFC 0021) and before RFC 0011 phase 2 (multi-draw indirect), whose submit
-              cost was measured on 2026-11-28 and is not real (decision 3 on its refresh).
+  end). After half-resolution SSR (RFC 0021) and before RFC 0011 phase 2 (multi-draw indirect), whose submit cost was
+  measured on 2026-11-28 and is not real (decision 3 on its refresh).
 - **Requested by:** Be The Bullet Hell v2's order of renderer work (`CONSUMERS.md:156`, RFC 0011 decision 3). v2 asked
   for nothing more specific. Its perf round of 2026-11-27 measured the overdraw and reordered its kit to cut it
   (`v2/crates/v2-render/src/kitorder.rs:1-20`)
