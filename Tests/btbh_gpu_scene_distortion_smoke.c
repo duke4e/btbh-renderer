@@ -18,6 +18,9 @@
  *   line, no pixel of a half shows the other's colour. A source far from the line leaves the band by it byte for byte
  *   (no displacement, no read moved). A source in view 0's frustum but wholly on view 1's side (view 1's camera elsewhere)
  *   is culled: the frame is the frame without it, byte for byte, and none is counted.
+ * - BTBH_DEBUG_DISTORTION on that split (0.19.1, a window of its own: the switch is read at its first distortion frame):
+ *   each view's field shows in a box a third of the frame each way in its half's top corner (top left for view 0, top
+ *   right for view 1), and every pixel outside the boxes is the split frame without the debug view, byte for byte.
  * - FSR 3 (from half the size, where the device has it): the reactive mask holds min(1, |d| / 6) times the frame's
  *   reactive scale (d: the field's summed displacement read bilinearly and clamped) where the field displaces, 0
  *   elsewhere; a ring that grows over 30 frames under a panning camera presents every frame.
@@ -1310,6 +1313,65 @@ static void check_missing_shader(BTBHGPUDevice *device) {
     printf("a shader directory without production_distortion.frag: a frame with sources refused, naming it\n");
 }
 
+/* 0.19.1: BTBH_DEBUG_DISTORTION on a split frame (`debug_window`'s first distortion frame reads the switch): each view's
+   field in a box in its half's top corner (btbh_gpu_scene_distortion_debug_box), the scene round it as `plain_window`
+   draws it without the debug view, to the byte. */
+static void check_debug_views(SmokeWindow *plain_window, SmokeWindow *debug_window) {
+    BTBHGPUSceneDistortionSource ring_source = source_of(BTBH_GPU_SCENE_DISTORTION_RING, BTBH_GPU_SCENE_DISTORTION_PUSH,
+        true, 0.0f, 0.0f);
+    ring_source.chroma = 0.4f;
+    Params split = params_default();
+    split.split = true;
+    set_sources(plain_window, &ring_source, 1u, 0.0f);
+    uint8_t *plain = frame_pixels(plain_window, &split, NULL);
+    (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_DEBUG_DISTORTION", "1", true);
+    set_sources(debug_window, &ring_source, 1u, 0.0f);
+    BTBHGPUSceneReport report;
+    uint8_t *debug = frame_pixels(debug_window, &split, &report);
+    (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_DEBUG_DISTORTION");
+    assert(report.distortion_sources_drawn == 1u);
+    dump("debug-views", debug, WIDTH, HEIGHT);
+    /* The boxes the renderer takes, from each view's planes as the present makes them. */
+    SDL_Rect boxes[2];
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const float sign = index == 0u ? -1.0f : 1.0f;
+        const float clip[3] = {sign, 0.0f, -sign * 0.5f * (float)WIDTH};
+        float clip_plane[4];
+        float uv_plane[4];
+        btbh_gpu_scene_view_planes(clip, WIDTH, HEIGHT, WIDTH, HEIGHT, clip_plane, uv_plane);
+        assert(btbh_gpu_scene_distortion_debug_box(clip_plane, WIDTH, HEIGHT, &boxes[index]));
+        assert(boxes[index].y == 0 && boxes[index].w == (int)(WIDTH / 3u) && boxes[index].h == (int)(HEIGHT / 3u));
+        assert(boxes[index].x == (index == 0u ? 0 : (int)(WIDTH - WIDTH / 3u)));
+    }
+    uint32_t outside_changed = 0u;
+    uint32_t inside = 0u;
+    uint32_t inside_changed = 0u;
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            bool in_box = false;
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                in_box = in_box || ((int)x >= boxes[index].x && (int)x < boxes[index].x + boxes[index].w &&
+                    (int)y >= boxes[index].y && (int)y < boxes[index].y + boxes[index].h);
+            }
+            const bool differs = memcmp(&plain[(y * WIDTH + x) * 4u], &debug[(y * WIDTH + x) * 4u], 4u) != 0;
+            if (in_box) {
+                inside += 1u;
+                inside_changed += differs ? 1u : 0u;
+            } else {
+                outside_changed += differs ? 1u : 0u;
+            }
+        }
+    }
+    printf("debug view, split: boxes %dx%d at (%d, %d) and (%d, %d); %u of %u pixels in them show the field, %u outside "
+           "differ from the frame without the debug view\n", boxes[0].w, boxes[0].h, boxes[0].x, boxes[0].y,
+        boxes[1].x, boxes[1].y, inside_changed, inside, outside_changed);
+    assert(outside_changed == 0u);
+    /* (Each box shows its view's half of the field; its other half, the other view's side, stays the scene.) */
+    assert(inside_changed * 3u >= inside);
+    free(plain);
+    free(debug);
+}
+
 static SmokeWindow open_window(BTBHGPUDevice *device, const char *title) {
     SmokeWindow smoke;
     memset(&smoke, 0, sizeof(smoke));
@@ -1371,9 +1433,11 @@ int main(void) {
     check_fsr3(&b);
     check_setter(&a);
     check_missing_shader(device);
+    SmokeWindow d = open_window(device, "BTBH distortion smoke D (debug view)");
+    check_debug_views(&a, &d);
 
-    SmokeWindow *windows[3] = {&a, &b, &c};
-    for (uint32_t index = 0u; index < 3u; ++index) {
+    SmokeWindow *windows[4] = {&a, &b, &c, &d};
+    for (uint32_t index = 0u; index < 4u; ++index) {
         btbh_gpu_texture_destroy(windows[index]->frame);
         btbh_gpu_texture_destroy(windows[index]->portrait);
         btbh_gpu_custom_mesh_destroy(windows[index]->ground);

@@ -10334,6 +10334,118 @@ static bool btbh_gpu_scene_render_fullscreen_views(
     return true;
 }
 
+/* RFC 0018 (0.19.1): where BTBH_DEBUG_DISTORTION shows a view's field on a clipped frame: a box in the frame's corner
+   deepest in the view's half (its clip plane, as production_post_view.vert takes it: drawn where x * plane.x + y *
+   plane.y + plane.z >= 0 in NDC), a third of the frame each way, or a quarter, a fifth or a sixth where a third doesn't
+   lie wholly in the half. False where none does (the view shows no box). */
+bool btbh_gpu_scene_distortion_debug_box(
+    const float clip_plane[4],
+    uint32_t width,
+    uint32_t height,
+    SDL_Rect *box
+) {
+    /* NDC corners: top left, top right, bottom left, bottom right (+y up). */
+    static const float corners[4][2] = { { -1.0f, 1.0f }, { 1.0f, 1.0f }, { -1.0f, -1.0f }, { 1.0f, -1.0f } };
+    uint32_t best = 0u;
+    float best_distance = -INFINITY;
+    for (uint32_t corner = 0u; corner < 4u; ++corner) {
+        const float distance =
+            clip_plane[0] * corners[corner][0] + clip_plane[1] * corners[corner][1] + clip_plane[2];
+        if (distance > best_distance) {
+            best_distance = distance;
+            best = corner;
+        }
+    }
+    for (uint32_t divisor = 3u; divisor <= 6u; ++divisor) {
+        const int box_width = (int)(width / divisor);
+        const int box_height = (int)(height / divisor);
+        if (box_width < 8 || box_height < 8) {
+            return false;
+        }
+        const int x = corners[best][0] < 0.0f ? 0 : (int)width - box_width;
+        const int y = corners[best][1] > 0.0f ? 0 : (int)height - box_height;
+        bool inside = true;
+        for (uint32_t corner = 0u; corner < 4u && inside; ++corner) {
+            const float px = (float)(x + ((corner & 1u) != 0u ? box_width : 0));
+            const float py = (float)(y + ((corner & 2u) != 0u ? box_height : 0));
+            const float ndc_x = 2.0f * px / (float)width - 1.0f;
+            const float ndc_y = 1.0f - 2.0f * py / (float)height;
+            inside = clip_plane[0] * ndc_x + clip_plane[1] * ndc_y + clip_plane[2] >= 0.0f;
+        }
+        if (inside) {
+            box->x = x;
+            box->y = y;
+            box->w = box_width;
+            box->h = box_height;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* RFC 0018 (0.19.1): the distortion composite of a clipped frame with BTBH_DEBUG_DISTORTION. Each view draws its half as
+   without the debug view (`blocks`, the debug flag clear), then its field in its box (btbh_gpu_scene_distortion_debug_box;
+   `debug_blocks`, the flag set): the viewport is the box, so the triangle's texture coordinates span the whole frame
+   there, and the view's clip plane, taken in the box, keeps its half of the field. The scene stays visible round it. */
+static bool btbh_gpu_scene_render_distortion_debug_views(
+    SDL_GPUCommandBuffer *command,
+    SDL_GPUGraphicsPipeline *pipeline,
+    SDL_GPUTexture *target,
+    uint32_t target_width,
+    uint32_t target_height,
+    const BTBHGPUSceneDistortionCompositeUniforms *blocks,
+    const BTBHGPUSceneDistortionCompositeUniforms *debug_blocks,
+    SDL_GPUTextureSamplerBinding *samplers,
+    uint32_t sampler_count,
+    const BTBHGPUSceneViewFrame *views,
+    uint32_t view_count
+) {
+    if (!btbh_gpu_scene_render_fullscreen_views(
+            command,
+            "BTBH HDR Composite Views (distortion)",
+            pipeline,
+            target,
+            false,
+            blocks,
+            (uint32_t)sizeof(blocks[0]),
+            sizeof(blocks[0]),
+            samplers,
+            sampler_count,
+            views,
+            view_count
+        )) {
+        return false;
+    }
+    SDL_InsertGPUDebugLabel(command, "BTBH HDR Composite Views (BTBH_DEBUG_DISTORTION boxes)");
+    SDL_GPUColorTargetInfo color_target;
+    SDL_zero(color_target);
+    color_target.texture = target;
+    color_target.load_op = SDL_GPU_LOADOP_LOAD;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &color_target, 1u, NULL);
+    if (pass == NULL) {
+        return false;
+    }
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    SDL_BindGPUFragmentSamplers(pass, 0u, samplers, sampler_count);
+    for (uint32_t index = 0u; index < view_count; ++index) {
+        SDL_Rect box;
+        if (!btbh_gpu_scene_distortion_debug_box(views[index].clip_plane, target_width, target_height, &box)) {
+            continue;
+        }
+        const SDL_GPUViewport viewport = {
+            (float)box.x, (float)box.y, (float)box.w, (float)box.h, 0.0f, 1.0f
+        };
+        SDL_SetGPUViewport(pass, &viewport);
+        SDL_SetGPUScissor(pass, &box);
+        SDL_PushGPUVertexUniformData(command, 0u, views[index].clip_plane, (uint32_t)sizeof(views[index].clip_plane));
+        SDL_PushGPUFragmentUniformData(command, 0u, &debug_blocks[index], (uint32_t)sizeof(debug_blocks[index]));
+        SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+    }
+    SDL_EndGPURenderPass(pass);
+    return true;
+}
+
 /* btbh_gpu_scene_encode_hbao for a clipped frame: each pass draws every view clipped to its half, with its own
    matrices and its half's plane (BTBHGPUSceneHBAOUniforms.view yzw), so that no tap crosses the line. */
 static bool btbh_gpu_scene_encode_hbao_views(
@@ -15705,8 +15817,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 BTBH_DISTORTION_SUM_LIMIT * (float)render_height / BTBH_DISTORTION_REFERENCE_LINES;
             distortion_uniforms.distortion_frame[3] = temporal_active ? post->temporal_reactive_scale : 0.0f;
             distortion_uniforms.distortion_debug[0] = runtime->distortion_debug_view == 2 ? 1.0f : 0.0f;
+            /* (Each view's block; 0.19.1: declared here for the debug boxes too.) */
+            BTBHGPUSceneDistortionCompositeUniforms view_distortion_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
             if (views_clipped) {
-                BTBHGPUSceneDistortionCompositeUniforms view_distortion_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
                 for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
                     view_distortion_uniforms[view_index] = distortion_uniforms;
                     (void)memcpy(
@@ -15720,6 +15833,29 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         sizeof(view_distortion_uniforms[view_index].distortion_view_plane)
                     );
                 }
+            }
+            if (views_clipped && runtime->distortion_debug_view == 2) {
+                /* 0.19.1: BTBH_DEBUG_DISTORTION on a clipped frame shows each view's field in a box in a corner of
+                   its half, the scene round it (it drew over both halves, hiding the scene). */
+                BTBHGPUSceneDistortionCompositeUniforms debug_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
+                for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+                    debug_uniforms[view_index] = view_distortion_uniforms[view_index];
+                    view_distortion_uniforms[view_index].distortion_debug[0] = 0.0f;
+                }
+                fullscreen_ok = btbh_gpu_scene_render_distortion_debug_views(
+                    command,
+                    runtime->distortion_composite_pipelines[BTBH_GPU_SCENE_DISTORTION_COMPOSITE_VIEWS],
+                    runtime->post_pong_texture,
+                    render_width,
+                    render_height,
+                    view_distortion_uniforms,
+                    debug_uniforms,
+                    composite_samplers,
+                    4u,
+                    view_frames,
+                    view_count
+                );
+            } else if (views_clipped) {
                 fullscreen_ok = btbh_gpu_scene_render_fullscreen_views(
                     command,
                     "BTBH HDR Composite Views (distortion)",

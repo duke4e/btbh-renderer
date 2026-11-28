@@ -606,6 +606,14 @@ bool btbh_gpu_scene_uses_transparent_pass(
     BTBHGPUSceneBlendMode mode,
     bool transparency_enabled
 );
+/* RFC 0018 (0.19.1, btbh_gpu_scene.c): BTBH_DEBUG_DISTORTION's box for a view of a clipped frame of width x height
+   (its clip-space plane), or false where no box fits in its half. */
+bool btbh_gpu_scene_distortion_debug_box(
+    const float clip_plane[4],
+    uint32_t width,
+    uint32_t height,
+    SDL_Rect *box
+);
 bool btbh_gpu_scene_uses_fast_unlit_pipeline(
     const BTBHGPUSceneGeometryBatch *batch
 );
