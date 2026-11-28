@@ -805,9 +805,6 @@ struct BTBHGPUSceneRuntime {
     int distortion_debug_view;
     /* RFC 0019 (lit volumes, phase 1). */
     BTBHGPUSceneVolumeRuntime volumes;
-    /* (Since 0.19.1) the time btbh_gpu_scene_cost_split has spent, so far (a split submits and waits for the GPU with
-       the cost log on; nothing without it), so that the CPU timers around a split can leave it out. */
-    uint64_t cost_split_nanoseconds;
 };
 
 /* A target view's rect (BTBHGPUSceneTargetView, since 0.15.0): the part of the target a scene rendered into it shades,
@@ -1173,6 +1170,18 @@ static double btbh_gpu_cost_step_milliseconds[BTBH_GPU_COST_STEP_COUNT];
 static double btbh_gpu_cost_floor_milliseconds;
 static uint32_t btbh_gpu_cost_pieces;
 static double btbh_gpu_cost_pieces_milliseconds;
+/* (Since 0.19.1) the time the cost log has spent waiting so far: its frames' starts (the warming it waits out, the GPU
+   idle, a pass frame's submission floor) and each piece it submits and waits for (btbh_gpu_cost_submit_piece: every
+   split and every pass frame's step). 0 without the log. A CPU timer that holds any of them leaves out what this grew
+   by inside it (btbh_gpu_cost_less_waits), so that the log's waits never count as encoding. */
+static uint64_t btbh_gpu_cost_waited_nanoseconds;
+
+/* The nanoseconds since `started_ticks`, less the cost log's waits since `waited_at_start` (the counter then). */
+static uint64_t btbh_gpu_cost_less_waits(uint64_t started_ticks, uint64_t waited_at_start) {
+    const uint64_t elapsed = SDL_GetTicksNS() - started_ticks;
+    const uint64_t waited = btbh_gpu_cost_waited_nanoseconds - waited_at_start;
+    return elapsed > waited ? elapsed - waited : 0u;
+}
 
 static bool btbh_gpu_cost_passes_enabled(void) {
     if (btbh_gpu_cost_passes_state < 0) {
@@ -1339,6 +1348,7 @@ void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
     if (!btbh_gpu_cost_log_enabled()) {
         return;
     }
+    const uint64_t wait_started_ticks = SDL_GetTicksNS();
     /* The warming blits and any upload submitted since end before the frame's first measured submit. */
     btbh_gpu_cost_wait_warm();
     (void)SDL_WaitForGPUIdle(device);
@@ -1364,6 +1374,7 @@ void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
             btbh_gpu_cost_floor_milliseconds = btbh_gpu_cost_measure_floor(device);
         }
     }
+    btbh_gpu_cost_waited_nanoseconds += SDL_GetTicksNS() - wait_started_ticks;
 }
 
 /* In a split frame: submits `*command`, waits for it (its submit-to-fence time into `*milliseconds`, 0 when the submit
@@ -1375,6 +1386,7 @@ static bool btbh_gpu_cost_submit_piece(SDL_GPUCommandBuffer **command, double *m
     SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(*command);
     *command = NULL;
     if (fence == NULL) {
+        btbh_gpu_cost_waited_nanoseconds += SDL_GetTicksNS() - submit_started_ticks;
         return false;
     }
     (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
@@ -1383,6 +1395,7 @@ static bool btbh_gpu_cost_submit_piece(SDL_GPUCommandBuffer **command, double *m
     btbh_gpu_cost_pieces += 1u;
     btbh_gpu_cost_pieces_milliseconds += *milliseconds;
     *command = SDL_AcquireGPUCommandBuffer(device);
+    btbh_gpu_cost_waited_nanoseconds += SDL_GetTicksNS() - submit_started_ticks;
     return *command != NULL;
 }
 
@@ -1652,12 +1665,7 @@ static bool btbh_gpu_scene_cost_split(
     BTBHGPUCostGroup finished_group,
     BTBHGPUSceneReport *report
 ) {
-    const uint64_t started = SDL_GetTicksNS();
-    const bool split = btbh_gpu_cost_split(command, finished_group);
-    if (window->scene_runtime != NULL) {
-        window->scene_runtime->cost_split_nanoseconds += SDL_GetTicksNS() - started;
-    }
-    if (split) {
+    if (btbh_gpu_cost_split(command, finished_group)) {
         return true;
     }
     btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
@@ -13703,6 +13711,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         ) /
         1000000.0;
     const uint64_t upload_started_ticks = SDL_GetTicksNS();
+    /* (Since 0.19.1 the upload's time leaves out the cost log's frame start: it waits for its warming and the GPU.) */
+    const uint64_t upload_waited = btbh_gpu_cost_waited_nanoseconds;
     if (transfer_bytes > 0u) {
         const uint64_t map_started_ticks = btbh_gpu_lazy_creation_clock();
         void *mapped = SDL_MapGPUTransferBuffer(device, transfer, true);
@@ -13803,7 +13813,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         SDL_EndGPUCopyPass(copy);
     }
     report->cpu_upload_milliseconds =
-        (double)(SDL_GetTicksNS() - upload_started_ticks) /
+        (double)btbh_gpu_cost_less_waits(upload_started_ticks, upload_waited) /
         1000000.0;
     if (!btbh_gpu_scene_cost_split(
             window,
@@ -14395,9 +14405,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
          transparency_phase < geometry_phase_count;
          ++transparency_phase) {
         const uint64_t geometry_phase_started_ticks = SDL_GetTicksNS();
-        /* (Since 0.19.1 the phase's time leaves out the cost log's splits inside it, the SSAO's, the volumes' apply's
-           and the second view's, which wait for the GPU: with the log on they counted as geometry encode.) */
-        const uint64_t geometry_phase_split_nanoseconds = runtime->cost_split_nanoseconds;
+        /* (Since 0.19.1 the phase's time leaves out the cost log's waits inside it, the splits (the SSAO's, the
+           volumes' apply's, the second view's) and a pass frame's steps (AO, SSR): they counted as geometry encode.) */
+        const uint64_t geometry_phase_waited = btbh_gpu_cost_waited_nanoseconds;
         const bool transparent_phase = transparency_phase != 0u;
         const bool refraction_phase =
             transparency_phase == BTBH_GPU_SCENE_TRANSPARENCY_COUNT;
@@ -14791,6 +14801,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
         BTBHGPUSceneViewFrame *const view_frame = &view_frames[view_index];
         const uint64_t view_started_ticks = SDL_GetTicksNS();
+        /* (Since 0.19.1 a view's time leaves out the cost log's split before the second view.) */
+        const uint64_t view_waited = btbh_gpu_cost_waited_nanoseconds;
         if (view_index > 0u && view_cost_split) {
             SDL_EndGPURenderPass(pass);
             if (!btbh_gpu_scene_cost_split(
@@ -15569,11 +15581,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             );
             return report->result;
         }
-        view_frame->encode_nanoseconds += SDL_GetTicksNS() - view_started_ticks;
+        view_frame->encode_nanoseconds += btbh_gpu_cost_less_waits(view_started_ticks, view_waited);
         }
         SDL_EndGPURenderPass(pass);
-        geometry_encode_nanoseconds += SDL_GetTicksNS() - geometry_phase_started_ticks -
-            (runtime->cost_split_nanoseconds - geometry_phase_split_nanoseconds);
+        geometry_encode_nanoseconds += btbh_gpu_cost_less_waits(geometry_phase_started_ticks, geometry_phase_waited);
         if (!btbh_gpu_scene_cost_split(
                 window,
                 &command,
@@ -15633,6 +15644,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
              radiance_cascades_fallback_debug)) {
             const uint64_t radiance_cascades_started_ticks =
                 SDL_GetTicksNS();
+            /* (Since 0.19.1 the cascades' time leaves out the cost log's splits inside it, RC_SOURCE and RC_FIELD.) */
+            const uint64_t radiance_cascades_waited = btbh_gpu_cost_waited_nanoseconds;
             SDL_GPUTexture *composed_texture = NULL;
             bool radiance_cascades_encoded = false;
             if (radiance_cascades_active) {
@@ -15734,9 +15747,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 }
             }
             radiance_cascades_encode_milliseconds =
-                (double)(
-                    SDL_GetTicksNS() - radiance_cascades_started_ticks
-                ) / 1000000.0;
+                (double)btbh_gpu_cost_less_waits(radiance_cascades_started_ticks, radiance_cascades_waited) /
+                1000000.0;
             if (!btbh_gpu_scene_cost_split(
                     window,
                     &command,
@@ -15772,6 +15784,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     }
 
     const uint64_t post_started_ticks = SDL_GetTicksNS();
+    /* (Since 0.19.1 the post's time leaves out a pass frame's steps inside it, FSR 3's too.) */
+    const uint64_t post_waited = btbh_gpu_cost_waited_nanoseconds;
     /* RFC 0017: an HDR frame's LUT, CAS, tilt-shift and output passes take the post block followed by the highlight
        gain's numbers (P, the knee, the shoulder, the tail's peak; the heat into alpha for BTBH_GPU_HDR_DEBUG); RCAS
        takes the tail's peak. An SDR frame's take the post block, as before. */
@@ -16532,7 +16546,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         }
     }
     report->cpu_post_encode_milliseconds =
-        (double)(SDL_GetTicksNS() - post_started_ticks) /
+        (double)btbh_gpu_cost_less_waits(post_started_ticks, post_waited) /
         1000000.0;
     if (!fullscreen_ok) {
         btbh_gpu_scene_cancel_submission(window, command);
