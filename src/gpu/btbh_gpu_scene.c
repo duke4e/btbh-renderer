@@ -16873,6 +16873,21 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     return report->result;
 }
 
+/* 0.19.1: a prewarm's end: the GPU objects it made (btbh_gpu_prewarm_count_end) in its report's
+   prewarm_created_count, whatever its result (a call that fails part way keeps what it made, and says so). */
+static BTBHGPUResult btbh_gpu_scene_prewarm_counted(
+    BTBHGPUPrewarmCountScope *scope,
+    const char *call,
+    BTBHGPUSceneReport *report,
+    BTBHGPUResult result
+) {
+    const uint32_t made = btbh_gpu_prewarm_count_end(scope, call);
+    if (report != NULL) {
+        report->prewarm_created_count = made;
+    }
+    return result;
+}
+
 BTBHGPUResult btbh_gpu_window_scene_prewarm(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -16895,6 +16910,9 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
     uint32_t batch_count,
     BTBHGPUSceneReport *report
 ) {
+    /* (0.19.1: what it makes is counted, for its report's prewarm_created_count.) */
+    BTBHGPUPrewarmCountScope count_scope;
+    btbh_gpu_prewarm_count_begin(window, &count_scope);
     /* RFC 0017: the HDR passes' shader reference, and a frame's start (an AUTO window takes an HDR change). */
     btbh_gpu_window_hdr_remember_shaders(window, post_fragment_shader_path, shader_format);
     btbh_gpu_window_hdr_frame_start(window);
@@ -16904,7 +16922,7 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
     }
     BTBHGPUFrameContext frame_context;
     btbh_gpu_window_frame_context_fill(window, &frame_context);
-    return btbh_gpu_scene_prewarm_internal(
+    const BTBHGPUResult result = btbh_gpu_scene_prewarm_internal(
         window,
         &frame_context,
         vertex_shader_path,
@@ -16931,6 +16949,7 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
         0u,
         report
     );
+    return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm", report, result);
 }
 
 /* RFC 0019: whether a field texture is one the volumes take: a linear RGBA8 2D texture of this window. */
@@ -17315,6 +17334,9 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
     if (!btbh_gpu_scene_views_valid(views, view_count, 0u, report)) {
         return report->result;
     }
+    /* (0.19.1: what it makes is counted, for its report's prewarm_created_count.) */
+    BTBHGPUPrewarmCountScope count_scope;
+    btbh_gpu_prewarm_count_begin(window, &count_scope);
     /* RFC 0017: the HDR passes' shader reference, and a frame's start (an AUTO window takes an HDR change). */
     btbh_gpu_window_hdr_remember_shaders(window, post_fragment_shader_path, shader_format);
     btbh_gpu_window_hdr_frame_start(window);
@@ -17324,7 +17346,7 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
     }
     BTBHGPUFrameContext frame_context;
     btbh_gpu_window_frame_context_fill(window, &frame_context);
-    return btbh_gpu_scene_prewarm_internal(
+    const BTBHGPUResult result = btbh_gpu_scene_prewarm_internal(
         window,
         &frame_context,
         vertex_shader_path,
@@ -17351,6 +17373,7 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
         view_count,
         report
     );
+    return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm_views", report, result);
 }
 
 /* A target btbh_gpu_window_scene_render_to_target can render into (and its prewarm make ready): a 2D render
@@ -17774,7 +17797,10 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target(
     uint32_t batch_count,
     BTBHGPUSceneReport *report
 ) {
-    return btbh_gpu_scene_prewarm_to_target_internal(
+    /* (0.19.1: what it makes is counted, for its report's prewarm_created_count.) */
+    BTBHGPUPrewarmCountScope count_scope;
+    btbh_gpu_prewarm_count_begin(window, &count_scope);
+    const BTBHGPUResult result = btbh_gpu_scene_prewarm_to_target_internal(
         window,
         target,
         vertex_shader_path,
@@ -17798,6 +17824,7 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target(
         NULL,
         report
     );
+    return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm_render_to_target", report, result);
 }
 
 BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target_view(
@@ -17824,7 +17851,10 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target_view(
     const BTBHGPUSceneTargetView *view,
     BTBHGPUSceneReport *report
 ) {
-    return btbh_gpu_scene_prewarm_to_target_internal(
+    /* (0.19.1: what it makes is counted, for its report's prewarm_created_count.) */
+    BTBHGPUPrewarmCountScope count_scope;
+    btbh_gpu_prewarm_count_begin(window, &count_scope);
+    const BTBHGPUResult result = btbh_gpu_scene_prewarm_to_target_internal(
         window,
         target,
         vertex_shader_path,
@@ -17848,6 +17878,7 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target_view(
         view,
         report
     );
+    return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm_render_to_target_view", report, result);
 }
 
 /* A scene drawn into a render target apart from the window's frame (a unit's portrait). It renders

@@ -1956,6 +1956,15 @@ typedef struct BTBHGPUSceneReport {
        distortion pass ran. */
     uint8_t distortion_sources_drawn;
     uint8_t upscale_reserved[2];
+    /* Since 0.19.1, in what was the report's tail padding (it keeps its 560 bytes on 64-bit), asked for by Be The Bullet
+       Hell v2: in a prewarm's report (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its
+       _view form), the GPU objects the call made: graphics and compute pipelines, samplers, textures and buffers (not
+       the shaders it loaded for its pipelines and released, nor upload buffers). 0 when it found everything made
+       already (a second call with the same arguments): above 0, the call covered something new. A call that fails part
+       way counts what it made before; a present's report has 0. With BTBH_GPU_LOG_LAZY_CREATION=1 a prewarm prints a
+       line for each creation as it makes it ("BTBH_GPU_PREWARM_MADE kind=... ms=..." and the lazy creation log's name;
+       no window's log keeps them) and one with the counts by kind ("BTBH_GPU_PREWARM call=... made=..."). */
+    uint32_t prewarm_created_count;
 } BTBHGPUSceneReport;
 
 typedef struct BTBHGPUFrameTelemetrySample {
@@ -2943,7 +2952,8 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
    size of 0 return BTBH_GPU_INVALID_ARGUMENT. A shader that can't be loaded, or a pipeline the device refuses,
    returns the present's error with the path or SDL's message; what was made before it stays. On success the
    report holds drawable_width/height, batch_count, prepared_geometry_count and upscale_mode (what the frames will
-   run: FSR 1 where FSR 3 is unavailable); its timings stay 0. */
+   run: FSR 1 where FSR 3 is unavailable); its timings stay 0. Since 0.19.1 its prewarm_created_count says how many GPU
+   objects the call made (0: it covered nothing new). */
 BTBHGPUResult btbh_gpu_window_scene_prewarm(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -2968,6 +2978,8 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
 );
 /* Defined when btbh_gpu_window_scene_prewarm exists (since 0.7.0). */
 #define BTBH_GPU_HAS_SCENE_PREWARM 1
+/* Defined when BTBHGPUSceneReport.prewarm_created_count exists (since 0.19.1). */
+#define BTBH_GPU_HAS_PREWARM_CREATED_COUNT 1
 // The primary directional shadow map's size in texels (256-8192 each way; by default 2048 x 2048), for
 // a light-space region that isn't square. Taken at the next scene presented (the map is made anew).
 uint8_t btbh_gpu_window_scene_set_directional_shadow_size(
@@ -3074,7 +3086,7 @@ BTBHGPUResult btbh_gpu_window_scene_render_to_target(
    Refusals: btbh_gpu_window_scene_prewarm's, and a target btbh_gpu_window_scene_render_to_target refuses (NULL,
    another window's, not a render target, an array), with BTBH_GPU_INVALID_ARGUMENT. On success the report holds
    drawable_width/height (the target's size), batch_count, prepared_geometry_count and upscale_mode (what the
-   renders will run); its timings stay 0. */
+   renders will run); its timings stay 0, and (since 0.19.1) prewarm_created_count is what the call made. */
 BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target(
     BTBHGPUWindow *window,
     BTBHGPUTexture *target,

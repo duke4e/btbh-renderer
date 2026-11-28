@@ -18,6 +18,9 @@
  * isn't made; its first frame still makes its pipelines). Windows G (cold) and H (prewarmed) repeat it with the
  * radiance cascades and an omni spot shadow. The refusals run on E.
  *
+ * Since 0.19.1 each prewarm's report says how many GPU objects it made (prewarm_created_count): at least the pipelines
+ * btbh_gpu_creation_stats counted, and 0 for the second call that makes nothing; a present's report says 0.
+ *
  * BTBH_SMOKE_BENCH=cold or =prewarm runs only that window's sequence at 1920x1080 (rendered at 960x540) and prints
  * each frame's times, to compare the two in separate processes (a process's first window pays for the driver's
  * caches); =target-cold or =target-prewarm presents four frames of the window first (its own runtime warm, as a
@@ -649,6 +652,8 @@ static FrameCost run_frame(SmokeWindow *smoke, uint32_t frame, const SmokeSettin
         fprintf(stderr, "frame %u: %s\n", frame, report.message);
     }
     assert(result == BTBH_GPU_OK);
+    /* (0.19.1: a present's report counts no prewarm.) */
+    assert(report.prewarm_created_count == 0u);
     cost.present_milliseconds = milliseconds_since(started);
     cost.report = report;
     (void)btbh_gpu_window_scene_read_telemetry(smoke->window, &cost.telemetry);
@@ -728,6 +733,8 @@ static FrameCost run_target_frame(
         fprintf(stderr, "target frame %u: %s\n", frame, report.message);
     }
     assert(result == BTBH_GPU_OK);
+    /* (0.19.1: a present's report counts no prewarm.) */
+    assert(report.prewarm_created_count == 0u);
     cost.present_milliseconds = milliseconds_since(started);
     cost.report = report;
     const uint64_t wait_started = SDL_GetTicksNS();
@@ -882,6 +889,9 @@ static BTBHGPUResult prewarm_with(
     );
 }
 
+/* 0.19.1: the last prewarm's report's prewarm_created_count (prewarm, prewarm_target). */
+static uint32_t last_prewarm_created;
+
 /* Prewarms and checks that it succeeded; what it made comes back. */
 static BTBHGPUCreationStats prewarm(SmokeWindow *smoke, const SmokeSettings *settings, double *milliseconds) {
     const BTBHGPUCreationStats before = creation_stats();
@@ -899,7 +909,11 @@ static BTBHGPUCreationStats prewarm(SmokeWindow *smoke, const SmokeSettings *set
     assert(report.batch_count == ALL_BATCH_COUNT);
     /* A cube a batch, and the skinned quad's one primitive. */
     assert(report.prepared_geometry_count == ALL_BATCH_COUNT);
-    return creation_since(&before);
+    const BTBHGPUCreationStats made = creation_since(&before);
+    /* 0.19.1: the GPU objects it made: every pipeline the stats counted, and its textures, samplers and buffers. */
+    last_prewarm_created = report.prewarm_created_count;
+    assert(last_prewarm_created >= made.graphics_pipelines + made.compute_pipelines);
+    return made;
 }
 
 static void print_made(const char *label, const BTBHGPUCreationStats *made, double milliseconds) {
@@ -968,7 +982,10 @@ static BTBHGPUCreationStats prewarm_target(
     assert(report.batch_count == ALL_BATCH_COUNT);
     assert(report.prepared_geometry_count == ALL_BATCH_COUNT);
     assert(report.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR1);
-    return creation_since(&before);
+    const BTBHGPUCreationStats made = creation_since(&before);
+    last_prewarm_created = report.prewarm_created_count;
+    assert(last_prewarm_created >= made.graphics_pipelines + made.compute_pipelines);
+    return made;
 }
 #endif
 
@@ -1441,6 +1458,8 @@ int main(void) {
     double prewarm_milliseconds = 0.0;
     const BTBHGPUCreationStats prewarm_made = prewarm(&b, &plain, &prewarm_milliseconds);
     print_made("B prewarm", &prewarm_made, prewarm_milliseconds);
+    const uint32_t b_created = last_prewarm_created;
+    assert(b_created > prewarm_made.graphics_pipelines);
     /* It made what A's frames made, no more. */
     assert(prewarm_made.shaders == cold_made[0].shaders + cold_made[EFFECT_FRAME].shaders);
     assert(prewarm_made.graphics_pipelines ==
@@ -1450,6 +1469,12 @@ int main(void) {
     {
         const BTBHGPUCreationStats again = prewarm(&b, &plain, NULL);
         assert(made_count(&again) == 0u);
+        /* 0.19.1: and its report says so (the first said what it made, its targets and samplers too). */
+        printf("B prewarm: report's prewarm_created_count %u (%llu pipelines among them), the second call's %u\n",
+            (unsigned)b_created,
+            (unsigned long long)(prewarm_made.graphics_pipelines + prewarm_made.compute_pipelines),
+            (unsigned)last_prewarm_created);
+        assert(last_prewarm_created == 0u);
     }
     run_sequence(&b, "B prewarmed", &plain, 0u, FRAME_COUNT, true, warm, warm_made);
     assert_same_frames(cold, warm, FRAME_COUNT, "A and B");
@@ -1525,9 +1550,13 @@ int main(void) {
     assert(target_made.graphics_pipelines ==
            cold_made[0].graphics_pipelines + cold_made[EFFECT_FRAME].graphics_pipelines);
     assert(target_made.compute_pipelines == cold_made[0].compute_pipelines + cold_made[EFFECT_FRAME].compute_pipelines);
+    const uint32_t f_created = last_prewarm_created;
     {
         const BTBHGPUCreationStats again = prewarm_target(&f, f_target, &plain, NULL);
         assert(made_count(&again) == 0u);
+        printf("F target prewarm: report's prewarm_created_count %u, the second call's %u\n", (unsigned)f_created,
+            (unsigned)last_prewarm_created);
+        assert(f_created > 0u && last_prewarm_created == 0u);
     }
     run_target_sequence(&f, f_target, "F target prewarmed", &plain, 0u, FRAME_COUNT, true, warm, warm_made);
     assert_same_frames(cold, warm, FRAME_COUNT, "E and F (targets)");

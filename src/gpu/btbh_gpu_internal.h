@@ -1217,6 +1217,34 @@ uint64_t btbh_gpu_lazy_creation_clock(void);
 void btbh_gpu_lazy_creation_call_timed(BTBHGPULazyTimedCall call, uint64_t started_ticks);
 /* Frees the window's log (btbh_gpu_window_destroy). */
 void btbh_gpu_lazy_creation_release(BTBHGPUWindow *window);
+/* The prewarm's count (0.19.1, BTBHGPUSceneReport.prewarm_created_count; btbh_gpu_device.c): what the wrappers above
+   and below make on this thread between btbh_gpu_prewarm_count_begin and _end, by kind. Per thread (SDL's thread-local
+   storage), so loading on another thread doesn't count; nested scopes add into the outer one. With
+   BTBH_GPU_LOG_LAZY_CREATION=1 each creation is printed as it is made ("BTBH_GPU_PREWARM_MADE", named as the lazy
+   creation log names it, never kept in a window's log) and _end prints the counts ("BTBH_GPU_PREWARM"). Off, a
+   creation costs one atomic load more. */
+typedef struct BTBHGPUPrewarmCount {
+    uint32_t shaders;
+    uint32_t graphics_pipelines;
+    uint32_t compute_pipelines;
+    uint32_t samplers;
+    uint32_t textures;
+    uint32_t buffers;
+    uint32_t transfer_buffers;
+} BTBHGPUPrewarmCount;
+typedef struct BTBHGPUPrewarmCountScope {
+    BTBHGPUPrewarmCount count;
+    BTBHGPUWindow *window;
+    struct BTBHGPUPrewarmCountScope *previous;
+    uint64_t started_ticks;
+    bool listing;
+    bool active;
+} BTBHGPUPrewarmCountScope;
+void btbh_gpu_prewarm_count_begin(BTBHGPUWindow *window, BTBHGPUPrewarmCountScope *scope);
+/* Ends the scope begun on this thread; returns the GPU objects it made that a frame would keep: graphics and compute
+   pipelines, samplers, textures and buffers (not shaders, released after their pipelines, nor upload buffers). `call`
+   names the prewarm in the line. */
+uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char *call);
 /* For measurements (the stage bench): a timed call is recorded when it takes `nanoseconds` over its usual time
    (default 1 ms); 0 records every timed call. */
 void btbh_gpu_lazy_creation_set_call_threshold(uint64_t nanoseconds);
