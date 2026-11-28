@@ -122,7 +122,9 @@ typedef struct BTBHVolumeApplyUniforms {
     uint32_t grid[4];
     float depth[4];                      /* near, far, the curve's constant, the opacity cap (resolved) */
     float controls[4];                   /* reactive_scale, 0, 0, 0 */
-    float owner[4];                      /* the pixels this view's apply owns (btbh_volume_owner_keeps) */
+    /* The pixels this view's apply owns (btbh_volume_owner_keeps): the first and the second view's planes. */
+    float owner_first[4];
+    float owner_second[4];
 } BTBHVolumeApplyUniforms;
 
 /* The analytic tier's block (production_volume_analytic.frag). */
@@ -139,7 +141,9 @@ typedef struct BTBHVolumeAnalyticUniforms {
     float sun_color[4];
     float sky[4];
     uint32_t controls[4];                /* noise octaves, 0, 0, 0 */
-    float owner[4];                      /* the analytic apply's pixels (btbh_volume_owner_keeps); unread elsewhere */
+    /* The analytic pass's pixels (btbh_volume_owner_keeps); unread by the IN_VOLUMES variants. */
+    float owner_first[4];
+    float owner_second[4];
 } BTBHVolumeAnalyticUniforms;
 
 /* BTBHVolumeInUniforms.frame[0], the IN_VOLUMES variants' mode (production_volume_in.hlsli's VOLUME_IN_*), and [1] the
@@ -148,11 +152,10 @@ enum {
     BTBH_VOLUME_IN_NONE = 0,
     BTBH_VOLUME_IN_GRID = 1,
     BTBH_VOLUME_IN_ANALYTIC = 2,
-    BTBH_VOLUME_IN_COMPOSITE = 3,
     BTBH_VOLUME_IN_BLEND_ALPHA = 0,
     BTBH_VOLUME_IN_BLEND_PREMULTIPLIED = 1,
     BTBH_VOLUME_IN_BLEND_ADDITIVE = 2,
-    BTBH_VOLUME_IN_BLEND_NONE = 3
+    BTBH_VOLUME_IN_BLEND_MULTIPLIED = 3
 };
 
 /* The IN_VOLUMES variants' block, the view's (production_volume_in.hlsli; fragment slot 2): the mode, the blend, the
@@ -459,8 +462,8 @@ static inline bool btbh_volume_check(const BTBHGPUSceneVolumes *volumes, char *m
             return false;
         }
     }
-    const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
-        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
+    /* (Bit 2 is free: the first build's composite fold, removed, refused as unknown.) */
+    const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT;
     const char *problem = NULL;
     if (volumes->quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT) {
         problem = "quality is unknown";
@@ -1360,30 +1363,35 @@ static inline void btbh_volume_lookup(const float depth[4], uint32_t depth_count
     *share = q < 1.0f ? q : 1.0f;
 }
 
-/* The pixels a view's apply owns: owner = (a, b, c, first) for the view's half a u + b v + c (its clip in output pixels
-   at the pixel's uv); the first view (or a lone one) keeps 0 and up, the second only above 0, so two complementary
-   halves share no pixel and leave none (production_volume_apply.frag; the hardware clip, widened by a quarter pixel,
-   only bounds the triangle). (0, 0, 0, 1): every pixel. */
-static inline bool btbh_volume_owner_keeps(const float owner[4], float u, float v) {
-    const float d = owner[0] * u + owner[1] * v + owner[2];
-    return owner[3] > 0.5f ? d >= 0.0f : d > 0.0f;
+/* The pixels a view's full-screen pass owns (production_volume.hlsli's volume_owner_keeps): first and second are the
+   first and the second view's halves as planes a u + b v + c (their clips in output pixels at the pixel's uv), w of
+   first the drawing view's index, w of second 1 with two views. With two views the pixel is the one whose plane gives
+   the larger signed distance, the first view's on a tie, whatever the pair (both draws evaluate the same two sums, so
+   exactly one keeps each pixel; the hardware clip, widened by a quarter pixel, only bounds the triangle). One view keeps
+   its own half (zero planes: every pixel). */
+static inline bool btbh_volume_owner_keeps(const float first[4], const float second[4], float u, float v) {
+    const float a = first[0] * u + first[1] * v + first[2];
+    if (second[3] < 0.5f) {
+        return a >= 0.0f;
+    }
+    const float b = second[0] * u + second[1] * v + second[2];
+    return first[3] < 0.5f ? a >= b : b > a;
 }
 
-/* The colour an IN_VOLUMES fragment writes (production_volume_in.hlsli's volume_in_colour): seen through own (S, T in
-   front of it) and made up for behind (what the composite lays on the pixel afterwards; (0, 0, 0, 1) otherwise), by
-   its blend: straight alpha colour * T + S, premultiplied colour * T + alpha * S, additive colour * T, none as it is. */
-static inline void btbh_volume_in_colour(uint32_t blend, const float colour[3], float alpha, const float own[4],
-    const float behind[4], float out[3]) {
-    const float inverse = 1.0f / (behind[3] > 1.0e-4f ? behind[3] : 1.0e-4f);
+/* The colour an IN_VOLUMES fragment writes (production_volume_in.hlsli's volume_in_colour), seen through the media (S,
+   T) in front of it, by its blend: straight alpha colour * T + S, premultiplied colour * T + alpha * S, additive
+   colour * T, multiplied lerp(1, colour, T). */
+static inline void btbh_volume_in_colour(uint32_t blend, const float colour[3], float alpha, const float media[4],
+    float out[3]) {
     for (int channel = 0; channel < 3; ++channel) {
         if (blend == BTBH_VOLUME_IN_BLEND_ALPHA) {
-            out[channel] = (colour[channel] * own[3] + own[channel] - behind[channel]) * inverse;
+            out[channel] = colour[channel] * media[3] + media[channel];
         } else if (blend == BTBH_VOLUME_IN_BLEND_PREMULTIPLIED) {
-            out[channel] = (colour[channel] * own[3] + alpha * (own[channel] - behind[channel])) * inverse;
+            out[channel] = colour[channel] * media[3] + alpha * media[channel];
         } else if (blend == BTBH_VOLUME_IN_BLEND_ADDITIVE) {
-            out[channel] = colour[channel] * own[3] * inverse;
+            out[channel] = colour[channel] * media[3];
         } else {
-            out[channel] = colour[channel];
+            out[channel] = 1.0f - media[3] * (1.0f - colour[channel]);
         }
     }
 }

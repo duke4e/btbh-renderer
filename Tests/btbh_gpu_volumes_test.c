@@ -101,10 +101,10 @@ _Static_assert(offsetof(BTBHGPUSceneVolumeReport, cpu_encode_milliseconds) == 24
 _Static_assert(sizeof(BTBHVolumeRecord) == 128u, "a record is eight float4");
 _Static_assert(sizeof(BTBHVolumeFroxelUniforms) == 3056u, "the froxel block");
 /* (RFC 0019's second pass: the owner rule in the apply's and the analytic tier's blocks, the IN_VOLUMES block.) */
-_Static_assert(sizeof(BTBHVolumeApplyUniforms) == 128u, "the apply block");
-_Static_assert(sizeof(BTBHVolumeAnalyticUniforms) == 464u, "the analytic block");
-_Static_assert(offsetof(BTBHVolumeAnalyticUniforms, owner) == 448u, "the analytic block's owner");
-_Static_assert(sizeof(BTBHVolumeInUniforms) == 512u, "the IN_VOLUMES block");
+_Static_assert(sizeof(BTBHVolumeApplyUniforms) == 144u, "the apply block");
+_Static_assert(sizeof(BTBHVolumeAnalyticUniforms) == 480u, "the analytic block");
+_Static_assert(offsetof(BTBHVolumeAnalyticUniforms, owner_first) == 448u, "the analytic block's owner");
+_Static_assert(sizeof(BTBHVolumeInUniforms) == 528u, "the IN_VOLUMES block");
 _Static_assert(offsetof(BTBHVolumeInUniforms, analytic) == 48u, "the IN_VOLUMES block's analytic media");
 
 static BTBHGPUSceneVolume volume_default(void) {
@@ -706,70 +706,76 @@ static void check_second_pass(void) {
     const float b[3] = {0.1f * (1.0f + 3.0e-6f), 24.0f, 2.74f * (1.0f - 2.0e-6f)};
     const float c[3] = {0.2f, 24.0f, 2.74f};
     assert(btbh_volume_same_slices(a, a) && btbh_volume_same_slices(a, b) && !btbh_volume_same_slices(a, c));
-    /* The owner rule: two complementary halves share no pixel and leave none, also on the line. */
-    const float first[4] = {-0.877582562f * 320.0f, -0.479425539f * 180.0f, 0.877582562f * 160.0f + 0.479425539f * 90.0f,
-        1.0f};
-    const float second[4] = {-first[0], -first[1], -first[2], 0.0f};
-    uint32_t shared = 0u;
-    uint32_t neither = 0u;
-    for (uint32_t y = 0u; y < 180u; ++y) {
-        for (uint32_t x = 0u; x < 320u; ++x) {
-            const float u = ((float)x + 0.5f) / 320.0f;
-            const float v = ((float)y + 0.5f) / 180.0f;
-            const bool one = btbh_volume_owner_keeps(first, u, v);
-            const bool two = btbh_volume_owner_keeps(second, u, v);
-            shared += one && two ? 1u : 0u;
-            neither += !one && !two ? 1u : 0u;
+    /* The owner rule: two halves share no pixel and leave none, also on the line, whether the second plane is the first's
+       exact negation or near it (turned and moved), and one view keeps its own half. */
+    const float exact_first[4] = {-0.877582562f * 320.0f, -0.479425539f * 180.0f,
+        0.877582562f * 160.0f + 0.479425539f * 90.0f, 0.0f};
+    const float exact_second[4] = {-exact_first[0], -exact_first[1], -exact_first[2], 1.0f};
+    const float near_second[4] = {-exact_first[0] * 1.0001f, -exact_first[1] * 0.9999f, -exact_first[2] + 0.3f, 1.0f};
+    const float *seconds[2] = {exact_second, near_second};
+    for (uint32_t pair = 0u; pair < 2u; ++pair) {
+        uint32_t shared = 0u;
+        uint32_t neither = 0u;
+        for (uint32_t y = 0u; y < 180u; ++y) {
+            for (uint32_t x = 0u; x < 320u; ++x) {
+                const float u = ((float)x + 0.5f) / 320.0f;
+                const float v = ((float)y + 0.5f) / 180.0f;
+                /* View 0's draw (first w 0) and view 1's (first w 1), the same planes in view order. */
+                float first0[4];
+                float first1[4];
+                memcpy(first0, exact_first, sizeof(first0));
+                memcpy(first1, exact_first, sizeof(first1));
+                first0[3] = 0.0f;
+                first1[3] = 1.0f;
+                const bool one = btbh_volume_owner_keeps(first0, seconds[pair], u, v);
+                const bool two = btbh_volume_owner_keeps(first1, seconds[pair], u, v);
+                shared += one && two ? 1u : 0u;
+                neither += !one && !two ? 1u : 0u;
+            }
         }
+        assert(shared == 0u && neither == 0u);
     }
-    const float on_line[4] = {1.0f, 0.0f, -0.5f, 1.0f};
-    const float on_line_second[4] = {-1.0f, 0.0f, 0.5f, 0.0f};
-    assert(shared == 0u && neither == 0u);
-    assert(btbh_volume_owner_keeps(on_line, 0.5f, 0.3f) && !btbh_volume_owner_keeps(on_line_second, 0.5f, 0.3f));
-    const float everyone[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    assert(btbh_volume_owner_keeps(everyone, 0.1f, 0.9f));
-    /* The IN_VOLUMES colour: through (S, T) by blend; made up for the composite's media behind. */
+    /* On a tie the first view keeps the pixel; one view keeps its half (and zero planes everything). */
+    const float tie_first0[4] = {1.0f, 0.0f, -0.5f, 0.0f};
+    const float tie_first1[4] = {1.0f, 0.0f, -0.5f, 1.0f};
+    const float tie_second[4] = {-1.0f, 0.0f, 0.5f, 1.0f};
+    assert(btbh_volume_owner_keeps(tie_first0, tie_second, 0.5f, 0.3f));
+    assert(!btbh_volume_owner_keeps(tie_first1, tie_second, 0.5f, 0.3f));
+    const float lone[4] = {1.0f, 0.0f, -0.5f, 0.0f};
+    const float none[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    assert(btbh_volume_owner_keeps(lone, none, 0.6f, 0.3f) && !btbh_volume_owner_keeps(lone, none, 0.4f, 0.3f));
+    assert(btbh_volume_owner_keeps(none, none, 0.1f, 0.9f));
+    /* The IN_VOLUMES colour, by blend: through (S, T). */
     const float colour[3] = {0.8f, 0.4f, 0.2f};
-    const float own[4] = {0.1f, 0.2f, 0.3f, 0.5f};
-    const float nothing[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    const float behind[4] = {0.15f, 0.25f, 0.35f, 0.4f};
+    const float media[4] = {0.1f, 0.2f, 0.3f, 0.5f};
+    const float clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float out[3];
-    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ALPHA, colour, 0.6f, own, nothing, out);
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ALPHA, colour, 0.6f, media, out);
     assert(fabsf(out[0] - 0.5f) < 1.0e-6f && fabsf(out[2] - 0.4f) < 1.0e-6f);
-    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_PREMULTIPLIED, colour, 0.6f, own, nothing, out);
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_PREMULTIPLIED, colour, 0.6f, media, out);
     assert(fabsf(out[0] - (0.4f + 0.06f)) < 1.0e-6f);
-    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ADDITIVE, colour, 0.6f, own, nothing, out);
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ADDITIVE, colour, 0.6f, media, out);
     assert(fabsf(out[1] - 0.2f) < 1.0e-6f);
-    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_NONE, colour, 0.6f, own, behind, out);
-    assert(out[0] == colour[0]);
-    /* Made up: over any opaque value, blending by alpha and laying behind on top gives the colour through own over the
-       opaque value through behind. */
-    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ALPHA, colour, 0.6f, own, behind, out);
-    for (int channel = 0; channel < 3; ++channel) {
-        const float opaque = 0.7f;
-        const float shown = (out[channel] * 0.6f + opaque * 0.4f) * behind[3] + behind[channel];
-        const float wanted = (colour[channel] * own[3] + own[channel]) * 0.6f + (opaque * behind[3] + behind[channel]) * 0.4f;
-        assert(fabsf(shown - wanted) < 1.0e-5f);
+    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_MULTIPLIED, colour, 1.0f, media, out);
+    assert(fabsf(out[0] - 0.9f) < 1.0e-6f && fabsf(out[2] - 0.6f) < 1.0e-6f);
+    /* Without media every blend writes the colour as it is. */
+    for (uint32_t blend = 0u; blend < 4u; ++blend) {
+        btbh_volume_in_colour(blend, colour, 1.0f, clear, out);
+        assert(fabsf(out[0] - colour[0]) < 1.0e-6f && fabsf(out[1] - colour[1]) < 1.0e-6f &&
+            fabsf(out[2] - colour[2]) < 1.0e-6f);
     }
-    btbh_volume_in_colour(BTBH_VOLUME_IN_BLEND_ADDITIVE, colour, 1.0f, own, behind, out);
-    for (int channel = 0; channel < 3; ++channel) {
-        const float opaque = 0.7f;
-        const float shown = (out[channel] + opaque) * behind[3] + behind[channel];
-        const float wanted = colour[channel] * own[3] + opaque * behind[3] + behind[channel];
-        assert(fabsf(shown - wanted) < 1.0e-5f);
-    }
-    /* The new flag is known. */
+    /* The flags' bit 2 (the first build's composite fold, removed) is refused. */
     BTBHGPUSceneVolumes volumes;
     memset(&volumes, 0, sizeof(volumes));
     volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
     volumes.far_distance = 10.0f;
-    volumes.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
+    volumes.flags = 1u << 2;
     char message[256];
     message[0] = '\0';
-    assert(btbh_volume_check(&volumes, message, sizeof(message)));
+    assert(!btbh_volume_check(&volumes, message, sizeof(message)));
     printf("second pass: the ray from the camera 500 out %.4f units off at 90 deep (the first build's two points by the "
-           "near plane: %.4f); slices within a thousandth keep the history; complementary halves share and leave no "
-           "pixel; the IN_VOLUMES colour by blend and made up for the composite\n", error, old_error);
+           "near plane: %.4f); slices within a thousandth keep the history; two halves, exactly or nearly negated, share "
+           "and leave no pixel; the IN_VOLUMES colour by blend\n", error, old_error);
 }
 
 static void check_halves(void) {

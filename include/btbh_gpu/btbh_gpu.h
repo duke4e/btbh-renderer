@@ -1396,10 +1396,14 @@ enum {
      * its own depth instead of drawing over them (v2's lit smoke and flamethrower and plasma puffs; its shots,
      * telegraphs, discs and pickups stay over them). Honoured where the batch draws with the lit particle shader
      * (BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE) or the fast unlit shader (unlit, drawn in the transparent pass, no surface
-     * variant, no world detail texture, no table with map_layers); elsewhere the batch draws as without it. By the
-     * batch's blend: straight alpha writes colour * T + S, premultiplied colour * T + alpha * S, additive colour * T
-     * (S and T the volumes' in-scatter and transmittance between the camera and the fragment, from the view's grid at
-     * the fragment's depth, or at QUALITY_ANALYTIC the media in closed form); a multiplied batch draws as without it. On
+     * variant, no world detail texture, no table with map_layers). Elsewhere it is silently ignored and the batch draws
+     * as without it: a soft particle, a batch the full scene shader draws, and an unlit batch under the radiance
+     * cascades (which take the cascades' scene shader for it) unless they draw it with the fast unlit shader
+     * (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO's transparent part) and it has no
+     * BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK. By the batch's blend: straight alpha writes colour * T + S,
+     * premultiplied colour * T + alpha * S, additive colour * T, multiplied lerp(1, colour, T) (a filter fades into the
+     * fog in front of it), S and T the volumes' in-scatter and transmittance between the camera and the fragment, from
+     * the view's grid at the fragment's depth, or at QUALITY_ANALYTIC the media in closed form. On
      * a frame without volumes the bit changes nothing (to the byte); with them the batch draws with the shader's
      * _volumes variant (production_particle_lit_volumes.frag, its _2d_shadows_volumes and _unshadowed_volumes siblings,
      * production_model_unlit_volumes.frag) on pipelines of its own, which btbh_gpu_window_scene_prewarm makes for a
@@ -3603,8 +3607,7 @@ typedef enum BTBHGPUSceneVolumeQuality {
     BTBH_GPU_SCENE_VOLUME_QUALITY_OFF = 0,
     /* No grid: each pixel takes the global medium and the ALONG_VIEW fields in closed form, unshadowed; local volumes and
        other fields aren't drawn. Laid over the opaque picture in a pass of its own before the transparent pass, as the
-       grid is (or in the HDR composite with BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE). The fallback on a device
-       without 3D RGBA16F and RGBA8 storage textures. */
+       grid is. The fallback on a device without 3D RGBA16F and RGBA8 storage textures. */
     BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC = 1,
     /* The grid: 64 froxels across, 32 slices; one shadow tap; one noise octave. */
     BTBH_GPU_SCENE_VOLUME_QUALITY_LOW = 2,
@@ -3620,16 +3623,8 @@ enum {
     /* Each frame afresh: no history and no jitter (captures, tests, a scripted shot). */
     BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL = 1u << 0,
     /* The global medium (uniform and height fog) takes no light: its emission only. */
-    BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT = 1u << 1,
-    /* At QUALITY_ANALYTIC (asked for or the device's fallback): lay the media in the HDR composite, before its fog,
-       instead of in their own pass before the transparent pass. That saves the pass's read and blend of the scene colour
-       (about 0.05 ms at 1440p on an RTX 3070 Ti with bloom on, when the composite runs anyway; with bloom, fog and the
-       vignette all off the composite runs for the volumes alone and saves nothing), but the composite lays them at the
-       opaque depth over everything the transparent pass drew: it ALSO FOGS EVERY TRANSPARENT BATCH THAT DIDN'T OPT IN
-       (shots, telegraphs, pickups), as the composite's distance fog does, instead of leaving it over the volumes. A batch
-       with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES is made up for it and shows the media at its own depth. No effect on the
-       grid's qualities. Without it the composite's volumes variants are never made. */
-    BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE = 1u << 2
+    BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT = 1u << 1
+    /* (Bit 2 and up: refused.) */
 };
 
 /* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
@@ -3803,10 +3798,9 @@ typedef struct BTBHGPUSceneVolumeReport {
      ambient occlusion, the reflections and the distance pass, before the transparent pass. Transparent and refracting
      batches draw over the volumes (a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES takes them at its own depth);
      bloom, the HDR composite (its distance fog and world-edge fade still at the opaque depth), the grading and the
-     upscalers see them. QUALITY_ANALYTIC takes the same order, unless BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE lays
-     it in the HDR composite over everything the transparent pass drew. Each view of
-     btbh_gpu_window_scene_present_views has its own grid and history; each pixel takes one view's volumes (the first
-     view keeps its own half and the line, the second its own half only).
+     upscalers see them. QUALITY_ANALYTIC takes the same order. Each view of btbh_gpu_window_scene_present_views has its
+     own grid and history; each pixel takes one view's volumes (the view whose half's plane gives it the larger signed
+     distance, the first on a tie), so no pixel by the line takes both or neither.
    - Light: a lit medium scatters albedo times the light it receives: the sun (direction_*, colour and energy of the
      lighting's primary directional light) through its shadow map, the cloud layer's shadow and the height fog's
      sun-ward transmittance, times 4 pi times Henyey-Greenstein's phase over pi, as a lit surface takes the sun; the sky
@@ -3825,9 +3819,8 @@ typedef struct BTBHGPUSceneVolumeReport {
    - FSR 3: from QUALITY_LOW up, the local volumes' opacity at each pixel times reactive_scale goes into its reactive
      mask (the strongest value written stays).
    - Needs production_volume_froxel.comp, production_volume_integrate.comp, production_volume_apply.frag,
-     production_volume_apply_reactive.frag, production_volume_analytic.frag, production_hdr_composite_volumes.frag,
-     production_hdr_composite_distort_volumes.frag and production_hdr_composite_distort_reactive_volumes.frag beside the
-     present's post fragment shader, and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader
+     production_volume_apply_reactive.frag and production_volume_analytic.frag beside the present's post fragment
+     shader, and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader
      (.spv or .metallib, of this release). A present or prewarm that would draw volumes without the file it needs fails
      with BTBH_GPU_INVALID_ARGUMENT, naming it.
    - Prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views) make the volumes' pipelines, grids and buffers for the

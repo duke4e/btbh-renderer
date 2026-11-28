@@ -1,5 +1,5 @@
-// Lit volumes (RFC 0019 phase 1): QUALITY_ANALYTIC laid over the opaque picture before the transparent pass (with
-// BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE the HDR composite's volumes variant takes the media instead).
+// Lit volumes (RFC 0019 phase 1): QUALITY_ANALYTIC laid over the opaque picture before the transparent pass, as the
+// grid's apply.
 // Each pixel takes, along the eye's ray from view depth near to the opaque surface (the background: far), the global
 // medium (uniform and height fog, in closed form) and the ALONG_VIEW fields (production_volume_analytic.hlsli). Blended
 // as the grid's apply (dst * T + S), with the opacity capped. One view's (production_post.vert or
@@ -33,8 +33,9 @@ cbuffer AnalyticUniforms : register(b0, space3)
     float4 volume_sun_color;
     float4 volume_sky;
     uint4 volume_controls;
-    // The pixels this view's pass owns (production_volume_apply.frag's owner).
-    float4 volume_owner;
+    // The pixels this view's pass owns (production_volume_apply.frag's owner_first and owner_second).
+    float4 volume_owner_first;
+    float4 volume_owner_second;
 };
 
 #include "production_volume_analytic.hlsli"
@@ -48,8 +49,7 @@ struct FragmentInput
 float4 main(FragmentInput input) : SV_Target0
 {
     const float2 uv = input.texture_coordinate;
-    const float owned = volume_owner.x * uv.x + volume_owner.y * uv.y + volume_owner.z;
-    if (volume_owner.w > 0.5f ? owned < 0.0f : owned <= 0.0f)
+    if (!volume_owner_keeps(volume_owner_first, volume_owner_second, uv))
     {
         discard;
     }

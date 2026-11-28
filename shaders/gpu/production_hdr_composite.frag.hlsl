@@ -12,30 +12,6 @@ SamplerState bloom_sampler : register(s2, space2);
 Texture2D<float4> distortion_texture : register(t3, space2);
 SamplerState distortion_sampler : register(s3, space2);
 #endif
-#if BTBH_VOLUMES
-// RFC 0019 (lit volumes): the analytic tier laid on the scene here, before the fog (production_volume_analytic.hlsli):
-// the fields' textures after the composite's own.
-#include "production_volume.hlsli"
-#if BTBH_DISTORTION
-Texture2D<float4> volume_field0_texture : register(t4, space2);
-SamplerState volume_field0_sampler : register(s4, space2);
-Texture2D<float4> volume_field0_previous_texture : register(t5, space2);
-SamplerState volume_field0_previous_sampler : register(s5, space2);
-Texture2D<float4> volume_field1_texture : register(t6, space2);
-SamplerState volume_field1_sampler : register(s6, space2);
-Texture2D<float4> volume_field1_previous_texture : register(t7, space2);
-SamplerState volume_field1_previous_sampler : register(s7, space2);
-#else
-Texture2D<float4> volume_field0_texture : register(t3, space2);
-SamplerState volume_field0_sampler : register(s3, space2);
-Texture2D<float4> volume_field0_previous_texture : register(t4, space2);
-SamplerState volume_field0_previous_sampler : register(s4, space2);
-Texture2D<float4> volume_field1_texture : register(t5, space2);
-SamplerState volume_field1_sampler : register(s5, space2);
-Texture2D<float4> volume_field1_previous_texture : register(t6, space2);
-SamplerState volume_field1_previous_sampler : register(s6, space2);
-#endif
-#endif
 
 cbuffer CompositeUniforms : register(b0, space3)
 {
@@ -63,36 +39,7 @@ cbuffer CompositeUniforms : register(b0, space3)
     // x = 1 shows the field instead of the scene (BTBH_DEBUG_DISTORTION); yzw = unused
     float4 distortion_debug;
 #endif
-#if BTBH_VOLUMES
-    // RFC 0019: btbh_gpu_volumes.h's BTBHVolumeAnalyticUniforms (the view's).
-    float4x4 volume_inverse_view_projection;
-    float4 volume_camera_cap;
-    float4 volume_range;
-    float4 volume_global_albedo_density;
-    float4 volume_global_emission_g;
-    float4 volume_height;
-    float4 volume_scales;
-    VolumeField volume_fields[2];
-    float4 volume_sun_direction_energy;
-    float4 volume_sun_color;
-    float4 volume_sky;
-    uint4 volume_controls;
-#endif
 };
-
-#if BTBH_VOLUMES
-#include "production_volume_analytic.hlsli"
-
-// The analytic media on the pixel's ray to its opaque depth (the background: far) over the colour: colour * T + S.
-float3 composite_volumes(float2 uv, float3 color)
-{
-    float3 ray_point;
-    float z;
-    volume_analytic_pixel_point(uv, depth_texture.SampleLevel(depth_sampler, uv, 0.0f), ray_point, z);
-    const float4 media = volume_analytic_segment(volume_analytic_ray(ray_point, z), z);
-    return color * media.a + media.rgb;
-}
-#endif
 
 struct FragmentInput
 {
@@ -145,9 +92,6 @@ float4 main(FragmentInput input) : SV_Target0
 {
     const float2 uv = input.texture_coordinate;
     float3 color = scene_texture.SampleLevel(scene_sampler, uv, 0.0f).rgb;
-#if BTBH_VOLUMES
-    color = composite_volumes(uv, color);
-#endif
 
     if (fog_shape.z > 0.5f)
     {
@@ -238,9 +182,6 @@ CompositeOutput main(FragmentInput input)
         color.r = scene_texture.SampleLevel(scene_sampler, red_uv, 0.0f).r;
         color.b = scene_texture.SampleLevel(scene_sampler, blue_uv, 0.0f).b;
     }
-#if BTBH_VOLUMES
-    color = composite_volumes(green_uv, color);
-#endif
 
     if (fog_shape.z > 0.5f)
     {

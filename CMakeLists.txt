@@ -338,9 +338,6 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_volume_apply.frag|fragment"
         "production_volume_apply_reactive.frag|fragment"
         "production_volume_analytic.frag|fragment"
-        "production_hdr_composite_volumes.frag|fragment"
-        "production_hdr_composite_distort_volumes.frag|fragment"
-        "production_hdr_composite_distort_reactive_volumes.frag|fragment"
         "production_particle_lit_volumes.frag|fragment"
         "production_particle_lit_2d_shadows_volumes.frag|fragment"
         "production_particle_lit_unshadowed_volumes.frag|fragment"
@@ -537,7 +534,7 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hdr_composite.frag.hlsl"
             )
         endif()
-        # RFC 0019: the volumes variants (the composite's, the lit particle's, the fast unlit shader's) are their source
+        # RFC 0019: the IN_VOLUMES variants (the lit particle's, the fast unlit shader's) are their source
         # with a define, and the volumes' helpers; the analytic tier's shared helpers.
         if(_shader_name MATCHES "^(production_[a-z0-9_]+)_volumes\\.frag$")
             list(
@@ -546,7 +543,6 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume.hlsli"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_analytic.hlsli"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_in.hlsli"
-                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hdr_composite.frag.hlsl"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_particle_lit.frag.hlsl"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model_unlit.frag.hlsl"
             )

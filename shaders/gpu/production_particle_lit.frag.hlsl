@@ -12,7 +12,7 @@
 // src/gpu/btbh_gpu_particle.h holds C copies of the wrap, the phase and the fog, for the native tests.
 //
 // RFC 0019: with BTBH_IN_VOLUMES 1 (the _volumes variants, for a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES on a
-// frame with volumes) it also takes the media in front of it at its own depth, joined with the fog's make-up.
+// frame with volumes) it also takes the media in front of it at its own depth, before the fog.
 
 #ifndef BTBH_DIRECTIONAL_SHADOWS
 #define BTBH_DIRECTIONAL_SHADOWS 1
@@ -704,32 +704,9 @@ FragmentOutput main(FragmentInput input)
     color += emission;
 
 #if BTBH_IN_VOLUMES
-    // RFC 0019: the media in front of it (own) and, where the composite lays them (VOLUME_IN_COMPOSITE), in front of
-    // the opaque depth behind it, joined with the fog at its own depth and behind it: the colour written is the one the
-    // composite's (pixel * T + S) * (1 - fog) + fog colour * fog turns into the puff seen through the media, fogged.
-    float own_fog = 0.0f;
-    float behind_fog = 0.0f;
-    [branch]
-    if (particle_controls.w > 0.5f && has_distance)
-    {
-        own_fog = particle_fog_amount(view_depth, drawn_position.xz);
-        if (scene_distance < 5.0e5f)
-        {
-            const float ratio = scene_distance / max(camera_distance, 0.000001f);
-            behind_fog = particle_fog_amount(
-                view_depth * ratio,
-                camera_position.xz + (drawn_position.xz - camera_position.xz) * ratio
-            );
-        }
-    }
-    float4 own_media;
-    float4 behind_media;
-    volume_in_media(pixel_uv, drawn_position, view_depth, scene_distance, own_media, behind_media);
-    const float3 target =
-        (color * own_media.a + own_media.rgb) * (1.0f - own_fog) + particle_fog_color_density.rgb * own_fog;
-    color = (target - behind_media.rgb * (1.0f - behind_fog) - particle_fog_color_density.rgb * behind_fog) /
-        max(behind_media.a * (1.0f - behind_fog), 0.0001f);
-#else
+    // RFC 0019: the media in front of it at its own depth (straight alpha: colour * T + S), before the fog.
+    color = volume_in_colour(color, alpha, volume_in_media(pixel_uv, drawn_position, view_depth));
+#endif
     // Fog at its own depth (own), made up for the composite's fog at the opaque depth behind it (behind; 0 over the
     // background, which the composite leaves): the composite's lerp(pixel, fog, behind) then leaves the puff fogged
     // at its own depth over the background fogged at its own, for every layer of puffs over the pixel.
@@ -748,7 +725,6 @@ FragmentOutput main(FragmentInput input)
         }
         color = (color * (1.0f - own) + particle_fog_color_density.rgb * (own - behind)) / max(1.0f - behind, 0.0001f);
     }
-#endif
 
     FragmentOutput output;
     output.color = float4(color, alpha);

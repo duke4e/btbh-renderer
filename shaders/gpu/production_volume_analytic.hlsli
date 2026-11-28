@@ -1,5 +1,5 @@
 // Lit volumes (RFC 0019): the analytic tier's media along one eye ray, for the shaders that evaluate it per pixel
-// (production_volume_analytic.frag, the HDR composite's volumes variants) and per fragment (the IN_VOLUMES variants of
+// (production_volume_analytic.frag) and per fragment (the IN_VOLUMES variants of
 // the lit particle and the fast unlit shaders). btbh_gpu_volumes.h's btbh_volume_analytic is the reference.
 //
 // The includer declares, before including this (and after production_volume.hlsli):

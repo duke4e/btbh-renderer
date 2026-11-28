@@ -15,9 +15,7 @@
  * (default 8) frames submitted back to back and a wait for the GPU: the GPU's time a frame is the sample's wall time over
  * the batch. BTBH_VOLUMES_BENCH_ROUNDS (default 24) rounds after 4 dropped ones.
  *
- * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it (the HDR composite then runs anyway: at
- * QUALITY_ANALYTIC with BTBH_VOLUMES_BENCH_IN_COMPOSITE the volumes are laid there); BTBH_VOLUMES_BENCH_IN_COMPOSITE (set)
- * asks for BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE (without it ANALYTIC has its own pass, as the grid's apply).
+ * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
  *
@@ -560,9 +558,6 @@ int main(void) {
     volumes->far_distance = 90.0f;
     volumes->slice_curve = 0.5f;
     volumes->temporal_blend = 0.1f;
-    if (SDL_getenv("BTBH_VOLUMES_BENCH_IN_COMPOSITE") != NULL) {
-        volumes->flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_IN_COMPOSITE;
-    }
     volumes->reactive_scale = 0.3f;
     volumes->global_albedo[0] = 0.85f;
     volumes->global_albedo[1] = 0.88f;

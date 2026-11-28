@@ -29,10 +29,12 @@ cbuffer ApplyUniforms : register(b0, space3)
     float4 depth;
     // x the reactive mask's scale
     float4 controls;
-    // The pixels this view's apply owns (btbh_volume_owner_keeps): a u + b v + c (its clip in output pixels at the
-    // pixel's uv), the first view keeping 0 and up, the second only above 0; (0, 0, 0, 1) every pixel. Two views'
-    // halves then share no pixel: the widened hardware clip alone would fog a pixel by the line twice.
-    float4 owner;
+    // The pixels this view's apply owns (btbh_volume_owner_keeps): the first and the second view's halves as planes
+    // (a u + b v + c, their clips in output pixels at the pixel's uv), w of the first the view's index, w of the second 1
+    // with two views. A pixel is the view's whose plane gives the larger signed distance (the first on a tie; one view
+    // keeps its half), the same sums in both views' draws: no pixel is fogged twice or missed, whatever the pair.
+    float4 owner_first;
+    float4 owner_second;
 };
 
 struct FragmentInput
@@ -52,8 +54,7 @@ struct FragmentOutput
 FragmentOutput main(FragmentInput input)
 {
     const float2 uv = input.texture_coordinate;
-    const float owned = owner.x * uv.x + owner.y * uv.y + owner.z;
-    if (owner.w > 0.5f ? owned < 0.0f : owned <= 0.0f)
+    if (!volume_owner_keeps(owner_first, owner_second, uv))
     {
         discard;
     }

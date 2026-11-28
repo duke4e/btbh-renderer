@@ -340,6 +340,21 @@ float volume_profile_integral(VolumeField field, float y0, float dy, float lengt
     return sum / abs(dy);
 }
 
+// Whether a view's full-screen pass owns the pixel at uv (btbh_volume_owner_keeps): first and second are the views'
+// halves as planes in uv (w of first the drawing view's index, w of second 1 with two views); with two views the pixel
+// is the one whose plane gives the larger signed distance, the first view's on a tie; one view keeps its half (zero
+// planes: everything). Both draws evaluate the same two sums, so exactly one keeps each pixel.
+bool volume_owner_keeps(float4 first, float4 second, float2 uv)
+{
+    const float a = first.x * uv.x + first.y * uv.y + first.z;
+    if (second.w < 0.5f)
+    {
+        return a >= 0.0f;
+    }
+    const float b = second.x * uv.x + second.y * uv.y + second.z;
+    return first.w < 0.5f ? a >= b : b > a;
+}
+
 // The opacity cap: (S, T) scaled so that 1 - T is at most cap.
 float4 volume_cap(float4 result, float cap)
 {

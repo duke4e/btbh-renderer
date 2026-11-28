@@ -7,21 +7,18 @@ Texture2D<float> dig_mask_texture : register(t2, space2);
 SamplerState dig_mask_sampler : register(s2, space2);
 #if BTBH_IN_VOLUMES
 // RFC 0019 (production_model_unlit_volumes.frag, a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES on a frame with
-// volumes): the view's integrated grid, the scene's distance (the opaque depth behind, for VOLUME_IN_COMPOSITE) and
-// the analytic media's field textures (production_volume_in.hlsli).
+// volumes): the view's integrated grid and the analytic media's field textures (production_volume_in.hlsli).
 #include "production_volume.hlsli"
 Texture3D<float4> volume_in_grid_texture : register(t3, space2);
 SamplerState volume_in_grid_sampler : register(s3, space2);
-Texture2D<float> volume_in_scene_distance : register(t4, space2);
-SamplerState volume_in_scene_distance_sampler : register(s4, space2);
-Texture2D<float4> volume_field0_texture : register(t5, space2);
-SamplerState volume_field0_sampler : register(s5, space2);
-Texture2D<float4> volume_field0_previous_texture : register(t6, space2);
-SamplerState volume_field0_previous_sampler : register(s6, space2);
-Texture2D<float4> volume_field1_texture : register(t7, space2);
-SamplerState volume_field1_sampler : register(s7, space2);
-Texture2D<float4> volume_field1_previous_texture : register(t8, space2);
-SamplerState volume_field1_previous_sampler : register(s8, space2);
+Texture2D<float4> volume_field0_texture : register(t4, space2);
+SamplerState volume_field0_sampler : register(s4, space2);
+Texture2D<float4> volume_field0_previous_texture : register(t5, space2);
+SamplerState volume_field0_previous_sampler : register(s5, space2);
+Texture2D<float4> volume_field1_texture : register(t6, space2);
+SamplerState volume_field1_sampler : register(s6, space2);
+Texture2D<float4> volume_field1_previous_texture : register(t7, space2);
+SamplerState volume_field1_previous_sampler : register(s7, space2);
 #include "production_volume_in.hlsli"
 #endif
 
@@ -109,13 +106,8 @@ FragmentOutput main(FragmentInput input)
         float3 fragment_point;
         float view_depth;
         volume_in_fragment(input.pixel_position, pixel_uv, fragment_point, view_depth);
-        const float scene_distance = volume_in_frame.x == VOLUME_IN_COMPOSITE
-            ? volume_in_scene_distance.SampleLevel(volume_in_scene_distance_sampler, pixel_uv, 0.0f)
-            : 1.0e6f;
-        float4 own_media;
-        float4 behind_media;
-        volume_in_media(pixel_uv, fragment_point, view_depth, scene_distance, own_media, behind_media);
-        output.color.rgb = volume_in_colour(output.color.rgb, output.color.a, own_media, behind_media);
+        output.color.rgb = volume_in_colour(output.color.rgb, output.color.a,
+            volume_in_media(pixel_uv, fragment_point, view_depth));
     }
 #endif
     output.ambient = 0.0f;
