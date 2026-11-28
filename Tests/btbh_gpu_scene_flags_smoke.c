@@ -2841,10 +2841,17 @@ static void check_refusals(SmokeWindow *smoke) {
     free(image);
 #if defined(SMOKE_HAS_0120)
     /* 0.12.0: flags2's bits 1 to 7 are unknown (present and prewarm); its bit 0 alone is taken. 0.18.0: bits 2 and 3
-       are RFC 0020's cover (btbh_gpu_scene_cover_smoke), so 1 and 4 to 7 stay unknown. */
+       are RFC 0020's cover (btbh_gpu_scene_cover_smoke), so 1 and 4 to 7 stay unknown. 0.20.0: bit 4 is RFC 0016's
+       depth prepass (btbh_gpu_scene_prepass_smoke), so 1 and 5 to 7 stay unknown (bit 1, IN_VOLUMES, is refused on this
+       opaque batch). */
     for (uint32_t bit = 1u; bit < 8u; ++bit) {
 #if defined(BTBH_GPU_SCENE_HAS_COVER)
         if (bit == 2u || bit == 3u) {
+            continue;
+        }
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_DEPTH_PREPASS)
+        if (bit == 4u) {
             continue;
         }
 #endif
