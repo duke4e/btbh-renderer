@@ -10,7 +10,9 @@ All notable changes to this project are documented here. The format follows
 From v2's tests of 0.17.0 and 0.18.0, on `feature/0.19.1-small-asks` (from `release/0.19.0`). All additive and opt-in:
 a game that uses none of it draws byte for byte as 0.19.0, and no struct changes size (the HDR state's new bytes take
 its first reserved word, the scene report's count its tail padding). Rust bindings: `BTBHGPUWindowHDRState.reserved`
-is `[u32; 4]` now (was 5), after the new bytes; `BTBHGPUSceneReport` gains a field at its end.
+is `[u32; 4]` now (was 5), after the new bytes, and a host built against 0.19.0's header sees its first reserved word
+non-zero once the state changes (those bytes are `change_cause` and `overrides`); `BTBHGPUSceneReport` gains a field at
+its end.
 
 #### Added
 - **HDR: the cause of the last change** (`BTBH_GPU_HAS_HDR_CHANGE_CAUSE`, RFC 0017 as built item 24):
@@ -19,10 +21,10 @@ is `[u32; 4]` now (was 5), after the new bytes; `BTBHGPUSceneReport` gains a fie
   included), `SYSTEM` 2 (an SDL HDR or display event), `FALLBACK` 3 (the renderer's own fall back to SDR: `lost`, failed
   acquires, the encode unavailable), `RECHECK` 4 (the renderer's re-check found what SDL reports changed with no event:
   AUTO's frame-start re-check with its switch, or `hdr_state`). Read it when the snapshot's `hdr_changed` is 1, or
-  compare `serial` with the one `set_hdr` returned. The HDR line ends with `cause=`.
+  compare `serial` with the one `set_hdr` returned. The HDR line has `cause=` after `serial=`.
 - **HDR: the debug overrides** (item 25): **`overrides`** (offset 77) holds `BTBH_GPU_HDR_OVERRIDE_MODE`
   (`BTBH_GPU_HDR` sets the mode and composition: the host's don't take effect), `_NITS` (`BTBH_GPU_HDR_NITS`) and
-  `_SIMULATE` (`BTBH_GPU_HDR_SIMULATE`). The line ends with `overrides=`. Bytes 78-79 are `change_reserved`.
+  `_SIMULATE` (`BTBH_GPU_HDR_SIMULATE`). The line has `overrides=` after `cause=`. Bytes 78-79 are `change_reserved`.
 - **`btbh_gpu_texture_info(texture, info)`** (`BTBH_GPU_HAS_TEXTURE_INFO`, item 26): **`BTBHGPUTextureInfo`** (32 bytes:
   width, height, layer_count, mip_count, `format` as a `BTBHGPUTextureFormat`, flags `BTBH_GPU_TEXTURE_INFO_RENDER_TARGET`
   and `_HEIGHTFIELD`, reserved[2]) from the renderer's own record: a `FRAME_FORMAT` render target says whether it got
@@ -46,7 +48,10 @@ is `[u32; 4]` now (was 5), after the new bytes; `BTBHGPUSceneReport` gains a fie
   a cover are still refused.
 - **An SDL HDR or display event takes a new serial at the poll that sees it** (cause `SYSTEM`), and the next frame's
   start takes another only when what SDL reports changed since (it logged the event with a new serial every time). An
-  event, then the host's own `set_hdr` before the next frame, leaves the state the host's.
+  event, then the host's own `set_hdr` before the next frame, leaves the state the host's, with `set_hdr`'s serial,
+  when that `set_hdr` changes the mode or composition (it asks SDL) or the event changed nothing SDL reports; after a
+  `set_hdr` of nits alone (which doesn't ask SDL), a change the event made reaches the state at the frame start as
+  `SYSTEM`, with a new serial.
 - **`BTBH_DEBUG_DISTORTION` on a split frame** (RFC 0018 item 15) shows each view's field in a box in a corner of its
   half (a third of the frame each way, smaller where a third doesn't fit), the scene round it, instead of over both
   halves. A frame without views keeps the whole-frame field. Debug only; no shader changes.
@@ -61,8 +66,6 @@ is `[u32; 4]` now (was 5), after the new bytes; `BTBHGPUSceneReport` gains a fie
   the bench's mostly level city, so v2's 0.04 at 4K means about a third of its covered pixels lie inside the reach. A
   `COARSE` shader variant would cut the fixed part for `COARSE` batches (at most about 0.15 ms at 4K, 0.04 at the Deck
   preset on a fully covered frame); it is the next step if v2 wants it, measured before it is kept.
-- **The HDR line's `cause=` and `overrides=` come last,** after the reason, so a long fallback reason (a shader path)
-  can cut them at the line's 512 characters; the state's fields are whole.
 - **`FALLBACK` from `lost`** isn't reachable on this PC (it needs a swapchain that loses its HDR composition); it takes
   the encode fallback's path, which the smoke checks.
 - **Cover shaders from 0.18.0 or 0.19.0 ignore `BATCH_TINT`** and draw the layer's own colour: the flag reads a field

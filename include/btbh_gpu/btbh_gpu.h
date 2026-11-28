@@ -2133,7 +2133,10 @@ typedef enum BTBHGPUHDRChangeCause {
     BTBH_GPU_HDR_CAUSE_HOST = 1,
     /* An SDL event: the OS's HDR state changed, or the window moved to another display. Set at the
        btbh_gpu_window_poll_events that saw the event (with a new serial and hdr_changed), and kept by what the next
-       frame's start makes of it (an AUTO switch, or what SDL then reports). */
+       frame's start makes of it (an AUTO switch, or what SDL then reports). A set_hdr between that poll and the frame
+       start makes the state HOST. The frame start then takes SYSTEM again, with another serial, only if the event
+       changed what SDL reports and the set_hdr didn't ask SDL: a set_hdr that changes the mode or composition asks it
+       (the state stays HOST, its serial set_hdr's), one of nits alone doesn't. */
     BTBH_GPU_HDR_CAUSE_SYSTEM = 2,
     /* The renderer fell back to SDR on its own: the swapchain lost its HDR composition, swapchain acquires kept failing
        (fallback LOST), or the HDR encode couldn't be made (SWITCH_FAILED, "The HDR encode is unavailable ..."). */
@@ -2240,10 +2243,11 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
 /* Writes the window's HDR line into `buffer`, NUL-terminated and truncated to capacity - 1, and returns the characters
    written (0 for NULL arguments). For the host's own log. With BTBH_GPU_HDR_LOG=1 the renderer prints the same line
    through SDL_Log at the claim and at every change; it prints a fall back to SDR the host didn't ask for (event lost or
-   encode) always. One line of key=value fields: event, serial, gpu, wine, simulate,
-   display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode, composition, swapchain, colorspace,
-   frame, target, paper, peak, P, metadata, fallback (with reason="..." when not none), switch_ms; and since 0.19.1
-   cause (claim, host, system, fallback, recheck) and overrides (none, or mode, nits, simulate joined by commas). */
+   encode) always. One line of key=value fields: event, serial, cause and overrides (since 0.19.1: the state's
+   change_cause as claim, host, system, fallback or recheck; overrides as none, or mode, nits, simulate joined by
+   commas), gpu, wine, simulate, display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode,
+   composition, swapchain, colorspace, frame, target, paper, peak, P, metadata, fallback (with reason="..." when not
+   none), switch_ms. */
 #define BTBH_GPU_HDR_DESCRIBE_CAPACITY 512u
 uint32_t btbh_gpu_window_hdr_describe(
     BTBHGPUWindow *window,

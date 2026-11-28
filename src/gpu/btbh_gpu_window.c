@@ -1027,12 +1027,15 @@ uint32_t btbh_gpu_window_hdr_describe(
     const int written = snprintf(
         buffer,
         capacity,
-        "BTBH_GPU_HDR event=%s serial=%u gpu=%s wine=%u simulate=%s display=%u '%s' os_hdr=%u sdr_white=%.3f "
-        "(%.0f nits) headroom=%.3f peak_reported=%.0f supported=%s available=%u mode=%s composition=%s swapchain=%s "
-        "colorspace=%s frame=%s target=%s paper=%.0f peak=%.0f P=%.2f metadata=%u%s fallback=%s%s switch_ms=%.1f "
-        "cause=%s overrides=%s",
+        "BTBH_GPU_HDR event=%s serial=%u cause=%s overrides=%s gpu=%s wine=%u simulate=%s display=%u '%s' os_hdr=%u "
+        "sdr_white=%.3f (%.0f nits) headroom=%.3f peak_reported=%.0f supported=%s available=%u mode=%s composition=%s "
+        "swapchain=%s colorspace=%s frame=%s target=%s paper=%.0f peak=%.0f P=%.2f metadata=%u%s fallback=%s%s "
+        "switch_ms=%.1f",
         window->hdr_event[0] != '\0' ? window->hdr_event : "state",
         (unsigned)state->serial,
+        /* (0.19.1: before the display's name and the reason, whose lengths vary, so a long reason never cuts them.) */
+        btbh_gpu_hdr_cause_name(state->change_cause),
+        overrides[0] != '\0' ? overrides : "none",
         driver != NULL ? driver : "none",
         (unsigned)state->under_wine,
         window->hdr_simulate == (uint8_t)BTBH_GPU_SWAPCHAIN_HDR10_ST2084
@@ -1060,9 +1063,7 @@ uint32_t btbh_gpu_window_hdr_describe(
         state->metadata_set != 0u ? "" : " (SDL 3.4.2 has no call)",
         btbh_gpu_hdr_fallback_name(state->fallback),
         reason,
-        state->last_switch_milliseconds,
-        btbh_gpu_hdr_cause_name(state->change_cause),
-        overrides[0] != '\0' ? overrides : "none"
+        state->last_switch_milliseconds
     );
     if (written < 0) {
         buffer[0] = '\0';
