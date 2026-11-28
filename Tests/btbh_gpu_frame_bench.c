@@ -86,7 +86,41 @@
  *   light-off.
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
- *   present call's wall clock (tools/frame_bench_cpu.py summarises them).
+ *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
+ *   submit-cost measurement) the line goes after the canvas present and adds upload=, acquire= and post= (the report's
+ *   other CPU fields) and canvas= (the canvas present's wall clock, which submits the frame).
+ * - BTBH_FRAME_BENCH_SUBMIT=1 (0.19.0's bench, with BTBH_FRAME_BENCH_CPU=1): each window's frame telemetry on
+ *   (btbh_gpu_window_set_frame_telemetry_enabled), and after each canvas present the bench waits for the frame's fence
+ *   (btbh_gpu_window_finish_frame_telemetry, outside every timed span), so every frame starts with the GPU idle. The
+ *   line adds submit= (SDL_SubmitGPUCommandBufferAndAcquireFence's wall clock: vkEndCommandBuffer, vkQueueSubmit and
+ *   SDL's clean-up of finished command buffers; a hidden window presents nothing) and gpu= (the fence's completion,
+ *   from the submit's start: the GPU's frame, since the GPU starts idle).
+ * - The kit (0.19.0's bench, RFC 0011 phase 2 and RFC 0016): a mode "kit<k>" with '+' options replaces the frame's
+ *   draws by BTBH_FRAME_BENCH_INSTANCES (default 6000) instances of the 32 kit pieces in a fixed order, piece after
+ *   piece (each piece's instances on random lots, the same for every k), cut into draws of k instances each (kit1:
+ *   6,000 draws; kit4: 1,504; kit32: 192), then the ground. The GPU gets the same triangles in the same order whatever
+ *   k is, so differences between k are what a draw costs (tools/frame_bench_kit.py pairs the windows round by round).
+ *   One material, so every draw after the first continues a run; options:
+ *   +table (the world-detail table of mode table), +arena (the pieces in the shared geometry buffers), +mat2 (every
+ *   other draw's roughness 0.72: every draw starts a run), +noshadow (the kit casts no sun or spot shadow, as most of
+ *   v2's kit), +noruns, +groundfirst (the ground before the kit), +f2b (the opaque sort front to back,
+ *   BTBH_GPU_SCENE_OPAQUE_SORT_FRONT_TO_BACK; the kit's draws are movable), and RFC 0016's emulated prepass: +pre (each
+ *   opaque draw first as a cheap copy, unlit, untextured, casting nothing, all copies before every original; the
+ *   originals then draw with depth LESS_EQUAL and shade only what is in front: an upper bound of a depth prepass's
+ *   cost, as the copies still shade and write the colour targets), +preonly (the copies alone).
+ * - BTBH_FRAME_BENCH_VIEWS=2 (0.19.0's bench; 0.16.0 and later): every window presents two views
+ *   (btbh_gpu_window_scene_present_views), Be The Bullet Hell v2's co-op split: two cameras 16 units apart, the frame
+ *   split vertically at its middle, every batch drawn in both views (no culling by view). Two views run FSR 1 and no
+ *   cascades.
+ * - BTBH_FRAME_BENCH_SAMPLE=<hz> (0.19.0's bench, Windows): a sampling profiler (Tests/btbh_gpu_bench_sampler.h) over
+ *   each timed frame's scene and canvas presents, tagged by window; its tables follow "BENCH done". Build with /Zi and
+ *   /DEBUG and BTBH_SDL_DEBUG_INFO=ON for names. The sampled run's timings mean nothing.
+ * - BTBH_FRAME_BENCH_OVERDRAW=1 (0.19.0's bench, RFC 0016): no frames; for each window, the opaque draws' triangles
+ *   rasterised on the CPU at the render size from the camera (back faces culled, pixel centres, depth LESS), printing
+ *   "BENCH overdraw ..." lines: the pixels covered, the fragments rasterised (depth complexity) and the fragments that
+ *   pass the depth test (an exact per-pixel early-Z) in the submitted order, in instances sorted front to back and
+ *   back to front, and in the renderer's front-to-back sort of the batches; with 2x2 quads (the lanes a GPU shades:
+ *   four for each quad a triangle reaches with a passing fragment), and after a depth prepass (a depth-equal pass).
  *
  * Output: "BENCH window <n> <directory> ..." per window, "BENCH turn <window> <round>" before each turn, then the
  * core's "BTBH_GPU_COST gpu_ms=... split=1 ... main_ms=..." lines (split=0: the whole frame). tools/
@@ -102,6 +136,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "btbh_gpu_bench_sampler.h"
 
 #define BENCH_SKIP 77
 /* The Deck preset's sizes; BTBH_FRAME_BENCH_PRESET=high takes 1920 x 1080 for both. */
@@ -163,6 +199,31 @@ typedef struct BenchRing {
     uint32_t batch_count;
 } BenchRing;
 
+/* The kit mode (0.19.0's bench): k instances a draw over a fixed instance set. */
+typedef struct BenchKit {
+    bool enabled;
+    uint32_t per_draw;
+    uint32_t instances;
+    bool table;
+    bool mat2;
+    bool no_shadow;
+    bool ground_first;
+    bool f2b;
+    bool pre;
+    bool pre_only;
+    uint32_t pre_count;        /* the batches before the originals: the emulated prepass's copies */
+    uint32_t original_count;   /* the originals (with +pre after the copies; with +preonly 0) */
+} BenchKit;
+
+/* A mesh's positions and indices kept on the CPU, for the overdraw count. */
+typedef struct BenchMeshCopy {
+    float *positions;          /* 3 floats a vertex */
+    uint32_t vertex_count;
+    uint32_t *indices;
+    uint32_t index_count;
+    float centre[3];           /* of its bounds */
+} BenchMeshCopy;
+
 #define SMOKE_PUFFS 170u
 #define SMOKE_COLUMNS 5u
 #define SMOKE_COLUMN_PUFFS 12u
@@ -187,6 +248,9 @@ typedef struct BenchWindow {
     BTBHGPUTexture *smoke_normals;
     BTBHGPUCustomMesh *puff;
     BenchRing ring;
+    BenchKit kit;
+    BenchMeshCopy piece_copies[BENCH_PIECES];
+    BenchMeshCopy ground_copy;
     bool rc;
     bool rc_low;
     bool rc_tops;
@@ -285,6 +349,15 @@ typedef struct BenchCamera {
     float position[3];
 } BenchCamera;
 
+static bool bench_cpu_mode;
+/* BTBH_FRAME_BENCH_SUBMIT=1: frame telemetry on, each frame's fence waited for after its canvas present. */
+static bool bench_submit_mode;
+/* BTBH_FRAME_BENCH_VIEWS=2: two views (the co-op split), with these cameras. */
+static uint32_t bench_view_count = 1u;
+static BenchCamera bench_view_cameras[2];
+/* BTBH_FRAME_BENCH_SAMPLE: the sampler runs. */
+static bool bench_sampling;
+
 /* Column-major, right-handed, depth 0..1 (the renderer's convention). */
 static BenchCamera look_at(const float eye[3], const float centre[3], float fov_y, float aspect) {
     BenchCamera camera;
@@ -374,10 +447,37 @@ static uint32_t piece_boxes(uint32_t piece) {
 static BTBHGPUCustomMesh *bench_mesh(BTBHGPUWindow *window, const float *vertices, uint32_t vertex_count,
     const uint32_t *indices, uint32_t index_count, bool arena);
 
+/* Keeps a mesh's positions and indices (BENCH_FLOATS a vertex, the position first) for the overdraw count. */
+static void keep_copy(BenchMeshCopy *copy, const float *vertices, uint32_t vertex_count, const uint32_t *indices,
+    uint32_t index_count) {
+    copy->positions = malloc((size_t)vertex_count * 3u * sizeof(float));
+    copy->indices = malloc((size_t)index_count * sizeof(uint32_t));
+    if (copy->positions == NULL || copy->indices == NULL) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    float low[3] = { 1.0e30f, 1.0e30f, 1.0e30f };
+    float high[3] = { -1.0e30f, -1.0e30f, -1.0e30f };
+    for (uint32_t vertex = 0u; vertex < vertex_count; ++vertex) {
+        for (int axis = 0; axis < 3; ++axis) {
+            const float value = vertices[(size_t)vertex * BENCH_FLOATS + (size_t)axis];
+            copy->positions[(size_t)vertex * 3u + (size_t)axis] = value;
+            low[axis] = fminf(low[axis], value);
+            high[axis] = fmaxf(high[axis], value);
+        }
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        copy->centre[axis] = 0.5f * (low[axis] + high[axis]);
+    }
+    memcpy(copy->indices, indices, (size_t)index_count * sizeof(uint32_t));
+    copy->vertex_count = vertex_count;
+    copy->index_count = index_count;
+}
+
 /* Kit piece p: a wall slab and its ledges on class p % 8 (or on `frame_index` with `all_frame`), a frame and a sill
-   per window on `frame_index`; `arena`: in the shared geometry buffers (from 0.10.0). */
+   per window on `frame_index`; `arena`: in the shared geometry buffers (from 0.10.0); `copy`: its CPU copy. */
 static BTBHGPUCustomMesh *make_piece(BTBHGPUWindow *window, uint32_t piece, float frame_index, bool all_frame,
-    bool arena) {
+    bool arena, BenchMeshCopy *copy) {
     const uint32_t columns = piece_columns(piece);
     const uint32_t rows = piece_rows(piece);
     const uint32_t boxes = piece_boxes(piece);
@@ -411,6 +511,7 @@ static BTBHGPUCustomMesh *make_piece(BTBHGPUWindow *window, uint32_t piece, floa
         add_box(vertices, &vertex_count, indices, &index_count, ledge_centre, ledge_half, wall_index);
     }
     BTBHGPUCustomMesh *mesh = bench_mesh(window, vertices, vertex_count, indices, index_count, arena);
+    keep_copy(copy, vertices, vertex_count, indices, index_count);
     free(vertices);
     free(indices);
     return mesh;
@@ -464,8 +565,133 @@ static void fill_batch(BTBHGPUSceneGeometryBatch *batch, BTBHGPUCustomMesh *mesh
     batch->spot_shadow_visible = 1u;
 }
 
+/* The ground's batch and instance at the bench's cursors. */
+static void add_ground(BenchWindow *bench) {
+    BTBHGPUSceneGeometryBatch *ground = &bench->batches[bench->batch_count++];
+    fill_batch(ground, bench->ground, bench->instance_count, 1u);
+    float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
+    memset(instance, 0, BENCH_FLOATS * sizeof(float));
+    instance[0] = 1.0f;
+    instance[5] = 1.0f;
+    instance[10] = 1.0f;
+    instance[15] = 1.0f;
+    instance[16] = 0.45f;
+    instance[17] = 0.45f;
+    instance[18] = 0.42f;
+    instance[19] = 1.0f;
+    bench->triangles += 12u;
+}
+
+/* The kit mode: kit.instances instances of the 32 pieces, piece after piece, on random lots drawn in that order (the
+   same for every k), cut into draws of kit.per_draw; the ground before or after; +pre's copies before everything. */
+static void build_kit(BenchWindow *bench) {
+    BenchKit *kit = &bench->kit;
+    const uint32_t total = kit->instances;
+    const uint32_t capacity = 2u * (total + 2u) + 16u;
+    bench->instances = calloc(((size_t)total + 2u) * BENCH_FLOATS, sizeof(float));
+    bench->batches = calloc(capacity, sizeof(BTBHGPUSceneGeometryBatch));
+    BTBHGPUSceneGeometryBatch *originals = calloc(total + 2u, sizeof(BTBHGPUSceneGeometryBatch));
+    if (bench->instances == NULL || bench->batches == NULL || originals == NULL) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    uint32_t state = 12345u;
+    if (kit->ground_first) {
+        add_ground(bench);
+    }
+    uint32_t draw = 0u;
+    for (uint32_t piece = 0u; piece < BENCH_PIECES; ++piece) {
+        const uint32_t count = total / BENCH_PIECES + (piece < total % BENCH_PIECES ? 1u : 0u);
+        const uint32_t first = bench->instance_count;
+        for (uint32_t index = 0u; index < count; ++index) {
+            const uint32_t lot = bench_random(&state) % (64u * 48u);
+            const float x = -96.0f + 3.0f * (float)(lot % 64u) + bench_unit(&state);
+            const float z = -72.0f + 3.0f * (float)(lot / 64u) + bench_unit(&state);
+            const float y = 3.0f * (float)(bench_random(&state) % 4u);
+            const float yaw = 1.5707963f * (float)(bench_random(&state) % 4u);
+            float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
+            instance[0] = cosf(yaw);
+            instance[2] = -sinf(yaw);
+            instance[5] = 1.0f;
+            instance[8] = sinf(yaw);
+            instance[10] = cosf(yaw);
+            instance[12] = x;
+            instance[13] = y;
+            instance[14] = z;
+            instance[15] = 1.0f;
+            instance[16] = 0.6f + 0.4f * bench_unit(&state);
+            instance[17] = 0.6f + 0.4f * bench_unit(&state);
+            instance[18] = 0.6f + 0.4f * bench_unit(&state);
+            instance[19] = 1.0f;
+            instance[23] = (float)(lot % 97u);
+            bench->triangles += (uint64_t)piece_boxes(piece) * 12u;
+        }
+        for (uint32_t start = 0u; start < count; start += kit->per_draw) {
+            const uint32_t n = count - start < kit->per_draw ? count - start : kit->per_draw;
+            BTBHGPUSceneGeometryBatch *batch = &bench->batches[bench->batch_count++];
+            fill_batch(batch, bench->pieces[piece], first + start, n);
+            batch->albedo_texture = bench->albedo;
+            batch->normal_texture = bench->normal;
+            batch->orm_texture = bench->orm;
+            batch->detail_parameters[3] = 7.0f;
+            if (kit->mat2 && draw % 2u == 1u) {
+                batch->roughness = 0.72f;
+            }
+            if (kit->no_shadow) {
+                batch->flags |= BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+                batch->spot_shadow_visible = 0u;
+            }
+#if defined(BTBH_GPU_SCENE_HAS_WORLD_DETAIL_TABLE)
+            if (kit->table) {
+                batch->world_detail_table = &bench->table;
+            }
+#endif
+            draw += 1u;
+        }
+    }
+    if (!kit->ground_first) {
+        add_ground(bench);
+    }
+    kit->original_count = bench->batch_count;
+    kit->pre_count = 0u;
+    if (kit->pre || kit->pre_only) {
+        /* The emulated prepass: every original's cheap copy first (unlit, no textures or pattern, white, casting
+           nothing; the same geometry, instances, vertex shader and cull), then the originals at LESS_EQUAL. */
+        memcpy(originals, bench->batches, bench->batch_count * sizeof(BTBHGPUSceneGeometryBatch));
+        const uint32_t count = bench->batch_count;
+        for (uint32_t index = 0u; index < count; ++index) {
+            BTBHGPUSceneGeometryBatch copy = originals[index];
+            copy.unlit_enabled = 1u;
+            copy.albedo_texture = NULL;
+            copy.normal_texture = NULL;
+            copy.orm_texture = NULL;
+            memset(copy.detail_parameters, 0, sizeof(copy.detail_parameters));
+            copy.roughness = 0.7f;
+            copy.flags |= BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+            copy.spot_shadow_visible = 0u;
+            bench->batches[index] = copy;
+        }
+        kit->pre_count = count;
+        if (kit->pre) {
+            for (uint32_t index = 0u; index < count; ++index) {
+                BTBHGPUSceneGeometryBatch original = originals[index];
+                original.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+                bench->batches[count + index] = original;
+            }
+            bench->batch_count = 2u * count;
+        } else {
+            kit->original_count = 0u;
+        }
+    }
+    free(originals);
+}
+
 /* The draws: kit piece (draw % 32) with 1..5 instances on the lots of a 64 x 48 city, then the ground. */
 static void build_frame(BenchWindow *bench, uint32_t draws) {
+    if (bench->kit.enabled) {
+        build_kit(bench);
+        return;
+    }
     const char *mode = bench->mode;
     uint32_t state = 12345u;
     bench->instances = calloc(((size_t)draws * 5u + 2u + SMOKE_PUFFS) * BENCH_FLOATS, sizeof(float));
@@ -1126,6 +1352,20 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
         /* (table+noruns, table+arena: runs off, the kit pieces in the shared buffers.) */
         bench->ring.runs_off = mode_has(bench->mode, "noruns");
     }
+    if (strncmp(bench->mode, "kit", 3) == 0) {
+        BenchKit *kit = &bench->kit;
+        kit->enabled = true;
+        const int per_draw = atoi(bench->mode + 3);
+        kit->per_draw = per_draw > 0 ? (uint32_t)per_draw : 1u;
+        kit->instances = (uint32_t)bench_env_int("BTBH_FRAME_BENCH_INSTANCES", 6000, 32, 200000);
+        kit->table = mode_has(bench->mode, "table");
+        kit->mat2 = mode_has(bench->mode, "mat2");
+        kit->no_shadow = mode_has(bench->mode, "noshadow");
+        kit->ground_first = mode_has(bench->mode, "groundfirst");
+        kit->f2b = mode_has(bench->mode, "f2b");
+        kit->pre = mode_has(bench->mode, "pre");
+        kit->pre_only = mode_has(bench->mode, "preonly");
+    }
     bench->rc = mode_has(bench->mode, "rc");
     bench->rc_low = mode_has(bench->mode, "low");
     bench->rc_tops = mode_has(bench->mode, "tops");
@@ -1157,6 +1397,9 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
         fprintf(stderr, "window: %s\n", report.message);
         exit(1);
     }
+    if (bench_cpu_mode && bench_submit_mode) {
+        btbh_gpu_window_set_frame_telemetry_enabled(bench->window, 1u);
+    }
     {
         const int sun_map = bench_env_int("BTBH_FRAME_BENCH_SUN_MAP", 0, 0, 8192);
         if (sun_map >= 256 &&
@@ -1178,7 +1421,7 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     const float frame_index = strcmp(mode, "table-all") == 0 ? 3.0f : 255.0f;
     for (uint32_t piece = 0u; piece < BENCH_PIECES; ++piece) {
         bench->pieces[piece] = make_piece(bench->window, piece, frame_index, strcmp(mode, "table-none") == 0,
-            !bench->ring.enabled && mode_has(mode, "arena"));
+            !bench->ring.enabled && mode_has(mode, "arena"), &bench->piece_copies[piece]);
     }
     {
         float vertices[24u * BENCH_FLOATS];
@@ -1196,6 +1439,7 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
             fprintf(stderr, "ground: %s\n", mesh_report.message);
             exit(1);
         }
+        keep_copy(&bench->ground_copy, vertices, vertex_count, indices, index_count);
     }
     if (bench->cover != 0) {
         /* RFC 0020: the river, a thin strip on the ground across the city. */
@@ -1285,7 +1529,7 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     bench->normal = noise_texture(bench->window, 12u, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
     bench->orm = noise_texture(bench->window, 13u, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
 #if defined(BTBH_GPU_SCENE_HAS_WORLD_DETAIL_TABLE)
-    if (strncmp(mode, "table", 5) == 0 || bench->ring.table) {
+    if (strncmp(mode, "table", 5) == 0 || bench->ring.table || bench->kit.table) {
         /* v2's macro maps: class k's normal at layer 2k, its ORM at 2k + 1, 512^2 with mips. */
         uint8_t *layers[16];
         for (uint32_t layer = 0u; layer < 16u; ++layer) {
@@ -1361,6 +1605,9 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
 /* The window's post: the cascades as its mode asks. */
 static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScenePost *post) {
     BTBHGPUScenePost result = *post;
+    if (bench->kit.f2b) {
+        result.opaque_sort = BTBH_GPU_SCENE_OPAQUE_SORT_FRONT_TO_BACK;
+    }
     if (bench->distortion != 0) {
         /* v2's bloom, so the frame runs the HDR composite with or without the distortion. */
         result.bloom_enabled = 1u;
@@ -1520,8 +1767,6 @@ static BTBHGPUScenePost bench_post(void) {
     return post;
 }
 
-static bool bench_cpu_mode;
-
 #if defined(BTBH_GPU_SCENE_HAS_DISTORTION)
 /* RFC 0018's sources (see the modes above); time animates the haze. */
 static uint32_t distortion_sources(int set, float time, BTBHGPUSceneDistortionSource *sources) {
@@ -1615,15 +1860,44 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
         }
     }
 #endif
+    if (bench_sampling && round >= 0) {
+        bench_sampler_set_tag((int)number);
+    }
     const uint64_t started = SDL_GetTicksNS();
-    const BTBHGPUResult presented = btbh_gpu_window_scene_present_instances(bench->window,
-        bench->scene_shaders[0], bench->scene_shaders[1], bench->scene_shaders[2], bench->scene_shaders[3],
-        bench->scene_shaders[4], bench->scene_shaders[5], bench->scene_shaders[6], bench->scene_shaders[7],
-        bench->scene_shaders[8], bench->scene_shaders[9], bench->scene_shaders[10],
-        BENCH_SHADER_FORMAT, BENCH_RENDER_WIDTH, BENCH_RENDER_HEIGHT,
-        camera->view_projection, camera->right, camera->up, camera->position, lighting, post,
-        bench->instances, bench->instance_count, bench->instance_count, bench->batches, batch_count,
-        90u, 110u, 140u, 255u, &report);
+    BTBHGPUResult presented = BTBH_GPU_OK;
+#if defined(BTBH_GPU_SCENE_HAS_VIEWS)
+    if (bench_view_count == 2u) {
+        BTBHGPUSceneView views[2];
+        memset(views, 0, sizeof(views));
+        for (uint32_t view = 0u; view < 2u; ++view) {
+            const BenchCamera *eye = &bench_view_cameras[view];
+            memcpy(views[view].view_projection, eye->view_projection, sizeof(views[view].view_projection));
+            memcpy(views[view].right, eye->right, sizeof(views[view].right));
+            memcpy(views[view].up, eye->up, sizeof(views[view].up));
+            memcpy(views[view].position, eye->position, sizeof(views[view].position));
+            /* The left half for the first view, the right half for the second. */
+            views[view].clip[0] = view == 0u ? -1.0f : 1.0f;
+            views[view].clip[2] = (view == 0u ? 0.5f : -0.5f) * (float)BENCH_WIDTH;
+        }
+        presented = btbh_gpu_window_scene_present_views(bench->window,
+            bench->scene_shaders[0], bench->scene_shaders[1], bench->scene_shaders[2], bench->scene_shaders[3],
+            bench->scene_shaders[4], bench->scene_shaders[5], bench->scene_shaders[6], bench->scene_shaders[7],
+            bench->scene_shaders[8], bench->scene_shaders[9], bench->scene_shaders[10],
+            BENCH_SHADER_FORMAT, BENCH_RENDER_WIDTH, BENCH_RENDER_HEIGHT, views, 2u, lighting, post,
+            bench->instances, bench->instance_count, bench->instance_count, bench->batches, NULL, NULL, batch_count,
+            90u, 110u, 140u, 255u, NULL, &report);
+    } else
+#endif
+    {
+        presented = btbh_gpu_window_scene_present_instances(bench->window,
+            bench->scene_shaders[0], bench->scene_shaders[1], bench->scene_shaders[2], bench->scene_shaders[3],
+            bench->scene_shaders[4], bench->scene_shaders[5], bench->scene_shaders[6], bench->scene_shaders[7],
+            bench->scene_shaders[8], bench->scene_shaders[9], bench->scene_shaders[10],
+            BENCH_SHADER_FORMAT, BENCH_RENDER_WIDTH, BENCH_RENDER_HEIGHT,
+            camera->view_projection, camera->right, camera->up, camera->position, lighting, post,
+            bench->instances, bench->instance_count, bench->instance_count, bench->batches, batch_count,
+            90u, 110u, 140u, 255u, &report);
+    }
     const double present_milliseconds = (double)(SDL_GetTicksNS() - started) / 1.0e6;
     if (bench->ring.runs_off) {
         (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS");
@@ -1642,27 +1916,387 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
         fprintf(stderr, "the cascades didn't run (fallback %d)\n", (int)report.radiance_cascades.fallback_reason);
         exit(1);
     }
-    if (bench_cpu_mode && round >= 0) {
-        printf("BENCH cpu %u %d ring=%d prepare=%.4f shadow=%.4f geometry=%.4f present=%.4f draws=%u\n", number,
-            round, with_ring ? 1 : 0, report.cpu_prepare_milliseconds, report.cpu_shadow_encode_milliseconds,
-            report.cpu_geometry_encode_milliseconds, present_milliseconds, report.primitive_draw_count);
-    }
     /* The canvas submits the frame (and the cost log times it). */
     BTBHGPUCanvasPass pass;
     memset(&pass, 0, sizeof(pass));
     BTBHGPUCanvasReport canvas_report;
+    const uint64_t canvas_started = SDL_GetTicksNS();
     if (btbh_gpu_window_canvas_present(bench->window, bench->canvas_shaders[0], bench->canvas_shaders[1],
             bench->canvas_shaders[2], BENCH_SHADER_FORMAT, NULL, 0u, NULL, 0u, &pass, 1u, &canvas_report) !=
         BTBH_GPU_OK) {
         fprintf(stderr, "canvas: %s\n", canvas_report.message);
         exit(1);
     }
+    const double canvas_milliseconds = (double)(SDL_GetTicksNS() - canvas_started) / 1.0e6;
+    if (bench_sampling) {
+        bench_sampler_set_tag(-1);
+    }
+    double submit_milliseconds = -1.0;
+    double gpu_milliseconds = -1.0;
+    if (bench_cpu_mode && bench_submit_mode) {
+        /* Waits for the frame (outside every timed span): the next frame starts with the GPU idle. */
+        BTBHGPUFrameTelemetrySample samples[8];
+        const uint32_t count = btbh_gpu_window_finish_frame_telemetry(bench->window, samples, 8u);
+        if (count > 0u) {
+            submit_milliseconds = samples[count - 1u].cpu_submit_milliseconds;
+            gpu_milliseconds = samples[count - 1u].fence_completion_milliseconds;
+        }
+    }
+    if (bench_cpu_mode && round >= 0) {
+        printf("BENCH cpu %u %d ring=%d prepare=%.4f shadow=%.4f geometry=%.4f present=%.4f draws=%u upload=%.4f "
+            "acquire=%.4f post=%.4f canvas=%.4f", number, round, with_ring ? 1 : 0, report.cpu_prepare_milliseconds,
+            report.cpu_shadow_encode_milliseconds, report.cpu_geometry_encode_milliseconds, present_milliseconds,
+            report.primitive_draw_count, report.cpu_upload_milliseconds, report.cpu_swapchain_acquire_milliseconds,
+            report.cpu_post_encode_milliseconds, canvas_milliseconds);
+        if (submit_milliseconds >= 0.0) {
+            printf(" submit=%.4f gpu=%.4f", submit_milliseconds, gpu_milliseconds);
+        }
+        printf("\n");
+    }
+}
+
+/* RFC 0016's overdraw count: a CPU rasteriser of the opaque draws at the render size. */
+typedef struct OverdrawItem {
+    uint32_t batch;
+    uint32_t instance;     /* absolute, in the frame's instances */
+    float depth;           /* the instance's bounds centre's view depth */
+    float batch_depth;     /* the batch's mean over its instances (the renderer's sort key) */
+} OverdrawItem;
+
+typedef struct OverdrawState {
+    uint32_t width;
+    uint32_t height;
+    float *depth;          /* width x height, 1 = empty */
+    uint32_t *quad_stamp;  /* (width / 2 + 1) x (height / 2 + 1): the last triangle that reached the quad */
+    uint32_t triangle;     /* a running id */
+    int front_sign;        /* the screen-space winding of a front face: +1 or -1 */
+    bool equal_test;       /* the depth-equal pass after a prepass */
+    uint64_t rasterized;
+    uint64_t passed;
+    uint64_t lanes;
+} OverdrawState;
+
+static int overdraw_by_depth(const void *left, const void *right) {
+    const float a = ((const OverdrawItem *)left)->depth;
+    const float b = ((const OverdrawItem *)right)->depth;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+static int overdraw_by_batch_depth(const void *left, const void *right) {
+    const OverdrawItem *a = (const OverdrawItem *)left;
+    const OverdrawItem *b = (const OverdrawItem *)right;
+    if (a->batch_depth != b->batch_depth) {
+        return a->batch_depth < b->batch_depth ? -1 : 1;
+    }
+    if (a->batch != b->batch) {
+        return a->batch < b->batch ? -1 : 1;
+    }
+    return a->instance < b->instance ? -1 : (a->instance > b->instance ? 1 : 0);
+}
+
+/* One clipped triangle in clip space (x, y, z, w; depth z / w in 0..1, the near plane z = 0). */
+static void overdraw_triangle(OverdrawState *state, const double clip[3][4]) {
+    double sx[3];
+    double sy[3];
+    double sz[3];
+    for (int corner = 0; corner < 3; ++corner) {
+        const double w = clip[corner][3];
+        sx[corner] = (clip[corner][0] / w * 0.5 + 0.5) * (double)state->width;
+        sy[corner] = (0.5 - clip[corner][1] / w * 0.5) * (double)state->height;
+        sz[corner] = clip[corner][2] / w;
+    }
+    double area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+    if (area == 0.0 || (area > 0.0 ? 1 : -1) != state->front_sign) {
+        return;   /* degenerate, or a back face (culled) */
+    }
+    /* Orient so that the area is positive. */
+    int order[3] = { 0, 1, 2 };
+    if (area < 0.0) {
+        order[1] = 2;
+        order[2] = 1;
+        area = -area;
+    }
+    const double ax = sx[order[0]], ay = sy[order[0]], az = sz[order[0]];
+    const double bx = sx[order[1]], by = sy[order[1]], bz = sz[order[1]];
+    const double cx = sx[order[2]], cy = sy[order[2]], cz = sz[order[2]];
+    int x0 = (int)floor(fmin(ax, fmin(bx, cx)));
+    int x1 = (int)ceil(fmax(ax, fmax(bx, cx)));
+    int y0 = (int)floor(fmin(ay, fmin(by, cy)));
+    int y1 = (int)ceil(fmax(ay, fmax(by, cy)));
+    x0 = x0 < 0 ? 0 : x0;
+    y0 = y0 < 0 ? 0 : y0;
+    x1 = x1 > (int)state->width - 1 ? (int)state->width - 1 : x1;
+    y1 = y1 > (int)state->height - 1 ? (int)state->height - 1 : y1;
+    if (x0 > x1 || y0 > y1) {
+        return;
+    }
+    /* A tie on an edge goes to one of the two triangles sharing it: the one that sees it as (b.y > a.y, or equal
+       and b.x > a.x). */
+    const double ex[3][4] = {
+        { bx, by, cx, cy }, { cx, cy, ax, ay }, { ax, ay, bx, by },
+    };
+    bool tie[3];
+    for (int edge = 0; edge < 3; ++edge) {
+        tie[edge] = ex[edge][3] > ex[edge][1] || (ex[edge][3] == ex[edge][1] && ex[edge][2] > ex[edge][0]);
+    }
+    state->triangle += 1u;
+    const uint32_t quad_width = state->width / 2u + 1u;
+    for (int y = y0; y <= y1; ++y) {
+        const double py = (double)y + 0.5;
+        for (int x = x0; x <= x1; ++x) {
+            const double px = (double)x + 0.5;
+            double w[3];
+            bool inside = true;
+            for (int edge = 0; edge < 3 && inside; ++edge) {
+                w[edge] = (ex[edge][2] - ex[edge][0]) * (py - ex[edge][1]) - (ex[edge][3] - ex[edge][1]) * (px - ex[edge][0]);
+                inside = w[edge] > 0.0 || (w[edge] == 0.0 && tie[edge]);
+            }
+            if (!inside) {
+                continue;
+            }
+            const float z = (float)((w[0] * az + w[1] * bz + w[2] * cz) / area);
+            state->rasterized += 1u;
+            float *stored = &state->depth[(size_t)y * state->width + (size_t)x];
+            const bool pass = state->equal_test ? z == *stored : z < *stored;
+            if (!pass) {
+                continue;
+            }
+            if (!state->equal_test) {
+                *stored = z;
+            }
+            state->passed += 1u;
+            uint32_t *stamp = &state->quad_stamp[(size_t)(y / 2) * quad_width + (size_t)(x / 2)];
+            if (*stamp != state->triangle) {
+                *stamp = state->triangle;
+                state->lanes += 4u;
+            }
+        }
+    }
+}
+
+/* An instance's triangles: transformed, clipped by the near plane, rasterised. */
+static void overdraw_instance(OverdrawState *state, const BenchMeshCopy *mesh, const float *instance,
+    const float view_projection[16], double (*scratch)[4]) {
+    float matrix[16];
+    multiply(view_projection, instance, matrix);
+    for (uint32_t vertex = 0u; vertex < mesh->vertex_count; ++vertex) {
+        const float *p = &mesh->positions[(size_t)vertex * 3u];
+        for (int row = 0; row < 4; ++row) {
+            scratch[vertex][row] = (double)matrix[row] * p[0] + (double)matrix[4 + row] * p[1] +
+                (double)matrix[8 + row] * p[2] + (double)matrix[12 + row];
+        }
+    }
+    for (uint32_t index = 0u; index + 2u < mesh->index_count; index += 3u) {
+        const double *corners[3] = {
+            scratch[mesh->indices[index]], scratch[mesh->indices[index + 1u]], scratch[mesh->indices[index + 2u]],
+        };
+        int inside = 0;
+        for (int corner = 0; corner < 3; ++corner) {
+            inside += corners[corner][2] >= 0.0 ? 1 : 0;
+        }
+        if (inside == 0) {
+            continue;
+        }
+        if (inside == 3) {
+            double triangle[3][4];
+            for (int corner = 0; corner < 3; ++corner) {
+                memcpy(triangle[corner], corners[corner], sizeof(triangle[corner]));
+            }
+            overdraw_triangle(state, triangle);
+            continue;
+        }
+        /* Sutherland-Hodgman against z >= 0, then a fan. */
+        double polygon[4][4];
+        int count = 0;
+        for (int corner = 0; corner < 3; ++corner) {
+            const double *a = corners[corner];
+            const double *b = corners[(corner + 1) % 3];
+            if (a[2] >= 0.0) {
+                memcpy(polygon[count++], a, sizeof(polygon[0]));
+            }
+            if ((a[2] >= 0.0) != (b[2] >= 0.0)) {
+                const double t = a[2] / (a[2] - b[2]);
+                for (int k = 0; k < 4; ++k) {
+                    polygon[count][k] = a[k] + t * (b[k] - a[k]);
+                }
+                count += 1;
+            }
+        }
+        for (int fan = 1; fan + 1 < count; ++fan) {
+            double triangle[3][4];
+            memcpy(triangle[0], polygon[0], sizeof(triangle[0]));
+            memcpy(triangle[1], polygon[fan], sizeof(triangle[1]));
+            memcpy(triangle[2], polygon[fan + 1], sizeof(triangle[2]));
+            overdraw_triangle(state, triangle);
+        }
+    }
+}
+
+static const BenchMeshCopy *overdraw_mesh(const BenchWindow *bench, const BTBHGPUCustomMesh *mesh) {
+    if (mesh == bench->ground) {
+        return &bench->ground_copy;
+    }
+    for (uint32_t piece = 0u; piece < BENCH_PIECES; ++piece) {
+        if (mesh == bench->pieces[piece]) {
+            return &bench->piece_copies[piece];
+        }
+    }
+    return NULL;
+}
+
+static void overdraw_pass(OverdrawState *state, const BenchWindow *bench, const OverdrawItem *items, uint32_t count,
+    const float view_projection[16], double (*scratch)[4], bool equal_test) {
+    if (!equal_test) {
+        for (size_t pixel = 0u; pixel < (size_t)state->width * state->height; ++pixel) {
+            state->depth[pixel] = 1.0f;
+        }
+    }
+    memset(state->quad_stamp, 0, (size_t)(state->width / 2u + 1u) * (state->height / 2u + 1u) * sizeof(uint32_t));
+    state->triangle = 0u;
+    state->equal_test = equal_test;
+    state->rasterized = 0u;
+    state->passed = 0u;
+    state->lanes = 0u;
+    for (uint32_t index = 0u; index < count; ++index) {
+        const BenchMeshCopy *mesh = overdraw_mesh(bench, bench->batches[items[index].batch].custom_mesh);
+        overdraw_instance(state, mesh, &bench->instances[(size_t)items[index].instance * BENCH_FLOATS],
+            view_projection, scratch);
+    }
+}
+
+/* Prints the window's overdraw (see BTBH_FRAME_BENCH_OVERDRAW above). */
+static void bench_overdraw(const BenchWindow *bench, const BenchCamera *camera) {
+    const uint32_t first = bench->kit.enabled ? bench->kit.pre_count : 0u;
+    const uint32_t last = bench->kit.enabled ? first + bench->kit.original_count : bench->batch_count;
+    uint32_t item_count = 0u;
+    for (uint32_t batch = first; batch < last; ++batch) {
+        item_count += bench->batches[batch].instance_count;
+    }
+    OverdrawItem *items = calloc(item_count + 1u, sizeof(OverdrawItem));
+    OverdrawState state;
+    memset(&state, 0, sizeof(state));
+    state.width = BENCH_RENDER_WIDTH;
+    state.height = BENCH_RENDER_HEIGHT;
+    state.depth = malloc((size_t)state.width * state.height * sizeof(float));
+    state.quad_stamp = malloc((size_t)(state.width / 2u + 1u) * (state.height / 2u + 1u) * sizeof(uint32_t));
+    uint32_t max_vertices = bench->ground_copy.vertex_count;
+    for (uint32_t piece = 0u; piece < BENCH_PIECES; ++piece) {
+        max_vertices = bench->piece_copies[piece].vertex_count > max_vertices ? bench->piece_copies[piece].vertex_count
+                                                                             : max_vertices;
+    }
+    double (*scratch)[4] = malloc((size_t)max_vertices * sizeof(*scratch));
+    if (items == NULL || state.depth == NULL || state.quad_stamp == NULL || scratch == NULL) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    float forward[3];
+    cross3(camera->up, camera->right, forward);
+    uint32_t count = 0u;
+    for (uint32_t batch = first; batch < last; ++batch) {
+        const BTBHGPUSceneGeometryBatch *b = &bench->batches[batch];
+        const BenchMeshCopy *mesh = overdraw_mesh(bench, b->custom_mesh);
+        if (mesh == NULL || b->transparency_enabled != 0u) {
+            continue;
+        }
+        const uint32_t start = count;
+        float sum = 0.0f;
+        for (uint32_t local = 0u; local < b->instance_count; ++local) {
+            const uint32_t instance = b->first_instance + local;
+            const float *m = &bench->instances[(size_t)instance * BENCH_FLOATS];
+            const float *c = mesh->centre;
+            const float world[3] = {
+                m[0] * c[0] + m[4] * c[1] + m[8] * c[2] + m[12] - camera->position[0],
+                m[1] * c[0] + m[5] * c[1] + m[9] * c[2] + m[13] - camera->position[1],
+                m[2] * c[0] + m[6] * c[1] + m[10] * c[2] + m[14] - camera->position[2],
+            };
+            items[count].batch = batch;
+            items[count].instance = instance;
+            items[count].depth = dot3(world, forward);
+            sum += items[count].depth;
+            count += 1u;
+        }
+        for (uint32_t item = start; item < count; ++item) {
+            items[item].batch_depth = sum / (float)(count - start);
+        }
+    }
+    /* The winding of a front face: the ground's top (+y, add_box's third face) seen from above. */
+    {
+        const float *matrix = camera->view_projection;
+        /* A small triangle near the ground's centre, wound as the top face's first triangle (8, 10, 9). */
+        const uint32_t *top = &bench->ground_copy.indices[12];
+        double sx[3];
+        double sy[3];
+        for (int corner = 0; corner < 3; ++corner) {
+            /* Shrink towards the origin so the corners are in front of the camera. */
+            const float *p = &bench->ground_copy.positions[top[corner] * 3u];
+            const float q[3] = { 0.01f * p[0], p[1], 0.01f * p[2] };
+            double clip[4];
+            for (int row = 0; row < 4; ++row) {
+                clip[row] = (double)matrix[row] * q[0] + (double)matrix[4 + row] * q[1] + (double)matrix[8 + row] * q[2] +
+                    (double)matrix[12 + row];
+            }
+            sx[corner] = clip[0] / clip[3];
+            sy[corner] = -clip[1] / clip[3];
+        }
+        const double area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+        state.front_sign = area > 0.0 ? 1 : -1;
+    }
+    const double pixels = (double)state.width * state.height;
+    const char *names[4] = { "submitted", "instances-front-to-back", "instances-back-to-front", "renderer-sort" };
+    uint64_t covered = 0u;
+    for (int order = 0; order < 4; ++order) {
+        if (order == 1) {
+            qsort(items, count, sizeof(OverdrawItem), overdraw_by_depth);
+        } else if (order == 2) {
+            for (uint32_t index = 0u; index < count / 2u; ++index) {
+                const OverdrawItem swap = items[index];
+                items[index] = items[count - 1u - index];
+                items[count - 1u - index] = swap;
+            }
+        } else if (order == 3) {
+            qsort(items, count, sizeof(OverdrawItem), overdraw_by_batch_depth);
+        }
+        overdraw_pass(&state, bench, items, count, camera->view_projection, scratch, false);
+        if (order == 0) {
+            covered = 0u;
+            for (size_t pixel = 0u; pixel < (size_t)state.width * state.height; ++pixel) {
+                covered += state.depth[pixel] < 1.0f ? 1u : 0u;
+            }
+        }
+        printf("BENCH overdraw %s order=%s pixels=%.0f covered=%llu rasterized=%llu (%.2f a covered pixel) "
+            "passed=%llu (%.2f) lanes=%llu (%.2f)\n", bench->mode, names[order], pixels, (unsigned long long)covered,
+            (unsigned long long)state.rasterized, (double)state.rasterized / (double)covered,
+            (unsigned long long)state.passed, (double)state.passed / (double)covered,
+            (unsigned long long)state.lanes, (double)state.lanes / (double)covered);
+    }
+    /* After a prepass: the last pass's depth is the final depth (the same for every order); a depth-equal pass shades
+       what is in front, whatever its order. */
+    overdraw_pass(&state, bench, items, count, camera->view_projection, scratch, true);
+    printf("BENCH overdraw %s order=after-prepass pixels=%.0f covered=%llu passed=%llu (%.2f) lanes=%llu (%.2f)\n",
+        bench->mode, pixels, (unsigned long long)covered, (unsigned long long)state.passed,
+        (double)state.passed / (double)covered, (unsigned long long)state.lanes, (double)state.lanes / (double)covered);
+    free(items);
+    free(state.depth);
+    free(state.quad_stamp);
+    free(scratch);
 }
 
 int main(void) {
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     const char *cpu = SDL_getenv("BTBH_FRAME_BENCH_CPU");
     bench_cpu_mode = cpu != NULL && cpu[0] == '1';
+    const char *submit = SDL_getenv("BTBH_FRAME_BENCH_SUBMIT");
+    bench_submit_mode = submit != NULL && submit[0] == '1';
+    bench_view_count = bench_env_int("BTBH_FRAME_BENCH_VIEWS", 1, 1, 2) == 2 ? 2u : 1u;
+#if !defined(BTBH_GPU_SCENE_HAS_VIEWS)
+    if (bench_view_count == 2u) {
+        fprintf(stderr, "BTBH_FRAME_BENCH_VIEWS=2 needs 0.16.0's views\n");
+        return 1;
+    }
+#endif
+    const char *overdraw = SDL_getenv("BTBH_FRAME_BENCH_OVERDRAW");
+    const bool overdraw_mode = overdraw != NULL && overdraw[0] == '1';
+    const int sample_hz = bench_env_int("BTBH_FRAME_BENCH_SAMPLE", 0, 0, 20000);
     const char *preset = SDL_getenv("BTBH_FRAME_BENCH_PRESET");
     if (preset != NULL && strcmp(preset, "high") == 0) {
         BENCH_WIDTH = 1920u;
@@ -1705,6 +2339,14 @@ int main(void) {
     const float eye[3] = { 0.0f, 95.0f, 95.0f };
     const float centre[3] = { 0.0f, 0.0f, 0.0f };
     const BenchCamera camera = look_at(eye, centre, 0.9f, (float)BENCH_WIDTH / (float)BENCH_HEIGHT);
+    for (uint32_t view = 0u; view < 2u; ++view) {
+        /* The co-op split's cameras: one angle and lens, 16 units apart. */
+        const float offset = view == 0u ? -8.0f : 8.0f;
+        const float view_eye[3] = { eye[0] + offset, eye[1], eye[2] };
+        const float view_centre[3] = { centre[0] + offset, centre[1], centre[2] };
+        bench_view_cameras[view] = look_at(view_eye, view_centre, 0.9f, (float)BENCH_WIDTH / (float)BENCH_HEIGHT);
+    }
+    printf("BENCH views %u\n", bench_view_count);
     const BTBHGPUSceneLighting lighting = bench_lighting();
     BTBHGPUScenePost post = bench_post();
     if (preset_4k) {
@@ -1743,6 +2385,23 @@ int main(void) {
         window_count += 1u;
         at = end != NULL ? end + 1 : at + length;
     }
+    if (overdraw_mode) {
+        for (uint32_t w = 0u; w < window_count; ++w) {
+            bench_overdraw(&windows[w], &camera);
+        }
+        printf("BENCH done\n");
+        (void)fflush(stdout);
+        for (uint32_t w = 0u; w < window_count; ++w) {
+            btbh_gpu_window_destroy(windows[w].window);
+        }
+        btbh_gpu_device_shutdown(device);
+        btbh_gpu_device_destroy(device);
+        return 0;
+    }
+    if (sample_hz > 0) {
+        bench_sampling = bench_sampler_start((uint32_t)sample_hz);
+        printf("BENCH sampler %s at %d Hz\n", bench_sampling ? "on" : "unavailable", sample_hz);
+    }
     /* Pipelines, caches and clocks first. */
     for (uint32_t w = 0u; w < window_count; ++w) {
         for (int frame = 0; frame < 10; ++frame) {
@@ -1772,6 +2431,13 @@ int main(void) {
         }
     }
     printf("BENCH done\n");
+    if (bench_sampling) {
+        const char *labels[BENCH_SAMPLER_TAGS] = { NULL };
+        for (uint32_t w = 0u; w < window_count && w < BENCH_SAMPLER_TAGS; ++w) {
+            labels[w] = windows[w].mode;
+        }
+        bench_sampler_report(labels, window_count < BENCH_SAMPLER_TAGS ? window_count : BENCH_SAMPLER_TAGS);
+    }
     (void)fflush(stdout);
     for (uint32_t w = 0u; w < window_count; ++w) {
         free(windows[w].instances);
