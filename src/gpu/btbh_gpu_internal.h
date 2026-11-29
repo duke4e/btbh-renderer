@@ -1348,6 +1348,10 @@ uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char 
 /* For measurements (the stage bench): a timed call is recorded when it takes `nanoseconds` over its usual time
    (default 1 ms); 0 records every timed call. */
 void btbh_gpu_lazy_creation_set_call_threshold(uint64_t nanoseconds);
+/* Test-only (btbh_gpu_lazy_creation_smoke): with `path`, names the handle `shader` by its file in the lazy log's shader
+   table, as making a shader does while a scope records; then returns the name the table gives the handle ("?" when it
+   has none). The handles may be made up: they stay in the table until a scope's end clears it. */
+const char *btbh_gpu_lazy_creation_test_shader_name(const void *shader, const char *path);
 SDL_GPUTexture *btbh_gpu_create_texture_at(
     SDL_GPUDevice *device,
     const SDL_GPUTextureCreateInfo *info,

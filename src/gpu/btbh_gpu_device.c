@@ -725,6 +725,33 @@ static const char *btbh_gpu_lazy_shader_name(const SDL_GPUShader *shader) {
     return "?";
 }
 
+/* (Called with btbh_gpu_lazy_lock held.) Names `shader` by `path`'s file. An entry already holding its handle is a
+   released shader's: SDL's Metal backend frees a shader when it is released (Vulkan's waits for the pipelines that use
+   it), and the renderer releases a pipeline's shaders just after making it, so the next shader can take the same
+   address. Until 0.20.0 the old entry stayed, the first match won, and on Metal a pipeline was logged with another
+   pipeline's shader file (RFC 0016's opaque pipelines as "fs=production_shadow_fast.frag"); it is dropped. */
+static void btbh_gpu_lazy_name_shader(const SDL_GPUShader *shader, const char *path) {
+    for (uint32_t index = 0u; index < BTBH_GPU_LAZY_SHADER_NAMES; ++index) {
+        if (btbh_gpu_lazy_shader_names[index].shader == shader) {
+            btbh_gpu_lazy_shader_names[index].shader = NULL;
+        }
+    }
+    BTBHGPULazyShaderName *slot =
+        &btbh_gpu_lazy_shader_names[btbh_gpu_lazy_shader_name_next++ % BTBH_GPU_LAZY_SHADER_NAMES];
+    slot->shader = shader;
+    (void)snprintf(slot->name, sizeof(slot->name), "%s", btbh_gpu_lazy_file_name(path));
+}
+
+const char *btbh_gpu_lazy_creation_test_shader_name(const void *shader, const char *path) {
+    SDL_LockSpinlock(&btbh_gpu_lazy_lock);
+    if (path != NULL) {
+        btbh_gpu_lazy_name_shader((const SDL_GPUShader *)shader, path);
+    }
+    const char *name = btbh_gpu_lazy_shader_name((const SDL_GPUShader *)shader);
+    SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
+    return name;
+}
+
 SDL_GPUShader *btbh_gpu_create_shader_from(
     SDL_GPUDevice *device,
     const SDL_GPUShaderCreateInfo *info,
@@ -743,10 +770,7 @@ SDL_GPUShader *btbh_gpu_create_shader_from(
     if (window != NULL && shader != NULL) {
         const uint64_t finished_ticks = SDL_GetTicksNS();
         SDL_LockSpinlock(&btbh_gpu_lazy_lock);
-        BTBHGPULazyShaderName *slot =
-            &btbh_gpu_lazy_shader_names[btbh_gpu_lazy_shader_name_next++ % BTBH_GPU_LAZY_SHADER_NAMES];
-        slot->shader = shader;
-        (void)snprintf(slot->name, sizeof(slot->name), "%s", btbh_gpu_lazy_file_name(path));
+        btbh_gpu_lazy_name_shader(shader, path);
         SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
         char name[BTBH_GPU_LAZY_CREATION_NAME_CAPACITY];
         if (function != NULL) {

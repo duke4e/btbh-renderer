@@ -28,6 +28,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -518,6 +519,27 @@ static void assert_same(const uint8_t *a, const uint8_t *b, uint32_t width, uint
 }
 
 /* The log: what A's cold frames made, B's prewarmed frames nothing a prewarm covers, every frame C's. */
+/* The shader name table (no device, made-up handles). A shader made at the address of one released before it, as SDL's
+   Metal backend hands addresses back (the renderer releases a pipeline's shaders just after it), takes its own file's
+   name; the other entries keep theirs. Until 0.20.0 the first entry with the handle won, and the Mac's lazy log named
+   RFC 0016's opaque pipelines after the prepass's production_shadow_fast.frag. */
+static void check_shader_names(void) {
+    const void *first = (const void *)(uintptr_t)0x10u;
+    const void *second = (const void *)(uintptr_t)0x20u;
+    const void *unknown = (const void *)(uintptr_t)0x30u;
+    assert(strcmp(btbh_gpu_lazy_creation_test_shader_name(first, "dir/production_shadow_fast.frag.spv"),
+        "production_shadow_fast.frag.spv") == 0);
+    assert(strcmp(btbh_gpu_lazy_creation_test_shader_name(second, "dir/production_model_lift.vert.spv"),
+        "production_model_lift.vert.spv") == 0);
+    /* (first released; the next shader takes its address.) */
+    assert(strcmp(btbh_gpu_lazy_creation_test_shader_name(first, "dir/production_model.frag.spv"),
+        "production_model.frag.spv") == 0);
+    assert(strcmp(btbh_gpu_lazy_creation_test_shader_name(first, NULL), "production_model.frag.spv") == 0);
+    assert(strcmp(btbh_gpu_lazy_creation_test_shader_name(second, NULL), "production_model_lift.vert.spv") == 0);
+    assert(strcmp(btbh_gpu_lazy_creation_test_shader_name(unknown, NULL), "?") == 0);
+    printf("lazy creation: a shader at a released one's address takes its own name\n");
+}
+
 static void check_log(BTBHGPUDevice *device) {
     SmokeWindow c = open_window(device, "lazy C", false);
     SmokeWindow a = open_window(device, "lazy A", false);
@@ -1091,6 +1113,7 @@ static void check_frame_telemetry_fences(BTBHGPUDevice *device) {
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    check_shader_names();
     for (int index = 0; index < 14; ++index) {
         (void)snprintf(shader_paths[index], sizeof(shader_paths[index]), "%s/%s%s", BTBH_GPU_SMOKE_SHADER_DIR,
             shader_names[index], SMOKE_SHADER_EXTENSION);
