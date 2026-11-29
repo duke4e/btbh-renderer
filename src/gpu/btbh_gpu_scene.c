@@ -17002,8 +17002,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     /* (Since 0.19.1 the post's time leaves out a pass frame's steps inside it, FSR 3's too.) */
     const uint64_t post_waited = btbh_gpu_cost_waited_nanoseconds;
     /* RFC 0017: an HDR frame's LUT, CAS, tilt-shift and output passes take the post block followed by the highlight
-       gain's numbers (P, the knee, the shoulder, the tail's peak; the heat into alpha for BTBH_GPU_HDR_DEBUG); RCAS
-       takes the tail's peak. An SDR frame's take the post block, as before. */
+       gain's numbers (P, the knee, the shoulder, the tail's peak; the heat into alpha for BTBH_GPU_HDR_DEBUG, and since
+       0.21.0 the highlight saturation); RCAS takes the tail's peak. An SDR frame's take the post block, as before. The
+       block is pushed whole by each pass (btbh_gpu_scene_render_fullscreen keeps no copy), so nothing caches it. */
     BTBHGPUPostHDRUniforms post_hdr_uniforms;
     const void *post_stage_uniforms = &post_uniforms;
     uint32_t post_stage_uniform_size = (uint32_t)sizeof(post_uniforms);
@@ -17013,13 +17014,27 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         SDL_zero(post_hdr_uniforms);
         post_hdr_uniforms.post = post_uniforms;
         const float ratio = frame_context->hdr_highlight_ratio > 1.0f ? frame_context->hdr_highlight_ratio : 1.0f;
-        const float knee_output = btbh_hdr_knee_output(post->tonemap_mode, frame_context->hdr_knee_override);
-        const float knee_input = btbh_hdr_knee_input(post->tonemap_mode, post->tonemap_white, knee_output);
+        /* The knee and shoulder (0.21.0: the debug switches, else the host's, else the tone mapper's knee and 8 times
+           it), all latched at the frame's start. */
+        float knee_input = 0.0f;
+        float shoulder = 0.0f;
+        btbh_hdr_resolve_tone(
+            post->tonemap_mode,
+            post->tonemap_white,
+            frame_context->hdr_knee_override,
+            frame_context->hdr_shoulder_override,
+            frame_context->hdr_highlight_knee,
+            frame_context->hdr_highlight_shoulder,
+            &knee_input,
+            &shoulder
+        );
         post_hdr_uniforms.hdr_tone[0] = ratio;
         post_hdr_uniforms.hdr_tone[1] = knee_input;
-        post_hdr_uniforms.hdr_tone[2] = frame_context->hdr_shoulder_scale * knee_input;
+        post_hdr_uniforms.hdr_tone[2] = shoulder;
         post_hdr_uniforms.hdr_tone[3] = powf(ratio, 1.0f / BTBH_HDR_DISPLAY_GAMMA);
         post_hdr_uniforms.hdr_misc[0] = frame_context->hdr_debug_heat ? 1.0f : 0.0f;
+        /* (0.21.0: hdr_misc.y was unused, and 0.) */
+        post_hdr_uniforms.hdr_misc[1] = frame_context->hdr_highlight_saturation;
         post_stage_uniforms = &post_hdr_uniforms;
         post_stage_uniform_size = (uint32_t)sizeof(post_hdr_uniforms);
         rcas_hdr_uniforms.hdr_peak[0] = post_hdr_uniforms.hdr_tone[3];
@@ -17981,6 +17996,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
         &frame_context,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (0.21.0: the HDR state's knee from the tone mapper is the latest window present's; recorded here, on the
+           calling thread, not by the frame's recording.) */
+        btbh_gpu_window_hdr_note_tone_mapper(window, post);
+    }
     btbh_gpu_lazy_creation_end(&lazy_scope);
     return result;
 }
@@ -18068,6 +18088,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances(
         &frame_context,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (0.21.0: the HDR state's knee from the tone mapper is the latest window present's; recorded here, on the
+           calling thread, not by the frame's recording.) */
+        btbh_gpu_window_hdr_note_tone_mapper(window, post);
+    }
     btbh_gpu_lazy_creation_end(&lazy_scope);
     return result;
 }
@@ -18952,6 +18977,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_views(
         &frame_context,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (0.21.0: the HDR state's knee from the tone mapper is the latest window present's; recorded here, on the
+           calling thread, not by the frame's recording.) */
+        btbh_gpu_window_hdr_note_tone_mapper(window, post);
+    }
     btbh_gpu_lazy_creation_end(&lazy_scope);
     return result;
 }

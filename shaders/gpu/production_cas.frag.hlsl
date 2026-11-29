@@ -23,6 +23,17 @@ cbuffer PostUniforms : register(b0, space3)
     float4x4 inverse_view_projection;
     float projection_scale_y;
     float saturation;
+#if BTBH_HDR_OUTPUT
+    // BTBHGPUPostUniforms' tail (unused here), then BTBHGPUPostHDRUniforms' two vectors (production_hdr.hlsli): the
+    // highlight saturation decides whether the LUT pass may have written values above 1 (RFC 0017 phase 2).
+    float2 hdr_unused_ssr_options;
+    float4x4 hdr_unused_view_projection;
+    float4 hdr_unused_ssr_controls;
+    float4 hdr_unused_ao_controls;
+    float4 hdr_unused_ssr_hit_options;
+    float4 hdr_tone;
+    float4 hdr_misc;
+#endif
 };
 
 struct FragmentInput
@@ -73,11 +84,42 @@ float3 post_cas(float2 uv)
         (1.0f + 4.0f * weight);
 }
 
+#if BTBH_HDR_OUTPUT
+// RFC 0017 phase 2: with highlight saturation the LUT pass (PBR Neutral, ACES) writes blended highlights whose red or
+// blue can pass 1 while green, which alone sets CAS's amount, stays under it; and the output pass takes every pixel past
+// the knee unclamped (max(., 0), not saturate). So with the LUT and saturation above 0 each channel is capped at
+// max(highest tap, 1): where its taps are all at or under 1 that is saturate's old clip at 1 (the picture doesn't jump
+// as saturation leaves 0, nor across the knee), and where a tap passes 1 the result is kept within the taps' own range,
+// channel by channel: no overshoot past the neighbourhood. Elsewhere (no LUT, Reinhard, saturation 0) it is post_cas as
+// it was.
+float3 post_cas_hdr(float2 uv)
+{
+    const float3 sharpened = post_cas(uv);
+    // (tonemap_mode 0 is Reinhard, BTBH_TONEMAP_REINHARD: its LUT input is the scene, nothing blended.)
+    if (lut_enabled == 0u || tonemap_mode == 0u || !(hdr_misc.y > 0.0f))
+    {
+        return sharpened;
+    }
+    const float3 a = scene_sample(uv + float2(0.0f, -inverse_resolution.y));
+    const float3 b = scene_sample(uv + float2(-inverse_resolution.x, 0.0f));
+    const float3 e = scene_sample(uv);
+    const float3 c = scene_sample(uv + float2(inverse_resolution.x, 0.0f));
+    const float3 d = scene_sample(uv + float2(0.0f, inverse_resolution.y));
+    const float3 lowest = min(e, min(min(a, b), min(c, d)));
+    const float3 highest = max(e, max(max(a, b), max(c, d)));
+    if (max(highest.r, max(highest.g, highest.b)) > 1.0f)
+    {
+        return clamp(sharpened, lowest, highest);
+    }
+    return min(sharpened, max(highest, 1.0f));
+}
+#endif
+
 float4 main(FragmentInput input) : SV_Target0
 {
 #if BTBH_HDR_OUTPUT
     return float4(
-        post_cas(input.texture_coordinate),
+        post_cas_hdr(input.texture_coordinate),
         scene_texture.Sample(scene_sampler, input.texture_coordinate).a
     );
 #else

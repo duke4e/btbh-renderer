@@ -6,6 +6,155 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.21.0: HDR phase 2
+
+On `feature/0.21.0-hdr-phase2` (from master `ac9457a9`, 0.19.1 with docs; it merges after 0.20.0), from Be The Bullet
+Hell v2's first Steam Machine run and v2's five decisions on the renderer's diagnosis (RFC 0017, "Phase 2 decisions"):
+per-window highlight controls in heat units, a default shoulder twice as wide, opt-in highlight saturation, and the
+automatic peak capped. SDR is untouched: every SDR frame is byte for byte 0.19.1's, no SDR shader changes a byte, and
+there are no new pipelines, passes or waits. HDR with the new fields at 0 changes in exactly two ways, both decided by
+v2 (see "Changed"). No struct changes size. Rust bindings: regenerate; see "Compatibility". Shaders: rebuild them (no
+new names; 4 HDR variants change bytes). An independent review found nothing high or medium; its low findings are
+fixed ("Review fixes").
+
+#### Changed (HDR pictures for hosts that set nothing)
+- **The default shoulder is 8 times the knee** (it was 4; `BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE`): with
+  `highlight_shoulder` 0 every lifted pixel rises half as fast past the knee. The gain at a heat `m` above the knee
+  `m_k` is `1 + (P - 1) t^2 / (1 + t^2)` with `t = (m - m_k) / (8 m_k)`. At P = 1000 / 203: PBR Neutral (knee 0.80)
+  gains 1.13 at heat 2 (1.48 before), 1.79 at 4 (2.96), 3.65 at 10 (4.50), 4.77 at 32 (4.89); ACES (knee 0.476) 1.07
+  at 1 (1.28), 2.81 at 4 (4.04), 4.70 at 16 (4.87). Pixels at or below the knee, and at P = 1 every pixel, are as
+  before. `BTBH_GPU_HDR_SHOULDER=4` gives phase 1's curve back.
+- **The automatic peak** (`peak_nits` 0) is the display's reported peak at most `BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS`
+  (1000); under Wine/Proton a report within 2 nits of 1499 (`BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS`: gamescope's
+  value for an EDID that gives no peak, while the TV is told 799) gives `BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS` (800),
+  logged once a window. Before: the reported peak uncapped. So P changes only where a display reports more than 1000
+  nits (now 1000), or under Wine reports 1499 (now 800; the owner's Machine: P 7.38 to 3.94 at paper 203). No report,
+  or one at or below paper white, still gives 1000; a report between paper white and 1000 is used as before.
+- Nothing else in an HDR frame changes: with the shoulder at 4 again (`BTBH_GPU_HDR_SHOULDER=4`) and the same peak,
+  0.21.0's HDR frames at saturation 0 equal master's byte for byte. Checked on the HDR smoke's scene in simulated HDR10
+  (the RGBA16F frame read back, heat in alpha), nine looks at P = 1 and 1000 / 203: ACES; PBR Neutral with the LUT;
+  with the LUT, CAS and tilt-shift; tilt-shift; SMAA; FXAA; FSR 1; bloom with the LUT; Reinhard with the LUT. With the
+  new default shoulder the P = 1 frames are still equal and the lifted pixels of the others differ, as above.
+
+#### Added
+- **Highlight controls** (`BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS`) in `BTBHGPUWindowHDRSettings`' reserved words, in heat
+  units (the scene's exposed largest channel, `bloom_threshold`'s units); 0.17.0 to 0.20.x refuse them unless 0:
+  - `highlight_knee` (offset 12): where highlights start to rise. 0: the tone mapper's own (0.80 PBR Neutral, 0.476
+    ACES). Clamped to 0.05..1000.
+  - `highlight_shoulder` (16): tau, the heat past the knee where the lift reaches half. 0: 8 times the knee in use.
+    Clamped to 0.05..10000.
+  - `highlight_saturation` (20): 0..1 (above 1 is 1). See below.
+  - `reserved` is `[2]` (24). Refused, with message "Highlight controls must be finite and not below 0": NaN, infinity,
+    below 0. A change takes effect like a nits change: the next frame, latched with P, no switch, no wait, a new serial,
+    no `hdr_changed`.
+  - `BTBH_GPU_HDR_KNEE` and `BTBH_GPU_HDR_SHOULDER` still win (the knee as a curve output, the shoulder as a multiple of
+    the knee), and the new **`BTBH_GPU_HDR_HSAT=<s>`** (0..1) wins over the saturation; each sets the new
+    **`BTBH_GPU_HDR_OVERRIDE_TONE`** (bit 3; the line's `overrides=` lists `tone`).
+- **Highlight saturation** ("method A", opt-in): a lifted pixel's colour moves toward the scene's own hue and
+  saturation by `w = sigma t^2 / (1 + t^2)` on the gain's own `t`, at the brightness phase 1 gives it: the SDR light's
+  unit-luminance colour blended with the hue-kept scene colour (`x / max(x)`, the host's saturation applied), times
+  the gain; a colour past the peak gives up saturation at the same luminance to fit under P (desaturate-to-fit), so the
+  hottest cores still go white. At the knee and at sigma 0 it is phase 1 exactly (its code path), and C1 at the knee.
+  Without a LUT it runs in the output pass and tilt-shift's; with one (PBR Neutral or ACES) the LUT pass blends,
+  grading the scene's colour by a second table sample, and writes the blend (it can pass 1 in RGBA16F) for the output
+  pass, which applies the gain and the fit. Reinhard's LUT input is the scene, so with Reinhard the output pass blends.
+  At P = 1 with saturation above 0 highlights still take the scene's colour, under paper white. A hue-kept colour of
+  luminance under 0.01 (a LUT that grades it to near black) fades the blend's weight out, so the highlight keeps its
+  SDR colour; with the LUT, CAS-HDR caps a channel at 1, or within its five taps' range where a tap passes 1 (both
+  below).
+- **The state reports what is in use** in what were its reserved words: `peak_source` (byte 78, a new
+  **`BTBHGPUHDRPeakSource`**: `SETTING`, `REPORTED`, `DEFAULT`, `WINE_FALLBACK`; `change_reserved` is `[1]` at 79),
+  `highlight_knee` (80), `highlight_shoulder` (84), `highlight_saturation` (88); `reserved` is `[1]` (92). A knee from
+  the tone mapper is the one for the window's latest scene present's tone mapper (0 before any, as is a default
+  shoulder); these follow the scene at once, without a new serial (the serial's one exception, which the header names).
+- **The HDR line** gains `peak_source=` after `peak=`, and `knee= tau= hsat=` after `P=` (`auto` for a knee or
+  shoulder waiting for a scene's tone mapper), before `metadata=`. **`BTBH_GPU_HDR_DESCRIBE_CAPACITY` is 1024** (it was
+  512): with the new fields the Machine's line is about 515 characters, which 512 would cut at `fallback=`.
+- **Match SDR** needs no API: `peak_nits` = `paper_white_nits` gives P = 1 exactly (with `highlight_saturation` 0, the
+  SDR picture at paper white); the header says so.
+- **Tests:** `btbh_gpu_hdr_test` checks the knee and shoulder resolution, the automatic peak, and method A against the
+  diagnosis's numpy reference (configs E, G and H in nits; method A's fire, neon and laser table at heats 2, 4 and 10
+  in nits per channel; within 0.5 nits); `btbh_gpu_hdr_smoke` the controls' round trip, clamps and refusals, the switches
+  winning on the GPU, the GPU's saturation against the CPU reference with a host knee and shoulder, with and without a
+  LUT and through tilt-shift's focus band, saturation 0 as phase 1's lift, a change during a frame, the automatic
+  peak with a simulated Wine display reporting 1499, and the toggle with the LUT, CAS, tilt-shift and saturation (no
+  pipeline made after the first round). The views bench takes `BTBH_VIEWS_BENCH_LUT=1` (an identity table) and
+  `BTBH_VIEWS_BENCH_HDR_SATURATION=<s>`.
+- **The Steam Machine procedure** (`docs/handoff/v2-hdr-steam-machine-test.md`) is the diagnosis's capture procedure for
+  the next run: the setup, mid-tones at P = 1, paper white, highlights (peak, knee, shoulder, saturation), dimming and
+  the TV's tone mapping, its SDR gamut, frame data, logs.
+
+#### Shaders
+- No new files. `production_post_hdr.frag`, `production_tilt_shift_hdr.frag`, `production_lut_hdr.frag` and
+  `production_cas_hdr.frag` change bytes (SPIR-V, MSL); the LUT and CAS passes' blocks declare the HDR tail. Against
+  master's build every other file is byte for byte the same (105 shaders; every SDR shader,
+  `production_upscale_fsr_rcas_hdr.frag`, the encode and the fold), but for the three FSR 3 compute shaders' MSL whose atomic buffer index SPIRV-Cross numbers
+  differently on every build (their SPIR-V is unchanged).
+
+#### Review fixes
+An independent review of the first build (`ac9457a9..d48f1330`) found nothing high or medium, and a delta review of
+its fixes (`d48f1330..889efd5c`) low items only. Their findings, fixed on the branch:
+- **CAS-HDR's limiter reads green alone** (L1, and the delta review's D1): with the LUT and saturation above 0 the
+  output pass takes every pixel past the knee unclamped, and a blended highlight whose red or blue passes 1 while green
+  stays under it was sharpened at full strength. CAS-HDR now caps each channel at `max(highest tap, 1)` (`saturate`'s
+  old clip where the taps are at or under 1, so the picture doesn't jump as saturation leaves 0) and keeps the result
+  within the five taps' own range where a tap passes 1; only with the LUT, PBR Neutral or ACES and saturation above
+  0. On the smoke's case (the LUT, CAS at 0.8, saturation 1; the GPU within 0.0049 of a CPU CAS-HDR over 14,852
+  pixels), CAS changes a lifted pixel's luminance by 1.58 % on average in phase 1, 2.72 % unclamped and 0.20 % now; 83,
+  215 and 9 of 2,010 lifted pixels by more than 10 %; at worst +25.6 %, +97.6 % and +24.9 %. With CAS at 0.35,
+  saturation 0.001 equals saturation 0 within 0.002 in the encoding (the review's orange edge: red 1.018 at saturation
+  0, 1.232 at 0.001 before the cap). Saturation 0 reads back byte for byte as before.
+- **A LUT that grades the hue-kept colour to near black dimmed the highlight** (L2): the blend's weight is now scaled
+  by `saturate(Y(c) / 0.01)` on the GPU and the CPU. Without a LUT `Y(c)` is at least 0.0722 (pure blue): no change;
+  a LUT's ordinary dark blues keep their weight too (the first fix's floor of 0.05 faded them: the delta review's D2).
+- **The knee and tau in use change without a new serial** (L3): the header says so, and they now follow a new tone
+  mapper as soon as the present returns (the line stops reading `auto` after the first present, not only after the
+  next refill).
+- **The tone mapper is recorded by the three public window presents** after they succeed, not by the frame's
+  recording (N1, ahead of RFC 0015's frame thread).
+- **`BTBH_GPU_HDR_HSAT`** (N2) for the Machine's saturation steps before v2 wires `highlight_saturation`; a value
+  that isn't a number filling it is ignored (the delta review's D3).
+
+#### Compatibility
+- No struct changes size: `BTBHGPUWindowHDRSettings` stays 32 bytes, `BTBHGPUWindowHDRState` 224 (static asserts).
+- Rust bindings: `BTBHGPUWindowHDRSettings.reserved` is `[u32; 2]` (was 5) after the three floats;
+  `BTBHGPUWindowHDRState.change_reserved` is `[u8; 1]` (was 2) after `peak_source: u8`, and `reserved` `[u32; 1]` (was
+  4) after the three floats. A host built against 0.20.x's header sees non-zero values in those bytes. A host that
+  leaves the settings uninitialised now sends garbage controls (or is refused): zero the struct.
+  `BTBH_GPU_HDR_DESCRIBE_CAPACITY` is 1024: a buffer sized from the constant follows; one hard-coded at 512 gets the
+  line cut.
+
+#### Measured
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on `feature/0.21.0-hdr-phase2` with the review's fixes: `check.ps1`
+55/55 (105 shaders), the Swift suite 306 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four
+modes (plain, shared meshes, no runs, runs verified): 421 images a mode, 0 px different, 0 run-verify mismatches; the
+same through `present_views` with one view, and in plain and verify with the cost log and its pass frames (1,425 and
+1,421 `BTBH_GPU_COST` lines; the SDF smoke's count follows timing); the views smoke passes in the four modes.
+`btbh_gpu_hdr_smoke`: method A on the GPU within 0.1 % of the CPU reference (saturation 1 and 0.6, with and without the
+LUT) over 9,350 pixels of known colour, tilt-shift's focus band equal to the output pass's, saturation 0 within 0.12 %
+(0.14 % with the LUT) of the CPU gain, nothing at or below the knee moved, the encode within 0.53 of a 10-bit code; the
+review's CAS case and colour floor as above.
+
+The cost at 4K High, re-measured with the review's fixes (the views bench's city at 3840 x 2160 with FSR 3 at scale 1,
+ACES at exposure 1, CAS off, its window shown so that the canvas and the encode run, HDR10 simulated; under the
+machine's perf lock, 06:38 to 06:41, the GPU idle and no other build, test or game running before and after, Be The
+Bullet Hell v2's CPU-only background jobs running; six runs a configuration interleaved, 456 frames each; GPU by the
+cost log, medians with the 10th and 90th percentiles):
+- SDR 11.044 ms (10.926-11.231); HDR, saturation 0: 11.360 (11.224-11.581), +0.32 ms (0.17.0 measured +0.28;
+  `post` +0.06, `ui` +0.26).
+- **Saturation 1 without a LUT:** 11.380 (11.281-11.586): +0.02 ms over saturation 0 (`post` 3.584 to 3.617).
+- **With the LUT** (an identity table): saturation 0 11.526 (11.409-11.757), the LUT pass itself +0.17 over no LUT;
+  **saturation 1** 11.647 (11.558-11.793): +0.12 ms over saturation 0 (`post` 3.749 to 3.870: the second table
+  sample and the blend in the LUT pass, the fit in the output pass, on the pixels past the knee).
+- So highlight saturation costs 0.02-0.12 ms at 4K here, about 1 %, and nothing at saturation 0 (the frames are
+  phase 1's code path). The share of pixels past the knee drives it; v2's knee at its bloom threshold lifts fewer. The
+  first build's run (05:45 to 05:49, which began seconds into another agent's identity run) gave +0.05 and +0.10.
+- **CAS-HDR's cap and clamp** (the delta review's D4; with the delta's fixes, 07:20 to 07:23 under the lock, the GPU
+  idle and no other build, test or game running, v2's CPU-only jobs at full CPU load; the LUT on, six runs each): CAS
+  at 0.35 costs 0.21 ms at saturation 0 (11.503 to 11.708 ms); saturation 1 adds 0.15 ms without CAS (11.649) and
+  0.11 ms with it (11.813, `post` 3.932 to 4.049). The cap and clamp, which run only at saturation above 0, add
+  nothing measurable (-0.04 ms, within the runs' spread).
+
 ### 0.21.0: v2's asks after 0.20.0
 
 On `feature/0.21.0-small` (from master `93fd744c`, v0.20.0): four small items Be The Bullet Hell v2 asked for after it

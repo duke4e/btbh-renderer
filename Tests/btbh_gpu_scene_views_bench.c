@@ -43,6 +43,9 @@
  * BTBH_VIEWS_BENCH_SHOWN=1 (0.17.0) shows the window: a hidden one has no swapchain image, so its canvas present draws
  * no screen pass (no scene blit, no HDR encode); shown, the cost log's ui group holds them (RFC 0017's 4K cost, with
  * BTBH_GPU_HDR_SIMULATE and BTBH_GPU_HDR set for the HDR runs).
+ * RFC 0017 phase 2 (0.21.0): BTBH_VIEWS_BENCH_LUT=1 grades through a 64^3 identity table (the LUT pass, as Be The
+ * Bullet Hell v2 grades); BTBH_VIEWS_BENCH_HDR_SATURATION=<s> asks HDR's highlight saturation s through
+ * btbh_gpu_window_set_hdr (mode FORCE; BTBH_GPU_HDR and BTBH_GPU_HDR_SIMULATE still pick the composition).
  *
  * Output: one line a configuration (median, 10th and 90th percentiles, min, max in ms a frame), the CPU a frame and the
  * draws (each view's, or each call's). With no device it is skipped (77). */
@@ -831,6 +834,48 @@ int main(void) {
         post->cas_enabled = 1u;
         post->cas_sharpness = cas_sharpness;
     }
+    const char *lut_text = SDL_getenv("BTBH_VIEWS_BENCH_LUT");
+    const bool lut_on = lut_text != NULL && lut_text[0] == '1';
+    BTBHGPUTexture *lut = NULL;
+    if (lut_on) {
+        uint8_t *lut_pixels = malloc(512u * 512u * 4u);
+        if (lut_pixels == NULL) {
+            return 1;
+        }
+        for (uint32_t y = 0u; y < 512u; ++y) {
+            for (uint32_t x = 0u; x < 512u; ++x) {
+                uint8_t *texel = &lut_pixels[(y * 512u + x) * 4u];
+                texel[0] = (uint8_t)((x % 64u) * 255u / 63u);
+                texel[1] = (uint8_t)((y % 64u) * 255u / 63u);
+                texel[2] = (uint8_t)(((y / 64u) * 8u + x / 64u) * 255u / 63u);
+                texel[3] = 255u;
+            }
+        }
+        lut = btbh_gpu_window_texture_create_rgba8_ex(scene.window, lut_pixels, 512u, 512u, 0u,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+            &texture_report);
+        free(lut_pixels);
+        if (lut == NULL) {
+            fprintf(stderr, "lut: %s\n", texture_report.message);
+            return 1;
+        }
+        post->lut_enabled = 1u;
+        post->lut_texture = lut;
+    }
+    const char *saturation_text = SDL_getenv("BTBH_VIEWS_BENCH_HDR_SATURATION");
+    if (saturation_text != NULL) {
+        BTBHGPUWindowHDRSettings hdr_settings;
+        memset(&hdr_settings, 0, sizeof(hdr_settings));
+        hdr_settings.mode = BTBH_GPU_HDR_MODE_FORCE;
+        hdr_settings.highlight_saturation = (float)atof(saturation_text);
+        BTBHGPUWindowHDRState hdr_state;
+        if (btbh_gpu_window_set_hdr(scene.window, &hdr_settings, &hdr_state) != BTBH_GPU_OK) {
+            fprintf(stderr, "set_hdr: %s\n", hdr_state.message);
+            return 1;
+        }
+        printf("BENCH hdr active %u, highlight saturation %.2f\n", (unsigned)hdr_state.active,
+            (double)hdr_state.highlight_saturation);
+    }
 
     /* The configurations' views, visibilities, rects and boxes. */
     float vertical_clip[3];
@@ -906,8 +951,9 @@ int main(void) {
         "shadow period %u, second view's sun map %s, %u frames a sample, %u rounds\n", width, height, GRID * GRID,
         12u * detail * detail, BATCHES, angle_degrees, period, own_sun ? "its own" : "shared", frames_per_sample,
         rounds);
-    printf("BENCH post %s, CAS %s, SSR %s%s\n", fsr3 ? "FSR 3 at scale 1" : "SMAA medium",
-        cas_sharpness > 0.0f ? "on" : "off", ssr_shown ? "shown (BTBH_VIEWS_BENCH_SSR)" : "0.5, reflecting nothing",
+    printf("BENCH post %s, CAS %s, LUT %s, SSR %s%s\n", fsr3 ? "FSR 3 at scale 1" : "SMAA medium",
+        cas_sharpness > 0.0f ? "on" : "off", lut_on ? "on (identity)" : "off",
+        ssr_shown ? "shown (BTBH_VIEWS_BENCH_SSR)" : "0.5, reflecting nothing",
         cost_log_mode ? ", cost log (canvas presents)" : "");
 
     for (uint32_t config = 0u; config < CONFIGS; ++config) {
@@ -1059,6 +1105,9 @@ int main(void) {
     free(scene.instances);
     btbh_gpu_texture_destroy(scene.frame);
     btbh_gpu_texture_destroy(scene.target);
+    if (lut != NULL) {
+        btbh_gpu_texture_destroy(lut);
+    }
     btbh_gpu_custom_mesh_destroy(cube);
     btbh_gpu_window_destroy(scene.window);
     btbh_gpu_device_shutdown(device);

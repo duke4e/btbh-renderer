@@ -2,8 +2,11 @@
 #define BTBH_GPU_HDR_H
 
 /* HDR output's curves on the CPU (RFC 0017, since 0.17.0): the reference the shaders (production_hdr.hlsli,
-   production_hdr_encode.frag, production_hdr_fold.frag) follow, used by the renderer (the knee, the encoded clear
-   colour, the read-backs) and by the tests. Header only, no SDL. */
+   production_hdr_encode.frag, production_hdr_fold.frag, and since 0.21.0 the LUT pass's HDR blend) follow, used by the
+   renderer (the knee and shoulder, the automatic peak, the encoded clear colour, the read-backs) and by the tests.
+   Phase 2 (0.21.0) adds the host's highlight controls (btbh_hdr_resolve_tone), the automatic peak's caps
+   (btbh_hdr_auto_peak) and highlight saturation, "method A" (btbh_hdr_highlight_pixel, btbh_hdr_lut_highlight).
+   Header only, no SDL. */
 
 #include <math.h>
 #include <stdint.h>
@@ -15,8 +18,26 @@
    shoulder start (production_tonemap.hlsli: 0.8 - 0.04). */
 #define BTBH_HDR_KNEE_OUTPUT 0.6f
 #define BTBH_HDR_KNEE_OUTPUT_PBR_NEUTRAL 0.76f
-/* The shoulder's width over the knee: tau = BTBH_HDR_SHOULDER_SCALE * m_k. */
-#define BTBH_HDR_SHOULDER_SCALE 4.0f
+/* The default shoulder's width over the knee: tau = BTBH_HDR_SHOULDER_SCALE * m_k (8 since 0.21.0, RFC 0017 phase 2;
+   4 in 0.17.0 to 0.20.x). The public BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE. */
+#define BTBH_HDR_SHOULDER_SCALE 8.0f
+/* A host's highlight knee and shoulder (BTBHGPUWindowHDRSettings, heat units) are clamped to these. */
+#define BTBH_HDR_HIGHLIGHT_KNEE_MIN 0.05f
+#define BTBH_HDR_HIGHLIGHT_KNEE_MAX 1000.0f
+#define BTBH_HDR_HIGHLIGHT_SHOULDER_MIN 0.05f
+#define BTBH_HDR_HIGHLIGHT_SHOULDER_MAX 10000.0f
+/* The automatic peak (peak_nits 0): the reported peak, at most the cap; under Wine a reported peak within the tolerance
+   of gamescope's EDID fallback gives the Wine fallback. The public BTBH_GPU_HDR_*_PEAK_NITS. */
+#define BTBH_HDR_AUTO_PEAK_CAP_NITS 1000.0f
+#define BTBH_HDR_DEFAULT_PEAK_NITS 1000.0f
+#define BTBH_HDR_GAMESCOPE_FALLBACK_PEAK_NITS 1499.0f
+#define BTBH_HDR_GAMESCOPE_FALLBACK_TOLERANCE_NITS 2.0f
+#define BTBH_HDR_WINE_FALLBACK_PEAK_NITS 800.0f
+/* BTBHGPUHDRPeakSource's values. */
+#define BTBH_HDR_PEAK_SETTING 0u
+#define BTBH_HDR_PEAK_REPORTED 1u
+#define BTBH_HDR_PEAK_DEFAULT 2u
+#define BTBH_HDR_PEAK_WINE_FALLBACK 3u
 /* The fold of an HDR capture into an SDR target: display light above it is compressed under 1. */
 #define BTBH_HDR_FOLD_KNEE 0.6f
 /* BT.2100 PQ. */
@@ -133,6 +154,230 @@ static inline float btbh_hdr_display_light(float encoded)
 static inline float btbh_hdr_display_encode(float light)
 {
     return powf(light > 0.0f ? light : 0.0f, 1.0f / BTBH_HDR_DISPLAY_GAMMA);
+}
+
+/* The inverse of btbh_hdr_linear_to_srgb for an encoded value at or above 0, extended above 1: what the LUT pass writes
+   so that the output pass's linear_to_srgb gives that encoded value back. */
+static inline float btbh_hdr_srgb_to_linear(float encoded)
+{
+    return powf(((encoded > 0.0f ? encoded : 0.0f) + 0.055f) / 1.055f, 2.4f);
+}
+
+/* ---- Phase 2 (0.21.0, RFC 0017): the highlight controls, the automatic peak, highlight saturation ---------------- */
+
+/* A host's highlight control (finite, at or above 0; set_hdr refuses others): 0 stays 0 (the default), else clamped to
+   minimum..maximum. */
+static inline float btbh_hdr_clamp_highlight(float value, float minimum, float maximum)
+{
+    if (!(value > 0.0f)) {
+        return 0.0f;
+    }
+    return value < minimum ? minimum : (value > maximum ? maximum : value);
+}
+
+/* The knee m_k (heat: exposure times the scene's largest channel) and the shoulder tau in use.
+   - knee: knee_override (BTBH_GPU_HDR_KNEE, a curve output 0 < k < 1) wins, found on the tone mapper's bare curve; else
+     host_knee (the settings' highlight_knee, clamped) when above 0; else the tone mapper's own knee (k = 0.6, or 0.76 for
+     PBR Neutral).
+   - shoulder: shoulder_override (BTBH_GPU_HDR_SHOULDER, a multiple of the knee) wins; else host_shoulder (the settings'
+     highlight_shoulder, clamped) when above 0; else BTBH_HDR_SHOULDER_SCALE times the knee in use. */
+static inline void btbh_hdr_resolve_tone(
+    uint32_t tonemap_mode,
+    float white_point,
+    float knee_override,
+    float shoulder_override,
+    float host_knee,
+    float host_shoulder,
+    float *knee,
+    float *shoulder
+)
+{
+    float knee_input;
+    if (knee_override > 0.0f && knee_override < 1.0f) {
+        knee_input = btbh_hdr_knee_input(tonemap_mode, white_point, knee_override);
+    } else if (host_knee > 0.0f) {
+        knee_input = host_knee;
+    } else {
+        knee_input = btbh_hdr_knee_input(tonemap_mode, white_point, btbh_hdr_knee_output(tonemap_mode, 0.0f));
+    }
+    float tau;
+    if (shoulder_override > 0.0f) {
+        tau = shoulder_override * knee_input;
+    } else if (host_shoulder > 0.0f) {
+        tau = host_shoulder;
+    } else {
+        tau = BTBH_HDR_SHOULDER_SCALE * knee_input;
+    }
+    *knee = knee_input;
+    *shoulder = tau;
+}
+
+/* The automatic peak (the settings' peak_nits 0) from the display's reported peak (display_peak_nits; 0 when none):
+   under Wine a report within 2 nits of 1499 is gamescope's EDID fallback (the display gave none; the TV is told 799):
+   800. Else a report above paper white, at most 1000. Else 1000. *source: a BTBH_HDR_PEAK_* value. */
+static inline float btbh_hdr_auto_peak(float reported, float paper_white, int under_wine, uint32_t *source)
+{
+    const float distance = reported - BTBH_HDR_GAMESCOPE_FALLBACK_PEAK_NITS;
+    if (under_wine && distance <= BTBH_HDR_GAMESCOPE_FALLBACK_TOLERANCE_NITS &&
+        distance >= -BTBH_HDR_GAMESCOPE_FALLBACK_TOLERANCE_NITS) {
+        *source = BTBH_HDR_PEAK_WINE_FALLBACK;
+        return BTBH_HDR_WINE_FALLBACK_PEAK_NITS;
+    }
+    if (reported > paper_white) {
+        *source = BTBH_HDR_PEAK_REPORTED;
+        return reported < BTBH_HDR_AUTO_PEAK_CAP_NITS ? reported : BTBH_HDR_AUTO_PEAK_CAP_NITS;
+    }
+    *source = BTBH_HDR_PEAK_DEFAULT;
+    return BTBH_HDR_DEFAULT_PEAK_NITS;
+}
+
+static inline float btbh_hdr_luminance(const float rgb[3])
+{
+    return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+}
+
+/* Highlight saturation's weight: sigma * t^2 / (1 + t^2) on the gain's own t, so 0 at and below the knee (C1 there),
+   growing as the gain does, toward sigma. Finite for any heat. */
+static inline float btbh_hdr_saturation_weight(float heat, float knee_input, float shoulder, float sigma)
+{
+    const float over = heat - knee_input;
+    float t = over > 0.0f ? over / (shoulder > 1.0e-6f ? shoulder : 1.0e-6f) : 0.0f;
+    t = t < BTBH_HDR_GAIN_T_MAX ? t : BTBH_HDR_GAIN_T_MAX;
+    const float t2 = t * t;
+    return sigma * (t2 / (1.0f + t2));
+}
+
+/* The hue-kept scene colour: the scene value (before or after exposure: it cancels) over its largest channel, the
+   host's saturation applied about its luminance, clipped at 0. Channels are kept to the largest half first (the shaders
+   read an RGBA16F scene). Black for a black scene. */
+static inline void btbh_hdr_scene_chroma(const float scene[3], float saturation, float out[3])
+{
+    float positive[3];
+    float largest = 0.0f;
+    for (int channel = 0; channel < 3; ++channel) {
+        const float value = scene[channel] > 0.0f ? scene[channel] : 0.0f;
+        positive[channel] = value < BTBH_HDR_HEAT_MAX ? value : BTBH_HDR_HEAT_MAX;
+        largest = positive[channel] > largest ? positive[channel] : largest;
+    }
+    const float scale = 1.0f / (largest > 1.0e-20f ? largest : 1.0e-20f);
+    for (int channel = 0; channel < 3; ++channel) {
+        positive[channel] *= scale;
+    }
+    const float luminance = btbh_hdr_luminance(positive);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float value = luminance + (positive[channel] - luminance) * saturation;
+        out[channel] = value > 0.0f ? value : 0.0f;
+    }
+}
+
+/* Below this luminance the hue-kept colour has no colour to give (a LUT that grades it to near black): the blend's
+   weight fades to 0 under it, so the highlight keeps its SDR colour instead of dimming. About 14 % of pure blue's
+   luminance (0.0722, the least a colour without a LUT has), so a LUT's ordinary dark blues keep their weight (0.01 since
+   the delta review; it was 0.05, which faded them). */
+#define BTBH_HDR_CHROMA_LUMINANCE_FLOOR 0.01f
+
+/* Y_s u: the SDR light (display light, 1 = paper white) blended toward the hue-kept colour at the SDR light's
+   luminance, by the weight: (1 - w) L_s + w Y_s c / Y(c). Its luminance is the SDR light's; a channel can pass 1. The
+   weight is scaled by saturate(Y(c) / BTBH_HDR_CHROMA_LUMINANCE_FLOOR). */
+static inline void btbh_hdr_highlight_blend(const float sdr_light[3], const float chroma[3], float weight, float out[3])
+{
+    const float sdr_luminance = btbh_hdr_luminance(sdr_light);
+    const float chroma_luminance = btbh_hdr_luminance(chroma);
+    weight *= btbh_hdr_saturate(chroma_luminance / BTBH_HDR_CHROMA_LUMINANCE_FLOOR);
+    const float scale = weight * sdr_luminance / (chroma_luminance > 1.0e-6f ? chroma_luminance : 1.0e-6f);
+    for (int channel = 0; channel < 3; ++channel) {
+        out[channel] = (1.0f - weight) * sdr_light[channel] + scale * chroma[channel];
+    }
+}
+
+/* Desaturate to fit: light whose largest channel passes the ratio P keeps its luminance and moves toward its grey until
+   the largest channel is P (L = Y + a (L - Y), a = (P - Y) / (max - Y)); when even its grey would pass P, it is scaled
+   under P instead. */
+static inline void btbh_hdr_fit(float light[3], float ratio)
+{
+    float largest = light[0] > light[1] ? light[0] : light[1];
+    largest = largest > light[2] ? largest : light[2];
+    if (!(largest > ratio)) {
+        return;
+    }
+    const float luminance = btbh_hdr_luminance(light);
+    if (luminance < ratio) {
+        const float amount = (ratio - luminance) / (largest - luminance);
+        for (int channel = 0; channel < 3; ++channel) {
+            light[channel] = luminance + (light[channel] - luminance) * amount;
+        }
+    } else {
+        const float scale = ratio / largest;
+        for (int channel = 0; channel < 3; ++channel) {
+            light[channel] *= scale;
+        }
+    }
+}
+
+/* The output pass's HDR value (production_hdr.hlsli's btbh_hdr_highlight): encoded is the SDR result before the lift
+   (linear_to_srgb of the tone map; with the LUT pass's grade, of what that pass wrote, Y_s u when it blended). With no
+   saturation weight (sigma 0, or at and below the knee) it is phase 1's lift, encoded * g^(1/2.2). Otherwise, in
+   display light: blended (when `blend`, the output pass blends toward the scene's hue-kept colour, `chroma`; with the
+   LUT pass's grade that pass did), times the gain, fitted under P, encoded back. */
+static inline void btbh_hdr_highlight_pixel(
+    const float encoded[3],
+    float heat,
+    const float chroma[3],
+    int blend,
+    float ratio,
+    float knee_input,
+    float shoulder,
+    float sigma,
+    float out[3]
+)
+{
+    const float gain = btbh_hdr_gain(heat, ratio, knee_input, shoulder);
+    const float weight = btbh_hdr_saturation_weight(heat, knee_input, shoulder, sigma);
+    if (!(weight > 0.0f)) {
+        const float lift = powf(gain, 1.0f / BTBH_HDR_DISPLAY_GAMMA);
+        for (int channel = 0; channel < 3; ++channel) {
+            out[channel] = encoded[channel] * lift;
+        }
+        return;
+    }
+    float light[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        light[channel] = btbh_hdr_display_light(encoded[channel]);
+    }
+    if (blend) {
+        float blended[3];
+        btbh_hdr_highlight_blend(light, chroma, weight, blended);
+        memcpy(light, blended, sizeof(light));
+    }
+    for (int channel = 0; channel < 3; ++channel) {
+        light[channel] *= gain;
+    }
+    btbh_hdr_fit(light, ratio);
+    for (int channel = 0; channel < 3; ++channel) {
+        out[channel] = btbh_hdr_display_encode(light[channel]);
+    }
+}
+
+/* The LUT pass's HDR value (production_lut.frag.hlsl with BTBH_HDR_OUTPUT): graded is its SDR grade (the table's
+   linear output, 0-1), graded_chroma the hue-kept scene colour through the same table (a second sample). With a weight
+   above 0 it writes Y_s u in the output pass's input units: the value whose linear_to_srgb, decoded with gamma 2.2, is
+   the blend of the SDR light (the output pass's linear_to_srgb of the grade) toward the graded colour. Without, the
+   grade as phase 1 wrote it. */
+static inline void btbh_hdr_lut_highlight(const float graded[3], const float graded_chroma[3], float weight, float out[3])
+{
+    if (!(weight > 0.0f)) {
+        memcpy(out, graded, sizeof(float) * 3u);
+        return;
+    }
+    float light[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        light[channel] = btbh_hdr_display_light(btbh_hdr_linear_to_srgb(btbh_hdr_saturate(graded[channel])));
+    }
+    float blended[3];
+    btbh_hdr_highlight_blend(light, graded_chroma, weight, blended);
+    for (int channel = 0; channel < 3; ++channel) {
+        out[channel] = btbh_hdr_srgb_to_linear(btbh_hdr_display_encode(blended[channel]));
+    }
 }
 
 /* PQ (BT.2100) of a luminance as a fraction of 10000 nits, and its inverse. */

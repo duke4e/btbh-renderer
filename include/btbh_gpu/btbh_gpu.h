@@ -2260,7 +2260,8 @@ BTBHGPUResult btbh_gpu_window_poll_events(
 /* HDR output (RFC 0017, since 0.17.0, asked for by Be The Bullet Hell v2). A window is SDR until the host turns HDR on
    with btbh_gpu_window_set_hdr; its SDR frames are as before, byte for byte. In HDR:
    - the scene is tone mapped and graded exactly as in SDR, then highlights above the tone map's knee are lifted toward
-     the peak, keeping their SDR hue;
+     the peak, keeping their SDR hue (since 0.21.0 the host sets the knee, the shoulder and how much of the scene's own
+     colour a highlight takes: BTBHGPUWindowHDRSettings' highlight controls);
    - the SDR range of the picture and the canvas (the UI) show at paper white;
    - the swapchain is HDR10 (BT.2020, PQ) or extended linear (scRGB; EDR on Apple). The renderer picks: HDR10 first,
      extended linear first on Apple.
@@ -2294,7 +2295,12 @@ typedef enum BTBHGPUHDRFallback {
     BTBH_GPU_HDR_FALLBACK_PENDING = 5         /* AUTO: waiting for the next frame's start to switch */
 } BTBHGPUHDRFallback;
 
-/* 32 bytes on 64-bit: mode 0, composition 1, flags 2, paper_white_nits 4, peak_nits 8, reserved 12. */
+/* 32 bytes on 64-bit: mode 0, composition 1, flags 2, paper_white_nits 4, peak_nits 8, highlight_knee 12,
+   highlight_shoulder 16, highlight_saturation 20, reserved 24.
+   Match SDR: peak_nits equal to paper_white_nits gives P = 1 exactly (the peak over paper white). The highlight gain is
+   then 1 everywhere and, with highlight_saturation 0, HDR shows the SDR picture as an SDR display at paper white would
+   (the SDR frame's values, without its 8-bit dither). No other setting is needed. (With highlight_saturation above 0
+   highlights still take the scene's colour at P = 1, under paper white.) */
 typedef struct BTBHGPUWindowHDRSettings {
     uint8_t mode;               /* BTBHGPUHDRMode */
     /* 0: the renderer's pick (HDR10, then extended linear; extended linear first on Apple). Else
@@ -2303,14 +2309,55 @@ typedef struct BTBHGPUWindowHDRSettings {
     uint16_t flags;             /* 0 */
     /* The UI's and the SDR picture's white. 0: BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS. Clamped to 80..1000. */
     float paper_white_nits;
-    /* The brightest highlight. 0: the display's reported peak when it is above paper white, else
-       BTBH_GPU_HDR_DEFAULT_PEAK_NITS. Clamped to paper_white_nits..10000. */
+    /* The brightest highlight. 0, the automatic peak (since 0.21.0): the display's reported peak
+       (BTBHGPUWindowHDRState.display_peak_nits) when it is above paper white, at most BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS;
+       but under Wine/Proton a reported BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS (within 2 nits) is gamescope's fallback
+       for a display whose EDID gives no peak (the TV is told 799), and gives BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS;
+       with no peak reported above paper white, BTBH_GPU_HDR_DEFAULT_PEAK_NITS. BTBHGPUWindowHDRState.peak_source says
+       which. (Before 0.21.0 the reported peak was taken uncapped.) Clamped to paper_white_nits..10000. */
     float peak_nits;
-    uint32_t reserved[5];       /* 0 */
+    /* The highlight controls (since 0.21.0, RFC 0017 phase 2, BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS; 0.17.0 to 0.20.x
+       refuse them unless 0). They are in heat units: the scene's exposed largest channel (exposure times the largest of
+       red, green and blue, before the tone map: BTBHGPUScenePost.bloom_threshold's units). Like the nits, a change takes
+       effect from the next frame, with no switch and no wait. Each is refused when not finite or below 0.
+       - highlight_knee: where highlights start to rise above the SDR picture. 0: the tone mapper's own knee (0.80 for
+         PBR Neutral, 0.476 for ACES, from the white point for Reinhard). Clamped to 0.05..1000.
+       - highlight_shoulder: tau, the heat past the knee where the lift reaches half its way to the peak. 0:
+         BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE times the knee in use (since 0.21.0; 4 before). Clamped to 0.05..10000.
+       - highlight_saturation: 0 keeps the SDR picture's colour in highlights (its shoulder's desaturation: a lifted
+         highlight is a brighter, paler SDR colour, as before 0.21.0); 1 moves a highlight's colour toward the scene's
+         own hue and saturation as it rises (the weight is 0 at the knee and grows with the lift), keeping its
+         brightness; between, a share of that. A colour that would pass the peak gives up saturation to fit under it,
+         so the hottest cores still go white. Above 1 is taken as 1.
+       The debug switches BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER and BTBH_GPU_HDR_HSAT win over the knee, shoulder
+       and saturation (BTBH_GPU_HDR_OVERRIDE_TONE). The state reports the values in use. */
+    float highlight_knee;
+    float highlight_shoulder;
+    float highlight_saturation;
+    uint32_t reserved[2];       /* 0 */
 } BTBHGPUWindowHDRSettings;
 
 #define BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS 203.0f
 #define BTBH_GPU_HDR_DEFAULT_PEAK_NITS 1000.0f
+/* The automatic peak (peak_nits 0, since 0.21.0): the reported peak, at most this; under Wine a reported 1499 (within
+   2 nits), gamescope's EDID fallback, gives BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS. */
+#define BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS 1000.0f
+#define BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS 1499.0f
+#define BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS 800.0f
+/* The default shoulder over the knee (highlight_shoulder 0, since 0.21.0; it was 4). */
+#define BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE 8.0f
+
+/* Where BTBHGPUWindowHDRState.peak_nits comes from (BTBHGPUWindowHDRState.peak_source, since 0.21.0). */
+typedef enum BTBHGPUHDRPeakSource {
+    BTBH_GPU_HDR_PEAK_SETTING = 0,        /* the settings' peak_nits, or BTBH_GPU_HDR_NITS */
+    /* peak_nits 0: the display's reported peak (display_peak_nits), at most BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS. */
+    BTBH_GPU_HDR_PEAK_REPORTED = 1,
+    /* peak_nits 0, and no peak reported above paper white: BTBH_GPU_HDR_DEFAULT_PEAK_NITS. */
+    BTBH_GPU_HDR_PEAK_DEFAULT = 2,
+    /* peak_nits 0, under Wine/Proton, and the reported peak is gamescope's EDID fallback (1499: the display's EDID
+       gives none, and the TV is told 799): BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS. Show it as "not reported". */
+    BTBH_GPU_HDR_PEAK_WINE_FALLBACK = 3
+} BTBHGPUHDRPeakSource;
 
 /* What made the state's latest change, its serial (BTBHGPUWindowHDRState.change_cause, since 0.19.1). */
 typedef enum BTBHGPUHDRChangeCause {
@@ -2341,17 +2388,23 @@ enum {
     /* BTBH_GPU_HDR_NITS sets paper white and peak: the host's nits don't take effect. */
     BTBH_GPU_HDR_OVERRIDE_NITS = 1u << 1,
     /* BTBH_GPU_HDR_SIMULATE runs the HDR path with the real swapchain left SDR: the screen shows SDR. */
-    BTBH_GPU_HDR_OVERRIDE_SIMULATE = 1u << 2
+    BTBH_GPU_HDR_OVERRIDE_SIMULATE = 1u << 2,
+    /* Since 0.21.0: BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER or BTBH_GPU_HDR_HSAT sets the highlight knee, shoulder or
+       saturation: the host's highlight_knee, highlight_shoulder or highlight_saturation (whichever a switch sets)
+       doesn't take effect. */
+    BTBH_GPU_HDR_OVERRIDE_TONE = 1u << 3
 };
 
 /* What the window can do and is doing. 224 bytes on 64-bit: serial 0, composition 4, swapchain_format 8,
    frame_format 12, target_format 16, mode 20, active 21, available 22, os_hdr_enabled 23, supported 24, under_wine 28,
    relative_luminance 29, metadata_set 30, fallback 31, sdr_white_level 32, hdr_headroom 36, display_sdr_white_nits 40,
    display_peak_nits 44, paper_white_nits 48, peak_nits 52, highlight_ratio 56, switch_count 60,
-   last_switch_milliseconds 64, display_id 72, change_cause 76, overrides 77, change_reserved 78, reserved 80,
-   message 96. */
+   last_switch_milliseconds 64, display_id 72, change_cause 76, overrides 77, peak_source 78, change_reserved 79,
+   highlight_knee 80, highlight_shoulder 84, highlight_saturation 88, reserved 92, message 96. */
 typedef struct BTBHGPUWindowHDRState {
-    uint32_t serial;                           /* from 1; changes whenever anything below changes, when seen */
+    /* From 1; changes whenever anything below changes, when seen. One exception (since 0.21.0): highlight_knee and
+       highlight_shoulder, when they follow the scene's tone mapper, change with it without a new serial. */
+    uint32_t serial;
     BTBHGPUSwapchainComposition composition;   /* in use: SDR, or one of the HDR compositions */
     BTBHGPUTextureFormat swapchain_format;     /* the swapchain image's (RGB10A2_UNORM or RGBA16_FLOAT in HDR) */
     /* What the window's scene ends in, the canvas's screen passes draw in, and captures are: the swapchain's in SDR,
@@ -2392,8 +2445,20 @@ typedef struct BTBHGPUWindowHDRState {
     /* Since 0.19.1: BTBH_GPU_HDR_OVERRIDE_* bits, the debug switches in force (read at the claim); 0 without any. With
        BTBH_GPU_HDR_OVERRIDE_MODE an HDR option does nothing: show it as overridden. */
     uint8_t overrides;
-    uint8_t change_reserved[2];
-    uint32_t reserved[4];
+    /* Since 0.21.0, in what was change_reserved[0]: where peak_nits comes from (BTBHGPUHDRPeakSource). */
+    uint8_t peak_source;
+    uint8_t change_reserved[1];
+    /* Since 0.21.0 (BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS), in what were the first three reserved words: the highlight
+       knee and shoulder (tau) in use, in heat units, and the highlight saturation in use (the settings', resolved and
+       clamped, or the debug switches'). Like the nits they are the next frame's. A knee from the tone mapper (the
+       settings' highlight_knee 0, or BTBH_GPU_HDR_KNEE) is the one for the tone mapper of the window's latest scene
+       present (taken when that present returns); before any, it is 0, and so is a default shoulder (8 times that
+       knee). These follow the scene's tone mapper without a new serial; anything else in them changes only through
+       set_hdr. */
+    float highlight_knee;
+    float highlight_shoulder;
+    float highlight_saturation;
+    uint32_t reserved[1];
     char message[128];                         /* the last refusal or fallback, in words; empty otherwise */
 } BTBHGPUWindowHDRState;
 
@@ -2411,17 +2476,20 @@ BTBHGPUResult btbh_gpu_window_hdr_state(
      the encode and fold passes and the canvas's screen pipelines (once a present has given the renderer its shader
      paths), so that the next frame makes little: call btbh_gpu_window_scene_prewarm after it for the scene's HDR post
      pipelines and its targets at the render size (while HDR is on, that prewarm makes the passes above too).
-   - A change of nits only takes effect from the next frame, with no wait: a calibration screen can call it every
-     frame. A frame pending keeps the numbers it started with (its gain, its encode and its fold agree). It takes a new
-     serial but doesn't raise BTBHGPUPlatformSnapshot.hdr_changed.
+   - A change of nits, or (since 0.21.0) of the highlight controls, only takes effect from the next frame, with no
+     wait: a calibration screen can call it every frame. A frame pending keeps the numbers it started with (its gain,
+     its encode and its fold agree). It takes a new serial but doesn't raise BTBHGPUPlatformSnapshot.hdr_changed.
    - Returns BTBH_GPU_OK when the settings are taken, even when HDR could not become active: state->active is then 0,
      state->fallback and state->message say why, and the window is SDR and works.
    - Refused with BTBH_GPU_INVALID_ARGUMENT, nothing taken, `state` filled with the current state where it can be:
      NULL window, settings or state; a window not claimed; a mode above 2; a composition not 0, 2 or 3; non-zero flags
-     or reserved words; nits that aren't finite or are below 0; a mode or composition change while a frame is pending
-     (a scene presented, its canvas not yet), with message "A frame is pending: switch HDR between frames".
+     or reserved words; nits or (since 0.21.0) highlight controls that aren't finite or are below 0; a mode or
+     composition change while a frame is pending (a scene presented, its canvas not yet), with message "A frame is
+     pending: switch HDR between frames".
    The debug switch BTBH_GPU_HDR (off, auto, force, hdr10, scrgb) overrides the mode and composition the host asks for;
-   BTBH_GPU_HDR_NITS=<paper>,<peak> the nits. */
+   BTBH_GPU_HDR_NITS=<paper>,<peak> the nits; BTBH_GPU_HDR_KNEE=<k> (the tone mapper's curve output where highlights
+   start, 0 < k < 1) and BTBH_GPU_HDR_SHOULDER=<s> (tau as s times the knee) the knee and shoulder;
+   BTBH_GPU_HDR_HSAT=<s> (0..1) the highlight saturation (since 0.21.0). */
 BTBHGPUResult btbh_gpu_window_set_hdr(
     BTBHGPUWindow *window,
     const BTBHGPUWindowHDRSettings *settings,
@@ -2431,11 +2499,15 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
    written (0 for NULL arguments). For the host's own log. With BTBH_GPU_HDR_LOG=1 the renderer prints the same line
    through SDL_Log at the claim and at every change; it prints a fall back to SDR the host didn't ask for (event lost or
    encode) always. One line of key=value fields: event, serial, cause and overrides (since 0.19.1: the state's
-   change_cause as claim, host, system, fallback or recheck; overrides as none, or mode, nits, simulate joined by
+   change_cause as claim, host, system, fallback or recheck; overrides as none, or mode, nits, simulate, tone joined by
    commas), gpu, wine, simulate, display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode,
-   composition, swapchain, colorspace, frame, target, paper, peak, P, metadata, fallback (with reason="..." when not
-   none), switch_ms. */
-#define BTBH_GPU_HDR_DESCRIBE_CAPACITY 512u
+   composition, swapchain, colorspace, frame, target, paper, peak, peak_source (since 0.21.0: setting, reported,
+   default or wine_fallback), P, knee, tau and hsat (since 0.21.0: the state's highlight_knee, highlight_shoulder and
+   highlight_saturation; knee and tau read auto until the window's first scene present gives a tone mapper), metadata,
+   fallback (with reason="..." when not none), switch_ms. BTBH_GPU_HDR_DESCRIBE_CAPACITY holds the longest line (1024
+   since 0.21.0: with the new fields the Steam Machine's line passes 512 characters; it was 512, which now cuts the
+   tail). */
+#define BTBH_GPU_HDR_DESCRIBE_CAPACITY 1024u
 uint32_t btbh_gpu_window_hdr_describe(
     BTBHGPUWindow *window,
     char *buffer,
@@ -2445,6 +2517,10 @@ uint32_t btbh_gpu_window_hdr_describe(
 #define BTBH_GPU_HAS_HDR_OUTPUT 1
 /* Defined when BTBHGPUWindowHDRState has change_cause (BTBHGPUHDRChangeCause) and overrides (since 0.19.1). */
 #define BTBH_GPU_HAS_HDR_CHANGE_CAUSE 1
+/* Defined when BTBHGPUWindowHDRSettings has highlight_knee, highlight_shoulder and highlight_saturation,
+   BTBHGPUWindowHDRState reports them and peak_source, and peak_nits 0 is the automatic peak with its caps (since
+   0.21.0, RFC 0017 phase 2). */
+#define BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS 1
 /* The single-pad view: the snapshot of the roster's lowest occupied slot (see
  * BTBH_GPU_GAMEPAD_CAPACITY), all zeros without a pad. It falls over to the next pad when that one
  * leaves; btbh_gpu_window_gamepad_snapshot_at holds one pad per player. */
