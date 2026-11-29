@@ -1446,10 +1446,12 @@ enum {
      *   copies of one surface the last drawn shows. One drawn after it with LESS still doesn't show over it, and a
      *   coplanar LESS_EQUAL overlay drawn after it still does. A stencil writer drawn before a flagged surface that hides
      *   it no longer writes where it is hidden (it marks its visible silhouette).
-     * - A flagged batch's colours keep their alpha at 0 or above: the scene shader discards a fragment whose albedo
-     *   alpha (its texture's times the vertex's, the instance's and albedo_alpha / 255) is below alpha_cutoff, which is
-     *   0 for a flagged batch, and a fragment the prepass drew and the opaque pass discards leaves the prepass's depth
-     *   with no colour on it (a hole: nothing behind it can draw there). Nothing else in the scene shader discards a
+     * - The opaque pass keeps every fragment of a flagged batch (a fragment the prepass drew and the opaque pass
+     *   discarded would leave the prepass's depth with no colour: a hole). The scene shader's one discard that a
+     *   flagged batch could reach, an albedo alpha (its texture's times the vertex's, the instance's and albedo_alpha /
+     *   255) below alpha_cutoff, 0 for a flagged batch, takes only a negative alpha, and the opaque pass pushes the
+     *   cut-off as -infinity for a flagged batch: a fragment whose alpha is negative draws, as one with alpha 0 does
+     *   (without the bit it is discarded, and what lies behind shows). Nothing else in the scene shader discards a
      *   fragment of a batch that may be flagged (the cover's variants included).
      * - Refused (the present and the prewarms fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the reason),
      *   whether BTBH_GPU_SCENE_PREPASS is set or not: a batch the transparent or refraction pass draws
@@ -1458,10 +1460,16 @@ enum {
      *   the DISSOLVE or SHATTER surface (their vertices move and their fragments are cut); an animated model
      *   (animation_library or animation_pose set: skinned). The cover's bits, world details and tables, the height
      *   lift, billboards, KEEP_ORDER and every other opaque material may be flagged.
+     * - Runs: a flagged batch and an unflagged one otherwise the same continue one run in the shadow pass and the
+     *   cascades' material source; the opaque pass parts them while the prepass runs (not with
+     *   BTBH_GPU_SCENE_PREPASS=0, whose runs are a frame's without the bit).
      * - Reports: the prepass's draws count in BTBHGPUSceneReport.draw_call_count, not in primitive_draw_count (which
      *   keeps counting the opaque, transparent and refraction passes' meshes), and its encode in
-     *   cpu_geometry_encode_milliseconds (and each view report's). With BTBH_GPU_COST_LOG=1 a split frame gives its GPU
-     *   time as prepass_ms, and a frame's line prepass_tris= and prepass_draws= (only on frames that drew a prepass).
+     *   cpu_geometry_encode_milliseconds (and each view report's). With BTBH_GPU_COST_LOG=1, only on frames that drew a
+     *   prepass: a split frame gives its GPU time as prepass_ms, a frame's line prepass_tris= and prepass_draws=, a
+     *   pass frame's line (BTBH_GPU_COST_PASSES=1) prepass_ms= (less the floor, as its steps), prepass_tris= and
+     *   prepass_draws=, and a model's line (BTBH_GPU_COST_MODEL) prepass_ktris= at its end when the prepass drew it
+     *   (its rank still counts the main, shadow and cascade-source triangles).
      * - btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target and its _view form) makes, for a
      *   flagged batch, the depth-only pipeline of its vertex shader and cull mode (at most 12) and, instead of its LESS
      *   opaque pipelines, LESS_EQUAL ones without depth writes (a set of their own: at most 576, as the frames' settings
@@ -1471,9 +1479,9 @@ enum {
      *   is checked, then ignored, and every batch draws byte for byte as without it.
      * - BTBH_DEBUG_PREPASS=1 (read once a present; the hole finder for a platform's captures): a frame that draws a
      *   prepass starts its scene colour magenta (1, 0, 1) instead of its clear colour, and draws everything else as
-     *   without it. A pixel the prepass covered that the opaque pass didn't shade (a hole) keeps the magenta; so does
-     *   a pixel no surface at all covers (past the ground's edge, the sky). The fog and the post chain then act on it as
-     *   on any pixel.
+     *   without it. A pixel the prepass covered that the opaque pass didn't shade (a hole: a platform that doesn't
+     *   compute the same depth in the two passes) keeps the magenta; so does a pixel no surface at all covers (past the
+     *   ground's edge, the sky). The fog and the post chain then act on it as on any pixel.
      * - A frame with no flagged batch the views let in draws no prepass, and is byte for byte as before. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS = 1u << 4
 };

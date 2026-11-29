@@ -743,6 +743,7 @@ typedef struct Scene {
     bool flaggable[MAX_BATCHES];
     uint32_t batch_count;
     /* A few batches by name, for the views' visibility and the refusals. */
+    uint32_t wall_batch;
     uint32_t billboard_batch;
     uint32_t street_batch;
     uint32_t transparent_batch;
@@ -762,6 +763,8 @@ typedef struct SceneOptions {
     bool ground_first;
     bool prepass;             /* the bit on every flaggable batch */
     bool less_equal;          /* the reference: no bit, every flaggable batch at LESS_EQUAL */
+    bool neighbours;          /* the walls' second halves never flagged: each is the unflagged neighbour of its first
+                                 half, identical but for its instances */
     uint8_t upscale_mode;
     float render_scale;       /* of the window's size */
 } SceneOptions;
@@ -999,7 +1002,10 @@ static void build_scene(const SmokeWindow *smoke, const SceneOptions *options, S
             if (piece % 2u == 1u) {
                 batch.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0;
             }
-            (void)add_batch(scene, batch, true);
+            const uint32_t index = add_batch(scene, batch, !(options->neighbours && half == 1u));
+            if (piece == 0u && half == 0u) {
+                scene->wall_batch = index;
+            }
         }
     }
     /* Their glass and lit panes: the same transforms as transient instances. */
@@ -1658,12 +1664,65 @@ static void check_switch(const Trio *trio) {
         assert(result.ties == 0u);
         assert(result.flagged.report.draw_call_count == result.flagged.report.primitive_draw_count);
         assert(result.flagged.telemetry.prepass_run_draw_count == 0u);
-        /* (No flagged batch here sits next to an unflagged one it would otherwise continue: the runs are the same.) */
         assert(result.plain.telemetry.geometry_run_draw_count == result.flagged.telemetry.geometry_run_draw_count);
         free_trio(&result);
     }
     set_env("BTBH_GPU_SCENE_PREPASS", NULL);
     printf("BTBH_GPU_SCENE_PREPASS=0: the flagged frames are the plain ones, byte for byte, with no prepass\n");
+}
+
+/* The runs of a flagged batch and its unflagged neighbour, identical but for the bit (each wall piece's two halves, the
+   first flagged), with the cascades on (their material source), the sun's shadows and the opaque sort off. The bit
+   is no part of the shared run key: in the shadow pass and the cascades' source the two continue one run, as in the
+   plain frame. The opaque pass parts them while the prepass runs (the flagged half draws from its own pipeline) and
+   not with BTBH_GPU_SCENE_PREPASS=0, where the frame's runs, draws and pixels are the plain frame's. */
+static void check_neighbours(const Trio *trio) {
+    for (uint32_t switched = 0u; switched < 2u; ++switched) {
+        set_env("BTBH_GPU_SCENE_PREPASS", switched == 1u ? "0" : NULL);
+        uint32_t parted = 0u;
+        uint32_t shadow_runs = 0u;
+        for (uint32_t step = 0u; step < 2u; ++step) {
+            /* (Two frames: the sun's maps update every other frame, so one of them draws the shadow pass.) */
+            Frame frame = frame_default();
+            frame.options.chain = CHAIN_CASCADES;
+            frame.options.neighbours = true;
+            frame.angle[0] = 0.4f + 0.05f * (float)step;
+            TrioResult result;
+            present_trio(trio, switched == 1u ? "neighbours-switch" : "neighbours", frame, switched == 0u, &result);
+            const BTBHGPUSceneTelemetryReport *plain = &result.plain.telemetry;
+            const BTBHGPUSceneTelemetryReport *flagged = &result.flagged.telemetry;
+            printf("neighbours%s, frame %u: run draws geometry %u/%u, shadow %u/%u, cascade source %u/%u (plain/flagged)"
+                "\n", switched == 1u ? " with BTBH_GPU_SCENE_PREPASS=0" : "", step, plain->geometry_run_draw_count,
+                flagged->geometry_run_draw_count, plain->shadow_run_draw_count, flagged->shadow_run_draw_count,
+                plain->rc_source_run_draw_count, flagged->rc_source_run_draw_count);
+            assert(result.flagged.report.radiance_cascades.active_tier != BTBH_GPU_SCENE_RC_OFF);
+            assert(plain->rc_source_run_draw_count > 0u);
+            assert(flagged->shadow_run_draw_count == plain->shadow_run_draw_count);
+            assert(flagged->rc_source_run_draw_count == plain->rc_source_run_draw_count);
+            assert(flagged->shadow_pipeline_bind_count == plain->shadow_pipeline_bind_count);
+            if (switched == 1u) {
+                assert(result.ties == 0u);
+                assert(flagged->geometry_run_draw_count == plain->geometry_run_draw_count);
+                assert(flagged->geometry_pipeline_bind_count == plain->geometry_pipeline_bind_count);
+                assert(result.flagged.report.draw_call_count == result.plain.report.draw_call_count);
+                assert(result.flagged.report.primitive_draw_count == result.plain.report.primitive_draw_count);
+                assert(flagged->prepass_run_draw_count == 0u);
+            } else {
+                assert(flagged->geometry_run_draw_count < plain->geometry_run_draw_count);
+                parted += plain->geometry_run_draw_count - flagged->geometry_run_draw_count;
+            }
+            shadow_runs += plain->shadow_run_draw_count;
+            free_trio(&result);
+        }
+        assert(shadow_runs > 0u);
+        if (switched == 0u) {
+            assert(parted > 0u);
+        }
+    }
+    set_env("BTBH_GPU_SCENE_PREPASS", NULL);
+    printf("neighbours: a flagged batch and its unflagged twin share the shadow and cascade-source runs; the opaque pass "
+        "parts them only while the prepass runs (with BTBH_GPU_SCENE_PREPASS=0 runs, draws and pixels are the plain "
+        "frame's)\n");
 }
 
 /* Exact ties. Each pair against a render of the surface that should show, alone. */
@@ -1910,7 +1969,9 @@ static void check_hole_finder(SmokeWindow *smoke) {
         free_result(&debug);
     }
     set_env("BTBH_GPU_SCENE_PREPASS", NULL);
-    /* A real hole: the plate's instance alpha -1 (the scene shader discards it: albedo alpha below the cut-off 0). */
+    /* A plate whose instance alpha is -1, below the scene shader's cut-off 0. Unflagged, the shader discards it and the
+       ground shows through. Flagged, the prepass has drawn its depth, so the opaque pass keeps its fragments (it pushes
+       the cut-off as -infinity): no hole and no magenta; the plate draws, as the unflagged plate with alpha 0 does. */
     const float eye[3] = { 0.0f, 3.0f, 2.2f };
     const float centre[3] = { 0.0f, 0.0f, 0.0f };
     const SmokeCamera camera = look_at(eye, centre, (float)WIDTH / (float)HEIGHT, CAMERA_NEAR, CAMERA_FAR, 0.0f);
@@ -1920,9 +1981,11 @@ static void check_hole_finder(SmokeWindow *smoke) {
     memset(&options, 0, sizeof(options));
     options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
     const BTBHGPUScenePost post = scene_post(&options);
-    uint32_t magenta_counts[3];
-    for (uint32_t render = 0u; render < 3u; ++render) {
-        /* 0: the plate unflagged (the ground shows through it), 1: flagged, 2: flagged with the hole finder. */
+    uint32_t magenta_counts[4];
+    uint8_t *plate_pixels[4] = { NULL, NULL, NULL, NULL };
+    for (uint32_t render = 0u; render < 4u; ++render) {
+        /* 0: the plate unflagged (the ground shows through it), 1: flagged, 2: flagged with the hole finder, 3: the
+           plate unflagged with alpha 0 (drawn). */
         float instances[2][FLOATS];
         memset(instances, 0, sizeof(instances));
         instances[0][0] = 12.0f;
@@ -1940,12 +2003,15 @@ static void check_hole_finder(SmokeWindow *smoke) {
             instances[index][18] = 0.55f;
             instances[index][19] = 1.0f;
         }
-        instances[1][19] = -1.0f;
+        /* (The plate red, the ground grey: the plate shows where it draws.) */
+        instances[1][17] = 0.25f;
+        instances[1][18] = 0.2f;
+        instances[1][19] = render == 3u ? 0.0f : -1.0f;
         BTBHGPUSceneGeometryBatch batches[2];
         batches[0] = base_batch();
         batches[0].custom_mesh = smoke->plate;
         batches[0].first_instance = 1u;
-        if (render >= 1u) {
+        if (render == 1u || render == 2u) {
             batches[0].flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
         }
         batches[1] = base_batch();
@@ -1965,14 +2031,24 @@ static void check_hole_finder(SmokeWindow *smoke) {
             const uint8_t *pixel = pixels + index * 4u;
             magenta_counts[render] += pixel[0] > 200u && pixel[1] < 60u && pixel[2] > 200u ? 1u : 0u;
         }
-        if (render == 2u) {
-            dump("hole", pixels, WIDTH, HEIGHT);
-        }
-        free(pixels);
+        plate_pixels[render] = pixels;
     }
-    printf("hole finder: a flagged plate the scene shader discards (instance alpha -1) shows %u magenta pixels (%u "
-        "without the finder, %u unflagged)\n", magenta_counts[2], magenta_counts[1], magenta_counts[0]);
-    assert(magenta_counts[0] == 0u && magenta_counts[1] == 0u && magenta_counts[2] > pixel_count / 20u);
+    const uint32_t against_zero = differing_pixels(plate_pixels[1], plate_pixels[3], pixel_count);
+    const uint32_t against_discarded = differing_pixels(plate_pixels[1], plate_pixels[0], pixel_count);
+    printf("negative alpha: a flagged plate with instance alpha -1 shows %u magenta pixels with the hole finder; it "
+        "draws as the unflagged plate with alpha 0 (%u pixels differ), where the unflagged plate with alpha -1 is "
+        "discarded (%u pixels differ: the ground through it)\n", magenta_counts[2], against_zero, against_discarded);
+    if (against_zero != 0u || magenta_counts[2] != 0u) {
+        dump("negative-alpha-flagged", plate_pixels[1], WIDTH, HEIGHT);
+        dump("negative-alpha-finder", plate_pixels[2], WIDTH, HEIGHT);
+        dump("negative-alpha-zero", plate_pixels[3], WIDTH, HEIGHT);
+    }
+    assert(magenta_counts[0] == 0u && magenta_counts[1] == 0u && magenta_counts[2] == 0u && magenta_counts[3] == 0u);
+    assert(against_zero == 0u);
+    assert(against_discarded > pixel_count / 20u);
+    for (uint32_t render = 0u; render < 4u; ++render) {
+        free(plate_pixels[render]);
+    }
 }
 
 typedef struct RefusalCase {
@@ -2012,6 +2088,12 @@ static void refuse_skinned(BTBHGPUSceneGeometryBatch *batches, const Scene *scen
     *index = scene->skinned_batch;
     (void)batches;
 }
+static void refuse_dug(BTBHGPUSceneGeometryBatch *batches, const Scene *scene, uint32_t *index) {
+    /* (A stand-in the refusal comes before: nothing reads a terrain through it.) */
+    static const int stand_in = 0;
+    *index = scene->wall_batch;
+    batches[*index].dug_by = (const BTBHGPUSdfTerrain *)(const void *)&stand_in;
+}
 
 /* Each batch the prepass can't draw, flagged, fails the present and the prewarm naming it; the next present draws. */
 static void check_refusals(SmokeWindow *smoke) {
@@ -2024,6 +2106,7 @@ static void check_refusals(SmokeWindow *smoke) {
         { "DISSOLVE", refuse_dissolve },
         { "SHATTER", refuse_shatter },
         { "a skinned model", refuse_skinned },
+        { "dug_by", refuse_dug },
     };
     static Scene scene;
     uint32_t refused = 0u;
@@ -2060,8 +2143,9 @@ static void check_refusals(SmokeWindow *smoke) {
                 printf("refused: %s\n", report.message);
             }
             refused += 1u;
-            /* No frame is left waiting: the next present draws (without the bit there). */
+            /* No frame is left waiting: the next present draws (without the bit there, and undug). */
             scene.batches[batch_index].flags2 &= (uint8_t)~BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+            scene.batches[batch_index].dug_by = NULL;
             status = btbh_gpu_window_scene_present_instances(smoke->window, SHADER_ARGUMENTS, WIDTH, HEIGHT,
                 camera.view_projection, camera.right, camera.up, camera.position, &scene.lighting, &scene.post,
                 &scene.instances[0][0], scene.instance_count, scene.instance_count, scene.batches, scene.batch_count,
@@ -2149,7 +2233,9 @@ static BTBHGPUSceneView split_view(float angle, bool second) {
    - way 1: after btbh_gpu_window_scene_prewarm with the flagged batches (which makes them; a second call makes
      nothing), a flagged present makes no shader and no pipeline;
    - way 2: with BTBH_GPU_SCENE_PREPASS=0 a flagged present makes nothing (the bit ignored: the unflagged pipelines);
-   - way 3: the split: after btbh_gpu_window_scene_prewarm_views with the flagged batches, present_views makes nothing. */
+   - way 3: the split: after btbh_gpu_window_scene_prewarm_views with the flagged batches, present_views makes nothing;
+   - way 4: renders into a target (their own runtime): after btbh_gpu_window_scene_prewarm_render_to_target with the
+     flagged batches, which makes the same pipelines there, a render to the target makes nothing. */
 static void check_prewarm(BTBHGPUDevice *device) {
     static Scene scene;
     static Scene unflagged;
@@ -2160,9 +2246,10 @@ static void check_prewarm(BTBHGPUDevice *device) {
     const SmokeCamera camera = city_camera(0.4f, (float)WIDTH / (float)HEIGHT);
     const uint32_t expected_pipelines = 6u;
     const uint32_t expected_opaque = 7u;
-    for (uint32_t way = 0u; way < 4u; ++way) {
+    for (uint32_t way = 0u; way < 5u; ++way) {
         SmokeWindow smoke;
         open_window(&smoke, device, "BTBH prepass smoke (prewarm)");
+        const SmokeCamera target_camera = city_camera(0.6f, 1.0f);
         options.prepass = false;
         build_scene(&smoke, &options, &unflagged);
         options.prepass = true;
@@ -2173,39 +2260,55 @@ static void check_prewarm(BTBHGPUDevice *device) {
         BTBHGPUResult status = way == 3u
             ? btbh_gpu_window_scene_prewarm_views(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, views, 2u,
                 &unflagged.lighting, &unflagged.post, unflagged.batches, unflagged.batch_count, &report)
-            : btbh_gpu_window_scene_prewarm(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, &unflagged.lighting,
-                &unflagged.post, unflagged.batches, unflagged.batch_count, &report);
+            : (way == 4u
+                ? btbh_gpu_window_scene_prewarm_render_to_target(smoke.window, smoke.target, SHADER_ARGUMENTS,
+                    TARGET_SIZE, TARGET_SIZE, &unflagged.lighting, &unflagged.post, unflagged.batches,
+                    unflagged.batch_count, &report)
+                : btbh_gpu_window_scene_prewarm(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, &unflagged.lighting,
+                    &unflagged.post, unflagged.batches, unflagged.batch_count, &report));
         assert(status == BTBH_GPU_OK);
         btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
         (void)read_creations(smoke.window);
         set_env("BTBH_GPU_SCENE_PREPASS", way == 2u ? "0" : NULL);
-        if (way == 1u || way == 3u) {
+        if (way == 1u || way == 3u || way == 4u) {
             for (uint32_t call = 0u; call < 2u; ++call) {
                 status = way == 1u
                     ? btbh_gpu_window_scene_prewarm(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, &scene.lighting,
                         &scene.post, scene.batches, scene.batch_count, &report)
-                    : btbh_gpu_window_scene_prewarm_views(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, views, 2u,
-                        &scene.lighting, &scene.post, scene.batches, scene.batch_count, &report);
+                    : (way == 3u
+                        ? btbh_gpu_window_scene_prewarm_views(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, views, 2u,
+                            &scene.lighting, &scene.post, scene.batches, scene.batch_count, &report)
+                        : btbh_gpu_window_scene_prewarm_render_to_target(smoke.window, smoke.target, SHADER_ARGUMENTS,
+                            TARGET_SIZE, TARGET_SIZE, &scene.lighting, &scene.post, scene.batches, scene.batch_count,
+                            &report));
                 if (status != BTBH_GPU_OK) {
                     fprintf(stderr, "prewarm: %s\n", report.message);
                 }
                 assert(status == BTBH_GPU_OK);
-                printf("prewarm%s with the bits, call %u: made %u GPU objects\n", way == 3u ? "_views" : "", call,
-                    report.prewarm_created_count);
+                printf("prewarm%s with the bits, call %u: made %u GPU objects\n",
+                    way == 3u ? "_views" : (way == 4u ? "_render_to_target" : ""), call, report.prewarm_created_count);
                 assert(call == 0u ? report.prewarm_created_count == expected_pipelines + expected_opaque :
                     report.prewarm_created_count == 0u);
             }
             (void)read_creations(smoke.window);
         }
         BTBHGPUSceneViewReport view_reports[2];
-        status = way == 3u
-            ? btbh_gpu_window_scene_present_views(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, views, 2u,
+        if (way == 3u) {
+            status = btbh_gpu_window_scene_present_views(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, views, 2u,
                 &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
-                scene.batches, NULL, NULL, scene.batch_count, 23u, 41u, 67u, 255u, view_reports, &report)
-            : btbh_gpu_window_scene_present_instances(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT,
+                scene.batches, NULL, NULL, scene.batch_count, 23u, 41u, 67u, 255u, view_reports, &report);
+        } else if (way == 4u) {
+            status = btbh_gpu_window_scene_render_to_target_view(smoke.window, smoke.target, SHADER_ARGUMENTS,
+                TARGET_SIZE, TARGET_SIZE, target_camera.view_projection, target_camera.right, target_camera.up,
+                target_camera.position, &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count,
+                scene.instance_count, scene.batches, NULL, NULL, scene.batch_count, 23u, 41u, 67u, 255u, NULL,
+                &report);
+        } else {
+            status = btbh_gpu_window_scene_present_instances(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT,
                 camera.view_projection, camera.right, camera.up, camera.position, &scene.lighting, &scene.post,
                 &scene.instances[0][0], scene.instance_count, scene.instance_count, scene.batches, scene.batch_count,
                 23u, 41u, 67u, 255u, &report);
+        }
         if (status != BTBH_GPU_OK) {
             fprintf(stderr, "present: %s\n", report.message);
         }
@@ -2227,8 +2330,10 @@ static void check_prewarm(BTBHGPUDevice *device) {
             assert(way == 2u ? report.draw_call_count == report.primitive_draw_count :
                 report.draw_call_count > report.primitive_draw_count);
         }
-        BTBHGPUTextureReport copied;
-        assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, smoke.frame, &copied) == BTBH_GPU_OK);
+        if (way != 4u) {
+            BTBHGPUTextureReport copied;
+            assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, smoke.frame, &copied) == BTBH_GPU_OK);
+        }
         set_env("BTBH_GPU_SCENE_PREPASS", NULL);
         close_window(&smoke);
     }
@@ -2250,12 +2355,16 @@ static int check_cost_log(BTBHGPUDevice *device) {
     assert(saved >= 0);
     FILE *file = freopen(path, "w", stdout);
     assert(file != NULL);
-    for (uint32_t frame = 0u; frame < 16u; ++frame) {
+    /* 600 flagged frames (the per-model lines come once every 600 frames: these with the prepass's triangles), then 4
+       without. BTBH_GPU_COST_PASSES=1 (main sets it): about a quarter of the frames are pass frames, with their own
+       lines. */
+    const uint32_t flagged_frames = 600u;
+    for (uint32_t frame = 0u; frame < flagged_frames + 4u; ++frame) {
         SceneOptions options;
         memset(&options, 0, sizeof(options));
         options.chain = CHAIN_SSAO_SSR;
         options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
-        options.prepass = frame < 12u;
+        options.prepass = frame < flagged_frames;
         build_scene(&smoke, &options, &scene);
         const SmokeCamera camera = city_camera(0.4f, (float)WIDTH / (float)HEIGHT);
         BTBHGPUSceneReport report;
@@ -2280,22 +2389,35 @@ static int check_cost_log(BTBHGPUDevice *device) {
     char line[4096];
     uint32_t frames = 0u;
     uint32_t split_with = 0u;
+    uint32_t pass_with = 0u;
     uint32_t with_fields = 0u;
     uint32_t without_fields = 0u;
+    uint32_t model_lines = 0u;
+    uint32_t model_prepass = 0u;
     while (fgets(line, (int)sizeof(line), log) != NULL) {
-        if (strncmp(line, "BTBH_GPU_COST gpu_ms", 20) != 0) {
+        if (strncmp(line, "BTBH_GPU_COST_MODEL rank=", 25) == 0) {
+            /* (All 600 of the window's frames drew the prepass: a flagged kit piece's line has its triangles.) */
+            model_lines += 1u;
+            const char *ktris = strstr(line, " prepass_ktris=");
+            model_prepass += ktris != NULL && strtod(ktris + 15, NULL) > 0.0 ? 1u : 0u;
+            continue;
+        }
+        const bool pass_line = strncmp(line, "BTBH_GPU_COST_PASSES gpu_ms", 27) == 0;
+        if (!pass_line && strncmp(line, "BTBH_GPU_COST gpu_ms", 20) != 0) {
             continue;
         }
         frames += 1u;
         const char *draws = strstr(line, "prepass_draws=");
-        if (frames <= 12u) {
+        if (frames <= flagged_frames) {
             assert(draws != NULL && strtoul(draws + 14, NULL, 10) > 0u);
             assert(strstr(line, "prepass_tris=") != NULL);
             with_fields += 1u;
-            if (strstr(line, "split=1") != NULL) {
+            if (pass_line || strstr(line, "split=1") != NULL) {
+                /* (A pass frame's prepass_ms is less the floor, as its steps'.) */
                 const char *ms = strstr(line, "prepass_ms=");
-                assert(ms != NULL && strtod(ms + 11, NULL) > 0.0);
-                split_with += 1u;
+                assert(ms != NULL && (pass_line || strtod(ms + 11, NULL) > 0.0));
+                split_with += pass_line ? 0u : 1u;
+                pass_with += pass_line ? 1u : 0u;
             }
         } else {
             assert(draws == NULL && strstr(line, "prepass_ms=") == NULL && strstr(line, "prepass_tris=") == NULL);
@@ -2304,9 +2426,11 @@ static int check_cost_log(BTBHGPUDevice *device) {
     }
     (void)fclose(log);
     (void)remove(path);
-    printf("cost log: %u frames; %u with the prepass's fields (%u split, with prepass_ms), %u without any\n", frames,
-        with_fields, split_with, without_fields);
-    assert(frames == 16u && split_with > 0u && without_fields == 4u);
+    printf("cost log: %u frames; %u with the prepass's fields (%u split, %u pass frames, with prepass_ms), %u without "
+        "any; %u model lines, %u with prepass_ktris\n", frames, with_fields, split_with, pass_with, without_fields,
+        model_lines, model_prepass);
+    assert(frames == flagged_frames + 4u && split_with > 0u && pass_with > 0u && without_fields == 4u);
+    assert(model_lines > 0u && model_prepass > 0u);
     return 0;
 }
 
@@ -2317,6 +2441,7 @@ int main(void) {
     const bool cost_log_mode = cost_log != NULL && cost_log[0] == '1';
     if (cost_log_mode) {
         set_env("BTBH_GPU_COST_LOG", "1");
+        set_env("BTBH_GPU_COST_PASSES", "1");
     }
     if (!load_shader_paths()) {
         return SMOKE_SKIP;
@@ -2352,6 +2477,7 @@ int main(void) {
     check_views(&trio);
     check_targets(&trio);
     check_switch(&trio);
+    check_neighbours(&trio);
     check_ties(&flagged);
     check_stencil(&flagged);
     check_hole_finder(&flagged);

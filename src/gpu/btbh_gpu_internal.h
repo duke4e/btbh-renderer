@@ -590,11 +590,22 @@ bool btbh_gpu_scene_prepare_bones_for_test(
    pass drew before it, so that it binds and pushes nothing but its vertex and index buffers. True when the two are
    equal, byte for byte, in every field but kind, model, custom_mesh, material_slot, first_instance and
    instance_count (padding isn't compared; a float compares by its bits), but flags2's cover bits, which compare as
-   the cover `cover` makes of them (RFC 0020; NULL: none). The passes also require both geometries to be unskinned. */
+   the cover `cover` makes of them (RFC 0020; NULL: none), and its DEPTH_PREPASS bit, which isn't compared (RFC 0016:
+   the opaque pass's key adds it). The passes also require both geometries to be unskinned. */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
     const BTBHGPUSceneCover *cover
+);
+
+/* RFC 0016, the opaque pass's run key (btbh_gpu_scene.c): btbh_gpu_scene_batch_continues_run and, with `prepass`
+   (BTBH_GPU_SCENE_PREPASS isn't 0), the same flags2 DEPTH_PREPASS bit: a prepassed batch draws from its own pipeline
+   and pushes its own alpha cut-off. */
+bool btbh_gpu_scene_batch_continues_opaque_run(
+    const BTBHGPUSceneGeometryBatch *previous,
+    const BTBHGPUSceneGeometryBatch *batch,
+    const BTBHGPUSceneCover *cover,
+    bool prepass
 );
 
 /* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL

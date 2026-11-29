@@ -1131,7 +1131,10 @@ static int btbh_gpu_cost_model_compare(const void *left, const void *right) {
 }
 
 /* Prints the models that drew the most triangles, per frame, and starts a new window. Draws of one model
-   with several primitives count each primitive's draw as instances, so main_instances is draws x instances. */
+   with several primitives count each primitive's draw as instances, so main_instances is draws x instances. RFC 0016:
+   the rank counts the main, shadow and cascade-source triangles as before (the depth prepass's would rank a flagged
+   model twice for one picture), and a model the prepass drew adds prepass_ktris at its line's end (a line without
+   keeps 0.19.1's fields). */
 static void btbh_gpu_cost_emit_models(void) {
     static BTBHGPUCostModelEntry sorted[BTBH_GPU_COST_MODEL_CAPACITY];
     uint32_t count = 0u;
@@ -1144,10 +1147,15 @@ static void btbh_gpu_cost_emit_models(void) {
     const double frames = (double)BTBH_GPU_COST_MODEL_FRAMES;
     for (uint32_t index = 0u; index < count && index < BTBH_GPU_COST_MODEL_TOP; ++index) {
         const BTBHGPUCostModelEntry *entry = &sorted[index];
+        char prepass[48] = "";
+        if (entry->triangles[BTBH_GPU_COST_PASS_PREPASS] > 0u) {
+            (void)snprintf(prepass, sizeof(prepass), " prepass_ktris=%.1f",
+                (double)entry->triangles[BTBH_GPU_COST_PASS_PREPASS] / frames / 1000.0);
+        }
         (void)fprintf(
             stdout,
             "BTBH_GPU_COST_MODEL rank=%u city=%d tris_per_instance=%u main_instance_draws=%.1f "
-            "main_ktris=%.1f shadow_ktris=%.1f rc_ktris=%.1f name=%s\n",
+            "main_ktris=%.1f shadow_ktris=%.1f rc_ktris=%.1f name=%s%s\n",
             index + 1u,
             entry->static_city ? 1 : 0,
             entry->triangles_per_instance,
@@ -1155,7 +1163,8 @@ static void btbh_gpu_cost_emit_models(void) {
             (double)entry->triangles[BTBH_GPU_COST_PASS_MAIN] / frames / 1000.0,
             (double)entry->triangles[BTBH_GPU_COST_PASS_SHADOW] / frames / 1000.0,
             (double)entry->triangles[BTBH_GPU_COST_PASS_RC_SOURCE] / frames / 1000.0,
-            entry->name
+            entry->name,
+            prepass
         );
     }
     SDL_zeroa(btbh_gpu_cost_models);
@@ -1463,7 +1472,27 @@ bool btbh_gpu_cost_step(SDL_GPUCommandBuffer **command, BTBHGPUCostStep step, bo
     return split;
 }
 
-/* A pass frame's line (see `BTBHGPUCostStep`): gpu_ms and pieces count every piece, the canvas's last one too. */
+/* RFC 0016: the depth prepass's triangles and draws for a frame's line and a pass frame's, only on frames that drew
+   one (a frame without keeps its line as before); "" otherwise. */
+static void btbh_gpu_cost_prepass_fields(char *out, size_t capacity) {
+    out[0] = '\0';
+    const uint64_t draws =
+        btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_PREPASS][0] + btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_PREPASS][1];
+    if (draws > 0u) {
+        (void)snprintf(
+            out,
+            capacity,
+            " prepass_tris=%llu prepass_draws=%llu",
+            (unsigned long long)(btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_PREPASS][0] +
+                btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_PREPASS][1]),
+            (unsigned long long)draws
+        );
+    }
+}
+
+/* A pass frame's line (see `BTBHGPUCostStep`): gpu_ms and pieces count every piece, the canvas's last one too. RFC 0016:
+   on a frame that drew a depth prepass, its piece's time less the floor (prepass_ms, as the steps'), its triangles
+   and its draws at the line's end. */
 static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
     char steps[1024];
     int length = 0;
@@ -1482,13 +1511,22 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
             );
         }
     }
+    char prepass[128] = "";
+    btbh_gpu_cost_prepass_fields(prepass, sizeof(prepass));
+    if (prepass[0] != '\0') {
+        char fields[96];
+        (void)snprintf(fields, sizeof(fields), " prepass_ms=%.4f%s",
+            btbh_gpu_cost_group_milliseconds[BTBH_GPU_COST_GROUP_PREPASS] - btbh_gpu_cost_floor_milliseconds, prepass);
+        (void)snprintf(prepass, sizeof(prepass), "%s", fields);
+    }
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s\n",
+        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s\n",
         btbh_gpu_cost_pieces_milliseconds + canvas_milliseconds,
         btbh_gpu_cost_pieces + 1u,
         btbh_gpu_cost_floor_milliseconds,
-        steps
+        steps,
+        prepass
     );
     (void)fflush(stdout);
 }
@@ -1535,21 +1573,9 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         }
         btbh_gpu_cost_split_device = NULL;
     }
-    /* RFC 0016: the depth prepass's triangles and draws, at the line's end, only on frames that drew one (a frame
-       without keeps its line as before). */
+    /* RFC 0016: the depth prepass's triangles and draws, at the line's end. */
     char prepass[96] = "";
-    const uint64_t prepass_draws =
-        btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_PREPASS][0] + btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_PREPASS][1];
-    if (prepass_draws > 0u) {
-        (void)snprintf(
-            prepass,
-            sizeof(prepass),
-            " prepass_tris=%llu prepass_draws=%llu",
-            (unsigned long long)(btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_PREPASS][0] +
-                btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_PREPASS][1]),
-            (unsigned long long)prepass_draws
-        );
-    }
+    btbh_gpu_cost_prepass_fields(prepass, sizeof(prepass));
     (void)fprintf(
         stdout,
         "BTBH_GPU_COST gpu_ms=%.4f %s "
@@ -5978,7 +6004,8 @@ static const char *btbh_gpu_scene_cover_problem(const BTBHGPUSceneGeometryBatch 
 
 /* RFC 0016: why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed (btbh_gpu_internal.h). What
    the depth-only pass draws must be what the opaque pass draws: the same depth from the same vertex shader, with every
-   fragment kept. */
+   fragment kept. What is left of the scene shader's one discard, a negative albedo alpha below the cut-off 0, the opaque
+   pass turns off for a prepassed batch (its alpha_cutoff pushed as -infinity). */
 const char *btbh_gpu_scene_prepass_problem(const BTBHGPUSceneGeometryBatch *batch) {
     if (batch == NULL || (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) == 0u) {
         return NULL;
@@ -6229,17 +6256,19 @@ static bool btbh_gpu_scene_batch_uses_geometry(
    skinned geometry start or continue a run: its bone offsets are its own. RFC 0020: flags2's cover bits compare as
    the cover the window's layers make of them (btbh_gpu_scene_cover_mode with `cover`; NULL: none), so a batch whose
    layer is off, or one that ignores its bits (0.19.1: a fast unlit kind), joins the run of one without the bits: it
-   draws with the same pipeline and pushes the same. */
+   draws with the same pipeline and pushes the same. RFC 0016: flags2's DEPTH_PREPASS bit isn't compared: the shadow
+   pass and the cascades' material source draw a flagged batch as any other, and the opaque pass compares it itself, only
+   while the prepass runs (btbh_gpu_scene_batch_continues_opaque_run). */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
     const BTBHGPUSceneCover *cover
 ) {
 #define BTBH_GPU_SCENE_RUN_SAME(field) (memcmp(&previous->field, &batch->field, sizeof(batch->field)) == 0)
-    const uint8_t cover_bits =
-        (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1);
+    const uint8_t apart_bits = (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 |
+        BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS);
     return
-        (previous->flags2 & (uint8_t)~cover_bits) == (batch->flags2 & (uint8_t)~cover_bits) &&
+        (previous->flags2 & (uint8_t)~apart_bits) == (batch->flags2 & (uint8_t)~apart_bits) &&
         btbh_gpu_scene_cover_mode(cover, previous, false) == btbh_gpu_scene_cover_mode(cover, batch, false) &&
         BTBH_GPU_SCENE_RUN_SAME(instance_buffer) &&
         BTBH_GPU_SCENE_RUN_SAME(albedo_texture) &&
@@ -6296,6 +6325,21 @@ bool btbh_gpu_scene_batch_continues_run(
         BTBH_GPU_SCENE_RUN_SAME(animation_index) &&
         BTBH_GPU_SCENE_RUN_SAME(animation_time);
 #undef BTBH_GPU_SCENE_RUN_SAME
+}
+
+/* RFC 0016: the opaque pass's run key (btbh_gpu_internal.h): the shared one and, while the prepass runs, the same
+   DEPTH_PREPASS bit (a prepassed batch draws from its own pipeline, LESS_EQUAL without depth writes, and pushes its own
+   alpha cut-off). With BTBH_GPU_SCENE_PREPASS=0 the bit is ignored here too, so the runs are a frame's without it. */
+bool btbh_gpu_scene_batch_continues_opaque_run(
+    const BTBHGPUSceneGeometryBatch *previous,
+    const BTBHGPUSceneGeometryBatch *batch,
+    const BTBHGPUSceneCover *cover,
+    bool prepass
+) {
+    const uint8_t bit = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+    return
+        (!prepass || (previous->flags2 & bit) == (batch->flags2 & bit)) &&
+        btbh_gpu_scene_batch_continues_run(previous, batch, cover);
 }
 
 /* RFC 0016: the static vertex shader a batch draws with, as btbh_gpu_scene_ensure_model_pipeline picks it for an
@@ -15666,7 +15710,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 runs_enabled &&
                 !animated &&
                 run_batch != NULL &&
-                (run_batch == batch || btbh_gpu_scene_batch_continues_run(run_batch, batch, setup.cover));
+                (run_batch == batch ||
+                 btbh_gpu_scene_batch_continues_opaque_run(run_batch, batch, setup.cover, setup.prepass));
             /* BTBH_GPU_SCENE_RUNS=verify: a draw that continues the run rebuilds its state and compares it. */
             const bool run_check = continues_run && run_verify != NULL;
             if (continues_run) {
@@ -15761,8 +15806,13 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     /* BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (since 0.11.0): the instance's custom x scales its
                        light (production_light_factor.hlsli; the fast unlit shader reads it too). */
                     (btbh_gpu_scene_light_factor(batch) ? 512u : 0u);
-                fragment_uniforms.alpha_cutoff =
-                    batch->alpha_cutoff;
+                /* RFC 0016: a prepassed batch's cut-off is 0 (refused above it), so the scene shader's discard could
+                   only take a fragment whose albedo alpha is negative (host data), and one the prepass drew would leave
+                   its depth with no colour: a hole. -infinity keeps every fragment (no alpha, NaN or -inf, is below
+                   it); the batch's own run (btbh_gpu_scene_batch_continues_opaque_run) pushes it. */
+                fragment_uniforms.alpha_cutoff = btbh_gpu_scene_batch_prepassed(&setup, batch)
+                    ? -INFINITY
+                    : batch->alpha_cutoff;
                 fragment_uniforms.surface_variant =
                     batch->surface_variant ==
                             BTBH_GPU_SCENE_SURFACE_SOFT_PARTICLE &&

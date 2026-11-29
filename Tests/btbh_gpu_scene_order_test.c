@@ -824,7 +824,37 @@ static void check_prepass_key(void) {
     glass.emission_energy = 4.0f;
     assert(btbh_gpu_scene_batch_continues_prepass_run(&wall, &wall2));
     assert(!btbh_gpu_scene_batch_continues_prepass_run(&wall2, &glass));
-    printf("prepass key: %u bytes break a run, %u keep it (the table and the lift by what draws)\n", breaking, keeping);
+    /* The shared run key (the shadow pass's, the cascades' source's) leaves the bit out: a flagged batch and its unflagged
+       twin continue one run, with a cover too. The opaque pass's adds it while the prepass runs, and not with
+       BTBH_GPU_SCENE_PREPASS=0; every other difference still breaks both. */
+    BTBHGPUSceneGeometryBatch twin = wall;
+    twin.flags2 = (uint8_t)(wall.flags2 & ~(uint32_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS);
+    BTBHGPUSceneGeometryBatch flagged = twin;
+    flagged.flags2 = (uint8_t)(twin.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS);
+    BTBHGPUSceneCover cover;
+    memset(&cover, 0, sizeof(cover));
+    cover.layers[0].amount = 0.5f;
+    for (uint32_t covered = 0u; covered < 2u; ++covered) {
+        const BTBHGPUSceneCover *layers = covered == 1u ? &cover : NULL;
+        assert(btbh_gpu_scene_batch_continues_run(&twin, &flagged, layers));
+        assert(btbh_gpu_scene_batch_continues_run(&flagged, &twin, layers));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &flagged, layers, false));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&flagged, &twin, layers, false));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&twin, &flagged, layers, true));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &twin, layers, true));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&flagged, &flagged, layers, true));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &twin, layers, true));
+        BTBHGPUSceneGeometryBatch rough = flagged;
+        rough.roughness = 0.25f;
+        assert(!btbh_gpu_scene_batch_continues_run(&twin, &rough, layers));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &rough, layers, false));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &rough, layers, true));
+        BTBHGPUSceneGeometryBatch other_bit = flagged;
+        other_bit.flags2 = (uint8_t)(flagged.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES);
+        assert(!btbh_gpu_scene_batch_continues_run(&flagged, &other_bit, layers));
+    }
+    printf("prepass key: %u bytes break a run, %u keep it (the table and the lift by what draws); the shared key ignores "
+        "the bit, the opaque key compares it while the prepass runs\n", breaking, keeping);
 }
 
 /* RFC 0014: a view's clip line, in output pixels, as the planes its passes test (btbh_gpu_scene_view_planes): a point
