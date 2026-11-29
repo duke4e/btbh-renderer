@@ -750,46 +750,43 @@ float ssr_linear_depth(int2 pixel, float depth)
     return ssr_orthographic() ? depth * ssr_depth_range() : view_depth(pixel, depth);
 }
 
-// A block's class: the flat normal (flat_surface_normal) of the average of its four pixels' normals, which evens out what
-// a normal map, ripples, puddles' bumps or ice plates tilt pixel by pixel (the target's length carries the HBAO's part, so
-// each is normalized). Where its pixels all lie on the view's own half (always with one view), one bilinear read at its
-// centre; by the line between two views, the pixels of the view's own half that aren't the background alone (the other
-// view drew the rest), or `fallback` where none is. (With one view the background's and, at a target view's rect, the
-// cleared outside's normals count in a block they share: Known.)
+// A block's class: the flat normal (flat_surface_normal) of the average of its four pixels' normals, one bilinear read at
+// its centre, which evens out what a normal map, ripples, puddles' bumps or ice plates tilt pixel by pixel (the target's
+// length carries the HBAO's part, so it is normalized first). By the line between two views (the block's centre within
+// 1.5 render pixels of the view's edge) the normal of its one pixel farthest into the view's half instead, which lies on
+// it whenever any of the block's does, so that no normal the other view drew counts; `fallback` where even that one
+// isn't on it. The same one read either way, picked, not branched: an average of the block's own-side pixels under a
+// branch cost the passes some 7 % at 4K High though no pixel of one view took it. (The background's normal counts, as
+// it does with one view in a block it shares, and at a target view's rect the cleared outside's: Known.)
 float3 ssr_block_class(int2 texel, float3 fallback)
 {
     const float2 centre = ssr_block_centre(texel);
     // (A pixel centre lies 0.71 render pixels from the block's at most: 1.5 inside the view's edge keeps it 3/8 in.)
-    if (view_own_side_by(centre, inverse_resolution, 1.5f))
-    {
-        const float3 encoded = normal_texture.SampleLevel(normal_sampler, centre, 0.0f).xyz * 2.0f - 1.0f;
-        return flat_surface_normal(dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 1.0f));
-    }
+    const bool by_line = !view_own_side_by(centre, inverse_resolution, 1.5f);
+    // (The view's half lies where ssr_hit_options.yzw . (uv, 1) grows: toward +u where y > 0, toward +v where z > 0.)
     const int2 full_resolution = int2(1.0f / inverse_resolution + 0.5f);
-    float3 sum = float3(0.0f, 0.0f, 0.0f);
-    [unroll]
-    for (int index = 0; index < 4; ++index)
-    {
-        const int2 pixel = min(2 * texel + int2(index & 1, index >> 1), full_resolution - 1);
-        if (!view_own_side((float2(pixel) + 0.5f) * inverse_resolution) || sample_depth_at(pixel) >= 0.99999f)
-        {
-            continue;
-        }
-        const float3 encoded = sample_normal_at(pixel).xyz * 2.0f - 1.0f;
-        sum += dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 0.0f);
-    }
-    return dot(sum, sum) > 1.0e-8f ? flat_surface_normal(normalize(sum)) : fallback;
+    const int2 farthest = min(
+        2 * texel + int2(ssr_hit_options.y > 0.0f ? 1 : 0, ssr_hit_options.z > 0.0f ? 1 : 0),
+        full_resolution - 1
+    );
+    const float2 farthest_uv = (float2(farthest) + 0.5f) * inverse_resolution;
+    const float3 encoded =
+        normal_texture.SampleLevel(normal_sampler, by_line ? farthest_uv : centre, 0.0f).xyz * 2.0f - 1.0f;
+    const float3 normal =
+        flat_surface_normal(dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 1.0f));
+    return by_line && !view_own_side(farthest_uv) ? fallback : normal;
 }
 
 // Whether two blocks' classes may share their rays. By how far their flat normals' heights lie apart, so that the
 // ground (and anything level: roofs, sills, the ice), a wall and a ceiling keep apart where they meet, where their planes'
 // depths agree (1 within 0.3, 0 from 0.6 on); and two walls by their headings, loosely, so that they part at a crease
-// (where their planes meet too) and what a normal map turns a wall by doesn't part it (1 within 45 degrees, 0 from 60).
+// (where their planes meet too: a building's corner) and what a normal map turns a wall by doesn't part it (1 within 60
+// degrees, 0 from 75: 45 and 60 parted more of the frame bench's walls of random normals, leaving holes).
 float ssr_class_weight(float3 a, float3 b)
 {
     const float level = saturate((0.6f - abs(a.y - b.y)) / 0.3f);
     // (Walls: flat_surface_normal snapped them level, y 0 and xz a unit heading.)
-    return abs(a.y) < 0.35f && abs(b.y) < 0.35f ? level * saturate((dot(a.xz, b.xz) - 0.5f) / 0.2f) : level;
+    return abs(a.y) < 0.35f && abs(b.y) < 0.35f ? level * saturate((dot(a.xz, b.xz) - 0.26f) / 0.24f) : level;
 }
 
 // The plane through `position` with normal `plane_normal` as the screen sees it, so that its linear depth

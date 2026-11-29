@@ -1930,12 +1930,13 @@ enum {
      *   against the full-resolution depth. Then a small depth- and class-weighted blur of the half-size result.
      * - Every pixel that reflects takes it from the four half-size texels round it, weighted by how near each lies to
      *   the pixel's own surface (where the pixel's flat plane, the ground's or a wall's, meets the camera's ray through
-     *   the texel) and by class (the ground, walls and ceilings keep apart where they meet, and two walls at a crease
-     *   of 60 degrees or more), with its own gate (roughness, unlit, the background), Fresnel, intensity and roughness
-     *   fade: glass panes, puddles and ice cracks keep their full-resolution edges. A pixel that no texel matches (a
-     *   thin surface amid others) takes no reflection rather than a neighbour's: nothing bleeds across a silhouette or a
-     *   wall's foot. Under an orthographic view the depth weighed by is the distance from the near plane (the march's
-     *   thickness test, as at full resolution, assumes a perspective).
+     *   the texel) and by class (the ground, walls and ceilings keep apart where they meet, and two walls whose
+     *   headings part by 75 degrees or more, as at a building's corner), with its own gate (roughness, unlit, the
+     *   background), Fresnel, intensity and roughness fade: glass panes, puddles and ice cracks keep their
+     *   full-resolution edges. A pixel that no texel matches (a thin surface amid others) takes no reflection rather
+     *   than a neighbour's: nothing bleeds across a silhouette or a wall's foot. Under an orthographic view the depth
+     *   weighed by is the distance from the near plane (the march's thickness test, as at full resolution, assumes a
+     *   perspective).
      * - It adds nothing to FSR 3's reactive mask (as the reflections never did). Under FSR 3's jitter a still frame's
      *   reflections flicker a little more than at full resolution, as RFC 0021 measured (the frame bench's rain at 4K
      *   High: 0.8 % of the reflecting pixels change by more than 8 levels frame to frame, against 0.2 % at full
