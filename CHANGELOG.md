@@ -6,7 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.22.0: the reflections' temporal filter (RFC 0021 phase 2)
+## [0.22.0] — 2026-11-29
+
+0.22.0: a temporal filter for the half-resolution reflections (RFC 0021 phase 2), asked for by Be The Bullet Hell v2.
+With `BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION` the reflections keep a history that evens them out, so wet ground under
+moving lights no longer sparkles; a frame without the flag draws byte for byte as 0.21.1. Hosts that set
+`temporal_reset` only for FSR 3 should now set it on every cut whatever the upscaler: it resets the reflections' history
+too. Shaders: rebuild them; `production_ssr_temporal.frag` replaces `production_ssr_denoise.frag` (110 in all).
+
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on the merged release: `check.ps1` 59/59, the Swift suite 306 tests
+(2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0
+run-verify mismatches, the same through `present_views` with one view, with the cost log and its pass frames on, and
+with the half flag set and SSR off; the views smoke passes in the four modes. The Mac's `check.sh` (M4 Pro) passes
+59/59; there the smoke's infinite scene colours are held as 65504 (the half floats' largest) rather than infinity, so
+the filter's skip of a non-finite current tap is checked on Vulkan alone.
+
+Be The Bullet Hell v2 tested the candidate: nothing made after its prewarm with the half flag set, the flag off as
+0.21.1, and its sparkle gone (in all four of its 4K High scenes half with the filter sparkles less than full resolution:
+rain 13.4 % to 7.6 %, flood still 16.9 % to 10.3 %; under a rainy pan its reflections are 13 % dimmer than full). It
+saves less there than on the frame bench, 0.06-0.09 ms at 4K High and 0.12-0.25 ms at render scale 1 (its reflection
+rays are short), so its Reflections Auto takes Half on a native 4K render only.
+
+### The reflections' temporal filter (RFC 0021 phase 2)
 
 On `feature/0.22.0-ssr-temporal` (from `rfc/0021-phase2`, itself master `93fd744c`, v0.20.0, and the RFC's documents; it
 merges after 0.21.0), asked for by Be The Bullet Hell v2: its test of 0.20.0 found red and gold blocks sparkling in wet
@@ -73,8 +94,8 @@ regenerate for the new macro.
 
 #### Known
 - **One check is Vulkan's alone:** on Metal the smoke's infinite scene colours gave no traced texel that isn't finite
-  (the Mac's run of the candidate, M4 Pro), so the filter's skip of such taps of the current frame is not checked there.
-  The history's skip, with the same test of the bits, is checked on both.
+  (the Mac's run of the candidate, M4 Pro: its scene target holds them as 65504), so the filter's skip of such taps of
+  the current frame is not checked there. The history's skip, with the same test of the bits, is checked on both.
 - **Moving reflectors:** the history is reprojected by the camera alone (a reflector's surface is taken as still): a
   moving glossy object's reflection leans on the clamp. v2's reflectors (the ground, the water, the glass) don't move.
 - **The reflected point's parallax** under a moving camera is left to the clamp (the history moves with the surface,
