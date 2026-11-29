@@ -3,7 +3,8 @@
 - **Status:** Accepted (2026-11-28): v2 took the recommendation on all 11 questions ("Decisions (v2, 2026-11-28)"
   at the end). For the release after 0.19.1, before RFC 0016 and RFC 0011 phase 2. Phase 1 implemented on
   `feature/0.20.0-half-res-ssr` (from `release/0.19.1`) for 0.20.0, not yet released; where it departs from this text,
-  see "Phase 1 as built" (the end).
+  see "Phase 1 as built" (the end). Phase 2, the temporal filter v2 asked for after its test of 0.20.0, is drafted in
+  [0021-phase2.md](0021-phase2.md) (2026-11-29).
 - **Requested by:** Be The Bullet Hell v2. Its perf round of 2026-11-27 (`v2/docs/perf-2026-11-27.md:330`, item 3:
   "Trace SSR at half resolution with a depth-aware upscale ... -1 to -1.5 ms at 4K", for SSR and HBAO together) and
   its coordinator's handoff (`v2/docs/handoff-2026-11-25.md:16`: "Next at the renderer: 0.19.1 ..., then half-res SSR")
@@ -782,3 +783,10 @@ from the text above, and why:
     1.69 % at 4K High in the first build, **7.58 % and 1.79 %** with the fixes (with the review's 45-60 degrees 7.85 %
     and 1.99 %, with no heading term 7.16 % and 1.70 %: the trace's class rule takes about 0.25 % at the Deck preset
     and the heading term 0.4 %); the bench is one view, which the class read by the line doesn't enter.
+
+## Phase 2: temporal filter (draft)
+
+v2's test of the 0.20.0 candidate found red and gold blocks sparkling in wet ground under the kaiju's effects (decision
+5), so it keeps Full and asks for the temporal filter. The draft, with its measurements (the cause, the candidates, the
+cost, why v2's scenes save 17 % where the bench saves 45 %, the proposal and v2's questions), is
+[0021-phase2.md](0021-phase2.md).
