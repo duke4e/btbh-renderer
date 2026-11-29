@@ -95,6 +95,18 @@
  *   1); =1440p: 2560 x 1440 rendered at that size (no upscale), SMAA medium. In the build tree,
  *   BTBH_FRAME_BENCH_DUMP=<dir> also writes, after the timed rounds, each window's last two frames of 40 (still
  *   camera; w<n>p_<mode>.png then w<n>_<mode>.png, '+' as '_'): FSR 3's frame-to-frame change.
+ * - RFC 0021 phase 2's scene (0.22.0's bench): +kaiju adds Be The Bullet Hell v2's kaiju effects in miniature: 24 gold
+ *   and 8 red emissive cubes (emission 8 and 10, 0.8 to 1.6 units) circling low over the river and the street (radius 3
+ *   to 11, 0.5 to 3.5 units up, 0.5 to 1.4 radians a second at 60 frames a second, each frame a step: the windows stay in
+ *   step), a gold point light at their middle and their motions for FSR 3 (temporal_instance_motions); it sinks the
+ *   pieces within 16 units of the effects' middle (a plaza, as round v2's kaiju) and every batch's surface_time follows
+ *   the frames (the water's waves, the rain's rings). +night turns the sun and the sky down (0.08 and 0.05); +rain sets
+ *   the lighting's rain to 1; +close puts the camera at v2's scale (about 76 render pixels a unit at a 1440-line render:
+ *   from (0, 14, 23) at (0, 0, 9), the effects' middle; with +split the two views' cameras 4 units apart); +pan moves the
+ *   camera along x (8 units each way over 240 frames, 2 with +close). v2's rain under the kaiju:
+ *   none+wet+smooth+glass+kaiju+night+rain+close. In the build tree BTBH_FRAME_BENCH_DUMP_SEQ=<n> dumps the last n of the
+ *   40 dump frames instead of two (w<n>_f<k>_<mode>.png; tools/frame_bench_flicker.py measures their sparkle) and
+ *   BTBH_FRAME_BENCH_DUMP_CROP=x,y,w,h crops them (output pixels).
  * - The light factor (0.11.0's bench): light-off, light and light-mixed light the frame's draws as Be The Bullet Hell
  *   v2's lit kit at night: every piece's draw glows (emission 1.5) and every fourth is glass (pattern 5, half its
  *   panes lit, under window_glow 1.5) instead of pattern 7. light flags every draw with
@@ -256,10 +268,13 @@ typedef struct BenchMeshCopy {
 #define SMOKE_COLUMN_PUFFS 12u
 #define SMOKE_LIGHTS 6u
 #define SMOKE_NEON 4u
+/* RFC 0021 phase 2 (0.22.0's bench): +kaiju's cubes. */
+#define KAIJU_GOLD 24u
+#define KAIJU_RED 8u
 
 typedef struct BenchWindow {
     BTBHGPUWindow *window;
-    char mode[64];
+    char mode[160];
     /* RFC 0013's smoke: 0 none, 1 smoke-off, 2 smoke-soft, 3 smoke-lit, 4 smoke-shadow, 5 smoke-ground. */
     int smoke;
     /* RFC 0013 phase 2: +quarter, the particle transmittance map at a quarter of the sun map's size. */
@@ -277,6 +292,15 @@ typedef struct BenchWindow {
     bool ssr_wet;
     bool ssr_half;
     bool split;
+    /* RFC 0021 phase 2 (0.22.0's bench): +kaiju's cubes (their mesh, first instance, the frame they are at, the motions
+       FSR 3 takes), +pan and +close. */
+    bool kaiju;
+    bool pan;
+    bool close;
+    BTBHGPUCustomMesh *cube;
+    uint32_t kaiju_first;
+    uint32_t anim_frame;
+    float *motions;
     BTBHGPUCustomMesh *river;
     BTBHGPUTexture *smoke_atlas;
     BTBHGPUTexture *smoke_normals;
@@ -828,8 +852,12 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
             const uint32_t lot = bench_random(&state) % (64u * 48u);
             const float x = -96.0f + 3.0f * (float)(lot % 64u) + bench_unit(&state);
             const float z = -72.0f + 3.0f * (float)(lot / 64u) + bench_unit(&state);
-            const float y = 3.0f * (float)(bench_random(&state) % 4u);
+            float y = 3.0f * (float)(bench_random(&state) % 4u);
             const float yaw = 1.5707963f * (float)(bench_random(&state) % 4u);
+            if (bench->kaiju && (x * x + (z - 9.0f) * (z - 9.0f)) < 16.0f * 16.0f) {
+                /* (RFC 0021 phase 2: +kaiju clears a plaza round its effects, the pieces sunk out of sight.) */
+                y = -60.0f;
+            }
             float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
             instance[0] = cosf(yaw);
             instance[2] = -sinf(yaw);
@@ -900,6 +928,68 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
         water[18] = 0.78f;
         water[19] = 1.0f;
         bench->triangles += 12u;
+    }
+    if (bench->kaiju) {
+        /* RFC 0021 phase 2: the kaiju's effects, 24 gold cubes then 8 red (their places set each frame). */
+        bench->kaiju_first = bench->instance_count;
+        for (uint32_t part = 0u; part < 2u; ++part) {
+            BTBHGPUSceneGeometryBatch *glow = &bench->batches[bench->batch_count++];
+            fill_batch(glow, bench->cube, bench->instance_count, part == 0u ? KAIJU_GOLD : KAIJU_RED);
+            glow->emission_red = 255u;
+            glow->emission_green = part == 0u ? 190u : 60u;
+            glow->emission_blue = part == 0u ? 60u : 30u;
+            glow->emission_energy = part == 0u ? 8.0f : 10.0f;
+            glow->flags = BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+            glow->spot_shadow_visible = 0u;
+            for (uint32_t index = 0u; index < (part == 0u ? KAIJU_GOLD : KAIJU_RED); ++index) {
+                float *glow_instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
+                memset(glow_instance, 0, BENCH_FLOATS * sizeof(float));
+                glow_instance[16] = 1.0f;
+                glow_instance[17] = part == 0u ? 0.8f : 0.3f;
+                glow_instance[18] = part == 0u ? 0.3f : 0.2f;
+                glow_instance[19] = 1.0f;
+                bench->triangles += 12u;
+            }
+        }
+    }
+}
+
+/* RFC 0021 phase 2: the kaiju cubes' places at `frame` (a step of 1/60 s), and each one's motion since the frame
+   before into `motions` (four floats an instance, the rest zero). */
+static void kaiju_place(BenchWindow *bench, uint32_t frame) {
+    const float time = (float)frame / 60.0f;
+    for (uint32_t index = 0u; index < KAIJU_GOLD + KAIJU_RED; ++index) {
+        float *instance = &bench->instances[(size_t)(bench->kaiju_first + index) * BENCH_FLOATS];
+        const float radius = 3.0f + 8.0f * (float)((index * 7u) % 11u) / 10.0f;
+        const float speed = (index % 2u == 0u ? 1.0f : -1.0f) * (0.5f + 0.9f * (float)((index * 5u) % 9u) / 8.0f);
+        const float phase = 0.618f * 6.2831853f * (float)index;
+        const float size = index < KAIJU_GOLD ? 0.8f + 0.4f * (float)(index % 3u) : 1.0f;
+        float place[3];
+        for (int step = 0; step < 2; ++step) {
+            const float at = time - (step == 0 ? 0.0f : 1.0f / 60.0f);
+            const float angle = phase + speed * at;
+            const float x = radius * cosf(angle);
+            const float y = 0.5f + 3.0f * (0.5f + 0.5f * sinf(1.3f * at + phase));
+            const float z = 9.0f + 0.6f * radius * sinf(angle);
+            if (step == 0) {
+                place[0] = x;
+                place[1] = y;
+                place[2] = z;
+                instance[0] = size;
+                instance[5] = size;
+                instance[10] = size;
+                instance[12] = x;
+                instance[13] = y;
+                instance[14] = z;
+                instance[15] = 1.0f;
+            } else if (bench->motions != NULL) {
+                float *motion = &bench->motions[(size_t)(bench->kaiju_first + index) * 4u];
+                motion[0] = frame == 0u ? 0.0f : place[0] - x;
+                motion[1] = frame == 0u ? 0.0f : place[1] - y;
+                motion[2] = frame == 0u ? 0.0f : place[2] - z;
+                motion[3] = 0.0f;
+            }
+        }
     }
 }
 
@@ -1463,6 +1553,9 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     bench->ssr_wet = mode_has(bench->mode, "wet");
     bench->ssr_half = mode_has(bench->mode, "half");
     bench->split = mode_has(bench->mode, "split");
+    bench->kaiju = mode_has(bench->mode, "kaiju");
+    bench->pan = mode_has(bench->mode, "pan");
+    bench->close = mode_has(bench->mode, "close");
 #if !defined(BTBH_GPU_SCENE_HAS_VIEWS)
     if (bench->split) {
         fprintf(stderr, "+split needs 0.16.0's views\n");
@@ -1528,6 +1621,17 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
             exit(1);
         }
         keep_copy(&bench->ground_copy, vertices, vertex_count, indices, index_count);
+    }
+    if (bench->kaiju) {
+        /* RFC 0021 phase 2: a unit cube for the kaiju's effects. */
+        float vertices[24u * BENCH_FLOATS];
+        uint32_t indices[36];
+        uint32_t vertex_count = 0u;
+        uint32_t index_count = 0u;
+        const float centre[3] = { 0.0f, 0.0f, 0.0f };
+        const float half[3] = { 0.5f, 0.5f, 0.5f };
+        add_box(vertices, &vertex_count, indices, &index_count, centre, half, 255.0f);
+        bench->cube = bench_mesh(bench->window, vertices, vertex_count, indices, index_count, false);
     }
     if (bench->cover != 0) {
         /* RFC 0020: the river, a thin strip on the ground across the city. */
@@ -1682,6 +1786,10 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     }
 #endif
     build_frame(bench, draws);
+    if (bench->kaiju) {
+        bench->motions = calloc((size_t)bench->instance_count * 4u, sizeof(float));
+        kaiju_place(bench, 0u);
+    }
     if (bench->ring.enabled) {
         build_ring(bench);
     }
@@ -1769,6 +1877,28 @@ static BTBHGPUSceneLighting window_lighting(const BenchWindow *bench, const BTBH
     }
     if (bench->light != 0) {
         result.window_glow = 1.5f;
+    }
+    if (mode_has(bench->mode, "rain")) {
+        /* (RFC 0021 phase 2: +rain, v2's downpour: rings where drops land on the wet ground.) */
+        result.rain = 1.0f;
+    }
+    if (mode_has(bench->mode, "night")) {
+        /* (RFC 0021 phase 2: +night, v2's night: the sun and the sky low, the lamps and the kaiju's glow the light.) */
+        result.directional_energy = 0.08f;
+        result.ambient_energy = 0.05f;
+    }
+    if (bench->kaiju && result.point_light_count < 8u) {
+        /* RFC 0021 phase 2: the kaiju's glow lights the street round it, moving with its middle cube. */
+        const float *middle = &bench->instances[(size_t)bench->kaiju_first * BENCH_FLOATS + 12u];
+        float *point = result.point_lights[result.point_light_count++];
+        point[0] = middle[0];
+        point[1] = middle[1] + 1.0f;
+        point[2] = middle[2];
+        point[3] = 12.0f;
+        point[4] = 1.0f;
+        point[5] = 0.75f;
+        point[6] = 0.3f;
+        point[7] = 3.0f;
     }
     if (bench->smoke == 0) {
         return result;
@@ -1967,10 +2097,32 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
     if (bench->ring.runs_off) {
         (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS", "0", true);
     }
-    const BTBHGPUScenePost frame_post = window_post(bench, post);
+    if (bench->kaiju) {
+        kaiju_place(bench, bench->anim_frame);
+        /* (The water's waves and the rain's rings move with the frames, as in v2.) */
+        for (uint32_t index = 0u; index < bench->batch_count; ++index) {
+            bench->batches[index].surface_time = (float)bench->anim_frame / 60.0f;
+        }
+    }
+    BTBHGPUScenePost frame_post = window_post(bench, post);
+    if (bench->kaiju && frame_post.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3) {
+        frame_post.temporal_instance_motions = bench->motions;
+        frame_post.temporal_instance_motion_count = bench->instance_count;
+    }
     post = &frame_post;
     const BTBHGPUSceneLighting frame_lighting = window_lighting(bench, lighting);
     lighting = &frame_lighting;
+    BenchCamera panned;
+    if (bench->pan || bench->close) {
+        /* (+close: v2's scale, about 76 render pixels a unit at a 1440-line render, looking at the effects' middle.) */
+        const float shift = bench->pan ? (bench->close ? 2.0f : 8.0f) * sinf(6.2831853f * (float)bench->anim_frame / 240.0f)
+                                       : 0.0f;
+        const float eye[3] = { shift, bench->close ? 14.0f : 95.0f, bench->close ? 23.0f : 95.0f };
+        const float centre[3] = { shift, 0.0f, bench->close ? 9.0f : 0.0f };
+        panned = look_at(eye, centre, 0.9f, (float)BENCH_WIDTH / (float)BENCH_HEIGHT);
+        camera = &panned;
+    }
+    bench->anim_frame += 1u;
 #if defined(BTBH_GPU_SCENE_HAS_DISTORTION)
     if (bench->distortion >= 3) {
         BTBHGPUSceneDistortionSource sources[32];
@@ -1993,6 +2145,17 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
        BTBH_FRAME_BENCH_VIEWS=2 (the co-op split, 16 units apart; the post as it is). */
     const BenchCamera *view_cameras = bench->split ? bench_split_cameras
                                                    : (bench_view_count == 2u ? bench_view_cameras : NULL);
+    BenchCamera close_cameras[2];
+    if (bench->split && bench->close) {
+        /* (RFC 0021 phase 2: +close with +split, the views' cameras at v2's scale, 4 units apart, panning with +pan.) */
+        for (uint32_t view = 0u; view < 2u; ++view) {
+            const float shift = camera->position[0] + (view == 0u ? -2.0f : 2.0f);
+            const float eye[3] = { shift, 14.0f, 23.0f };
+            const float centre[3] = { shift, 0.0f, 9.0f };
+            close_cameras[view] = look_at(eye, centre, 0.9f, (float)BENCH_WIDTH / (float)BENCH_HEIGHT);
+        }
+        view_cameras = close_cameras;
+    }
     if (view_cameras != NULL) {
         BTBHGPUSceneView views[2];
         memset(views, 0, sizeof(views));
@@ -2083,15 +2246,31 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
         memcpy(pixels, mapped, size);
         SDL_UnmapGPUTransferBuffer(device, transfer);
         SDL_ReleaseGPUTransferBuffer(device, transfer);
+        uint32_t out_width = target->width;
+        uint32_t out_height = target->height;
+        {
+            /* (RFC 0021 phase 2: BTBH_FRAME_BENCH_DUMP_CROP=x,y,w,h.) */
+            const char *crop = SDL_getenv("BTBH_FRAME_BENCH_DUMP_CROP");
+            unsigned cx = 0u, cy = 0u, cw = 0u, ch = 0u;
+            if (crop != NULL && SDL_sscanf(crop, "%u,%u,%u,%u", &cx, &cy, &cw, &ch) == 4 && cw > 0u && ch > 0u &&
+                cx + cw <= target->width && cy + ch <= target->height) {
+                for (uint32_t row = 0u; row < ch; ++row) {
+                    memmove(pixels + (size_t)row * cw * 4u, pixels + ((size_t)(cy + row) * target->width + cx) * 4u,
+                        (size_t)cw * 4u);
+                }
+                out_width = cw;
+                out_height = ch;
+            }
+        }
         if (target->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM ||
             target->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB) {
-            for (size_t index = 0u; index < size; index += 4u) {
+            for (size_t index = 0u; index < (size_t)out_width * out_height * 4u; index += 4u) {
                 const uint8_t blue = pixels[index];
                 pixels[index] = pixels[index + 2u];
                 pixels[index + 2u] = blue;
             }
         }
-        (void)btbh_gpu_write_png_rgba8(bench_dump_path, target->width, target->height, pixels);
+        (void)btbh_gpu_write_png_rgba8(bench_dump_path, out_width, out_height, pixels);
         free(pixels);
         btbh_gpu_texture_destroy(target);
         return;
@@ -2644,9 +2823,19 @@ int main(void) {
 #if defined(BTBH_FRAME_BENCH_INTERNAL)
     const char *dump = SDL_getenv("BTBH_FRAME_BENCH_DUMP");
     if (dump != NULL && dump[0] != 0) {
+        const int sequence = bench_env_int("BTBH_FRAME_BENCH_DUMP_SEQ", 0, 0, 40);
         for (uint32_t w = 0u; w < window_count; ++w) {
             for (int frame = 0; frame < 40; ++frame) {
-                if (frame >= 38) {
+                if (sequence > 0 && frame >= 40 - sequence) {
+                    /* (RFC 0021 phase 2: the last `sequence` frames, w<n>_f<k>_<mode>.png.) */
+                    (void)snprintf(bench_dump_path, sizeof(bench_dump_path), "%s/w%u_f%02d_%s.png", dump, w,
+                        frame - (40 - sequence), windows[w].mode);
+                    for (char *c = bench_dump_path + strlen(dump); *c != 0; ++c) {
+                        if (*c == '+') {
+                            *c = '_';
+                        }
+                    }
+                } else if (sequence == 0 && frame >= 38) {
                     /* (The last two frames: the second is w<n>_<mode>.png, the one before it w<n>p_<mode>.png.) */
                     (void)snprintf(bench_dump_path, sizeof(bench_dump_path), "%s/w%u%s_%s.png", dump, w,
                         frame == 38 ? "p" : "", windows[w].mode);

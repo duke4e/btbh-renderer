@@ -56,14 +56,39 @@
  *   the mean |dL|, its 99th percentile and the share over 8 levels) is printed for no SSR, full and half, and half's
  *   mean is within twice full's.
  * - Prewarm: after a prewarm (and a _prewarm_views) with the flag and SSR, the first frame makes nothing of it; after
- *   one without the flag, the lazy creation log names its three pipelines (and their shaders) and its two targets,
- *   each one a prewarm makes.
- * - A shader directory without production_ssr_trace.frag, _denoise.frag or _upsample.frag fails a frame with the flag
+ *   one without the flag, the lazy creation log names its three pipelines (and their shaders), its point sampler and its
+ *   four targets, each one a prewarm makes.
+ * - A shader directory without production_ssr_trace.frag, _temporal.frag or _upsample.frag fails a frame with the flag
  *   and SSR (one view and two), and a prewarm with them, naming the file; and not a frame without SSR or without the
  *   flag.
+ * The temporal filter (RFC 0021 phase 2, since 0.22.0), on the street in the rain (its rings move with the batches'
+ * surface_time, so each frame's reflections differ and the history shows), no anti-aliasing, no upscale:
+ * - The history is in play: a frame at time 0 after frames at 0.1 and 0.2 differs from the window's first frame at time
+ *   0 (in 100 pixels or more); and it starts anew, the frame then equal to that first frame to the byte, after
+ *   temporal_reset, a frame without the flag, a frame without SSR, a frame at another render size, two views after one
+ *   (and one view after two), and two views whose line moved; with two views, BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET on view
+ *   0 gives view 0's half the first frame's and leaves view 1's its history.
+ * - Renders into targets don't touch it: the window's frames with a render into a target between them equal the same
+ *   frames without it, to the byte; and keep none of their own: a render into a target at time 0 after renders at 0.1
+ *   and 0.2 equals the first one.
+ * - No tap across the line: the split in red and blue with the camera moving for 10 frames, the last one's reflections
+ *   take none of the other view's colour (upright through pixel centres and at 30 degrees).
+ * - Trails: a bright box stands 20 frames, then moves 1.5 units: the frame is within 4 levels of a frame without
+ *   history at the box's new place in 99.8 % of the pixels 4 frames later, 99.95 % 6 frames later, closer each frame.
+ * - NaN: history texels holding a NaN or an infinity (in colour or depth, written through the accessor) are taken for
+ *   nothing: the next frame equals the frame after the same history with those texels marked untraced, to the byte,
+ *   and the history it writes holds no NaN or infinity.
+ * - The SSAO resolve's output: a frame (and a prewarm) with the flag and SSR but no occlusion doesn't make it; a frame
+ *   with the SSAO or without the flag does.
+ * - The sparkle (FSR 3 from 640 x 360 to the street's 960 x 540): 6 emissive cubes circling over the rainy street, 24
+ *   frames after 8, three windows (no SSR, full, half). The reflection term's temporal second difference (the term less
+ *   the mean of the frames before and after) over the reflecting pixels: half's share above 8 levels within 1.1 times
+ *   full's plus 0.5 points, and its 8 x 8 blocks' share above 2 levels within 1.1 times full's plus 0.5 (RFC 0021 phase
+ *   2's measure; 0.20.0's half resolution was 1.36 and 1.37 times full's on the frame bench).
  *
  * BTBH_SSR_HALF_SMOKE_DUMP=<dir> writes the images; BTBH_SSR_HALF_SMOKE_SHADERS=<dir> takes the shaders from another
- * directory (to see a check fail on a changed shader). It needs a GPU and the production shaders; with no device it is
+ * directory (to see a check fail on a changed shader); BTBH_SSR_HALF_SMOKE_ONLY=<names> runs only the temporal filter's
+ * checks named (split_history, trails, history, nan, resolved, sparkle). It needs a GPU and the production shaders; with no device it is
  * skipped (77). */
 #undef NDEBUG
 
@@ -587,6 +612,16 @@ typedef struct Params {
     float max_roughness;   /* 0: the post's */
     float pan;             /* the camera's shift along x */
     bool refused;
+    /* RFC 0021 phase 2: every batch's surface_time (the rain's rings move with it), the lighting's rain, the post's
+       temporal_reset, the views' BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET (bit n: view n), the reference scene's box moved
+       along x and drawn bright (unlit, warm white), and on the street 6 emissive cubes circling at `time`. */
+    float time;
+    float rain;
+    bool reset;
+    uint32_t view_reset_mask;
+    float box_shift;
+    bool box_bright;
+    bool cubes;
 } Params;
 
 static Params params_default(void) {
@@ -614,6 +649,8 @@ typedef struct SceneBuild {
     float instances[MAX_BATCHES][24];
     uint32_t count;
     uint8_t visibility[2][MAX_BATCHES];
+    /* (RFC 0021 phase 2: each instance's motion since the frame before, for FSR 3; the street's cubes move.) */
+    float motions[MAX_BATCHES][4];
 } SceneBuild;
 
 static void add_batch(SceneBuild *scene, BTBHGPUSceneGeometryBatch batch, const float colour[4], int view) {
@@ -665,7 +702,10 @@ static void reference_batches(SmokeWindow *smoke, const Params *params, SceneBui
         !contact), contact ? red_wall : stripes, view);
     /* (Split in colours, the box is unlit: a lit one's white specular highlight would put the other colour in
        the reflection.) */
-    add_batch(scene, batch_of(smoke->ref[REF_BOX], 0u, 0.05f, params->colour_split), box, view);
+    add_batch(scene, batch_of(smoke->ref[REF_BOX], 0u, 0.05f, params->colour_split || params->box_bright),
+        params->box_bright ? (float[4]){1.0f, 0.9f, 0.6f, 1.0f} : box, view);
+    /* (RFC 0021 phase 2: the box moved along x.) */
+    scene->instances[scene->count - 1u][12] = params->box_shift;
 }
 
 /* ---- The street ---- */
@@ -737,10 +777,25 @@ static void build_street_meshes(SmokeWindow *smoke) {
         }
         smoke->street[copy == 0 ? STREET_BOXES : STREET_MESH_COUNT] = mesh_create(smoke->window, &boxes);
     }
-    smoke->street_count = STREET_MESH_COUNT + 1u;
+    /* (RFC 0021 phase 2: a unit cube, the circling cubes'.) */
+    MeshBuilder cube = {0};
+    mesh_box(&cube, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, white);
+    smoke->street[STREET_MESH_COUNT + 1u] = mesh_create(smoke->window, &cube);
+    smoke->street_count = STREET_MESH_COUNT + 2u;
 }
 
-static void street_batches(SmokeWindow *smoke, bool ids, SceneBuild *scene) {
+/* RFC 0021 phase 2: circling cube `index`'s place at `time` (seconds). */
+static void cube_place(uint32_t index, float time, float place[3]) {
+    const float radius = 1.5f + 0.9f * (float)index;
+    const float speed = (index % 2u == 0u ? 1.0f : -1.0f) * (0.6f + 0.25f * (float)index);
+    const float angle = 1.3f * (float)index + speed * time;
+    place[0] = radius * cosf(angle);
+    place[1] = 0.45f + 0.35f * (1.0f + sinf(1.3f * time + (float)index));
+    place[2] = 3.0f + 0.6f * radius * sinf(angle);
+}
+
+static void street_batches(SmokeWindow *smoke, const Params *params, SceneBuild *scene) {
+    const bool ids = params->variant == 2;
     if (ids) {
         static const float colours[STREET_MESH_COUNT][4] = {
             {1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 0, 1}, {1, 0, 1, 1}
@@ -771,6 +826,32 @@ static void street_batches(SmokeWindow *smoke, bool ids, SceneBuild *scene) {
     glass.detail_parameters[3] = 5.0f;
     add_batch(scene, glass, (float[4]){0.55f, 0.60f, 0.70f, 1.0f}, -1);
     add_batch(scene, batch_of(smoke->street[STREET_BOXES], 0u, 0.9f, true), (float[4]){1.0f, 1.0f, 1.0f, 1.0f}, -1);
+    if (params->cubes) {
+        /* RFC 0021 phase 2: 6 emissive cubes (gold, and red every third: v2's kaiju effects), circling at `time`. */
+        for (uint32_t index = 0u; index < 6u; ++index) {
+            BTBHGPUSceneGeometryBatch cube = batch_of(smoke->street[STREET_MESH_COUNT + 1u], 0u, 0.9f, false);
+            cube.emission_red = 255u;
+            cube.emission_green = index % 3u == 2u ? 60u : 190u;
+            cube.emission_blue = index % 3u == 2u ? 30u : 60u;
+            cube.emission_energy = 8.0f;
+            add_batch(scene, cube, (float[4]){1.0f, 0.8f, 0.3f, 1.0f}, -1);
+            float place[3];
+            float before[3];
+            cube_place(index, params->time, place);
+            cube_place(index, params->time - 1.0f / 60.0f, before);
+            float *instance_data = scene->instances[scene->count - 1u];
+            const float size = 0.35f + 0.1f * (float)(index % 3u);
+            instance_data[0] = size;
+            instance_data[5] = size;
+            instance_data[10] = size;
+            instance_data[12] = place[0];
+            instance_data[13] = place[1];
+            instance_data[14] = place[2];
+            scene->motions[scene->count - 1u][0] = place[0] - before[0];
+            scene->motions[scene->count - 1u][1] = place[1] - before[1];
+            scene->motions[scene->count - 1u][2] = place[2] - before[2];
+        }
+    }
 }
 
 static SmokeCamera street_camera(const Params *params, uint32_t width, uint32_t height) {
@@ -785,7 +866,7 @@ static BTBHGPUResult present(SmokeWindow *smoke, const Params *params, BTBHGPUSc
     memset(&scene, 0, sizeof(scene));
     const float white[3] = {1.0f, 1.0f, 1.0f};
     if (params->street) {
-        street_batches(smoke, params->variant == 2, &scene);
+        street_batches(smoke, params, &scene);
     } else if (params->colour_split) {
         reference_batches(smoke, params, &scene, (float[3]){1.0f, 0.0f, 0.0f}, 0);
         reference_batches(smoke, params, &scene, (float[3]){0.0f, 0.0f, 1.0f}, 1);
@@ -796,9 +877,19 @@ static BTBHGPUResult present(SmokeWindow *smoke, const Params *params, BTBHGPUSc
     if (params->street) {
         lighting.surface_wetness = 1.0f;
     }
+    /* (RFC 0021 phase 2: the rain, the batches' time, the cut and the cubes' motions.) */
+    lighting.rain = params->rain;
+    for (uint32_t index = 0u; index < scene.count; ++index) {
+        scene.batches[index].surface_time = params->time;
+    }
     BTBHGPUScenePost post = post_of(params->ssr);
     post.upscale_mode = params->upscale_mode;
     post.ssao_enabled = params->ssao_enabled;
+    post.temporal_reset = params->reset ? 1u : 0u;
+    if (params->cubes && params->upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3) {
+        post.temporal_instance_motions = &scene.motions[0][0];
+        post.temporal_instance_motion_count = scene.count;
+    }
     if (params->max_roughness > 0.0f && post.ssr_max_roughness > 0.0f) {
         post.ssr_max_roughness = params->max_roughness;
     }
@@ -833,6 +924,7 @@ static BTBHGPUResult present(SmokeWindow *smoke, const Params *params, BTBHGPUSc
         if (params->colour_split) {
             views[index].visibility = scene.visibility[index];
         }
+        views[index].flags = (params->view_reset_mask >> index) & 1u ? BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET : 0u;
     }
     BTBHGPUSceneViewReport view_reports[2];
     return btbh_gpu_window_scene_present_views(smoke->window, set->paths[0], set->paths[1], set->paths[2],
@@ -1056,11 +1148,11 @@ static void close_window(SmokeWindow *smoke) {
 }
 
 static bool half_targets_exist(SmokeWindow *smoke) {
-    SDL_GPUTexture *targets[2] = {NULL, NULL};
+    SDL_GPUTexture *targets[4] = {NULL, NULL, NULL, NULL};
     uint32_t width = 0u;
     uint32_t height = 0u;
-    btbh_gpu_window_scene_ssr_half_textures(smoke->window, targets, &width, &height);
-    return targets[0] != NULL || targets[1] != NULL;
+    btbh_gpu_window_scene_ssr_half_textures(smoke->window, targets, &width, &height, NULL);
+    return targets[0] != NULL || targets[1] != NULL || targets[2] != NULL || targets[3] != NULL;
 }
 
 /* ---- Renders into targets ---- */
@@ -1070,10 +1162,23 @@ static BTBHGPUResult render_into(SmokeWindow *smoke, const Params *params, BTBHG
     const BTBHGPUSceneTargetView *view, BTBHGPUSceneReport *report) {
     SceneBuild scene;
     memset(&scene, 0, sizeof(scene));
-    reference_batches(smoke, params, &scene, (float[3]){1.0f, 1.0f, 1.0f}, -1);
-    const BTBHGPUSceneLighting lighting = lighting_plain();
+    if (params->street) {
+        street_batches(smoke, params, &scene);
+    } else {
+        reference_batches(smoke, params, &scene, (float[3]){1.0f, 1.0f, 1.0f}, -1);
+    }
+    BTBHGPUSceneLighting lighting = lighting_plain();
+    /* (RFC 0021 phase 2: the street in the rain at the params' time, as present's.) */
+    if (params->street) {
+        lighting.surface_wetness = 1.0f;
+    }
+    lighting.rain = params->rain;
+    for (uint32_t index = 0u; index < scene.count; ++index) {
+        scene.batches[index].surface_time = params->time;
+    }
     const BTBHGPUScenePost post = post_of(params->ssr);
-    const SmokeCamera camera = reference_camera(params, target->width, target->height);
+    const SmokeCamera camera = params->street ? street_camera(params, target->width, target->height)
+                                              : reference_camera(params, target->width, target->height);
     const ShaderSet *set = params->shaders;
     return btbh_gpu_window_scene_render_to_target_view(smoke->window, target, set->paths[0], set->paths[1],
         set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8],
@@ -1815,10 +1920,10 @@ static void check_odd(BTBHGPUDevice *device) {
     params.render_width = width;
     params.render_height = height;
     ReferenceFrames frames = reference_frames(&smoke, params);
-    SDL_GPUTexture *targets[2];
+    SDL_GPUTexture *targets[4];
     uint32_t half_width = 0u;
     uint32_t half_height = 0u;
-    btbh_gpu_window_scene_ssr_half_textures(smoke.window, targets, &half_width, &half_height);
+    btbh_gpu_window_scene_ssr_half_textures(smoke.window, targets, &half_width, &half_height, NULL);
     assert(half_width == 256u && half_height == 152u);
     uint32_t edge = 0u;
     uint32_t edge_within = 0u;
@@ -1939,17 +2044,18 @@ static float luminance(const uint8_t *p) {
     return 0.2126f * (float)p[0] + 0.7152f * (float)p[1] + 0.0722f * (float)p[2];
 }
 
-/* Whether every texel of the half-size targets is finite. */
+/* Whether every texel of the half-size targets (the trace's, the two history targets and the classes) is finite. */
 static bool half_targets_finite(SmokeWindow *smoke) {
-    SDL_GPUTexture *targets[2];
+    SDL_GPUTexture *targets[4];
     uint32_t width = 0u;
     uint32_t height = 0u;
-    btbh_gpu_window_scene_ssr_half_textures(smoke->window, targets, &width, &height);
-    assert(targets[0] != NULL && targets[1] != NULL);
+    btbh_gpu_window_scene_ssr_half_textures(smoke->window, targets, &width, &height, NULL);
+    assert(targets[0] != NULL && targets[1] != NULL && targets[2] != NULL && targets[3] != NULL);
     bool finite = true;
-    for (uint32_t which = 0u; which < 2u; ++which) {
-        uint8_t *bytes = read_gpu_texture(smoke->window, targets[which], width, height, 8u);
-        for (size_t index = 0u; index < (size_t)width * height * 4u; ++index) {
+    for (uint32_t which = 0u; which < 4u; ++which) {
+        const uint32_t channels = which < 3u ? 4u : 2u;
+        uint8_t *bytes = read_gpu_texture(smoke->window, targets[which], width, height, channels * 2u);
+        for (size_t index = 0u; index < (size_t)width * height * channels; ++index) {
             uint16_t half = 0u;
             memcpy(&half, bytes + index * 2u, 2u);
             finite = finite && (half & 0x7c00u) != 0x7c00u;
@@ -2186,8 +2292,9 @@ static void check_prewarm(BTBHGPUDevice *device) {
         if (which == 0u || which == 2u) {
             assert(made == 0u);
         } else if (which == 1u) {
-            /* Three shaders, three pipelines, two targets. */
-            assert(made >= 8u && covered == made);
+            /* Three shaders, three pipelines, the point sampler and four targets (since 0.22.0: the trace's, two for the
+               history, the classes). */
+            assert(made >= 11u && covered == made);
         } else {
             /* The three clipped pipelines and their shaders. */
             assert(made >= 6u && covered == made);
@@ -2222,7 +2329,7 @@ static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char
 
 static void check_missing_shaders(BTBHGPUDevice *device) {
     static const char *const missing_names[3] = {
-        "production_ssr_trace.frag", "production_ssr_denoise.frag", "production_ssr_upsample.frag"
+        "production_ssr_trace.frag", "production_ssr_temporal.frag", "production_ssr_upsample.frag"
     };
     for (uint32_t which = 0u; which < 3u; ++which) {
         ShaderCopy copy;
@@ -2275,6 +2382,577 @@ static void check_missing_shaders(BTBHGPUDevice *device) {
     }
 }
 
+/* ---- RFC 0021 phase 2 (since 0.22.0): the temporal filter ---- */
+
+/* The street in the rain at its own size, the reflections at half size, at `time`. */
+static Params street_params(float time) {
+    Params params = params_default();
+    params.street = true;
+    params.render_width = STREET_WIDTH;
+    params.render_height = STREET_HEIGHT;
+    params.ssr = SSR_HALF;
+    params.rain = 1.0f;
+    params.time = time;
+    return params;
+}
+
+static void free_frame(SmokeWindow *smoke, const Params *params) {
+    if (params->render_width == smoke->width && params->render_height == smoke->height) {
+        free(frame_pixels(smoke, params, NULL));
+        return;
+    }
+    /* (At another render size, without an upscaler, the finished scene keeps the render size: copied out into a target
+       of that size.) */
+    BTBHGPUSceneReport report;
+    assert(present(smoke, params, &report) == BTBH_GPU_OK);
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(smoke->window, params->render_width,
+        params->render_height, BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(target != NULL);
+    BTBHGPUTextureReport copied;
+    const BTBHGPUResult copy_result = btbh_gpu_window_copy_pending_scene_texture(smoke->window, target, &copied);
+    if (copy_result != BTBH_GPU_OK) {
+        fprintf(stderr, "copy: %s\n", copied.message);
+    }
+    assert(copy_result == BTBH_GPU_OK);
+    btbh_gpu_texture_destroy(target);
+}
+
+/* The frame at time 0 after frames at 0.1 and 0.2 and then `between` (its time 0.3). */
+static uint8_t *after_history(SmokeWindow *smoke, const Params *base, const Params *between) {
+    Params params = *base;
+    params.time = 0.1f;
+    free_frame(smoke, &params);
+    params.time = 0.2f;
+    free_frame(smoke, &params);
+    Params middle = *between;
+    middle.time = 0.3f;
+    free_frame(smoke, &middle);
+    params.time = 0.0f;
+    return frame_pixels(smoke, &params, NULL);
+}
+
+static uint32_t differing_in(const uint8_t *a, const uint8_t *b, uint32_t width, uint32_t x0, uint32_t x1,
+    uint32_t height) {
+    uint32_t differing = 0u;
+    for (uint32_t y = 0u; y < height; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint32_t index = (y * width + x) * 4u;
+            differing += memcmp(a + index, b + index, 4u) != 0 ? 1u : 0u;
+        }
+    }
+    return differing;
+}
+
+static void check_history(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH SSR half smoke (history)", STREET_WIDTH, STREET_HEIGHT);
+    const uint32_t pixels = STREET_WIDTH * STREET_HEIGHT;
+    const Params base = street_params(0.0f);
+    uint8_t *first = frame_pixels(&smoke, &base, NULL);
+    dump("history-first", first, STREET_WIDTH, STREET_HEIGHT);
+    /* The history in play: the same frame after two others differs. */
+    uint8_t *kept = after_history(&smoke, &base, &base);
+    const uint32_t kept_differs = differing_pixels(kept, first, pixels);
+    printf("history: a frame at time 0 after frames at 0.1, 0.2 and 0.3 differs from the first frame at time 0 in %u "
+        "pixels\n", kept_differs);
+    assert(kept_differs >= 100u);
+    free(kept);
+    /* Each reset. */
+    static const char *const ways[6] = {
+        "temporal_reset", "a frame without the flag", "a frame without SSR", "a frame at another render size",
+        "a frame of two views", "nothing but the frames (control)"
+    };
+    for (uint32_t way = 0u; way < 5u; ++way) {
+        Params between = base;
+        Params last = base;
+        if (way == 1u) {
+            between.ssr = SSR_FULL;
+        } else if (way == 2u) {
+            between.ssr = SSR_HALF_FLAG_ONLY;
+        } else if (way == 3u) {
+            between.render_width = STREET_WIDTH / 2u;
+            between.render_height = STREET_HEIGHT / 2u;
+        } else if (way == 4u) {
+            between.split = true;
+            between.split_degrees = 0.0f;
+        }
+        uint8_t *frame = NULL;
+        if (way == 0u) {
+            Params params = base;
+            params.time = 0.1f;
+            free_frame(&smoke, &params);
+            params.time = 0.2f;
+            free_frame(&smoke, &params);
+            last.reset = true;
+            frame = frame_pixels(&smoke, &last, NULL);
+        } else {
+            frame = after_history(&smoke, &base, &between);
+        }
+        const uint32_t differs = differing_pixels(frame, first, pixels);
+        printf("history: after %s the frame at time 0 differs from the first in %u pixels\n", ways[way], differs);
+        assert(differs == 0u);
+        free(frame);
+    }
+    /* Renders into targets: they neither touch the window's history nor keep one. */
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(smoke.window, STREET_WIDTH, STREET_HEIGHT,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(target != NULL);
+    uint8_t *sequences[2] = {NULL, NULL};
+    for (uint32_t with_target = 0u; with_target < 2u; ++with_target) {
+        Params params = base;
+        params.reset = true;
+        free_frame(&smoke, &params);
+        params.reset = false;
+        params.time = 0.1f;
+        free_frame(&smoke, &params);
+        if (with_target != 0u) {
+            Params into = base;
+            into.time = 0.7f;
+            BTBHGPUSceneReport report;
+            assert(render_into(&smoke, &into, target, NULL, &report) == BTBH_GPU_OK);
+        }
+        params.time = 0.2f;
+        free_frame(&smoke, &params);
+        params.time = 0.3f;
+        sequences[with_target] = frame_pixels(&smoke, &params, NULL);
+    }
+    const uint32_t target_differs = differing_pixels(sequences[0], sequences[1], pixels);
+    uint8_t *renders[2] = {NULL, NULL};
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        Params into = base;
+        into.time = step == 0u || step == 3u ? 0.0f : 0.1f * (float)step;
+        BTBHGPUSceneReport report;
+        assert(render_into(&smoke, &into, target, NULL, &report) == BTBH_GPU_OK);
+        if (step == 0u || step == 3u) {
+            renders[step == 0u ? 0u : 1u] = read_texture_rgba8(smoke.window, target);
+        }
+    }
+    const uint32_t render_differs = differing_pixels(renders[0], renders[1], pixels);
+    printf("history: a render into a target between the frames changes %u of their pixels; a render into a target at "
+        "time 0 after renders at 0.1 and 0.2 differs from the first in %u\n", target_differs, render_differs);
+    assert(target_differs == 0u && render_differs == 0u);
+    free(sequences[0]);
+    free(sequences[1]);
+    free(renders[0]);
+    free(renders[1]);
+    btbh_gpu_texture_destroy(target);
+    /* Two views (an upright line along pixel edges at the frame's middle): view count, a view's reset, a moved line. */
+    Params split = base;
+    split.split = true;
+    split.split_degrees = 0.0f;
+    split.split_offset = 0.0f;
+    split.reset = true;
+    uint8_t *split_first = frame_pixels(&smoke, &split, NULL);
+    split.reset = false;
+    uint8_t *after_one = after_history(&smoke, &split, &base);
+    const uint32_t count_differs = differing_pixels(after_one, split_first, pixels);
+    uint8_t *view_reset = NULL;
+    {
+        Params params = split;
+        params.time = 0.1f;
+        free_frame(&smoke, &params);
+        params.time = 0.2f;
+        free_frame(&smoke, &params);
+        params.time = 0.0f;
+        params.view_reset_mask = 1u;
+        view_reset = frame_pixels(&smoke, &params, NULL);
+    }
+    const uint32_t half = STREET_WIDTH / 2u;
+    const uint32_t reset_half_differs = differing_in(view_reset, split_first, STREET_WIDTH, 0u, half, STREET_HEIGHT);
+    const uint32_t kept_half_differs = differing_in(view_reset, split_first, STREET_WIDTH, half, STREET_WIDTH,
+        STREET_HEIGHT);
+    Params moved = split;
+    moved.split_offset = 40.0f;
+    moved.reset = true;
+    uint8_t *moved_first = frame_pixels(&smoke, &moved, NULL);
+    moved.reset = false;
+    uint8_t *moved_after = after_history(&smoke, &moved, &split);
+    const uint32_t moved_differs = differing_pixels(moved_after, moved_first, pixels);
+    printf("history, two views: after one view the frame differs from the first two-view frame in %u pixels; with view "
+        "0's reset its half differs in %u, view 1's (its history kept) in %u; after the line moved, %u\n",
+        count_differs, reset_half_differs, kept_half_differs, moved_differs);
+    assert(count_differs == 0u && reset_half_differs == 0u && kept_half_differs >= 50u && moved_differs == 0u);
+    free(split_first);
+    free(after_one);
+    free(view_reset);
+    free(moved_first);
+    free(moved_after);
+    free(first);
+    close_window(&smoke);
+}
+
+/* The colour split with the camera moving: no history tap across the line. */
+static void check_split_history(SmokeWindow *smoke, float degrees, float offset) {
+    Params params = params_default();
+    params.colour_split = true;
+    params.split = true;
+    params.split_degrees = degrees;
+    params.split_offset = offset;
+    params.ssr = SSR_HALF;
+    params.reset = true;
+    uint8_t *half = NULL;
+    for (uint32_t step = 0u; step < 10u; ++step) {
+        params.pan = 0.05f * (float)step;
+        free(half);
+        half = frame_pixels(smoke, &params, NULL);
+        params.reset = false;
+    }
+    params.ssr = SSR_OFF;
+    uint8_t *off = frame_pixels(smoke, &params, NULL);
+    const float angle = degrees * 3.14159265f / 180.0f;
+    const float nx = cosf(angle);
+    const float ny = -sinf(angle);
+    const float point_x = 0.5f * (float)REF + offset * nx;
+    const float point_y = 0.5f * (float)REF + offset * ny;
+    uint32_t crossed = 0u;
+    uint32_t reflecting = 0u;
+    for (uint32_t y = 0u; y < REF; ++y) {
+        for (uint32_t x = 0u; x < REF; ++x) {
+            const uint32_t index = y * REF + x;
+            const float distance = nx * ((float)x + 0.5f - point_x) + ny * ((float)y + 0.5f - point_y);
+            const uint32_t view = distance < 0.0f ? 0u : 1u;
+            int t[3];
+            term(half, off, index, t);
+            if ((view == 0u && t[2] > 1) || (view == 1u && t[0] > 1)) {
+                crossed += 1u;
+            }
+            reflecting += t[view == 0u ? 0 : 2] > REFLECTS ? 1u : 0u;
+        }
+    }
+    printf("split with history at %.0f degrees, the camera moving for 10 frames: %u reflecting pixels; %u take the "
+        "other view's colour\n", degrees, reflecting, crossed);
+    assert(reflecting > 1000u && crossed == 0u);
+    free(half);
+    free(off);
+}
+
+/* A bright box stands, then moves: its old reflection goes within a few frames. */
+static void check_trails(SmokeWindow *smoke) {
+    Params params = params_default();
+    params.ssr = SSR_HALF;
+    params.box_bright = true;
+    /* The frame without history at the box's new place first. */
+    params.box_shift = 1.5f;
+    params.reset = true;
+    uint8_t *fresh = frame_pixels(smoke, &params, NULL);
+    params.box_shift = 0.0f;
+    for (uint32_t step = 0u; step < 20u; ++step) {
+        free_frame(smoke, &params);
+        params.reset = false;
+    }
+    params.box_shift = 1.5f;
+    uint32_t off[6];
+    int largest[6];
+    for (uint32_t step = 0u; step < 6u; ++step) {
+        uint8_t *moved = frame_pixels(smoke, &params, NULL);
+        off[step] = 0u;
+        largest[step] = 0;
+        for (uint32_t index = 0u; index < REF * REF; ++index) {
+            int worst = 0;
+            for (int channel = 0; channel < 3; ++channel) {
+                const int difference = abs((int)moved[index * 4u + (uint32_t)channel] - (int)fresh[index * 4u +
+                    (uint32_t)channel]);
+                worst = difference > worst ? difference : worst;
+            }
+            off[step] += worst > 4 ? 1u : 0u;
+            largest[step] = worst > largest[step] ? worst : largest[step];
+        }
+        if (step == 0u) {
+            dump("trails-moved-1", moved, REF, REF);
+        }
+        free(moved);
+    }
+    dump("trails-fresh", fresh, REF, REF);
+    printf("trails: 1 to 6 frames after the bright box moved, the pixels more than 4 levels off a frame without history "
+        "(of %u): %u, %u, %u, %u, %u, %u (largest %d, %d, %d, %d, %d, %d)\n", REF * REF, off[0], off[1], off[2], off[3],
+        off[4], off[5], largest[0], largest[1], largest[2], largest[3], largest[4], largest[5]);
+    /* (Within 4 frames in 99.8 % of the pixels and 6 frames in 99.95 %, fewer each frame.) */
+    assert((double)off[3] <= 0.002 * (double)(REF * REF) && (double)off[5] <= 0.0005 * (double)(REF * REF) &&
+        off[5] <= off[3] && off[3] <= off[0]);
+    free(fresh);
+}
+
+static void upload_texture(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
+    const void *data, uint32_t texel) {
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t size = width * height * texel;
+    SDL_GPUTransferBufferCreateInfo info;
+    SDL_zero(info);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = size;
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    assert(transfer != NULL);
+    void *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    assert(mapped != NULL);
+    memcpy(mapped, data, size);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    assert(command != NULL);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    SDL_GPUTextureTransferInfo source;
+    SDL_zero(source);
+    source.transfer_buffer = transfer;
+    SDL_GPUTextureRegion region;
+    SDL_zero(region);
+    region.texture = texture;
+    region.w = width;
+    region.h = height;
+    region.d = 1u;
+    SDL_UploadToGPUTexture(copy, &source, &region, false);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    assert(fence != NULL);
+    assert(SDL_WaitForGPUFences(device, true, &fence, 1u));
+    SDL_ReleaseGPUFence(device, fence);
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+}
+
+/* History texels holding a NaN or an infinity are taken for nothing: the frame after them equals the frame after the same
+   history with those texels marked untraced, to the byte, and the history it writes holds no NaN or infinity. */
+static void check_nan_history(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH SSR half smoke (NaN)", STREET_WIDTH, STREET_HEIGHT);
+    uint8_t *frames[2] = {NULL, NULL};
+    uint32_t non_finite = 0u;
+    uint32_t traced = 0u;
+    uint32_t replaced = 0u;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        /* The same history each pass (a reset, then a frame at 0.1). */
+        Params params = street_params(0.0f);
+        params.reset = true;
+        free_frame(&smoke, &params);
+        params.reset = false;
+        params.time = 0.1f;
+        free_frame(&smoke, &params);
+        SDL_GPUTexture *targets[4];
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t history = 0u;
+        btbh_gpu_window_scene_ssr_half_textures(smoke.window, targets, &width, &height, &history);
+        assert(history == 1u || history == 2u);
+        /* The history as the last frame left it, its traced texels by thirds with (half floats) the colour NaN, the
+           depth NaN, or the colour infinite (pass 0), or marked untraced, the depth 1 (pass 1); the rest as it was. */
+        uint16_t *texels = (uint16_t *)read_gpu_texture(smoke.window, targets[history], width, height, 8u);
+        replaced = 0u;
+        for (uint32_t y = 0u; y < height; ++y) {
+            for (uint32_t x = 0u; x < width; ++x) {
+                uint16_t *texel = &texels[((size_t)y * width + x) * 4u];
+                const uint32_t kind = (x + y) % 4u;
+                if ((texel[3] & 0x8000u) == 0u || kind == 3u) {
+                    continue;
+                }
+                replaced += 1u;
+                if (pass == 1u) {
+                    texel[3] = 0x3c00u;
+                } else if (kind == 1u) {
+                    texel[3] = 0x7e00u;
+                } else {
+                    const uint16_t colour = kind == 0u ? 0x7e00u : 0x7c00u;
+                    texel[0] = colour;
+                    texel[1] = colour;
+                    texel[2] = colour;
+                }
+            }
+        }
+        upload_texture(smoke.window, targets[history], width, height, texels, 8u);
+        free(texels);
+        params.time = 0.2f;
+        frames[pass] = frame_pixels(&smoke, &params, NULL);
+        if (pass == 0u) {
+            /* (The target the frame wrote, the other one: the one it read keeps what was put there.) */
+            uint32_t written = 0u;
+            btbh_gpu_window_scene_ssr_half_textures(smoke.window, targets, &width, &height, &written);
+            assert(written != history && (written == 1u || written == 2u));
+            uint8_t *bytes = read_gpu_texture(smoke.window, targets[written], width, height, 8u);
+            for (size_t index = 0u; index < (size_t)width * height; ++index) {
+                uint16_t texel[4];
+                memcpy(texel, bytes + index * 8u, sizeof(texel));
+                for (uint32_t channel = 0u; channel < 4u; ++channel) {
+                    non_finite += (texel[channel] & 0x7c00u) == 0x7c00u ? 1u : 0u;
+                }
+                traced += (texel[3] & 0x8000u) != 0u ? 1u : 0u;
+            }
+            free(bytes);
+        }
+    }
+    const uint32_t differs = differing_pixels(frames[0], frames[1], STREET_WIDTH * STREET_HEIGHT);
+    printf("NaN: %u history texels with a NaN or infinite colour or depth: the next frame differs from the one after "
+        "them marked untraced in %u pixels; the history it wrote (%u traced texels) holds %u NaN or infinite values\n",
+        replaced, differs, traced, non_finite);
+    assert(replaced > 1000u && differs == 0u && traced > 1000u && non_finite == 0u);
+    free(frames[0]);
+    free(frames[1]);
+    close_window(&smoke);
+}
+
+/* The SSAO resolve's output, made only where a frame writes it. */
+static void check_ssao_resolved(BTBHGPUDevice *device) {
+    const BTBHGPUSceneLighting lighting = lighting_plain();
+    bool made[5];
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        SmokeWindow smoke = open_window(device, "BTBH SSR half smoke (resolve target)", REF, REF);
+        Params params = params_default();
+        params.ssr = which == 2u ? SSR_FULL : SSR_HALF;
+        if (which == 1u) {
+            /* A prewarm with the flag and SSR first. */
+            SceneBuild scene;
+            memset(&scene, 0, sizeof(scene));
+            reference_batches(&smoke, &params, &scene, (float[3]){1.0f, 1.0f, 1.0f}, -1);
+            const BTBHGPUScenePost post = post_of(SSR_HALF);
+            const ShaderSet *set = &shaders;
+            BTBHGPUSceneReport report;
+            assert(btbh_gpu_window_scene_prewarm(smoke.window, set->paths[0], set->paths[1], set->paths[2],
+                set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8],
+                set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, REF, REF, &lighting, &post, scene.batches,
+                scene.count, &report) == BTBH_GPU_OK);
+            made[3] = btbh_gpu_window_scene_ssao_resolved_texture(smoke.window) != NULL;
+        }
+        free_frame(&smoke, &params);
+        made[which] = btbh_gpu_window_scene_ssao_resolved_texture(smoke.window) != NULL;
+        if (which == 0u) {
+            /* The SSAO with the flag: the resolve lays the occlusion. */
+            params.ssao_enabled = 1u;
+            free_frame(&smoke, &params);
+            made[4] = btbh_gpu_window_scene_ssao_resolved_texture(smoke.window) != NULL;
+        }
+        close_window(&smoke);
+    }
+    printf("the SSAO resolve's output: made by a frame with the flag and SSR: %s; by a prewarm with them: %s, and its "
+        "first frame: %s; by a frame with the SSAO too: %s; by a frame without the flag: %s\n", made[0] ? "yes" : "no",
+        made[3] ? "yes" : "no", made[1] ? "yes" : "no", made[4] ? "yes" : "no", made[2] ? "yes" : "no");
+    assert(!made[0] && !made[3] && !made[1] && made[4] && made[2]);
+}
+
+/* The sparkle under FSR 3: the reflection term's temporal second difference against full resolution's. */
+#define SPARKLE_RENDER_WIDTH 640u
+#define SPARKLE_RENDER_HEIGHT 360u
+#define SPARKLE_FRAMES 24u
+#define SPARKLE_WARM 8u
+
+static void check_sparkle(BTBHGPUDevice *device) {
+    const uint32_t pixels = STREET_WIDTH * STREET_HEIGHT;
+    float *terms[2];
+    terms[0] = malloc(sizeof(float) * pixels * SPARKLE_FRAMES);
+    terms[1] = malloc(sizeof(float) * pixels * SPARKLE_FRAMES);
+    float *base = malloc(sizeof(float) * pixels * SPARKLE_FRAMES);
+    assert(terms[0] != NULL && terms[1] != NULL && base != NULL);
+    for (uint32_t mode = 0u; mode < 3u; ++mode) {
+        SmokeWindow smoke = open_window(device, "BTBH SSR half smoke (sparkle)", STREET_WIDTH, STREET_HEIGHT);
+        Params params = street_params(0.0f);
+        params.ssr = (SSRMode)mode;
+        params.cubes = true;
+        params.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR3;
+        params.render_width = SPARKLE_RENDER_WIDTH;
+        params.render_height = SPARKLE_RENDER_HEIGHT;
+        for (uint32_t step = 0u; step < SPARKLE_WARM + SPARKLE_FRAMES; ++step) {
+            params.time = (float)step / 60.0f;
+            BTBHGPUSceneReport report;
+            uint8_t *frame = frame_pixels(&smoke, &params, &report);
+            if (report.upscale_mode != BTBH_GPU_SCENE_UPSCALE_FSR3) {
+                printf("sparkle: FSR 3 unavailable on this device (FSR 1 ran): skipped\n");
+                free(frame);
+                close_window(&smoke);
+                free(terms[0]);
+                free(terms[1]);
+                free(base);
+                return;
+            }
+            if (step >= SPARKLE_WARM) {
+                const uint32_t at = step - SPARKLE_WARM;
+                if (mode == 1u && at == SPARKLE_FRAMES - 1u) {
+                    dump("sparkle-full", frame, STREET_WIDTH, STREET_HEIGHT);
+                } else if (mode == 2u && at == SPARKLE_FRAMES - 1u) {
+                    dump("sparkle-half", frame, STREET_WIDTH, STREET_HEIGHT);
+                }
+                for (uint32_t index = 0u; index < pixels; ++index) {
+                    const float level = luminance(&frame[index * 4u]);
+                    if (mode == 0u) {
+                        base[(size_t)at * pixels + index] = level;
+                    } else {
+                        terms[mode - 1u][(size_t)at * pixels + index] = level - base[(size_t)at * pixels + index];
+                    }
+                }
+            }
+            free(frame);
+        }
+        close_window(&smoke);
+    }
+    /* The reflecting pixels: the time mean of |term| above 3 levels, full's or half's. */
+    bool *reflecting = calloc(pixels, sizeof(bool));
+    assert(reflecting != NULL);
+    uint32_t reflecting_count = 0u;
+    for (uint32_t index = 0u; index < pixels; ++index) {
+        double sums[2] = {0.0, 0.0};
+        for (uint32_t at = 0u; at < SPARKLE_FRAMES; ++at) {
+            sums[0] += fabs((double)terms[0][(size_t)at * pixels + index]);
+            sums[1] += fabs((double)terms[1][(size_t)at * pixels + index]);
+        }
+        reflecting[index] = sums[0] > 3.0 * SPARKLE_FRAMES || sums[1] > 3.0 * SPARKLE_FRAMES;
+        reflecting_count += reflecting[index] ? 1u : 0u;
+    }
+    const uint32_t blocks_x = STREET_WIDTH / 8u;
+    const uint32_t blocks_y = STREET_HEIGHT / 8u;
+    double share[2][2];
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        const float *term_frames = terms[which];
+        uint64_t samples = 0u;
+        uint64_t sparkles = 0u;
+        for (uint32_t at = 1u; at + 1u < SPARKLE_FRAMES; ++at) {
+            for (uint32_t index = 0u; index < pixels; ++index) {
+                if (!reflecting[index]) {
+                    continue;
+                }
+                const float d2 = term_frames[(size_t)at * pixels + index] - 0.5f *
+                    (term_frames[(size_t)(at - 1u) * pixels + index] + term_frames[(size_t)(at + 1u) * pixels + index]);
+                samples += 1u;
+                sparkles += fabsf(d2) > 8.0f ? 1u : 0u;
+            }
+        }
+        uint64_t block_samples = 0u;
+        uint64_t block_sparkles = 0u;
+        for (uint32_t by = 0u; by < blocks_y; ++by) {
+            for (uint32_t bx = 0u; bx < blocks_x; ++bx) {
+                uint32_t inside = 0u;
+                for (uint32_t y = 0u; y < 8u; ++y) {
+                    for (uint32_t x = 0u; x < 8u; ++x) {
+                        inside += reflecting[(by * 8u + y) * STREET_WIDTH + bx * 8u + x] ? 1u : 0u;
+                    }
+                }
+                if (inside <= 32u) {
+                    continue;
+                }
+                double means[SPARKLE_FRAMES];
+                for (uint32_t at = 0u; at < SPARKLE_FRAMES; ++at) {
+                    double sum = 0.0;
+                    for (uint32_t y = 0u; y < 8u; ++y) {
+                        for (uint32_t x = 0u; x < 8u; ++x) {
+                            sum += term_frames[(size_t)at * pixels + (by * 8u + y) * STREET_WIDTH + bx * 8u + x];
+                        }
+                    }
+                    means[at] = sum / 64.0;
+                }
+                for (uint32_t at = 1u; at + 1u < SPARKLE_FRAMES; ++at) {
+                    const double d2 = means[at] - 0.5 * (means[at - 1u] + means[at + 1u]);
+                    block_samples += 1u;
+                    block_sparkles += fabs(d2) > 2.0 ? 1u : 0u;
+                }
+            }
+        }
+        share[which][0] = samples > 0u ? 100.0 * (double)sparkles / (double)samples : 0.0;
+        share[which][1] = block_samples > 0u ? 100.0 * (double)block_sparkles / (double)block_samples : 0.0;
+    }
+    printf("sparkle (FSR 3, 640 x 360 to 960 x 540, cubes circling over the rainy street, %u frames, %u reflecting "
+        "pixels): the term's second difference over 8 levels in %.2f %% of full's samples and %.2f %% of half's; 8 x 8 "
+        "blocks over 2 levels in %.2f %% and %.2f %%\n", SPARKLE_FRAMES, reflecting_count, share[0][0], share[1][0],
+        share[0][1], share[1][1]);
+    assert(reflecting_count > 2000u);
+    assert(share[1][0] <= 1.1 * share[0][0] + 0.5 && share[1][1] <= 1.1 * share[0][1] + 0.5);
+    free(reflecting);
+    free(terms[0]);
+    free(terms[1]);
+    free(base);
+}
+
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     /* (BTBH_SSR_HALF_SMOKE_SHADERS=<dir>: another shader directory for every check but the missing shaders', which
@@ -2302,22 +2980,53 @@ int main(void) {
         fprintf(stderr, "skipped: no device (%s)\n", device_report.message);
         return SMOKE_SKIP;
     }
-    check_identity(device);
+    /* (BTBH_SSR_HALF_SMOKE_ONLY=<names>: only the temporal filter's checks named, of split_history, trails, history,
+       nan, resolved and sparkle: to see one fail on a changed shader.) */
+    const char *only = SDL_getenv("BTBH_SSR_HALF_SMOKE_ONLY");
+    const bool all = only == NULL || only[0] == '\0';
+#define SMOKE_WANTS(name) (all || strstr(only, name) != NULL)
+    if (all) {
+        check_identity(device);
+    }
     SmokeWindow reference = open_window(device, "BTBH SSR half smoke (reference)", REF, REF);
-    check_reference(&reference);
-    check_contact(&reference);
-    check_storefront(&reference);
-    check_orthographic(&reference);
-    check_split(&reference, 0.0f, 0.5f);
-    check_split(&reference, 30.0f, 0.0f);
-    check_ssao(&reference);
-    check_targets(&reference);
+    if (all) {
+        check_reference(&reference);
+        check_contact(&reference);
+        check_storefront(&reference);
+        check_orthographic(&reference);
+        check_split(&reference, 0.0f, 0.5f);
+        check_split(&reference, 30.0f, 0.0f);
+        check_ssao(&reference);
+        check_targets(&reference);
+    }
+    if (SMOKE_WANTS("split_history")) {
+        check_split_history(&reference, 0.0f, 0.5f);
+        check_split_history(&reference, 30.0f, 0.0f);
+    }
+    if (SMOKE_WANTS("trails")) {
+        check_trails(&reference);
+    }
     close_window(&reference);
-    check_surfaces(device);
-    check_odd(device);
-    check_prewarm(device);
-    check_missing_shaders(device);
-    check_fsr3(device);
+    if (all) {
+        check_surfaces(device);
+        check_odd(device);
+        check_prewarm(device);
+        check_missing_shaders(device);
+        check_fsr3(device);
+    }
+    if (SMOKE_WANTS("history")) {
+        check_history(device);
+    }
+    if (SMOKE_WANTS("nan")) {
+        check_nan_history(device);
+    }
+    if (SMOKE_WANTS("resolved")) {
+        check_ssao_resolved(device);
+    }
+    if (SMOKE_WANTS("sparkle")) {
+        check_sparkle(device);
+    }
+#undef SMOKE_WANTS
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
     printf("SSR half smoke passed\n");
