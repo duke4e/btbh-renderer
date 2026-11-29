@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.14.2` (tag `v0.14.2`; CHIMERA `7e7c905c`, 2026-11-25) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.20.0` (tag `v0.20.0`; BTBH `425578874`, 2026-11-29) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.19.1` (tag `v0.19.1`; CHIMERA `dc00e1bd`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.20.0` (tag `v0.20.0`; BTBH `425578874`, 2026-11-29) |
 
 ## Features used
 
@@ -51,8 +51,11 @@ drawn before it. `opaque_sort` and the floored snap are wired but off. `build.rs
 byte 255; it was `ssao_reserved[1]` up to 0.11.0), which the renderer keeps reserved and in the run key. Giving that
 byte a meaning needs CHIMERA to move its mark first. It presents through `_with_visibility` (`gpu.rs:2607`). Not
 used yet: terrain. Requested (drafts in `docs/rfc/`): layered terrain (0001), height fog and water at RTS scale
-(0002), light regions (0003). Its map lanterns and its structures' night lights go through `lamp_*`. Lit volumes
-(RFC 0019): agreed technically, its author's look and pin bump pending.
+(0002), light regions (0003). Its map lanterns and its structures' night lights go through `lamp_*`. Since v0.19.1 (from
+v0.14.2), lit volumes (RFC 0019), on by default: height fog for the abyss's lower mist and four lit boxes of canal mist,
+at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Its fog of war stays its own sheet until the
+`BEFORE_VOLUMES` batch flag (the field is behind `CHIMERA_VOLUMES=1`), which it will also put on the lightest abyss
+sheet. HDR output and distortion are off.
 
 **Be The Bullet Hell v2** (`v2/crates/v2-platform/src/gpu.rs`, bindgen; it took over CHIMERA's sys crate):
 instanced model batches with vertex colours, one albedo/normal/ORM set per batch (kit detail maps since BTBH
