@@ -6,7 +6,46 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.20.0: half-resolution SSR (RFC 0021)
+## [0.20.0] — 2026-11-29
+
+0.20.0: three opt-in features from Be The Bullet Hell v2's order of renderer work, and the Mac's fixes.
+**Half-resolution SSR** (RFC 0021, `BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION`): the reflections traced from one pixel of
+each 2 x 2 block, evened out and taken up by depth and normal, 45 % off the reflections at 4K High on the bench. **The
+depth prepass** (RFC 0016, `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS`): flagged batches draw their depth first, each
+view in turn, and the opaque pass then draws them at `LESS_EQUAL` without depth writes, with a hole finder and an
+erosion finder (`BTBH_DEBUG_PREPASS=1`, `=2`) and `draw_call_count` in the report. **The global medium's own cap**
+(`BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL`): `maximum_opacity` caps only the global and height fog, as the
+composite's `fog_maximum_opacity` does. **The Mac's check** of 0.19.1 on Apple Silicon: a light factor that is NaN gave
+full glow under Metal's fast math (now cleaned on its bits in the vertex shaders), and the tests' own Metal
+expectations. A game that sets none of the new flags draws every frame byte for byte as 0.19.1 on Vulkan. Shaders:
+rebuild them. 110 are built (0.19.1's 105, 28 of them changing bytes, and 5 new ones a game adds to its list).
+
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on the merged release: `check.ps1` 59/59, the Swift suite 306 tests
+(2 skipped, 0 failures), and identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs
+verified): 421 images a mode, 0 px different, 0 run-verify mismatches, the same through `present_views` with one view
+and with the cost log and its pass frames on; the views smoke passes in the four modes. On the Mac (macOS 27.2.1, M4
+Pro): `tools/check.sh` 59/59, the prepass's post chains equal to their `LESS_EQUAL` reference byte for byte under Metal.
+Each feature had an independent review and a delta review of its fixes: half-resolution SSR's five low findings, the
+prepass's run-key breaks, negative alpha and (with depth writes off) erosion, and the haze cap's medium finding (haze
+dimmed by haze a field hides, now scaled by `A_cap / A`) were fixed before the candidate.
+
+Be The Bullet Hell v2's test of the candidate (`87aafdf6`; `53ce407a` changes no shader byte; Windows, Vulkan, RTX 3070
+Ti, under the perf lock) passed, and v2 adopts it. With everything off its frames equal 0.19.1's: no pipeline after
+frame 1, its pixel scenes equal below 4K and within its noise at 4K, a 0.19.1 replay plays the same, 1427 tests, its UI
+tour and text check pass; with its new settings on, still no pipeline after frame 1 at High by day and night or on the
+Deck preset. The depth prepass, on its kit's chunk draws, landmarks and set pieces, changes the GPU frame by -0.67 /
+-0.12 / -0.23 ms at 4K High (boss fight, stage-3 fight, title), -1.62 / -0.48 / -0.63 at 4K render scale 1, -0.74 /
+-0.30 / -0.26 at 4K Medium, -0.30 / +0.03 at 1080p High and about 0 on the Deck preset, so v2 turns it on for High and
+Medium and off for Low and the Deck; its x-ray and outlines are unchanged, a few hundred same-depth pixels differ, and
+on this PC the hole finder shows no magenta and the erosion frame equals the normal one (the RADV captures wait on the
+owner's next Machine session, with SMAA at render scale 1: FSR 3's 4K frames aren't deterministic run to run).
+Half-resolution SSR saves 17 % of the reflections in v2's scenes at 4K High (0.509 to 0.422 ms) and leaves still
+streets, glass and the flood water as at full resolution, but red and gold blocks sparkle in wet ground under the
+kaiju's effects, so v2's Reflections Auto stays Full everywhere and v2 asks for RFC 0021's temporal filter (phase 2).
+The global haze cap works as specified; a full lit share stays brighter than the composite's fog by day and darker at
+night, so v2 keeps it at 0.4. The Mac session's `tools/check.sh` passes 59 of 59 on Apple Silicon at `53ce407a`.
+
+### Half-resolution SSR (RFC 0021)
 
 On `feature/0.20.0-half-res-ssr` (from `release/0.19.1`, with RFC 0021 accepted), asked for by Be The Bullet Hell v2.
 Opt-in: a frame without the new post flag runs the passes and pipelines it ran and draws the same image, to the byte;
@@ -143,7 +182,7 @@ On `feature/0.20.0-half-res-ssr` (Windows, Vulkan, RTX 3070 Ti):
   off today's on average, 98 % of its brightness; FSR 3's frame-to-frame change over 8 levels 0.83 % of the reflecting
   pixels against 0.18 % today (one pair of frames; with the noisy walls 1.30 % against 0.22 %).
 
-### 0.20.0: the depth prepass (RFC 0016)
+### The depth prepass (RFC 0016)
 
 On `feature/0.20.0-depth-prepass` (from `release/0.19.1`, with RFC 0016's accepted branch). Opt-in per batch, asked for
 by Be The Bullet Hell v2 for its building kit (RFC 0016's decisions of 2026-11-28, and v2's of 2026-11-29: depth writes
@@ -273,7 +312,7 @@ PC's RTX 3070 Ti under the perf lock, 30 interleaved rounds (RFC 0016, "Phase 1 
   kit's triangles' setup, twice the sun map's pass over them.
 - **The CPU:** 0.05 ms of geometry encode a frame at the Deck preset for the 1,504 prepass draws (they continue one run).
 
-### 0.20.0: the global medium's own cap
+### The global medium's own cap
 
 From Be The Bullet Hell v2, which carries its distance haze on the lit volumes since 0.19.1 (`global_start`,
 `global_ramp`) and lit it only at 0.4: past the farthest ground in view the global medium keeps thickening out to
@@ -405,7 +444,7 @@ On `feature/0.20.0-haze-cap` (Windows, Vulkan, RTX 3070 Ti; the measurements und
   the base build's shaders do (each within the others' 10th-90th percentiles). The grid's memory doesn't change; a
   setting with the bit makes two more compute pipelines.
 
-### 0.20.0: the Mac's check of v0.19.1
+### The Mac's check of v0.19.1
 
 From the Mac's `tools/check.sh` on Apple silicon (macOS 27.2, Metal) against v0.19.1: 47 of 53 native tests passed, two
 didn't compile under clang's `-Werror`. On `feature/0.20.0-mac-fixes` (from master `ac9457a9`). One fix on Metal (a NaN
@@ -455,7 +494,7 @@ that read the instances' custom floats).
   reports Apple2) allow 32 bytes, so a host turns those off there; SDL 3.4.2's GPU API exposes neither the limit nor
   the family, so the renderer can't detect it or fall back by itself.
 
-### 0.20.0: the candidate's Mac run
+### The candidate's Mac run
 
 From the Mac's run of `candidate/v0.20.0` (`87aafdf6`; macOS 27.2.1, M4 Pro): RFC 0016's position invariance holds on
 Metal (every post chain of `btbh_gpu_scene_prepass_smoke` byte for byte as the `LESS_EQUAL` reference, both finders,
