@@ -162,12 +162,17 @@ typedef struct BTBHGPUFrameContext {
     SDL_GPUTextureFormat target_format;
     /* HDR: the window's frame is HDR (false for a render into a target); the peak over paper white (1 in SDR); the
        scene's heat into alpha (BTBH_GPU_HDR_DEBUG=heat); the knee's output override (BTBH_GPU_HDR_KNEE, 0: none) and
-       the shoulder's scale over the knee (BTBH_GPU_HDR_SHOULDER). */
+       the shoulder's scale over the knee (BTBH_GPU_HDR_SHOULDER, 0: none; before 0.21.0 the default scale was here). */
     bool hdr_active;
     bool hdr_debug_heat;
     float hdr_highlight_ratio;
     float hdr_knee_override;
-    float hdr_shoulder_scale;
+    float hdr_shoulder_override;
+    /* The host's highlight controls (RFC 0017 phase 2, since 0.21.0), latched with hdr_highlight_ratio: the knee and the
+       shoulder in heat units, clamped (0: the default; btbh_hdr_resolve_tone), and the saturation, 0..1. */
+    float hdr_highlight_knee;
+    float hdr_highlight_shoulder;
+    float hdr_highlight_saturation;
     /* The frame's paper white in nits and the extended-linear encode's scale (paper white / 80; 1 on Apple), latched
        with hdr_highlight_ratio at the frame's start (btbh_gpu_window_hdr_frame_start): the gain, the encode and the
        fold of one frame use the same numbers, and a nits change takes effect from the next frame. */
@@ -296,7 +301,17 @@ struct BTBHGPUWindow {
     float hdr_override_paper_white;
     float hdr_override_peak;
     float hdr_knee_override;
-    float hdr_shoulder_scale;
+    /* BTBH_GPU_HDR_SHOULDER (0: none; since 0.21.0 the host's highlight_shoulder or the default applies then). */
+    float hdr_shoulder_override;
+    /* BTBH_GPU_HDR_SIMULATE's display reports this peak (0: 1000; a test's knob, for the automatic peak's rule). */
+    float hdr_simulate_peak;
+    /* The tone mapper of the window's latest scene present (RFC 0017 phase 2, since 0.21.0): the state's knee from the
+       tone mapper is that one's (hdr_scene_tone_known false before any). */
+    bool hdr_scene_tone_known;
+    uint32_t hdr_scene_tonemap_mode;
+    float hdr_scene_tonemap_white;
+    /* The automatic peak took the Wine fallback (gamescope's 1499 as 800), logged once (since 0.21.0). */
+    bool hdr_wine_peak_logged;
     uint32_t hdr_serial;
     uint32_t hdr_switch_count;
     double hdr_last_switch_milliseconds;
@@ -309,10 +324,14 @@ struct BTBHGPUWindow {
     char hdr_event[16];
     /* The SDL event (os, display) the next frame start's re-check answers. */
     char hdr_pending_event[16];
-    /* The frame's HDR numbers (BTBHGPUFrameContext.hdr_*), latched at each frame's start. */
+    /* The frame's HDR numbers (BTBHGPUFrameContext.hdr_*), latched at each frame's start; since 0.21.0 the host's
+       highlight controls too (clamped; 0: the default). */
     float hdr_frame_ratio;
     float hdr_frame_paper_white;
     float hdr_frame_linear_scale;
+    float hdr_frame_highlight_knee;
+    float hdr_frame_highlight_shoulder;
+    float hdr_frame_highlight_saturation;
     /* AUTO's silent re-check (SDL_GetTicks of the last), for lists that change with no SDL event (Wine). */
     uint64_t hdr_last_check_milliseconds;
     /* Consecutive failed swapchain acquires while HDR is on (BTBH_GPU_HDR_ACQUIRE_FAILURE_LIMIT falls back). */

@@ -7,7 +7,14 @@
  * - The encode of paper white and of a highlight, in both compositions, and its clamp at the peak.
  * - The fold: the identity at and below its knee and for P = 1, continuous, the peak to 1.
  * - Halves both ways, the RGBA8 clamp.
- * - BTBHGPUWindowHDRSettings, BTBHGPUWindowHDRState and BTBHGPUPlatformSnapshot's sizes and offsets on 64-bit. */
+ * - BTBHGPUWindowHDRSettings, BTBHGPUWindowHDRState and BTBHGPUPlatformSnapshot's sizes and offsets on 64-bit.
+ * Phase 2 (0.21.0), against renderer-hdr-phase2-reference.py's numbers (a numpy port of the shaders, configs E, G and
+ * H, and method A's highlight table, config A):
+ * - the knee and shoulder in use (the debug switches over the host's over the defaults, 8 times the knee);
+ * - the automatic peak (1499 under Wine as 800, else the reported peak at most 1000, else 1000);
+ * - highlight saturation: phase 1's lift exactly at sigma 0 and at and below the knee, C1 at the knee, the blend keeps
+ *   the SDR luminance, desaturate-to-fit keeps the luminance under P, the LUT pass's blend round-trips through the
+ *   output pass's encoding; v2's graded fire, neon and laser at heats 2, 4 and 10 against the reference's nits. */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
@@ -21,6 +28,68 @@
 
 static int near(float a, float b, float tolerance) {
     return fabsf(a - b) <= tolerance;
+}
+
+/* ---- v2's grade on the CPU (production_tonemap.hlsli, production_lut.frag.hlsl with an identity table) ------------- */
+
+static void pbr_neutral(const float in[3], float out[3]) {
+    const float start_compression = 0.8f - 0.04f;
+    const float desaturation = 0.15f;
+    float color[3];
+    float minimum = 1.0e30f;
+    for (int channel = 0; channel < 3; ++channel) {
+        color[channel] = in[channel] > 0.0f ? in[channel] : 0.0f;
+        minimum = color[channel] < minimum ? color[channel] : minimum;
+    }
+    const float offset = minimum < 0.08f ? minimum - 6.25f * minimum * minimum : 0.04f;
+    float peak = 0.0f;
+    for (int channel = 0; channel < 3; ++channel) {
+        color[channel] -= offset;
+        peak = color[channel] > peak ? color[channel] : peak;
+    }
+    if (peak < start_compression) {
+        memcpy(out, color, sizeof(color));
+        return;
+    }
+    const float shoulder = 1.0f - start_compression;
+    const float new_peak = 1.0f - shoulder * shoulder / (peak + shoulder - start_compression);
+    const float amount = 1.0f - 1.0f / (desaturation * (peak - new_peak) + 1.0f);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float scaled = color[channel] * (new_peak / peak);
+        out[channel] = scaled + (new_peak - scaled) * amount;
+    }
+}
+
+static void color_adjustment(const float in[3], float contrast, float saturation, float out[3]) {
+    float color[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        color[channel] = 0.18f * powf((in[channel] > 0.0f ? in[channel] : 0.0f) / 0.18f, contrast);
+    }
+    const float luminance = btbh_hdr_luminance(color);
+    for (int channel = 0; channel < 3; ++channel) {
+        out[channel] = btbh_hdr_saturate(luminance + (color[channel] - luminance) * saturation);
+    }
+}
+
+/* v2's look as the reference models it: PBR Neutral, contrast 1.12, saturation 1.06, exposure 3.2, through an identity
+   LUT (raw = saturate(c^(1/2.2)), back to the power 2.2), then the output pass's saturate and linear_to_srgb. */
+#define V2_EXPOSURE 3.2f
+#define V2_CONTRAST 1.12f
+#define V2_SATURATION 1.06f
+
+static void v2_sdr_encoded(const float scene[3], float out[3]) {
+    float exposed[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        exposed[channel] = scene[channel] * V2_EXPOSURE > 0.0f ? scene[channel] * V2_EXPOSURE : 0.0f;
+    }
+    float mapped[3];
+    pbr_neutral(exposed, mapped);
+    float graded[3];
+    color_adjustment(mapped, V2_CONTRAST, V2_SATURATION, graded);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float raw = btbh_hdr_saturate(powf(graded[channel] > 0.0f ? graded[channel] : 0.0f, 1.0f / 2.2f));
+        out[channel] = btbh_hdr_linear_to_srgb(btbh_hdr_saturate(powf(raw, 2.2f)));
+    }
 }
 
 static void check_gain(void) {
@@ -48,12 +117,19 @@ static void check_gain(void) {
     for (int index = 0; index < 100; ++index) {
         assert(btbh_hdr_gain((float)index, 1.0f, knee, shoulder) == 1.0f);
     }
-    /* The RFC's table (ACES, P = 4.93): gain 1.28 at m = 1, 4.04 at 4, 4.87 at 16. */
+    /* The RFC's table (ACES, P = 4.93, phase 1's shoulder of 4 times the knee, which BTBH_GPU_HDR_SHOULDER=4 restores):
+       gain 1.28 at m = 1, 4.04 at 4, 4.87 at 16. */
     const float aces_knee = btbh_hdr_knee_input(BTBH_HDR_TONEMAP_ACES, 1.0f, BTBH_HDR_KNEE_OUTPUT);
+    const float phase1_shoulder = 4.0f * aces_knee;
+    assert(near(btbh_hdr_gain(1.0f, ratio, aces_knee, phase1_shoulder), 1.276f, 0.01f));
+    assert(near(btbh_hdr_gain(4.0f, ratio, aces_knee, phase1_shoulder), 4.04f, 0.02f));
+    assert(near(btbh_hdr_gain(16.0f, ratio, aces_knee, phase1_shoulder), 4.87f, 0.02f));
+    /* 0.21.0's default shoulder, 8 times the knee: 1.07 at m = 1, 2.81 at 4, 4.70 at 16. */
     const float aces_shoulder = BTBH_HDR_SHOULDER_SCALE * aces_knee;
-    assert(near(btbh_hdr_gain(1.0f, ratio, aces_knee, aces_shoulder), 1.276f, 0.01f));
-    assert(near(btbh_hdr_gain(4.0f, ratio, aces_knee, aces_shoulder), 4.04f, 0.02f));
-    assert(near(btbh_hdr_gain(16.0f, ratio, aces_knee, aces_shoulder), 4.87f, 0.02f));
+    assert(BTBH_HDR_SHOULDER_SCALE == 8.0f);
+    assert(near(btbh_hdr_gain(1.0f, ratio, aces_knee, aces_shoulder), 1.073f, 0.005f));
+    assert(near(btbh_hdr_gain(4.0f, ratio, aces_knee, aces_shoulder), 2.812f, 0.01f));
+    assert(near(btbh_hdr_gain(16.0f, ratio, aces_knee, aces_shoulder), 4.703f, 0.01f));
     /* Huge and infinite heat: the ratio, never NaN (t * t would be inf / inf). */
     const float huge[4] = { 1.0e10f, 1.0e30f, FLT_MAX, INFINITY };
     for (int index = 0; index < 4; ++index) {
@@ -173,6 +249,295 @@ static void check_halves(void) {
     }
 }
 
+/* The knee and shoulder in use (btbh_hdr_resolve_tone): the defaults (8 times the knee since 0.21.0), the host's heat
+   units, the debug switches winning; the reference's configs E, G and H (v2's grade, grey) in nits. */
+static void check_tone(void) {
+    float knee = 0.0f;
+    float shoulder = 0.0f;
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &knee, &shoulder);
+    assert(near(knee, 0.80f, 1.0e-3f) && near(shoulder, 8.0f * knee, 1.0e-5f));
+    assert(BTBH_HDR_SHOULDER_SCALE == 8.0f && BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE == 8.0f);
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_ACES, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &knee, &shoulder);
+    assert(near(knee, 0.4758f, 1.0e-3f) && near(shoulder, 8.0f * knee, 1.0e-5f));
+    /* The host's knee in heat units; its shoulder, or 8 times its knee. */
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.0f, 0.0f, 1.6f, 0.0f, &knee, &shoulder);
+    assert(knee == 1.6f && near(shoulder, 12.8f, 1.0e-5f));
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.0f, 0.0f, 1.6f, 6.4f, &knee, &shoulder);
+    assert(knee == 1.6f && shoulder == 6.4f);
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_ACES, 1.0f, 0.0f, 0.0f, 0.0f, 3.0f, &knee, &shoulder);
+    assert(near(knee, 0.4758f, 1.0e-3f) && shoulder == 3.0f);
+    /* BTBH_GPU_HDR_KNEE (a curve output) and BTBH_GPU_HDR_SHOULDER (a multiple) win: the diagnosis's 0.9446 is heat 1.6
+       for PBR Neutral. */
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.9446f, 4.0f, 0.5f, 2.0f, &knee, &shoulder);
+    assert(near(knee, 1.6f, 2.0e-3f) && near(shoulder, 4.0f * knee, 1.0e-5f));
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.0f, 4.0f, 1.6f, 2.0f, &knee, &shoulder);
+    assert(knee == 1.6f && near(shoulder, 6.4f, 1.0e-5f));
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.9446f, 0.0f, 0.5f, 2.0f, &knee, &shoulder);
+    assert(near(knee, 1.6f, 2.0e-3f) && shoulder == 2.0f);
+    /* The clamps; 0 stays the default. */
+    assert(btbh_hdr_clamp_highlight(0.0f, BTBH_HDR_HIGHLIGHT_KNEE_MIN, BTBH_HDR_HIGHLIGHT_KNEE_MAX) == 0.0f);
+    assert(btbh_hdr_clamp_highlight(0.01f, BTBH_HDR_HIGHLIGHT_KNEE_MIN, BTBH_HDR_HIGHLIGHT_KNEE_MAX) == 0.05f);
+    assert(btbh_hdr_clamp_highlight(5000.0f, BTBH_HDR_HIGHLIGHT_KNEE_MIN, BTBH_HDR_HIGHLIGHT_KNEE_MAX) == 1000.0f);
+    assert(btbh_hdr_clamp_highlight(1.0e9f, BTBH_HDR_HIGHLIGHT_SHOULDER_MIN, BTBH_HDR_HIGHLIGHT_SHOULDER_MAX) ==
+        10000.0f);
+
+    /* The reference's gain table, grey through v2's grade (nits = paper * the encoded HDR light). */
+    const float heats[7] = { 2.0f, 3.0f, 4.0f, 6.0f, 10.0f, 16.0f, 32.0f };
+    /* E: 250 / 800, knee 1.6, tau 6.4; G: 250 / 800, the default knee and shoulder (8 x 0.8); H: 300 / 900 (v2's
+       Highlights cap P = 3 on a 1000 peak), knee 1.6, tau 6.4. */
+    static const float want[3][7] = {
+        { 252.0f, 275.0f, 318.0f, 426.0f, 598.0f, 709.0f, 776.0f },
+        { 269.0f, 308.0f, 360.0f, 469.0f, 621.0f, 717.0f, 777.0f },
+        { 303.0f, 327.0f, 374.0f, 493.0f, 680.0f, 801.0f, 874.0f },
+    };
+    const float papers[3] = { 250.0f, 250.0f, 300.0f };
+    const float peaks[3] = { 800.0f, 800.0f, 900.0f };
+    const float host_knees[3] = { 1.6f, 0.0f, 1.6f };
+    const float host_shoulders[3] = { 6.4f, 0.0f, 6.4f };
+    float largest_error = 0.0f;
+    for (int config = 0; config < 3; ++config) {
+        btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.0f, 0.0f, host_knees[config],
+            host_shoulders[config], &knee, &shoulder);
+        assert(near(shoulder, 6.4f, 1.0e-3f));
+        const float ratio = peaks[config] / papers[config];
+        for (int index = 0; index < 7; ++index) {
+            const float grey[3] = { heats[index] / V2_EXPOSURE, heats[index] / V2_EXPOSURE, heats[index] / V2_EXPOSURE };
+            float encoded[3];
+            v2_sdr_encoded(grey, encoded);
+            const float lifted = encoded[0] * powf(btbh_hdr_gain(heats[index], ratio, knee, shoulder), 1.0f / 2.2f);
+            const float stored = btbh_hdr_half_to_float(btbh_hdr_float_to_half(lifted));
+            const float nits = papers[config] * btbh_hdr_display_light(stored);
+            largest_error = fmaxf(largest_error, fabsf(nits - want[config][index]));
+        }
+    }
+    printf("tone: configs E, G, H against the reference within %.2f nits\n", (double)largest_error);
+    assert(largest_error <= 1.0f);
+}
+
+/* The automatic peak: under Wine 1499 +- 2 (gamescope's fallback) is 800; else the report at most 1000, or 1000. */
+static void check_auto_peak(void) {
+    uint32_t source = 99u;
+    assert(btbh_hdr_auto_peak(1499.0f, 203.0f, 1, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
+    assert(btbh_hdr_auto_peak(1497.0f, 203.0f, 1, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
+    assert(btbh_hdr_auto_peak(1501.0f, 400.0f, 1, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
+    assert(btbh_hdr_auto_peak(1496.9f, 203.0f, 1, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(1501.1f, 203.0f, 1, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(1499.0f, 203.0f, 0, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(600.0f, 203.0f, 1, &source) == 600.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(1000.0f, 203.0f, 0, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(0.0f, 203.0f, 0, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
+    assert(btbh_hdr_auto_peak(150.0f, 203.0f, 1, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
+    assert(BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS == BTBH_HDR_AUTO_PEAK_CAP_NITS);
+    assert(BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS == BTBH_HDR_WINE_FALLBACK_PEAK_NITS);
+    assert(BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS == BTBH_HDR_GAMESCOPE_FALLBACK_PEAK_NITS);
+    assert(BTBH_GPU_HDR_PEAK_SETTING == 0 && BTBH_GPU_HDR_PEAK_REPORTED == 1);
+    assert(BTBH_GPU_HDR_PEAK_DEFAULT == 2 && BTBH_GPU_HDR_PEAK_WINE_FALLBACK == 3);
+}
+
+static float hsv_saturation(const float rgb[3]) {
+    const float largest = fmaxf(rgb[0], fmaxf(rgb[1], rgb[2]));
+    const float smallest = fminf(rgb[0], fminf(rgb[1], rgb[2]));
+    return largest > 0.0f ? 1.0f - smallest / largest : 0.0f;
+}
+
+/* Highlight saturation, method A. */
+static void check_saturation(void) {
+    const float ratio = 1499.0f / 203.0f;
+    float knee = 0.0f;
+    float shoulder = 0.0f;
+    /* Config A as the reference has it: phase 1's shoulder, 4 times the knee. */
+    btbh_hdr_resolve_tone(BTBH_HDR_TONEMAP_PBR_NEUTRAL, 1.0f, 0.0f, 4.0f, 0.0f, 0.0f, &knee, &shoulder);
+    assert(near(knee, 0.8f, 1.0e-3f) && near(shoulder, 3.2f, 4.0e-3f));
+
+    /* The weight: 0 at and below the knee, C1 there, toward sigma; finite for any heat. */
+    assert(btbh_hdr_saturation_weight(knee, knee, shoulder, 1.0f) == 0.0f);
+    assert(btbh_hdr_saturation_weight(0.1f, knee, shoulder, 1.0f) == 0.0f);
+    assert(btbh_hdr_saturation_weight(knee + 1.0e-3f, knee, shoulder, 1.0f) / 1.0e-3f < 1.0e-3f);
+    assert(near(btbh_hdr_saturation_weight(knee + shoulder, knee, shoulder, 0.6f), 0.3f, 1.0e-5f));
+    assert(near(btbh_hdr_saturation_weight(INFINITY, knee, shoulder, 1.0f), 1.0f, 1.0e-6f));
+
+    /* The reference's method A, desaturate-to-fit, config A (paper 203, peak 1499), v2's grade: nits per channel. */
+    typedef struct Highlight {
+        float colour[3];
+        float heat;
+        float nits[3];
+    } Highlight;
+    static const Highlight table[] = {
+        { { 1.0f, 0.35f, 0.05f }, 2.0f, { 372.0f, 160.0f, 40.0f } },
+        { { 1.0f, 0.35f, 0.05f }, 4.0f, { 1062.0f, 473.0f, 161.0f } },
+        { { 1.0f, 0.35f, 0.05f }, 10.0f, { 1499.0f, 1109.0f, 925.0f } },
+        { { 1.0f, 0.05f, 0.6f }, 2.0f, { 376.0f, 44.0f, 271.0f } },
+        { { 1.0f, 0.05f, 0.6f }, 4.0f, { 1224.0f, 176.0f, 837.0f } },
+        { { 1.0f, 0.05f, 0.6f }, 10.0f, { 1499.0f, 893.0f, 1247.0f } },
+        { { 0.05f, 0.7f, 1.0f }, 2.0f, { 37.0f, 306.0f, 373.0f } },
+        { { 0.05f, 0.7f, 1.0f }, 4.0f, { 153.0f, 816.0f, 1032.0f } },
+        { { 0.05f, 0.7f, 1.0f }, 10.0f, { 955.0f, 1332.0f, 1499.0f } },
+        { { 1.0f, 0.02f, 0.02f }, 2.0f, { 380.0f, 36.0f, 36.0f } },
+        { { 1.0f, 0.02f, 0.02f }, 4.0f, { 1342.0f, 146.0f, 146.0f } },
+        { { 1.0f, 0.02f, 0.02f }, 10.0f, { 1499.0f, 865.0f, 865.0f } },
+    };
+    float largest_error = 0.0f;
+    for (size_t row = 0u; row < sizeof(table) / sizeof(table[0]); ++row) {
+        float scene[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            scene[channel] = table[row].colour[channel] * table[row].heat / V2_EXPOSURE;
+        }
+        float encoded[3];
+        v2_sdr_encoded(scene, encoded);
+        const float heat = btbh_hdr_heat(V2_EXPOSURE, scene[0], scene[1], scene[2]);
+        assert(near(heat, table[row].heat, 1.0e-4f * table[row].heat));
+        float chroma[3];
+        btbh_hdr_scene_chroma(scene, V2_SATURATION, chroma);
+        float out[3];
+        btbh_hdr_highlight_pixel(encoded, heat, chroma, 1, ratio, knee, shoulder, 1.0f, out);
+        float light[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            light[channel] = btbh_hdr_display_light(out[channel]);
+            largest_error = fmaxf(largest_error, fabsf(203.0f * light[channel] - table[row].nits[channel]));
+            /* Fitted under P. */
+            assert(light[channel] <= ratio * (1.0f + 1.0e-5f));
+        }
+        /* Brightness kept: the luminance is phase 1's (the SDR light's times the gain), fitted or not. */
+        float phase1[3];
+        btbh_hdr_highlight_pixel(encoded, heat, chroma, 1, ratio, knee, shoulder, 0.0f, phase1);
+        float phase1_light[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            phase1_light[channel] = btbh_hdr_display_light(phase1[channel]);
+        }
+        assert(near(btbh_hdr_luminance(light), btbh_hdr_luminance(phase1_light),
+            2.0e-4f * btbh_hdr_luminance(phase1_light)));
+        /* More saturated than phase 1 (the reference's HSV S column: heat 4 goes from 0.66 to 0.85-0.89). */
+        assert(hsv_saturation(light) >= hsv_saturation(phase1_light) - 1.0e-4f);
+        if (table[row].heat == 4.0f) {
+            assert(hsv_saturation(phase1_light) < 0.70f && hsv_saturation(light) > 0.84f);
+        }
+    }
+    printf("saturation: method A against the reference's table within %.2f nits\n", (double)largest_error);
+    assert(largest_error <= 1.0f);
+
+    /* sigma 0, and any pixel at or below the knee, is phase 1's lift exactly. */
+    for (int index = 0; index < 400; ++index) {
+        const float heat = (float)index * 0.05f;
+        const float encoded[3] = { 0.9f, 0.5f, 0.2f };
+        const float chroma[3] = { 1.0f, 0.1f, 0.0f };
+        float out[3];
+        btbh_hdr_highlight_pixel(encoded, heat, chroma, 1, ratio, knee, shoulder, 0.0f, out);
+        const float lift = powf(btbh_hdr_gain(heat, ratio, knee, shoulder), 1.0f / 2.2f);
+        for (int channel = 0; channel < 3; ++channel) {
+            assert(out[channel] == encoded[channel] * lift);
+        }
+        if (heat <= knee) {
+            btbh_hdr_highlight_pixel(encoded, heat, chroma, 1, ratio, knee, shoulder, 1.0f, out);
+            for (int channel = 0; channel < 3; ++channel) {
+                assert(out[channel] == encoded[channel]);
+            }
+        }
+    }
+    /* C1 at the knee: just above it the result moves by (step)^2, not (step). */
+    {
+        const float encoded[3] = { 1.0f, 0.62f, 0.31f };
+        const float chroma[3] = { 1.0f, 0.2f, 0.0f };
+        float at[3];
+        float above[3];
+        btbh_hdr_highlight_pixel(encoded, knee, chroma, 1, ratio, knee, shoulder, 1.0f, at);
+        btbh_hdr_highlight_pixel(encoded, knee + 1.0e-2f, chroma, 1, ratio, knee, shoulder, 1.0f, above);
+        for (int channel = 0; channel < 3; ++channel) {
+            assert(fabsf(above[channel] - at[channel]) / 1.0e-2f < 0.02f);
+        }
+    }
+    /* The blend keeps the SDR light's luminance; the fit keeps luminance under P and brings the largest channel to P. */
+    {
+        const float sdr_light[3] = { 0.9f, 0.6f, 0.4f };
+        const float chroma[3] = { 1.0f, 0.05f, 0.0f };
+        float blended[3];
+        btbh_hdr_highlight_blend(sdr_light, chroma, 0.7f, blended);
+        assert(near(btbh_hdr_luminance(blended), btbh_hdr_luminance(sdr_light), 1.0e-5f));
+        assert(blended[0] > 1.0f);
+        float light[3] = { 6.0f, 0.5f, 0.2f };
+        const float luminance = btbh_hdr_luminance(light);
+        btbh_hdr_fit(light, 3.0f);
+        assert(near(fmaxf(light[0], fmaxf(light[1], light[2])), 3.0f, 1.0e-5f));
+        assert(near(btbh_hdr_luminance(light), luminance, 1.0e-5f));
+        float grey_over[3] = { 5.0f, 4.0f, 4.0f };
+        btbh_hdr_fit(grey_over, 3.0f);
+        assert(near(grey_over[0], 3.0f, 1.0e-5f) && near(grey_over[1], 2.4f, 1.0e-5f));
+        float under[3] = { 2.0f, 1.0f, 0.5f };
+        btbh_hdr_fit(under, 3.0f);
+        assert(under[0] == 2.0f && under[1] == 1.0f && under[2] == 0.5f);
+    }
+    /* The scene's hue-kept colour: the largest channel 1 at saturation 1, grey at 0, finite for infinite channels. */
+    {
+        const float scene[3] = { 4.0f, 2.0f, 1.0f };
+        float chroma[3];
+        btbh_hdr_scene_chroma(scene, 1.0f, chroma);
+        assert(near(chroma[0], 1.0f, 1.0e-6f) && near(chroma[1], 0.5f, 1.0e-6f) && near(chroma[2], 0.25f, 1.0e-6f));
+        btbh_hdr_scene_chroma(scene, 0.0f, chroma);
+        assert(near(chroma[0], chroma[1], 1.0e-6f) && near(chroma[1], chroma[2], 1.0e-6f));
+        const float hot[3] = { INFINITY, 1.0f, NAN };
+        btbh_hdr_scene_chroma(hot, 1.06f, chroma);
+        assert(isfinite(chroma[0]) && isfinite(chroma[1]) && isfinite(chroma[2]));
+        const float black[3] = { 0.0f, 0.0f, 0.0f };
+        btbh_hdr_scene_chroma(black, 1.0f, chroma);
+        assert(chroma[0] == 0.0f && chroma[1] == 0.0f && chroma[2] == 0.0f);
+    }
+    /* Huge and infinite heat with saturation: finite, under P. */
+    {
+        const float encoded[3] = { 1.0f, 0.93f, 0.84f };
+        const float chroma[3] = { 1.0f, 0.35f, 0.05f };
+        const float huge[3] = { 1.0e10f, FLT_MAX, INFINITY };
+        for (int index = 0; index < 3; ++index) {
+            float out[3];
+            btbh_hdr_highlight_pixel(encoded, huge[index], chroma, 1, ratio, knee, shoulder, 1.0f, out);
+            for (int channel = 0; channel < 3; ++channel) {
+                assert(isfinite(out[channel]) && btbh_hdr_display_light(out[channel]) <= ratio * (1.0f + 1.0e-5f));
+            }
+        }
+    }
+    /* The LUT pass's blend (btbh_hdr_lut_highlight): its grade as it is without a weight; with one, the output pass's
+       linear_to_srgb of what it writes is the blend's encoding (the output pass then applies the gain and the fit), so
+       with an identity table the LUT path is the output pass's own blend. */
+    {
+        const float graded[3] = { 0.85f, 0.42f, 0.0005f };
+        const float chroma[3] = { 1.0f, 0.3f, 0.02f };
+        float out[3];
+        btbh_hdr_lut_highlight(graded, chroma, 0.0f, out);
+        assert(out[0] == graded[0] && out[1] == graded[1] && out[2] == graded[2]);
+        btbh_hdr_lut_highlight(graded, chroma, 0.6f, out);
+        float light[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            light[channel] = btbh_hdr_display_light(btbh_hdr_linear_to_srgb(btbh_hdr_saturate(graded[channel])));
+        }
+        float blended[3];
+        btbh_hdr_highlight_blend(light, chroma, 0.6f, blended);
+        for (int channel = 0; channel < 3; ++channel) {
+            const float back = btbh_hdr_display_light(btbh_hdr_linear_to_srgb(out[channel]));
+            assert(near(back, blended[channel], 1.0e-5f * (1.0f + blended[channel])));
+        }
+        /* The output pass on it (no blend there) equals the output pass blending the SDR light itself. */
+        const float heat = knee + shoulder;
+        const float weight = btbh_hdr_saturation_weight(heat, knee, shoulder, 0.6f);
+        btbh_hdr_lut_highlight(graded, chroma, weight, out);
+        float lut_encoded[3];
+        float sdr_encoded[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            lut_encoded[channel] = btbh_hdr_linear_to_srgb(out[channel]);
+            sdr_encoded[channel] = btbh_hdr_linear_to_srgb(btbh_hdr_saturate(graded[channel]));
+        }
+        float via_lut[3];
+        float direct[3];
+        btbh_hdr_highlight_pixel(lut_encoded, heat, chroma, 0, ratio, knee, shoulder, 0.6f, via_lut);
+        btbh_hdr_highlight_pixel(sdr_encoded, heat, chroma, 1, ratio, knee, shoulder, 0.6f, direct);
+        for (int channel = 0; channel < 3; ++channel) {
+            assert(near(via_lut[channel], direct[channel], 1.0e-5f * (1.0f + direct[channel])));
+        }
+        /* The inverse encoding round-trips at and above 0. */
+        for (int index = 0; index <= 300; ++index) {
+            const float v = (float)index / 100.0f;
+            assert(near(btbh_hdr_linear_to_srgb(btbh_hdr_srgb_to_linear(v)), v, 2.0e-6f * (1.0f + v)));
+        }
+    }
+}
+
 static void check_layout(void) {
 #if UINTPTR_MAX == 0xffffffffffffffffu
     assert(sizeof(BTBHGPUWindowHDRSettings) == 32u);
@@ -181,7 +546,12 @@ static void check_layout(void) {
     assert(offsetof(BTBHGPUWindowHDRSettings, flags) == 2u);
     assert(offsetof(BTBHGPUWindowHDRSettings, paper_white_nits) == 4u);
     assert(offsetof(BTBHGPUWindowHDRSettings, peak_nits) == 8u);
-    assert(offsetof(BTBHGPUWindowHDRSettings, reserved) == 12u);
+    /* 0.21.0: the highlight controls in what were the first three reserved words. */
+    assert(offsetof(BTBHGPUWindowHDRSettings, highlight_knee) == 12u);
+    assert(offsetof(BTBHGPUWindowHDRSettings, highlight_shoulder) == 16u);
+    assert(offsetof(BTBHGPUWindowHDRSettings, highlight_saturation) == 20u);
+    assert(offsetof(BTBHGPUWindowHDRSettings, reserved) == 24u);
+    assert(sizeof(((BTBHGPUWindowHDRSettings *)0)->reserved) == 8u);
     assert(sizeof(BTBHGPUWindowHDRState) == 224u);
     assert(offsetof(BTBHGPUWindowHDRState, serial) == 0u);
     assert(offsetof(BTBHGPUWindowHDRState, composition) == 4u);
@@ -210,10 +580,16 @@ static void check_layout(void) {
     /* 0.19.1: change_cause and overrides in what was the first reserved word; the state keeps its 224 bytes. */
     assert(offsetof(BTBHGPUWindowHDRState, change_cause) == 76u);
     assert(offsetof(BTBHGPUWindowHDRState, overrides) == 77u);
-    assert(offsetof(BTBHGPUWindowHDRState, change_reserved) == 78u);
-    assert(sizeof(((BTBHGPUWindowHDRState *)0)->change_reserved) == 2u);
-    assert(offsetof(BTBHGPUWindowHDRState, reserved) == 80u);
-    assert(sizeof(((BTBHGPUWindowHDRState *)0)->reserved) == 16u);
+    /* 0.21.0: peak_source in what was change_reserved[0]; the highlight controls in use in the first three reserved
+       words. */
+    assert(offsetof(BTBHGPUWindowHDRState, peak_source) == 78u);
+    assert(offsetof(BTBHGPUWindowHDRState, change_reserved) == 79u);
+    assert(sizeof(((BTBHGPUWindowHDRState *)0)->change_reserved) == 1u);
+    assert(offsetof(BTBHGPUWindowHDRState, highlight_knee) == 80u);
+    assert(offsetof(BTBHGPUWindowHDRState, highlight_shoulder) == 84u);
+    assert(offsetof(BTBHGPUWindowHDRState, highlight_saturation) == 88u);
+    assert(offsetof(BTBHGPUWindowHDRState, reserved) == 92u);
+    assert(sizeof(((BTBHGPUWindowHDRState *)0)->reserved) == 4u);
     assert(offsetof(BTBHGPUWindowHDRState, message) == 96u);
     /* 0.19.1: btbh_gpu_texture_info's struct. */
     assert(sizeof(BTBHGPUTextureInfo) == 32u);
@@ -235,9 +611,12 @@ static void check_layout(void) {
     assert(BTBH_GPU_HDR_CAUSE_CLAIM == 0 && BTBH_GPU_HDR_CAUSE_HOST == 1 && BTBH_GPU_HDR_CAUSE_SYSTEM == 2);
     assert(BTBH_GPU_HDR_CAUSE_FALLBACK == 3 && BTBH_GPU_HDR_CAUSE_RECHECK == 4);
     assert(BTBH_GPU_HDR_OVERRIDE_MODE == 1u && BTBH_GPU_HDR_OVERRIDE_NITS == 2u);
-    assert(BTBH_GPU_HDR_OVERRIDE_SIMULATE == 4u);
+    assert(BTBH_GPU_HDR_OVERRIDE_SIMULATE == 4u && BTBH_GPU_HDR_OVERRIDE_TONE == 8u);
 #if !defined(BTBH_GPU_HAS_HDR_CHANGE_CAUSE)
 #error "BTBH_GPU_HAS_HDR_CHANGE_CAUSE"
+#endif
+#if !defined(BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS)
+#error "BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS"
 #endif
 }
 
@@ -248,6 +627,9 @@ int main(void) {
     check_encode();
     check_fold();
     check_halves();
+    check_tone();
+    check_auto_peak();
+    check_saturation();
     check_layout();
     printf("hdr test passed\n");
     return 0;

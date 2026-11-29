@@ -3,6 +3,8 @@
 #include "btbh_gpu_sdf_terrain_internal.h"
 
 #include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -679,6 +681,16 @@ static const char *btbh_gpu_hdr_cause_name(uint8_t cause) {
     }
 }
 
+static const char *btbh_gpu_hdr_peak_source_name(uint8_t source) {
+    switch (source) {
+        case BTBH_GPU_HDR_PEAK_SETTING: return "setting";
+        case BTBH_GPU_HDR_PEAK_REPORTED: return "reported";
+        case BTBH_GPU_HDR_PEAK_DEFAULT: return "default";
+        case BTBH_GPU_HDR_PEAK_WINE_FALLBACK: return "wine_fallback";
+        default: return "?";
+    }
+}
+
 /* SDL's colour space for a composition, by its own tables (SDL_gpu_vulkan.c:258-263, SDL_gpu_metal.m:4596-4602). */
 static const char *btbh_gpu_hdr_colorspace_name(BTBHGPUSwapchainComposition composition) {
 #if defined(__APPLE__)
@@ -771,11 +783,12 @@ static void btbh_gpu_hdr_read_switches(BTBHGPUWindow *window) {
         const float value = (float)SDL_atof(knee);
         window->hdr_knee_override = value > 0.0f && value < 1.0f ? value : 0.0f;
     }
-    window->hdr_shoulder_scale = BTBH_HDR_SHOULDER_SCALE;
+    /* (0.21.0: 0 when unset, so that the host's highlight_shoulder, or the default of 8 times the knee, applies.) */
+    window->hdr_shoulder_override = 0.0f;
     const char *shoulder = SDL_getenv("BTBH_GPU_HDR_SHOULDER");
     if (shoulder != NULL) {
         const float value = (float)SDL_atof(shoulder);
-        window->hdr_shoulder_scale = value > 0.0f ? value : BTBH_HDR_SHOULDER_SCALE;
+        window->hdr_shoulder_override = value > 0.0f && value <= 1.0e6f ? value : 0.0f;
     }
     window->under_wine = btbh_gpu_hdr_detect_wine();
 }
@@ -817,9 +830,11 @@ static void btbh_gpu_hdr_query(BTBHGPUWindow *window, BTBHGPUWindowHDRState *sta
         /* (A test may make the simulated display report SDR: hdr_simulate_os_sdr.) */
         state->os_hdr_enabled = window->hdr_simulate_os_sdr ? 0u : 1u;
         state->sdr_white_level = BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS / BTBH_HDR_SCRGB_NITS;
+        /* (A test may make it report another peak, hdr_simulate_peak: the automatic peak's rule.) */
         state->hdr_headroom = window->hdr_simulate_os_sdr
             ? 1.0f
-            : BTBH_GPU_HDR_DEFAULT_PEAK_NITS / BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS;
+            : (window->hdr_simulate_peak > 0.0f ? window->hdr_simulate_peak : BTBH_GPU_HDR_DEFAULT_PEAK_NITS) /
+                BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS;
         state->supported[SDL_GPU_SWAPCHAINCOMPOSITION_HDR_EXTENDED_LINEAR] =
             window->hdr_simulate == (uint8_t)BTBH_GPU_SWAPCHAIN_HDR_EXTENDED_LINEAR ? 1u : 0u;
         state->supported[SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084] =
@@ -896,7 +911,55 @@ static BTBHGPUSwapchainComposition btbh_gpu_hdr_target(
     return BTBH_GPU_SWAPCHAIN_SDR;
 }
 
-/* The nits in use: the settings' (or BTBH_GPU_HDR_NITS), their defaults and clamps; P the peak over paper white. */
+/* 0.21.0: the public numbers are the CPU reference's (whole numbers: an integer constant expression casts them), and the
+   HDR structs keep their sizes, the new fields at the offsets the header names (64-bit). */
+SDL_COMPILE_TIME_ASSERT(
+    btbh_gpu_hdr_auto_peak_cap,
+    (int)BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS == (int)BTBH_HDR_AUTO_PEAK_CAP_NITS
+);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_default_peak, (int)BTBH_GPU_HDR_DEFAULT_PEAK_NITS == (int)BTBH_HDR_DEFAULT_PEAK_NITS);
+SDL_COMPILE_TIME_ASSERT(
+    btbh_gpu_hdr_gamescope_peak,
+    (int)BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS == (int)BTBH_HDR_GAMESCOPE_FALLBACK_PEAK_NITS
+);
+SDL_COMPILE_TIME_ASSERT(
+    btbh_gpu_hdr_wine_peak,
+    (int)BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS == (int)BTBH_HDR_WINE_FALLBACK_PEAK_NITS
+);
+SDL_COMPILE_TIME_ASSERT(
+    btbh_gpu_hdr_shoulder_scale,
+    (int)BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE == (int)BTBH_HDR_SHOULDER_SCALE
+);
+#if UINTPTR_MAX == 0xffffffffffffffffu
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_settings_size, sizeof(BTBHGPUWindowHDRSettings) == 32u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_settings_peak, offsetof(BTBHGPUWindowHDRSettings, peak_nits) == 8u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_settings_knee, offsetof(BTBHGPUWindowHDRSettings, highlight_knee) == 12u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_settings_shoulder, offsetof(BTBHGPUWindowHDRSettings, highlight_shoulder) == 16u);
+SDL_COMPILE_TIME_ASSERT(
+    btbh_gpu_hdr_settings_saturation,
+    offsetof(BTBHGPUWindowHDRSettings, highlight_saturation) == 20u
+);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_settings_reserved, offsetof(BTBHGPUWindowHDRSettings, reserved) == 24u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_size, sizeof(BTBHGPUWindowHDRState) == 224u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_overrides, offsetof(BTBHGPUWindowHDRState, overrides) == 77u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_peak_source, offsetof(BTBHGPUWindowHDRState, peak_source) == 78u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_change_reserved, offsetof(BTBHGPUWindowHDRState, change_reserved) == 79u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_knee, offsetof(BTBHGPUWindowHDRState, highlight_knee) == 80u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_shoulder, offsetof(BTBHGPUWindowHDRState, highlight_shoulder) == 84u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_saturation, offsetof(BTBHGPUWindowHDRState, highlight_saturation) == 88u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_reserved, offsetof(BTBHGPUWindowHDRState, reserved) == 92u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_hdr_state_message, offsetof(BTBHGPUWindowHDRState, message) == 96u);
+#endif
+SDL_COMPILE_TIME_ASSERT(
+    btbh_gpu_hdr_peak_sources,
+    BTBH_GPU_HDR_PEAK_SETTING == BTBH_HDR_PEAK_SETTING && BTBH_GPU_HDR_PEAK_REPORTED == BTBH_HDR_PEAK_REPORTED &&
+        BTBH_GPU_HDR_PEAK_DEFAULT == BTBH_HDR_PEAK_DEFAULT &&
+        BTBH_GPU_HDR_PEAK_WINE_FALLBACK == BTBH_HDR_PEAK_WINE_FALLBACK
+);
+
+/* The nits in use: the settings' (or BTBH_GPU_HDR_NITS), their defaults and clamps; P the peak over paper white. The
+   peak's default (0.21.0) is the automatic peak (btbh_hdr_auto_peak): the reported peak at most 1000, or under Wine
+   gamescope's EDID fallback (1499) as 800; peak_source says which. */
 static void btbh_gpu_hdr_resolve_nits(const BTBHGPUWindow *window, BTBHGPUWindowHDRState *state) {
     float paper = window->hdr_override_paper_white > 0.0f
         ? window->hdr_override_paper_white
@@ -906,17 +969,70 @@ static void btbh_gpu_hdr_resolve_nits(const BTBHGPUWindow *window, BTBHGPUWindow
     }
     paper = paper < 80.0f ? 80.0f : (paper > 1000.0f ? 1000.0f : paper);
     float peak = window->hdr_override_peak > 0.0f ? window->hdr_override_peak : window->hdr_settings.peak_nits;
+    uint32_t source = BTBH_HDR_PEAK_SETTING;
     if (!(peak > 0.0f)) {
-        peak = state->display_peak_nits > paper ? state->display_peak_nits : BTBH_GPU_HDR_DEFAULT_PEAK_NITS;
+        peak = btbh_hdr_auto_peak(state->display_peak_nits, paper, state->under_wine != 0u ? 1 : 0, &source);
     }
     peak = peak < paper ? paper : (peak > 10000.0f ? 10000.0f : peak);
     state->paper_white_nits = paper;
     state->peak_nits = peak;
+    state->peak_source = (uint8_t)source;
     float ratio = peak / paper;
     if (state->relative_luminance != 0u && state->hdr_headroom > 1.0f && ratio > state->hdr_headroom) {
         ratio = state->hdr_headroom;
     }
     state->highlight_ratio = window->hdr_active ? (ratio > 1.0f ? ratio : 1.0f) : 1.0f;
+}
+
+/* The settings' highlight controls (0.21.0), clamped (0 stays 0: the default). */
+static float btbh_gpu_hdr_setting_knee(const BTBHGPUWindow *window) {
+    return btbh_hdr_clamp_highlight(
+        window->hdr_settings.highlight_knee,
+        BTBH_HDR_HIGHLIGHT_KNEE_MIN,
+        BTBH_HDR_HIGHLIGHT_KNEE_MAX
+    );
+}
+
+static float btbh_gpu_hdr_setting_shoulder(const BTBHGPUWindow *window) {
+    return btbh_hdr_clamp_highlight(
+        window->hdr_settings.highlight_shoulder,
+        BTBH_HDR_HIGHLIGHT_SHOULDER_MIN,
+        BTBH_HDR_HIGHLIGHT_SHOULDER_MAX
+    );
+}
+
+static float btbh_gpu_hdr_setting_saturation(const BTBHGPUWindow *window) {
+    const float value = window->hdr_settings.highlight_saturation;
+    return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
+}
+
+/* The highlight knee, shoulder and saturation in use (0.21.0), as the next frame's gain takes them
+   (btbh_hdr_resolve_tone). A knee from the tone mapper (no host knee, or BTBH_GPU_HDR_KNEE) is the latest scene
+   present's tone mapper's: 0 before any, and so is a default shoulder, which is 8 times it. */
+static void btbh_gpu_hdr_resolve_highlights(const BTBHGPUWindow *window, BTBHGPUWindowHDRState *state) {
+    const float host_knee = btbh_gpu_hdr_setting_knee(window);
+    const float host_shoulder = btbh_gpu_hdr_setting_shoulder(window);
+    const bool knee_from_curve = window->hdr_knee_override > 0.0f || !(host_knee > 0.0f);
+    float knee = 0.0f;
+    float shoulder = 0.0f;
+    if (!knee_from_curve || window->hdr_scene_tone_known) {
+        btbh_hdr_resolve_tone(
+            window->hdr_scene_tonemap_mode,
+            window->hdr_scene_tonemap_white,
+            window->hdr_knee_override,
+            window->hdr_shoulder_override,
+            host_knee,
+            host_shoulder,
+            &knee,
+            &shoulder
+        );
+    } else if (window->hdr_shoulder_override <= 0.0f && host_shoulder > 0.0f) {
+        /* (The knee waits for a scene's tone mapper; the host's own shoulder doesn't.) */
+        shoulder = host_shoulder;
+    }
+    state->highlight_knee = knee;
+    state->highlight_shoulder = shoulder;
+    state->highlight_saturation = btbh_gpu_hdr_setting_saturation(window);
 }
 
 /* The whole state: SDL's answers (queried when `query`), the composition in use, the fallback. */
@@ -938,6 +1054,16 @@ static void btbh_gpu_hdr_fill(BTBHGPUWindow *window, bool query) {
     state->frame_format = window->hdr_active ? BTBH_GPU_TEXTURE_FORMAT_RGBA16_FLOAT : window->swapchain_format;
     state->metadata_set = 0u;
     btbh_gpu_hdr_resolve_nits(window, state);
+    if (state->peak_source == BTBH_GPU_HDR_PEAK_WINE_FALLBACK && !window->hdr_wine_peak_logged) {
+        /* (0.21.0: logged once a window, with or without BTBH_GPU_HDR_LOG: the line's peak_source says it too.) */
+        window->hdr_wine_peak_logged = true;
+        SDL_Log(
+            "BTBH_GPU_HDR peak: the display reports %.0f nits under Wine, gamescope's fallback for an EDID with no peak "
+            "(the TV is told 799): the automatic peak is %.0f (fallback)",
+            (double)state->display_peak_nits,
+            (double)BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS
+        );
+    }
     state->switch_count = window->hdr_switch_count;
     state->last_switch_milliseconds = window->hdr_last_switch_milliseconds;
     /* (0.19.1: the latest change's cause, which btbh_gpu_hdr_announce and the poll set; and the debug switches.) */
@@ -945,8 +1071,10 @@ static void btbh_gpu_hdr_fill(BTBHGPUWindow *window, bool query) {
     state->overrides = (uint8_t)(
         (window->hdr_override_mode >= 0 ? BTBH_GPU_HDR_OVERRIDE_MODE : 0u) |
         (window->hdr_override_paper_white > 0.0f ? BTBH_GPU_HDR_OVERRIDE_NITS : 0u) |
-        (window->hdr_simulate != 0u ? BTBH_GPU_HDR_OVERRIDE_SIMULATE : 0u)
+        (window->hdr_simulate != 0u ? BTBH_GPU_HDR_OVERRIDE_SIMULATE : 0u) |
+        (window->hdr_knee_override > 0.0f || window->hdr_shoulder_override > 0.0f ? BTBH_GPU_HDR_OVERRIDE_TONE : 0u)
     );
+    btbh_gpu_hdr_resolve_highlights(window, state);
     uint8_t fallback = BTBH_GPU_HDR_FALLBACK_NONE;
     if (state->mode != BTBH_GPU_HDR_MODE_OFF && !window->hdr_active) {
         if (window->hdr_sticky_fallback != BTBH_GPU_HDR_FALLBACK_NONE) {
@@ -1015,8 +1143,8 @@ uint32_t btbh_gpu_window_hdr_describe(
     }
     char overrides[32];
     overrides[0] = '\0';
-    static const char *const override_names[3] = { "mode", "nits", "simulate" };
-    for (uint32_t bit = 0u; bit < 3u; ++bit) {
+    static const char *const override_names[4] = { "mode", "nits", "simulate", "tone" };
+    for (uint32_t bit = 0u; bit < 4u; ++bit) {
         if ((state->overrides & (1u << bit)) != 0u) {
             if (overrides[0] != '\0') {
                 (void)SDL_strlcat(overrides, ",", sizeof(overrides));
@@ -1024,13 +1152,26 @@ uint32_t btbh_gpu_window_hdr_describe(
             (void)SDL_strlcat(overrides, override_names[bit], sizeof(overrides));
         }
     }
+    /* (0.21.0: the highlight controls in use; a knee or shoulder still waiting for a scene's tone mapper reads auto.) */
+    char knee[16];
+    char tau[16];
+    if (state->highlight_knee > 0.0f) {
+        (void)snprintf(knee, sizeof(knee), "%.3f", (double)state->highlight_knee);
+    } else {
+        (void)snprintf(knee, sizeof(knee), "%s", "auto");
+    }
+    if (state->highlight_shoulder > 0.0f) {
+        (void)snprintf(tau, sizeof(tau), "%.3f", (double)state->highlight_shoulder);
+    } else {
+        (void)snprintf(tau, sizeof(tau), "%s", "auto");
+    }
     const int written = snprintf(
         buffer,
         capacity,
         "BTBH_GPU_HDR event=%s serial=%u cause=%s overrides=%s gpu=%s wine=%u simulate=%s display=%u '%s' os_hdr=%u "
         "sdr_white=%.3f (%.0f nits) headroom=%.3f peak_reported=%.0f supported=%s available=%u mode=%s composition=%s "
-        "swapchain=%s colorspace=%s frame=%s target=%s paper=%.0f peak=%.0f P=%.2f metadata=%u%s fallback=%s%s "
-        "switch_ms=%.1f",
+        "swapchain=%s colorspace=%s frame=%s target=%s paper=%.0f peak=%.0f peak_source=%s P=%.2f knee=%s tau=%s "
+        "hsat=%.2f metadata=%u%s fallback=%s%s switch_ms=%.1f",
         window->hdr_event[0] != '\0' ? window->hdr_event : "state",
         (unsigned)state->serial,
         /* (0.19.1: before the display's name and the reason, whose lengths vary, so a long reason never cuts them.) */
@@ -1058,7 +1199,11 @@ uint32_t btbh_gpu_window_hdr_describe(
         btbh_gpu_hdr_format_name(state->target_format),
         (double)state->paper_white_nits,
         (double)state->peak_nits,
+        btbh_gpu_hdr_peak_source_name(state->peak_source),
         (double)state->highlight_ratio,
+        knee,
+        tau,
+        (double)state->highlight_saturation,
         (unsigned)state->metadata_set,
         state->metadata_set != 0u ? "" : " (SDL 3.4.2 has no call)",
         btbh_gpu_hdr_fallback_name(state->fallback),
@@ -1192,6 +1337,10 @@ static void btbh_gpu_hdr_latch_frame(BTBHGPUWindow *window) {
     window->hdr_frame_linear_scale = state->relative_luminance != 0u
         ? 1.0f
         : window->hdr_frame_paper_white / BTBH_HDR_SCRGB_NITS;
+    /* (0.21.0: the host's highlight controls, like the nits: a change reaches the next frame.) */
+    window->hdr_frame_highlight_knee = btbh_gpu_hdr_setting_knee(window);
+    window->hdr_frame_highlight_shoulder = btbh_gpu_hdr_setting_shoulder(window);
+    window->hdr_frame_highlight_saturation = state->highlight_saturation;
 }
 
 /* Fills the state again (asking SDL when `query`); true when what it reports changed. The serial is kept: the caller
@@ -1200,7 +1349,12 @@ static bool btbh_gpu_hdr_refill(BTBHGPUWindow *window, bool query) {
     const BTBHGPUWindowHDRState before = window->hdr_state;
     btbh_gpu_hdr_fill(window, query);
     window->hdr_state.serial = before.serial;
-    return memcmp(&before, &window->hdr_state, sizeof(before)) != 0;
+    /* (0.21.0: a knee and shoulder from the tone mapper follow the latest scene present's, which isn't a change of what
+       SDL reports; the host's own come through set_hdr, which announces them.) */
+    BTBHGPUWindowHDRState compared = window->hdr_state;
+    compared.highlight_knee = before.highlight_knee;
+    compared.highlight_shoulder = before.highlight_shoulder;
+    return memcmp(&before, &compared, sizeof(before)) != 0;
 }
 
 /* At the claim: the SDR format kept, the switches read, the state filled; a mode forced by BTBH_GPU_HDR taken. */
@@ -1254,6 +1408,11 @@ static bool btbh_gpu_hdr_finite_nits(float value) {
     return value >= 0.0f && value <= 1.0e30f;
 }
 
+/* A highlight control (0.21.0): finite and not below 0, as the nits. */
+static bool btbh_gpu_hdr_finite_highlight(float value) {
+    return value >= 0.0f && value <= 1.0e30f;
+}
+
 BTBHGPUResult btbh_gpu_window_set_hdr(
     BTBHGPUWindow *window,
     const BTBHGPUWindowHDRSettings *settings,
@@ -1268,7 +1427,7 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
         return BTBH_GPU_INVALID_ARGUMENT;
     }
     bool reserved_clear = settings->flags == 0u;
-    for (uint32_t index = 0u; index < 5u; ++index) {
+    for (uint32_t index = 0u; index < sizeof(settings->reserved) / sizeof(settings->reserved[0]); ++index) {
         reserved_clear = reserved_clear && settings->reserved[index] == 0u;
     }
     const char *refusal = NULL;
@@ -1283,6 +1442,10 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
     } else if (!btbh_gpu_hdr_finite_nits(settings->paper_white_nits) ||
                !btbh_gpu_hdr_finite_nits(settings->peak_nits)) {
         refusal = "Nits must be finite and not below 0";
+    } else if (!btbh_gpu_hdr_finite_highlight(settings->highlight_knee) ||
+               !btbh_gpu_hdr_finite_highlight(settings->highlight_shoulder) ||
+               !btbh_gpu_hdr_finite_highlight(settings->highlight_saturation)) {
+        refusal = "Highlight controls must be finite and not below 0";
     } else if ((settings->mode != window->hdr_settings.mode ||
                 settings->composition != window->hdr_settings.composition) &&
                (window->pending_command != NULL || window->pending_scene_ready)) {
@@ -1295,9 +1458,13 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
     }
     const bool switch_asked =
         settings->mode != window->hdr_settings.mode || settings->composition != window->hdr_settings.composition;
+    /* (0.21.0: the highlight controls take effect as the nits do.) */
     const bool nits_changed =
         settings->paper_white_nits != window->hdr_settings.paper_white_nits ||
-        settings->peak_nits != window->hdr_settings.peak_nits;
+        settings->peak_nits != window->hdr_settings.peak_nits ||
+        settings->highlight_knee != window->hdr_settings.highlight_knee ||
+        settings->highlight_shoulder != window->hdr_settings.highlight_shoulder ||
+        settings->highlight_saturation != window->hdr_settings.highlight_saturation;
     window->hdr_settings = *settings;
     bool encode_fell_back = false;
     if (switch_asked) {

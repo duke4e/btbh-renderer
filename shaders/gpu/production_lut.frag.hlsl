@@ -30,6 +30,17 @@ cbuffer PostUniforms : register(b0, space3)
     float4x4 inverse_view_projection;
     float projection_scale_y;
     float saturation;
+#if BTBH_HDR_OUTPUT
+    // BTBHGPUPostUniforms' tail (unused here), then BTBHGPUPostHDRUniforms' two vectors (production_hdr.hlsli): the
+    // highlight saturation blends here, before the table's grade is lost.
+    float2 hdr_unused_ssr_options;
+    float4x4 hdr_unused_view_projection;
+    float4 hdr_unused_ssr_controls;
+    float4 hdr_unused_ao_controls;
+    float4 hdr_unused_ssr_hit_options;
+    float4 hdr_tone;
+    float4 hdr_misc;
+#endif
 };
 
 struct FragmentInput
@@ -91,11 +102,70 @@ float3 post_lut(float2 uv)
     return grade_lut(scene_sample(uv));
 }
 
+#if BTBH_HDR_OUTPUT
+// grade_lut's table on a value already prepared (linear display colour, 0-1): the second sample, for the highlight's
+// hue-kept colour. Keep the two the same.
+float3 grade_lut_prepared(float3 prepared)
+{
+    const float lut_size = 64.0f;
+    const float tiles_per_row = 8.0f;
+    const float texture_size = 512.0f;
+    const float3 raw = saturate(pow(max(prepared, 0.0f), 1.0f / 2.2f));
+    const float blue_index = raw.b * (lut_size - 1.0f);
+    const float lower_index = floor(blue_index);
+    const float upper_index = min(lut_size - 1.0f, lower_index + 1.0f);
+    const float2 lower_tile = float2(
+        fmod(lower_index, tiles_per_row),
+        floor(lower_index / tiles_per_row)
+    );
+    const float2 upper_tile = float2(
+        fmod(upper_index, tiles_per_row),
+        floor(upper_index / tiles_per_row)
+    );
+    const float2 tile_size = 1.0f / tiles_per_row;
+    const float2 texel = 0.5f / texture_size;
+    const float2 sample_uv =
+        texel + raw.rg * ((lut_size - 1.0f) / texture_size);
+    const float3 lower = lut_texture.Sample(
+        lut_sampler,
+        lower_tile * tile_size + sample_uv
+    ).rgb;
+    const float3 upper = lut_texture.Sample(
+        lut_sampler,
+        upper_tile * tile_size + sample_uv
+    ).rgb;
+    return pow(
+        max(lerp(lower, upper, frac(blue_index)), 0.0f),
+        2.2f
+    );
+}
+
+// The grade, with the scene's heat in alpha for the output pass. With highlight saturation (RFC 0017 phase 2) a pixel
+// past the knee is blended here, where the table can grade the scene's own hue-kept colour too: Y_s u (production_hdr's
+// btbh_hdr_highlight_blend) written as the value whose output encoding is its, which can pass 1 (RGBA16F); the output
+// pass applies the gain and fits it under P. Reinhard's LUT input is the scene itself: the output pass blends then.
+float4 lut_hdr(float3 scene_value)
+{
+    const float heat = btbh_hdr_heat(scene_value, exposure);
+    const float3 graded = grade_lut(scene_value);
+    const float weight = tonemap_mode != BTBH_TONEMAP_REINHARD
+        ? btbh_hdr_saturation_weight(heat, hdr_tone, hdr_misc.y)
+        : 0.0f;
+    if (!(weight > 0.0f))
+    {
+        return float4(graded, heat);
+    }
+    const float3 chroma = grade_lut_prepared(btbh_hdr_scene_chroma(scene_value, saturation));
+    const float3 sdr_light = pow(btbh_hdr_linear_to_srgb(saturate(graded)), BTBH_HDR_DISPLAY_GAMMA);
+    const float3 blended = btbh_hdr_highlight_blend(sdr_light, chroma, weight);
+    return float4(btbh_hdr_srgb_to_linear(pow(blended, 1.0f / BTBH_HDR_DISPLAY_GAMMA)), heat);
+}
+#endif
+
 float4 main(FragmentInput input) : SV_Target0
 {
 #if BTBH_HDR_OUTPUT
-    const float3 scene_value = scene_sample(input.texture_coordinate);
-    return float4(grade_lut(scene_value), btbh_hdr_heat(scene_value, exposure));
+    return lut_hdr(scene_sample(input.texture_coordinate));
 #else
     return float4(post_lut(input.texture_coordinate), 1.0f);
 #endif

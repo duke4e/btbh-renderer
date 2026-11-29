@@ -73,22 +73,35 @@ float3 output_color(float3 color, float2 fragment_coordinate)
 }
 
 #if BTBH_HDR_OUTPUT
-// The SDR result before its dither, lifted by the highlight gain. The heat comes from the LUT pass's alpha when it
-// graded the scene (it is the last pass to see the scene's values), else from the input.
+// The SDR result before its dither, lifted by the highlight gain (production_hdr.hlsli's btbh_hdr_highlight). The heat
+// comes from the LUT pass's alpha when it graded the scene (it is the last pass to see the scene's values), else from
+// the input. With highlight saturation, a lifted pixel's colour moves toward the scene's: here from the input, or, after
+// the LUT pass's grade (PBR Neutral, ACES), as that pass blended it, taken unclamped (it can pass 1).
 float4 output_color_hdr(float4 scene_value)
 {
-    const float3 encoded = linear_to_srgb(btbh_tone_map_for_output(
-        scene_value.rgb,
-        tonemap_mode,
-        tonemap_white,
-        lut_enabled,
-        exposure,
-        contrast,
-        saturation
-    ));
     const float heat = lut_enabled != 0u ? scene_value.a : btbh_hdr_heat(scene_value.rgb, exposure);
+    const bool graded = lut_enabled != 0u && tonemap_mode != BTBH_TONEMAP_REINHARD;
+    const float3 mapped = graded && btbh_hdr_saturation_weight(heat, hdr_tone, hdr_misc.y) > 0.0f
+        ? max(scene_value.rgb, 0.0f)
+        : btbh_tone_map_for_output(
+            scene_value.rgb,
+            tonemap_mode,
+            tonemap_white,
+            lut_enabled,
+            exposure,
+            contrast,
+            saturation
+        );
     return float4(
-        btbh_hdr_lift(encoded, btbh_hdr_gain(heat, hdr_tone)),
+        btbh_hdr_highlight(
+            linear_to_srgb(mapped),
+            heat,
+            scene_value.rgb,
+            saturation,
+            !graded,
+            hdr_tone,
+            hdr_misc.y
+        ),
         hdr_misc.x != 0.0f ? heat : 1.0f
     );
 }

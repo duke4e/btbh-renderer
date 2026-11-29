@@ -305,20 +305,33 @@ float4 post_tilt_shift_hdr(float2 uv)
     return accumulated / max(weight_sum, 0.00001f);
 }
 
+// production_post.frag.hlsl's output_color_hdr on the blurred value (the heat, or the LUT pass's, blurred with it).
 float4 output_color_hdr(float4 blurred)
 {
-    const float3 encoded = linear_to_srgb(btbh_tone_map_for_output(
-        quantize_half3(blurred.rgb),
-        tonemap_mode,
-        tonemap_white,
-        lut_enabled,
-        exposure,
-        contrast,
-        saturation
-    ));
+    const float3 stored = quantize_half3(blurred.rgb);
     const float heat = lut_enabled != 0u ? blurred.a : btbh_hdr_heat(blurred.rgb, exposure);
+    const bool graded = lut_enabled != 0u && tonemap_mode != BTBH_TONEMAP_REINHARD;
+    const float3 mapped = graded && btbh_hdr_saturation_weight(heat, hdr_tone, hdr_misc.y) > 0.0f
+        ? max(stored, 0.0f)
+        : btbh_tone_map_for_output(
+            stored,
+            tonemap_mode,
+            tonemap_white,
+            lut_enabled,
+            exposure,
+            contrast,
+            saturation
+        );
     return float4(
-        btbh_hdr_lift(encoded, btbh_hdr_gain(heat, hdr_tone)),
+        btbh_hdr_highlight(
+            linear_to_srgb(mapped),
+            heat,
+            stored,
+            saturation,
+            !graded,
+            hdr_tone,
+            hdr_misc.y
+        ),
         hdr_misc.x != 0.0f ? heat : 1.0f
     );
 }
