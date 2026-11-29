@@ -650,11 +650,16 @@ void btbh_gpu_scene_set_prepass_test_offset(float clip_x);
 
 /* 0.23.0, test-only (btbh_gpu_scene.c): with zero_map, makes a 4 x 4 depth texture on the window's device, cleared to
    0, and binds it at the model shaders' slot 8 (the sun map's comparison binding: SOFT's and TENT_PCF's taps) in every
-   scene pass, of every window on that device, until a call without zero_map releases it. Every comparison tap then
-   fails: a frame drawn through the taps is fully shadowed, one drawn through TENT's gathers (slot 5) unchanged, so
-   btbh_gpu_scene_shadow_pcf_smoke proves which path drew. False when the texture can't be made or cleared (nothing
-   set). Not thread-safe, not in the public header. */
+   scene pass of every window on that device (another device's passes bind their sun maps), until a call without
+   zero_map, or that device's shutdown, releases it (a call with zero_map replaces one set before, on any device). Every
+   comparison tap whose reference is above 0 then fails (one at or below 0, a receiver at the light's near plane, still
+   passes LESS_OR_EQUAL): a frame drawn through the taps is fully shadowed, one drawn through TENT's gathers (slot 5)
+   unchanged, so btbh_gpu_scene_shadow_pcf_smoke proves which path drew. False when the texture can't be made or
+   cleared (nothing set). Not thread-safe, not in the public header. */
 bool btbh_gpu_scene_set_shadow_compare_test(BTBHGPUWindow *window, bool zero_map);
+/* (btbh_gpu_device_shutdown, before it destroys `device`: the hook's texture released if it was made on `device`;
+   NULL releases it whatever its device.) */
+void btbh_gpu_scene_release_shadow_compare_test(SDL_GPUDevice *device);
 
 /* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL
    (also NULL for a batch without the bit): drawn in the transparent or refraction pass, depth_compare other than LESS,

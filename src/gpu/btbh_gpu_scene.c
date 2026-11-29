@@ -10303,18 +10303,31 @@ void btbh_gpu_scene_set_prepass_test_offset(float clip_x) {
 
 /* 0.23.0, test-only (btbh_gpu_internal.h): a 4 x 4 depth texture cleared to 0, which the scene pass binds at the model
    shaders' slot 8 (the sun map's comparison binding, which SOFT and TENT_PCF read) in place of the sun map while it is
-   set; NULL, the default, binds the sun map. With it every comparison tap fails, so a frame drawn through the taps is
+   set, in the passes of the device it was made on only (btbh_gpu_scene_shadow_compare_test_texture); NULL, the
+   default, binds the sun map. With it every comparison tap whose reference is above 0 fails (a receiver at the light's
+   near plane, with a reference at or below 0, would still pass LESS_OR_EQUAL), so a frame drawn through the taps is
    fully shadowed and one drawn through TENT's gathers (slot 5) is unchanged: btbh_gpu_scene_shadow_pcf_smoke tells
-   which path drew. The device it was made on, for its release. */
+   which path drew. The device it was made on, for its release, which that device's shutdown makes too
+   (btbh_gpu_scene_release_shadow_compare_test). */
 static SDL_GPUTexture *btbh_gpu_scene_compare_test_texture;
 static SDL_GPUDevice *btbh_gpu_scene_compare_test_device;
 
-bool btbh_gpu_scene_set_shadow_compare_test(BTBHGPUWindow *window, bool zero_map) {
-    if (btbh_gpu_scene_compare_test_texture != NULL) {
+void btbh_gpu_scene_release_shadow_compare_test(SDL_GPUDevice *device) {
+    if (btbh_gpu_scene_compare_test_texture != NULL &&
+        (device == NULL || device == btbh_gpu_scene_compare_test_device)) {
         SDL_ReleaseGPUTexture(btbh_gpu_scene_compare_test_device, btbh_gpu_scene_compare_test_texture);
         btbh_gpu_scene_compare_test_texture = NULL;
         btbh_gpu_scene_compare_test_device = NULL;
     }
+}
+
+/* The hook's texture where a pass of `device` binds slot 8, or NULL (the sun map). */
+static SDL_GPUTexture *btbh_gpu_scene_shadow_compare_test_texture(SDL_GPUDevice *device) {
+    return btbh_gpu_scene_compare_test_device == device ? btbh_gpu_scene_compare_test_texture : NULL;
+}
+
+bool btbh_gpu_scene_set_shadow_compare_test(BTBHGPUWindow *window, bool zero_map) {
+    btbh_gpu_scene_release_shadow_compare_test(NULL);
     if (!zero_map) {
         return true;
     }
@@ -11670,7 +11683,7 @@ static bool btbh_gpu_scene_volume_empty_skip(BTBHGPUSceneRuntime *runtime) {
    without trailing spaces, tabs, CRs and LFs (an environment file written with CRLF): "1" draws the sun's tent through
    the comparison taps where the lighting asks for TENT, "0" through the gathers where it asks for TENT_PCF; SOFT stays
    SOFT, and any other value is ignored. While it is set (not empty), a line on stdout, as the cost log's lines, says its
-   value, whether it is taken, the lighting's filter and what the frame draws, the sun's shadow off included; again
+   value, whether it is recognised, the lighting's filter and what the frame draws, the sun's shadow off included; again
    when one of those changes, at most 8 times a process. A filter out of range was refused before this
    (btbh_gpu_scene_lighting_valid). */
 static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested, bool sun_shadow) {
@@ -11687,16 +11700,17 @@ static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested, bool sun_shadow) 
                            value[length - 1u] == '\n')) {
         length -= 1u;
     }
-    /* 1 forces TENT_PCF over TENT, 2 TENT over TENT_PCF, 0 not taken. */
-    const int taken = length == 1u && value[0] == '1' ? 1 : (length == 1u && value[0] == '0' ? 2 : 0);
+    /* 1 forces TENT_PCF over TENT, 2 TENT over TENT_PCF, 0 not recognised. */
+    const int recognised = length == 1u && value[0] == '1' ? 1 : (length == 1u && value[0] == '0' ? 2 : 0);
     uint8_t filter = requested;
-    if (taken == 1 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT) {
+    if (recognised == 1 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT) {
         filter = (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF;
-    } else if (taken == 2 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF) {
+    } else if (recognised == 2 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF) {
         filter = (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT;
     }
-    const int state = 1 + taken + 3 * ((int)requested + 3 * ((int)filter + 3 * (sun_shadow ? 1 : 0)));
-    if (SDL_SetAtomicInt(&said_state, state) != state && SDL_AddAtomicInt(&said_count, 1) < 8) {
+    const int state = 1 + recognised + 3 * ((int)requested + 3 * ((int)filter + 3 * (sun_shadow ? 1 : 0)));
+    if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 8 &&
+        SDL_AddAtomicInt(&said_count, 1) < 8) {
         const char *draws = !sun_shadow
             ? "the sun's shadow is off, so neither tent draws"
             : (filter == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_SOFT
@@ -11710,9 +11724,9 @@ static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested, bool sun_shadow) 
             "times a process)\n",
             (int)(length < 32u ? length : 32u),
             value,
-            taken == 1 ? "taken, TENT_PCF in place of TENT"
-                : (taken == 2 ? "taken, TENT in place of TENT_PCF" : "not 0 or 1, ignored"),
-            names[requested],
+            recognised == 1 ? "recognised (TENT -> TENT_PCF)"
+                : (recognised == 2 ? "recognised (TENT_PCF -> TENT)" : "not 0 or 1, ignored"),
+            requested < (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_COUNT ? names[requested] : "?",
             draws,
             sun_shadow && filter != requested ? " instead" : ""
         );
@@ -17061,8 +17075,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     /* The primary map again, through the comparison sampler (the soft sun shadow filter's taps, and
                        since 0.23.0 BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF's); a test's zero map in its place
                        (btbh_gpu_scene_set_shadow_compare_test, NULL but in btbh_gpu_scene_shadow_pcf_smoke). */
-                    samplers[8].texture = btbh_gpu_scene_compare_test_texture != NULL
-                        ? btbh_gpu_scene_compare_test_texture
+                    SDL_GPUTexture *compare_test_texture =
+                        btbh_gpu_scene_shadow_compare_test_texture(window->device->gpu);
+                    samplers[8].texture = compare_test_texture != NULL
+                        ? compare_test_texture
                         : view_frame->sun_map;
                     samplers[8].sampler =
                         runtime->directional_shadow_compare_sampler;

@@ -12,8 +12,8 @@ On `feature/0.23.0-shadow-pcf` (from master `49f57a09`, v0.22.0 and its docs), f
 an Adreno 650 (Xiaomi 12X, Qualcomm's driver 512.502.0) its main pass costs 277-283 ms at its Low preset (1608 x 724)
 with 0.22.0, and `diag/adreno-main-pass` found most of it in the sun's tent filter, the non-soft path Low takes (16
 gathers). The same tent through the comparison sampler's bilinear taps draws the same look for less, and a build with
-both compiled in and the taps picked by a uniform cost no more than one with the taps alone, so it ships as a value of
-the existing setting, in today's shader files. On the phone, this branch (`b0e1a114`, v2 at `7af2a05f`, the same bench
+both compiled in and the taps picked by a uniform cost about the same as one with the taps alone (174 against 172 ms),
+so it ships as a value of the existing setting, in today's shader files. On the phone, this branch (`b0e1a114`, v2 at `7af2a05f`, the same bench
 at Low) took 165 ms with the taps (`BTBH_GPU_SCENE_SHADOW_PCF=1`) and 178 ms with `TENT` (`=0`), against 277-283 with
 0.22.0's shaders; the driver's highest register in the scene shader is 36 (38 for the cover variant; 48 before), and
 the shaders compile in 1.9 s (2.4 s the cover variant). A host that leaves the filter as it is draws as 0.22.0 (to the
@@ -43,9 +43,9 @@ for the new value and macro.
   prewarm, for trying the value on a device without changing the host: `1` draws a lighting's `TENT` as `TENT_PCF`, `0`
   its `TENT_PCF` as `TENT`; `SOFT` stays as asked, and another value is ignored. Trailing spaces, tabs, CRs and LFs
   don't count (an environment file written with CRLF). While it is set (not empty), a line on stdout, as the cost
-  log's lines, says its value, whether it is taken, the lighting's filter and what the frame draws (the sun's shadow
+  log's lines, says its value, whether it is recognised, the lighting's filter and what the frame draws (the sun's shadow
   off included); again when one of these changes, at most 8 times a process. For example:
-  `BTBH_GPU_SCENE_SHADOW_PCF=1: taken, TENT_PCF in place of TENT; the lighting asks for TENT, the sun's tent draws
+  `BTBH_GPU_SCENE_SHADOW_PCF=1: recognised (TENT -> TENT_PCF); the lighting asks for TENT, the sun's tent draws
   through the comparison taps (TENT_PCF) instead (said when this changes, at most 8 times a process)`.
 - `BTBH_GPU_SCENE_HAS_SHADOW_FILTER_TENT_PCF` (since 0.23.0).
 - **Tests:** `btbh_gpu_scene_shadow_pcf_smoke` (in `check.ps1` and `check.sh`):
@@ -54,7 +54,8 @@ for the new value and macro.
     0.05 levels over the texels' channels (measured below: at most 1 and 0.0019; radius 1 the same bytes here, printed,
     not asserted);
   - which path draws, whatever the device's filtering: with a test-only depth texture cleared to 0 at slot 8
-    (`btbh_gpu_scene_set_shadow_compare_test`, internal: every comparison tap fails), `TENT`'s frame stays its own and
+    (`btbh_gpu_scene_set_shadow_compare_test`, internal, bound on its own device only: every comparison tap with a
+    reference above 0 fails, as every receiver in the smoke's view has), `TENT`'s frame stays its own and
     `TENT_PCF`'s is the frame of a sun fully shadowed (a blocker drawn into the sun's map only), with the lit and the
     unlit slab, at 4 and 9 taps, and the switch's `1` and `0` move the frames over. An inverted branch fails it (a
     mutant that sent `TENT` through the taps failed at its first assert);

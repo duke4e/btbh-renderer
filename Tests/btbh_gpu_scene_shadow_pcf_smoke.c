@@ -11,7 +11,8 @@
  *   be there (MIN_SHADOW_TEXELS darker than without the cube). Printed: the largest and mean difference and the texels
  *   that differ (that radius 1 gives the same bytes here is printed, not asserted).
  * - Which path draws, whatever the device's filtering: with a test-only zero map at slot 8
- *   (btbh_gpu_scene_set_shadow_compare_test: every comparison tap fails), TENT's frame stays its own and TENT_PCF's is
+ *   (btbh_gpu_scene_set_shadow_compare_test: every comparison tap with a reference above 0 fails, which every receiver
+ *   in view has, at about 0.3), TENT's frame stays its own and TENT_PCF's is
  *   the frame of a sun fully shadowed (a blocker drawn into the sun's map only), lit and unlit slab, 4 and 9 taps; the
  *   switch's 1 and 0 move the frames over. An inverted branch fails here.
  * - The debug switch BTBH_GPU_SCENE_SHADOW_PCF: "1" draws a TENT lighting as TENT_PCF and leaves SOFT, "0" draws
@@ -567,7 +568,8 @@ static uint8_t *blocked_picture(SmokeWindow *smoke, const SmokeScene *scene, con
 }
 
 /* Which path draws (the review's M1), whatever the device's filtering: with the test's zero map at slot 8
-   (btbh_gpu_scene_set_shadow_compare_test: every comparison tap fails), TENT's frame is its frame without it (TENT never
+   (btbh_gpu_scene_set_shadow_compare_test: every comparison tap with a reference above 0 fails, as the receivers' in
+   view do), TENT's frame is its frame without it (TENT never
    reads slot 8), and TENT_PCF's is the fully shadowed frame (the taps drew, at the lit and at the unlit call site); with
    BTBH_GPU_SCENE_SHADOW_PCF=1 TENT's frame turns fully shadowed, with =0 TENT_PCF's is TENT's again. At 4 and 9 taps. An
    inverted branch, or a C mapping that sends TENT through the taps, fails here. */
