@@ -1094,13 +1094,17 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertTrue(nativeScene.contains(
             "!radiance_cascades_debug_output;"
         ))
-        // Resolved at the start of the transparent phase (phase 1, the first one after the opaque phase 0),
-        // on the opaque scene only, and only once: the refraction phase after it (7b48f758) is transparent too.
+        // Resolved at the start of the transparent phase (the first step after the opaque one), on the opaque scene
+        // only, and only once: the refraction phase after it (7b48f758) is transparent too, and so is the second
+        // transparent pass of a frame that draws BEFORE_VOLUMES batches apart (0.21.x).
         XCTAssertTrue(nativeScene.contains(
             "const bool transparent_phase = transparency_phase != 0u;"
         ))
         XCTAssertTrue(nativeScene.contains(
-            "if (transparency_phase == 1u && ssao_resolve_active) {"
+            "const bool first_transparent_step = geometry_step == 1u;"
+        ))
+        XCTAssertTrue(nativeScene.contains(
+            "if (first_transparent_step && ssao_resolve_active) {"
         ))
         XCTAssertFalse(nativeScene.contains(
             "post->ssao_enabled != 0u && !radiance_cascades_active"
@@ -2700,11 +2704,13 @@ final class GPUWindowProbeTests: XCTestCase {
         let resolve = try XCTUnwrap(scene.range(of: "\"BTBH SSAO Resolve\""))
         let transparent = try XCTUnwrap(scene.range(of: "SDL_GPUColorTargetInfo transparent_targets[2];"))
         XCTAssertLessThan(resolve.lowerBound, transparent.lowerBound)
-        // Phase 1 is the transparent phase; the refraction phase after it (7b48f758) must not resolve again.
+        // The first step after the opaque one is transparent; neither the refraction phase after it (7b48f758) nor the
+        // second transparent pass of a BEFORE_VOLUMES frame (0.21.x) may resolve again.
         let firstTransparentPhase = try XCTUnwrap(
-            scene.range(of: "if (transparency_phase == 1u && ssao_resolve_active) {")
+            scene.range(of: "if (first_transparent_step && ssao_resolve_active) {")
         )
         XCTAssertLessThan(firstTransparentPhase.lowerBound, resolve.lowerBound)
+        XCTAssertTrue(scene.contains("const bool first_transparent_step = geometry_step == 1u;"))
         XCTAssertTrue(scene.contains("const bool transparent_phase = transparency_phase != 0u;"))
         XCTAssertEqual(scene.components(separatedBy: "post_input = runtime->ssao_resolved_texture;").count - 1, 1)
     }
