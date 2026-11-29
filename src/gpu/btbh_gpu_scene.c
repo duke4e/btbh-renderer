@@ -471,10 +471,17 @@ typedef struct BTBHGPUSceneVolumePipelines {
 /* RFC 0016: the depth prepass's pipelines: a static vertex shader with production_shadow_fast.frag, no colour target,
    the scene's depth format, depth LESS with writes, no stencil test, [0 production_model.vert, 1
    production_model_detail_table.vert, 2 production_model_lift.vert, 3 production_model_detail_table_lift.vert][cull].
-   Made by the first frame (or prewarm) with a batch that draws in the prepass, so a host that flags nothing never holds
-   them. */
+   And the opaque pass's for prepassed batches (opaque): the scene pipelines they would draw with, but with depth
+   LESS_EQUAL and depth writes off (v2's decision of 2026-11-29, in phase 1: the prepass wrote the depth, and with writes
+   on the scene shader's discard kept the depth test late), [0 the plain fragment shaders, 1 the cover's][vertex shader,
+   as above][0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed][colour target variant, as
+   model_pipelines][cull]: such a batch is opaque (blend ALPHA, no transparency), has no stencil and never takes the fast
+   unlit shader, so nothing else picks its pipeline. Made by the first frame (or prewarm) with a batch that draws in the
+   prepass, so a host that flags nothing never holds them. */
 typedef struct BTBHGPUScenePrepassPipelines {
     SDL_GPUGraphicsPipeline *pipelines[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+    SDL_GPUGraphicsPipeline *opaque[2][BTBH_GPU_SCENE_PREPASS_KIND_COUNT][3]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUScenePrepassPipelines;
 
 typedef struct BTBHGPUSceneRunVerify BTBHGPUSceneRunVerify;
@@ -2039,6 +2046,8 @@ static bool btbh_gpu_scene_create_model_pipeline(
     bool temporal,
     const BTBHGPUSceneGeometryBatch *batch,
     BTBHGPUSceneStencilVariant stencil_variant,
+    /* RFC 0016: a prepassed batch's opaque pipeline, which tests against the prepass's depth and writes none. */
+    bool depth_writes_off,
     SDL_GPUGraphicsPipeline **pipeline,
     BTBHGPUSceneReport *report
 ) {
@@ -2174,7 +2183,7 @@ static bool btbh_gpu_scene_create_model_pipeline(
         !btbh_gpu_scene_uses_transparent_pass(
             batch->blend_mode,
             batch->transparency_enabled != 0u
-        );
+        ) && !depth_writes_off;
     info.depth_stencil_state.compare_op =
         btbh_gpu_scene_depth_compare(batch->depth_compare);
     if (stencil_variant != BTBH_GPU_SCENE_STENCIL_DISABLED) {
@@ -3716,6 +3725,29 @@ static bool btbh_gpu_scene_batch_keeps_cascades_look(
         btbh_gpu_scene_uses_fast_unlit_pipeline(batch);
 }
 
+static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *batch);
+
+/* RFC 0016: a prepassed batch's opaque pipeline (BTBHGPUScenePrepassPipelines.opaque), in the set the batch's prepass
+   pipeline made (btbh_gpu_scene_ensure_prepass_pipeline runs first). cover: it draws with the cover variant. */
+static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
+    BTBHGPUSceneRuntime *runtime,
+    bool auxiliary_geometry_outputs,
+    bool temporal,
+    bool radiance_cascades_active,
+    bool shadows_active,
+    bool omni_shadows_active,
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool cover
+) {
+    const uint32_t color_target_variant =
+        (temporal ? 4u : 0u) +
+        (radiance_cascades_active ? 2u : 0u) +
+        (auxiliary_geometry_outputs ? 1u : 0u);
+    const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+    return &runtime->prepass_pipelines->opaque[cover ? 1u : 0u][btbh_gpu_scene_prepass_kind(batch)][shadow_set]
+        [color_target_variant][(uint32_t)batch->cull_mode];
+}
+
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
     bool auxiliary_geometry_outputs,
@@ -4042,6 +4074,9 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     const BTBHGPUSceneGeometryBatch *batch,
     bool cover,
     bool volumes,
+    /* RFC 0016: a prepassed batch (`batch` its copy with LESS_EQUAL): its opaque pipeline without depth writes, in the
+       prepass's set. */
+    bool prepassed,
     BTBHGPUSceneReport *report
 ) {
     BTBHGPUSceneStencilVariant stencil_variant;
@@ -4053,20 +4088,31 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         );
         return false;
     }
-    SDL_GPUGraphicsPipeline **slot = btbh_gpu_scene_pipeline_slot(
-        window->scene_runtime,
-        auxiliary_geometry_outputs,
-        temporal,
-        radiance_cascades_active,
-        cascades_fast_unlit,
-        shadows_active,
-        omni_shadows_active,
-        animated,
-        batch,
-        stencil_variant,
-        cover,
-        volumes
-    );
+    SDL_GPUGraphicsPipeline **slot = prepassed
+        ? btbh_gpu_scene_prepassed_pipeline_slot(
+            window->scene_runtime,
+            auxiliary_geometry_outputs,
+            temporal,
+            radiance_cascades_active,
+            shadows_active,
+            omni_shadows_active,
+            batch,
+            cover
+        )
+        : btbh_gpu_scene_pipeline_slot(
+            window->scene_runtime,
+            auxiliary_geometry_outputs,
+            temporal,
+            radiance_cascades_active,
+            cascades_fast_unlit,
+            shadows_active,
+            omni_shadows_active,
+            animated,
+            batch,
+            stencil_variant,
+            cover,
+            volumes
+        );
     if (slot != NULL && *slot != NULL) {
         return true;
     }
@@ -4139,6 +4185,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             temporal,
             batch,
             stencil_variant,
+            false,
             slot,
             report
         );
@@ -4317,6 +4364,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         temporal,
         batch,
         stencil_variant,
+        prepassed,
         slot,
         report
     );
@@ -9857,6 +9905,9 @@ typedef struct BTBHGPUSceneFrameSetup {
     /* RFC 0016: batches with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS draw in the depth prepass (BTBH_GPU_SCENE_PREPASS
        isn't 0; read once a present or prewarm). Off, the bit is ignored (btbh_gpu_scene_batch_prepassed). */
     bool prepass;
+    /* RFC 0016's hole finder, BTBH_DEBUG_PREPASS=1 (read once a present): a frame that draws a prepass clears its scene
+       colour to magenta instead of its clear colour. */
+    bool prepass_debug;
 } BTBHGPUSceneFrameSetup;
 
 /* RFC 0016: whether a batch draws in the depth prepass (and then at LESS_EQUAL in the opaque pass) this frame: it has
@@ -9866,8 +9917,9 @@ static bool btbh_gpu_scene_batch_prepassed(const BTBHGPUSceneFrameSetup *setup, 
     return setup->prepass && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) != 0u;
 }
 
-/* RFC 0016: the batch whose pipelines a prepassed batch draws with in the opaque pass: a copy with depth LESS_EQUAL
-   (the same cache's [depth] index), in `storage`; any other batch as it is. */
+/* RFC 0016: the batch a prepassed batch's opaque pipelines are made from: a copy with depth LESS_EQUAL, in `storage`
+   (btbh_gpu_scene_ensure_model_pipeline then makes them without depth writes, in the prepass's set); any other batch as
+   it is. */
 static const BTBHGPUSceneGeometryBatch *btbh_gpu_scene_opaque_pipeline_batch(
     const BTBHGPUSceneFrameSetup *setup,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -11437,6 +11489,8 @@ static bool btbh_gpu_scene_prepare_frame(
     /* RFC 0016: BTBH_GPU_SCENE_PREPASS=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS (for measuring). */
     const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
     setup->prepass = !(prepass != NULL && strcmp(prepass, "0") == 0);
+    const char *prepass_debug = SDL_getenv("BTBH_DEBUG_PREPASS");
+    setup->prepass_debug = prepass_debug != NULL && strcmp(prepass_debug, "1") == 0;
     return true;
 }
 
@@ -11598,7 +11652,8 @@ static bool btbh_gpu_scene_ensure_prepass_pipeline(
    btbh_gpu_scene_prepare_bones' (UINT32_MAX for a geometry drawn without bones). opaque_geometry_base, when not
    NULL, gets where each batch's geometries start among them (for the opaque order). RFC 0016: a prepassed batch
    (btbh_gpu_scene_batch_prepassed) takes its depth prepass pipeline (fast_shadow_fragment_shader_path's fragment
-   shader) and its opaque pipelines with LESS_EQUAL instead of its LESS ones, in presents and prewarms alike. */
+   shader) and, instead of its LESS ones, its opaque pipelines with LESS_EQUAL and depth writes off, in presents and
+   prewarms alike. */
 static bool btbh_gpu_scene_ensure_model_pipelines(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -11702,6 +11757,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         pipeline_batch,
                         cover,
                         volumes,
+                        pipeline_batch != batch,
                         report
                     )) {
                     return false;
@@ -11729,6 +11785,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         batch,
                         cover,
                         volumes,
+                        false,
                         report
                     )
                 ) {
@@ -14914,6 +14971,15 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         depth_target.load_op = SDL_GPU_LOADOP_LOAD;
         depth_target.stencil_load_op = SDL_GPU_LOADOP_LOAD;
         depth_target.cycle = false;
+        if (setup.prepass_debug) {
+            /* BTBH_DEBUG_PREPASS=1, the hole finder: the scene colour starts magenta. A pixel the prepass covered and the
+               opaque pass didn't shade (a hole: the flagged surface's depth came out farther there than its prepass's,
+               or its shader discarded it) keeps it, since nothing behind the prepass's depth can draw there; so does a
+               pixel nothing at all covers (past the ground's edge, the sky). Everything else draws as without it. */
+            color_targets[0].clear_color.r = 1.0f;
+            color_targets[0].clear_color.g = 0.0f;
+            color_targets[0].clear_color.b = 1.0f;
+        }
     }
     SDL_GPUTexture *radiance_cascades_post_input =
         runtime->scene_color_texture;
@@ -15777,10 +15843,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u &&
                     ((!animated && btbh_gpu_particle_lit(batch)) ||
                      btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit));
-                /* RFC 0016: a prepassed batch draws with its LESS_EQUAL pipeline (the depth its prepass wrote passes). */
-                BTBHGPUSceneGeometryBatch prepassed_storage;
-                SDL_GPUGraphicsPipeline *model_pipeline =
-                    *btbh_gpu_scene_pipeline_slot(
+                /* RFC 0016: a prepassed batch draws with LESS_EQUAL and no depth writes: it shades where the depth its
+                   prepass wrote is its own, and leaves that depth as it is. */
+                SDL_GPUGraphicsPipeline *model_pipeline = btbh_gpu_scene_batch_prepassed(&setup, batch)
+                    ? *btbh_gpu_scene_prepassed_pipeline_slot(
+                        window->scene_runtime,
+                        phase_auxiliary_geometry_outputs,
+                        temporal_active,
+                        radiance_cascades_active,
+                        shadows_active,
+                        omni_shadows_active,
+                        batch,
+                        btbh_gpu_scene_batch_cover_variant(setup.cover, batch)
+                    )
+                    : *btbh_gpu_scene_pipeline_slot(
                         window->scene_runtime,
                         phase_auxiliary_geometry_outputs,
                         temporal_active,
@@ -15789,7 +15865,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         shadows_active,
                         omni_shadows_active,
                         animated,
-                        btbh_gpu_scene_opaque_pipeline_batch(&setup, batch, &prepassed_storage),
+                        batch,
                         stencil_variant,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         batch_volume_variant
@@ -20170,6 +20246,11 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 device,
                 &window->scene_runtime->prepass_pipelines->pipelines[0][0],
                 sizeof(window->scene_runtime->prepass_pipelines->pipelines) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->prepass_pipelines->opaque[0][0][0][0][0],
+                sizeof(window->scene_runtime->prepass_pipelines->opaque) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
     }

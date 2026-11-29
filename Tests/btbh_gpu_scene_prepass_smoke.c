@@ -20,8 +20,8 @@
  * differs only at exact depth ties, where a flagged surface shows over one drawn before it (as the reference's
  * LESS_EQUAL does): the kit's frames meet their slabs, and the walls the ground, along lines where two surfaces round to
  * the same depth now and then. Those pixels are counted and printed (at most TIE_LIMIT a frame). Byte for byte at:
- * - four post chains (plain; SSAO, SSR, fog, bloom and FXAA; HBAO contact, SMAA, CAS and vignette; the cascades),
- *   each submitted and with the opaque sort (FRONT_TO_BACK_LESS_EQUAL, so that the reference's batches move as the
+ * - five post chains (plain; SSAO, SSR, fog, bloom and FXAA; HBAO contact, SMAA, CAS and vignette; the cascades;
+ *   lit volumes with height fog and two distortion sources, with bloom), each submitted and with the opaque sort (FRONT_TO_BACK_LESS_EQUAL, so that the reference's batches move as the
  *   flagged ones do), the ground first and last;
  * - FSR 3 from half the size over five frames (the jitter, a history) and FSR 1 from three quarters;
  * - two views split down the middle, each with its own camera, visibility (a flagged batch hidden in one, another in
@@ -40,6 +40,10 @@
  * the one without the writer), where without the bit it marks its shape: the opaque pass tests against the prepass's
  * depth (RFC 0016 decision 7).
  *
+ * The hole finder (check_hole_finder): BTBH_DEBUG_PREPASS=1 turns only the sky magenta in the city (no hole), changes
+ * nothing without a prepass, and shows a real hole magenta: a flagged plate the scene shader discards (an instance alpha
+ * below 0), whose prepass depth keeps the ground out.
+ *
  * BTBH_GPU_SCENE_PREPASS=0 (check_switch): with the bits on, the frames, the reports and the telemetry are the plain
  * window's, byte for byte, and no prepass pipeline is made.
  *
@@ -50,7 +54,8 @@
  *
  * Prewarm (check_prewarm): in fresh windows, with the lazy creation log on: a present of the flagged scene without a
  * prewarm makes the prepass's pipelines (vs=production_model*.vert fs=production_shadow_fast.frag, one for each vertex
- * shader and cull mode the flagged batches use); after btbh_gpu_window_scene_prewarm with the same batches (and
+ * shader and cull mode the flagged batches use: 6) and the flagged batches' opaque ones, LESS_EQUAL without depth writes
+ * (7); after btbh_gpu_window_scene_prewarm with the same batches (and
  * _prewarm_views for the split) a present makes no shader and no pipeline, and a second prewarm makes nothing.
  *
  * BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_prepass_smoke_runs_verify): the prepass's runs are checked as the
@@ -455,6 +460,19 @@ static uint32_t differing_pixels(const uint8_t *a, const uint8_t *b, uint32_t co
     return differing;
 }
 
+/* The largest difference between two pixels' channels. */
+static int level_difference(const uint8_t *a, const uint8_t *b) {
+    int largest = 0;
+    for (uint32_t channel = 0u; channel < 4u; ++channel) {
+        const int difference = abs((int)a[channel] - (int)b[channel]);
+        largest = difference > largest ? difference : largest;
+    }
+    return largest;
+}
+
+/* The output pass's dither of a flat colour, in levels. */
+#define DITHER 2
+
 static uint32_t pixels_not(const uint8_t *pixels, uint32_t count, const uint8_t *other) {
     return differing_pixels(pixels, other, count);
 }
@@ -488,6 +506,7 @@ static void set_runs(bool enabled) {
 
 typedef struct SmokeWindow {
     BTBHGPUWindow *window;
+    bool volumes_set;                 /* CHAIN_VOLUMES' setting is the window's */
     BTBHGPUTexture *frame;            /* the window's frame, copied out */
     BTBHGPUTexture *target;           /* the renders into a target */
     BTBHGPUTexture *albedo;
@@ -713,7 +732,8 @@ enum {
     CHAIN_SSAO_SSR = 1,     /* SSAO, SSR with surface reflectivity and facing hits, fog, bloom, FXAA */
     CHAIN_HBAO = 2,         /* HBAO with contact AO, SMAA high, CAS, vignette */
     CHAIN_CASCADES = 3,     /* the radiance cascades (Low), SSAO */
-    CHAIN_COUNT = 4
+    CHAIN_VOLUMES = 4,      /* lit volumes (height fog and a global medium, Low) and two distortion sources, bloom */
+    CHAIN_COUNT = 5
 };
 
 typedef struct Scene {
@@ -911,6 +931,14 @@ static BTBHGPUScenePost scene_post(const SceneOptions *options) {
             post.cas_enabled = 1u;
             post.cas_sharpness = 0.5f;
             post.anti_aliasing = 2u;
+            break;
+        case CHAIN_VOLUMES:
+            post.flags = BTBH_GPU_SCENE_POST_DISTORTION;
+            post.bloom_enabled = 1u;
+            post.bloom_intensity = 0.5f;
+            post.bloom_threshold = 0.8f;
+            post.bloom_soft_knee = 0.5f;
+            post.bloom_scatter = 0.7f;
             break;
         case CHAIN_CASCADES:
             post.ssao_enabled = 1u;
@@ -1211,9 +1239,54 @@ static uint32_t render_height(const Frame *frame) {
     return (uint32_t)((float)HEIGHT * (frame->options.render_scale > 0.0f ? frame->options.render_scale : 1.0f));
 }
 
+/* CHAIN_VOLUMES: the window's volumes (set or cleared as the frame's chain asks; no history, so that the windows keep
+   step) and, before each of its frames, two distortion sources over the street. */
+static void frame_volumes(SmokeWindow *smoke, bool on) {
+    BTBHGPUSceneReport report;
+    if (on != smoke->volumes_set) {
+        BTBHGPUSceneVolumes volumes;
+        memset(&volumes, 0, sizeof(volumes));
+        if (on) {
+            volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+            volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+            volumes.near_distance = 1.0f;
+            volumes.far_distance = 16.0f;
+            volumes.slice_curve = 0.5f;
+            volumes.global_albedo[0] = 0.85f;
+            volumes.global_albedo[1] = 0.88f;
+            volumes.global_albedo[2] = 0.95f;
+            volumes.global_density = 0.04f;
+            volumes.global_phase_g = 0.2f;
+            volumes.height_density = 0.3f;
+            volumes.height_base = 0.2f;
+            volumes.height_falloff = 2.0f;
+        }
+        const BTBHGPUResult status = btbh_gpu_window_scene_set_volumes(smoke->window, &volumes, &report);
+        if (status != BTBH_GPU_OK) {
+            fprintf(stderr, "volumes: %s\n", report.message);
+        }
+        assert(status == BTBH_GPU_OK);
+        smoke->volumes_set = on;
+    }
+    if (on) {
+        BTBHGPUSceneDistortionSource sources[2];
+        memset(sources, 0, sizeof(sources));
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            sources[index].shape = BTBH_GPU_SCENE_DISTORTION_DISC;
+            sources[index].radius = 0.6f;
+            sources[index].strength = 6.0f;
+            sources[index].position[0] = index == 0u ? -0.8f : 0.9f;
+            sources[index].position[1] = 0.5f;
+            sources[index].position[2] = index == 0u ? 1.2f : 0.3f;
+        }
+        assert(btbh_gpu_window_scene_set_distortion(smoke->window, sources, 2u, 0.5f, &report) == BTBH_GPU_OK);
+    }
+}
+
 static BTBHGPUResult present_frame(SmokeWindow *smoke, const Frame *frame, Result *result) {
     static Scene scene;
     build_scene(smoke, &frame->options, &scene);
+    frame_volumes(smoke, frame->options.chain == CHAIN_VOLUMES);
     memset(result, 0, sizeof(*result));
     const float aspect = (float)WIDTH / (float)HEIGHT;
     BTBHGPUResult status;
@@ -1379,6 +1452,13 @@ static void check_post_chains(const Trio *trio) {
             if (chain == CHAIN_CASCADES) {
                 assert(result.flagged.report.radiance_cascades.active_tier != BTBH_GPU_SCENE_RC_OFF);
             }
+            if (chain == CHAIN_VOLUMES) {
+                /* (The volumes and the distortion ran: their passes read the depth the prepass left.) */
+                BTBHGPUSceneVolumeReport volume_report;
+                assert(btbh_gpu_window_scene_volume_report(trio->flagged->window, &volume_report) == BTBH_GPU_OK);
+                assert(volume_report.quality == BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
+                assert(result.flagged.report.distortion_sources_drawn > 0u);
+            }
             run_draws += result.flagged.telemetry.prepass_run_draw_count;
             ties += result.ties;
             most_ties = result.ties > most_ties ? result.ties : most_ties;
@@ -1389,9 +1469,9 @@ static void check_post_chains(const Trio *trio) {
             compared += 1u;
         }
     }
-    printf("post chains: %u frames byte for byte as the LESS_EQUAL reference with the prepass; against the plain "
-        "frames %u tie pixels (at most %u in a frame); %u prepass draws continued a run\n", compared, ties, most_ties,
-        run_draws);
+    printf("post chains (the fifth with volumes and distortion): %u frames byte for byte as the LESS_EQUAL reference with "
+        "the prepass; against the plain frames %u tie pixels (at most %u in a frame); %u prepass draws continued a run\n",
+        compared, ties, most_ties, run_draws);
     assert(run_draws > 0u);
     /* Without runs: the same bytes, and no prepass run. */
     set_runs(false);
@@ -1772,6 +1852,129 @@ static void check_stencil(SmokeWindow *smoke) {
     }
 }
 
+/* RFC 0016's hole finder, BTBH_DEBUG_PREPASS=1, in the flagged window (the plain chain: nothing that spreads a pixel):
+   - the city with the prepass draws as without the variable but where nothing covers a pixel (the sky past the
+     ground's edge), which turns magenta: no magenta inside a surface (no hole), and nothing else changes;
+   - without a prepass (BTBH_GPU_SCENE_PREPASS=0) the variable changes nothing;
+   - a real hole: a flagged plate whose instance alpha is below 0 (the scene shader discards every fragment of it, the
+     prepass drew it) leaves its depth with no colour, which shows magenta, where without the bit the ground shows. */
+static void check_hole_finder(SmokeWindow *smoke) {
+    const uint32_t pixel_count = WIDTH * HEIGHT;
+    for (uint32_t switched = 0u; switched < 2u; ++switched) {
+        set_env("BTBH_GPU_SCENE_PREPASS", switched == 1u ? "0" : NULL);
+        Frame frame;
+        memset(&frame, 0, sizeof(frame));
+        frame.options.chain = CHAIN_PLAIN;
+        frame.options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+        frame.options.prepass = true;
+        frame.angle[0] = 0.5f;
+        Result normal;
+        Result debug;
+        frame_pixels(smoke, &frame, &normal);
+        set_env("BTBH_DEBUG_PREPASS", "1");
+        frame_pixels(smoke, &frame, &debug);
+        set_env("BTBH_DEBUG_PREPASS", NULL);
+        if (switched == 1u) {
+            assert(differing_pixels(normal.pixels, debug.pixels, pixel_count) == 0u);
+            free_result(&normal);
+            free_result(&debug);
+            continue;
+        }
+        /* The top-left pixel lies past the ground's edge: the clear colour, and magenta in the debug frame. (The output
+           pass dithers a flat colour by a level or so: a pixel within DITHER of the clear colour is the sky.) */
+        const uint8_t *background = normal.pixels;
+        const uint8_t *magenta = debug.pixels;
+        assert(memcmp(background, magenta, 4u) != 0);
+        assert(magenta[0] > 200u && magenta[1] < 60u && magenta[2] > 200u);
+        uint32_t sky = 0u;
+        uint32_t other = 0u;
+        for (uint32_t index = 0u; index < pixel_count; ++index) {
+            const uint8_t *was = normal.pixels + index * 4u;
+            const uint8_t *now = debug.pixels + index * 4u;
+            if (level_difference(was, background) <= DITHER) {
+                const bool turned = level_difference(now, magenta) <= DITHER + 1;
+                sky += turned ? 1u : 0u;
+                other += turned ? 0u : 1u;
+            } else {
+                other += memcmp(now, was, 4u) == 0 ? 0u : 1u;
+            }
+        }
+        printf("hole finder: the city with the prepass, %u pixels magenta (the sky past the ground), %u others changed\n",
+            sky, other);
+        if (other != 0u) {
+            dump("holefinder-normal", normal.pixels, WIDTH, HEIGHT);
+            dump("holefinder-debug", debug.pixels, WIDTH, HEIGHT);
+        }
+        assert(sky > 0u && other == 0u);
+        free_result(&normal);
+        free_result(&debug);
+    }
+    set_env("BTBH_GPU_SCENE_PREPASS", NULL);
+    /* A real hole: the plate's instance alpha -1 (the scene shader discards it: albedo alpha below the cut-off 0). */
+    const float eye[3] = { 0.0f, 3.0f, 2.2f };
+    const float centre[3] = { 0.0f, 0.0f, 0.0f };
+    const SmokeCamera camera = look_at(eye, centre, (float)WIDTH / (float)HEIGHT, CAMERA_NEAR, CAMERA_FAR, 0.0f);
+    BTBHGPUSceneLighting lighting = scene_lighting();
+    lighting.directional_shadow_enabled = 0u;
+    SceneOptions options;
+    memset(&options, 0, sizeof(options));
+    options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+    const BTBHGPUScenePost post = scene_post(&options);
+    uint32_t magenta_counts[3];
+    for (uint32_t render = 0u; render < 3u; ++render) {
+        /* 0: the plate unflagged (the ground shows through it), 1: flagged, 2: flagged with the hole finder. */
+        float instances[2][FLOATS];
+        memset(instances, 0, sizeof(instances));
+        instances[0][0] = 12.0f;
+        instances[0][5] = 0.5f;
+        instances[0][10] = 12.0f;
+        instances[0][13] = -0.25f;
+        instances[1][0] = 2.0f;
+        instances[1][5] = 1.0f;
+        instances[1][10] = 2.0f;
+        instances[1][13] = 0.3f;
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            instances[index][15] = 1.0f;
+            instances[index][16] = 0.6f;
+            instances[index][17] = 0.6f;
+            instances[index][18] = 0.55f;
+            instances[index][19] = 1.0f;
+        }
+        instances[1][19] = -1.0f;
+        BTBHGPUSceneGeometryBatch batches[2];
+        batches[0] = base_batch();
+        batches[0].custom_mesh = smoke->plate;
+        batches[0].first_instance = 1u;
+        if (render >= 1u) {
+            batches[0].flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+        }
+        batches[1] = base_batch();
+        batches[1].custom_mesh = smoke->cube;
+        batches[1].first_instance = 0u;
+        set_env("BTBH_DEBUG_PREPASS", render == 2u ? "1" : NULL);
+        BTBHGPUSceneReport report;
+        assert(btbh_gpu_window_scene_present_instances(smoke->window, SHADER_ARGUMENTS, WIDTH, HEIGHT,
+            camera.view_projection, camera.right, camera.up, camera.position, &lighting, &post, &instances[0][0], 2u,
+            2u, batches, 2u, 23u, 41u, 67u, 255u, &report) == BTBH_GPU_OK);
+        set_env("BTBH_DEBUG_PREPASS", NULL);
+        BTBHGPUTextureReport copied;
+        assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+        uint8_t *pixels = read_texture(smoke->window, smoke->frame);
+        magenta_counts[render] = 0u;
+        for (uint32_t index = 0u; index < pixel_count; ++index) {
+            const uint8_t *pixel = pixels + index * 4u;
+            magenta_counts[render] += pixel[0] > 200u && pixel[1] < 60u && pixel[2] > 200u ? 1u : 0u;
+        }
+        if (render == 2u) {
+            dump("hole", pixels, WIDTH, HEIGHT);
+        }
+        free(pixels);
+    }
+    printf("hole finder: a flagged plate the scene shader discards (instance alpha -1) shows %u magenta pixels (%u "
+        "without the finder, %u unflagged)\n", magenta_counts[2], magenta_counts[1], magenta_counts[0]);
+    assert(magenta_counts[0] == 0u && magenta_counts[1] == 0u && magenta_counts[2] > pixel_count / 20u);
+}
+
 typedef struct RefusalCase {
     const char *name;
     void (*apply)(BTBHGPUSceneGeometryBatch *batch, const Scene *scene, uint32_t *index);
@@ -1884,7 +2087,8 @@ typedef struct Creations {
     uint32_t entries;
     uint32_t pipelines;
     uint32_t prepass_pipelines;
-    uint32_t less_equal_pipelines;
+    uint32_t less_equal_pipelines;   /* LESS_EQUAL without depth writes: the prepassed batches' opaque ones */
+    uint32_t written_less_equal;     /* LESS_EQUAL with depth writes (an unflagged overlay's) */
     uint32_t shaders;
 } Creations;
 
@@ -1906,8 +2110,11 @@ static Creations read_creations(BTBHGPUWindow *window) {
                     assert(strstr(entries[index].name, "colors=") == NULL);
                     assert(entries[index].prewarm_covers == 1u);
                 } else if (strstr(entries[index].name, "vs=production_model") != NULL &&
-                    strstr(entries[index].name, " depth=le") != NULL) {
+                    strstr(entries[index].name, " depth=le cull") != NULL) {
                     creations.less_equal_pipelines += 1u;
+                    assert(entries[index].prewarm_covers == 1u);
+                } else if (strstr(entries[index].name, " depth=le+w") != NULL) {
+                    creations.written_less_equal += 1u;
                 }
             } else if (entries[index].kind == BTBH_GPU_LAZY_CREATION_SHADER) {
                 creations.shaders += 1u;
@@ -1935,7 +2142,10 @@ static BTBHGPUSceneView split_view(float angle, bool second) {
    the bits (so that the log holds only what the bits add):
    - way 0: a flagged present makes the prepass's pipelines, one for each vertex shader and cull mode the flagged
      batches use (production_model.vert with BACK and NONE, _detail_table with BACK, _lift with BACK and FRONT,
-     _detail_table_lift with BACK), and the flagged batches' LESS_EQUAL opaque pipelines, nothing else;
+     _detail_table_lift with BACK), and the flagged batches' opaque pipelines, LESS_EQUAL without depth writes, one for
+     each fragment shader (the cover's or not), vertex shader and cull mode they draw with (the walls' table with BACK,
+     plain and covered; production_model.vert with NONE and BACK; _lift with BACK and FRONT; _detail_table_lift with
+     BACK), nothing else;
    - way 1: after btbh_gpu_window_scene_prewarm with the flagged batches (which makes them; a second call makes
      nothing), a flagged present makes no shader and no pipeline;
    - way 2: with BTBH_GPU_SCENE_PREPASS=0 a flagged present makes nothing (the bit ignored: the unflagged pipelines);
@@ -1949,6 +2159,7 @@ static void check_prewarm(BTBHGPUDevice *device) {
     options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
     const SmokeCamera camera = city_camera(0.4f, (float)WIDTH / (float)HEIGHT);
     const uint32_t expected_pipelines = 6u;
+    const uint32_t expected_opaque = 7u;
     for (uint32_t way = 0u; way < 4u; ++way) {
         SmokeWindow smoke;
         open_window(&smoke, device, "BTBH prepass smoke (prewarm)");
@@ -1981,7 +2192,7 @@ static void check_prewarm(BTBHGPUDevice *device) {
                 assert(status == BTBH_GPU_OK);
                 printf("prewarm%s with the bits, call %u: made %u GPU objects\n", way == 3u ? "_views" : "", call,
                     report.prewarm_created_count);
-                assert(call == 0u ? report.prewarm_created_count >= expected_pipelines :
+                assert(call == 0u ? report.prewarm_created_count == expected_pipelines + expected_opaque :
                     report.prewarm_created_count == 0u);
             }
             (void)read_creations(smoke.window);
@@ -2000,14 +2211,15 @@ static void check_prewarm(BTBHGPUDevice *device) {
         }
         assert(status == BTBH_GPU_OK);
         const Creations creations = read_creations(smoke.window);
-        printf("prewarm way %u: the flagged present made %u pipelines (%u of the prepass, %u LESS_EQUAL ones) and %u "
-            "shaders (%u entries); %u prepass draws\n", way, creations.pipelines, creations.prepass_pipelines,
-            creations.less_equal_pipelines, creations.shaders, creations.entries,
-            report.draw_call_count - report.primitive_draw_count);
+        printf("prewarm way %u: the flagged present made %u pipelines (%u of the prepass, %u opaque ones LESS_EQUAL "
+            "without depth writes, %u with) and %u shaders (%u entries); %u prepass draws\n", way, creations.pipelines,
+            creations.prepass_pipelines, creations.less_equal_pipelines, creations.written_less_equal, creations.shaders,
+            creations.entries, report.draw_call_count - report.primitive_draw_count);
         assert(creations.entries < BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY);
         if (way == 0u) {
             assert(creations.prepass_pipelines == expected_pipelines);
-            assert(creations.less_equal_pipelines > 0u);
+            assert(creations.less_equal_pipelines == expected_opaque);
+            assert(creations.written_less_equal == 0u);
             assert(creations.pipelines == creations.prepass_pipelines + creations.less_equal_pipelines);
             assert(report.draw_call_count > report.primitive_draw_count);
         } else {
@@ -2020,8 +2232,9 @@ static void check_prewarm(BTBHGPUDevice *device) {
         set_env("BTBH_GPU_SCENE_PREPASS", NULL);
         close_window(&smoke);
     }
-    printf("prewarm: the bits add the prepass's %u pipelines and the LESS_EQUAL ones; the prewarms make them (a present "
-        "then makes nothing); BTBH_GPU_SCENE_PREPASS=0 adds nothing\n", expected_pipelines);
+    printf("prewarm: the bits add the prepass's %u pipelines and %u opaque ones without depth writes; the prewarms make "
+        "them (a present then makes nothing); BTBH_GPU_SCENE_PREPASS=0 adds nothing\n", expected_pipelines,
+        expected_opaque);
 }
 
 /* BTBH_PREPASS_SMOKE_COST_LOG=1: the cost log's prepass fields, read back from its lines (stdout redirected). */
@@ -2141,6 +2354,7 @@ int main(void) {
     check_switch(&trio);
     check_ties(&flagged);
     check_stencil(&flagged);
+    check_hole_finder(&flagged);
     check_refusals(&flagged);
     smoke_check_runs_verify(flagged.window, "btbh_gpu_scene_prepass_smoke", runs_verify);
     close_window(&flagged);
