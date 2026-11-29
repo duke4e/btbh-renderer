@@ -330,6 +330,18 @@ float3 btbh_surface_wind_offset(
     return float3(wind.x, 0.0f, wind.y) * clamp(bend, -0.2f, 0.2f);
 }
 
+// The instance's custom floats as the vertex shaders read them (0.20.0): a NaN in x is made 0, every other value kept,
+// bit for bit. Custom x carries the light factor (BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR), whose NaN means 0; Metal
+// compiles with fast math, which assumes no NaN, so a NaN let through reached the picture by float uses that don't take
+// it (a branch's arithmetic, a clamp: production_light_factor.hlsli's was one). The test is on the bits (a NaN's
+// exponent is all ones and its mantissa isn't 0), which fast math can't fold.
+float4 btbh_instance_custom(float4 instance_custom)
+{
+    const uint bits = asuint(instance_custom.x);
+    instance_custom.x = asfloat((bits & 0x7fffffffu) > 0x7f800000u ? 0u : bits);
+    return instance_custom;
+}
+
 // The instance custom one frame earlier for the vertex-animated surfaces, whose animation time is in
 // the custom (dissolve x, shatter y) and advanced `seconds` since then; other surfaces keep it. Before
 // its start (time 0) a surface stands undeformed, as btbh_apply_surface_vertex draws it.
