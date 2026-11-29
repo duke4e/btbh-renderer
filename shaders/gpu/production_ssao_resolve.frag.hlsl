@@ -716,12 +716,13 @@ float4 main(FragmentInput input) : SV_Target0
 // - the upsample (3) at the render size, drawn over the opaque scene (target + rgb, its alpha kept): each pixel that
 //   reflects takes what the four texels round it saw, with its own gate, Fresnel and roughness fade.
 // Texel t's block is render pixels 2t and 2t + 1 each way; its centre, the block's shared corner, lies at
-// (2t + 1) * inverse_resolution in UV (ssr_block_centre). A block has a class, its flat normal (ssr_block_normal: the
+// (2t + 1) * inverse_resolution in UV (ssr_block_centre). A block has a class, its flat normal (ssr_block_class: the
 // average of its pixels' normals, snapped), and a plane: the class's plane through the traced pixel. A texel holds in rgb
-// what its ray saw, times the ray's own fades; in a, minus the view depth at which the camera's ray through the block's
-// centre meets that plane, or 1 (the targets' clear) where the block traced nothing. (Which view drew a texel is a
-// matter of the half-size target's own UV, (t + 0.5) / its size, which the clipped draw rasterized: view_own_side takes
-// that.)
+// what its ray saw, times the ray's own fades; in a, minus the linear depth (ssr_linear_depth) at which the camera's ray
+// through the block's centre meets that plane, or 1 (the targets' clear) where the block traced nothing: a texel was
+// traced where a < 0, so a NaN reads as untraced. The denoise and the upsample read the targets through a point sampler
+// at texel centres (no neighbour mixes in). (Which view drew a texel is a matter of the half-size target's own UV,
+// (t + 0.5) / its size, which the clipped draw rasterized: view_own_side takes that.)
 
 // The block's centre (its shared corner) in UV: texel `texel` of the half-size targets.
 float2 ssr_block_centre(int2 texel)
@@ -729,47 +730,98 @@ float2 ssr_block_centre(int2 texel)
     return (2.0f * float2(texel) + 1.0f) * inverse_resolution;
 }
 
-// A block's class: the flat normal (flat_surface_normal) of the normal target read bilinearly at its centre, the
-// average of its four pixels' normals. The average evens out what a normal map, ripples, puddles' bumps or ice plates
-// tilt pixel by pixel; the target's length carries the HBAO's part, so it is normalized first.
-float3 ssr_block_normal(float2 uv)
+// Whether the view-projection is orthographic: its inverse's last row (0, 0, 0, 1), w the same everywhere.
+bool ssr_orthographic()
 {
-    const float3 encoded = normal_texture.SampleLevel(normal_sampler, uv, 0.0f).xyz * 2.0f - 1.0f;
-    return flat_surface_normal(dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 1.0f));
+    const float4 last = inverse_view_projection[3];
+    return abs(last.x) + abs(last.y) + abs(last.z) <= 1.0e-6f * abs(last.w);
 }
 
-// Whether two blocks' classes may share their rays: by how far their flat normals' heights lie apart, so that the
+// Under an orthographic view, the world length of a unit of depth-buffer value (its depth range).
+float ssr_depth_range()
+{
+    return length(float3(inverse_view_projection[0].z, inverse_view_projection[1].z, inverse_view_projection[2].z));
+}
+
+// The depth the passes weigh by: the view depth under a perspective (view_depth's, 1 / |w|); under an orthographic view,
+// where w is 1 everywhere, the distance from the near plane (the depth-buffer value times the depth range).
+float ssr_linear_depth(int2 pixel, float depth)
+{
+    return ssr_orthographic() ? depth * ssr_depth_range() : view_depth(pixel, depth);
+}
+
+// A block's class: the flat normal (flat_surface_normal) of the average of its four pixels' normals, which evens out what
+// a normal map, ripples, puddles' bumps or ice plates tilt pixel by pixel (the target's length carries the HBAO's part, so
+// each is normalized). Where its pixels all lie on the view's own half (always with one view), one bilinear read at its
+// centre; by the line between two views, the pixels of the view's own half that aren't the background alone (the other
+// view drew the rest), or `fallback` where none is. (With one view the background's and, at a target view's rect, the
+// cleared outside's normals count in a block they share: Known.)
+float3 ssr_block_class(int2 texel, float3 fallback)
+{
+    const float2 centre = ssr_block_centre(texel);
+    // (A pixel centre lies 0.71 render pixels from the block's at most: 1.5 inside the view's edge keeps it 3/8 in.)
+    if (view_own_side_by(centre, inverse_resolution, 1.5f))
+    {
+        const float3 encoded = normal_texture.SampleLevel(normal_sampler, centre, 0.0f).xyz * 2.0f - 1.0f;
+        return flat_surface_normal(dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 1.0f));
+    }
+    const int2 full_resolution = int2(1.0f / inverse_resolution + 0.5f);
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (int index = 0; index < 4; ++index)
+    {
+        const int2 pixel = min(2 * texel + int2(index & 1, index >> 1), full_resolution - 1);
+        if (!view_own_side((float2(pixel) + 0.5f) * inverse_resolution) || sample_depth_at(pixel) >= 0.99999f)
+        {
+            continue;
+        }
+        const float3 encoded = sample_normal_at(pixel).xyz * 2.0f - 1.0f;
+        sum += dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 0.0f);
+    }
+    return dot(sum, sum) > 1.0e-8f ? flat_surface_normal(normalize(sum)) : fallback;
+}
+
+// Whether two blocks' classes may share their rays. By how far their flat normals' heights lie apart, so that the
 // ground (and anything level: roofs, sills, the ice), a wall and a ceiling keep apart where they meet, where their planes'
-// depths agree (1 within 0.3, 0 from 0.6 on; a wall's heading, which a normal map turns pixel by pixel, doesn't part
-// them: two walls part by their planes).
+// depths agree (1 within 0.3, 0 from 0.6 on); and two walls by their headings, loosely, so that they part at a crease
+// (where their planes meet too) and what a normal map turns a wall by doesn't part it (1 within 45 degrees, 0 from 60).
 float ssr_class_weight(float3 a, float3 b)
 {
-    return saturate((0.6f - abs(a.y - b.y)) / 0.3f);
+    const float level = saturate((0.6f - abs(a.y - b.y)) / 0.3f);
+    // (Walls: flat_surface_normal snapped them level, y 0 and xz a unit heading.)
+    return abs(a.y) < 0.35f && abs(b.y) < 0.35f ? level * saturate((dot(a.xz, b.xz) - 0.5f) / 0.2f) : level;
 }
 
-// The plane through `position` with normal `plane_normal` as the screen sees it: the reciprocal of its view depth
-// (view_depth's) is affine in NDC on a plane, x * plane.x + y * plane.y + plane.z. False (plane 0) where the camera's
-// rays run along the plane, seen edge on.
+// The plane through `position` with normal `plane_normal` as the screen sees it, so that its linear depth
+// (ssr_linear_depth) at NDC (x, y) is ssr_plane_depth's of x * plane.x + y * plane.y + plane.z. False (plane 0) where the
+// camera's rays run along the plane, seen edge on.
 bool ssr_screen_plane(float3 position, float3 plane_normal, out float3 plane)
 {
     // In clip space the plane is q . (x, y, d, 1) = 0 for the depth-buffer value d at NDC (x, y), so d is affine in x
-    // and y; and 1 / view depth is the last row of inverse_view_projection times (x, y, d, 1).
+    // and y. Under a perspective 1 / view depth is the last row of inverse_view_projection times (x, y, d, 1), affine
+    // with it; under an orthographic view the linear depth is d times the depth range.
     const float4 q = mul(float4(plane_normal, -dot(plane_normal, position)), inverse_view_projection);
-    const float4 last = inverse_view_projection[3];
     plane = float3(0.0f, 0.0f, 0.0f);
     if (abs(q.z) <= 1.0e-6f * (abs(q.x) + abs(q.y) + abs(q.w)))
     {
         return false;
     }
+    if (ssr_orthographic())
+    {
+        plane = -float3(q.x, q.y, q.w) * (ssr_depth_range() / q.z);
+        return true;
+    }
+    const float4 last = inverse_view_projection[3];
     const float scale = last.z / q.z;
     plane = float3(last.x - q.x * scale, last.y - q.y * scale, last.w - q.w * scale);
     return true;
 }
 
-// The view depth of `plane` (ssr_screen_plane) where the camera's ray through `uv` meets it.
+// The linear depth of `plane` (ssr_screen_plane) where the camera's ray through `uv` meets it.
 float ssr_plane_depth(float3 plane, float2 uv)
 {
-    return 1.0f / max(abs(dot(plane, float3(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0f))), 1.0e-20f);
+    const float value = dot(plane, float3(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0f));
+    return ssr_orthographic() ? value : 1.0f / max(abs(value), 1.0e-20f);
 }
 
 #if BTBH_SSR_PASS == 1
@@ -913,7 +965,8 @@ float3 ssr_trace_ray(float2 uv, float3 position, float3 flat_normal, float3 ray,
 // passes today's gate (not the background, smoother than ssr_controls.y, not unlit, on the view's own half, a ray that
 // neither turns straight back to the camera nor grazes its surface) is traced from its own position, normal and dither:
 // the first of the block's class (ssr_class_weight at least a half: where a block straddles a wall's foot, the ray the
-// street's pixels take is the street's), else the first of another. A block where none passes traces nothing.
+// street's pixels take is the street's), else the first whose class it matches at all. A block where none passes
+// traces nothing.
 float4 main(FragmentInput input) : SV_Target0
 {
     // (Rounded: 1 / inverse_resolution may fall a hair short of the width.)
@@ -931,8 +984,10 @@ float4 main(FragmentInput input) : SV_Target0
         gathered_roughness.w, gathered_roughness.y, gathered_roughness.z, gathered_roughness.x
     };
     const float unlit[4] = { gathered_unlit.w, gathered_unlit.y, gathered_unlit.z, gathered_unlit.x };
-    const float3 block_class = ssr_block_normal(centre);
-    // 0: none yet; 1: a pixel of another class than the block's; 2: one of its class (the search's end).
+    const float3 block_class = ssr_block_class(int2(input.position.xy), float3(0.0f, 1.0f, 0.0f));
+    // 0: none yet; 1: a pixel whose class the block's half matches (ssr_class_weight between 0 and a half); 2: one of
+    // its class (a half or more: the search's end). A pixel of another class (0) isn't traced: the denoise and the
+    // upsample take a texel as the block's class, which such a pixel can't use, and only another surface could.
     int found = 0;
     int2 traced_pixel = int2(0, 0);
     float traced_depth = 1.0f;
@@ -957,7 +1012,8 @@ float4 main(FragmentInput input) : SV_Target0
         const float3 view = view_direction(pixel, position);
         const float3 reflecting_normal = normalize(lerp(flat_normal, normal, 0.25f));
         const float3 ray = reflect(-view, reflecting_normal);
-        const int rank = ssr_class_weight(flat_normal, block_class) >= 0.5f ? 2 : 1;
+        const float class_weight = ssr_class_weight(flat_normal, block_class);
+        const int rank = class_weight >= 0.5f ? 2 : (class_weight > 0.0f ? 1 : 0);
         if (dot(ray, view) > 0.9f || dot(ray, flat_normal) < 0.05f || rank <= found)
         {
             continue;
@@ -974,11 +1030,16 @@ float4 main(FragmentInput input) : SV_Target0
     {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
-    // The block's plane at its centre (where the traced surface is seen edge on, its own view depth stands in).
+    // The block's plane at its centre (where the traced surface is seen edge on, its own linear depth stands in), kept
+    // within the half floats' range (above 0, so that it marks a traced texel, and below 65504, near a plane's horizon).
     float3 plane;
-    const float centre_depth = ssr_screen_plane(traced_position, block_class, plane)
-        ? ssr_plane_depth(plane, centre)
-        : view_depth(traced_pixel, traced_depth);
+    const float centre_depth = clamp(
+        ssr_screen_plane(traced_position, block_class, plane)
+            ? ssr_plane_depth(plane, centre)
+            : ssr_linear_depth(traced_pixel, traced_depth),
+        1.0e-4f,
+        6.0e4f
+    );
     const float3 radiance = ssr_trace_ray(
         (float2(traced_pixel) + 0.5f) * inverse_resolution,
         traced_position,
@@ -1004,13 +1065,13 @@ float4 main(FragmentInput input) : SV_Target0
     const float2 inverse_size = 1.0f / float2(size);
     const int2 texel = clamp(int2(input.position.xy), int2(0, 0), size - 1);
     const float4 centre = reflection_texture.SampleLevel(reflection_sampler, (float2(texel) + 0.5f) * inverse_size, 0.0f);
-    if (centre.a >= 0.0f)
+    if (!(centre.a < 0.0f))
     {
-        return centre;
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     const float centre_depth = -centre.a;
     const float tolerance = 0.02f * centre_depth + 0.02f;
-    const float3 centre_normal = ssr_block_normal(ssr_block_centre(texel));
+    const float3 centre_normal = ssr_block_class(texel, float3(0.0f, 1.0f, 0.0f));
     float3 sum = float3(0.0f, 0.0f, 0.0f);
     float weight_sum = 0.0f;
     [unroll]
@@ -1028,13 +1089,13 @@ float4 main(FragmentInput input) : SV_Target0
             continue;
         }
         const float4 tap = index == 4 ? centre : reflection_texture.SampleLevel(reflection_sampler, at_uv, 0.0f);
-        if (tap.a >= 0.0f)
+        if (!(tap.a < 0.0f))
         {
             continue;
         }
         const float tent = (offset.x == 0 ? 1.0f : 0.5f) * (offset.y == 0 ? 1.0f : 0.5f);
         const float class_weight =
-            index == 4 ? 1.0f : ssr_class_weight(ssr_block_normal(ssr_block_centre(at)), centre_normal);
+            index == 4 ? 1.0f : ssr_class_weight(ssr_block_class(at, centre_normal), centre_normal);
         const float weight = tent * saturate(1.0f - abs(-tap.a - centre_depth) / tolerance) * class_weight;
         sum += tap.rgb * weight;
         weight_sum += weight;
@@ -1118,7 +1179,7 @@ float4 main(FragmentInput input) : SV_Target0
     [unroll]
     for (int class_index = 0; class_index < 4; ++class_index)
     {
-        classes[class_index] = ssr_block_normal(ssr_block_centre(texels[class_index]));
+        classes[class_index] = ssr_block_class(texels[class_index], flat_normal);
     }
     // The pixel's class: its own block's (texel floor(pixel / 2): tap 0 or 1 across for an odd or even column, 0 or 2
     // down for an odd or even row), whose average evens out what a normal map turns pixel by pixel; but its own flat
@@ -1128,7 +1189,7 @@ float4 main(FragmentInput input) : SV_Target0
     // (Where the pixel's surface is seen edge on, its own view depth stands in for its plane's.)
     float3 plane;
     const bool planar = ssr_screen_plane(position, own_class, plane);
-    const float pixel_depth = view_depth(pixel, depth);
+    const float pixel_depth = ssr_linear_depth(pixel, depth);
     const float bilinear[4] = {
         (1.0f - f.x) * (1.0f - f.y),
         f.x * (1.0f - f.y),
@@ -1140,7 +1201,7 @@ float4 main(FragmentInput input) : SV_Target0
     [unroll]
     for (int index = 0; index < 4; ++index)
     {
-        if (taps[index].a >= 0.0f)
+        if (!(taps[index].a < 0.0f))
         {
             continue;
         }

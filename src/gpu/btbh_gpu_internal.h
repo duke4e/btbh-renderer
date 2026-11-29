@@ -676,7 +676,8 @@ void btbh_gpu_window_scene_distortion_textures(
     SDL_GPUTexture **reactive
 );
 /* RFC 0021 (half-resolution reflections, since 0.20.0), for the smokes: the window's half-size reflections, traced ([0])
-   and denoised ([1]) (RGBA16F), and their size; NULL and 0 where the window's runtime hasn't made them. */
+   and denoised ([1]) (RGBA16F), and their size; NULL and 0 where the window's runtime hasn't made them. Any out-parameter
+   may be NULL. */
 void btbh_gpu_window_scene_ssr_half_textures(
     BTBHGPUWindow *window,
     SDL_GPUTexture *textures[2],
@@ -842,8 +843,11 @@ bool btbh_gpu_cost_split(SDL_GPUCommandBuffer **command, BTBHGPUCostGroup finish
 typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_NONE = -1,
     BTBH_GPU_COST_STEP_AO = 0,                           /* ssao: the HBAO or SSAO passes (and the SSAO's resolve
-                                                            without reflections) */
-    BTBH_GPU_COST_STEP_SSR = 1,                          /* ssao: the lighting resolve with the reflections */
+                                                            without reflections, SSR off) */
+    BTBH_GPU_COST_STEP_SSR = 1,                          /* ssao: the lighting resolve with the reflections; with
+                                                            BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION (RFC 0021) the
+                                                            half-size reflections' trace, denoise and upsample, after
+                                                            the resolve where the SSAO runs it */
     BTBH_GPU_COST_STEP_BLOOM = 2,                        /* post: its downsample and upsample levels */
     BTBH_GPU_COST_STEP_COMPOSITE = 3,                    /* post: the HDR composite (fog, bloom, vignette) */
     BTBH_GPU_COST_STEP_LUT = 4,                          /* post: the LUT pass, with the grading */

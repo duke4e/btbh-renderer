@@ -682,11 +682,15 @@ struct BTBHGPUSceneRuntime {
     /* RFC 0021 (since 0.20.0, BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION), made by the first frame with the flag and SSR
        (or a prewarm with them), so a host that never sets it holds none of it: the reflections traced ([0]) and
        denoised ([1]) at half the render size each way, rounded up (RGBA16F: production_ssao_resolve.frag.hlsl's
-       BTBH_SSR_PASS blocks say what a texel holds), and their passes' pipelines for one view (BTBHGPUSceneSSRHalfPass;
-       the clipped ones are view_pipelines'). */
+       BTBH_SSR_PASS blocks say what a texel holds), the point sampler the denoise and the upsample read them with (a
+       texel centre exactly, no neighbour mixed in), and their passes' pipelines for one view (BTBHGPUSceneSSRHalfPass;
+       the clipped ones are view_pipelines'). Kept when a frame runs without the flag, as the HBAO's targets and the
+       volumes' grids are (so that what a prewarm made, or a player's switch back, comes without a hitch); the targets
+       are made anew at a new render size, and everything goes with the runtime. */
     SDL_GPUTexture *ssr_half_textures[2];
     uint32_t ssr_half_width;
     uint32_t ssr_half_height;
+    SDL_GPUSampler *ssr_half_sampler;
     SDL_GPUGraphicsPipeline *ssr_half_pipelines[BTBH_GPU_SCENE_SSR_HALF_COUNT];
     SDL_GPUTexture *scene_distance_texture;
     uint32_t scene_distance_width;
@@ -3012,10 +3016,10 @@ static void btbh_gpu_scene_release_ssr_half_targets(BTBHGPUSceneRuntime *runtime
 
 /* RFC 0021: the half-size reflections' pipelines for one view (production_post.vert with each pass's shader, the
    resolve's seven samplers: the trace and the denoise into RGBA16F, the upsample over the opaque scene with the HBAO
-   resolve's blend, target + rgb with its alpha kept) and their two targets (RGBA16F at the render size halved, rounded
-   up, as the HBAO's; made anew when that changes), made where missing. The pipelines come first, so a missing shader
-   (BTBH_GPU_INVALID_ARGUMENT, the message its path) leaves no target made. False, with the report set, when one can't
-   be made. */
+   resolve's blend, target + rgb with its alpha kept), the point sampler they read the targets with, and the two targets
+   (RGBA16F at the render size halved, rounded up, as the HBAO's; made anew when that changes), made where missing. The
+   pipelines come first, so a missing shader (BTBH_GPU_INVALID_ARGUMENT, the message its path) leaves nothing else made.
+   False, with the report set, when one can't be made. */
 static bool btbh_gpu_scene_ensure_ssr_half(
     BTBHGPUWindow *window,
     const char *post_vertex_shader_path,
@@ -3056,6 +3060,21 @@ static bool btbh_gpu_scene_ensure_ssr_half(
                 &runtime->ssr_half_pipelines[pass],
                 report
             )) {
+            return false;
+        }
+    }
+    if (runtime->ssr_half_sampler == NULL) {
+        SDL_GPUSamplerCreateInfo sampler_info;
+        SDL_zero(sampler_info);
+        sampler_info.min_filter = SDL_GPU_FILTER_NEAREST;
+        sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
+        sampler_info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        runtime->ssr_half_sampler = SDL_CreateGPUSampler(device, &sampler_info);
+        if (runtime->ssr_half_sampler == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
             return false;
         }
     }
@@ -14845,6 +14864,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             for (uint32_t slot = 0u; slot < 7u; ++slot) {
                 ssr_half_samplers[slot].sampler = runtime->scene_color_sampler;
             }
+            /* (The half-size targets through a point sampler: each texel read at its centre, exactly.) */
+            ssr_half_samplers[5].sampler = runtime->ssr_half_sampler;
             bool ssr_half_ok = views_clipped
                 ? btbh_gpu_scene_render_fullscreen_views(
                     command,
@@ -17815,10 +17836,16 @@ void btbh_gpu_window_scene_ssr_half_textures(
     uint32_t *height
 ) {
     const BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
-    textures[0] = runtime != NULL ? runtime->ssr_half_textures[0] : NULL;
-    textures[1] = runtime != NULL ? runtime->ssr_half_textures[1] : NULL;
-    *width = runtime != NULL ? runtime->ssr_half_width : 0u;
-    *height = runtime != NULL ? runtime->ssr_half_height : 0u;
+    if (textures != NULL) {
+        textures[0] = runtime != NULL ? runtime->ssr_half_textures[0] : NULL;
+        textures[1] = runtime != NULL ? runtime->ssr_half_textures[1] : NULL;
+    }
+    if (width != NULL) {
+        *width = runtime != NULL ? runtime->ssr_half_width : 0u;
+    }
+    if (height != NULL) {
+        *height = runtime != NULL ? runtime->ssr_half_height : 0u;
+    }
 }
 
 BTBHGPUResult btbh_gpu_window_scene_present_views(
@@ -19306,6 +19333,9 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
         btbh_gpu_scene_release_hbao_targets(window->scene_runtime, device);
         /* RFC 0021: the half-size reflections' targets and one-view pipelines (the clipped ones: view_pipelines). */
         btbh_gpu_scene_release_ssr_half_targets(window->scene_runtime, device);
+        if (window->scene_runtime->ssr_half_sampler != NULL) {
+            SDL_ReleaseGPUSampler(device, window->scene_runtime->ssr_half_sampler);
+        }
         btbh_gpu_scene_release_pipeline_array(
             device,
             window->scene_runtime->ssr_half_pipelines,

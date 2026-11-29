@@ -1930,26 +1930,32 @@ enum {
      *   against the full-resolution depth. Then a small depth- and class-weighted blur of the half-size result.
      * - Every pixel that reflects takes it from the four half-size texels round it, weighted by how near each lies to
      *   the pixel's own surface (where the pixel's flat plane, the ground's or a wall's, meets the camera's ray through
-     *   the texel) and by class (the ground, walls and ceilings keep apart where they meet), with its own gate
-     *   (roughness, unlit, the background), Fresnel, intensity and roughness fade: glass panes, puddles and ice cracks
-     *   keep their full-resolution edges. A pixel that no texel matches (a thin surface amid others) takes no
-     *   reflection rather than a neighbour's: nothing bleeds across a silhouette or a wall's foot.
+     *   the texel) and by class (the ground, walls and ceilings keep apart where they meet, and two walls at a crease
+     *   of 60 degrees or more), with its own gate (roughness, unlit, the background), Fresnel, intensity and roughness
+     *   fade: glass panes, puddles and ice cracks keep their full-resolution edges. A pixel that no texel matches (a
+     *   thin surface amid others) takes no reflection rather than a neighbour's: nothing bleeds across a silhouette or a
+     *   wall's foot. Under an orthographic view the depth weighed by is the distance from the near plane (the march's
+     *   thickness test, as at full resolution, assumes a perspective).
      * - It adds nothing to FSR 3's reactive mask (as the reflections never did). Under FSR 3's jitter a still frame's
      *   reflections flicker a little more than at full resolution, as RFC 0021 measured (the frame bench's rain at 4K
      *   High: 0.8 % of the reflecting pixels change by more than 8 levels frame to frame, against 0.2 % at full
      *   resolution; their mean change is about today's).
-     * - Without SSR (ssr_intensity, ssr_max_roughness or ssr_max_distance 0) it changes nothing, to the byte.
+     * - Without SSR (ssr_intensity, ssr_max_roughness or ssr_max_distance 0; none may be below) it changes nothing, to
+     *   the byte.
      * - The SSAO's resolve (production_ssao_resolve.frag) then runs only with the SSAO (ssao_enabled 1, or the
      *   cascades' contact AO): it lays the occlusion and marches nothing, and the reflections are added over its
      *   result; otherwise it doesn't run and they are added over the opaque scene, before the transparent pass, as
      *   always. The cost log's pass frames time all three passes in their ssr step (ssr_ms), with that resolve.
-     * - Scene views (RFC 0014): each view traces and takes up its own half; no read crosses the line between them, the
-     *   fade by the line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a render pixel of the line take
-     *   none (each is drawn by both views; none on a line along pixel edges, as a split at the frame's middle).
+     * - Scene views (RFC 0014): each view traces and takes up its own half; no colour, depth or normal read crosses
+     *   the line between them, the fade by the line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a
+     *   render pixel of the line take none (those within 1/4 both views draw, which the blend would add up, and an 1/8
+     *   more is the rasterizer's margin; none lie there on a line along pixel edges, as a split at the frame's
+     *   middle).
      * - Renders into targets (render_to_target, target views) take it too, at the target's render size.
      * - With it, btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target) also makes its passes'
      *   pipelines and the two half-size targets (RGBA16F: 14.7 MB together at a 2560 x 1440 render, 2.3 MB at 960 x
-     *   600), when its post has SSR too. Without the flag nothing of it is made.
+     *   600), when its post has SSR too. Without the flag nothing of it is made; once made, it is kept while frames
+     *   run without the flag (as the HBAO's targets are), and goes with the scene.
      * - Needs production_ssr_trace.frag, production_ssr_denoise.frag and production_ssr_upsample.frag (this release's)
      *   beside the present's post fragment shader: a frame with SSR and the flag without one fails with
      *   BTBH_GPU_INVALID_ARGUMENT naming the file; so does a prewarm with them. A renderer before 0.20.0 refuses the
