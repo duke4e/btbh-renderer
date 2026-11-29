@@ -455,6 +455,30 @@ that read the instances' custom floats).
   reports Apple2) allow 32 bytes, so a host turns those off there; SDL 3.4.2's GPU API exposes neither the limit nor
   the family, so the renderer can't detect it or fall back by itself.
 
+### 0.20.0: the candidate's Mac run
+
+From the Mac's run of `candidate/v0.20.0` (`87aafdf6`; macOS 27.2.1, M4 Pro): RFC 0016's position invariance holds on
+Metal (every post chain of `btbh_gpu_scene_prepass_smoke` byte for byte as the `LESS_EQUAL` reference, both finders,
+the ties, the neighbours, the refusals); three test failures and one clang `-Werror` break, none of them in a frame. No
+frame or shader changes.
+
+#### Fixed
+- **The lazy creation log named Metal pipelines after other shaders** (`BTBH_GPU_LOG_LAZY_CREATION`, the windows' lazy
+  creation reports). The log names a pipeline's shaders from a table of the shaders made, by handle, and the renderer
+  releases a pipeline's shaders just after making it. SDL's Metal backend frees a shader at its release (Vulkan's waits
+  for the pipelines that use it), so the next shader could take the same address; the table kept the released
+  shader's entry, the first match won, and a pipeline was logged with another one's file. On the Mac RFC 0016's opaque
+  pipelines showed up as `fs=production_shadow_fast.frag` with the opaque pass's colour targets, and the prepass smoke
+  counted them as the prepass's (the pipelines themselves were right: the frames matched the reference). Making a
+  shader now drops an older entry with its handle. `btbh_gpu_lazy_creation_smoke` checks the table with made-up handles
+  (`btbh_gpu_lazy_creation_test_shader_name`, `btbh_gpu_internal.h`, test-only); the prepass smoke's counts (6 and 7)
+  are the same on every backend: the prepass's pipelines have no colour target on Metal either.
+- **`btbh_gpu_scene_prepass_smoke`'s cost-log run off Windows:** it restores stdout with `dup2`, which returns the new
+  descriptor on POSIX (Windows' `_dup2` returns 0); the check is now against -1.
+- **`btbh_gpu_volumes_smoke` under clang `-Werror`:** an unused `names` array in the global cap's parity check is gone.
+  Every test source passes clang 19's (the Swift 6.2.3 toolchain's) `-fsyntax-only -Wall -Wextra -Wpedantic` with its
+  target's definitions and include directories, with and without `__APPLE__`.
+
 ## [0.19.1] — 2026-11-29
 
 0.19.1: a patch on 0.19.0 from Be The Bullet Hell v2's tests. The lit volumes skip a frame with nothing to draw (no
