@@ -1,7 +1,13 @@
 # RFC 0022: A lean scene shader tier for phones and Low
 
-- **Status:** Draft (2026-11-30). Drafted on `rfc/0022-lean-tier`, from master `49f57a09` (v0.22.0 plus docs). For 0.24.0,
-  after 0.23.0 (the PCF tent opt-in and the fast hash). Docs only: nothing here is built.
+- **Status:** Accepted (2026-11-30): v2 answered all 17 questions ("Decisions (v2, 2026-11-30)" at the end). **The
+  shadow option is pending Round 5:**
+  - (f), the kaiju's own map alone, if its frame is 33 ms or less with the phone post;
+  - else B, the unshadowed file with a kaiju blob, if that one is;
+  - A, with the buildings' shadows, only as the fallback if the owner accepts neither look.
+
+  Drafted on `rfc/0022-lean-tier`, from master `49f57a09` (v0.22.0 plus docs). For 0.24.0, after 0.23.0 (the PCF
+  tent opt-in and the fast hash). Docs only: nothing here is built.
 - **Requested by:** Be The Bullet Hell v2, on Android. On the Xiaomi 12X (Adreno 650) v2's Low preset draws its main
   pass in 277-283 ms with 0.22.0, and 165 ms with 0.23.0's PCF tent. The owner's decision, relayed by v2 from the Mac
   session: "We can also reduce the number of shaders; playability matters more than beauty." On phones the owner
@@ -88,7 +94,10 @@
     - **(a) The 9-gather tent:** the same picture as (b) within 1/255, at about twice its cost on the full shader.
       Not recommended.
     - **(d) A blob, or (e) a projected shadow:** the only kaiju shadow the unshadowed file can have.
-  - **Recommended:** (c) by default, and (b) if the owner's look check wants the crisp shadow back.
+  - **Decided (v2, Questions 4 and 5):** the target is about 30 fps. The shipping option is (f) if Round 5 puts its
+    frame at 33 ms or less with the phone post, else B if that one gets there. With the sun's shadow on (A, the
+    fallback), the kaiju takes (c), and (b) only if the owner wants it crisp. The Mac shows the owner (c) first,
+    through the no-build check.
 - **Expected cost on the phone.** These are measured by the Mac at v2's current phone Low (665 lines, world detail
   off), with today's post:
   - `pcf_lean_noibl`: main 38-39 ms, frame 51-52 (about 20 fps);
@@ -102,12 +111,13 @@
   30 fps needs a cheaper post (estimated 10 → 3-5 ms, mostly without renderer work) **and** lean shading well under
   `pcf_lean_noibl`'s 26 ms above `flat`. That points to the kaiju's own map alone, without the sun's ((f), estimated
   main 22-34), or the unshadowed file with blobs (estimated 18-26). Both keep the body shadows and give up the
-  buildings'. Round 5 prices them, and the owner picks by look.
+  buildings'. v2 decided: (f) if it reaches a frame of 33 ms or less with the phone post in Round 5, else B.
 - **A cheaper post for phones** has its own section. At Low, FSR 1's EASU and RCAS run at the 2400 x 1080 output, and
-  the rest runs at the render size. v2's `BTBH_GPU_SCENE_UPSCALE_LINEAR` drops the output-size passes today, and AA
-  off drops FXAA. A fused post pass is renderer work for later.
-- **Before building:** a fifth diagnostic round prices the exact candidate and its options on the phone (half a day
-  here, one phone session). Then the tier: about 8-9 days.
+  the rest runs at the render size. v2's `BTBH_GPU_SCENE_UPSCALE_LINEAR` drops the output-size passes, and AA off
+  drops FXAA. v2 takes both at phone Low now (decision 14). A fused post pass is renderer work for later.
+- **Before building:** a fifth diagnostic round prices the options on the phone with the phone post, and its frame
+  times pick the shadow option (half to three quarters of a day here, one phone session). Then the tier: about 8-9
+  days.
 
 ## Need
 
@@ -229,7 +239,7 @@ surface variant 0 and has no world detail (`scene.c:1967-1981`). v2 makes every 
 | Enemy ranks (veteran, elite, boss, hull, biome), the boss's states (armour, punish "hit me now", wind-up tell), hit flashes (strong, soft), frozen bodies, the loot crawler | `SURFACE_RIM` materials with tint, strength and glow (`v2-render/src/bodies.rs:26-67`, `:883-938`) | lean file | **kept** (a pow and two normalizes, no loop) | sure |
 | Enemy body colour | white albedo times the role colour (instance colour) | lean file | kept (core) | sure |
 | **Enemies' ground shadows** at Low: a soft disc under each body, 1.45 times its radius, alpha 0.4 in the `enemy_disc` colour (frost-blue when frozen), smaller and fainter under a body in the air. Bodies cast no sun shadow at Low: "the disc under each stays" | unlit, alpha, surface 0 (`v2-render/src/scene.rs:3520-3557`, `:322-323`, `:177-180`); `casts_shadow: self.body_shadows` (`scene.rs:3010`, `:744-746`), false at `Shadows::Low` (`v2-game/src/main.rs:9471`, `graphics.rs:226-229`) | fast unlit | untouched: in every lean frame | sure |
-| Enemies' sun shadows (Medium and High shadow quality only) | bodies cast into the sun's map | the sun's map, read by the lit shader | `_lean` receives them as it receives the buildings' (no shader cost), if v2 lets bodies cast on phones (Question 16) | sure (code) |
+| Enemies' sun shadows (Medium and High shadow quality only) | bodies cast into the sun's map | the sun's map, read by the lit shader | `_lean` would receive them at no shader cost; v2 decided against it on phones (decision 16: the discs only) | sure (code) |
 | Attack telegraphs (circle, lane, line: fill and edge) | unlit alpha decals, gain 1.5 to reach the bloom (`v2-render/src/vfx.rs:855-905`) | fast unlit | untouched | sure |
 | Hit and blast flipbooks, scars; scorches and stains | unlit alpha billboards and decals (`vfx.rs:909-933`, `scars.rs:510-516`, `:644`); scorches and stains not traced | fast unlit | untouched | sure for the flipbooks and scars, inferred for the rest |
 | The kaiju's x-ray fill and rim, its outline, the afterimage's rim | unlit alpha models with the stencil (`scene.rs:1120-1144`, `:2612-2620`, `:2734-2743`) | fast unlit | untouched (the stencil is pipeline state) | sure |
@@ -388,6 +398,20 @@ day and dusk, 0.53 at night; `v2-game/src/kaiju_light.rs:141-146`). The spot's o
    kaiju's crisp shape; (d) costs nothing in the shader. The owner picks after Round 5.
 4. **Not recommended:** (a), which gives (b)'s picture at about twice its cost; and (e), whose artifacts the renderer
    can't fix with one stencil.
+
+**Decided (v2, 2026-11-30, decisions 4, 5 and 16):**
+- **The order of preference** is (f), then B, then A:
+  - **(f) ships** if Round 5 measures its frame at 33 ms or less with the phone post. It keeps a real kaiju shadow.
+  - **B ships** if (f) misses and B makes it.
+  - **A ships only as the fallback,** if the owner accepts neither look. Under A the kaiju takes (c), and (b) only if
+    the owner wants it crisp.
+- **The Mac runs the no-build check of (c)** and shows the owner.
+- **Not (a) and not (e).**
+- **The enemies keep their discs only,** without body sun shadows.
+- Since (f) is preferred, the kaiju's own map through PCF (the code of (b) and (f)) is part of phase 1.
+
+Not decided: what happens if neither (f) nor B reaches 33 ms. The coordinator takes Round 5's numbers back to v2
+then.
 
 In v2's orthographic, sun-only mode the occluder's reach is 2.5 times the map's depth and never eases
 (`v2-render/src/kaiju_light.rs:22-25`), so the lean spot drops the reach gather: the share is
@@ -549,11 +573,15 @@ if (on_a_phone && preset_is_low) {
 /* the same post for btbh_gpu_window_scene_prewarm at load, and for every present */
 ```
 
-v2's side under the bit (Questions 4 and 5):
-- the kaiju in the sun's map, option (c): `ShadowMode::Off`, as `BTBH_KAIJU_SHADOW=off` does today;
-- or its own map kept, option (b): nothing to change;
-- toward 30 fps: the sun's shadow off (`directional_shadow_enabled = 0`) with the kaiju's own map on, option (f); or
-  both off for the unshadowed file, with its leap disc drawn while it stands too, option (d).
+v2's side at phone Low (decisions 4, 5, 11 and 14):
+- **The flag** at Low on phones only (Android and iOS).
+- **The phone post:** `upscale_mode` LINEAR and AA off.
+- **The shadows,** by Round 5's pick:
+  - (f): the sun's shadow off (`directional_shadow_enabled = 0`), the kaiju's own map on, so nothing changes in
+    `kaiju_light.rs`;
+  - or B: both off, with the kaiju's leap disc drawn while it stands too, option (d);
+  - or the fallback A: the kaiju in the sun's map, option (c) (`ShadowMode::Off`, as `BTBH_KAIJU_SHADOW=off` does
+    today), and its own map, option (b), only if the owner wants it crisp.
 
 The enemies' discs need nothing: they are drawn as today.
 
@@ -571,7 +599,8 @@ The enemies' discs need nothing: they are drawn as today.
   - No volume group (`VolumeQuality::Low`) was relayed.
 - **Geometry: about 12 ms of the main pass doesn't depend on resolution** (the Mac). That is 1.2M triangles in about
   1,380 draws, already with distance models, and `flat` measures it: 12 ms at Low and at a quarter scale. It is
-  v2's to cut (Question 17).
+  v2's to cut (Question 17). Since v2 `17464ebab`, phones draw distance models at every preset, and the Mac is trying
+  a phone LOD bias (decision 17).
   - Inferred: `pcf_lean_noibl`'s main pass barely moved from Low to half scale (38-39 → 37), while 0.23.0's shader
     did (144-145 → 106). At 1.2M triangles over 0.4-1 Mpix, every small triangle shades at least a whole 2x2 quad.
     So the lean pass may be bound by triangles as much as by pixels, and fewer triangles may cut its shading too. The
@@ -621,6 +650,9 @@ pass. These are estimates.
   v2 prefers, once the pass frames show what is left. Lean lit particles belong there too, if transparent matters
   then.
 
+**Decided (v2, decision 14):** LINEAR and AA off at phone Low, now, on v2's side; the softer look is accepted. The
+Mac is also trying a lower-resolution swapchain. RFC 0023's fused pass is welcome later. Round 5 runs with this post.
+
 ## Expected phone cost (item 6)
 
 ### Measured: the Mac's render-scale run
@@ -665,36 +697,65 @@ Main pass plus post plus about 3 ms of the rest (about 2 without the sun's map).
 **30 fps (33.3 ms):**
 - **A doesn't reach it** at Low, with any post: its sun shadow alone is about the 26 ms the frame can't spare.
 - **(f) or B with a phone post can.** Both keep the body shadows the owner requires (the kaiju's, crisp or a blob, and
-  the enemies' discs) and give up the buildings' shadows. Round 5 prices them, and the owner picks by look.
+  the enemies' discs) and give up the buildings' shadows. v2 decided (decision 5): (f) if Round 5 measures its frame
+  at 33 ms or less with the phone post, else B; A only as the fallback if the owner accepts neither look.
 - **A lower render scale** doesn't buy the lean pass much between 0.62 and 0.5 (37 against 38-39). A quarter scale
   does, at a size nobody has judged.
 - **Fewer triangles** cut the 12 ms floor, and maybe part of the shading (Question 17).
 - Round 3's 1608 x 724 numbers (world detail on in v2's kit) gave the same picture: `pcf_lean_noibl` 42 against
   `flat` 18.
 
-## Round 5 (before building): the candidate, priced
+## Round 5 (before building): the shadow option, picked by its frame
 
-The diagnostic branch prices the exact candidate before any production code. It already has every cut as a define, so
-this is about half a day here and one phone session. All are `production_model[_cover]_2d_shadows_diag_<name>`, as
-before, with today's 15-sampler layout and its keep-alive.
+Updated for v2's decisions. Round 5 picks the shadow option by **the whole frame with the phone post**, against
+33 ms. The diagnostic branch builds it before any production code. It already has every cut as a define, so this is
+about half to three quarters of a day there and one phone session.
+- The cuts are `production_model[_cover]_2d_shadows_diag_<name>`, as before, with today's 15-sampler layout and its
+  keep-alive.
+- The kaiju's own map is read through the comparison sampler in the fill's slot (t6/s6), which the C side binds for
+  these names as it does for `pcf_spot`.
 
-**Today, before any build:** `pcf_lean_noibl` with `BTBH_KAIJU_SHADOW=off` in `btbh-env.txt`. That is option (c) on
-the phone: the owner's look check of the kaiju's shadow through the sun's map, and its `main_ms`, which should equal
-`pcf_lean_noibl`'s 38-39.
+**First, before any build (decision 13):** the Mac runs `pcf_lean_noibl` with `BTBH_KAIJU_SHADOW=off` in
+`btbh-env.txt` and shows the owner. That is option (c), the kaiju through the sun's map: the fallback A's look. Its
+`main_ms` should equal `pcf_lean_noibl`'s 38-39.
 
-| `BTBH_GPU_DIAG_MODEL_FS=` | What | Answers |
-| --- | --- | --- |
-| `lean_candidate` | `pcf_lean_noibl` plus the L1 ambient, the four kept surfaces, flat ice, no spot light | A's number; run with `BTBH_KAIJU_SHADOW=off`, option (c) |
-| `lean_l0` | the candidate with L0 ambient (`irradiance_sh[0]` alone) | Question 3: what the L1 costs |
-| `lean_spot` | the candidate plus the kaiju's own map through PCF (the comparison binding in the fill's slot, as `pcf_spot` does), the share without the reach gather | (b) with the spot on (v2's default); with `BTBH_KAIJU_SHADOW=off` it prices the compiled-in spot left off, which must be about `lean_candidate` |
-| `lean_spot_only` | `lean_spot` with the sun's lookup compiled out (the sun's map is still drawn; `main_ms` prices the shader) | (f), and whether it needs a third file (against `lean_spot` with the sun off by uniform, which needs a v2 dev switch: `light.rs:351` always sets 1) |
-| `lean_unshadowed` | the candidate without any shadow lookup | B's number (a 2d file reading no shadow; the unshadowed layout itself isn't in the diag) |
-| `lean_points` | the candidate plus the point-light loop alone | Question 6 |
-| `lean_color_only` | the candidate with `SV_Target0` alone | Question 8 |
+**The run conditions, for every run:**
+- the Xiaomi 12X at v2's phone Low: 0.62 scale, 665 lines (decision 15);
+- world detail off, distance models at every preset (v2 `17464ebab`);
+- **the phone post:** `upscale_mode` LINEAR and AA off (decision 14);
+- the same bench (stage 2, and the title);
+- medians of `main_ms`, `post_ms`, the shadow group and the frame;
+- for each cut, the Vulkan register maximum (`vkGetPipelineCacheData`) and one pipeline's compile time.
 
-Plus, from the Mac: the Vulkan register maximum and the compile time of `lean_candidate` and `lean_spot`. Ideally also
-a repeat of `pcf_lean_noibl` at half scale (Item 5's inference), and one `BTBH_GPU_COST_PASSES=1` run with
-`upscale_mode` LINEAR and AA off (the phone post).
+**What v2 provides as dev switches,** read once like `BTBH_KAIJU_SHADOW`:
+- the sun's shadow off with the kaiju's own map kept. `directional_shadow_enabled` is always 1 today
+  (`v2-platform/src/light.rs:351`), and (f)'s frame must not draw the sun's map;
+- the kaiju's leap disc drawn while it stands too, for B.
+
+| `BTBH_GPU_DIAG_MODEL_FS=` | What is compiled in | Runs | Answers |
+| --- | --- | --- | --- |
+| `lean_candidate` | `pcf_lean_noibl` plus the L1 ambient, the four kept surfaces (rim, shatter, dissolve, soft particle), flat ice; no spot light | the sun on, `BTBH_KAIJU_SHADOW=off` | the fallback A with (c) |
+| `lean_spot` | the candidate plus the kaiju's own map through 2x2 / 3x3 comparison taps, as the occluder share of the sun without the reach gather | (1) the sun on, the spot on; (2) **the sun off** (v2's switch), the spot on; (3) the sun on, `BTBH_KAIJU_SHADOW=off` | (1) A with (b); (2) (f) through the two-map file; (3) the spot compiled in but off: it must match `lean_candidate`, or the spot costs every frame |
+| `lean_spot_only` | `lean_spot` with the sun's lookup compiled out | the sun off, the spot on | **(f)'s frame**; against `lean_spot` (2), a third file (`_lean_spot`) only if the gap is 3 ms or more (decision 8) |
+| `lean_unshadowed` | the candidate without any shadow lookup | no shadow maps (the sun off and `BTBH_KAIJU_SHADOW=off`), v2's standing blob | **B's frame** |
+| `lean_color_only` | `lean_spot_only` with `SV_Target0` alone | as `lean_spot_only` | a one-target file only if it saves 3 ms or more (decision 8) |
+
+- **`lean_unshadowed`'s frame has no shadow map, so the renderer picks `production_model_unshadowed.frag`.** The diag's
+  swap covers only the `_2d_shadows` bases today, and logs "no diagnostic cut covers" for any other. So either the
+  diag adds an unshadowed base for this cut (preferred), or the run keeps the sun's map drawn and B's frame is taken
+  as the measured frame less the shadow group's ms. Either way, the report says which.
+- **Dropped from the earlier list:** `lean_l0` (decision 3 took the L1) and `lean_points` (decision 6: only if night
+  fails).
+- **The pick (decision 5):**
+  - **(f)** if `lean_spot_only`'s frame is 33 ms or less and the owner accepts its look;
+  - **else B** if `lean_unshadowed`'s is;
+  - **A** (`lean_candidate` with (c), or `lean_spot` (1) with (b)) only if the owner accepts neither look.
+  - If neither (f) nor B reaches 33 ms, the coordinator takes the numbers back to v2. That case isn't decided.
+- **Alongside, on v2's and the Mac's side:**
+  - phone captures of night readability (decision 6) and of ice against open water (decision 7), with the picked
+    option;
+  - the lit-pipeline count at phone Low (decision 12);
+  - the lower-resolution swapchain (decision 14) and the phone LOD bias (decision 17).
 
 ## Implementation
 
@@ -702,7 +763,7 @@ a repeat of `pcf_lean_noibl` at half scale (Item 5's inference), and one `BTBH_G
 | --- | --- |
 | Round 5 on `diag/adreno-main-pass` (the seven cuts, their SPIR-V facts, the desktop smokes) | 0.5-0.75 (+ the phone session) |
 | `model.frag`: `BTBH_LEAN` around today's code (the diagnostic's cuts, as one switch), the L1 ambient, flat ice, the lean resource list; the two files; CMake | 1-1.5 |
-| The kaiju's own map through PCF in `_lean`: its comparison binding, the share from the taps without the reach gather, its uniform enable (and a third file if Round 5 asks) | 0.5-0.75 |
+| The kaiju's own map through PCF in `_lean`: its comparison binding, the share from the taps without the reach gather, its uniform enable (and a third file if Round 5 asks). It is needed for (f), v2's preferred option; if Round 5 picks B and the owner doesn't want (b) under the fallback, this row goes | 0.5-0.75 |
 | C: the bit, its validation (the cascades' refusal), the macro; the debug switch and its line; `tier=lean` in the cost line | 0.5 |
 | C: the lean pipeline sets (lazy, every vertex kind, both shadow sets, the prepass twins), the lean sampler list in every pass that binds scene samplers (main, transparent, views, targets), the selection in `variant_fragment_shader_path` and the slot lookup, refraction skipped, the missing-file error | 1.5-2 |
 | The prewarms (window, views, targets), renders into targets, views; the lazy creation log | 0.5 |
@@ -761,8 +822,9 @@ a repeat of `pcf_lean_noibl` at half scale (Item 5's inference), and one `BTBH_G
    - **The debug switch:** `1`, `0` and other values each give their expected frame to the byte.
    - **Dumps:** `BTBH_LEAN_SMOKE_DUMP` writes the pictures.
 3. **The phone guard** (v2 and the Mac, Xiaomi 12X, v2's bench at Low, stage 2 and the title):
-   - **`main_ms`:**
-     - with `BTBH_GPU_SCENE_LEAN=1`, against Round 5's `lean_candidate`;
+   - **`main_ms` and the frame,** at phone Low with the phone post (LINEAR, AA off):
+     - with `BTBH_GPU_SCENE_LEAN=1` and the picked shadow option, against its Round 5 cut. **The frame must be
+       33 ms or less** for (f) or B (decision 5);
      - with `=0`, against 0.23.0's 165 / 178.
    - **The Vulkan register maximum** of the lean pipelines, from `vkGetPipelineCacheData` and the disassembler, as for
      0.23.0. It should be at or under Round 5's candidate. `=0`'s pipelines must keep 0.23.0's 36 (cover 38): a
@@ -860,13 +922,58 @@ Each has the renderer's recommendation; v2 answers per number.
     by triangles as much as pixels (Item 5). Recommended: v2 tries a phone LOD bias (fewer kit triangles at Low on
     phones) in the same bench, since it may cut both the floor and part of the shading.
 
+## Decisions (v2, 2026-11-30)
+
+v2 answered all 17 questions, relayed by the coordinator. The owner's priority is playability over looks on phones,
+and the target is about 30 fps on the Xiaomi 12X at Low. The proposal text above follows these answers.
+
+1. **The lean set:** the kept list is accepted.
+2. **Degrade, never fall back:** accepted. A refracting batch isn't drawn.
+3. **Ambient:** the SH L1 diffuse term is accepted.
+4. **The kaiju's shadow:** (c) first. The Mac runs the no-build look check (`pcf_lean_noibl`, `BTBH_KAIJU_SHADOW=off`)
+   and shows the owner. (b) only if the owner wants it crisp. Not (a) or (e).
+5. **The road to 30 fps:** whichever of (f) and B reaches a frame of 33 ms or less with the phone post in Round 5.
+   - Prefer (f), since it keeps a real kaiju shadow.
+   - Take B if (f) misses.
+   - Ship A only as the fallback, if neither look is acceptable to the owner.
+6. **Lamps and point lights:** out. v2 checks night readability on phone captures; if that fails, the point-light
+   loop comes back.
+7. **Water, ice, cover, refraction:** water flat, ice a flat lift, no cover, no refraction. Accepted; v2 checks ice
+   against open water.
+8. **Files:** two. A third only if Round 5 shows a gain of 3 ms or more (one-target, or spot-only).
+9. **Radiance cascades with the flag:** refused, accepted. v2 hides its glow row in a lean frame.
+10. **The API:** accepted as proposed:
+    - post bit 5, `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`;
+    - the macro `BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS`;
+    - the debug switch `BTBH_GPU_SCENE_LEAN`;
+    - `tier=lean` in the cost line;
+    - a missing lean file fails the frame.
+11. **Where:** phone Low only, on Android and iOS. Desktop Low and the Deck keep the full shaders; v2 may A/B the Deck
+    later.
+12. **Prewarm:** only the tier in use, accepted. The Mac sends v2's lit-pipeline count at phone Low.
+13. **Order:** Round 5 first, with the (c) check before it. Accepted.
+14. **The phone post:** LINEAR and AA off at phone Low, now, on v2's side; the softer look is accepted. The Mac is also
+    trying a lower-resolution swapchain. RFC 0023's fused pass is welcome later.
+15. **Render scale:** stays 0.62.
+16. **Enemies:** keep the discs only, with no body sun shadows.
+17. **Phone LOD bias:** the Mac tries one on v2's side. Phones now draw distance models at every preset (v2
+    `17464ebab`).
+
+What the decisions change in the proposal:
+- **The shipping shadow option** is picked by Round 5's frame (decision 5), with A as the fallback only.
+- **The kaiju's own map through PCF** is part of phase 1, since (f) needs it.
+- **Round 5 runs with the phone post** and judges the whole frame against 33 ms. `lean_l0` and `lean_points` leave it.
+- **The phone guard** gates on the frame, not only on `main_ms`.
+
 ## Phases
 
-1. **Phase 0:** the no-build check of (c) on the phone, then Round 5 on the diagnostic branch. About half to three
-   quarters of a day here, plus the phone session. The Mac's render-scale run is done (Item 6).
-2. **Phase 1:** the lean tier as above, for 0.24.0, body shadows included. About 8-9 days, then the phone guard and
-   the Mac's check.
-3. **Alongside, on v2's side:** the phone post's LINEAR upscale and AA off (Question 14), and a phone LOD (Question 17).
+1. **Phase 0:** the no-build check of (c) on the phone, shown to the owner, then Round 5 on the diagnostic branch
+   with the phone post. Its frames pick (f), B or the fallback A. About half to three quarters of a day here, plus the
+   phone session. The Mac's render-scale run is done (Item 6).
+2. **Phase 1:** the lean tier as above, for 0.24.0, with the picked option's body shadows. About 8-9 days, then the
+   phone guard (the frame at 33 ms or less for (f) or B) and the Mac's check.
+3. **Alongside, on v2's side:** the phone post's LINEAR upscale and AA off (decision 14, now), a phone LOD bias
+   (decision 17), the dev switches Round 5 needs, and the night and ice captures (decisions 6 and 7).
 4. **Later, only if asked or measured:**
    - the point-light loop in the lean files (Question 6);
    - a one-target or a spot-only lean file (Question 8);
