@@ -40,9 +40,16 @@
  * the one without the writer), where without the bit it marks its shape: the opaque pass tests against the prepass's
  * depth (RFC 0016 decision 7).
  *
- * The hole finder (check_hole_finder): BTBH_DEBUG_PREPASS=1 turns only the sky magenta in the city (no hole), changes
- * nothing without a prepass, and shows a real hole magenta: a flagged plate the scene shader discards (an instance alpha
- * below 0), whose prepass depth keeps the ground out.
+ * The hole finder (check_hole_finder): BTBH_DEBUG_PREPASS=1 turns only the sky magenta in the city (no hole) and changes
+ * nothing without a prepass. A flagged plate with an instance alpha below 0, which the scene shader would discard, is
+ * kept (the opaque pass's cut-off for it is -FLT_MAX): no magenta, drawn as the unflagged plate with alpha 0.
+ *
+ * The finders against a mismatch (check_finders): BTBH_DEBUG_PREPASS=2 (the erosion finder: prepassed batches drawn
+ * with depth writes) is the normal frame to the byte, the ground first and last. With the prepass's view moved by a
+ * fraction of a pixel (btbh_gpu_scene_set_prepass_test_offset, test-only: the two passes disagree as on a driver that
+ * doesn't hold the position invariant), BTBH_DEBUG_PREPASS=1 shows holes magenta inside the city, and the
+ * BTBH_DEBUG_PREPASS=2 frame differs from the normal one where a farther surface drawn later shows through a flagged
+ * piece's edge (erosion).
  *
  * BTBH_GPU_SCENE_PREPASS=0 (check_switch): with the bits on, the frames, the reports and the telemetry are the plain
  * window's, byte for byte, and no prepass pipeline is made.
@@ -1915,8 +1922,8 @@ static void check_stencil(SmokeWindow *smoke) {
    - the city with the prepass draws as without the variable but where nothing covers a pixel (the sky past the
      ground's edge), which turns magenta: no magenta inside a surface (no hole), and nothing else changes;
    - without a prepass (BTBH_GPU_SCENE_PREPASS=0) the variable changes nothing;
-   - a real hole: a flagged plate whose instance alpha is below 0 (the scene shader discards every fragment of it, the
-     prepass drew it) leaves its depth with no colour, which shows magenta, where without the bit the ground shows. */
+   - a flagged plate whose instance alpha is below 0, which the scene shader discards unflagged (the ground shows
+     through), is kept flagged: no magenta, drawn as the unflagged plate with alpha 0. (check_finders makes real holes.) */
 static void check_hole_finder(SmokeWindow *smoke) {
     const uint32_t pixel_count = WIDTH * HEIGHT;
     for (uint32_t switched = 0u; switched < 2u; ++switched) {
@@ -1971,7 +1978,7 @@ static void check_hole_finder(SmokeWindow *smoke) {
     set_env("BTBH_GPU_SCENE_PREPASS", NULL);
     /* A plate whose instance alpha is -1, below the scene shader's cut-off 0. Unflagged, the shader discards it and the
        ground shows through. Flagged, the prepass has drawn its depth, so the opaque pass keeps its fragments (it pushes
-       the cut-off as -infinity): no hole and no magenta; the plate draws, as the unflagged plate with alpha 0 does. */
+       the cut-off as -FLT_MAX): no hole and no magenta; the plate draws, as the unflagged plate with alpha 0 does. */
     const float eye[3] = { 0.0f, 3.0f, 2.2f };
     const float centre[3] = { 0.0f, 0.0f, 0.0f };
     const SmokeCamera camera = look_at(eye, centre, (float)WIDTH / (float)HEIGHT, CAMERA_NEAR, CAMERA_FAR, 0.0f);
@@ -2049,6 +2056,95 @@ static void check_hole_finder(SmokeWindow *smoke) {
     for (uint32_t render = 0u; render < 4u; ++render) {
         free(plate_pixels[render]);
     }
+}
+
+/* The two finders, in the flagged window (the plain chain; one window, so each pair is presented back to back, which
+   the plain chain draws the same, checked first):
+   - BTBH_DEBUG_PREPASS=2 draws the prepassed batches in the opaque pass with depth writes (the ordinary LESS_EQUAL
+     pipelines). Where the passes agree that writes the depth already there: the frame is the normal one to the byte,
+     the ground first and last (ties included: both LESS_EQUAL);
+   - with the prepass's view moved by MISMATCH_PIXELS (the test-only offset: the passes disagree, as a driver that
+     doesn't hold the position invariant would make them), BTBH_DEBUG_PREPASS=1 shows magenta inside the city (holes:
+     the prepass covers pixels the opaque pass doesn't, or its depth came out nearer), and the BTBH_DEBUG_PREPASS=2 frame
+     differs from the normal one (erosion: the opaque pass shades an edge pixel the prepass didn't cover, keeps no
+     depth there without writes, and the ground drawn after it shows through; with writes the edge stays). */
+#define MISMATCH_PIXELS 0.6f
+
+static void check_finders(SmokeWindow *smoke) {
+    const uint32_t pixel_count = WIDTH * HEIGHT;
+    for (uint32_t ground_first = 0u; ground_first < 2u; ++ground_first) {
+        Frame frame = frame_default();
+        frame.options.chain = CHAIN_PLAIN;
+        frame.options.prepass = true;
+        frame.options.ground_first = ground_first == 1u;
+        frame.angle[0] = 0.5f;
+        Result first;
+        Result erosion;
+        Result again;
+        frame_pixels(smoke, &frame, &first);
+        set_env("BTBH_DEBUG_PREPASS", "2");
+        frame_pixels(smoke, &frame, &erosion);
+        set_env("BTBH_DEBUG_PREPASS", NULL);
+        frame_pixels(smoke, &frame, &again);
+        assert(differing_pixels(first.pixels, again.pixels, pixel_count) == 0u);
+        const uint32_t differing = differing_pixels(first.pixels, erosion.pixels, pixel_count);
+        printf("erosion finder, the ground %s: the BTBH_DEBUG_PREPASS=2 frame differs from the normal one in %u pixels\n",
+            ground_first == 1u ? "first" : "last", differing);
+        if (differing != 0u) {
+            dump("erosion-normal", first.pixels, WIDTH, HEIGHT);
+            dump("erosion-finder", erosion.pixels, WIDTH, HEIGHT);
+        }
+        assert(differing == 0u);
+        assert(erosion.report.draw_call_count == first.report.draw_call_count);
+        free_result(&first);
+        free_result(&erosion);
+        free_result(&again);
+    }
+    /* The mismatch. The sky (past the ground's edge) is magenta in the hole finder's frame either way: what counts is
+       magenta where the normal frame without the mismatch isn't sky. */
+    Frame frame = frame_default();
+    frame.options.chain = CHAIN_PLAIN;
+    frame.options.prepass = true;
+    frame.angle[0] = 0.5f;
+    Result clean;
+    frame_pixels(smoke, &frame, &clean);
+    const uint8_t *background = clean.pixels;
+    btbh_gpu_scene_set_prepass_test_offset(2.0f * MISMATCH_PIXELS / (float)WIDTH);
+    Result normal;
+    Result holes;
+    Result erosion;
+    frame_pixels(smoke, &frame, &normal);
+    set_env("BTBH_DEBUG_PREPASS", "1");
+    frame_pixels(smoke, &frame, &holes);
+    set_env("BTBH_DEBUG_PREPASS", "2");
+    frame_pixels(smoke, &frame, &erosion);
+    set_env("BTBH_DEBUG_PREPASS", NULL);
+    btbh_gpu_scene_set_prepass_test_offset(0.0f);
+    uint32_t magenta_inside = 0u;
+    for (uint32_t index = 0u; index < pixel_count; ++index) {
+        const uint8_t *pixel = holes.pixels + index * 4u;
+        const bool magenta = pixel[0] > 200u && pixel[1] < 60u && pixel[2] > 200u;
+        magenta_inside += magenta && level_difference(clean.pixels + index * 4u, background) > DITHER ? 1u : 0u;
+    }
+    const uint32_t eroded = differing_pixels(normal.pixels, erosion.pixels, pixel_count);
+    const uint32_t against_clean = differing_pixels(normal.pixels, clean.pixels, pixel_count);
+    printf("finders against a mismatch of %.1f pixels: the hole finder shows %u magenta pixels inside the city, the "
+        "erosion finder's frame differs from the normal one in %u pixels (the normal frame from the clean one in %u)\n",
+        (double)MISMATCH_PIXELS, magenta_inside, eroded, against_clean);
+    dump("mismatch-normal", normal.pixels, WIDTH, HEIGHT);
+    dump("mismatch-holes", holes.pixels, WIDTH, HEIGHT);
+    dump("mismatch-erosion", erosion.pixels, WIDTH, HEIGHT);
+    assert(magenta_inside > 0u);
+    assert(eroded > 0u);
+    /* (The offset is off again: the next frame is the clean one.) */
+    Result after;
+    frame_pixels(smoke, &frame, &after);
+    assert(differing_pixels(after.pixels, clean.pixels, pixel_count) == 0u);
+    free_result(&after);
+    free_result(&clean);
+    free_result(&normal);
+    free_result(&holes);
+    free_result(&erosion);
 }
 
 typedef struct RefusalCase {
@@ -2481,6 +2577,7 @@ int main(void) {
     check_ties(&flagged);
     check_stencil(&flagged);
     check_hole_finder(&flagged);
+    check_finders(&flagged);
     check_refusals(&flagged);
     smoke_check_runs_verify(flagged.window, "btbh_gpu_scene_prepass_smoke", runs_verify);
     close_window(&flagged);

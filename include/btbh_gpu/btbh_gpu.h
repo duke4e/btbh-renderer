@@ -1450,9 +1450,11 @@ enum {
      *   discarded would leave the prepass's depth with no colour: a hole). The scene shader's one discard that a
      *   flagged batch could reach, an albedo alpha (its texture's times the vertex's, the instance's and albedo_alpha /
      *   255) below alpha_cutoff, 0 for a flagged batch, takes only a negative alpha, and the opaque pass pushes the
-     *   cut-off as -infinity for a flagged batch: a fragment whose alpha is negative draws, as one with alpha 0 does
-     *   (without the bit it is discarded, and what lies behind shows). Nothing else in the scene shader discards a
-     *   fragment of a batch that may be flagged (the cover's variants included).
+     *   cut-off as -FLT_MAX for a flagged batch: a fragment whose alpha is negative and finite draws, as one with alpha
+     *   0 does (without the bit it is discarded, and what lies behind shows). What is still discarded is an alpha of
+     *   -inf: a host's -inf, or a negative product past -FLT_MAX (a vertex alpha times an instance alpha of about
+     *   1.8e19 each). Nothing else in the scene shader discards a fragment of a batch that may be flagged (the cover's
+     *   variants included).
      * - Refused (the present and the prewarms fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the reason),
      *   whether BTBH_GPU_SCENE_PREPASS is set or not: a batch the transparent or refraction pass draws
      *   (transparency_enabled, a blend other than ALPHA, REFRACT); depth_compare other than BTBH_GPU_SCENE_DEPTH_LESS;
@@ -1482,6 +1484,13 @@ enum {
      *   without it. A pixel the prepass covered that the opaque pass didn't shade (a hole: a platform that doesn't
      *   compute the same depth in the two passes) keeps the magenta; so does a pixel no surface at all covers (past the
      *   ground's edge, the sky). The fog and the post chain then act on it as on any pixel.
+     * - BTBH_DEBUG_PREPASS=2 (read once a present or prewarm; the erosion finder): the opaque pass draws flagged
+     *   batches with depth writes, from the ordinary LESS_EQUAL pipelines (made only in this mode). Where the two
+     *   passes compute the same depth that writes what is already there, so the frame is the same to the byte. Where
+     *   the opaque pass covers a pixel the prepass didn't (a flagged piece's edge on a platform that doesn't hold the
+     *   position invariant), a farther surface drawn after it shows through the edge without the variable (erosion:
+     *   never magenta) and doesn't with it. So a pixel that differs between a frame with BTBH_DEBUG_PREPASS=2 and the
+     *   same frame without it is erosion.
      * - A frame with no flagged batch the views let in draws no prepass, and is byte for byte as before. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS = 1u << 4
 };

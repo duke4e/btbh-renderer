@@ -6005,7 +6005,7 @@ static const char *btbh_gpu_scene_cover_problem(const BTBHGPUSceneGeometryBatch 
 /* RFC 0016: why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed (btbh_gpu_internal.h). What
    the depth-only pass draws must be what the opaque pass draws: the same depth from the same vertex shader, with every
    fragment kept. What is left of the scene shader's one discard, a negative albedo alpha below the cut-off 0, the opaque
-   pass turns off for a prepassed batch (its alpha_cutoff pushed as -infinity). */
+   pass turns off for a prepassed batch (its alpha_cutoff pushed as -FLT_MAX: every finite alpha is kept). */
 const char *btbh_gpu_scene_prepass_problem(const BTBHGPUSceneGeometryBatch *batch) {
     if (batch == NULL || (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) == 0u) {
         return NULL;
@@ -9949,10 +9949,25 @@ typedef struct BTBHGPUSceneFrameSetup {
     /* RFC 0016: batches with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS draw in the depth prepass (BTBH_GPU_SCENE_PREPASS
        isn't 0; read once a present or prewarm). Off, the bit is ignored (btbh_gpu_scene_batch_prepassed). */
     bool prepass;
-    /* RFC 0016's hole finder, BTBH_DEBUG_PREPASS=1 (read once a present): a frame that draws a prepass clears its scene
-       colour to magenta instead of its clear colour. */
-    bool prepass_debug;
+    /* RFC 0016's finders, BTBH_DEBUG_PREPASS (read once a present or prewarm): 1 the hole finder (a frame that draws a
+       prepass clears its scene colour to magenta instead of its clear colour), 2 the erosion finder (prepassed batches
+       draw in the opaque pass with depth writes on, from the ordinary LESS_EQUAL pipelines, made only then); 0 off. */
+    uint8_t prepass_debug;
 } BTBHGPUSceneFrameSetup;
+
+enum {
+    BTBH_GPU_SCENE_PREPASS_DEBUG_OFF = 0,
+    BTBH_GPU_SCENE_PREPASS_DEBUG_HOLES = 1,
+    BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION = 2
+};
+
+/* RFC 0016, test-only (btbh_gpu_internal.h): a clip-space x offset the depth prepass adds to each view's
+   view-projection, 0 but in btbh_gpu_scene_prepass_smoke's proof that the finders see a mismatch between the passes. */
+static float btbh_gpu_scene_prepass_test_clip_offset;
+
+void btbh_gpu_scene_set_prepass_test_offset(float clip_x) {
+    btbh_gpu_scene_prepass_test_clip_offset = clip_x;
+}
 
 /* RFC 0016: whether a batch draws in the depth prepass (and then at LESS_EQUAL in the opaque pass) this frame: it has
    the bit, and BTBH_GPU_SCENE_PREPASS doesn't ignore it. The present and the prewarms refused the batches the prepass
@@ -11534,7 +11549,10 @@ static bool btbh_gpu_scene_prepare_frame(
     const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
     setup->prepass = !(prepass != NULL && strcmp(prepass, "0") == 0);
     const char *prepass_debug = SDL_getenv("BTBH_DEBUG_PREPASS");
-    setup->prepass_debug = prepass_debug != NULL && strcmp(prepass_debug, "1") == 0;
+    setup->prepass_debug = (uint8_t)(prepass_debug == NULL ? BTBH_GPU_SCENE_PREPASS_DEBUG_OFF
+        : (strcmp(prepass_debug, "1") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_HOLES
+            : (strcmp(prepass_debug, "2") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION
+                : BTBH_GPU_SCENE_PREPASS_DEBUG_OFF)));
     return true;
 }
 
@@ -11802,6 +11820,32 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         cover,
                         volumes,
                         pipeline_batch != batch,
+                        report
+                    )) {
+                    return false;
+                }
+                /* RFC 0016, BTBH_DEBUG_PREPASS=2 (the erosion finder): the prepassed batch's LESS_EQUAL pipelines with
+                   depth writes too (the first build's, the ordinary ones), made only in that mode. */
+                if (pipeline_batch != batch &&
+                    setup->prepass_debug == BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION &&
+                    !btbh_gpu_scene_ensure_model_pipeline(
+                        window,
+                        vertex_shader_path,
+                        animated_vertex_shader_path,
+                        fragment_shader_path,
+                        unshadowed_fragment_shader_path,
+                        shader_format,
+                        variant_auxiliary_outputs,
+                        setup->temporal_active,
+                        setup->radiance_cascades_active,
+                        setup->cascades_fast_unlit,
+                        setup->shadows_active,
+                        setup->omni_shadows_active,
+                        animated,
+                        pipeline_batch,
+                        cover,
+                        volumes,
+                        false,
                         report
                     )) {
                     return false;
@@ -13546,6 +13590,14 @@ static bool btbh_gpu_scene_encode_prepass(
             &uniforms,
             &fragment_uniforms
         );
+        if (btbh_gpu_scene_prepass_test_clip_offset != 0.0f) {
+            /* Test-only (btbh_gpu_scene_set_prepass_test_offset): the prepass's view moved in clip space, as the jitter
+               moves it (the matrix is column-major). */
+            for (uint32_t column = 0u; column < 4u; ++column) {
+                uniforms.view_projection[column * 4u + 0u] +=
+                    btbh_gpu_scene_prepass_test_clip_offset * uniforms.view_projection[column * 4u + 3u];
+            }
+        }
         /* The batch whose state the pass holds in this view, and the lift whose block vertex uniform slot 1 holds. */
         const BTBHGPUSceneGeometryBatch *run_batch = NULL;
         const BTBHGPUSceneHeightLift *pushed_lift = NULL;
@@ -15015,11 +15067,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         depth_target.load_op = SDL_GPU_LOADOP_LOAD;
         depth_target.stencil_load_op = SDL_GPU_LOADOP_LOAD;
         depth_target.cycle = false;
-        if (setup.prepass_debug) {
+        if (setup.prepass_debug == BTBH_GPU_SCENE_PREPASS_DEBUG_HOLES) {
             /* BTBH_DEBUG_PREPASS=1, the hole finder: the scene colour starts magenta. A pixel the prepass covered and the
-               opaque pass didn't shade (a hole: the flagged surface's depth came out farther there than its prepass's,
-               or its shader discarded it) keeps it, since nothing behind the prepass's depth can draw there; so does a
-               pixel nothing at all covers (past the ground's edge, the sky). Everything else draws as without it. */
+               opaque pass didn't shade (a hole: the flagged surface's depth came out farther there than its prepass's)
+               keeps it, since nothing behind the prepass's depth can draw there; so does a pixel nothing at all covers
+               (past the ground's edge, the sky). Everything else draws as without it. */
             color_targets[0].clear_color.r = 1.0f;
             color_targets[0].clear_color.g = 0.0f;
             color_targets[0].clear_color.b = 1.0f;
@@ -15808,10 +15860,12 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     (btbh_gpu_scene_light_factor(batch) ? 512u : 0u);
                 /* RFC 0016: a prepassed batch's cut-off is 0 (refused above it), so the scene shader's discard could
                    only take a fragment whose albedo alpha is negative (host data), and one the prepass drew would leave
-                   its depth with no colour: a hole. -infinity keeps every fragment (no alpha, NaN or -inf, is below
-                   it); the batch's own run (btbh_gpu_scene_batch_continues_opaque_run) pushes it. */
+                   its depth with no colour: a hole. -FLT_MAX keeps every finite alpha (finite, unlike an infinity, under
+                   Metal's fast math too); what it leaves is an alpha of -inf: a host's -inf, or a negative product past
+                   -FLT_MAX (a vertex alpha times an instance alpha of about 1.8e19 each), absurd inputs. The batch's
+                   own run (btbh_gpu_scene_batch_continues_opaque_run) pushes it. */
                 fragment_uniforms.alpha_cutoff = btbh_gpu_scene_batch_prepassed(&setup, batch)
-                    ? -INFINITY
+                    ? -FLT_MAX
                     : batch->alpha_cutoff;
                 fragment_uniforms.surface_variant =
                     batch->surface_variant ==
@@ -15894,8 +15948,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     ((!animated && btbh_gpu_particle_lit(batch)) ||
                      btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit));
                 /* RFC 0016: a prepassed batch draws with LESS_EQUAL and no depth writes: it shades where the depth its
-                   prepass wrote is its own, and leaves that depth as it is. */
-                SDL_GPUGraphicsPipeline *model_pipeline = btbh_gpu_scene_batch_prepassed(&setup, batch)
+                   prepass wrote is its own, and leaves that depth as it is. BTBH_DEBUG_PREPASS=2 (the erosion finder):
+                   with depth writes, from the ordinary LESS_EQUAL pipeline (a copy of the batch at LESS_EQUAL). Where
+                   the two passes agree that writes the depth already there, so the frame is the same to the byte; a
+                   pixel the opaque pass covers and the prepass didn't then keeps the flagged surface's depth, where
+                   without it a farther surface drawn later shows through (erosion). */
+                const bool prepassed_batch = btbh_gpu_scene_batch_prepassed(&setup, batch);
+                const bool erosion_finder =
+                    prepassed_batch && setup.prepass_debug == BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION;
+                BTBHGPUSceneGeometryBatch erosion_batch;
+                if (erosion_finder) {
+                    erosion_batch = *batch;
+                    erosion_batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+                }
+                SDL_GPUGraphicsPipeline *model_pipeline = prepassed_batch && !erosion_finder
                     ? *btbh_gpu_scene_prepassed_pipeline_slot(
                         window->scene_runtime,
                         phase_auxiliary_geometry_outputs,
@@ -15915,7 +15981,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         shadows_active,
                         omni_shadows_active,
                         animated,
-                        batch,
+                        erosion_finder ? &erosion_batch : batch,
                         stencil_variant,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         batch_volume_variant

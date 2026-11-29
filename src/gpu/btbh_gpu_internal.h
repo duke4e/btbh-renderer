@@ -608,6 +608,12 @@ bool btbh_gpu_scene_batch_continues_opaque_run(
     bool prepass
 );
 
+/* RFC 0016, test-only (btbh_gpu_scene.c): a clip-space x offset the depth prepass adds to each view's view-projection
+   (0, the default, adds none). btbh_gpu_scene_prepass_smoke sets it to make the two passes disagree on purpose, as a
+   driver that doesn't hold the position invariant would, and proves that BTBH_DEBUG_PREPASS=1 shows the holes and
+   BTBH_DEBUG_PREPASS=2 the erosion; nothing else sets it. Not thread-safe, not in the public header. */
+void btbh_gpu_scene_set_prepass_test_offset(float clip_x);
+
 /* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL
    (also NULL for a batch without the bit): drawn in the transparent or refraction pass, depth_compare other than LESS,
    a stencil, alpha_cutoff above 0, dug_by, the DISSOLVE or SHATTER surface, an animated model. */
