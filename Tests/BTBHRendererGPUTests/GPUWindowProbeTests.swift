@@ -1063,7 +1063,9 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertTrue(nativeScene.contains(
             "    float ssr_options[2];\n    float view_projection[16];\n    float ssr_controls[4];\n"
         ))
-        XCTAssertTrue(nativeScene.contains("ambient_occlusion_active || ssr_active;"))
+        // (Since 0.20.0, RFC 0021: with BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION the reflections have passes of their
+        // own, and the resolve runs for the occlusion alone.)
+        XCTAssertTrue(nativeScene.contains("ambient_occlusion_active || (ssr_active && !ssr_half_active);"))
         // (Since 0.16.0, RFC 0014: a frame of scene views draws it clipped to each view's half.)
         XCTAssertTrue(nativeScene.contains("ssao_ok = !ambient_occlusion_active || (views_clipped"))
         XCTAssertTrue(nativeScene.contains("if (ssao_ok && ambient_occlusion_active) {"))

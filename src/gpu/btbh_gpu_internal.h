@@ -675,6 +675,14 @@ void btbh_gpu_window_scene_distortion_textures(
     uint32_t *field_height,
     SDL_GPUTexture **reactive
 );
+/* RFC 0021 (half-resolution reflections, since 0.20.0), for the smokes: the window's half-size reflections, traced ([0])
+   and denoised ([1]) (RGBA16F), and their size; NULL and 0 where the window's runtime hasn't made them. */
+void btbh_gpu_window_scene_ssr_half_textures(
+    BTBHGPUWindow *window,
+    SDL_GPUTexture *textures[2],
+    uint32_t *width,
+    uint32_t *height
+);
 /* RFC 0019 (lit volumes), for the smokes: one view's grid (view 0 or 1): scatter, the froxels' scattered light per
    extinction and extinction (RGBA16F), the emission per unit length and the local volumes' extinction (RGBA16F), the
    integrated (scattered light, transmittance) (RGBA16F) and the local volumes' transmittance (RGBA8, in r), and the

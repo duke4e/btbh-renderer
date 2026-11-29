@@ -177,6 +177,13 @@ _Static_assert(BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS == 1u, "the shared-buffers fl
 /* 0.10.0 (Be The Bullet Hell v2's findings and its kaiju shadow): a post flag, a batch flag and the spot occluder's
    flags, in bits and bytes that were there. Batch bits 3 and 4 stay free for RFC 0013's draft. */
 _Static_assert(BTBH_GPU_SCENE_POST_SSR_FACING_HITS == 4, "SSR_FACING_HITS is post bit 2");
+/* RFC 0021 (0.20.0): the half-resolution reflections take post bit 4 (bit 3 is RFC 0018's distortion), in the byte
+   that was there: BTBHGPUScenePost keeps its size. */
+#if !defined(BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION)
+#error "BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION is defined with BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION"
+#endif
+_Static_assert(BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION == 16, "SSR_HALF_RESOLUTION is post bit 4");
+_Static_assert(BTBH_GPU_SCENE_POST_DISTORTION == 8, "DISTORTION is post bit 3");
 _Static_assert(BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW == 32, "RECEIVES_NO_SPOT_SHADOW is batch bit 5");
 _Static_assert(BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY == 1 && BTBH_GPU_SCENE_SPOT_OCCLUDER_ORTHOGRAPHIC == 2,
     "the spot occluder's flags' bits");

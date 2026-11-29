@@ -1803,7 +1803,8 @@ typedef struct BTBHGPUScenePost {
      * roughest surface that reflects, how far a reflected ray looks and the thickness a hit may lie behind a
      * surface (render units). Without the radiance cascades they reflect nothing unless flags has
      * BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY: the scene's targets there mark every surface unlit, which they
-     * skip (as since they came; kept so for the hosts that run them so). */
+     * skip (as since they came; kept so for the hosts that run them so). With BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION
+     * (since 0.20.0) they are traced at half the render size in passes of their own instead. */
     float ssr_intensity;
     float ssr_max_roughness;
     float ssr_max_distance;
@@ -1918,7 +1919,39 @@ enum {
      * With it, btbh_gpu_window_scene_prewarm (and _prewarm_views) also makes the distortion's pipelines and field. With
      * it and no source drawn, the frame is as without it, to the byte. Renders into targets accept it and draw no
      * distortion. */
-    BTBH_GPU_SCENE_POST_DISTORTION = 1u << 3
+    BTBH_GPU_SCENE_POST_DISTORTION = 1u << 3,
+    /* Screen-space reflections traced at half the render size each way (RFC 0021, since 0.20.0, asked for by Be The
+     * Bullet Hell v2): a quarter of the rays, about 40 % off the reflections' cost at a 2560 x 1440 or 3840 x 2160
+     * render (a third at the Steam Deck preset's), for reflections half as sharp.
+     * - The trace: one ray for each 2 x 2 block of render pixels, from the first of its pixels that reflects (in the
+     *   fixed order top left, bottom right, top right, bottom left, the same every frame), with today's march, hit
+     *   test, BTBH_GPU_SCENE_POST_SSR_FACING_HITS, blur and fades against the full-resolution depth. Then a small
+     *   depth- and normal-weighted blur of the half-size result.
+     * - Every pixel that reflects takes it from the four half-size texels round it, weighted by how near each lies to
+     *   the pixel's own surface (its depth along the pixel's flat plane, the ground or a wall) and by how alike their
+     *   flat normals are, with its own gate (roughness, unlit, the background), Fresnel, intensity and roughness fade:
+     *   glass panes, puddles and ice cracks keep their full-resolution edges. A pixel that no texel matches (a thin
+     *   surface amid others) takes no reflection rather than a neighbour's: nothing bleeds across a silhouette.
+     * - It adds nothing to FSR 3's reactive mask (as the reflections never did). Under FSR 3's jitter a still frame's
+     *   reflections flicker a little more than at full resolution (RFC 0021's measure: 0.55 % of the reflecting
+     *   pixels change by more than 8 levels frame to frame, against 0.13 %; their mean change is today's).
+     * - Without SSR (ssr_intensity, ssr_max_roughness or ssr_max_distance 0) it changes nothing, to the byte.
+     * - The SSAO's resolve (production_ssao_resolve.frag) then runs only with the SSAO (ssao_enabled 1, or the
+     *   cascades' contact AO): it lays the occlusion and marches nothing, and the reflections are added over its
+     *   result; otherwise it doesn't run and they are added over the opaque scene, before the transparent pass, as
+     *   always. The cost log's pass frames time all three passes in their ssr step (ssr_ms), with that resolve.
+     * - Scene views (RFC 0014): each view traces and takes up its own half; no read crosses the line between them, the
+     *   fade by the line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a render pixel of the line take
+     *   none (each is drawn by both views; none on a line along pixel edges, as a split at the frame's middle).
+     * - Renders into targets (render_to_target, target views) take it too, at the target's render size.
+     * - With it, btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target) also makes its passes'
+     *   pipelines and the two half-size targets (RGBA16F: 14.7 MB together at a 2560 x 1440 render, 2.3 MB at 960 x
+     *   600), when its post has SSR too. Without the flag nothing of it is made.
+     * - Needs production_ssr_trace.frag, production_ssr_denoise.frag and production_ssr_upsample.frag (this release's)
+     *   beside the present's post fragment shader: a frame with SSR and the flag without one fails with
+     *   BTBH_GPU_INVALID_ARGUMENT naming the file; so does a prewarm with them. A renderer before 0.20.0 refuses the
+     *   flag (an unknown bit). */
+    BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION = 1u << 4
 };
 
 /* Defined when BTBHGPUScenePost.flags and BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO exist (since 0.9.0). */
@@ -1927,6 +1960,8 @@ enum {
 #define BTBH_GPU_SCENE_HAS_SSR_SURFACE_REFLECTIVITY 1
 /* Defined when BTBH_GPU_SCENE_POST_SSR_FACING_HITS exists (since 0.10.0). */
 #define BTBH_GPU_SCENE_HAS_SSR_FACING_HITS 1
+/* Defined when BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION exists (RFC 0021, since 0.20.0). */
+#define BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION 1
 
 typedef struct BTBHGPUSceneReport {
     BTBHGPUResult result;

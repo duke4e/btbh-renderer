@@ -342,6 +342,11 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_particle_lit_2d_shadows_volumes.frag|fragment"
         "production_particle_lit_unshadowed_volumes.frag|fragment"
         "production_model_unlit_volumes.frag|fragment"
+        # Half-resolution reflections (RFC 0021, since 0.20.0): the trace, its denoise and the upsample over the scene,
+        # each production_ssao_resolve.frag.hlsl with BTBH_SSR_PASS 1, 2 or 3.
+        "production_ssr_trace.frag|fragment"
+        "production_ssr_denoise.frag|fragment"
+        "production_ssr_upsample.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -517,6 +522,14 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_tonemap.hlsli"
+            )
+        endif()
+        # RFC 0021: the half-resolution reflections' passes are the resolve's source with BTBH_SSR_PASS.
+        if(_shader_name MATCHES "^production_ssr_")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_ssao_resolve.frag.hlsl"
             )
         endif()
         # RFC 0018: the distortion's helpers, and the displaced composites' source.
