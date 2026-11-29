@@ -342,10 +342,11 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_particle_lit_2d_shadows_volumes.frag|fragment"
         "production_particle_lit_unshadowed_volumes.frag|fragment"
         "production_model_unlit_volumes.frag|fragment"
-        # Half-resolution reflections (RFC 0021, since 0.20.0): the trace, its denoise and the upsample over the scene,
-        # each production_ssao_resolve.frag.hlsl with BTBH_SSR_PASS 1, 2 or 3.
+        # Half-resolution reflections (RFC 0021, since 0.20.0): the trace, its temporal filter (since 0.22.0, RFC 0021
+        # phase 2, in place of 0.20.0's production_ssr_denoise.frag) and the upsample over the scene, each
+        # production_ssao_resolve.frag.hlsl with BTBH_SSR_PASS 1, 2 or 3.
         "production_ssr_trace.frag|fragment"
-        "production_ssr_denoise.frag|fragment"
+        "production_ssr_temporal.frag|fragment"
         "production_ssr_upsample.frag|fragment"
         # The global medium's own cap (since 0.20.0, BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL): the froxel and
         # integrate passes' sources with BTBH_VOLUME_GLOBAL_CAP.

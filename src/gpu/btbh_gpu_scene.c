@@ -237,6 +237,19 @@ typedef struct BTBHGPUPostHDRUniforms {
 SDL_COMPILE_TIME_ASSERT(btbh_gpu_post_uniforms_size, sizeof(BTBHGPUPostUniforms) == 272u);
 SDL_COMPILE_TIME_ASSERT(btbh_gpu_post_hdr_uniforms_size, sizeof(BTBHGPUPostHDRUniforms) == 304u);
 
+/* RFC 0021 phase 2 (since 0.22.0): the temporal filter's block (production_ssao_resolve.frag.hlsl with BTBH_SSR_PASS 2):
+   the half passes' post block, then the view-projection the history was drawn with and the history's controls (x 1
+   when the view's history is valid, y the share of this frame, z the clamp's width in deviations, w 0). */
+typedef struct BTBHGPUSSRTemporalUniforms {
+    BTBHGPUPostUniforms post;
+    float previous_view_projection[16];
+    float history[4];
+} BTBHGPUSSRTemporalUniforms;
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_ssr_temporal_uniforms_size, sizeof(BTBHGPUSSRTemporalUniforms) == 352u);
+/* The filter's blend and clamp (RFC 0021 phase 2's decision 3: fixed, no knob). */
+#define BTBH_GPU_SCENE_SSR_HISTORY_SHARE 0.125f
+#define BTBH_GPU_SCENE_SSR_HISTORY_CLAMP 1.0f
+
 /* The horizon-based ambient occlusion's passes (BTBHGPUScenePost.ssao_enabled 2, production_hbao.hlsli). */
 typedef struct BTBHGPUSceneHBAOUniforms {
     float inverse_view_projection[16];
@@ -503,7 +516,7 @@ typedef enum BTBHGPUSceneViewPipeline {
     BTBH_GPU_SCENE_VIEW_PIPELINE_COMPOSITE = 7,
     /* RFC 0021 (since 0.20.0): the half-size reflections' passes (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION). */
     BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_TRACE = 8,
-    BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_DENOISE = 9,
+    BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_TEMPORAL = 9,   /* (0.20.0's denoise until 0.22.0) */
     BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_UPSAMPLE = 10,
     BTBH_GPU_SCENE_VIEW_PIPELINE_COUNT = 11
 } BTBHGPUSceneViewPipeline;
@@ -512,7 +525,7 @@ typedef enum BTBHGPUSceneViewPipeline {
    in the order they run. */
 typedef enum BTBHGPUSceneSSRHalfPass {
     BTBH_GPU_SCENE_SSR_HALF_TRACE = 0,
-    BTBH_GPU_SCENE_SSR_HALF_DENOISE = 1,
+    BTBH_GPU_SCENE_SSR_HALF_TEMPORAL = 1,   /* (0.20.0's denoise until 0.22.0, RFC 0021 phase 2) */
     BTBH_GPU_SCENE_SSR_HALF_UPSAMPLE = 2,
     BTBH_GPU_SCENE_SSR_HALF_COUNT = 3
 } BTBHGPUSceneSSRHalfPass;
@@ -705,18 +718,35 @@ struct BTBHGPUSceneRuntime {
     uint32_t hbao_width;
     uint32_t hbao_height;
     /* RFC 0021 (since 0.20.0, BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION), made by the first frame with the flag and SSR
-       (or a prewarm with them), so a host that never sets it holds none of it: the reflections traced ([0]) and
-       denoised ([1]) at half the render size each way, rounded up (RGBA16F: production_ssao_resolve.frag.hlsl's
-       BTBH_SSR_PASS blocks say what a texel holds), the point sampler the denoise and the upsample read them with (a
-       texel centre exactly, no neighbour mixed in), and their passes' pipelines for one view (BTBHGPUSceneSSRHalfPass;
-       the clipped ones are view_pipelines'). Kept when a frame runs without the flag, as the HBAO's targets and the
-       volumes' grids are (so that what a prewarm made, or a player's switch back, comes without a hitch); the targets
-       are made anew at a new render size, and everything goes with the runtime. */
-    SDL_GPUTexture *ssr_half_textures[2];
+       (or a prewarm with them), so a host that never sets it holds none of it: the reflections traced ([0]) and, since
+       0.22.0 (RFC 0021 phase 2), filtered into [1] and [2] by turns (the history), at half the render size each way,
+       rounded up (RGBA16F: production_ssao_resolve.frag.hlsl's BTBH_SSR_PASS blocks say what a texel holds), the blocks'
+       classes the trace writes beside [0] (RG16F, ssr_class_encode), the point sampler the filter and the upsample read
+       them with (a texel centre exactly, no neighbour mixed in), and their passes' pipelines for one view
+       (BTBHGPUSceneSSRHalfPass; the clipped ones are view_pipelines'). Kept when a frame runs without the flag, as the
+       HBAO's targets and the volumes' grids are (so that what a prewarm made, or a player's switch back, comes without
+       a hitch); the targets are made anew at a new render size, and everything goes with the runtime. */
+    SDL_GPUTexture *ssr_half_textures[3];
+    SDL_GPUTexture *ssr_half_class_texture;
     uint32_t ssr_half_width;
     uint32_t ssr_half_height;
     SDL_GPUSampler *ssr_half_sampler;
     SDL_GPUGraphicsPipeline *ssr_half_pipelines[BTBH_GPU_SCENE_SSR_HALF_COUNT];
+    /* RFC 0021 phase 2 (since 0.22.0): the temporal filter's history. ssr_half_history: the target ([1] or [2]) the
+       last frame's filter wrote (0: none yet); ssr_half_history_views: the view count of the frame that wrote it, 0 when
+       there is none to take (no frame yet, a frame since without the flag or SSR, or one that didn't finish, a new
+       render size); per view, whether it may take its half's (a view's reset clears it), the half's plane in UV units
+       (the view's uv_plane: a change of the views' halves drops it) and the view-projection that frame drew with (FSR
+       3's jitter in it). A render into a target runs in a runtime of its own and keeps none. */
+    uint32_t ssr_half_history;
+    uint32_t ssr_half_history_views;
+    bool ssr_half_history_valid[BTBH_GPU_SCENE_MAX_VIEWS];
+    float ssr_half_history_planes[BTBH_GPU_SCENE_MAX_VIEWS][4];
+    float ssr_half_previous_view_projection[BTBH_GPU_SCENE_MAX_VIEWS][16];
+    /* RFC 0021 phase 2 (since 0.22.0): ssao_resolved_texture's size, 0 x 0 while it isn't made (a runtime whose frames
+       trace the reflections at half size without the occlusion never writes it, so never makes it). */
+    uint32_t ssao_resolved_width;
+    uint32_t ssao_resolved_height;
     SDL_GPUTexture *scene_distance_texture;
     uint32_t scene_distance_width;
     uint32_t scene_distance_height;
@@ -2461,13 +2491,16 @@ static bool btbh_gpu_scene_sibling_path(
 }
 
 /* blend: how the pass's output is blended into its target (NULL: it replaces it). vertex_uniform_count: the vertex
-   shader's uniform blocks (0 for production_post.vert; 1 for RFC 0014's production_post_view.vert). */
+   shader's uniform blocks (0 for production_post.vert; 1 for RFC 0014's production_post_view.vert).
+   second_target_format: a second colour target's (RFC 0021 phase 2, since 0.22.0: the half-size reflections' trace
+   writes the blocks' classes beside them), never blended; SDL_GPU_TEXTUREFORMAT_INVALID for one target. */
 static bool btbh_gpu_scene_create_fullscreen_pipeline_staged(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
     const char *fragment_shader_path,
     BTBHGPUShaderFormat project_format,
     SDL_GPUTextureFormat target_format,
+    SDL_GPUTextureFormat second_target_format,
     uint32_t fragment_sampler_count,
     const SDL_GPUColorTargetBlendState *blend,
     uint32_t vertex_uniform_count,
@@ -2510,16 +2543,18 @@ static bool btbh_gpu_scene_create_fullscreen_pipeline_staged(
         SDL_ReleaseGPUShader(device, vertex_shader);
         return false;
     }
-    SDL_GPUColorTargetDescription color_target;
+    SDL_GPUColorTargetDescription color_targets[2];
     SDL_GPUGraphicsPipelineCreateInfo info;
-    SDL_zero(color_target);
+    SDL_zeroa(color_targets);
     SDL_zero(info);
-    color_target.format = target_format;
+    color_targets[0].format = target_format;
     if (blend != NULL) {
-        color_target.blend_state = *blend;
+        color_targets[0].blend_state = *blend;
     } else {
-        color_target.blend_state.color_write_mask = 0x0fu;
+        color_targets[0].blend_state.color_write_mask = 0x0fu;
     }
+    color_targets[1].format = second_target_format;
+    color_targets[1].blend_state.color_write_mask = 0x0fu;
     info.vertex_shader = vertex_shader;
     info.fragment_shader = fragment_shader;
     info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
@@ -2528,8 +2563,8 @@ static bool btbh_gpu_scene_create_fullscreen_pipeline_staged(
     info.rasterizer_state.front_face =
         SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    info.target_info.color_target_descriptions = &color_target;
-    info.target_info.num_color_targets = 1u;
+    info.target_info.color_target_descriptions = color_targets;
+    info.target_info.num_color_targets = second_target_format != SDL_GPU_TEXTUREFORMAT_INVALID ? 2u : 1u;
     *pipeline = btbh_gpu_create_graphics_pipeline(device, &info);
     SDL_ReleaseGPUShader(device, fragment_shader);
     SDL_ReleaseGPUShader(device, vertex_shader);
@@ -2561,6 +2596,7 @@ static bool btbh_gpu_scene_create_fullscreen_pipeline_blended(
         fragment_shader_path,
         project_format,
         target_format,
+        SDL_GPU_TEXTUREFORMAT_INVALID,
         fragment_sampler_count,
         blend,
         0u,
@@ -3066,30 +3102,39 @@ static bool btbh_gpu_scene_ensure_hbao_targets(
 }
 
 /* RFC 0021 (since 0.20.0): the half-size reflections' shaders (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION), each
-   production_ssao_resolve.frag.hlsl with its BTBH_SSR_PASS, beside the post fragment shader. */
+   production_ssao_resolve.frag.hlsl with its BTBH_SSR_PASS, beside the post fragment shader (since 0.22.0 the temporal
+   filter in 0.20.0's production_ssr_denoise.frag's place). */
 static const char *const btbh_gpu_scene_ssr_half_shader_names[BTBH_GPU_SCENE_SSR_HALF_COUNT] = {
     "production_ssr_trace.frag",
-    "production_ssr_denoise.frag",
+    "production_ssr_temporal.frag",
     "production_ssr_upsample.frag",
 };
 
 static void btbh_gpu_scene_release_ssr_half_targets(BTBHGPUSceneRuntime *runtime, SDL_GPUDevice *device) {
-    for (uint32_t index = 0u; index < 2u; ++index) {
+    for (uint32_t index = 0u; index < 3u; ++index) {
         if (runtime->ssr_half_textures[index] != NULL) {
             SDL_ReleaseGPUTexture(device, runtime->ssr_half_textures[index]);
             runtime->ssr_half_textures[index] = NULL;
         }
     }
+    if (runtime->ssr_half_class_texture != NULL) {
+        SDL_ReleaseGPUTexture(device, runtime->ssr_half_class_texture);
+        runtime->ssr_half_class_texture = NULL;
+    }
     runtime->ssr_half_width = 0u;
     runtime->ssr_half_height = 0u;
+    /* (RFC 0021 phase 2: the history goes with its targets.) */
+    runtime->ssr_half_history = 0u;
+    runtime->ssr_half_history_views = 0u;
 }
 
 /* RFC 0021: the half-size reflections' pipelines for one view (production_post.vert with each pass's shader, the
-   resolve's seven samplers: the trace and the denoise into RGBA16F, the upsample over the opaque scene with the HBAO
-   resolve's blend, target + rgb with its alpha kept), the point sampler they read the targets with, and the two targets
-   (RGBA16F at the render size halved, rounded up, as the HBAO's; made anew when that changes), made where missing. The
-   pipelines come first, so a missing shader (BTBH_GPU_INVALID_ARGUMENT, the message its path) leaves nothing else made.
-   False, with the report set, when one can't be made. */
+   resolve's seven samplers: the trace into RGBA16F and (since 0.22.0) the blocks' classes into RG16F beside it, the
+   temporal filter into RGBA16F, the upsample over the opaque scene with the HBAO resolve's blend, target + rgb with its
+   alpha kept), the point sampler they read the targets with, and the targets (three RGBA16F and the RG16F classes at the
+   render size halved, rounded up, as the HBAO's; made anew when that changes, which drops the history), made where
+   missing. The pipelines come first, so a missing shader (BTBH_GPU_INVALID_ARGUMENT, the message its path) leaves
+   nothing else made. False, with the report set, when one can't be made. */
 static bool btbh_gpu_scene_ensure_ssr_half(
     BTBHGPUWindow *window,
     const char *post_vertex_shader_path,
@@ -3119,14 +3164,17 @@ static bool btbh_gpu_scene_ensure_ssr_half(
             return false;
         }
         const bool upsample = pass == (uint32_t)BTBH_GPU_SCENE_SSR_HALF_UPSAMPLE;
-        if (!btbh_gpu_scene_create_fullscreen_pipeline_blended(
+        if (!btbh_gpu_scene_create_fullscreen_pipeline_staged(
                 window,
                 post_vertex_shader_path,
                 path,
                 shader_format,
                 upsample ? runtime->scene_color_format : SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                pass == (uint32_t)BTBH_GPU_SCENE_SSR_HALF_TRACE ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT
+                                                                : SDL_GPU_TEXTUREFORMAT_INVALID,
                 7u,
                 upsample ? &over : NULL,
+                0u,
                 &runtime->ssr_half_pipelines[pass],
                 report
             )) {
@@ -3152,6 +3200,8 @@ static bool btbh_gpu_scene_ensure_ssr_half(
     const uint32_t half_height = (render_height + 1u) / 2u;
     if (runtime->ssr_half_textures[0] != NULL &&
         runtime->ssr_half_textures[1] != NULL &&
+        runtime->ssr_half_textures[2] != NULL &&
+        runtime->ssr_half_class_texture != NULL &&
         runtime->ssr_half_width == half_width &&
         runtime->ssr_half_height == half_height) {
         return true;
@@ -3167,9 +3217,16 @@ static bool btbh_gpu_scene_ensure_ssr_half(
     info.layer_count_or_depth = 1u;
     info.num_levels = 1u;
     info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    for (uint32_t index = 0u; index < 2u; ++index) {
-        runtime->ssr_half_textures[index] = SDL_CreateGPUTexture(device, &info);
-        if (runtime->ssr_half_textures[index] == NULL) {
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        /* ([3]: the blocks' classes.) */
+        info.format = index < 3u ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+        SDL_GPUTexture *texture = SDL_CreateGPUTexture(device, &info);
+        if (index < 3u) {
+            runtime->ssr_half_textures[index] = texture;
+        } else {
+            runtime->ssr_half_class_texture = texture;
+        }
+        if (texture == NULL) {
             btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
             btbh_gpu_scene_release_ssr_half_targets(runtime, device);
             return false;
@@ -5173,7 +5230,6 @@ static bool btbh_gpu_scene_ensure_color(
         runtime->emission_texture != NULL &&
         runtime->ssao_texture != NULL &&
         runtime->ssao_denoised_texture != NULL &&
-        runtime->ssao_resolved_texture != NULL &&
         runtime->scene_color_width == width &&
         runtime->scene_color_height == height) {
         return true;
@@ -5215,10 +5271,14 @@ static bool btbh_gpu_scene_ensure_color(
         );
         runtime->ssao_denoised_texture = NULL;
     }
+    /* (RFC 0021 phase 2, since 0.22.0: the SSAO resolve's output is made apart, btbh_gpu_scene_ensure_ssao_resolved,
+       but goes with the targets at a new size as before.) */
     if (runtime->ssao_resolved_texture != NULL) {
         SDL_ReleaseGPUTexture(device, runtime->ssao_resolved_texture);
         runtime->ssao_resolved_texture = NULL;
     }
+    runtime->ssao_resolved_width = 0u;
+    runtime->ssao_resolved_height = 0u;
     SDL_GPUTextureCreateInfo info;
     SDL_zero(info);
     info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -5272,38 +5332,15 @@ static bool btbh_gpu_scene_ensure_color(
         );
         return false;
     }
-    runtime->ssao_resolved_texture =
-        SDL_CreateGPUTexture(device, &info);
-    if (runtime->ssao_resolved_texture == NULL) {
-        SDL_ReleaseGPUTexture(
-            device,
-            runtime->ambient_specular_texture
-        );
-        SDL_ReleaseGPUTexture(device, runtime->ambient_texture);
-        SDL_ReleaseGPUTexture(device, runtime->scene_color_texture);
-        runtime->ambient_specular_texture = NULL;
-        runtime->ambient_texture = NULL;
-        runtime->scene_color_texture = NULL;
-        runtime->scene_color_width = 0u;
-        runtime->scene_color_height = 0u;
-        btbh_gpu_scene_error(
-            report,
-            BTBH_GPU_DEVICE_FAILURE,
-            SDL_GetError()
-        );
-        return false;
-    }
     info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     runtime->normal_texture = SDL_CreateGPUTexture(device, &info);
     if (runtime->normal_texture == NULL) {
-        SDL_ReleaseGPUTexture(device, runtime->ssao_resolved_texture);
         SDL_ReleaseGPUTexture(
             device,
             runtime->ambient_specular_texture
         );
         SDL_ReleaseGPUTexture(device, runtime->ambient_texture);
         SDL_ReleaseGPUTexture(device, runtime->scene_color_texture);
-        runtime->ssao_resolved_texture = NULL;
         runtime->ambient_specular_texture = NULL;
         runtime->ambient_texture = NULL;
         runtime->scene_color_texture = NULL;
@@ -5322,7 +5359,6 @@ static bool btbh_gpu_scene_ensure_color(
     runtime->ssao_texture = SDL_CreateGPUTexture(device, &info);
     if (runtime->ssao_texture == NULL) {
         SDL_ReleaseGPUTexture(device, runtime->normal_texture);
-        SDL_ReleaseGPUTexture(device, runtime->ssao_resolved_texture);
         SDL_ReleaseGPUTexture(
             device,
             runtime->ambient_specular_texture
@@ -5330,7 +5366,6 @@ static bool btbh_gpu_scene_ensure_color(
         SDL_ReleaseGPUTexture(device, runtime->ambient_texture);
         SDL_ReleaseGPUTexture(device, runtime->scene_color_texture);
         runtime->normal_texture = NULL;
-        runtime->ssao_resolved_texture = NULL;
         runtime->ambient_specular_texture = NULL;
         runtime->ambient_texture = NULL;
         runtime->scene_color_texture = NULL;
@@ -5348,7 +5383,6 @@ static bool btbh_gpu_scene_ensure_color(
     if (runtime->ssao_denoised_texture == NULL) {
         SDL_ReleaseGPUTexture(device, runtime->ssao_texture);
         SDL_ReleaseGPUTexture(device, runtime->normal_texture);
-        SDL_ReleaseGPUTexture(device, runtime->ssao_resolved_texture);
         SDL_ReleaseGPUTexture(
             device,
             runtime->ambient_specular_texture
@@ -5357,7 +5391,6 @@ static bool btbh_gpu_scene_ensure_color(
         SDL_ReleaseGPUTexture(device, runtime->scene_color_texture);
         runtime->ssao_texture = NULL;
         runtime->normal_texture = NULL;
-        runtime->ssao_resolved_texture = NULL;
         runtime->ambient_specular_texture = NULL;
         runtime->ambient_texture = NULL;
         runtime->scene_color_texture = NULL;
@@ -5378,14 +5411,12 @@ static bool btbh_gpu_scene_ensure_color(
         SDL_ReleaseGPUTexture(device, runtime->ssao_denoised_texture);
         SDL_ReleaseGPUTexture(device, runtime->ssao_texture);
         SDL_ReleaseGPUTexture(device, runtime->normal_texture);
-        SDL_ReleaseGPUTexture(device, runtime->ssao_resolved_texture);
         SDL_ReleaseGPUTexture(device, runtime->ambient_specular_texture);
         SDL_ReleaseGPUTexture(device, runtime->ambient_texture);
         SDL_ReleaseGPUTexture(device, runtime->scene_color_texture);
         runtime->ssao_denoised_texture = NULL;
         runtime->ssao_texture = NULL;
         runtime->normal_texture = NULL;
-        runtime->ssao_resolved_texture = NULL;
         runtime->ambient_specular_texture = NULL;
         runtime->ambient_texture = NULL;
         runtime->scene_color_texture = NULL;
@@ -5400,6 +5431,50 @@ static bool btbh_gpu_scene_ensure_color(
     }
     runtime->scene_color_width = width;
     runtime->scene_color_height = height;
+    return true;
+}
+
+/* RFC 0021 phase 2 (since 0.22.0): the SSAO resolve's output (the scene's colour format at the render size), made where
+   missing at the frame's size. Its frames' targets used to make it with the scene's colour; since 0.22.0 a frame whose
+   reflections are traced at half size without the occlusion (nothing writes it) doesn't make it (29.5 MB at a 2560 x 1440
+   render), and every other frame makes it where the targets did (its runtime's first frame, a new render size), so a
+   frame without the half flag makes it when it did. Once made it is kept, as the targets are. */
+static bool btbh_gpu_scene_ensure_ssao_resolved(
+    BTBHGPUWindow *window,
+    uint32_t width,
+    uint32_t height,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    if (runtime->ssao_resolved_texture != NULL &&
+        runtime->ssao_resolved_width == width &&
+        runtime->ssao_resolved_height == height) {
+        return true;
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    if (runtime->ssao_resolved_texture != NULL) {
+        SDL_ReleaseGPUTexture(device, runtime->ssao_resolved_texture);
+        runtime->ssao_resolved_texture = NULL;
+    }
+    SDL_GPUTextureCreateInfo info;
+    SDL_zero(info);
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = runtime->scene_color_format;
+    info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    info.width = width;
+    info.height = height;
+    info.layer_count_or_depth = 1u;
+    info.num_levels = 1u;
+    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    runtime->ssao_resolved_texture = SDL_CreateGPUTexture(device, &info);
+    if (runtime->ssao_resolved_texture == NULL) {
+        runtime->ssao_resolved_width = 0u;
+        runtime->ssao_resolved_height = 0u;
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
+    }
+    runtime->ssao_resolved_width = width;
+    runtime->ssao_resolved_height = height;
     return true;
 }
 
@@ -9641,6 +9716,46 @@ static bool btbh_gpu_scene_render_fullscreen(
     return true;
 }
 
+/* RFC 0021 phase 2 (since 0.22.0): btbh_gpu_scene_render_fullscreen into two targets, the second cleared to (0, 1, 0, 0)
+   (the half-size reflections' trace and its classes). */
+static bool btbh_gpu_scene_render_fullscreen_pair(
+    SDL_GPUCommandBuffer *command,
+    const char *debug_label,
+    SDL_GPUGraphicsPipeline *pipeline,
+    SDL_GPUTexture *target,
+    SDL_GPUTexture *second,
+    const void *uniforms,
+    uint32_t uniform_size,
+    SDL_GPUTextureSamplerBinding *samplers,
+    uint32_t sampler_count,
+    const SDL_Rect *scissor
+) {
+    SDL_InsertGPUDebugLabel(command, debug_label);
+    SDL_GPUColorTargetInfo color_targets[2];
+    SDL_zeroa(color_targets);
+    color_targets[0].texture = target;
+    color_targets[0].clear_color.a = 1.0f;
+    color_targets[0].load_op = SDL_GPU_LOADOP_CLEAR;
+    color_targets[0].store_op = SDL_GPU_STOREOP_STORE;
+    color_targets[1].texture = second;
+    color_targets[1].clear_color.g = 1.0f;
+    color_targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
+    color_targets[1].store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, color_targets, 2u, NULL);
+    if (pass == NULL) {
+        return false;
+    }
+    if (scissor != NULL) {
+        SDL_SetGPUScissor(pass, scissor);
+    }
+    SDL_PushGPUFragmentUniformData(command, 0u, uniforms, uniform_size);
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    SDL_BindGPUFragmentSamplers(pass, 0u, samplers, sampler_count);
+    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+    SDL_EndGPURenderPass(pass);
+    return true;
+}
+
 /* As btbh_gpu_scene_render_fullscreen, drawn over what target holds (a blended pipeline). */
 static bool btbh_gpu_scene_render_fullscreen_over(
     SDL_GPUCommandBuffer *command,
@@ -10551,27 +10666,32 @@ static bool btbh_gpu_scene_ensure_view_pipelines(
         return false;
     }
     const SDL_GPUColorTargetBlendState over = btbh_gpu_scene_hbao_over_blend();
+    const SDL_GPUTextureFormat one = SDL_GPU_TEXTUREFORMAT_INVALID;
     const struct {
         const char *name;
         SDL_GPUTextureFormat format;
+        SDL_GPUTextureFormat second;
         uint32_t sampler_count;
         bool over;
         bool wanted;
     } passes[BTBH_GPU_SCENE_VIEW_PIPELINE_COUNT] = {
-        {"production_ssao.frag", SDL_GPU_TEXTUREFORMAT_R8_UNORM, 2u, false, setup->ssao_resolve_active},
-        {"production_ssao_denoise.frag", SDL_GPU_TEXTUREFORMAT_R8_UNORM, 3u, false, setup->ssao_resolve_active},
-        {"production_ssao_resolve.frag", runtime->scene_color_format, 7u, false, setup->ssao_resolve_active},
-        {"production_hbao.frag", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 2u, false, setup->hbao_active},
-        {"production_hbao_denoise.frag", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 1u, false, setup->hbao_active},
-        {"production_hbao_resolve.frag", runtime->scene_color_format, 6u, true, setup->hbao_active},
-        {"production_scene_distance.frag", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 1u, false,
+        {"production_ssao.frag", SDL_GPU_TEXTUREFORMAT_R8_UNORM, one, 2u, false, setup->ssao_resolve_active},
+        {"production_ssao_denoise.frag", SDL_GPU_TEXTUREFORMAT_R8_UNORM, one, 3u, false, setup->ssao_resolve_active},
+        {"production_ssao_resolve.frag", runtime->scene_color_format, one, 7u, false, setup->ssao_resolve_active},
+        {"production_hbao.frag", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, one, 2u, false, setup->hbao_active},
+        {"production_hbao_denoise.frag", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, one, 1u, false, setup->hbao_active},
+        {"production_hbao_resolve.frag", runtime->scene_color_format, one, 6u, true, setup->hbao_active},
+        {"production_scene_distance.frag", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, one, 1u, false,
             setup->soft_particles_active || setup->refraction_active || setup->lit_particles_active},
-        {"production_hdr_composite.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 3u, false,
+        {"production_hdr_composite.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, one, 3u, false,
             setup->hdr_composite_active},
-        /* RFC 0021: the half-size reflections' trace, denoise and upsample (btbh_gpu_scene_ensure_ssr_half's). */
-        {"production_ssr_trace.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 7u, false, setup->ssr_half_active},
-        {"production_ssr_denoise.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 7u, false, setup->ssr_half_active},
-        {"production_ssr_upsample.frag", runtime->scene_color_format, 7u, true, setup->ssr_half_active},
+        /* RFC 0021: the half-size reflections' trace (since 0.22.0 with the classes beside it), temporal filter (0.20.0's
+           denoise until 0.22.0) and upsample (btbh_gpu_scene_ensure_ssr_half's). */
+        {"production_ssr_trace.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 7u,
+            false, setup->ssr_half_active},
+        {"production_ssr_temporal.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, one, 7u, false,
+            setup->ssr_half_active},
+        {"production_ssr_upsample.frag", runtime->scene_color_format, one, 7u, true, setup->ssr_half_active},
     };
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VIEW_PIPELINE_COUNT; ++index) {
         if (!passes[index].wanted || runtime->view_pipelines[index] != NULL) {
@@ -10589,6 +10709,7 @@ static bool btbh_gpu_scene_ensure_view_pipelines(
                 fragment_path,
                 shader_format,
                 passes[index].format,
+                passes[index].second,
                 passes[index].sampler_count,
                 passes[index].over ? &over : NULL,
                 1u,
@@ -10718,14 +10839,14 @@ static bool btbh_gpu_scene_ensure_view_order(BTBHGPUSceneRuntime *runtime, uint3
     return true;
 }
 
-/* btbh_gpu_scene_render_fullscreen for a clipped frame: one pass into `target` (cleared first, or loaded for a blended
-   pipeline: over), where each view draws its full-screen triangle clipped to its half (production_post_view.vert's block,
-   its clip_plane) with its own fragment block (blocks + view * block_stride, block_size bytes). */
-static bool btbh_gpu_scene_render_fullscreen_views(
+/* btbh_gpu_scene_render_fullscreen_views with a second target (RFC 0021 phase 2, since 0.22.0: the half-size
+   reflections' trace and its classes; NULL for none), cleared to (0, 1, 0, 0) first (the classes' clear: a wall's). */
+static bool btbh_gpu_scene_render_fullscreen_views_pair(
     SDL_GPUCommandBuffer *command,
     const char *debug_label,
     SDL_GPUGraphicsPipeline *pipeline,
     SDL_GPUTexture *target,
+    SDL_GPUTexture *second,
     bool over,
     const void *blocks,
     uint32_t block_size,
@@ -10736,13 +10857,17 @@ static bool btbh_gpu_scene_render_fullscreen_views(
     uint32_t view_count
 ) {
     SDL_InsertGPUDebugLabel(command, debug_label);
-    SDL_GPUColorTargetInfo color_target;
-    SDL_zero(color_target);
-    color_target.texture = target;
-    color_target.clear_color.a = 1.0f;
-    color_target.load_op = over ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
-    color_target.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &color_target, 1u, NULL);
+    SDL_GPUColorTargetInfo color_targets[2];
+    SDL_zeroa(color_targets);
+    color_targets[0].texture = target;
+    color_targets[0].clear_color.a = 1.0f;
+    color_targets[0].load_op = over ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+    color_targets[0].store_op = SDL_GPU_STOREOP_STORE;
+    color_targets[1].texture = second;
+    color_targets[1].clear_color.g = 1.0f;
+    color_targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
+    color_targets[1].store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, color_targets, second != NULL ? 2u : 1u, NULL);
     if (pass == NULL) {
         return false;
     }
@@ -10762,6 +10887,27 @@ static bool btbh_gpu_scene_render_fullscreen_views(
     }
     SDL_EndGPURenderPass(pass);
     return true;
+}
+
+/* btbh_gpu_scene_render_fullscreen for a clipped frame: one pass into `target` (cleared first, or loaded for a blended
+   pipeline: over), where each view draws its full-screen triangle clipped to its half (production_post_view.vert's block,
+   its clip_plane) with its own fragment block (blocks + view * block_stride, block_size bytes). */
+static bool btbh_gpu_scene_render_fullscreen_views(
+    SDL_GPUCommandBuffer *command,
+    const char *debug_label,
+    SDL_GPUGraphicsPipeline *pipeline,
+    SDL_GPUTexture *target,
+    bool over,
+    const void *blocks,
+    uint32_t block_size,
+    size_t block_stride,
+    SDL_GPUTextureSamplerBinding *samplers,
+    uint32_t sampler_count,
+    const BTBHGPUSceneViewFrame *views,
+    uint32_t view_count
+) {
+    return btbh_gpu_scene_render_fullscreen_views_pair(command, debug_label, pipeline, target, NULL, over, blocks,
+        block_size, block_stride, samplers, sampler_count, views, view_count);
 }
 
 /* RFC 0018 (0.19.1): where BTBH_DEBUG_DISTORTION shows a view's field on a clipped frame: a box in the frame's corner
@@ -13427,6 +13573,15 @@ static bool btbh_gpu_scene_ensure_frame_targets(
             render_height,
             report
         ) &&
+        /* RFC 0021 phase 2 (since 0.22.0): the SSAO resolve's output, which nothing writes in a frame whose reflections
+           are traced at half size without the occlusion (made where the targets made it otherwise). */
+        ((setup->ssr_half_active && !setup->ssao_resolve_active) ||
+         btbh_gpu_scene_ensure_ssao_resolved(
+             window,
+             render_width,
+             render_height,
+             report
+         )) &&
         btbh_gpu_scene_ensure_anti_aliasing_targets(
             window,
             render_width,
@@ -15397,6 +15552,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             view_post_uniforms[view_index].ssr_controls[0] = 0.0f;
         }
     }
+    /* RFC 0021 phase 2 (since 0.22.0): the reflections' history is taken only by the frame right after the one that
+       wrote it. Every frame drops it here, and the half-size passes, below, take what it was and write it anew when they
+       run to the end: a frame without the flag or SSR, or one that stops on the way, leaves none for the next. */
+    const uint32_t ssr_history_views = runtime->ssr_half_history_views;
+    runtime->ssr_half_history_views = 0u;
     /* Phases: opaque, transparent, and on frames that draw one, refraction (a transparent pass over a copy of
        the scene so far). The radiance cascades' debug views (since 0.10.0) take the opaque pass alone: the
        transparent and refracting batches drew over the view (Be The Bullet Hell v2's additive night overlays read
@@ -15662,18 +15822,60 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             }
         }
         if (transparency_phase == 1u && ssr_half_active) {
-            /* RFC 0021 (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION): the reflections traced at half the render size, evened
-               out at that size, and taken up over the opaque scene (over the SSAO's resolve where it ran, which then laid
-               the occlusion alone), before the transparent pass as the resolve's own; all three in the cost log's ssr
-               step. RFC 0014: a clipped frame draws each pass clipped to each view's half, with the view's block. */
+            /* RFC 0021 (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION): the reflections traced at half the render size (and,
+               since 0.22.0, each block's class beside them), filtered with their history at that size (RFC 0021 phase
+               2, in 0.20.0's denoise's place), and taken up over the opaque scene (over the SSAO's resolve where it ran,
+               which then laid the occlusion alone), before the transparent pass as the resolve's own; all three in the
+               cost log's ssr step. RFC 0014: a clipped frame draws each pass clipped to each view's half, with the
+               view's block. */
             if (!btbh_gpu_scene_cost_step(window, &command, BTBH_GPU_COST_STEP_SSR, report)) {
                 free(bone_offsets);
                 return report->result;
             }
+            /* The history: the filter reads the target the frame before wrote ([1] or [2]) and writes the other. Each
+               view takes its half's where that frame drew the same views on the same halves, the view isn't reset
+               (temporal_reset, BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET) and this isn't a render into a target (output_width
+               nonzero: a runtime of its own, which keeps none). */
+            const bool keeps_history = output_width == 0u;
+            const uint32_t history_read = runtime->ssr_half_history == 2u ? 2u : 1u;
+            const uint32_t history_written = history_read == 2u ? 1u : 2u;
+            BTBHGPUSSRTemporalUniforms temporal_uniforms[1u + BTBH_GPU_SCENE_MAX_VIEWS];
+            const uint32_t temporal_blocks = views_clipped ? view_count : 1u;
+            for (uint32_t block_index = 0u; block_index < temporal_blocks; ++block_index) {
+                /* ([0]: the frame's block, one view; [1 + view]: each view's, clipped.) */
+                const uint32_t slot = views_clipped ? 1u + block_index : 0u;
+                BTBHGPUSSRTemporalUniforms *block = &temporal_uniforms[slot];
+                block->post = ssr_half_uniforms[slot];
+                const bool view_valid =
+                    keeps_history &&
+                    ssr_history_views == view_count &&
+                    runtime->ssr_half_history_valid[block_index] &&
+                    post->temporal_reset == 0u &&
+                    (views[block_index].flags & (uint32_t)BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET) == 0u &&
+                    memcmp(
+                        runtime->ssr_half_history_planes[block_index],
+                        view_frames[block_index].uv_plane,
+                        sizeof(runtime->ssr_half_history_planes[block_index])
+                    ) == 0;
+                (void)memcpy(
+                    block->previous_view_projection,
+                    view_valid ? runtime->ssr_half_previous_view_projection[block_index] : block->post.view_projection,
+                    sizeof(block->previous_view_projection)
+                );
+                block->history[0] = view_valid ? 1.0f : 0.0f;
+                block->history[1] = BTBH_GPU_SCENE_SSR_HISTORY_SHARE;
+                block->history[2] = BTBH_GPU_SCENE_SSR_HISTORY_CLAMP;
+                block->history[3] = 0.0f;
+            }
             /* The resolve's seven slots (production_ssao_resolve.frag.hlsl). The trace reads the hits' colour in slot 0
-               and nothing in slot 5; the denoise and the upsample read the half-size reflections in slot 5 and nothing
-               in slot 0, where the emission target stands: the upsample draws over the scene, which it mustn't read. A
-               pass never samples its own target. */
+               and nothing in slot 5; the filter reads the trace in slot 5, the history in slot 0 and the classes in slot 3;
+               the upsample reads the filtered reflections in slot 5 and the classes in slot 0, where the scene would
+               stand: it draws over the scene, which it mustn't read. A pass never samples its own targets. The half-size
+               targets go through the point sampler: each texel read at its centre, exactly. */
+            SDL_GPUTexture *const trace_texture = runtime->ssr_half_textures[0];
+            SDL_GPUTexture *const history_in = runtime->ssr_half_textures[history_read];
+            SDL_GPUTexture *const history_out = runtime->ssr_half_textures[history_written];
+            SDL_GPUTexture *const class_texture = runtime->ssr_half_class_texture;
             SDL_GPUTextureSamplerBinding ssr_half_samplers[7];
             SDL_zeroa(ssr_half_samplers);
             ssr_half_samplers[0].texture = ssr_half_scene;
@@ -15681,19 +15883,19 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             ssr_half_samplers[2].texture = runtime->ambient_texture;
             ssr_half_samplers[3].texture = runtime->normal_texture;
             ssr_half_samplers[4].texture = runtime->ambient_specular_texture;
-            ssr_half_samplers[5].texture = runtime->ssr_half_textures[1];
+            ssr_half_samplers[5].texture = history_in;
             ssr_half_samplers[6].texture = runtime->emission_texture;
             for (uint32_t slot = 0u; slot < 7u; ++slot) {
                 ssr_half_samplers[slot].sampler = runtime->scene_color_sampler;
             }
-            /* (The half-size targets through a point sampler: each texel read at its centre, exactly.) */
             ssr_half_samplers[5].sampler = runtime->ssr_half_sampler;
             bool ssr_half_ok = views_clipped
-                ? btbh_gpu_scene_render_fullscreen_views(
+                ? btbh_gpu_scene_render_fullscreen_views_pair(
                     command,
                     "BTBH SSR Half Trace Views",
                     runtime->view_pipelines[BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_TRACE],
-                    runtime->ssr_half_textures[0],
+                    trace_texture,
+                    class_texture,
                     false,
                     &ssr_half_uniforms[1],
                     (uint32_t)sizeof(ssr_half_uniforms[0]),
@@ -15703,29 +15905,34 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     view_frames,
                     view_count
                 )
-                : btbh_gpu_scene_render_fullscreen(
+                : btbh_gpu_scene_render_fullscreen_pair(
                     command,
                     "BTBH SSR Half Trace",
                     runtime->ssr_half_pipelines[BTBH_GPU_SCENE_SSR_HALF_TRACE],
-                    runtime->ssr_half_textures[0],
+                    trace_texture,
+                    class_texture,
                     &ssr_half_uniforms[0],
                     (uint32_t)sizeof(ssr_half_uniforms[0]),
                     ssr_half_samplers,
                     7u,
                     half_scissor
                 );
-            ssr_half_samplers[0].texture = runtime->emission_texture;
-            ssr_half_samplers[5].texture = runtime->ssr_half_textures[0];
+            /* The filter: the trace's texels (5), the history (0) and the classes (3), all through the point sampler. */
+            ssr_half_samplers[0].texture = history_in;
+            ssr_half_samplers[0].sampler = runtime->ssr_half_sampler;
+            ssr_half_samplers[3].texture = class_texture;
+            ssr_half_samplers[3].sampler = runtime->ssr_half_sampler;
+            ssr_half_samplers[5].texture = trace_texture;
             ssr_half_ok = ssr_half_ok && (views_clipped
                 ? btbh_gpu_scene_render_fullscreen_views(
                     command,
-                    "BTBH SSR Half Denoise Views",
-                    runtime->view_pipelines[BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_DENOISE],
-                    runtime->ssr_half_textures[1],
+                    "BTBH SSR Half Temporal Views",
+                    runtime->view_pipelines[BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_TEMPORAL],
+                    history_out,
                     false,
-                    &ssr_half_uniforms[1],
-                    (uint32_t)sizeof(ssr_half_uniforms[0]),
-                    sizeof(ssr_half_uniforms[0]),
+                    &temporal_uniforms[1],
+                    (uint32_t)sizeof(temporal_uniforms[0]),
+                    sizeof(temporal_uniforms[0]),
                     ssr_half_samplers,
                     7u,
                     view_frames,
@@ -15733,16 +15940,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 )
                 : btbh_gpu_scene_render_fullscreen(
                     command,
-                    "BTBH SSR Half Denoise",
-                    runtime->ssr_half_pipelines[BTBH_GPU_SCENE_SSR_HALF_DENOISE],
-                    runtime->ssr_half_textures[1],
-                    &ssr_half_uniforms[0],
-                    (uint32_t)sizeof(ssr_half_uniforms[0]),
+                    "BTBH SSR Half Temporal",
+                    runtime->ssr_half_pipelines[BTBH_GPU_SCENE_SSR_HALF_TEMPORAL],
+                    history_out,
+                    &temporal_uniforms[0],
+                    (uint32_t)sizeof(temporal_uniforms[0]),
                     ssr_half_samplers,
                     7u,
                     half_scissor
                 ));
-            ssr_half_samplers[5].texture = runtime->ssr_half_textures[1];
+            /* The upsample: the classes in slot 0 (point), the normals back in 3, the filtered reflections in 5. */
+            ssr_half_samplers[0].texture = class_texture;
+            ssr_half_samplers[3].texture = runtime->normal_texture;
+            ssr_half_samplers[3].sampler = runtime->scene_color_sampler;
+            ssr_half_samplers[5].texture = history_out;
             ssr_half_ok = ssr_half_ok && (views_clipped
                 ? btbh_gpu_scene_render_fullscreen_views(
                     command,
@@ -15774,6 +15985,27 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 free(bone_offsets);
                 btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
                 return report->result;
+            }
+            /* The history this frame leaves: its target, its views, each view's half and its view-projection as drawn
+               (the trace's block's: FSR 3's jitter in it). */
+            runtime->ssr_half_history = history_written;
+            if (keeps_history) {
+                runtime->ssr_half_history_views = view_count;
+                for (uint32_t view_index = 0u; view_index < view_count && view_index < BTBH_GPU_SCENE_MAX_VIEWS;
+                     ++view_index) {
+                    const uint32_t slot = views_clipped ? 1u + view_index : 0u;
+                    runtime->ssr_half_history_valid[view_index] = true;
+                    (void)memcpy(
+                        runtime->ssr_half_history_planes[view_index],
+                        view_frames[view_index].uv_plane,
+                        sizeof(runtime->ssr_half_history_planes[view_index])
+                    );
+                    (void)memcpy(
+                        runtime->ssr_half_previous_view_projection[view_index],
+                        ssr_half_uniforms[slot].view_projection,
+                        sizeof(runtime->ssr_half_previous_view_projection[view_index])
+                    );
+                }
             }
             if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_SSAO, report)) {
                 free(bone_offsets);
@@ -18698,14 +18930,17 @@ void btbh_gpu_window_scene_distortion_textures(
 
 void btbh_gpu_window_scene_ssr_half_textures(
     BTBHGPUWindow *window,
-    SDL_GPUTexture *textures[2],
+    SDL_GPUTexture *textures[4],
     uint32_t *width,
-    uint32_t *height
+    uint32_t *height,
+    uint32_t *history
 ) {
     const BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
     if (textures != NULL) {
-        textures[0] = runtime != NULL ? runtime->ssr_half_textures[0] : NULL;
-        textures[1] = runtime != NULL ? runtime->ssr_half_textures[1] : NULL;
+        for (uint32_t index = 0u; index < 3u; ++index) {
+            textures[index] = runtime != NULL ? runtime->ssr_half_textures[index] : NULL;
+        }
+        textures[3] = runtime != NULL ? runtime->ssr_half_class_texture : NULL;
     }
     if (width != NULL) {
         *width = runtime != NULL ? runtime->ssr_half_width : 0u;
@@ -18713,6 +18948,13 @@ void btbh_gpu_window_scene_ssr_half_textures(
     if (height != NULL) {
         *height = runtime != NULL ? runtime->ssr_half_height : 0u;
     }
+    if (history != NULL) {
+        *history = runtime != NULL ? runtime->ssr_half_history : 0u;
+    }
+}
+
+SDL_GPUTexture *btbh_gpu_window_scene_ssao_resolved_texture(BTBHGPUWindow *window) {
+    return window != NULL && window->scene_runtime != NULL ? window->scene_runtime->ssao_resolved_texture : NULL;
 }
 
 BTBHGPUResult btbh_gpu_window_scene_present_views(
