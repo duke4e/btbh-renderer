@@ -29,8 +29,9 @@
  *   frame, without a LUT (the output pass, and tilt-shift in its focus band) and with one (the LUT pass's second table
  *   sample, emulated on the CPU); saturation 0 is phase 1's lift (the CPU gain), and pixels at or below the knee keep
  *   their bytes; a change of the controls while a frame is pending reaches the next frame;
- * - the automatic peak: a simulated display reporting 1499 under Wine gives 800 (peak_source WINE_FALLBACK), and
- *   elsewhere the report capped at 1000;
+ * - the automatic peak, on a simulated display with its own report and luminance model (whatever the host): 1499 under
+ *   Wine gives 800 (peak_source WINE_FALLBACK), elsewhere the report capped at 1000; Apple's EDR (relative luminance,
+ *   a headroom and no peak) gives the headroom times paper white, capped at 1000 (EDR);
  * - the toggle with the LUT, CAS, tilt-shift and saturation: nothing made after the first round.
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -607,9 +608,13 @@ static void check_plain_window(BTBHGPUDevice *device) {
     /* 0.19.1: nothing has changed since the claim, and no debug switch is in force. */
     assert(state.change_cause == BTBH_GPU_HDR_CAUSE_CLAIM && state.overrides == 0u);
     assert(state.change_reserved[0] == 0u && state.reserved[0] == 0u);
-    /* 0.21.0: this display reports no peak (or an SDR one): the automatic peak is the default; no scene has presented,
-       so the knee and the default shoulder wait for its tone mapper; no saturation. */
-    if (state.display_peak_nits <= state.paper_white_nits) {
+    /* 0.21.0: on this real display, the automatic peak by what it reports: Apple's EDR headroom (relative luminance), or
+       no peak above paper white (the default). No scene has presented, so the knee and the default shoulder wait for its
+       tone mapper; no saturation. */
+    if (state.relative_luminance != 0u && state.hdr_headroom > 1.0f) {
+        assert(state.peak_source == BTBH_GPU_HDR_PEAK_EDR && state.peak_nits == fminf(
+            state.hdr_headroom * state.paper_white_nits, BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS));
+    } else if (state.display_peak_nits <= state.paper_white_nits) {
         assert(state.peak_source == BTBH_GPU_HDR_PEAK_DEFAULT && state.peak_nits == BTBH_GPU_HDR_DEFAULT_PEAK_NITS);
     }
     assert(state.highlight_knee == 0.0f && state.highlight_shoulder == 0.0f && state.highlight_saturation == 0.0f);
@@ -1905,14 +1910,20 @@ static void check_tone_switches(BTBHGPUDevice *device) {
     btbh_gpu_window_destroy(smoke.window);
 }
 
-/* The automatic peak (peak_nits 0): a simulated display reporting gamescope's 1499 under Wine gives 800 (logged, the
-   WINE_FALLBACK source); elsewhere the report capped at 1000; a smaller report as it is; the host's own peak. */
+/* The automatic peak (peak_nits 0), on a simulated display with its own report and luminance model, so that the rules
+   are tested the same on every host: gamescope's 1499 under Wine gives 800 (logged, the WINE_FALLBACK source);
+   elsewhere the report capped at 1000; a smaller report as it is; the host's own peak. Then Apple's EDR (relative
+   luminance: a headroom and no peak in nits): the headroom times paper white, at most 1000 (EDR). */
 static void check_auto_peak(BTBHGPUDevice *device) {
     set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
     SmokeWindow smoke = open_window(device, "HDR smoke: auto peak", true);
     set_env("BTBH_GPU_HDR_SIMULATE", NULL);
+    /* (Absolute nits, as Windows and gamescope report, whatever this host is: Apple's model is relative luminance.) */
+    smoke.window->hdr_simulate_luminance = 1u;
+    smoke.window->hdr_simulate_peak = 1000.0f;
     BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
-    assert(state.peak_source == BTBH_GPU_HDR_PEAK_REPORTED && state.peak_nits == 1000.0f);
+    assert(state.relative_luminance == 0u && fabsf(state.display_peak_nits - 1000.0f) < 0.1f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_REPORTED && fabsf(state.peak_nits - 1000.0f) < 0.1f);
     smoke.window->hdr_simulate_peak = 1499.0f;
     smoke.window->under_wine = true;
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
@@ -1928,7 +1939,7 @@ static void check_auto_peak(BTBHGPUDevice *device) {
     assert(smoke.window->hdr_wine_peak_logged);
     smoke.window->under_wine = false;
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
-    assert(state.peak_source == BTBH_GPU_HDR_PEAK_REPORTED && state.peak_nits == 1000.0f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_REPORTED && fabsf(state.peak_nits - 1000.0f) < 0.1f);
     smoke.window->hdr_simulate_peak = 600.0f;
     smoke.window->under_wine = true;
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
@@ -1937,7 +1948,31 @@ static void check_auto_peak(BTBHGPUDevice *device) {
     assert(state.peak_source == BTBH_GPU_HDR_PEAK_SETTING && state.peak_nits == 1200.0f);
     printf("auto peak: 1499 under Wine 800, elsewhere 1000; 600 as it is; the host's 1200 its own\n");
     smoke.window->under_wine = false;
+
+    /* Apple's EDR: relative luminance, headroom 600 / 203 and no peak in nits. (The settings' peak back to 0; nits
+       alone don't ask SDL again, hdr_state does.) */
+    smoke.window->hdr_simulate_luminance = 2u;
+    smoke.window->hdr_simulate_peak = 600.0f;
+    (void)set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
+    printf("auto peak, Apple's EDR headroom %.3f: %s\n", (double)state.hdr_headroom, line);
+    assert(state.relative_luminance == 1u && state.display_peak_nits == 0.0f && state.display_sdr_white_nits == 0.0f);
+    assert(fabsf(state.hdr_headroom - 600.0f / 203.0f) < 1.0e-4f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_EDR && fabsf(state.peak_nits - 600.0f) < 0.1f);
+    assert(fabsf(state.highlight_ratio - state.hdr_headroom) < 1.0e-4f);
+    assert(strstr(line, " peak=600 peak_source=edr P=2.96 ") != NULL);
+    /* A headroom past the cap: 1000 nits, P under the headroom. */
+    smoke.window->hdr_simulate_peak = 4000.0f;
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_EDR && state.peak_nits == 1000.0f);
+    assert(fabsf(state.highlight_ratio - 1000.0f / 203.0f) < 1.0e-4f);
+    /* The host's own peak, as everywhere (its ratio capped at the headroom, 4000 / 203). */
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 1200.0f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_SETTING && fabsf(state.highlight_ratio - 1200.0f / 203.0f) < 1.0e-4f);
+    printf("auto peak, Apple's EDR: the headroom times paper white (600), capped at 1000; the host's 1200 its own\n");
     smoke.window->hdr_simulate_peak = 0.0f;
+    smoke.window->hdr_simulate_luminance = 0u;
     btbh_gpu_window_destroy(smoke.window);
 }
 

@@ -2313,8 +2313,10 @@ typedef struct BTBHGPUWindowHDRSettings {
        (BTBHGPUWindowHDRState.display_peak_nits) when it is above paper white, at most BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS;
        but under Wine/Proton a reported BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS (within 2 nits) is gamescope's fallback
        for a display whose EDID gives no peak (the TV is told 799), and gives BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS;
-       with no peak reported above paper white, BTBH_GPU_HDR_DEFAULT_PEAK_NITS. BTBHGPUWindowHDRState.peak_source says
-       which. (Before 0.21.0 the reported peak was taken uncapped.) Clamped to paper_white_nits..10000. */
+       on Apple, where SDL reports the EDR headroom and no peak in nits, the headroom times paper white, at most
+       BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS (BTBH_GPU_HDR_PEAK_EDR); with no peak reported above paper white,
+       BTBH_GPU_HDR_DEFAULT_PEAK_NITS. BTBHGPUWindowHDRState.peak_source says which. (Before 0.21.0 the reported peak
+       was taken uncapped, and Apple took 1000.) Clamped to paper_white_nits..10000. */
     float peak_nits;
     /* The highlight controls (since 0.21.0, RFC 0017 phase 2, BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS; 0.17.0 to 0.20.x
        refuse them unless 0). They are in heat units: the scene's exposed largest channel (exposure times the largest of
@@ -2356,7 +2358,17 @@ typedef enum BTBHGPUHDRPeakSource {
     BTBH_GPU_HDR_PEAK_DEFAULT = 2,
     /* peak_nits 0, under Wine/Proton, and the reported peak is gamescope's EDID fallback (1499: the display's EDID
        gives none, and the TV is told 799): BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS. Show it as "not reported". */
-    BTBH_GPU_HDR_PEAK_WINE_FALLBACK = 3
+    BTBH_GPU_HDR_PEAK_WINE_FALLBACK = 3,
+    /* peak_nits 0, on Apple (relative_luminance 1), where SDL reports the display's EDR headroom (hdr_headroom: how far
+       above the system's SDR white it goes) and no peak in nits (display_peak_nits stays 0): headroom times paper white
+       (paper white is the system's SDR white there), at most BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS. Since 0.21.0's Mac check.
+       P is what it was before, when the default 1000 was capped at the headroom; now peak_nits says what is used.
+       macOS moves the headroom with the display's brightness, and the peak follows: the renderer reads SDL's value
+       whenever it asks SDL again (a set_hdr that switches, btbh_gpu_window_hdr_state, an SDL HDR or display event, and
+       AUTO's frame-start re-check once a second), and a change takes effect like a nits change, from the next frame.
+       SDL 3.4.2 refreshes that value on macOS's screen-parameter notifications (and reports the current headroom when it
+       is above 1, else the potential one). */
+    BTBH_GPU_HDR_PEAK_EDR = 4
 } BTBHGPUHDRPeakSource;
 
 /* What made the state's latest change, its serial (BTBHGPUWindowHDRState.change_cause, since 0.19.1). */
@@ -2430,7 +2442,9 @@ typedef struct BTBHGPUWindowHDRState {
     float sdr_white_level;                     /* SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT (1.0 = 80 nits) */
     float hdr_headroom;                        /* SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT */
     float display_sdr_white_nits;              /* sdr_white_level * 80; 0 on Apple */
-    /* hdr_headroom * display_sdr_white_nits; 0 when the headroom is 1 (SDR, or not reported: Wine without DXVK_HDR). */
+    /* hdr_headroom * display_sdr_white_nits; 0 when the headroom is 1 (SDR, or not reported: Wine without DXVK_HDR), and
+       on Apple, where the nits are ratios (relative_luminance): there hdr_headroom says how far above paper white the
+       display goes, and the automatic peak comes from it (BTBH_GPU_HDR_PEAK_EDR). */
     float display_peak_nits;
     float paper_white_nits;                    /* in use (the settings', resolved and clamped) */
     float peak_nits;                           /* in use */
@@ -2502,7 +2516,7 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
    change_cause as claim, host, system, fallback or recheck; overrides as none, or mode, nits, simulate, tone joined by
    commas), gpu, wine, simulate, display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode,
    composition, swapchain, colorspace, frame, target, paper, peak, peak_source (since 0.21.0: setting, reported,
-   default or wine_fallback), P, knee, tau and hsat (since 0.21.0: the state's highlight_knee, highlight_shoulder and
+   default, wine_fallback or edr), P, knee, tau and hsat (since 0.21.0: the state's highlight_knee, highlight_shoulder and
    highlight_saturation; knee and tau read auto until the window's first scene present gives a tone mapper), metadata,
    fallback (with reason="..." when not none), switch_ms. BTBH_GPU_HDR_DESCRIBE_CAPACITY holds the longest line (1024
    since 0.21.0: with the new fields the Steam Machine's line passes 512 characters; it was 512, which now cuts the

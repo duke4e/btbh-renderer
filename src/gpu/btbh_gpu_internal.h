@@ -308,6 +308,9 @@ struct BTBHGPUWindow {
     float hdr_saturation_override;
     /* BTBH_GPU_HDR_SIMULATE's display reports this peak (0: 1000; a test's knob, for the automatic peak's rule). */
     float hdr_simulate_peak;
+    /* BTBH_GPU_HDR_SIMULATE's luminance model (a test's knob): 0 the host's (relative on Apple), 1 absolute nits, 2
+       Apple's relative luminance (EDR headroom, no peak in nits). */
+    uint8_t hdr_simulate_luminance;
     /* The tone mapper of the window's latest scene present (RFC 0017 phase 2, since 0.21.0): the state's knee from the
        tone mapper is that one's (hdr_scene_tone_known false before any). */
     bool hdr_scene_tone_known;

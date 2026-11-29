@@ -687,6 +687,7 @@ static const char *btbh_gpu_hdr_peak_source_name(uint8_t source) {
         case BTBH_GPU_HDR_PEAK_REPORTED: return "reported";
         case BTBH_GPU_HDR_PEAK_DEFAULT: return "default";
         case BTBH_GPU_HDR_PEAK_WINE_FALLBACK: return "wine_fallback";
+        case BTBH_GPU_HDR_PEAK_EDR: return "edr";
         default: return "?";
     }
 }
@@ -829,6 +830,11 @@ static void btbh_gpu_hdr_query(BTBHGPUWindow *window, BTBHGPUWindowHDRState *sta
 #else
     state->relative_luminance = 0u;
 #endif
+    if (window->hdr_simulate != 0u && window->hdr_simulate_luminance != 0u) {
+        /* (A test's knob: the simulated display in absolute nits (1) or Apple's relative luminance (2), whatever the
+           host, so that the automatic peak's rules are tested the same everywhere.) */
+        state->relative_luminance = window->hdr_simulate_luminance == 2u ? 1u : 0u;
+    }
     for (uint32_t index = 0u; index < 4u; ++index) {
         state->supported[index] = SDL_WindowSupportsGPUSwapchainComposition(
             window->device->gpu,
@@ -965,7 +971,7 @@ SDL_COMPILE_TIME_ASSERT(
     btbh_gpu_hdr_peak_sources,
     BTBH_GPU_HDR_PEAK_SETTING == BTBH_HDR_PEAK_SETTING && BTBH_GPU_HDR_PEAK_REPORTED == BTBH_HDR_PEAK_REPORTED &&
         BTBH_GPU_HDR_PEAK_DEFAULT == BTBH_HDR_PEAK_DEFAULT &&
-        BTBH_GPU_HDR_PEAK_WINE_FALLBACK == BTBH_HDR_PEAK_WINE_FALLBACK
+        BTBH_GPU_HDR_PEAK_WINE_FALLBACK == BTBH_HDR_PEAK_WINE_FALLBACK && BTBH_GPU_HDR_PEAK_EDR == BTBH_HDR_PEAK_EDR
 );
 
 /* The nits in use: the settings' (or BTBH_GPU_HDR_NITS), their defaults and clamps; P the peak over paper white. The
@@ -982,7 +988,14 @@ static void btbh_gpu_hdr_resolve_nits(const BTBHGPUWindow *window, BTBHGPUWindow
     float peak = window->hdr_override_peak > 0.0f ? window->hdr_override_peak : window->hdr_settings.peak_nits;
     uint32_t source = BTBH_HDR_PEAK_SETTING;
     if (!(peak > 0.0f)) {
-        peak = btbh_hdr_auto_peak(state->display_peak_nits, paper, state->under_wine != 0u ? 1 : 0, &source);
+        /* (On Apple the nits are ratios and SDL reports no peak, only the EDR headroom: the peak is derived from it.) */
+        peak = btbh_hdr_auto_peak(
+            state->display_peak_nits,
+            paper,
+            state->under_wine != 0u ? 1 : 0,
+            state->relative_luminance != 0u ? state->hdr_headroom : 0.0f,
+            &source
+        );
     }
     peak = peak < paper ? paper : (peak > 10000.0f ? 10000.0f : peak);
     state->paper_white_nits = paper;

@@ -38,6 +38,7 @@
 #define BTBH_HDR_PEAK_REPORTED 1u
 #define BTBH_HDR_PEAK_DEFAULT 2u
 #define BTBH_HDR_PEAK_WINE_FALLBACK 3u
+#define BTBH_HDR_PEAK_EDR 4u
 /* The fold of an HDR capture into an SDR target: display light above it is compressed under 1. */
 #define BTBH_HDR_FOLD_KNEE 0.6f
 /* BT.2100 PQ. */
@@ -213,10 +214,21 @@ static inline void btbh_hdr_resolve_tone(
 }
 
 /* The automatic peak (the settings' peak_nits 0) from the display's reported peak (display_peak_nits; 0 when none):
-   under Wine a report within 2 nits of 1499 is gamescope's EDID fallback (the display gave none; the TV is told 799):
-   800. Else a report above paper white, at most 1000. Else 1000. *source: a BTBH_HDR_PEAK_* value. */
-static inline float btbh_hdr_auto_peak(float reported, float paper_white, int under_wine, uint32_t *source)
+   - edr_headroom: on Apple (relative luminance) the EDR headroom SDL reports, 0 elsewhere. SDL gives no peak in nits
+     there, only how far above the system's SDR white the display goes, and paper white is that SDR white: with a
+     headroom above 1 the peak is headroom times paper white, at most 1000 (BTBH_HDR_PEAK_EDR).
+   - Under Wine a report within 2 nits of 1499 is gamescope's EDID fallback (the display gave none; the TV is told
+     799): 800.
+   - Else a report above paper white, at most 1000. Else 1000.
+   *source: a BTBH_HDR_PEAK_* value. */
+static inline float btbh_hdr_auto_peak(float reported, float paper_white, int under_wine, float edr_headroom,
+    uint32_t *source)
 {
+    if (edr_headroom > 1.0f) {
+        const float edr_peak = edr_headroom * paper_white;
+        *source = BTBH_HDR_PEAK_EDR;
+        return edr_peak < BTBH_HDR_AUTO_PEAK_CAP_NITS ? edr_peak : BTBH_HDR_AUTO_PEAK_CAP_NITS;
+    }
     const float distance = reported - BTBH_HDR_GAMESCOPE_FALLBACK_PEAK_NITS;
     if (under_wine && distance <= BTBH_HDR_GAMESCOPE_FALLBACK_TOLERANCE_NITS &&
         distance >= -BTBH_HDR_GAMESCOPE_FALLBACK_TOLERANCE_NITS) {

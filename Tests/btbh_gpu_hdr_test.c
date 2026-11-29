@@ -11,7 +11,8 @@
  * Phase 2 (0.21.0), against renderer-hdr-phase2-reference.py's numbers (a numpy port of the shaders, configs E, G and
  * H, and method A's highlight table, config A):
  * - the knee and shoulder in use (the debug switches over the host's over the defaults, 8 times the knee);
- * - the automatic peak (1499 under Wine as 800, else the reported peak at most 1000, else 1000);
+ * - the automatic peak (Apple's EDR headroom times paper white; 1499 under Wine as 800, else the reported peak at most
+ *   1000, else 1000);
  * - highlight saturation: phase 1's lift exactly at sigma 0 and at and below the knee, C1 at the knee, the blend keeps
  *   the SDR luminance, desaturate-to-fit keeps the luminance under P, the LUT pass's blend round-trips through the
  *   output pass's encoding; v2's graded fire, neon and laser at heats 2, 4 and 10 against the reference's nits. */
@@ -317,16 +318,25 @@ static void check_tone(void) {
 /* The automatic peak: under Wine 1499 +- 2 (gamescope's fallback) is 800; else the report at most 1000, or 1000. */
 static void check_auto_peak(void) {
     uint32_t source = 99u;
-    assert(btbh_hdr_auto_peak(1499.0f, 203.0f, 1, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
-    assert(btbh_hdr_auto_peak(1497.0f, 203.0f, 1, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
-    assert(btbh_hdr_auto_peak(1501.0f, 400.0f, 1, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
-    assert(btbh_hdr_auto_peak(1496.9f, 203.0f, 1, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
-    assert(btbh_hdr_auto_peak(1501.1f, 203.0f, 1, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
-    assert(btbh_hdr_auto_peak(1499.0f, 203.0f, 0, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
-    assert(btbh_hdr_auto_peak(600.0f, 203.0f, 1, &source) == 600.0f && source == BTBH_HDR_PEAK_REPORTED);
-    assert(btbh_hdr_auto_peak(1000.0f, 203.0f, 0, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
-    assert(btbh_hdr_auto_peak(0.0f, 203.0f, 0, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
-    assert(btbh_hdr_auto_peak(150.0f, 203.0f, 1, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
+    assert(btbh_hdr_auto_peak(1499.0f, 203.0f, 1, 0.0f, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
+    assert(btbh_hdr_auto_peak(1497.0f, 203.0f, 1, 0.0f, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
+    assert(btbh_hdr_auto_peak(1501.0f, 400.0f, 1, 0.0f, &source) == 800.0f && source == BTBH_HDR_PEAK_WINE_FALLBACK);
+    assert(btbh_hdr_auto_peak(1496.9f, 203.0f, 1, 0.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(1501.1f, 203.0f, 1, 0.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(1499.0f, 203.0f, 0, 0.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(600.0f, 203.0f, 1, 0.0f, &source) == 600.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(1000.0f, 203.0f, 0, 0.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_REPORTED);
+    assert(btbh_hdr_auto_peak(0.0f, 203.0f, 0, 0.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
+    assert(btbh_hdr_auto_peak(150.0f, 203.0f, 1, 0.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
+    /* Apple's EDR (relative luminance: a headroom, no peak in nits): the headroom times paper white, at most 1000,
+       whatever is reported; a headroom of 1 or less, or NaN, falls through to the rules above. */
+    assert(fabsf(btbh_hdr_auto_peak(0.0f, 203.0f, 0, 2.0f, &source) - 406.0f) < 1.0e-3f && source == BTBH_HDR_PEAK_EDR);
+    assert(btbh_hdr_auto_peak(0.0f, 203.0f, 0, 1000.0f / 203.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_EDR);
+    assert(btbh_hdr_auto_peak(0.0f, 203.0f, 0, 16.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_EDR);
+    assert(fabsf(btbh_hdr_auto_peak(0.0f, 100.0f, 0, 3.0f, &source) - 300.0f) < 1.0e-3f && source == BTBH_HDR_PEAK_EDR);
+    assert(btbh_hdr_auto_peak(0.0f, 203.0f, 0, 1.0f, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
+    assert(btbh_hdr_auto_peak(0.0f, 203.0f, 0, NAN, &source) == 1000.0f && source == BTBH_HDR_PEAK_DEFAULT);
+    assert(BTBH_GPU_HDR_PEAK_EDR == 4 && BTBH_HDR_PEAK_EDR == 4u);
     assert(BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS == BTBH_HDR_AUTO_PEAK_CAP_NITS);
     assert(BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS == BTBH_HDR_WINE_FALLBACK_PEAK_NITS);
     assert(BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS == BTBH_HDR_GAMESCOPE_FALLBACK_PEAK_NITS);
