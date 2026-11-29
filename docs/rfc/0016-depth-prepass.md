@@ -675,9 +675,10 @@ Where the implementation departs from the text above or makes it precise, and wh
     - **Why not FSR 3.** 0.20.0's text diffed two FSR 3 captures (with `BTBH_FSR3_JITTER=off`, or the same frame of the
       jitter). That can't work: v2 found FSR 3's 4K frames aren't deterministic run to run, even with the jitter off,
       lockstep and one seed, so two launches of one frame already differ and a diff can't tell erosion from FSR 3's own
-      variation. SMAA at render scale 1 is byte-exact run to run, so the checklist runs there. That loses nothing: a
-      driver that computes a position differently in the two pipelines does so at any render size and upscaler, and
-      the prepass and the opaque pass draw at the render size before any upscaling.
+      variation. SMAA at render scale 1 is byte-exact run to run, so the checklist runs there. One cost: a still SMAA
+      frame tests each edge at one sub-pixel phase, where FSR 3's jitter tests many over time, and a mismatch of an ulp
+      or so shows only where an edge lands within that margin of a sample centre. So capture a few camera positions (or
+      lockstep frames of a slow pan) to sample more phases, each with its own control pair.
     - **1. Control:** capture the frame twice with `BTBH_DEBUG_PREPASS` unset, in two launches, and diff them. They
       must be identical, to the byte: that proves the setup deterministic. If they differ, nothing below can be read;
       find what still moves (the camera, the clock, particles, a seed) first. The control's frame is the normal frame

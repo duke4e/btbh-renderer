@@ -17,11 +17,13 @@ generator="Unix Makefiles"
 if command -v ninja >/dev/null 2>&1; then generator=Ninja; fi
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
-# macOS only (since 0.21.0): one deployment target, 11.0, for everything the build compiles and links. SDL_shadercross
-# sets 11.0 in its own directory, while SDL3-static (the vendored libSDL3.a), assimp, the core and the tests took the
-# compiler's default, a newer macOS; linking the one into the other printed about 200 "built for newer macOS version
-# than being linked" notes. SDL's and assimp's CMake (both pulled in with add_subdirectory) take
-# CMAKE_OSX_DEPLOYMENT_TARGET as given; the metallib step (xcrun metal) doesn't read it. Linux gets no such flag.
+# macOS only (since 0.21.0): one deployment target for the C, C++ and Objective-C the build compiles and links, 11.0,
+# because SDL_shadercross sets 11.0 in its own directory: SDL3-static (the vendored libSDL3.a), assimp, the core and
+# the tests took the compiler's default, a newer macOS, and linking the one into the other printed about 200 "built for
+# newer macOS version than being linked" notes. SDL's and assimp's CMake (both pulled in with add_subdirectory) take
+# CMAKE_OSX_DEPLOYMENT_TARGET as given. 11.0 only quiets the linker; it isn't the runtime floor, which is macOS 12: the
+# metallib step (xcrun metal -std=macos-metal2.4, which doesn't read the variable) needs MSL 2.4. Raising this to 12.0
+# would bring the mismatch back against SDL_shadercross's hard-coded 11.0. Linux gets no such flag.
 deployment=""
 if [ "$(uname)" = "Darwin" ]; then deployment="-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"; fi
 

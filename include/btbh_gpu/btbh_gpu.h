@@ -1502,8 +1502,8 @@ enum {
      *   never magenta) and doesn't with it. So a pixel that differs between a frame with BTBH_DEBUG_PREPASS=2 and the
      *   same frame without it is erosion, when the frame itself comes out the same run to run: compare frames with
      *   SMAA at render scale 1 (byte-exact run to run), not FSR 3's (not deterministic at 4K run to run, even without
-     *   its jitter), after a control pair without the variable shows no difference (RFC 0016's "Phase 1 as built",
-     *   item 12, has the procedure).
+     *   its jitter), after a control pair without the variable shows no difference, at a few camera positions (a still
+     *   frame tests each edge at one sub-pixel phase); RFC 0016's "Phase 1 as built", item 12, has the procedure.
      * - A frame with no flagged batch the views let in draws no prepass, and is byte for byte as before. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS = 1u << 4
 };
@@ -1899,7 +1899,9 @@ typedef struct BTBHGPUScenePost {
      * calls (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its _view form), read once a
      * call. Presents and renders into targets ignore the byte, so a host may pass one post to both. 0 prewarms as
      * before; a bit the prewarm doesn't know fails it with BTBH_GPU_INVALID_ARGUMENT, naming the field. A renderer
-     * before 0.21.0 ignores the byte (it was reserved, never read): check BTBH_GPU_SCENE_HAS_PREWARM_FLAGS. */
+     * before 0.21.0 ignores the byte (it was reserved, never read): check BTBH_GPU_SCENE_HAS_PREWARM_FLAGS. A host
+     * that fills the post field by field without zeroing it must now set this byte to 0 before a prewarm: 0.20.0 never
+     * read it, so a leftover value passed unnoticed, where now bits 1-7 refuse the prewarm and bit 0 adds pipelines. */
     uint8_t prewarm_flags;
     uint8_t temporal_reserved[2];
     /* Render-only world curvature: x the signed curvature (1 / radius in world units; positive bends

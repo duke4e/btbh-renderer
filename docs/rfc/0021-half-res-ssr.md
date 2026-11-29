@@ -800,8 +800,11 @@ from the text above, and why:
       0.20.0's `ssao_ms` is the new `ssao_ms + ssr_ms` (`frame_bench_summary.py --group ssao+ssr`).
     - **The pass frames** cut the same pieces as before (the `ao` step's end is now a group's split instead of a
       step's), so their lines and steps are unchanged. A split frame with both the occlusion and the reflections is cut
-      once more, so its `gpu_ms` (the sum of its pieces) carries one more submission floor (about 0.07 ms here), as the
-      prepass's piece does. Without the cost log the splits do nothing: no frame changes.
+      once more where the occlusion didn't already have its own piece, so its `gpu_ms` (the sum of its pieces) carries
+      one more submission floor (about 0.07 ms here), as the prepass's piece does; KEEP_HBAO's contact HBAO, laid
+      before the cascades, always had its own piece, and there only the resolve's piece moves from `ssao` to `ssr`.
+      Without the cost log the splits do nothing: no frame changes.
     - **The test:** `btbh_gpu_scene_prepass_smoke`'s cost-log run (`btbh_gpu_scene_prepass_smoke_cost_log`) presents
-      phases with the SSAO and SSR at full and half resolution, in one view and two, and with the HBAO and no SSR: every
-      split line with SSR has `ssr_ms` and `ssao_ms` above 0, every one without SSR no `ssr_ms`.
+      phases with the SSAO and SSR at full and half resolution, in one view and two; with the contact HBAO and SSR at
+      full and half resolution; with KEEP_HBAO's contact HBAO under the additive cascades and SSR; and with the HBAO and
+      no SSR: every split line with SSR has `ssr_ms` and `ssao_ms` above 0, every one without SSR no `ssr_ms`.

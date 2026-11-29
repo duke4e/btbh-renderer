@@ -35,6 +35,10 @@ allocation or wait. No struct changes size and no shader changes.
   - **Prewarms only:** the presents and renders into targets ignore the byte, so one post serves both. A prewarm with
     a bit it doesn't know (bit 1 up) fails with `BTBH_GPU_INVALID_ARGUMENT` naming the field. A renderer before 0.21.0
     ignores the byte.
+  - **Zero it:** a host must pass `prewarm_flags`, the old `temporal_reserved[0]`, as 0 to a prewarm unless it means a
+    flag. 0.20.0 never read that byte, so a host that fills the post field by field without zeroing it could leave
+    anything there unnoticed; now a nonzero value refuses the prewarm (bits 1-7) or makes extra pipelines (bit 0).
+    Presents are unaffected. The Swift layer and every known host zero the struct.
 - **The tests** (`btbh_gpu_scene_prepass_smoke`): the refusals' prewarms now pass while their presents fail; a prewarm
   with the bit on every batch the prepass can't draw makes no prepass pipeline for them (a prewarm of the unflagged
   scene after it makes nothing, nor does its present or render); one prewarm with the flag covers presents and renders
@@ -57,12 +61,15 @@ allocation or wait. No struct changes size and no shader changes.
 - **`ssao_ms` in split frames changes on frames with SSR:** it holds the occlusion's passes alone (the HBAO, or the SSAO
   and its denoise; the SSAO's resolve only with SSR off), and 0 with SSR and no occlusion. 0.20.0's `ssao_ms` is the
   new `ssao_ms + ssr_ms` (`tools/frame_bench_summary.py --group ssao+ssr`). Frames without SSR print what they printed.
-- **One more piece:** a split frame with both the occlusion and the reflections is now cut once more, so its `gpu_ms`
-  (the sum of its pieces) carries one more submission floor (about 0.07 ms on this PC), as the prepass's piece did in
-  0.20.0.
+- **One more piece, mostly:** a split frame with both the occlusion and the reflections is now cut once more where the
+  occlusion didn't already have its own piece, so its `gpu_ms` (the sum of its pieces) carries one more submission
+  floor (about 0.07 ms on this PC), as the prepass's piece did in 0.20.0. KEEP_HBAO's contact HBAO, laid before the
+  cascades, always had its own piece: there only the resolve's piece moves from `ssao` to `ssr`.
 - **Unchanged:** the pass frames' lines (they cut the same pieces as before), the whole frames, and every frame without
   the cost log (the splits do nothing). The cost-log smoke (`btbh_gpu_scene_prepass_smoke_cost_log`) checks `ssr_ms`
-  beside `ssao_ms` on every split line with SSR (full and half resolution, one view and two) and none without.
+  beside `ssao_ms` on every split line with SSR (with the SSAO at full and half resolution, in one view and two; with
+  the contact HBAO at full and half resolution; with KEEP_HBAO's contact HBAO under the additive cascades) and none
+  without.
 
 #### RFC 0016's platform check, rewritten to v2's procedure
 
@@ -78,7 +85,9 @@ The macOS configure passes `-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0` (Linux passes no
 in its own directory, while SDL3-static, assimp, the core and the tests took the compiler's newer default, so linking
 the vendored `libSDL3.a` gave about 200 "built for newer macOS version than being linked" notes. SDL's and assimp's
 CMake (pulled in with `add_subdirectory`) take the variable as given; the metallib step doesn't read it, so the shaders'
-bytes don't change. Not run here (no Mac): the Mac session's next `check.sh` confirms it.
+bytes don't change. 11.0 matches SDL_shadercross's own setting, to quiet the linker; it isn't the runtime floor, which
+stays macOS 12, since the metallibs are compiled with `-std=macos-metal2.4` (as before). Not run here (no Mac): the Mac
+session's next `check.sh` confirms it.
 
 #### Checks
 
