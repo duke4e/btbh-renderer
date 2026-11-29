@@ -741,7 +741,7 @@ void btbh_gpu_window_scene_distortion_textures(
     SDL_GPUTexture **reactive
 );
 /* RFC 0021 (half-resolution reflections, since 0.20.0), for the smokes: the window's half-size reflections, traced ([0])
-   and (since 0.22.0, RFC 0021 phase 2) filtered into [1] and [2] by turns (RGBA16F), the blocks' classes ([3], RG16F),
+   and (since 0.22.0, RFC 0021 phase 2) filtered into [1] and [2] by turns (RGBA16F), the blocks' classes ([3], RGBA16F),
    their size, and which of [1] and [2] the last frame's filter wrote (0: none yet); NULL and 0 where the window's runtime
    hasn't made them. Any out-parameter may be NULL. */
 void btbh_gpu_window_scene_ssr_half_textures(

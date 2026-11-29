@@ -2053,7 +2053,7 @@ static bool half_targets_finite(SmokeWindow *smoke) {
     assert(targets[0] != NULL && targets[1] != NULL && targets[2] != NULL && targets[3] != NULL);
     bool finite = true;
     for (uint32_t which = 0u; which < 4u; ++which) {
-        const uint32_t channels = which < 3u ? 4u : 2u;
+        const uint32_t channels = 4u;
         uint8_t *bytes = read_gpu_texture(smoke->window, targets[which], width, height, channels * 2u);
         for (size_t index = 0u; index < (size_t)width * height * channels; ++index) {
             uint16_t half = 0u;

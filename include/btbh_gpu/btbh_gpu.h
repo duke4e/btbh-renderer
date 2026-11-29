@@ -2055,8 +2055,8 @@ enum {
      *   there on a line along pixel edges, as a split at the frame's middle).
      * - Renders into targets (render_to_target, target views) take it too, at the target's render size.
      * - With it, btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target) also makes its passes'
-     *   pipelines and the half-size targets (since 0.22.0 three RGBA16F, the trace's and two for the history, and the
-     *   blocks' classes in RG16F: 25.8 MB together at a 2560 x 1440 render, 4.0 MB at 960 x 600), when its post has SSR
+     *   pipelines and the half-size targets (since 0.22.0 four RGBA16F: the trace's, two for the history and the blocks'
+     *   classes; 29.5 MB together at a 2560 x 1440 render, 4.6 MB at 960 x 600), when its post has SSR
      *   too. Without the flag nothing of it is made; once made, it is kept while frames run without the flag (as the
      *   HBAO's targets are), and goes with the scene.
      * - A frame (or a prewarm) with the flag and SSR but without the SSAO's resolve (ssao_enabled 1, the cascades'

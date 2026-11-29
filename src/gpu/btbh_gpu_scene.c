@@ -721,7 +721,7 @@ struct BTBHGPUSceneRuntime {
        (or a prewarm with them), so a host that never sets it holds none of it: the reflections traced ([0]) and, since
        0.22.0 (RFC 0021 phase 2), filtered into [1] and [2] by turns (the history), at half the render size each way,
        rounded up (RGBA16F: production_ssao_resolve.frag.hlsl's BTBH_SSR_PASS blocks say what a texel holds), the blocks'
-       classes the trace writes beside [0] (RG16F, ssr_class_encode), the point sampler the filter and the upsample read
+       classes the trace writes beside [0] (RGBA16F, the class itself), the point sampler the filter and the upsample read
        them with (a texel centre exactly, no neighbour mixed in), and their passes' pipelines for one view
        (BTBHGPUSceneSSRHalfPass; the clipped ones are view_pipelines'). Kept when a frame runs without the flag, as the
        HBAO's targets and the volumes' grids are (so that what a prewarm made, or a player's switch back, comes without
@@ -3129,9 +3129,9 @@ static void btbh_gpu_scene_release_ssr_half_targets(BTBHGPUSceneRuntime *runtime
 }
 
 /* RFC 0021: the half-size reflections' pipelines for one view (production_post.vert with each pass's shader, the
-   resolve's seven samplers: the trace into RGBA16F and (since 0.22.0) the blocks' classes into RG16F beside it, the
+   resolve's seven samplers: the trace into RGBA16F and (since 0.22.0) the blocks' classes into RGBA16F beside it, the
    temporal filter into RGBA16F, the upsample over the opaque scene with the HBAO resolve's blend, target + rgb with its
-   alpha kept), the point sampler they read the targets with, and the targets (three RGBA16F and the RG16F classes at the
+   alpha kept), the point sampler they read the targets with, and the targets (four RGBA16F, the last the classes, at the
    render size halved, rounded up, as the HBAO's; made anew when that changes, which drops the history), made where
    missing. The pipelines come first, so a missing shader (BTBH_GPU_INVALID_ARGUMENT, the message its path) leaves
    nothing else made. False, with the report set, when one can't be made. */
@@ -3170,7 +3170,7 @@ static bool btbh_gpu_scene_ensure_ssr_half(
                 path,
                 shader_format,
                 upsample ? runtime->scene_color_format : SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-                pass == (uint32_t)BTBH_GPU_SCENE_SSR_HALF_TRACE ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT
+                pass == (uint32_t)BTBH_GPU_SCENE_SSR_HALF_TRACE ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
                                                                 : SDL_GPU_TEXTUREFORMAT_INVALID,
                 7u,
                 upsample ? &over : NULL,
@@ -3219,7 +3219,7 @@ static bool btbh_gpu_scene_ensure_ssr_half(
     info.sample_count = SDL_GPU_SAMPLECOUNT_1;
     for (uint32_t index = 0u; index < 4u; ++index) {
         /* ([3]: the blocks' classes.) */
-        info.format = index < 3u ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+        info.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
         SDL_GPUTexture *texture = SDL_CreateGPUTexture(device, &info);
         if (index < 3u) {
             runtime->ssr_half_textures[index] = texture;
@@ -9716,7 +9716,7 @@ static bool btbh_gpu_scene_render_fullscreen(
     return true;
 }
 
-/* RFC 0021 phase 2 (since 0.22.0): btbh_gpu_scene_render_fullscreen into two targets, the second cleared to (0, 1, 0, 0)
+/* RFC 0021 phase 2 (since 0.22.0): btbh_gpu_scene_render_fullscreen into two targets, the second cleared to (0, 0, 1, 0)
    (the half-size reflections' trace and its classes). */
 static bool btbh_gpu_scene_render_fullscreen_pair(
     SDL_GPUCommandBuffer *command,
@@ -9738,7 +9738,7 @@ static bool btbh_gpu_scene_render_fullscreen_pair(
     color_targets[0].load_op = SDL_GPU_LOADOP_CLEAR;
     color_targets[0].store_op = SDL_GPU_STOREOP_STORE;
     color_targets[1].texture = second;
-    color_targets[1].clear_color.g = 1.0f;
+    color_targets[1].clear_color.b = 1.0f;
     color_targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
     color_targets[1].store_op = SDL_GPU_STOREOP_STORE;
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, color_targets, 2u, NULL);
@@ -10687,7 +10687,7 @@ static bool btbh_gpu_scene_ensure_view_pipelines(
             setup->hdr_composite_active},
         /* RFC 0021: the half-size reflections' trace (since 0.22.0 with the classes beside it), temporal filter (0.20.0's
            denoise until 0.22.0) and upsample (btbh_gpu_scene_ensure_ssr_half's). */
-        {"production_ssr_trace.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, 7u,
+        {"production_ssr_trace.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 7u,
             false, setup->ssr_half_active},
         {"production_ssr_temporal.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, one, 7u, false,
             setup->ssr_half_active},
@@ -10840,7 +10840,7 @@ static bool btbh_gpu_scene_ensure_view_order(BTBHGPUSceneRuntime *runtime, uint3
 }
 
 /* btbh_gpu_scene_render_fullscreen_views with a second target (RFC 0021 phase 2, since 0.22.0: the half-size
-   reflections' trace and its classes; NULL for none), cleared to (0, 1, 0, 0) first (the classes' clear: a wall's). */
+   reflections' trace and its classes; NULL for none), cleared to (0, 0, 1, 0) first (the classes' clear: a wall's). */
 static bool btbh_gpu_scene_render_fullscreen_views_pair(
     SDL_GPUCommandBuffer *command,
     const char *debug_label,
@@ -10864,7 +10864,7 @@ static bool btbh_gpu_scene_render_fullscreen_views_pair(
     color_targets[0].load_op = over ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
     color_targets[0].store_op = SDL_GPU_STOREOP_STORE;
     color_targets[1].texture = second;
-    color_targets[1].clear_color.g = 1.0f;
+    color_targets[1].clear_color.b = 1.0f;
     color_targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
     color_targets[1].store_op = SDL_GPU_STOREOP_STORE;
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, color_targets, second != NULL ? 2u : 1u, NULL);

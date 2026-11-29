@@ -720,7 +720,7 @@ float4 main(FragmentInput input) : SV_Target0
 // (RFC 0014) with that view's block:
 // - the trace (BTBH_SSR_PASS 1) into a target of ceil(W / 2) x ceil(H / 2): one ray for each 2 x 2 block of render
 //   pixels, from the first of its pixels that reflects; and (since 0.22.0) every block's class into the class target
-//   beside it (RG16F, the class's octahedral normal: ssr_class_encode);
+//   beside it (RGBA16F: xyz the class itself, snapped, so that its readers decode nothing);
 // - the temporal filter (2, since 0.22.0, RFC 0021 phase 2, in 0.20.0's denoise's place) into one of two history
 //   targets of that size, by turns: each traced texel evened out over its neighbours and blended with the history the
 //   other target holds from the frame before, reprojected on the block's plane and clamped to its neighbours;
@@ -783,26 +783,10 @@ float3 ssr_block_class(int2 texel)
 }
 
 // RFC 0021 phase 2 (since 0.22.0): a block's class in the class target, which the trace writes and the filter and the
-// upsample read (one texel a block, in place of a bilinear read of the render-size normal target): the unit normal's
-// octahedral map about y, folded over the lower half, in two half floats (the clear (0, 1) is (0, 0, 1), a wall's, as
-// a cleared normal reads). ssr_class_decode snaps what it reads again (flat_surface_normal): the ground's and a
-// ceiling's class come back exactly, a wall's heading within the half floats' step (5e-4 radians).
-float2 ssr_class_encode(float3 n)
-{
-    const float3 o = n / (abs(n.x) + abs(n.y) + abs(n.z));
-    const float2 folded = (1.0f - abs(o.zx)) * float2(o.x >= 0.0f ? 1.0f : -1.0f, o.z >= 0.0f ? 1.0f : -1.0f);
-    return o.y >= 0.0f ? o.xz : folded;
-}
-
-float3 ssr_class_decode(float2 p)
-{
-    float3 n = float3(p.x, 1.0f - abs(p.x) - abs(p.y), p.y);
-    if (n.y < 0.0f)
-    {
-        n.xz = (1.0f - abs(n.zx)) * float2(n.x >= 0.0f ? 1.0f : -1.0f, n.z >= 0.0f ? 1.0f : -1.0f);
-    }
-    return flat_surface_normal(normalize(n));
-}
+// upsample read (one texel a block, in place of a bilinear read of the render-size normal target, its normalize and its
+// snap): the snapped class itself in xyz of an RGBA16F texel (the ground's and a ceiling's exactly, a wall's heading
+// within the half floats' step, 5e-4 radians), w 0. The clear, (0, 0, 1, 0), is a wall's, as a cleared normal reads. (An
+// octahedral map in two half floats cost the upsample its four decodes: 0.01 ms more at 4K High, 0.06 at native 4K.)
 
 // Whether two blocks' classes may share their rays. By how far their flat normals' heights lie apart, so that the
 // ground (and anything level: roofs, sills, the ice), a wall and a ceiling keep apart where they meet, where their planes'
@@ -999,7 +983,7 @@ float3 ssr_trace_ray(float2 uv, float3 position, float3 flat_normal, float3 ray,
 struct SSRTraceOutput
 {
     float4 reflection : SV_Target0;
-    float2 block_class : SV_Target1;
+    float4 block_class : SV_Target1;
 };
 
 SSRTraceOutput main(FragmentInput input)
@@ -1021,7 +1005,7 @@ SSRTraceOutput main(FragmentInput input)
     const float unlit[4] = { gathered_unlit.w, gathered_unlit.y, gathered_unlit.z, gathered_unlit.x };
     const float3 block_class = ssr_block_class(int2(input.position.xy));
     SSRTraceOutput output;
-    output.block_class = ssr_class_encode(block_class);
+    output.block_class = float4(block_class, 0.0f);
     output.reflection = float4(0.0f, 0.0f, 0.0f, 1.0f);
     // 0: none yet; 1: a pixel whose class the block's half matches (ssr_class_weight between 0 and a half); 2: one of
     // its class (a half or more: the search's end). A pixel of another class (0) isn't traced: the filter and the
@@ -1100,11 +1084,10 @@ SSRTraceOutput main(FragmentInput input)
 #define ssr_class_texture normal_texture
 #define ssr_class_sampler normal_sampler
 
-// A texel's class from the class target (ssr_class_decode).
+// A texel's class from the class target.
 float3 ssr_texel_class(int2 texel, float2 inverse_size)
 {
-    return ssr_class_decode(
-        ssr_class_texture.SampleLevel(ssr_class_sampler, (float2(texel) + 0.5f) * inverse_size, 0.0f).xy);
+    return ssr_class_texture.SampleLevel(ssr_class_sampler, (float2(texel) + 0.5f) * inverse_size, 0.0f).xyz;
 }
 
 float3 ssr_to_ycocg(float3 c)
@@ -1335,17 +1318,18 @@ float4 main(FragmentInput input) : SV_Target0
     {
         discard;
     }
-    // The four texels' classes in two gathers of the class target at their shared corner (since 0.22.0; the sampler
+    // The four texels' classes in three gathers of the class target at their shared corner (since 0.22.0; the sampler
     // clamps to the edge as the texels are clamped). A gather's order: w the top-left texel (tap 0), z the top-right
     // (1), x the bottom-left (2), y the bottom-right (3).
     const float2 class_corner = float2(base + 1) * inverse_low_size;
     const float4 class_x = ssr_class_texture.GatherRed(ssr_class_sampler, class_corner);
     const float4 class_y = ssr_class_texture.GatherGreen(ssr_class_sampler, class_corner);
+    const float4 class_z = ssr_class_texture.GatherBlue(ssr_class_sampler, class_corner);
     float3 classes[4];
-    classes[0] = ssr_class_decode(float2(class_x.w, class_y.w));
-    classes[1] = ssr_class_decode(float2(class_x.z, class_y.z));
-    classes[2] = ssr_class_decode(float2(class_x.x, class_y.x));
-    classes[3] = ssr_class_decode(float2(class_x.y, class_y.y));
+    classes[0] = float3(class_x.w, class_y.w, class_z.w);
+    classes[1] = float3(class_x.z, class_y.z, class_z.z);
+    classes[2] = float3(class_x.x, class_y.x, class_z.x);
+    classes[3] = float3(class_x.y, class_y.y, class_z.y);
     // The pixel's class: its own block's (texel floor(pixel / 2): tap 0 or 1 across for an odd or even column, 0 or 2
     // down for an odd or even row), whose average evens out what a normal map turns pixel by pixel; but its own flat
     // normal where that is of another class (ssr_class_weight 0: a wall's foot in a block the street's pixels class).
