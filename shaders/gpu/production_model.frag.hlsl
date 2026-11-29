@@ -52,7 +52,8 @@ SamplerState secondary_directional_shadow_sampler
 Texture2D<float> spot_shadow_texture : register(t7, space2);
 SamplerState spot_shadow_sampler : register(s7, space2);
 // The primary directional map again, through a comparison sampler (each tap compares the 2x2 texels round
-// it and filters the results), for the soft sun shadow filter.
+// it and filters the results), for the soft sun shadow filter and (since 0.23.0) the tent's comparison taps
+// (BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF, tent_shadow_visibility_pcf).
 Texture2D<float> directional_shadow_compare_texture : register(t8, space2);
 SamplerComparisonState directional_shadow_compare_sampler : register(s8, space2);
 #if BTBH_OMNI_SHADOWS
@@ -231,6 +232,10 @@ cbuffer MaterialPBR : register(b0, space3)
     float4 secondary_directional_shadow_controls;
     float4 spot_shadow_controls;
     float4 omni_shadow_position_range;
+    // (0.23.0) x 1 with BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF: the sun's tent through the comparison taps
+    // (primary_directional_visibility, tent_shadow_visibility_pcf); yzw 0. Last, so that every word before it keeps
+    // its place.
+    float4 shadow_filter_controls;
 #endif
 };
 
@@ -1016,6 +1021,9 @@ float tent_shadow_lit(
     return dot(weights, step(reference_depth, depths));
 }
 
+// The fill's and the spot's tent. BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF (since 0.23.0) leaves it gathering: their
+// maps have no comparison binding (t6 and t7 take plain samplers; the spot occluder's share reads the spot map's
+// depths), and one for each would be a sampler slot more, which the omni variant, at its 16, hasn't.
 float tent_shadow_visibility_3x3(
     Texture2D<float> shadow_map,
     SamplerState shadow_sampler,
@@ -1080,6 +1088,76 @@ float tent_shadow_visibility_4x4(
         }
     }
     return weight_sum > 0.0f ? lit / weight_sum : 1.0f;
+}
+
+// BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF (since 0.23.0, shadow_filter_controls.x): tent_shadow_visibility_4x4's tent
+// through the comparison binding (t8: the sun's map with LESS_OR_EQUAL and linear filtering, so that a tap is the
+// bilinear blend of its four texels' comparisons). The tent weighs texel k by t(k) = max(0, 1 - |k - p| / r) each way
+// (p the receiver's place, texel k's centre at k). Per axis the texels it reaches go in pairs (a, a + 1), each pair one
+// tap placed t(a + 1) / (t(a) + t(a + 1)) of the way from a to a + 1 and weighed by t(a) + t(a + 1): the tap's
+// bilinear weights times its pair's weight are then each texel's own tent weight, and the taps' 2D weights the
+// products, so the result is the tent's, normalization and depth bias included, up to the hardware's sub-texel
+// filtering precision. A radius of 2 texels or less (softness up to 1) reaches 4 texels a side: 2 x 2 taps; up to 3, 6
+// texels: 3 x 3 (the four taps below, on the wide case's first two pairs, and five more). The radius is the frame's, so
+// the choice is a uniform branch. Diagnosed on Be The Bullet Hell v2's Adreno 650, where the tent's 16 gathers cost most
+// of its Low preset's main pass (branch diag/adreno-main-pass).
+float3 tent_pcf_axis_weights(float3 texel_index, float position, float radius)
+{
+    return saturate(1.0f - abs(texel_index - position) / radius);
+}
+
+float tent_shadow_visibility_pcf(
+    float2 uv,
+    float reference_depth,
+    float2 map_size,
+    float radius_texels
+)
+{
+    const float radius = clamp(radius_texels, 1.0f, 3.0f);
+    const bool wide = radius > 2.0f;
+    const float2 texel = uv * map_size - 0.5f;
+    const float2 first = floor(texel) - (wide ? 2.0f : 1.0f);
+    // Per axis: the three pairs' first texels, their two texels' tent weights, the pairs' weights and the taps' places
+    // (the third pair only when wide).
+    const float3 pairs = float3(0.0f, 2.0f, 4.0f);
+    const float3 first_x = first.x + pairs;
+    const float3 first_y = first.y + pairs;
+    const float3 near_x = tent_pcf_axis_weights(first_x, texel.x, radius);
+    const float3 far_x = tent_pcf_axis_weights(first_x + 1.0f, texel.x, radius);
+    const float3 near_y = tent_pcf_axis_weights(first_y, texel.y, radius);
+    const float3 far_y = tent_pcf_axis_weights(first_y + 1.0f, texel.y, radius);
+    const float3 weight_x = near_x + far_x;
+    const float3 weight_y = near_y + far_y;
+    const float3 u = (first_x + far_x / max(weight_x, 0.000001f) + 0.5f) / map_size.x;
+    const float3 v = (first_y + far_y / max(weight_y, 0.000001f) + 0.5f) / map_size.y;
+    float lit =
+        weight_x.x * weight_y.x * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.x, v.x), reference_depth) +
+        weight_x.y * weight_y.x * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.y, v.x), reference_depth) +
+        weight_x.x * weight_y.y * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.x, v.y), reference_depth) +
+        weight_x.y * weight_y.y * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.y, v.y), reference_depth);
+    float2 weight_sum = float2(weight_x.x + weight_x.y, weight_y.x + weight_y.y);
+    [branch]
+    if (wide)
+    {
+        lit +=
+            weight_x.z * weight_y.x * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.z, v.x), reference_depth) +
+            weight_x.z * weight_y.y * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.z, v.y), reference_depth) +
+            weight_x.x * weight_y.z * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.x, v.z), reference_depth) +
+            weight_x.y * weight_y.z * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.y, v.z), reference_depth) +
+            weight_x.z * weight_y.z * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.z, v.z), reference_depth);
+        weight_sum += float2(weight_x.z, weight_y.z);
+    }
+    const float weight = weight_sum.x * weight_sum.y;
+    return weight > 0.0f ? lit / weight : 1.0f;
 }
 
 // The soft sun shadow filter (BTBH_GPU_SCENE_SHADOW_FILTER_SOFT, directional_shadow_controls.z), from
@@ -1389,6 +1467,18 @@ float primary_directional_visibility(
     const float bias =
         texel_world * radius_texels *
         length(directional_shadow_view_projection[2].xyz);
+    // 0.23.0: the same tent through the comparison taps (BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF), a uniform branch;
+    // without it the gathers below, as before.
+    [branch]
+    if (shadow_filter_controls.x > 0.5f)
+    {
+        return tent_shadow_visibility_pcf(
+            uv,
+            projected.z - bias,
+            primary_directional_shadow_map_size,
+            radius_texels
+        );
+    }
     return tent_shadow_visibility_4x4(
         directional_shadow_texture,
         directional_shadow_sampler,

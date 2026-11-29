@@ -340,6 +340,14 @@ _Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES & (BTBH_GPU_SCENE_BAT
 #error "BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES is defined with the bit"
 #endif
 
+/* 0.23.0: the sun's tent through comparison taps is the shadow filter's third value, in the byte that was there. */
+_Static_assert(BTBH_GPU_SCENE_SHADOW_FILTER_TENT == 0 && BTBH_GPU_SCENE_SHADOW_FILTER_SOFT == 1 &&
+    BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF == 2 && BTBH_GPU_SCENE_SHADOW_FILTER_COUNT == 3,
+    "the shadow filters' values");
+#if !defined(BTBH_GPU_SCENE_HAS_SHADOW_FILTER_TENT_PCF)
+#error "BTBH_GPU_SCENE_HAS_SHADOW_FILTER_TENT_PCF is defined with the value"
+#endif
+
 #define MAX_INSTANCES 32u
 
 static float instances[MAX_INSTANCES][24];

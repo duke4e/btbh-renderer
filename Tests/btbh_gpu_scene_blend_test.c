@@ -53,8 +53,28 @@ static void test_omni_shadow_validation(void) {
     assert(!btbh_gpu_scene_lighting_valid(&lighting));
 }
 
+/* The sun's filters (0.23.0: TENT_PCF, 2): each value below BTBH_GPU_SCENE_SHADOW_FILTER_COUNT is a valid lighting,
+   with the shadow on or off; the count and above are refused, as the other enumerated fields' out-of-range values. */
+static void test_shadow_filter_validation(void) {
+    BTBHGPUSceneLighting lighting = valid_lighting();
+    for (uint32_t enabled = 0u; enabled <= 1u; ++enabled) {
+        lighting.directional_shadow_enabled = enabled;
+        lighting.directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT;
+        assert(btbh_gpu_scene_lighting_valid(&lighting));
+        lighting.directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_SOFT;
+        assert(btbh_gpu_scene_lighting_valid(&lighting));
+        lighting.directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF;
+        assert(btbh_gpu_scene_lighting_valid(&lighting));
+        lighting.directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_COUNT;
+        assert(!btbh_gpu_scene_lighting_valid(&lighting));
+        lighting.directional_shadow_filter = 255u;
+        assert(!btbh_gpu_scene_lighting_valid(&lighting));
+    }
+}
+
 int main(void) {
     test_omni_shadow_validation();
+    test_shadow_filter_validation();
     BTBHGPUSceneGeometryBatch batch = {0};
     batch.unlit_enabled = 1u;
     batch.transparency_enabled = 1u;

@@ -1617,8 +1617,30 @@ typedef enum BTBHGPUSceneShadowFilter {
      * the penumbra widens by 0.035 world units per unit of that (times directional_shadow_softness, at
      * least 0.75 texel) and is filtered with 4 to 32 comparison taps against the receiver's own plane. */
     BTBH_GPU_SCENE_SHADOW_FILTER_SOFT = 1,
-    BTBH_GPU_SCENE_SHADOW_FILTER_COUNT = 2
+    /* TENT's tent (the same radius and depth bias) through the map's comparison binding, SOFT's (since 0.23.0, asked
+     * for by Be The Bullet Hell v2 for its Low preset on Android): bilinear comparison taps in place of the tent's 16
+     * gathers and its weights in the shader, each tap between two texels the tent reaches, placed and weighed so that
+     * every texel takes its tent weight. 4 taps for a radius up to 2 texels (softness up to 1), 9 above. The same
+     * shadow to the hardware's sub-texel filtering precision (on an RTX 3070 Ti within one 8-bit level of TENT's
+     * frames, in under 1 % of the texels; a device that filters with fewer than 8 sub-texel bits steps the penumbra
+     * a little), at a fraction of its cost where the tent's gathers are dear: v2's main pass at Low (1608 x 724, an
+     * Adreno 650, Qualcomm's driver 512.502.0) took 165 ms with it and this release's shaders, 178 ms with TENT and
+     * the same shaders, 277-283 ms with 0.22.0's (TENT's gain there is the driver's compile of the new shader, not
+     * guaranteed). The fill's and the spot's shadows keep their tents, and SOFT is unchanged. It needs this release's
+     * scene shaders (production_model*.frag, the same files): older ones draw TENT. No other shader, texture, binding or
+     * pipeline: a prewarm makes what TENT's makes. Like SOFT's taps, it takes the device's linear filtering of the
+     * map's comparisons.
+     * The debug switch BTBH_GPU_SCENE_SHADOW_PCF (read with SDL_getenv by each present, render into a target and
+     * prewarm, to try it without changing the host; trailing spaces, CRs and LFs ignored) overrides the choice between
+     * the two tents: "1" draws a lighting's TENT as TENT_PCF, "0" its TENT_PCF as TENT; SOFT stays SOFT, another value
+     * is ignored. While it is set, a line on stdout says what it does to the frame (again when that changes, at most 8
+     * times a process). */
+    BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF = 2,
+    BTBH_GPU_SCENE_SHADOW_FILTER_COUNT = 3
 } BTBHGPUSceneShadowFilter;
+
+/* Defined when BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF exists (since 0.23.0). */
+#define BTBH_GPU_SCENE_HAS_SHADOW_FILTER_TENT_PCF 1
 
 typedef struct BTBHGPUSceneLighting {
     float ambient_red;
@@ -1746,7 +1768,8 @@ typedef struct BTBHGPUSceneLighting {
      * ground still flashes bright while pale ground under many flashes doesn't burn white. */
     float point_light_ceiling;
     /* How the primary directional (sun) shadow is filtered: BTBHGPUSceneShadowFilter (0: the tent
-     * as before). */
+     * as before; 2, the tent through comparison taps, since 0.23.0). BTBH_GPU_SCENE_SHADOW_FILTER_COUNT and above
+     * fail the present with BTBH_GPU_INVALID_ARGUMENT. */
     uint8_t directional_shadow_filter;
     /* The particle transmittance map (RFC 0013 phase 2, since 0.14.0, byte 3,337 on 64-bit, which was
      * directional_shadow_reserved[0], so the struct keeps its 3,340 bytes): BTBH_GPU_SCENE_PARTICLE_SHADOW_* values.

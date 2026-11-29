@@ -275,6 +275,8 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
     device->shutdown = true;
     if (device->gpu != NULL) {
         btbh_gpu_staging_release_device(device->gpu);
+        /* (0.23.0: a test's slot-8 hook made on this device, btbh_gpu_scene_set_shadow_compare_test.) */
+        btbh_gpu_scene_release_shadow_compare_test(device->gpu);
         SDL_DestroyGPUDevice(device->gpu);
         device->gpu = NULL;
     }
