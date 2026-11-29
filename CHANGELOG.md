@@ -133,6 +133,11 @@ On `feature/0.22.0-ssr-temporal` (Windows, Vulkan, RTX 3070 Ti):
   0.004-0.011 ms on the kaiju scene and 0.041-0.045 in the city, and the filter's 0-0.005 ms over 0.20.0's half is
   not resolved: full resolution, whose shaders are the same, differs by up to 0.008 there between the two binaries'
   runs (by up to 0.036 at the 4K sizes).
+- **After the independent review's fixes:** `check.ps1`, the Swift suite, the identity runs, the smokes and clang pass
+  again, the smokes' numbers unchanged; of the shaders only `production_ssr_temporal.frag`'s SPIR-V and MSL change. The
+  sparkle and cost tables above are the filter's before the fixes, not re-run: its non-finite tap test costs, A/B in one
+  process in both window orders, 0.008-0.024 ms of `ssr` at native 4K under FSR 3 and nothing measurable at 4K High
+  (+0.0005 ms in the city).
 
 ## [0.20.0] — 2026-11-29
 
