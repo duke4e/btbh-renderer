@@ -624,8 +624,8 @@ bool btbh_gpu_scene_batch_continues_run(
 /* RFC 0016, the opaque pass's run key, which the geometry phase's transparent and refraction passes use too
    (btbh_gpu_scene.c): btbh_gpu_scene_batch_continues_run and, with `prepass` (BTBH_GPU_SCENE_PREPASS isn't 0), the same
    flags2 DEPTH_PREPASS bit: a prepassed batch draws from its own pipeline and pushes its own alpha cut-off. RFC 0019
-   (0.21.x): with `before_volumes` (the view draws its BEFORE_VOLUMES batches apart, before the volumes' apply), the same
-   flags2 BEFORE_VOLUMES bit, so that a flagged and an unflagged batch never share a run across that split. */
+   (0.21.x): with `before_volumes` (the view draws its BEFORE_VOLUMES batches apart, before the volumes' apply), the
+   same flags2 BEFORE_VOLUMES bit, so that a flagged and an unflagged batch never share a run across that split. */
 bool btbh_gpu_scene_batch_continues_opaque_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,

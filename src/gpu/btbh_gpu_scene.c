@@ -16189,8 +16189,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         ? "BTBH Forward Transparent Draws (before volumes)"
                         : "BTBH Forward Transparent Draws"))
         );
-        /* RFC 0019 (0.21.x): this view draws its BEFORE_VOLUMES batches apart, in the pass before the volumes' apply (it
-           draws volumes on a frame that parts them), and its other transparent batches in the pass after it. A view
+        /* RFC 0019 (0.21.x): this view draws its BEFORE_VOLUMES batches apart, in the pass before the volumes' apply
+           (it draws volumes on a frame that parts them), and its other transparent batches in the pass after it. A view
            that draws no volumes draws them all in the second pass, in their order, and nothing in the first. */
         const bool view_before_volumes =
             before_volumes_split && (volume_frame.view_mask & (1u << view_index)) != 0u;
@@ -16243,8 +16243,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                           batch->blend_mode,
                           batch->transparency_enabled != 0u
                       ) ? 1u : 0u);
-            /* (RFC 0019, 0.21.x: in a view that parts them, the BEFORE_VOLUMES batches draw in the first transparent pass
-               alone, and the others in the second. Only a batch the transparent pass draws may carry the bit.) */
+            /* (RFC 0019, 0.21.x: in a view that parts them, the BEFORE_VOLUMES batches draw in the first transparent
+               pass alone, and the others in the second. Only a batch the transparent pass draws may carry the bit.) */
             const bool drawn_before_volumes =
                 (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) != 0u && view_before_volumes;
             if ((scene_visibility != NULL &&
