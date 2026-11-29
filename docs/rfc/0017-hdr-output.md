@@ -1193,8 +1193,8 @@ From master `ac9457a9` (0.19.1 and docs), for 0.21.0; it merges after 0.20.0.
      `saturate` where its own weight (from the heat in alpha) is above 0, applies the gain and fits under P.
      Tilt-shift blurs those values with the heat, as in phase 1.
    - CAS sets its amount by green, which is 0 where green passes 1; a blended highlight whose green stays under 1 is
-     sharpened, and the output pass's `max(., 0)` doesn't clip the overshoot as `saturate` did. After the review
-     (item 13) CAS-HDR keeps its result within the five taps' range where a tap passes 1. RCAS-HDR's clamp at
+     sharpened, and the output pass's `max(., 0)` doesn't clip the overshoot as `saturate` did. After the reviews
+     (item 13) CAS-HDR caps each channel at 1, or within the five taps' range where a tap passes 1. RCAS-HDR's clamp at
      `P^(1/2.2)` already bounds every fitted value; the encode's hue-kept clamp finds nothing left above P.
    - **At P = 1 with saturation above 0 highlights still take the scene's colour** (fitted under paper white): Match
      SDR is peak = paper with saturation 0, as the header says.
@@ -1229,23 +1229,31 @@ After an independent review of the first build (`ac9457a9..d48f1330`: nothing hi
 
 13. **CAS-HDR's clamp** (L1): CAS sets its amount from green alone, so with the LUT and saturation above 0 a blended
     highlight with red or blue above 1 was sharpened at full strength, and the output pass no longer clipped the
-    overshoot. CAS-HDR's block now declares the HDR tail, and where a tap passes 1 (with the LUT, PBR Neutral or ACES
-    and saturation above 0) the result is clamped per channel to the five taps' minimum and maximum: no value leaves
-    its neighbourhood. Saturation 0 is untouched (the 18-frame dump against master still reads back byte for byte).
-    The smoke's case (the LUT, CAS at 0.8, saturation 1, against a CPU CAS-HDR within 0.0049 over 14,852 pixels)
-    measures CAS's change of a lifted pixel's luminance: on average 1.58 % in phase 1, 2.72 % unclamped, 0.31 % with
-    the clamp; beyond 10 % for 83, 215 and 28 of 2,010 lifted pixels; at worst +25.6 %, +97.6 % and +42.4 %. The
-    clamp's worst case is a pixel moving toward a brighter neighbour's own value; it never passes it.
+    overshoot. CAS-HDR's block now declares the HDR tail, and with the LUT, PBR Neutral or ACES and saturation above 0
+    it caps each channel at `max(highest tap, 1)`; where a tap passes 1 it clamps per channel to the five taps' minimum
+    and maximum. So where a channel's taps are all at or under 1 the result is clipped at 1, as `saturate` clipped it
+    before (the delta review's D1: without that cap, the output pass, which unclamps every pixel past the knee once
+    saturation is above 0, showed CAS's overshoot from such taps, and the picture jumped as saturation left 0: its
+    orange edge's red went from 1.018 to 1.232); where a tap passes 1, no value leaves its neighbourhood. Saturation 0
+    is untouched (the 18-frame dump against master still reads back byte for byte). The smoke's case (the LUT, CAS at
+    0.8, saturation 1, against a CPU CAS-HDR within 0.0049 over 14,852 pixels) measures CAS's change of a lifted pixel's
+    luminance: on average 1.58 % in phase 1, 2.72 % unclamped, 0.20 % with the cap and clamp; beyond 10 % for 83, 215
+    and 9 of 2,010 lifted pixels; at worst +25.6 %, +97.6 % and +24.9 %. With CAS at 0.35, saturation 0.001 equals
+    saturation 0 within 0.002 in the encoding and 0.14 % in a lifted pixel's luminance. The cap and clamp cost nothing
+    measurable at 4K High with the LUT and CAS at 0.35 (saturation 1 over 0: +0.11 ms with CAS, +0.15 without).
 14. **The colour floor** (L2): a LUT that grades the hue-kept colour to near black broke the unit-luminance term, and
-    the highlight dimmed toward `(1 - w) L_s` as it heated. The blend's weight is scaled by `saturate(Y(c) / 0.05)`
-    (`BTBH_HDR_CHROMA_LUMINANCE_FLOOR`), on the GPU and the CPU; without a LUT `Y(c)` is at least 0.0722.
+    the highlight dimmed toward `(1 - w) L_s` as it heated. The blend's weight is scaled by `saturate(Y(c) / 0.01)`
+    (`BTBH_HDR_CHROMA_LUMINANCE_FLOOR`), on the GPU and the CPU. Without a LUT `Y(c)` is at least 0.0722; a LUT's
+    ordinary dark blues stay above the floor too (the delta review's D2: the first fix's 0.05, 69 % of pure blue's
+    luminance, scaled a deep blue graded to 0.8, 0.7 and 0.5 of its encoding by 0.88, 0.66 and 0.31).
 15. **The knee and tau in use** (L3) follow a new tone mapper as soon as the window's present returns, without a new
     serial and without a line; the header names this as the serial's one exception.
 16. **The tone mapper's record** (N1) is made by the three public window presents (`present_instances`,
     `_with_visibility`, `present_views`) when they succeed, on the calling thread, not by the frame's recording:
     ready for RFC 0015's frame thread.
 17. **`BTBH_GPU_HDR_HSAT=<s>`** (N2): the highlight saturation, 0..1, over the host's; it sets
-    `BTBH_GPU_HDR_OVERRIDE_TONE`. The Machine procedure names it for the saturation steps.
+    `BTBH_GPU_HDR_OVERRIDE_TONE`. The Machine procedure names it for the saturation steps. A value must be a number that
+    fills it (`SDL_strtod`; the delta review's D3): an empty or non-numeric one is no override, not 0.
 
 ## Sources
 

@@ -59,8 +59,9 @@ fixed ("Review fixes").
   grading the scene's colour by a second table sample, and writes the blend (it can pass 1 in RGBA16F) for the output
   pass, which applies the gain and the fit. Reinhard's LUT input is the scene, so with Reinhard the output pass blends.
   At P = 1 with saturation above 0 highlights still take the scene's colour, under paper white. A hue-kept colour of
-  luminance under 0.05 (a LUT that grades it to near black) fades the blend's weight out, so the highlight keeps its
-  SDR colour; with the LUT, CAS-HDR keeps a blended highlight within its five taps' range (both below).
+  luminance under 0.01 (a LUT that grades it to near black) fades the blend's weight out, so the highlight keeps its
+  SDR colour; with the LUT, CAS-HDR caps a channel at 1, or within its five taps' range where a tap passes 1 (both
+  below).
 - **The state reports what is in use** in what were its reserved words: `peak_source` (byte 78, a new
   **`BTBHGPUHDRPeakSource`**: `SETTING`, `REPORTED`, `DEFAULT`, `WINE_FALLBACK`; `change_reserved` is `[1]` at 79),
   `highlight_knee` (80), `highlight_shoulder` (84), `highlight_saturation` (88); `reserved` is `[1]` (92). A knee from
@@ -91,24 +92,28 @@ fixed ("Review fixes").
   differently on every build (their SPIR-V is unchanged).
 
 #### Review fixes
-An independent review of the first build (`ac9457a9..d48f1330`) found nothing high or medium. Its low findings and
-nits, fixed on the branch:
-- **CAS-HDR's limiter reads green alone** (L1): with the LUT and saturation above 0, a blended highlight whose red or
-  blue passes 1 while green stays under it was sharpened at full strength, and the output pass, which takes such
-  pixels unclamped, no longer clipped the overshoot. CAS-HDR now keeps its result within the five taps' own range,
-  channel by channel, where a tap passes 1, only with the LUT, PBR Neutral or ACES and saturation above 0. On the
-  smoke's case (the LUT, CAS at 0.8, saturation 1; the GPU within 0.0049 of a CPU CAS-HDR over 14,852 pixels), CAS
-  changes a lifted pixel's luminance by 1.58 % on average in phase 1, 2.72 % unclamped and 0.31 % with the clamp; 83,
-  215 and 28 of 2,010 lifted pixels by more than 10 %; at worst +25.6 %, +97.6 % and +42.4 % (the clamp lets a pixel
-  move toward a brighter neighbour's own value, never past it). Saturation 0 reads back byte for byte as before.
+An independent review of the first build (`ac9457a9..d48f1330`) found nothing high or medium, and a delta review of
+its fixes (`d48f1330..889efd5c`) low items only. Their findings, fixed on the branch:
+- **CAS-HDR's limiter reads green alone** (L1, and the delta review's D1): with the LUT and saturation above 0 the
+  output pass takes every pixel past the knee unclamped, and a blended highlight whose red or blue passes 1 while green
+  stays under it was sharpened at full strength. CAS-HDR now caps each channel at `max(highest tap, 1)` (`saturate`'s
+  old clip where the taps are at or under 1, so the picture doesn't jump as saturation leaves 0) and keeps the result
+  within the five taps' own range where a tap passes 1; only with the LUT, PBR Neutral or ACES and saturation above
+  0. On the smoke's case (the LUT, CAS at 0.8, saturation 1; the GPU within 0.0049 of a CPU CAS-HDR over 14,852
+  pixels), CAS changes a lifted pixel's luminance by 1.58 % on average in phase 1, 2.72 % unclamped and 0.20 % now; 83,
+  215 and 9 of 2,010 lifted pixels by more than 10 %; at worst +25.6 %, +97.6 % and +24.9 %. With CAS at 0.35,
+  saturation 0.001 equals saturation 0 within 0.002 in the encoding (the review's orange edge: red 1.018 at saturation
+  0, 1.232 at 0.001 before the cap). Saturation 0 reads back byte for byte as before.
 - **A LUT that grades the hue-kept colour to near black dimmed the highlight** (L2): the blend's weight is now scaled
-  by `saturate(Y(c) / 0.05)` on the GPU and the CPU. Without a LUT `Y(c)` is at least 0.0722 (pure blue): no change.
+  by `saturate(Y(c) / 0.01)` on the GPU and the CPU. Without a LUT `Y(c)` is at least 0.0722 (pure blue): no change;
+  a LUT's ordinary dark blues keep their weight too (the first fix's floor of 0.05 faded them: the delta review's D2).
 - **The knee and tau in use change without a new serial** (L3): the header says so, and they now follow a new tone
   mapper as soon as the present returns (the line stops reading `auto` after the first present, not only after the
   next refill).
 - **The tone mapper is recorded by the three public window presents** after they succeed, not by the frame's
   recording (N1, ahead of RFC 0015's frame thread).
-- **`BTBH_GPU_HDR_HSAT`** (N2) for the Machine's saturation steps before v2 wires `highlight_saturation`.
+- **`BTBH_GPU_HDR_HSAT`** (N2) for the Machine's saturation steps before v2 wires `highlight_saturation`; a value
+  that isn't a number filling it is ignored (the delta review's D3).
 
 #### Compatibility
 - No struct changes size: `BTBHGPUWindowHDRSettings` stays 32 bytes, `BTBHGPUWindowHDRState` 224 (static asserts).
@@ -123,8 +128,8 @@ nits, fixed on the branch:
 The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on `feature/0.21.0-hdr-phase2` with the review's fixes: `check.ps1`
 55/55 (105 shaders), the Swift suite 306 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four
 modes (plain, shared meshes, no runs, runs verified): 421 images a mode, 0 px different, 0 run-verify mismatches; the
-same through `present_views` with one view, and in plain and verify with the cost log and its pass frames (1,434 and
-1,422 `BTBH_GPU_COST` lines; the SDF smoke's count follows timing); the views smoke passes in the four modes.
+same through `present_views` with one view, and in plain and verify with the cost log and its pass frames (1,425 and
+1,421 `BTBH_GPU_COST` lines; the SDF smoke's count follows timing); the views smoke passes in the four modes.
 `btbh_gpu_hdr_smoke`: method A on the GPU within 0.1 % of the CPU reference (saturation 1 and 0.6, with and without the
 LUT) over 9,350 pixels of known colour, tilt-shift's focus band equal to the output pass's, saturation 0 within 0.12 %
 (0.14 % with the LUT) of the CPU gain, nothing at or below the knee moved, the encode within 0.53 of a 10-bit code; the
@@ -144,6 +149,11 @@ cost log, medians with the 10th and 90th percentiles):
 - So highlight saturation costs 0.02-0.12 ms at 4K here, about 1 %, and nothing at saturation 0 (the frames are
   phase 1's code path). The share of pixels past the knee drives it; v2's knee at its bloom threshold lifts fewer. The
   first build's run (05:45 to 05:49, which began seconds into another agent's identity run) gave +0.05 and +0.10.
+- **CAS-HDR's cap and clamp** (the delta review's D4; with the delta's fixes, 07:20 to 07:23 under the lock, the GPU
+  idle and no other build, test or game running, v2's CPU-only jobs at full CPU load; the LUT on, six runs each): CAS
+  at 0.35 costs 0.21 ms at saturation 0 (11.503 to 11.708 ms); saturation 1 adds 0.15 ms without CAS (11.649) and
+  0.11 ms with it (11.813, `post` 3.932 to 4.049). The cap and clamp, which run only at saturation above 0, add
+  nothing measurable (-0.04 ms, within the runs' spread).
 
 ## [0.19.1] — 2026-11-29
 
