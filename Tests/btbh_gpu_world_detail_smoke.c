@@ -3290,8 +3290,9 @@ static void check_table_refusals(SmokeWindow *smoke, SmokeWindow *other) {
     free(ok);
     static const char *const names[] = {
         "entry_count 0", "entry_count 9", "entries NULL", "seed_component 5", "table flags", "table reserved",
-        "a zero level tile", "a NaN wall tile", "level_degrees 90", "an infinite scale", "a normal layer past the "
-        "array's 4", "an ORM layer of 4", "entry flags", "entry reserved", "a 2D texture as map_layers",
+        "a zero level tile", "a NaN wall tile", "level_degrees 90", "an infinite scale",
+        "a normal layer past the array's 4", "an ORM layer of 4", "entry flags", "entry reserved",
+        "a 2D texture as map_layers",
         "another window's array", "a table and a detail with a texture", "an array as albedo_texture",
         "an array as emission_texture", "an array in a world detail", "an array as the post LUT",
     };
