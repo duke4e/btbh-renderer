@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows
 From the Mac's `tools/check.sh` on Apple silicon (macOS 27.2, Metal) against v0.19.1: 47 of 53 native tests passed, two
 didn't compile under clang's `-Werror`. On `feature/0.20.0-mac-fixes` (from master `ac9457a9`). One fix on Metal (a NaN
 light factor), the tests' expectations on Metal, documentation and a diagnostic accessor for the smokes. No frame changes
-on Vulkan, to the byte. Shaders: rebuild them (16 of 105 change bytes: `production_model*.frag` and
+on Vulkan, to the byte. Shaders: rebuild them (15 of 105 change bytes: `production_model*.frag` and
 `production_rc_material_source.frag`, the light factor's clamp).
 
 #### Fixed
