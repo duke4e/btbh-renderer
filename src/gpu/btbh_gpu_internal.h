@@ -590,11 +590,45 @@ bool btbh_gpu_scene_prepare_bones_for_test(
    pass drew before it, so that it binds and pushes nothing but its vertex and index buffers. True when the two are
    equal, byte for byte, in every field but kind, model, custom_mesh, material_slot, first_instance and
    instance_count (padding isn't compared; a float compares by its bits), but flags2's cover bits, which compare as
-   the cover `cover` makes of them (RFC 0020; NULL: none). The passes also require both geometries to be unskinned. */
+   the cover `cover` makes of them (RFC 0020; NULL: none), and its DEPTH_PREPASS bit, which isn't compared (RFC 0016:
+   the opaque pass's key adds it). The passes also require both geometries to be unskinned. */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
     const BTBHGPUSceneCover *cover
+);
+
+/* RFC 0016, the opaque pass's run key (btbh_gpu_scene.c): btbh_gpu_scene_batch_continues_run and, with `prepass`
+   (BTBH_GPU_SCENE_PREPASS isn't 0), the same flags2 DEPTH_PREPASS bit: a prepassed batch draws from its own pipeline
+   and pushes its own alpha cut-off. */
+bool btbh_gpu_scene_batch_continues_opaque_run(
+    const BTBHGPUSceneGeometryBatch *previous,
+    const BTBHGPUSceneGeometryBatch *batch,
+    const BTBHGPUSceneCover *cover,
+    bool prepass
+);
+
+/* RFC 0016, test-only (btbh_gpu_scene.c): a clip-space x offset the depth prepass adds to each view's view-projection
+   (0, the default, adds none). btbh_gpu_scene_prepass_smoke sets it to make the two passes disagree on purpose, as a
+   driver that doesn't hold the position invariant would, and proves that BTBH_DEBUG_PREPASS=1 shows the holes and
+   BTBH_DEBUG_PREPASS=2 the erosion; nothing else sets it. Not thread-safe, not in the public header. */
+void btbh_gpu_scene_set_prepass_test_offset(float clip_x);
+
+/* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL
+   (also NULL for a batch without the bit): drawn in the transparent or refraction pass, depth_compare other than LESS,
+   a stencil, alpha_cutoff above 0, dug_by, the DISSOLVE or SHATTER surface, an animated model. */
+const char *btbh_gpu_scene_prepass_problem(const BTBHGPUSceneGeometryBatch *batch);
+
+/* RFC 0016, the depth prepass's run key (btbh_gpu_scene.c): whether prepassed `batch` continues the prepass's run of
+   `previous`, so that it binds and pushes nothing but its vertex and index buffers. The prepass binds the depth-only
+   pipeline of the batch's static vertex shader (whether it has a world-detail table that draws, and a height lift
+   that does) and cull mode, its instance buffer (or the call's transient instances), its height lift's heightfield
+   and block, and pushes the vertex block's batch fields that move a vertex: the billboard mode and the surface variant
+   with its time and parameters (the material's fields go as 0). Those fields are the key, compared byte for byte (a
+   float by its bits); every other field, a table's own and the material's among them, doesn't break the run. */
+bool btbh_gpu_scene_batch_continues_prepass_run(
+    const BTBHGPUSceneGeometryBatch *previous,
+    const BTBHGPUSceneGeometryBatch *batch
 );
 
 /* BTBHGPUSceneGeometryBatch.detail_parameters as the present accepts them: finite; a pattern in [0, 7], rounded
@@ -820,7 +854,10 @@ typedef enum BTBHGPUCostPass {
     BTBH_GPU_COST_PASS_MAIN = 0,
     BTBH_GPU_COST_PASS_SHADOW = 1,
     BTBH_GPU_COST_PASS_RC_SOURCE = 2,
-    BTBH_GPU_COST_PASS_COUNT = 3
+    /* RFC 0016 (since 0.20.0): the depth prepass's draws (prepass_tris= and prepass_draws=, printed only by frames that
+       drew one). */
+    BTBH_GPU_COST_PASS_PREPASS = 3,
+    BTBH_GPU_COST_PASS_COUNT = 4
 } BTBHGPUCostPass;
 bool btbh_gpu_cost_log_enabled(void);
 void btbh_gpu_cost_record_draw(
@@ -856,7 +893,10 @@ typedef enum BTBHGPUCostGroup {
     /* RFC 0019 (lit volumes): the grids' froxel and integrate passes after the shadow maps, and the apply pass before the
        transparent pass (the two pieces add up). Printed only when a frame drew volumes. */
     BTBH_GPU_COST_GROUP_VOLUME = 12,
-    BTBH_GPU_COST_GROUP_COUNT = 13
+    /* RFC 0016 (since 0.20.0): the depth prepass, before the opaque pass (prepass_ms: main_ms + prepass_ms is the opaque
+       geometry's time). Printed only when a frame drew one. */
+    BTBH_GPU_COST_GROUP_PREPASS = 13,
+    BTBH_GPU_COST_GROUP_COUNT = 14
 } BTBHGPUCostGroup;
 /* Starts a scene frame; with the cost log about every other one is split. */
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device);

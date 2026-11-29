@@ -143,6 +143,136 @@ On `feature/0.20.0-half-res-ssr` (Windows, Vulkan, RTX 3070 Ti):
   off today's on average, 98 % of its brightness; FSR 3's frame-to-frame change over 8 levels 0.83 % of the reflecting
   pixels against 0.18 % today (one pair of frames; with the noisy walls 1.30 % against 0.22 %).
 
+### 0.20.0: the depth prepass (RFC 0016)
+
+On `feature/0.20.0-depth-prepass` (from `release/0.19.1`, with RFC 0016's accepted branch). Opt-in per batch, asked for
+by Be The Bullet Hell v2 for its building kit (RFC 0016's decisions of 2026-11-28, and v2's of 2026-11-29: depth writes
+off for prepassed batches in phase 1). A frame with no flagged batch draws byte for byte as 0.19.1: no new pipeline,
+allocation, pass or wait, no shader changed or added, the runs' keys as they were. No struct changes size: the scene
+report's new count takes the padding after `persistent_batch_count` (offset 36; still 560 bytes on 64-bit, every other
+field in place), the package telemetry's the padding before its first double. Rust bindings: `BTBHGPUSceneReport` gains
+`draw_call_count: u32` between `persistent_batch_count` and `cpu_prepare_milliseconds` (the layout doesn't move); a
+core before 0.20.0 leaves it 0 (it zeroes the report).
+
+#### Added
+- **`BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS`** (flags2 bit 4, `BTBH_GPU_SCENE_HAS_DEPTH_PREPASS`): the batch's depth
+  is drawn first, in a depth-only render pass before the opaque pass ("BTBH Scene Depth Prepass"), and the opaque pass
+  then draws the batch with depth `LESS_EQUAL` and depth writes off against that depth (which stays the prepass's), so
+  that it shades a pixel only where it is in front.
+  - **The pass:** after the shadow maps, the transmittance map and the volumes' grids, before the opaque pass; it
+    clears the scene's depth and stencil (to 1 and 0, stored, cycled) and the opaque pass loads them. Each view in turn
+    (its camera, clip, jitter and visibility; its opaque order when the opaque sort runs). Each flagged batch draws
+    with its own static vertex shader (`production_model.vert`, `_detail_table`, `_lift`, `_detail_table_lift`), its
+    cull mode, instances and height lift, through `production_shadow_fast.frag`, with the vertex block the opaque pass
+    pushes for it (its material's fields and the instances' motion at 0, which move no vertex). One draw helper
+    (`btbh_gpu_scene_prepass_draw`), where RFC 0011 phase 2's lists will draw their groups. A frame where no view lets
+    a flagged batch in draws no prepass.
+  - **The opaque pass** draws a flagged batch from a pipeline set of its own: its usual scene pipeline (the cover's
+    variant or not, its vertex shader, the frame's shadows, cascades and targets, its cull mode) with `LESS_EQUAL` and
+    no depth writes. `LESS_EQUAL` rather than `EQUAL`: the same picture, but a hole only where the opaque pass's depth
+    came out farther than the prepass's (with `EQUAL` on either side), and the same exact-tie rule as with writes on.
+    With writes off the scene shader's `discard` no longer keeps the depth test late.
+  - **Its run key:** the vertex shader, the cull mode, the instance buffer, the lift (when it draws), the billboard mode
+    and the surface variant with its time and parameters; a chunk's walls, glass and panes over one buffer continue one
+    run whatever their materials. `BTBH_GPU_SCENE_RUNS=verify` checks it as the "prepass" pass.
+  - **The other runs:** the bit is no part of the shared run key, so a flagged batch and an unflagged one otherwise the
+    same continue one run in the shadow pass and the cascades' material source. The opaque pass parts them while the
+    prepass runs (`btbh_gpu_scene_batch_continues_opaque_run`: the flagged one has its own pipeline and cut-off), and
+    not with `BTBH_GPU_SCENE_PREPASS=0`, whose runs, telemetry and draws are a frame's without the bit.
+  - **The picture is the same,** the final depth too (so SSAO, HBAO, SSR, the cascades, the volumes, the distance pass
+    of the soft particles and the refraction, the distortion's composite, the fog and FSR 3), but at exact depth ties:
+    there a flagged surface shows over one drawn before it (without the bit the first drawn shows). A coplanar
+    `LESS_EQUAL` overlay drawn after a flagged surface still shows over it, a `LESS` copy drawn after it still doesn't.
+    A stencil writer drawn before a flagged surface that hides it no longer writes where it is hidden (v2 draws its
+    kaiju after its buildings: its mark is as before).
+  - **No fragment of a flagged batch is discarded in the opaque pass** (one the prepass drew would leave its depth with
+    no colour: a hole). The scene shader discards a fragment whose albedo alpha (texture x vertex x instance x
+    `albedo_alpha`) is below `alpha_cutoff`, 0 for a flagged batch, so only a negative alpha could be; the opaque pass
+    pushes a flagged batch's cut-off as -FLT_MAX (no shader change; finite, as Metal's fast math wants). A negative
+    alpha then draws as alpha 0 does, where without the bit the fragment is discarded and what lies behind shows. Only
+    an alpha of -inf (a host's -inf, or a vertex alpha times an instance alpha past -FLT_MAX) is still discarded.
+    Nothing else in the scene shader discards a fragment of a batch that may be flagged: the cover's variants and still
+    ice don't.
+  - **Refused** (`BTBH_GPU_INVALID_ARGUMENT` from the present and the prewarms, naming the batch and
+    "flags2 DEPTH_PREPASS"): a batch the transparent or refraction pass draws, `depth_compare` other than `LESS`, a
+    stencil, `alpha_cutoff` above 0, `dug_by`, the `DISSOLVE` or `SHATTER` surface, an animated model
+    (`animation_library` or `animation_pose`). The cover's bits, world details and tables, the lift, billboards and
+    `KEEP_ORDER` may be flagged.
+  - **Prewarm:** `btbh_gpu_window_scene_prewarm`, `_prewarm_views`, `_prewarm_render_to_target` and its `_view` form make
+    a flagged batch's depth-only pipeline (at most 12: 4 vertex shaders x 3 cull modes; the lazy creation log names
+    them `vs=production_model*.vert fs=production_shadow_fast.frag`) and, instead of its `LESS` opaque pipelines, its
+    `LESS_EQUAL` ones without depth writes (at most 576 as settings vary; the log names them `depth=le`, an ordinary
+    `LESS_EQUAL` one `depth=le+w`); a prewarmed frame makes nothing. v2's kit in the smoke: 6 and 7.
+  - **`BTBH_GPU_SCENE_PREPASS=0`** (read once a present or prewarm; v2's A/B without a rebuild): the bit is checked, then
+    ignored, and every batch draws byte for byte as without it.
+  - **`BTBH_DEBUG_PREPASS=1`,** the hole finder (read once a present; for a platform's captures, v2's on RADV): a frame
+    that draws a prepass starts its scene colour magenta instead of its clear colour. A pixel the prepass covered and
+    the opaque pass didn't shade keeps it (nothing behind the prepass's depth can draw there); so does a pixel nothing
+    covers at all (the sky past the ground's edge). Everything else draws as without it.
+  - **`BTBH_DEBUG_PREPASS=2`,** the erosion finder: the opaque pass draws flagged batches with depth writes (the
+    ordinary `LESS_EQUAL` pipelines, made only in this mode). Where the two passes agree the frame is the same to the
+    byte; where the opaque pass covers an edge pixel the prepass didn't, a farther surface drawn later shows through
+    it without the variable (erosion, never magenta) and not with it. A pixel that differs between a frame with mode 2
+    and the same frame without is erosion. RFC 0016's "Phase 1 as built" has a checklist of where holes and erosion
+    would show, how to capture them, and how z-fighting and ties differ.
+- **`BTBHGPUSceneReport.draw_call_count`** (offset 36): the GPU draw calls of the opaque, transparent and refraction
+  passes and of the depth prepass (v2's `calls`, RFC 0016 decision 11 and RFC 0011's decision 1). `primitive_draw_count`
+  keeps counting meshes, so `draw_call_count - primitive_draw_count` is the prepass's draws; without a prepass the two
+  are equal. Not in `BTBHGPUSceneViewReport`, which has no room for it (RFC 0011 phase 2 grows that struct).
+- **The cost log:** `prepass_ms` on split frames (the depth-only pass alone: `main_ms + prepass_ms` is the opaque
+  geometry's time), and `prepass_tris=` and `prepass_draws=` at the frame line's end, only on frames that drew a
+  prepass (a frame without keeps its line as before). Pass frames (`BTBH_GPU_COST_PASSES=1`) add `prepass_ms=` (less
+  the floor, as their steps), `prepass_tris=` and `prepass_draws=`; a model's line (`BTBH_GPU_COST_MODEL`) adds
+  `prepass_ktris=` when the prepass drew it (the rank still counts the main, shadow and cascade-source triangles).
+- **The package telemetry:** `prepass_run_draw_count`, the prepass's draws that continued its run.
+
+#### Tests
+- **`btbh_gpu_scene_prepass_smoke`** (new; again with `BTBH_GPU_SCENE_RUNS=verify`, and with the cost log): a kit city
+  (walls with frames reaching into their slabs on a table over a persistent buffer, glass 0.0005 in front, lit panes,
+  lifted street plates with and without a table, bollards with `CULL_FRONT`, billboards, the cover on) flagged, around
+  unflagged ground first and last, coplanar decals, a stencil writer and skipper, alpha-cut, dissolving, skinned,
+  transparent, refracting and soft-particle batches. Three windows present the same frames: the flagged one must equal,
+  to the byte, the reference that draws the flaggable batches at `LESS_EQUAL` (with depth writes) without a prepass (no
+  hole, no z-fighting, the same final depth), through five post chains (the fifth with lit volumes and distortion), the
+  opaque sort, the ground first and last, FSR 3 over five frames, FSR 1, two split views with their own visibility and
+  sun map, a render into a target and a target view. Against the plain frames it differs only at exact ties (counted).
+  Also: the four kinds of tie, each against a render of the surface that should show; the stencil writer hidden behind a
+  flagged wall; the hole finder (the city: only the sky turns magenta); `BTBH_GPU_SCENE_PREPASS=0`; every refusal; the
+  reports and telemetry; the prewarms (a flagged present makes the prepass's 6 pipelines and 7 opaque ones without depth
+  writes, the prewarm those 13, after it nothing); the cost log's fields (frame, pass and model lines). A flagged plate
+  with instance alpha -1: no magenta with the hole finder, and drawn as the unflagged plate with alpha 0 to the byte
+  (the unflagged plate with -1 is discarded). A flagged and an unflagged neighbour, identical but for the bit: the
+  shadow and cascade-source runs are the plain frame's, and with `BTBH_GPU_SCENE_PREPASS=0` so are the opaque runs, the
+  draws and the pixels. Every prewarm form makes exactly the 13 pipelines, `_prewarm_render_to_target` included;
+  `dug_by` refused through the present and the prewarm. The finders: mode 2 is the normal frame to the byte, the ground
+  first and last; with the prepass's view moved by 0.6 pixel (a test-only internal offset), mode 1 shows holes magenta
+  inside the city and mode 2 differs from the normal frame along the flagged pieces' edges. Mutations caught: the run
+  key without a field (the verify mode), the opaque pass at `LESS` (7,049 pixels), the opaque pass clearing the depth
+  again (the stencil), the cut-off left at the batch's (the plate magenta), the bit back in the shared key (the shadow
+  runs), the opaque key without it (7,298 pixels; the verify mode names the pipeline).
+- **`btbh_gpu_scene_order_test`:** the bit's value and macro, the report's and the telemetry's layouts, the refusal
+  predicate on every field it reads, the prepass's run key (every byte flipped, the table and the lift by what draws),
+  the shared key without the bit and the opaque key with it while the prepass runs.
+- **`btbh_gpu_scene_flags_smoke`:** flags2 bit 4 is no longer an unknown bit.
+- **The frame bench:** the kit modes' `+prepass` (the bit on every kit draw, the ground without it) and the presets
+  `4k-native` (4K at render scale 1 through FSR 3) and `4k-plain` (native 4K, no upscaler);
+  `tools/frame_bench_summary.py --group main+prepass` (a group a line doesn't print counts 0; a name no split line
+  prints fails, as a mistyped one).
+
+#### Measured
+The frame bench's `kit4+arena` (2.16 million triangles in 1,504 draws, the ground last) against `+prepass`, on this
+PC's RTX 3070 Ti under the perf lock, 30 interleaved rounds (RFC 0016, "Phase 1 as built", has the tables):
+- **The frame, net:** 4K High (FSR 3 from 2560 x 1440) **-0.62 ms** in one view and -0.06 split; 4K at render scale 1
+  (FSR 3) **-1.16** and **-0.66**; native 4K (no upscaler) **-0.89** and **-0.65**; the Deck preset +0.29 and +0.42.
+  With the ground drawn first (more overdraw) 4K High gains 1.21 ms. By decision 13's 0.2 ms gate: on at 4K High in one
+  view, at render scale 1 and at native 4K; off at the Deck preset (and in 4K High's split, -0.06).
+  Re-measured after the review's run-key and cut-off changes: 4K High in one view -0.61 ms, the same.
+- **The opaque pass** at 4K High: 2.378 to 1.335 ms (-44 %); the first build, with depth writes on, gained only 0.39 ms
+  (-16 %) and the frame +0.05 ms.
+- **The depth-only pass costs 0.42-0.49 ms** whatever the resolution or the split (the RFC estimated 0.25-0.35): the
+  kit's triangles' setup, twice the sun map's pass over them.
+- **The CPU:** 0.05 ms of geometry encode a frame at the Deck preset for the 1,504 prepass draws (they continue one run).
+
 ### 0.20.0: the Mac's check of v0.19.1
 
 From the Mac's `tools/check.sh` on Apple silicon (macOS 27.2, Metal) against v0.19.1: 47 of 53 native tests passed, two

@@ -1,8 +1,9 @@
 # RFC 0011: Cheaper draws: shared mesh buffers and same-material runs; draw lists
 
 - **Status:** Phase 1 accepted on 2026-11-22 (the owner left the decision to the coordinator) and released in
-  v0.10.0. Phase 2 refreshed for 0.16.1 and accepted on 2026-11-28 with v2's answers ("Decisions on the refresh");
-  its submit-cost measurement comes first, after volumetrics phase 1 (RFC 0019)
+  v0.10.0. Phase 2 refreshed for 0.16.1 and accepted on 2026-11-28 with v2's answers ("Decisions on the refresh").
+  Its submit cost was measured on 2026-11-28 and is not real ("Submit cost measured"), so phase 2 waits until after
+  RFC 0016's depth prepass
 - **Requested by:** Be The Bullet Hell v2 (its session, 2026-11-22, after the owner's sixth play-test)
 - **Affects:** Be The Bullet Hell v2 (adopts it). Phase 1's encode changes reach every game without an API and draw
   byte for byte as before: Be The Bullet Hell (v1, Swift), CHIMERA and Tyrian3D change nothing and gain where their
@@ -696,7 +697,10 @@ typedef struct BTBHGPUSceneDrawList {
 - **`BTBHGPUSceneDrawList`:** 16 bytes: `entries` 0, `entry_count` 8, `flags` 12.
 - **With question 1's recommendation:** `BTBHGPUSceneReport.draw_call_count` at 556, in the report's tail padding (it
   stays 560 bytes: `upscale_mode` at 552, `upscale_reserved` 553-555), and `BTBHGPUSceneViewReport.draw_call_count`
-  at 32 with a reserved word at 36 (32 to 40 bytes).
+  at 32 with a reserved word at 36 (32 to 40 bytes). **As built (RFC 0016 phase 1, 0.20.0):** 0.19.1's
+  `prewarm_created_count` took byte 556, so `BTBHGPUSceneReport.draw_call_count` is at **36**, the padding after
+  `persistent_batch_count` (the report keeps its 560 bytes and every field its place). The view report doesn't have it
+  yet: phase 2 grows `BTBHGPUSceneViewReport` from this layout.
 
 **The rules:**
 - **A list batch's material** is every field but the seven: its instance buffer (or the call's transient instances),
@@ -1009,7 +1013,8 @@ bytes, so every host that takes 0.17.0 regenerates its bindings or rebuilds (v2'
 
 1. **`draw_call_count`: as recommended, with one change on v2's side.** `primitive_draw_count` and
    `prepared_geometry_count` keep counting meshes drawn. `draw_call_count` is added to `BTBHGPUSceneReport` at byte
-   556 (it stays 560 bytes) and to `BTBHGPUSceneViewReport` at 32 with a reserved word (32 to 40 bytes). v2 keeps its
+   556 (it stays 560 bytes; as built by RFC 0016 phase 1 at byte **36**, since 0.19.1's `prewarm_created_count` took
+   556) and to `BTBHGPUSceneViewReport` at 32 with a reserved word (32 to 40 bytes; left to phase 2). v2 keeps its
    `draw_calls` / `draws` logging meshes, so old logs and baselines still compare, and adds a separate `calls` field
    from `draw_call_count`. The cost log's `*_calls` fields are fine.
 2. **Shadows per entry: no.** A list casts as a whole; entries that must stay out of the shadow maps go in a second
@@ -1017,3 +1022,177 @@ bytes, so every host that takes 0.17.0 regenerates its bindings or rebuilds (v2'
 3. **Order:** the submit cost is measured first (the frame bench's submit timing, a cheap step). If a per-draw submit
    cost is real, phase 2 follows half-resolution SSR; if not, it waits until after RFC 0016's depth prepass. Both come
    after HDR output (RFC 0017), the distortion pass (RFC 0018) and volumetrics phase 1 (RFC 0019).
+
+## Submit cost measured (phase 2 gate)
+
+Decision 3 on the refresh asked for the submit cost first: if a draw costs something in the submission, phase 2 follows
+half-resolution SSR; if not, it waits until after RFC 0016's depth prepass. Measured on 2026-11-28.
+
+**Verdict: not real.** The submission costs nothing a draw: 0.000 µs [-0.001, +0.001] on this PC, under 0.01 ms a
+frame on a Deck even at the title's 2,375 draws, against a threshold of 0.25 ms. By decision 3, phase 2 waits until
+after RFC 0016. What a draw costs is all in the encode. MDI also removes that part, and on a Deck it comes to about the
+threshold in a gameplay frame and above it on the title and in co-op. So phase 2 keeps its case and its slot after
+RFC 0016 (below).
+
+### How it was measured
+
+- **Build.** Branch `rfc/0016-depth-prepass` at `295511c5`: v0.19.0's core, plus the frame bench's additions in that
+  commit. The renderer is unchanged. Release code generation with `/Zi`, and `BTBH_SDL_DEBUG_INFO=ON` for the sampler's
+  names (`%LOCALAPPDATA%\btbh-wt-rfc0016`).
+- **Machine.** Windows 10, Ryzen 9 9950X, RTX 3070 Ti (driver 621.14), Vulkan, no debug device, under the perf lock.
+- **The frame.** The frame bench's city (`Tests/btbh_gpu_frame_bench.c`, RFC 0009 phase 2): 6,000 instances of the 32
+  kit pieces (2.16 million triangles), the world-detail table, the pieces in the shared buffers, then the ground.
+- **The new `kit<k>` mode.** It cuts the same instances, in the same order, into draws of k instances each:
+  - `kit1` makes 6,001 draws and `kit32` makes 193.
+  - The GPU gets the same triangles in the same order, so a difference between two windows is what the extra draws
+    cost.
+  - The pieces are one material, so every draw after the first continues a run: only the mesh and the range change, as
+    inside one of v2's kit runs.
+  - `+mat2` changes the roughness every other draw, so every draw starts a run instead.
+- **The submit.** `BTBH_FRAME_BENCH_SUBMIT=1` turns on frame telemetry. Its `cpu_submit_milliseconds` is the wall
+  clock of `SDL_SubmitGPUCommandBufferAndAcquireFence` (`canvas.c:790-793`), which covers:
+  - `vkEndCommandBuffer` and `vkQueueSubmit` (`vulkan.c:10659`, `:10684`);
+  - SDL's clean-up of finished command buffers (`:10745`).
+
+  Each frame's fence is waited for after the canvas present, outside every timed span, so the next frame starts with
+  the GPU idle and no driver throttle lands in the submit.
+- **Presets.** The Deck preset (960 x 600, FSR 1 to 1280 x 800), 4K High (2560 x 1440, FSR 3 to 3840 x 2160), and the
+  co-op split (`BTBH_FRAME_BENCH_VIEWS=2`: two cameras 16 units apart, split at the middle, every batch in both views).
+- **CPU runs.** Hidden windows, shuffled turns of 8 frames with the first 2 dropped. Two processes of 50 rounds at the
+  Deck preset, and one of 40 rounds each at 4K and split. `tools/frame_bench_kit.py` subtracts the windows round by
+  round and divides by the extra draws. The tables give the median over rounds, with the 25th and 75th percentiles.
+- **GPU runs.** The cost log's split frames, 30 rounds, through `tools/frame_bench_summary.py`.
+- **Sampler.** `BTBH_FRAME_BENCH_SAMPLE=<hz>`, an in-process sampler: `Tests/btbh_gpu_bench_sampler.h`.
+
+### What a draw costs
+
+Microseconds of CPU a draw on this PC (the extra draws' cost over the extra draws):
+
+| Draw | Prepare | Geometry encode | Shadow encode | Present call | Canvas present | Submit |
+| --- | --- | --- | --- | --- | --- | --- |
+| In a run, Deck preset (two processes) | 0.031-0.036 | 0.078 [0.071, 0.096]; 0.096 [0.076, 0.105] | 0.002 (walks past) | 0.119-0.134 | 0.000 | **0.000 [-0.001, +0.001]** |
+| In a run, a sun-map caster | 0.032-0.036 | 0.071-0.092 | **0.076-0.079** | 0.192-0.204 | 0.000 | 0.000 |
+| In a run, 4K High | 0.036 | 0.083 [0.076, 0.097] | 0.003 | 0.124 | 0.000 | 0.000 |
+| In a run, split (per view-draw; prepare is per batch, counted twice) | 0.019 | 0.096 [0.067, 0.099] | 0.001 | 0.122 | 0.000 | 0.000 |
+| Starting a run (`+mat2`: a material change every draw) | 0.032-0.034 | **0.415-0.427** | 0.002 | 0.455-0.464 | 0.000 | 0.000 |
+| Runs off (`BTBH_GPU_SCENE_RUNS=0`) | 0.031-0.036 | 0.421-0.430 | 0.002 | 0.461-0.468 | 0.000 | 0.000 |
+
+- **The submit is flat:** 0.024-0.028 ms a frame whether the frame has 193 draws or 6,001. With two views (12,002
+  draws) it is 0.023-0.026 ms.
+  - Neither SDL nor the driver does per-command work there. Clean-up walks the tracked buffers and the uniform buffers,
+    not the draws.
+  - What v2 found in its submission on 0.8.0 (0.25-0.35 ms for 257 batches, decision 1) came from before the shared
+    buffers: each distinct mesh was a tracked buffer.
+  - A hidden window doesn't present, so `vkQueuePresentKHR` and the swapchain acquire aren't in these numbers. Neither
+    grows with draws.
+- **The frame totals.** At the Deck preset, `kit1` against `kit32`:
+  - prepare: 0.224 against 0.013 ms;
+  - geometry encode: 0.50 against 0.05 ms;
+  - the present call: 0.82 against 0.14 ms.
+- **The GPU.**
+  - A draw in a run costs the GPU's front end 2.5 ns at the Deck preset: the main pass is +0.0145 ms [0.0095, 0.0231]
+    for 5,808 draws, 0.870 against 0.862 ms. At 4K it costs 1.3 ns, and in the sun map nothing measurable. Invisible.
+  - A draw that starts a run costs 28 ns of GPU (+0.165 ms for 5,808): the descriptor sets bound again with new
+    offsets.
+
+### Where a draw's CPU goes
+
+The sampler's share of the extra samples, `kit1` against `kit32`. Runs at 10 kHz (240 frames a window) and 2 kHz (640
+frames) differ by about 15 points, because the suspension perturbs what it samples. Both are given.
+
+| | Renderer (`btbh_*`) | SDL (`SDL_*`, `VULKAN_*`) | Driver (`nvoglv64.dll`) | OS (`ntdll`, `win32u`) |
+| --- | --- | --- | --- | --- |
+| A draw in a run (0.12-0.13 µs) | 44-60 % | 3-6 % | 30-50 % | 4 % |
+| A draw that starts a run (0.43-0.46 µs) | 18-25 % | 24-28 % | 34-50 % | 8-12 % |
+
+**A draw in a run** is mostly the renderer's own per-batch work, with these hot spots:
+- in the prepare: `btbh_gpu_scene_validate_batches` (`scene.c:5625`), the world details' checks, the pipeline lookup
+  (`btbh_gpu_scene_ensure_model_pipeline`, `:3960`, with its slot), and the bones and dig bindings (`:7151`);
+- in the encode: the loop in `btbh_gpu_window_scene_present_instances_internal` and the run key
+  (`btbh_gpu_scene_batch_continues_run`, `:6052`).
+
+The driver's part is `vkCmdDrawIndexed`. SDL's part is only `SDL_DrawGPUIndexedPrimitives` and its early return in
+`VULKAN_INTERNAL_BindGraphicsDescriptorSets`. "SDL's command recording" is therefore 0.004-0.008 µs a draw, the driver's
+0.04-0.06, and the renderer's 0.055-0.075.
+
+**A draw that starts a run** spends its extra in SDL's uniform path and the driver's descriptor binds:
+- The 3.3 KB fragment block pushed per material fills a 32 KiB uniform buffer every 8 draws
+  (`VULKAN_INTERNAL_PushUniformData`, `vulkan.c:7702-7704`).
+- Each new buffer goes through `VULKAN_INTERNAL_AcquireUniformBufferFromPool` (`:7623-7645`): a mutex, and a scan of
+  the uniform buffers the command buffer already holds (`VULKAN_INTERNAL_TrackUniformBuffer`, `:2465-2491`). The scan is
+  quadratic in the frame's uniform buffers.
+- The release of the pool's mutex (`RtlReleaseSRWLockExclusive`) is 9 % of these samples at 1 kHz and 35 % at 10 kHz,
+  so it is partly the sampler's own artifact.
+
+This is the case for the "Alternatives" row on the frame's lighting in a uniform buffer of its own: it would cut every
+run start's push from 3.3 KB to about 100 bytes. It is not phase 2's: a list batch still binds its material once.
+
+### What phase 2 would save
+
+**Per entry,** using phase 2's design ("Cost" in the refresh):
+- A draw in a run costs 0.12-0.13 µs, against 0.01-0.02 for an entry once a frame. That saves 0.10-0.12 µs an entry.
+- Each further view saves another 0.09, and each sun-map caster another 0.08.
+- Each group pays one indirect call back, estimated at 0.2-0.4 µs (not measured; it needs the implementation).
+
+**v2's frames at the Deck preset** (v2's counts from "v2's case"):
+
+| Frame | Entries (lists) | This PC | A Deck (2.5-3.5x) |
+| --- | --- | --- | --- |
+| Stage-3 fight | 850-970 kit (50-100) and 83-188 props casting into the sun map | 0.06-0.14 ms | 0.15-0.5 ms |
+| Title | 2,079 (100-150) | 0.15-0.23 ms | 0.4-0.8 ms |
+| Co-op split (stage 3, each view culled) | the fight's, the kit's geometry part about 1.6 times | 0.1-0.2 ms | 0.25-0.7 ms |
+| Any frame: the submit | – | under 0.002 ms | under 0.01 ms |
+
+### The threshold, and the Deck's CPU
+
+- **The threshold.** A per-draw cost is real for this gate if it costs a Deck's CPU at least 0.25 ms a frame at v2's
+  draw counts in its busiest gameplay frame, the stage-3 fight at the Deck preset (1,125-1,245 main draws). That is:
+  - 1.5 % of a 60 Hz frame (16.7 ms), and about 3 % of v2's Deck-preset CPU frame scaled to a Deck (2.2-3.4 ms on this
+    PC, RFC 0015, so about 6-10 ms there);
+  - the size of the smaller items v2 acted on in its perf round of 2026-11-27 (0.1-0.45 ms each);
+  - above the frame-to-frame drift of v2's hitch logs (decision 1: 1.31-1.67 µs a batch with the load).
+- **The submit** is two orders of magnitude under it. The encode in a run is at it in the fight and over it on the
+  title and in the split.
+- **The Deck's CPU is weaker.** It is Zen 2, four cores at 2.4-3.5 GHz with 4 MB of L3, against this PC's Zen 5 at up
+  to 5.7 GHz with 32 MB of L3 per CCD. Scaling:
+  - clock and IPC together give about 2.5 times;
+  - the renderer's per-batch walk misses more in the Deck's smaller cache (the batch array alone is 288 bytes a batch:
+    0.3 MB at 1,100 batches, 1.7 MB in the bench);
+  - so these numbers use 2.5-3.5 times (3 in the middle), as decision 4 guessed ("two to three times").
+  - RADV's `vkCmdDrawIndexed` writes a few command words. Its submit chains the recorded buffers, so the submit stays
+    flat there too.
+  - Under Proton, winevulkan adds a thunk to every Vulkan call, so the driver's part a draw grows. That holds only if v2
+    ships the Windows build on SteamOS.
+
+### How v2 can measure it on the Deck
+
+1. **The frame bench on the Deck.** It uses the public API only and builds on Linux with the C core (`tools/check.sh`).
+   In Desktop Mode run:
+
+   `BTBH_FRAME_BENCH_CPU=1 BTBH_FRAME_BENCH_SUBMIT=1 BTBH_FRAME_BENCH_ROUNDS=50 BTBH_FRAME_BENCH_MODES="kit1+table+arena+noshadow|kit32+table+arena+noshadow|kit1+table+arena+mat2+noshadow|kit32+table+arena+mat2+noshadow"`
+
+   with `BTBH_FRAME_BENCH_DIRS` naming the shader directory four times. Then:
+
+   `python tools/frame_bench_kit.py log --pairs kit1+table+arena+noshadow:kit32+table+arena+noshadow`
+
+   This gives the Deck's own microseconds a draw, in a run and starting one, and its submit. `BTBH_FRAME_BENCH_VIEWS=2`
+   gives the split. The sampler is Windows-only; on SteamOS, `perf record -g` on the bench (user space, its own
+   process) with `BTBH_SDL_DEBUG_INFO=ON` gives the same split by layer.
+2. **v2's own frames.** At the Deck preset, in the stage-3 fight and on the title:
+   - the hitch logs' `r_prepare` and `r_geometry`, the present and the canvas present;
+   - frame telemetry turned on (`btbh_gpu_window_set_frame_telemetry_enabled`) for the submit;
+   - an A/B with `BTBH_GPU_SCENE_RUNS=0`, which turns every draw into a run start.
+
+   Divide by `BTBH_DRAW_TALLY=1`'s counts.
+3. **Until then, on the PC.** RFC 0015 decision 2 caps the CPU (affinity and a clock limit). That reproduces the clock
+   but not the Deck's cache or memory, so it is a floor of the Deck's cost, not an estimate.
+
+### What it means for the order
+
+- **Decision 3's condition fails,** so phase 2 waits until after RFC 0016.
+- **Phase 2 still pays on the Deck** at the threshold in a fight and above it on the title and in co-op. It also halves
+  the CPU of RFC 0016's prepass, which adds a draw per prepassed geometry: the prepass can reuse a list's commands, one
+  call per group (RFC 0016, "MDI"). That makes the two neighbours, as v2's order has them.
+- **RFC 0015 phase 1b moves all of this to the render thread.** Once the frame thread runs, an encode saving shortens
+  the frame only when the render thread is the longer half. At the Deck preset on this PC the halves are about equal
+  (RFC 0015's table).

@@ -1428,8 +1428,76 @@ enum {
      * btbh_gpu_window_scene_set_cover); while it is off, with the shaders and pipelines it has without the bit.
      * btbh_gpu_window_scene_prewarm makes both for a batch with a bit. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 = 1u << 2,
-    BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 = 1u << 3
+    BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 = 1u << 3,
+    /* RFC 0016 (the depth prepass, since 0.20.0, asked for by Be The Bullet Hell v2 for its building kit): the batch's
+     * depth is drawn first, in a depth-only pass before the opaque pass ("BTBH Scene Depth Prepass"), and the opaque
+     * pass then draws the batch with depth LESS_EQUAL against that depth and depth writes off (the depth stays the
+     * prepass's, which is the same), so that it shades a pixel only where it is in front. For the opaque occluders that
+     * cover most of the frame (a city's buildings): everything else draws as before and tests against that depth.
+     * - The prepass draws each flagged batch the frame lets in (the call's scene_visibility and, with views, the view's
+     *   visibility) with its own static vertex shader (production_model.vert, _detail_table, _lift or
+     *   _detail_table_lift), its cull mode, its instances, its height lift, billboard mode and surface variant with
+     *   its time and parameters, through production_shadow_fast.frag (no new shader) into the scene's depth and
+     *   stencil, which it clears. Each view in turn, with its camera, clip and visibility, in the view's opaque order
+     *   when the opaque sort runs. The opaque pass then loads the depth and stencil instead of clearing them.
+     * - The picture is the same (the final depth too, so every reader of it: SSAO, HBAO, SSR, the cascades, the
+     *   volumes, the distance pass, the fog, FSR 3), but where two opaque surfaces lie at exactly the same depth: there
+     *   a flagged surface shows over one drawn before it (without the bit the first drawn shows), so among flagged
+     *   copies of one surface the last drawn shows. One drawn after it with LESS still doesn't show over it, and a
+     *   coplanar LESS_EQUAL overlay drawn after it still does. A stencil writer drawn before a flagged surface that hides
+     *   it no longer writes where it is hidden (it marks its visible silhouette).
+     * - The opaque pass keeps every fragment of a flagged batch (a fragment the prepass drew and the opaque pass
+     *   discarded would leave the prepass's depth with no colour: a hole). The scene shader's one discard that a
+     *   flagged batch could reach, an albedo alpha (its texture's times the vertex's, the instance's and albedo_alpha /
+     *   255) below alpha_cutoff, 0 for a flagged batch, takes only a negative alpha, and the opaque pass pushes the
+     *   cut-off as -FLT_MAX for a flagged batch: a fragment whose alpha is negative and finite draws, as one with alpha
+     *   0 does (without the bit it is discarded, and what lies behind shows). What is still discarded is an alpha of
+     *   -inf: a host's -inf, or a negative product past -FLT_MAX (a vertex alpha times an instance alpha of about
+     *   1.8e19 each). Nothing else in the scene shader discards a fragment of a batch that may be flagged (the cover's
+     *   variants included).
+     * - Refused (the present and the prewarms fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the reason),
+     *   whether BTBH_GPU_SCENE_PREPASS is set or not: a batch the transparent or refraction pass draws
+     *   (transparency_enabled, a blend other than ALPHA, REFRACT); depth_compare other than BTBH_GPU_SCENE_DEPTH_LESS;
+     *   a stencil (anything but reference 0, compare ALWAYS, KEEP, KEEP, REPLACE); alpha_cutoff above 0; dug_by set;
+     *   the DISSOLVE or SHATTER surface (their vertices move and their fragments are cut); an animated model
+     *   (animation_library or animation_pose set: skinned). The cover's bits, world details and tables, the height
+     *   lift, billboards, KEEP_ORDER and every other opaque material may be flagged.
+     * - Runs: a flagged batch and an unflagged one otherwise the same continue one run in the shadow pass and the
+     *   cascades' material source; the opaque pass parts them while the prepass runs (not with
+     *   BTBH_GPU_SCENE_PREPASS=0, whose runs are a frame's without the bit).
+     * - Reports: the prepass's draws count in BTBHGPUSceneReport.draw_call_count, not in primitive_draw_count (which
+     *   keeps counting the opaque, transparent and refraction passes' meshes), and its encode in
+     *   cpu_geometry_encode_milliseconds (and each view report's). With BTBH_GPU_COST_LOG=1, only on frames that drew a
+     *   prepass: a split frame gives its GPU time as prepass_ms, a frame's line prepass_tris= and prepass_draws=, a
+     *   pass frame's line (BTBH_GPU_COST_PASSES=1) prepass_ms= (less the floor, as its steps), prepass_tris= and
+     *   prepass_draws=, and a model's line (BTBH_GPU_COST_MODEL) prepass_ktris= at its end when the prepass drew it
+     *   (its rank still counts the main, shadow and cascade-source triangles).
+     * - btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target and its _view form) makes, for a
+     *   flagged batch, the depth-only pipeline of its vertex shader and cull mode (at most 12) and, instead of its LESS
+     *   opaque pipelines, LESS_EQUAL ones without depth writes (a set of their own: at most 576, as the frames' settings
+     *   ask; the lazy creation log names them "depth=le", where an ordinary LESS_EQUAL one is "depth=le+w"), so a
+     *   prewarmed frame makes nothing.
+     * - BTBH_GPU_SCENE_PREPASS=0 (read once a present or prewarm; for measuring, as v2's A/B without a rebuild): the bit
+     *   is checked, then ignored, and every batch draws byte for byte as without it.
+     * - BTBH_DEBUG_PREPASS=1 (read once a present; the hole finder for a platform's captures): a frame that draws a
+     *   prepass starts its scene colour magenta (1, 0, 1) instead of its clear colour, and draws everything else as
+     *   without it. A pixel the prepass covered that the opaque pass didn't shade (a hole: a platform that doesn't
+     *   compute the same depth in the two passes) keeps the magenta; so does a pixel no surface at all covers (past the
+     *   ground's edge, the sky). The fog and the post chain then act on it as on any pixel.
+     * - BTBH_DEBUG_PREPASS=2 (read once a present or prewarm; the erosion finder): the opaque pass draws flagged
+     *   batches with depth writes, from the ordinary LESS_EQUAL pipelines (made only in this mode). Where the two
+     *   passes compute the same depth that writes what is already there, so the frame is the same to the byte. Where
+     *   the opaque pass covers a pixel the prepass didn't (a flagged piece's edge on a platform that doesn't hold the
+     *   position invariant), a farther surface drawn after it shows through the edge without the variable (erosion:
+     *   never magenta) and doesn't with it. So a pixel that differs between a frame with BTBH_DEBUG_PREPASS=2 and the
+     *   same frame without it is erosion.
+     * - A frame with no flagged batch the views let in draws no prepass, and is byte for byte as before. */
+    BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS = 1u << 4
 };
+
+/* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS and BTBHGPUSceneReport.draw_call_count exist (RFC 0016, since
+   0.20.0). */
+#define BTBH_GPU_SCENE_HAS_DEPTH_PREPASS 1
 
 /* Defined when BTBHGPUSceneGeometryBatch.flags2 and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK exist (since
    0.12.0). */
@@ -2002,6 +2070,13 @@ typedef struct BTBHGPUSceneReport {
     uint32_t instance_count;
     uint32_t transient_instance_count;
     uint32_t persistent_batch_count;
+    /* RFC 0016 and RFC 0011 (since 0.20.0, in what was padding: the report keeps its 560 bytes on 64-bit and every
+       other field its place): the GPU draw calls of the opaque, transparent and refraction passes and of the depth
+       prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS). primitive_draw_count keeps counting the meshes those three
+       passes drew, so draw_call_count - primitive_draw_count is the prepass's draws; without a prepass the two are
+       equal. 0 when the present failed (and from a core before 0.20.0, which zeroes the report). Not in
+       BTBHGPUSceneViewReport, which has no room for it (RFC 0011 phase 2 grows that struct). */
+    uint32_t draw_call_count;
     double cpu_prepare_milliseconds;
     double cpu_upload_milliseconds;
     double cpu_shadow_encode_milliseconds;

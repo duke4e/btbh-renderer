@@ -6,8 +6,9 @@ A configuration is a window's shader directory and mode ("BENCH window" lines); 
 windows in order, and the first is the reference. The logs may give the configurations to other windows (a run that
 rotates them cancels what a window's own resources cost). Per turn the first --skip frames are dropped (the
 window's caches are cold after another window's turn); the rest give main_ms (split frames: the opaque pass; --group
-picks another of the split frame's fields, or a sum of them: --group rc_src+rc_field+rc_screen) and gpu_ms (whole
-frames).
+picks another of the split frame's fields, or a sum of them: --group rc_src+rc_field+rc_screen, --group main+prepass
+for RFC 0016's opaque geometry with its depth prepass; a field a line doesn't print counts 0, and a name no split
+line of the logs prints fails, as a mistyped one) and gpu_ms (whole frames).
 
 - Paired: each turn against the reference's turn of the same round. A round with a turn over --limit times the 10th
   percentile of its configuration's turns is dropped (another process on the GPU). The median difference, with a
@@ -26,6 +27,9 @@ def parse(paths, skip, group="main"):
     """turns[(log, configuration, round)] = {"main": [...], "frame": [...]}; the configurations of each log."""
     turns = defaultdict(lambda: {"main": [], "frame": []})
     configurations = []
+    names = group.split("+")
+    patterns = {name: re.compile(r"(?<!\w)" + re.escape(name) + r"_ms=([\d.]+)") for name in names}
+    printed = set()
     for log_index, path in enumerate(paths):
         windows = {}
         current = None
@@ -50,11 +54,21 @@ def parse(paths, skip, group="main"):
                 if seen <= skip:
                     continue
                 if "split=1" in line:
-                    turns[current]["main"].append(sum(
-                        float(re.search(name + r"_ms=([\d.]+)", line).group(1)) for name in group.split("+")))
+                    # (A group the line doesn't print counts 0: prepass_ms, the volumes', the second view's.)
+                    total = 0.0
+                    for name in names:
+                        found = patterns[name].search(line)
+                        if found:
+                            printed.add(name)
+                            total += float(found.group(1))
+                    turns[current]["main"].append(total)
                 else:
                     turns[current]["frame"].append(float(re.search(r"gpu_ms=([\d.]+)", line).group(1)))
         configurations.append([windows[index] for index in sorted(windows)])
+    missing = [name for name in names if name not in printed]
+    if missing:
+        raise SystemExit(f"--group {group}: no split line of the logs prints "
+                         + ", ".join(name + "_ms" for name in missing))
     return turns, configurations
 
 
