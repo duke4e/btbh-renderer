@@ -1146,6 +1146,330 @@ static void box_rectangle(const Scene *scene, uint32_t box_index, int rectangle[
     rectangle[3] = (int)ceilf(maximum[1]) + 1;
 }
 
+/* ---- Diagnostics for NO_RC_SOURCE on Metal (since 0.20.0; BTBH_SCENE_FLAGS_RC_DIAG=<directory>) ----
+   The Mac's check.sh (v0.19.1, Apple silicon) found the far glow flagged NO_RC_SOURCE unlike the same scene with the
+   glow's emission at 0 and the source a receiver, which Vulkan renders byte for byte alike. With the variable set,
+   check_no_rc_source, for the cascades and the additive cascades, before its checks:
+   - prints each of its four renders' cascades report (the tier, the internal size, the generation, each pass's
+     dispatches, the history);
+   - reads back after each render the textures the cascades read and wrote (btbh_gpu_window_scene_cascade_textures:
+     the scene's targets, the source field and its tops, the directional sources, the direct light, the occlusion
+     field, the acceleration, radiance and quadrant atlases, the indirect light, its reconstruction, the composed
+     frame), writes each into the directory as raw bytes (<kind>-<render>-<texture>-<width>x<height>-<format>.raw; the
+     frame as <kind>-<render>.png), counts its texels that aren't finite, and prints, texture by texture, where the
+     flagged render, the one with every batch flagged and the glowing one differ from the dark one (texels, the
+     largest difference, the first such texel with both values);
+   - renders the flagged and the dark scenes again in other orders (is a render's picture its own, or does the render
+     before it leave something?), the flagged one read back again;
+   - renders both through each cascades debug view (CASCADE_0 to DIRECT_LIGHT), printing the pixels that differ, and
+     writes them as PNGs.
+   The checks after it run as before (and fail as before). */
+#if defined(BTBH_GPU_SCENE_HAS_CASCADE_TEXTURES)
+#define RC_DIAG_TEXTURES 40u
+
+typedef struct RcDiagCapture {
+    uint32_t count;
+    BTBHGPUSceneDebugTexture textures[RC_DIAG_TEXTURES];
+    uint8_t *bytes[RC_DIAG_TEXTURES];
+} RcDiagCapture;
+
+static const char *rc_diag_directory(void) {
+    const char *directory = SDL_getenv("BTBH_SCENE_FLAGS_RC_DIAG");
+    return directory != NULL && directory[0] != '\0' ? directory : NULL;
+}
+
+/* A GPU texture's bytes (`texel` bytes a texel), read back through SDL_GPU. */
+static uint8_t *rc_diag_read(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
+    uint32_t texel) {
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t size = width * height * texel;
+    SDL_GPUTransferBufferCreateInfo info;
+    SDL_zero(info);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    info.size = size;
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    assert(transfer != NULL);
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    assert(command != NULL);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    SDL_GPUTextureRegion region;
+    SDL_zero(region);
+    region.texture = texture;
+    region.w = width;
+    region.h = height;
+    region.d = 1u;
+    SDL_GPUTextureTransferInfo destination;
+    SDL_zero(destination);
+    destination.transfer_buffer = transfer;
+    SDL_DownloadFromGPUTexture(copy, &region, &destination);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    assert(fence != NULL);
+    assert(SDL_WaitForGPUFences(device, true, &fence, 1u));
+    SDL_ReleaseGPUFence(device, fence);
+    uint8_t *bytes = malloc(size);
+    assert(bytes != NULL);
+    const void *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    assert(mapped != NULL);
+    memcpy(bytes, mapped, size);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    return bytes;
+}
+
+static const char *rc_diag_format_name(SDL_GPUTextureFormat format) {
+    switch (format) {
+        case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
+            return "rgba16f";
+        case SDL_GPU_TEXTUREFORMAT_R16_FLOAT:
+            return "r16f";
+        case SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT:
+            return "rg32f";
+        case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+            return "rgba8";
+        default:
+            return "bytes";
+    }
+}
+
+/* The components of a texel read as numbers (halves, floats, unorm bytes; each byte for another format). */
+static uint32_t rc_diag_components(SDL_GPUTextureFormat format, uint32_t texel) {
+    switch (format) {
+        case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
+        case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+            return 4u;
+        case SDL_GPU_TEXTUREFORMAT_R16_FLOAT:
+            return 1u;
+        case SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT:
+            return 2u;
+        default:
+            return texel;
+    }
+}
+
+static float rc_diag_half(uint16_t half) {
+    const uint32_t sign = (uint32_t)(half >> 15u) & 1u;
+    const uint32_t exponent = (uint32_t)(half >> 10u) & 31u;
+    const uint32_t mantissa = (uint32_t)half & 1023u;
+    float value;
+    if (exponent == 0u) {
+        value = ldexpf((float)mantissa, -24);
+    } else if (exponent == 31u) {
+        value = mantissa == 0u ? INFINITY : NAN;
+    } else {
+        value = ldexpf((float)(mantissa | 1024u), (int)exponent - 25);
+    }
+    return sign != 0u ? -value : value;
+}
+
+/* Component `component` (of the whole texture, texel by texel) as a number. */
+static float rc_diag_component(const uint8_t *bytes, SDL_GPUTextureFormat format, size_t component) {
+    switch (format) {
+        case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
+        case SDL_GPU_TEXTUREFORMAT_R16_FLOAT: {
+            uint16_t half;
+            memcpy(&half, bytes + component * 2u, sizeof(half));
+            return rc_diag_half(half);
+        }
+        case SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT: {
+            float value;
+            memcpy(&value, bytes + component * 4u, sizeof(value));
+            return value;
+        }
+        case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+            return (float)bytes[component] / 255.0f;
+        default:
+            return (float)bytes[component];
+    }
+}
+
+static void rc_diag_free(RcDiagCapture *capture) {
+    for (uint32_t index = 0u; index < capture->count; ++index) {
+        free(capture->bytes[index]);
+        capture->bytes[index] = NULL;
+    }
+    capture->count = 0u;
+}
+
+static void rc_diag_report(const char *kind, const char *render, const BTBHGPUSceneReport *report) {
+    const BTBHGPUSceneRadianceCascadesStatus *status = &report->radiance_cascades;
+    const BTBHGPUSceneRadianceCascadesPassTelemetry *passes = &status->pass_telemetry;
+    printf("rc diag %s %s: tier %d (asked %d, pending %d), fallback %d, internal %ux%u, generation %u; dispatches: trace "
+           "%u, merge up %u, merge down %u, finish %u, reproject %u, resolve %u, reconstruct %u, compose %u; history %u, "
+           "fresh quadrants %u\n",
+        kind, render, (int)status->active_tier, (int)status->requested_tier, (int)status->pending_tier,
+        (int)status->fallback_reason, status->internal_width, status->internal_height, status->generation,
+        passes->trace_dispatch_count, passes->merge_up_dispatch_count, passes->merge_down_dispatch_count,
+        passes->finish_dispatch_count, passes->reproject_dispatch_count, passes->resolve_dispatch_count,
+        passes->reconstruct_dispatch_count, passes->compose_draw_count, passes->temporal_history_valid,
+        passes->fresh_quadrant_count);
+}
+
+/* The render-to-target runtime's cascade textures after a render, kept and written (and the frame as a PNG). */
+static void rc_diag_capture(SmokeWindow *smoke, const char *kind, const char *render, const uint8_t *image,
+    RcDiagCapture *capture) {
+    const char *directory = rc_diag_directory();
+    (void)SDL_CreateDirectory(directory);
+    memset(capture, 0, sizeof(*capture));
+    const uint32_t found = btbh_gpu_window_scene_cascade_textures(smoke->window, 0u, capture->textures,
+        RC_DIAG_TEXTURES);
+    capture->count = found < RC_DIAG_TEXTURES ? found : RC_DIAG_TEXTURES;
+    printf("rc diag %s %s: %u textures\n", kind, render, found);
+    char path[1300];
+    for (uint32_t index = 0u; index < capture->count; ++index) {
+        const BTBHGPUSceneDebugTexture *texture = &capture->textures[index];
+        const uint32_t texel = SDL_GPUTextureFormatTexelBlockSize(texture->format);
+        capture->bytes[index] = rc_diag_read(smoke->window, texture->texture, texture->width, texture->height, texel);
+        const uint32_t components = rc_diag_components(texture->format, texel);
+        const size_t values = (size_t)texture->width * texture->height * components;
+        uint32_t not_finite = 0u;
+        for (size_t value = 0u; value < values; ++value) {
+            not_finite += isfinite(rc_diag_component(capture->bytes[index], texture->format, value)) ? 0u : 1u;
+        }
+        if (not_finite > 0u) {
+            printf("rc diag %s %s: %s has %u values that aren't finite\n", kind, render, texture->name, not_finite);
+        }
+        (void)snprintf(path, sizeof(path), "%s/%s-%s-%s-%ux%u-%s.raw", directory, kind, render, texture->name,
+            texture->width, texture->height, rc_diag_format_name(texture->format));
+        assert(SDL_SaveFile(path, capture->bytes[index], (size_t)texture->width * texture->height * texel));
+    }
+    (void)snprintf(path, sizeof(path), "%s/%s-%s.png", directory, kind, render);
+    assert(btbh_gpu_write_png_rgba8(path, TARGET_SIZE, TARGET_SIZE, image) == BTBH_GPU_OK);
+}
+
+/* Texture by texture, where `a` differs from `b`. */
+static void rc_diag_compare(const char *kind, const char *what, const RcDiagCapture *a, const RcDiagCapture *b) {
+    printf("rc diag %s, %s:\n", kind, what);
+    for (uint32_t index = 0u; index < a->count; ++index) {
+        const BTBHGPUSceneDebugTexture *texture = &a->textures[index];
+        uint32_t other = UINT32_MAX;
+        for (uint32_t search = 0u; search < b->count && other == UINT32_MAX; ++search) {
+            other = strcmp(b->textures[search].name, texture->name) == 0 ? search : UINT32_MAX;
+        }
+        if (other == UINT32_MAX || b->textures[other].width != texture->width ||
+            b->textures[other].height != texture->height || b->textures[other].format != texture->format) {
+            printf("  %-20s not alike in both (missing, or another size or format)\n", texture->name);
+            continue;
+        }
+        const uint32_t texel = SDL_GPUTextureFormatTexelBlockSize(texture->format);
+        const uint32_t components = rc_diag_components(texture->format, texel);
+        const uint32_t texels = texture->width * texture->height;
+        uint32_t differing = 0u;
+        uint32_t first = UINT32_MAX;
+        float largest = 0.0f;
+        for (uint32_t at = 0u; at < texels; ++at) {
+            if (memcmp(a->bytes[index] + (size_t)at * texel, b->bytes[other] + (size_t)at * texel, texel) == 0) {
+                continue;
+            }
+            differing += 1u;
+            first = first == UINT32_MAX ? at : first;
+            for (uint32_t component = 0u; component < components; ++component) {
+                const float x = rc_diag_component(a->bytes[index], texture->format, (size_t)at * components + component);
+                const float y = rc_diag_component(b->bytes[other], texture->format, (size_t)at * components + component);
+                const float difference = isfinite(x) && isfinite(y) ? fabsf(x - y) : INFINITY;
+                largest = difference > largest ? difference : largest;
+            }
+        }
+        if (differing == 0u) {
+            printf("  %-20s %5ux%-5u %-7s: the same\n", texture->name, texture->width, texture->height,
+                rc_diag_format_name(texture->format));
+            continue;
+        }
+        printf("  %-20s %5ux%-5u %-7s: %u of %u texels differ, largest %g; first at %u,%u:", texture->name,
+            texture->width, texture->height, rc_diag_format_name(texture->format), differing, texels,
+            (double)largest, first % texture->width, first / texture->width);
+        for (uint32_t component = 0u; component < components && component < 4u; ++component) {
+            printf(" %g/%g", (double)rc_diag_component(a->bytes[index], texture->format,
+                (size_t)first * components + component),
+                (double)rc_diag_component(b->bytes[other], texture->format, (size_t)first * components + component));
+        }
+        printf("\n");
+    }
+}
+
+/* The far-glow scene: 0 glowing, 1 the glow and the source flagged, 2 every batch flagged, 3 dark (the glow's
+   emission 0, the source a receiver), as check_no_rc_source builds them. */
+static void rc_diag_scene(SmokeWindow *smoke, const Options *far, uint32_t variant, Scene *scene) {
+    build_scene(smoke, far, scene);
+    if (variant == 1u) {
+        scene->batches[scene->far_glow_box].flags = BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE;
+        scene->batches[scene->far_source_box].flags = BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE;
+    } else if (variant == 2u) {
+        for (uint32_t index = 0u; index < scene->count; ++index) {
+            scene->batches[index].flags = BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE;
+        }
+    } else if (variant == 3u) {
+        scene->batches[scene->far_glow_box].emission_energy = 0.0f;
+        scene->batches[scene->far_source_box].rc_receiver = 1u;
+    }
+}
+
+static uint8_t *rc_diag_render(SmokeWindow *smoke, const Options *far, uint32_t variant, const char *kind,
+    const char *render) {
+    static Scene scene;
+    rc_diag_scene(smoke, far, variant, &scene);
+    BTBHGPUSceneReport report;
+    uint8_t *image = render_scene(smoke, &scene, BTBH_GPU_OK, &report);
+    rc_diag_report(kind, render, &report);
+    return image;
+}
+
+static void rc_diag_pixels(const char *kind, const char *what, const uint8_t *a, const uint8_t *b) {
+    int largest = 0;
+    const uint32_t differing = differing_pixels(a, b, &largest);
+    printf("rc diag %s, %s: %u pixels differ (largest %d levels)\n", kind, what, differing, largest);
+}
+
+/* After check_no_rc_source's four renders (the dark one last): the orders, then the debug views. */
+static void rc_diag_more(SmokeWindow *smoke, const Options *far, const char *kind, const uint8_t *flagged,
+    const uint8_t *dark, const RcDiagCapture *dark_capture) {
+    uint8_t *flagged_after_dark = rc_diag_render(smoke, far, 1u, kind, "flagged-after-dark");
+    RcDiagCapture capture;
+    rc_diag_capture(smoke, kind, "flagged-after-dark", flagged_after_dark, &capture);
+    rc_diag_compare(kind, "the flagged render after the dark one against the dark one", &capture, dark_capture);
+    rc_diag_free(&capture);
+    uint8_t *dark_after_flagged = rc_diag_render(smoke, far, 3u, kind, "dark-after-flagged");
+    uint8_t *glowing_again = rc_diag_render(smoke, far, 0u, kind, "glowing-again");
+    uint8_t *dark_after_glowing = rc_diag_render(smoke, far, 3u, kind, "dark-after-glowing");
+    uint8_t *flagged_after_flagged = rc_diag_render(smoke, far, 1u, kind, "flagged-first");
+    free(flagged_after_flagged);
+    flagged_after_flagged = rc_diag_render(smoke, far, 1u, kind, "flagged-again");
+    rc_diag_pixels(kind, "the flagged render after the dark one against the dark one", flagged_after_dark, dark);
+    rc_diag_pixels(kind, "the flagged render after the dark one against the one after the glowing one",
+        flagged_after_dark, flagged);
+    rc_diag_pixels(kind, "the dark render after the flagged one against the first dark one", dark_after_flagged, dark);
+    rc_diag_pixels(kind, "the dark render after a glowing one against the first dark one", dark_after_glowing, dark);
+    rc_diag_pixels(kind, "the flagged render twice running against the dark one", flagged_after_flagged, dark);
+    free(flagged_after_dark);
+    free(dark_after_flagged);
+    free(glowing_again);
+    free(dark_after_glowing);
+    free(flagged_after_flagged);
+    const char *directory = rc_diag_directory();
+    const uint32_t first_view = (uint32_t)BTBH_GPU_SCENE_RC_DEBUG_CASCADE_0;
+    const uint32_t last_view = (uint32_t)BTBH_GPU_SCENE_RC_DEBUG_DIRECT_LIGHT;
+    for (uint32_t view = first_view; view <= last_view; ++view) {
+        Options viewed = *far;
+        viewed.debug_view = (BTBHGPUSceneRadianceCascadesDebugView)view;
+        char render[48];
+        (void)snprintf(render, sizeof(render), "view%u-flagged", view);
+        uint8_t *flagged_view = rc_diag_render(smoke, &viewed, 1u, kind, render);
+        (void)snprintf(render, sizeof(render), "view%u-dark", view);
+        uint8_t *dark_view = rc_diag_render(smoke, &viewed, 3u, kind, render);
+        char what[96];
+        (void)snprintf(what, sizeof(what), "debug view %u, flagged against dark", view);
+        rc_diag_pixels(kind, what, flagged_view, dark_view);
+        char path[1300];
+        (void)snprintf(path, sizeof(path), "%s/%s-view%u-flagged.png", directory, kind, view);
+        assert(btbh_gpu_write_png_rgba8(path, TARGET_SIZE, TARGET_SIZE, flagged_view) == BTBH_GPU_OK);
+        (void)snprintf(path, sizeof(path), "%s/%s-view%u-dark.png", directory, kind, view);
+        assert(btbh_gpu_write_png_rgba8(path, TARGET_SIZE, TARGET_SIZE, dark_view) == BTBH_GPU_OK);
+        free(flagged_view);
+        free(dark_view);
+    }
+}
+#endif
+
 /* NO_RC_SOURCE. */
 static void check_no_rc_source(SmokeWindow *smoke) {
     static Scene scene;
@@ -1155,19 +1479,60 @@ static void check_no_rc_source(SmokeWindow *smoke) {
         const char *label = kinds[kind] == CASCADES_ON ? "cascades" : "additive cascades";
         const Options far = { .name = "far-glow", .shadows = shadows[kind], .cascades = kinds[kind],
             .far_glow = true };
+        BTBHGPUSceneReport reports[4];
+#if defined(BTBH_GPU_SCENE_HAS_CASCADE_TEXTURES)
+        const bool diagnose = rc_diag_directory() != NULL;
+        const char *tag = kinds[kind] == CASCADES_ON ? "rc" : "additive";
+        RcDiagCapture captures[4];
+        memset(captures, 0, sizeof(captures));
+#endif
         build_scene(smoke, &far, &scene);
-        uint8_t *glowing = render(smoke, &scene);
+        uint8_t *glowing = render_scene(smoke, &scene, BTBH_GPU_OK, &reports[0]);
+#if defined(BTBH_GPU_SCENE_HAS_CASCADE_TEXTURES)
+        if (diagnose) {
+            rc_diag_capture(smoke, tag, "glowing", glowing, &captures[0]);
+        }
+#endif
         scene.batches[scene.far_glow_box].flags = BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE;
         scene.batches[scene.far_source_box].flags = BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE;
-        uint8_t *flagged = render(smoke, &scene);
+        uint8_t *flagged = render_scene(smoke, &scene, BTBH_GPU_OK, &reports[1]);
+#if defined(BTBH_GPU_SCENE_HAS_CASCADE_TEXTURES)
+        if (diagnose) {
+            rc_diag_capture(smoke, tag, "flagged", flagged, &captures[1]);
+        }
+#endif
         for (uint32_t index = 0u; index < scene.count; ++index) {
             scene.batches[index].flags = BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE;
         }
-        uint8_t *all_flagged = render(smoke, &scene);
+        uint8_t *all_flagged = render_scene(smoke, &scene, BTBH_GPU_OK, &reports[2]);
+#if defined(BTBH_GPU_SCENE_HAS_CASCADE_TEXTURES)
+        if (diagnose) {
+            rc_diag_capture(smoke, tag, "all-flagged", all_flagged, &captures[2]);
+        }
+#endif
         build_scene(smoke, &far, &scene);
         scene.batches[scene.far_glow_box].emission_energy = 0.0f;
         scene.batches[scene.far_source_box].rc_receiver = 1u;
-        uint8_t *dark = render(smoke, &scene);
+        uint8_t *dark = render_scene(smoke, &scene, BTBH_GPU_OK, &reports[3]);
+#if defined(BTBH_GPU_SCENE_HAS_CASCADE_TEXTURES)
+        if (diagnose) {
+            rc_diag_capture(smoke, tag, "dark", dark, &captures[3]);
+            static const char *const renders[4] = { "glowing", "flagged", "all-flagged", "dark" };
+            for (uint32_t render_index = 0u; render_index < 4u; ++render_index) {
+                rc_diag_report(tag, renders[render_index], &reports[render_index]);
+            }
+            rc_diag_compare(tag, "the glow flagged against none (dark)", &captures[1], &captures[3]);
+            rc_diag_compare(tag, "every batch flagged against none (dark)", &captures[2], &captures[3]);
+            rc_diag_compare(tag, "a glow outside the view against none (dark)", &captures[0], &captures[3]);
+            rc_diag_pixels(tag, "the glow flagged against none (dark)", flagged, dark);
+            rc_diag_pixels(tag, "every batch flagged against none (dark)", all_flagged, dark);
+            rc_diag_pixels(tag, "the glow flagged against the glowing one", flagged, glowing);
+            rc_diag_more(smoke, &far, tag, flagged, dark, &captures[3]);
+            for (uint32_t index = 0u; index < 4u; ++index) {
+                rc_diag_free(&captures[index]);
+            }
+        }
+#endif
         char what[160];
         (void)snprintf(what, sizeof(what), "NO_RC_SOURCE, %s: a glow outside the view against none", label);
         (void)expect_different(what, glowing, dark);

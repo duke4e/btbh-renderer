@@ -666,6 +666,37 @@ void btbh_gpu_window_release_aside_scene(BTBHGPUWindow *window);
    or a kept target view's (1 to BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY). -1 when that runtime doesn't exist. */
 #define BTBH_GPU_SCENE_WINDOW_RUNTIME UINT32_MAX
 int64_t btbh_gpu_window_scene_shadow_render_count(const BTBHGPUWindow *window, uint32_t view_id);
+/* For the smokes' diagnostics (since 0.20.0, the radiance cascades on Metal): a texture a scene runtime's last frame
+   drew, its name, size and format. */
+#define BTBH_GPU_SCENE_HAS_CASCADE_TEXTURES 1
+typedef struct BTBHGPUSceneDebugTexture {
+    char name[32];
+    SDL_GPUTexture *texture;
+    uint32_t width;
+    uint32_t height;
+    SDL_GPUTextureFormat format;
+} BTBHGPUSceneDebugTexture;
+/* The textures the radiance cascades of one of the window's scene runtimes (view_id as for
+   btbh_gpu_window_scene_shadow_render_count) read and wrote in its last frame, in the order the frame makes them: the
+   scene's targets they read, then btbh_gpu_radiance_cascades_debug_textures's. Up to `capacity` filled; how many there
+   are, 0 where that runtime doesn't exist or hasn't run the cascades. Read after a frame is drawn (a texture cycled
+   within the frame reads as its last write). Never called by the renderer itself. */
+uint32_t btbh_gpu_window_scene_cascade_textures(
+    const BTBHGPUWindow *window,
+    uint32_t view_id,
+    BTBHGPUSceneDebugTexture *textures,
+    uint32_t capacity
+);
+/* The cascades' own (btbh_gpu_radiance_cascades.c): the source field and its tops, the directional sources, the direct
+   light, the occlusion field, the holographic cascades' acceleration atlases (one a level), radiance and quadrant
+   atlases, the indirect light, its reconstruction and the composed frame. Up to `capacity` filled; how many there are. */
+struct BTBHGPUSceneRadianceCascadesRuntime;
+uint32_t btbh_gpu_radiance_cascades_debug_textures(
+    const struct BTBHGPUSceneRadianceCascadesRuntime *runtime,
+    SDL_GPUTextureFormat scene_color_format,
+    BTBHGPUSceneDebugTexture *textures,
+    uint32_t capacity
+);
 /* RFC 0018 (screen-space distortion, since 0.18.0), for the smokes: the window's offset field (RGBA16F) and its size,
    and its reactive mask (R8, FSR 3's); NULL and 0 where the window's runtime hasn't made them. */
 void btbh_gpu_window_scene_distortion_textures(
