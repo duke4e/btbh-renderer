@@ -615,23 +615,32 @@ bool btbh_gpu_scene_prepare_bones_for_test(
    pass drew before it, so that it binds and pushes nothing but its vertex and index buffers. True when the two are
    equal, byte for byte, in every field but kind, model, custom_mesh, material_slot, first_instance and
    instance_count (padding isn't compared; a float compares by its bits), but flags2's cover bits, which compare as
-   the cover `cover` makes of them (RFC 0020; NULL: none), and its DEPTH_PREPASS bit, which isn't compared (RFC 0016:
-   the opaque pass's key adds it). The passes also require both geometries to be unskinned. */
+   the cover `cover` makes of them (RFC 0020; NULL: none), and its DEPTH_PREPASS and BEFORE_VOLUMES bits, which aren't
+   compared (RFC 0016 and RFC 0019: the geometry passes' key adds them). The passes also require both geometries to be
+   unskinned. */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
     const BTBHGPUSceneCover *cover
 );
 
-/* RFC 0016, the opaque pass's run key (btbh_gpu_scene.c): btbh_gpu_scene_batch_continues_run and, with `prepass`
-   (BTBH_GPU_SCENE_PREPASS isn't 0), the same flags2 DEPTH_PREPASS bit: a prepassed batch draws from its own pipeline
-   and pushes its own alpha cut-off. */
+/* RFC 0016, the opaque pass's run key, which the geometry phase's transparent and refraction passes use too
+   (btbh_gpu_scene.c): btbh_gpu_scene_batch_continues_run and, with `prepass` (BTBH_GPU_SCENE_PREPASS isn't 0), the same
+   flags2 DEPTH_PREPASS bit: a prepassed batch draws from its own pipeline and pushes its own alpha cut-off. RFC 0019
+   (0.21.x): with `before_volumes` (the view draws its BEFORE_VOLUMES batches apart, before the volumes' apply), the
+   same flags2 BEFORE_VOLUMES bit, so that a flagged and an unflagged batch never share a run across that split. */
 bool btbh_gpu_scene_batch_continues_opaque_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
     const BTBHGPUSceneCover *cover,
-    bool prepass
+    bool prepass,
+    bool before_volumes
 );
+
+/* RFC 0019 (0.21.x, btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES can't carry it, or
+   NULL (also NULL for a batch without the bit): a refracting batch, a batch the opaque pass draws, or IN_VOLUMES set
+   too. The presents refuse such a batch; the prewarms drop the bit from it. */
+const char *btbh_gpu_scene_before_volumes_problem(const BTBHGPUSceneGeometryBatch *batch);
 
 /* RFC 0016, test-only (btbh_gpu_scene.c): a clip-space x offset the depth prepass adds to each view's view-projection
    (0, the default, adds none). btbh_gpu_scene_prepass_smoke sets it to make the two passes disagree on purpose, as a

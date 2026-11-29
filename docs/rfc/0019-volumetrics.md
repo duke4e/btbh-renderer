@@ -1833,3 +1833,85 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       gave the visibility's g the global medium's share are fixed; and the docs say that the rounding passed into the
       rest grows with the haze's optical depth past the cap and that `ANALYTIC`'s global medium alone is the cap within
       2e-6. Only the two variants change bytes.
+23. **Ground layers under the volumes: `BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES`** (flags2 bit 5,
+    `BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES`; 0.21.1, asked for by CHIMERA, on `feature/0.21.x-before-volumes` (released as 0.21.1)). CHIMERA's
+    fog of war is a volumes field, which fogs the opaque picture; but most of its ground is see-through layers drawn
+    over the opaque ground (grass, paths, sand, earth, ash, snow, shore foam, creep, and decals and marks: scorch,
+    tracks, build footprints). They draw in the transparent pass, after the apply, with the full scene shader, where
+    `IN_VOLUMES` is ignored, so they stayed bright and the fog of war barely read. The fix CHIMERA's author agreed to
+    is a batch flag; no shader changes.
+    - **What it does:** on a frame that draws volumes, the flagged transparent batches draw after the opaque pass and
+      before the apply (the grid's, or `ANALYTIC`'s pass), in a pass of their own ("BTBH Forward Transparent Draws
+      (before volumes)"), and the apply then fogs them with the ground under them. The apply reads the opaque depth
+      (transparent batches write none), which for a layer lying on the ground is the ground's.
+    - **The limit, documented:** right only for what lies on an opaque surface. A batch that floats is fogged at the
+      depth behind it, by the media between it and that surface too (over the sky, out to `far_distance`); for
+      something above the ground that should take only the media in front of it `IN_VOLUMES` is the bit, where its
+      shader takes it. CHIMERA wants the floor's fog for one floating thing, its abyss veil (the lightest sheet under
+      the rim: a soft-particle, unlit, see-through batch), so soft particles take the bit as every transparent kind but
+      a refracting one does.
+    - **Soft particles before the volumes:** the soft fade reads the scene's distance (`production_scene_distance`,
+      per view for a split), which the first transparent step draws before both passes (with the occlusion and the
+      reflections), whatever the tier; the apply writes neither the depth nor the distance, so the batch fades the same
+      before the volumes as after them.
+    - **Frames that draw no volumes** (none set, `OFF`, an empty frame, `FALLBACK_EMPTY`, a view that isn't
+      perspective; renders into targets; the cascades' debug views): the bit changes nothing, to the byte, in the
+      batches' order (the frame's steps are the phases as before). With two views, a view that draws no volumes draws
+      its flagged batches in the transparent pass in their order; a frame whose views let in no flagged batch draws no
+      extra pass.
+    - **Order:** the flagged batches keep their order among themselves (the host sorts its layers) and come before
+      every unflagged transparent batch, wherever they stand in the array: they lie under the apply, the rest over it.
+      A host flags together the see-through batches that lie on one another (foam flagged on see-through water that
+      isn't would draw under the water).
+    - **The frame's structure:** the geometry phase loop runs one more step on such a frame: the opaque pass; then the
+      first transparent step, which runs what came before the transparent pass (the HBAO, the SSAO and its resolve, the
+      half-size reflections, the distance pass) and draws the flagged batches; then the second, which runs the apply
+      and draws the rest; then refraction. Everything the transparent pass gives a batch it gets in the first pass too:
+      the same target (the scene colour as the transparent pass sees it: `scene_color_texture`, the SSAO's resolve, or
+      the cascades' composed picture, the very texture the apply reads and blends into), the same depth (loaded,
+      tested, not written), the same pipelines (no auxiliary outputs, under FSR 3 the reactive mask as second target),
+      the soft particles' distance (the distance pass ran just before), the lit particles' block and light. Motion
+      vectors are the opaque pass's alone, refraction copies the picture after both passes, distortion is a post pass,
+      and the radiance cascades' debug views draw no transparent batch: none of them changes.
+    - **The cost:** one more render pass on such frames, the scene colour, depth and stencil (and under FSR 3 the
+      reactive mask) loaded and stored once more, and the depth's layout taken from attachment to sampled and back once
+      more (for the apply). The apply can't share the first pass: it samples the depth the pass has bound. With the
+      cost log the pass is in the transparent group, and the split before the apply, which closed the distance pass's
+      piece, is left out (the first pass's own split closes it with its draws), so a one-view frame has as many pieces
+      as before and a two-view one has one more (the first pass's split between the views).
+    - **FSR 3's reactive mask:** the first pass clears it and marks it; the apply, which used to clear it, now loads
+      it when the first pass ran and adds its marks; the transparent pass loads it. Every writer keeps the strongest
+      (`MAX`), so the mask is the frame's with the batches unflagged, to the byte.
+    - **The slot caches:** the first pass is a pass of the loop, so it starts each view with every cache empty (the
+      table's, the cover's, the lift's, the lit particles' block and the run's batch; the bound pipeline and buffers are reset
+      per pass, not per view),
+      as the transparent pass after the apply does; nothing pushed before a pass is taken for something in it.
+    - **Refused** (the presents fail with `BTBH_GPU_INVALID_ARGUMENT`, naming the batch), volumes set or not: a batch
+      the opaque pass draws (as `IN_VOLUMES` there), a refracting batch, and the bit with `IN_VOLUMES` (contradictory).
+      **The prewarms drop it** from such a batch and prewarm it as without it, as 0.21.0's do the prepass bit; the bit
+      makes no pipeline of its own, so a template with it prewarms what the batch needs.
+    - **Runs:** the bit is apart from the shared run key, as the prepass bit is (it changes nothing a pass binds or
+      pushes): without the split a flagged batch continues its unflagged twin's run, so the frame's runs are its
+      unflagged twin's. The geometry passes' key compares it in a view that draws its flagged batches apart, so a
+      flagged and an unflagged batch never share a run across the split (each pass draws one side anyway).
+    - **Tests:** the order test holds what may carry the bit and the run key; the volumes smoke draws ground layers
+      (sand, lit grass, a multiplied scorch mark, added foam, an unflagged quad, and a soft unlit veil floating over the
+      floor): without volumes the flagged frame is the unflagged one to the byte (none, `OFF`, `EMPTY`, orthographic,
+      split, a render into a target); with them, at `LOW`, `HIGH` and `ANALYTIC`, every pixel is the layered frame times
+      `T` plus `S` at the ground's depth from the CPU reference (0 outliers of 172,800 values, where the same layers
+      unflagged give about 22,600); the order among flagged and before unflagged; the veil's fade from its own frame's
+      distance (each frame after one that left another distance in the texture), one view and two; split views (an
+      angled line, two cameras, a view without volumes beside one with them); refraction's copy (an identity refraction
+      over the layers shows them fogged, one view and two); the reactive mask to the byte; refusals and the
+      prewarm's drop; runs under verify; a prewarm without the bit (58 objects, as many as with it) after which the
+      flagged frames make nothing. Mutations of the core (no split; the apply clearing the mask; the distance pass after
+      the new pass; a view without volumes parting) each fail their check.
+    - **Checked:** `check.ps1` 59/59; the Swift suite 306 tests (2 skipped, 0 failures, after two source probes followed
+      the resolve's new condition); identity in four modes, through `present_views` and with the cost log and its pass
+      frames (421 images a run, 0 px different, 0 run-verify mismatches); the views smoke in four modes; shader bytes
+      unchanged.
+    - **Measured** (the volumes bench under the perf lock, the GPU idle, the full setting with 24 overlapping ground
+      layers, `BTBH_VOLUMES_BENCH_LAYERS=24,pair`; flagged less unflagged, paired medians of 24 rounds, two runs and a
+      48-round third at 4K High; one view / split, ms): the Deck preset (`LOW`) -0.001 and -0.005 / -0.009 and 0.003;
+      4K High (`HIGH`, FSR 3) 0.021, 0.037 and 0.029 / 0.011, 0.009 and 0.006. Nothing measurable at the Deck preset,
+      about 0.03 ms at 4K High with one view. A tile-based GPU's cost of the extra load and store isn't measured.

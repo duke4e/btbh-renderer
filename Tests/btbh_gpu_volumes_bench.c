@@ -44,6 +44,14 @@
  * flag, so that the paired difference is the flag's cost. BTBH_VOLUMES_BENCH_SHADERS=<directory> reads the shaders from
  * there (another build's, to time its shaders against these).
  *
+ * BTBH_VOLUMES_BENCH_LAYERS=<n>[,pair] (0.21.x, CHIMERA's ground layers) adds n see-through layers lying on the ground
+ * under the city (flat boxes 2 cm over it, 18 units square on a 4 x 4 grid 16 units apart, so neighbours overlap; from
+ * the 17th on a second ring 5 units off the first), in turn sand (the fast unlit shader, straight alpha), grass (lit,
+ * straight alpha) and a scorch mark (the fast unlit shader, multiplied), after the city and the ground. Without pair
+ * they carry BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES when BTBH_VOLUMES_BENCH_LAYER_BITS=1; with pair every
+ * configuration draws the volumes, the "on" ones the layers with the bit and the "off" ones without it, so that the
+ * paired difference is the bit's cost.
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -82,6 +90,8 @@
 #define BATCHES 96u
 /* (0.19.1) the most puffs and shots. */
 #define EXTRA_BATCHES 64u
+/* (0.21.x) the most ground layers. */
+#define LAYER_BATCHES 32u
 #define CONFIGS 4u
 #define VOLUMES 24u
 
@@ -361,8 +371,15 @@ typedef struct BenchScene {
     BTBHGPUTexture *fog;
     float *instances;
     uint32_t instance_count;
-    BTBHGPUSceneGeometryBatch batches[BATCHES + 1u + EXTRA_BATCHES];
+    BTBHGPUSceneGeometryBatch batches[BATCHES + 1u + EXTRA_BATCHES + LAYER_BATCHES];
     uint32_t batch_count;
+    /* (0.21.x, BTBH_VOLUMES_BENCH_LAYERS) the ground layers' batches, and how the configurations draw them: with
+       layer_pair every one draws the volumes, the "on" ones the layers with BEFORE_VOLUMES and the "off" ones without;
+       otherwise the layers carry the bit when layer_bits says so. */
+    uint32_t layer_first;
+    uint32_t layer_count;
+    bool layer_pair;
+    bool layer_bits;
     BTBHGPUSceneLighting lighting;
     BTBHGPUScenePost post;
     BTBHGPUSceneView views[2];
@@ -380,7 +397,14 @@ static bool bench_frame(BenchScene *scene, uint32_t config) {
     const bool split = config >= 2u;
     const bool on = (config & 1u) != 0u;
     BTBHGPUSceneReport report;
-    const BTBHGPUSceneVolumes *setting = on ? &scene->volumes : (scene->base_set ? &scene->base_volumes : NULL);
+    const BTBHGPUSceneVolumes *setting = on || scene->layer_pair
+        ? &scene->volumes
+        : (scene->base_set ? &scene->base_volumes : NULL);
+    const bool layers_flagged = scene->layer_pair ? on : scene->layer_bits;
+    for (uint32_t layer = 0u; layer < scene->layer_count; ++layer) {
+        scene->batches[scene->layer_first + layer].flags2 =
+            layers_flagged ? (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES : 0u;
+    }
     if (btbh_gpu_window_scene_set_volumes(scene->window, setting, &report) != BTBH_GPU_OK) {
         fprintf(stderr, "set_volumes: %s\n", report.message);
         return false;
@@ -560,7 +584,14 @@ int main(void) {
     puffs = puffs < EXTRA_BATCHES ? puffs : EXTRA_BATCHES;
     shots = shots < EXTRA_BATCHES - puffs ? shots : EXTRA_BATCHES - puffs;
     const bool puff_bits = bits_text != NULL && strcmp(bits_text, "1") == 0;
-    scene.instance_count = GRID * GRID + 1u + puffs + shots;
+    /* (0.21.x) the ground layers. */
+    const char *layers_text = SDL_getenv("BTBH_VOLUMES_BENCH_LAYERS");
+    const char *layer_bits_text = SDL_getenv("BTBH_VOLUMES_BENCH_LAYER_BITS");
+    uint32_t layers = layers_text != NULL && atoi(layers_text) > 0 ? (uint32_t)atoi(layers_text) : 0u;
+    layers = layers < LAYER_BATCHES ? layers : LAYER_BATCHES;
+    scene.layer_pair = layers > 0u && strstr(layers_text, "pair") != NULL;
+    scene.layer_bits = layer_bits_text != NULL && strcmp(layer_bits_text, "1") == 0;
+    scene.instance_count = GRID * GRID + 1u + puffs + shots + layers;
     scene.instances = calloc((size_t)scene.instance_count * 24u, sizeof(float));
     const float spacing = 1.5f;
     const float half = 0.5f * spacing * (float)GRID;
@@ -627,6 +658,27 @@ int main(void) {
             b->blend_mode = BTBH_GPU_SCENE_BLEND_ADDITIVE;
             shots_made += 1u;
         }
+        scene.batch_count += 1u;
+    }
+    /* (0.21.x) the ground layers: flat boxes 2 cm over the ground, sand, grass and scorch in turn. */
+    scene.layer_first = scene.batch_count;
+    scene.layer_count = layers;
+    for (uint32_t layer = 0u; layer < layers; ++layer) {
+        static const float layer_colours[3][4] = {
+            {0.9f, 0.8f, 0.5f, 0.6f}, {0.35f, 0.7f, 0.3f, 0.7f}, {0.45f, 0.4f, 0.35f, 1.0f},
+        };
+        const uint32_t cell = layer % 16u;
+        const float ring = 5.0f * (float)(layer / 16u);
+        const uint32_t instance_index = GRID * GRID + 1u + puffs + shots + layer;
+        instance(&scene.instances[(size_t)instance_index * 24u], -24.0f + 16.0f * (float)(cell % 4u) + ring, 0.012f,
+            -24.0f + 16.0f * (float)(cell / 4u) + ring, 18.0f, 0.02f, 18.0f, layer_colours[layer % 3u]);
+        BTBHGPUSceneGeometryBatch *b = &scene.batches[scene.batch_count];
+        *b = scene.batches[0];
+        b->first_instance = instance_index;
+        b->instance_count = 1u;
+        b->transparency_enabled = 1u;
+        b->unlit_enabled = layer % 3u == 1u ? 0u : 1u;
+        b->blend_mode = layer % 3u == 2u ? BTBH_GPU_SCENE_BLEND_MULTIPLIED : BTBH_GPU_SCENE_BLEND_ALPHA;
         scene.batch_count += 1u;
     }
     /* Light: the sun with its map, the sky, 40 lamps and 32 point lights over the city. */
@@ -921,6 +973,11 @@ int main(void) {
     }
     printf("BENCH volumes: maximum_opacity %.3f, flags 0x%02x%s\n", (double)volumes->maximum_opacity,
         (unsigned)volumes->flags, scene.base_set ? ", \"off\" the same without the global cap" : "");
+    if (layers > 0u) {
+        printf("BENCH layers: %u on the ground, %s\n", layers, scene.layer_pair
+            ? "\"on\" with BEFORE_VOLUMES and \"off\" without it, the volumes on in both"
+            : (scene.layer_bits ? "with BEFORE_VOLUMES" : "without BEFORE_VOLUMES"));
+    }
     /* Warm up every configuration (its pipelines and grids), then time the rounds. */
     double samples[CONFIGS][64];
     uint32_t sample_count = 0u;

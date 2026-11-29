@@ -6,6 +6,129 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.21.1: BEFORE_VOLUMES for ground layers (CHIMERA)
+
+On `feature/0.21.x-before-volumes` (from `release/0.21.0`, `5518bd2a`), asked for by CHIMERA: its fog of war is a
+volumes field (RFC 0019), which fogs the opaque picture, but most of its ground is see-through layers drawn over the
+opaque ground (grass, paths, sand, earth, ash, snow, shore foam, creep, decals and marks), and those drew after the
+volumes, so the fog of war barely read on them. One opt-in batch bit; no shader changes, no struct changes size, no
+new pipeline. A game that never sets it draws every frame byte for byte as `5518bd2a`, with no new pipeline,
+allocation, wait or render pass. Rust bindings: regenerate for the new constant. Shaders: unchanged.
+
+#### Added
+
+- **`BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES`** (flags2 bit 5, `BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES`): on a frame that
+  draws volumes, a transparent batch with the bit draws after the opaque pass and before the volumes are laid over the
+  picture (the grid's apply pass, or `QUALITY_ANALYTIC`'s pass), in a pass of its own ("BTBH Forward Transparent Draws
+  (before volumes)"), so that the volumes fog it together with the ground under it.
+  - **Right for what lies on an opaque surface:** the apply reads the opaque depth (transparent batches write none),
+    which for a ground layer is the ground's. A batch that floats is fogged at the depth behind it, by the media between
+    it and that surface too (over the sky, out to `far_distance`). Where that is the look wanted the bit gives it
+    (CHIMERA's abyss veil, a soft unlit sheet over the abyss floor, takes the floor's fog); for smoke and effects that
+    should take only the media in front of them `BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES` is the bit, where its shader
+    takes it.
+  - **Every transparent kind but a refracting one takes it,** soft and lit particles among them: a soft particle fades
+    against the scene's distance before the volumes as after them, since the distance pass runs before both, per view.
+  - **Order:** the flagged batches keep their order among themselves (the host sorts its layers) and come before every
+    unflagged transparent batch, wherever they stand in the array. So flag together the see-through batches that lie on
+    one another: foam flagged on see-through water that isn't would draw under the water.
+  - **The pass** comes after the ambient occlusion, the reflections and the distance pass, as the transparent pass does,
+    and gives a batch what that pass gives it: the same target, depth test, pipelines and blocks, the soft particles'
+    distance, the lit particles' light, FSR 3's reactive mask.
+  - **Frames that draw no volumes** (none set, `QUALITY_OFF`, an empty frame, `FALLBACK_EMPTY`, a view that isn't
+    perspective; renders into targets; the cascades' debug views): the bit changes nothing, to the byte, in the
+    batches' order. With two views, a view without volumes draws its flagged batches so; a frame whose views let in no
+    flagged batch draws no extra pass.
+  - **Refused** (the presents fail with `BTBH_GPU_INVALID_ARGUMENT`, naming the batch), volumes set or not: a batch the
+    opaque pass draws (as `IN_VOLUMES` there), a refracting batch (`REFRACT`), and the bit with `IN_VOLUMES`
+    (contradictory). **The prewarms drop it** from such a batch and prewarm it as without it (as 0.21.0's prewarms do
+    the prepass bit), so a prewarm template may keep it on every kind (the presents still refuse it there).
+  - **No new pipeline:** the pass draws with the transparent pass's targets and the batch's own pipelines; a prewarm
+    without the bit covers frames with it.
+
+#### The frame
+
+- **One more render pass,** on frames that draw volumes and have a flagged batch in a view that draws them: the scene
+  colour, depth and stencil (and under FSR 3 the reactive mask) loaded and stored once more, and the depth taken from
+  attachment to sampled and back once more for the apply, which samples the depth and so can't share the pass. The
+  target is the one the apply reads and blends into, at every tier and in each view.
+- **FSR 3's reactive mask:** the flagged batches' pass clears and marks it, the apply loads it (it cleared it before)
+  and adds its marks, and the transparent pass loads it; every writer keeps the strongest, so the mask is the frame's
+  with the batches unflagged, to the byte.
+- **Split views:** each view draws its flagged batches clipped to its half in the new pass, and each view's apply then
+  fogs its half as before (each pixel takes one view's volumes). A view that draws no volumes draws its flagged batches
+  after the apply, in their order.
+- **Runs:** the bit is out of the run key's shared part (as the prepass bit: it changes nothing a pass binds or
+  pushes), so without the split a flagged batch continues its unflagged twin's run; the geometry passes compare it in
+  a view that draws its flagged batches apart, so flagged and unflagged batches never share a run across the split.
+- **The cost log:** the new pass is in the transparent group (each view's part with two views). The split before the
+  apply is left out on such frames, since the new pass's own split closes the distance pass's piece with it, so a frame
+  of one view has as many pieces as before; two views have one more (the new pass's split between them).
+- **The slot caches:** the new pass is a pass of the geometry loop and starts each view with every cache empty (the
+  world-detail table, the cover, the lift, the lit particles' block, the run, the batch), with the bound pipeline and
+  buffers reset per pass, as the transparent pass after the apply does; `pushed_table`-style stale pushes can't cross it.
+
+#### Tests
+
+- **`btbh_gpu_scene_order_test`:** what may carry the bit (14 transparent kinds), what may not (opaque, refracting,
+  `IN_VOLUMES`), bit 5 its own, and the run key: the shared key ignores it, the geometry passes' key compares it only
+  in a view that draws its flagged batches apart.
+- **`btbh_gpu_volumes_smoke`** (layers 2 cm over the ground: sand, grass lit with the scene shader, a multiplied
+  scorch mark, added foam and an unflagged see-through quad; half a unit up, a soft unlit veil):
+  - without volumes drawn (none, `OFF`, `EMPTY`, orthographic, split, a render into a target) the flagged frame is the
+    unflagged one to the byte, in its order;
+  - with them (`LOW`, `HIGH`, `ANALYTIC`) every pixel is the frame of the layers without volumes times `T` plus `S` at
+    the ground's depth, from the CPU reference, where the same layers unflagged miss it;
+  - the order: flagged layers keep theirs and draw before an unflagged one wherever it stands, which lies over them;
+  - the veil (an unlit soft particle floating over the floor): fogged at the floor's depth with its fade, at `LOW` and
+    `ANALYTIC`, one view and two, each frame drawn right after one that left the smoke's plate's distance in the
+    texture, so a stale distance would show;
+  - split views: an angled line (every pixel one view's apply), two cameras each half against its own grid, and a view
+    without volumes beside one with them (its half is the unflagged frame to the byte);
+  - refraction, which copies the picture after both transparent passes: an identity refraction over the layers shows
+    them fogged, one view and two;
+  - FSR 3's reactive mask is the unflagged frame's to the byte while the pictures differ;
+  - the refusals and the prewarm dropping the bit; runs under `BTBH_GPU_SCENE_RUNS=verify`; a prewarm without the bit
+    makes what one with it does, and the flagged frames after either make nothing.
+- **`btbh_gpu_scene_flags_smoke`:** its unknown-`flags2` loop knows bit 5 (the present refuses it on that opaque
+  batch, the prewarm drops it).
+- **Swift:** two source probes (`GPUWindowProbeTests`) follow the resolve's new condition (`first_transparent_step`);
+  they still hold that it runs once, before the transparent pass.
+- **Each check fails without its part of the change:** with the core mutated (no pass before the apply; the apply
+  clearing the reactive mask again; the distance pass after the new pass; a view without volumes parting its batches
+  too), the fogging, the reactive-mask, the veil's and the mixed views' checks fail.
+- **`btbh_gpu_volumes_bench`:** `BTBH_VOLUMES_BENCH_LAYERS=<n>[,pair]` adds ground layers; `pair` draws them flagged
+  in the "on" configurations and unflagged in the "off" ones, the volumes on in both.
+
+#### Measured
+
+This PC (RTX 3070 Ti, Vulkan), under the perf lock with the GPU idle and no other build, test or game running;
+`btbh_gpu_volumes_bench` with the full setting and `BTBH_VOLUMES_BENCH_LAYERS=24,pair` (24 see-through ground layers,
+18 units square, overlapping: sand, lit grass, multiplied scorch), 24 rounds of 8 frames; the paired difference, the
+layers flagged less unflagged (median, ms; two runs, and a third of 48 rounds at 4K High):
+
+| Setting | One view | Split | Frame, one view |
+| --- | --- | --- | --- |
+| `LOW`, the Deck preset (960 x 600 to 1280 x 800, FSR 1) | -0.001, -0.005 | -0.009, 0.003 | 2.68 |
+| `HIGH`, 4K High (2560 x 1440 to 3840 x 2160, FSR 3) | 0.021, 0.037, 0.029 | 0.011, 0.009, 0.006 | 9.2-9.4 |
+
+The extra pass costs nothing measurable at the Deck preset and about 0.03 ms at 4K High with one view (the 10th to
+90th percentiles of the paired rounds reach about -0.09 to 0.15 ms). A tile-based GPU (Apple's) pays the extra load
+and store of the targets in bandwidth; not measured.
+
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `b993c824` (later commits change tests, comments and docs
+only):
+`check.ps1` 59/59; identity against the 0.16.0 build's images in four modes (plain, shared meshes, no runs, runs
+verified), the same four through `present_views`, and plain and verified with the cost log and its pass frames on: 421
+images each, 0 px different, 0 run-verify mismatches; the views smoke in the four modes; the volumes smoke also under
+`BTBH_GPU_SCENE_RUNS=verify` (0 mismatches) and under the cost log with pass frames. The Swift suite, once its two
+probes followed (`662f106a`): 306 tests (2 skipped, 0 failures). Shader bytes: no shader source or build rule changes,
+and all 333 files match a 0.21.0 build's but the three FSR 3 `.msl` files that change on every build. clang 19.1.5 (the
+Swift toolchain's) `-Wall -Wextra -Wpedantic -Werror`, natively and with `__APPLE__`: the four touched C tests clean.
+Not run: macOS, Linux.
+
 ## [0.21.0] — 2026-11-29
 
 0.21.0: HDR phase 2 from the owner's first Steam Machine run, and Be The Bullet Hell v2's asks after 0.20.0. **HDR**

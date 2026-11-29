@@ -3233,7 +3233,8 @@ static void check_refusals(SmokeWindow *smoke) {
     /* 0.12.0: flags2's bits 1 to 7 are unknown (present and prewarm); its bit 0 alone is taken. 0.18.0: bits 2 and 3
        are RFC 0020's cover (btbh_gpu_scene_cover_smoke), so 1 and 4 to 7 stay unknown. 0.20.0: bit 4 is RFC 0016's
        depth prepass (btbh_gpu_scene_prepass_smoke), so 1 and 5 to 7 stay unknown (bit 1, IN_VOLUMES, is refused on this
-       opaque batch). */
+       opaque batch). 0.21.x: bit 5 is RFC 0019's BEFORE_VOLUMES (btbh_gpu_volumes_smoke): the present refuses it on
+       this opaque batch too, and the prewarm drops it there, as the prepass's bit where it can't apply. */
     for (uint32_t bit = 1u; bit < 8u; ++bit) {
 #if defined(BTBH_GPU_SCENE_HAS_COVER)
         if (bit == 2u || bit == 3u) {
@@ -3245,6 +3246,11 @@ static void check_refusals(SmokeWindow *smoke) {
             continue;
         }
 #endif
+#if defined(BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES)
+        const bool dropped_by_prewarm = bit == 5u;
+#else
+        const bool dropped_by_prewarm = false;
+#endif
         build_scene(smoke, &options, &scene);
         scene.batches[1].flags2 = (uint8_t)((1u << bit) | BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
         assert(render_scene(smoke, &scene, BTBH_GPU_INVALID_ARGUMENT, &report) == NULL);
@@ -3254,7 +3260,7 @@ static void check_refusals(SmokeWindow *smoke) {
             shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
             shader_paths[8], shader_paths[9], shader_paths[10],
             SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE, &scene.lighting, &scene.post, scene.batches, scene.count,
-            &prewarm_report) == BTBH_GPU_INVALID_ARGUMENT);
+            &prewarm_report) == (dropped_by_prewarm ? BTBH_GPU_OK : BTBH_GPU_INVALID_ARGUMENT));
     }
     build_scene(smoke, &options, &scene);
     scene.batches[1].flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK;
