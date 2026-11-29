@@ -32,7 +32,8 @@ and macro, and take the three new shaders from `CMakeLists.txt`'s list.
     apart where their planes meet, and two walls whose headings part by 75 degrees or more, as at a building's corner),
     with its own Fresnel, intensity and roughness fade. A pixel that no texel matches takes no reflection (nothing
     bleeds across a silhouette). The half-size targets are read through a point sampler at texel centres, and a texel
-    counts as traced only where its depth mark is below 0, so a NaN reads as untraced.
+    counts as traced only where its depth mark is a finite negative, tested on its bits, so a NaN or an infinity reads
+    as untraced on every backend whatever its fast math assumes.
   - The three are `production_ssao_resolve.frag.hlsl` with `BTBH_SSR_PASS` 1, 2 and 3; the resolve's own compiled
     bytes are unchanged.
 - With the SSAO (`ssao_enabled` 1, or the cascades' contact AO) the resolve still runs, laying the occlusion with no
@@ -74,7 +75,13 @@ and macro, and take the three new shaders from `CMakeLists.txt`'s list.
 - **Thin reflected things** (poles, railings) are found by a quarter of the rays and may break up (decision 10).
 - **Creases under 60 degrees** between two glossy walls (and a gentle ramp against the street) aren't parted by class
   (60-75 degrees in part): their planes meet along the crease, so a pixel or two by it may take the other face's
-  reflection.
+  reflection. At any corner, a 2 x 2 block straddling it averages to a heading between the two faces, which matches
+  both, so the second face may take the first face's reflection in a column a pixel wide (about half the time, by where
+  the corner falls in the blocks); a fix needs four normal reads a block, which cost the passes 6 % when they kept the
+  class to a view's half. A strong normal map can turn a pixel's own heading 75 degrees from its block's, and the pixel
+  may then take no reflection (its own class matches no texel).
+- **Beyond 60,000 render units** a glossy surface takes no reflection: the stored depth is clamped to 6e4 (the half
+  floats' range), so a farther pixel matches no texel.
 - **Classes by the line between views, at the background and at a target view's rect:** a block's class is one
   bilinear read of its four pixels' normals, so a block across the line between views averages in the other view's
   (holes or odd weights in a column a pixel or two wide by the line, inside 0.16.1's fade; none on v2's split down the

@@ -712,10 +712,14 @@ from the text above, and why:
       (1,080) take none of the blue; with the old rule 149 took more than 3 levels of it (up to 14).
     - **Two walls part at a building's corner** by a loose heading term, `saturate((dot(a.xz, b.xz) - 0.26) / 0.24)` for
       two walls' classes (1 within 60 degrees, 0 from 75): their planes meet along the crease, so the depth weight alone
-      let a pixel or two take the other face's reflection. A normal map's wobble doesn't trip it (the classes are block
-      averages, snapped), and the smoke's wall-foot and street checks are unchanged. The review's 45-60 degrees parted
-      more of the frame bench's walls, whose normal map is random noise (holes below). Creases under 60 degrees, and a
-      ramp against the street, still aren't parted (Known); no smoke case has a crease.
+      let a pixel or two take the other face's reflection. A normal map's wobble doesn't trip it between blocks (their
+      classes are averages, snapped), though a pixel's own heading against its block's can trip on a strong normal map
+      (the pixel then takes its own flat normal and no texel); and a 2 x 2 block straddling the corner itself averages
+      to a heading between the faces, which matches both, so the second face may take the first face's reflection in a
+      column a pixel wide, about half the time (a fix costs the four normal reads that the class-read item below
+      measured; Known). The smoke's wall-foot and street checks are unchanged. The review's 45-60 degrees parted more of
+      the frame bench's walls, whose normal map is random noise (holes below). Creases under 60 degrees, and a ramp
+      against the street, still aren't parted (Known); no smoke case has a crease.
     - **Orthographic views weigh by the distance from the near plane.** `view_depth` (1 / |w|) is 1 everywhere under an
       orthographic projection, so every depth weight was 1 and a glossy car roof would take the street's texels. When
       `inverse_view_projection`'s last row is (0, 0, 0, w), the passes take the depth-buffer value times the depth range
@@ -732,8 +736,11 @@ from the text above, and why:
       targets), so a texel is read at its centre exactly whatever a GPU's sub-texel rounding: no neighbour's depth, and
       no "nothing traced" mark, mixes in. Not `Load`: the passes keep the resolve's seven sampled slots, which SDL GPU
       binds as texture-sampler pairs on every backend. The stored depth is clamped to 1e-4-6e4 (a traced mark, and
-      within the half floats' range near a plane's horizon), and a texel counts as traced only where `a < 0`, so a NaN
-      reads as untraced; the denoise writes an untraced texel as the clear.
+      within the half floats' range near a plane's horizon; a glossy surface farther than 6e4 render units then matches
+      no texel and takes no reflection, Known), and a texel counts as traced only where `a` is a finite negative, tested
+      on its bits (`ssr_traced`: `asuint(a) - 0x80000001 < 0x7f7fffff`), so a NaN or an infinity reads as untraced
+      whatever a backend's fast math assumes (Metal's may fold the float test `!(a < 0)` to `a >= 0`); the denoise
+      writes an untraced texel as the clear.
     - **Class reads by the line between views: documented, not clamped.** The review's fix (a block within 1.5 render
       pixels of the line averaging only its own-side, non-background pixels, `2c9eecc7`) cost the passes about 0.03 ms
       at 4K High (6 %) in frames of one view too, though none of their pixels took it: with it they took 0.513 ms,
