@@ -9,9 +9,14 @@
  *   so the penumbra spans many) and at the default 2048. Every PCF frame must lie within MAX_LEVELS of the tent's in
  *   every channel of every texel and within MEAN_LEVELS on average over the texels and channels, and the shadow must
  *   be there (MIN_SHADOW_TEXELS darker than without the cube). Printed: the largest and mean difference and the texels
- *   that differ.
+ *   that differ (that radius 1 gives the same bytes here is printed, not asserted).
+ * - Which path draws, whatever the device's filtering: with a test-only zero map at slot 8
+ *   (btbh_gpu_scene_set_shadow_compare_test: every comparison tap fails), TENT's frame stays its own and TENT_PCF's is
+ *   the frame of a sun fully shadowed (a blocker drawn into the sun's map only), lit and unlit slab, 4 and 9 taps; the
+ *   switch's 1 and 0 move the frames over. An inverted branch fails here.
  * - The debug switch BTBH_GPU_SCENE_SHADOW_PCF: "1" draws a TENT lighting as TENT_PCF and leaves SOFT, "0" draws
- *   TENT_PCF as TENT, any other value nothing (each frame to the byte the one it stands for).
+ *   TENT_PCF as TENT, any other value nothing, a trailing CR and LF ignored (each frame to the byte the one it stands
+ *   for).
  * - The refusal: a filter of BTBH_GPU_SCENE_SHADOW_FILTER_COUNT (3) or 255 fails the present, the render into a target
  *   and the prewarm with BTBH_GPU_INVALID_ARGUMENT, as the lighting's other out-of-range values do, and the window
  *   presents with TENT_PCF after them.
@@ -513,6 +518,117 @@ static void check_setting(SmokeWindow *smoke, uint32_t map_size, float softness,
     free(tent_again);
 }
 
+/* The scene with a 40 x 40 slab at y = 4, between it and the sun, drawn into the sun's map only (scene visibility 0):
+   every receiver in view lies in its shadow, so the frame is the scene with its sun fully shadowed. */
+static uint8_t *blocked_picture(SmokeWindow *smoke, const SmokeScene *scene, const BTBHGPUSceneLighting *lighting) {
+    float instances[3][24];
+    memcpy(instances, scene->instances, sizeof(scene->instances));
+    const float slate[4] = {0.6f, 0.65f, 0.7f, 1.0f};
+    instance(instances[2], 0.0f, 4.0f, 0.0f, 40.0f, 0.1f, 40.0f, slate);
+    const BTBHGPUSceneGeometryBatch batches[3] = {
+        scene->batches[0],
+        scene->batches[1],
+        cube_batch(smoke->cube, 2u, 1u),
+    };
+    const uint8_t scene_visibility[3] = {1u, 1u, 0u};
+    const uint8_t shadow_visibility[3] = {1u, 1u, 1u};
+    const BTBHGPUScenePost post = smoke_post();
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target(
+        smoke->window,
+        smoke->picture,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT,
+        PICTURE_SIZE,
+        PICTURE_SIZE,
+        scene->camera.view_projection,
+        scene->camera.right,
+        scene->camera.up,
+        scene->camera.position,
+        lighting,
+        &post,
+        &instances[0][0],
+        3u,
+        3u,
+        batches,
+        scene_visibility,
+        shadow_visibility,
+        3u,
+        20u, 24u, 30u, 255u,
+        &report
+    );
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "blocked picture: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    return read_texture(smoke->window, smoke->picture);
+}
+
+/* Which path draws (the review's M1), whatever the device's filtering: with the test's zero map at slot 8
+   (btbh_gpu_scene_set_shadow_compare_test: every comparison tap fails), TENT's frame is its frame without it (TENT never
+   reads slot 8), and TENT_PCF's is the fully shadowed frame (the taps drew, at the lit and at the unlit call site); with
+   BTBH_GPU_SCENE_SHADOW_PCF=1 TENT's frame turns fully shadowed, with =0 TENT_PCF's is TENT's again. At 4 and 9 taps. An
+   inverted branch, or a C mapping that sends TENT through the taps, fails here. */
+static void check_paths(SmokeWindow *smoke) {
+    SDL_Environment *environment = SDL_GetEnvironment();
+    assert(btbh_gpu_window_scene_set_directional_shadow_size(smoke->window, 256u, 256u) == 1u);
+    const size_t bytes = (size_t)PICTURE_SIZE * PICTURE_SIZE * 4u;
+    const uint32_t texels = PICTURE_SIZE * PICTURE_SIZE;
+    static const float softnesses[2] = {1.0f, 2.0f};
+    for (uint32_t unlit = 0u; unlit <= 1u; ++unlit) {
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            const SmokeScene scene = smoke_scene(smoke, unlit != 0u);
+            const BTBHGPUSceneLighting tent_lighting = smoke_lighting(BTBH_GPU_SCENE_SHADOW_FILTER_TENT, softnesses[index]);
+            const BTBHGPUSceneLighting pcf_lighting =
+                smoke_lighting(BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF, softnesses[index]);
+            uint8_t *tent = picture(smoke, &scene, &tent_lighting, true);
+            uint8_t *blocked = blocked_picture(smoke, &scene, &tent_lighting);
+            /* (The fully shadowed frame is another picture: most of the slab in view darkens.) */
+            uint32_t darkened = 0u;
+            for (uint32_t texel = 0u; texel < texels; ++texel) {
+                int lit = 0;
+                int shaded = 0;
+                for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                    lit += tent[texel * 4u + channel];
+                    shaded += blocked[texel * 4u + channel];
+                }
+                darkened += lit > shaded + 24 ? 1u : 0u;
+            }
+            assert(darkened >= 4000u);
+            assert(btbh_gpu_scene_set_shadow_compare_test(smoke->window, true));
+            uint8_t *tent_zero = picture(smoke, &scene, &tent_lighting, true);
+            uint8_t *pcf_zero = picture(smoke, &scene, &pcf_lighting, true);
+            assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_SHADOW_PCF", "1", true));
+            uint8_t *tent_zero_on = picture(smoke, &scene, &tent_lighting, true);
+            assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_SHADOW_PCF", "0", true));
+            uint8_t *pcf_zero_off = picture(smoke, &scene, &pcf_lighting, true);
+            assert(SDL_UnsetEnvironmentVariable(environment, "BTBH_GPU_SCENE_SHADOW_PCF"));
+            assert(btbh_gpu_scene_set_shadow_compare_test(smoke->window, false));
+            assert(memcmp(tent_zero, tent, bytes) == 0);
+            assert(memcmp(pcf_zero, blocked, bytes) == 0);
+            assert(memcmp(tent_zero_on, blocked, bytes) == 0);
+            assert(memcmp(pcf_zero_off, tent, bytes) == 0);
+            printf(
+                "paths, %s slab, softness %.0f (%u taps): with every comparison failing TENT's frame is unchanged and "
+                "TENT_PCF's fully shadowed (%u texels darker than TENT's); the switch's 1 and 0 move them over\n",
+                unlit != 0u ? "unlit" : "lit",
+                (double)softnesses[index],
+                index == 0u ? 4u : 9u,
+                darkened
+            );
+            (void)fflush(stdout);
+            free(tent);
+            free(blocked);
+            free(tent_zero);
+            free(pcf_zero);
+            free(tent_zero_on);
+            free(pcf_zero_off);
+        }
+    }
+}
+
 /* The debug switch BTBH_GPU_SCENE_SHADOW_PCF: "1" draws a TENT lighting as TENT_PCF, "0" a TENT_PCF one as TENT, to the
    byte; SOFT, and a value other than "0" and "1", stay as asked. */
 static void check_switch(SmokeWindow *smoke) {
@@ -535,7 +651,12 @@ static void check_switch(SmokeWindow *smoke) {
     assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_SHADOW_PCF", "yes", true));
     uint8_t *tent_other = picture(smoke, &scene, &tent_lighting, true);
     uint8_t *pcf_other = picture(smoke, &scene, &pcf_lighting, true);
+    /* (A value from an environment file written with CRLF: the trailing CR and LF don't count.) */
+    assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_SHADOW_PCF", "1\r\n", true));
+    uint8_t *tent_crlf = picture(smoke, &scene, &tent_lighting, true);
     assert(SDL_UnsetEnvironmentVariable(environment, "BTBH_GPU_SCENE_SHADOW_PCF"));
+    assert(memcmp(tent_crlf, pcf, bytes) == 0);
+    free(tent_crlf);
     assert(memcmp(tent_on, pcf, bytes) == 0);
     assert(memcmp(soft_on, soft, bytes) == 0);
     assert(memcmp(pcf_off, tent, bytes) == 0);
@@ -847,6 +968,7 @@ int main(void) {
               "not told apart here)"
             : ""
     );
+    check_paths(&smoke);
     check_switch(&smoke);
     check_refusals(&smoke);
     close_window(&smoke);

@@ -169,6 +169,15 @@ typedef struct BTBHGPUSceneFragmentUniforms {
        read (and draws TENT). Pushed with the rest of the shadow block, only while the frame's shadows are on. */
     float shadow_filter_controls[4];
 } BTBHGPUSceneFragmentUniforms;
+/* The block's layout is the shaders' MaterialPBR, word for word: the new word where production_model.frag.hlsl reads it,
+   and the whole under SDL's 4 KiB uniform section (MAX_UBO_SECTION_SIZE, the range Vulkan binds), past which a shadowed
+   shader would read outside what is bound. */
+_Static_assert(
+    offsetof(BTBHGPUSceneFragmentUniforms, shadow_filter_controls) == 3152u &&
+        sizeof(BTBHGPUSceneFragmentUniforms) == 3168u,
+    "the scene fragment block: shadow_filter_controls at 3152, 3168 bytes in all"
+);
+_Static_assert(sizeof(BTBHGPUSceneFragmentUniforms) <= 4096u, "the scene fragment block stays within 4 KiB");
 
 /* RFC 0007: where an SDF terrain's dig mask lies (production_dig_mask.hlsli); zero for a batch without one. */
 typedef struct BTBHGPUSceneDigMaskUniforms {
@@ -10292,6 +10301,72 @@ void btbh_gpu_scene_set_prepass_test_offset(float clip_x) {
     btbh_gpu_scene_prepass_test_clip_offset = clip_x;
 }
 
+/* 0.23.0, test-only (btbh_gpu_internal.h): a 4 x 4 depth texture cleared to 0, which the scene pass binds at the model
+   shaders' slot 8 (the sun map's comparison binding, which SOFT and TENT_PCF read) in place of the sun map while it is
+   set; NULL, the default, binds the sun map. With it every comparison tap fails, so a frame drawn through the taps is
+   fully shadowed and one drawn through TENT's gathers (slot 5) is unchanged: btbh_gpu_scene_shadow_pcf_smoke tells
+   which path drew. The device it was made on, for its release. */
+static SDL_GPUTexture *btbh_gpu_scene_compare_test_texture;
+static SDL_GPUDevice *btbh_gpu_scene_compare_test_device;
+
+bool btbh_gpu_scene_set_shadow_compare_test(BTBHGPUWindow *window, bool zero_map) {
+    if (btbh_gpu_scene_compare_test_texture != NULL) {
+        SDL_ReleaseGPUTexture(btbh_gpu_scene_compare_test_device, btbh_gpu_scene_compare_test_texture);
+        btbh_gpu_scene_compare_test_texture = NULL;
+        btbh_gpu_scene_compare_test_device = NULL;
+    }
+    if (!zero_map) {
+        return true;
+    }
+    if (window == NULL || window->device == NULL || window->device->gpu == NULL) {
+        return false;
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    SDL_GPUTextureCreateInfo info;
+    SDL_zero(info);
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    info.width = 4u;
+    info.height = 4u;
+    info.layer_count_or_depth = 1u;
+    info.num_levels = 1u;
+    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture *texture = SDL_CreateGPUTexture(device, &info);
+    if (texture == NULL) {
+        return false;
+    }
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    if (command == NULL) {
+        SDL_ReleaseGPUTexture(device, texture);
+        return false;
+    }
+    SDL_GPUDepthStencilTargetInfo depth;
+    SDL_zero(depth);
+    depth.texture = texture;
+    depth.clear_depth = 0.0f;
+    depth.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth.store_op = SDL_GPU_STOREOP_STORE;
+    depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, NULL, 0u, &depth);
+    if (pass != NULL) {
+        SDL_EndGPURenderPass(pass);
+    }
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    const bool cleared = pass != NULL && fence != NULL && SDL_WaitForGPUFences(device, true, &fence, 1u);
+    if (fence != NULL) {
+        SDL_ReleaseGPUFence(device, fence);
+    }
+    if (!cleared) {
+        SDL_ReleaseGPUTexture(device, texture);
+        return false;
+    }
+    btbh_gpu_scene_compare_test_texture = texture;
+    btbh_gpu_scene_compare_test_device = device;
+    return true;
+}
+
 /* RFC 0016: whether a batch draws in the depth prepass (and then at LESS_EQUAL in the opaque pass) this frame: it has
    the bit, and BTBH_GPU_SCENE_PREPASS doesn't ignore it. The present refuses, and (since 0.21.0) the prewarms drop the
    bit from, the batches the prepass can't draw (btbh_gpu_scene_prepass_problem), so such a batch is opaque, static,
@@ -11590,34 +11665,58 @@ static bool btbh_gpu_scene_volume_empty_skip(BTBHGPUSceneRuntime *runtime) {
     return runtime->volumes.empty_skip == 1;
 }
 
-/* 0.23.0: BTBH_GPU_SCENE_SHADOW_PCF, a debug switch read with SDL_getenv once a present or prewarm (to try
-   BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF on a device without changing the host): "1" draws the sun's tent through the
-   comparison taps where the lighting asks for TENT, "0" through the gathers where it asks for TENT_PCF. SOFT stays
-   SOFT, and unset, empty or any other value leaves the lighting's filter. Said once a process on stderr (as the cost
-   log's lines, which a host's log pipe takes), the first frame or prewarm the switch changes a filter. A filter out of
-   range was refused before this (btbh_gpu_scene_lighting_valid). */
-static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested) {
-    static SDL_AtomicInt said;
+/* 0.23.0: BTBH_GPU_SCENE_SHADOW_PCF, a debug switch read with SDL_getenv once a present, render into a target or
+   prewarm (to try BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF on a device without changing the host). Its value is taken
+   without trailing spaces, tabs, CRs and LFs (an environment file written with CRLF): "1" draws the sun's tent through
+   the comparison taps where the lighting asks for TENT, "0" through the gathers where it asks for TENT_PCF; SOFT stays
+   SOFT, and any other value is ignored. While it is set (not empty), a line on stdout, as the cost log's lines, says its
+   value, whether it is taken, the lighting's filter and what the frame draws, the sun's shadow off included; again
+   when one of those changes, at most 8 times a process. A filter out of range was refused before this
+   (btbh_gpu_scene_lighting_valid). */
+static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested, bool sun_shadow) {
+    static const char *const names[BTBH_GPU_SCENE_SHADOW_FILTER_COUNT] = {"TENT", "SOFT", "TENT_PCF"};
+    /* The last state said, plus 1 (0: none yet), and the lines said. */
+    static SDL_AtomicInt said_state;
+    static SDL_AtomicInt said_count;
     const char *value = SDL_getenv("BTBH_GPU_SCENE_SHADOW_PCF");
+    if (value == NULL || value[0] == '\0') {
+        return requested;
+    }
+    size_t length = strlen(value);
+    while (length > 0u && (value[length - 1u] == ' ' || value[length - 1u] == '\t' || value[length - 1u] == '\r' ||
+                           value[length - 1u] == '\n')) {
+        length -= 1u;
+    }
+    /* 1 forces TENT_PCF over TENT, 2 TENT over TENT_PCF, 0 not taken. */
+    const int taken = length == 1u && value[0] == '1' ? 1 : (length == 1u && value[0] == '0' ? 2 : 0);
     uint8_t filter = requested;
-    if (value != NULL && strcmp(value, "1") == 0 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT) {
+    if (taken == 1 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT) {
         filter = (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF;
-    } else if (value != NULL && strcmp(value, "0") == 0 &&
-               requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF) {
+    } else if (taken == 2 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF) {
         filter = (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT;
     }
-    if (filter != requested && SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+    const int state = 1 + taken + 3 * ((int)requested + 3 * ((int)filter + 3 * (sun_shadow ? 1 : 0)));
+    if (SDL_SetAtomicInt(&said_state, state) != state && SDL_AddAtomicInt(&said_count, 1) < 8) {
+        const char *draws = !sun_shadow
+            ? "the sun's shadow is off, so neither tent draws"
+            : (filter == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_SOFT
+                ? "the soft filter draws, which the switch leaves"
+                : (filter == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF
+                    ? "the sun's tent draws through the comparison taps (TENT_PCF)"
+                    : "the sun's tent draws through the gathers (TENT)"));
         (void)fprintf(
-            stderr,
-            "BTBH_GPU_SCENE_SHADOW_PCF=%s: the sun's tent draws %s, in place of the lighting's "
-            "directional_shadow_filter %u (said once)\n",
+            stdout,
+            "BTBH_GPU_SCENE_SHADOW_PCF=%.*s: %s; the lighting asks for %s, %s%s (said when this changes, at most 8 "
+            "times a process)\n",
+            (int)(length < 32u ? length : 32u),
             value,
-            filter == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF
-                ? "through the comparison taps (BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF)"
-                : "through the gathers (BTBH_GPU_SCENE_SHADOW_FILTER_TENT)",
-            (unsigned)requested
+            taken == 1 ? "taken, TENT_PCF in place of TENT"
+                : (taken == 2 ? "taken, TENT in place of TENT_PCF" : "not 0 or 1, ignored"),
+            names[requested],
+            draws,
+            sun_shadow && filter != requested ? " instead" : ""
         );
-        (void)fflush(stderr);
+        (void)fflush(stdout);
     }
     return filter;
 }
@@ -11955,7 +12054,7 @@ static bool btbh_gpu_scene_prepare_frame(
             : (strcmp(prepass_debug, "2") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION
                 : BTBH_GPU_SCENE_PREPASS_DEBUG_OFF)));
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
-    setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter);
+    setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
     return true;
 }
 
@@ -16960,8 +17059,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     samplers[7].sampler =
                         runtime->directional_shadow_sampler;
                     /* The primary map again, through the comparison sampler (the soft sun shadow filter's taps, and
-                       since 0.23.0 BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF's). */
-                    samplers[8].texture = view_frame->sun_map;
+                       since 0.23.0 BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF's); a test's zero map in its place
+                       (btbh_gpu_scene_set_shadow_compare_test, NULL but in btbh_gpu_scene_shadow_pcf_smoke). */
+                    samplers[8].texture = btbh_gpu_scene_compare_test_texture != NULL
+                        ? btbh_gpu_scene_compare_test_texture
+                        : view_frame->sun_map;
                     samplers[8].sampler =
                         runtime->directional_shadow_compare_sampler;
                     if (omni_shadows_active) {

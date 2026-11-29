@@ -648,6 +648,14 @@ const char *btbh_gpu_scene_before_volumes_problem(const BTBHGPUSceneGeometryBatc
    BTBH_DEBUG_PREPASS=2 the erosion; nothing else sets it. Not thread-safe, not in the public header. */
 void btbh_gpu_scene_set_prepass_test_offset(float clip_x);
 
+/* 0.23.0, test-only (btbh_gpu_scene.c): with zero_map, makes a 4 x 4 depth texture on the window's device, cleared to
+   0, and binds it at the model shaders' slot 8 (the sun map's comparison binding: SOFT's and TENT_PCF's taps) in every
+   scene pass, of every window on that device, until a call without zero_map releases it. Every comparison tap then
+   fails: a frame drawn through the taps is fully shadowed, one drawn through TENT's gathers (slot 5) unchanged, so
+   btbh_gpu_scene_shadow_pcf_smoke proves which path drew. False when the texture can't be made or cleared (nothing
+   set). Not thread-safe, not in the public header. */
+bool btbh_gpu_scene_set_shadow_compare_test(BTBHGPUWindow *window, bool zero_map);
+
 /* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL
    (also NULL for a batch without the bit): drawn in the transparent or refraction pass, depth_compare other than LESS,
    a stencil, alpha_cutoff above 0, dug_by, the DISSOLVE or SHATTER surface, an animated model. */

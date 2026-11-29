@@ -1098,9 +1098,9 @@ float tent_shadow_visibility_4x4(
 // bilinear weights times its pair's weight are then each texel's own tent weight, and the taps' 2D weights the
 // products, so the result is the tent's, normalization and depth bias included, up to the hardware's sub-texel
 // filtering precision. A radius of 2 texels or less (softness up to 1) reaches 4 texels a side: 2 x 2 taps; up to 3, 6
-// texels: 3 x 3 (the four of the narrow case and five more). The radius is the frame's, so the choice is a uniform
-// branch. Diagnosed on Be The Bullet Hell v2's Adreno 650, where the tent's 16 gathers cost most of its Low preset's
-// main pass (branch diag/adreno-main-pass).
+// texels: 3 x 3 (the four taps below, on the wide case's first two pairs, and five more). The radius is the frame's, so
+// the choice is a uniform branch. Diagnosed on Be The Bullet Hell v2's Adreno 650, where the tent's 16 gathers cost most
+// of its Low preset's main pass (branch diag/adreno-main-pass).
 float3 tent_pcf_axis_weights(float3 texel_index, float position, float radius)
 {
     return saturate(1.0f - abs(texel_index - position) / radius);
