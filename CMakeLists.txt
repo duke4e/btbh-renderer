@@ -1869,7 +1869,10 @@ if(BTBH_BUILD_GPU_SPIKE)
             PRIVATE
                 SDL_MAIN_HANDLED
                 BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                # RFC 0021 (0.20.0): BTBH_FRAME_BENCH_DUMP's read-back, through the core's internal header.
+                BTBH_FRAME_BENCH_INTERNAL=1
         )
+        target_include_directories(btbh_gpu_frame_bench PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu")
         target_link_libraries(
             btbh_gpu_frame_bench
             PRIVATE
