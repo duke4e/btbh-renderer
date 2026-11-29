@@ -9,7 +9,8 @@
 //   float4x4 volume_inverse_view_projection; float4 volume_camera_cap (xyz the camera, w the opacity cap);
 //   float4 volume_range (near, far, since 0.19.1 the global medium's start and ramp);
 //   float4 volume_global_albedo_density; float4 volume_global_emission_g;
-//   float4 volume_height (density, base, falloff, 1 with GLOBAL_UNLIT); float4 volume_scales (x the sky's);
+//   float4 volume_height (density, base, falloff, 1 with GLOBAL_UNLIT); float4 volume_scales (x the sky's, since 0.20.0
+//   y the global medium's own cap: 0 without);
 //   VolumeField volume_fields[2]; float4 volume_sun_direction_energy; float4 volume_sun_color; float4 volume_sky;
 //   uint4 volume_controls (x the noise octaves).
 
@@ -109,8 +110,28 @@ VolumeAnalyticRay volume_analytic_ray(float3 ray_point, float z)
     return ray;
 }
 
+// (Since 0.20.0, BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL) the segment where the global medium (optical depth
+// tau_g, its light colour_g: tau_g times its flat colour) passes its own cap and the fields (tau_r, colour_r) take
+// none, the media evenly mixed along the ray as the tier takes their colours: the global medium's light as without the
+// cap, scaled by cap / its opacity; the fields' seen through the global medium's own transmittance held at 1 - cap from
+// where it gets there; T = e^(-tau_r) (1 - cap). btbh_volume_analytic_global_capped is the reference.
+float4 volume_analytic_global_capped(float tau_g, float tau_r, float3 colour_g, float3 colour_r, float cap)
+{
+    const float total = tau_g + tau_r;
+    const float reach = -log(1.0f - cap) / tau_g;
+    const float front = reach * volume_ramp_shares(reach * total).x;
+    const float back = volume_ramp_shares((1.0f - reach) * tau_r).x;
+    const float through = front + (1.0f - cap) * exp(-reach * tau_r) * (1.0f - reach) * back;
+    const float scale_g = cap / (1.0f - exp(-tau_g));
+    const float opacity_all = 1.0f - exp(-total);
+    const float transmittance = exp(-tau_r) * (1.0f - cap);
+    const float3 scattered = opacity_all * colour_g / total * scale_g + colour_r * through;
+    return float4(min(scattered, VOLUME_LIGHT_LIMIT * (1.0f - transmittance)), transmittance);
+}
+
 // (S rgb, T) on the ray from view depth near to `z` (capped at far), the opacity capped: each medium's colour flat (its
-// emission, plus when lit its albedo times the sky and the unshadowed sun through its phase).
+// emission, plus when lit its albedo times the sky and the unshadowed sun through its phase). Since 0.20.0 the global
+// medium takes its own cap (volume_scales.y) where it passes it; short of it the segment is the one without it.
 float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
 {
     if (!ray.valid)
@@ -160,6 +181,7 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
         sun_length > 0.00000001f ? volume_sun_direction_energy.xyz / sun_length : float3(0.0f, -1.0f, 0.0f);
     const float sun_cos = dot(sun_travel, -ray.direction);
     float3 colour = 0.0f;
+    float3 medium_colours[3];
     [unroll]
     for (uint medium = 0u; medium < 3u; ++medium)
     {
@@ -181,6 +203,17 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
             medium_colour += albedo * light;
         }
         colour += optical[medium] * medium_colour;
+        medium_colours[medium] = medium_colour;
+    }
+    // (Since 0.20.0: the global medium's own cap, volume_scales.y, where its own opacity passes it.)
+    [branch]
+    if (volume_scales.y > 0.0f)
+    {
+        if (1.0f - exp(-optical[0]) > volume_scales.y)
+        {
+            return volume_analytic_global_capped(optical[0], optical[1] + optical[2], optical[0] * medium_colours[0],
+                optical[1] * medium_colours[1] + optical[2] * medium_colours[2], volume_scales.y);
+        }
     }
     const float transmittance = exp(-total);
     // (Since 0.19.1 at most VOLUME_LIGHT_LIMIT a unit of opacity, so that the target stays finite.)

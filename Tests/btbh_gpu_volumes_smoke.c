@@ -50,6 +50,11 @@
  *   scale byte for byte against its albedo; PREWARM_IN_VOLUMES; with BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS, the new
  *   fields at 0 against older volume shaders, to the byte. After the review: the light's limit keeps a picture lit
  *   past half float's range finite.
+ * - The global medium's own cap (0.20.0, BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL): the grid case with it at LOW
+ *   and HIGH (the variants' froxels, shares and capped columns against the CPU reference, the picture), ANALYTIC and
+ *   the IN_VOLUMES quads; the global medium alone capped as maximum_opacity alone caps it, a field alone not capped to
+ *   the byte, the flag at 0 and 1 drawing the plain frames; the composite's capped fog at the screen's centre at LOW,
+ *   HIGH and ANALYTIC; its prewarm; a shader directory without a variant fails a frame that needs it, naming it.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -760,6 +765,10 @@ static BTBHGPUSceneVolume volume_of(uint8_t shape, float x, float y, float z, fl
 /* (0.19.1) the global medium's start and ramp every grid_case takes (0: none, as before). */
 static uint8_t case_global_start = 0u;
 static uint8_t case_global_ramp = 0u;
+/* (0.20.0) more volumes flags (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL) and the maximum_opacity every grid_case
+   takes (0: none, as before). */
+static uint8_t case_extra_flags = 0u;
+static float case_maximum_opacity = 0.0f;
 
 typedef struct GridCase {
     BTBHGPUSceneVolume list[CASE_VOLUMES];
@@ -801,7 +810,8 @@ static void grid_case(GridCase *grid, const FieldTexture *current, const FieldTe
     list[6] = volume_of(BTBH_GPU_SCENE_VOLUME_ELLIPSOID, 40.0f, 1.0f, 40.0f, 1.0f);
     BTBHGPUSceneVolumes *volumes = &grid->volumes;
     volumes->quality = quality;
-    volumes->flags = no_temporal ? BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL : 0u;
+    volumes->flags = (uint8_t)((no_temporal ? BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL : 0u) | case_extra_flags);
+    volumes->maximum_opacity = case_maximum_opacity;
     volumes->near_distance = 2.0f;
     volumes->far_distance = 24.0f;
     volumes->slice_curve = 0.5f;
@@ -921,7 +931,9 @@ static float sun_clear(const float p[3]) {
 }
 
 /* Every froxel of view `view` against btbh_volume_froxel on the blocks the frame packed; then every column's integration
-   against btbh_volume_integrate_column on the froxels read back. Returns the grid (read back). */
+   against btbh_volume_integrate_column on the froxels read back. Returns the grid (read back). (0.20.0) With the
+   global medium capping on its own the frame ran the variants: the froxels against btbh_volume_froxel_global_cap, its
+   share against the visibility's g, the columns against btbh_volume_integrate_column_global_cap. */
 static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, SunVisibility visibility,
     const char *name) {
     const BTBHVolumeFroxelUniforms *u = NULL;
@@ -934,6 +946,15 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
     fields->fields = u->fields;
     Grid grid = read_grid(smoke, view);
     assert(grid.size[0] == u->grid[0] && grid.size[1] == u->grid[1] && grid.size[2] == u->grid[2]);
+    const bool global_cap = btbh_volume_global_cap(&smoke->window->volumes) > 0.0f;
+    float *shares_read = NULL;
+    if (global_cap) {
+        SDL_GPUTexture *texture = btbh_gpu_window_scene_volume_visibility(smoke->window, view);
+        assert(texture != NULL);
+        shares_read = read_unorm(smoke->window, texture, grid.size[0], grid.size[1], grid.size[2]);
+    }
+    Errors shares = {0.0, 0u, 0u};
+    uint32_t shared = 0u;
     Errors light = {0.0, 0u, 0u};
     Errors extinction = {0.0, 0u, 0u};
     Errors emission = {0.0, 0u, 0u};
@@ -952,8 +973,16 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
                 }
                 float history[4];
                 float emitted[4];
-                btbh_volume_froxel(u, records, i, j, k, sun, field_read, fields, history, emitted);
                 const size_t at = texel_index(grid.size, i, j, k);
+                if (global_cap) {
+                    float share = 0.0f;
+                    btbh_volume_froxel_global_cap(u, records, i, j, k, sun, field_read, fields, history, emitted,
+                        &share);
+                    compare_value(&shares, shares_read[at + 1u], share, 0.0f, 0.6f / 255.0f, 1.0f);
+                    shared += share > 0.0f ? 1u : 0u;
+                } else {
+                    btbh_volume_froxel(u, records, i, j, k, sun, field_read, fields, history, emitted);
+                }
                 for (int channel = 0; channel < 3; ++channel) {
                     compare_value(&light, grid.scatter[at + (size_t)channel], history[channel], 0.02f, 3.0e-4f, 0.05f);
                     compare_value(&emission, grid.emission[at + (size_t)channel], emitted[channel], 0.02f, 3.0e-4f,
@@ -972,15 +1001,26 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
     float *emission_column = malloc(column_size * sizeof(float));
     float *integrated_column = malloc(column_size * sizeof(float));
     float *local_column = malloc(column_size * sizeof(float));
-    assert(history_column != NULL && emission_column != NULL && integrated_column != NULL && local_column != NULL);
+    float *visibility_column = malloc(column_size * sizeof(float));
+    assert(history_column != NULL && emission_column != NULL && integrated_column != NULL && local_column != NULL &&
+        visibility_column != NULL);
     for (uint32_t j = 0u; j < grid.size[1]; ++j) {
         for (uint32_t i = 0u; i < grid.size[0]; ++i) {
             for (uint32_t k = 0u; k < grid.size[2]; ++k) {
                 memcpy(&history_column[k * 4u], &grid.scatter[texel_index(grid.size, i, j, k)], 4u * sizeof(float));
                 memcpy(&emission_column[k * 4u], &grid.emission[texel_index(grid.size, i, j, k)], 4u * sizeof(float));
+                if (global_cap) {
+                    memcpy(&visibility_column[k * 4u], &shares_read[texel_index(grid.size, i, j, k)],
+                        4u * sizeof(float));
+                }
             }
-            btbh_volume_integrate_column(integrate, i, j, history_column, emission_column, 4u, integrated_column,
-                local_column);
+            if (global_cap) {
+                btbh_volume_integrate_column_global_cap(integrate, i, j, history_column, emission_column,
+                    visibility_column, 4u, integrated_column, local_column);
+            } else {
+                btbh_volume_integrate_column(integrate, i, j, history_column, emission_column, 4u, integrated_column,
+                    local_column);
+            }
             for (uint32_t k = 0u; k < grid.size[2]; ++k) {
                 const size_t at = texel_index(grid.size, i, j, k);
                 for (int channel = 0; channel < 4; ++channel) {
@@ -995,6 +1035,13 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
     free(emission_column);
     free(integrated_column);
     free(local_column);
+    free(visibility_column);
+    free(shares_read);
+    if (global_cap) {
+        printf("%s: the global medium's share in %u froxels, worst %.2f of a level (%u outliers of %u)\n", name, shared,
+            shares.worst, shares.outliers, shares.compared);
+        assert(shared > 0u && shares.outliers <= shares.compared / 500u);
+    }
     printf("%s: grid %ux%ux%u, %u records, %u froxels with a medium; froxels' light worst %.2f of the tolerance (%u "
            "outliers of %u), extinction %.2f (%u), emission %.2f (%u); integration %.2f (%u of %u); %u near the "
            "shadow's edge skipped\n",
@@ -3252,7 +3299,9 @@ static void check_asks_prewarm(BTBHGPUDevice *device) {
 
 /* (BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS=<a shader directory of 0.19.0's volume shaders>: the new fields at 0 draw the
    frames those shaders draw, to the byte: the grid case at LOW and HIGH, ANALYTIC, and the IN_VOLUMES quads at LOW and
-   ANALYTIC, each on two fresh windows, one per shader set. Not run otherwise.) */
+   ANALYTIC, each on two fresh windows, one per shader set. Since 0.20.0 the same five again with maximum_opacity 0.25
+   (capping every medium: no BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL), against an older build's shaders. Not run
+   otherwise.) */
 static void check_asks_reference_shaders(BTBHGPUDevice *device) {
     const char *directory = SDL_getenv("BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS");
     if (directory == NULL || directory[0] == '\0') {
@@ -3265,7 +3314,7 @@ static void check_asks_reference_shaders(BTBHGPUDevice *device) {
         BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
         BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
     };
-    uint8_t *frames[2][5];
+    uint8_t *frames[2][10];
     for (uint32_t which = 0u; which < 2u; ++which) {
         SmokeWindow smoke = open_window(device, which == 0u ? "BTBH volumes smoke (shaders)" :
             "BTBH volumes smoke (reference shaders)");
@@ -3273,14 +3322,16 @@ static void check_asks_reference_shaders(BTBHGPUDevice *device) {
         field_create(&smoke, &field, 40.0f, 44.0f, 14.0f);
         InScene scene;
         in_scene_create(&smoke, &scene);
-        for (uint32_t index = 0u; index < 5u; ++index) {
+        for (uint32_t index = 0u; index < 10u; ++index) {
             GridCase grid;
-            grid_case(&grid, &field, NULL, qualities[index], true);
+            case_maximum_opacity = index >= 5u ? 0.25f : 0.0f;
+            grid_case(&grid, &field, NULL, qualities[index % 5u], true);
+            case_maximum_opacity = 0.0f;
             set_volumes(&smoke, &grid.volumes);
             Params params = params_default();
             params.shaders = which == 0u ? &shaders : &reference;
             params.local_lights = true;
-            if (index >= 3u) {
+            if (index % 5u >= 3u) {
                 params.extra_batches = scene.batches;
                 params.extra_instances = &scene.instances[0][0];
                 params.extra_count = IN_QUADS;
@@ -3294,26 +3345,423 @@ static void check_asks_reference_shaders(BTBHGPUDevice *device) {
         close_window(&smoke);
     }
     uint32_t differ = 0u;
-    for (uint32_t index = 0u; index < 5u; ++index) {
-        differ += differing_pixels(frames[0][index], frames[1][index]);
+    uint32_t capped_differ = 0u;
+    for (uint32_t index = 0u; index < 10u; ++index) {
+        const uint32_t count = differing_pixels(frames[0][index], frames[1][index]);
+        differ += index < 5u ? count : 0u;
+        capped_differ += index >= 5u ? count : 0u;
         free(frames[0][index]);
         free(frames[1][index]);
     }
     printf("reference shaders: 5 frames (grid LOW and HIGH, ANALYTIC, IN_VOLUMES quads at LOW and ANALYTIC) with the "
-           "new fields at 0 against %s's shaders: %u pixels differ\n", directory, differ);
-    assert(differ == 0u);
+           "new fields at 0 against %s's shaders: %u pixels differ; the same 5 with maximum_opacity 0.25: %u\n",
+        directory, differ, capped_differ);
+    assert(differ == 0u && capped_differ == 0u);
+}
+
+/* ---- 0.20.0: the global medium's own cap (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL) ---- */
+
+#define SMOKE_GLOBAL_CAP 0.25f
+
+/* A setting of the global medium (uniform and height fog, lit) and, or, a textureless field everywhere read along the
+   view (lit, warm: it passes the cap where it is thick), with the volumes' flags and maximum_opacity given. */
+static BTBHGPUSceneVolumes cap_setting(uint8_t quality, bool global, bool field, uint8_t flags, float maximum_opacity) {
+    BTBHGPUSceneVolumes volumes;
+    memset(&volumes, 0, sizeof(volumes));
+    volumes.quality = quality;
+    volumes.flags = (uint8_t)(BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | flags);
+    volumes.near_distance = 2.0f;
+    volumes.far_distance = 24.0f;
+    volumes.slice_curve = 0.5f;
+    volumes.maximum_opacity = maximum_opacity;
+    if (global) {
+        volumes.global_albedo[0] = 0.8f;
+        volumes.global_albedo[1] = 0.85f;
+        volumes.global_albedo[2] = 0.9f;
+        volumes.global_density = 0.06f;
+        volumes.global_phase_g = 0.2f;
+        volumes.height_density = 0.15f;
+        volumes.height_base = 0.5f;
+        volumes.height_falloff = 1.2f;
+    }
+    if (field) {
+        BTBHGPUSceneVolumeField *slab = &volumes.fields[0];
+        slab->bottom = -1.0f;
+        slab->top = 1.0f;
+        slab->top_softness = 0.6f;
+        slab->density = 0.9f;
+        slab->profile_exponent = 1.0f;
+        slab->albedo[0] = 0.9f;
+        slab->albedo[1] = 0.5f;
+        slab->albedo[2] = 0.3f;
+        slab->phase_g = -0.2f;
+        slab->emission[0] = 0.05f;
+        slab->emission[1] = 0.02f;
+        slab->emission[2] = 0.01f;
+        slab->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    }
+    return volumes;
+}
+
+/* One frame of a setting: its 8-bit frame and its HDR picture. */
+static uint8_t *cap_frame(SmokeWindow *smoke, const BTBHGPUSceneVolumes *volumes, float **picture) {
+    set_volumes(smoke, volumes);
+    Params params = params_default();
+    params.local_lights = true;
+    BTBHGPUSceneReport report;
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    *picture = read_hdr(smoke);
+    return frame;
+}
+
+/* The largest difference between two HDR pictures, and how many values differ by more than a tolerance. */
+static float picture_difference(const float *a, const float *b, float tolerance, uint32_t *beyond) {
+    float largest = 0.0f;
+    *beyond = 0u;
+    for (size_t index = 0u; index < (size_t)WIDTH * HEIGHT * 4u; index += 4u) {
+        for (size_t channel = 0u; channel < 3u; ++channel) {
+            const float difference = fabsf(a[index + channel] - b[index + channel]);
+            largest = difference > largest ? difference : largest;
+            *beyond += difference > tolerance ? 1u : 0u;
+        }
+    }
+    return largest;
+}
+
+/* The lazy creation log's entries (read once: the read drains it) naming the volumes, those a prewarm covers, and
+   those naming the global-cap variants (their shaders and pipelines). */
+static uint32_t global_cap_entries(BTBHGPUWindow *window, uint32_t *volume_made, uint32_t *volume_covered) {
+    BTBHGPULazyCreationEntry entries[64];
+    uint32_t found = 0u;
+    uint32_t made = 0u;
+    uint32_t covered = 0u;
+    for (;;) {
+        uint32_t count = 0u;
+        assert(btbh_gpu_window_lazy_creation_report(window, entries, 64u, &count) == BTBH_GPU_OK);
+        for (uint32_t index = 0u; index < count; ++index) {
+            found += strstr(entries[index].name, "global_cap") != NULL ? 1u : 0u;
+            if (strstr(entries[index].name, "volume") != NULL) {
+                made += 1u;
+                covered += entries[index].prewarm_covers != 0u ? 1u : 0u;
+            }
+        }
+        if (count < 64u) {
+            break;
+        }
+    }
+    if (volume_made != NULL) {
+        *volume_made = made;
+    }
+    if (volume_covered != NULL) {
+        *volume_covered = covered;
+    }
+    return found;
+}
+
+/* The grid case with the flag and maximum_opacity 0.25 (its global medium passes the cap, its fog of war, slab and
+   volumes do too, uncapped): at LOW and HIGH every froxel of the variant (the global medium's share in the visibility's
+   g, the folded source) and every column's capped integration against the CPU reference, and the picture against the
+   grid read as the apply reads it (cap 1); the analytic tier's picture; the IN_VOLUMES quads at LOW and ANALYTIC. Then
+   the global medium capped and a field not, at LOW and ANALYTIC: the global medium alone with the flag draws what
+   maximum_opacity alone draws of it, and is capped; a field alone with the flag draws the frame of maximum_opacity 0 to
+   the byte, where maximum_opacity alone would cap it; the flag with maximum_opacity 0 or 1 draws the plain frames on
+   the plain passes. */
+static void check_global_cap(BTBHGPUDevice *device, SmokeWindow *smoke, FieldTexture *current,
+    FieldTexture *previous) {
+    Params params = params_default();
+    params.local_lights = true;
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    FieldContext fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.textures[0][0] = current;
+    fields.textures[0][1] = previous;
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    case_extra_flags = BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+    case_maximum_opacity = SMOKE_GLOBAL_CAP;
+    static const uint8_t grid_qualities[2] = {BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH};
+    static const char *const grid_names[2][2] = {
+        {"global cap, grid (LOW)", "global cap, apply (LOW)"}, {"global cap, grid (HIGH)", "global cap, apply (HIGH)"},
+    };
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        GridCase grid;
+        grid_case(&grid, current, previous, grid_qualities[index], true);
+        set_volumes(smoke, &grid.volumes);
+        frame = frame_pixels(smoke, &params, &report);
+        float *picture = read_hdr(smoke);
+        free(frame);
+        const BTBHVolumeFroxelUniforms *u = NULL;
+        const BTBHVolumeIntegrateUniforms *integrate = NULL;
+        const BTBHVolumeApplyUniforms *apply = NULL;
+        const BTBHVolumeAnalyticUniforms *analytic = NULL;
+        const BTBHVolumeRecord *records = NULL;
+        btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+        assert(apply->depth[3] == 1.0f && integrate->depth[3] == SMOKE_GLOBAL_CAP);
+        Grid read = check_grid(smoke, 0u, &fields, sun_clear, grid_names[index][0]);
+        check_apply(smoke, opaque, picture, &read, &camera, 0u, 0u, WIDTH, &fields, grid_names[index][1]);
+        free_grid(&read);
+        free(picture);
+    }
+    {
+        GridCase grid;
+        grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true);
+        set_volumes(smoke, &grid.volumes);
+        frame = frame_pixels(smoke, &params, &report);
+        float *picture = read_hdr(smoke);
+        free(frame);
+        const BTBHVolumeFroxelUniforms *u = NULL;
+        const BTBHVolumeIntegrateUniforms *integrate = NULL;
+        const BTBHVolumeApplyUniforms *apply = NULL;
+        const BTBHVolumeAnalyticUniforms *analytic = NULL;
+        const BTBHVolumeRecord *records = NULL;
+        btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+        assert(analytic->scales[1] == SMOKE_GLOBAL_CAP && analytic->camera_position[3] == 1.0f);
+        check_apply(smoke, opaque, picture, NULL, &camera, 0u, 0u, WIDTH, &fields, "global cap, analytic");
+        free(picture);
+    }
+    InScene scene;
+    in_scene_create(smoke, &scene);
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW,
+        "global cap, in volumes (LOW)");
+    check_in_quality(smoke, &scene, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
+        "global cap, in volumes (ANALYTIC)");
+    in_scene_destroy(&scene);
+    case_extra_flags = 0u;
+    case_maximum_opacity = 0.0f;
+    free(opaque);
+
+    /* The global medium capped, a field not. */
+    static const uint8_t qualities[2] = {BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC};
+    static const char *const quality_names[2] = {"LOW", "ANALYTIC"};
+    const uint8_t flag = BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+    for (uint32_t q = 0u; q < 2u; ++q) {
+        const uint8_t quality = qualities[q];
+        /* The global medium alone: with the flag as maximum_opacity alone (the old cap on everything); capped. */
+        BTBHGPUSceneVolumes setting = cap_setting(quality, true, false, flag, SMOKE_GLOBAL_CAP);
+        float *with = NULL;
+        free(cap_frame(smoke, &setting, &with));
+        setting = cap_setting(quality, true, false, 0u, SMOKE_GLOBAL_CAP);
+        float *old_cap = NULL;
+        free(cap_frame(smoke, &setting, &old_cap));
+        setting = cap_setting(quality, true, false, 0u, 0.0f);
+        float *uncapped = NULL;
+        free(cap_frame(smoke, &setting, &uncapped));
+        uint32_t beyond = 0u;
+        const float alone_difference = picture_difference(with, old_cap, 0.004f, &beyond);
+        assert(beyond == 0u);
+        uint32_t engaged = 0u;
+        const float alone_cut = picture_difference(with, uncapped, 0.02f, &engaged);
+        assert(engaged > (WIDTH * HEIGHT) / 20u);
+        free(with);
+        free(old_cap);
+        free(uncapped);
+        /* A field alone: with the flag the frame of maximum_opacity 0, to the byte; maximum_opacity alone caps it. */
+        setting = cap_setting(quality, false, true, flag, SMOKE_GLOBAL_CAP);
+        uint8_t *field_with = cap_frame(smoke, &setting, &with);
+        setting = cap_setting(quality, false, true, 0u, 0.0f);
+        uint8_t *field_uncapped = cap_frame(smoke, &setting, &uncapped);
+        setting = cap_setting(quality, false, true, 0u, SMOKE_GLOBAL_CAP);
+        uint8_t *field_old_cap = cap_frame(smoke, &setting, &old_cap);
+        const uint32_t field_differ = differing_pixels(field_with, field_uncapped);
+        const bool field_same = memcmp(with, uncapped, (size_t)WIDTH * HEIGHT * 4u * sizeof(float)) == 0;
+        const uint32_t field_cut = differing_pixels(field_with, field_old_cap);
+        assert(field_differ == 0u && field_same);
+        assert(field_cut > (WIDTH * HEIGHT) / 20u);
+        free(field_with);
+        free(field_uncapped);
+        free(field_old_cap);
+        free(with);
+        free(uncapped);
+        free(old_cap);
+        /* The flag with maximum_opacity 0 or 1 caps nothing: the plain frames, to the byte, on the plain passes (on a
+           fresh window, its log on: no variant made). */
+        SmokeWindow fresh = open_window(device, "BTBH volumes smoke (global cap at 0 and 1)");
+        btbh_gpu_window_set_lazy_creation_log_enabled(fresh.window, 1u);
+        uint32_t plain_differ = 0u;
+        for (uint32_t which = 0u; which < 2u; ++which) {
+            const float maximum = which == 0u ? 0.0f : 1.0f;
+            setting = cap_setting(quality, true, true, flag, maximum);
+            uint8_t *a = cap_frame(&fresh, &setting, &with);
+            setting = cap_setting(quality, true, true, 0u, maximum);
+            uint8_t *b = cap_frame(&fresh, &setting, &uncapped);
+            plain_differ += differing_pixels(a, b);
+            assert(memcmp(with, uncapped, (size_t)WIDTH * HEIGHT * 4u * sizeof(float)) == 0);
+            free(a);
+            free(b);
+            free(with);
+            free(uncapped);
+        }
+        assert(plain_differ == 0u);
+        const uint32_t variants = global_cap_entries(fresh.window, NULL, NULL);
+        set_volumes(&fresh, NULL);
+        close_window(&fresh);
+        printf("global cap (%s): the global medium alone draws as maximum_opacity alone (largest difference %.4f), "
+               "capped (%u values cut by over 0.02, by up to %.3f); a field alone draws as maximum_opacity 0 (%u "
+               "pixels differ, the picture %s), where maximum_opacity alone cuts %u pixels; the flag at 0 and 1 draws "
+               "the plain frames (%u pixels differ) and made %u variants\n",
+            quality_names[q], (double)alone_difference, engaged, (double)alone_cut, field_differ,
+            field_same ? "the same" : "different", field_cut, plain_differ, variants);
+        assert(variants == 0u);
+    }
+    set_volumes(smoke, NULL);
+}
+
+/* Composite parity on the GPU: the 0.19.1 recipe (start 32 of 255 of far 24, the ramp reaching far, global_density
+   2 ramp density^2) with the flag and maximum_opacity = fog_maximum_opacity 0.45, unlit in the fog's colour, even
+   slices, at fog densities 0.04, 0.08, 0.12 and 0.2 (the last two capped at the ground the axis meets): the four
+   pixels round the screen's centre (on the view's axis, 11.3 deep) against the composite's capped fog over the opaque
+   picture, at LOW, HIGH and ANALYTIC. */
+static void check_global_cap_parity(SmokeWindow *smoke) {
+    Params params = params_default();
+    BTBHGPUSceneReport report;
+    set_volumes(smoke, NULL);
+    uint8_t *frame = frame_pixels(smoke, &params, &report);
+    float *opaque = read_hdr(smoke);
+    free(frame);
+    const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+    const float fog_colour[3] = {0.6f, 0.65f, 0.72f};
+    const float fog_cap = 0.45f;
+    const uint8_t start_byte = 32u;
+    const float far_distance = 24.0f;
+    const float start = far_distance * (float)start_byte / 255.0f;
+    const float ramp = far_distance * (float)(255u - start_byte) / 255.0f;
+    static const float densities[4] = {0.04f, 0.08f, 0.12f, 0.2f};
+    static const uint8_t qualities[3] = {
+        BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
+    };
+    static const char *const names[3] = {"LOW", "HIGH", "ANALYTIC"};
+    double worst[3] = {0.0, 0.0, 0.0};
+    uint32_t capped = 0u;
+    for (uint32_t q = 0u; q < 3u; ++q) {
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            BTBHGPUSceneVolumes volumes;
+            memset(&volumes, 0, sizeof(volumes));
+            volumes.quality = qualities[q];
+            volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
+                BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+            volumes.near_distance = 0.5f;
+            volumes.far_distance = far_distance;
+            volumes.maximum_opacity = fog_cap;
+            volumes.global_start = start_byte;
+            volumes.global_ramp = (uint8_t)(255u - start_byte);
+            volumes.global_density = 2.0f * ramp * densities[d] * densities[d];
+            memcpy(volumes.global_emission, fog_colour, sizeof(fog_colour));
+            set_volumes(smoke, &volumes);
+            frame = frame_pixels(smoke, &params, &report);
+            float *picture = read_hdr(smoke);
+            free(frame);
+            for (uint32_t y = HEIGHT / 2u - 1u; y <= HEIGHT / 2u; ++y) {
+                for (uint32_t x = WIDTH / 2u - 1u; x <= WIDTH / 2u; ++x) {
+                    float point[3];
+                    float z = 0.0f;
+                    assert(ground_hit(&camera, (float)x + 0.5f, (float)y + 0.5f, point, &z));
+                    const double t = (z - start) * densities[d];
+                    double amount = 1.0 - exp(-t * t);
+                    if (amount >= fog_cap) {
+                        amount = fog_cap;
+                        capped += q == 0u ? 1u : 0u;
+                    }
+                    const size_t at = ((size_t)y * WIDTH + x) * 4u;
+                    for (size_t channel = 0u; channel < 3u; ++channel) {
+                        const double expected = opaque[at + channel] * (1.0 - amount) + fog_colour[channel] * amount;
+                        const double error = fabs((double)picture[at + channel] - expected);
+                        worst[q] = error > worst[q] ? error : worst[q];
+                    }
+                }
+            }
+            free(picture);
+        }
+    }
+    printf("global cap, composite parity: the screen's centre against the composite's capped fog at 4 densities (%u of "
+           "16 pixels capped): LOW worst %.4f, HIGH %.4f, ANALYTIC %.4f\n", capped, worst[0], worst[1], worst[2]);
+    assert(capped == 8u);
+    assert(worst[0] < 0.004 && worst[1] < 0.004 && worst[2] < 0.002);
+    free(opaque);
+    set_volumes(smoke, NULL);
+}
+
+/* The prewarm of a global medium capping on its own: with the flag (LOW, the grid case at 0.25), after a prewarm the
+   first frames (one view, two views) make nothing of the volumes'; without one they make them, the two variants among
+   them, each one a prewarm covers. */
+static void check_global_cap_prewarm(BTBHGPUDevice *device) {
+    case_extra_flags = BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+    case_maximum_opacity = SMOKE_GLOBAL_CAP;
+    uint32_t variants[2] = {0u, 0u};
+    uint32_t made[2] = {0u, 0u};
+    uint32_t covered[2] = {0u, 0u};
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        SmokeWindow smoke = open_window(device, which == 0u ? "BTBH volumes smoke (global cap, prewarm)" :
+            "BTBH volumes smoke (global cap, no prewarm)");
+        FieldTexture field;
+        field_create(&smoke, &field, 40.0f, 44.0f, 14.0f);
+        GridCase grid;
+        grid_case(&grid, &field, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+        set_volumes(&smoke, &grid.volumes);
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+        Params params = params_default();
+        params.local_lights = true;
+        const ShaderSet *set = &shaders;
+        if (which == 0u) {
+            const BTBHGPUSceneLighting lighting = lighting_of(&params);
+            const BTBHGPUScenePost post = post_plain(BTBH_GPU_SCENE_UPSCALE_LINEAR);
+            const BTBHGPUSceneGeometryBatch batch = mesh_batch(smoke.ground, 0u);
+            BTBHGPUSceneReport report;
+            BTBHGPUSceneView views[2];
+            memset(views, 0, sizeof(views));
+            const SmokeCamera camera = camera_of(0.0f, WIDTH, HEIGHT, false);
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                memcpy(views[index].view_projection, camera.view_projection, sizeof(camera.view_projection));
+                memcpy(views[index].right, camera.right, sizeof(camera.right));
+                memcpy(views[index].up, camera.up, sizeof(camera.up));
+                memcpy(views[index].position, camera.position, sizeof(camera.position));
+                views[index].clip[0] = index == 0u ? -1.0f : 1.0f;
+                views[index].clip[2] = (index == 0u ? 0.5f : -0.5f) * (float)WIDTH;
+            }
+            assert(btbh_gpu_window_scene_prewarm(smoke.window, set->paths[0], set->paths[1], set->paths[2],
+                set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8],
+                set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post, &batch, 1u,
+                &report) == BTBH_GPU_OK);
+            assert(btbh_gpu_window_scene_prewarm_views(smoke.window, set->paths[0], set->paths[1], set->paths[2],
+                set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8],
+                set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, views, 2u, &lighting, &post,
+                &batch, 1u, &report) == BTBH_GPU_OK);
+            (void)global_cap_entries(smoke.window, NULL, NULL);
+        }
+        BTBHGPUSceneReport report;
+        uint8_t *frame = frame_pixels(&smoke, &params, &report);
+        free(frame);
+        params.split = true;
+        params.view1_offset = 2.0f;
+        frame = frame_pixels(&smoke, &params, &report);
+        free(frame);
+        variants[which] = global_cap_entries(smoke.window, &made[which], &covered[which]);
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
+        set_volumes(&smoke, NULL);
+        btbh_gpu_texture_destroy(field.texture);
+        close_window(&smoke);
+    }
+    case_extra_flags = 0u;
+    case_maximum_opacity = 0.0f;
+    printf("global cap, prewarm: the first frames after it made %u things of the volumes'; without it %u (%u a "
+           "prewarm covers), %u of them the variants\n", made[0], made[1], covered[1], variants[1]);
+    assert(made[0] == 0u && variants[0] == 0u && made[1] >= 6u && covered[1] == made[1] && variants[1] >= 2u);
 }
 
 typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
     uint32_t copied;
+    /* (0.20.0) the file left out (its name up to the extension). */
+    const char *skip;
 } ShaderCopy;
 
 static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char *dirname, const char *fname) {
     ShaderCopy *copy = (ShaderCopy *)userdata;
     (void)dirname;
-    if (strstr(fname, "production_volume_froxel.comp") != NULL) {
+    if (strstr(fname, copy->skip) != NULL) {
         return SDL_ENUM_CONTINUE;
     }
     char from[2300];
@@ -3367,6 +3815,7 @@ static void close_window(SmokeWindow *smoke) {
 static void check_missing_shader(BTBHGPUDevice *device) {
     ShaderCopy copy;
     memset(&copy, 0, sizeof(copy));
+    copy.skip = "production_volume_froxel.comp.";
     (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
     const char *base = SDL_GetPrefPath("btbh", "volumes-smoke");
     assert(base != NULL);
@@ -3393,8 +3842,44 @@ static void check_missing_shader(BTBHGPUDevice *device) {
     set_volumes(&smoke, &grid.volumes);
     frame = frame_pixels(&smoke, &params, &report);
     free(frame);
+    /* (0.20.0) A global medium capping on its own runs the variants alone: it draws without the plain froxel pass. */
+    case_extra_flags = BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+    case_maximum_opacity = 0.25f;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(&smoke, &grid.volumes);
+    frame = frame_pixels(&smoke, &params, &report);
+    free(frame);
     close_window(&smoke);
-    printf("missing shader: a frame with a grid fails naming production_volume_froxel.comp; ANALYTIC draws\n");
+    /* ... and fails without its integrate variant, naming it; the plain grid draws there. */
+    ShaderCopy variant;
+    memset(&variant, 0, sizeof(variant));
+    variant.skip = "production_volume_integrate_global_cap.comp.";
+    (void)snprintf(variant.from, sizeof(variant.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
+    const char *variant_base = SDL_GetPrefPath("btbh", "volumes-smoke-global-cap");
+    assert(variant_base != NULL);
+    (void)snprintf(variant.to, sizeof(variant.to), "%sshaders", variant_base);
+    SDL_free((void *)variant_base);
+    (void)SDL_CreateDirectory(variant.to);
+    assert(SDL_EnumerateDirectory(variant.from, copy_shader_file, &variant));
+    assert(variant.copied > 20u);
+    ShaderSet without_variant;
+    shader_set_in(&without_variant, variant.to);
+    SmokeWindow other = open_window(device, "BTBH volumes smoke (missing variant)");
+    params.shaders = &without_variant;
+    set_volumes(&other, &grid.volumes);
+    const BTBHGPUResult variant_result = present(&other, &params, &report);
+    assert(variant_result == BTBH_GPU_INVALID_ARGUMENT &&
+        strstr(report.message, "production_volume_integrate_global_cap.comp") != NULL);
+    case_extra_flags = 0u;
+    case_maximum_opacity = 0.0f;
+    grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(&other, &grid.volumes);
+    frame = frame_pixels(&other, &params, &report);
+    free(frame);
+    close_window(&other);
+    printf("missing shader: a frame with a grid fails naming production_volume_froxel.comp; ANALYTIC draws; a global "
+           "medium capping on its own draws without it and fails without production_volume_integrate_global_cap.comp, "
+           "naming it, where the plain grid draws\n");
 }
 
 static void check_fallbacks(BTBHGPUDevice *device, SmokeWindow *smoke) {
@@ -3504,6 +3989,9 @@ int main(void) {
     check_asks_light_limit(device, &a);
     check_asks_prewarm(device);
     check_asks_reference_shaders(device);
+    check_global_cap(device, &a, &current, &previous);
+    check_global_cap_parity(&a);
+    check_global_cap_prewarm(device);
     check_reactive(&b);
     check_setter(&a, &b, &current);
     check_fallbacks(device, &a);

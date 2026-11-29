@@ -7,6 +7,16 @@
 // scatter_output = (light scattered per unit extinction, extinction), emission_output = (emission per unit length, the
 // local volumes' extinction) and visibility_output.r. btbh_gpu_volumes.h's btbh_volume_froxel is the reference (for a
 // given visibility).
+//
+// (Since 0.20.0) production_volume_froxel_global_cap.comp is this source with BTBH_VOLUME_GLOBAL_CAP 1, the pass of a
+// setting whose global medium takes its own cap (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL): it also writes the
+// global medium's share of the extinction to visibility_output.g, and where that isn't 0 folds the emission into the
+// light and stores the global medium's source in emission_output.rgb (btbh_volume_froxel_global_cap is its reference).
+// Without the define this source is what it was, to the byte.
+
+#ifndef BTBH_VOLUME_GLOBAL_CAP
+#define BTBH_VOLUME_GLOBAL_CAP 0
+#endif
 
 #include "production_volume.hlsli"
 
@@ -173,6 +183,11 @@ struct VolumeMedium
     float phase_sum;
     float3 emission;
     float local_extinction;
+#if BTBH_VOLUME_GLOBAL_CAP
+    // The global medium's share of the extinction and of the emission.
+    float global_extinction;
+    float3 global_emission;
+#endif
 };
 
 void volume_medium_add(inout VolumeMedium medium, float sigma, float3 albedo, float g, float3 emission,
@@ -210,6 +225,10 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
     medium.phase_sum = 0.0f;
     medium.emission = 0.0f;
     medium.local_extinction = 0.0f;
+#if BTBH_VOLUME_GLOBAL_CAP
+    medium.global_extinction = 0.0f;
+    medium.global_emission = 0.0f;
+#endif
     const uint octaves = controls.y;
     const uint first = controls.x;
     const uint count = grid.w;
@@ -244,6 +263,13 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
     }
     volume_medium_add(medium, global * clear, global_albedo_density.xyz, global_emission_g.w,
         global_emission_g.xyz, 1.0f, global_lit, true);
+#if BTBH_VOLUME_GLOBAL_CAP
+    if (global * clear > 0.0f)
+    {
+        medium.global_extinction = global * clear;
+        medium.global_emission = global * clear * global_emission_g.xyz;
+    }
+#endif
     [unroll]
     for (uint field_index = 0u; field_index < 2u; ++field_index)
     {
@@ -466,6 +492,51 @@ float3 volume_lit(VolumeMedium medium, float3 p, float3 view, float sun_visibili
     return base * inverse + volume_ease_points(base_luminance, added * inverse);
 }
 
+#if BTBH_VOLUME_GLOBAL_CAP
+// The ease's factor on the point lights' light (volume_ease_points' scale; btbh_volume_ease_factor).
+float volume_ease_factor(float base_luminance, float3 added)
+{
+    const float ceiling = scales.z;
+    const float added_luminance = dot(added, float3(0.299f, 0.587f, 0.114f));
+    if (ceiling <= 0.0f || added_luminance <= 0.0001f)
+    {
+        return 1.0f;
+    }
+    const float room = max(ceiling - base_luminance, ceiling * 0.2f);
+    return room * (1.0f - exp(-added_luminance / room)) / added_luminance;
+}
+
+// volume_lit's light (lit, the same arithmetic), and the global medium's share of it (btbh_volume_lit_global): its
+// density times its albedo times every light the froxel takes, the point lights eased as the froxel's, over the
+// extinction; 0 when it is unlit or not in the froxel.
+void volume_lit_global(VolumeMedium medium, float3 p, float3 view, float sun_visibility, out float3 lit,
+    out float3 lit_global)
+{
+    lit = 0.0f;
+    lit_global = 0.0f;
+    if (!(medium.extinction > VOLUME_EMPTY) || !any(medium.scatter > 0.0f))
+    {
+        return;
+    }
+    const float g = medium.phase_weight > 0.0f ? medium.phase_sum / medium.phase_weight : 0.0f;
+    float3 sun_and_sky;
+    float3 lamps;
+    float3 points;
+    volume_light(p, view, g, sun_visibility, sun_and_sky, lamps, points);
+    const float3 base = medium.scatter * sun_and_sky + medium.scatter_local * lamps;
+    const float3 added = medium.scatter_local * points;
+    const float inverse = 1.0f / medium.extinction;
+    const float base_luminance = dot(base, float3(0.299f, 0.587f, 0.114f)) * inverse;
+    lit = base * inverse + volume_ease_points(base_luminance, added * inverse);
+    if ((controls.z & VOLUME_CONTROL_GLOBAL_UNLIT) == 0u && medium.global_extinction > 0.0f)
+    {
+        const float ease = volume_ease_factor(base_luminance, added * inverse);
+        const float3 s = medium.global_extinction * global_albedo_density.xyz;
+        lit_global = s * inverse * (sun_and_sky + lamps + points * ease);
+    }
+}
+#endif
+
 [numthreads(4, 4, 4)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -499,6 +570,40 @@ void main(uint3 id : SV_DispatchThreadID)
             }
         }
     }
+#if BTBH_VOLUME_GLOBAL_CAP
+    float3 lit = 0.0f;
+    float3 lit_global = 0.0f;
+    [branch]
+    if (medium.extinction > VOLUME_EMPTY && any(medium.scatter > 0.0f))
+    {
+        const float3 to_eye = camera_position.xyz - centre;
+        const float to_eye_length = length(to_eye);
+        const float3 view = to_eye_length > 0.000001f ? to_eye / to_eye_length : float3(0.0f, 1.0f, 0.0f);
+        volume_lit_global(medium, centre, view, visibility, lit, lit_global);
+    }
+    // The global medium's share of the extinction in 255ths (btbh_volume_global_share). Where it is 0 the froxel is
+    // stored as without the variant; where it isn't, scatter holds the whole source per unit extinction (the emission
+    // folded into the light) and emission the global medium's, the same for a froxel of the global medium alone.
+    const float3 stored_lit = min(lit, VOLUME_LIGHT_LIMIT);
+    float3 stored_scatter = stored_lit;
+    float3 stored_emission = medium.emission;
+    float share = 0.0f;
+    if (medium.global_extinction > 0.0f)
+    {
+        share = floor(saturate(medium.global_extinction / medium.extinction) * 255.0f + 0.5f) * (1.0f / 255.0f);
+    }
+    [branch]
+    if (share > 0.0f)
+    {
+        const float inverse = 1.0f / medium.extinction;
+        stored_scatter = min(stored_lit + medium.emission * inverse, VOLUME_LIGHT_LIMIT);
+        stored_emission = medium.global_extinction >= medium.extinction
+            ? stored_scatter
+            : min(min(lit_global, stored_lit) + medium.global_emission * inverse, VOLUME_LIGHT_LIMIT);
+    }
+    scatter_output[id] = float4(stored_scatter, medium.extinction);
+    emission_output[id] = float4(stored_emission, medium.local_extinction);
+#else
     float3 lit = 0.0f;
     [branch]
     if (medium.extinction > VOLUME_EMPTY && any(medium.scatter > 0.0f))
@@ -511,6 +616,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // (Since 0.19.1 within half float's range: a light scale can't write Inf into the grid.)
     scatter_output[id] = float4(min(lit, VOLUME_LIGHT_LIMIT), medium.extinction);
     emission_output[id] = float4(medium.emission, medium.local_extinction);
+#endif
     // The kept visibility dithered by half a level of RGBA8 (a hash of the froxel and the frame), so that a history
     // blended by a small temporal_blend reaches its value on average instead of stalling short of it by the rounding.
     float kept = visibility;
@@ -519,5 +625,9 @@ void main(uint3 id : SV_DispatchThreadID)
         const uint hash = volume_hash3(int3(id) + int3(controls.w, controls.w * 7u, controls.w * 13u));
         kept = saturate(visibility + ((float)(hash >> 8) * (1.0f / 16777216.0f) - 0.5f) * (1.0f / 255.0f));
     }
+#if BTBH_VOLUME_GLOBAL_CAP
+    visibility_output[id] = float4(kept, share, 0.0f, 1.0f);
+#else
     visibility_output[id] = float4(kept, 0.0f, 0.0f, 1.0f);
+#endif
 }

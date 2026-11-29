@@ -704,6 +704,10 @@ void btbh_gpu_window_scene_volume_blocks(
     const struct BTBHVolumeAnalyticUniforms **analytic,
     const struct BTBHVolumeRecord **records
 );
+/* RFC 0019 (since 0.20.0), for the smokes: the visibility texture (RGBA8) one view's last frame wrote: r the sun's
+   visibility, and from the froxel pass's global-cap variant g the global medium's share of each froxel's extinction
+   (btbh_volume_froxel_global_cap); NULL where the window's runtime hasn't made it. Read after a frame is drawn. */
+SDL_GPUTexture *btbh_gpu_window_scene_volume_visibility(BTBHGPUWindow *window, uint32_t view);
 /* RFC 0019 (since 0.19.1), for the smokes: the volume passes (each view's froxel and integrate passes, the apply or the
    analytic pass) the window's last frame encoded; 0 on a frame that drew none, an empty one included, and where the
    window has no runtime. */

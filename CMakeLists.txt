@@ -342,6 +342,10 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_particle_lit_2d_shadows_volumes.frag|fragment"
         "production_particle_lit_unshadowed_volumes.frag|fragment"
         "production_model_unlit_volumes.frag|fragment"
+        # The global medium's own cap (since 0.20.0, BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL): the froxel and
+        # integrate passes' sources with BTBH_VOLUME_GLOBAL_CAP.
+        "production_volume_froxel_global_cap.comp|compute"
+        "production_volume_integrate_global_cap.comp|compute"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -561,6 +565,20 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_apply.frag.hlsl"
+            )
+        endif()
+        if(_shader_name STREQUAL "production_volume_froxel_global_cap.comp")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_froxel.comp.hlsl"
+            )
+        endif()
+        if(_shader_name STREQUAL "production_volume_integrate_global_cap.comp")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_integrate.comp.hlsl"
             )
         endif()
         # RFC 0017: an HDR variant is its SDR source with BTBH_HDR_OUTPUT, and the HDR helpers.
