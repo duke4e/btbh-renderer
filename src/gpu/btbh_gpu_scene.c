@@ -12539,7 +12539,8 @@ static bool btbh_gpu_scene_encode_volume_grids(
     }
     const BTBHGPUSceneVolumes *setting = &window->volumes;
     /* (Since 0.20.0: a global medium capping on its own runs both passes' global-cap variants; the integrate pass's
-       also samples the visibility the froxel pass just wrote, whose g holds the global medium's share.) */
+       also samples the visibility the froxel pass just wrote, whose b marks the froxels holding the global medium and g
+       then the local volumes' share of the rest's extinction.) */
     const bool global_cap = btbh_volume_global_cap(setting) > 0.0f;
     SDL_GPUComputePipeline *froxel_pipeline =
         global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline;

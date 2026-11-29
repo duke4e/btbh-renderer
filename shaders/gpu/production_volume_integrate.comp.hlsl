@@ -9,7 +9,7 @@
 // (Since 0.20.0) production_volume_integrate_global_cap.comp is this source with BTBH_VOLUME_GLOBAL_CAP 1, the pass of
 // a setting whose global medium takes its own cap (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, the cap in depth.w):
 // it also reads the global-cap froxel pass's visibility (b 1 where a froxel holds the global medium, which then holds
-// its colour and extinction in emission and the local volumes' share of the extinction in g), keeps the global
+// its colour and extinction in emission and the local volumes' share of the rest's extinction in g), keeps the global
 // medium's own transmittance and light apart from the rest's down the column, and writes them combined with the global
 // medium's opacity capped and its light scaled by the share of its opacity seen through the rest that lies short of
 // the cap (btbh_volume_integrate_column_global_cap is its reference). Without the define this source is what it was,
@@ -27,7 +27,8 @@ SamplerState scatter_sampler : register(s0, space0);
 Texture3D<float4> emission_texture : register(t1, space0);
 SamplerState emission_sampler : register(s1, space0);
 #if BTBH_VOLUME_GLOBAL_CAP
-// The froxel pass's visibility this frame: b 1 where the froxel holds the global medium, g the local volumes' share.
+// The froxel pass's visibility this frame: b 1 where the froxel holds the global medium, g the local volumes' share of
+// the rest's extinction.
 Texture3D<float4> visibility_texture : register(t2, space0);
 SamplerState visibility_sampler : register(s2, space0);
 #endif
@@ -80,11 +81,11 @@ void main(uint3 id : SV_DispatchThreadID)
         const float step = (z1 - z0) * length_per_depth;
         const float sigma = scatter.a;
         // A froxel holding the global medium holds the whole source per unit extinction, and the global medium's colour
-        // and extinction; the local volumes' extinction is their share's (FSR 3's reactive mask alone).
+        // and extinction; the local volumes' extinction is their share of the rest's (FSR 3's reactive mask alone).
         const bool folded = visibility.b > 0.5f;
         const float sigma_g = folded ? min(emission.a, sigma) : 0.0f;
         const float sigma_r = sigma - sigma_g;
-        const float sigma_local = folded ? visibility.g * sigma : emission.a;
+        const float sigma_local = folded ? visibility.g * sigma_r : emission.a;
         const float3 source = folded ? sigma * scatter.rgb : sigma * scatter.rgb + emission.rgb;
         const float3 source_g = folded ? sigma_g * emission.rgb : 0.0f;
         const float3 source_r = max(source - source_g, 0.0f);
@@ -130,7 +131,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float capped_g = transmittance_g;
         if (opacity_g > cap && opacity_g > 0.000001f)
         {
-            scale = seen_haze > 0.0f ? seen_haze_capped / seen_haze : 1.0f;
+            scale = min(seen_haze_capped / max(seen_haze, 1.0e-30f), 1.0f);
             capped_g = floor_g;
         }
         const uint3 texel = uint3(id.xy, k);

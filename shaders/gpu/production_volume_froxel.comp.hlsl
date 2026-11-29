@@ -12,7 +12,8 @@
 // setting whose global medium takes its own cap (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL): where a froxel holds
 // the global medium it folds the emission into the light (scatter_output.rgb the whole source per unit extinction),
 // stores the global medium's colour (its source per unit of its own extinction) and extinction in emission_output, the
-// local volumes' share of the extinction in 255ths in visibility_output.g, and 1 in visibility_output.b
+// local volumes' share of the rest's extinction (the fields' and theirs) in 255ths in visibility_output.g, and 1 in
+// visibility_output.b
 // (btbh_volume_froxel_global_cap is its reference). Without the define this source is what it was, to the byte.
 
 #ifndef BTBH_VOLUME_GLOBAL_CAP
@@ -581,7 +582,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // Without the global medium the froxel is stored as without the variant. With it, scatter holds the whole source
     // per unit extinction (the emission folded into the light) and emission the global medium's colour (its source
     // per unit of its own extinction: the froxel's for a froxel of it alone) and its extinction; the local volumes'
-    // share of the extinction goes to the visibility's g in 255ths (btbh_volume_local_share), and its b says so.
+    // share of the rest's extinction goes to the visibility's g in 255ths (btbh_volume_local_share), and its b says so.
     const float3 stored_lit = min(lit, VOLUME_LIGHT_LIMIT);
     float3 stored_scatter = stored_lit;
     float4 stored_emission = float4(medium.emission, medium.local_extinction);
@@ -596,7 +597,10 @@ void main(uint3 id : SV_DispatchThreadID)
             ? stored_scatter
             : min(lit_global + global_emission_g.xyz, VOLUME_LIGHT_LIMIT);
         stored_emission = float4(colour, medium.global_extinction);
-        local_share = floor(saturate(medium.local_extinction * inverse) * 255.0f + 0.5f) * (1.0f / 255.0f);
+        const float rest = medium.extinction - medium.global_extinction;
+        local_share = rest > 0.0f
+            ? floor(saturate(medium.local_extinction / rest) * 255.0f + 0.5f) * (1.0f / 255.0f)
+            : 0.0f;
         folded = 1.0f;
     }
     scatter_output[id] = float4(stored_scatter, medium.extinction);

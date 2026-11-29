@@ -3461,13 +3461,13 @@ static uint32_t global_cap_entries(BTBHGPUWindow *window, uint32_t *volume_made,
 }
 
 /* The grid case with the flag and maximum_opacity 0.25 (its global medium passes the cap, its fog of war, slab and
-   volumes do too, uncapped): at LOW and HIGH every froxel of the variant (the global medium's share in the visibility's
-   g, the folded source) and every column's capped integration against the CPU reference, and the picture against the
-   grid read as the apply reads it (cap 1); the analytic tier's picture; the IN_VOLUMES quads at LOW and ANALYTIC. Then
-   the global medium capped and a field not, at LOW and ANALYTIC: the global medium alone with the flag draws what
-   maximum_opacity alone draws of it, and is capped; a field alone with the flag draws the frame of maximum_opacity 0 to
-   the byte, where maximum_opacity alone would cap it; the flag with maximum_opacity 0 or 1 draws the plain frames on
-   the plain passes. */
+   volumes do too, uncapped): at LOW and HIGH every froxel of the variant (the visibility's g and b, the folded source,
+   the global medium's colour and extinction) and every column's capped integration against the CPU reference, and the
+   picture against the grid read as the apply reads it (cap 1); the analytic tier's picture; the IN_VOLUMES quads at LOW
+   and ANALYTIC. Then the global medium capped and a field not, at LOW and ANALYTIC: the global medium alone with the
+   flag draws what maximum_opacity alone draws of it, and is capped; a field alone with the flag draws the frame of
+   maximum_opacity 0 to the byte, where maximum_opacity alone would cap it; the flag with maximum_opacity 0 or 1 draws
+   the plain frames on the plain passes. */
 static void check_global_cap(BTBHGPUDevice *device, SmokeWindow *smoke, FieldTexture *current,
     FieldTexture *previous) {
     Params params = params_default();
