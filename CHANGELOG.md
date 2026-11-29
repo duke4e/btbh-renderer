@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.21.x: BEFORE_VOLUMES for ground layers (CHIMERA)
+### 0.21.1: BEFORE_VOLUMES for ground layers (CHIMERA)
 
 On `feature/0.21.x-before-volumes` (from `release/0.21.0`, `5518bd2a`), asked for by CHIMERA: its fog of war is a
 volumes field (RFC 0019), which fogs the opaque picture, but most of its ground is see-through layers drawn over the
@@ -42,7 +42,7 @@ allocation, wait or render pass. Rust bindings: regenerate for the new constant.
   - **Refused** (the presents fail with `BTBH_GPU_INVALID_ARGUMENT`, naming the batch), volumes set or not: a batch the
     opaque pass draws (as `IN_VOLUMES` there), a refracting batch (`REFRACT`), and the bit with `IN_VOLUMES`
     (contradictory). **The prewarms drop it** from such a batch and prewarm it as without it (as 0.21.0's prewarms do
-    the prepass bit), so a template may keep it on every kind.
+    the prepass bit), so a prewarm template may keep it on every kind (the presents still refuse it there).
   - **No new pipeline:** the pass draws with the transparent pass's targets and the batch's own pipelines; a prewarm
     without the bit covers frames with it.
 
@@ -65,8 +65,8 @@ allocation, wait or render pass. Rust bindings: regenerate for the new constant.
   apply is left out on such frames, since the new pass's own split closes the distance pass's piece with it, so a frame
   of one view has as many pieces as before; two views have one more (the new pass's split between them).
 - **The slot caches:** the new pass is a pass of the geometry loop and starts each view with every cache empty (the
-  world-detail table, the cover, the lift, the lit particles' block, the run, the bound pipeline and buffers), as the
-  transparent pass after the apply does; `pushed_table`-style stale pushes can't cross it.
+  world-detail table, the cover, the lift, the lit particles' block, the run, the batch), with the bound pipeline and
+  buffers reset per pass, as the transparent pass after the apply does; `pushed_table`-style stale pushes can't cross it.
 
 #### Tests
 

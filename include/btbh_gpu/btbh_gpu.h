@@ -1411,7 +1411,7 @@ enum {
      * production_model_unlit_volumes.frag) on pipelines of its own, which btbh_gpu_window_scene_prewarm makes for a
      * batch with the bit while volumes are set (since 0.19.1, with BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES, for every
      * batch that could take them). Refused (the present fails with BTBH_GPU_INVALID_ARGUMENT, naming the
-     * batch) on a batch drawn in the opaque pass, and (since 0.21.x) with
+     * batch) on a batch drawn in the opaque pass, and (since 0.21.1) with
      * BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES, which asks for the opposite. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES = 1u << 1,
     /* The batch takes the window's first (COVER_0) or second (COVER_1) cover layer where its faces turn up
@@ -1507,7 +1507,7 @@ enum {
      *   frame tests each edge at one sub-pixel phase); RFC 0016's "Phase 1 as built", item 12, has the procedure.
      * - A frame with no flagged batch the views let in draws no prepass, and is byte for byte as before. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS = 1u << 4,
-    /* RFC 0019 (since 0.21.x, asked for by CHIMERA for the see-through layers it draws over its opaque ground: grass,
+    /* RFC 0019 (since 0.21.1, asked for by CHIMERA for the see-through layers it draws over its opaque ground: grass,
      * paths, sand, earth, ash, snow, shore foam, creep, and decals and marks such as scorch, tracks and build
      * footprints): on a frame that draws volumes (btbh_gpu_window_scene_set_volumes), the transparent batch draws after
      * the opaque pass and before the volumes are laid over the picture (the grid's apply pass, or QUALITY_ANALYTIC's
@@ -1529,7 +1529,9 @@ enum {
      *   distance, a lit particle its light, FSR 3's reactive mask its marks, which keep the strongest whatever the
      *   order); the batches without it then draw after the volumes, in the transparent pass, in their order. So a
      *   flagged batch lies under every unflagged one, wherever it stands in the array: flag together the see-through
-     *   batches that lie on one another (foam flagged on see-through water that isn't would draw under the water).
+     *   batches that lie on one another (foam flagged on see-through water that isn't would draw under the water). Stencil
+     *   writes and tests between flagged and unflagged batches follow the new order: a flagged batch that tests what an
+     *   unflagged one writes would see the old value on frames with volumes.
      * - On a frame that draws no volumes (none set, QUALITY_OFF, an empty frame, FALLBACK_EMPTY, a view that isn't
      *   perspective; renders into targets; the radiance cascades' debug views) the bit changes nothing, to the byte:
      *   the batch draws in the transparent pass in its place. With two views, a view that draws no volumes draws its
@@ -1557,7 +1559,7 @@ enum {
 /* Defined when the prewarms drop BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS from a batch the prepass can't draw, and
    prewarm it as without the bit, where 0.20.0 refused it (since 0.21.0; the presents still refuse it). */
 #define BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS 1
-/* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES exists (RFC 0019, since 0.21.x). */
+/* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES exists (RFC 0019, since 0.21.1). */
 #define BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES 1
 
 /* Defined when BTBHGPUSceneGeometryBatch.flags2 and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK exist (since
@@ -3261,7 +3263,7 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
      shader cache is what makes a later run's creations faster.
    - Since 0.21.0 the post's prewarm_flags (BTBH_GPU_SCENE_PREWARM_*) are the call's options, which presents ignore,
      and a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS that the prepass can't draw is prewarmed without the
-     bit instead of refused (the present still refuses it); since 0.21.x so is a batch with
+     bit instead of refused (the present still refuses it); since 0.21.1 so is a batch with
      BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES that can't take it (opaque, refracting, or with IN_VOLUMES).
    Call it between frames. While a scene waits for its canvas it returns BTBH_GPU_INVALID_ARGUMENT and leaves the
    frame as it was. Arguments the present would refuse (but those flagged batches), NULL paths, lighting, post or
@@ -4012,7 +4014,7 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    front to back, its sun shadow smoothed over a few frames) or, at QUALITY_ANALYTIC, in closed form per pixel. The grid
    (and QUALITY_ANALYTIC) is laid over the opaque picture before the transparent pass: transparent batches draw over the
    volumes (or, with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES, take them at their own depth; or, with
-   BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES since 0.21.x, draw before them and take them with the ground they lie
+   BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES since 0.21.1, draw before them and take them with the ground they lie
    on), bloom and the HDR composite see them. A window that never sets them draws byte for byte as before. All lengths
    are world (render) units; a density is an extinction per unit. */
 
@@ -4293,7 +4295,7 @@ typedef struct BTBHGPUSceneVolumeReport {
    - Order: the grid is built after the shadow maps and laid over the opaque picture (and the background) after the
      ambient occlusion, the reflections and the distance pass, before the transparent pass. Transparent and refracting
      batches draw over the volumes (a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES takes them at its own depth;
-     since 0.21.x the transparent batches with BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES draw before them, in a pass
+     since 0.21.1 the transparent batches with BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES draw before them, in a pass
      of their own after the distance pass, and take them at the opaque depth under them, with the ground); bloom, the
      HDR composite (its distance fog and world-edge fade still at the opaque depth), the grading and the upscalers see
      them. QUALITY_ANALYTIC takes the same order. Each view of btbh_gpu_window_scene_present_views has its own grid and

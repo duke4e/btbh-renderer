@@ -1834,7 +1834,7 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       rest grows with the haze's optical depth past the cap and that `ANALYTIC`'s global medium alone is the cap within
       2e-6. Only the two variants change bytes.
 23. **Ground layers under the volumes: `BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES`** (flags2 bit 5,
-    `BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES`; 0.21.x, asked for by CHIMERA, on `feature/0.21.x-before-volumes`). CHIMERA's
+    `BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES`; 0.21.1, asked for by CHIMERA, on `feature/0.21.x-before-volumes` (released as 0.21.1)). CHIMERA's
     fog of war is a volumes field, which fogs the opaque picture; but most of its ground is see-through layers drawn
     over the opaque ground (grass, paths, sand, earth, ash, snow, shore foam, creep, and decals and marks: scorch,
     tracks, build footprints). They draw in the transparent pass, after the apply, with the full scene shader, where
@@ -1883,7 +1883,8 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       it when the first pass ran and adds its marks; the transparent pass loads it. Every writer keeps the strongest
       (`MAX`), so the mask is the frame's with the batches unflagged, to the byte.
     - **The slot caches:** the first pass is a pass of the loop, so it starts each view with every cache empty (the
-      table's, the cover's, the lift's, the lit particles' block, the run's batch and the bound pipeline and buffers),
+      table's, the cover's, the lift's, the lit particles' block and the run's batch; the bound pipeline and buffers are reset
+      per pass, not per view),
       as the transparent pass after the apply does; nothing pushed before a pass is taken for something in it.
     - **Refused** (the presents fail with `BTBH_GPU_INVALID_ARGUMENT`, naming the batch), volumes set or not: a batch
       the opaque pass draws (as `IN_VOLUMES` there), a refracting batch, and the bit with `IN_VOLUMES` (contradictory).
