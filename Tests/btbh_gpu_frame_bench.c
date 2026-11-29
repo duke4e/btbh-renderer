@@ -108,6 +108,10 @@
  *   none+wet+smooth+glass+kaiju+night+rain+close. In the build tree BTBH_FRAME_BENCH_DUMP_SEQ=<n> dumps the last n of the
  *   40 dump frames instead of two (w<n>_f<k>_<mode>.png; tools/frame_bench_flicker.py measures their sparkle) and
  *   BTBH_FRAME_BENCH_DUMP_CROP=x,y,w,h crops them (output pixels).
+ * - The sun's filters (0.23.0's bench), options for any mode: +tent draws the sun's shadow with the tent filter (Be The
+ *   Bullet Hell v2's Low preset's) instead of the soft one, +pcf with BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF (the tent
+ *   through comparison taps; +tent before 0.23.0), +wide at softness 2 (v2's night: the tent's radius 3 texels, 9 taps
+ *   with +pcf) instead of 1. With BTBH_FRAME_BENCH_SUN_MAP=1024, v2's Low sun map. main_ms holds the difference.
  * - The light factor (0.11.0's bench): light-off, light and light-mixed light the frame's draws as Be The Bullet Hell
  *   v2's lit kit at night: every piece's draw glows (emission 1.5) and every fourth is glass (pattern 5, half its
  *   panes lit, under window_glow 1.5) instead of pattern 7. light flags every draw with
@@ -1887,6 +1891,20 @@ static BTBHGPUSceneLighting window_lighting(const BenchWindow *bench, const BTBH
         /* (RFC 0021 phase 2: +night, v2's night: the sun and the sky low, the lamps and the kaiju's glow the light.) */
         result.directional_energy = 0.08f;
         result.ambient_energy = 0.05f;
+    }
+    if (mode_has(bench->mode, "tent") || mode_has(bench->mode, "pcf")) {
+        /* (0.23.0: +tent, the sun's tent filter, v2's Low preset's, instead of the soft one; +pcf the tent through
+           comparison taps, as +tent before 0.23.0.) */
+        result.directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT;
+#if defined(BTBH_GPU_SCENE_HAS_SHADOW_FILTER_TENT_PCF)
+        if (mode_has(bench->mode, "pcf")) {
+            result.directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF;
+        }
+#endif
+    }
+    if (mode_has(bench->mode, "wide")) {
+        /* (0.23.0: +wide, the sun's softness 2, v2's night: the tent's radius 3 texels, +pcf's 9 taps.) */
+        result.directional_shadow_softness = 2.0f;
     }
     if (bench->kaiju && result.point_light_count < 8u) {
         /* RFC 0021 phase 2: the kaiju's glow lights the street round it, moving with its middle cube. */

@@ -163,6 +163,11 @@ typedef struct BTBHGPUSceneFragmentUniforms {
     float secondary_directional_shadow_controls[4];
     float spot_shadow_controls[4];
     float omni_shadow_position_range[4];
+    /* (0.23.0) x 1 with BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF: the sun's tent through the comparison taps
+       (production_model.frag.hlsl primary_directional_visibility); yzw reserved, 0. Last, so that every field before
+       it keeps its offset: a shader from before 0.23.0, whose block ends at omni_shadow_position_range, reads what it
+       read (and draws TENT). Pushed with the rest of the shadow block, only while the frame's shadows are on. */
+    float shadow_filter_controls[4];
 } BTBHGPUSceneFragmentUniforms;
 
 /* RFC 0007: where an SDF terrain's dig mask lies (production_dig_mask.hlsli); zero for a batch without one. */
@@ -777,7 +782,8 @@ struct BTBHGPUSceneRuntime {
     SDL_GPUTexture *omni_shadow_texture;
     SDL_GPUSampler *directional_shadow_sampler;
     /* The primary map's comparison sampler (2x2 percentage-closer filtering by the hardware), for the
-       soft sun shadow filter. */
+       soft sun shadow filter and (since 0.23.0) BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF. The fill's and the spot's maps
+       have none: their tents gather. */
     SDL_GPUSampler *directional_shadow_compare_sampler;
     SDL_GPUSampler *scene_color_sampler;
     SDL_GPUBuffer *instance_buffer;
@@ -6772,6 +6778,8 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_fragment_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFragmentUniforms, secondary_directional_shadow_controls),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFragmentUniforms, spot_shadow_controls),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFragmentUniforms, omni_shadow_position_range),
+    /* (0.23.0.) */
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFragmentUniforms, shadow_filter_controls),
 };
 
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_extension_fields[] = {
@@ -10265,6 +10273,9 @@ typedef struct BTBHGPUSceneFrameSetup {
        after btbh_gpu_scene_prepare_frame, false in a present): a prepassed batch's pipelines without the bit are made
        too. */
     bool prewarm_prepass_both_variants;
+    /* 0.23.0: the sun's filter the frame draws with, the lighting's directional_shadow_filter after the debug switch
+       BTBH_GPU_SCENE_SHADOW_PCF (btbh_gpu_scene_shadow_filter; read once a present or prewarm). */
+    uint8_t shadow_filter;
 } BTBHGPUSceneFrameSetup;
 
 enum {
@@ -11451,6 +11462,10 @@ static void btbh_gpu_scene_frame_uniforms(
         fragment_uniforms->omni_shadow_position_range[2] = lighting->spot_position_z;
         fragment_uniforms->omni_shadow_position_range[3] = lighting->spot_range;
     }
+    /* 0.23.0: the sun's tent through the comparison taps (BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF, or TENT under
+       BTBH_GPU_SCENE_SHADOW_PCF=1: setup->shadow_filter); 0, the gathers, for TENT, and SOFT never reaches the tent. */
+    fragment_uniforms->shadow_filter_controls[0] =
+        setup->shadow_filter == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF ? 1.0f : 0.0f;
 }
 
 /* The first part of a scene frame, shared by the present and btbh_gpu_window_scene_prewarm so that the two make
@@ -11573,6 +11588,38 @@ static bool btbh_gpu_scene_volume_empty_skip(BTBHGPUSceneRuntime *runtime) {
         runtime->volumes.empty_skip = debug != NULL && debug[0] == '1' ? 2 : 1;
     }
     return runtime->volumes.empty_skip == 1;
+}
+
+/* 0.23.0: BTBH_GPU_SCENE_SHADOW_PCF, a debug switch read with SDL_getenv once a present or prewarm (to try
+   BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF on a device without changing the host): "1" draws the sun's tent through the
+   comparison taps where the lighting asks for TENT, "0" through the gathers where it asks for TENT_PCF. SOFT stays
+   SOFT, and unset, empty or any other value leaves the lighting's filter. Said once a process on stderr (as the cost
+   log's lines, which a host's log pipe takes), the first frame or prewarm the switch changes a filter. A filter out of
+   range was refused before this (btbh_gpu_scene_lighting_valid). */
+static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested) {
+    static SDL_AtomicInt said;
+    const char *value = SDL_getenv("BTBH_GPU_SCENE_SHADOW_PCF");
+    uint8_t filter = requested;
+    if (value != NULL && strcmp(value, "1") == 0 && requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT) {
+        filter = (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF;
+    } else if (value != NULL && strcmp(value, "0") == 0 &&
+               requested == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF) {
+        filter = (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT;
+    }
+    if (filter != requested && SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        (void)fprintf(
+            stderr,
+            "BTBH_GPU_SCENE_SHADOW_PCF=%s: the sun's tent draws %s, in place of the lighting's "
+            "directional_shadow_filter %u (said once)\n",
+            value,
+            filter == (uint8_t)BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF
+                ? "through the comparison taps (BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF)"
+                : "through the gathers (BTBH_GPU_SCENE_SHADOW_FILTER_TENT)",
+            (unsigned)requested
+        );
+        (void)fflush(stderr);
+    }
+    return filter;
 }
 
 static bool btbh_gpu_scene_prepare_frame(
@@ -11907,6 +11954,8 @@ static bool btbh_gpu_scene_prepare_frame(
         : (strcmp(prepass_debug, "1") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_HOLES
             : (strcmp(prepass_debug, "2") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION
                 : BTBH_GPU_SCENE_PREPASS_DEBUG_OFF)));
+    /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
+    setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter);
     return true;
 }
 
@@ -16910,7 +16959,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     samplers[7].texture = view_frame->spot_map;
                     samplers[7].sampler =
                         runtime->directional_shadow_sampler;
-                    /* The primary map again, through the comparison sampler (the soft sun shadow filter's taps). */
+                    /* The primary map again, through the comparison sampler (the soft sun shadow filter's taps, and
+                       since 0.23.0 BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF's). */
                     samplers[8].texture = view_frame->sun_map;
                     samplers[8].sampler =
                         runtime->directional_shadow_compare_sampler;
