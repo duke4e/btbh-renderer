@@ -630,22 +630,24 @@ from the text above, and why:
    each texel's block-averaged normal with the pixel's own. Measured on the frame bench once nothing bled (item 4), it
    left 10.5 % of the strongly reflecting pixels without a reflection at the Deck preset and 1.3 % at 4K High: a wall's
    flat normal keeps the heading its normal map gives it pixel by pixel, and `^8` parts headings 25 degrees apart. As
-   built every block has a class, its averaged and snapped normal (`ssr_block_normal`), and texels weigh by how far
+   built every block has a class, its averaged and snapped normal (`ssr_block_class`), and texels weigh by how far
    their classes' heights lie apart (`saturate((0.6 - |y_a - y_b|) / 0.3)`): the ground, walls and ceilings part where
-   they meet (where their planes agree), two walls part by their planes. The denoise weighs by class too.
+   they meet (where their planes agree); two walls part by their planes, and where they meet, at a crease, by a loose
+   heading term (item 13). The denoise weighs by class too.
 3. **Who has which class.** A pixel takes its block's class (for its plane and its weights), but its own flat normal
-   where that is of another class: at a wall's foot a block straddling it averages to the ground's class, and the
-   wall's pixels in it would take the street's rays. The trace takes the first pixel of the block's class, else the
-   first of another, so the ray the street's pixels take there is the street's. (The smoke's contact test fails without
-   either: the wall's last 3 pixels above the street took the street's red in 280 of 1005 columns' pixels.)
+   where that is of another class: at a wall's foot a block straddling it averages to the ground's class, and the wall's
+   pixels in it would take the street's rays. The trace takes the first pixel of the block's class, else the first whose
+   class the block's matches at all (item 13), so the ray the street's pixels take there is the street's. (The smoke's
+   contact test fails without either: the wall's last 3 pixels above the street took the street's red in 280 of 1005
+   columns' pixels.)
 4. **No bleeding means a fade, not a cliff.** The experiment's weights had a `1e-6` floor, so a pixel that no texel
    matched took its neighbours' average at full strength: it bled, which decision 8 rules out. As built a texel that
    doesn't match weighs nothing, and the result is the weighted sum over `max(sum of the weights, 1/16)`: a sixteenth (a
    corner texel's least bilinear share) takes a texel whole, less fades it, none discards. Holes therefore count more
    than the experiment's (which counted the bled pixels as filled): 0.0-0.3 % of the strongly reflecting pixels on the
-   smoke's street (wet paving, water, ice, glass), 1.7 % on the frame bench at 4K High and 7 % at the Deck preset, whose
-   walls carry a normal map of random noise (each texel tilted at random) that flips pixels' classes. The experiment's
-   design measured on the same frames: 1.0 % and 4.5 %.
+   smoke's street (wet paving, water, ice, glass), 1.8 % on the frame bench at 4K High and 7.6 % at the Deck preset
+   (1.7 % and 6.9 % before the review's fixes, item 13), whose walls carry a normal map of random noise (each texel
+   tilted at random) that flips pixels' classes. The experiment's design measured on the same frames: 1.0 % and 4.5 %.
 5. **"Nothing traced" is the targets' clear.** a holds minus the depth, and 1 (the full-screen pass's clear) where the
    block traced nothing, so texels outside a target view's rect, which the scissor leaves cleared, read as untraced.
 6. **The pixels within 3/8 of a render pixel of the line between views take no reflection.** Both views draw them (the
@@ -700,3 +702,76 @@ from the text above, and why:
     the experiment's design beside it (its weights' floor, no classes) the flag gave 0.95 % and the experiment's design
     1.02 % (today 0.28 %). The smoke's street over 10 pairs: no SSR 0.02 %, today 0.05 %, the flag 0.15 % (mean change
     0.19 both). v2 judges it by eye (decision 5).
+13. **Review fixes** (the independent review of `2148a8a0..ac2ab1c0`: nothing high or medium; these are its low and nit
+    findings, fixed in later commits):
+    - **The trace takes no pixel whose class the block's doesn't match at all** (`ssr_class_weight` 0), as the
+      upsample's own-class test: such a texel is filed under the block's class, which only another surface could use.
+      Rough paving at a glass storefront's foot averaged to the ground's class, traced its one glass pixel, and a glossy
+      puddle a block away took what the glass reflected. The smoke's storefront case (a rough strip 0.02-0.32 units deep
+      at the foot of the glossy red wall, the glossy blue floor beyond): the floor's first 4 pixels past the strip
+      (1,080) take none of the blue; with the old rule 149 took more than 3 levels of it (up to 14).
+    - **Two walls part at a building's corner** by a loose heading term, `saturate((dot(a.xz, b.xz) - 0.26) / 0.24)` for
+      two walls' classes (1 within 60 degrees, 0 from 75): their planes meet along the crease, so the depth weight alone
+      let a pixel or two take the other face's reflection. A normal map's wobble doesn't trip it (the classes are block
+      averages, snapped), and the smoke's wall-foot and street checks are unchanged. The review's 45-60 degrees parted
+      more of the frame bench's walls, whose normal map is random noise (holes below). Creases under 60 degrees, and a
+      ramp against the street, still aren't parted (Known); no smoke case has a crease.
+    - **Orthographic views weigh by the distance from the near plane.** `view_depth` (1 / |w|) is 1 everywhere under an
+      orthographic projection, so every depth weight was 1 and a glossy car roof would take the street's texels. When
+      `inverse_view_projection`'s last row is (0, 0, 0, w), the passes take the depth-buffer value times the depth range
+      (the length of the inverse's z column), which is affine on the screen as a plane's reciprocal view depth is under a
+      perspective, so the plane depths keep their one product a pixel. Chosen over refusing the flag (a top-down camera,
+      as an RTS's may be, would lose the cheaper reflections for no reason: the full-resolution ones' thickness test is
+      no better there) and over documenting it as perspective-only (it would bleed). The march's thickness test still
+      assumes a perspective, as the full-resolution reflections' does (Known). The smoke's orthographic case (the
+      reference scene with a wall banded by height under an orthographic camera looking down more steeply; the floor
+      seen past the 0.8 units high box's top reflects the wall 1.6 units lower than the top does, two and a half of
+      the bands' periods): the floor by the box 1.92 levels off the reference against 2.05 elsewhere; with view depths
+      5.53 against 2.09.
+    - **The half-size targets are read through a point sampler** (slot 5, a nearest, clamped sampler made with the
+      targets), so a texel is read at its centre exactly whatever a GPU's sub-texel rounding: no neighbour's depth, and
+      no "nothing traced" mark, mixes in. Not `Load`: the passes keep the resolve's seven sampled slots, which SDL GPU
+      binds as texture-sampler pairs on every backend. The stored depth is clamped to 1e-4-6e4 (a traced mark, and
+      within the half floats' range near a plane's horizon), and a texel counts as traced only where `a < 0`, so a NaN
+      reads as untraced; the denoise writes an untraced texel as the clear.
+    - **Class reads by the line between views: documented, not clamped.** The review's fix (a block within 1.5 render
+      pixels of the line averaging only its own-side, non-background pixels, `2c9eecc7`) cost the passes about 0.03 ms
+      at 4K High (6 %) in frames of one view too, though none of their pixels took it: with it they took 0.513 ms,
+      without it 0.490, the first build 0.475 (one view, one run). A one-read pick of the block's pixel farthest into
+      the view's half (`f939e799`, `893e1a8e`) and a branch on the view plane's uniforms around it (0.512 against the
+      plain read's 0.489) didn't take the cost back: the code's presence costs, presumably in registers, not its
+      running. So the class is the first build's one bilinear read again (`4a50d4c6`), and the header and Known say
+      that a block's class may take in the other view's normals by the line: holes or odd weights in a column a pixel
+      or two wide, inside 0.16.1's fade, none on a split along pixel edges (v2's, down the middle). Colour and depth
+      reads never cross it. A shader of the views' own (their clipped pipelines are apart already) could clamp it at no
+      cost to one view. The background's and a target view's cleared outside's normals count in a block they share, as
+      before.
+    - **The half-size targets are kept** when frames run without the flag, as the HBAO's targets and the volumes' grids
+      are: a prewarm's work, or a player's switch back in a settings menu, then costs no hitch. The header and the
+      runtime's comment say so.
+    - Nits: the cost steps' comments in `btbh_gpu_internal.h` name the three passes; the smoke's accessor takes NULL
+      out-parameters; the header's wordings (the pixels both views draw lie within 1/4 of a render pixel, the 1/8 more
+      is the rasterizer's margin; SSR's controls can't be below 0); `tools/check.sh`'s `SKIP_GPU_TESTS=1` list names
+      the HDR, distortion, cover, volumes and SSR half smokes.
+
+    Measured again on the final passes (`4a50d4c6`; 06:04:37-06:09:52 on 2026-11-29, under the perf lock; before each
+    run the GPU idle, no game and no other agent's build or test running (two checks 10 s apart); the CPU partly busy
+    with another project's background jobs, so only GPU times count; five windows interleaved over 40 rounds of 8
+    frames: no SSR, today's, the flag, and the flag with `2c9eecc7`'s and `ac2ab1c0`'s passes; the `ssr` step's medians
+    with the 10th-90th percentiles):
+
+    | Setting | `ssr` today | The flag, first build (`ac2ab1c0`) | **The flag, with the fixes** | Saved | Frame, today / flag minus no SSR |
+    | --- | --- | --- | --- | --- | --- |
+    | 4K High, one view | 0.877 (0.846-0.910) | 0.476 (0.454-0.508) | **0.478** (0.459-0.504) | -0.399 (45 %) | +0.883 / +0.476 |
+    | 4K High, split | 0.754 (0.743-0.785) | 0.453 (0.446-0.462) | **0.463** (0.451-0.475) | -0.291 (39 %) | +0.758 / +0.460 |
+    | Deck preset, one view | 0.167 (0.158-0.175) | 0.120 (0.108-0.131) | **0.121** (0.113-0.129) | -0.046 (28 %) | +0.164 / +0.126 |
+    | Deck preset, split | 0.160 (0.150-0.168) | 0.116 (0.107-0.126) | **0.115** (0.109-0.126) | -0.045 (28 %) | +0.156 / +0.112 |
+
+    The fixes now cost nothing measurable (`2c9eecc7`'s passes in the same run: 0.514, 0.499, 0.128 and 0.125; with
+    each of its fixes switched off at 4K High, one view: the view handling -0.029 ms, the heading term -0.009, the
+    orthographic depth -0.007, all of them -0.036). The other settings of item 11 weren't measured again. Earlier
+    measuring blocks (04:20 to 05:44) overlapped other agents' builds and tests and were dropped. Holes on the frame
+    bench (its rain with matte walls, the strongly reflecting pixels that take nothing): 6.93 % at the Deck preset and
+    1.69 % at 4K High in the first build, **7.58 % and 1.79 %** with the fixes (with the review's 45-60 degrees 7.85 %
+    and 1.99 %, with no heading term 7.16 % and 1.70 %: the trace's class rule takes about 0.25 % at the Deck preset
+    and the heading term 0.4 %); the bench is one view, which the class read by the line doesn't enter.
