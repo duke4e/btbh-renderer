@@ -9,11 +9,15 @@ All notable changes to this project are documented here. The format follows
 ### 0.23.0: the sun's tent through hardware comparison filtering (the Adreno main pass)
 
 On `feature/0.23.0-shadow-pcf` (from master `49f57a09`, v0.22.0 and its docs), for Be The Bullet Hell v2 on Android: on
-an Adreno 650 (Xiaomi 12X, Qualcomm's driver 512.502.0) its main pass costs about 283 ms at its Low preset (1608 x 724),
-and `diag/adreno-main-pass` found most of it in the sun's tent filter, the non-soft path Low takes (16 gathers). The same
-tent through the comparison sampler's bilinear taps took the pass to about 172 ms with the same look, and a build with
-both compiled in and the taps picked by a uniform (`pcf_runtime`) to 174 ms, so it ships as a value of the existing
-setting, in today's shader files. A host that leaves the filter as it is draws byte for byte as 0.22.0. Hosts: set
+an Adreno 650 (Xiaomi 12X, Qualcomm's driver 512.502.0) its main pass costs 277-283 ms at its Low preset (1608 x 724)
+with 0.22.0, and `diag/adreno-main-pass` found most of it in the sun's tent filter, the non-soft path Low takes (16
+gathers). The same tent through the comparison sampler's bilinear taps draws the same look for less, and a build with
+both compiled in and the taps picked by a uniform cost no more than one with the taps alone, so it ships as a value of
+the existing setting, in today's shader files. On the phone, this branch (`b0e1a114`, v2 at `7af2a05f`, the same bench
+at Low) took 165 ms with the taps (`BTBH_GPU_SCENE_SHADOW_PCF=1`) and 178 ms with `TENT` (`=0`), against 277-283 with
+0.22.0's shaders; the driver's highest register in the scene shader is 36 (38 for the cover variant; 48 before), and
+the shaders compile in 1.9 s (2.4 s the cover variant). A host that leaves the filter as it is draws as 0.22.0 (to the
+byte on the Vulkan desktop tested). Hosts: set
 `directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF` where the tent's gathers cost (v2's Low preset on
 Android), with this release's shaders; `BTBH_GPU_SCENE_SHADOW_PCF=1` tries it without a change to the host. Shaders:
 rebuild them; no new file (110, as in 0.22.0), the eight shadowed scene shaders change bytes. Rust bindings: regenerate
@@ -35,27 +39,39 @@ for the new value and macro.
   shadow block while the frame's shadows are on. Every field before it keeps its offset. Not
   `secondary_directional_shadow_controls.w`, which the diagnostic borrowed: the shader documents that word as "w 0" (no
   "reserved"), the C side doesn't name it, and it belongs to the fill.
-- **`BTBH_GPU_SCENE_SHADOW_PCF`**, a debug switch read with `SDL_getenv` each present and prewarm, for trying the value on
-  a device without changing the host: `1` draws a lighting's `TENT` as `TENT_PCF`, `0` its `TENT_PCF` as `TENT`; `SOFT`,
-  and any other value, stay as asked. Said once a process on stderr (as the cost log's lines, which v2 pipes to logcat),
-  the first frame or prewarm it changes a filter: `BTBH_GPU_SCENE_SHADOW_PCF=1: the sun's tent draws through the
-  comparison taps (BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF), in place of the lighting's directional_shadow_filter 0 (said
-  once)`.
+- **`BTBH_GPU_SCENE_SHADOW_PCF`**, a debug switch read with `SDL_getenv` by each present, render into a target and
+  prewarm, for trying the value on a device without changing the host: `1` draws a lighting's `TENT` as `TENT_PCF`, `0`
+  its `TENT_PCF` as `TENT`; `SOFT` stays as asked, and another value is ignored. Trailing spaces, tabs, CRs and LFs
+  don't count (an environment file written with CRLF). While it is set (not empty), a line on stdout, as the cost
+  log's lines, says its value, whether it is taken, the lighting's filter and what the frame draws (the sun's shadow
+  off included); again when one of these changes, at most 8 times a process. For example:
+  `BTBH_GPU_SCENE_SHADOW_PCF=1: taken, TENT_PCF in place of TENT; the lighting asks for TENT, the sun's tent draws
+  through the comparison taps (TENT_PCF) instead (said when this changes, at most 8 times a process)`.
 - `BTBH_GPU_SCENE_HAS_SHADOW_FILTER_TENT_PCF` (since 0.23.0).
-- **Tests:** `btbh_gpu_scene_shadow_pcf_smoke` (in `check.ps1` and `check.sh`): the PCF frames against the tent's at
-  v2's day, dusk and night radius and at radius 1, with lit and unlit receivers, at a 256 and the default 2048 sun map
-  (at most 1 level, a mean of at most 0.002 levels over the texels' channels; radius 1 the same bytes), the switch to
-  the byte, the filter's refusal, and no new pipeline (`TENT`'s and `TENT_PCF`'s prewarms each make what the other's
-  frames and renders need, 50 objects each, 46 for renders into a target); `btbh_gpu_scene_blend_test`: the filter's
-  three values valid, 3 and 255 refused; `btbh_gpu_scene_order_test`: the values and the macro. The frame bench's
-  `+tent`, `+pcf` and `+wide`.
+- **Tests:** `btbh_gpu_scene_shadow_pcf_smoke` (in `check.ps1` and `check.sh`):
+  - the PCF frames against the tent's at v2's day, dusk and night radius and at radius 1, with lit and unlit
+    receivers, at a 256 and the default 2048 sun map: asserted within 2 levels in every channel and a mean of at most
+    0.05 levels over the texels' channels (measured below: at most 1 and 0.0019; radius 1 the same bytes here, printed,
+    not asserted);
+  - which path draws, whatever the device's filtering: with a test-only depth texture cleared to 0 at slot 8
+    (`btbh_gpu_scene_set_shadow_compare_test`, internal: every comparison tap fails), `TENT`'s frame stays its own and
+    `TENT_PCF`'s is the frame of a sun fully shadowed (a blocker drawn into the sun's map only), with the lit and the
+    unlit slab, at 4 and 9 taps, and the switch's `1` and `0` move the frames over. An inverted branch fails it (a
+    mutant that sent `TENT` through the taps failed at its first assert);
+  - the switch to the byte (a trailing CR and LF too), the filter's refusal, and no new pipeline (`TENT`'s and
+    `TENT_PCF`'s prewarms each make what the other's frames and renders need, 50 objects each, 46 for renders into a
+    target).
+
+  `btbh_gpu_scene_blend_test`: the filter's three values valid, 3 and 255 refused; `btbh_gpu_scene_order_test`: the
+  values and the macro; `btbh_gpu_scene.c`: static asserts on the uniform block (the word at 3152, 3168 bytes, within
+  SDL's 4 KiB uniform section). The frame bench's `+tent`, `+pcf` and `+wide`.
 
 #### Unchanged
 - **No new shader, texture, binding or pipeline:** the eight shadowed scene shaders (`production_model.frag`,
   `_2d_shadows`, `_rc`, `_rc_2d_shadows` and their `production_model_cover*` forms) carry both tents, the comparison
   taps behind a uniform branch, and take the same resources as 0.22.0's. A prewarm with `TENT` covers `TENT_PCF`'s
   frames and the other way round: the value picks no shader.
-- **Without the value** every frame is 0.22.0's to the byte, at about its cost (below).
+- **Without the value** every frame is 0.22.0's: to the byte on the Vulkan desktop tested (below), at about its cost.
 - **Validation:** a filter of 3 or more fails the present, the render into a target and the prewarms with
   `BTBH_GPU_INVALID_ARGUMENT`, as 2 and more did. A view's own lighting must still be valid; its filter isn't read (the
   call's is), as before.
@@ -73,14 +89,21 @@ for the new value and macro.
 - **The device's comparison filtering:** like `SOFT`'s taps, `TENT_PCF` takes the hardware's linear filtering of the
   sun map's comparisons (32-bit float depth); a device that filtered them as nearest would draw the tent blocky. The
   Adreno 650 filters them linearly (the diagnostic's frames weren't blocky).
+- **Its accuracy is the device's sub-texel precision:** the taps' places are fractions of a texel, which the hardware
+  rounds to its sub-texel bits. With 8 (NVIDIA, Adreno and Apple report 8) the sun's visibility stays within about
+  0.003-0.006 of `TENT`'s (a 1-level step in a frame at most, as measured); Vulkan's minimum, 4 bits, would leave up to
+  about 0.04, faint steps in the penumbra that `TENT` doesn't draw.
+- **Byte for byte as 0.22.0 is proven on NVIDIA's Vulkan only** (RTX 3070 Ti, 621.14): the tent's SPIR-V is the same
+  code, but its set-up moved into the block before the new branch (14 instructions). Metal, which compiles the MSL with
+  fast math, and other drivers may round or contract that arithmetic differently: elsewhere `TENT` is 0.22.0's up to
+  rounding (an occasional 1-level difference), not checked on a Mac.
 - **`TENT` on the Adreno:** 0.23.0's shaders have the diagnostic's `pcf_runtime` shape: the same blocks around the
-  sun's tent, with the same instructions in them (below), the gathers behind the new uniform branch. The diagnostic's
-  round 4 found that shape faster on the phone even with the taps off (`pcf_runtime_off`: 182 ms against 291, the tent
-  drawn, with the same registers and code under GLES): Qualcomm's Vulkan compiler treats it differently. So `TENT` may
-  gain there too, but nothing in the code makes that so: it is the compiler's luck, and may not survive a driver update
-  or a change near the tent. The phone checks this branch with `BTBH_GPU_SCENE_SHADOW_PCF=0` and `=1`.
-- **Not run here:** Metal (macOS, iOS) and Android. The phone's numbers above are the diagnostic branch's builds, not
-  this branch's; the shader code is `pcf_runtime`'s with the uniform moved to its own word.
+  sun's tent, with the same instructions in them (below), the gathers behind the new uniform branch. On the phone that
+  shape is faster even with the taps off: this branch drew `TENT` in 178 ms against 0.22.0's 277-283 (the diagnostic's
+  `pcf_runtime_off` 182 against 291, with the tent drawn and the same registers and code under GLES): Qualcomm's
+  Vulkan compiler treats it differently. Nothing in the code makes that so: it is the compiler's luck, and may not
+  survive a driver update or a change near the tent (the scene shader's code is kept as the phone measured it).
+- **Not run here:** Metal (macOS, iOS). Android ran on the phone (above), not here.
 
 #### Measured
 On `feature/0.23.0-shadow-pcf` (Windows, Vulkan, RTX 3070 Ti, driver 621.14):
@@ -121,6 +144,13 @@ On `feature/0.23.0-shadow-pcf` (Windows, Vulkan, RTX 3070 Ti, driver 621.14):
   value the pass is 5-12 % faster at the Deck preset and 9-17 % at 1080p (the ranges span runs of two to six windows).
   The CPU (two processes of each core, `BTBH_FRAME_BENCH_CPU=1`, the soft frame): `prepare` 0.062 ms in both, the
   present 0.552-0.553 ms against 0.571-0.578.
+- **After the independent review's fixes** (the path check, the switch's line, the uniform block's static asserts, this
+  text; the scene shader's code untouched): the eight shadowed scene shaders and every other `production_model*`
+  artifact (54 files: SPIR-V, MSL and reflection) are byte for byte `b0e1a114`'s, the build the phone measured;
+  `check.ps1` 60/60, the Swift suite 306 tests (2 skipped, 0 failures), clang clean natively and as `__APPLE__` on the
+  touched tests, and identity again in the four modes, through `present_views` and with the cost log: 421 images
+  each, 0 px different, 0 run-verify mismatches; the views smoke passes in the four modes. The path check fails on a
+  mutant whose C mapping sends `TENT` through the taps (at its first assert).
 
 ## [0.22.0] — 2026-11-29
 
