@@ -697,7 +697,10 @@ typedef struct BTBHGPUSceneDrawList {
 - **`BTBHGPUSceneDrawList`:** 16 bytes: `entries` 0, `entry_count` 8, `flags` 12.
 - **With question 1's recommendation:** `BTBHGPUSceneReport.draw_call_count` at 556, in the report's tail padding (it
   stays 560 bytes: `upscale_mode` at 552, `upscale_reserved` 553-555), and `BTBHGPUSceneViewReport.draw_call_count`
-  at 32 with a reserved word at 36 (32 to 40 bytes).
+  at 32 with a reserved word at 36 (32 to 40 bytes). **As built (RFC 0016 phase 1, 0.20.0):** 0.19.1's
+  `prewarm_created_count` took byte 556, so `BTBHGPUSceneReport.draw_call_count` is at **36**, the padding after
+  `persistent_batch_count` (the report keeps its 560 bytes and every field its place). The view report doesn't have it
+  yet: phase 2 grows `BTBHGPUSceneViewReport` from this layout.
 
 **The rules:**
 - **A list batch's material** is every field but the seven: its instance buffer (or the call's transient instances),
@@ -1010,7 +1013,8 @@ bytes, so every host that takes 0.17.0 regenerates its bindings or rebuilds (v2'
 
 1. **`draw_call_count`: as recommended, with one change on v2's side.** `primitive_draw_count` and
    `prepared_geometry_count` keep counting meshes drawn. `draw_call_count` is added to `BTBHGPUSceneReport` at byte
-   556 (it stays 560 bytes) and to `BTBHGPUSceneViewReport` at 32 with a reserved word (32 to 40 bytes). v2 keeps its
+   556 (it stays 560 bytes; as built by RFC 0016 phase 1 at byte **36**, since 0.19.1's `prewarm_created_count` took
+   556) and to `BTBHGPUSceneViewReport` at 32 with a reserved word (32 to 40 bytes; left to phase 2). v2 keeps its
    `draw_calls` / `draws` logging meshes, so old logs and baselines still compare, and adds a separate `calls` field
    from `draw_call_count`. The cost log's `*_calls` fields are fine.
 2. **Shadows per entry: no.** A list casts as a whole; entries that must stay out of the shadow maps go in a second

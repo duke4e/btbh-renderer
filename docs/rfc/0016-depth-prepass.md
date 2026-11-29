@@ -211,10 +211,12 @@ ledges) on a 64 x 48 city of lots, 1,505 draws, the ground last as v2 draws it (
 ### Invariance
 
 - **What has to match.** The opaque pass must compute, for a prepassed batch, the depth the prepass wrote. The proposal
-  draws both with the same `SDL_GPUShader` (the batch's static vertex shader), the same vertex layout, and the same
-  frame and batch blocks.
+  draws both with the same vertex shader file (the batch's static vertex shader: as built, the prepass loads its own
+  `SDL_GPUShader` from the same bytes, so the two pipelines hold two shader objects of one program), the same vertex
+  layout, and the same frame and batch blocks.
 - **What the driver may do.** It compiles the vertex stage once per pipeline. In the depth-only one it may drop the
-  unused outputs. SPIR-V's `Invariant` on the position (HLSL `precise`) would forbid any change to the position's math.
+  unused outputs. SPIR-V's `Invariant` on the position (or HLSL `precise` on its math, SPIR-V's `NoContraction`) would
+  forbid any change to the position's math.
   But adding it changes every scene vertex shader for every game, and today's pictures by an ULP at most.
 - **Recommended.** Phase 1 has no `precise`, so the default shaders don't change, and "as before at zero" holds to the
   byte. The tests look for holes on NVIDIA (Windows), RADV (v2 on the Deck) and Metal (the Mac session). If a platform
@@ -582,10 +584,15 @@ Where the implementation departs from the text above or makes it precise, and wh
    opaque pass writes them, but with the material colour, the UV transform, `unlit_enabled` and the UV rect at 0 and the
    instances' motion off (`temporal_controls.z` 0, the instance buffer in the motion slot): none moves a vertex, and the
    run key leaves them out.
-6. **The run key** (`btbh_gpu_scene_batch_continues_prepass_run`) compares the vertex shader the batch draws with
-   (whether its table has maps and its lift a heightfield), not the table's pointer (nothing of a table is bound), and
-   the lift's pointer only when it draws. The opaque pass's key is unchanged: `flags2` is in it, so a flagged and an
-   unflagged batch never share a run.
+6. **The run keys.** The prepass's (`btbh_gpu_scene_batch_continues_prepass_run`) compares the vertex shader the batch
+   draws with (whether its table has maps and its lift a heightfield), not the table's pointer (nothing of a table is
+   bound), and the lift's pointer only when it draws. The shared key (`btbh_gpu_scene_batch_continues_run`, the shadow
+   pass's and the cascades' material source's) leaves flags2's DEPTH_PREPASS bit out: those passes draw a flagged batch
+   as any other. The opaque pass's (`btbh_gpu_scene_batch_continues_opaque_run`) adds the bit while the prepass runs: a
+   prepassed batch draws from its own pipeline and pushes its own alpha cut-off (item 7). With
+   `BTBH_GPU_SCENE_PREPASS=0` the bit takes no part, so the runs, the telemetry and the draws are a frame's without it.
+   (Until the review of 2026-11-29 the bit was in the shared key, so a flagged batch and its unflagged twin parted in
+   every pass, and in the opaque pass under `PREPASS=0` too.)
 7. **The opaque pass draws a prepassed batch with `LESS_EQUAL` and depth writes off** (v2's decision of 2026-11-29,
    replacing decision 3's "writes kept on in phase 1"). With writes on the scene shader's `discard` (its alpha cut-off,
    compiled into every scene fragment shader) keeps the depth test late, and the first build's opaque pass gained only
@@ -612,11 +619,16 @@ Where the implementation departs from the text above or makes it precise, and wh
      unflagged stencil writers write in the opaque pass as before.
    - **`discard`:** the scene fragment shaders (`production_model*.frag`, the cover's, the cascades', the 2D-shadow and
      unshadowed variants: all `production_model.frag`) discard in one place, for the alpha cut-off, the dig mask and
-     the shattering surface's coverage cut. A flagged batch has no `dug_by` and no SHATTER, and its cut-off is 0, so it
-     discards only a fragment whose albedo alpha (texture x vertex x instance x `albedo_alpha`) is below 0: a host's
-     negative alpha, documented on the bit. The cover adds no `discard` (it is laid after it) and neither does still ice.
-     A discarded fragment the prepass drew leaves its depth without colour: a hole (the hole finder shows one in the
-     smoke).
+     the shattering surface's coverage cut. A flagged batch has no `dug_by` and no SHATTER, and its cut-off is 0, so
+     only a fragment whose albedo alpha (texture x vertex x instance x `albedo_alpha`) is negative could be discarded,
+     and one the prepass drew would leave its depth without colour: a hole. So the opaque pass pushes a prepassed
+     batch's cut-off as -infinity (since the review: no alpha, NaN or -inf, is below it; no shader changes). A
+     negative alpha then draws as alpha 0 does. Without the bit that fragment is discarded and what lies behind shows;
+     with it the surface shows, since the prepass has drawn its depth and nothing behind can draw there (matching the
+     unflagged look would need the alpha in the prepass: a fragment shader of its own). The smoke: a flagged plate at
+     instance alpha -1 draws, to the byte, as the unflagged plate at alpha 0 (no magenta with the hole finder), where
+     the unflagged plate at -1 lets the ground through over its 9,496 pixels. The cover adds no `discard` (it is laid
+     after it) and neither does still ice.
 8. **Refusals** apply with `BTBH_GPU_SCENE_PREPASS=0` too: the switch ignores the bit, the batches stay what the host
    gave. "A skinned model" is any batch with `animation_library` or `animation_pose`.
 9. **Exact ties, made precise.** At an exact depth tie a flagged surface shows over a surface drawn before it, whatever
@@ -630,14 +642,15 @@ Where the implementation departs from the text above or makes it precise, and wh
     depth writes on (the first build) and off. The smoke holds every flagged frame to the `LESS_EQUAL` reference to the
     byte (a hole would show there) through five post chains, the opaque sort, FSR 3's jitter, the split, the lift and
     renders into targets. RADV (v2 on the Steam Machine and the Deck) and Metal (the Mac session's `check.sh`, which
-    runs the new smoke) are still to be checked: item 12.
+    runs the new smoke) are still to be checked: items 12 and 15.
 11. **The hole finder, `BTBH_DEBUG_PREPASS=1`** (read once a present): a frame that draws a prepass clears its scene
     colour to magenta (1, 0, 1) instead of its clear colour; nothing else changes. A pixel the prepass covered and the
     opaque pass didn't shade keeps the magenta, because nothing behind the prepass's depth can draw there: a hole is
     magenta whatever lies behind it. A pixel no surface covers at all (the sky, past the ground's edge) is magenta too.
     The fog and the post chain act on it as on any pixel (the fog tints a far hole, FSR 3 accumulates a flickering
     one). No pipeline, shader or pass: the opaque pass's clear colour. In the smoke the city turns magenta only past the
-    ground, and a flagged plate the scene shader discards turns magenta.
+    ground. With the opaque pass's cut-off left at the batch's (a mutation of item 7's fix), the flagged plate at alpha
+    -1 turns magenta over its 9,496 pixels: a hole shows.
 12. **Checking a platform for holes** (v2's gamescopectl captures of the kit at 4K on RADV): capture with
     `BTBH_DEBUG_PREPASS=1`, then the same frames with `BTBH_GPU_SCENE_PREPASS=0` (no prepass: no magenta anywhere).
     - **Where holes would show first:** the silhouettes of flagged pieces against the street and the sky (edge pixels,
@@ -655,8 +668,6 @@ Where the implementation departs from the text above or makes it precise, and wh
     - **An exact tie** (item 9) shows the later-drawn flagged surface over the earlier one: a few pixels along lines
       where surfaces meet, steady while the camera holds still, never magenta; with `BTBH_GPU_SCENE_PREPASS=0` the
       earlier one shows there.
-    - **A whole flagged surface magenta** in every frame is a host's negative vertex or instance alpha (item 7), not
-      the driver.
     - Any magenta inside the city on a platform means its driver doesn't hold the position invariant across the two
       pipelines: phase 2's `precise` variants for prepassed batches.
 13. **The tests** ("Platforms and testing"): item 3's smoke is `btbh_gpu_scene_prepass_smoke` (with a verify run and a
@@ -664,7 +675,21 @@ Where the implementation departs from the text above or makes it precise, and wh
     new smoke's reference holds the flagged frames to the byte, where the other smokes could only allow ties by count.
     The frame bench gained `+prepass` (the bit on every kit draw, the ground without) and the presets `4k-native` (4K at
     render scale 1 through FSR 3) and `4k-plain` (native 4K, no upscaler); `tools/frame_bench_summary.py` takes
-    `--group main+prepass` (a group a line doesn't print counts 0).
+    `--group main+prepass` (a group a line doesn't print counts 0; a name no split line prints fails, as a mistyped
+    one). After the review the smoke also holds:
+    - a flagged and an unflagged neighbour, identical but for the bit (each wall piece's two halves): the shadow and
+      cascade-source runs equal the plain frame's (7 and 2 run draws), the opaque pass parts them while the prepass
+      runs (4 run draws to 0), and with `PREPASS=0` the runs, the pipeline binds, the draws and the pixels are the plain
+      frame's;
+    - the negative alpha of item 7;
+    - the exact pipeline counts (6 and 7, the prewarm 13), also for `_prewarm_render_to_target` (13, then a render into
+      the target makes nothing);
+    - the `dug_by` refusal through the present and the prewarm;
+    - the cost log's pass lines (`prepass_ms`, `prepass_tris`, `prepass_draws`) and model lines (`prepass_ktris`).
+
+    Mutations it catches: the cut-off left at the batch's (the plate magenta), the bit back in the shared key (the
+    shadow runs 7 to 0), the opaque key without the bit (7,298 pixels off the reference; the verify mode names the
+    pipeline and `alpha_cutoff`).
 14. **The cost, measured:**
 
     The frame bench's kit (`kit4+arena`: 6,000 instances of the 32 kit pieces, 2.16 million triangles in 1,504 draws,
@@ -692,6 +717,10 @@ Where the implementation departs from the text above or makes it precise, and wh
     2.388 to 2.001 (-0.390), the frame **+0.046** in one view and +0.227 split; render scale 1 -0.271 and -0.056; the
     Deck preset +0.385 and +0.435; 4K High with the ground first -0.365.
 
+    After the review's fixes (the opaque run key, the cut-off), 4K High in one view again, twice: the opaque pass 2.387
+    to 1.344 ms, the frame **-0.606** [-0.611, -0.588] and -0.589 [-0.612, -0.583]: the same within the noise (the
+    kit's flagged draws still continue one opaque run; only the ground is unflagged).
+
     - **The depth-only pass costs 0.42-0.49 ms here,** not the 0.25-0.35 estimated ("Cost"). It is the same at 0.58 and
       at 8.3 megapixels, and with two views (each clips the other's half away), and it scales with the instances (600
       instances: about 0.04 ms), not with the draws (`kit32` and `kit1`: the same): the kit's small triangles' setup,
@@ -703,3 +732,34 @@ Where the implementation departs from the text above or makes it precise, and wh
       preset (+0.29, split +0.42) and, at -0.06, in 4K High's split. v2's own A/B with `BTBH_GPU_SCENE_PREPASS=0`
       decides, as decision 13 says: its pixels are dearer than the bench's (its 4K High opaque pass is 3.5-3.7 ms
       against 2.4).
+15. **Open risk: invariance on RADV and Metal** (the review of 2026-11-29). Both passes draw a flagged batch from the
+    same vertex shader file with the same inputs, state and blocks (the review traced each), so what is left is the
+    driver compiling the vertex stage twice. NVIDIA (Windows) is proven by the smoke; RADV and Metal are not.
+    - **RADV** (v2's Steam Machine and Deck): nothing to build. v2 captures with the hole finder (item 12) before a
+      preset ships with the bit; a Vulkan run of `btbh_gpu_scene_prepass_smoke` there would check it to the byte.
+    - **Metal, what invariance would take.** The shaders go HLSL to SPIR-V (DXC through shadercross) to MSL (SPIRV-Cross
+      through shadercross, which sets only the MSL version, 2.4) to `xcrun metal -std=macos-metal2.4` with its default
+      fast math and no `-fpreserve-invariance` (`CMakeLists.txt`, the metallib step). Today's MSL has
+      `float4 gl_Position [[position]]` and nothing in `shaders/gpu` is `precise`. Two ways, both tried with
+      shadercross on a small vertex shader:
+      - `[[position, invariant]]`: SPIRV-Cross emits it when the SPIR-V position carries `Invariant` (MSL 2.1 and up),
+        and then stops forwarding expressions into it. DXC never emits `Invariant` itself (`precise` gives
+        `NoContraction`), but `[[vk::ext_decorate(18)]]` on an `out float4 position : SV_Position` parameter does
+        (tried; DXC's source leaves struct members out, and the scene vertex shaders return the position in their
+        output struct, so it would move to a parameter). Metal honours `invariant` only with `-fpreserve-invariance` on
+        the `metal` command (Apple's spec; not checked here, no Mac), which would go on the files that use it.
+      - `precise` on the position math: DXC marks it `NoContraction`, and SPIRV-Cross writes the marked adds,
+        subtracts, multiplies and matrix products as `[[clang::optnone]]` helpers on `fma` (`spvFAdd`, `spvFMul`,
+        `spvFMulMatrixVector`), which fast math can't fuse or reorder. A vector times a scalar stays a plain `*`, so it
+        is partial. (SPIRV-Cross's `invariant_float_math` would do every operation, but shadercross doesn't expose it.)
+    - **Other shaders' bytes.** Either way the change lands in the four static vertex shaders the prepass uses
+      (`production_model.vert`, `_detail_table`, `_lift`, `_detail_table_lift`), which every scene pipeline uses: their
+      SPIR-V and MSL change for every batch, flagged or not, on every platform (`Invariant` or `NoContraction` reach
+      Vulkan too), and `-fpreserve-invariance` on the whole metallib loop would reach every Metal shader's compile.
+      Confined to prepassed batches it is four variant shaders (the same sources with a define, as the `_hdr` ones)
+      used only by the prepass's pipelines and the prepassed opaque ones, with the flag on those four files: phase 2's
+      `precise` variants. Not built: it adds shaders and pipeline paths and changes the Vulkan pipelines proven on
+      NVIDIA, and it can't be checked on this machine (no Mac); the gate below catches what it would fix.
+    - **Gate:** before any Mac consumer sets the bit, the Mac session's `check.sh` must pass
+      `btbh_gpu_scene_prepass_smoke` (the flagged frames held to the `LESS_EQUAL` reference to the byte: a hole fails
+      it). If it fails, the variants above. No Mac consumer uses the bit today.
