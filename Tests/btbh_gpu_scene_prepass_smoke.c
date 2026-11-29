@@ -74,14 +74,17 @@
  *   the flagged scene with it (and through _prewarm_render_to_target), presents (renders) of the flagged scene, the
  *   unflagged one and one drawing the walls both ways make no shader and no pipeline. An unknown prewarm bit is
  *   refused.
- * - check_presents_ignore_prewarm_flags: a present with every prewarm bit set is the frame without, to the byte.
+ * - check_presents_ignore_prewarm_flags: a present (plain, and with the SSAO and SSR) and a render into a target with
+ *   every prewarm bit set are the frames without, to the byte.
  *
  * BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_prepass_smoke_runs_verify): the prepass's runs are checked as the
  * other passes' (btbh_gpu_smoke_runs_verify.h). BTBH_PREPASS_SMOKE_COST_LOG=1 (CTest's
  * btbh_gpu_scene_prepass_smoke_cost_log): only the cost log's check: the core's BTBH_GPU_COST lines, redirected to a
  * file, carry prepass_ms on split frames and prepass_tris and prepass_draws, and a frame without a flagged batch
- * carries none of them. Since 0.21.0 also the split frames' ssr group: ssr_ms beside ssao_ms with SSAO and SSR (full
- * and half resolution, one view and two), none without SSR; the pass frames' ao and ssr steps on every pass line.
+ * carries none of them. Since 0.21.0 also the split frames' ssr group: ssr_ms beside ssao_ms with the SSAO and SSR
+ * (full and half resolution, one view and two), with the contact HBAO and SSR (full and half resolution) and with
+ * KEEP_HBAO's contact HBAO under the additive cascades and SSR; none without SSR; the pass frames' ao and ssr steps on
+ * every pass line.
  *
  * BTBH_PREPASS_SMOKE_DUMP=<dir> writes the frames. It needs a GPU and the production shaders; with no device it is
  * skipped (77). */
@@ -2678,25 +2681,55 @@ static void check_prewarm_both(BTBHGPUDevice *device) {
     close_window(&smoke);
 }
 
-/* 0.21.0: presents ignore the post's prewarm_flags (the prewarms' options): with every bit set the flagged frame is the
-   frame without them, to the byte, with the same draws. */
+/* 0.21.0: presents and renders into targets ignore the post's prewarm_flags (the prewarms' options): with every bit set
+   the flagged frame is the frame without them, to the byte, with the same draws: the window's frame with the plain
+   chain and with the SSAO and SSR, and a render into the window's target with the SSAO and SSR. */
 static void check_presents_ignore_prewarm_flags(SmokeWindow *smoke) {
-    Frame frame = frame_default();
-    frame.options.chain = CHAIN_PLAIN;
-    frame.options.prepass = true;
-    frame.angle[0] = 0.5f;
-    Result without;
-    Result with;
-    frame_pixels(smoke, &frame, &without);
-    frame.options.prewarm_flags = 0xFFu;
-    frame_pixels(smoke, &frame, &with);
-    const uint32_t differing = differing_pixels(without.pixels, with.pixels, WIDTH * HEIGHT);
-    printf("presents ignore prewarm_flags: %u pixels differ with every bit set\n", differing);
-    assert(differing == 0u);
-    assert(with.report.draw_call_count == without.report.draw_call_count);
-    assert(with.report.draw_call_count > with.report.primitive_draw_count);
-    free_result(&without);
-    free_result(&with);
+    for (uint32_t chain = 0u; chain < 2u; ++chain) {
+        Frame frame = frame_default();
+        frame.options.chain = chain == 0u ? CHAIN_PLAIN : CHAIN_SSAO_SSR;
+        frame.options.prepass = true;
+        frame.angle[0] = 0.5f;
+        Result without;
+        Result with;
+        frame_pixels(smoke, &frame, &without);
+        frame.options.prewarm_flags = 0xFFu;
+        frame_pixels(smoke, &frame, &with);
+        const uint32_t differing = differing_pixels(without.pixels, with.pixels, WIDTH * HEIGHT);
+        printf("presents ignore prewarm_flags (%s): %u pixels differ with every bit set\n",
+            chain == 0u ? "plain" : "SSAO and SSR", differing);
+        assert(differing == 0u);
+        assert(with.report.draw_call_count == without.report.draw_call_count);
+        assert(with.report.draw_call_count > with.report.primitive_draw_count);
+        free_result(&without);
+        free_result(&with);
+    }
+    static Scene scene;
+    SceneOptions options;
+    memset(&options, 0, sizeof(options));
+    options.chain = CHAIN_SSAO_SSR;
+    options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+    options.prepass = true;
+    uint8_t *pixels[2] = { NULL, NULL };
+    uint32_t draw_calls[2] = { 0u, 0u };
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        options.prewarm_flags = pass == 0u ? 0u : 0xFFu;
+        build_scene(smoke, &options, &scene);
+        BTBHGPUSceneReport report;
+        const BTBHGPUResult status = draw_scene(smoke, &scene, true, &report);
+        if (status != BTBH_GPU_OK) {
+            fprintf(stderr, "render into the target: %s\n", report.message);
+        }
+        assert(status == BTBH_GPU_OK);
+        draw_calls[pass] = report.draw_call_count;
+        pixels[pass] = read_texture(smoke->window, smoke->target);
+    }
+    const uint32_t differing = differing_pixels(pixels[0], pixels[1], TARGET_SIZE * TARGET_SIZE);
+    printf("renders into targets ignore prewarm_flags (SSAO and SSR): %u pixels differ with every bit set\n",
+        differing);
+    assert(differing == 0u && draw_calls[0] == draw_calls[1]);
+    free(pixels[0]);
+    free(pixels[1]);
 }
 
 /* A field of a cost log line (" name=value"), or -1 when the line doesn't print it. */
@@ -2714,9 +2747,35 @@ enum {
     COST_SSR_HALF = 2,  /* the SSAO and half-resolution SSR (RFC 0021) */
     COST_NO_SSR = 3,    /* the HBAO, no SSR */
     COST_VIEWS = 4,     /* two views, the SSAO and full-resolution SSR */
-    COST_PHASE_COUNT = 5
+    COST_HBAO_SSR = 5,  /* the HBAO (contact) and full-resolution SSR: the HBAO's own split, then the resolve's */
+    COST_HBAO_HALF = 6, /* the HBAO (contact) and half-resolution SSR */
+    COST_KEEP_HBAO = 7, /* KEEP_HBAO's contact HBAO, laid before the additive cascades, and full-resolution SSR */
+    COST_PHASE_COUNT = 8
 };
-static const uint32_t cost_phase_frames[COST_PHASE_COUNT] = { 600u, 4u, 40u, 40u, 40u };
+static const uint32_t cost_phase_frames[COST_PHASE_COUNT] = { 600u, 4u, 40u, 40u, 40u, 40u, 40u, 40u };
+
+/* The cost log's HBAO phases: CHAIN_HBAO's contact HBAO (or, for KEEP_HBAO, CHAIN_CASCADES' additive cascades with
+   it under BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO), and CHAIN_SSAO_SSR's reflections, at half resolution when
+   asked. */
+static void cost_hbao_post(BTBHGPUScenePost *post, bool keep_hbao, bool half) {
+    post->ssao_enabled = 2u;
+    post->ssao_radius = 0.6f;
+    post->ssao_intensity = 1.0f;
+    post->ssao_power = 1.5f;
+    post->ssao_bias = 0.05f;
+    post->ssao_contact = 1u;
+    post->ssr_intensity = 0.6f;
+    post->ssr_max_roughness = 0.9f;
+    post->ssr_max_distance = 12.0f;
+    post->ssr_thickness = 0.5f;
+    post->flags |= (uint8_t)(BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY | BTBH_GPU_SCENE_POST_SSR_FACING_HITS);
+    if (keep_hbao) {
+        post->flags |= (uint8_t)BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO;
+    }
+    if (half) {
+        post->flags |= (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+    }
+}
 
 /* BTBH_PREPASS_SMOKE_COST_LOG=1: the cost log's prepass fields and (since 0.21.0) its split frames' ssr group, read
    back from its lines (stdout redirected). */
@@ -2733,7 +2792,8 @@ static int check_cost_log(BTBHGPUDevice *device) {
     FILE *file = freopen(path, "w", stdout);
     assert(file != NULL);
     /* 600 flagged frames (the per-model lines come once every 600 frames: these with the prepass's triangles), then 4
-       without; then 40 each with half-resolution SSR, with the HBAO and no SSR, and with two views.
+       without; then 40 each with half-resolution SSR, with the HBAO and no SSR, with two views, with the HBAO and SSR
+       at full and at half resolution, and with KEEP_HBAO's contact HBAO under the cascades and SSR.
        BTBH_GPU_COST_PASSES=1 (main sets it): about a quarter of the frames are pass frames, with their own lines. */
     const BTBHGPUSceneView views[2] = { split_view(0.3f, false), split_view(1.3f, true) };
     uint32_t phase_end[COST_PHASE_COUNT];
@@ -2749,12 +2809,16 @@ static int check_cost_log(BTBHGPUDevice *device) {
         }
         SceneOptions options;
         memset(&options, 0, sizeof(options));
-        options.chain = phase == COST_NO_SSR ? CHAIN_HBAO : CHAIN_SSAO_SSR;
+        options.chain = phase == COST_NO_SSR ? CHAIN_HBAO
+            : (phase == COST_KEEP_HBAO ? CHAIN_CASCADES : CHAIN_SSAO_SSR);
         options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
         options.prepass = phase == COST_FLAGGED;
         build_scene(&smoke, &options, &scene);
         if (phase == COST_SSR_HALF) {
             scene.post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+        }
+        if (phase == COST_HBAO_SSR || phase == COST_HBAO_HALF || phase == COST_KEEP_HBAO) {
+            cost_hbao_post(&scene.post, phase == COST_KEEP_HBAO, phase == COST_HBAO_HALF);
         }
         BTBHGPUSceneReport report;
         if (phase == COST_VIEWS) {
@@ -2793,9 +2857,12 @@ static int check_cost_log(BTBHGPUDevice *device) {
     uint32_t without_fields = 0u;
     uint32_t model_lines = 0u;
     uint32_t model_prepass = 0u;
-    uint32_t split_lines[COST_PHASE_COUNT] = { 0u, 0u, 0u, 0u, 0u };
-    double ssao_sum[COST_PHASE_COUNT] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
-    double ssr_sum[COST_PHASE_COUNT] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    uint32_t split_lines[COST_PHASE_COUNT];
+    double ssao_sum[COST_PHASE_COUNT];
+    double ssr_sum[COST_PHASE_COUNT];
+    memset(split_lines, 0, sizeof(split_lines));
+    memset(ssao_sum, 0, sizeof(ssao_sum));
+    memset(ssr_sum, 0, sizeof(ssr_sum));
     uint32_t line_phase = 0u;
     while (fgets(line, (int)sizeof(line), log) != NULL) {
         if (strncmp(line, "BTBH_GPU_COST_MODEL rank=", 25) == 0) {
@@ -2862,7 +2929,8 @@ static int check_cost_log(BTBHGPUDevice *device) {
         model_lines, model_prepass);
     static const char *const phase_names[COST_PHASE_COUNT] = {
         "the prepass, SSAO and SSR", "SSAO and SSR", "SSAO and half-resolution SSR", "HBAO, no SSR",
-        "two views, SSAO and SSR"
+        "two views, SSAO and SSR", "HBAO and SSR", "HBAO and half-resolution SSR",
+        "KEEP_HBAO's contact HBAO, the cascades and SSR"
     };
     for (uint32_t index = 0u; index < COST_PHASE_COUNT; ++index) {
         const double count = split_lines[index] > 0u ? (double)split_lines[index] : 1.0;
@@ -2872,8 +2940,10 @@ static int check_cost_log(BTBHGPUDevice *device) {
     }
     assert(frames == total_frames && split_with > 0u && pass_with > 0u && without_fields == total_frames - 600u);
     assert(model_lines > 0u && model_prepass > 0u);
-    assert(split_lines[COST_FLAGGED] > 0u && split_lines[COST_SSR_HALF] > 0u && split_lines[COST_NO_SSR] > 0u &&
-        split_lines[COST_VIEWS] > 0u);
+    /* (Every phase but the 4 plain frames has split lines: about a quarter of 40 frames each.) */
+    for (uint32_t index = 0u; index < COST_PHASE_COUNT; ++index) {
+        assert(index == COST_PLAIN || split_lines[index] > 0u);
+    }
     return 0;
 }
 

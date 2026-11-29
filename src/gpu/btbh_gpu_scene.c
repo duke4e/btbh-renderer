@@ -10123,8 +10123,9 @@ void btbh_gpu_scene_set_prepass_test_offset(float clip_x) {
 }
 
 /* RFC 0016: whether a batch draws in the depth prepass (and then at LESS_EQUAL in the opaque pass) this frame: it has
-   the bit, and BTBH_GPU_SCENE_PREPASS doesn't ignore it. The present and the prewarms refused the batches the prepass
-   can't draw (btbh_gpu_scene_prepass_problem), so such a batch is opaque, static, LESS and without a stencil. */
+   the bit, and BTBH_GPU_SCENE_PREPASS doesn't ignore it. The present refuses, and (since 0.21.0) the prewarms drop the
+   bit from, the batches the prepass can't draw (btbh_gpu_scene_prepass_problem), so such a batch is opaque, static,
+   LESS and without a stencil. */
 static bool btbh_gpu_scene_batch_prepassed(const BTBHGPUSceneFrameSetup *setup, const BTBHGPUSceneGeometryBatch *batch) {
     return setup->prepass && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) != 0u;
 }
