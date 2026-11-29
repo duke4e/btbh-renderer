@@ -8,8 +8,21 @@ Texture2D<float4> normal_texture : register(t3, space2);
 SamplerState normal_sampler : register(s3, space2);
 Texture2D<float4> ambient_specular_texture : register(t4, space2);
 SamplerState ambient_specular_sampler : register(s4, space2);
+// RFC 0021 (since 0.20.0): BTBH_SSR_PASS picks what this source builds. 0 (undefined) is the resolve,
+// production_ssao_resolve.frag; 1, 2 and 3 are the half-resolution reflections' trace, denoise and upsample
+// (production_ssr_trace.frag, production_ssr_denoise.frag, production_ssr_upsample.frag, for
+// BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION; their passes at the end). The resolve's text and compiled bytes are as before.
+#ifndef BTBH_SSR_PASS
+#define BTBH_SSR_PASS 0
+#endif
+#if BTBH_SSR_PASS >= 2
+// The denoise and the upsample read the half-size reflections in the occlusion's slot.
+Texture2D<float4> reflection_texture : register(t5, space2);
+SamplerState reflection_sampler : register(s5, space2);
+#else
 Texture2D<float> ssao_texture : register(t5, space2);
 SamplerState ssao_sampler : register(s5, space2);
+#endif
 Texture2D<float4> emission_texture : register(t6, space2);
 SamplerState emission_sampler : register(s6, space2);
 
@@ -125,12 +138,14 @@ float4 sample_normal_at(int2 pixel)
     return normal_texture.SampleLevel(normal_sampler, uv, 0.0f);
 }
 
+#if BTBH_SSR_PASS == 0
 float sample_ssao_at(int2 pixel, float2 resolution)
 {
     const float2 uv =
         (float2(pixel) + 0.5f) / resolution;
     return ssao_texture.SampleLevel(ssao_sampler, uv, 0.0f);
 }
+#endif
 
 float3 world_position(int2 pixel, float depth)
 {
@@ -174,6 +189,7 @@ float view_depth(int2 pixel, float depth)
     return abs(1.0f / homogeneous_world.w);
 }
 
+#if BTBH_SSR_PASS == 0
 int2 representative_full_pixel(
     int2 half_pixel,
     int2 full_resolution,
@@ -330,6 +346,7 @@ float depth_aware_upsample(float2 uv)
     }
     return saturate(result / max(weight_sum, 0.00001f));
 }
+#endif
 
 // The view depth (render units along the camera's axis) of the scene at `uv` and depth-buffer `depth`.
 float view_depth_at(float2 uv, float depth)
@@ -586,6 +603,7 @@ float specular_occlusion(
     );
 }
 
+#if BTBH_SSR_PASS == 0
 float4 main(FragmentInput input) : SV_Target0
 {
     const float2 uv = input.texture_coordinate;
@@ -688,3 +706,522 @@ float4 main(FragmentInput input) : SV_Target0
         ambient_specular * specular_ratio;
     return float4(resolved + reflection, 1.0f);
 }
+#else
+// ---- RFC 0021 (since 0.20.0): the reflections traced at half the render size ----
+// BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION's three passes, each drawn for one view or clipped to each view's half
+// (RFC 0014) with that view's block:
+// - the trace (BTBH_SSR_PASS 1) into a target of ceil(W / 2) x ceil(H / 2): one ray for each 2 x 2 block of render
+//   pixels, from the first of its pixels that reflects;
+// - the denoise (2) into a second target of that size: each traced texel evened out over its neighbours;
+// - the upsample (3) at the render size, drawn over the opaque scene (target + rgb, its alpha kept): each pixel that
+//   reflects takes what the four texels round it saw, with its own gate, Fresnel and roughness fade.
+// Texel t's block is render pixels 2t and 2t + 1 each way; its centre, the block's shared corner, lies at
+// (2t + 1) * inverse_resolution in UV (ssr_block_centre). A block has a class, its flat normal (ssr_block_class: the
+// average of its pixels' normals, snapped), and a plane: the class's plane through the traced pixel. A texel holds in rgb
+// what its ray saw, times the ray's own fades; in a, minus the linear depth (ssr_linear_depth) at which the camera's ray
+// through the block's centre meets that plane, or 1 (the targets' clear) where the block traced nothing: a texel was
+// traced where a is a finite negative (ssr_traced, a test of its bits, so that a NaN or an infinity reads as untraced
+// whatever a backend's fast math assumes). The denoise and the upsample read the targets through a point sampler
+// at texel centres (no neighbour mixes in). (Which view drew a texel is a matter of the half-size target's own UV,
+// (t + 0.5) / its size, which the clipped draw rasterized: view_own_side takes that.)
+
+// The block's centre (its shared corner) in UV: texel `texel` of the half-size targets.
+float2 ssr_block_centre(int2 texel)
+{
+    return (2.0f * float2(texel) + 1.0f) * inverse_resolution;
+}
+
+// Whether a texel's a marks a traced block: a finite negative, its bits 0x80000001 (the least negative) to 0xff7fffff
+// (-FLT_MAX). An integer test, not a float compare, so that no fast math folds a NaN's or an infinity's test (Metal's
+// may: !(a < 0) became a >= 0); the clear (1), 0, any positive value and every NaN or infinity read as untraced.
+bool ssr_traced(float a)
+{
+    return asuint(a) - 0x80000001u < 0x7f7fffffu;
+}
+
+// Whether the view-projection is orthographic: its inverse's last row (0, 0, 0, 1), w the same everywhere.
+bool ssr_orthographic()
+{
+    const float4 last = inverse_view_projection[3];
+    return abs(last.x) + abs(last.y) + abs(last.z) <= 1.0e-6f * abs(last.w);
+}
+
+// Under an orthographic view, the world length of a unit of depth-buffer value (its depth range).
+float ssr_depth_range()
+{
+    return length(float3(inverse_view_projection[0].z, inverse_view_projection[1].z, inverse_view_projection[2].z));
+}
+
+// The depth the passes weigh by: the view depth under a perspective (view_depth's, 1 / |w|); under an orthographic view,
+// where w is 1 everywhere, the distance from the near plane (the depth-buffer value times the depth range).
+float ssr_linear_depth(int2 pixel, float depth)
+{
+    return ssr_orthographic() ? depth * ssr_depth_range() : view_depth(pixel, depth);
+}
+
+// A block's class: the flat normal (flat_surface_normal) of the normal target read bilinearly at its centre, the average
+// of its four pixels' normals, which evens out what a normal map, ripples, puddles' bumps or ice plates tilt pixel by
+// pixel (the target's length carries the HBAO's part, so it is normalized first). The read doesn't look at the line
+// between views or at a target view's rect: a block across either averages in the other view's or the cleared outside's
+// normals, as one at the background's edge does the background's (Known). Keeping it to the view's half (the review's
+// finding 5) cost the passes 6 % at 4K High in frames of one view too, though none of their pixels took it.
+float3 ssr_block_class(int2 texel)
+{
+    const float3 encoded = normal_texture.SampleLevel(normal_sampler, ssr_block_centre(texel), 0.0f).xyz * 2.0f - 1.0f;
+    return flat_surface_normal(dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 1.0f));
+}
+
+// Whether two blocks' classes may share their rays. By how far their flat normals' heights lie apart, so that the
+// ground (and anything level: roofs, sills, the ice), a wall and a ceiling keep apart where they meet, where their planes'
+// depths agree (1 within 0.3, 0 from 0.6 on); and two walls by their headings, loosely, so that they part at a crease
+// (where their planes meet too: a building's corner) and what a normal map turns a block's average by doesn't part two
+// blocks (1 within 60 degrees, 0 from 75: 45 and 60 parted more of the frame bench's walls of random normals, leaving
+// holes). A pixel's own heading against its block's can trip it on a strong normal map; and a block straddling a
+// corner averages to a heading between the faces, which matches both (Known).
+float ssr_class_weight(float3 a, float3 b)
+{
+    const float level = saturate((0.6f - abs(a.y - b.y)) / 0.3f);
+    // (Walls: flat_surface_normal snapped them level, y 0 and xz a unit heading.)
+    return abs(a.y) < 0.35f && abs(b.y) < 0.35f ? level * saturate((dot(a.xz, b.xz) - 0.26f) / 0.24f) : level;
+}
+
+// The plane through `position` with normal `plane_normal` as the screen sees it, so that its linear depth
+// (ssr_linear_depth) at NDC (x, y) is ssr_plane_depth's of x * plane.x + y * plane.y + plane.z. False (plane 0) where the
+// camera's rays run along the plane, seen edge on.
+bool ssr_screen_plane(float3 position, float3 plane_normal, out float3 plane)
+{
+    // In clip space the plane is q . (x, y, d, 1) = 0 for the depth-buffer value d at NDC (x, y), so d is affine in x
+    // and y. Under a perspective 1 / view depth is the last row of inverse_view_projection times (x, y, d, 1), affine
+    // with it; under an orthographic view the linear depth is d times the depth range.
+    const float4 q = mul(float4(plane_normal, -dot(plane_normal, position)), inverse_view_projection);
+    plane = float3(0.0f, 0.0f, 0.0f);
+    if (abs(q.z) <= 1.0e-6f * (abs(q.x) + abs(q.y) + abs(q.w)))
+    {
+        return false;
+    }
+    if (ssr_orthographic())
+    {
+        plane = -float3(q.x, q.y, q.w) * (ssr_depth_range() / q.z);
+        return true;
+    }
+    const float4 last = inverse_view_projection[3];
+    const float scale = last.z / q.z;
+    plane = float3(last.x - q.x * scale, last.y - q.y * scale, last.w - q.w * scale);
+    return true;
+}
+
+// The linear depth of `plane` (ssr_screen_plane) where the camera's ray through `uv` meets it.
+float ssr_plane_depth(float3 plane, float2 uv)
+{
+    const float value = dot(plane, float3(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0f));
+    return ssr_orthographic() ? value : 1.0f / max(abs(value), 1.0e-20f);
+}
+
+#if BTBH_SSR_PASS == 1
+// What the surface at `uv` (a pixel's centre) sees along `ray`: screen_space_reflection's march, hit test, facing hits,
+// blur and the ray's fades (the screen's edge, the march's end, the line between two views, the facing hit's
+// confidence), without the pixel's Fresnel, intensity and roughness fade, which the upsample applies at each pixel.
+// (A copy of the march: sharing it with screen_space_reflection changed the resolve's compiled bytes.)
+float3 ssr_trace_ray(float2 uv, float3 position, float3 flat_normal, float3 ray, float roughness)
+{
+    // Each pixel staggers its first step, so the steps do not band (the traced pixel's own, as at full resolution).
+    const float dither = frac(
+        52.9829189f * frac(dot(uv / inverse_resolution, float2(0.06711056f, 0.00583715f)))
+    );
+    const float3 origin = position + flat_normal * 0.02f;
+    float step_length = 0.12f;
+    float previous_t = 0.0f;
+    float t = step_length * (0.5f + dither);
+    bool hit = false;
+    float2 hit_uv = float2(0.0f, 0.0f);
+    float hit_confidence = 1.0f;
+    bool last_step = false;
+    const float margin = line_margin();
+    [loop]
+    for (uint march = 0u; march < 24u && t < ssr_controls.z && !last_step; ++march)
+    {
+        float4 clip = mul(view_projection, float4(origin + ray * t, 1.0f));
+        if (clip.w <= 0.0001f)
+        {
+            break;
+        }
+        float2 sample_uv = clip_to_uv(clip);
+        // (RFC 0014: a step that would reach the line between two views ends `margin` render pixels inside the view's
+        // edge and is the march's last, as at full resolution.)
+        if (!view_own_side_by(sample_uv, inverse_resolution, margin))
+        {
+            const float inside =
+                view_side_in_clip(mul(view_projection, float4(origin + ray * previous_t, 1.0f)), margin);
+            const float outside = view_side_in_clip(clip, margin);
+            if (!(inside > 0.0f && outside <= 0.0f))
+            {
+                break;
+            }
+            t = lerp(previous_t, t, inside / (inside - outside));
+            clip = mul(view_projection, float4(origin + ray * t, 1.0f));
+            sample_uv = clip_to_uv(clip);
+            last_step = true;
+        }
+        if (any(sample_uv <= 0.0f) || any(sample_uv >= 1.0f))
+        {
+            break;
+        }
+        const float scene_depth = depth_texture.SampleLevel(depth_sampler, sample_uv, 0.0f);
+        if (clip.z / clip.w > scene_depth && scene_depth < 0.99999f)
+        {
+            float low = previous_t;
+            float high = t;
+            [unroll]
+            for (int refine = 0; refine < 5; ++refine)
+            {
+                const float middle = (low + high) * 0.5f;
+                const float4 middle_clip = mul(view_projection, float4(origin + ray * middle, 1.0f));
+                const float middle_depth =
+                    depth_texture.SampleLevel(depth_sampler, clip_to_uv(middle_clip), 0.0f);
+                if (middle_clip.z / middle_clip.w > middle_depth)
+                {
+                    high = middle;
+                }
+                else
+                {
+                    low = middle;
+                }
+            }
+            const float4 crossing_clip = mul(view_projection, float4(origin + ray * high, 1.0f));
+            const float2 crossing_uv = clip_to_uv(crossing_clip);
+            const float crossing_depth = depth_texture.SampleLevel(depth_sampler, crossing_uv, 0.0f);
+            if (crossing_depth < 0.99999f &&
+                crossing_clip.w - view_depth_at(crossing_uv, crossing_depth) < ssr_controls.w)
+            {
+                if (ssr_hit_options.x > 0.5f)
+                {
+                    const float3 encoded = normal_texture.SampleLevel(normal_sampler, crossing_uv, 0.0f).xyz *
+                        2.0f - 1.0f;
+                    const float facing = dot(encoded, encoded) > 0.00001f ? -dot(normalize(encoded), ray) : 1.0f;
+                    if (facing <= 0.0f)
+                    {
+                        previous_t = t;
+                        step_length *= 1.18f;
+                        t += step_length;
+                        continue;
+                    }
+                    hit_confidence = smoothstep(0.0f, 0.15f, facing) * (1.0f - smoothstep(
+                        ssr_controls.w * 0.25f,
+                        ssr_controls.w,
+                        crossing_clip.w - view_depth_at(crossing_uv, crossing_depth)
+                    ));
+                }
+                hit_uv = crossing_uv;
+                t = high;
+                hit = true;
+                break;
+            }
+        }
+        previous_t = t;
+        step_length *= 1.18f;
+        t += step_length;
+    }
+    if (!hit)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    const float2 edge = min(hit_uv, 1.0f - hit_uv);
+    float fade =
+        saturate(min(edge.x, edge.y) * 12.0f) *
+        (1.0f - smoothstep(0.6f, 1.0f, t / ssr_controls.z));
+    if (any(ssr_hit_options.yz != 0.0f))
+    {
+        // (RFC 0014: the fade by the line between two views, 24 render pixels of the view's edge, as at full
+        // resolution.)
+        const float line_pixels = dot(ssr_hit_options.yzw, float3(hit_uv, 1.0f)) / view_plane_scale();
+        fade *= saturate((line_pixels - margin) / (24.0f - margin));
+    }
+    // Rough surfaces blur what they reflect, the more the farther the hit (at the traced pixel's roughness).
+    const float blur = min(roughness * t * 0.004f, 0.012f);
+    float3 reflected = scene_texture.SampleLevel(scene_sampler, hit_uv, 0.0f).rgb;
+    if (blur > 0.0005f)
+    {
+        const float3 centre_reflection = reflected;
+        reflected = (
+            centre_reflection * 2.0f +
+            blurred_reflection(hit_uv + float2(blur, 0.0f), centre_reflection, margin) +
+            blurred_reflection(hit_uv - float2(blur, 0.0f), centre_reflection, margin) +
+            blurred_reflection(hit_uv + float2(0.0f, blur), centre_reflection, margin) +
+            blurred_reflection(hit_uv - float2(0.0f, blur), centre_reflection, margin)
+        ) / 6.0f;
+    }
+    return reflected * (ssr_hit_options.x > 0.5f ? fade * hit_confidence : fade);
+}
+
+// One texel: its block's ray. The block's four depths, roughnesses and unlit marks come in three gathers at its centre;
+// the first of its pixels, in the order top left, bottom right, top right, bottom left (the same every frame), that
+// passes today's gate (not the background, smoother than ssr_controls.y, not unlit, on the view's own half, a ray that
+// neither turns straight back to the camera nor grazes its surface) is traced from its own position, normal and dither:
+// the first of the block's class (ssr_class_weight at least a half: where a block straddles a wall's foot, the ray the
+// street's pixels take is the street's), else the first whose class it matches at all. A block where none passes
+// traces nothing.
+float4 main(FragmentInput input) : SV_Target0
+{
+    // (Rounded: 1 / inverse_resolution may fall a hair short of the width.)
+    const int2 full_resolution = int2(1.0f / inverse_resolution + 0.5f);
+    const int2 base = int2(input.position.xy) * 2;
+    const float2 centre = float2(base + 1) * inverse_resolution;
+    // (A gather's order: w the top-left texel, z the top-right, x the bottom-left, y the bottom-right. Past the frame's
+    // last row or column the sampler clamps to it, as the pixels below are clamped.)
+    const float4 gathered_depth = depth_texture.GatherRed(depth_sampler, centre);
+    const float4 gathered_roughness = ambient_specular_texture.GatherAlpha(ambient_specular_sampler, centre);
+    const float4 gathered_unlit = emission_texture.GatherAlpha(emission_sampler, centre);
+    const int2 offsets[4] = { int2(0, 0), int2(1, 1), int2(1, 0), int2(0, 1) };
+    const float depths[4] = { gathered_depth.w, gathered_depth.y, gathered_depth.z, gathered_depth.x };
+    const float roughnesses[4] = {
+        gathered_roughness.w, gathered_roughness.y, gathered_roughness.z, gathered_roughness.x
+    };
+    const float unlit[4] = { gathered_unlit.w, gathered_unlit.y, gathered_unlit.z, gathered_unlit.x };
+    const float3 block_class = ssr_block_class(int2(input.position.xy));
+    // 0: none yet; 1: a pixel whose class the block's half matches (ssr_class_weight between 0 and a half); 2: one of
+    // its class (a half or more: the search's end). A pixel of another class (0) isn't traced: the denoise and the
+    // upsample take a texel as the block's class, which such a pixel can't use, and only another surface could.
+    int found = 0;
+    int2 traced_pixel = int2(0, 0);
+    float traced_depth = 1.0f;
+    float traced_roughness = 1.0f;
+    float3 traced_position = float3(0.0f, 0.0f, 0.0f);
+    float3 traced_flat_normal = float3(0.0f, 1.0f, 0.0f);
+    float3 traced_ray = float3(0.0f, 1.0f, 0.0f);
+    [unroll]
+    for (int index = 0; index < 4; ++index)
+    {
+        const int2 pixel = min(base + offsets[index], full_resolution - 1);
+        const float2 uv = (float2(pixel) + 0.5f) * inverse_resolution;
+        const float roughness = saturate(roughnesses[index]);
+        if (found == 2 || ssr_controls.x <= 0.0f || depths[index] >= 0.99999f || roughness >= ssr_controls.y ||
+            unlit[index] > 0.5f || !view_own_side(uv))
+        {
+            continue;
+        }
+        const float3 normal = normalize(sample_normal_at(pixel).xyz * 2.0f - 1.0f);
+        const float3 flat_normal = flat_surface_normal(normal);
+        const float3 position = world_position(pixel, depths[index]);
+        const float3 view = view_direction(pixel, position);
+        const float3 reflecting_normal = normalize(lerp(flat_normal, normal, 0.25f));
+        const float3 ray = reflect(-view, reflecting_normal);
+        const float class_weight = ssr_class_weight(flat_normal, block_class);
+        const int rank = class_weight >= 0.5f ? 2 : (class_weight > 0.0f ? 1 : 0);
+        if (dot(ray, view) > 0.9f || dot(ray, flat_normal) < 0.05f || rank <= found)
+        {
+            continue;
+        }
+        found = rank;
+        traced_pixel = pixel;
+        traced_depth = depths[index];
+        traced_roughness = roughness;
+        traced_position = position;
+        traced_flat_normal = flat_normal;
+        traced_ray = ray;
+    }
+    if (found == 0)
+    {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    // The block's plane at its centre (where the traced surface is seen edge on, its own linear depth stands in), kept
+    // within the half floats' range (above 0, so that it marks a traced texel, and below 65504, near a plane's horizon;
+    // a glossy surface farther than 6e4 render units then matches no texel and takes no reflection: Known).
+    float3 plane;
+    const float centre_depth = clamp(
+        ssr_screen_plane(traced_position, block_class, plane)
+            ? ssr_plane_depth(plane, centre)
+            : ssr_linear_depth(traced_pixel, traced_depth),
+        1.0e-4f,
+        6.0e4f
+    );
+    const float3 radiance = ssr_trace_ray(
+        (float2(traced_pixel) + 0.5f) * inverse_resolution,
+        traced_position,
+        traced_flat_normal,
+        traced_ray,
+        traced_roughness
+    );
+    return float4(radiance, -centre_depth);
+}
+#endif
+
+#if BTBH_SSR_PASS == 2
+// One traced texel evened out: the 3 x 3 texels round it under a tent (1, 1/2, 1/4), each weighted by how near its
+// depth lies to the texel's (saturate(1 - |difference| / (2 % of the depth + 0.02))) and by their blocks' classes
+// (ssr_class_weight), skipping texels that traced nothing, lie past the frame's edge, or (RFC 0014) lie on the other
+// view's half or in the band by the line. a stays the texel's own; a texel that traced nothing stays as it is.
+float4 main(FragmentInput input) : SV_Target0
+{
+    uint width;
+    uint height;
+    reflection_texture.GetDimensions(width, height);
+    const int2 size = int2(width, height);
+    const float2 inverse_size = 1.0f / float2(size);
+    const int2 texel = clamp(int2(input.position.xy), int2(0, 0), size - 1);
+    const float4 centre = reflection_texture.SampleLevel(reflection_sampler, (float2(texel) + 0.5f) * inverse_size, 0.0f);
+    if (!ssr_traced(centre.a))
+    {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    const float centre_depth = -centre.a;
+    const float tolerance = 0.02f * centre_depth + 0.02f;
+    const float3 centre_normal = ssr_block_class(texel);
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    float weight_sum = 0.0f;
+    [unroll]
+    for (int index = 0; index < 9; ++index)
+    {
+        const int2 offset = int2(index % 3, index / 3) - 1;
+        const int2 at = texel + offset;
+        if (any(at < int2(0, 0)) || any(at >= size))
+        {
+            continue;
+        }
+        const float2 at_uv = (float2(at) + 0.5f) * inverse_size;
+        if (!view_own_side(at_uv))
+        {
+            continue;
+        }
+        const float4 tap = index == 4 ? centre : reflection_texture.SampleLevel(reflection_sampler, at_uv, 0.0f);
+        if (!ssr_traced(tap.a))
+        {
+            continue;
+        }
+        const float tent = (offset.x == 0 ? 1.0f : 0.5f) * (offset.y == 0 ? 1.0f : 0.5f);
+        const float class_weight =
+            index == 4 ? 1.0f : ssr_class_weight(ssr_block_class(at), centre_normal);
+        const float weight = tent * saturate(1.0f - abs(-tap.a - centre_depth) / tolerance) * class_weight;
+        sum += tap.rgb * weight;
+        weight_sum += weight;
+    }
+    return float4(weight_sum > 0.0f ? sum / weight_sum : centre.rgb, centre.a);
+}
+#endif
+
+#if BTBH_SSR_PASS == 3
+// One render pixel, drawn over the scene (target + rgb). The four texels round it first: where none traced a ray, no
+// pixel near reflects and nothing else is read (one of the four holds the pixel's own block, so a pixel that reflects
+// is never skipped here). Then today's gate at the pixel itself (the background, the roughness, unlit, a ray straight
+// back to the camera or grazing its surface; RFC 0014: the band by the line, which both views draw, so that no pixel
+// takes both views' reflections). The pixel's surface is its class's plane through the pixel (ssr_screen_plane): its
+// block's class, or its own flat normal where that is of another.
+// Each texel weighs bilinearly, by how near its depth lies to where that plane meets the camera's ray through the
+// texel's block centre (saturate(1 - |difference| / (2 (0.4 % of the depth + 0.02))): a slanted street or wall keeps
+// its neighbours, a step to another surface doesn't), and by its class against the pixel's block's (ssr_class_weight:
+// where a wall meets the street, their planes agree); a texel that traced nothing, or (RFC 0014) lies on the other
+// view's half or in the band by the line, counts for nothing. With no weight left the pixel takes no reflection rather
+// than a neighbour's (a sixteenth, a corner texel's least bilinear share, takes it whole; less fades it). Then the
+// pixel's own Fresnel (its F0 as today: the cascades', the surface's reflectivity, or 0.04; its bent normal),
+// ssr_controls.x, the cap at a half and the roughness fade.
+float4 main(FragmentInput input) : SV_Target0
+{
+    const int2 full_resolution = int2(1.0f / inverse_resolution + 0.5f);
+    const int2 pixel = clamp(int2(input.position.xy), int2(0, 0), full_resolution - 1);
+    const float2 uv = (float2(pixel) + 0.5f) * inverse_resolution;
+    uint low_width;
+    uint low_height;
+    reflection_texture.GetDimensions(low_width, low_height);
+    const int2 low_size = int2(low_width, low_height);
+    const float2 inverse_low_size = 1.0f / float2(low_size);
+    // (In texels: texel t's centre lies at render pixel 2t + 1.)
+    const float2 low = (float2(pixel) + 0.5f) * 0.5f - 0.5f;
+    const int2 base = int2(floor(low));
+    const float2 f = low - float2(base);
+    int2 texels[4];
+    float4 taps[4];
+    bool any_traced = false;
+    [unroll]
+    for (int tap_index = 0; tap_index < 4; ++tap_index)
+    {
+        texels[tap_index] = clamp(base + int2(tap_index & 1, tap_index >> 1), int2(0, 0), low_size - 1);
+        const float2 texel_uv = (float2(texels[tap_index]) + 0.5f) * inverse_low_size;
+        taps[tap_index] = reflection_texture.SampleLevel(reflection_sampler, texel_uv, 0.0f);
+        if (!view_own_side(texel_uv))
+        {
+            taps[tap_index].a = 1.0f;
+        }
+        any_traced = any_traced || ssr_traced(taps[tap_index].a);
+    }
+    if (!any_traced)
+    {
+        discard;
+    }
+    const float intensity = ssr_controls.x;
+    const float max_roughness = ssr_controls.y;
+    const float depth = sample_depth_at(pixel);
+    if (intensity <= 0.0f || depth >= 0.99999f || !view_own_side(uv))
+    {
+        discard;
+    }
+    const float4 specular = ambient_specular_texture.SampleLevel(ambient_specular_sampler, uv, 0.0f);
+    const float roughness = saturate(specular.a);
+    if (roughness >= max_roughness || emission_texture.SampleLevel(emission_sampler, uv, 0.0f).a > 0.5f)
+    {
+        discard;
+    }
+    const float3 normal = normalize(sample_normal_at(pixel).xyz * 2.0f - 1.0f);
+    const float3 position = world_position(pixel, depth);
+    const float3 view = view_direction(pixel, position);
+    const float3 flat_normal = flat_surface_normal(normal);
+    const float3 reflecting_normal = normalize(lerp(flat_normal, normal, 0.25f));
+    const float3 ray = reflect(-view, reflecting_normal);
+    if (dot(ray, view) > 0.9f || dot(ray, flat_normal) < 0.05f)
+    {
+        discard;
+    }
+    float3 classes[4];
+    [unroll]
+    for (int class_index = 0; class_index < 4; ++class_index)
+    {
+        classes[class_index] = ssr_block_class(texels[class_index]);
+    }
+    // The pixel's class: its own block's (texel floor(pixel / 2): tap 0 or 1 across for an odd or even column, 0 or 2
+    // down for an odd or even row), whose average evens out what a normal map turns pixel by pixel; but its own flat
+    // normal where that is of another class (ssr_class_weight 0: a wall's foot in a block the street's pixels class).
+    const float3 block_class = classes[((pixel.x & 1) != 0 ? 0 : 1) + ((pixel.y & 1) != 0 ? 0 : 2)];
+    const float3 own_class = ssr_class_weight(flat_normal, block_class) > 0.0f ? block_class : flat_normal;
+    // (Where the pixel's surface is seen edge on, its own view depth stands in for its plane's.)
+    float3 plane;
+    const bool planar = ssr_screen_plane(position, own_class, plane);
+    const float pixel_depth = ssr_linear_depth(pixel, depth);
+    const float bilinear[4] = {
+        (1.0f - f.x) * (1.0f - f.y),
+        f.x * (1.0f - f.y),
+        (1.0f - f.x) * f.y,
+        f.x * f.y
+    };
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    float weight_sum = 0.0f;
+    [unroll]
+    for (int index = 0; index < 4; ++index)
+    {
+        if (!ssr_traced(taps[index].a))
+        {
+            continue;
+        }
+        const float expected = planar ? ssr_plane_depth(plane, ssr_block_centre(texels[index])) : pixel_depth;
+        const float depth_weight =
+            saturate(1.0f - abs(-taps[index].a - expected) / (2.0f * (0.004f * expected + 0.02f)));
+        const float weight = bilinear[index] * depth_weight * ssr_class_weight(classes[index], own_class);
+        sum += taps[index].rgb * weight;
+        weight_sum += weight;
+    }
+    if (weight_sum <= 0.0f)
+    {
+        discard;
+    }
+    float3 f0 = float3(0.04f, 0.04f, 0.04f);
+    if (ssr_options.x > 0.5f)
+    {
+        f0 = specular.rgb;
+    }
+    else if (ssr_options.y > 0.5f)
+    {
+        f0 = ambient_texture.SampleLevel(ambient_sampler, uv, 0.0f).aaa;
+    }
+    const float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - saturate(dot(reflecting_normal, view)), 5.0f);
+    const float roughness_fade = 1.0f - smoothstep(max_roughness * 0.5f, max_roughness, roughness);
+    return float4(sum / max(weight_sum, 0.0625f) * min(fresnel * intensity, 0.5f) * roughness_fade, 1.0f);
+}
+#endif
+#endif

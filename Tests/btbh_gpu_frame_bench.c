@@ -78,6 +78,19 @@
  *   cover variant and leaves at its early-out, the variant's fixed cost), +nobump (bump 0: no relief), +nonoise
  *   (edge_noise_degrees 0: no noise at all, a clean line), +walls (amount 0.25: level faces only, so the roofs and the
  *   ground take it and the walls leave early).
+ * - RFC 0021's reflections (0.20.0's bench), options for any mode (usually cover-off, for its river): +ssr turns on Be The
+ *   Bullet Hell v2's screen-space reflections (its day's intensity 5, max roughness 0.35, reach 24, thickness 0.6,
+ *   SSR_SURFACE_REFLECTIVITY and SSR_FACING_HITS); with it +floor leaves nothing glossy enough (max roughness 0.0001:
+ *   the pass's fixed part) and +half traces them at half size (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION; nothing before
+ *   0.20.0). +glass makes every fourth piece's draw v2's window glass (pattern 5, roughness 0.19 of the noise ORM),
+ *   +wet adds v2's rain (surface_wetness 1, the ground v2's paving, pattern 4, with its puddles), +smooth drops the
+ *   pieces' noise ORM (matte walls as v2's kit; the glass 0.12 everywhere), +split draws two views of cameras 40 units
+ *   apart, split down the middle (btbh_gpu_window_scene_present_views), with FSR 1 (none when the render is the
+ *   output) and SMAA medium where the preset has FSR 3, as v2's split runs. The cost log's pass frames time the
+ *   reflections in ssr_ms. BTBH_FRAME_BENCH_PRESET=native4k: 3840 x 2160 from a 3840 x 2160 render (FSR 3 at scale
+ *   1); =1440p: 2560 x 1440 rendered at that size (no upscale), SMAA medium. In the build tree,
+ *   BTBH_FRAME_BENCH_DUMP=<dir> also writes, after the timed rounds, each window's last two frames of 40 (still
+ *   camera; w<n>p_<mode>.png then w<n>_<mode>.png, '+' as '_'): FSR 3's frame-to-frame change.
  * - The light factor (0.11.0's bench): light-off, light and light-mixed light the frame's draws as Be The Bullet Hell
  *   v2's lit kit at night: every piece's draw glows (emission 1.5) and every fourth is glass (pattern 5, half its
  *   panes lit, under window_glow 1.5) instead of pattern 7. light flags every draw with
@@ -93,6 +106,12 @@
  * frame_bench_summary.py pairs each window's turns with the first window's in the same round, skips each turn's
  * first frames and drops rounds another process slowed. With no device it is skipped (77). */
 #include "btbh_gpu/btbh_gpu.h"
+#if defined(BTBH_FRAME_BENCH_INTERNAL)
+/* (BTBH_FRAME_BENCH_DUMP reads the frame back through the core's texture and SDL's GPU calls: the build tree's bench
+   only. A bench built against an older release's header leaves it out.) */
+#include "btbh_gpu_internal.h"
+#include <SDL3/SDL_gpu.h>
+#endif
 
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
@@ -109,7 +128,7 @@ static uint32_t BENCH_WIDTH = 1280u;
 static uint32_t BENCH_HEIGHT = 800u;
 static uint32_t BENCH_RENDER_WIDTH = 960u;
 static uint32_t BENCH_RENDER_HEIGHT = 600u;
-#define BENCH_MAX_RENDER_PIXELS (2560u * 1440u)
+#define BENCH_MAX_RENDER_PIXELS (3840u * 2160u)
 #define BENCH_PIECES 32u
 #define BENCH_MAX_WINDOWS 10u
 #define BENCH_FLOATS 24u
@@ -171,7 +190,7 @@ typedef struct BenchRing {
 
 typedef struct BenchWindow {
     BTBHGPUWindow *window;
-    char mode[48];
+    char mode[64];
     /* RFC 0013's smoke: 0 none, 1 smoke-off, 2 smoke-soft, 3 smoke-lit, 4 smoke-shadow, 5 smoke-ground. */
     int smoke;
     /* RFC 0013 phase 2: +quarter, the particle transmittance map at a quarter of the sun map's size. */
@@ -182,6 +201,13 @@ typedef struct BenchWindow {
     int distortion;
     /* RFC 0020's cover: 0 none, 1 cover-off (the river), 2 cover-full, 3 cover-coarse, 4 cover-ice, 5 cover-bits. */
     int cover;
+    /* RFC 0021: v2's reflections (+ssr), glass on a quarter of the pieces (+glass), the rain (+wet), traced at half
+       size (+half), two views (+split). */
+    bool ssr;
+    bool ssr_glass;
+    bool ssr_wet;
+    bool ssr_half;
+    bool split;
     BTBHGPUCustomMesh *river;
     BTBHGPUTexture *smoke_atlas;
     BTBHGPUTexture *smoke_normals;
@@ -465,6 +491,8 @@ static void fill_batch(BTBHGPUSceneGeometryBatch *batch, BTBHGPUCustomMesh *mesh
 }
 
 /* The draws: kit piece (draw % 32) with 1..5 instances on the lots of a 64 x 48 city, then the ground. */
+static bool mode_has(const char *mode, const char *option);
+
 static void build_frame(BenchWindow *bench, uint32_t draws) {
     const char *mode = bench->mode;
     uint32_t state = 12345u;
@@ -483,11 +511,28 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
         batch->normal_texture = bench->normal;
         batch->orm_texture = bench->orm;
         batch->detail_parameters[3] = 7.0f;   /* the facade's weather (0.7.0) */
+        if (mode_has(mode, "smooth")) {
+            /* (RFC 0021: no noise ORM, so the walls are uniformly matte as v2's kit.) */
+            batch->orm_texture = NULL;
+        }
 #if defined(BTBH_GPU_SCENE_HAS_COVER)
         if (bench->cover == 2 || bench->cover == 3 || bench->cover == 5) {
             batch->flags2 = (uint8_t)(batch->flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
         }
 #endif
+        if (bench->ssr_glass && draw % 4u == 1u) {
+            /* v2's window glass by day (SurfaceLook::detailed: pattern 5, roughness 0.12 of the ORM's mean). */
+            batch->detail_parameters[0] = 0.0f;
+            batch->detail_parameters[1] = 0.06f;
+            batch->detail_parameters[2] = 3.0f;
+            batch->detail_parameters[3] = 5.0f;
+            batch->roughness = 0.19f;
+            if (mode_has(mode, "smooth")) {
+                /* v2's glass without the bench's noise ORM: roughness 0.12 everywhere. */
+                batch->orm_texture = NULL;
+                batch->roughness = 0.12f;
+            }
+        }
         if (bench->light != 0) {
             /* v2's lit kit at night: a glow on every piece, glass on every fourth. */
             batch->emission_red = 255u;
@@ -559,6 +604,13 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
     }
     BTBHGPUSceneGeometryBatch *ground = &bench->batches[bench->batch_count++];
     fill_batch(ground, bench->ground, bench->instance_count, 1u);
+    if (bench->ssr_wet) {
+        /* v2's paving (pattern 4: slabs, joints, wet puddles). */
+        ground->detail_parameters[0] = 0.05f;
+        ground->detail_parameters[1] = 0.003f;
+        ground->detail_parameters[2] = 2.0f;
+        ground->detail_parameters[3] = 4.0f;
+    }
     float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
     instance[0] = 1.0f;
     instance[5] = 1.0f;
@@ -1141,6 +1193,11 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     bench->cover = strncmp(bench->mode, "cover-off", 9) == 0 ? 1 :
         (strncmp(bench->mode, "cover-full", 10) == 0 ? 2 : (strncmp(bench->mode, "cover-coarse", 12) == 0 ? 3 :
         (strncmp(bench->mode, "cover-ice", 9) == 0 ? 4 : (strncmp(bench->mode, "cover-bits", 10) == 0 ? 5 : 0))));
+    bench->ssr = mode_has(bench->mode, "ssr");
+    bench->ssr_glass = mode_has(bench->mode, "glass");
+    bench->ssr_wet = mode_has(bench->mode, "wet");
+    bench->ssr_half = mode_has(bench->mode, "half");
+    bench->split = mode_has(bench->mode, "split");
     char title[64];
     (void)snprintf(title, sizeof(title), "BTBH frame bench %u", number);
     const BTBHGPUWindowDescriptor descriptor = {
@@ -1361,6 +1418,33 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
 /* The window's post: the cascades as its mode asks. */
 static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScenePost *post) {
     BTBHGPUScenePost result = *post;
+    if (bench->ssr) {
+        /* v2's reflections (visuals.rs: the day's mood 5, max roughness 0.35, distance 24, thickness 0.6; light.rs
+           post_flags: surface reflectivity and facing hits). */
+        result.ssr_intensity = 5.0f;
+        result.ssr_max_roughness = 0.35f;
+        result.ssr_max_distance = 24.0f;
+        result.ssr_thickness = 0.6f;
+        result.flags |= (uint8_t)(BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY | BTBH_GPU_SCENE_POST_SSR_FACING_HITS);
+        if (mode_has(bench->mode, "floor")) {
+            /* The pass with nothing reflecting: every pixel takes the early exit. */
+            result.ssr_max_roughness = 0.0001f;
+        }
+#if defined(BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION)
+        if (bench->ssr_half) {
+            result.flags |= (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+        }
+#endif
+    }
+    if (bench->split) {
+        /* v2's split (split_view.rs): two views never run FSR 3; FSR 1 (none at native 4K) and SMAA medium in its
+           place. (RFC 0021's experiment set SMAA high here, 2: the reflections' times don't depend on it.) */
+        if (result.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3) {
+            result.upscale_mode = BENCH_RENDER_WIDTH == BENCH_WIDTH ? BTBH_GPU_SCENE_UPSCALE_LINEAR
+                                                                     : BTBH_GPU_SCENE_UPSCALE_FSR1;
+        }
+        result.anti_aliasing = 1u;
+    }
     if (bench->distortion != 0) {
         /* v2's bloom, so the frame runs the HDR composite with or without the distortion. */
         result.bloom_enabled = 1u;
@@ -1402,6 +1486,9 @@ static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScene
 /* The window's lighting: the smoke modes add the fires' and four neon signs' point lights, and a second row of lamps. */
 static BTBHGPUSceneLighting window_lighting(const BenchWindow *bench, const BTBHGPUSceneLighting *lighting) {
     BTBHGPUSceneLighting result = *lighting;
+    if (bench->ssr_wet) {
+        result.surface_wetness = 1.0f;
+    }
     if (bench->light != 0) {
         result.window_glow = 1.5f;
     }
@@ -1521,6 +1608,10 @@ static BTBHGPUScenePost bench_post(void) {
 }
 
 static bool bench_cpu_mode;
+#if defined(BTBH_FRAME_BENCH_INTERNAL)
+/* RFC 0021: BTBH_FRAME_BENCH_DUMP=<dir>, the PNG the next frame's finished scene goes to (empty: none). */
+static char bench_dump_path[1200];
+#endif
 
 #if defined(BTBH_GPU_SCENE_HAS_DISTORTION)
 /* RFC 0018's sources (see the modes above); time animates the haze. */
@@ -1616,7 +1707,32 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
     }
 #endif
     const uint64_t started = SDL_GetTicksNS();
-    const BTBHGPUResult presented = btbh_gpu_window_scene_present_instances(bench->window,
+    BTBHGPUResult presented;
+    if (bench->split) {
+        /* Two cameras 40 units apart, the frame split down the middle (v2's vertical split). */
+        BTBHGPUSceneView views[2];
+        memset(views, 0, sizeof(views));
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            const float shift = index == 0u ? -20.0f : 20.0f;
+            const float eye[3] = { camera->position[0] + shift, camera->position[1], camera->position[2] };
+            const float centre[3] = { shift, 0.0f, 0.0f };
+            const BenchCamera view_camera = look_at(eye, centre, 0.9f, (float)BENCH_WIDTH / (float)BENCH_HEIGHT);
+            memcpy(views[index].view_projection, view_camera.view_projection, sizeof(views[index].view_projection));
+            memcpy(views[index].right, view_camera.right, sizeof(views[index].right));
+            memcpy(views[index].up, view_camera.up, sizeof(views[index].up));
+            memcpy(views[index].position, view_camera.position, sizeof(views[index].position));
+            views[index].clip[0] = index == 0u ? -1.0f : 1.0f;
+            views[index].clip[2] = (index == 0u ? 0.5f : -0.5f) * (float)BENCH_WIDTH;
+        }
+        presented = btbh_gpu_window_scene_present_views(bench->window,
+            bench->scene_shaders[0], bench->scene_shaders[1], bench->scene_shaders[2], bench->scene_shaders[3],
+            bench->scene_shaders[4], bench->scene_shaders[5], bench->scene_shaders[6], bench->scene_shaders[7],
+            bench->scene_shaders[8], bench->scene_shaders[9], bench->scene_shaders[10],
+            BENCH_SHADER_FORMAT, BENCH_RENDER_WIDTH, BENCH_RENDER_HEIGHT, views, 2u, lighting, post,
+            bench->instances, bench->instance_count, bench->instance_count, bench->batches, NULL, NULL, batch_count,
+            90u, 110u, 140u, 255u, NULL, &report);
+    } else
+    presented = btbh_gpu_window_scene_present_instances(bench->window,
         bench->scene_shaders[0], bench->scene_shaders[1], bench->scene_shaders[2], bench->scene_shaders[3],
         bench->scene_shaders[4], bench->scene_shaders[5], bench->scene_shaders[6], bench->scene_shaders[7],
         bench->scene_shaders[8], bench->scene_shaders[9], bench->scene_shaders[10],
@@ -1647,6 +1763,59 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
             round, with_ring ? 1 : 0, report.cpu_prepare_milliseconds, report.cpu_shadow_encode_milliseconds,
             report.cpu_geometry_encode_milliseconds, present_milliseconds, report.primitive_draw_count);
     }
+#if defined(BTBH_FRAME_BENCH_INTERNAL)
+    if (bench_dump_path[0] != 0) {
+        /* The finished scene copied into a target and read back (a hidden window has no swapchain image). */
+        BTBHGPUTextureReport target_report;
+        BTBHGPUTexture *target = btbh_gpu_window_render_target_create(bench->window, BENCH_WIDTH, BENCH_HEIGHT,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, &target_report);
+        BTBHGPUTextureReport copied;
+        if (target == NULL || btbh_gpu_window_copy_pending_scene_texture(bench->window, target, &copied) != BTBH_GPU_OK) {
+            fprintf(stderr, "dump: no copy\n");
+            exit(1);
+        }
+        SDL_GPUDevice *device = bench->window->device->gpu;
+        const uint32_t size = target->width * target->height * 4u;
+        SDL_GPUTransferBufferCreateInfo info;
+        SDL_zero(info);
+        info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        info.size = size;
+        SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+        SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+        SDL_GPUTextureRegion region;
+        SDL_zero(region);
+        region.texture = target->texture;
+        region.w = target->width;
+        region.h = target->height;
+        region.d = 1u;
+        SDL_GPUTextureTransferInfo destination;
+        SDL_zero(destination);
+        destination.transfer_buffer = transfer;
+        SDL_DownloadFromGPUTexture(copy, &region, &destination);
+        SDL_EndGPUCopyPass(copy);
+        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+        SDL_ReleaseGPUFence(device, fence);
+        uint8_t *pixels = malloc(size);
+        const uint8_t *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+        memcpy(pixels, mapped, size);
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+        if (target->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM ||
+            target->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB) {
+            for (size_t index = 0u; index < size; index += 4u) {
+                const uint8_t blue = pixels[index];
+                pixels[index] = pixels[index + 2u];
+                pixels[index + 2u] = blue;
+            }
+        }
+        (void)btbh_gpu_write_png_rgba8(bench_dump_path, target->width, target->height, pixels);
+        free(pixels);
+        btbh_gpu_texture_destroy(target);
+        return;
+    }
+#endif
     /* The canvas submits the frame (and the cost log times it). */
     BTBHGPUCanvasPass pass;
     memset(&pass, 0, sizeof(pass));
@@ -1670,10 +1839,19 @@ int main(void) {
         BENCH_RENDER_WIDTH = 1920u;
         BENCH_RENDER_HEIGHT = 1080u;
     }
-    const bool preset_4k = preset != NULL && strcmp(preset, "4k") == 0;
+    const bool preset_native4k = preset != NULL && strcmp(preset, "native4k") == 0;
+    const bool preset_4k = (preset != NULL && strcmp(preset, "4k") == 0) || preset_native4k;
     if (preset_4k) {
         BENCH_WIDTH = 3840u;
         BENCH_HEIGHT = 2160u;
+        BENCH_RENDER_WIDTH = preset_native4k ? 3840u : 2560u;
+        BENCH_RENDER_HEIGHT = preset_native4k ? 2160u : 1440u;
+    }
+    const bool preset_1440p = preset != NULL && strcmp(preset, "1440p") == 0;
+    if (preset_1440p) {
+        /* v2's High at 1440 lines: native, SMAA. */
+        BENCH_WIDTH = 2560u;
+        BENCH_HEIGHT = 1440u;
         BENCH_RENDER_WIDTH = 2560u;
         BENCH_RENDER_HEIGHT = 1440u;
     }
@@ -1717,6 +1895,9 @@ int main(void) {
         post.temporal_frame_seconds = 1.0f / 60.0f;
         post.temporal_meters_per_unit = 1.0f;
         post.temporal_reactive_scale = 1.0f;
+    }
+    if (preset_1440p) {
+        post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
     }
     static BenchWindow windows[BENCH_MAX_WINDOWS];
     uint32_t window_count = 0u;
@@ -1773,6 +1954,27 @@ int main(void) {
     }
     printf("BENCH done\n");
     (void)fflush(stdout);
+#if defined(BTBH_FRAME_BENCH_INTERNAL)
+    const char *dump = SDL_getenv("BTBH_FRAME_BENCH_DUMP");
+    if (dump != NULL && dump[0] != 0) {
+        for (uint32_t w = 0u; w < window_count; ++w) {
+            for (int frame = 0; frame < 40; ++frame) {
+                if (frame >= 38) {
+                    /* (The last two frames: the second is w<n>_<mode>.png, the one before it w<n>p_<mode>.png.) */
+                    (void)snprintf(bench_dump_path, sizeof(bench_dump_path), "%s/w%u%s_%s.png", dump, w,
+                        frame == 38 ? "p" : "", windows[w].mode);
+                    for (char *c = bench_dump_path + strlen(dump); *c != 0; ++c) {
+                        if (*c == '+') {
+                            *c = '_';
+                        }
+                    }
+                }
+                run_frame(&windows[w], &camera, &lighting, &post, w, -1, true);
+                bench_dump_path[0] = 0;
+            }
+        }
+    }
+#endif
     for (uint32_t w = 0u; w < window_count; ++w) {
         free(windows[w].instances);
         free(windows[w].batches);

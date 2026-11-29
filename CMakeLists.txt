@@ -342,6 +342,11 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_particle_lit_2d_shadows_volumes.frag|fragment"
         "production_particle_lit_unshadowed_volumes.frag|fragment"
         "production_model_unlit_volumes.frag|fragment"
+        # Half-resolution reflections (RFC 0021, since 0.20.0): the trace, its denoise and the upsample over the scene,
+        # each production_ssao_resolve.frag.hlsl with BTBH_SSR_PASS 1, 2 or 3.
+        "production_ssr_trace.frag|fragment"
+        "production_ssr_denoise.frag|fragment"
+        "production_ssr_upsample.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -517,6 +522,14 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_tonemap.hlsli"
+            )
+        endif()
+        # RFC 0021: the half-resolution reflections' passes are the resolve's source with BTBH_SSR_PASS.
+        if(_shader_name MATCHES "^production_ssr_")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_ssao_resolve.frag.hlsl"
             )
         endif()
         # RFC 0018: the distortion's helpers, and the displaced composites' source.
@@ -1511,6 +1524,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_cover_smoke COMMAND btbh_gpu_scene_cover_smoke)
         set_tests_properties(btbh_gpu_scene_cover_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Half-resolution reflections (RFC 0021, since 0.20.0): identity at zero, the upsample against the full-resolution
+        # reference (the gate, a one-pixel line, the contact, silhouettes), the split line, the street's surfaces (wet
+        # paving, water, still ice, glass), the SSAO path, odd sizes, renders into targets, FSR 3's still and pan, the
+        # prewarm and the missing shaders' refusals; see the file.
+        add_executable(btbh_gpu_scene_ssr_half_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_ssr_half_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_ssr_half_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_ssr_half_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_ssr_half_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_ssr_half_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_ssr_half_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_ssr_half_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_ssr_half_smoke COMMAND btbh_gpu_scene_ssr_half_smoke)
+        set_tests_properties(btbh_gpu_scene_ssr_half_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke
@@ -1823,7 +1869,10 @@ if(BTBH_BUILD_GPU_SPIKE)
             PRIVATE
                 SDL_MAIN_HANDLED
                 BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                # RFC 0021 (0.20.0): BTBH_FRAME_BENCH_DUMP's read-back, through the core's internal header.
+                BTBH_FRAME_BENCH_INTERNAL=1
         )
+        target_include_directories(btbh_gpu_frame_bench PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu")
         target_link_libraries(
             btbh_gpu_frame_bench
             PRIVATE
