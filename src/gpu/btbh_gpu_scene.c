@@ -4222,7 +4222,13 @@ static const char *const btbh_gpu_scene_diag_model_fs_names[] = {
        first sets the frame's word that picks the PCF one, secondary_directional_shadow_controls[3], the second
        leaves it 0, so the tent runs as today with the PCF code beside it.) */
     "pcf_runtime", "pcf_runtime_off", "pcf_nosurface", "pcf_nolights", "pcf_nospot", "pcf_sunonly",
-    "pcf_nosurface_nolights", "pcf_nosurface_nolights_nospot", "pcf_lean", "pcf_lean_noibl"
+    "pcf_nosurface_nolights", "pcf_nosurface_nolights_nospot", "pcf_lean", "pcf_lean_noibl",
+    /* (Round 4. pcf_runtime_off_mark and pcf_runtime_mark draw with _diag_pcf_runtime_mark: _diag_pcf_runtime whose
+       sun tent tints what it shades; the first leaves the frame's word 0 (the tent runs, tinted), the second sets it
+       (PCF, no tint). mark: today's shader with the tint. pcf_spot binds the spot's map with the comparison sampler in
+       the fill's slot, 6 (btbh_gpu_scene_diag_spot_in_fill_slot).) */
+    "pcf_runtime_off_mark", "pcf_runtime_mark", "mark", "pcf_noworlddetail", "pcf_nodetail", "pcf_norainwet",
+    "pcf_nocover", "pcf_novariants", "pcf_noclouds", "pcf_norefract", "pcf_spot"
 };
 static const char *const btbh_gpu_scene_diag_model_fs_bases[] = {
     "production_model_2d_shadows", "production_model_cover_2d_shadows"
@@ -4234,6 +4240,11 @@ static char btbh_gpu_scene_diag_model_fs_name[32];
 static char btbh_gpu_scene_diag_model_fs_file[32];
 /* Bits 0-1: a covered base's swap said; 2-3: its file missing said; 4: an uncovered scene shader said. */
 static uint32_t btbh_gpu_scene_diag_model_fs_said;
+
+/* (Diagnostic) the frame's word for a variant name: 1 where the _diag_pcf_runtime shaders take the PCF tent. */
+static float btbh_gpu_scene_diag_pcf_runtime_word_for(const char *name) {
+    return strcmp(name, "pcf_runtime") == 0 || strcmp(name, "pcf_runtime_mark") == 0 ? 1.0f : 0.0f;
+}
 
 static void btbh_gpu_scene_diag_model_fs_read(void) {
     if (btbh_gpu_scene_diag_model_fs_state < 0) {
@@ -4253,7 +4264,9 @@ static void btbh_gpu_scene_diag_model_fs_read(void) {
                         btbh_gpu_scene_diag_model_fs_file,
                         sizeof(btbh_gpu_scene_diag_model_fs_file),
                         "%s",
-                        strcmp(value, "pcf_runtime_off") == 0 ? "pcf_runtime" : value
+                        strcmp(value, "pcf_runtime_off") == 0
+                            ? "pcf_runtime"
+                            : (strcmp(value, "pcf_runtime_off_mark") == 0 ? "pcf_runtime_mark" : value)
                     );
                 }
             }
@@ -4266,11 +4279,13 @@ static void btbh_gpu_scene_diag_model_fs_read(void) {
                     value,
                     btbh_gpu_scene_diag_model_fs_file,
                     btbh_gpu_scene_diag_model_fs_file,
-                    strcmp(value, "pcf_runtime") == 0
+                    btbh_gpu_scene_diag_pcf_runtime_word_for(value) > 0.5f
                         ? "; the frame's word secondary_directional_shadow_controls.w is 1: the PCF tent runs"
-                        : (strcmp(value, "pcf_runtime_off") == 0
+                        : (strncmp(value, "pcf_runtime_off", strlen("pcf_runtime_off")) == 0
                             ? "; the frame's word secondary_directional_shadow_controls.w stays 0: today's tent runs"
-                            : "")
+                            : (strcmp(value, "pcf_spot") == 0
+                                ? "; slot 6 (the fill's) carries the spot's map through the comparison sampler"
+                                : ""))
                 );
             } else {
                 (void)fprintf(
@@ -4278,7 +4293,9 @@ static void btbh_gpu_scene_diag_model_fs_read(void) {
                     "BTBH_GPU_DIAG_MODEL_FS=%s: error: no such variant (flat, color_only, noshadow, nosoft, nolights, "
                     "constarrays, nosurface, lean, nosun, nofill, nospot, pcf, color_only_noshadow, color_only_pcf, "
                     "pcf_runtime, pcf_runtime_off, pcf_nosurface, pcf_nolights, pcf_nospot, pcf_sunonly, pcf_nosurface_nolights, "
-                    "pcf_nosurface_nolights_nospot, pcf_lean, pcf_lean_noibl); today's shaders draw\n",
+                    "pcf_nosurface_nolights_nospot, pcf_lean, pcf_lean_noibl, pcf_runtime_off_mark, pcf_runtime_mark, "
+                    "mark, pcf_noworlddetail, pcf_nodetail, pcf_norainwet, pcf_nocover, pcf_novariants, pcf_noclouds, "
+                    "pcf_norefract, pcf_spot); today's shaders draw\n",
                     value
                 );
             }
@@ -4291,9 +4308,18 @@ static void btbh_gpu_scene_diag_model_fs_read(void) {
    word picks _diag_pcf_runtime's PCF tent. Nothing else reads it (0 as before otherwise). */
 static float btbh_gpu_scene_diag_pcf_runtime_word(void) {
     btbh_gpu_scene_diag_model_fs_read();
-    return btbh_gpu_scene_diag_model_fs_state == 1 && strcmp(btbh_gpu_scene_diag_model_fs_name, "pcf_runtime") == 0
-        ? 1.0f
+    return btbh_gpu_scene_diag_model_fs_state == 1
+        ? btbh_gpu_scene_diag_pcf_runtime_word_for(btbh_gpu_scene_diag_model_fs_name)
         : 0.0f;
+}
+
+/* (Diagnostic) BTBH_GPU_DIAG_MODEL_FS=pcf_spot: the scene pass binds the spot's map with the comparison sampler in the
+   fill's slot (6), where _diag_pcf_spot reads the spot's tent through comparison taps. The fill's shadow, which v2
+   never turns on, is compiled out of those shaders; a shader drawn as today in the same frame would read the spot's
+   map as its fill's (wrong only where a fill shadow is on). */
+static bool btbh_gpu_scene_diag_spot_in_fill_slot(void) {
+    btbh_gpu_scene_diag_model_fs_read();
+    return btbh_gpu_scene_diag_model_fs_state == 1 && strcmp(btbh_gpu_scene_diag_model_fs_name, "pcf_spot") == 0;
 }
 
 static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]) {
@@ -17068,6 +17094,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         runtime->directional_shadow_textures[1];
                     samplers[6].sampler =
                         runtime->directional_shadow_sampler;
+                    if (btbh_gpu_scene_diag_spot_in_fill_slot()) {
+                        /* (Diagnostic: BTBH_GPU_DIAG_MODEL_FS=pcf_spot's spot map through the comparison sampler.) */
+                        samplers[6].texture = view_frame->spot_map;
+                        samplers[6].sampler = runtime->directional_shadow_compare_sampler;
+                    }
                     samplers[7].texture = view_frame->spot_map;
                     samplers[7].sampler =
                         runtime->directional_shadow_sampler;

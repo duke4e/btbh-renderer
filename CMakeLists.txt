@@ -403,6 +403,27 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_cover_2d_shadows_diag_pcf_nosurface_nolights_nospot.frag|fragment"
         "production_model_cover_2d_shadows_diag_pcf_lean.frag|fragment"
         "production_model_cover_2d_shadows_diag_pcf_lean_noibl.frag|fragment"
+        # (Round 4: the tent marked, nosurface split on top of pcf, the spot through PCF too.)
+        "production_model_2d_shadows_diag_pcf_runtime_mark.frag|fragment"
+        "production_model_2d_shadows_diag_mark.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_noworlddetail.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_nodetail.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_norainwet.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_nocover.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_novariants.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_noclouds.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_norefract.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_spot.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_runtime_mark.frag|fragment"
+        "production_model_cover_2d_shadows_diag_mark.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_noworlddetail.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_nodetail.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_norainwet.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_nocover.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_novariants.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_noclouds.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_norefract.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_spot.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
