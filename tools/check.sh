@@ -17,10 +17,19 @@ generator="Unix Makefiles"
 if command -v ninja >/dev/null 2>&1; then generator=Ninja; fi
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
+# macOS only (since 0.21.0): one deployment target, 11.0, for everything the build compiles and links. SDL_shadercross
+# sets 11.0 in its own directory, while SDL3-static (the vendored libSDL3.a), assimp, the core and the tests took the
+# compiler's default, a newer macOS; linking the one into the other printed about 200 "built for newer macOS version
+# than being linked" notes. SDL's and assimp's CMake (both pulled in with add_subdirectory) take
+# CMAKE_OSX_DEPLOYMENT_TARGET as given; the metallib step (xcrun metal) doesn't read it. Linux gets no such flag.
+deployment=""
+if [ "$(uname)" = "Darwin" ]; then deployment="-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"; fi
+
 echo "== configure and build ($build, $generator)"
+# ($deployment unquoted: nothing on Linux, one argument on macOS.)
 cmake -S "$root" -B "$build" -G "$generator" -DCMAKE_BUILD_TYPE=Release \
     -DR3D_ASSIMP_VENDORED=ON -DBTBH_BUILD_GPU_SPIKE=ON -DBTBH_BUILD_GPU_NATIVE_TESTS=ON \
-    -DBTBH_BUILD_GPU_PACKAGE_RUNTIME=ON
+    -DBTBH_BUILD_GPU_PACKAGE_RUNTIME=ON $deployment
 cmake --build "$build" --parallel "$jobs"
 
 echo "== shader artifacts"
