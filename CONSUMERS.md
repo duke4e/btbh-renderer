@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.14.2` (tag `v0.14.2`; CHIMERA `7e7c905c`, 2026-11-25) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.19.1` (tag `v0.19.1`; BTBH `cb4d6580a`, 2026-11-29) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.14.2` (tag `v0.14.2`; CHIMERA `7e7c905c`, 2026-11-25) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.20.0` (tag `v0.20.0`; BTBH `425578874`, 2026-11-29) |
 
 ## Features used
 
@@ -161,10 +161,21 @@ Since 0.19.1 (shaders `shaders-191`):
   `btbh_gpu_texture_info` checks its pause backdrop's format. Its own per-frame cover tint stays (its terrain has no
   mood tint for `BATCH_TINT`).
 
-Later: 0.20.0 (half-resolution SSR, RFC 0021; the depth prepass with depth writes off, RFC 0016; a cap on the global
-medium alone), HDR phase 2 from the Machine run (0.17.x), multi-draw indirect (RFC 0011 phase 2, after RFC 0016: its
-submit cost was measured and is not real), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view
-(RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
+Since 0.20.0 (shaders `shaders-200`, its 5 new ones in its list):
+- the depth prepass (RFC 0016) on High and Medium, off on Low and the Deck preset:
+  `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS` on its kit's chunk draws (walls, roofs, glass, lit panes, lifted street
+  pieces), landmarks and set pieces, with second templates in its prewarm for sorts drawn both ways; `draw_call_count`
+  as its `calls`;
+- the global medium's own cap (`BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL`) on its distance haze, its lit share kept
+  at 0.4;
+- a Graphics row "Reflections: Auto / Full / Half / Off" for half-resolution SSR (RFC 0021); Auto stays Full at every
+  output until the temporal filter (RFC 0021 phase 2), as Half sparkles in wet ground under the kaiju's effects.
+
+Later: 0.21.0 (HDR phase 2: the highlight knee, shoulder and saturation per window, an 8x default shoulder, the peak
+under Wine; the prepass prewarm's options; a split frame's own `ssr` cost group), RFC 0021 phase 2 (the reflections'
+temporal filter, 0.22.0), multi-draw indirect (RFC 0011 phase 2, now after RFC 0016), the frame thread (RFC 0015 phase
+1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and
+descriptor pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
