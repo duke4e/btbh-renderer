@@ -80,6 +80,16 @@ the vendored `libSDL3.a` gave about 200 "built for newer macOS version than bein
 CMake (pulled in with `add_subdirectory`) take the variable as given; the metallib step doesn't read it, so the shaders'
 bytes don't change. Not run here (no Mac): the Mac session's next `check.sh` confirms it.
 
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti), at the branch's tip: `check.ps1` 59/59; the Swift suite 306 tests (2
+skipped, 0 failures); identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs verified), the
+same four through `present_views`, and plain and verified with the cost log and its pass frames on: 421 images each, 0
+px different, 0 run-verify mismatches; the views smoke passes in the four modes. Shader bytes: the shader sources and
+their build rules are 0.20.0's to the byte, and the 333 files match another 0.20.0-based build's but the three FSR 3
+`.msl` files that change on every build (and `production_ssr_trace.frag`'s two, which that build had edited). clang 19 (the Swift toolchain's) with `-Wall -Wextra -Werror`, natively and with `__APPLE__`: the touched tests
+clean.
+
 ## [0.20.0] — 2026-11-29
 
 0.20.0: three opt-in features from Be The Bullet Hell v2's order of renderer work, and the Mac's fixes.
