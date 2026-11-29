@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.19.1` (tag `v0.19.1`; CHIMERA `dc00e1bd`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.21.0` (tag `v0.21.0`; BTBH `03560b89f9`, 2026-11-29) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.21.0` (tag `v0.21.0`; BTBH `03560b89f9`, 2026-11-29) |
 
 ## Features used
 
@@ -53,9 +53,13 @@ byte a meaning needs CHIMERA to move its mark first. It presents through `_with_
 used yet: terrain. Requested (drafts in `docs/rfc/`): layered terrain (0001), height fog and water at RTS scale
 (0002), light regions (0003). Its map lanterns and its structures' night lights go through `lamp_*`. Since v0.19.1 (from
 v0.14.2), lit volumes (RFC 0019), on by default: height fog for the abyss's lower mist and four lit boxes of canal mist,
-at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Its fog of war stays its own sheet until the
-`BEFORE_VOLUMES` batch flag (the field is behind `CHIMERA_VOLUMES=1`), which it will also put on the lightest abyss
-sheet. HDR output and distortion are off.
+at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Since 0.21.1, its fog of war is a volumes
+field by default (`CHIMERA_VOLUMES=air` keeps the old sheet, `0` none), with
+`BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES` on its see-through ground layers, creep, shore foam, the abyss veil, marks,
+light pools, steam and resource glows (+0.01 to +0.04 ms of GPU at High); its water is opaque. It warps the field per
+ground height on the CPU to put the sight edge right on raised levels; a heightfield anchor (RFC 0019 phase 2) would
+replace that. Still unflagged: its Optical Fluid refraction (refraction refuses the flag) and the waterfall spray
+(before the volumes the height fog swallows it, so it dims the spray itself). HDR output and distortion are off.
 
 **Be The Bullet Hell v2** (`v2/crates/v2-platform/src/gpu.rs`, bindgen; it took over CHIMERA's sys crate):
 instanced model batches with vertex colours, one albedo/normal/ORM set per batch (kit detail maps since BTBH
@@ -181,7 +185,7 @@ Since 0.21.0 (shaders `shaders-210`):
 - `BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS` in place of its second prepass templates; its cost tool reads a split's
   `ssr_ms`.
 
-Later: 0.21.1 (`BEFORE_VOLUMES` for CHIMERA's ground layers), 0.22.0 (half-resolution SSR's temporal filter, RFC 0021
+Later: 0.22.0 (half-resolution SSR's temporal filter, RFC 0021
 phase 2), multi-draw indirect (RFC 0011 phase 2, now after RFC 0016), the frame thread (RFC 0015 phase 1b), FSR 3 over
 two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made
 before the first frames.
