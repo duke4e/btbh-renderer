@@ -6,7 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.21.0: HDR phase 2
+## [0.21.0] — 2026-11-29
+
+0.21.0: HDR phase 2 from the owner's first Steam Machine run, and Be The Bullet Hell v2's asks after 0.20.0. **HDR**
+(RFC 0017): per window, the highlights' knee and shoulder in the exposed scene's units and an opt-in highlight
+saturation; the default shoulder widens to 8 times the knee; the automatic peak becomes 800 under Wine when the report
+is gamescope's 1499 fallback, the EDR headroom on Apple, and otherwise the report capped at 1000; `BTBH_GPU_HDR_HSAT`;
+the Machine procedure rewritten as the next run's capture steps. **v2's asks:** the prepass prewarm drops the bit where
+it can't apply and can make both variants (`BTBHGPUScenePost.prewarm_flags`, the old `temporal_reserved[0]`: zero it); a
+split frame's own `ssr` cost group; `check.sh`'s macOS deployment target. Only HDR pictures change for a host that sets
+nothing (the shoulder and the peak rule); SDR frames are byte for byte 0.20.0's. Shaders: rebuild them (110; four HDR
+variants change bytes).
+
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on the merged release: `check.ps1` 59/59, the Swift suite 306 tests
+(2 skipped, 0 failures), and identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs
+verified): 421 images a mode, 0 px different, 0 run-verify mismatches, the same through `present_views` with one view
+and with the cost log and its pass frames on; the views smoke passes in the four modes. The HDR smoke matches its CPU
+reference with and without a LUT, and with a shoulder of 4 the same peak gives 0.20.0's HDR frames byte for byte. HDR
+phase 2 had an independent review and two delta reviews (the CAS limiter now caps each channel), the small items one
+review; all findings are fixed.
+
+Be The Bullet Hell v2's test of the candidate (`5518bd2a`, then `ba4c30c4`, whose shaders are the same bytes; Windows,
+Vulkan, RTX 3070 Ti) passed, and v2 adopts it. With HDR off its frames match 0.20.0: no pipeline after frame 1, its
+pixel scenes within its noise, its replay matches, 1,442 tests, its doc tests, examples, UI tour and text check pass; no
+pipeline after frame 1 with the prepass everywhere either, or while HDR is toggled. Both prewarm changes work (one
+prepass template with `PREPASS_BOTH_VARIANTS` in place of its second templates), and its cost tool reads a split's
+`ssr_ms`. Highlight saturation costs nothing measurable in its scenes (post 2.795 ms with it, 2.796 without). The 8x
+shoulder is gentle there (pixels above twice paper white by day / night: 0.43 / 0.52 % at 0.20.0, 0.01 / 0.01 with its
+Highlights Normal); the owner's next Machine run judges it. v2 also found that two runs of one build can produce one of
+two pictures in the screen-space reflections, as 0.20.0 does; the renderer is looking into it. The Mac session's
+`tools/check.sh` passes 59 of 59 on Apple Silicon at `ba4c30c4`, the automatic peak on its EDR path included.
+
+### HDR phase 2
 
 On `feature/0.21.0-hdr-phase2` (from master `ac9457a9`, 0.19.1 with docs; it merges after 0.20.0), from Be The Bullet
 Hell v2's first Steam Machine run and v2's five decisions on the renderer's diagnosis (RFC 0017, "Phase 2 decisions"):
@@ -175,7 +206,7 @@ cost log, medians with the 10th and 90th percentiles):
   0.11 ms with it (11.813, `post` 3.932 to 4.049). The cap and clamp, which run only at saturation above 0, add
   nothing measurable (-0.04 ms, within the runs' spread).
 
-### 0.21.0: v2's asks after 0.20.0
+### v2's asks after 0.20.0
 
 On `feature/0.21.0-small` (from master `93fd744c`, v0.20.0): four small items Be The Bullet Hell v2 asked for after it
 adopted 0.20.0. A game that uses none of them draws every frame byte for byte as 0.20.0, with no new pipeline,
