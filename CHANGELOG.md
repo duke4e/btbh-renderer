@@ -91,7 +91,8 @@ session's next `check.sh` confirms it.
 
 #### Checks
 
-On this PC (Windows, Vulkan, RTX 3070 Ti), at the branch's tip: `check.ps1` 59/59; the Swift suite 306 tests (2
+On this PC (Windows, Vulkan, RTX 3070 Ti), at `3dec69a6` (and `check.ps1` again after the independent review's fixes,
+which changed a core comment, the prepass smoke and the docs): `check.ps1` 59/59; the Swift suite 306 tests (2
 skipped, 0 failures); identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs verified), the
 same four through `present_views`, and plain and verified with the cost log and its pass frames on: 421 images each, 0
 px different, 0 run-verify mismatches; the views smoke passes in the four modes. Shader bytes: the shader sources and
