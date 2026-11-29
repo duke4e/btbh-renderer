@@ -371,6 +371,19 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_cover_2d_shadows_diag_constarrays.frag|fragment"
         "production_model_cover_2d_shadows_diag_nosurface.frag|fragment"
         "production_model_cover_2d_shadows_diag_lean.frag|fragment"
+        # (Round 2: the shadows split, the sun's tent through hardware comparison filtering, and two combinations.)
+        "production_model_2d_shadows_diag_nosun.frag|fragment"
+        "production_model_2d_shadows_diag_nofill.frag|fragment"
+        "production_model_2d_shadows_diag_nospot.frag|fragment"
+        "production_model_2d_shadows_diag_pcf.frag|fragment"
+        "production_model_2d_shadows_diag_color_only_noshadow.frag|fragment"
+        "production_model_2d_shadows_diag_color_only_pcf.frag|fragment"
+        "production_model_cover_2d_shadows_diag_nosun.frag|fragment"
+        "production_model_cover_2d_shadows_diag_nofill.frag|fragment"
+        "production_model_cover_2d_shadows_diag_nospot.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf.frag|fragment"
+        "production_model_cover_2d_shadows_diag_color_only_noshadow.frag|fragment"
+        "production_model_cover_2d_shadows_diag_color_only_pcf.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")

@@ -4215,7 +4215,9 @@ static bool btbh_gpu_scene_variant_fragment_shader_path(
    stderr: the variant, the file each covered shader is swapped for, and as errors an unknown name, a missing file (that
    shader stays today's) and a scene shader no cut covers (it stays today's). */
 static const char *const btbh_gpu_scene_diag_model_fs_names[] = {
-    "flat", "color_only", "noshadow", "nosoft", "nolights", "constarrays", "nosurface", "lean"
+    "flat", "color_only", "noshadow", "nosoft", "nolights", "constarrays", "nosurface", "lean",
+    /* (Round 2.) */
+    "nosun", "nofill", "nospot", "pcf", "color_only_noshadow", "color_only_pcf"
 };
 static const char *const btbh_gpu_scene_diag_model_fs_bases[] = {
     "production_model_2d_shadows", "production_model_cover_2d_shadows"
@@ -4256,7 +4258,8 @@ static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]
                 (void)fprintf(
                     stderr,
                     "BTBH_GPU_DIAG_MODEL_FS=%s: error: no such variant (flat, color_only, noshadow, nosoft, nolights, "
-                    "constarrays, nosurface, lean); today's shaders draw\n",
+                    "constarrays, nosurface, lean, nosun, nofill, nospot, pcf, color_only_noshadow, color_only_pcf); "
+                    "today's shaders draw\n",
                     value
                 );
             }

@@ -44,6 +44,22 @@
 #ifndef BTBH_DIAG_NO_SOFT
 #define BTBH_DIAG_NO_SOFT 0
 #endif
+// Round 2. NO_SUN: the sun's tent filter (the 4x4 gathers primary_directional_visibility takes without the soft filter,
+// the Low preset's) is 1, lit; the soft filter stays. NO_FILL: the fill light's (secondary directional) shadow is 1.
+// NO_SPOT: the spot's shadow is 1 and its occluder takes no share. PCF: the sun's tent through the comparison sampler,
+// the same weights in 2x2 bilinear comparison taps (3x3 for a tent wider than 2 texels; btbh_diag_pcf_visibility).
+#ifndef BTBH_DIAG_NO_SUN
+#define BTBH_DIAG_NO_SUN 0
+#endif
+#ifndef BTBH_DIAG_NO_FILL
+#define BTBH_DIAG_NO_FILL 0
+#endif
+#ifndef BTBH_DIAG_NO_SPOT
+#define BTBH_DIAG_NO_SPOT 0
+#endif
+#ifndef BTBH_DIAG_PCF
+#define BTBH_DIAG_PCF 0
+#endif
 // NO_LIGHTS: no street lamp loop (evaluate_lamps) and no point light loop (evaluate_point_lights).
 #ifndef BTBH_DIAG_NO_LIGHTS
 #define BTBH_DIAG_NO_LIGHTS 0
@@ -59,7 +75,8 @@
 #define BTBH_DIAG_NO_SURFACE 0
 #endif
 #define BTBH_DIAG (BTBH_DIAG_FLAT || BTBH_DIAG_COLOR_ONLY || BTBH_DIAG_NO_SHADOWS || BTBH_DIAG_NO_SOFT || \
-    BTBH_DIAG_NO_LIGHTS || BTBH_DIAG_CONST_ARRAYS || BTBH_DIAG_NO_SURFACE)
+    BTBH_DIAG_NO_LIGHTS || BTBH_DIAG_CONST_ARRAYS || BTBH_DIAG_NO_SURFACE || BTBH_DIAG_NO_SUN || BTBH_DIAG_NO_FILL || \
+    BTBH_DIAG_NO_SPOT || BTBH_DIAG_PCF)
 
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
@@ -1135,6 +1152,73 @@ float tent_shadow_visibility_4x4(
     return weight_sum > 0.0f ? lit / weight_sum : 1.0f;
 }
 
+#if BTBH_DIAG_PCF
+// (Diagnostic) tent_shadow_visibility_4x4's tent through the comparison sampler (t8, the sun's map with LESS_OR_EQUAL
+// and linear filtering: a tap is the bilinear blend of its four texels' comparisons). Per axis the texels the tent
+// reaches go in pairs, and each pair is one tap placed between its two texels by their tent weights, weighted by their
+// sum: the tap's bilinear weights times the pairs' weights are then the tent's own weight on every texel, so the result
+// is the tent's up to the hardware's filtering precision. A tent of radius 2 texels or less (softness 1, v2's day)
+// reaches 4 texels a side: 2x2 taps; up to 3 (v2's night, softness 2) 6 texels: 3x3 taps. The radius is uniform.
+float3 btbh_diag_pcf_tent(float3 texel_index, float position, float radius)
+{
+    return saturate(1.0f - abs(texel_index - position) / radius);
+}
+
+float btbh_diag_pcf_visibility(
+    float2 uv,
+    float reference_depth,
+    float2 map_size,
+    float radius_texels
+)
+{
+    const float radius = clamp(radius_texels, 1.0f, 3.0f);
+    const bool wide = radius > 2.0f;
+    // In texels, texel k's centre at k (as tent_shadow_visibility_4x4 counts them).
+    const float2 texel = uv * map_size - 0.5f;
+    const float2 first = floor(texel) - (wide ? 2.0f : 1.0f);
+    // The three pairs' first texels per axis, their two texels' weights, the pairs' weights and the taps' places.
+    const float3 pairs = float3(0.0f, 2.0f, 4.0f);
+    const float3 first_x = first.x + pairs;
+    const float3 first_y = first.y + pairs;
+    const float3 near_x = btbh_diag_pcf_tent(first_x, texel.x, radius);
+    const float3 far_x = btbh_diag_pcf_tent(first_x + 1.0f, texel.x, radius);
+    const float3 near_y = btbh_diag_pcf_tent(first_y, texel.y, radius);
+    const float3 far_y = btbh_diag_pcf_tent(first_y + 1.0f, texel.y, radius);
+    const float3 weight_x = near_x + far_x;
+    const float3 weight_y = near_y + far_y;
+    const float3 u = (first_x + far_x / max(weight_x, 0.000001f) + 0.5f) / map_size.x;
+    const float3 v = (first_y + far_y / max(weight_y, 0.000001f) + 0.5f) / map_size.y;
+    float lit =
+        weight_x.x * weight_y.x * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.x, v.x), reference_depth) +
+        weight_x.y * weight_y.x * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.y, v.x), reference_depth) +
+        weight_x.x * weight_y.y * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.x, v.y), reference_depth) +
+        weight_x.y * weight_y.y * directional_shadow_compare_texture.SampleCmpLevelZero(
+            directional_shadow_compare_sampler, float2(u.y, v.y), reference_depth);
+    float2 weight_sum = float2(weight_x.x + weight_x.y, weight_y.x + weight_y.y);
+    [branch]
+    if (wide)
+    {
+        lit +=
+            weight_x.z * weight_y.x * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.z, v.x), reference_depth) +
+            weight_x.z * weight_y.y * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.z, v.y), reference_depth) +
+            weight_x.x * weight_y.z * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.x, v.z), reference_depth) +
+            weight_x.y * weight_y.z * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.y, v.z), reference_depth) +
+            weight_x.z * weight_y.z * directional_shadow_compare_texture.SampleCmpLevelZero(
+                directional_shadow_compare_sampler, float2(u.z, v.z), reference_depth);
+        weight_sum += float2(weight_x.z, weight_y.z);
+    }
+    const float weight = weight_sum.x * weight_sum.y;
+    return weight > 0.0f ? lit / weight : 1.0f;
+}
+#endif
+
 // The soft sun shadow filter (BTBH_GPU_SCENE_SHADOW_FILTER_SOFT, directional_shadow_controls.z), from
 // Tyrian3D: percentage-closer soft shadows through the primary map's comparison binding (t8).
 // Vogel discs (golden-angle spirals, radius 1: even in area, so no tap pattern repeats) of 8, 16 and 32 taps in one
@@ -1442,6 +1526,9 @@ float primary_directional_visibility(
         return primary_directional_soft_visibility(world_position, face_normal, plain);
     }
 #endif
+#if BTBH_DIAG_NO_SUN
+    return 1.0f;
+#else
     // The sun's map (BTBH_GPU_PRIMARY_DIRECTIONAL_SHADOW_MAP_SIZE unless the host set its size).
     uint map_width;
     uint map_height;
@@ -1495,6 +1582,14 @@ float primary_directional_visibility(
     const float bias =
         texel_world * radius_texels *
         length(directional_shadow_view_projection[2].xyz);
+#if BTBH_DIAG_PCF
+    return btbh_diag_pcf_visibility(
+        uv,
+        projected.z - bias,
+        primary_directional_shadow_map_size,
+        radius_texels
+    );
+#else
     return tent_shadow_visibility_4x4(
         directional_shadow_texture,
         directional_shadow_sampler,
@@ -1504,6 +1599,8 @@ float primary_directional_visibility(
         radius_texels
     );
 #endif
+#endif
+#endif
 }
 
 float secondary_directional_visibility(
@@ -1511,7 +1608,7 @@ float secondary_directional_visibility(
     float3 normal
 )
 {
-#if BTBH_DIAG_NO_SHADOWS
+#if BTBH_DIAG_NO_SHADOWS || BTBH_DIAG_NO_FILL
     return 1.0f;
 #else
     if (secondary_directional_shadow_controls.x < 0.5f)
@@ -1646,7 +1743,7 @@ float spot_visibility(
     float3 normal
 )
 {
-#if BTBH_DIAG_NO_SHADOWS
+#if BTBH_DIAG_NO_SHADOWS || BTBH_DIAG_NO_SPOT
     return 1.0f;
 #else
     // unlit_enabled bit 8 (256: BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW, since 0.10.0): none received.
@@ -1713,7 +1810,7 @@ float spot_occluder_share(
     float visibility
 )
 {
-#if BTBH_DIAG_NO_SHADOWS
+#if BTBH_DIAG_NO_SHADOWS || BTBH_DIAG_NO_SPOT
     return 0.0f;
 #else
     const float strength = saturate(spot_cutoffs.z);
