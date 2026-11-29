@@ -72,8 +72,9 @@ regenerate for the new macro.
   the last frame wrote; `btbh_gpu_window_scene_ssao_resolved_texture` is new.
 
 #### Known
-- **Not run on Metal:** the shaders build to MSL; the Mac session's `check.sh` and the smoke are to run them (the
-  filter's bit tests, the trace's second target, the upsample's gathers of the class target).
+- **One check is Vulkan's alone:** on Metal the smoke's infinite scene colours gave no traced texel that isn't finite
+  (the Mac's run of the candidate, M4 Pro), so the filter's skip of such taps of the current frame is not checked there.
+  The history's skip, with the same test of the bits, is checked on both.
 - **Moving reflectors:** the history is reprojected by the camera alone (a reflector's surface is taken as still): a
   moving glossy object's reflection leans on the clamp. v2's reflectors (the ground, the water, the glass) don't move.
 - **The reflected point's parallax** under a moving camera is left to the clamp (the history moves with the surface,
