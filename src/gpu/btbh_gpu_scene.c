@@ -4217,7 +4217,12 @@ static bool btbh_gpu_scene_variant_fragment_shader_path(
 static const char *const btbh_gpu_scene_diag_model_fs_names[] = {
     "flat", "color_only", "noshadow", "nosoft", "nolights", "constarrays", "nosurface", "lean",
     /* (Round 2.) */
-    "nosun", "nofill", "nospot", "pcf", "color_only_noshadow", "color_only_pcf"
+    "nosun", "nofill", "nospot", "pcf", "color_only_noshadow", "color_only_pcf",
+    /* (Round 3. pcf_runtime and pcf_runtime_off draw with the same file, _diag_pcf_runtime: both tents compiled in; the
+       first sets the frame's word that picks the PCF one, secondary_directional_shadow_controls[3], the second
+       leaves it 0, so the tent runs as today with the PCF code beside it.) */
+    "pcf_runtime", "pcf_runtime_off", "pcf_nosurface", "pcf_nolights", "pcf_nospot", "pcf_sunonly",
+    "pcf_nosurface_nolights", "pcf_nosurface_nolights_nospot", "pcf_lean", "pcf_lean_noibl"
 };
 static const char *const btbh_gpu_scene_diag_model_fs_bases[] = {
     "production_model_2d_shadows", "production_model_cover_2d_shadows"
@@ -4225,10 +4230,12 @@ static const char *const btbh_gpu_scene_diag_model_fs_bases[] = {
 /* -1 unread, 0 off (unset, empty or unknown), 1 on */
 static int btbh_gpu_scene_diag_model_fs_state = -1;
 static char btbh_gpu_scene_diag_model_fs_name[32];
+/* The variant's file name part (the name, but pcf_runtime for pcf_runtime_off). */
+static char btbh_gpu_scene_diag_model_fs_file[32];
 /* Bits 0-1: a covered base's swap said; 2-3: its file missing said; 4: an uncovered scene shader said. */
 static uint32_t btbh_gpu_scene_diag_model_fs_said;
 
-static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]) {
+static void btbh_gpu_scene_diag_model_fs_read(void) {
     if (btbh_gpu_scene_diag_model_fs_state < 0) {
         const char *value = SDL_getenv("BTBH_GPU_DIAG_MODEL_FS");
         btbh_gpu_scene_diag_model_fs_state = 0;
@@ -4242,6 +4249,12 @@ static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]
                         "%s",
                         value
                     );
+                    (void)snprintf(
+                        btbh_gpu_scene_diag_model_fs_file,
+                        sizeof(btbh_gpu_scene_diag_model_fs_file),
+                        "%s",
+                        strcmp(value, "pcf_runtime_off") == 0 ? "pcf_runtime" : value
+                    );
                 }
             }
             if (btbh_gpu_scene_diag_model_fs_state == 1) {
@@ -4249,23 +4262,42 @@ static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]
                     stderr,
                     "BTBH_GPU_DIAG_MODEL_FS=%s: the scene's lit batches draw with production_model_2d_shadows_diag_%s.frag "
                     "and production_model_cover_2d_shadows_diag_%s.frag in place of production_model_2d_shadows.frag and "
-                    "production_model_cover_2d_shadows.frag (diagnostic build, branch diag/adreno-main-pass)\n",
+                    "production_model_cover_2d_shadows.frag (diagnostic build, branch diag/adreno-main-pass)%s\n",
                     value,
-                    value,
-                    value
+                    btbh_gpu_scene_diag_model_fs_file,
+                    btbh_gpu_scene_diag_model_fs_file,
+                    strcmp(value, "pcf_runtime") == 0
+                        ? "; the frame's word secondary_directional_shadow_controls.w is 1: the PCF tent runs"
+                        : (strcmp(value, "pcf_runtime_off") == 0
+                            ? "; the frame's word secondary_directional_shadow_controls.w stays 0: today's tent runs"
+                            : "")
                 );
             } else {
                 (void)fprintf(
                     stderr,
                     "BTBH_GPU_DIAG_MODEL_FS=%s: error: no such variant (flat, color_only, noshadow, nosoft, nolights, "
-                    "constarrays, nosurface, lean, nosun, nofill, nospot, pcf, color_only_noshadow, color_only_pcf); "
-                    "today's shaders draw\n",
+                    "constarrays, nosurface, lean, nosun, nofill, nospot, pcf, color_only_noshadow, color_only_pcf, "
+                    "pcf_runtime, pcf_runtime_off, pcf_nosurface, pcf_nolights, pcf_nospot, pcf_sunonly, pcf_nosurface_nolights, "
+                    "pcf_nosurface_nolights_nospot, pcf_lean, pcf_lean_noibl); today's shaders draw\n",
                     value
                 );
             }
             (void)fflush(stderr);
         }
     }
+}
+
+/* (Diagnostic) 1 in the frame's secondary_directional_shadow_controls[3] with BTBH_GPU_DIAG_MODEL_FS=pcf_runtime: the
+   word picks _diag_pcf_runtime's PCF tent. Nothing else reads it (0 as before otherwise). */
+static float btbh_gpu_scene_diag_pcf_runtime_word(void) {
+    btbh_gpu_scene_diag_model_fs_read();
+    return btbh_gpu_scene_diag_model_fs_state == 1 && strcmp(btbh_gpu_scene_diag_model_fs_name, "pcf_runtime") == 0
+        ? 1.0f
+        : 0.0f;
+}
+
+static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]) {
+    btbh_gpu_scene_diag_model_fs_read();
     if (btbh_gpu_scene_diag_model_fs_state != 1) {
         return;
     }
@@ -4293,7 +4325,7 @@ static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]
             sizeof(filename),
             "%s_diag_%s.frag%s",
             base,
-            btbh_gpu_scene_diag_model_fs_name,
+            btbh_gpu_scene_diag_model_fs_file,
             extension
         );
         if (!btbh_gpu_scene_sibling_path(path, filename, candidate) || !SDL_GetPathInfo(candidate, NULL)) {
@@ -11561,6 +11593,8 @@ static void btbh_gpu_scene_frame_uniforms(
     fragment_uniforms->secondary_directional_shadow_controls[1] = lighting->secondary_directional_shadow_softness;
     /* BTBHGPUSceneLighting.spot_occluder_flags (since 0.10.0), as a whole number. */
     fragment_uniforms->secondary_directional_shadow_controls[2] = (float)view_lighting->spot_occluder_flags;
+    /* (Diagnostic: BTBH_GPU_DIAG_MODEL_FS=pcf_runtime's word; 0, as before, otherwise.) */
+    fragment_uniforms->secondary_directional_shadow_controls[3] = btbh_gpu_scene_diag_pcf_runtime_word();
     fragment_uniforms->spot_shadow_controls[0] = (float)shadow_enabled[2];
     fragment_uniforms->spot_shadow_controls[1] = view_lighting->spot_shadow_softness;
     fragment_uniforms->spot_shadow_controls[2] = (float)runtime->retained_spot_shadow_is_omni;

@@ -384,6 +384,25 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_cover_2d_shadows_diag_pcf.frag|fragment"
         "production_model_cover_2d_shadows_diag_color_only_noshadow.frag|fragment"
         "production_model_cover_2d_shadows_diag_color_only_pcf.frag|fragment"
+        # (Round 3: the PCF tent as a run-time choice, and what costs on top of pcf.)
+        "production_model_2d_shadows_diag_pcf_runtime.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_nosurface.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_nolights.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_nospot.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_sunonly.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_nosurface_nolights.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_nosurface_nolights_nospot.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_lean.frag|fragment"
+        "production_model_2d_shadows_diag_pcf_lean_noibl.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_runtime.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_nosurface.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_nolights.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_nospot.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_sunonly.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_nosurface_nolights.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_nosurface_nolights_nospot.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_lean.frag|fragment"
+        "production_model_cover_2d_shadows_diag_pcf_lean_noibl.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")

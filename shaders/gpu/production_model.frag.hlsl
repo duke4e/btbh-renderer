@@ -60,6 +60,20 @@
 #ifndef BTBH_DIAG_PCF
 #define BTBH_DIAG_PCF 0
 #endif
+// Round 3. PCF_RUNTIME: today's tent AND the PCF tent, picked per frame by secondary_directional_shadow_controls.w (a
+// word nothing reads today; btbh_gpu_scene.c sets it to 1 with BTBH_GPU_DIAG_MODEL_FS=pcf_runtime, 0 otherwise).
+// NO_PARTICLE_SHADOW: the particle transmittance read gone (NO_SHADOWS drops it too). NO_IBL: the image-based
+// ambient (the SH irradiance, the procedural sky's radiance and the SH reflection) gone; the flat ambient colour
+// (procedural_controls.y 0's branch) lights every surface.
+#ifndef BTBH_DIAG_PCF_RUNTIME
+#define BTBH_DIAG_PCF_RUNTIME 0
+#endif
+#ifndef BTBH_DIAG_NO_PARTICLE_SHADOW
+#define BTBH_DIAG_NO_PARTICLE_SHADOW 0
+#endif
+#ifndef BTBH_DIAG_NO_IBL
+#define BTBH_DIAG_NO_IBL 0
+#endif
 // NO_LIGHTS: no street lamp loop (evaluate_lamps) and no point light loop (evaluate_point_lights).
 #ifndef BTBH_DIAG_NO_LIGHTS
 #define BTBH_DIAG_NO_LIGHTS 0
@@ -76,7 +90,7 @@
 #endif
 #define BTBH_DIAG (BTBH_DIAG_FLAT || BTBH_DIAG_COLOR_ONLY || BTBH_DIAG_NO_SHADOWS || BTBH_DIAG_NO_SOFT || \
     BTBH_DIAG_NO_LIGHTS || BTBH_DIAG_CONST_ARRAYS || BTBH_DIAG_NO_SURFACE || BTBH_DIAG_NO_SUN || BTBH_DIAG_NO_FILL || \
-    BTBH_DIAG_NO_SPOT || BTBH_DIAG_PCF)
+    BTBH_DIAG_NO_SPOT || BTBH_DIAG_PCF || BTBH_DIAG_PCF_RUNTIME || BTBH_DIAG_NO_PARTICLE_SHADOW || BTBH_DIAG_NO_IBL)
 
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
@@ -1152,7 +1166,7 @@ float tent_shadow_visibility_4x4(
     return weight_sum > 0.0f ? lit / weight_sum : 1.0f;
 }
 
-#if BTBH_DIAG_PCF
+#if BTBH_DIAG_PCF || BTBH_DIAG_PCF_RUNTIME
 // (Diagnostic) tent_shadow_visibility_4x4's tent through the comparison sampler (t8, the sun's map with LESS_OR_EQUAL
 // and linear filtering: a tap is the bilinear blend of its four texels' comparisons). Per axis the texels the tent
 // reaches go in pairs, and each pair is one tap placed between its two texels by their tent weights, weighted by their
@@ -1590,6 +1604,19 @@ float primary_directional_visibility(
         radius_texels
     );
 #else
+#if BTBH_DIAG_PCF_RUNTIME
+    // (Diagnostic: both tents compiled in, the PCF one taken when the frame's word says so; a uniform branch.)
+    [branch]
+    if (secondary_directional_shadow_controls.w > 0.5f)
+    {
+        return btbh_diag_pcf_visibility(
+            uv,
+            projected.z - bias,
+            primary_directional_shadow_map_size,
+            radius_texels
+        );
+    }
+#endif
     return tent_shadow_visibility_4x4(
         directional_shadow_texture,
         directional_shadow_sampler,
@@ -2933,7 +2960,7 @@ FragmentOutput shade_fragment(FragmentInput input)
                 (unlit_enabled & 3u) == 3u
             );
             // RFC 0013 phase 2: the particles' shadow too (particle_shadow 2).
-#if !BTBH_DIAG_NO_SHADOWS
+#if !BTBH_DIAG_NO_SHADOWS && !BTBH_DIAG_NO_PARTICLE_SHADOW
             [branch]
             if (directional_shadow_controls.w > 0.5f)
             {
@@ -3122,7 +3149,11 @@ FragmentOutput shade_fragment(FragmentInput input)
         max(dot(normal, view), 0.0001f);
     float3 irradiance;
     float3 radiance;
+#if BTBH_DIAG_NO_IBL
+    if (false)
+#else
     if (procedural_controls.y > 0.5f)
+#endif
     {
         const float3 reflection = reflect(-view, normal);
         irradiance = evaluate_irradiance_sh(normal);
@@ -3190,7 +3221,7 @@ FragmentOutput shade_fragment(FragmentInput input)
         );
     }
     // RFC 0013 phase 2: the particles' shadow on the surface (particle_shadow 2: a smoke column's on the street).
-#if !BTBH_DIAG_NO_SHADOWS
+#if !BTBH_DIAG_NO_SHADOWS && !BTBH_DIAG_NO_PARTICLE_SHADOW
     [branch]
     if (directional_shadow_controls.w > 0.5f)
     {
