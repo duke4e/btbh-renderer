@@ -6,6 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.20.0: the Mac's check of v0.19.1
+
+From the Mac's `tools/check.sh` on Apple silicon (macOS 27.2, Metal) against v0.19.1: 47 of 53 native tests passed, two
+didn't compile under clang's `-Werror`. On `feature/0.20.0-mac-fixes` (from master `ac9457a9`). Tests and documentation,
+and a diagnostic accessor for the smokes: no frame changes anywhere, and no shader changes bytes.
+
+#### Fixed
+- **Tests under clang `-Wall -Wextra -Werror`:** `btbh_gpu_scene_target_view_smoke`'s `ViewShot` initializers name
+  `mirror` (`-Wmissing-field-initializers`); `btbh_gpu_scene_views_smoke`'s old-shader helpers, used only on the SPIR-V
+  path, are left out on Apple with the case that uses them (`-Wunused-function`). The same patterns elsewhere, in two
+  smokes built without `-Werror`: `btbh_gpu_sdf_terrain_smoke`'s `RenderOptions` initializers name their last field,
+  and a name in `btbh_gpu_world_detail_smoke`'s refusal list is no longer two literals (`-Wstring-concatenation`).
+  Every test and core source now passes clang 19's `-fsyntax-only -Wall -Wextra -Wpedantic`, with and without
+  `__APPLE__`.
+- **`btbh_gpu_hdr_smoke` on Metal:** the scRGB encode's CPU reference takes the renderer's scale, 1 where luminance is
+  relative (Apple's EDR: 1.0 is the system's SDR white), not paper white / 80 nits; the tolerance stays 2e-3 (both sides
+  are halves: one rounding is at most 2^-10). The worst value is printed. The HDR tail's FSR 3 case expects FSR 1 on
+  Metal, which keeps FSR 1.
+- **`btbh_gpu_scene_cover_smoke` on Metal:** the case of a cover shader without the cover's block runs on SPIR-V only. A
+  Metal library is only checked for being there, as every other feature's old shaders are (a byte search of a metallib
+  could refuse a valid library built by another toolchain); the missing cover shaders are still refused on Metal.
+- **`btbh_gpu_scene_prewarm_smoke` on Metal:** where FSR 3 falls back to FSR 1 (the B prewarm's report says FSR 1), B's
+  frames ran FSR 1 already, so the FSR 1 prewarm makes no pipeline; elsewhere it still makes some.
+
+#### Added
+- **Diagnostics for the cascades' `NO_RC_SOURCE` difference on Metal** (`btbh_gpu_scene_flags_smoke`: on Metal a far glow
+  flagged `NO_RC_SOURCE` doesn't render as the same scene with its emission at 0 and its source a receiver, which Vulkan
+  renders byte for byte alike). Not found by reading the code; with `BTBH_SCENE_FLAGS_RC_DIAG=<directory>` the smoke
+  prints its four renders' cascades reports, writes and compares, texture by texture, the textures the cascades read and
+  wrote after each one, renders the flagged and dark scenes in other orders and through every cascades debug view. The
+  textures come from a smoke-only accessor, `btbh_gpu_window_scene_cascade_textures` (`btbh_gpu_internal.h`), never
+  called by the renderer.
+
+#### Documented
+- **The scene pass's colour targets per pixel**, before `BTBHGPUScenePost`: 8 bytes, 36 with auxiliary outputs (the SSAO,
+  the HBAO, the reflections, the cascades), 40 with FSR 3. Metal's families Apple2 and Apple3 (the iOS simulator
+  reports Apple2) allow 32 bytes, so a host turns those off there; SDL_GPU exposes neither the limit nor the family, so
+  the renderer can't detect it or fall back by itself.
+
 ## [0.19.1] — 2026-11-29
 
 0.19.1: a patch on 0.19.0 from Be The Bullet Hell v2's tests. The lit volumes skip a frame with nothing to draw (no
