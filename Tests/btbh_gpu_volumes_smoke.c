@@ -56,12 +56,13 @@
  *   the byte, the flag at 0 and 1 drawing the plain frames; the composite's capped fog at the screen's centre at LOW,
  *   HIGH and ANALYTIC; its prewarm; a shader directory without a variant fails a frame that needs it, naming it.
  * - CHIMERA's ground layers (0.21.x, BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES; see check_before_volumes): without
- *   volumes drawn (none, OFF, EMPTY, ORTHOGRAPHIC, split, a render into a target) flagged layers draw as unflagged to the
- *   byte, in their order; with them (LOW, HIGH, ANALYTIC) the layered frame is fogged at the ground's depth, every pixel
- *   against the CPU reference, where the same layers unflagged miss it; the order among flagged layers and before
- *   unflagged ones; a soft unlit veil over the floor (its fade read from its own frame's distance pass); split views (an angled line, two cameras, a view without volumes beside one with them); FSR 3's
- *   reactive mask the same as unflagged; the refusals and the prewarm dropping the bit; runs under
- *   BTBH_GPU_SCENE_RUNS=verify; a prewarm without the bit covering frames with it.
+ *   volumes drawn (none, OFF, EMPTY, ORTHOGRAPHIC, split, a render into a target) flagged layers draw as unflagged to
+ *   the byte, in their order; with them (LOW, HIGH, ANALYTIC) the layered frame is fogged at the ground's depth, every
+ *   pixel against the CPU reference, where the same layers unflagged miss it; the order among flagged layers and before
+ *   unflagged ones; a soft unlit veil over the floor (its fade read from its own frame's distance pass); split views
+ *   (an angled line, two cameras, a view without volumes beside one with them); FSR 3's reactive mask the same as
+ *   unflagged; the refusals and the prewarm dropping the bit; runs under BTBH_GPU_SCENE_RUNS=verify; a prewarm without
+ *   the bit covering frames with it.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -4263,8 +4264,9 @@ static void check_before_order(SmokeWindow *smoke, LayerScene *scene, FieldTextu
     }
     const uint32_t first_last = hdr_differing(on_first, on_last, 0u, WIDTH);
     printf("before volumes, order: without volumes [4, 0, 1] is its unflagged twin to the byte (%u pixels differ from "
-           "[0, 1, 4]); with them [4, 0, 1] and [0, 1, 4] differ in %u pixels, and against sand and grass fogged with 4 "
-           "over them: %u values, worst %.2f of the tolerance, %u outliers (all unflagged: %u outliers under 4)\n",
+           "[0, 1, 4]); with them [4, 0, 1] and [0, 1, 4] differ in %u pixels, and against sand and grass fogged "
+           "with 4 over them: %u values, worst %.2f of the tolerance, %u outliers (all unflagged: %u outliers under "
+           "4)\n",
         reordered, first_last, errors.compared, errors.worst, errors.outliers, plain_errors.outliers);
     assert(first_last == 0u);
     assert(errors.outliers <= errors.compared / 1000u);
@@ -4384,6 +4386,54 @@ static void check_before_soft(SmokeWindow *smoke, LayerScene *scene, FieldTextur
     }
 }
 
+/* Refraction on a frame that parts its transparent batches: it copies the picture after both passes, so an identity
+   refraction (no bend, white, alpha 1) over the layers shows what lies under it, the flagged layers fogged and the
+   unflagged quad over them, as the frame without it does; one view and two. A tinted one differs, so it reads the
+   copy. */
+static void check_before_refraction(SmokeWindow *smoke, LayerScene *scene, FieldTexture *current,
+    FieldTexture *previous) {
+    GridCase grid;
+    grid_case(&grid, current, previous, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
+    set_volumes(smoke, &grid.volumes);
+    BTBHGPUCustomMesh *mesh = create_quad_grid(smoke->window, -1.5f, -6.0f, 1.5f, -3.0f, 0.6f, 2u, false);
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    for (uint32_t split = 0u; split < 2u; ++split) {
+        Params params = params_default();
+        params.local_lights = true;
+        params.split = split == 1u;
+        params.view1_offset = 1.0f;
+        LayerDraw draw;
+        layer_params(scene, all_layers, LAYERS, true, &draw, &params);
+        float *under = present_hdr(smoke, &params, NULL);
+        BTBHGPUSceneGeometryBatch glass = mesh_batch(mesh, 0u);
+        glass.transparency_enabled = 1u;
+        glass.surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT;
+        draw.batches[LAYERS] = glass;
+        instance(draw.instances[LAYERS], white);
+        params.extra_count = LAYERS + 1u;
+        float *through = present_hdr(smoke, &params, NULL);
+        draw.batches[LAYERS].albedo_red = 128u;
+        float *tinted = present_hdr(smoke, &params, NULL);
+        Errors errors = {0.0, 0u, 0u};
+        for (size_t value = 0u; value < (size_t)WIDTH * HEIGHT * 4u; ++value) {
+            if (value % 4u != 3u) {
+                compare_value(&errors, through[value], under[value], 0.002f, 5.0e-4f, 0.05f);
+            }
+        }
+        const uint32_t tint_differs = hdr_differing(through, tinted, 0u, WIDTH);
+        printf("before volumes, refraction (%s): an identity refraction over the layers against the frame without it: "
+               "worst %.2f of the tolerance, %u outliers of %u; tinted it differs in %u pixels\n",
+            split == 1u ? "split" : "one view", errors.worst, errors.outliers, errors.compared, tint_differs);
+        assert(errors.outliers == 0u);
+        assert(tint_differs > 500u);
+        free(under);
+        free(through);
+        free(tinted);
+    }
+    btbh_gpu_custom_mesh_destroy(mesh);
+    set_volumes(smoke, NULL);
+}
+
 /* Split views: each view's apply fogs its half with the layers under it, and no pixel by the line takes both views'
    volumes or neither. Two identical cameras split by a line at 0.5 radians (every pixel against view 0's grid, those
    within a pixel of the line apart), and two cameras 3 apart split down the middle (each half against its own view's
@@ -4421,8 +4471,8 @@ static void check_before_views(SmokeWindow *smoke, LayerScene *scene, FieldTextu
             const Errors all = fogged_errors(layered, picture, media, 0u, WIDTH, clip, &band);
             Errors control_band = {0.0, 0u, 0u};
             const Errors control = fogged_errors(layered, over, media, 0u, WIDTH, clip, &control_band);
-            printf("before volumes, split by an angled line: %u values away from it worst %.2f (%u outliers), %u within "
-                   "a pixel of it worst %.2f (%u outliers); the layers unflagged: %u outliers\n", all.compared,
+            printf("before volumes, split by an angled line: %u values away from it worst %.2f (%u outliers), %u "
+                   "within a pixel of it worst %.2f (%u outliers); the layers unflagged: %u outliers\n", all.compared,
                 all.worst, all.outliers, band.compared, band.worst, band.outliers, control.outliers +
                 control_band.outliers);
             assert(band.compared > 300u && band.outliers == 0u);
@@ -4642,10 +4692,11 @@ static uint32_t lazy_entries(BTBHGPUWindow *window, bool print) {
 }
 
 /* The prewarm: no new pipeline. In two fresh windows with the volumes set (LOW), the scene's kinds (the five layers
-   with the bit, the soft veil among them, the unflagged quad, an opaque plate, a refracting quad and an IN_VOLUMES puff) are prewarmed, one view and two, in
-   the first without the bit and in the second with it on the layers and on the three kinds that can't take it (the
-   prewarm drops it there; the puff keeps IN_VOLUMES): both prewarms make the same count. Then in each window frames
-   that draw the layers flagged (and the others as they can be drawn), one view and two, make nothing. */
+   with the bit, the soft veil among them, the unflagged quad, an opaque plate, a refracting quad and an IN_VOLUMES
+   puff) are prewarmed, one view and two, in the first without the bit and in the second with it on the layers and on
+   the three kinds that can't take it (the prewarm drops it there; the puff keeps IN_VOLUMES): both prewarms make the
+   same count. Then in each window frames that draw the layers flagged (and the others as they can be drawn), one view
+   and two, make nothing. */
 static void check_before_prewarm(BTBHGPUDevice *device) {
     const ShaderSet *set = &shaders;
     uint32_t prewarmed[2] = {0u, 0u};
@@ -4872,6 +4923,7 @@ static void check_before_volumes(BTBHGPUDevice *device, SmokeWindow *smoke, Fiel
         "before volumes (ANALYTIC)");
     check_before_order(smoke, &scene, current, previous);
     check_before_soft(smoke, &scene, current, previous);
+    check_before_refraction(smoke, &scene, current, previous);
     check_before_views(smoke, &scene, current, previous);
     check_before_refusals(smoke, &scene);
     check_before_runs(smoke);
