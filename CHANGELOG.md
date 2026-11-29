@@ -51,9 +51,11 @@ core before 0.20.0 leaves it 0 (it zeroes the report).
   - **No fragment of a flagged batch is discarded in the opaque pass** (one the prepass drew would leave its depth with
     no colour: a hole). The scene shader discards a fragment whose albedo alpha (texture x vertex x instance x
     `albedo_alpha`) is below `alpha_cutoff`, 0 for a flagged batch, so only a negative alpha could be; the opaque pass
-    pushes a flagged batch's cut-off as -infinity (no shader change). A negative alpha then draws as alpha 0 does,
-    where without the bit the fragment is discarded and what lies behind shows. Nothing else in the scene shader
-    discards a fragment of a batch that may be flagged: the cover's variants and still ice don't.
+    pushes a flagged batch's cut-off as -FLT_MAX (no shader change; finite, as Metal's fast math wants). A negative
+    alpha then draws as alpha 0 does, where without the bit the fragment is discarded and what lies behind shows. Only
+    an alpha of -inf (a host's -inf, or a vertex alpha times an instance alpha past -FLT_MAX) is still discarded.
+    Nothing else in the scene shader discards a fragment of a batch that may be flagged: the cover's variants and still
+    ice don't.
   - **Refused** (`BTBH_GPU_INVALID_ARGUMENT` from the present and the prewarms, naming the batch and
     "flags2 DEPTH_PREPASS"): a batch the transparent or refraction pass draws, `depth_compare` other than `LESS`, a
     stencil, `alpha_cutoff` above 0, `dug_by`, the `DISSOLVE` or `SHATTER` surface, an animated model
@@ -69,8 +71,13 @@ core before 0.20.0 leaves it 0 (it zeroes the report).
   - **`BTBH_DEBUG_PREPASS=1`,** the hole finder (read once a present; for a platform's captures, v2's on RADV): a frame
     that draws a prepass starts its scene colour magenta instead of its clear colour. A pixel the prepass covered and
     the opaque pass didn't shade keeps it (nothing behind the prepass's depth can draw there); so does a pixel nothing
-    covers at all (the sky past the ground's edge). Everything else draws as without it. RFC 0016's "Phase 1 as built"
-    has a checklist of where holes would show and how z-fighting differs.
+    covers at all (the sky past the ground's edge). Everything else draws as without it.
+  - **`BTBH_DEBUG_PREPASS=2`,** the erosion finder: the opaque pass draws flagged batches with depth writes (the
+    ordinary `LESS_EQUAL` pipelines, made only in this mode). Where the two passes agree the frame is the same to the
+    byte; where the opaque pass covers an edge pixel the prepass didn't, a farther surface drawn later shows through
+    it without the variable (erosion, never magenta) and not with it. A pixel that differs between a frame with mode 2
+    and the same frame without is erosion. RFC 0016's "Phase 1 as built" has a checklist of where holes and erosion
+    would show, how to capture them, and how z-fighting and ties differ.
 - **`BTBHGPUSceneReport.draw_call_count`** (offset 36): the GPU draw calls of the opaque, transparent and refraction
   passes and of the depth prepass (v2's `calls`, RFC 0016 decision 11 and RFC 0011's decision 1). `primitive_draw_count`
   keeps counting meshes, so `draw_call_count - primitive_draw_count` is the prepass's draws; without a prepass the two
@@ -92,19 +99,20 @@ core before 0.20.0 leaves it 0 (it zeroes the report).
   hole, no z-fighting, the same final depth), through five post chains (the fifth with lit volumes and distortion), the
   opaque sort, the ground first and last, FSR 3 over five frames, FSR 1, two split views with their own visibility and
   sun map, a render into a target and a target view. Against the plain frames it differs only at exact ties (counted).
-  Also: the four kinds of tie, each against a render of the surface that should show; the stencil writer hidden behind
-  a flagged wall; the hole finder (the city: only the sky turns magenta; a flagged plate the scene shader discards
-  shows magenta); `BTBH_GPU_SCENE_PREPASS=0`; every refusal; the reports and telemetry; the prewarms (a flagged present
-  makes the prepass's 6 pipelines and 7 opaque ones without depth writes, the prewarm those 13, after it nothing); the
-  cost log's fields (frame, pass and model lines). A flagged plate with instance alpha -1: no magenta with the hole
-  finder, and drawn as the unflagged plate with alpha 0 to the byte (the unflagged plate with -1 is discarded). A
-  flagged and an unflagged neighbour, identical but for the bit: the shadow and cascade-source runs are the plain
-  frame's, and with `BTBH_GPU_SCENE_PREPASS=0` so are the opaque runs, the draws and the pixels. Every prewarm form
-  makes exactly the 13 pipelines, `_prewarm_render_to_target` included; `dug_by` refused through the present and the
-  prewarm. Mutations caught: the run key without a field (the verify mode), the opaque pass at `LESS` (7,049
-  pixels), the opaque pass clearing the depth again (the stencil), the cut-off left at the batch's (the plate
-  magenta), the bit back in the shared key (the shadow runs), the opaque key without it (7,298 pixels; the verify
-  mode names the pipeline).
+  Also: the four kinds of tie, each against a render of the surface that should show; the stencil writer hidden behind a
+  flagged wall; the hole finder (the city: only the sky turns magenta); `BTBH_GPU_SCENE_PREPASS=0`; every refusal; the
+  reports and telemetry; the prewarms (a flagged present makes the prepass's 6 pipelines and 7 opaque ones without depth
+  writes, the prewarm those 13, after it nothing); the cost log's fields (frame, pass and model lines). A flagged plate
+  with instance alpha -1: no magenta with the hole finder, and drawn as the unflagged plate with alpha 0 to the byte
+  (the unflagged plate with -1 is discarded). A flagged and an unflagged neighbour, identical but for the bit: the
+  shadow and cascade-source runs are the plain frame's, and with `BTBH_GPU_SCENE_PREPASS=0` so are the opaque runs, the
+  draws and the pixels. Every prewarm form makes exactly the 13 pipelines, `_prewarm_render_to_target` included;
+  `dug_by` refused through the present and the prewarm. The finders: mode 2 is the normal frame to the byte, the ground
+  first and last; with the prepass's view moved by 0.6 pixel (a test-only internal offset), mode 1 shows holes magenta
+  inside the city and mode 2 differs from the normal frame along the flagged pieces' edges. Mutations caught: the run
+  key without a field (the verify mode), the opaque pass at `LESS` (7,049 pixels), the opaque pass clearing the depth
+  again (the stencil), the cut-off left at the batch's (the plate magenta), the bit back in the shared key (the shadow
+  runs), the opaque key without it (7,298 pixels; the verify mode names the pipeline).
 - **`btbh_gpu_scene_order_test`:** the bit's value and macro, the report's and the telemetry's layouts, the refusal
   predicate on every field it reads, the prepass's run key (every byte flipped, the table and the lift by what draws),
   the shared key without the bit and the opaque key with it while the prepass runs.

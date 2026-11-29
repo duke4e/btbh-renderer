@@ -618,11 +618,13 @@ Where the implementation departs from the text above or makes it precise, and wh
    - **The stencil:** prepassed batches have none (refused), and the prepass clears the stencil as the opaque pass did;
      unflagged stencil writers write in the opaque pass as before.
    - **`discard`:** the scene fragment shaders (`production_model*.frag`, the cover's, the cascades', the 2D-shadow and
-     unshadowed variants: all `production_model.frag`) discard in one place, for the alpha cut-off, the dig mask and
-     the shattering surface's coverage cut. A flagged batch has no `dug_by` and no SHATTER, and its cut-off is 0, so
-     only a fragment whose albedo alpha (texture x vertex x instance x `albedo_alpha`) is negative could be discarded,
-     and one the prepass drew would leave its depth without colour: a hole. So the opaque pass pushes a prepassed
-     batch's cut-off as -infinity (since the review: no alpha, NaN or -inf, is below it; no shader changes). A
+     unshadowed variants: all `production_model.frag`) discard in one place, for the alpha cut-off, the dig mask and the
+     shattering surface's coverage cut. A flagged batch has no `dug_by` and no SHATTER, and its cut-off is 0, so only a
+     fragment whose albedo alpha (texture x vertex x instance x `albedo_alpha`) is negative could be discarded, and one
+     the prepass drew would leave its depth without colour: a hole. So the opaque pass pushes a prepassed batch's
+     cut-off as -FLT_MAX (since the reviews; no shader changes): every finite alpha is kept, under Metal's fast math too
+     (which doesn't promise infinities, so not -infinity). What is still discarded is an alpha of -inf: a host's -inf,
+     or a negative product past -FLT_MAX (a vertex alpha times an instance alpha of about 1.8e19 each), absurd inputs. A
      negative alpha then draws as alpha 0 does. Without the bit that fragment is discarded and what lies behind shows;
      with it the surface shows, since the prepass has drawn its depth and nothing behind can draw there (matching the
      unflagged look would need the alpha in the prepass: a fragment shader of its own). The smoke: a flagged plate at
@@ -643,33 +645,56 @@ Where the implementation departs from the text above or makes it precise, and wh
     byte (a hole would show there) through five post chains, the opaque sort, FSR 3's jitter, the split, the lift and
     renders into targets. RADV (v2 on the Steam Machine and the Deck) and Metal (the Mac session's `check.sh`, which
     runs the new smoke) are still to be checked: items 12 and 15.
-11. **The hole finder, `BTBH_DEBUG_PREPASS=1`** (read once a present): a frame that draws a prepass clears its scene
-    colour to magenta (1, 0, 1) instead of its clear colour; nothing else changes. A pixel the prepass covered and the
-    opaque pass didn't shade keeps the magenta, because nothing behind the prepass's depth can draw there: a hole is
-    magenta whatever lies behind it. A pixel no surface covers at all (the sky, past the ground's edge) is magenta too.
-    The fog and the post chain act on it as on any pixel (the fog tints a far hole, FSR 3 accumulates a flickering
-    one). No pipeline, shader or pass: the opaque pass's clear colour. In the smoke the city turns magenta only past the
-    ground. With the opaque pass's cut-off left at the batch's (a mutation of item 7's fix), the flagged plate at alpha
-    -1 turns magenta over its 9,496 pixels: a hole shows.
-12. **Checking a platform for holes** (v2's gamescopectl captures of the kit at 4K on RADV): capture with
-    `BTBH_DEBUG_PREPASS=1`, then the same frames with `BTBH_GPU_SCENE_PREPASS=0` (no prepass: no magenta anywhere).
-    - **Where holes would show first:** the silhouettes of flagged pieces against the street and the sky (edge pixels,
-      a magenta rim); the lifted street pieces (the heightfield's fetch in `production_model_lift.vert` and
-      `_detail_table_lift`: speckles over the street); the walls with a world-detail table against their glass (two
-      vertex shaders side by side: seams along a pane's frame); far kit under FSR 3's jitter (small triangles whose
-      coverage changes with the jitter: holes that flicker from frame to frame; `BTBH_FSR3_JITTER=off` holds them still);
-      the split's two views (the clip distance: along the line and in each half, with each view's camera); billboards
-      (the camera's vectors), the cover's walls (its fragment shader variant).
+11. **The finders.** Two ways the passes can disagree on a platform that doesn't compute the same position in both
+    pipelines, and one finder for each:
+    - **Holes, `BTBH_DEBUG_PREPASS=1`** (read once a present): a frame that draws a prepass clears its scene colour to
+      magenta (1, 0, 1) instead of its clear colour; nothing else changes. A pixel the prepass covered and the opaque
+      pass didn't shade (the prepass's coverage reaching past the opaque pass's, or its depth nearer) keeps the
+      magenta, because nothing behind the prepass's depth can draw there: a hole is magenta whatever lies behind it. A
+      pixel no surface covers at all (the sky, past the ground's edge) is magenta too. The fog and the post chain act on
+      it as on any pixel (the fog tints a far hole, FSR 3 accumulates a flickering one). No pipeline, shader or pass:
+      the opaque pass's clear colour.
+    - **Erosion, `BTBH_DEBUG_PREPASS=2`** (the delta review of 2026-11-29; read once a present or prewarm): the
+      opaque pass draws prepassed batches with depth writes, from the ordinary `LESS_EQUAL` pipelines (the first
+      build's, made only in this mode). Erosion is the other side of a mismatch, and new with depth writes off: the
+      opaque pass shades a pixel the prepass didn't cover (a flagged piece's edge), leaves no depth there, and a
+      farther surface drawn after it (the ground, an unflagged prop, a unit) paints over it. The edge loses a pixel,
+      flickers under FSR 3, is never magenta and is gone with `BTBH_GPU_SCENE_PREPASS=0`; it isn't a tie (a `LESS`
+      surface drawn after a flagged one never wins a tie). With writes the edge keeps its depth and its colour. Where
+      the passes agree, writes store what is already there, so a mode-2 frame is the normal frame to the byte, ties
+      included (both `LESS_EQUAL`): any pixel that differs between the two is erosion.
+    - **The proof in the smoke** (`check_finders`): mode 2 is the normal frame to the byte, the ground first and last.
+      A test-only offset moves the prepass's view by 0.6 pixel (`btbh_gpu_scene_set_prepass_test_offset`, internal,
+      never set by the library): mode 1 then shows 2,752 magenta pixels inside the city, and the mode-2 frame differs
+      from the normal one in 426 pixels along the flagged pieces' edges. In the city without the offset mode 1 turns
+      only the sky magenta.
+12. **Checking a platform** (v2's gamescopectl captures of the kit at 4K on RADV), with the camera held still:
+    - **Holes:** capture with `BTBH_DEBUG_PREPASS=1`, then the same frames with `BTBH_GPU_SCENE_PREPASS=0` (no
+      prepass: no magenta anywhere).
+    - **Erosion:** capture the same frame with `BTBH_DEBUG_PREPASS=2` and without the variable, and diff them (with
+      FSR 3, `BTBH_FSR3_JITTER=off` on both, or the same frame of the jitter). Any differing pixel is erosion; a clean
+      platform gives none, ties included. A capture with mode 1 alone can't show it: an eroded edge isn't magenta.
+    - **Where holes and erosion would show first:** the silhouettes of flagged pieces against the street and the sky
+      (edge pixels: a magenta rim, or an eroded one in mode 2's diff); the lifted street pieces (the heightfield's fetch
+      in `production_model_lift.vert` and `_detail_table_lift`: speckles over the street); the walls with a world-detail
+      table against their glass (two vertex shaders side by side: seams along a pane's frame); far kit under FSR 3's
+      jitter (small triangles whose coverage changes with the jitter: holes that flicker from frame to frame;
+      `BTBH_FSR3_JITTER=off` holds them still); the split's two views (the clip distance: along the line and in each
+      half, with each view's camera); billboards (the camera's vectors), the cover's walls (its fragment shader
+      variant).
     - **A hole** shows magenta with the finder, and without it the clear or fog colour, never a farther surface (the
       prepass's depth keeps everything behind out). It is gone with `BTBH_GPU_SCENE_PREPASS=0`.
+    - **Erosion** shows a farther surface drawn after a flagged piece (the ground, a prop, a unit) through the piece's
+      edge, a pixel wide, flickering under FSR 3's jitter; never magenta, gone with `BTBH_GPU_SCENE_PREPASS=0`, and gone
+      with `BTBH_DEBUG_PREPASS=2` (the diff above).
     - **Z-fighting** shows one of two surfaces' own colours, in stripes or speckles where they overlap or meet, and
       changes from frame to frame as the camera moves; it shows the same with `BTBH_GPU_SCENE_PREPASS=0`, and is never
       magenta.
     - **An exact tie** (item 9) shows the later-drawn flagged surface over the earlier one: a few pixels along lines
       where surfaces meet, steady while the camera holds still, never magenta; with `BTBH_GPU_SCENE_PREPASS=0` the
       earlier one shows there.
-    - Any magenta inside the city on a platform means its driver doesn't hold the position invariant across the two
-      pipelines: phase 2's `precise` variants for prepassed batches.
+    - Any magenta inside the city with mode 1, or any pixel that mode 2 changes, means the platform's driver doesn't
+      hold the position invariant across the two pipelines: phase 2's `precise` variants for prepassed batches.
 13. **The tests** ("Platforms and testing"): item 3's smoke is `btbh_gpu_scene_prepass_smoke` (with a verify run and a
     cost-log run), item 4 is in `btbh_gpu_scene_order_test`. Item 2 (a prepass mode in every smoke) is not built: the
     new smoke's reference holds the flagged frames to the byte, where the other smokes could only allow ties by count.
@@ -682,14 +707,15 @@ Where the implementation departs from the text above or makes it precise, and wh
       runs (4 run draws to 0), and with `PREPASS=0` the runs, the pipeline binds, the draws and the pixels are the plain
       frame's;
     - the negative alpha of item 7;
+    - the two finders of item 11, with the test-only mismatch;
     - the exact pipeline counts (6 and 7, the prewarm 13), also for `_prewarm_render_to_target` (13, then a render into
       the target makes nothing);
     - the `dug_by` refusal through the present and the prewarm;
     - the cost log's pass lines (`prepass_ms`, `prepass_tris`, `prepass_draws`) and model lines (`prepass_ktris`).
 
-    Mutations it catches: the cut-off left at the batch's (the plate magenta), the bit back in the shared key (the
-    shadow runs 7 to 0), the opaque key without the bit (7,298 pixels off the reference; the verify mode names the
-    pipeline and `alpha_cutoff`).
+    Mutations it catches: the cut-off left at the batch's (the plate magenta: 9,496 pixels), the bit back in the shared
+    key (the shadow runs 7 to 0), the opaque key without the bit (7,298 pixels off the reference; the verify mode names
+    the pipeline and `alpha_cutoff`).
 14. **The cost, measured:**
 
     The frame bench's kit (`kit4+arena`: 6,000 instances of the 32 kit pieces, 2.16 million triangles in 1,504 draws,
@@ -735,8 +761,14 @@ Where the implementation departs from the text above or makes it precise, and wh
 15. **Open risk: invariance on RADV and Metal** (the review of 2026-11-29). Both passes draw a flagged batch from the
     same vertex shader file with the same inputs, state and blocks (the review traced each), so what is left is the
     driver compiling the vertex stage twice. NVIDIA (Windows) is proven by the smoke; RADV and Metal are not.
-    - **RADV** (v2's Steam Machine and Deck): nothing to build. v2 captures with the hole finder (item 12) before a
-      preset ships with the bit; a Vulkan run of `btbh_gpu_scene_prepass_smoke` there would check it to the byte.
+    - **RADV** (v2's Steam Machine and Deck): nothing to build. The strongest gate, if v2 can build the renderer's
+      tests on the Machine: a Vulkan run of `btbh_gpu_scene_prepass_smoke` there, which holds every flagged frame to
+      the writes-on `LESS_EQUAL` reference to the byte (holes and erosion alike, with every post chain, FSR 3 and the
+      split). `tools/check.sh` is written for macOS and Linux (CMake, the vendored shadercross and DXC, SPIR-V and MSL
+      everywhere and metallib only on macOS, then `ctest`, which runs the smoke), and the smoke's code has a Vulkan path
+      for anything not Apple; but it has only been run on macOS, and v2's own Linux build is planned and not yet run
+      (`CONSUMERS.md`), so whether it builds on the Machine today is unknown. Otherwise: v2's captures with both
+      finders (item 12) before a preset ships with the bit; mode 1 alone can't show erosion.
     - **Metal, what invariance would take.** The shaders go HLSL to SPIR-V (DXC through shadercross) to MSL (SPIRV-Cross
       through shadercross, which sets only the MSL version, 2.4) to `xcrun metal -std=macos-metal2.4` with its default
       fast math and no `-fpreserve-invariance` (`CMakeLists.txt`, the metallib step). Today's MSL has
