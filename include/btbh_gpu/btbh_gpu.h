@@ -1722,6 +1722,24 @@ typedef enum BTBHGPUSceneOpaqueSort {
    BTBH_GPU_SCENE_BATCH_KEEP_ORDER exist (since 0.5.0). */
 #define BTBH_GPU_SCENE_HAS_OPAQUE_SORT 1
 
+/* The scene pass's colour targets per pixel (documented since 0.20.0, for Metal's tile memory). The opaque pass writes
+ * the scene colour alone, or, with auxiliary outputs, four more targets the screen passes read: the ambient term, the
+ * normal, the specular ambient and the emission. They are on while any of these runs: the SSAO or the HBAO
+ * (ssao_enabled 1 or 2), the reflections (ssr_intensity, ssr_max_roughness and ssr_max_distance all above 0: they ride
+ * the SSAO's resolve), the radiance cascades (radiance_cascades.tier not OFF, and running), FSR 3 (upscale_mode
+ * BTBH_GPU_SCENE_UPSCALE_FSR3, while it runs), which adds a sixth target, the motion. A radiance cascades debug view
+ * drops the SSAO and the reflections. With the scene colour in RGBA16F (wherever that format can be a render target):
+ *   - none of them:                                     8 bytes (RGBA16F);
+ *   - the SSAO, the HBAO, the reflections, the cascades: 36 bytes (4 x RGBA16F + RGBA8);
+ *   - FSR 3, with or without the others:                40 bytes (4 x RGBA16F + RGBA8 + RG16F).
+ * Where RGBA16F can't be a render target the four float targets are RGBA8: 4, 20 and 24 bytes. Scene views draw the
+ * same pass. The transparent pass writes the scene colour and, with FSR 3, the reactive mask (R8): 8 or 9 bytes.
+ * Metal limits the colour targets of a pass per pixel: Apple's feature set tables give 32 bytes for families Apple2
+ * and Apple3 (the A8 to A10 GPUs; the iOS simulator's device reports Apple2) and 64 for Apple4 (A11) and later, Apple
+ * silicon Macs among them. Apple's tile layout may also round a target up to its alignment (the RGBA8 normal lies
+ * between 8-byte targets), which makes 40 and 44 bytes: over 32 either way, under 64. On a 32-byte device a host turns
+ * off the SSAO, the HBAO, the reflections, the cascades and FSR 3 (FSR 1 instead). The renderer doesn't detect such a
+ * device: SDL 3.4.2's GPU API exposes neither the limit nor the GPU family, so it can't fall back by itself. */
 typedef struct BTBHGPUScenePost {
     BTBHGPUTexture *lut_texture;
     float tonemap_white;

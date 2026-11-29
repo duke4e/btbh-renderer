@@ -1219,8 +1219,8 @@ int main(void) {
     assert(report.mask_bytes == 0u);
 
     /* Zeroed is as before: a dug_by ground whose terrain has no mask renders as the plain ground. */
-    const RenderOptions plain = { 0, 1, 1, 0.0f };
-    const RenderOptions dug = { 1, 1, 1, 0.0f };
+    const RenderOptions plain = { 0, 1, 1, 0.0f, 0 };
+    const RenderOptions dug = { 1, 1, 1, 0.0f, 0 };
     uint8_t *plain_image = render(&scene, plain);
     dump("plain", plain_image, TARGET_SIZE);
     /* With BTBH_SDF_TERRAIN_BASELINE_SHADER_DIR (an earlier release's compiled shaders): the plain ground renders
@@ -1332,22 +1332,22 @@ int main(void) {
         assert(memcmp(a, b, 4u) == 0);
     }
     /* The dug ground casts no shadow over its crater: the floor is as bright as when the ground casts nothing. */
-    const RenderOptions dug_not_casting = { 1, 0, 1, 0.0f };
+    const RenderOptions dug_not_casting = { 1, 0, 1, 0.0f, 0 };
     uint8_t *not_casting = render(&scene, dug_not_casting);
     const float floor_lit = luminance_at(not_casting, cx, cy);
     printf("crater floor: %.1f with the dug ground casting, %.1f without\n", crater_centre, floor_lit);
     assert(fabsf(crater_centre - floor_lit) <= 3.0f);
     free(not_casting);
     /* Without the dig, the ground would cover the crater (its centre the ground's colour). */
-    const RenderOptions undug = { 0, 1, 1, 0.0f };
+    const RenderOptions undug = { 0, 1, 1, 0.0f, 0 };
     uint8_t *covered = render(&scene, undug);
     assert(fabsf(luminance_at(covered, cx, cy) - plain_centre) <= 3.0f);
     free(covered);
     const int matches_reference = compare_reference(crater);
 
     /* A curved world: the hole stays under its patch. */
-    const RenderOptions curved = { 1, 1, 1, 0.03f };
-    const RenderOptions curved_plain = { 0, 1, 0, 0.03f };
+    const RenderOptions curved = { 1, 1, 1, 0.03f, 0 };
+    const RenderOptions curved_plain = { 0, 1, 0, 0.03f, 0 };
     uint8_t *curved_image = render(&scene, curved);
     uint8_t *curved_plain_image = render(&scene, curved_plain);
     dump("curved", curved_image, TARGET_SIZE);

@@ -1860,15 +1860,21 @@ static void copy_shaders(const char *name, bool rename, ShaderSet *set) {
 
 static void check_old_shaders(SmokeWindow *smoke) {
     ShaderSet old;
-    copy_shaders("cover_old_shaders", true, &old);
     BTBHGPUSceneCover cover;
     memset(&cover, 0, sizeof(cover));
     cover.layers[0] = snow_layer();
+    Scene scene;
+    uint8_t *frame = NULL;
+#if !defined(__APPLE__)
+    /* (SPIR-V names only: a Metal library is only checked for being there, as every other feature's old shaders are
+       (btbh_gpu_scene_check_cover_shaders), so on Metal a cover shader without the block isn't refused. The missing
+       cover shaders below are refused on Metal too.) */
+    copy_shaders("cover_old_shaders", true, &old);
     set_cover(smoke, &cover);
     /* Without a covered batch or ICE the old shaders draw. */
-    Scene scene = facets_scene(smoke, false, 0u);
+    scene = facets_scene(smoke, false, 0u);
     scene.shaders = &old;
-    uint8_t *frame = frame_of(smoke, &scene, NULL);
+    frame = frame_of(smoke, &scene, NULL);
     free(frame);
     scene = facets_scene(smoke, false, (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
     scene.shaders = &old;
@@ -1884,6 +1890,7 @@ static void check_old_shaders(SmokeWindow *smoke) {
     scene.shaders = &old;
     frame = frame_of(smoke, &scene, NULL);
     free(frame);
+#endif
     /* Shaders from before 0.18.0 have no cover variants: refused the same way, and the frames without them draw. */
     copy_shaders("cover_none_shaders", false, &old);
     cover.layers[0].amount = snow_layer().amount;
@@ -1900,8 +1907,13 @@ static void check_old_shaders(SmokeWindow *smoke) {
     frame = frame_of(smoke, &scene, NULL);
     free(frame);
     set_cover(smoke, NULL);
+#if defined(__APPLE__)
+    printf("no cover shaders (Metal: a library without the cover block isn't looked for): a covered frame and an ICE "
+           "frame refused, naming the shader; frames without them draw\n");
+#else
     printf("old cover shaders (no cover block) and none at all: a covered frame and an ICE frame refused, naming the "
            "shader; frames without them draw\n");
+#endif
 }
 
 /* ---- Main ---- */

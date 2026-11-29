@@ -1389,6 +1389,9 @@ static void expect_refused(SmokeWindow *smoke, const Frame *frame, const char *n
     assert(!smoke->window->pending_scene_ready && smoke->window->pending_command == NULL);
 }
 
+#if !defined(__APPLE__)
+/* (The old shaders' case, check_refusals, is SPIR-V's alone: a Metal library isn't read for its clip distance. Its
+   helpers are left out with it, which clang's -Werror would refuse as unused.) */
 typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
@@ -1431,6 +1434,7 @@ static void strip_clip_distance(const char *path) {
     assert(SDL_SaveFile(path, bytes, size));
     SDL_free(bytes);
 }
+#endif
 
 static void check_refusals(SmokeWindow *smoke) {
     Frame frame = frame_default();

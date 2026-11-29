@@ -19645,3 +19645,59 @@ int64_t btbh_gpu_window_scene_shadow_render_count(const BTBHGPUWindow *window, u
     }
     return runtime != NULL ? (int64_t)runtime->shadow_render_count : -1;
 }
+
+uint32_t btbh_gpu_window_scene_cascade_textures(
+    const BTBHGPUWindow *window,
+    uint32_t view_id,
+    BTBHGPUSceneDebugTexture *textures,
+    uint32_t capacity
+) {
+    if (window == NULL || (textures == NULL && capacity > 0u)) {
+        return 0u;
+    }
+    const BTBHGPUSceneRuntime *runtime = NULL;
+    if (view_id == BTBH_GPU_SCENE_WINDOW_RUNTIME) {
+        runtime = window->scene_runtime;
+    } else if (view_id == 0u) {
+        runtime = window->aside_scene_runtime;
+    } else if (view_id <= BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY) {
+        runtime = window->target_view_runtimes[view_id - 1u];
+    }
+    if (runtime == NULL ||
+        btbh_gpu_radiance_cascades_debug_textures(&runtime->radiance_cascades, runtime->scene_color_format, NULL, 0u) ==
+            0u) {
+        return 0u;
+    }
+    const struct {
+        const char *name;
+        SDL_GPUTexture *texture;
+        SDL_GPUTextureFormat format;
+    } targets[5] = {
+        { "scene_color", runtime->scene_color_texture, runtime->scene_color_format },
+        { "ambient", runtime->ambient_texture, runtime->scene_color_format },
+        { "ambient_specular", runtime->ambient_specular_texture, runtime->scene_color_format },
+        { "emission", runtime->emission_texture, runtime->scene_color_format },
+        { "normal", runtime->normal_texture, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM },
+    };
+    uint32_t count = 0u;
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        if (targets[index].texture == NULL || runtime->scene_color_width == 0u || runtime->scene_color_height == 0u) {
+            continue;
+        }
+        if (count < capacity) {
+            BTBHGPUSceneDebugTexture *entry = &textures[count];
+            (void)snprintf(entry->name, sizeof(entry->name), "%s", targets[index].name);
+            entry->texture = targets[index].texture;
+            entry->width = runtime->scene_color_width;
+            entry->height = runtime->scene_color_height;
+            entry->format = targets[index].format;
+        }
+        count += 1u;
+    }
+    return count + btbh_gpu_radiance_cascades_debug_textures(
+        &runtime->radiance_cascades,
+        runtime->scene_color_format,
+        count < capacity ? &textures[count] : NULL,
+        count < capacity ? capacity - count : 0u
+    );
+}

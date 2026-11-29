@@ -46,7 +46,9 @@ float3 stable_normalize(float3 value, float3 fallback)
 
 VertexOutput main(VertexInput input, uint instance_id : SV_InstanceID)
 {
-    const InstanceData instance = instances[instance_id];
+    // (A NaN in custom x made 0: production_surface.hlsli, btbh_instance_custom.)
+    InstanceData instance = instances[instance_id];
+    instance.custom = btbh_instance_custom(instance.custom);
     const BTBHSurfaceVertexResult surface =
         btbh_apply_surface_vertex(
             input.position,

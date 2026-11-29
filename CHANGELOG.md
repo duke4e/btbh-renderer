@@ -6,6 +6,56 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.20.0: the Mac's check of v0.19.1
+
+From the Mac's `tools/check.sh` on Apple silicon (macOS 27.2, Metal) against v0.19.1: 47 of 53 native tests passed, two
+didn't compile under clang's `-Werror`. On `feature/0.20.0-mac-fixes` (from master `ac9457a9`). One fix on Metal (a NaN
+light factor), the tests' expectations on Metal, documentation and a diagnostic accessor for the smokes. No frame changes
+on Vulkan, to the byte. Shaders: rebuild them (24 of 105 change bytes: `production_model*.frag` and
+`production_rc_material_source.frag`, the light factor's clamp; the 9 scene, cascades-source and shadow vertex shaders
+that read the instances' custom floats).
+
+#### Fixed
+- **Light factor on Metal: a NaN in custom x drew the full light** (`BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR`, whose
+  NaN is 0). Metal compiles the metallibs with fast math, which assumes no NaN and may take `x > 0 ? min(x, 1) : 0` as a
+  clamp whose min returns a NaN's other operand, 1; factors 0 and below were right (v2's blackouts work on Metal).
+  `production_light_factor.hlsli` now clamps on x's bits (integer operations fast math can't fold), with the same factor
+  for every x where the comparison is honoured: Vulkan draws the same. And since a NaN let through still reached the
+  picture by other float uses of custom x (a branch's arithmetic, a clamp), the vertex shaders that read the instances'
+  custom floats make a NaN in x 0 right after the read (`btbh_instance_custom`, `production_surface.hlsli`, on the bits
+  too), for every batch: nothing downstream sees it. Other values are kept, bit for bit. `btbh_gpu_scene_flags_smoke`
+  checks 0, -1.5 and NaN apart too.
+- **Tests under clang `-Wall -Wextra -Werror`:** `btbh_gpu_scene_target_view_smoke`'s `ViewShot` initializers name
+  `mirror` (`-Wmissing-field-initializers`); `btbh_gpu_scene_views_smoke`'s old-shader helpers, used only on the SPIR-V
+  path, are left out on Apple with the case that uses them (`-Wunused-function`). The same patterns elsewhere, in two
+  smokes built without `-Werror`: `btbh_gpu_sdf_terrain_smoke`'s `RenderOptions` initializers name their last field,
+  and a name in `btbh_gpu_world_detail_smoke`'s refusal list is no longer two literals (`-Wstring-concatenation`).
+  Every test and core source now passes clang 19's `-fsyntax-only -Wall -Wextra -Wpedantic`, with and without
+  `__APPLE__`.
+- **`btbh_gpu_hdr_smoke` on Metal:** the scRGB encode's CPU reference takes the renderer's scale, 1 where luminance is
+  relative (Apple's EDR: 1.0 is the system's SDR white), not paper white / 80 nits; the tolerance stays 2e-3 (both sides
+  are halves: one rounding is at most 2^-10). The worst value is printed. The HDR tail's FSR 3 case expects FSR 1 on
+  Metal, which keeps FSR 1.
+- **`btbh_gpu_scene_cover_smoke` on Metal:** the case of a cover shader without the cover's block runs on SPIR-V only. A
+  Metal library is only checked for being there, as every other feature's old shaders are (a byte search of a metallib
+  could refuse a valid library built by another toolchain); the missing cover shaders are still refused on Metal.
+- **`btbh_gpu_scene_prewarm_smoke` on Metal:** where FSR 3 falls back to FSR 1 (the B prewarm's report says FSR 1), B's
+  frames ran FSR 1 already, so the FSR 1 prewarm makes no pipeline; elsewhere it still makes some.
+
+#### Added
+- **Diagnostics for the radiance cascades** (`btbh_gpu_scene_flags_smoke`, `BTBH_SCENE_FLAGS_RC_DIAG=<directory>`), made
+  when the Mac's flags failure looked like `NO_RC_SOURCE` on the cascades (it was the light factor's NaN, above): for
+  `check_no_rc_source`'s renders the smoke prints the cascades reports, writes and compares, texture by texture, the
+  textures the cascades read and wrote, renders the flagged and dark scenes in other orders and through every cascades
+  debug view. On Metal they showed the cascades alike, as on Vulkan. The textures come from a smoke-only accessor,
+  `btbh_gpu_window_scene_cascade_textures` (`btbh_gpu_internal.h`), never called by the renderer.
+
+#### Documented
+- **The scene pass's colour targets per pixel**, before `BTBHGPUScenePost`: 8 bytes, 36 with auxiliary outputs (the SSAO,
+  the HBAO, the reflections, the cascades), 40 with FSR 3. Metal's families Apple2 and Apple3 (the iOS simulator
+  reports Apple2) allow 32 bytes, so a host turns those off there; SDL 3.4.2's GPU API exposes neither the limit nor
+  the family, so the renderer can't detect it or fall back by itself.
+
 ## [0.19.1] — 2026-11-29
 
 0.19.1: a patch on 0.19.0 from Be The Bullet Hell v2's tests. The lit volumes skip a frame with nothing to draw (no

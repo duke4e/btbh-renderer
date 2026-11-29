@@ -618,7 +618,7 @@ static bool same(const uint8_t *a, const uint8_t *b) {
 
 /* ---- view_id 0 and NULL: render_to_target to the byte ---- */
 static void check_view_zero(SmokeWindow *smoke) {
-    const ViewShot shot = {0.5f, 0u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_FSR3};
+    const ViewShot shot = {0.5f, 0u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_FSR3, 0u};
     uint8_t *plain = shot_pixels(smoke, &shot, true, NULL);
     uint8_t *null_view = shot_pixels(smoke, &shot, false, NULL);
     const BTBHGPUSceneTargetView zero = make_view(0u, 0u, 0u, 0u, 0u);
@@ -652,7 +652,7 @@ static void check_kept_shadows(SmokeWindow *smoke) {
     const BTBHGPUSceneTargetView kept = make_view(3u, 0u, 0u, 0u, 0u);
     assert(btbh_gpu_window_scene_shadow_render_count(smoke->window, 3u) == -1);
     for (uint32_t call = 0u; call < 4u; ++call) {
-        const ViewShot shot = {0.2f + 0.15f * (float)call, call, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR};
+        const ViewShot shot = {0.2f + 0.15f * (float)call, call, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR, 0u};
         uint8_t *kept_pixels = shot_pixels(smoke, &shot, false, &kept);
         uint8_t *afresh = shot_pixels(smoke, &shot, true, NULL);
         assert(same(kept_pixels, afresh));
@@ -670,7 +670,7 @@ static void check_kept_shadows(SmokeWindow *smoke) {
     uint8_t *second = NULL;
     for (uint32_t call = 0u; call < 6u; ++call) {
         /* Call 1 (the second) moves the sun: the map kept from call 0 still lies where it fell. */
-        const ViewShot shot = {0.6f, call == 0u ? 0u : 1u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR};
+        const ViewShot shot = {0.6f, call == 0u ? 0u : 1u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR, 0u};
         uint8_t *pixels = shot_pixels(smoke, &shot, false, &slow);
         counts[call] = btbh_gpu_window_scene_shadow_render_count(smoke->window, 4u);
         if (call == 1u) {
@@ -684,7 +684,7 @@ static void check_kept_shadows(SmokeWindow *smoke) {
         (long long)counts[4], (long long)counts[5]);
     assert(counts[0] == 1 && counts[1] == 1 && counts[2] == 1 && counts[3] == 2 && counts[4] == 2 && counts[5] == 2);
     /* Afresh with the moved sun: its own map, so another picture. */
-    const ViewShot moved = {0.6f, 1u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR};
+    const ViewShot moved = {0.6f, 1u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR, 0u};
     uint8_t *afresh = shot_pixels(smoke, &moved, true, NULL);
     assert(!same(second, afresh));
     dump("kept-sun-moved", second);
@@ -699,7 +699,7 @@ static void check_kept_shadows(SmokeWindow *smoke) {
 
 /* ---- a kept view keeps its cascades' history; view 0 starts afresh ---- */
 static void check_kept_cascades(SmokeWindow *smoke) {
-    const ViewShot shot = {0.7f, 0u, 4u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR};
+    const ViewShot shot = {0.7f, 0u, 4u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR, 0u};
     const BTBHGPUSceneTargetView kept = make_view(2u, 0u, 0u, 0u, 0u);
     BTBHGPUSceneReport report;
     uint32_t afresh_valid[3];
@@ -756,11 +756,13 @@ static void check_views_apart(BTBHGPUDevice *device) {
         for (uint32_t index = 0u; index < 4u; ++index) {
             world_frame(&windows[index], frame);
             if (renders[index][0]) {
-                const ViewShot shot = {0.3f + 0.05f * (float)frame, 0u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_FSR1};
+                const ViewShot shot = {0.3f + 0.05f * (float)frame, 0u, 1u, WIDTH, HEIGHT,
+                    BTBH_GPU_SCENE_UPSCALE_FSR1, 0u};
                 view_pixels[index][0] = shot_pixels(&windows[index], &shot, false, &one);
             }
             if (renders[index][1]) {
-                const ViewShot shot = {2.4f - 0.07f * (float)frame, 2u, 2u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_FSR1};
+                const ViewShot shot = {2.4f - 0.07f * (float)frame, 2u, 2u, WIDTH, HEIGHT,
+                    BTBH_GPU_SCENE_UPSCALE_FSR1, 0u};
                 view_pixels[index][1] = shot_pixels(&windows[index], &shot, false, &two);
             }
         }
@@ -865,7 +867,7 @@ static void check_rects(SmokeWindow *smoke) {
     uint32_t widest_seam = 0u;
     for (uint32_t chain = 0u; chain < 5u; ++chain) {
         for (uint32_t size = 0u; size < 3u; ++size) {
-            const ViewShot shot = {0.9f, 0u, chain, sizes[size].width, sizes[size].height, sizes[size].upscale};
+            const ViewShot shot = {0.9f, 0u, chain, sizes[size].width, sizes[size].height, sizes[size].upscale, 0u};
             /* Both afresh (view 0), and again with a kept view's rect. */
             const BTBHGPUSceneTargetView whole = make_view(0u, 0u, 0u, 0u, 0u);
             const BTBHGPUSceneTargetView rect = make_view(0u, RECT_X, RECT_Y, RECT_W, RECT_H);
@@ -961,7 +963,7 @@ static void check_release_and_prewarm(SmokeWindow *smoke) {
     btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 1u);
     (void)made_since(smoke->window, false);
     const BTBHGPUSceneTargetView view = make_view(6u, 0u, 0u, 0u, 0u);
-    const ViewShot shot = {1.3f, 1u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR};
+    const ViewShot shot = {1.3f, 1u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR, 0u};
     uint8_t *first = shot_pixels(smoke, &shot, false, &view);
     const uint32_t first_made = made_since(smoke->window, false);
     uint8_t *warm = shot_pixels(smoke, &shot, false, &view);
@@ -993,7 +995,7 @@ static void check_release_and_prewarm(SmokeWindow *smoke) {
 
     /* A kept view prewarmed with a rect: its first render makes nothing. */
     const BTBHGPUSceneTargetView prewarmed = make_view(7u, RECT_X, RECT_Y, RECT_W, RECT_H);
-    const ViewShot prewarm_shot = {1.7f, 2u, 2u, WIDTH / 2u, HEIGHT / 2u, BTBH_GPU_SCENE_UPSCALE_FSR1};
+    const ViewShot prewarm_shot = {1.7f, 2u, 2u, WIDTH / 2u, HEIGHT / 2u, BTBH_GPU_SCENE_UPSCALE_FSR1, 0u};
     const BTBHGPUSceneLighting lighting = lighting_from((const float[3]){2.0f, 6.0f, -9.0f});
     const BTBHGPUScenePost post = post_chain(prewarm_shot.chain, prewarm_shot.upscale_mode);
     BTBHGPUSceneGeometryBatch batches[2];
@@ -1030,7 +1032,7 @@ static void check_release_and_prewarm(SmokeWindow *smoke) {
 
 /* ---- refusals ---- */
 static void check_refusals(SmokeWindow *smoke) {
-    const ViewShot shot = {0.5f, 0u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR};
+    const ViewShot shot = {0.5f, 0u, 1u, WIDTH, HEIGHT, BTBH_GPU_SCENE_UPSCALE_LINEAR, 0u};
     BTBHGPUSceneTargetView bad[8];
     bad[0] = make_view(BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY + 1u, 0u, 0u, 0u, 0u);
     bad[1] = make_view(UINT32_MAX, 0u, 0u, 0u, 0u);

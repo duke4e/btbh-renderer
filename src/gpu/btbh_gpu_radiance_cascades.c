@@ -4019,3 +4019,90 @@ void btbh_gpu_radiance_cascades_runtime_invalidate_history(
     runtime->hrc_history_read_index = 1u;
     runtime->hrc_history_valid = false;
 }
+
+/* For the smokes' diagnostics (since 0.20.0): one texture in the list, when it exists and fits. */
+static void btbh_gpu_radiance_cascades_debug_add(
+    BTBHGPUSceneDebugTexture *textures,
+    uint32_t capacity,
+    uint32_t *count,
+    const char *name,
+    SDL_GPUTexture *texture,
+    uint32_t width,
+    uint32_t height,
+    SDL_GPUTextureFormat format
+) {
+    if (texture == NULL || width == 0u || height == 0u) {
+        return;
+    }
+    if (*count < capacity) {
+        BTBHGPUSceneDebugTexture *entry = &textures[*count];
+        (void)snprintf(entry->name, sizeof(entry->name), "%s", name);
+        entry->texture = texture;
+        entry->width = width;
+        entry->height = height;
+        entry->format = format;
+    }
+    *count += 1u;
+}
+
+uint32_t btbh_gpu_radiance_cascades_debug_textures(
+    const struct BTBHGPUSceneRadianceCascadesRuntime *runtime,
+    SDL_GPUTextureFormat scene_color_format,
+    BTBHGPUSceneDebugTexture *textures,
+    uint32_t capacity
+) {
+    if (runtime == NULL || (textures == NULL && capacity > 0u) ||
+        runtime->source_field_texture == NULL || runtime->composed_texture == NULL) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    const uint32_t field_width = runtime->source_field_width;
+    const uint32_t field_height = runtime->source_field_height;
+    const uint32_t direct_scale = btbh_gpu_radiance_cascades_direct_resolution_scale(
+        btbh_gpu_radiance_cascades_effective_tier(&runtime->state)
+    );
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "source_field",
+        runtime->source_field_texture, field_width, field_height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "source_top",
+        runtime->source_top_texture, field_width, field_height, SDL_GPU_TEXTUREFORMAT_R16_FLOAT);
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "directional_source",
+        runtime->directional_source_texture, field_width * BTBH_GPU_RC_DIRECTIONAL_SOURCE_TILE_WIDTH,
+        field_height * BTBH_GPU_RC_DIRECTIONAL_SOURCE_TILE_HEIGHT, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "direct_light",
+        runtime->direct_light_texture, field_width * direct_scale, field_height * direct_scale,
+        SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "occlusion_0",
+        runtime->occlusion_textures[0], runtime->occlusion_widths[0], runtime->occlusion_heights[0],
+        SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT);
+    const BTBHGPUHolographicRadianceCascadesLayout *layout = &runtime->hrc_layout;
+    for (uint32_t level = 0u; level < layout->level_count && level < BTBH_GPU_HRC_MAX_LEVELS; ++level) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "acceleration_%u", level);
+        btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, name,
+            runtime->hrc_acceleration_textures[level], layout->levels[level].acceleration_atlas_width,
+            layout->levels[level].acceleration_atlas_height, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    }
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "radiance_%u", index);
+        btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, name,
+            runtime->hrc_radiance_textures[index], layout->radiance_atlas_width, layout->radiance_atlas_height,
+            SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    }
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "quadrant_%u", index);
+        btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, name,
+            runtime->hrc_quadrant_textures[index], layout->quadrant_atlas_width, layout->quadrant_atlas_height,
+            SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    }
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "indirect",
+        runtime->indirect_texture, runtime->internal_width, runtime->internal_height,
+        SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "reconstructed",
+        runtime->hrc_reconstructed_texture, runtime->render_width, runtime->render_height,
+        SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    btbh_gpu_radiance_cascades_debug_add(textures, capacity, &count, "composed",
+        runtime->composed_texture, runtime->render_width, runtime->render_height, scene_color_format);
+    return count;
+}
