@@ -11,16 +11,20 @@ All notable changes to this project are documented here. The format follows
 From the Mac's `tools/check.sh` on Apple silicon (macOS 27.2, Metal) against v0.19.1: 47 of 53 native tests passed, two
 didn't compile under clang's `-Werror`. On `feature/0.20.0-mac-fixes` (from master `ac9457a9`). One fix on Metal (a NaN
 light factor), the tests' expectations on Metal, documentation and a diagnostic accessor for the smokes. No frame changes
-on Vulkan, to the byte. Shaders: rebuild them (15 of 105 change bytes: `production_model*.frag` and
-`production_rc_material_source.frag`, the light factor's clamp).
+on Vulkan, to the byte. Shaders: rebuild them (24 of 105 change bytes: `production_model*.frag` and
+`production_rc_material_source.frag`, the light factor's clamp; the 9 scene, cascades-source and shadow vertex shaders
+that read the instances' custom floats).
 
 #### Fixed
 - **Light factor on Metal: a NaN in custom x drew the full light** (`BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR`, whose
   NaN is 0). Metal compiles the metallibs with fast math, which assumes no NaN and may take `x > 0 ? min(x, 1) : 0` as a
   clamp whose min returns a NaN's other operand, 1; factors 0 and below were right (v2's blackouts work on Metal).
   `production_light_factor.hlsli` now clamps on x's bits (integer operations fast math can't fold), with the same factor
-  for every x where the comparison is honoured: Vulkan draws the same. `btbh_gpu_scene_flags_smoke` checks 0, -1.5 and
-  NaN apart too.
+  for every x where the comparison is honoured: Vulkan draws the same. And since a NaN let through still reached the
+  picture by other float uses of custom x (a branch's arithmetic, a clamp), the vertex shaders that read the instances'
+  custom floats make a NaN in x 0 right after the read (`btbh_instance_custom`, `production_surface.hlsli`, on the bits
+  too), for every batch: nothing downstream sees it. Other values are kept, bit for bit. `btbh_gpu_scene_flags_smoke`
+  checks 0, -1.5 and NaN apart too.
 - **Tests under clang `-Wall -Wextra -Werror`:** `btbh_gpu_scene_target_view_smoke`'s `ViewShot` initializers name
   `mirror` (`-Wmissing-field-initializers`); `btbh_gpu_scene_views_smoke`'s old-shader helpers, used only on the SPIR-V
   path, are left out on Apple with the case that uses them (`-Wunused-function`). The same patterns elsewhere, in two
