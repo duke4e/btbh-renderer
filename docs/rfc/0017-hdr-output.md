@@ -1192,17 +1192,17 @@ From master `ac9457a9` (0.19.1 and docs), for 0.21.0; it merges after 0.20.0.
      (`btbh_hdr_srgb_to_linear`, a pure 2.4 power, extended above 1). The output pass takes `max(., 0)` instead of
      `saturate` where its own weight (from the heat in alpha) is above 0, applies the gain and fits under P.
      Tilt-shift blurs those values with the heat, as in phase 1.
-   - CAS-HDR is unchanged: it sharpens by green, and its amount is 0 where green passes 1; a blended highlight whose
-     green stays under 1 is sharpened, and an overshoot then passes through the output pass's `max(., 0)` (`saturate`
-     clipped it at 1 before) and is fitted under P with the rest. RCAS-HDR's clamp at `P^(1/2.2)` already bounds every
-     fitted value; the encode's hue-kept clamp finds nothing left above P.
+   - CAS sets its amount by green, which is 0 where green passes 1; a blended highlight whose green stays under 1 is
+     sharpened, and the output pass's `max(., 0)` doesn't clip the overshoot as `saturate` did. After the review
+     (item 13) CAS-HDR keeps its result within the five taps' range where a tap passes 1. RCAS-HDR's clamp at
+     `P^(1/2.2)` already bounds every fitted value; the encode's hue-kept clamp finds nothing left above P.
    - **At P = 1 with saturation above 0 highlights still take the scene's colour** (fitted under paper white): Match
      SDR is peak = paper with saturation 0, as the header says.
-8. **Shaders:** no new files. `production_post_hdr.frag`, `production_tilt_shift_hdr.frag` and
-   `production_lut_hdr.frag` change bytes (SPIR-V and MSL; metallib on the Mac); `production_cas_hdr.frag`,
-   `production_upscale_fsr_rcas_hdr.frag`, the encode and the fold don't; every SDR shader keeps its bytes (the SDR
-   sources gain lines only inside `#if BTBH_HDR_OUTPUT`). Checked against master's build: of 318 files only those six
-   and the three FSR 3 compute shaders' MSL (which vary on every build) differ.
+8. **Shaders:** no new files. `production_post_hdr.frag`, `production_tilt_shift_hdr.frag`,
+   `production_lut_hdr.frag` and (after the review) `production_cas_hdr.frag` change bytes (SPIR-V and MSL; metallib
+   on the Mac); `production_upscale_fsr_rcas_hdr.frag`, the encode and the fold don't; every SDR shader keeps its bytes
+   (the SDR sources gain lines only inside `#if BTBH_HDR_OUTPUT`). Checked against master's build: of 318 files only
+   those eight and the three FSR 3 compute shaders' MSL (which vary on every build) differ.
 9. **HDR with the new fields at 0** differs from phase 1 only by the two decisions (the shoulder, the automatic peak).
    With `BTBH_GPU_HDR_SHOULDER=4` and the same peak, the HDR smoke's scene in simulated HDR10 reads back byte for byte
    master's in nine looks (ACES; PBR Neutral with the LUT; with the LUT, CAS and tilt-shift; tilt-shift; SMAA; FXAA;
@@ -1217,13 +1217,35 @@ From master `ac9457a9` (0.19.1 and docs), for 0.21.0; it merges after 0.20.0.
     gain, no value at or below the knee moved; a change during a frame reaches the next; the switches win on the GPU;
     the automatic peak with a simulated Wine display reporting 1499; the toggle with the LUT, CAS, tilt-shift and
     saturation makes nothing after its first round.
-11. **Cost at 4K High** (the views bench's city, FSR 3 at scale 1, HDR10 simulated, under the perf lock): HDR at
-    saturation 0 costs what 0.17.0 measured (+0.29 ms over SDR); saturation 1 adds 0.05 ms without a LUT and 0.10 ms
-    with one (the second table sample), all in the `post` group. See the CHANGELOG's 0.21.0 block for the
-    percentiles.
-12. **Checks:** `check.ps1` 55/55; the Swift suite 306 (2 skipped); identity against 0.16.0's build in the four modes,
-    through `present_views` and with the cost log's pass frames: 421 images a mode, 0 px, 0 run-verify mismatches; the
-    views smoke in the four modes.
+11. **Cost at 4K High** (the views bench's city, FSR 3 at scale 1, CAS off, HDR10 simulated, under the perf lock;
+    re-measured with the review's fixes): HDR at saturation 0 costs about what 0.17.0 measured (+0.32 ms over SDR
+    against +0.28); saturation 1 adds 0.02 ms without a LUT and 0.12 ms with one (the second table sample), all in
+    the `post` group. See the CHANGELOG's 0.21.0 block for the percentiles.
+12. **Checks** (with the review's fixes): `check.ps1` 55/55; the Swift suite 306 (2 skipped); identity against
+    0.16.0's build in the four modes, through `present_views` and with the cost log's pass frames: 421 images a mode,
+    0 px, 0 run-verify mismatches; the views smoke in the four modes.
+
+After an independent review of the first build (`ac9457a9..d48f1330`: nothing high or medium):
+
+13. **CAS-HDR's clamp** (L1): CAS sets its amount from green alone, so with the LUT and saturation above 0 a blended
+    highlight with red or blue above 1 was sharpened at full strength, and the output pass no longer clipped the
+    overshoot. CAS-HDR's block now declares the HDR tail, and where a tap passes 1 (with the LUT, PBR Neutral or ACES
+    and saturation above 0) the result is clamped per channel to the five taps' minimum and maximum: no value leaves
+    its neighbourhood. Saturation 0 is untouched (the 18-frame dump against master still reads back byte for byte).
+    The smoke's case (the LUT, CAS at 0.8, saturation 1, against a CPU CAS-HDR within 0.0049 over 14,852 pixels)
+    measures CAS's change of a lifted pixel's luminance: on average 1.58 % in phase 1, 2.72 % unclamped, 0.31 % with
+    the clamp; beyond 10 % for 83, 215 and 28 of 2,010 lifted pixels; at worst +25.6 %, +97.6 % and +42.4 %. The
+    clamp's worst case is a pixel moving toward a brighter neighbour's own value; it never passes it.
+14. **The colour floor** (L2): a LUT that grades the hue-kept colour to near black broke the unit-luminance term, and
+    the highlight dimmed toward `(1 - w) L_s` as it heated. The blend's weight is scaled by `saturate(Y(c) / 0.05)`
+    (`BTBH_HDR_CHROMA_LUMINANCE_FLOOR`), on the GPU and the CPU; without a LUT `Y(c)` is at least 0.0722.
+15. **The knee and tau in use** (L3) follow a new tone mapper as soon as the window's present returns, without a new
+    serial and without a line; the header names this as the serial's one exception.
+16. **The tone mapper's record** (N1) is made by the three public window presents (`present_instances`,
+    `_with_visibility`, `present_views`) when they succeed, on the calling thread, not by the frame's recording:
+    ready for RFC 0015's frame thread.
+17. **`BTBH_GPU_HDR_HSAT=<s>`** (N2): the highlight saturation, 0..1, over the host's; it sets
+    `BTBH_GPU_HDR_OVERRIDE_TONE`. The Machine procedure names it for the saturation steps.
 
 ## Sources
 
