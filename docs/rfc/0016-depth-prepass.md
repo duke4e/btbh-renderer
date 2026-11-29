@@ -3,7 +3,8 @@
 - **Status:** Accepted, 2026-11-28: v2 took the recommendation on all 13 questions ("Decisions (v2, 2026-11-28)" at the
   end). After half-resolution SSR (RFC 0021) and before RFC 0011 phase 2 (multi-draw indirect), whose submit cost was
   measured on 2026-11-28 and is not real (decision 3 on its refresh). Phase 1 built for 0.20.0 (not released) on
-  `feature/0.20.0-depth-prepass`: "Phase 1 as built" at the end.
+  `feature/0.20.0-depth-prepass`, with depth writes off for prepassed batches (v2, 2026-11-29): "Phase 1 as built" at
+  the end.
 - **Requested by:** Be The Bullet Hell v2's order of renderer work (`CONSUMERS.md:156`, RFC 0011 decision 3). v2 asked
   for nothing more specific. Its perf round of 2026-11-27 measured the overdraw and reordered its kit to cut it
   (`v2/crates/v2-render/src/kitorder.rs:1-20`)
@@ -537,7 +538,8 @@ phase 2.
    set-piece meshes. The moat's banks and the boulevard get the bit if they're separate big opaque meshes and the A/B
    shows a gain.
 2. **Presets:** on at 4K High, Medium and render scale 1; off at the Deck preset and Low. The A/B decides each.
-3. **The main pass's test:** `LESS_EQUAL`, with depth writes kept on in phase 1.
+3. **The main pass's test:** `LESS_EQUAL`, with depth writes kept on in phase 1. Changed on 2026-11-29, after the
+   first build's measurement: depth writes off for prepassed batches in phase 1 ("Phase 1 as built", item 7).
 4. **Invariance:** no `precise` in phase 1. RADV's hole check needs the owner at the Machine: v2 deploys and captures
    with gamescopectl.
 5. **Batches that can't be prepassed:** refused, not ignored.
@@ -555,15 +557,16 @@ phase 2.
 
 ## Phase 1 as built (feature/0.20.0-depth-prepass)
 
-Built on `release/0.19.1` for 0.20.0, as the decisions above take the recommendation. Where the implementation departs
-from the text above or makes it precise, and why.
+Built on `release/0.19.1` for 0.20.0, as the decisions above take the recommendation, but for decision 3: after the
+first build's measurement v2 decided on 2026-11-29 that prepassed batches draw without depth writes in phase 1 (item 7).
+Where the implementation departs from the text above or makes it precise, and why.
 
 1. **The bit, the macro, the pass** as proposed: `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS` is flags2 bit 4 (free
    after the cover's bits 2 and 3), `BTBH_GPU_SCENE_HAS_DEPTH_PREPASS` is defined with it. No shader, texture or public
    struct is new or grows; the depth-only pipelines pair each static vertex shader with the host's
    `production_shadow_fast.frag`, with the opaque pipelines' vertex input attribute for attribute and their resources.
-   They live in a set the first flagged batch makes (`BTBHGPUScenePrepassPipelines`, `[vertex shader][cull]`, at most
-   12), so a host that flags nothing holds none.
+   They and the opaque pass's pipelines for prepassed batches (item 7) live in a set the first flagged batch makes
+   (`BTBHGPUScenePrepassPipelines`), so a host that flags nothing holds none.
 2. **Where in the frame:** right before the opaque pass, after the volumes' froxel and integrate passes and their cost
    split, rather than before them (step 2 of "The pass"). The grid binds no depth, so the order changes nothing, and the
    cost log's `prepass` piece then holds the prepass alone.
@@ -583,63 +586,120 @@ from the text above or makes it precise, and why.
    (whether its table has maps and its lift a heightfield), not the table's pointer (nothing of a table is bound), and
    the lift's pointer only when it draws. The opaque pass's key is unchanged: `flags2` is in it, so a flagged and an
    unflagged batch never share a run.
-7. **The opaque pass's `LESS_EQUAL`** pipelines are the same caches' `[depth]` index: a prepassed batch looks its
-   pipeline up as a copy with `depth_compare` `LESS_EQUAL` (`btbh_gpu_scene_opaque_pipeline_batch`), in the present
-   and the prewarms alike.
+7. **The opaque pass draws a prepassed batch with `LESS_EQUAL` and depth writes off** (v2's decision of 2026-11-29,
+   replacing decision 3's "writes kept on in phase 1"). With writes on the scene shader's `discard` (its alpha cut-off,
+   compiled into every scene fragment shader) keeps the depth test late, and the first build's opaque pass gained only
+   16 % at 4K High; without writes the test runs early and it gains 44 % (item 14).
+   - **Its pipelines** are a set of their own (`BTBHGPUScenePrepassPipelines.opaque`, `[the cover's fragment shader or
+     not][vertex shader][shadow set][colour target variant][cull]`, at most 576): a prepassed batch is opaque (blend
+     ALPHA, no transparency), has no stencil and never takes the fast unlit shader, so nothing else picks its pipeline.
+     They are made, from a copy of the batch with `LESS_EQUAL` (`btbh_gpu_scene_opaque_pipeline_batch`), where its
+     `LESS` ones would have been, by the present and the three prewarms; the lazy creation log names them `depth=le`
+     (an ordinary `LESS_EQUAL` pipeline is `depth=le+w`). The smoke's kit makes 7 beside the prepass's 6.
+   - **`LESS_EQUAL`, not `EQUAL`.** Where the two passes compute the same depth (invariance) both shade the same pixels:
+     the nearest flagged surface equals the prepass's depth, everything behind it fails either way. Where they don't,
+     `EQUAL` leaves a hole on either side of an ULP and `LESS_EQUAL` only where the opaque pass's depth came out farther.
+     `LESS_EQUAL` also keeps the exact-tie rule of item 9 and is the reference's compare in the smoke, and early depth
+     testing works for both. So `LESS_EQUAL`.
+   - **The depth after the opaque pass** is the prepass's wherever a flagged surface is nearest, and an unflagged
+     surface's where it is nearer (it still writes). With writes on, a flagged surface could only write the value
+     already there (it passes only where its depth equals the prepass's), so the depth is the same to the bit, and so is
+     everything that reads it after the opaque pass: SSAO and its denoise and resolve, the HBAO (with its contact mode),
+     SSR in the resolve, the radiance cascades' screen passes, the volumes' apply, the distance pass (the soft
+     particles' and the refraction's), the distortion's displaced composite and the fog, a coplanar decal's test, and
+     FSR 3's depth input. The copy for the refraction copies colour only. The smoke holds all of them to the byte.
+   - **The stencil:** prepassed batches have none (refused), and the prepass clears the stencil as the opaque pass did;
+     unflagged stencil writers write in the opaque pass as before.
+   - **`discard`:** the scene fragment shaders (`production_model*.frag`, the cover's, the cascades', the 2D-shadow and
+     unshadowed variants: all `production_model.frag`) discard in one place, for the alpha cut-off, the dig mask and
+     the shattering surface's coverage cut. A flagged batch has no `dug_by` and no SHATTER, and its cut-off is 0, so it
+     discards only a fragment whose albedo alpha (texture x vertex x instance x `albedo_alpha`) is below 0: a host's
+     negative alpha, documented on the bit. The cover adds no `discard` (it is laid after it) and neither does still ice.
+     A discarded fragment the prepass drew leaves its depth without colour: a hole (the hole finder shows one in the
+     smoke).
 8. **Refusals** apply with `BTBH_GPU_SCENE_PREPASS=0` too: the switch ignores the bit, the batches stay what the host
    gave. "A skinned model" is any batch with `animation_library` or `animation_pose`.
 9. **Exact ties, made precise.** At an exact depth tie a flagged surface shows over a surface drawn before it, whatever
    that one's flag; a `LESS` surface drawn after it still doesn't show over it, a `LESS_EQUAL` one still does. So a
-   prepassed frame is, to the byte, the frame that draws the flagged batches at `LESS_EQUAL` without a prepass, but for
-   the stencil (a writer drawn before a flagged surface that hides it marks nothing). Ties come from coplanar copies and
-   also from surfaces that meet: along the line where a kit piece's frames enter its slab, or a wall meets the ground,
-   the two depths round to the same 24-bit value in a pixel now and then. In the smoke's city at 320 x 180 that is 0 to
-   10 pixels a frame.
-10. **Invariance on NVIDIA (Windows, driver 621.14):** no `precise` (decision 4), and no hole or z-fighting found. The
-    smoke holds every flagged frame to the `LESS_EQUAL` reference to the byte (a hole would show there) through four
-    post chains, the opaque sort, FSR 3's jitter, the split, the lift and renders into targets. RADV (v2 on the Deck)
-    and Metal (the Mac session's `check.sh`, which runs the new smoke) are still to be checked.
-11. **The tests** ("Platforms and testing"): item 3's smoke is `btbh_gpu_scene_prepass_smoke` (with a verify run and a
+   prepassed frame is, to the byte, the frame that draws the flagged batches at `LESS_EQUAL` (with writes) without a
+   prepass, but for the stencil (a writer drawn before a flagged surface that hides it marks nothing). Ties come from
+   coplanar copies and also from surfaces that meet: along the line where a kit piece's frames enter its slab, or a wall
+   meets the ground, the two depths round to the same 24-bit value in a pixel now and then. In the smoke's city at
+   320 x 180 that is 0 to 10 pixels a frame.
+10. **Invariance on NVIDIA (Windows, driver 621.14):** no `precise` (decision 4), and no hole or z-fighting found, with
+    depth writes on (the first build) and off. The smoke holds every flagged frame to the `LESS_EQUAL` reference to the
+    byte (a hole would show there) through five post chains, the opaque sort, FSR 3's jitter, the split, the lift and
+    renders into targets. RADV (v2 on the Steam Machine and the Deck) and Metal (the Mac session's `check.sh`, which
+    runs the new smoke) are still to be checked: item 12.
+11. **The hole finder, `BTBH_DEBUG_PREPASS=1`** (read once a present): a frame that draws a prepass clears its scene
+    colour to magenta (1, 0, 1) instead of its clear colour; nothing else changes. A pixel the prepass covered and the
+    opaque pass didn't shade keeps the magenta, because nothing behind the prepass's depth can draw there: a hole is
+    magenta whatever lies behind it. A pixel no surface covers at all (the sky, past the ground's edge) is magenta too.
+    The fog and the post chain act on it as on any pixel (the fog tints a far hole, FSR 3 accumulates a flickering
+    one). No pipeline, shader or pass: the opaque pass's clear colour. In the smoke the city turns magenta only past the
+    ground, and a flagged plate the scene shader discards turns magenta.
+12. **Checking a platform for holes** (v2's gamescopectl captures of the kit at 4K on RADV): capture with
+    `BTBH_DEBUG_PREPASS=1`, then the same frames with `BTBH_GPU_SCENE_PREPASS=0` (no prepass: no magenta anywhere).
+    - **Where holes would show first:** the silhouettes of flagged pieces against the street and the sky (edge pixels,
+      a magenta rim); the lifted street pieces (the heightfield's fetch in `production_model_lift.vert` and
+      `_detail_table_lift`: speckles over the street); the walls with a world-detail table against their glass (two
+      vertex shaders side by side: seams along a pane's frame); far kit under FSR 3's jitter (small triangles whose
+      coverage changes with the jitter: holes that flicker from frame to frame; `BTBH_FSR3_JITTER=off` holds them still);
+      the split's two views (the clip distance: along the line and in each half, with each view's camera); billboards
+      (the camera's vectors), the cover's walls (its fragment shader variant).
+    - **A hole** shows magenta with the finder, and without it the clear or fog colour, never a farther surface (the
+      prepass's depth keeps everything behind out). It is gone with `BTBH_GPU_SCENE_PREPASS=0`.
+    - **Z-fighting** shows one of two surfaces' own colours, in stripes or speckles where they overlap or meet, and
+      changes from frame to frame as the camera moves; it shows the same with `BTBH_GPU_SCENE_PREPASS=0`, and is never
+      magenta.
+    - **An exact tie** (item 9) shows the later-drawn flagged surface over the earlier one: a few pixels along lines
+      where surfaces meet, steady while the camera holds still, never magenta; with `BTBH_GPU_SCENE_PREPASS=0` the
+      earlier one shows there.
+    - **A whole flagged surface magenta** in every frame is a host's negative vertex or instance alpha (item 7), not
+      the driver.
+    - Any magenta inside the city on a platform means its driver doesn't hold the position invariant across the two
+      pipelines: phase 2's `precise` variants for prepassed batches.
+13. **The tests** ("Platforms and testing"): item 3's smoke is `btbh_gpu_scene_prepass_smoke` (with a verify run and a
     cost-log run), item 4 is in `btbh_gpu_scene_order_test`. Item 2 (a prepass mode in every smoke) is not built: the
     new smoke's reference holds the flagged frames to the byte, where the other smokes could only allow ties by count.
-12. **The frame bench** gained `+prepass` (the bit on every kit draw, the ground without) and the preset `4k-native` (4K
-    at render scale 1 through FSR 3); `tools/frame_bench_summary.py` takes `--group main+prepass` (a group a line
-    doesn't print counts 0).
-13. **The cost, measured:**
+    The frame bench gained `+prepass` (the bit on every kit draw, the ground without) and the presets `4k-native` (4K at
+    render scale 1 through FSR 3) and `4k-plain` (native 4K, no upscaler); `tools/frame_bench_summary.py` takes
+    `--group main+prepass` (a group a line doesn't print counts 0).
+14. **The cost, measured:**
 
     The frame bench's kit (`kit4+arena`: 6,000 instances of the 32 kit pieces, 2.16 million triangles in 1,504 draws,
     the ground last; and `kit4+table+arena+groundfirst`), today's frame against `+prepass` (the bit on every kit draw)
     in one process, interleaved over 30 rounds of 8 frames; this PC (Windows 10, Ryzen 9 9950X, RTX 3070 Ti, driver
-    621.14, Vulkan), under the perf lock, the build at `87cead1b`. The opaque pass and the prepass from the cost log's
-    split frames (the split's two views: `main_ms + view1_main_ms`), the frame from its whole frames (`gpu_ms`,
-    `split=0`); paired medians, 90 % intervals in brackets.
+    621.14, Vulkan), under the perf lock, the build at `b6c1c902` (depth writes off). The opaque pass and the prepass
+    from the cost log's split frames (the split's two views: `main_ms + view1_main_ms`), the frame from its whole frames
+    (`gpu_ms`, `split=0`); paired medians, 90 % intervals in brackets. "Real" is the frame's net less the opaque pass's
+    change (`prepass_ms` holds a split piece's submission floor, about 0.07 ms).
 
     | Setting | Opaque pass: today to with the prepass | `prepass_ms` | The depth-only pass, real | Frame today | **Frame, net** |
     | --- | --- | --- | --- | --- | --- |
-    | 4K High (2560 x 1440, FSR 3), one view | 2.385 to 1.999 ms (-0.386 [-0.394, -0.370]) | 0.514 | 0.434 | 5.122 | **+0.048 [+0.037, +0.060]** |
-    | 4K High, split | 2.087 to 1.855 (-0.229) | 0.522 | 0.454 | 3.140 | **+0.225 [+0.217, +0.236]** |
-    | 4K at render scale 1 (3840 x 2160, FSR 3), one view | 3.844 to 3.122 (-0.721 [-0.730, -0.707]) | 0.531 | 0.450 | 7.986 | **-0.271 [-0.283, -0.267]** |
-    | 4K at render scale 1, split | 3.344 to 2.804 (-0.539) | 0.533 | 0.483 | 4.387 | **-0.056 [-0.060, -0.048]** |
-    | Deck preset (960 x 600, FSR 1), one view | 0.822 to 0.772 (-0.054 [-0.058, -0.039]) | 0.508 | 0.438 | 1.278 | **+0.384 [+0.380, +0.387]** |
-    | Deck preset, split | 1.327 to 1.313 (-0.026) | 0.524 | 0.457 | 1.716 | **+0.438 [+0.432, +0.450]** |
-    | 4K High, ground first, table | 3.149 to 2.363 (-0.797 [-0.805, -0.789]) | 0.526 | 0.435 | 5.933 | **-0.362 [-0.370, -0.349]** |
-    | Deck preset, ground first, table | 0.981 to 0.883 (-0.097) | 0.503 | 0.436 | 1.423 | **+0.339 [+0.335, +0.342]** |
+    | 4K High (2560 x 1440, FSR 3), one view | 2.378 to 1.335 ms (-1.043 [-1.054, -1.037]) | 0.521 | 0.424 | 5.131 | **-0.619 [-0.641, -0.606]** |
+    | 4K High, split | 2.078 to 1.559 (-0.527 [-0.543, -0.521]) | 0.521 | 0.465 | 3.129 | **-0.063 [-0.077, -0.052]** |
+    | 4K at render scale 1 (3840 x 2160, FSR 3), one view | 3.838 to 2.226 (-1.614 [-1.624, -1.606]) | 0.526 | 0.456 | 7.979 | **-1.158 [-1.177, -1.146]** |
+    | 4K at render scale 1, split | 3.341 to 2.192 (-1.149 [-1.155, -1.146]) | 0.530 | 0.488 | 4.374 | **-0.660 [-0.670, -0.654]** |
+    | Native 4K (3840 x 2160, no upscaler), one view | 3.326 to 1.962 (-1.364 [-1.365, -1.356]) | 0.531 | 0.476 | 4.872 | **-0.887 [-0.899, -0.876]** |
+    | Native 4K, split | 3.361 to 2.227 (-1.133 [-1.147, -1.124]) | 0.540 | 0.481 | 4.814 | **-0.652 [-0.658, -0.645]** |
+    | Deck preset (960 x 600, FSR 1), one view | 0.815 to 0.666 (-0.153 [-0.163, -0.146]) | 0.502 | 0.446 | 1.259 | **+0.293 [+0.283, +0.300]** |
+    | Deck preset, split | 1.304 to 1.271 (-0.033 [-0.046, -0.025]) | 0.520 | 0.455 | 1.690 | **+0.421 [+0.403, +0.431]** |
+    | 4K High, ground first, table | 3.170 to 1.528 (-1.641 [-1.695, -1.622]) | 0.522 | 0.430 | 5.934 | **-1.211 [-1.262, -1.179]** |
+    | Deck preset, ground first, table | 0.974 to 0.738 (-0.236 [-0.241, -0.233]) | 0.494 | 0.439 | 1.415 | **+0.204 [+0.200, +0.209]** |
 
-    - **The depth-only pass costs 0.43-0.48 ms here,** not the 0.25-0.35 estimated ("Cost"). `prepass_ms` holds a split
-      piece's submission floor (about 0.07 ms); "real" is the frame's net less the opaque pass's change. It is the same
-      at 0.58 and at 8.3 megapixels, and with two views (each clips the other's half away), and it scales with the
-      instances (600 instances: about 0.04 ms), not with the draws (`kit32` and `kit1`: the same): the kit's small
-      triangles' setup, about twice the sun map's pass over the same triangles with its position-only vertex shader.
-    - **The opaque pass gains less than the emulation's 17 %** at 4K High: 16 % (-0.386 ms). With depth writes on
-      (decision 3) the scene shader's `discard` (its alpha cut-off) probably leaves the depth test late, so that only
-      the coarse test rejects hidden fragments early (the next item agrees).
-    - **Depth writes off for prepassed batches** (phase 2's item, measured with a build that turned them off for every
-      `LESS_EQUAL` opaque pipeline, not kept; 20 rounds, medians): the opaque pass at 4K High 2.376 to 1.345 ms, the
-      frame **-0.605 ms**; at render scale 1 the frame **-1.158 ms**; at the Deck preset still +0.278 ms. That is the
-      follow-up that makes 4K High pay.
-    - **The CPU** (the Deck preset, 40 rounds): the prepass's 1,504 draws add 0.031 ms of geometry encode a frame (0.02
-      µs a draw, [-0.018, 0.079]) and 0.009 ms of preparation: nearly all of them continue one run.
-    - **The gate** (decision 13: keep a preset where the frame gains 0.2 ms or more), in this bench as built: on at
-      render scale 1 (one view, -0.27 ms); off at 4K High (+0.05; -0.36 with the ground first), in the split and at the
-      Deck preset. v2's frames shade dearer pixels (its 4K High opaque pass is 3.5-3.7 ms against the bench's 2.4), so its
-      own A/B with `BTBH_GPU_SCENE_PREPASS=0` decides, as decision 13 says.
+    The first build (depth writes on, measured at `87cead1b`), the same runs and analysis: the opaque pass at 4K High
+    2.388 to 2.001 (-0.390), the frame **+0.046** in one view and +0.227 split; render scale 1 -0.271 and -0.056; the
+    Deck preset +0.385 and +0.435; 4K High with the ground first -0.365.
+
+    - **The depth-only pass costs 0.42-0.49 ms here,** not the 0.25-0.35 estimated ("Cost"). It is the same at 0.58 and
+      at 8.3 megapixels, and with two views (each clips the other's half away), and it scales with the instances (600
+      instances: about 0.04 ms), not with the draws (`kit32` and `kit1`: the same): the kit's small triangles' setup,
+      about twice the sun map's pass over the same triangles with its position-only vertex shader.
+    - **The CPU** (the Deck preset, 40 rounds): the prepass's 1,504 draws add 0.05 ms of geometry encode a frame (0.05
+      µs a draw, [-0.02, 0.08]) and 0.007 ms of preparation: nearly all of them continue one run.
+    - **The gate** (decision 13: keep a preset where the frame gains 0.2 ms or more), in this bench: on at 4K High in one
+      view (-0.62 ms), at render scale 1 (-1.16, split -0.66) and at native 4K (-0.89, split -0.65); off at the Deck
+      preset (+0.29, split +0.42) and, at -0.06, in 4K High's split. v2's own A/B with `BTBH_GPU_SCENE_PREPASS=0`
+      decides, as decision 13 says: its pixels are dearer than the bench's (its 4K High opaque pass is 3.5-3.7 ms
+      against 2.4).
