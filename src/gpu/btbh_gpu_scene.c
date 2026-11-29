@@ -143,7 +143,8 @@ typedef struct BTBHGPUSceneFragmentUniforms {
     float sun_direction_size[4];
     float procedural_controls[4];
     float detail_parameters[4];
-    /* x the surface wetness, y the window glow, z the rain (BTBHGPUSceneLighting), w reserved. */
+    /* x the surface wetness, y the window glow, z the rain (BTBHGPUSceneLighting); w (since 0.23.0, byte 524, which was
+       reserved) 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST, else 0 (production_surface.hlsli btbh_detail_fast_hash). */
     float surface_wetness[4];
     /* Cloud shadows (BTBHGPUSceneLighting): xy the layer's drift, z noise cells per render unit, w the share of
        the sun they take; cloud_shape x the sky's share under clouds, y their edges' width, z the layer's
@@ -164,6 +165,13 @@ typedef struct BTBHGPUSceneFragmentUniforms {
     float spot_shadow_controls[4];
     float omni_shadow_position_range[4];
 } BTBHGPUSceneFragmentUniforms;
+
+/* 0.23.0: the fast hash's word (surface_wetness.w) lies before the shadow block, which the unshadowed variants leave
+   out: every variant declares it. */
+_Static_assert(offsetof(BTBHGPUSceneFragmentUniforms, surface_wetness) + 3u * sizeof(float) == 524u &&
+    offsetof(BTBHGPUSceneFragmentUniforms, surface_wetness) + 4u * sizeof(float) <=
+        offsetof(BTBHGPUSceneFragmentUniforms, directional_shadow_view_projection),
+    "the fast hash's word is byte 524 of the material block, before its shadow block");
 
 /* RFC 0007: where an SDF terrain's dig mask lies (production_dig_mask.hlsli); zero for a batch without one. */
 typedef struct BTBHGPUSceneDigMaskUniforms {
@@ -358,6 +366,8 @@ _Static_assert(sizeof(BTBHVolumeInUniforms) % 16u == 0u, "the IN_VOLUMES block i
 _Static_assert(sizeof(BTBHVolumeFroxelUniforms) % 16u == 0u && sizeof(BTBHVolumeAnalyticUniforms) % 16u == 0u &&
     sizeof(BTBHVolumeApplyUniforms) % 16u == 0u && sizeof(BTBHVolumeIntegrateUniforms) % 16u == 0u,
     "the volumes' blocks are whole float4");
+_Static_assert(offsetof(BTBHVolumeFroxelUniforms, cloud_shape) + 3u * sizeof(float) == 700u,
+    "0.23.0: the froxel block's fast hash word (cloud_shape.w) is byte 700");
 
 /* RFC 0019: one view's grid. The froxel pass writes scatter (the light scattered per unit extinction, extinction),
    emission (per unit length, the local volumes' extinction) and visibility[1 - visibility_index] (the sun map's share,
@@ -8126,7 +8136,8 @@ bool btbh_gpu_scene_lighting_valid(
         !isfinite(lighting->cloud_offset[1]) ||
         !isfinite(lighting->rain) ||
         lighting->rain < 0.0f ||
-        lighting->rain > 1.0f) {
+        lighting->rain > 1.0f ||
+        lighting->surface_hash >= (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_COUNT) {
         return false;
     }
     for (uint32_t lamp = 0u; lamp < lighting->lamp_count; lamp += 1u) {
@@ -10212,6 +10223,9 @@ typedef struct BTBHGPUSceneFrameSetup {
        reads it, its size). Off, nothing of it is made, drawn or bound but the scene shaders' fallback. */
     bool particle_shadow_active;
     uint8_t particle_shadow;
+    /* 0.23.0: the surface noise's hash the frame draws with (BTBHGPUSceneSurfaceHash), the lighting's surface_hash
+       after the debug switch BTBH_GPU_SCENE_FAST_HASH (btbh_gpu_scene_surface_hash, read once a present or prewarm). */
+    uint8_t surface_hash;
     /* BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO where it applies (the HBAO, since 0.12.0 its contact mode and the
        SSAO too): the opaque pass writes the scene's own ambient targets under the cascades (unlit_enabled bit 7 for
        production_model_rc*.frag), the cascades' resolve takes the albedo from the emission target, and the occlusion's
@@ -11168,6 +11182,37 @@ static bool btbh_gpu_scene_encode_hbao_views(
         );
 }
 
+/* 0.23.0: BTBH_GPU_SCENE_FAST_HASH, a debug switch read with SDL_getenv once a present or prewarm (to try
+   BTBH_GPU_SCENE_SURFACE_HASH_FAST on a device without changing the host): "1" draws the surface noise with the fast
+   hash where the lighting asks for the default, "0" with the default where it asks for the fast one. Unset, empty or
+   any other value leaves the lighting's. Said once a process on stderr (as the cost log's lines, which a host's log
+   pipe takes), the first frame or prewarm the switch changes the hash. A value out of range was refused before this
+   (btbh_gpu_scene_lighting_valid). */
+static uint8_t btbh_gpu_scene_surface_hash(uint8_t requested) {
+    static SDL_AtomicInt said;
+    const char *value = SDL_getenv("BTBH_GPU_SCENE_FAST_HASH");
+    uint8_t hash = requested;
+    if (value != NULL && strcmp(value, "1") == 0) {
+        hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST;
+    } else if (value != NULL && strcmp(value, "0") == 0) {
+        hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT;
+    }
+    if (hash != requested && SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        (void)fprintf(
+            stderr,
+            "BTBH_GPU_SCENE_FAST_HASH=%s: the surface noise draws with %s, in place of the lighting's surface_hash %u "
+            "(said once)\n",
+            value,
+            hash == (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST
+                ? "the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST)"
+                : "the default hash (BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT)",
+            (unsigned)requested
+        );
+        (void)fflush(stderr);
+    }
+    return hash;
+}
+
 /* The frame's part of the geometry passes' two uniform blocks for one view (RFC 0011 phase 1c: filled once a pass, each
    batch writes its own fields over it; RFC 0014: once a view): its camera and its half (surface_controls.yzw), the
    call's light and shadows' settings, the view's spot light, lamps and point lights (view_lighting), and the shadow
@@ -11369,6 +11414,10 @@ static void btbh_gpu_scene_frame_uniforms(
         isfinite(lighting->rain)
             ? fminf(fmaxf(lighting->rain, 0.0f), 1.0f)
             : 0.0f;
+    /* 0.23.0: the surface noise's fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, after BTBH_GPU_SCENE_FAST_HASH), 0 as
+       before: the scene fragment shaders' and the lit particles' word that was reserved. */
+    fragment_uniforms->surface_wetness[3] =
+        setup->surface_hash == (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST ? 1.0f : 0.0f;
     fragment_uniforms->cloud_controls[0] = lighting->cloud_offset[0];
     fragment_uniforms->cloud_controls[1] = lighting->cloud_offset[1];
     fragment_uniforms->cloud_controls[2] = lighting->cloud_frequency;
@@ -11850,6 +11899,8 @@ static bool btbh_gpu_scene_prepare_frame(
         batch_count > 0u &&
         batches != NULL &&
         btbh_gpu_scene_batches_have_particle_shadow(batches, batch_count);
+    /* 0.23.0: the surface noise's hash, after BTBH_GPU_SCENE_FAST_HASH. */
+    setup->surface_hash = btbh_gpu_scene_surface_hash(lighting->surface_hash);
     /* Since 0.12.0 with the HBAO in either mode and with the SSAO (0.9.0 to 0.11.0: the HBAO, ssao_contact 0). With no
        ambient occlusion nothing darkens the scene, which the cascades then only add their bounce light to: the flag's
        transparent part alone (cascades_fast_unlit). */
@@ -13211,6 +13262,8 @@ static void btbh_gpu_scene_pack_volumes(
             u->cloud_shape[0] = lighting->cloud_coverage;
             u->cloud_shape[1] = lighting->cloud_softness;
             u->cloud_shape[2] = lighting->cloud_height;
+            /* 0.23.0: the clouds' noise with the surfaces' hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST: the same clouds). */
+            u->cloud_shape[3] = setup->surface_hash == (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST ? 1.0f : 0.0f;
             memcpy(u->sky, sky, sizeof(sky));
             const uint32_t lamp_count = SDL_min(view_lighting->lamp_count, BTBH_GPU_SCENE_MAX_LAMPS);
             u->lamp_controls[0] = (float)lamp_count;

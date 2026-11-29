@@ -107,7 +107,8 @@ typedef struct BTBHVolumeFroxelUniforms {
     float sun_shadow_matrix[16];         /* the view's sun map's matrix as its receivers read it */
     float shadow_controls[4];            /* 1 / map width, 1 / map height, 0, 0 */
     float cloud_controls[4];             /* the lighting's cloud_offset xy, cloud_frequency, cloud_strength */
-    float cloud_shape[4];                /* cloud_coverage, cloud_softness, cloud_height, 0 */
+    /* cloud_coverage, cloud_softness, cloud_height; 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST (since 0.23.0), else 0 */
+    float cloud_shape[4];
     float sky[4];                        /* the sky's light (rgb, resolved: btbh_volume_sky) */
     float lamp_controls[4];              /* lamp count, lamp core radius */
     float lamp_position_reach[BTBH_GPU_SCENE_MAX_LAMPS][4];
@@ -853,7 +854,37 @@ static inline float btbh_volume_cloud_noise(float x, float y) {
     return top + (bottom - top) * wy;
 }
 
-/* The share of the sun a cloud layer's shadow leaves at a point (production_model.frag's btbh_cloud_light). */
+/* The cloud layer's noise with the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, since 0.23.0; production_volume.hlsli's
+   volume_cloud_fast_noise and production_surface.hlsli's btbh_detail_fast_noise): today's combine, its first
+   xorshift-multiply round alone, the top 20 bits; the corners' integer cells from the cell's. */
+static inline float btbh_volume_cloud_fast_finish(uint32_t hash) {
+    hash ^= hash >> 15;
+    hash *= 0x2c1b3c6du;
+    return (float)(hash >> 12);
+}
+
+static inline float btbh_volume_cloud_fast_noise(float x, float y) {
+    const float cx = floorf(x);
+    const float cy = floorf(y);
+    const float fx = x - cx;
+    const float fy = y - cy;
+    const float wx = fx * fx * (3.0f - 2.0f * fx);
+    const float wy = fy * fy * (3.0f - 2.0f * fy);
+    const uint32_t x0 = (uint32_t)(int32_t)cx * 0x8da6b343u;
+    const uint32_t x1 = x0 + 0x8da6b343u;
+    const uint32_t y0 = (uint32_t)(int32_t)cy * 0xd8163841u;
+    const uint32_t y1 = y0 + 0xd8163841u;
+    const float a = btbh_volume_cloud_fast_finish(x0 ^ y0);
+    const float b = btbh_volume_cloud_fast_finish(x1 ^ y0);
+    const float c = btbh_volume_cloud_fast_finish(x0 ^ y1);
+    const float d = btbh_volume_cloud_fast_finish(x1 ^ y1);
+    const float top = a + (b - a) * wx;
+    const float bottom = c + (d - c) * wx;
+    return (top + (bottom - top) * wy) * (1.0f / 1048576.0f);
+}
+
+/* The share of the sun a cloud layer's shadow leaves at a point (production_model.frag's btbh_cloud_light); with
+   cloud_shape[3] 1 (BTBH_GPU_SCENE_SURFACE_HASH_FAST, since 0.23.0) its noise takes the fast hash. */
 static inline float btbh_volume_cloud_light(const BTBHVolumeFroxelUniforms *u, const float p[3]) {
     const float strength = u->cloud_controls[3];
     const float to_sun[3] = {-u->sun_direction_energy[0], -u->sun_direction_energy[1], -u->sun_direction_energy[2]};
@@ -863,9 +894,14 @@ static inline float btbh_volume_cloud_light(const BTBHVolumeFroxelUniforms *u, c
     const float rise = u->cloud_shape[2] - p[1] > 0.0f ? u->cloud_shape[2] - p[1] : 0.0f;
     const float lx = (p[0] + to_sun[0] * (rise / to_sun[1]) + u->cloud_controls[0]) * u->cloud_controls[2];
     const float ly = (p[2] + to_sun[2] * (rise / to_sun[1]) + u->cloud_controls[1]) * u->cloud_controls[2];
-    const float density = 0.5f * btbh_volume_cloud_noise(lx, ly) +
-        0.3f * btbh_volume_cloud_noise(lx * 2.13f + 17.3f, ly * 2.13f + 5.9f) +
-        0.2f * btbh_volume_cloud_noise(lx * 4.37f + 3.1f, ly * 4.37f + 23.7f);
+    const bool fast = u->cloud_shape[3] != 0.0f;
+    const float density = fast
+        ? 0.5f * btbh_volume_cloud_fast_noise(lx, ly) +
+            0.3f * btbh_volume_cloud_fast_noise(lx * 2.13f + 17.3f, ly * 2.13f + 5.9f) +
+            0.2f * btbh_volume_cloud_fast_noise(lx * 4.37f + 3.1f, ly * 4.37f + 23.7f)
+        : 0.5f * btbh_volume_cloud_noise(lx, ly) +
+            0.3f * btbh_volume_cloud_noise(lx * 2.13f + 17.3f, ly * 2.13f + 5.9f) +
+            0.2f * btbh_volume_cloud_noise(lx * 4.37f + 3.1f, ly * 4.37f + 23.7f);
     const float threshold = 1.0f - u->cloud_shape[0];
     const float cover = btbh_volume_smoothstep(threshold - u->cloud_shape[1], threshold + u->cloud_shape[1], density);
     return 1.0f - strength * cover;

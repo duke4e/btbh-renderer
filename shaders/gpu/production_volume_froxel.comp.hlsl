@@ -85,6 +85,7 @@ cbuffer FroxelUniforms : register(b0, space2)
     // 1 / map width, 1 / map height
     float4 shadow_controls;
     float4 cloud_controls;
+    // cloud_coverage, cloud_softness, cloud_height; w (since 0.23.0) 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST
     float4 cloud_shape;
     float4 sky;
     float4 lamp_controls;
@@ -345,6 +346,20 @@ float volume_cloud_light(float3 p)
     }
     const float rise = max(cloud_shape.z - p.y, 0.0f);
     const float2 layer = (p.xz + to_sun.xz * (rise / to_sun.y) + cloud_controls.xy) * cloud_controls.z;
+    // 0.23.0: cloud_shape.w 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST, the surfaces' fast hash (the same clouds).
+    [branch]
+    if (cloud_shape.w != 0.0f)
+    {
+        const float fast_density = 0.5f * volume_cloud_fast_noise(layer) +
+            0.3f * volume_cloud_fast_noise(layer * 2.13f + float2(17.3f, 5.9f)) +
+            0.2f * volume_cloud_fast_noise(layer * 4.37f + float2(3.1f, 23.7f));
+        const float fast_threshold = 1.0f - cloud_shape.x;
+        return 1.0f - strength * volume_smoothstep(
+            fast_threshold - cloud_shape.y,
+            fast_threshold + cloud_shape.y,
+            fast_density
+        );
+    }
     const float density = 0.5f * volume_cloud_noise(layer) +
         0.3f * volume_cloud_noise(layer * 2.13f + float2(17.3f, 5.9f)) +
         0.2f * volume_cloud_noise(layer * 4.37f + float2(3.1f, 23.7f));

@@ -23,6 +23,8 @@
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
 
+// 0.23.0: the surface noise's fast hash, taken by a uniform (main sets btbh_detail_fast_hash).
+#define BTBH_DETAIL_FAST_HASH 1
 #include "production_surface.hlsli"
 #include "production_temporal.hlsli"
 #include "production_dig_mask.hlsli"
@@ -204,7 +206,8 @@ cbuffer MaterialPBR : register(b0, space3)
     // night instead and z panes per render unit, 6 a lamp's lens, 7 the facade's weather: x, y, z are 0)
     float4 detail_parameters;
     // x surface wetness, 0 dry ... 1 soaked (apply_surface_wetness); y the lit windows' energy (the glass
-    // detail's panes, 0 by day); z the rain, 0 dry ... 1 a downpour (btbh_rain_ripples); w reserved
+    // detail's panes, 0 by day); z the rain, 0 dry ... 1 a downpour (btbh_rain_ripples); w (since 0.23.0) 1 with
+    // BTBH_GPU_SCENE_SURFACE_HASH_FAST, the surface noise's fast hash (btbh_detail_fast_hash), else 0
     float4 surface_wetness;
     // Cloud shadows (btbh_cloud_light): xy the cloud layer's drift (render units), z its noise cells per render
     // unit, w the share of the sun a cloud's shadow takes (0 none); cloud_shape x the sky's share under clouds,
@@ -924,8 +927,9 @@ float3 evaluate_spot_light(
 // Cloud shadows: a layer of soft clouds cloud_shape.z render units up, drifting with the wind, shades what the
 // sun's ray from `world_position` reaches through a cloud. Three octaves of world-space noise around 0.5; the
 // sky's share under clouds (cloud_shape.x) sets the threshold, cloud_shape.y the edges' width. Returns the share
-// of the sun's light left (1 in the clear, 1 - cloud_controls.w under a cloud).
-float btbh_cloud_light(float3 world_position)
+// of the sun's light left (1 in the clear, 1 - cloud_controls.w under a cloud). `fast`: the noise's hash
+// (btbh_detail_noise_as; btbh_cloud_light below picks it).
+float btbh_cloud_light_as(float3 world_position, bool fast)
 {
     const float strength = cloud_controls.w;
     const float3 to_sun = -directional_direction_energy.xyz;
@@ -937,12 +941,23 @@ float btbh_cloud_light(float3 world_position)
     const float2 layer =
         (world_position.xz + to_sun.xz * (rise / to_sun.y) + cloud_controls.xy) * cloud_controls.z;
     const float density =
-        0.5f * btbh_detail_noise(layer) +
-        0.3f * btbh_detail_noise(layer * 2.13f + float2(17.3f, 5.9f)) +
-        0.2f * btbh_detail_noise(layer * 4.37f + float2(3.1f, 23.7f));
+        0.5f * btbh_detail_noise_as(layer, fast) +
+        0.3f * btbh_detail_noise_as(layer * 2.13f + float2(17.3f, 5.9f), fast) +
+        0.2f * btbh_detail_noise_as(layer * 4.37f + float2(3.1f, 23.7f), fast);
     const float threshold = 1.0f - cloud_shape.x;
     const float cover = smoothstep(threshold - cloud_shape.y, threshold + cloud_shape.y, density);
     return 1.0f - strength * cover;
+}
+
+// 0.23.0: the cloud light with the surface noise's hash, the fast one by a uniform branch.
+float btbh_cloud_light(float3 world_position)
+{
+    [branch]
+    if (btbh_detail_fast_hash)
+    {
+        return btbh_cloud_light_as(world_position, true);
+    }
+    return btbh_cloud_light_as(world_position, false);
 }
 
 // Street lamps: point lights through the sun's BRDF, so the surface's own normal (its bump) and roughness (its
@@ -1966,13 +1981,13 @@ FragmentOutput rc_scene_targets(
 // Paving slab profile at `value` (in cells: a slab is two cells long and one wide, every other row
 // shifted by half a slab): 1 on a slab's top, 0 in its joints, with a short bevel between. `shade`
 // returns the slab's own shade in -0.5..0.5. Joints and bevels widen with the pixel footprint (cells
-// per pixel), so they never get thinner than a pixel.
-float btbh_paving_slab(float2 value, float footprint, out float shade)
+// per pixel), so they never get thinner than a pixel. `fast`: the hash (btbh_detail_hash_as).
+float btbh_paving_slab(float2 value, float footprint, out float shade, bool fast)
 {
     const float row = floor(value.y);
     const float along = value.x * 0.5f + (fmod(row, 2.0f) != 0.0f ? 0.5f : 0.0f);
     const float column = floor(along);
-    shade = btbh_detail_hash(float2(column, row) + float2(3.0f, 7.0f)) - 0.5f;
+    shade = btbh_detail_hash_as(float2(column, row) + float2(3.0f, 7.0f), fast) - 0.5f;
     const float2 local = float2(frac(along) * 2.0f, frac(value.y));
     const float2 to_joint = min(local, float2(2.0f, 1.0f) - local);
     const float edge = min(to_joint.x, to_joint.y);
@@ -2038,7 +2053,8 @@ bool btbh_glass_pane(
 // A pane's light at night (surface_wetness.y is its energy): about detail_parameters.y of the panes are lit,
 // some storeys of a block more than others, each a warm, neutral or cool white at its own brightness. The light
 // factor scales the share: as it falls, the lit panes go out one by one, each keeping its light until it does.
-float3 btbh_window_light(float2 cell)
+// `fast`: the hash (btbh_detail_hash_as; btbh_window_light below picks it).
+float3 btbh_window_light_as(float2 cell, bool fast)
 {
     const float energy = surface_wetness.y;
     const float share = detail_parameters.y * btbh_light_factor;
@@ -2046,16 +2062,111 @@ float3 btbh_window_light(float2 cell)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    const float storey = btbh_detail_hash(float2(floor(cell.x * 0.2f), cell.y) + float2(41.0f, 13.0f));
-    if (btbh_detail_hash(cell + float2(7.0f, 29.0f)) >= share * (0.3f + 1.4f * storey))
+    const float storey = btbh_detail_hash_as(float2(floor(cell.x * 0.2f), cell.y) + float2(41.0f, 13.0f), fast);
+    if (btbh_detail_hash_as(cell + float2(7.0f, 29.0f), fast) >= share * (0.3f + 1.4f * storey))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    const float tone = btbh_detail_hash(cell + float2(53.0f, 3.0f));
+    const float tone = btbh_detail_hash_as(cell + float2(53.0f, 3.0f), fast);
     const float3 color = tone < 0.55f
         ? float3(1.0f, 0.62f, 0.32f)
         : (tone < 0.85f ? float3(1.0f, 0.8f, 0.58f) : float3(0.72f, 0.84f, 1.0f));
-    return color * energy * (0.5f + 0.5f * btbh_detail_hash(cell + float2(11.0f, 61.0f)));
+    return color * energy * (0.5f + 0.5f * btbh_detail_hash_as(cell + float2(11.0f, 61.0f), fast));
+}
+
+// 0.23.0: a glass pane's noise in one group: its shade (-0.5..0.5) and its light at night (`light`). `fast`: the hash
+// (btbh_detail_hash_as; btbh_glass_pane_noise below picks it for all of them at once).
+float btbh_glass_pane_noise_as(float2 cell, bool fast, out float3 light)
+{
+    light = btbh_window_light_as(cell, fast);
+    return btbh_detail_hash_as(cell + float2(17.0f, 5.0f), fast) - 0.5f;
+}
+
+float btbh_glass_pane_noise(float2 cell, out float3 light)
+{
+    [branch]
+    if (btbh_detail_fast_hash)
+    {
+        return btbh_glass_pane_noise_as(cell, true, light);
+    }
+    return btbh_glass_pane_noise_as(cell, false, light);
+}
+
+// 0.23.0: the surface detail's noise for patterns 1 to 4 in one group: the height (the grain; with pattern 4 the slabs
+// and joints), the slab's shade and the joint (0 but for pattern 4), the stain and the grass's drift (0 but for
+// pattern 2). `fast`: the hash (btbh_detail_fbm_as; btbh_detail_pattern_noise below picks it for all of them at once).
+void btbh_detail_pattern_noise_as(
+    uint pattern,
+    float3 position,
+    float3 face_normal,
+    float footprint,
+    bool fast,
+    out float height,
+    out float slab_shade,
+    out float joint,
+    out float stain,
+    out float drift
+)
+{
+    slab_shade = 0.0f;
+    joint = 0.0f;
+    drift = 0.0f;
+    if (pattern == 3u)
+    {
+        float3 weights = abs(face_normal);
+        weights *= weights;
+        weights *= weights;
+        weights /= max(weights.x + weights.y + weights.z, 0.0001f);
+        height = weights.x * btbh_detail_fbm_as(position.zy, footprint, fast)
+            + weights.y * btbh_detail_fbm_as(position.xz, footprint, fast)
+            + weights.z * btbh_detail_fbm_as(position.xy, footprint, fast);
+    }
+    else if (pattern == 4u)
+    {
+        // Slabs narrower than about three pixels fade into the plain grain, so far growth stages
+        // do not shimmer.
+        const float slab = btbh_paving_slab(position.xz, footprint, slab_shade, fast);
+        const float visible = saturate((0.34f - footprint) * 5.0f);
+        slab_shade *= visible;
+        joint = (1.0f - slab) * visible;
+        height = btbh_detail_fbm_as(position.xz * 2.5f, footprint * 2.5f, fast) * 0.35f - joint;
+    }
+    else
+    {
+        height = btbh_detail_fbm_as(position.xz, footprint, fast);
+    }
+    // Broad stains a dozen cells wide never alias, so they stay at any distance (far growth stages
+    // keep only these).
+    stain = btbh_detail_noise_as(position.xz * 0.083f + 5.17f, fast) - 0.5f;
+    if (pattern == 2u)
+    {
+        drift = saturate(btbh_detail_noise_as(position.xz * 0.041f + 11.3f, fast) * 1.4f - 0.2f);
+    }
+}
+
+void btbh_detail_pattern_noise(
+    uint pattern,
+    float3 position,
+    float3 face_normal,
+    float footprint,
+    out float height,
+    out float slab_shade,
+    out float joint,
+    out float stain,
+    out float drift
+)
+{
+    [branch]
+    if (btbh_detail_fast_hash)
+    {
+        btbh_detail_pattern_noise_as(pattern, position, face_normal, footprint, true, height, slab_shade, joint, stain,
+            drift);
+    }
+    else
+    {
+        btbh_detail_pattern_noise_as(pattern, position, face_normal, footprint, false, height, slab_shade, joint,
+            stain, drift);
+    }
 }
 
 // The facade's street darkening (patterns 3 and 7): faces darken toward the street, 0.8 at the flat world height
@@ -2110,49 +2221,26 @@ float3 apply_surface_detail(FragmentInput input, inout float4 albedo, inout floa
         float inside;
         if (btbh_glass_pane(input.world_position, face_normal, footprint, cell, inside))
         {
-            const float shade = btbh_detail_hash(cell + float2(17.0f, 5.0f)) - 0.5f;
+            float3 light;
+            const float shade = btbh_glass_pane_noise(cell, light);
             albedo.rgb *= max(
                 (1.0f + detail_parameters.x * 2.0f * shade) * lerp(0.6f, 1.0f, inside),
                 0.0f
             );
-            emission += btbh_window_light(cell) * inside;
+            emission += light * inside;
         }
         return float3(0.0f, 0.0f, 0.0f);
     }
+    // (0.23.0: the grain, slabs, stains and drift in one group, btbh_detail_pattern_noise.)
     float height;
-    float slab_shade = 0.0f;
-    float joint = 0.0f;
-    if (pattern == 3u)
-    {
-        float3 weights = abs(face_normal);
-        weights *= weights;
-        weights *= weights;
-        weights /= max(weights.x + weights.y + weights.z, 0.0001f);
-        height = weights.x * btbh_detail_fbm(position.zy, footprint)
-            + weights.y * btbh_detail_fbm(position.xz, footprint)
-            + weights.z * btbh_detail_fbm(position.xy, footprint);
-    }
-    else if (pattern == 4u)
-    {
-        // Slabs narrower than about three pixels fade into the plain grain, so far growth stages
-        // do not shimmer.
-        const float slab = btbh_paving_slab(position.xz, footprint, slab_shade);
-        const float visible = saturate((0.34f - footprint) * 5.0f);
-        slab_shade *= visible;
-        joint = (1.0f - slab) * visible;
-        height = btbh_detail_fbm(position.xz * 2.5f, footprint * 2.5f) * 0.35f - joint;
-    }
-    else
-    {
-        height = btbh_detail_fbm(position.xz, footprint);
-    }
-    // Broad stains a dozen cells wide never alias, so they stay at any distance (far growth stages
-    // keep only these).
-    const float stain = btbh_detail_noise(position.xz * 0.083f + 5.17f) - 0.5f;
+    float slab_shade;
+    float joint;
+    float stain;
+    float drift;
+    btbh_detail_pattern_noise(pattern, position, face_normal, footprint, height, slab_shade, joint, stain, drift);
     float3 tint = float3(1.0f, 1.0f, 1.0f) + detail_parameters.x * (2.0f * height + 1.0f * stain);
     if (pattern == 2u)
     {
-        const float drift = saturate(btbh_detail_noise(position.xz * 0.041f + 11.3f) * 1.4f - 0.2f);
         tint *= lerp(
             float3(1.0f, 1.0f, 1.0f) + detail_parameters.x * float3(0.35f, 0.1f, -0.55f),
             float3(1.0f, 1.0f, 1.0f) + detail_parameters.x * float3(-0.45f, 0.08f, 0.3f),
@@ -2199,6 +2287,43 @@ static const float btbh_rain_ring_radius = 0.45f;
 static const float btbh_rain_ring_width = 0.12f;
 static const float btbh_rain_tilt = 0.09f;
 
+// One rain layer's cell (0.23.0): its cycle's time (x) and the drop's spot in the cell (yz). `fast`: the hash
+// (btbh_detail_hash_as; btbh_rain_drop below picks it for the three at once).
+float3 btbh_rain_drop_as(float2 cell, float layer, bool fast)
+{
+    const float cycle_time = surface_time * btbh_rain_rate
+        + btbh_detail_hash_as(cell + float2(41.0f, 17.0f + 5.0f * layer), fast);
+    const float cycle = floor(cycle_time);
+    const float2 drop_cell = cell + float2(cycle * 17.0f, cycle * 31.0f);
+    const float2 spot = float2(
+        btbh_detail_hash_as(drop_cell + float2(13.0f + 7.0f * layer, 3.0f), fast),
+        btbh_detail_hash_as(drop_cell + float2(5.0f, 29.0f + 11.0f * layer), fast)
+    ) * 0.6f + 0.2f;
+    return float3(cycle_time, spot);
+}
+
+// 0.23.0: the rain's noise in one group: the puddles' sample and both layers' drops (btbh_rain_drop_as, each layer's
+// grid as btbh_rain_ripples draws it). `fast`: the hash (btbh_rain_noise below picks it for all of them at once).
+void btbh_rain_noise_as(float2 world_xz, bool fast, out float puddle_noise, out float3 drop0, out float3 drop1)
+{
+    puddle_noise = btbh_detail_noise_as(world_xz * 0.35f + 3.1f, fast);
+    drop0 = btbh_rain_drop_as(floor(world_xz * btbh_rain_cells + float2(0.5f, 0.37f) * 0.0f), 0.0f, fast);
+    drop1 = btbh_rain_drop_as(floor(world_xz * btbh_rain_cells + float2(0.5f, 0.37f) * 1.0f), 1.0f, fast);
+}
+
+void btbh_rain_noise(float2 world_xz, out float puddle_noise, out float3 drop0, out float3 drop1)
+{
+    [branch]
+    if (btbh_detail_fast_hash)
+    {
+        btbh_rain_noise_as(world_xz, true, puddle_noise, drop0, drop1);
+    }
+    else
+    {
+        btbh_rain_noise_as(world_xz, false, puddle_noise, drop0, drop1);
+    }
+}
+
 float3 btbh_rain_ripples(FragmentInput input)
 {
     const float rain = saturate(surface_wetness.z) * saturate(surface_wetness.x * 2.0f);
@@ -2218,10 +2343,15 @@ float3 btbh_rain_ripples(FragmentInput input)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
+    // (0.23.0: the puddles' sample and the drops in one group, btbh_rain_noise.)
+    float puddle_noise;
+    float3 drop0;
+    float3 drop1;
+    btbh_rain_noise(input.world_position.xz, puddle_noise, drop0, drop1);
     const float puddle = smoothstep(
         0.42f,
         0.68f,
-        btbh_detail_noise(input.world_position.xz * 0.35f + 3.1f)
+        puddle_noise
     );
     float2 slope = float2(0.0f, 0.0f);
     [unroll]
@@ -2229,15 +2359,11 @@ float3 btbh_rain_ripples(FragmentInput input)
     {
         const float2 grid = input.world_position.xz * btbh_rain_cells + float2(0.5f, 0.37f) * (float)layer;
         const float2 cell = floor(grid);
-        const float cycle_time = surface_time * btbh_rain_rate
-            + btbh_detail_hash(cell + float2(41.0f, 17.0f + 5.0f * (float)layer));
+        const float3 drop = layer == 0 ? drop0 : drop1;
+        const float cycle_time = drop.x;
         const float cycle = floor(cycle_time);
         const float t = cycle_time - cycle;
-        const float2 drop_cell = cell + float2(cycle * 17.0f, cycle * 31.0f);
-        const float2 spot = float2(
-            btbh_detail_hash(drop_cell + float2(13.0f + 7.0f * (float)layer, 3.0f)),
-            btbh_detail_hash(drop_cell + float2(5.0f, 29.0f + 11.0f * (float)layer))
-        ) * 0.6f + 0.2f;
+        const float2 spot = drop.yz;
         const float2 offset = grid - cell - spot;
         const float distance = length(offset);
         const float x = (distance - t * btbh_rain_ring_radius) / btbh_rain_ring_width;
@@ -2282,7 +2408,7 @@ float apply_surface_wetness(
     const float puddle = smoothstep(
         0.42f,
         0.68f,
-        btbh_detail_noise(input.world_position.xz * 0.35f + 3.1f)
+        btbh_detail_noise_picked(input.world_position.xz * 0.35f + 3.1f)
     );
     const float wet = wetness * up * lerp(0.6f, 1.0f, puddle);
     albedo.rgb *= lerp(1.0f, 0.7f, wet);
@@ -3105,6 +3231,12 @@ static const float btbh_refract_dispersion_spread = 0.35f;
 
 float btbh_refract_noise(float2 position)
 {
+    // (0.23.0: the fast hash's is btbh_detail_fast_noise, btbh_detail_noise's own arithmetic.)
+    [branch]
+    if (btbh_detail_fast_hash)
+    {
+        return btbh_detail_fast_noise(position);
+    }
     const float2 cell = floor(position);
     const float2 f = position - cell;
     const float2 u = f * f * (3.0f - 2.0f * f);
@@ -3231,6 +3363,10 @@ FragmentOutput refract_fragment(FragmentInput input)
 
 FragmentOutput main(FragmentInput input)
 {
+    // 0.23.0: BTBH_GPU_SCENE_SURFACE_HASH_FAST (surface_wetness.w 1): the surface noise's fast hash
+    // (production_surface.hlsli), one uniform branch round each feature's noise (a detail pattern's, a glass pane's,
+    // the rain's, the clouds', the wet ground's puddles, each of the refraction's samples).
+    btbh_detail_fast_hash = surface_wetness.w != 0.0f;
     const bool refracts = surface_variant == btbh_surface_refract;
     FragmentOutput output;
     if (refracts)

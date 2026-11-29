@@ -346,6 +346,68 @@ static void check_noise(void) {
     printf("noise: within -1..1, mean %.3f, continuous, the lattice at integers\n", sum / count);
 }
 
+/* 0.23.0: the clouds' noise with the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, cloud_shape[3] 1): its corners'
+   20-bit values (those the analysis of the hash computed), the noise at a lattice point its corner's value, continuous
+   across cells and within 0..1; the cloud light picks it by the word and stays within 1 - strength .. 1. */
+static void check_cloud_fast_hash(void) {
+    static const struct {
+        int32_t x;
+        int32_t y;
+        uint32_t value;
+    } corners[6] = {
+        {0, 0, 0u}, {1, 0, 775165u}, {0, 1, 677850u}, {-3, 7, 92750u}, {40000, -25000, 221096u},
+        {123456, -654321, 520760u},
+    };
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        const uint32_t combined = (uint32_t)corners[index].x * 0x8da6b343u ^ (uint32_t)corners[index].y * 0xd8163841u;
+        assert(btbh_volume_cloud_fast_finish(combined) == (float)corners[index].value);
+        assert(btbh_volume_cloud_fast_noise((float)corners[index].x, (float)corners[index].y) ==
+            (float)corners[index].value * (1.0f / 1048576.0f));
+    }
+    double sum = 0.0;
+    uint32_t count = 0u;
+    for (int32_t i = -400; i < 400; ++i) {
+        const float x = (float)i * 0.173f + 0.0005f;
+        for (int32_t j = -40; j < 40; ++j) {
+            const float y = (float)j * 0.311f - 0.0007f;
+            const float value = btbh_volume_cloud_fast_noise(x, y);
+            assert(value >= 0.0f && value < 1.0f);
+            sum += (double)value;
+            count += 1u;
+        }
+    }
+    /* Across a cell's edge the value moves by a sliver (the smoothstep's slope is 0 there). */
+    assert(fabsf(btbh_volume_cloud_fast_noise(4.0f - 1.0e-4f, 2.5f) - btbh_volume_cloud_fast_noise(4.0f, 2.5f)) <
+        1.0e-4f);
+    assert(fabsf(btbh_volume_cloud_fast_noise(-1.5f, -7.0f - 1.0e-4f) - btbh_volume_cloud_fast_noise(-1.5f, -7.0f)) <
+        1.0e-4f);
+    BTBHVolumeFroxelUniforms u;
+    memset(&u, 0, sizeof(u));
+    u.sun_direction_energy[1] = -1.0f;
+    u.cloud_controls[2] = 0.37f;
+    u.cloud_controls[3] = 0.6f;
+    u.cloud_shape[0] = 0.5f;
+    u.cloud_shape[1] = 0.1f;
+    u.cloud_shape[2] = 10.0f;
+    uint32_t differing = 0u;
+    for (int32_t i = 0; i < 64; ++i) {
+        const float p[3] = {(float)i * 0.71f - 20.0f, 0.0f, (float)(i % 7) * 1.3f};
+        u.cloud_shape[3] = 0.0f;
+        const float standard = btbh_volume_cloud_light(&u, p);
+        u.cloud_shape[3] = 1.0f;
+        const float fast = btbh_volume_cloud_light(&u, p);
+        assert(standard >= 0.4f - 1.0e-6f && standard <= 1.0f && fast >= 0.4f - 1.0e-6f && fast <= 1.0f);
+        differing += standard != fast ? 1u : 0u;
+    }
+    assert(differing > 16u);
+    printf(
+        "clouds' fast hash: its corners as analysed, mean %.3f, continuous; the light picks it by cloud_shape[3] "
+        "(%u of 64 points differ)\n",
+        sum / count,
+        differing
+    );
+}
+
 static void check_shapes(void) {
     BTBHGPUSceneVolume volume = volume_default();
     volume.center[0] = 2.0f;
@@ -1861,6 +1923,7 @@ int main(void) {
     check_refusals();
     check_slices();
     check_noise();
+    check_cloud_fast_hash();
     check_shapes();
     check_integration();
     check_analytic();

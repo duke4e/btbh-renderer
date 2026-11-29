@@ -33,6 +33,20 @@ static BTBHGPUSceneLighting valid_lighting(void) {
     return lighting;
 }
 
+/* The surface noise's hashes (0.23.0: FAST, 1): each value below BTBH_GPU_SCENE_SURFACE_HASH_COUNT is a valid lighting;
+   the count and above are refused, as the other enumerated fields' out-of-range values. */
+static void test_surface_hash_validation(void) {
+    BTBHGPUSceneLighting lighting = valid_lighting();
+    lighting.surface_hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT;
+    assert(btbh_gpu_scene_lighting_valid(&lighting));
+    lighting.surface_hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST;
+    assert(btbh_gpu_scene_lighting_valid(&lighting));
+    lighting.surface_hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_COUNT;
+    assert(!btbh_gpu_scene_lighting_valid(&lighting));
+    lighting.surface_hash = 255u;
+    assert(!btbh_gpu_scene_lighting_valid(&lighting));
+}
+
 static void test_omni_shadow_validation(void) {
     BTBHGPUSceneLighting lighting = valid_lighting();
     assert(btbh_gpu_scene_lighting_valid(&lighting));
@@ -148,5 +162,6 @@ int main(void) {
         SDL_GPU_BLENDFACTOR_ONE,
         SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
     );
+    test_surface_hash_validation();
     return 0;
 }

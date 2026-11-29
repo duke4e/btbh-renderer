@@ -1510,6 +1510,38 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_volumes_smoke COMMAND btbh_gpu_volumes_smoke)
         set_tests_properties(btbh_gpu_volumes_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # The surface noise's fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, since 0.23.0): each detail pattern's frames
+        # and the clouds' with the default hash and the fast one, shadowed and unshadowed (they differ and read the
+        # same), the debug switch BTBH_GPU_SCENE_FAST_HASH, the refusals, and no new pipeline; hidden windows.
+        add_executable(btbh_gpu_scene_fast_hash_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_fast_hash_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_fast_hash_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_fast_hash_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_fast_hash_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_fast_hash_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_fast_hash_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_fast_hash_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_fast_hash_smoke COMMAND btbh_gpu_scene_fast_hash_smoke)
+        set_tests_properties(btbh_gpu_scene_fast_hash_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # The depth prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS, RFC 0016, since 0.20.0): a kit city flagged and not,
         # byte for byte through four post chains, the opaque sort, the ground first and last, FSR 3 and FSR 1, two split
         # views, renders into a target and a target view; exact ties; BTBH_GPU_SCENE_PREPASS=0; the refusals; the reports

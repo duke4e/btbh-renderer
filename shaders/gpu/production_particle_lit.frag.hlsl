@@ -24,6 +24,8 @@
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
 
+// 0.23.0: the cloud shadow's fast hash, taken by a uniform (main sets btbh_detail_fast_hash).
+#define BTBH_DETAIL_FAST_HASH 1
 #include "production_surface.hlsli"
 #include "production_temporal.hlsli"
 
@@ -140,6 +142,7 @@ cbuffer MaterialPBR : register(b0, space3)
     // y 1 with image-based lighting, z the reactive mask's scale, w the texture LOD bias
     float4 procedural_controls;
     float4 detail_parameters;
+    // w (since 0.23.0) 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST: particle_cloud_light's noise takes the fast hash
     float4 surface_wetness;
     float4 cloud_controls;
     float4 cloud_shape;
@@ -258,8 +261,9 @@ float3 particle_irradiance_sh(float3 direction)
     return max(irradiance, 0.0f);
 }
 
-// production_model.frag.hlsl's btbh_cloud_light: the share of the sun a cloud layer's shadow leaves.
-float particle_cloud_light(float3 world_position)
+// production_model.frag.hlsl's btbh_cloud_light: the share of the sun a cloud layer's shadow leaves. `fast`: the noise's
+// hash (btbh_detail_noise_as; particle_cloud_light below picks it).
+float particle_cloud_light_as(float3 world_position, bool fast)
 {
     const float strength = cloud_controls.w;
     const float3 to_sun = -directional_direction_energy.xyz;
@@ -271,12 +275,23 @@ float particle_cloud_light(float3 world_position)
     const float2 layer =
         (world_position.xz + to_sun.xz * (rise / to_sun.y) + cloud_controls.xy) * cloud_controls.z;
     const float density =
-        0.5f * btbh_detail_noise(layer) +
-        0.3f * btbh_detail_noise(layer * 2.13f + float2(17.3f, 5.9f)) +
-        0.2f * btbh_detail_noise(layer * 4.37f + float2(3.1f, 23.7f));
+        0.5f * btbh_detail_noise_as(layer, fast) +
+        0.3f * btbh_detail_noise_as(layer * 2.13f + float2(17.3f, 5.9f), fast) +
+        0.2f * btbh_detail_noise_as(layer * 4.37f + float2(3.1f, 23.7f), fast);
     const float threshold = 1.0f - cloud_shape.x;
     const float cover = smoothstep(threshold - cloud_shape.y, threshold + cloud_shape.y, density);
     return 1.0f - strength * cover;
+}
+
+// 0.23.0: the cloud light with the surfaces' hash, the fast one by a uniform branch.
+float particle_cloud_light(float3 world_position)
+{
+    [branch]
+    if (btbh_detail_fast_hash)
+    {
+        return particle_cloud_light_as(world_position, true);
+    }
+    return particle_cloud_light_as(world_position, false);
 }
 
 // production_model.frag.hlsl's ease_point_light: the point lights' light added to a surface already this bright,
@@ -571,6 +586,9 @@ float particle_fog_amount(float view_depth, float2 position)
 
 FragmentOutput main(FragmentInput input)
 {
+    // 0.23.0: the cloud shadow's noise takes the fast hash as the surfaces' does (surface_wetness.w 1,
+    // BTBH_GPU_SCENE_SURFACE_HASH_FAST), so that a puff and the ground under it lie in the same cloud's shadow.
+    btbh_detail_fast_hash = surface_wetness.w != 0.0f;
     // Every texture with a derivative is read before anything can be discarded.
     const float lod_bias = procedural_controls.w;
     const float4 albedo_sample = albedo_texture.SampleBias(albedo_sampler, input.texture_coordinate, lod_bias);

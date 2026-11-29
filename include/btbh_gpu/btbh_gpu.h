@@ -1766,8 +1766,39 @@ typedef struct BTBHGPUSceneLighting {
      * the struct keeps its 3,340 bytes): how spot_occluder_shadow_strength darkens. 0 as before; a bit the renderer
      * doesn't know fails the present with BTBH_GPU_INVALID_ARGUMENT. */
     uint8_t spot_occluder_flags;
-    uint8_t spot_occluder_reserved[1];
+    /* The hash of the procedural surface noise: BTBHGPUSceneSurfaceHash (since 0.23.0, byte 3,339 on 64-bit, which was
+     * spot_occluder_reserved[0], so the struct keeps its 3,340 bytes). 0 as before; BTBH_GPU_SCENE_SURFACE_HASH_COUNT
+     * and above fail the present with BTBH_GPU_INVALID_ARGUMENT. The call's: a view's lighting's isn't read (but it
+     * must still be valid). A renderer before 0.23.0 ignores the byte (check BTBH_GPU_SCENE_HAS_SURFACE_HASH_FAST), and
+     * a host that fills the lighting field by field without zeroing it must now set it. */
+    uint8_t surface_hash;
 } BTBHGPUSceneLighting;
+
+/* BTBHGPUSceneLighting.surface_hash (since 0.23.0, asked for by Be The Bullet Hell v2 for its Low preset on Android):
+ * the hash under the scene's procedural surface noise. It draws the surface details' grain, stains, bump, slabs and
+ * glass panes (BTBH_GPU_SCENE_DETAIL_*), the lit windows at night, the wet ground's puddles, the rain's rings, the
+ * cloud shadows (on the surfaces, the lit particles and the volumes' light) and BTBH_GPU_SCENE_SURFACE_REFRACT's flow.
+ * The cover and still ice (RFC 0020) keep theirs either way. */
+typedef enum BTBHGPUSceneSurfaceHash {
+    /* The integer hash of 0.22.0 and before: four 32-bit multiplies a hash, sixteen a noise sample. */
+    BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT = 0,
+    /* A cheaper integer hash: the default's first round alone (one multiply a hash; a noise sample shares the rest of
+     * its four corners' products, six multiplies in all), read from its top 20 bits. As random as the default by
+     * every measure tried (the spread, the neighbours' independence, the spectrum, the share of lit windows), and as
+     * stable at a city's coordinates, but other values: the same patterns, drawn anew (another grain, other stains,
+     * other windows lit, other clouds). Where a 32-bit multiply is dear, as on Qualcomm's Adreno (three instructions),
+     * a noise sample takes about half the instructions (61 instead of 120, counted from the compiled SPIR-V at
+     * Adreno's costs). It needs this
+     * release's shaders (production_model*.frag, production_particle_lit*.frag, production_volume_froxel.comp, the
+     * same files): older ones draw the default. No other shader, pipeline, texture or binding: a prewarm makes what
+     * the default's makes. BTBH_GPU_SCENE_FAST_HASH=1 in the environment draws it where the lighting asks for the
+     * default (and =0 the default where it asks for this), to try it without changing the host. */
+    BTBH_GPU_SCENE_SURFACE_HASH_FAST = 1,
+    BTBH_GPU_SCENE_SURFACE_HASH_COUNT = 2
+} BTBHGPUSceneSurfaceHash;
+
+/* Defined when BTBHGPUSceneLighting.surface_hash and BTBH_GPU_SCENE_SURFACE_HASH_FAST exist (since 0.23.0). */
+#define BTBH_GPU_SCENE_HAS_SURFACE_HASH_FAST 1
 
 /* BTBHGPUSceneLighting.spot_occluder_flags (since 0.10.0, asked for by Be The Bullet Hell v2, which draws only its
  * kaiju into the spot map, fitted along the sun round its body with an orthographic matrix, for a crisp kaiju

@@ -114,6 +114,11 @@
  *   BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR at custom x 1 (the same pixels as light-off: light - light-off is what
  *   the flag costs); light-mixed at 1, 0.5 and 0 by instance (a district going dark). Before 0.11.0 both draw as
  *   light-off.
+ * - The surface noise's hash (0.23.0's bench), options for any mode: +fasthash draws it with
+ *   BTBH_GPU_SCENE_SURFACE_HASH_FAST (nothing before 0.23.0); +facade puts pattern 3 (the triplanar grain, stains and
+ *   bump, two cells a unit) on the pieces in place of pattern 7, and +clouds Be The Bullet Hell v2's fair-weather cloud
+ *   shadows over the frame, so that the noise has work (as have +wet, +rain and +glass, and the light modes' lit
+ *   panes: v2's paving, puddles, rings and windows). main_ms holds the difference.
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
  *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
@@ -786,6 +791,14 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
         batch->normal_texture = bench->normal;
         batch->orm_texture = bench->orm;
         batch->detail_parameters[3] = 7.0f;   /* the facade's weather (0.7.0) */
+        if (mode_has(mode, "facade")) {
+            /* (0.23.0's bench: +facade, pattern 3 in place of 7: the triplanar grain, stains and bump, the surface
+               noise's heaviest user, two cells a unit.) */
+            batch->detail_parameters[0] = 0.08f;
+            batch->detail_parameters[1] = 0.01f;
+            batch->detail_parameters[2] = 2.0f;
+            batch->detail_parameters[3] = 3.0f;
+        }
         if (mode_has(mode, "smooth")) {
             /* (RFC 0021: no noise ORM, so the walls are uniformly matte as v2's kit.) */
             batch->orm_texture = NULL;
@@ -1876,6 +1889,20 @@ static BTBHGPUSceneLighting window_lighting(const BenchWindow *bench, const BTBH
     if (bench->ssr_wet) {
         result.surface_wetness = 1.0f;
     }
+    if (mode_has(bench->mode, "clouds")) {
+        /* (0.23.0's bench: +clouds, Be The Bullet Hell v2's fair-weather cloud shadows, Clouds::fair.) */
+        result.cloud_strength = 0.42f;
+        result.cloud_coverage = 0.45f;
+        result.cloud_softness = 0.09f;
+        result.cloud_frequency = 1.0f / 40.0f;
+        result.cloud_height = 24.0f;
+    }
+#if defined(BTBH_GPU_SCENE_HAS_SURFACE_HASH_FAST)
+    if (mode_has(bench->mode, "fasthash")) {
+        /* (0.23.0's bench: +fasthash, the surface noise's fast hash.) */
+        result.surface_hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST;
+    }
+#endif
     if (bench->light != 0) {
         result.window_glow = 1.5f;
     }

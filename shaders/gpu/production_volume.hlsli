@@ -196,6 +196,32 @@ float volume_cloud_hash(float2 cell)
     return (float)(hash & 0x00ffffffu) * (1.0f / 16777216.0f);
 }
 
+// The cloud layer's noise with the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, since 0.23.0):
+// production_surface.hlsli's btbh_detail_fast_noise and btbh_detail_fast_finish, the same arithmetic.
+float volume_cloud_fast_finish(uint hash)
+{
+    hash ^= hash >> 15;
+    hash *= 0x2c1b3c6du;
+    return (float)(hash >> 12);
+}
+
+float volume_cloud_fast_noise(float2 value)
+{
+    const float2 cell = floor(value);
+    const float2 fraction = value - cell;
+    const float2 curve = fraction * fraction * (3.0f - 2.0f * fraction);
+    const int2 integer_cell = (int2)cell;
+    const uint x0 = (uint)integer_cell.x * 0x8da6b343u;
+    const uint x1 = x0 + 0x8da6b343u;
+    const uint y0 = (uint)integer_cell.y * 0xd8163841u;
+    const uint y1 = y0 + 0xd8163841u;
+    const float a = volume_cloud_fast_finish(x0 ^ y0);
+    const float b = volume_cloud_fast_finish(x1 ^ y0);
+    const float c = volume_cloud_fast_finish(x0 ^ y1);
+    const float d = volume_cloud_fast_finish(x1 ^ y1);
+    return lerp(lerp(a, b, curve.x), lerp(c, d, curve.x), curve.y) * (1.0f / 1048576.0f);
+}
+
 float volume_cloud_noise(float2 value)
 {
     const float2 cell = floor(value);

@@ -203,6 +203,15 @@ _Static_assert(sizeof(BTBHGPUSceneLighting) == 3340u, "BTBHGPUSceneLighting keep
 _Static_assert(offsetof(BTBHGPUSceneLighting, directional_shadow_filter) == 3336u, "the shadow filter keeps its place");
 _Static_assert(offsetof(BTBHGPUSceneLighting, spot_occluder_flags) == 3338u,
     "spot_occluder_flags is the old directional_shadow_reserved[1]");
+/* 0.23.0: the surface noise's hash is the lighting's last byte, the old spot_occluder_reserved[0]. */
+_Static_assert(offsetof(BTBHGPUSceneLighting, surface_hash) == 3339u &&
+    sizeof(((BTBHGPUSceneLighting *)0)->surface_hash) == 1u && sizeof(BTBHGPUSceneLighting) == 3340u,
+    "surface_hash is byte 3,339 and the lighting keeps its 3,340 bytes");
+_Static_assert(BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT == 0 && BTBH_GPU_SCENE_SURFACE_HASH_FAST == 1 &&
+    BTBH_GPU_SCENE_SURFACE_HASH_COUNT == 2, "the surface hashes' values");
+#if !defined(BTBH_GPU_SCENE_HAS_SURFACE_HASH_FAST)
+#error "BTBH_GPU_SCENE_HAS_SURFACE_HASH_FAST is defined with the field"
+#endif
 #if !defined(BTBH_GPU_SCENE_HAS_SSR_FACING_HITS) || !defined(BTBH_GPU_SCENE_HAS_BATCH_RECEIVES_NO_SPOT_SHADOW) || \
     !defined(BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_FLAGS)
 #error "0.10.0's HAS_ macros are defined with their features"

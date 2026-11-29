@@ -63,6 +63,59 @@ float btbh_surface_value_noise(float2 value)
     return lerp(lerp(a, b, curve.x), lerp(c, d, curve.x), curve.y);
 }
 
+// BTBH_GPU_SCENE_SURFACE_HASH_FAST (since 0.23.0, BTBHGPUSceneLighting.surface_hash): a shader that takes it (the scene
+// fragment shaders and the lit particles) defines BTBH_DETAIL_FAST_HASH 1 before including this file and sets
+// btbh_detail_fast_hash at the top of its entry point from its material block's surface_wetness.w (1 with it, 0
+// without), a uniform, on which its noise branches a feature's group at a time (see btbh_detail_noise_as below). The
+// other shaders that include this file compile to the bytes they had.
+#ifndef BTBH_DETAIL_FAST_HASH
+#define BTBH_DETAIL_FAST_HASH 0
+#endif
+#if BTBH_DETAIL_FAST_HASH
+static bool btbh_detail_fast_hash = false;
+
+// The fast hash of a cell already combined as today's is (x * 0x8da6b343 ^ y * 0xd8163841): today's first
+// xorshift-multiply round alone, read from its top 20 bits (the lowest few of one round lean on their neighbours'), as
+// a whole number 0 .. 2^20 - 1. One 32-bit multiply where today's hash takes four: on an Adreno (Qualcomm), where a
+// 32-bit multiply is three instructions (mull.u and two madsh.m16), a hash is about 19 instructions instead of 26, and
+// a noise sample (four corners, whose combine's products it shares per axis) 61 instead of 120. Integer arithmetic, so
+// stable at a city's coordinates and the same bits on every device and API; its statistics (the spread, the
+// neighbours' independence, the spectrum, lit window shares) are today's. Not a texture: the full scene variant binds
+// its sixteenth and last sampler already.
+float btbh_detail_fast_finish(uint hash)
+{
+    hash ^= hash >> 15;
+    hash *= 0x2c1b3c6du;
+    return (float)(hash >> 12);
+}
+
+float btbh_detail_fast_hash_of(float2 cell)
+{
+    const int2 integer_cell = (int2)cell;
+    return btbh_detail_fast_finish((uint)integer_cell.x * 0x8da6b343u ^ (uint)integer_cell.y * 0xd8163841u) *
+        (1.0f / 1048576.0f);
+}
+
+// btbh_detail_noise with the fast hash: the cell's integer corners from one conversion, the combine's products per
+// axis (the next column's and row's one add on), the interpolation on the whole numbers and one scale at the end.
+float btbh_detail_fast_noise(float2 value)
+{
+    const float2 cell = floor(value);
+    const float2 fraction = value - cell;
+    const float2 curve = fraction * fraction * (3.0f - 2.0f * fraction);
+    const int2 integer_cell = (int2)cell;
+    const uint x0 = (uint)integer_cell.x * 0x8da6b343u;
+    const uint x1 = x0 + 0x8da6b343u;
+    const uint y0 = (uint)integer_cell.y * 0xd8163841u;
+    const uint y1 = y0 + 0xd8163841u;
+    const float a = btbh_detail_fast_finish(x0 ^ y0);
+    const float b = btbh_detail_fast_finish(x1 ^ y0);
+    const float c = btbh_detail_fast_finish(x0 ^ y1);
+    const float d = btbh_detail_fast_finish(x1 ^ y1);
+    return lerp(lerp(a, b, curve.x), lerp(c, d, curve.x), curve.y) * (1.0f / 1048576.0f);
+}
+#endif
+
 // Integer hash for the surface detail noise: stable at the large world coordinates of a city,
 // where the sin-based hashes above lose precision.
 float btbh_detail_hash(float2 cell)
@@ -106,6 +159,71 @@ float btbh_detail_fbm(float2 value, float footprint)
     }
     return result;
 }
+
+#if BTBH_DETAIL_FAST_HASH
+// btbh_detail_fbm with the fast hash.
+float btbh_detail_fast_fbm(float2 value, float footprint)
+{
+    float result = 0.0f;
+    float amplitude = 0.5f;
+    float scale = 1.0f;
+    [unroll]
+    for (int octave = 0; octave < 3; ++octave)
+    {
+        const float fade = saturate((0.6f - footprint * scale) * 2.5f);
+        result += (btbh_detail_fast_noise(value * scale + octave * 17.31f) - 0.5f) * amplitude * fade;
+        amplitude *= 0.5f;
+        scale *= 2.03f;
+    }
+    return result;
+}
+
+// The hash, the noise and the fbm with the hash `fast` picks. A feature's noise is one group (production_model.frag:
+// a surface detail pattern's grain, slabs, stains and drift; a glass pane's shade and light; the rain's puddles and
+// drops; the cloud density), written once with a `fast` parameter and called on the two sides of one uniform branch on
+// btbh_detail_fast_hash, true and false, which the compiler folds to straight-line code: the default's side is today's,
+// its hashes free to interleave as before. A lone call takes btbh_detail_noise_picked below. Measured on an RTX 3070
+// Ti, a branch round every call cost the default up to 7 % of a noise-heavy opaque pass (the octaves' and planes'
+// hashes no longer interleaved), and a branch round each whole feature (the surface detail, the rain) up to 11 % of
+// every opaque pass, noise or not (twice the code); the groups leave the default within about 2 %.
+float btbh_detail_hash_as(float2 cell, bool fast)
+{
+    if (fast)
+    {
+        return btbh_detail_fast_hash_of(cell);
+    }
+    return btbh_detail_hash(cell);
+}
+
+float btbh_detail_noise_as(float2 value, bool fast)
+{
+    if (fast)
+    {
+        return btbh_detail_fast_noise(value);
+    }
+    return btbh_detail_noise(value);
+}
+
+float btbh_detail_fbm_as(float2 value, float footprint, bool fast)
+{
+    if (fast)
+    {
+        return btbh_detail_fast_fbm(value, footprint);
+    }
+    return btbh_detail_fbm(value, footprint);
+}
+
+// The noise with the hash the switch picks (btbh_detail_fast_hash), by a uniform branch: for a lone sample.
+float btbh_detail_noise_picked(float2 value)
+{
+    [branch]
+    if (btbh_detail_fast_hash)
+    {
+        return btbh_detail_fast_noise(value);
+    }
+    return btbh_detail_noise(value);
+}
+#endif
 
 float btbh_surface_fbm(float2 value)
 {
