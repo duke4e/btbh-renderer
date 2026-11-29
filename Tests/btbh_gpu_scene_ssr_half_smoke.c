@@ -84,7 +84,7 @@
  *   frames after 8, three windows (no SSR, full, half). The reflection term's temporal second difference (the term less
  *   the mean of the frames before and after) over the reflecting pixels: half's share above 8 levels within 1.1 times
  *   full's plus 0.5 points, and its 8 x 8 blocks' share above 2 levels within 1.1 times full's plus 0.5 (RFC 0021 phase
- *   2's measure; 0.20.0's half resolution was 1.36 and 1.37 times full's on the frame bench).
+ *   2's measure; 0.20.0's half resolution was 1.18 and 1.23 times full's on the frame bench's kaiju scene at 4K High).
  *
  * BTBH_SSR_HALF_SMOKE_DUMP=<dir> writes the images; BTBH_SSR_HALF_SMOKE_SHADERS=<dir> takes the shaders from another
  * directory (to see a check fail on a changed shader); BTBH_SSR_HALF_SMOKE_ONLY=<names> runs only the temporal filter's

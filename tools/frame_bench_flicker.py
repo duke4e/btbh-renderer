@@ -3,10 +3,11 @@ r"""RFC 0021 phase 2: the sparkle under motion, from the frame bench's dump sequ
     python tools/frame_bench_flicker.py <dir> [names...]
 
 The dir holds w<n>_f<kk>_<mode>.png (BTBH_FRAME_BENCH_DUMP_SEQ). Window 0 is the scene without SSR, window 1 the
-full-resolution reflections (the reference), window 2 phase 1's half resolution, windows 3.. other variants. Per
+full-resolution reflections (the reference), windows 2.. the variants (the half resolution's). Per
 window i >= 1 the reflection term R_i(t) = L_i(t) - L_0(t) (luma, 0-255 levels): what the reflections add, the scene's
 own motion (the kaiju's cubes, the moving light, the pan, the rain's rings on the ground) cancelled. Over the
-reflecting pixels (the time mean of |R_1| or |R_2| above 3 levels):
+reflecting pixels (the time mean of |R_1|, the full-resolution term's, above 3 levels: the same pixels for every
+variant of a scene, run to run):
 
 - d2: the temporal second difference R(t) - (R(t-1) + R(t+1)) / 2, which smooth motion keeps small and flicker
   doesn't: its mean, and the share of (pixel, frame) samples above 8 levels ("sparkle").
@@ -53,8 +54,6 @@ def main():
     base = stack(ids[0])
     reference = stack(1) - base
     mask = np.abs(reference).mean(axis=0) > 3
-    if 2 in windows:
-        mask |= np.abs(stack(2) - base).mean(axis=0) > 3
     H, W = mask.shape
     print(f'{os.path.basename(folder)}: {len(frames)} frames, {W}x{H}, reflecting {100 * mask.mean():.1f} %')
     bmask = blocks(mask.astype(np.float32), 8) > 0.5

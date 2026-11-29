@@ -784,9 +784,9 @@ from the text above, and why:
     and 1.99 %, with no heading term 7.16 % and 1.70 %: the trace's class rule takes about 0.25 % at the Deck preset
     and the heading term 0.4 %); the bench is one view, which the class read by the line doesn't enter.
 
-## Phase 2: temporal filter (accepted)
+## Phase 2: temporal filter (accepted, built for 0.22.0)
 
 v2's test of the 0.20.0 candidate found red and gold blocks sparkling in wet ground under the kaiju's effects (decision
-5), so it keeps Full and asks for the temporal filter. Phase 2, accepted on 2026-11-29 for 0.22.0, with its measurements (the cause, the candidates, the
-cost, why v2's scenes save 17 % where the bench saves 45 %, the proposal and v2's questions), is
-[0021-phase2.md](0021-phase2.md).
+5), so it keeps Full and asks for the temporal filter. Phase 2 is [0021-phase2.md](0021-phase2.md): its measurements
+(the cause, the candidates, the cost, why v2's scenes save 17 % where the bench saves 45 %), the proposal, v2's
+decisions (accepted on 2026-11-29, for 0.22.0) and "Phase 2 as built" (`feature/0.22.0-ssr-temporal`).

@@ -2009,8 +2009,9 @@ enum {
     BTBH_GPU_SCENE_POST_DISTORTION = 1u << 3,
     /* Screen-space reflections traced at half the render size each way (RFC 0021, since 0.20.0, asked for by Be The
      * Bullet Hell v2): a quarter of the rays, for reflections half as sharp. In the frame bench's city they cost
-     * 40-47 % less at a 2560 x 1440 or 3840 x 2160 render (0.89 to 0.50 ms at Be The Bullet Hell v2's 4K High on an
-     * RTX 3070 Ti), a third less in its rain, a quarter less at the Steam Deck preset's 960 x 600.
+     * about 40 % less at a 2560 x 1440 or 3840 x 2160 render (0.90 to 0.53 ms at Be The Bullet Hell v2's 4K High on
+     * an RTX 3070 Ti; since 0.22.0's temporal filter, which adds 0-0.08 ms to 0.20.0's half), a fifth to a quarter
+     * less on its kaiju scene in the rain, a quarter less in the city at the Steam Deck preset's 960 x 600.
      * - The trace: one ray for each 2 x 2 block of render pixels, from the first of its pixels that reflects (in the
      *   fixed order top left, bottom right, top right, bottom left, the same every frame; one of the block's class
      *   first, the ground or a wall), with today's march, hit test, BTBH_GPU_SCENE_POST_SSR_FACING_HITS, blur and fades
@@ -2021,12 +2022,12 @@ enum {
      *   plane with the frame before's view-projection (FSR 3's jitter in both), takes 1/8 of the frame and keeps the
      *   rest of the history, clamped to what its neighbours see this frame. So the reflections of bright moving lights
      *   on rippled or rainy glossy ground don't sparkle in blocks under FSR 3's jitter (Be The Bullet Hell v2's kaiju
-     *   effects in the rain: on the frame bench as often as at full resolution, where 0.20.0's flickered a third more
-     *   often), and a moving light's reflection follows it a frame or two behind, softly. Its first frame, and every
-     *   frame after the history starts anew, is the blur alone. The history starts anew on a camera cut
+     *   effects in the rain: on the frame bench as often as at full resolution, where 0.20.0's flickered about a fifth
+     *   more often), and a moving light's reflection follows it a frame or two behind, softly. Its first frame, and
+     *   every frame after the history starts anew, is the blur alone. The history starts anew on a camera cut
      *   (temporal_reset, or a view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET for its half: with any upscaler), a new render
-     *   size, a change of the views or of their halves, and after a frame without the flag or without SSR; renders into
-     *   targets neither read nor write the window's, nor keep one.
+     *   size, a change of the views or of their halves, and after a frame without the flag or without SSR; renders
+     *   into targets neither read nor write the window's, nor keep one.
      * - Every pixel that reflects takes it from the four half-size texels round it, weighted by how near each lies to
      *   the pixel's own surface (where the pixel's flat plane, the ground's or a wall's, meets the camera's ray through
      *   the texel) and by class (the ground, walls and ceilings keep apart where they meet, and two walls whose

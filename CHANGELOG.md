@@ -6,6 +6,128 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.22.0: the reflections' temporal filter (RFC 0021 phase 2)
+
+On `feature/0.22.0-ssr-temporal` (from `rfc/0021-phase2`, itself master `93fd744c`, v0.20.0, and the RFC's documents; it
+merges after 0.21.0), asked for by Be The Bullet Hell v2: its test of 0.20.0 found red and gold blocks sparkling in wet
+ground under the kaiju's effects with `BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION`, so its Reflections Auto stayed Full
+(RFC 0021's decision 5); RFC 0021 phase 2 (`docs/rfc/0021-phase2.md`) measured why and v2 took its recommendation on all
+11 questions. The half flag's reflections change (by design, below); a frame without the flag runs the passes and
+pipelines 0.20.0 ran, makes what it made, waits where it waited and draws the same bytes. Shaders: rebuild them; 110 are
+built, as in 0.20.0: `production_ssr_temporal.frag` replaces `production_ssr_denoise.frag` in `CMakeLists.txt`'s list
+(v2 copies the list), and `production_ssr_trace.frag` and `production_ssr_upsample.frag` change bytes. Rust bindings:
+regenerate for the new macro.
+
+#### Added
+- **The temporal filter** (`production_ssr_temporal.frag`, `production_ssao_resolve.frag.hlsl` with `BTBH_SSR_PASS` 2,
+  in 0.20.0's denoise's place): each traced half-size texel takes the denoise's 3 x 3 (tent, depth within 2 %, class),
+  each tap also weighed by `1 / (1 + luma)` so that one ray's bright hit doesn't spread; then, with a history, the
+  block's centre at its plane depth is reprojected with the frame before's view-projection as drawn (FSR 3's jitter
+  in it), the history's four texels there count where they traced, lie on the view's own half, are finite (tested on
+  their bits) and hold a plane depth within 3 % plus 0.05 of the point's then; their mean, clamped to the 3 x 3's YCoCg
+  mean plus or minus one deviation, keeps 7/8 of the result (less where only part of the four count). Fixed (RFC 0021
+  phase 2's decision 3): no knob.
+- **The history:** two half-size RGBA16F targets written by turns (one more than 0.20.0's). Each view takes its half's
+  where the frame before drew the same views on the same halves and ran the passes to the end; it starts anew on
+  `temporal_reset`, on a view's `BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET` (its half alone), with any upscaler; at a new render
+  size; after a frame without the flag or without SSR. Renders into targets (`render_to_target`, target views) run in a
+  runtime of their own: they neither read nor write the window's history, and keep none of their own.
+- **The class target:** the trace writes each block's class (its averaged, snapped normal, itself, in RGBA16F) beside
+  its colour, a second colour target of its pass; the filter and the upsample read it (the upsample's four in three
+  gathers) instead of reading the render-size normals at the blocks' corners, normalizing and snapping them: the
+  ground's and a ceiling's class exactly, a wall's heading within 5e-4 radians.
+- `BTBH_GPU_SCENE_HAS_SSR_HALF_TEMPORAL` (since 0.22.0).
+- **Tests:** `btbh_gpu_scene_ssr_half_smoke` checks the history in play and each reset path to the byte, renders into
+  targets leaving it alone, no history tap across the line of a moving split, trails, NaN and infinite history texels,
+  the resolve's target not made, and the sparkle under FSR 3 against full resolution's (each fails on a mutant filter:
+  no history, no view test, no clamp, no finite test); `BTBH_SSR_HALF_SMOKE_ONLY` runs those alone. The frame bench's
+  RFC 0021 phase 2 scene (`+kaiju +night +rain +close +pan`), its dump sequences (`BTBH_FRAME_BENCH_DUMP_SEQ`, `_CROP`),
+  and `tools/frame_bench_flicker.py`, the sparkle measure.
+
+#### Changed
+- **What the half flag draws** (0.20.0's frames with the flag, exactly):
+  - The first frame with it, and every frame after the history starts anew, is 0.20.0's but for the denoise's taps
+    weighed by their brightness (on the smoke's street the reflections' energy is 0.980-0.999 of full resolution's,
+    0.20.0's 0.986-1.013; the reference scene's 4 x 4 blocks err by 1.83 levels on average, 0.20.0's 1.84), the trace's
+    march stepping in clip space (the same points to rounding) and the classes read through the class target (the same
+    to its rounding).
+  - Every later frame blends its history: on a still camera with no motion it settles on that frame; with motion,
+    jitter or moving lights it evens the reflections out over the frames, and a moving light's reflection follows it a
+    frame or two behind (on the smoke, 4 frames after a bright box moved 0.09 % of the pixels are more than 4 levels
+    off a frame without history, 6 at most; 6 frames after, 0.025 %).
+  - Memory, at a 2560 x 1440 render: the half-size targets are 29.5 MB (four RGBA16F: the trace's, two for the
+    history, the classes; 0.20.0's two, 14.7 MB); `ssao_resolved_texture` (29.5 MB) isn't made by a frame or a prewarm
+    with the flag and SSR and no occlusion (the SSAO or the cascades' contact AO), which never writes it, so v2's
+    setting holds 14.7 MB less than with 0.20.0. A frame that needs it makes it (named by the lazy creation log); a
+    frame without the flag makes it where 0.20.0 did.
+- `temporal_reset` and `BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET` also reset the half-size reflections' history (the view flag
+  meant nothing before: RFC 0014 reserved it for FSR 3 over two views).
+- `btbh_gpu_window_scene_ssr_half_textures` (internal, the smokes') gives the four half-size targets and which history
+  the last frame wrote; `btbh_gpu_window_scene_ssao_resolved_texture` is new.
+
+#### Known
+- **Not run on Metal:** the shaders build to MSL; the Mac session's `check.sh` and the smoke are to run them (the
+  filter's bit tests, the trace's second target, the upsample's gathers of the class target).
+- **Moving reflectors:** the history is reprojected by the camera alone (a reflector's surface is taken as still): a
+  moving glossy object's reflection leans on the clamp. v2's reflectors (the ground, the water, the glass) don't move.
+- **The reflected point's parallax** under a moving camera is left to the clamp (the history moves with the surface,
+  not with the reflected image): a little softer while the camera moves.
+- **The luma weighting dims** a speckled reflection's brightest dots: on the still city in the rain the reflections'
+  energy is 0.90 of full resolution's (0.20.0's 0.99); in the kaiju scenes it is 0.997-1.006 (0.20.0's 1.08-1.16, too
+  bright).
+- **0.20.0's Known** stands for the trace and the upsample (holes, thin things, creases, the classes by the line between
+  views and at a target view's rect, beyond 60,000 units, orthographic thickness).
+
+#### Measured
+On `feature/0.22.0-ssr-temporal` (Windows, Vulkan, RTX 3070 Ti):
+- **Checks:** `check.ps1` 59/59 (110 shaders, SPIR-V and MSL; headers C11 and C++17), the Swift suite 306 tests (2
+  skipped, 0 failures); clang 19.1.5 `-Wall -Wextra -Wpedantic -Werror`, natively and with `__APPLE__`, on the touched
+  tests (the SSR half smoke, the frame bench; the flags smoke and the order test too): clean.
+- **Identity against 0.20.0** (this worktree's build of `93fd744c`): the image smokes in the four modes (plain, shared
+  meshes, no runs, runs verified), the same four through `present_views`, plain and verify with the cost log and its
+  pass frames, plain and verify with `BTBH_SMOKE_SSR_HALF=1` (the flag with SSR off): 421 images each, 0 px different,
+  0 run-verify mismatches, 54 cost lines and 8 pass frames as before. The views smoke in the four modes, the HDR,
+  distortion, cover, volumes, prepass and SSR half smokes pass.
+- **Shader bytes against 0.20.0:** 107 of the 110 shaders compile to the same SPIR-V, MSL and reflection JSON (the
+  resolve's included), but for FSR 3's three MSL files that differ from build to build; `production_ssr_trace.frag` and
+  `production_ssr_upsample.frag` change in all three forms (the trace's second output; the upsample reads slot 0);
+  `production_ssr_temporal.frag` is new and `production_ssr_denoise.frag` gone.
+- **The sparkle** (the frame bench's dump sequences, `tools/frame_bench_flicker.py`: 24 frames, the reflecting pixels
+  full resolution's; the reflection term's second difference over 8 levels, its 8 x 8 blocks' over 2 levels, and RFC
+  0021's frame-to-frame share over 8 levels; 0.20.0 through the RFC experiment's bench, the same scenes, and its
+  shaders; full resolution's numbers come out the same from both binaries):
+
+  | Scene (`none+wet+smooth+glass+kaiju+night+rain+close` but the city) | Full | 0.20.0's half | **0.22.0's half** |
+  | --- | --- | --- | --- |
+  | 4K High (FSR 3), the effects moving | 15.0 % / 22.5 % | 17.7 % / 27.7 % | **14.1 % / 21.2 %** |
+  | 4K High, the camera panning | 25.4 % / 29.0 % | 22.7 % / 36.1 % | **15.9 % / 26.1 %** |
+  | Native 4K (FSR 3 at scale 1) | 15.6 % / 22.2 % | 18.5 % / 27.1 % | **14.4 % / 21.4 %** |
+  | Deck preset (FSR 1, no jitter) | 19.4 % / 26.2 % | 17.0 % / 29.7 % | **10.8 % / 20.4 %** |
+  | The city in the rain at 4K High, still (frame to frame over 8) | 0.17 % | 0.79 % | **0.21 %** |
+
+  The reflections' energy is full resolution's within 1 % in the kaiju scenes (0.20.0's 8-16 % too bright), 0.90 of it
+  on the still city (0.20.0's 0.99: the luma weighting dims a speckled reflection's brightest dots); their 6 x 6 blocks
+  err against full resolution's by 2.1-4.6 levels (0.20.0's 2.4-6.1).
+- **The cost** (the `ssr` step, cost log pass frames, 40 rounds of 8 frames interleaved, 2026-11-29 under the perf lock,
+  before each run the GPU idle and no game or other agent's build or test running, the CPU at 0-100 % with v2's CPU-only
+  jobs, at 97-100 % for six of the Deck preset's seven runs; medians; the 10th-90th percentiles are in
+  `docs/rfc/0021-phase2.md`'s "Phase 2 as built"):
+
+  | ms: full / 0.20.0's half / **0.22.0's half** | 4K High (FSR 3) | 4K, FSR 3 at scale 1 | 4K, no upscaler | Deck preset |
+  | --- | --- | --- | --- | --- |
+  | Kaiju scene | 0.628 / 0.489 / **0.499** | 1.460 / 1.062 / **1.110** | 1.383 / 1.054 / **1.066** | 0.114 / 0.099 / **0.103** |
+  | Kaiju scene, split | 0.627 / - / **0.486** | 1.456 / - / **1.084** | 1.460 / - / **1.103** | 0.117 / - / **0.113** |
+  | City | 0.901 / 0.503 / **0.532** | 1.920 / 1.053 / **1.131** | 1.794 / 1.015 / **1.074** | 0.168 / 0.127 / **0.127** |
+  | City, split | 0.772 / 0.468 / **0.474** | 1.691 / 0.954 / **0.984** | 1.657 / 0.964 / **0.980** | 0.162 / 0.112 / **0.117** |
+
+  (The split kaiju scene has no 0.20.0 figure: its close cameras are newer than the experiment's bench.) So at 4K High
+  half resolution saves 0.13 ms (21 %) of `ssr` on the kaiju scene and 0.37 ms (41 %) in the city against full
+  (0.20.0's: 0.14 and 0.41), and the filter with the two cuts costs 0.006-0.029 ms over 0.20.0's half there, 0.030-0.078
+  at native 4K under FSR 3, 0.012-0.059 without an upscaler. At the Deck preset (v2 keeps SSR off there) half saves
+  0.004-0.011 ms on the kaiju scene and 0.041-0.045 in the city, and the filter's 0-0.005 ms over 0.20.0's half is
+  not resolved: full resolution, whose shaders are the same, differs by up to 0.008 there between the two binaries'
+  runs (by up to 0.036 at the 4K sizes).
+
 ## [0.20.0] — 2026-11-29
 
 0.20.0: three opt-in features from Be The Bullet Hell v2's order of renderer work, and the Mac's fixes.
