@@ -1090,8 +1090,11 @@ void btbh_gpu_window_frame_context_fill(
     frame_context->hdr_paper_white_nits = window->hdr_frame_paper_white;
     frame_context->hdr_linear_scale = window->hdr_frame_linear_scale;
     frame_context->hdr_knee_override = window->hdr_knee_override;
-    frame_context->hdr_shoulder_scale =
-        window->hdr_shoulder_scale > 0.0f ? window->hdr_shoulder_scale : BTBH_HDR_SHOULDER_SCALE;
+    frame_context->hdr_shoulder_override = window->hdr_shoulder_override;
+    /* (0.21.0: the host's highlight controls, latched with the ratio.) */
+    frame_context->hdr_highlight_knee = window->hdr_frame_highlight_knee;
+    frame_context->hdr_highlight_shoulder = window->hdr_frame_highlight_shoulder;
+    frame_context->hdr_highlight_saturation = window->hdr_frame_highlight_saturation;
 }
 
 /* The texture the frame's screen passes draw into: the swapchain image, or with a readback requested the presented

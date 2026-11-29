@@ -9,7 +9,7 @@ extern "C" {
 
 /* The version of this API (semver, COORDINATION.md); release tags are v<major>.<minor>.<patch>. */
 #define BTBH_GPU_VERSION_MAJOR 0
-#define BTBH_GPU_VERSION_MINOR 20
+#define BTBH_GPU_VERSION_MINOR 21
 #define BTBH_GPU_VERSION_PATCH 0
 
 #define BTBH_GPU_DRIVER_NAME_CAPACITY 32u
@@ -1455,13 +1455,21 @@ enum {
      *   -inf: a host's -inf, or a negative product past -FLT_MAX (a vertex alpha times an instance alpha of about
      *   1.8e19 each). Nothing else in the scene shader discards a fragment of a batch that may be flagged (the cover's
      *   variants included).
-     * - Refused (the present and the prewarms fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the reason),
-     *   whether BTBH_GPU_SCENE_PREPASS is set or not: a batch the transparent or refraction pass draws
-     *   (transparency_enabled, a blend other than ALPHA, REFRACT); depth_compare other than BTBH_GPU_SCENE_DEPTH_LESS;
-     *   a stencil (anything but reference 0, compare ALWAYS, KEEP, KEEP, REPLACE); alpha_cutoff above 0; dug_by set;
-     *   the DISSOLVE or SHATTER surface (their vertices move and their fragments are cut); an animated model
-     *   (animation_library or animation_pose set: skinned). The cover's bits, world details and tables, the height
-     *   lift, billboards, KEEP_ORDER and every other opaque material may be flagged.
+     * - Refused by the presents (present_instances, _with_visibility, present_views, render_to_target and its _view
+     *   form fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the reason), whether BTBH_GPU_SCENE_PREPASS is
+     *   set or not: a batch the transparent or refraction pass draws (transparency_enabled, a blend other than ALPHA,
+     *   REFRACT); depth_compare other than BTBH_GPU_SCENE_DEPTH_LESS; a stencil (anything but reference 0, compare
+     *   ALWAYS, KEEP, KEEP, REPLACE); alpha_cutoff above 0; dug_by set; the DISSOLVE or SHATTER surface (their vertices
+     *   move and their fragments are cut); an animated model (animation_library or animation_pose set: skinned). The
+     *   cover's bits, world details and tables, the height lift, billboards, KEEP_ORDER and every other opaque material
+     *   may be flagged.
+     * - The prewarms don't refuse those (since 0.21.0, asked for by Be The Bullet Hell v2, whose templates carry the
+     *   bit by material across kinds; 0.20.0 refused them there too): btbh_gpu_window_scene_prewarm, _prewarm_views,
+     *   _prewarm_render_to_target and its _view form drop the bit from such a batch and prewarm it as without it, with
+     *   or without BTBH_GPU_SCENE_PREPASS. The asymmetry is on purpose: a present draws the batch it is given, and a
+     *   flagged batch the prepass can't draw fails loudly there (RFC 0016's decision 5: refused, not ignored); a
+     *   prewarm only makes pipelines, and the only present that can draw such a batch draws it without the bit, so its
+     *   unflagged pipelines are the ones a frame needs. Everything else a prewarm refuses stays refused.
      * - Runs: a flagged batch and an unflagged one otherwise the same continue one run in the shadow pass and the
      *   cascades' material source; the opaque pass parts them while the prepass runs (not with
      *   BTBH_GPU_SCENE_PREPASS=0, whose runs are a frame's without the bit).
@@ -1476,7 +1484,9 @@ enum {
      *   flagged batch, the depth-only pipeline of its vertex shader and cull mode (at most 12) and, instead of its LESS
      *   opaque pipelines, LESS_EQUAL ones without depth writes (a set of their own: at most 576, as the frames' settings
      *   ask; the lazy creation log names them "depth=le", where an ordinary LESS_EQUAL one is "depth=le+w"), so a
-     *   prewarmed frame makes nothing.
+     *   prewarmed frame makes nothing. A frame that draws the batch's kind without the bit too needs its LESS
+     *   pipelines as well: BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS in the post's prewarm_flags (since 0.21.0)
+     *   makes them from the same flagged template.
      * - BTBH_GPU_SCENE_PREPASS=0 (read once a present or prewarm; for measuring, as v2's A/B without a rebuild): the bit
      *   is checked, then ignored, and every batch draws byte for byte as without it.
      * - BTBH_DEBUG_PREPASS=1 (read once a present; the hole finder for a platform's captures): a frame that draws a
@@ -1490,7 +1500,10 @@ enum {
      *   the opaque pass covers a pixel the prepass didn't (a flagged piece's edge on a platform that doesn't hold the
      *   position invariant), a farther surface drawn after it shows through the edge without the variable (erosion:
      *   never magenta) and doesn't with it. So a pixel that differs between a frame with BTBH_DEBUG_PREPASS=2 and the
-     *   same frame without it is erosion.
+     *   same frame without it is erosion, when the frame itself comes out the same run to run: compare frames with
+     *   SMAA at render scale 1 (byte-exact run to run), not FSR 3's (not deterministic at 4K run to run, even without
+     *   its jitter), after a control pair without the variable shows no difference, at a few camera positions (a still
+     *   frame tests each edge at one sub-pixel phase); RFC 0016's "Phase 1 as built", item 12, has the procedure.
      * - A frame with no flagged batch the views let in draws no prepass, and is byte for byte as before. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS = 1u << 4
 };
@@ -1498,6 +1511,9 @@ enum {
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS and BTBHGPUSceneReport.draw_call_count exist (RFC 0016, since
    0.20.0). */
 #define BTBH_GPU_SCENE_HAS_DEPTH_PREPASS 1
+/* Defined when the prewarms drop BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS from a batch the prepass can't draw, and
+   prewarm it as without the bit, where 0.20.0 refused it (since 0.21.0; the presents still refuse it). */
+#define BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS 1
 
 /* Defined when BTBHGPUSceneGeometryBatch.flags2 and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK exist (since
    0.12.0). */
@@ -1878,7 +1894,16 @@ typedef struct BTBHGPUScenePost {
     float temporal_meters_per_unit;
     float temporal_reactive_scale;
     uint8_t temporal_reset;
-    uint8_t temporal_reserved[3];
+    /* BTBH_GPU_SCENE_PREWARM_* bits (since 0.21.0, asked for by Be The Bullet Hell v2; in the byte that was
+     * temporal_reserved[0], so the struct keeps its size and every other field its place): options of the prewarm
+     * calls (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its _view form), read once a
+     * call. Presents and renders into targets ignore the byte, so a host may pass one post to both. 0 prewarms as
+     * before; a bit the prewarm doesn't know fails it with BTBH_GPU_INVALID_ARGUMENT, naming the field. A renderer
+     * before 0.21.0 ignores the byte (it was reserved, never read): check BTBH_GPU_SCENE_HAS_PREWARM_FLAGS. A host
+     * that fills the post field by field without zeroing it must now set this byte to 0 before a prewarm: 0.20.0 never
+     * read it, so a leftover value passed unnoticed, where now bits 1-7 refuse the prewarm and bit 0 adds pipelines. */
+    uint8_t prewarm_flags;
+    uint8_t temporal_reserved[2];
     /* Render-only world curvature: x the signed curvature (1 / radius in world units; positive bends
      * the ground down around the centre like a small planet, negative compresses distance like a
      * hyperbolic plane, 0 draws the world flat), y and z the world x and z it bends around. Gameplay,
@@ -2033,7 +2058,9 @@ enum {
      * - The SSAO's resolve (production_ssao_resolve.frag) then runs only with the SSAO (ssao_enabled 1, or the
      *   cascades' contact AO): it lays the occlusion and marches nothing, and the reflections are added over its
      *   result; otherwise it doesn't run and they are added over the opaque scene, before the transparent pass, as
-     *   always. The cost log's pass frames time all three passes in their ssr step (ssr_ms), with that resolve.
+     *   always. The cost log times all three passes, with that resolve, as ssr_ms: in its pass frames' ssr step and
+     *   (since 0.21.0) in its split frames' ssr group, which hold the same passes (before 0.21.0 a split frame timed
+     *   them in its ssao group, with the occlusion).
      * - Scene views (RFC 0014): each view traces and takes up its own half; no colour or depth read crosses the line
      *   between them (a block's class, its averaged normal, may take in the other view's by the line), the fade by the
      *   line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a render pixel of the line take none (those
@@ -2059,6 +2086,25 @@ enum {
 #define BTBH_GPU_SCENE_HAS_SSR_FACING_HITS 1
 /* Defined when BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION exists (RFC 0021, since 0.20.0). */
 #define BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION 1
+
+/* BTBHGPUScenePost.prewarm_flags (since 0.21.0): options of the prewarm calls, which presents ignore. */
+enum {
+    /* RFC 0016 (asked for by Be The Bullet Hell v2, which draws some kinds both with and without
+     * BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS: by preset, or on some draws of a kind): for every batch with the bit
+     * that the prepass can draw, the prewarm also makes the pipelines the batch draws with without the bit (its LESS
+     * opaque pipelines, as for the same batch unflagged), beside the depth-only pipeline and the LESS_EQUAL ones
+     * without depth writes that it makes for the bit anyway. So one flagged template covers its kind drawn both ways:
+     * a present that draws it with the bit, without it, or both in one frame makes nothing. prewarm_created_count
+     * counts the extra pipelines (0 where they exist already). Without the flag a flagged template makes the prepass's
+     * pipelines alone, as in 0.20.0. A batch without the bit, and one whose bit the prewarm drops (one the prepass
+     * can't draw: see BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS), is prewarmed as without the flag. With
+     * BTBH_GPU_SCENE_PREPASS=0 (the bit ignored) a flagged batch's pipelines are its unflagged ones, flag or not. */
+    BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS = 1u << 0
+    /* (Bit 1 and up: refused by the prewarms.) */
+};
+
+/* Defined when BTBHGPUScenePost.prewarm_flags and BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS exist (since 0.21.0). */
+#define BTBH_GPU_SCENE_HAS_PREWARM_FLAGS 1
 
 typedef struct BTBHGPUSceneReport {
     BTBHGPUResult result;
@@ -2214,7 +2260,8 @@ BTBHGPUResult btbh_gpu_window_poll_events(
 /* HDR output (RFC 0017, since 0.17.0, asked for by Be The Bullet Hell v2). A window is SDR until the host turns HDR on
    with btbh_gpu_window_set_hdr; its SDR frames are as before, byte for byte. In HDR:
    - the scene is tone mapped and graded exactly as in SDR, then highlights above the tone map's knee are lifted toward
-     the peak, keeping their SDR hue;
+     the peak, keeping their SDR hue (since 0.21.0 the host sets the knee, the shoulder and how much of the scene's own
+     colour a highlight takes: BTBHGPUWindowHDRSettings' highlight controls);
    - the SDR range of the picture and the canvas (the UI) show at paper white;
    - the swapchain is HDR10 (BT.2020, PQ) or extended linear (scRGB; EDR on Apple). The renderer picks: HDR10 first,
      extended linear first on Apple.
@@ -2248,7 +2295,12 @@ typedef enum BTBHGPUHDRFallback {
     BTBH_GPU_HDR_FALLBACK_PENDING = 5         /* AUTO: waiting for the next frame's start to switch */
 } BTBHGPUHDRFallback;
 
-/* 32 bytes on 64-bit: mode 0, composition 1, flags 2, paper_white_nits 4, peak_nits 8, reserved 12. */
+/* 32 bytes on 64-bit: mode 0, composition 1, flags 2, paper_white_nits 4, peak_nits 8, highlight_knee 12,
+   highlight_shoulder 16, highlight_saturation 20, reserved 24.
+   Match SDR: peak_nits equal to paper_white_nits gives P = 1 exactly (the peak over paper white). The highlight gain is
+   then 1 everywhere and, with highlight_saturation 0, HDR shows the SDR picture as an SDR display at paper white would
+   (the SDR frame's values, without its 8-bit dither). No other setting is needed. (With highlight_saturation above 0
+   highlights still take the scene's colour at P = 1, under paper white.) */
 typedef struct BTBHGPUWindowHDRSettings {
     uint8_t mode;               /* BTBHGPUHDRMode */
     /* 0: the renderer's pick (HDR10, then extended linear; extended linear first on Apple). Else
@@ -2257,14 +2309,67 @@ typedef struct BTBHGPUWindowHDRSettings {
     uint16_t flags;             /* 0 */
     /* The UI's and the SDR picture's white. 0: BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS. Clamped to 80..1000. */
     float paper_white_nits;
-    /* The brightest highlight. 0: the display's reported peak when it is above paper white, else
-       BTBH_GPU_HDR_DEFAULT_PEAK_NITS. Clamped to paper_white_nits..10000. */
+    /* The brightest highlight. 0, the automatic peak (since 0.21.0): the display's reported peak
+       (BTBHGPUWindowHDRState.display_peak_nits) when it is above paper white, at most BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS;
+       but under Wine/Proton a reported BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS (within 2 nits) is gamescope's fallback
+       for a display whose EDID gives no peak (the TV is told 799), and gives BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS;
+       on Apple, where SDL reports the EDR headroom and no peak in nits, the headroom times paper white, at most
+       BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS (BTBH_GPU_HDR_PEAK_EDR); with no peak reported above paper white,
+       BTBH_GPU_HDR_DEFAULT_PEAK_NITS. BTBHGPUWindowHDRState.peak_source says which. (Before 0.21.0 the reported peak
+       was taken uncapped, and Apple took 1000.) Clamped to paper_white_nits..10000. */
     float peak_nits;
-    uint32_t reserved[5];       /* 0 */
+    /* The highlight controls (since 0.21.0, RFC 0017 phase 2, BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS; 0.17.0 to 0.20.x
+       refuse them unless 0). They are in heat units: the scene's exposed largest channel (exposure times the largest of
+       red, green and blue, before the tone map: BTBHGPUScenePost.bloom_threshold's units). Like the nits, a change takes
+       effect from the next frame, with no switch and no wait. Each is refused when not finite or below 0.
+       - highlight_knee: where highlights start to rise above the SDR picture. 0: the tone mapper's own knee (0.80 for
+         PBR Neutral, 0.476 for ACES, from the white point for Reinhard). Clamped to 0.05..1000.
+       - highlight_shoulder: tau, the heat past the knee where the lift reaches half its way to the peak. 0:
+         BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE times the knee in use (since 0.21.0; 4 before). Clamped to 0.05..10000.
+       - highlight_saturation: 0 keeps the SDR picture's colour in highlights (its shoulder's desaturation: a lifted
+         highlight is a brighter, paler SDR colour, as before 0.21.0); 1 moves a highlight's colour toward the scene's
+         own hue and saturation as it rises (the weight is 0 at the knee and grows with the lift), keeping its
+         brightness; between, a share of that. A colour that would pass the peak gives up saturation to fit under it,
+         so the hottest cores still go white. Above 1 is taken as 1.
+       The debug switches BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER and BTBH_GPU_HDR_HSAT win over the knee, shoulder
+       and saturation (BTBH_GPU_HDR_OVERRIDE_TONE). The state reports the values in use. */
+    float highlight_knee;
+    float highlight_shoulder;
+    float highlight_saturation;
+    uint32_t reserved[2];       /* 0 */
 } BTBHGPUWindowHDRSettings;
 
 #define BTBH_GPU_HDR_DEFAULT_PAPER_WHITE_NITS 203.0f
 #define BTBH_GPU_HDR_DEFAULT_PEAK_NITS 1000.0f
+/* The automatic peak (peak_nits 0, since 0.21.0): the reported peak, at most this; under Wine a reported 1499 (within
+   2 nits), gamescope's EDID fallback, gives BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS. */
+#define BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS 1000.0f
+#define BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS 1499.0f
+#define BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS 800.0f
+/* The default shoulder over the knee (highlight_shoulder 0, since 0.21.0; it was 4). */
+#define BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE 8.0f
+
+/* Where BTBHGPUWindowHDRState.peak_nits comes from (BTBHGPUWindowHDRState.peak_source, since 0.21.0). */
+typedef enum BTBHGPUHDRPeakSource {
+    BTBH_GPU_HDR_PEAK_SETTING = 0,        /* the settings' peak_nits, or BTBH_GPU_HDR_NITS */
+    /* peak_nits 0: the display's reported peak (display_peak_nits), at most BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS. */
+    BTBH_GPU_HDR_PEAK_REPORTED = 1,
+    /* peak_nits 0, and no peak reported above paper white: BTBH_GPU_HDR_DEFAULT_PEAK_NITS. */
+    BTBH_GPU_HDR_PEAK_DEFAULT = 2,
+    /* peak_nits 0, under Wine/Proton, and the reported peak is gamescope's EDID fallback (1499: the display's EDID
+       gives none, and the TV is told 799): BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS. Show it as "not reported". */
+    BTBH_GPU_HDR_PEAK_WINE_FALLBACK = 3,
+    /* peak_nits 0, on Apple (relative_luminance 1), where SDL reports the display's EDR headroom (hdr_headroom: how far
+       above the system's SDR white it goes) and no peak in nits (display_peak_nits stays 0): headroom times paper white
+       (paper white is the system's SDR white there), at most BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS. Since 0.21.0's Mac check.
+       P is what it was before, when the default 1000 was capped at the headroom; now peak_nits says what is used.
+       macOS moves the headroom with the display's brightness, and the peak follows: the renderer reads SDL's value
+       whenever it asks SDL again (a set_hdr that switches, btbh_gpu_window_hdr_state, an SDL HDR or display event, and
+       AUTO's frame-start re-check once a second), and a change takes effect like a nits change, from the next frame.
+       SDL 3.4.2 refreshes that value on macOS's screen-parameter notifications (and reports the current headroom when it
+       is above 1, else the potential one). */
+    BTBH_GPU_HDR_PEAK_EDR = 4
+} BTBHGPUHDRPeakSource;
 
 /* What made the state's latest change, its serial (BTBHGPUWindowHDRState.change_cause, since 0.19.1). */
 typedef enum BTBHGPUHDRChangeCause {
@@ -2295,17 +2400,23 @@ enum {
     /* BTBH_GPU_HDR_NITS sets paper white and peak: the host's nits don't take effect. */
     BTBH_GPU_HDR_OVERRIDE_NITS = 1u << 1,
     /* BTBH_GPU_HDR_SIMULATE runs the HDR path with the real swapchain left SDR: the screen shows SDR. */
-    BTBH_GPU_HDR_OVERRIDE_SIMULATE = 1u << 2
+    BTBH_GPU_HDR_OVERRIDE_SIMULATE = 1u << 2,
+    /* Since 0.21.0: BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER or BTBH_GPU_HDR_HSAT sets the highlight knee, shoulder or
+       saturation: the host's highlight_knee, highlight_shoulder or highlight_saturation (whichever a switch sets)
+       doesn't take effect. */
+    BTBH_GPU_HDR_OVERRIDE_TONE = 1u << 3
 };
 
 /* What the window can do and is doing. 224 bytes on 64-bit: serial 0, composition 4, swapchain_format 8,
    frame_format 12, target_format 16, mode 20, active 21, available 22, os_hdr_enabled 23, supported 24, under_wine 28,
    relative_luminance 29, metadata_set 30, fallback 31, sdr_white_level 32, hdr_headroom 36, display_sdr_white_nits 40,
    display_peak_nits 44, paper_white_nits 48, peak_nits 52, highlight_ratio 56, switch_count 60,
-   last_switch_milliseconds 64, display_id 72, change_cause 76, overrides 77, change_reserved 78, reserved 80,
-   message 96. */
+   last_switch_milliseconds 64, display_id 72, change_cause 76, overrides 77, peak_source 78, change_reserved 79,
+   highlight_knee 80, highlight_shoulder 84, highlight_saturation 88, reserved 92, message 96. */
 typedef struct BTBHGPUWindowHDRState {
-    uint32_t serial;                           /* from 1; changes whenever anything below changes, when seen */
+    /* From 1; changes whenever anything below changes, when seen. One exception (since 0.21.0): highlight_knee and
+       highlight_shoulder, when they follow the scene's tone mapper, change with it without a new serial. */
+    uint32_t serial;
     BTBHGPUSwapchainComposition composition;   /* in use: SDR, or one of the HDR compositions */
     BTBHGPUTextureFormat swapchain_format;     /* the swapchain image's (RGB10A2_UNORM or RGBA16_FLOAT in HDR) */
     /* What the window's scene ends in, the canvas's screen passes draw in, and captures are: the swapchain's in SDR,
@@ -2331,7 +2442,9 @@ typedef struct BTBHGPUWindowHDRState {
     float sdr_white_level;                     /* SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT (1.0 = 80 nits) */
     float hdr_headroom;                        /* SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT */
     float display_sdr_white_nits;              /* sdr_white_level * 80; 0 on Apple */
-    /* hdr_headroom * display_sdr_white_nits; 0 when the headroom is 1 (SDR, or not reported: Wine without DXVK_HDR). */
+    /* hdr_headroom * display_sdr_white_nits; 0 when the headroom is 1 (SDR, or not reported: Wine without DXVK_HDR), and
+       on Apple, where the nits are ratios (relative_luminance): there hdr_headroom says how far above paper white the
+       display goes, and the automatic peak comes from it (BTBH_GPU_HDR_PEAK_EDR). */
     float display_peak_nits;
     float paper_white_nits;                    /* in use (the settings', resolved and clamped) */
     float peak_nits;                           /* in use */
@@ -2346,8 +2459,20 @@ typedef struct BTBHGPUWindowHDRState {
     /* Since 0.19.1: BTBH_GPU_HDR_OVERRIDE_* bits, the debug switches in force (read at the claim); 0 without any. With
        BTBH_GPU_HDR_OVERRIDE_MODE an HDR option does nothing: show it as overridden. */
     uint8_t overrides;
-    uint8_t change_reserved[2];
-    uint32_t reserved[4];
+    /* Since 0.21.0, in what was change_reserved[0]: where peak_nits comes from (BTBHGPUHDRPeakSource). */
+    uint8_t peak_source;
+    uint8_t change_reserved[1];
+    /* Since 0.21.0 (BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS), in what were the first three reserved words: the highlight
+       knee and shoulder (tau) in use, in heat units, and the highlight saturation in use (the settings', resolved and
+       clamped, or the debug switches'). Like the nits they are the next frame's. A knee from the tone mapper (the
+       settings' highlight_knee 0, or BTBH_GPU_HDR_KNEE) is the one for the tone mapper of the window's latest scene
+       present (taken when that present returns); before any, it is 0, and so is a default shoulder (8 times that
+       knee). These follow the scene's tone mapper without a new serial; anything else in them changes only through
+       set_hdr. */
+    float highlight_knee;
+    float highlight_shoulder;
+    float highlight_saturation;
+    uint32_t reserved[1];
     char message[128];                         /* the last refusal or fallback, in words; empty otherwise */
 } BTBHGPUWindowHDRState;
 
@@ -2365,17 +2490,20 @@ BTBHGPUResult btbh_gpu_window_hdr_state(
      the encode and fold passes and the canvas's screen pipelines (once a present has given the renderer its shader
      paths), so that the next frame makes little: call btbh_gpu_window_scene_prewarm after it for the scene's HDR post
      pipelines and its targets at the render size (while HDR is on, that prewarm makes the passes above too).
-   - A change of nits only takes effect from the next frame, with no wait: a calibration screen can call it every
-     frame. A frame pending keeps the numbers it started with (its gain, its encode and its fold agree). It takes a new
-     serial but doesn't raise BTBHGPUPlatformSnapshot.hdr_changed.
+   - A change of nits, or (since 0.21.0) of the highlight controls, only takes effect from the next frame, with no
+     wait: a calibration screen can call it every frame. A frame pending keeps the numbers it started with (its gain,
+     its encode and its fold agree). It takes a new serial but doesn't raise BTBHGPUPlatformSnapshot.hdr_changed.
    - Returns BTBH_GPU_OK when the settings are taken, even when HDR could not become active: state->active is then 0,
      state->fallback and state->message say why, and the window is SDR and works.
    - Refused with BTBH_GPU_INVALID_ARGUMENT, nothing taken, `state` filled with the current state where it can be:
      NULL window, settings or state; a window not claimed; a mode above 2; a composition not 0, 2 or 3; non-zero flags
-     or reserved words; nits that aren't finite or are below 0; a mode or composition change while a frame is pending
-     (a scene presented, its canvas not yet), with message "A frame is pending: switch HDR between frames".
+     or reserved words; nits or (since 0.21.0) highlight controls that aren't finite or are below 0; a mode or
+     composition change while a frame is pending (a scene presented, its canvas not yet), with message "A frame is
+     pending: switch HDR between frames".
    The debug switch BTBH_GPU_HDR (off, auto, force, hdr10, scrgb) overrides the mode and composition the host asks for;
-   BTBH_GPU_HDR_NITS=<paper>,<peak> the nits. */
+   BTBH_GPU_HDR_NITS=<paper>,<peak> the nits; BTBH_GPU_HDR_KNEE=<k> (the tone mapper's curve output where highlights
+   start, 0 < k < 1) and BTBH_GPU_HDR_SHOULDER=<s> (tau as s times the knee) the knee and shoulder;
+   BTBH_GPU_HDR_HSAT=<s> (0..1) the highlight saturation (since 0.21.0). */
 BTBHGPUResult btbh_gpu_window_set_hdr(
     BTBHGPUWindow *window,
     const BTBHGPUWindowHDRSettings *settings,
@@ -2385,11 +2513,15 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
    written (0 for NULL arguments). For the host's own log. With BTBH_GPU_HDR_LOG=1 the renderer prints the same line
    through SDL_Log at the claim and at every change; it prints a fall back to SDR the host didn't ask for (event lost or
    encode) always. One line of key=value fields: event, serial, cause and overrides (since 0.19.1: the state's
-   change_cause as claim, host, system, fallback or recheck; overrides as none, or mode, nits, simulate joined by
+   change_cause as claim, host, system, fallback or recheck; overrides as none, or mode, nits, simulate, tone joined by
    commas), gpu, wine, simulate, display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode,
-   composition, swapchain, colorspace, frame, target, paper, peak, P, metadata, fallback (with reason="..." when not
-   none), switch_ms. */
-#define BTBH_GPU_HDR_DESCRIBE_CAPACITY 512u
+   composition, swapchain, colorspace, frame, target, paper, peak, peak_source (since 0.21.0: setting, reported,
+   default, wine_fallback or edr), P, knee, tau and hsat (since 0.21.0: the state's highlight_knee, highlight_shoulder and
+   highlight_saturation; knee and tau read auto until the window's first scene present gives a tone mapper), metadata,
+   fallback (with reason="..." when not none), switch_ms. BTBH_GPU_HDR_DESCRIBE_CAPACITY holds the longest line (1024
+   since 0.21.0: with the new fields the Steam Machine's line passes 512 characters; it was 512, which now cuts the
+   tail). */
+#define BTBH_GPU_HDR_DESCRIBE_CAPACITY 1024u
 uint32_t btbh_gpu_window_hdr_describe(
     BTBHGPUWindow *window,
     char *buffer,
@@ -2399,6 +2531,10 @@ uint32_t btbh_gpu_window_hdr_describe(
 #define BTBH_GPU_HAS_HDR_OUTPUT 1
 /* Defined when BTBHGPUWindowHDRState has change_cause (BTBHGPUHDRChangeCause) and overrides (since 0.19.1). */
 #define BTBH_GPU_HAS_HDR_CHANGE_CAUSE 1
+/* Defined when BTBHGPUWindowHDRSettings has highlight_knee, highlight_shoulder and highlight_saturation,
+   BTBHGPUWindowHDRState reports them and peak_source, and peak_nits 0 is the automatic peak with its caps (since
+   0.21.0, RFC 0017 phase 2). */
+#define BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS 1
 /* The single-pad view: the snapshot of the roster's lowest occupied slot (see
  * BTBH_GPU_GAMEPAD_CAPACITY), all zeros without a pad. It falls over to the next pad when that one
  * leaves; btbh_gpu_window_gamepad_snapshot_at holds one pad per player. */
@@ -3092,13 +3228,17 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
      prewarm would have, and what nothing makes ahead.
    - Nothing is kept between runs: SDL 3.4 makes its Vulkan pipelines without a pipeline cache. The driver's own
      shader cache is what makes a later run's creations faster.
+   - Since 0.21.0 the post's prewarm_flags (BTBH_GPU_SCENE_PREWARM_*) are the call's options, which presents ignore,
+     and a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS that the prepass can't draw is prewarmed without the
+     bit instead of refused (the present still refuses it).
    Call it between frames. While a scene waits for its canvas it returns BTBH_GPU_INVALID_ARGUMENT and leaves the
-   frame as it was. Arguments the present would refuse, NULL paths, lighting, post or batches, batch_count 0 or a
-   size of 0 return BTBH_GPU_INVALID_ARGUMENT. A shader that can't be loaded, or a pipeline the device refuses,
-   returns the present's error with the path or SDL's message; what was made before it stays. On success the
-   report holds drawable_width/height, batch_count, prepared_geometry_count and upscale_mode (what the frames will
-   run: FSR 1 where FSR 3 is unavailable); its timings stay 0. Since 0.19.1 its prewarm_created_count says how many GPU
-   objects the call made (0: it covered nothing new). */
+   frame as it was. Arguments the present would refuse (but that flagged batch), NULL paths, lighting, post or
+   batches, batch_count 0, a size of 0 or a prewarm_flags bit it doesn't know return BTBH_GPU_INVALID_ARGUMENT. A
+   shader that can't be loaded, or a pipeline the device refuses, returns the present's error with the path or SDL's
+   message; what was made before it stays. On success the report holds drawable_width/height, batch_count,
+   prepared_geometry_count and upscale_mode (what the frames will run: FSR 1 where FSR 3 is unavailable); its timings
+   stay 0. Since 0.19.1 its prewarm_created_count says how many GPU objects the call made (0: it covered nothing
+   new). */
 BTBHGPUResult btbh_gpu_window_scene_prewarm(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,

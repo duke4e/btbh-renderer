@@ -6,6 +6,300 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-11-29
+
+0.21.0: HDR phase 2 from the owner's first Steam Machine run, and Be The Bullet Hell v2's asks after 0.20.0. **HDR**
+(RFC 0017): per window, the highlights' knee and shoulder in the exposed scene's units and an opt-in highlight
+saturation; the default shoulder widens to 8 times the knee; the automatic peak becomes 800 under Wine when the report
+is gamescope's 1499 fallback, the EDR headroom on Apple, and otherwise the report capped at 1000; `BTBH_GPU_HDR_HSAT`;
+the Machine procedure rewritten as the next run's capture steps. **v2's asks:** the prepass prewarm drops the bit where
+it can't apply and can make both variants (`BTBHGPUScenePost.prewarm_flags`, the old `temporal_reserved[0]`: zero it); a
+split frame's own `ssr` cost group; `check.sh`'s macOS deployment target. Only HDR pictures change for a host that sets
+nothing (the shoulder and the peak rule); SDR frames are byte for byte 0.20.0's. Shaders: rebuild them (110; four HDR
+variants change bytes).
+
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on the merged release: `check.ps1` 59/59, the Swift suite 306 tests
+(2 skipped, 0 failures), and identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs
+verified): 421 images a mode, 0 px different, 0 run-verify mismatches, the same through `present_views` with one view
+and with the cost log and its pass frames on; the views smoke passes in the four modes. The HDR smoke matches its CPU
+reference with and without a LUT, and with a shoulder of 4 the same peak gives 0.20.0's HDR frames byte for byte. HDR
+phase 2 had an independent review and two delta reviews (the CAS limiter now caps each channel), the small items one
+review; all findings are fixed.
+
+Be The Bullet Hell v2's test of the candidate (`5518bd2a`, then `ba4c30c4`, whose shaders are the same bytes; Windows,
+Vulkan, RTX 3070 Ti) passed, and v2 adopts it. With HDR off its frames match 0.20.0: no pipeline after frame 1, its
+pixel scenes within its noise, its replay matches, 1,442 tests, its doc tests, examples, UI tour and text check pass; no
+pipeline after frame 1 with the prepass everywhere either, or while HDR is toggled. Both prewarm changes work (one
+prepass template with `PREPASS_BOTH_VARIANTS` in place of its second templates), and its cost tool reads a split's
+`ssr_ms`. Highlight saturation costs nothing measurable in its scenes (post 2.795 ms with it, 2.796 without). The 8x
+shoulder is gentle there (pixels above twice paper white by day / night: 0.43 / 0.52 % at 0.20.0, 0.01 / 0.01 with its
+Highlights Normal); the owner's next Machine run judges it. v2 also found that two runs of one build can produce one of
+two pictures in the screen-space reflections, as 0.20.0 does; the renderer is looking into it. The Mac session's
+`tools/check.sh` passes 59 of 59 on Apple Silicon at `ba4c30c4`, the automatic peak on its EDR path included.
+
+### HDR phase 2
+
+On `feature/0.21.0-hdr-phase2` (from master `ac9457a9`, 0.19.1 with docs; it merges after 0.20.0), from Be The Bullet
+Hell v2's first Steam Machine run and v2's five decisions on the renderer's diagnosis (RFC 0017, "Phase 2 decisions"):
+per-window highlight controls in heat units, a default shoulder twice as wide, opt-in highlight saturation, and the
+automatic peak capped. SDR is untouched: every SDR frame is byte for byte 0.19.1's, no SDR shader changes a byte, and
+there are no new pipelines, passes or waits. HDR with the new fields at 0 changes in exactly two ways, both decided by
+v2 (see "Changed"). No struct changes size. Rust bindings: regenerate; see "Compatibility". Shaders: rebuild them (no
+new names; 4 HDR variants change bytes). An independent review found nothing high or medium; its low findings are
+fixed ("Review fixes").
+
+#### Changed (HDR pictures for hosts that set nothing)
+- **The default shoulder is 8 times the knee** (it was 4; `BTBH_GPU_HDR_DEFAULT_SHOULDER_SCALE`): with
+  `highlight_shoulder` 0 every lifted pixel rises half as fast past the knee. The gain at a heat `m` above the knee
+  `m_k` is `1 + (P - 1) t^2 / (1 + t^2)` with `t = (m - m_k) / (8 m_k)`. At P = 1000 / 203: PBR Neutral (knee 0.80)
+  gains 1.13 at heat 2 (1.48 before), 1.79 at 4 (2.96), 3.65 at 10 (4.50), 4.77 at 32 (4.89); ACES (knee 0.476) 1.07
+  at 1 (1.28), 2.81 at 4 (4.04), 4.70 at 16 (4.87). Pixels at or below the knee, and at P = 1 every pixel, are as
+  before. `BTBH_GPU_HDR_SHOULDER=4` gives phase 1's curve back.
+- **The automatic peak** (`peak_nits` 0) is the display's reported peak at most `BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS`
+  (1000); under Wine/Proton a report within 2 nits of 1499 (`BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS`: gamescope's
+  value for an EDID that gives no peak, while the TV is told 799) gives `BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS` (800),
+  logged once a window. Before: the reported peak uncapped. So P changes only where a display reports more than 1000
+  nits (now 1000), or under Wine reports 1499 (now 800; the owner's Machine: P 7.38 to 3.94 at paper 203). No report,
+  or one at or below paper white, still gives 1000; a report between paper white and 1000 is used as before. On Apple,
+  where SDL gives the EDR headroom and no peak in nits, the peak is the headroom times paper white, at most 1000
+  (`peak_source` `edr`): P is what it was (the default was capped at the headroom), only `peak_nits` and the source now
+  say what is used (below, "The Mac check").
+- Nothing else in an HDR frame changes: with the shoulder at 4 again (`BTBH_GPU_HDR_SHOULDER=4`) and the same peak,
+  0.21.0's HDR frames at saturation 0 equal master's byte for byte. Checked on the HDR smoke's scene in simulated HDR10
+  (the RGBA16F frame read back, heat in alpha), nine looks at P = 1 and 1000 / 203: ACES; PBR Neutral with the LUT;
+  with the LUT, CAS and tilt-shift; tilt-shift; SMAA; FXAA; FSR 1; bloom with the LUT; Reinhard with the LUT. With the
+  new default shoulder the P = 1 frames are still equal and the lifted pixels of the others differ, as above.
+
+#### Added
+- **Highlight controls** (`BTBH_GPU_HAS_HDR_HIGHLIGHT_CONTROLS`) in `BTBHGPUWindowHDRSettings`' reserved words, in heat
+  units (the scene's exposed largest channel, `bloom_threshold`'s units); 0.17.0 to 0.20.x refuse them unless 0:
+  - `highlight_knee` (offset 12): where highlights start to rise. 0: the tone mapper's own (0.80 PBR Neutral, 0.476
+    ACES). Clamped to 0.05..1000.
+  - `highlight_shoulder` (16): tau, the heat past the knee where the lift reaches half. 0: 8 times the knee in use.
+    Clamped to 0.05..10000.
+  - `highlight_saturation` (20): 0..1 (above 1 is 1). See below.
+  - `reserved` is `[2]` (24). Refused, with message "Highlight controls must be finite and not below 0": NaN, infinity,
+    below 0. A change takes effect like a nits change: the next frame, latched with P, no switch, no wait, a new serial,
+    no `hdr_changed`.
+  - `BTBH_GPU_HDR_KNEE` and `BTBH_GPU_HDR_SHOULDER` still win (the knee as a curve output, the shoulder as a multiple of
+    the knee), and the new **`BTBH_GPU_HDR_HSAT=<s>`** (0..1) wins over the saturation; each sets the new
+    **`BTBH_GPU_HDR_OVERRIDE_TONE`** (bit 3; the line's `overrides=` lists `tone`).
+- **Highlight saturation** ("method A", opt-in): a lifted pixel's colour moves toward the scene's own hue and
+  saturation by `w = sigma t^2 / (1 + t^2)` on the gain's own `t`, at the brightness phase 1 gives it: the SDR light's
+  unit-luminance colour blended with the hue-kept scene colour (`x / max(x)`, the host's saturation applied), times
+  the gain; a colour past the peak gives up saturation at the same luminance to fit under P (desaturate-to-fit), so the
+  hottest cores still go white. At the knee and at sigma 0 it is phase 1 exactly (its code path), and C1 at the knee.
+  Without a LUT it runs in the output pass and tilt-shift's; with one (PBR Neutral or ACES) the LUT pass blends,
+  grading the scene's colour by a second table sample, and writes the blend (it can pass 1 in RGBA16F) for the output
+  pass, which applies the gain and the fit. Reinhard's LUT input is the scene, so with Reinhard the output pass blends.
+  At P = 1 with saturation above 0 highlights still take the scene's colour, under paper white. A hue-kept colour of
+  luminance under 0.01 (a LUT that grades it to near black) fades the blend's weight out, so the highlight keeps its
+  SDR colour; with the LUT, CAS-HDR caps a channel at 1, or within its five taps' range where a tap passes 1 (both
+  below).
+- **The state reports what is in use** in what were its reserved words: `peak_source` (byte 78, a new
+  **`BTBHGPUHDRPeakSource`**: `SETTING`, `REPORTED`, `DEFAULT`, `WINE_FALLBACK`, `EDR`; `change_reserved` is `[1]` at
+  79),
+  `highlight_knee` (80), `highlight_shoulder` (84), `highlight_saturation` (88); `reserved` is `[1]` (92). A knee from
+  the tone mapper is the one for the window's latest scene present's tone mapper (0 before any, as is a default
+  shoulder); these follow the scene at once, without a new serial (the serial's one exception, which the header names).
+- **The HDR line** gains `peak_source=` after `peak=`, and `knee= tau= hsat=` after `P=` (`auto` for a knee or
+  shoulder waiting for a scene's tone mapper), before `metadata=`. **`BTBH_GPU_HDR_DESCRIBE_CAPACITY` is 1024** (it was
+  512): with the new fields the Machine's line is about 515 characters, which 512 would cut at `fallback=`.
+- **Match SDR** needs no API: `peak_nits` = `paper_white_nits` gives P = 1 exactly (with `highlight_saturation` 0, the
+  SDR picture at paper white); the header says so.
+- **Tests:** `btbh_gpu_hdr_test` checks the knee and shoulder resolution, the automatic peak, and method A against the
+  diagnosis's numpy reference (configs E, G and H in nits; method A's fire, neon and laser table at heats 2, 4 and 10
+  in nits per channel; within 0.5 nits); `btbh_gpu_hdr_smoke` the controls' round trip, clamps and refusals, the switches
+  winning on the GPU, the GPU's saturation against the CPU reference with a host knee and shoulder, with and without a
+  LUT and through tilt-shift's focus band, saturation 0 as phase 1's lift, a change during a frame, the automatic
+  peak with a simulated Wine display reporting 1499, and the toggle with the LUT, CAS, tilt-shift and saturation (no
+  pipeline made after the first round). The views bench takes `BTBH_VIEWS_BENCH_LUT=1` (an identity table) and
+  `BTBH_VIEWS_BENCH_HDR_SATURATION=<s>`.
+- **The Steam Machine procedure** (`docs/handoff/v2-hdr-steam-machine-test.md`) is the diagnosis's capture procedure for
+  the next run: the setup, mid-tones at P = 1, paper white, highlights (peak, knee, shoulder, saturation), dimming and
+  the TV's tone mapping, its SDR gamut, frame data, logs.
+
+#### Shaders
+- No new files. `production_post_hdr.frag`, `production_tilt_shift_hdr.frag`, `production_lut_hdr.frag` and
+  `production_cas_hdr.frag` change bytes (SPIR-V, MSL); the LUT and CAS passes' blocks declare the HDR tail. Against
+  master's build every other file is byte for byte the same (105 shaders; every SDR shader,
+  `production_upscale_fsr_rcas_hdr.frag`, the encode and the fold), but for the three FSR 3 compute shaders' MSL whose atomic buffer index SPIRV-Cross numbers
+  differently on every build (their SPIR-V is unchanged).
+
+#### Review fixes
+An independent review of the first build (`ac9457a9..d48f1330`) found nothing high or medium, and a delta review of
+its fixes (`d48f1330..889efd5c`) low items only. Their findings, fixed on the branch:
+- **CAS-HDR's limiter reads green alone** (L1, and the delta review's D1): with the LUT and saturation above 0 the
+  output pass takes every pixel past the knee unclamped, and a blended highlight whose red or blue passes 1 while green
+  stays under it was sharpened at full strength. CAS-HDR now caps each channel at `max(highest tap, 1)` (`saturate`'s
+  old clip where the taps are at or under 1, so the picture doesn't jump as saturation leaves 0) and keeps the result
+  within the five taps' own range where a tap passes 1; only with the LUT, PBR Neutral or ACES and saturation above
+  0. On the smoke's case (the LUT, CAS at 0.8, saturation 1; the GPU within 0.0049 of a CPU CAS-HDR over 14,852
+  pixels), CAS changes a lifted pixel's luminance by 1.58 % on average in phase 1, 2.72 % unclamped and 0.20 % now; 83,
+  215 and 9 of 2,010 lifted pixels by more than 10 %; at worst +25.6 %, +97.6 % and +24.9 %. With CAS at 0.35,
+  saturation 0.001 equals saturation 0 within 0.002 in the encoding (the review's orange edge: red 1.018 at saturation
+  0, 1.232 at 0.001 before the cap). Saturation 0 reads back byte for byte as before.
+- **A LUT that grades the hue-kept colour to near black dimmed the highlight** (L2): the blend's weight is now scaled
+  by `saturate(Y(c) / 0.01)` on the GPU and the CPU. Without a LUT `Y(c)` is at least 0.0722 (pure blue): no change;
+  a LUT's ordinary dark blues keep their weight too (the first fix's floor of 0.05 faded them: the delta review's D2).
+- **The knee and tau in use change without a new serial** (L3): the header says so, and they now follow a new tone
+  mapper as soon as the present returns (the line stops reading `auto` after the first present, not only after the
+  next refill).
+- **The tone mapper is recorded by the three public window presents** after they succeed, not by the frame's
+  recording (N1, ahead of RFC 0015's frame thread).
+- **`BTBH_GPU_HDR_HSAT`** (N2) for the Machine's saturation steps before v2 wires `highlight_saturation`; a value
+  that isn't a number filling it is ignored (the delta review's D3).
+
+#### The Mac check
+The candidate's macOS run (macOS 27.2.1, M4 Pro, an LG ULTRAGEAR+ with HDR on) passed 58 of 59: `btbh_gpu_hdr_smoke`'s
+automatic peak expected a reported peak, and on Apple there is none in nits (the renderer zeroes the peak there, the
+nits being ratios; SDL reports the EDR headroom).
+- **Apple's automatic peak** is the EDR headroom times paper white, at most 1000, **`BTBH_GPU_HDR_PEAK_EDR`** (4,
+  `peak_source=edr`): `display_peak_nits` stays 0. The headroom moves with the display's brightness; the peak follows it
+  whenever the renderer asks SDL again (AUTO's once-a-second re-check among them), from the next frame. SDL 3.4.2
+  refreshes the value on macOS's screen-parameter notifications.
+- **The smoke no longer depends on the host's display:** the simulated display has its own luminance model and reported
+  peak, so the absolute rules and the Apple one are checked on every platform; the plain window's check follows its real
+  display.
+- **Re-checked on Windows** (RTX 3070 Ti): `check.ps1` 59/59 (110 shaders), the Swift suite 306 (2 skipped), identity
+  421 images a mode in the ten runs (four modes, the same through `present_views`, plain and verify with the cost log)
+  with 0 px different and 0 run-verify mismatches, the views smoke in four modes; no shader changes a byte (but the
+  three FSR 3 compute shaders' MSL, which vary on every build); the HDR tests under clang `-Werror` with `__APPLE__`.
+
+#### Compatibility
+- No struct changes size: `BTBHGPUWindowHDRSettings` stays 32 bytes, `BTBHGPUWindowHDRState` 224 (static asserts).
+- Rust bindings: `BTBHGPUWindowHDRSettings.reserved` is `[u32; 2]` (was 5) after the three floats;
+  `BTBHGPUWindowHDRState.change_reserved` is `[u8; 1]` (was 2) after `peak_source: u8`, and `reserved` `[u32; 1]` (was
+  4) after the three floats. A host built against 0.20.x's header sees non-zero values in those bytes. A host that
+  leaves the settings uninitialised now sends garbage controls (or is refused): zero the struct.
+  `BTBH_GPU_HDR_DESCRIBE_CAPACITY` is 1024: a buffer sized from the constant follows; one hard-coded at 512 gets the
+  line cut.
+
+#### Measured
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on `feature/0.21.0-hdr-phase2` with the review's fixes: `check.ps1`
+55/55 (105 shaders), the Swift suite 306 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four
+modes (plain, shared meshes, no runs, runs verified): 421 images a mode, 0 px different, 0 run-verify mismatches; the
+same through `present_views` with one view, and in plain and verify with the cost log and its pass frames (1,425 and
+1,421 `BTBH_GPU_COST` lines; the SDF smoke's count follows timing); the views smoke passes in the four modes.
+`btbh_gpu_hdr_smoke`: method A on the GPU within 0.1 % of the CPU reference (saturation 1 and 0.6, with and without the
+LUT) over 9,350 pixels of known colour, tilt-shift's focus band equal to the output pass's, saturation 0 within 0.12 %
+(0.14 % with the LUT) of the CPU gain, nothing at or below the knee moved, the encode within 0.53 of a 10-bit code; the
+review's CAS case and colour floor as above.
+
+The cost at 4K High, re-measured with the review's fixes (the views bench's city at 3840 x 2160 with FSR 3 at scale 1,
+ACES at exposure 1, CAS off, its window shown so that the canvas and the encode run, HDR10 simulated; under the
+machine's perf lock, 06:38 to 06:41, the GPU idle and no other build, test or game running before and after, Be The
+Bullet Hell v2's CPU-only background jobs running; six runs a configuration interleaved, 456 frames each; GPU by the
+cost log, medians with the 10th and 90th percentiles):
+- SDR 11.044 ms (10.926-11.231); HDR, saturation 0: 11.360 (11.224-11.581), +0.32 ms (0.17.0 measured +0.28;
+  `post` +0.06, `ui` +0.26).
+- **Saturation 1 without a LUT:** 11.380 (11.281-11.586): +0.02 ms over saturation 0 (`post` 3.584 to 3.617).
+- **With the LUT** (an identity table): saturation 0 11.526 (11.409-11.757), the LUT pass itself +0.17 over no LUT;
+  **saturation 1** 11.647 (11.558-11.793): +0.12 ms over saturation 0 (`post` 3.749 to 3.870: the second table
+  sample and the blend in the LUT pass, the fit in the output pass, on the pixels past the knee).
+- So highlight saturation costs 0.02-0.12 ms at 4K here, about 1 %, and nothing at saturation 0 (the frames are
+  phase 1's code path). The share of pixels past the knee drives it; v2's knee at its bloom threshold lifts fewer. The
+  first build's run (05:45 to 05:49, which began seconds into another agent's identity run) gave +0.05 and +0.10.
+- **CAS-HDR's cap and clamp** (the delta review's D4; with the delta's fixes, 07:20 to 07:23 under the lock, the GPU
+  idle and no other build, test or game running, v2's CPU-only jobs at full CPU load; the LUT on, six runs each): CAS
+  at 0.35 costs 0.21 ms at saturation 0 (11.503 to 11.708 ms); saturation 1 adds 0.15 ms without CAS (11.649) and
+  0.11 ms with it (11.813, `post` 3.932 to 4.049). The cap and clamp, which run only at saturation above 0, add
+  nothing measurable (-0.04 ms, within the runs' spread).
+
+### v2's asks after 0.20.0
+
+On `feature/0.21.0-small` (from master `93fd744c`, v0.20.0): four small items Be The Bullet Hell v2 asked for after it
+adopted 0.20.0. A game that uses none of them draws every frame byte for byte as 0.20.0, with no new pipeline,
+allocation or wait. No struct changes size and no shader changes.
+
+#### The depth prepass's prewarms (RFC 0016)
+
+- **A prewarm drops the bit where the prepass can't draw the batch** (`BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS`).
+  `btbh_gpu_window_scene_prewarm`, `_prewarm_views`, `_prewarm_render_to_target` and its `_view` form no longer refuse
+  a batch with `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS` that the transparent or refraction pass draws, that isn't
+  `LESS`, that has a stencil, an `alpha_cutoff`, `dug_by`, the DISSOLVE or SHATTER surface, or is skinned: they prewarm
+  it as without the bit, so a template may keep the bit on every kind. **The presents still refuse it**, naming the
+  batch (RFC 0016's decision 5). The asymmetry is on purpose: a present draws what it is given and fails loudly on a
+  batch it can't prepass; a prewarm only makes pipelines, and the only present that can draw such a batch draws it
+  unflagged. The prewarm works on a copy of the batches with those bits cleared, made only when there is such a batch.
+- **Both variants from one template:** `BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS` in the new
+  `BTBHGPUScenePost.prewarm_flags` (`BTBH_GPU_SCENE_HAS_PREWARM_FLAGS`), a flag set once on the prewarm call (v2's
+  choice). For every flagged batch the prepass can draw, the prewarm then makes the pipelines it draws with unflagged
+  (its `LESS` opaque ones, plain and covered as it takes them) beside the depth-only one and the `LESS_EQUAL` ones
+  without depth writes, so a frame that draws the kind with the bit, without it or both makes nothing.
+  `prewarm_created_count` counts the extra pipelines. In the prepass smoke's kit the flag adds exactly what a prewarm of
+  the unflagged scene adds after the flagged one.
+  - **The field** is the byte that was `temporal_reserved[0]` (right after `temporal_reset`), the way `opaque_sort` and
+    `flags` came: the post keeps its 432 bytes and every other field its place; `temporal_reserved` is now 2 bytes (a
+    host that zeroes the struct changes nothing; one that names `temporal_reserved` writes 2 zeros instead of 3).
+  - **Prewarms only:** the presents and renders into targets ignore the byte, so one post serves both. A prewarm with
+    a bit it doesn't know (bit 1 up) fails with `BTBH_GPU_INVALID_ARGUMENT` naming the field. A renderer before 0.21.0
+    ignores the byte.
+  - **Zero it:** a host must pass `prewarm_flags`, the old `temporal_reserved[0]`, as 0 to a prewarm unless it means a
+    flag. 0.20.0 never read that byte, so a host that fills the post field by field without zeroing it could leave
+    anything there unnoticed; now a nonzero value refuses the prewarm (bits 1-7) or makes extra pipelines (bit 0).
+    Presents are unaffected. The Swift layer and every known host zero the struct.
+- **The tests** (`btbh_gpu_scene_prepass_smoke`): the refusals' prewarms now pass while their presents fail; a prewarm
+  with the bit on every batch the prepass can't draw makes no prepass pipeline for them (a prewarm of the unflagged
+  scene after it makes nothing, nor does its present or render); one prewarm with the flag covers presents and renders
+  of the flagged scene, the unflagged one and one drawing the walls both ways; an unknown prewarm bit is refused; a
+  present with every prewarm bit set is the frame without, to the byte. `btbh_gpu_scene_order_test` holds the byte's
+  place.
+
+#### The cost log: an `ssr` group in split frames
+
+- **v2's report:** in split frames (`BTBH_GPU_COST_LOG=1`, `split=1`) the reflections hid inside the `ssao` group, so
+  half-resolution SSR's passes (RFC 0021) and the full-resolution resolve couldn't be read apart from the occlusion.
+  The grouping was the same in one view and with two; only the pass frames (`BTBH_GPU_COST_PASSES=1`) cut the `ssao`
+  group into their `ao` and `ssr` steps.
+- **Now** a split frame cuts its `ssao` piece where a pass frame's `ao` step ends and prints the reflections as
+  `ssr_ms`, in one view and with two: the same passes as the pass frames' `ssr` step, so `ssr_ms` keeps the meaning v2's
+  `tools/gpu_cost.py` uses (RFC 0021's decision 9). With full-resolution SSR that is the SSAO's resolve (which also lays
+  the occlusion when the SSAO runs); with `BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION` the trace, the denoise and the
+  upsample, with the SSAO's resolve before them where the SSAO runs it. Printed only on frames that drew reflections,
+  after `prepass_ms` (as the volumes' and the prepass's groups).
+- **`ssao_ms` in split frames changes on frames with SSR:** it holds the occlusion's passes alone (the HBAO, or the SSAO
+  and its denoise; the SSAO's resolve only with SSR off), and 0 with SSR and no occlusion. 0.20.0's `ssao_ms` is the
+  new `ssao_ms + ssr_ms` (`tools/frame_bench_summary.py --group ssao+ssr`). Frames without SSR print what they printed.
+- **One more piece, mostly:** a split frame with both the occlusion and the reflections is now cut once more where the
+  occlusion didn't already have its own piece, so its `gpu_ms` (the sum of its pieces) carries one more submission
+  floor (about 0.07 ms on this PC), as the prepass's piece did in 0.20.0. KEEP_HBAO's contact HBAO, laid before the
+  cascades, always had its own piece: there only the resolve's piece moves from `ssao` to `ssr`.
+- **Unchanged:** the pass frames' lines (they cut the same pieces as before), the whole frames, and every frame without
+  the cost log (the splits do nothing). The cost-log smoke (`btbh_gpu_scene_prepass_smoke_cost_log`) checks `ssr_ms`
+  beside `ssao_ms` on every split line with SSR (with the SSAO at full and half resolution, in one view and two; with
+  the contact HBAO at full and half resolution; with KEEP_HBAO's contact HBAO under the additive cascades) and none
+  without.
+
+#### RFC 0016's platform check, rewritten to v2's procedure
+
+"Phase 1 as built", item 12 (the RADV hole and erosion check) no longer diffs FSR 3 captures: v2 found FSR 3's 4K
+frames aren't deterministic run to run, even with `BTBH_FSR3_JITTER=off`, lockstep and one seed. v2's Machine
+checklist, now the RFC's: SMAA at render scale 1 (byte-exact run to run); a control launch (the same frame twice with
+`BTBH_DEBUG_PREPASS` unset, which must be identical); then `BTBH_DEBUG_PREPASS=1` (holes: magenta inside the city);
+then `=2` against the control's frame (erosion: any differing pixel). The header's erosion-finder text says the same.
+
+#### `tools/check.sh` on macOS: one deployment target
+
+The macOS configure passes `-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0` (Linux passes nothing new). SDL_shadercross sets 11.0
+in its own directory, while SDL3-static, assimp, the core and the tests took the compiler's newer default, so linking
+the vendored `libSDL3.a` gave about 200 "built for newer macOS version than being linked" notes. SDL's and assimp's
+CMake (pulled in with `add_subdirectory`) take the variable as given; the metallib step doesn't read it, so the shaders'
+bytes don't change. 11.0 matches SDL_shadercross's own setting, to quiet the linker; it isn't the runtime floor, which
+stays macOS 12, since the metallibs are compiled with `-std=macos-metal2.4` (as before). Not run here (no Mac): the Mac
+session's next `check.sh` confirms it.
+
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti), at `3dec69a6` (and `check.ps1` again after the independent review's fixes,
+which changed a core comment, the prepass smoke and the docs): `check.ps1` 59/59; the Swift suite 306 tests (2
+skipped, 0 failures); identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs verified), the
+same four through `present_views`, and plain and verified with the cost log and its pass frames on: 421 images each, 0
+px different, 0 run-verify mismatches; the views smoke passes in the four modes. Shader bytes: the shader sources and
+their build rules are 0.20.0's to the byte, and the 333 files match another 0.20.0-based build's but the three FSR 3
+`.msl` files that change on every build (and `production_ssr_trace.frag`'s two, which that build had edited). clang 19 (the Swift toolchain's) with `-Wall -Wextra -Werror`, natively and with `__APPLE__`: the touched tests
+clean.
+
 ## [0.20.0] — 2026-11-29
 
 0.20.0: three opt-in features from Be The Bullet Hell v2's order of renderer work, and the Mac's fixes.

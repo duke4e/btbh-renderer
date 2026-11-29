@@ -162,12 +162,17 @@ typedef struct BTBHGPUFrameContext {
     SDL_GPUTextureFormat target_format;
     /* HDR: the window's frame is HDR (false for a render into a target); the peak over paper white (1 in SDR); the
        scene's heat into alpha (BTBH_GPU_HDR_DEBUG=heat); the knee's output override (BTBH_GPU_HDR_KNEE, 0: none) and
-       the shoulder's scale over the knee (BTBH_GPU_HDR_SHOULDER). */
+       the shoulder's scale over the knee (BTBH_GPU_HDR_SHOULDER, 0: none; before 0.21.0 the default scale was here). */
     bool hdr_active;
     bool hdr_debug_heat;
     float hdr_highlight_ratio;
     float hdr_knee_override;
-    float hdr_shoulder_scale;
+    float hdr_shoulder_override;
+    /* The host's highlight controls (RFC 0017 phase 2, since 0.21.0), latched with hdr_highlight_ratio: the knee and the
+       shoulder in heat units, clamped (0: the default; btbh_hdr_resolve_tone), and the saturation, 0..1. */
+    float hdr_highlight_knee;
+    float hdr_highlight_shoulder;
+    float hdr_highlight_saturation;
     /* The frame's paper white in nits and the extended-linear encode's scale (paper white / 80; 1 on Apple), latched
        with hdr_highlight_ratio at the frame's start (btbh_gpu_window_hdr_frame_start): the gain, the encode and the
        fold of one frame use the same numbers, and a nits change takes effect from the next frame. */
@@ -283,7 +288,8 @@ struct BTBHGPUWindow {
     bool hdr_changed;
     /* The debug switches, read at the claim: BTBH_GPU_HDR_LOG, BTBH_GPU_HDR_DITHER (on unless 0), BTBH_GPU_HDR_DEBUG,
        BTBH_GPU_HDR_SIMULATE (0, or the composition it names), BTBH_GPU_HDR (-1: none, else the mode, with the
-       composition hdr10/scrgb name), BTBH_GPU_HDR_NITS (0: none), BTBH_GPU_HDR_KNEE and BTBH_GPU_HDR_SHOULDER. */
+       composition hdr10/scrgb name), BTBH_GPU_HDR_NITS (0: none), BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER and (since
+       0.21.0) BTBH_GPU_HDR_HSAT. */
     bool hdr_log;
     bool hdr_dither;
     bool hdr_debug_heat;
@@ -296,7 +302,22 @@ struct BTBHGPUWindow {
     float hdr_override_paper_white;
     float hdr_override_peak;
     float hdr_knee_override;
-    float hdr_shoulder_scale;
+    /* BTBH_GPU_HDR_SHOULDER (0: none; since 0.21.0 the host's highlight_shoulder or the default applies then). */
+    float hdr_shoulder_override;
+    /* BTBH_GPU_HDR_HSAT (since 0.21.0): the highlight saturation over the host's, 0..1; -1 when unset. */
+    float hdr_saturation_override;
+    /* BTBH_GPU_HDR_SIMULATE's display reports this peak (0: 1000; a test's knob, for the automatic peak's rule). */
+    float hdr_simulate_peak;
+    /* BTBH_GPU_HDR_SIMULATE's luminance model (a test's knob): 0 the host's (relative on Apple), 1 absolute nits, 2
+       Apple's relative luminance (EDR headroom, no peak in nits). */
+    uint8_t hdr_simulate_luminance;
+    /* The tone mapper of the window's latest scene present (RFC 0017 phase 2, since 0.21.0): the state's knee from the
+       tone mapper is that one's (hdr_scene_tone_known false before any). */
+    bool hdr_scene_tone_known;
+    uint32_t hdr_scene_tonemap_mode;
+    float hdr_scene_tonemap_white;
+    /* The automatic peak took the Wine fallback (gamescope's 1499 as 800), logged once (since 0.21.0). */
+    bool hdr_wine_peak_logged;
     uint32_t hdr_serial;
     uint32_t hdr_switch_count;
     double hdr_last_switch_milliseconds;
@@ -309,10 +330,14 @@ struct BTBHGPUWindow {
     char hdr_event[16];
     /* The SDL event (os, display) the next frame start's re-check answers. */
     char hdr_pending_event[16];
-    /* The frame's HDR numbers (BTBHGPUFrameContext.hdr_*), latched at each frame's start. */
+    /* The frame's HDR numbers (BTBHGPUFrameContext.hdr_*), latched at each frame's start; since 0.21.0 the host's
+       highlight controls too (clamped; 0: the default). */
     float hdr_frame_ratio;
     float hdr_frame_paper_white;
     float hdr_frame_linear_scale;
+    float hdr_frame_highlight_knee;
+    float hdr_frame_highlight_shoulder;
+    float hdr_frame_highlight_saturation;
     /* AUTO's silent re-check (SDL_GetTicks of the last), for lists that change with no SDL event (Wine). */
     uint64_t hdr_last_check_milliseconds;
     /* Consecutive failed swapchain acquires while HDR is on (BTBH_GPU_HDR_ACQUIRE_FAILURE_LIMIT falls back). */
@@ -887,7 +912,9 @@ typedef enum BTBHGPUCostGroup {
     BTBH_GPU_COST_GROUP_RC_SOURCE = 3,   /* radiance-cascade emitters and material sources */
     BTBH_GPU_COST_GROUP_RC_FIELD = 4,    /* HRC trace, merges, quadrant finish, temporal reprojection (probe space) */
     BTBH_GPU_COST_GROUP_RC_SCREEN = 5,   /* HRC resolve (internal size), reconstruction and compose (render size) */
-    BTBH_GPU_COST_GROUP_SSAO = 6,        /* SSAO or HBAO, their denoise and resolve, the reflections' resolve */
+    BTBH_GPU_COST_GROUP_SSAO = 6,        /* SSAO or HBAO, their denoise, and the SSAO's resolve where it lays the
+                                            occlusion alone (SSR off); since 0.21.0 the reflections are the ssr
+                                            group's (until then this group took them too) */
     BTBH_GPU_COST_GROUP_TRANSPARENT = 7, /* the soft-particle distance and the transparent/effects pass */
     BTBH_GPU_COST_GROUP_POST = 8,        /* bloom, HDR composite, LUT, CAS, tilt-shift, FXAA/SMAA, FSR, upscale */
     BTBH_GPU_COST_GROUP_UI = 9,          /* the canvas: the scene onto the swapchain, the UI */
@@ -901,7 +928,13 @@ typedef enum BTBHGPUCostGroup {
     /* RFC 0016 (since 0.20.0): the depth prepass, before the opaque pass (prepass_ms: main_ms + prepass_ms is the opaque
        geometry's time). Printed only when a frame drew one. */
     BTBH_GPU_COST_GROUP_PREPASS = 13,
-    BTBH_GPU_COST_GROUP_COUNT = 14
+    /* Since 0.21.0 (asked for by Be The Bullet Hell v2, whose split frames couldn't tell the reflections from the
+       occlusion): the screen-space reflections, the passes a pass frame's ssr step times (BTBH_GPU_COST_STEP_SSR): the
+       SSAO's resolve where it adds them (it lays the occlusion too, with the SSAO), or RFC 0021's half-size trace,
+       denoise and upsample with the SSAO's resolve before them where the SSAO runs it. So ssr_ms means what the pass
+       frames' ssr_ms means, in one view and with two. Printed only when a frame drew reflections. */
+    BTBH_GPU_COST_GROUP_SSR = 14,
+    BTBH_GPU_COST_GROUP_COUNT = 15
 } BTBHGPUCostGroup;
 /* Starts a scene frame; with the cost log about every other one is split. */
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device);
@@ -912,18 +945,20 @@ void btbh_gpu_cost_abandon_frame(void);
    command buffer into `*command`. False, with `*command` NULL, when the GPU failed either. Otherwise a no-op. */
 bool btbh_gpu_cost_split(SDL_GPUCommandBuffer **command, BTBHGPUCostGroup finished_group);
 /* The cost log's pass frames (since 0.16.0, `BTBH_GPU_COST_PASSES=1` with the log): about every other split frame (the
-   sequence {k sqrt 2} >= 0.5 over the split frames) also cuts the ssao and post groups at each pass, a piece a step
-   below, and prints a `BTBH_GPU_COST_PASSES` line instead of its `BTBH_GPU_COST` line: each step's submit-to-fence time
-   less the frame's submission floor (`floor_ms`, an empty command buffer's submit-to-fence time), so the steps of a
-   group add up to about its time less one floor. The other split frames and the whole ones print as before. */
+   sequence {k sqrt 2} >= 0.5 over the split frames) also cuts the post group at each pass (and the ssao and ssr
+   groups, a step each), a piece a step below, and prints a `BTBH_GPU_COST_PASSES` line instead of its `BTBH_GPU_COST`
+   line: each step's submit-to-fence time less the frame's submission floor (`floor_ms`, an empty command buffer's
+   submit-to-fence time), so the steps of a group add up to about its time less one floor. The other split frames and
+   the whole ones print as before. */
 typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_NONE = -1,
     BTBH_GPU_COST_STEP_AO = 0,                           /* ssao: the HBAO or SSAO passes (and the SSAO's resolve
                                                             without reflections, SSR off) */
-    BTBH_GPU_COST_STEP_SSR = 1,                          /* ssao: the lighting resolve with the reflections; with
+    BTBH_GPU_COST_STEP_SSR = 1,                          /* ssr (until 0.21.0 in ssao): the lighting resolve with
+                                                            the reflections; with
                                                             BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION (RFC 0021) the
                                                             half-size reflections' trace, denoise and upsample, after
-                                                            the resolve where the SSAO runs it */
+                                                            the resolve where the SSAO runs it (with it) */
     BTBH_GPU_COST_STEP_BLOOM = 2,                        /* post: its downsample and upsample levels */
     BTBH_GPU_COST_STEP_COMPOSITE = 3,                    /* post: the HDR composite (fog, bloom, vignette) */
     BTBH_GPU_COST_STEP_LUT = 4,                          /* post: the LUT pass, with the grading */
@@ -1003,6 +1038,10 @@ void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window);
 bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window);
 /* Keeps `path` as the reference for the HDR passes' shaders (their siblings), from a present's shader paths. */
 void btbh_gpu_window_hdr_remember_shaders(BTBHGPUWindow *window, const char *path, BTBHGPUShaderFormat format);
+/* After a window's scene present that succeeded (0.21.0, on the presenting thread): its post's tone mapper and white
+   point, from which the HDR state's knee and shoulder in use come when they follow the tone mapper. A change refreshes
+   those two fields of the state at once, with no new serial and no line (btbh_gpu_window.c). */
+void btbh_gpu_window_hdr_note_tone_mapper(BTBHGPUWindow *window, const BTBHGPUScenePost *post);
 /* A full-screen pass's pipeline (production_post.vert and `fragment_name`, both siblings of the shader reference) into
    target_format with one sampler and one fragment uniform block (btbh_gpu_canvas.c). NULL, with SDL's error or the
    reason in `message`, when there is no reference yet or the device refuses it. */

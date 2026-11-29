@@ -21,6 +21,18 @@
  *   - captures and copies: the frame-format copy exact, the copy into an SDR target the CPU fold within 1 code, the
  *     capture in RGBA16F; render_target_create_ex's flags;
  *   - the HDR tail with FXAA, SMAA, FSR 1, FSR 3, tilt-shift, the LUT and CAS: finite, under the tail's peak.
+ * Phase 2 (0.21.0):
+ * - the highlight controls' round trip, clamps and refusals, the state's values in use and the line's knee, tau and
+ *   hsat; BTBH_GPU_HDR_KNEE and BTBH_GPU_HDR_SHOULDER winning (the TONE override bit) on the GPU too;
+ * - a scene of unlit colours (fire, neon, a laser, white) whose heat names each pixel's colour: the GPU's highlight
+ *   saturation, with a host knee and shoulder, against the CPU reference (btbh_hdr_highlight_pixel) from the P = 1
+ *   frame, without a LUT (the output pass, and tilt-shift in its focus band) and with one (the LUT pass's second table
+ *   sample, emulated on the CPU); saturation 0 is phase 1's lift (the CPU gain), and pixels at or below the knee keep
+ *   their bytes; a change of the controls while a frame is pending reaches the next frame;
+ * - the automatic peak, on a simulated display with its own report and luminance model (whatever the host): 1499 under
+ *   Wine gives 800 (peak_source WINE_FALLBACK), elsewhere the report capped at 1000; Apple's EDR (relative luminance,
+ *   a headroom and no peak) gives the headroom times paper white, capped at 1000 (EDR);
+ * - the toggle with the LUT, CAS, tilt-shift and saturation: nothing made after the first round.
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
 
@@ -213,8 +225,16 @@ static BTBHGPUSceneGeometryBatch cube_batch(const SmokeWindow *smoke, uint32_t f
     return batch;
 }
 
-/* The ground and four lit boxes; two unlit emissive boxes (an orange one at about 3 and a white one at 12). */
+/* The scene: 0, the ground and four lit boxes, two unlit emissive boxes (an orange one at about 3 and a white one at
+   12); 1 (0.21.0, the highlight check), every instance unlit: a dim ground and six colours of distinct heats. */
+static int scene_set = 0;
+
 static uint32_t smoke_batches(const SmokeWindow *smoke, BTBHGPUSceneGeometryBatch out[2]) {
+    if (scene_set == 1) {
+        out[0] = cube_batch(smoke, 0u, INSTANCE_COUNT);
+        out[0].unlit_enabled = 1u;
+        return 1u;
+    }
     out[0] = cube_batch(smoke, 0u, 5u);
     out[1] = cube_batch(smoke, 5u, 2u);
     out[1].unlit_enabled = 1u;
@@ -237,7 +257,36 @@ static void put_instance(float out[INSTANCE_FLOATS], float x, float y, float z, 
     out[19] = 1.0f;
 }
 
+/* Scene 1's colours (linear, before exposure): the dim ground below every knee, then fire, magenta, cyan, a red laser,
+   white and orange, whose largest channels (heats at exposure 1) are 0.35, 6, 4, 3, 9, 12 and 2. */
+static const float highlight_colours[INSTANCE_COUNT][3] = {
+    { 0.30f, 0.35f, 0.28f },
+    { 6.0f, 2.1f, 0.3f },
+    { 4.0f, 0.2f, 2.4f },
+    { 0.15f, 2.1f, 3.0f },
+    { 9.0f, 0.18f, 0.18f },
+    { 12.0f, 12.0f, 12.0f },
+    { 2.0f, 1.1f, 0.2f },
+};
+
 static void smoke_instances(float out[INSTANCE_COUNT][INSTANCE_FLOATS]) {
+    if (scene_set == 1) {
+        static const float places[INSTANCE_COUNT][6] = {
+            { 0.0f, -0.05f, 0.0f, 10.0f, 0.1f, 10.0f },
+            { -2.0f, 0.75f, -1.5f, 1.2f, 1.5f, 1.2f },
+            { 2.2f, 1.0f, -2.0f, 1.0f, 2.0f, 1.4f },
+            { -1.8f, 0.5f, 2.0f, 1.5f, 1.0f, 1.0f },
+            { 1.4f, 0.4f, 1.6f, 0.8f, 0.8f, 0.8f },
+            { 0.2f, 0.6f, 0.4f, 0.9f, 0.9f, 0.9f },
+            { -0.6f, 0.5f, 1.0f, 0.6f, 0.8f, 0.6f },
+        };
+        for (uint32_t index = 0u; index < INSTANCE_COUNT; ++index) {
+            const float *place = places[index];
+            put_instance(out[index], place[0], place[1], place[2], place[3], place[4], place[5],
+                highlight_colours[index][0], highlight_colours[index][1], highlight_colours[index][2]);
+        }
+        return;
+    }
     put_instance(out[0], 0.0f, -0.05f, 0.0f, 10.0f, 0.1f, 10.0f, 0.55f, 0.6f, 0.5f);
     put_instance(out[1], -2.0f, 0.75f, -1.5f, 1.2f, 1.5f, 1.2f, 0.7f, 0.68f, 0.62f);
     put_instance(out[2], 2.2f, 1.0f, -2.0f, 1.0f, 2.0f, 1.4f, 0.9f, 0.88f, 0.85f);
@@ -449,12 +498,20 @@ static float *read_output(SmokeWindow *smoke, uint32_t *bytes_per_pixel) {
     return values;
 }
 
+/* 0.21.0: the highlight controls every set_hdr below passes (0: the defaults). */
+static float set_knee = 0.0f;
+static float set_shoulder = 0.0f;
+static float set_saturation = 0.0f;
+
 static BTBHGPUWindowHDRState set_hdr(SmokeWindow *smoke, uint8_t mode, float paper, float peak) {
     BTBHGPUWindowHDRSettings settings;
     memset(&settings, 0, sizeof(settings));
     settings.mode = mode;
     settings.paper_white_nits = paper;
     settings.peak_nits = peak;
+    settings.highlight_knee = set_knee;
+    settings.highlight_shoulder = set_shoulder;
+    settings.highlight_saturation = set_saturation;
     BTBHGPUWindowHDRState state;
     const BTBHGPUResult result = btbh_gpu_window_set_hdr(smoke->window, &settings, &state);
     if (result != BTBH_GPU_OK) {
@@ -550,13 +607,25 @@ static void check_plain_window(BTBHGPUDevice *device) {
     assert(state.fallback == BTBH_GPU_HDR_FALLBACK_NONE);
     /* 0.19.1: nothing has changed since the claim, and no debug switch is in force. */
     assert(state.change_cause == BTBH_GPU_HDR_CAUSE_CLAIM && state.overrides == 0u);
-    assert(state.change_reserved[0] == 0u && state.change_reserved[1] == 0u);
+    assert(state.change_reserved[0] == 0u && state.reserved[0] == 0u);
+    /* 0.21.0: on this real display, the automatic peak by what it reports: Apple's EDR headroom (relative luminance), or
+       no peak above paper white (the default). No scene has presented, so the knee and the default shoulder wait for its
+       tone mapper; no saturation. */
+    if (state.relative_luminance != 0u && state.hdr_headroom > 1.0f) {
+        assert(state.peak_source == BTBH_GPU_HDR_PEAK_EDR && state.peak_nits == fminf(
+            state.hdr_headroom * state.paper_white_nits, BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS));
+    } else if (state.display_peak_nits <= state.paper_white_nits) {
+        assert(state.peak_source == BTBH_GPU_HDR_PEAK_DEFAULT && state.peak_nits == BTBH_GPU_HDR_DEFAULT_PEAK_NITS);
+    }
+    assert(state.highlight_knee == 0.0f && state.highlight_shoulder == 0.0f && state.highlight_saturation == 0.0f);
     char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
     const uint32_t length = btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
     assert(length > 0u && length < sizeof(line) && strncmp(line, "BTBH_GPU_HDR event=claim", 24) == 0);
     assert(strstr(line, "metadata=0 (SDL 3.4.2 has no call)") != NULL);
     assert(strstr(line, " cause=claim overrides=none") != NULL);
-    printf("plain: %s\n", line);
+    assert(strstr(line, " knee=auto tau=auto hsat=0.00 metadata=0") != NULL);
+    assert(strstr(line, " peak_source=") != NULL && strstr(line, " switch_ms=") != NULL);
+    printf("plain (%u characters): %s\n", length, line);
     char tiny[8];
     assert(btbh_gpu_window_hdr_describe(smoke.window, tiny, sizeof(tiny)) == 7u && strlen(tiny) == 7u);
     assert(btbh_gpu_window_hdr_describe(NULL, line, sizeof(line)) == 0u);
@@ -579,9 +648,22 @@ static void check_plain_window(BTBHGPUDevice *device) {
     settings.flags = 1u;
     assert(btbh_gpu_window_set_hdr(smoke.window, &settings, &state) == BTBH_GPU_INVALID_ARGUMENT);
     settings.flags = 0u;
-    settings.reserved[4] = 1u;
+    settings.reserved[1] = 1u;
     assert(btbh_gpu_window_set_hdr(smoke.window, &settings, &state) == BTBH_GPU_INVALID_ARGUMENT);
-    settings.reserved[4] = 0u;
+    settings.reserved[1] = 0u;
+    /* 0.21.0: the highlight controls, refused when not finite or below 0 (0.20.x refused any non-zero value there). */
+    float *const controls[3] = {
+        &settings.highlight_knee, &settings.highlight_shoulder, &settings.highlight_saturation
+    };
+    const float bad_values[3] = { NAN, -0.5f, INFINITY };
+    for (uint32_t control = 0u; control < 3u; ++control) {
+        for (uint32_t bad = 0u; bad < 3u; ++bad) {
+            *controls[control] = bad_values[bad];
+            assert(btbh_gpu_window_set_hdr(smoke.window, &settings, &state) == BTBH_GPU_INVALID_ARGUMENT);
+            assert(strstr(state.message, "Highlight controls") != NULL);
+        }
+        *controls[control] = 0.0f;
+    }
     settings.paper_white_nits = NAN;
     assert(btbh_gpu_window_set_hdr(smoke.window, &settings, &state) == BTBH_GPU_INVALID_ARGUMENT);
     settings.paper_white_nits = -1.0f;
@@ -613,10 +695,43 @@ static void check_plain_window(BTBHGPUDevice *device) {
     assert(state.paper_white_nits == 80.0f && state.peak_nits == 10000.0f);
     state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_OFF, 300.0f, 100.0f);
     assert(state.paper_white_nits == 300.0f && state.peak_nits == 300.0f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_SETTING);
     /* The snapshot reports the change once. */
     BTBHGPUPlatformSnapshot snapshot;
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 0u);
+    /* 0.21.0: the highlight controls' round trip and clamps; a change takes a new serial and raises no hdr_changed. */
+    BTBHGPUPlatformSnapshot drained;
+    const uint32_t before_controls = state.serial;
+    set_knee = 1.6f;
+    set_shoulder = 6.4f;
+    set_saturation = 0.5f;
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_OFF, 300.0f, 100.0f);
+    assert(state.highlight_knee == 1.6f && state.highlight_shoulder == 6.4f && state.highlight_saturation == 0.5f);
+    assert(state.serial != before_controls && state.change_cause == BTBH_GPU_HDR_CAUSE_HOST);
+    assert(btbh_gpu_window_poll_events(smoke.window, &drained) == BTBH_GPU_OK && drained.hdr_changed == 0u);
+    char controls_line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
+    (void)btbh_gpu_window_hdr_describe(smoke.window, controls_line, sizeof(controls_line));
+    assert(strstr(controls_line, " knee=1.600 tau=6.400 hsat=0.50 ") != NULL);
+    set_knee = 0.01f;
+    set_shoulder = 1.0e9f;
+    set_saturation = 2.0f;
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_OFF, 300.0f, 100.0f);
+    assert(state.highlight_knee == 0.05f && state.highlight_shoulder == 10000.0f && state.highlight_saturation == 1.0f);
+    set_knee = 5000.0f;
+    set_shoulder = 0.0f;
+    set_saturation = 0.0f;
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_OFF, 300.0f, 100.0f);
+    /* (The host's knee; the default shoulder, 8 times it.) */
+    assert(state.highlight_knee == 1000.0f && state.highlight_shoulder == 8000.0f);
+    set_knee = 0.0f;
+    set_shoulder = 3.0f;
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_OFF, 300.0f, 100.0f);
+    /* (The knee waits for a scene's tone mapper; the host's shoulder doesn't.) */
+    assert(state.highlight_knee == 0.0f && state.highlight_shoulder == 3.0f);
+    set_shoulder = 0.0f;
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_OFF, 300.0f, 100.0f);
+    assert(btbh_gpu_window_poll_events(smoke.window, &drained) == BTBH_GPU_OK && drained.hdr_changed == 0u);
     /* Render targets: the flag's refusal; frame format in SDR is the target format. */
     BTBHGPUTextureReport texture_report;
     assert(btbh_gpu_window_render_target_create_ex(smoke.window, 8u, 8u, BTBH_GPU_TEXTURE_FILTER_LINEAR, 2u,
@@ -720,12 +835,39 @@ static void check_simulated(BTBHGPUDevice *device, const char *simulate) {
     btbh_gpu_window_destroy(smoke.window);
 }
 
-/* SDR and HDR ten times between frames, each switch followed by a prewarm: nothing made after the first round. */
-static void check_toggle(BTBHGPUDevice *device) {
+static uint8_t *identity_lut_pixels(void);
+
+/* SDR and HDR ten times between frames, each switch followed by a prewarm: nothing made after the first round. With
+   `graded` (0.21.0) the post has the LUT, CAS and tilt-shift, and HDR highlight saturation 1 with a knee and shoulder. */
+static void check_toggle(BTBHGPUDevice *device, bool graded) {
     set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
     SmokeWindow smoke = open_window(device, "HDR smoke: toggle", false);
     set_env("BTBH_GPU_HDR_SIMULATE", NULL);
-    const BTBHGPUScenePost post = smoke_post();
+    BTBHGPUScenePost post = smoke_post();
+    BTBHGPUTexture *lut = NULL;
+    if (graded) {
+        uint8_t *lut_bytes = identity_lut_pixels();
+        BTBHGPUTextureReport texture_report;
+        lut = btbh_gpu_window_texture_create_rgba8_ex(smoke.window, lut_bytes, 512u, 512u, 0u,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+            &texture_report);
+        free(lut_bytes);
+        assert(lut != NULL);
+        post.tonemap_mode = BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
+        post.lut_enabled = 1u;
+        post.lut_texture = lut;
+        post.cas_enabled = 1u;
+        post.cas_sharpness = 0.5f;
+        post.tilt_shift_enabled = 1u;
+        post.focus_point_x = 0.5f;
+        post.focus_point_y = 0.5f;
+        post.focus_direction_x = 1.0f;
+        post.focus_half_width = 0.1f;
+        post.maximum_radius_pixels = 6.0f;
+        set_knee = 0.9f;
+        set_shoulder = 2.5f;
+        set_saturation = 1.0f;
+    }
     uint8_t *first_sdr = NULL;
     uint64_t made_after_round = 0u;
     uint32_t first_switches = 0u;
@@ -759,8 +901,9 @@ static void check_toggle(BTBHGPUDevice *device) {
     }
     BTBHGPUWindowHDRState state;
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
-    printf("toggle: %u switches, %llu pipelines made after the first round, every SDR frame the first one's\n",
-        state.switch_count - first_switches, (unsigned long long)made_after_round);
+    printf("toggle%s: %u switches, %llu pipelines made after the first round, every SDR frame the first one's\n",
+        graded ? " (LUT, CAS, tilt-shift, saturation 1)" : "", state.switch_count - first_switches,
+        (unsigned long long)made_after_round);
     assert(state.switch_count - first_switches == 9u);
     assert(made_after_round == 0u);
 
@@ -774,10 +917,19 @@ static void check_toggle(BTBHGPUDevice *device) {
     assert(strstr(state.message, "pending") != NULL && state.active == 1u);
     settings.mode = BTBH_GPU_HDR_MODE_FORCE;
     settings.peak_nits = 600.0f;
+    settings.highlight_knee = set_knee;
+    settings.highlight_shoulder = set_shoulder;
+    settings.highlight_saturation = set_saturation;
     assert(btbh_gpu_window_set_hdr(smoke.window, &settings, &state) == BTBH_GPU_OK);
     assert(state.peak_nits == 600.0f && state.active == 1u);
     canvas(&smoke);
     free(first_sdr);
+    set_knee = 0.0f;
+    set_shoulder = 0.0f;
+    set_saturation = 0.0f;
+    if (lut != NULL) {
+        btbh_gpu_texture_destroy(lut);
+    }
     btbh_gpu_window_destroy(smoke.window);
 }
 
@@ -886,9 +1038,10 @@ static void check_encode_unavailable(BTBHGPUDevice *device) {
     assert(strstr(state.message, "encode is unavailable") != NULL);
     assert(strstr(line, "event=encode") != NULL);
     /* 0.19.1: the renderer's own fall back to SDR, in the line too: its cause comes before the long reason, which the
-       line's capacity cuts here. */
+       line's capacity cut before 0.21.0. Since 0.21.0 the capacity (1024) holds the reason and switch_ms too. */
     assert(state.change_cause == BTBH_GPU_HDR_CAUSE_FALLBACK);
     assert(strstr(line, " serial=") != NULL && strstr(line, " cause=fallback overrides=simulate gpu=") != NULL);
+    assert(strstr(line, "\" switch_ms=") != NULL && strlen(line) + 1u < sizeof(line));
     assert(btbh_gpu_window_poll_events(smoke.window, &snapshot) == BTBH_GPU_OK && snapshot.hdr_changed == 1u);
     BTBHGPUCreationStats before;
     btbh_gpu_creation_stats(&before);
@@ -1071,10 +1224,14 @@ static void check_overrides(BTBHGPUDevice *device) {
     set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
     set_env("BTBH_GPU_HDR", "off");
     set_env("BTBH_GPU_HDR_NITS", "300,600");
+    /* (Delta review D3: a value that isn't a number is no override; 0.21.0's first fixes took it as 0.) */
+    set_env("BTBH_GPU_HDR_HSAT", "x");
     SmokeWindow smoke = open_window(device, "HDR smoke: overrides", true);
     set_env("BTBH_GPU_HDR_SIMULATE", NULL);
     set_env("BTBH_GPU_HDR", NULL);
     set_env("BTBH_GPU_HDR_NITS", NULL);
+    set_env("BTBH_GPU_HDR_HSAT", NULL);
+    assert(smoke.window->hdr_saturation_override < 0.0f);
     BTBHGPUWindowHDRState state;
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
     const uint8_t all = (uint8_t)(BTBH_GPU_HDR_OVERRIDE_MODE | BTBH_GPU_HDR_OVERRIDE_NITS |
@@ -1088,6 +1245,734 @@ static void check_overrides(BTBHGPUDevice *device) {
     (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
     assert(strstr(line, " cause=host overrides=mode,nits,simulate") != NULL);
     printf("overrides: %s\n", line);
+    btbh_gpu_window_destroy(smoke.window);
+}
+
+/* ---- Phase 2 (0.21.0) ------------------------------------------------------------------------------------------ */
+
+/* The smoke's identity table (512 x 512, 64 tiles of 64 x 64), its bytes kept for the CPU emulation. */
+static uint8_t *identity_lut_pixels(void) {
+    uint8_t *lut_pixels = malloc(512u * 512u * 4u);
+    assert(lut_pixels != NULL);
+    for (uint32_t y = 0u; y < 512u; ++y) {
+        for (uint32_t x = 0u; x < 512u; ++x) {
+            const uint32_t blue = (y / 64u) * 8u + x / 64u;
+            uint8_t *texel = &lut_pixels[(y * 512u + x) * 4u];
+            texel[0] = (uint8_t)((x % 64u) * 255u / 63u);
+            texel[1] = (uint8_t)((y % 64u) * 255u / 63u);
+            texel[2] = (uint8_t)(blue * 255u / 63u);
+            texel[3] = 255u;
+        }
+    }
+    return lut_pixels;
+}
+
+/* A bilinear sample of the table at uv (clamped), as the GPU's linear sampler takes it. */
+static void lut_bilinear(const uint8_t *pixels, float u, float v, float out[3]) {
+    const float x = u * 512.0f - 0.5f;
+    const float y = v * 512.0f - 0.5f;
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float ax = x - fx;
+    const float ay = y - fy;
+    for (int channel = 0; channel < 3; ++channel) {
+        float corners[4];
+        for (int corner = 0; corner < 4; ++corner) {
+            int cx = (int)fx + (corner & 1);
+            int cy = (int)fy + (corner >> 1);
+            cx = cx < 0 ? 0 : (cx > 511 ? 511 : cx);
+            cy = cy < 0 ? 0 : (cy > 511 ? 511 : cy);
+            corners[corner] = (float)pixels[((uint32_t)cy * 512u + (uint32_t)cx) * 4u + (uint32_t)channel] / 255.0f;
+        }
+        const float top = corners[0] + (corners[1] - corners[0]) * ax;
+        const float bottom = corners[2] + (corners[3] - corners[2]) * ax;
+        out[channel] = top + (bottom - top) * ay;
+    }
+}
+
+/* production_lut.frag.hlsl's grade_lut_prepared on the CPU. */
+static void lut_prepared(const uint8_t *pixels, const float prepared[3], float out[3]) {
+    float raw[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        raw[channel] = btbh_hdr_saturate(powf(prepared[channel] > 0.0f ? prepared[channel] : 0.0f, 1.0f / 2.2f));
+    }
+    const float blue_index = raw[2] * 63.0f;
+    const float lower_index = floorf(blue_index);
+    const float upper_index = fminf(63.0f, lower_index + 1.0f);
+    const float su = 0.5f / 512.0f + raw[0] * (63.0f / 512.0f);
+    const float sv = 0.5f / 512.0f + raw[1] * (63.0f / 512.0f);
+    float lower[3];
+    float upper[3];
+    lut_bilinear(pixels, fmodf(lower_index, 8.0f) / 8.0f + su, floorf(lower_index / 8.0f) / 8.0f + sv, lower);
+    lut_bilinear(pixels, fmodf(upper_index, 8.0f) / 8.0f + su, floorf(upper_index / 8.0f) / 8.0f + sv, upper);
+    const float blend = blue_index - lower_index;
+    for (int channel = 0; channel < 3; ++channel) {
+        const float value = lower[channel] + (upper[channel] - lower[channel]) * blend;
+        out[channel] = powf(value > 0.0f ? value : 0.0f, 2.2f);
+    }
+}
+
+/* The colour (scene 1's index) a pixel's heat names, or -1: heats differ by 10 % or more. */
+static int colour_of_heat(float heat, float exposure) {
+    for (int index = 0; index < (int)INSTANCE_COUNT; ++index) {
+        const float stored[3] = {
+            btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[index][0])),
+            btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[index][1])),
+            btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[index][2])),
+        };
+        const float expected = btbh_hdr_heat(exposure, stored[0], stored[1], stored[2]);
+        if (fabsf(heat - expected) <= 2.0e-3f * expected) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+static float light_saturation(const float value[3]) {
+    float light[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        light[channel] = btbh_hdr_display_light(value[channel]);
+    }
+    const float largest = fmaxf(light[0], fmaxf(light[1], light[2]));
+    const float smallest = fminf(light[0], fminf(light[1], light[2]));
+    return largest > 0.0f ? 1.0f - smallest / largest : 0.0f;
+}
+
+/* One look of the highlight check: every pixel whose heat names a colour, the frame at P = 4.93 with saturation sigma
+   against the CPU reference from the P = 1 frame (v_sdr; with a LUT, the grade it encodes) and the heat. */
+typedef struct HighlightResult {
+    float largest_error;
+    uint32_t compared;
+    uint32_t saturated;
+    uint32_t below_knee_changed;
+} HighlightResult;
+
+static HighlightResult compare_highlights(SmokeWindow *smoke, const float *at_one, const float *frame_values,
+    const BTBHGPUWindowHDRState *state, float exposure, float knee, float shoulder, float sigma, const uint8_t *lut,
+    const float *phase1) {
+    HighlightResult result;
+    memset(&result, 0, sizeof(result));
+    for (uint32_t pixel = 0u; pixel < smoke->width * smoke->height; ++pixel) {
+        const float *sdr = &at_one[pixel * 4u];
+        const float *got = &frame_values[pixel * 4u];
+        const float heat = sdr[3];
+        if (heat <= knee) {
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                result.below_knee_changed += got[channel] != sdr[channel] ? 1u : 0u;
+            }
+        }
+        const int colour = colour_of_heat(heat, exposure);
+        if (colour < 0) {
+            continue;
+        }
+        const float stored[3] = {
+            btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[colour][0])),
+            btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[colour][1])),
+            btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[colour][2])),
+        };
+        float chroma[3];
+        btbh_hdr_scene_chroma(stored, 1.0f, chroma);
+        float expected[3];
+        if (lut != NULL) {
+            /* The LUT pass: its grade (the P = 1 frame's encoding inverted), the colour through the table, the blend in
+               the output pass's units; the output pass: the gain and the fit. */
+            float graded[3];
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                graded[channel] = btbh_hdr_srgb_to_linear(sdr[channel]);
+            }
+            float graded_chroma[3];
+            lut_prepared(lut, chroma, graded_chroma);
+            float written[3];
+            btbh_hdr_lut_highlight(graded, graded_chroma,
+                btbh_hdr_saturation_weight(heat, knee, shoulder, sigma), written);
+            float encoded[3];
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                encoded[channel] = btbh_hdr_linear_to_srgb(written[channel]);
+            }
+            btbh_hdr_highlight_pixel(encoded, heat, chroma, 0, state->highlight_ratio, knee, shoulder, sigma, expected);
+        } else {
+            btbh_hdr_highlight_pixel(sdr, heat, chroma, 1, state->highlight_ratio, knee, shoulder, sigma, expected);
+        }
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            result.largest_error = fmaxf(result.largest_error,
+                fabsf(got[channel] - expected[channel]) / fmaxf(expected[channel], 0.05f));
+        }
+        result.compared += 1u;
+        if (phase1 != NULL && btbh_hdr_saturation_weight(heat, knee, shoulder, sigma) > 0.05f &&
+            light_saturation(got) > light_saturation(&phase1[pixel * 4u]) + 0.01f) {
+            result.saturated += 1u;
+        }
+    }
+    return result;
+}
+
+/* production_cas.frag.hlsl's CAS on the CPU at an interior pixel of an image (4 floats a pixel, RGB used), and with
+   `clamp_hdr` CAS-HDR's clamp (0.21.0, review L1 and delta D1): each channel capped at max(highest tap, 1), and where a
+   tap holds a value above 1 the result within the taps' own range, channel by channel. */
+static void cas_pixel(const float *image, uint32_t width, uint32_t x, uint32_t y, float sharpness, bool clamp_hdr,
+    float out[3]) {
+    const float *taps[5] = {
+        &image[((y - 1u) * width + x) * 4u], &image[(y * width + x - 1u) * 4u], &image[(y * width + x) * 4u],
+        &image[(y * width + x + 1u) * 4u], &image[((y + 1u) * width + x) * 4u],
+    };
+    float minimum_green = taps[0][1];
+    float maximum_green = taps[0][1];
+    float lowest[3] = { taps[0][0], taps[0][1], taps[0][2] };
+    float highest[3] = { taps[0][0], taps[0][1], taps[0][2] };
+    for (uint32_t tap = 1u; tap < 5u; ++tap) {
+        minimum_green = fminf(minimum_green, taps[tap][1]);
+        maximum_green = fmaxf(maximum_green, taps[tap][1]);
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            lowest[channel] = fminf(lowest[channel], taps[tap][channel]);
+            highest[channel] = fmaxf(highest[channel], taps[tap][channel]);
+        }
+    }
+    const float amplitude = 1.0f / (8.0f + (5.0f - 8.0f) * btbh_hdr_saturate(sharpness));
+    const float amount = sqrtf(btbh_hdr_saturate(fminf(1.0f - maximum_green, minimum_green) /
+        fmaxf(maximum_green, 0.0001f)));
+    const float weight = -amplitude * amount;
+    const bool over = fmaxf(highest[0], fmaxf(highest[1], highest[2])) > 1.0f;
+    for (uint32_t channel = 0u; channel < 3u; ++channel) {
+        const float sum = taps[0][channel] + taps[1][channel] + taps[3][channel] + taps[4][channel];
+        float value = (taps[2][channel] + sum * weight) / (1.0f + 4.0f * weight);
+        if (clamp_hdr) {
+            value = over
+                ? fminf(fmaxf(value, lowest[channel]), highest[channel])
+                : fminf(value, fmaxf(highest[channel], 1.0f));
+        }
+        out[channel] = value;
+    }
+}
+
+static float encoded_luminance(const float value[3]) {
+    const float light[3] = {
+        btbh_hdr_display_light(value[0]), btbh_hdr_display_light(value[1]), btbh_hdr_display_light(value[2])
+    };
+    return btbh_hdr_luminance(light);
+}
+
+/* Review L1: the LUT, CAS and highlight saturation 1 (P = 4.93, the host's knee and shoulder) on the GPU against the
+   CPU: the LUT pass from the P = 1 frame without CAS (its grade, and the colour each heat names), CAS-HDR, the output
+   pass. And how much CAS changes a lifted pixel's luminance: phase 1 (saturation 0), saturation 1 without CAS-HDR's
+   clamp (0.21.0's first build) and with it. */
+static void check_cas_case(SmokeWindow *smoke, const BTBHGPUScenePost *post, const float *at_one,
+    const uint8_t *lut_bytes, float knee, float shoulder) {
+    BTBHGPUScenePost cas = *post;
+    cas.cas_enabled = 1u;
+    cas.cas_sharpness = 0.8f;
+    set_saturation = 1.0f;
+    const BTBHGPUWindowHDRState state = set_hdr(smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    frame(smoke, &cas);
+    float *got = read_frame(smoke);
+    const uint32_t width = smoke->width;
+    const uint32_t height = smoke->height;
+    const uint32_t count = width * height;
+    /* The LUT pass's output at each pixel (halves), for sigma 1 and sigma 0; -1 in alpha where unknown. */
+    float *written[2];
+    for (uint32_t model = 0u; model < 2u; ++model) {
+        written[model] = malloc(count * 4u * sizeof(float));
+        assert(written[model] != NULL);
+    }
+    for (uint32_t pixel = 0u; pixel < count; ++pixel) {
+        const float heat = at_one[pixel * 4u + 3u];
+        float graded[3];
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            graded[channel] = btbh_hdr_srgb_to_linear(at_one[pixel * 4u + channel]);
+        }
+        const float weight = btbh_hdr_saturation_weight(heat, knee, shoulder, 1.0f);
+        float blended[3];
+        bool known = true;
+        if (weight > 0.0f) {
+            const int colour = colour_of_heat(heat, 1.0f);
+            if (colour < 0) {
+                known = false;
+                memcpy(blended, graded, sizeof(blended));
+            } else {
+                const float stored[3] = {
+                    btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[colour][0])),
+                    btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[colour][1])),
+                    btbh_hdr_half_to_float(btbh_hdr_float_to_half(highlight_colours[colour][2])),
+                };
+                float chroma[3];
+                btbh_hdr_scene_chroma(stored, 1.0f, chroma);
+                float graded_chroma[3];
+                lut_prepared(lut_bytes, chroma, graded_chroma);
+                btbh_hdr_lut_highlight(graded, graded_chroma, weight, blended);
+            }
+        } else {
+            memcpy(blended, graded, sizeof(blended));
+        }
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            written[0][pixel * 4u + channel] = btbh_hdr_half_to_float(btbh_hdr_float_to_half(blended[channel]));
+            written[1][pixel * 4u + channel] = btbh_hdr_half_to_float(btbh_hdr_float_to_half(graded[channel]));
+        }
+        written[0][pixel * 4u + 3u] = known ? heat : -1.0f;
+        written[1][pixel * 4u + 3u] = heat;
+    }
+    /* The output pass on a value (sigma 1: unclamped where its weight is above 0; sigma 0: saturate). */
+    float largest_error = 0.0f;
+    uint32_t compared = 0u;
+    uint32_t lifted = 0u;
+    /* CAS's relative luminance change on lifted pixels, signed: 0 phase 1, 1 saturation 1 unclamped, 2 CAS-HDR. */
+    float *changes[3];
+    for (uint32_t model = 0u; model < 3u; ++model) {
+        changes[model] = malloc(count * sizeof(float));
+        assert(changes[model] != NULL);
+    }
+    for (uint32_t y = 1u; y + 1u < height; ++y) {
+        for (uint32_t x = 1u; x + 1u < width; ++x) {
+            const uint32_t pixel = y * width + x;
+            const uint32_t neighbours[5] = { pixel - width, pixel - 1u, pixel, pixel + 1u, pixel + width };
+            bool known = true;
+            for (uint32_t tap = 0u; tap < 5u; ++tap) {
+                known = known && written[0][neighbours[tap] * 4u + 3u] >= 0.0f;
+            }
+            if (!known) {
+                continue;
+            }
+            const float heat = at_one[pixel * 4u + 3u];
+            float results[5][3];
+            /* 0: sigma 1, CAS-HDR (clamped); 1: sigma 1, unclamped; 2: sigma 1, no CAS; 3: sigma 0, CAS; 4: sigma 0,
+               no CAS. */
+            for (uint32_t model = 0u; model < 5u; ++model) {
+                const float sigma = model < 3u ? 1.0f : 0.0f;
+                const float *image = written[model < 3u ? 0u : 1u];
+                float value[3];
+                if (model == 2u || model == 4u) {
+                    memcpy(value, &image[pixel * 4u], sizeof(value));
+                } else {
+                    cas_pixel(image, width, x, y, cas.cas_sharpness, model == 0u, value);
+                    for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                        value[channel] = btbh_hdr_half_to_float(btbh_hdr_float_to_half(value[channel]));
+                    }
+                }
+                const bool unclamped = btbh_hdr_saturation_weight(heat, knee, shoulder, sigma) > 0.0f;
+                float encoded[3];
+                for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                    const float mapped = unclamped ? fmaxf(value[channel], 0.0f) : btbh_hdr_saturate(value[channel]);
+                    encoded[channel] = btbh_hdr_linear_to_srgb(mapped);
+                }
+                const float no_chroma[3] = { 0.0f, 0.0f, 0.0f };
+                btbh_hdr_highlight_pixel(encoded, heat, no_chroma, 0, state.highlight_ratio, knee, shoulder, sigma,
+                    results[model]);
+            }
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                largest_error = fmaxf(largest_error, fabsf(got[pixel * 4u + channel] - results[0][channel]) /
+                    fmaxf(results[0][channel], 0.05f));
+            }
+            compared += 1u;
+            if (heat > knee) {
+                const float reference = encoded_luminance(results[2]);
+                const float phase1_reference = encoded_luminance(results[4]);
+                changes[0][lifted] = (encoded_luminance(results[3]) - phase1_reference) /
+                    fmaxf(phase1_reference, 1.0e-3f);
+                changes[1][lifted] = (encoded_luminance(results[1]) - reference) / fmaxf(reference, 1.0e-3f);
+                changes[2][lifted] = (encoded_luminance(results[0]) - reference) / fmaxf(reference, 1.0e-3f);
+                lifted += 1u;
+            }
+        }
+    }
+    printf("highlights (LUT, CAS %.1f, saturation 1): %u pixels against the CPU's CAS-HDR within %.4f\n",
+        (double)cas.cas_sharpness, compared, (double)largest_error);
+    static const char *const model_names[3] = {
+        "phase 1 (saturation 0)", "saturation 1, unclamped", "saturation 1, CAS-HDR's clamp"
+    };
+    float brightest[3];
+    for (uint32_t model = 0u; model < 3u; ++model) {
+        float darkest = 0.0f;
+        float sum = 0.0f;
+        brightest[model] = 0.0f;
+        uint32_t over_ten = 0u;
+        for (uint32_t index = 0u; index < lifted; ++index) {
+            const float value = changes[model][index];
+            brightest[model] = fmaxf(brightest[model], value);
+            darkest = fminf(darkest, value);
+            sum += fabsf(value);
+            over_ten += fabsf(value) > 0.1f ? 1u : 0u;
+        }
+        printf("  CAS on %u lifted pixels, %s: luminance up to %+.1f %% and %+.1f %%, mean |change| %.2f %%, %u beyond "
+            "10 %%\n", lifted, model_names[model], 100.0 * (double)brightest[model], 100.0 * (double)darkest,
+            100.0 * (double)(sum / (float)(lifted > 0u ? lifted : 1u)), over_ten);
+    }
+    assert(compared > 3000u && lifted > 500u);
+    assert(largest_error <= 1.0e-2f);
+    /* CAS-HDR's clamp brightens no lifted pixel more than unclamped CAS. */
+    assert(brightest[2] <= brightest[1] + 1.0e-4f);
+    for (uint32_t model = 0u; model < 3u; ++model) {
+        free(changes[model]);
+    }
+    free(written[0]);
+    free(written[1]);
+    free(got);
+
+    /* Delta review D1: taps all at or under 1 can still sharpen a channel past 1, which the output pass, unclamped past
+       the knee once saturation is above 0, would show. The reviewer's orange edge: CAS-HDR caps it at 1, saturate's
+       clip, so the picture doesn't jump as saturation leaves 0. */
+    float edge[9 * 4];
+    for (uint32_t index = 0u; index < 9u; ++index) {
+        const bool centre = index == 4u;
+        edge[index * 4u] = centre ? 0.97f : 0.55f;
+        edge[index * 4u + 1u] = centre ? 0.45f : 0.40f;
+        edge[index * 4u + 2u] = 0.20f;
+        edge[index * 4u + 3u] = 1.3f;
+    }
+    float plain[3];
+    float capped[3];
+    cas_pixel(edge, 3u, 1u, 1u, 0.35f, false, plain);
+    cas_pixel(edge, 3u, 1u, 1u, 0.35f, true, capped);
+    assert(plain[0] > 1.0f);
+    for (uint32_t channel = 0u; channel < 3u; ++channel) {
+        assert(capped[channel] == fminf(plain[channel], 1.0f));
+    }
+    /* On the GPU: with CAS at 0.35, saturation 0.001 is saturation 0 to within its tiny weight. */
+    cas.cas_sharpness = 0.35f;
+    set_saturation = 0.0f;
+    (void)set_hdr(smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    frame(smoke, &cas);
+    float *at_zero = read_frame(smoke);
+    set_saturation = 0.001f;
+    (void)set_hdr(smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    frame(smoke, &cas);
+    float *at_tiny = read_frame(smoke);
+    /* (In encoded units: a dark pixel by a highlight's edge moves by a half's last bit there, which CAS amplifies; the
+       jump the review found is a tenth of a unit.) */
+    float largest_step = 0.0f;
+    float largest_lifted_luminance = 0.0f;
+    for (uint32_t pixel = 0u; pixel < count; ++pixel) {
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            largest_step = fmaxf(largest_step, fabsf(at_tiny[pixel * 4u + channel] - at_zero[pixel * 4u + channel]));
+        }
+        if (at_one[pixel * 4u + 3u] > knee) {
+            const float before = encoded_luminance(&at_zero[pixel * 4u]);
+            largest_lifted_luminance = fmaxf(largest_lifted_luminance,
+                fabsf(encoded_luminance(&at_tiny[pixel * 4u]) - before) / fmaxf(before, 1.0e-3f));
+        }
+    }
+    printf("highlights (LUT, CAS 0.35): saturation 0.001 against 0: largest difference %.5f in the encoding, %.3f %% in a "
+        "lifted pixel's luminance (the orange edge's red, unclamped: %.3f, capped: %.3f)\n", (double)largest_step,
+        100.0 * (double)largest_lifted_luminance, (double)plain[0], (double)capped[0]);
+    assert(largest_step <= 4.0e-3f && largest_lifted_luminance <= 2.0e-3f);
+    free(at_zero);
+    free(at_tiny);
+}
+
+/* Highlight saturation and the host's knee and shoulder on the GPU against the CPU reference, with and without a LUT;
+   saturation 0 is phase 1's lift; a change of the controls while a frame is pending reaches the next frame. */
+static void check_highlight(BTBHGPUDevice *device) {
+    set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
+    set_env("BTBH_GPU_HDR_DITHER", "0");
+    set_env("BTBH_GPU_HDR_DEBUG", "heat");
+    SmokeWindow smoke = open_window(device, "HDR smoke: highlights", false);
+    set_env("BTBH_GPU_HDR_SIMULATE", NULL);
+    set_env("BTBH_GPU_HDR_DITHER", NULL);
+    set_env("BTBH_GPU_HDR_DEBUG", NULL);
+    scene_set = 1;
+    uint8_t *lut_bytes = identity_lut_pixels();
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *lut = btbh_gpu_window_texture_create_rgba8_ex(smoke.window, lut_bytes, 512u, 512u, 0u,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+        &texture_report);
+    assert(lut != NULL);
+    const float knee = 0.9f;
+    const float shoulder = 2.5f;
+    for (uint32_t variant = 0u; variant < 2u; ++variant) {
+        const bool with_lut = variant == 1u;
+        BTBHGPUScenePost post = smoke_post();
+        if (with_lut) {
+            /* v2's: PBR Neutral through its table. */
+            post.tonemap_mode = BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
+            post.lut_enabled = 1u;
+            post.lut_texture = lut;
+        }
+        set_knee = knee;
+        set_shoulder = shoulder;
+        set_saturation = 0.0f;
+        BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 203.0f);
+        assert(state.active == 1u && state.highlight_ratio == 1.0f);
+        frame(&smoke, &post);
+        float *at_one = read_frame(&smoke);
+        state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+        frame(&smoke, &post);
+        float *phase1 = read_frame(&smoke);
+        /* Saturation 0: phase 1's lift with the host's knee and shoulder (the CPU gain of the heat). */
+        const HighlightResult flat = compare_highlights(&smoke, at_one, phase1, &state, 1.0f, knee, shoulder, 0.0f,
+            NULL, NULL);
+        float largest_gain_error = 0.0f;
+        for (uint32_t pixel = 0u; pixel < smoke.width * smoke.height; ++pixel) {
+            const float heat = at_one[pixel * 4u + 3u];
+            const float gain = btbh_hdr_gain(heat, state.highlight_ratio, knee, shoulder);
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                const float base = at_one[pixel * 4u + channel];
+                if (base >= 0.05f) {
+                    const float measured = powf(phase1[pixel * 4u + channel] / base, 2.2f);
+                    largest_gain_error = fmaxf(largest_gain_error, fabsf(measured - gain) / gain);
+                }
+            }
+        }
+        printf("highlights%s: saturation 0 is phase 1's lift: largest gain error %.4f, %u colour pixels within %.4f, "
+            "%u values at or below the knee changed\n", with_lut ? " (LUT)" : "", (double)largest_gain_error,
+            flat.compared, (double)flat.largest_error, flat.below_knee_changed);
+        assert(largest_gain_error <= 0.01f && flat.below_knee_changed == 0u && flat.compared > 300u);
+        assert(flat.largest_error <= 3.0e-3f);
+        if (!with_lut) {
+            /* The state's values in use: the host's knee and shoulder, whatever the tone mapper. */
+            assert(state.highlight_knee == knee && state.highlight_shoulder == shoulder);
+        }
+
+        /* Saturation 1 and 0.6 against the CPU. A change while a frame is pending reaches the next frame: the pending
+           frame is saturation 0's to the byte. */
+        const float sigmas[2] = { 1.0f, 0.6f };
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            BTBHGPUSceneReport report;
+            assert(present_scene(&smoke, &post, &report) == BTBH_GPU_OK);
+            set_saturation = sigmas[index];
+            const BTBHGPUWindowHDRState saturated = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+            assert(saturated.highlight_saturation == sigmas[index]);
+            btbh_gpu_window_request_presented_frame_readback(smoke.window);
+            canvas(&smoke);
+            if (index == 0u) {
+                float *pending = read_frame(&smoke);
+                assert(memcmp(pending, phase1, smoke.width * smoke.height * 4u * sizeof(float)) == 0);
+                free(pending);
+            }
+            frame(&smoke, &post);
+            check_encode(&smoke, &saturated, with_lut ? "highlights (LUT), saturation" : "highlights, saturation");
+            float *lifted = read_frame(&smoke);
+            const HighlightResult result = compare_highlights(&smoke, at_one, lifted, &saturated, 1.0f, knee, shoulder,
+                sigmas[index], with_lut ? lut_bytes : NULL, phase1);
+            printf("highlights%s, saturation %.1f: %u colour pixels against the CPU, largest relative error %.4f; %u "
+                "more saturated than phase 1; %u values at or below the knee changed\n", with_lut ? " (LUT)" : "",
+                (double)sigmas[index], result.compared, (double)result.largest_error, result.saturated,
+                result.below_knee_changed);
+            assert(result.compared > 300u && result.saturated > 100u && result.below_knee_changed == 0u);
+            assert(result.largest_error <= (with_lut ? 6.0e-3f : 3.0e-3f));
+            if (!with_lut && index == 0u) {
+                /* Tilt-shift's output: in its focus band (where its sigma-0 frame is the output pass's) the same. */
+                BTBHGPUScenePost tilt = post;
+                tilt.tilt_shift_enabled = 1u;
+                tilt.focus_point_x = 0.5f;
+                tilt.focus_point_y = 0.5f;
+                tilt.focus_direction_x = 1.0f;
+                tilt.focus_half_width = 0.2f;
+                tilt.maximum_radius_pixels = 6.0f;
+                frame(&smoke, &tilt);
+                float *tilted = read_frame(&smoke);
+                set_saturation = 0.0f;
+                (void)set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+                frame(&smoke, &tilt);
+                float *tilted_flat = read_frame(&smoke);
+                uint32_t in_focus = 0u;
+                float largest_tilt = 0.0f;
+                for (uint32_t pixel = 0u; pixel < smoke.width * smoke.height; ++pixel) {
+                    /* (The band: rows within 0.18 of the middle, inside its half width of 0.2: no blur there.) */
+                    const float row = ((float)(pixel / smoke.width) + 0.5f) / (float)smoke.height;
+                    if (fabsf(row - 0.5f) > 0.18f ||
+                        btbh_hdr_saturation_weight(at_one[pixel * 4u + 3u], knee, shoulder, 1.0f) <= 0.0f) {
+                        continue;
+                    }
+                    in_focus += 1u;
+                    for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                        const uint32_t at = pixel * 4u + channel;
+                        largest_tilt = fmaxf(largest_tilt, fabsf(tilted[at] - lifted[at]) / fmaxf(lifted[at], 0.05f));
+                        largest_tilt = fmaxf(largest_tilt,
+                            fabsf(tilted_flat[at] - phase1[at]) / fmaxf(phase1[at], 0.05f));
+                    }
+                }
+                printf("highlights, tilt-shift: %u lifted pixels in its focus band equal the output pass's within "
+                    "%.4f\n", in_focus, (double)largest_tilt);
+                assert(in_focus > 50u && largest_tilt <= 1.0e-3f);
+                free(tilted);
+                free(tilted_flat);
+                set_saturation = sigmas[index];
+                (void)set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+            }
+            free(lifted);
+        }
+        char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
+        const uint32_t length = btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
+        assert(strstr(line, " knee=0.900 tau=2.500 hsat=0.60 ") != NULL && strstr(line, " switch_ms=") != NULL);
+        printf("highlights (%u characters): %s\n", length, line);
+        if (with_lut) {
+            check_cas_case(&smoke, &post, at_one, lut_bytes, knee, shoulder);
+        }
+        free(at_one);
+        free(phase1);
+    }
+
+    /* The tail with saturation 1, the LUT, CAS and tilt-shift, and SMAA: finite, under the tail's peak. */
+    set_saturation = 1.0f;
+    BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    const float peak = powf(state.highlight_ratio, 1.0f / 2.2f);
+    for (uint32_t variant = 0u; variant < 3u; ++variant) {
+        BTBHGPUScenePost post = smoke_post();
+        post.tonemap_mode = BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
+        post.lut_enabled = variant != 2u ? 1u : 0u;
+        post.lut_texture = lut;
+        post.cas_enabled = 1u;
+        post.cas_sharpness = 0.8f;
+        post.anti_aliasing = variant == 1u ? 2u : 0u;
+        post.tilt_shift_enabled = variant != 1u ? 1u : 0u;
+        post.focus_point_x = 0.5f;
+        post.focus_point_y = 0.5f;
+        post.focus_direction_x = 1.0f;
+        post.focus_half_width = 0.1f;
+        post.maximum_radius_pixels = 6.0f;
+        if (variant == 1u) {
+            post.exposure = 1.0e6f;
+        }
+        frame(&smoke, &post);
+        float *values = read_frame(&smoke);
+        uint32_t bad = 0u;
+        for (uint32_t index = 0u; index < smoke.width * smoke.height * 4u; ++index) {
+            if (index % 4u != 3u && (!(values[index] >= 0.0f) || values[index] > peak * 1.002f)) {
+                bad += 1u;
+            }
+        }
+        printf("highlights, tail %u (saturation 1): %u values out of [0, peak]\n", variant, bad);
+        assert(bad == 0u);
+        free(values);
+    }
+    set_knee = 0.0f;
+    set_shoulder = 0.0f;
+    set_saturation = 0.0f;
+    scene_set = 0;
+    free(lut_bytes);
+    btbh_gpu_texture_destroy(lut);
+    btbh_gpu_window_destroy(smoke.window);
+}
+
+/* BTBH_GPU_HDR_KNEE and BTBH_GPU_HDR_SHOULDER win over the host's controls (the TONE override bit), on the GPU too. */
+static void check_tone_switches(BTBHGPUDevice *device) {
+    set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
+    set_env("BTBH_GPU_HDR_DEBUG", "heat");
+    set_env("BTBH_GPU_HDR_KNEE", "0.7");
+    set_env("BTBH_GPU_HDR_SHOULDER", "3");
+    /* (Review N2: the saturation switch, at 0 over the host's 1, so that the gain below holds per channel only if it
+       wins.) */
+    set_env("BTBH_GPU_HDR_HSAT", "0");
+    SmokeWindow smoke = open_window(device, "HDR smoke: tone switches", false);
+    set_env("BTBH_GPU_HDR_SIMULATE", NULL);
+    set_env("BTBH_GPU_HDR_DEBUG", NULL);
+    set_env("BTBH_GPU_HDR_KNEE", NULL);
+    set_env("BTBH_GPU_HDR_SHOULDER", NULL);
+    set_env("BTBH_GPU_HDR_HSAT", NULL);
+    const BTBHGPUScenePost post = smoke_post();
+    set_knee = 2.0f;
+    set_shoulder = 9.0f;
+    set_saturation = 1.0f;
+    BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 203.0f);
+    assert(state.overrides == (BTBH_GPU_HDR_OVERRIDE_SIMULATE | BTBH_GPU_HDR_OVERRIDE_TONE));
+    assert(state.highlight_saturation == 0.0f);
+    /* The switch's knee is a curve output: it waits for a scene's tone mapper. */
+    assert(state.highlight_knee == 0.0f && state.highlight_shoulder == 0.0f);
+    const uint32_t before_frame = state.serial;
+    frame(&smoke, &post);
+    /* Review L3: the first present gives the tone mapper, and the state's knee and shoulder (and the line) follow at once,
+       with no new serial. */
+    const float knee = btbh_hdr_knee_input(BTBH_HDR_TONEMAP_ACES, 1.0f, 0.7f);
+    assert(smoke.window->hdr_state.highlight_knee == knee && smoke.window->hdr_state.serial == before_frame);
+    char knee_text[32];
+    (void)snprintf(knee_text, sizeof(knee_text), " knee=%.3f tau=", (double)knee);
+    char first_line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
+    (void)btbh_gpu_window_hdr_describe(smoke.window, first_line, sizeof(first_line));
+    assert(strstr(first_line, knee_text) != NULL);
+    float *at_one = read_frame(&smoke);
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    assert(state.highlight_knee == knee && state.highlight_shoulder == 3.0f * knee);
+    frame(&smoke, &post);
+    float *lifted = read_frame(&smoke);
+    float largest_gain_error = 0.0f;
+    uint32_t lifted_pixels = 0u;
+    for (uint32_t pixel = 0u; pixel < smoke.width * smoke.height; ++pixel) {
+        const float heat = at_one[pixel * 4u + 3u];
+        const float gain = btbh_hdr_gain(heat, state.highlight_ratio, knee, 3.0f * knee);
+        lifted_pixels += gain > 1.01f ? 1u : 0u;
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            const float base = at_one[pixel * 4u + channel];
+            if (base >= 0.05f) {
+                const float measured = powf(lifted[pixel * 4u + channel] / base, 2.2f);
+                largest_gain_error = fmaxf(largest_gain_error, fabsf(measured - gain) / gain);
+            }
+        }
+    }
+    char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
+    (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
+    printf("tone switches: the gain follows BTBH_GPU_HDR_KNEE=0.7 (heat %.3f), BTBH_GPU_HDR_SHOULDER=3 and "
+        "BTBH_GPU_HDR_HSAT=0 over the host's 2, 9 and 1: largest error %.4f over %u lifted pixels\n", (double)knee,
+        (double)largest_gain_error, lifted_pixels);
+    assert(strstr(line, " overrides=simulate,tone ") != NULL && strstr(line, " hsat=0.00 ") != NULL);
+    assert(lifted_pixels > 50u && largest_gain_error <= 0.01f);
+    set_knee = 0.0f;
+    set_shoulder = 0.0f;
+    set_saturation = 0.0f;
+    free(at_one);
+    free(lifted);
+    btbh_gpu_window_destroy(smoke.window);
+}
+
+/* The automatic peak (peak_nits 0), on a simulated display with its own report and luminance model, so that the rules
+   are tested the same on every host: gamescope's 1499 under Wine gives 800 (logged, the WINE_FALLBACK source);
+   elsewhere the report capped at 1000; a smaller report as it is; the host's own peak. Then Apple's EDR (relative
+   luminance: a headroom and no peak in nits): the headroom times paper white, at most 1000 (EDR). */
+static void check_auto_peak(BTBHGPUDevice *device) {
+    set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
+    SmokeWindow smoke = open_window(device, "HDR smoke: auto peak", true);
+    set_env("BTBH_GPU_HDR_SIMULATE", NULL);
+    /* (Absolute nits, as Windows and gamescope report, whatever this host is: Apple's model is relative luminance.) */
+    smoke.window->hdr_simulate_luminance = 1u;
+    smoke.window->hdr_simulate_peak = 1000.0f;
+    BTBHGPUWindowHDRState state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
+    assert(state.relative_luminance == 0u && fabsf(state.display_peak_nits - 1000.0f) < 0.1f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_REPORTED && fabsf(state.peak_nits - 1000.0f) < 0.1f);
+    smoke.window->hdr_simulate_peak = 1499.0f;
+    smoke.window->under_wine = true;
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
+    (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
+    printf("auto peak, Wine reporting %.1f: %s\n", (double)state.display_peak_nits, line);
+    assert(fabsf(state.display_peak_nits - 1499.0f) < 0.5f && state.under_wine == 1u);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_WINE_FALLBACK && state.peak_nits == 800.0f);
+    assert(fabsf(state.highlight_ratio - 800.0f / 203.0f) < 1.0e-4f);
+    assert(strstr(line, " peak=800 peak_source=wine_fallback P=3.94 ") != NULL);
+    /* (Not cut: a Machine-like line passes 512 characters with the new fields.) */
+    assert(strstr(line, " switch_ms=") != NULL && strlen(line) + 1u < sizeof(line));
+    assert(smoke.window->hdr_wine_peak_logged);
+    smoke.window->under_wine = false;
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_REPORTED && fabsf(state.peak_nits - 1000.0f) < 0.1f);
+    smoke.window->hdr_simulate_peak = 600.0f;
+    smoke.window->under_wine = true;
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_REPORTED && fabsf(state.peak_nits - 600.0f) < 0.1f);
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 1200.0f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_SETTING && state.peak_nits == 1200.0f);
+    printf("auto peak: 1499 under Wine 800, elsewhere 1000; 600 as it is; the host's 1200 its own\n");
+    smoke.window->under_wine = false;
+
+    /* Apple's EDR: relative luminance, headroom 600 / 203 and no peak in nits. (The settings' peak back to 0; nits
+       alone don't ask SDL again, hdr_state does.) */
+    smoke.window->hdr_simulate_luminance = 2u;
+    smoke.window->hdr_simulate_peak = 600.0f;
+    (void)set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 0.0f);
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    (void)btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
+    printf("auto peak, Apple's EDR headroom %.3f: %s\n", (double)state.hdr_headroom, line);
+    assert(state.relative_luminance == 1u && state.display_peak_nits == 0.0f && state.display_sdr_white_nits == 0.0f);
+    assert(fabsf(state.hdr_headroom - 600.0f / 203.0f) < 1.0e-4f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_EDR && fabsf(state.peak_nits - 600.0f) < 0.1f);
+    assert(fabsf(state.highlight_ratio - state.hdr_headroom) < 1.0e-4f);
+    assert(strstr(line, " peak=600 peak_source=edr P=2.96 ") != NULL);
+    /* A headroom past the cap: 1000 nits, P under the headroom. */
+    smoke.window->hdr_simulate_peak = 4000.0f;
+    assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_EDR && state.peak_nits == 1000.0f);
+    assert(fabsf(state.highlight_ratio - 1000.0f / 203.0f) < 1.0e-4f);
+    /* The host's own peak, as everywhere (its ratio capped at the headroom, 4000 / 203). */
+    state = set_hdr(&smoke, BTBH_GPU_HDR_MODE_AUTO, 0.0f, 1200.0f);
+    assert(state.peak_source == BTBH_GPU_HDR_PEAK_SETTING && fabsf(state.highlight_ratio - 1200.0f / 203.0f) < 1.0e-4f);
+    printf("auto peak, Apple's EDR: the headroom times paper white (600), capped at 1000; the host's 1200 its own\n");
+    smoke.window->hdr_simulate_peak = 0.0f;
+    smoke.window->hdr_simulate_luminance = 0u;
     btbh_gpu_window_destroy(smoke.window);
 }
 
@@ -1363,13 +2248,17 @@ int main(void) {
     check_plain_window(device);
     check_simulated(device, "hdr10");
     check_simulated(device, "scrgb");
-    check_toggle(device);
+    check_toggle(device, false);
+    check_toggle(device, true);
     check_frame_nits(device);
     check_auto(device);
     check_overrides(device);
     check_encode_unavailable(device);
     check_copies(device);
     check_tail(device);
+    check_highlight(device);
+    check_tone_switches(device);
+    check_auto_peak(device);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
     printf("hdr smoke passed\n");
