@@ -2608,6 +2608,22 @@ static void check_light_factor_config(SmokeWindow *smoke, const LightConfig *con
     set_light_factor(&scene, light, LIGHT_ALL & 0x24u, NAN, true);
     uint8_t *dark = render(smoke, &scene);
     uint8_t *old_dark = render_blackout(smoke, config, 0u, 0.0f, LIGHT_ALL, 0.0f);
+    /* 0.20.0: each of the three alone, every light batch at it, printed before either check fails (Metal's fast math
+       took a NaN for 1 in v0.19.1's shaders: production_light_factor.hlsli). */
+    {
+        static const float values[3] = { 0.0f, -1.5f, NAN };
+        static const char *const names[3] = { "0", "-1.5", "NaN" };
+        uint32_t counts[3];
+        for (uint32_t index = 0u; index < 3u; ++index) {
+            uint8_t *alone = render_blackout(smoke, config, LIGHT_ALL, values[index], 0u, 1.0f);
+            int largest = 0;
+            counts[index] = differing_pixels(alone, old_dark, &largest);
+            printf("LIGHT_FACTOR, %s: every light batch at %s against v2's Dark batches: %u pixels differ "
+                   "(largest %d)\n", config->name, names[index], counts[index], largest);
+            free(alone);
+        }
+        assert(counts[0] == 0u && counts[1] == 0u && counts[2] == 0u);
+    }
     (void)snprintf(what, sizeof(what),
         "LIGHT_FACTOR, %s: every light batch at 0 (or -1.5, or NaN) against v2's Dark batches", config->name);
     expect_same(what, dark, old_dark);
