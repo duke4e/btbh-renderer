@@ -720,7 +720,8 @@ float4 main(FragmentInput input) : SV_Target0
 // average of its pixels' normals, snapped), and a plane: the class's plane through the traced pixel. A texel holds in rgb
 // what its ray saw, times the ray's own fades; in a, minus the linear depth (ssr_linear_depth) at which the camera's ray
 // through the block's centre meets that plane, or 1 (the targets' clear) where the block traced nothing: a texel was
-// traced where a < 0, so a NaN reads as untraced. The denoise and the upsample read the targets through a point sampler
+// traced where a is a finite negative (ssr_traced, a test of its bits, so that a NaN or an infinity reads as untraced
+// whatever a backend's fast math assumes). The denoise and the upsample read the targets through a point sampler
 // at texel centres (no neighbour mixes in). (Which view drew a texel is a matter of the half-size target's own UV,
 // (t + 0.5) / its size, which the clipped draw rasterized: view_own_side takes that.)
 
@@ -728,6 +729,14 @@ float4 main(FragmentInput input) : SV_Target0
 float2 ssr_block_centre(int2 texel)
 {
     return (2.0f * float2(texel) + 1.0f) * inverse_resolution;
+}
+
+// Whether a texel's a marks a traced block: a finite negative, its bits 0x80000001 (the least negative) to 0xff7fffff
+// (-FLT_MAX). An integer test, not a float compare, so that no fast math folds a NaN's or an infinity's test (Metal's
+// may: !(a < 0) became a >= 0); the clear (1), 0, any positive value and every NaN or infinity read as untraced.
+bool ssr_traced(float a)
+{
+    return asuint(a) - 0x80000001u < 0x7f7fffffu;
 }
 
 // Whether the view-projection is orthographic: its inverse's last row (0, 0, 0, 1), w the same everywhere.
@@ -765,8 +774,10 @@ float3 ssr_block_class(int2 texel)
 // Whether two blocks' classes may share their rays. By how far their flat normals' heights lie apart, so that the
 // ground (and anything level: roofs, sills, the ice), a wall and a ceiling keep apart where they meet, where their planes'
 // depths agree (1 within 0.3, 0 from 0.6 on); and two walls by their headings, loosely, so that they part at a crease
-// (where their planes meet too: a building's corner) and what a normal map turns a wall by doesn't part it (1 within 60
-// degrees, 0 from 75: 45 and 60 parted more of the frame bench's walls of random normals, leaving holes).
+// (where their planes meet too: a building's corner) and what a normal map turns a block's average by doesn't part two
+// blocks (1 within 60 degrees, 0 from 75: 45 and 60 parted more of the frame bench's walls of random normals, leaving
+// holes). A pixel's own heading against its block's can trip it on a strong normal map; and a block straddling a
+// corner averages to a heading between the faces, which matches both (Known).
 float ssr_class_weight(float3 a, float3 b)
 {
     const float level = saturate((0.6f - abs(a.y - b.y)) / 0.3f);
@@ -1013,7 +1024,8 @@ float4 main(FragmentInput input) : SV_Target0
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     // The block's plane at its centre (where the traced surface is seen edge on, its own linear depth stands in), kept
-    // within the half floats' range (above 0, so that it marks a traced texel, and below 65504, near a plane's horizon).
+    // within the half floats' range (above 0, so that it marks a traced texel, and below 65504, near a plane's horizon;
+    // a glossy surface farther than 6e4 render units then matches no texel and takes no reflection: Known).
     float3 plane;
     const float centre_depth = clamp(
         ssr_screen_plane(traced_position, block_class, plane)
@@ -1047,7 +1059,7 @@ float4 main(FragmentInput input) : SV_Target0
     const float2 inverse_size = 1.0f / float2(size);
     const int2 texel = clamp(int2(input.position.xy), int2(0, 0), size - 1);
     const float4 centre = reflection_texture.SampleLevel(reflection_sampler, (float2(texel) + 0.5f) * inverse_size, 0.0f);
-    if (!(centre.a < 0.0f))
+    if (!ssr_traced(centre.a))
     {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
@@ -1071,7 +1083,7 @@ float4 main(FragmentInput input) : SV_Target0
             continue;
         }
         const float4 tap = index == 4 ? centre : reflection_texture.SampleLevel(reflection_sampler, at_uv, 0.0f);
-        if (!(tap.a < 0.0f))
+        if (!ssr_traced(tap.a))
         {
             continue;
         }
@@ -1128,7 +1140,7 @@ float4 main(FragmentInput input) : SV_Target0
         {
             taps[tap_index].a = 1.0f;
         }
-        any_traced = any_traced || taps[tap_index].a < 0.0f;
+        any_traced = any_traced || ssr_traced(taps[tap_index].a);
     }
     if (!any_traced)
     {
@@ -1183,7 +1195,7 @@ float4 main(FragmentInput input) : SV_Target0
     [unroll]
     for (int index = 0; index < 4; ++index)
     {
-        if (!(taps[index].a < 0.0f))
+        if (!ssr_traced(taps[index].a))
         {
             continue;
         }
