@@ -1167,7 +1167,7 @@ From master `ac9457a9` (0.19.1 and docs), for 0.21.0; it merges after 0.20.0.
    `BTBHGPUHDRPeakSource`: `SETTING` 0 (the settings' peak or `BTBH_GPU_HDR_NITS`), `REPORTED` 1 (the report above
    paper white, at most `BTBH_GPU_HDR_AUTO_PEAK_CAP_NITS`), `DEFAULT` 2 (none reported above paper white: 1000),
    `WINE_FALLBACK` 3 (under Wine, a report within 2 nits of `BTBH_GPU_HDR_GAMESCOPE_FALLBACK_PEAK_NITS`:
-   `BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS`). The line has `peak_source=` after `peak=`. The Wine fallback is logged
+   `BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS`), `EDR` 4 (on Apple, from the EDR headroom: item 18). The line has `peak_source=` after `peak=`. The Wine fallback is logged
    once a window through `SDL_Log`, with or without `BTBH_GPU_HDR_LOG`. A report at or below paper white still counts
    as none (as in phase 1), so the rule reads: Wine's 1499 as 800, else a report above paper white capped at 1000,
    else 1000. Wine is detected as before: `ntdll.dll`'s `wine_get_version` export, through SDL's loader, once at the
@@ -1254,6 +1254,30 @@ After an independent review of the first build (`ac9457a9..d48f1330`: nothing hi
 17. **`BTBH_GPU_HDR_HSAT=<s>`** (N2): the highlight saturation, 0..1, over the host's; it sets
     `BTBH_GPU_HDR_OVERRIDE_TONE`. The Machine procedure names it for the saturation steps. A value must be a number that
     fills it (`SDL_strtod`; the delta review's D3): an empty or non-numeric one is no override, not 0.
+
+After the candidate's macOS run (macOS 27.2.1, M4 Pro, an LG ULTRAGEAR+ with HDR on: 58 of 59, `btbh_gpu_hdr_smoke`'s
+automatic peak failing):
+
+18. **The automatic peak on Apple comes from the EDR headroom** (`BTBH_GPU_HDR_PEAK_EDR` = 4, `peak_source=edr`).
+    - **Why it read 0:** the peak in nits is `headroom x sdr_white_level x 80` (the diagnosis's formula) everywhere but
+      on Apple, where the nits are ratios: `btbh_gpu_hdr_query` sets `relative_luminance` from `__APPLE__` and then
+      zeroes `display_sdr_white_nits` and `display_peak_nits` (phase 1's design). So it is the platform, not SDL, the
+      property or the composition: SDL does report the headroom there (`SDL_cocoamodes.m`: the current EDR headroom
+      when above 1, else the potential one; its SDR white level a nominal 1.0).
+    - **The rule:** with relative luminance and a headroom above 1, `peak_nits` 0 is headroom times paper white (paper
+      white is the system's SDR white there), at most 1000. `display_peak_nits` stays 0 (no nits are reported). The
+      frame's P is what it was: before, the default 1000 over paper white was capped at the headroom; only `peak_nits`
+      and `peak_source` now say what is used. A host's peak and `BTBH_GPU_HDR_NITS` are taken as before.
+    - **The headroom moves** with the display's brightness. No new polling: the peak follows the headroom SDL reports
+      whenever the renderer asks SDL again, AUTO's once-a-second frame-start re-check among them (a change is a
+      `recheck` change of the state, as a headroom change already was, and reaches the next frame through the latch).
+      SDL 3.4.2 refreshes the value on macOS's screen-parameter notifications (`SDL_cocoaevents.m`).
+    - **Tests independent of the host:** a test's knob gives the simulated display its luminance model (absolute nits
+      or Apple's relative luminance) and its own reported peak, so the smoke checks the absolute rules (1000, Wine's
+      1499, 600, the host's peak) and the Apple one (headroom 2.96: 600, `edr`; 19.7: 1000) on every host; the plain
+      window's check follows what its real display reports. The CPU test checks the rule itself.
+    - Re-checked on Windows: `check.ps1` 59/59, the Swift suite, the ten identity runs (0 px) and no shader byte
+      changed; the HDR tests pass clang `-Werror` with `__APPLE__`. The Mac re-run is the candidate's.
 
 ## Sources
 

@@ -29,7 +29,10 @@ fixed ("Review fixes").
   value for an EDID that gives no peak, while the TV is told 799) gives `BTBH_GPU_HDR_WINE_FALLBACK_PEAK_NITS` (800),
   logged once a window. Before: the reported peak uncapped. So P changes only where a display reports more than 1000
   nits (now 1000), or under Wine reports 1499 (now 800; the owner's Machine: P 7.38 to 3.94 at paper 203). No report,
-  or one at or below paper white, still gives 1000; a report between paper white and 1000 is used as before.
+  or one at or below paper white, still gives 1000; a report between paper white and 1000 is used as before. On Apple,
+  where SDL gives the EDR headroom and no peak in nits, the peak is the headroom times paper white, at most 1000
+  (`peak_source` `edr`): P is what it was (the default was capped at the headroom), only `peak_nits` and the source now
+  say what is used (below, "The Mac check").
 - Nothing else in an HDR frame changes: with the shoulder at 4 again (`BTBH_GPU_HDR_SHOULDER=4`) and the same peak,
   0.21.0's HDR frames at saturation 0 equal master's byte for byte. Checked on the HDR smoke's scene in simulated HDR10
   (the RGBA16F frame read back, heat in alpha), nine looks at P = 1 and 1000 / 203: ACES; PBR Neutral with the LUT;
@@ -63,7 +66,8 @@ fixed ("Review fixes").
   SDR colour; with the LUT, CAS-HDR caps a channel at 1, or within its five taps' range where a tap passes 1 (both
   below).
 - **The state reports what is in use** in what were its reserved words: `peak_source` (byte 78, a new
-  **`BTBHGPUHDRPeakSource`**: `SETTING`, `REPORTED`, `DEFAULT`, `WINE_FALLBACK`; `change_reserved` is `[1]` at 79),
+  **`BTBHGPUHDRPeakSource`**: `SETTING`, `REPORTED`, `DEFAULT`, `WINE_FALLBACK`, `EDR`; `change_reserved` is `[1]` at
+  79),
   `highlight_knee` (80), `highlight_shoulder` (84), `highlight_saturation` (88); `reserved` is `[1]` (92). A knee from
   the tone mapper is the one for the window's latest scene present's tone mapper (0 before any, as is a default
   shoulder); these follow the scene at once, without a new serial (the serial's one exception, which the header names).
@@ -114,6 +118,22 @@ its fixes (`d48f1330..889efd5c`) low items only. Their findings, fixed on the br
   recording (N1, ahead of RFC 0015's frame thread).
 - **`BTBH_GPU_HDR_HSAT`** (N2) for the Machine's saturation steps before v2 wires `highlight_saturation`; a value
   that isn't a number filling it is ignored (the delta review's D3).
+
+#### The Mac check
+The candidate's macOS run (macOS 27.2.1, M4 Pro, an LG ULTRAGEAR+ with HDR on) passed 58 of 59: `btbh_gpu_hdr_smoke`'s
+automatic peak expected a reported peak, and on Apple there is none in nits (the renderer zeroes the peak there, the
+nits being ratios; SDL reports the EDR headroom).
+- **Apple's automatic peak** is the EDR headroom times paper white, at most 1000, **`BTBH_GPU_HDR_PEAK_EDR`** (4,
+  `peak_source=edr`): `display_peak_nits` stays 0. The headroom moves with the display's brightness; the peak follows it
+  whenever the renderer asks SDL again (AUTO's once-a-second re-check among them), from the next frame. SDL 3.4.2
+  refreshes the value on macOS's screen-parameter notifications.
+- **The smoke no longer depends on the host's display:** the simulated display has its own luminance model and reported
+  peak, so the absolute rules and the Apple one are checked on every platform; the plain window's check follows its real
+  display.
+- **Re-checked on Windows** (RTX 3070 Ti): `check.ps1` 59/59 (110 shaders), the Swift suite 306 (2 skipped), identity
+  421 images a mode in the ten runs (four modes, the same through `present_views`, plain and verify with the cost log)
+  with 0 px different and 0 run-verify mismatches, the views smoke in four modes; no shader changes a byte (but the
+  three FSR 3 compute shaders' MSL, which vary on every build); the HDR tests under clang `-Werror` with `__APPLE__`.
 
 #### Compatibility
 - No struct changes size: `BTBHGPUWindowHDRSettings` stays 32 bytes, `BTBHGPUWindowHDRState` 224 (static asserts).
