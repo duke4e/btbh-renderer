@@ -24,6 +24,13 @@
  *   wall's own reflection (its blue: more than 3 levels beyond the reference's in 1 % of the pixels at most), and the
  *   wall within 3 pixels of the floor keeps its blue and takes none of the floor's red. Silhouettes: by the glossy box
  *   the floor's error is at most twice the floor's elsewhere, plus 4 levels (no bleeding of the box's).
+ * - The storefront: rough paving in a thin strip at the foot of the glossy red wall, the glossy blue floor beyond: a
+ *   block straddling the foot doesn't trace its glass for the ground's class, so the floor past the strip takes none
+ *   of the glass's blue (more than 3 levels beyond the reference's in 1 % at most) and keeps 70 % of its red.
+ * - Orthographic: the reference scene with a wall banded by height under an orthographic camera (w 1 everywhere,
+ *   looking down more steeply) keeps its depth weights (the distance from the near plane): the floor 4 levels off the
+ *   reference at most on average, and by the glossy box (whose top reflects the other colour of the bands than the
+ *   floor beside and behind it) within 1.5 levels of that (with view depths it was some 3.5 levels more).
  * - The split line: two views of one camera, view 0 seeing a red copy of the scene, view 1 a blue one, on a vertical
  *   line through pixel centres and a diagonal at 30 degrees: no pixel of view 0's half takes blue in its reflection,
  *   nor of view 1's red (0 taps across the line); farther than 24 render pixels from the upright line each half's
@@ -178,7 +185,9 @@ static void multiply(const float a[16], const float b[16], float out[16]) {
     }
 }
 
-static SmokeCamera look_at(const float eye[3], const float target[3], uint32_t width, uint32_t height) {
+/* ortho_height: 0 a perspective of CAMERA_FOV; else an orthographic view this many units high. */
+static SmokeCamera look_at_with(const float eye[3], const float target[3], uint32_t width, uint32_t height,
+    float ortho_height) {
     SmokeCamera camera;
     memset(&camera, 0, sizeof(camera));
     float forward[3];
@@ -199,17 +208,29 @@ static SmokeCamera look_at(const float eye[3], const float target[3], uint32_t w
     const float h = 1.0f / tanf(0.5f * CAMERA_FOV);
     const float aspect = (float)width / (float)height;
     const float r = CAMERA_FAR / (CAMERA_NEAR - CAMERA_FAR);
-    const float projection[16] = {
+    const float perspective[16] = {
         h / aspect, 0.0f, 0.0f, 0.0f,
         0.0f, h, 0.0f, 0.0f,
         0.0f, 0.0f, r, -1.0f,
         0.0f, 0.0f, r * CAMERA_NEAR, 0.0f,
     };
-    multiply(projection, view, camera.view_projection);
+    /* (Depth 0 at the near plane, 1 at the far one, as the perspective's.) */
+    const float depth = 1.0f / (CAMERA_NEAR - CAMERA_FAR);
+    const float orthographic[16] = {
+        2.0f / (ortho_height * aspect), 0.0f, 0.0f, 0.0f,
+        0.0f, 2.0f / ortho_height, 0.0f, 0.0f,
+        0.0f, 0.0f, depth, 0.0f,
+        0.0f, 0.0f, depth * CAMERA_NEAR, 1.0f,
+    };
+    multiply(ortho_height > 0.0f ? orthographic : perspective, view, camera.view_projection);
     memcpy(camera.right, side, sizeof(side));
     memcpy(camera.up, up, sizeof(up));
     memcpy(camera.position, eye, 3u * sizeof(float));
     return camera;
+}
+
+static SmokeCamera look_at(const float eye[3], const float target[3], uint32_t width, uint32_t height) {
+    return look_at_with(eye, target, width, height, 0.0f);
 }
 
 /* A world point's pixel (x right, y down) at width x height; false behind the camera. */
@@ -358,6 +379,13 @@ typedef enum RefMesh {
     REF_LINE,
     REF_WALL,
     REF_BOX,
+    /* The storefront (variant 3): a glossy floor from a thin rough strip at the wall's foot on. */
+    REF_STORE_GLOSSY,
+    REF_STORE_ROUGH,
+    /* The banded wall (variant 5): the wall's plane, its colour by height (red and green bands, a period of 0.64 units:
+       under the orthographic camera the floor seen past the 0.8 units high box's top reflects the wall 1.6 units lower
+       than the top does, two and a half periods, the other colour). */
+    REF_WALL_BANDS,
     REF_MESH_COUNT
 } RefMesh;
 
@@ -410,6 +438,37 @@ static void build_reference_meshes(SmokeWindow *smoke) {
     MeshBuilder box = {0};
     mesh_box(&box, 3.5f, 5.0f, 0.0f, 0.8f, -1.0f, 0.5f, white);
     smoke->ref[REF_BOX] = mesh_create(smoke->window, &box);
+    /* The storefront's floor: a rough strip along the wall's foot from 0.02 to 0.32 units deep across x (a render pixel
+       or three on the screen), the glossy floor beyond it; columns 0.25 units wide. */
+    MeshBuilder store_glossy = {0};
+    MeshBuilder store_rough = {0};
+    for (int column = 0; column < 112; ++column) {
+        const float x0 = -14.0f + 0.25f * (float)column;
+        const float x1 = x0 + 0.25f;
+        const float edge0 = WALL_Z + 0.02f + 0.30f * (float)column / 112.0f;
+        const float edge1 = WALL_Z + 0.02f + 0.30f * (float)(column + 1) / 112.0f;
+        mesh_quad(&store_rough, (float[3]){x0, 0.0f, edge0}, (float[3]){x1, 0.0f, edge1}, (float[3]){x1, 0.0f, WALL_Z},
+            (float[3]){x0, 0.0f, WALL_Z}, up, white);
+        mesh_quad(&store_glossy, (float[3]){x0, 0.0f, 12.0f}, (float[3]){x1, 0.0f, 12.0f}, (float[3]){x1, 0.0f, edge1},
+            (float[3]){x0, 0.0f, edge0}, up, white);
+    }
+    smoke->ref[REF_STORE_GLOSSY] = mesh_create(smoke->window, &store_glossy);
+    smoke->ref[REF_STORE_ROUGH] = mesh_create(smoke->window, &store_rough);
+    MeshBuilder bands = {0};
+    for (int row = 0; row < 140; ++row) {
+        const float y0 = 0.05f * (float)row;
+        const float y1 = y0 + 0.05f;
+        const float s0 = 0.5f + 0.5f * sinf(6.2831853f * y0 / 0.64f);
+        const float s1 = 0.5f + 0.5f * sinf(6.2831853f * y1 / 0.64f);
+        const float c0[3] = {0.1f + 0.7f * s0, 0.1f + 0.7f * (1.0f - s0), 0.1f};
+        const float c1[3] = {0.1f + 0.7f * s1, 0.1f + 0.7f * (1.0f - s1), 0.1f};
+        const uint32_t a = mesh_vertex(&bands, (float[3]){-14.0f, y0, WALL_Z}, front, c0);
+        const uint32_t b = mesh_vertex(&bands, (float[3]){14.0f, y0, WALL_Z}, front, c0);
+        const uint32_t c = mesh_vertex(&bands, (float[3]){14.0f, y1, WALL_Z}, front, c1);
+        const uint32_t d = mesh_vertex(&bands, (float[3]){-14.0f, y1, WALL_Z}, front, c1);
+        mesh_triangles(&bands, a, b, c, d);
+    }
+    smoke->ref[REF_WALL_BANDS] = mesh_create(smoke->window, &bands);
 }
 
 static void instance(float out[24], const float colour[4]) {
@@ -507,8 +566,12 @@ typedef struct Params {
     SSRMode ssr;
     /* The reference scene: 0 as described; 1 the contact variant (the wall lit and glossy in red, the floor blue);
        2 the ID frame (every batch unlit in a flat colour: glossy floor red, rough floor green, the line blue, the
-       wall yellow, the box magenta). The street (street 1) instead. */
+       wall yellow, the box magenta); 3 the storefront (the contact variant's wall, a thin rough strip at its foot, the
+       glossy blue floor beyond); 4 its ID frame; 5 the reference scene with a wall banded by height (its ID frame
+       variant 2's). The street (street 1) instead. */
     int variant;
+    /* An orthographic camera (the reference scene's, 9 units high) instead of the perspective. */
+    bool orthographic;
     bool street;
     /* Two views of one camera split along a line through the frame's centre at `split_degrees` from upright (90: no
        split); with colour_split view 0 sees a red copy, view 1 a blue one. */
@@ -537,9 +600,11 @@ static Params params_default(void) {
 }
 
 static SmokeCamera reference_camera(const Params *params, uint32_t width, uint32_t height) {
-    const float eye[3] = {params->pan, 3.0f, 8.0f};
-    const float target[3] = {params->pan, 0.8f, -2.0f};
-    return look_at(eye, target, width, height);
+    /* (The orthographic camera looks down more steeply, so that the floor shows past the box's top.) */
+    const float eye[3] = {params->pan, params->orthographic ? 8.0f : 3.0f, 8.0f};
+    /* (The storefront's camera turns a little, so the wall's foot crosses the half-size blocks at every phase.) */
+    const float target[3] = {params->pan + (params->variant == 3 || params->variant == 4 ? 1.2f : 0.0f), 0.8f, -2.0f};
+    return look_at_with(eye, target, width, height, params->orthographic ? 9.0f : 0.0f);
 }
 
 #define MAX_BATCHES 32u
@@ -569,6 +634,16 @@ static void reference_batches(SmokeWindow *smoke, const Params *params, SceneBui
     const float stripes[4] = {tint[0], tint[1], tint[2], 1.0f};
     const float red_wall[4] = {1.0f, 0.0f, 0.0f, 1.0f};
     const float box[4] = {0.10f * tint[0] + 0.2f * tint[1], 0.5f * tint[1], 0.10f * tint[2], 1.0f};
+    if (params->variant == 3 || params->variant == 4) {
+        const bool ids = params->variant == 4;
+        add_batch(scene, batch_of(smoke->ref[REF_STORE_GLOSSY], 0u, ids ? 1.0f : 0.05f, ids),
+            ids ? (float[4]){1, 0, 0, 1} : blue_floor, view);
+        add_batch(scene, batch_of(smoke->ref[REF_STORE_ROUGH], 0u, ids ? 1.0f : 0.6f, ids),
+            ids ? (float[4]){0, 1, 0, 1} : blue_floor, view);
+        add_batch(scene, batch_of(smoke->ref[REF_WALL], 0u, ids ? 1.0f : 0.05f, ids),
+            ids ? (float[4]){1, 1, 0, 1} : red_wall, view);
+        return;
+    }
     if (params->variant == 2) {
         add_batch(scene, batch_of(smoke->ref[REF_FLOOR_GLOSSY], 0u, 1.0f, true), (float[4]){1, 0, 0, 1}, view);
         add_batch(scene, batch_of(smoke->ref[REF_FLOOR_ROUGH], 0u, 1.0f, true), (float[4]){0, 1, 0, 1}, view);
@@ -585,8 +660,9 @@ static void reference_batches(SmokeWindow *smoke, const Params *params, SceneBui
     BTBHGPUSceneGeometryBatch line = batch_of(smoke->ref[REF_LINE], 0u, 0.05f, false);
     line.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
     add_batch(scene, line, grey, view);
-    add_batch(scene, batch_of(smoke->ref[REF_WALL], 0u, contact ? 0.05f : 1.0f, !contact), contact ? red_wall : stripes,
-        view);
+    /* (Variant 5: the banded wall, so that the box's top and the floor behind it reflect other colours.) */
+    add_batch(scene, batch_of(smoke->ref[params->variant == 5 ? REF_WALL_BANDS : REF_WALL], 0u, contact ? 0.05f : 1.0f,
+        !contact), contact ? red_wall : stripes, view);
     /* (Split in colours, the box is unlit: a lit one's white specular highlight would put the other colour in
        the reflection.) */
     add_batch(scene, batch_of(smoke->ref[REF_BOX], 0u, 0.05f, params->colour_split), box, view);
@@ -1097,7 +1173,7 @@ typedef struct ReferenceFrames {
 static ReferenceFrames reference_frames(SmokeWindow *smoke, Params params) {
     ReferenceFrames frames;
     const int variant = params.variant;
-    params.variant = 2;
+    params.variant = variant == 3 ? 4 : 2;
     params.ssr = SSR_OFF;
     frames.ids = frame_pixels(smoke, &params, NULL);
     params.variant = variant;
@@ -1382,6 +1458,108 @@ static void check_contact(SmokeWindow *smoke) {
         assert(taken[side] * 100u <= pixels[side]);
         assert(own_half[side] >= 0.7 * own_full[side]);
     }
+    free_frames(&frames);
+}
+
+/* The storefront (the review's finding 1): rough paving at the foot of a glossy red storefront, a thin strip, then the
+   glossy blue floor. A block straddling the foot holds glass pixels and rough paving and averages to the ground's class;
+   its glass pixels (a wall's class) mustn't be traced for it: the floor a block away would take what the glass reflects
+   (the blue floor). Along each column, the glossy floor's first 4 pixels past the strip. */
+static void check_storefront(SmokeWindow *smoke) {
+    Params params = params_default();
+    params.variant = 3;
+    ReferenceFrames frames = reference_frames(smoke, params);
+    dump("storefront-ids", frames.ids, REF, REF);
+    dump("storefront-full", frames.full, REF, REF);
+    dump("storefront-half", frames.half, REF, REF);
+    uint32_t pixels = 0u;
+    uint32_t taken = 0u;
+    int largest = 0;
+    double red_full = 0.0;
+    double red_half = 0.0;
+    for (uint32_t x = 0u; x < REF; ++x) {
+        uint32_t y = 1u;
+        while (y < REF && !(class_at(frames.ids, (y - 1u) * REF + x) == CLASS_WALL &&
+                            class_at(frames.ids, y * REF + x) != CLASS_WALL)) {
+            y += 1u;
+        }
+        /* Past the strip (rough) to the glossy floor. */
+        while (y < REF && class_at(frames.ids, y * REF + x) == CLASS_ROUGH) {
+            y += 1u;
+        }
+        for (uint32_t step = 0u; step < 4u && y + step < REF; ++step) {
+            const uint32_t index = (y + step) * REF + x;
+            if (class_at(frames.ids, index) != CLASS_FLOOR) {
+                break;
+            }
+            int tf[3];
+            int th[3];
+            term(frames.full, frames.off, index, tf);
+            term(frames.half, frames.off, index, th);
+            pixels += 1u;
+            largest = SDL_max(largest, th[2] - tf[2]);
+            taken += th[2] > tf[2] + 3 ? 1u : 0u;
+            red_full += tf[0];
+            red_half += th[0];
+        }
+    }
+    printf("storefront: the glossy floor's first %u pixels past the rough strip: %u take more than 3 levels of the "
+           "glass's blue beyond the reference's (largest %d), their red %.3f of the reference's\n", pixels, taken,
+        largest, red_half / fmax(red_full, 1.0));
+    assert(pixels > 1000u);
+    assert(taken * 100u <= pixels);
+    assert(red_half >= 0.7 * red_full);
+    free_frames(&frames);
+}
+
+/* Orthographic (the review's finding 3): the reference scene with the banded wall under an orthographic camera, whose w
+   is 1 everywhere. The depth weights take the distance from the near plane: by the glossy box, whose top is the ground's
+   class as the floor is and reflects other bands of the wall than the floor behind it, the floor's error stays near the
+   floor's elsewhere (with view depths, 1 everywhere, the two took each other's texels). */
+static void check_orthographic(SmokeWindow *smoke) {
+    Params params = params_default();
+    params.orthographic = true;
+    params.variant = 5;
+    /* (The box in the frame's middle.) */
+    params.pan = 4.0f;
+    ReferenceFrames frames = reference_frames(smoke, params);
+    dump("ortho-full", frames.full, REF, REF);
+    dump("ortho-half", frames.half, REF, REF);
+    double floor_error = 0.0;
+    uint32_t floor_count = 0u;
+    double box_error = 0.0;
+    uint32_t box_count = 0u;
+    for (uint32_t y = 2u; y + 2u < REF; ++y) {
+        for (uint32_t x = 2u; x + 2u < REF; ++x) {
+            const uint32_t index = y * REF + x;
+            if (class_at(frames.ids, index) != CLASS_FLOOR || term_max(frames.full, frames.off, index) <= REFLECTS) {
+                continue;
+            }
+            const int error = term_error(frames.half, frames.full, frames.off, index);
+            if (class_around(frames.ids, REF, REF, (int)x, (int)y, 3, CLASS_FLOOR)) {
+                floor_error += error;
+                floor_count += 1u;
+                continue;
+            }
+            bool by_box = false;
+            for (int dy = -2; dy <= 2 && !by_box; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    by_box = by_box || class_at(frames.ids, (uint32_t)((int)index + dy * (int)REF + dx)) == CLASS_BOX;
+                }
+            }
+            if (by_box) {
+                box_error += error;
+                box_count += 1u;
+            }
+        }
+    }
+    floor_error /= fmax((double)floor_count, 1.0);
+    box_error /= fmax((double)box_count, 1.0);
+    printf("orthographic: the floor's %u reflecting pixels away from edges err by %.2f levels on average, its %u by the "
+           "box by %.2f\n", floor_count, floor_error, box_count, box_error);
+    assert(floor_count > 10000u && box_count > 50u);
+    assert(floor_error <= 4.0);
+    assert(box_error <= floor_error + 1.5);
     free_frames(&frames);
 }
 
@@ -2128,6 +2306,8 @@ int main(void) {
     SmokeWindow reference = open_window(device, "BTBH SSR half smoke (reference)", REF, REF);
     check_reference(&reference);
     check_contact(&reference);
+    check_storefront(&reference);
+    check_orthographic(&reference);
     check_split(&reference, 0.0f, 0.5f);
     check_split(&reference, 30.0f, 0.0f);
     check_ssao(&reference);
