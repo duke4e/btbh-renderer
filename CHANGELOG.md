@@ -42,8 +42,8 @@ and a diagnostic accessor for the smokes: no frame changes anywhere, and no shad
 #### Documented
 - **The scene pass's colour targets per pixel**, before `BTBHGPUScenePost`: 8 bytes, 36 with auxiliary outputs (the SSAO,
   the HBAO, the reflections, the cascades), 40 with FSR 3. Metal's families Apple2 and Apple3 (the iOS simulator
-  reports Apple2) allow 32 bytes, so a host turns those off there; SDL_GPU exposes neither the limit nor the family, so
-  the renderer can't detect it or fall back by itself.
+  reports Apple2) allow 32 bytes, so a host turns those off there; SDL 3.4.2's GPU API exposes neither the limit nor
+  the family, so the renderer can't detect it or fall back by itself.
 
 ## [0.19.1] — 2026-11-29
 

@@ -1739,7 +1739,7 @@ typedef enum BTBHGPUSceneOpaqueSort {
  * silicon Macs among them. Apple's tile layout may also round a target up to its alignment (the RGBA8 normal lies
  * between 8-byte targets), which makes 40 and 44 bytes: over 32 either way, under 64. On a 32-byte device a host turns
  * off the SSAO, the HBAO, the reflections, the cascades and FSR 3 (FSR 1 instead). The renderer doesn't detect such a
- * device: SDL_GPU 3.4.2 exposes neither the limit nor the GPU family, so it can't fall back by itself. */
+ * device: SDL 3.4.2's GPU API exposes neither the limit nor the GPU family, so it can't fall back by itself. */
 typedef struct BTBHGPUScenePost {
     BTBHGPUTexture *lut_texture;
     float tonemap_white;
