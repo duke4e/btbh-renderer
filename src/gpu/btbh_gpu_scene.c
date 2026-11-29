@@ -6012,7 +6012,8 @@ static bool btbh_gpu_scene_validate_batches(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 |
-                BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS
+                BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS |
+                BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES
             )) == 0u &&
             btbh_gpu_scene_detail_parameters_valid(batch->detail_parameters) &&
             (batch->albedo_texture == NULL ||
@@ -6183,6 +6184,26 @@ const char *btbh_gpu_scene_prepass_problem(const BTBHGPUSceneGeometryBatch *batc
     return NULL;
 }
 
+/* RFC 0019 (0.21.x): why a batch can't carry BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES (btbh_gpu_internal.h), or NULL.
+   The bit moves a batch of the transparent pass to a pass of its own before the volumes' apply; a batch drawn anywhere
+   else has no place there, and IN_VOLUMES asks for the opposite. */
+const char *btbh_gpu_scene_before_volumes_problem(const BTBHGPUSceneGeometryBatch *batch) {
+    if (batch == NULL || (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) == 0u) {
+        return NULL;
+    }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT) {
+        return "a refracting batch draws in the refraction pass, after the volumes, from a copy of the picture";
+    }
+    if (!btbh_gpu_scene_uses_transparent_pass(batch->blend_mode, batch->transparency_enabled != 0u)) {
+        return "the opaque pass draws this batch, and the volumes are laid over it (only a transparent batch draws "
+            "before them)";
+    }
+    if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u) {
+        return "IN_VOLUMES is set too: it takes the volumes at the batch's own depth, over them; set one";
+    }
+    return NULL;
+}
+
 /* RFC 0008: each batch's world detail, and RFC 0009: its world-detail table, and no array texture in a 2D slot.
    RFC 0012: its height lift, and no heightfield in any other slot. RFC 0013: what a lit particle and a batch with the
    UV rect may be; and (0.11.0) one with the light factor; and (phase 2, 0.14.0) one with the particle shadow. Batches
@@ -6255,6 +6276,14 @@ static bool btbh_gpu_scene_validate_world_details(
             btbh_gpu_scene_refuse_batch(report, index, "flags2 IN_VOLUMES",
                 "the opaque pass draws this batch, and the volumes are laid over it (only a transparent batch takes them)");
             return false;
+        }
+        /* RFC 0019 (0.21.x): what may draw before the volumes (refused, as IN_VOLUMES on an opaque batch is). */
+        if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) != 0u) {
+            const char *problem = btbh_gpu_scene_before_volumes_problem(batch);
+            if (problem != NULL) {
+                btbh_gpu_scene_refuse_batch(report, index, "flags2 BEFORE_VOLUMES", problem);
+                return false;
+            }
         }
         /* RFC 0016: what may be prepassed (refused rather than ignored: a batch the prepass can't draw fails loudly). */
         if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) != 0u) {
@@ -6403,7 +6432,9 @@ static bool btbh_gpu_scene_batch_uses_geometry(
    layer is off, or one that ignores its bits (0.19.1: a fast unlit kind), joins the run of one without the bits: it
    draws with the same pipeline and pushes the same. RFC 0016: flags2's DEPTH_PREPASS bit isn't compared: the shadow
    pass and the cascades' material source draw a flagged batch as any other, and the opaque pass compares it itself, only
-   while the prepass runs (btbh_gpu_scene_batch_continues_opaque_run). */
+   while the prepass runs (btbh_gpu_scene_batch_continues_opaque_run). RFC 0019 (0.21.x): nor is BEFORE_VOLUMES, which
+   changes nothing a pass binds or pushes for the batch, only the pass that draws it; the geometry passes compare it
+   while a frame draws the flagged batches apart (btbh_gpu_scene_batch_continues_opaque_run). */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -6411,7 +6442,7 @@ bool btbh_gpu_scene_batch_continues_run(
 ) {
 #define BTBH_GPU_SCENE_RUN_SAME(field) (memcmp(&previous->field, &batch->field, sizeof(batch->field)) == 0)
     const uint8_t apart_bits = (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 |
-        BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS);
+        BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS | BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES);
     return
         (previous->flags2 & (uint8_t)~apart_bits) == (batch->flags2 & (uint8_t)~apart_bits) &&
         btbh_gpu_scene_cover_mode(cover, previous, false) == btbh_gpu_scene_cover_mode(cover, batch, false) &&
@@ -6474,16 +6505,22 @@ bool btbh_gpu_scene_batch_continues_run(
 
 /* RFC 0016: the opaque pass's run key (btbh_gpu_internal.h): the shared one and, while the prepass runs, the same
    DEPTH_PREPASS bit (a prepassed batch draws from its own pipeline, LESS_EQUAL without depth writes, and pushes its own
-   alpha cut-off). With BTBH_GPU_SCENE_PREPASS=0 the bit is ignored here too, so the runs are a frame's without it. */
+   alpha cut-off). With BTBH_GPU_SCENE_PREPASS=0 the bit is ignored here too, so the runs are a frame's without it.
+   RFC 0019 (0.21.x): the geometry passes' key (the transparent ones use it too), with before_volumes (the view draws
+   its BEFORE_VOLUMES batches apart, before the volumes), the same BEFORE_VOLUMES bit; otherwise the runs are a frame's
+   without it. */
 bool btbh_gpu_scene_batch_continues_opaque_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
     const BTBHGPUSceneCover *cover,
-    bool prepass
+    bool prepass,
+    bool before_volumes
 ) {
     const uint8_t bit = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+    const uint8_t before_bit = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES;
     return
         (!prepass || (previous->flags2 & bit) == (batch->flags2 & bit)) &&
+        (!before_volumes || (previous->flags2 & before_bit) == (batch->flags2 & before_bit)) &&
         btbh_gpu_scene_batch_continues_run(previous, batch, cover);
 }
 
@@ -13264,7 +13301,9 @@ static bool btbh_gpu_scene_encode_volume_grids(
 
 /* The apply pass over `target` (the opaque picture, before the transparent pass): each view drawing volumes, clipped to
    its half for scene views; FSR 3's reactive mask cleared and written first when `reactive` (the transparent pass then
-   loads it). False, with SDL's error set, when the pass failed. */
+   loads it). RFC 0019 (0.21.x): `reactive_loaded`, the mask was written before the apply (the BEFORE_VOLUMES batches'
+   pass): it is loaded instead of cleared, and the apply's marks join it (both keep the strongest). False, with SDL's
+   error set, when the pass failed. */
 static bool btbh_gpu_scene_encode_volume_apply(
     SDL_GPUCommandBuffer *command,
     BTBHGPUWindow *window,
@@ -13272,6 +13311,7 @@ static bool btbh_gpu_scene_encode_volume_apply(
     const BTBHGPUSceneFrameSetup *setup,
     SDL_GPUTexture *target,
     bool reactive,
+    bool reactive_loaded,
     const BTBHGPUSceneViewFrame *view_frames,
     uint32_t view_count,
     uint32_t view_mask
@@ -13289,7 +13329,7 @@ static bool btbh_gpu_scene_encode_volume_apply(
     targets[0].load_op = SDL_GPU_LOADOP_LOAD;
     targets[0].store_op = SDL_GPU_STOREOP_STORE;
     targets[1].texture = runtime->reactive_texture;
-    targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
+    targets[1].load_op = reactive_loaded ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
     targets[1].store_op = SDL_GPU_STOREOP_STORE;
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, targets, reactive ? 2u : 1u, NULL);
     if (pass == NULL) {
@@ -13656,6 +13696,34 @@ static const void *btbh_gpu_scene_rcas_uniforms(
     }
     (void)memcpy(hdr->metrics, rcas->metrics, sizeof(hdr->metrics));
     return hdr;
+}
+
+/* ---- RFC 0019 (0.21.x): the batches drawn before the volumes (BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) ---- */
+
+/* Whether a frame that draws volumes in the views of view_mask draws a pass of BEFORE_VOLUMES batches before their
+   apply: a flagged batch (the presents refused it unless the transparent pass draws it) that the call's visibility and
+   one of those views let in. Without one the frame draws its transparent batches as before. */
+static bool btbh_gpu_scene_before_volumes_takes_part(
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    uint32_t view_mask
+) {
+    for (uint32_t index = 0u; index < batch_count; ++index) {
+        if ((batches[index].flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) == 0u ||
+            (scene_visibility != NULL && scene_visibility[index] == 0u)) {
+            continue;
+        }
+        for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+            if ((view_mask & (1u << view_index)) != 0u &&
+                (view_frames[view_index].visibility == NULL || view_frames[view_index].visibility[index] != 0u)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /* ---- RFC 0016: the depth prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) ---- */
@@ -15176,8 +15244,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         free(bone_offsets);
         return report->result;
     }
-    /* RFC 0019: the apply pass wrote FSR 3's reactive mask (the transparent pass then loads it). */
-    bool volume_reactive_written = false;
+    /* RFC 0019: the apply pass wrote FSR 3's reactive mask (the transparent pass then loads it); since 0.21.x also the
+       BEFORE_VOLUMES batches' pass before it (the apply then loads it too). */
+    bool reactive_mask_written = false;
     /* A target view's rect (since 0.15.0) for the passes at the render size, at half of it (the SSAO's and the
        HBAO's) and at the output size (the upscalers'); all NULL without one. The shadow maps are never limited. */
     SDL_Rect render_scissor_rect;
@@ -15441,9 +15510,26 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     const uint32_t geometry_phase_count = radiance_cascades_debug_output
         ? 1u
         : BTBH_GPU_SCENE_TRANSPARENCY_COUNT + (refraction_active ? 1u : 0u);
-    for (uint32_t transparency_phase = 0u;
-         transparency_phase < geometry_phase_count;
-         ++transparency_phase) {
+    /* RFC 0019 (0.21.x, BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES): on a frame that lays volumes over the picture and
+       has a flagged batch in a view that draws them, the transparent phase is drawn in two passes, the flagged batches
+       before the volumes' apply (the step after the opaque one, which also runs what comes before the transparent pass:
+       the occlusion, the reflections, the distance pass) and the rest after it (the step after that, which runs the
+       apply first). Each view that draws volumes parts its batches so; a view that draws none draws its flagged ones in
+       the second pass, in their order. Every other frame has its steps and phases as before. */
+    const bool before_volumes_split =
+        volumes_active &&
+        geometry_phase_count > 1u &&
+        btbh_gpu_scene_before_volumes_takes_part(batches, batch_count, scene_visibility, view_frames, view_count,
+            volume_frame.view_mask);
+    const uint32_t geometry_step_count = geometry_phase_count + (before_volumes_split ? 1u : 0u);
+    for (uint32_t geometry_step = 0u;
+         geometry_step < geometry_step_count;
+         ++geometry_step) {
+        /* (RFC 0019, 0.21.x: the step that draws the BEFORE_VOLUMES batches is a transparent phase; the steps after it
+           are the phases they were. Without the split the step is the phase.) */
+        const bool before_volumes_step = before_volumes_split && geometry_step == 1u;
+        const uint32_t transparency_phase =
+            before_volumes_split && geometry_step > 1u ? geometry_step - 1u : geometry_step;
         const uint64_t geometry_phase_started_ticks = SDL_GetTicksNS();
         /* (Since 0.19.1 the phase's time leaves out the cost log's waits inside it, the splits (the SSAO's, the
            volumes' apply's, the second view's) and a pass frame's steps (AO, SSR): they counted as geometry encode.) */
@@ -15453,7 +15539,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             transparency_phase == BTBH_GPU_SCENE_TRANSPARENCY_COUNT;
         const bool phase_auxiliary_geometry_outputs =
             !transparent_phase && auxiliary_geometry_outputs;
-        if (transparency_phase == 1u && hbao_active && !hbao_before_cascades) {
+        /* (What comes before the transparent pass runs once, at the first transparent step.) */
+        const bool first_transparent_step = geometry_step == 1u;
+        if (first_transparent_step && hbao_active && !hbao_before_cascades) {
             /* The horizon-based occlusion, laid over the opaque scene before the transparent pass (under KEEP_HBAO
                with its contact mode, before the cascades instead: below). Under KEEP_HBAO without contact AO: the
                ambient light, from the scene's own targets. */
@@ -15518,7 +15606,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         /* RFC 0021: the scene the half-size reflections' trace reads its hits from: the opaque scene as the SSAO's resolve
            reads it (before its occlusion), as the resolve's own reflections do. */
         SDL_GPUTexture *const ssr_half_scene = radiance_cascades_post_input;
-        if (transparency_phase == 1u && ssao_resolve_active) {
+        if (first_transparent_step && ssao_resolve_active) {
             /* Ambient occlusion darkens the opaque scene only: resolved before the
                transparent pass, an effect drawn over a dark corner keeps its light. */
             bool ssao_ok = true;
@@ -15710,7 +15798,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 return report->result;
             }
         }
-        if (transparency_phase == 1u && ssr_half_active) {
+        if (first_transparent_step && ssr_half_active) {
             /* RFC 0021 (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION): the reflections traced at half the render size, evened
                out at that size, and taken up over the opaque scene (over the SSAO's resolve where it ran, which then laid
                the occlusion alone), before the transparent pass as the resolve's own; all three in the cost log's ssr
@@ -15831,7 +15919,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 return report->result;
             }
         }
-        if (transparency_phase == 1u && scene_distance_ready) {
+        if (first_transparent_step && scene_distance_ready) {
             /* (RFC 0014: each view's distance from its own camera.) */
             BTBHGPUSceneDistanceUniforms distance_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
             SDL_zeroa(distance_uniforms);
@@ -15885,9 +15973,12 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 return report->result;
             }
         }
-        if (transparency_phase == 1u && volumes_active) {
-            /* RFC 0019: the volumes over the opaque picture (the distance pass's time stays the transparent group's). */
-            if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_TRANSPARENT, report)) {
+        if (transparency_phase == 1u && !before_volumes_step && volumes_active) {
+            /* RFC 0019: the volumes over the opaque picture (the distance pass's time stays the transparent group's).
+               (0.21.x: after the BEFORE_VOLUMES batches' pass, whose own split ended the transparent group's piece, the
+               volumes are laid over them too, into the same target.) */
+            if (!before_volumes_split &&
+                !btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_TRANSPARENT, report)) {
                 free(bone_offsets);
                 return report->result;
             }
@@ -15895,13 +15986,13 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             const bool volume_reactive =
                 temporal_active && setup.volume_quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
             if (!btbh_gpu_scene_encode_volume_apply(command, window, runtime, &setup, radiance_cascades_post_input,
-                    volume_reactive, view_frames, view_count, volume_frame.view_mask)) {
+                    volume_reactive, reactive_mask_written, view_frames, view_count, volume_frame.view_mask)) {
                 btbh_gpu_scene_cancel_submission(window, command);
                 free(bone_offsets);
                 btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
                 return report->result;
             }
-            volume_reactive_written = volume_reactive;
+            reactive_mask_written = reactive_mask_written || volume_reactive;
             volume_encode_milliseconds += (double)(SDL_GetTicksNS() - apply_started_ticks) / 1000000.0;
             if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_VOLUME, report)) {
                 free(bone_offsets);
@@ -15939,8 +16030,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         transparent_targets[0].store_op = SDL_GPU_STOREOP_STORE;
         transparent_targets[1].texture = runtime->reactive_texture;
         /* The refraction pass adds to the transparent pass's reactive mask, and the transparent pass to the volumes'
-           (RFC 0019). */
-        transparent_targets[1].load_op = refraction_phase || volume_reactive_written
+           (RFC 0019; 0.21.x: and to the BEFORE_VOLUMES batches', which the first of the two passes clears). */
+        transparent_targets[1].load_op = refraction_phase || reactive_mask_written
             ? SDL_GPU_LOADOP_LOAD
             : SDL_GPU_LOADOP_CLEAR;
         transparent_targets[1].store_op = SDL_GPU_STOREOP_STORE;
@@ -15971,7 +16062,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             SDL_SetGPUScissor(pass, render_scissor);
         }
         const char *const pass_name =
-            !transparent_phase ? "opaque" : (refraction_phase ? "refraction" : "transparent");
+            !transparent_phase
+                ? "opaque"
+                : (refraction_phase ? "refraction" : (before_volumes_step ? "before volumes" : "transparent"));
         btbh_gpu_scene_run_verify_begin_pass(run_verify, pass_name);
         SDL_GPUGraphicsPipeline *bound_model_pipeline = NULL;
         SDL_GPUBuffer *bound_index_buffer = NULL;
@@ -16092,8 +16185,15 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 ? "BTBH Opaque Draws"
                 : (refraction_phase
                     ? "BTBH Refraction Draws"
-                    : "BTBH Forward Transparent Draws")
+                    : (before_volumes_step
+                        ? "BTBH Forward Transparent Draws (before volumes)"
+                        : "BTBH Forward Transparent Draws"))
         );
+        /* RFC 0019 (0.21.x): this view draws its BEFORE_VOLUMES batches apart, in the pass before the volumes' apply (it
+           draws volumes on a frame that parts them), and its other transparent batches in the pass after it. A view
+           that draws no volumes draws them all in the second pass, in their order, and nothing in the first. */
+        const bool view_before_volumes =
+            before_volumes_split && (volume_frame.view_mask & (1u << view_index)) != 0u;
         uint32_t geometry_cursor = 0u;
         /* Sorted, the opaque pass walks its own batches in their order (the view's), each from its first geometry's
            place among the prepared ones; otherwise every pass walks all batches as given. */
@@ -16143,11 +16243,16 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                           batch->blend_mode,
                           batch->transparency_enabled != 0u
                       ) ? 1u : 0u);
+            /* (RFC 0019, 0.21.x: in a view that parts them, the BEFORE_VOLUMES batches draw in the first transparent pass
+               alone, and the others in the second. Only a batch the transparent pass draws may carry the bit.) */
+            const bool drawn_before_volumes =
+                (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) != 0u && view_before_volumes;
             if ((scene_visibility != NULL &&
                  scene_visibility[batch_index] == 0u) ||
                 (view_frame->visibility != NULL &&
                  view_frame->visibility[batch_index] == 0u) ||
-                batch_transparency_phase != transparency_phase) {
+                batch_transparency_phase != transparency_phase ||
+                (transparency_phase == 1u && drawn_before_volumes != before_volumes_step)) {
                 continue;
             }
             const bool animated = bone_offset != UINT32_MAX;
@@ -16159,7 +16264,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 !animated &&
                 run_batch != NULL &&
                 (run_batch == batch ||
-                 btbh_gpu_scene_batch_continues_opaque_run(run_batch, batch, setup.cover, setup.prepass));
+                 btbh_gpu_scene_batch_continues_opaque_run(run_batch, batch, setup.cover, setup.prepass,
+                     view_before_volumes));
             /* BTBH_GPU_SCENE_RUNS=verify: a draw that continues the run rebuilds its state and compares it. */
             const bool run_check = continues_run && run_verify != NULL;
             if (continues_run) {
@@ -16799,6 +16905,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         view_frame->encode_nanoseconds += btbh_gpu_cost_less_waits(view_started_ticks, view_waited);
         }
         SDL_EndGPURenderPass(pass);
+        if (before_volumes_step && temporal_active) {
+            /* (RFC 0019, 0.21.x: the BEFORE_VOLUMES batches' pass cleared FSR 3's reactive mask and wrote it.) */
+            reactive_mask_written = true;
+        }
         geometry_encode_nanoseconds += btbh_gpu_cost_less_waits(geometry_phase_started_ticks, geometry_phase_waited);
         if (!btbh_gpu_scene_cost_split(
                 window,
@@ -18425,7 +18535,10 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
    - RFC 0016: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS that the prepass can't draw
      (btbh_gpu_scene_prepass_problem) is prewarmed without the bit, where the present refuses it (decision 5): the only
      present that can draw it draws it unflagged. The batches go on as a copy with those bits dropped, made only when
-     there is such a batch (a prewarm without one allocates nothing new). */
+     there is such a batch (a prewarm without one allocates nothing new).
+   - RFC 0019 (0.21.x): the same for BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES on a batch that can't carry it
+     (btbh_gpu_scene_before_volumes_problem: opaque, refracting, or with IN_VOLUMES, which stays). The bit makes no
+     pipeline of its own, so a batch that can carry it is prewarmed with it as without it. */
 static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -18468,8 +18581,12 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     BTBHGPUSceneGeometryBatch *dropped = NULL;
     if (batches != NULL) {
         for (uint32_t index = 0u; index < batch_count; ++index) {
-            if ((batches[index].flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) == 0u ||
-                btbh_gpu_scene_prepass_problem(&batches[index]) == NULL) {
+            const bool drop_prepass = (batches[index].flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) != 0u &&
+                btbh_gpu_scene_prepass_problem(&batches[index]) != NULL;
+            const bool drop_before_volumes =
+                (batches[index].flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) != 0u &&
+                btbh_gpu_scene_before_volumes_problem(&batches[index]) != NULL;
+            if (!drop_prepass && !drop_before_volumes) {
                 continue;
             }
             if (dropped == NULL) {
@@ -18485,7 +18602,12 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
                 }
                 (void)memcpy(dropped, batches, (size_t)batch_count * sizeof(*dropped));
             }
-            dropped[index].flags2 &= (uint8_t)~(uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+            if (drop_prepass) {
+                dropped[index].flags2 &= (uint8_t)~(uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+            }
+            if (drop_before_volumes) {
+                dropped[index].flags2 &= (uint8_t)~(uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES;
+            }
         }
     }
     const BTBHGPUResult result = btbh_gpu_scene_prewarm_batches(

@@ -7,7 +7,8 @@
  * don't, and the shared-mesh flag's constants. And RFC 0012's height lift: its struct's layout, the batch's pointer
  * at 280 (288 bytes), the queued mesh updates' constants, and a lifted batch's sort key. And RFC 0013's variant, batch
  * bit and macros. And 0.12.0's second batch flags byte (flags2, byte 254), in the run key, whose cover bits (RFC 0020)
- * compare as the window's layers make them. */
+ * compare as the window's layers make them. And RFC 0019's BEFORE_VOLUMES bit (0.21.x): what may carry it, and its
+ * place in the run key. */
 #undef NDEBUG
 
 #include "btbh_gpu_internal.h"
@@ -328,6 +329,15 @@ _Static_assert(offsetof(BTBHGPUSceneTelemetryReport, prepass_run_draw_count) == 
 _Static_assert(offsetof(BTBHGPUSceneTelemetryReport, cpu_prepare_setup_milliseconds) == 32u, "the doubles keep theirs");
 _Static_assert(offsetof(BTBHGPUSceneTelemetryReport, animation_palette_cache_hit_count) == 108u, "the last field too");
 _Static_assert(sizeof(BTBHGPUSceneTelemetryReport) == 112u, "the telemetry keeps its 112 bytes");
+#endif
+
+/* RFC 0019 (0.21.x): BEFORE_VOLUMES is flags2 bit 5, the first free one after the prepass's. */
+_Static_assert(BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES == 32u, "BEFORE_VOLUMES is flags2 bit 5");
+_Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES & (BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 | BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS)) == 0, "the bit is its own");
+#if !defined(BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES)
+#error "BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES is defined with the bit"
 #endif
 
 #define MAX_INSTANCES 32u
@@ -858,23 +868,123 @@ static void check_prepass_key(void) {
         const BTBHGPUSceneCover *layers = covered == 1u ? &cover : NULL;
         assert(btbh_gpu_scene_batch_continues_run(&twin, &flagged, layers));
         assert(btbh_gpu_scene_batch_continues_run(&flagged, &twin, layers));
-        assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &flagged, layers, false));
-        assert(btbh_gpu_scene_batch_continues_opaque_run(&flagged, &twin, layers, false));
-        assert(!btbh_gpu_scene_batch_continues_opaque_run(&twin, &flagged, layers, true));
-        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &twin, layers, true));
-        assert(btbh_gpu_scene_batch_continues_opaque_run(&flagged, &flagged, layers, true));
-        assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &twin, layers, true));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &flagged, layers, false, false));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&flagged, &twin, layers, false, false));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&twin, &flagged, layers, true, false));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &twin, layers, true, false));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&flagged, &flagged, layers, true, false));
+        assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &twin, layers, true, false));
         BTBHGPUSceneGeometryBatch rough = flagged;
         rough.roughness = 0.25f;
         assert(!btbh_gpu_scene_batch_continues_run(&twin, &rough, layers));
-        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &rough, layers, false));
-        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &rough, layers, true));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &rough, layers, false, false));
+        assert(!btbh_gpu_scene_batch_continues_opaque_run(&flagged, &rough, layers, true, false));
         BTBHGPUSceneGeometryBatch other_bit = flagged;
         other_bit.flags2 = (uint8_t)(flagged.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES);
         assert(!btbh_gpu_scene_batch_continues_run(&flagged, &other_bit, layers));
     }
     printf("prepass key: %u bytes break a run, %u keep it (the table and the lift by what draws); the shared key ignores "
         "the bit, the opaque key compares it while the prepass runs\n", breaking, keeping);
+}
+
+/* ---- RFC 0019 (0.21.x): BEFORE_VOLUMES's refusals and run key ---- */
+
+/* What may carry BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES (btbh_gpu_scene_before_volumes_problem): any batch the
+   transparent pass draws, but with IN_VOLUMES; not an opaque or a refracting batch. A batch without the bit is never
+   refused for them. Then the run key: the shared key leaves the bit out (the shadow pass, the cascades' source, and a
+   frame that draws no volumes, which draws a flagged batch as it draws it unflagged), and the geometry passes' key
+   compares it while a view draws its flagged batches apart. */
+static void check_before_volumes(void) {
+    BTBHGPUSceneGeometryBatch layer = opaque(0u, 1u);
+    layer.transparency_enabled = 1u;
+    layer.unlit_enabled = 1u;
+    layer.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES;
+    assert(btbh_gpu_scene_before_volumes_problem(&layer) == NULL);
+    assert(btbh_gpu_scene_before_volumes_problem(NULL) == NULL);
+    /* Allowed: every transparent kind (lit or unlit, each blend, the particles, the cover, the cascades' look, a table,
+       a lift, a stencil, LESS_EQUAL, the prepass's bit, which the prepass refuses on its own). */
+    static BTBHGPUTexture texture;
+    static BTBHGPUSceneWorldDetailTable table;
+    static BTBHGPUSceneHeightLift lift;
+    table.map_layers = &texture;
+    lift.heightfield = &texture;
+    uint32_t allowed = 0u;
+    for (int kind = 0; kind < 14; ++kind) {
+        BTBHGPUSceneGeometryBatch batch = layer;
+        switch (kind) {
+            case 0: batch.unlit_enabled = 0u; break;
+            case 1: batch.transparency_enabled = 0u; batch.blend_mode = BTBH_GPU_SCENE_BLEND_ADDITIVE; break;
+            case 2: batch.transparency_enabled = 0u; batch.blend_mode = BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA; break;
+            case 3: batch.transparency_enabled = 0u; batch.blend_mode = BTBH_GPU_SCENE_BLEND_MULTIPLIED; break;
+            case 4: batch.surface_variant = BTBH_GPU_SCENE_SURFACE_SOFT_PARTICLE; break;
+            case 5: batch.surface_variant = BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE; batch.unlit_enabled = 0u; break;
+            case 6: batch.flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1; batch.unlit_enabled = 0u; break;
+            case 7: batch.flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK; break;
+            case 8: batch.world_detail_table = &table; break;
+            case 9: batch.height_lift = &lift; break;
+            case 10: batch.stencil_reference = 1u; break;
+            case 11: batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL; break;
+            case 12: batch.flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS; break;
+            default: batch.surface_variant = BTBH_GPU_SCENE_SURFACE_WATER; batch.unlit_enabled = 0u; break;
+        }
+        assert(btbh_gpu_scene_before_volumes_problem(&batch) == NULL);
+        allowed += 1u;
+    }
+    /* Refused, each alone: opaque (its blend ALPHA without transparency, unlit or lit), refracting, IN_VOLUMES. */
+    uint32_t refused = 0u;
+    for (int field = 0; field < 5; ++field) {
+        BTBHGPUSceneGeometryBatch batch = layer;
+        const char *expected = NULL;
+        switch (field) {
+            case 0: batch.transparency_enabled = 0u; expected = "the opaque pass draws this batch"; break;
+            case 1: batch.transparency_enabled = 0u; batch.unlit_enabled = 0u;
+                expected = "the opaque pass draws this batch"; break;
+            case 2: batch.surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT; expected = "refracting"; break;
+            case 3: batch.surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT; batch.transparency_enabled = 0u;
+                expected = "refracting"; break;
+            default: batch.flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES; expected = "IN_VOLUMES"; break;
+        }
+        const char *problem = btbh_gpu_scene_before_volumes_problem(&batch);
+        if (problem == NULL || strstr(problem, expected) == NULL) {
+            fprintf(stderr, "before volumes: case %d: %s\n", field, problem != NULL ? problem : "(accepted)");
+        }
+        assert(problem != NULL && strstr(problem, expected) != NULL);
+        /* Without the bit the same batch is never refused for it. */
+        batch.flags2 &= (uint8_t)~(uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES;
+        assert(btbh_gpu_scene_before_volumes_problem(&batch) == NULL);
+        refused += 1u;
+    }
+    /* The run key: a flagged layer and its unflagged twin continue one run in the shared key (with a cover too) and in
+       the geometry passes' key unless the view draws its flagged batches apart; every other difference breaks both. */
+    BTBHGPUSceneGeometryBatch twin = layer;
+    twin.flags2 = 0u;
+    BTBHGPUSceneCover cover;
+    memset(&cover, 0, sizeof(cover));
+    cover.layers[1].amount = 0.5f;
+    for (uint32_t covered = 0u; covered < 2u; ++covered) {
+        const BTBHGPUSceneCover *layers = covered == 1u ? &cover : NULL;
+        for (uint32_t prepass = 0u; prepass < 2u; ++prepass) {
+            assert(btbh_gpu_scene_batch_continues_run(&twin, &layer, layers));
+            assert(btbh_gpu_scene_batch_continues_run(&layer, &twin, layers));
+            assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &layer, layers, prepass == 1u, false));
+            assert(btbh_gpu_scene_batch_continues_opaque_run(&layer, &twin, layers, prepass == 1u, false));
+            assert(!btbh_gpu_scene_batch_continues_opaque_run(&twin, &layer, layers, prepass == 1u, true));
+            assert(!btbh_gpu_scene_batch_continues_opaque_run(&layer, &twin, layers, prepass == 1u, true));
+            assert(btbh_gpu_scene_batch_continues_opaque_run(&layer, &layer, layers, prepass == 1u, true));
+            assert(btbh_gpu_scene_batch_continues_opaque_run(&twin, &twin, layers, prepass == 1u, true));
+            BTBHGPUSceneGeometryBatch tinted = layer;
+            tinted.albedo_green = 7u;
+            assert(!btbh_gpu_scene_batch_continues_run(&layer, &tinted, layers));
+            assert(!btbh_gpu_scene_batch_continues_opaque_run(&layer, &tinted, layers, prepass == 1u, false));
+            assert(!btbh_gpu_scene_batch_continues_opaque_run(&layer, &tinted, layers, prepass == 1u, true));
+            BTBHGPUSceneGeometryBatch other_bit = layer;
+            other_bit.flags2 = (uint8_t)(layer.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
+            assert(!btbh_gpu_scene_batch_continues_run(&layer, &other_bit, layers));
+        }
+    }
+    printf("before volumes: %u transparent kinds take the bit, %u batches refused it (opaque, refracting, IN_VOLUMES); "
+        "the shared key ignores it, the geometry passes' key compares it while a view draws the flagged batches "
+        "apart\n", allowed, refused);
 }
 
 /* RFC 0014: a view's clip line, in output pixels, as the planes its passes test (btbh_gpu_scene_view_planes): a point
@@ -1228,6 +1338,7 @@ int main(void) {
     check_run_key();
     check_prepass_refusals();
     check_prepass_key();
+    check_before_volumes();
     check_view_planes();
 
     printf("scene opaque order test passed\n");
