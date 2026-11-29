@@ -9,10 +9,11 @@
 // given visibility).
 //
 // (Since 0.20.0) production_volume_froxel_global_cap.comp is this source with BTBH_VOLUME_GLOBAL_CAP 1, the pass of a
-// setting whose global medium takes its own cap (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL): it also writes the
-// global medium's share of the extinction to visibility_output.g, and where that isn't 0 folds the emission into the
-// light and stores the global medium's source in emission_output.rgb (btbh_volume_froxel_global_cap is its reference).
-// Without the define this source is what it was, to the byte.
+// setting whose global medium takes its own cap (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL): where a froxel holds
+// the global medium it folds the emission into the light (scatter_output.rgb the whole source per unit extinction),
+// stores the global medium's colour (its source per unit of its own extinction) and extinction in emission_output, the
+// local volumes' share of the extinction in 255ths in visibility_output.g, and 1 in visibility_output.b
+// (btbh_volume_froxel_global_cap is its reference). Without the define this source is what it was, to the byte.
 
 #ifndef BTBH_VOLUME_GLOBAL_CAP
 #define BTBH_VOLUME_GLOBAL_CAP 0
@@ -184,9 +185,8 @@ struct VolumeMedium
     float3 emission;
     float local_extinction;
 #if BTBH_VOLUME_GLOBAL_CAP
-    // The global medium's share of the extinction and of the emission.
+    // The global medium's share of the extinction.
     float global_extinction;
-    float3 global_emission;
 #endif
 };
 
@@ -227,7 +227,6 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
     medium.local_extinction = 0.0f;
 #if BTBH_VOLUME_GLOBAL_CAP
     medium.global_extinction = 0.0f;
-    medium.global_emission = 0.0f;
 #endif
     const uint octaves = controls.y;
     const uint first = controls.x;
@@ -267,7 +266,6 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
     if (global * clear > 0.0f)
     {
         medium.global_extinction = global * clear;
-        medium.global_emission = global * clear * global_emission_g.xyz;
     }
 #endif
     [unroll]
@@ -506,9 +504,9 @@ float volume_ease_factor(float base_luminance, float3 added)
     return room * (1.0f - exp(-added_luminance / room)) / added_luminance;
 }
 
-// volume_lit's light (lit, the same arithmetic), and the global medium's share of it (btbh_volume_lit_global): its
-// density times its albedo times every light the froxel takes, the point lights eased as the froxel's, over the
-// extinction; 0 when it is unlit or not in the froxel.
+// volume_lit's light (lit, the same arithmetic), and the global medium's (btbh_volume_lit_global): its albedo times
+// every light the froxel takes, the point lights eased as the froxel's, per unit of its own extinction; 0 when it is
+// unlit or not in the froxel.
 void volume_lit_global(VolumeMedium medium, float3 p, float3 view, float sun_visibility, out float3 lit,
     out float3 lit_global)
 {
@@ -531,8 +529,7 @@ void volume_lit_global(VolumeMedium medium, float3 p, float3 view, float sun_vis
     if ((controls.z & VOLUME_CONTROL_GLOBAL_UNLIT) == 0u && medium.global_extinction > 0.0f)
     {
         const float ease = volume_ease_factor(base_luminance, added * inverse);
-        const float3 s = medium.global_extinction * global_albedo_density.xyz;
-        lit_global = s * inverse * (sun_and_sky + lamps + points * ease);
+        lit_global = global_albedo_density.xyz * (sun_and_sky + lamps + points * ease);
     }
 }
 #endif
@@ -581,28 +578,29 @@ void main(uint3 id : SV_DispatchThreadID)
         const float3 view = to_eye_length > 0.000001f ? to_eye / to_eye_length : float3(0.0f, 1.0f, 0.0f);
         volume_lit_global(medium, centre, view, visibility, lit, lit_global);
     }
-    // The global medium's share of the extinction in 255ths (btbh_volume_global_share). Where it is 0 the froxel is
-    // stored as without the variant; where it isn't, scatter holds the whole source per unit extinction (the emission
-    // folded into the light) and emission the global medium's, the same for a froxel of the global medium alone.
+    // Without the global medium the froxel is stored as without the variant. With it, scatter holds the whole source
+    // per unit extinction (the emission folded into the light) and emission the global medium's colour (its source
+    // per unit of its own extinction: the froxel's for a froxel of it alone) and its extinction; the local volumes'
+    // share of the extinction goes to the visibility's g in 255ths (btbh_volume_local_share), and its b says so.
     const float3 stored_lit = min(lit, VOLUME_LIGHT_LIMIT);
     float3 stored_scatter = stored_lit;
-    float3 stored_emission = medium.emission;
-    float share = 0.0f;
-    if (medium.global_extinction > 0.0f)
-    {
-        share = floor(saturate(medium.global_extinction / medium.extinction) * 255.0f + 0.5f) * (1.0f / 255.0f);
-    }
+    float4 stored_emission = float4(medium.emission, medium.local_extinction);
+    float local_share = 0.0f;
+    float folded = 0.0f;
     [branch]
-    if (share > 0.0f)
+    if (medium.global_extinction > 0.0f)
     {
         const float inverse = 1.0f / medium.extinction;
         stored_scatter = min(stored_lit + medium.emission * inverse, VOLUME_LIGHT_LIMIT);
-        stored_emission = medium.global_extinction >= medium.extinction
+        const float3 colour = medium.global_extinction >= medium.extinction
             ? stored_scatter
-            : min(min(lit_global, stored_lit) + medium.global_emission * inverse, VOLUME_LIGHT_LIMIT);
+            : min(lit_global + global_emission_g.xyz, VOLUME_LIGHT_LIMIT);
+        stored_emission = float4(colour, medium.global_extinction);
+        local_share = floor(saturate(medium.local_extinction * inverse) * 255.0f + 0.5f) * (1.0f / 255.0f);
+        folded = 1.0f;
     }
     scatter_output[id] = float4(stored_scatter, medium.extinction);
-    emission_output[id] = float4(stored_emission, medium.local_extinction);
+    emission_output[id] = stored_emission;
 #else
     float3 lit = 0.0f;
     [branch]
@@ -626,7 +624,7 @@ void main(uint3 id : SV_DispatchThreadID)
         kept = saturate(visibility + ((float)(hash >> 8) * (1.0f / 16777216.0f) - 0.5f) * (1.0f / 255.0f));
     }
 #if BTBH_VOLUME_GLOBAL_CAP
-    visibility_output[id] = float4(kept, share, 0.0f, 1.0f);
+    visibility_output[id] = float4(kept, local_share, folded, 1.0f);
 #else
     visibility_output[id] = float4(kept, 0.0f, 0.0f, 1.0f);
 #endif

@@ -1230,28 +1230,31 @@ static BTBHVolumeFroxelUniforms cap_froxel_block(float global_density, float hei
 
 /* The model down a column by quadrature (doubles; each slice's extinction and source per unit length taken as even over
    it, as the pass takes them; `steps` steps a slice): the global medium's own T_g and light S_g (seen through T_g T_r),
-   the rest's T_r and light S_r (seen through T_r max(T_g, 1 - cap)); at each slice end (S_r + S_g min(1, cap /
-   (1 - T_g)), T_r max(T_g, 1 - cap)). */
+   the rest's T_r and light S_r (seen through T_r max(T_g, 1 - cap)), the global medium's opacity seen through the rest
+   A and its part while T_g is above 1 - cap, A_cap; at each slice end (S_r + S_g A_cap / A, T_r max(T_g, 1 - cap))
+   past the cap. */
 static void cap_quadrature(const float *scatter, const float *emission, const float *visibility, const float *lengths,
     uint32_t count, float cap, float *out) {
     double scattered_r[3] = {0.0, 0.0, 0.0};
     double scattered_g[3] = {0.0, 0.0, 0.0};
     double transmittance_r = 1.0;
     double transmittance_g = 1.0;
+    double seen = 0.0;
+    double seen_capped = 0.0;
     const double floor_g = 1.0 - (double)cap;
     const uint32_t steps = 4000u;
     for (uint32_t k = 0u; k < count; ++k) {
         const float *h = &scatter[k * 4u];
         const float *e = &emission[k * 4u];
-        const double share = visibility[k * 4u + 1u];
+        const bool folded = visibility[k * 4u + 2u] > 0.5f;
         const double sigma = h[3];
-        const double sigma_g = sigma * share;
+        const double sigma_g = folded ? (e[3] < h[3] ? e[3] : h[3]) : 0.0;
         const double sigma_r = sigma - sigma_g;
         double source_g[3];
         double source_r[3];
         for (int channel = 0; channel < 3; ++channel) {
-            const double source = share > 0.0 ? sigma * h[channel] : sigma * h[channel] + e[channel];
-            source_g[channel] = share > 0.0 ? sigma * e[channel] : 0.0;
+            const double source = folded ? sigma * h[channel] : sigma * h[channel] + e[channel];
+            source_g[channel] = folded ? sigma_g * e[channel] : 0.0;
             source_r[channel] = source - source_g[channel] > 0.0 ? source - source_g[channel] : 0.0;
         }
         const double dt = (double)lengths[k] / (double)steps;
@@ -1263,11 +1266,13 @@ static void cap_quadrature(const float *scatter, const float *emission, const fl
                 scattered_g[channel] += tr * tg * source_g[channel] * dt;
                 scattered_r[channel] += tr * (tg > floor_g ? tg : floor_g) * source_r[channel] * dt;
             }
+            seen += tr * tg * sigma_g * dt;
+            seen_capped += tg > floor_g ? tr * tg * sigma_g * dt : 0.0;
             transmittance_g *= exp(-sigma_g * dt);
             transmittance_r *= exp(-sigma_r * dt);
         }
         const double opacity_g = 1.0 - transmittance_g;
-        const double scale = opacity_g > (double)cap ? (double)cap / opacity_g : 1.0;
+        const double scale = opacity_g > (double)cap && seen > 0.0 ? seen_capped / seen : 1.0;
         for (int channel = 0; channel < 3; ++channel) {
             out[k * 4u + (uint32_t)channel] = (float)(scattered_r[channel] + scattered_g[channel] * scale);
         }
@@ -1354,7 +1359,7 @@ static void check_global_cap(void) {
                 assert(memcmp(scatter_v, scatter, sizeof(scatter)) == 0);
                 assert(memcmp(emission_v, emission, sizeof(emission)) == 0);
                 for (uint32_t k = 0u; k < 32u; ++k) {
-                    assert(visibility[k][1] == 0.0f);
+                    assert(visibility[k][1] == 0.0f && visibility[k][2] == 0.0f);
                 }
                 assert(memcmp(integrated_v, integrated, sizeof(integrated)) == 0);
                 strongest_rest = 1.0f - integrated_v[31][3] > strongest_rest ? 1.0f - integrated_v[31][3]
@@ -1362,10 +1367,12 @@ static void check_global_cap(void) {
                 continue;
             }
             if (medium == 0u) {
-                /* The global medium alone: every froxel its own (share 1), the column btbh_volume_cap of the plain
+                /* The global medium alone: every froxel its own (its source the froxel's, its extinction the whole),
+                   the column btbh_volume_cap of the plain
                    one (within the folded light's rounding, half float's). */
                 for (uint32_t k = 0u; k < 32u; ++k) {
-                    assert(visibility[k][1] == 1.0f && memcmp(scatter_v[k], emission_v[k], 3u * sizeof(float)) == 0);
+                    assert(visibility[k][2] == 1.0f && visibility[k][1] == 0.0f &&
+                        memcmp(scatter_v[k], emission_v[k], 4u * sizeof(float)) == 0);
                     float expected[4];
                     memcpy(expected, integrated[k], sizeof(expected));
                     btbh_volume_cap(cap, expected);
@@ -1391,7 +1398,7 @@ static void check_global_cap(void) {
             for (uint32_t k = 0u; k < 32u; ++k) {
                 lengths[k] = (btbh_volume_depth_at(u.depth, (float)(k + 1u) / 32.0f) -
                     btbh_volume_depth_at(u.depth, (float)k / 32.0f)) * per_depth;
-                mixed_froxels += visibility[k][1] > 0.0f && visibility[k][1] < 1.0f ? 1u : 0u;
+                mixed_froxels += visibility[k][2] == 1.0f && emission_v[k][3] < scatter_v[k][3] ? 1u : 0u;
             }
             float model[32][4];
             cap_quadrature(&scatter_v[0][0], &emission_v[0][0], &visibility[0][0], lengths, 32u, cap, &model[0][0]);
@@ -1408,8 +1415,9 @@ static void check_global_cap(void) {
             assert(mixed_froxels > 0u || j < 4u);
         }
     }
-    /* The global medium's share of a froxel's source, where a field has its albedo, phase and emission per density:
-       its share of the extinction, in every channel (within the share's 255ths and half float's rounding). */
+    /* The global medium's colour and extinction in a froxel it shares with a field of its albedo, phase and emission
+       per density: the froxel's colour (its whole source per unit extinction) in every channel, and its own extinction
+       (within half float's rounding). */
     double source_share_worst = 0.0;
     uint32_t shared_froxels = 0u;
     {
@@ -1428,15 +1436,14 @@ static void check_global_cap(void) {
         for (uint32_t k = 0u; k < 32u; ++k) {
             float scatter_v[4];
             float emission_v[4];
-            float share = 0.0f;
-            btbh_volume_froxel_global_cap(&u, NULL, 7u, 6u, k, 1.0f, no_field, NULL, scatter_v, emission_v, &share);
-            if (!(share > 0.0f && share < 1.0f)) {
+            float stored[2] = {0.0f, 0.0f};
+            btbh_volume_froxel_global_cap(&u, NULL, 7u, 6u, k, 1.0f, no_field, NULL, scatter_v, emission_v, stored);
+            if (!(stored[1] == 1.0f && emission_v[3] < scatter_v[3])) {
                 continue;
             }
-            const double true_share = 0.05 / (double)scatter_v[3];
-            assert(fabs((double)share - true_share) <= 0.5 / 255.0 + 2.0e-3);
+            assert(fabs((double)emission_v[3] - 0.05) <= 0.05 * 1.0e-3);
             for (int channel = 0; channel < 3; ++channel) {
-                const double error = fabs((double)emission_v[channel] / (double)scatter_v[channel] - true_share);
+                const double error = fabs((double)emission_v[channel] / (double)scatter_v[channel] - 1.0);
                 source_share_worst = error > source_share_worst ? error : source_share_worst;
             }
             shared_froxels += 1u;
@@ -1517,21 +1524,22 @@ static void check_global_cap(void) {
             const double tau_g = (double)dg * (double)length;
             const double tau_r = (double)dr * (double)length;
             const double floor_g = 1.0 - (double)cap;
-            double s_g = 0.0;
+            double s_g_capped = 0.0;
             double s_r = 0.0;
             const uint32_t steps = 200000u;
+            /* (The global medium's light: what it sends short of the cap, over v up to v*.) */
+            const double reach = tau_g > -log(floor_g) ? -log(floor_g) / tau_g : 1.0;
             for (uint32_t step = 0u; step < steps; ++step) {
                 const double v = ((double)step + 0.5) / (double)steps;
                 const double tg = exp(-v * tau_g);
                 const double tr = exp(-v * tau_r);
-                s_g += tg * tr * tau_g / (double)steps;
+                const double w = reach * v;
+                s_g_capped += exp(-w * (tau_g + tau_r)) * tau_g * reach / (double)steps;
                 s_r += (tg > floor_g ? tg : floor_g) * tr * tau_r / (double)steps;
             }
-            const double opacity_g = 1.0 - exp(-tau_g);
-            const double scale = opacity_g > (double)cap ? (double)cap / opacity_g : 1.0;
             const double t = exp(-tau_r) * (exp(-tau_g) > floor_g ? exp(-tau_g) : floor_g);
             for (int channel = 0; channel < 3; ++channel) {
-                const double expected = s_g * scale * cg[channel] + s_r * everywhere.emission[channel];
+                const double expected = s_g_capped * cg[channel] + s_r * everywhere.emission[channel];
                 const double error = fabs((double)with[channel] - expected) / (expected + 1.0e-3);
                 analytic_worst = error > analytic_worst ? error : analytic_worst;
             }
@@ -1570,13 +1578,150 @@ static void check_global_cap(void) {
     }
     printf("global cap: the flag's resolution; the grid's variants down 6 columns: the global medium alone the plain "
            "column capped within %.1e (opacity at most %.4f, the cap %.2f), the rest alone the plain column to the bit "
-           "(opacity up to %.3f), both within %.1e of the model's quadrature (opacity up to %.3f); its share of a "
-           "like-coloured froxel's source within %.1e of its extinction's (%u froxels); the analytic tier alone within "
+           "(opacity up to %.3f), both within %.1e of the model's quadrature (opacity up to %.3f); its colour in a "
+           "like-coloured froxel within %.1e of the froxel's (%u froxels); the analytic tier alone within "
            "%.1e of maximum_opacity's cap, the rest alone to the bit, both within %.1e of the evenly mixed model, "
            "continuous across the cap (%.1e)\n",
         alone_worst, (double)strongest_alone, (double)cap, (double)strongest_rest, mixed_worst,
         (double)strongest_mixed, source_share_worst, shared_froxels, (double)analytic_alone_worst, analytic_worst,
         (double)continuity);
+}
+
+/* (The review's finding 1) haze in front of a field is not dimmed by haze the field hides: the global medium's light,
+   past its cap, is what it sent short of the cap (A_cap / A of its light), so with a colour of 1 it never falls with
+   depth. The reviewer's cases at cap 0.35, the haze white and unlit, the field black: haze to T_g 0.861, a field to
+   T_r 0.1, then thick haze (the light goes 0.139, then 0.160 = 0.139 + 0.1 (0.861 - 0.65) and stays; the old scale
+   took it down to 0.079); haze and field evenly mixed at equal densities (0.289 = (1 - 0.65^2) / 2 from the cap on; the
+   old scale fell to 0.175), down a column of the grid's variant and at ANALYTIC. */
+static void check_global_cap_review(void) {
+    float view_projection[16];
+    float inverse[16];
+    float position[3];
+    camera(view_projection, position);
+    invert(view_projection, inverse);
+    const float cap = 0.35f;
+    BTBHVolumeIntegrateUniforms integrate;
+    memset(&integrate, 0, sizeof(integrate));
+    memcpy(integrate.inverse_view_projection, inverse, sizeof(inverse));
+    memcpy(integrate.view_projection, view_projection, sizeof(view_projection));
+    integrate.grid[0] = 16u;
+    integrate.grid[1] = 9u;
+    integrate.grid[2] = 32u;
+    integrate.depth[0] = 1.0f;
+    integrate.depth[1] = 21.0f;
+    integrate.depth[2] = 0.0f;
+    integrate.depth[3] = cap;
+    BTBHVolumeRay ray;
+    assert(btbh_volume_ray(inverse, view_projection, 2.0f * (7.5f / 16.0f) - 1.0f, 1.0f - 2.0f * (4.5f / 9.0f), &ray));
+    const float per_depth = btbh_volume_ray_length_per_depth(&ray);
+    float lengths[32];
+    for (uint32_t k = 0u; k < 32u; ++k) {
+        lengths[k] = (btbh_volume_depth_at(integrate.depth, (float)(k + 1u) / 32.0f) -
+            btbh_volume_depth_at(integrate.depth, (float)k / 32.0f)) * per_depth;
+    }
+    float grid_fall[2] = {0.0f, 0.0f};
+    float grid_end[2] = {0.0f, 0.0f};
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        float scatter[32][4];
+        float emission[32][4];
+        float visibility[32][4];
+        memset(scatter, 0, sizeof(scatter));
+        memset(emission, 0, sizeof(emission));
+        memset(visibility, 0, sizeof(visibility));
+        for (uint32_t k = 0u; k < 32u; ++k) {
+            if (which == 0u) {
+                /* Slices 0-7 the haze to T_g 0.861, 8-11 the field to T_r 0.1, 12-31 the haze, 3 deep in all. */
+                const bool field = k >= 8u && k < 12u;
+                float span = 0.0f;
+                for (uint32_t other = k < 8u ? 0u : (field ? 8u : 12u); other < (k < 8u ? 8u : (field ? 12u : 32u));
+                     ++other) {
+                    span += lengths[other];
+                }
+                const float depth = k < 8u ? -logf(0.861f) : (field ? logf(10.0f) : 3.0f);
+                scatter[k][3] = depth / span;
+                if (!field) {
+                    for (int channel = 0; channel < 3; ++channel) {
+                        scatter[k][channel] = 1.0f;
+                        emission[k][channel] = 1.0f;
+                    }
+                    emission[k][3] = scatter[k][3];
+                    visibility[k][2] = 1.0f;
+                }
+            } else {
+                /* The two evenly mixed, each 3 deep over the column: half of every froxel's extinction the haze's
+                   (its colour 1), its source the haze's alone. */
+                float span = 0.0f;
+                for (uint32_t other = 0u; other < 32u; ++other) {
+                    span += lengths[other];
+                }
+                scatter[k][3] = 6.0f / span;
+                for (int channel = 0; channel < 3; ++channel) {
+                    scatter[k][channel] = 0.5f;
+                    emission[k][channel] = 1.0f;
+                }
+                emission[k][3] = 0.5f * scatter[k][3];
+                visibility[k][2] = 1.0f;
+            }
+        }
+        float integrated[32][4];
+        btbh_volume_integrate_column_global_cap(&integrate, 7u, 4u, &scatter[0][0], &emission[0][0], &visibility[0][0],
+            4u, &integrated[0][0], NULL);
+        /* The light at each slice end never falls (beyond rounding); from the cap on it is A_cap. */
+        const float expected = which == 0u ? 0.139f + 0.1f * (0.861f - (1.0f - cap))
+                                           : 0.5f * (1.0f - (1.0f - cap) * (1.0f - cap));
+        for (uint32_t k = 1u; k < 32u; ++k) {
+            const float fall = integrated[k - 1u][0] - integrated[k][0];
+            grid_fall[which] = fall > grid_fall[which] ? fall : grid_fall[which];
+        }
+        grid_end[which] = integrated[31][0];
+        assert(fabsf(integrated[31][0] - expected) < 2.0e-4f);
+        assert(fabsf(integrated[31][3] - (which == 0u ? 0.1f : expf(-3.0f)) * (1.0f - cap)) < 1.0e-4f);
+    }
+    assert(grid_fall[0] < 1.0e-6f && grid_fall[1] < 1.0e-6f);
+    /* ANALYTIC: the evenly mixed case along one ray, ever deeper. */
+    BTBHVolumeRay axis;
+    assert(btbh_volume_ray(inverse, view_projection, 0.0f, 0.0f, &axis));
+    BTBHGPUSceneVolumeField black;
+    memset(&black, 0, sizeof(black));
+    black.bottom = -1000.0f;
+    black.top = 1000.0f;
+    black.density = 0.15f;
+    black.flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT;
+    BTBHVolumeAnalyticUniforms a;
+    memset(&a, 0, sizeof(a));
+    memcpy(a.inverse_view_projection, inverse, sizeof(inverse));
+    memcpy(a.camera_position, position, sizeof(position));
+    a.camera_position[3] = 1.0f;
+    a.depth[0] = 1.0f;
+    a.depth[1] = 60.0f;
+    a.global_albedo_density[3] = 0.15f;
+    a.global_emission_g[0] = 1.0f;
+    a.global_emission_g[1] = 1.0f;
+    a.global_emission_g[2] = 1.0f;
+    a.height[3] = 1.0f;
+    a.scales[1] = cap;
+    a.controls[0] = 1u;
+    btbh_volume_pack_field(&black, &a.fields[0]);
+    float analytic_fall = 0.0f;
+    float previous = 0.0f;
+    float analytic_end = 0.0f;
+    for (uint32_t index = 0u; index < 60u; ++index) {
+        const float z = 1.5f + 0.95f * (float)index;
+        float point[3];
+        btbh_volume_ray_at(&axis, z, point);
+        float out[4];
+        btbh_volume_analytic(&a, point, z, no_field, NULL, out);
+        analytic_fall = previous - out[0] > analytic_fall ? previous - out[0] : analytic_fall;
+        previous = out[0];
+        analytic_end = out[0];
+    }
+    const float mixed = 0.5f * (1.0f - (1.0f - cap) * (1.0f - cap));
+    assert(analytic_fall < 1.0e-6f && fabsf(analytic_end - mixed) < 1.0e-5f);
+    printf("global cap, the review's cases: haze, a field to 0.1, haze: the grid's light ends at %.4f (A_cap %.4f), "
+           "never falling (by %.1e at most); haze and field evenly mixed: %.4f (%.4f), falling by %.1e at most; "
+           "ANALYTIC evenly mixed %.5f (%.5f), falling by %.1e at most\n", (double)grid_end[0],
+        (double)(0.139f + 0.1f * (0.861f - (1.0f - cap))), (double)grid_fall[0], (double)grid_end[1], (double)mixed,
+        (double)grid_fall[1], (double)analytic_end, (double)mixed, (double)analytic_fall);
 }
 
 /* The HDR composite's capped distance fog at view depth d: min(1 - exp(-((d - start) density)^2), cap). */
@@ -1725,6 +1870,7 @@ int main(void) {
     check_asks();
     check_ramp_precision();
     check_global_cap();
+    check_global_cap_review();
     check_composite_parity();
     printf("volumes test passed\n");
     return 0;

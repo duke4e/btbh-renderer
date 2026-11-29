@@ -49,7 +49,9 @@
 #define BTBH_VOLUME_INVERSE_PI 0.318309886183791f
 /* (Since 0.19.1) the most light a medium scatters a unit of opacity, the froxels' and the analytic tier's: half float's
    largest, so that the RGBA16F scatter grid and the HDR target stay finite whatever the light scales (a field's
-   light_scale_256, a volume's light_scale, sky_scale, local_light_scale) make of it. Emission isn't limited. */
+   light_scale_256, a volume's light_scale, sky_scale, local_light_scale) make of it. Emission isn't limited, but
+   for (since 0.20.0) the global-cap variant's froxels holding the global medium, which store it with the light per
+   unit extinction and hold the sum at this (btbh_volume_froxel_global_cap). */
 #define BTBH_VOLUME_LIGHT_LIMIT 65504.0f
 
 /* BTBHVolumeFroxelUniforms.controls[2]'s bits. */
@@ -1057,9 +1059,8 @@ typedef struct BTBHVolumeMedium {
     float phase_sum;           /* sum of that times g */
     float emission[3];         /* sum of density * emission (emission per unit length) */
     float local_extinction;    /* the local volumes' share of sigma_t */
-    /* (Since 0.20.0, for the global-cap variant) the global medium's share of sigma_t and of the emission. */
+    /* (Since 0.20.0, for the global-cap variant) the global medium's share of sigma_t. */
     float global_extinction;
-    float global_emission[3];
 } BTBHVolumeMedium;
 
 static inline void btbh_volume_medium_add(BTBHVolumeMedium *medium, float sigma, const float albedo[3], float g,
@@ -1142,9 +1143,6 @@ static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, cons
     /* (Since 0.20.0: the global medium's own share, which the global-cap variant stores.) */
     if (global * clear > 0.0f) {
         out->global_extinction = global * clear;
-        out->global_emission[0] = global * clear * u->global_emission_g[0];
-        out->global_emission[1] = global * clear * u->global_emission_g[1];
-        out->global_emission[2] = global * clear * u->global_emission_g[2];
     }
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
         const BTBHVolumeFieldUniforms *field = &u->fields[index];
@@ -1375,9 +1373,9 @@ static inline float btbh_volume_ease_factor(float ceiling, float base_luminance,
 }
 
 /* (Since 0.20.0, the global-cap variant) a froxel's lit radiance per unit extinction (btbh_volume_lit's, into `lit`)
-   and the global medium's share of it (`global_lit`): its density times its albedo times every light the froxel takes
-   (the global medium takes the lamps and the point lights, those eased as the froxel's are), over the extinction; 0 for
-   an unlit global medium, none in the froxel, or an empty froxel. */
+   and the global medium's per unit of its own extinction (`global_lit`): its albedo times every light the froxel takes
+   (the global medium takes the lamps and the point lights, those eased as the froxel's are); 0 for an unlit global
+   medium, none in the froxel, or an empty froxel. */
 static inline void btbh_volume_lit_global(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeMedium *medium,
     const float p[3], const float view[3], float sun_visibility, float lit[3], float global_lit[3]) {
     btbh_volume_lit(u, medium, p, view, sun_visibility, lit);
@@ -1406,8 +1404,8 @@ static inline void btbh_volume_lit_global(const BTBHVolumeFroxelUniforms *u, con
     const float added_per[3] = {added[0] * inverse, added[1] * inverse, added[2] * inverse};
     const float ease = btbh_volume_ease_factor(u->scales[2], base_luminance, added_per);
     for (int channel = 0; channel < 3; ++channel) {
-        const float s = medium->global_extinction * u->global_albedo_density[channel];
-        global_lit[channel] = s * inverse * (sun_and_sky[channel] + lamps[channel] + points[channel] * ease);
+        global_lit[channel] = u->global_albedo_density[channel] *
+            (sun_and_sky[channel] + lamps[channel] + points[channel] * ease);
     }
 }
 
@@ -1452,31 +1450,35 @@ static inline void btbh_volume_froxel(const BTBHVolumeFroxelUniforms *u, const B
     emission[3] = btbh_volume_round_half(medium.local_extinction);
 }
 
-/* (Since 0.20.0) the global medium's share of a froxel's extinction as the global-cap variant stores it: in 255ths
-   (the visibility texture's g, RGBA8), rounded; 0 without the global medium. */
-static inline float btbh_volume_global_share(const BTBHVolumeMedium *medium) {
-    if (!(medium->global_extinction > 0.0f)) {
+/* (Since 0.20.0) the local volumes' share of a froxel's extinction as the global-cap variant stores it in a froxel
+   holding the global medium: in 255ths (the visibility texture's g, RGBA8), rounded. */
+static inline float btbh_volume_local_share(const BTBHVolumeMedium *medium) {
+    if (!(medium->extinction > 0.0f)) {
         return 0.0f;
     }
-    return floorf(btbh_volume_saturate(medium->global_extinction / medium->extinction) * 255.0f + 0.5f) *
+    return floorf(btbh_volume_saturate(medium->local_extinction / medium->extinction) * 255.0f + 0.5f) *
         (1.0f / 255.0f);
 }
 
 /* (Since 0.20.0, BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL) the froxel pass's global-cap variant
-   (production_volume_froxel_global_cap.comp) at (i, j, k): *share is the global medium's share of the extinction
-   (btbh_volume_global_share, which the pass writes to the visibility texture's g). Where it is 0, scatter and emission
-   are btbh_volume_froxel's. Where it isn't, the grid holds no more channels, so the emission folds into the light:
-   scatter = (the whole source per unit extinction, light and emission, at most 65504; extinction) and emission = (the
-   global medium's source per unit extinction, the local volumes' extinction); the rest's source is the difference. A
-   froxel of the global medium alone stores the same source in both, so that the rest's is 0 to the bit. */
+   (production_volume_froxel_global_cap.comp) at (i, j, k). A froxel without the global medium is btbh_volume_froxel's,
+   and visibility_gb (the visibility texture's g and b) 0. In one holding it the grid has no more channels, so the
+   emission folds into the light: scatter = (the whole source per unit extinction, light and emission, at most 65504;
+   extinction), emission = (the global medium's colour: its source per unit of its own extinction, at most 65504; its
+   extinction, in half float), visibility_gb = (the local volumes' share of the extinction, btbh_volume_local_share;
+   1); the rest's source is the whole less the global medium's. A froxel of the global medium alone stores its source in
+   both, so that the rest's is 0 to the bit. (Since the review: the first build stored the global medium's share of the
+   extinction in 255ths and its source per unit of the whole extinction; in a thin haze in a dense field the rounded
+   share and the source parted, and its light fell with depth past the cap.) */
 static inline void btbh_volume_froxel_global_cap(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
     uint32_t i, uint32_t j, uint32_t k, float sun_visibility, BTBHVolumeFieldReader reader, void *context,
-    float scatter[4], float emission[4], float *share) {
+    float scatter[4], float emission[4], float visibility_gb[2]) {
     const uint32_t grid[3] = {u->grid[0], u->grid[1], u->grid[2]};
     float p[3];
     memset(scatter, 0, 4u * sizeof(float));
     memset(emission, 0, 4u * sizeof(float));
-    *share = 0.0f;
+    visibility_gb[0] = 0.0f;
+    visibility_gb[1] = 0.0f;
     if (!btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, grid, u->depth, (float)i + 0.5f,
             (float)j + 0.5f, (float)k + 0.5f, p)) {
         return;
@@ -1498,9 +1500,8 @@ static inline void btbh_volume_froxel_global_cap(const BTBHVolumeFroxelUniforms 
     float global_lit[3];
     btbh_volume_lit_global(u, &medium, p, view, sun_visibility, lit, global_lit);
     float stored_scatter[3] = {lit[0], lit[1], lit[2]};
-    float stored_emission[3] = {medium.emission[0], medium.emission[1], medium.emission[2]};
-    *share = btbh_volume_global_share(&medium);
-    if (*share > 0.0f) {
+    float stored_emission[4] = {medium.emission[0], medium.emission[1], medium.emission[2], medium.local_extinction};
+    if (medium.global_extinction > 0.0f) {
         const float inverse = 1.0f / medium.extinction;
         for (int channel = 0; channel < 3; ++channel) {
             stored_scatter[channel] =
@@ -1509,16 +1510,19 @@ static inline void btbh_volume_froxel_global_cap(const BTBHVolumeFroxelUniforms 
         for (int channel = 0; channel < 3; ++channel) {
             stored_emission[channel] = medium.global_extinction >= medium.extinction
                 ? stored_scatter[channel]
-                : fminf(fminf(global_lit[channel], lit[channel]) + medium.global_emission[channel] * inverse,
-                    BTBH_VOLUME_LIGHT_LIMIT);
+                : fminf(global_lit[channel] + u->global_emission_g[channel], BTBH_VOLUME_LIGHT_LIMIT);
         }
+        stored_emission[3] = medium.global_extinction;
+        visibility_gb[0] = btbh_volume_local_share(&medium);
+        visibility_gb[1] = 1.0f;
     }
     for (int channel = 0; channel < 3; ++channel) {
         scatter[channel] = btbh_volume_round_half(stored_scatter[channel]);
+    }
+    for (int channel = 0; channel < 4; ++channel) {
         emission[channel] = btbh_volume_round_half(stored_emission[channel]);
     }
     scatter[3] = btbh_volume_round_half(medium.extinction);
-    emission[3] = btbh_volume_round_half(medium.local_extinction);
 }
 
 /* The integrate pass down column (i, j): scatter and emission as the froxel pass wrote them (4 floats a froxel, slice
@@ -1740,15 +1744,22 @@ static inline float btbh_volume_haze_optical(float density, const float height[4
 
 /* (Since 0.20.0, BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL) the integrate pass's global-cap variant
    (production_volume_integrate_global_cap.comp) down column (i, j), the cap in u->depth[3]: scatter and emission as
-   the variant's froxel pass wrote them, visibility its visibility texture (4 floats a froxel too; g the global
-   medium's share of the extinction, btbh_volume_froxel_global_cap). Each slice splits into the global medium (its
-   extinction the share's, its source emission's where the share isn't 0) and the rest. Front to back it keeps the
+   the variant's froxel pass wrote them, visibility its visibility texture (4 floats a froxel too; b 1 where the froxel
+   holds the global medium, g then the local volumes' share of the extinction: btbh_volume_froxel_global_cap). Each
+   slice splits into the global medium (in such a froxel, emission's extinction and its colour times it) and the
+   rest. Front to back it keeps the
    global medium's own transmittance T_g and light S_g (seen through T_g and the rest's T_r), and the rest's T_r and
    light S_r, seen through T_r and through T_g held at 1 - cap once it gets there: within a slice the rest's light is
    dimmed by the whole extinction while T_g is above 1 - cap and by its own alone after (in the slice where T_g gets
-   there, from the point where it does, each part in closed form). Each slice's far end takes (S_r + S_g * min(1, cap / (1 - T_g)), T_r * max(T_g, 1 - cap)): the global medium alone is btbh_volume_cap
-   of the column without the cap, the rest alone the column without it (to the bit: its froxels are stored as without
-   the variant). local is the local volumes' transmittance, as btbh_volume_integrate_column's. */
+   there, from the point where it does, each part in closed form). It also keeps the global medium's opacity seen
+   through the rest, A (the integral of T_r T_g sigma_g: the light it sends of a colour of 1), and A_cap, A's part while
+   T_g is above 1 - cap (since the review: before it, the global medium's light was scaled by cap / (1 - T_g), so the
+   haze a field hid still dimmed the haze in front of the field). Each slice's far end takes
+   (S_r + S_g * A_cap / A, T_r * max(T_g, 1 - cap)) once T_g is below 1 - cap, (S_r + S_g, T_r T_g) before: the global
+   medium alone is btbh_volume_cap of the column without the cap (A_cap / A is then cap / (1 - T_g), as wherever T_r
+   doesn't change over the global medium), the rest alone the column without it (to the bit: its froxels are stored as
+   without the variant), and with a colour of 1 the global medium's light is A_cap, which never falls with depth. local
+   is the local volumes' transmittance, as btbh_volume_integrate_column's. */
 static inline void btbh_volume_integrate_column_global_cap(const BTBHVolumeIntegrateUniforms *u, uint32_t i,
     uint32_t j, const float *scatter, const float *emission, const float *visibility, size_t stride, float *integrated,
     float *local) {
@@ -1765,23 +1776,26 @@ static inline void btbh_volume_integrate_column_global_cap(const BTBHVolumeInteg
     float scattered_g[3] = {0.0f, 0.0f, 0.0f};
     float transmittance_r = 1.0f;
     float transmittance_g = 1.0f;
+    float seen_haze = 0.0f;
+    float seen_haze_capped = 0.0f;
     float local_transmittance = 1.0f;
     for (uint32_t k = 0u; k < depth_count; ++k) {
         const float *h = scatter + (size_t)k * stride;
         const float *e = emission + (size_t)k * stride;
-        const float share = visibility[(size_t)k * stride + 1u];
+        const float local_share = visibility[(size_t)k * stride + 1u];
+        const bool folded = visibility[(size_t)k * stride + 2u] > 0.5f;
         const float z0 = btbh_volume_depth_at(u->depth, (float)k / (float)depth_count);
         const float z1 = btbh_volume_depth_at(u->depth, (float)(k + 1u) / (float)depth_count);
         const float step = (z1 - z0) * length_per_depth;
         const float sigma = h[3];
-        const bool folded = share > 0.0f;
-        const float sigma_g = sigma * share;
+        const float sigma_g = folded ? (e[3] < sigma ? e[3] : sigma) : 0.0f;
         const float sigma_r = sigma - sigma_g;
+        const float sigma_local = folded ? local_share * sigma : e[3];
         float source_r[3];
         float source_g[3];
         for (int channel = 0; channel < 3; ++channel) {
             const float source = folded ? sigma * h[channel] : sigma * h[channel] + e[channel];
-            source_g[channel] = folded ? sigma * e[channel] : 0.0f;
+            source_g[channel] = folded ? sigma_g * e[channel] : 0.0f;
             source_r[channel] = fmaxf(source - source_g[channel], 0.0f);
         }
         /* (Each part empty below BTBH_VOLUME_EMPTY, as the column without the cap takes the whole.) */
@@ -1792,10 +1806,8 @@ static inline void btbh_volume_integrate_column_global_cap(const BTBHVolumeInteg
         const bool at_cap = transmittance_g <= floor_g;
         const float sigma_for_r = at_cap ? sigma_r : sigma;
         float slice_r[3];
-        float slice_g[3];
         for (int channel = 0; channel < 3; ++channel) {
             slice_r[channel] = source_r[channel] * step;
-            slice_g[channel] = source_g[channel] * step;
         }
         if (sigma_for_r > BTBH_VOLUME_EMPTY) {
             const float share_r = (1.0f - expf(-sigma_for_r * step)) / sigma_for_r;
@@ -1803,6 +1815,10 @@ static inline void btbh_volume_integrate_column_global_cap(const BTBHVolumeInteg
                 slice_r[channel] = source_r[channel] * share_r;
             }
         }
+        /* The whole extinction's share of the slice (the global medium's light and opacity take it) and its part short
+           of the cap. */
+        const float slice_share = sigma > BTBH_VOLUME_EMPTY ? (1.0f - expf(-sigma * step)) / sigma : step;
+        float slice_share_capped = at_cap ? 0.0f : slice_share;
         if (!at_cap && transmittance_g * slice_t_g < floor_g) {
             /* It gets there t_cap into the slice: up to there everything dims the rest's light, then the rest alone,
                seen through 1 - cap (relative to T_g where the slice starts). */
@@ -1817,27 +1833,24 @@ static inline void btbh_volume_integrate_column_global_cap(const BTBHVolumeInteg
             for (int channel = 0; channel < 3; ++channel) {
                 slice_r[channel] = source_r[channel] * (front + (floor_g / transmittance_g) * back);
             }
-        }
-        if (sigma > BTBH_VOLUME_EMPTY) {
-            const float share_g = (1.0f - expf(-sigma * step)) / sigma;
-            for (int channel = 0; channel < 3; ++channel) {
-                slice_g[channel] = source_g[channel] * share_g;
-            }
+            slice_share_capped = front;
         }
         const float seen_r = transmittance_r * (transmittance_g > floor_g ? transmittance_g : floor_g);
         const float seen_g = transmittance_r * transmittance_g;
         for (int channel = 0; channel < 3; ++channel) {
             scattered_r[channel] += seen_r * slice_r[channel];
-            scattered_g[channel] += seen_g * slice_g[channel];
+            scattered_g[channel] += seen_g * (source_g[channel] * slice_share);
         }
+        seen_haze += seen_g * sigma_g * slice_share;
+        seen_haze_capped += seen_g * sigma_g * slice_share_capped;
         transmittance_r *= slice_t_r;
         transmittance_g *= slice_t_g;
-        local_transmittance *= expf(-e[3] * step);
+        local_transmittance *= expf(-sigma_local * step);
         const float opacity_g = 1.0f - transmittance_g;
         float scale = 1.0f;
         float capped_g = transmittance_g;
         if (opacity_g > cap && opacity_g > 1.0e-6f) {
-            scale = cap / opacity_g;
+            scale = seen_haze > 0.0f ? seen_haze_capped / seen_haze : 1.0f;
             capped_g = floor_g;
         }
         float *out = integrated + (size_t)k * stride;
@@ -1857,9 +1870,10 @@ static inline void btbh_volume_integrate_column_global_cap(const BTBHVolumeInteg
    (0..1) the global medium's own transmittance is e^(-v tau_g), held at 1 - cap from v* = -ln(1 - cap) / tau_g on, and
    the fields' light is their colour times tau_r times the integral of max(e^(-v tau_g), 1 - cap) e^(-v tau_r) dv over
    0..1, v* x0(v* tau) + (1 - cap) e^(-v* tau_r) (1 - v*) x0((1 - v*) tau_r) with x0(x) = (1 - e^-x) / x (the ramp's
-   first share, its series near 0); the global medium's light is its light without the cap, (1 - e^-tau) tau_g
-   colour_g / tau, times cap / (1 - e^-tau_g); T = e^(-tau_r) (1 - cap). The light is held at 65504 a unit of opacity,
-   as the tier's. */
+   first share, its series near 0); the global medium's light is what it sends short of the cap, its colour times its
+   opacity seen through the fields up to v*, tau_g v* x0(v* tau) (since the review: it was its light without the cap
+   times cap / (1 - e^-tau_g), which the haze beyond v* dimmed; the two are the same without fields);
+   T = e^(-tau_r) (1 - cap). The light is held at 65504 a unit of opacity, as the tier's. */
 static inline void btbh_volume_analytic_global_capped(const float optical[3], const float colour[3][3], float cap,
     float out[4]) {
     const float tau_g = optical[0];
@@ -1873,11 +1887,9 @@ static inline void btbh_volume_analytic_global_capped(const float optical[3], co
     const float x_back = (1.0f - reach) * tau_r;
     btbh_volume_ramp_shares(x_back, expf(-x_back), shares);
     const float through = front + (1.0f - cap) * expf(-reach * tau_r) * (1.0f - reach) * shares[0];
-    const float scale_g = cap / (1.0f - expf(-tau_g));
-    const float opacity_all = 1.0f - expf(-total);
     const float transmittance = expf(-tau_r) * (1.0f - cap);
     for (int channel = 0; channel < 3; ++channel) {
-        const float light_g = opacity_all * (optical[0] * colour[0][channel]) / total * scale_g;
+        const float light_g = (optical[0] * colour[0][channel]) * front;
         const float light_r = (optical[1] * colour[1][channel] + optical[2] * colour[2][channel]) * through;
         out[channel] = fminf(light_g + light_r, BTBH_VOLUME_LIGHT_LIMIT * (1.0f - transmittance));
     }

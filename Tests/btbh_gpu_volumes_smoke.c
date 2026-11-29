@@ -932,8 +932,9 @@ static float sun_clear(const float p[3]) {
 
 /* Every froxel of view `view` against btbh_volume_froxel on the blocks the frame packed; then every column's integration
    against btbh_volume_integrate_column on the froxels read back. Returns the grid (read back). (0.20.0) With the
-   global medium capping on its own the frame ran the variants: the froxels against btbh_volume_froxel_global_cap, its
-   share against the visibility's g, the columns against btbh_volume_integrate_column_global_cap. */
+   global medium capping on its own the frame ran the variants: the froxels against btbh_volume_froxel_global_cap, the
+   visibility's g and b (the local volumes' share where b says the froxel holds the global medium) against it too, the
+   columns against btbh_volume_integrate_column_global_cap. */
 static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, SunVisibility visibility,
     const char *name) {
     const BTBHVolumeFroxelUniforms *u = NULL;
@@ -975,11 +976,12 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
                 float emitted[4];
                 const size_t at = texel_index(grid.size, i, j, k);
                 if (global_cap) {
-                    float share = 0.0f;
+                    float stored[2] = {0.0f, 0.0f};
                     btbh_volume_froxel_global_cap(u, records, i, j, k, sun, field_read, fields, history, emitted,
-                        &share);
-                    compare_value(&shares, shares_read[at + 1u], share, 0.0f, 0.6f / 255.0f, 1.0f);
-                    shared += share > 0.0f ? 1u : 0u;
+                        stored);
+                    compare_value(&shares, shares_read[at + 1u], stored[0], 0.0f, 0.6f / 255.0f, 1.0f);
+                    compare_value(&shares, shares_read[at + 2u], stored[1], 0.0f, 0.6f / 255.0f, 1.0f);
+                    shared += stored[1] > 0.0f ? 1u : 0u;
                 } else {
                     btbh_volume_froxel(u, records, i, j, k, sun, field_read, fields, history, emitted);
                 }
@@ -1038,8 +1040,8 @@ static Grid check_grid(SmokeWindow *smoke, uint32_t view, FieldContext *fields, 
     free(visibility_column);
     free(shares_read);
     if (global_cap) {
-        printf("%s: the global medium's share in %u froxels, worst %.2f of a level (%u outliers of %u)\n", name, shared,
-            shares.worst, shares.outliers, shares.compared);
+        printf("%s: %u froxels hold the global medium; the visibility's g and b worst %.2f of a level (%u outliers "
+               "of %u)\n", name, shared, shares.worst, shares.outliers, shares.compared);
         assert(shared > 0u && shares.outliers <= shares.compared / 500u);
     }
     printf("%s: grid %ux%ux%u, %u records, %u froxels with a medium; froxels' light worst %.2f of the tolerance (%u "
@@ -3565,10 +3567,17 @@ static void check_global_cap(BTBHGPUDevice *device, SmokeWindow *smoke, FieldTex
         uint8_t *field_uncapped = cap_frame(smoke, &setting, &uncapped);
         setting = cap_setting(quality, false, true, 0u, SMOKE_GLOBAL_CAP);
         uint8_t *field_old_cap = cap_frame(smoke, &setting, &old_cap);
+        /* (To the byte on the RTX 3070 Ti, the HDR picture too; the variant repeats the plain pass's light in another
+           module, so another driver may fuse it differently and land a level away: allowed, and counted.) */
         const uint32_t field_differ = differing_pixels(field_with, field_uncapped);
         const bool field_same = memcmp(with, uncapped, (size_t)WIDTH * HEIGHT * 4u * sizeof(float)) == 0;
         const uint32_t field_cut = differing_pixels(field_with, field_old_cap);
-        assert(field_differ == 0u && field_same);
+        int field_level = 0;
+        for (size_t index = 0u; index < (size_t)WIDTH * HEIGHT * 4u; ++index) {
+            const int level = abs((int)field_with[index] - (int)field_uncapped[index]);
+            field_level = level > field_level ? level : field_level;
+        }
+        assert(field_level <= 1);
         assert(field_cut > (WIDTH * HEIGHT) / 20u);
         free(field_with);
         free(field_uncapped);
@@ -3600,11 +3609,73 @@ static void check_global_cap(BTBHGPUDevice *device, SmokeWindow *smoke, FieldTex
         close_window(&fresh);
         printf("global cap (%s): the global medium alone draws as maximum_opacity alone (largest difference %.4f), "
                "capped (%u values cut by over 0.02, by up to %.3f); a field alone draws as maximum_opacity 0 (%u "
-               "pixels differ, the picture %s), where maximum_opacity alone cuts %u pixels; the flag at 0 and 1 draws "
+               "pixels differ, by up to %d, the picture %s), where maximum_opacity alone cuts %u pixels; the flag at 0 "
+               "and 1 draws "
                "the plain frames (%u pixels differ) and made %u variants\n",
-            quality_names[q], (double)alone_difference, engaged, (double)alone_cut, field_differ,
+            quality_names[q], (double)alone_difference, engaged, (double)alone_cut, field_differ, field_level,
             field_same ? "the same" : "different", field_cut, plain_differ, variants);
         assert(variants == 0u);
+    }
+    set_volumes(smoke, NULL);
+}
+
+/* (The review's finding 1) the global medium's light never falls with depth down a column of the grid, where haze
+   a field hides used to dim the haze in front of the field: white unlit haze and a black field at LOW, cap 0.25, in the
+   reviewer's two shapes: thin haze, then a dense slab across every column (y 3 to 4), then the haze again, reaching the
+   cap behind the slab; and haze and field evenly mixed at equal densities. Each grid against the CPU reference, and
+   every column's light (the integrated grid's rgb) slice to slice. */
+static void check_global_cap_monotone(SmokeWindow *smoke) {
+    static const char *const names[2] = {
+        "global cap, haze behind a slab (LOW)", "global cap, haze and field mixed (LOW)",
+    };
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        BTBHGPUSceneVolumes volumes;
+        memset(&volumes, 0, sizeof(volumes));
+        volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+        volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
+            BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+        volumes.near_distance = 2.0f;
+        volumes.far_distance = 24.0f;
+        volumes.slice_curve = 0.5f;
+        volumes.maximum_opacity = SMOKE_GLOBAL_CAP;
+        volumes.global_density = which == 0u ? 0.03f : 0.1f;
+        volumes.global_emission[0] = 1.0f;
+        volumes.global_emission[1] = 1.0f;
+        volumes.global_emission[2] = 1.0f;
+        BTBHGPUSceneVolumeField *field = &volumes.fields[0];
+        field->bottom = which == 0u ? 3.0f : -100.0f;
+        field->top = which == 0u ? 4.0f : 100.0f;
+        field->density = which == 0u ? 3.0f : 0.1f;
+        field->flags = BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT;
+        set_volumes(smoke, &volumes);
+        Params params = params_default();
+        BTBHGPUSceneReport report;
+        uint8_t *frame = frame_pixels(smoke, &params, &report);
+        free(frame);
+        FieldContext fields;
+        memset(&fields, 0, sizeof(fields));
+        Grid read = check_grid(smoke, 0u, &fields, sun_clear, names[which]);
+        uint32_t falls = 0u;
+        uint32_t capped_columns = 0u;
+        double largest = 0.0;
+        for (uint32_t j = 0u; j < read.size[1]; ++j) {
+            for (uint32_t i = 0u; i < read.size[0]; ++i) {
+                for (uint32_t k = 1u; k < read.size[2]; ++k) {
+                    const float before = read.integrated[texel_index(read.size, i, j, k - 1u)];
+                    const float after = read.integrated[texel_index(read.size, i, j, k)];
+                    /* (Each value is a half float: a fall within two of its ulps is rounding.) */
+                    const double fall = (double)before - (double)after;
+                    largest = fall > largest ? fall : largest;
+                    falls += fall > 2.0 * 0.0009765625 * (double)before + 1.0e-6 ? 1u : 0u;
+                }
+                const float end = read.integrated[texel_index(read.size, i, j, read.size[2] - 1u) + 3u];
+                capped_columns += end < 1.0f - SMOKE_GLOBAL_CAP - 0.01f ? 1u : 0u;
+            }
+        }
+        printf("%s: the haze's light down %u columns (%u past the cap) never falls beyond rounding (%u falls, the "
+               "largest %.5f)\n", names[which], read.size[0] * read.size[1], capped_columns, falls, largest);
+        assert(falls == 0u && capped_columns > (read.size[0] * read.size[1]) / 2u);
+        free_grid(&read);
     }
     set_volumes(smoke, NULL);
 }
@@ -3990,6 +4061,7 @@ int main(void) {
     check_asks_prewarm(device);
     check_asks_reference_shaders(device);
     check_global_cap(device, &a, &current, &previous);
+    check_global_cap_monotone(&a);
     check_global_cap_parity(&a);
     check_global_cap_prewarm(device);
     check_reactive(&b);
