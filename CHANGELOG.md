@@ -6,7 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.21.1: BEFORE_VOLUMES for ground layers (CHIMERA)
+## [0.21.1] — 2026-11-29
+
+0.21.1: one opt-in batch flag for CHIMERA. `BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES` draws a see-through batch before
+the lit volumes, so the volumes' apply fogs it together with the opaque surface below: CHIMERA's ground layers, shore
+foam, creep, decals and its soft abyss veil take its fog of war. A game that never sets the flag, and every frame
+without volumes, draws byte for byte as 0.21.0. Shaders: 0.21.0's, unchanged.
+
+The renderer's checks (Windows, Vulkan, RTX 3070 Ti) on the merged release: `check.ps1` 59/59, the Swift suite 306 tests
+(2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0
+run-verify mismatches, the same through `present_views` with one view and with the cost log and its pass frames on; the
+views smoke passes in the four modes. An independent review found no bug and measured the HBAO interaction (CHIMERA's
+Ultra): the AO is laid once on the opaque scene, never twice and never skipped, and the fogged frame equals the
+composite of the unfogged one within 0 outliers. CHIMERA adopts it next.
+
+### BEFORE_VOLUMES for ground layers (CHIMERA)
 
 On `feature/0.21.x-before-volumes` (from `release/0.21.0`, `5518bd2a`), asked for by CHIMERA: its fog of war is a
 volumes field (RFC 0019), which fogs the opaque picture, but most of its ground is see-through layers drawn over the
