@@ -775,14 +775,19 @@ void btbh_gpu_window_scene_distortion_textures(
     SDL_GPUTexture **reactive
 );
 /* RFC 0021 (half-resolution reflections, since 0.20.0), for the smokes: the window's half-size reflections, traced ([0])
-   and denoised ([1]) (RGBA16F), and their size; NULL and 0 where the window's runtime hasn't made them. Any out-parameter
-   may be NULL. */
+   and (since 0.22.0, RFC 0021 phase 2) filtered into [1] and [2] by turns (RGBA16F), the blocks' classes ([3], RGBA16F),
+   their size, and which of [1] and [2] the last frame's filter wrote (0: none yet); NULL and 0 where the window's runtime
+   hasn't made them. Any out-parameter may be NULL. */
 void btbh_gpu_window_scene_ssr_half_textures(
     BTBHGPUWindow *window,
-    SDL_GPUTexture *textures[2],
+    SDL_GPUTexture *textures[4],
     uint32_t *width,
-    uint32_t *height
+    uint32_t *height,
+    uint32_t *history
 );
+/* RFC 0021 phase 2 (since 0.22.0), for the smokes: the window's SSAO resolve output (render size), NULL while its runtime
+   hasn't made it (a runtime whose frames trace the reflections at half size without the occlusion never does). */
+SDL_GPUTexture *btbh_gpu_window_scene_ssao_resolved_texture(BTBHGPUWindow *window);
 /* RFC 0019 (lit volumes), for the smokes: one view's grid (view 0 or 1): scatter, the froxels' scattered light per
    extinction and extinction (RGBA16F), the emission per unit length and the local volumes' extinction (RGBA16F), the
    integrated (scattered light, transmittance) (RGBA16F) and the local volumes' transmittance (RGBA8, in r), and the
@@ -966,7 +971,7 @@ typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_SSR = 1,                          /* ssr (until 0.21.0 in ssao): the lighting resolve with
                                                             the reflections; with
                                                             BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION (RFC 0021) the
-                                                            half-size reflections' trace, denoise and upsample, after
+                                                            half-size reflections' trace, filter and upsample, after
                                                             the resolve where the SSAO runs it (with it) */
     BTBH_GPU_COST_STEP_BLOOM = 2,                        /* post: its downsample and upsample levels */
     BTBH_GPU_COST_STEP_COMPOSITE = 3,                    /* post: the HDR composite (fog, bloom, vignette) */

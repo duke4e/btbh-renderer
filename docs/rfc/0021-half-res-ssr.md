@@ -3,7 +3,8 @@
 - **Status:** Accepted (2026-11-28): v2 took the recommendation on all 11 questions ("Decisions (v2, 2026-11-28)"
   at the end). For the release after 0.19.1, before RFC 0016 and RFC 0011 phase 2. Phase 1 implemented on
   `feature/0.20.0-half-res-ssr` (from `release/0.19.1`) for 0.20.0, not yet released; where it departs from this text,
-  see "Phase 1 as built" (the end).
+  see "Phase 1 as built" (the end). Phase 2, the temporal filter v2 asked for after its test of 0.20.0, is
+  [0021-phase2.md](0021-phase2.md): accepted 2026-11-29 (v2's answers), for 0.22.0.
 - **Requested by:** Be The Bullet Hell v2. Its perf round of 2026-11-27 (`v2/docs/perf-2026-11-27.md:330`, item 3:
   "Trace SSR at half resolution with a depth-aware upscale ... -1 to -1.5 ms at 4K", for SSR and HBAO together) and
   its coordinator's handoff (`v2/docs/handoff-2026-11-25.md:16`: "Next at the renderer: 0.19.1 ..., then half-res SSR")
@@ -791,7 +792,7 @@ from the text above, and why:
     - **Now** a split frame cuts its `ssao` piece where a pass frame's `ao` step ends, and times the reflections as
       `ssr_ms` (`BTBH_GPU_COST_GROUP_SSR`, after the prepass's group): exactly the pass frames' `ssr` step, so `ssr_ms`
       keeps the meaning decision 9 gave it, on both lines. With SSR at full resolution that is the SSAO's resolve (which
-      also lays the occlusion when the SSAO runs); with the flag the trace, the denoise and the upsample, with the
+      also lays the occlusion when the SSAO runs); with the flag the trace, the filter (0.20.0's denoise until 0.22.0) and the upsample, with the
       resolve before them where the SSAO runs it. So `ssr_ms` with the flag less `ssr_ms` without is the reflections'
       change either way. Printed only on frames that drew reflections, as the volumes' and the prepass's groups are.
     - **What `ssao_ms` holds in split frames changes** on frames with SSR: the occlusion's passes alone (the HBAO, or
@@ -808,3 +809,10 @@ from the text above, and why:
       phases with the SSAO and SSR at full and half resolution, in one view and two; with the contact HBAO and SSR at
       full and half resolution; with KEEP_HBAO's contact HBAO under the additive cascades and SSR; and with the HBAO and
       no SSR: every split line with SSR has `ssr_ms` and `ssao_ms` above 0, every one without SSR no `ssr_ms`.
+
+## Phase 2: temporal filter (accepted, built for 0.22.0)
+
+v2's test of the 0.20.0 candidate found red and gold blocks sparkling in wet ground under the kaiju's effects (decision
+5), so it keeps Full and asks for the temporal filter. Phase 2 is [0021-phase2.md](0021-phase2.md): its measurements
+(the cause, the candidates, the cost, why v2's scenes save 17 % where the bench saves 45 %), the proposal, v2's
+decisions (accepted on 2026-11-29, for 0.22.0) and "Phase 2 as built" (`feature/0.22.0-ssr-temporal`).

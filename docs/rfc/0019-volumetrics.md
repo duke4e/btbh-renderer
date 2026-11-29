@@ -1041,6 +1041,9 @@ presets, prewarm). CHIMERA's: 2-3 days, after moving its pin from 0.14.2.
   ground, and the jitter.
 - **The fog of war's anchor plane on hills.** `ALONG_VIEW` reads at one height, so on v2's Height terrain the ground and
   the plane part by the hill's height. Phase 2's heightfield anchor fixes it. Flat stages are exact.
+  - **CHIMERA on v0.21.1** (2026-11-29, measured on its shots; its field read on the one plane y = 0.35): the sight
+    edge moves toward the camera by about 4.0 m on its terrain level 2 and 0.15 m on level 0. It remaps the field
+    texture per ground height on the CPU meanwhile; a heightfield anchor here would remove that.
 - **The sun map covers only what v2 fits it to.** A volume outside the map is taken as lit, and a tall column may leave
   its depth range (clamped).
 - **The four changed shaders.** Their SPIR-V changes, and the identity runs must prove their pictures don't.

@@ -1931,7 +1931,8 @@ typedef struct BTBHGPUScenePost {
      * or NULL when nothing moves on its own. The camera's near and far planes and vertical
      * field of view (radians), the seconds since the previous frame, metres per world unit (0 for 1),
      * and the reactive mask's scale for transparent effects. temporal_reset starts a new history
-     * (a camera cut). */
+     * (a camera cut); since 0.22.0 also the half-size reflections' (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION, RFC 0021
+     * phase 2), with any upscaler. */
     const float *temporal_instance_motions;
     uint32_t temporal_instance_motion_count;
     float temporal_camera_near;
@@ -2080,12 +2081,26 @@ enum {
     BTBH_GPU_SCENE_POST_DISTORTION = 1u << 3,
     /* Screen-space reflections traced at half the render size each way (RFC 0021, since 0.20.0, asked for by Be The
      * Bullet Hell v2): a quarter of the rays, for reflections half as sharp. In the frame bench's city they cost
-     * 40-47 % less at a 2560 x 1440 or 3840 x 2160 render (0.89 to 0.50 ms at Be The Bullet Hell v2's 4K High on an
-     * RTX 3070 Ti), a third less in its rain, a quarter less at the Steam Deck preset's 960 x 600.
+     * about 40 % less at a 2560 x 1440 or 3840 x 2160 render (0.90 to 0.53 ms at Be The Bullet Hell v2's 4K High on
+     * an RTX 3070 Ti; since 0.22.0's temporal filter, which adds 0-0.1 ms to 0.20.0's half), a fifth to a quarter
+     * less on its kaiju scene in the rain, a quarter less in the city at the Steam Deck preset's 960 x 600.
      * - The trace: one ray for each 2 x 2 block of render pixels, from the first of its pixels that reflects (in the
      *   fixed order top left, bottom right, top right, bottom left, the same every frame; one of the block's class
      *   first, the ground or a wall), with today's march, hit test, BTBH_GPU_SCENE_POST_SSR_FACING_HITS, blur and fades
-     *   against the full-resolution depth. Then a small depth- and class-weighted blur of the half-size result.
+     *   against the full-resolution depth.
+     * - A temporal filter (since 0.22.0, RFC 0021 phase 2; 0.20.0 had a blur alone) evens the half-size reflections out
+     *   over their neighbours (a small depth- and class-weighted blur, each neighbour weighed down by its brightness, so
+     *   that one ray's bright hit doesn't spread) and over the frames: each block's value, reprojected on its surface's
+     *   plane with the frame before's view-projection (FSR 3's jitter in both), takes 1/8 of the frame and keeps the
+     *   rest of the history, clamped to what its neighbours see this frame. So the reflections of bright moving lights
+     *   on rippled or rainy glossy ground don't sparkle in blocks under FSR 3's jitter (Be The Bullet Hell v2's kaiju
+     *   effects in the rain: on the frame bench as often as at full resolution, where 0.20.0's flickered about a fifth
+     *   more often), and a moving light's reflection follows it a frame or two behind, softly. Its first frame, and
+     *   every frame after the history starts anew, is the blur alone. The history starts anew on a camera cut
+     *   (temporal_reset, or a view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET for its half: with any upscaler), a new render
+     *   size, a change of the views or of their halves, after a scene frame without the flag or without SSR, and after
+     *   a frame dropped before it was submitted (canvas-only frames leave it); renders into targets neither read nor
+     *   write the window's, nor keep one.
      * - Every pixel that reflects takes it from the four half-size texels round it, weighted by how near each lies to
      *   the pixel's own surface (where the pixel's flat plane, the ground's or a wall's, meets the camera's ray through
      *   the texel) and by class (the ground, walls and ceilings keep apart where they meet, and two walls whose
@@ -2096,10 +2111,10 @@ enum {
      *   amid others) takes no reflection rather than a neighbour's: nothing bleeds across a silhouette or a wall's
      *   foot. Under an orthographic view the depth weighed by is the distance from the near plane (the march's
      *   thickness test, as at full resolution, assumes a perspective).
-     * - It adds nothing to FSR 3's reactive mask (as the reflections never did). Under FSR 3's jitter a still frame's
-     *   reflections flicker a little more than at full resolution, as RFC 0021 measured (the frame bench's rain at 4K
-     *   High: 0.8 % of the reflecting pixels change by more than 8 levels frame to frame, against 0.2 % at full
-     *   resolution; their mean change is about today's).
+     * - It adds nothing to FSR 3's reactive mask (as the reflections never did; RFC 0021 phase 2 measured a reactive
+     *   mask on them worse). Under FSR 3's jitter a still frame's reflections change about as little as at full
+     *   resolution (the frame bench's rain at 4K High: 0.2 % of the reflecting pixels by more than 8 levels frame to
+     *   frame, as at full resolution; 0.20.0's 0.7-0.8 %).
      * - Without SSR (ssr_intensity, ssr_max_roughness or ssr_max_distance 0; none may be below) it changes nothing, to
      *   the byte.
      * - The SSAO's resolve (production_ssao_resolve.frag) then runs only with the SSAO (ssao_enabled 1, or the
@@ -2108,20 +2123,25 @@ enum {
      *   always. The cost log times all three passes, with that resolve, as ssr_ms: in its pass frames' ssr step and
      *   (since 0.21.0) in its split frames' ssr group, which hold the same passes (before 0.21.0 a split frame timed
      *   them in its ssao group, with the occlusion).
-     * - Scene views (RFC 0014): each view traces and takes up its own half; no colour or depth read crosses the line
-     *   between them (a block's class, its averaged normal, may take in the other view's by the line), the fade by the
+     * - Scene views (RFC 0014): each view traces, filters (with its own history, reprojected with its own camera) and
+     *   takes up its own half; no colour, depth or history read crosses the line between them (a block's class, its
+     *   averaged normal, may take in the other view's by the line), the fade by the
      *   line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a render pixel of the line take none (those
      *   within 1/4 both views draw, which the blend would add up, and an 1/8 more is the rasterizer's margin; none lie
      *   there on a line along pixel edges, as a split at the frame's middle).
      * - Renders into targets (render_to_target, target views) take it too, at the target's render size.
      * - With it, btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target) also makes its passes'
-     *   pipelines and the two half-size targets (RGBA16F: 14.7 MB together at a 2560 x 1440 render, 2.3 MB at 960 x
-     *   600), when its post has SSR too. Without the flag nothing of it is made; once made, it is kept while frames
-     *   run without the flag (as the HBAO's targets are), and goes with the scene.
-     * - Needs production_ssr_trace.frag, production_ssr_denoise.frag and production_ssr_upsample.frag (this release's)
-     *   beside the present's post fragment shader: a frame with SSR and the flag without one fails with
-     *   BTBH_GPU_INVALID_ARGUMENT naming the file; so does a prewarm with them. A renderer before 0.20.0 refuses the
-     *   flag (an unknown bit). */
+     *   pipelines and the half-size targets (since 0.22.0 four RGBA16F: the trace's, two for the history and the blocks'
+     *   classes; 29.5 MB together at a 2560 x 1440 render, 4.6 MB at 960 x 600), when its post has SSR
+     *   too. Without the flag nothing of it is made; once made, it is kept while frames run without the flag (as the
+     *   HBAO's targets are), and goes with the scene.
+     * - A frame (or a prewarm) with the flag and SSR but without the SSAO's resolve (ssao_enabled 1, the cascades'
+     *   contact AO) doesn't make the resolve's render-size target, which nothing writes then (since 0.22.0: 29.5 MB at a
+     *   2560 x 1440 render); a later frame that needs it makes it.
+     * - Needs production_ssr_trace.frag, production_ssr_temporal.frag (since 0.22.0, in 0.20.0's
+     *   production_ssr_denoise.frag's place) and production_ssr_upsample.frag (this release's) beside the present's
+     *   post fragment shader: a frame with SSR and the flag without one fails with BTBH_GPU_INVALID_ARGUMENT naming the
+     *   file; so does a prewarm with them. A renderer before 0.20.0 refuses the flag (an unknown bit). */
     BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION = 1u << 4
 };
 
@@ -2133,6 +2153,9 @@ enum {
 #define BTBH_GPU_SCENE_HAS_SSR_FACING_HITS 1
 /* Defined when BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION exists (RFC 0021, since 0.20.0). */
 #define BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION 1
+/* Defined when BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION's reflections have their temporal filter (RFC 0021 phase 2, since
+   0.22.0: production_ssr_temporal.frag, and temporal_reset and BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET reset its history). */
+#define BTBH_GPU_SCENE_HAS_SSR_HALF_TEMPORAL 1
 
 /* BTBHGPUScenePost.prewarm_flags (since 0.21.0): options of the prewarm calls, which presents ignore. */
 enum {
@@ -3577,8 +3600,10 @@ BTBHGPUResult btbh_gpu_window_scene_release_target_view(
 
 /* BTBHGPUSceneView.flags. */
 enum {
-    /* A cut in this view alone (a player put elsewhere). Reserved for FSR 3 over two views (RFC 0014 phase 2): in this
-     * release a frame of two views never runs FSR 3, so the flag changes nothing; it is accepted. */
+    /* A cut in this view alone (a player put elsewhere): it starts the view's histories anew, the other view's kept:
+     * since 0.19.0 its volumes' (btbh_gpu_window_scene_set_volumes), and since 0.22.0 (RFC 0021 phase 2) its half-size
+     * reflections' (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION). (FSR 3 over two views, RFC 0014 phase 2, isn't built: a
+     * frame of two views never runs FSR 3.) */
     BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET = 1u << 0
 };
 
