@@ -60,7 +60,8 @@
  *   Deck preset's 960 x 600 upscaled to 1280 x 800. BTBH_FRAME_BENCH_SUN_MAP=<size>: the sun map's size (256 to 8192;
  *   default the renderer's 2048). BTBH_FRAME_BENCH_PRESET=4k (0.18.0's bench): Be The Bullet Hell v2's 4K High, 3840 x
  *   2160 from a 2560 x 1440 render (FSR 3 Quality, which replaces the anti-aliasing; FSR 1 where the device lacks it).
- *   BTBH_FRAME_BENCH_PRESET=4k-native (0.20.0's bench): the same at render scale 1, 3840 x 2160 through FSR 3.
+ *   BTBH_FRAME_BENCH_PRESET=4k-native (0.20.0's bench): the same at render scale 1, 3840 x 2160 through FSR 3; and
+ *   4k-plain: native 4K, 3840 x 2160 rendered at that size with no upscaler (the Deck preset's other settings).
  * - RFC 0018's distortion (0.18.0's bench): dist-none, dist-off, dist-typical and dist-worst add bloom (v2's 0.6: its
  *   frames run the HDR composite) and: dist-none nothing more; dist-off BTBH_GPU_SCENE_POST_DISTORTION with no source;
  *   dist-typical the flag and, each frame, 2 flat rings (radius 18, width 6, 16 px, chroma 0.3), 6 facing haze discs
@@ -2315,7 +2316,14 @@ int main(void) {
         BENCH_RENDER_HEIGHT = 1080u;
     }
     const bool preset_4k_native = preset != NULL && strcmp(preset, "4k-native") == 0;
+    const bool preset_4k_plain = preset != NULL && strcmp(preset, "4k-plain") == 0;
     const bool preset_4k = (preset != NULL && strcmp(preset, "4k") == 0) || preset_4k_native;
+    if (preset_4k_plain) {
+        BENCH_WIDTH = 3840u;
+        BENCH_HEIGHT = 2160u;
+        BENCH_RENDER_WIDTH = 3840u;
+        BENCH_RENDER_HEIGHT = 2160u;
+    }
     if (preset_4k) {
         BENCH_WIDTH = 3840u;
         BENCH_HEIGHT = 2160u;
@@ -2370,6 +2378,10 @@ int main(void) {
         post.temporal_frame_seconds = 1.0f / 60.0f;
         post.temporal_meters_per_unit = 1.0f;
         post.temporal_reactive_scale = 1.0f;
+    }
+    if (preset_4k_plain) {
+        /* Native 4K: no upscaler, the Deck preset's anti-aliasing. */
+        post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
     }
     static BenchWindow windows[BENCH_MAX_WINDOWS];
     uint32_t window_count = 0u;
