@@ -270,12 +270,19 @@ static inline void btbh_hdr_scene_chroma(const float scene[3], float saturation,
     }
 }
 
+/* Below this luminance the hue-kept colour has no colour to give (a LUT that grades it to near black): the blend's
+   weight fades to 0 under it, so the highlight keeps its SDR colour instead of dimming. Without a LUT the colour's
+   luminance is at least 0.0722 (pure blue), so this never acts there. */
+#define BTBH_HDR_CHROMA_LUMINANCE_FLOOR 0.05f
+
 /* Y_s u: the SDR light (display light, 1 = paper white) blended toward the hue-kept colour at the SDR light's
-   luminance, by the weight: (1 - w) L_s + w Y_s c / Y(c). Its luminance is the SDR light's; a channel can pass 1. */
+   luminance, by the weight: (1 - w) L_s + w Y_s c / Y(c). Its luminance is the SDR light's; a channel can pass 1. The
+   weight is scaled by saturate(Y(c) / BTBH_HDR_CHROMA_LUMINANCE_FLOOR). */
 static inline void btbh_hdr_highlight_blend(const float sdr_light[3], const float chroma[3], float weight, float out[3])
 {
     const float sdr_luminance = btbh_hdr_luminance(sdr_light);
     const float chroma_luminance = btbh_hdr_luminance(chroma);
+    weight *= btbh_hdr_saturate(chroma_luminance / BTBH_HDR_CHROMA_LUMINANCE_FLOOR);
     const float scale = weight * sdr_luminance / (chroma_luminance > 1.0e-6f ? chroma_luminance : 1.0e-6f);
     for (int channel = 0; channel < 3; ++channel) {
         out[channel] = (1.0f - weight) * sdr_light[channel] + scale * chroma[channel];

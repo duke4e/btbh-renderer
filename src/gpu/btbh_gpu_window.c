@@ -790,6 +790,15 @@ static void btbh_gpu_hdr_read_switches(BTBHGPUWindow *window) {
         const float value = (float)SDL_atof(shoulder);
         window->hdr_shoulder_override = value > 0.0f && value <= 1.0e6f ? value : 0.0f;
     }
+    /* (0.21.0, review N2: the highlight saturation for tests and the Machine before a host wires it; -1 when unset.) */
+    window->hdr_saturation_override = -1.0f;
+    const char *saturation = SDL_getenv("BTBH_GPU_HDR_HSAT");
+    if (saturation != NULL) {
+        const float value = (float)SDL_atof(saturation);
+        if (value >= 0.0f && value <= 1.0e30f) {
+            window->hdr_saturation_override = value < 1.0f ? value : 1.0f;
+        }
+    }
     window->under_wine = btbh_gpu_hdr_detect_wine();
 }
 
@@ -1002,6 +1011,9 @@ static float btbh_gpu_hdr_setting_shoulder(const BTBHGPUWindow *window) {
 }
 
 static float btbh_gpu_hdr_setting_saturation(const BTBHGPUWindow *window) {
+    if (window->hdr_saturation_override >= 0.0f) {
+        return window->hdr_saturation_override;
+    }
     const float value = window->hdr_settings.highlight_saturation;
     return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
 }
@@ -1033,6 +1045,22 @@ static void btbh_gpu_hdr_resolve_highlights(const BTBHGPUWindow *window, BTBHGPU
     state->highlight_knee = knee;
     state->highlight_shoulder = shoulder;
     state->highlight_saturation = btbh_gpu_hdr_setting_saturation(window);
+}
+
+void btbh_gpu_window_hdr_note_tone_mapper(BTBHGPUWindow *window, const BTBHGPUScenePost *post) {
+    if (window == NULL || post == NULL) {
+        return;
+    }
+    if (window->hdr_scene_tone_known && window->hdr_scene_tonemap_mode == post->tonemap_mode &&
+        window->hdr_scene_tonemap_white == post->tonemap_white) {
+        return;
+    }
+    window->hdr_scene_tone_known = true;
+    window->hdr_scene_tonemap_mode = post->tonemap_mode;
+    window->hdr_scene_tonemap_white = post->tonemap_white;
+    /* (Review L3: the state's knee and shoulder follow at once, so that the line stops reading auto after the first
+       present; no serial, as the re-checks don't count them.) */
+    btbh_gpu_hdr_resolve_highlights(window, &window->hdr_state);
 }
 
 /* The whole state: SDL's answers (queried when `query`), the composition in use, the fallback. */
@@ -1072,7 +1100,10 @@ static void btbh_gpu_hdr_fill(BTBHGPUWindow *window, bool query) {
         (window->hdr_override_mode >= 0 ? BTBH_GPU_HDR_OVERRIDE_MODE : 0u) |
         (window->hdr_override_paper_white > 0.0f ? BTBH_GPU_HDR_OVERRIDE_NITS : 0u) |
         (window->hdr_simulate != 0u ? BTBH_GPU_HDR_OVERRIDE_SIMULATE : 0u) |
-        (window->hdr_knee_override > 0.0f || window->hdr_shoulder_override > 0.0f ? BTBH_GPU_HDR_OVERRIDE_TONE : 0u)
+        (window->hdr_knee_override > 0.0f || window->hdr_shoulder_override > 0.0f ||
+                window->hdr_saturation_override >= 0.0f
+            ? BTBH_GPU_HDR_OVERRIDE_TONE
+            : 0u)
     );
     btbh_gpu_hdr_resolve_highlights(window, state);
     uint8_t fallback = BTBH_GPU_HDR_FALLBACK_NONE;

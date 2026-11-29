@@ -288,7 +288,8 @@ struct BTBHGPUWindow {
     bool hdr_changed;
     /* The debug switches, read at the claim: BTBH_GPU_HDR_LOG, BTBH_GPU_HDR_DITHER (on unless 0), BTBH_GPU_HDR_DEBUG,
        BTBH_GPU_HDR_SIMULATE (0, or the composition it names), BTBH_GPU_HDR (-1: none, else the mode, with the
-       composition hdr10/scrgb name), BTBH_GPU_HDR_NITS (0: none), BTBH_GPU_HDR_KNEE and BTBH_GPU_HDR_SHOULDER. */
+       composition hdr10/scrgb name), BTBH_GPU_HDR_NITS (0: none), BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER and (since
+       0.21.0) BTBH_GPU_HDR_HSAT. */
     bool hdr_log;
     bool hdr_dither;
     bool hdr_debug_heat;
@@ -303,6 +304,8 @@ struct BTBHGPUWindow {
     float hdr_knee_override;
     /* BTBH_GPU_HDR_SHOULDER (0: none; since 0.21.0 the host's highlight_shoulder or the default applies then). */
     float hdr_shoulder_override;
+    /* BTBH_GPU_HDR_HSAT (since 0.21.0): the highlight saturation over the host's, 0..1; -1 when unset. */
+    float hdr_saturation_override;
     /* BTBH_GPU_HDR_SIMULATE's display reports this peak (0: 1000; a test's knob, for the automatic peak's rule). */
     float hdr_simulate_peak;
     /* The tone mapper of the window's latest scene present (RFC 0017 phase 2, since 0.21.0): the state's knee from the
@@ -934,6 +937,10 @@ void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window);
 bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window);
 /* Keeps `path` as the reference for the HDR passes' shaders (their siblings), from a present's shader paths. */
 void btbh_gpu_window_hdr_remember_shaders(BTBHGPUWindow *window, const char *path, BTBHGPUShaderFormat format);
+/* After a window's scene present that succeeded (0.21.0, on the presenting thread): its post's tone mapper and white
+   point, from which the HDR state's knee and shoulder in use come when they follow the tone mapper. A change refreshes
+   those two fields of the state at once, with no new serial and no line (btbh_gpu_window.c). */
+void btbh_gpu_window_hdr_note_tone_mapper(BTBHGPUWindow *window, const BTBHGPUScenePost *post);
 /* A full-screen pass's pipeline (production_post.vert and `fragment_name`, both siblings of the shader reference) into
    target_format with one sampler and one fragment uniform block (btbh_gpu_canvas.c). NULL, with SDL's error or the
    reason in `message`, when there is no reference yet or the device refuses it. */

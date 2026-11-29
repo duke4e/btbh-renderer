@@ -54,7 +54,7 @@ target=BGRA8_UNORM paper=203 peak=800 peak_source=wine_fallback P=3.94 knee=0.80
 | `mode`, `composition`, `swapchain`, `colorspace` | what the game asked for and what is in use. HDR on: `HDR10_ST2084`, `RGB10A2_UNORM`, `HDR10_ST2084` |
 | `paper`, `peak`, `P` | the nits in use and their ratio |
 | `peak_source` | since 0.21.0: `setting` (the game's or `BTBH_GPU_HDR_NITS`), `reported` (the display's, at most 1000), `default` (none reported: 1000), `wine_fallback` (a reported 1499 under Wine is gamescope's fallback: 800). With `wine_fallback` the TV's EDID gave no peak: show it as "not reported" |
-| `knee`, `tau`, `hsat` | since 0.21.0: the highlight knee and shoulder in use, in heat units (the exposed largest channel, the bloom threshold's units), and the highlight saturation. `auto` until the first frame for a knee from the tone mapper |
+| `knee`, `tau`, `hsat` | since 0.21.0: the highlight knee and shoulder in use, in heat units (the exposed largest channel, the bloom threshold's units), and the highlight saturation. A knee from the tone mapper (and a default shoulder, 8 times it) reads `auto` until the game's first scene present, then the tone mapper's value |
 | `metadata` | 0: SDL 3.4.2 can't send HDR metadata; the TV gets gamescope's own values (799 here) |
 | `fallback`, `reason` | why HDR is off when it was asked for |
 
@@ -69,8 +69,8 @@ target=BGRA8_UNORM paper=203 peak=800 peak_source=wine_fallback P=3.94 knee=0.80
 
 Each step: what v2 deploys, what the owner does and looks for, what comes back. Every launch keeps
 `BTBH_GPU_HDR_LOG=1` and `PROTON_LOG=1`. "v2's settings" are its HDR options as wired to `btbh_gpu_window_set_hdr`
-(paper white, peak, Highlights, Match SDR); where v2's build lacks one, the environment switch in brackets does the same
-for the test.
+(paper white, peak, Highlights, Match SDR, and highlight saturation if v2 wires `highlight_saturation`); where v2's
+build lacks one, the environment switch in brackets does the same for the test.
 
 ### 0. Record the setup
 
@@ -111,7 +111,8 @@ for the test.
   3. peak 800 with the knee at heat 1.6 (v2's bloom threshold; `highlight_knee` 1.6, or `BTBH_GPU_HDR_KNEE=0.9446`
      for PBR Neutral) and at heat 2.0 (`BTBH_GPU_HDR_KNEE=0.9600`);
   4. new in 0.21.0, at the best of 3: the default shoulder (8 times the knee) against phase 1's
-     (`BTBH_GPU_HDR_SHOULDER=4`); then highlight saturation 0, 0.5 and 1.
+     (`BTBH_GPU_HDR_SHOULDER=4`); then highlight saturation 0, 0.5 and 1 (v2's `highlight_saturation`, or
+     `BTBH_GPU_HDR_HSAT=0`, `=0.5`, `=1`).
 - **Owner:** each time, rate "white too bright" (1-5) and say where highlights stop getting brighter; for the
   saturation steps, whether fire, neon and beams look coloured or pastel, and whether their cores still go white.
 - **Send back:** the ratings and notes with each launch's line (`peak`, `P`, `knee`, `tau`, `hsat`).
@@ -154,6 +155,7 @@ for the test.
 | `BTBH_GPU_HDR=off\|auto\|force\|hdr10\|scrgb` | Overrides the game's HDR setting (`hdr10` and `scrgb` force that composition) |
 | `BTBH_GPU_HDR_NITS=<paper>,<peak>` | Overrides the nits (peak = paper: Match SDR) |
 | `BTBH_GPU_HDR_KNEE=<k>`, `BTBH_GPU_HDR_SHOULDER=<scale>` | The highlight curve's knee as the tone mapper's curve output (0.76 is PBR Neutral's default, 0.80 heat; 0.9446 is heat 1.6, 0.9600 heat 2.0) and the shoulder as a multiple of the knee (8 by default since 0.21.0, 4 before). They win over the game's highlight controls (`overrides=tone`) |
+| `BTBH_GPU_HDR_HSAT=<s>` | Since 0.21.0: the highlight saturation, 0..1, over the game's (`overrides=tone`); for step 3 when v2 hasn't wired `highlight_saturation` |
 | `BTBH_GPU_HDR_DEBUG=heat` | The output pass writes the scene's heat into the frame's alpha (for step 6's histogram) |
 | `BTBH_GPU_COST_LOG=1` | The GPU cost log |
 

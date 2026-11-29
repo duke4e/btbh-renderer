@@ -2144,8 +2144,8 @@ typedef struct BTBHGPUWindowHDRSettings {
          own hue and saturation as it rises (the weight is 0 at the knee and grows with the lift), keeping its
          brightness; between, a share of that. A colour that would pass the peak gives up saturation to fit under it,
          so the hottest cores still go white. Above 1 is taken as 1.
-       The debug switches BTBH_GPU_HDR_KNEE and BTBH_GPU_HDR_SHOULDER win over the knee and shoulder
-       (BTBH_GPU_HDR_OVERRIDE_TONE). The state reports the values in use. */
+       The debug switches BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER and BTBH_GPU_HDR_HSAT win over the knee, shoulder
+       and saturation (BTBH_GPU_HDR_OVERRIDE_TONE). The state reports the values in use. */
     float highlight_knee;
     float highlight_shoulder;
     float highlight_saturation;
@@ -2204,8 +2204,9 @@ enum {
     BTBH_GPU_HDR_OVERRIDE_NITS = 1u << 1,
     /* BTBH_GPU_HDR_SIMULATE runs the HDR path with the real swapchain left SDR: the screen shows SDR. */
     BTBH_GPU_HDR_OVERRIDE_SIMULATE = 1u << 2,
-    /* Since 0.21.0: BTBH_GPU_HDR_KNEE or BTBH_GPU_HDR_SHOULDER sets the highlight knee or shoulder: the host's
-       highlight_knee or highlight_shoulder (whichever the switch sets) doesn't take effect. */
+    /* Since 0.21.0: BTBH_GPU_HDR_KNEE, BTBH_GPU_HDR_SHOULDER or BTBH_GPU_HDR_HSAT sets the highlight knee, shoulder or
+       saturation: the host's highlight_knee, highlight_shoulder or highlight_saturation (whichever a switch sets)
+       doesn't take effect. */
     BTBH_GPU_HDR_OVERRIDE_TONE = 1u << 3
 };
 
@@ -2216,7 +2217,9 @@ enum {
    last_switch_milliseconds 64, display_id 72, change_cause 76, overrides 77, peak_source 78, change_reserved 79,
    highlight_knee 80, highlight_shoulder 84, highlight_saturation 88, reserved 92, message 96. */
 typedef struct BTBHGPUWindowHDRState {
-    uint32_t serial;                           /* from 1; changes whenever anything below changes, when seen */
+    /* From 1; changes whenever anything below changes, when seen. One exception (since 0.21.0): highlight_knee and
+       highlight_shoulder, when they follow the scene's tone mapper, change with it without a new serial. */
+    uint32_t serial;
     BTBHGPUSwapchainComposition composition;   /* in use: SDR, or one of the HDR compositions */
     BTBHGPUTextureFormat swapchain_format;     /* the swapchain image's (RGB10A2_UNORM or RGBA16_FLOAT in HDR) */
     /* What the window's scene ends in, the canvas's screen passes draw in, and captures are: the swapchain's in SDR,
@@ -2264,8 +2267,9 @@ typedef struct BTBHGPUWindowHDRState {
        knee and shoulder (tau) in use, in heat units, and the highlight saturation in use (the settings', resolved and
        clamped, or the debug switches'). Like the nits they are the next frame's. A knee from the tone mapper (the
        settings' highlight_knee 0, or BTBH_GPU_HDR_KNEE) is the one for the tone mapper of the window's latest scene
-       present; before any, it is 0, and so is a default shoulder (8 times that knee). These follow the scene's tone
-       mapper without a new serial; anything else in them changes only through set_hdr. */
+       present (taken when that present returns); before any, it is 0, and so is a default shoulder (8 times that
+       knee). These follow the scene's tone mapper without a new serial; anything else in them changes only through
+       set_hdr. */
     float highlight_knee;
     float highlight_shoulder;
     float highlight_saturation;
@@ -2299,7 +2303,8 @@ BTBHGPUResult btbh_gpu_window_hdr_state(
      pending: switch HDR between frames".
    The debug switch BTBH_GPU_HDR (off, auto, force, hdr10, scrgb) overrides the mode and composition the host asks for;
    BTBH_GPU_HDR_NITS=<paper>,<peak> the nits; BTBH_GPU_HDR_KNEE=<k> (the tone mapper's curve output where highlights
-   start, 0 < k < 1) and BTBH_GPU_HDR_SHOULDER=<s> (tau as s times the knee) the knee and shoulder. */
+   start, 0 < k < 1) and BTBH_GPU_HDR_SHOULDER=<s> (tau as s times the knee) the knee and shoulder;
+   BTBH_GPU_HDR_HSAT=<s> (0..1) the highlight saturation (since 0.21.0). */
 BTBHGPUResult btbh_gpu_window_set_hdr(
     BTBHGPUWindow *window,
     const BTBHGPUWindowHDRSettings *settings,
@@ -2313,9 +2318,10 @@ BTBHGPUResult btbh_gpu_window_set_hdr(
    commas), gpu, wine, simulate, display, os_hdr, sdr_white, headroom, peak_reported, supported, available, mode,
    composition, swapchain, colorspace, frame, target, paper, peak, peak_source (since 0.21.0: setting, reported,
    default or wine_fallback), P, knee, tau and hsat (since 0.21.0: the state's highlight_knee, highlight_shoulder and
-   highlight_saturation; knee and tau read auto while they wait for a scene's tone mapper), metadata, fallback (with
-   reason="..." when not none), switch_ms. BTBH_GPU_HDR_DESCRIBE_CAPACITY holds the longest line (1024 since 0.21.0:
-   with the new fields the Steam Machine's line passes 512 characters; it was 512, which now cuts the tail). */
+   highlight_saturation; knee and tau read auto until the window's first scene present gives a tone mapper), metadata,
+   fallback (with reason="..." when not none), switch_ms. BTBH_GPU_HDR_DESCRIBE_CAPACITY holds the longest line (1024
+   since 0.21.0: with the new fields the Steam Machine's line passes 512 characters; it was 512, which now cuts the
+   tail). */
 #define BTBH_GPU_HDR_DESCRIBE_CAPACITY 1024u
 uint32_t btbh_gpu_window_hdr_describe(
     BTBHGPUWindow *window,

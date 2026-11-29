@@ -15800,12 +15800,6 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     uint32_t post_stage_uniform_size = (uint32_t)sizeof(post_uniforms);
     BTBHGPUSceneRCASHDRUniforms rcas_hdr_uniforms;
     SDL_zero(rcas_hdr_uniforms);
-    if (output_width == 0u && window != NULL) {
-        /* (0.21.0: the state's knee from the tone mapper is the latest window frame's, SDR or HDR.) */
-        window->hdr_scene_tone_known = true;
-        window->hdr_scene_tonemap_mode = post->tonemap_mode;
-        window->hdr_scene_tonemap_white = post->tonemap_white;
-    }
     if (frame_context->hdr_active) {
         SDL_zero(post_hdr_uniforms);
         post_hdr_uniforms.post = post_uniforms;
@@ -16790,6 +16784,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
         &frame_context,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (0.21.0: the HDR state's knee from the tone mapper is the latest window present's; recorded here, on the
+           calling thread, not by the frame's recording.) */
+        btbh_gpu_window_hdr_note_tone_mapper(window, post);
+    }
     btbh_gpu_lazy_creation_end(&lazy_scope);
     return result;
 }
@@ -16877,6 +16876,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances(
         &frame_context,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (0.21.0: the HDR state's knee from the tone mapper is the latest window present's; recorded here, on the
+           calling thread, not by the frame's recording.) */
+        btbh_gpu_window_hdr_note_tone_mapper(window, post);
+    }
     btbh_gpu_lazy_creation_end(&lazy_scope);
     return result;
 }
@@ -17626,6 +17630,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_views(
         &frame_context,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (0.21.0: the HDR state's knee from the tone mapper is the latest window present's; recorded here, on the
+           calling thread, not by the frame's recording.) */
+        btbh_gpu_window_hdr_note_tone_mapper(window, post);
+    }
     btbh_gpu_lazy_creation_end(&lazy_scope);
     return result;
 }
