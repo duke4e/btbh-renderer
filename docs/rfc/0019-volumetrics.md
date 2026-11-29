@@ -1661,3 +1661,101 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       Deck preset 0.071 / 0.130 ms, with the start and the ramp (64, 191) 0.070 / 0.118; at 4K High 0.477 / 0.833 and
       0.447 / 0.720; `ANALYTIC` at 1440p 0.204 and 0.226 (one view). The asks measured 0.070 / 0.129, 0.071 / 0.121,
       0.491 / 0.824, 0.443 / 0.714, 0.212 and 0.231: the same within noise.
+21. **The global medium's own cap** (`BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL`, volumes flag bit 4;
+    `BTBH_GPU_SCENE_HAS_VOLUME_GLOBAL_CAP`; 0.20.0, asked for by Be The Bullet Hell v2, on `feature/0.20.0-haze-cap`).
+    With item 19's start and ramp v2 carries its distance haze on the volumes, but past the farthest ground in view the
+    global medium keeps thickening out to `far_distance`, and v2 couldn't follow its HDR composite's
+    `fog_maximum_opacity`: `maximum_opacity` would cap the haze, but it caps every medium, the fog of war and the local
+    volumes too, so v2 lit the haze at 0.4 instead. With the bit, `maximum_opacity` caps the global medium alone
+    (`global_density` and the height fog) and the fields and the local volumes take no cap, as with `maximum_opacity` 0.
+    `maximum_opacity` 0 or 1 caps nothing, with the bit or without it, so such a setting runs the plain passes. Bit 2
+    stays refused, and so does every bit from 5 up.
+    - **Where the cap applied:** once, at the end of each pixel's ray, on the integrated `(S, T)` of every medium
+      together (`volume_cap`: the opacity `1 - T` held at the cap, `S` scaled by `cap / (1 - T)`): in the apply pass on
+      the grid read at the pixel's depth, in the `IN_VOLUMES` variants on the grid read at their own, and at the end of
+      the analytic tier's closed form (the analytic pass and the variants at `ANALYTIC`). The froxel and integrate
+      passes never saw it. A cap on one medium needs that medium apart from the rest along the ray, which neither the
+      integrated grid (one `(S, T)` per slice end) nor the analytic tier's sum keeps.
+    - **The model:** along a ray, the global medium's own transmittance `T_g` (its optical depth alone) and the rest's
+      `T_r`; the global medium's light `S_g` seen through both, as without the bit, and the rest's `S_r` seen through
+      `T_r` and through `T_g` held at `1 - cap` once it gets there (`max(T_g, 1 - cap)`). The pixel takes
+      `S_r + S_g * min(1, cap / (1 - T_g))` and `T_r * max(T_g, 1 - cap)`. So the global medium alone is exactly what
+      `maximum_opacity` makes of it alone (`dst (1 - cap) + colour * cap` once it reaches the cap: for a medium of the
+      fog's colour, the composite's capped fog); the rest alone is the frame of `maximum_opacity` 0; a field entirely
+      behind thick haze shows through it at `1 - cap` (`lerp(the field over dst, the haze, cap)`, what the composite's
+      fog laid over the volumes made of v2's fog of war), and a field in front of the haze dims the capped haze behind
+      it. The global medium's light is scaled, not cut where its opacity reaches the cap (which would keep the near
+      haze's light alone), because that is what `maximum_opacity` does to light, as v2 asked.
+    - **The grid: two variants, the same memory.** `production_volume_froxel_global_cap.comp` and
+      `production_volume_integrate_global_cap.comp` are the two passes' sources with `BTBH_VOLUME_GLOBAL_CAP 1` (the
+      sources gain preprocessor blocks only: without the define they compile to the bytes they had). A setting whose
+      global medium caps (`btbh_volume_global_cap`: the bit, and `maximum_opacity` above 0 and below 1) runs them
+      instead of the plain pair, made by its frames and its prewarm (only the pair a setting runs is made). The
+      integrate pass needs, per froxel, the global medium's extinction and its source apart from the rest's, and the
+      grid's only free channels are in RGBA8 textures (the visibility's g, b and a, the local transmittance's), too
+      coarse for a light. So the froxel variant writes the global medium's share of the extinction, in 255ths, into the
+      visibility texture's g (each frame's own; the next frame's history reads r alone), and where that share isn't 0 it
+      folds the emission into the light: `scatter.rgb` holds the froxel's whole source per unit extinction (light and
+      emission, held at 65504) and `emission.rgb` the global medium's, with the local volumes' extinction still in
+      `emission.a` for FSR 3's reactive mask. Where the share is 0 the froxel is stored as without the variant, so a
+      field alone integrates to the bit as without the bit; a froxel of the global medium alone stores the same source
+      in both, so the rest's is exactly 0. The global medium's share of the light is its density times its albedo times
+      every light the froxel takes (it takes the lamps and the point lights, those eased as the froxel's are,
+      `btbh_volume_lit_global`): exact where the media in a froxel share a phase and every lit one takes the local
+      lights. The integrate variant samples the visibility the froxel pass wrote (a third sampler, after that pass has
+      ended, as it samples `scatter` and `emission`) and keeps `S_g`, `T_g`, `S_r` and `T_r` in registers down the
+      column: within a slice the global medium's light is dimmed by the whole extinction, the rest's by the whole
+      extinction while the global medium is short of its cap and by its own alone after (in the slice where it gets
+      there, from that point on, each part in closed form with item 20's series), so the media taken as even over each
+      slice are integrated exactly; each slice end takes the combination above, with the integrate block's `depth.w` as
+      the cap (the plain pass never reads it). No texture is added or grows. The apply pass and the `IN_VOLUMES`
+      variants read the grid with cap 1 (their blocks' cap is `btbh_volume_opacity_cap`, 1 with the bit) and don't
+      change.
+    - **`ANALYTIC`:** the tier takes the media as evenly mixed along the ray (it already weights their colours by their
+      optical depths), so over the ray's share `v` the global medium's transmittance is `e^(-v tau_g)`, held at
+      `1 - cap` from `v* = -ln(1 - cap) / tau_g`, and the fields' light is their colour times `tau_r` times the integral
+      of `max(e^(-v tau_g), 1 - cap) e^(-v tau_r)` over `v`, in closed form
+      (`v* x0(v* tau) + (1 - cap) e^(-v* tau_r) (1 - v*) x0((1 - v*) tau_r)`, `x0(x) = (1 - e^-x) / x`, item 20's series
+      near 0); the global medium's light is its light without the cap times `cap / (1 - e^-tau_g)`;
+      `T = e^(-tau_r) (1 - cap)`. The block's `scales[1]` carries the cap (0 without the bit). Short of the cap the
+      branch isn't taken and the pixel is the one without it, to the bit, and the closed form meets it there.
+    - **Composite parity:** with item 19's recipe (`global_density = 2 * ramp * fog_density^2`, the composite's start,
+      the ramp reaching `far_distance`) and the bit with `maximum_opacity = fog_maximum_opacity`, the haze's opacity
+      along the view's axis is `min(1 - exp(-((d - s) * k)^2), cap)`, the composite's capped fog, at every depth short
+      of `far_distance`; item 19's limits stay (off the axis, the background, past `far_distance`, the start's steps).
+    - **The bit off:** the plain froxel and integrate passes compile to the bytes they had. The analytic tier's shaders
+      (`production_volume_analytic.frag` and the four `IN_VOLUMES` variants) gain a branch on the block's cap and keep
+      the three media's colours in registers; with the cap 0 the branch isn't taken. No uniform push is added: the
+      integrate pass pushes the same block, the `IN_VOLUMES` block (fragment slot 2, which also holds the world-detail
+      table and resets `pushed_table` after each push) carries the new cap in lanes it had, and the apply and analytic
+      passes push their own slot 0.
+    - **Shaders that change bytes** (against the base build's, compiled by the same `shadercross`, SPIR-V and MSL):
+      `production_volume_analytic.frag` and the four `IN_VOLUMES` variants; the two variants are new. With the bit off
+      they draw what the base build's do: the smoke's reference-shader check, five frames (grid `LOW` and `HIGH`,
+      `ANALYTIC`, `IN_VOLUMES` quads at `LOW` and `ANALYTIC`), 0 pixels differ, and 0 with `maximum_opacity` 0.25.
+    - **Measured** (the volumes bench under the perf lock with the GPU and CPU idle, the full setting with the start and
+      ramp at 64 and 191, `maximum_opacity` 0.35; one view / split, ms; a second session on a fresh lock, the first
+      having possibly overlapped another build): the bit against the same volumes without it, paired over the whole
+      frame, 0.006 / 0.007 at the Deck preset (`LOW`; 0.006 / 0.006 over 48 rounds), 0.051 / 0.021 at 4K High (`HIGH`,
+      FSR 3; 0.058 / 0.034 over 48 rounds, the 10th percentiles near 0) and 0.005 / -0.001 at `ANALYTIC` (1440p); the
+      grid's passes by themselves (the cost log's `volume_ms`, three runs) gain -0.006 to 0.023 at 4K High (0.017-0.041
+      split, two grids) and -0.004 to 0.004 at the Deck preset (0.008-0.016 split). Against none, the volumes cost 0.072
+      / 0.129, 0.459 / 0.735 and 0.243 / 0.227 with the bit, 0.067 / 0.120, 0.449 / 0.727 and 0.236 / 0.225 without it,
+      and 0.073 / 0.125, 0.466 / 0.745 and 0.228 / 0.221 without it on the base build's shaders: with the bit off
+      nothing costs more.
+    - **Tests:** the volumes test checks the bit's refusals and resolution; down six columns, the grid's variants
+      against the plain passes (the global medium alone: the plain column's `btbh_volume_cap` within 4.9e-4, the folded
+      light's half-float rounding; the rest alone: the plain column to the bit) and against the model's quadrature with
+      both (within 1.6e-6; 2.4e-3 before the crossing slice took its closed form); a like-coloured field's froxels
+      giving the global medium its share of the extinction in every channel; the analytic tier the same way (exactly
+      `maximum_opacity`'s cap alone, the old pixel to the bit for the rest, within 1.7e-7 of the evenly mixed model's
+      quadrature, continuous across the cap); and composite parity along the axis, the analytic tier within 6.6e-8 of
+      the composite's capped fog at 40 depths and the grid's column within 9.7e-5 at 48 slice ends. The smoke draws the
+      grid case with the bit at `LOW` and `HIGH` against the CPU reference (every froxel, the share in the visibility's
+      g a level off in 0.03 % of froxels where the GPU's division lands on the other side of a rounding boundary, every
+      capped column, the picture), `ANALYTIC` and the `IN_VOLUMES` quads at `LOW` and `ANALYTIC`; the global medium
+      alone with the bit as `maximum_opacity` alone draws it (within 0.0010) and capped; a field alone as
+      `maximum_opacity` 0 draws it, to the byte, where `maximum_opacity` alone cuts every pixel; the bit with
+      `maximum_opacity` 0 or 1 drawing the plain frames and making no variant; the composite's capped fog at the
+      screen's centre at four densities, within 0.0008 at `LOW` and `HIGH` and 0.0005 at `ANALYTIC`; the prewarm
+      covering the variants; and a shader directory without the integrate variant failing a capping frame, naming it.
