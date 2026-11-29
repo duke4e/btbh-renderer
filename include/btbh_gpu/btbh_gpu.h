@@ -1455,13 +1455,21 @@ enum {
      *   -inf: a host's -inf, or a negative product past -FLT_MAX (a vertex alpha times an instance alpha of about
      *   1.8e19 each). Nothing else in the scene shader discards a fragment of a batch that may be flagged (the cover's
      *   variants included).
-     * - Refused (the present and the prewarms fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the reason),
-     *   whether BTBH_GPU_SCENE_PREPASS is set or not: a batch the transparent or refraction pass draws
-     *   (transparency_enabled, a blend other than ALPHA, REFRACT); depth_compare other than BTBH_GPU_SCENE_DEPTH_LESS;
-     *   a stencil (anything but reference 0, compare ALWAYS, KEEP, KEEP, REPLACE); alpha_cutoff above 0; dug_by set;
-     *   the DISSOLVE or SHATTER surface (their vertices move and their fragments are cut); an animated model
-     *   (animation_library or animation_pose set: skinned). The cover's bits, world details and tables, the height
-     *   lift, billboards, KEEP_ORDER and every other opaque material may be flagged.
+     * - Refused by the presents (present_instances, _with_visibility, present_views, render_to_target and its _view
+     *   form fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the reason), whether BTBH_GPU_SCENE_PREPASS is
+     *   set or not: a batch the transparent or refraction pass draws (transparency_enabled, a blend other than ALPHA,
+     *   REFRACT); depth_compare other than BTBH_GPU_SCENE_DEPTH_LESS; a stencil (anything but reference 0, compare
+     *   ALWAYS, KEEP, KEEP, REPLACE); alpha_cutoff above 0; dug_by set; the DISSOLVE or SHATTER surface (their vertices
+     *   move and their fragments are cut); an animated model (animation_library or animation_pose set: skinned). The
+     *   cover's bits, world details and tables, the height lift, billboards, KEEP_ORDER and every other opaque material
+     *   may be flagged.
+     * - The prewarms don't refuse those (since 0.21.0, asked for by Be The Bullet Hell v2, whose templates carry the
+     *   bit by material across kinds; 0.20.0 refused them there too): btbh_gpu_window_scene_prewarm, _prewarm_views,
+     *   _prewarm_render_to_target and its _view form drop the bit from such a batch and prewarm it as without it, with
+     *   or without BTBH_GPU_SCENE_PREPASS. The asymmetry is on purpose: a present draws the batch it is given, and a
+     *   flagged batch the prepass can't draw fails loudly there (RFC 0016's decision 5: refused, not ignored); a
+     *   prewarm only makes pipelines, and the only present that can draw such a batch draws it without the bit, so its
+     *   unflagged pipelines are the ones a frame needs. Everything else a prewarm refuses stays refused.
      * - Runs: a flagged batch and an unflagged one otherwise the same continue one run in the shadow pass and the
      *   cascades' material source; the opaque pass parts them while the prepass runs (not with
      *   BTBH_GPU_SCENE_PREPASS=0, whose runs are a frame's without the bit).
@@ -1476,7 +1484,9 @@ enum {
      *   flagged batch, the depth-only pipeline of its vertex shader and cull mode (at most 12) and, instead of its LESS
      *   opaque pipelines, LESS_EQUAL ones without depth writes (a set of their own: at most 576, as the frames' settings
      *   ask; the lazy creation log names them "depth=le", where an ordinary LESS_EQUAL one is "depth=le+w"), so a
-     *   prewarmed frame makes nothing.
+     *   prewarmed frame makes nothing. A frame that draws the batch's kind without the bit too needs its LESS
+     *   pipelines as well: BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS in the post's prewarm_flags (since 0.21.0)
+     *   makes them from the same flagged template.
      * - BTBH_GPU_SCENE_PREPASS=0 (read once a present or prewarm; for measuring, as v2's A/B without a rebuild): the bit
      *   is checked, then ignored, and every batch draws byte for byte as without it.
      * - BTBH_DEBUG_PREPASS=1 (read once a present; the hole finder for a platform's captures): a frame that draws a
@@ -1490,7 +1500,10 @@ enum {
      *   the opaque pass covers a pixel the prepass didn't (a flagged piece's edge on a platform that doesn't hold the
      *   position invariant), a farther surface drawn after it shows through the edge without the variable (erosion:
      *   never magenta) and doesn't with it. So a pixel that differs between a frame with BTBH_DEBUG_PREPASS=2 and the
-     *   same frame without it is erosion.
+     *   same frame without it is erosion, when the frame itself comes out the same run to run: compare frames with
+     *   SMAA at render scale 1 (byte-exact run to run), not FSR 3's (not deterministic at 4K run to run, even without
+     *   its jitter), after a control pair without the variable shows no difference (RFC 0016's "Phase 1 as built",
+     *   item 12, has the procedure).
      * - A frame with no flagged batch the views let in draws no prepass, and is byte for byte as before. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS = 1u << 4
 };
@@ -1498,6 +1511,9 @@ enum {
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS and BTBHGPUSceneReport.draw_call_count exist (RFC 0016, since
    0.20.0). */
 #define BTBH_GPU_SCENE_HAS_DEPTH_PREPASS 1
+/* Defined when the prewarms drop BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS from a batch the prepass can't draw, and
+   prewarm it as without the bit, where 0.20.0 refused it (since 0.21.0; the presents still refuse it). */
+#define BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS 1
 
 /* Defined when BTBHGPUSceneGeometryBatch.flags2 and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK exist (since
    0.12.0). */
@@ -1878,7 +1894,14 @@ typedef struct BTBHGPUScenePost {
     float temporal_meters_per_unit;
     float temporal_reactive_scale;
     uint8_t temporal_reset;
-    uint8_t temporal_reserved[3];
+    /* BTBH_GPU_SCENE_PREWARM_* bits (since 0.21.0, asked for by Be The Bullet Hell v2; in the byte that was
+     * temporal_reserved[0], so the struct keeps its size and every other field its place): options of the prewarm
+     * calls (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its _view form), read once a
+     * call. Presents and renders into targets ignore the byte, so a host may pass one post to both. 0 prewarms as
+     * before; a bit the prewarm doesn't know fails it with BTBH_GPU_INVALID_ARGUMENT, naming the field. A renderer
+     * before 0.21.0 ignores the byte (it was reserved, never read): check BTBH_GPU_SCENE_HAS_PREWARM_FLAGS. */
+    uint8_t prewarm_flags;
+    uint8_t temporal_reserved[2];
     /* Render-only world curvature: x the signed curvature (1 / radius in world units; positive bends
      * the ground down around the centre like a small planet, negative compresses distance like a
      * hyperbolic plane, 0 draws the world flat), y and z the world x and z it bends around. Gameplay,
@@ -2033,7 +2056,9 @@ enum {
      * - The SSAO's resolve (production_ssao_resolve.frag) then runs only with the SSAO (ssao_enabled 1, or the
      *   cascades' contact AO): it lays the occlusion and marches nothing, and the reflections are added over its
      *   result; otherwise it doesn't run and they are added over the opaque scene, before the transparent pass, as
-     *   always. The cost log's pass frames time all three passes in their ssr step (ssr_ms), with that resolve.
+     *   always. The cost log times all three passes, with that resolve, as ssr_ms: in its pass frames' ssr step and
+     *   (since 0.21.0) in its split frames' ssr group, which hold the same passes (before 0.21.0 a split frame timed
+     *   them in its ssao group, with the occlusion).
      * - Scene views (RFC 0014): each view traces and takes up its own half; no colour or depth read crosses the line
      *   between them (a block's class, its averaged normal, may take in the other view's by the line), the fade by the
      *   line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a render pixel of the line take none (those
@@ -2059,6 +2084,25 @@ enum {
 #define BTBH_GPU_SCENE_HAS_SSR_FACING_HITS 1
 /* Defined when BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION exists (RFC 0021, since 0.20.0). */
 #define BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION 1
+
+/* BTBHGPUScenePost.prewarm_flags (since 0.21.0): options of the prewarm calls, which presents ignore. */
+enum {
+    /* RFC 0016 (asked for by Be The Bullet Hell v2, which draws some kinds both with and without
+     * BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS: by preset, or on some draws of a kind): for every batch with the bit
+     * that the prepass can draw, the prewarm also makes the pipelines the batch draws with without the bit (its LESS
+     * opaque pipelines, as for the same batch unflagged), beside the depth-only pipeline and the LESS_EQUAL ones
+     * without depth writes that it makes for the bit anyway. So one flagged template covers its kind drawn both ways:
+     * a present that draws it with the bit, without it, or both in one frame makes nothing. prewarm_created_count
+     * counts the extra pipelines (0 where they exist already). Without the flag a flagged template makes the prepass's
+     * pipelines alone, as in 0.20.0. A batch without the bit, and one whose bit the prewarm drops (one the prepass
+     * can't draw: see BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS), is prewarmed as without the flag. With
+     * BTBH_GPU_SCENE_PREPASS=0 (the bit ignored) a flagged batch's pipelines are its unflagged ones, flag or not. */
+    BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS = 1u << 0
+    /* (Bit 1 and up: refused by the prewarms.) */
+};
+
+/* Defined when BTBHGPUScenePost.prewarm_flags and BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS exist (since 0.21.0). */
+#define BTBH_GPU_SCENE_HAS_PREWARM_FLAGS 1
 
 typedef struct BTBHGPUSceneReport {
     BTBHGPUResult result;
@@ -3092,13 +3136,17 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
      prewarm would have, and what nothing makes ahead.
    - Nothing is kept between runs: SDL 3.4 makes its Vulkan pipelines without a pipeline cache. The driver's own
      shader cache is what makes a later run's creations faster.
+   - Since 0.21.0 the post's prewarm_flags (BTBH_GPU_SCENE_PREWARM_*) are the call's options, which presents ignore,
+     and a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS that the prepass can't draw is prewarmed without the
+     bit instead of refused (the present still refuses it).
    Call it between frames. While a scene waits for its canvas it returns BTBH_GPU_INVALID_ARGUMENT and leaves the
-   frame as it was. Arguments the present would refuse, NULL paths, lighting, post or batches, batch_count 0 or a
-   size of 0 return BTBH_GPU_INVALID_ARGUMENT. A shader that can't be loaded, or a pipeline the device refuses,
-   returns the present's error with the path or SDL's message; what was made before it stays. On success the
-   report holds drawable_width/height, batch_count, prepared_geometry_count and upscale_mode (what the frames will
-   run: FSR 1 where FSR 3 is unavailable); its timings stay 0. Since 0.19.1 its prewarm_created_count says how many GPU
-   objects the call made (0: it covered nothing new). */
+   frame as it was. Arguments the present would refuse (but that flagged batch), NULL paths, lighting, post or
+   batches, batch_count 0, a size of 0 or a prewarm_flags bit it doesn't know return BTBH_GPU_INVALID_ARGUMENT. A
+   shader that can't be loaded, or a pipeline the device refuses, returns the present's error with the path or SDL's
+   message; what was made before it stays. On success the report holds drawable_width/height, batch_count,
+   prepared_geometry_count and upscale_mode (what the frames will run: FSR 1 where FSR 3 is unavailable); its timings
+   stay 0. Since 0.19.1 its prewarm_created_count says how many GPU objects the call made (0: it covered nothing
+   new). */
 BTBHGPUResult btbh_gpu_window_scene_prewarm(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,

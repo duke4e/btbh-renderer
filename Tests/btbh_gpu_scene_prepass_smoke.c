@@ -54,10 +54,10 @@
  * BTBH_GPU_SCENE_PREPASS=0 (check_switch): with the bits on, the frames, the reports and the telemetry are the plain
  * window's, byte for byte, and no prepass pipeline is made.
  *
- * Refusals (check_refusals): every batch the prepass can't draw fails the present and the prewarm with
- * BTBH_GPU_INVALID_ARGUMENT naming the batch and "flags2 DEPTH_PREPASS" (transparent, refracting, LESS_EQUAL, a stencil
- * writer, alpha_cutoff, DISSOLVE, SHATTER, a skinned model), with BTBH_GPU_SCENE_PREPASS=0 too, and leaves no frame
- * waiting; the next present draws.
+ * Refusals (check_refusals): every batch the prepass can't draw fails the present with BTBH_GPU_INVALID_ARGUMENT naming
+ * the batch and "flags2 DEPTH_PREPASS" (transparent, refracting, LESS_EQUAL, a stencil writer, alpha_cutoff, DISSOLVE,
+ * SHATTER, a skinned model, dug_by), with BTBH_GPU_SCENE_PREPASS=0 too, and leaves no frame waiting; the next present
+ * draws. Since 0.21.0 the prewarm of the same batches passes (the bit dropped; 0.20.0 refused it too).
  *
  * Prewarm (check_prewarm): in fresh windows, with the lazy creation log on: a present of the flagged scene without a
  * prewarm makes the prepass's pipelines (vs=production_model*.vert fs=production_shadow_fast.frag, one for each vertex
@@ -65,11 +65,23 @@
  * (7); after btbh_gpu_window_scene_prewarm with the same batches (and
  * _prewarm_views for the split) a present makes no shader and no pipeline, and a second prewarm makes nothing.
  *
+ * 0.21.0's prewarm options:
+ * - check_prewarm_dropped: a prewarm (and _prewarm_render_to_target) of a scene with the bit on every batch the prepass
+ *   can't draw passes and prewarms them unflagged: a prewarm of the scene without those bits then makes nothing, and so
+ *   does its present (or render); the flagged present is still refused.
+ * - check_prewarm_both: BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS in the post's prewarm_flags makes, beside the
+ *   prepass's pipelines, exactly what a prewarm of the unflagged scene adds after the flagged one; after one prewarm of
+ *   the flagged scene with it (and through _prewarm_render_to_target), presents (renders) of the flagged scene, the
+ *   unflagged one and one drawing the walls both ways make no shader and no pipeline. An unknown prewarm bit is
+ *   refused.
+ * - check_presents_ignore_prewarm_flags: a present with every prewarm bit set is the frame without, to the byte.
+ *
  * BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_prepass_smoke_runs_verify): the prepass's runs are checked as the
  * other passes' (btbh_gpu_smoke_runs_verify.h). BTBH_PREPASS_SMOKE_COST_LOG=1 (CTest's
  * btbh_gpu_scene_prepass_smoke_cost_log): only the cost log's check: the core's BTBH_GPU_COST lines, redirected to a
  * file, carry prepass_ms on split frames and prepass_tris and prepass_draws, and a frame without a flagged batch
- * carries none of them.
+ * carries none of them. Since 0.21.0 also the split frames' ssr group: ssr_ms beside ssao_ms with SSAO and SSR (full
+ * and half resolution, one view and two), none without SSR; the pass frames' ao and ssr steps on every pass line.
  *
  * BTBH_PREPASS_SMOKE_DUMP=<dir> writes the frames. It needs a GPU and the production shaders; with no device it is
  * skipped (77). */
@@ -774,6 +786,7 @@ typedef struct SceneOptions {
                                  half, identical but for its instances */
     uint8_t upscale_mode;
     float render_scale;       /* of the window's size */
+    uint8_t prewarm_flags;    /* the post's (0.21.0: the prewarms' options, which presents ignore) */
 } SceneOptions;
 
 static BTBHGPUSceneGeometryBatch base_batch(void) {
@@ -906,6 +919,7 @@ static BTBHGPUScenePost scene_post(const SceneOptions *options) {
     post.temporal_frame_seconds = 1.0f / 60.0f;
     post.temporal_meters_per_unit = 1.0f;
     post.temporal_reactive_scale = 0.3f;
+    post.prewarm_flags = options->prewarm_flags;
     switch (options->chain) {
         case CHAIN_SSAO_SSR:
             post.ssao_enabled = 1u;
@@ -2191,7 +2205,9 @@ static void refuse_dug(BTBHGPUSceneGeometryBatch *batches, const Scene *scene, u
     batches[*index].dug_by = (const BTBHGPUSdfTerrain *)(const void *)&stand_in;
 }
 
-/* Each batch the prepass can't draw, flagged, fails the present and the prewarm naming it; the next present draws. */
+/* Each batch the prepass can't draw, flagged, fails the present naming it; the next present draws. Since 0.21.0 the
+   prewarm takes it, prewarming it without the bit (check_prewarm_dropped has what that makes); 0.20.0 refused it there
+   too. */
 static void check_refusals(SmokeWindow *smoke) {
     static const RefusalCase cases[] = {
         { "transparent", refuse_transparent },
@@ -2206,6 +2222,7 @@ static void check_refusals(SmokeWindow *smoke) {
     };
     static Scene scene;
     uint32_t refused = 0u;
+    uint32_t prewarmed = 0u;
     for (uint32_t switched = 0u; switched < 2u; ++switched) {
         set_env("BTBH_GPU_SCENE_PREPASS", switched == 1u ? "0" : NULL);
         for (uint32_t index = 0u; index < sizeof(cases) / sizeof(cases[0]); ++index) {
@@ -2231,14 +2248,20 @@ static void check_refusals(SmokeWindow *smoke) {
             assert(status == BTBH_GPU_INVALID_ARGUMENT);
             assert(strstr(report.message, named) != NULL);
             assert(report.draw_call_count == 0u);
-            status = btbh_gpu_window_scene_prewarm(smoke->window, SHADER_ARGUMENTS, WIDTH, HEIGHT, &scene.lighting,
-                &scene.post, scene.batches, scene.batch_count, &report);
-            assert(status == BTBH_GPU_INVALID_ARGUMENT);
-            assert(strstr(report.message, named) != NULL);
             if (switched == 0u && index == 0u) {
                 printf("refused: %s\n", report.message);
             }
             refused += 1u;
+            /* (Not with dug_by's stand-in, which isn't a terrain: a prewarm that goes on reads it.) */
+            if (cases[index].apply != refuse_dug) {
+                status = btbh_gpu_window_scene_prewarm(smoke->window, SHADER_ARGUMENTS, WIDTH, HEIGHT, &scene.lighting,
+                    &scene.post, scene.batches, scene.batch_count, &report);
+                if (status != BTBH_GPU_OK) {
+                    fprintf(stderr, "prewarm (%s): %d %s\n", cases[index].name, (int)status, report.message);
+                }
+                assert(status == BTBH_GPU_OK);
+                prewarmed += 1u;
+            }
             /* No frame is left waiting: the next present draws (without the bit there, and undug). */
             scene.batches[batch_index].flags2 &= (uint8_t)~BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
             scene.batches[batch_index].dug_by = NULL;
@@ -2255,8 +2278,9 @@ static void check_refusals(SmokeWindow *smoke) {
         }
     }
     set_env("BTBH_GPU_SCENE_PREPASS", NULL);
-    printf("refusals: %u presents and prewarms refused, naming the batch (with BTBH_GPU_SCENE_PREPASS=0 too); each "
-        "next present drew\n", refused);
+    printf("refusals: %u presents refused, naming the batch (with BTBH_GPU_SCENE_PREPASS=0 too); each next present "
+        "drew; %u prewarms of the same batches passed (the bit dropped)\n", refused, prewarmed);
+    assert(prewarmed == refused - 2u);
 }
 
 /* The lazy creation log's entries since the last report: graphics pipelines (those of the prepass, a scene vertex shader
@@ -2442,7 +2466,260 @@ static void check_prewarm(BTBHGPUDevice *device) {
         expected_opaque);
 }
 
-/* BTBH_PREPASS_SMOKE_COST_LOG=1: the cost log's prepass fields, read back from its lines (stdout redirected). */
+/* A prewarm of `scene` into the window's frames (to_target false) or for renders into its target. */
+static BTBHGPUResult prewarm_scene(SmokeWindow *smoke, const Scene *scene, bool to_target, BTBHGPUSceneReport *report) {
+    return to_target
+        ? btbh_gpu_window_scene_prewarm_render_to_target(smoke->window, smoke->target, SHADER_ARGUMENTS, TARGET_SIZE,
+            TARGET_SIZE, &scene->lighting, &scene->post, scene->batches, scene->batch_count, report)
+        : btbh_gpu_window_scene_prewarm(smoke->window, SHADER_ARGUMENTS, WIDTH, HEIGHT, &scene->lighting, &scene->post,
+            scene->batches, scene->batch_count, report);
+}
+
+/* A present of `scene` (to_target false: the window's frame, copied out so that none waits) or a render into the
+   window's target. */
+static BTBHGPUResult draw_scene(SmokeWindow *smoke, const Scene *scene, bool to_target, BTBHGPUSceneReport *report) {
+    BTBHGPUResult status;
+    if (to_target) {
+        const SmokeCamera camera = city_camera(0.6f, 1.0f);
+        status = btbh_gpu_window_scene_render_to_target_view(smoke->window, smoke->target, SHADER_ARGUMENTS,
+            TARGET_SIZE, TARGET_SIZE, camera.view_projection, camera.right, camera.up, camera.position,
+            &scene->lighting, &scene->post, &scene->instances[0][0], scene->instance_count, scene->instance_count,
+            scene->batches, NULL, NULL, scene->batch_count, 23u, 41u, 67u, 255u, NULL, report);
+    } else {
+        const SmokeCamera camera = city_camera(0.4f, (float)WIDTH / (float)HEIGHT);
+        status = btbh_gpu_window_scene_present_instances(smoke->window, SHADER_ARGUMENTS, WIDTH, HEIGHT,
+            camera.view_projection, camera.right, camera.up, camera.position, &scene->lighting, &scene->post,
+            &scene->instances[0][0], scene->instance_count, scene->instance_count, scene->batches, scene->batch_count,
+            23u, 41u, 67u, 255u, report);
+        if (status == BTBH_GPU_OK) {
+            BTBHGPUTextureReport copied;
+            assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+        }
+    }
+    return status;
+}
+
+/* 0.21.0: a prewarm drops the bit from a batch the prepass can't draw and prewarms it as without it, where the present
+   refuses it. In a fresh window for each way (0 btbh_gpu_window_scene_prewarm and presents, 1 _prewarm_render_to_target
+   and renders into the target), with the lazy creation log on: the scene with its kit unflagged and the bit on every
+   batch the prepass can't draw (the stencil writer, the alpha-cut plate, the dissolving plate, the skinned model, the
+   LESS_EQUAL decal, the transparent and the refracting batch) is prewarmed; a prewarm of the scene without those bits
+   then makes nothing (they were prewarmed unflagged: no prepass pipeline was made for them), and a present of it makes
+   no shader or pipeline; a present of the flagged one is still refused, naming the first of them. */
+static void check_prewarm_dropped(BTBHGPUDevice *device) {
+    static Scene scene;
+    static Scene unflagged;
+    SceneOptions options;
+    memset(&options, 0, sizeof(options));
+    options.chain = CHAIN_SSAO_SSR;
+    options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+    for (uint32_t way = 0u; way < 2u; ++way) {
+        const bool to_target = way == 1u;
+        SmokeWindow smoke;
+        open_window(&smoke, device, "BTBH prepass smoke (the prewarm drops the bit)");
+        build_scene(&smoke, &options, &unflagged);
+        build_scene(&smoke, &options, &scene);
+        const uint32_t cannot[] = {
+            scene.stencil_batch, scene.alpha_cut_batch, scene.dissolve_batch, scene.skinned_batch, scene.decal_batch,
+            scene.transparent_batch, scene.refract_batch
+        };
+        uint32_t first = UINT32_MAX;
+        for (uint32_t index = 0u; index < sizeof(cannot) / sizeof(cannot[0]); ++index) {
+            scene.batches[cannot[index]].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+            first = cannot[index] < first ? cannot[index] : first;
+        }
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+        BTBHGPUSceneReport report;
+        BTBHGPUResult status = prewarm_scene(&smoke, &scene, to_target, &report);
+        if (status != BTBH_GPU_OK) {
+            fprintf(stderr, "prewarm with the bits where they can't apply: %s\n", report.message);
+        }
+        assert(status == BTBH_GPU_OK);
+        const uint32_t made = report.prewarm_created_count;
+        status = prewarm_scene(&smoke, &unflagged, to_target, &report);
+        assert(status == BTBH_GPU_OK);
+        const uint32_t made_after = report.prewarm_created_count;
+        /* (The both-variants option adds nothing for a dropped bit: those batches are prewarmed as unflagged.) */
+        scene.post.prewarm_flags = (uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS;
+        status = prewarm_scene(&smoke, &scene, to_target, &report);
+        assert(status == BTBH_GPU_OK && report.prewarm_created_count == 0u);
+        scene.post.prewarm_flags = 0u;
+        (void)read_creations(smoke.window);
+        /* The flagged scene is refused by the present (or the render), naming the first flagged batch; the unflagged
+           one draws and makes nothing. */
+        status = draw_scene(&smoke, &scene, to_target, &report);
+        char named[64];
+        (void)snprintf(named, sizeof(named), "GPU scene batch %u: flags2 DEPTH_PREPASS", first);
+        if (status != BTBH_GPU_INVALID_ARGUMENT || strstr(report.message, named) == NULL) {
+            fprintf(stderr, "the flagged %s: %d %s\n", to_target ? "render" : "present", (int)status, report.message);
+        }
+        assert(status == BTBH_GPU_INVALID_ARGUMENT);
+        assert(strstr(report.message, named) != NULL);
+        status = draw_scene(&smoke, &unflagged, to_target, &report);
+        assert(status == BTBH_GPU_OK);
+        const Creations creations = read_creations(smoke.window);
+        printf("prewarm%s with the bit on the %u batches the prepass can't draw: made %u GPU objects, then a prewarm "
+            "without the bits %u; the flagged %s refused; the unflagged one made %u pipelines and %u shaders\n",
+            to_target ? "_render_to_target" : "", (uint32_t)(sizeof(cannot) / sizeof(cannot[0])), made, made_after,
+            to_target ? "render" : "present", creations.pipelines, creations.shaders);
+        assert(made > 0u && made_after == 0u);
+        assert(creations.pipelines == 0u && creations.shaders == 0u);
+        close_window(&smoke);
+    }
+}
+
+/* 0.21.0: BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS (the post's prewarm_flags), in a fresh window for each way:
+   - way 0: a prewarm of the flagged scene (the prepass's pipelines and the LESS_EQUAL ones), then one of the unflagged
+     scene: what the kit's kinds need without the bit (their LESS pipelines);
+   - way 1: a prewarm of the flagged scene, then the same with the option: it makes exactly what way 0's second prewarm
+     made; a prewarm of the unflagged scene then makes nothing;
+   - way 2: from nothing, one prewarm of the flagged scene with the option makes what way 0's two made together; then
+     presents of the flagged scene, the unflagged one and one that draws the walls both ways (each piece's first half
+     flagged, its second not) make no shader and no pipeline;
+   - way 3: way 2 through _prewarm_render_to_target and renders into the target.
+   A prewarm with a prewarm_flags bit it doesn't know is refused, naming the field. */
+static void check_prewarm_both(BTBHGPUDevice *device) {
+    static Scene flagged;
+    static Scene unflagged;
+    static Scene both_ways;
+    static Scene flagged_both;
+    SceneOptions options;
+    memset(&options, 0, sizeof(options));
+    options.chain = CHAIN_SSAO_SSR;
+    options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+    uint32_t flagged_made = 0u;
+    uint32_t unflagged_after = 0u;
+    for (uint32_t way = 0u; way < 4u; ++way) {
+        const bool to_target = way == 3u;
+        SmokeWindow smoke;
+        open_window(&smoke, device, "BTBH prepass smoke (both variants)");
+        options.prepass = true;
+        options.prewarm_flags = 0u;
+        build_scene(&smoke, &options, &flagged);
+        options.prewarm_flags = (uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS;
+        build_scene(&smoke, &options, &flagged_both);
+        options.prewarm_flags = 0u;
+        options.neighbours = true;
+        build_scene(&smoke, &options, &both_ways);
+        options.neighbours = false;
+        options.prepass = false;
+        build_scene(&smoke, &options, &unflagged);
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+        BTBHGPUSceneReport report;
+        BTBHGPUResult status;
+        if (way <= 1u) {
+            status = prewarm_scene(&smoke, &flagged, false, &report);
+            assert(status == BTBH_GPU_OK);
+            const uint32_t first = report.prewarm_created_count;
+            status = prewarm_scene(&smoke, way == 0u ? &unflagged : &flagged_both, false, &report);
+            if (status != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm: %s\n", report.message);
+            }
+            assert(status == BTBH_GPU_OK);
+            const uint32_t second = report.prewarm_created_count;
+            if (way == 0u) {
+                flagged_made = first;
+                unflagged_after = second;
+                printf("both variants, way 0: the flagged prewarm made %u GPU objects, the unflagged one after it %u\n",
+                    first, second);
+                assert(first > 0u && second > 0u);
+            } else {
+                status = prewarm_scene(&smoke, &unflagged, false, &report);
+                assert(status == BTBH_GPU_OK);
+                printf("both variants, way 1: the flagged prewarm made %u GPU objects, the same with the option %u, "
+                    "the unflagged one after it %u\n", first, second, report.prewarm_created_count);
+                assert(first == flagged_made && second == unflagged_after && report.prewarm_created_count == 0u);
+            }
+        } else {
+            status = prewarm_scene(&smoke, &flagged_both, to_target, &report);
+            if (status != BTBH_GPU_OK) {
+                fprintf(stderr, "prewarm with the option: %s\n", report.message);
+            }
+            assert(status == BTBH_GPU_OK);
+            const uint32_t made = report.prewarm_created_count;
+            status = prewarm_scene(&smoke, &flagged_both, to_target, &report);
+            assert(status == BTBH_GPU_OK && report.prewarm_created_count == 0u);
+            (void)read_creations(smoke.window);
+            const Scene *const drawn[3] = { &flagged, &unflagged, &both_ways };
+            uint32_t prepass_draws[3] = { 0u, 0u, 0u };
+            for (uint32_t index = 0u; index < 3u; ++index) {
+                status = draw_scene(&smoke, drawn[index], to_target, &report);
+                if (status != BTBH_GPU_OK) {
+                    fprintf(stderr, "draw %u: %s\n", index, report.message);
+                }
+                assert(status == BTBH_GPU_OK);
+                prepass_draws[index] = report.draw_call_count - report.primitive_draw_count;
+            }
+            const Creations creations = read_creations(smoke.window);
+            printf("both variants, way %u: one prewarm%s of the flagged scene with the option made %u GPU objects; %s "
+                "of the flagged, unflagged and both-ways scenes (%u, %u and %u prepass draws) made %u pipelines and %u "
+                "shaders\n", way, to_target ? "_render_to_target" : "", made, to_target ? "renders" : "presents",
+                prepass_draws[0], prepass_draws[1], prepass_draws[2], creations.pipelines, creations.shaders);
+            assert(creations.pipelines == 0u && creations.shaders == 0u);
+            assert(prepass_draws[0] > prepass_draws[2] && prepass_draws[2] > 0u && prepass_draws[1] == 0u);
+            if (!to_target) {
+                assert(made == flagged_made + unflagged_after);
+            }
+        }
+        close_window(&smoke);
+    }
+    /* A bit the prewarm doesn't know. */
+    SmokeWindow smoke;
+    open_window(&smoke, device, "BTBH prepass smoke (an unknown prewarm bit)");
+    options.prepass = true;
+    options.prewarm_flags = (uint8_t)(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS << 1);
+    build_scene(&smoke, &options, &flagged);
+    options.prewarm_flags = 0u;
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult status = prewarm_scene(&smoke, &flagged, false, &report);
+    printf("both variants: a prewarm with an unknown prewarm_flags bit: %d %s\n", (int)status, report.message);
+    assert(status == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "prewarm_flags") != NULL);
+    assert(report.prewarm_created_count == 0u);
+    close_window(&smoke);
+}
+
+/* 0.21.0: presents ignore the post's prewarm_flags (the prewarms' options): with every bit set the flagged frame is the
+   frame without them, to the byte, with the same draws. */
+static void check_presents_ignore_prewarm_flags(SmokeWindow *smoke) {
+    Frame frame = frame_default();
+    frame.options.chain = CHAIN_PLAIN;
+    frame.options.prepass = true;
+    frame.angle[0] = 0.5f;
+    Result without;
+    Result with;
+    frame_pixels(smoke, &frame, &without);
+    frame.options.prewarm_flags = 0xFFu;
+    frame_pixels(smoke, &frame, &with);
+    const uint32_t differing = differing_pixels(without.pixels, with.pixels, WIDTH * HEIGHT);
+    printf("presents ignore prewarm_flags: %u pixels differ with every bit set\n", differing);
+    assert(differing == 0u);
+    assert(with.report.draw_call_count == without.report.draw_call_count);
+    assert(with.report.draw_call_count > with.report.primitive_draw_count);
+    free_result(&without);
+    free_result(&with);
+}
+
+/* A field of a cost log line (" name=value"), or -1 when the line doesn't print it. */
+static double cost_field(const char *line, const char *name) {
+    char key[64];
+    (void)snprintf(key, sizeof(key), " %s=", name);
+    const char *found = strstr(line, key);
+    return found != NULL ? strtod(found + strlen(key), NULL) : -1.0;
+}
+
+/* The cost log smoke's phases, in frame order: its frames and what they draw. */
+enum {
+    COST_FLAGGED = 0,   /* the prepass, the SSAO and full-resolution SSR */
+    COST_PLAIN = 1,     /* no prepass */
+    COST_SSR_HALF = 2,  /* the SSAO and half-resolution SSR (RFC 0021) */
+    COST_NO_SSR = 3,    /* the HBAO, no SSR */
+    COST_VIEWS = 4,     /* two views, the SSAO and full-resolution SSR */
+    COST_PHASE_COUNT = 5
+};
+static const uint32_t cost_phase_frames[COST_PHASE_COUNT] = { 600u, 4u, 40u, 40u, 40u };
+
+/* BTBH_PREPASS_SMOKE_COST_LOG=1: the cost log's prepass fields and (since 0.21.0) its split frames' ssr group, read
+   back from its lines (stdout redirected). */
 static int check_cost_log(BTBHGPUDevice *device) {
     const char *directory = SDL_GetBasePath();
     char path[1200];
@@ -2456,22 +2733,43 @@ static int check_cost_log(BTBHGPUDevice *device) {
     FILE *file = freopen(path, "w", stdout);
     assert(file != NULL);
     /* 600 flagged frames (the per-model lines come once every 600 frames: these with the prepass's triangles), then 4
-       without. BTBH_GPU_COST_PASSES=1 (main sets it): about a quarter of the frames are pass frames, with their own
-       lines. */
-    const uint32_t flagged_frames = 600u;
-    for (uint32_t frame = 0u; frame < flagged_frames + 4u; ++frame) {
+       without; then 40 each with half-resolution SSR, with the HBAO and no SSR, and with two views.
+       BTBH_GPU_COST_PASSES=1 (main sets it): about a quarter of the frames are pass frames, with their own lines. */
+    const BTBHGPUSceneView views[2] = { split_view(0.3f, false), split_view(1.3f, true) };
+    uint32_t phase_end[COST_PHASE_COUNT];
+    uint32_t total_frames = 0u;
+    for (uint32_t phase = 0u; phase < COST_PHASE_COUNT; ++phase) {
+        total_frames += cost_phase_frames[phase];
+        phase_end[phase] = total_frames;
+    }
+    uint32_t phase = 0u;
+    for (uint32_t frame = 0u; frame < total_frames; ++frame) {
+        while (frame >= phase_end[phase]) {
+            phase += 1u;
+        }
         SceneOptions options;
         memset(&options, 0, sizeof(options));
-        options.chain = CHAIN_SSAO_SSR;
+        options.chain = phase == COST_NO_SSR ? CHAIN_HBAO : CHAIN_SSAO_SSR;
         options.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
-        options.prepass = frame < flagged_frames;
+        options.prepass = phase == COST_FLAGGED;
         build_scene(&smoke, &options, &scene);
-        const SmokeCamera camera = city_camera(0.4f, (float)WIDTH / (float)HEIGHT);
+        if (phase == COST_SSR_HALF) {
+            scene.post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+        }
         BTBHGPUSceneReport report;
-        assert(btbh_gpu_window_scene_present_instances(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT,
-            camera.view_projection, camera.right, camera.up, camera.position, &scene.lighting, &scene.post,
-            &scene.instances[0][0], scene.instance_count, scene.instance_count, scene.batches, scene.batch_count, 23u,
-            41u, 67u, 255u, &report) == BTBH_GPU_OK);
+        if (phase == COST_VIEWS) {
+            BTBHGPUSceneViewReport view_reports[2];
+            assert(btbh_gpu_window_scene_present_views(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT, views, 2u,
+                &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
+                scene.batches, NULL, NULL, scene.batch_count, 23u, 41u, 67u, 255u, view_reports, &report) ==
+                BTBH_GPU_OK);
+        } else {
+            const SmokeCamera camera = city_camera(0.4f, (float)WIDTH / (float)HEIGHT);
+            assert(btbh_gpu_window_scene_present_instances(smoke.window, SHADER_ARGUMENTS, WIDTH, HEIGHT,
+                camera.view_projection, camera.right, camera.up, camera.position, &scene.lighting, &scene.post,
+                &scene.instances[0][0], scene.instance_count, scene.instance_count, scene.batches, scene.batch_count,
+                23u, 41u, 67u, 255u, &report) == BTBH_GPU_OK);
+        }
         /* The canvas submits the frame, and the cost log prints its line. */
         BTBHGPUCanvasPass pass;
         memset(&pass, 0, sizeof(pass));
@@ -2495,6 +2793,10 @@ static int check_cost_log(BTBHGPUDevice *device) {
     uint32_t without_fields = 0u;
     uint32_t model_lines = 0u;
     uint32_t model_prepass = 0u;
+    uint32_t split_lines[COST_PHASE_COUNT] = { 0u, 0u, 0u, 0u, 0u };
+    double ssao_sum[COST_PHASE_COUNT] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    double ssr_sum[COST_PHASE_COUNT] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    uint32_t line_phase = 0u;
     while (fgets(line, (int)sizeof(line), log) != NULL) {
         if (strncmp(line, "BTBH_GPU_COST_MODEL rank=", 25) == 0) {
             /* (All 600 of the window's frames drew the prepass: a flagged kit piece's line has its triangles.) */
@@ -2508,8 +2810,12 @@ static int check_cost_log(BTBHGPUDevice *device) {
             continue;
         }
         frames += 1u;
+        assert(frames <= total_frames);
+        while (frames > phase_end[line_phase]) {
+            line_phase += 1u;
+        }
         const char *draws = strstr(line, "prepass_draws=");
-        if (frames <= flagged_frames) {
+        if (line_phase == COST_FLAGGED) {
             assert(draws != NULL && strtoul(draws + 14, NULL, 10) > 0u);
             assert(strstr(line, "prepass_tris=") != NULL);
             with_fields += 1u;
@@ -2524,14 +2830,50 @@ static int check_cost_log(BTBHGPUDevice *device) {
             assert(draws == NULL && strstr(line, "prepass_ms=") == NULL && strstr(line, "prepass_tris=") == NULL);
             without_fields += 1u;
         }
+        /* Since 0.21.0 a split frame times the reflections in its ssr group (the passes a pass frame's ssr step times),
+           apart from the occlusion's ssao group, in one view and with two; a frame without reflections prints no
+           ssr_ms. A pass frame prints its ao and ssr steps on every line, as before, and a whole frame no group. */
+        if (pass_line) {
+            assert(cost_field(line, "ssr_ms") != -1.0 && cost_field(line, "ao_ms") != -1.0);
+        } else if (strstr(line, "split=1") != NULL) {
+            const double ssao = cost_field(line, "ssao_ms");
+            const double ssr = cost_field(line, "ssr_ms");
+            split_lines[line_phase] += 1u;
+            assert(ssao > 0.0);
+            ssao_sum[line_phase] += ssao;
+            if (line_phase == COST_NO_SSR) {
+                assert(ssr == -1.0);
+            } else {
+                if (ssr <= 0.0) {
+                    fprintf(stderr, "a split frame with SSR and no ssr_ms (phase %u): %s", line_phase, line);
+                }
+                assert(ssr > 0.0);
+                ssr_sum[line_phase] += ssr;
+            }
+            assert((line_phase == COST_VIEWS) == (cost_field(line, "view1_main_ms") > 0.0));
+        } else {
+            assert(strstr(line, "split=0") != NULL && cost_field(line, "ssr_ms") == -1.0);
+        }
     }
     (void)fclose(log);
     (void)remove(path);
     printf("cost log: %u frames; %u with the prepass's fields (%u split, %u pass frames, with prepass_ms), %u without "
         "any; %u model lines, %u with prepass_ktris\n", frames, with_fields, split_with, pass_with, without_fields,
         model_lines, model_prepass);
-    assert(frames == flagged_frames + 4u && split_with > 0u && pass_with > 0u && without_fields == 4u);
+    static const char *const phase_names[COST_PHASE_COUNT] = {
+        "the prepass, SSAO and SSR", "SSAO and SSR", "SSAO and half-resolution SSR", "HBAO, no SSR",
+        "two views, SSAO and SSR"
+    };
+    for (uint32_t index = 0u; index < COST_PHASE_COUNT; ++index) {
+        const double count = split_lines[index] > 0u ? (double)split_lines[index] : 1.0;
+        printf("cost log, %s: %u split frames, mean ssao_ms %.4f, ssr_ms %.4f%s\n", phase_names[index],
+            split_lines[index], ssao_sum[index] / count, ssr_sum[index] / count,
+            index == COST_NO_SSR ? " (none printed)" : "");
+    }
+    assert(frames == total_frames && split_with > 0u && pass_with > 0u && without_fields == total_frames - 600u);
     assert(model_lines > 0u && model_prepass > 0u);
+    assert(split_lines[COST_FLAGGED] > 0u && split_lines[COST_SSR_HALF] > 0u && split_lines[COST_NO_SSR] > 0u &&
+        split_lines[COST_VIEWS] > 0u);
     return 0;
 }
 
@@ -2583,12 +2925,15 @@ int main(void) {
     check_stencil(&flagged);
     check_hole_finder(&flagged);
     check_finders(&flagged);
+    check_presents_ignore_prewarm_flags(&flagged);
     check_refusals(&flagged);
     smoke_check_runs_verify(flagged.window, "btbh_gpu_scene_prepass_smoke", runs_verify);
     close_window(&flagged);
     close_window(&equal);
     close_window(&plain);
     check_prewarm(device);
+    check_prewarm_dropped(device);
+    check_prewarm_both(device);
     btbh_gpu_device_destroy(device);
     puts("btbh_gpu_scene_prepass_smoke: passed");
     return 0;

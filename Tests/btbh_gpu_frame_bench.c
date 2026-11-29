@@ -90,7 +90,8 @@
  *   pieces' noise ORM (matte walls as v2's kit; the glass 0.12 everywhere), +split draws two views of cameras 40 units
  *   apart, split down the middle (btbh_gpu_window_scene_present_views, as BTBH_FRAME_BENCH_VIEWS=2 below but with its
  *   own cameras; for its window it wins over VIEWS), with FSR 1 (none when the render is the output) and SMAA medium
- *   where the preset has FSR 3, as v2's split runs. The cost log's pass frames time the reflections in ssr_ms.
+ *   where the preset has FSR 3, as v2's split runs. The cost log's pass frames time the reflections in ssr_ms (and
+ *   since 0.21.0 its split frames too, as their ssr group, apart from ssao_ms).
  *   BTBH_FRAME_BENCH_PRESET=native4k: 4k-native's other name, 3840 x 2160 from a 3840 x 2160 render (FSR 3 at scale
  *   1); =1440p: 2560 x 1440 rendered at that size (no upscale), SMAA medium. In the build tree,
  *   BTBH_FRAME_BENCH_DUMP=<dir> also writes, after the timed rounds, each window's last two frames of 40 (still
