@@ -86,10 +86,12 @@ float3 post_cas(float2 uv)
 
 #if BTBH_HDR_OUTPUT
 // RFC 0017 phase 2: with highlight saturation the LUT pass (PBR Neutral, ACES) writes blended highlights whose red or
-// blue can pass 1 while green, which alone sets CAS's amount, stays under it; the output pass then takes them unclamped
-// (max(., 0), not saturate). So where the five taps hold a value above 1 the result is kept within the taps' own range,
-// channel by channel: no overshoot past the neighbourhood. Elsewhere (no LUT, Reinhard, saturation 0, every tap at or
-// under 1) it is post_cas as it was.
+// blue can pass 1 while green, which alone sets CAS's amount, stays under it; and the output pass takes every pixel past
+// the knee unclamped (max(., 0), not saturate). So with the LUT and saturation above 0 each channel is capped at
+// max(highest tap, 1): where its taps are all at or under 1 that is saturate's old clip at 1 (the picture doesn't jump
+// as saturation leaves 0, nor across the knee), and where a tap passes 1 the result is kept within the taps' own range,
+// channel by channel: no overshoot past the neighbourhood. Elsewhere (no LUT, Reinhard, saturation 0) it is post_cas as
+// it was.
 float3 post_cas_hdr(float2 uv)
 {
     const float3 sharpened = post_cas(uv);
@@ -105,11 +107,11 @@ float3 post_cas_hdr(float2 uv)
     const float3 d = scene_sample(uv + float2(0.0f, inverse_resolution.y));
     const float3 lowest = min(e, min(min(a, b), min(c, d)));
     const float3 highest = max(e, max(max(a, b), max(c, d)));
-    if (!(max(highest.r, max(highest.g, highest.b)) > 1.0f))
+    if (max(highest.r, max(highest.g, highest.b)) > 1.0f)
     {
-        return sharpened;
+        return clamp(sharpened, lowest, highest);
     }
-    return clamp(sharpened, lowest, highest);
+    return min(sharpened, max(highest, 1.0f));
 }
 #endif
 

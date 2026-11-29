@@ -446,9 +446,9 @@ static void check_saturation(void) {
         }
     }
     /* Review L2: a LUT that grades the hue-kept colour to near black. The weight fades under a colour luminance of
-       BTBH_HDR_CHROMA_LUMINANCE_FLOOR (0.05), so the highlight keeps its SDR light instead of dimming toward black as it
+       BTBH_HDR_CHROMA_LUMINANCE_FLOOR (0.01), so the highlight keeps its SDR light instead of dimming toward black as it
        heats (0.21.0's first build tended to (1 - w) L_s there). A scene colour without a LUT never reaches the floor
-       (pure blue's luminance is 0.0722). */
+       (pure blue's luminance is 0.0722), and (delta review D2) neither do a LUT's ordinary dark blues. */
     {
         const float sdr_light[3] = { 0.9f, 0.6f, 0.4f };
         const float black[3] = { 0.0f, 0.0f, 0.0f };
@@ -457,9 +457,10 @@ static void check_saturation(void) {
         assert(out[0] == sdr_light[0] && out[1] == sdr_light[1] && out[2] == sdr_light[2]);
         /* Half the floor: half the weight (the colour term is scale-free, so a 4 times brighter colour of the same hue
            at half the weight is the same blend). */
-        const float dim[3] = { 0.08f, 0.011f, 0.0f };
-        const float bright[3] = { 0.32f, 0.044f, 0.0f };
-        assert(near(btbh_hdr_luminance(dim), 0.5f * BTBH_HDR_CHROMA_LUMINANCE_FLOOR, 2.0e-3f));
+        const float dim[3] = { 0.016f, 0.0022f, 0.0f };
+        const float bright[3] = { 0.064f, 0.0088f, 0.0f };
+        assert(BTBH_HDR_CHROMA_LUMINANCE_FLOOR == 0.01f);
+        assert(near(btbh_hdr_luminance(dim), 0.5f * BTBH_HDR_CHROMA_LUMINANCE_FLOOR, 2.0e-4f));
         float faded[3];
         float halved[3];
         btbh_hdr_highlight_blend(sdr_light, dim, 0.8f, faded);
@@ -478,6 +479,19 @@ static void check_saturation(void) {
         btbh_hdr_highlight_pixel(encoded, heat, black, 1, ratio, knee, shoulder, 0.0f, phase1);
         for (int channel = 0; channel < 3; ++channel) {
             assert(near(with_black[channel], phase1[channel], 1.0e-5f * (1.0f + phase1[channel])));
+        }
+        /* Delta review D2: a LUT that darkens deep blue (to 0.8, 0.7 and 0.5 of its encoding, the review's case: x0.88,
+           x0.66 and x0.31 of the weight with a floor of 0.05) keeps the full weight. */
+        const float encodings[3] = { 0.8f, 0.7f, 0.5f };
+        for (int index = 0; index < 3; ++index) {
+            const float deep[3] = { 0.0f, 0.0f, powf(encodings[index], 2.2f) };
+            float graded_blue[3];
+            btbh_hdr_highlight_blend(sdr_light, deep, 0.8f, graded_blue);
+            const float deep_scale = 0.8f * btbh_hdr_luminance(sdr_light) / btbh_hdr_luminance(deep);
+            for (int channel = 0; channel < 3; ++channel) {
+                assert(near(graded_blue[channel], 0.2f * sdr_light[channel] + deep_scale * deep[channel],
+                    1.0e-5f * (1.0f + graded_blue[channel])));
+            }
         }
         /* Without a LUT the floor never acts: pure blue's colour keeps its full weight. */
         const float blue_scene[3] = { 0.0f, 0.0f, 5.0f };

@@ -1197,10 +1197,14 @@ static void check_overrides(BTBHGPUDevice *device) {
     set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
     set_env("BTBH_GPU_HDR", "off");
     set_env("BTBH_GPU_HDR_NITS", "300,600");
+    /* (Delta review D3: a value that isn't a number is no override; 0.21.0's first fixes took it as 0.) */
+    set_env("BTBH_GPU_HDR_HSAT", "x");
     SmokeWindow smoke = open_window(device, "HDR smoke: overrides", true);
     set_env("BTBH_GPU_HDR_SIMULATE", NULL);
     set_env("BTBH_GPU_HDR", NULL);
     set_env("BTBH_GPU_HDR_NITS", NULL);
+    set_env("BTBH_GPU_HDR_HSAT", NULL);
+    assert(smoke.window->hdr_saturation_override < 0.0f);
     BTBHGPUWindowHDRState state;
     assert(btbh_gpu_window_hdr_state(smoke.window, &state) == BTBH_GPU_OK);
     const uint8_t all = (uint8_t)(BTBH_GPU_HDR_OVERRIDE_MODE | BTBH_GPU_HDR_OVERRIDE_NITS |
@@ -1376,8 +1380,8 @@ static HighlightResult compare_highlights(SmokeWindow *smoke, const float *at_on
 }
 
 /* production_cas.frag.hlsl's CAS on the CPU at an interior pixel of an image (4 floats a pixel, RGB used), and with
-   `clamp_hdr` CAS-HDR's clamp (0.21.0, review L1): where a tap holds a value above 1, the result within the taps' own
-   range, channel by channel. */
+   `clamp_hdr` CAS-HDR's clamp (0.21.0, review L1 and delta D1): each channel capped at max(highest tap, 1), and where a
+   tap holds a value above 1 the result within the taps' own range, channel by channel. */
 static void cas_pixel(const float *image, uint32_t width, uint32_t x, uint32_t y, float sharpness, bool clamp_hdr,
     float out[3]) {
     const float *taps[5] = {
@@ -1404,8 +1408,10 @@ static void cas_pixel(const float *image, uint32_t width, uint32_t x, uint32_t y
     for (uint32_t channel = 0u; channel < 3u; ++channel) {
         const float sum = taps[0][channel] + taps[1][channel] + taps[3][channel] + taps[4][channel];
         float value = (taps[2][channel] + sum * weight) / (1.0f + 4.0f * weight);
-        if (clamp_hdr && over) {
-            value = fminf(fmaxf(value, lowest[channel]), highest[channel]);
+        if (clamp_hdr) {
+            value = over
+                ? fminf(fmaxf(value, lowest[channel]), highest[channel])
+                : fminf(value, fmaxf(highest[channel], 1.0f));
         }
         out[channel] = value;
     }
@@ -1571,6 +1577,56 @@ static void check_cas_case(SmokeWindow *smoke, const BTBHGPUScenePost *post, con
     free(written[0]);
     free(written[1]);
     free(got);
+
+    /* Delta review D1: taps all at or under 1 can still sharpen a channel past 1, which the output pass, unclamped past
+       the knee once saturation is above 0, would show. The reviewer's orange edge: CAS-HDR caps it at 1, saturate's
+       clip, so the picture doesn't jump as saturation leaves 0. */
+    float edge[9 * 4];
+    for (uint32_t index = 0u; index < 9u; ++index) {
+        const bool centre = index == 4u;
+        edge[index * 4u] = centre ? 0.97f : 0.55f;
+        edge[index * 4u + 1u] = centre ? 0.45f : 0.40f;
+        edge[index * 4u + 2u] = 0.20f;
+        edge[index * 4u + 3u] = 1.3f;
+    }
+    float plain[3];
+    float capped[3];
+    cas_pixel(edge, 3u, 1u, 1u, 0.35f, false, plain);
+    cas_pixel(edge, 3u, 1u, 1u, 0.35f, true, capped);
+    assert(plain[0] > 1.0f);
+    for (uint32_t channel = 0u; channel < 3u; ++channel) {
+        assert(capped[channel] == fminf(plain[channel], 1.0f));
+    }
+    /* On the GPU: with CAS at 0.35, saturation 0.001 is saturation 0 to within its tiny weight. */
+    cas.cas_sharpness = 0.35f;
+    set_saturation = 0.0f;
+    (void)set_hdr(smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    frame(smoke, &cas);
+    float *at_zero = read_frame(smoke);
+    set_saturation = 0.001f;
+    (void)set_hdr(smoke, BTBH_GPU_HDR_MODE_AUTO, 203.0f, 1000.0f);
+    frame(smoke, &cas);
+    float *at_tiny = read_frame(smoke);
+    /* (In encoded units: a dark pixel by a highlight's edge moves by a half's last bit there, which CAS amplifies; the
+       jump the review found is a tenth of a unit.) */
+    float largest_step = 0.0f;
+    float largest_lifted_luminance = 0.0f;
+    for (uint32_t pixel = 0u; pixel < count; ++pixel) {
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            largest_step = fmaxf(largest_step, fabsf(at_tiny[pixel * 4u + channel] - at_zero[pixel * 4u + channel]));
+        }
+        if (at_one[pixel * 4u + 3u] > knee) {
+            const float before = encoded_luminance(&at_zero[pixel * 4u]);
+            largest_lifted_luminance = fmaxf(largest_lifted_luminance,
+                fabsf(encoded_luminance(&at_tiny[pixel * 4u]) - before) / fmaxf(before, 1.0e-3f));
+        }
+    }
+    printf("highlights (LUT, CAS 0.35): saturation 0.001 against 0: largest difference %.5f in the encoding, %.3f %% in a "
+        "lifted pixel's luminance (the orange edge's red, unclamped: %.3f, capped: %.3f)\n", (double)largest_step,
+        100.0 * (double)largest_lifted_luminance, (double)plain[0], (double)capped[0]);
+    assert(largest_step <= 4.0e-3f && largest_lifted_luminance <= 2.0e-3f);
+    free(at_zero);
+    free(at_tiny);
 }
 
 /* Highlight saturation and the host's knee and shoulder on the GPU against the CPU reference, with and without a LUT;

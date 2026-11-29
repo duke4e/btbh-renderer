@@ -793,10 +793,12 @@ static void btbh_gpu_hdr_read_switches(BTBHGPUWindow *window) {
     /* (0.21.0, review N2: the highlight saturation for tests and the Machine before a host wires it; -1 when unset.) */
     window->hdr_saturation_override = -1.0f;
     const char *saturation = SDL_getenv("BTBH_GPU_HDR_HSAT");
-    if (saturation != NULL) {
-        const float value = (float)SDL_atof(saturation);
-        if (value >= 0.0f && value <= 1.0e30f) {
-            window->hdr_saturation_override = value < 1.0f ? value : 1.0f;
+    if (saturation != NULL && saturation[0] != '\0') {
+        /* (Delta review D3: a number that fills the value, or nothing: an empty or non-numeric value is no override.) */
+        char *end = NULL;
+        const double value = SDL_strtod(saturation, &end);
+        if (end != NULL && end != saturation && *end == '\0' && value >= 0.0 && value <= 1.0e30) {
+            window->hdr_saturation_override = value < 1.0 ? (float)value : 1.0f;
         }
     }
     window->under_wine = btbh_gpu_hdr_detect_wine();
