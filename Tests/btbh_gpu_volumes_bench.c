@@ -38,6 +38,12 @@
  * war's BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT; BTBH_VOLUMES_BENCH_LIGHT_SCALE=<n> both fields' light_scale_256
  * (0.19.1).
  *
+ * BTBH_VOLUMES_BENCH_CAP=<maximum_opacity> (0.20.0) sets maximum_opacity, which caps every medium;
+ * BTBH_VOLUMES_BENCH_GLOBAL_CAP=<maximum_opacity> sets it with BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL (the
+ * global medium's own cap), and <maximum_opacity>,pair makes the "off" configurations draw the same volumes without the
+ * flag, so that the paired difference is the flag's cost. BTBH_VOLUMES_BENCH_SHADERS=<directory> reads the shaders from
+ * there (another build's, to time its shaders against these).
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -364,13 +370,18 @@ typedef struct BenchScene {
     uint32_t render_height;
     BTBHGPUSceneVolume volume_list[VOLUMES];
     BTBHGPUSceneVolumes volumes;
+    /* (0.20.0, BTBH_VOLUMES_BENCH_GLOBAL_CAP=<cap>,pair) what the "off" configurations draw: the volumes without the
+       flag. */
+    bool base_set;
+    BTBHGPUSceneVolumes base_volumes;
 } BenchScene;
 
 static bool bench_frame(BenchScene *scene, uint32_t config) {
     const bool split = config >= 2u;
     const bool on = (config & 1u) != 0u;
     BTBHGPUSceneReport report;
-    if (btbh_gpu_window_scene_set_volumes(scene->window, on ? &scene->volumes : NULL, &report) != BTBH_GPU_OK) {
+    const BTBHGPUSceneVolumes *setting = on ? &scene->volumes : (scene->base_set ? &scene->base_volumes : NULL);
+    if (btbh_gpu_window_scene_set_volumes(scene->window, setting, &report) != BTBH_GPU_OK) {
         fprintf(stderr, "set_volumes: %s\n", report.message);
         return false;
     }
@@ -473,13 +484,17 @@ static void parse_size(const char *text, uint32_t *width, uint32_t *height) {
 
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
+    /* (0.20.0: BTBH_VOLUMES_BENCH_SHADERS, another shader directory.) */
+    const char *shader_text = SDL_getenv("BTBH_VOLUMES_BENCH_SHADERS");
+    const char *shader_directory = shader_text != NULL && shader_text[0] != '\0' ? shader_text
+                                                                                 : BTBH_GPU_SMOKE_SHADER_DIR;
     for (int index = 0; index < 11; ++index) {
-        (void)snprintf(shader_paths[index], sizeof(shader_paths[index]), "%s/%s%s", BTBH_GPU_SMOKE_SHADER_DIR,
+        (void)snprintf(shader_paths[index], sizeof(shader_paths[index]), "%s/%s%s", shader_directory,
             shader_names[index], BENCH_SHADER_EXTENSION);
     }
     for (int index = 0; index < 3; ++index) {
         (void)snprintf(canvas_shader_paths[index], sizeof(canvas_shader_paths[index]), "%s/%s%s",
-            BTBH_GPU_SMOKE_SHADER_DIR, canvas_shader_names[index], BENCH_SHADER_EXTENSION);
+            shader_directory, canvas_shader_names[index], BENCH_SHADER_EXTENSION);
     }
     const char *cost_text = SDL_getenv("BTBH_GPU_COST_LOG");
     cost_log_mode = cost_text != NULL && strcmp(cost_text, "1") == 0;
@@ -892,6 +907,20 @@ int main(void) {
         volumes->fields[0].light_scale_256 = (uint16_t)atoi(light_text);
         volumes->fields[1].light_scale_256 = (uint16_t)atoi(light_text);
     }
+    /* (0.20.0: maximum_opacity, and the global medium's own cap, alone or paired with the same volumes without it.) */
+    const char *cap_text = SDL_getenv("BTBH_VOLUMES_BENCH_CAP");
+    if (cap_text != NULL) {
+        volumes->maximum_opacity = (float)atof(cap_text);
+    }
+    const char *global_cap_text = SDL_getenv("BTBH_VOLUMES_BENCH_GLOBAL_CAP");
+    if (global_cap_text != NULL) {
+        volumes->maximum_opacity = (float)atof(global_cap_text);
+        scene.base_volumes = *volumes;
+        scene.base_set = strstr(global_cap_text, "pair") != NULL;
+        volumes->flags |= BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+    }
+    printf("BENCH volumes: maximum_opacity %.3f, flags 0x%02x%s\n", (double)volumes->maximum_opacity,
+        (unsigned)volumes->flags, scene.base_set ? ", \"off\" the same without the global cap" : "");
     /* Warm up every configuration (its pipelines and grids), then time the rounds. */
     double samples[CONFIGS][64];
     uint32_t sample_count = 0u;

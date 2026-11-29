@@ -388,6 +388,10 @@ typedef struct BTBHGPUSceneVolumeRuntime {
     BTBHGPUSceneVolumeView views[BTBH_GPU_SCENE_MAX_VIEWS];
     SDL_GPUComputePipeline *froxel_pipeline;
     SDL_GPUComputePipeline *integrate_pipeline;
+    /* Since 0.20.0: the two passes' global-cap variants (BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping), made
+       by a setting that runs them instead of the two above. */
+    SDL_GPUComputePipeline *froxel_global_cap_pipeline;
+    SDL_GPUComputePipeline *integrate_global_cap_pipeline;
     SDL_GPUGraphicsPipeline *apply_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
     SDL_GPUGraphicsPipeline *analytic_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
     SDL_GPUSampler *linear_sampler;
@@ -12376,6 +12380,12 @@ static void btbh_gpu_scene_release_volumes(SDL_GPUDevice *device, BTBHGPUSceneVo
     if (volumes->integrate_pipeline != NULL) {
         SDL_ReleaseGPUComputePipeline(device, volumes->integrate_pipeline);
     }
+    if (volumes->froxel_global_cap_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->froxel_global_cap_pipeline);
+    }
+    if (volumes->integrate_global_cap_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->integrate_global_cap_pipeline);
+    }
     for (uint32_t form = 0u; form < BTBH_GPU_SCENE_VOLUME_APPLY_COUNT; ++form) {
         if (volumes->apply_pipelines[form] != NULL) {
             SDL_ReleaseGPUGraphicsPipeline(device, volumes->apply_pipelines[form]);
@@ -12561,7 +12571,8 @@ static SDL_GPUTexture *btbh_gpu_scene_volume_texture(
 }
 
 /* What a frame (or prewarm) that draws the window's volumes needs, made where missing: the samplers and fallbacks; at
-   the grid's qualities the froxel and integrate pipelines, the records' buffers and each view's grid at the quality's
+   the grid's qualities the froxel and integrate pipelines (since 0.20.0 their global-cap variants instead for a global
+   medium capping on its own), the records' buffers and each view's grid at the quality's
    size for this render size (made anew, its history dropped, when that changes); the apply pass's pipeline in the
    frame's form (scene views, FSR 3's reactive mask, or plain). */
 static bool btbh_gpu_scene_ensure_volumes(
@@ -12650,25 +12661,34 @@ static bool btbh_gpu_scene_ensure_volumes(
             btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
             return false;
         }
-        if (volumes->froxel_pipeline == NULL) {
-            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, "production_volume_froxel.comp", shader_format,
-                    path, report)) {
-                return false;
-            }
-            volumes->froxel_pipeline = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, 6u, 1u,
-                3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, report);
-            if (volumes->froxel_pipeline == NULL) {
-                return false;
-            }
-        }
-        if (volumes->integrate_pipeline == NULL) {
-            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, "production_volume_integrate.comp",
+        /* (Since 0.20.0 a global medium capping on its own runs the two passes' global-cap variants instead: only the
+           pair the setting runs is made, so a setting without the flag makes what it did.) */
+        const bool global_cap = btbh_volume_global_cap(&window->volumes) > 0.0f;
+        SDL_GPUComputePipeline **froxel = global_cap ? &volumes->froxel_global_cap_pipeline : &volumes->froxel_pipeline;
+        SDL_GPUComputePipeline **integrate =
+            global_cap ? &volumes->integrate_global_cap_pipeline : &volumes->integrate_pipeline;
+        if (*froxel == NULL) {
+            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path,
+                    global_cap ? "production_volume_froxel_global_cap.comp" : "production_volume_froxel.comp",
                     shader_format, path, report)) {
                 return false;
             }
-            volumes->integrate_pipeline = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, 2u, 0u,
+            *froxel = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, 6u, 1u,
+                3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, report);
+            if (*froxel == NULL) {
+                return false;
+            }
+        }
+        if (*integrate == NULL) {
+            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path,
+                    global_cap ? "production_volume_integrate_global_cap.comp" : "production_volume_integrate.comp",
+                    shader_format, path, report)) {
+                return false;
+            }
+            /* (The variant also samples the froxel pass's visibility: three samplers.) */
+            *integrate = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, global_cap ? 3u : 2u, 0u,
                 2u, BTBH_VOLUME_INTEGRATE_GROUP, BTBH_VOLUME_INTEGRATE_GROUP, 1u, report);
-            if (volumes->integrate_pipeline == NULL) {
+            if (*integrate == NULL) {
                 return false;
             }
         }
@@ -12841,7 +12861,11 @@ static void btbh_gpu_scene_pack_volumes(
     btbh_volume_sky(lighting, sky);
     const float sky_scale = setting->sky_scale > 0.0f ? setting->sky_scale : 1.0f;
     const float local_scale = setting->local_light_scale > 0.0f ? setting->local_light_scale : 1.0f;
-    const float cap = setting->maximum_opacity > 0.0f ? setting->maximum_opacity : 1.0f;
+    /* (Since 0.20.0 BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL: the global medium's own cap, which the integrate
+       pass's variant and the analytic tier take, leaving 1 for the rest; without it maximum_opacity caps
+       everything.) */
+    const float global_cap = btbh_volume_global_cap(setting);
+    const float cap = btbh_volume_opacity_cap(setting);
     const float blend = setting->temporal_blend > 0.0f ? setting->temporal_blend : BTBH_VOLUME_DEFAULT_BLEND;
     /* (Since 0.19.1: the global medium's start and ramp as view depths; both 0 without them.) */
     float haze_start = 0.0f;
@@ -12983,6 +13007,10 @@ static void btbh_gpu_scene_pack_volumes(
             memcpy(integrate->view_projection, view_projection, sizeof(integrate->view_projection));
             memcpy(integrate->grid, u->grid, sizeof(integrate->grid));
             memcpy(integrate->depth, depth, sizeof(depth));
+            if (global_cap > 0.0f) {
+                /* (The variant's cap; the pass without it never reads depth.w.) */
+                integrate->depth[3] = global_cap;
+            }
             BTBHVolumeApplyUniforms *apply = &volumes->apply_uniforms[view_index];
             SDL_zerop(apply);
             memcpy(apply->inverse_view_projection, inverse, sizeof(inverse));
@@ -13009,6 +13037,7 @@ static void btbh_gpu_scene_pack_volumes(
             a->height[2] = setting->height_falloff;
             a->height[3] = (setting->flags & BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT) != 0u ? 1.0f : 0.0f;
             a->scales[0] = sky_scale;
+            a->scales[1] = global_cap;
             memcpy(a->fields, fields, sizeof(fields));
             a->sun_direction_energy[0] = lighting->directional_x;
             a->sun_direction_energy[1] = lighting->directional_y;
@@ -13067,7 +13096,8 @@ static SDL_GPUTexture *btbh_gpu_scene_volume_field_texture(const BTBHGPUSceneVol
    frame's writes by the barriers that pass's own writes end with (compute to the vertex and fragment stages, which the
    next write's barrier waits on); on Metal the textures and buffers are hazard-tracked on the one queue. The ping-pong
    history is never read and written by one pass: the froxel pass reads visibility[visibility_index] (or the fallback)
-   and writes the other. */
+   and writes the other; since 0.20.0 the integrate pass's global-cap variant samples that other one after the froxel
+   pass has ended, as it samples scatter and emission. */
 static bool btbh_gpu_scene_encode_volume_grids(
     SDL_GPUCommandBuffer *command,
     BTBHGPUWindow *window,
@@ -13108,6 +13138,14 @@ static bool btbh_gpu_scene_encode_volume_grids(
         SDL_EndGPUCopyPass(copy);
     }
     const BTBHGPUSceneVolumes *setting = &window->volumes;
+    /* (Since 0.20.0: a global medium capping on its own runs both passes' global-cap variants; the integrate pass's
+       also samples the visibility the froxel pass just wrote, whose b marks the froxels holding the global medium and g
+       then the local volumes' share of the rest's extinction.) */
+    const bool global_cap = btbh_volume_global_cap(setting) > 0.0f;
+    SDL_GPUComputePipeline *froxel_pipeline =
+        global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline;
+    SDL_GPUComputePipeline *integrate_pipeline =
+        global_cap ? volumes->integrate_global_cap_pipeline : volumes->integrate_pipeline;
     for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
         if ((view_mask & (1u << view_index)) == 0u) {
             continue;
@@ -13144,7 +13182,7 @@ static bool btbh_gpu_scene_encode_volume_grids(
             ? view_frames[view_index].sun_map
             : volumes->fallback_shadow;
         samplers[5].sampler = volumes->compare_sampler;
-        SDL_BindGPUComputePipeline(pass, volumes->froxel_pipeline);
+        SDL_BindGPUComputePipeline(pass, froxel_pipeline);
         SDL_BindGPUComputeSamplers(pass, 0u, samplers, 6u);
         SDL_BindGPUComputeStorageBuffers(pass, 0u, &volumes->record_buffer, 1u);
         SDL_PushGPUComputeUniformData(command, 0u, u, (uint32_t)sizeof(*u));
@@ -13166,14 +13204,16 @@ static bool btbh_gpu_scene_encode_volume_grids(
         if (pass == NULL) {
             return false;
         }
-        SDL_GPUTextureSamplerBinding inputs[2];
+        SDL_GPUTextureSamplerBinding inputs[3];
         SDL_zeroa(inputs);
         inputs[0].texture = view->scatter;
         inputs[0].sampler = volumes->nearest_sampler;
         inputs[1].texture = view->emission;
         inputs[1].sampler = volumes->nearest_sampler;
-        SDL_BindGPUComputePipeline(pass, volumes->integrate_pipeline);
-        SDL_BindGPUComputeSamplers(pass, 0u, inputs, 2u);
+        inputs[2].texture = view->visibility[write];
+        inputs[2].sampler = volumes->nearest_sampler;
+        SDL_BindGPUComputePipeline(pass, integrate_pipeline);
+        SDL_BindGPUComputeSamplers(pass, 0u, inputs, global_cap ? 3u : 2u);
         const BTBHVolumeIntegrateUniforms *integrate = &volumes->integrate_uniforms[view_index];
         SDL_PushGPUComputeUniformData(command, 0u, integrate, (uint32_t)sizeof(*integrate));
         SDL_DispatchGPUCompute(
@@ -18513,6 +18553,16 @@ void btbh_gpu_window_scene_volume_blocks(
     *apply = ok ? &runtime->volumes.apply_uniforms[view] : NULL;
     *analytic = ok ? &runtime->volumes.analytic_uniforms[view] : NULL;
     *records = ok ? runtime->volumes.records : NULL;
+}
+
+SDL_GPUTexture *btbh_gpu_window_scene_volume_visibility(BTBHGPUWindow *window, uint32_t view) {
+    BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
+    if (runtime == NULL || view >= BTBH_GPU_SCENE_MAX_VIEWS) {
+        return NULL;
+    }
+    /* (After a frame the one it wrote is the next frame's history: visibility_index.) */
+    const BTBHGPUSceneVolumeView *volume_view = &runtime->volumes.views[view];
+    return volume_view->visibility[volume_view->visibility_index];
 }
 
 uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window) {

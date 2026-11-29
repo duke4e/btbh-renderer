@@ -3877,8 +3877,32 @@ enum {
        BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES or not: a lit particle not skinned, and a batch the fast unlit shader
        draws in the transparent pass. So a game that sets the bit on some draws of a kind needs no template with it.
        Presents ignore it. */
-    BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES = 1u << 3
-    /* (Bit 4 and up: refused.) */
+    BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES = 1u << 3,
+    /* Since 0.20.0 (asked for by Be The Bullet Hell v2, whose distance haze rides the global medium): maximum_opacity
+       caps the global medium alone (global_density and the height fog), as the HDR composite's fog_maximum_opacity
+       caps its fog, and its in-scattered light is scaled with the cap as maximum_opacity scales light without the bit;
+       the fields and the local volumes take no cap, as with maximum_opacity 0. At every quality, ANALYTIC and the
+       IN_VOLUMES variants included. With maximum_opacity 0 or 1 it changes nothing: the frames, and the passes, are
+       those without it. The model, along a pixel's ray up to its depth: T_g is the global medium's own transmittance
+       and T_r the rest's (the fields' and the local volumes'); S_g is the global medium's light, seen through both, as
+       without the bit; S_r is the rest's, seen through the rest and through the global medium's transmittance held at
+       1 - maximum_opacity once it gets there; A is the global medium's opacity seen through the rest (the integral of
+       T_r T_g times its extinction) and A_cap the part of A gathered while T_g is above 1 - maximum_opacity. The pixel
+       takes S_r + S_g and T_r T_g short of the cap, and S_r + S_g * A_cap / A and T_r * (1 - maximum_opacity) past it:
+       the global medium's light is what it sent short of the cap (with its colour averaged over all of it, as
+       maximum_opacity averages it), so haze a field hides doesn't dim the haze in front of the field, and its light
+       never falls with depth for a colour that doesn't change. Where the rest doesn't change over the global medium,
+       A_cap / A is maximum_opacity / (1 - T_g), maximum_opacity's own rule. So the global medium alone draws as the
+       bit clear would draw it alone (once it reaches the cap: dst (1 - cap) + its colour cap, the composite's capped
+       fog), the rest alone as with maximum_opacity 0, and a field behind thick haze shows through it at
+       1 - maximum_opacity, as the composite's fog laid over the field would leave it. QUALITY_ANALYTIC takes the
+       global medium and the fields as evenly mixed along the ray, as it takes their colours. From QUALITY_LOW up the
+       froxel and integrate passes run their global-cap variants (production_volume_froxel_global_cap.comp,
+       production_volume_integrate_global_cap.comp); the grid's memory is the same. There a froxel holding the global
+       medium stores its emission with its light per unit extinction, so with the bit that emission also stops at 65504
+       a unit of opacity (Light, at btbh_gpu_window_scene_set_volumes). */
+    BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL = 1u << 4
+    /* (Bit 5 and up: refused.) */
 };
 
 /* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
@@ -4016,8 +4040,12 @@ typedef struct BTBHGPUSceneVolumes {
        of the medium, which the composite's fog doesn't count; the background takes the volumes' haze up to
        far_distance, where the composite leaves it unfogged; a surface past far_distance gains no more haze from the
        volumes, where the composite's keeps growing; and the start goes in steps of far_distance / 255, so a
-       fog_start_distance between two steps isn't matched exactly. Not refused when not 0 (0.19.0 refused reserved16
-       unless 0): zero the struct. */
+       fog_start_distance between two steps isn't matched exactly. Since 0.20.0 the cap matches too: with
+       BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL and maximum_opacity = fog_maximum_opacity the global medium's
+       opacity stops where the composite's fog does (along the axis), and the fields stay uncapped, for a
+       fog_maximum_opacity above 0. At 0 the composite draws no fog where maximum_opacity 0 caps nothing: draw no
+       global medium then (global_density and height_density 0) rather than copy the 0. Not refused when not 0 (0.19.0
+       refused reserved16 unless 0): zero the struct. */
     uint8_t global_start;
     uint8_t global_ramp;
     float near_distance;        /* view depth the volumes start at (0: the camera's near plane) */
@@ -4026,7 +4054,10 @@ typedef struct BTBHGPUSceneVolumes {
     float far_distance;
     float slice_curve;          /* 0..1: 0 even slices, 1 exponential (thin near the camera) */
     float temporal_blend;       /* 0..1: the new frame's share of the grid's sun visibility (0: 0.1; 1: no history) */
-    float maximum_opacity;      /* 0..1: the most any pixel loses to the volumes, their light scaled with it (0: 1) */
+    /* 0..1: the most any pixel loses to the volumes, their light scaled with it (0: 1). With
+       BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL (since 0.20.0) the most a pixel loses to the global medium alone
+       (global_density and the height fog), the fields and the local volumes uncapped. */
+    float maximum_opacity;
     float reactive_scale;       /* >= 0: FSR 3's reactive mask from the local volumes' opacity times this (0: none) */
     float global_albedo[3];     /* 0..1 */
     float global_density;       /* uniform extinction everywhere between near_distance and far_distance */
@@ -4101,7 +4132,9 @@ typedef struct BTBHGPUSceneVolumeReport {
      under point_light_ceiling) times local_light_scale. A view's own lamps and point lights light its grid. Since
      0.19.1 the light a medium scatters stops at 65504 (half float's largest) a unit of opacity, so that no light scale
      (a volume's light_scale, a field's light_scale_256, sky_scale, local_light_scale) writes an infinity into the grid
-     or the picture for the temporal history and bloom to spread; emission isn't limited.
+     or the picture for the temporal history and bloom to spread; emission isn't limited, but for (since 0.20.0) a
+     froxel holding the global medium while BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL caps it, whose emission
+     stops at 65504 a unit of opacity with its light.
    - The grid reads the sun map once a froxel, at a point jittered within it, and blends that visibility with the last
      frame's at the same place (temporal_blend; reprojected through the view's last camera; outside the last grid, the
      new one alone): its god rays settle over a few frames. Nothing else is kept: the extinction, the emission and every
@@ -4139,8 +4172,10 @@ typedef struct BTBHGPUSceneVolumeReport {
      about 0.
    - Needs production_volume_froxel.comp, production_volume_integrate.comp, production_volume_apply.frag,
      production_volume_apply_reactive.frag and production_volume_analytic.frag beside the present's post fragment
-     shader, and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader
-     (.spv or .metallib, of this release). A present or prewarm that would draw volumes without the file it needs fails
+     shader (since 0.20.0, from QUALITY_LOW up with BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping,
+     production_volume_froxel_global_cap.comp and production_volume_integrate_global_cap.comp in the place of the first
+     two), and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader (.spv or .metallib, of
+     this release). A present or prewarm that would draw volumes without the file it needs fails
      with BTBH_GPU_INVALID_ARGUMENT, naming it.
    - Prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views) make the volumes' pipelines, grids and buffers for the
      setting set when they run, and the views they are given: set the volumes first, for each setting a preset uses.
@@ -4181,6 +4216,8 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 /* Defined when BTBHGPUSceneVolumes.global_start and global_ramp, BTBHGPUSceneVolumeField.light_scale_256,
    BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT and BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES exist (since 0.19.1). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_HAZE 1
+/* Defined when BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL exists (since 0.20.0). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_GLOBAL_CAP 1
 
 /* The lazy creation log (since 0.11.0, asked for by Be The Bullet Hell v2): what a window's scene presents, renders to
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls
