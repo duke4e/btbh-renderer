@@ -2026,8 +2026,9 @@ enum {
      *   more often), and a moving light's reflection follows it a frame or two behind, softly. Its first frame, and
      *   every frame after the history starts anew, is the blur alone. The history starts anew on a camera cut
      *   (temporal_reset, or a view's BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET for its half: with any upscaler), a new render
-     *   size, a change of the views or of their halves, and after a frame without the flag or without SSR; renders
-     *   into targets neither read nor write the window's, nor keep one.
+     *   size, a change of the views or of their halves, after a scene frame without the flag or without SSR, and after
+     *   a frame dropped before it was submitted (canvas-only frames leave it); renders into targets neither read nor
+     *   write the window's, nor keep one.
      * - Every pixel that reflects takes it from the four half-size texels round it, weighted by how near each lies to
      *   the pixel's own surface (where the pixel's flat plane, the ground's or a wall's, meets the camera's ray through
      *   the texel) and by class (the ground, walls and ceilings keep apart where they meet, and two walls whose
@@ -3411,9 +3412,10 @@ BTBHGPUResult btbh_gpu_window_scene_release_target_view(
 
 /* BTBHGPUSceneView.flags. */
 enum {
-    /* A cut in this view alone (a player put elsewhere). Since 0.22.0 (RFC 0021 phase 2) it starts the view's half-size
-     * reflections' history anew (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION), the other view's kept; otherwise reserved for
-     * FSR 3 over two views (RFC 0014 phase 2): a frame of two views never runs FSR 3. */
+    /* A cut in this view alone (a player put elsewhere): it starts the view's histories anew, the other view's kept:
+     * since 0.19.0 its volumes' (btbh_gpu_window_scene_set_volumes), and since 0.22.0 (RFC 0021 phase 2) its half-size
+     * reflections' (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION). (FSR 3 over two views, RFC 0014 phase 2, isn't built: a
+     * frame of two views never runs FSR 3.) */
     BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET = 1u << 0
 };
 

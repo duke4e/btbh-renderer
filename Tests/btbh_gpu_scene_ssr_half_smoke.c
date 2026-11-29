@@ -85,11 +85,17 @@
  *   the mean of the frames before and after) over the reflecting pixels: half's share above 8 levels within 1.1 times
  *   full's plus 0.5 points, and its 8 x 8 blocks' share above 2 levels within 1.1 times full's plus 0.5 (RFC 0021 phase
  *   2's measure; 0.20.0's half resolution was 1.18 and 1.23 times full's on the frame bench's kaiju scene at 4K High).
+ * - After the independent review: a frame dropped before it was submitted (a second present without a canvas is refused
+ *   and drops the first's) leaves no history, the next frame equal to a reset one; a new render size with the same half
+ *   size (1279 x 719 to 1280 x 720) starts it anew, though the same size keeps it; an orthographic view takes its history
+ *   when its depth range changes (its far plane from 80 to 100); and with infinite colours in the scene (the trace holds
+ *   NaN and infinities) a finite texel beside one is still filtered by its finite taps (not left as traced, nor zeroed),
+ *   and the history holds no NaN or infinity.
  *
  * BTBH_SSR_HALF_SMOKE_DUMP=<dir> writes the images; BTBH_SSR_HALF_SMOKE_SHADERS=<dir> takes the shaders from another
  * directory (to see a check fail on a changed shader); BTBH_SSR_HALF_SMOKE_ONLY=<names> runs only the temporal filter's
- * checks named (split_history, trails, history, nan, resolved, sparkle). It needs a GPU and the production shaders; with no device it is
- * skipped (77). */
+ * checks named (split_history, trails, history, nan, review, resolved, sparkle). It needs a GPU and the production
+ * shaders; with no device it is skipped (77). */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
@@ -210,9 +216,11 @@ static void multiply(const float a[16], const float b[16], float out[16]) {
     }
 }
 
-/* ortho_height: 0 a perspective of CAMERA_FOV; else an orthographic view this many units high. */
+/* ortho_height: 0 a perspective of CAMERA_FOV; else an orthographic view this many units high. far_plane: 0
+   CAMERA_FAR. */
 static SmokeCamera look_at_with(const float eye[3], const float target[3], uint32_t width, uint32_t height,
-    float ortho_height) {
+    float ortho_height, float far_plane) {
+    const float far_distance = far_plane > 0.0f ? far_plane : CAMERA_FAR;
     SmokeCamera camera;
     memset(&camera, 0, sizeof(camera));
     float forward[3];
@@ -232,7 +240,7 @@ static SmokeCamera look_at_with(const float eye[3], const float target[3], uint3
     };
     const float h = 1.0f / tanf(0.5f * CAMERA_FOV);
     const float aspect = (float)width / (float)height;
-    const float r = CAMERA_FAR / (CAMERA_NEAR - CAMERA_FAR);
+    const float r = far_distance / (CAMERA_NEAR - far_distance);
     const float perspective[16] = {
         h / aspect, 0.0f, 0.0f, 0.0f,
         0.0f, h, 0.0f, 0.0f,
@@ -240,7 +248,7 @@ static SmokeCamera look_at_with(const float eye[3], const float target[3], uint3
         0.0f, 0.0f, r * CAMERA_NEAR, 0.0f,
     };
     /* (Depth 0 at the near plane, 1 at the far one, as the perspective's.) */
-    const float depth = 1.0f / (CAMERA_NEAR - CAMERA_FAR);
+    const float depth = 1.0f / (CAMERA_NEAR - far_distance);
     const float orthographic[16] = {
         2.0f / (ortho_height * aspect), 0.0f, 0.0f, 0.0f,
         0.0f, 2.0f / ortho_height, 0.0f, 0.0f,
@@ -252,10 +260,6 @@ static SmokeCamera look_at_with(const float eye[3], const float target[3], uint3
     memcpy(camera.up, up, sizeof(up));
     memcpy(camera.position, eye, 3u * sizeof(float));
     return camera;
-}
-
-static SmokeCamera look_at(const float eye[3], const float target[3], uint32_t width, uint32_t height) {
-    return look_at_with(eye, target, width, height, 0.0f);
 }
 
 /* A world point's pixel (x right, y down) at width x height; false behind the camera. */
@@ -622,6 +626,11 @@ typedef struct Params {
     float box_shift;
     bool box_bright;
     bool cubes;
+    /* The orthographic camera's far plane (its depth range is far minus near; 0: CAMERA_FAR), and the street's cubes
+       unlit in an infinite colour, which the scene target keeps as it is (a finite value past the half floats it holds as
+       their largest, 65504). */
+    float far_plane;
+    bool cubes_infinite;
 } Params;
 
 static Params params_default(void) {
@@ -639,7 +648,7 @@ static SmokeCamera reference_camera(const Params *params, uint32_t width, uint32
     const float eye[3] = {params->pan, params->orthographic ? 8.0f : 3.0f, 8.0f};
     /* (The storefront's camera turns a little, so the wall's foot crosses the half-size blocks at every phase.) */
     const float target[3] = {params->pan + (params->variant == 3 || params->variant == 4 ? 1.2f : 0.0f), 0.8f, -2.0f};
-    return look_at_with(eye, target, width, height, params->orthographic ? 9.0f : 0.0f);
+    return look_at_with(eye, target, width, height, params->orthographic ? 9.0f : 0.0f, params->far_plane);
 }
 
 #define MAX_BATCHES 32u
@@ -834,7 +843,13 @@ static void street_batches(SmokeWindow *smoke, const Params *params, SceneBuild 
             cube.emission_green = index % 3u == 2u ? 60u : 190u;
             cube.emission_blue = index % 3u == 2u ? 30u : 60u;
             cube.emission_energy = 8.0f;
+            cube.unlit_enabled = params->cubes_infinite ? 1u : 0u;
             add_batch(scene, cube, (float[4]){1.0f, 0.8f, 0.3f, 1.0f}, -1);
+            if (params->cubes_infinite) {
+                for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                    scene->instances[scene->count - 1u][16u + channel] = INFINITY;
+                }
+            }
             float place[3];
             float before[3];
             cube_place(index, params->time, place);
@@ -857,7 +872,7 @@ static void street_batches(SmokeWindow *smoke, const Params *params, SceneBuild 
 static SmokeCamera street_camera(const Params *params, uint32_t width, uint32_t height) {
     const float eye[3] = {params->pan, 3.5f, 10.0f};
     const float target[3] = {params->pan, 0.5f, -2.0f};
-    return look_at(eye, target, width, height);
+    return look_at_with(eye, target, width, height, params->orthographic ? 9.0f : 0.0f, params->far_plane);
 }
 /* ---- Presenting ---- */
 
@@ -2785,6 +2800,194 @@ static void check_nan_history(BTBHGPUDevice *device) {
     close_window(&smoke);
 }
 
+/* Presents at the params' render size (no upscaler), copies the finished scene out into a target of that size and reads
+   it. */
+static uint8_t *pixels_at(SmokeWindow *smoke, const Params *params) {
+    BTBHGPUSceneReport report;
+    assert(present(smoke, params, &report) == BTBH_GPU_OK);
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(smoke->window, params->render_width,
+        params->render_height, BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(target != NULL);
+    BTBHGPUTextureReport copied;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, target, &copied) == BTBH_GPU_OK);
+    uint8_t *pixels = read_texture_rgba8(smoke->window, target);
+    btbh_gpu_texture_destroy(target);
+    return pixels;
+}
+
+/* The frames at 0.1 (a reset), 0.2 and 0.3 with `params`: a history at its render size and camera. */
+static void make_history(SmokeWindow *smoke, Params params) {
+    params.reset = true;
+    params.time = 0.1f;
+    free_frame(smoke, &params);
+    params.reset = false;
+    params.time = 0.2f;
+    free_frame(smoke, &params);
+    params.time = 0.3f;
+    free_frame(smoke, &params);
+}
+
+/* A half float's bits: finite, and above 0.01 (bits 0x2120 on, the sign clear). */
+static bool half_bits_finite(uint16_t bits) {
+    return (bits & 0x7c00u) != 0x7c00u;
+}
+
+static bool half_texel_finite(const uint16_t *texel) {
+    return half_bits_finite(texel[0]) && half_bits_finite(texel[1]) && half_bits_finite(texel[2]);
+}
+
+static float half_value(uint16_t bits) {
+    const int exponent = (bits >> 10) & 31;
+    const int mantissa = bits & 1023;
+    const float value = exponent == 0 ? ldexpf((float)mantissa, -24)
+        : exponent == 31 ? (mantissa != 0 ? NAN : INFINITY)
+        : ldexpf((float)(1024 + mantissa), exponent - 25);
+    return (bits & 0x8000u) != 0u ? -value : value;
+}
+
+/* The independent review's fixes. */
+static void check_review(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH SSR half smoke (review)", STREET_WIDTH, STREET_HEIGHT);
+    const uint32_t pixels = STREET_WIDTH * STREET_HEIGHT;
+    /* A frame dropped before it was submitted leaves no history: no canvas finalizes the first present's frame, so the
+       second is refused and drops it. */
+    Params params = street_params(0.0f);
+    params.reset = true;
+    uint8_t *first = frame_pixels(&smoke, &params, NULL);
+    make_history(&smoke, params);
+    params.reset = false;
+    params.time = 0.4f;
+    BTBHGPUSceneReport report;
+    assert(present(&smoke, &params, &report) == BTBH_GPU_OK);
+    assert(present(&smoke, &params, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    params.time = 0.0f;
+    uint8_t *after_drop = frame_pixels(&smoke, &params, NULL);
+    const uint32_t dropped_differs = differing_pixels(after_drop, first, pixels);
+    free(first);
+    free(after_drop);
+    /* A new render size with the same half size, 640 x 360 (after a history at the same size, the control). */
+    Params small = street_params(0.0f);
+    small.render_width = 1279u;
+    small.render_height = 719u;
+    Params large = street_params(0.0f);
+    large.render_width = 1280u;
+    large.render_height = 720u;
+    large.reset = true;
+    uint8_t *large_first = pixels_at(&smoke, &large);
+    large.reset = false;
+    uint32_t size_differs[2];
+    for (uint32_t way = 0u; way < 2u; ++way) {
+        make_history(&smoke, way == 0u ? large : small);
+        uint8_t *frame = pixels_at(&smoke, &large);
+        size_differs[way] = differing_pixels(frame, large_first, large.render_width * large.render_height);
+        free(frame);
+    }
+    free(large_first);
+    /* An orthographic view whose depth range changes takes its history still (after one of the same range, the
+       control). */
+    Params ortho = street_params(0.0f);
+    ortho.orthographic = true;
+    ortho.far_plane = 100.0f;
+    ortho.reset = true;
+    uint8_t *ortho_first = frame_pixels(&smoke, &ortho, NULL);
+    ortho.reset = false;
+    uint32_t range_differs[2];
+    for (uint32_t way = 0u; way < 2u; ++way) {
+        Params before = ortho;
+        before.far_plane = way == 0u ? 100.0f : 0.0f;
+        make_history(&smoke, before);
+        uint8_t *frame = frame_pixels(&smoke, &ortho, NULL);
+        range_differs[way] = differing_pixels(frame, ortho_first, pixels);
+        free(frame);
+    }
+    free(ortho_first);
+    /* Infinite colours in the scene: the trace's hits of them aren't finite (NaN where its arithmetic takes an infinity
+       times 0). A tap that isn't finite is skipped, and the texel filtered by the others. */
+    Params bright = street_params(0.0f);
+    bright.cubes = true;
+    bright.cubes_infinite = true;
+    bright.reset = true;
+    free_frame(&smoke, &bright);
+    SDL_GPUTexture *targets[4];
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t history = 0u;
+    btbh_gpu_window_scene_ssr_half_textures(smoke.window, targets, &width, &height, &history);
+    assert(history == 1u || history == 2u);
+    const uint16_t *trace = (const uint16_t *)read_gpu_texture(smoke.window, targets[0], width, height, 8u);
+    const uint16_t *filtered = (const uint16_t *)read_gpu_texture(smoke.window, targets[history], width, height, 8u);
+    uint32_t infinite = 0u;
+    uint32_t beside = 0u;
+    uint32_t changed = 0u;
+    uint32_t zeroed = 0u;
+    uint32_t non_finite = 0u;
+    for (uint32_t y = 0u; y < height; ++y) {
+        for (uint32_t x = 0u; x < width; ++x) {
+            const size_t index = (size_t)y * width + x;
+            const uint16_t *own = &trace[index * 4u];
+            const uint16_t *out = &filtered[index * 4u];
+            for (uint32_t channel = 0u; channel < 4u; ++channel) {
+                non_finite += half_bits_finite(out[channel]) ? 0u : 1u;
+            }
+            if ((own[3] & 0x8000u) == 0u) {
+                continue;
+            }
+            if (!half_texel_finite(own)) {
+                infinite += 1u;
+                continue;
+            }
+            if (!((own[0] >= 0x2120u && own[0] < 0x7c00u) || (own[1] >= 0x2120u && own[1] < 0x7c00u) ||
+                    (own[2] >= 0x2120u && own[2] < 0x7c00u))) {
+                continue;
+            }
+            /* A finite texel (above 0.01) beside a tap that isn't, with a finite tap of another colour at its depth
+               (within 1 %): the filter takes that one in, drops the other. */
+            bool next_to_one = false;
+            bool next_to_another = false;
+            const float depth = -half_value(own[3]);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int at_x = (int)x + dx;
+                    const int at_y = (int)y + dy;
+                    if (at_x < 0 || at_y < 0 || at_x >= (int)width || at_y >= (int)height) {
+                        continue;
+                    }
+                    const uint16_t *tap = &trace[((size_t)at_y * width + (size_t)at_x) * 4u];
+                    if ((tap[3] & 0x8000u) == 0u) {
+                        continue;
+                    }
+                    if (!half_texel_finite(tap)) {
+                        next_to_one = true;
+                    } else if (fabsf(-half_value(tap[3]) - depth) <= 0.01f * depth &&
+                        memcmp(tap, own, 3u * sizeof(*tap)) != 0) {
+                        next_to_another = true;
+                    }
+                }
+            }
+            if (next_to_one && next_to_another) {
+                beside += 1u;
+                changed += memcmp(out, own, 3u * sizeof(*out)) != 0 ? 1u : 0u;
+                zeroed += (out[0] & 0x7fffu) == 0u && (out[1] & 0x7fffu) == 0u && (out[2] & 0x7fffu) == 0u ? 1u : 0u;
+            }
+        }
+    }
+    free((void *)trace);
+    free((void *)filtered);
+    printf("review: after a frame dropped before it was submitted, the next differs from a reset one in %u pixels; after "
+        "a history at 1279 x 719, a frame at 1280 x 720 differs from a reset one in %u (at 1280 x 720: %u); an "
+        "orthographic frame after a history of another depth range differs from a reset one in %u (of the same: %u)\n",
+        dropped_differs, size_differs[1], size_differs[0], range_differs[1], range_differs[0]);
+    printf("review: infinite colours in the scene: %u traced texels hold a colour that isn't finite; of %u finite ones "
+        "beside one (and beside a finite one of another colour) the filter changes %u and zeroes %u; its history holds "
+        "%u NaN or infinite values\n", infinite, beside, changed, zeroed, non_finite);
+    assert(dropped_differs == 0u);
+    assert(size_differs[1] == 0u && size_differs[0] >= 100u);
+    assert(range_differs[0] >= 100u && range_differs[1] >= range_differs[0] / 2u);
+    assert(infinite > 0u && beside >= 20u && changed * 2u >= beside && zeroed == 0u && non_finite == 0u);
+    close_window(&smoke);
+}
+
 /* The SSAO resolve's output, made only where a frame writes it. */
 static void check_ssao_resolved(BTBHGPUDevice *device) {
     const BTBHGPUSceneLighting lighting = lighting_plain();
@@ -2981,7 +3184,7 @@ int main(void) {
         return SMOKE_SKIP;
     }
     /* (BTBH_SSR_HALF_SMOKE_ONLY=<names>: only the temporal filter's checks named, of split_history, trails, history,
-       nan, resolved and sparkle: to see one fail on a changed shader.) */
+       nan, review, resolved and sparkle: to see one fail on a changed shader.) */
     const char *only = SDL_getenv("BTBH_SSR_HALF_SMOKE_ONLY");
     const bool all = only == NULL || only[0] == '\0';
 #define SMOKE_WANTS(name) (all || strstr(only, name) != NULL)
@@ -3019,6 +3222,9 @@ int main(void) {
     }
     if (SMOKE_WANTS("nan")) {
         check_nan_history(device);
+    }
+    if (SMOKE_WANTS("review")) {
+        check_review(device);
     }
     if (SMOKE_WANTS("resolved")) {
         check_ssao_resolved(device);

@@ -733,16 +733,20 @@ struct BTBHGPUSceneRuntime {
     SDL_GPUSampler *ssr_half_sampler;
     SDL_GPUGraphicsPipeline *ssr_half_pipelines[BTBH_GPU_SCENE_SSR_HALF_COUNT];
     /* RFC 0021 phase 2 (since 0.22.0): the temporal filter's history. ssr_half_history: the target ([1] or [2]) the
-       last frame's filter wrote (0: none yet); ssr_half_history_views: the view count of the frame that wrote it, 0 when
-       there is none to take (no frame yet, a frame since without the flag or SSR, or one that didn't finish, a new
-       render size); per view, whether it may take its half's (a view's reset clears it), the half's plane in UV units
-       (the view's uv_plane: a change of the views' halves drops it) and the view-projection that frame drew with (FSR
-       3's jitter in it). A render into a target runs in a runtime of its own and keeps none. */
+       last frame's filter wrote (0: none yet); ssr_half_history_views: the view count of the scene frame that wrote it,
+       0 when there is none to take (no frame yet; a scene frame since without the flag or SSR, or one that didn't run
+       the passes to the end; one dropped before it was submitted; new targets); that frame's render size (another drops
+       it, though the targets, half its size, may stay); per view, the half's plane in UV units (the view's uv_plane: a
+       change of the views' halves drops it), the view-projection it drew with (FSR 3's jitter in it) and, for an
+       orthographic one, its depth range (the history's plane depths are in it). A render into a target runs in a
+       runtime of its own and keeps none. */
     uint32_t ssr_half_history;
     uint32_t ssr_half_history_views;
-    bool ssr_half_history_valid[BTBH_GPU_SCENE_MAX_VIEWS];
+    uint32_t ssr_half_history_render_width;
+    uint32_t ssr_half_history_render_height;
     float ssr_half_history_planes[BTBH_GPU_SCENE_MAX_VIEWS][4];
     float ssr_half_previous_view_projection[BTBH_GPU_SCENE_MAX_VIEWS][16];
+    float ssr_half_previous_depth_range[BTBH_GPU_SCENE_MAX_VIEWS];
     /* RFC 0021 phase 2 (since 0.22.0): ssao_resolved_texture's size, 0 x 0 while it isn't made (a runtime whose frames
        trace the reflections at half size without the occlusion never writes it, so never makes it). */
     uint32_t ssao_resolved_width;
@@ -1755,6 +1759,9 @@ void btbh_gpu_window_scene_submission_finished(
     /* (RFC 0014: and a second view's own maps.) */
     (void)memset(runtime->view_retained_shadow_ready, 0, sizeof(runtime->view_retained_shadow_ready));
     (void)memset(runtime->view_retained_shadow_active, 0, sizeof(runtime->view_retained_shadow_active));
+    /* (RFC 0021 phase 2: and the half-size reflections' history, which the dropped frame recorded as the next's to take:
+       its target the GPU never wrote.) */
+    runtime->ssr_half_history_views = 0u;
 }
 
 static void btbh_gpu_scene_cancel_submission(
@@ -15552,9 +15559,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             view_post_uniforms[view_index].ssr_controls[0] = 0.0f;
         }
     }
-    /* RFC 0021 phase 2 (since 0.22.0): the reflections' history is taken only by the frame right after the one that
-       wrote it. Every frame drops it here, and the half-size passes, below, take what it was and write it anew when they
-       run to the end: a frame without the flag or SSR, or one that stops on the way, leaves none for the next. */
+    /* RFC 0021 phase 2 (since 0.22.0): the reflections' history is taken only by the scene frame right after the one
+       that wrote it. Every scene frame drops it here, and the half-size passes, below, take what it was and write it
+       anew when they run to the end: a frame without the flag or SSR, or one that stops on the way, leaves none for the
+       next (nor does one dropped before it is submitted: btbh_gpu_window_scene_submission_finished). */
     const uint32_t ssr_history_views = runtime->ssr_half_history_views;
     runtime->ssr_half_history_views = 0u;
     /* Phases: opaque, transparent, and on frames that draw one, refraction (a transparent pass over a copy of
@@ -15833,9 +15841,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 return report->result;
             }
             /* The history: the filter reads the target the frame before wrote ([1] or [2]) and writes the other. Each
-               view takes its half's where that frame drew the same views on the same halves, the view isn't reset
-               (temporal_reset, BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET) and this isn't a render into a target (output_width
-               nonzero: a runtime of its own, which keeps none). */
+               view takes its half's where that frame drew the same views on the same halves at the same render size, the
+               view isn't reset (temporal_reset, BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET) and this isn't a render into a
+               target (output_width nonzero: a runtime of its own, which keeps none). */
             const bool keeps_history = output_width == 0u;
             const uint32_t history_read = runtime->ssr_half_history == 2u ? 2u : 1u;
             const uint32_t history_written = history_read == 2u ? 1u : 2u;
@@ -15849,7 +15857,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 const bool view_valid =
                     keeps_history &&
                     ssr_history_views == view_count &&
-                    runtime->ssr_half_history_valid[block_index] &&
+                    runtime->ssr_half_history_render_width == render_width &&
+                    runtime->ssr_half_history_render_height == render_height &&
                     post->temporal_reset == 0u &&
                     (views[block_index].flags & (uint32_t)BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET) == 0u &&
                     memcmp(
@@ -15865,7 +15874,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 block->history[0] = view_valid ? 1.0f : 0.0f;
                 block->history[1] = BTBH_GPU_SCENE_SSR_HISTORY_SHARE;
                 block->history[2] = BTBH_GPU_SCENE_SSR_HISTORY_CLAMP;
-                block->history[3] = 0.0f;
+                block->history[3] = view_valid ? runtime->ssr_half_previous_depth_range[block_index] : 0.0f;
             }
             /* The resolve's seven slots (production_ssao_resolve.frag.hlsl). The trace reads the hits' colour in slot 0
                and nothing in slot 5; the filter reads the trace in slot 5, the history in slot 0 and the classes in slot 3;
@@ -15986,15 +15995,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
                 return report->result;
             }
-            /* The history this frame leaves: its target, its views, each view's half and its view-projection as drawn
-               (the trace's block's: FSR 3's jitter in it). */
+            /* The history this frame leaves: its target, its views and render size, each view's half, its
+               view-projection as drawn (the trace's block's: FSR 3's jitter in it) and its depth range (an orthographic
+               one's: the length the shader's ssr_depth_range takes of the inverse's third column). */
             runtime->ssr_half_history = history_written;
             if (keeps_history) {
                 runtime->ssr_half_history_views = view_count;
+                runtime->ssr_half_history_render_width = render_width;
+                runtime->ssr_half_history_render_height = render_height;
                 for (uint32_t view_index = 0u; view_index < view_count && view_index < BTBH_GPU_SCENE_MAX_VIEWS;
                      ++view_index) {
                     const uint32_t slot = views_clipped ? 1u + view_index : 0u;
-                    runtime->ssr_half_history_valid[view_index] = true;
+                    const float *inverse = ssr_half_uniforms[slot].inverse_view_projection;
+                    runtime->ssr_half_previous_depth_range[view_index] =
+                        sqrtf(inverse[8] * inverse[8] + inverse[9] * inverse[9] + inverse[10] * inverse[10]);
                     (void)memcpy(
                         runtime->ssr_half_history_planes[view_index],
                         view_frames[view_index].uv_plane,

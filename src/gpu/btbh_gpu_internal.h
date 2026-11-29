@@ -927,7 +927,7 @@ typedef enum BTBHGPUCostStep {
                                                             without reflections, SSR off) */
     BTBH_GPU_COST_STEP_SSR = 1,                          /* ssao: the lighting resolve with the reflections; with
                                                             BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION (RFC 0021) the
-                                                            half-size reflections' trace, denoise and upsample, after
+                                                            half-size reflections' trace, filter and upsample, after
                                                             the resolve where the SSAO runs it */
     BTBH_GPU_COST_STEP_BLOOM = 2,                        /* post: its downsample and upsample levels */
     BTBH_GPU_COST_STEP_COMPOSITE = 3,                    /* post: the HDR composite (fog, bloom, vignette) */

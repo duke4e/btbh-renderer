@@ -21,17 +21,20 @@ regenerate for the new macro.
 #### Added
 - **The temporal filter** (`production_ssr_temporal.frag`, `production_ssao_resolve.frag.hlsl` with `BTBH_SSR_PASS` 2,
   in 0.20.0's denoise's place): each traced half-size texel takes the denoise's 3 x 3 (tent, depth within 2 %, class),
-  each tap also weighed by `1 / (1 + luma)` so that one ray's bright hit doesn't spread; then, with a history, the
-  block's centre at its plane depth is reprojected with the frame before's view-projection as drawn (FSR 3's jitter
-  in it), the history's four texels there count where they traced, lie on the view's own half, are finite (tested on
-  their bits) and hold a plane depth within 3 % plus 0.05 of the point's then; their mean, clamped to the 3 x 3's YCoCg
-  mean plus or minus one deviation, keeps 7/8 of the result (less where only part of the four count). Fixed (RFC 0021
-  phase 2's decision 3): no knob.
+  each tap also weighed by `1 / (1 + luma)` so that one ray's bright hit doesn't spread, and a tap whose colour isn't
+  finite (tested on its bits) left out; then, with a history, the block's centre at its plane depth is reprojected with
+  the frame before's view-projection as drawn (FSR 3's jitter in it), the history's four texels there count where they
+  traced, lie on the view's own half, are finite and hold a plane depth within 3 % plus 0.05 of the point's then (under
+  an orthographic view, in that frame's depth range); their mean, clamped to the 3 x 3's YCoCg mean plus or minus one
+  deviation, keeps 7/8 of the result (less where only part of the four count). Fixed (RFC 0021 phase 2's decision 3):
+  no knob.
 - **The history:** two half-size RGBA16F targets written by turns (one more than 0.20.0's). Each view takes its half's
-  where the frame before drew the same views on the same halves and ran the passes to the end; it starts anew on
-  `temporal_reset`, on a view's `BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET` (its half alone), with any upscaler; at a new render
-  size; after a frame without the flag or without SSR. Renders into targets (`render_to_target`, target views) run in a
-  runtime of their own: they neither read nor write the window's history, and keep none of their own.
+  where the scene frame before drew the same views on the same halves at the same render size and ran the passes to
+  the end; it starts anew on `temporal_reset`, on a view's `BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET` (its half alone), with
+  any upscaler; at a new render size (also one whose half is the same); after a scene frame without the flag or without
+  SSR; and after a frame dropped before it was submitted. Canvas-only frames leave it. Renders into targets
+  (`render_to_target`, target views) run in a runtime of their own: they neither read nor write the window's history,
+  and keep none of their own.
 - **The class target:** the trace writes each block's class (its averaged, snapped normal, itself, in RGBA16F) beside
   its colour, a second colour target of its pass; the filter and the upsample read it (the upsample's four in three
   gathers) instead of reading the render-size normals at the blocks' corners, normalizing and snapping them: the
@@ -40,7 +43,9 @@ regenerate for the new macro.
 - **Tests:** `btbh_gpu_scene_ssr_half_smoke` checks the history in play and each reset path to the byte, renders into
   targets leaving it alone, no history tap across the line of a moving split, trails, NaN and infinite history texels,
   the resolve's target not made, and the sparkle under FSR 3 against full resolution's (each fails on a mutant filter:
-  no history, no view test, no clamp, no finite test); `BTBH_SSR_HALF_SMOKE_ONLY` runs those alone. The frame bench's
+  no history, no view test, no clamp, no finite test); and, from the branch's independent review, a dropped frame, a
+  new render size with the same half size, an orthographic view's changed depth range and infinite colours in the
+  scene; `BTBH_SSR_HALF_SMOKE_ONLY` runs those alone. The frame bench's
   RFC 0021 phase 2 scene (`+kaiju +night +rain +close +pan`), its dump sequences (`BTBH_FRAME_BENCH_DUMP_SEQ`, `_CROP`),
   and `tools/frame_bench_flicker.py`, the sparkle measure.
 
@@ -60,8 +65,9 @@ regenerate for the new macro.
     with the flag and SSR and no occlusion (the SSAO or the cascades' contact AO), which never writes it, so v2's
     setting holds 14.7 MB less than with 0.20.0. A frame that needs it makes it (named by the lazy creation log); a
     frame without the flag makes it where 0.20.0 did.
-- `temporal_reset` and `BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET` also reset the half-size reflections' history (the view flag
-  meant nothing before: RFC 0014 reserved it for FSR 3 over two views).
+- `temporal_reset` and `BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET` also reset the half-size reflections' history, beside what
+  they reset already: `temporal_reset` FSR 3's and the volumes' histories, the view flag the view's volume history
+  (since 0.19.0).
 - `btbh_gpu_window_scene_ssr_half_textures` (internal, the smokes') gives the four half-size targets and which history
   the last frame wrote; `btbh_gpu_window_scene_ssao_resolved_texture` is new.
 

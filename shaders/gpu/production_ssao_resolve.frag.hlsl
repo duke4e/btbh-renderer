@@ -67,7 +67,8 @@ cbuffer PostUniforms : register(b0, space3)
 #if BTBH_SSR_PASS == 2
     // RFC 0021 phase 2 (since 0.22.0), the temporal filter's own (its block alone is 352 bytes): the view-projection
     // (with FSR 3's jitter, as drawn) of the frame that wrote the history; ssr_history x 1 when the view's history is
-    // valid (0: this frame's value alone), y the share of this frame (1/8), z the clamp's width in deviations (1), w 0.
+    // valid (0: this frame's value alone), y the share of this frame (1/8), z the clamp's width in deviations (1), w
+    // that frame's depth range under an orthographic view (the history's plane depths are in it).
     float4x4 previous_view_projection;
     float4 ssr_history;
 #endif
@@ -1101,17 +1102,25 @@ float3 ssr_from_ycocg(float3 c)
     return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
+// Whether a colour holds no NaN or infinity, tested on its bits (no fast math folds an integer test).
+bool ssr_finite(float3 c)
+{
+    return all((asuint(c) & 0x7f800000u) != 0x7f800000u);
+}
+
 // One traced texel. This frame's value: the 3 x 3 texels round it under a tent (1, 1/2, 1/4), each weighted by how near
 // its depth lies to the texel's (saturate(1 - |difference| / (2 % of the depth + 0.02))), by their blocks' classes
 // (ssr_class_weight) and by 1 / (1 + its luma), so that one ray's bright hit doesn't spread over its neighbours at full
-// strength; skipping texels that traced nothing, lie past the frame's edge, or (RFC 0014) lie on the other view's half or
-// in the band by the line. The same taps' weighted mean and deviation in YCoCg (without the luma weight) bound the
+// strength; skipping texels that traced nothing or hold a colour that isn't finite (a hit on an infinite or NaN colour
+// in the scene: such a tap would spoil the sum), lie past the frame's edge, or (RFC 0014) lie on the other view's half
+// or in the band by the line. The same taps' weighted mean and deviation in YCoCg (without the luma weight) bound the
 // history. With a valid history (ssr_history.x), the block's centre at its plane depth is unprojected with this frame's
-// inverse view-projection and projected with the previous frame's (both as drawn, FSR 3's jitter in them); the history's
-// four texels round that point weigh bilinearly where they traced, lie on the view's own half and hold a plane depth
-// within 3 % plus 0.05 of the point's depth then; their mean, clamped to the mean plus or minus ssr_history.z deviations,
-// takes 1 - ssr_history.y of the result, less where only part of the four count (none: this frame's value alone). a is
-// this frame's plane depth; a texel that traced nothing writes the clear (it keeps no history).
+// inverse view-projection and projected with the previous frame's (both as drawn, FSR 3's jitter in them); the
+// history's four texels round that point weigh bilinearly where they traced, lie on the view's own half and hold a
+// plane depth within 3 % plus 0.05 of the point's depth then; their mean, clamped to the mean plus or minus
+// ssr_history.z deviations, takes 1 - ssr_history.y of the result, less where only part of the four count (none: this
+// frame's value alone). a is this frame's plane depth; a texel that traced nothing writes the clear (it keeps no
+// history).
 float4 main(FragmentInput input) : SV_Target0
 {
     uint width;
@@ -1148,7 +1157,7 @@ float4 main(FragmentInput input) : SV_Target0
             continue;
         }
         const float4 tap = index == 4 ? centre : reflection_texture.SampleLevel(reflection_sampler, at_uv, 0.0f);
-        if (!ssr_traced(tap.a))
+        if (!ssr_traced(tap.a) || !ssr_finite(tap.rgb))
         {
             continue;
         }
@@ -1164,7 +1173,8 @@ float4 main(FragmentInput input) : SV_Target0
         second_moment += ycocg * ycocg * weight;
         moment_weight += weight;
     }
-    const float3 value = weight_sum > 0.0f ? sum / weight_sum : centre.rgb;
+    const float3 value =
+        weight_sum > 0.0f ? sum / weight_sum : ssr_finite(centre.rgb) ? centre.rgb : float3(0.0f, 0.0f, 0.0f);
     float3 result = value;
     if (ssr_history.x > 0.5f && moment_weight > 0.0f)
     {
@@ -1188,8 +1198,9 @@ float4 main(FragmentInput input) : SV_Target0
         if (previous_clip.w > 0.0001f)
         {
             const float2 previous_uv = clip_to_uv(previous_clip);
+            // (Under an orthographic view, in the depth range the history's plane depths were taken in.)
             const float previous_depth = ssr_orthographic()
-                ? previous_clip.z / previous_clip.w * ssr_depth_range()
+                ? previous_clip.z / previous_clip.w * ssr_history.w
                 : previous_clip.w;
             // (In texels: texel t's centre lies at render pixel 2t + 1.)
             const float2 at = previous_uv / (2.0f * inverse_resolution) - 0.5f;
@@ -1212,9 +1223,9 @@ float4 main(FragmentInput input) : SV_Target0
                     continue;
                 }
                 const float4 earlier = ssr_history_texture.SampleLevel(ssr_history_sampler, h_uv, 0.0f);
-                // (A history texel counts only where its colour is finite too, tested on its bits: no NaN or
-                // infinity carries over, whatever a backend's fast math assumes.)
-                if (!ssr_traced(earlier.a) || any((asuint(earlier.rgb) & 0x7f800000u) == 0x7f800000u) ||
+                // (A history texel counts only where its colour is finite too: no NaN or infinity carries over,
+                // whatever a backend's fast math assumes.)
+                if (!ssr_traced(earlier.a) || !ssr_finite(earlier.rgb) ||
                     abs(-earlier.a - previous_depth) > history_tolerance)
                 {
                     continue;
