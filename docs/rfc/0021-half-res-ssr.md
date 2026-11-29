@@ -1,7 +1,9 @@
 # RFC 0021: Half-resolution screen-space reflections: the trace at half the render size, evened out, and taken up by depth and normal over the scene
 
 - **Status:** Accepted (2026-11-28): v2 took the recommendation on all 11 questions ("Decisions (v2, 2026-11-28)"
-  at the end). For the release after 0.19.1, before RFC 0016 and RFC 0011 phase 2.
+  at the end). For the release after 0.19.1, before RFC 0016 and RFC 0011 phase 2. Phase 1 implemented on
+  `feature/0.20.0-half-res-ssr` (from `release/0.19.1`) for 0.20.0, not yet released; where it departs from this text,
+  see "Phase 1 as built" (the end).
 - **Requested by:** Be The Bullet Hell v2. Its perf round of 2026-11-27 (`v2/docs/perf-2026-11-27.md:330`, item 3:
   "Trace SSR at half resolution with a depth-aware upscale ... -1 to -1.5 ms at 4K", for SSR and HBAO together) and
   its coordinator's handoff (`v2/docs/handoff-2026-11-25.md:16`: "Next at the renderer: 0.19.1 ..., then half-res SSR")
@@ -609,3 +611,92 @@ phase 2.
 9. **The cost log:** all three passes in `ssr`, so `ssr_ms` keeps its meaning.
 10. **Thin things in the reflection:** accepted; v2 looks at lamp posts in puddles.
 11. **The order:** the release after 0.19.1, about 6 days.
+
+## Phase 1 as built (feature/0.20.0-half-res-ssr)
+
+Built on `feature/0.20.0-half-res-ssr` from `release/0.19.1` (`20a5aec3`) for 0.20.0, not yet released. The flag, the
+three passes, the prewarm, the cost step, the views and the refusals are as proposed; where the implementation departs
+from the text above, and why:
+
+1. **The depth test is a plane's on both sides.** The trace stores, for its texel, the view depth at which the
+   camera's ray through the block's centre meets the traced pixel's plane (not the traced pixel's own depth), and a
+   pixel compares it with its own plane at the same point. Coplanar surfaces then agree to the depth target's and the
+   half floats' rounding whatever their slope, so the tolerance is 0.4 % of the depth plus 0.02 under a tent (nothing
+   from twice that) instead of 1 % plus 0.02 under an exponential, and an exponential never reaches zero (item 4). A
+   plane's reciprocal view depth is affine on the screen: one matrix-vector product a pixel and two multiply-adds a
+   texel, the size table's "cheaper weights" (the experiment worked out four ray-plane meetings, each three
+   matrix-vector products).
+2. **The normal weight is a class weight, on block-averaged normals.** The text's `(flat(n_t) . flat(n_p))^8` compared
+   each texel's block-averaged normal with the pixel's own. Measured on the frame bench once nothing bled (item 4), it
+   left 10.5 % of the strongly reflecting pixels without a reflection at the Deck preset and 1.3 % at 4K High: a wall's
+   flat normal keeps the heading its normal map gives it pixel by pixel, and `^8` parts headings 25 degrees apart. As
+   built every block has a class, its averaged and snapped normal (`ssr_block_normal`), and texels weigh by how far
+   their classes' heights lie apart (`saturate((0.6 - |y_a - y_b|) / 0.3)`): the ground, walls and ceilings part where
+   they meet (where their planes agree), two walls part by their planes. The denoise weighs by class too.
+3. **Who has which class.** A pixel takes its block's class (for its plane and its weights), but its own flat normal
+   where that is of another class: at a wall's foot a block straddling it averages to the ground's class, and the
+   wall's pixels in it would take the street's rays. The trace takes the first pixel of the block's class, else the
+   first of another, so the ray the street's pixels take there is the street's. (The smoke's contact test fails without
+   either: the wall's last 3 pixels above the street took the street's red in 280 of 1005 columns' pixels.)
+4. **No bleeding means a fade, not a cliff.** The experiment's weights had a `1e-6` floor, so a pixel that no texel
+   matched took its neighbours' average at full strength: it bled, which decision 8 rules out. As built a texel that
+   doesn't match weighs nothing, and the result is the weighted sum over `max(sum of the weights, 1/16)`: a sixteenth (a
+   corner texel's least bilinear share) takes a texel whole, less fades it, none discards. Holes therefore count more
+   than the experiment's (which counted the bled pixels as filled): 0.0-0.3 % of the strongly reflecting pixels on the
+   smoke's street (wet paving, water, ice, glass), 1.7 % on the frame bench at 4K High and 7 % at the Deck preset, whose
+   walls carry a normal map of random noise (each texel tilted at random) that flips pixels' classes. The experiment's
+   design measured on the same frames: 1.0 % and 4.5 %.
+5. **"Nothing traced" is the targets' clear.** a holds minus the depth, and 1 (the full-screen pass's clear) where the
+   block traced nothing, so texels outside a target view's rect, which the scissor leaves cleared, read as untraced.
+6. **The pixels within 3/8 of a render pixel of the line between views take no reflection.** Both views draw them (the
+   band of 0.16.0) and the upsample blends, so each view's would add up. None lie there on a line along pixel edges
+   (v2's split at the frame's middle); on a line through pixel centres one column does.
+7. **The march is a copy** in the trace (`ssr_trace_ray`): sharing it with `screen_space_reflection` gave the resolve
+   the same MSL but SPIR-V with its constants in another order (63 instructions renumbered). The resolve's text keeps its
+   `main` and the occlusion's helpers under `#if BTBH_SSR_PASS == 0`, and the three passes sit at its end: three new
+   files (the wrappers), no new include.
+8. **The trace's candidates also pass the ray's gate** (not straight back to the camera, not grazing): a block whose
+   first glossy pixel's ray is degenerate traces the next.
+9. **The frame bench's split** runs SMAA medium (1), as v2's split does; the experiment set 2 (high). The reflections'
+   times don't depend on it. Its dump (`BTBH_FRAME_BENCH_DUMP`) is built only in the build tree
+   (`BTBH_FRAME_BENCH_INTERNAL`), so the bench still builds against an older release's header.
+10. **The flags smoke's unknown post bit** moves to bit 5; the identity runs' third way is `BTBH_SMOKE_SSR_HALF=1` (the
+    flag on every present with SSR off).
+11. **The cost, measured** (the frame bench on this PC's RTX 3070 Ti, Vulkan, under the perf lock with no game running,
+    01:06-01:12 on 2026-11-29; four windows interleaved over 40 rounds of 8 frames: no SSR, SSR with nothing glossy
+    enough, today's, the flag; the `ssr` step of about 60 pass frames a window, medians with the 10th-90th percentiles;
+    the frame's paired difference against no SSR):
+
+    | Setting | `ssr` today | **`ssr` with the flag** | Saved | RFC 0021's estimate | Frame, today / flag minus no SSR |
+    | --- | --- | --- | --- | --- | --- |
+    | 4K High (2560 x 1440, FSR 3 to 3840 x 2160), one view | 0.885 (0.864-0.922) | **0.499** (0.483-0.512) | -0.386 (44 %) | 0.498 | +0.883 / +0.486 |
+    | 4K High, split (FSR 1, SMAA medium) | 0.779 (0.758-0.825) | **0.469** (0.442-0.487) | -0.310 (40 %) | 0.450 | +0.780 / +0.448 |
+    | Native 4K (3840 x 2160, FSR 3 at scale 1), one view | 1.938 (1.853-2.009) | **1.025** (0.966-1.061) | -0.913 (47 %) | 1.023 | +1.916 / +0.992 |
+    | Native 4K, split (SMAA medium) | 1.722 (1.613-1.821) | **0.963** (0.912-0.987) | -0.759 (44 %) | about 0.93 | +1.741 / +0.955 |
+    | 1440p (2560 x 1440, SMAA medium), one view | 0.811 (0.784-0.856) | **0.481** (0.464-0.506) | -0.330 (41 %) | about 0.48 | +0.802 / +0.487 |
+    | 1440p, split | 0.771 (0.750-0.810) | **0.463** (0.445-0.486) | -0.308 (40 %) | about 0.45 | +0.790 / +0.458 |
+    | Deck preset (960 x 600, FSR 1 to 1280 x 800), one view | 0.157 (0.147-0.174) | **0.117** (0.107-0.135) | -0.040 (25 %) | 0.116 | +0.168 / +0.120 |
+    | Deck preset, split | 0.153 (0.139-0.169) | **0.114** (0.100-0.131) | -0.039 (25 %) | about 0.10 | +0.164 / +0.117 |
+    | 4K High, rain | 1.056 (1.039-1.072) | **0.703** (0.669-0.734) | -0.353 (33 %) | 0.685 | +1.049 / +0.687 |
+    | 4K High split, rain | 0.916 (0.895-0.941) | **0.617** (0.605-0.639) | -0.299 (33 %) | about 0.61 | +0.923 / +0.615 |
+    | Deck preset, rain | 0.211 (0.199-0.217) | **0.146** (0.130-0.169) | -0.065 (31 %) | about 0.14 | +0.216 / +0.153 |
+    | 4K High, matte walls in the rain | 1.029 (1.011-1.073) | **0.649** (0.636-0.682) | -0.380 (37 %) | about 0.69 | +1.019 / +0.623 |
+    | Native 4K, matte walls in the rain | 2.380 (2.199-2.485) | **1.367** (1.330-1.407) | -1.013 (43 %) | about 1.36 | +2.407 / +1.352 |
+
+    The phase 1 estimate holds: 0.50 ms against 0.89 at 4K High (44 % off), 1.03 against 1.94 at native 4K (47 %), a
+    quarter off at the Deck preset, a third in the rain. The frame moves by as much as the step. v2's own 0.70 ms at 4K
+    High would come to about 0.39-0.47 (the bench's dry and rain ratios).
+12. **The look and FSR 3's shimmer** (the frame bench's 4K High, its matte walls in the rain, still camera, the last two
+    of 40 frames): the reflection term after a 6 x 6 blur is within 2.7 levels of today's on average (4.8 % of the blocks
+    off by more than 8, 0.2 % by more than 16), 98 % of its brightness; frame to frame over the reflecting pixels:
+
+    | | Mean change (levels) | 99th percentile | Over 8 levels |
+    | --- | --- | --- | --- |
+    | No SSR | 0.27 | 2.0 | 0.03 % |
+    | Today | 0.53 | 3.2 | 0.18 % |
+    | **The flag** | **0.56** | **7.0** | **0.83 %** |
+
+    With the noisy walls: today 0.22 %, the flag 1.30 %. One pair of frames is a noisy measure: in a second run with
+    the experiment's design beside it (its weights' floor, no classes) the flag gave 0.95 % and the experiment's design
+    1.02 % (today 0.28 %). The smoke's street over 10 pairs: no SSR 0.02 %, today 0.05 %, the flag 0.15 % (mean change
+    0.19 both). v2 judges it by eye (decision 5).

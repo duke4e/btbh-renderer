@@ -1921,20 +1921,23 @@ enum {
      * distortion. */
     BTBH_GPU_SCENE_POST_DISTORTION = 1u << 3,
     /* Screen-space reflections traced at half the render size each way (RFC 0021, since 0.20.0, asked for by Be The
-     * Bullet Hell v2): a quarter of the rays, about 40 % off the reflections' cost at a 2560 x 1440 or 3840 x 2160
-     * render (a third at the Steam Deck preset's), for reflections half as sharp.
+     * Bullet Hell v2): a quarter of the rays, for reflections half as sharp. In the frame bench's city they cost
+     * 40-47 % less at a 2560 x 1440 or 3840 x 2160 render (0.89 to 0.50 ms at Be The Bullet Hell v2's 4K High on an
+     * RTX 3070 Ti), a third less in its rain, a quarter less at the Steam Deck preset's 960 x 600.
      * - The trace: one ray for each 2 x 2 block of render pixels, from the first of its pixels that reflects (in the
-     *   fixed order top left, bottom right, top right, bottom left, the same every frame), with today's march, hit
-     *   test, BTBH_GPU_SCENE_POST_SSR_FACING_HITS, blur and fades against the full-resolution depth. Then a small
-     *   depth- and normal-weighted blur of the half-size result.
+     *   fixed order top left, bottom right, top right, bottom left, the same every frame; one of the block's class
+     *   first, the ground or a wall), with today's march, hit test, BTBH_GPU_SCENE_POST_SSR_FACING_HITS, blur and fades
+     *   against the full-resolution depth. Then a small depth- and class-weighted blur of the half-size result.
      * - Every pixel that reflects takes it from the four half-size texels round it, weighted by how near each lies to
-     *   the pixel's own surface (its depth along the pixel's flat plane, the ground or a wall) and by how alike their
-     *   flat normals are, with its own gate (roughness, unlit, the background), Fresnel, intensity and roughness fade:
-     *   glass panes, puddles and ice cracks keep their full-resolution edges. A pixel that no texel matches (a thin
-     *   surface amid others) takes no reflection rather than a neighbour's: nothing bleeds across a silhouette.
+     *   the pixel's own surface (where the pixel's flat plane, the ground's or a wall's, meets the camera's ray through
+     *   the texel) and by class (the ground, walls and ceilings keep apart where they meet), with its own gate
+     *   (roughness, unlit, the background), Fresnel, intensity and roughness fade: glass panes, puddles and ice cracks
+     *   keep their full-resolution edges. A pixel that no texel matches (a thin surface amid others) takes no
+     *   reflection rather than a neighbour's: nothing bleeds across a silhouette or a wall's foot.
      * - It adds nothing to FSR 3's reactive mask (as the reflections never did). Under FSR 3's jitter a still frame's
-     *   reflections flicker a little more than at full resolution (RFC 0021's measure: 0.55 % of the reflecting
-     *   pixels change by more than 8 levels frame to frame, against 0.13 %; their mean change is today's).
+     *   reflections flicker a little more than at full resolution, as RFC 0021 measured (the frame bench's rain at 4K
+     *   High: 0.8 % of the reflecting pixels change by more than 8 levels frame to frame, against 0.2 % at full
+     *   resolution; their mean change is about today's).
      * - Without SSR (ssr_intensity, ssr_max_roughness or ssr_max_distance 0) it changes nothing, to the byte.
      * - The SSAO's resolve (production_ssao_resolve.frag) then runs only with the SSAO (ssao_enabled 1, or the
      *   cascades' contact AO): it lays the occlusion and marches nothing, and the reflections are added over its

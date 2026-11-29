@@ -6,6 +6,108 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.20.0: half-resolution SSR (RFC 0021)
+
+On `feature/0.20.0-half-res-ssr` (from `release/0.19.1`, with RFC 0021 accepted), asked for by Be The Bullet Hell v2.
+Opt-in: a frame without the new post flag runs the passes and pipelines it ran and draws the same image, to the byte;
+no struct changes size (the flag is bit 4 of `BTBHGPUScenePost.flags`). Rust bindings: regenerate for the new constant
+and macro, and take the three new shaders from `CMakeLists.txt`'s list.
+
+#### Added
+- **`BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION`** (post bit 4, `BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION`): the screen-space
+  reflections traced at half the render size each way, in three passes of their own instead of the SSAO's resolve:
+  - the trace (`production_ssr_trace.frag`) into an RGBA16F target of ceil(W / 2) x ceil(H / 2): one ray for each
+    2 x 2 block, from the first of its pixels that passes today's gate in the fixed order top left, bottom right, top
+    right, bottom left (the same every frame), one of the block's class first (its averaged, snapped normal: the
+    ground or a wall); today's march, hit test, `SSR_FACING_HITS`, blur and the ray's fades (the screen's edge, the
+    march's end, 0.16.1's fade by the line between views) against the full-resolution depth;
+  - the denoise (`production_ssr_denoise.frag`) at that size: each traced texel takes the 3 x 3 round it under a
+    tent, weighted by depth (2 %) and class;
+  - the upsample (`production_ssr_upsample.frag`) drawn over the opaque scene with the HBAO resolve's blend: each
+    pixel that passes its own gate takes the four texels round it, weighted bilinearly, by the depth where its own
+    surface's plane meets the camera's ray through each texel's centre (within 0.4 % of the depth plus 0.02, a tent)
+    and by class (the ground, walls and ceilings keep apart where their planes meet), with its own Fresnel, intensity
+    and roughness fade. A pixel that no texel matches takes no reflection (nothing bleeds across a silhouette).
+  - The three are `production_ssao_resolve.frag.hlsl` with `BTBH_SSR_PASS` 1, 2 and 3; the resolve's own compiled
+    bytes are unchanged.
+- With the SSAO (`ssao_enabled` 1, or the cascades' contact AO) the resolve still runs, laying the occlusion with no
+  march, and the reflections are added over its result; otherwise it doesn't run. Scene views: each view traces and
+  takes up its own half (no read crosses the line; 0.16.1's fade stays; the pixels within 3/8 of a render pixel of the
+  line, which both views draw, take none). Renders into targets and target views take it at their render size. The
+  cost log's pass frames time the three passes in `ssr_ms` (with that resolve where it runs), and the `ssao` group
+  holds them. Nothing reactive for FSR 3.
+- **The prewarm** (`_prewarm`, `_prewarm_views`, `_prewarm_render_to_target` and its `_view` form) with the flag and SSR
+  in its post also makes the three pipelines (their clipped forms for views) and the two half-size targets (14.7 MB
+  at a 2560 x 1440 render, 2.3 MB at 960 x 600); the lazy creation log names them as the prewarm's. Without the flag
+  nothing of it is ever made.
+- **Refusals:** a frame with the flag and SSR, or such a prewarm, without one of the three shaders beside the post
+  fragment shader fails with `BTBH_GPU_INVALID_ARGUMENT` naming the file (one view and views). A renderer before 0.20.0
+  refuses the flag (an unknown bit).
+- **`btbh_gpu_scene_ssr_half_smoke`** (in `check.ps1`), and `BTBH_SMOKE_SSR_HALF=1` for the smokes' presents (the flag
+  on every present with SSR off, which must draw byte for byte as without it).
+- **The frame bench** gains RFC 0021's options: `+ssr` (v2's reflections), `+floor`, `+half` (the flag), `+glass`,
+  `+wet`, `+smooth`, `+split`; the presets `native4k` and `1440p`; and in the build tree `BTBH_FRAME_BENCH_DUMP=<dir>`
+  (each window's last two frames, for FSR 3's frame-to-frame change).
+
+#### Changed
+- The flags smoke's unknown post bit moves from bit 4 (now this flag) to bit 5.
+- Where RFC 0021's text departs from what was built (the plane-depth test, the class weight on block-averaged
+  normals, the fade where no texel matches, the "nothing traced" mark), see its "Phase 1 as built".
+
+#### Known
+- **Not run on Metal:** the shaders build to MSL (the trace gathers the depth target as a `texture2d<float>`, as the
+  resolve samples it); the Mac session's `check.sh` and smoke are to run them.
+- **FSR 3's shimmer** on a still frame is above full resolution's, as RFC 0021 measured: v2 judges it by eye (decision
+  5); the temporal filter is phase 2.
+- **Holes:** a reflecting pixel that no texel matches takes none: about 0.3 % of the strongly reflecting pixels on the
+  smoke's street (glass; none on wet paving, water or ice), 1.7 % on the frame bench at 4K High and 7 % at the Deck
+  preset, whose walls carry a normal map of random noise that turns each texel's class at random.
+- **Thin reflected things** (poles, railings) are found by a quarter of the rays and may break up (decision 10).
+- `ssao_resolved_texture` is still made with the scene's targets though a frame with the flag and no SSAO doesn't
+  write it (phase 2 can skip it: 29.5 MB at a 2560 x 1440 render).
+
+#### Measured
+On `feature/0.20.0-half-res-ssr` (Windows, Vulkan, RTX 3070 Ti):
+- **Checks:** `check.ps1` 56/56 (the 55 and `btbh_gpu_scene_ssr_half_smoke`; 108 shaders, SPIR-V and MSL) and the Swift
+  suite 306 tests (2 skipped, 0 failures).
+- **Shader bytes:** against 0.19.1's build (`20a5aec3`), the 105 shaders built before compile to the same SPIR-V, MSL
+  and reflection JSON (the resolve's included), but for the three FSR 3 MSL files whose bytes differ in every build;
+  the three new ones are added.
+- **Identity** against 0.19.1's images in the four modes (plain, shared meshes, no runs, run verify): 421 images a
+  mode, 0 px different, 0 run-verify mismatches; the same through `present_views` with one view; plain and verify with
+  the cost log and its pass frames (54 frame lines and 8 pass frames each, as before); plain and verify with
+  `BTBH_SMOKE_SSR_HALF=1` (the flag on every present with SSR off). The views smoke passes in the four modes, and so
+  do the HDR, distortion, cover and volumes smokes.
+- **The smoke:** the flag with SSR off is the frame without it, to the byte (one view, two views, HBAO, SSAO, FSR 3),
+  and makes no target; with nothing glossy enough the frame is the full-resolution one, to the byte. Against the
+  full-resolution reference (512 x 512): 99.7 % of the floor's reflecting pixels within 8 levels (median 2, 99th
+  percentile 5), its 4 x 4 blocks 1.84 levels off on average, the term's sum 1.006 of the reference's; 0 of 15,250
+  rough pixels take a reflection, the glossy cells' 1,681 edge pixels 99.8 % within 8 levels; the one-pixel line's 106
+  reflecting pixels all reflect; at the wall's foot no pixel takes the other surface's colour (0 of 1,008 and 0 of
+  1,005; the floor keeps 99 % of the reference's red, the wall 98 % of its blue); the split line, upright through pixel
+  centres and at 30 degrees: 0 pixels take the other view's colour. The street: wet paving, water, still ice and glass
+  0.99-1.01 of the reference's brightness, 4 x 4 blocks 1.0-2.3 levels off, holes 0-0.25 %; the ice's cracks 98 % at 3
+  levels or less where the reference has none. FSR 3 at 4K High (still, 10 pairs of frames): no SSR / today / the flag
+  0.02 / 0.05 / 0.15 % of the reflecting pixels change by more than 8 levels, mean 0.13 / 0.19 / 0.19; finite targets
+  through a pan; the reactive mask unchanged.
+- **The cost** (the frame bench, 40 rounds of 8 frames, four windows interleaved, under the perf lock with no game
+  running; the `ssr` step's median, today against the flag):
+
+  | ms | One view | Split | Rain, one view |
+  | --- | --- | --- | --- |
+  | 4K High (2560 x 1440, FSR 3 to 4K) | 0.885 to **0.499** (-44 %) | 0.779 to 0.469 (-40 %) | 1.056 to 0.703 (-33 %) |
+  | Native 4K (FSR 3 at scale 1) | 1.938 to **1.025** (-47 %) | 1.722 to 0.963 (-44 %) | 2.380 to 1.367 (-43 %) * |
+  | 1440p (native, SMAA) | 0.811 to 0.481 (-41 %) | 0.771 to 0.463 (-40 %) | |
+  | Deck preset (960 x 600, FSR 1) | 0.157 to 0.117 (-25 %) | 0.153 to 0.114 (-25 %) | 0.211 to 0.146 (-31 %) |
+
+  (* matte walls in the rain.)
+
+  The frame moves by as much (paired: +0.883 to +0.486 ms over no SSR at 4K High). RFC 0021's phase 1 estimate was
+  0.498 at 4K High and 1.023 at native 4K. See its "Phase 1 as built", 11.
+- **The look** (the bench's 4K High, matte walls in the rain, still): the reflection term after a 6 x 6 blur 2.7 levels
+  off today's on average, 98 % of its brightness; FSR 3's frame-to-frame change over 8 levels 0.83 % of the reflecting
+  pixels against 0.18 % today (one pair of frames; with the noisy walls 1.30 % against 0.22 %).
+
 From v2's tests of 0.17.0 and 0.18.0, on `feature/0.19.1-small-asks` (from `release/0.19.0`), and of 0.19.0's volumes,
 on `feature/0.19.1-empty-volumes` (from the small asks), with v2's volume asks after 0.19.0's release (the global
 medium's start and ramp, fields by height, a field's light scale, the `IN_VOLUMES` prewarm). All additive and opt-in but
