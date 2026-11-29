@@ -1524,6 +1524,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_cover_smoke COMMAND btbh_gpu_scene_cover_smoke)
         set_tests_properties(btbh_gpu_scene_cover_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Half-resolution reflections (RFC 0021, since 0.20.0): identity at zero, the upsample against the full-resolution
+        # reference (the gate, a one-pixel line, the contact, silhouettes), the split line, the street's surfaces (wet
+        # paving, water, still ice, glass), the SSAO path, odd sizes, renders into targets, FSR 3's still and pan, the
+        # prewarm and the missing shaders' refusals; see the file.
+        add_executable(btbh_gpu_scene_ssr_half_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_ssr_half_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_ssr_half_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_ssr_half_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_ssr_half_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_ssr_half_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_ssr_half_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_ssr_half_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_ssr_half_smoke COMMAND btbh_gpu_scene_ssr_half_smoke)
+        set_tests_properties(btbh_gpu_scene_ssr_half_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke

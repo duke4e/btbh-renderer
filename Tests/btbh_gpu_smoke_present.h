@@ -10,7 +10,11 @@
  * From 0.18.0, BTBH_SMOKE_COVER=1 sets a cover whose two layers lay nothing (amount 0, every other field set) and
  * BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 on every batch that may take it (RFC 0020; not a lit particle, a refracting batch
  * or one the fast unlit shader draws; up to SMOKE_COVER_BATCHES batches, none past that): the frames must stay byte for
- * byte as without them. Before 0.18.0 (no BTBH_GPU_SCENE_HAS_COVER) it does nothing. */
+ * byte as without them. Before 0.18.0 (no BTBH_GPU_SCENE_HAS_COVER) it does nothing.
+ * From 0.20.0, BTBH_SMOKE_SSR_HALF=1 sets BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION in the post of every present whose
+ * screen-space reflections are off (ssr_intensity, ssr_max_roughness or ssr_max_distance 0; RFC 0021): the frames must
+ * stay byte for byte as without it. A present with reflections keeps its post. Before 0.20.0 (no
+ * BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION) it does nothing. */
 #ifndef BTBH_GPU_SMOKE_PRESENT_H
 #define BTBH_GPU_SMOKE_PRESENT_H
 
@@ -125,6 +129,16 @@ static inline BTBHGPUResult smoke_present_instances(
 #endif
 #if defined(BTBH_GPU_SCENE_HAS_COVER)
     batches = smoke_cover_batches(window, batches, batch_count);
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION)
+    BTBHGPUScenePost ssr_half_post;
+    const char *ssr_half = SDL_getenv("BTBH_SMOKE_SSR_HALF");
+    if (ssr_half != NULL && ssr_half[0] == '1' && post != NULL &&
+        !(post->ssr_intensity > 0.0f && post->ssr_max_roughness > 0.0f && post->ssr_max_distance > 0.0f)) {
+        ssr_half_post = *post;
+        ssr_half_post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+        post = &ssr_half_post;
+    }
 #endif
 #if defined(BTBH_GPU_SCENE_HAS_VIEWS)
     const char *views = SDL_getenv("BTBH_SMOKE_PRESENT_VIEWS");
