@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.14.2` (tag `v0.14.2`; CHIMERA `7e7c905c`, 2026-11-25) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.19.0` (tag `v0.19.0`; BTBH `473e27103`, 2026-11-28) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.14.2` (tag `v0.14.2`; CHIMERA `7e7c905c`, 2026-11-25) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.19.1` (tag `v0.19.1`; BTBH `cb4d6580a`, 2026-11-29) |
 
 ## Features used
 
@@ -151,11 +151,20 @@ Since 0.19.0, lit volumes (RFC 0019 phase 1; shaders `shaders-190`, its 9 new on
   collapse dust, ice steam, Gas Leak as boxes over its gas bins, and its lit smoke `IN_VOLUMES` (33 volumes at a heavy
   fight's peak, 64 with Gas Leak).
 
-Later: 0.19.1 (empty volume frames skipped, its small asks, a start distance for the fog, fields counted by height
-spanned and a light scale on them), HDR phase 2 from the Machine run (0.17.x), half-resolution SSR, multi-draw indirect
-(RFC 0011 phase 2, after a submit-cost measurement), a depth prepass (RFC 0016), the frame thread (RFC 0015 phase 1b),
-FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor
-pools made before the first frames.
+Since 0.19.1 (shaders `shaders-191`):
+- its distance haze on the volumes: `global_start` and `global_ramp` from the composite's fog start, glowing in the
+  composite's colour and lit at 0.4, the flood's air in the same medium;
+- its fog of war on `BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT`, matched to its old sheets; `light_scale_256` left at 1;
+- `BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES` always on, in place of its template copies; one prewarm, and no Off on
+  empty frames (the renderer skips them);
+- `change_cause` for its "Restart to apply" and `overrides` for a "Test switch in force" note on its HDR row;
+  `btbh_gpu_texture_info` checks its pause backdrop's format. Its own per-frame cover tint stays (its terrain has no
+  mood tint for `BATCH_TINT`).
+
+Later: 0.20.0 (half-resolution SSR, RFC 0021; the depth prepass with depth writes off, RFC 0016; a cap on the global
+medium alone), HDR phase 2 from the Machine run (0.17.x), multi-draw indirect (RFC 0011 phase 2, after RFC 0016: its
+submit cost was measured and is not real), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view
+(RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
