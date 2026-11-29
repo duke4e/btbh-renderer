@@ -632,7 +632,8 @@ Where the implementation departs from the text above or makes it precise, and wh
      the unflagged plate at -1 lets the ground through over its 9,496 pixels. The cover adds no `discard` (it is laid
      after it) and neither does still ice.
 8. **Refusals** apply with `BTBH_GPU_SCENE_PREPASS=0` too: the switch ignores the bit, the batches stay what the host
-   gave. "A skinned model" is any batch with `animation_library` or `animation_pose`.
+   gave. "A skinned model" is any batch with `animation_library` or `animation_pose`. Since 0.21.0 they are the
+   presents' alone: the prewarms drop the bit from such a batch (item 16).
 9. **Exact ties, made precise.** At an exact depth tie a flagged surface shows over a surface drawn before it, whatever
    that one's flag; a `LESS` surface drawn after it still doesn't show over it, a `LESS_EQUAL` one still does. So a
    prepassed frame is, to the byte, the frame that draws the flagged batches at `LESS_EQUAL` (with writes) without a
@@ -668,25 +669,39 @@ Where the implementation departs from the text above or makes it precise, and wh
       never set by the library): mode 1 then shows 2,752 magenta pixels inside the city, and the mode-2 frame differs
       from the normal one in 426 pixels along the flagged pieces' edges. In the city without the offset mode 1 turns
       only the sky magenta.
-12. **Checking a platform** (v2's gamescopectl captures of the kit at 4K on RADV), with the camera held still:
-    - **Holes:** capture with `BTBH_DEBUG_PREPASS=1`, then the same frames with `BTBH_GPU_SCENE_PREPASS=0` (no
-      prepass: no magenta anywhere).
-    - **Erosion:** capture the same frame with `BTBH_DEBUG_PREPASS=2` and without the variable, and diff them (with
-      FSR 3, `BTBH_FSR3_JITTER=off` on both, or the same frame of the jitter). Any differing pixel is erosion; a clean
-      platform gives none, ties included. A capture with mode 1 alone can't show it: an eroded edge isn't magenta.
+12. **Checking a platform** (v2's Machine checklist: gamescopectl captures of the kit on RADV; rewritten for 0.21.0 to
+    the procedure v2 runs). Every capture is the same frame: the same build, scene and camera, held still, from
+    launches in lockstep with one seed.
+    - **Why not FSR 3.** 0.20.0's text diffed two FSR 3 captures (with `BTBH_FSR3_JITTER=off`, or the same frame of the
+      jitter). That can't work: v2 found FSR 3's 4K frames aren't deterministic run to run, even with the jitter off,
+      lockstep and one seed, so two launches of one frame already differ and a diff can't tell erosion from FSR 3's own
+      variation. SMAA at render scale 1 is byte-exact run to run, so the checklist runs there. One cost: a still SMAA
+      frame tests each edge at one sub-pixel phase, where FSR 3's jitter tests many over time, and a mismatch of an ulp
+      or so shows only where an edge lands within that margin of a sample centre. So capture a few camera positions (or
+      lockstep frames of a slow pan) to sample more phases, each with its own control pair.
+    - **1. Control:** capture the frame twice with `BTBH_DEBUG_PREPASS` unset, in two launches, and diff them. They
+      must be identical, to the byte: that proves the setup deterministic. If they differ, nothing below can be read;
+      find what still moves (the camera, the clock, particles, a seed) first. The control's frame is the normal frame
+      for step 3.
+    - **2. Holes:** capture it with `BTBH_DEBUG_PREPASS=1`. Any magenta inside the city is a hole; the sky past the
+      ground's edge is magenta anyway (no surface covers it). For comparison, the same frame with
+      `BTBH_GPU_SCENE_PREPASS=0` (no prepass) shows no magenta anywhere.
+    - **3. Erosion:** capture it with `BTBH_DEBUG_PREPASS=2` and diff it against the control's normal frame. Any
+      differing pixel is erosion; a clean platform gives none, exact ties included (both frames draw them `LESS_EQUAL`).
+      Mode 1 alone can't show erosion: an eroded edge isn't magenta.
     - **Where holes and erosion would show first:** the silhouettes of flagged pieces against the street and the sky
       (edge pixels: a magenta rim, or an eroded one in mode 2's diff); the lifted street pieces (the heightfield's fetch
       in `production_model_lift.vert` and `_detail_table_lift`: speckles over the street); the walls with a world-detail
-      table against their glass (two vertex shaders side by side: seams along a pane's frame); far kit under FSR 3's
-      jitter (small triangles whose coverage changes with the jitter: holes that flicker from frame to frame;
-      `BTBH_FSR3_JITTER=off` holds them still); the split's two views (the clip distance: along the line and in each
-      half, with each view's camera); billboards (the camera's vectors), the cover's walls (its fragment shader
+      table against their glass (two vertex shaders side by side: seams along a pane's frame); far kit (small
+      triangles: in play FSR 3's jitter moves their coverage, so a hole there flickers from frame to frame; the
+      checklist's still SMAA frame shows it steady); the split's two views (the clip distance: along the line and in
+      each half, with each view's camera); billboards (the camera's vectors), the cover's walls (its fragment shader
       variant).
     - **A hole** shows magenta with the finder, and without it the clear or fog colour, never a farther surface (the
       prepass's depth keeps everything behind out). It is gone with `BTBH_GPU_SCENE_PREPASS=0`.
     - **Erosion** shows a farther surface drawn after a flagged piece (the ground, a prop, a unit) through the piece's
-      edge, a pixel wide, flickering under FSR 3's jitter; never magenta, gone with `BTBH_GPU_SCENE_PREPASS=0`, and gone
-      with `BTBH_DEBUG_PREPASS=2` (the diff above).
+      edge, a pixel wide (in play it flickers under FSR 3's jitter); never magenta, gone with
+      `BTBH_GPU_SCENE_PREPASS=0`, and gone with `BTBH_DEBUG_PREPASS=2` (step 3's diff).
     - **Z-fighting** shows one of two surfaces' own colours, in stripes or speckles where they overlap or meet, and
       changes from frame to frame as the camera moves; it shows the same with `BTBH_GPU_SCENE_PREPASS=0`, and is never
       magenta.
@@ -710,7 +725,7 @@ Where the implementation departs from the text above or makes it precise, and wh
     - the two finders of item 11, with the test-only mismatch;
     - the exact pipeline counts (6 and 7, the prewarm 13), also for `_prewarm_render_to_target` (13, then a render into
       the target makes nothing);
-    - the `dug_by` refusal through the present and the prewarm;
+    - the `dug_by` refusal through the present and the prewarm (since 0.21.0 the present's alone: item 16);
     - the cost log's pass lines (`prepass_ms`, `prepass_tris`, `prepass_draws`) and model lines (`prepass_ktris`).
 
     Mutations it catches: the cut-off left at the batch's (the plate magenta: 9,496 pixels), the bit back in the shared
@@ -795,3 +810,33 @@ Where the implementation departs from the text above or makes it precise, and wh
     - **Gate:** before any Mac consumer sets the bit, the Mac session's `check.sh` must pass
       `btbh_gpu_scene_prepass_smoke` (the flagged frames held to the `LESS_EQUAL` reference to the byte: a hole fails
       it). If it fails, the variants above. No Mac consumer uses the bit today.
+16. **The prewarms after 0.20.0** (0.21.0, `feature/0.21.0-small`; v2's asks after adopting 0.20.0, which sets the
+    bit by material on templates that serve several kinds and presets):
+    - **A prewarm drops the bit where the prepass can't draw the batch** (`BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS`).
+      `btbh_gpu_window_scene_prewarm`, `_prewarm_views`, `_prewarm_render_to_target` and its `_view` form no longer
+      refuse a flagged batch on item 8's list (transparent or refracting, not `LESS`, a stencil, `alpha_cutoff`,
+      `dug_by`, DISSOLVE or SHATTER, skinned): they prewarm it as without the bit, from a copy of the batches with those
+      bits cleared (`btbh_gpu_scene_prewarm_internal`; made only when such a batch is there). The presents still refuse
+      it (decision 5). The asymmetry is on purpose: a present draws what it is given, and a flagged batch it can't
+      prepass fails loudly there; a prewarm makes pipelines only, and the one present that can draw such a batch draws
+      it without the bit, so its unflagged pipelines are what a frame needs. With `BTBH_GPU_SCENE_PREPASS=0` the same.
+    - **Both variants from one template, a flag on the prewarm call** (v2's choice over a batch bit):
+      `BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS` in `BTBHGPUScenePost.prewarm_flags`. The prewarms had no options
+      field, so the post gains one the way `opaque_sort` and `flags` came: in a reserved byte, `temporal_reserved[0]`
+      (now `prewarm_flags`, `temporal_reserved[2]` after it; the post keeps its 432 bytes and every other field its
+      place; `BTBH_GPU_SCENE_HAS_PREWARM_FLAGS`). Every prewarm takes a post, so the flag reaches all four, and
+      `_prewarm_render_to_target` keeps it in its render post. Presents and renders ignore the byte, as they ignored
+      the reserved one, so one post serves both; a prewarm refuses a bit it doesn't know (bit 1 up). With the flag a
+      prepassed batch's pipelines without the bit are made too (`btbh_gpu_scene_ensure_model_pipelines`, beside the
+      erosion finder's extra ones): its `LESS` opaque ones, from the batch itself, plain and covered as the batch
+      takes them, so the template's kind draws with the bit, without it or both in one frame (the walls' neighbours)
+      without a creation. `prewarm_created_count` counts them. In the smoke's kit the flag adds exactly what a prewarm
+      of the unflagged scene adds after the flagged one, and one prewarm with it covers presents and renders of the
+      flagged, the unflagged and the both-ways scene. A batch whose bit the prewarm dropped gets nothing more.
+    - **Nothing changes for a game that uses neither:** no pipeline, allocation or wait; the copy and the extra
+      pipelines exist only in a prewarm with a dropped bit or the flag.
+    - **The tests:** `btbh_gpu_scene_prepass_smoke`'s `check_refusals` (the presents still refuse; the prewarms of the
+      same batches pass), `check_prewarm_dropped` (a prewarm with the bit on every batch the prepass can't draw makes
+      no prepass pipeline for them: a prewarm of the unflagged scene after it makes nothing, nor does its present; the
+      flagged present is refused), `check_prewarm_both` and `check_presents_ignore_prewarm_flags` (with every prewarm
+      bit set a present is the frame without, to the byte); `btbh_gpu_scene_order_test` holds the byte's place.

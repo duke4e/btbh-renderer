@@ -128,6 +128,17 @@ _Static_assert(sizeof(BTBHGPUScenePost) == 432u, "BTBHGPUScenePost keeps its siz
 _Static_assert(offsetof(BTBHGPUScenePost, ssao_debug_view) == 425u, "ssao_debug_view keeps its place");
 _Static_assert(offsetof(BTBHGPUScenePost, opaque_sort) == 426u, "opaque_sort is the old ssao_reserved[0]");
 _Static_assert(offsetof(BTBHGPUScenePost, flags) == 427u, "flags is the old ssao_reserved[0]");
+/* 0.21.0: the prewarms' options take the byte after temporal_reset, the old temporal_reserved[0]. */
+_Static_assert(offsetof(BTBHGPUScenePost, prewarm_flags) == offsetof(BTBHGPUScenePost, temporal_reset) + 1u,
+    "prewarm_flags is the old temporal_reserved[0]");
+_Static_assert(offsetof(BTBHGPUScenePost, temporal_reserved) == offsetof(BTBHGPUScenePost, temporal_reset) + 2u &&
+    sizeof(((BTBHGPUScenePost *)0)->temporal_reserved) == 2u, "temporal_reserved keeps the other two bytes");
+_Static_assert(offsetof(BTBHGPUScenePost, world_curvature) == offsetof(BTBHGPUScenePost, temporal_reset) + 4u,
+    "world_curvature keeps its place");
+#endif
+_Static_assert(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS == 1, "the prewarm's both-variants option is bit 0");
+#if !defined(BTBH_GPU_SCENE_HAS_PREWARM_FLAGS) || !defined(BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS)
+#error "BTBH_GPU_SCENE_HAS_PREWARM_FLAGS and BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS are defined (0.21.0)"
 #endif
 /* 0.9.0: a batch flag and the post flags, in bytes that were there. */
 _Static_assert(BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW == 1 && BTBH_GPU_SCENE_BATCH_KEEP_ORDER == 2 &&
@@ -303,7 +314,9 @@ _Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS & (BTBH_GPU_SCENE_BATC
 #error "BTBH_GPU_SCENE_HAS_DEPTH_PREPASS is defined with the bit and draw_call_count"
 #endif
 _Static_assert(BTBH_GPU_COST_PASS_PREPASS == 3 && BTBH_GPU_COST_PASS_COUNT == 4, "the cost log's prepass pass");
-_Static_assert(BTBH_GPU_COST_GROUP_PREPASS == 13 && BTBH_GPU_COST_GROUP_COUNT == 14, "the cost log's prepass group");
+_Static_assert(BTBH_GPU_COST_GROUP_PREPASS == 13, "the cost log's prepass group");
+/* 0.21.0: the reflections' own group in split frames, after the prepass's. */
+_Static_assert(BTBH_GPU_COST_GROUP_SSR == 14 && BTBH_GPU_COST_GROUP_COUNT == 15, "the cost log's ssr group");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(offsetof(BTBHGPUSceneReport, persistent_batch_count) == 32u, "persistent_batch_count keeps its place");
 _Static_assert(offsetof(BTBHGPUSceneReport, draw_call_count) == 36u, "draw_call_count is the padding at 36");

@@ -6,6 +6,100 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.21.0: v2's asks after 0.20.0
+
+On `feature/0.21.0-small` (from master `93fd744c`, v0.20.0): four small items Be The Bullet Hell v2 asked for after it
+adopted 0.20.0. A game that uses none of them draws every frame byte for byte as 0.20.0, with no new pipeline,
+allocation or wait. No struct changes size and no shader changes.
+
+#### The depth prepass's prewarms (RFC 0016)
+
+- **A prewarm drops the bit where the prepass can't draw the batch** (`BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS`).
+  `btbh_gpu_window_scene_prewarm`, `_prewarm_views`, `_prewarm_render_to_target` and its `_view` form no longer refuse
+  a batch with `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS` that the transparent or refraction pass draws, that isn't
+  `LESS`, that has a stencil, an `alpha_cutoff`, `dug_by`, the DISSOLVE or SHATTER surface, or is skinned: they prewarm
+  it as without the bit, so a template may keep the bit on every kind. **The presents still refuse it**, naming the
+  batch (RFC 0016's decision 5). The asymmetry is on purpose: a present draws what it is given and fails loudly on a
+  batch it can't prepass; a prewarm only makes pipelines, and the only present that can draw such a batch draws it
+  unflagged. The prewarm works on a copy of the batches with those bits cleared, made only when there is such a batch.
+- **Both variants from one template:** `BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS` in the new
+  `BTBHGPUScenePost.prewarm_flags` (`BTBH_GPU_SCENE_HAS_PREWARM_FLAGS`), a flag set once on the prewarm call (v2's
+  choice). For every flagged batch the prepass can draw, the prewarm then makes the pipelines it draws with unflagged
+  (its `LESS` opaque ones, plain and covered as it takes them) beside the depth-only one and the `LESS_EQUAL` ones
+  without depth writes, so a frame that draws the kind with the bit, without it or both makes nothing.
+  `prewarm_created_count` counts the extra pipelines. In the prepass smoke's kit the flag adds exactly what a prewarm of
+  the unflagged scene adds after the flagged one.
+  - **The field** is the byte that was `temporal_reserved[0]` (right after `temporal_reset`), the way `opaque_sort` and
+    `flags` came: the post keeps its 432 bytes and every other field its place; `temporal_reserved` is now 2 bytes (a
+    host that zeroes the struct changes nothing; one that names `temporal_reserved` writes 2 zeros instead of 3).
+  - **Prewarms only:** the presents and renders into targets ignore the byte, so one post serves both. A prewarm with
+    a bit it doesn't know (bit 1 up) fails with `BTBH_GPU_INVALID_ARGUMENT` naming the field. A renderer before 0.21.0
+    ignores the byte.
+  - **Zero it:** a host must pass `prewarm_flags`, the old `temporal_reserved[0]`, as 0 to a prewarm unless it means a
+    flag. 0.20.0 never read that byte, so a host that fills the post field by field without zeroing it could leave
+    anything there unnoticed; now a nonzero value refuses the prewarm (bits 1-7) or makes extra pipelines (bit 0).
+    Presents are unaffected. The Swift layer and every known host zero the struct.
+- **The tests** (`btbh_gpu_scene_prepass_smoke`): the refusals' prewarms now pass while their presents fail; a prewarm
+  with the bit on every batch the prepass can't draw makes no prepass pipeline for them (a prewarm of the unflagged
+  scene after it makes nothing, nor does its present or render); one prewarm with the flag covers presents and renders
+  of the flagged scene, the unflagged one and one drawing the walls both ways; an unknown prewarm bit is refused; a
+  present with every prewarm bit set is the frame without, to the byte. `btbh_gpu_scene_order_test` holds the byte's
+  place.
+
+#### The cost log: an `ssr` group in split frames
+
+- **v2's report:** in split frames (`BTBH_GPU_COST_LOG=1`, `split=1`) the reflections hid inside the `ssao` group, so
+  half-resolution SSR's passes (RFC 0021) and the full-resolution resolve couldn't be read apart from the occlusion.
+  The grouping was the same in one view and with two; only the pass frames (`BTBH_GPU_COST_PASSES=1`) cut the `ssao`
+  group into their `ao` and `ssr` steps.
+- **Now** a split frame cuts its `ssao` piece where a pass frame's `ao` step ends and prints the reflections as
+  `ssr_ms`, in one view and with two: the same passes as the pass frames' `ssr` step, so `ssr_ms` keeps the meaning v2's
+  `tools/gpu_cost.py` uses (RFC 0021's decision 9). With full-resolution SSR that is the SSAO's resolve (which also lays
+  the occlusion when the SSAO runs); with `BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION` the trace, the denoise and the
+  upsample, with the SSAO's resolve before them where the SSAO runs it. Printed only on frames that drew reflections,
+  after `prepass_ms` (as the volumes' and the prepass's groups).
+- **`ssao_ms` in split frames changes on frames with SSR:** it holds the occlusion's passes alone (the HBAO, or the SSAO
+  and its denoise; the SSAO's resolve only with SSR off), and 0 with SSR and no occlusion. 0.20.0's `ssao_ms` is the
+  new `ssao_ms + ssr_ms` (`tools/frame_bench_summary.py --group ssao+ssr`). Frames without SSR print what they printed.
+- **One more piece, mostly:** a split frame with both the occlusion and the reflections is now cut once more where the
+  occlusion didn't already have its own piece, so its `gpu_ms` (the sum of its pieces) carries one more submission
+  floor (about 0.07 ms on this PC), as the prepass's piece did in 0.20.0. KEEP_HBAO's contact HBAO, laid before the
+  cascades, always had its own piece: there only the resolve's piece moves from `ssao` to `ssr`.
+- **Unchanged:** the pass frames' lines (they cut the same pieces as before), the whole frames, and every frame without
+  the cost log (the splits do nothing). The cost-log smoke (`btbh_gpu_scene_prepass_smoke_cost_log`) checks `ssr_ms`
+  beside `ssao_ms` on every split line with SSR (with the SSAO at full and half resolution, in one view and two; with
+  the contact HBAO at full and half resolution; with KEEP_HBAO's contact HBAO under the additive cascades) and none
+  without.
+
+#### RFC 0016's platform check, rewritten to v2's procedure
+
+"Phase 1 as built", item 12 (the RADV hole and erosion check) no longer diffs FSR 3 captures: v2 found FSR 3's 4K
+frames aren't deterministic run to run, even with `BTBH_FSR3_JITTER=off`, lockstep and one seed. v2's Machine
+checklist, now the RFC's: SMAA at render scale 1 (byte-exact run to run); a control launch (the same frame twice with
+`BTBH_DEBUG_PREPASS` unset, which must be identical); then `BTBH_DEBUG_PREPASS=1` (holes: magenta inside the city);
+then `=2` against the control's frame (erosion: any differing pixel). The header's erosion-finder text says the same.
+
+#### `tools/check.sh` on macOS: one deployment target
+
+The macOS configure passes `-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0` (Linux passes nothing new). SDL_shadercross sets 11.0
+in its own directory, while SDL3-static, assimp, the core and the tests took the compiler's newer default, so linking
+the vendored `libSDL3.a` gave about 200 "built for newer macOS version than being linked" notes. SDL's and assimp's
+CMake (pulled in with `add_subdirectory`) take the variable as given; the metallib step doesn't read it, so the shaders'
+bytes don't change. 11.0 matches SDL_shadercross's own setting, to quiet the linker; it isn't the runtime floor, which
+stays macOS 12, since the metallibs are compiled with `-std=macos-metal2.4` (as before). Not run here (no Mac): the Mac
+session's next `check.sh` confirms it.
+
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti), at `3dec69a6` (and `check.ps1` again after the independent review's fixes,
+which changed a core comment, the prepass smoke and the docs): `check.ps1` 59/59; the Swift suite 306 tests (2
+skipped, 0 failures); identity against 0.16.0's build in four modes (plain, shared meshes, no runs, runs verified), the
+same four through `present_views`, and plain and verified with the cost log and its pass frames on: 421 images each, 0
+px different, 0 run-verify mismatches; the views smoke passes in the four modes. Shader bytes: the shader sources and
+their build rules are 0.20.0's to the byte, and the 333 files match another 0.20.0-based build's but the three FSR 3
+`.msl` files that change on every build (and `production_ssr_trace.frag`'s two, which that build had edited). clang 19 (the Swift toolchain's) with `-Wall -Wextra -Werror`, natively and with `__APPLE__`: the touched tests
+clean.
+
 ## [0.20.0] — 2026-11-29
 
 0.20.0: three opt-in features from Be The Bullet Hell v2's order of renderer work, and the Mac's fixes.

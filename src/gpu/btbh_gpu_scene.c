@@ -1203,7 +1203,7 @@ static void btbh_gpu_cost_emit_models(void) {
 /* The per-pass split (see `BTBHGPUCostGroup`): the device is set while the current frame is split. */
 static const char *const btbh_gpu_cost_group_names[BTBH_GPU_COST_GROUP_COUNT] = {
     "upload", "shadow", "main", "rc_src", "rc_field", "rc_screen", "ssao", "transparent", "post", "ui",
-    "view1_main", "view1_transparent", "volume", "prepass"
+    "view1_main", "view1_transparent", "volume", "prepass", "ssr"
 };
 static SDL_GPUDevice *btbh_gpu_cost_split_device;
 static uint64_t btbh_gpu_cost_frame_serial;
@@ -1579,7 +1579,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         return;
     }
     /* A split frame's last piece is the canvas's; its gpu_ms is the sum of the pieces. */
-    char groups[384] = "split=0";
+    char groups[512] = "split=0";
     if (btbh_gpu_cost_split_device != NULL) {
         btbh_gpu_cost_group_milliseconds[BTBH_GPU_COST_GROUP_UI] += gpu_milliseconds;
         gpu_milliseconds = 0.0;
@@ -1587,8 +1587,8 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         for (uint32_t group = 0u; group < BTBH_GPU_COST_GROUP_COUNT; ++group) {
             gpu_milliseconds += btbh_gpu_cost_group_milliseconds[group];
             if (group >= BTBH_GPU_COST_GROUP_VIEW1_MAIN && btbh_gpu_cost_group_milliseconds[group] == 0.0) {
-                /* (RFC 0014's second view's groups, RFC 0019's volumes and RFC 0016's prepass: only on frames that drew
-                   them.) */
+                /* (RFC 0014's second view's groups, RFC 0019's volumes, RFC 0016's prepass and, since 0.21.0, the
+                   reflections: only on frames that drew them.) */
                 continue;
             }
             if (length > 0 && (size_t)length < sizeof(groups)) {
@@ -10102,6 +10102,10 @@ typedef struct BTBHGPUSceneFrameSetup {
        prepass clears its scene colour to magenta instead of its clear colour), 2 the erosion finder (prepassed batches
        draw in the opaque pass with depth writes on, from the ordinary LESS_EQUAL pipelines, made only then); 0 off. */
     uint8_t prepass_debug;
+    /* RFC 0016, BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS in a prewarm's post (since 0.21.0; set by the prewarm
+       after btbh_gpu_scene_prepare_frame, false in a present): a prepassed batch's pipelines without the bit are made
+       too. */
+    bool prewarm_prepass_both_variants;
 } BTBHGPUSceneFrameSetup;
 
 enum {
@@ -10119,8 +10123,9 @@ void btbh_gpu_scene_set_prepass_test_offset(float clip_x) {
 }
 
 /* RFC 0016: whether a batch draws in the depth prepass (and then at LESS_EQUAL in the opaque pass) this frame: it has
-   the bit, and BTBH_GPU_SCENE_PREPASS doesn't ignore it. The present and the prewarms refused the batches the prepass
-   can't draw (btbh_gpu_scene_prepass_problem), so such a batch is opaque, static, LESS and without a stencil. */
+   the bit, and BTBH_GPU_SCENE_PREPASS doesn't ignore it. The present refuses, and (since 0.21.0) the prewarms drop the
+   bit from, the batches the prepass can't draw (btbh_gpu_scene_prepass_problem), so such a batch is opaque, static,
+   LESS and without a stencil. */
 static bool btbh_gpu_scene_batch_prepassed(const BTBHGPUSceneFrameSetup *setup, const BTBHGPUSceneGeometryBatch *batch) {
     return setup->prepass && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) != 0u;
 }
@@ -11874,7 +11879,8 @@ static bool btbh_gpu_scene_ensure_prepass_pipeline(
    NULL, gets where each batch's geometries start among them (for the opaque order). RFC 0016: a prepassed batch
    (btbh_gpu_scene_batch_prepassed) takes its depth prepass pipeline (fast_shadow_fragment_shader_path's fragment
    shader) and, instead of its LESS ones, its opaque pipelines with LESS_EQUAL and depth writes off, in presents and
-   prewarms alike. */
+   prewarms alike; a prewarm with BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS (since 0.21.0) makes its LESS ones
+   too. */
 static bool btbh_gpu_scene_ensure_model_pipelines(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -12002,6 +12008,34 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         setup->omni_shadows_active,
                         animated,
                         pipeline_batch,
+                        cover,
+                        volumes,
+                        false,
+                        report
+                    )) {
+                    return false;
+                }
+                /* RFC 0016, BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS (since 0.21.0; prewarms only): the prepassed
+                   batch's pipelines as without the bit too, from the batch itself (LESS, in the ordinary set), for the
+                   frames that draw its kind unflagged. */
+                if (pipeline_batch != batch &&
+                    prewarm &&
+                    setup->prewarm_prepass_both_variants &&
+                    !btbh_gpu_scene_ensure_model_pipeline(
+                        window,
+                        vertex_shader_path,
+                        animated_vertex_shader_path,
+                        fragment_shader_path,
+                        unshadowed_fragment_shader_path,
+                        shader_format,
+                        variant_auxiliary_outputs,
+                        setup->temporal_active,
+                        setup->radiance_cascades_active,
+                        setup->cascades_fast_unlit,
+                        setup->shadows_active,
+                        setup->omni_shadows_active,
+                        animated,
+                        batch,
                         cover,
                         volumes,
                         false,
@@ -15468,11 +15502,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 );
                 return report->result;
             }
-            /* (With the SSAO resolve's reflections on as well, its split takes both; so does the half-size reflections'
-               split, RFC 0021.) */
-            if (!ssao_resolve_active &&
-                !ssr_half_active &&
-                !btbh_gpu_scene_cost_split(
+            /* (The occlusion's own piece. The reflections after it, the SSAO resolve's or the half-size ones of RFC
+               0021, are the ssr group's since 0.21.0, as they are the pass frames' ssr step; until then this piece
+               took them too.) */
+            if (!btbh_gpu_scene_cost_split(
                     window,
                     &command,
                     BTBH_GPU_COST_GROUP_SSAO,
@@ -15600,6 +15633,21 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             resolve_samplers[6].texture = runtime->emission_texture;
             resolve_samplers[6].sampler =
                 runtime->scene_color_sampler;
+            /* (Since 0.21.0 a split frame's ssao group ends where a pass frame's ao step does, after the occlusion's
+               passes, when the resolve then adds the reflections: the resolve is the ssr group's, as the ssr
+               step's.) */
+            if (ssao_ok &&
+                ambient_occlusion_active &&
+                ssr_active &&
+                !btbh_gpu_scene_cost_split(
+                    window,
+                    &command,
+                    BTBH_GPU_COST_GROUP_SSAO,
+                    report
+                )) {
+                free(bone_offsets);
+                return report->result;
+            }
             if (ssao_ok &&
                 !btbh_gpu_scene_cost_step(
                     window,
@@ -15649,12 +15697,13 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 return report->result;
             }
             radiance_cascades_post_input = runtime->ssao_resolved_texture;
-            /* (RFC 0021: the half-size reflections' split, below, takes the resolve too.) */
+            /* (RFC 0021: the half-size reflections' split, below, takes the resolve too. With SSR the resolve is the
+               ssr group's, since 0.21.0.) */
             if (!ssr_half_active &&
                 !btbh_gpu_scene_cost_split(
                     window,
                     &command,
-                    BTBH_GPU_COST_GROUP_SSAO,
+                    ssr_active ? BTBH_GPU_COST_GROUP_SSR : BTBH_GPU_COST_GROUP_SSAO,
                     report
                 )) {
                 free(bone_offsets);
@@ -15665,7 +15714,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             /* RFC 0021 (BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION): the reflections traced at half the render size, evened
                out at that size, and taken up over the opaque scene (over the SSAO's resolve where it ran, which then laid
                the occlusion alone), before the transparent pass as the resolve's own; all three in the cost log's ssr
-               step. RFC 0014: a clipped frame draws each pass clipped to each view's half, with the view's block. */
+               step and (since 0.21.0) its ssr group. RFC 0014: a clipped frame draws each pass clipped to each view's
+               half, with the view's block. */
             if (!btbh_gpu_scene_cost_step(window, &command, BTBH_GPU_COST_STEP_SSR, report)) {
                 free(bone_offsets);
                 return report->result;
@@ -15775,7 +15825,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
                 return report->result;
             }
-            if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_SSAO, report)) {
+            /* (The ssr group, since 0.21.0: the three passes and the resolve before them where the SSAO ran it.) */
+            if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_SSR, report)) {
                 free(bone_offsets);
                 return report->result;
             }
@@ -18027,8 +18078,9 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances(
    drawable size, as the present's own argument). btbh_gpu_window_scene_prewarm runs it for the window's frames,
    btbh_gpu_window_scene_prewarm_render_to_target in the window's aside runtime with a render's post settings, and
    (RFC 0014) btbh_gpu_window_scene_prewarm_views with views (NULL for the others; checked): a clipped frame's
-   settings, its pipelines and a second view's own maps. */
-static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
+   settings, its pipelines and a second view's own maps. batches: btbh_gpu_scene_prewarm_internal's (RFC 0016: the
+   flagged batches the prepass can't draw without the bit). */
+static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
     const char *vertex_shader_path,
@@ -18141,6 +18193,10 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     }
     /* RFC 0019: the volumes' grids for the views given. */
     setup.volume_view_count = views != NULL ? view_count : 1u;
+    /* RFC 0016 (since 0.21.0): BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS, the prepassed batches' unflagged pipelines
+       too. */
+    setup.prewarm_prepass_both_variants =
+        (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS) != 0u;
     /* Which geometries are skinned, as the present finds them (the poses are sampled and dropped; no temporal
        palette is kept). */
     uint32_t *bone_offsets = NULL;
@@ -18336,6 +18392,106 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     report->upscale_mode = setup.upscale_mode;
     report->message[0] = '\0';
     return report->result;
+}
+
+/* btbh_gpu_scene_prewarm_batches with the prewarm's own rules on top (since 0.21.0, asked for by Be The Bullet Hell
+   v2):
+   - the post's prewarm_flags: a bit this renderer doesn't know is refused (presents never read the byte);
+   - RFC 0016: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS that the prepass can't draw
+     (btbh_gpu_scene_prepass_problem) is prewarmed without the bit, where the present refuses it (decision 5): the only
+     present that can draw it draws it unflagged. The batches go on as a copy with those bits dropped, made only when
+     there is such a batch (a prewarm without one allocates nothing new). */
+static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
+    BTBHGPUWindow *window,
+    const BTBHGPUFrameContext *frame_context,
+    const char *vertex_shader_path,
+    const char *animated_vertex_shader_path,
+    const char *fast_shadow_vertex_shader_path,
+    const char *fast_shadow_fragment_shader_path,
+    const char *shadow_vertex_shader_path,
+    const char *animated_shadow_vertex_shader_path,
+    const char *shadow_fragment_shader_path,
+    const char *fragment_shader_path,
+    const char *unshadowed_fragment_shader_path,
+    const char *post_vertex_shader_path,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    uint32_t render_width,
+    uint32_t render_height,
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUScenePost *post,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    uint32_t output_width,
+    uint32_t output_height,
+    const BTBHGPUSceneView *views,
+    uint32_t view_count,
+    BTBHGPUSceneReport *report
+) {
+    if (report == NULL) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (post != NULL && (post->prewarm_flags & (uint8_t)~(uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS) != 0u) {
+        (void)memset(report, 0, sizeof(*report));
+        btbh_gpu_scene_error(
+            report,
+            BTBH_GPU_INVALID_ARGUMENT,
+            "Invalid GPU scene prewarm: post prewarm_flags has a bit this renderer doesn't know"
+        );
+        return report->result;
+    }
+    BTBHGPUSceneGeometryBatch *dropped = NULL;
+    if (batches != NULL) {
+        for (uint32_t index = 0u; index < batch_count; ++index) {
+            if ((batches[index].flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS) == 0u ||
+                btbh_gpu_scene_prepass_problem(&batches[index]) == NULL) {
+                continue;
+            }
+            if (dropped == NULL) {
+                dropped = (BTBHGPUSceneGeometryBatch *)malloc((size_t)batch_count * sizeof(*dropped));
+                if (dropped == NULL) {
+                    (void)memset(report, 0, sizeof(*report));
+                    btbh_gpu_scene_error(
+                        report,
+                        BTBH_GPU_PLATFORM_FAILURE,
+                        "Could not allocate the GPU scene prewarm's batches"
+                    );
+                    return report->result;
+                }
+                (void)memcpy(dropped, batches, (size_t)batch_count * sizeof(*dropped));
+            }
+            dropped[index].flags2 &= (uint8_t)~(uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+        }
+    }
+    const BTBHGPUResult result = btbh_gpu_scene_prewarm_batches(
+        window,
+        frame_context,
+        vertex_shader_path,
+        animated_vertex_shader_path,
+        fast_shadow_vertex_shader_path,
+        fast_shadow_fragment_shader_path,
+        shadow_vertex_shader_path,
+        animated_shadow_vertex_shader_path,
+        shadow_fragment_shader_path,
+        fragment_shader_path,
+        unshadowed_fragment_shader_path,
+        post_vertex_shader_path,
+        post_fragment_shader_path,
+        shader_format,
+        render_width,
+        render_height,
+        lighting,
+        post,
+        dropped != NULL ? dropped : batches,
+        batch_count,
+        output_width,
+        output_height,
+        views,
+        view_count,
+        report
+    );
+    free(dropped);
+    return result;
 }
 
 /* 0.19.1: a prewarm's end: the GPU objects it made (btbh_gpu_prewarm_count_end) in its report's

@@ -887,7 +887,9 @@ typedef enum BTBHGPUCostGroup {
     BTBH_GPU_COST_GROUP_RC_SOURCE = 3,   /* radiance-cascade emitters and material sources */
     BTBH_GPU_COST_GROUP_RC_FIELD = 4,    /* HRC trace, merges, quadrant finish, temporal reprojection (probe space) */
     BTBH_GPU_COST_GROUP_RC_SCREEN = 5,   /* HRC resolve (internal size), reconstruction and compose (render size) */
-    BTBH_GPU_COST_GROUP_SSAO = 6,        /* SSAO or HBAO, their denoise and resolve, the reflections' resolve */
+    BTBH_GPU_COST_GROUP_SSAO = 6,        /* SSAO or HBAO, their denoise, and the SSAO's resolve where it lays the
+                                            occlusion alone (SSR off); since 0.21.0 the reflections are the ssr
+                                            group's (until then this group took them too) */
     BTBH_GPU_COST_GROUP_TRANSPARENT = 7, /* the soft-particle distance and the transparent/effects pass */
     BTBH_GPU_COST_GROUP_POST = 8,        /* bloom, HDR composite, LUT, CAS, tilt-shift, FXAA/SMAA, FSR, upscale */
     BTBH_GPU_COST_GROUP_UI = 9,          /* the canvas: the scene onto the swapchain, the UI */
@@ -901,7 +903,13 @@ typedef enum BTBHGPUCostGroup {
     /* RFC 0016 (since 0.20.0): the depth prepass, before the opaque pass (prepass_ms: main_ms + prepass_ms is the opaque
        geometry's time). Printed only when a frame drew one. */
     BTBH_GPU_COST_GROUP_PREPASS = 13,
-    BTBH_GPU_COST_GROUP_COUNT = 14
+    /* Since 0.21.0 (asked for by Be The Bullet Hell v2, whose split frames couldn't tell the reflections from the
+       occlusion): the screen-space reflections, the passes a pass frame's ssr step times (BTBH_GPU_COST_STEP_SSR): the
+       SSAO's resolve where it adds them (it lays the occlusion too, with the SSAO), or RFC 0021's half-size trace,
+       denoise and upsample with the SSAO's resolve before them where the SSAO runs it. So ssr_ms means what the pass
+       frames' ssr_ms means, in one view and with two. Printed only when a frame drew reflections. */
+    BTBH_GPU_COST_GROUP_SSR = 14,
+    BTBH_GPU_COST_GROUP_COUNT = 15
 } BTBHGPUCostGroup;
 /* Starts a scene frame; with the cost log about every other one is split. */
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device);
@@ -912,18 +920,20 @@ void btbh_gpu_cost_abandon_frame(void);
    command buffer into `*command`. False, with `*command` NULL, when the GPU failed either. Otherwise a no-op. */
 bool btbh_gpu_cost_split(SDL_GPUCommandBuffer **command, BTBHGPUCostGroup finished_group);
 /* The cost log's pass frames (since 0.16.0, `BTBH_GPU_COST_PASSES=1` with the log): about every other split frame (the
-   sequence {k sqrt 2} >= 0.5 over the split frames) also cuts the ssao and post groups at each pass, a piece a step
-   below, and prints a `BTBH_GPU_COST_PASSES` line instead of its `BTBH_GPU_COST` line: each step's submit-to-fence time
-   less the frame's submission floor (`floor_ms`, an empty command buffer's submit-to-fence time), so the steps of a
-   group add up to about its time less one floor. The other split frames and the whole ones print as before. */
+   sequence {k sqrt 2} >= 0.5 over the split frames) also cuts the post group at each pass (and the ssao and ssr
+   groups, a step each), a piece a step below, and prints a `BTBH_GPU_COST_PASSES` line instead of its `BTBH_GPU_COST`
+   line: each step's submit-to-fence time less the frame's submission floor (`floor_ms`, an empty command buffer's
+   submit-to-fence time), so the steps of a group add up to about its time less one floor. The other split frames and
+   the whole ones print as before. */
 typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_NONE = -1,
     BTBH_GPU_COST_STEP_AO = 0,                           /* ssao: the HBAO or SSAO passes (and the SSAO's resolve
                                                             without reflections, SSR off) */
-    BTBH_GPU_COST_STEP_SSR = 1,                          /* ssao: the lighting resolve with the reflections; with
+    BTBH_GPU_COST_STEP_SSR = 1,                          /* ssr (until 0.21.0 in ssao): the lighting resolve with
+                                                            the reflections; with
                                                             BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION (RFC 0021) the
                                                             half-size reflections' trace, denoise and upsample, after
-                                                            the resolve where the SSAO runs it */
+                                                            the resolve where the SSAO runs it (with it) */
     BTBH_GPU_COST_STEP_BLOOM = 2,                        /* post: its downsample and upsample levels */
     BTBH_GPU_COST_STEP_COMPOSITE = 3,                    /* post: the HDR composite (fog, bloom, vignette) */
     BTBH_GPU_COST_STEP_LUT = 4,                          /* post: the LUT pass, with the grading */

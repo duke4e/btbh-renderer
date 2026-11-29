@@ -7,8 +7,9 @@ windows in order, and the first is the reference. The logs may give the configur
 rotates them cancels what a window's own resources cost). Per turn the first --skip frames are dropped (the
 window's caches are cold after another window's turn); the rest give main_ms (split frames: the opaque pass; --group
 picks another of the split frame's fields, or a sum of them: --group rc_src+rc_field+rc_screen, --group main+prepass
-for RFC 0016's opaque geometry with its depth prepass; a field a line doesn't print counts 0, and a name no split
-line of the logs prints fails, as a mistyped one) and gpu_ms (whole frames).
+for RFC 0016's opaque geometry with its depth prepass, --group ssao+ssr for what a 0.20.0 split frame's ssao_ms held
+before 0.21.0 gave the reflections their own ssr group; a field a line doesn't print counts 0, and a name no split line
+of the logs prints fails, as a mistyped one) and gpu_ms (whole frames).
 
 - Paired: each turn against the reference's turn of the same round. A round with a turn over --limit times the 10th
   percentile of its configuration's turns is dropped (another process on the GPU). The median difference, with a
