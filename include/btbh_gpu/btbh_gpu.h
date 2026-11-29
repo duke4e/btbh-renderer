@@ -1947,11 +1947,11 @@ enum {
      *   cascades' contact AO): it lays the occlusion and marches nothing, and the reflections are added over its
      *   result; otherwise it doesn't run and they are added over the opaque scene, before the transparent pass, as
      *   always. The cost log's pass frames time all three passes in their ssr step (ssr_ms), with that resolve.
-     * - Scene views (RFC 0014): each view traces and takes up its own half; no colour, depth or normal read crosses
-     *   the line between them, the fade by the line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a
-     *   render pixel of the line take none (those within 1/4 both views draw, which the blend would add up, and an 1/8
-     *   more is the rasterizer's margin; none lie there on a line along pixel edges, as a split at the frame's
-     *   middle).
+     * - Scene views (RFC 0014): each view traces and takes up its own half; no colour or depth read crosses the line
+     *   between them (a block's class, its averaged normal, may take in the other view's by the line), the fade by the
+     *   line is 0.16.1's (24 render pixels), and the pixels within 3/8 of a render pixel of the line take none (those
+     *   within 1/4 both views draw, which the blend would add up, and an 1/8 more is the rasterizer's margin; none lie
+     *   there on a line along pixel edges, as a split at the frame's middle).
      * - Renders into targets (render_to_target, target views) take it too, at the target's render size.
      * - With it, btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target) also makes its passes'
      *   pipelines and the two half-size targets (RGBA16F: 14.7 MB together at a 2560 x 1440 render, 2.3 MB at 960 x

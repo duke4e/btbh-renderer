@@ -750,31 +750,16 @@ float ssr_linear_depth(int2 pixel, float depth)
     return ssr_orthographic() ? depth * ssr_depth_range() : view_depth(pixel, depth);
 }
 
-// A block's class: the flat normal (flat_surface_normal) of the average of its four pixels' normals, one bilinear read at
-// its centre, which evens out what a normal map, ripples, puddles' bumps or ice plates tilt pixel by pixel (the target's
-// length carries the HBAO's part, so it is normalized first). By the line between two views (the block's centre within
-// 1.5 render pixels of the view's edge) the normal of its one pixel farthest into the view's half instead, which lies on
-// it whenever any of the block's does, so that no normal the other view drew counts; `fallback` where even that one
-// isn't on it. The same one read either way, its place picked, not branched: an average of the block's own-side pixels
-// under a branch cost the passes 4 % more in a split frame at 4K High. (The background's normal counts, as it does with
-// one view in a block it shares, and at a target view's rect the cleared outside's: Known.)
-float3 ssr_block_class(int2 texel, float3 fallback)
+// A block's class: the flat normal (flat_surface_normal) of the normal target read bilinearly at its centre, the average
+// of its four pixels' normals, which evens out what a normal map, ripples, puddles' bumps or ice plates tilt pixel by
+// pixel (the target's length carries the HBAO's part, so it is normalized first). The read doesn't look at the line
+// between views or at a target view's rect: a block across either averages in the other view's or the cleared outside's
+// normals, as one at the background's edge does the background's (Known). Keeping it to the view's half (the review's
+// finding 5) cost the passes 6 % at 4K High in frames of one view too, though none of their pixels took it.
+float3 ssr_block_class(int2 texel)
 {
-    const float2 centre = ssr_block_centre(texel);
-    // (A pixel centre lies 0.71 render pixels from the block's at most: 1.5 inside the view's edge keeps it 3/8 in.)
-    const bool by_line = !view_own_side_by(centre, inverse_resolution, 1.5f);
-    // (The view's half lies where ssr_hit_options.yzw . (uv, 1) grows: toward +u where y > 0, toward +v where z > 0.)
-    const int2 full_resolution = int2(1.0f / inverse_resolution + 0.5f);
-    const int2 farthest = min(
-        2 * texel + int2(ssr_hit_options.y > 0.0f ? 1 : 0, ssr_hit_options.z > 0.0f ? 1 : 0),
-        full_resolution - 1
-    );
-    const float2 farthest_uv = (float2(farthest) + 0.5f) * inverse_resolution;
-    const float3 encoded =
-        normal_texture.SampleLevel(normal_sampler, by_line ? farthest_uv : centre, 0.0f).xyz * 2.0f - 1.0f;
-    const float3 normal =
-        flat_surface_normal(dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 1.0f));
-    return by_line && !view_own_side(farthest_uv) ? fallback : normal;
+    const float3 encoded = normal_texture.SampleLevel(normal_sampler, ssr_block_centre(texel), 0.0f).xyz * 2.0f - 1.0f;
+    return flat_surface_normal(dot(encoded, encoded) > 1.0e-8f ? normalize(encoded) : float3(0.0f, 0.0f, 1.0f));
 }
 
 // Whether two blocks' classes may share their rays. By how far their flat normals' heights lie apart, so that the
@@ -981,7 +966,7 @@ float4 main(FragmentInput input) : SV_Target0
         gathered_roughness.w, gathered_roughness.y, gathered_roughness.z, gathered_roughness.x
     };
     const float unlit[4] = { gathered_unlit.w, gathered_unlit.y, gathered_unlit.z, gathered_unlit.x };
-    const float3 block_class = ssr_block_class(int2(input.position.xy), float3(0.0f, 1.0f, 0.0f));
+    const float3 block_class = ssr_block_class(int2(input.position.xy));
     // 0: none yet; 1: a pixel whose class the block's half matches (ssr_class_weight between 0 and a half); 2: one of
     // its class (a half or more: the search's end). A pixel of another class (0) isn't traced: the denoise and the
     // upsample take a texel as the block's class, which such a pixel can't use, and only another surface could.
@@ -1068,7 +1053,7 @@ float4 main(FragmentInput input) : SV_Target0
     }
     const float centre_depth = -centre.a;
     const float tolerance = 0.02f * centre_depth + 0.02f;
-    const float3 centre_normal = ssr_block_class(texel, float3(0.0f, 1.0f, 0.0f));
+    const float3 centre_normal = ssr_block_class(texel);
     float3 sum = float3(0.0f, 0.0f, 0.0f);
     float weight_sum = 0.0f;
     [unroll]
@@ -1092,7 +1077,7 @@ float4 main(FragmentInput input) : SV_Target0
         }
         const float tent = (offset.x == 0 ? 1.0f : 0.5f) * (offset.y == 0 ? 1.0f : 0.5f);
         const float class_weight =
-            index == 4 ? 1.0f : ssr_class_weight(ssr_block_class(at, centre_normal), centre_normal);
+            index == 4 ? 1.0f : ssr_class_weight(ssr_block_class(at), centre_normal);
         const float weight = tent * saturate(1.0f - abs(-tap.a - centre_depth) / tolerance) * class_weight;
         sum += tap.rgb * weight;
         weight_sum += weight;
@@ -1176,7 +1161,7 @@ float4 main(FragmentInput input) : SV_Target0
     [unroll]
     for (int class_index = 0; class_index < 4; ++class_index)
     {
-        classes[class_index] = ssr_block_class(texels[class_index], flat_normal);
+        classes[class_index] = ssr_block_class(texels[class_index]);
     }
     // The pixel's class: its own block's (texel floor(pixel / 2): tap 0 or 1 across for an odd or even column, 0 or 2
     // down for an odd or even row), whose average evens out what a normal map turns pixel by pixel; but its own flat
