@@ -352,6 +352,25 @@ if(BTBH_BUILD_GPU_SPIKE)
         # integrate passes' sources with BTBH_VOLUME_GLOBAL_CAP.
         "production_volume_froxel_global_cap.comp|compute"
         "production_volume_integrate_global_cap.comp|compute"
+        # DIAGNOSTIC (branch diag/adreno-main-pass, not for release): compile-time cuts of the two scene fragment
+        # shaders Be The Bullet Hell v2's presets draw their lit batches with (production_model.frag.hlsl's BTBH_DIAG_*),
+        # which BTBH_GPU_DIAG_MODEL_FS=<name> draws with in their place (btbh_gpu_scene.c).
+        "production_model_2d_shadows_diag_flat.frag|fragment"
+        "production_model_2d_shadows_diag_color_only.frag|fragment"
+        "production_model_2d_shadows_diag_noshadow.frag|fragment"
+        "production_model_2d_shadows_diag_nosoft.frag|fragment"
+        "production_model_2d_shadows_diag_nolights.frag|fragment"
+        "production_model_2d_shadows_diag_constarrays.frag|fragment"
+        "production_model_2d_shadows_diag_nosurface.frag|fragment"
+        "production_model_2d_shadows_diag_lean.frag|fragment"
+        "production_model_cover_2d_shadows_diag_flat.frag|fragment"
+        "production_model_cover_2d_shadows_diag_color_only.frag|fragment"
+        "production_model_cover_2d_shadows_diag_noshadow.frag|fragment"
+        "production_model_cover_2d_shadows_diag_nosoft.frag|fragment"
+        "production_model_cover_2d_shadows_diag_nolights.frag|fragment"
+        "production_model_cover_2d_shadows_diag_constarrays.frag|fragment"
+        "production_model_cover_2d_shadows_diag_nosurface.frag|fragment"
+        "production_model_cover_2d_shadows_diag_lean.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -390,7 +409,8 @@ if(BTBH_BUILD_GPU_SPIKE)
             _shader_name STREQUAL "production_model_rc.frag" OR
             _shader_name STREQUAL "production_model_rc_2d_shadows.frag" OR
             _shader_name STREQUAL "production_model_rc_unshadowed.frag" OR
-            _shader_name MATCHES "^production_model_cover"
+            _shader_name MATCHES "^production_model_cover" OR
+            _shader_name MATCHES "^production_model_.*_diag_"
         )
             list(
                 APPEND

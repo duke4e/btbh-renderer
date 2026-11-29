@@ -4207,6 +4207,128 @@ static bool btbh_gpu_scene_variant_fragment_shader_path(
     return true;
 }
 
+/* DIAGNOSTIC (branch diag/adreno-main-pass, not for release): BTBH_GPU_DIAG_MODEL_FS=<name> draws the scene's lit
+   batches, wherever the frame picks production_model_2d_shadows.frag or production_model_cover_2d_shadows.frag (the sun's
+   shadow without the omni one, no radiance cascades: Be The Bullet Hell v2's presets), with a compile-time cut of that
+   shader beside it, production_model[_cover]_2d_shadows_diag_<name>.frag (production_model.frag.hlsl's BTBH_DIAG_*).
+   Read once with SDL_getenv, as the other BTBH_GPU_* switches; unset or empty: today's shaders, as before. Said once on
+   stderr: the variant, the file each covered shader is swapped for, and as errors an unknown name, a missing file (that
+   shader stays today's) and a scene shader no cut covers (it stays today's). */
+static const char *const btbh_gpu_scene_diag_model_fs_names[] = {
+    "flat", "color_only", "noshadow", "nosoft", "nolights", "constarrays", "nosurface", "lean"
+};
+static const char *const btbh_gpu_scene_diag_model_fs_bases[] = {
+    "production_model_2d_shadows", "production_model_cover_2d_shadows"
+};
+/* -1 unread, 0 off (unset, empty or unknown), 1 on */
+static int btbh_gpu_scene_diag_model_fs_state = -1;
+static char btbh_gpu_scene_diag_model_fs_name[32];
+/* Bits 0-1: a covered base's swap said; 2-3: its file missing said; 4: an uncovered scene shader said. */
+static uint32_t btbh_gpu_scene_diag_model_fs_said;
+
+static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]) {
+    if (btbh_gpu_scene_diag_model_fs_state < 0) {
+        const char *value = SDL_getenv("BTBH_GPU_DIAG_MODEL_FS");
+        btbh_gpu_scene_diag_model_fs_state = 0;
+        if (value != NULL && value[0] != '\0') {
+            for (size_t index = 0u; index < SDL_arraysize(btbh_gpu_scene_diag_model_fs_names); ++index) {
+                if (strcmp(value, btbh_gpu_scene_diag_model_fs_names[index]) == 0) {
+                    btbh_gpu_scene_diag_model_fs_state = 1;
+                    (void)snprintf(
+                        btbh_gpu_scene_diag_model_fs_name,
+                        sizeof(btbh_gpu_scene_diag_model_fs_name),
+                        "%s",
+                        value
+                    );
+                }
+            }
+            if (btbh_gpu_scene_diag_model_fs_state == 1) {
+                (void)fprintf(
+                    stderr,
+                    "BTBH_GPU_DIAG_MODEL_FS=%s: the scene's lit batches draw with production_model_2d_shadows_diag_%s.frag "
+                    "and production_model_cover_2d_shadows_diag_%s.frag in place of production_model_2d_shadows.frag and "
+                    "production_model_cover_2d_shadows.frag (diagnostic build, branch diag/adreno-main-pass)\n",
+                    value,
+                    value,
+                    value
+                );
+            } else {
+                (void)fprintf(
+                    stderr,
+                    "BTBH_GPU_DIAG_MODEL_FS=%s: error: no such variant (flat, color_only, noshadow, nosoft, nolights, "
+                    "constarrays, nosurface, lean); today's shaders draw\n",
+                    value
+                );
+            }
+            (void)fflush(stderr);
+        }
+    }
+    if (btbh_gpu_scene_diag_model_fs_state != 1) {
+        return;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    const char *file = slash != NULL && (backslash == NULL || slash > backslash)
+        ? slash + 1
+        : (backslash != NULL ? backslash + 1 : path);
+    /* "<base>.frag.spv" or "<base>.frag.metallib" */
+    const char *frag = strstr(file, ".frag.");
+    if (frag == NULL) {
+        return;
+    }
+    const size_t base_length = (size_t)(frag - file);
+    const char *extension = frag + strlen(".frag");
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        const char *base = btbh_gpu_scene_diag_model_fs_bases[which];
+        if (strlen(base) != base_length || strncmp(file, base, base_length) != 0) {
+            continue;
+        }
+        char filename[160];
+        char candidate[BTBH_GPU_SCENE_PATH_CAPACITY];
+        (void)snprintf(
+            filename,
+            sizeof(filename),
+            "%s_diag_%s.frag%s",
+            base,
+            btbh_gpu_scene_diag_model_fs_name,
+            extension
+        );
+        if (!btbh_gpu_scene_sibling_path(path, filename, candidate) || !SDL_GetPathInfo(candidate, NULL)) {
+            if ((btbh_gpu_scene_diag_model_fs_said & (4u << which)) == 0u) {
+                btbh_gpu_scene_diag_model_fs_said |= 4u << which;
+                (void)fprintf(
+                    stderr,
+                    "BTBH_GPU_DIAG_MODEL_FS=%s: error: %s is missing (build the shaders from this branch); %s.frag "
+                    "draws as today\n",
+                    btbh_gpu_scene_diag_model_fs_name,
+                    filename,
+                    base
+                );
+                (void)fflush(stderr);
+            }
+            return;
+        }
+        if ((btbh_gpu_scene_diag_model_fs_said & (1u << which)) == 0u) {
+            btbh_gpu_scene_diag_model_fs_said |= 1u << which;
+            (void)fprintf(stderr, "BTBH_GPU_DIAG_MODEL_FS=%s: %s.frag -> %s\n", btbh_gpu_scene_diag_model_fs_name, base, candidate);
+            (void)fflush(stderr);
+        }
+        (void)memcpy(path, candidate, strlen(candidate) + 1u);
+        return;
+    }
+    if ((btbh_gpu_scene_diag_model_fs_said & 16u) == 0u) {
+        btbh_gpu_scene_diag_model_fs_said |= 16u;
+        (void)fprintf(
+            stderr,
+            "BTBH_GPU_DIAG_MODEL_FS=%s: error: a batch draws with %s, which no diagnostic cut covers (only the two "
+            "_2d_shadows shaders have them); it draws as today (said once)\n",
+            btbh_gpu_scene_diag_model_fs_name,
+            file
+        );
+        (void)fflush(stderr);
+    }
+}
+
 /* RFC 0012's name check: a lifted batch needs production_model_lift.vert (or production_model_detail_table_lift.vert),
    files new in 0.11.0, beside the host's static vertex shader. A missing one fails the present with its path; a
    SPIR-V one must name the heightfield (height_lift_field: SPIR-V keeps its resources' names), so that a file of
@@ -4501,6 +4623,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         )) {
         return false;
     }
+    /* (Diagnostic: BTBH_GPU_DIAG_MODEL_FS's cut in place of the covered scene shaders; unset, nothing changes.) */
+    btbh_gpu_scene_diag_model_fs(variant_fragment_shader_path);
     const char *selected_fragment_shader_path =
         variant_fragment_shader_path;
     char fast_unlit_fragment_shader_path[

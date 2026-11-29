@@ -20,6 +20,47 @@
 #define BTBH_COVER 0
 #endif
 
+// DIAGNOSTIC BUILDS (branch diag/adreno-main-pass, not for release): compile-time cuts of this shader, each in a
+// production_model[_cover]_2d_shadows_diag_<name>.frag of its own, which BTBH_GPU_DIAG_MODEL_FS=<name> draws with
+// (btbh_gpu_scene.c, btbh_gpu_scene_diag_model_fs). Compile-time, not run-time branches, so that the cut code is gone
+// from the shader the driver compiles (its registers, its size), not just skipped. All 0: this shader as it was, to
+// the byte. Every cut keeps each resource the shader declares in use (btbh_diag_keep_resources), so a cut shader
+// reflects the same samplers and uniform buffers as the one it replaces.
+// FLAT: the albedo texture times the vertex colour (and the alpha cut-off), nothing else.
+#ifndef BTBH_DIAG_FLAT
+#define BTBH_DIAG_FLAT 0
+#endif
+// COLOR_ONLY: the full shading, with SV_Target0 the only output the shader declares (the other five are gone).
+#ifndef BTBH_DIAG_COLOR_ONLY
+#define BTBH_DIAG_COLOR_ONLY 0
+#endif
+// NO_SHADOWS: every shadow lookup (the sun's tent or soft filter, the fill's, the spot's, the spot occluder's share,
+// the particle transmittance) is 1, lit.
+#ifndef BTBH_DIAG_NO_SHADOWS
+#define BTBH_DIAG_NO_SHADOWS 0
+#endif
+// NO_SOFT: the sun's soft filter (percentage-closer soft shadows, 124 comparison taps over its branches) compiled out;
+// the sun takes the tent filter the soft filter's absence (directional_shadow_filter 0, the Low preset) takes today.
+#ifndef BTBH_DIAG_NO_SOFT
+#define BTBH_DIAG_NO_SOFT 0
+#endif
+// NO_LIGHTS: no street lamp loop (evaluate_lamps) and no point light loop (evaluate_point_lights).
+#ifndef BTBH_DIAG_NO_LIGHTS
+#define BTBH_DIAG_NO_LIGHTS 0
+#endif
+// CONST_ARRAYS: no constant array left for the compiler to place in memory: the soft filter's tap table and blocker
+// search and the SH basis written out as straight code with literal constants.
+#ifndef BTBH_DIAG_CONST_ARRAYS
+#define BTBH_DIAG_CONST_ARRAYS 0
+#endif
+// NO_SURFACE: no surface variants (water, ice, rim, glints...) and no refraction, no procedural surface detail, rain,
+// wetness, world detail (single or table), cover or cloud shadows.
+#ifndef BTBH_DIAG_NO_SURFACE
+#define BTBH_DIAG_NO_SURFACE 0
+#endif
+#define BTBH_DIAG (BTBH_DIAG_FLAT || BTBH_DIAG_COLOR_ONLY || BTBH_DIAG_NO_SHADOWS || BTBH_DIAG_NO_SOFT || \
+    BTBH_DIAG_NO_LIGHTS || BTBH_DIAG_CONST_ARRAYS || BTBH_DIAG_NO_SURFACE)
+
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
 
@@ -823,7 +864,11 @@ float3 evaluate_directional_light(
 float3 evaluate_point_lights(float3 world_position, float3 normal)
 {
     float3 light = float3(0.0f, 0.0f, 0.0f);
+#if BTBH_DIAG_NO_LIGHTS
+    const uint count = 0u;
+#else
     const uint count = min((uint)point_light_count.x, 32u);
+#endif
     for (uint i = 0u; i < count; ++i)
     {
         const float4 position_radius = point_lights[i * 2u];
@@ -927,6 +972,9 @@ float3 evaluate_spot_light(
 // of the sun's light left (1 in the clear, 1 - cloud_controls.w under a cloud).
 float btbh_cloud_light(float3 world_position)
 {
+#if BTBH_DIAG_NO_SURFACE
+    return 1.0f;
+#else
     const float strength = cloud_controls.w;
     const float3 to_sun = -directional_direction_energy.xyz;
     if (strength <= 0.0f || to_sun.y <= 0.05f)
@@ -943,6 +991,7 @@ float btbh_cloud_light(float3 world_position)
     const float threshold = 1.0f - cloud_shape.x;
     const float cover = smoothstep(threshold - cloud_shape.y, threshold + cloud_shape.y, density);
     return 1.0f - strength * cover;
+#endif
 }
 
 // Street lamps: point lights through the sun's BRDF, so the surface's own normal (its bump) and roughness (its
@@ -958,7 +1007,11 @@ float3 evaluate_lamps(
     float3 f0
 )
 {
+#if BTBH_DIAG_NO_LIGHTS
+    const uint count = 0u;
+#else
     const uint count = min((uint)(lamp_controls.x + 0.5f), (uint)BTBH_MAX_LAMPS);
+#endif
     const float core_squared = max(lamp_controls.y * lamp_controls.y, 0.0001f);
     float3 lighting = 0.0f;
     [loop]
@@ -1086,6 +1139,34 @@ float tent_shadow_visibility_4x4(
 // Tyrian3D: percentage-closer soft shadows through the primary map's comparison binding (t8).
 // Vogel discs (golden-angle spirals, radius 1: even in area, so no tap pattern repeats) of 8, 16 and 32 taps in one
 // table: x, y and the tap's weight (1 - 0.75 r^2: less towards the rim, the penumbra's ends smoother).
+#if BTBH_DIAG_CONST_ARRAYS
+// (Diagnostic: the same table as the three lists below, each tap written out as its own literal-constant tap.)
+#define BTBH_DIAG_SHADOW_TAPS_8(T) \
+    T(0.2500f, 0.0000f, 0.9531f) T(-0.3193f, 0.2925f, 0.8594f) T(0.0489f, -0.5569f, 0.7656f) T(0.4024f, 0.5249f, 0.6719f) \
+    T(-0.7385f, -0.1306f, 0.5781f) T(0.6996f, -0.4450f, 0.4844f) T(-0.2340f, 0.8705f, 0.3906f) T(-0.4463f, -0.8593f, 0.2969f)
+#define BTBH_DIAG_SHADOW_TAPS_16(T) \
+    T(0.1768f, 0.0000f, 0.9766f) T(-0.2258f, 0.2068f, 0.9297f) T(0.0346f, -0.3938f, 0.8828f) T(0.2846f, 0.3712f, 0.8359f) \
+    T(-0.5222f, -0.0924f, 0.7891f) T(0.4947f, -0.3147f, 0.7422f) T(-0.1655f, 0.6155f, 0.6953f) T(-0.3156f, -0.6076f, 0.6484f) \
+    T(0.6846f, 0.2500f, 0.6016f) T(-0.7123f, 0.2940f, 0.5547f) T(0.3434f, -0.7337f, 0.5078f) T(0.2537f, 0.8089f, 0.4609f) \
+    T(-0.7647f, -0.4432f, 0.4141f) T(0.8971f, -0.1972f, 0.3672f) T(-0.5475f, 0.7788f, 0.3203f) T(-0.1265f, -0.9761f, 0.2734f)
+#define BTBH_DIAG_SHADOW_TAPS_32(T) \
+    T(0.1250f, 0.0000f, 0.9883f) T(-0.1596f, 0.1462f, 0.9648f) T(0.0244f, -0.2784f, 0.9414f) T(0.2012f, 0.2625f, 0.9180f) \
+    T(-0.3693f, -0.0653f, 0.8945f) T(0.3498f, -0.2225f, 0.8711f) T(-0.1170f, 0.4352f, 0.8477f) T(-0.2231f, -0.4296f, 0.8242f) \
+    T(0.4841f, 0.1768f, 0.8008f) T(-0.5036f, 0.2079f, 0.7773f) T(0.2428f, -0.5188f, 0.7539f) T(0.1794f, 0.5720f, 0.7305f) \
+    T(-0.5408f, -0.3134f, 0.7070f) T(0.6344f, -0.1395f, 0.6836f) T(-0.3871f, 0.5507f, 0.6602f) T(-0.0894f, -0.6902f, 0.6367f) \
+    T(0.5491f, 0.4628f, 0.6133f) T(-0.7389f, 0.0306f, 0.5898f) T(0.5390f, -0.5363f, 0.5664f) T(-0.0361f, 0.7798f, 0.5430f) \
+    T(-0.5128f, -0.6145f, 0.5195f) T(0.8124f, 0.1093f, 0.4961f) T(-0.6883f, 0.4789f, 0.4727f) T(0.1881f, -0.8361f, 0.4492f) \
+    T(0.4350f, 0.7592f, 0.4258f) T(-0.8504f, -0.2713f, 0.4023f) T(0.8261f, -0.3817f, 0.3789f) T(-0.3579f, 0.8552f, 0.3555f) \
+    T(-0.3194f, -0.8880f, 0.3320f) T(0.8499f, 0.4467f, 0.3086f) T(-0.9440f, 0.2488f, 0.2852f) T(0.5366f, -0.8345f, 0.2617f)
+// One tap of the soft filter's disc (primary_directional_soft_visibility's loop body, the table's entry inlined).
+#define BTBH_DIAG_SOFT_TAP(x, y, w) \
+    lit += (w) * directional_shadow_compare_texture.SampleCmpLevelZero( \
+        directional_shadow_compare_sampler, \
+        uv + float2(x, y) * radius_uv, \
+        reference + dot(tap_gradient, float2(x, y)) \
+    ); \
+    weights += (w);
+#else
 static const float3 shadow_taps[56] = {
     // 8
     float3(0.2500f, 0.0000f, 0.9531f), float3(-0.3193f, 0.2925f, 0.8594f), float3(0.0489f, -0.5569f, 0.7656f), float3(0.4024f, 0.5249f, 0.6719f),
@@ -1110,6 +1191,7 @@ static const float3 shadow_taps[56] = {
 static const float2 shadow_search[4] = {
     float2(0.4365f, 0.1091f), float2(-0.1091f, 0.4365f), float2(-0.4365f, -0.1091f), float2(0.1091f, -0.4365f)
 };
+#endif
 
 // The sun's apparent size: how much wider its penumbra grows per world unit between a blocker and the
 // surface it shadows (at softness 1; directional_shadow_controls.y scales it, 0 leaves the comparison
@@ -1222,7 +1304,14 @@ float primary_directional_soft_visibility(
     [loop]
     for (int i = 0; i <= 4; ++i)
     {
+#if BTBH_DIAG_CONST_ARRAYS
+        const float2 disc = i == 0 ? float2(0.4365f, 0.1091f)
+            : (i == 1 ? float2(-0.1091f, 0.4365f)
+            : (i == 2 ? float2(-0.4365f, -0.1091f)
+            : (i == 3 ? float2(0.1091f, -0.4365f) : float2(0.0f, 0.0f))));
+#else
         const float2 disc = i < 4 ? shadow_search[i] : float2(0.0f, 0.0f);
+#endif
         const float2 offset = disc * search_uv;
         const float4 depths = directional_shadow_texture.GatherRed(
             directional_shadow_sampler,
@@ -1273,6 +1362,9 @@ float primary_directional_soft_visibility(
     }
     else if (radius_texels <= 3.0f)
     {
+#if BTBH_DIAG_CONST_ARRAYS
+        BTBH_DIAG_SHADOW_TAPS_8(BTBH_DIAG_SOFT_TAP)
+#else
         [unroll]
         for (int i = 0; i < 8; ++i)
         {
@@ -1284,9 +1376,13 @@ float primary_directional_soft_visibility(
             );
             weights += tap.z;
         }
+#endif
     }
     else if (radius_texels <= 5.5f)
     {
+#if BTBH_DIAG_CONST_ARRAYS
+        BTBH_DIAG_SHADOW_TAPS_16(BTBH_DIAG_SOFT_TAP)
+#else
         [unroll]
         for (int i = 8; i < 24; ++i)
         {
@@ -1298,9 +1394,13 @@ float primary_directional_soft_visibility(
             );
             weights += tap.z;
         }
+#endif
     }
     else
     {
+#if BTBH_DIAG_CONST_ARRAYS
+        BTBH_DIAG_SHADOW_TAPS_32(BTBH_DIAG_SOFT_TAP)
+#else
         [unroll]
         for (int i = 24; i < 56; ++i)
         {
@@ -1312,6 +1412,7 @@ float primary_directional_soft_visibility(
             );
             weights += tap.z;
         }
+#endif
     }
     return lit / weights;
 }
@@ -1327,15 +1428,20 @@ float primary_directional_visibility(
     bool plain
 )
 {
+#if BTBH_DIAG_NO_SHADOWS
+    return 1.0f;
+#else
     if (directional_shadow_controls.x < 0.5f)
     {
         return 1.0f;
     }
+#if !BTBH_DIAG_NO_SOFT
     [branch]
     if (directional_shadow_controls.z > 0.5f)
     {
         return primary_directional_soft_visibility(world_position, face_normal, plain);
     }
+#endif
     // The sun's map (BTBH_GPU_PRIMARY_DIRECTIONAL_SHADOW_MAP_SIZE unless the host set its size).
     uint map_width;
     uint map_height;
@@ -1397,6 +1503,7 @@ float primary_directional_visibility(
         primary_directional_shadow_map_size,
         radius_texels
     );
+#endif
 }
 
 float secondary_directional_visibility(
@@ -1404,6 +1511,9 @@ float secondary_directional_visibility(
     float3 normal
 )
 {
+#if BTBH_DIAG_NO_SHADOWS
+    return 1.0f;
+#else
     if (secondary_directional_shadow_controls.x < 0.5f)
     {
         return 1.0f;
@@ -1444,6 +1554,7 @@ float secondary_directional_visibility(
         512.0f,
         1.0f + max(secondary_directional_shadow_controls.y, 0.0f)
     );
+#endif
 }
 
 float omni_projected_depth(
@@ -1535,6 +1646,9 @@ float spot_visibility(
     float3 normal
 )
 {
+#if BTBH_DIAG_NO_SHADOWS
+    return 1.0f;
+#else
     // unlit_enabled bit 8 (256: BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW, since 0.10.0): none received.
     if (spot_shadow_controls.x < 0.5f || (unlit_enabled & 256u) != 0u)
     {
@@ -1585,6 +1699,7 @@ float spot_visibility(
         1024.0f,
         1.0f + max(spot_shadow_controls.y, 0.0f)
     );
+#endif
 }
 #endif
 
@@ -1598,6 +1713,9 @@ float spot_occluder_share(
     float visibility
 )
 {
+#if BTBH_DIAG_NO_SHADOWS
+    return 0.0f;
+#else
     const float strength = saturate(spot_cutoffs.z);
     const float reach = spot_cutoffs.w;
     if (
@@ -1649,6 +1767,7 @@ float spot_occluder_share(
     const float close =
         1.0f - smoothstep(reach * 0.4f, reach, occluder_distance);
     return strength * (1.0f - visibility) * close;
+#endif
 }
 #endif
 
@@ -1657,6 +1776,20 @@ float3 evaluate_irradiance_sh(float3 direction)
     const float x = direction.x;
     const float y = direction.y;
     const float z = direction.z;
+#if BTBH_DIAG_CONST_ARRAYS
+    // (Diagnostic: the basis below, term by term, without the local array.)
+    const float3 irradiance =
+        irradiance_sh[0].rgb * 0.2820948f +
+        irradiance_sh[1].rgb * (0.48860252f * y) +
+        irradiance_sh[2].rgb * (0.48860252f * z) +
+        irradiance_sh[3].rgb * (0.48860252f * x) +
+        irradiance_sh[4].rgb * (1.0925485f * x * y) +
+        irradiance_sh[5].rgb * (1.0925485f * y * z) +
+        irradiance_sh[6].rgb * (0.31539157f * (3.0f * z * z - 1.0f)) +
+        irradiance_sh[7].rgb * (1.0925485f * x * z) +
+        irradiance_sh[8].rgb * (0.54627424f * (x * x - y * y));
+    return max(irradiance, 0.0f);
+#else
     const float basis[9] = {
         0.2820948f,
         0.48860252f * y,
@@ -1675,6 +1808,7 @@ float3 evaluate_irradiance_sh(float3 direction)
         irradiance += irradiance_sh[index].rgb * basis[index];
     }
     return max(irradiance, 0.0f);
+#endif
 }
 
 float3 sample_procedural_sky(float3 direction)
@@ -2261,6 +2395,9 @@ float apply_surface_wetness(
     float roughness
 )
 {
+#if BTBH_DIAG_NO_SURFACE
+    return roughness;
+#else
     const float wetness = saturate(surface_wetness.x);
     const uint pattern = (uint)(detail_parameters.w + 0.5f);
     if (wetness <= 0.0f || (pattern != 1u && pattern != 3u && pattern != 4u && pattern != 7u))
@@ -2287,6 +2424,7 @@ float apply_surface_wetness(
     const float wet = wetness * up * lerp(0.6f, 1.0f, puddle);
     albedo.rgb *= lerp(1.0f, 0.7f, wet);
     return lerp(roughness, lerp(0.22f, 0.06f, puddle), wet);
+#endif
 }
 
 // RFC 0008: the batch's world detail, after the first set's samples and before apply_surface (so derivatives are
@@ -2572,6 +2710,9 @@ FragmentOutput shade_fragment(FragmentInput input)
         lod_bias
     ).rgb;
     float3 world_gradient = float3(0.0f, 0.0f, 0.0f);
+#if BTBH_DIAG_NO_SURFACE
+    const float3 detail_gradient = float3(0.0f, 0.0f, 0.0f);
+#else
     if (world_detail_mode.x != 0u)
     {
         if ((world_detail_mode.x & btbh_world_detail_map_table) != 0u)
@@ -2592,6 +2733,7 @@ FragmentOutput shade_fragment(FragmentInput input)
     );
     const float3 detail_gradient = apply_surface_detail(input, albedo_sample, emission)
         + btbh_rain_ripples(input);
+#endif
     // The only discard: the alpha cut-off, the dig mask and the coverage cut, after the last derivative.
     if (albedo_sample.a < alpha_cutoff || dug || btbh_coverage_cut)
     {
@@ -2640,6 +2782,7 @@ FragmentOutput shade_fragment(FragmentInput input)
     float metalness = saturate(orm.b * material_factors.w);
     // RFC 0020: the cover (world_detail_mode.z bits 0-1: 1 the first layer, 2 the second; bit 2: the batch is
     // see-through), a uniform branch (a still-ice batch without a cover runs none of it).
+#if !BTBH_DIAG_NO_SURFACE
     [branch]
     if ((world_detail_mode.z & 3u) != 0u)
     {
@@ -2656,6 +2799,7 @@ FragmentOutput shade_fragment(FragmentInput input)
             metalness
         );
     }
+#endif
     // Glass (detail pattern 5) reflects like coated glass (as much as a cover leaves of it).
     const float3 f0 = max(
         lerp(float3(0.04f, 0.04f, 0.04f), albedo_sample.rgb, metalness),
@@ -2692,6 +2836,7 @@ FragmentOutput shade_fragment(FragmentInput input)
                 (unlit_enabled & 3u) == 3u
             );
             // RFC 0013 phase 2: the particles' shadow too (particle_shadow 2).
+#if !BTBH_DIAG_NO_SHADOWS
             [branch]
             if (directional_shadow_controls.w > 0.5f)
             {
@@ -2702,6 +2847,7 @@ FragmentOutput shade_fragment(FragmentInput input)
                     input.world_position
                 );
             }
+#endif
             albedo_sample.rgb *= lerp(
                 BTBH_UNLIT_SHADOW_LIGHT,
                 1.0f,
@@ -2947,6 +3093,7 @@ FragmentOutput shade_fragment(FragmentInput input)
         );
     }
     // RFC 0013 phase 2: the particles' shadow on the surface (particle_shadow 2: a smoke column's on the street).
+#if !BTBH_DIAG_NO_SHADOWS
     [branch]
     if (directional_shadow_controls.w > 0.5f)
     {
@@ -2957,6 +3104,7 @@ FragmentOutput shade_fragment(FragmentInput input)
             input.world_position
         );
     }
+#endif
 #endif
     const float3 sun_lighting = evaluate_directional_light(
         directional_direction_energy.xyz,
@@ -3229,6 +3377,124 @@ FragmentOutput refract_fragment(FragmentInput input)
     return output;
 }
 
+#if BTBH_DIAG
+// (Diagnostic) every resource this variant declares, read in a branch no draw takes (main: surface_variant is never
+// 0x7fffffff, a uniform the compiler can't know), so that each stays in use: the cut shader reflects the samplers and
+// uniform buffers of the one it replaces, and its bindings stay those SDL_GPU lays out for it.
+float4 btbh_diag_keep_resources(float2 uv)
+{
+    float4 kept = albedo_texture.SampleLevel(albedo_sampler, uv, 0.0f)
+        + emission_texture.SampleLevel(emission_sampler, uv, 0.0f)
+        + normal_texture.SampleLevel(normal_sampler, uv, 0.0f)
+        + orm_texture.SampleLevel(orm_sampler, uv, 0.0f)
+        + brdf_lut_texture.SampleLevel(brdf_lut_sampler, uv, 0.0f).xyxy
+        + dig_mask_texture.SampleLevel(dig_mask_sampler, uv, 0.0f)
+        + world_detail_albedo_texture.SampleLevel(world_detail_albedo_sampler, uv, 0.0f)
+        + world_detail_normal_texture.SampleLevel(world_detail_normal_sampler, uv, 0.0f)
+        + world_detail_orm_texture.SampleLevel(world_detail_orm_sampler, uv, 0.0f)
+        + world_detail_maps.SampleLevel(world_detail_maps_sampler, float3(uv, 0.0f), 0.0f)
+        + camera_position + dig_mask_origin + world_detail_table_tiles[0];
+#if BTBH_DIRECTIONAL_SHADOWS
+    kept += directional_shadow_texture.SampleLevel(directional_shadow_sampler, uv, 0.0f)
+        + secondary_directional_shadow_texture.SampleLevel(secondary_directional_shadow_sampler, uv, 0.0f)
+        + spot_shadow_texture.SampleLevel(spot_shadow_sampler, uv, 0.0f)
+        + directional_shadow_compare_texture.SampleCmpLevelZero(directional_shadow_compare_sampler, uv, 0.5f)
+        + particle_transmittance_texture.SampleLevel(particle_transmittance_sampler, uv, 0.0f);
+#if BTBH_OMNI_SHADOWS
+    kept += omni_shadow_texture.SampleLevel(omni_shadow_sampler, float3(uv, 1.0f), 0.0f);
+#endif
+#endif
+#if BTBH_COVER
+    kept += cover_color_roughness[0];
+#endif
+    return kept;
+}
+
+#if BTBH_DIAG_FLAT
+// (Diagnostic) the albedo texture times the vertex colour, cut at the alpha cut-off; the other targets constant.
+FragmentOutput btbh_diag_flat_fragment(FragmentInput input)
+{
+    const float4 albedo = albedo_texture.SampleBias(
+        albedo_sampler,
+        input.texture_coordinate,
+        procedural_controls.w
+    ) * input.color;
+    if (albedo.a < alpha_cutoff)
+    {
+        discard;
+    }
+    FragmentOutput output;
+    output.color = albedo;
+    output.ambient = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    output.normal = float4(0.5f, 0.5f, 1.0f, 1.0f);
+    output.ambient_specular = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    output.emission = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    output.velocity = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return output;
+}
+#endif
+
+#if BTBH_DIAG_COLOR_ONLY
+// (Diagnostic) the colour target alone: the shader declares no other output.
+struct BTBHDiagColorOutput
+{
+    float4 color : SV_Target0;
+};
+
+BTBHDiagColorOutput main(FragmentInput input)
+#else
+FragmentOutput main(FragmentInput input)
+#endif
+{
+#if BTBH_DIAG_FLAT
+    const bool refracts = false;
+    FragmentOutput output = btbh_diag_flat_fragment(input);
+#elif BTBH_DIAG_NO_SURFACE
+    const bool refracts = false;
+    FragmentOutput output = shade_fragment(input);
+#else
+    const bool refracts = surface_variant == btbh_surface_refract;
+    FragmentOutput output;
+    if (refracts)
+    {
+        output = refract_fragment(input);
+    }
+    else
+    {
+        output = shade_fragment(input);
+    }
+#endif
+    output.velocity = float4(
+        btbh_temporal_velocity(input.motion_clip_xy, input.motion_clip_w),
+        0.0f,
+        0.0f
+    );
+    if (procedural_controls.z > 0.0f)
+    {
+        // The transparent pass's second target is the reactive mask, not the ambient light.
+        output.ambient = float4(
+            refracts
+                ? saturate(output.ambient.x * procedural_controls.z)
+                : btbh_temporal_reactive(output.color, procedural_controls.z),
+            0.0f,
+            0.0f,
+            0.0f
+        );
+    }
+    [branch]
+    if (surface_variant == 0x7fffffffu)
+    {
+        output.color += btbh_diag_keep_resources(input.texture_coordinate);
+    }
+#if BTBH_DIAG_COLOR_ONLY
+    BTBHDiagColorOutput color_only;
+    color_only.color = output.color;
+    return color_only;
+#else
+    return output;
+#endif
+}
+#else
 FragmentOutput main(FragmentInput input)
 {
     const bool refracts = surface_variant == btbh_surface_refract;
@@ -3260,3 +3526,4 @@ FragmentOutput main(FragmentInput input)
     }
     return output;
 }
+#endif
