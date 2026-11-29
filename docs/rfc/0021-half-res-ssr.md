@@ -782,3 +782,26 @@ from the text above, and why:
     1.69 % at 4K High in the first build, **7.58 % and 1.79 %** with the fixes (with the review's 45-60 degrees 7.85 %
     and 1.99 %, with no heading term 7.16 % and 1.70 %: the trace's class rule takes about 0.25 % at the Deck preset
     and the heading term 0.4 %); the bench is one view, which the class read by the line doesn't enter.
+14. **The cost log's split frames get an `ssr` group** (0.21.0, `feature/0.21.0-small`, asked for by v2 after 0.20.0).
+    Decision 9 put the three passes in the pass frames' `ssr` step, but the split frames (`split=1`, the lines v2's
+    `tools/gpu_cost.py` reads per group) have no steps: one piece took everything from the occlusion to the reflections
+    as `ssao_ms`, so half-resolution SSR's passes against the full-resolution resolve couldn't be read there. The
+    grouping is the same in one view and with two views (the screen passes draw every view in one pass); the
+    difference was only split frames against pass frames.
+    - **Now** a split frame cuts its `ssao` piece where a pass frame's `ao` step ends, and times the reflections as
+      `ssr_ms` (`BTBH_GPU_COST_GROUP_SSR`, after the prepass's group): exactly the pass frames' `ssr` step, so `ssr_ms`
+      keeps the meaning decision 9 gave it, on both lines. With SSR at full resolution that is the SSAO's resolve (which
+      also lays the occlusion when the SSAO runs); with the flag the trace, the denoise and the upsample, with the
+      resolve before them where the SSAO runs it. So `ssr_ms` with the flag less `ssr_ms` without is the reflections'
+      change either way. Printed only on frames that drew reflections, as the volumes' and the prepass's groups are.
+    - **What `ssao_ms` holds in split frames changes** on frames with SSR: the occlusion's passes alone (the HBAO, or
+      the SSAO and its denoise; the SSAO's resolve only with SSR off), where 0.20.0's held the reflections too; with
+      SSR and no occlusion it is 0, as on a frame with neither. Frames without SSR print what they printed before.
+      0.20.0's `ssao_ms` is the new `ssao_ms + ssr_ms` (`frame_bench_summary.py --group ssao+ssr`).
+    - **The pass frames** cut the same pieces as before (the `ao` step's end is now a group's split instead of a
+      step's), so their lines and steps are unchanged. A split frame with both the occlusion and the reflections is cut
+      once more, so its `gpu_ms` (the sum of its pieces) carries one more submission floor (about 0.07 ms here), as the
+      prepass's piece does. Without the cost log the splits do nothing: no frame changes.
+    - **The test:** `btbh_gpu_scene_prepass_smoke`'s cost-log run (`btbh_gpu_scene_prepass_smoke_cost_log`) presents
+      phases with the SSAO and SSR at full and half resolution, in one view and two, and with the HBAO and no SSR: every
+      split line with SSR has `ssr_ms` and `ssao_ms` above 0, every one without SSR no `ssr_ms`.
