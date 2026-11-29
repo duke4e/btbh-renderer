@@ -2262,7 +2262,11 @@ static void check_refusals(SmokeWindow *smoke) {
 /* The lazy creation log's entries since the last report: graphics pipelines (those of the prepass, a scene vertex shader
    with production_shadow_fast.frag and no colour target, apart; and the scene's opaque ones with depth LESS_EQUAL) and
    shaders. entries: all of them, to tell that none was dropped (the window keeps BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY
-   between reports). */
+   between reports). The counts are the same on every backend: the prepass's pipelines have no colour target on Metal
+   too (its render pass binds none). The log names a pipeline's shaders from a table of the shaders made by handle;
+   until 0.20.0 a Metal shader made at a released one's address (SDL's Metal backend frees a shader at its release)
+   kept the old file's name there, and the Mac's run counted opaque pipelines as the prepass's
+   (btbh_gpu_lazy_creation_smoke checks the table). */
 typedef struct Creations {
     uint32_t entries;
     uint32_t pipelines;
@@ -2477,7 +2481,8 @@ static int check_cost_log(BTBHGPUDevice *device) {
             SMOKE_SHADER_FORMAT, NULL, 0u, NULL, 0u, &pass, 1u, &canvas_report) == BTBH_GPU_OK);
     }
     (void)fflush(stdout);
-    assert(smoke_dup2(saved, smoke_fileno(stdout)) == 0);
+    /* (POSIX dup2 returns the new descriptor, Windows' _dup2 0: both -1 on failure.) */
+    assert(smoke_dup2(saved, smoke_fileno(stdout)) != -1);
     (void)smoke_close(saved);
     close_window(&smoke);
     FILE *log = fopen(path, "r");

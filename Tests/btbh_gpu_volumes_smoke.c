@@ -3703,7 +3703,6 @@ static void check_global_cap_parity(SmokeWindow *smoke) {
     static const uint8_t qualities[3] = {
         BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, BTBH_GPU_SCENE_VOLUME_QUALITY_HIGH, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC,
     };
-    static const char *const names[3] = {"LOW", "HIGH", "ANALYTIC"};
     double worst[3] = {0.0, 0.0, 0.0};
     uint32_t capped = 0u;
     for (uint32_t q = 0u; q < 3u; ++q) {
