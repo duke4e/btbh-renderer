@@ -9,10 +9,18 @@ All notable changes to this project are documented here. The format follows
 ### 0.20.0: the Mac's check of v0.19.1
 
 From the Mac's `tools/check.sh` on Apple silicon (macOS 27.2, Metal) against v0.19.1: 47 of 53 native tests passed, two
-didn't compile under clang's `-Werror`. On `feature/0.20.0-mac-fixes` (from master `ac9457a9`). Tests and documentation,
-and a diagnostic accessor for the smokes: no frame changes anywhere, and no shader changes bytes.
+didn't compile under clang's `-Werror`. On `feature/0.20.0-mac-fixes` (from master `ac9457a9`). One fix on Metal (a NaN
+light factor), the tests' expectations on Metal, documentation and a diagnostic accessor for the smokes. No frame changes
+on Vulkan, to the byte. Shaders: rebuild them (16 of 105 change bytes: `production_model*.frag` and
+`production_rc_material_source.frag`, the light factor's clamp).
 
 #### Fixed
+- **Light factor on Metal: a NaN in custom x drew the full light** (`BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR`, whose
+  NaN is 0). Metal compiles the metallibs with fast math, which assumes no NaN and may take `x > 0 ? min(x, 1) : 0` as a
+  clamp whose min returns a NaN's other operand, 1; factors 0 and below were right (v2's blackouts work on Metal).
+  `production_light_factor.hlsli` now clamps on x's bits (integer operations fast math can't fold), with the same factor
+  for every x where the comparison is honoured: Vulkan draws the same. `btbh_gpu_scene_flags_smoke` checks 0, -1.5 and
+  NaN apart too.
 - **Tests under clang `-Wall -Wextra -Werror`:** `btbh_gpu_scene_target_view_smoke`'s `ViewShot` initializers name
   `mirror` (`-Wmissing-field-initializers`); `btbh_gpu_scene_views_smoke`'s old-shader helpers, used only on the SPIR-V
   path, are left out on Apple with the case that uses them (`-Wunused-function`). The same patterns elsewhere, in two
@@ -31,13 +39,12 @@ and a diagnostic accessor for the smokes: no frame changes anywhere, and no shad
   frames ran FSR 1 already, so the FSR 1 prewarm makes no pipeline; elsewhere it still makes some.
 
 #### Added
-- **Diagnostics for the cascades' `NO_RC_SOURCE` difference on Metal** (`btbh_gpu_scene_flags_smoke`: on Metal a far glow
-  flagged `NO_RC_SOURCE` doesn't render as the same scene with its emission at 0 and its source a receiver, which Vulkan
-  renders byte for byte alike). Not found by reading the code; with `BTBH_SCENE_FLAGS_RC_DIAG=<directory>` the smoke
-  prints its four renders' cascades reports, writes and compares, texture by texture, the textures the cascades read and
-  wrote after each one, renders the flagged and dark scenes in other orders and through every cascades debug view. The
-  textures come from a smoke-only accessor, `btbh_gpu_window_scene_cascade_textures` (`btbh_gpu_internal.h`), never
-  called by the renderer.
+- **Diagnostics for the radiance cascades** (`btbh_gpu_scene_flags_smoke`, `BTBH_SCENE_FLAGS_RC_DIAG=<directory>`), made
+  when the Mac's flags failure looked like `NO_RC_SOURCE` on the cascades (it was the light factor's NaN, above): for
+  `check_no_rc_source`'s renders the smoke prints the cascades reports, writes and compares, texture by texture, the
+  textures the cascades read and wrote, renders the flagged and dark scenes in other orders and through every cascades
+  debug view. On Metal they showed the cascades alike, as on Vulkan. The textures come from a smoke-only accessor,
+  `btbh_gpu_window_scene_cascade_textures` (`btbh_gpu_internal.h`), never called by the renderer.
 
 #### Documented
 - **The scene pass's colour targets per pixel**, before `BTBHGPUScenePost`: 8 bytes, 36 with auxiliary outputs (the SSAO,
