@@ -891,6 +891,9 @@ static BTBHGPUResult prewarm_with(
 
 /* 0.19.1: the last prewarm's report's prewarm_created_count (prewarm, prewarm_target). */
 static uint32_t last_prewarm_created;
+/* The last prewarm's report's upscale_mode (prewarm): FSR 1 where FSR 3 was asked for and isn't available (Metal, or
+   a device without its storage formats; btbh_gpu_fsr3_ensure). */
+static uint8_t last_prewarm_upscale_mode;
 
 /* Prewarms and checks that it succeeded; what it made comes back. */
 static BTBHGPUCreationStats prewarm(SmokeWindow *smoke, const SmokeSettings *settings, double *milliseconds) {
@@ -913,6 +916,7 @@ static BTBHGPUCreationStats prewarm(SmokeWindow *smoke, const SmokeSettings *set
     /* 0.19.1: the GPU objects it made: every pipeline the stats counted, and its textures, samplers and buffers. */
     last_prewarm_created = report.prewarm_created_count;
     assert(last_prewarm_created >= made.graphics_pipelines + made.compute_pipelines);
+    last_prewarm_upscale_mode = report.upscale_mode;
     return made;
 }
 
@@ -1459,6 +1463,10 @@ int main(void) {
     const BTBHGPUCreationStats prewarm_made = prewarm(&b, &plain, &prewarm_milliseconds);
     print_made("B prewarm", &prewarm_made, prewarm_milliseconds);
     const uint32_t b_created = last_prewarm_created;
+    /* FSR 3 asked for: run, or FSR 1 in its place where it isn't available (Metal keeps FSR 1). */
+    const bool fsr3_fell_back = last_prewarm_upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR1;
+    assert(fsr3_fell_back || last_prewarm_upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3);
+    printf("B prewarm: upscaling %s\n", fsr3_fell_back ? "FSR 1 (FSR 3 unavailable)" : "FSR 3");
     assert(b_created > prewarm_made.graphics_pipelines);
     /* It made what A's frames made, no more. */
     assert(prewarm_made.shaders == cold_made[0].shaders + cold_made[EFFECT_FRAME].shaders);
@@ -1482,7 +1490,8 @@ int main(void) {
     free_frames(warm, FRAME_COUNT);
 
     /* Other settings need other pipelines: prewarmed for FSR 1 (no temporal outputs), B makes them, and its FSR 1
-       frames then make nothing. */
+       frames then make nothing. Where FSR 3 fell back to FSR 1, B's frames ran FSR 1 already (the same post chain,
+       its anti-aliasing kept), so the FSR 1 prewarm makes no pipeline. */
     {
         const SmokeCamera camera = smoke_camera(0u);
         BTBHGPUScenePost fsr1 = smoke_post(&camera, 1u, &plain);
@@ -1492,7 +1501,13 @@ int main(void) {
         assert(prewarm_with(&b, &plain, &fsr1, &report) == BTBH_GPU_OK);
         assert(report.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR1);
         const BTBHGPUCreationStats made = creation_since(&before);
-        assert(made.graphics_pipelines > 0u);
+        printf("B prewarm for FSR 1: %llu graphics pipelines, %llu compute pipelines made\n",
+            (unsigned long long)made.graphics_pipelines, (unsigned long long)made.compute_pipelines);
+        if (fsr3_fell_back) {
+            assert(made.graphics_pipelines == 0u && made.compute_pipelines == 0u);
+        } else {
+            assert(made.graphics_pipelines > 0u);
+        }
         const SmokeCamera frame_camera = smoke_camera(EFFECT_FRAME);
         const BTBHGPUSceneLighting lighting = smoke_lighting(&plain);
         BTBHGPUScenePost post = smoke_post(&frame_camera, 0u, &plain);

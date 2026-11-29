@@ -465,19 +465,30 @@ static BTBHGPUWindowHDRState set_hdr(SmokeWindow *smoke, uint8_t mode, float pap
 }
 
 /* The encode of every pixel against the CPU reference applied to the frame: HDR10 within 1 code of 10 bits (dither
-   off), scRGB within 2e-3 relative (halves). */
+   off), scRGB within 2e-3 relative (halves). Both sides of the scRGB comparison are halves or floats, with no 8- or
+   10-bit step between them: the frame read back as halves, the encode's output as halves. One rounding of a value to a
+   half is at most 2^-10 of it (measured 0.0010 on Vulkan), so 2e-3 is twice that. The scRGB scale is the renderer's
+   (btbh_gpu_hdr_latch_frame): paper white / 80 nits, but 1 where luminance is relative (Apple's EDR, 1.0 = the
+   system's SDR white; v0.19.1's test took paper white / 80 there too, which the Mac's check.sh failed). */
 static void check_encode(SmokeWindow *smoke, const BTBHGPUWindowHDRState *state, const char *what) {
     float *frame_values = read_frame(smoke);
     uint32_t bytes_per_pixel = 0u;
     float *output = read_output(smoke, &bytes_per_pixel);
     const uint32_t composition = state->composition;
     assert(bytes_per_pixel == (composition == BTBH_GPU_SWAPCHAIN_HDR10_ST2084 ? 4u : 8u));
+    const float linear_scale = state->relative_luminance != 0u
+        ? 1.0f
+        : state->paper_white_nits / BTBH_HDR_SCRGB_NITS;
     float largest_error = 0.0f;
+    uint32_t largest_pixel = 0u;
+    uint32_t largest_channel = 0u;
+    float largest_got = 0.0f;
+    float largest_expected = 0.0f;
     uint32_t above_peak = 0u;
     for (uint32_t pixel = 0u; pixel < smoke->width * smoke->height; ++pixel) {
         float expected[3];
         btbh_hdr_encode_pixel(&frame_values[pixel * 4u], composition, state->paper_white_nits,
-            state->highlight_ratio, state->paper_white_nits / BTBH_HDR_SCRGB_NITS, expected);
+            state->highlight_ratio, linear_scale, expected);
         for (uint32_t channel = 0u; channel < 3u; ++channel) {
             const float got = output[pixel * 4u + channel];
             float error = fabsf(got - expected[channel]);
@@ -486,7 +497,13 @@ static void check_encode(SmokeWindow *smoke, const BTBHGPUWindowHDRState *state,
             } else {
                 error /= fmaxf(fabsf(expected[channel]), 1.0e-2f);
             }
-            largest_error = fmaxf(largest_error, error);
+            if (error > largest_error) {
+                largest_error = error;
+                largest_pixel = pixel;
+                largest_channel = channel;
+                largest_got = got;
+                largest_expected = expected[channel];
+            }
         }
         const float largest_frame = fmaxf(frame_values[pixel * 4u], fmaxf(frame_values[pixel * 4u + 1u],
             frame_values[pixel * 4u + 2u]));
@@ -496,6 +513,11 @@ static void check_encode(SmokeWindow *smoke, const BTBHGPUWindowHDRState *state,
     }
     printf("%s: encode error %.4f (%s), frame pixels above the peak %u\n", what, (double)largest_error,
         composition == BTBH_GPU_SWAPCHAIN_HDR10_ST2084 ? "10-bit codes" : "relative", above_peak);
+    /* (The worst value, for a failure on another GPU: where, the frame's half, what came out and what the CPU makes.) */
+    printf("%s: largest at %u,%u channel %u: frame %.6f, encoded %.6f, expected %.6f (scale %.4f)\n", what,
+        largest_pixel % smoke->width, largest_pixel / smoke->width, largest_channel,
+        (double)frame_values[largest_pixel * 4u + largest_channel], (double)largest_got, (double)largest_expected,
+        (double)linear_scale);
     if (composition == BTBH_GPU_SWAPCHAIN_HDR10_ST2084) {
         assert(largest_error <= 1.0f);
     } else {
@@ -1298,7 +1320,12 @@ static void check_tail(BTBHGPUDevice *device) {
         printf("tail %s: upscale %u, %u values out of [0, peak], %u above paper white\n", names[variant],
             (unsigned)last_upscale_mode, bad, lifted);
         if (variant == 3u) {
+#if defined(__APPLE__)
+            /* (Metal keeps FSR 1: FSR 3's passes aren't built as metallibs yet, btbh_gpu_fsr3_ensure.) */
+            assert(last_upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR1);
+#else
             assert(last_upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3);
+#endif
         }
         assert(bad == 0u);
         assert(lifted > 20u);
