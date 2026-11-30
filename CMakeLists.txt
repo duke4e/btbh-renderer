@@ -1666,7 +1666,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         set_tests_properties(btbh_gpu_scene_shadow_pcf_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The lean scene shaders (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the kept features and
-        # the body shadows against the full shaders, the L1 ambient against its CPU reference, the degraded batches,
+        # the body shadows against the full shaders, the degraded batches,
         # the pipelines (prewarms, folders without the full or the lean files, the lazy creation log), a window's
         # present against a render into a target, the cascades' refusal and the debug switch; hidden windows. Its
         # _cost_log run (BTBH_LEAN_SMOKE_COST_LOG=1) checks the cost log's tier=lean alone, FSR 3's lean frames among
@@ -1705,6 +1705,40 @@ if(BTBH_BUILD_GPU_SPIKE)
             SKIP_RETURN_CODE 77
             ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
         )
+
+        # The lean look (RFC 0022 phase 2, since 0.25.0): the surface detail's bake (once a runtime, its line once a
+        # process, a lean prewarm's, none without the bit, a missing bake shader), and in each lean file the L2 ambient,
+        # the L1 reflection, the wetness and the bake up close against the full shaders; in _lean_spot the means over
+        # large surfaces, the shimmer, the paving's blocks (seams, the tile's period) and the ambient share; hidden
+        # windows.
+        add_executable(btbh_gpu_scene_lean_look_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_lean_look_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_lean_look_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_lean_look_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_lean_look_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_lean_look_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_lean_look_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_lean_look_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_lean_look_smoke COMMAND btbh_gpu_scene_lean_look_smoke)
+        set_tests_properties(btbh_gpu_scene_lean_look_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).

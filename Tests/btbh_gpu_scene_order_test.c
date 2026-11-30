@@ -361,6 +361,18 @@ _Static_assert(sizeof(((BTBHGPUScenePost *)0)->flags) == 1u && BTBH_GPU_SCENE_PO
 #error "BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS is defined with the bit"
 #endif
 
+/* RFC 0022 phase 2 (0.25.0): spot_occluder_ambient_share takes the float that was ibl_reserved[0], after window_glow:
+   BTBHGPUSceneLighting keeps its 3,340 bytes and every other field its place. */
+_Static_assert(offsetof(BTBHGPUSceneLighting, window_glow) == 360u &&
+    offsetof(BTBHGPUSceneLighting, spot_occluder_ambient_share) == 364u &&
+    offsetof(BTBHGPUSceneLighting, directional_shadow_view_projection) == 368u,
+    "the ambient share is the old ibl_reserved[0]");
+_Static_assert(sizeof(((BTBHGPUSceneLighting *)0)->spot_occluder_ambient_share) == 4u, "the ambient share is a float");
+_Static_assert(sizeof(BTBHGPUSceneLighting) == 3340u, "BTBHGPUSceneLighting keeps its size");
+#if !defined(BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE)
+#error "BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE is defined with the field"
+#endif
+
 #define MAX_INSTANCES 32u
 
 static float instances[MAX_INSTANCES][24];
