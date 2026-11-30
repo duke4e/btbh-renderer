@@ -6,29 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.24.0: the lean scene shader tier (RFC 0022 phase 1)
+## [0.24.0] — 2026-11-30
 
-0.24.0, not yet released: a lean tier of the lit scene shaders, for phones. A new post bit,
-`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`, draws every lit batch with one of three new files. Each is a compile-time
-cut of `production_model.frag` (`BTBH_LEAN`) that keeps what makes Be The Bullet Hell v2 readable: the material,
-emission, the unlit modes, the alpha cut-off, the dig mask, the sun and its shadow through the comparison taps, the
-fill, an L1 ambient, `RIM`, `SHATTER`, `DISSOLVE`, `SOFT_PARTICLE` and a flat `ICE`. The rest isn't drawn: a batch
-degrades, and never falls back to the full shader. The files are the cuts that v2's Adreno 650 phone measured in the
-diagnostic's Round 5, without its never-taken keep-alive branch (the SPIR-V proves it: below). On the phone at Low, the
-main pass took 21 ms with the kaiju's own shadow (`production_model_lean_spot.frag`), 22 with no shadow and 35-36 with
-the sun's, against 0.23.0's 165. The frame with the phone post took 28-29 ms, and a lean pipeline compiled in 78-123
-ms against 1.9-2.4 s. The production files have yet to run on the phone (the phone guard). A frame without the bit
-draws as 0.23.0's (no existing shader changes a byte) and opens no lean file. Shaders: rebuild them; three new files
-(113).
+0.24.0: a lean tier of the lit scene shaders, for phones. A new post bit, `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`,
+draws every lit batch with one of three new compile-time cuts of `production_model.frag`. They keep what makes Be The
+Bullet Hell v2 readable: the material, emission, the unlit modes, the dig mask, the sun's and the kaiju's own shadow,
+and an L1 ambient. A batch that asks for anything else degrades and never falls back to the full shader. On v2's Adreno
+650 phone at Low, with the kaiju's own map and one colour target (`production_model_lean_spot.frag`), the frame takes
+27-28 ms and the main pass 20-21 ms, against the full shaders' 150-151 and 141.5-142.9 ms. The lean file uses 13
+registers against 36, and a lean pipeline compiles in 73-115 ms against 1.87 s. A frame without the bit draws as
+0.23.0's (no existing shader changes a byte) and opens no lean file. Shaders: rebuild them; three new files (113). Rust
+bindings: regenerate for the new bit and macro.
 
-The renderer's checks on the branch, on Windows (Vulkan, RTX 3070 Ti):
-- `check.ps1` 63/63, with the new smoke and its runs-verified and cost-log runs;
-- the Swift suite 306 tests (2 skipped, 0 failures);
-- identity against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0 run-verify mismatches; the same
-  through `present_views` and with the cost log and its pass frames on;
-- the views smoke passes in the four modes.
+The renderer's checks on the merged release: on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 63/63, the Swift suite 306
+tests (2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0
+run-verify mismatches. The same holds through `present_views` with one view and with the cost log and its pass frames
+on, where no line says `tier=lean`. The views smoke passes in the four modes. 330 of the 333 existing shader outputs are
+byte-identical to 0.23.0's (FSR 3's three MSL files differ from build to build). On the Mac (Metal, M4 Pro) `check.sh`
+63/63. An independent review and two delta reviews found nothing high. One medium, fixed before the candidate: a
+`present_views` whose views alone carried the kaiju's share drew without it.
 
-Not yet run: the Mac's `check.sh` (Metal: the lean files' first run there) and the phone guard.
+Be The Bullet Hell v2 adopted the lean tier for phone Low (mobile `TOUCH_FIRST` at Low), (f) with one target: the sun's
+shadow off, the kaiju's `SUN_ONLY | ORTHOGRAPHIC` map on, no HBAO, SSR, FSR 3 or cascades, and a linear post with AA
+off. The v1 cards' arena previews draw `_lean_unshadowed`. The Deck and every desktop preset keep the full shaders.
+Tested at candidate `01f4c40a`:
+- On the Xiaomi 12X (Adreno 650), stage 2 Low: the frame is 27-28 ms and main 20-21 ms, against the full shaders'
+  150-151 / 141.5-142.9 ms, which are unchanged from 0.23.0. `tier=lean` is on every line, with no degrade line.
+  Registers: `_lean_spot` 13 full, `_lean_unshadowed` 14, and `_lean` 20, one over Round 5's 19. v2 accepts that, since
+  `_lean` is A, which phone Low doesn't draw. The full shaders stay at 36 (cover 38). One lean pipeline's cold compile
+  is 73-115 ms, against 1.87 s for the full shader, and the prewarm takes 6.7-9.5 s instead of 25 s.
+- Metal: `check.sh` 63/63 at `01f4c40a`, and v2's Metal build draws the lean files correctly.
+- On Windows (Vulkan, RTX 3070 Ti): with the bit off, v2's frames are 0.23.0's, 0 px in nine scenes below 4K, and at 4K
+  with SMAA at render scale 1, 0 px with the same image hashes. Phone Low's main pass is 43 % faster in a stage-3 fight
+  and 40 % at the title.
+
+Readability, side by side: the kaiju's shadow, enemies, telegraphs and flashes read as well as before or better. The
+ground loses its paving and the sky's specular: it reads warmer, dusk turns orange, the storm is dry and night has no
+lamp pools. Round 6 (0.25.0, `diag/lean-round6`) takes these up.
+
+### The lean scene shader tier (RFC 0022 phase 1)
 
 On `feature/0.24.0-lean-tier` (from `4ad8658e`: master's v0.23.0 and RFC 0022), for Be The Bullet Hell v2 on
 Android. v2 picked option (f) with one target for phone Low (RFC 0022, decision 18): the sun's shadow off, the kaiju's

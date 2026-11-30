@@ -1,7 +1,9 @@
 # RFC 0022: A lean scene shader tier for phones and Low
 
-- **Status:** Accepted (2026-11-30): v2 answered all 17 questions ("Decisions (v2, 2026-11-30)" at the end). Round 5
-  ran on diag `f5d0b855` ("Round 5 results"). Both options meet the 33 ms frame with the phone post:
+- **Status:** Phase 1 implemented in v0.24.0 (2026-11-30): (f) with one target is Be The Bullet Hell v2's phone Low.
+  Round 6 (the L2 ambient, an L1 reflection, wetness, ripples, the patterns' palette and the street lamps) is measured
+  for 0.25.0 on `diag/lean-round6`. Accepted (2026-11-30): v2 answered all 17 questions ("Decisions (v2, 2026-11-30)" at
+  the end). Round 5 ran on diag `f5d0b855` ("Round 5 results"). Both options meet the 33 ms frame with the phone post:
   - (f) with one target, the kaiju's own map alone: 28-29 ms;
   - B, the unshadowed file with a kaiju blob: 29-30 ms.
 
