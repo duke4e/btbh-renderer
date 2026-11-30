@@ -7,13 +7,20 @@
  * _lean_spot with Be The Bullet Hell v2's (f) (the sun's shadow off, the spot's own map on with its share, nothing in
  * it), _lean with the sun's shadow on, _lean_unshadowed without a shadow.
  *
- * - The bake: a window that never sets the bit makes nothing of the bake's (its lazy creation log, the runtimes'
- *   hook) and stdout has no bake line; the first lean frame bakes (its texture, sampler, pipeline and shader in the
- *   log) and stdout says so once a process (3 layers of 512 x 512 RGBA8, 10 mips each, 4,194,300 bytes); the frames
- *   after it bake nothing; another window bakes its own copy without a line; a lean prewarm bakes (in its step) and
- *   its frames after don't; in a shader folder without production_detail_bake.frag a lean frame on a window that
- *   hasn't baked fails with BTBH_GPU_INVALID_ARGUMENT naming it, a full frame there draws, a window that has baked
- *   draws lean there.
+ * - The bake, once a device: a window that never sets the bit makes nothing of the bake's (its lazy creation log, the
+ *   runtimes' hook, the device) and stdout has no bake line; the first lean frame bakes the device's array (its
+ *   texture, sampler, pipeline and shader in the log) and stdout says so once a process (3 layers of 512 x 512 RGBA8,
+ *   10 mips each, 4,194,300 bytes); the frames after it bake nothing; another window's runtime takes the device's
+ *   array (none of the bake's objects) and draws the same picture; the last runtime that held it releases it; in a
+ *   shader folder without production_detail_bake.frag a lean frame draws while the device holds the array, and once
+ *   it holds none a lean frame and a lean prewarm fail with BTBH_GPU_INVALID_ARGUMENT naming the file, a full frame
+ *   drawing there; a stale lean file (one that doesn't sample the baked detail) beside the bake shader fails naming
+ *   it (SPIR-V); in a folder without production_post.vert, the call's post vertex shader from elsewhere, the bake
+ *   draws with the call's; a lean prewarm on a device without the array bakes it in its step, its frames after
+ *   don't.
+ * - The runtimes: a scene with the paving, glass, ground and facade patterns presented in a window (its own runtime),
+ *   rendered into a target (the aside runtime) and through target view 1: the same bytes, one bake for the three,
+ *   each runtime giving the array back as it goes.
  * - In each lean file, against the full shaders' frame of the same light:
  *   - the L2 ambient: a cube face on at the six normals, the SH's L0 and L1 set so that the L1 reflection clamps to 0
  *     and L2 lights the face (roughness 0, the sky 0, so the full shader reflects nothing either): KEPT_LEVELS, and
@@ -35,14 +42,16 @@
  *   further than the others (no joint moved, no coarse level there); with x 0.2 at 16 pixels a cell, each slab's two
  *   halves as alike as the full shader's (a border across a slab would give its halves two shades); with x 0.2 and
  *   0.05 at 8 pixels a cell, the autocorrelation at the tile's lag (8 cells, 4 of v2's units) above the lattice's own
- *   lags (2, 4 and 6 cells) no more than the full shader's (one tile repeating would put it near 1).
+ *   lags (2, 4 and 6 cells), and that of the slabs' own part (the picture less its joints) at the tile's lag, each no
+ *   more than the full shader's and its margin (one tile repeating puts the second near 1 at either x).
  * - The ambient share, the kaiju's shadow on a grey slab under the SH ambient (PBR Neutral's affine range, decoded
  *   to linear light): in the full shader and _lean_spot, with SUN_ONLY, share 0.5 and 1 keep 1 - 0.8 x the share of
  *   the ambient in the shadow (0.6, 0.2), outside it the share-0 frame to the byte; with the sun on, the share takes
  *   the ambient alone (the sun's darkening is the share-0 frame's); without SUN_ONLY the share changes nothing (to the
  *   byte); share 1 with SUN_ONLY against no SUN_ONLY: within a level without the fill, and with the fill apart by the
- *   fill's 0.8 in the shadow (SUN_ONLY leaves the fill out). _lean and _lean_unshadowed draw no occluder share: the
- *   share changes nothing there (to the byte).
+ *   fill's 0.8 in the shadow (SUN_ONLY leaves the fill out); the full shader with HBAO (its resolve takes the
+ *   ambient's own targets) keeps 0.2 in the shadow too. _lean and _lean_unshadowed draw no occluder share (_lean's
+ *   kaiju casts into the sun's map; _lean_unshadowed has no shadow): the share changes nothing there (to the byte).
  *
  * BTBH_LEAN_LOOK_SMOKE_DUMP=<dir> writes the pictures as PNGs; BTBH_LEAN_LOOK_SMOKE_ONLY=bake, look, paving or share
  * runs that part alone. It needs a GPU and the production shaders; with no

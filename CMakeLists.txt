@@ -1707,11 +1707,11 @@ if(BTBH_BUILD_GPU_SPIKE)
             ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
         )
 
-        # The lean look (RFC 0022 phase 2, since 0.25.0): the surface detail's bake (once a runtime, its line once a
-        # process, a lean prewarm's, none without the bit, a missing bake shader), and in each lean file the L2 ambient,
-        # the L1 reflection, the wetness and the bake up close against the full shaders; in _lean_spot the means over
-        # large surfaces, the shimmer, the paving's blocks (seams, the tile's period) and the ambient share; hidden
-        # windows.
+        # The lean look (RFC 0022 phase 2, since 0.25.0): the surface detail's bake (once a device, shared by every
+        # runtime, its line once a process, a lean prewarm's, none without the bit, a missing bake shader, a stale lean
+        # file), and in each lean file the L2 ambient, the L1 reflection, the wetness and the bake up close against the
+        # full shaders; in _lean_spot the means over large surfaces, the shimmer, the paving's blocks (seams, whole
+        # slabs, the tile's period) and the ambient share; hidden windows.
         add_executable(btbh_gpu_scene_lean_look_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_lean_look_smoke.c"
         )

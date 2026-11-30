@@ -1726,9 +1726,9 @@ typedef struct BTBHGPUSceneLighting {
        Without SUN_ONLY the occluder takes the sun, the fill and the ambient whole, as before, and this is ignored.
        The scene shaders with the spot's shadow read it (production_model*.frag with BTBH_DIRECTIONAL_SHADOWS, and
        production_model_lean_spot.frag; production_model_lean.frag and _lean_unshadowed draw no occluder shadow), per
-       view (BTBHGPUSceneView.lighting). Not finite, below 0 or above 1 fails the present with
-       BTBH_GPU_INVALID_ARGUMENT; a renderer before 0.25.0 ignores it (it was reserved, never read): check
-       BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE.
+       view (BTBHGPUSceneView.lighting). Not finite, below 0 or above 1 fails the call that takes the lighting (a
+       present, a present of views, a render into a target, a prewarm) with BTBH_GPU_INVALID_ARGUMENT; a renderer
+       before 0.25.0 ignores it (it was reserved, never read): check BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE.
        A host fades it with the occluder's height above the ground: in a leap, a full share would throw a hard
        silhouette of the occluder, detached from its body, along the light. Be The Bullet Hell v2 sets about 0.5-0.6 at
        night and in storms and 0.1-0.2 by day, times 1 - the kaiju's height over its leap's peak (clamped to 0..1). The
@@ -1817,10 +1817,9 @@ enum {
      * a sharper sun shadow of what it holds, and that can leave the sun's map (taking the fill and sky too, a shadow
      * at dusk came out brown). Since 0.25.0, spot_occluder_ambient_share above 0 takes that part of the sky (the
      * ambient diffuse and reflection) with the sun, the fill still left out. The spot light's own shadow is as before.
-     * Radiance cascades that aren't additive
-     * light the surface with their own field, which carries the sun and the sky together, so their light is still
-     * darkened as before (else the field would fill the shadow in); additive ones add bounce light that the
-     * occluder takes either way. */
+     * Radiance cascades that aren't additive light the surface with their own field, which carries the sun and the sky
+     * together, so their light is still darkened as before (else the field would fill the shadow in); additive ones
+     * add bounce light that the occluder takes either way. */
     BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY = 1u << 0,
     /* The spot matrix (spot_shadow_view_projection) is orthographic: a directional light's map. Its depth is read
      * as linear from its near plane, so spot_occluder_shadow_reach is the occluder's distance from that plane, in
@@ -2228,13 +2227,15 @@ enum {
      *     trilinear: grain, stains, slabs, joints, panes and frames, fading with distance as the full shaders' do. The
      *     paving's tile (8 x 8 cells) is varied block by block, its slabs mirrored or moved by whole slabs, so it
      *     doesn't repeat as a grid; its joints are the full shaders'.
-     *   The bake: 3 layers of 512 x 512 RGBA8 with their mips, 4,194,300 bytes of video memory per window runtime that
-     *   draws lean (a render into a target has its own), drawn on the GPU (30 draws, waited for) by the runtime's first
-     *   lean pipeline: the first lean frame's or a lean prewarm's, so prewarm the lean tier at load to bake there.
-     *   Measured: 1-14 ms on an RTX 3070 Ti with the driver's pipeline cache warm, 66-114 ms cold (most of it the
-     *   pipeline's compile), and 254-289 ms on v2's Adreno 650 (Round 7). The first bake in a process says on stdout
-     *   what it baked (layers, size, bytes, milliseconds). It is released with the scene. A host that never sets the
-     *   flag bakes nothing, makes no bake pipeline and opens no bake shader.
+     *   The bake: 3 layers of 512 x 512 RGBA8 with their mips, 4,194,300 bytes of video memory, once a device: drawn on
+     *   the GPU (30 draws, waited for) by the first lean pipeline any of the device's scene runtimes makes (a window's
+     *   frame, its render into a target, a target view, or a lean prewarm of any of them), so prewarm the lean tier at
+     *   load to bake there; every runtime that draws lean on the device shares it, and the last one released (its
+     *   window's scene released or destroyed, btbh_gpu_window_scene_release_target_view) or the device's shutdown
+     *   releases it. Measured: 1-14 ms on an RTX 3070 Ti with the driver's pipeline cache warm, 66-114 ms cold (most of
+     *   it the pipeline's compile), and 254-289 ms on v2's Adreno 650 (Round 7). The first bake in a process says on
+     *   stdout what it baked (layers, size, bytes, milliseconds). A host that never sets the flag bakes nothing, makes
+     *   no bake pipeline and opens no bake shader.
      * - What they draw without (the batch degrades, it never falls back): world detail and its tables, the surface
      *   detail's bump, the rain's ripples, the glass's lit windows and the lamp lens's glow at night, cloud shadows,
      *   the cover (a covered batch draws uncovered), the other surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and
@@ -2254,10 +2255,12 @@ enum {
      *   views (btbh_gpu_window_scene_present_views), a render into a target and the prewarms fail with
      *   BTBH_GPU_INVALID_ARGUMENT: the lean files have no cascades variant.
      * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag), and,
-     *   until the window's runtime has baked, production_detail_bake.frag (since 0.25.0) and production_post.vert
-     *   there: a frame with the flag without one fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a
-     *   prewarm. The file is looked for again by each frame until it is there. No full lit scene shader is read in a
-     *   lean frame.
+     *   until the device has baked, production_detail_bake.frag beside them (since 0.25.0) and the call's post vertex
+     *   shader, which the bake draws with: a frame with the flag without one fails with BTBH_GPU_INVALID_ARGUMENT
+     *   naming the file; so does a prewarm. The file is looked for again by each frame until it is there. A SPIR-V
+     *   lean file from before 0.25.0 (it doesn't sample the baked surface detail) fails the same way, naming it, rather
+     *   than draw the old look beside a new bake shader; a metallib is taken by its name alone. No full lit scene
+     *   shader is read in a lean frame.
      * - The cost log's line for a lean frame (BTBH_GPU_COST_LOG: its frame, pass frame or render into a target) ends
      *   with tier=lean; since 0.25.0 so does a frozen frame's (the lean present captured with
      *   btbh_gpu_window_capture_pending_scene_texture, then the canvas, whose line is that frame's).

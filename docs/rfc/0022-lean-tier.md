@@ -1340,14 +1340,21 @@ Where the build departs from the decisions above, or settles what they left open
    (1,798): only names and bindings differ.
 2. **The resources:** the baked array (`Texture2DArray`) and its sampler after the dig mask: slot 7 in `_lean` and
    `_lean_spot` (8 samplers), 6 in `_lean_unshadowed` (7). The pipelines take the counts
-   (`btbh_gpu_scene_lean_sampler_count`), and every lean batch binds the runtime's array.
-3. **The bake** (`btbh_gpu_scene_lean_detail_bake`) is Round 7's, without its switch: called by
-   `btbh_gpu_scene_ensure_model_pipeline` before the runtime's first lean pipeline (a frame's or a prewarm's), its
-   shaders beside the lean file (`production_detail_bake.frag` and the post's `production_post.vert`), 30 draws in a
-   command buffer of its own that it waits for, the array and a trilinear, repeat-wrapped sampler kept in the runtime
-   and released with it. The once-a-process line is an atomic flag. Until the runtime has baked, the frame's lean
-   check (`btbh_gpu_scene_check_lean_shader`) reads both shaders through the runtime's shader-check cache and fails
-   the frame, naming the missing one; once baked it reads neither.
+   (`btbh_gpu_scene_lean_sampler_count`), and every lean batch binds the device's array (item 3).
+3. **The bake** (`btbh_gpu_scene_lean_detail_bake`) is Round 7's, without its switch, and once a device (after the
+   review, item 14: decision 21 said "in a window runtime"): called by `btbh_gpu_scene_ensure_model_pipeline` before a
+   runtime's first lean pipeline (a frame's or a prewarm's; before the lean sets are made, so a failed bake leaves
+   none), it gives the runtime the device's array (`BTBHGPUDevice.lean_detail_texture` and `_sampler`, counted in
+   `lean_detail_users`), baking it first if the device has none: `production_detail_bake.frag` beside the lean file
+   and the call's own post vertex shader, 30 draws in a command buffer of its own that it waits for, the array and a
+   trilinear, repeat-wrapped sampler. Every runtime that draws lean on the device (the window's, its render into a
+   target's, its target views') shares it and gives it back with the scene; the last one, or the device's shutdown,
+   releases it. So v2's two runtimes at phone Low (the window's, and the V1 cards' pictures' aside runtime) bake once:
+   about 0.27 s and 4.19 MB less on the phone. The once-a-process line is an atomic flag. Until the device has baked,
+   the frame's lean check (`btbh_gpu_scene_check_lean_shader`) reads both shaders through the runtime's shader-check
+   cache and fails the frame or prewarm, naming the missing one; once baked it reads neither. The check also refuses
+   a SPIR-V lean file that doesn't name `lean_detail_texture` (0.24.0's, say, left beside the new bake shader),
+   naming it, rather than draw the old look; a metallib is taken by its name alone.
 4. **The paving's blocks** (`btbh_lean_paving_sample`): the running bond's symmetries are the translations by
    (dx, dy) cells with dx and dy of the same parity, the mirror along the rows (x to -x, with an even shift), and the
    mirror across them (the rows' order reversed, with an odd shift); a quarter turn isn't one, since the slabs are 2 x
@@ -1373,8 +1380,10 @@ Where the build departs from the decisions above, or settles what they left open
    `ambient_specular_lighting` take `1 - share x spot_occluder_ambient_share` with `SUN_ONLY` (1 without it), before
    they make the lighting; the `SUN_ONLY` and plain paths below are as before. At 0 the factor is exactly 1, so the
    frame is 0.24.0's to the byte. The ambient's targets (HBAO's and the reflections' resolve) take the dimmed values, so
-   their resolve dims what the colour dims. In the files without the shadow block (the unshadowed full shaders,
-   `_lean_unshadowed`) and in `_lean` (no occluder) it compiles to nothing.
+   their resolve dims what the colour dims. The files without the shadow block (the unshadowed full shaders,
+   `_lean_unshadowed`) don't have it. In `_lean` (no occluder: `spot_occluder` is 0) it compiled at first to 2
+   instructions, since IEEE rules don't fold 0 x w; after the review it is compiled out of that file
+   (`#if !BTBH_LEAN || BTBH_LEAN_SPOT_ONLY`), the factor having been exactly 1 there, so `_lean` draws the same bytes.
 8. **The frozen frame:** `btbh_gpu_window_capture_pending_scene_texture` submits the scene outside the canvas but
    leaves it the window's pending frame, whose line the canvas prints; it now keeps the frame's tier across the cost
    state it drops. `btbh_gpu_window_copy_pending_scene_texture` takes the scene from the canvas, and its canvas-only
@@ -1422,6 +1431,40 @@ Where the build departs from the decisions above, or settles what they left open
     - **The cost** (the frame bench's `main_ms`, the Deck preset, `_lean`, against 0.24.0's lean files in the same
       process): +0.002 to +0.003 ms on the bench's own scene, which draws no baked pattern, and +0.018 to +0.021 ms
       (about 2.5 %) with v2's glass and wet paving. The phone's is Round 7's +1.2 ms main over step 5.
-13. **Not measured here:** the phone (the guard: the frame, main, registers and cold compile of all three lean files,
-    the full shaders' 36 / 38 registers with the share 0, the bake's time on the stdout line, and captures of the
-    paving at a distance and the kaiju's night shadow with the share) and Metal (the Mac's `check.sh`).
+13. **Not measured here:** the phone and Metal (the Mac's `check.sh`). The phone guard: the frame, main and registers
+    of all three lean files; the full shaders' 36 / 38 registers with the share 0; the bake's time on the stdout line
+    (once a device now); captures of the paving at a distance and of the kaiju's night shadow with the share. Its
+    cold compile of `_lean_spot` and `_lean_unshadowed` is a release gate (item 14): at most about 0.15 s each.
+14. **After the independent review** (0 high, 1 medium, 7 low; `b440f85f`, `d9d044e5`, `962ea02e` and the docs'
+    commit):
+    - **M1 (medium):** only r7 was compiled on the phone (1,798 instructions: 147 / 136 ms against about 0.15 s), and
+      both phone Low files are at that size or over it: `_lean_spot` 1,863 (+47 % on 0.24.0), `_lean_unshadowed`
+      1,751 (+51 %; the V1 cards' pictures), `_lean` 2,407 (+33 %). The guard's cold compile of the first two is a
+      release gate. Where each file's instructions come from, each feature added in turn from 0.24.0's look:
+
+      | Feature | `_lean_spot` | `_lean_unshadowed` | `_lean` |
+      | --- | ---: | ---: | ---: |
+      | 0.24.0 | 1,265 | 1,158 | 1,814 |
+      | + L2 ambient | +38 | +38 | +38 |
+      | + L1 reflection | +40 | +43 | +43 |
+      | + wetness | +189 | +189 | +189 |
+      | + the baked detail's sampling | +266 | +266 | +266 |
+      | + the paving's blocks | +57 | +57 | +57 |
+      | + the share | +8 | 0 | 0 |
+
+      Taken out of 0.25.0 alone: L2 -51, the reflection -41 to -43, the wetness -187, the baked detail with its
+      blocks -323, the blocks -57, the share -8 (`_lean_spot`). If the phone misses, the baked detail and the wetness
+      are the parts to weigh; a `_lean_unshadowed` without them would cost the cards' pictures the look's parity
+      (decision 20), v2's call. The one cheap cut that leaves the pictures the same was taken: the share compiled out
+      of `_lean` (item 7).
+    - **L6:** the bake is once a device (item 3), not once a runtime as decision 21 put it: v2's window and its cards'
+      aside runtime at phone Low would each have baked 4.19 MB for about 0.27 s.
+    - **L1, L2, L7:** a stale SPIR-V lean file is refused, naming it; the bake draws with the call's post vertex
+      shader; the array is taken before the lean sets are made (item 3).
+    - **L3, L4:** item 7's `_lean` and the header's and CHANGELOG's slips. **L5:** the tests the CHANGELOG lists:
+      the bake through every kind of runtime, a prewarm without the bake shader, the bake shader's reflection, the
+      share with HBAO, and a period check that fails the no-blocks mutant at v2's x too.
+    - **Checks:** `check.ps1` 64/64, the Swift suite 306 tests (2 skipped, 0 failures), clang clean natively and as
+      `__APPLE__`, identity in the ten runs (421 images each, 0 px different, 0 run-verify mismatches, no `tier=lean`
+      and no bake line), the views smoke in the four modes; the shaders as the CHANGELOG says; every public struct the
+      same size and alignment as at `e5a23bcf`.
