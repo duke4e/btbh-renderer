@@ -1680,12 +1680,14 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window) {
    both only while the host pumps events. The Java side queues the pause before the surface goes and drops the window's
    ANativeWindow at once (SDLSurface.surfaceDestroyed, SDL_android.c:1315), and queues the resume only once the new
    surface is there (SDLSurface.surfaceChanged). So a host that pumps events between a skipped frame and its next
-   present never shows a window here whose ANativeWindow is gone; one that presents again without pumping can, and SDL
-   3.4.2 then hands NULL to vkCreateAndroidSurfaceKHR (SDL_androidvulkan.c:153) and the process dies. The renderer
-   can't check the ANativeWindow itself: SDL keeps it in its private window data, cleared under its private
-   Android_ActivityMutex, and SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER is set when a surface comes (SDL_android.c:1248,
-   SDL_androidwindow.c:78) but never cleared when it goes. The header asks the host to pump; the renderer doesn't pump
-   events itself. */
+   present is unlikely to show a window here whose ANativeWindow is gone; one that presents again without pumping can,
+   and SDL 3.4.2 then hands NULL to vkCreateAndroidSurfaceKHR (SDL_androidvulkan.c:153) and the process dies. Unlikely,
+   not never: the surface can still go between the pump and this frame's try (the app sent back to the background
+   during that frame), the race SDL 3.4.2's own surface re-make in its acquire has (SDL_gpu_vulkan.c:9987-10002); SDL
+   3.4.14's 0a7820f fails that claim instead, and the renderer tries again at the next frame. The renderer can't check
+   the ANativeWindow itself: SDL keeps it in its private window data, cleared under its private Android_ActivityMutex,
+   and SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER is set when a surface comes (SDL_android.c:1248, SDL_androidwindow.c:78)
+   but never cleared when it goes. The header asks the host to pump; the renderer doesn't pump events itself. */
 static bool btbh_gpu_window_surface_showable(const BTBHGPUWindow *window) {
     int width = 0;
     int height = 0;
@@ -1811,7 +1813,7 @@ static bool btbh_gpu_window_surface_recreate(BTBHGPUWindow *window) {
             sizeof(window->surface_recreate_error),
             "%s",
             "SDL_ClaimWindowForGPUDevice returned true but kept no swapchain (a 0 x 0 surface in SDL 3.4.2, which "
-            "leaks it): not tried again until the window has been hidden or minimized"
+            "leaks it): not tried again until the window has been hidden, minimized or 0 x 0"
         );
         /* (Nothing for SDL to release then; called for any part it did keep.) */
         SDL_ReleaseWindowFromGPUDevice(gpu, window->window);
@@ -1861,17 +1863,22 @@ void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window) {
     if (window->surface_recreate_tried) {
         return;
     }
-    /* This frame's one try (counted toward the bound at its skip). After a claim SDL didn't keep, the frame counts but
-       nothing is tried. */
+    /* This frame's one try (one per acquire, which clears the flag: a prewarm's frame start and its present's are one
+       frame). A try that fails counts toward the bound here, once: a present that then fails before its acquire leaves
+       the flag, so the next frame neither tries nor counts. After a claim SDL didn't keep, the frame counts but nothing
+       is tried. One that works counts nothing: its acquire counts if it loses the new surface at once. */
     window->surface_recreate_tried = true;
     if (window->surface_claim_blocked) {
+        window->surface_shown_failures += 1u;
         return;
     }
     /* (The recovery's own SDL errors don't replace the host's; its stall is a timed call in the lazy creation log.) */
     BTBHGPUHDRSavedError saved;
     btbh_gpu_hdr_save_error(&saved);
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
-    (void)btbh_gpu_window_surface_recreate(window);
+    if (!btbh_gpu_window_surface_recreate(window)) {
+        window->surface_shown_failures += 1u;
+    }
     btbh_gpu_lazy_creation_call_timed(BTBH_GPU_LAZY_CALL_SURFACE_RECREATE, started_ticks);
     btbh_gpu_hdr_restore_error(&saved);
 }

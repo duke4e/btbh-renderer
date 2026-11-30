@@ -2275,11 +2275,8 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
     window->pending_drawable_width = 0u;
     window->pending_drawable_height = 0u;
     window->pending_swapchain_skipped = false;
-    /* (Whether this frame's start tried to make the surface again; cleared here, whatever the acquire says, so that a
-       frame whose try succeeded leaves no try behind for a later loss.) */
-    const bool frame_tried = window->surface_recreate_tried;
+    /* (The frame start's one try is per acquire: the next frame's start may try again, whatever this one says.) */
     window->surface_recreate_tried = false;
-    bool met_loss = false;
     if (!window->surface_lost) {
         /* SDL's error is cleared first, so only this acquire's own is read (a few of SDL 3.4.2's failures set none, and
            a stale loss would be read for one); the host's comes back after a success, and after a loss that skips the
@@ -2340,10 +2337,12 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
         }
         const char *error = SDL_GetError();
         if (error[0] == '\0') {
+            btbh_gpu_hdr_discard_error(&host_error);
             (void)SDL_SetError("%s", "SDL_WaitAndAcquireGPUSwapchainTexture failed and set no error");
             return BTBH_GPU_SWAPCHAIN_FAILED;
         }
         if (!btbh_gpu_swapchain_surface_lost_error(error)) {
+            btbh_gpu_hdr_discard_error(&host_error);
             return BTBH_GPU_SWAPCHAIN_FAILED;
         }
         (void)snprintf(window->surface_error, sizeof(window->surface_error), "%s", error);
@@ -2354,26 +2353,23 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
         window->pending_swapchain = NULL;
         window->pending_drawable_width = 0u;
         window->pending_drawable_height = 0u;
-        met_loss = true;
+        /* (Counted toward the bound, as a failed try at a frame's start is, there: one count a frame.) */
+        window->surface_shown_failures += 1u;
     }
     /* A frame the lost surface skips: SDL isn't asked (its acquire would meet the dead surface again), and the next
-       frame's start may try to make the surface again. Only a frame that tried counts toward the bound: this acquire
-       met the loss, or the frame's start tried (btbh_gpu_window_surface_frame_start); one whose window couldn't take a
-       surface (hidden, minimized, 0 x 0) doesn't, and its frame start began the count again. */
-    const bool tried = met_loss || frame_tried;
-    if (tried) {
-        window->surface_shown_failures += 1u;
-        if (window->surface_shown_failures > BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT) {
-            window->surface_failed_frames += 1u;
-            (void)SDL_SetError(
-                "%s (the window's swapchain surface is lost and wasn't made again in %u frames that tried%s%s)",
-                window->surface_error,
-                (unsigned)BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT,
-                window->surface_recreate_error[0] != '\0' ? "; the last try: " : "",
-                window->surface_recreate_error
-            );
-            return BTBH_GPU_SWAPCHAIN_LOST_FAILED;
-        }
+       frame's start may try to make the surface again. The bound counts the frames that tried, at the try: an acquire
+       that met the loss, a frame start whose try failed (btbh_gpu_window_surface_frame_start); a frame start that can't
+       try (hidden, minimized, 0 x 0) starts the count again. Past it, every frame fails, until an acquire succeeds. */
+    if (window->surface_shown_failures > BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT) {
+        window->surface_failed_frames += 1u;
+        (void)SDL_SetError(
+            "%s (the window's swapchain surface is lost and wasn't made again in %u frames that tried%s%s)",
+            window->surface_error,
+            (unsigned)BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT,
+            window->surface_recreate_error[0] != '\0' ? "; the last try: " : "",
+            window->surface_recreate_error
+        );
+        return BTBH_GPU_SWAPCHAIN_LOST_FAILED;
     }
     window->surface_skipped_frames += 1u;
     window->pending_swapchain_skipped = true;

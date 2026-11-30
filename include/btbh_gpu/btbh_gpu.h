@@ -2434,10 +2434,12 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    present. On Android SDL marks the window minimized only when events are pumped, while Android drops the window's
    ANativeWindow as soon as the surface goes; a present before that pump would make the new surface from a window that
    is gone, which SDL 3.4.2 hands to the driver as NULL, and the process dies. SDL keeps no public sign of that (its
-   SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER isn't cleared), and the renderer doesn't pump events inside a present. A host
-   that pumps once a frame, or stops drawing between SDL's background and foreground events, sees one skipped frame
-   when the app comes back. Call the presents, and btbh_gpu_window_hdr_state, on one thread: a recovery releases SDL's
-   window data. Other acquire failures fail the frame as before. */
+   SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER isn't cleared), and the renderer doesn't pump events inside a present. The
+   pump makes that unlikely, not impossible: the surface can still go between the pump and that frame's try, as it
+   can in SDL 3.4.2's own surface re-make; SDL 3.4.14 (0a7820f) fails such a claim instead, and the renderer tries
+   again at the next frame. A host that pumps once a frame, or stops drawing between SDL's background and foreground
+   events, sees one skipped frame when the app comes back. Call the presents, and btbh_gpu_window_hdr_state, on one
+   thread: a recovery releases SDL's window data. Other acquire failures fail the frame as before. */
 BTBHGPUResult btbh_gpu_window_present_clear(
     BTBHGPUWindow *window,
     uint8_t red,

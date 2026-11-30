@@ -379,9 +379,10 @@ struct BTBHGPUWindow {
        the swapchain's format from before the release (the frame context's meanwhile). surface_recreate_tried: a frame's
        start used the frame's one try since the last acquire, which clears it (or, surface_claim_blocked after a claim
        SDL didn't keep, counted it without trying). surface_skipped_frames: the frames skipped with OK since the loss,
-       surface_failed_frames those failed past the bound; surface_shown_failures: the frames in a row that tried (an
-       acquire that met the loss, or a frame's try) and stayed lost, reset by a frame start that can't try (hidden,
-       minimized, 0 x 0) and by an acquire that succeeds (BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT). surface_error: SDL's
+       surface_failed_frames those failed past the bound; surface_shown_failures: the frames in a row that tried and
+       stayed lost, counted at the try (an acquire that met the loss, a frame start's try that failed or was blocked),
+       reset by a frame start that can't try (hidden, minimized, 0 x 0) and by an acquire that succeeds
+       (BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT). surface_error: SDL's
        error at the loss; surface_recreate_error: why the last try failed (empty: none failed since the loss). The
        counts for the tests: losses, attempts and surfaces made again. pending_swapchain_skipped: the pending frame is
        such a skipped frame. */
@@ -1104,19 +1105,31 @@ void btbh_gpu_window_frame_context_fill(
     BTBHGPUFrameContext *frame_context
 );
 /* HDR output (RFC 0017, since 0.17.0). */
-/* SDL's error as the host left it, kept around the renderer's own probing (SDL's queries may set one). */
+/* SDL's error as the host left it, kept around the renderer's own probing (SDL's queries may set one), whole (since
+   0.24.1: the acquire keeps it at every present, and SDL's error has no length limit): text when it fits, else
+   long_text, SDL_strdup's copy (text keeps its first 511 bytes should the copy fail). Each save ends with one restore,
+   or with a discard where the renderer's own error is the one to leave; both free long_text. */
 typedef struct BTBHGPUHDRSavedError {
     char text[512];
+    char *long_text;
 } BTBHGPUHDRSavedError;
 static inline void btbh_gpu_hdr_save_error(BTBHGPUHDRSavedError *saved) {
-    (void)SDL_snprintf(saved->text, sizeof(saved->text), "%s", SDL_GetError());
+    const char *error = SDL_GetError();
+    (void)SDL_strlcpy(saved->text, error, sizeof(saved->text));
+    saved->long_text = SDL_strlen(error) >= sizeof(saved->text) ? SDL_strdup(error) : NULL;
 }
-static inline void btbh_gpu_hdr_restore_error(const BTBHGPUHDRSavedError *saved) {
-    if (saved->text[0] != '\0') {
-        (void)SDL_SetError("%s", saved->text);
+static inline void btbh_gpu_hdr_discard_error(BTBHGPUHDRSavedError *saved) {
+    SDL_free(saved->long_text);
+    saved->long_text = NULL;
+}
+static inline void btbh_gpu_hdr_restore_error(BTBHGPUHDRSavedError *saved) {
+    const char *text = saved->long_text != NULL ? saved->long_text : saved->text;
+    if (text[0] != '\0') {
+        (void)SDL_SetError("%s", text);
     } else {
         SDL_ClearError();
     }
+    btbh_gpu_hdr_discard_error(saved);
 }
 /* Consecutive failed swapchain acquires in HDR after which the window falls back to SDR (fallback LOST), even while the
    swapchain still lists the composition. */
@@ -1133,8 +1146,9 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window);
    VK_ERROR_SURFACE_LOST_KHR; when the swapchain's own re-make meets it first (Android's home and back), every later
    acquire fails. The renderer releases the window from the GPU device and claims it again, which makes a new surface,
    and gives the new swapchain what the window had set. */
-/* The frames in a row that a lost surface may skip while they try to make it again (each try at a frame's start, and
-   the acquire that met the loss): the next one fails, and every one after it until an acquire succeeds (60, a second
+/* The frames in a row that a lost surface may skip while they try to make it again (each counted at its try: a frame
+   start's try that failed, the acquire that met the loss; one count a frame): the next one fails, and every one after
+   it until an acquire succeeds (60, a second
    at 60 Hz; on Android the surface is made again at the first frame's start after the window shows: one skipped
    frame). A frame start that can't try (the window hidden, minimized or 0 x 0) starts the count again. */
 #define BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT 60u
@@ -1163,14 +1177,15 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
 /* At a frame's start (btbh_gpu_window_hdr_frame_start, before its HDR re-check: a present's, or a scene prewarm's;
    btbh_gpu_window.c): with the surface lost, the window shown, not minimized and not 0 x 0, and no try since the last
    acquire, makes it again: the window released from the GPU device and claimed again (a claim SDL didn't keep is
-   released and blocks the tries until the window has been hidden or minimized), then the present mode (chosen again
-   for the host's request) and the HDR composition (RFC 0017; SDR, fallback LOST, when the new surface doesn't offer it)
-   set, and the format checked against the claim's; the frames in flight are SDL's device setting, which the new
-   swapchain keeps. A failure leaves the window released and is tried at the next frame. Hidden, minimized or 0 x 0,
-   the frame tries nothing, starts the bound's count again, and waits for the GPU (SDL cleans up after finished work
-   there; the skipped frames ask it for no image). Nothing else depends on the swapchain: the renderer's targets, FSR
-   3's history and the HDR frame are its own textures. On Android the host must pump events between a skipped frame and
-   its next present (see btbh_gpu_window_surface_showable). */
+   released and blocks the tries until the window has been hidden, minimized or 0 x 0), then the present mode (chosen
+   again for the host's request) and the HDR composition (RFC 0017; SDR, fallback LOST, when the new surface doesn't
+   offer it) set, and the format checked against the claim's; the frames in flight are SDL's device setting, which the
+   new swapchain keeps. A failure leaves the window released, counts toward the bound, and is tried at the next frame
+   (after the next acquire: a present that fails before its acquire leaves the try standing). Hidden, minimized or
+   0 x 0, the frame tries nothing, starts the bound's count again, and waits for the GPU (SDL cleans up after finished
+   work there; the skipped frames ask it for no image). Nothing else depends on the swapchain: the renderer's targets,
+   FSR 3's history and the HDR frame are its own textures. On Android the host must pump events between a skipped
+   frame and its next present (see btbh_gpu_window_surface_showable). */
 void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window);
 /* 0.24.1, test-only (btbh_gpu_window.c), not thread-safe, not in the public header; btbh_gpu_surface_lost_smoke drives
    the recovery with them. UINT32_MAX for a count: every one until a call with 0.

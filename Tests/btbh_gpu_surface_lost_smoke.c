@@ -16,6 +16,7 @@
  *   again; a window in HDR10 whose new surface doesn't offer it goes to SDR with the fallback LOST, SDL's lists asked
  *   again. The host's SDL error survives. A failure that isn't a loss ("Failed to recreate Vulkan surface!", or no
  *   error at all with a stale loss left as SDL's error) fails the present and loses nothing.
+ * - The host's SDL error, 700 characters: whole after a normal present, a loss's skipped frame and the recovery.
  * - Real HDR10 where SDL offers it (this PC: FORCE with the OS's HDR off): SDL's swapchain is HDR10 again after the
  *   loss, and the window's HDR state unchanged.
  * - Minimized and hidden: the frames are skipped with OK, nothing is tried, and the bound's count starts again; then
@@ -24,9 +25,9 @@
  *   the frames skipped up to BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT (60), then an error each frame (the canvas's
  *   BTBH_GPU_WINDOW_FAILURE), until an acquire succeeds.
  * - A loss where every try fails (the claim): the window stays released across frames, which draw their offscreen
- *   work; the setters and the HDR state on it; a hidden period starts the count again; at the bound the error names the
- *   last try; a restore that fails releases the window again; a try that works takes what was set meanwhile; and a
- *   window destroyed while released.
+ *   work; a present refused after its frame start tried counts once; the setters and the HDR state on it; a hidden
+ *   period starts the count again; at the bound the error names the last try; a restore that fails releases the window
+ *   again; a try that works takes what was set meanwhile; and a window destroyed while released.
  * - A claim SDL doesn't keep: no further try (each frame counts) until the window has been minimized.
  * - The renderer's line, through SDL_Log, once a process, with the frames skipped.
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -745,6 +746,37 @@ static void check_present_clear(BTBHGPUDevice *device) {
     btbh_gpu_window_destroy(window);
 }
 
+/* The host's SDL error, whole however long (0.24.0 left it untouched, and SDL's error has no length limit): after a
+   present_clear, a scene and canvas frame, a loss's skipped frame, and the frame that makes the surface again. */
+static void check_long_host_error(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "surface lost smoke: the host's long error", BTBH_GPU_PRESENT_MODE_VSYNC);
+    char long_error[701];
+    for (uint32_t index = 0u; index < 700u; ++index) {
+        long_error[index] = (char)('a' + (int)(index % 26u));
+    }
+    long_error[700] = '\0';
+    BTBHGPUWindowReport report;
+    BTBHGPUCanvasReport canvas_report;
+    (void)SDL_SetError("%s", long_error);
+    assert(clear(&smoke, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(strcmp(SDL_GetError(), long_error) == 0);
+    /* (A window's first scene and canvas frames load their shaders, and SDL_ReadIO clears SDL's error at every read
+       (SDL_iostream.c:1462), as in 0.24.0: the frames are checked from the second on.) */
+    assert(frame(&smoke, 0u, false, &canvas_report) == BTBH_GPU_OK && !skipped(&smoke));
+    (void)SDL_SetError("%s", long_error);
+    assert(frame(&smoke, 1u, false, &canvas_report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(strcmp(SDL_GetError(), long_error) == 0);
+    btbh_gpu_window_set_surface_lost_test(smoke.window, 1u);
+    assert(frame(&smoke, 2u, false, &canvas_report) == BTBH_GPU_OK && skipped(&smoke));
+    assert(strcmp(SDL_GetError(), long_error) == 0);
+    assert(frame(&smoke, 3u, false, &canvas_report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(smoke.window->surface_recreate_count == 1u && strcmp(SDL_GetError(), long_error) == 0);
+    printf("the host's SDL error, %u characters: whole after a present_clear, a frame, a skipped frame and the "
+        "recovery\n", (unsigned)strlen(SDL_GetError()));
+    SDL_ClearError();
+    btbh_gpu_window_destroy(smoke.window);
+}
+
 /* Real HDR where SDL offers HDR10 for the window (this PC's NVIDIA does, with the OS's HDR off: FORCE takes it): the
    new swapchain is HDR10 again, SDL's own format says so, and the window's HDR state is unchanged. */
 static void check_real_hdr(BTBHGPUDevice *device) {
@@ -882,6 +914,17 @@ static void check_claim_failure(BTBHGPUDevice *device) {
     assert(strcmp(window->surface_recreate_error, "SDL_ClaimWindowForGPUDevice: the claim failed (test)") == 0);
     const SmokeSDLSwapchain released = sdl_swapchain(window);
     assert(!released.read || !released.claimed);
+    /* A present that fails after its frame start tried (the canvas refuses 0 passes): the try counts once, and the next
+       frame neither tries nor counts (its acquire takes the try back). */
+    BTBHGPUCanvasPass pass;
+    memset(&pass, 0, sizeof(pass));
+    BTBHGPUCanvasReport refused;
+    assert(btbh_gpu_window_canvas_present(window, shader_paths[11], shader_paths[12], shader_paths[13],
+        SMOKE_SHADER_FORMAT, NULL, 0u, NULL, 0u, &pass, 0u, &refused) == BTBH_GPU_INVALID_ARGUMENT);
+    assert(window->surface_recreate_attempts == 41u && window->surface_shown_failures == 42u);
+    assert(frame(&smoke, index, false, &report) == BTBH_GPU_OK && skipped(&smoke));
+    index += 1u;
+    assert(window->surface_recreate_attempts == 41u && window->surface_shown_failures == 42u);
     /* On the released window: the setters and the HDR state, taken for the new swapchain. */
     BTBHGPUWindowReport window_report;
     assert(btbh_gpu_window_set_present_mode(window, BTBH_GPU_PRESENT_MODE_VSYNC, &window_report) == BTBH_GPU_OK);
@@ -892,7 +935,7 @@ static void check_claim_failure(BTBHGPUDevice *device) {
     for (uint32_t hidden = 0u; hidden < 10u; ++hidden, ++index) {
         assert(frame(&smoke, index, false, &report) == BTBH_GPU_OK && skipped(&smoke));
     }
-    assert(window->surface_shown_failures == 0u && window->surface_recreate_attempts == 40u);
+    assert(window->surface_shown_failures == 0u && window->surface_recreate_attempts == 41u);
     show(&smoke, true);
     /* Shown: 60 frames that try, skipped; the next one fails, its error naming the last try. */
     for (uint32_t tried = 1u; tried <= BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT; ++tried, ++index) {
@@ -904,8 +947,8 @@ static void check_claim_failure(BTBHGPUDevice *device) {
     assert(strstr(report.message, "VK_ERROR_SURFACE_LOST_KHR (test) (the window's swapchain surface is lost and "
         "wasn't made again in 60 frames that tried; the last try: SDL_ClaimWindowForGPUDevice: the claim failed "
         "(test))") != NULL);
-    printf("the claim fails: 41 frames skipped, 10 hidden, 60 more after the count started again, then: %s\n",
-        report.message);
+    printf("the claim fails: 41 frames skipped, a present refused after its try (counted once), 10 hidden, 60 more "
+        "after the count started again, then: %s\n", report.message);
     /* A restore that fails after a claim that works (the new swapchain's format isn't the claim's, as the test makes
        it): the window released again, the error naming that try. (present_clear: no scene in that format.) */
     btbh_gpu_window_set_surface_claim_test(window, 0u, false);
@@ -922,7 +965,7 @@ static void check_claim_failure(BTBHGPUDevice *device) {
     const SmokeSDLSwapchain released_again = sdl_swapchain(window);
     assert(!released_again.read || !released_again.claimed);
     /* (Counted: the frames skipped with OK, and those that failed past the bound.) */
-    assert(window->surface_skipped_frames == 41u + 10u + BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT);
+    assert(window->surface_skipped_frames == 41u + 1u + 10u + BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT);
     assert(window->surface_failed_frames == 2u);
     /* HDR10 forced on the released window, where SDL offers it. */
     if (hdr10) {
@@ -1024,6 +1067,7 @@ int main(void) {
     SDL_GetLogOutputFunction(&default_log_output, &default_log_userdata);
     SDL_SetLogOutputFunction(capture_log, NULL);
     check_recovery(device);
+    check_long_host_error(device);
     check_present_clear(device);
     check_real_hdr(device);
     check_hidden(device);
@@ -1034,7 +1078,7 @@ int main(void) {
     set_env("BTBH_GPU_ALLOWED_FRAMES_IN_FLIGHT", NULL);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
-    /* The renderer's line, said once in the process (seven windows made their surfaces again), with the frames
+    /* The renderer's line, said once in the process (eight windows made their surfaces again), with the frames
        skipped at the first. */
     printf("the renderer's line (SDL_Log): %u time(s): %s\n", said_count, said_line);
     assert(said_count == 1u);
