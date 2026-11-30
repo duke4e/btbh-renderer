@@ -30,10 +30,12 @@
  *   the shimmer under a sub-pixel jitter (Round 7's plaza and glass wall) below the full shader's, texel by texel and
  *   in 4 x 4 blocks.
  * - The paving's blocks (_lean_spot, 512 x 512, straight down): with x 0 (the joints alone, which every block's
- *   transform keeps where they are) at 64, 16 and 4 pixels a cell, the lean frame within CLOSE_LEVELS of the full
- *   shader's, its texels on the blocks' borders no further than the others (no slab cut, no coarse level there); with
- *   x 0.2 and 0.05 at 8 pixels a cell, the autocorrelation at the tile's lag (8 cells, 4 of v2's units) above the
- *   lattice's own lags (2, 4 and 6 cells) no more than the full shader's (one tile repeating would put it near 1).
+ *   transform keeps where they are) at 64, 16 and 4 pixels a cell (a pixel off the cells, so that the borders cross
+ *   2 x 2 quads), the lean frame within CLOSE_LEVELS of the full shader's, its texels on the blocks' borders no
+ *   further than the others (no joint moved, no coarse level there); with x 0.2 at 16 pixels a cell, each slab's two
+ *   halves as alike as the full shader's (a border across a slab would give its halves two shades); with x 0.2 and
+ *   0.05 at 8 pixels a cell, the autocorrelation at the tile's lag (8 cells, 4 of v2's units) above the lattice's own
+ *   lags (2, 4 and 6 cells) no more than the full shader's (one tile repeating would put it near 1).
  * - The ambient share, the kaiju's shadow on a grey slab under the SH ambient (PBR Neutral's affine range, decoded
  *   to linear light): in the full shader and _lean_spot, with SUN_ONLY, share 0.5 and 1 keep 1 - 0.8 x the share of
  *   the ambient in the shadow (0.6, 0.2), outside it the share-0 frame to the byte; with the sun on, the share takes
@@ -103,6 +105,9 @@
    may exceed the rest's by this much (levels), and the largest by SEAM_LARGEST. */
 #define SEAM_MEAN 0.5
 #define SEAM_LARGEST 4
+/* The paving's slabs whole: the largest step between a slab's halves (the three channels' levels summed) may exceed the
+   full shader's by this much (the relief's grain differs). */
+#define SLAB_STEP 24.0
 /* The autocorrelation at the tile's lag above the lattice's own lags: the lean frame's no more than the full shader's
    and this. */
 #define PERIOD_MARGIN 0.1
@@ -1752,9 +1757,12 @@ static void texel_cell(float pixels_per_cell, float centre_cell, uint32_t px, ui
 }
 
 /* Seams: with x 0 the paving is its joints alone, which each block's transform keeps where they are: the lean frame
-   matches the full shader's, on the blocks' borders as elsewhere. */
+   matches the full shader's, on the blocks' borders as elsewhere. Each view is a pixel off the cells, so that the
+   borders run through 2 x 2 quads, where a level taken from the transformed position's own derivatives would jump. */
 static void check_seams(SmokeWindow *smoke) {
-    static const float views[3][2] = {{64.0f, 8.0f}, {16.0f, 16.0f}, {4.0f, 64.0f}};
+    static const float views[3][2] = {
+        {64.0f, 8.0f + 1.0f / 64.0f}, {16.0f, 16.0f + 1.0f / 16.0f}, {4.0f, 64.0f + 1.0f / 4.0f},
+    };
     static uint8_t border[BIG_SIZE * BIG_SIZE];
     static uint8_t inner[BIG_SIZE * BIG_SIZE];
     for (uint32_t view = 0u; view < 3u; ++view) {
@@ -1823,6 +1831,97 @@ static void check_seams(SmokeWindow *smoke) {
         free(lean);
         free(full);
     }
+}
+
+/* Whole slabs: with x 0.2 (the slabs' shades on) at SLAB_PIXELS a cell, the two halves of each slab in view (its
+   interior a cell each side of its middle, 3 pixels in from its joints and 1.5 from the middle) have the same mean but
+   for the relief's grain, the full shader's as the lean frame's: a block border across a slab would give its halves two
+   slabs' shades. The lean frame's largest step between a slab's halves no more than the full shader's and SLAB_STEP;
+   also given for the slabs a straight border (odd rows not a cell to the left) would cut, odd rows' at x = 8k. */
+#define SLAB_PIXELS 16u
+#define SLAB_ROWS (BIG_SIZE / SLAB_PIXELS + 2u)
+#define SLAB_COLUMNS (BIG_SIZE / SLAB_PIXELS / 2u + 3u)
+
+static void check_slabs(SmokeWindow *smoke) {
+    LookScene scene;
+    paving_scene(smoke, 0.2f, (float)SLAB_PIXELS, 16.0f, &scene);
+    uint8_t *pictures[2] = {big_picture(smoke, &scene, true), big_picture(smoke, &scene, false)};
+    double first_x = 0.0;
+    double first_z = 0.0;
+    texel_cell((float)SLAB_PIXELS, 16.0f, 0u, 0u, &first_x, &first_z);
+    const double first_row = floor(first_z);
+    const double first_column = floor(first_x * 0.5) - 1.0;
+    /* [picture][half] sums of the three channels, and the texels. */
+    static double sums[2][2][SLAB_ROWS][SLAB_COLUMNS];
+    static uint32_t counts[2][SLAB_ROWS][SLAB_COLUMNS];
+    memset(sums, 0, sizeof(sums));
+    memset(counts, 0, sizeof(counts));
+    const double margin = 3.0 / (double)SLAB_PIXELS;
+    const double middle = 1.5 / (double)SLAB_PIXELS;
+    for (uint32_t pz = 0u; pz < BIG_SIZE; ++pz) {
+        for (uint32_t px = 0u; px < BIG_SIZE; ++px) {
+            double cx = 0.0;
+            double cz = 0.0;
+            texel_cell((float)SLAB_PIXELS, 16.0f, px, pz, &cx, &cz);
+            /* (btbh_paving_slab: a slab is 2 cells along the rows, the odd rows half a slab on.) */
+            const double row = floor(cz);
+            const double odd = row - 2.0 * floor(row * 0.5);
+            const double along = cx * 0.5 + 0.5 * odd;
+            const double column = floor(along);
+            const double local_x = (along - column) * 2.0;
+            const double local_z = cz - row;
+            if (local_z < margin || local_z > 1.0 - margin || local_x < margin || local_x > 2.0 - margin ||
+                fabs(local_x - 1.0) < middle) {
+                continue;
+            }
+            const int32_t r = (int32_t)(row - first_row);
+            const int32_t c = (int32_t)(column - first_column);
+            assert(r >= 0 && r < (int32_t)SLAB_ROWS && c >= 0 && c < (int32_t)SLAB_COLUMNS);
+            const uint32_t half = local_x < 1.0 ? 0u : 1u;
+            for (uint32_t which = 0u; which < 2u; ++which) {
+                const uint8_t *at = &pictures[which][(pz * BIG_SIZE + px) * 4u];
+                sums[which][half][r][c] += (double)at[0] + at[1] + at[2];
+            }
+            counts[half][r][c] += 1u;
+        }
+    }
+    double largest[2] = {0.0, 0.0};
+    double cut_largest = 0.0;
+    uint32_t slabs = 0u;
+    uint32_t cut = 0u;
+    for (uint32_t r = 0u; r < SLAB_ROWS; ++r) {
+        for (uint32_t c = 0u; c < SLAB_COLUMNS; ++c) {
+            /* (Whole slabs in view alone: both halves near their full count.) */
+            if (counts[0][r][c] < 80u || counts[1][r][c] < 80u) {
+                continue;
+            }
+            slabs += 1u;
+            const double row = first_row + (double)r;
+            const bool odd = row - 2.0 * floor(row * 0.5) != 0.0;
+            /* (An odd row's slab `column` spans cells 2 column - 1 to 2 column + 1: its middle at 2 column.) */
+            const double column = first_column + (double)c;
+            const bool straight_cut = odd && fmod(fabs(2.0 * column), 8.0) == 0.0;
+            cut += straight_cut ? 1u : 0u;
+            for (uint32_t which = 0u; which < 2u; ++which) {
+                const double step = fabs(sums[which][0][r][c] / (double)counts[0][r][c] -
+                    sums[which][1][r][c] / (double)counts[1][r][c]);
+                largest[which] = step > largest[which] ? step : largest[which];
+                if (which == 0u && straight_cut) {
+                    cut_largest = step > cut_largest ? step : cut_largest;
+                }
+            }
+        }
+    }
+    printf("the paving's slabs whole, x 0.2, %u pixels a cell: %u slabs in view, the largest step between a slab's "
+        "halves (the three channels' levels summed) lean %.1f, the full shader %.1f; on the %u a straight border would "
+        "cut, lean %.1f\n", SLAB_PIXELS, slabs, largest[0], largest[1], cut, cut_largest);
+    (void)fflush(stdout);
+    assert(slabs >= 300u && cut >= 30u);
+    assert(largest[0] <= largest[1] + SLAB_STEP);
+    dump_sized("slabs-lean", pictures[0], BIG_SIZE);
+    dump_sized("slabs-full", pictures[1], BIG_SIZE);
+    free(pictures[0]);
+    free(pictures[1]);
 }
 
 /* The normalised autocorrelation of a big picture's luminance at a lag of (lx, lz) texels: 1 - E[(Y(p) - Y(p + l))^2] /
@@ -2185,6 +2284,7 @@ int main(void) {
         }
         if (paving) {
             check_seams(&smoke);
+            check_slabs(&smoke);
             check_period(&smoke);
         }
         char what[96];
