@@ -29,8 +29,8 @@
     list builds them, and only a host that sets the bit loads them.
 - **Issue:** none; v2 answers through its session.
 - **Depends on:**
-  - **0.23.0's PCF tent** (`feature/0.23.0-shadow-pcf`, `BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF`). The lean tier reads the
-    sun through the same comparison taps.
+  - **0.23.0's PCF tent** (`feature/0.23.0-shadow-pcf`, `BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF`). The lean tier reads
+    the sun through the same comparison taps.
   - **The fast hash** (`feature/0.23.0-fast-hash`, parked: not in 0.23.0). It doesn't matter to the lean tier: no
     surface noise is left in it.
   - It must be ordered with RFC 0011 phase 2 (MDI) and the rest of v2's list. The coordinator's plan puts this RFC
@@ -62,8 +62,8 @@
   scene shader holds up to 48 registers, the a6xx maximum. 0.23.0's PCF tent takes that to 36-40, and the main pass to
   165 ms. A compile-time cut of the same shader with the PBR core and the sun's PCF shadow alone (`pcf_lean_noibl`)
   draws the same bench in 42 ms (round 3; 38-39 at v2's current phone Low). Its relatives draw it in 60 ms with the
-  image-based ambient (`pcf_lean`) and 18 ms with nothing but albedo (`flat`). The shadowless `lean` cut holds 23 registers on Qualcomm; the PCF lean files'
-  count is Round 5's to read.
+  image-based ambient (`pcf_lean`) and 18 ms with nothing but albedo (`flat`). The shadowless `lean` cut holds 23
+  registers on Qualcomm; Round 5's lean cuts hold 15-20.
 - **Why compile-time.** SDL 3.4.2's GPU API has no specialization constants, so each tier is a shader file of its own,
   built from `model.frag` with defines. Uniform branches don't remove code from the register count. Qualcomm's Adreno
   shader guide says that an uber-shader's static branches "often increase GPR count". The diagnostic shows it on the
@@ -221,8 +221,9 @@ What the parts are, from Qualcomm's compiler (the Mac, GLES):
 - **Pipeline compile on the phone:** 1.9 s for the full shader and 2.4 s for its cover variant (0.23.0's guard), and
   about 0.08 s for a lean pipeline (the Mac's timings, relayed). The figures are per pipeline as the Mac timed them.
   Whether the driver reuses one fragment shader's compile across pipelines that share it isn't known.
-- **No pipeline cache.** SDL 3.4.2 creates Vulkan pipelines without one (`external/SDL/src/gpu/vulkan/SDL_gpu_vulkan.c:6628`,
-  `VK_NULL_HANDLE`). Only the driver's own cache, if any, carries compiles across runs.
+- **No pipeline cache.** SDL 3.4.2 creates Vulkan pipelines without one
+  (`external/SDL/src/gpu/vulkan/SDL_gpu_vulkan.c:6628`, `VK_NULL_HANDLE`). Only the driver's own cache, if any, carries
+  compiles across runs.
 
 ### Why the tier is compile-time
 
@@ -325,8 +326,8 @@ a lean file, whatever it asks for. A feature the lean tier lacks is drawn withou
   frame beats a faithful water batch.
 - **What degrades is cosmetic.** Water still reads as water (its colour), and ice keeps a look of its own. Nothing in
   the readability table degrades. The body shadows are kept (Item 4), not degraded.
-- **Nothing is refused** but radiance cascades (below), and, with (f), a frame with the sun's shadow off,
-  the spot's on and more than one colour target ("Variants"). A host can't make a lean frame fail by what it draws.
+- **Nothing is refused** but radiance cascades (below). A host can't make a lean frame fail by what it draws: a frame
+  with the sun's shadow off, the spot's on and more than one colour target degrades too (decision 19, "Variants").
 
 ### Ambient (item 3)
 
@@ -397,7 +398,8 @@ day and dusk, 0.53 at night; `v2-game/src/kaiju_light.rs:141-146`). The spot's o
 **Recommended:**
 1. **With the sun's shadow on (`_lean`): (c).** It has no shader cost and a body-shaped shadow that follows the sun
    like the buildings'. It can be checked on the phone **today** without a build: `pcf_lean_noibl` with
-   `BTBH_KAIJU_SHADOW=off` in `btbh-env.txt` (`v2-game/src/kaiju_light.rs:148-175`, `v2-render/src/kaiju_light.rs:76-83`).
+   `BTBH_KAIJU_SHADOW=off` in `btbh-env.txt` (`v2-game/src/kaiju_light.rs:148-175`,
+   `v2-render/src/kaiju_light.rs:76-83`).
 2. **If the owner's look check wants the crisp own-map shadow back: (b).** The spot comes back in `_lean` through PCF,
    behind its uniform enable, at an estimated +4-10 ms. Round 5 prices it with the spot on and with it off: v2 then
    draws (c), and the compiled-in spot must cost nothing.
@@ -447,9 +449,11 @@ How the renderer picks, with all three files:
   A with (b) (run 7, 52 ms) would be a fourth file of `lean_spot`'s shape, and none is planned.
 - **The sun's off, the spot's on, one colour target:** `_lean_spot`. v2's phone Low binds one target (LINEAR upscale,
   no HBAO, no SSR).
-- **The sun's off, the spot's on, more targets** (HBAO, SSR, FSR 3's motion): **proposed: refused** with
-  `BTBH_GPU_INVALID_ARGUMENT`. No file draws the kaiju's required shadow there, and a six-output twin would be a
-  fourth file. It is the second refusal after the cascades', and v2's phone Low never meets it.
+- **The sun's off, the spot's on, more targets** (HBAO, SSR, FSR 3's motion): **degraded** (decision 19). Every lit
+  batch draws with `_lean_unshadowed`, without the kaiju's own-map shadow, and a line on stdout says so once a process
+  (the frame, its colour targets and what binds them). No file draws the kaiju's shadow there, and a six-output twin
+  would be a fourth file. The proposal had refused it with `BTBH_GPU_INVALID_ARGUMENT`; v2 chose to degrade, by
+  decision 2: a frame that fails is worse for a host than a missing shadow. v2's phone Low never meets it.
 - **No shadow on:** `_lean_unshadowed`.
 
 The renderer already picks the shadowed sibling when any of the sun, fill or spot shadow is on
@@ -488,8 +492,9 @@ included). The unlit and volume shaders are as today.
      * - Unlit transparent batches (production_model_unlit.frag), lit particles and the volumes draw as before.
      * - Every call that takes a post takes it: presents, views, renders into targets, and the prewarms, which make the
      *   lean pipelines in place of the full ones.
-     * - With the radiance cascades on, the present (and a prewarm) fails with BTBH_GPU_INVALID_ARGUMENT; so does,
-     *   with (f), a frame with the sun's shadow off, the spot's on and more than one colour target.
+     * - With the radiance cascades on, the present (and a prewarm) fails with BTBH_GPU_INVALID_ARGUMENT. A frame with
+     *   the sun's shadow off, the spot's on and more than one colour target draws with
+     *   production_model_lean_unshadowed.frag, without the spot's shadow, and says so once on stdout (decision 19).
      * - Needs the lean files beside the present's fragment shader: a frame with the flag without one fails with
      *   BTBH_GPU_INVALID_ARGUMENT naming the file. A renderer before 0.24.0 refuses the flag (an unknown bit). */
     BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS = 1u << 5
@@ -512,17 +517,17 @@ included). The unlit and volume shaders are as today.
 ### Shaders and bindings
 
 - **Its own resource list.** The lean files declare and read only what they use, renumbered from 0. That gives 7
-  samplers for `_lean` and `_lean_spot`, and 6 unshadowed, against 15-16 today, with the same three uniform blocks. The spot's map gets a
-  comparison binding of its own: today's full shaders read it only through the plain sampler at slot 7 (0.23.0's
-  report), and the occluder gather that needs the plain one is gone. The C side builds the lean list
-  from the same sources as today's.
+  samplers for `_lean` and `_lean_spot`, and 6 unshadowed, against 15-16 today, with the same three uniform blocks
+  declared (as built, they read two: "As built"). The spot's map gets a comparison binding of its own: today's full
+  shaders read it only through the plain sampler at slot 7 (0.23.0's report), and the occluder gather that needs the
+  plain one is gone. The C side builds the lean list from the same sources as today's.
   - The diagnostic's cuts kept today's 15 samplers through a never-taken keep-alive branch that reads every texture
     once. The production files don't carry it. So the measured numbers include a block the production files won't
     have. That should not make them slower, and the phone guard checks it.
 - **No uniform change.** The lean files read a subset of `MaterialPBR`: the L1 ambient's coefficients,
   `ambient_color_energy`, the sun with its shadow matrix and softness, the spot's matrix, softness and occluder
-  strength, the fill, and the material and surface parameters. They don't read 0.23.0's `shadow_filter_controls`: the lean files always take the PCF taps. The C side
-  fills the block as it does for a full frame.
+  strength, the fill, and the material and surface parameters. They don't read 0.23.0's `shadow_filter_controls`: the
+  lean files always take the PCF taps. The C side fills the block as it does for a full frame.
 - **Today's files stay byte for byte.** Every lean line is under `#if BTBH_LEAN` (0 by default). Every existing
   SPIR-V, MSL and reflection file must compile to the same bytes as before (checked as 0.23.0 did). This matters
   beyond identity: the "codegen luck" above means a moved byte can cost 100 ms on Qualcomm.
@@ -556,11 +561,11 @@ included). The unlit and volume shaders are as today.
   session's `check.sh` builds and runs the lean smoke.
 - **v2 has an iOS entry point** (`v2-game/src/main.rs:782-786`). Whether it has run on an iPhone isn't in the data.
 - **Samplers.** Metal allows 16 per stage, and the lean files declare 7, 7 and 6, so they stay well under the limit,
-  the kaiju's spot comparison binding included. The 16th-sampler problem is the full omni shader's alone (Item 4), and this
-  RFC doesn't change the full shaders.
+  the kaiju's spot comparison binding included. The 16th-sampler problem is the full omni shader's alone (Item 4), and
+  this RFC doesn't change the full shaders.
 - **The comparison taps** are the ones 0.23.0's TENT_PCF and today's soft filter use (`SampleCmpLevelZero`, a linear
-  comparison sampler on the sun's D32 map; the spot's map is D32 too). 0.23.0 hasn't yet run them on Metal (its report says so), so the lean
-  smoke on the Mac is the first Metal run of that path for opaque surfaces at Low.
+  comparison sampler on the sun's D32 map; the spot's map is D32 too). 0.23.0 hasn't yet run them on Metal (its report
+  says so), so the lean smoke on the Mac is the first Metal run of that path for opaque surfaces at Low.
 - **Apple's GPUs** don't have Adreno's register cliff in the same form, so the gain there is unmeasured. Any gain is
   less ALU and a smaller shader to compile at pipeline creation. Metal's fast math doesn't touch anything the lean
   tier adds (the L1 sum and the PCF weights are plain arithmetic).
@@ -839,8 +844,8 @@ Relayed by the coordinator.
 **What this changes in the proposal:**
 - **The file list** is pending the owner's pick ("Variants"): three files with (f) with one target, two with B.
 - **`_lean` drops the spot.** A with (b) would need a fourth file, and none is planned.
-- **The pick adds a proposed refusal:** with (f), a lean frame with the sun off, the spot on and more than one colour
-  target is refused.
+- **The pick added a proposed refusal:** with (f), a lean frame with the sun off, the spot on and more than one colour
+  target was to be refused. Decision 19 replaced it: such a frame degrades to `_lean_unshadowed`.
 - **The work changes** by the option (Implementation). (f) adds the one-target file's pipelines (one colour target
   only). B drops the kaiju's PCF code.
 - **The phone guard's reference** is Round 5's frame for the picked option: 28-29 ms for (f) with one target, or
@@ -863,8 +868,8 @@ Relayed by the coordinator.
 
 ## Compatibility
 
-- **Versioning:** minor. A new post bit, a macro and two or three new shader files. No struct grows, no uniform layout changes,
-  no existing shader changes a byte.
+- **Versioning:** minor. A new post bit, a macro and two or three new shader files. No struct grows, no uniform layout
+  changes, no existing shader changes a byte.
 - **Be The Bullet Hell v2 (Rust, bindgen):** regenerated bindings carry the bit and the macro. Nothing changes until
   it sets the bit. Its shader build takes the lean files from the list.
 - **Be The Bullet Hell (v1, Swift), CHIMERA (Rust), Tyrian3D (C):** nothing to change. Their builds produce two more
@@ -1052,6 +1057,12 @@ and the target is about 30 fps on the Xiaomi 12X at Low. The proposal text above
     the open questions; no pick came back from the Mac. The renderer ships all three files (`_lean`,
     `_lean_unshadowed`, `_lean_spot`), so v2 can switch per device class later. The candidate's guard: the phone frame
     at 33 ms or less with the phone post, the registers, the cold compile, and the Mac's check.
+19. **Degrade, don't refuse (during the build):** a lean frame with the sun's shadow off, the spot's shadow on and more
+    than one colour target (HBAO, SSR or FSR 3's motion bound) is not refused. Every lit batch in it draws with
+    `production_model_lean_unshadowed.frag`, without the kaiju's shadow, and a line on stdout says so once a process
+    (which frame, and that the kaiju's own-map shadow isn't drawn because `_lean_spot` has one colour target). v2's
+    reason is decision 2, degrade and never fall back: a frame failing with `BTBH_GPU_INVALID_ARGUMENT` is worse for a
+    host than a missing shadow. The bit's only refusal is the radiance cascades' (and a missing lean file's error).
 
 What the decisions change in the proposal:
 - **The shipping shadow option** is picked by Round 5's frame (decision 5), with A as the fallback only.

@@ -2165,7 +2165,55 @@ enum {
      *   production_ssr_denoise.frag's place) and production_ssr_upsample.frag (this release's) beside the present's
      *   post fragment shader: a frame with SSR and the flag without one fails with BTBH_GPU_INVALID_ARGUMENT naming the
      *   file; so does a prewarm with them. A renderer before 0.20.0 refuses the flag (an unknown bit). */
-    BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION = 1u << 4
+    BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION = 1u << 4,
+    /* The lean scene shaders (RFC 0022, since 0.24.0, asked for by Be The Bullet Hell v2 for phones): every batch that
+     * would draw with a lit production_model*.frag draws with a lean file instead, a compile-time cut of the same
+     * shader, without the full shader's fallback:
+     * - production_model_lean.frag: the frame's sun shadow on;
+     * - production_model_lean_spot.frag: the sun's shadow off, the spot's on (its 2D map, not the omni cube), and the
+     *   frame's opaque pass into one colour target (no HBAO, SSAO, SSR or FSR 3, whose targets the opaque pass writes);
+     * - production_model_lean_unshadowed.frag: every other frame. That includes a frame with the sun's shadow off and
+     *   the spot's on into more than one colour target: its lit batches draw without the spot's shadow (_lean_spot
+     *   writes one target), and a line on stdout says so, once a process.
+     * On v2's phone, an Adreno 650 (Qualcomm's driver 512.502.0), the diagnostic build of these cuts drew its Low
+     * preset's main pass in 21 ms with _lean_spot, 22 with _lean_unshadowed and 35-36 with _lean, against 165 ms with
+     * 0.23.0's shaders, and made a lean pipeline in 78-123 ms against 1.9-2.4 s.
+     * - What they keep: the material (albedo, normal map, ORM, the alpha cut-off, emission and the instance light
+     *   factor), the unlit modes (unlit 2's sun shadow included), the dig mask, the sun (diffuse and GGX; its shadow
+     *   through the tent's comparison taps whatever directional_shadow_filter says: SOFT and TENT draw as TENT_PCF) and
+     *   the fill (unshadowed), the BRDF lookup's multiscatter, an ambient from the first four irradiance_sh
+     *   coefficients (diffuse only, with image-based lighting on; ambient_color otherwise, as before), the RIM,
+     *   SHATTER, DISSOLVE and SOFT_PARTICLE surfaces, and ICE as a flat lift (its albedo times 1 plus
+     *   surface_parameters0.z, its roughness surface_parameters1.z; no plates or cracks). _lean_spot draws the spot's
+     *   shadow as Be The Bullet Hell v2's kaiju takes it: its share (spot_occluder_shadow_strength) of the light where
+     *   the spot's own map shadows, through comparison taps, without the occluder's distance test
+     *   (spot_occluder_shadow_reach only needs to be above 0), the sun's light alone with
+     *   BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY, every light without it; the spot light itself isn't drawn.
+     * - What they draw without (the batch degrades, it never falls back): world detail and its tables, the surface
+     *   detail patterns, wetness, rain, cloud shadows, the cover (a covered batch draws uncovered), the other
+     *   surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and GLITTER_STATIC as SURFACE_NONE, each with its own material),
+     *   the street lamps and point lights (and the dark scene's spot term on unlit surfaces), the spot light, the
+     *   fill's, the omni and the particles' shadows on surfaces, the sky's reflection and the SH reflection. _lean
+     *   draws no spot shadow (with the sun's shadow on, a caster casts into the sun's map). A REFRACT batch isn't
+     *   drawn, and the refraction copy isn't made.
+     * - Unlit transparent batches (production_model_unlit.frag), lit particles and the volumes draw as before.
+     * - Every call that takes a post takes it: presents, views, renders into targets, and the prewarms, which then make
+     *   the lean pipelines in place of the full ones (a prewarm without it makes the full ones, as before). The lean
+     *   pipelines are made by the first frame or prewarm that draws one, so a host that never sets the flag holds none,
+     *   and the lazy creation log names them by their files.
+     * - With the radiance cascades on (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF), the present, a render into a
+     *   target and the prewarms fail with BTBH_GPU_INVALID_ARGUMENT: the lean files have no cascades variant.
+     * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag): a frame
+     *   with the flag without the one it draws with fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a
+     *   prewarm. No full lit scene shader is read in a lean frame.
+     * - The cost log's frame line (BTBH_GPU_COST_LOG) ends with tier=lean on a lean frame.
+     * - The debug switch BTBH_GPU_SCENE_LEAN (read with SDL_getenv by each present, render into a target and prewarm,
+     *   to try it without changing the host; trailing spaces, tabs, CRs and LFs ignored): "1" draws a frame as with
+     *   the flag (but one with the radiance cascades on, which it leaves to the full shaders), "0" as without it (and
+     *   lifts the cascades' refusal); another value is ignored. While it is set, a line on stdout says what it does to
+     *   the frame (again when that changes, at most 8 times a process).
+     * A renderer before 0.24.0 refuses the flag (an unknown bit). */
+    BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS = 1u << 5
 };
 
 /* Defined when BTBHGPUScenePost.flags and BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO exist (since 0.9.0). */
@@ -2179,6 +2227,8 @@ enum {
 /* Defined when BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION's reflections have their temporal filter (RFC 0021 phase 2, since
    0.22.0: production_ssr_temporal.frag, and temporal_reset and BTBH_GPU_SCENE_VIEW_TEMPORAL_RESET reset its history). */
 #define BTBH_GPU_SCENE_HAS_SSR_HALF_TEMPORAL 1
+/* Defined when BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS exists (RFC 0022, since 0.24.0). */
+#define BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS 1
 
 /* BTBHGPUScenePost.prewarm_flags (since 0.21.0): options of the prewarm calls, which presents ignore. */
 enum {

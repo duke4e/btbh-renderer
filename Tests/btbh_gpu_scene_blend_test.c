@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <string.h>
 
 static void assert_factors(
     BTBHGPUSceneBlendMode mode,
@@ -72,9 +73,51 @@ static void test_shadow_filter_validation(void) {
     }
 }
 
+/* RFC 0022 (0.24.0): which lean file a lean frame draws with, by its shadows and its opaque pass's colour targets; and
+   the bit's one refusal, the radiance cascades (BTBH_GPU_SCENE_LEAN=0 lifts it). */
+static void test_lean_tier(void) {
+    static const uint32_t none[3] = {0u, 0u, 0u};
+    static const uint32_t sun[3] = {1u, 0u, 0u};
+    static const uint32_t fill[3] = {0u, 1u, 0u};
+    static const uint32_t spot[3] = {0u, 0u, 1u};
+    static const uint32_t sun_spot[3] = {1u, 0u, 1u};
+    for (uint32_t one = 0u; one <= 1u; ++one) {
+        const bool one_target = one != 0u;
+        assert(btbh_gpu_scene_lean_set(sun, false, one_target, "a test", 5u, "HBAO") == 0u);
+        assert(btbh_gpu_scene_lean_set(sun_spot, false, one_target, "a test", 5u, "HBAO") == 0u);
+        assert(btbh_gpu_scene_lean_set(sun_spot, true, one_target, "a test", 5u, "HBAO") == 0u);
+        assert(btbh_gpu_scene_lean_set(none, false, one_target, "a test", 5u, "HBAO") == 2u);
+        assert(btbh_gpu_scene_lean_set(fill, false, one_target, "a test", 5u, "HBAO") == 2u);
+        /* (The spot's omni cube: no lean file reads it.) */
+        assert(btbh_gpu_scene_lean_set(spot, true, one_target, "a test", 5u, "HBAO") == 2u);
+        /* (f): the spot's own map into one colour target; into more, degraded (decision 19). */
+        assert(btbh_gpu_scene_lean_set(spot, false, one_target, "a test", 5u, "HBAO") == (one_target ? 1u : 2u));
+    }
+    BTBHGPUScenePost post;
+    memset(&post, 0, sizeof(post));
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_scene_lean_post_valid(&post, &report));
+    post.radiance_cascades.tier = BTBH_GPU_SCENE_RC_LOW;
+    assert(btbh_gpu_scene_lean_post_valid(&post, &report));
+    post.flags = (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    assert(!btbh_gpu_scene_lean_post_valid(&post, &report));
+    assert(report.result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "radiance cascades") != NULL);
+    SDL_Environment *environment = SDL_GetEnvironment();
+    assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_LEAN", "0\r\n", true));
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_scene_lean_post_valid(&post, &report));
+    assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_LEAN", "1", true));
+    assert(!btbh_gpu_scene_lean_post_valid(&post, &report));
+    assert(SDL_UnsetEnvironmentVariable(environment, "BTBH_GPU_SCENE_LEAN"));
+    post.radiance_cascades.tier = BTBH_GPU_SCENE_RC_OFF;
+    assert(btbh_gpu_scene_lean_post_valid(&post, &report));
+}
+
 int main(void) {
     test_omni_shadow_validation();
     test_shadow_filter_validation();
+    test_lean_tier();
     BTBHGPUSceneGeometryBatch batch = {0};
     batch.unlit_enabled = 1u;
     batch.transparency_enabled = 1u;

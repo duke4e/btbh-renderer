@@ -648,18 +648,42 @@ const char *btbh_gpu_scene_before_volumes_problem(const BTBHGPUSceneGeometryBatc
    BTBH_DEBUG_PREPASS=2 the erosion; nothing else sets it. Not thread-safe, not in the public header. */
 void btbh_gpu_scene_set_prepass_test_offset(float clip_x);
 
-/* 0.23.0, test-only (btbh_gpu_scene.c): with zero_map, makes a 4 x 4 depth texture on the window's device, cleared to
+/* 0.23.0, test-only (btbh_gpu_scene.c): with zero_map, makes a depth texture on the window's device (4 x 4 in 0.23.0;
+   since 0.24.0 the size of the window's sun map, btbh_gpu_window_scene_set_directional_shadow_size), cleared to
    0, and binds it at the model shaders' slot 8 (the sun map's comparison binding: SOFT's and TENT_PCF's taps) in every
    scene pass of every window on that device (another device's passes bind their sun maps), until a call without
    zero_map, or that device's shutdown, releases it (a call with zero_map replaces one set before, on any device). Every
    comparison tap whose reference is above 0 then fails (one at or below 0, a receiver at the light's near plane, still
    passes LESS_OR_EQUAL): a frame drawn through the taps is fully shadowed, one drawn through TENT's gathers (slot 5)
-   unchanged, so btbh_gpu_scene_shadow_pcf_smoke proves which path drew. False when the texture can't be made or
-   cleared (nothing set). Not thread-safe, not in the public header. */
+   unchanged, so btbh_gpu_scene_shadow_pcf_smoke proves which path drew. Since 0.24.0 (RFC 0022) it also takes a lean
+   frame's sun map at production_model_lean.frag's slot 5 (btbh_gpu_scene_lean_smoke). False when the texture can't be
+   made or cleared (nothing set). Not thread-safe, not in the public header. */
 bool btbh_gpu_scene_set_shadow_compare_test(BTBHGPUWindow *window, bool zero_map);
 /* (btbh_gpu_device_shutdown, before it destroys `device`: the hook's texture released if it was made on `device`;
    NULL releases it whatever its device.) */
 void btbh_gpu_scene_release_shadow_compare_test(SDL_GPUDevice *device);
+/* RFC 0022 (since 0.24.0, btbh_gpu_scene.c): whether a post's BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS is taken: refused
+   (false, the report set, BTBH_GPU_INVALID_ARGUMENT) with the radiance cascades on, unless BTBH_GPU_SCENE_LEAN=0 draws
+   the frame without it; true without the bit. Presents, renders into a target and prewarms ask it after their other
+   checks. */
+bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneReport *report);
+/* RFC 0022 (btbh_gpu_scene.c): the lean file a lean frame's lit batches draw with: 0 production_model_lean.frag (the
+   sun's shadow on, shadow_enabled[0]), 1 production_model_lean_spot.frag (the sun's off, the spot's 2D map on,
+   shadow_enabled[2] and not spot_is_omni, and the opaque pass into one colour target, one_target), 2
+   production_model_lean_unshadowed.frag (every other frame). The sun's off and the spot's on into more targets takes 2
+   and says so on stdout, once a process, naming `frame` and its `target_count` targets (`targets`, what binds them). */
+uint8_t btbh_gpu_scene_lean_set(
+    const uint32_t shadow_enabled[3],
+    bool spot_is_omni,
+    bool one_target,
+    const char *frame,
+    uint32_t target_count,
+    const char *targets
+);
+/* RFC 0022 (since 0.24.0), test-only (btbh_gpu_scene.c): the scene runtimes of the window that hold the lean files'
+   pipeline sets (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS), a bit each: 1 the window's frame, 2 its renders into a target
+   (the aside runtime), 4 a kept target view's. 0 for a window that never drew or prewarmed a lean frame. */
+uint32_t btbh_gpu_scene_lean_pipeline_runtimes(const BTBHGPUWindow *window);
 
 /* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL
    (also NULL for a batch without the bit): drawn in the transparent or refraction pass, depth_compare other than LESS,

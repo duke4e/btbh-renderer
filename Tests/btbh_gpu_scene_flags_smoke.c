@@ -3195,7 +3195,17 @@ static void check_refusals(SmokeWindow *smoke) {
     free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
 #endif
     build_scene(smoke, &options, &scene);
-#if defined(BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION)
+#if defined(BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS)
+    /* (Bit 3 is RFC 0018's distortion since 0.18.0: taken, a render into a target drawing none; bit 4 RFC 0021's
+       half-resolution reflections since 0.20.0, taken; bit 5 RFC 0022's lean scene shaders since 0.24.0, which
+       btbh_gpu_scene_lean_smoke takes (no identity smoke sets it); bit 6 is unknown.) */
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_DISTORTION;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    assert(report.distortion_sources_drawn == 0u);
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    scene.post.flags = (uint8_t)(1u << 6);
+#elif defined(BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION)
     /* (Bit 3 is RFC 0018's distortion since 0.18.0: taken, a render into a target drawing none; bit 4 RFC 0021's
        half-resolution reflections since 0.20.0, taken; bit 5 is unknown.) */
     scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_DISTORTION;
