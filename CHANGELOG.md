@@ -22,7 +22,7 @@ draws as 0.23.0's (no existing shader changes a byte) and opens no lean file. Sh
 (113).
 
 The renderer's checks on the branch, on Windows (Vulkan, RTX 3070 Ti):
-- `check.ps1` 61/61, with the new smoke;
+- `check.ps1` 63/63, with the new smoke and its runs-verified and cost-log runs;
 - the Swift suite 306 tests (2 skipped, 0 failures);
 - identity against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0 run-verify mismatches; the same
   through `present_views` and with the cost log and its pass frames on;
@@ -47,14 +47,17 @@ Rust bindings: regenerate for the new bit and macro.
   - `production_model_lean.frag` with the sun's shadow on. It has six outputs, and the sun's tent goes through
     0.23.0's comparison taps whatever `directional_shadow_filter` says (`SOFT` and `TENT` draw as `TENT_PCF`). It has
     no spot shadow: a caster casts into the sun's map (option (c)).
-  - `production_model_lean_spot.frag` with the sun's shadow off and the spot's on (its 2D map, not the omni cube), in
-    a frame whose opaque pass draws into one colour target (no HBAO, SSAO, SSR or FSR 3). It writes `SV_Target0`
+  - `production_model_lean_spot.frag` with the sun's shadow off and the spot's on (its 2D map, not the omni cube)
+    with an occluder share (`spot_occluder_shadow_strength` and `spot_occluder_shadow_reach` above 0, in the call's
+    lighting), in a frame whose opaque pass draws into one colour target (no HBAO, SSAO, SSR or FSR 3). It writes
+    `SV_Target0`
     alone (option (f) with one target). It draws the spot's shadow as v2's kaiju takes it: the share
     (`spot_occluder_shadow_strength`) of the light where the spot's own map shadows, the sun's light alone with
     `BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY` and every light without it. The map is read through 2 x 2 comparison
     taps on a binding of its own (slot 5). It has no occluder distance test (`spot_occluder_shadow_reach` only has to
     be above 0), and `BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW` is honoured. The spot light itself isn't drawn.
-  - `production_model_lean_unshadowed.frag` otherwise.
+  - `production_model_lean_unshadowed.frag` otherwise, a spot without the share included: the lean files draw no
+    spot light, so its map would darken nothing.
 - **What the lean files keep:**
   - the material: albedo, normal map, ORM, the alpha cut-off, emission and the instance light factor;
   - the unlit modes (unlit 2's sun shadow included) and the dig mask;
@@ -62,8 +65,9 @@ Rust bindings: regenerate for the new bit and macro.
   - the ambient from the first four `irradiance_sh` coefficients (diffuse only), with image-based lighting on;
     `ambient_color` otherwise, as before;
   - `RIM`, `SHATTER`, `DISSOLVE` and `SOFT_PARTICLE`;
-  - `ICE` as a flat lift: its albedo times 1 plus `surface_parameters0.z`, its roughness `surface_parameters1.z`; no
-    plates or cracks.
+  - `ICE` as a flat lift: its albedo times 1 plus `surface_parameters0.z`, clamped at 1, and its roughness
+    `surface_parameters1.z`, not scaled by the batch's factor. Where they are 0, ICE's defaults: a 0.5 lift and 0.06
+    roughness. Its occlusion still takes the batch's factor. A flat normal, no plates or cracks.
 - **What they draw without** (the batch degrades, it never falls back):
   - world detail and its tables, the surface detail patterns, wetness, rain and cloud shadows;
   - the cover: a covered batch draws uncovered;
@@ -75,7 +79,8 @@ Rust bindings: regenerate for the new bit and macro.
 
   A `REFRACT` batch isn't drawn, and the refraction copy isn't made. Unlit transparent batches, lit particles, the
   fast unlit path and the volumes draw as before.
-- **A lean frame with the sun's shadow off, the spot's on and more than one colour target** (HBAO, SSAO, SSR or FSR 3's
+- **A lean frame with the sun's shadow off, the spot's share on and more than one colour target** (HBAO, SSAO, SSR or
+  FSR 3's
   targets) isn't refused (RFC 0022, decision 19: v2's "degrade, don't refuse"). Its lit batches draw with
   `_lean_unshadowed`, without the kaiju's own-map shadow, and a line on stdout says so once a process:
   `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: a present with the sun's shadow off and the spot's on draws into 5 colour
@@ -86,10 +91,11 @@ Rust bindings: regenerate for the new bit and macro.
   holds none and opens no lean file. Every call that takes a post takes the bit: presents, views, renders into
   targets, and the prewarms, which then make the lean pipelines in place of the full ones. The lazy creation log names
   them by their files.
-- **Validation:** with the radiance cascades on (`radiance_cascades.tier` not `BTBH_GPU_SCENE_RC_OFF`), the present, a
-  render into a target and the three prewarms fail with `BTBH_GPU_INVALID_ARGUMENT`: the lean files have no cascades
-  variant. A frame or prewarm with the bit fails the same way, naming the file, when the lean file it draws with isn't
-  beside the scene shader. No full lit scene shader is read in a lean frame.
+- **Validation:** with the radiance cascades on (`radiance_cascades.tier` not `BTBH_GPU_SCENE_RC_OFF`), the present,
+  the present of views, a render into a target and the three prewarms fail with `BTBH_GPU_INVALID_ARGUMENT`: the lean
+  files have no cascades variant. A frame or prewarm with the bit fails the same way, naming the file, when the lean
+  file it draws with isn't beside the scene shader; each frame looks for it again until it is there. No full lit
+  scene shader is read in a lean frame.
 - **`BTBH_GPU_SCENE_LEAN`**, a debug switch read with `SDL_getenv` by each present, render into a target and prewarm.
   `1` draws a frame as with the bit (but a frame with the radiance cascades, which it leaves to the full shaders). `0`
   draws it as without the bit, and lifts the cascades' refusal. Another value is ignored. Trailing spaces, tabs, CRs
@@ -97,24 +103,34 @@ Rust bindings: regenerate for the new bit and macro.
   most 8 times a process. For example: `BTBH_GPU_SCENE_LEAN=1: recognised (the lean tier); the post hasn't
   BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, the frame draws the lean scene shaders instead (said when this changes, at
   most 8 times a process)`.
-- **The cost log:** a lean frame's line, its pass frame's and a render into a target's end with ` tier=lean`.
+- **The cost log:** a lean frame's line, its pass frame's and a render into a target's end with ` tier=lean`: only a
+  frame its present committed, so a failed or dropped lean present leaves no tag on the next canvas-only frame's line.
 - `BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS` (since 0.24.0).
-- **Tests:** `btbh_gpu_scene_lean_smoke` (in `check.ps1` and `check.sh`; `BTBH_LEAN_SMOKE_DUMP` writes its pictures):
+- **Tests:** `btbh_gpu_scene_lean_smoke` (in `check.ps1` and `check.sh`; `BTBH_LEAN_SMOKE_DUMP` writes its pictures),
+  with CTest's `_runs_verify` run (`BTBH_GPU_SCENE_RUNS=verify`) and `_cost_log` run:
   - kept means kept: a grid of v2's readability features, lit by emission alone, within 1 level of the full shader
-    with each lean file;
+    with each lean file, on a window of its own whose lazy creation log names the file each case drew with;
   - body shadows: the sun's PCF on lit and unlit slabs at softness 1 and 2, against the full shader's `TENT_PCF` and
     `TENT`; a skinned body in the sun's map (c); the kaiju's own map with the sun's shadow off (f). A frame with the
     spot's map off, or with its caster hidden, or with every receiver flagged, draws as the spot-off frame. With the
-    sun's shadow on, the spot changes nothing;
+    sun's shadow on, the spot changes nothing. With the share's strength or reach 0, (f) draws with
+    `_lean_unshadowed` (the lazy creation log), the spot-off frame;
   - the L1 ambient at six normals against the CPU's L1, and the alpha cut-off's and the dig mask's holes against the
     full shader's;
-  - every degrade, to the byte against the same frame without the feature: 17 of them, flat ice against a plain
-    batch with its lift and roughness, `REFRACT` with its pipelines;
+  - every degrade, to the byte against the same frame without the feature, where the full shaders draw the two apart:
+    18 of them, the spot light and its omni shadow among them, flat ice against a plain batch with its lift and
+    roughness, `REFRACT` with its pipelines;
   - decision 19's frame: the spot-off frame's bytes, the line once, and no `_lean_spot` pipeline;
+  - a window's lean present (copied out) against the same scene rendered into a target of its size, with `_lean` and
+    `_lean_spot`: the same bytes;
   - pipelines: a lean prewarm (window, views, renders into targets, the spot's frames), then lean frames make nothing.
     A full frame after it makes the full pipelines lazily, named. A full-only window holds no lean set. In a folder
     without the full lit files lean frames draw; in one without the lean files they fail, naming the file;
-  - the switch (8 lines over 11 changes; a CR LF value); the cascades' refusal in the five calls, and a present after.
+  - the switch (8 lines over 11 changes; a CR LF value); the cascades' refusal in the six calls (present, views,
+    render, three prewarms), and a present after;
+  - the cost log (`_cost_log`): `tier=lean` on a lean frame's line and a lean render's, not on a full one's, nor on a
+    canvas-only frame's after a lean present that was dropped or failed; FSR 3's lean frames (`_lean`, and (f)
+    degraded) after a lean prewarm with FSR 3: they draw, make nothing, and say `tier=lean`.
 
   `btbh_gpu_scene_blend_test`: the pick (`btbh_gpu_scene_lean_set`) and the cascades' validation with the switch;
   `btbh_gpu_scene_order_test`: the bit's value and the macro; `btbh_gpu_phase2_shader_test`: the three files'
@@ -156,7 +172,8 @@ Rust bindings: regenerate for the new bit and macro.
 
 #### Measured
 On `feature/0.24.0-lean-tier` (Windows, Vulkan, RTX 3070 Ti):
-- **Checks:** `check.ps1` 61/61 (the new smoke; 113 shaders, SPIR-V and MSL; headers C11 and C++17), the Swift suite 306
+- **Checks:** `check.ps1` 63/63 (the new smoke, its `_runs_verify` and `_cost_log` runs; 113 shaders, SPIR-V and MSL;
+  headers C11 and C++17), the Swift suite 306
   tests (2 skipped, 0 failures; two shader-text checks updated for the lean code); clang 19.1.5 `-Wall -Wextra
   -Wpedantic -Werror`, natively and as `__APPLE__`, on the touched tests (the lean smoke, the blend, order and phase 2
   shader tests, the flags smoke, the frame bench): clean.
@@ -188,7 +205,9 @@ On `feature/0.24.0-lean-tier` (Windows, Vulkan, RTX 3070 Ti):
   - (c): 3,722 shadow texels, 0 levels; (f): 471, at most 1 level in 4 texels;
   - the L1: 0 levels from the CPU's at six normals (the full shader's L2 and reflections: 36-133 levels away);
   - 12,856 cut-off and 9,972 dug texels at the full shader's;
-  - every degrade the same bytes.
+  - every degrade the same bytes, where the full shaders draw each feature in 1,009 to 12,077 texels;
+  - a window's lean present, 160 x 90, against the render into a target: 0 texels apart, with `_lean` and with
+    `_lean_spot`.
 - **Pipelines:** a lean prewarm made 58 objects for the window, 0 more for its views, 54 for renders into targets, and
   7 each for the spot's frames; the lean presents, views and renders after it made 0. A cold lean frame's lazy log
   names its 7 lit pipelines `production_model_lean.frag`'s and no full lit one. A `REFRACT` batch adds nothing to a
@@ -206,6 +225,14 @@ On `feature/0.24.0-lean-tier` (Windows, Vulkan, RTX 3070 Ti):
   doesn't run short of. The CPU (`BTBH_FRAME_BENCH_CPU=1`, the same two windows, both orders twice, 30 rounds of 8
   frames): `prepare` 0.061-0.063 ms against 0.063-0.064, and the present 0.75-0.82 ms against 0.81-0.83, within the
   runs' spread.
+- **After the independent review's fixes** (0 high, 0 medium, 9 low: the cost tag on committed frames only,
+  `_lean_spot` only with a share, the switch's second read, the smoke's checks above, line widths and doc nits; no
+  shader code touched): the three lean files and every other shader artifact are byte for byte the build's above
+  (`2b2334bd`'s); `check.ps1` 63/63, the Swift suite 306 tests (2 skipped, 0 failures), clang clean natively and as
+  `__APPLE__` on the touched tests, and identity again in the four modes, through `present_views` and with the cost
+  log: 421 images each, 0 px different, 0 run-verify mismatches; the views smoke passes in the four modes. The cost
+  check fails on a mutant with the earlier tag (a dropped lean frame's canvas-only line said `tier=lean`). The bench
+  above ran before the fixes, which don't touch its frames' path (the sun's shadow on: `_lean`).
 
 ## [0.23.0] — 2026-11-30
 

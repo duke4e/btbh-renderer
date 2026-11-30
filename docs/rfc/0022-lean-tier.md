@@ -1128,24 +1128,27 @@ the build departs from the text above, or settles what it left open, and why:
    reflection says 2 uniform buffers, so the pipelines are made with 2, and a lean batch's table isn't pushed. The
    text above said "three uniform blocks declared": three are declared, two are read.
 4. **Flat ice is the non-cover base's,** added in `model.frag`'s surface switch (`btbh_ice_defaults`, from
-   `production_cover.hlsli`): the albedo times 1 plus `surface_parameters0.z`, a flat normal, and ORM (1,
-   `surface_parameters1.z`, 0). Its roughness is its own, not scaled by the batch's factor, as the cover variants'
-   still ice. The glass pattern's F0 rule and the shader's own `REFRACT` discard stay, as in the measured cut. The C
-   side doesn't draw a `REFRACT` batch at all and makes no refraction copy in a lean frame.
-5. **The sun's tent:** `_lean` always takes the comparison taps (`tent_shadow_visibility_pcf`). `SOFT` and `TENT` draw as
-   `TENT_PCF`, and the map's size is read from the comparison binding: the same texture.
+   `production_cover.hlsli`): the albedo times 1 plus `surface_parameters0.z`, clamped at 1, a flat normal, and ORM
+   (1, `surface_parameters1.z`, 0). Where they are 0, ICE's defaults: a 0.5 lift and 0.06 roughness. Its roughness is
+   its own, not scaled by the batch's factor, as the cover variants' still ice; its occlusion takes the batch's
+   factor. The glass pattern's F0 rule and the shader's own `REFRACT` discard stay, as in the measured cut. The C side
+   doesn't draw a `REFRACT` batch at all and makes no refraction copy in a lean frame.
+5. **The sun's tent:** `_lean` always takes the comparison taps (`tent_shadow_visibility_pcf`). `SOFT` and `TENT` draw
+   as `TENT_PCF`, and the map's size is read from the comparison binding: the same texture.
 6. **The spot's share in `_lean_spot`:** `spot_occluder_shadow_strength` times the spot map's shadow, through 2 x 2
    comparison taps on the 1024 map (`spot_shadow_visibility_pcf`, the diagnostic's `btbh_diag_pcf_spot_visibility`).
    It drops the occluder's distance test and its gather, so the reach only has to be above 0. It is 0 when the
    spot's shadow is off and for a batch with `BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW`, as in the full shader.
 7. **The pick, a frame's** (`btbh_gpu_scene_lean_set`):
    - the sun's shadow on: `_lean`;
-   - the sun's off, the spot's 2D map on, and the opaque pass into one colour target (no HBAO, SSAO, SSR or FSR 3):
+   - the sun's off, the spot's 2D map on with an occluder share that can act (`spot_occluder_shadow_strength` and
+     `spot_occluder_shadow_reach` above 0), and the opaque pass into one colour target (no HBAO, SSAO, SSR or FSR 3):
      `_lean_spot`;
-   - anything else: `_lean_unshadowed`. That includes the spot in its omni mode (no lean file has the cube), and
+   - anything else: `_lean_unshadowed`. That includes the spot in its omni mode (no lean file has the cube), a spot
+     without the share (the lean files draw no spot light, so its map would darken nothing: since the review, L2), and
      decision 19's frame with more targets, which is said on stdout once a process.
 
-   A render into a target and a present of views pick by their own targets and shadows.
+   A render into a target and a present of views pick by their own targets and shadows, and by the call's lighting.
 8. **Pipelines:** `BTBHGPUSceneLeanPipelines`, allocated by the first lean frame or prewarm that needs one (a host
    that never sets the bit holds none and opens no lean file):
    - three sets, one for each file, in every vertex kind's array;
@@ -1154,14 +1157,17 @@ the build departs from the text above, or settles what it left open, and why:
 
    Fast unlit batches, lit particles, the volumes and unlit transparent batches keep the full sets, so they draw as
    before. The lazy creation log names the lean pipelines by their files.
-9. **Validation and the switch:** with the radiance cascades on, the bit fails the present, a render into a target and
-   the three prewarms with `BTBH_GPU_INVALID_ARGUMENT`. `BTBH_GPU_SCENE_LEAN=0` lifts that refusal (the frame draws the
-   full shaders). `=1` leaves a frame with the cascades to the full shaders rather than refuse a post that didn't ask.
-   The switch is 0.23.0's pattern: read by each present, render and prewarm; trailing spaces, tabs, CRs and LFs
-   ignored; a line while it is set, again when what it does changes, at most 8 times a process. A missing lean file
-   fails the frame or prewarm, naming the file, and is read once a path (any shader format).
+9. **Validation and the switch:** with the radiance cascades on, the bit fails the present, the present of views, a
+   render into a target and the three prewarms with `BTBH_GPU_INVALID_ARGUMENT`. `BTBH_GPU_SCENE_LEAN=0` lifts that
+   refusal (the frame draws the full shaders). `=1` leaves a frame with the cascades to the full shaders rather than
+   refuse a post that didn't ask. The frame's own read of the switch never draws lean with the cascades, whatever the
+   validation's read said (since the review, L3). The switch is 0.23.0's pattern: read by each present, render and
+   prewarm; trailing spaces, tabs, CRs and LFs ignored; a line while it is set, again when what it does changes, at
+   most 8 times a process. A missing lean file fails the frame or prewarm, naming the file. A file that loads is read
+   once a path (any shader format); a missing one is looked for again by each frame until it is there.
 10. **The cost log:** `tier=lean` ends the frame's line, the pass frame's (`BTBH_GPU_COST_PASSES`) and a render into a
-    target's (`BTBH_GPU_COST_TARGET`).
+    target's (`BTBH_GPU_COST_TARGET`). The window's frame notes it once the present has committed its frame, and a
+    dropped or failed frame clears it, so a later canvas-only frame's line never carries it (since the review, L1).
 11. **A test hook moved:** `btbh_gpu_scene_set_shadow_compare_test`'s depth texture, cleared to 0, is now the window's
     sun map size instead of 4 x 4. `_lean` reads the map's size from its comparison binding, and a 4 x 4 map made its
     bias too large to shadow anything. 0.23.0's smoke passes unchanged.
@@ -1192,3 +1198,32 @@ the build departs from the text above, or settles what it left open, and why:
       0.061-0.063 ms against 0.063-0.064, and the present 0.75-0.82 against 0.81-0.83, within the runs' spread.
 14. **Not measured here:** the phone with these files (the phone guard, "Platforms and testing" 3) and Metal (the
     Mac's `check.sh`: the first run of the lean files' MSL and of the taps there).
+15. **After the independent review** (0 high, 0 medium, 9 low; fixed in `c2b3356f`, `90191555`, `e7ed7a07` and the
+    docs' commit):
+    - **L1:** the window frame's `tier=lean` is noted once its present has committed the frame, and
+      `btbh_gpu_cost_abandon_frame` clears it: a dropped or failed lean present, then a canvas-only frame, gives a line
+      without it. The smoke's `_cost_log` run checks it, and fails on 2b2334bd's behaviour (a mutant: the dropped
+      frame's canvas line said `tier=lean`).
+    - **L2:** `_lean_spot` only with an occluder share that can act (item 7). A spot without one draws with
+      `_lean_unshadowed`, which the smoke shows through the lazy creation log.
+    - **L3:** `btbh_gpu_scene_lean_tier` returns `flag && !cascades` when the switch is unset or not recognised, so
+      a frame never draws lean with the cascades, whatever the validation's own read of the switch said.
+    - **L4:** each degrade case asserts that the full shaders draw the feature: 1,009 to 12,077 texels apart. The
+      omni case has a lit spot and its six faces (it was vacuous: no spot energy), and the spot light is a case of its
+      own. Flat ice's full guard compares the ice against its unlifted batch. No case had to be dropped.
+    - **L5:** the kept features run on a window of their own, whose lazy creation log names the lean file each case
+      drew with, and no other lean or full lit file.
+    - **L6:** `btbh_gpu_scene_lean_smoke_runs_verify` (CMake's `_verify_smoke` list), the main window's run report
+      checked: 0 mismatches.
+    - **L7:** a window's lean present (160 x 90, copied out) is the same scene rendered into a target of its size, to
+      the byte (0 of 14,400 texels), with `_lean` and `_lean_spot`; it differs from the full present. FSR 3, in the
+      `_cost_log` run: a lean prewarm with FSR 3's post made 58 objects (`_lean`) and 8 ((f), degraded: its line says
+      6 colour targets, FSR 3), and 4 lean frames after it drew, made 0, and said `tier=lean`.
+    - **L8, L9:** lines over 120 rewrapped (this item 5, `CMakeLists.txt`, the smoke, `_lean_unshadowed`'s comment;
+      the lean files' outputs unchanged); the docs say a missing lean file is looked for again by each frame, ICE's
+      defaults, clamp and occlusion, and the present of views among the refusals.
+    - **Checks:** `check.ps1` 63/63; the Swift suite 306 tests (2 skipped, 0 failures); clang clean natively and as
+      `__APPLE__`; identity again in the four modes, through `present_views` and with the cost log: 421 images each,
+      0 px different, 0 run-verify mismatches, no line with `tier=lean`; the views smoke in the four modes; the
+      shaders: 330 of 333 files as 0.23.0's (FSR 3's three MSL files apart), the three lean files byte for byte
+      2b2334bd's.
