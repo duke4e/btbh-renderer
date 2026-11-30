@@ -424,6 +424,19 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_cover_2d_shadows_diag_pcf_noclouds.frag|fragment"
         "production_model_cover_2d_shadows_diag_pcf_norefract.frag|fragment"
         "production_model_cover_2d_shadows_diag_pcf_spot.frag|fragment"
+        # (Round 5: RFC 0022's lean tier as diagnostic cuts; lean_unshadowed also on the unshadowed bases.)
+        "production_model_2d_shadows_diag_lean_candidate.frag|fragment"
+        "production_model_cover_2d_shadows_diag_lean_candidate.frag|fragment"
+        "production_model_2d_shadows_diag_lean_spot.frag|fragment"
+        "production_model_cover_2d_shadows_diag_lean_spot.frag|fragment"
+        "production_model_2d_shadows_diag_lean_spot_only.frag|fragment"
+        "production_model_cover_2d_shadows_diag_lean_spot_only.frag|fragment"
+        "production_model_2d_shadows_diag_lean_color_only.frag|fragment"
+        "production_model_cover_2d_shadows_diag_lean_color_only.frag|fragment"
+        "production_model_2d_shadows_diag_lean_unshadowed.frag|fragment"
+        "production_model_cover_2d_shadows_diag_lean_unshadowed.frag|fragment"
+        "production_model_unshadowed_diag_lean_unshadowed.frag|fragment"
+        "production_model_cover_unshadowed_diag_lean_unshadowed.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")

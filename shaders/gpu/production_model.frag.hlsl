@@ -110,6 +110,34 @@
 #ifndef BTBH_DIAG_PCF_SPOT
 #define BTBH_DIAG_PCF_SPOT 0
 #endif
+// Round 5 (RFC 0022's lean tier, priced before it is built). SH_L1: the IBL branch's ambient becomes the SH's first four
+// coefficients, diffuse only (no sky, no reflection, no specular occlusion). LEAN_SURFACES: apply_surface keeps
+// dissolve, shatter, soft particle and rim; ice is a flat lift (its own parameters0.z and plate roughness); glitter,
+// water, pixel water and glints draw as SURFACE_NONE. NO_SPOT_LIGHT: no spot light (evaluate_spot_light and the dark
+// scene's spot term are 0; v2's has no energy). LEAN_SPOT_SHARE: the spot's occluder share is strength x
+// (1 - visibility) on the sun, without its reach gather (v2's orthographic sun-only form). REFRACT_DISCARD: a REFRACT
+// batch draws nothing.
+#ifndef BTBH_DIAG_SH_L1
+#define BTBH_DIAG_SH_L1 0
+#endif
+#ifndef BTBH_DIAG_LEAN_SURFACES
+#define BTBH_DIAG_LEAN_SURFACES 0
+#endif
+#ifndef BTBH_DIAG_NO_SPOT_LIGHT
+#define BTBH_DIAG_NO_SPOT_LIGHT 0
+#endif
+#ifndef BTBH_DIAG_LEAN_SPOT_SHARE
+#define BTBH_DIAG_LEAN_SPOT_SHARE 0
+#endif
+#ifndef BTBH_DIAG_REFRACT_DISCARD
+#define BTBH_DIAG_REFRACT_DISCARD 0
+#endif
+// (A surface variant branch the lean set drops: its condition is never true.)
+#if BTBH_DIAG_LEAN_SURFACES
+#define BTBH_DIAG_LEAN_OUT && false
+#else
+#define BTBH_DIAG_LEAN_OUT
+#endif
 // NO_LIGHTS: no street lamp loop (evaluate_lamps) and no point light loop (evaluate_point_lights).
 #ifndef BTBH_DIAG_NO_LIGHTS
 #define BTBH_DIAG_NO_LIGHTS 0
@@ -129,7 +157,8 @@
     BTBH_DIAG_NO_SPOT || BTBH_DIAG_PCF || BTBH_DIAG_PCF_RUNTIME || BTBH_DIAG_NO_PARTICLE_SHADOW || BTBH_DIAG_NO_IBL || \
     BTBH_DIAG_NO_WORLD_DETAIL || BTBH_DIAG_NO_SURFACE_DETAIL || BTBH_DIAG_NO_RAIN_WET || BTBH_DIAG_NO_COVER_APPLY || \
     BTBH_DIAG_NO_SURFACE_VARIANTS || BTBH_DIAG_NO_CLOUDS || BTBH_DIAG_NO_REFRACTION || BTBH_DIAG_MARK_TENT || \
-    BTBH_DIAG_PCF_SPOT)
+    BTBH_DIAG_PCF_SPOT || BTBH_DIAG_SH_L1 || BTBH_DIAG_LEAN_SURFACES || BTBH_DIAG_NO_SPOT_LIGHT || \
+    BTBH_DIAG_LEAN_SPOT_SHARE || BTBH_DIAG_REFRACT_DISCARD)
 
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
@@ -449,7 +478,7 @@ void apply_surface(
     inout float3 orm
 )
 {
-    if (surface_variant == 1u)
+    if (surface_variant == 1u BTBH_DIAG_LEAN_OUT)
     {
         const float2 wave_uv =
             input.world_position.xz * 1.4f +
@@ -491,7 +520,7 @@ void apply_surface(
             min(1.0f, strength * 0.55f)
         );
     }
-    else if (surface_variant == 2u)
+    else if (surface_variant == 2u BTBH_DIAG_LEAN_OUT)
     {
         // World-space waves, so neighbouring water tiles share one surface. The asset keeps its
         // colour: ripples shade it, crests catch a pale foam and the low roughness a sun glint.
@@ -603,7 +632,7 @@ void apply_surface(
         emission += surface_parameters0.rgb *
             (rim * surface_parameters0.w + surface_parameters1.x);
     }
-    else if (surface_variant == 5u)
+    else if (surface_variant == 5u BTBH_DIAG_LEAN_OUT)
     {
         const float level = input.instance_custom.x;
         if (level > surface_parameters1.y + 0.5f)
@@ -684,7 +713,7 @@ void apply_surface(
             max(surface_parameters0.x, 0.001f)
         );
     }
-    else if (surface_variant == 9u)
+    else if (surface_variant == 9u BTBH_DIAG_LEAN_OUT)
     {
         // Pixel water: where the ORM texture's blue channel (the mask) says, the surface is
         // procedural water instead of its texture: waves in several directions (x of
@@ -770,6 +799,12 @@ void apply_surface(
         float4 ice_parameters0 = surface_parameters0;
         float4 ice_parameters1 = surface_parameters1;
         btbh_ice_defaults(ice_parameters0, ice_parameters1);
+#if BTBH_DIAG_LEAN_SURFACES
+        // (Diagnostic: flat ice, the lift and the plates' roughness without plates, cracks or frost.)
+        albedo.rgb = min(albedo.rgb * (1.0f + ice_parameters0.z), 1.0f);
+        normal_map = float3(0.0f, 0.0f, 1.0f);
+        orm = float3(1.0f, ice_parameters1.z, 0.0f);
+#else
         const float footprint = max(length(btbh_position_dx.xz), length(btbh_position_dy.xz)) *
             exp2(procedural_controls.w);
         const BTBHIce ice = btbh_ice(input.world_position.xz, footprint, ice_parameters0, ice_parameters1);
@@ -779,9 +814,10 @@ void apply_surface(
         const float3 up = stable_normalize(input.world_normal, float3(0.0f, 1.0f, 0.0f));
         const float3 gradient = float3(ice.gradient.x, 0.0f, ice.gradient.y);
         btbh_surface_gradient = gradient - up * dot(up, gradient);
+#endif
     }
 #endif
-    else if (surface_variant == 8u)
+    else if (surface_variant == 8u BTBH_DIAG_LEAN_OUT)
     {
         // Glints: the primary light's highlights on moving waves, added to the colour where
         // the ORM texture's blue channel (the mask) says so; the surface keeps its own colours
@@ -992,6 +1028,9 @@ float3 evaluate_spot_light(
     float shadow_visibility
 )
 {
+#if BTBH_DIAG_NO_SPOT_LIGHT
+    return 0.0f;
+#else
     const float3 light_delta =
         spot_position_range.xyz - world_position;
     const float light_distance = length(light_delta);
@@ -1040,6 +1079,7 @@ float3 evaluate_spot_light(
         f0,
         visibility
     );
+#endif
 }
 
 // Cloud shadows: a layer of soft clouds cloud_shape.z render units up, drifting with the wind, shades what the
@@ -1215,7 +1255,7 @@ float tent_shadow_visibility_4x4(
     return weight_sum > 0.0f ? lit / weight_sum : 1.0f;
 }
 
-#if BTBH_DIAG_PCF || BTBH_DIAG_PCF_RUNTIME
+#if (BTBH_DIAG_PCF || BTBH_DIAG_PCF_RUNTIME) && BTBH_DIRECTIONAL_SHADOWS
 // (Diagnostic) tent_shadow_visibility_4x4's tent through the comparison sampler (t8, the sun's map with LESS_OR_EQUAL
 // and linear filtering: a tap is the bilinear blend of its four texels' comparisons). Per axis the texels the tent
 // reaches go in pairs, and each pair is one tap placed between its two texels by their tent weights, weighted by their
@@ -1282,7 +1322,7 @@ float btbh_diag_pcf_visibility(
 }
 #endif
 
-#if BTBH_DIAG_PCF_SPOT
+#if BTBH_DIAG_PCF_SPOT && BTBH_DIRECTIONAL_SHADOWS
 // (Diagnostic) tent_shadow_visibility_3x3's tent (radius 1 to 2 texels on the 1024 spot map) through the comparison
 // sampler, as btbh_diag_pcf_visibility does the sun's: a radius of 2 or less reaches 4 texels a side, so 2x2 taps
 // give its weights exactly. The map comes through the fill's slot (t6/s6), bound to the spot's map with the
@@ -1935,6 +1975,15 @@ float spot_occluder_share(
 {
 #if BTBH_DIAG_NO_SHADOWS || BTBH_DIAG_NO_SPOT
     return 0.0f;
+#elif BTBH_DIAG_LEAN_SPOT_SHARE
+    // (Diagnostic: the share of the sun the kaiju's map takes, strength x (1 - visibility), without the reach gather.)
+    const float lean_strength = saturate(spot_cutoffs.z);
+    if (lean_strength <= 0.0f || spot_cutoffs.w <= 0.0f || spot_shadow_controls.x < 0.5f ||
+        spot_shadow_controls.z > 0.5f)
+    {
+        return 0.0f;
+    }
+    return lean_strength * (1.0f - visibility);
 #else
     const float strength = saturate(spot_cutoffs.z);
     const float reach = spot_cutoffs.w;
@@ -3130,7 +3179,11 @@ FragmentOutput shade_fragment(FragmentInput input)
             float spot = 0.0f;
             const float3 spot_delta = spot_position_range.xyz - input.world_position;
             const float spot_distance = length(spot_delta);
+#if BTBH_DIAG_NO_SPOT_LIGHT
+            if (false)
+#else
             if (spot_direction_energy.w > 0.0f && spot_position_range.w > 0.0f && spot_distance > 0.000001f)
+#endif
             {
                 const float3 to_spot = spot_delta / spot_distance;
                 const float range_attenuation = pow(
@@ -3283,6 +3336,17 @@ FragmentOutput shade_fragment(FragmentInput input)
     if (procedural_controls.y > 0.5f)
 #endif
     {
+#if BTBH_DIAG_SH_L1
+        // (Diagnostic: RFC 0022's ambient, the SH's first four coefficients, diffuse only.)
+        irradiance = max(
+            irradiance_sh[0].rgb * 0.2820948f +
+            irradiance_sh[1].rgb * (0.48860252f * normal.y) +
+            irradiance_sh[2].rgb * (0.48860252f * normal.z) +
+            irradiance_sh[3].rgb * (0.48860252f * normal.x),
+            0.0f
+        ) * ambient_color_energy.w * occlusion;
+        radiance = 0.0f;
+#else
         const float3 reflection = reflect(-view, normal);
         irradiance = evaluate_irradiance_sh(normal);
         const float3 sharp_radiance =
@@ -3301,6 +3365,7 @@ FragmentOutput shade_fragment(FragmentInput input)
             occlusion,
             roughness
         );
+#endif
     }
     else
     {
@@ -3711,6 +3776,13 @@ FragmentOutput main(FragmentInput input)
     FragmentOutput output = btbh_diag_flat_fragment(input);
 #elif BTBH_DIAG_NO_REFRACTION
     const bool refracts = false;
+#if BTBH_DIAG_REFRACT_DISCARD
+    // (Diagnostic: RFC 0022's lean set doesn't draw a REFRACT batch; a uniform discard.)
+    if (surface_variant == btbh_surface_refract)
+    {
+        discard;
+    }
+#endif
     FragmentOutput output = shade_fragment(input);
 #else
     const bool refracts = surface_variant == btbh_surface_refract;

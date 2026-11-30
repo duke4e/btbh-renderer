@@ -4228,18 +4228,29 @@ static const char *const btbh_gpu_scene_diag_model_fs_names[] = {
        (PCF, no tint). mark: today's shader with the tint. pcf_spot binds the spot's map with the comparison sampler in
        the fill's slot, 6 (btbh_gpu_scene_diag_spot_in_fill_slot).) */
     "pcf_runtime_off_mark", "pcf_runtime_mark", "mark", "pcf_noworlddetail", "pcf_nodetail", "pcf_norainwet",
-    "pcf_nocover", "pcf_novariants", "pcf_noclouds", "pcf_norefract", "pcf_spot"
+    "pcf_nocover", "pcf_novariants", "pcf_noclouds", "pcf_norefract", "pcf_spot",
+    /* (Round 5, RFC 0022's lean tier. lean_spot, lean_spot_only and lean_color_only read the kaiju's map through the
+       comparison sampler in the fill's slot, as pcf_spot; lean_unshadowed also has cuts of the two unshadowed bases.) */
+    "lean_candidate", "lean_spot", "lean_spot_only", "lean_unshadowed", "lean_color_only"
 };
 static const char *const btbh_gpu_scene_diag_model_fs_bases[] = {
-    "production_model_2d_shadows", "production_model_cover_2d_shadows"
+    "production_model_2d_shadows", "production_model_cover_2d_shadows",
+    /* (Round 5: only lean_unshadowed has cuts of these two.) */
+    "production_model_unshadowed", "production_model_cover_unshadowed"
 };
 /* -1 unread, 0 off (unset, empty or unknown), 1 on */
 static int btbh_gpu_scene_diag_model_fs_state = -1;
 static char btbh_gpu_scene_diag_model_fs_name[32];
 /* The variant's file name part (the name, but pcf_runtime for pcf_runtime_off). */
 static char btbh_gpu_scene_diag_model_fs_file[32];
-/* Bits 0-1: a covered base's swap said; 2-3: its file missing said; 4: an uncovered scene shader said. */
+/* Bits 0-3: a covered base's swap said; 4-7: its file missing said; 8: an uncovered scene shader said. */
 static uint32_t btbh_gpu_scene_diag_model_fs_said;
+
+/* (Diagnostic) the variants that read the kaiju's map through the comparison sampler in the fill's slot. */
+static bool btbh_gpu_scene_diag_spot_in_fill_slot_for(const char *name) {
+    return strcmp(name, "pcf_spot") == 0 || strcmp(name, "lean_spot") == 0 || strcmp(name, "lean_spot_only") == 0 ||
+        strcmp(name, "lean_color_only") == 0;
+}
 
 /* (Diagnostic) the frame's word for a variant name: 1 where the _diag_pcf_runtime shaders take the PCF tent. */
 static float btbh_gpu_scene_diag_pcf_runtime_word_for(const char *name) {
@@ -4283,9 +4294,12 @@ static void btbh_gpu_scene_diag_model_fs_read(void) {
                         ? "; the frame's word secondary_directional_shadow_controls.w is 1: the PCF tent runs"
                         : (strncmp(value, "pcf_runtime_off", strlen("pcf_runtime_off")) == 0
                             ? "; the frame's word secondary_directional_shadow_controls.w stays 0: today's tent runs"
-                            : (strcmp(value, "pcf_spot") == 0
+                            : (btbh_gpu_scene_diag_spot_in_fill_slot_for(value)
                                 ? "; slot 6 (the fill's) carries the spot's map through the comparison sampler"
-                                : ""))
+                                : (strcmp(value, "lean_unshadowed") == 0
+                                    ? "; also production_model[_cover]_unshadowed.frag in place of today's (frames "
+                                      "without a shadow map)"
+                                    : "")))
                 );
             } else {
                 (void)fprintf(
@@ -4295,7 +4309,8 @@ static void btbh_gpu_scene_diag_model_fs_read(void) {
                     "pcf_runtime, pcf_runtime_off, pcf_nosurface, pcf_nolights, pcf_nospot, pcf_sunonly, pcf_nosurface_nolights, "
                     "pcf_nosurface_nolights_nospot, pcf_lean, pcf_lean_noibl, pcf_runtime_off_mark, pcf_runtime_mark, "
                     "mark, pcf_noworlddetail, pcf_nodetail, pcf_norainwet, pcf_nocover, pcf_novariants, pcf_noclouds, "
-                    "pcf_norefract, pcf_spot); today's shaders draw\n",
+                    "pcf_norefract, pcf_spot, lean_candidate, lean_spot, lean_spot_only, lean_unshadowed, "
+                    "lean_color_only); today's shaders draw\n",
                     value
                 );
             }
@@ -4319,7 +4334,8 @@ static float btbh_gpu_scene_diag_pcf_runtime_word(void) {
    map as its fill's (wrong only where a fill shadow is on). */
 static bool btbh_gpu_scene_diag_spot_in_fill_slot(void) {
     btbh_gpu_scene_diag_model_fs_read();
-    return btbh_gpu_scene_diag_model_fs_state == 1 && strcmp(btbh_gpu_scene_diag_model_fs_name, "pcf_spot") == 0;
+    return btbh_gpu_scene_diag_model_fs_state == 1 &&
+        btbh_gpu_scene_diag_spot_in_fill_slot_for(btbh_gpu_scene_diag_model_fs_name);
 }
 
 static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]) {
@@ -4339,7 +4355,9 @@ static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]
     }
     const size_t base_length = (size_t)(frag - file);
     const char *extension = frag + strlen(".frag");
-    for (uint32_t which = 0u; which < 2u; ++which) {
+    /* (The unshadowed bases have a cut only with lean_unshadowed.) */
+    const uint32_t bases = strcmp(btbh_gpu_scene_diag_model_fs_name, "lean_unshadowed") == 0 ? 4u : 2u;
+    for (uint32_t which = 0u; which < bases; ++which) {
         const char *base = btbh_gpu_scene_diag_model_fs_bases[which];
         if (strlen(base) != base_length || strncmp(file, base, base_length) != 0) {
             continue;
@@ -4355,8 +4373,8 @@ static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]
             extension
         );
         if (!btbh_gpu_scene_sibling_path(path, filename, candidate) || !SDL_GetPathInfo(candidate, NULL)) {
-            if ((btbh_gpu_scene_diag_model_fs_said & (4u << which)) == 0u) {
-                btbh_gpu_scene_diag_model_fs_said |= 4u << which;
+            if ((btbh_gpu_scene_diag_model_fs_said & (16u << which)) == 0u) {
+                btbh_gpu_scene_diag_model_fs_said |= 16u << which;
                 (void)fprintf(
                     stderr,
                     "BTBH_GPU_DIAG_MODEL_FS=%s: error: %s is missing (build the shaders from this branch); %s.frag "
@@ -4377,12 +4395,13 @@ static void btbh_gpu_scene_diag_model_fs(char path[BTBH_GPU_SCENE_PATH_CAPACITY]
         (void)memcpy(path, candidate, strlen(candidate) + 1u);
         return;
     }
-    if ((btbh_gpu_scene_diag_model_fs_said & 16u) == 0u) {
-        btbh_gpu_scene_diag_model_fs_said |= 16u;
+    if ((btbh_gpu_scene_diag_model_fs_said & 256u) == 0u) {
+        btbh_gpu_scene_diag_model_fs_said |= 256u;
         (void)fprintf(
             stderr,
             "BTBH_GPU_DIAG_MODEL_FS=%s: error: a batch draws with %s, which no diagnostic cut covers (only the two "
-            "_2d_shadows shaders have them); it draws as today (said once)\n",
+            "_2d_shadows shaders have them, and with lean_unshadowed the two _unshadowed ones); it draws as today "
+            "(said once)\n",
             btbh_gpu_scene_diag_model_fs_name,
             file
         );
