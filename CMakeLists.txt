@@ -352,9 +352,9 @@ if(BTBH_BUILD_GPU_SPIKE)
         # integrate passes' sources with BTBH_VOLUME_GLOBAL_CAP.
         "production_volume_froxel_global_cap.comp|compute"
         "production_volume_integrate_global_cap.comp|compute"
-        # The lean scene shader tier (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): production_model.frag
-        # with BTBH_LEAN, which a lean frame's lit batches draw with: the sun's shadow through the comparison taps, no
-        # shadow, or the spot's own map alone into one colour target.
+        # The lean scene shader tier (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS):
+        # production_model.frag with BTBH_LEAN, which a lean frame's lit batches draw with: the sun's shadow through the
+        # comparison taps, no shadow, or the spot's own map alone into one colour target.
         "production_model_lean.frag|fragment"
         "production_model_lean_unshadowed.frag|fragment"
         "production_model_lean_spot.frag|fragment"
@@ -1660,8 +1660,10 @@ if(BTBH_BUILD_GPU_SPIKE)
 
         # The lean scene shaders (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the kept features and
         # the body shadows against the full shaders, the L1 ambient against its CPU reference, the degraded batches,
-        # the pipelines (prewarms, folders without the full or the lean files, the lazy creation log), the cascades'
-        # refusal and the debug switch; hidden windows.
+        # the pipelines (prewarms, folders without the full or the lean files, the lazy creation log), a window's
+        # present against a render into a target, the cascades' refusal and the debug switch; hidden windows. Its
+        # _cost_log run (BTBH_LEAN_SMOKE_COST_LOG=1) checks the cost log's tier=lean alone, FSR 3's lean frames among
+        # them; its _runs_verify run is below.
         add_executable(btbh_gpu_scene_lean_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_lean_smoke.c"
         )
@@ -1691,6 +1693,11 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_scene_lean_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_scene_lean_smoke COMMAND btbh_gpu_scene_lean_smoke)
         set_tests_properties(btbh_gpu_scene_lean_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_scene_lean_smoke_cost_log COMMAND btbh_gpu_scene_lean_smoke)
+        set_tests_properties(btbh_gpu_scene_lean_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
+        )
 
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
@@ -1987,6 +1994,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_lit_particle_smoke
             btbh_gpu_scene_cover_smoke
             btbh_gpu_scene_prepass_smoke
+            btbh_gpu_scene_lean_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES

@@ -6,7 +6,7 @@
  * - Kept means kept: in scenes lit by emission alone (every light's energy 0) a grid of the readability features (rim
  *   ranks, a boss tell, two hit flashes, shatter at three stages, dissolve at two, masked emission, unlit 1-3, the
  *   light factor on lit and unlit bodies) draws within KEPT_LEVELS of the full shader's frame, with no shadow, the
- *   sun's and the spot's (each lean file).
+ *   sun's and the spot's, on a window of its own whose lazy creation log names the lean file each drew with.
  * - The body shadows (the owner's requirement):
  *   (c) a skinned caster standing on a slab, drawn into the sun's map: within SHADOW_LEVELS of the full shader's
  *       TENT_PCF frame, and its shadow there;
@@ -15,18 +15,23 @@
  *       occluder gather), and its shadow there. The same with the box out of the spot's map, or the slab with
  *       RECEIVES_NO_SPOT_SHADOW, is the spot-off frame to the byte, and so is a frame with the sun's shadow on too
  *       (_lean draws no spot shadow) and, into five colour targets (HBAO), the (f) frame: it degrades to
- *       _lean_unshadowed, says so once on stdout, and makes no _lean_spot pipeline (the lazy creation log).
+ *       _lean_unshadowed, says so once on stdout, and makes no _lean_spot pipeline (the lazy creation log). A spot whose
+ *       occluder share can't act (its strength or its reach 0) draws with _lean_unshadowed (the lazy creation log),
+ *       the spot-off frame.
  * - Lit scenes: the sun's PCF on a lit and an unlit-shadowed slab (softness 1 and 2) within SHADOW_LEVELS of the full
  *   shader's TENT_PCF and TENT frames, a lean frame the same bytes whatever the filter (TENT, SOFT, TENT_PCF), and with
  *   the test's zero comparison map the fully shadowed frame (the taps drew, at both call sites). The L1 ambient on the
  *   six faces of a cube (SH with L0, L1 and L2 set) within KEPT_LEVELS of the same face lit by a flat ambient of the
  *   colour worked out on the CPU from the first four coefficients. The dig mask's hole and the alpha cut-off's holes at
  *   the same pixels as the full shader's.
- * - Degraded means drawn, not broken: water, pixel water, glints, glitter, static glitter, a world detail,
- *   a world-detail table, the ground and paving patterns, wetness and rain, clouds, a cover layer, lamps and point
- *   lights, the fill's shadow and the omni shadow each draw as the same frame without them, to the byte; flat ice as the batch without it
- *   with its lift and roughness given as colour and factor; a REFRACT batch draws nothing, and a lean prewarm with it
- *   makes what one without it makes (no refraction copy), where a full one makes more.
+ * - Degraded means drawn, not broken: water, pixel water, glints, glitter, static glitter, a world detail, a
+ *   world-detail table, the ground and paving patterns, wetness and rain, clouds, a cover layer, lamps and point lights,
+ *   the spot light, the fill's shadow and the omni shadow each draw as the same frame without them, to the byte, where
+ *   the full shaders' frames with and without them differ (the check can tell); flat ice as the batch without it with
+ *   its lift and roughness given as colour and factor; a REFRACT batch draws nothing, and a lean prewarm with it makes
+ *   what one without it makes (no refraction copy), where a full one makes more.
+ * - A window's lean present (copied out with btbh_gpu_window_copy_pending_scene_texture) is the same scene rendered
+ *   into a target of its size, to the byte, with the sun's shadow and with the spot's.
  * - Pipelines: a lean prewarm (window, views, render into a target) then lean frames (presents, views, renders) make 0
  *   objects, every vertex kind among them (static, skinned, lifted, with a table, lifted with a table, prepassed);
  *   a window that never sets the bit holds no lean set (btbh_gpu_scene_lean_pipeline_runtimes); a lean frame in a
@@ -34,12 +39,20 @@
  *   without the lean files draws; a lean frame there fails naming its lean file, and the next good one draws; a full
  *   frame after a lean prewarm makes its pipelines lazily, and the lazy creation log names them, as it names a lean
  *   frame's made without a prewarm.
- * - Refusals: the bit with the radiance cascades on fails the present, the render into a target and both prewarms with
- *   BTBH_GPU_INVALID_ARGUMENT (naming the cascades), a lean present draws after them, and BTBH_GPU_SCENE_LEAN=0 lets
- *   that post draw with the full shaders.
+ * - Refusals: the bit with the radiance cascades on fails the present, the present of views, the render into a target
+ *   and the three prewarms with BTBH_GPU_INVALID_ARGUMENT (naming the cascades), a lean present draws after them, and
+ *   BTBH_GPU_SCENE_LEAN=0 lets that post draw with the full shaders.
  * - The debug switch BTBH_GPU_SCENE_LEAN: "1" draws a frame as with the bit, "0" as without, another value as asked, a
  *   trailing CR and LF ignored (each frame to the byte the one it stands for); its line on stdout as each state
  *   changes, 8 at most.
+ *
+ * BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_lean_smoke_runs_verify): the runs are checked as the other
+ * passes' (btbh_gpu_smoke_runs_verify.h). BTBH_LEAN_SMOKE_COST_LOG=1 (CTest's btbh_gpu_scene_lean_smoke_cost_log): only
+ * the cost log's check (check_cost_log), its lines read back from stdout: a lean present's frame line ends with
+ * tier=lean, a full one's doesn't; a lean present dropped (its scene copied out, submitted outside the canvas) or
+ * failed (no lean file), then a canvas-only frame: no tier=lean; FSR 3's lean frames (the sun's and (f), degraded),
+ * after a lean prewarm with FSR 3, draw, make nothing, and say tier=lean; a render into a target's line says it for a
+ * lean render alone.
  *
  * BTBH_LEAN_SMOKE_DUMP=<dir> writes the pictures as PNGs. It needs a GPU and the production shaders; with no device it
  * is skipped (77). */
@@ -52,6 +65,7 @@
 #include "btbh_gpu/btbh_gpu_sdf_terrain.h"
 #include "btbh_gpu_smoke_present.h"
 #include "btbh_gpu_smoke_meshes.h"
+#include "btbh_gpu_smoke_runs_verify.h"
 #include "btbh_gpu_internal.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -918,6 +932,47 @@ static uint32_t add_disc(LeanScene *scene, const SmokeWindow *smoke, float x, fl
     return scene_add(scene, disc, x, 0.01f, z, 1.2f, 0.01f, 1.2f, white);
 }
 
+/* The graphics pipelines the window's lazy creation log recorded since its last report (taken: the log forgets
+   them). */
+#define LAZY_CAPACITY 512u
+typedef struct LazyPipelines {
+    BTBHGPULazyCreationEntry entries[LAZY_CAPACITY];
+    uint32_t count;
+} LazyPipelines;
+
+static void lazy_take(BTBHGPUWindow *window, LazyPipelines *out) {
+    static BTBHGPULazyCreationEntry entries[BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY];
+    out->count = 0u;
+    uint32_t count = 0u;
+    do {
+        assert(btbh_gpu_window_lazy_creation_report(window, entries, BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY, &count) ==
+            BTBH_GPU_OK);
+        for (uint32_t index = 0u; index < count; ++index) {
+            if (entries[index].kind == BTBH_GPU_LAZY_CREATION_GRAPHICS_PIPELINE && out->count < LAZY_CAPACITY) {
+                out->entries[out->count] = entries[index];
+                out->count += 1u;
+            }
+        }
+    } while (count == BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY);
+}
+
+/* Of those, the ones named with `needle`; *covered false when one of them no prewarm makes. */
+static uint32_t lazy_named(const LazyPipelines *lazy, const char *needle, bool *covered) {
+    uint32_t found = 0u;
+    if (covered != NULL) {
+        *covered = true;
+    }
+    for (uint32_t index = 0u; index < lazy->count; ++index) {
+        if (strstr(lazy->entries[index].name, needle) != NULL) {
+            found += 1u;
+            if (covered != NULL && lazy->entries[index].prewarm_covers == 0u) {
+                *covered = false;
+            }
+        }
+    }
+    return found;
+}
+
 /* ------------------------------------------------------------------------------------ kept means kept */
 
 static void kept_scene(const SmokeWindow *smoke, uint32_t shadows, LeanScene *scene) {
@@ -1016,15 +1071,48 @@ static void kept_scene(const SmokeWindow *smoke, uint32_t shadows, LeanScene *sc
     }
 }
 
-static void check_kept(SmokeWindow *smoke) {
+/* The pipelines a lean frame made, by file: it made some with `expected` and none with another lean file or a full lit
+   one (the lazy creation log, taken). */
+static void expect_drawn_with(BTBHGPUWindow *window, const char *what, const char *expected) {
+    static LazyPipelines lazy;
+    lazy_take(window, &lazy);
+    uint32_t lean_counts[3];
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        lean_counts[index] = lazy_named(&lazy, lean_names[index], NULL);
+    }
+    uint32_t full_count = 0u;
+    for (uint32_t index = 0u; index < 12u; ++index) {
+        full_count += lazy_named(&lazy, full_lit_names[index], NULL);
+    }
+    const uint32_t expected_count = lazy_named(&lazy, expected, NULL);
+    printf("%s: the lazy creation log names %u of the %u pipelines made %s's (_lean %u, _lean_spot %u, "
+        "_lean_unshadowed %u, full lit %u)\n", what, expected_count, lazy.count, expected, lean_counts[0],
+        lean_counts[1], lean_counts[2], full_count);
+    assert(expected_count > 0u);
+    assert(lean_counts[0] + lean_counts[1] + lean_counts[2] == expected_count && full_count == 0u);
+}
+
+/* On a window of its own (the device's), so that each lean file's pipelines are made, and named, by its first frame. */
+static void check_kept(BTBHGPUDevice *device) {
     static const char *const names[3] = {
         "no shadow (_lean_unshadowed)", "the sun's (_lean)", "the spot's (_lean_spot)"
     };
+    static const char *const files[3] = {
+        "production_model_lean_unshadowed.frag", "production_model_lean.frag", "production_model_lean_spot.frag"
+    };
+    SmokeWindow own = open_window(device, "BTBH lean smoke: kept");
+    SmokeWindow *smoke = &own;
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 1u);
     for (uint32_t shadows = 0u; shadows < 3u; ++shadows) {
         LeanScene scene;
         kept_scene(smoke, shadows, &scene);
         uint8_t *full = picture(smoke, &scene, false);
+        static LazyPipelines drained;
+        lazy_take(smoke->window, &drained);
         uint8_t *lean = picture(smoke, &scene, true);
+        char what[96];
+        (void)snprintf(what, sizeof(what), "kept, %s", names[shadows]);
+        expect_drawn_with(smoke->window, what, files[shadows]);
         char name[64];
         (void)snprintf(name, sizeof(name), "kept-%u-full", shadows);
         dump(name, full);
@@ -1037,6 +1125,7 @@ static void check_kept(SmokeWindow *smoke) {
         free(full);
         free(lean);
     }
+    close_window(&own);
 }
 
 /* ------------------------------------------------------------------------------------ the sun's shadow */
@@ -1215,45 +1304,44 @@ static void check_spot(SmokeWindow *smoke) {
     free(lean_a_off);
 }
 
-/* The graphics pipelines the window's lazy creation log recorded since its last report (taken: the log forgets
-   them). */
-#define LAZY_CAPACITY 512u
-typedef struct LazyPipelines {
-    BTBHGPULazyCreationEntry entries[LAZY_CAPACITY];
-    uint32_t count;
-} LazyPipelines;
-
-static void lazy_take(BTBHGPUWindow *window, LazyPipelines *out) {
-    static BTBHGPULazyCreationEntry entries[BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY];
-    out->count = 0u;
-    uint32_t count = 0u;
-    do {
-        assert(btbh_gpu_window_lazy_creation_report(window, entries, BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY, &count) ==
-            BTBH_GPU_OK);
-        for (uint32_t index = 0u; index < count; ++index) {
-            if (entries[index].kind == BTBH_GPU_LAZY_CREATION_GRAPHICS_PIPELINE && out->count < LAZY_CAPACITY) {
-                out->entries[out->count] = entries[index];
-                out->count += 1u;
-            }
-        }
-    } while (count == BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY);
-}
-
-/* Of those, the ones named with `needle`; *covered false when one of them no prewarm makes. */
-static uint32_t lazy_named(const LazyPipelines *lazy, const char *needle, bool *covered) {
-    uint32_t found = 0u;
-    if (covered != NULL) {
-        *covered = true;
-    }
-    for (uint32_t index = 0u; index < lazy->count; ++index) {
-        if (strstr(lazy->entries[index].name, needle) != NULL) {
-            found += 1u;
-            if (covered != NULL && lazy->entries[index].prewarm_covers == 0u) {
-                *covered = false;
-            }
-        }
-    }
-    return found;
+/* (f) with no share its occluder can take (its strength 0, then its reach 0): _lean_spot would darken nothing (the
+   lean tier draws no spot light), so the frame draws with _lean_unshadowed, the spot-off frame to the byte; with the
+   share, _lean_spot. On a window of its own, whose lazy creation log names the files. */
+static void check_spot_share(BTBHGPUDevice *device) {
+    SmokeWindow own = open_window(device, "BTBH lean smoke: the spot's share");
+    btbh_gpu_window_set_lazy_creation_log_enabled(own.window, 1u);
+    LeanScene off;
+    LeanScene no_strength;
+    uint32_t caster = 0u;
+    spot_scene(&own, false, false, &off, &caster);
+    spot_scene(&own, true, false, &no_strength, &caster);
+    no_strength.lighting.spot_occluder_shadow_strength = 0.0f;
+    LeanScene no_reach = no_strength;
+    no_reach.lighting.spot_occluder_shadow_strength = 0.8f;
+    no_reach.lighting.spot_occluder_shadow_reach = 0.0f;
+    /* (The window's first lean frame: its lit pipelines are made, and named, now.) */
+    uint8_t *lean_no_strength = picture(&own, &no_strength, true);
+    expect_drawn_with(own.window, "(f) with strength 0", "production_model_lean_unshadowed.frag");
+    uint8_t *lean_no_reach = picture(&own, &no_reach, true);
+    static LazyPipelines lazy;
+    lazy_take(own.window, &lazy);
+    const uint32_t spot_made_no_reach = lazy_named(&lazy, "production_model_lean_spot", NULL);
+    printf("(f) with reach 0: %u _lean_spot pipelines made\n", spot_made_no_reach);
+    assert(spot_made_no_reach == 0u);
+    uint8_t *lean_off = picture(&own, &off, true);
+    expect_same("(f) with strength 0 against the spot off", lean_no_strength, lean_off);
+    expect_same("(f) with reach 0 against the spot off", lean_no_reach, lean_off);
+    /* (With the share: _lean_spot, its pipelines made now.) */
+    LeanScene with_share;
+    spot_scene(&own, true, false, &with_share, &caster);
+    uint8_t *lean_share = picture(&own, &with_share, true);
+    expect_drawn_with(own.window, "(f) with the share", "production_model_lean_spot.frag");
+    assert(memcmp(lean_share, lean_off, PICTURE_BYTES) != 0);
+    free(lean_off);
+    free(lean_no_strength);
+    free(lean_no_reach);
+    free(lean_share);
+    close_window(&own);
 }
 
 /* (f) into five colour targets (HBAO): the frame degrades to _lean_unshadowed (v2's decision 19), the spot-off frame
@@ -1499,7 +1587,13 @@ static void degrade_scene(const SmokeWindow *smoke, LeanScene *scene) {
     scene_add(scene, body, -2.0f, 0.7f, -1.0f, 1.4f, 1.4f, 1.4f, gold);
 }
 
-static void expect_degraded(SmokeWindow *smoke, const char *what, const LeanScene *with, const LeanScene *without) {
+/* The lean frame `with` the feature is the lean frame `without` it, to the byte; and the check can tell: the full
+   shaders draw `with` apart from `full_without` (`without` when NULL), in some texels. */
+static void expect_degraded(SmokeWindow *smoke, const char *what, const LeanScene *with, const LeanScene *without,
+    const LeanScene *full_without) {
+    uint8_t *full_a = picture(smoke, with, false);
+    uint8_t *full_b = picture(smoke, full_without != NULL ? full_without : without, false);
+    const Difference shown = difference(full_a, full_b);
     uint8_t *a = picture(smoke, with, true);
     uint8_t *b = picture(smoke, without, true);
     char name[96];
@@ -1508,9 +1602,18 @@ static void expect_degraded(SmokeWindow *smoke, const char *what, const LeanScen
         *c = (*c == ' ' || *c == ',') ? '-' : *c;
     }
     dump(name, a);
+    char full_name[112];
+    (void)snprintf(full_name, sizeof(full_name), "%s-full", name);
+    dump(full_name, full_a);
+    printf("degraded: %s: the full shaders draw it in %u texels (largest %d levels)\n", what, shown.texels,
+        shown.largest);
+    (void)fflush(stdout);
+    assert(shown.texels > 0u);
     expect_same(what, a, b);
     printf("degraded: %s draws as without it\n", what);
     (void)fflush(stdout);
+    free(full_a);
+    free(full_b);
     free(a);
     free(b);
 }
@@ -1569,13 +1672,21 @@ static void check_degrade(SmokeWindow *smoke) {
             with.batches[batch].surface_parameters1[1] = 0.3f;
             with.batches[batch].surface_parameters1[2] = 0.4f;
             with.batches[batch].surface_parameters1[3] = 0.5f;
+            if (surfaces[index].variant == BTBH_GPU_SCENE_SURFACE_GLITTER) {
+                /* (Glitter's disc: its centre (x, z) on the cube, its radius 3; the instance's level, custom x 2,
+                   above parameters1.y.) */
+                with.batches[batch].surface_parameters0[0] = -2.0f;
+                with.batches[batch].surface_parameters0[1] = 0.0f;
+                with.batches[batch].surface_parameters0[2] = -1.0f;
+                with.batches[batch].surface_parameters0[3] = 3.0f;
+            }
         }
         set_custom(&with, body, 2.0f, 0.0f, 0.0f, 0.0f);
         LeanScene without = with;
         for (uint32_t batch = 0u; batch < 2u; ++batch) {
             without.batches[batch].surface_variant = BTBH_GPU_SCENE_SURFACE_NONE;
         }
-        expect_degraded(smoke, surfaces[index].name, &with, &without);
+        expect_degraded(smoke, surfaces[index].name, &with, &without, NULL);
     }
     /* A world detail. */
     BTBHGPUSceneWorldDetail detail;
@@ -1588,7 +1699,7 @@ static void check_degrade(SmokeWindow *smoke) {
     LeanScene with = plain;
     with.batches[0].world_detail = &detail;
     with.batches[body].world_detail = &detail;
-    expect_degraded(smoke, "a world detail", &with, &plain);
+    expect_degraded(smoke, "a world detail", &with, &plain, NULL);
     /* A world-detail table (production_model_detail_table.vert draws it: the table's vertex kind). */
     BTBHGPUSceneWorldDetailTableEntry entry;
     memset(&entry, 0, sizeof(entry));
@@ -1604,7 +1715,7 @@ static void check_degrade(SmokeWindow *smoke) {
     with = plain;
     with.batches[0].world_detail_table = &table;
     with.batches[body].world_detail_table = &table;
-    expect_degraded(smoke, "a world-detail table", &with, &plain);
+    expect_degraded(smoke, "a world-detail table", &with, &plain, NULL);
     /* The ground and paving patterns. */
     for (uint32_t pattern = 0u; pattern < 2u; ++pattern) {
         with = plain;
@@ -1613,7 +1724,7 @@ static void check_degrade(SmokeWindow *smoke) {
         with.batches[0].detail_parameters[2] = 2.0f;
         with.batches[0].detail_parameters[3] = pattern == 0u ? (float)BTBH_GPU_SCENE_DETAIL_GROUND
             : (float)BTBH_GPU_SCENE_DETAIL_PAVING;
-        expect_degraded(smoke, pattern == 0u ? "the ground pattern" : "the paving pattern", &with, &plain);
+        expect_degraded(smoke, pattern == 0u ? "the ground pattern" : "the paving pattern", &with, &plain, NULL);
     }
     /* Wetness and rain on the ground pattern. */
     LeanScene ground = plain;
@@ -1624,7 +1735,7 @@ static void check_degrade(SmokeWindow *smoke) {
     with = ground;
     with.lighting.surface_wetness = 1.0f;
     with.lighting.rain = 1.0f;
-    expect_degraded(smoke, "wetness and rain", &with, &ground);
+    expect_degraded(smoke, "wetness and rain", &with, &ground, NULL);
     /* Clouds. */
     with = plain;
     with.lighting.cloud_strength = 0.8f;
@@ -1632,7 +1743,7 @@ static void check_degrade(SmokeWindow *smoke) {
     with.lighting.cloud_softness = 0.2f;
     with.lighting.cloud_frequency = 0.3f;
     with.lighting.cloud_height = 20.0f;
-    expect_degraded(smoke, "clouds", &with, &plain);
+    expect_degraded(smoke, "clouds", &with, &plain, NULL);
     /* A cover layer. */
     BTBHGPUSceneCover cover;
     memset(&cover, 0, sizeof(cover));
@@ -1646,13 +1757,7 @@ static void check_degrade(SmokeWindow *smoke) {
     with = plain;
     with.batches[0].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0;
     with.batches[body].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0;
-    uint8_t *covered_full = picture(smoke, &with, false);
-    uint8_t *uncovered_full = picture(smoke, &plain, false);
-    /* (The full shaders lay the cover: the test can tell.) */
-    assert(memcmp(covered_full, uncovered_full, PICTURE_BYTES) != 0);
-    free(covered_full);
-    free(uncovered_full);
-    expect_degraded(smoke, "a cover layer", &with, &plain);
+    expect_degraded(smoke, "a cover layer", &with, &plain, NULL);
     assert(btbh_gpu_window_scene_set_cover(smoke->window, NULL, &cover_report) == BTBH_GPU_OK);
     /* Lamps and point lights. */
     with = plain;
@@ -1677,7 +1782,7 @@ static void check_degrade(SmokeWindow *smoke) {
     with.lighting.point_lights[0][5] = 0.4f;
     with.lighting.point_lights[0][6] = 0.2f;
     with.lighting.point_lights[0][7] = 2.0f;
-    expect_degraded(smoke, "lamps and point lights", &with, &plain);
+    expect_degraded(smoke, "lamps and point lights", &with, &plain, NULL);
     /* The fill's shadow (the fill lights unshadowed). */
     LeanScene fill = plain;
     fill.lighting.secondary_directional_energy = 0.6f;
@@ -1691,17 +1796,49 @@ static void check_degrade(SmokeWindow *smoke) {
     memcpy(with.lighting.secondary_directional_shadow_view_projection,
         with.lighting.directional_shadow_view_projection, sizeof(with.lighting.directional_shadow_view_projection));
     with.lighting.secondary_directional_shadow_enabled = 1u;
-    expect_degraded(smoke, "the fill's shadow", &with, &fill);
-    /* The omni shadow (a lean frame with the sun's on draws _lean, without the cube). */
-    with = plain;
-    with.lighting.spot_position_x = -1.0f;
-    with.lighting.spot_position_y = 2.5f;
-    with.lighting.spot_position_z = 1.0f;
-    with.lighting.spot_range = 6.0f;
+    expect_degraded(smoke, "the fill's shadow", &with, &fill, NULL);
+    /* The spot light (the lean files draw none): a warm spot behind the cube, shining past it towards the camera,
+       unshadowed. */
+    LeanScene spot_lit = plain;
+    spot_lit.lighting.spot_position_x = -2.0f;
+    spot_lit.lighting.spot_position_y = 2.2f;
+    spot_lit.lighting.spot_position_z = -3.0f;
+    spot_lit.lighting.spot_direction_x = 0.0f;
+    spot_lit.lighting.spot_direction_y = -0.6f;
+    spot_lit.lighting.spot_direction_z = 0.8f;
+    spot_lit.lighting.spot_range = 6.0f;
+    spot_lit.lighting.spot_energy = 4.0f;
+    spot_lit.lighting.spot_red = 1.0f;
+    spot_lit.lighting.spot_green = 0.7f;
+    spot_lit.lighting.spot_blue = 0.4f;
+    expect_degraded(smoke, "the spot light", &spot_lit, &plain, NULL);
+    /* The omni shadow of that spot (a lean frame with the sun's on draws _lean, without the cube): the full shaders
+       shadow the spot's light on the slab in front of the cube. */
+    with = spot_lit;
     with.lighting.spot_shadow_enabled = 1u;
     with.lighting.spot_shadow_is_omni = 1u;
     with.lighting.spot_shadow_near = 0.1f;
-    expect_degraded(smoke, "the omni shadow", &with, &plain);
+    with.lighting.spot_shadow_softness = 1.0f;
+    {
+        /* (The cube's six faces round the spot, 90 degrees each.) */
+        static const float faces[6][3] = {
+            {1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f},
+        };
+        const float eye[3] = {with.lighting.spot_position_x, with.lighting.spot_position_y,
+            with.lighting.spot_position_z};
+        for (uint32_t face = 0u; face < 6u; ++face) {
+            float target[3] = {eye[0] + faces[face][0], eye[1] + faces[face][1], eye[2] + faces[face][2]};
+            if (face == 2u || face == 3u) {
+                target[0] += 0.001f;
+                target[2] += 0.001f;
+            }
+            const SmokeCamera view = look_at(eye, target, 1.5707964f, NULL);
+            memcpy(with.lighting.omni_shadow_view_projection[face], view.view_projection,
+                sizeof(view.view_projection));
+        }
+    }
+    expect_degraded(smoke, "the omni shadow", &with, &spot_lit, NULL);
     /* Flat ice: the albedo lifted by parameters0.z, the roughness parameters1.z, the normal flat, occlusion 1,
        metalness 0, as a plain batch of that colour and factors. */
     const float ice_colour[4] = {0.5f, 0.5f, 0.5f, 1.0f};
@@ -1725,7 +1862,8 @@ static void check_degrade(SmokeWindow *smoke) {
     assert(memcmp(ice_picture, unlifted_picture, PICTURE_BYTES) != 0);
     free(ice_picture);
     free(unlifted_picture);
-    expect_degraded(smoke, "flat ice (as its lift and roughness)", &ice, &as_ice);
+    /* (The full shaders draw the ice apart from the same batch without it: against the unlifted batch.) */
+    expect_degraded(smoke, "flat ice (as its lift and roughness)", &ice, &as_ice, &unlifted);
     /* A REFRACT batch draws nothing. */
     with = plain;
     BTBHGPUSceneGeometryBatch shimmer = cube_batch(smoke);
@@ -1742,7 +1880,7 @@ static void check_degrade(SmokeWindow *smoke) {
     assert(memcmp(refract_full, plain_full, PICTURE_BYTES) != 0);
     free(refract_full);
     free(plain_full);
-    expect_degraded(smoke, "a REFRACT batch", &with, &plain);
+    expect_degraded(smoke, "a REFRACT batch", &with, &plain, NULL);
     /* No refraction copy: on a fresh window a lean prewarm with the REFRACT batch makes nothing more than one without
        it; a full one makes its copy and pipelines. */
     SmokeWindow fresh = open_window(smoke->window->device, "BTBH lean smoke: REFRACT");
@@ -1759,6 +1897,118 @@ static void check_degrade(SmokeWindow *smoke) {
         lean_plain, lean_refract, full_plain, full_refract);
     assert(lean_plain > 0u && lean_refract == 0u && full_refract > 0u);
     close_window(&fresh);
+}
+
+/* ------------------------------------------------------------------------------------ a window's present */
+
+/* `scene` presented to the window at its full size (no upscale), the scene copied into the window's frame texture
+   (btbh_gpu_window_copy_pending_scene_texture) and read back. */
+static uint8_t *present_picture(SmokeWindow *smoke, const LeanScene *scene, bool lean) {
+    BTBHGPUScenePost post = scene->post;
+    if (lean) {
+        post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    }
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = smoke_present_instances(
+        smoke->window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, WINDOW_WIDTH, WINDOW_HEIGHT,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches, scene->count,
+        scene->clear[0], scene->clear[1], scene->clear[2], scene->clear[3], &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "present: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    BTBHGPUTextureReport copied;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+    return read_texture(smoke->window, smoke->frame);
+}
+
+/* The same scene rendered into `target` (the window's size) and read back. Every batch in the scene's views (its
+   visibility arrays aren't passed, as a present has none). */
+static uint8_t *target_picture(SmokeWindow *smoke, BTBHGPUTexture *target, const LeanScene *scene, bool lean) {
+    BTBHGPUScenePost post = scene->post;
+    if (lean) {
+        post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    }
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target(
+        smoke->window, target,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, WINDOW_WIDTH, WINDOW_HEIGHT,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches, NULL, NULL,
+        scene->count, scene->clear[0], scene->clear[1], scene->clear[2], scene->clear[3], &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "render into a target: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    return read_texture(smoke->window, target);
+}
+
+/* A lean present of the window (its own runtime: the window's pipelines, maps and targets) against the same scene
+   rendered into a target of its size (the aside runtime's), with the sun's shadow (_lean) and with the kaiju's own map
+   (_lean_spot): the same bytes. */
+static void check_present_against_target(SmokeWindow *smoke) {
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(
+        smoke->window, WINDOW_WIDTH, WINDOW_HEIGHT, BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(target != NULL);
+    LeanScene scenes[2];
+    degrade_scene(smoke, &scenes[0]);
+    uint32_t caster = 0u;
+    spot_scene(smoke, true, false, &scenes[1], &caster);
+    /* (Every batch casts into the maps in both: a present takes no visibility arrays.) */
+    memset(scenes[1].shadow_visibility, 1, sizeof(scenes[1].shadow_visibility));
+    /* (The image-based ambient with L2, which the full shaders draw apart: the L1 term against L2 and the
+       reflections.) */
+    static const float sh[9][3] = {
+        {0.9f, 0.8f, 0.7f}, {0.3f, 0.2f, 0.1f}, {-0.2f, 0.1f, 0.25f}, {0.15f, -0.1f, 0.05f},
+        {0.2f, -0.3f, 0.4f}, {-0.1f, 0.2f, 0.1f}, {0.3f, 0.1f, -0.2f}, {0.05f, 0.15f, 0.2f}, {-0.25f, 0.1f, 0.3f},
+    };
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        scenes[index].lighting.ibl_enabled = 1u;
+        memcpy(scenes[index].lighting.irradiance_sh, sh, sizeof(sh));
+    }
+    static const char *const names[2] = {"the sun's shadow (_lean)", "the kaiju's own map (_lean_spot)"};
+    const uint32_t texels = WINDOW_WIDTH * WINDOW_HEIGHT;
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        uint8_t *presented = present_picture(smoke, &scenes[index], true);
+        uint8_t *rendered = target_picture(smoke, target, &scenes[index], true);
+        uint8_t *full = present_picture(smoke, &scenes[index], false);
+        uint32_t differ = 0u;
+        uint32_t lit_apart = 0u;
+        int largest = 0;
+        for (uint32_t texel = 0u; texel < texels; ++texel) {
+            bool apart = false;
+            bool lit = false;
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                const int d = abs((int)presented[texel * 4u + channel] - (int)rendered[texel * 4u + channel]);
+                largest = d > largest ? d : largest;
+                apart = apart || d != 0;
+                lit = lit || presented[texel * 4u + channel] != full[texel * 4u + channel];
+            }
+            differ += apart ? 1u : 0u;
+            lit_apart += lit ? 1u : 0u;
+        }
+        printf("a lean present, %s: against the render into a target %u of %u texels differ (largest %d); against "
+            "the full present %u\n", names[index], differ, texels, largest, lit_apart);
+        (void)fflush(stdout);
+        /* (The full present differs: the window drew the lean files.) */
+        assert(lit_apart > 0u);
+        assert(differ == 0u && memcmp(presented, rendered, (size_t)texels * 4u) == 0);
+        free(presented);
+        free(rendered);
+        free(full);
+    }
+    btbh_gpu_texture_destroy(target);
 }
 
 /* ------------------------------------------------------------------------------------ pipelines */
@@ -2175,7 +2425,8 @@ static void check_pipelines(BTBHGPUDevice *device) {
     close_window(&back);
 }
 
-/* The refusal: the bit with the radiance cascades on fails the present, the render into a target and both prewarms;
+/* The refusal: the bit with the radiance cascades on fails the present, the present of views, the render into a target
+   and the three prewarms;
    a lean present draws after them; BTBH_GPU_SCENE_LEAN=0 draws that post with the full shaders. */
 static void check_refusals(SmokeWindow *smoke) {
     FrameScene frame;
@@ -2192,6 +2443,7 @@ static void check_refusals(SmokeWindow *smoke) {
     assert(strstr(report.message, "radiance cascades") != NULL);
     assert(render_frame_picture(smoke, &frame, true, &report) == BTBH_GPU_INVALID_ARGUMENT);
     assert(strstr(report.message, "radiance cascades") != NULL);
+    assert(present_views(smoke, &frame, true) == BTBH_GPU_INVALID_ARGUMENT);
     (void)prewarm(smoke, &frame, true, PREWARM_WINDOW, &result, &report);
     assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "radiance cascades") != NULL);
     (void)prewarm(smoke, &frame, true, PREWARM_TARGET, &result, &report);
@@ -2210,7 +2462,8 @@ static void check_refusals(SmokeWindow *smoke) {
     }
     assert(result == BTBH_GPU_OK);
     assert(present_frame(smoke, &good, true, &report) == BTBH_GPU_OK);
-    printf("refused: the bit with the radiance cascades (present, render, three prewarms); a lean present draws after; "
+    printf("refused: the bit with the radiance cascades (present, views, render, three prewarms); a lean present draws "
+        "after; "
         "BTBH_GPU_SCENE_LEAN=0 draws that post\n");
     (void)fflush(stdout);
 }
@@ -2281,6 +2534,202 @@ static void check_switch(SmokeWindow *smoke) {
     free(full_crlf);
 }
 
+/* ------------------------------------------------------------------------------------ the cost log */
+
+static char canvas_paths[3][1024];
+
+/* The canvas's present of the window's frame (no UI): it submits the pending scene, if any, and the cost log prints
+   the frame's line. */
+static void canvas_present(SmokeWindow *smoke) {
+    BTBHGPUCanvasPass pass;
+    memset(&pass, 0, sizeof(pass));
+    BTBHGPUCanvasReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_canvas_present(smoke->window, canvas_paths[0], canvas_paths[1],
+        canvas_paths[2], SMOKE_SHADER_FORMAT, NULL, 0u, NULL, 0u, &pass, 1u, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "canvas: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+}
+
+/* FSR 3's frames render at 128 x 72 (it takes at least 64 pixels a side, the window's 160 x 90 at most); the
+   others at half the window's size. */
+#define FSR3_RENDER_WIDTH 128u
+#define FSR3_RENDER_HEIGHT 72u
+
+static bool fsr3_frame(const FrameScene *frame) {
+    return frame->scene.post.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3;
+}
+
+/* A window frame of `frame` without the copy (the canvas submits it). */
+static BTBHGPUResult present_only(SmokeWindow *smoke, const FrameScene *frame, bool lean, BTBHGPUSceneReport *report) {
+    const LeanScene *scene = &frame->scene;
+    const BTBHGPUScenePost post = frame_post(frame, lean);
+    memset(report, 0, sizeof(*report));
+    return smoke_present_instances(
+        smoke->window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT,
+        fsr3_frame(frame) ? FSR3_RENDER_WIDTH : WINDOW_WIDTH / 2u,
+        fsr3_frame(frame) ? FSR3_RENDER_HEIGHT : WINDOW_HEIGHT / 2u,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches, scene->count,
+        20u, 24u, 30u, 255u, report);
+}
+
+/* The cost log's lines in `text` that start with `prefix` (the frame's "BTBH_GPU_COST gpu_ms", a render into a
+   target's "BTBH_GPU_COST_TARGET"), and of them those ending with tier=lean. */
+static void cost_lines(const char *text, const char *prefix, uint32_t *lines, uint32_t *lean) {
+    static const char tag[] = " tier=lean";
+    const size_t tag_length = sizeof(tag) - 1u;
+    *lines = 0u;
+    *lean = 0u;
+    const size_t prefix_length = strlen(prefix);
+    const char *line = text;
+    while (line != NULL && *line != '\0') {
+        const char *end = strchr(line, '\n');
+        const size_t length = end != NULL ? (size_t)(end - line) : strlen(line);
+        if (length >= prefix_length && strncmp(line, prefix, prefix_length) == 0) {
+            *lines += 1u;
+            size_t trimmed = length;
+            while (trimmed > 0u && line[trimmed - 1u] == '\r') {
+                trimmed -= 1u;
+            }
+            *lean += trimmed >= tag_length && strncmp(line + trimmed - tag_length, tag, tag_length) == 0 ? 1u : 0u;
+        }
+        line = end != NULL ? end + 1 : NULL;
+    }
+}
+
+/* The frame lines (BTBH_GPU_COST gpu_ms) a step printed: how many, and how many say tier=lean. */
+static void expect_frame_lines(const char *what, const char *said, uint32_t lines, uint32_t lean) {
+    uint32_t got = 0u;
+    uint32_t got_lean = 0u;
+    cost_lines(said, "BTBH_GPU_COST gpu_ms", &got, &got_lean);
+    printf("cost log, %s: %u frame lines, %u with tier=lean\n", what, got, got_lean);
+    (void)fflush(stdout);
+    assert(got == lines && got_lean == lean);
+}
+
+/* BTBH_LEAN_SMOKE_COST_LOG=1 (main sets BTBH_GPU_COST_LOG=1 before the device): tier=lean on the lines of the frames
+   that drew the lean tier, and on no other. */
+static int check_cost_log(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH lean smoke (cost log)");
+    FrameScene sun_frame;
+    frame_scene(&smoke, true, &sun_frame);
+    BTBHGPUSceneReport report;
+    /* A lean frame and a full one, each through the canvas: one line each, the lean one's with the tag. */
+    Capture capture = capture_begin();
+    assert(present_only(&smoke, &sun_frame, true, &report) == BTBH_GPU_OK);
+    canvas_present(&smoke);
+    char *said = capture_end(&capture);
+    expect_frame_lines("a lean frame", said, 1u, 1u);
+    SDL_free(said);
+    capture = capture_begin();
+    assert(present_only(&smoke, &sun_frame, false, &report) == BTBH_GPU_OK);
+    canvas_present(&smoke);
+    said = capture_end(&capture);
+    expect_frame_lines("a full frame", said, 1u, 0u);
+    SDL_free(said);
+    /* A lean frame dropped from the cost log (its scene copied out: submitted outside the canvas), then the canvas
+       alone: its line isn't the lean frame's. */
+    capture = capture_begin();
+    assert(present_only(&smoke, &sun_frame, true, &report) == BTBH_GPU_OK);
+    BTBHGPUTextureReport copied;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, smoke.frame, &copied) == BTBH_GPU_OK);
+    canvas_present(&smoke);
+    said = capture_end(&capture);
+    expect_frame_lines("a lean frame copied out, then a canvas-only frame", said, 1u, 0u);
+    SDL_free(said);
+    /* A lean frame that fails (its lean file missing), then the canvas alone. */
+    char folder[1024];
+    (void)snprintf(folder, sizeof(folder), "%s/../btbh_lean_smoke_cost_shaders", BTBH_GPU_SMOKE_SHADER_DIR);
+    (void)copy_folder(folder, lean_names, 3u);
+    set_shader_dir(folder);
+    capture = capture_begin();
+    assert(present_only(&smoke, &sun_frame, true, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    canvas_present(&smoke);
+    said = capture_end(&capture);
+    printf("cost log: the failed lean frame: %s\n", report.message);
+    expect_frame_lines("a failed lean frame, then a canvas-only frame", said, 1u, 0u);
+    SDL_free(said);
+    set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
+    remove_folder(folder);
+    /* A render into a target: its own line says the tier for a lean render alone. */
+    capture = capture_begin();
+    assert(render_frame_picture(&smoke, &sun_frame, true, &report) == BTBH_GPU_OK);
+    assert(render_frame_picture(&smoke, &sun_frame, false, &report) == BTBH_GPU_OK);
+    said = capture_end(&capture);
+    uint32_t target_lines = 0u;
+    uint32_t target_lean = 0u;
+    cost_lines(said, "BTBH_GPU_COST_TARGET", &target_lines, &target_lean);
+    printf("cost log, a lean and a full render into a target: %u lines, %u with tier=lean\n", target_lines,
+        target_lean);
+    assert(target_lines == 2u && target_lean == 1u);
+    SDL_free(said);
+    /* FSR 3: lean frames into its six opaque and two see-through targets, the sun's (_lean) and (f) (degraded to
+       _lean_unshadowed: FSR 3's targets), after a lean prewarm with FSR 3's post: they draw, make nothing, and say
+       tier=lean. */
+    FrameScene fsr3[2];
+    frame_scene(&smoke, true, &fsr3[0]);
+    frame_scene(&smoke, false, &fsr3[1]);
+    capture = capture_begin();
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        BTBHGPUScenePost *post = &fsr3[index].scene.post;
+        post->upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR3;
+        post->temporal_camera_near = 0.1f;
+        post->temporal_camera_far = 100.0f;
+        post->temporal_vertical_fov = 0.7f;
+        post->temporal_frame_seconds = 1.0f / 60.0f;
+        post->temporal_meters_per_unit = 1.0f;
+        post->temporal_reactive_scale = 0.3f;
+        const BTBHGPUScenePost lean_post = frame_post(&fsr3[index], true);
+        memset(&report, 0, sizeof(report));
+        const BTBHGPUCreationStats prewarm_before = creation_stats();
+        const BTBHGPUResult result = btbh_gpu_window_scene_prewarm(
+            smoke.window,
+            shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+            shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+            shader_paths[8], shader_paths[9], shader_paths[10],
+            SMOKE_SHADER_FORMAT, FSR3_RENDER_WIDTH, FSR3_RENDER_HEIGHT, &fsr3[index].scene.lighting, &lean_post,
+            fsr3[index].scene.batches, fsr3[index].scene.count, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "FSR 3 lean prewarm: %s\n", report.message);
+        }
+        assert(result == BTBH_GPU_OK);
+        printf("cost log, FSR 3 (%s): the lean prewarm made %u objects (%llu pipelines)\n",
+            index == 0u ? "the sun's" : "(f)", report.prewarm_created_count,
+            (unsigned long long)pipelines_since(&prewarm_before));
+        assert(report.prewarm_created_count > 0u);
+    }
+    said = capture_end(&capture);
+    /* ((f) with FSR 3's targets: degraded, said once a process, here its first time: FSR 3 runs.) */
+    assert(strstr(said, "a prewarm with the sun's shadow off and the spot's on draws into 6 colour targets (FSR 3)") !=
+        NULL);
+    SDL_free(said);
+    const BTBHGPUCreationStats before = creation_stats();
+    capture = capture_begin();
+    for (uint32_t frame = 0u; frame < 4u; ++frame) {
+        const BTBHGPUResult result = present_only(&smoke, &fsr3[frame % 2u], true, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "FSR 3 lean present: %s\n", report.message);
+        }
+        assert(result == BTBH_GPU_OK);
+        canvas_present(&smoke);
+    }
+    said = capture_end(&capture);
+    const uint64_t made_after = made_since(&before);
+    printf("cost log, FSR 3: 4 lean frames after the prewarm made %llu\n", (unsigned long long)made_after);
+    expect_frame_lines("FSR 3's lean frames", said, 4u, 4u);
+    assert(made_after == 0u);
+    SDL_free(said);
+    close_window(&smoke);
+    return 0;
+}
+
 int main(void) {
     set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
     for (int index = 0; index < 11; ++index) {
@@ -2298,6 +2747,13 @@ int main(void) {
             return SMOKE_SKIP;
         }
     }
+    static const char *const canvas_names[3] = {
+        "production_canvas.vert", "production_canvas.frag", "production_canvas_textured.frag"
+    };
+    for (int index = 0; index < 3; ++index) {
+        (void)snprintf(canvas_paths[index], sizeof(canvas_paths[index]), "%s/%s%s", BTBH_GPU_SMOKE_SHADER_DIR,
+            canvas_names[index], SMOKE_SHADER_EXTENSION);
+    }
     /* (Unbuffered: a failed assert keeps the lines before it.) */
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     /* Hidden windows never take the focus; nothing here presents to a swapchain. */
@@ -2305,6 +2761,14 @@ int main(void) {
     /* (The debug switches only where the checks set them.) */
     (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_LEAN");
     (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_SHADOW_PCF");
+    const bool verify_requested = smoke_runs_verify_requested();
+    const char *cost_log = SDL_getenv("BTBH_LEAN_SMOKE_COST_LOG");
+    const bool cost_log_mode = cost_log != NULL && cost_log[0] == '1';
+    if (cost_log_mode) {
+        /* (Read once a process, at the first frame: set before the device.) */
+        assert(SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_COST_LOG", "1", true));
+        (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_COST_PASSES");
+    }
     const BTBHGPUDeviceDescriptor device_descriptor = {
         .backend = SMOKE_BACKEND,
         .required_features = BTBH_GPU_REQUIRED_FEATURES,
@@ -2318,21 +2782,33 @@ int main(void) {
         return SMOKE_SKIP;
     }
 
-    /* (f) into five targets first: its line is said once a process. Then the pipelines, in windows of their own. */
+    if (cost_log_mode) {
+        const int result = check_cost_log(device);
+        btbh_gpu_device_shutdown(device);
+        btbh_gpu_device_destroy(device);
+        printf("lean smoke (cost log) passed\n");
+        return result;
+    }
+
+    /* (f) into five targets first: its line is said once a process. Then the pipelines, the spot's share and the kept
+       features, in windows of their own. */
     check_spot_targets(device);
     check_pipelines(device);
+    check_spot_share(device);
+    check_kept(device);
 
     SmokeWindow smoke = open_window(device, "BTBH lean smoke");
-    check_kept(&smoke);
     check_sun(&smoke);
     check_skinned_sun(&smoke);
     check_spot(&smoke);
     check_ambient(&smoke);
     check_cutouts(&smoke);
     check_degrade(&smoke);
+    check_present_against_target(&smoke);
     /* (The switch's lines first: the refusals' =0 is one more, past the cap.) */
     check_switch(&smoke);
     check_refusals(&smoke);
+    smoke_check_runs_verify(smoke.window, "btbh_gpu_scene_lean_smoke", verify_requested);
     close_window(&smoke);
 
     btbh_gpu_device_shutdown(device);
