@@ -1353,8 +1353,11 @@ Where the build departs from the decisions above, or settles what they left open
    about 0.27 s and 4.19 MB less on the phone. The once-a-process line is an atomic flag. Until the device has baked,
    the frame's lean check (`btbh_gpu_scene_check_lean_shader`) reads both shaders through the runtime's shader-check
    cache and fails the frame or prewarm, naming the missing one; once baked it reads neither. The check also refuses
-   a SPIR-V lean file that doesn't name `lean_detail_texture` (0.24.0's, say, left beside the new bake shader),
-   naming it, rather than draw the old look; a metallib is taken by its name alone.
+   a SPIR-V lean file that names its resources but not `lean_detail_texture` (0.24.0's, say, left beside the new
+   bake shader), naming it, rather than draw the old look; a module stripped of every name (OpName) isn't refused,
+   since it can't be told apart (after the delta review), and a metallib is taken by its name alone. The device's
+   array and its count aren't atomic or locked: the renderer presents a device's windows from one thread, and a
+   frame thread (RFC 0015) must bake, take and give it back under a lock of the device's.
 4. **The paving's blocks** (`btbh_lean_paving_sample`): the running bond's symmetries are the translations by
    (dx, dy) cells with dx and dy of the same parity, the mirror along the rows (x to -x, with an even shift), and the
    mirror across them (the rows' order reversed, with an odd shift); a quarter turn isn't one, since the slabs are 2 x
@@ -1463,8 +1466,23 @@ Where the build departs from the decisions above, or settles what they left open
       shader; the array is taken before the lean sets are made (item 3).
     - **L3, L4:** item 7's `_lean` and the header's and CHANGELOG's slips. **L5:** the tests the CHANGELOG lists:
       the bake through every kind of runtime, a prewarm without the bake shader, the bake shader's reflection, the
-      share with HBAO, and a period check that fails the no-blocks mutant at v2's x too.
+      share with HBAO (which couldn't fail until the delta review, item 15), and a period check that fails the
+      no-blocks mutant at v2's x too.
     - **Checks:** `check.ps1` 64/64, the Swift suite 306 tests (2 skipped, 0 failures), clang clean natively and as
       `__APPLE__`, identity in the ten runs (421 images each, 0 px different, 0 run-verify mismatches, no `tier=lean`
       and no bake line), the views smoke in the four modes; the shaders as the CHANGELOG says; every public struct the
       same size and alignment as at `e5a23bcf`.
+15. **After the delta review** (of `7388be91`: 0 high, 0 medium, 3 low):
+    - **DL1:** the share's HBAO check drew an open slab, where HBAO occludes nothing, so it couldn't fail. It now draws
+      the kaiju's box, and over the texels fully in the shadow that HBAO darkens by 10 % or more it holds that share 0.5
+      keeps 0.6 of the light with HBAO too, and that HBAO takes the same part at share 0.5 as at share 0 (104 texels
+      fully in the shadow, 27 of them darkened 30.4 % by HBAO, where share 0.5 keeps 0.600 of the light with HBAO and
+      HBAO takes 30.4 % at share 0.5 as at share 0; outside the shadow the share-0 frame's bytes). A mutant whose HBAO
+      targets get the ambient from before the share fails it (it keeps 0.471 there, HBAO taking 38.4 % of the share-0.5
+      light against 23.0 % of the share-0 light).
+    - **DL2:** the stale-file refusal (item 3) skips a module stripped of every name, which it can't tell apart; a
+      dug batch still needs the dig mask's name. The header says SPIR-V lean files keep their debug names.
+    - **DL3:** two 121-column lines rewrapped; and item 3 notes that the device's array and its count aren't atomic.
+    - **Checks:** `check.ps1` 64/64; clang 19 `-Werror` clean natively and as `__APPLE__` on the eight touched C files;
+      identity in the plain and verify modes, each through `present_instances` and `present_views`: 421 images each, 0
+      px different, 0 run-verify mismatches.

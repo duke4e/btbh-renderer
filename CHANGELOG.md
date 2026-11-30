@@ -175,8 +175,9 @@ Hosts:
 - **`_lean` and `_lean_unshadowed` draw no occluder shadow** (RFC 0022: `_lean`'s kaiju casts into the sun's map;
   `_lean_unshadowed` has no shadow), so the share has nothing to dim there: it is compiled out of `_lean` and isn't in
   `_lean_unshadowed`, and the look smoke shows share 1 drawing share 0's bytes in both.
-- **The share is checked** in `production_model_2d_shadows.frag` (with and without HBAO) and `_lean_spot`; the cover,
-  radiance cascades and omni variants read it through the same lines but aren't drawn with it here.
+- **The share is checked** in `production_model_2d_shadows.frag` (without HBAO, and with HBAO where it darkens the
+  shadow: the kaiju's box drawn) and `_lean_spot`; the cover, radiance cascades and omni variants read it through the
+  same lines but aren't drawn with it here.
 - **Not run here:** Metal (macOS, iOS) and the phone.
 
 #### Measured
@@ -308,7 +309,8 @@ On `feature/0.25.0-lean-look` (Windows, Vulkan, RTX 3070 Ti):
     `production_post.vert`, the call's from elsewhere, bakes and draws). **L7:** the array is taken before the lean
     sets are made. **L3, L4:** the RFC's `_lean` share, the header's and the CHANGELOG's slips.
   - **L5, the tests:** a missing bake shader for a prewarm; the bake shader's reflection; the share with HBAO in the
-    full shader (194 texels keep 0.200, nothing outside); the period's new check, the slabs' own part at the tile's
+    full shader (194 texels keep 0.200, nothing outside: a check the delta review found couldn't fail, HBAO occluding
+    nothing on the open slab; below); the period's new check, the slabs' own part at the tile's
     lag (lean +0.634 / +0.632 at x 0.2 and +0.566 / +0.564 at 0.05, the full shader's +0.655 / +0.670 and +0.588 /
     +0.607), which fails the no-blocks mutant at both x (+0.98); each paving and share mutant fails again.
   - **Checks:** `check.ps1` 64/64, the Swift suite 306 tests (2 skipped, 0 failures), clang clean natively and as
@@ -317,6 +319,23 @@ On `feature/0.25.0-lean-look` (Windows, Vulkan, RTX 3070 Ti):
     0.24.0 the same 28 files differ (311 of 339 the same), against `9544a1db` only `production_model_lean.frag`'s SPIR-V
     and MSL; every public struct (61) the same size and alignment as at `e5a23bcf`, and `BTBHGPUSceneLighting`'s 98
     fields at the same offsets (the share at 364).
+- **After the delta review** (of `7388be91`: 0 high, 0 medium, 3 low; fixed in the two commits after it):
+  - **DL1, the HBAO check couldn't fail:** HBAO found nothing to occlude on the open slab, so a mutant whose colour kept
+    the dimmed ambient but whose HBAO targets got the ambient from before the share passed. The check now draws the
+    kaiju's box, so that HBAO darkens the slab round its foot in its shadow, and holds the texels fully in the shadow
+    that HBAO darkens by 10 % or more: 104 texels fully in the shadow, 27 of them darkened 30.4 % by HBAO, where share
+    0.5 keeps 0.600 of the light with HBAO and HBAO takes 30.4 % at share 0.5 as at share 0; outside the shadow the
+    share-0 frame's bytes. That mutant fails it now (it keeps 0.471 there, HBAO taking 38.4 % of the share-0.5 light
+    against 23.0 % of the share-0 light).
+  - **DL2:** the stale-file refusal skips a SPIR-V module that names nothing (every OpName stripped), since it can't
+    tell such a file from a stale one; the header says SPIR-V lean files keep their debug names for the checks. The
+    look smoke draws the real `_lean_spot` stripped of its names beside the bake shader, and it fails on the fix taken
+    out (the stripped file is then refused as stale).
+  - **DL3:** two lines over 120 columns rewrapped. The device's array and its count aren't atomic (the header's
+    internal note and RFC 0022 item 3): a frame thread (RFC 0015) must take them under a lock.
+  - **Checks:** `check.ps1` 64/64; clang 19 `-Werror` clean natively and as `__APPLE__` on the eight touched C files;
+    identity in the plain and verify modes, each through `present_instances` and `present_views`: 421 images each, 0 px
+    different, 0 run-verify mismatches.
 
 ## [0.24.0] — 2026-11-30
 
