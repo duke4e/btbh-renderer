@@ -6,7 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.23.0: the sun's tent through hardware comparison filtering (the Adreno main pass)
+## [0.23.0] — 2026-11-30
+
+0.23.0: the sun's tent shadow filter through hardware comparison taps, for phones. A new filter value,
+`BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF`, takes the tent with 4 or 9 bilinear comparison taps instead of 16 gathers,
+within one level of the tent's picture but for a few specks a frame; the soft filter is unchanged. A frame that keeps
+TENT draws byte for byte as 0.22.0 on NVIDIA Vulkan. On Be The Bullet Hell v2's Adreno 650 phone at Low the main pass
+falls from 277-283 ms to 178 ms without the opt-in (the restructured shader allocates 36 registers instead of 48) and to
+165 ms with it, and the lit pipeline compiles in 1.84 s instead of 1.98. Shaders: rebuild them; no new files (110).
+
+The renderer's checks on the merged release: on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 60/60, the Swift suite 306
+tests (2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0
+run-verify mismatches, the same through `present_views` with one view and with the cost log and its pass frames on; the
+views smoke passes in the four modes. On the Mac (Metal, M4 Pro) `check.sh` 60/60 and the public headers clean. An
+independent review and a delta review found nothing high; the phone's register maximum and cold compile time are now
+checked on every candidate.
+
+Be The Bullet Hell v2 tested the candidate: with the tent its frames match 0.22.0's to the pixel, at 4K too (four runs;
+0.22.0 against itself differs there by up to 1,873 px from run to run), its replay matches, nothing is made after the
+first frame, and the eight changed shaders are the ones listed. It sets `TENT_PCF` on every preset whose sun filter is
+the tent (Medium, Low, the Deck and phone Low; High keeps `SOFT`): its main pass is 9 % faster on the Deck preset (0.786
+to 0.713 ms) and at 4K Medium (2.830 to 2.573 ms), and 155 to 143 ms on its Adreno 650 at phone Low. From 0.22.0 to
+0.23.0 its Deck main pass went from 0.811 to 0.720 ms.
+
+### The sun's tent through hardware comparison filtering (the Adreno main pass)
 
 On `feature/0.23.0-shadow-pcf` (from master `49f57a09`, v0.22.0 and its docs), for Be The Bullet Hell v2 on Android: on
 an Adreno 650 (Xiaomi 12X, Qualcomm's driver 512.502.0) its main pass costs 277-283 ms at its Low preset (1608 x 724)
@@ -14,14 +37,13 @@ with 0.22.0, and `diag/adreno-main-pass` found most of it in the sun's tent filt
 gathers). The same tent through the comparison sampler's bilinear taps draws the same look for less, and a build with
 both compiled in and the taps picked by a uniform cost about the same as one with the taps alone (174 against 172 ms),
 so it ships as a value of the existing setting, in today's shader files. On the phone, this branch (`b0e1a114`, v2 at
-`7af2a05f`, the same bench at Low) took 165 ms with the taps (`BTBH_GPU_SCENE_SHADOW_PCF=1`) and 178 ms with `TENT` (`=0`), against 277-283 with
-0.22.0's shaders; the driver's highest register in the scene shader is 36 (38 for the cover variant; 48 before), and
-the shaders compile in 1.9 s (2.4 s the cover variant). A host that leaves the filter as it is draws as 0.22.0 (to the
-byte on the Vulkan desktop tested). Hosts: set
-`directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF` where the tent's gathers cost (v2's Low preset on
-Android), with this release's shaders; `BTBH_GPU_SCENE_SHADOW_PCF=1` tries it without a change to the host. Shaders:
-rebuild them; no new file (110, as in 0.22.0), the eight shadowed scene shaders change bytes. Rust bindings: regenerate
-for the new value and macro.
+`7af2a05f`, the same bench at Low) took 165 ms with the taps (`BTBH_GPU_SCENE_SHADOW_PCF=1`) and 178 ms with `TENT`
+(`=0`), against 277-283 with 0.22.0's shaders; the driver's highest register in the scene shader is 36 (38 for the cover
+variant; 48 before), and the shaders compile in 1.9 s (2.4 s the cover variant). A host that leaves the filter as it is
+draws as 0.22.0 (to the byte on the Vulkan desktop tested). Hosts: set `directional_shadow_filter =
+BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF` where the tent's gathers cost (v2's Low preset on Android), with this release's
+shaders; `BTBH_GPU_SCENE_SHADOW_PCF=1` tries it without a change to the host. Shaders: rebuild them; no new file (110,
+as in 0.22.0), the eight shadowed scene shaders change bytes. Rust bindings: regenerate for the new value and macro.
 
 #### Added
 - **`BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF`** (2; `BTBH_GPU_SCENE_SHADOW_FILTER_COUNT` becomes 3), a value of
