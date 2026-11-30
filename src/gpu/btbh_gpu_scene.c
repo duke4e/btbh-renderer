@@ -1489,7 +1489,8 @@ static double btbh_gpu_cost_measure_floor(SDL_GPUDevice *device) {
    the window's frame once it has committed its frame (a failed present never sets it); cleared by the line, and by
    btbh_gpu_cost_abandon_frame (each frame's start, and a frame dropped or submitted outside the canvas: the next line,
    a canvas-only frame's included, isn't the lean frame's; a render into a target's aside keeps it, as the split
-   state). A render into a target sets
+   state; since 0.25.0 btbh_gpu_window_capture_pending_scene_texture keeps it, since the frame it captures stays the
+   window's pending frame and the canvas prints its line: a frozen frame). A render into a target sets
    btbh_gpu_cost_lean_target for its own line (BTBH_GPU_COST_TARGET), in the same call. A frame without the tier keeps
    its lines as before. */
 static bool btbh_gpu_cost_lean_frame;
@@ -21358,9 +21359,14 @@ BTBHGPUTexture *btbh_gpu_window_capture_pending_scene_texture(
         SDL_GPUCommandBuffer *scene_command =
             window->pending_command;
         window->pending_command = NULL;
-        /* (Submitted outside the canvas: no cost-log line for this frame.) */
+        /* (Submitted outside the canvas: no split or pass pieces for this frame's cost-log line. The scene stays the
+           window's pending frame, whose line the canvas still prints, so it keeps its tier: since 0.25.0, a frozen
+           frame made from a lean present says tier=lean.) */
+        const bool lean_frame = btbh_gpu_cost_lean_frame;
         btbh_gpu_cost_abandon_frame();
+        btbh_gpu_cost_lean_frame = lean_frame;
         if (!SDL_SubmitGPUCommandBuffer(scene_command)) {
+            btbh_gpu_cost_lean_frame = false;
             window->pending_scene_ready = false;
             btbh_gpu_window_scene_submission_finished(
                 window,

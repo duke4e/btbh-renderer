@@ -608,7 +608,7 @@ static void btbh_gpu_lazy_record(
     SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
     if (btbh_gpu_lazy_environment_enabled()) {
         SDL_Log(
-            "BTBH_GPU_LAZY frame=%llu call=%s kind=%s ms=%.3f prewarm=%u %s",
+            "BTBH_GPU_LAZY frame=%llu call=%s kind=%s ms=%.3f prewarm_covers=%u %s",
             (unsigned long long)entry.frame_index,
             btbh_gpu_lazy_call_names[call <= 3u ? call : 0u],
             btbh_gpu_lazy_kind_names[kind],

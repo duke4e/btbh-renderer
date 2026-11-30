@@ -2259,7 +2259,8 @@ enum {
      *   prewarm. The file is looked for again by each frame until it is there. No full lit scene shader is read in a
      *   lean frame.
      * - The cost log's line for a lean frame (BTBH_GPU_COST_LOG: its frame, pass frame or render into a target) ends
-     *   with tier=lean.
+     *   with tier=lean; since 0.25.0 so does a frozen frame's (the lean present captured with
+     *   btbh_gpu_window_capture_pending_scene_texture, then the canvas, whose line is that frame's).
      * - The debug switch BTBH_GPU_SCENE_LEAN (read with SDL_getenv by each present, render into a target and prewarm,
      *   to try it without changing the host; trailing spaces, tabs, CRs and LFs ignored): "1" draws a frame as with
      *   the flag (but one with the radiance cascades on, which it leaves to the full shaders), "0" as without it (and
@@ -4566,7 +4567,9 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls
    in them that took 1 ms or more over their usual time. It names what a prewarm missed. Off by default: turn it on
    per window with btbh_gpu_window_set_lazy_creation_log_enabled, or for every window with the environment variable
-   BTBH_GPU_LOG_LAZY_CREATION=1, which also prints each entry with SDL_Log as one line starting "BTBH_GPU_LAZY".
+   BTBH_GPU_LOG_LAZY_CREATION=1, which also prints each entry with SDL_Log as one line starting "BTBH_GPU_LAZY": its
+   frame=, call=, kind=, ms= and prewarm_covers= (the field below; since 0.25.0, "prewarm=" before, which read as "made
+   by a prewarm"), then its name.
    Off, nothing is timed or kept, and on or off the frames are the same to the byte.
    - Recorded: shaders (the file read and the module), graphics and compute pipelines, samplers, textures (the scene's
      targets, the shadow maps, lookup tables, FSR 3's and the radiance cascades' resources), buffers and transfer
