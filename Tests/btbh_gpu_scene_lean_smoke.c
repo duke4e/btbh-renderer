@@ -54,8 +54,9 @@
  * the cost log's check (check_cost_log), its lines read back from stdout: a lean present's frame line ends with
  * tier=lean, a full one's doesn't; a lean present dropped (its scene copied out, submitted outside the canvas) or
  * failed (no lean file), then a canvas-only frame: no tier=lean; FSR 3's lean frames (the sun's and (f), degraded),
- * after a lean prewarm with FSR 3, draw, make nothing, and say tier=lean; a render into a target's line says it for a
- * lean render alone.
+ * after a lean prewarm with FSR 3, draw, make nothing, and say tier=lean (on Metal, which keeps FSR 1, the same frames
+ * through FSR 1, (f) not degraded); a render into a target's line says it for a lean render alone. On Metal two lean
+ * files that draw the same light may differ by 1 level (its fast math); Vulkan draws them to the byte.
  *
  * BTBH_LEAN_SMOKE_DUMP=<dir> writes the pictures as PNGs. It needs a GPU and the production shaders; with no device it
  * is skipped (77). */
@@ -756,6 +757,20 @@ static void expect_same(const char *what, const uint8_t *a, const uint8_t *b) {
     assert(memcmp(a, b, PICTURE_BYTES) == 0);
 }
 
+/* Two lean files that draw the same light: to the byte on Vulkan; within 1 level on Metal, whose fast math contracts
+   two different shaders differently (_lean_spot with nothing in its map against _lean_unshadowed: 1 level in 1 texel
+   on an M4 Pro). */
+static void expect_same_across_files(const char *what, const uint8_t *a, const uint8_t *b) {
+#if defined(__APPLE__)
+    const Difference d = difference(a, b);
+    printf("%s: two lean files, largest %d, %u texels differ (Metal: at most 1 level)\n", what, d.largest, d.texels);
+    (void)fflush(stdout);
+    assert(d.largest <= 1);
+#else
+    expect_same(what, a, b);
+#endif
+}
+
 /* ------------------------------------------------------------------------------------ stdout, captured */
 
 /* What the renderer prints on stdout between capture_begin and capture_end (its lines to a file meanwhile). */
@@ -1282,13 +1297,14 @@ static void check_spot(SmokeWindow *smoke) {
     LeanScene hidden = scene;
     hidden.batches[caster].spot_shadow_visible = 0u;
     uint8_t *lean_hidden = picture(smoke, &hidden, true);
-    expect_same("(f) the kaiju out of its map against the spot off", lean_hidden, lean_off);
+    expect_same_across_files("(f) the kaiju out of its map against the spot off", lean_hidden, lean_off);
     LeanScene no_receive = scene;
     for (uint32_t index = 0u; index < no_receive.count; ++index) {
         no_receive.batches[index].flags |= BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW;
     }
     uint8_t *lean_no_receive = picture(smoke, &no_receive, true);
-    expect_same("(f) every batch with RECEIVES_NO_SPOT_SHADOW against the spot off", lean_no_receive, lean_off);
+    expect_same_across_files("(f) every batch with RECEIVES_NO_SPOT_SHADOW against the spot off", lean_no_receive,
+        lean_off);
     /* A: with the sun's shadow on too, _lean draws no spot shadow (the kaiju would take (c)). */
     LeanScene with_sun;
     LeanScene with_sun_off;
@@ -2868,6 +2884,9 @@ static int check_cost_log(BTBHGPUDevice *device) {
     FrameScene fsr3[2];
     frame_scene(&smoke, true, &fsr3[0]);
     frame_scene(&smoke, false, &fsr3[1]);
+    /* The upscaling the prewarms report: FSR 3, or FSR 1 where FSR 3 isn't available (Metal keeps FSR 1, so (f) keeps
+       one target there and isn't degraded). Vulkan here runs FSR 3. */
+    uint8_t fsr3_upscale = 0xffu;
     capture = capture_begin();
     for (uint32_t index = 0u; index < 2u; ++index) {
         BTBHGPUScenePost *post = &fsr3[index].scene.post;
@@ -2896,11 +2915,23 @@ static int check_cost_log(BTBHGPUDevice *device) {
             index == 0u ? "the sun's" : "(f)", report.prewarm_created_count,
             (unsigned long long)pipelines_since(&prewarm_before));
         assert(report.prewarm_created_count > 0u);
+        assert(report.upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3 ||
+            report.upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR1);
+        assert(fsr3_upscale == 0xffu || fsr3_upscale == report.upscale_mode);
+        fsr3_upscale = report.upscale_mode;
     }
     said = capture_end(&capture);
-    /* ((f) with FSR 3's targets: degraded, said once a process, here its first time: FSR 3 runs.) */
-    assert(strstr(said, "a prewarm with the sun's shadow off and the spot's on draws into 6 colour targets (FSR 3)") !=
-        NULL);
+    const bool fsr3_runs = fsr3_upscale == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3;
+    printf("cost log, FSR 3: the prewarms report %s\n", fsr3_runs ? "FSR 3" : "FSR 1 (FSR 3 unavailable)");
+#if !defined(__APPLE__)
+    assert(fsr3_runs);
+#endif
+    /* ((f) with FSR 3's targets: degraded, said once a process, here its first time. With FSR 1 in its place, (f)
+       keeps one target and nothing is said.) */
+    const char *const degrade_line =
+        "a prewarm with the sun's shadow off and the spot's on draws into 6 colour targets (FSR 3)";
+    const bool degrade_said = strstr(said, degrade_line) != NULL;
+    assert(degrade_said == fsr3_runs);
     SDL_free(said);
     const BTBHGPUCreationStats before = creation_stats();
     uint32_t fsr3_presents = 0u;
@@ -2911,9 +2942,9 @@ static int check_cost_log(BTBHGPUDevice *device) {
             fprintf(stderr, "FSR 3 lean present: %s\n", report.message);
         }
         assert(result == BTBH_GPU_OK);
-        /* (The present ran FSR 3, not FSR 1's fallback: the report says the upscaling it ran.) */
-        assert(report.upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3);
-        fsr3_presents += 1u;
+        /* (The present ran what the prewarm did, FSR 3 on Vulkan here: the report says the upscaling it ran.) */
+        assert(report.upscale_mode == fsr3_upscale);
+        fsr3_presents += report.upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3 ? 1u : 0u;
         canvas_present(&smoke);
     }
     said = capture_end(&capture);
