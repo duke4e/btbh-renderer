@@ -2253,16 +2253,19 @@ static BTBHGPUResult btbh_gpu_window_canvas_present_internal(
     return btbh_gpu_window_canvas_submit_frame(window, batch_count, vertex_count, report);
 }
 
-/* 0.24.1: whether SDL's error says that the window's surface is gone. VK_ERROR_SURFACE_LOST_KHR from any Vulkan call
-   (SDL 3.4.2 names the call, as "vkGetPhysicalDeviceSurfacePresentModesKHR VK_ERROR_SURFACE_LOST_KHR");
-   VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (a new swapchain on a window the old one still holds); SDL's own re-make of the
-   surface after a present met the loss; a surface that no longer presents (SDL 3.4.2 ignores the failure of the query
-   that says so). */
+/* 0.24.1: whether SDL's error says that the window's surface is gone and a release and claim makes a new one.
+   VK_ERROR_SURFACE_LOST_KHR from any Vulkan call (SDL 3.4.2 names the call, as
+   "vkGetPhysicalDeviceSurfacePresentModesKHR VK_ERROR_SURFACE_LOST_KHR"); VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (a new
+   swapchain on a window the old one still holds); a surface that no longer presents (SDL 3.4.2 ignores the failure of
+   the query that says so). Not "Failed to recreate Vulkan surface!": SDL's own re-make after a present met the loss
+   destroyed the surface before it failed and keeps the destroyed handle (SDL_gpu_vulkan.c:9991-10002), which the
+   release would destroy a second time (:9876); SDL's next acquire would as well, so that failure stays an error, as in
+   0.24.0. (On 3.4.2 it is reached only if vkCreateAndroidSurfaceKHR fails without crashing; 3.4.14's
+   Android_Vulkan_CreateSurface fails there for a NULL window, which a pin bump must look at.) */
 static bool btbh_gpu_swapchain_surface_lost_error(const char *error) {
     return error != NULL && (
         SDL_strstr(error, "SURFACE_LOST") != NULL ||
         SDL_strstr(error, "NATIVE_WINDOW_IN_USE") != NULL ||
-        SDL_strstr(error, "Failed to recreate Vulkan surface") != NULL ||
         SDL_strstr(error, "does not support presenting") != NULL
     );
 }
@@ -2272,14 +2275,27 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
     window->pending_drawable_width = 0u;
     window->pending_drawable_height = 0u;
     window->pending_swapchain_skipped = false;
+    /* (Whether this frame's start tried to make the surface again; cleared here, whatever the acquire says, so that a
+       frame whose try succeeded leaves no try behind for a later loss.) */
+    const bool frame_tried = window->surface_recreate_tried;
+    window->surface_recreate_tried = false;
+    bool met_loss = false;
     if (!window->surface_lost) {
+        /* SDL's error is cleared first, so only this acquire's own is read (a few of SDL 3.4.2's failures set none, and
+           a stale loss would be read for one); the host's comes back after a success, and after a loss that skips the
+           frame (an OK present). */
+        BTBHGPUHDRSavedError host_error;
+        btbh_gpu_hdr_save_error(&host_error);
+        SDL_ClearError();
         bool acquired;
-        if (window->test_surface_lost_acquires > 0u) {
-            /* (btbh_gpu_window_set_surface_lost_test.) */
-            if (window->test_surface_lost_acquires != UINT32_MAX) {
-                window->test_surface_lost_acquires -= 1u;
+        if (window->test_acquire_failures > 0u) {
+            /* (btbh_gpu_window_set_acquire_failure_test, _set_surface_lost_test.) */
+            if (window->test_acquire_failures != UINT32_MAX) {
+                window->test_acquire_failures -= 1u;
             }
-            (void)SDL_SetError("%s", "vkAcquireNextImageKHR VK_ERROR_SURFACE_LOST_KHR (test)");
+            if (window->test_acquire_error[0] != '\0') {
+                (void)SDL_SetError("%s", window->test_acquire_error);
+            }
             acquired = false;
         } else {
             acquired = SDL_WaitAndAcquireGPUSwapchainTexture(
@@ -2291,47 +2307,66 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
             );
         }
         if (acquired) {
-            if (window->surface_skipped_frames > 0u) {
-                /* The surface was made again at this frame's start. */
+            btbh_gpu_hdr_restore_error(&host_error);
+            if (window->surface_skipped_frames > 0u || window->surface_failed_frames > 0u) {
+                /* The surface was made again at this frame's start: said once a process, with SDL_Log (logcat on
+                   Android). */
                 static SDL_AtomicInt said;
                 if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
-                    (void)fprintf(
-                        stdout,
+                    char failed[64];
+                    failed[0] = '\0';
+                    if (window->surface_failed_frames > 0u) {
+                        (void)snprintf(
+                            failed,
+                            sizeof(failed),
+                            " (and %u failed past the bound)",
+                            (unsigned)window->surface_failed_frames
+                        );
+                    }
+                    SDL_Log(
                         "BTBH_GPU swapchain: the window's surface was lost (%s); the renderer released the window from "
-                        "the GPU device and claimed it again, with its present mode, HDR composition and frames in "
-                        "flight, after %u skipped frames (said once a process)\n",
+                        "the GPU device and claimed it again, with its present mode and HDR composition (the frames in "
+                        "flight carry over), after %u skipped frames%s (said once a process)",
                         window->surface_error,
-                        (unsigned)window->surface_skipped_frames
+                        (unsigned)window->surface_skipped_frames,
+                        failed
                     );
-                    (void)fflush(stdout);
                 }
                 window->surface_skipped_frames = 0u;
-                window->surface_shown_failures = 0u;
+                window->surface_failed_frames = 0u;
             }
+            window->surface_shown_failures = 0u;
             return BTBH_GPU_SWAPCHAIN_ACQUIRED;
         }
         const char *error = SDL_GetError();
+        if (error[0] == '\0') {
+            (void)SDL_SetError("%s", "SDL_WaitAndAcquireGPUSwapchainTexture failed and set no error");
+            return BTBH_GPU_SWAPCHAIN_FAILED;
+        }
         if (!btbh_gpu_swapchain_surface_lost_error(error)) {
             return BTBH_GPU_SWAPCHAIN_FAILED;
         }
         (void)snprintf(window->surface_error, sizeof(window->surface_error), "%s", error);
+        btbh_gpu_hdr_restore_error(&host_error);
         window->surface_recreate_error[0] = '\0';
         window->surface_lost = true;
         window->surface_lost_count += 1u;
         window->pending_swapchain = NULL;
         window->pending_drawable_width = 0u;
         window->pending_drawable_height = 0u;
+        met_loss = true;
     }
     /* A frame the lost surface skips: SDL isn't asked (its acquire would meet the dead surface again), and the next
-       frame's start may try to make the surface again. */
-    window->surface_recreate_tried = false;
-    window->surface_skipped_frames += 1u;
-    if ((SDL_GetWindowFlags(window->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0u) {
+       frame's start may try to make the surface again. Only a frame that tried counts toward the bound: this acquire
+       met the loss, or the frame's start tried (btbh_gpu_window_surface_frame_start); one whose window couldn't take a
+       surface (hidden, minimized, 0 x 0) doesn't, and its frame start began the count again. */
+    const bool tried = met_loss || frame_tried;
+    if (tried) {
         window->surface_shown_failures += 1u;
         if (window->surface_shown_failures > BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT) {
+            window->surface_failed_frames += 1u;
             (void)SDL_SetError(
-                "%s (the window's swapchain surface is lost and wasn't made again in %u frames with the window "
-                "shown%s%s)",
+                "%s (the window's swapchain surface is lost and wasn't made again in %u frames that tried%s%s)",
                 window->surface_error,
                 (unsigned)BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT,
                 window->surface_recreate_error[0] != '\0' ? "; the last try: " : "",
@@ -2340,6 +2375,7 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
             return BTBH_GPU_SWAPCHAIN_LOST_FAILED;
         }
     }
+    window->surface_skipped_frames += 1u;
     window->pending_swapchain_skipped = true;
     return BTBH_GPU_SWAPCHAIN_SKIPPED;
 }

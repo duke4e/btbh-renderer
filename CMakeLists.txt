@@ -1455,10 +1455,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_hdr_smoke COMMAND btbh_gpu_hdr_smoke)
         set_tests_properties(btbh_gpu_hdr_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
-        # A lost swapchain surface (0.24.1): a test hook fails an acquire as Android's background does; the frame is
-        # skipped with OK, the window released and claimed again, the next frames the untouched window's to the byte,
-        # the present mode, HDR and frames in flight restored, minimized and hidden frames skipped without a try, a
-        # persistent loss an error after 60 frames; shown windows.
+        # A lost swapchain surface (0.24.1): test hooks fail an acquire as Android's background does, fail or undo the
+        # claim, and refuse HDR; the frame is skipped with OK, the window released and claimed again, the next frames
+        # the untouched window's to the byte, SDL's own swapchain (read from its window data) with the present mode,
+        # HDR and the images of 3 frames in flight again, minimized and hidden frames skipped without a try and the
+        # count started again, a persistent loss an error after 60 frames that tried, SDL_Log's line once; shown
+        # windows.
         add_executable(btbh_gpu_surface_lost_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_surface_lost_smoke.c"
         )

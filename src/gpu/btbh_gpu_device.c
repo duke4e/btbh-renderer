@@ -1191,6 +1191,7 @@ void btbh_gpu_lazy_creation_call_timed(BTBHGPULazyTimedCall timed_call, uint64_t
         "SDL_MapGPUTransferBuffer (canvas upload)",
         "SDL_SubmitGPUCommandBuffer (frame)",
         "SDL_SetGPUSwapchainParameters (HDR switch)",
+        "SDL_ReleaseWindowFromGPUDevice and SDL_ClaimWindowForGPUDevice (lost surface made again)",
     };
     double *usual = &window->lazy_creation->usual_call_milliseconds[timed_call];
     const double usual_before = *usual;

@@ -178,9 +178,9 @@ typedef struct BTBHGPUWindowReport {
     uint8_t minimized;
     uint8_t hidden;
     /* 1 (since 0.24.1) when btbh_gpu_window_present_clear returned OK but skipped the frame because the window's
-       swapchain surface is lost (see btbh_gpu_window_present_clear): nothing was presented. 0 otherwise, a minimized or
-       hidden window's frame included (it presents nothing either, as before). It takes a reserved byte: the report
-       keeps 0.24.0's size. */
+       swapchain surface is lost (see btbh_gpu_window_present_clear), minimized or hidden or not: nothing was presented.
+       0 otherwise, the frame of a minimized or hidden window whose surface isn't lost included (it presents nothing
+       either, as before). It takes a reserved byte: the report keeps 0.24.0's size. */
     uint8_t swapchain_skipped;
     uint8_t reserved[4];
     char message[256];
@@ -2417,19 +2417,27 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    - the call returns BTBH_GPU_OK, and btbh_gpu_window_frame_skipped says 1 (this call's report also has
      swapchain_skipped 1): the frame's offscreen work (the scene, the canvas's target passes) is submitted, nothing is
      presented, and a read-back requested for the frame fails, as on a minimized window;
-   - the next frame's start (its first present) releases the window from the GPU device and claims it again, which
-     makes a new surface, and gives the new swapchain the window's present mode (chosen again for the host's request)
-     and its HDR composition (RFC 0017; SDR with the fallback LOST if the new surface doesn't offer it); the frames in
-     flight, the device's setting, carry over. That frame draws as usual, and the first one says so on stdout, once a
-     process, with the frames skipped;
-   - while the window is hidden or minimized (Android minimizes it in the background) the frames are skipped, no new
-     surface is tried, and each waits for the GPU to finish the one before; at most one try a frame, at its start;
-   - a surface still lost after 60 skipped frames with the window shown and not minimized fails the next frame, and
-     each one after it, with BTBH_GPU_WINDOW_FAILURE and SDL's error, until a try succeeds;
+   - the next frame's start (its first present, or a scene prewarm before it) releases the window from the GPU device
+     and claims it again, which makes a new surface, and gives the new swapchain the window's present mode (chosen
+     again for the host's request) and its HDR composition (RFC 0017; SDR with the fallback LOST if the new surface
+     doesn't offer it); the frames in flight, the device's setting, carry over. That frame draws as usual, and the
+     first one says so with SDL_Log (logcat on Android), once a process, with the frames skipped;
+   - while the window is hidden, minimized (Android minimizes it in the background, at the pump below) or 0 x 0, the
+     frames are skipped, no new surface is tried, and each waits for the GPU to finish the one before; at most one try
+     a frame, at its start;
+   - a surface still lost after 60 frames in a row that tried (a hidden, minimized or 0 x 0 frame starts the count
+     again) fails the next frame, and each one after it, with BTBH_GPU_WINDOW_FAILURE and SDL's error, until an
+     acquire succeeds;
    - meanwhile btbh_gpu_window_set_present_mode and btbh_gpu_window_set_hdr are taken for the new swapchain, which the
      reports show from the frame that makes it.
-   A host need do nothing more: one that stops drawing between SDL's background and foreground events sees one skipped
-   frame when the app comes back. Other acquire failures fail the frame as before. */
+   The host must pump events (SDL_PollEvent or btbh_gpu_window_poll_events) between a skipped frame and its next
+   present. On Android SDL marks the window minimized only when events are pumped, while Android drops the window's
+   ANativeWindow as soon as the surface goes; a present before that pump would make the new surface from a window that
+   is gone, which SDL 3.4.2 hands to the driver as NULL, and the process dies. SDL keeps no public sign of that (its
+   SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER isn't cleared), and the renderer doesn't pump events inside a present. A host
+   that pumps once a frame, or stops drawing between SDL's background and foreground events, sees one skipped frame
+   when the app comes back. Call the presents, and btbh_gpu_window_hdr_state, on one thread: a recovery releases SDL's
+   window data. Other acquire failures fail the frame as before. */
 BTBHGPUResult btbh_gpu_window_present_clear(
     BTBHGPUWindow *window,
     uint8_t red,
@@ -2440,10 +2448,10 @@ BTBHGPUResult btbh_gpu_window_present_clear(
 );
 /* Since 0.24.1 (BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED): 1 when the window's last present,
    btbh_gpu_window_canvas_present or btbh_gpu_window_present_clear, returned BTBH_GPU_OK but skipped its frame because
-   the window's swapchain surface is lost (see btbh_gpu_window_present_clear): nothing was presented. 0 otherwise: a
-   frame presented, a present that failed, a minimized or hidden window's frame (which presents nothing either, as
-   before), no present yet, or a NULL window. The canvas's way to know (BTBHGPUCanvasReport keeps 0.24.0's layout);
-   present_clear's report also says it. */
+   the window's swapchain surface is lost (see btbh_gpu_window_present_clear), the window minimized or hidden or not:
+   nothing was presented. 0 otherwise: a frame presented, a present that failed, the frame of a minimized or hidden
+   window whose surface isn't lost (which presents nothing either, as before), no present yet, or a NULL window. The
+   canvas's way to know (BTBHGPUCanvasReport keeps 0.24.0's layout); present_clear's report also says it. */
 uint8_t btbh_gpu_window_frame_skipped(const BTBHGPUWindow *window);
 BTBHGPUResult btbh_gpu_window_poll_events(
     BTBHGPUWindow *window,
@@ -2670,9 +2678,11 @@ typedef struct BTBHGPUWindowHDRState {
 } BTBHGPUWindowHDRState;
 
 /* Fills `state`, asking SDL again (the window's HDR properties and the compositions it offers). Call it on the thread
-   that made the window, at any time, between frames or not; it never touches the GPU device's state. When what it
-   reports changed since the last state (SDL changed a list with no event, say), it takes a new serial (and the HDR
-   line, with BTBH_GPU_HDR_LOG=1); the switch, if AUTO needs one, is the next frame's. Returns
+   that made the window, at any time, between frames or not; it never touches the GPU device's state. Since 0.24.1 that
+   must also be the thread that presents: a present may make a lost surface again, which releases the SDL window data
+   this call reads (see btbh_gpu_window_present_clear); while the surface is lost it keeps the compositions SDL listed
+   before. When what it reports changed since the last state (SDL changed a list with no event, say), it takes a new
+   serial (and the HDR line, with BTBH_GPU_HDR_LOG=1); the switch, if AUTO needs one, is the next frame's. Returns
    BTBH_GPU_INVALID_ARGUMENT for NULL or a window not claimed. */
 BTBHGPUResult btbh_gpu_window_hdr_state(
     BTBHGPUWindow *window,
@@ -2987,7 +2997,9 @@ uint32_t btbh_gpu_font_kerning_pairs(
    A lost swapchain surface (since 0.24.1) skips the frame instead of failing it, as btbh_gpu_window_present_clear
    says: BTBH_GPU_OK with drawable_width and drawable_height 0 in the report, and btbh_gpu_window_frame_skipped 1 (the
    report keeps 0.24.0's layout and has no field for it); the target passes and the pending scene's offscreen work are
-   submitted, the screen passes skipped; the surface is made again at the next frame's start, and that frame draws. */
+   submitted, the screen passes skipped; the surface is made again at the next frame's start, and that frame draws. The
+   host must pump events between a skipped frame and its next present, and present on one thread (see
+   btbh_gpu_window_present_clear). */
 BTBHGPUResult btbh_gpu_window_canvas_present(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -4571,7 +4583,8 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
    - Recorded: shaders (the file read and the module), graphics and compute pipelines, samplers, textures (the scene's
      targets, the shadow maps, lookup tables, FSR 3's and the radiance cascades' resources), buffers and transfer
      buffers made or grown, each with its CPU time; and the slow calls: the scene's and the canvas's command buffer
-     and upload buffer, the swapchain image, the frame's submit and a render to a target's submit.
+     and upload buffer, the swapchain image, the frame's submit and a render to a target's submit (since 0.24.1 also
+     a lost swapchain surface made again at a frame's start).
    - prewarm_covers 1: btbh_gpu_window_scene_prewarm (for a render to a target, its _render_to_target form) called
      with the frame's shader paths, settings, batches and render size, at the window's drawable size, makes it. Its
      shaders, pipelines, samplers and textures in a scene present or a render to a target. A texture made again

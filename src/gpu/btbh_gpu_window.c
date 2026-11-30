@@ -1673,11 +1673,19 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window) {
 /* A lost swapchain surface (0.24.1): the window's side, made again at a frame's start. btbh_gpu_canvas.c's
    btbh_gpu_window_acquire_swapchain finds the loss and skips the frames. */
 
-/* Whether a new surface can be made for the window: SDL reports it neither hidden nor minimized (Android minimizes
-   every window when the app goes to the background, before its surface goes, and restores it once the new surface is
-   there; SDL 3.4.2 would make the surface from a NULL window in between), and its size in pixels isn't 0 (SDL 3.4.2's
-   Vulkan claim of a 0 x 0 surface returns true without keeping the window: the surface and SDL's window data would
-   leak). */
+/* Whether a new surface can be made for the window: SDL reports it neither hidden nor minimized, and its size in pixels
+   isn't 0 (SDL 3.4.2's Vulkan claim of a 0 x 0 surface returns true without keeping the window, and leaks the surface
+   and its window data).
+   On Android SDL minimizes every window when it handles the app's pause, and restores it when it handles the resume,
+   both only while the host pumps events. The Java side queues the pause before the surface goes and drops the window's
+   ANativeWindow at once (SDLSurface.surfaceDestroyed, SDL_android.c:1315), and queues the resume only once the new
+   surface is there (SDLSurface.surfaceChanged). So a host that pumps events between a skipped frame and its next
+   present never shows a window here whose ANativeWindow is gone; one that presents again without pumping can, and SDL
+   3.4.2 then hands NULL to vkCreateAndroidSurfaceKHR (SDL_androidvulkan.c:153) and the process dies. The renderer
+   can't check the ANativeWindow itself: SDL keeps it in its private window data, cleared under its private
+   Android_ActivityMutex, and SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER is set when a surface comes (SDL_android.c:1248,
+   SDL_androidwindow.c:78) but never cleared when it goes. The header asks the host to pump; the renderer doesn't pump
+   events itself. */
 static bool btbh_gpu_window_surface_showable(const BTBHGPUWindow *window) {
     int width = 0;
     int height = 0;
@@ -1692,19 +1700,26 @@ static bool btbh_gpu_window_surface_showable(const BTBHGPUWindow *window) {
    composition (LOST). The frames in flight are SDL's device setting (SDL_SetGPUAllowedFramesInFlight, from the claim):
    a release keeps it and the claim makes the new swapchain with it (SDL_gpu_vulkan.c:4585), so it isn't set again,
    which would rebuild every window's swapchain. False, SDL's error set, when SDL refuses, or the new swapchain's SDR
-   format isn't the claim's (the window's render targets and pipelines are made in it). */
-static bool btbh_gpu_window_surface_restore(BTBHGPUWindow *window) {
+   format isn't the claim's (the window's render targets and pipelines are made in it). *hdr_refused: the window went
+   to SDR because the new surface doesn't offer its composition (the caller fills and announces the state once the
+   surface is no longer lost, so that SDL's lists are asked again). */
+static bool btbh_gpu_window_surface_restore(BTBHGPUWindow *window, bool *hdr_refused_out) {
     SDL_GPUDevice *gpu = window->device->gpu;
+    *hdr_refused_out = false;
     const BTBHGPUPresentMode present_mode = btbh_gpu_choose_present_mode(
         window->device,
         window,
         window->requested_present_mode
     );
     const bool hdr_swapchain = window->hdr_active && window->hdr_simulate == 0u;
-    const bool hdr_refused = hdr_swapchain && !SDL_WindowSupportsGPUSwapchainComposition(
-        gpu,
-        window->window,
-        btbh_gpu_hdr_sdl_composition(window->hdr_composition)
+    /* (btbh_gpu_window_set_surface_hdr_refusal_test: as a surface that doesn't offer it.) */
+    const bool hdr_refused = hdr_swapchain && (
+        window->test_surface_refuses_hdr ||
+        !SDL_WindowSupportsGPUSwapchainComposition(
+            gpu,
+            window->window,
+            btbh_gpu_hdr_sdl_composition(window->hdr_composition)
+        )
     );
     const BTBHGPUSwapchainComposition composition =
         hdr_swapchain && !hdr_refused ? window->hdr_composition : BTBH_GPU_SWAPCHAIN_SDR;
@@ -1731,7 +1746,7 @@ static bool btbh_gpu_window_surface_restore(BTBHGPUWindow *window) {
     window->present_mode = present_mode;
     window->swapchain_format = btbh_gpu_texture_format(format);
     if (hdr_refused) {
-        /* (The switch takes the lost branch: the swapchain is SDR already.) */
+        /* (The switch takes the lost branch, bookkeeping only: the swapchain is SDR already.) */
         const BTBHGPUSwapchainComposition lost = window->hdr_composition;
         (void)btbh_gpu_hdr_switch(window, BTBH_GPU_SWAPCHAIN_SDR);
         window->hdr_sticky_fallback = BTBH_GPU_HDR_FALLBACK_LOST;
@@ -1741,14 +1756,15 @@ static bool btbh_gpu_window_surface_restore(BTBHGPUWindow *window) {
             "The swapchain made after its surface was lost doesn't offer %s",
             btbh_gpu_hdr_composition_name(lost)
         );
-        btbh_gpu_hdr_fill(window, false);
-        btbh_gpu_hdr_announce(window, "lost", true, BTBH_GPU_HDR_CAUSE_FALLBACK);
+        *hdr_refused_out = true;
     }
     return true;
 }
 
-/* The window released from the GPU device (its dead surface and swapchain destroyed) and claimed again (a new surface,
-   SDL's default swapchain), then restored. False, the window left released, SDL's error in surface_recreate_error. */
+/* The window released from the GPU device (its dead surface and swapchain destroyed, after SDL waited for the GPU) and
+   claimed again (a new surface, SDL's default swapchain), then restored. False, the window left released, the reason in
+   surface_recreate_error. A claim that SDL didn't keep (3.4.2's 0 x 0 surface) blocks further tries until the window
+   has been hidden, minimized or 0 x 0: each would leak another surface. */
 static bool btbh_gpu_window_surface_recreate(BTBHGPUWindow *window) {
     SDL_GPUDevice *gpu = window->device->gpu;
     window->surface_recreate_attempts += 1u;
@@ -1756,8 +1772,29 @@ static bool btbh_gpu_window_surface_recreate(BTBHGPUWindow *window) {
         window->surface_format = SDL_GetGPUSwapchainTextureFormat(gpu, window->window);
         SDL_ReleaseWindowFromGPUDevice(gpu, window->window);
         window->surface_released = true;
+        /* (The release waited for the GPU: SDL took back what finished command buffers held.) */
+        btbh_gpu_note_command_buffers_settled();
     }
-    if (!SDL_ClaimWindowForGPUDevice(gpu, window->window)) {
+    bool claimed;
+    if (window->test_claim_failures > 0u && !window->test_claim_unkept) {
+        /* (btbh_gpu_window_set_surface_claim_test.) */
+        if (window->test_claim_failures != UINT32_MAX) {
+            window->test_claim_failures -= 1u;
+        }
+        (void)SDL_SetError("%s", "the claim failed (test)");
+        claimed = false;
+    } else {
+        claimed = SDL_ClaimWindowForGPUDevice(gpu, window->window);
+        if (claimed && window->test_claim_failures > 0u) {
+            /* (btbh_gpu_window_set_surface_claim_test, unkept: as SDL 3.4.2's claim of a 0 x 0 surface, true and no
+               window kept.) */
+            if (window->test_claim_failures != UINT32_MAX) {
+                window->test_claim_failures -= 1u;
+            }
+            SDL_ReleaseWindowFromGPUDevice(gpu, window->window);
+        }
+    }
+    if (!claimed) {
         (void)snprintf(
             window->surface_recreate_error,
             sizeof(window->surface_recreate_error),
@@ -1766,8 +1803,24 @@ static bool btbh_gpu_window_surface_recreate(BTBHGPUWindow *window) {
         );
         return false;
     }
+    /* SDL 3.4.2's Vulkan claim returns true without keeping the window when the new surface is 0 x 0
+       (VULKAN_INTERNAL_TRY_AGAIN, SDL_gpu_vulkan.c:9822): SDL then has no swapchain format for it. */
+    if (SDL_GetGPUSwapchainTextureFormat(gpu, window->window) == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        (void)snprintf(
+            window->surface_recreate_error,
+            sizeof(window->surface_recreate_error),
+            "%s",
+            "SDL_ClaimWindowForGPUDevice returned true but kept no swapchain (a 0 x 0 surface in SDL 3.4.2, which "
+            "leaks it): not tried again until the window has been hidden or minimized"
+        );
+        /* (Nothing for SDL to release then; called for any part it did keep.) */
+        SDL_ReleaseWindowFromGPUDevice(gpu, window->window);
+        window->surface_claim_blocked = true;
+        return false;
+    }
     window->surface_released = false;
-    if (!btbh_gpu_window_surface_restore(window)) {
+    bool hdr_refused = false;
+    if (!btbh_gpu_window_surface_restore(window, &hdr_refused)) {
         (void)snprintf(
             window->surface_recreate_error,
             sizeof(window->surface_recreate_error),
@@ -1780,6 +1833,11 @@ static bool btbh_gpu_window_surface_recreate(BTBHGPUWindow *window) {
     }
     window->surface_lost = false;
     window->surface_recreate_count += 1u;
+    if (hdr_refused) {
+        /* (Now that the surface is back, SDL's lists are asked again: the state no longer offers what was refused.) */
+        btbh_gpu_hdr_fill(window, true);
+        btbh_gpu_hdr_announce(window, "lost", true, BTBH_GPU_HDR_CAUSE_FALLBACK);
+    }
     return true;
 }
 
@@ -1789,20 +1847,32 @@ void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window) {
         return;
     }
     if (!btbh_gpu_window_surface_showable(window)) {
-        /* No surface can be made yet. The skipped frames ask SDL for no image, and SDL 3.4.2 cleans up after finished
-           work only at a submit that asked for one (SDL_gpu_vulkan.c:10625) or at a wait: wait here, which also paces a
-           host that keeps drawing in the background (one frame at a time). */
+        /* No surface can be made yet. Such a period starts the bound's count again
+           (BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT), and a claim SDL didn't keep may be tried again after it. The skipped
+           frames ask SDL for no image, and SDL 3.4.2 cleans up after finished work only at a submit that asked for one
+           (SDL_gpu_vulkan.c:10625) or at a wait: wait here, which also paces a host that keeps drawing in the
+           background (one frame at a time). */
+        window->surface_shown_failures = 0u;
+        window->surface_claim_blocked = false;
         (void)SDL_WaitForGPUIdle(window->device->gpu);
+        btbh_gpu_note_command_buffers_settled();
         return;
     }
     if (window->surface_recreate_tried) {
         return;
     }
+    /* This frame's one try (counted toward the bound at its skip). After a claim SDL didn't keep, the frame counts but
+       nothing is tried. */
     window->surface_recreate_tried = true;
-    /* (The recovery's own SDL errors don't replace the host's.) */
+    if (window->surface_claim_blocked) {
+        return;
+    }
+    /* (The recovery's own SDL errors don't replace the host's; its stall is a timed call in the lazy creation log.) */
     BTBHGPUHDRSavedError saved;
     btbh_gpu_hdr_save_error(&saved);
+    const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
     (void)btbh_gpu_window_surface_recreate(window);
+    btbh_gpu_lazy_creation_call_timed(BTBH_GPU_LAZY_CALL_SURFACE_RECREATE, started_ticks);
     btbh_gpu_hdr_restore_error(&saved);
 }
 
@@ -1810,9 +1880,32 @@ uint8_t btbh_gpu_window_frame_skipped(const BTBHGPUWindow *window) {
     return window != NULL && window->last_present_skipped ? 1u : 0u;
 }
 
-void btbh_gpu_window_set_surface_lost_test(BTBHGPUWindow *window, uint32_t count) {
+void btbh_gpu_window_set_acquire_failure_test(BTBHGPUWindow *window, uint32_t count, const char *error) {
     if (window != NULL) {
-        window->test_surface_lost_acquires = count;
+        window->test_acquire_failures = count;
+        (void)snprintf(
+            window->test_acquire_error,
+            sizeof(window->test_acquire_error),
+            "%s",
+            error != NULL ? error : ""
+        );
+    }
+}
+
+void btbh_gpu_window_set_surface_lost_test(BTBHGPUWindow *window, uint32_t count) {
+    btbh_gpu_window_set_acquire_failure_test(window, count, "vkAcquireNextImageKHR VK_ERROR_SURFACE_LOST_KHR (test)");
+}
+
+void btbh_gpu_window_set_surface_claim_test(BTBHGPUWindow *window, uint32_t count, bool unkept) {
+    if (window != NULL) {
+        window->test_claim_failures = count;
+        window->test_claim_unkept = unkept;
+    }
+}
+
+void btbh_gpu_window_set_surface_hdr_refusal_test(BTBHGPUWindow *window, bool refuse) {
+    if (window != NULL) {
+        window->test_surface_refuses_hdr = refuse;
     }
 }
 
