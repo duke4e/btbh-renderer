@@ -352,6 +352,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # integrate passes' sources with BTBH_VOLUME_GLOBAL_CAP.
         "production_volume_froxel_global_cap.comp|compute"
         "production_volume_integrate_global_cap.comp|compute"
+        # The lean scene shader tier (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): production_model.frag
+        # with BTBH_LEAN, which a lean frame's lit batches draw with: the sun's shadow through the comparison taps, no
+        # shadow, or the spot's own map alone into one colour target.
+        "production_model_lean.frag|fragment"
+        "production_model_lean_unshadowed.frag|fragment"
+        "production_model_lean_spot.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -390,7 +396,8 @@ if(BTBH_BUILD_GPU_SPIKE)
             _shader_name STREQUAL "production_model_rc.frag" OR
             _shader_name STREQUAL "production_model_rc_2d_shadows.frag" OR
             _shader_name STREQUAL "production_model_rc_unshadowed.frag" OR
-            _shader_name MATCHES "^production_model_cover"
+            _shader_name MATCHES "^production_model_cover" OR
+            _shader_name MATCHES "^production_model_lean"
         )
             list(
                 APPEND
