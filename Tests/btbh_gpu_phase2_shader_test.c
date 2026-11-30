@@ -475,6 +475,14 @@ int main(void)
         ) ||
         !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
         !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
+        /* RFC 0022 phase 2 (0.25.0): the lean surface detail's bake, as btbh_gpu_scene_lean_detail_bake loads it: no
+           sampler, one uniform block (its 32 bytes of controls), one target. */
+        !require_text(
+            BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH,
+            "\"samplers\": 0, \"storage_textures\": 0, \"storage_buffers\": 0, \"uniform_buffers\": 1"
+        ) ||
+        !require_text(BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target0") ||
+        !forbid_text(BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target1") ||
         /* RFC 0010: the trace's and the finish's last texture is the sources' tops. */
         !require_text(
             BTBH_PRODUCTION_HRC_TRACE_REFLECTION_PATH,

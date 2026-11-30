@@ -111,6 +111,8 @@
 /* The autocorrelation at the tile's lag above the lattice's own lags: the lean frame's no more than the full shader's
    and this. */
 #define PERIOD_MARGIN 0.1
+/* The slabs' own part's autocorrelation at the tile's lag: the lean frame's no more than the full shader's and this. */
+#define PERIOD_SLAB_MARGIN 0.15
 /* The ambient share's ratios in the shadow (linear light), and the differences (linear) its checks allow. */
 #define SHARE_RATIO 0.03
 #define SHARE_LINEAR 0.02
@@ -1219,20 +1221,25 @@ static void remove_folder(const char *path) {
     (void)SDL_RemovePath(path);
 }
 
-/* A lean prewarm (into the picture target): the objects it made. */
-static uint32_t prewarm_lean(SmokeWindow *smoke, const LookScene *scene) {
+/* A lean prewarm (into the picture target): its result and report. */
+static BTBHGPUResult prewarm_lean_result(SmokeWindow *smoke, const LookScene *scene, BTBHGPUSceneReport *report) {
     BTBHGPUScenePost post = scene->post;
     post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
-    BTBHGPUSceneReport report;
-    memset(&report, 0, sizeof(report));
-    const BTBHGPUResult result = btbh_gpu_window_scene_prewarm_render_to_target(
+    memset(report, 0, sizeof(*report));
+    return btbh_gpu_window_scene_prewarm_render_to_target(
         smoke->window,
         smoke->picture,
         shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
         shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
         shader_paths[8], shader_paths[9], shader_paths[10],
         SMOKE_SHADER_FORMAT, PICTURE_SIZE, PICTURE_SIZE, &scene->lighting, &post, scene->batches, scene->count,
-        &report);
+        report);
+}
+
+/* A lean prewarm (into the picture target): the objects it made. */
+static uint32_t prewarm_lean(SmokeWindow *smoke, const LookScene *scene) {
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = prewarm_lean_result(smoke, scene, &report);
     if (result != BTBH_GPU_OK) {
         fprintf(stderr, "prewarm: %s\n", report.message);
     }
@@ -1240,12 +1247,35 @@ static uint32_t prewarm_lean(SmokeWindow *smoke, const LookScene *scene) {
     return report.prewarm_created_count;
 }
 
+/* A copy of the shader folder beside it, `name`, without the files whose names start with `skipped`; the path in
+   `folder`. */
+static void folder_without(const char *name, const char *skipped, char folder[1024]) {
+    (void)snprintf(folder, 1024, "%s/../%s", BTBH_GPU_SMOKE_SHADER_DIR, name);
+    remove_folder(folder);
+    assert(SDL_CreateDirectory(folder));
+    FolderCopy copy = {folder, skipped, 0u};
+    assert(SDL_EnumerateDirectory(BTBH_GPU_SMOKE_SHADER_DIR, copy_entry, &copy));
+    assert(copy.copied > 300u);
+}
+
+/* The device's bake (BTBHGPUDevice.lean_detail_texture and _sampler) and the runtimes that hold it. */
+static void device_bake(const BTBHGPUDevice *device, bool *baked, uint32_t *users) {
+    *baked = device->lean_detail_texture != NULL && device->lean_detail_sampler != NULL;
+    *users = device->lean_detail_users;
+    /* (An array with no runtime holding it, or a runtime holding none, is a leak or a dangling binding.) */
+    assert(*baked == (*users > 0u));
+}
+
 static void check_bake(BTBHGPUDevice *device) {
     static LazyLog lazy;
     LookScene paving;
     LookScene glass;
-    /* A window that never sets the bit: full frames with every pattern (the paving and the glass close up), and a full
-       prewarm: nothing of the bake's, and no line. */
+    bool baked = false;
+    uint32_t users = 0u;
+    device_bake(device, &baked, &users);
+    assert(!baked);
+    /* A window that never sets the bit: full frames with every pattern (the paving and the glass close up): nothing of
+       the bake's, and no line. */
     SmokeWindow full = open_window(device, "BTBH lean look smoke: full only");
     close_scene(&full, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
     close_scene(&full, SET_SPOT, CLOSE_GLASS, 0u, 0u, &glass);
@@ -1254,17 +1284,18 @@ static void check_bake(BTBHGPUDevice *device) {
     free(picture(&full, &glass, false));
     char *said = capture_end(&capture);
     lazy_take(full.window, &lazy);
+    device_bake(device, &baked, &users);
     printf("the bake, a full-only window: %u bake lines; %u of the bake's objects among %u entries; lean set runtimes "
-        "%u, baked runtimes %u\n", count_lines_with(said, "baked the lean surface detail"), lazy_bake_objects(&lazy,
-        NULL), lazy.count, btbh_gpu_scene_lean_pipeline_runtimes(full.window),
-        btbh_gpu_scene_lean_detail_runtimes(full.window));
+        "%u, holding the bake %u; the device baked %d\n", count_lines_with(said, "baked the lean surface detail"),
+        lazy_bake_objects(&lazy, NULL), lazy.count, btbh_gpu_scene_lean_pipeline_runtimes(full.window),
+        btbh_gpu_scene_lean_detail_runtimes(full.window), (int)baked);
     (void)fflush(stdout);
     assert(count_lines_with(said, "baked the lean surface detail") == 0u && lazy_bake_objects(&lazy, NULL) == 0u);
     assert(btbh_gpu_scene_lean_pipeline_runtimes(full.window) == 0u && btbh_gpu_scene_lean_detail_runtimes(full.window)
-        == 0u);
+        == 0u && !baked);
     SDL_free(said);
 
-    /* The first lean frame in the process bakes and says so; the frames after it bake nothing. */
+    /* The first lean frame in the process bakes the device's array and says so; the frames after it bake nothing. */
     SmokeWindow lean = open_window(device, "BTBH lean look smoke: the bake");
     close_scene(&lean, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
     capture = capture_begin();
@@ -1273,13 +1304,14 @@ static void check_bake(BTBHGPUDevice *device) {
     lazy_take(lean.window, &lazy);
     unsigned long long bytes = 0u;
     double milliseconds = 0.0;
-    const bool baked = bake_line(said, &bytes, &milliseconds);
+    const bool lined = bake_line(said, &bytes, &milliseconds);
     const uint32_t first_objects = lazy_bake_objects(&lazy, NULL);
-    printf("the bake, the first lean frame: %u bake lines (%llu bytes, %.2f ms); %u of the bake's objects; baked "
-        "runtimes %u\n", count_lines_with(said, "baked the lean surface detail"), bytes, milliseconds, first_objects,
-        btbh_gpu_scene_lean_detail_runtimes(lean.window));
+    device_bake(device, &baked, &users);
+    printf("the bake, the first lean frame: %u bake lines (%llu bytes, %.2f ms); %u of the bake's objects; holding "
+        "runtimes %u; the device's users %u\n", count_lines_with(said, "baked the lean surface detail"), bytes,
+        milliseconds, first_objects, btbh_gpu_scene_lean_detail_runtimes(lean.window), users);
     (void)fflush(stdout);
-    assert(baked && count_lines_with(said, "baked the lean surface detail") == 1u && bytes == BAKED_BYTES);
+    assert(lined && count_lines_with(said, "baked the lean surface detail") == 1u && bytes == BAKED_BYTES);
     assert(strstr(said, "baked the lean surface detail: 3 layers of 512 x 512 RGBA8, 10 mips each, 4194300 bytes "
         "(4.19 MB), in ") != NULL);
     assert(strstr(said, "draws, waited for, ") != NULL && strstr(said, "sampled trilinear (said once a process)") !=
@@ -1287,7 +1319,7 @@ static void check_bake(BTBHGPUDevice *device) {
     /* (The array, its sampler, its pipeline and its fragment shader.) */
     assert(first_objects >= 4u);
     /* (A render into a target draws with the window's aside runtime: bit 2.) */
-    assert(btbh_gpu_scene_lean_detail_runtimes(lean.window) == 2u);
+    assert(btbh_gpu_scene_lean_detail_runtimes(lean.window) == 2u && baked && users == 1u);
     SDL_free(said);
     close_scene(&lean, SET_SPOT, CLOSE_GLASS, 0u, 0u, &glass);
     capture = capture_begin();
@@ -1301,66 +1333,308 @@ static void check_bake(BTBHGPUDevice *device) {
     assert(count_lines_with(said, "baked the lean surface detail") == 0u && lazy_bake_objects(&lazy, NULL) == 0u);
     SDL_free(said);
 
-    /* Another window bakes its own copy, without a line (once a process). */
+    /* Another window's runtime takes the device's array: no line and none of the bake's objects; closing it gives it
+       back, the array kept for the first. */
     SmokeWindow other = open_window(device, "BTBH lean look smoke: another window");
+    close_scene(&lean, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
+    uint8_t *first = picture(&lean, &paving, true);
+    /* (Each window's scene draws its own cube.) */
     close_scene(&other, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
     capture = capture_begin();
-    free(picture(&other, &paving, true));
+    uint8_t *second = picture(&other, &paving, true);
     said = capture_end(&capture);
     lazy_take(other.window, &lazy);
-    printf("the bake, another window's first lean frame: %u bake lines; %u of the bake's objects\n",
-        count_lines_with(said, "baked the lean surface detail"), lazy_bake_objects(&lazy, NULL));
+    device_bake(device, &baked, &users);
+    printf("the bake, another window's first lean frame: %u bake lines; %u of the bake's objects; the device's users "
+        "%u\n", count_lines_with(said, "baked the lean surface detail"), lazy_bake_objects(&lazy, NULL), users);
     (void)fflush(stdout);
-    assert(count_lines_with(said, "baked the lean surface detail") == 0u && lazy_bake_objects(&lazy, NULL) >= 4u);
+    assert(count_lines_with(said, "baked the lean surface detail") == 0u && lazy_bake_objects(&lazy, NULL) == 0u);
+    assert(btbh_gpu_scene_lean_detail_runtimes(other.window) == 2u && baked && users == 2u);
+    expect_same("the bake, another window's lean frame against the first window's", second, first);
+    free(first);
+    free(second);
     SDL_free(said);
     close_window(&other);
+    device_bake(device, &baked, &users);
+    assert(baked && users == 1u);
 
-    /* A lean prewarm bakes (the lazy creation log keeps what frames make, not a prewarm: the runtimes' hook says it);
-       the frames after it make none of the bake's objects. */
-    SmokeWindow warmed = open_window(device, "BTBH lean look smoke: a lean prewarm");
-    close_scene(&warmed, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
-    const uint32_t made = prewarm_lean(&warmed, &paving);
-    const uint32_t prewarm_baked = btbh_gpu_scene_lean_detail_runtimes(warmed.window);
-    lazy_take(warmed.window, &lazy);
-    free(picture(&warmed, &paving, true));
-    free(picture(&warmed, &paving, true));
-    lazy_take(warmed.window, &lazy);
-    printf("the bake, a lean prewarm: made %u objects, baked runtimes %u; the two frames after it made %u of the "
-        "bake's objects among %u entries\n", made, prewarm_baked, lazy_bake_objects(&lazy, NULL), lazy.count);
-    (void)fflush(stdout);
-    assert(prewarm_baked == 2u && lazy_bake_objects(&lazy, NULL) == 0u);
-    close_window(&warmed);
-
-    /* A shader folder without the bake's shader: a lean frame on a window that hasn't baked fails, naming it; a full
-       frame draws there; the window that has baked draws lean there (it bakes no more). */
+    /* A shader folder without the bake's shader while the device holds its array: a lean frame draws there (it needs no
+       bake shader), taking the array. */
     char folder[1024];
-    (void)snprintf(folder, sizeof(folder), "%s/../btbh_lean_look_smoke_shaders", BTBH_GPU_SMOKE_SHADER_DIR);
-    remove_folder(folder);
-    assert(SDL_CreateDirectory(folder));
-    FolderCopy copy = {folder, "production_detail_bake.frag.", 0u};
-    assert(SDL_EnumerateDirectory(BTBH_GPU_SMOKE_SHADER_DIR, copy_entry, &copy));
+    folder_without("btbh_lean_look_smoke_shaders", "production_detail_bake.frag.", folder);
     set_shader_dir(folder);
+    SmokeWindow shared = open_window(device, "BTBH lean look smoke: no bake shader, the device's array");
+    close_scene(&shared, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
+    free(picture(&shared, &paving, true));
+    lazy_take(shared.window, &lazy);
+    device_bake(device, &baked, &users);
+    printf("the bake, a folder without production_detail_bake.frag, the device holding its array: a lean frame draws "
+        "(%u of the bake's objects; the device's users %u)\n", lazy_bake_objects(&lazy, NULL), users);
+    (void)fflush(stdout);
+    assert(lazy_bake_objects(&lazy, NULL) == 0u && users == 2u);
+    close_window(&shared);
+
+    /* The last runtime gives the array back: the device releases it. */
+    close_window(&lean);
+    device_bake(device, &baked, &users);
+    printf("the bake, the last window that held it closed: the device baked %d, its users %u\n", (int)baked, users);
+    (void)fflush(stdout);
+    assert(!baked && users == 0u);
+
+    /* The same folder, the device holding none: a lean frame and a lean prewarm fail, naming the bake's shader; a full
+       frame draws there. */
     SmokeWindow missing = open_window(device, "BTBH lean look smoke: no bake shader");
     close_scene(&missing, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
     BTBHGPUSceneReport report;
-    const BTBHGPUResult refused = render_into(&missing, missing.picture, PICTURE_SIZE, &paving, true, &report);
-    printf("the bake, a folder without production_detail_bake.frag (%u files): a lean frame: %d (%s)\n", copy.copied,
+    BTBHGPUResult refused = render_into(&missing, missing.picture, PICTURE_SIZE, &paving, true, &report);
+    printf("the bake, a folder without production_detail_bake.frag, the device holding none: a lean frame: %d (%s)\n",
         (int)refused, report.message);
+    (void)fflush(stdout);
+    assert(refused == BTBH_GPU_INVALID_ARGUMENT);
+    assert(strstr(report.message, "production_detail_bake.frag") != NULL);
+    refused = prewarm_lean_result(&missing, &paving, &report);
+    printf("the bake, there: a lean prewarm: %d (%s)\n", (int)refused, report.message);
     (void)fflush(stdout);
     assert(refused == BTBH_GPU_INVALID_ARGUMENT);
     assert(strstr(report.message, "production_detail_bake.frag") != NULL);
     free(picture(&missing, &paving, false));
     lazy_take(missing.window, &lazy);
-    assert(lazy_bake_objects(&lazy, NULL) == 0u && btbh_gpu_scene_lean_detail_runtimes(missing.window) == 0u);
+    device_bake(device, &baked, &users);
+    assert(lazy_bake_objects(&lazy, NULL) == 0u && btbh_gpu_scene_lean_detail_runtimes(missing.window) == 0u &&
+        !baked);
     close_window(&missing);
-    close_scene(&lean, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
-    free(picture(&lean, &paving, true));
     set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
     remove_folder(folder);
-    printf("the bake: a full frame draws there, and the window that has baked draws lean there\n");
+
+#if !defined(__APPLE__)
+    /* A stale lean file (0.24.0's, which doesn't sample the baked surface detail; here another scene shader under its
+       name) beside the bake's shader: a lean frame fails naming it, rather than draw the old look. (SPIR-V keeps its
+       resources' names; a metallib is taken by its name alone, so Metal draws whatever file is there.) */
+    folder_without("btbh_lean_look_smoke_stale", "production_model_lean_spot.frag.", folder);
+    char from[1024];
+    char to[1024];
+    (void)snprintf(from, sizeof(from), "%s/production_model_unshadowed.frag%s", BTBH_GPU_SMOKE_SHADER_DIR,
+        SMOKE_SHADER_EXTENSION);
+    (void)snprintf(to, sizeof(to), "%s/production_model_lean_spot.frag%s", folder, SMOKE_SHADER_EXTENSION);
+    assert(SDL_CopyFile(from, to));
+    set_shader_dir(folder);
+    SmokeWindow stale = open_window(device, "BTBH lean look smoke: a stale lean file");
+    close_scene(&stale, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
+    refused = render_into(&stale, stale.picture, PICTURE_SIZE, &paving, true, &report);
+    printf("the bake, a stale production_model_lean_spot.frag beside the bake's shader: a lean frame: %d (%s)\n",
+        (int)refused, report.message);
     (void)fflush(stdout);
-    close_window(&lean);
+    assert(refused == BTBH_GPU_INVALID_ARGUMENT);
+    assert(strstr(report.message, "doesn't sample the baked surface detail (build the shaders from 0.25.0") != NULL);
+    assert(strstr(report.message, "production_model_lean_spot.frag") != NULL);
+    close_window(&stale);
+    set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
+    remove_folder(folder);
+#endif
+    device_bake(device, &baked, &users);
+    assert(!baked);
+
+    /* A folder without production_post.vert, the call's post vertex shader passed from elsewhere: the bake draws with
+       the call's (it isn't looked for beside the lean file). */
+    folder_without("btbh_lean_look_smoke_post", "production_post.vert.", folder);
+    set_shader_dir(folder);
+    (void)snprintf(shader_paths[9], sizeof(shader_paths[9]), "%s/production_post.vert%s", BTBH_GPU_SMOKE_SHADER_DIR,
+        SMOKE_SHADER_EXTENSION);
+    SmokeWindow elsewhere = open_window(device, "BTBH lean look smoke: the post vertex shader elsewhere");
+    close_scene(&elsewhere, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
+    const BTBHGPUResult drawn = render_into(&elsewhere, elsewhere.picture, PICTURE_SIZE, &paving, true, &report);
+    device_bake(device, &baked, &users);
+    printf("the bake, a folder without production_post.vert, the call's from elsewhere: a lean frame: %d (%s); the "
+        "device baked %d\n", (int)drawn, report.message, (int)baked);
+    (void)fflush(stdout);
+    assert(drawn == BTBH_GPU_OK && baked && users == 1u);
+    close_window(&elsewhere);
+    set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
+    remove_folder(folder);
+    device_bake(device, &baked, &users);
+    assert(!baked);
+
+    /* A lean prewarm on a device without the array bakes it in its step (the lazy creation log keeps what frames make,
+       not a prewarm's: the runtimes' hook and the device say it), without a line (once a process); the frames after it
+       make none of the bake's objects. */
+    SmokeWindow warmed = open_window(device, "BTBH lean look smoke: a lean prewarm");
+    close_scene(&warmed, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
+    capture = capture_begin();
+    const uint32_t made = prewarm_lean(&warmed, &paving);
+    said = capture_end(&capture);
+    const uint32_t prewarm_baked = btbh_gpu_scene_lean_detail_runtimes(warmed.window);
+    device_bake(device, &baked, &users);
+    lazy_take(warmed.window, &lazy);
+    free(picture(&warmed, &paving, true));
+    free(picture(&warmed, &paving, true));
+    lazy_take(warmed.window, &lazy);
+    printf("the bake, a lean prewarm: made %u objects, holding runtimes %u, the device baked %d (%u bake lines); the "
+        "two frames after it made %u of the bake's objects among %u entries\n", made, prewarm_baked, (int)baked,
+        count_lines_with(said, "baked the lean surface detail"), lazy_bake_objects(&lazy, NULL), lazy.count);
+    (void)fflush(stdout);
+    assert(prewarm_baked == 2u && baked && users == 1u && lazy_bake_objects(&lazy, NULL) == 0u);
+    assert(count_lines_with(said, "baked the lean surface detail") == 0u);
+    SDL_free(said);
+    close_window(&warmed);
     close_window(&full);
+    device_bake(device, &baked, &users);
+    assert(!baked);
+}
+
+/* The bake once a device, through each kind of runtime: a scene with the patterns (paving, glass, ground and a facade)
+   presented in a window (its own runtime, the frame copied out), rendered into a target of the window's size (the
+   aside runtime) and through target view 1 (its own runtime): the same bytes, apart from the scene without its
+   patterns; one bake for all three (the present's lazy creation log has the bake's objects, the two renders' none, and
+   the device keeps one array, which each runtime holds: the hook), given back as each runtime goes. Each runtime first
+   draws the scene with the full shaders, so that the lean frame's log holds the lean objects alone (the window's log
+   keeps its last BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY entries). */
+static void runtimes_scene(const SmokeWindow *smoke, LookScene *scene, bool patterns) {
+    const float eye[3] = {3.0f, 4.0f, 7.0f};
+    const float centre[3] = {0.0f, 0.5f, 0.0f};
+    const SmokeCamera camera = look_at(eye, centre, 0.9f);
+    BTBHGPUSceneLighting lighting = f_lighting(1.0f, 0.6f);
+    apply_set(&lighting, SET_SPOT);
+    scene_begin(scene, &camera, &lighting);
+    static const float details[4][4] = {
+        {0.2f, 0.0f, 2.0f, 4.0f}, {0.2f, 0.0f, 1.0f, 5.0f}, {0.2f, 0.0f, 2.0f, 1.0f}, {0.2f, 0.0f, 2.0f, 3.0f},
+    };
+    const uint32_t surfaces[4] = {
+        scene_add(scene, smoke->cube, 0.0f, -0.05f, 0.0f, 12.0f, 0.1f, 12.0f, stone),
+        scene_add(scene, smoke->cube, -2.0f, 1.5f, -2.0f, 3.0f, 3.0f, 0.4f, slate),
+        scene_add(scene, smoke->cube, 2.5f, 0.1f, 1.5f, 2.0f, 0.2f, 2.0f, stone),
+        scene_add(scene, smoke->cube, 1.5f, 1.0f, -1.5f, 1.5f, 2.0f, 1.5f, stone),
+    };
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        if (patterns) {
+            memcpy(scene->batches[surfaces[index]].detail_parameters, details[index], sizeof(details[index]));
+        }
+    }
+    scene->post.tonemap_mode = BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
+}
+
+/* The scene presented in the window at 160 x 90 (its size), lean or full, its frame copied out into `copied` and read
+   back. */
+static uint8_t *runtime_present(SmokeWindow *smoke, BTBHGPUTexture *copied, const LookScene *scene, bool lean) {
+    BTBHGPUScenePost post = scene->post;
+    if (lean) {
+        post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    }
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_present_instances(
+        smoke->window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, 160u, 90u,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches, scene->count,
+        20u, 24u, 30u, 255u, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "present: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    BTBHGPUTextureReport texture_report;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, copied, &texture_report) == BTBH_GPU_OK);
+    return read_texture(smoke->window, copied);
+}
+
+/* The scene rendered into `target` at 160 x 90 (the window's size), lean or full, through `view` (NULL: the aside
+   runtime), and read back. */
+static uint8_t *runtime_picture(SmokeWindow *smoke, BTBHGPUTexture *target, const LookScene *scene,
+    const BTBHGPUSceneTargetView *view, bool lean) {
+    BTBHGPUScenePost post = scene->post;
+    if (lean) {
+        post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    }
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target_view(
+        smoke->window, target,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, 160u, 90u,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches,
+        scene->scene_visibility, scene->shadow_visibility, scene->count, 20u, 24u, 30u, 255u, view, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "render into a target (view %u): %s\n", view != NULL ? view->view_id : 0u, report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    return read_texture(smoke->window, target);
+}
+
+static void check_runtimes(BTBHGPUDevice *device) {
+    static LazyLog lazy;
+    bool baked = false;
+    uint32_t users = 0u;
+    device_bake(device, &baked, &users);
+    assert(!baked);
+    SmokeWindow smoke = open_window(device, "BTBH lean look smoke: the runtimes");
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *copied = btbh_gpu_window_render_target_create(
+        smoke.window, 160u, 90u, BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(
+        smoke.window, 160u, 90u, BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(copied != NULL && target != NULL);
+    LookScene scene;
+    runtimes_scene(&smoke, &scene, true);
+    BTBHGPUSceneTargetView view;
+    memset(&view, 0, sizeof(view));
+    view.view_id = 1u;
+    /* (The window's own runtime: a full present, then the lean one, which bakes.) */
+    free(runtime_present(&smoke, copied, &scene, false));
+    lazy_take(smoke.window, &lazy);
+    uint8_t *presented = runtime_present(&smoke, copied, &scene, true);
+    lazy_take(smoke.window, &lazy);
+    const uint32_t present_objects = lazy_bake_objects(&lazy, NULL);
+    const SDL_GPUTexture *array = device->lean_detail_texture;
+    /* (The aside runtime and target view 1's, each first full, then lean: they take the device's array.) */
+    free(runtime_picture(&smoke, target, &scene, NULL, false));
+    free(runtime_picture(&smoke, target, &scene, &view, false));
+    lazy_take(smoke.window, &lazy);
+    uint8_t *rendered = runtime_picture(&smoke, target, &scene, NULL, true);
+    uint8_t *viewed = runtime_picture(&smoke, target, &scene, &view, true);
+    lazy_take(smoke.window, &lazy);
+    const uint32_t render_objects = lazy_bake_objects(&lazy, NULL);
+    const uint32_t holding = btbh_gpu_scene_lean_detail_runtimes(smoke.window);
+    device_bake(device, &baked, &users);
+    LookScene plain;
+    runtimes_scene(&smoke, &plain, false);
+    uint8_t *unpatterned = runtime_picture(&smoke, target, &plain, NULL, true);
+    const Difference apart = difference_masked_count(rendered, unpatterned, NULL, 160u * 90u);
+    const Difference view_apart = difference_masked_count(viewed, presented, NULL, 160u * 90u);
+    const Difference target_apart = difference_masked_count(rendered, presented, NULL, 160u * 90u);
+    printf("the runtimes: a lean scene with the patterns presented in the window (its runtime), rendered into a target "
+        "(the aside runtime) and through target view 1: %u and %u of %u texels apart from the present; %u apart from "
+        "the scene without its patterns; the bake's objects: %u in the present's lazy log, %u in the two renders'; "
+        "holding runtimes %u, the device's users %u, its array the present's %d\n", target_apart.texels,
+        view_apart.texels, 160u * 90u, apart.texels, present_objects, render_objects, holding, users,
+        (int)(device->lean_detail_texture == array));
+    (void)fflush(stdout);
+    assert(target_apart.texels == 0u && view_apart.texels == 0u);
+    assert(memcmp(presented, rendered, 160u * 90u * 4u) == 0 && memcmp(presented, viewed, 160u * 90u * 4u) == 0);
+    assert(apart.texels >= 1000u);
+    /* (One bake: the array, its sampler, its pipeline and its fragment shader, once, in the present.) */
+    assert(present_objects >= 4u && render_objects == 0u && holding == 7u && baked && users == 3u);
+    assert(array != NULL && device->lean_detail_texture == array);
+    free(presented);
+    free(rendered);
+    free(viewed);
+    free(unpatterned);
+    /* (Each runtime gives the array back as it goes: the view's, then the window's two.) */
+    assert(btbh_gpu_window_scene_release_target_view(smoke.window, 1u) == BTBH_GPU_OK);
+    device_bake(device, &baked, &users);
+    assert(baked && users == 2u && btbh_gpu_scene_lean_detail_runtimes(smoke.window) == 3u);
+    btbh_gpu_texture_destroy(copied);
+    btbh_gpu_texture_destroy(target);
+    close_window(&smoke);
+    device_bake(device, &baked, &users);
+    printf("the runtimes: the view released, then the window: the device's users 2, then %u (baked %d)\n", users,
+        (int)baked);
+    (void)fflush(stdout);
+    assert(!baked && users == 0u);
 }
 
 /* ------------------------------------------------------------------------------------ the look, file by file */
@@ -1965,24 +2239,68 @@ static double tile_excess(const uint8_t *pixels, uint32_t pixels_per_cell, bool 
     return autocorrelation(pixels, across ? 0u : tile, across ? tile : 0u) - lattice;
 }
 
+/* The normalised autocorrelation of the slabs' own part of a big picture (its luminance less that of the joints alone,
+   the same scene at x 0) at a lag of (lx, lz) texels, as autocorrelation's. The joints, the same in every tile and
+   every block, leave it: what is left is the slabs' shades and relief and the broad stains, which a tile repeating
+   repeats at its lag whatever x is. */
+static double slab_autocorrelation(const uint8_t *pixels, const uint8_t *joints, uint32_t lx, uint32_t lz) {
+    static double residual[BIG_SIZE * BIG_SIZE];
+    const uint32_t count = BIG_SIZE * BIG_SIZE;
+    double sum = 0.0;
+    double squares = 0.0;
+    for (uint32_t index = 0u; index < count; ++index) {
+        const double y = ((double)pixels[index * 4u] + pixels[index * 4u + 1u] + pixels[index * 4u + 2u]) -
+            ((double)joints[index * 4u] + joints[index * 4u + 1u] + joints[index * 4u + 2u]);
+        residual[index] = y;
+        sum += y;
+        squares += y * y;
+    }
+    const double mean = sum / (double)count;
+    const double variance = squares / (double)count - mean * mean;
+    double structure = 0.0;
+    uint32_t pairs = 0u;
+    for (uint32_t z = 0u; z + lz < BIG_SIZE; ++z) {
+        for (uint32_t x = 0u; x + lx < BIG_SIZE; ++x) {
+            const double d = residual[z * BIG_SIZE + x] - residual[(z + lz) * BIG_SIZE + x + lx];
+            structure += d * d;
+            pairs += 1u;
+        }
+    }
+    return 1.0 - structure / (double)pairs / (2.0 * variance);
+}
+
+/* The tile's period (8 pixels a cell from cell 0: 64 x 64 cells, 8 x 8 blocks) at x 0.2 and at v2's 0.05: the
+   autocorrelation at the tile's lag (8 cells) above the lattice's own lags (tile_excess), and the slabs' own part's
+   autocorrelation at the tile's lag (slab_autocorrelation), along the rows and across them, each no more than the full
+   shader's and its margin. The first is the joints' lattice's at x 0.05 (the slabs' shades are a sixteenth of x 0.2's
+   there), so the second carries that x; one tile repeating puts it near 1. Every number is given before the asserts,
+   so that a mutant shows both x. */
 static void check_period(SmokeWindow *smoke) {
     static const float xs[2] = {0.2f, 0.05f};
+    double values[2][8];
     for (uint32_t index = 0u; index < 2u; ++index) {
         LookScene scene;
-        /* (8 pixels a cell from cell 0: 64 x 64 cells, 8 x 8 blocks, the slabs' shades at full strength.) */
+        paving_scene(smoke, 0.0f, 8.0f, 32.0f, &scene);
+        uint8_t *lean_joints = big_picture(smoke, &scene, true);
+        uint8_t *full_joints = big_picture(smoke, &scene, false);
         paving_scene(smoke, xs[index], 8.0f, 32.0f, &scene);
         uint8_t *lean = big_picture(smoke, &scene, true);
         uint8_t *full = big_picture(smoke, &scene, false);
-        const double lean_along = tile_excess(lean, 8u, false);
-        const double lean_across = tile_excess(lean, 8u, true);
-        const double full_along = tile_excess(full, 8u, false);
-        const double full_across = tile_excess(full, 8u, true);
-        printf("the paving's period, x %.2f, 8 pixels a cell: the autocorrelation at the tile's lag (8 cells, 4 of "
-            "v2's units) above the lattice's lags (2, 4, 6 cells), along the rows and across them: lean %+.3f, %+.3f; "
-            "the full shader %+.3f, %+.3f (lean at 8 cells %.3f along, %.3f across)\n", (double)xs[index], lean_along,
-            lean_across, full_along, full_across, autocorrelation(lean, 64u, 0u), autocorrelation(lean, 0u, 64u));
+        double *v = values[index];
+        v[0] = tile_excess(lean, 8u, false);
+        v[1] = tile_excess(lean, 8u, true);
+        v[2] = tile_excess(full, 8u, false);
+        v[3] = tile_excess(full, 8u, true);
+        v[4] = slab_autocorrelation(lean, lean_joints, 64u, 0u);
+        v[5] = slab_autocorrelation(lean, lean_joints, 0u, 64u);
+        v[6] = slab_autocorrelation(full, full_joints, 64u, 0u);
+        v[7] = slab_autocorrelation(full, full_joints, 0u, 64u);
+        printf("the paving's period, x %.2f, 8 pixels a cell, along the rows and across them: the autocorrelation at "
+            "the tile's lag (8 cells, 4 of v2's units) above the lattice's lags (2, 4, 6 cells): lean %+.3f, %+.3f; the "
+            "full shader %+.3f, %+.3f (lean at 8 cells %.3f along, %.3f across); the slabs' own part at 8 cells: lean "
+            "%+.3f, %+.3f; the full shader %+.3f, %+.3f\n", (double)xs[index], v[0], v[1], v[2], v[3],
+            autocorrelation(lean, 64u, 0u), autocorrelation(lean, 0u, 64u), v[4], v[5], v[6], v[7]);
         (void)fflush(stdout);
-        assert(lean_along <= full_along + PERIOD_MARGIN && lean_across <= full_across + PERIOD_MARGIN);
         char name[64];
         (void)snprintf(name, sizeof(name), "period-%u-lean", index);
         dump_sized(name, lean, BIG_SIZE);
@@ -1990,6 +2308,13 @@ static void check_period(SmokeWindow *smoke) {
         dump_sized(name, full, BIG_SIZE);
         free(lean);
         free(full);
+        free(lean_joints);
+        free(full_joints);
+    }
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const double *v = values[index];
+        assert(v[0] <= v[2] + PERIOD_MARGIN && v[1] <= v[3] + PERIOD_MARGIN);
+        assert(v[4] <= v[6] + PERIOD_SLAB_MARGIN && v[5] <= v[7] + PERIOD_SLAB_MARGIN);
     }
 }
 
@@ -2213,8 +2538,35 @@ static void check_share(BTBHGPUDevice *device) {
         free(plain[0]);
         free(plain[1]);
     }
+    /* The full shader with HBAO on, whose resolve takes the ambient from targets of its own (the dimmed ambient):
+       share 1 keeps 0.2 of the ambient in the shadow there too, and outside it the share-0 frame's bytes. (A lean frame
+       with HBAO degrades to _lean_unshadowed, decision 19: no occluder there.) */
+    {
+        static uint8_t hbao_inside[PICTURE_SIZE * PICTURE_SIZE];
+        LookScene scene;
+        uint8_t *hbao[2];
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            share_scene(&smoke, SET_SPOT, 0.0f, 0.0f, sun_only, index == 0u ? 0.0f : 1.0f, &scene);
+            scene.post.ssao_enabled = 2u;
+            scene.post.ssao_radius = 1.0f;
+            scene.post.ssao_intensity = 1.0f;
+            scene.post.ssao_power = 1.0f;
+            scene.post.ssao_bias = 0.02f;
+            hbao[index] = picture(&smoke, &scene, false);
+        }
+        const uint32_t count = shadow_inside(hbao[0], hbao[1], hbao_inside);
+        const double kept = mean_light(hbao[1], hbao[0], hbao_inside, true);
+        const Difference outside_apart = difference_masked(hbao[1], hbao[0], outside);
+        printf("the ambient share, the full shader with HBAO: %u texels inside the shadow keep %.3f of the ambient at "
+            "share 1 (0.2); outside it largest %d against share 0\n", count, kept, outside_apart.largest);
+        (void)fflush(stdout);
+        assert(count >= 150u && fabs(kept - 0.2) <= SHARE_RATIO && outside_apart.largest == 0);
+        free(hbao[0]);
+        free(hbao[1]);
+    }
     close_window(&smoke);
-    /* _lean and _lean_unshadowed draw no occluder share: the share changes nothing there. */
+    /* _lean and _lean_unshadowed draw no occluder share: the share changes nothing there (_lean's kaiju casts into the
+       sun's map, RFC 0022; _lean_unshadowed has no shadow at all), to the byte. */
     for (uint32_t set = SET_SUN; set <= SET_NONE; ++set) {
         SmokeWindow other = open_window(device, "BTBH lean look smoke: the ambient share elsewhere");
         LookScene scene;
@@ -2264,6 +2616,7 @@ int main(void) {
     /* (First: the bake's line is once a process.) */
     if (all || strcmp(only, "bake") == 0) {
         check_bake(device);
+        check_runtimes(device);
     }
     for (uint32_t set = 0u; set < SETS; ++set) {
         const bool look = all || strcmp(only, "look") == 0;
