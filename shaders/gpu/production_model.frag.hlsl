@@ -3361,10 +3361,14 @@ FragmentOutput shade_fragment(FragmentInput input)
     // with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY the occluder's share also takes that much of the ambient diffuse and
     // reflection, which keep 1 - share x it (at 0, all of them, as before). Without SUN_ONLY the share takes the
     // ambient whole with the sun and the fill below, and this is 1. (Arithmetic, no branch: the flag's bit as 0 or 1.)
+    // production_model_lean.frag draws no occluder share (spot_occluder is 0 there): the factor would be exactly 1, so
+    // it is left out of that file.
+#if !BTBH_LEAN || BTBH_LEAN_SPOT_ONLY
     const float spot_occluder_ambient_keep = 1.0f - spot_occluder *
         (secondary_directional_shadow_controls.w * (float)(spot_occluder_mode() & 1u));
     ambient_diffuse_lighting *= spot_occluder_ambient_keep;
     ambient_specular_lighting *= spot_occluder_ambient_keep;
+#endif
 #else
     const float spot_shadow_visibility = 1.0f;
     const float spot_occluder = 0.0f;
