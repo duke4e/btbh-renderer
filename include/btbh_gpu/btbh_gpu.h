@@ -2231,7 +2231,7 @@ enum {
      *   The bake: 3 layers of 512 x 512 RGBA8 with their mips, 4,194,300 bytes of video memory per window runtime that
      *   draws lean (a render into a target has its own), drawn on the GPU (30 draws, waited for) by the runtime's first
      *   lean pipeline: the first lean frame's or a lean prewarm's, so prewarm the lean tier at load to bake there.
-     *   Measured: 2-14 ms on an RTX 3070 Ti with the driver's pipeline cache warm, 65-115 ms cold (most of it the
+     *   Measured: 1-14 ms on an RTX 3070 Ti with the driver's pipeline cache warm, 66-114 ms cold (most of it the
      *   pipeline's compile), and 254-289 ms on v2's Adreno 650 (Round 7). The first bake in a process says on stdout
      *   what it baked (layers, size, bytes, milliseconds). It is released with the scene. A host that never sets the
      *   flag bakes nothing, makes no bake pipeline and opens no bake shader.

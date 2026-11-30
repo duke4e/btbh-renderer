@@ -1,9 +1,10 @@
 # RFC 0022: A lean scene shader tier for phones and Low
 
 - **Status:** Phase 1 implemented in v0.24.0 (2026-11-30): (f) with one target is Be The Bullet Hell v2's phone Low.
-  Round 6 (the L2 ambient, an L1 reflection, wetness, ripples, the patterns' palette and the street lamps) is measured
-  for 0.25.0 on `diag/lean-round6`. Accepted (2026-11-30): v2 answered all 17 questions ("Decisions (v2, 2026-11-30)" at
-  the end). Round 5 ran on diag `f5d0b855` ("Round 5 results"). Both options meet the 33 ms frame with the phone post:
+  Phase 2, the lean look, built for 0.25.0 on `feature/0.25.0-lean-look` ("Phase 2 (0.25.0)", at the end): Round 6's
+  step 5 with Round 7's baked surface detail, the paving's grid broken by block, `spot_occluder_ambient_share`.
+  Accepted (2026-11-30): v2 answered all 17 questions ("Decisions (v2, 2026-11-30)" at the end). Round 5 ran on
+  diag `f5d0b855` ("Round 5 results"). Both options meet the 33 ms frame with the phone post:
   - (f) with one target, the kaiju's own map alone: 28-29 ms;
   - B, the unshadowed file with a kaiju blob: 29-30 ms.
 
@@ -1256,3 +1257,171 @@ the build departs from the text above, or settles what it left open, and why:
       `__APPLE__`; identity again (the ten runs): 421 images each, 0 px different, 0 run-verify mismatches, no line
       with `tier=lean`; the views smoke in the four modes; the shaders as after item 15 (330 of 333 as 0.23.0's, the
       lean files 2b2334bd's).
+
+## Phase 2 (0.25.0)
+
+Phase 1 left the lean files with an L1 ambient, dry, and without the surface patterns. On the phone, v2 found the
+ground warmer and plainer than the full shaders' and dusk orange, the storm dry, and glass about twice as bright (the
+lean files skipped `apply_surface_detail`, so glass lost its x 0.5 diffuse and its frames). Phase 2 measured what
+comes back at what cost, in two diagnostic rounds on `_lean_spot` (phone Low's file), and builds v2's pick into all
+three lean files, with v2's two asks after it. Built on `feature/0.25.0-lean-look`, from master `e5a23bcf` (v0.24.0
+and CONSUMERS).
+
+### Round 6 (`diag/lean-round6`, `7e08b9e4`)
+
+Six `_lean_spot` variants, each a part of the full shader more (`BTBH_LEAN_R6` 1-6), swapped in by
+`BTBH_GPU_DIAG_MODEL_FS=lean_spot_r6_<n>`:
+
+| Step | Adds | Function instructions (SPIR-V; `_lean_spot` 1,265) | Phone, hot: Δ main by day / wet night; registers |
+| --- | --- | --- | --- |
+| 1 | the L2 ambient (all nine SH coefficients, diffuse) | 1,303 | +0.0; 13 |
+| 2 | 1 + an L1 SH reflection times the specular occlusion | 1,343 | +0.9; 15 |
+| 3 | 2 + the wetness's darkening and gloss | 1,532 | +2.0 / +2.1; 15 |
+| 4 | 3 + the rain's ripples | 1,900 | +5.1 / +6.8; **17** |
+| 5 | 3 + the patterns' mean albedo (a closed form at the pixel's footprint) | 1,703 | +2.6 / +2.3; 15 |
+| 6 | 5 + the street lamps | 1,859 | +3.1 / +6.6; 15 |
+
+On the Windows desktop each step was within 0 levels of the full shader's own term (step 5's means within 1.5 levels).
+On the phone (v2 and the Mac, Xiaomi 12X, hot, 41-44 °C, against 22.6 ms by day and 23.2-23.5 at a wet night) the
+cold compiles were 88-143 ms. Step 4 failed v2's bar on registers (17 against 16) and cost; step 6 on cost (the lamps
++4.3 ms at a wet night). Dusk's orange went with step 2's reflection, the storm's sheen came back with step 3, and
+glass came closer to the full shaders' with step 5.
+
+### Round 7 (`diag/lean-round7`, `512ad945`)
+
+Step 5 with its palette replaced by the surface detail baked at load: three layers of 512 x 512 RGBA8 with their mips
+(4,194,300 bytes), drawn on the GPU by `production_detail_bake.frag` from the full shader's own pattern functions (moved
+verbatim to `production_surface_detail.hlsli`), each level at its own footprint, so a trilinear sample is the full
+shader's pattern averaged over the pixel. The tints are stored as their coefficients in x, so filtering them is exact.
+On the desktop the close-ups were within 1-6 levels of the full shader (step 5: 4-35), the means within 0.07-1.68
+levels, and the glass's shimmer fell by 45 % and the paving's by 20 %. On the phone (hot): +1.2 ms main over step 5 (4x
+anisotropic +1.8), 15 full and 25 half registers, 1,755 instructions, a cold compile of 147 / 136 ms (median / least),
+and a bake of 254-289 ms. No glass weave at a distance, the paving still frame to frame; aniso gained little.
+
+### Decisions (v2, 2026-11-30, after Rounds 6 and 7)
+
+20. **The lean look for 0.25.0 is Round 6's step 5 with Round 7's bake, trilinear:** the L2 ambient (diffuse), the L1
+    SH reflection with the specular occlusion, the wetness's darkening and gloss, and the surface detail from the baked
+    array, sampled trilinear. No ripples and no lamps (steps 4 and 6). All three lean files take it, so the look
+    stays alike where v2 draws `_lean_unshadowed` (the v1 cards' arena previews) and `_lean`. The phone guard measures
+    all three; only `_lean_spot`'s numbers come from the rounds.
+21. **The bake is production.** The renderer bakes the array the first time a lean frame or prewarm makes a lean
+    pipeline in a window runtime, binds it after the dig mask, and releases it with the runtime. A host that never
+    sets the bit bakes nothing, makes no bake pipeline and opens no bake shader. The first bake in a process says on
+    stdout what it baked. A missing bake shader fails the lean frame with `BTBH_GPU_INVALID_ARGUMENT` naming it, as a
+    missing lean file does.
+22. **v2's ask 1: break the paving's grid.** At a distance the paving's tile (8 x 8 cells, every 4 of v2's units) read
+    as a regular grid across plazas and wide streets. The tile's sampling varies per block, a hash of the block picking
+    the transform, with no extra layer or fetch and the cold compile kept flat. Block borders must fall on joints (no
+    slab cut), and the level comes from the continuous position (no coarse level at a border).
+23. **v2's ask 2: a partial ambient share for the kaiju's occluder** (Round 6 found the kaiju's night shadow losing
+    contrast once the ambient came back: `SUN_ONLY` takes the sun alone, which is weak at night). A new float in the
+    scene lighting, `spot_occluder_ambient_share` (0 to 1): with `BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY` the occluder's
+    share also takes that much of the ambient diffuse and reflection; without it everything dims fully, as before.
+    In the full shaders and the lean files; 0 draws as before, to the byte. v2 sets about 0.5-0.6 at night and in
+    storms, 0.1-0.2 by day.
+24. **The airborne kaiju:** a full ambient share throws a hard silhouette along the light, detached from the body, when
+    the kaiju leaps. The host fades `spot_occluder_ambient_share` with the occluder's height above the ground, which
+    it knows; the lean files then need no depth read and no sampler. v2: share x (1 - height / the leap's peak),
+    clamped.
+25. **Two small items from v2:** a frozen frame's cost line (`present_frozen` with a fresh scene in v2) says
+    `tier=lean` when its scene drew lean; the lazy creation log's printed `prewarm=` becomes `prewarm_covers=` (it
+    read as "made by a prewarm"; it means a prewarm would have made it).
+
+### Phase 2 as built (`feature/0.25.0-lean-look`)
+
+Where the build departs from the decisions above, or settles what they left open, and why:
+
+1. **One look for the three files.** The look's code sits in `model.frag` where the cuts were, under `BTBH_LEAN`, with
+   no switch of its own: the ambient block (the full shader's `evaluate_irradiance_sh`, and the L1 reflection with
+   `specular_occlusion`, as Round 6's step 2), `apply_surface_wetness` without its lean cut, and
+   `btbh_lean_surface_detail` (Round 7's `btbh_r7_baked_detail`) after `apply_surface` in the lean branch. Compiled
+   without the paving's blocks and the share, `_lean_spot` has r7's function code, instruction for instruction
+   (1,798): only names and bindings differ.
+2. **The resources:** the baked array (`Texture2DArray`) and its sampler after the dig mask: slot 7 in `_lean` and
+   `_lean_spot` (8 samplers), 6 in `_lean_unshadowed` (7). The pipelines take the counts
+   (`btbh_gpu_scene_lean_sampler_count`), and every lean batch binds the runtime's array.
+3. **The bake** (`btbh_gpu_scene_lean_detail_bake`) is Round 7's, without its switch: called by
+   `btbh_gpu_scene_ensure_model_pipeline` before the runtime's first lean pipeline (a frame's or a prewarm's), its
+   shaders beside the lean file (`production_detail_bake.frag` and the post's `production_post.vert`), 30 draws in a
+   command buffer of its own that it waits for, the array and a trilinear, repeat-wrapped sampler kept in the runtime
+   and released with it. The once-a-process line is an atomic flag. Until the runtime has baked, the frame's lean
+   check (`btbh_gpu_scene_check_lean_shader`) reads both shaders through the runtime's shader-check cache and fails
+   the frame, naming the missing one; once baked it reads neither.
+4. **The paving's blocks** (`btbh_lean_paving_sample`): the running bond's symmetries are the translations by
+   (dx, dy) cells with dx and dy of the same parity, the mirror along the rows (x to -x, with an even shift), and the
+   mirror across them (the rows' order reversed, with an odd shift); a quarter turn isn't one, since the slabs are 2 x
+   1 along the rows. A straight border across the rows cuts every other row's slabs (an odd row's slabs straddle
+   x = 8k), so a block is the tile's 32 whole slabs: its odd rows start a cell to the left. Seven bits of a hash of the
+   block (three integer multiplies, `btbh_detail_hash`'s first steps; 0 for block (0, 0), which draws the tile as baked)
+   pick the mirrors (2), the row offset (0-7) and the cell offset (0-7, its parity set by the row offset and the
+   mirror across): 128 transforms. Every one maps the bond onto itself, so the joints stay the world's and no slab is
+   cut at a border; the slabs' shades and the relief's grain are the tile's, in another order. Applied to the cell
+   position less the block's origin (precision far from the origin).
+5. **The paving's level:** `SampleLevel` with the level the sampler would take at the untransformed position:
+   `0.5 log2(max(|dxz|², |dyz|²) (64 z)²)` plus the texture LOD bias, from the position derivatives `shade_fragment`
+   takes already (so no derivative instruction is added). The mirrors and offsets don't change it, so a quad across a
+   border takes the level its neighbours take. `SampleGrad` was the other way; Adreno's explicit-gradient sampling is
+   reported slow (Round 7's decision 10), and an ALU level costs a few instructions. The other patterns keep Round 7's
+   `SampleBias`.
+6. **The share's place:** the float that was `ibl_reserved[0]` (byte 364), the IBL block's last reserved float, as
+   `surface_wetness` and `window_glow` took that block's floats before (since 0.10.0 the lighting's free bytes went the
+   same way: `particle_shadow`, `spot_occluder_flags`); the struct keeps its 3,340 bytes. Validated as
+   `spot_occluder_shadow_strength` is (finite, 0 to 1), read per view, written to the fragment block's
+   `secondary_directional_shadow_controls.w`, which was 0, beside the occluder's flags in `.z`.
+7. **The share in the shader:** right after the occluder's share, `ambient_diffuse_lighting` and
+   `ambient_specular_lighting` take `1 - share x spot_occluder_ambient_share` with `SUN_ONLY` (1 without it), before
+   they make the lighting; the `SUN_ONLY` and plain paths below are as before. At 0 the factor is exactly 1, so the
+   frame is 0.24.0's to the byte. The ambient's targets (HBAO's and the reflections' resolve) take the dimmed values, so
+   their resolve dims what the colour dims. In the files without the shadow block (the unshadowed full shaders,
+   `_lean_unshadowed`) and in `_lean` (no occluder) it compiles to nothing.
+8. **The frozen frame:** `btbh_gpu_window_capture_pending_scene_texture` submits the scene outside the canvas but
+   leaves it the window's pending frame, whose line the canvas prints; it now keeps the frame's tier across the cost
+   state it drops. `btbh_gpu_window_copy_pending_scene_texture` takes the scene from the canvas, and its canvas-only
+   line still says nothing (0.24.0's L1).
+9. **`prewarm_covers=`** in the lazy creation log's SDL_Log line and the stage bench's `STAGE lazy` line; the earlier
+   CHANGELOG entries keep the key they shipped with.
+10. **The Swift layer** takes no new property: it doesn't expose `spot_occluder_flags`, so a Swift host's occluder
+    never has `SUN_ONLY` and the share would do nothing. Its lighting starts zeroed, so the share is 0.
+11. **Tests:** the lean look has a smoke of its own (`btbh_gpu_scene_lean_look_smoke`), carrying Round 6's and 7's
+    checks into production with the three files, the blocks and the share. The lean smoke's L1 check retires (L2 takes
+    its place), its degrades follow the look, and its cost-log run checks the frozen frame. Each new paving and share
+    check, and the frozen frame's, fails on a mutant (item 12). Two of them came from mutants that passed at first:
+    the seams' views sit a pixel off the cells (aligned, the borders ran between 2 x 2 quads, and a level taken from
+    the transformed position's own derivatives drew the same), and since a border across a slab moves no joint, a
+    whole-slab check compares each slab's two halves (straight borders had passed the joints-alone check).
+
+12. **Measured** (Windows, Vulkan, RTX 3070 Ti; the CHANGELOG's 0.25.0 block has the details):
+    - **Checks:** `check.ps1` 64/64 (114 shaders), the Swift suite 306 tests (2 skipped, 0 failures), clang clean
+      natively and as `__APPLE__`; identity against 0.24.0 in the ten runs (the four modes, through `present_views`,
+      with the cost log): 421 images each, 0 px different, 0 run-verify mismatches, no `tier=lean` and no bake; the
+      views smoke in the four modes. 311 of the 339 shader files are 0.24.0's bytes (the 28 others: FSR 3's three MSL
+      files, the eight full shaders with the shadow block for the share, the three lean files), and `_lean_spot`
+      compiled without the blocks and the share is r7's code.
+    - **The bake:** 1.2-14 ms with the driver's pipeline cache warm, 66-114 ms cold (Round 7's phone: 254-289 ms).
+    - **The look against the full shaders** (the look smoke), in each of the three files: the L2 ambient at six
+      normals, the L1 reflection and the wet and dry ground 0 levels apart; the rain not drawn; the wet paving darker
+      and its highlight 160 levels above the median against 116 dry (the full shader's 160 and 121); the bake up close
+      within Round 7's bounds (1-11 levels near the origin); in `_lean_spot` the means over large surfaces 0.00-1.68
+      levels apart, and the shimmer below the full shader's (glass -45 %, paving -10 %).
+    - **The paving's blocks:** with the joints alone (x 0, a pixel off the cells so that the borders cross 2 x 2
+      quads) the lean frame is within 1-3 levels of the full shader at 64, 16 and 4 pixels a cell, and its texels on
+      the blocks' borders are no further from it than the others (mean 0.000-0.139 against 0.008-0.433). Each slab's
+      two halves are as alike as the full shader's (the largest step 8.7 levels against 10.7). The tile's period: the
+      autocorrelation at 8 cells (4 of v2's units) stands -0.009 to +0.013 above the lattice's own lags, as the full
+      shader's (-0.005 to +0.003), where Round 7's sampling stood +0.148 to +0.188 (the grid v2 saw). Mutants fail
+      these checks: no blocks (the period), straight borders (whole slabs: 133.5), a broken offset parity and a level
+      from the transformed position's own derivatives (the seams: 27 and 26.5 levels).
+    - **The ambient share:** the full shader and `_lean_spot` alike keep 0.600 and 0.200 of the ambient in the
+      shadow at 0.5 and 1 (the occluder's share 0.8), touch nothing outside it, take the ambient alone with the sun
+      on, change nothing without `SUN_ONLY`, and leave the fill out (share 1 with `SUN_ONLY` brighter than without it
+      by the fill's 0.8). `_lean` and `_lean_unshadowed`: no change.
+    - **Sizes** (`_lean_spot`): r7's 1,798 function instructions, 1,863 built (+57 the blocks, +8 the share); `_lean`
+      2,409 and `_lean_unshadowed` 1,751 (from 1,814 and 1,158); the full shaders with the shadow block +8 each (the
+      share), the others unchanged. No sample, loop or branch added past r7's.
+    - **The cost** (the frame bench's `main_ms`, the Deck preset, `_lean`, against 0.24.0's lean files in the same
+      process): +0.002 to +0.003 ms on the bench's own scene, which draws no baked pattern, and +0.018 to +0.021 ms
+      (about 2.5 %) with v2's glass and wet paving. The phone's is Round 7's +1.2 ms main over step 5.
+13. **Not measured here:** the phone (the guard: the frame, main, registers and cold compile of all three lean files,
+    the full shaders' 36 / 38 registers with the share 0, the bake's time on the stdout line, and captures of the
+    paving at a distance and the kaiju's night shadow with the share) and Metal (the Mac's `check.sh`).

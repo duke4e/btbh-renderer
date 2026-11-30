@@ -6,6 +6,248 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.25.0: the lean look (RFC 0022 phase 2)
+
+On `feature/0.25.0-lean-look` (from master `e5a23bcf`: v0.24.0 and CONSUMERS), for Be The Bullet Hell v2 on Android.
+v2 measured two diagnostic rounds on its Xiaomi 12X (Round 6, `diag/lean-round6`; Round 7, `diag/lean-round7`) and
+picked Round 6's step 5 with Round 7's baked surface detail, trilinear, for phone Low (RFC 0022, decision 20). The
+three lean files now draw the full shaders' L2 ambient, an L1 reflection, the wetness and the surface patterns' albedo
+from an array the renderer bakes at load, the paving's tile varied block by block (v2's ask 1). A new lighting float,
+`spot_occluder_ambient_share`, lets the kaiju's `SUN_ONLY` shadow take part of the ambient too (v2's ask 2). A frame
+without the lean bit and with the share 0 draws as 0.24.0's.
+
+Hosts:
+- **Shaders:** rebuild them. One new file, `production_detail_bake.frag` (114 shaders); the three lean files change
+  (8, 8 and 7 samplers: the baked array after the dig mask). Ship the new file beside the lean files: check that
+  the host's shader list, `game.tar` and the iOS metallib take it. A lean frame needs it (and `production_post.vert`,
+  which every host ships) until its runtime has baked.
+- **The bake:** 4,194,300 bytes of video memory per window runtime that draws lean, drawn on the GPU by the first lean
+  frame or prewarm. Prewarm the lean tier at load (v2 does) so the bake happens there: 254-289 ms on v2's Adreno 650
+  in Round 7, 1-14 ms on the desktop (66-114 ms with the driver's pipeline cache cold). It says one line on stdout,
+  once a process.
+- **The ambient share** (`BTBHGPUSceneLighting.spot_occluder_ambient_share`, the old `ibl_reserved[0]`: the struct
+  keeps its 3,340 bytes and every field its place): set it with `SUN_ONLY`, about 0.5-0.6 at night and in storms and
+  0.1-0.2 by day (v2), and fade it with the occluder's height above the ground (in a leap a full share throws a hard
+  silhouette detached from the body). 0 draws as before. A host that left garbage in `ibl_reserved` must zero it: a
+  value that isn't finite or lies outside 0 to 1 now fails the present.
+- **Rust bindings:** regenerate for `spot_occluder_ambient_share` (in place of `ibl_reserved`) and
+  `BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE`. A struct literal that named `ibl_reserved` names the share.
+- **The lazy creation log's line** (`BTBH_GPU_LOG_LAZY_CREATION=1`) prints `prewarm_covers=` where it printed
+  `prewarm=`; a tool that reads the line reads the new key.
+
+#### Added
+- **The lean look** (`production_model_lean.frag`, `_lean_spot` and `_lean_unshadowed`, all three alike):
+  - with image-based lighting on, the full shaders' ambient from all nine `irradiance_sh` coefficients (diffuse), and
+    a reflection from the first four at the reflected view, clamped at 0 as the ambient is, times the specular
+    occlusion (no procedural sky: the full shaders blend the sky in by the roughness). `ambient_color` with it off, as
+    before;
+  - the surface wetness (`surface_wetness`): the ground and paving darker and glossy in puddles, the facades' steep
+    faces darker and semi-gloss, as the full shaders;
+  - the surface patterns' albedo (ground, grass, facade, paving, glass, the facade's weather): grain, stains, slabs,
+    joints, panes and frames, from the baked array (below), sampled trilinear, so they fade with distance as the full
+    shaders' do; glass keeps its half diffuse and its frames;
+  - the paving's tile varied block by block (v2's ask 1): a block is the tile's 32 whole slabs, 8 rows of 4, its odd
+    rows a cell to the left, so its borders run along the joints. A hash of the block (three integer multiplies; block
+    (0, 0) draws the tile as baked) picks one of the running bond's own symmetries: a mirror along the rows, one across
+    them, and an offset of whole rows and cells whose parities keep the half-slab step. Each maps every slab onto a
+    whole slab and every joint onto a joint, so no slab is cut at a border. A quarter turn isn't one (it would stand
+    the slabs across the rows) and isn't used. The level is taken from the continuous position's derivatives (the
+    ones the shader already takes) through `SampleLevel`, so a quad across a border takes no coarse level; no extra
+    layer, fetch or derivative.
+- **`production_detail_bake.frag`** (new): bakes the procedural surface detail into the lean files' array, from the
+  full shaders' own pattern functions (`btbh_paving_slab` and `btbh_glass_pane`, moved verbatim to
+  `production_surface_detail.hlsli`) and their noise with its lattice wrapped to tile: three layers of 512 x 512
+  RGBA8 (the grain and the glass's panes; the paving's tint as its coefficients in x, so filtering it is exact; the
+  stains and the grass's drift), each of the ten levels drawn at its own footprint (the joints, frames and octaves
+  widen and fade as the full shaders' do there), 4 x 4 points a texel above level 0.
+- **The bake:** the first lean pipeline a window runtime makes (a lean frame's or a lean prewarm's) bakes the array
+  there: 30 draws (each level of each layer, with `production_post.vert`'s triangle) in a command buffer of its own
+  that it waits for. The runtime binds it to every lean batch after the dig mask (sampler slot 7, or 6 in
+  `_lean_unshadowed`) and releases it with the scene. 4,194,300 bytes a runtime; a render into a target has its own
+  runtime, and so its own copy. The first bake in a process says on stdout: `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS:
+  baked the lean surface detail: 3 layers of 512 x 512 RGBA8, 10 mips each, 4194300 bytes (4.19 MB), in <t> ms
+  (shaders, pipeline, array and sampler <a> ms; the GPU's 30 draws, waited for, <b> ms); sampled trilinear (said once
+  a process)`. A host that never sets the lean bit bakes nothing, makes no bake pipeline and opens no bake shader.
+- **`BTBHGPUSceneLighting.spot_occluder_ambient_share`** (v2's ask 2; byte 364, the old `ibl_reserved[0]`): 0 to 1.
+  With `BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY` the occluder's share (`spot_occluder_shadow_strength` where the spot's
+  map shadows fully) also takes that much of the ambient diffuse and reflection: they keep 1 - share x it, and the
+  fill stays out. 0 is `SUN_ONLY` as before (the sun alone). Without `SUN_ONLY` the occluder takes the sun, the fill
+  and the ambient whole, as before, and the share is ignored. The full scene shaders with the spot's shadow
+  (`production_model*.frag` with the shadow block) and `_lean_spot` read it; `_lean` and `_lean_unshadowed` draw no
+  occluder shadow, so it changes nothing there. Per view (`BTBHGPUSceneView.lighting`), in the fragment block's
+  `secondary_directional_shadow_controls.w`, beside the occluder's flags. The ambient's targets for HBAO and the
+  reflections take the dimmed ambient, so their resolve dims what the colour dims. Not finite, below 0 or above 1
+  fails the present with `BTBH_GPU_INVALID_ARGUMENT`; a renderer before 0.25.0 ignores it (it was reserved, never
+  read). The host fades it with the occluder's height above the ground: in a leap a full share throws a hard
+  silhouette along the light, detached from the body (v2: the share times 1 - the kaiju's height over its leap's
+  peak).
+- `BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE` (since 0.25.0).
+- **Tests:** `btbh_gpu_scene_lean_look_smoke` (new; in `check.ps1` and `check.sh`; `BTBH_LEAN_LOOK_SMOKE_DUMP`
+  writes its pictures):
+  - the bake: none on a window that never sets the bit (its lazy creation log, the runtimes' hook, stdout); the first
+    lean frame bakes and says so once; the frames after it and another window's bake say nothing; a lean prewarm
+    bakes in its step, its frames after don't; without the bake shader a lean frame on a window that hasn't baked
+    fails naming it, a full frame draws, and a window that has baked draws lean;
+  - in each lean file, against the full shaders: the L2 ambient at six normals (where the L1 reflection clamps to 0),
+    the L1 reflection on a rough cube from two corners at occlusion 1 and 0.5, a smooth metal cube lit by its
+    reflection alone, the ground dry and wet, the paving's wetness darker and glossier, the rain not drawn, and the
+    bake up close (Round 7's close-ups);
+  - in `_lean_spot`: the means over large surfaces at 16 places, the shimmer under a sub-pixel jitter, the paving's
+    blocks (seams: its joints alone at 64, 16 and 4 pixels a cell against the full shader, a pixel off the cells so
+    that the borders cross 2 x 2 quads, on the borders as elsewhere; whole slabs: each slab's two halves as alike as
+    the full shader's; the tile's period: the autocorrelation at its 4-unit lag no higher above the lattice's own
+    lags than the full shader's), and the ambient share (0.5 and 1 keep 0.6 and 0.2 of the ambient in the shadow,
+    nothing outside it; with the sun, only the ambient taken; without `SUN_ONLY` nothing; share 1 with and without
+    `SUN_ONLY` alike without the fill, apart by the fill's 0.8 with it), and the share changes nothing in `_lean` and
+    `_lean_unshadowed`.
+
+  `btbh_gpu_scene_lean_smoke`: its L1 check retired (the look smoke's L2 takes its place); the degrades now the
+  patterns' bump, the rain on wet ground, the lit windows and the lamp lens's glow (the patterns and the wetness are
+  drawn); and in its `_cost_log` run a frozen frame (below). `btbh_gpu_phase2_shader_test`: the lean files' 8, 8 and 7
+  samplers. `btbh_gpu_scene_order_test`: the share's place (364, the old `ibl_reserved[0]`) and the struct's 3,340
+  bytes. `btbh_gpu_scene_blend_test`: the share's validation (0 to 1 accepted with any flags; below 0, above 1 and
+  not finite refused).
+
+#### Changed
+- **The three lean files** draw the look above where 0.24.0's drew an L1 ambient alone, dry and without the patterns.
+  They bind one more sampler (8, 8 and 7): a renderer before 0.25.0 can't draw them, nor 0.25.0 the old ones' look.
+- **The full scene shaders with the spot's shadow** (`production_model.frag`, `_2d_shadows`, `_rc`, `_rc_2d_shadows`
+  and the four `production_model_cover*` siblings with it) read the ambient share: their SPIR-V and MSL change (their
+  reflection doesn't), and with the share 0 they draw as before, to the byte (the identity runs below). The four
+  unshadowed ones have no occluder and don't change.
+- **The cost log:** a frozen frame's line (the scene presented, then captured with
+  `btbh_gpu_window_capture_pending_scene_texture`, then the canvas: v2's `present_frozen` with a fresh scene) says
+  `tier=lean` when the scene drew lean. The capture submits the scene outside the canvas, which dropped the tag; the
+  scene stays the window's pending frame, whose line the canvas prints, so it keeps it now. A frame copied out with
+  `btbh_gpu_window_copy_pending_scene_texture` (which takes the scene from the canvas) and a canvas-only frame still
+  say nothing.
+- **The lazy creation log's line** (`BTBH_GPU_LOG_LAZY_CREATION=1`): `prewarm_covers=` in place of `prewarm=`, the
+  entry's field (a prewarm would have made it), which read as "made by a prewarm"; the frame bench's `STAGE lazy`
+  line likewise. The header names the line's fields.
+- **`production_surface_detail.hlsli`** (new include): `btbh_paving_slab`, the lamp lens's gain, the light factor, the
+  glass's constants and `btbh_glass_pane`, moved verbatim out of `production_model.frag.hlsl` for the bake to share.
+  Every shader that includes them compiles to the same bytes.
+
+#### Unchanged
+- **Without the lean bit, and with the share 0, every frame is 0.24.0's** (identity: below). The struct keeps its
+  3,340 bytes and every field its place; the fragment block keeps its layout (the share takes a component that was 0).
+- **No other shader changes a byte** (below).
+- **A host that never sets the lean bit** allocates no lean set and no bake, and opens no lean or bake shader.
+
+#### Known
+- **The phone hasn't run these files.** `_lean_spot` is Round 7's r7, which the phone measured, plus the paving's
+  blocks (57 SPIR-V function instructions) and the ambient share (8); `_lean` and `_lean_unshadowed` take the look
+  for the first time and weren't in the rounds. The phone guard measures all three: the frame, main, registers and
+  the cold compile (r7: 147 / 136 ms against v2's bar of about 0.15 s), and the full shaders' 36 (cover 38)
+  registers with the share 0, since their bytes changed.
+- **Not in the lean look:** the bump (wet bevels don't glint), the rain's ripples, the street lamps, the glass's lit
+  windows at night and the lamp lens's glow; 4x anisotropic filtering (Round 7: little gain, darker far paving).
+- **The grain's and the glass's tiles still repeat** every 8 cells and 8 panes (v2 saw no weave in Round 7's captures);
+  only the paving varies by block.
+- **The paving's blocks:** a block's slabs keep the tile's shades and relief in another order, so the relief's grain
+  changes at a border (on a joint, where the joint's dirt hides most of it), and the paving's shimmer under a
+  sub-pixel jitter rises from 0.75 to 0.82 levels a texel (the full shader's 0.92). The 128 transforms are mirrors
+  and whole-slab offsets: a quarter turn isn't one of the running bond's symmetries.
+- **A glass building's corner:** a quad across two faces takes a coarse level, a pixel-wide line of the tile's mean
+  (Round 7).
+- **The bake is per window runtime:** each that draws lean holds its own 4.19 MB (a render into a target has its own).
+- **The ambient share and the cascades:** cascades that aren't additive light the surface with their own field, which
+  the occluder takes whole, as before (`SUN_ONLY` doesn't apply there either).
+- **`_lean` and `_lean_unshadowed` draw no occluder shadow** (RFC 0022: `_lean`'s kaiju casts into the sun's map), so
+  the share has nothing to dim there.
+- **Not run here:** Metal (macOS, iOS) and the phone.
+
+
+#### Measured
+On `feature/0.25.0-lean-look` (Windows, Vulkan, RTX 3070 Ti):
+- **Checks:** `check.ps1` 64/64 (the look smoke new; 114 shaders, SPIR-V and MSL; the headers C11 and C++17), the
+  Swift suite 306 tests (2 skipped, 0 failures); clang 19.1.5 `-Wall -Wextra -Wpedantic -Werror`, natively and as
+  `__APPLE__`, on the eight touched C files (the scene and the device, the look smoke, the lean smoke, the blend,
+  order and phase 2 shader tests, the stage bench): clean.
+- **Identity against 0.24.0** (the reference images 0.16.0's build drew, which 0.24.0 matched): the image smokes in the
+  four modes (plain, shared meshes, no runs, runs verified), the same four through `present_views`, and plain and
+  verify with the cost log and its pass frames: 421 images each, 0 px different, 0 run-verify mismatches. No cost
+  line says `tier=lean`, and no process baked (no bake line). The views smoke passes in the four modes.
+- **Shader bytes against 0.24.0** (`%LOCALAPPDATA%\btbh-wt-round6`'s production outputs, which are 0.24.0's): 339
+  common files, 311 the same. The 28 that differ: FSR 3's three MSL files (they differ from build to build); the eight
+  full scene shaders with the shadow block (`production_model.frag`, `_2d_shadows`, `_rc`, `_rc_2d_shadows`,
+  `production_model_cover.frag`, `_cover_2d_shadows`, `_cover_rc`, `_cover_rc_2d_shadows`), SPIR-V and MSL, for the
+  share (their reflection is the same); the three lean files (SPIR-V, MSL and reflection). New:
+  `production_detail_bake.frag` (three files). The four unshadowed full shaders and every other shader: the same.
+- **Against Round 7:** compiled without the paving's blocks and the share, `_lean_spot` is r7's code: the same 1,798
+  function instructions, and with the ids taken out the same text, declarations included (the array's two names
+  mapped).
+- **Sizes** (SPIR-V words / function instructions; comparison and plain samples):
+
+  | File | v0.24.0 | Round 7 (r7) | 0.25.0 | 0.25.0 without the blocks and the share | Comparison / plain samples (0.24.0 → 0.25.0) |
+  | --- | --- | --- | --- | --- | --- |
+  | `_lean_spot` | 7,740 / 1,265 | 10,572 / 1,798 | **10,915 / 1,863** | 10,570 / 1,798 (r7's code) | 4 / 6 → 4 / 13 |
+  | `_lean` | 10,441 / 1,814 | | **13,607 / 2,409** | 13,291 / 2,350 | 18 / 6 → 18 / 13 |
+  | `_lean_unshadowed` | 7,101 / 1,158 | | **10,265 / 1,751** | 9,955 / 1,694 | 0 / 6 → 0 / 13 |
+  | `production_detail_bake.frag` (new, at load only) | | 6,285 / 1,178 | 6,285 / 1,178 | | 0 / 0 (2 loops) |
+  | full `_2d_shadows` (for scale) | 72,480 / 13,955 | | 72,519 / 13,963 | | 142 / 21 (unchanged) |
+
+  The paving's blocks add 57 function instructions to each lean file (no sample, loop or branch: a hash of three
+  multiplies, the mirrors and offsets, and the level), the share 8 to `_lean_spot` and to each full shader with the
+  shadow block (2 to `_lean`, where the occluder's share is 0, and none to `_lean_unshadowed`). A pixel runs only its
+  pattern's samples: 2 for the paving (one `SampleLevel`), 1 for glass, 2 for ground and grass, 4 for the facade.
+
+- **The look** (`btbh_gpu_scene_lean_look_smoke`, renders into a target read back; levels of 255):
+  - the bake: a window without the bit made none of its objects (65 lazy entries) and stdout had no line; the first
+    lean frame made its 4 and the one line (4,194,300 bytes); two lean frames after it and another window's first
+    (its own copy) said nothing; a lean prewarm baked in its step and its frames after made none; in a folder without
+    `production_detail_bake.frag` a lean frame failed naming it, a full frame drew, and a window that had baked drew
+    lean. Its time, in every process that drew lean here: 1.2-14 ms in 15 with the driver's pipeline cache warm
+    (the GPU's 30 draws 0.7-4.6 ms; once 22 ms, the draws waiting behind other work), 66-114 ms in five cold (the
+    pipeline's compile 44-76 ms), and once 1,012 ms with the machine loaded by builds;
+  - in each of the three files against the full shaders: the L2 ambient at six normals 0 levels (10,000 texels lit
+    by L2 alone at each, which 0.24.0's L1 drew black); the L1 reflection on a rough cube from two corners at
+    occlusion 1 and 0.5, 0 levels; a smooth metal cube lit by its reflection alone (5,714 and 5,916 texels); the
+    ground dry and wet, 0 levels (the full shader's wet ground 15,417 texels from its dry); the rain the wet frame's
+    bytes; the paving wet darker in 15,417 of 15,417 lit texels, its sun highlight 160 levels above the median
+    against 116 dry (the full shader's 160 and 121);
+  - the bake up close (Round 7's close-ups, near the origin): ground, grass and facade at most 1 level (means
+    0.15-0.29), paving 3 and 5 (0.10, 0.60), glass 6 and 11 (0.23, 0.98); 200 units off 5-23, the full shader's own
+    precision there, as in Round 7;
+  - in `_lean_spot`, the means over large surfaces at 16 places: 0.00-1.68 levels from the full shader's (Round 7:
+    0.07-1.68); the shimmer under a sub-pixel jitter, a texel's mean change: the glass wall 3.08 against the full
+    shader's 5.65 (-45 %), the paving 0.82 against 0.92 (-10 %; without the blocks 0.75, -18 %: the blocks' borders
+    add a little, the relief's grain changing there);
+  - the paving's blocks (512 x 512, straight down, x 0: the joints alone, a pixel off the cells): at 64, 16 and 4 pixels
+    a cell, at most 1, 3 and 2 levels from the full shader, the blocks' borders (2,926, 11,488 and 42,496 texels) at
+    mean 0.000, 0.000 and 0.139 against 0.008, 0.237 and 0.433 elsewhere: no joint moved, no coarse level. Whole slabs
+    (x 0.2, 16 pixels a cell, 496 slabs): the largest step between a slab's two halves 8.7 levels (summed over the
+    channels) against the full shader's 10.7, 8.7 on the 48 a straight border would cut. The tile's period (8 pixels a
+    cell, the autocorrelation at 8 cells above the lattice's 2, 4 and 6): +0.013 along the rows and -0.009 across at x
+    0.2, +0.003 and -0.003 at v2's 0.05, the full shader's -0.005 / +0.003 and -0.002 / +0.001. Without the blocks
+    (Round 7's sampling): +0.188 and +0.148 at x 0.2, the autocorrelation at 8 cells 0.991 and 0.993 against 0.830 with
+    them: the grid v2 saw;
+  - the ambient share (the kaiju's shadow on a grey slab, the occluder's share 0.8), the full shader and `_lean_spot`
+    alike: inside the shadow (194 texels) share 0.5 keeps 0.600 of the ambient and share 1 0.200 (1 - 0.8 x the
+    share), the 16,045 texels outside it the share-0 frame's bytes; with the sun, share 1 takes 0.4208 and 0.4330 of
+    the light, the ambient's 0.8 (0.4206, 0.4329); without `SUN_ONLY` share 1 is share 0's bytes; share 1 with
+    `SUN_ONLY` against without: 0 levels with no fill, and with the fill brighter by its 0.8 inside the shadow
+    (0.0415 and 0.0416 against 0.0415), the same outside. `_lean` and `_lean_unshadowed`: share 1 is share 0's bytes;
+  - each new paving and share check fails on a mutant of `_lean_spot` (its SPIR-V swapped in): without the blocks
+    the period (above); the blocks' borders straight (the odd rows not a cell to the left) the whole slabs (133.5
+    against 10.7); the cell offset's parity broken the seams (27 levels); the level from the transformed position's
+    own derivatives (`SampleBias`) the seams (the borders' texels 26.5 levels off on average, 0.009 elsewhere);
+    without the share the share's shadow (none). The lean smoke's frozen frame fails without its fix (the lean
+    frozen frame's line without `tier=lean`).
+- **The cost** (the frame bench, `main_ms` of the cost log's split frames, 2026-11-30 under the perf lock; the Deck
+  preset, 960 x 600 to 1280 x 800, with v2's Low sun map (1024) and `TENT_PCF`, `+lean`, so `_lean`; two windows of
+  one process, one drawing with 0.24.0's three lean files and one with these, 50 rounds of 16 frames, both orders
+  twice; medians of the rounds' differences):
+
+  | ms, `main_ms` | 0.24.0's lean files | 0.25.0's | 0.25.0 against 0.24.0 | Two 0.25.0 windows |
+  | --- | --- | --- | --- | --- |
+  | The bench's scene (no baked pattern: the pieces' street darkening) | 0.720-0.733 | 0.725-0.735 | +0.002 to +0.003 (3 runs) | 0.000 |
+  | With v2's glass and wet paving (`+glass+wet`) | 0.743-0.744 | 0.760-0.761 | +0.018 to +0.021 (4 runs) | -0.003 |
+
+  So about 2.5 % on this GPU where the patterns are drawn, and nothing where they aren't. The first run of the plain
+  scene is left out: another process's GPU work took its first 200 frames to 10-290 ms (its rounds' difference,
+  -0.002, agrees). The phone's number is Round 7's: +1.2 ms main over step 5.
+
 ## [0.24.0] — 2026-11-30
 
 0.24.0: a lean tier of the lit scene shaders, for phones. A new post bit, `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`,
