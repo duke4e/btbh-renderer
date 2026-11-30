@@ -5,11 +5,13 @@
   - (f) with one target, the kaiju's own map alone: 28-29 ms;
   - B, the unshadowed file with a kaiju blob: 29-30 ms.
 
-  **The shadow option is pending the owner's pick between them.** v2 recommends (f) with one target. A, with the
-  buildings' shadows, stays the fallback only.
+  **Picked (v2, 2026-11-30): (f) with one target,** phone Low's default. The owner asked v2 to settle the open
+  questions, and no other pick came. It keeps the kaiju's crisp own shadow, which matters for readability. All three
+  files ship (`_lean`, `_lean_unshadowed`, `_lean_spot`), so v2 can switch per device class later (decision 18). A,
+  with the buildings' shadows, stays the fallback only.
 
   Drafted on `rfc/0022-lean-tier`, from master `49f57a09` (v0.22.0 plus docs). For 0.24.0, after 0.23.0 (the PCF
-  tent opt-in and the fast hash). Docs only: nothing here is built.
+  tent opt-in; the fast hash was parked). Built on `feature/0.24.0-lean-tier`.
 - **Requested by:** Be The Bullet Hell v2, on Android. On the Xiaomi 12X (Adreno 650) v2's Low preset draws its main
   pass in 277-283 ms with 0.22.0, and 165 ms with 0.23.0's PCF tent. The owner's decision, relayed by v2 from the Mac
   session: "We can also reduce the number of shaders; playability matters more than beauty." On phones the owner
@@ -23,13 +25,13 @@
   - Be The Bullet Hell v2 adopts it (opt-in, per frame).
   - Be The Bullet Hell (v1, Swift), CHIMERA and Tyrian3D change nothing.
   - A frame without the new bit is byte for byte 0.23.0's. No existing shader file changes a byte.
-  - Three new shader files join the list in `CMakeLists.txt`, or two if the owner picks B. Every host that reads that
+  - Three new shader files join the list in `CMakeLists.txt`. Every host that reads that
     list builds them, and only a host that sets the bit loads them.
 - **Issue:** none; v2 answers through its session.
 - **Depends on:**
   - **0.23.0's PCF tent** (`feature/0.23.0-shadow-pcf`, `BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF`). The lean tier reads the
     sun through the same comparison taps.
-  - **0.23.0's fast hash** (`feature/0.23.0-fast-hash`, still being built). It doesn't matter to the lean tier: no
+  - **The fast hash** (`feature/0.23.0-fast-hash`, parked: not in 0.23.0). It doesn't matter to the lean tier: no
     surface noise is left in it.
   - It must be ordered with RFC 0011 phase 2 (MDI) and the rest of v2's list. The coordinator's plan puts this RFC
     first.
@@ -71,7 +73,7 @@
   - A frame-level opt-in, `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS` (post flags bit 5), and
     `BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS`.
   - With it, every batch that would draw with a `production_model*.frag` lit shader draws with a new lean file. **The
-    file list is pending the owner's pick between (f) with one target and B** ("Variants"):
+    files are three, with (f) with one target picked** ("Variants"):
     - `production_model_lean.frag`: the sun's shadow through PCF (A, the fallback; any lean frame with the sun on);
     - `production_model_lean_unshadowed.frag`: no shadow map at all (B);
     - with (f) only, `production_model_lean_spot.frag`: the kaiju's own map through PCF, the sun's lookup compiled
@@ -323,7 +325,7 @@ a lean file, whatever it asks for. A feature the lean tier lacks is drawn withou
   frame beats a faithful water batch.
 - **What degrades is cosmetic.** Water still reads as water (its colour), and ice keeps a look of its own. Nothing in
   the readability table degrades. The body shadows are kept (Item 4), not degraded.
-- **Nothing is refused** but radiance cascades (below), and, if the owner picks (f), a frame with the sun's shadow off,
+- **Nothing is refused** but radiance cascades (below), and, with (f), a frame with the sun's shadow off,
   the spot's on and more than one colour target ("Variants"). A host can't make a lean frame fail by what it draws.
 
 ### Ambient (item 3)
@@ -422,7 +424,7 @@ In v2's orthographic, sun-only mode the occluder's reach is 2.5 times the map's 
 (`v2-render/src/kaiju_light.rs:22-25`), so the lean spot drops the reach gather: the share is
 `strength x (1 - visibility)` on the sun.
 
-### Variants: pending the owner's pick between (f) with one target and B
+### Variants: (f) with one target, picked
 
 Round 5 ("Round 5 results" below) settled the shapes:
 - **A spot compiled in but turned off costs 6-7 ms** (run 6 against run 5). So `_lean` doesn't carry the spot: it is
@@ -434,12 +436,11 @@ Round 5 ("Round 5 results" below) settled the shapes:
 | --- | --- | --- | --- | --- | --- |
 | `production_model_lean.frag` | A, the fallback; any lean frame with the sun's shadow on | `BTBH_LEAN 1`, `BTBH_OMNI_SHADOWS 0` | the sun's shadow is on | six, as today | 7: albedo, emission, normal, ORM, BRDF LUT, the sun's map through the comparison sampler, the dig mask |
 | `production_model_lean_unshadowed.frag` | B; any lean frame without a shadow | `BTBH_LEAN 1`, `BTBH_DIRECTIONAL_SHADOWS 0` | no shadow is on | six | 6 |
-| `production_model_lean_spot.frag` | **(f), v2's recommendation** | `BTBH_LEAN 1`, `BTBH_LEAN_SPOT_ONLY 1` (the sun's lookup compiled out), `SV_Target0` alone | the sun's shadow is off, the spot's is on, and the pipeline binds one colour target | one | 7: the first five, the spot's map through the comparison sampler, the dig mask |
+| `production_model_lean_spot.frag` | **(f), picked: phone Low's default** | `BTBH_LEAN 1`, `BTBH_LEAN_SPOT_ONLY 1` (the sun's lookup compiled out), `SV_Target0` alone | the sun's shadow is off, the spot's is on, and the pipeline binds one colour target | one | 7: the first five, the spot's map through the comparison sampler, the dig mask |
 
-**Pending the owner's pick:**
-- **(f) with one target** (v2's recommendation): all three files. Round 5's frame is 28-29 ms (run 4).
-- **B:** `_lean` and `_lean_unshadowed` only. The third file and the kaiju's PCF code aren't built (about 0.75-1.25
-  days fewer), and v2 darkens the blob. Round 5's frame is 29-30 ms (run 3).
+**Picked (v2, 2026-11-30, decision 18): (f) with one target, all three files.** Round 5's frame is 28-29 ms (run 4).
+B's file ships too (any lean frame without a shadow takes it), so v2 can choose per device class later. B alone would
+have been `_lean` and `_lean_unshadowed`, without the third file and the kaiju's PCF code (29-30 ms, run 3).
 
 How the renderer picks, with all three files:
 - **The sun's shadow on:** `_lean`. A spot also on isn't drawn (degrade), because under A the kaiju takes (c).
@@ -474,7 +475,7 @@ included). The unlit and volume shaders are as today.
 /* BTBHGPUScenePost.flags (btbh_gpu.h, after BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION) */
     /* The lean scene shaders (RFC 0022, since 0.24.0, asked for by Be The Bullet Hell v2 for phones): every batch that
      * would draw with a lit production_model*.frag draws with production_model_lean.frag (the frame's sun shadow on),
-     * production_model_lean_spot.frag (the sun's off and the spot's on, one colour target; if the owner picks (f)) or
+     * production_model_lean_spot.frag (the sun's off and the spot's on, one colour target) or
      * production_model_lean_unshadowed.frag (no shadow) instead. These are compile-time cuts of the same shader, about
      * a quarter of its cost on an Adreno 650. They keep the material, emission, the unlit modes, the alpha cut-off, the
      * dig mask, the sun (its shadow through the comparison taps, whatever directional_shadow_filter says) and the fill,
@@ -526,8 +527,7 @@ included). The unlit and volume shaders are as today.
   SPIR-V, MSL and reflection file must compile to the same bytes as before (checked as 0.23.0 did). This matters
   beyond identity: the "codegen luck" above means a moved byte can cost 100 ms on Qualcomm.
 - **CMake:** the lean files join `BTBH_GPU_SHADER_SPECS` (`CMakeLists.txt:231-355`) and the dependency rule that
-  names `model.frag` (`:387-400`, a `^production_model_lean` match). That makes 113 shaders with (f) or 112 with B,
-  against 0.23.0's 110.
+  names `model.frag` (`:387-400`, a `^production_model_lean` match). That makes 113 shaders, against 0.23.0's 110.
 
 ### Pipelines, prewarm and compile time
 
@@ -1047,6 +1047,11 @@ and the target is about 30 fps on the Xiaomi 12X at Low. The proposal text above
 16. **Enemies:** keep the discs only, with no body sun shadows.
 17. **Phone LOD bias:** the Mac tries one on v2's side. Phones now draw distance models at every preset (v2
     `17464ebab`).
+18. **The shadow option (after Round 5):** (f) with one target is phone Low's default. It ran 28-29 ms on the Xiaomi
+    and keeps the kaiju's crisp own shadow, which matters for readability. Settled by v2, whom the owner asked to settle
+    the open questions; no pick came back from the Mac. The renderer ships all three files (`_lean`,
+    `_lean_unshadowed`, `_lean_spot`), so v2 can switch per device class later. The candidate's guard: the phone frame
+    at 33 ms or less with the phone post, the registers, the cold compile, and the Mac's check.
 
 What the decisions change in the proposal:
 - **The shipping shadow option** is picked by Round 5's frame (decision 5), with A as the fallback only.
@@ -1057,7 +1062,7 @@ What the decisions change in the proposal:
 ## Phases
 
 1. **Phase 0, done:** the Mac's render-scale run (Item 6) and Round 5 (diag `f5d0b855`, "Round 5 results"). (f) with
-   one target (28-29 ms) and B (29-30 ms) both meet the 33 ms frame. **Left: the owner's pick between them.**
+   one target (28-29 ms) and B (29-30 ms) both meet the 33 ms frame. **Picked: (f) with one target** (decision 18).
 2. **Phase 1:** the lean tier as above, for 0.24.0, with the picked option's files and body shadows. About 8-9.5
    days with (f) with one target, or 7.5-8 with B. Then the phone guard (the frame at 33 ms or less, against Round 5's
    number) and the Mac's check.
