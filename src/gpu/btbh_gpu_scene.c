@@ -4323,7 +4323,138 @@ static uint32_t btbh_gpu_scene_lean_sampler_count(uint32_t lean_set) {
     return lean_set == BTBH_GPU_SCENE_LEAN_UNSHADOWED ? 6u : 7u;
 }
 
-/* RFC 0022: the lean file's path, beside the host's fragment shader. False with the report set when it is too long. */
+/* DIAGNOSTIC (branch diag/lean-round6, RFC 0022's Round 6, not for release): BTBH_GPU_DIAG_MODEL_FS=lean_spot_r6_<n>
+   (n 1 to 6) draws every production_model_lean_spot.frag pipeline (a lean frame's (f) with one target, and a lean
+   prewarm's) with production_model_lean_spot_r6_<n>.frag beside it instead: production_model.frag.hlsl's BTBH_LEAN_R6
+   step n (1 the L2 ambient, 2 + an L1 SH reflection, 3 + the wetness's darkening and gloss, 4 = 3 + the rain's
+   ripples, 5 = 3 + the surface detail's palette, 6 = 5 + the street lamps), with _lean_spot's samplers and uniform
+   buffers. Read with SDL_getenv wherever a _lean_spot
+   path is made (the frame's lean file check and the pipeline's creation), as the other BTBH_GPU_* switches, its value
+   taken without trailing spaces, tabs, CRs and LFs (a btbh-env.txt written with CRLF). Unset or empty: nothing changes
+   (the function returns at once). Said once on stdout (again only if what it does changes, at most 16 lines a
+   process): "BTBH_GPU_DIAG_MODEL_FS=<value>: production_model_lean_spot.frag -> <the variant's full path>" for the
+   swap; as errors, after which _lean_spot draws as it is, a value that names no variant or a variant's missing file.
+   The other lean files and the full shaders draw as they are: a lean frame that draws _lean or _lean_unshadowed says so
+   once (btbh_gpu_scene_diag_lean_spot_uncovered). */
+#define BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS 6u
+static const char *const btbh_gpu_scene_diag_lean_spot_steps[BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS + 1u] = {
+    "",
+    "the L2 ambient",
+    "the L2 ambient and an L1 SH reflection",
+    "the L2 ambient, an L1 SH reflection and the wetness's darkening and gloss",
+    "the L2 ambient, an L1 SH reflection, the wetness's darkening and gloss and the rain's ripples",
+    "step 3 (the L2 ambient, an L1 SH reflection, the wetness) and the surface detail's palette",
+    "step 5 (step 3 and the surface detail's palette) and the street lamps",
+};
+
+/* (Diagnostic) BTBH_GPU_DIAG_MODEL_FS's step: 0 unset or empty, 1-6 lean_spot_r6_1 to _6, 7 any other value;
+   `value` and `length` the value and its length without the trailing whitespace. */
+static uint32_t btbh_gpu_scene_diag_lean_spot_step(const char **value, size_t *length) {
+    *value = SDL_getenv("BTBH_GPU_DIAG_MODEL_FS");
+    *length = 0u;
+    if (*value == NULL || (*value)[0] == '\0') {
+        return 0u;
+    }
+    size_t trimmed = strlen(*value);
+    while (trimmed > 0u && ((*value)[trimmed - 1u] == ' ' || (*value)[trimmed - 1u] == '\t' ||
+                            (*value)[trimmed - 1u] == '\r' || (*value)[trimmed - 1u] == '\n')) {
+        trimmed -= 1u;
+    }
+    *length = trimmed;
+    static const char prefix[] = "lean_spot_r6_";
+    if (trimmed == sizeof(prefix) && memcmp(*value, prefix, sizeof(prefix) - 1u) == 0 &&
+        (*value)[sizeof(prefix) - 1u] >= '1' &&
+        (*value)[sizeof(prefix) - 1u] <= (char)('0' + BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS)) {
+        return (uint32_t)((*value)[sizeof(prefix) - 1u] - '0');
+    }
+    return BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS + 1u;
+}
+
+/* (Diagnostic) `path`, production_model_lean_spot.frag's, becomes its Round 6 variant's beside it when
+   BTBH_GPU_DIAG_MODEL_FS names one and the file is there. */
+static void btbh_gpu_scene_diag_lean_spot(char path[BTBH_GPU_SCENE_PATH_CAPACITY], const char *extension) {
+    /* The last state said, plus 1 (0: none yet), and the lines said. */
+    static SDL_AtomicInt said_state;
+    static SDL_AtomicInt said_count;
+    const char *value = NULL;
+    size_t length = 0u;
+    const uint32_t step = btbh_gpu_scene_diag_lean_spot_step(&value, &length);
+    if (step == 0u) {
+        return;
+    }
+    char filename[64];
+    char candidate[BTBH_GPU_SCENE_PATH_CAPACITY];
+    filename[0] = '\0';
+    candidate[0] = '\0';
+    bool found = false;
+    if (step <= BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS) {
+        (void)snprintf(filename, sizeof(filename), "production_model_lean_spot_r6_%u.frag.%s", (unsigned)step,
+            extension);
+        found = btbh_gpu_scene_sibling_path(path, filename, candidate) && SDL_GetPathInfo(candidate, NULL);
+    }
+    const int state = 1 + 2 * (int)step + (found ? 1 : 0);
+    if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 16 &&
+        SDL_AddAtomicInt(&said_count, 1) < 16) {
+        if (step > BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS) {
+            (void)fprintf(
+                stdout,
+                "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: no such variant (lean_spot_r6_1 to lean_spot_r6_6; diagnostic "
+                "build, branch diag/lean-round6); production_model_lean_spot.frag draws as it is\n",
+                (int)(length < 32u ? length : 32u),
+                value
+            );
+        } else if (!found) {
+            (void)fprintf(
+                stdout,
+                "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: %s is missing (build the shaders from diag/lean-round6); "
+                "production_model_lean_spot.frag draws as it is\n",
+                (int)(length < 32u ? length : 32u),
+                value,
+                filename
+            );
+        } else {
+            (void)fprintf(
+                stdout,
+                "BTBH_GPU_DIAG_MODEL_FS=%.*s: production_model_lean_spot.frag -> %s (Round 6 step %u: %s; diagnostic "
+                "build, branch diag/lean-round6)\n",
+                (int)(length < 32u ? length : 32u),
+                value,
+                candidate,
+                (unsigned)step,
+                btbh_gpu_scene_diag_lean_spot_steps[step]
+            );
+        }
+        (void)fflush(stdout);
+    }
+    if (found) {
+        (void)memcpy(path, candidate, strlen(candidate) + 1u);
+    }
+}
+
+/* (Diagnostic) while BTBH_GPU_DIAG_MODEL_FS is set, a lean frame whose lit batches draw with _lean or
+   _lean_unshadowed (the sun's shadow on, the spot's share off, or decision 19's degrade into more colour targets) draws
+   no Round 6 variant: said once a process on stdout. */
+static void btbh_gpu_scene_diag_lean_spot_uncovered(uint32_t lean_set) {
+    static SDL_AtomicInt said;
+    const char *value = NULL;
+    size_t length = 0u;
+    if (btbh_gpu_scene_diag_lean_spot_step(&value, &length) == 0u || !SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        return;
+    }
+    (void)fprintf(
+        stdout,
+        "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: a lean frame draws its lit batches with %s, which no Round 6 variant "
+        "replaces (only production_model_lean_spot.frag's are; diagnostic build, branch diag/lean-round6): it draws "
+        "as it is (said once)\n",
+        (int)(length < 32u ? length : 32u),
+        value,
+        btbh_gpu_scene_lean_file_name(lean_set)
+    );
+    (void)fflush(stdout);
+}
+
+/* RFC 0022: the lean file's path, beside the host's fragment shader. False with the report set when it is too long.
+   (Diagnostic: BTBH_GPU_DIAG_MODEL_FS's Round 6 variant in place of _lean_spot, btbh_gpu_scene_diag_lean_spot.) */
 static bool btbh_gpu_scene_lean_fragment_shader_path(
     const char *fragment_shader_path,
     BTBHGPUShaderFormat project_format,
@@ -4342,6 +4473,11 @@ static bool btbh_gpu_scene_lean_fragment_shader_path(
     if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, path)) {
         btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Lean fragment shader path is too long");
         return false;
+    }
+    if (lean_set == BTBH_GPU_SCENE_LEAN_SPOT) {
+        btbh_gpu_scene_diag_lean_spot(path, project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    } else {
+        btbh_gpu_scene_diag_lean_spot_uncovered(lean_set);
     }
     return true;
 }
