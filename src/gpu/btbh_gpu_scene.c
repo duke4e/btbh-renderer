@@ -12108,8 +12108,7 @@ uint8_t btbh_gpu_scene_lean_set(
             stdout,
             "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s with the sun's shadow off and the spot's on draws "
             "into %u colour targets (%s), and production_model_lean_spot.frag into one: its lit batches draw "
-            "with "
-            "production_model_lean_unshadowed.frag, without the spot's own-map shadow (said once a process)\n",
+            "with production_model_lean_unshadowed.frag, without the spot's own-map shadow (said once a process)\n",
             frame,
             (unsigned)target_count,
             targets

@@ -1188,7 +1188,8 @@ float tent_shadow_visibility_4x4(
 // texels: 3 x 3 (the four taps below, on the wide case's first two pairs, and five more). The radius is the frame's, so
 // the choice is a uniform branch. Diagnosed on Be The Bullet Hell v2's Adreno 650, where the tent's 16 gathers cost most
 // of its Low preset's main pass (branch diag/adreno-main-pass).
-// (RFC 0022: production_model_lean.frag takes it always, its comparison binding at t5; _lean_spot has no sun map.)
+// (RFC 0022: production_model_lean.frag takes it always, its comparison binding at t5; _lean_spot has no sun
+// map.)
 #if !BTBH_LEAN_SPOT_ONLY
 float3 tent_pcf_axis_weights(float3 texel_index, float position, float radius)
 {
@@ -2962,7 +2963,8 @@ FragmentOutput shade_fragment(FragmentInput input)
     const float occlusion =
         saturate(orm.r * material_factors.y);
 #if BTBH_LEAN
-    // (RFC 0022: flat ice's roughness is its own, as the cover variants' still ice; the batch's factor doesn't scale it.)
+    // (RFC 0022: flat ice's roughness is its own, as the cover variants' still ice; the batch's factor doesn't
+    // scale it.)
     const float roughness = apply_surface_wetness(
         input,
         albedo_sample,

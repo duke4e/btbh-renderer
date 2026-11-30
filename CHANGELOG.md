@@ -6,6 +6,207 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.24.0: the lean scene shader tier (RFC 0022 phase 1)
+
+0.24.0, not yet released: a lean tier of the lit scene shaders, for phones. A new post bit,
+`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`, draws every lit batch with one of three new files. Each is a compile-time
+cut of `production_model.frag` (`BTBH_LEAN`) that keeps what makes Be The Bullet Hell v2 readable: the material,
+emission, the unlit modes, the alpha cut-off, the dig mask, the sun and its shadow through the comparison taps, the
+fill, an L1 ambient, `RIM`, `SHATTER`, `DISSOLVE`, `SOFT_PARTICLE` and a flat `ICE`. The rest isn't drawn: a batch
+degrades, and never falls back to the full shader. The files are the cuts that v2's Adreno 650 phone measured in the
+diagnostic's Round 5, without its never-taken keep-alive branch (the SPIR-V proves it: below). On the phone at Low, the
+main pass took 21 ms with the kaiju's own shadow (`production_model_lean_spot.frag`), 22 with no shadow and 35-36 with
+the sun's, against 0.23.0's 165. The frame with the phone post took 28-29 ms, and a lean pipeline compiled in 78-123
+ms against 1.9-2.4 s. The production files have yet to run on the phone (the phone guard). A frame without the bit
+draws as 0.23.0's (no existing shader changes a byte) and opens no lean file. Shaders: rebuild them; three new files
+(113).
+
+The renderer's checks on the branch, on Windows (Vulkan, RTX 3070 Ti):
+- `check.ps1` 61/61, with the new smoke;
+- the Swift suite 306 tests (2 skipped, 0 failures);
+- identity against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0 run-verify mismatches; the same
+  through `present_views` and with the cost log and its pass frames on;
+- the views smoke passes in the four modes.
+
+Not yet run: the Mac's `check.sh` (Metal: the lean files' first run there) and the phone guard.
+
+On `feature/0.24.0-lean-tier` (from `4ad8658e`: master's v0.23.0 and RFC 0022), for Be The Bullet Hell v2 on
+Android. v2 picked option (f) with one target for phone Low (RFC 0022, decision 18): the sun's shadow off, the kaiju's
+own map on, no HBAO, SSAO, SSR or FSR 3, LINEAR and AA off. It needs `production_model_lean_spot.frag`, and all three
+files ship so v2 can switch per device class. Hosts:
+- set the bit on each frame's post at the preset that wants it (v2: phone Low), and on the prewarm's post, prewarming
+  only the tier the preset draws;
+- keep the radiance cascades off in a lean frame (refused);
+- ship the three new files with the others. `BTBH_GPU_SCENE_LEAN=1` tries the tier without a change to the host.
+
+Rust bindings: regenerate for the new bit and macro.
+
+#### Added
+- **`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`** (post bit 5). In a frame with it, every batch that would draw with a lit
+  `production_model*.frag` draws with a lean file, picked by the frame:
+  - `production_model_lean.frag` with the sun's shadow on. It has six outputs, and the sun's tent goes through
+    0.23.0's comparison taps whatever `directional_shadow_filter` says (`SOFT` and `TENT` draw as `TENT_PCF`). It has
+    no spot shadow: a caster casts into the sun's map (option (c)).
+  - `production_model_lean_spot.frag` with the sun's shadow off and the spot's on (its 2D map, not the omni cube), in
+    a frame whose opaque pass draws into one colour target (no HBAO, SSAO, SSR or FSR 3). It writes `SV_Target0`
+    alone (option (f) with one target). It draws the spot's shadow as v2's kaiju takes it: the share
+    (`spot_occluder_shadow_strength`) of the light where the spot's own map shadows, the sun's light alone with
+    `BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY` and every light without it. The map is read through 2 x 2 comparison
+    taps on a binding of its own (slot 5). It has no occluder distance test (`spot_occluder_shadow_reach` only has to
+    be above 0), and `BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW` is honoured. The spot light itself isn't drawn.
+  - `production_model_lean_unshadowed.frag` otherwise.
+- **What the lean files keep:**
+  - the material: albedo, normal map, ORM, the alpha cut-off, emission and the instance light factor;
+  - the unlit modes (unlit 2's sun shadow included) and the dig mask;
+  - the sun (diffuse and GGX) and the fill (unshadowed), and the BRDF lookup's multiscatter;
+  - the ambient from the first four `irradiance_sh` coefficients (diffuse only), with image-based lighting on;
+    `ambient_color` otherwise, as before;
+  - `RIM`, `SHATTER`, `DISSOLVE` and `SOFT_PARTICLE`;
+  - `ICE` as a flat lift: its albedo times 1 plus `surface_parameters0.z`, its roughness `surface_parameters1.z`; no
+    plates or cracks.
+- **What they draw without** (the batch degrades, it never falls back):
+  - world detail and its tables, the surface detail patterns, wetness, rain and cloud shadows;
+  - the cover: a covered batch draws uncovered;
+  - `WATER`, `PIXEL_WATER`, `GLINTS`, `GLITTER` and `GLITTER_STATIC`, each drawn as `SURFACE_NONE` with its own
+    material;
+  - the street lamps, point lights and the dark scene's spot term, the spot light, and the fill's, the omni's and the
+    particles' shadows on surfaces;
+  - the sky's reflection and the SH reflection.
+
+  A `REFRACT` batch isn't drawn, and the refraction copy isn't made. Unlit transparent batches, lit particles, the
+  fast unlit path and the volumes draw as before.
+- **A lean frame with the sun's shadow off, the spot's on and more than one colour target** (HBAO, SSAO, SSR or FSR 3's
+  targets) isn't refused (RFC 0022, decision 19: v2's "degrade, don't refuse"). Its lit batches draw with
+  `_lean_unshadowed`, without the kaiju's own-map shadow, and a line on stdout says so once a process:
+  `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: a present with the sun's shadow off and the spot's on draws into 5 colour
+  targets (HBAO), and production_model_lean_spot.frag into one: its lit batches draw with
+  production_model_lean_unshadowed.frag, without the spot's own-map shadow (said once a process)`.
+- **Pipelines:** the lean ones are made by the first frame or prewarm that draws one, in every vertex kind and with the
+  depth prepass's twins. `_lean_spot`'s are made only for one-colour-target variants. A host that never sets the bit
+  holds none and opens no lean file. Every call that takes a post takes the bit: presents, views, renders into
+  targets, and the prewarms, which then make the lean pipelines in place of the full ones. The lazy creation log names
+  them by their files.
+- **Validation:** with the radiance cascades on (`radiance_cascades.tier` not `BTBH_GPU_SCENE_RC_OFF`), the present, a
+  render into a target and the three prewarms fail with `BTBH_GPU_INVALID_ARGUMENT`: the lean files have no cascades
+  variant. A frame or prewarm with the bit fails the same way, naming the file, when the lean file it draws with isn't
+  beside the scene shader. No full lit scene shader is read in a lean frame.
+- **`BTBH_GPU_SCENE_LEAN`**, a debug switch read with `SDL_getenv` by each present, render into a target and prewarm.
+  `1` draws a frame as with the bit (but a frame with the radiance cascades, which it leaves to the full shaders). `0`
+  draws it as without the bit, and lifts the cascades' refusal. Another value is ignored. Trailing spaces, tabs, CRs
+  and LFs don't count. While it is set, a line on stdout says what it does to the frame, again when that changes, at
+  most 8 times a process. For example: `BTBH_GPU_SCENE_LEAN=1: recognised (the lean tier); the post hasn't
+  BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, the frame draws the lean scene shaders instead (said when this changes, at
+  most 8 times a process)`.
+- **The cost log:** a lean frame's line, its pass frame's and a render into a target's end with ` tier=lean`.
+- `BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS` (since 0.24.0).
+- **Tests:** `btbh_gpu_scene_lean_smoke` (in `check.ps1` and `check.sh`; `BTBH_LEAN_SMOKE_DUMP` writes its pictures):
+  - kept means kept: a grid of v2's readability features, lit by emission alone, within 1 level of the full shader
+    with each lean file;
+  - body shadows: the sun's PCF on lit and unlit slabs at softness 1 and 2, against the full shader's `TENT_PCF` and
+    `TENT`; a skinned body in the sun's map (c); the kaiju's own map with the sun's shadow off (f). A frame with the
+    spot's map off, or with its caster hidden, or with every receiver flagged, draws as the spot-off frame. With the
+    sun's shadow on, the spot changes nothing;
+  - the L1 ambient at six normals against the CPU's L1, and the alpha cut-off's and the dig mask's holes against the
+    full shader's;
+  - every degrade, to the byte against the same frame without the feature: 17 of them, flat ice against a plain
+    batch with its lift and roughness, `REFRACT` with its pipelines;
+  - decision 19's frame: the spot-off frame's bytes, the line once, and no `_lean_spot` pipeline;
+  - pipelines: a lean prewarm (window, views, renders into targets, the spot's frames), then lean frames make nothing.
+    A full frame after it makes the full pipelines lazily, named. A full-only window holds no lean set. In a folder
+    without the full lit files lean frames draw; in one without the lean files they fail, naming the file;
+  - the switch (8 lines over 11 changes; a CR LF value); the cascades' refusal in the five calls, and a present after.
+
+  `btbh_gpu_scene_blend_test`: the pick (`btbh_gpu_scene_lean_set`) and the cascades' validation with the switch;
+  `btbh_gpu_scene_order_test`: the bit's value and the macro; `btbh_gpu_phase2_shader_test`: the three files'
+  reflection (7, 7 and 6 samplers, 2 uniform buffers, `_lean_spot`'s one output); `btbh_gpu_scene_flags_smoke`: bit 6
+  is the unknown bit. The frame bench's `+lean`.
+
+#### Unchanged
+- **No existing shader changes a byte** (SPIR-V, MSL and reflection; below). No struct grows and no uniform layout
+  changes.
+- **Without the bit** every frame is 0.23.0's (identity: below), nothing lean is allocated and no lean file is opened.
+- **The test hook** `btbh_gpu_scene_set_shadow_compare_test` (internal) clears a depth texture of the window's sun map
+  size instead of 4 x 4, so that `_lean`, which reads the map's size from that binding, takes a sensible bias. 0.23.0's
+  PCF smoke passes unchanged.
+
+#### Known
+- **The phone hasn't run these files.** Their code is Round 5's cuts, to the instruction, with these differences:
+  - the bindings renumbered from 0, and the unread resources undeclared;
+  - the `shadow_filter_controls` word declared;
+  - in `_lean`, the sun map's size read through its comparison binding (the same texture);
+  - the flat ice: 42 instructions in each file.
+
+  Qualcomm's compiler gave the cuts 15-19 registers. Whether these files keep them is for the phone guard: the frame,
+  the registers and the cold compile against Round 5's.
+- **`_lean_spot` writes one colour target:** with HBAO, SSAO, SSR or FSR 3 on, the kaiju's own-map shadow isn't drawn
+  in a lean frame with the sun's shadow off (decision 19, above). A six-target twin would be a fourth file.
+- **The spot in its omni mode** draws no shadow in a lean frame: no lean file has the cube.
+- **`_lean_spot`'s share has no reach test:** every receiver the spot's map shadows takes the share, wherever its
+  occluder is; the full shader eases it out for occluders beyond `spot_occluder_shadow_reach` from the light (which
+  then keep the classic spot shadow). v2's kaiju light sets the reach to 2.5 times its map's depth, so there the full
+  shader's test never eases either (v2's `kaiju_light.rs`).
+- **The cuts' look:** flat ice has no plates or cracks, and frozen water may read less apart from open water (v2 checks
+  it in its ice biome). Water is flat in its own colour, there's no cover, and a `REFRACT` batch isn't drawn. Night
+  keeps its sun or moon, the ambient and every emissive cue, but no lamps.
+- **`BTBH_GPU_SCENE_LEAN=1` leaves a frame with the radiance cascades to the full shaders** rather than make a post
+  that didn't ask for the tier fail.
+- **The lean files declare the world-detail table's block** (set 3, binding 2), as the cuts did, but don't read it.
+  The reflection counts 2 uniform buffers, and the pipelines are made with 2.
+- **Not run here:** Metal (macOS, iOS) and the phone.
+
+#### Measured
+On `feature/0.24.0-lean-tier` (Windows, Vulkan, RTX 3070 Ti):
+- **Checks:** `check.ps1` 61/61 (the new smoke; 113 shaders, SPIR-V and MSL; headers C11 and C++17), the Swift suite 306
+  tests (2 skipped, 0 failures; two shader-text checks updated for the lean code); clang 19.1.5 `-Wall -Wextra
+  -Wpedantic -Werror`, natively and as `__APPLE__`, on the touched tests (the lean smoke, the blend, order and phase 2
+  shader tests, the flags smoke, the frame bench): clean.
+- **Identity against 0.23.0** (the reference images 0.16.0's build drew, which 0.23.0 matched): the image smokes in the
+  four modes (plain, shared meshes, no runs, runs verified), the same four through `present_views`, and plain and
+  verify with the cost log and its pass frames: 421 images each, 0 px different, 0 run-verify mismatches. No cost line
+  says `tier=lean`. The views smoke passes in the four modes.
+- **Shader bytes against 0.23.0** (this machine's build of `8a546618`): the 110 existing shaders compile to the same
+  bytes in SPIR-V, MSL and reflection, but for FSR 3's three MSL files, which differ from build to build. The three
+  lean files are new.
+- **Against Round 5's cuts** (diag `f5d0b855`, each recompiled here to the diagnostic build's bytes, then the SPIR-V
+  compared in steps with the ids taken out):
+  - without the keep-alive branch, the cuts lose only its samples: 14, 10, and 13 plus 2 comparison taps;
+  - the production files without the flat ice have the same function code, instruction for instruction. Only
+    declarations differ: the bindings renumbered, the unread resources undeclared, the `shadow_filter_controls` member
+    declared, and in `_lean` the sun map's size read from its comparison binding at its two call sites;
+  - the flat ice adds the same 42-instruction block to each.
+
+  | File (cut) | Words: cut / without keep-alive / production | Function instructions | Comparison taps |
+  | --- | --- | --- | --- |
+  | `_lean` (`lean_candidate`) | 11,082 / 10,571 / 10,441 | 1,871 / 1,772 / 1,814 | 18 |
+  | `_lean_unshadowed` (`lean_unshadowed`) | 7,437 / 7,074 / 7,101 | 1,186 / 1,116 / 1,158 | 0 |
+  | `_lean_spot` (`lean_color_only`) | 8,381 / 7,874 / 7,740 | 1,321 / 1,223 / 1,265 | 4 |
+  | (the full `_2d_shadows`, `_unshadowed`) | 72,480; 46,336 | 13,955; 9,001 | |
+
+- **The pictures** (`btbh_gpu_scene_lean_smoke`, 128 x 128):
+  - the kept features: 0 levels from the full shader with each file (6,370 texels);
+  - the sun's PCF: 0 from `TENT_PCF` and at most 1 level from `TENT` in 6-15 texels (2,960-2,991 shadow texels);
+  - (c): 3,722 shadow texels, 0 levels; (f): 471, at most 1 level in 4 texels;
+  - the L1: 0 levels from the CPU's at six normals (the full shader's L2 and reflections: 36-133 levels away);
+  - 12,856 cut-off and 9,972 dug texels at the full shader's;
+  - every degrade the same bytes.
+- **Pipelines:** a lean prewarm made 58 objects for the window, 0 more for its views, 54 for renders into targets, and
+  7 each for the spot's frames; the lean presents, views and renders after it made 0. A cold lean frame's lazy log
+  names its 7 lit pipelines `production_model_lean.frag`'s and no full lit one. A `REFRACT` batch adds nothing to a
+  lean prewarm, against 4 objects for the full one.
+- **The cost** (the frame bench, `main_ms` of the cost log's split frames, 2026-11-30 under the perf lock, the GPU idle
+  and no other build, test or game running; the Deck preset, 960 x 600 to 1280 x 800, with v2's Low sun map (1024) and
+  `TENT_PCF`; two windows of one process, 50 rounds of 16 frames, both orders twice; medians of the rounds'
+  differences):
+
+  | ms, `main_ms` | Full shaders | Lean (`+lean`, `_lean`) | Lean against full |
+  | --- | --- | --- | --- |
+  | Deck preset | 0.766-0.786 | 0.699-0.711 | -0.065 to -0.075 (4 runs; two full windows: +0.002) |
+
+  So the desktop's main pass is about 9 % faster with the tier. The RFC's case is the phone's registers, which this GPU
+  doesn't run short of. The CPU (`BTBH_FRAME_BENCH_CPU=1`, the same two windows, both orders twice, 30 rounds of 8
+  frames): `prepare` 0.061-0.063 ms against 0.063-0.064, and the present 0.75-0.82 ms against 0.81-0.83, within the
+  runs' spread.
+
 ## [0.23.0] — 2026-11-30
 
 0.23.0: the sun's tent shadow filter through hardware comparison taps, for phones. A new filter value,

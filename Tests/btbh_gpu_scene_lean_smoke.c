@@ -5,8 +5,8 @@
  *
  * - Kept means kept: in scenes lit by emission alone (every light's energy 0) a grid of the readability features (rim
  *   ranks, a boss tell, two hit flashes, shatter at three stages, dissolve at two, masked emission, unlit 1-3, the
- *   light factor on lit and unlit bodies) draws within KEPT_LEVELS of the full shader's frame, with no shadow, the sun's and
- *   the spot's (each lean file).
+ *   light factor on lit and unlit bodies) draws within KEPT_LEVELS of the full shader's frame, with no shadow, the
+ *   sun's and the spot's (each lean file).
  * - The body shadows (the owner's requirement):
  *   (c) a skinned caster standing on a slab, drawn into the sun's map: within SHADOW_LEVELS of the full shader's
  *       TENT_PCF frame, and its shadow there;
@@ -23,8 +23,8 @@
  *   colour worked out on the CPU from the first four coefficients. The dig mask's hole and the alpha cut-off's holes at
  *   the same pixels as the full shader's.
  * - Degraded means drawn, not broken: water, pixel water, glints, glitter, static glitter, a world detail,
- *   a world-detail table, the ground and paving patterns, wetness and rain, clouds, a cover layer, lamps and point lights, the fill's
- *   shadow and the omni shadow each draw as the same frame without them, to the byte; flat ice as the batch without it
+ *   a world-detail table, the ground and paving patterns, wetness and rain, clouds, a cover layer, lamps and point
+ *   lights, the fill's shadow and the omni shadow each draw as the same frame without them, to the byte; flat ice as the batch without it
  *   with its lift and roughness given as colour and factor; a REFRACT batch draws nothing, and a lean prewarm with it
  *   makes what one without it makes (no refraction copy), where a full one makes more.
  * - Pipelines: a lean prewarm (window, views, render into a target) then lean frames (presents, views, renders) make 0
@@ -1360,8 +1360,8 @@ static void check_ambient(SmokeWindow *smoke) {
             }
         }
         printf("L1 ambient, normal (%.0f, %.0f, %.0f): against the CPU's L1 as a flat ambient largest %d "
-            "levels; against the full shader (L2, the sky's and the SH's reflection) %d\n", (double)n[0], (double)n[1], (double)n[2],
-            face_largest, full_largest);
+            "levels; against the full shader (L2, the sky's and the SH's reflection) %d\n",
+            (double)n[0], (double)n[1], (double)n[2], face_largest, full_largest);
         assert(face_lit >= 1200u);
         assert(face_largest <= KEPT_LEVELS);
         largest = face_largest > largest ? face_largest : largest;
