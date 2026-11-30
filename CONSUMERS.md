@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.23.0` (tag `v0.23.0`; BTBH `a8c082a92`, 2026-11-30) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.24.0` (tag `v0.24.0`; BTBH `6ecd986c2`, 2026-11-30) |
 
 ## Features used
 
@@ -194,10 +194,19 @@ Since 0.23.0 (shaders `shaders-230`, no new files): `BTBH_GPU_SCENE_SHADOW_FILTE
 filter is the tent (Medium, Low, the Deck and phone Low; High keeps `SOFT`). Its main pass is 9 % faster on the Deck
 preset and at 4K Medium, and 155 to 143 ms on its Adreno 650 at phone Low.
 
-Later: the lean scene shader tier for phones (RFC 0022, accepted; the Adreno main pass is still 143 ms at phone Low),
-multi-draw indirect (RFC 0011 phase 2, now after RFC 0016), the frame thread (RFC 0015 phase 1b), FSR 3 over two views
-and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before
-the first frames.
+Since 0.24.0 (shaders `shaders-240`, three new files: `production_model_lean.frag`, `_lean_spot`, `_lean_unshadowed`):
+`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS` at phone Low only (mobile `TOUCH_FIRST` at Low), on each frame's post and its
+prewarm's, with (f) with one target: the sun's shadow off, the kaiju's `SUN_ONLY | ORTHOGRAPHIC` map on with its real
+strength and reach in the prewarm, no HBAO, SSR, FSR 3 or cascades, a linear post with AA off. The v1 cards' arena
+previews draw `_lean_unshadowed`. The Deck and every desktop preset keep the full shaders. On its Adreno 650 at phone
+Low the frame goes from 150-151 to 27-28 ms (main 20-21 ms), and its prewarm from 25 s to 6.7-9.5 s; no pipeline is made
+by a frame after the first on the phone-Low tour.
+
+Later: the lean tier's look at phone Low (Round 6 on `diag/lean-round6`: the L2 ambient, a reflection, wetness, ripples,
+the patterns' palette and the street lamps; Round 7: the surface detail baked into a texture array at load), multi-draw
+indirect (RFC 0011 phase 2, now after RFC 0016), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom
+per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first
+frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
