@@ -11,7 +11,8 @@ package (`BTBHRenderer`, `BTBHRendererGPU`).
 - `assets/` - lookup tables staged next to the compiled shaders.
 - `external/` - pinned SDL, SDL_shadercross and Assimp. The raylib submodule only
   provides the single-header cgltf, stb_image and stb_truetype loaders and some test
-  fixtures.
+  fixtures, but the C core compiles those loaders: a checkout needs all four submodules
+  (`git submodule update --init --recursive`).
 
 Build and stage the native dependencies and shaders through the game's
 `tools/build-gpu-game.ps1` (Windows) or `tools/build-gpu-game.sh` (macOS, Linux). Native tests

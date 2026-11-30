@@ -13,8 +13,8 @@ an Adreno 650 (Xiaomi 12X, Qualcomm's driver 512.502.0) its main pass costs 277-
 with 0.22.0, and `diag/adreno-main-pass` found most of it in the sun's tent filter, the non-soft path Low takes (16
 gathers). The same tent through the comparison sampler's bilinear taps draws the same look for less, and a build with
 both compiled in and the taps picked by a uniform cost about the same as one with the taps alone (174 against 172 ms),
-so it ships as a value of the existing setting, in today's shader files. On the phone, this branch (`b0e1a114`, v2 at `7af2a05f`, the same bench
-at Low) took 165 ms with the taps (`BTBH_GPU_SCENE_SHADOW_PCF=1`) and 178 ms with `TENT` (`=0`), against 277-283 with
+so it ships as a value of the existing setting, in today's shader files. On the phone, this branch (`b0e1a114`, v2 at
+`7af2a05f`, the same bench at Low) took 165 ms with the taps (`BTBH_GPU_SCENE_SHADOW_PCF=1`) and 178 ms with `TENT` (`=0`), against 277-283 with
 0.22.0's shaders; the driver's highest register in the scene shader is 36 (38 for the cover variant; 48 before), and
 the shaders compile in 1.9 s (2.4 s the cover variant). A host that leaves the filter as it is draws as 0.22.0 (to the
 byte on the Vulkan desktop tested). Hosts: set
@@ -32,8 +32,9 @@ for the new value and macro.
   sum, so that every texel takes exactly its tent weight (`tent_shadow_visibility_pcf` in `production_model.frag.hlsl`,
   the diagnostic's `pcf_runtime` code): 4 taps for a radius up to 2 texels (softness up to 1: v2's day and dusk), 9
   above (its night, softness 2). The same shadow to the hardware's sub-texel filtering precision: on this PC within one
-  8-bit level of `TENT`'s frames, in under 1 % of the texels (below). Both of the sun's lookups take it, the lit
-  surfaces' and the unlit ones' that take its shadow (`unlit_enabled` 2 and 3). `SOFT` is unchanged.
+  8-bit level of `TENT`'s frames, in under 1 % of the texels (below); v2's scenes show a few specks more (Known). Both
+  of the sun's lookups take it, the lit surfaces' and the unlit ones' that take its shadow (`unlit_enabled` 2 and 3).
+  `SOFT` is unchanged.
 - **The uniform:** `shadow_filter_controls` (x 1 with the value, yzw 0), a new 16-byte field at the end of the scene's
   fragment uniform block (`BTBHGPUSceneFragmentUniforms` at byte 3152, the shaders' `MaterialPBR`), pushed with the
   shadow block while the frame's shadows are on. Every field before it keeps its offset. Not
@@ -92,8 +93,13 @@ for the new value and macro.
   Adreno 650 filters them linearly (the diagnostic's frames weren't blocky).
 - **Its accuracy is the device's sub-texel precision:** the taps' places are fractions of a texel, which the hardware
   rounds to its sub-texel bits. With 8 (NVIDIA, Adreno and Apple report 8) the sun's visibility stays within about
-  0.003-0.006 of `TENT`'s (a 1-level step in a frame at most, as measured); Vulkan's minimum, 4 bits, would leave up to
-  about 0.04, faint steps in the penumbra that `TENT` doesn't draw.
+  0.003-0.006 of `TENT`'s (a 1-level step at most in the smoke's frames, as measured); Vulkan's minimum, 4 bits, would
+  leave up to about 0.04, faint steps in the penumbra that `TENT` doesn't draw.
+- **Specks on v2's scenes:** in Be The Bullet Hell v2's frames (Windows, Vulkan) `TENT_PCF` stays within 1 level of
+  `TENT` almost everywhere, but 15-130 pixels a frame differ by more than 8 levels, at most 61: specks on shadow edges
+  and in reflections beside a glow, which v2 didn't see by eye even at 4x zoom. Not investigated: presumably the taps'
+  small visibility difference where the light is bright enough to make it many levels (a glow, its reflection). The
+  smoke's scene, lit plainly, shows none.
 - **Byte for byte as 0.22.0 is proven on NVIDIA's Vulkan only** (RTX 3070 Ti, 621.14): the tent's SPIR-V is the same
   code, but its set-up moved into the block before the new branch (14 instructions). Metal, which compiles the MSL with
   fast math, and other drivers may round or contract that arithmetic differently: elsewhere `TENT` is 0.22.0's up to
