@@ -4,13 +4,15 @@
  * makes a new surface, and gives the new swapchain what the window had set. This PC can't lose a surface: the test hook
  * btbh_gpu_window_set_surface_lost_test makes an acquire fail with Vulkan's VK_ERROR_SURFACE_LOST_KHR message instead.
  * What follows is real: SDL releases the desktop window and claims it again mid-run, and the frames after it draw.
- * - Two shown windows, the same frames on each (a moving camera, FSR 3, simulated HDR10: this PC's display offers no
- *   HDR composition), IMMEDIATE where the window has it, 2 frames in flight. The second one's surface is lost at
- *   frame 2 of 6: frame 2 is skipped (OK, swapchain_skipped 1, 0 x 0, the scene's work submitted); frame 3 releases
- *   and claims the window again and draws, and frames 3 to 5 are the untouched window's byte for byte (the presented
- *   frame and the simulated HDR10 output). Then the present mode, the format and HDR; the line on stdout, once.
- * - present_clear's acquire: the frame skipped (the window report's swapchain_skipped), then made again; a window whose
- *   new swapchain refuses its HDR composition goes to SDR with the fallback LOST.
+ * - Two shown windows, the same frames on each (a moving camera, FSR 3, simulated HDR10, whose output the test reads
+ *   back), IMMEDIATE where the window has it, 2 frames in flight. The second one's surface is lost at frame 2 of 6:
+ *   frame 2 is skipped (OK, swapchain_skipped 1, 0 x 0, the scene's work submitted); frame 3 releases and claims the
+ *   window again and draws, and frames 3 to 5 are the untouched window's byte for byte (the presented frame and the
+ *   simulated HDR10 output). Then the present mode, the format and HDR; the line on stdout, once.
+ * - present_clear's acquire: the frame skipped (the window report's swapchain_skipped), then made again; where SDL
+ *   doesn't offer HDR10, a window in HDR10 goes to SDR with the fallback LOST.
+ * - Real HDR10 where SDL offers it (this PC: FORCE with the OS's HDR off): SDL's swapchain is HDR10 again after the
+ *   loss, and the window's HDR state unchanged.
  * - Minimized and hidden: the frames are skipped with OK and nothing is tried, then the window shows and the next frame
  *   makes the surface again; a present mode set meanwhile is taken then.
  * - A loss that persists with the window shown: one try a frame, the frames skipped up to
@@ -561,6 +563,46 @@ static void check_present_clear(BTBHGPUDevice *device) {
     btbh_gpu_window_destroy(window);
 }
 
+/* Real HDR where SDL offers HDR10 for the window (this PC's NVIDIA does, with the OS's HDR off: FORCE takes it): the
+   new swapchain is HDR10 again, SDL's own format says so, and the window's HDR state is unchanged. */
+static void check_real_hdr(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "surface lost smoke: HDR10", BTBH_GPU_PRESENT_MODE_VSYNC);
+    BTBHGPUWindow *window = smoke.window;
+    SDL_GPUDevice *gpu = window->device->gpu;
+    SDL_Window *sdl_window = btbh_gpu_window_sdl_window(window);
+    if (!SDL_WindowSupportsGPUSwapchainComposition(gpu, sdl_window, SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084)) {
+        printf("real HDR10: SDL offers no HDR10 here, not run\n");
+        btbh_gpu_window_destroy(window);
+        return;
+    }
+    BTBHGPUCanvasReport report;
+    assert(frame(&smoke, 0u, false, &report) == BTBH_GPU_OK);
+    BTBHGPUWindowHDRSettings settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.mode = BTBH_GPU_HDR_MODE_FORCE;
+    settings.composition = (uint8_t)BTBH_GPU_SWAPCHAIN_HDR10_ST2084;
+    BTBHGPUWindowHDRState before;
+    assert(btbh_gpu_window_set_hdr(window, &settings, &before) == BTBH_GPU_OK);
+    assert(before.active == 1u && before.composition == BTBH_GPU_SWAPCHAIN_HDR10_ST2084);
+    assert(SDL_GetGPUSwapchainTextureFormat(gpu, sdl_window) == SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM);
+    assert(frame(&smoke, 1u, false, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    btbh_gpu_window_set_surface_lost_test(window, 1u);
+    assert(frame(&smoke, 2u, false, &report) == BTBH_GPU_OK && report.swapchain_skipped == 1u);
+    assert(frame(&smoke, 3u, true, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    assert(window->surface_recreate_count == 1u && !window->surface_lost);
+    /* SDL's swapchain is HDR10 again (its claim made it SDR), and the frame drew into it. */
+    assert(SDL_GetGPUSwapchainTextureFormat(gpu, sdl_window) == SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM);
+    uint8_t *pixels = read_rgba8(&smoke);
+    free(pixels);
+    const BTBHGPUWindowHDRState after = hdr_state(&smoke);
+    assert(after.active == 1u && after.composition == BTBH_GPU_SWAPCHAIN_HDR10_ST2084);
+    assert(after.swapchain_format == BTBH_GPU_TEXTURE_FORMAT_RGB10A2_UNORM);
+    assert(after.fallback == BTBH_GPU_HDR_FALLBACK_NONE && after.switch_count == before.switch_count);
+    assert(window->composition == BTBH_GPU_SWAPCHAIN_HDR10_ST2084);
+    printf("real HDR10: skipped, made again; SDL's swapchain RGB10A2 HDR10 again, the HDR state unchanged\n");
+    btbh_gpu_window_destroy(window);
+}
+
 /* Minimized, then hidden: skipped with OK, nothing tried; shown again, the next frame makes the surface again (and
    takes a present mode set meanwhile). */
 static void check_hidden(BTBHGPUDevice *device) {
@@ -671,6 +713,7 @@ int main(void) {
     assert(captured != NULL);
     check_recovery(device);
     check_present_clear(device);
+    check_real_hdr(device);
     check_hidden(device);
     check_persistent(device);
     (void)fflush(stdout);
