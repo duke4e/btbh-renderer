@@ -368,6 +368,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_lean_spot_r6_4.frag|fragment"
         "production_model_lean_spot_r6_5.frag|fragment"
         "production_model_lean_spot_r6_6.frag|fragment"
+        # DIAGNOSTIC (branch diag/lean-round7, RFC 0022's Round 7, not for release): step 5 with the palette replaced by
+        # the surface detail baked at load (BTBH_LEAN_R7_BAKED), and the bake's own shader (drawn with
+        # production_post.vert into each layer and level of the renderer's array);
+        # BTBH_GPU_DIAG_MODEL_FS=lean_spot_r7 or lean_spot_r7_aniso draws every _lean_spot pipeline with it.
+        "production_model_lean_spot_r7.frag|fragment"
+        "production_detail_bake.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -395,6 +401,8 @@ if(BTBH_BUILD_GPU_SPIKE)
             shadercross
             "${_shader_source}"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_surface.hlsli"
+            # (diag/lean-round7: the slab and pane functions, moved verbatim out of production_model.frag.hlsl.)
+            "${BTBH_RENDERER_ROOT}/shaders/gpu/production_surface_detail.hlsli"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_dig_mask.hlsli"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_world_detail.hlsli"
             # RFC 0020 (since 0.18.0): the cover and still ice, which the scene fragment shaders include.

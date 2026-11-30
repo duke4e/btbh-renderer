@@ -80,6 +80,21 @@
 #if BTBH_LEAN_R6 < 0 || BTBH_LEAN_R6 > 6
 #error "BTBH_LEAN_R6 is 0 to 6"
 #endif
+// DIAGNOSTIC (branch diag/lean-round7, RFC 0022's Round 7, not for release): BTBH_LEAN_R7_BAKED 1, in
+// production_model_lean_spot_r7.frag (with Round 6's step 3), takes the surface detail from an RGBA8 2D array the
+// renderer bakes at load with apply_surface_detail's own functions (production_detail_bake.frag.hlsl), at sampler
+// slot 7 after _lean_spot's seven: btbh_r7_baked_detail in place of step 5's palette, with each pattern's grain,
+// stains, slabs, joints, frames and shades, filtered by the sampler (trilinear, or 4x anisotropic: the renderer's
+// choice). No bump, no lit windows, no lens glow. 0 (every other file): nothing changes, to the byte.
+#ifndef BTBH_LEAN_R7_BAKED
+#define BTBH_LEAN_R7_BAKED 0
+#endif
+#if BTBH_LEAN_R7_BAKED && !BTBH_LEAN_SPOT_ONLY
+#error "BTBH_LEAN_R7_BAKED is a production_model_lean_spot.frag diagnostic (BTBH_LEAN_SPOT_ONLY)"
+#endif
+#if BTBH_LEAN_R7_BAKED && BTBH_LEAN_R6_PALETTE
+#error "BTBH_LEAN_R7_BAKED replaces Round 6's palette (BTBH_LEAN_R6_PALETTE): not both"
+#endif
 // (A surface variant branch the lean tier drops, drawn as SURFACE_NONE: its condition is never true.)
 #if BTBH_LEAN
 #define BTBH_LEAN_OUT && false
@@ -124,6 +139,11 @@ SamplerComparisonState directional_shadow_compare_sampler : register(s5, space2)
 #endif
 Texture2D<float> dig_mask_texture : register(t6, space2);
 SamplerState dig_mask_sampler : register(s6, space2);
+#if BTBH_LEAN_R7_BAKED
+// (Round 7: the baked surface detail, the renderer's array after the dig mask: three layers, btbh_r7_baked_detail.)
+Texture2DArray<float4> baked_detail_texture : register(t7, space2);
+SamplerState baked_detail_sampler : register(s7, space2);
+#endif
 #else
 Texture2D<float> dig_mask_texture : register(t5, space2);
 SamplerState dig_mask_sampler : register(s5, space2);
@@ -2279,77 +2299,7 @@ FragmentOutput rc_scene_targets(
 }
 #endif
 
-// Paving slab profile at `value` (in cells: a slab is two cells long and one wide, every other row
-// shifted by half a slab): 1 on a slab's top, 0 in its joints, with a short bevel between. `shade`
-// returns the slab's own shade in -0.5..0.5. Joints and bevels widen with the pixel footprint (cells
-// per pixel), so they never get thinner than a pixel.
-float btbh_paving_slab(float2 value, float footprint, out float shade)
-{
-    const float row = floor(value.y);
-    const float along = value.x * 0.5f + (fmod(row, 2.0f) != 0.0f ? 0.5f : 0.0f);
-    const float column = floor(along);
-    shade = btbh_detail_hash(float2(column, row) + float2(3.0f, 7.0f)) - 0.5f;
-    const float2 local = float2(frac(along) * 2.0f, frac(value.y));
-    const float2 to_joint = min(local, float2(2.0f, 1.0f) - local);
-    const float edge = min(to_joint.x, to_joint.y);
-    const float joint = 0.04f + footprint * 0.5f;
-    return smoothstep(joint, joint + 0.1f + footprint, edge);
-}
-
-// A lamp's lens (detail pattern 6: car head and tail lights, beacons) shines its own colour this many times over
-// at night, as the windows' light (surface_wetness.y) rises: bright enough to bloom.
-static const float btbh_lamp_lens_gain = 8.0f;
-
-// BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (since 0.11.0): the instance's light (btbh_instance_light_factor), set
-// by shade_fragment before anything reads it; 1 for a batch without the flag. It scales the material's emission (as
-// its energy), the glass's share of lit panes and the lamp lens's glow. Each is a product with it in place of the
-// value it scales, so at 1 every result is the value's own, bit for bit.
-static float btbh_light_factor = 1.0f;
-
-// Glass (detail pattern 5) reflects like coated glass, and its own colour shows half as strongly: what lies
-// behind a window is darker than the wall around it.
-static const float btbh_glass_reflectance = 0.12f;
-static const float btbh_glass_diffuse = 0.5f;
-
-// A glass wall's pane: a world-space grid of detail_parameters.z panes per render unit, across the wall and up
-// it (a storey and a bay each). Returns false on level glass (roofs, skylights), which has no panes. `inside` is
-// 1 within a pane and 0 on its frame; frames widen with the pixel footprint (panes per pixel), then fade into
-// the glass, so far growth stages do not shimmer.
-bool btbh_glass_pane(
-    float3 world_position,
-    float3 face_normal,
-    float footprint,
-    out float2 cell,
-    out float inside
-)
-{
-    cell = float2(0.0f, 0.0f);
-    inside = 1.0f;
-    if (length(face_normal.xz) < 0.5f)
-    {
-        return false;
-    }
-    // The wall's heading snaps to one of 16: the face normal from the position derivatives wobbles by a fraction
-    // of a degree from pixel to pixel, which a few hundred render units from the origin moved the pane edges by
-    // whole panes (ragged lit windows). A heading up to 11 degrees off stretches the panes by 2 % at most.
-    const float heading = round(atan2(face_normal.z, face_normal.x) * (8.0f / 3.14159265f))
-        * (3.14159265f / 8.0f);
-    const float2 across = float2(-sin(heading), cos(heading));
-    const float2 pane = float2(
-        dot(world_position.xz, across),
-        world_position.y
-    ) * detail_parameters.z;
-    cell = floor(pane);
-    const float2 local = frac(pane);
-    const float edge = min(min(local.x, 1.0f - local.x), min(local.y, 1.0f - local.y));
-    const float frame = 0.03f + footprint * 0.5f;
-    inside = lerp(
-        1.0f,
-        smoothstep(frame, frame + 0.04f + footprint, edge),
-        saturate((0.3f - footprint) * 5.0f)
-    );
-    return true;
-}
+#include "production_surface_detail.hlsli"
 
 // A pane's light at night (surface_wetness.y is its energy): about detail_parameters.y of the panes are lit,
 // some storeys of a block more than others, each a warm, neutral or cool white at its own brightness. The light
@@ -2446,6 +2396,117 @@ void btbh_r6_surface_palette(float3 world_position, inout float4 albedo)
             }
         }
     }
+}
+#endif
+
+#if BTBH_LEAN_R7_BAKED
+// DIAGNOSTIC (Round 7): apply_surface_detail's albedo from the renderer's baked array
+// (production_detail_bake.frag.hlsl: the same functions, each layer a tile of whole periods, each level drawn at its
+// own footprint), at the coordinates apply_surface_detail takes: the position times detail_parameters.z, its xz
+// (ground, grass, paving), the facade's three planes weighted by the face normal, the glass wall's pane grid (its
+// heading snapped to one of 16, as btbh_glass_pane), and the stains' broad lattice. The tints are the full shader's:
+// the paving's from its coefficients (quadratic in x), the grass's drift from the broad layer, the street darkening
+// and the glass's half as they are. A sample's level is the sampler's (the texture LOD bias as the full shader scales
+// its footprint), so the joints, frames and octaves fade as apply_surface_detail's do. No bump, no lit windows, no lens
+// glow (as Round 6's step 5).
+static const float btbh_r7_tile = 8.0f;
+static const float btbh_r7_broad_tile = 16.0f;
+static const float btbh_r7_cells_layer = 0.0f;
+static const float btbh_r7_paving_layer = 1.0f;
+static const float btbh_r7_broad_layer = 2.0f;
+
+float4 btbh_r7_sample(float2 tile_position, float layer)
+{
+    return baked_detail_texture.SampleBias(
+        baked_detail_sampler,
+        float3(tile_position, layer),
+        procedural_controls.w
+    );
+}
+
+void btbh_r7_baked_detail(float3 world_position, inout float4 albedo)
+{
+    const uint pattern = (uint)(detail_parameters.w + 0.5f);
+    if (pattern == 0u || pattern == 6u)
+    {
+        return;
+    }
+    if (pattern == 7u)
+    {
+        albedo.rgb *= btbh_street_darkening(world_position.y);
+        return;
+    }
+    const float x = detail_parameters.x;
+    const float3 position = world_position * detail_parameters.z;
+    // apply_surface_detail's face normal: the position's derivatives, taken at the top of shade_fragment.
+    const float3 face = cross(btbh_position_dx, btbh_position_dy);
+    const float face_area = length(face);
+    const float3 face_normal = face_area > 0.0f ? face / face_area : float3(0.0f, 1.0f, 0.0f);
+    if (pattern == 5u)
+    {
+        albedo.rgb *= btbh_glass_diffuse;
+        const float heading = round(atan2(face_normal.z, face_normal.x) * (8.0f / 3.14159265f))
+            * (3.14159265f / 8.0f);
+        const float2 across = float2(-sin(heading), cos(heading));
+        const float2 pane = float2(dot(world_position.xz, across), world_position.y) * detail_parameters.z;
+        // (Sampled on every pixel of the draw, so the sample's derivatives are the quad's; level glass, which has no
+        // panes, keeps its half.)
+        const float4 panes = btbh_r7_sample(pane / btbh_r7_tile, btbh_r7_cells_layer);
+        if (length(face_normal.xz) >= 0.5f)
+        {
+            // 0.5 (1 + 2 x shade) lerp(0.6, 1, inside): the frames and the frames times the shade.
+            const float frames = panes.g * 0.5f + 0.5f;
+            const float shaded = panes.b - 0.5f;
+            albedo.rgb *= max(frames + x * 2.0f * shaded, 0.0f);
+        }
+        return;
+    }
+    const float4 broad = btbh_r7_sample((position.xz * 0.083f + 5.17f) / btbh_r7_broad_tile, btbh_r7_broad_layer);
+    const float stain = broad.r - 0.5f;
+    float3 tint;
+    if (pattern == 4u)
+    {
+        const float4 coded = btbh_r7_sample(position.xz / btbh_r7_tile, btbh_r7_paving_layer);
+        const float c0 = coded.r * 0.3f + 0.7f;
+        const float c1 = coded.g * 4.5f - 2.75f;
+        const float c2 = coded.b * 4.5f - 2.25f;
+        const float c3 = coded.a * 2.5f - 1.25f;
+        // (1 + x (2 height + stain)) (1 + 2.4 x shade) (1 - 0.26 joint), expanded.
+        tint = (c0 + x * (c1 + x * c2) + stain * x * (c0 + x * c3)).xxx;
+    }
+    else
+    {
+        float height;
+        if (pattern == 3u)
+        {
+            float3 weights = abs(face_normal);
+            weights *= weights;
+            weights *= weights;
+            weights /= max(weights.x + weights.y + weights.z, 0.0001f);
+            height = weights.x * btbh_r7_sample(position.zy / btbh_r7_tile, btbh_r7_cells_layer).r
+                + weights.y * btbh_r7_sample(position.xz / btbh_r7_tile, btbh_r7_cells_layer).r
+                + weights.z * btbh_r7_sample(position.xy / btbh_r7_tile, btbh_r7_cells_layer).r
+                - 0.5f * (weights.x + weights.y + weights.z);
+        }
+        else
+        {
+            height = btbh_r7_sample(position.xz / btbh_r7_tile, btbh_r7_cells_layer).r - 0.5f;
+        }
+        tint = float3(1.0f, 1.0f, 1.0f) + x * (2.0f * height + stain);
+        if (pattern == 2u)
+        {
+            tint *= lerp(
+                float3(1.0f, 1.0f, 1.0f) + x * float3(0.35f, 0.1f, -0.55f),
+                float3(1.0f, 1.0f, 1.0f) + x * float3(-0.45f, 0.08f, 0.3f),
+                broad.g
+            );
+        }
+        else if (pattern == 3u)
+        {
+            tint *= btbh_street_darkening(world_position.y);
+        }
+    }
+    albedo.rgb *= max(tint, float3(0.0f, 0.0f, 0.0f));
 }
 #endif
 
@@ -2981,6 +3042,10 @@ FragmentOutput shade_fragment(FragmentInput input)
 #if BTBH_LEAN_R6_PALETTE
     // (Round 6, step 5: the surface detail's palette, its mean albedo factor without its grain.)
     btbh_r6_surface_palette(input.world_position, albedo_sample);
+#endif
+#if BTBH_LEAN_R7_BAKED
+    // (Round 7: the surface detail from the baked array, in place of step 5's palette; its samples before the discard.)
+    btbh_r7_baked_detail(input.world_position, albedo_sample);
 #endif
 #else
     if (world_detail_mode.x != 0u)
