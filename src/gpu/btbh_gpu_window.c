@@ -1806,6 +1806,10 @@ void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window) {
     btbh_gpu_hdr_restore_error(&saved);
 }
 
+uint8_t btbh_gpu_window_frame_skipped(const BTBHGPUWindow *window) {
+    return window != NULL && window->last_present_skipped ? 1u : 0u;
+}
+
 void btbh_gpu_window_set_surface_lost_test(BTBHGPUWindow *window, uint32_t count) {
     if (window != NULL) {
         window->test_surface_lost_acquires = count;
@@ -2166,6 +2170,10 @@ BTBHGPUResult btbh_gpu_window_present_clear(
     uint8_t alpha,
     BTBHGPUWindowReport *report
 ) {
+    /* (0.24.1: btbh_gpu_window_frame_skipped answers for this present from here.) */
+    if (window != NULL) {
+        window->last_present_skipped = false;
+    }
     if (
         window == NULL ||
         window->window == NULL ||
@@ -2242,6 +2250,7 @@ BTBHGPUResult btbh_gpu_window_present_clear(
         report->error_stage = BTBH_GPU_ERROR_STAGE_NONE;
         report->message[0] = '\0';
         report->swapchain_skipped = acquired == BTBH_GPU_SWAPCHAIN_SKIPPED ? 1u : 0u;
+        window->last_present_skipped = acquired == BTBH_GPU_SWAPCHAIN_SKIPPED;
         return report->result;
     }
     SDL_GPUTexture *present_target =

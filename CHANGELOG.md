@@ -13,11 +13,13 @@ came back from the home screen: the swapchain acquire failed with `vkGetPhysical
 VK_ERROR_SURFACE_LOST_KHR`, the canvas present returned it as `BTBH_GPU_WINDOW_FAILURE`, and v2 treats that as fatal.
 Android destroys a window's surface in the background, and SDL 3.4.2's Vulkan backend makes a lost surface again only
 after a present met the loss; when its own swapchain re-make meets it first, every later acquire fails. No SDL release
-fixes that path yet (below). Now a lost surface skips the frame with `BTBH_GPU_OK` and the report's new
-`swapchain_skipped`, and the next frame's start releases the window from the GPU device and claims it again, which
-makes a new surface, with the window's present mode and HDR composition (its frames in flight carry over); that frame
-draws. A frame that doesn't lose its surface draws as 0.24.0's. Shaders: 0.24.0's, unchanged. Rust bindings: regenerate
-for the two report fields and `BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED`.
+fixes that path yet (below). Now a lost surface skips the frame with `BTBH_GPU_OK`, which the new
+`btbh_gpu_window_frame_skipped` reports (and `present_clear`'s report), and the next frame's start releases the window
+from the GPU device and claims it again, which makes a new surface, with the window's present mode and HDR composition
+(its frames in flight carry over); that frame draws. A frame that doesn't lose its surface draws as 0.24.0's. **No
+struct changed size:** a host built against 0.24.0's header stays memory-safe without regenerating anything. Shaders:
+0.24.0's, unchanged. Rust bindings: regenerate only for the new function and `BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED`
+(the window report's new field sits in a byte that was reserved).
 
 The renderer's checks on the branch (Windows, Vulkan, RTX 3070 Ti): `check.ps1` 64/64 with the new
 `btbh_gpu_surface_lost_smoke`, the Swift suite 306 tests (2 skipped, 0 failures), clang 19 `-Werror` natively and as
@@ -56,9 +58,10 @@ it also takes a game that keeps drawing. v2 needs to do nothing more; it may log
 - **A lost swapchain surface skips the frame instead of failing it**, at every acquire of the window's swapchain (the
   canvas present's and `btbh_gpu_window_present_clear`'s, through one helper):
   - an acquire whose SDL error names a lost surface (`SURFACE_LOST` from any Vulkan call, `NATIVE_WINDOW_IN_USE`, SDL's
-    own surface re-make, a surface that no longer presents) returns `BTBH_GPU_OK` with `swapchain_skipped` 1: the
-    frame's offscreen work (the scene, the canvas's target passes) is submitted and nothing is presented, as on a
-    minimized window (a read-back requested for that frame fails, as there). Other acquire failures fail as before;
+    own surface re-make, a surface that no longer presents) returns `BTBH_GPU_OK`, and `btbh_gpu_window_frame_skipped`
+    reads 1 (and `present_clear`'s report has `swapchain_skipped` 1; a skipped canvas frame reports 0 x 0): the frame's
+    offscreen work (the scene, the canvas's target passes) is submitted and nothing is presented, as on a minimized
+    window (a read-back requested for that frame fails, as there). Other acquire failures fail as before;
   - the next frame's start (its first present) releases the window from the GPU device and claims it again, gives the
     new swapchain the present mode (chosen again for the host's request, as the claim does) and the HDR composition
     (RFC 0017; when the new surface doesn't offer it, SDR with the fallback `LOST`), and checks its SDR format against
@@ -79,14 +82,18 @@ it also takes a game that keeps drawing. v2 needs to do nothing more; it may log
     re-check waits, and `btbh_gpu_window_hdr_state` keeps the compositions SDL listed before the loss.
 
 #### Added
-- **`BTBHGPUWindowReport.swapchain_skipped`** (from a reserved byte: the struct keeps its size) and
-  **`BTBHGPUCanvasReport.swapchain_skipped`** (appended with three reserved bytes: the struct grows from 276 to 280
-  bytes), 1 on a frame a lost surface skipped; **`BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED`**.
+- **`btbh_gpu_window_frame_skipped(window)`**: 1 when the window's last present (`btbh_gpu_window_canvas_present` or
+  `btbh_gpu_window_present_clear`) returned `BTBH_GPU_OK` but skipped its frame for a lost surface; 0 otherwise (a
+  frame presented, a failed present, a minimized or hidden window's frame, no present yet, a NULL window).
+- **`BTBHGPUWindowReport.swapchain_skipped`**, the same for `present_clear`, in the first reserved byte after `hidden`.
+- **`BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED`** for both.
+- **No struct changed size or layout:** `BTBHGPUWindowReport` is 300 bytes and `BTBHGPUCanvasReport` 276, as in
+  0.24.0. `btbh_gpu_contract_test` asserts both sizes and the message offsets (0.24.0's, measured against its header).
 - **`btbh_gpu_surface_lost_smoke`**, in `check.ps1` and `check.sh`. This PC can't lose a surface: an internal test hook
   fails an acquire with Vulkan's `VK_ERROR_SURFACE_LOST_KHR` message, and the recovery after it is real (SDL releases
   the shown window and claims it again mid-run):
   - two shown windows draw the same frames (a moving camera, FSR 3, simulated HDR10, IMMEDIATE, 2 frames in flight),
-    and the second loses its surface at frame 2: that frame returns OK with `swapchain_skipped` 1 and 0 x 0; frame 3
+    and the second loses its surface at frame 2: that frame returns OK, 0 x 0, the query 1 (0 again after it); frame 3
     makes the surface again in one try and draws; frames 3 to 5 are the untouched window's byte for byte, the
     presented frame (0 of 61,440 bytes differ) and the HDR10 output alike; the present mode, SDL's format and the HDR
     state are the ones from before;
@@ -96,8 +103,8 @@ it also takes a game that keeps drawing. v2 needs to do nothing more; it may log
   - minimized, then hidden: 10 frames skipped with OK and no try; shown again, the next frame makes the surface again
     and takes the V-Sync set meanwhile;
   - a loss that persists with the window shown: 60 frames skipped with OK, then `BTBH_GPU_WINDOW_FAILURE` each frame
-    with SDL's error and the count; 62 tries in 63 frames, one a frame; once the acquires work again, the next frame
-    draws;
+    with SDL's error and the count (the query 0: a failed present skipped nothing); 62 tries in 63 frames, one a frame;
+    once the acquires work again, the next frame draws;
   - the renderer's line on stdout once in the process, though five windows made their surfaces again.
 
 ## [0.24.0] — 2026-11-30

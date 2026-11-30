@@ -386,6 +386,9 @@ struct BTBHGPUWindow {
     bool surface_released;
     bool surface_recreate_tried;
     bool pending_swapchain_skipped;
+    /* The window's last present (canvas or present_clear) returned OK but skipped its frame for a lost surface
+       (btbh_gpu_window_frame_skipped): cleared at each of those presents' start, set by its OK skip. */
+    bool last_present_skipped;
     uint32_t surface_skipped_frames;
     uint32_t surface_shown_failures;
     uint32_t surface_lost_count;

@@ -1,15 +1,17 @@
 /* A lost swapchain surface (0.24.1). Android destroys a window's surface when the app goes to the background, and SDL
- * 3.4.2's Vulkan backend can then fail every later swapchain acquire; the renderer skips such a frame (OK, the report's
- * swapchain_skipped) and, at the next frame's start, releases the window from the GPU device and claims it again, which
- * makes a new surface, and gives the new swapchain what the window had set. This PC can't lose a surface: the test hook
+ * 3.4.2's Vulkan backend can then fail every later swapchain acquire; the renderer skips such a frame (OK, and
+ * btbh_gpu_window_frame_skipped says so; present_clear's report too) and, at the next frame's start, releases the
+ * window from the GPU device and claims it again, which makes a new surface, and gives the new swapchain what the window
+ * had set. This PC can't lose a surface: the test hook
  * btbh_gpu_window_set_surface_lost_test makes an acquire fail with Vulkan's VK_ERROR_SURFACE_LOST_KHR message instead.
  * What follows is real: SDL releases the desktop window and claims it again mid-run, and the frames after it draw.
  * - Two shown windows, the same frames on each (a moving camera, FSR 3, simulated HDR10, whose output the test reads
  *   back), IMMEDIATE where the window has it, 2 frames in flight. The second one's surface is lost at frame 2 of 6:
- *   frame 2 is skipped (OK, swapchain_skipped 1, 0 x 0, the scene's work submitted); frame 3 releases and claims the
+ *   frame 2 is skipped (OK, the query 1, 0 x 0, the scene's work submitted); frame 3 releases and claims the
  *   window again and draws, and frames 3 to 5 are the untouched window's byte for byte (the presented frame and the
  *   simulated HDR10 output). Then the present mode, the format and HDR; the line on stdout, once.
- * - present_clear's acquire: the frame skipped (the window report's swapchain_skipped), then made again; where SDL
+ * - present_clear's acquire: the frame skipped (the window report's swapchain_skipped and the query), then made again;
+ *   a failed present and a NULL window read 0 from the query (the persistent part below); where SDL
  *   doesn't offer HDR10, a window in HDR10 goes to SDR with the fallback LOST.
  * - Real HDR10 where SDL offers it (this PC: FORCE with the OS's HDR off): SDL's swapchain is HDR10 again after the
  *   loss, and the window's HDR state unchanged.
@@ -390,8 +392,13 @@ static uint8_t *read_rgba8(SmokeWindow *smoke) {
     BTBHGPUCanvasReport report;
     assert(btbh_gpu_window_readback_presented_frame(smoke->window, pixels, size, &report) == BTBH_GPU_OK);
     assert(report.drawable_width == smoke->width && report.drawable_height == smoke->height);
-    assert(report.swapchain_skipped == 0u);
     return pixels;
+}
+
+/* btbh_gpu_window_frame_skipped (0.24.1): the window's last present (canvas or present_clear) skipped its frame for a
+   lost surface. The canvas report keeps 0.24.0's layout, so this is the canvas's way to know. */
+static bool skipped(const SmokeWindow *smoke) {
+    return btbh_gpu_window_frame_skipped(smoke->window) != 0u;
 }
 
 /* The simulated HDR10 swapchain (RGB10A2 words), raw. */
@@ -457,22 +464,26 @@ static void check_recovery(BTBHGPUDevice *device) {
         const bool read = index >= 3u;
         BTBHGPUCanvasReport report;
         assert(frame(&untouched, index, read, &report) == BTBH_GPU_OK);
-        assert(report.swapchain_skipped == 0u && report.drawable_width == untouched.width);
+        assert(!skipped(&untouched) && report.drawable_width == untouched.width);
         if (index == 2u) {
             btbh_gpu_window_set_surface_lost_test(window, 1u);
         }
         assert(frame(&lost, index, read, &report) == BTBH_GPU_OK);
         if (index == 2u) {
             /* Skipped: OK, nothing presented, the scene's work submitted; the surface waits for the next frame. */
-            assert(report.swapchain_skipped == 1u && report.drawable_width == 0u && report.drawable_height == 0u);
+            assert(skipped(&lost) && report.drawable_width == 0u && report.drawable_height == 0u);
             assert(window->surface_lost && window->surface_lost_count == 1u && window->surface_skipped_frames == 1u);
             assert(window->surface_recreate_attempts == 0u && !window->surface_released);
             assert(strstr(window->surface_error, "VK_ERROR_SURFACE_LOST_KHR") != NULL);
-            printf("frame 2: skipped with OK, swapchain_skipped 1, %u x %u\n", report.drawable_width,
+            /* (A read-back doesn't present: it leaves the answer as it is.) */
+            uint8_t *last = read_rgba8(&untouched);
+            free(last);
+            assert(skipped(&lost) && !skipped(&untouched));
+            printf("frame 2: skipped with OK, btbh_gpu_window_frame_skipped 1, %u x %u\n", report.drawable_width,
                 report.drawable_height);
             continue;
         }
-        assert(report.swapchain_skipped == 0u && report.drawable_width == lost.width);
+        assert(!skipped(&lost) && report.drawable_width == lost.width);
         if (index == 3u) {
             /* Released from the GPU device and claimed again at this frame's start: one try, it took. */
             assert(!window->surface_lost && !window->surface_released);
@@ -530,13 +541,14 @@ static void check_present_clear(BTBHGPUDevice *device) {
     SmokeWindow smoke = open_window(device, "surface lost smoke: present_clear", BTBH_GPU_PRESENT_MODE_VSYNC);
     BTBHGPUWindow *window = smoke.window;
     BTBHGPUWindowReport report;
-    assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u && !skipped(&smoke));
     /* (Where SDL offers HDR10 here, an HDR display, macOS' Metal, the refusal can't be shown: the window stays SDR.) */
     const bool offers_hdr10 = SDL_WindowSupportsGPUSwapchainComposition(window->device->gpu,
         btbh_gpu_window_sdl_window(window), SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084);
     btbh_gpu_window_set_surface_lost_test(window, 1u);
     assert(clear(&smoke, &report) == BTBH_GPU_OK);
-    assert(report.swapchain_skipped == 1u && report.claimed == 1u && window->surface_lost);
+    /* (The report's field and the query agree.) */
+    assert(report.swapchain_skipped == 1u && skipped(&smoke) && report.claimed == 1u && window->surface_lost);
     if (!offers_hdr10) {
         /* As a real HDR10 window: the new surface doesn't offer it (on this PC SDL offers none), so SDR and the
            fallback LOST. */
@@ -546,7 +558,7 @@ static void check_present_clear(BTBHGPUDevice *device) {
         window->composition = BTBH_GPU_SWAPCHAIN_HDR10_ST2084;
     }
     assert(clear(&smoke, &report) == BTBH_GPU_OK);
-    assert(report.swapchain_skipped == 0u && report.composition == BTBH_GPU_SWAPCHAIN_SDR);
+    assert(report.swapchain_skipped == 0u && !skipped(&smoke) && report.composition == BTBH_GPU_SWAPCHAIN_SDR);
     assert(window->surface_recreate_count == 1u && !window->surface_lost);
     assert(SDL_GetGPUSwapchainTextureFormat(window->device->gpu, btbh_gpu_window_sdl_window(window)) ==
         window->sdr_format);
@@ -585,10 +597,10 @@ static void check_real_hdr(BTBHGPUDevice *device) {
     assert(btbh_gpu_window_set_hdr(window, &settings, &before) == BTBH_GPU_OK);
     assert(before.active == 1u && before.composition == BTBH_GPU_SWAPCHAIN_HDR10_ST2084);
     assert(SDL_GetGPUSwapchainTextureFormat(gpu, sdl_window) == SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM);
-    assert(frame(&smoke, 1u, false, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    assert(frame(&smoke, 1u, false, &report) == BTBH_GPU_OK && !skipped(&smoke));
     btbh_gpu_window_set_surface_lost_test(window, 1u);
-    assert(frame(&smoke, 2u, false, &report) == BTBH_GPU_OK && report.swapchain_skipped == 1u);
-    assert(frame(&smoke, 3u, true, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    assert(frame(&smoke, 2u, false, &report) == BTBH_GPU_OK && skipped(&smoke));
+    assert(frame(&smoke, 3u, true, &report) == BTBH_GPU_OK && !skipped(&smoke));
     assert(window->surface_recreate_count == 1u && !window->surface_lost);
     /* SDL's swapchain is HDR10 again (its claim made it SDR), and the frame drew into it. */
     assert(SDL_GetGPUSwapchainTextureFormat(gpu, sdl_window) == SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM);
@@ -612,12 +624,13 @@ static void check_hidden(BTBHGPUDevice *device) {
     BTBHGPUWindowReport report;
     assert(clear(&smoke, &report) == BTBH_GPU_OK);
     btbh_gpu_window_set_surface_lost_test(window, 1u);
-    assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 1u);
+    assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 1u && skipped(&smoke));
     assert(window->surface_shown_failures == 1u);
     BTBHGPUWindowReport state_report;
     assert(btbh_gpu_window_minimize(window, &state_report) == BTBH_GPU_OK && state_report.minimized == 1u);
     for (uint32_t index = 0u; index < 5u; ++index) {
         assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 1u && report.minimized == 1u);
+        assert(skipped(&smoke));
     }
     /* A present mode set while the surface is lost: kept for the new swapchain. */
     assert(btbh_gpu_window_set_present_mode(window, BTBH_GPU_PRESENT_MODE_VSYNC, &state_report) == BTBH_GPU_OK);
@@ -633,7 +646,7 @@ static void check_hidden(BTBHGPUDevice *device) {
     assert(SDL_ShowWindow(sdl_window));
     (void)SDL_SyncWindow(sdl_window);
     SDL_PumpEvents();
-    assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u && !skipped(&smoke));
     assert(window->surface_recreate_attempts == 1u && window->surface_recreate_count == 1u);
     assert(report.present_mode == BTBH_GPU_PRESENT_MODE_VSYNC && window->present_mode == BTBH_GPU_PRESENT_MODE_VSYNC);
     printf("minimized and hidden: 10 frames skipped with OK and no try; shown: made again at the next frame, VSYNC "
@@ -651,7 +664,8 @@ static void check_persistent(BTBHGPUDevice *device) {
     btbh_gpu_window_set_surface_lost_test(window, UINT32_MAX);
     uint32_t frames = 0u;
     for (uint32_t index = 1u; index <= BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT; ++index) {
-        assert(frame(&smoke, index, false, &report) == BTBH_GPU_OK && report.swapchain_skipped == 1u);
+        assert(frame(&smoke, index, false, &report) == BTBH_GPU_OK && skipped(&smoke));
+        assert(report.drawable_width == 0u && report.drawable_height == 0u);
         frames += 1u;
         /* (The first frame meets the loss; every later one tries once at its start.) */
         assert(window->surface_recreate_attempts == frames - 1u);
@@ -659,14 +673,16 @@ static void check_persistent(BTBHGPUDevice *device) {
     for (uint32_t index = 0u; index < 2u; ++index) {
         assert(frame(&smoke, 100u, false, &report) == BTBH_GPU_WINDOW_FAILURE);
         frames += 1u;
-        assert(report.swapchain_skipped == 0u && strstr(report.message, "VK_ERROR_SURFACE_LOST_KHR") != NULL);
+        /* (A failed present skipped nothing: the query says 0.) */
+        assert(!skipped(&smoke) && strstr(report.message, "VK_ERROR_SURFACE_LOST_KHR") != NULL);
         assert(strstr(report.message, "wasn't made again in 60 frames") != NULL);
         assert(window->surface_recreate_attempts == frames - 1u);
     }
     printf("persistent: %u frames skipped with OK, then an error: %s\n", BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT,
         report.message);
     btbh_gpu_window_set_surface_lost_test(window, 0u);
-    assert(frame(&smoke, 101u, false, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    assert(frame(&smoke, 101u, false, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(btbh_gpu_window_frame_skipped(NULL) == 0u);
     frames += 1u;
     assert(window->surface_recreate_attempts == frames - 1u && window->surface_recreate_count == frames - 1u);
     assert(window->surface_shown_failures == 0u && window->surface_skipped_frames == 0u);

@@ -126,6 +126,36 @@ _Static_assert(
     "the window descriptor must keep its 64-bit size"
 );
 
+/* 0.24.1, a patch: the window and canvas reports keep 0.24.0's sizes (measured against 0.24.0's header on Windows,
+ * x64), so a host built against 0.24.0's header passes structs the renderer fills without writing past them. The
+ * window report's swapchain_skipped took the first reserved byte after hidden; the canvas report is unchanged (its
+ * skipped frame is btbh_gpu_window_frame_skipped's). Both are 4-byte fields, bytes and chars, so the sizes hold on
+ * every platform the renderer builds for. */
+#define BTBH_GPU_0240_WINDOW_REPORT_SIZE 300u
+#define BTBH_GPU_0240_WINDOW_REPORT_MESSAGE_OFFSET 44u
+#define BTBH_GPU_0240_CANVAS_REPORT_SIZE 276u
+#define BTBH_GPU_0240_CANVAS_REPORT_MESSAGE_OFFSET 20u
+_Static_assert(
+    sizeof(BTBHGPUWindowReport) == BTBH_GPU_0240_WINDOW_REPORT_SIZE,
+    "BTBHGPUWindowReport must keep 0.24.0's size (300 bytes)"
+);
+_Static_assert(
+    offsetof(BTBHGPUWindowReport, message) == BTBH_GPU_0240_WINDOW_REPORT_MESSAGE_OFFSET,
+    "BTBHGPUWindowReport.message must keep 0.24.0's offset"
+);
+_Static_assert(
+    offsetof(BTBHGPUWindowReport, swapchain_skipped) == offsetof(BTBHGPUWindowReport, hidden) + 1u,
+    "swapchain_skipped must take the reserved byte after hidden"
+);
+_Static_assert(
+    sizeof(BTBHGPUCanvasReport) == BTBH_GPU_0240_CANVAS_REPORT_SIZE,
+    "BTBHGPUCanvasReport must keep 0.24.0's size (276 bytes)"
+);
+_Static_assert(
+    offsetof(BTBHGPUCanvasReport, message) == BTBH_GPU_0240_CANVAS_REPORT_MESSAGE_OFFSET,
+    "BTBHGPUCanvasReport.message must keep 0.24.0's offset"
+);
+
 /* The mirror flag takes the padding byte after upscale_mode, so the
  * radiance-cascade block keeps its offset and the struct its size. */
 _Static_assert(

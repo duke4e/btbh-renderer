@@ -179,14 +179,15 @@ typedef struct BTBHGPUWindowReport {
     uint8_t hidden;
     /* 1 (since 0.24.1) when btbh_gpu_window_present_clear returned OK but skipped the frame because the window's
        swapchain surface is lost (see btbh_gpu_window_present_clear): nothing was presented. 0 otherwise, a minimized or
-       hidden window's frame included (it presents nothing either, as before). */
+       hidden window's frame included (it presents nothing either, as before). It takes a reserved byte: the report
+       keeps 0.24.0's size. */
     uint8_t swapchain_skipped;
     uint8_t reserved[4];
     char message[256];
 } BTBHGPUWindowReport;
 
-/* Defined when BTBHGPUWindowReport.swapchain_skipped and BTBHGPUCanvasReport.swapchain_skipped exist, and a lost
-   swapchain surface skips frames instead of failing them (since 0.24.1). */
+/* Defined when BTBHGPUWindowReport.swapchain_skipped and btbh_gpu_window_frame_skipped exist, and a lost swapchain
+   surface skips frames instead of failing them (since 0.24.1). No struct changed size. */
 #define BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED 1
 
 typedef struct BTBHGPUPlatformSnapshot {
@@ -557,11 +558,6 @@ typedef struct BTBHGPUCanvasReport {
     uint32_t batch_count;
     uint32_t vertex_count;
     char message[256];
-    /* 1 (since 0.24.1) when btbh_gpu_window_canvas_present returned OK but skipped the frame because the window's
-       swapchain surface is lost (see btbh_gpu_window_canvas_present): its offscreen work was submitted, nothing was
-       presented, drawable_width and drawable_height are 0. 0 otherwise. The read-backs leave it 0. */
-    uint8_t swapchain_skipped;
-    uint8_t reserved[3];
 } BTBHGPUCanvasReport;
 
 typedef struct BTBHGPUModelReport {
@@ -2418,9 +2414,9 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    window's surface when the app goes to the background; with SDL 3.4.2's Vulkan backend every later swapchain acquire
    can then fail ("vkGetPhysicalDeviceSurfacePresentModesKHR VK_ERROR_SURFACE_LOST_KHR"), which 0.24.0 returned as
    an error. Now an acquire whose SDL error names a lost surface skips the frame instead:
-   - the call returns BTBH_GPU_OK with the report's swapchain_skipped 1: the frame's offscreen work (the scene, the
-     canvas's target passes) is submitted, nothing is presented, and a read-back requested for the frame fails, as on a
-     minimized window;
+   - the call returns BTBH_GPU_OK, and btbh_gpu_window_frame_skipped says 1 (this call's report also has
+     swapchain_skipped 1): the frame's offscreen work (the scene, the canvas's target passes) is submitted, nothing is
+     presented, and a read-back requested for the frame fails, as on a minimized window;
    - the next frame's start (its first present) releases the window from the GPU device and claims it again, which
      makes a new surface, and gives the new swapchain the window's present mode (chosen again for the host's request)
      and its HDR composition (RFC 0017; SDR with the fallback LOST if the new surface doesn't offer it); the frames in
@@ -2442,6 +2438,13 @@ BTBHGPUResult btbh_gpu_window_present_clear(
     uint8_t alpha,
     BTBHGPUWindowReport *report
 );
+/* Since 0.24.1 (BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED): 1 when the window's last present,
+   btbh_gpu_window_canvas_present or btbh_gpu_window_present_clear, returned BTBH_GPU_OK but skipped its frame because
+   the window's swapchain surface is lost (see btbh_gpu_window_present_clear): nothing was presented. 0 otherwise: a
+   frame presented, a present that failed, a minimized or hidden window's frame (which presents nothing either, as
+   before), no present yet, or a NULL window. The canvas's way to know (BTBHGPUCanvasReport keeps 0.24.0's layout);
+   present_clear's report also says it. */
+uint8_t btbh_gpu_window_frame_skipped(const BTBHGPUWindow *window);
 BTBHGPUResult btbh_gpu_window_poll_events(
     BTBHGPUWindow *window,
     BTBHGPUPlatformSnapshot *snapshot
@@ -2982,9 +2985,9 @@ uint32_t btbh_gpu_font_kerning_pairs(
    0.5.0); if it can't be loaded the present fails with BTBH_GPU_INVALID_ARGUMENT and the path in the
    report, and draws nothing, as any other failed present.
    A lost swapchain surface (since 0.24.1) skips the frame instead of failing it, as btbh_gpu_window_present_clear
-   says: BTBH_GPU_OK with the report's swapchain_skipped 1 and drawable_width and drawable_height 0; the target passes
-   and the pending scene's offscreen work are submitted, the screen passes skipped; the surface is made again at the
-   next frame's start, and that frame draws. */
+   says: BTBH_GPU_OK with drawable_width and drawable_height 0 in the report, and btbh_gpu_window_frame_skipped 1 (the
+   report keeps 0.24.0's layout and has no field for it); the target passes and the pending scene's offscreen work are
+   submitted, the screen passes skipped; the surface is made again at the next frame's start, and that frame draws. */
 BTBHGPUResult btbh_gpu_window_canvas_present(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,

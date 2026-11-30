@@ -2066,6 +2066,10 @@ BTBHGPUResult btbh_gpu_window_canvas_present(
     uint32_t pass_count,
     BTBHGPUCanvasReport *report
 ) {
+    /* (0.24.1: btbh_gpu_window_frame_skipped answers for this present from here; its OK skip sets it.) */
+    if (window != NULL) {
+        window->last_present_skipped = false;
+    }
     BTBHGPULazyCreationScope lazy_scope;
     btbh_gpu_lazy_creation_begin(window, BTBH_GPU_LAZY_CREATION_CALL_CANVAS_PRESENT, &lazy_scope);
     /* RFC 0017: a canvas present with no scene before it starts the frame (an AUTO window takes an HDR change), inside
@@ -2737,8 +2741,9 @@ static BTBHGPUResult btbh_gpu_window_canvas_submit_frame(
     report->batch_count = batch_count;
     report->vertex_count = vertex_count;
     report->message[0] = '\0';
-    /* (0.24.1: a frame a lost surface skipped presented nothing.) */
-    report->swapchain_skipped = skipped ? 1u : 0u;
+    /* (0.24.1: a frame a lost surface skipped presented nothing, btbh_gpu_window_frame_skipped's 1; the report keeps
+       0.24.0's layout.) */
+    window->last_present_skipped = skipped;
     return report->result;
 }
 
