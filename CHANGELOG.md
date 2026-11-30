@@ -6,102 +6,157 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.23.0: the surface noise's fast hash (`BTBH_GPU_SCENE_SURFACE_HASH_FAST`)
+### 0.23.0: a cheaper surface noise, and its fast hash (`BTBH_GPU_SCENE_SURFACE_HASH_FAST`)
 
 On `feature/0.23.0-fast-hash` (from master `49f57a09`, v0.22.0 and its docs), asked for by Be The Bullet Hell v2 for its
 Low preset on Android. On its Xiaomi 12X (Adreno 650, Qualcomm's driver 512.502) the diagnostic branch
 `diag/adreno-main-pass` priced the surface code at about 81 ms of the main pass beyond the sun's PCF fix, and Qualcomm's
-compiler output put every 32-bit integer multiply of the scene shader there: about 580, three instructions each on an
-Adreno (`mull.u` and two `madsh.m16`), from the surface noise's hash. A run-time opt-in on the lighting, a uniform
-branch in today's shader files. A lighting that leaves the new byte 0 draws byte for byte as 0.22.0. Shaders: rebuild
-them; no new file; 20 change bytes (the 12 scene fragment shaders, the 6 lit particle ones, the froxel pass and its
-global-cap variant), the other 90 compile to 0.22.0's (but FSR 3's MSL files that differ from build to build). Rust
-bindings: regenerate for the new field, enum and macro (the field takes the name of `spot_occluder_reserved`).
+compiler output put every 32-bit integer multiply of the scene shader in the surface noise's hash (about 580, three
+instructions each on an Adreno: `mull.u` and two `madsh.m16`).
 
-#### Added
-- **`BTBHGPUSceneLighting.surface_hash`** (byte 3,339 on 64-bit, which was `spot_occluder_reserved[0]`; the struct keeps
-  its 3,340 bytes), **`BTBHGPUSceneSurfaceHash`** (`BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT` 0, `_FAST` 1, `_COUNT` 2) and
-  **`BTBH_GPU_SCENE_HAS_SURFACE_HASH_FAST`**. `_COUNT` and above fail the present, the renders into targets and the
-  prewarms with `BTBH_GPU_INVALID_ARGUMENT`. The call's lighting decides; a view's isn't read (it must still be valid).
-- **The fast hash** (`production_surface.hlsli` `btbh_detail_fast_noise`, `btbh_detail_fast_finish`): today's combine
-  of the cell (`x * 0x8da6b343 ^ y * 0xd8163841`), then today's first xorshift-multiply round alone, read from its top 20
-  bits. A noise sample computes the combine's products once per axis (the next column and row are an add away) and
-  shares them between its four corners, converts the cell once and scales once: 6 multiplies a sample where today's
-  takes 16, one a hash where today's takes 4. Counted from the compiler's SPIR-V at three Adreno instructions a 32-bit
-  multiply and one for every other operation: 61 instructions a noise sample instead of 120, 19 a hash instead of 26.
-  It takes over every call of the surface noise: the details' grain, stains and bump (patterns 1 to 4), the paving's
-  slabs, the glass's panes and the lit windows at night, the wet ground's puddles, the rain's rings, the cloud
-  shadows (on the surfaces, on the lit particles and in the volumes' light, so the three keep the same clouds) and
-  `BTBH_GPU_SCENE_SURFACE_REFRACT`'s flow. The cover and still ice (RFC 0020) keep their own hash.
-- **The uniforms:** the scene fragment shaders' and the lit particles' material block's `surface_wetness.w` (byte 524,
-  documented as reserved before; `BTBHGPUSceneFragmentUniforms.surface_wetness[3]`), 1 with the fast hash, else 0, before
-  the shadow block, so every variant declares it; the froxel pass's `cloud_shape.w` (byte 700,
-  `BTBHVolumeFroxelUniforms.cloud_shape[3]`). The other shaders that include `production_surface.hlsli` don't take the
-  switch (`BTBH_DETAIL_FAST_HASH` 0) and compile to the bytes they had.
-- **`BTBH_GPU_SCENE_FAST_HASH=1/0`**, a debug switch read with `SDL_getenv` once a present or prewarm: `1` draws the fast
-  hash where the lighting asks for the default, `0` the default where it asks for the fast one; unset or any other value
-  leaves the lighting's. Said once a process on stderr (the cost log's way, which v2's log pipe takes to logcat) when it
-  changes the hash: `BTBH_GPU_SCENE_FAST_HASH=1: the surface noise draws with the fast hash ...`.
-- **Tests:** `btbh_gpu_scene_fast_hash_smoke` (in `check.ps1` and `check.sh`): each noise pattern's frame (ground, grass
-  and paving wet in the rain, a facade, lit glass at night, a tile under the clouds alone) with the default and the fast
-  hash, shadowed and unshadowed: they differ in 74-87 % of their texels and read the same (means within 0.1-3.7 levels,
-  spreads within 6 %); the switch to the byte; the refusals; no new pipeline after a prewarm with either hash, and the
-  two prewarms make as many objects. The volumes test checks the CPU reference's fast cloud noise against the values
-  the hash's analysis computed; the blend test the validation, the order test the layout. The frame bench's `+fasthash`,
-  `+facade` (pattern 3 on the pieces) and `+clouds` (v2's fair-weather clouds).
+Two parts:
+- For every host, the noise takes fewer multiplies with the same values.
+- A run-time opt-in on the lighting gives a cheaper hash whose code differs from the default's in one step.
+
+A lighting that leaves the new byte 0 draws 0.22.0's pictures: to the byte on Vulkan with an RTX 3070 Ti (the identity
+suite), and to the bit on the CPU reference of the same arithmetic. The scene shader is smaller than 0.22.0's.
+
+Shaders: rebuild them. There is no new file. 20 change bytes:
+- the 12 scene fragment shaders;
+- the 6 lit particle ones;
+- the froxel pass and its global-cap variant.
+
+The other 90 compile to 0.22.0's bytes, apart from FSR 3's MSL files, which differ from build to build. Rust bindings:
+regenerate for the new field, enum and macro. The field takes the name of `spot_occluder_reserved`.
 
 #### Changed
-- **With the fast hash the noise is drawn anew:** the same patterns with other values (another grain, other stains,
-  slabs and panes shaded otherwise, other windows lit, other puddles, rings and clouds). Its statistics are today's:
-  over 2^21 samples the noise's distribution lies within a KS distance of 0.0005 of today's (two samples of one
-  distribution: 0.0013), the same mean, deviation and percentiles, the same share of puddles; the neighbours'
-  differences, which set the noise's fine detail, within 0.1 %; lit windows at a share of 0.3: 0.30 lit and 0.30 next to
-  a lit one, as today; no structure in the hash's 4096 x 4096 spectrum, as today's.
+- **The noise's corners share their products** (`production_surface.hlsli` `btbh_detail_noise_as`, the refraction's
+  copy, `production_volume.hlsli` `volume_cloud_noise` and its CPU reference `btbh_volume_cloud_noise`):
+  - **How:** one float-to-int conversion of the cell a sample and one product an axis
+    (`x0 * 0x8da6b343`, `y0 * 0xd8163841`), the next column's and row's an add on.
+  - **What it saves:** 10 32-bit multiplies and 2 conversions a sample where 0.22.0 took 16 and 8. On an Adreno, about
+    89 instructions a sample instead of 120 (counted from the compiled SPIR-V).
+  - **The values are the same:** below 2^24 the corners' integers are 0.22.0's, and at and above it the fraction is 0,
+    so only one corner counts. The volumes test compares the new C reference with 0.22.0's, written out, at 400,000
+    points (random out to 1e9, whole numbers ±1 ulp, round 2^23, 2^24 and 2^30): no bit differs.
+  - **The hash itself** is split into a cell's combine, one xorshift-multiply round, and 0.22.0's second round
+    (`btbh_detail_hash_rest`), with the same arithmetic.
+- **The scene shader's size.** `production_model_2d_shadows.frag`'s `main`, SPIR-V instructions:
+  - 0.22.0: 13,609;
+  - this branch's default side: 13,021 (-4.3 %);
+  - its fast side: 12,621 (-7.3 %);
+  - the whole shader, both sides: 13,379 (-1.7 %).
+
+  The full variant and the cover ones move alike (the cover's `_2d_shadows`: 16,609 to 16,379).
+
+#### Added
+- **`BTBHGPUSceneLighting.surface_hash`:**
+  - It is byte 3,339 on 64-bit, which was `spot_occluder_reserved[0]`; the struct keeps its 3,340 bytes.
+  - With it come `BTBHGPUSceneSurfaceHash` (`BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT` 0, `_FAST` 1, `_COUNT` 2) and
+    `BTBH_GPU_SCENE_HAS_SURFACE_HASH_FAST`.
+  - `_COUNT` and above fail the present, the renders into targets and the prewarms with `BTBH_GPU_INVALID_ARGUMENT`.
+  - The call's lighting decides; a view's isn't read, though it must still be valid.
+- **The fast hash.** It takes the default's first round, then its top 20 bits instead of the default's second round,
+  placed in the 24 bits' range (`btbh_detail_fast_rest`).
+  - **Code:** the two hashes share everything but that last step, which one small uniform branch picks in each hash
+    (`btbh_detail_hash_tail`) or noise sample's four tails.
+  - **Multiplies:**
+
+    | | Fast | Default |
+    |---|---|---|
+    | A lone hash (the panes, the windows, the slabs, the rain's drops) | 3 | 4 |
+    | A noise sample | 6 | 10 |
+
+  - **Its statistics are the default's.** The spread, the neighbours' independence over 5,000 offsets, the spectrum up
+    to 4096^2, the lit windows' share, at 3,000,000 cells out too. It is integer arithmetic, so the same bits on Vulkan
+    and Metal.
+  - **What it covers:** the surface details' grain, stains, bump, slabs and panes; the lit windows; the wet ground's
+    puddles; the rain's rings; the cloud shadows. The clouds are switched in the scene, the lit particles and the
+    volumes' froxel pass, so the three keep the same clouds.
+  - **What keeps the default:** the cover and still ice, and the refraction's flow, which draws in its own pass.
+- **The uniforms:**
+  - The material block's `surface_wetness.w` (byte 524, `BTBHGPUSceneFragmentUniforms.surface_wetness[3]`), documented
+    as reserved before. It is 1 with the fast hash, else 0. It lies before the shadow block, so every variant declares
+    it, and it is read at each hash, with no value kept live through the shader.
+  - The froxel block's `cloud_shape.w` (byte 700).
+- **`BTBH_GPU_SCENE_FAST_HASH=1/0`**, a debug switch read with `SDL_getenv` once a present, render into a target or
+  prewarm (the shape of the reviewed `BTBH_GPU_SCENE_SHADOW_PCF` switch):
+  - its value is taken without trailing spaces, tabs, CRs and LFs;
+  - `1` asks for the fast hash, `0` for the default, and any other value is ignored and said so;
+  - a line on stdout gives the value, whether it is recognised, the lighting's hash and what the frame asks the
+    shaders for (0.23.0's take it; older ones draw the default), again when that changes, at most 8 times a process.
+- **Tests:**
+  - `btbh_gpu_scene_fast_hash_smoke` (in `check.ps1` and `check.sh`):
+    - **One tile a feature,** lit so that nothing else can differ, shadowed and unshadowed: the ground's, grass's,
+      paving's and facade's grain, the panes' shade, the lit windows, the wet ground's puddles and the clouds. Each
+      must differ between the hashes, so a missed call site fails its tile. The grain tiles must also read the same.
+    - **The rain's rings** must lie elsewhere with the other hash (their overlap 0.02, at most 0.25).
+    - **The clouds against the CPU reference `btbh_volume_cloud_light`:** each texel's shadow predicted with the hash
+      asked for matches 98 % of the tile, the other hash's 46 %. An inverted switch fails here.
+    - **A lit particle sheet and the volumes' fog under the clouds** must differ between the hashes; the froxel block's
+      word must be 0 and 1.
+    - **Also:** the switch to the byte (CRLF and spaces included); the refusals; no new pipeline after either prewarm.
+  - The volumes test: the default's bit-identity above, and the fast hash's values as its analysis computed them.
+  - The blend test checks the validation, and the order test the layout.
+  - The frame bench's `+fasthash`, `+facade` (pattern 3 on the pieces) and `+clouds` (v2's fair-weather clouds).
 
 #### Known
-- **Not run on an Adreno or on Metal.** The op counts are the SPIR-V's under the Adreno costs the diagnostic decoded,
-  not the driver's own output; v2 measures the phone. The hash is integer arithmetic (the MSL is the same unsigned
-  32-bit operations), so Vulkan and Metal compute the same bits; Metal wasn't built or run here.
-- **Older shaders draw the default** with a lighting that asks for the fast hash; a renderer before 0.23.0 ignores the
-  byte. A host that fills the lighting field by field without zeroing it must now set the byte.
-- **The cover's and still ice's hash** (`production_cover.hlsli`, with its CPU reference in `btbh_gpu_cover.h`) is
-  unchanged: the diagnostic's shader, v2's lit batches' `production_model_2d_shadows.frag`, has none of it.
+- **On the phone:** v2's Xiaomi measured the previous layout of this branch (`d22f997e`, which duplicated each feature's
+  noise for the fast side), merged with the PCF branch, at Low:
+
+  | PCF, fast hash | `main_ms` |
+  |---|---|
+  | off, off | 164 |
+  | on, off | 147 |
+  | off, on | 162 |
+  | on, on | 143 |
+
+  So the fast hash saved 2-4 ms there. That layout grew the scene shader 19 %, and a lit pipeline took about 3 s to
+  compile against 0.22.0's 1.9 s. This layout's shader is 1.7 % smaller than 0.22.0's. It hasn't been measured on the
+  phone: not its time, its compile or its registers.
+- **Not run on Metal.** The MSL is the same unsigned 32-bit arithmetic, which wraps there as in C++.
+- **Older shaders draw the default** with a lighting that asks for the fast hash, and a renderer before 0.23.0 ignores
+  the byte. A host that fills the lighting field by field without zeroing it must now set the byte.
 
 #### Measured
 On `feature/0.23.0-fast-hash` (Windows, Vulkan, RTX 3070 Ti):
-- **Checks:** `check.ps1` 60/60 (110 shaders, SPIR-V and MSL; headers C11 and C++17), the Swift suite 306 tests (2
-  skipped, 0 failures); clang 19.1.5 `-Wall -Wextra -Wpedantic -Werror`, natively and with `__APPLE__`, on the touched
-  tests (the fast hash smoke, the frame bench, the blend, order and volumes tests): clean. The whole ctest suite with
-  `BTBH_GPU_SCENE_FAST_HASH=1` forced on: 60/60.
-- **Identity against the references** (`btbh-wt-0191-int-id`): the image smokes in the four modes, the same four through
-  `present_views` and with the cost log and its pass frames: 421 images each, 0 px different, 0 run-verify mismatches;
-  the views smoke passes in the four modes. With `BTBH_GPU_SCENE_FAST_HASH=1` the 66 frames that draw the noise change
-  (the facade, ground, paving and glass details, the wet and rainy ground, the windows lit at night, the refraction's
-  flow, the prewarm city): their means move by at most 1.8 levels and their spread by at most 4 %; the other 355 are
-  the same bytes.
-- **Shader bytes against 0.22.0's:** the 20 shaders above change in SPIR-V and MSL, the other 90 and every reflection
-  JSON compile to the same bytes (resources and bindings unchanged).
-- **The cost** (`main_ms`, the frame bench's opaque pass, 0.22.0's shaders, this branch's with the default hash and with
-  the fast one in windows of one process, both window orders, 40 rounds of 8 frames each; medians of the paired
-  differences, 90 % intervals; under the perf lock, the GPU idle and nothing else running):
+- **Checks:**
+  - `check.ps1`: 60/60 (110 shaders, SPIR-V and MSL; the headers in C11 and C++17).
+  - The Swift suite: 306 tests (2 skipped, 0 failures).
+  - clang 19.1.5 `-Wall -Wextra -Wpedantic -Werror`, natively and with `__APPLE__`, on the touched tests (the fast
+    hash smoke, the frame bench, the blend, order and volumes tests): clean.
+  - The whole ctest suite with `BTBH_GPU_SCENE_FAST_HASH=1` forced on: 60/60.
+- **Identity against the references** (`btbh-wt-0191-int-id`):
+  - **The runs:** the image smokes in the four modes, then the same four through `present_views`, and with the cost log
+    and its pass frames. Each gives 421 images, 0 px different and 0 run-verify mismatches. The views smoke passes in
+    the four modes.
+  - **With `BTBH_GPU_SCENE_FAST_HASH=1`,** the 63 frames that draw the surface noise change: the facade, ground, paving
+    and glass details; the wet and rainy ground; the windows lit at night; the prewarm city. Their means move by at
+    most 1.8 levels and their spread by at most 4 %. The other 358, the refraction's included, are the same bytes.
+- **Shader bytes against 0.22.0's:** the 20 shaders above change in SPIR-V and MSL. The other 90, and every reflection
+  JSON, compile to the same bytes (resources and bindings unchanged).
+- **The cost** (`main_ms`, the frame bench's opaque pass):
+  - **The setup:** 0.22.0's shaders, this branch's with the default hash, with the fast one, and the default compiled
+    alone (no switch), in windows of one process, both window orders, 40 rounds of 8 frames each.
+  - **The figures:** medians of the paired differences against 0.22.0, 90 % intervals.
+  - **Conditions:** under the perf lock, the GPU idle and nothing else running.
 
-  | Scene | 0.22.0 | Default hash | Fast hash |
-  | --- | --- | --- | --- |
-  | Deck preset, v2-like (wet paving, glass, clouds) | 1.051 ms | -0.000 [-0.005, +0.006] | **-0.019** [-0.020, -0.016] (-1.8 %) |
-  | Deck preset, no noise (pattern 7) | 0.819 ms | -0.002 [-0.007, +0.001] | -0.004 [-0.008, -0.002] |
-  | Deck preset, noise-heavy (pattern 3 on every piece, rain) | 1.236 ms | +0.006 [+0.003, +0.030] | **-0.051** [-0.054, -0.048] (-4.1 %) |
-  | 1080p, v2-like | 1.931 ms | -0.017 [-0.034, -0.009] | **-0.077** [-0.087, -0.064] (-4.0 %) |
-  | 1080p, noise-heavy | 2.357 ms | +0.053 [+0.019, +0.065] (+2.2 %) | **-0.112** [-0.131, -0.108] (-4.7 %) |
+  | Scene | 0.22.0 | Default hash | Fast hash | Default alone |
+  | --- | --- | --- | --- | --- |
+  | Deck, v2-like (wet paving, glass, clouds) | 1.076 ms | **-0.046** [-0.053, -0.026] | **-0.051** [-0.063, -0.035] | -0.022 |
+  | Deck, rain (and v2-like) | 1.053 ms | -0.033 [-0.039, -0.028] | -0.038 [-0.046, -0.035] | -0.021 |
+  | Deck, facade (pattern 3 on every piece, and v2-like) | 1.271 ms | -0.074 [-0.082, -0.060] | -0.097 [-0.108, -0.076] | -0.051 |
+  | Deck, both (noise-heavy) | 1.238 ms | -0.015 [-0.018, -0.012] | -0.039 [-0.043, -0.035] | +0.020 |
+  | Deck, no noise (pattern 7) | 0.830 ms | +0.008 [+0.002, +0.013] | +0.007 [-0.000, +0.015] | +0.010 |
+  | 1080p, v2-like | 1.940 ms | -0.062 [-0.071, -0.054] | -0.088 [-0.096, -0.073] | -0.023 |
+  | 1080p, noise-heavy | 2.364 ms | -0.033 [-0.062, -0.016] | -0.102 [-0.127, -0.093] | +0.003 |
 
-  The branch's layout decided the default's cost: a branch round every noise call cost the noise-heavy scene 7 % (the
-  others nothing), a branch round each whole feature (the surface detail, the rain) 4-11 % in every scene, noise or
-  not; one round each feature's noise (shipped) leaves the default as fast as 0.22.0 but in the noise-heavy scene.
-
-#### Known (performance)
-- **Without the opt-in, faces with pattern 3 (the facade's triplanar grain) everywhere cost up to about 2 % more** on an
-  RTX 3070 Ti than with 0.22.0's shaders (+0.006 to +0.053 ms in the table's noise-heavy scene); scenes with the ground,
-  paving and glass details, or none, don't. The fast hash itself is faster there (-4 to -5 %): a host that draws much of
-  pattern 3 (Be The Bullet Hell v2's High look) loses nothing by taking it.
+  - **Where the old +2.2 % went:** the previous layout's default was +0.5 to +2.2 % in the noise-heavy scene; the
+    shared products took it to faster than 0.22.0 in every scene with noise, with rain and with the facade alike.
+  - **The scene without noise** is 0.008 ms (0.9 %) slower with every variant of this branch's shaders, including the
+    default compiled alone, so it comes from the whole shader's code generation, not from the switch.
+  - **The default with the switch** was faster than the default compiled alone in every scene, and the fast hash adds
+    up to 0.07 ms more (nothing without noise).
 
 ## [0.22.0] — 2026-11-29
 

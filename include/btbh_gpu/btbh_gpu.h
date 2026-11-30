@@ -1775,24 +1775,28 @@ typedef struct BTBHGPUSceneLighting {
 } BTBHGPUSceneLighting;
 
 /* BTBHGPUSceneLighting.surface_hash (since 0.23.0, asked for by Be The Bullet Hell v2 for its Low preset on Android):
- * the hash under the scene's procedural surface noise. It draws the surface details' grain, stains, bump, slabs and
- * glass panes (BTBH_GPU_SCENE_DETAIL_*), the lit windows at night, the wet ground's puddles, the rain's rings, the
- * cloud shadows (on the surfaces, the lit particles and the volumes' light) and BTBH_GPU_SCENE_SURFACE_REFRACT's flow.
- * The cover and still ice (RFC 0020) keep theirs either way. */
+ * the hash under the scene's procedural surface noise: the surface details' grain, stains, bump, slabs and glass panes
+ * (BTBH_GPU_SCENE_DETAIL_*), the lit windows at night, the wet ground's puddles, the rain's rings and the cloud shadows
+ * (on the surfaces, the lit particles and the volumes' light, which keep the same clouds). The cover and still ice (RFC
+ * 0020) and BTBH_GPU_SCENE_SURFACE_REFRACT's flow (its own pass) keep the default either way. Since 0.23.0 every noise
+ * sample, with either hash, computes its four corners' combines from one product an axis: the default's values are
+ * 0.22.0's (shown to the bit on the CPU reference, and in 421 frames on Vulkan with an RTX 3070 Ti), with 10 32-bit
+ * multiplies a sample instead of 16. */
 typedef enum BTBHGPUSceneSurfaceHash {
-    /* The integer hash of 0.22.0 and before: four 32-bit multiplies a hash, sixteen a noise sample. */
+    /* The integer hash of 0.22.0: 4 32-bit multiplies a lone hash, 10 a noise sample (16 before 0.23.0). */
     BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT = 0,
-    /* A cheaper integer hash: the default's first round alone (one multiply a hash; a noise sample shares the rest of
-     * its four corners' products, six multiplies in all), read from its top 20 bits. As random as the default by
-     * every measure tried (the spread, the neighbours' independence, the spectrum, the share of lit windows), and as
-     * stable at a city's coordinates, but other values: the same patterns, drawn anew (another grain, other stains,
-     * other windows lit, other clouds). Where a 32-bit multiply is dear, as on Qualcomm's Adreno (three instructions),
-     * a noise sample takes about half the instructions (61 instead of 120, counted from the compiled SPIR-V at
-     * Adreno's costs). It needs this
-     * release's shaders (production_model*.frag, production_particle_lit*.frag, production_volume_froxel.comp, the
-     * same files): older ones draw the default. No other shader, pipeline, texture or binding: a prewarm makes what
-     * the default's makes. BTBH_GPU_SCENE_FAST_HASH=1 in the environment draws it where the lighting asks for the
-     * default (and =0 the default where it asks for this), to try it without changing the host. */
+    /* A cheaper integer hash: the default's first xorshift-multiply round, then its top 20 bits instead of the default's
+     * second round. 3 32-bit multiplies a lone hash (the panes, the windows, the slabs, the rain's drops) where the
+     * default takes 4; 6 a noise sample where it takes 10. On Qualcomm's Adreno, where a 32-bit multiply is three
+     * instructions, a noise sample is about 61 instructions against the default's 89 (counted from the compiled
+     * SPIR-V). As random as the default by every measure tried (the spread, the neighbours' independence, the spectrum,
+     * the share of lit windows), and as stable at a city's coordinates, but other values: the same patterns, drawn anew
+     * (another grain, other stains, other windows lit, other clouds). The two hashes share their code but for that last
+     * step, which a small uniform branch picks in each hash. It needs this release's shaders (production_model*.frag,
+     * production_particle_lit*.frag, production_volume_froxel.comp, the same files): older ones draw the default. No
+     * other shader, pipeline, texture or binding: a prewarm makes what the default's makes. BTBH_GPU_SCENE_FAST_HASH=1
+     * in the environment asks for it where the lighting asks for the default (and =0 for the default where it asks for
+     * this), to try it without changing the host. */
     BTBH_GPU_SCENE_SURFACE_HASH_FAST = 1,
     BTBH_GPU_SCENE_SURFACE_HASH_COUNT = 2
 } BTBHGPUSceneSurfaceHash;

@@ -346,10 +346,73 @@ static void check_noise(void) {
     printf("noise: within -1..1, mean %.3f, continuous, the lattice at integers\n", sum / count);
 }
 
-/* 0.23.0: the clouds' noise with the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, cloud_shape[3] 1): its corners'
-   20-bit values (those the analysis of the hash computed), the noise at a lattice point its corner's value, continuous
-   across cells and within 0..1; the cloud light picks it by the word and stays within 1 - strength .. 1. */
-static void check_cloud_fast_hash(void) {
+/* 0.22.0's cloud noise as it was written (each corner's float cell converted and hashed whole), for the default's
+   bit-identity check below. */
+static float old_cloud_hash(float x, float y) {
+    const int32_t cx = (int32_t)x;
+    const int32_t cy = (int32_t)y;
+    uint32_t hash = (uint32_t)cx * 0x8da6b343u ^ (uint32_t)cy * 0xd8163841u;
+    hash ^= hash >> 15;
+    hash *= 0x2c1b3c6du;
+    hash ^= hash >> 12;
+    hash *= 0x297a2d39u;
+    hash ^= hash >> 15;
+    return (float)(hash & 0x00ffffffu) * (1.0f / 16777216.0f);
+}
+
+static float old_cloud_noise(float x, float y) {
+    const float cx = floorf(x);
+    const float cy = floorf(y);
+    const float fx = x - cx;
+    const float fy = y - cy;
+    const float wx = fx * fx * (3.0f - 2.0f * fx);
+    const float wy = fy * fy * (3.0f - 2.0f * fy);
+    const float a = old_cloud_hash(cx, cy);
+    const float b = old_cloud_hash(cx + 1.0f, cy);
+    const float c = old_cloud_hash(cx, cy + 1.0f);
+    const float d = old_cloud_hash(cx + 1.0f, cy + 1.0f);
+    const float top = a + (b - a) * wx;
+    const float bottom = c + (d - c) * wx;
+    return top + (bottom - top) * wy;
+}
+
+/* 0.23.0, the clouds' noise (btbh_volume_cloud_noise, production_volume.hlsli's and production_surface.hlsli's
+   arithmetic):
+   - the default with the axes' shared products is 0.22.0's to the bit: random points out to 1e9, whole numbers,
+     +-1 ulp round them, round 2^23, 2^24 and 2^30;
+   - the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, cloud_shape[3] 1): its corners' 20-bit values as the hash's
+     analysis computed them, the noise at a lattice point its corner's value, continuous across cells, within 0..1;
+   - the cloud light picks it by the word and stays within 1 - strength .. 1. */
+static void check_cloud_hashes(void) {
+    uint32_t state = 0x2545f491u;
+    uint32_t compared = 0u;
+    for (uint32_t index = 0u; index < 400000u; ++index) {
+        state = state * 1664525u + 1013904223u;
+        const uint32_t bits_x = state;
+        state = state * 1664525u + 1013904223u;
+        const uint32_t bits_y = state;
+        const float magnitude = powf(10.0f, (float)(bits_x >> 28) * 0.6f);
+        float x = ((float)(bits_x & 0xffffffu) / 16777216.0f - 0.5f) * 2.0f * magnitude;
+        float y = ((float)(bits_y & 0xffffffu) / 16777216.0f - 0.5f) * 2.0f * magnitude;
+        if ((index & 3u) == 1u) {
+            /* Whole numbers and a step either side. */
+            x = floorf(x);
+            y = nextafterf(floorf(y), (bits_y & 1u) != 0u ? INFINITY : -INFINITY);
+        } else if ((index & 3u) == 2u) {
+            static const float edges[] = {8388608.0f, 16777216.0f, 16777217.0f, 1073741824.0f, -8388608.0f,
+                -16777216.0f, -1073741824.0f};
+            x = nextafterf(edges[bits_x % 7u], (bits_x & 8u) != 0u ? INFINITY : -INFINITY);
+            y = edges[bits_y % 7u] + (float)(bits_y & 3u);
+        }
+        const float old = old_cloud_noise(x, y);
+        const float now = btbh_volume_cloud_noise(x, y, false);
+        if (memcmp(&old, &now, sizeof(old)) != 0) {
+            fprintf(stderr, "cloud noise at (%.9g, %.9g): 0.22.0 %.9g, now %.9g\n", (double)x, (double)y, (double)old,
+                (double)now);
+        }
+        assert(memcmp(&old, &now, sizeof(old)) == 0);
+        compared += 1u;
+    }
     static const struct {
         int32_t x;
         int32_t y;
@@ -360,8 +423,8 @@ static void check_cloud_fast_hash(void) {
     };
     for (uint32_t index = 0u; index < 6u; ++index) {
         const uint32_t combined = (uint32_t)corners[index].x * 0x8da6b343u ^ (uint32_t)corners[index].y * 0xd8163841u;
-        assert(btbh_volume_cloud_fast_finish(combined) == (float)corners[index].value);
-        assert(btbh_volume_cloud_fast_noise((float)corners[index].x, (float)corners[index].y) ==
+        assert(btbh_volume_cloud_rest(btbh_volume_cloud_round(combined), true) == corners[index].value << 4);
+        assert(btbh_volume_cloud_noise((float)corners[index].x, (float)corners[index].y, true) ==
             (float)corners[index].value * (1.0f / 1048576.0f));
     }
     double sum = 0.0;
@@ -370,16 +433,16 @@ static void check_cloud_fast_hash(void) {
         const float x = (float)i * 0.173f + 0.0005f;
         for (int32_t j = -40; j < 40; ++j) {
             const float y = (float)j * 0.311f - 0.0007f;
-            const float value = btbh_volume_cloud_fast_noise(x, y);
+            const float value = btbh_volume_cloud_noise(x, y, true);
             assert(value >= 0.0f && value < 1.0f);
             sum += (double)value;
             count += 1u;
         }
     }
     /* Across a cell's edge the value moves by a sliver (the smoothstep's slope is 0 there). */
-    assert(fabsf(btbh_volume_cloud_fast_noise(4.0f - 1.0e-4f, 2.5f) - btbh_volume_cloud_fast_noise(4.0f, 2.5f)) <
+    assert(fabsf(btbh_volume_cloud_noise(4.0f - 1.0e-4f, 2.5f, true) - btbh_volume_cloud_noise(4.0f, 2.5f, true)) <
         1.0e-4f);
-    assert(fabsf(btbh_volume_cloud_fast_noise(-1.5f, -7.0f - 1.0e-4f) - btbh_volume_cloud_fast_noise(-1.5f, -7.0f)) <
+    assert(fabsf(btbh_volume_cloud_noise(-1.5f, -7.0f - 1.0e-4f, true) - btbh_volume_cloud_noise(-1.5f, -7.0f, true)) <
         1.0e-4f);
     BTBHVolumeFroxelUniforms u;
     memset(&u, 0, sizeof(u));
@@ -401,8 +464,9 @@ static void check_cloud_fast_hash(void) {
     }
     assert(differing > 16u);
     printf(
-        "clouds' fast hash: its corners as analysed, mean %.3f, continuous; the light picks it by cloud_shape[3] "
-        "(%u of 64 points differ)\n",
+        "clouds' hashes: the default 0.22.0's to the bit at %u points; the fast one's corners as analysed, mean %.3f, "
+        "continuous; the light picks it by cloud_shape[3] (%u of 64 points differ)\n",
+        compared,
         sum / count,
         differing
     );
@@ -1923,7 +1987,7 @@ int main(void) {
     check_refusals();
     check_slices();
     check_noise();
-    check_cloud_fast_hash();
+    check_cloud_hashes();
     check_shapes();
     check_integration();
     check_analytic();

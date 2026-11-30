@@ -1,17 +1,29 @@
-/* BTBH_GPU_SCENE_SURFACE_HASH_FAST (since 0.23.0): the procedural surface noise's fast hash (production_surface.hlsli
- * btbh_detail_fast_hash), chosen by BTBHGPUSceneLighting.surface_hash.
+/* BTBH_GPU_SCENE_SURFACE_HASH_FAST (since 0.23.0): the procedural surface noise's fast hash, chosen by
+ * BTBHGPUSceneLighting.surface_hash (production_surface.hlsli btbh_detail_hash_tail: the hash's last step).
  *
- * - The pictures: a tile of each surface detail pattern that draws noise (1 ground, 2 grass and 4 paving, wet in the
- *   rain; 3 facade and 5 glass on a wall, the glass's panes lit), and one with none under the cloud shadows alone (all
- *   of them under the clouds), rendered into a target and read back with the default hash and with the fast one, with
- *   the sun's shadow on (production_model_2d_shadows.frag) and off (production_model_unshadowed.frag). The fast frame
- *   must differ from the default's in at least MIN_DIFFERING_SHARE of its texels (the switch reaches every call site,
- *   in both variants) and read as the same kind of picture: its mean within MEAN_LEVELS of the default's and its
- *   texels' spread (their standard deviation) within SPREAD_RATIO of it, for every pattern but the clouds' (a frame
- *   holds only a few clouds, which lie elsewhere with another hash). Printed: the largest and mean difference, the
- *   texels that differ, both frames' means and spreads.
+ * - One tile a feature, lit so that nothing else can differ (no clouds unless the clouds are the feature, dry and by
+ *   day unless the wet ground or the windows are), rendered into a target with the default hash and with the fast one,
+ *   with the sun's shadow on (production_model_2d_shadows.frag) and off (production_model_unshadowed.frag): the
+ *   ground's, the grass's, the paving's and the facade's grain (patterns 1 to 4), the glass panes' shade (pattern 5 by
+ *   day), the lit windows (pattern 5 at night with no albedo variation: only its lights can differ), the wet ground's
+ *   puddles (pattern 1 with no variation or bump, wet), and the cloud shadows. The fast frame must differ from the
+ *   default's in at least the tile's share of texels, so a call site the switch misses fails its tile; the grain tiles
+ *   must also read as the same kind of picture (mean within MEAN_LEVELS, spread within SPREAD_RATIO).
+ * - The rain's rings: the ground of the puddles' tile in the rain against without it, with either hash; the texels the
+ *   rain changes must lie elsewhere with the other hash (their overlap, intersection over union, under
+ *   MAX_RING_OVERLAP), so that a switch that missed the rain's hashes (the rings in their places, only the puddles'
+ *   strength changed) fails.
+ * - The clouds against the CPU reference (src/gpu/btbh_gpu_volumes.h btbh_volume_cloud_light, which the scene, the lit
+ *   particles and the volumes all follow): hard-edged clouds over a plain tile, each texel's shadow predicted from its
+ *   point on the ground with the hash the lighting asked for must match the frame in at least MIN_CLOUD_AGREEMENT of the
+ *   tile's texels, and with the other hash clearly less (MAX_OTHER_AGREEMENT): an inverted switch, in the core or in the
+ *   shader, fails here, where every comparison of two frames would pass.
+ * - A lit particle sheet under the clouds (production_particle_lit.frag's cloud shadow) and the volumes' fog under them
+ *   (production_volume_froxel.comp, a window present: the froxel block's cloud_shape[3] is 1 with the fast hash and 0
+ *   without): each must differ between the two hashes.
  * - The debug switch BTBH_GPU_SCENE_FAST_HASH: "1" draws a default lighting with the fast hash, "0" a fast one with the
- *   default, any other value nothing (each frame to the byte the one it stands for).
+ *   default, any other value nothing (each frame to the byte the one it stands for), a value with a trailing CR, LF or
+ *   space as without it.
  * - The refusal: a surface_hash of BTBH_GPU_SCENE_SURFACE_HASH_COUNT (2) or 255 fails the present, the render into a
  *   target and both prewarms with BTBH_GPU_INVALID_ARGUMENT, as the lighting's other out-of-range values do, and the
  *   window presents with the fast hash after them.
@@ -19,14 +31,15 @@
  *   with the fast one (btbh_gpu_creation_stats, the report's prewarm_created_count); a fresh window's prewarm with the
  *   fast hash makes as many objects as one with the default; the same for renders into a target and their prewarm.
  *
- * BTBH_FAST_HASH_SMOKE_DUMP=<dir> writes each pattern's default and fast frames as PNGs. It needs a GPU and the
- * production shaders; with no device it is skipped (77). */
+ * BTBH_FAST_HASH_SMOKE_DUMP=<dir> writes each tile's default and fast frames as PNGs. It needs a GPU and the production
+ * shaders; with no device it is skipped (77). */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
 #include "btbh_gpu_smoke_present.h"
 #include "btbh_gpu_smoke_meshes.h"
 #include "btbh_gpu_internal.h"
+#include "btbh_gpu_volumes.h"
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_hints.h>
@@ -41,12 +54,17 @@
 #define WINDOW_WIDTH 160u
 #define WINDOW_HEIGHT 90u
 #define PICTURE_SIZE 160u
-/* The fast frame against the default's: the share of texels that must differ, the largest gap between the two means
-   (8-bit levels, over every texel's three channels) and how far the spread may move (fast / default within
-   1 / SPREAD_RATIO .. SPREAD_RATIO). */
-#define MIN_DIFFERING_SHARE 0.25
+/* The grain tiles' fast frame against the default's: the largest gap between the two means (8-bit levels, over every
+   texel's three channels) and how far the spread may move (fast / default within 1 / SPREAD_RATIO .. SPREAD_RATIO). */
 #define MEAN_LEVELS 12.0
 #define SPREAD_RATIO 1.5
+/* The rain's rings: the most their texels may overlap between the two hashes (intersection over union), and the least
+   share of the tile they cover. */
+#define MAX_RING_OVERLAP 0.25
+#define MIN_RING_SHARE 0.01
+/* The clouds against the CPU reference: the agreement with the hash asked for, and the most with the other one. */
+#define MIN_CLOUD_AGREEMENT 0.95
+#define MAX_OTHER_AGREEMENT 0.85
 
 #if defined(__APPLE__)
 #define SMOKE_SHADER_EXTENSION ".metallib"
@@ -83,21 +101,36 @@ typedef struct SmokeWindow {
     BTBHGPUTexture *picture;
 } SmokeWindow;
 
-/* A tile: its pattern (detail_parameters), whether it stands as a wall (else it lies as ground), its name. */
-typedef struct SmokePattern {
+/* A tile's lighting: the clouds (soft or hard-edged), the wet ground, the rain, the night's lit windows. */
+enum {
+    LIGHT_CLOUDS = 1u,
+    LIGHT_HARD_CLOUDS = 2u,
+    LIGHT_WET = 4u,
+    LIGHT_RAIN = 8u,
+    LIGHT_NIGHT = 16u,
+};
+
+/* A tile: what it shows, its pattern (detail_parameters), whether it stands as a wall (else it lies as ground), its
+   lighting, the share of its texels the two hashes must differ in, and whether it must read the same (the grain). */
+typedef struct SmokeTile {
     const char *name;
     float detail[4];
     bool wall;
-} SmokePattern;
+    uint32_t light;
+    double min_share;
+    bool same_look;
+} SmokeTile;
 
-#define PATTERN_COUNT 6u
-static const SmokePattern patterns[PATTERN_COUNT] = {
-    {"ground", {0.3f, 0.02f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GROUND}, false},
-    {"grass", {0.3f, 0.02f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GRASS}, false},
-    {"paving", {0.3f, 0.02f, 2.0f, (float)BTBH_GPU_SCENE_DETAIL_PAVING}, false},
-    {"facade", {0.3f, 0.02f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_FACADE}, true},
-    {"glass", {0.3f, 0.6f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GLASS}, true},
-    {"clouds", {0.0f, 0.0f, 0.0f, (float)BTBH_GPU_SCENE_DETAIL_NONE}, false},
+#define TILE_COUNT 8u
+static const SmokeTile tiles[TILE_COUNT] = {
+    {"ground", {0.3f, 0.02f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GROUND}, false, 0u, 0.25, true},
+    {"grass", {0.3f, 0.02f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GRASS}, false, 0u, 0.25, true},
+    {"paving", {0.3f, 0.02f, 2.0f, (float)BTBH_GPU_SCENE_DETAIL_PAVING}, false, 0u, 0.25, true},
+    {"facade", {0.3f, 0.02f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_FACADE}, true, 0u, 0.25, true},
+    {"panes", {0.3f, 0.0f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GLASS}, true, 0u, 0.25, true},
+    {"windows", {0.0f, 0.6f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GLASS}, true, LIGHT_NIGHT, 0.05, false},
+    {"puddles", {0.0f, 0.0f, 3.0f, (float)BTBH_GPU_SCENE_DETAIL_GROUND}, false, LIGHT_WET, 0.05, false},
+    {"clouds", {0.0f, 0.0f, 0.0f, (float)BTBH_GPU_SCENE_DETAIL_NONE}, false, LIGHT_CLOUDS, 0.25, false},
 };
 
 /* Column-major 4x4 helpers in the renderer's convention (right-handed, depth 0..1). */
@@ -135,6 +168,8 @@ typedef struct SmokeCamera {
     float right[3];
     float up[3];
     float position[3];
+    float forward[3];
+    float fov_y;
 } SmokeCamera;
 
 /* A camera at `eye` looking at `centre`: a perspective one of `fov_y` radians, or `projection` when given. */
@@ -169,13 +204,18 @@ static SmokeCamera look_at(const float eye[3], const float centre[3], float fov_
     memcpy(camera.right, side, sizeof(side));
     memcpy(camera.up, up, sizeof(up));
     memcpy(camera.position, eye, sizeof(camera.position));
+    memcpy(camera.forward, forward, sizeof(forward));
+    camera.fov_y = fov_y;
     return camera;
 }
 
-/* The sun from (3, 8, 2) (its map's box 16 x 16 units round the origin, 29 deep, when `shadows`); the city at night
-   after rain: wet ground in a downpour, the windows' light at 2, cloud shadows (a cloud about 2.5 units across, 6 up,
-   half the sky); `hash` the surface hash. */
-static BTBHGPUSceneLighting smoke_lighting(bool shadows, uint8_t hash) {
+/* The sun's direction of travel: from (3, 8, 2). */
+static const float sun_from[3] = {3.0f, 8.0f, 2.0f};
+
+/* The sun (its map's box 16 x 16 units round the origin, 29 deep, when `shadows`), the features `light` asks for and
+   `hash`. The clouds: a cloud about 2.5 units across, 6 up, half the sky; hard-edged and taking the whole sun with
+   LIGHT_HARD_CLOUDS. The wet ground soaked; the rain a downpour; the night's windows at 2. */
+static BTBHGPUSceneLighting smoke_lighting(bool shadows, uint32_t light, uint8_t hash) {
     BTBHGPUSceneLighting lighting;
     memset(&lighting, 0, sizeof(lighting));
     lighting.ambient_red = 1.0f;
@@ -190,10 +230,9 @@ static BTBHGPUSceneLighting smoke_lighting(bool shadows, uint8_t hash) {
     lighting.spot_falloff = 1.0f;
     lighting.spot_inner_cutoff = 1.0f;
     lighting.spot_outer_cutoff = 0.0f;
-    const float sun[3] = {3.0f, 8.0f, 2.0f};
-    lighting.directional_x = -sun[0];
-    lighting.directional_y = -sun[1];
-    lighting.directional_z = -sun[2];
+    lighting.directional_x = -sun_from[0];
+    lighting.directional_y = -sun_from[1];
+    lighting.directional_z = -sun_from[2];
     if (shadows) {
         const float centre[3] = {0.0f, 0.0f, 0.0f};
         const float rcp = 1.0f / 8.0f;
@@ -204,25 +243,34 @@ static BTBHGPUSceneLighting smoke_lighting(bool shadows, uint8_t hash) {
             0.0f, 0.0f, range, 0.0f,
             0.0f, 0.0f, range * 1.0f, 1.0f,
         };
-        const SmokeCamera light = look_at(sun, centre, 1.0f, orthographic);
+        const SmokeCamera sun = look_at(sun_from, centre, 1.0f, orthographic);
         memcpy(
             lighting.directional_shadow_view_projection,
-            light.view_projection,
+            sun.view_projection,
             sizeof(lighting.directional_shadow_view_projection)
         );
         lighting.directional_shadow_enabled = 1u;
         lighting.directional_shadow_softness = 1.0f;
     }
-    lighting.surface_wetness = 1.0f;
-    lighting.rain = 1.0f;
-    lighting.window_glow = 2.0f;
-    lighting.cloud_strength = 0.6f;
-    lighting.cloud_coverage = 0.5f;
-    lighting.cloud_softness = 0.08f;
-    lighting.cloud_frequency = 0.4f;
-    lighting.cloud_height = 6.0f;
-    lighting.cloud_offset[0] = 0.3f;
-    lighting.cloud_offset[1] = 0.7f;
+    if ((light & (LIGHT_CLOUDS | LIGHT_HARD_CLOUDS)) != 0u) {
+        const bool hard = (light & LIGHT_HARD_CLOUDS) != 0u;
+        lighting.cloud_strength = hard ? 1.0f : 0.6f;
+        lighting.cloud_coverage = 0.5f;
+        lighting.cloud_softness = hard ? 0.01f : 0.08f;
+        lighting.cloud_frequency = 0.4f;
+        lighting.cloud_height = 6.0f;
+        lighting.cloud_offset[0] = 0.3f;
+        lighting.cloud_offset[1] = 0.7f;
+    }
+    if ((light & LIGHT_WET) != 0u) {
+        lighting.surface_wetness = 1.0f;
+    }
+    if ((light & LIGHT_RAIN) != 0u) {
+        lighting.rain = 1.0f;
+    }
+    if ((light & LIGHT_NIGHT) != 0u) {
+        lighting.window_glow = 2.0f;
+    }
     lighting.surface_hash = hash;
     return lighting;
 }
@@ -253,7 +301,7 @@ static void instance(float out[24], float x, float y, float z, float sx, float s
     memcpy(&out[16], colour, 4 * sizeof(float));
 }
 
-static BTBHGPUSceneGeometryBatch cube_batch(BTBHGPUCustomMesh *cube, uint32_t first, const SmokePattern *pattern) {
+static BTBHGPUSceneGeometryBatch cube_batch(BTBHGPUCustomMesh *cube, uint32_t first, const float detail[4]) {
     BTBHGPUSceneGeometryBatch batch;
     memset(&batch, 0, sizeof(batch));
     batch.kind = BTBH_GPU_SCENE_GEOMETRY_CUSTOM_MESH;
@@ -274,7 +322,7 @@ static BTBHGPUSceneGeometryBatch cube_batch(BTBHGPUCustomMesh *cube, uint32_t fi
     /* No stencil: compare always, replace with reference 0. */
     batch.stencil_pass = BTBH_GPU_SCENE_STENCIL_REPLACE;
     batch.spot_shadow_visible = 1u;
-    memcpy(batch.detail_parameters, pattern->detail, sizeof(batch.detail_parameters));
+    memcpy(batch.detail_parameters, detail, sizeof(batch.detail_parameters));
     /* (The rain's rings mid-cycle.) */
     batch.surface_time = 2.3f;
     return batch;
@@ -393,8 +441,9 @@ static uint64_t pipelines_made_since(const BTBHGPUCreationStats *before) {
     return (now.graphics_pipelines - before->graphics_pipelines) + (now.compute_pipelines - before->compute_pipelines);
 }
 
-/* One pattern's scene: a 6 x 6 tile lying at the origin (seen from (0, 7, 3)), or a wall 6 wide and 4 high standing on
-   it (seen from (0.5, 2.2, 7)). The pipeline checks' scene (pattern NULL): the paving and the glass wall together. */
+/* One tile's scene: a 6 x 6 tile lying at the origin, its top at y = 0 (seen from (0, 7, 3)), or a wall 6 wide and 4
+   high standing on it (seen from (0.5, 2.2, 7)); a lit particle sheet (`particle`) 6 x 6 at y = 0.5 alone. The pipeline
+   checks' scene (tile NULL): the paving and the glass wall together. */
 typedef struct SmokeScene {
     SmokeCamera camera;
     float instances[2][24];
@@ -402,34 +451,61 @@ typedef struct SmokeScene {
     uint32_t batch_count;
 } SmokeScene;
 
-static SmokeScene smoke_scene(const SmokeWindow *smoke, const SmokePattern *pattern) {
+static const float ground_eye[3] = {0.0f, 7.0f, 3.0f};
+static const float ground_fov = 0.75f;
+
+static SmokeScene smoke_scene(const SmokeWindow *smoke, const SmokeTile *tile) {
     SmokeScene scene;
     memset(&scene, 0, sizeof(scene));
     const float stone[4] = {0.62f, 0.6f, 0.56f, 1.0f};
     const float glass[4] = {0.45f, 0.55f, 0.65f, 1.0f};
-    if (pattern == NULL) {
+    if (tile == NULL) {
         const float eye[3] = {0.5f, 6.0f, 9.0f};
         const float centre[3] = {0.0f, 1.0f, 0.0f};
         scene.camera = look_at(eye, centre, 0.8f, NULL);
         instance(scene.instances[0], 0.0f, -0.05f, 0.0f, 6.0f, 0.1f, 6.0f, stone);
         instance(scene.instances[1], 0.0f, 2.0f, -1.0f, 6.0f, 4.0f, 0.2f, glass);
-        scene.batches[0] = cube_batch(smoke->cube, 0u, &patterns[2]);
-        scene.batches[1] = cube_batch(smoke->cube, 1u, &patterns[4]);
+        scene.batches[0] = cube_batch(smoke->cube, 0u, tiles[2].detail);
+        scene.batches[1] = cube_batch(smoke->cube, 1u, tiles[4].detail);
         scene.batch_count = 2u;
         return scene;
     }
-    if (pattern->wall) {
+    if (tile->wall) {
         const float eye[3] = {0.5f, 2.2f, 7.0f};
         const float centre[3] = {0.0f, 2.0f, 0.0f};
         scene.camera = look_at(eye, centre, 0.7f, NULL);
-        instance(scene.instances[0], 0.0f, 2.0f, 0.0f, 6.0f, 4.0f, 0.2f, pattern->detail[3] == 5.0f ? glass : stone);
+        instance(
+            scene.instances[0], 0.0f, 2.0f, 0.0f, 6.0f, 4.0f, 0.2f,
+            tile->detail[3] == (float)BTBH_GPU_SCENE_DETAIL_GLASS ? glass : stone
+        );
     } else {
-        const float eye[3] = {0.0f, 7.0f, 3.0f};
         const float centre[3] = {0.0f, 0.0f, 0.0f};
-        scene.camera = look_at(eye, centre, 0.75f, NULL);
+        scene.camera = look_at(ground_eye, centre, ground_fov, NULL);
         instance(scene.instances[0], 0.0f, -0.05f, 0.0f, 6.0f, 0.1f, 6.0f, stone);
     }
-    scene.batches[0] = cube_batch(smoke->cube, 0u, pattern);
+    scene.batches[0] = cube_batch(smoke->cube, 0u, tile->detail);
+    scene.batch_count = 1u;
+    return scene;
+}
+
+/* The lit particle sheet: a flat box 6 x 6 at y = 0.5, lit (BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE), opaque in its colour,
+   over the background alone. */
+static SmokeScene particle_scene(const SmokeWindow *smoke) {
+    SmokeScene scene;
+    memset(&scene, 0, sizeof(scene));
+    const float white[4] = {0.9f, 0.85f, 0.8f, 1.0f};
+    const float centre[3] = {0.0f, 0.0f, 0.0f};
+    scene.camera = look_at(ground_eye, centre, ground_fov, NULL);
+    instance(scene.instances[0], 0.0f, 0.5f, 0.0f, 6.0f, 0.02f, 6.0f, white);
+    const float none[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    BTBHGPUSceneGeometryBatch batch = cube_batch(smoke->cube, 0u, none);
+    batch.surface_variant = BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE;
+    batch.transparency_enabled = 1u;
+    batch.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
+    batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+    batch.normal_scale = 0.0f;
+    batch.spot_shadow_visible = 0u;
+    scene.batches[0] = batch;
     scene.batch_count = 1u;
     return scene;
 }
@@ -479,14 +555,14 @@ static uint8_t *picture(SmokeWindow *smoke, const SmokeScene *scene, const BTBHG
     return read_texture(smoke->window, smoke->picture);
 }
 
-static void dump(const char *name, const uint8_t *pixels) {
+static void dump(const char *name, const uint8_t *pixels, uint32_t width, uint32_t height) {
     const char *directory = getenv("BTBH_FAST_HASH_SMOKE_DUMP");
     if (directory == NULL) {
         return;
     }
     char path[1024];
     (void)snprintf(path, sizeof(path), "%s/%s.png", directory, name);
-    (void)btbh_gpu_write_png_rgba8(path, PICTURE_SIZE, PICTURE_SIZE, pixels);
+    (void)btbh_gpu_write_png_rgba8(path, width, height, pixels);
 }
 
 /* The mean and the standard deviation of a frame's channels (8-bit levels, every texel's three). */
@@ -505,12 +581,27 @@ static void frame_statistics(const uint8_t *pixels, double *mean, double *spread
     *spread = sqrt(fmax(squares / (double)count - *mean * *mean, 0.0));
 }
 
-/* One pattern with the shadow on or off: the default hash's frame and the fast one's, compared. */
-static void check_pattern(SmokeWindow *smoke, const SmokePattern *pattern, bool shadows) {
-    const SmokeScene scene = smoke_scene(smoke, pattern);
+/* The texels of `texel_count` (4 bytes each) where two frames differ in a channel by more than `threshold` levels. */
+static uint32_t differing_texels(const uint8_t *a, const uint8_t *b, uint32_t texel_count, int threshold) {
+    uint32_t count = 0u;
+    for (uint32_t index = 0u; index < texel_count; ++index) {
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            if (abs((int)a[index * 4u + channel] - (int)b[index * 4u + channel]) > threshold) {
+                count += 1u;
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+/* One tile with the shadow on or off: the default hash's frame and the fast one's, compared. */
+static void check_tile(SmokeWindow *smoke, const SmokeTile *tile, bool shadows) {
+    const SmokeScene scene = smoke_scene(smoke, tile);
     const BTBHGPUSceneLighting default_lighting =
-        smoke_lighting(shadows, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
-    const BTBHGPUSceneLighting fast_lighting = smoke_lighting(shadows, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
+        smoke_lighting(shadows, tile->light, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
+    const BTBHGPUSceneLighting fast_lighting =
+        smoke_lighting(shadows, tile->light, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
     uint8_t *standard = picture(smoke, &scene, &default_lighting);
     uint8_t *fast = picture(smoke, &scene, &fast_lighting);
     /* (Both again: the frames are repeatable, so what differs below is the hash.) */
@@ -519,19 +610,7 @@ static void check_pattern(SmokeWindow *smoke, const SmokePattern *pattern, bool 
     const uint32_t texels = PICTURE_SIZE * PICTURE_SIZE;
     assert(memcmp(standard, standard_again, (size_t)texels * 4u) == 0);
     assert(memcmp(fast, fast_again, (size_t)texels * 4u) == 0);
-    uint32_t differing_texels = 0u;
-    int largest = 0;
-    uint64_t difference_sum = 0u;
-    for (uint32_t index = 0u; index < texels; ++index) {
-        bool differs = false;
-        for (uint32_t channel = 0u; channel < 3u; ++channel) {
-            const int difference = abs((int)standard[index * 4u + channel] - (int)fast[index * 4u + channel]);
-            difference_sum += (uint64_t)difference;
-            largest = difference > largest ? difference : largest;
-            differs = differs || difference != 0;
-        }
-        differing_texels += differs ? 1u : 0u;
-    }
+    const uint32_t differing = differing_texels(standard, fast, texels, 0);
     double standard_mean;
     double standard_spread;
     double fast_mean;
@@ -539,14 +618,12 @@ static void check_pattern(SmokeWindow *smoke, const SmokePattern *pattern, bool 
     frame_statistics(standard, &standard_mean, &standard_spread);
     frame_statistics(fast, &fast_mean, &fast_spread);
     printf(
-        "%s, shadow %s: fast against default: largest %d, mean %.3f levels, %u of %u texels differ; mean %.2f against "
-        "%.2f, spread %.2f against %.2f\n",
-        pattern->name,
+        "%s, shadow %s: %u of %u texels differ (at least %.0f %%); mean %.2f against %.2f, spread %.2f against %.2f\n",
+        tile->name,
         shadows ? "on" : "off",
-        largest,
-        (double)difference_sum / (double)(texels * 3u),
-        differing_texels,
+        differing,
         texels,
+        tile->min_share * 100.0,
         fast_mean,
         standard_mean,
         fast_spread,
@@ -554,12 +631,12 @@ static void check_pattern(SmokeWindow *smoke, const SmokePattern *pattern, bool 
     );
     (void)fflush(stdout);
     char name[96];
-    (void)snprintf(name, sizeof(name), "%s-%s-default", pattern->name, shadows ? "shadow" : "noshadow");
-    dump(name, standard);
-    (void)snprintf(name, sizeof(name), "%s-%s-fast", pattern->name, shadows ? "shadow" : "noshadow");
-    dump(name, fast);
-    assert((double)differing_texels >= MIN_DIFFERING_SHARE * (double)texels);
-    if (pattern->detail[3] != (float)BTBH_GPU_SCENE_DETAIL_NONE) {
+    (void)snprintf(name, sizeof(name), "%s-%s-default", tile->name, shadows ? "shadow" : "noshadow");
+    dump(name, standard, PICTURE_SIZE, PICTURE_SIZE);
+    (void)snprintf(name, sizeof(name), "%s-%s-fast", tile->name, shadows ? "shadow" : "noshadow");
+    dump(name, fast, PICTURE_SIZE, PICTURE_SIZE);
+    assert((double)differing >= tile->min_share * (double)texels);
+    if (tile->same_look) {
         assert(fabs(fast_mean - standard_mean) <= MEAN_LEVELS);
         assert(fast_spread <= standard_spread * SPREAD_RATIO && fast_spread * SPREAD_RATIO >= standard_spread);
     }
@@ -569,44 +646,322 @@ static void check_pattern(SmokeWindow *smoke, const SmokePattern *pattern, bool 
     free(fast_again);
 }
 
+/* The rain's rings: the puddles' tile in the rain against without it, with either hash. The texels the rain changes (by
+   more than 3 levels) lie elsewhere with the other hash. */
+static void check_rain(SmokeWindow *smoke) {
+    const SmokeTile *tile = &tiles[6];
+    const SmokeScene scene = smoke_scene(smoke, tile);
+    const uint32_t texels = PICTURE_SIZE * PICTURE_SIZE;
+    uint8_t *masks[2];
+    uint32_t covered[2];
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const uint8_t hash = index == 0u ? (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT
+                                         : (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST;
+        const BTBHGPUSceneLighting dry = smoke_lighting(true, LIGHT_WET, hash);
+        const BTBHGPUSceneLighting rainy = smoke_lighting(true, LIGHT_WET | LIGHT_RAIN, hash);
+        uint8_t *without = picture(smoke, &scene, &dry);
+        uint8_t *with = picture(smoke, &scene, &rainy);
+        masks[index] = calloc(texels, 1u);
+        assert(masks[index] != NULL);
+        covered[index] = 0u;
+        for (uint32_t texel = 0u; texel < texels; ++texel) {
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                if (abs((int)without[texel * 4u + channel] - (int)with[texel * 4u + channel]) > 3) {
+                    masks[index][texel] = 1u;
+                    covered[index] += 1u;
+                    break;
+                }
+            }
+        }
+        dump(index == 0u ? "rain-default" : "rain-fast", with, PICTURE_SIZE, PICTURE_SIZE);
+        free(without);
+        free(with);
+    }
+    uint32_t both = 0u;
+    uint32_t either = 0u;
+    for (uint32_t texel = 0u; texel < texels; ++texel) {
+        both += masks[0][texel] & masks[1][texel];
+        either += masks[0][texel] | masks[1][texel];
+    }
+    const double overlap = either > 0u ? (double)both / (double)either : 1.0;
+    printf(
+        "rain: the rings cover %u (default) and %u (fast) of %u texels, overlapping %.3f (at most %.2f)\n",
+        covered[0],
+        covered[1],
+        texels,
+        overlap,
+        MAX_RING_OVERLAP
+    );
+    (void)fflush(stdout);
+    assert((double)covered[0] >= MIN_RING_SHARE * (double)texels);
+    assert((double)covered[1] >= MIN_RING_SHARE * (double)texels);
+    assert(overlap <= MAX_RING_OVERLAP);
+    free(masks[0]);
+    free(masks[1]);
+}
+
+/* A texel's ray from the ground tile's camera onto y = 0: false when it misses the tile (or `flip`: the rows counted
+   from the bottom). */
+static bool ground_point(const SmokeCamera *camera, uint32_t x, uint32_t y, bool flip, float point[3]) {
+    const float scale = tanf(0.5f * camera->fov_y);
+    const float u = (((float)x + 0.5f) / (float)PICTURE_SIZE * 2.0f - 1.0f) * scale;
+    float v = (1.0f - ((float)y + 0.5f) / (float)PICTURE_SIZE * 2.0f) * scale;
+    if (flip) {
+        v = -v;
+    }
+    float direction[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        direction[axis] = camera->forward[axis] + u * camera->right[axis] + v * camera->up[axis];
+    }
+    if (direction[1] >= -1.0e-4f) {
+        return false;
+    }
+    const float t = -camera->position[1] / direction[1];
+    point[0] = camera->position[0] + t * direction[0];
+    point[1] = 0.0f;
+    point[2] = camera->position[2] + t * direction[2];
+    /* (A margin inside the tile's 3-unit half-width.) */
+    return fabsf(point[0]) < 2.8f && fabsf(point[2]) < 2.8f;
+}
+
+/* The clouds against the CPU reference: hard-edged clouds taking the whole sun over a plain tile; per texel on the
+   tile, shaded (darker than halfway between the tile's darkest and brightest) against the reference's prediction with
+   either hash. */
+static void check_clouds_reference(SmokeWindow *smoke) {
+    const SmokeTile *tile = &tiles[7];
+    const SmokeScene scene = smoke_scene(smoke, tile);
+    const uint32_t texels = PICTURE_SIZE * PICTURE_SIZE;
+    for (uint32_t asked = 0u; asked < 2u; ++asked) {
+        const BTBHGPUSceneLighting lighting = smoke_lighting(
+            false,
+            LIGHT_HARD_CLOUDS,
+            asked == 0u ? (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT : (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST
+        );
+        uint8_t *frame = picture(smoke, &scene, &lighting);
+        dump(asked == 0u ? "clouds-reference-default" : "clouds-reference-fast", frame, PICTURE_SIZE, PICTURE_SIZE);
+        int darkest = 255 * 3;
+        int brightest = 0;
+        for (uint32_t texel = 0u; texel < texels; ++texel) {
+            const int sum = frame[texel * 4u] + frame[texel * 4u + 1u] + frame[texel * 4u + 2u];
+            darkest = sum < darkest ? sum : darkest;
+            brightest = sum > brightest ? sum : brightest;
+        }
+        const int middle = (darkest + brightest) / 2;
+        /* The reference's block, as the core packs it for the froxel pass. */
+        BTBHVolumeFroxelUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.sun_direction_energy[0] = lighting.directional_x;
+        u.sun_direction_energy[1] = lighting.directional_y;
+        u.sun_direction_energy[2] = lighting.directional_z;
+        u.cloud_controls[0] = lighting.cloud_offset[0];
+        u.cloud_controls[1] = lighting.cloud_offset[1];
+        u.cloud_controls[2] = lighting.cloud_frequency;
+        u.cloud_controls[3] = lighting.cloud_strength;
+        u.cloud_shape[0] = lighting.cloud_coverage;
+        u.cloud_shape[1] = lighting.cloud_softness;
+        u.cloud_shape[2] = lighting.cloud_height;
+        double agreement[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
+        uint32_t counted[2] = {0u, 0u};
+        for (uint32_t flip = 0u; flip < 2u; ++flip) {
+            for (uint32_t y = 0u; y < PICTURE_SIZE; ++y) {
+                for (uint32_t x = 0u; x < PICTURE_SIZE; ++x) {
+                    float point[3];
+                    if (!ground_point(&scene.camera, x, y, flip != 0u, point)) {
+                        continue;
+                    }
+                    const uint8_t *texel = &frame[(y * PICTURE_SIZE + x) * 4u];
+                    const bool shaded = texel[0] + texel[1] + texel[2] < middle;
+                    counted[flip] += 1u;
+                    for (uint32_t hash = 0u; hash < 2u; ++hash) {
+                        u.cloud_shape[3] = (float)hash;
+                        const bool predicted = btbh_volume_cloud_light(&u, point) < 0.5f;
+                        agreement[flip][hash] += predicted == shaded ? 1.0 : 0.0;
+                    }
+                }
+            }
+            for (uint32_t hash = 0u; hash < 2u; ++hash) {
+                agreement[flip][hash] /= (double)(counted[flip] > 0u ? counted[flip] : 1u);
+            }
+        }
+        /* (The rows' order on screen: the one in which the hash asked for agrees best.) */
+        const uint32_t flip = agreement[1][asked] > agreement[0][asked] ? 1u : 0u;
+        printf(
+            "clouds against the CPU reference, %s hash asked: %u texels on the tile, %.4f agree with the default hash's "
+            "prediction, %.4f with the fast one's (rows %s)\n",
+            asked == 0u ? "default" : "fast",
+            counted[flip],
+            agreement[flip][0],
+            agreement[flip][1],
+            flip != 0u ? "bottom up" : "top down"
+        );
+        (void)fflush(stdout);
+        assert(counted[flip] > texels / 4u);
+        assert(agreement[flip][asked] >= MIN_CLOUD_AGREEMENT);
+        assert(agreement[flip][1u - asked] <= MAX_OTHER_AGREEMENT);
+        free(frame);
+    }
+}
+
+/* A lit particle sheet under the clouds: its sun's share takes the hash too (production_particle_lit.frag). */
+static void check_particle(SmokeWindow *smoke) {
+    const SmokeScene scene = particle_scene(smoke);
+    const BTBHGPUSceneLighting standard_lighting =
+        smoke_lighting(true, LIGHT_CLOUDS, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
+    const BTBHGPUSceneLighting fast_lighting =
+        smoke_lighting(true, LIGHT_CLOUDS, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
+    uint8_t *standard = picture(smoke, &scene, &standard_lighting);
+    uint8_t *fast = picture(smoke, &scene, &fast_lighting);
+    const uint32_t texels = PICTURE_SIZE * PICTURE_SIZE;
+    const uint32_t differing = differing_texels(standard, fast, texels, 0);
+    printf("lit particle sheet under the clouds: %u of %u texels differ between the hashes\n", differing, texels);
+    (void)fflush(stdout);
+    dump("particle-default", standard, PICTURE_SIZE, PICTURE_SIZE);
+    dump("particle-fast", fast, PICTURE_SIZE, PICTURE_SIZE);
+    assert((double)differing >= 0.2 * (double)texels);
+    free(standard);
+    free(fast);
+}
+
+/* A window frame of `scene` with `lighting` (post FSR 1 at half the window), finished by a copy into the window's frame
+   texture. */
+static BTBHGPUResult present_scene(SmokeWindow *smoke, const SmokeScene *scene, const BTBHGPUSceneLighting *lighting) {
+    BTBHGPUScenePost post = smoke_post();
+    post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR1;
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = smoke_present_instances(
+        smoke->window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT,
+        WINDOW_WIDTH / 2u,
+        WINDOW_HEIGHT / 2u,
+        scene->camera.view_projection,
+        scene->camera.right,
+        scene->camera.up,
+        scene->camera.position,
+        lighting,
+        &post,
+        &scene->instances[0][0],
+        scene->batch_count,
+        scene->batch_count,
+        scene->batches,
+        scene->batch_count,
+        20u, 24u, 30u, 255u,
+        &report
+    );
+    if (result == BTBH_GPU_OK) {
+        BTBHGPUTextureReport copied;
+        assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+    } else {
+        fprintf(stderr, "present: %s\n", report.message);
+    }
+    return result;
+}
+
+/* The volumes' fog under the clouds (the froxel pass's sun share): a camera looking level into a uniform medium with
+   nothing but the sky behind it, so that only the fog can differ between the hashes; the froxel block's word is 1 with
+   the fast hash and 0 without. */
+static void check_volumes(SmokeWindow *smoke) {
+    BTBHGPUSceneVolumes volumes;
+    memset(&volumes, 0, sizeof(volumes));
+    volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+    volumes.near_distance = 0.5f;
+    volumes.far_distance = 30.0f;
+    volumes.global_albedo[0] = 1.0f;
+    volumes.global_albedo[1] = 1.0f;
+    volumes.global_albedo[2] = 1.0f;
+    volumes.global_density = 0.15f;
+    volumes.global_phase_g = 0.3f;
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_window_scene_set_volumes(smoke->window, &volumes, &report) == BTBH_GPU_OK);
+    SmokeScene scene;
+    memset(&scene, 0, sizeof(scene));
+    const float eye[3] = {0.0f, 2.0f, 8.0f};
+    const float centre[3] = {0.0f, 1.5f, -10.0f};
+    scene.camera = look_at(eye, centre, 0.9f, NULL);
+    const float grey[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+    /* (A batch out of sight: the frame needs one.) */
+    instance(scene.instances[0], 0.0f, -60.0f, 0.0f, 1.0f, 1.0f, 1.0f, grey);
+    const float none[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    scene.batches[0] = cube_batch(smoke->cube, 0u, none);
+    scene.batch_count = 1u;
+    const uint32_t texels = WINDOW_WIDTH * WINDOW_HEIGHT;
+    uint8_t *frames[2];
+    float words[2];
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const BTBHGPUSceneLighting lighting = smoke_lighting(
+            false,
+            LIGHT_CLOUDS,
+            index == 0u ? (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT : (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST
+        );
+        assert(present_scene(smoke, &scene, &lighting) == BTBH_GPU_OK);
+        assert(present_scene(smoke, &scene, &lighting) == BTBH_GPU_OK);
+        frames[index] = read_texture(smoke->window, smoke->frame);
+        const BTBHVolumeFroxelUniforms *froxel = NULL;
+        const BTBHVolumeIntegrateUniforms *integrate = NULL;
+        const BTBHVolumeApplyUniforms *apply = NULL;
+        const BTBHVolumeAnalyticUniforms *analytic = NULL;
+        const BTBHVolumeRecord *records = NULL;
+        btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &froxel, &integrate, &apply, &analytic, &records);
+        assert(froxel != NULL);
+        words[index] = froxel->cloud_shape[3];
+    }
+    const uint32_t differing = differing_texels(frames[0], frames[1], texels, 0);
+    printf(
+        "volumes under the clouds: the froxel block's word %.0f (default) and %.0f (fast); %u of %u pixels differ\n",
+        (double)words[0],
+        (double)words[1],
+        differing,
+        texels
+    );
+    (void)fflush(stdout);
+    dump("volumes-default", frames[0], WINDOW_WIDTH, WINDOW_HEIGHT);
+    dump("volumes-fast", frames[1], WINDOW_WIDTH, WINDOW_HEIGHT);
+    assert(words[0] == 0.0f && words[1] == 1.0f);
+    assert((double)differing >= 0.05 * (double)texels);
+    free(frames[0]);
+    free(frames[1]);
+    memset(&volumes, 0, sizeof(volumes));
+    assert(btbh_gpu_window_scene_set_volumes(smoke->window, &volumes, &report) == BTBH_GPU_OK);
+}
+
 /* The debug switch BTBH_GPU_SCENE_FAST_HASH: "1" draws a default lighting with the fast hash, "0" a fast one with the
-   default, to the byte; a value other than "0" and "1" leaves the lighting's. */
+   default, to the byte, also with a trailing CR, LF or space; a value other than "0" and "1" leaves the lighting's. */
 static void check_switch(SmokeWindow *smoke) {
     SDL_Environment *environment = SDL_GetEnvironment();
-    const SmokeScene scene = smoke_scene(smoke, &patterns[2]);
-    const BTBHGPUSceneLighting default_lighting = smoke_lighting(true, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
-    const BTBHGPUSceneLighting fast_lighting = smoke_lighting(true, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
+    const SmokeScene scene = smoke_scene(smoke, &tiles[2]);
+    const BTBHGPUSceneLighting default_lighting = smoke_lighting(true, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
+    const BTBHGPUSceneLighting fast_lighting = smoke_lighting(true, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
     uint8_t *standard = picture(smoke, &scene, &default_lighting);
     uint8_t *fast = picture(smoke, &scene, &fast_lighting);
     const size_t bytes = (size_t)PICTURE_SIZE * PICTURE_SIZE * 4u;
-    assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_FAST_HASH", "1", true));
-    uint8_t *default_on = picture(smoke, &scene, &default_lighting);
-    uint8_t *fast_on = picture(smoke, &scene, &fast_lighting);
-    assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_FAST_HASH", "0", true));
-    uint8_t *fast_off = picture(smoke, &scene, &fast_lighting);
-    uint8_t *default_off = picture(smoke, &scene, &default_lighting);
-    assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_FAST_HASH", "yes", true));
-    uint8_t *default_other = picture(smoke, &scene, &default_lighting);
-    uint8_t *fast_other = picture(smoke, &scene, &fast_lighting);
-    assert(SDL_UnsetEnvironmentVariable(environment, "BTBH_GPU_SCENE_FAST_HASH"));
     assert(memcmp(standard, fast, bytes) != 0);
-    assert(memcmp(default_on, fast, bytes) == 0);
-    assert(memcmp(fast_on, fast, bytes) == 0);
-    assert(memcmp(fast_off, standard, bytes) == 0);
-    assert(memcmp(default_off, standard, bytes) == 0);
-    assert(memcmp(default_other, standard, bytes) == 0);
-    assert(memcmp(fast_other, fast, bytes) == 0);
-    printf("BTBH_GPU_SCENE_FAST_HASH: 1 draws the default as the fast hash, 0 the fast as the default, another value "
-           "nothing (to the byte)\n");
+    static const struct {
+        const char *value;
+        int expect;   /* 1 the fast hash whatever the lighting asks, 0 the default, -1 the lighting's */
+    } cases[] = {
+        {"1", 1}, {"1\r\n", 1}, {"1 ", 1}, {"0", 0}, {"0\r", 0}, {"yes", -1}, {"10", -1},
+    };
+    for (uint32_t index = 0u; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        assert(SDL_SetEnvironmentVariable(environment, "BTBH_GPU_SCENE_FAST_HASH", cases[index].value, true));
+        uint8_t *from_default = picture(smoke, &scene, &default_lighting);
+        uint8_t *from_fast = picture(smoke, &scene, &fast_lighting);
+        const uint8_t *expect_default = cases[index].expect == 1 ? fast : standard;
+        const uint8_t *expect_fast = cases[index].expect == 0 ? standard : fast;
+        assert(memcmp(from_default, expect_default, bytes) == 0);
+        assert(memcmp(from_fast, expect_fast, bytes) == 0);
+        free(from_default);
+        free(from_fast);
+    }
+    assert(SDL_UnsetEnvironmentVariable(environment, "BTBH_GPU_SCENE_FAST_HASH"));
+    printf("BTBH_GPU_SCENE_FAST_HASH: 1 draws the default as the fast hash, 0 the fast as the default (also with a "
+           "trailing CR, LF or space), another value nothing (to the byte)\n");
     (void)fflush(stdout);
     free(standard);
     free(fast);
-    free(default_on);
-    free(fast_on);
-    free(fast_off);
-    free(default_off);
-    free(default_other);
-    free(fast_other);
 }
 
 static SmokeWindow open_window(BTBHGPUDevice *device, const char *title) {
@@ -643,39 +998,10 @@ static void close_window(SmokeWindow *smoke) {
     memset(smoke, 0, sizeof(*smoke));
 }
 
-/* A window frame of the pipeline checks' scene with `lighting`, finished by a copy into the window's frame texture. */
+/* A window frame of the pipeline checks' scene with `lighting`. */
 static BTBHGPUResult present_frame(SmokeWindow *smoke, const BTBHGPUSceneLighting *lighting) {
     const SmokeScene scene = smoke_scene(smoke, NULL);
-    BTBHGPUScenePost post = smoke_post();
-    post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR1;
-    BTBHGPUSceneReport report;
-    const BTBHGPUResult result = smoke_present_instances(
-        smoke->window,
-        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
-        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
-        shader_paths[8], shader_paths[9], shader_paths[10],
-        SMOKE_SHADER_FORMAT,
-        WINDOW_WIDTH / 2u,
-        WINDOW_HEIGHT / 2u,
-        scene.camera.view_projection,
-        scene.camera.right,
-        scene.camera.up,
-        scene.camera.position,
-        lighting,
-        &post,
-        &scene.instances[0][0],
-        scene.batch_count,
-        scene.batch_count,
-        scene.batches,
-        scene.batch_count,
-        20u, 24u, 30u, 255u,
-        &report
-    );
-    if (result == BTBH_GPU_OK) {
-        BTBHGPUTextureReport copied;
-        assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
-    }
-    return result;
+    return present_scene(smoke, &scene, lighting);
 }
 
 /* btbh_gpu_window_scene_prewarm for present_frame's frames with `lighting`; the objects it made (its report's count,
@@ -743,7 +1069,7 @@ static void check_refusals(SmokeWindow *smoke) {
     const SmokeScene scene = smoke_scene(smoke, NULL);
     const uint8_t refused[2] = {(uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_COUNT, 255u};
     for (uint32_t index = 0u; index < 2u; ++index) {
-        const BTBHGPUSceneLighting lighting = smoke_lighting(true, refused[index]);
+        const BTBHGPUSceneLighting lighting = smoke_lighting(true, 0u, refused[index]);
         BTBHGPUSceneReport report;
         assert(present_frame(smoke, &lighting) == BTBH_GPU_INVALID_ARGUMENT);
         assert(render_picture(smoke, &scene, &lighting, &report) == BTBH_GPU_INVALID_ARGUMENT);
@@ -754,10 +1080,10 @@ static void check_refusals(SmokeWindow *smoke) {
         assert(result == BTBH_GPU_INVALID_ARGUMENT);
     }
     /* The neighbour's refusal, for comparison: particle_shadow's readers at 3. */
-    BTBHGPUSceneLighting neighbour = smoke_lighting(true, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
+    BTBHGPUSceneLighting neighbour = smoke_lighting(true, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
     neighbour.particle_shadow = 3u;
     assert(present_frame(smoke, &neighbour) == BTBH_GPU_INVALID_ARGUMENT);
-    const BTBHGPUSceneLighting fast = smoke_lighting(true, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
+    const BTBHGPUSceneLighting fast = smoke_lighting(true, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
     assert(present_frame(smoke, &fast) == BTBH_GPU_OK);
     printf(
         "refused: surface_hash %u and 255 (presents, renders into a target, prewarms), as particle_shadow 3; the fast "
@@ -770,9 +1096,9 @@ static void check_refusals(SmokeWindow *smoke) {
 /* No new pipeline: the default hash's prewarm covers the fast one's frames, and the two prewarms make as many
    objects. */
 static void check_pipelines(BTBHGPUDevice *device) {
-    const BTBHGPUSceneLighting standard = smoke_lighting(true, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
-    const BTBHGPUSceneLighting fast = smoke_lighting(true, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
-    const BTBHGPUSceneLighting fast_unshadowed = smoke_lighting(false, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
+    const BTBHGPUSceneLighting standard = smoke_lighting(true, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
+    const BTBHGPUSceneLighting fast = smoke_lighting(true, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
+    const BTBHGPUSceneLighting fast_unshadowed = smoke_lighting(false, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST);
     BTBHGPUResult result = BTBH_GPU_OK;
 
     /* (A first window takes what a process makes once, so that the two windows below start alike.) */
@@ -806,7 +1132,7 @@ static void check_pipelines(BTBHGPUDevice *device) {
     const uint64_t pictures_made = made_since(&before);
     /* (The unshadowed variant: its own prewarm, then its fast frames make nothing either.) */
     const BTBHGPUSceneLighting standard_unshadowed =
-        smoke_lighting(false, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
+        smoke_lighting(false, 0u, (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT);
     (void)prewarm_picture(&warm, &standard_unshadowed, &result);
     assert(result == BTBH_GPU_OK);
     before = creation_stats();
@@ -887,10 +1213,14 @@ int main(void) {
     check_pipelines(device);
 
     SmokeWindow smoke = open_window(device, "BTBH fast hash smoke");
-    for (uint32_t index = 0u; index < PATTERN_COUNT; ++index) {
-        check_pattern(&smoke, &patterns[index], true);
-        check_pattern(&smoke, &patterns[index], false);
+    for (uint32_t index = 0u; index < TILE_COUNT; ++index) {
+        check_tile(&smoke, &tiles[index], true);
+        check_tile(&smoke, &tiles[index], false);
     }
+    check_rain(&smoke);
+    check_clouds_reference(&smoke);
+    check_particle(&smoke);
+    check_volumes(&smoke);
     check_switch(&smoke);
     check_refusals(&smoke);
     close_window(&smoke);

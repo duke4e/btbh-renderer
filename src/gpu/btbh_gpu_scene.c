@@ -144,7 +144,7 @@ typedef struct BTBHGPUSceneFragmentUniforms {
     float procedural_controls[4];
     float detail_parameters[4];
     /* x the surface wetness, y the window glow, z the rain (BTBHGPUSceneLighting); w (since 0.23.0, byte 524, which was
-       reserved) 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST, else 0 (production_surface.hlsli btbh_detail_fast_hash). */
+       reserved) 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST, else 0 (the shaders' BTBH_SURFACE_HASH_FAST). */
     float surface_wetness[4];
     /* Cloud shadows (BTBHGPUSceneLighting): xy the layer's drift, z noise cells per render unit, w the share of
        the sun they take; cloud_shape x the sky's share under clouds, y their edges' width, z the layer's
@@ -11182,33 +11182,52 @@ static bool btbh_gpu_scene_encode_hbao_views(
         );
 }
 
-/* 0.23.0: BTBH_GPU_SCENE_FAST_HASH, a debug switch read with SDL_getenv once a present or prewarm (to try
-   BTBH_GPU_SCENE_SURFACE_HASH_FAST on a device without changing the host): "1" draws the surface noise with the fast
-   hash where the lighting asks for the default, "0" with the default where it asks for the fast one. Unset, empty or
-   any other value leaves the lighting's. Said once a process on stderr (as the cost log's lines, which a host's log
-   pipe takes), the first frame or prewarm the switch changes the hash. A value out of range was refused before this
+/* 0.23.0: BTBH_GPU_SCENE_FAST_HASH, a debug switch read with SDL_getenv once a present, render into a target or prewarm
+   (to try BTBH_GPU_SCENE_SURFACE_HASH_FAST on a device without changing the host). Its value is taken without trailing
+   spaces, tabs, CRs and LFs (an environment file written with CRLF): "1" asks for the fast hash where the lighting asks
+   for the default, "0" for the default where it asks for the fast one; any other value is ignored. While it is set (not
+   empty), a line on stdout, as the cost log's lines, says its value, whether it is recognised, the lighting's hash and
+   what the frame asks the scene shaders for (0.23.0's take it; older ones draw the default whatever the word says);
+   again when one of those changes, at most 8 times a process. A value out of range was refused before this
    (btbh_gpu_scene_lighting_valid). */
 static uint8_t btbh_gpu_scene_surface_hash(uint8_t requested) {
-    static SDL_AtomicInt said;
+    static const char *const names[BTBH_GPU_SCENE_SURFACE_HASH_COUNT] = {"DEFAULT", "FAST"};
+    /* The last state said, plus 1 (0: none yet), and the lines said. */
+    static SDL_AtomicInt said_state;
+    static SDL_AtomicInt said_count;
     const char *value = SDL_getenv("BTBH_GPU_SCENE_FAST_HASH");
+    if (value == NULL || value[0] == '\0') {
+        return requested;
+    }
+    size_t length = strlen(value);
+    while (length > 0u && (value[length - 1u] == ' ' || value[length - 1u] == '\t' || value[length - 1u] == '\r' ||
+                           value[length - 1u] == '\n')) {
+        length -= 1u;
+    }
+    /* 1 asks for FAST, 2 for DEFAULT, 0 not recognised. */
+    const int recognised = length == 1u && value[0] == '1' ? 1 : (length == 1u && value[0] == '0' ? 2 : 0);
     uint8_t hash = requested;
-    if (value != NULL && strcmp(value, "1") == 0) {
+    if (recognised == 1) {
         hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST;
-    } else if (value != NULL && strcmp(value, "0") == 0) {
+    } else if (recognised == 2) {
         hash = (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT;
     }
-    if (hash != requested && SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+    const int state = 1 + recognised + 3 * ((int)requested + 2 * (int)hash);
+    if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 8 &&
+        SDL_AddAtomicInt(&said_count, 1) < 8) {
         (void)fprintf(
-            stderr,
-            "BTBH_GPU_SCENE_FAST_HASH=%s: the surface noise draws with %s, in place of the lighting's surface_hash %u "
-            "(said once)\n",
+            stdout,
+            "BTBH_GPU_SCENE_FAST_HASH=%.*s: %s; the lighting asks for %s, the frame asks the scene shaders for the %s "
+            "hash%s (0.23.0's shaders take it, older ones draw the default; said when this changes, at most 8 times a "
+            "process)\n",
+            (int)(length < 32u ? length : 32u),
             value,
-            hash == (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST
-                ? "the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST)"
-                : "the default hash (BTBH_GPU_SCENE_SURFACE_HASH_DEFAULT)",
-            (unsigned)requested
+            recognised == 1 ? "recognised (FAST)" : (recognised == 2 ? "recognised (DEFAULT)" : "not 0 or 1, ignored"),
+            requested < (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_COUNT ? names[requested] : "?",
+            hash == (uint8_t)BTBH_GPU_SCENE_SURFACE_HASH_FAST ? "fast" : "default",
+            hash != requested ? " instead" : ""
         );
-        (void)fflush(stderr);
+        (void)fflush(stdout);
     }
     return hash;
 }

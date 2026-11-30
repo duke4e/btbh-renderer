@@ -899,7 +899,7 @@ version bump.
 **As built, against the draft.**
 - **The size option** is a bit of the same byte: `particle_shadow` bits 0-1 the readers, bit 2 (`QUARTER`) a quarter
   of the sun map's size each way instead of half. No other field was spent; byte 3,339 (`spot_occluder_reserved[0]`)
-  stays free.
+  stays free (since 0.23.0 it is `surface_hash`).
 - **The density** (`surface_parameters1[3]`, a lit particle's) scales the optical depth, not the coverage, so it
   works above 1. `NONE` and `SOFT_PARTICLE` batches shadow at density 1.
 - **The front** is clamped to the mean, so a filtered column edge (a texel blended with empty ones, whose nearest

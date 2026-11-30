@@ -3550,11 +3550,7 @@ final class GPUWindowProbeTests: XCTestCase {
         // The lit windows' energy rides the wetness's second component; glass panes add their light to the
         // emission and reflect like coated glass.
         XCTAssertTrue(scene.contains("fragment_uniforms->surface_wetness[1] ="))
-        // (0.23.0: a pane's shade and light come from one group, btbh_glass_pane_noise, which calls
-        // btbh_window_light_as with the hash the surface_hash switch picks.)
-        XCTAssertTrue(shader.contains("const float shade = btbh_glass_pane_noise(cell, light);"))
-        XCTAssertTrue(shader.contains("light = btbh_window_light_as(cell, fast);"))
-        XCTAssertTrue(shader.contains("emission += light * inside;"))
+        XCTAssertTrue(shader.contains("emission += btbh_window_light(cell) * inside;"))
         XCTAssertTrue(shader.contains("? btbh_glass_reflectance : 0.0f"))
         func environment(wetness: Float) -> EnvironmentDescriptor {
             EnvironmentDescriptor(backgroundColor: .black, backgroundEnergy: 0, ambientColor: .white, ambientEnergy: 0,

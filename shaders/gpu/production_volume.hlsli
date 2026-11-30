@@ -183,29 +183,30 @@ float volume_noise_factor(float strength, float frequency, float3 offset, float3
     return max(0.0f, 1.0f + strength * volume_noise(p * frequency + offset, octaves));
 }
 
-// The cloud layer's noise (production_surface.hlsli's btbh_detail_noise).
-float volume_cloud_hash(float2 cell)
+// The cloud layer's noise: production_surface.hlsli's btbh_detail_noise_as, the same arithmetic (since 0.23.0 the
+// corners' combines from each axis's product once, the same values as 0.22.0's, and `fast`,
+// BTBH_GPU_SCENE_SURFACE_HASH_FAST, in the hash's last step only).
+uint volume_cloud_round(uint hash)
 {
-    const int2 integer_cell = (int2)cell;
-    uint hash = (uint)integer_cell.x * 0x8da6b343u ^ (uint)integer_cell.y * 0xd8163841u;
     hash ^= hash >> 15;
     hash *= 0x2c1b3c6du;
+    return hash;
+}
+
+uint volume_cloud_rest(uint hash)
+{
     hash ^= hash >> 12;
     hash *= 0x297a2d39u;
     hash ^= hash >> 15;
-    return (float)(hash & 0x00ffffffu) * (1.0f / 16777216.0f);
+    return hash & 0x00ffffffu;
 }
 
-// The cloud layer's noise with the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, since 0.23.0):
-// production_surface.hlsli's btbh_detail_fast_noise and btbh_detail_fast_finish, the same arithmetic.
-float volume_cloud_fast_finish(uint hash)
+uint volume_cloud_fast_rest(uint hash)
 {
-    hash ^= hash >> 15;
-    hash *= 0x2c1b3c6du;
-    return (float)(hash >> 12);
+    return (hash >> 8) & 0x00fffff0u;
 }
 
-float volume_cloud_fast_noise(float2 value)
+float volume_cloud_noise(float2 value, bool fast)
 {
     const float2 cell = floor(value);
     const float2 fraction = value - cell;
@@ -215,22 +216,35 @@ float volume_cloud_fast_noise(float2 value)
     const uint x1 = x0 + 0x8da6b343u;
     const uint y0 = (uint)integer_cell.y * 0xd8163841u;
     const uint y1 = y0 + 0xd8163841u;
-    const float a = volume_cloud_fast_finish(x0 ^ y0);
-    const float b = volume_cloud_fast_finish(x1 ^ y0);
-    const float c = volume_cloud_fast_finish(x0 ^ y1);
-    const float d = volume_cloud_fast_finish(x1 ^ y1);
-    return lerp(lerp(a, b, curve.x), lerp(c, d, curve.x), curve.y) * (1.0f / 1048576.0f);
-}
-
-float volume_cloud_noise(float2 value)
-{
-    const float2 cell = floor(value);
-    const float2 fraction = value - cell;
-    const float2 curve = fraction * fraction * (3.0f - 2.0f * fraction);
-    const float a = volume_cloud_hash(cell);
-    const float b = volume_cloud_hash(cell + float2(1.0f, 0.0f));
-    const float c = volume_cloud_hash(cell + float2(0.0f, 1.0f));
-    const float d = volume_cloud_hash(cell + float2(1.0f, 1.0f));
+    uint4 hashes = uint4(
+        volume_cloud_round(x0 ^ y0),
+        volume_cloud_round(x1 ^ y0),
+        volume_cloud_round(x0 ^ y1),
+        volume_cloud_round(x1 ^ y1)
+    );
+    [branch]
+    if (fast)
+    {
+        hashes = uint4(
+            volume_cloud_fast_rest(hashes.x),
+            volume_cloud_fast_rest(hashes.y),
+            volume_cloud_fast_rest(hashes.z),
+            volume_cloud_fast_rest(hashes.w)
+        );
+    }
+    else
+    {
+        hashes = uint4(
+            volume_cloud_rest(hashes.x),
+            volume_cloud_rest(hashes.y),
+            volume_cloud_rest(hashes.z),
+            volume_cloud_rest(hashes.w)
+        );
+    }
+    const float a = (float)hashes.x * (1.0f / 16777216.0f);
+    const float b = (float)hashes.y * (1.0f / 16777216.0f);
+    const float c = (float)hashes.z * (1.0f / 16777216.0f);
+    const float d = (float)hashes.w * (1.0f / 16777216.0f);
     return lerp(lerp(a, b, curve.x), lerp(c, d, curve.x), curve.y);
 }
 

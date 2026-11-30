@@ -825,45 +825,28 @@ static inline float btbh_volume_noise_factor(float strength, float frequency, co
     return factor > 0.0f ? factor : 0.0f;
 }
 
-/* The cloud layer's 2D value noise (production_surface.hlsli's btbh_detail_noise). */
-static inline float btbh_volume_cloud_hash(float x, float y) {
-    const int32_t cx = (int32_t)x;
-    const int32_t cy = (int32_t)y;
-    uint32_t hash = (uint32_t)cx * 0x8da6b343u ^ (uint32_t)cy * 0xd8163841u;
+/* The cloud layer's 2D value noise (production_volume.hlsli's volume_cloud_noise, production_surface.hlsli's
+   btbh_detail_noise_as): a cell's combine x * 0x8da6b343 ^ y * 0xd8163841, one xorshift-multiply round, then 0.22.0's
+   second round (24 bits) or, `fast` (BTBH_GPU_SCENE_SURFACE_HASH_FAST, since 0.23.0), the first round's top 20 bits in
+   their place. Since 0.23.0 the corners' combines come from each axis's product once, an add on for the next column and
+   row: 0.22.0's values (below 2^24 the corners' integers are its; above, the fraction is 0 and only corner a counts). */
+static inline uint32_t btbh_volume_cloud_round(uint32_t hash) {
     hash ^= hash >> 15;
     hash *= 0x2c1b3c6du;
+    return hash;
+}
+
+static inline uint32_t btbh_volume_cloud_rest(uint32_t hash, bool fast) {
+    if (fast) {
+        return (hash >> 8) & 0x00fffff0u;
+    }
     hash ^= hash >> 12;
     hash *= 0x297a2d39u;
     hash ^= hash >> 15;
-    return (float)(hash & 0x00ffffffu) * (1.0f / 16777216.0f);
+    return hash & 0x00ffffffu;
 }
 
-static inline float btbh_volume_cloud_noise(float x, float y) {
-    const float cx = floorf(x);
-    const float cy = floorf(y);
-    const float fx = x - cx;
-    const float fy = y - cy;
-    const float wx = fx * fx * (3.0f - 2.0f * fx);
-    const float wy = fy * fy * (3.0f - 2.0f * fy);
-    const float a = btbh_volume_cloud_hash(cx, cy);
-    const float b = btbh_volume_cloud_hash(cx + 1.0f, cy);
-    const float c = btbh_volume_cloud_hash(cx, cy + 1.0f);
-    const float d = btbh_volume_cloud_hash(cx + 1.0f, cy + 1.0f);
-    const float top = a + (b - a) * wx;
-    const float bottom = c + (d - c) * wx;
-    return top + (bottom - top) * wy;
-}
-
-/* The cloud layer's noise with the fast hash (BTBH_GPU_SCENE_SURFACE_HASH_FAST, since 0.23.0; production_volume.hlsli's
-   volume_cloud_fast_noise and production_surface.hlsli's btbh_detail_fast_noise): today's combine, its first
-   xorshift-multiply round alone, the top 20 bits; the corners' integer cells from the cell's. */
-static inline float btbh_volume_cloud_fast_finish(uint32_t hash) {
-    hash ^= hash >> 15;
-    hash *= 0x2c1b3c6du;
-    return (float)(hash >> 12);
-}
-
-static inline float btbh_volume_cloud_fast_noise(float x, float y) {
+static inline float btbh_volume_cloud_noise(float x, float y, bool fast) {
     const float cx = floorf(x);
     const float cy = floorf(y);
     const float fx = x - cx;
@@ -874,13 +857,13 @@ static inline float btbh_volume_cloud_fast_noise(float x, float y) {
     const uint32_t x1 = x0 + 0x8da6b343u;
     const uint32_t y0 = (uint32_t)(int32_t)cy * 0xd8163841u;
     const uint32_t y1 = y0 + 0xd8163841u;
-    const float a = btbh_volume_cloud_fast_finish(x0 ^ y0);
-    const float b = btbh_volume_cloud_fast_finish(x1 ^ y0);
-    const float c = btbh_volume_cloud_fast_finish(x0 ^ y1);
-    const float d = btbh_volume_cloud_fast_finish(x1 ^ y1);
+    const float a = (float)btbh_volume_cloud_rest(btbh_volume_cloud_round(x0 ^ y0), fast) * (1.0f / 16777216.0f);
+    const float b = (float)btbh_volume_cloud_rest(btbh_volume_cloud_round(x1 ^ y0), fast) * (1.0f / 16777216.0f);
+    const float c = (float)btbh_volume_cloud_rest(btbh_volume_cloud_round(x0 ^ y1), fast) * (1.0f / 16777216.0f);
+    const float d = (float)btbh_volume_cloud_rest(btbh_volume_cloud_round(x1 ^ y1), fast) * (1.0f / 16777216.0f);
     const float top = a + (b - a) * wx;
     const float bottom = c + (d - c) * wx;
-    return (top + (bottom - top) * wy) * (1.0f / 1048576.0f);
+    return top + (bottom - top) * wy;
 }
 
 /* The share of the sun a cloud layer's shadow leaves at a point (production_model.frag's btbh_cloud_light); with
@@ -895,13 +878,9 @@ static inline float btbh_volume_cloud_light(const BTBHVolumeFroxelUniforms *u, c
     const float lx = (p[0] + to_sun[0] * (rise / to_sun[1]) + u->cloud_controls[0]) * u->cloud_controls[2];
     const float ly = (p[2] + to_sun[2] * (rise / to_sun[1]) + u->cloud_controls[1]) * u->cloud_controls[2];
     const bool fast = u->cloud_shape[3] != 0.0f;
-    const float density = fast
-        ? 0.5f * btbh_volume_cloud_fast_noise(lx, ly) +
-            0.3f * btbh_volume_cloud_fast_noise(lx * 2.13f + 17.3f, ly * 2.13f + 5.9f) +
-            0.2f * btbh_volume_cloud_fast_noise(lx * 4.37f + 3.1f, ly * 4.37f + 23.7f)
-        : 0.5f * btbh_volume_cloud_noise(lx, ly) +
-            0.3f * btbh_volume_cloud_noise(lx * 2.13f + 17.3f, ly * 2.13f + 5.9f) +
-            0.2f * btbh_volume_cloud_noise(lx * 4.37f + 3.1f, ly * 4.37f + 23.7f);
+    const float density = 0.5f * btbh_volume_cloud_noise(lx, ly, fast) +
+        0.3f * btbh_volume_cloud_noise(lx * 2.13f + 17.3f, ly * 2.13f + 5.9f, fast) +
+        0.2f * btbh_volume_cloud_noise(lx * 4.37f + 3.1f, ly * 4.37f + 23.7f, fast);
     const float threshold = 1.0f - u->cloud_shape[0];
     const float cover = btbh_volume_smoothstep(threshold - u->cloud_shape[1], threshold + u->cloud_shape[1], density);
     return 1.0f - strength * cover;

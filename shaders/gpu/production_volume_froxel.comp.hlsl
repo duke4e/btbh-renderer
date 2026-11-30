@@ -346,23 +346,10 @@ float volume_cloud_light(float3 p)
     }
     const float rise = max(cloud_shape.z - p.y, 0.0f);
     const float2 layer = (p.xz + to_sun.xz * (rise / to_sun.y) + cloud_controls.xy) * cloud_controls.z;
-    // 0.23.0: cloud_shape.w 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST, the surfaces' fast hash (the same clouds).
-    [branch]
-    if (cloud_shape.w != 0.0f)
-    {
-        const float fast_density = 0.5f * volume_cloud_fast_noise(layer) +
-            0.3f * volume_cloud_fast_noise(layer * 2.13f + float2(17.3f, 5.9f)) +
-            0.2f * volume_cloud_fast_noise(layer * 4.37f + float2(3.1f, 23.7f));
-        const float fast_threshold = 1.0f - cloud_shape.x;
-        return 1.0f - strength * volume_smoothstep(
-            fast_threshold - cloud_shape.y,
-            fast_threshold + cloud_shape.y,
-            fast_density
-        );
-    }
-    const float density = 0.5f * volume_cloud_noise(layer) +
-        0.3f * volume_cloud_noise(layer * 2.13f + float2(17.3f, 5.9f)) +
-        0.2f * volume_cloud_noise(layer * 4.37f + float2(3.1f, 23.7f));
+    // (0.23.0: cloud_shape.w 1 with BTBH_GPU_SCENE_SURFACE_HASH_FAST, the surfaces' hash: the same clouds.)
+    const float density = 0.5f * volume_cloud_noise(layer, cloud_shape.w != 0.0f) +
+        0.3f * volume_cloud_noise(layer * 2.13f + float2(17.3f, 5.9f), cloud_shape.w != 0.0f) +
+        0.2f * volume_cloud_noise(layer * 4.37f + float2(3.1f, 23.7f), cloud_shape.w != 0.0f);
     const float threshold = 1.0f - cloud_shape.x;
     const float cover = volume_smoothstep(threshold - cloud_shape.y, threshold + cloud_shape.y, density);
     return 1.0f - strength * cover;
