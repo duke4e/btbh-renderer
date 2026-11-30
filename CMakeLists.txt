@@ -358,6 +358,16 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_lean.frag|fragment"
         "production_model_lean_unshadowed.frag|fragment"
         "production_model_lean_spot.frag|fragment"
+        # DIAGNOSTIC (branch diag/lean-round6, RFC 0022's Round 6, not for release): production_model_lean_spot.frag
+        # with BTBH_LEAN_R6 1-6: 1 the L2 ambient, 2 + an L1 SH reflection, 3 + the wetness, 4 = 3 + the rain's
+        # ripples, 5 = 3 + the surface detail's palette, 6 = 5 + the street lamps;
+        # BTBH_GPU_DIAG_MODEL_FS=lean_spot_r6_<n> draws every _lean_spot pipeline with one.
+        "production_model_lean_spot_r6_1.frag|fragment"
+        "production_model_lean_spot_r6_2.frag|fragment"
+        "production_model_lean_spot_r6_3.frag|fragment"
+        "production_model_lean_spot_r6_4.frag|fragment"
+        "production_model_lean_spot_r6_5.frag|fragment"
+        "production_model_lean_spot_r6_6.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")

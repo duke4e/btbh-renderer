@@ -42,6 +42,44 @@
 #if BTBH_LEAN_SPOT_ONLY && !(BTBH_LEAN && BTBH_DIRECTIONAL_SHADOWS)
 #error "BTBH_LEAN_SPOT_ONLY is a BTBH_LEAN variant with the shadow block (RFC 0022)"
 #endif
+// DIAGNOSTIC (branch diag/lean-round6, RFC 0022's Round 6, not for release): BTBH_LEAN_R6 1-6, in
+// production_model_lean_spot_r6_<n>.frag only (BTBH_LEAN_SPOT_ONLY), adds to production_model_lean_spot.frag step by
+// step: 1 the L2 ambient (all nine SH coefficients, evaluate_irradiance_sh); 2 + an L1 SH reflection (the first four
+// coefficients at reflect(-view, normal), times specular_occlusion; no procedural sky); 3 + the surface wetness's
+// darkening and gloss (apply_surface_wetness as the full shader: patterns 1, 3, 4 and 7); 4 = 3 + the rain's ripples
+// (btbh_rain_ripples as the full shader); 5 = 3 + the surface detail's palette (btbh_r6_surface_palette: each
+// pattern's mean albedo factor, no grain, no bump; no ripples); 6 = 5 + the street lamps (evaluate_lamps as the full
+// shader). Each part is a BTBH_LEAN_R6_* switch below, set by the step unless a file sets it (a combination of parts).
+// No resource of its own: the SH, the wetness, the rain, the detail and the lamps are MaterialPBR words the lean files
+// bind already. 0 (every other file): nothing changes, to the byte.
+#ifndef BTBH_LEAN_R6
+#define BTBH_LEAN_R6 0
+#endif
+#ifndef BTBH_LEAN_R6_L2
+#define BTBH_LEAN_R6_L2 (BTBH_LEAN_R6 >= 1)
+#endif
+#ifndef BTBH_LEAN_R6_REFLECTION
+#define BTBH_LEAN_R6_REFLECTION (BTBH_LEAN_R6 >= 2)
+#endif
+#ifndef BTBH_LEAN_R6_WETNESS
+#define BTBH_LEAN_R6_WETNESS (BTBH_LEAN_R6 >= 3)
+#endif
+#ifndef BTBH_LEAN_R6_RIPPLES
+#define BTBH_LEAN_R6_RIPPLES (BTBH_LEAN_R6 == 4)
+#endif
+#ifndef BTBH_LEAN_R6_PALETTE
+#define BTBH_LEAN_R6_PALETTE (BTBH_LEAN_R6 >= 5)
+#endif
+#ifndef BTBH_LEAN_R6_LAMPS
+#define BTBH_LEAN_R6_LAMPS (BTBH_LEAN_R6 >= 6)
+#endif
+#if (BTBH_LEAN_R6 || BTBH_LEAN_R6_L2 || BTBH_LEAN_R6_REFLECTION || BTBH_LEAN_R6_WETNESS || BTBH_LEAN_R6_RIPPLES || \
+     BTBH_LEAN_R6_PALETTE || BTBH_LEAN_R6_LAMPS) && !BTBH_LEAN_SPOT_ONLY
+#error "BTBH_LEAN_R6 is a production_model_lean_spot.frag diagnostic (BTBH_LEAN_SPOT_ONLY)"
+#endif
+#if BTBH_LEAN_R6 < 0 || BTBH_LEAN_R6 > 6
+#error "BTBH_LEAN_R6 is 0 to 6"
+#endif
 // (A surface variant branch the lean tier drops, drawn as SURFACE_NONE: its condition is never true.)
 #if BTBH_LEAN
 #define BTBH_LEAN_OUT && false
@@ -1045,8 +1083,8 @@ float3 evaluate_lamps(
     float3 f0
 )
 {
-#if BTBH_LEAN
-    // (RFC 0022: no street lamps in the lean tier.)
+#if BTBH_LEAN && !BTBH_LEAN_R6_LAMPS
+    // (RFC 0022: no street lamps in the lean tier. Round 6's step 6 file takes the full shader's lamps below.)
     const uint count = 0u;
 #else
     const uint count = min((uint)(lamp_controls.x + 0.5f), (uint)BTBH_MAX_LAMPS);
@@ -2344,6 +2382,73 @@ float btbh_street_darkening(float height)
     return lerp(0.8f, 1.0f, saturate(height * 4.0f));
 }
 
+#if BTBH_LEAN_R6_PALETTE
+// DIAGNOSTIC (Round 6, step 5): the surface detail's palette without its grain. Each pattern's albedo factor is
+// apply_surface_detail's, averaged over its noise, its slabs or its panes as the full shader draws them at this
+// pixel's footprint (its cells or panes per pixel: the joints and frames widen with it, then fade out), with no noise,
+// no bump and no lit windows. The noise octaves and the stains are value noise around 0.5, and the slab and pane
+// shades one hash each around 0.5: their means are 0, independent of the geometry, so what is left in closed form is
+// (x = detail_parameters.x, f the footprint):
+//   1 ground: 1;
+//   2 grass: 1 + x (-0.05, 0.09, -0.125) (its drift between two tints averages a half);
+//   3 facade, 7 facade weather: the street darkening itself (a height ramp, not grain);
+//   4 paving: 1 - (2 x + 0.26) m1 + 0.52 x m2, m1 and m2 the mean of the joint and of its square over a 2 x 1 slab
+//     (the joints darken by 0.26 and dip the relief, which the tint takes twice): at f 0, 0.2528 and 0.2189;
+//   5 glass: 0.5 (btbh_glass_diffuse), times 0.6 + 0.4 E[inside] on walls (the frames: 0.9241 at f 0);
+//   6 a lamp's lens: 1 (it adds emission, not albedo).
+// The closed forms integrate smoothstep's density against the share of a slab or a pane farther from its border than
+// t: (1 - t)(1 - 2t) for a slab, (1 - 2t)^2 for a pane (exact while the bevel stays within the slab's or pane's half
+// width; against a fine grid of the full shader's formulas the factor is within 0.001 at every footprint).
+void btbh_r6_surface_palette(float3 world_position, inout float4 albedo)
+{
+    const uint pattern = (uint)(detail_parameters.w + 0.5f);
+    const float x = detail_parameters.x;
+    if (pattern == 2u)
+    {
+        albedo.rgb *= max(1.0f + x * float3(-0.05f, 0.09f, -0.125f), 0.0f);
+    }
+    else if (pattern == 3u || pattern == 7u)
+    {
+        albedo.rgb *= btbh_street_darkening(world_position.y);
+    }
+    else if (pattern == 4u || pattern == 5u)
+    {
+        // apply_surface_detail's footprint: the position's derivatives (taken at the top of shade_fragment) in cells.
+        const float f = max(length(btbh_position_dx), length(btbh_position_dy)) * detail_parameters.z
+            * exp2(procedural_controls.w);
+        if (pattern == 4u)
+        {
+            const float visible = saturate((0.34f - f) * 5.0f);
+            const float joint = 0.04f + f * 0.5f;
+            const float bevel = 0.1f + f;
+            const float slab = 1.0f - 3.0f * (joint + 0.5f * bevel)
+                + 2.0f * (joint * joint + joint * bevel + 0.3f * bevel * bevel);
+            const float slab_squared = 1.0f - 3.0f * (joint + (22.0f / 35.0f) * bevel)
+                + 2.0f * (joint * joint + (44.0f / 35.0f) * joint * bevel + (3.0f / 7.0f) * bevel * bevel);
+            const float m1 = visible * (1.0f - slab);
+            const float m2 = visible * visible * (1.0f - 2.0f * slab + slab_squared);
+            albedo.rgb *= max(1.0f - (2.0f * x + 0.26f) * m1 + 0.52f * x * m2, 0.0f);
+        }
+        else
+        {
+            albedo.rgb *= btbh_glass_diffuse;
+            const float3 face = cross(btbh_position_dx, btbh_position_dy);
+            const float face_area = length(face);
+            const float3 face_normal = face_area > 0.0f ? face / face_area : float3(0.0f, 1.0f, 0.0f);
+            if (length(face_normal.xz) >= 0.5f)
+            {
+                const float frame = 0.03f + f * 0.5f;
+                const float bevel = 0.04f + f;
+                const float pane = 1.0f - 4.0f * (frame + 0.5f * bevel)
+                    + 4.0f * (frame * frame + frame * bevel + 0.3f * bevel * bevel);
+                const float inside = 1.0f - saturate((0.3f - f) * 5.0f) * (1.0f - pane);
+                albedo.rgb *= lerp(0.6f, 1.0f, inside);
+            }
+        }
+    }
+}
+#endif
+
 // Procedural surface detail (SurfaceDetail): albedo grain, broad stains and a bump, all from world-space
 // noise. Returns the bump as a surface gradient (Mikkelsen) built from screen-space derivatives, so it
 // needs no tangent frame. The frame and the triplanar weights use the face normal of the position
@@ -2539,8 +2644,8 @@ float apply_surface_wetness(
     float roughness
 )
 {
-#if BTBH_LEAN
-    // (RFC 0022: dry in the lean tier.)
+#if BTBH_LEAN && !BTBH_LEAN_R6_WETNESS
+    // (RFC 0022: dry in the lean tier. Round 6's step 3-6 files take the full shader's wetness below.)
     return roughness;
 #else
     const float wetness = saturate(surface_wetness.x);
@@ -2868,6 +2973,15 @@ FragmentOutput shade_fragment(FragmentInput input)
         orm
     );
     float3 detail_gradient = float3(0.0f, 0.0f, 0.0f);
+#if BTBH_LEAN_R6_RIPPLES
+    // (Round 6, step 4: the rain's ripples on wet level ground, as the full shader's, before the discard: they take
+    // their own derivatives.)
+    detail_gradient += btbh_rain_ripples(input);
+#endif
+#if BTBH_LEAN_R6_PALETTE
+    // (Round 6, step 5: the surface detail's palette, its mean albedo factor without its grain.)
+    btbh_r6_surface_palette(input.world_position, albedo_sample);
+#endif
 #else
     if (world_detail_mode.x != 0u)
     {
@@ -3196,7 +3310,43 @@ FragmentOutput shade_fragment(FragmentInput input)
     float3 radiance;
     if (procedural_controls.y > 0.5f)
     {
-#if BTBH_LEAN
+#if BTBH_LEAN && (BTBH_LEAN_R6_L2 || BTBH_LEAN_R6_REFLECTION)
+#if BTBH_LEAN_R6_L2
+        // Round 6, step 1: the L2 ambient, the full shader's irradiance (all nine coefficients).
+        irradiance = evaluate_irradiance_sh(normal);
+        irradiance *=
+            ambient_color_energy.w * occlusion;
+#else
+        // (A combination with the reflection and the lean tier's L1 ambient, below.)
+        irradiance = max(
+            irradiance_sh[0].rgb * 0.2820948f +
+            irradiance_sh[1].rgb * (0.48860252f * normal.y) +
+            irradiance_sh[2].rgb * (0.48860252f * normal.z) +
+            irradiance_sh[3].rgb * (0.48860252f * normal.x),
+            0.0f
+        ) * ambient_color_energy.w * occlusion;
+#endif
+#if BTBH_LEAN_R6_REFLECTION
+        // Round 6, step 2: an L1 SH reflection, the first four coefficients at the reflection (the same basis and
+        // clamp as evaluate_irradiance_sh) times the specular occlusion, as the full shader's broad radiance; no
+        // procedural sky.
+        const float3 reflection = reflect(-view, normal);
+        radiance = max(
+            irradiance_sh[0].rgb * 0.2820948f +
+            irradiance_sh[1].rgb * (0.48860252f * reflection.y) +
+            irradiance_sh[2].rgb * (0.48860252f * reflection.z) +
+            irradiance_sh[3].rgb * (0.48860252f * reflection.x),
+            0.0f
+        );
+        radiance *= specular_occlusion(
+            normal_dot_view,
+            occlusion,
+            roughness
+        );
+#else
+        radiance = 0.0f;
+#endif
+#elif BTBH_LEAN
         // RFC 0022: the lean tier's ambient, the irradiance from the first four of the nine SH coefficients (the same
         // basis as evaluate_irradiance_sh), diffuse only: no sky, no reflection, no specular occlusion.
         irradiance = max(
