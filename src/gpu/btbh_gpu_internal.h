@@ -193,6 +193,14 @@ struct BTBHGPUDevice {
     SDL_GPUDevice *gpu;
     bool owns_video_subsystem;
     bool shutdown;
+    /* RFC 0022 phase 2 (since 0.25.0, btbh_gpu_scene.c btbh_gpu_scene_lean_detail_bake): the lean files' baked surface
+       detail and its sampler, one for the device: baked by the first scene runtime that makes a lean pipeline, shared
+       by every runtime that draws lean (a window's, its render into a target's, its target views'), each counted in
+       lean_detail_users while it holds it; released with the last one (btbh_gpu_window_release_scene) or by the
+       device's shutdown. NULL until then. */
+    SDL_GPUTexture *lean_detail_texture;
+    SDL_GPUSampler *lean_detail_sampler;
+    uint32_t lean_detail_users;
 };
 
 struct BTBHGPUWindow {
@@ -687,8 +695,9 @@ uint8_t btbh_gpu_scene_lean_set(
    pipeline sets (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS), a bit each: 1 the window's frame, 2 its renders into a target
    (the aside runtime), 4 a kept target view's. 0 for a window that never drew or prewarmed a lean frame. */
 uint32_t btbh_gpu_scene_lean_pipeline_runtimes(const BTBHGPUWindow *window);
-/* RFC 0022 phase 2 (since 0.25.0), test-only (btbh_gpu_scene.c): the scene runtimes of the window that hold the lean
-   files' baked surface detail, the same bits. 0 for a window that never made a lean pipeline. */
+/* RFC 0022 phase 2 (since 0.25.0), test-only (btbh_gpu_scene.c): the scene runtimes of the window that hold the
+   device's baked surface detail (BTBHGPUDevice.lean_detail_texture), the same bits. 0 for a window that never made a
+   lean pipeline. */
 uint32_t btbh_gpu_scene_lean_detail_runtimes(const BTBHGPUWindow *window);
 
 /* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL

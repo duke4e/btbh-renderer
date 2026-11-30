@@ -277,6 +277,17 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
         btbh_gpu_staging_release_device(device->gpu);
         /* (0.23.0: a test's slot-8 hook made on this device, btbh_gpu_scene_set_shadow_compare_test.) */
         btbh_gpu_scene_release_shadow_compare_test(device->gpu);
+        /* (Since 0.25.0, RFC 0022 phase 2: the lean files' baked surface detail, where a scene runtime still holds
+           it; the runtimes released after this release nothing of it.) */
+        if (device->lean_detail_sampler != NULL) {
+            SDL_ReleaseGPUSampler(device->gpu, device->lean_detail_sampler);
+        }
+        if (device->lean_detail_texture != NULL) {
+            SDL_ReleaseGPUTexture(device->gpu, device->lean_detail_texture);
+        }
+        device->lean_detail_sampler = NULL;
+        device->lean_detail_texture = NULL;
+        device->lean_detail_users = 0u;
         SDL_DestroyGPUDevice(device->gpu);
         device->gpu = NULL;
     }
