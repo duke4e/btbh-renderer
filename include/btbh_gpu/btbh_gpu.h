@@ -2170,11 +2170,14 @@ enum {
      * would draw with a lit production_model*.frag draws with a lean file instead, a compile-time cut of the same
      * shader, without the full shader's fallback:
      * - production_model_lean.frag: the frame's sun shadow on;
-     * - production_model_lean_spot.frag: the sun's shadow off, the spot's on (its 2D map, not the omni cube), and the
-     *   frame's opaque pass into one colour target (no HBAO, SSAO, SSR or FSR 3, whose targets the opaque pass writes);
-     * - production_model_lean_unshadowed.frag: every other frame. That includes a frame with the sun's shadow off and
-     *   the spot's on into more than one colour target: its lit batches draw without the spot's shadow (_lean_spot
-     *   writes one target), and a line on stdout says so, once a process.
+     * - production_model_lean_spot.frag: the sun's shadow off, the spot's on (its 2D map, not the omni cube) with an
+     *   occluder share (spot_occluder_shadow_strength and spot_occluder_shadow_reach above 0, in the call's lighting),
+     *   and the frame's opaque pass into one colour target (no HBAO, SSAO, SSR or FSR 3, whose targets the opaque pass
+     *   writes);
+     * - production_model_lean_unshadowed.frag: every other frame. That includes a frame whose spot has no occluder
+     *   share (the lean files draw no spot light, so its map would darken nothing), and one with the sun's shadow off
+     *   and the spot's share on into more than one colour target: its lit batches draw without the spot's shadow
+     *   (_lean_spot writes one target), and a line on stdout says so, once a process.
      * On v2's phone, an Adreno 650 (Qualcomm's driver 512.502.0), the diagnostic build of these cuts drew its Low
      * preset's main pass in 21 ms with _lean_spot, 22 with _lean_unshadowed and 35-36 with _lean, against 165 ms with
      * 0.23.0's shaders, and made a lean pipeline in 78-123 ms against 1.9-2.4 s.
@@ -2184,7 +2187,9 @@ enum {
      *   the fill (unshadowed), the BRDF lookup's multiscatter, an ambient from the first four irradiance_sh
      *   coefficients (diffuse only, with image-based lighting on; ambient_color otherwise, as before), the RIM,
      *   SHATTER, DISSOLVE and SOFT_PARTICLE surfaces, and ICE as a flat lift (its albedo times 1 plus
-     *   surface_parameters0.z, its roughness surface_parameters1.z; no plates or cracks). _lean_spot draws the spot's
+     *   surface_parameters0.z, clamped at 1, its roughness surface_parameters1.z, not scaled by the batch's factor;
+     *   where they are 0, ICE's defaults: a 0.5 lift and 0.06; its occlusion the batch's; no plates or cracks, and a
+     *   flat normal). _lean_spot draws the spot's
      *   shadow as Be The Bullet Hell v2's kaiju takes it: its share (spot_occluder_shadow_strength) of the light where
      *   the spot's own map shadows, through comparison taps, without the occluder's distance test
      *   (spot_occluder_shadow_reach only needs to be above 0), the sun's light alone with
@@ -2201,11 +2206,13 @@ enum {
      *   the lean pipelines in place of the full ones (a prewarm without it makes the full ones, as before). The lean
      *   pipelines are made by the first frame or prewarm that draws one, so a host that never sets the flag holds none,
      *   and the lazy creation log names them by their files.
-     * - With the radiance cascades on (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF), the present, a render into a
-     *   target and the prewarms fail with BTBH_GPU_INVALID_ARGUMENT: the lean files have no cascades variant.
+     * - With the radiance cascades on (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF), the present, the present of
+     *   views (btbh_gpu_window_scene_present_views), a render into a target and the prewarms fail with
+     *   BTBH_GPU_INVALID_ARGUMENT: the lean files have no cascades variant.
      * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag): a frame
      *   with the flag without the one it draws with fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a
-     *   prewarm. No full lit scene shader is read in a lean frame.
+     *   prewarm. The file is looked for again by each frame until it is there. No full lit scene shader is read in a
+     *   lean frame.
      * - The cost log's line for a lean frame (BTBH_GPU_COST_LOG: its frame, pass frame or render into a target) ends
      *   with tier=lean.
      * - The debug switch BTBH_GPU_SCENE_LEAN (read with SDL_getenv by each present, render into a target and prewarm,
