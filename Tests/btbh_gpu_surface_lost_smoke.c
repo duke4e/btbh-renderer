@@ -723,7 +723,7 @@ int main(void) {
     set_env("BTBH_GPU_ALLOWED_FRAMES_IN_FLIGHT", NULL);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
-    /* The run's lines; the renderer's said once in the process (four windows made their surfaces again). */
+    /* The run's lines; the renderer's said once in the process (five windows made their surfaces again). */
     FILE *log = fopen(path, "r");
     assert(log != NULL);
     char line[1024];
