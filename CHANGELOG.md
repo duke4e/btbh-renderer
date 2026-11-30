@@ -32,7 +32,9 @@ between any two builds. Two independent reviews: the first found one high issue,
 frames of a minimized window now let SDL clean up), five low and nits; the second found one medium (on Android, a
 present with no event pump after the loss makes the new surface from a window that is gone), eleven low and four nits.
 All are fixed, but for two that are documented: the pump (SDL leaves the renderer nothing to check), and the
-presents and `btbh_gpu_window_hdr_state` on one thread. Not run: Android, a real lost surface, Metal.
+presents and `btbh_gpu_window_hdr_state` on one thread. A delta review of the fixes found two low and three nits, all
+fixed (the host's error was cut to 511 bytes at every present); after them `check.ps1`, clang and identity in the plain
+and verify modes ran again, and the header changed only in comments. Not run: Android, a real lost surface, Metal.
 
 ### A lost swapchain surface (Be The Bullet Hell v2, Android)
 
@@ -57,7 +59,9 @@ once a frame does). v2 needs nothing more; it may log the skipped frame.
   between the two hands the NULL window to `vkCreateAndroidSurfaceKHR` (`SDL_androidvulkan.c:153`), which crashes.
   The renderer can't tell: `SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER` is set when a surface comes (`SDL_android.c:1248`,
   `SDL_androidwindow.c:78`) and never cleared when it goes, and SDL's own pointer is private. Hence the pump (below);
-  the renderer doesn't pump events inside a present.
+  the renderer doesn't pump events inside a present. The pump makes the crash unlikely, not impossible: the surface
+  can still go between the pump and that frame's try (the app sent back during that frame), the race 3.4.2's own
+  surface re-make in its acquire has (`SDL_gpu_vulkan.c:9987`-`:10002`).
 - **Upstream (read on GitHub, not fetched):** `release-3.4.6` added
   [3939fb0](https://github.com/libsdl-org/SDL/commit/3939fb03bf40036dbc8f36e8ee13cbd11277ec67) (from main's c98b36f,
   issue #15322): when `vkAcquireNextImageKHR` itself returns the loss, the surface is flagged and the frame skipped. It
@@ -65,9 +69,9 @@ once a frame does). v2 needs nothing more; it may log the skipped frame.
   on the `release-3.4.x` head (349e419, 2026-11-29) and on main. `release-3.4.14` added
   [0a7820f](https://github.com/libsdl-org/SDL/commit/0a7820fca3b9bc709985c1381dad67a1bfeddc0a) (#15985):
   `Android_Vulkan_CreateSurface` fails instead of passing a NULL window, which 3.4.2 does while the app is in the
-  background. With it, SDL's own surface re-make in the background fails with "Failed to recreate Vulkan surface!",
-  which the renderer leaves an error (below): a bump of the SDL pin, which waits for its owner, needs a look at that
-  path.
+  background. With it, the race above fails the renderer's claim instead, and the next frame tries again; and SDL's
+  own surface re-make in the background fails with "Failed to recreate Vulkan surface!", which the renderer leaves an
+  error (below): a bump of the SDL pin, which waits for its owner, needs a look at that path.
 
 #### Fixed
 - **A lost swapchain surface skips the frame instead of failing it**, at every acquire of the window's swapchain (the
@@ -77,9 +81,10 @@ once a frame does). v2 needs nothing more; it may log the skipped frame.
     `present_clear`'s report has `swapchain_skipped` 1; a skipped canvas frame reports 0 x 0): the frame's offscreen
     work (the scene, the canvas's target passes) is submitted and nothing is presented, as on a minimized window (a
     read-back requested for that frame fails, as there). SDL's error is cleared before the acquire, so only its own is
-    read (one that sets none fails, "failed and set no error"); the host's comes back after an image or a skipped
-    frame. Other acquire failures fail as before, and so does SDL's own failed surface re-make ("Failed to recreate
-    Vulkan surface!"): SDL destroyed that surface already and keeps its handle, which a release would destroy again;
+    read (one that sets none fails, "failed and set no error"); the host's comes back, whole however long, after an
+    image or a skipped frame. Other acquire failures fail as before, and so does SDL's own failed surface re-make
+    ("Failed to recreate Vulkan surface!"): SDL destroyed that surface already and keeps its handle, which a release
+    would destroy again;
   - the next frame's start (its first present, or a scene prewarm before it) releases the window from the GPU device
     and claims it again, checks that SDL kept the window (if not, as SDL 3.4.2's 0 x 0 claim, no further try until the
     window has been hidden, minimized or 0 x 0, since each would leak a surface), gives the new swapchain the present
@@ -95,18 +100,20 @@ once a frame does). v2 needs nothing more; it may log the skipped frame.
     pause), or 0 x 0, the frames are skipped and nothing is tried. Each such frame waits for the GPU, since SDL cleans
     up after finished work only at a submit that acquired or at a wait; that also paces a game that keeps drawing in
     the background. At most one try a frame, and SDL isn't asked for an image while the surface is lost;
-  - a surface still lost after 60 frames in a row that tried (an acquire that met the loss, or a try at the frame's
-    start; a hidden, minimized or 0 x 0 frame starts the count again) fails the next frame, and each after it, with
-    SDL's error, the count and the last try's failure, until an acquire succeeds (`BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT`,
-    internal; a second at 60 Hz): a real breakage is never hidden;
+  - a surface still lost after 60 frames in a row that tried (counted at the try, once a frame: an acquire that met
+    the loss, a frame start's try that failed; a present that fails between its try and its acquire leaves the next
+    frame neither trying nor counting; a hidden, minimized or 0 x 0 frame starts the count again) fails the next
+    frame, and each after it, with SDL's error, the count and the last try's failure, until an acquire succeeds
+    (`BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT`, internal; a second at 60 Hz): a real breakage is never hidden;
   - the first surface made again says so with `SDL_Log` (logcat on Android), once a process, with SDL's error, the
     frames skipped, and apart from them those that failed past the bound;
   - meanwhile `btbh_gpu_window_set_present_mode` and `btbh_gpu_window_set_hdr` are kept for the new swapchain, the HDR
     re-check waits, and `btbh_gpu_window_hdr_state` keeps the compositions SDL listed before the loss.
 - **The host must pump SDL's events between a skipped frame and its next present**, said at both presents
   (`SDL_PollEvent`, or `btbh_gpu_window_poll_events`): on Android a present before that pump would make the new surface
-  from a window that is gone, and the process dies (SDL, above). A host that pumps once a frame, or stops drawing
-  between SDL's background and foreground events, sees one skipped frame when the app comes back.
+  from a window that is gone, and the process dies (SDL, above). The pump makes that unlikely, not impossible (the
+  surface can still go between the pump and the frame's try, as in SDL's own re-make). A host that pumps once a frame,
+  or stops drawing between SDL's background and foreground events, sees one skipped frame when the app comes back.
 - **The presents and `btbh_gpu_window_hdr_state` on one thread** (its documentation): a recovery releases the SDL
   window data that `hdr_state` reads.
 
@@ -133,6 +140,9 @@ once a frame does). v2 needs nothing more; it may log the skipped frame.
     makes the surface again in one try and draws; frames 3 to 5 are the untouched window's byte for byte, the
     presented frame (0 of 61,440 bytes differ) and the HDR10 output alike; SDL's swapchain is IMMEDIATE with 3 images
     again, as before the loss and as the untouched window's;
+  - a host's SDL error of 700 characters comes back whole after a normal `present_clear`, a scene and canvas frame, a
+    loss's skipped frame and the recovery (from the window's second frame: its first loads the shaders, and
+    `SDL_ReadIO` clears SDL's error, as in 0.24.0);
   - `present_clear` skips and recovers the same way, the host's SDL error kept; a window in real HDR10 whose new
     surface refuses it (the hook) goes to SDR with the fallback `LOST`, SDL's lists asked again; "Failed to recreate
     Vulkan surface!" and an acquire that sets no error (a stale loss left as SDL's error) fail the present and lose
@@ -145,14 +155,15 @@ once a frame does). v2 needs nothing more; it may log the skipped frame.
     with OK, then `BTBH_GPU_WINDOW_FAILURE` each frame with SDL's error and the count (the query 0: a failed present
     skipped nothing); 62 tries in 63 frames, one a frame; once the acquires work again, the next frame draws;
   - every claim failing: the window stays released (SDL holds nothing for it) through 41 frames that draw their
-    scenes; the present mode set and the HDR state read on it; 10 hidden frames start the count again, then 60 more
+    scenes; a canvas present refused after its frame start tried counts once, and the next frame neither tries nor
+    counts; the present mode set and the HDR state read on it; 10 hidden frames start the count again, then 60 more
     are skipped and the next fails, its error ending "the last try: SDL_ClaimWindowForGPUDevice: the claim failed
     (test)"; a restore that fails (a format the test makes wrong) releases the window again; HDR10 forced while
     released; the next try draws, SDL's swapchain V-Sync and HDR10 with as many images as before; a window destroyed
     while released;
   - a claim SDL doesn't keep: released, three frames counted without a try; minimized, then the next try draws;
-  - the renderer's `SDL_Log` line once in the process, "after 1 skipped frames", though seven windows made their
-    surfaces again.
+  - the renderer's `SDL_Log` line once in the process, "after 1 skipped frames", though eight windows made their
+    surfaces again;
   - three mutants of the recovery each fail the smoke, at the check named: SDL given V-Sync whatever the window's mode
     (SDL's present mode), SDL's default 2 frames in flight set again (SDL's image count, no longer the 3 from before),
     and SDL's lists not asked again after a refused composition (as the branch first had it). The real source passes
