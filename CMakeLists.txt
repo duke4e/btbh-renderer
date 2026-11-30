@@ -1455,6 +1455,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_hdr_smoke COMMAND btbh_gpu_hdr_smoke)
         set_tests_properties(btbh_gpu_hdr_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # A lost swapchain surface (0.24.1): a test hook fails an acquire as Android's background does; the frame is
+        # skipped with OK, the window released and claimed again, the next frames the untouched window's to the byte,
+        # the present mode, HDR and frames in flight restored, minimized and hidden frames skipped without a try, a
+        # persistent loss an error after 60 frames; shown windows.
+        add_executable(btbh_gpu_surface_lost_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_surface_lost_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_surface_lost_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_surface_lost_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_surface_lost_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_surface_lost_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_surface_lost_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_surface_lost_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_surface_lost_smoke COMMAND btbh_gpu_surface_lost_smoke)
+        set_tests_properties(btbh_gpu_surface_lost_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # Screen-space distortion (btbh_gpu_window_scene_set_distortion, RFC 0018, since 0.18.0): identity without
         # sources, each source's field and frame against the CPU reference, scene views by the line, FSR 3's reactive
         # mask, the setter's refusals, prewarm and a missing shader; hidden windows.

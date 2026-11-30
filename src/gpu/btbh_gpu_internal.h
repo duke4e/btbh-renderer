@@ -372,6 +372,30 @@ struct BTBHGPUWindow {
     BTBHGPUSceneVolume volume_list[BTBH_GPU_SCENE_MAX_VOLUMES];
     bool volumes_set;
     BTBHGPUSceneVolumeReport volume_report;
+    /* A lost swapchain surface (0.24.1; btbh_gpu_window_acquire_swapchain, btbh_gpu_window_surface_frame_start).
+       surface_lost: an acquire failed because the surface is gone (Android destroys it in the background); the frames
+       are skipped, and SDL is not asked for an image, until a frame's start has made it again. surface_released: the
+       window is released from the GPU device and its claim failed since (SDL has no swapchain for it), surface_format
+       the swapchain's format from before the release (the frame context's meanwhile). surface_recreate_tried: a frame's
+       start tried since the last skipped frame (one try a frame). surface_skipped_frames: the frames skipped since the
+       loss; surface_shown_failures: those of them with the window shown and not minimized
+       (BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT). surface_error: SDL's error at the loss; surface_recreate_error: why the
+       last try failed (empty: none failed since the loss). The counts for the tests: losses, attempts and surfaces made
+       again. pending_swapchain_skipped: the pending frame is such a skipped frame. */
+    bool surface_lost;
+    bool surface_released;
+    bool surface_recreate_tried;
+    bool pending_swapchain_skipped;
+    uint32_t surface_skipped_frames;
+    uint32_t surface_shown_failures;
+    uint32_t surface_lost_count;
+    uint32_t surface_recreate_attempts;
+    uint32_t surface_recreate_count;
+    SDL_GPUTextureFormat surface_format;
+    char surface_error[160];
+    char surface_recreate_error[160];
+    /* btbh_gpu_window_set_surface_lost_test: the acquires still to fail as a lost surface (UINT32_MAX: all). */
+    uint32_t test_surface_lost_acquires;
 };
 
 struct BTBHGPUTexture {
@@ -1090,6 +1114,46 @@ void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window);
    the swapchain no longer offers its HDR composition, or BTBH_GPU_HDR_ACQUIRE_FAILURE_LIMIT acquires failed in a row;
    false otherwise (btbh_gpu_window.c). SDL's error is kept. */
 bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window);
+/* A lost swapchain surface (0.24.1). SDL 3.4.2's Vulkan backend makes a lost surface again only after a present met
+   VK_ERROR_SURFACE_LOST_KHR; when the swapchain's own re-make meets it first (Android's home and back), every later
+   acquire fails. The renderer releases the window from the GPU device and claims it again, which makes a new surface,
+   and gives the new swapchain what the window had set. */
+/* The frames, the window shown and not minimized, that a lost surface may skip in a row: the next one fails, and every
+   one after it until the surface is made again (60, a second at 60 Hz; on Android the surface is made again at the
+   first frame's start after the window shows: one skipped frame). Hidden or minimized, the frames don't count. */
+#define BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT 60u
+typedef enum BTBHGPUSwapchainAcquire {
+    /* SDL's image, or none (a minimized or hidden window: nothing to present, as before). */
+    BTBH_GPU_SWAPCHAIN_ACQUIRED = 0,
+    /* The surface is lost: no image, the frame skipped (its offscreen work submitted, nothing presented). */
+    BTBH_GPU_SWAPCHAIN_SKIPPED = 1,
+    /* SDL's acquire failed otherwise: SDL's error, the frame failed as before. */
+    BTBH_GPU_SWAPCHAIN_FAILED = 2,
+    /* The surface is still lost after BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT frames with the window shown: an error (SDL's
+       error names it), the frame failed. */
+    BTBH_GPU_SWAPCHAIN_LOST_FAILED = 3
+} BTBHGPUSwapchainAcquire;
+/* Every acquire of a window's swapchain image (btbh_gpu_canvas.c; the canvas present's and present_clear's): into
+   window->pending_swapchain and pending_drawable_width/height, for window->pending_command. A failure whose SDL
+   error names a lost surface (VK_ERROR_SURFACE_LOST_KHR from any Vulkan call, VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, SDL's
+   own surface re-make, a surface that no longer presents) skips the frame, and so does every frame after it, without
+   asking SDL, until a frame's start has made the surface again (btbh_gpu_window_surface_frame_start). The first image
+   after that says on stdout, once a process, that the surface was made again and how many frames were skipped. */
+BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window);
+/* At a frame's start (btbh_gpu_window_hdr_frame_start, before its HDR re-check; btbh_gpu_window.c): with the surface
+   lost, the window shown, not minimized and not 0 x 0, and no try since the last skipped frame, makes it again: the
+   window released from the GPU device and claimed again, then the present mode (chosen again for the host's request)
+   and the HDR composition (RFC 0017; SDR, fallback LOST, when the new surface doesn't offer it) set, and the format
+   checked against the claim's; the frames in flight are SDL's device setting, which the new swapchain keeps. A failure
+   leaves the window released and is tried at the next frame. Hidden or minimized, the frame waits for the GPU instead
+   (SDL cleans up after finished work there; the skipped frames ask it for no image). Nothing else depends on the
+   swapchain: the renderer's targets, FSR 3's history and the HDR frame are its own textures. */
+void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window);
+/* 0.24.1, test-only (btbh_gpu_window.c): the window's next `count` acquires that would ask SDL (none is asked while
+   the surface is lost) fail as a lost surface does, without acquiring, SDL's error "vkAcquireNextImageKHR
+   VK_ERROR_SURFACE_LOST_KHR (test)"; UINT32_MAX every one until a call with 0. btbh_gpu_surface_lost_smoke drives the
+   recovery with it. Not thread-safe, not in the public header. */
+void btbh_gpu_window_set_surface_lost_test(BTBHGPUWindow *window, uint32_t count);
 /* Keeps `path` as the reference for the HDR passes' shaders (their siblings), from a present's shader paths. */
 void btbh_gpu_window_hdr_remember_shaders(BTBHGPUWindow *window, const char *path, BTBHGPUShaderFormat format);
 /* After a window's scene present that succeeded (0.21.0, on the presenting thread): its post's tone mapper and white

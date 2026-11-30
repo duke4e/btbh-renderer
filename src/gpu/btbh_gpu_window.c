@@ -835,7 +835,9 @@ static void btbh_gpu_hdr_query(BTBHGPUWindow *window, BTBHGPUWindowHDRState *sta
            host, so that the automatic peak's rules are tested the same everywhere.) */
         state->relative_luminance = window->hdr_simulate_luminance == 2u ? 1u : 0u;
     }
-    for (uint32_t index = 0u; index < 4u; ++index) {
+    /* (0.24.1: not while the surface is lost: SDL's answers would be about the dead surface, or a released window, not
+       the display; the last ones stay.) */
+    for (uint32_t index = 0u; index < 4u && !window->surface_lost; ++index) {
         state->supported[index] = SDL_WindowSupportsGPUSwapchainComposition(
             window->device->gpu,
             window->window,
@@ -1310,7 +1312,11 @@ static bool btbh_gpu_hdr_switch(BTBHGPUWindow *window, BTBHGPUSwapchainCompositi
     const uint64_t started = SDL_GetTicksNS();
     bool switched = true;
     window->hdr_acquire_failures = 0u;
-    if (window->hdr_simulate == 0u) {
+    if (window->hdr_simulate == 0u && window->surface_lost) {
+        /* 0.24.1: the surface is lost (SDL would refuse a swapchain on it): the new one takes the composition when it
+           is made (btbh_gpu_window_surface_restore). */
+        window->composition = target;
+    } else if (window->hdr_simulate == 0u) {
         const uint64_t switch_started_ticks = btbh_gpu_lazy_creation_clock();
         switched = SDL_SetGPUSwapchainParameters(
             window->device->gpu,
@@ -1603,6 +1609,9 @@ void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window) {
         window->pending_command != NULL || window->pending_scene_ready) {
         return;
     }
+    /* 0.24.1: a lost swapchain surface is made again first; while it stays lost, SDL's lists say nothing about the
+       display, so the re-check waits (an SDL event stays pending for it). */
+    btbh_gpu_window_surface_frame_start(window);
     if (window->hdr_encode_failed && window->hdr_active) {
         /* The last frame could not encode (btbh_gpu_window_hdr_record_encode): SDR from this frame, until a set_hdr
            switch tries again. */
@@ -1611,7 +1620,7 @@ void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window) {
         btbh_gpu_hdr_encode_unavailable_message(window);
         btbh_gpu_hdr_fill(window, true);
         btbh_gpu_hdr_announce(window, "encode", true, BTBH_GPU_HDR_CAUSE_FALLBACK);
-    } else {
+    } else if (!window->surface_lost) {
         btbh_gpu_hdr_recheck(window);
     }
     /* The frame's HDR numbers, for its gain, its encode and its fold alike. */
@@ -1659,6 +1668,148 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window) {
     btbh_gpu_hdr_announce(window, "lost", true, BTBH_GPU_HDR_CAUSE_FALLBACK);
     btbh_gpu_hdr_restore_error(&saved);
     return true;
+}
+
+/* A lost swapchain surface (0.24.1): the window's side, made again at a frame's start. btbh_gpu_canvas.c's
+   btbh_gpu_window_acquire_swapchain finds the loss and skips the frames. */
+
+/* Whether a new surface can be made for the window: SDL reports it neither hidden nor minimized (Android minimizes
+   every window when the app goes to the background, before its surface goes, and restores it once the new surface is
+   there; SDL 3.4.2 would make the surface from a NULL window in between), and its size in pixels isn't 0 (SDL 3.4.2's
+   Vulkan claim of a 0 x 0 surface returns true without keeping the window: the surface and SDL's window data would
+   leak). */
+static bool btbh_gpu_window_surface_showable(const BTBHGPUWindow *window) {
+    int width = 0;
+    int height = 0;
+    return (SDL_GetWindowFlags(window->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0u &&
+        SDL_GetWindowSizeInPixels(window->window, &width, &height) && width > 0 && height > 0;
+}
+
+/* After the claim that made a new surface: what the window had set on its swapchain, through
+   SDL_SetGPUSwapchainParameters. The present mode is chosen again for the host's request, as the claim does (the new
+   surface's modes may differ); the HDR composition is the window's (RFC 0017; SDR with BTBH_GPU_HDR_SIMULATE, whose
+   swapchain stays SDR), and when the new surface doesn't offer it the window takes SDR and falls back as at a lost
+   composition (LOST). The frames in flight are SDL's device setting (SDL_SetGPUAllowedFramesInFlight, from the claim):
+   a release keeps it and the claim makes the new swapchain with it (SDL_gpu_vulkan.c:4585), so it isn't set again,
+   which would rebuild every window's swapchain. False, SDL's error set, when SDL refuses, or the new swapchain's SDR
+   format isn't the claim's (the window's render targets and pipelines are made in it). */
+static bool btbh_gpu_window_surface_restore(BTBHGPUWindow *window) {
+    SDL_GPUDevice *gpu = window->device->gpu;
+    const BTBHGPUPresentMode present_mode = btbh_gpu_choose_present_mode(
+        window->device,
+        window,
+        window->requested_present_mode
+    );
+    const bool hdr_swapchain = window->hdr_active && window->hdr_simulate == 0u;
+    const bool hdr_refused = hdr_swapchain && !SDL_WindowSupportsGPUSwapchainComposition(
+        gpu,
+        window->window,
+        btbh_gpu_hdr_sdl_composition(window->hdr_composition)
+    );
+    const BTBHGPUSwapchainComposition composition =
+        hdr_swapchain && !hdr_refused ? window->hdr_composition : BTBH_GPU_SWAPCHAIN_SDR;
+    if (!SDL_SetGPUSwapchainParameters(
+            gpu,
+            window->window,
+            btbh_gpu_hdr_sdl_composition(composition),
+            btbh_gpu_sdl_present_mode(present_mode)
+        )) {
+        return false;
+    }
+    const SDL_GPUTextureFormat format = SDL_GetGPUSwapchainTextureFormat(gpu, window->window);
+    if (format == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        return false;
+    }
+    if (composition == BTBH_GPU_SWAPCHAIN_SDR && window->sdr_format != SDL_GPU_TEXTUREFORMAT_INVALID &&
+        format != window->sdr_format) {
+        return SDL_SetError(
+            "The swapchain made again is in SDL format %d, the claim's in %d",
+            (int)format,
+            (int)window->sdr_format
+        );
+    }
+    window->present_mode = present_mode;
+    window->swapchain_format = btbh_gpu_texture_format(format);
+    if (hdr_refused) {
+        /* (The switch takes the lost branch: the swapchain is SDR already.) */
+        const BTBHGPUSwapchainComposition lost = window->hdr_composition;
+        (void)btbh_gpu_hdr_switch(window, BTBH_GPU_SWAPCHAIN_SDR);
+        window->hdr_sticky_fallback = BTBH_GPU_HDR_FALLBACK_LOST;
+        (void)snprintf(
+            window->hdr_message,
+            sizeof(window->hdr_message),
+            "The swapchain made after its surface was lost doesn't offer %s",
+            btbh_gpu_hdr_composition_name(lost)
+        );
+        btbh_gpu_hdr_fill(window, false);
+        btbh_gpu_hdr_announce(window, "lost", true, BTBH_GPU_HDR_CAUSE_FALLBACK);
+    }
+    return true;
+}
+
+/* The window released from the GPU device (its dead surface and swapchain destroyed) and claimed again (a new surface,
+   SDL's default swapchain), then restored. False, the window left released, SDL's error in surface_recreate_error. */
+static bool btbh_gpu_window_surface_recreate(BTBHGPUWindow *window) {
+    SDL_GPUDevice *gpu = window->device->gpu;
+    window->surface_recreate_attempts += 1u;
+    if (!window->surface_released) {
+        window->surface_format = SDL_GetGPUSwapchainTextureFormat(gpu, window->window);
+        SDL_ReleaseWindowFromGPUDevice(gpu, window->window);
+        window->surface_released = true;
+    }
+    if (!SDL_ClaimWindowForGPUDevice(gpu, window->window)) {
+        (void)snprintf(
+            window->surface_recreate_error,
+            sizeof(window->surface_recreate_error),
+            "SDL_ClaimWindowForGPUDevice: %s",
+            SDL_GetError()
+        );
+        return false;
+    }
+    window->surface_released = false;
+    if (!btbh_gpu_window_surface_restore(window)) {
+        (void)snprintf(
+            window->surface_recreate_error,
+            sizeof(window->surface_recreate_error),
+            "restoring the swapchain: %s",
+            SDL_GetError()
+        );
+        SDL_ReleaseWindowFromGPUDevice(gpu, window->window);
+        window->surface_released = true;
+        return false;
+    }
+    window->surface_lost = false;
+    window->surface_recreate_count += 1u;
+    return true;
+}
+
+void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window) {
+    if (window == NULL || !window->surface_lost || !window->claimed || window->device == NULL ||
+        window->device->gpu == NULL) {
+        return;
+    }
+    if (!btbh_gpu_window_surface_showable(window)) {
+        /* No surface can be made yet. The skipped frames ask SDL for no image, and SDL 3.4.2 cleans up after finished
+           work only at a submit that asked for one (SDL_gpu_vulkan.c:10625) or at a wait: wait here, which also paces a
+           host that keeps drawing in the background (one frame at a time). */
+        (void)SDL_WaitForGPUIdle(window->device->gpu);
+        return;
+    }
+    if (window->surface_recreate_tried) {
+        return;
+    }
+    window->surface_recreate_tried = true;
+    /* (The recovery's own SDL errors don't replace the host's.) */
+    BTBHGPUHDRSavedError saved;
+    btbh_gpu_hdr_save_error(&saved);
+    (void)btbh_gpu_window_surface_recreate(window);
+    btbh_gpu_hdr_restore_error(&saved);
+}
+
+void btbh_gpu_window_set_surface_lost_test(BTBHGPUWindow *window, uint32_t count) {
+    if (window != NULL) {
+        window->test_surface_lost_acquires = count;
+    }
 }
 
 void btbh_gpu_window_hdr_remember_shaders(BTBHGPUWindow *window, const char *path, BTBHGPUShaderFormat format) {
@@ -1956,7 +2107,10 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
         return report->result;
     }
 
-    if (window->claimed) {
+    /* (0.24.1: while the surface is lost, SDL can't answer for it or make a swapchain on it: the request is kept, and
+       the mode chosen for it and set when the surface is made again, btbh_gpu_window_surface_restore; the report says
+       the mode in use until then.) */
+    if (window->claimed && !window->surface_lost) {
         const BTBHGPUPresentMode taken = btbh_gpu_choose_present_mode(
             window->device,
             window,
@@ -2022,8 +2176,9 @@ BTBHGPUResult btbh_gpu_window_present_clear(
     ) {
         return BTBH_GPU_INVALID_ARGUMENT;
     }
+    report->swapchain_skipped = 0u;
 
-    /* RFC 0017: a frame's start, where an AUTO window takes an HDR change. */
+    /* RFC 0017: a frame's start, where an AUTO window takes an HDR change (0.24.1: a lost surface is made again). */
     btbh_gpu_window_hdr_frame_start(window);
     /* What the frame reads from the window (RFC 0015 phase 1a): here, a read-back frame's format. */
     BTBHGPUFrameContext frame_context;
@@ -2042,27 +2197,29 @@ BTBHGPUResult btbh_gpu_window_present_clear(
         return report->result;
     }
 
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(
-        window->pending_command,
-        window->window,
-        &window->pending_swapchain,
-        &window->pending_drawable_width,
-        &window->pending_drawable_height
-    )) {
+    /* (0.24.1: through btbh_gpu_window_acquire_swapchain, which skips a frame whose surface is lost.) */
+    const BTBHGPUSwapchainAcquire acquired = btbh_gpu_window_acquire_swapchain(window);
+    if (acquired == BTBH_GPU_SWAPCHAIN_FAILED || acquired == BTBH_GPU_SWAPCHAIN_LOST_FAILED) {
         (void)btbh_gpu_window_finish_pending_frame(window, false);
         btbh_gpu_set_window_error(
             report,
             BTBH_GPU_ERROR_STAGE_SWAPCHAIN_CONFIGURATION,
             SDL_GetError()
         );
-        /* RFC 0017: the swapchain may have lost its HDR composition; the window is SDR from the next frame. */
-        (void)btbh_gpu_window_hdr_acquire_failed(window);
+        /* RFC 0017: the swapchain may have lost its HDR composition; the window is SDR from the next frame. (Not for a
+           lost surface: its new swapchain takes the composition again.) */
+        if (acquired == BTBH_GPU_SWAPCHAIN_FAILED) {
+            (void)btbh_gpu_window_hdr_acquire_failed(window);
+        }
         return report->result;
     }
-    window->hdr_acquire_failures = 0u;
+    if (acquired == BTBH_GPU_SWAPCHAIN_ACQUIRED) {
+        window->hdr_acquire_failures = 0u;
+    }
     if (window->pending_swapchain == NULL) {
-        // A minimized or hidden window has no swapchain image. Submit the frame's offscreen
-        // work and present nothing; only a requested readback needs the image.
+        // A minimized or hidden window has no swapchain image, nor has a frame whose surface is
+        // lost (0.24.1, swapchain_skipped). Submit the frame's offscreen work and present nothing;
+        // only a requested readback needs the image.
         if (window->presented_frame_readback_requested) {
             (void)btbh_gpu_window_finish_pending_frame(window, false);
             btbh_gpu_set_window_error(
@@ -2084,6 +2241,7 @@ BTBHGPUResult btbh_gpu_window_present_clear(
         report->result = BTBH_GPU_OK;
         report->error_stage = BTBH_GPU_ERROR_STAGE_NONE;
         report->message[0] = '\0';
+        report->swapchain_skipped = acquired == BTBH_GPU_SWAPCHAIN_SKIPPED ? 1u : 0u;
         return report->result;
     }
     SDL_GPUTexture *present_target =
@@ -2889,8 +3047,10 @@ void btbh_gpu_window_destroy(BTBHGPUWindow *window) {
     btbh_gpu_window_release_geometry_arenas(window);
     btbh_gpu_window_release_fonts(window);
     btbh_gpu_window_release_textures(window);
+    /* (0.24.1: not a window a lost surface left released, whose claim failed since.) */
     if (
         window->claimed &&
+        !window->surface_released &&
         window->device != NULL &&
         window->device->gpu != NULL
     ) {
