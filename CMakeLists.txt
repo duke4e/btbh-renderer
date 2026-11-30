@@ -352,6 +352,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # integrate passes' sources with BTBH_VOLUME_GLOBAL_CAP.
         "production_volume_froxel_global_cap.comp|compute"
         "production_volume_integrate_global_cap.comp|compute"
+        # The lean scene shader tier (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS):
+        # production_model.frag with BTBH_LEAN, which a lean frame's lit batches draw with: the sun's shadow through the
+        # comparison taps, no shadow, or the spot's own map alone into one colour target.
+        "production_model_lean.frag|fragment"
+        "production_model_lean_unshadowed.frag|fragment"
+        "production_model_lean_spot.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -390,7 +396,8 @@ if(BTBH_BUILD_GPU_SPIKE)
             _shader_name STREQUAL "production_model_rc.frag" OR
             _shader_name STREQUAL "production_model_rc_2d_shadows.frag" OR
             _shader_name STREQUAL "production_model_rc_unshadowed.frag" OR
-            _shader_name MATCHES "^production_model_cover"
+            _shader_name MATCHES "^production_model_cover" OR
+            _shader_name MATCHES "^production_model_lean"
         )
             list(
                 APPEND
@@ -1215,6 +1222,9 @@ if(BTBH_BUILD_GPU_SPIKE)
                 BTBH_PRODUCTION_COVER_RC_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_cover_rc.frag.json"
                 BTBH_PRODUCTION_COVER_RC_2D_SHADOW_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_cover_rc_2d_shadows.frag.json"
                 BTBH_PRODUCTION_COVER_RC_UNSHADOWED_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_cover_rc_unshadowed.frag.json"
+                BTBH_PRODUCTION_LEAN_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean.frag.json"
+                BTBH_PRODUCTION_LEAN_SPOT_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot.frag.json"
+                BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_unshadowed.frag.json"
                 BTBH_PRODUCTION_SSAO_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao.frag.json"
                 BTBH_PRODUCTION_SSAO_DENOISE_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao_denoise.frag.json"
                 BTBH_PRODUCTION_SSAO_RESOLVE_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao_resolve.frag.json"
@@ -1648,6 +1658,47 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_shadow_pcf_smoke COMMAND btbh_gpu_scene_shadow_pcf_smoke)
         set_tests_properties(btbh_gpu_scene_shadow_pcf_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # The lean scene shaders (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the kept features and
+        # the body shadows against the full shaders, the L1 ambient against its CPU reference, the degraded batches,
+        # the pipelines (prewarms, folders without the full or the lean files, the lazy creation log), a window's
+        # present against a render into a target, the cascades' refusal and the debug switch; hidden windows. Its
+        # _cost_log run (BTBH_LEAN_SMOKE_COST_LOG=1) checks the cost log's tier=lean alone, FSR 3's lean frames among
+        # them; its _runs_verify run is below.
+        add_executable(btbh_gpu_scene_lean_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_lean_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_lean_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_lean_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_lean_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_lean_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_lean_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_lean_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_lean_smoke COMMAND btbh_gpu_scene_lean_smoke)
+        set_tests_properties(btbh_gpu_scene_lean_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_scene_lean_smoke_cost_log COMMAND btbh_gpu_scene_lean_smoke)
+        set_tests_properties(btbh_gpu_scene_lean_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
+        )
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke
@@ -1943,6 +1994,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_lit_particle_smoke
             btbh_gpu_scene_cover_smoke
             btbh_gpu_scene_prepass_smoke
+            btbh_gpu_scene_lean_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES

@@ -20,6 +20,35 @@
 #define BTBH_COVER 0
 #endif
 
+// RFC 0022 (since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the lean scene shader tier, compile-time cuts of
+// this shader in production_model_lean*.frag (BTBH_LEAN 1), for Be The Bullet Hell v2's phones: the material,
+// emission, the unlit modes, the alpha cut-off, the dig mask, the sun (its shadow through the comparison taps, whatever
+// the filter) and the fill, an ambient from the first four SH coefficients, the RIM, SHATTER, DISSOLVE and
+// SOFT_PARTICLE surfaces and ICE as a flat lift; nothing else (each cut is a `#if BTBH_LEAN` where it sits). Their
+// own resource list, renumbered from 0 (below). The cuts are those diag/adreno-main-pass's round 5 measured on an
+// Adreno 650 (lean_candidate, lean_unshadowed, lean_color_only), without its keep-alive branch. All 0 (every other
+// file): this shader as it was, to the byte.
+// BTBH_LEAN_SPOT_ONLY (production_model_lean_spot.frag, option (f)): the sun's lookup compiled out; the spot's own map
+// through the comparison taps as the occluder share of the sun, without the reach gather; SV_Target0 alone.
+#ifndef BTBH_LEAN
+#define BTBH_LEAN 0
+#endif
+#ifndef BTBH_LEAN_SPOT_ONLY
+#define BTBH_LEAN_SPOT_ONLY 0
+#endif
+#if BTBH_LEAN && ((BTBH_DIRECTIONAL_SHADOWS && BTBH_OMNI_SHADOWS) || BTBH_COVER || BTBH_RC_MATERIAL_OUTPUT)
+#error "BTBH_LEAN has no omni shadow, cover or radiance cascades variant (RFC 0022)"
+#endif
+#if BTBH_LEAN_SPOT_ONLY && !(BTBH_LEAN && BTBH_DIRECTIONAL_SHADOWS)
+#error "BTBH_LEAN_SPOT_ONLY is a BTBH_LEAN variant with the shadow block (RFC 0022)"
+#endif
+// (A surface variant branch the lean tier drops, drawn as SURFACE_NONE: its condition is never true.)
+#if BTBH_LEAN
+#define BTBH_LEAN_OUT && false
+#else
+#define BTBH_LEAN_OUT
+#endif
+
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
 
@@ -28,7 +57,8 @@
 #include "production_dig_mask.hlsli"
 #include "production_world_detail.hlsli"
 #include "production_light_factor.hlsli"
-#if BTBH_COVER
+// (RFC 0022: the lean tier's flat ice takes btbh_ice_defaults from it.)
+#if BTBH_COVER || BTBH_LEAN
 #include "production_cover.hlsli"
 #endif
 
@@ -42,6 +72,25 @@ Texture2D<float4> orm_texture : register(t3, space2);
 SamplerState orm_sampler : register(s3, space2);
 Texture2D<float2> brdf_lut_texture : register(t4, space2);
 SamplerState brdf_lut_sampler : register(s4, space2);
+#if BTBH_LEAN
+// RFC 0022: the lean tier's resources, only those it reads, renumbered from 0 (7 samplers, 6 unshadowed): after the
+// first five, production_model_lean.frag's sun map through the comparison sampler (the sun's PCF taps) or
+// production_model_lean_spot.frag's spot map through it (the spot's own taps), then the dig mask.
+#if BTBH_DIRECTIONAL_SHADOWS
+#if BTBH_LEAN_SPOT_ONLY
+Texture2D<float> spot_shadow_compare_texture : register(t5, space2);
+SamplerComparisonState spot_shadow_compare_sampler : register(s5, space2);
+#else
+Texture2D<float> directional_shadow_compare_texture : register(t5, space2);
+SamplerComparisonState directional_shadow_compare_sampler : register(s5, space2);
+#endif
+Texture2D<float> dig_mask_texture : register(t6, space2);
+SamplerState dig_mask_sampler : register(s6, space2);
+#else
+Texture2D<float> dig_mask_texture : register(t5, space2);
+SamplerState dig_mask_sampler : register(s5, space2);
+#endif
+#else
 #if BTBH_DIRECTIONAL_SHADOWS
 Texture2D<float> directional_shadow_texture : register(t5, space2);
 SamplerState directional_shadow_sampler : register(s5, space2);
@@ -121,6 +170,7 @@ SamplerState particle_transmittance_sampler : register(s14, space2);
 #endif
 #if BTBH_DIRECTIONAL_SHADOWS
 #include "production_particle_shadow.hlsli"
+#endif
 #endif
 
 // The batch's second fragment uniform buffer (DigMask until 0.6.0, the same slot): the dig mask's placement, then
@@ -328,6 +378,10 @@ static float3 btbh_surface_gradient = float3(0.0f, 0.0f, 0.0f);
 static float btbh_cover_glass_keep = 1.0f;
 static const uint btbh_surface_ice = 12u;
 #endif
+#if BTBH_LEAN
+// RFC 0022: still ice, drawn flat in the lean tier (apply_surface).
+static const uint btbh_surface_ice = 12u;
+#endif
 
 void apply_surface(
     FragmentInput input,
@@ -337,7 +391,7 @@ void apply_surface(
     inout float3 orm
 )
 {
-    if (surface_variant == 1u)
+    if (surface_variant == 1u BTBH_LEAN_OUT)
     {
         const float2 wave_uv =
             input.world_position.xz * 1.4f +
@@ -379,7 +433,7 @@ void apply_surface(
             min(1.0f, strength * 0.55f)
         );
     }
-    else if (surface_variant == 2u)
+    else if (surface_variant == 2u BTBH_LEAN_OUT)
     {
         // World-space waves, so neighbouring water tiles share one surface. The asset keeps its
         // colour: ripples shade it, crests catch a pale foam and the low roughness a sun glint.
@@ -491,7 +545,7 @@ void apply_surface(
         emission += surface_parameters0.rgb *
             (rim * surface_parameters0.w + surface_parameters1.x);
     }
-    else if (surface_variant == 5u)
+    else if (surface_variant == 5u BTBH_LEAN_OUT)
     {
         const float level = input.instance_custom.x;
         if (level > surface_parameters1.y + 0.5f)
@@ -572,7 +626,7 @@ void apply_surface(
             max(surface_parameters0.x, 0.001f)
         );
     }
-    else if (surface_variant == 9u)
+    else if (surface_variant == 9u BTBH_LEAN_OUT)
     {
         // Pixel water: where the ORM texture's blue channel (the mask) says, the surface is
         // procedural water instead of its texture: waves in several directions (x of
@@ -668,8 +722,20 @@ void apply_surface(
         const float3 gradient = float3(ice.gradient.x, 0.0f, ice.gradient.y);
         btbh_surface_gradient = gradient - up * dot(up, gradient);
     }
+#elif BTBH_LEAN
+    else if (surface_variant == btbh_surface_ice)
+    {
+        // RFC 0022: flat ice, the albedo lifted by its own parameters0.z and the plates' roughness (parameters1.z),
+        // without plates, cracks or frost.
+        float4 ice_parameters0 = surface_parameters0;
+        float4 ice_parameters1 = surface_parameters1;
+        btbh_ice_defaults(ice_parameters0, ice_parameters1);
+        albedo.rgb = min(albedo.rgb * (1.0f + ice_parameters0.z), 1.0f);
+        normal_map = float3(0.0f, 0.0f, 1.0f);
+        orm = float3(1.0f, ice_parameters1.z, 0.0f);
+    }
 #endif
-    else if (surface_variant == 8u)
+    else if (surface_variant == 8u BTBH_LEAN_OUT)
     {
         // Glints: the primary light's highlights on moving waves, added to the colour where
         // the ORM texture's blue channel (the mask) says so; the surface keeps its own colours
@@ -828,7 +894,12 @@ float3 evaluate_directional_light(
 float3 evaluate_point_lights(float3 world_position, float3 normal)
 {
     float3 light = float3(0.0f, 0.0f, 0.0f);
+#if BTBH_LEAN
+    // (RFC 0022: no point lights in the lean tier.)
+    const uint count = 0u;
+#else
     const uint count = min((uint)point_light_count.x, 32u);
+#endif
     for (uint i = 0u; i < count; ++i)
     {
         const float4 position_radius = point_lights[i * 2u];
@@ -876,6 +947,11 @@ float3 evaluate_spot_light(
     float shadow_visibility
 )
 {
+#if BTBH_LEAN
+    // (RFC 0022: no spot light in the lean tier; Be The Bullet Hell v2's has no energy. Its shadow stays, as the
+    // occluder share: spot_occluder_share.)
+    return 0.0f;
+#else
     const float3 light_delta =
         spot_position_range.xyz - world_position;
     const float light_distance = length(light_delta);
@@ -924,6 +1000,7 @@ float3 evaluate_spot_light(
         f0,
         visibility
     );
+#endif
 }
 
 // Cloud shadows: a layer of soft clouds cloud_shape.z render units up, drifting with the wind, shades what the
@@ -932,6 +1009,10 @@ float3 evaluate_spot_light(
 // of the sun's light left (1 in the clear, 1 - cloud_controls.w under a cloud).
 float btbh_cloud_light(float3 world_position)
 {
+#if BTBH_LEAN
+    // (RFC 0022: no cloud shadows in the lean tier.)
+    return 1.0f;
+#else
     const float strength = cloud_controls.w;
     const float3 to_sun = -directional_direction_energy.xyz;
     if (strength <= 0.0f || to_sun.y <= 0.05f)
@@ -948,6 +1029,7 @@ float btbh_cloud_light(float3 world_position)
     const float threshold = 1.0f - cloud_shape.x;
     const float cover = smoothstep(threshold - cloud_shape.y, threshold + cloud_shape.y, density);
     return 1.0f - strength * cover;
+#endif
 }
 
 // Street lamps: point lights through the sun's BRDF, so the surface's own normal (its bump) and roughness (its
@@ -963,7 +1045,12 @@ float3 evaluate_lamps(
     float3 f0
 )
 {
+#if BTBH_LEAN
+    // (RFC 0022: no street lamps in the lean tier.)
+    const uint count = 0u;
+#else
     const uint count = min((uint)(lamp_controls.x + 0.5f), (uint)BTBH_MAX_LAMPS);
+#endif
     const float core_squared = max(lamp_controls.y * lamp_controls.y, 0.0001f);
     float3 lighting = 0.0f;
     [loop]
@@ -1101,6 +1188,9 @@ float tent_shadow_visibility_4x4(
 // texels: 3 x 3 (the four taps below, on the wide case's first two pairs, and five more). The radius is the frame's, so
 // the choice is a uniform branch. Diagnosed on Be The Bullet Hell v2's Adreno 650, where the tent's 16 gathers cost most
 // of its Low preset's main pass (branch diag/adreno-main-pass).
+// (RFC 0022: production_model_lean.frag takes it always, its comparison binding at t5; _lean_spot has no sun
+// map.)
+#if !BTBH_LEAN_SPOT_ONLY
 float3 tent_pcf_axis_weights(float3 texel_index, float position, float radius)
 {
     return saturate(1.0f - abs(texel_index - position) / radius);
@@ -1159,7 +1249,46 @@ float tent_shadow_visibility_pcf(
     const float weight = weight_sum.x * weight_sum.y;
     return weight > 0.0f ? lit / weight : 1.0f;
 }
+#endif
 
+#if BTBH_LEAN_SPOT_ONLY
+// RFC 0022 (production_model_lean_spot.frag, option (f)): the spot's tent (tent_shadow_visibility_3x3's, a radius of
+// 1 to 2 texels on the 1024 spot map) through the spot map's own comparison binding (t5), as
+// tent_shadow_visibility_pcf takes the sun's: a radius of 2 or less reaches 4 texels a side, so 2 x 2 taps give its
+// weights exactly, up to the hardware's sub-texel filtering precision. diag/adreno-main-pass's
+// btbh_diag_pcf_spot_visibility, which round 5 measured.
+float spot_shadow_visibility_pcf(float2 uv, float reference_depth, float radius_texels)
+{
+    const float radius = clamp(radius_texels, 1.0f, 2.0f);
+    const float2 map_size = float2(1024.0f, 1024.0f);
+    const float2 texel = uv * map_size - 0.5f;
+    const float2 first = floor(texel) - 1.0f;
+    const float2 pairs = float2(0.0f, 2.0f);
+    const float2 first_x = first.x + pairs;
+    const float2 first_y = first.y + pairs;
+    const float2 near_x = saturate(1.0f - abs(first_x - texel.x) / radius);
+    const float2 far_x = saturate(1.0f - abs(first_x + 1.0f - texel.x) / radius);
+    const float2 near_y = saturate(1.0f - abs(first_y - texel.y) / radius);
+    const float2 far_y = saturate(1.0f - abs(first_y + 1.0f - texel.y) / radius);
+    const float2 weight_x = near_x + far_x;
+    const float2 weight_y = near_y + far_y;
+    const float2 u = (first_x + far_x / max(weight_x, 0.000001f) + 0.5f) / map_size.x;
+    const float2 v = (first_y + far_y / max(weight_y, 0.000001f) + 0.5f) / map_size.y;
+    const float lit =
+        weight_x.x * weight_y.x * spot_shadow_compare_texture.SampleCmpLevelZero(
+            spot_shadow_compare_sampler, float2(u.x, v.x), reference_depth) +
+        weight_x.y * weight_y.x * spot_shadow_compare_texture.SampleCmpLevelZero(
+            spot_shadow_compare_sampler, float2(u.y, v.x), reference_depth) +
+        weight_x.x * weight_y.y * spot_shadow_compare_texture.SampleCmpLevelZero(
+            spot_shadow_compare_sampler, float2(u.x, v.y), reference_depth) +
+        weight_x.y * weight_y.y * spot_shadow_compare_texture.SampleCmpLevelZero(
+            spot_shadow_compare_sampler, float2(u.y, v.y), reference_depth);
+    const float weight = (weight_x.x + weight_x.y) * (weight_y.x + weight_y.y);
+    return weight > 0.0f ? lit / weight : 1.0f;
+}
+#endif
+
+#if !BTBH_LEAN
 // The soft sun shadow filter (BTBH_GPU_SCENE_SHADOW_FILTER_SOFT, directional_shadow_controls.z), from
 // Tyrian3D: percentage-closer soft shadows through the primary map's comparison binding (t8).
 // Vogel discs (golden-angle spirals, radius 1: even in area, so no tap pattern repeats) of 8, 16 and 32 taps in one
@@ -1393,6 +1522,7 @@ float primary_directional_soft_visibility(
     }
     return lit / weights;
 }
+#endif
 
 
 // `normal` is the interpolated surface normal without normal maps or the surface-detail bump,
@@ -1409,15 +1539,26 @@ float primary_directional_visibility(
     {
         return 1.0f;
     }
+#if BTBH_LEAN_SPOT_ONLY
+    // (RFC 0022, production_model_lean_spot.frag: the sun's lookup compiled out; its frames have none.)
+    return 1.0f;
+#else
+#if !BTBH_LEAN
     [branch]
     if (directional_shadow_controls.z > 0.5f)
     {
         return primary_directional_soft_visibility(world_position, face_normal, plain);
     }
+#endif
     // The sun's map (BTBH_GPU_PRIMARY_DIRECTIONAL_SHADOW_MAP_SIZE unless the host set its size).
     uint map_width;
     uint map_height;
+#if BTBH_LEAN
+    // (RFC 0022: the lean tier binds the sun's map once, through the comparison sampler.)
+    directional_shadow_compare_texture.GetDimensions(map_width, map_height);
+#else
     directional_shadow_texture.GetDimensions(map_width, map_height);
+#endif
     const float2 primary_directional_shadow_map_size = float2(map_width, map_height);
     const float3 light = stable_normalize(
         -directional_direction_energy.xyz,
@@ -1467,6 +1608,16 @@ float primary_directional_visibility(
     const float bias =
         texel_world * radius_texels *
         length(directional_shadow_view_projection[2].xyz);
+#if BTBH_LEAN
+    // RFC 0022: the lean tier's sun, the tent through the comparison taps whatever the filter (SOFT and TENT draw as
+    // TENT_PCF).
+    return tent_shadow_visibility_pcf(
+        uv,
+        projected.z - bias,
+        primary_directional_shadow_map_size,
+        radius_texels
+    );
+#else
     // 0.23.0: the same tent through the comparison taps (BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF), a uniform branch;
     // without it the gathers below, as before.
     [branch]
@@ -1487,6 +1638,8 @@ float primary_directional_visibility(
         primary_directional_shadow_map_size,
         radius_texels
     );
+#endif
+#endif
 }
 
 float secondary_directional_visibility(
@@ -1494,6 +1647,10 @@ float secondary_directional_visibility(
     float3 normal
 )
 {
+#if BTBH_LEAN
+    // (RFC 0022: the fill draws unshadowed in the lean tier.)
+    return 1.0f;
+#else
     if (secondary_directional_shadow_controls.x < 0.5f)
     {
         return 1.0f;
@@ -1534,6 +1691,7 @@ float secondary_directional_visibility(
         512.0f,
         1.0f + max(secondary_directional_shadow_controls.y, 0.0f)
     );
+#endif
 }
 
 float omni_projected_depth(
@@ -1625,6 +1783,10 @@ float spot_visibility(
     float3 normal
 )
 {
+#if BTBH_LEAN && !BTBH_LEAN_SPOT_ONLY
+    // (RFC 0022, production_model_lean.frag: no spot shadow; with the sun's on, the kaiju casts into the sun's map.)
+    return 1.0f;
+#else
     // unlit_enabled bit 8 (256: BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW, since 0.10.0): none received.
     if (spot_shadow_controls.x < 0.5f || (unlit_enabled & 256u) != 0u)
     {
@@ -1667,6 +1829,14 @@ float spot_visibility(
     const float normal_dot_light = saturate(dot(normal, light));
     const float bias =
         0.0001f + 0.0005f * (1.0f - normal_dot_light);
+#if BTBH_LEAN_SPOT_ONLY
+    // (RFC 0022: the spot's own map through its comparison binding.)
+    return spot_shadow_visibility_pcf(
+        uv,
+        projected.z - bias,
+        1.0f + max(spot_shadow_controls.y, 0.0f)
+    );
+#else
     return tent_shadow_visibility_3x3(
         spot_shadow_texture,
         spot_shadow_sampler,
@@ -1675,6 +1845,8 @@ float spot_visibility(
         1024.0f,
         1.0f + max(spot_shadow_controls.y, 0.0f)
     );
+#endif
+#endif
 }
 #endif
 
@@ -1688,6 +1860,21 @@ float spot_occluder_share(
     float visibility
 )
 {
+#if BTBH_LEAN && !BTBH_LEAN_SPOT_ONLY
+    return 0.0f;
+#elif BTBH_LEAN_SPOT_ONLY
+    // RFC 0022 (production_model_lean_spot.frag): the share of the sun the kaiju's own map takes, strength x
+    // (1 - visibility), without the occluder gather and its reach test: Be The Bullet Hell v2's orthographic, sun-only
+    // form, whose reach (2.5 times the map's depth) never eases (v2-render/src/kaiju_light.rs). The other modes draw
+    // as that one (degrade).
+    const float lean_strength = saturate(spot_cutoffs.z);
+    if (lean_strength <= 0.0f || spot_cutoffs.w <= 0.0f || spot_shadow_controls.x < 0.5f ||
+        spot_shadow_controls.z > 0.5f)
+    {
+        return 0.0f;
+    }
+    return lean_strength * (1.0f - visibility);
+#else
     const float strength = saturate(spot_cutoffs.z);
     const float reach = spot_cutoffs.w;
     if (
@@ -1739,6 +1926,7 @@ float spot_occluder_share(
     const float close =
         1.0f - smoothstep(reach * 0.4f, reach, occluder_distance);
     return strength * (1.0f - visibility) * close;
+#endif
 }
 #endif
 
@@ -2351,6 +2539,10 @@ float apply_surface_wetness(
     float roughness
 )
 {
+#if BTBH_LEAN
+    // (RFC 0022: dry in the lean tier.)
+    return roughness;
+#else
     const float wetness = saturate(surface_wetness.x);
     const uint pattern = (uint)(detail_parameters.w + 0.5f);
     if (wetness <= 0.0f || (pattern != 1u && pattern != 3u && pattern != 4u && pattern != 7u))
@@ -2377,8 +2569,10 @@ float apply_surface_wetness(
     const float wet = wetness * up * lerp(0.6f, 1.0f, puddle);
     albedo.rgb *= lerp(1.0f, 0.7f, wet);
     return lerp(roughness, lerp(0.22f, 0.06f, puddle), wet);
+#endif
 }
 
+#if !BTBH_LEAN
 // RFC 0008: the batch's world detail, after the first set's samples and before apply_surface (so derivatives are
 // valid, and a surface variant that replaces the albedo, normal or ORM, as water does, wins). Taken only when
 // world_detail_mode.x isn't 0, a uniform: a batch without a detail fetches nothing. It multiplies the albedo,
@@ -2481,6 +2675,7 @@ float3 apply_world_detail_table(FragmentInput input, float lod_bias, inout float
     ).xy * 2.0f - 1.0f) * controls.y;
     return normal_on ? btbh_world_detail_gradient(frame, tilt) : float3(0.0f, 0.0f, 0.0f);
 }
+#endif
 
 #if BTBH_COVER
 // RFC 0020: the cover's layer `layer` (0 or 1) laid by facing (production_cover.hlsli; btbh_gpu.h's "What a layer
@@ -2662,6 +2857,18 @@ FragmentOutput shade_fragment(FragmentInput input)
         lod_bias
     ).rgb;
     float3 world_gradient = float3(0.0f, 0.0f, 0.0f);
+#if BTBH_LEAN
+    // RFC 0022: no world detail, surface detail or rain in the lean tier: the batch's own material and the surface
+    // variants it keeps.
+    apply_surface(
+        input,
+        albedo_sample,
+        emission,
+        mapped_normal,
+        orm
+    );
+    float3 detail_gradient = float3(0.0f, 0.0f, 0.0f);
+#else
     if (world_detail_mode.x != 0u)
     {
         if ((world_detail_mode.x & btbh_world_detail_map_table) != 0u)
@@ -2682,6 +2889,7 @@ FragmentOutput shade_fragment(FragmentInput input)
     );
     const float3 detail_gradient = apply_surface_detail(input, albedo_sample, emission)
         + btbh_rain_ripples(input);
+#endif
     // The only discard: the alpha cut-off, the dig mask and the coverage cut, after the last derivative.
     if (albedo_sample.a < alpha_cutoff || dug || btbh_coverage_cut)
     {
@@ -2754,11 +2962,21 @@ FragmentOutput shade_fragment(FragmentInput input)
 #else
     const float occlusion =
         saturate(orm.r * material_factors.y);
+#if BTBH_LEAN
+    // (RFC 0022: flat ice's roughness is its own, as the cover variants' still ice; the batch's factor doesn't
+    // scale it.)
+    const float roughness = apply_surface_wetness(
+        input,
+        albedo_sample,
+        saturate(orm.g * (surface_variant == btbh_surface_ice ? 1.0f : material_factors.z))
+    );
+#else
     const float roughness = apply_surface_wetness(
         input,
         albedo_sample,
         saturate(orm.g * material_factors.z)
     );
+#endif
     const float metalness = saturate(orm.b * material_factors.w);
     // Glass (detail pattern 5) reflects like coated glass.
     const float3 f0 = max(
@@ -2781,6 +2999,7 @@ FragmentOutput shade_fragment(FragmentInput input)
                 shadow_face_normal,
                 (unlit_enabled & 3u) == 3u
             );
+#if !BTBH_LEAN
             // RFC 0013 phase 2: the particles' shadow too (particle_shadow 2).
             [branch]
             if (directional_shadow_controls.w > 0.5f)
@@ -2792,6 +3011,7 @@ FragmentOutput shade_fragment(FragmentInput input)
                     input.world_position
                 );
             }
+#endif
             albedo_sample.rgb *= lerp(
                 BTBH_UNLIT_SHADOW_LIGHT,
                 1.0f,
@@ -2822,7 +3042,12 @@ FragmentOutput shade_fragment(FragmentInput input)
             float spot = 0.0f;
             const float3 spot_delta = spot_position_range.xyz - input.world_position;
             const float spot_distance = length(spot_delta);
+#if BTBH_LEAN
+            // (RFC 0022: no spot light in the lean tier.)
+            if (false)
+#else
             if (spot_direction_energy.w > 0.0f && spot_position_range.w > 0.0f && spot_distance > 0.000001f)
+#endif
             {
                 const float3 to_spot = spot_delta / spot_distance;
                 const float range_attenuation = pow(
@@ -2971,6 +3196,18 @@ FragmentOutput shade_fragment(FragmentInput input)
     float3 radiance;
     if (procedural_controls.y > 0.5f)
     {
+#if BTBH_LEAN
+        // RFC 0022: the lean tier's ambient, the irradiance from the first four of the nine SH coefficients (the same
+        // basis as evaluate_irradiance_sh), diffuse only: no sky, no reflection, no specular occlusion.
+        irradiance = max(
+            irradiance_sh[0].rgb * 0.2820948f +
+            irradiance_sh[1].rgb * (0.48860252f * normal.y) +
+            irradiance_sh[2].rgb * (0.48860252f * normal.z) +
+            irradiance_sh[3].rgb * (0.48860252f * normal.x),
+            0.0f
+        ) * ambient_color_energy.w * occlusion;
+        radiance = 0.0f;
+#else
         const float3 reflection = reflect(-view, normal);
         irradiance = evaluate_irradiance_sh(normal);
         const float3 sharp_radiance =
@@ -2989,6 +3226,7 @@ FragmentOutput shade_fragment(FragmentInput input)
             occlusion,
             roughness
         );
+#endif
     }
     else
     {
@@ -3036,6 +3274,7 @@ FragmentOutput shade_fragment(FragmentInput input)
             false
         );
     }
+#if !BTBH_LEAN
     // RFC 0013 phase 2: the particles' shadow on the surface (particle_shadow 2: a smoke column's on the street).
     [branch]
     if (directional_shadow_controls.w > 0.5f)
@@ -3047,6 +3286,7 @@ FragmentOutput shade_fragment(FragmentInput input)
             input.world_position
         );
     }
+#endif
 #endif
     const float3 sun_lighting = evaluate_directional_light(
         directional_direction_energy.xyz,
@@ -3319,8 +3559,29 @@ FragmentOutput refract_fragment(FragmentInput input)
     return output;
 }
 
-FragmentOutput main(FragmentInput input)
+#if BTBH_LEAN_SPOT_ONLY
+// RFC 0022 (production_model_lean_spot.frag): the colour target alone; the renderer draws this file into pipelines with
+// one colour target only.
+struct LeanColorOutput
 {
+    float4 color : SV_Target0;
+};
+
+LeanColorOutput main(FragmentInput input)
+#else
+FragmentOutput main(FragmentInput input)
+#endif
+{
+#if BTBH_LEAN
+    // RFC 0022: the renderer doesn't draw a REFRACT batch in a lean frame; one that reaches the shader draws nothing
+    // (a uniform discard).
+    const bool refracts = false;
+    if (surface_variant == btbh_surface_refract)
+    {
+        discard;
+    }
+    FragmentOutput output = shade_fragment(input);
+#else
     const bool refracts = surface_variant == btbh_surface_refract;
     FragmentOutput output;
     if (refracts)
@@ -3331,6 +3592,7 @@ FragmentOutput main(FragmentInput input)
     {
         output = shade_fragment(input);
     }
+#endif
     output.velocity = float4(
         btbh_temporal_velocity(input.motion_clip_xy, input.motion_clip_w),
         0.0f,
@@ -3348,5 +3610,11 @@ FragmentOutput main(FragmentInput input)
             0.0f
         );
     }
+#if BTBH_LEAN_SPOT_ONLY
+    LeanColorOutput color_only;
+    color_only.color = output.color;
+    return color_only;
+#else
     return output;
+#endif
 }

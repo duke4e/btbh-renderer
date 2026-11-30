@@ -515,6 +515,36 @@ typedef struct BTBHGPUScenePrepassPipelines {
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUScenePrepassPipelines;
 
+/* RFC 0022 (since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the lean file a lean frame's lit batches draw with
+   (btbh_gpu_scene_lean_set), the lean pipelines' shadow set. LEAN_OFF: not a lean frame. */
+typedef enum BTBHGPUSceneLeanSet {
+    /* production_model_lean.frag: the sun's shadow on. */
+    BTBH_GPU_SCENE_LEAN_SUN = 0,
+    /* production_model_lean_spot.frag: the sun's off, the spot's 2D map on, the opaque pass into one colour target. */
+    BTBH_GPU_SCENE_LEAN_SPOT = 1,
+    /* production_model_lean_unshadowed.frag: every other lean frame. */
+    BTBH_GPU_SCENE_LEAN_UNSHADOWED = 2,
+    BTBH_GPU_SCENE_LEAN_SET_COUNT = 3,
+    BTBH_GPU_SCENE_LEAN_OFF = 3
+} BTBHGPUSceneLeanSet;
+_Static_assert(BTBH_GPU_SCENE_LEAN_OFF == BTBH_GPU_SCENE_LEAN_SET_COUNT && BTBH_GPU_SCENE_LEAN_OFF <= 255,
+    "a lean set, or LEAN_OFF past them, in BTBHGPUSceneFrameSetup.lean_set's byte");
+_Static_assert(BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS == 32u && (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS &
+    (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO | BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY |
+     BTBH_GPU_SCENE_POST_SSR_FACING_HITS | BTBH_GPU_SCENE_POST_DISTORTION |
+     BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION)) == 0u, "the lean scene shaders take post bit 5, a bit of their own");
+
+/* RFC 0022: the lean files' pipelines, [0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with a
+   table][BTBHGPUSceneLeanSet], indexed within as model_pipelines (never fast unlit, whose batches keep the full sets),
+   and the prepassed batches' opaque twins (BTBHGPUScenePrepassPipelines.opaque's: [vertex shader][lean set][colour
+   target variant][cull]). The spot's set holds pipelines with one colour target only (btbh_gpu_scene_lean_set). Made by
+   the first lean frame or prewarm with a batch that draws one, so a host that never sets the flag holds none. */
+typedef struct BTBHGPUSceneLeanPipelines {
+    BTBHGPUSceneModelPipelineSet sets[5][BTBH_GPU_SCENE_LEAN_SET_COUNT];
+    SDL_GPUGraphicsPipeline *prepassed[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_LEAN_SET_COUNT]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+} BTBHGPUSceneLeanPipelines;
+
 typedef struct BTBHGPUSceneRunVerify BTBHGPUSceneRunVerify;
 
 /* RFC 0014 (scene views, since 0.16.0): the screen-space passes that read a view's camera, drawn clipped to each view's
@@ -636,6 +666,8 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUSceneVolumePipelines *volume_pipelines;
     /* RFC 0016: NULL until a flagged batch made them. */
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
+    /* RFC 0022: NULL until a lean frame or prewarm made one. */
+    BTBHGPUSceneLeanPipelines *lean_pipelines;
     /* RFC 0013: the lit particles' pipelines (production_model.vert with production_particle_lit.frag, its
        _2d_shadows or its _unshadowed sibling), [0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed]
        [1 while the temporal upscaler runs][depth][cull][stencil]: always transparent with straight alpha, so their
@@ -1446,10 +1478,22 @@ static double btbh_gpu_cost_measure_floor(SDL_GPUDevice *device) {
     return SDL_max(low, SDL_min(high, samples[2]));
 }
 
+/* RFC 0022 (since 0.24.0): the window's scene frame drew the lean tier (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): its
+   frame line (or pass frame's) ends with tier=lean, so a phone's numbers say what they measured. Set by a present of
+   the window's frame once it has committed its frame (a failed present never sets it); cleared by the line, and by
+   btbh_gpu_cost_abandon_frame (each frame's start, and a frame dropped or submitted outside the canvas: the next line,
+   a canvas-only frame's included, isn't the lean frame's; a render into a target's aside keeps it, as the split
+   state). A render into a target sets
+   btbh_gpu_cost_lean_target for its own line (BTBH_GPU_COST_TARGET), in the same call. A frame without the tier keeps
+   its lines as before. */
+static bool btbh_gpu_cost_lean_frame;
+static bool btbh_gpu_cost_lean_target;
+
 void btbh_gpu_cost_abandon_frame(void) {
     btbh_gpu_cost_split_device = NULL;
     btbh_gpu_cost_pass_frame = false;
     btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
+    btbh_gpu_cost_lean_frame = false;
 }
 
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
@@ -1551,6 +1595,16 @@ bool btbh_gpu_cost_step(SDL_GPUCommandBuffer **command, BTBHGPUCostStep step, bo
     return split;
 }
 
+/* RFC 0022: notes the lean tier for the window frame's line (btbh_gpu_cost_lean_frame, `window_frame`) or the render
+   into a target's (btbh_gpu_cost_lean_target). */
+static void btbh_gpu_cost_note_lean_tier(bool window_frame, bool lean) {
+    if (window_frame) {
+        btbh_gpu_cost_lean_frame = lean;
+    } else {
+        btbh_gpu_cost_lean_target = lean;
+    }
+}
+
 /* RFC 0016: the depth prepass's triangles and draws for a frame's line and a pass frame's, only on frames that drew
    one (a frame without keeps its line as before); "" otherwise. */
 static void btbh_gpu_cost_prepass_fields(char *out, size_t capacity) {
@@ -1600,12 +1654,13 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
     }
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s\n",
+        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s%s\n",
         btbh_gpu_cost_pieces_milliseconds + canvas_milliseconds,
         btbh_gpu_cost_pieces + 1u,
         btbh_gpu_cost_floor_milliseconds,
         steps,
-        prepass
+        prepass,
+        btbh_gpu_cost_lean_frame ? " tier=lean" : ""
     );
     (void)fflush(stdout);
 }
@@ -1625,6 +1680,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         SDL_zeroa(btbh_gpu_cost_triangles);
         SDL_zeroa(btbh_gpu_cost_draws);
         btbh_gpu_cost_rc_emitters = 0u;
+        btbh_gpu_cost_lean_frame = false;
         return;
     }
     /* A split frame's last piece is the canvas's; its gpu_ms is the sum of the pieces. */
@@ -1662,7 +1718,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         "shadow_city_tris=%llu shadow_other_tris=%llu "
         "rc_city_tris=%llu rc_other_tris=%llu "
         "main_city_draws=%llu main_other_draws=%llu "
-        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s\n",
+        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s%s\n",
         gpu_milliseconds,
         groups,
         (unsigned long long)btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_MAIN][1],
@@ -1676,12 +1732,14 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         (unsigned long long)btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_SHADOW][1],
         (unsigned long long)btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_SHADOW][0],
         btbh_gpu_cost_rc_emitters,
-        prepass
+        prepass,
+        btbh_gpu_cost_lean_frame ? " tier=lean" : ""
     );
     (void)fflush(stdout);
     SDL_zeroa(btbh_gpu_cost_triangles);
     SDL_zeroa(btbh_gpu_cost_draws);
     btbh_gpu_cost_rc_emitters = 0u;
+    btbh_gpu_cost_lean_frame = false;
 }
 
 /* The triangles a pass has drawn since the last frame's line, the city's and the rest. */
@@ -1726,7 +1784,7 @@ static bool btbh_gpu_cost_submit_target(
     }
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_TARGET gpu_ms=%.4f view=%s target=%ux%u render=%ux%u main_tris=%llu shadow_tris=%llu\n",
+        "BTBH_GPU_COST_TARGET gpu_ms=%.4f view=%s target=%ux%u render=%ux%u main_tris=%llu shadow_tris=%llu%s\n",
         gpu_milliseconds,
         view_id,
         target->width,
@@ -1734,9 +1792,11 @@ static bool btbh_gpu_cost_submit_target(
         render_width,
         render_height,
         (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_MAIN) - main_triangles),
-        (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_SHADOW) - shadow_triangles)
+        (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_SHADOW) - shadow_triangles),
+        btbh_gpu_cost_lean_target ? " tier=lean" : ""
     );
     (void)fflush(stdout);
+    btbh_gpu_cost_lean_target = false;
     return true;
 }
 
@@ -3978,7 +4038,9 @@ static bool btbh_gpu_scene_batch_keeps_cascades_look(
 static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *batch);
 
 /* RFC 0016: a prepassed batch's opaque pipeline (BTBHGPUScenePrepassPipelines.opaque), in the set the batch's prepass
-   pipeline made (btbh_gpu_scene_ensure_prepass_pipeline runs first). cover: it draws with the cover variant. */
+   pipeline made (btbh_gpu_scene_ensure_prepass_pipeline runs first). cover: it draws with the cover variant. RFC 0022:
+   lean_set (a BTBHGPUSceneLeanSet), in a lean frame its lean twin (BTBHGPUSceneLeanPipelines.prepassed, NULL until the
+   lean sets were made; a prepassed batch is opaque and never fast unlit). */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
     bool auxiliary_geometry_outputs,
@@ -3987,12 +4049,20 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     bool shadows_active,
     bool omni_shadows_active,
     const BTBHGPUSceneGeometryBatch *batch,
-    bool cover
+    bool cover,
+    uint32_t lean_set
 ) {
     const uint32_t color_target_variant =
         (temporal ? 4u : 0u) +
         (radiance_cascades_active ? 2u : 0u) +
         (auxiliary_geometry_outputs ? 1u : 0u);
+    if (lean_set != BTBH_GPU_SCENE_LEAN_OFF) {
+        if (runtime->lean_pipelines == NULL) {
+            return NULL;
+        }
+        return &runtime->lean_pipelines->prepassed[btbh_gpu_scene_prepass_kind(batch)][lean_set]
+            [color_target_variant][(uint32_t)batch->cull_mode];
+    }
     const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
     return &runtime->prepass_pipelines->opaque[cover ? 1u : 0u][btbh_gpu_scene_prepass_kind(batch)][shadow_set]
         [color_target_variant][(uint32_t)batch->cull_mode];
@@ -4010,7 +4080,9 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     const BTBHGPUSceneGeometryBatch *batch,
     BTBHGPUSceneStencilVariant stencil_variant,
     bool cover,
-    bool volumes
+    bool volumes,
+    /* RFC 0022: a BTBHGPUSceneLeanSet; in a lean frame a lit batch's pipeline is its lean set's (cover ignored). */
+    uint32_t lean_set
 ) {
     const uint32_t blend = (uint32_t)batch->blend_mode;
     const uint32_t depth = (uint32_t)batch->depth_compare;
@@ -4045,6 +4117,20 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
         /* RFC 0013: a lit particle's pipeline (always transparent, straight alpha, never lifted or with a table). */
         const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
         return &runtime->lit_particle_pipelines[shadow_set][temporal ? 1u : 0u][depth][cull][stencil];
+    }
+    if (lean_set != BTBH_GPU_SCENE_LEAN_OFF && fast_unlit == 0u) {
+        /* RFC 0022: the lean files' pipelines; NULL until the first batch that draws one made their sets
+           (btbh_gpu_scene_ensure_model_pipeline). A fast unlit batch keeps the full sets' slot. */
+        if (runtime->lean_pipelines == NULL) {
+            return NULL;
+        }
+        const bool table = !animated && btbh_gpu_world_detail_table_active(batch);
+        const uint32_t kind = animated
+            ? 1u
+            : (btbh_gpu_height_lift_active(batch) ? (table ? 4u : 3u) : (table ? 2u : 0u));
+        return &runtime->lean_pipelines->sets[kind][lean_set]
+            [color_target_variant][blend][depth][transparent]
+            [cull][stencil][0];
     }
     if (cover) {
         /* RFC 0020: the cover variants' pipelines; NULL until the first batch that draws one made their sets
@@ -4222,6 +4308,44 @@ static bool btbh_gpu_scene_variant_fragment_shader_path(
     return true;
 }
 
+/* RFC 0022: the lean file a lean set draws with (BTBHGPUSceneLeanSet), its name and its samplers: the first five,
+   the lean set's shadow map through the comparison sampler (none unshadowed), the dig mask
+   (production_model.frag.hlsl's BTBH_LEAN resource list). */
+static const char *btbh_gpu_scene_lean_file_name(uint32_t lean_set) {
+    return lean_set == BTBH_GPU_SCENE_LEAN_SUN
+        ? "production_model_lean.frag"
+        : (lean_set == BTBH_GPU_SCENE_LEAN_SPOT
+            ? "production_model_lean_spot.frag"
+            : "production_model_lean_unshadowed.frag");
+}
+
+static uint32_t btbh_gpu_scene_lean_sampler_count(uint32_t lean_set) {
+    return lean_set == BTBH_GPU_SCENE_LEAN_UNSHADOWED ? 6u : 7u;
+}
+
+/* RFC 0022: the lean file's path, beside the host's fragment shader. False with the report set when it is too long. */
+static bool btbh_gpu_scene_lean_fragment_shader_path(
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    uint32_t lean_set,
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY],
+    BTBHGPUSceneReport *report
+) {
+    char filename[128];
+    (void)snprintf(
+        filename,
+        sizeof(filename),
+        "%s.%s",
+        btbh_gpu_scene_lean_file_name(lean_set),
+        project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
+    );
+    if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Lean fragment shader path is too long");
+        return false;
+    }
+    return true;
+}
+
 /* RFC 0012's name check: a lifted batch needs production_model_lift.vert (or production_model_detail_table_lift.vert),
    files new in 0.11.0, beside the host's static vertex shader. A missing one fails the present with its path; a
    SPIR-V one must name the heightfield (height_lift_field: SPIR-V keeps its resources' names), so that a file of
@@ -4327,6 +4451,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     /* RFC 0016: a prepassed batch (`batch` its copy with LESS_EQUAL): its opaque pipeline without depth writes, in the
        prepass's set. */
     bool prepassed,
+    /* RFC 0022: the frame's BTBHGPUSceneLeanSet (BTBH_GPU_SCENE_LEAN_OFF but in a lean frame). */
+    uint32_t lean_set,
     BTBHGPUSceneReport *report
 ) {
     BTBHGPUSceneStencilVariant stencil_variant;
@@ -4338,6 +4464,14 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         );
         return false;
     }
+    /* RFC 0022: in a lean frame a batch the lit scene shaders would draw draws with its lean file (not a lit particle,
+       an IN_VOLUMES variant or a fast unlit batch). */
+    const bool lean =
+        lean_set != BTBH_GPU_SCENE_LEAN_OFF &&
+        !volumes &&
+        !(!animated && btbh_gpu_particle_lit(batch)) &&
+        !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit);
+    const uint32_t batch_lean_set = lean ? lean_set : (uint32_t)BTBH_GPU_SCENE_LEAN_OFF;
     SDL_GPUGraphicsPipeline **slot = prepassed
         ? btbh_gpu_scene_prepassed_pipeline_slot(
             window->scene_runtime,
@@ -4347,7 +4481,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             shadows_active,
             omni_shadows_active,
             batch,
-            cover
+            cover,
+            batch_lean_set
         )
         : btbh_gpu_scene_pipeline_slot(
             window->scene_runtime,
@@ -4361,10 +4496,51 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             batch,
             stencil_variant,
             cover,
-            volumes
+            volumes,
+            batch_lean_set
         );
     if (slot != NULL && *slot != NULL) {
         return true;
+    }
+    if (slot == NULL && lean) {
+        /* RFC 0022: the first batch that draws a lean file makes the lean sets. */
+        window->scene_runtime->lean_pipelines =
+            (BTBHGPUSceneLeanPipelines *)calloc(1u, sizeof(BTBHGPUSceneLeanPipelines));
+        if (window->scene_runtime->lean_pipelines == NULL) {
+            btbh_gpu_scene_error(
+                report,
+                BTBH_GPU_PLATFORM_FAILURE,
+                "Could not allocate the lean scene shaders' pipelines"
+            );
+            return false;
+        }
+        slot = prepassed
+            ? btbh_gpu_scene_prepassed_pipeline_slot(
+                window->scene_runtime,
+                auxiliary_geometry_outputs,
+                temporal,
+                radiance_cascades_active,
+                shadows_active,
+                omni_shadows_active,
+                batch,
+                cover,
+                batch_lean_set
+            )
+            : btbh_gpu_scene_pipeline_slot(
+                window->scene_runtime,
+                auxiliary_geometry_outputs,
+                temporal,
+                radiance_cascades_active,
+                cascades_fast_unlit,
+                shadows_active,
+                omni_shadows_active,
+                animated,
+                batch,
+                stencil_variant,
+                cover,
+                volumes,
+                batch_lean_set
+            );
     }
     if (slot == NULL && volumes) {
         /* RFC 0019: the first batch that draws an IN_VOLUMES variant makes their sets. */
@@ -4390,7 +4566,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             batch,
             stencil_variant,
             cover,
-            volumes
+            volumes,
+            batch_lean_set
         );
     }
     if (!animated && btbh_gpu_particle_lit(batch)) {
@@ -4465,7 +4642,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             batch,
             stencil_variant,
             cover,
-            volumes
+            volumes,
+            batch_lean_set
         );
     }
     if (slot == NULL) {
@@ -4492,7 +4670,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             batch,
             stencil_variant,
             cover,
-            volumes
+            volumes,
+            batch_lean_set
         );
     }
     const bool fast_unlit = btbh_gpu_scene_batch_fast_unlit(
@@ -4503,17 +4682,25 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     char variant_fragment_shader_path[
         BTBH_GPU_SCENE_PATH_CAPACITY
     ];
-    if (!btbh_gpu_scene_variant_fragment_shader_path(
-            fragment_shader_path,
-            unshadowed_fragment_shader_path,
-            project_format,
-            shadows_active,
-            omni_shadows_active,
-            radiance_cascades_active,
-            cover,
-            variant_fragment_shader_path,
-            report
-        )) {
+    if (lean
+            ? !btbh_gpu_scene_lean_fragment_shader_path(
+                fragment_shader_path,
+                project_format,
+                lean_set,
+                variant_fragment_shader_path,
+                report
+            )
+            : !btbh_gpu_scene_variant_fragment_shader_path(
+                fragment_shader_path,
+                unshadowed_fragment_shader_path,
+                project_format,
+                shadows_active,
+                omni_shadows_active,
+                radiance_cascades_active,
+                cover,
+                variant_fragment_shader_path,
+                report
+            )) {
         return false;
     }
     const char *selected_fragment_shader_path =
@@ -4604,12 +4791,16 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
            shader. */
         fast_unlit
             ? (volumes ? 8u : 3u)
-            : (shadows_active
-                ? (omni_shadows_active ? 16u : 15u)
-                : 10u),
+            : (lean
+                /* (RFC 0022: the lean files' own list, btbh_gpu_scene_lean_sampler_count.) */
+                ? btbh_gpu_scene_lean_sampler_count(lean_set)
+                : (shadows_active
+                    ? (omni_shadows_active ? 16u : 15u)
+                    : 10u)),
         /* (RFC 0020: the cover variants' fourth, the cover's block. RFC 0019: the fast unlit IN_VOLUMES variant's five more
-           textures, the grid and the fields, and its third block.) */
-        fast_unlit ? (volumes ? 3u : 2u) : (cover ? 4u : 3u),
+           textures, the grid and the fields, and its third block. RFC 0022: the lean files read the material's and the
+           dig mask's, not the world-detail table's.) */
+        fast_unlit ? (volumes ? 3u : 2u) : (lean ? 2u : (cover ? 4u : 3u)),
         auxiliary_geometry_outputs,
         temporal,
         batch,
@@ -8288,7 +8479,8 @@ static bool btbh_gpu_scene_post_valid(
             BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY |
             BTBH_GPU_SCENE_POST_SSR_FACING_HITS |
             BTBH_GPU_SCENE_POST_DISTORTION |
-            BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION
+            BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION |
+            BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS
         )) == 0u &&
         (post->upscale_mode != BTBH_GPU_SCENE_UPSCALE_FSR3 ||
          (isfinite(post->temporal_camera_near) &&
@@ -8720,6 +8912,9 @@ static bool btbh_gpu_scene_check_particle_shadow_shaders(
     bool shadows_active,
     bool omni_shadows_active,
     bool radiance_cascades_active,
+    /* RFC 0022: a lean frame, whose scene shaders don't read the map (particle_shadow 2 degrades): the lit particles'
+       alone. */
+    bool lean,
     BTBHGPUSceneReport *report
 ) {
     if (!particle_shadow_active || shader_format != BTBH_GPU_SHADER_FORMAT_SPIRV || fragment_shader_path == NULL ||
@@ -8747,7 +8942,7 @@ static bool btbh_gpu_scene_check_particle_shadow_shaders(
             }
         }
     }
-    if ((particle_shadow & BTBH_GPU_SCENE_PARTICLE_SHADOW_READERS) != BTBH_GPU_SCENE_PARTICLE_SHADOW_GROUND) {
+    if (lean || (particle_shadow & BTBH_GPU_SCENE_PARTICLE_SHADOW_READERS) != BTBH_GPU_SCENE_PARTICLE_SHADOW_GROUND) {
         return true;
     }
     char variant_path[BTBH_GPU_SCENE_PATH_CAPACITY];
@@ -8844,6 +9039,48 @@ static bool btbh_gpu_scene_check_cover_shaders(
             "A covered or still-ice batch's cover shader %s (build the shaders from 0.18.0 or later): %s",
             missing ? "is missing" : "doesn't name the cover's block",
             variant_path
+        );
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0022: a lean frame (or prewarm) draws its lit batches with the lean file its lean set picks
+   (btbh_gpu_scene_lean_fragment_shader_path), new in 0.24.0, beside the host's fragment shader: a missing one fails it,
+   naming the file; a SPIR-V one must name the dig mask (dig_mask_texture) when a batch is dug. Read once a path when it
+   loads (the scene shaders' checks keep only files that do: a missing one is looked for again by each frame until it
+   is there), whatever the format, whatever the batches; it is the only scene fragment shader a lean frame
+   reads for its lit batches (it reads no full one: a world detail, a table, a cover or particle_shadow 2 degrades).
+   False, with the report set (BTBH_GPU_INVALID_ARGUMENT, the path), when it is missing or doesn't. */
+static bool btbh_gpu_scene_check_lean_shader(
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    uint32_t lean_set,
+    BTBHGPUSceneReport *report
+) {
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_lean_fragment_shader_path(fragment_shader_path, shader_format, lean_set, path, report)) {
+        return false;
+    }
+    const BTBHGPUSceneShaderCheck *checked = btbh_gpu_scene_shader_check(runtime, path);
+    bool dug = false;
+    for (uint32_t index = 0u; index < batch_count && !dug; ++index) {
+        dug = batches[index].dug_by != NULL;
+    }
+    if (checked == NULL ||
+        (shader_format == BTBH_GPU_SHADER_FORMAT_SPIRV && dug && !checked->has_dig_mask)) {
+        char message[sizeof(report->message)];
+        (void)snprintf(
+            message,
+            sizeof(message),
+            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: the lean scene shader %s (build the shaders from 0.24.0 or "
+            "later): %s",
+            checked == NULL ? "is missing" : "doesn't sample the dig mask",
+            path
         );
         btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
         return false;
@@ -10285,6 +10522,11 @@ typedef struct BTBHGPUSceneFrameSetup {
     /* 0.23.0: the sun's filter the frame draws with, the lighting's directional_shadow_filter after the debug switch
        BTBH_GPU_SCENE_SHADOW_PCF (btbh_gpu_scene_shadow_filter; read once a present or prewarm). */
     uint8_t shadow_filter;
+    /* RFC 0022 (since 0.24.0): the lean file the frame's lit batches draw with (a BTBHGPUSceneLeanSet,
+       btbh_gpu_scene_lean_set), BTBH_GPU_SCENE_LEAN_OFF when the frame draws the full shaders: the post's
+       BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS after the debug switch BTBH_GPU_SCENE_LEAN (btbh_gpu_scene_lean_tier; read
+       once a present or prewarm). */
+    uint8_t lean_set;
 } BTBHGPUSceneFrameSetup;
 
 enum {
@@ -10321,7 +10563,28 @@ void btbh_gpu_scene_release_shadow_compare_test(SDL_GPUDevice *device) {
     }
 }
 
-/* The hook's texture where a pass of `device` binds slot 8, or NULL (the sun map). */
+uint32_t btbh_gpu_scene_lean_pipeline_runtimes(const BTBHGPUWindow *window) {
+    if (window == NULL) {
+        return 0u;
+    }
+    uint32_t runtimes = 0u;
+    if (window->scene_runtime != NULL && window->scene_runtime->lean_pipelines != NULL) {
+        runtimes |= 1u;
+    }
+    if (window->aside_scene_runtime != NULL && window->aside_scene_runtime->lean_pipelines != NULL) {
+        runtimes |= 2u;
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY; ++index) {
+        if (window->target_view_runtimes[index] != NULL &&
+            window->target_view_runtimes[index]->lean_pipelines != NULL) {
+            runtimes |= 4u;
+        }
+    }
+    return runtimes;
+}
+
+/* The hook's texture where a pass of `device` binds slot 8, or NULL (the sun map). (RFC 0022: and a lean frame's sun
+   map at slot 5.) */
 static SDL_GPUTexture *btbh_gpu_scene_shadow_compare_test_texture(SDL_GPUDevice *device) {
     return btbh_gpu_scene_compare_test_device == device ? btbh_gpu_scene_compare_test_texture : NULL;
 }
@@ -10340,8 +10603,14 @@ bool btbh_gpu_scene_set_shadow_compare_test(BTBHGPUWindow *window, bool zero_map
     info.type = SDL_GPU_TEXTURETYPE_2D;
     info.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    info.width = 4u;
-    info.height = 4u;
+    /* (Since 0.24.0 the window's sun map's size, which RFC 0022's lean files read from the binding: their depth bias is
+       then the sun map's. 0.23.0's was 4 x 4; the full shaders read the size from slot 5, the real map.) */
+    info.width = window->scene_directional_shadow_size[0] != 0u
+        ? window->scene_directional_shadow_size[0]
+        : BTBH_GPU_PRIMARY_DIRECTIONAL_SHADOW_MAP_SIZE;
+    info.height = window->scene_directional_shadow_size[1] != 0u
+        ? window->scene_directional_shadow_size[1]
+        : BTBH_GPU_PRIMARY_DIRECTIONAL_SHADOW_MAP_SIZE;
     info.layer_count_or_depth = 1u;
     info.num_levels = 1u;
     info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -11735,6 +12004,153 @@ static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested, bool sun_shadow) 
     return filter;
 }
 
+/* RFC 0022 (since 0.24.0): the debug switch BTBH_GPU_SCENE_LEAN, read with SDL_getenv (a present, render into a target
+   or prewarm reads it as it validates its post and again as it prepares its frame), its value taken without trailing
+   spaces, tabs, CRs and LFs (an environment file written with CRLF): 1 for "1" (draw as with
+   BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS), 2 for "0" (as without it), 0 unset, empty or another value (ignored).
+   `length` takes the value's length without them (0 when unset). */
+static int btbh_gpu_scene_lean_switch(const char **value, size_t *length) {
+    *value = SDL_getenv("BTBH_GPU_SCENE_LEAN");
+    *length = 0u;
+    if (*value == NULL || (*value)[0] == '\0') {
+        return 0;
+    }
+    size_t trimmed = strlen(*value);
+    while (trimmed > 0u && ((*value)[trimmed - 1u] == ' ' || (*value)[trimmed - 1u] == '\t' ||
+                            (*value)[trimmed - 1u] == '\r' || (*value)[trimmed - 1u] == '\n')) {
+        trimmed -= 1u;
+    }
+    *length = trimmed;
+    return trimmed == 1u && (*value)[0] == '1' ? 1 : (trimmed == 1u && (*value)[0] == '0' ? 2 : 0);
+}
+
+/* RFC 0022: whether a post's BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS is refused: with the radiance cascades on
+   (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF; the lean files have no cascades variant), unless
+   BTBH_GPU_SCENE_LEAN=0 draws the frame as without the flag. False, with the report set (BTBH_GPU_INVALID_ARGUMENT),
+   when it is. */
+bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneReport *report) {
+    if ((post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) == 0u ||
+        post->radiance_cascades.tier == BTBH_GPU_SCENE_RC_OFF) {
+        return true;
+    }
+    const char *value = NULL;
+    size_t length = 0u;
+    if (btbh_gpu_scene_lean_switch(&value, &length) == 2) {
+        return true;
+    }
+    btbh_gpu_scene_error(
+        report,
+        BTBH_GPU_INVALID_ARGUMENT,
+        "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS with the radiance cascades on (radiance_cascades.tier isn't "
+        "BTBH_GPU_SCENE_RC_OFF): the lean scene shaders have no cascades variant (RFC 0022)"
+    );
+    return false;
+}
+
+/* RFC 0022: whether a frame draws the lean tier: the post's flag, after BTBH_GPU_SCENE_LEAN
+   (btbh_gpu_scene_lean_switch; "1" leaves a frame with the radiance cascades on, `cascades`, to the full shaders).
+   Never with the cascades, whatever the switch says when read here: btbh_gpu_scene_lean_post_valid refuses the flag
+   with them (but with "0") in its own read, and a lean frame must not run on another value read here. While the switch
+   is set (not empty), a line on stdout, as the cost log's lines and BTBH_GPU_SCENE_SHADOW_PCF's, says its value,
+   whether it is recognised, whether the post has the flag and what the frame draws; again when one of those changes,
+   at most 8 times a process. */
+static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
+    /* The last state said, plus 1 (0: none yet), and the lines said. */
+    static SDL_AtomicInt said_state;
+    static SDL_AtomicInt said_count;
+    const char *value = NULL;
+    size_t length = 0u;
+    const int recognised = btbh_gpu_scene_lean_switch(&value, &length);
+    if (value == NULL || value[0] == '\0') {
+        return flag && !cascades;
+    }
+    const bool lean = recognised == 2 ? false : ((recognised == 1 || flag) && !cascades);
+    const int state = 1 + recognised + 3 * ((flag ? 1 : 0) + 2 * ((cascades ? 1 : 0) + 2 * (lean ? 1 : 0)));
+    if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 8 &&
+        SDL_AddAtomicInt(&said_count, 1) < 8) {
+        (void)fprintf(
+            stdout,
+            "BTBH_GPU_SCENE_LEAN=%.*s: %s; the post %s BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, the frame draws the %s "
+            "scene shaders%s (said when this changes, at most 8 times a process)\n",
+            (int)(length < 32u ? length : 32u),
+            value,
+            recognised == 1 ? "recognised (the lean tier)"
+                : (recognised == 2 ? "recognised (the full shaders)" : "not 0 or 1, ignored"),
+            flag ? "has" : "hasn't",
+            lean ? "lean" : "full",
+            recognised == 1 && cascades
+                ? ": the radiance cascades are on, which the lean tier doesn't draw"
+                : (lean != flag ? " instead" : "")
+        );
+        (void)fflush(stdout);
+    }
+    return lean;
+}
+
+/* RFC 0022: the lean file a lean frame's lit batches draw with (BTBHGPUSceneLeanSet): production_model_lean.frag with
+   the sun's shadow on; production_model_lean_spot.frag with the sun's off and the spot's 2D map on (not the omni cube)
+   with a share its occluder can take (`spot_share`: spot_occluder_shadow_strength and _reach above 0 in a lighting the
+   frame's views draw with; the lean tier draws no spot light, so without the share the spot map would darken nothing)
+   when the opaque pass draws into one colour target (`one_target`: no HBAO, SSAO, SSR or FSR 3); otherwise
+   production_model_lean_unshadowed.frag. A frame with the sun's off and the spot's share on into more colour targets
+   draws its lit batches without the spot's shadow (_lean_spot writes one target; a six-target twin would be a fourth
+   file): decided by Be The Bullet Hell v2 (RFC 0022, decision 19: degrade, don't refuse), and said on stdout once a
+   process, naming the frame (`frame`) and what binds the targets (`targets`, `target_count` of them). */
+uint8_t btbh_gpu_scene_lean_set(
+    const uint32_t shadow_enabled[3],
+    bool spot_is_omni,
+    bool spot_share,
+    bool one_target,
+    const char *frame,
+    uint32_t target_count,
+    const char *targets
+) {
+    if (shadow_enabled[0] != 0u) {
+        return (uint8_t)BTBH_GPU_SCENE_LEAN_SUN;
+    }
+    if (shadow_enabled[2] == 0u || spot_is_omni || !spot_share) {
+        return (uint8_t)BTBH_GPU_SCENE_LEAN_UNSHADOWED;
+    }
+    if (one_target) {
+        return (uint8_t)BTBH_GPU_SCENE_LEAN_SPOT;
+    }
+    static SDL_AtomicInt said;
+    if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        (void)fprintf(
+            stdout,
+            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s with the sun's shadow off and the spot's on draws "
+            "into %u colour targets (%s), and production_model_lean_spot.frag into one: its lit batches draw "
+            "with production_model_lean_unshadowed.frag, without the spot's own-map shadow (said once a process)\n",
+            frame,
+            (unsigned)target_count,
+            targets
+        );
+        (void)fflush(stdout);
+    }
+    return (uint8_t)BTBH_GPU_SCENE_LEAN_UNSHADOWED;
+}
+
+/* RFC 0022: whether the spot occluder's share can act in the frame (spot_occluder_shadow_strength and
+   spot_occluder_shadow_reach above 0) in a lighting its views draw with: each view's own, or the call's for a view
+   without one; the call's when there are no views (a prewarm without them). A view whose own share is 0 draws none in
+   _lean_spot either: the shader takes each view's from its own uniforms. */
+static bool btbh_gpu_scene_lean_spot_share(
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUSceneView *views,
+    uint32_t view_count
+) {
+    if (views == NULL || view_count == 0u) {
+        return lighting->spot_occluder_shadow_strength > 0.0f && lighting->spot_occluder_shadow_reach > 0.0f;
+    }
+    for (uint32_t index = 0u; index < view_count; ++index) {
+        const BTBHGPUSceneLighting *view_lighting = views[index].lighting != NULL ? views[index].lighting : lighting;
+        if (view_lighting->spot_occluder_shadow_strength > 0.0f && view_lighting->spot_occluder_shadow_reach > 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool btbh_gpu_scene_prepare_frame(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -11756,6 +12172,11 @@ static bool btbh_gpu_scene_prepare_frame(
     const BTBHGPUSceneGeometryBatch *batches,
     const uint8_t *scene_visibility,
     uint32_t batch_count,
+    /* (RFC 0022: a prewarm's frame, for the lean tier's line.) */
+    bool prewarm,
+    /* (RFC 0022: the spot occluder's share can act in a lighting the frame's views draw with:
+       btbh_gpu_scene_lean_spot_share.) */
+    bool spot_share,
     BTBHGPUSceneFrameSetup *setup,
     BTBHGPUSceneReport *report
 ) {
@@ -12069,6 +12490,45 @@ static bool btbh_gpu_scene_prepare_frame(
                 : BTBH_GPU_SCENE_PREPASS_DEBUG_OFF)));
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
     setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
+    /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows, the spot occluder's
+       share (`spot_share`: in any lighting the frame's views draw with) and the opaque pass's colour targets
+       (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary outputs and FSR 3). A lean frame draws no
+       REFRACT batch, so it makes no refraction copy. */
+    setup->lean_set = (uint8_t)BTBH_GPU_SCENE_LEAN_OFF;
+    if (btbh_gpu_scene_lean_tier(
+            (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u,
+            post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF
+        )) {
+        char targets[64];
+        (void)snprintf(
+            targets,
+            sizeof(targets),
+            "%s%s%s%s",
+            temporal_active ? "FSR 3, " : "",
+            hbao_active ? "HBAO, " : "",
+            ambient_occlusion_active ? "SSAO, " : "",
+            ssr_active ? "SSR, " : ""
+        );
+        const size_t targets_length = strlen(targets);
+        if (targets_length >= 2u) {
+            targets[targets_length - 2u] = '\0';
+        }
+        const char *frame = output_width != 0u
+            ? (prewarm ? "a prewarm of renders into a target" : "a render into a target")
+            : (views_clipped
+                ? (prewarm ? "a prewarm of views" : "a present of views")
+                : (prewarm ? "a prewarm" : "a present"));
+        setup->lean_set = btbh_gpu_scene_lean_set(
+            shadow_enabled,
+            lighting->spot_shadow_is_omni != 0u,
+            spot_share,
+            !auxiliary_geometry_outputs && !temporal_active,
+            frame,
+            temporal_active ? 6u : 5u,
+            targets
+        );
+        setup->refraction_active = false;
+    }
     return true;
 }
 
@@ -12269,8 +12729,13 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
         const bool ice = batch->surface_variant == BTBH_GPU_SCENE_SURFACE_ICE;
         const bool cover_bits = btbh_gpu_scene_batch_cover_bits(batch);
         const bool cover_drawn = btbh_gpu_scene_batch_cover_variant(setup->cover, batch);
-        const bool want_cover = cover_drawn || (prewarm && cover_bits);
-        const bool want_plain = !ice && (!cover_drawn || prewarm);
+        /* RFC 0022: a lean frame has no cover variant: a covered or still-ice batch draws with its lean file (no cover,
+           flat ice), and a REFRACT batch isn't drawn. */
+        const bool lean = setup->lean_set != BTBH_GPU_SCENE_LEAN_OFF;
+        const bool want_cover = !lean && (cover_drawn || (prewarm && cover_bits));
+        const bool want_plain = lean
+            ? batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT
+            : !ice && (!cover_drawn || prewarm);
         /* RFC 0019: a batch with IN_VOLUMES that the lit particle or the fast unlit shader draws takes their _volumes
            variant on a frame with volumes (and the plain pipeline when a frame's views draw none). Since 0.19.1 a
            prewarm with BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES makes the variant for every such batch, with the bit
@@ -12337,6 +12802,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         cover,
                         volumes,
                         pipeline_batch != batch,
+                        setup->lean_set,
                         report
                     )) {
                     return false;
@@ -12363,6 +12829,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         cover,
                         volumes,
                         false,
+                        setup->lean_set,
                         report
                     )) {
                     return false;
@@ -12391,6 +12858,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         cover,
                         volumes,
                         false,
+                        setup->lean_set,
                         report
                     )) {
                     return false;
@@ -12419,6 +12887,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         cover,
                         volumes,
                         false,
+                        setup->lean_set,
                         report
                     )
                 ) {
@@ -14474,7 +14943,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         return report->result;
     }
     if (!btbh_gpu_scene_validate_world_details(window, batches, directional_shadow_visibility, views, view_count,
-            batch_count, report)) {
+            batch_count, report) ||
+        !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
     /* View 0's camera (the present's own); RFC 0014: a clipped frame (two views, or one clipped) draws each view clipped
@@ -14542,12 +15012,19 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             batches,
             scene_visibility,
             batch_count,
+            false,
+            btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             &setup,
             report
         );
     btbh_gpu_lazy_creation_prewarm_step(false);
     if (!frame_prepared) {
         return report->result;
+    }
+    /* (RFC 0022: the cost log's tier=lean, for a render into a target's own line; the window's frame notes it once
+       the frame is committed, below.) */
+    if (output_width != 0u) {
+        btbh_gpu_cost_note_lean_tier(false, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
     }
     setup.volume_view_count = view_count;
     BTBHGPUSceneTelemetryReport *telemetry =
@@ -14780,18 +15257,29 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         );
         return report->result;
     }
-    if (!btbh_gpu_scene_check_scene_shader(
-            runtime,
-            batches,
-            batch_count,
-            fragment_shader_path,
-            unshadowed_fragment_shader_path,
-            shader_format,
-            setup.shadows_active,
-            setup.omni_shadows_active,
-            setup.radiance_cascades_active,
-            report
-        ) ||
+    /* (RFC 0022: a lean frame reads its lean file, not the scene shaders.) */
+    if ((setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF
+            ? !btbh_gpu_scene_check_lean_shader(
+                runtime,
+                batches,
+                batch_count,
+                fragment_shader_path,
+                shader_format,
+                setup.lean_set,
+                report
+            )
+            : !btbh_gpu_scene_check_scene_shader(
+                runtime,
+                batches,
+                batch_count,
+                fragment_shader_path,
+                unshadowed_fragment_shader_path,
+                shader_format,
+                setup.shadows_active,
+                setup.omni_shadows_active,
+                setup.radiance_cascades_active,
+                report
+            )) ||
         !btbh_gpu_scene_check_rc_shader(
             runtime,
             post,
@@ -14822,9 +15310,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             setup.shadows_active,
             setup.omni_shadows_active,
             setup.radiance_cascades_active,
+            setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF,
             report
         ) ||
-        !btbh_gpu_scene_check_cover_shaders(
+        (setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
+         !btbh_gpu_scene_check_cover_shaders(
             runtime,
             setup.cover,
             batches,
@@ -14837,7 +15327,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             setup.omni_shadows_active,
             setup.radiance_cascades_active,
             report
-        ) ||
+        )) ||
         (views_clipped &&
          !btbh_gpu_scene_check_view_shaders(
             runtime,
@@ -16879,7 +17369,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         shadows_active,
                         omni_shadows_active,
                         batch,
-                        btbh_gpu_scene_batch_cover_variant(setup.cover, batch)
+                        btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
+                        setup.lean_set
                     )
                     : *btbh_gpu_scene_pipeline_slot(
                         window->scene_runtime,
@@ -16893,7 +17384,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         erosion_finder ? &erosion_batch : batch,
                         stencil_variant,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
-                        batch_volume_variant
+                        batch_volume_variant,
+                        setup.lean_set
                     );
                 if (run_check) {
                     btbh_gpu_scene_run_verify_pipeline(run_verify, model_pipeline, bound_model_pipeline);
@@ -17095,12 +17587,25 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         radiance_cascades_active,
                         cascades_fast_unlit
                     );
+                    /* RFC 0022: a lean frame's lit batch binds the lean files' list: the first five, the lean set's
+                       shadow map through the comparison sampler (the sun's, a test's zero map in its place as above, or
+                       the spot's own; none unshadowed), the dig mask; none of the world detail's or the table's, and
+                       no cover. */
+                    const bool batch_lean = setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF && !batch_fast_unlit;
+                    if (batch_lean && setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_UNSHADOWED) {
+                        samplers[5].texture = setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_SUN
+                            ? (compare_test_texture != NULL ? compare_test_texture : view_frame->sun_map)
+                            : view_frame->spot_map;
+                        samplers[5].sampler = runtime->directional_shadow_compare_sampler;
+                    }
                     const uint32_t material_sampler_count =
                         batch_fast_unlit
                             ? 2u
-                            : (shadows_active
-                                ? (omni_shadows_active ? 10u : 9u)
-                                : 5u);
+                            : (batch_lean
+                                ? btbh_gpu_scene_lean_sampler_count(setup.lean_set) - 1u
+                                : (shadows_active
+                                    ? (omni_shadows_active ? 10u : 9u)
+                                    : 5u));
                     const BTBHGPUSdfTerrainMaskBinding *dig = &runtime->dig_bindings[batch_index];
                     samplers[material_sampler_count] = btbh_gpu_scene_dig_sampler(runtime, dig);
                     uint32_t bound_sampler_count = material_sampler_count + 1u;
@@ -17116,8 +17621,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                        the shader runs none of the cover), and the window's layers in fragment slot 3 before the pass's
                        first covered batch. (A covered batch never takes the fast unlit shader: a batch it would draw
                        ignores its bits.) */
-                    extension_uniforms.world_detail_mode[2] =
-                        btbh_gpu_scene_cover_mode(setup.cover, batch, transparent_phase);
+                    extension_uniforms.world_detail_mode[2] = batch_lean
+                        ? 0u
+                        : btbh_gpu_scene_cover_mode(setup.cover, batch, transparent_phase);
                     /* (0.19.1: the batch's colour factor for a layer with BATCH_TINT; 0, as before, otherwise.) */
                     extension_uniforms.world_detail_mode[3] = btbh_cover_batch_tint(
                         setup.cover,
@@ -17137,7 +17643,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             cover_pushed = true;
                         }
                     }
-                    if (!batch_fast_unlit) {
+                    if (!batch_fast_unlit && !batch_lean) {
                         btbh_gpu_scene_world_detail_samplers(runtime, batch, &samplers[bound_sampler_count]);
                         bound_sampler_count += 3u;
                         const BTBHGPUTexture *maps = btbh_gpu_world_detail_table_active(batch)
@@ -18385,6 +18891,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     }
     window->pending_command = command;
     window->pending_scene_ready = true;
+    /* (RFC 0022: the window's frame line says tier=lean only for a frame committed here.) */
+    if (output_width == 0u) {
+        btbh_gpu_cost_note_lean_tier(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+    }
     /* The queued uploads this scene copied are done with (a scene for the window waits for the canvas; one for a
        target is submitted by the caller). */
     btbh_gpu_upload_queue_commit(window, output_width == 0u);
@@ -18709,7 +19219,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
         );
         return report->result;
     }
-    if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count, report)) {
+    if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count, report) ||
+        !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
     BTBHGPUSceneFrameSetup setup;
@@ -18734,6 +19245,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             batches,
             NULL,
             batch_count,
+            true,
+            btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             &setup,
             report
         )) {
@@ -18773,18 +19286,29 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
         return report->result;
     }
     free(bone_matrices);
-    if (!btbh_gpu_scene_check_scene_shader(
-            window->scene_runtime,
-            batches,
-            batch_count,
-            fragment_shader_path,
-            unshadowed_fragment_shader_path,
-            shader_format,
-            setup.shadows_active,
-            setup.omni_shadows_active,
-            setup.radiance_cascades_active,
-            report
-        ) ||
+    /* (RFC 0022: a lean frame reads its lean file, not the scene shaders.) */
+    if ((setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF
+            ? !btbh_gpu_scene_check_lean_shader(
+                window->scene_runtime,
+                batches,
+                batch_count,
+                fragment_shader_path,
+                shader_format,
+                setup.lean_set,
+                report
+            )
+            : !btbh_gpu_scene_check_scene_shader(
+                window->scene_runtime,
+                batches,
+                batch_count,
+                fragment_shader_path,
+                unshadowed_fragment_shader_path,
+                shader_format,
+                setup.shadows_active,
+                setup.omni_shadows_active,
+                setup.radiance_cascades_active,
+                report
+            )) ||
         !btbh_gpu_scene_check_rc_shader(
             window->scene_runtime,
             post,
@@ -18815,9 +19339,11 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             setup.shadows_active,
             setup.omni_shadows_active,
             setup.radiance_cascades_active,
+            setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF,
             report
         ) ||
-        !btbh_gpu_scene_check_cover_shaders(
+        (setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
+         !btbh_gpu_scene_check_cover_shaders(
             window->scene_runtime,
             setup.cover,
             batches,
@@ -18830,7 +19356,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             setup.omni_shadows_active,
             setup.radiance_cascades_active,
             report
-        ) ||
+        )) ||
         !btbh_gpu_scene_ensure_model_pipelines(
             window,
             vertex_shader_path,
@@ -19655,6 +20181,8 @@ typedef struct BTBHGPUSceneAsideSwap {
     SDL_GPUDevice *window_cost_split_device;
     bool window_cost_pass_frame;
     int window_cost_current_step;
+    /* (RFC 0022: the window frame's tier=lean, kept across the render.) */
+    bool window_cost_lean_frame;
 } BTBHGPUSceneAsideSwap;
 
 /* The runtime in `slot` in place of the window's own (btbh_gpu_window_scene_render_to_target and its prewarm: the
@@ -19673,6 +20201,7 @@ static void btbh_gpu_scene_enter_aside(
     swap->window_cost_split_device = btbh_gpu_cost_split_device;
     swap->window_cost_pass_frame = btbh_gpu_cost_pass_frame;
     swap->window_cost_current_step = btbh_gpu_cost_current_step;
+    swap->window_cost_lean_frame = btbh_gpu_cost_lean_frame;
     btbh_gpu_cost_abandon_frame();
     window->scene_runtime = *slot;
 }
@@ -19686,6 +20215,7 @@ static void btbh_gpu_scene_leave_aside(BTBHGPUWindow *window, const BTBHGPUScene
     btbh_gpu_cost_split_device = swap->window_cost_split_device;
     btbh_gpu_cost_pass_frame = swap->window_cost_pass_frame;
     btbh_gpu_cost_current_step = swap->window_cost_current_step;
+    btbh_gpu_cost_lean_frame = swap->window_cost_lean_frame;
 }
 
 /* Where the runtime a render into a target uses lives (since 0.15.0): render_to_target's, for no view or view_id 0;
@@ -21484,9 +22014,24 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->prepass_pipelines->opaque) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        if (window->scene_runtime->lean_pipelines != NULL) {
+            /* RFC 0022: the lean files'. */
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->lean_pipelines->sets[0][0][0][0][0][0][0][0][0],
+                sizeof(window->scene_runtime->lean_pipelines->sets) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->lean_pipelines->prepassed[0][0][0][0],
+                sizeof(window->scene_runtime->lean_pipelines->prepassed) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
     }
     free(window->scene_runtime->prepass_pipelines);
     window->scene_runtime->prepass_pipelines = NULL;
+    free(window->scene_runtime->lean_pipelines);
+    window->scene_runtime->lean_pipelines = NULL;
     free(window->scene_runtime->lift_pipelines);
     window->scene_runtime->lift_pipelines = NULL;
     free(window->scene_runtime->cover_pipelines);

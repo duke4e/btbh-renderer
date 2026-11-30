@@ -348,6 +348,19 @@ _Static_assert(BTBH_GPU_SCENE_SHADOW_FILTER_TENT == 0 && BTBH_GPU_SCENE_SHADOW_F
 #error "BTBH_GPU_SCENE_HAS_SHADOW_FILTER_TENT_PCF is defined with the value"
 #endif
 
+/* RFC 0022 (0.24.0): the lean scene shaders take post bit 5, in the byte that was there: BTBHGPUScenePost keeps its
+   size, and every bit before keeps its value. Bits 6 and 7 stay free. */
+_Static_assert(BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS == 32, "LEAN_SCENE_SHADERS is post bit 5");
+_Static_assert(BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO == 1 &&
+    BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY == 2 &&
+    BTBH_GPU_SCENE_POST_SSR_FACING_HITS == 4 && BTBH_GPU_SCENE_POST_DISTORTION == 8 &&
+    BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION == 16, "the post bits before it keep their values");
+_Static_assert(sizeof(((BTBHGPUScenePost *)0)->flags) == 1u && BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS <= 0xff,
+    "it fits the post's flags byte");
+#if !defined(BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS)
+#error "BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS is defined with the bit"
+#endif
+
 #define MAX_INSTANCES 32u
 
 static float instances[MAX_INSTANCES][24];
