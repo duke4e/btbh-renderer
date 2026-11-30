@@ -288,7 +288,8 @@ cbuffer MaterialPBR : register(b0, space3)
     // shadows read the particle transmittance map (particle_shadow 2, the map drawn this frame)
     float4 directional_shadow_controls;
     // x on, y softness; z the spot occluder's flags (BTBHGPUSceneLighting.spot_occluder_flags, since 0.10.0: 1 the
-    // sun only, 2 an orthographic spot matrix; spot_occluder_mode); w 0
+    // sun only, 2 an orthographic spot matrix; spot_occluder_mode); w (since 0.25.0) its share of the ambient with the
+    // sun only (spot_occluder_ambient_share, 0 to 1)
     float4 secondary_directional_shadow_controls;
     float4 spot_shadow_controls;
     float4 omni_shadow_position_range;
@@ -3356,6 +3357,14 @@ FragmentOutput shade_fragment(FragmentInput input)
         spot_visibility(input.world_position, normal);
     const float spot_occluder =
         spot_occluder_share(input.world_position, spot_shadow_visibility);
+    // BTBHGPUSceneLighting.spot_occluder_ambient_share (since 0.25.0, secondary_directional_shadow_controls.w, 0 to 1):
+    // with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY the occluder's share also takes that much of the ambient diffuse and
+    // reflection, which keep 1 - share x it (at 0, all of them, as before). Without SUN_ONLY the share takes the
+    // ambient whole with the sun and the fill below, and this is 1. (Arithmetic, no branch: the flag's bit as 0 or 1.)
+    const float spot_occluder_ambient_keep = 1.0f - spot_occluder *
+        (secondary_directional_shadow_controls.w * (float)(spot_occluder_mode() & 1u));
+    ambient_diffuse_lighting *= spot_occluder_ambient_keep;
+    ambient_specular_lighting *= spot_occluder_ambient_keep;
 #else
     const float spot_shadow_visibility = 1.0f;
     const float spot_occluder = 0.0f;

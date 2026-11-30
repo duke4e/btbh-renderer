@@ -1717,7 +1717,23 @@ typedef struct BTBHGPUSceneLighting {
     float surface_wetness;
     /* The night's lit windows (the glass surface detail, pattern 5): their light's energy, 0 by day. */
     float window_glow;
-    float ibl_reserved[1];
+    /* The share of the ambient light (the sky's diffuse light and its reflection) the spot occluder's shadow takes
+       with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY, 0 to 1 (since 0.25.0, asked for by Be The Bullet Hell v2; byte 364,
+       which was ibl_reserved[0], so the struct keeps its 3,340 bytes). 0, as before: SUN_ONLY's occluder
+       takes the sun's light alone. Above 0 it also dims the ambient diffuse and reflection under its shadow to
+       1 - spot_occluder_ambient_share x the share it takes of the sun (spot_occluder_shadow_strength where the spot map
+       shadows fully), so a night or storm shadow, whose sun is weak, keeps its contrast; the fill stays out of it.
+       Without SUN_ONLY the occluder takes the sun, the fill and the ambient whole, as before, and this is ignored.
+       The scene shaders with the spot's shadow read it (production_model*.frag with BTBH_DIRECTIONAL_SHADOWS, and
+       production_model_lean_spot.frag; production_model_lean.frag and _lean_unshadowed draw no occluder shadow), per
+       view (BTBHGPUSceneView.lighting). Not finite, below 0 or above 1 fails the present with
+       BTBH_GPU_INVALID_ARGUMENT; a renderer before 0.25.0 ignores it (it was reserved, never read): check
+       BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE.
+       A host fades it with the occluder's height above the ground: in a leap, a full share would throw a hard
+       silhouette of the occluder, detached from its body, along the light. Be The Bullet Hell v2 sets about 0.5-0.6 at
+       night and in storms and 0.1-0.2 by day, times 1 - the kaiju's height over its leap's peak (clamped to 0..1). The
+       shaders then need no depth read and no sampler of their own. */
+    float spot_occluder_ambient_share;
     float directional_shadow_view_projection[16];
     float secondary_directional_shadow_view_projection[16];
     float spot_shadow_view_projection[16];
@@ -1799,7 +1815,9 @@ enum {
     /* The occluder's darkening takes only the primary directional light (the sun, with its own shadow), not the
      * sun, fill (the secondary directional light) and sky (the ambient light) together: the spot map then acts as
      * a sharper sun shadow of what it holds, and that can leave the sun's map (taking the fill and sky too, a shadow
-     * at dusk came out brown). The spot light's own shadow is as before. Radiance cascades that aren't additive
+     * at dusk came out brown). Since 0.25.0, spot_occluder_ambient_share above 0 takes that part of the sky (the
+     * ambient diffuse and reflection) with the sun, the fill still left out. The spot light's own shadow is as before.
+     * Radiance cascades that aren't additive
      * light the surface with their own field, which carries the sun and the sky together, so their light is still
      * darkened as before (else the field would fill the shadow in); additive ones add bounce light that the
      * occluder takes either way. */
@@ -1815,6 +1833,9 @@ enum {
 
 /* Defined when BTBHGPUSceneLighting.spot_occluder_flags and its two bits exist (since 0.10.0). */
 #define BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_FLAGS 1
+
+/* Defined when BTBHGPUSceneLighting.spot_occluder_ambient_share exists (since 0.25.0). */
+#define BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE 1
 
 /* BTBHGPUSceneLighting.particle_shadow (RFC 0013 phase 2, since 0.14.0, asked for by Be The Bullet Hell v2): who reads
  * the particle transmittance map that batches with BTBH_GPU_SCENE_BATCH_PARTICLE_SHADOW draw, and its size. */
@@ -2193,7 +2214,8 @@ enum {
      *   shadow as Be The Bullet Hell v2's kaiju takes it: its share (spot_occluder_shadow_strength) of the light where
      *   the spot's own map shadows, through comparison taps, without the occluder's distance test
      *   (spot_occluder_shadow_reach only needs to be above 0), the sun's light alone with
-     *   BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY, every light without it; the spot light itself isn't drawn.
+     *   BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY (and spot_occluder_ambient_share of the ambient, since 0.25.0), every
+     *   light without it; the spot light itself isn't drawn.
      * - The lean look (RFC 0022 phase 2, since 0.25.0, the look Be The Bullet Hell v2 picked on its phone; 0.24.0 drew
      *   an L1 ambient alone, dry, without the patterns), in all three files:
      *   - with image-based lighting on, the full shaders' ambient from all nine irradiance_sh coefficients (diffuse),
@@ -3748,7 +3770,8 @@ typedef struct BTBHGPUSceneView {
          map), drawn from its own camera and shadow_visibility;
        - the spot light: spot_position_*, spot_range, spot_direction_*, spot_energy, spot_red, _green, _blue,
          spot_falloff, spot_inner_cutoff, spot_outer_cutoff, spot_occluder_shadow_strength, spot_occluder_shadow_reach,
-         spot_occluder_flags, spot_shadow_softness, spot_shadow_near and spot_shadow_view_projection, whose map is shared
+         spot_occluder_flags, spot_occluder_ambient_share (since 0.25.0), spot_shadow_softness, spot_shadow_near and
+         spot_shadow_view_projection, whose map is shared
          or the view's own by the same rule. Whether the spot casts a shadow, and whether it is omni, are the call's
          (spot_shadow_enabled, spot_shadow_is_omni). An omni map is always the call's: drawn from the call's
          omni_shadow_view_projection and spot position, and shared by the views;

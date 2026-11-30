@@ -8494,6 +8494,10 @@ bool btbh_gpu_scene_lighting_valid(
         lighting->spot_occluder_shadow_strength > 1.0f ||
         !isfinite(lighting->spot_occluder_shadow_reach) ||
         lighting->spot_occluder_shadow_reach < 0.0f ||
+        /* (Since 0.25.0, in what was ibl_reserved[0]: hosts that zeroed the struct pass.) */
+        !isfinite(lighting->spot_occluder_ambient_share) ||
+        lighting->spot_occluder_ambient_share < 0.0f ||
+        lighting->spot_occluder_ambient_share > 1.0f ||
         lighting->ibl_enabled > 1u ||
         lighting->directional_shadow_enabled > 1u ||
         lighting->directional_shadow_filter >=
@@ -12058,6 +12062,9 @@ static void btbh_gpu_scene_frame_uniforms(
     fragment_uniforms->secondary_directional_shadow_controls[1] = lighting->secondary_directional_shadow_softness;
     /* BTBHGPUSceneLighting.spot_occluder_flags (since 0.10.0), as a whole number. */
     fragment_uniforms->secondary_directional_shadow_controls[2] = (float)view_lighting->spot_occluder_flags;
+    /* BTBHGPUSceneLighting.spot_occluder_ambient_share (since 0.25.0; validated 0 to 1, 0 as before): the ambient the
+       occluder's share takes with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY. */
+    fragment_uniforms->secondary_directional_shadow_controls[3] = view_lighting->spot_occluder_ambient_share;
     fragment_uniforms->spot_shadow_controls[0] = (float)shadow_enabled[2];
     fragment_uniforms->spot_shadow_controls[1] = view_lighting->spot_shadow_softness;
     fragment_uniforms->spot_shadow_controls[2] = (float)runtime->retained_spot_shadow_is_omni;
