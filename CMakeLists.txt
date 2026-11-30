@@ -1709,6 +1709,40 @@ if(BTBH_BUILD_GPU_SPIKE)
             ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
         )
 
+        # DIAGNOSTIC (branch diag/lean-round6, RFC 0022's Round 6): production_model_lean_spot_r6_1.frag to _6 through
+        # BTBH_GPU_DIAG_MODEL_FS, each variant on a window of its own: the switch (its "->" line, the lazy creation
+        # log, other values), step 1's L2 ambient and step 2's reflection against the full shader, step 3's wetness,
+        # step 4's ripples, step 5's palette and step 6's lamps against the full shader and the step before; hidden
+        # windows.
+        add_executable(btbh_gpu_scene_lean_r6_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_lean_r6_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_lean_r6_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_lean_r6_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_lean_r6_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_lean_r6_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_lean_r6_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_lean_r6_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_lean_r6_smoke COMMAND btbh_gpu_scene_lean_r6_smoke)
+        set_tests_properties(btbh_gpu_scene_lean_r6_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke
