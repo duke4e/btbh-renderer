@@ -668,6 +668,12 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one. */
     BTBHGPUSceneLeanPipelines *lean_pipelines;
+    /* RFC 0022 phase 2 (since 0.25.0): the lean files' surface detail, baked (an RGBA8 2D array with its mips:
+       btbh_gpu_scene_lean_detail_bake) and its sampler (trilinear, repeat), made and drawn by the runtime's first lean
+       pipeline (a frame's or a prewarm's); NULL until then, so a runtime that never draws lean holds neither. Bound
+       after the dig mask to every lean batch. */
+    SDL_GPUTexture *lean_detail_texture;
+    SDL_GPUSampler *lean_detail_sampler;
     /* RFC 0013: the lit particles' pipelines (production_model.vert with production_particle_lit.frag, its
        _2d_shadows or its _unshadowed sibling), [0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed]
        [1 while the temporal upscaler runs][depth][cull][stencil]: always transparent with straight alpha, so their
@@ -4309,8 +4315,8 @@ static bool btbh_gpu_scene_variant_fragment_shader_path(
 }
 
 /* RFC 0022: the lean file a lean set draws with (BTBHGPUSceneLeanSet), its name and its samplers: the first five,
-   the lean set's shadow map through the comparison sampler (none unshadowed), the dig mask
-   (production_model.frag.hlsl's BTBH_LEAN resource list). */
+   the lean set's shadow map through the comparison sampler (none unshadowed), the dig mask, and (since 0.25.0) the
+   baked surface detail (production_model.frag.hlsl's BTBH_LEAN resource list). */
 static const char *btbh_gpu_scene_lean_file_name(uint32_t lean_set) {
     return lean_set == BTBH_GPU_SCENE_LEAN_SUN
         ? "production_model_lean.frag"
@@ -4320,7 +4326,7 @@ static const char *btbh_gpu_scene_lean_file_name(uint32_t lean_set) {
 }
 
 static uint32_t btbh_gpu_scene_lean_sampler_count(uint32_t lean_set) {
-    return lean_set == BTBH_GPU_SCENE_LEAN_UNSHADOWED ? 6u : 7u;
+    return lean_set == BTBH_GPU_SCENE_LEAN_UNSHADOWED ? 7u : 8u;
 }
 
 /* RFC 0022: the lean file's path, beside the host's fragment shader. False with the report set when it is too long. */
@@ -4342,6 +4348,199 @@ static bool btbh_gpu_scene_lean_fragment_shader_path(
     if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, path)) {
         btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Lean fragment shader path is too long");
         return false;
+    }
+    return true;
+}
+
+/* RFC 0022 phase 2 (since 0.25.0): the lean files' surface detail (production_model.frag.hlsl's
+   btbh_lean_surface_detail reads it): three layers of 512 x 512 RGBA8 (0 the cells and panes, 1 the paving's
+   coefficients, 2 the broad stains), ten levels each, 4,194,300 bytes. */
+#define BTBH_GPU_SCENE_LEAN_DETAIL_SIZE 512u
+#define BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS 3u
+#define BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS 10u
+
+/* RFC 0022 phase 2: the bake's two shaders beside `fragment_shader_path` (a lean file's or the host's: the same
+   folder), production_detail_bake.frag and production_post.vert ([0] the fragment shader's path, [1] the vertex
+   shader's). False with the report set when one is too long. */
+static bool btbh_gpu_scene_lean_detail_paths(
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    char paths[2][BTBH_GPU_SCENE_PATH_CAPACITY],
+    BTBHGPUSceneReport *report
+) {
+    const char *extension = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
+    char filename[64];
+    (void)snprintf(filename, sizeof(filename), "production_detail_bake.frag.%s", extension);
+    const bool fragment_named = btbh_gpu_scene_sibling_path(fragment_shader_path, filename, paths[0]);
+    (void)snprintf(filename, sizeof(filename), "production_post.vert.%s", extension);
+    if (!fragment_named || !btbh_gpu_scene_sibling_path(fragment_shader_path, filename, paths[1])) {
+        btbh_gpu_scene_error(
+            report,
+            BTBH_GPU_INVALID_ARGUMENT,
+            "The lean surface detail's bake shader path is too long"
+        );
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0022 phase 2 (since 0.25.0): bakes the lean files' surface detail into the runtime (lean_detail_texture and
+   lean_detail_sampler), once a runtime, by its first lean pipeline (a frame's or a prewarm's): every level of every
+   layer drawn by production_detail_bake.frag (with production_post.vert's triangle; both beside the lean file) into
+   the array, 30 draws in a command buffer of its own that it waits for, and the sampler, repeat-wrapped and trilinear.
+   The first bake in a process says one line on stdout: the layers, size, levels, bytes and time taken (the shaders,
+   pipeline, array and sampler made; the GPU's draws waited for). The frame's check (btbh_gpu_scene_check_lean_shader)
+   has found both files. False with the report set when one can't be made (the frame or prewarm then fails). */
+static bool btbh_gpu_scene_lean_detail_bake(
+    BTBHGPUWindow *window,
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    if (runtime->lean_detail_texture != NULL) {
+        return true;
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint64_t started_ticks = SDL_GetTicksNS();
+    char paths[2][BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_lean_detail_paths(fragment_shader_path, project_format, paths, report)) {
+        return false;
+    }
+    const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
+    const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
+    SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(
+        device, paths[1], entrypoint, format, SDL_GPU_SHADERSTAGE_VERTEX, 0u, 0u, 0u, report);
+    if (vertex_shader == NULL) {
+        return false;
+    }
+    /* (The fragment stage: its block, the layer, the level's size and the points a texel averages.) */
+    SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(
+        device, paths[0], entrypoint, format, SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, 0u, 1u, report);
+    if (fragment_shader == NULL) {
+        SDL_ReleaseGPUShader(device, vertex_shader);
+        return false;
+    }
+    SDL_GPUColorTargetDescription color_target;
+    SDL_GPUGraphicsPipelineCreateInfo pipeline_info;
+    SDL_zero(color_target);
+    SDL_zero(pipeline_info);
+    color_target.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    pipeline_info.vertex_shader = vertex_shader;
+    pipeline_info.fragment_shader = fragment_shader;
+    pipeline_info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipeline_info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipeline_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipeline_info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipeline_info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipeline_info.target_info.color_target_descriptions = &color_target;
+    pipeline_info.target_info.num_color_targets = 1u;
+    pipeline_info.target_info.has_depth_stencil_target = false;
+    SDL_GPUGraphicsPipeline *pipeline = btbh_gpu_create_graphics_pipeline(device, &pipeline_info);
+    SDL_ReleaseGPUShader(device, fragment_shader);
+    SDL_ReleaseGPUShader(device, vertex_shader);
+    if (pipeline == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
+    }
+    SDL_GPUTextureCreateInfo texture_info;
+    SDL_zero(texture_info);
+    texture_info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+    texture_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    texture_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    texture_info.width = BTBH_GPU_SCENE_LEAN_DETAIL_SIZE;
+    texture_info.height = BTBH_GPU_SCENE_LEAN_DETAIL_SIZE;
+    texture_info.layer_count_or_depth = BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS;
+    texture_info.num_levels = BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS;
+    texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture *texture = SDL_CreateGPUTexture(device, &texture_info);
+    SDL_GPUSamplerCreateInfo sampler_info;
+    SDL_zero(sampler_info);
+    sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
+    sampler_info.mag_filter = SDL_GPU_FILTER_LINEAR;
+    sampler_info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sampler_info.min_lod = 0.0f;
+    sampler_info.max_lod = (float)(BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS - 1u);
+    SDL_GPUSampler *sampler = texture != NULL ? SDL_CreateGPUSampler(device, &sampler_info) : NULL;
+    if (texture == NULL || sampler == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        if (texture != NULL) {
+            SDL_ReleaseGPUTexture(device, texture);
+        }
+        SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
+        return false;
+    }
+    const uint64_t made_ticks = SDL_GetTicksNS();
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    bool drawn = command != NULL;
+    uint64_t bytes = 0u;
+    for (uint32_t layer = 0u; drawn && layer < BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS; ++layer) {
+        for (uint32_t level = 0u; drawn && level < BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS; ++level) {
+            const uint32_t size = BTBH_GPU_SCENE_LEAN_DETAIL_SIZE >> level;
+            bytes += (uint64_t)size * size * 4u;
+            SDL_GPUColorTargetInfo target;
+            SDL_zero(target);
+            target.texture = texture;
+            target.mip_level = level;
+            target.layer_or_depth_plane = layer;
+            target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+            target.store_op = SDL_GPU_STOREOP_STORE;
+            target.cycle = false;
+            SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &target, 1u, NULL);
+            if (pass == NULL) {
+                drawn = false;
+                break;
+            }
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            const SDL_GPUViewport viewport = {0.0f, 0.0f, (float)size, (float)size, 0.0f, 1.0f};
+            SDL_SetGPUViewport(pass, &viewport);
+            /* bake_controls (the layer, the level's size, 4 x 4 points a texel but 1 at level 0) and detail_parameters
+               (z 1: btbh_glass_pane's pane a unit). */
+            const float controls[8] = {
+                (float)layer, (float)size, level == 0u ? 1.0f : 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+            };
+            SDL_PushGPUFragmentUniformData(command, 0u, controls, (uint32_t)sizeof(controls));
+            SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+            SDL_EndGPURenderPass(pass);
+        }
+    }
+    SDL_GPUFence *fence = command != NULL ? SDL_SubmitGPUCommandBufferAndAcquireFence(command) : NULL;
+    drawn = drawn && fence != NULL && SDL_WaitForGPUFences(device, true, &fence, 1u);
+    if (fence != NULL) {
+        SDL_ReleaseGPUFence(device, fence);
+    }
+    SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
+    if (!drawn) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        SDL_ReleaseGPUSampler(device, sampler);
+        SDL_ReleaseGPUTexture(device, texture);
+        return false;
+    }
+    const uint64_t done_ticks = SDL_GetTicksNS();
+    runtime->lean_detail_texture = texture;
+    runtime->lean_detail_sampler = sampler;
+    static SDL_AtomicInt said;
+    if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        (void)fprintf(
+            stdout,
+            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: baked the lean surface detail: %u layers of %u x %u RGBA8, %u "
+            "mips each, %llu bytes (%.2f MB), in %.2f ms (shaders, pipeline, array and sampler %.2f ms; the GPU's %u "
+            "draws, waited for, %.2f ms); sampled trilinear (said once a process)\n",
+            (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS,
+            (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_SIZE,
+            (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_SIZE,
+            (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS,
+            (unsigned long long)bytes,
+            (double)bytes / 1000000.0,
+            (double)(done_ticks - started_ticks) / 1000000.0,
+            (double)(made_ticks - started_ticks) / 1000000.0,
+            (unsigned)(BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS * BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS),
+            (double)(done_ticks - made_ticks) / 1000000.0
+        );
+        (void)fflush(stdout);
     }
     return true;
 }
@@ -4701,6 +4900,11 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                 variant_fragment_shader_path,
                 report
             )) {
+        return false;
+    }
+    /* RFC 0022 phase 2 (since 0.25.0): a lean pipeline reads the baked surface detail after the dig mask: baked here,
+       once a runtime, by its first lean pipeline. */
+    if (lean && !btbh_gpu_scene_lean_detail_bake(window, variant_fragment_shader_path, project_format, report)) {
         return false;
     }
     const char *selected_fragment_shader_path =
@@ -9052,7 +9256,9 @@ static bool btbh_gpu_scene_check_cover_shaders(
    loads (the scene shaders' checks keep only files that do: a missing one is looked for again by each frame until it
    is there), whatever the format, whatever the batches; it is the only scene fragment shader a lean frame
    reads for its lit batches (it reads no full one: a world detail, a table, a cover or particle_shadow 2 degrades).
-   False, with the report set (BTBH_GPU_INVALID_ARGUMENT, the path), when it is missing or doesn't. */
+   Since 0.25.0, until the runtime has baked the lean surface detail, the bake's two shaders too
+   (btbh_gpu_scene_lean_detail_paths): a missing one fails it the same way, naming the file.
+   False, with the report set (BTBH_GPU_INVALID_ARGUMENT, the path), when one is missing or the lean file doesn't. */
 static bool btbh_gpu_scene_check_lean_shader(
     BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneGeometryBatch *batches,
@@ -9084,6 +9290,36 @@ static bool btbh_gpu_scene_check_lean_shader(
         );
         btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
         return false;
+    }
+    /* RFC 0022 phase 2 (since 0.25.0): until the runtime has baked the surface detail, its two shaders, read the same
+       way (production_post.vert is the post's own, which every host ships). */
+    if (runtime->lean_detail_texture == NULL) {
+        char bake_paths[2][BTBH_GPU_SCENE_PATH_CAPACITY];
+        if (!btbh_gpu_scene_lean_detail_paths(fragment_shader_path, shader_format, bake_paths, report)) {
+            return false;
+        }
+        for (uint32_t which = 0u; which < 2u; ++which) {
+            if (btbh_gpu_scene_shader_check(runtime, bake_paths[which]) == NULL) {
+                /* (Its file name first, so that a long path cut short in the report still names it.) */
+                const char *name = bake_paths[which];
+                for (const char *at = bake_paths[which]; *at != '\0'; ++at) {
+                    if (*at == '/' || *at == '\\') {
+                        name = at + 1;
+                    }
+                }
+                char message[sizeof(report->message)];
+                (void)snprintf(
+                    message,
+                    sizeof(message),
+                    "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s, the lean surface detail's bake shader, is missing "
+                    "(build the shaders from 0.25.0 or later): %s",
+                    name,
+                    bake_paths[which]
+                );
+                btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -10577,6 +10813,26 @@ uint32_t btbh_gpu_scene_lean_pipeline_runtimes(const BTBHGPUWindow *window) {
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY; ++index) {
         if (window->target_view_runtimes[index] != NULL &&
             window->target_view_runtimes[index]->lean_pipelines != NULL) {
+            runtimes |= 4u;
+        }
+    }
+    return runtimes;
+}
+
+uint32_t btbh_gpu_scene_lean_detail_runtimes(const BTBHGPUWindow *window) {
+    if (window == NULL) {
+        return 0u;
+    }
+    uint32_t runtimes = 0u;
+    if (window->scene_runtime != NULL && window->scene_runtime->lean_detail_texture != NULL) {
+        runtimes |= 1u;
+    }
+    if (window->aside_scene_runtime != NULL && window->aside_scene_runtime->lean_detail_texture != NULL) {
+        runtimes |= 2u;
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY; ++index) {
+        if (window->target_view_runtimes[index] != NULL &&
+            window->target_view_runtimes[index]->lean_detail_texture != NULL) {
             runtimes |= 4u;
         }
     }
@@ -17589,8 +17845,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     );
                     /* RFC 0022: a lean frame's lit batch binds the lean files' list: the first five, the lean set's
                        shadow map through the comparison sampler (the sun's, a test's zero map in its place as above, or
-                       the spot's own; none unshadowed), the dig mask; none of the world detail's or the table's, and
-                       no cover. */
+                       the spot's own; none unshadowed), the dig mask, and since 0.25.0 the baked surface detail; none
+                       of the world detail's or the table's, and no cover. */
                     const bool batch_lean = setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF && !batch_fast_unlit;
                     if (batch_lean && setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_UNSHADOWED) {
                         samplers[5].texture = setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_SUN
@@ -17602,13 +17858,24 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         batch_fast_unlit
                             ? 2u
                             : (batch_lean
-                                ? btbh_gpu_scene_lean_sampler_count(setup.lean_set) - 1u
+                                ? btbh_gpu_scene_lean_sampler_count(setup.lean_set) - 2u
                                 : (shadows_active
                                     ? (omni_shadows_active ? 10u : 9u)
                                     : 5u));
                     const BTBHGPUSdfTerrainMaskBinding *dig = &runtime->dig_bindings[batch_index];
                     samplers[material_sampler_count] = btbh_gpu_scene_dig_sampler(runtime, dig);
                     uint32_t bound_sampler_count = material_sampler_count + 1u;
+                    if (batch_lean) {
+                        /* RFC 0022 phase 2: the baked surface detail, which the runtime's first lean pipeline made
+                           (the fallback array stands in only if it is somehow missing). */
+                        samplers[bound_sampler_count].texture = runtime->lean_detail_texture != NULL
+                            ? runtime->lean_detail_texture
+                            : runtime->fallback_array_texture->texture;
+                        samplers[bound_sampler_count].sampler = runtime->lean_detail_sampler != NULL
+                            ? runtime->lean_detail_sampler
+                            : runtime->fallback_array_texture->sampler;
+                        bound_sampler_count += 1u;
+                    }
                     BTBHGPUSceneBatchExtensionUniforms extension_uniforms;
                     btbh_gpu_scene_dig_uniforms(dig, &extension_uniforms.dig_mask);
                     btbh_gpu_world_detail_pack(
@@ -21600,6 +21867,13 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
         }
         if (window->scene_runtime->particle_transmittance_texture != NULL) {
             SDL_ReleaseGPUTexture(device, window->scene_runtime->particle_transmittance_texture);
+        }
+        /* RFC 0022 phase 2: the lean files' baked surface detail and its sampler. */
+        if (window->scene_runtime->lean_detail_texture != NULL) {
+            SDL_ReleaseGPUTexture(device, window->scene_runtime->lean_detail_texture);
+        }
+        if (window->scene_runtime->lean_detail_sampler != NULL) {
+            SDL_ReleaseGPUSampler(device, window->scene_runtime->lean_detail_sampler);
         }
         /* RFC 0014: the clipped passes' pipelines and a second view's own maps. */
         btbh_gpu_scene_release_pipeline_array(

@@ -2185,9 +2185,8 @@ enum {
      * - What they keep: the material (albedo, normal map, ORM, the alpha cut-off, emission and the instance light
      *   factor), the unlit modes (unlit 2's sun shadow included), the dig mask, the sun (diffuse and GGX; its shadow
      *   through the tent's comparison taps whatever directional_shadow_filter says: SOFT and TENT draw as TENT_PCF) and
-     *   the fill (unshadowed), the BRDF lookup's multiscatter, an ambient from the first four irradiance_sh
-     *   coefficients (diffuse only, with image-based lighting on; ambient_color otherwise, as before), the RIM,
-     *   SHATTER, DISSOLVE and SOFT_PARTICLE surfaces, and ICE as a flat lift (its albedo times 1 plus
+     *   the fill (unshadowed), the BRDF lookup's multiscatter, the RIM, SHATTER, DISSOLVE and SOFT_PARTICLE surfaces,
+     *   and ICE as a flat lift (its albedo times 1 plus
      *   surface_parameters0.z, clamped at 1, its roughness surface_parameters1.z, not scaled by the batch's factor;
      *   where they are 0, ICE's defaults: a 0.5 lift and 0.06; its occlusion the batch's; no plates or cracks, and a
      *   flat normal). _lean_spot draws the spot's
@@ -2195,13 +2194,32 @@ enum {
      *   the spot's own map shadows, through comparison taps, without the occluder's distance test
      *   (spot_occluder_shadow_reach only needs to be above 0), the sun's light alone with
      *   BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY, every light without it; the spot light itself isn't drawn.
+     * - The lean look (RFC 0022 phase 2, since 0.25.0, the look Be The Bullet Hell v2 picked on its phone; 0.24.0 drew
+     *   an L1 ambient alone, dry, without the patterns), in all three files:
+     *   - with image-based lighting on, the full shaders' ambient from all nine irradiance_sh coefficients (diffuse),
+     *     and a reflection from the first four at the reflected view, times the specular occlusion (no procedural sky:
+     *     the full shaders blend it in by the roughness); ambient_color with it off, as before;
+     *   - the surface wetness (surface_wetness: the ground and paving darker and glossy in puddles, the facades' steep
+     *     faces darker and semi-gloss), as the full shaders;
+     *   - the surface detail patterns' albedo (ground, grass, facade, paving, glass, the facade's weather), from an
+     *     array the renderer bakes from the full shaders' own pattern functions (production_detail_bake.frag), sampled
+     *     trilinear: grain, stains, slabs, joints, panes and frames, fading with distance as the full shaders' do. The
+     *     paving's tile (8 x 8 cells) is varied block by block, its slabs mirrored or moved by whole slabs, so it
+     *     doesn't repeat as a grid; its joints are the full shaders'.
+     *   The bake: 3 layers of 512 x 512 RGBA8 with their mips, 4,194,300 bytes of video memory per window runtime that
+     *   draws lean (a render into a target has its own), drawn on the GPU (30 draws, waited for) by the runtime's first
+     *   lean pipeline: the first lean frame's or a lean prewarm's, so prewarm the lean tier at load to bake there.
+     *   Measured: 2-14 ms on an RTX 3070 Ti with the driver's pipeline cache warm, 65-115 ms cold (most of it the
+     *   pipeline's compile), and 254-289 ms on v2's Adreno 650 (Round 7). The first bake in a process says on stdout
+     *   what it baked (layers, size, bytes, milliseconds). It is released with the scene. A host that never sets the
+     *   flag bakes nothing, makes no bake pipeline and opens no bake shader.
      * - What they draw without (the batch degrades, it never falls back): world detail and its tables, the surface
-     *   detail patterns, wetness, rain, cloud shadows, the cover (a covered batch draws uncovered), the other
-     *   surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and GLITTER_STATIC as SURFACE_NONE, each with its own material),
-     *   the street lamps and point lights (and the dark scene's spot term on unlit surfaces), the spot light, the
-     *   fill's, the omni and the particles' shadows on surfaces, the sky's reflection and the SH reflection. _lean
-     *   draws no spot shadow (with the sun's shadow on, a caster casts into the sun's map). A REFRACT batch isn't
-     *   drawn, and the refraction copy isn't made.
+     *   detail's bump, the rain's ripples, the glass's lit windows and the lamp lens's glow at night, cloud shadows,
+     *   the cover (a covered batch draws uncovered), the other surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and
+     *   GLITTER_STATIC as SURFACE_NONE, each with its own material), the street lamps and point lights (and the dark
+     *   scene's spot term on unlit surfaces), the spot light, the fill's, the omni and the particles' shadows on
+     *   surfaces, and the sky's sharp reflection. _lean draws no spot shadow (with the sun's shadow on, a caster casts
+     *   into the sun's map). A REFRACT batch isn't drawn, and the refraction copy isn't made.
      * - Unlit transparent batches (production_model_unlit.frag), lit particles and the volumes draw as before.
      * - Every call that takes a post takes it: presents, views, renders into targets, and the prewarms, which then make
      *   the lean pipelines in place of the full ones (a prewarm without it makes the full ones, as before). A lean
@@ -2213,8 +2231,9 @@ enum {
      * - With the radiance cascades on (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF), the present, the present of
      *   views (btbh_gpu_window_scene_present_views), a render into a target and the prewarms fail with
      *   BTBH_GPU_INVALID_ARGUMENT: the lean files have no cascades variant.
-     * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag): a frame
-     *   with the flag without the one it draws with fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a
+     * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag), and,
+     *   until the window's runtime has baked, production_detail_bake.frag (since 0.25.0) and production_post.vert
+     *   there: a frame with the flag without one fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a
      *   prewarm. The file is looked for again by each frame until it is there. No full lit scene shader is read in a
      *   lean frame.
      * - The cost log's line for a lean frame (BTBH_GPU_COST_LOG: its frame, pass frame or render into a target) ends

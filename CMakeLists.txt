@@ -358,6 +358,10 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_lean.frag|fragment"
         "production_model_lean_unshadowed.frag|fragment"
         "production_model_lean_spot.frag|fragment"
+        # The lean look (RFC 0022 phase 2, since 0.25.0): the procedural surface detail's bake into the lean files'
+        # array, drawn with production_post.vert into each layer and level the first time a lean frame or prewarm
+        # makes a lean pipeline.
+        "production_detail_bake.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -385,6 +389,9 @@ if(BTBH_BUILD_GPU_SPIKE)
             shadercross
             "${_shader_source}"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_surface.hlsli"
+            # (Since 0.25.0: the slab and pane functions, moved verbatim out of production_model.frag.hlsl, which the
+            # surface detail's bake shares.)
+            "${BTBH_RENDERER_ROOT}/shaders/gpu/production_surface_detail.hlsli"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_dig_mask.hlsli"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_world_detail.hlsli"
             # RFC 0020 (since 0.18.0): the cover and still ice, which the scene fragment shaders include.

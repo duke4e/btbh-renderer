@@ -687,6 +687,9 @@ uint8_t btbh_gpu_scene_lean_set(
    pipeline sets (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS), a bit each: 1 the window's frame, 2 its renders into a target
    (the aside runtime), 4 a kept target view's. 0 for a window that never drew or prewarmed a lean frame. */
 uint32_t btbh_gpu_scene_lean_pipeline_runtimes(const BTBHGPUWindow *window);
+/* RFC 0022 phase 2 (since 0.25.0), test-only (btbh_gpu_scene.c): the scene runtimes of the window that hold the lean
+   files' baked surface detail, the same bits. 0 for a window that never made a lean pipeline. */
+uint32_t btbh_gpu_scene_lean_detail_runtimes(const BTBHGPUWindow *window);
 
 /* RFC 0016 (btbh_gpu_scene.c): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS can't be prepassed, or NULL
    (also NULL for a batch without the bit): drawn in the transparent or refraction pass, depth_compare other than LESS,
