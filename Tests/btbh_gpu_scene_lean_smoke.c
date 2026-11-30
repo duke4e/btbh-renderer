@@ -1348,15 +1348,15 @@ static void check_spot_share(BTBHGPUDevice *device) {
 }
 
 /* Two views of `scene`, the window's left and right halves (x below or above 80 of its 160 pixels), each with its own
-   lighting (`lightings`). */
-static void halves(const LeanScene *scene, const BTBHGPUSceneLighting lightings[2], BTBHGPUSceneView views[2]) {
+   lighting (`lightings`; NULL: the view takes the call's). */
+static void halves(const LeanScene *scene, const BTBHGPUSceneLighting *const lightings[2], BTBHGPUSceneView views[2]) {
     memset(views, 0, 2u * sizeof(BTBHGPUSceneView));
     for (uint32_t index = 0u; index < 2u; ++index) {
         memcpy(views[index].view_projection, scene->camera.view_projection, sizeof(views[index].view_projection));
         memcpy(views[index].right, scene->camera.right, sizeof(views[index].right));
         memcpy(views[index].up, scene->camera.up, sizeof(views[index].up));
         memcpy(views[index].position, scene->camera.position, sizeof(views[index].position));
-        views[index].lighting = &lightings[index];
+        views[index].lighting = lightings[index];
     }
     views[0].clip[0] = -1.0f;
     views[0].clip[2] = (float)(WINDOW_WIDTH / 2u);
@@ -1365,7 +1365,8 @@ static void halves(const LeanScene *scene, const BTBHGPUSceneLighting lightings[
 }
 
 /* Those views presented lean at the window's size (the call's lighting the scene's), copied out and read back. */
-static uint8_t *views_picture(SmokeWindow *smoke, const LeanScene *scene, const BTBHGPUSceneLighting lightings[2]) {
+static uint8_t *views_picture(SmokeWindow *smoke, const LeanScene *scene,
+    const BTBHGPUSceneLighting *const lightings[2]) {
     BTBHGPUSceneView views[2];
     halves(scene, lightings, views);
     BTBHGPUScenePost post = scene->post;
@@ -1419,7 +1420,9 @@ static void expect_same_frame(const char *what, const uint8_t *a, const uint8_t 
    - the call's share 0.8, the views' 0: _lean_unshadowed (no _lean_spot made), the spot-off frame;
    - the call's 0, the views' 0.8 (the delta review's case): _lean_spot, apart from the spot-off frame;
    - the call's 0, view 0's 0.8, view 1's 0: _lean_spot; view 1's half the spot-off frame's (its share 0 in the
-     shader), view 0's apart;
+     shader), view 0's apart (both halves of the views' 0.8 frame are apart from it);
+   - on a window of its own, view 0 without a lighting of its own (the call's 0.8), view 1's own 0: _lean_spot drawn
+     (the lazy creation log), view 0's half the views' 0.8 frame's, view 1's the spot-off frame's;
    - a lean prewarm of views with the call's 0 and the views' 0.8 covers that frame: a fresh window makes nothing
      after it. */
 static void check_views_share(BTBHGPUDevice *device) {
@@ -1434,14 +1437,14 @@ static void check_views_share(BTBHGPUDevice *device) {
     none.spot_occluder_shadow_strength = 0.0f;
     BTBHGPUSceneLighting kaiju = on.lighting;
     kaiju.spot_occluder_shadow_strength = 0.8f;
-    const BTBHGPUSceneLighting off_views[2] = {off.lighting, off.lighting};
+    const BTBHGPUSceneLighting *const off_views[2] = {&off.lighting, &off.lighting};
     uint8_t *spot_off = views_picture(&own, &off, off_views);
     static LazyPipelines drained;
     lazy_take(own.window, &drained);
     /* The call's share on, the views' off. */
     LeanScene call_on = on;
     call_on.lighting = kaiju;
-    const BTBHGPUSceneLighting views_off[2] = {none, none};
+    const BTBHGPUSceneLighting *const views_off[2] = {&none, &none};
     uint8_t *reverse = views_picture(&own, &call_on, views_off);
     static LazyPipelines lazy;
     lazy_take(own.window, &lazy);
@@ -1452,14 +1455,17 @@ static void check_views_share(BTBHGPUDevice *device) {
     /* The call's share off, the views' on. */
     LeanScene call_off = on;
     call_off.lighting = none;
-    const BTBHGPUSceneLighting views_on[2] = {kaiju, kaiju};
+    const BTBHGPUSceneLighting *const views_on[2] = {&kaiju, &kaiju};
     uint8_t *own_share = views_picture(&own, &call_off, views_on);
     expect_drawn_with(own.window, "views: the call's share 0, the views' 0.8", "production_model_lean_spot.frag");
-    const uint32_t own_apart = half_apart(own_share, spot_off, false) + half_apart(own_share, spot_off, true);
-    printf("views: the call's share 0, the views' 0.8: %u texels apart from the spot off\n", own_apart);
-    assert(own_apart > 0u);
+    const uint32_t own_left = half_apart(own_share, spot_off, false);
+    const uint32_t own_right = half_apart(own_share, spot_off, true);
+    printf("views: the call's share 0, the views' 0.8: %u texels apart from the spot off (the left half %u, the right "
+        "half %u)\n", own_left + own_right, own_left, own_right);
+    /* (The kaiju's shadow falls in both halves: a half that matches the spot-off frame below took no share.) */
+    assert(own_left > 0u && own_right > 0u);
     /* One view with the share, one without: the shader draws none in the second. */
-    const BTBHGPUSceneLighting mixed_views[2] = {kaiju, none};
+    const BTBHGPUSceneLighting *const mixed_views[2] = {&kaiju, &none};
     uint8_t *mixed = views_picture(&own, &call_off, mixed_views);
     lazy_take(own.window, &lazy);
     const uint32_t left_apart = half_apart(mixed, spot_off, false);
@@ -1468,11 +1474,36 @@ static void check_views_share(BTBHGPUDevice *device) {
     printf("views: view 0's share 0.8, view 1's 0: the left half %u texels apart from the spot off (%u from both "
         "views' share), the right half %u; %u pipelines made\n", left_apart, left_own, right_apart, lazy.count);
     assert(left_apart > 0u && left_own == 0u && right_apart == 0u);
-    free(spot_off);
     free(reverse);
-    free(own_share);
     free(mixed);
     close_window(&own);
+    /* A view on the call's lighting (its share 0.8) beside a view whose own share is 0, on a window of its own: the
+       first view's lighting is the call's, so the frame draws _lean_spot, the shadow in the first half alone. */
+    SmokeWindow call_view = open_window(device, "BTBH lean smoke: a view on the call's lighting");
+    btbh_gpu_window_set_lazy_creation_log_enabled(call_view.window, 1u);
+    LeanScene view_off;
+    LeanScene view_on;
+    spot_scene(&call_view, false, false, &view_off, &caster);
+    spot_scene(&call_view, true, false, &view_on, &caster);
+    view_on.lighting = kaiju;
+    const BTBHGPUSceneLighting *const view_off_lightings[2] = {&view_off.lighting, &view_off.lighting};
+    uint8_t *call_view_off = views_picture(&call_view, &view_off, view_off_lightings);
+    lazy_take(call_view.window, &drained);
+    const BTBHGPUSceneLighting *const call_and_none[2] = {NULL, &none};
+    uint8_t *on_call = views_picture(&call_view, &view_on, call_and_none);
+    expect_drawn_with(call_view.window, "views: view 0 on the call's share 0.8, view 1's own 0",
+        "production_model_lean_spot.frag");
+    const uint32_t call_left = half_apart(on_call, call_view_off, false);
+    const uint32_t call_left_own = half_apart(on_call, own_share, false);
+    const uint32_t call_right = half_apart(on_call, call_view_off, true);
+    printf("views: view 0 on the call's share 0.8, view 1's own 0: the left half %u texels apart from the spot off "
+        "(%u from the views' 0.8 frame), the right half %u\n", call_left, call_left_own, call_right);
+    assert(call_left > 0u && call_left_own == 0u && call_right == 0u);
+    free(call_view_off);
+    free(on_call);
+    free(spot_off);
+    free(own_share);
+    close_window(&call_view);
     /* The views' prewarm picks as their present. */
     SmokeWindow warm = open_window(device, "BTBH lean smoke: the views' share, prewarmed");
     LeanScene warm_scene;

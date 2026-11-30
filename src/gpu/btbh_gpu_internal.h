@@ -671,9 +671,9 @@ bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneRe
    sun's shadow on, shadow_enabled[0]), 1 production_model_lean_spot.frag (the sun's off, the spot's 2D map on,
    shadow_enabled[2] and not spot_is_omni, its occluder's share able to act, spot_share: the strength and the reach
    above 0 in the call's or a view's lighting, and the opaque pass into one colour target, one_target), 2
-   production_model_lean_unshadowed.frag (every
-   other frame). The sun's off and the spot's share on into more targets takes 2 and says so on stdout, once a process,
-   naming `frame` and its `target_count` targets (`targets`, what binds them). */
+   production_model_lean_unshadowed.frag (every other frame). The sun's off and the spot's share on into more targets
+   takes 2 and says so on stdout, once a process, naming `frame` and its `target_count` targets (`targets`, what binds
+   them). */
 uint8_t btbh_gpu_scene_lean_set(
     const uint32_t shadow_enabled[3],
     bool spot_is_omni,

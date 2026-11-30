@@ -12091,12 +12091,11 @@ static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
    the sun's shadow on; production_model_lean_spot.frag with the sun's off and the spot's 2D map on (not the omni cube)
    with a share its occluder can take (`spot_share`: spot_occluder_shadow_strength and _reach above 0 in a lighting the
    frame's views draw with; the lean tier draws no spot light, so without the share the spot map would darken nothing)
-   when the opaque pass draws into one
-   colour target (`one_target`: no HBAO, SSAO, SSR or FSR 3); otherwise production_model_lean_unshadowed.frag. A frame
-   with the sun's off and the spot's share on into more colour targets draws its lit batches without the spot's shadow
-   (_lean_spot writes one target; a six-target twin would be a fourth file): decided by Be The Bullet Hell v2 (RFC
-   0022, decision 19: degrade, don't refuse), and said on stdout once a process, naming the frame (`frame`) and what
-   binds the targets (`targets`, `target_count` of them). */
+   when the opaque pass draws into one colour target (`one_target`: no HBAO, SSAO, SSR or FSR 3); otherwise
+   production_model_lean_unshadowed.frag. A frame with the sun's off and the spot's share on into more colour targets
+   draws its lit batches without the spot's shadow (_lean_spot writes one target; a six-target twin would be a fourth
+   file): decided by Be The Bullet Hell v2 (RFC 0022, decision 19: degrade, don't refuse), and said on stdout once a
+   process, naming the frame (`frame`) and what binds the targets (`targets`, `target_count` of them). */
 uint8_t btbh_gpu_scene_lean_set(
     const uint32_t shadow_enabled[3],
     bool spot_is_omni,
