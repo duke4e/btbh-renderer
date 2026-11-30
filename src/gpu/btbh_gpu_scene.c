@@ -668,6 +668,12 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one. */
     BTBHGPUSceneLeanPipelines *lean_pipelines;
+    /* DIAGNOSTIC (branch diag/lean-round7, RFC 0022's Round 7): the surface detail baked for
+       production_model_lean_spot_r7.frag (an RGBA8 2D array with its mips) and its sampler (trilinear, or 4x
+       anisotropic), made and drawn by the runtime's first pipeline with that file (btbh_gpu_scene_diag_r7_bake); NULL
+       until then, so a runtime that never draws it holds neither. Bound at slot 7 to every lean (f) batch once made. */
+    SDL_GPUTexture *diag_r7_detail;
+    SDL_GPUSampler *diag_r7_sampler;
     /* RFC 0013: the lit particles' pipelines (production_model.vert with production_particle_lit.frag, its
        _2d_shadows or its _unshadowed sibling), [0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed]
        [1 while the temporal upscaler runs][depth][cull][stencil]: always transparent with straight alpha, so their
@@ -4347,8 +4353,21 @@ static const char *const btbh_gpu_scene_diag_lean_spot_steps[BTBH_GPU_SCENE_DIAG
     "step 5 (step 3 and the surface detail's palette) and the street lamps",
 };
 
-/* (Diagnostic) BTBH_GPU_DIAG_MODEL_FS's step: 0 unset or empty, 1-6 lean_spot_r6_1 to _6, 7 any other value;
-   `value` and `length` the value and its length without the trailing whitespace. */
+/* DIAGNOSTIC (branch diag/lean-round7, RFC 0022's Round 7, not for release): BTBH_GPU_DIAG_MODEL_FS=lean_spot_r7 or
+   lean_spot_r7_aniso draws every _lean_spot pipeline with production_model_lean_spot_r7.frag beside it: Round 6's
+   step 5 with the palette replaced by the surface detail baked at load (production_model.frag.hlsl's
+   BTBH_LEAN_R7_BAKED), with _lean_spot's samplers and a baked array after them at slot 7, sampled trilinear
+   (lean_spot_r7) or with 4x anisotropic filtering (lean_spot_r7_aniso). The first pipeline made with that file in a
+   window runtime (a frame's or a prewarm's) bakes the array there (btbh_gpu_scene_diag_r7_bake), says so once on
+   stdout, and every lean (f) batch of that runtime binds it; the runtime releases it. Read as Round 6's values: its
+   "->" line names the file and the filter, its errors name a missing file (the variant's, or the bake's own shader). */
+#define BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7 7u
+#define BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7_ANISO 8u
+#define BTBH_GPU_SCENE_DIAG_LEAN_SPOT_UNKNOWN 9u
+
+/* (Diagnostic) BTBH_GPU_DIAG_MODEL_FS's step: 0 unset or empty, 1-6 lean_spot_r6_1 to _6, 7 lean_spot_r7, 8
+   lean_spot_r7_aniso, 9 any other value; `value` and `length` the value and its length without the trailing
+   whitespace. */
 static uint32_t btbh_gpu_scene_diag_lean_spot_step(const char **value, size_t *length) {
     *value = SDL_getenv("BTBH_GPU_DIAG_MODEL_FS");
     *length = 0u;
@@ -4367,7 +4386,29 @@ static uint32_t btbh_gpu_scene_diag_lean_spot_step(const char **value, size_t *l
         (*value)[sizeof(prefix) - 1u] <= (char)('0' + BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS)) {
         return (uint32_t)((*value)[sizeof(prefix) - 1u] - '0');
     }
-    return BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS + 1u;
+    static const char r7[] = "lean_spot_r7";
+    static const char r7_aniso[] = "lean_spot_r7_aniso";
+    if (trimmed == sizeof(r7) - 1u && memcmp(*value, r7, sizeof(r7) - 1u) == 0) {
+        return BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7;
+    }
+    if (trimmed == sizeof(r7_aniso) - 1u && memcmp(*value, r7_aniso, sizeof(r7_aniso) - 1u) == 0) {
+        return BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7_ANISO;
+    }
+    return BTBH_GPU_SCENE_DIAG_LEAN_SPOT_UNKNOWN;
+}
+
+/* (Diagnostic, Round 7) whether `path` is a Round 7 file's (its file name starts production_model_lean_spot_r7:
+   production_model_lean_spot_r7.frag, or a later combination of BTBH_LEAN_R7_BAKED with Round 6's parts named so),
+   whose pipelines read the baked array at slot 7. */
+static bool btbh_gpu_scene_diag_r7_named(const char *path) {
+    const char *name = path;
+    for (const char *at = path; *at != '\0'; ++at) {
+        if (*at == '/' || *at == '\\') {
+            name = at + 1;
+        }
+    }
+    static const char r7_file[] = "production_model_lean_spot_r7";
+    return strncmp(name, r7_file, sizeof(r7_file) - 1u) == 0;
 }
 
 /* (Diagnostic) `path`, production_model_lean_spot.frag's, becomes its Round 6 variant's beside it when
@@ -4387,30 +4428,57 @@ static void btbh_gpu_scene_diag_lean_spot(char path[BTBH_GPU_SCENE_PATH_CAPACITY
     filename[0] = '\0';
     candidate[0] = '\0';
     bool found = false;
+    const bool r7 = step == BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7 || step == BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7_ANISO;
     if (step <= BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS) {
         (void)snprintf(filename, sizeof(filename), "production_model_lean_spot_r6_%u.frag.%s", (unsigned)step,
             extension);
         found = btbh_gpu_scene_sibling_path(path, filename, candidate) && SDL_GetPathInfo(candidate, NULL);
+    } else if (r7) {
+        /* (Round 7: the variant, then the bake's own shaders, beside it.) */
+        char bake[BTBH_GPU_SCENE_PATH_CAPACITY];
+        (void)snprintf(filename, sizeof(filename), "production_model_lean_spot_r7.frag.%s", extension);
+        found = btbh_gpu_scene_sibling_path(path, filename, candidate) && SDL_GetPathInfo(candidate, NULL);
+        if (found) {
+            (void)snprintf(filename, sizeof(filename), "production_detail_bake.frag.%s", extension);
+            found = btbh_gpu_scene_sibling_path(path, filename, bake) && SDL_GetPathInfo(bake, NULL);
+        }
+        if (found) {
+            (void)snprintf(filename, sizeof(filename), "production_post.vert.%s", extension);
+            found = btbh_gpu_scene_sibling_path(path, filename, bake) && SDL_GetPathInfo(bake, NULL);
+        }
     }
     const int state = 1 + 2 * (int)step + (found ? 1 : 0);
     if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 16 &&
         SDL_AddAtomicInt(&said_count, 1) < 16) {
-        if (step > BTBH_GPU_SCENE_DIAG_LEAN_SPOT_STEPS) {
+        if (step == BTBH_GPU_SCENE_DIAG_LEAN_SPOT_UNKNOWN) {
             (void)fprintf(
                 stdout,
-                "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: no such variant (lean_spot_r6_1 to lean_spot_r6_6; diagnostic "
-                "build, branch diag/lean-round6); production_model_lean_spot.frag draws as it is\n",
+                "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: no such variant (lean_spot_r6_1 to lean_spot_r6_6, lean_spot_r7, "
+                "lean_spot_r7_aniso; diagnostic build, branch diag/lean-round7); production_model_lean_spot.frag "
+                "draws as it is\n",
                 (int)(length < 32u ? length : 32u),
                 value
             );
         } else if (!found) {
             (void)fprintf(
                 stdout,
-                "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: %s is missing (build the shaders from diag/lean-round6); "
+                "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: %s is missing (build the shaders from diag/lean-round%s); "
                 "production_model_lean_spot.frag draws as it is\n",
                 (int)(length < 32u ? length : 32u),
                 value,
-                filename
+                filename,
+                r7 ? "7" : "6"
+            );
+        } else if (r7) {
+            (void)fprintf(
+                stdout,
+                "BTBH_GPU_DIAG_MODEL_FS=%.*s: production_model_lean_spot.frag -> %s (Round 7: step 5 with the palette "
+                "replaced by the surface detail baked at load, sampled %s; diagnostic build, branch "
+                "diag/lean-round7)\n",
+                (int)(length < 32u ? length : 32u),
+                value,
+                candidate,
+                step == BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7_ANISO ? "with 4x anisotropic filtering" : "trilinear"
             );
         } else {
             (void)fprintf(
@@ -4438,7 +4506,21 @@ static void btbh_gpu_scene_diag_lean_spot_uncovered(uint32_t lean_set) {
     static SDL_AtomicInt said;
     const char *value = NULL;
     size_t length = 0u;
-    if (btbh_gpu_scene_diag_lean_spot_step(&value, &length) == 0u || !SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+    const uint32_t step = btbh_gpu_scene_diag_lean_spot_step(&value, &length);
+    if (step == 0u || !SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        return;
+    }
+    if (step == BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7 || step == BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7_ANISO) {
+        (void)fprintf(
+            stdout,
+            "BTBH_GPU_DIAG_MODEL_FS=%.*s: error: a lean frame draws its lit batches with %s, which no Round 7 variant "
+            "replaces (only production_model_lean_spot.frag's are; diagnostic build, branch diag/lean-round7): it "
+            "draws as it is, without the baked detail (said once)\n",
+            (int)(length < 32u ? length : 32u),
+            value,
+            btbh_gpu_scene_lean_file_name(lean_set)
+        );
+        (void)fflush(stdout);
         return;
     }
     (void)fprintf(
@@ -4479,6 +4561,188 @@ static bool btbh_gpu_scene_lean_fragment_shader_path(
     } else {
         btbh_gpu_scene_diag_lean_spot_uncovered(lean_set);
     }
+    return true;
+}
+
+/* DIAGNOSTIC (branch diag/lean-round7, RFC 0022's Round 7, not for release): the surface detail's array for
+   production_model_lean_spot_r7.frag (production_model.frag.hlsl's btbh_r7_baked_detail reads it): three layers of
+   512 x 512 RGBA8 (0 the cells and panes, 1 the paving's coefficients, 2 the broad stains), ten levels each, every
+   level of every layer drawn by production_detail_bake.frag (with production_post.vert's triangle; both beside
+   `fragment_shader_path`, the r7 file) in a command buffer of its own that it waits for, and its sampler,
+   repeat-wrapped, trilinear or (lean_spot_r7_aniso) 4x anisotropic. Once a runtime, by its first pipeline with the r7
+   file (a frame's or a prewarm's). Says one line on stdout: the layers, size, levels, bytes and time taken (the
+   shaders, pipeline, array and sampler made; the GPU's draws waited for). False with the report set when one can't
+   be made (the frame or prewarm then fails). */
+#define BTBH_GPU_SCENE_DIAG_R7_SIZE 512u
+#define BTBH_GPU_SCENE_DIAG_R7_LAYERS 3u
+#define BTBH_GPU_SCENE_DIAG_R7_LEVELS 10u
+
+static bool btbh_gpu_scene_diag_r7_bake(
+    BTBHGPUWindow *window,
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    if (runtime->diag_r7_detail != NULL) {
+        return true;
+    }
+    const char *value = NULL;
+    size_t length = 0u;
+    const bool aniso = btbh_gpu_scene_diag_lean_spot_step(&value, &length) == BTBH_GPU_SCENE_DIAG_LEAN_SPOT_R7_ANISO;
+    if (value == NULL) {
+        value = "";
+    }
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint64_t started_ticks = SDL_GetTicksNS();
+    const char *extension = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
+    char vertex_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    char bake_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    char filename[64];
+    (void)snprintf(filename, sizeof(filename), "production_post.vert.%s", extension);
+    const bool vertex_named = btbh_gpu_scene_sibling_path(fragment_shader_path, filename, vertex_path);
+    (void)snprintf(filename, sizeof(filename), "production_detail_bake.frag.%s", extension);
+    if (!vertex_named || !btbh_gpu_scene_sibling_path(fragment_shader_path, filename, bake_path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "The surface detail bake's shader path is too long");
+        return false;
+    }
+    const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
+    const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
+    SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(
+        device, vertex_path, entrypoint, format, SDL_GPU_SHADERSTAGE_VERTEX, 0u, 0u, 0u, report);
+    if (vertex_shader == NULL) {
+        return false;
+    }
+    /* (The fragment stage: its block, the layer, the level's size and the points a texel averages.) */
+    SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(
+        device, bake_path, entrypoint, format, SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, 0u, 1u, report);
+    if (fragment_shader == NULL) {
+        SDL_ReleaseGPUShader(device, vertex_shader);
+        return false;
+    }
+    SDL_GPUColorTargetDescription color_target;
+    SDL_GPUGraphicsPipelineCreateInfo pipeline_info;
+    SDL_zero(color_target);
+    SDL_zero(pipeline_info);
+    color_target.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    pipeline_info.vertex_shader = vertex_shader;
+    pipeline_info.fragment_shader = fragment_shader;
+    pipeline_info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pipeline_info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pipeline_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pipeline_info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pipeline_info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    pipeline_info.target_info.color_target_descriptions = &color_target;
+    pipeline_info.target_info.num_color_targets = 1u;
+    pipeline_info.target_info.has_depth_stencil_target = false;
+    SDL_GPUGraphicsPipeline *pipeline = btbh_gpu_create_graphics_pipeline(device, &pipeline_info);
+    SDL_ReleaseGPUShader(device, fragment_shader);
+    SDL_ReleaseGPUShader(device, vertex_shader);
+    if (pipeline == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
+    }
+    SDL_GPUTextureCreateInfo texture_info;
+    SDL_zero(texture_info);
+    texture_info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+    texture_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    texture_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    texture_info.width = BTBH_GPU_SCENE_DIAG_R7_SIZE;
+    texture_info.height = BTBH_GPU_SCENE_DIAG_R7_SIZE;
+    texture_info.layer_count_or_depth = BTBH_GPU_SCENE_DIAG_R7_LAYERS;
+    texture_info.num_levels = BTBH_GPU_SCENE_DIAG_R7_LEVELS;
+    texture_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture *texture = SDL_CreateGPUTexture(device, &texture_info);
+    SDL_GPUSamplerCreateInfo sampler_info;
+    SDL_zero(sampler_info);
+    sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
+    sampler_info.mag_filter = SDL_GPU_FILTER_LINEAR;
+    sampler_info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    sampler_info.min_lod = 0.0f;
+    sampler_info.max_lod = (float)(BTBH_GPU_SCENE_DIAG_R7_LEVELS - 1u);
+    sampler_info.enable_anisotropy = aniso;
+    sampler_info.max_anisotropy = aniso ? 4.0f : 1.0f;
+    SDL_GPUSampler *sampler = texture != NULL ? SDL_CreateGPUSampler(device, &sampler_info) : NULL;
+    if (texture == NULL || sampler == NULL) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        if (texture != NULL) {
+            SDL_ReleaseGPUTexture(device, texture);
+        }
+        SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
+        return false;
+    }
+    const uint64_t made_ticks = SDL_GetTicksNS();
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    bool drawn = command != NULL;
+    uint64_t bytes = 0u;
+    for (uint32_t layer = 0u; drawn && layer < BTBH_GPU_SCENE_DIAG_R7_LAYERS; ++layer) {
+        for (uint32_t level = 0u; drawn && level < BTBH_GPU_SCENE_DIAG_R7_LEVELS; ++level) {
+            const uint32_t size = BTBH_GPU_SCENE_DIAG_R7_SIZE >> level;
+            bytes += (uint64_t)size * size * 4u;
+            SDL_GPUColorTargetInfo target;
+            SDL_zero(target);
+            target.texture = texture;
+            target.mip_level = level;
+            target.layer_or_depth_plane = layer;
+            target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+            target.store_op = SDL_GPU_STOREOP_STORE;
+            target.cycle = false;
+            SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &target, 1u, NULL);
+            if (pass == NULL) {
+                drawn = false;
+                break;
+            }
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            const SDL_GPUViewport viewport = {0.0f, 0.0f, (float)size, (float)size, 0.0f, 1.0f};
+            SDL_SetGPUViewport(pass, &viewport);
+            /* bake_controls (the layer, the level's size, 4 x 4 points a texel but 1 at level 0) and detail_parameters
+               (z 1: btbh_glass_pane's pane a unit). */
+            const float controls[8] = {
+                (float)layer, (float)size, level == 0u ? 1.0f : 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+            };
+            SDL_PushGPUFragmentUniformData(command, 0u, controls, (uint32_t)sizeof(controls));
+            SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+            SDL_EndGPURenderPass(pass);
+        }
+    }
+    SDL_GPUFence *fence = command != NULL ? SDL_SubmitGPUCommandBufferAndAcquireFence(command) : NULL;
+    drawn = drawn && fence != NULL && SDL_WaitForGPUFences(device, true, &fence, 1u);
+    if (fence != NULL) {
+        SDL_ReleaseGPUFence(device, fence);
+    }
+    SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
+    if (!drawn) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        SDL_ReleaseGPUSampler(device, sampler);
+        SDL_ReleaseGPUTexture(device, texture);
+        return false;
+    }
+    const uint64_t done_ticks = SDL_GetTicksNS();
+    runtime->diag_r7_detail = texture;
+    runtime->diag_r7_sampler = sampler;
+    (void)fprintf(
+        stdout,
+        "BTBH_GPU_DIAG_MODEL_FS=%.*s: baked the surface detail: %u layers of %u x %u RGBA8, %u mips each, %llu bytes "
+        "(%.2f MB), in %.2f ms (shaders, pipeline, array and sampler %.2f ms; the GPU's %u draws, waited for, %.2f "
+        "ms); sampled %s (diagnostic build, branch diag/lean-round7)\n",
+        (int)(length < 32u ? length : 32u),
+        value,
+        (unsigned)BTBH_GPU_SCENE_DIAG_R7_LAYERS,
+        (unsigned)BTBH_GPU_SCENE_DIAG_R7_SIZE,
+        (unsigned)BTBH_GPU_SCENE_DIAG_R7_SIZE,
+        (unsigned)BTBH_GPU_SCENE_DIAG_R7_LEVELS,
+        (unsigned long long)bytes,
+        (double)bytes / 1000000.0,
+        (double)(done_ticks - started_ticks) / 1000000.0,
+        (double)(made_ticks - started_ticks) / 1000000.0,
+        (unsigned)(BTBH_GPU_SCENE_DIAG_R7_LAYERS * BTBH_GPU_SCENE_DIAG_R7_LEVELS),
+        (double)(done_ticks - made_ticks) / 1000000.0,
+        aniso ? "with 4x anisotropic filtering" : "trilinear"
+    );
+    (void)fflush(stdout);
     return true;
 }
 
@@ -4839,6 +5103,14 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             )) {
         return false;
     }
+    /* DIAGNOSTIC (branch diag/lean-round7): a _lean_spot pipeline made with production_model_lean_spot_r7.frag reads
+       the baked surface detail at slot 7, after _lean_spot's seven: baked here, once a runtime, by the first such
+       pipeline. */
+    const bool diag_r7 = lean && lean_set == BTBH_GPU_SCENE_LEAN_SPOT &&
+        btbh_gpu_scene_diag_r7_named(variant_fragment_shader_path);
+    if (diag_r7 && !btbh_gpu_scene_diag_r7_bake(window, variant_fragment_shader_path, project_format, report)) {
+        return false;
+    }
     const char *selected_fragment_shader_path =
         variant_fragment_shader_path;
     char fast_unlit_fragment_shader_path[
@@ -4928,8 +5200,9 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         fast_unlit
             ? (volumes ? 8u : 3u)
             : (lean
-                /* (RFC 0022: the lean files' own list, btbh_gpu_scene_lean_sampler_count.) */
-                ? btbh_gpu_scene_lean_sampler_count(lean_set)
+                /* (RFC 0022: the lean files' own list, btbh_gpu_scene_lean_sampler_count. Diagnostic: Round 7's array
+                   after it.) */
+                ? btbh_gpu_scene_lean_sampler_count(lean_set) + (diag_r7 ? 1u : 0u)
                 : (shadows_active
                     ? (omni_shadows_active ? 16u : 15u)
                     : 10u)),
@@ -17745,6 +18018,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     const BTBHGPUSdfTerrainMaskBinding *dig = &runtime->dig_bindings[batch_index];
                     samplers[material_sampler_count] = btbh_gpu_scene_dig_sampler(runtime, dig);
                     uint32_t bound_sampler_count = material_sampler_count + 1u;
+                    if (batch_lean && setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_SPOT &&
+                        runtime->diag_r7_detail != NULL) {
+                        /* DIAGNOSTIC (branch diag/lean-round7): the baked surface detail after the dig mask, at slot 7
+                           (production_model_lean_spot_r7.frag's; a _lean_spot pipeline made without it ignores it). */
+                        samplers[bound_sampler_count].texture = runtime->diag_r7_detail;
+                        samplers[bound_sampler_count].sampler = runtime->diag_r7_sampler;
+                        bound_sampler_count += 1u;
+                    }
                     BTBHGPUSceneBatchExtensionUniforms extension_uniforms;
                     btbh_gpu_scene_dig_uniforms(dig, &extension_uniforms.dig_mask);
                     btbh_gpu_world_detail_pack(
@@ -21736,6 +22017,13 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
         }
         if (window->scene_runtime->particle_transmittance_texture != NULL) {
             SDL_ReleaseGPUTexture(device, window->scene_runtime->particle_transmittance_texture);
+        }
+        /* DIAGNOSTIC (branch diag/lean-round7): Round 7's baked surface detail and its sampler. */
+        if (window->scene_runtime->diag_r7_detail != NULL) {
+            SDL_ReleaseGPUTexture(device, window->scene_runtime->diag_r7_detail);
+        }
+        if (window->scene_runtime->diag_r7_sampler != NULL) {
+            SDL_ReleaseGPUSampler(device, window->scene_runtime->diag_r7_sampler);
         }
         /* RFC 0014: the clipped passes' pipelines and a second view's own maps. */
         btbh_gpu_scene_release_pipeline_array(
