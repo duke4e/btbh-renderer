@@ -1,9 +1,9 @@
 /* A lost swapchain surface (0.24.1). Android destroys a window's surface when the app goes to the background, and SDL
  * 3.4.2's Vulkan backend can then fail every later swapchain acquire; the renderer skips such a frame (OK, and
  * btbh_gpu_window_frame_skipped says so; present_clear's report too) and, at the next frame's start, releases the
- * window from the GPU device and claims it again, which makes a new surface, and gives the new swapchain what the window
- * had set. This PC can't lose a surface: the test hook
- * btbh_gpu_window_set_surface_lost_test makes an acquire fail with Vulkan's VK_ERROR_SURFACE_LOST_KHR message instead.
+ * window from the GPU device and claims it again, which makes a new surface, and gives the new swapchain what the
+ * window had set. This PC can't lose a surface: the test hook btbh_gpu_window_set_surface_lost_test makes an acquire
+ * fail with Vulkan's VK_ERROR_SURFACE_LOST_KHR message instead.
  * What follows is real: SDL releases the desktop window and claims it again mid-run, and the frames after it draw.
  * - Two shown windows, the same frames on each (a moving camera, FSR 3, simulated HDR10, whose output the test reads
  *   back), IMMEDIATE where the window has it, 2 frames in flight. The second one's surface is lost at frame 2 of 6:

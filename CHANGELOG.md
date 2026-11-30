@@ -22,13 +22,14 @@ struct changed size:** a host built against 0.24.0's header stays memory-safe wi
 (the window report's new field sits in a byte that was reserved).
 
 The renderer's checks on the branch (Windows, Vulkan, RTX 3070 Ti): `check.ps1` 64/64 with the new
-`btbh_gpu_surface_lost_smoke`, the Swift suite 306 tests (2 skipped, 0 failures), clang 19 `-Werror` natively and as
-`__APPLE__` on the three C files touched, and identity against 0.16.0's build in four modes: 421 images a mode, 0 px
-different, 0 run-verify mismatches. The same holds through `present_views` with one view and with the cost log and its
-pass frames on; the views smoke passes in the four modes. The shaders are 0.24.0's: 336 of 339 outputs byte for byte,
-and the other three are FSR 3's MSL files that differ between any two builds. An independent review found one high
-issue, in the smoke (fixed), one medium (fixed: skipped frames of a minimized window now let SDL clean up), five low
-(four fixed; the Android pause race documented) and nits. Not run: Android, a real lost surface, Metal.
+`btbh_gpu_surface_lost_smoke` and `btbh_gpu_contract_test`'s asserts on the reports' 0.24.0 sizes, the Swift suite 306
+tests (2 skipped, 0 failures), clang 19 `-Werror` natively and as `__APPLE__` on the four C files touched, and identity
+against 0.16.0's build in four modes: 421 images a mode, 0 px different, 0 run-verify mismatches. The same holds
+through `present_views` with one view and with the cost log and its pass frames on; the views smoke passes in the four
+modes. The shaders are 0.24.0's: 336 of 339 outputs byte for byte, and the other three are FSR 3's MSL files that differ
+between any two builds. An independent review found one high issue, in the smoke (fixed), one medium (fixed: skipped
+frames of a minimized window now let SDL clean up), five low (four fixed; the Android pause race documented) and nits.
+Not run: Android, a real lost surface, Metal.
 
 ### A lost swapchain surface (Be The Bullet Hell v2, Android)
 
