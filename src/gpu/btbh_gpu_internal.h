@@ -197,7 +197,9 @@ struct BTBHGPUDevice {
        detail and its sampler, one for the device: baked by the first scene runtime that makes a lean pipeline, shared
        by every runtime that draws lean (a window's, its render into a target's, its target views'), each counted in
        lean_detail_users while it holds it; released with the last one (btbh_gpu_window_release_scene) or by the
-       device's shutdown. NULL until then. */
+       device's shutdown. NULL until then. Neither the pointers nor the count is atomic or locked: the renderer presents
+       a device's windows from one thread. A frame thread (RFC 0015) that bakes, takes or gives it back must do so
+       under a lock of the device's. */
     SDL_GPUTexture *lean_detail_texture;
     SDL_GPUSampler *lean_detail_sampler;
     uint32_t lean_detail_users;

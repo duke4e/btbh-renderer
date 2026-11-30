@@ -72,8 +72,10 @@ typedef struct BTBHGPUSceneShaderCheck {
        btbh_gpu_scene_check_cover_shaders). */
     bool has_cover;
     /* RFC 0022 phase 2 (since 0.25.0): a lean file samples the baked surface detail
-       (btbh_gpu_scene_check_lean_shader). */
+       (btbh_gpu_scene_check_lean_shader); and the module names anything at all (SPIR-V: has_names false for one
+       stripped of its debug names, which the names' checks then can't read). */
     bool has_lean_detail;
+    bool has_names;
 } BTBHGPUSceneShaderCheck;
 
 typedef enum BTBHGPUSceneStencilVariant {
@@ -8864,6 +8866,35 @@ static bool btbh_gpu_scene_spirv_has_clip_distance(const uint8_t *bytes, size_t 
     return false;
 }
 
+/* RFC 0022 phase 2 (since 0.25.0): whether a SPIR-V module names anything at all (an OpName or OpMemberName): a module
+   stripped of its debug names (spirv-opt --strip-debug, say) names nothing, so the names' checks can't tell what it
+   samples. */
+static bool btbh_gpu_scene_spirv_has_names(const uint8_t *bytes, size_t byte_count) {
+    const size_t word_count = byte_count / 4u;
+    uint32_t word = 0u;
+    if (word_count < 5u) {
+        return false;
+    }
+    (void)memcpy(&word, bytes, sizeof(word));
+    if (word != 0x07230203u) {
+        return false;
+    }
+    size_t index = 5u;
+    while (index < word_count) {
+        (void)memcpy(&word, bytes + index * 4u, sizeof(word));
+        const uint32_t length = word >> 16u;
+        const uint32_t opcode = word & 0xffffu;
+        if (opcode == 5u || opcode == 6u) {
+            return true;
+        }
+        if (length == 0u) {
+            return false;
+        }
+        index += length;
+    }
+    return false;
+}
+
 /* What a scene fragment shader file names (btbh_gpu_scene_check_scene_shader): read once per path and kept in
    runtime->scene_shader_checks. NULL when the file can't be read (the shader load then reports it). */
 static const BTBHGPUSceneShaderCheck *btbh_gpu_scene_shader_check(BTBHGPUSceneRuntime *runtime, const char *path) {
@@ -8888,6 +8919,7 @@ static const BTBHGPUSceneShaderCheck *btbh_gpu_scene_shader_check(BTBHGPUSceneRu
     fresh.has_clip_distance = btbh_gpu_scene_spirv_has_clip_distance(bytes, byte_count);
     fresh.has_cover = btbh_gpu_scene_bytes_name(bytes, byte_count, "cover_color_roughness");
     fresh.has_lean_detail = btbh_gpu_scene_bytes_name(bytes, byte_count, "lean_detail_texture");
+    fresh.has_names = btbh_gpu_scene_spirv_has_names(bytes, byte_count);
     SDL_free(bytes);
     const size_t path_length = strlen(path);
     fresh.path = (char *)malloc(path_length + 1u);
@@ -9298,8 +9330,9 @@ static const char *btbh_gpu_scene_path_name(const char *path) {
    loads (the scene shaders' checks keep only files that do: a missing one is looked for again by each frame until it
    is there), whatever the format, whatever the batches; it is the only scene fragment shader a lean frame
    reads for its lit batches (it reads no full one: a world detail, a table, a cover or particle_shadow 2 degrades).
-   Since 0.25.0 a SPIR-V lean file must sample the baked surface detail (lean_detail_texture): an older one (0.24.0's,
-   beside the new bake shader) fails it the same way, naming it, rather than draw the old look. And until the device
+   Since 0.25.0 a SPIR-V lean file that names its resources must sample the baked surface detail
+   (lean_detail_texture): an older one (0.24.0's, beside the new bake shader) fails it the same way, naming it, rather
+   than draw the old look; one stripped of every name isn't refused (it can't be told apart). And until the device
    has baked the surface detail (`baked`: BTBHGPUDevice.lean_detail_texture), the bake's two shaders
    (btbh_gpu_scene_lean_detail_paths: production_detail_bake.frag beside the lean file, and the call's post vertex
    shader): a missing one fails it the same way, naming the file.
@@ -9338,16 +9371,17 @@ static bool btbh_gpu_scene_check_lean_shader(
         btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
         return false;
     }
-    if (spirv && !checked->has_lean_detail) {
-        /* RFC 0022 phase 2 (since 0.25.0): a lean file from before 0.25.0 (no baked surface detail), named first so
-           that a long path cut short in the report still names it. */
+    if (spirv && checked->has_names && !checked->has_lean_detail) {
+        /* RFC 0022 phase 2 (since 0.25.0): a lean file from before 0.25.0 (it names its resources, but not the baked
+           surface detail), named first so that a long path cut short in the report still names it. A module stripped
+           of every name can't be told apart, and isn't refused. */
         const char *name = btbh_gpu_scene_path_name(path);
         char message[sizeof(report->message)];
         (void)snprintf(
             message,
             sizeof(message),
-            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s, the lean scene shader, doesn't sample the baked surface detail "
-            "(build the shaders from 0.25.0 or later): %s",
+            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s, the lean scene shader, doesn't sample the baked surface "
+            "detail (build the shaders from 0.25.0 or later): %s",
             name,
             path
         );

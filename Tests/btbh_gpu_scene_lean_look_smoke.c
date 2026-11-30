@@ -125,6 +125,8 @@
 /* The ambient share's ratios in the shadow (linear light), and the differences (linear) its checks allow. */
 #define SHARE_RATIO 0.03
 #define SHARE_LINEAR 0.02
+/* HBAO's darkening that counts as a bite: the part of the share-0 light it takes off (linear, the channels summed). */
+#define HBAO_BITE 0.1
 
 #if defined(__APPLE__)
 #define SMOKE_SHADER_EXTENSION ".metallib"
@@ -1256,6 +1258,44 @@ static uint32_t prewarm_lean(SmokeWindow *smoke, const LookScene *scene) {
     return report.prewarm_created_count;
 }
 
+#if !defined(__APPLE__)
+/* The SPIR-V module `from` written to `to` without its names (every OpName and OpMemberName: what spirv-opt
+   --strip-debug drops of them), which must name none of `needle` after. */
+static void strip_names(const char *from, const char *to, const char *needle) {
+    size_t size = 0u;
+    uint8_t *bytes = (uint8_t *)SDL_LoadFile(from, &size);
+    assert(bytes != NULL && size % 4u == 0u && size >= 20u);
+    uint8_t *out = (uint8_t *)malloc(size);
+    assert(out != NULL);
+    memcpy(out, bytes, 20u);
+    size_t written = 20u;
+    uint32_t names = 0u;
+    for (size_t index = 20u; index < size;) {
+        uint32_t word = 0u;
+        memcpy(&word, bytes + index, sizeof(word));
+        const size_t length = (size_t)(word >> 16u) * 4u;
+        const uint32_t opcode = word & 0xffffu;
+        assert(length > 0u && index + length <= size);
+        if (opcode == 5u || opcode == 6u) {
+            names += 1u;
+        } else {
+            memcpy(out + written, bytes + index, length);
+            written += length;
+        }
+        index += length;
+    }
+    const size_t needle_length = strlen(needle);
+    bool named = false;
+    for (size_t at = 0u; at + needle_length <= written && !named; ++at) {
+        named = memcmp(out + at, needle, needle_length) == 0;
+    }
+    assert(names > 0u && !named);
+    assert(SDL_SaveFile(to, out, written));
+    free(out);
+    SDL_free(bytes);
+}
+#endif
+
 /* A copy of the shader folder beside it, `name`, without the files whose names start with `skipped`; the path in
    `folder`. */
 static void folder_without(const char *name, const char *skipped, char folder[1024]) {
@@ -1437,6 +1477,19 @@ static void check_bake(BTBHGPUDevice *device) {
     assert(strstr(report.message, "doesn't sample the baked surface detail (build the shaders from 0.25.0") != NULL);
     assert(strstr(report.message, "production_model_lean_spot.frag") != NULL);
     close_window(&stale);
+    /* The real lean file stripped of every name can't be told from a stale one, so it isn't refused: it draws (a window
+       of its own, whose shader checks read the file afresh). */
+    (void)snprintf(from, sizeof(from), "%s/production_model_lean_spot.frag%s", BTBH_GPU_SMOKE_SHADER_DIR,
+        SMOKE_SHADER_EXTENSION);
+    strip_names(from, to, "lean_detail_texture");
+    SmokeWindow stripped = open_window(device, "BTBH lean look smoke: a lean file without names");
+    close_scene(&stripped, SET_SPOT, CLOSE_PAVING, 0u, 0u, &paving);
+    const BTBHGPUResult nameless = render_into(&stripped, stripped.picture, PICTURE_SIZE, &paving, true, &report);
+    printf("the bake, production_model_lean_spot.frag stripped of its names beside the bake's shader: a lean frame: %d "
+        "(%s)\n", (int)nameless, report.message);
+    (void)fflush(stdout);
+    assert(nameless == BTBH_GPU_OK);
+    close_window(&stripped);
     set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
     remove_folder(folder);
 #endif
@@ -2305,9 +2358,9 @@ static void check_period(SmokeWindow *smoke) {
         v[6] = slab_autocorrelation(full, full_joints, 64u, 0u);
         v[7] = slab_autocorrelation(full, full_joints, 0u, 64u);
         printf("the paving's period, x %.2f, 8 pixels a cell, along the rows and across them: the autocorrelation at "
-            "the tile's lag (8 cells, 4 of v2's units) above the lattice's lags (2, 4, 6 cells): lean %+.3f, %+.3f; the "
-            "full shader %+.3f, %+.3f (lean at 8 cells %.3f along, %.3f across); the slabs' own part at 8 cells: lean "
-            "%+.3f, %+.3f; the full shader %+.3f, %+.3f\n", (double)xs[index], v[0], v[1], v[2], v[3],
+            "the tile's lag (8 cells, 4 of v2's units) above the lattice's lags (2, 4, 6 cells): lean %+.3f, %+.3f; "
+            "the full shader %+.3f, %+.3f (lean at 8 cells %.3f along, %.3f across); the slabs' own part at 8 cells: "
+            "lean %+.3f, %+.3f; the full shader %+.3f, %+.3f\n", (double)xs[index], v[0], v[1], v[2], v[3],
             autocorrelation(lean, 64u, 0u), autocorrelation(lean, 0u, 64u), v[4], v[5], v[6], v[7]);
         (void)fflush(stdout);
         char name[64];
@@ -2547,31 +2600,83 @@ static void check_share(BTBHGPUDevice *device) {
         free(plain[0]);
         free(plain[1]);
     }
-    /* The full shader with HBAO on, whose resolve takes the ambient from targets of its own (the dimmed ambient):
-       share 1 keeps 0.2 of the ambient in the shadow there too, and outside it the share-0 frame's bytes. (A lean frame
-       with HBAO degrades to _lean_unshadowed, decision 19: no occluder there.) */
+    /* The full shader with HBAO on, whose resolve takes the ambient from targets of its own (which must hold the
+       dimmed ambient): the kaiju's box drawn this time, so that HBAO darkens the slab round its foot, in its shadow.
+       Over the texels fully in the shadow (share 0.5 keeps 0.6 of the light there without HBAO) that HBAO darkens by
+       HBAO_BITE or more (share 0), share 0.5 with HBAO keeps 0.6 of the share-0 light with HBAO too, and HBAO takes the
+       same part of the light at share 0.5 as at share 0. A resolve fed the ambient from before the share takes the
+       whole ambient's occlusion off the dimmed light, so it keeps less. Outside the shadow (where share 0.5 changes
+       nothing without HBAO) the share-0 frame's bytes. Only texels in PBR Neutral's affine range in all four frames
+       count. (A lean frame with HBAO degrades to _lean_unshadowed, decision 19: no occluder there.) */
     {
-        static uint8_t hbao_inside[PICTURE_SIZE * PICTURE_SIZE];
+        static uint8_t hbao_outside[PICTURE_SIZE * PICTURE_SIZE];
         LookScene scene;
-        uint8_t *hbao[2];
-        for (uint32_t index = 0u; index < 2u; ++index) {
-            share_scene(&smoke, SET_SPOT, 0.0f, 0.0f, sun_only, index == 0u ? 0.0f : 1.0f, &scene);
-            scene.post.ssao_enabled = 2u;
-            scene.post.ssao_radius = 1.0f;
-            scene.post.ssao_intensity = 1.0f;
-            scene.post.ssao_power = 1.0f;
-            scene.post.ssao_bias = 0.02f;
-            hbao[index] = picture(&smoke, &scene, false);
+        /* [0] HBAO off, share 0; [1] off, share 0.5; [2] HBAO on, share 0; [3] on, share 0.5. */
+        uint8_t *frames[4];
+        for (uint32_t index = 0u; index < 4u; ++index) {
+            share_scene(&smoke, SET_SPOT, 0.0f, 0.0f, sun_only, index % 2u == 0u ? 0.0f : 0.5f, &scene);
+            /* (The kaiju's box, index 1, drawn: HBAO's occluder.) */
+            scene.scene_visibility[1] = 1u;
+            if (index >= 2u) {
+                scene.post.ssao_enabled = 2u;
+                scene.post.ssao_radius = 2.0f;
+                scene.post.ssao_intensity = 6.0f;
+                scene.post.ssao_power = 2.0f;
+                scene.post.ssao_bias = 0.02f;
+            }
+            frames[index] = picture(&smoke, &scene, false);
         }
-        const uint32_t count = shadow_inside(hbao[0], hbao[1], hbao_inside);
-        const double kept = mean_light(hbao[1], hbao[0], hbao_inside, true);
-        const Difference outside_apart = difference_masked(hbao[1], hbao[0], outside);
-        printf("the ambient share, the full shader with HBAO: %u texels inside the shadow keep %.3f of the ambient at "
-            "share 1 (0.2); outside it largest %d against share 0\n", count, kept, outside_apart.largest);
+        uint32_t shadowed = 0u;
+        uint32_t bitten = 0u;
+        uint32_t untouched = 0u;
+        double kept = 0.0;
+        double taken_plain = 0.0;
+        double taken_share = 0.0;
+        for (uint32_t texel = 0u; texel < PICTURE_SIZE * PICTURE_SIZE; ++texel) {
+            double light[4] = {0.0, 0.0, 0.0, 0.0};
+            bool affine = true;
+            bool same = true;
+            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                for (uint32_t frame = 0u; frame < 4u; ++frame) {
+                    const double value = neutral_light(frames[frame][texel * 4u + channel]);
+                    affine = affine && value >= 0.08 && value <= 0.76;
+                    light[frame] += value;
+                }
+                same = same && frames[0][texel * 4u + channel] == frames[1][texel * 4u + channel];
+            }
+            hbao_outside[texel] = same ? 1u : 0u;
+            untouched += same ? 1u : 0u;
+            /* (Fully in the shadow: share 0.5 keeps 0.6 of the light without HBAO, to the levels' precision.) */
+            const bool full_shadow = affine && light[1] >= 0.58 * light[0] && light[1] <= 0.62 * light[0];
+            shadowed += full_shadow ? 1u : 0u;
+            if (full_shadow && light[2] <= (1.0 - HBAO_BITE) * light[0]) {
+                bitten += 1u;
+                kept += light[3] / light[2];
+                taken_plain += light[2] / light[0];
+                taken_share += light[3] / light[1];
+            }
+        }
+        if (bitten > 0u) {
+            kept /= (double)bitten;
+            taken_plain /= (double)bitten;
+            taken_share /= (double)bitten;
+        }
+        const Difference outside_apart = difference_masked(frames[3], frames[2], hbao_outside);
+        printf("the ambient share, the full shader with HBAO (the kaiju's box drawn): %u texels fully in the shadow, "
+            "%u of them where HBAO takes %.1f %% of the share-0 light (at least %.0f %%); there share 0.5 keeps %.3f "
+            "of it with HBAO (0.6), and HBAO takes %.1f %% of the share-0.5 light; outside the shadow (%u texels) "
+            "largest %d against share 0\n", shadowed, bitten, 100.0 * (1.0 - taken_plain), 100.0 * HBAO_BITE, kept,
+            100.0 * (1.0 - taken_share), untouched, outside_apart.largest);
         (void)fflush(stdout);
-        assert(count >= 150u && fabs(kept - 0.2) <= SHARE_RATIO && outside_apart.largest == 0);
-        free(hbao[0]);
-        free(hbao[1]);
+        for (uint32_t index = 0u; index < 4u; ++index) {
+            char name[64];
+            (void)snprintf(name, sizeof(name), "share-hbao-%u", index);
+            dump(name, frames[index]);
+            free(frames[index]);
+        }
+        assert(bitten >= 20u && untouched >= 4000u);
+        assert(fabs(kept - 0.6) <= SHARE_RATIO && fabs(taken_share - taken_plain) <= SHARE_LINEAR);
+        assert(outside_apart.largest == 0);
     }
     close_window(&smoke);
     /* _lean and _lean_unshadowed draw no occluder share: the share changes nothing there (_lean's kaiju casts into the

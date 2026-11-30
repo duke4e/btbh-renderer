@@ -2259,8 +2259,10 @@ enum {
      *   shader, which the bake draws with: a frame with the flag without one fails with BTBH_GPU_INVALID_ARGUMENT
      *   naming the file; so does a prewarm. The file is looked for again by each frame until it is there. A SPIR-V
      *   lean file from before 0.25.0 (it doesn't sample the baked surface detail) fails the same way, naming it, rather
-     *   than draw the old look beside a new bake shader; a metallib is taken by its name alone. No full lit scene
-     *   shader is read in a lean frame.
+     *   than draw the old look beside a new bake shader; a metallib is taken by its name alone. SPIR-V lean files keep
+     *   their debug names (OpName) for these checks: a module stripped of every name isn't refused as stale, but can't
+     *   be checked either (and a dug batch's still needs the dig mask's name). No full lit scene shader is read in a
+     *   lean frame.
      * - The cost log's line for a lean frame (BTBH_GPU_COST_LOG: its frame, pass frame or render into a target) ends
      *   with tier=lean; since 0.25.0 so does a frozen frame's (the lean present captured with
      *   btbh_gpu_window_capture_pending_scene_texture, then the canvas, whose line is that frame's).
