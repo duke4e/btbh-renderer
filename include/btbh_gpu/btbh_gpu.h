@@ -2206,7 +2206,8 @@ enum {
      * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag): a frame
      *   with the flag without the one it draws with fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a
      *   prewarm. No full lit scene shader is read in a lean frame.
-     * - The cost log's frame line (BTBH_GPU_COST_LOG) ends with tier=lean on a lean frame.
+     * - The cost log's line for a lean frame (BTBH_GPU_COST_LOG: its frame, pass frame or render into a target) ends
+     *   with tier=lean.
      * - The debug switch BTBH_GPU_SCENE_LEAN (read with SDL_getenv by each present, render into a target and prewarm,
      *   to try it without changing the host; trailing spaces, tabs, CRs and LFs ignored): "1" draws a frame as with
      *   the flag (but one with the radiance cascades on, which it leaves to the full shaders), "0" as without it (and

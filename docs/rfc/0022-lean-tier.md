@@ -857,7 +857,7 @@ Relayed by the coordinator.
 | --- | --- |
 | Round 5 on `diag/adreno-main-pass` (done: `f5d0b855`) | 0 |
 | `model.frag`: `BTBH_LEAN` around today's code (the diagnostic's cuts, as one switch), the L1 ambient, flat ice, the lean resource list; the two files; CMake | 1-1.5 |
-| With (f) only: `production_model_lean_spot.frag`: the kaiju's own map through PCF, its comparison binding, the share from the taps without the reach gather, the sun's lookup compiled out, `SV_Target0` alone; its pipelines only for one-colour-target variants; the pick by sun, spot and target count, and the proposed refusal. With B, this row goes | 0.75-1.25 |
+| With (f) only: `production_model_lean_spot.frag`: the kaiju's own map through PCF, its comparison binding, the share from the taps without the reach gather, the sun's lookup compiled out, `SV_Target0` alone; its pipelines only for one-colour-target variants; the pick by sun, spot and target count, and the degrade to `_lean_unshadowed` with more targets (decision 19). With B, this row goes | 0.75-1.25 |
 | C: the bit, its validation (the cascades' refusal), the macro; the debug switch and its line; `tier=lean` in the cost line | 0.5 |
 | C: the lean pipeline sets (lazy, every vertex kind, both shadow sets, the prepass twins), the lean sampler list in every pass that binds scene samplers (main, transparent, views, targets), the selection in `variant_fragment_shader_path` and the slot lookup, refraction skipped, the missing-file error | 1.5-2 |
 | The prewarms (window, views, targets), renders into targets, views; the lazy creation log | 0.5 |

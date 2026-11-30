@@ -1680,9 +1680,14 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertTrue(shader.contains(
             "const float2 primary_directional_shadow_map_size = float2(map_width, map_height);"
         ))
+        // The spot map's 1024: its tent's, and twice in the lean tier's spot taps (RFC 0022, since 0.24.0:
+        // spot_shadow_visibility_pcf, production_model_lean_spot.frag's), which read the same map.
+        XCTAssertTrue(shader.contains(
+            "const float2 map_size = float2(1024.0f, 1024.0f);"
+        ))
         XCTAssertEqual(
             shader.components(separatedBy: "1024.0f").count - 1,
-            1
+            3
         )
     }
 
@@ -1948,7 +1953,8 @@ final class GPUWindowProbeTests: XCTestCase {
         )
 
         let waterStart = try XCTUnwrap(
-            shader.range(of: "else if (surface_variant == 2u)")
+            // (Since 0.24.0 the condition ends with BTBH_LEAN_OUT, "&& false" in the lean files: RFC 0022.)
+            shader.range(of: "else if (surface_variant == 2u")
         )
         let waterEnd = try XCTUnwrap(
             shader.range(
