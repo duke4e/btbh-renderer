@@ -83,15 +83,21 @@ static void test_lean_tier(void) {
     static const uint32_t sun_spot[3] = {1u, 0u, 1u};
     for (uint32_t one = 0u; one <= 1u; ++one) {
         const bool one_target = one != 0u;
-        assert(btbh_gpu_scene_lean_set(sun, false, one_target, "a test", 5u, "HBAO") == 0u);
-        assert(btbh_gpu_scene_lean_set(sun_spot, false, one_target, "a test", 5u, "HBAO") == 0u);
-        assert(btbh_gpu_scene_lean_set(sun_spot, true, one_target, "a test", 5u, "HBAO") == 0u);
-        assert(btbh_gpu_scene_lean_set(none, false, one_target, "a test", 5u, "HBAO") == 2u);
-        assert(btbh_gpu_scene_lean_set(fill, false, one_target, "a test", 5u, "HBAO") == 2u);
-        /* (The spot's omni cube: no lean file reads it.) */
-        assert(btbh_gpu_scene_lean_set(spot, true, one_target, "a test", 5u, "HBAO") == 2u);
-        /* (f): the spot's own map into one colour target; into more, degraded (decision 19). */
-        assert(btbh_gpu_scene_lean_set(spot, false, one_target, "a test", 5u, "HBAO") == (one_target ? 1u : 2u));
+        for (uint32_t share = 0u; share <= 1u; ++share) {
+            const bool spot_share = share != 0u;
+            assert(btbh_gpu_scene_lean_set(sun, false, spot_share, one_target, "a test", 5u, "HBAO") == 0u);
+            assert(btbh_gpu_scene_lean_set(sun_spot, false, spot_share, one_target, "a test", 5u, "HBAO") == 0u);
+            assert(btbh_gpu_scene_lean_set(sun_spot, true, spot_share, one_target, "a test", 5u, "HBAO") == 0u);
+            assert(btbh_gpu_scene_lean_set(none, false, spot_share, one_target, "a test", 5u, "HBAO") == 2u);
+            assert(btbh_gpu_scene_lean_set(fill, false, spot_share, one_target, "a test", 5u, "HBAO") == 2u);
+            /* (The spot's omni cube: no lean file reads it.) */
+            assert(btbh_gpu_scene_lean_set(spot, true, spot_share, one_target, "a test", 5u, "HBAO") == 2u);
+            /* (f): the spot's own map with a share its occluder can take, into one colour target; into more,
+               degraded (decision 19); without the share (its strength or reach 0) the map would darken nothing (the
+               lean tier draws no spot light): _lean_unshadowed. */
+            assert(btbh_gpu_scene_lean_set(spot, false, spot_share, one_target, "a test", 5u, "HBAO") ==
+                (one_target && spot_share ? 1u : 2u));
+        }
     }
     BTBHGPUScenePost post;
     memset(&post, 0, sizeof(post));

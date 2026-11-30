@@ -1478,10 +1478,22 @@ static double btbh_gpu_cost_measure_floor(SDL_GPUDevice *device) {
     return SDL_max(low, SDL_min(high, samples[2]));
 }
 
+/* RFC 0022 (since 0.24.0): the window's scene frame drew the lean tier (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): its
+   frame line (or pass frame's) ends with tier=lean, so a phone's numbers say what they measured. Set by a present of
+   the window's frame once it has committed its frame (a failed present never sets it); cleared by the line, and by
+   btbh_gpu_cost_abandon_frame (each frame's start, and a frame dropped or submitted outside the canvas: the next line,
+   a canvas-only frame's included, isn't the lean frame's; a render into a target's aside keeps it, as the split
+   state). A render into a target sets
+   btbh_gpu_cost_lean_target for its own line (BTBH_GPU_COST_TARGET), in the same call. A frame without the tier keeps
+   its lines as before. */
+static bool btbh_gpu_cost_lean_frame;
+static bool btbh_gpu_cost_lean_target;
+
 void btbh_gpu_cost_abandon_frame(void) {
     btbh_gpu_cost_split_device = NULL;
     btbh_gpu_cost_pass_frame = false;
     btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
+    btbh_gpu_cost_lean_frame = false;
 }
 
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
@@ -1583,13 +1595,8 @@ bool btbh_gpu_cost_step(SDL_GPUCommandBuffer **command, BTBHGPUCostStep step, bo
     return split;
 }
 
-/* RFC 0022 (since 0.24.0): the window's scene frame drew the lean tier (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): its
-   frame line (or pass frame's) ends with tier=lean, so a phone's numbers say what they measured. Set by each present
-   of the window's frame, which a line clears. A render into a target sets btbh_gpu_cost_lean_target for its own line
-   (BTBH_GPU_COST_TARGET). A frame without the tier keeps its lines as before. */
-static bool btbh_gpu_cost_lean_frame;
-static bool btbh_gpu_cost_lean_target;
-
+/* RFC 0022: notes the lean tier for the window frame's line (btbh_gpu_cost_lean_frame, `window_frame`) or the render
+   into a target's (btbh_gpu_cost_lean_target). */
 static void btbh_gpu_cost_note_lean_tier(bool window_frame, bool lean) {
     if (window_frame) {
         btbh_gpu_cost_lean_frame = lean;
@@ -9041,8 +9048,9 @@ static bool btbh_gpu_scene_check_cover_shaders(
 
 /* RFC 0022: a lean frame (or prewarm) draws its lit batches with the lean file its lean set picks
    (btbh_gpu_scene_lean_fragment_shader_path), new in 0.24.0, beside the host's fragment shader: a missing one fails it,
-   naming the file; a SPIR-V one must name the dig mask (dig_mask_texture) when a batch is dug. Read once a path (the
-   scene shaders' checks), whatever the format, whatever the batches; it is the only scene fragment shader a lean frame
+   naming the file; a SPIR-V one must name the dig mask (dig_mask_texture) when a batch is dug. Read once a path when it
+   loads (the scene shaders' checks keep only files that do: a missing one is looked for again by each frame until it
+   is there), whatever the format, whatever the batches; it is the only scene fragment shader a lean frame
    reads for its lit batches (it reads no full one: a world detail, a table, a cover or particle_shadow 2 degrades).
    False, with the report set (BTBH_GPU_INVALID_ARGUMENT, the path), when it is missing or doesn't. */
 static bool btbh_gpu_scene_check_lean_shader(
@@ -12041,10 +12049,11 @@ bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneRe
 
 /* RFC 0022: whether a frame draws the lean tier: the post's flag, after BTBH_GPU_SCENE_LEAN
    (btbh_gpu_scene_lean_switch; "1" leaves a frame with the radiance cascades on, `cascades`, to the full shaders).
-   While the switch is set (not
-   empty), a line on stdout, as the cost log's lines and BTBH_GPU_SCENE_SHADOW_PCF's, says its value, whether it is
-   recognised, whether the post has the flag and what the frame draws; again when one of those changes, at most 8 times
-   a process. */
+   Never with the cascades, whatever the switch says when read here: btbh_gpu_scene_lean_post_valid refuses the flag
+   with them (but with "0") in its own read, and a lean frame must not run on another value read here. While the switch
+   is set (not empty), a line on stdout, as the cost log's lines and BTBH_GPU_SCENE_SHADOW_PCF's, says its value,
+   whether it is recognised, whether the post has the flag and what the frame draws; again when one of those changes,
+   at most 8 times a process. */
 static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
     /* The last state said, plus 1 (0: none yet), and the lines said. */
     static SDL_AtomicInt said_state;
@@ -12053,9 +12062,9 @@ static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
     size_t length = 0u;
     const int recognised = btbh_gpu_scene_lean_switch(&value, &length);
     if (value == NULL || value[0] == '\0') {
-        return flag;
+        return flag && !cascades;
     }
-    const bool lean = recognised == 1 ? !cascades : (recognised == 2 ? false : flag);
+    const bool lean = recognised == 2 ? false : ((recognised == 1 || flag) && !cascades);
     const int state = 1 + recognised + 3 * ((flag ? 1 : 0) + 2 * ((cascades ? 1 : 0) + 2 * (lean ? 1 : 0)));
     if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 8 &&
         SDL_AddAtomicInt(&said_count, 1) < 8) {
@@ -12080,14 +12089,17 @@ static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
 
 /* RFC 0022: the lean file a lean frame's lit batches draw with (BTBHGPUSceneLeanSet): production_model_lean.frag with
    the sun's shadow on; production_model_lean_spot.frag with the sun's off and the spot's 2D map on (not the omni cube)
-   when the opaque pass draws into one colour target (`one_target`: no HBAO, SSAO, SSR or FSR 3); otherwise
-   production_model_lean_unshadowed.frag. A frame with the sun's off and the spot's on into more colour targets draws
-   its lit batches without the spot's shadow (_lean_spot writes one target; a six-target twin would be a fourth file):
-   decided by Be The Bullet Hell v2 (RFC 0022, decision 19: degrade, don't refuse), and said on stdout once a process,
-   naming the frame (`frame`) and what binds the targets (`targets`, `target_count` of them). */
+   with a share its occluder can take (`spot_share`: spot_occluder_shadow_strength and _reach above 0; the lean tier
+   draws no spot light, so without the share the spot map would darken nothing) when the opaque pass draws into one
+   colour target (`one_target`: no HBAO, SSAO, SSR or FSR 3); otherwise production_model_lean_unshadowed.frag. A frame
+   with the sun's off and the spot's share on into more colour targets draws its lit batches without the spot's shadow
+   (_lean_spot writes one target; a six-target twin would be a fourth file): decided by Be The Bullet Hell v2 (RFC
+   0022, decision 19: degrade, don't refuse), and said on stdout once a process, naming the frame (`frame`) and what
+   binds the targets (`targets`, `target_count` of them). */
 uint8_t btbh_gpu_scene_lean_set(
     const uint32_t shadow_enabled[3],
     bool spot_is_omni,
+    bool spot_share,
     bool one_target,
     const char *frame,
     uint32_t target_count,
@@ -12096,7 +12108,7 @@ uint8_t btbh_gpu_scene_lean_set(
     if (shadow_enabled[0] != 0u) {
         return (uint8_t)BTBH_GPU_SCENE_LEAN_SUN;
     }
-    if (shadow_enabled[2] == 0u || spot_is_omni) {
+    if (shadow_enabled[2] == 0u || spot_is_omni || !spot_share) {
         return (uint8_t)BTBH_GPU_SCENE_LEAN_UNSHADOWED;
     }
     if (one_target) {
@@ -12454,9 +12466,10 @@ static bool btbh_gpu_scene_prepare_frame(
                 : BTBH_GPU_SCENE_PREPASS_DEBUG_OFF)));
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
     setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
-    /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows and the opaque pass's
-       colour targets (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary outputs and FSR 3). A lean
-       frame draws no REFRACT batch, so it makes no refraction copy. */
+    /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows, the spot occluder's
+       share (the call's lighting, as the shadows) and the opaque pass's colour targets
+       (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary outputs and FSR 3). A lean frame draws no
+       REFRACT batch, so it makes no refraction copy. */
     setup->lean_set = (uint8_t)BTBH_GPU_SCENE_LEAN_OFF;
     if (btbh_gpu_scene_lean_tier(
             (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u,
@@ -12484,6 +12497,7 @@ static bool btbh_gpu_scene_prepare_frame(
         setup->lean_set = btbh_gpu_scene_lean_set(
             shadow_enabled,
             lighting->spot_shadow_is_omni != 0u,
+            lighting->spot_occluder_shadow_strength > 0.0f && lighting->spot_occluder_shadow_reach > 0.0f,
             !auxiliary_geometry_outputs && !temporal_active,
             frame,
             temporal_active ? 6u : 5u,
@@ -14982,8 +14996,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     if (!frame_prepared) {
         return report->result;
     }
-    /* (RFC 0022: the cost log's tier=lean.) */
-    btbh_gpu_cost_note_lean_tier(output_width == 0u, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+    /* (RFC 0022: the cost log's tier=lean, for a render into a target's own line; the window's frame notes it once
+       the frame is committed, below.) */
+    if (output_width != 0u) {
+        btbh_gpu_cost_note_lean_tier(false, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+    }
     setup.volume_view_count = view_count;
     BTBHGPUSceneTelemetryReport *telemetry =
         &window->scene_telemetry;
@@ -18849,6 +18866,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     }
     window->pending_command = command;
     window->pending_scene_ready = true;
+    /* (RFC 0022: the window's frame line says tier=lean only for a frame committed here.) */
+    if (output_width == 0u) {
+        btbh_gpu_cost_note_lean_tier(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+    }
     /* The queued uploads this scene copied are done with (a scene for the window waits for the canvas; one for a
        target is submitted by the caller). */
     btbh_gpu_upload_queue_commit(window, output_width == 0u);
@@ -20134,6 +20155,8 @@ typedef struct BTBHGPUSceneAsideSwap {
     SDL_GPUDevice *window_cost_split_device;
     bool window_cost_pass_frame;
     int window_cost_current_step;
+    /* (RFC 0022: the window frame's tier=lean, kept across the render.) */
+    bool window_cost_lean_frame;
 } BTBHGPUSceneAsideSwap;
 
 /* The runtime in `slot` in place of the window's own (btbh_gpu_window_scene_render_to_target and its prewarm: the
@@ -20152,6 +20175,7 @@ static void btbh_gpu_scene_enter_aside(
     swap->window_cost_split_device = btbh_gpu_cost_split_device;
     swap->window_cost_pass_frame = btbh_gpu_cost_pass_frame;
     swap->window_cost_current_step = btbh_gpu_cost_current_step;
+    swap->window_cost_lean_frame = btbh_gpu_cost_lean_frame;
     btbh_gpu_cost_abandon_frame();
     window->scene_runtime = *slot;
 }
@@ -20165,6 +20189,7 @@ static void btbh_gpu_scene_leave_aside(BTBHGPUWindow *window, const BTBHGPUScene
     btbh_gpu_cost_split_device = swap->window_cost_split_device;
     btbh_gpu_cost_pass_frame = swap->window_cost_pass_frame;
     btbh_gpu_cost_current_step = swap->window_cost_current_step;
+    btbh_gpu_cost_lean_frame = swap->window_cost_lean_frame;
 }
 
 /* Where the runtime a render into a target uses lives (since 0.15.0): render_to_target's, for no view or view_id 0;
