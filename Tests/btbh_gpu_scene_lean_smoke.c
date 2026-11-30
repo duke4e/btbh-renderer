@@ -15,9 +15,12 @@
  *       occluder gather), and its shadow there. The same with the box out of the spot's map, or the slab with
  *       RECEIVES_NO_SPOT_SHADOW, is the spot-off frame to the byte, and so is a frame with the sun's shadow on too
  *       (_lean draws no spot shadow) and, into five colour targets (HBAO), the (f) frame: it degrades to
- *       _lean_unshadowed, says so once on stdout, and makes no _lean_spot pipeline (the lazy creation log). A spot whose
- *       occluder share can't act (its strength or its reach 0) draws with _lean_unshadowed (the lazy creation log),
- *       the spot-off frame.
+ *       _lean_unshadowed, says so once on stdout, and makes no _lean_spot pipeline (the lazy creation log). A spot
+ *       whose occluder share can't act (its strength or its reach 0) draws with _lean_unshadowed (the lazy creation
+ *       log), the spot-off frame. Through present_views the share is the lightings the views draw with: views with
+ *       their own share draw _lean_spot under a call's lighting without one, views without one draw _lean_unshadowed
+ *       under a call's with one, a view without it in a _lean_spot frame draws the spot-off frame's half, and the
+ *       views' prewarm picks as their present.
  * - Lit scenes: the sun's PCF on a lit and an unlit-shadowed slab (softness 1 and 2) within SHADOW_LEVELS of the full
  *   shader's TENT_PCF and TENT frames, a lean frame the same bytes whatever the filter (TENT, SOFT, TENT_PCF), and with
  *   the test's zero comparison map the fully shadowed frame (the taps drew, at both call sites). The L1 ambient on the
@@ -25,11 +28,11 @@
  *   colour worked out on the CPU from the first four coefficients. The dig mask's hole and the alpha cut-off's holes at
  *   the same pixels as the full shader's.
  * - Degraded means drawn, not broken: water, pixel water, glints, glitter, static glitter, a world detail, a
- *   world-detail table, the ground and paving patterns, wetness and rain, clouds, a cover layer, lamps and point lights,
- *   the spot light, the fill's shadow and the omni shadow each draw as the same frame without them, to the byte, where
- *   the full shaders' frames with and without them differ (the check can tell); flat ice as the batch without it with
- *   its lift and roughness given as colour and factor; a REFRACT batch draws nothing, and a lean prewarm with it makes
- *   what one without it makes (no refraction copy), where a full one makes more.
+ *   world-detail table, the ground and paving patterns, wetness and rain, clouds, a cover layer, lamps and point
+ *   lights, the spot light, the fill's shadow and the omni shadow each draw as the same frame without them, to the
+ *   byte, where the full shaders' frames with and without them differ (the check can tell); flat ice as the batch
+ *   without it with its lift and roughness given as colour and factor; a REFRACT batch draws nothing, and a lean
+ *   prewarm with it makes what one without it makes (no refraction copy), where a full one makes more.
  * - A window's lean present (copied out with btbh_gpu_window_copy_pending_scene_texture) is the same scene rendered
  *   into a target of its size, to the byte, with the sun's shadow and with the spot's.
  * - Pipelines: a lean prewarm (window, views, render into a target) then lean frames (presents, views, renders) make 0
@@ -1342,6 +1345,164 @@ static void check_spot_share(BTBHGPUDevice *device) {
     free(lean_no_reach);
     free(lean_share);
     close_window(&own);
+}
+
+/* Two views of `scene`, the window's left and right halves (x below or above 80 of its 160 pixels), each with its own
+   lighting (`lightings`). */
+static void halves(const LeanScene *scene, const BTBHGPUSceneLighting lightings[2], BTBHGPUSceneView views[2]) {
+    memset(views, 0, 2u * sizeof(BTBHGPUSceneView));
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        memcpy(views[index].view_projection, scene->camera.view_projection, sizeof(views[index].view_projection));
+        memcpy(views[index].right, scene->camera.right, sizeof(views[index].right));
+        memcpy(views[index].up, scene->camera.up, sizeof(views[index].up));
+        memcpy(views[index].position, scene->camera.position, sizeof(views[index].position));
+        views[index].lighting = &lightings[index];
+    }
+    views[0].clip[0] = -1.0f;
+    views[0].clip[2] = (float)(WINDOW_WIDTH / 2u);
+    views[1].clip[0] = 1.0f;
+    views[1].clip[2] = -(float)(WINDOW_WIDTH / 2u);
+}
+
+/* Those views presented lean at the window's size (the call's lighting the scene's), copied out and read back. */
+static uint8_t *views_picture(SmokeWindow *smoke, const LeanScene *scene, const BTBHGPUSceneLighting lightings[2]) {
+    BTBHGPUSceneView views[2];
+    halves(scene, lightings, views);
+    BTBHGPUScenePost post = scene->post;
+    post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    BTBHGPUSceneViewReport view_reports[2];
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_present_views(
+        smoke->window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, WINDOW_WIDTH, WINDOW_HEIGHT, views, 2u, &scene->lighting, &post,
+        &scene->instances[0][0], scene->count, scene->count, scene->batches, NULL, NULL, scene->count,
+        scene->clear[0], scene->clear[1], scene->clear[2], scene->clear[3], view_reports, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "views: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    BTBHGPUTextureReport copied;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+    return read_texture(smoke->window, smoke->frame);
+}
+
+/* Texels of the half `right` (or the left one) where `a` and `b` differ, two columns either side of the seam left
+   out. */
+static uint32_t half_apart(const uint8_t *a, const uint8_t *b, bool right) {
+    uint32_t apart = 0u;
+    for (uint32_t y = 0u; y < WINDOW_HEIGHT; ++y) {
+        for (uint32_t x = right ? WINDOW_WIDTH / 2u + 2u : 0u; x < (right ? WINDOW_WIDTH : WINDOW_WIDTH / 2u - 2u);
+             ++x) {
+            const size_t at = ((size_t)y * WINDOW_WIDTH + x) * 4u;
+            apart += memcmp(a + at, b + at, 3u) != 0 ? 1u : 0u;
+        }
+    }
+    return apart;
+}
+
+/* Two window-size pictures the same bytes. */
+static void expect_same_frame(const char *what, const uint8_t *a, const uint8_t *b) {
+    const uint32_t apart = half_apart(a, b, false) + half_apart(a, b, true);
+    const bool same = memcmp(a, b, (size_t)WINDOW_WIDTH * WINDOW_HEIGHT * 4u) == 0;
+    printf("%s: %s (%u texels apart outside the seam)\n", what, same ? "the same bytes" : "NOT the same bytes", apart);
+    (void)fflush(stdout);
+    assert(same);
+}
+
+/* (f) through present_views, whose views carry their own lightings: the spot's share is the views' (as the shader
+   takes it), so a frame draws _lean_spot when a lighting a view draws with has one, whatever the call's says. On a
+   window of its own, whose lazy creation log names the files:
+   - the call's share 0.8, the views' 0: _lean_unshadowed (no _lean_spot made), the spot-off frame;
+   - the call's 0, the views' 0.8 (the delta review's case): _lean_spot, apart from the spot-off frame;
+   - the call's 0, view 0's 0.8, view 1's 0: _lean_spot; view 1's half the spot-off frame's (its share 0 in the
+     shader), view 0's apart;
+   - a lean prewarm of views with the call's 0 and the views' 0.8 covers that frame: a fresh window makes nothing
+     after it. */
+static void check_views_share(BTBHGPUDevice *device) {
+    SmokeWindow own = open_window(device, "BTBH lean smoke: the views' share");
+    btbh_gpu_window_set_lazy_creation_log_enabled(own.window, 1u);
+    LeanScene off;
+    LeanScene on;
+    uint32_t caster = 0u;
+    spot_scene(&own, false, false, &off, &caster);
+    spot_scene(&own, true, false, &on, &caster);
+    BTBHGPUSceneLighting none = on.lighting;
+    none.spot_occluder_shadow_strength = 0.0f;
+    BTBHGPUSceneLighting kaiju = on.lighting;
+    kaiju.spot_occluder_shadow_strength = 0.8f;
+    const BTBHGPUSceneLighting off_views[2] = {off.lighting, off.lighting};
+    uint8_t *spot_off = views_picture(&own, &off, off_views);
+    static LazyPipelines drained;
+    lazy_take(own.window, &drained);
+    /* The call's share on, the views' off. */
+    LeanScene call_on = on;
+    call_on.lighting = kaiju;
+    const BTBHGPUSceneLighting views_off[2] = {none, none};
+    uint8_t *reverse = views_picture(&own, &call_on, views_off);
+    static LazyPipelines lazy;
+    lazy_take(own.window, &lazy);
+    const uint32_t spot_reverse = lazy_named(&lazy, "production_model_lean_spot", NULL);
+    printf("views: the call's share 0.8, the views' 0: %u _lean_spot pipelines made\n", spot_reverse);
+    assert(spot_reverse == 0u);
+    expect_same_frame("views: the call's share 0.8, the views' 0, against the spot off", reverse, spot_off);
+    /* The call's share off, the views' on. */
+    LeanScene call_off = on;
+    call_off.lighting = none;
+    const BTBHGPUSceneLighting views_on[2] = {kaiju, kaiju};
+    uint8_t *own_share = views_picture(&own, &call_off, views_on);
+    expect_drawn_with(own.window, "views: the call's share 0, the views' 0.8", "production_model_lean_spot.frag");
+    const uint32_t own_apart = half_apart(own_share, spot_off, false) + half_apart(own_share, spot_off, true);
+    printf("views: the call's share 0, the views' 0.8: %u texels apart from the spot off\n", own_apart);
+    assert(own_apart > 0u);
+    /* One view with the share, one without: the shader draws none in the second. */
+    const BTBHGPUSceneLighting mixed_views[2] = {kaiju, none};
+    uint8_t *mixed = views_picture(&own, &call_off, mixed_views);
+    lazy_take(own.window, &lazy);
+    const uint32_t left_apart = half_apart(mixed, spot_off, false);
+    const uint32_t right_apart = half_apart(mixed, spot_off, true);
+    const uint32_t left_own = half_apart(mixed, own_share, false);
+    printf("views: view 0's share 0.8, view 1's 0: the left half %u texels apart from the spot off (%u from both "
+        "views' share), the right half %u; %u pipelines made\n", left_apart, left_own, right_apart, lazy.count);
+    assert(left_apart > 0u && left_own == 0u && right_apart == 0u);
+    free(spot_off);
+    free(reverse);
+    free(own_share);
+    free(mixed);
+    close_window(&own);
+    /* The views' prewarm picks as their present. */
+    SmokeWindow warm = open_window(device, "BTBH lean smoke: the views' share, prewarmed");
+    LeanScene warm_scene;
+    spot_scene(&warm, true, false, &warm_scene, &caster);
+    warm_scene.lighting = none;
+    BTBHGPUSceneView views[2];
+    halves(&warm_scene, views_on, views);
+    BTBHGPUScenePost post = warm_scene.post;
+    post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_prewarm_views(
+        warm.window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, WINDOW_WIDTH, WINDOW_HEIGHT, views, 2u, &warm_scene.lighting, &post,
+        warm_scene.batches, warm_scene.count, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "views' prewarm: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    const BTBHGPUCreationStats before = creation_stats();
+    uint8_t *warm_picture = views_picture(&warm, &warm_scene, views_on);
+    const uint64_t made = made_since(&before);
+    printf("views: a lean prewarm of views with the call's share 0 and the views' 0.8 made %u; the frame after it "
+        "%llu\n", report.prewarm_created_count, (unsigned long long)made);
+    assert(report.prewarm_created_count > 0u && made == 0u);
+    free(warm_picture);
+    close_window(&warm);
 }
 
 /* (f) into five colour targets (HBAO): the frame degrades to _lean_unshadowed (v2's decision 19), the spot-off frame
@@ -2711,6 +2872,7 @@ static int check_cost_log(BTBHGPUDevice *device) {
         NULL);
     SDL_free(said);
     const BTBHGPUCreationStats before = creation_stats();
+    uint32_t fsr3_presents = 0u;
     capture = capture_begin();
     for (uint32_t frame = 0u; frame < 4u; ++frame) {
         const BTBHGPUResult result = present_only(&smoke, &fsr3[frame % 2u], true, &report);
@@ -2718,11 +2880,15 @@ static int check_cost_log(BTBHGPUDevice *device) {
             fprintf(stderr, "FSR 3 lean present: %s\n", report.message);
         }
         assert(result == BTBH_GPU_OK);
+        /* (The present ran FSR 3, not FSR 1's fallback: the report says the upscaling it ran.) */
+        assert(report.upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3);
+        fsr3_presents += 1u;
         canvas_present(&smoke);
     }
     said = capture_end(&capture);
     const uint64_t made_after = made_since(&before);
-    printf("cost log, FSR 3: 4 lean frames after the prewarm made %llu\n", (unsigned long long)made_after);
+    printf("cost log, FSR 3: 4 lean frames after the prewarm made %llu; %u reported FSR 3 as their upscaling\n",
+        (unsigned long long)made_after, fsr3_presents);
     expect_frame_lines("FSR 3's lean frames", said, 4u, 4u);
     assert(made_after == 0u);
     SDL_free(said);
@@ -2795,6 +2961,7 @@ int main(void) {
     check_spot_targets(device);
     check_pipelines(device);
     check_spot_share(device);
+    check_views_share(device);
     check_kept(device);
 
     SmokeWindow smoke = open_window(device, "BTBH lean smoke");

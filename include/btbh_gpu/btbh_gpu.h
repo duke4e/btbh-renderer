@@ -2171,9 +2171,10 @@ enum {
      * shader, without the full shader's fallback:
      * - production_model_lean.frag: the frame's sun shadow on;
      * - production_model_lean_spot.frag: the sun's shadow off, the spot's on (its 2D map, not the omni cube) with an
-     *   occluder share (spot_occluder_shadow_strength and spot_occluder_shadow_reach above 0, in the call's lighting),
-     *   and the frame's opaque pass into one colour target (no HBAO, SSAO, SSR or FSR 3, whose targets the opaque pass
-     *   writes);
+     *   occluder share (spot_occluder_shadow_strength and spot_occluder_shadow_reach above 0 in a lighting the frame's
+     *   views draw with: the call's, or a view's own in btbh_gpu_window_scene_present_views and its prewarm; a view
+     *   whose own share is 0 draws none), and the frame's opaque pass into one colour target (no HBAO, SSAO, SSR or
+     *   FSR 3, whose targets the opaque pass writes);
      * - production_model_lean_unshadowed.frag: every other frame. That includes a frame whose spot has no occluder
      *   share (the lean files draw no spot light, so its map would darken nothing), and one with the sun's shadow off
      *   and the spot's share on into more than one colour target: its lit batches draw without the spot's shadow
@@ -2203,9 +2204,12 @@ enum {
      *   drawn, and the refraction copy isn't made.
      * - Unlit transparent batches (production_model_unlit.frag), lit particles and the volumes draw as before.
      * - Every call that takes a post takes it: presents, views, renders into targets, and the prewarms, which then make
-     *   the lean pipelines in place of the full ones (a prewarm without it makes the full ones, as before). The lean
-     *   pipelines are made by the first frame or prewarm that draws one, so a host that never sets the flag holds none,
-     *   and the lazy creation log names them by their files.
+     *   the lean pipelines in place of the full ones (a prewarm without it makes the full ones, as before). A lean
+     *   prewarm picks its file as the frame does, so give it the frame's shadows and the spot's real share (strength
+     *   and reach), not 0 placeholders: one prewarmed without the share makes _lean_unshadowed's pipelines, and the
+     *   first frame with it makes _lean_spot's then (a cold compile mid-game). The lean pipelines are made by the first
+     *   frame or prewarm that draws one, so a host that never sets the flag holds none, and the lazy creation log names
+     *   them by their files.
      * - With the radiance cascades on (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF), the present, the present of
      *   views (btbh_gpu_window_scene_present_views), a render into a target and the prewarms fail with
      *   BTBH_GPU_INVALID_ARGUMENT: the lean files have no cascades variant.
