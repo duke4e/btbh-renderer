@@ -1148,7 +1148,11 @@ the build departs from the text above, or settles what it left open, and why:
      without the share (the lean files draw no spot light, so its map would darken nothing: since the review, L2), and
      decision 19's frame with more targets, which is said on stdout once a process.
 
-   A render into a target and a present of views pick by their own targets and shadows, and by the call's lighting.
+   A render into a target and a present of views pick by their own targets and shadows. The share is read from the
+   lightings the frame's views draw with: the call's, or a view's own in `present_views` and its prewarm, any of them
+   with the share taking `_lean_spot` (since the delta review, D1). A view whose own share is 0 draws none in it: the
+   shader takes each view's from its own uniforms. A prewarm picks as its frame, so it needs the frame's real share
+   (D2).
 8. **Pipelines:** `BTBHGPUSceneLeanPipelines`, allocated by the first lean frame or prewarm that needs one (a host
    that never sets the bit holds none and opens no lean file):
    - three sets, one for each file, in every vertex kind's array;
@@ -1227,3 +1231,26 @@ the build departs from the text above, or settles what it left open, and why:
       0 px different, 0 run-verify mismatches, no line with `tier=lean`; the views smoke in the four modes; the
       shaders: 330 of 333 files as 0.23.0's (FSR 3's three MSL files apart), the three lean files byte for byte
       2b2334bd's.
+16. **After the delta review** (of `14503c32`: 0 high, 1 medium, 3 low; fixed in `af0b588d`, `56c478f4` and the
+    docs' commit):
+    - **D1 (medium):** L2's pick read the share from the call's lighting alone, so a lean `present_views` whose
+      views carry the share while the call's lighting has none drew `_lean_unshadowed` in every view, without the
+      kaiju's shadow. `btbh_gpu_scene_lean_spot_share` now takes any lighting the views draw with (item 7), in
+      presents and in the views' prewarm. The smoke's views check:
+      - the call's share 0 and the views' 0.8 draws `_lean_spot` (the lazy creation log), 682 texels apart from the
+        spot-off frame;
+      - the call's 0.8 and the views' 0 draws `_lean_unshadowed`, the spot-off frame's bytes;
+      - a view with the share beside one without: the first half 290 texels apart from the spot-off frame (and the
+        both-shares frame's), the second half the spot-off frame's (its share 0 in the shader);
+      - a lean prewarm of the views with their share makes 47 objects, and their frame makes 0 after it.
+
+      It fails on the call-only pick (a mutant: the reverse case made a `_lean_spot` pipeline).
+    - **D2:** the header and the CHANGELOG tell hosts that a lean prewarm picks as its frame, so it needs the spot's
+      real share, not 0 placeholders.
+    - **D3:** each FSR 3 lean present in the `_cost_log` run asserts that its report's `upscale_mode` is FSR 3 (4 of
+      4).
+    - **D4:** the smoke's header comment and three CHANGELOG fragments rewrapped, the words kept.
+    - **Checks:** `check.ps1` 63/63; the Swift suite 306 tests (2 skipped, 0 failures); clang clean natively and as
+      `__APPLE__`; identity again (the ten runs): 421 images each, 0 px different, 0 run-verify mismatches, no line
+      with `tier=lean`; the views smoke in the four modes; the shaders as after item 15 (330 of 333 as 0.23.0's, the
+      lean files 2b2334bd's).

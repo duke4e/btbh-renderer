@@ -35,7 +35,9 @@ Android. v2 picked option (f) with one target for phone Low (RFC 0022, decision 
 own map on, no HBAO, SSAO, SSR or FSR 3, LINEAR and AA off. It needs `production_model_lean_spot.frag`, and all three
 files ship so v2 can switch per device class. Hosts:
 - set the bit on each frame's post at the preset that wants it (v2: phone Low), and on the prewarm's post, prewarming
-  only the tier the preset draws;
+  only the tier the preset draws, with the frame's shadows and the spot's real share (`spot_occluder_shadow_strength`
+  and `_reach`, not 0 placeholders): the prewarm picks its file as the frame does, and one without the share leaves
+  `_lean_spot`'s pipelines to the first frame (a cold compile mid-game);
 - keep the radiance cascades off in a lean frame (refused);
 - ship the three new files with the others. `BTBH_GPU_SCENE_LEAN=1` tries the tier without a change to the host.
 
@@ -48,11 +50,11 @@ Rust bindings: regenerate for the new bit and macro.
     0.23.0's comparison taps whatever `directional_shadow_filter` says (`SOFT` and `TENT` draw as `TENT_PCF`). It has
     no spot shadow: a caster casts into the sun's map (option (c)).
   - `production_model_lean_spot.frag` with the sun's shadow off and the spot's on (its 2D map, not the omni cube)
-    with an occluder share (`spot_occluder_shadow_strength` and `spot_occluder_shadow_reach` above 0, in the call's
-    lighting), in a frame whose opaque pass draws into one colour target (no HBAO, SSAO, SSR or FSR 3). It writes
-    `SV_Target0`
-    alone (option (f) with one target). It draws the spot's shadow as v2's kaiju takes it: the share
-    (`spot_occluder_shadow_strength`) of the light where the spot's own map shadows, the sun's light alone with
+    with an occluder share (`spot_occluder_shadow_strength` and `spot_occluder_shadow_reach` above 0 in a lighting
+    the frame's views draw with: the call's, or a view's own in `present_views` and its prewarm; a view whose own
+    share is 0 draws none), in a frame whose opaque pass draws into one colour target (no HBAO, SSAO, SSR or FSR 3).
+    It writes `SV_Target0` alone (option (f) with one target). It draws the spot's shadow as v2's kaiju takes it: the
+    share (`spot_occluder_shadow_strength`) of the light where the spot's own map shadows, the sun's light alone with
     `BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY` and every light without it. The map is read through 2 x 2 comparison
     taps on a binding of its own (slot 5). It has no occluder distance test (`spot_occluder_shadow_reach` only has to
     be above 0), and `BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW` is honoured. The spot light itself isn't drawn.
@@ -80,8 +82,7 @@ Rust bindings: regenerate for the new bit and macro.
   A `REFRACT` batch isn't drawn, and the refraction copy isn't made. Unlit transparent batches, lit particles, the
   fast unlit path and the volumes draw as before.
 - **A lean frame with the sun's shadow off, the spot's share on and more than one colour target** (HBAO, SSAO, SSR or
-  FSR 3's
-  targets) isn't refused (RFC 0022, decision 19: v2's "degrade, don't refuse"). Its lit batches draw with
+  FSR 3's targets) isn't refused (RFC 0022, decision 19: v2's "degrade, don't refuse"). Its lit batches draw with
   `_lean_unshadowed`, without the kaiju's own-map shadow, and a line on stdout says so once a process:
   `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: a present with the sun's shadow off and the spot's on draws into 5 colour
   targets (HBAO), and production_model_lean_spot.frag into one: its lit batches draw with
@@ -114,7 +115,10 @@ Rust bindings: regenerate for the new bit and macro.
     `TENT`; a skinned body in the sun's map (c); the kaiju's own map with the sun's shadow off (f). A frame with the
     spot's map off, or with its caster hidden, or with every receiver flagged, draws as the spot-off frame. With the
     sun's shadow on, the spot changes nothing. With the share's strength or reach 0, (f) draws with
-    `_lean_unshadowed` (the lazy creation log), the spot-off frame;
+    `_lean_unshadowed` (the lazy creation log), the spot-off frame. Through `present_views` with the views' own
+    lightings: the call's share 0 and the views' 0.8 draws `_lean_spot`, apart from the spot-off frame; the call's
+    0.8 and the views' 0 draws `_lean_unshadowed`, the spot-off frame; a view without the share in a `_lean_spot`
+    frame draws the spot-off frame's half; the views' prewarm covers their frame;
   - the L1 ambient at six normals against the CPU's L1, and the alpha cut-off's and the dig mask's holes against the
     full shader's;
   - every degrade, to the byte against the same frame without the feature, where the full shaders draw the two apart:
@@ -130,7 +134,8 @@ Rust bindings: regenerate for the new bit and macro.
     render, three prewarms), and a present after;
   - the cost log (`_cost_log`): `tier=lean` on a lean frame's line and a lean render's, not on a full one's, nor on a
     canvas-only frame's after a lean present that was dropped or failed; FSR 3's lean frames (`_lean`, and (f)
-    degraded) after a lean prewarm with FSR 3: they draw, make nothing, and say `tier=lean`.
+    degraded) after a lean prewarm with FSR 3: they draw, report FSR 3 as their upscaling, make nothing, and say
+    `tier=lean`.
 
   `btbh_gpu_scene_blend_test`: the pick (`btbh_gpu_scene_lean_set`) and the cascades' validation with the switch;
   `btbh_gpu_scene_order_test`: the bit's value and the macro; `btbh_gpu_phase2_shader_test`: the three files'
@@ -173,10 +178,9 @@ Rust bindings: regenerate for the new bit and macro.
 #### Measured
 On `feature/0.24.0-lean-tier` (Windows, Vulkan, RTX 3070 Ti):
 - **Checks:** `check.ps1` 63/63 (the new smoke, its `_runs_verify` and `_cost_log` runs; 113 shaders, SPIR-V and MSL;
-  headers C11 and C++17), the Swift suite 306
-  tests (2 skipped, 0 failures; two shader-text checks updated for the lean code); clang 19.1.5 `-Wall -Wextra
-  -Wpedantic -Werror`, natively and as `__APPLE__`, on the touched tests (the lean smoke, the blend, order and phase 2
-  shader tests, the flags smoke, the frame bench): clean.
+  headers C11 and C++17), the Swift suite 306 tests (2 skipped, 0 failures; two shader-text checks updated for the
+  lean code); clang 19.1.5 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`, on the touched tests (the
+  lean smoke, the blend, order and phase 2 shader tests, the flags smoke, the frame bench): clean.
 - **Identity against 0.23.0** (the reference images 0.16.0's build drew, which 0.23.0 matched): the image smokes in the
   four modes (plain, shared meshes, no runs, runs verified), the same four through `present_views`, and plain and
   verify with the cost log and its pass frames: 421 images each, 0 px different, 0 run-verify mismatches. No cost line
@@ -233,6 +237,15 @@ On `feature/0.24.0-lean-tier` (Windows, Vulkan, RTX 3070 Ti):
   log: 421 images each, 0 px different, 0 run-verify mismatches; the views smoke passes in the four modes. The cost
   check fails on a mutant with the earlier tag (a dropped lean frame's canvas-only line said `tier=lean`). The bench
   above ran before the fixes, which don't touch its frames' path (the sun's shadow on: `_lean`).
+- **After the delta review's fixes** (0 high, 1 medium, 3 low: `_lean_spot`'s pick takes the share from the lightings
+  the views draw with, not the call's alone, which had dropped the kaiju's shadow from a `present_views` whose views
+  carry it; the prewarm guidance; FSR 3's upscaling asserted; wraps): the views check draws `_lean_spot` with the
+  call's share 0 and the views' 0.8 (682 texels apart from the spot-off frame), `_lean_unshadowed` the other way round
+  (the spot-off bytes), and a view without the share beside one with it draws the spot-off frame's half; it fails on
+  the call-only pick. The shaders are unchanged (the lean files byte for byte `2b2334bd`'s, the 110 others 0.23.0's
+  but for FSR 3's three MSL files); `check.ps1` 63/63, the Swift suite 306 tests (2 skipped, 0 failures), clang clean
+  natively and as `__APPLE__`, and identity again in the four modes, through `present_views` and with the cost log:
+  421 images each, 0 px different, 0 run-verify mismatches; the views smoke passes in the four modes.
 
 ## [0.23.0] — 2026-11-30
 
