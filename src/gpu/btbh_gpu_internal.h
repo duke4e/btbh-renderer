@@ -670,7 +670,8 @@ bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneRe
 /* RFC 0022 (btbh_gpu_scene.c): the lean file a lean frame's lit batches draw with: 0 production_model_lean.frag (the
    sun's shadow on, shadow_enabled[0]), 1 production_model_lean_spot.frag (the sun's off, the spot's 2D map on,
    shadow_enabled[2] and not spot_is_omni, its occluder's share able to act, spot_share: the strength and the reach
-   above 0, and the opaque pass into one colour target, one_target), 2 production_model_lean_unshadowed.frag (every
+   above 0 in the call's or a view's lighting, and the opaque pass into one colour target, one_target), 2
+   production_model_lean_unshadowed.frag (every
    other frame). The sun's off and the spot's share on into more targets takes 2 and says so on stdout, once a process,
    naming `frame` and its `target_count` targets (`targets`, what binds them). */
 uint8_t btbh_gpu_scene_lean_set(

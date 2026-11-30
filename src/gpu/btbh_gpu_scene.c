@@ -12089,8 +12089,9 @@ static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
 
 /* RFC 0022: the lean file a lean frame's lit batches draw with (BTBHGPUSceneLeanSet): production_model_lean.frag with
    the sun's shadow on; production_model_lean_spot.frag with the sun's off and the spot's 2D map on (not the omni cube)
-   with a share its occluder can take (`spot_share`: spot_occluder_shadow_strength and _reach above 0; the lean tier
-   draws no spot light, so without the share the spot map would darken nothing) when the opaque pass draws into one
+   with a share its occluder can take (`spot_share`: spot_occluder_shadow_strength and _reach above 0 in a lighting the
+   frame's views draw with; the lean tier draws no spot light, so without the share the spot map would darken nothing)
+   when the opaque pass draws into one
    colour target (`one_target`: no HBAO, SSAO, SSR or FSR 3); otherwise production_model_lean_unshadowed.frag. A frame
    with the sun's off and the spot's share on into more colour targets draws its lit batches without the spot's shadow
    (_lean_spot writes one target; a six-target twin would be a fourth file): decided by Be The Bullet Hell v2 (RFC
@@ -12130,6 +12131,27 @@ uint8_t btbh_gpu_scene_lean_set(
     return (uint8_t)BTBH_GPU_SCENE_LEAN_UNSHADOWED;
 }
 
+/* RFC 0022: whether the spot occluder's share can act in the frame (spot_occluder_shadow_strength and
+   spot_occluder_shadow_reach above 0) in a lighting its views draw with: each view's own, or the call's for a view
+   without one; the call's when there are no views (a prewarm without them). A view whose own share is 0 draws none in
+   _lean_spot either: the shader takes each view's from its own uniforms. */
+static bool btbh_gpu_scene_lean_spot_share(
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUSceneView *views,
+    uint32_t view_count
+) {
+    if (views == NULL || view_count == 0u) {
+        return lighting->spot_occluder_shadow_strength > 0.0f && lighting->spot_occluder_shadow_reach > 0.0f;
+    }
+    for (uint32_t index = 0u; index < view_count; ++index) {
+        const BTBHGPUSceneLighting *view_lighting = views[index].lighting != NULL ? views[index].lighting : lighting;
+        if (view_lighting->spot_occluder_shadow_strength > 0.0f && view_lighting->spot_occluder_shadow_reach > 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool btbh_gpu_scene_prepare_frame(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -12153,6 +12175,9 @@ static bool btbh_gpu_scene_prepare_frame(
     uint32_t batch_count,
     /* (RFC 0022: a prewarm's frame, for the lean tier's line.) */
     bool prewarm,
+    /* (RFC 0022: the spot occluder's share can act in a lighting the frame's views draw with:
+       btbh_gpu_scene_lean_spot_share.) */
+    bool spot_share,
     BTBHGPUSceneFrameSetup *setup,
     BTBHGPUSceneReport *report
 ) {
@@ -12467,7 +12492,7 @@ static bool btbh_gpu_scene_prepare_frame(
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
     setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
     /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows, the spot occluder's
-       share (the call's lighting, as the shadows) and the opaque pass's colour targets
+       share (`spot_share`: in any lighting the frame's views draw with) and the opaque pass's colour targets
        (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary outputs and FSR 3). A lean frame draws no
        REFRACT batch, so it makes no refraction copy. */
     setup->lean_set = (uint8_t)BTBH_GPU_SCENE_LEAN_OFF;
@@ -12497,7 +12522,7 @@ static bool btbh_gpu_scene_prepare_frame(
         setup->lean_set = btbh_gpu_scene_lean_set(
             shadow_enabled,
             lighting->spot_shadow_is_omni != 0u,
-            lighting->spot_occluder_shadow_strength > 0.0f && lighting->spot_occluder_shadow_reach > 0.0f,
+            spot_share,
             !auxiliary_geometry_outputs && !temporal_active,
             frame,
             temporal_active ? 6u : 5u,
@@ -14989,6 +15014,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             scene_visibility,
             batch_count,
             false,
+            btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             &setup,
             report
         );
@@ -19221,6 +19247,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             NULL,
             batch_count,
             true,
+            btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             &setup,
             report
         )) {
