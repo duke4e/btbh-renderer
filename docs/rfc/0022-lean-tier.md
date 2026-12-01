@@ -1,8 +1,9 @@
 # RFC 0022: A lean scene shader tier for phones and Low
 
 - **Status:** Phase 1 implemented in v0.24.0 (2026-11-30): (f) with one target is Be The Bullet Hell v2's phone Low.
-  Phase 2, the lean look, built for 0.25.0 on `feature/0.25.0-lean-look` ("Phase 2 (0.25.0)", at the end): Round 6's
-  step 5 with Round 7's baked surface detail, the paving's grid broken by block, `spot_occluder_ambient_share`.
+  Phase 2, the lean look, implemented in v0.25.0 (2026-12-01; "Phase 2 (0.25.0)", at the end): Round 6's step 5 with
+  Round 7's baked surface detail, the paving's grid broken by block, `spot_occluder_ambient_share`; v2's phone passed
+  the compile gate (`_lean_spot` 132 ms, `_lean_unshadowed` 114 ms).
   Accepted (2026-11-30): v2 answered all 17 questions ("Decisions (v2, 2026-11-30)" at the end). Round 5 ran on
   diag `f5d0b855` ("Round 5 results"). Both options meet the 33 ms frame with the phone post:
   - (f) with one target, the kaiju's own map alone: 28-29 ms;

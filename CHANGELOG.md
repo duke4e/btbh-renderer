@@ -6,7 +6,46 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.25.0: the lean look (RFC 0022 phase 2)
+## [0.25.0] — 2026-12-01
+
+0.25.0: the lean tier's look, for phones (RFC 0022 phase 2). The three lean scene shader files now draw the full
+shaders' L2 ambient, an L1 reflection, the wetness and the surface patterns (paving, glass, grass, the facade's grain
+and stains) from a texture array the renderer bakes at load with the full shader's own pattern functions, once a device
+(`production_detail_bake.frag`), with the paving's tile varied block by block so its grid doesn't show. A new lighting
+float, `spot_occluder_ambient_share`, in what was `ibl_reserved[0]`, lets an occluder's `SUN_ONLY` shadow take part of
+the ambient too (0 draws as 0.24.0, in the full shaders as in the lean files). Frozen frames keep `tier=lean`, and the
+lazy creation log prints `prewarm_covers=`. On Be The Bullet Hell v2's Adreno 650 at phone Low the frame takes 30-33 ms
+(main 22.0-24.5 ms) with the look, and `_lean_spot` compiles in 132 ms. A frame without the lean bit and with the share
+0 draws as 0.24.1's. Shaders: rebuild them; one new file (114). Rust bindings: regenerate for the new field and macro.
+
+The renderer's checks on the merged release (on 0.24.1): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 65/65, the Swift
+suite 306 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode, 0 px
+different, 0 run-verify mismatches, the same through `present_views` with one view and with the cost log and its pass
+frames on; the views smoke passes in the four modes. Of the 339 shader outputs 0.24.0 had, 28 change: the three lean
+files, the eight full shaders with the shadow block (the share, 8 instructions) and FSR 3's three MSL files, which
+differ between any two builds. On the Mac (Metal, M4 Pro) `check.sh` 65/65. An independent review and a delta review
+found nothing high; the medium, the phone's compile budget, became a release gate, which v2's phone passed.
+
+Be The Bullet Hell v2's phone Low draws the lean look. On its Xiaomi 12X (Adreno 650), stage 2 Low by day at 40-42 °C:
+- `_lean_spot`: frame 30-33 ms and main 22.0-24.5 ms, 1.4-4 ms cheaper than Round 7's r7 in interleaved pairs; registers
+  14 full / 25 half, 1,828 instructions, 20 texture samples.
+- Cold compile after a cool-down: `_lean_spot` 132 / 125 ms and `_lean_unshadowed` 114 / 110 ms (the gate,
+  about 150 ms, passed), `_lean` 174 / 160 ms. The full shaders stay at 36 registers (cover 38).
+- The detail bake costs 243-340 ms per process start on the phone (30 ms on an M4 Pro, 72 ms on an RTX 3070 Ti).
+- `tier=lean` on every line, frozen frames included; no degrade line; nothing made after frame 1.
+- Readability, side by side: dusk loses its orange cast, the storm is wet again, and the paving's slabs are back without
+  seams at the block edges; the mirrors and offsets break the long lines.
+- The kaiju's ambient share, which v2 sets to 0.15 by day, 0.35 at dusk and dawn, 0.55 in storms and 0.85 at night and
+  fades with the leap's height, brings the kaiju's shadow back at night and in storms with no detached silhouette in a
+  leap.
+- Metal: `check.sh` 65/65.
+
+Its notes for later: `_lean_unshadowed` is now about 4 ms slower than `_lean_spot` (16 registers against 14; they were
+equal in 0.24.0), which matters only with the kaiju's shadow off; the bake's 0.25-0.34 s at every launch could come off
+the start with a disk cache or a bake at the title's first quiet frame; and heat nearly doubles the Adreno's compile
+times (`_lean_spot` 132 to 233 ms hot), so the 0.15 s gate is a cool-phone number.
+
+### The lean look (RFC 0022 phase 2)
 
 On `feature/0.25.0-lean-look` (from master `e5a23bcf`: v0.24.0 and CONSUMERS), for Be The Bullet Hell v2 on Android.
 v2 measured two diagnostic rounds on its Xiaomi 12X (Round 6, `diag/lean-round6`; Round 7, `diag/lean-round7`) and
