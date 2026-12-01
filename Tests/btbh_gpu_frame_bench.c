@@ -122,6 +122,11 @@
  *   BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR at custom x 1 (the same pixels as light-off: light - light-off is what
  *   the flag costs); light-mixed at 1, 0.5 and 0 by instance (a district going dark). Before 0.11.0 both draw as
  *   light-off.
+ * - DIAGNOSTIC Round 8 (branch diag/phone-upscale-round8, not for release): BTBH_FRAME_BENCH_PRESET=4k-half (3840 x 2160
+ *   from 1920 x 1080) and deck-half (1280 x 800 from 640 x 400): render scale 50 % through FSR 3 with the HBAO off, Be
+ *   The Bullet Hell v2's phone Low post. Options for any mode: +fsr1 and +linear put FSR 1 or LINEAR in the preset's
+ *   upscale (the anti-aliasing off); +r8lite, +r8depth and +r8mv set BTBH_GPU_DIAG_UPSCALE (fsr3_lite, taau_depth,
+ *   taau_mv) around the window's presents. The pass frames time each upscale's steps (BTBH_GPU_COST_PASSES=1).
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
  *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
@@ -193,6 +198,8 @@ static uint32_t BENCH_HEIGHT = 800u;
 static uint32_t BENCH_RENDER_WIDTH = 960u;
 static uint32_t BENCH_RENDER_HEIGHT = 600u;
 #define BENCH_MAX_RENDER_PIXELS (3840u * 2160u)
+/* DIAGNOSTIC Round 8: a window asks for BTBH_GPU_DIAG_UPSCALE (+r8lite, +r8depth, +r8mv). */
+static bool bench_r8_windows;
 #define BENCH_PIECES 32u
 #define BENCH_MAX_WINDOWS 10u
 #define BENCH_FLOATS 24u
@@ -306,6 +313,9 @@ typedef struct BenchWindow {
     bool kaiju;
     bool pan;
     bool close;
+    /* DIAGNOSTIC Round 8 (branch diag/phone-upscale-round8): BTBH_GPU_DIAG_UPSCALE around this window's presents (+r8lite,
+       +r8depth, +r8mv; NULL: unset). */
+    const char *r8_upscale;
     BTBHGPUCustomMesh *cube;
     uint32_t kaiju_first;
     uint32_t anim_frame;
@@ -1565,6 +1575,10 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     bench->kaiju = mode_has(bench->mode, "kaiju");
     bench->pan = mode_has(bench->mode, "pan");
     bench->close = mode_has(bench->mode, "close");
+    /* (DIAGNOSTIC Round 8: the window's upscale, see run_frame.) */
+    bench->r8_upscale = mode_has(bench->mode, "r8lite") ? "fsr3_lite"
+        : (mode_has(bench->mode, "r8depth") ? "taau_depth" : (mode_has(bench->mode, "r8mv") ? "taau_mv" : NULL));
+    bench_r8_windows = bench_r8_windows || bench->r8_upscale != NULL;
 #if !defined(BTBH_GPU_SCENE_HAS_VIEWS)
     if (bench->split) {
         fprintf(stderr, "+split needs 0.16.0's views\n");
@@ -1846,6 +1860,11 @@ static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScene
     if (bench->kit.f2b) {
         result.opaque_sort = BTBH_GPU_SCENE_OPAQUE_SORT_FRONT_TO_BACK;
     }
+    /* (DIAGNOSTIC Round 8: +fsr1 and +linear in place of the preset's FSR 3, the anti-aliasing off as under FSR 3.) */
+    if (mode_has(bench->mode, "fsr1") || mode_has(bench->mode, "linear")) {
+        result.upscale_mode = mode_has(bench->mode, "fsr1") ? BTBH_GPU_SCENE_UPSCALE_FSR1 : BTBH_GPU_SCENE_UPSCALE_LINEAR;
+        result.anti_aliasing = 0u;
+    }
     if (bench->distortion != 0) {
         /* v2's bloom, so the frame runs the HDR composite with or without the distortion. */
         result.bloom_enabled = 1u;
@@ -2125,6 +2144,13 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
     const uint32_t batch_count = bench->batch_count - (with_ring ? 0u : bench->ring.batch_count);
     if (bench->ring.runs_off) {
         (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS", "0", true);
+    }
+    /* (DIAGNOSTIC Round 8: the window's own upscale where a window asks for one; the switch is read per frame. Without
+       such a window the environment is left as it is.) */
+    if (bench->r8_upscale != NULL) {
+        (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_DIAG_UPSCALE", bench->r8_upscale, true);
+    } else if (bench_r8_windows) {
+        (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_DIAG_UPSCALE");
     }
     if (bench->kaiju) {
         kaiju_place(bench, bench->anim_frame);
@@ -2710,6 +2736,16 @@ int main(void) {
         BENCH_RENDER_WIDTH = preset_4k_native ? 3840u : 2560u;
         BENCH_RENDER_HEIGHT = preset_4k_native ? 2160u : 1440u;
     }
+    /* DIAGNOSTIC Round 8 (branch diag/phone-upscale-round8): render scale 50 % through FSR 3, HBAO off (Be The Bullet
+       Hell v2's phone Low's post): 4k-half, 3840 x 2160 from 1920 x 1080, and deck-half, 1280 x 800 from 640 x 400. */
+    const bool preset_4k_half = preset != NULL && strcmp(preset, "4k-half") == 0;
+    const bool preset_deck_half = preset != NULL && strcmp(preset, "deck-half") == 0;
+    if (preset_4k_half || preset_deck_half) {
+        BENCH_WIDTH = preset_4k_half ? 3840u : 1280u;
+        BENCH_HEIGHT = preset_4k_half ? 2160u : 800u;
+        BENCH_RENDER_WIDTH = BENCH_WIDTH / 2u;
+        BENCH_RENDER_HEIGHT = BENCH_HEIGHT / 2u;
+    }
     const bool preset_1440p = preset != NULL && strcmp(preset, "1440p") == 0;
     if (preset_1440p) {
         /* v2's High at 1440 lines: native, SMAA. */
@@ -2755,7 +2791,11 @@ int main(void) {
     printf("BENCH views %u\n", bench_view_count);
     const BTBHGPUSceneLighting lighting = bench_lighting();
     BTBHGPUScenePost post = bench_post();
-    if (preset_4k) {
+    if (preset_4k_half || preset_deck_half) {
+        /* (DIAGNOSTIC Round 8: as 4k below, without the HBAO.) */
+        post.ssao_enabled = 0u;
+    }
+    if (preset_4k || preset_4k_half || preset_deck_half) {
         /* v2's 4K High: FSR 3 Quality, which replaces the anti-aliasing (4k-native: FSR 3 at render scale 1). */
         post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR3;
         post.anti_aliasing = 0u;
