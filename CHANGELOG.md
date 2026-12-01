@@ -34,7 +34,9 @@ the release's guards:
 - Metal: `check.sh` 65/65 and the Metal build.
 - Windows: v2's 1,604 tests and its UI tour's 146 shots, unchanged.
 
-Still to run after v2 pins this tag: the Xiaomi's recents and power rounds by hand, and a Steam Controller.
+Still to run after v2 pins this tag: the Xiaomi's recents and power rounds by hand. `BTBH_GPU_GAMEPAD_TYPE_STEAM` (12)
+is untested on hardware: v2's owner has no Steam Controller, so v2 reads its own pad's log instead, to check that SDL
+3.4.22 still reads that pad and its type.
 
 ### SDL 3.4.22
 

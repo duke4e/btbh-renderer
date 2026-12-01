@@ -215,7 +215,8 @@ bytes): the renderer makes a lost Vulkan surface again itself, and on Android as
 minimized or hidden. On its Xiaomi 12X, home five times in a stage and in the menus and a 120 s trip to the browser come
 back with 0-1 frames skipped, the surface made again in 103-240 ms; its iPhone Air's six returns show no Metal error. A
 Steam Controller and the Steam Deck's controls report `BTBH_GPU_GAMEPAD_TYPE_STEAM`, which v2 draws with the Xbox
-glyphs. The Xiaomi's recents and power rounds and a Steam Controller run next; a failure there is 0.26.1.
+glyphs. The Xiaomi's recents and power rounds run next; a failure there is 0.26.1. The Steam type is untested on
+hardware (no Steam Controller): v2 reads its own pad's log to check that SDL 3.4.22 still reads it.
 
 Later (0.27.0): a cheaper temporal upscale for phones (Round 8 on `diag/phone-upscale-round8`: FSR 3 with cheaper
 kernels, and the renderer's own temporal upscale, which keeps `_lean_spot`; FSR 3 costs 46 ms of post at 50 % on its
