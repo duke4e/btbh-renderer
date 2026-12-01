@@ -872,6 +872,8 @@ struct BTBHGPUSceneRuntime {
        written by the transparent pass (both at the render size), each transient instance's motion,
        and the previous frame's view-projection (without jitter) while it rendered temporally. */
     BTBHGPUFSR3Runtime fsr3;
+    /* DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE=taau_depth or taau_mv): the renderer's own temporal upscale. */
+    BTBHGPUTAAURuntime taau;
     SDL_GPUTexture *velocity_texture;
     SDL_GPUTexture *reactive_texture;
     uint32_t temporal_target_width;
@@ -1309,11 +1311,16 @@ static const char *const btbh_gpu_cost_step_names[BTBH_GPU_COST_STEP_COUNT] = {
     "ao", "ssr", "bloom", "composite", "lut", "cas", "output", "fxaa", "smaa",
     "fsr3_prepare_inputs", "fsr3_luma_pyramid", "fsr3_shading_change_pyramid", "fsr3_shading_change",
     "fsr3_prepare_reactivity", "fsr3_luma_instability", "fsr3_accumulate", "fsr3_rcas",
-    "fsr1_easu", "fsr1_rcas", "lanczos", "distortion"
+    "fsr1_easu", "fsr1_rcas", "lanczos", "distortion",
+    /* (DIAGNOSTIC Round 8.) */
+    "taau_resolve", "taau_rcas"
 };
 /* RFC 0018: whether the current pass frame drew the distortion's source pass (its step is printed only then, so a line
    without distortion keeps 0.17.0's fields). */
 static bool btbh_gpu_cost_distortion_step;
+/* DIAGNOSTIC Round 8: whether the current pass frame ran the temporal upscale of BTBH_GPU_DIAG_UPSCALE=taau_depth or
+   taau_mv (its two steps are printed only then: every other line keeps its fields). */
+static bool btbh_gpu_cost_taau_step;
 static int btbh_gpu_cost_passes_state = -1;
 static uint64_t btbh_gpu_cost_split_serial;
 static bool btbh_gpu_cost_pass_frame;
@@ -1534,6 +1541,7 @@ void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
         if (btbh_gpu_cost_pass_frame) {
             SDL_zeroa(btbh_gpu_cost_step_milliseconds);
             btbh_gpu_cost_distortion_step = false;
+            btbh_gpu_cost_taau_step = false;
             btbh_gpu_cost_pieces = 0u;
             btbh_gpu_cost_pieces_milliseconds = 0.0;
             btbh_gpu_cost_floor_milliseconds = btbh_gpu_cost_measure_floor(device);
@@ -1592,6 +1600,9 @@ bool btbh_gpu_cost_step(SDL_GPUCommandBuffer **command, BTBHGPUCostStep step, bo
     if (step == BTBH_GPU_COST_STEP_DISTORTION) {
         btbh_gpu_cost_distortion_step = true;
     }
+    if (step == BTBH_GPU_COST_STEP_TAAU_RESOLVE || step == BTBH_GPU_COST_STEP_TAAU_RCAS) {
+        btbh_gpu_cost_taau_step = true;
+    }
     if (btbh_gpu_cost_current_step == BTBH_GPU_COST_STEP_NONE) {
         /* A group's first step: it began at the group's split, with nothing recorded since. */
         btbh_gpu_cost_current_step = (int)step;
@@ -1644,6 +1655,10 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
     steps[0] = '\0';
     for (uint32_t step = 0u; step < BTBH_GPU_COST_STEP_COUNT; ++step) {
         if (step == BTBH_GPU_COST_STEP_DISTORTION && !btbh_gpu_cost_distortion_step) {
+            continue;
+        }
+        if ((step == BTBH_GPU_COST_STEP_TAAU_RESOLVE || step == BTBH_GPU_COST_STEP_TAAU_RCAS) &&
+            !btbh_gpu_cost_taau_step) {
             continue;
         }
         if (length >= 0 && (size_t)length < sizeof(steps)) {
@@ -10770,6 +10785,11 @@ typedef struct BTBHGPUSceneFrameSetup {
     bool radiance_cascades_active;
     bool radiance_cascades_fallback_debug;
     bool temporal_active;
+    /* DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE): the renderer's own temporal upscale runs in FSR 3's place (`taau`),
+       from the depth (`taau_depth`: jittered like FSR 3's frames but without its targets, so temporal_active is false)
+       or from FSR 3's motion vectors (temporal_active true, its six colour targets and reactive mask as FSR 3's). */
+    bool taau;
+    bool taau_depth;
     int temporal_window_width;
     uint8_t upscale_mode;
     uint8_t anti_aliasing;
@@ -12503,6 +12523,117 @@ static bool btbh_gpu_scene_lean_spot_share(
     return false;
 }
 
+/* DIAGNOSTIC Round 8 (branch diag/phone-upscale-round8; not for release): BTBH_GPU_DIAG_UPSCALE=<variant> picks what
+   runs where a frame's post asks for FSR 3 (and would run it), for Be The Bullet Hell v2 to price temporal upscales on
+   its phone:
+   - fsr3_half: dropped. FSR 3's FFX_HALF path doesn't build with SDL_shadercross (cs_6_0 without -enable-16bit-types
+     makes its types min16float, and DXC then emits invalid SPIR-V for its accumulate): its line says so;
+   - fsr3_lite: FSR 3 with its accumulate's kernels cheaper and the shading change skipped (BTBH_GPU_FSR3_VARIANT_LITE);
+   - taau_depth: the renderer's own temporal upscale from the depth, with no colour target past the scene's;
+   - taau_mv: the same from FSR 3's motion vectors, with FSR 3's targets.
+   Read where the frame's upscale is made (btbh_gpu_scene_prepare_frame), with SDL_getenv as Rounds 6 and 7's switch;
+   trailing spaces, tabs, CRs and LFs are dropped. Unset or empty, nothing changes. A line on stdout says what it does
+   (`->`), or why it does nothing (an unknown value, a missing shader): FSR 3 then runs as it is. Again when that
+   changes, at most 16 lines a process. */
+typedef enum BTBHGPUSceneDiagUpscale {
+    BTBH_GPU_SCENE_DIAG_UPSCALE_NONE = 0,
+    BTBH_GPU_SCENE_DIAG_UPSCALE_FSR3_HALF = 1,
+    BTBH_GPU_SCENE_DIAG_UPSCALE_FSR3_LITE = 2,
+    BTBH_GPU_SCENE_DIAG_UPSCALE_TAAU_DEPTH = 3,
+    BTBH_GPU_SCENE_DIAG_UPSCALE_TAAU_MV = 4,
+    BTBH_GPU_SCENE_DIAG_UPSCALE_COUNT = 5
+} BTBHGPUSceneDiagUpscale;
+
+static const struct {
+    const char *value;
+    const char *file;
+    const char *what;
+} btbh_gpu_scene_diag_upscales[BTBH_GPU_SCENE_DIAG_UPSCALE_COUNT] = {
+    {"", "", ""},
+    /* (No file: dropped.) */
+    {"fsr3_half", "",
+        "dropped in Round 8: SDL_shadercross compiles cs_6_0 without -enable-16bit-types, so FSR 3.1's FFX_HALF types "
+        "are min16float, and its DXC fails on the accumulate's (RelaxedPrecision decorated twice on an NMin)"},
+    {"fsr3_lite", "production_fsr3_accumulate_lite.comp",
+        "FSR 3.1 with its accumulate's kernels cheaper (the history by Catmull-Rom from 5 bilinear taps for the "
+        "16-tap Lanczos, this frame by a tent over 5 texels for the 9-tap Lanczos) and the shading change at FSR 3.1's "
+        "scale 0 (its pyramid and pass skipped); its inputs, six targets and reactive mask as FSR 3's"},
+    {"taau_depth", "production_taau_resolve.comp",
+        "the renderer's own temporal upscale: the camera's motion from the depth and the previous view-projection, a "
+        "YCoCg clamp, a Catmull-Rom history, then FSR 1's RCAS; no colour target past the scene's, so a lean frame "
+        "keeps production_model_lean_spot.frag"},
+    {"taau_mv", "production_taau_resolve_mv.comp",
+        "the renderer's own temporal upscale through FSR 3's motion vectors (its six colour targets and reactive "
+        "mask), a YCoCg clamp, a Catmull-Rom history, then FSR 1's RCAS"},
+};
+
+static uint8_t btbh_gpu_scene_diag_upscale(const char *post_fragment_shader_path, BTBHGPUShaderFormat shader_format) {
+    /* The last state said (0: none yet), and the lines said. */
+    static SDL_AtomicInt said_state;
+    static SDL_AtomicInt said_count;
+    const char *value = SDL_getenv("BTBH_GPU_DIAG_UPSCALE");
+    if (value == NULL || value[0] == '\0') {
+        return (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_NONE;
+    }
+    size_t length = strlen(value);
+    while (length > 0u &&
+           (value[length - 1u] == ' ' || value[length - 1u] == '\t' || value[length - 1u] == '\r' ||
+            value[length - 1u] == '\n')) {
+        length -= 1u;
+    }
+    if (length == 0u) {
+        return (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_NONE;
+    }
+    uint8_t variant = (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_NONE;
+    for (uint8_t index = 1u; index < (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_COUNT; ++index) {
+        if (strlen(btbh_gpu_scene_diag_upscales[index].value) == length &&
+            strncmp(value, btbh_gpu_scene_diag_upscales[index].value, length) == 0) {
+            variant = index;
+        }
+    }
+    const char *extension = shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    path[0] = '\0';
+    bool present = false;
+    const bool dropped = variant != (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_NONE &&
+        btbh_gpu_scene_diag_upscales[variant].file[0] == '\0';
+    if (variant != (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_NONE && !dropped) {
+        char filename[128];
+        (void)snprintf(filename, sizeof(filename), "%s.%s", btbh_gpu_scene_diag_upscales[variant].file, extension);
+        present = btbh_gpu_scene_sibling_path(post_fragment_shader_path, filename, path) &&
+            SDL_GetPathInfo(path, NULL);
+    }
+    uint32_t hash = 2166136261u;
+    for (size_t index = 0u; index < length && index < 64u; ++index) {
+        hash = (hash ^ (uint8_t)value[index]) * 16777619u;
+    }
+    const int state = (int)(0x40000000u | ((hash & 0x00ffffffu) << 4u) | ((uint32_t)variant << 1u) |
+        (present ? 1u : 0u));
+    if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 16 &&
+        SDL_AddAtomicInt(&said_count, 1) < 16) {
+        const int shown = (int)(length < 64u ? length : 64u);
+        if (variant == (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_NONE) {
+            (void)fprintf(stdout, "BTBH_GPU_DIAG_UPSCALE=%.*s: error: no such variant (fsr3_lite, taau_depth, taau_mv; "
+                "fsr3_half is dropped); FSR 3 runs as it is (diagnostic build, branch diag/phone-upscale-round8)\n",
+                shown, value);
+        } else if (dropped) {
+            (void)fprintf(stdout, "BTBH_GPU_DIAG_UPSCALE=%s: error: %s; FSR 3 runs as it is (diagnostic build, branch "
+                "diag/phone-upscale-round8)\n", btbh_gpu_scene_diag_upscales[variant].value,
+                btbh_gpu_scene_diag_upscales[variant].what);
+        } else if (!present) {
+            (void)fprintf(stdout, "BTBH_GPU_DIAG_UPSCALE=%s: error: %s.%s is missing (build the shaders from "
+                "diag/phone-upscale-round8); FSR 3 runs as it is (diagnostic build, branch diag/phone-upscale-round8)\n",
+                btbh_gpu_scene_diag_upscales[variant].value, btbh_gpu_scene_diag_upscales[variant].file, extension);
+        } else {
+            (void)fprintf(stdout, "BTBH_GPU_DIAG_UPSCALE=%s: FSR 3 -> %s (Round 8: %s; diagnostic build, branch "
+                "diag/phone-upscale-round8)\n", btbh_gpu_scene_diag_upscales[variant].value, path,
+                btbh_gpu_scene_diag_upscales[variant].what);
+        }
+        (void)fflush(stdout);
+    }
+    return present ? variant : (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_NONE;
+}
+
 static bool btbh_gpu_scene_prepare_frame(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -12617,7 +12748,43 @@ static bool btbh_gpu_scene_prepare_frame(
         temporal_window_height = (int)frame_context->drawable_height;
     }
     bool temporal_active = false;
+    /* DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE, btbh_gpu_scene_diag_upscale): FSR 3 with cheaper kernels (its runtime's
+       variant), or the renderer's own temporal upscale in its place. taau_depth jitters as FSR 3 does but adds no colour
+       target (temporal_active stays false: one target, no motion vectors or reactive mask); taau_mv runs FSR 3's frame
+       (temporal_active) with the resolve in place of FSR 3's passes. One that can't run leaves FSR 3 as it is. */
+    bool taau = false;
+    bool taau_depth = false;
     if (temporal_requested) {
+        const uint8_t diag_upscale = btbh_gpu_scene_diag_upscale(post_fragment_shader_path, shader_format);
+        runtime->fsr3.variant = diag_upscale == (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_FSR3_LITE
+            ? BTBH_GPU_FSR3_VARIANT_LITE
+            : BTBH_GPU_FSR3_VARIANT_BASE;
+        if (diag_upscale == (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_TAAU_DEPTH ||
+            diag_upscale == (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_TAAU_MV) {
+            char taau_message[256];
+            taau = btbh_gpu_taau_prepare(
+                window->device->gpu,
+                &runtime->taau,
+                post_fragment_shader_path,
+                shader_format,
+                diag_upscale == (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_TAAU_MV,
+                (uint32_t)temporal_window_width,
+                (uint32_t)temporal_window_height,
+                taau_message,
+                sizeof(taau_message)
+            );
+            if (!taau && !runtime->taau.logged_failure) {
+                (void)fprintf(stdout, "BTBH_GPU_DIAG_UPSCALE=%s: error: %s; FSR 3 runs as it is (diagnostic build, "
+                    "branch diag/phone-upscale-round8)\n", btbh_gpu_scene_diag_upscales[diag_upscale].value,
+                    taau_message[0] != '\0' ? taau_message : "the temporal upscale can't run");
+                (void)fflush(stdout);
+                runtime->taau.logged_failure = true;
+            }
+            taau_depth = taau && diag_upscale == (uint8_t)BTBH_GPU_SCENE_DIAG_UPSCALE_TAAU_DEPTH;
+            temporal_active = taau && !taau_depth;
+        }
+    }
+    if (temporal_requested && !taau) {
         char temporal_message[256];
         temporal_active = btbh_gpu_fsr3_prepare(
             window->device->gpu,
@@ -12641,10 +12808,12 @@ static bool btbh_gpu_scene_prepare_frame(
         }
     }
     const uint8_t upscale_mode =
-        post->upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3 && !temporal_active
+        post->upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3 && !temporal_active && !taau_depth
             ? (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR1
             : post->upscale_mode;
     const uint8_t anti_aliasing = temporal_active ? 0u : post->anti_aliasing;
+    /* (DIAGNOSTIC Round 8: taau_depth replaces the anti-aliasing as FSR 3 does.) */
+    const uint8_t frame_anti_aliasing = taau_depth ? 0u : anti_aliasing;
     const bool ambient_occlusion_active =
         post->ssao_enabled == 1u &&
         !radiance_cascades_debug_output;
@@ -12729,20 +12898,20 @@ static bool btbh_gpu_scene_prepare_frame(
         shadow_enabled[1] != 0u ||
         shadow_enabled[2] != 0u;
 
-    if (anti_aliasing >= 1u &&
-        anti_aliasing <= BTBH_GPU_SCENE_SMAA_QUALITY_COUNT &&
+    if (frame_anti_aliasing >= 1u &&
+        frame_anti_aliasing <= BTBH_GPU_SCENE_SMAA_QUALITY_COUNT &&
         !btbh_gpu_scene_ensure_smaa_resources(
             window,
             post_vertex_shader_path,
             post_fragment_shader_path,
             shader_format,
             frame_context->frame_format,
-            anti_aliasing,
+            frame_anti_aliasing,
             report
         )) {
         return false;
     }
-    if (anti_aliasing == BTBH_GPU_SCENE_ANTI_ALIASING_FXAA &&
+    if (frame_anti_aliasing == BTBH_GPU_SCENE_ANTI_ALIASING_FXAA &&
         !btbh_gpu_scene_ensure_fxaa_pipeline(
             window,
             post_vertex_shader_path,
@@ -12760,7 +12929,9 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->temporal_active = temporal_active;
     setup->temporal_window_width = temporal_window_width;
     setup->upscale_mode = upscale_mode;
-    setup->anti_aliasing = anti_aliasing;
+    setup->anti_aliasing = frame_anti_aliasing;
+    setup->taau = taau;
+    setup->taau_depth = taau_depth;
     setup->ambient_occlusion_active = ambient_occlusion_active;
     setup->hbao_active = hbao_active;
     setup->ssr_active = ssr_active;
@@ -14671,13 +14842,14 @@ static bool btbh_gpu_scene_ensure_frame_targets(
              render_height,
              report
          )) &&
+        /* (DIAGNOSTIC Round 8: taau_depth's frames upscale and sharpen as FSR 3's do.) */
         (setup->upscale_mode == BTBH_GPU_SCENE_UPSCALE_LINEAR ||
-         (!setup->temporal_active &&
+         (!(setup->temporal_active || setup->taau_depth) &&
           render_width == drawable_width &&
           render_height == drawable_height) ||
          (btbh_gpu_scene_ensure_upscale_pipelines(
               window,
-              setup->temporal_active
+              setup->temporal_active || setup->taau_depth
                   ? (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR1
                   : setup->upscale_mode,
               post_vertex_shader_path,
@@ -14691,7 +14863,7 @@ static bool btbh_gpu_scene_ensure_frame_targets(
               drawable_width,
               drawable_height,
               setup->upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR1 ||
-                  setup->temporal_active,
+                  setup->temporal_active || setup->taau_depth,
               frame_context->frame_format,
               report
           ))) &&
@@ -15461,6 +15633,13 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             : log2f((float)render_width / (float)temporal_window_width) - 1.0f;
         temporal_lod_bias = fmaxf(-4.0f, fminf(0.0f, temporal_lod_bias));
     }
+    /* (DIAGNOSTIC Round 8: taau_depth's frames take FSR 3's bias too.) */
+    if (setup.taau_depth) {
+        temporal_lod_bias = runtime->temporal_lod_bias_overridden
+            ? runtime->temporal_lod_bias_override
+            : log2f((float)render_width / (float)temporal_window_width) - 1.0f;
+        temporal_lod_bias = fmaxf(-4.0f, fminf(0.0f, temporal_lod_bias));
+    }
     const bool temporal_motion_ready =
         temporal_active &&
         post->temporal_instance_motions != NULL &&
@@ -15478,12 +15657,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         post->world_curvature,
         sizeof(previous_world_curvature)
     );
-    if (temporal_active) {
+    /* (DIAGNOSTIC Round 8: taau_depth's frames jitter as FSR 3's, without the motion vectors' controls.) */
+    if (temporal_active || setup.taau_depth) {
         const bool temporal_reset =
             post->temporal_reset != 0u ||
             !runtime->temporal_previous_valid;
         if (temporal_reset) {
             btbh_gpu_fsr3_invalidate_history(&runtime->fsr3);
+            btbh_gpu_taau_invalidate_history(&runtime->taau);
         } else {
             (void)memcpy(
                 previous_view_projection,
@@ -15515,7 +15696,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
            (2 x / width, -2 y / height) in clip space. */
         temporal_controls[0] = 2.0f * jitter_x / (float)render_width;
         temporal_controls[1] = -2.0f * jitter_y / (float)render_height;
-        temporal_controls[3] = 1.0f;
+        temporal_controls[3] = temporal_active ? 1.0f : 0.0f;
         for (uint32_t column = 0u; column < 4u; ++column) {
             view_projection[column * 4u + 0u] +=
                 temporal_controls[0] * view_projection[column * 4u + 3u];
@@ -16597,7 +16778,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        left stripes over everything the blur touched while the camera moved; the jitter now smooths
        the fixed kernel over the frames instead. */
     post_uniforms.tilt_shift_enabled = post->tilt_shift_enabled != 0u
-        ? (temporal_active ? 2u : 1u)
+        ? (temporal_active || setup.taau_depth ? 2u : 1u)
         : 0u;
     /* BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO with the SSAO (since 0.12.0): the ambient light, from the scene's
        own targets, as without the cascades. */
@@ -18915,7 +19096,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     runtime->composite_height = render_height;
     if (fullscreen_ok &&
         post->mirror_horizontal != 0u &&
-        !temporal_active) {
+        !temporal_active &&
+        !setup.taau_depth) {
         /* A same-size nearest blit mirrors pixel x to width - 1 - x
          * exactly. Anti-aliasing has already consumed
          * post_color_texture, so it holds the mirrored image, and the
@@ -18936,7 +19118,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         runtime->composite_color_texture =
             runtime->post_color_texture;
     }
-    if (fullscreen_ok && temporal_active) {
+    if (fullscreen_ok && temporal_active && !setup.taau) {
         /* FSR 3.1 accumulates the jittered frames at the output size, the FSR 1 RCAS pass sharpens
            the result into the swapchain format, and Mirror Curse mirrors it last (the history and
            motion vectors stay unmirrored). */
@@ -19088,6 +19270,92 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 runtime->upscaled_color_texture;
         }
     }
+    if (fullscreen_ok && setup.taau) {
+        /* DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE=taau_depth or taau_mv): the renderer's own temporal upscale in FSR
+           3's place, its two passes the cost log's taau_resolve and taau_rcas steps: the resolve into its history at
+           the output size, then the FSR 1 RCAS pass into the swapchain format; Mirror Curse mirrors it last (the history
+           stays unmirrored). A failed resolve leaves the frame at the render size and later frames to FSR 3. */
+        BTBHGPUTAAUInputs taau_inputs;
+        SDL_zero(taau_inputs);
+        taau_inputs.color = runtime->final_color_texture;
+        taau_inputs.depth = runtime->depth_texture;
+        taau_inputs.motion_vectors = setup.taau_depth ? NULL : runtime->velocity_texture;
+        taau_inputs.render_width = render_width;
+        taau_inputs.render_height = render_height;
+        taau_inputs.output_width = drawable_width;
+        taau_inputs.output_height = drawable_height;
+        taau_inputs.jitter_x = runtime->fsr3.jitter_x;
+        taau_inputs.jitter_y = runtime->fsr3.jitter_y;
+        (void)memcpy(taau_inputs.previous_view_projection, previous_view_projection,
+            sizeof(taau_inputs.previous_view_projection));
+        const bool invertible =
+            btbh_gpu_scene_invert_matrix4(requested_view_projection, taau_inputs.inverse_view_projection);
+        taau_inputs.reset = !invertible;
+        SDL_GPUTexture *taau_output = NULL;
+        if (btbh_gpu_cost_step(&command, BTBH_GPU_COST_STEP_TAAU_RESOLVE, NULL)) {
+            taau_output = btbh_gpu_taau_encode(command, &runtime->taau, &taau_inputs);
+            if (taau_output == NULL) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "BTBH_GPU_DIAG_UPSCALE: the temporal upscale failed, FSR 3 from "
+                    "now on: %s", SDL_GetError());
+                runtime->taau.unavailable = true;
+                runtime->taau.logged_failure = true;
+            }
+        } else {
+            fullscreen_ok = false;
+        }
+        if (taau_output != NULL &&
+            !btbh_gpu_cost_step(&command, BTBH_GPU_COST_STEP_TAAU_RCAS, NULL)) {
+            taau_output = NULL;
+            fullscreen_ok = false;
+        }
+        if (taau_output != NULL) {
+            BTBHGPUSceneSMAAUniforms rcas_uniforms;
+            rcas_uniforms.metrics[0] = 1.0f / (float)drawable_width;
+            rcas_uniforms.metrics[1] = 1.0f / (float)drawable_height;
+            rcas_uniforms.metrics[2] = (float)drawable_width;
+            rcas_uniforms.metrics[3] = (float)drawable_height;
+            SDL_GPUTextureSamplerBinding rcas_sampler;
+            SDL_zero(rcas_sampler);
+            rcas_sampler.texture = taau_output;
+            rcas_sampler.sampler = runtime->scene_color_sampler;
+            fullscreen_ok = btbh_gpu_scene_render_fullscreen(
+                command,
+                "BTBH Round 8 TAAU RCAS",
+                runtime->upscale_fsr_rcas_pipeline,
+                runtime->sharpened_color_texture,
+                btbh_gpu_scene_rcas_uniforms(frame_context, &rcas_uniforms, &rcas_hdr_uniforms),
+                frame_context->hdr_active
+                    ? (uint32_t)sizeof(rcas_hdr_uniforms)
+                    : (uint32_t)sizeof(rcas_uniforms),
+                &rcas_sampler,
+                1u,
+                output_scissor
+            );
+        }
+        if (taau_output != NULL && fullscreen_ok) {
+            runtime->composite_color_texture =
+                runtime->sharpened_color_texture;
+            runtime->composite_width = drawable_width;
+            runtime->composite_height = drawable_height;
+        }
+        if (taau_output != NULL && fullscreen_ok && post->mirror_horizontal != 0u) {
+            SDL_GPUBlitInfo mirror_blit;
+            SDL_zero(mirror_blit);
+            mirror_blit.source.texture = runtime->sharpened_color_texture;
+            mirror_blit.source.w = drawable_width;
+            mirror_blit.source.h = drawable_height;
+            mirror_blit.destination.texture = runtime->upscaled_color_texture;
+            mirror_blit.destination.w = drawable_width;
+            mirror_blit.destination.h = drawable_height;
+            mirror_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+            mirror_blit.flip_mode = SDL_FLIP_HORIZONTAL;
+            mirror_blit.filter = SDL_GPU_FILTER_NEAREST;
+            SDL_InsertGPUDebugLabel(command, "BTBH Scene Mirror");
+            SDL_BlitGPUTexture(command, &mirror_blit);
+            runtime->composite_color_texture =
+                runtime->upscaled_color_texture;
+        }
+    }
     if (fullscreen_ok &&
         upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR1 &&
         (render_width != drawable_width ||
@@ -19202,7 +19470,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     }
 
     /* Only an unbroken run of temporal frames reprojects; any other frame restarts the history. */
-    runtime->temporal_previous_valid = temporal_active;
+    runtime->temporal_previous_valid = temporal_active || setup.taau_depth;
     /* RFC 0019: the volumes' histories, and the window's report (the window's frame only). */
     if (output_width == 0u) {
         btbh_gpu_scene_finish_volumes(runtime, &setup, views, view_count, post,
@@ -19251,7 +19519,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     if (setup.radiance_cascades_held_for_views) {
         btbh_gpu_radiance_cascades_runtime_invalidate_history(&runtime->radiance_cascades);
     }
-    if (temporal_active) {
+    if (temporal_active || setup.taau_depth) {
         (void)memcpy(
             runtime->temporal_previous_view_projection,
             requested_view_projection,
@@ -21839,6 +22107,7 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
             &window->scene_runtime->radiance_cascades
         );
         btbh_gpu_fsr3_release(device, &window->scene_runtime->fsr3);
+        btbh_gpu_taau_release(device, &window->scene_runtime->taau);
         btbh_gpu_scene_release_hbao_pipelines(window->scene_runtime, device);
         btbh_gpu_scene_release_hbao_targets(window->scene_runtime, device);
         /* RFC 0021: the half-size reflections' targets and one-view pipelines (the clipped ones: view_pipelines). */

@@ -1109,7 +1109,11 @@ typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_DISTORTION = 20,                  /* post: RFC 0018's source pass, before bloom (printed only
                                                             by the frames that draw it; the displaced composite stays
                                                             in composite) */
-    BTBH_GPU_COST_STEP_COUNT = 21
+    /* DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE=taau_depth or taau_mv, branch diag/phone-upscale-round8): the temporal
+       upscale's two passes, printed only by the frames that run them. */
+    BTBH_GPU_COST_STEP_TAAU_RESOLVE = 21,
+    BTBH_GPU_COST_STEP_TAAU_RCAS = 22,
+    BTBH_GPU_COST_STEP_COUNT = 23
 } BTBHGPUCostStep;
 /* In a pass frame: the passes recorded since the current step began go to it (submitted, waited for and the next
    command buffer acquired, as btbh_gpu_cost_split does), and `step` begins; a group's split ends the current step.

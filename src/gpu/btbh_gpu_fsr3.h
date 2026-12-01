@@ -38,6 +38,19 @@ typedef enum BTBHGPUFSR3DebugView {
     BTBH_GPU_FSR3_DEBUG_MOTION_ERROR = 3
 } BTBHGPUFSR3DebugView;
 
+/* DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE, branch diag/phone-upscale-round8): which FSR 3 the runtime runs. The
+   caller sets BTBHGPUFSR3Runtime.variant before btbh_gpu_fsr3_prepare; BASE (0, a zeroed runtime) is FSR 3 as
+   released.
+   - LITE (fsr3_lite): the accumulate pass with cheaper kernels (production_fsr3_accumulate_lite.comp), and the shading
+     change at FSR 3.1's own scale 0 (fShadingChangeScale), so its pyramid and pass, whose only reader multiplies
+     them by that scale, are skipped (prepare_reactivity reads a cleared texel in their place).
+   (fsr3_half, the accumulate with FidelityFX's FFX_HALF path, is dropped: SDL_shadercross's DXC fails on it.) */
+typedef enum BTBHGPUFSR3Variant {
+    BTBH_GPU_FSR3_VARIANT_BASE = 0,
+    BTBH_GPU_FSR3_VARIANT_LITE = 1,
+    BTBH_GPU_FSR3_VARIANT_COUNT = 2
+} BTBHGPUFSR3Variant;
+
 /* cbFSR3Upscaler in fsr3/btbh_fsr3_callbacks_hlsl.h (AMD's Fsr3UpscalerConstants). */
 typedef struct BTBHGPUFSR3Constants {
     int32_t render_size[2];
@@ -108,6 +121,10 @@ typedef struct BTBHGPUFSR3Runtime {
     uint32_t jitter_index;
     float jitter_x;
     float jitter_y;
+    /* DIAGNOSTIC Round 8: the variant this frame runs (set by the caller), and each variant's accumulate pipeline,
+       made the first time a frame asks for it ([BASE] unused: pipelines[ACCUMULATE]). */
+    BTBHGPUFSR3Variant variant;
+    SDL_GPUComputePipeline *variant_accumulate[BTBH_GPU_FSR3_VARIANT_COUNT];
 } BTBHGPUFSR3Runtime;
 
 typedef struct BTBHGPUFSR3Inputs {
@@ -186,6 +203,73 @@ void btbh_gpu_fsr3_jitter_offset(
     int32_t phase_count,
     float *jitter_x,
     float *jitter_y
+);
+
+/* ---- DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE=taau_depth or taau_mv, branch diag/phone-upscale-round8) ----
+   A small temporal upscale of the renderer's own in two passes: production_taau_resolve.comp (or _mv) reprojects, clamps
+   and blends into a history at the output size, and the scene's FSR 1 RCAS pass sharpens it. It takes FSR 3's jitter
+   (btbh_gpu_fsr3_next_jitter on the scene's FSR 3 runtime) and the scene's depth; taau_depth reprojects through the
+   previous view-projection, taau_mv through FSR 3's motion vectors. */
+typedef struct BTBHGPUTAAURuntime {
+    /* [0] from the depth, [1] from the motion vectors. */
+    SDL_GPUComputePipeline *resolve[2];
+    SDL_GPUSampler *point_sampler;
+    SDL_GPUSampler *linear_sampler;
+    /* RGBA16F at the output size: rgb the picture, a the weight it has accumulated; written in turn. */
+    SDL_GPUTexture *history[2];
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t write_index;
+    bool history_valid;
+    bool unavailable;
+    bool logged_failure;
+} BTBHGPUTAAURuntime;
+
+typedef struct BTBHGPUTAAUInputs {
+    SDL_GPUTexture *color;
+    SDL_GPUTexture *depth;
+    /* NULL: from the depth. */
+    SDL_GPUTexture *motion_vectors;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    /* This frame's jitter in render pixels (FSR 3's: x right, y down). */
+    float jitter_x;
+    float jitter_y;
+    /* Both without the jitter (column-major, clip = matrix x position): the previous frame's view-projection and the
+       inverse of this frame's. */
+    float previous_view_projection[16];
+    float inverse_view_projection[16];
+    bool reset;
+} BTBHGPUTAAUInputs;
+
+/* Loads the resolve's pipeline (the motion-vector one with `motion_vectors`) and sizes the history. False with the
+   message when it cannot run. */
+bool btbh_gpu_taau_prepare(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime,
+    const char *shader_reference_path,
+    BTBHGPUShaderFormat shader_format,
+    bool motion_vectors,
+    uint32_t output_width,
+    uint32_t output_height,
+    char *message,
+    size_t message_capacity
+);
+
+/* Encodes the resolve into the next history texture, returned (NULL when it failed). */
+SDL_GPUTexture *btbh_gpu_taau_encode(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUTAAURuntime *runtime,
+    const BTBHGPUTAAUInputs *inputs
+);
+
+void btbh_gpu_taau_invalidate_history(BTBHGPUTAAURuntime *runtime);
+
+void btbh_gpu_taau_release(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime
 );
 
 #endif

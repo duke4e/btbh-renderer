@@ -362,6 +362,13 @@ if(BTBH_BUILD_GPU_SPIKE)
         # array, drawn with production_post.vert into each layer and level the first time a lean frame or prewarm
         # makes a lean pipeline.
         "production_detail_bake.frag|fragment"
+        # DIAGNOSTIC Round 8 (branch diag/phone-upscale-round8, BTBH_GPU_DIAG_UPSCALE; not release shaders): FSR 3's
+        # accumulate with cheaper kernels (fsr3_lite), and the resolve of the renderer's own temporal upscale from the
+        # depth (taau_depth) or from FSR 3's motion vectors (taau_mv). (fsr3_half, FSR 3's FFX_HALF path, is dropped:
+        # SDL_shadercross's DXC can't build it.)
+        "production_fsr3_accumulate_lite.comp|compute"
+        "production_taau_resolve.comp|compute"
+        "production_taau_resolve_mv.comp|compute"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -499,6 +506,14 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/fsr3/*.hlsli"
             )
             list(APPEND _shader_dependencies ${_fsr3_headers})
+        endif()
+        # (DIAGNOSTIC Round 8: the motion-vector resolve is the depth one's source with BTBH_TAAU_MOTION_VECTORS.)
+        if(_shader_name STREQUAL "production_taau_resolve_mv.comp")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_taau_resolve.comp.hlsl"
+            )
         endif()
         if(_shader_name MATCHES "^production_smaa_")
             list(
@@ -677,6 +692,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # storage textures), so they do not compile to metallib; btbh_gpu_fsr3 keeps FSR 1 on Metal.
         set(_shader_metallib_supported TRUE)
         if(_shader_name MATCHES "^production_fsr3_(accumulate|luma_instability|luma_pyramid|prepare_inputs|prepare_reactivity|shading_change_pyramid)\\.comp$")
+            set(_shader_metallib_supported FALSE)
+        endif()
+        # (DIAGNOSTIC Round 8: its passes are for the Android phone's Vulkan. FSR 3's lite accumulate reads with Load as
+        # the pass it replaces does; the resolve's MSL was never compiled on a Mac, so it isn't made a metallib either
+        # and cannot break a Mac build: the switch then says it is missing and FSR 3 runs, which is FSR 1 on Metal.)
+        if(_shader_name MATCHES "^production_(fsr3_accumulate_lite|taau_resolve(_mv)?)\\.comp$")
             set(_shader_metallib_supported FALSE)
         endif()
         if(APPLE AND _shader_metallib_supported)

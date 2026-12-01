@@ -54,6 +54,19 @@ static const BTBHGPUFSR3PipelineSpec btbh_gpu_fsr3_pipeline_specs[
     {"production_fsr3_motion_view.comp", 4u, 1u, 1u, 8u, 8u},
 };
 
+/* DIAGNOSTIC Round 8 (branch diag/phone-upscale-round8): the accumulate pass's variants (BTBHGPUFSR3Variant), bound as
+   production_fsr3_accumulate.comp is. */
+static const BTBHGPUFSR3PipelineSpec btbh_gpu_fsr3_variant_specs[BTBH_GPU_FSR3_VARIANT_COUNT] = {
+    {"production_fsr3_accumulate.comp", 8u, 3u, 1u, 8u, 8u},
+    {"production_fsr3_accumulate_lite.comp", 8u, 3u, 1u, 8u, 8u},
+};
+
+/* DIAGNOSTIC Round 8: the temporal upscale's resolve, from the depth and from the motion vectors. */
+static const BTBHGPUFSR3PipelineSpec btbh_gpu_taau_specs[2] = {
+    {"production_taau_resolve.comp", 3u, 1u, 1u, 8u, 8u},
+    {"production_taau_resolve_mv.comp", 4u, 1u, 1u, 8u, 8u},
+};
+
 static void btbh_gpu_fsr3_message(
     char *message,
     size_t capacity,
@@ -564,6 +577,30 @@ bool btbh_gpu_fsr3_prepare(
             }
         }
     }
+    /* DIAGNOSTIC Round 8: the variant's accumulate, made the first time a frame asks for it. One that can't be made
+       leaves FSR 3's own to run (said once). */
+    if (runtime->variant > BTBH_GPU_FSR3_VARIANT_BASE && runtime->variant < BTBH_GPU_FSR3_VARIANT_COUNT &&
+        runtime->variant_accumulate[runtime->variant] == NULL) {
+        char variant_message[256];
+        variant_message[0] = '\0';
+        runtime->variant_accumulate[runtime->variant] = btbh_gpu_fsr3_create_pipeline(
+            device,
+            shader_reference_path,
+            shader_format,
+            &btbh_gpu_fsr3_variant_specs[runtime->variant],
+            variant_message,
+            sizeof(variant_message)
+        );
+        if (runtime->variant_accumulate[runtime->variant] == NULL) {
+            static SDL_AtomicInt said;
+            if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+                (void)fprintf(stdout, "BTBH_GPU_DIAG_UPSCALE: error: %s; FSR 3's own accumulate runs (diagnostic build, "
+                    "branch diag/phone-upscale-round8)\n", variant_message);
+                (void)fflush(stdout);
+            }
+            runtime->variant = BTBH_GPU_FSR3_VARIANT_BASE;
+        }
+    }
     if (!btbh_gpu_fsr3_ensure_fixed_resources(device, runtime) ||
         !btbh_gpu_fsr3_ensure_render_resources(device, runtime, render_width, render_height) ||
         !btbh_gpu_fsr3_ensure_output_resources(device, runtime, output_width, output_height)) {
@@ -699,10 +736,44 @@ typedef struct BTBHGPUFSR3Storage {
     uint32_t mip_level;
 } BTBHGPUFSR3Storage;
 
+/* (DIAGNOSTIC Round 8: btbh_gpu_fsr3_dispatch with another compute pipeline bound as `pipeline`'s, a variant's.) */
+static bool btbh_gpu_fsr3_dispatch_with(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUFSR3Runtime *runtime,
+    BTBHGPUFSR3Pipeline pipeline,
+    SDL_GPUComputePipeline *compute_pipeline,
+    const char *label,
+    SDL_GPUTexture *const *textures,
+    const bool *point_sampled,
+    uint32_t texture_count,
+    const BTBHGPUFSR3Storage *storage,
+    uint32_t storage_count,
+    uint32_t groups_x,
+    uint32_t groups_y
+);
+
 static bool btbh_gpu_fsr3_dispatch(
     SDL_GPUCommandBuffer *command,
     BTBHGPUFSR3Runtime *runtime,
     BTBHGPUFSR3Pipeline pipeline,
+    const char *label,
+    SDL_GPUTexture *const *textures,
+    const bool *point_sampled,
+    uint32_t texture_count,
+    const BTBHGPUFSR3Storage *storage,
+    uint32_t storage_count,
+    uint32_t groups_x,
+    uint32_t groups_y
+) {
+    return btbh_gpu_fsr3_dispatch_with(command, runtime, pipeline, runtime->pipelines[pipeline], label, textures,
+        point_sampled, texture_count, storage, storage_count, groups_x, groups_y);
+}
+
+static bool btbh_gpu_fsr3_dispatch_with(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUFSR3Runtime *runtime,
+    BTBHGPUFSR3Pipeline pipeline,
+    SDL_GPUComputePipeline *compute_pipeline,
     const char *label,
     SDL_GPUTexture *const *textures,
     const bool *point_sampled,
@@ -744,7 +815,7 @@ static bool btbh_gpu_fsr3_dispatch(
     if (pass == NULL) {
         return false;
     }
-    SDL_BindGPUComputePipeline(pass, runtime->pipelines[pipeline]);
+    SDL_BindGPUComputePipeline(pass, compute_pipeline);
     if (texture_count > 0u) {
         SDL_BindGPUComputeSamplers(pass, 0u, sampler_bindings, texture_count);
     }
@@ -837,7 +908,8 @@ static void btbh_gpu_fsr3_update_constants(
     constants->frame_index = reset ? 0.0f : constants->frame_index + 1.0f;
     constants->velocity_factor = 1.0f;
     constants->reactiveness_scale = 1.0f;
-    constants->shading_change_scale = 1.0f;
+    /* (DIAGNOSTIC Round 8, fsr3_lite: FSR 3.1's own shading-change scale at 0, so its passes are skipped.) */
+    constants->shading_change_scale = runtime->variant == BTBH_GPU_FSR3_VARIANT_LITE ? 0.0f : 1.0f;
     constants->accumulation_added_per_frame = 1.0f / 3.0f;
     constants->min_disocclusion_accumulation = -1.0f / 3.0f;
 }
@@ -912,6 +984,15 @@ bool btbh_gpu_fsr3_encode(
     if (!btbh_gpu_fsr3_cost_step(command_slot, &command, BTBH_GPU_COST_STEP_FSR3_PREPARE_INPUTS, runtime, NULL)) {
         return false;
     }
+    /* DIAGNOSTIC Round 8: the variant's accumulate where the variant's pipeline was made (btbh_gpu_fsr3_prepare). */
+    if (runtime->variant >= BTBH_GPU_FSR3_VARIANT_COUNT ||
+        (runtime->variant != BTBH_GPU_FSR3_VARIANT_BASE && runtime->variant_accumulate[runtime->variant] == NULL)) {
+        runtime->variant = BTBH_GPU_FSR3_VARIANT_BASE;
+    }
+    const bool lite = runtime->variant == BTBH_GPU_FSR3_VARIANT_LITE;
+    SDL_GPUComputePipeline *accumulate_pipeline = runtime->variant != BTBH_GPU_FSR3_VARIANT_BASE
+        ? runtime->variant_accumulate[runtime->variant]
+        : runtime->pipelines[BTBH_GPU_FSR3_PIPELINE_ACCUMULATE];
     const bool first_frame = runtime->resources_need_clear;
     const bool reset = inputs->reset || !runtime->history_valid || first_frame;
     runtime->resources_need_clear = false;
@@ -1012,9 +1093,11 @@ bool btbh_gpu_fsr3_encode(
         ok = btbh_gpu_fsr3_dispatch(command, runtime, BTBH_GPU_FSR3_PIPELINE_LUMA_PYRAMID,
             "BTBH FSR3 Luma Pyramid", textures, NULL, 2u, storage, 4u, spd_groups_x, spd_groups_y);
     }
-    ok = ok && btbh_gpu_fsr3_cost_step(
-        command_slot, &command, BTBH_GPU_COST_STEP_FSR3_SHADING_CHANGE_PYRAMID, runtime, &spd);
-    if (ok) {
+    /* (DIAGNOSTIC Round 8, fsr3_lite: the shading change's pyramid and pass skipped, their steps too: their only reader,
+       prepare_reactivity, multiplies them by the shading-change scale, 0.) */
+    ok = ok && (lite || btbh_gpu_fsr3_cost_step(
+        command_slot, &command, BTBH_GPU_COST_STEP_FSR3_SHADING_CHANGE_PYRAMID, runtime, &spd));
+    if (ok && !lite) {
         SDL_GPUTexture *textures[] = {
             current_luma, previous_luma, runtime->dilated_motion_vectors, runtime->default_exposure
         };
@@ -1030,9 +1113,9 @@ bool btbh_gpu_fsr3_encode(
         ok = btbh_gpu_fsr3_dispatch(command, runtime, BTBH_GPU_FSR3_PIPELINE_SHADING_CHANGE_PYRAMID,
             "BTBH FSR3 Shading Change Pyramid", textures, NULL, 4u, storage, 7u, spd_groups_x, spd_groups_y);
     }
-    ok = ok && btbh_gpu_fsr3_cost_step(
-        command_slot, &command, BTBH_GPU_COST_STEP_FSR3_SHADING_CHANGE, runtime, &spd);
-    if (ok) {
+    ok = ok && (lite || btbh_gpu_fsr3_cost_step(
+        command_slot, &command, BTBH_GPU_COST_STEP_FSR3_SHADING_CHANGE, runtime, &spd));
+    if (ok && !lite) {
         SDL_GPUTexture *textures[] = {runtime->spd_mips};
         const BTBHGPUFSR3Storage storage[] = {{runtime->shading_change, 0u}};
         ok = btbh_gpu_fsr3_dispatch(command, runtime, BTBH_GPU_FSR3_PIPELINE_SHADING_CHANGE,
@@ -1048,7 +1131,8 @@ bool btbh_gpu_fsr3_encode(
             inputs->reactive,
             runtime->default_transparency,
             accumulation_read,
-            runtime->shading_change,
+            /* (DIAGNOSTIC Round 8, fsr3_lite: a cleared texel, times the scale 0.) */
+            lite ? runtime->default_transparency : runtime->shading_change,
             current_luma,
             runtime->default_exposure,
         };
@@ -1100,7 +1184,7 @@ bool btbh_gpu_fsr3_encode(
             {runtime->output, 0u},
             {runtime->new_locks, 0u},
         };
-        ok = btbh_gpu_fsr3_dispatch(command, runtime, BTBH_GPU_FSR3_PIPELINE_ACCUMULATE,
+        ok = btbh_gpu_fsr3_dispatch_with(command, runtime, BTBH_GPU_FSR3_PIPELINE_ACCUMULATE, accumulate_pipeline,
             "BTBH FSR3 Accumulate", textures, point, 8u, storage, 3u, output_x, output_y);
     }
     if (ok && inputs->debug_view == BTBH_GPU_FSR3_DEBUG_UPSCALER) {
@@ -1161,12 +1245,241 @@ void btbh_gpu_fsr3_release(
             runtime->pipelines[index] = NULL;
         }
     }
+    for (uint32_t index = 0u; index < BTBH_GPU_FSR3_VARIANT_COUNT; ++index) {
+        if (runtime->variant_accumulate[index] != NULL) {
+            SDL_ReleaseGPUComputePipeline(device, runtime->variant_accumulate[index]);
+            runtime->variant_accumulate[index] = NULL;
+        }
+    }
     btbh_gpu_fsr3_release_render_resources(device, runtime);
     btbh_gpu_fsr3_release_output_resources(device, runtime);
     btbh_gpu_fsr3_release_texture(device, &runtime->spd_atomic);
     btbh_gpu_fsr3_release_texture(device, &runtime->frame_info);
     btbh_gpu_fsr3_release_texture(device, &runtime->default_exposure);
     btbh_gpu_fsr3_release_texture(device, &runtime->default_transparency);
+    if (runtime->point_sampler != NULL) {
+        SDL_ReleaseGPUSampler(device, runtime->point_sampler);
+        runtime->point_sampler = NULL;
+    }
+    if (runtime->linear_sampler != NULL) {
+        SDL_ReleaseGPUSampler(device, runtime->linear_sampler);
+        runtime->linear_sampler = NULL;
+    }
+}
+
+/* ---- DIAGNOSTIC Round 8 (BTBH_GPU_DIAG_UPSCALE=taau_depth or taau_mv, branch diag/phone-upscale-round8) ---- */
+
+/* TaauUniforms in production_taau_resolve.comp.hlsl. */
+typedef struct BTBHGPUTAAUUniforms {
+    float reprojection[16];
+    float render_metrics[4];
+    float output_metrics[4];
+    float jitter_history[4];
+} BTBHGPUTAAUUniforms;
+
+static void btbh_gpu_taau_release_history(SDL_GPUDevice *device, BTBHGPUTAAURuntime *runtime) {
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        btbh_gpu_fsr3_release_texture(device, &runtime->history[index]);
+    }
+    runtime->output_width = 0u;
+    runtime->output_height = 0u;
+    runtime->history_valid = false;
+}
+
+bool btbh_gpu_taau_prepare(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime,
+    const char *shader_reference_path,
+    BTBHGPUShaderFormat shader_format,
+    bool motion_vectors,
+    uint32_t output_width,
+    uint32_t output_height,
+    char *message,
+    size_t message_capacity
+) {
+    if (message != NULL && message_capacity > 0u) {
+        message[0] = '\0';
+    }
+    if (device == NULL || runtime == NULL || shader_reference_path == NULL || output_width == 0u ||
+        output_height == 0u) {
+        btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale has no device or output", NULL);
+        return false;
+    }
+    if (runtime->unavailable) {
+        btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale is unavailable on this device", NULL);
+        return false;
+    }
+    const uint32_t which = motion_vectors ? 1u : 0u;
+    if (runtime->resolve[which] == NULL) {
+        if (!SDL_GPUTextureSupportsFormat(
+                device,
+                SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE
+            )) {
+            runtime->unavailable = true;
+            btbh_gpu_fsr3_message(message, message_capacity, "RGBA16F storage textures are unsupported", NULL);
+            return false;
+        }
+        runtime->resolve[which] = btbh_gpu_fsr3_create_pipeline(
+            device,
+            shader_reference_path,
+            shader_format,
+            &btbh_gpu_taau_specs[which],
+            message,
+            message_capacity
+        );
+        if (runtime->resolve[which] == NULL) {
+            runtime->unavailable = true;
+            return false;
+        }
+    }
+    if (runtime->point_sampler == NULL || runtime->linear_sampler == NULL) {
+        SDL_GPUSamplerCreateInfo sampler;
+        SDL_zero(sampler);
+        sampler.min_filter = SDL_GPU_FILTER_NEAREST;
+        sampler.mag_filter = SDL_GPU_FILTER_NEAREST;
+        sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        sampler.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        if (runtime->point_sampler == NULL) {
+            runtime->point_sampler = SDL_CreateGPUSampler(device, &sampler);
+        }
+        sampler.min_filter = SDL_GPU_FILTER_LINEAR;
+        sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
+        if (runtime->linear_sampler == NULL) {
+            runtime->linear_sampler = SDL_CreateGPUSampler(device, &sampler);
+        }
+        if (runtime->point_sampler == NULL || runtime->linear_sampler == NULL) {
+            btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale's samplers", SDL_GetError());
+            return false;
+        }
+    }
+    if (runtime->history[0] == NULL || runtime->output_width != output_width ||
+        runtime->output_height != output_height) {
+        btbh_gpu_taau_release_history(device, runtime);
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            runtime->history[index] = btbh_gpu_fsr3_create_texture(
+                device,
+                SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                output_width,
+                output_height,
+                1u,
+                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE
+            );
+        }
+        if (runtime->history[0] == NULL || runtime->history[1] == NULL) {
+            btbh_gpu_taau_release_history(device, runtime);
+            btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale's history", SDL_GetError());
+            return false;
+        }
+        runtime->output_width = output_width;
+        runtime->output_height = output_height;
+        runtime->write_index = 0u;
+    }
+    return true;
+}
+
+/* out = a x b, column-major (out[column * 4 + row]). */
+static void btbh_gpu_taau_multiply(const float a[16], const float b[16], float out[16]) {
+    for (uint32_t column = 0u; column < 4u; ++column) {
+        for (uint32_t row = 0u; row < 4u; ++row) {
+            float sum = 0.0f;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                sum += a[k * 4u + row] * b[column * 4u + k];
+            }
+            out[column * 4u + row] = sum;
+        }
+    }
+}
+
+SDL_GPUTexture *btbh_gpu_taau_encode(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUTAAURuntime *runtime,
+    const BTBHGPUTAAUInputs *inputs
+) {
+    const uint32_t which = inputs != NULL && inputs->motion_vectors != NULL ? 1u : 0u;
+    if (command == NULL || runtime == NULL || inputs == NULL || runtime->resolve[which] == NULL ||
+        runtime->history[0] == NULL || runtime->history[1] == NULL || inputs->color == NULL ||
+        inputs->depth == NULL || inputs->render_width == 0u || inputs->render_height == 0u ||
+        inputs->output_width != runtime->output_width || inputs->output_height != runtime->output_height ||
+        inputs->render_width > inputs->output_width || inputs->render_height > inputs->output_height) {
+        SDL_SetError("the temporal upscale's inputs do not match its resources");
+        return NULL;
+    }
+    const bool history_holds = runtime->history_valid && !inputs->reset;
+    SDL_GPUTexture *read = runtime->history[runtime->write_index ^ 1u];
+    SDL_GPUTexture *written = runtime->history[runtime->write_index];
+    BTBHGPUTAAUUniforms uniforms;
+    SDL_zero(uniforms);
+    btbh_gpu_taau_multiply(inputs->previous_view_projection, inputs->inverse_view_projection, uniforms.reprojection);
+    uniforms.render_metrics[0] = 1.0f / (float)inputs->render_width;
+    uniforms.render_metrics[1] = 1.0f / (float)inputs->render_height;
+    uniforms.render_metrics[2] = (float)inputs->render_width;
+    uniforms.render_metrics[3] = (float)inputs->render_height;
+    uniforms.output_metrics[0] = 1.0f / (float)inputs->output_width;
+    uniforms.output_metrics[1] = 1.0f / (float)inputs->output_height;
+    uniforms.output_metrics[2] = (float)inputs->output_width;
+    uniforms.output_metrics[3] = (float)inputs->output_height;
+    uniforms.jitter_history[0] = inputs->jitter_x;
+    uniforms.jitter_history[1] = inputs->jitter_y;
+    uniforms.jitter_history[2] = history_holds ? 1.0f : 0.0f;
+    SDL_GPUStorageTextureReadWriteBinding storage;
+    SDL_zero(storage);
+    storage.texture = written;
+    SDL_GPUTextureSamplerBinding samplers[4];
+    SDL_zeroa(samplers);
+    samplers[0].texture = inputs->color;
+    samplers[0].sampler = runtime->point_sampler;
+    samplers[1].texture = inputs->depth;
+    samplers[1].sampler = runtime->point_sampler;
+    samplers[2].texture = read;
+    samplers[2].sampler = runtime->linear_sampler;
+    samplers[3].texture = inputs->motion_vectors;
+    samplers[3].sampler = runtime->point_sampler;
+    SDL_InsertGPUDebugLabel(command, which == 1u ? "BTBH Round 8 TAAU Resolve (motion vectors)" :
+        "BTBH Round 8 TAAU Resolve (depth)");
+    SDL_PushGPUComputeUniformData(command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
+    SDL_GPUComputePass *pass = SDL_BeginGPUComputePass(command, &storage, 1u, NULL, 0u);
+    if (pass == NULL) {
+        runtime->history_valid = false;
+        return NULL;
+    }
+    SDL_BindGPUComputePipeline(pass, runtime->resolve[which]);
+    SDL_BindGPUComputeSamplers(pass, 0u, samplers, btbh_gpu_taau_specs[which].samplers);
+    SDL_DispatchGPUCompute(
+        pass,
+        btbh_gpu_fsr3_groups(inputs->output_width, BTBH_GPU_FSR3_TILE),
+        btbh_gpu_fsr3_groups(inputs->output_height, BTBH_GPU_FSR3_TILE),
+        1u
+    );
+    SDL_EndGPUComputePass(pass);
+    runtime->history_valid = true;
+    runtime->write_index ^= 1u;
+    return written;
+}
+
+void btbh_gpu_taau_invalidate_history(BTBHGPUTAAURuntime *runtime) {
+    if (runtime != NULL) {
+        runtime->history_valid = false;
+    }
+}
+
+void btbh_gpu_taau_release(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime
+) {
+    if (device == NULL || runtime == NULL) {
+        return;
+    }
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        if (runtime->resolve[index] != NULL) {
+            SDL_ReleaseGPUComputePipeline(device, runtime->resolve[index]);
+            runtime->resolve[index] = NULL;
+        }
+    }
+    btbh_gpu_taau_release_history(device, runtime);
     if (runtime->point_sampler != NULL) {
         SDL_ReleaseGPUSampler(device, runtime->point_sampler);
         runtime->point_sampler = NULL;
