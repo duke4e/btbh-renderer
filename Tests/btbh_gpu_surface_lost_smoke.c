@@ -1,12 +1,13 @@
 /* A lost swapchain surface (0.24.1). Android destroys a window's surface when the app goes to the background, and SDL
- * 3.4.2's Vulkan backend can then fail every later swapchain acquire; the renderer skips such a frame (OK, and
+ * 3.4's Vulkan backend can then fail every later swapchain acquire; the renderer skips such a frame (OK, and
  * btbh_gpu_window_frame_skipped says so; present_clear's report too) and, at the next frame's start, releases the
  * window from the GPU device and claims it again, which makes a new surface, and gives the new swapchain what the
  * window had set. This PC can't lose a surface: test hooks make an acquire fail with Vulkan's VK_ERROR_SURFACE_LOST_KHR
- * message (or another), make the claim fail or be undone as SDL 3.4.2's 0 x 0 claim is, and make the new surface
- * refuse HDR. What follows is real: SDL releases the desktop window and claims it again mid-run, and the frames after
- * it draw. Where SDL 3.4.2's Vulkan backend runs (64-bit), SDL's own swapchain is read from its window data: the
- * present mode, the composition and the image count it really has, not only what the renderer asked for.
+ * message (or another), or return no image as SDL 3.4.6+ does when vkAcquireNextImageKHR meets the loss, make the
+ * claim fail or be undone as SDL 3.4.2's 0 x 0 claim was, and make the new surface refuse HDR. What follows is real:
+ * SDL releases the desktop window and claims it again mid-run, and the frames after it draw. Where SDL 3.4.22's Vulkan
+ * backend runs (64-bit), SDL's own swapchain is read from its window data: the present mode, the composition and the
+ * image count it really has, not only what the renderer asked for.
  * - Two shown windows, the same frames on each (a moving camera, FSR 3, simulated HDR10, whose output the test reads
  *   back), IMMEDIATE where the window has it, 3 frames in flight (SDL's own default is 2). The second one's surface is
  *   lost at frame 2 of 6: frame 2 is skipped (OK, the query 1, 0 x 0, the scene's work submitted); frame 3 releases and
@@ -29,6 +30,9 @@
  *   period starts the count again; at the bound the error names the last try; a restore that fails releases the window
  *   again; a try that works takes what was set meanwhile; and a window destroyed while released.
  * - A claim SDL doesn't keep: no further try (each frame counts) until the window has been minimized.
+ * - An acquire with no image (SDL 3.4.6+'s answer to vkAcquireNextImageKHR's loss): a frame with no image where SDL
+ *   makes the surface again itself (the desktop); read as Android does, the loss, skipped and made again by the
+ *   renderer at the next frame (canvas and present_clear), SDL's own no-image answer for a hidden window not a loss.
  * - The renderer's line, through SDL_Log, once a process, with the frames skipped.
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -68,9 +72,9 @@
 #define SMOKE_BACKEND BTBH_GPU_BACKEND_VULKAN
 #endif
 
-/* SDL's window data is read only where its layout below is SDL 3.4.2's Vulkan one: 64-bit (Vulkan's surface and
-   swapchain handles are pointers there), this SDL. */
-#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu && SDL_MAJOR_VERSION == 3 && SDL_MINOR_VERSION == 4 && SDL_MICRO_VERSION == 2
+/* SDL's window data is read only where its layout below is SDL 3.4.22's Vulkan one (3.4.2's, unchanged): 64-bit
+   (Vulkan's surface and swapchain handles are pointers there), this SDL. */
+#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu && SDL_MAJOR_VERSION == 3 && SDL_MINOR_VERSION == 4 && SDL_MICRO_VERSION == 22
 #define SMOKE_READS_SDL 1
 #else
 #define SMOKE_READS_SDL 0
@@ -118,8 +122,8 @@ static void SDLCALL capture_log(void *userdata, int category, SDL_LogPriority pr
     }
 }
 
-/* SDL 3.4.2's Vulkan window data, as far as its size (SDL_gpu_vulkan.c:668-694), kept as the window property
-   "SDL.internal.gpu.vulkan.data" while SDL holds the window claimed. */
+/* SDL 3.4.22's Vulkan window data, as far as its size (SDL_gpu_vulkan.c:673-699; 3.4.2's 668-694, the same fields),
+   kept as the window property "SDL.internal.gpu.vulkan.data" while SDL holds the window claimed. */
 typedef struct SmokeVulkanWindowData {
     SDL_Window *window;
     void *renderer;
@@ -142,7 +146,7 @@ typedef struct SmokeVulkanWindowData {
     Uint32 height;
 } SmokeVulkanWindowData;
 
-/* SDL's own swapchain for a window. read false: not SDL 3.4.2's Vulkan on 64-bit, nothing read. claimed false: SDL
+/* SDL's own swapchain for a window. read false: not SDL 3.4.22's Vulkan on 64-bit, nothing read. claimed false: SDL
    holds no window data for it (released). */
 typedef struct SmokeSDLSwapchain {
     bool read;
@@ -158,7 +162,7 @@ static SmokeSDLSwapchain sdl_swapchain(BTBHGPUWindow *window) {
 #if SMOKE_READS_SDL
     SDL_GPUDevice *gpu = window->device->gpu;
     const char *driver = SDL_GetGPUDeviceDriver(gpu);
-    if (driver == NULL || strcmp(driver, "vulkan") != 0 || SDL_GetVersion() != SDL_VERSIONNUM(3, 4, 2)) {
+    if (driver == NULL || strcmp(driver, "vulkan") != 0 || SDL_GetVersion() != SDL_VERSIONNUM(3, 4, 22)) {
         return out;
     }
     out.read = true;
@@ -659,7 +663,7 @@ static void check_recovery(BTBHGPUDevice *device) {
         printf("recovery: SDL's swapchain present mode %d, %u images, as before the loss (3 frames in flight)\n",
             (int)after.present_mode, after.image_count);
     } else {
-        printf("recovery: SDL's swapchain not read here (not SDL 3.4.2's Vulkan on 64-bit)\n");
+        printf("recovery: SDL's swapchain not read here (not SDL 3.4.22's Vulkan on 64-bit)\n");
     }
     const BTBHGPUWindowHDRState state = hdr_state(&lost);
     const BTBHGPUWindowHDRState reference = hdr_state(&untouched);
@@ -1037,6 +1041,55 @@ static void check_unkept_claim(BTBHGPUDevice *device) {
     btbh_gpu_window_destroy(window);
 }
 
+/* SDL 3.4.6+ answers an acquire whose vkAcquireNextImageKHR met the loss with no image and no error, and makes the
+   surface again itself at its next acquire (the test hook gives that answer without asking SDL). Read as the desktop
+   does, a frame with no image, as a minimized window's; read as Android does (the hook's `android`), the loss:
+   skipped, then released and claimed by the renderer at the next frame, before SDL could make it again. SDL's own
+   no-image answer for a hidden window is no loss either way. */
+static void check_no_image(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "surface lost smoke: no image", BTBH_GPU_PRESENT_MODE_VSYNC);
+    BTBHGPUWindow *window = smoke.window;
+    BTBHGPUCanvasReport report;
+    BTBHGPUWindowReport clear_report;
+    assert(frame(&smoke, 0u, false, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    /* The desktop's reading: no image, OK, nothing skipped or lost; the next frame draws. */
+    btbh_gpu_window_set_acquire_no_image_test(window, 1u, false);
+    assert(frame(&smoke, 1u, false, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(report.drawable_width == 0u && !window->surface_lost && window->surface_lost_count == 0u);
+    assert(frame(&smoke, 2u, false, &report) == BTBH_GPU_OK && report.drawable_width == smoke.width);
+    /* Android's: the loss, skipped with OK; the next frame releases and claims the window, draws and reads back. */
+    btbh_gpu_window_set_acquire_no_image_test(window, 1u, true);
+    assert(frame(&smoke, 3u, false, &report) == BTBH_GPU_OK && skipped(&smoke));
+    assert(report.drawable_width == 0u && report.drawable_height == 0u);
+    assert(window->surface_lost && window->surface_lost_count == 1u && window->surface_recreate_attempts == 0u);
+    assert(strstr(window->surface_error, "no swapchain image") != NULL);
+    assert(strstr(window->surface_error, "VK_ERROR_SURFACE_LOST_KHR") != NULL);
+    assert(frame(&smoke, 4u, true, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(report.drawable_width == smoke.width && !window->surface_lost && !window->surface_released);
+    assert(window->surface_recreate_attempts == 1u && window->surface_recreate_count == 1u);
+    uint8_t *pixels = read_rgba8(&smoke);
+    free(pixels);
+    const SmokeSDLSwapchain swapchain = sdl_swapchain(window);
+    assert(!swapchain.read || (swapchain.claimed && swapchain.present_mode == SDL_GPU_PRESENTMODE_VSYNC));
+    /* present_clear's acquire the same, its report's field too. */
+    btbh_gpu_window_set_acquire_no_image_test(window, 1u, true);
+    assert(clear(&smoke, &clear_report) == BTBH_GPU_OK && clear_report.swapchain_skipped == 1u && skipped(&smoke));
+    assert(clear(&smoke, &clear_report) == BTBH_GPU_OK && clear_report.swapchain_skipped == 0u && !skipped(&smoke));
+    assert(window->surface_recreate_count == 2u && window->surface_lost_count == 2u);
+    /* Android's reading of SDL's own answers: a hidden window's no image isn't a loss; shown, its images draw. */
+    btbh_gpu_window_set_acquire_no_image_test(window, 0u, true);
+    show(&smoke, false);
+    assert(clear(&smoke, &clear_report) == BTBH_GPU_OK && clear_report.hidden == 1u);
+    assert(clear_report.swapchain_skipped == 0u && !skipped(&smoke) && !window->surface_lost);
+    show(&smoke, true);
+    assert(clear(&smoke, &clear_report) == BTBH_GPU_OK && clear_report.swapchain_skipped == 0u);
+    assert(clear_report.drawable_width == smoke.width && window->surface_lost_count == 2u);
+    btbh_gpu_window_set_acquire_no_image_test(window, 0u, false);
+    printf("no image: a frame with no image as on the desktop; as on Android the loss, skipped and made again by the "
+        "renderer at the next frame (canvas and present_clear); a hidden window's no image no loss\n");
+    btbh_gpu_window_destroy(window);
+}
+
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
@@ -1074,11 +1127,12 @@ int main(void) {
     check_persistent(device);
     check_claim_failure(device);
     check_unkept_claim(device);
+    check_no_image(device);
     SDL_SetLogOutputFunction(default_log_output, default_log_userdata);
     set_env("BTBH_GPU_ALLOWED_FRAMES_IN_FLIGHT", NULL);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
-    /* The renderer's line, said once in the process (eight windows made their surfaces again), with the frames
+    /* The renderer's line, said once in the process (nine windows made their surfaces again), with the frames
        skipped at the first. */
     printf("the renderer's line (SDL_Log): %u time(s): %s\n", said_count, said_line);
     assert(said_count == 1u);

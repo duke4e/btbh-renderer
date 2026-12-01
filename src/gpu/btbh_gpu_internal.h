@@ -422,6 +422,11 @@ struct BTBHGPUWindow {
     uint32_t test_claim_failures;
     bool test_claim_unkept;
     bool test_surface_refuses_hdr;
+    /* (btbh_gpu_window_set_acquire_no_image_test, SDL 3.4.22 bump: the acquires still to return true with no image, as
+       SDL 3.4.6+ does after vkAcquireNextImageKHR's VK_ERROR_SURFACE_LOST_KHR; reading SDL's no-image answers as on
+       Android, btbh_gpu_window_no_image_lost.) */
+    uint32_t test_acquire_no_image;
+    bool test_no_image_android;
 };
 
 struct BTBHGPUTexture {
@@ -1159,7 +1164,9 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window);
 /* A lost swapchain surface (0.24.1). SDL 3.4.2's Vulkan backend makes a lost surface again only after a present met
    VK_ERROR_SURFACE_LOST_KHR; when the swapchain's own re-make meets it first (Android's home and back), every later
    acquire fails. The renderer releases the window from the GPU device and claims it again, which makes a new surface,
-   and gives the new swapchain what the window had set. */
+   and gives the new swapchain what the window had set. SDL 3.4.6+ (3939fb0) also makes the surface again itself after
+   vkAcquireNextImageKHR met the loss (that acquire returns no image and no error); on Android the renderer reads that
+   answer as the loss and recovers first (btbh_gpu_window_acquire_swapchain), elsewhere SDL's re-make stands. */
 /* The frames in a row that a lost surface may skip while they try to make it again (each counted at its try: a frame
    start's try that failed, the acquire that met the loss; one count a frame): the next one fails, and every one after
    it until an acquire succeeds (60, a second
@@ -1183,10 +1190,12 @@ typedef enum BTBHGPUSwapchainAcquire {
    frame start's try (surface_recreate_tried), whatever it returns. A failure whose error
    names a lost surface (VK_ERROR_SURFACE_LOST_KHR from any Vulkan call, VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, a surface
    that no longer presents) skips the frame, and so does every frame after it, without asking SDL, until a frame's start
-   has made the surface again (btbh_gpu_window_surface_frame_start). SDL's own failed re-make of a surface ("Failed to
-   recreate Vulkan surface") isn't one: SDL destroyed that surface already and keeps its handle, so a release would
-   destroy it again; it fails as before. The first image after a recovery says so with SDL_Log (logcat on Android),
-   once a process, with the frames skipped. */
+   has made the surface again (btbh_gpu_window_surface_frame_start). On Android, so does an acquire with no image for a
+   window SDL doesn't report hidden: SDL 3.4.6+'s answer to vkAcquireNextImageKHR's VK_ERROR_SURFACE_LOST_KHR, after
+   which SDL would make the surface again itself at its next acquire, unsafely while the app is in the background.
+   SDL's own failed re-make of a surface ("Failed to recreate Vulkan surface") isn't one: SDL destroyed that surface
+   already and keeps its handle, so a release would destroy it again; it fails as before. The first image after a
+   recovery says so with SDL_Log (logcat on Android), once a process, with the frames skipped. */
 BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window);
 /* At a frame's start (btbh_gpu_window_hdr_frame_start, before its HDR re-check: a present's, or a scene prewarm's;
    btbh_gpu_window.c): with the surface lost, the window shown, not minimized and not 0 x 0, and no try since the last
@@ -1208,8 +1217,13 @@ void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window);
    - _set_surface_lost_test: the same with "vkAcquireNextImageKHR VK_ERROR_SURFACE_LOST_KHR (test)".
    - _set_surface_claim_test: the next `count` tries' claims fail ("the claim failed (test)"); with `unkept`, they
      succeed in SDL and are undone at once, as SDL 3.4.2's claim of a 0 x 0 surface returns true and keeps nothing.
-   - _set_surface_hdr_refusal_test: the restore sees the window's HDR composition as not offered. */
+   - _set_surface_hdr_refusal_test: the restore sees the window's HDR composition as not offered.
+   - _set_acquire_no_image_test (SDL 3.4.22 bump): the next `count` acquires that would ask SDL return true with no
+     image without asking it, as SDL 3.4.6+ does when vkAcquireNextImageKHR returns VK_ERROR_SURFACE_LOST_KHR; with
+     `android`, the window reads an acquire with no image as on Android (a lost surface unless SDL reports the window
+     hidden), SDL's own answers included. */
 void btbh_gpu_window_set_acquire_failure_test(BTBHGPUWindow *window, uint32_t count, const char *error);
+void btbh_gpu_window_set_acquire_no_image_test(BTBHGPUWindow *window, uint32_t count, bool android);
 void btbh_gpu_window_set_surface_lost_test(BTBHGPUWindow *window, uint32_t count);
 void btbh_gpu_window_set_surface_claim_test(BTBHGPUWindow *window, uint32_t count, bool unkept);
 void btbh_gpu_window_set_surface_hdr_refusal_test(BTBHGPUWindow *window, bool refuse);

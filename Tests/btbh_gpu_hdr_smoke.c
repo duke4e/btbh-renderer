@@ -621,7 +621,7 @@ static void check_plain_window(BTBHGPUDevice *device) {
     char line[BTBH_GPU_HDR_DESCRIBE_CAPACITY];
     const uint32_t length = btbh_gpu_window_hdr_describe(smoke.window, line, sizeof(line));
     assert(length > 0u && length < sizeof(line) && strncmp(line, "BTBH_GPU_HDR event=claim", 24) == 0);
-    assert(strstr(line, "metadata=0 (SDL 3.4.2 has no call)") != NULL);
+    assert(strstr(line, "metadata=0 (SDL 3.4 has no call)") != NULL);
     assert(strstr(line, " cause=claim overrides=none") != NULL);
     assert(strstr(line, " knee=auto tau=auto hsat=0.00 metadata=0") != NULL);
     assert(strstr(line, " peak_source=") != NULL && strstr(line, " switch_ms=") != NULL);
