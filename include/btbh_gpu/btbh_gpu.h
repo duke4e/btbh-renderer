@@ -178,9 +178,10 @@ typedef struct BTBHGPUWindowReport {
     uint8_t minimized;
     uint8_t hidden;
     /* 1 (since 0.24.1) when btbh_gpu_window_present_clear returned OK but skipped the frame because the window's
-       swapchain surface is lost (see btbh_gpu_window_present_clear), minimized or hidden or not: nothing was presented.
-       0 otherwise, the frame of a minimized or hidden window whose surface isn't lost included (it presents nothing
-       either, as before). It takes a reserved byte: the report keeps 0.24.0's size. */
+       swapchain surface is lost (see btbh_gpu_window_present_clear), minimized or hidden or not: nothing was presented
+       (on Android, since the SDL 3.4.22 bump, every present of a minimized or hidden window). 0 otherwise, the frame of
+       a minimized or hidden window whose surface isn't lost included (off Android; it presents nothing either, as
+       before). It takes a reserved byte: the report keeps 0.24.0's size. */
     uint8_t swapchain_skipped;
     uint8_t reserved[4];
     char message[256];
@@ -2464,9 +2465,13 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    A lost swapchain surface (since 0.24.1; this call and btbh_gpu_window_canvas_present alike). Android destroys the
    window's surface when the app goes to the background; with SDL 3.4's Vulkan backend every later swapchain acquire
    can then fail ("vkGetPhysicalDeviceSurfacePresentModesKHR VK_ERROR_SURFACE_LOST_KHR"), which 0.24.0 returned as
-   an error. Now an acquire whose SDL error names a lost surface skips the frame instead (and so, on Android, does an
-   acquire that SDL 3.4.6 and later answer with no image when vkAcquireNextImageKHR itself meets the loss; the
-   renderer's recovery below then runs before SDL's own re-make of the surface, which is unsafe in the background):
+   an error. Now an acquire whose SDL error names a lost surface skips the frame instead. Since the SDL 3.4.22 bump so
+   does, before SDL is asked, a surface re-make SDL has pending (SDL 3.4.6 and later flag the surface when
+   vkAcquireNextImageKHR or vkQueuePresentKHR meets the loss, answer the acquire with no image and the present with
+   success, and would make the surface again at their next acquire: on Windows that leaves the old swapchain holding
+   the window, on Android in the background it fails), and on Android a present while SDL reports the window minimized
+   or hidden (the app is in the background), which doesn't ask SDL for an image. The renderer's recovery replaces
+   SDL's re-make in every case:
    - the call returns BTBH_GPU_OK, and btbh_gpu_window_frame_skipped says 1 (this call's report also has
      swapchain_skipped 1): the frame's offscreen work (the scene, the canvas's target passes) is submitted, nothing is
      presented, and a read-back requested for the frame fails, as on a minimized window;
@@ -2474,7 +2479,8 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
      and claims it again, which makes a new surface, and gives the new swapchain the window's present mode (chosen
      again for the host's request) and its HDR composition (RFC 0017; SDR with the fallback LOST if the new surface
      doesn't offer it); the frames in flight, the device's setting, carry over. That frame draws as usual, and the
-     first one says so with SDL_Log (logcat on Android), once a process, with the frames skipped;
+     first one says so with SDL_Log (logcat on Android), once a process, with the frames skipped. A re-make SDL has
+     pending at a frame's start is made there, and that frame draws;
    - while the window is hidden, minimized (Android minimizes it in the background, at the pump below) or 0 x 0, the
      frames are skipped, no new surface is tried, and each waits for the GPU to finish the one before; at most one try
      a frame, at its start;
@@ -2489,10 +2495,13 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    is gone, which SDL 3.4.2 handed to the driver as NULL, and the process died; SDL 3.4.14 and later (0a7820f; the
    renderer pins 3.4.22) fail that claim instead, and the renderer tries again at the next frame, counting it toward
    the bound. The renderer doesn't pump events inside a present. The pump makes such a try unlikely, not impossible:
-   the surface can still go between the pump and that frame's try, as it can in SDL's own surface re-make. A host
-   that pumps once a frame, or stops drawing between SDL's background and foreground
-   events, sees one skipped frame when the app comes back. Call the presents, and btbh_gpu_window_hdr_state, on one
-   thread: a recovery releases SDL's window data. Other acquire failures fail the frame as before. */
+   the surface can still go between the pump and that frame's try. A host that pumps once a frame sees one skipped
+   frame in the background (SDL 3.4.22's pump returns once after the pause) and none or one when the app comes back;
+   one that stops drawing on SDL_EVENT_WILL_ENTER_BACKGROUND until SDL_EVENT_DID_ENTER_FOREGROUND sees none or one
+   when it comes back. SDL's own failed surface re-make ("Failed to recreate Vulkan surface!") can't happen through
+   the renderer's acquires any more; if it did, SDL keeps the destroyed surface, and neither a release nor SDL's next
+   acquire is safe: the present fails, as in 0.24.0. Call the presents, and btbh_gpu_window_hdr_state, on one thread:
+   a recovery releases SDL's window data. Other acquire failures fail the frame as before. */
 BTBHGPUResult btbh_gpu_window_present_clear(
     BTBHGPUWindow *window,
     uint8_t red,
@@ -2503,10 +2512,12 @@ BTBHGPUResult btbh_gpu_window_present_clear(
 );
 /* Since 0.24.1 (BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED): 1 when the window's last present,
    btbh_gpu_window_canvas_present or btbh_gpu_window_present_clear, returned BTBH_GPU_OK but skipped its frame because
-   the window's swapchain surface is lost (see btbh_gpu_window_present_clear), the window minimized or hidden or not:
-   nothing was presented. 0 otherwise: a frame presented, a present that failed, the frame of a minimized or hidden
-   window whose surface isn't lost (which presents nothing either, as before), no present yet, or a NULL window. The
-   canvas's way to know (BTBHGPUCanvasReport keeps 0.24.0's layout); present_clear's report also says it. */
+   the window's swapchain surface is lost (see btbh_gpu_window_present_clear), the window minimized or hidden or not
+   (on Android, since the SDL 3.4.22 bump, every present of a minimized or hidden window: the app is in the
+   background): nothing was presented. 0 otherwise: a frame presented, a present that failed, the frame of a
+   minimized or hidden window whose surface isn't lost (off Android; it presents nothing either, as before), no
+   present yet, or a NULL window. The canvas's way to know (BTBHGPUCanvasReport keeps 0.24.0's layout);
+   present_clear's report also says it. */
 uint8_t btbh_gpu_window_frame_skipped(const BTBHGPUWindow *window);
 BTBHGPUResult btbh_gpu_window_poll_events(
     BTBHGPUWindow *window,

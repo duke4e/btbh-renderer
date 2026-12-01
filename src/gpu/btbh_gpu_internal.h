@@ -422,11 +422,18 @@ struct BTBHGPUWindow {
     uint32_t test_claim_failures;
     bool test_claim_unkept;
     bool test_surface_refuses_hdr;
-    /* (btbh_gpu_window_set_acquire_no_image_test, SDL 3.4.22 bump: the acquires still to return true with no image, as
-       SDL 3.4.6+ does after vkAcquireNextImageKHR's VK_ERROR_SURFACE_LOST_KHR; reading SDL's no-image answers as on
-       Android, btbh_gpu_window_no_image_lost.) */
+    /* (btbh_gpu_window_set_acquire_no_image_test, SDL 3.4.22 bump: the acquires still to return true with no image
+       without asking SDL; the window read as on Android, btbh_gpu_window_acquire_swapchain's rules.) */
     uint32_t test_acquire_no_image;
     bool test_no_image_android;
+    void (*test_no_image_sdl_state)(BTBHGPUWindow *window);
+    /* (btbh_gpu_window_set_sdl_data_unreadable_test: btbh_gpu_window_sdl_remake answers UNKNOWN, as with an SDL whose
+       window data the renderer doesn't know.) */
+    bool test_sdl_data_unreadable;
+    /* SDL's own surface re-make failed ("Failed to recreate Vulkan surface!"): SDL keeps the destroyed surface with its
+       re-make flag set, so the flag isn't read as a loss (the release would destroy the surface again) until the next
+       image. */
+    bool sdl_surface_stale;
 };
 
 struct BTBHGPUTexture {
@@ -1173,6 +1180,33 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window);
    at 60 Hz; on Android the surface is made again at the first frame's start after the window shows: one skipped
    frame). A frame start that can't try (the window hidden, minimized or 0 x 0) starts the count again. */
 #define BTBH_GPU_SWAPCHAIN_LOST_FRAME_LIMIT 60u
+/* SDL 3.4.22 bump: whether SDL's Vulkan backend has a surface re-make pending for a window (its window data's
+   needsSurfaceRecreate: set where vkAcquireNextImageKHR or vkQueuePresentKHR met VK_ERROR_SURFACE_LOST_KHR, cleared
+   once its own re-make has worked). NONE also for a window not claimed, released, or on another backend; UNKNOWN for
+   an SDL outside BTBH_GPU_SDL_WINDOW_HEAD_FIRST..LAST (the versions whose window data the renderer reads: the same
+   first fields in every 3.4 tag from 3.4.2 to 3.4.22) or whose data doesn't hold what that layout must
+   (btbh_gpu_window.c). btbh_gpu_surface_lost_smoke fails when the pinned SDL reads UNKNOWN: a bump past LAST must
+   check SDL_gpu_vulkan.c's WindowData and move LAST. */
+typedef enum BTBHGPUSDLRemake {
+    BTBH_GPU_SDL_REMAKE_NONE = 0,
+    BTBH_GPU_SDL_REMAKE_PENDING = 1,
+    BTBH_GPU_SDL_REMAKE_UNKNOWN = 2
+} BTBHGPUSDLRemake;
+#define BTBH_GPU_SDL_WINDOW_HEAD_FIRST SDL_VERSIONNUM(3, 4, 2)
+#define BTBH_GPU_SDL_WINDOW_HEAD_LAST SDL_VERSIONNUM(3, 4, 22)
+#define BTBH_GPU_SDL_REMAKE_REASON \
+    "SDL flagged the surface lost (a present or an acquire met VK_ERROR_SURFACE_LOST_KHR) and would make it again " \
+    "itself"
+BTBHGPUSDLRemake btbh_gpu_window_sdl_remake(const BTBHGPUWindow *window);
+/* A surface re-make SDL has pending (btbh_gpu_window_sdl_remake PENDING, and SDL's own re-make hasn't failed on the
+   window) taken by the renderer: the window's surface marked lost (BTBH_GPU_SDL_REMAKE_REASON), so that SDL isn't asked
+   for an image or a swapchain until the renderer has released and claimed the window. True when the surface is lost
+   (now or before); the callers that would call SDL_SetGPUSwapchainParameters keep the request for the restore then
+   (set_present_mode, the HDR switch), and the frame's start (btbh_gpu_window_surface_frame_start) recovers it. */
+bool btbh_gpu_window_take_sdl_remake(BTBHGPUWindow *window);
+/* Whether the window can take a new surface: SDL reports it neither hidden nor minimized, and its size in pixels isn't
+   0 (btbh_gpu_window.c). */
+bool btbh_gpu_window_surface_showable(const BTBHGPUWindow *window);
 typedef enum BTBHGPUSwapchainAcquire {
     /* SDL's image, or none (a minimized or hidden window: nothing to present, as before). */
     BTBH_GPU_SWAPCHAIN_ACQUIRED = 0,
@@ -1190,12 +1224,15 @@ typedef enum BTBHGPUSwapchainAcquire {
    frame start's try (surface_recreate_tried), whatever it returns. A failure whose error
    names a lost surface (VK_ERROR_SURFACE_LOST_KHR from any Vulkan call, VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, a surface
    that no longer presents) skips the frame, and so does every frame after it, without asking SDL, until a frame's start
-   has made the surface again (btbh_gpu_window_surface_frame_start). On Android, so does an acquire with no image for a
-   window SDL doesn't report hidden: SDL 3.4.6+'s answer to vkAcquireNextImageKHR's VK_ERROR_SURFACE_LOST_KHR, after
-   which SDL would make the surface again itself at its next acquire, unsafely while the app is in the background.
-   SDL's own failed re-make of a surface ("Failed to recreate Vulkan surface") isn't one: SDL destroyed that surface
-   already and keeps its handle, so a release would destroy it again; it fails as before. The first image after a
-   recovery says so with SDL_Log (logcat on Android), once a process, with the frames skipped. */
+   has made the surface again (btbh_gpu_window_surface_frame_start). Since the SDL 3.4.22 bump, so do (the rules at
+   btbh_gpu_window_acquire_swapchain): a surface re-make SDL has pending (btbh_gpu_window_sdl_remake), before SDL is
+   asked; an acquire with no image while SDL has one pending (SDL 3.4.6+'s answer to vkAcquireNextImageKHR's
+   VK_ERROR_SURFACE_LOST_KHR), or, where SDL's flag can't be read, for a window that can show; and on Android a
+   window SDL reports minimized or hidden, which SDL isn't asked for (the app is in the background). SDL's own failed
+   re-make of a surface ("Failed to recreate Vulkan surface") isn't one: SDL destroyed that surface already and keeps
+   its handle, so a release would destroy it again; it fails as before, and the window's re-make flag isn't read as a
+   loss until the next image (sdl_surface_stale). The first image after a recovery says so with SDL_Log (logcat on
+   Android), once a process, with the frames skipped. */
 BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window);
 /* At a frame's start (btbh_gpu_window_hdr_frame_start, before its HDR re-check: a present's, or a scene prewarm's;
    btbh_gpu_window.c): with the surface lost, the window shown, not minimized and not 0 x 0, and no try since the last
@@ -1219,11 +1256,19 @@ void btbh_gpu_window_surface_frame_start(BTBHGPUWindow *window);
      succeed in SDL and are undone at once, as SDL 3.4.2's claim of a 0 x 0 surface returns true and keeps nothing.
    - _set_surface_hdr_refusal_test: the restore sees the window's HDR composition as not offered.
    - _set_acquire_no_image_test (SDL 3.4.22 bump): the next `count` acquires that would ask SDL return true with no
-     image without asking it, as SDL 3.4.6+ does when vkAcquireNextImageKHR returns VK_ERROR_SURFACE_LOST_KHR; with
-     `android`, the window reads an acquire with no image as on Android (a lost surface unless SDL reports the window
-     hidden), SDL's own answers included. */
+     image without asking it, after calling `sdl_state` (if not NULL) to leave SDL in the state its answer leaves:
+     nothing for a hidden window or a 0 x 0 surface, the re-make flags for a surface vkAcquireNextImageKHR found lost
+     (the smoke sets them in SDL's window data); with `android`, the window is read as on Android (not asked while SDL
+     reports it minimized or hidden).
+   - _set_sdl_data_unreadable_test (SDL 3.4.22 bump): btbh_gpu_window_sdl_remake answers UNKNOWN for the window. */
 void btbh_gpu_window_set_acquire_failure_test(BTBHGPUWindow *window, uint32_t count, const char *error);
-void btbh_gpu_window_set_acquire_no_image_test(BTBHGPUWindow *window, uint32_t count, bool android);
+void btbh_gpu_window_set_acquire_no_image_test(
+    BTBHGPUWindow *window,
+    uint32_t count,
+    bool android,
+    void (*sdl_state)(BTBHGPUWindow *window)
+);
+void btbh_gpu_window_set_sdl_data_unreadable_test(BTBHGPUWindow *window, bool unreadable);
 void btbh_gpu_window_set_surface_lost_test(BTBHGPUWindow *window, uint32_t count);
 void btbh_gpu_window_set_surface_claim_test(BTBHGPUWindow *window, uint32_t count, bool unkept);
 void btbh_gpu_window_set_surface_hdr_refusal_test(BTBHGPUWindow *window, bool refuse);

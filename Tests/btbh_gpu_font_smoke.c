@@ -24,6 +24,8 @@
  *   text-<size>px-ex-snap.png   the ex row with BTBH_GPU_FONT_FLAG_SNAP_X_HEIGHT (compare -ex.png)
  *   probe-<size>px-ex-vs-snap.png  "xxx zzz uuu vvv nnn ooo eee" without (left) and with (right) it
  *   text-extras.png, text-extras-x4.png  ex, ex-r8, ex-snap and the probe for each size
+ * Since the SDL 3.4.22 bump: a canvas pass into a target whose scissor reaches past the target is clamped to it (no
+ * assertion from SDL 3.4.18's debug mode, the pixels of the same scissor inside the target).
  *
  * The face is Titillium Web SemiBold (SIL OFL 1.1, Tests/Fixtures/OFL-TitilliumWeb.txt), CHIMERA's UI
  * face. It needs a GPU and the canvas shaders; with neither it is skipped (77). */
@@ -1041,6 +1043,94 @@ static float row_peak(const uint8_t *pixels, uint32_t y, uint32_t x0, uint32_t x
 #define EXTRA_COUNT 3u
 #define PROBE_LETTERS 7u
 
+/* SDL's assertions while a check runs (counted, then ignored: SDL then goes on as a release build without the debug
+   layer's check would not, returning before the call). */
+static int sdl_assertions;
+static char sdl_assertion[256];
+
+static SDL_AssertState SDLCALL count_assertion(const SDL_AssertData *data, void *userdata) {
+    (void)userdata;
+    sdl_assertions += 1;
+    (void)snprintf(sdl_assertion, sizeof(sdl_assertion), "%s", data->condition != NULL ? data->condition : "");
+    return SDL_ASSERTION_IGNORE;
+}
+
+/* Draws the full-target quad into a 64 x 48 target through two batches with these scissors; the target's bytes. */
+static uint8_t *draw_scissored(BTBHGPUWindow *window, const int32_t scissors[2][4]) {
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(
+        window, 64u, 48u, BTBH_GPU_TEXTURE_FILTER_NEAREST, &texture_report);
+    assert(target != NULL);
+    const BTBHGPUCanvasVertex corners[4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {64.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {64.0f, 48.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, 48.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+    };
+    const int order[6] = {0, 1, 2, 0, 2, 3};
+    BTBHGPUCanvasVertex quad[6];
+    for (int i = 0; i < 6; i += 1) {
+        quad[i] = corners[order[i]];
+    }
+    BTBHGPUCanvasBatch batches[2];
+    memset(batches, 0, sizeof(batches));
+    for (int b = 0; b < 2; b += 1) {
+        batches[b].first_vertex = 0u;
+        batches[b].vertex_count = 6u;
+        batches[b].blend_mode = BTBH_GPU_CANVAS_BLEND_ALPHA;
+        batches[b].scissor_enabled = 1u;
+        batches[b].scissor_x = scissors[b][0];
+        batches[b].scissor_y = scissors[b][1];
+        batches[b].scissor_width = scissors[b][2];
+        batches[b].scissor_height = scissors[b][3];
+    }
+    BTBHGPUCanvasPass pass;
+    memset(&pass, 0, sizeof(pass));
+    pass.batch_count = 2u;
+    pass.target = target;
+    pass.clear_enabled = 1u;
+    pass.clear_alpha = 255u;
+    BTBHGPUCanvasReport report;
+    const BTBHGPUResult result = btbh_gpu_window_canvas_present(window, shader_paths[0], shader_paths[1],
+        shader_paths[2], SMOKE_SHADER_FORMAT, quad, 6u, batches, 2u, &pass, 1u, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "canvas: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    uint8_t *pixels = read_texture(window, target);
+    btbh_gpu_texture_destroy(target);
+    return pixels;
+}
+
+/* SDL 3.4.22 bump (review L4): a host's scissor on a canvas pass into a target that reaches past the target (or starts
+   left of or above it) is clamped to the target. SDL 3.4.18's debug mode (this smoke's device) asserts on a scissor
+   past the pass's targets and drops it, and Vulkan forbids a negative offset; the clamp draws the same pixels as the
+   host's rect does on the target. Checked against the same draw with the scissors already inside, byte for byte, and
+   with no SDL assertion. */
+static void check_target_scissor(BTBHGPUWindow *window) {
+    const int32_t outside[2][4] = {{-10, -6, 50, 30}, {40, 30, 100, 100}};
+    const int32_t inside[2][4] = {{0, 0, 40, 24}, {40, 30, 24, 18}};
+    void *previous_userdata = NULL;
+    SDL_AssertionHandler previous = SDL_GetAssertionHandler(&previous_userdata);
+    sdl_assertions = 0;
+    SDL_SetAssertionHandler(count_assertion, NULL);
+    uint8_t *clamped = draw_scissored(window, outside);
+    const int assertions = sdl_assertions;
+    SDL_SetAssertionHandler(previous, previous_userdata);
+    uint8_t *reference = draw_scissored(window, inside);
+    uint32_t differing = 0u;
+    uint32_t lit = 0u;
+    for (uint32_t i = 0u; i < 64u * 48u; i += 1u) {
+        differing += memcmp(&clamped[i * 4u], &reference[i * 4u], 4u) != 0 ? 1u : 0u;
+        lit += reference[i * 4u] > 128u ? 1u : 0u;
+    }
+    printf("target scissor past the target: %d SDL assertions (%s), %u of %u pixels differ from the scissor inside it, "
+        "%u lit\n", assertions, assertions != 0 ? sdl_assertion : "none", differing, 64u * 48u, lit);
+    assert(assertions == 0 && differing == 0u && lit == 40u * 24u + 24u * 18u);
+    free(clamped);
+    free(reference);
+}
+
 /* The three font flags drawn: the line at 10, 12 and 16 px from the RGBA atlas, the R8 atlas and with
    the x-height snapped, and a probe row of lowercase without and with the snap, read back:
    text-<size>px-ex-r8.png, text-<size>px-ex-snap.png (compare text-<size>px-ex.png), and
@@ -1335,6 +1425,7 @@ int main(void) {
     check_coverage_curve(window);
     check_readback(window);
     check_extras_readback(window);
+    check_target_scissor(window);
 
     /* A font outlives its window: metrics and kerning still answer. */
     BTBHGPUFontReport report;
