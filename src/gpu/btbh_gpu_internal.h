@@ -203,6 +203,12 @@ struct BTBHGPUDevice {
     SDL_GPUTexture *lean_detail_texture;
     SDL_GPUSampler *lean_detail_sampler;
     uint32_t lean_detail_users;
+    /* The frames in flight a claim set on SDL's device (SDL_SetGPUAllowedFramesInFlight; 0 until the first claim). SDL
+       makes every claimed window's swapchain again when they are set (SDL_gpu_vulkan.c:10403-10424 in 3.4.22), so a
+       claim sets them only when they change: a window whose surface SDL has flagged lost would otherwise get its new
+       swapchain over the old one, which on Windows kills that window and fails the claim (the delta review's
+       experiment D). Since the SDL 3.4.22 bump's delta review. */
+    uint32_t allowed_frames_in_flight;
 };
 
 struct BTBHGPUWindow {
@@ -431,8 +437,10 @@ struct BTBHGPUWindow {
        window data the renderer doesn't know.) */
     bool test_sdl_data_unreadable;
     /* SDL's own surface re-make failed ("Failed to recreate Vulkan surface!"): SDL keeps the destroyed surface with its
-       re-make flag set, so the flag isn't read as a loss (the release would destroy the surface again) until the next
-       image. */
+       re-make flag set. From then on the renderer asks SDL nothing about the window's swapchain: every acquire fails
+       without asking SDL (SDL's would destroy the surface again; BTBH_GPU_SDL_STALE_REASON), the setters keep their
+       request, and the flag isn't read as a loss (the release would destroy it again too). Since the delta review it is
+       never cleared: no image comes again. */
     bool sdl_surface_stale;
 };
 
@@ -1171,9 +1179,9 @@ bool btbh_gpu_window_hdr_acquire_failed(BTBHGPUWindow *window);
 /* A lost swapchain surface (0.24.1). SDL 3.4.2's Vulkan backend makes a lost surface again only after a present met
    VK_ERROR_SURFACE_LOST_KHR; when the swapchain's own re-make meets it first (Android's home and back), every later
    acquire fails. The renderer releases the window from the GPU device and claims it again, which makes a new surface,
-   and gives the new swapchain what the window had set. SDL 3.4.6+ (3939fb0) also makes the surface again itself after
-   vkAcquireNextImageKHR met the loss (that acquire returns no image and no error); on Android the renderer reads that
-   answer as the loss and recovers first (btbh_gpu_window_acquire_swapchain), elsewhere SDL's re-make stands. */
+   and gives the new swapchain what the window had set. SDL 3.4.6+ (3939fb0) also flags the surface for its own re-make
+   where vkAcquireNextImageKHR or vkQueuePresentKHR met the loss; since the SDL 3.4.22 bump the renderer takes that
+   flag and makes the surface itself, on every platform (btbh_gpu_window_take_sdl_remake). */
 /* The frames in a row that a lost surface may skip while they try to make it again (each counted at its try: a frame
    start's try that failed, the acquire that met the loss; one count a frame): the next one fails, and every one after
    it until an acquire succeeds (60, a second
@@ -1197,6 +1205,11 @@ typedef enum BTBHGPUSDLRemake {
 #define BTBH_GPU_SDL_REMAKE_REASON \
     "SDL flagged the surface lost (a present or an acquire met VK_ERROR_SURFACE_LOST_KHR) and would make it again " \
     "itself"
+/* The error of every present after SDL's own re-make failed (BTBHGPUWindow.sdl_surface_stale). */
+#define BTBH_GPU_SDL_STALE_REASON \
+    "SDL's own re-make of the window's surface failed (\"Failed to recreate Vulkan surface!\") and SDL keeps the " \
+    "destroyed surface, which its next acquire would destroy again: SDL isn't asked for an image, and the window " \
+    "can't present again"
 BTBHGPUSDLRemake btbh_gpu_window_sdl_remake(const BTBHGPUWindow *window);
 /* A surface re-make SDL has pending (btbh_gpu_window_sdl_remake PENDING, and SDL's own re-make hasn't failed on the
    window) taken by the renderer: the window's surface marked lost (BTBH_GPU_SDL_REMAKE_REASON), so that SDL isn't asked
@@ -1230,9 +1243,9 @@ typedef enum BTBHGPUSwapchainAcquire {
    VK_ERROR_SURFACE_LOST_KHR), or, where SDL's flag can't be read, for a window that can show; and on Android a
    window SDL reports minimized or hidden, which SDL isn't asked for (the app is in the background). SDL's own failed
    re-make of a surface ("Failed to recreate Vulkan surface") isn't one: SDL destroyed that surface already and keeps
-   its handle, so a release would destroy it again; it fails as before, and the window's re-make flag isn't read as a
-   loss until the next image (sdl_surface_stale). The first image after a recovery says so with SDL_Log (logcat on
-   Android), once a process, with the frames skipped. */
+   its handle, so a release would destroy it again, and so would SDL's next acquire; it fails the frame, and every
+   acquire after it fails without asking SDL (sdl_surface_stale, BTBH_GPU_SDL_STALE_REASON). The first image after a
+   recovery says so with SDL_Log (logcat on Android), once a process, with the frames skipped. */
 BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window);
 /* At a frame's start (btbh_gpu_window_hdr_frame_start, before its HDR re-check: a present's, or a scene prewarm's;
    btbh_gpu_window.c): with the surface lost, the window shown, not minimized and not 0 x 0, and no try since the last

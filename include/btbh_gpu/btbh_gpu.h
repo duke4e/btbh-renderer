@@ -2470,8 +2470,10 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    vkAcquireNextImageKHR or vkQueuePresentKHR meets the loss, answer the acquire with no image and the present with
    success, and would make the surface again at their next acquire: on Windows that leaves the old swapchain holding
    the window, on Android in the background it fails), and on Android a present while SDL reports the window minimized
-   or hidden (the app is in the background), which doesn't ask SDL for an image. The renderer's recovery replaces
-   SDL's re-make in every case:
+   or hidden (the app is in the background), which doesn't ask SDL for an image. The renderer reads SDL's flag only on
+   the SDL versions whose window data it knows (3.4.2 to 3.4.22): with another SDL a present's loss is SDL's own
+   re-make again, which on Windows leaves the window dead. The renderer's recovery replaces SDL's re-make in every
+   case:
    - the call returns BTBH_GPU_OK, and btbh_gpu_window_frame_skipped says 1 (this call's report also has
      swapchain_skipped 1): the frame's offscreen work (the scene, the canvas's target passes) is submitted, nothing is
      presented, and a read-back requested for the frame fails, as on a minimized window;
@@ -2493,15 +2495,19 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    present. On Android SDL marks the window minimized only when events are pumped, while Android drops the window's
    ANativeWindow as soon as the surface goes; a present before that pump would make the new surface from a window that
    is gone, which SDL 3.4.2 handed to the driver as NULL, and the process died; SDL 3.4.14 and later (0a7820f; the
-   renderer pins 3.4.22) fail that claim instead, and the renderer tries again at the next frame, counting it toward
+   renderer pins 3.4.22) almost always fail that claim instead (SDL checks the window without its lock and reads it
+   again for the driver: a race nanoseconds wide), and the renderer tries again at the next frame, counting it toward
    the bound. The renderer doesn't pump events inside a present. The pump makes such a try unlikely, not impossible:
    the surface can still go between the pump and that frame's try. A host that pumps once a frame sees one skipped
    frame in the background (SDL 3.4.22's pump returns once after the pause) and none or one when the app comes back;
    one that stops drawing on SDL_EVENT_WILL_ENTER_BACKGROUND until SDL_EVENT_DID_ENTER_FOREGROUND sees none or one
    when it comes back. SDL's own failed surface re-make ("Failed to recreate Vulkan surface!") can't happen through
-   the renderer's acquires any more; if it did, SDL keeps the destroyed surface, and neither a release nor SDL's next
-   acquire is safe: the present fails, as in 0.24.0. Call the presents, and btbh_gpu_window_hdr_state, on one thread:
-   a recovery releases SDL's window data. Other acquire failures fail the frame as before. */
+   the renderer's acquires on SDL 3.4.2 to 3.4.22 any more; if it did, SDL keeps the destroyed surface, and neither a
+   release nor SDL's next acquire is safe: that present fails, and so does every present of the window after it,
+   without asking SDL (the setters keep their requests); the window can't present again, and its destroy still
+   releases it from SDL, which destroys that surface again. A host that stops drawing in the background avoids it.
+   Call the presents, and btbh_gpu_window_hdr_state, on one thread: a recovery releases SDL's window data. Other
+   acquire failures fail the frame as before. */
 BTBHGPUResult btbh_gpu_window_present_clear(
     BTBHGPUWindow *window,
     uint8_t red,

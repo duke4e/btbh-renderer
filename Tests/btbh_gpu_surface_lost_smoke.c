@@ -16,7 +16,8 @@
  * - present_clear's acquire: the frame skipped (the window report's swapchain_skipped and the query), then made
  *   again; a window in HDR10 whose new surface doesn't offer it goes to SDR with the fallback LOST, SDL's lists asked
  *   again. The host's SDL error survives. A failure that isn't a loss ("Failed to recreate Vulkan surface!", or no
- *   error at all with a stale loss left as SDL's error) fails the present and loses nothing.
+ *   error at all with a stale loss left as SDL's error) fails the present and loses nothing; after SDL's failed re-make
+ *   every present fails without asking SDL.
  * - The host's SDL error, 700 characters: whole after a normal present, a loss's skipped frame and the recovery.
  * - Real HDR10 where SDL offers it (this PC: FORCE with the OS's HDR off): SDL's swapchain is HDR10 again after the
  *   loss, and the window's HDR state unchanged.
@@ -35,8 +36,11 @@
  *   loss is skipped and made again at the next frame, a present's at the next frame's start (which draws), a present
  *   mode set meanwhile kept for it, a loss between a scene and its canvas skipped by the acquire; no image without
  *   the flags (a 0 x 0 surface) and a minimized window's frames lose nothing; with the flags unread (an SDL the
- *   renderer doesn't know), no image for a window that can show is the loss; after SDL's own failed re-make the flag
- *   isn't taken. The renderer reads SDL's flag on the pinned SDL (else the smoke fails).
+ *   renderer doesn't know), no image for a window that can show is the loss; after SDL's own failed re-make SDL isn't
+ *   asked again (its surface, swapchain and flags untouched while every present fails) and the flag isn't taken. An HDR
+ *   switch set meanwhile is kept, SDL not asked, and the next frame makes the surface in it (where SDL offers HDR10).
+ *   Another window claimed meanwhile leaves the flagged one to the renderer, which makes it at its next frame. The
+ *   renderer reads SDL's flag on the pinned SDL (else the smoke fails).
  * - Android's background (the window read as Android): minimized or hidden, SDL isn't asked and the frames are
  *   skipped, SDL's surface, swapchain and flags untouched (a present's loss before the pause included); the first
  *   frame that shows releases and claims the window and draws.
@@ -771,18 +775,24 @@ static void check_present_clear(BTBHGPUDevice *device) {
     printf("present_clear: skipped, made again; an HDR10 window the new surface doesn't offer (%s): %s\n",
         hdr10 ? "the test hook" : "SDL offers none here", state.message);
     assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
-    /* Failures that aren't a loss fail the present as before, and lose nothing: SDL's own failed re-make of a surface
-       (SDL destroyed it already: a release would destroy it again); an acquire that sets no error, with a stale loss
-       left as SDL's error. */
-    btbh_gpu_window_set_acquire_failure_test(window, 1u, "Failed to recreate Vulkan surface!");
-    assert(clear(&smoke, &report) != BTBH_GPU_OK && !skipped(&smoke) && !window->surface_lost);
-    assert(strstr(report.message, "Failed to recreate Vulkan surface!") != NULL);
+    /* Failures that aren't a loss fail the present as before, and lose nothing: an acquire that sets no error, with a
+       stale loss left as SDL's error; SDL's own failed re-make of a surface (SDL destroyed it already: a release would
+       destroy it again, and so would SDL's next acquire), after which every present fails without asking SDL. */
     (void)SDL_SetError("%s", "vkAcquireNextImageKHR VK_ERROR_SURFACE_LOST_KHR (a stale error)");
     btbh_gpu_window_set_acquire_failure_test(window, 1u, NULL);
     assert(clear(&smoke, &report) != BTBH_GPU_OK && !skipped(&smoke) && !window->surface_lost);
     assert(strstr(report.message, "set no error") != NULL && window->surface_lost_count == 1u);
     assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
-    printf("present_clear: SDL's failed re-make of a surface and an acquire with no error fail, nothing lost\n");
+    btbh_gpu_window_set_acquire_failure_test(window, 1u, "Failed to recreate Vulkan surface!");
+    assert(clear(&smoke, &report) != BTBH_GPU_OK && !skipped(&smoke) && !window->surface_lost);
+    assert(strstr(report.message, "Failed to recreate Vulkan surface!") != NULL && window->sdl_surface_stale);
+    assert(clear(&smoke, &report) != BTBH_GPU_OK && !skipped(&smoke) && !window->surface_lost);
+    assert(strstr(report.message, "SDL isn't asked for an image") != NULL && window->surface_lost_count == 1u);
+    /* (The hook left SDL's real surface whole: the smoke takes the state back.) */
+    window->sdl_surface_stale = false;
+    assert(clear(&smoke, &report) == BTBH_GPU_OK && report.swapchain_skipped == 0u);
+    printf("present_clear: an acquire with no error and SDL's failed re-make of a surface fail, nothing lost; after "
+        "that re-make every present fails without asking SDL\n");
     btbh_gpu_window_destroy(window);
 }
 
@@ -1193,23 +1203,124 @@ static void check_sdl_flags(BTBHGPUDevice *device) {
     assert(btbh_gpu_window_restore(window, &state_report) == BTBH_GPU_OK);
     btbh_gpu_window_set_sdl_data_unreadable_test(window, false);
     btbh_gpu_window_set_acquire_no_image_test(window, 0u, false, NULL);
-    /* SDL's own failed re-make (its error, the flags left set as SDL leaves them): the present fails, and the flag
-       isn't taken as a loss afterwards (a release would destroy SDL's surface again), until an image. */
+    /* SDL's own failed re-make (its error, the flags left set as SDL leaves them; the delta review's DL2): the present
+       fails, and every one after it fails without asking SDL, whose acquire would destroy the surface again: SDL's
+       surface, swapchain and flags stay as SDL left them through scene and canvas frames and present_clear; a present
+       mode set meanwhile is kept, SDL not asked; the flag isn't taken as a loss (a release would destroy the surface
+       again too). */
     (void)SDL_SyncWindow(btbh_gpu_window_sdl_window(window));
     SDL_PumpEvents();
     assert(clear(&smoke, &clear_report) == BTBH_GPU_OK);
     btbh_gpu_window_set_acquire_failure_test(window, 1u, "Failed to recreate Vulkan surface!");
     assert(clear(&smoke, &clear_report) != BTBH_GPU_OK && !window->surface_lost && window->sdl_surface_stale);
     flag_sdl(window);
+    surface = sdl_surface(window);
+    swapchain = sdl_swapchain_handle(window);
     assert(!btbh_gpu_window_take_sdl_remake(window) && !window->surface_lost);
+    for (uint32_t index = 7u; index < 10u; ++index) {
+        assert(frame(&smoke, index, false, &report) != BTBH_GPU_OK && !skipped(&smoke) && !window->surface_lost);
+        assert(strstr(report.message, "SDL isn't asked for an image") != NULL);
+        assert(clear(&smoke, &clear_report) != BTBH_GPU_OK && !skipped(&smoke) && !window->surface_lost);
+        assert(sdl_flagged(window) && sdl_surface(window) == surface && sdl_swapchain_handle(window) == swapchain);
+    }
+    assert(btbh_gpu_window_set_present_mode(window, BTBH_GPU_PRESENT_MODE_VSYNC, &mode_report) == BTBH_GPU_OK);
+    assert(sdl_flagged(window) && sdl_swapchain_handle(window) == swapchain);
     SmokeVulkanWindowData *data = sdl_data(window);
+    assert(data->present_mode == modes.present_mode);
+    /* (The hook left SDL's real surface whole: the smoke takes SDL's flags and the state back; the window draws.) */
     data->needs_surface_recreate = false;
     data->needs_swapchain_recreate = false;
+    window->sdl_surface_stale = false;
     assert(clear(&smoke, &clear_report) == BTBH_GPU_OK && clear_report.swapchain_skipped == 0u);
-    assert(!window->sdl_surface_stale);
     printf("SDL's flags: a loss flagged between a scene and its canvas skipped; a minimized window's frames no loss; "
-        "unread flags: no image a loss when the window can show, not minimized; after SDL's own failed re-make the "
-        "flag isn't taken\n");
+        "unread flags: no image a loss when the window can show, not minimized; after SDL's own failed re-make every "
+        "present fails without asking SDL (its surface, swapchain and flags untouched) and the flag isn't taken\n");
+    btbh_gpu_window_destroy(window);
+}
+
+/* The delta review's DL3: an HDR switch between SDL's flags and the next frame (where SDL offers HDR10), as the
+   present mode above: kept for the new swapchain, SDL not asked (its swapchain would be made over the old one); the
+   next frame makes the surface in HDR10 and draws. Then back to SDR the same way. */
+static void check_sdl_flags_hdr(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "surface lost smoke: SDL's flags and HDR", BTBH_GPU_PRESENT_MODE_VSYNC);
+    BTBHGPUWindow *window = smoke.window;
+    if (sdl_data(window) == NULL || !offers_hdr10(&smoke)) {
+        printf("SDL's flags and an HDR switch: not run here (%s)\n",
+            sdl_data(window) == NULL ? "not Vulkan on 64-bit" : "SDL offers no HDR10");
+        btbh_gpu_window_destroy(window);
+        return;
+    }
+    SDL_GPUDevice *gpu = window->device->gpu;
+    SDL_Window *sdl_window = btbh_gpu_window_sdl_window(window);
+    BTBHGPUCanvasReport report;
+    assert(frame(&smoke, 0u, false, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    flag_sdl(window);
+    void *surface = sdl_surface(window);
+    void *swapchain = sdl_swapchain_handle(window);
+    (void)force_hdr10(&smoke);
+    assert(window->surface_lost && sdl_flagged(window));
+    assert(sdl_surface(window) == surface && sdl_swapchain_handle(window) == swapchain);
+    assert(sdl_data(window)->swapchain_composition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR);
+    assert(frame(&smoke, 1u, true, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(window->surface_recreate_count == 1u && !window->surface_lost && !sdl_flagged(window));
+    assert(SDL_GetGPUSwapchainTextureFormat(gpu, sdl_window) == SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM);
+    const SmokeSDLSwapchain hdr = sdl_swapchain(window);
+    assert(hdr.claimed && hdr.composition == SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084);
+    uint8_t *pixels = read_rgba8(&smoke);
+    free(pixels);
+    flag_sdl(window);
+    surface = sdl_surface(window);
+    swapchain = sdl_swapchain_handle(window);
+    BTBHGPUWindowHDRSettings settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.mode = BTBH_GPU_HDR_MODE_OFF;
+    BTBHGPUWindowHDRState state;
+    assert(btbh_gpu_window_set_hdr(window, &settings, &state) == BTBH_GPU_OK && state.active == 0u);
+    assert(window->surface_lost && sdl_flagged(window));
+    assert(sdl_surface(window) == surface && sdl_swapchain_handle(window) == swapchain);
+    assert(sdl_data(window)->swapchain_composition == SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084);
+    assert(frame(&smoke, 2u, false, &report) == BTBH_GPU_OK && !skipped(&smoke));
+    assert(window->surface_recreate_count == 2u && !window->surface_lost && !sdl_flagged(window));
+    const SmokeSDLSwapchain sdr = sdl_swapchain(window);
+    assert(sdr.claimed && sdr.composition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR);
+    assert(SDL_GetGPUSwapchainTextureFormat(gpu, sdl_window) == window->sdr_format);
+    printf("SDL's flags and an HDR switch: HDR10 set meanwhile kept, SDL not asked (its swapchain SDR, its flags set); "
+        "the surface made in HDR10 at the next frame, which drew; back to SDR the same way\n");
+    btbh_gpu_window_destroy(window);
+}
+
+/* The delta review's DL1: another window's claim while one window's surface is flagged lost. SDL makes every claimed
+   window's swapchain again when the frames in flight are set, and the flagged one's would be made over the old one (on
+   this PC the claim failed and the flagged window died: experiment D); the renderer sets them at the device's first
+   claim only (again only when they change). The claim works, the flagged window's SDL surface, swapchain and flags stay
+   as SDL left them, and its next frame makes the surface and draws, with SDL's image count as before. */
+static void check_other_claim(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "surface lost smoke: flagged", BTBH_GPU_PRESENT_MODE_VSYNC);
+    BTBHGPUWindow *window = smoke.window;
+    BTBHGPUWindowReport clear_report;
+    assert(clear(&smoke, &clear_report) == BTBH_GPU_OK && clear_report.swapchain_skipped == 0u);
+    if (sdl_data(window) == NULL) {
+        printf("another window's claim: SDL's flags not set here (not Vulkan on 64-bit)\n");
+        btbh_gpu_window_destroy(window);
+        return;
+    }
+    const SmokeSDLSwapchain before = sdl_swapchain(window);
+    flag_sdl(window);
+    void *surface = sdl_surface(window);
+    void *swapchain = sdl_swapchain_handle(window);
+    SmokeWindow other = open_window(device, "surface lost smoke: the other window", BTBH_GPU_PRESENT_MODE_VSYNC);
+    assert(sdl_flagged(window) && sdl_surface(window) == surface && sdl_swapchain_handle(window) == swapchain);
+    assert(clear(&other, &clear_report) == BTBH_GPU_OK && clear_report.swapchain_skipped == 0u);
+    assert(clear(&smoke, &clear_report) == BTBH_GPU_OK && clear_report.swapchain_skipped == 0u);
+    assert(clear_report.drawable_width == smoke.width && window->surface_recreate_count == 1u);
+    assert(!window->surface_lost && !sdl_flagged(window));
+    const SmokeSDLSwapchain after = sdl_swapchain(window);
+    const SmokeSDLSwapchain others = sdl_swapchain(other.window);
+    assert(after.claimed && after.image_count == before.image_count && others.image_count == before.image_count);
+    printf("another window's claim while this one's surface is flagged lost: claimed, SDL's surface, swapchain and "
+        "flags untouched; made again at the next frame, which drew (%u images, as the other window's)\n",
+        after.image_count);
+    btbh_gpu_window_destroy(other.window);
     btbh_gpu_window_destroy(window);
 }
 
@@ -1318,12 +1429,14 @@ int main(void) {
     check_claim_failure(device);
     check_unkept_claim(device);
     check_sdl_flags(device);
+    check_sdl_flags_hdr(device);
+    check_other_claim(device);
     check_android_background(device);
     SDL_SetLogOutputFunction(default_log_output, default_log_userdata);
     set_env("BTBH_GPU_ALLOWED_FRAMES_IN_FLIGHT", NULL);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
-    /* The renderer's line, said once in the process (ten windows made their surfaces again), with the frames
+    /* The renderer's line, said once in the process (a dozen windows made their surfaces again), with the frames
        skipped at the first. */
     printf("the renderer's line (SDL_Log): %u time(s): %s\n", said_count, said_line);
     assert(said_count == 1u);
