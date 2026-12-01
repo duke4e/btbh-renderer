@@ -73,6 +73,27 @@ static void test_shadow_filter_validation(void) {
     }
 }
 
+/* The spot occluder's ambient share (0.25.0, the old ibl_reserved[0]): 0 to 1, with or without SUN_ONLY; not finite,
+   below 0 or above 1 refused. */
+static void test_ambient_share_validation(void) {
+    BTBHGPUSceneLighting lighting = valid_lighting();
+    static const float accepted[4] = {0.0f, 0.15f, 0.55f, 1.0f};
+    static const float refused[5] = {-0.01f, 1.01f, 2.0f, -INFINITY, INFINITY};
+    for (uint32_t flags = 0u; flags <= 3u; ++flags) {
+        lighting.spot_occluder_flags = (uint8_t)flags;
+        for (uint32_t index = 0u; index < 4u; ++index) {
+            lighting.spot_occluder_ambient_share = accepted[index];
+            assert(btbh_gpu_scene_lighting_valid(&lighting));
+        }
+        for (uint32_t index = 0u; index < 5u; ++index) {
+            lighting.spot_occluder_ambient_share = refused[index];
+            assert(!btbh_gpu_scene_lighting_valid(&lighting));
+        }
+        lighting.spot_occluder_ambient_share = NAN;
+        assert(!btbh_gpu_scene_lighting_valid(&lighting));
+    }
+}
+
 /* RFC 0022 (0.24.0): which lean file a lean frame draws with, by its shadows and its opaque pass's colour targets; and
    the bit's one refusal, the radiance cascades (BTBH_GPU_SCENE_LEAN=0 lifts it). */
 static void test_lean_tier(void) {
@@ -123,6 +144,7 @@ static void test_lean_tier(void) {
 int main(void) {
     test_omni_shadow_validation();
     test_shadow_filter_validation();
+    test_ambient_share_validation();
     test_lean_tier();
     BTBHGPUSceneGeometryBatch batch = {0};
     batch.unlit_enabled = 1u;

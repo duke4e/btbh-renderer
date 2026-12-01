@@ -277,6 +277,17 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
         btbh_gpu_staging_release_device(device->gpu);
         /* (0.23.0: a test's slot-8 hook made on this device, btbh_gpu_scene_set_shadow_compare_test.) */
         btbh_gpu_scene_release_shadow_compare_test(device->gpu);
+        /* (Since 0.25.0, RFC 0022 phase 2: the lean files' baked surface detail, where a scene runtime still holds
+           it; the runtimes released after this release nothing of it.) */
+        if (device->lean_detail_sampler != NULL) {
+            SDL_ReleaseGPUSampler(device->gpu, device->lean_detail_sampler);
+        }
+        if (device->lean_detail_texture != NULL) {
+            SDL_ReleaseGPUTexture(device->gpu, device->lean_detail_texture);
+        }
+        device->lean_detail_sampler = NULL;
+        device->lean_detail_texture = NULL;
+        device->lean_detail_users = 0u;
         SDL_DestroyGPUDevice(device->gpu);
         device->gpu = NULL;
     }
@@ -608,7 +619,7 @@ static void btbh_gpu_lazy_record(
     SDL_UnlockSpinlock(&btbh_gpu_lazy_lock);
     if (btbh_gpu_lazy_environment_enabled()) {
         SDL_Log(
-            "BTBH_GPU_LAZY frame=%llu call=%s kind=%s ms=%.3f prewarm=%u %s",
+            "BTBH_GPU_LAZY frame=%llu call=%s kind=%s ms=%.3f prewarm_covers=%u %s",
             (unsigned long long)entry.frame_index,
             btbh_gpu_lazy_call_names[call <= 3u ? call : 0u],
             btbh_gpu_lazy_kind_names[kind],

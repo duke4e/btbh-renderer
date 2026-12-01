@@ -23,11 +23,16 @@
 // RFC 0022 (since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the lean scene shader tier, compile-time cuts of
 // this shader in production_model_lean*.frag (BTBH_LEAN 1), for Be The Bullet Hell v2's phones: the material,
 // emission, the unlit modes, the alpha cut-off, the dig mask, the sun (its shadow through the comparison taps, whatever
-// the filter) and the fill, an ambient from the first four SH coefficients, the RIM, SHATTER, DISSOLVE and
-// SOFT_PARTICLE surfaces and ICE as a flat lift; nothing else (each cut is a `#if BTBH_LEAN` where it sits). Their
-// own resource list, renumbered from 0 (below). The cuts are those diag/adreno-main-pass's round 5 measured on an
-// Adreno 650 (lean_candidate, lean_unshadowed, lean_color_only), without its keep-alive branch. All 0 (every other
-// file): this shader as it was, to the byte.
+// the filter) and the fill, the RIM, SHATTER, DISSOLVE and SOFT_PARTICLE surfaces and ICE as a flat lift; nothing else
+// (each cut is a `#if BTBH_LEAN` where it sits). Their own resource list, renumbered from 0 (below). The cuts are those
+// diag/adreno-main-pass's round 5 measured on an Adreno 650 (lean_candidate, lean_unshadowed, lean_color_only),
+// without its keep-alive branch. All 0 (every other file): this shader as it was, to the byte.
+// RFC 0022 phase 2 (since 0.25.0, the look v2 picked from diag/lean-round6's step 5 and diag/lean-round7): the full
+// shader's L2 SH ambient (all nine coefficients, diffuse), an L1 SH reflection (the first four at the reflection, times
+// the specular occlusion; no procedural sky), the surface wetness's darkening and gloss (apply_surface_wetness), and
+// the procedural surface detail's albedo from the renderer's baked array (btbh_lean_surface_detail,
+// production_detail_bake.frag.hlsl), sampled trilinear, the paving's tile varied block by block. No ripples, lamps,
+// bump, lit windows or lens glow.
 // BTBH_LEAN_SPOT_ONLY (production_model_lean_spot.frag, option (f)): the sun's lookup compiled out; the spot's own map
 // through the comparison taps as the occluder share of the sun, without the reach gather; SV_Target0 alone.
 #ifndef BTBH_LEAN
@@ -73,9 +78,10 @@ SamplerState orm_sampler : register(s3, space2);
 Texture2D<float2> brdf_lut_texture : register(t4, space2);
 SamplerState brdf_lut_sampler : register(s4, space2);
 #if BTBH_LEAN
-// RFC 0022: the lean tier's resources, only those it reads, renumbered from 0 (7 samplers, 6 unshadowed): after the
+// RFC 0022: the lean tier's resources, only those it reads, renumbered from 0 (8 samplers, 7 unshadowed): after the
 // first five, production_model_lean.frag's sun map through the comparison sampler (the sun's PCF taps) or
-// production_model_lean_spot.frag's spot map through it (the spot's own taps), then the dig mask.
+// production_model_lean_spot.frag's spot map through it (the spot's own taps), then the dig mask, then (since 0.25.0)
+// the renderer's baked surface detail (three layers: btbh_lean_surface_detail).
 #if BTBH_DIRECTIONAL_SHADOWS
 #if BTBH_LEAN_SPOT_ONLY
 Texture2D<float> spot_shadow_compare_texture : register(t5, space2);
@@ -86,9 +92,13 @@ SamplerComparisonState directional_shadow_compare_sampler : register(s5, space2)
 #endif
 Texture2D<float> dig_mask_texture : register(t6, space2);
 SamplerState dig_mask_sampler : register(s6, space2);
+Texture2DArray<float4> lean_detail_texture : register(t7, space2);
+SamplerState lean_detail_sampler : register(s7, space2);
 #else
 Texture2D<float> dig_mask_texture : register(t5, space2);
 SamplerState dig_mask_sampler : register(s5, space2);
+Texture2DArray<float4> lean_detail_texture : register(t6, space2);
+SamplerState lean_detail_sampler : register(s6, space2);
 #endif
 #else
 #if BTBH_DIRECTIONAL_SHADOWS
@@ -278,7 +288,8 @@ cbuffer MaterialPBR : register(b0, space3)
     // shadows read the particle transmittance map (particle_shadow 2, the map drawn this frame)
     float4 directional_shadow_controls;
     // x on, y softness; z the spot occluder's flags (BTBHGPUSceneLighting.spot_occluder_flags, since 0.10.0: 1 the
-    // sun only, 2 an orthographic spot matrix; spot_occluder_mode); w 0
+    // sun only, 2 an orthographic spot matrix; spot_occluder_mode); w (since 0.25.0) its share of the ambient with the
+    // sun only (spot_occluder_ambient_share, 0 to 1)
     float4 secondary_directional_shadow_controls;
     float4 spot_shadow_controls;
     float4 omni_shadow_position_range;
@@ -2241,77 +2252,7 @@ FragmentOutput rc_scene_targets(
 }
 #endif
 
-// Paving slab profile at `value` (in cells: a slab is two cells long and one wide, every other row
-// shifted by half a slab): 1 on a slab's top, 0 in its joints, with a short bevel between. `shade`
-// returns the slab's own shade in -0.5..0.5. Joints and bevels widen with the pixel footprint (cells
-// per pixel), so they never get thinner than a pixel.
-float btbh_paving_slab(float2 value, float footprint, out float shade)
-{
-    const float row = floor(value.y);
-    const float along = value.x * 0.5f + (fmod(row, 2.0f) != 0.0f ? 0.5f : 0.0f);
-    const float column = floor(along);
-    shade = btbh_detail_hash(float2(column, row) + float2(3.0f, 7.0f)) - 0.5f;
-    const float2 local = float2(frac(along) * 2.0f, frac(value.y));
-    const float2 to_joint = min(local, float2(2.0f, 1.0f) - local);
-    const float edge = min(to_joint.x, to_joint.y);
-    const float joint = 0.04f + footprint * 0.5f;
-    return smoothstep(joint, joint + 0.1f + footprint, edge);
-}
-
-// A lamp's lens (detail pattern 6: car head and tail lights, beacons) shines its own colour this many times over
-// at night, as the windows' light (surface_wetness.y) rises: bright enough to bloom.
-static const float btbh_lamp_lens_gain = 8.0f;
-
-// BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (since 0.11.0): the instance's light (btbh_instance_light_factor), set
-// by shade_fragment before anything reads it; 1 for a batch without the flag. It scales the material's emission (as
-// its energy), the glass's share of lit panes and the lamp lens's glow. Each is a product with it in place of the
-// value it scales, so at 1 every result is the value's own, bit for bit.
-static float btbh_light_factor = 1.0f;
-
-// Glass (detail pattern 5) reflects like coated glass, and its own colour shows half as strongly: what lies
-// behind a window is darker than the wall around it.
-static const float btbh_glass_reflectance = 0.12f;
-static const float btbh_glass_diffuse = 0.5f;
-
-// A glass wall's pane: a world-space grid of detail_parameters.z panes per render unit, across the wall and up
-// it (a storey and a bay each). Returns false on level glass (roofs, skylights), which has no panes. `inside` is
-// 1 within a pane and 0 on its frame; frames widen with the pixel footprint (panes per pixel), then fade into
-// the glass, so far growth stages do not shimmer.
-bool btbh_glass_pane(
-    float3 world_position,
-    float3 face_normal,
-    float footprint,
-    out float2 cell,
-    out float inside
-)
-{
-    cell = float2(0.0f, 0.0f);
-    inside = 1.0f;
-    if (length(face_normal.xz) < 0.5f)
-    {
-        return false;
-    }
-    // The wall's heading snaps to one of 16: the face normal from the position derivatives wobbles by a fraction
-    // of a degree from pixel to pixel, which a few hundred render units from the origin moved the pane edges by
-    // whole panes (ragged lit windows). A heading up to 11 degrees off stretches the panes by 2 % at most.
-    const float heading = round(atan2(face_normal.z, face_normal.x) * (8.0f / 3.14159265f))
-        * (3.14159265f / 8.0f);
-    const float2 across = float2(-sin(heading), cos(heading));
-    const float2 pane = float2(
-        dot(world_position.xz, across),
-        world_position.y
-    ) * detail_parameters.z;
-    cell = floor(pane);
-    const float2 local = frac(pane);
-    const float edge = min(min(local.x, 1.0f - local.x), min(local.y, 1.0f - local.y));
-    const float frame = 0.03f + footprint * 0.5f;
-    inside = lerp(
-        1.0f,
-        smoothstep(frame, frame + 0.04f + footprint, edge),
-        saturate((0.3f - footprint) * 5.0f)
-    );
-    return true;
-}
+#include "production_surface_detail.hlsli"
 
 // A pane's light at night (surface_wetness.y is its energy): about detail_parameters.y of the panes are lit,
 // some storeys of a block more than others, each a warm, neutral or cool white at its own brightness. The light
@@ -2343,6 +2284,161 @@ float btbh_street_darkening(float height)
 {
     return lerp(0.8f, 1.0f, saturate(height * 4.0f));
 }
+
+#if BTBH_LEAN
+// RFC 0022 phase 2 (since 0.25.0): apply_surface_detail's albedo from the renderer's baked array
+// (production_detail_bake.frag.hlsl: the same functions, each layer a tile of whole periods, each level drawn at its
+// own footprint), at the coordinates apply_surface_detail takes: the position times detail_parameters.z, its xz
+// (ground, grass, paving), the facade's three planes weighted by the face normal, the glass wall's pane grid (its
+// heading snapped to one of 16, as btbh_glass_pane), and the stains' broad lattice. The tints are the full shader's:
+// the paving's from its coefficients (quadratic in x), the grass's drift from the broad layer, the street darkening
+// and the glass's half as they are. A sample's level is the sampler's (trilinear, with the texture LOD bias as the full
+// shader scales its footprint), so the joints, frames and octaves fade as apply_surface_detail's do. No bump, no lit
+// windows, no lens glow.
+static const float btbh_lean_tile = 8.0f;
+static const float btbh_lean_broad_tile = 16.0f;
+static const float btbh_lean_cells_layer = 0.0f;
+static const float btbh_lean_paving_layer = 1.0f;
+static const float btbh_lean_broad_layer = 2.0f;
+
+float4 btbh_lean_detail_sample(float2 tile_position, float layer)
+{
+    return lean_detail_texture.SampleBias(
+        lean_detail_sampler,
+        float3(tile_position, layer),
+        procedural_controls.w
+    );
+}
+
+// The paving's tile (8 x 8 cells) varied block by block (v2's ask: at a distance, one tile repeating every 8 cells read
+// as a grid across plazas). The bond is a running bond of 2 x 1 slabs, every other row half a slab along, so a straight
+// border across the rows cuts half of them through a slab: a block is the tile's 32 whole slabs instead, 8 rows of 4,
+// its odd rows a cell to the left of its even ones (an odd row's slabs straddle x = 8k), and its borders run along the
+// joints. A hash of the block picks one of the bond's own symmetries, which map every slab onto a whole slab of the
+// tile and every joint onto a joint: a mirror along the rows (x), one across them (the rows' order), and an offset of
+// 0-7 rows and 0-7 cells along them whose parities match (differ when the rows are mirrored), so that the half-slab
+// step between rows stays where it is. A quarter turn is not one (it would stand the slabs across the rows). So each
+// block shows the tile's slabs in another order, with no slab cut at its border. The 7 bits come from a light integer
+// hash of the block (three multiplies; btbh_detail_hash's first steps), 0 for block (0, 0): the tile as baked there.
+// Its level is taken from the continuous position's derivatives (mirrors and offsets don't change it), so a quad
+// across a border takes no coarse level.
+float4 btbh_lean_paving_sample(float2 cells)
+{
+    const float row = floor(cells.y);
+    const float odd = row - 2.0f * floor(row * 0.5f);
+    const float2 block = floor(float2(cells.x + odd, cells.y) * (1.0f / btbh_lean_tile));
+    const int2 block_index = (int2)block;
+    uint hash = (uint)block_index.x * 0x8da6b343u ^ (uint)block_index.y * 0xd8163841u;
+    hash ^= hash >> 15;
+    hash *= 0x2c1b3c6du;
+    const uint bits = hash >> 25u;
+    const float2 flip = float2((bits & 1u) != 0u ? -1.0f : 1.0f, (bits & 2u) != 0u ? -1.0f : 1.0f);
+    const uint row_offset = (bits >> 2u) & 7u;
+    const uint slab_offset = ((bits >> 4u) & 6u) | ((row_offset + (bits >> 1u)) & 1u);
+    const float2 sampled = (cells - block * btbh_lean_tile) * flip + float2((float)slab_offset, (float)row_offset);
+    // The sampler's trilinear level at the untransformed position, with the texture LOD bias: 64 texels a cell.
+    const float2 position_dx = btbh_position_dx.xz;
+    const float2 position_dy = btbh_position_dy.xz;
+    const float texels = detail_parameters.z * 64.0f;
+    const float level = 0.5f * log2(max(
+        max(dot(position_dx, position_dx), dot(position_dy, position_dy)) * (texels * texels),
+        1.0e-20f
+    )) + procedural_controls.w;
+    return lean_detail_texture.SampleLevel(
+        lean_detail_sampler,
+        float3(sampled / btbh_lean_tile, btbh_lean_paving_layer),
+        level
+    );
+}
+
+void btbh_lean_surface_detail(float3 world_position, inout float4 albedo)
+{
+    const uint pattern = (uint)(detail_parameters.w + 0.5f);
+    if (pattern == 0u || pattern == 6u)
+    {
+        return;
+    }
+    if (pattern == 7u)
+    {
+        albedo.rgb *= btbh_street_darkening(world_position.y);
+        return;
+    }
+    const float x = detail_parameters.x;
+    const float3 position = world_position * detail_parameters.z;
+    // apply_surface_detail's face normal: the position's derivatives, taken at the top of shade_fragment.
+    const float3 face = cross(btbh_position_dx, btbh_position_dy);
+    const float face_area = length(face);
+    const float3 face_normal = face_area > 0.0f ? face / face_area : float3(0.0f, 1.0f, 0.0f);
+    if (pattern == 5u)
+    {
+        albedo.rgb *= btbh_glass_diffuse;
+        const float heading = round(atan2(face_normal.z, face_normal.x) * (8.0f / 3.14159265f))
+            * (3.14159265f / 8.0f);
+        const float2 across = float2(-sin(heading), cos(heading));
+        const float2 pane = float2(dot(world_position.xz, across), world_position.y) * detail_parameters.z;
+        // (Sampled on every pixel of the draw, so the sample's derivatives are the quad's; level glass, which has no
+        // panes, keeps its half.)
+        const float4 panes = btbh_lean_detail_sample(pane / btbh_lean_tile, btbh_lean_cells_layer);
+        if (length(face_normal.xz) >= 0.5f)
+        {
+            // 0.5 (1 + 2 x shade) lerp(0.6, 1, inside): the frames and the frames times the shade.
+            const float frames = panes.g * 0.5f + 0.5f;
+            const float shaded = panes.b - 0.5f;
+            albedo.rgb *= max(frames + x * 2.0f * shaded, 0.0f);
+        }
+        return;
+    }
+    const float4 broad = btbh_lean_detail_sample(
+        (position.xz * 0.083f + 5.17f) / btbh_lean_broad_tile,
+        btbh_lean_broad_layer
+    );
+    const float stain = broad.r - 0.5f;
+    float3 tint;
+    if (pattern == 4u)
+    {
+        const float4 coded = btbh_lean_paving_sample(position.xz);
+        const float c0 = coded.r * 0.3f + 0.7f;
+        const float c1 = coded.g * 4.5f - 2.75f;
+        const float c2 = coded.b * 4.5f - 2.25f;
+        const float c3 = coded.a * 2.5f - 1.25f;
+        // (1 + x (2 height + stain)) (1 + 2.4 x shade) (1 - 0.26 joint), expanded.
+        tint = (c0 + x * (c1 + x * c2) + stain * x * (c0 + x * c3)).xxx;
+    }
+    else
+    {
+        float height;
+        if (pattern == 3u)
+        {
+            float3 weights = abs(face_normal);
+            weights *= weights;
+            weights *= weights;
+            weights /= max(weights.x + weights.y + weights.z, 0.0001f);
+            height = weights.x * btbh_lean_detail_sample(position.zy / btbh_lean_tile, btbh_lean_cells_layer).r
+                + weights.y * btbh_lean_detail_sample(position.xz / btbh_lean_tile, btbh_lean_cells_layer).r
+                + weights.z * btbh_lean_detail_sample(position.xy / btbh_lean_tile, btbh_lean_cells_layer).r
+                - 0.5f * (weights.x + weights.y + weights.z);
+        }
+        else
+        {
+            height = btbh_lean_detail_sample(position.xz / btbh_lean_tile, btbh_lean_cells_layer).r - 0.5f;
+        }
+        tint = float3(1.0f, 1.0f, 1.0f) + x * (2.0f * height + stain);
+        if (pattern == 2u)
+        {
+            tint *= lerp(
+                float3(1.0f, 1.0f, 1.0f) + x * float3(0.35f, 0.1f, -0.55f),
+                float3(1.0f, 1.0f, 1.0f) + x * float3(-0.45f, 0.08f, 0.3f),
+                broad.g
+            );
+        }
+        else if (pattern == 3u)
+        {
+            tint *= btbh_street_darkening(world_position.y);
+        }
+    }
+    albedo.rgb *= max(tint, float3(0.0f, 0.0f, 0.0f));
+}
+#endif
 
 // Procedural surface detail (SurfaceDetail): albedo grain, broad stains and a bump, all from world-space
 // noise. Returns the bump as a surface gradient (Mikkelsen) built from screen-space derivatives, so it
@@ -2539,10 +2635,7 @@ float apply_surface_wetness(
     float roughness
 )
 {
-#if BTBH_LEAN
-    // (RFC 0022: dry in the lean tier.)
-    return roughness;
-#else
+    // (RFC 0022 phase 2: the lean tier takes it too, since 0.25.0.)
     const float wetness = saturate(surface_wetness.x);
     const uint pattern = (uint)(detail_parameters.w + 0.5f);
     if (wetness <= 0.0f || (pattern != 1u && pattern != 3u && pattern != 4u && pattern != 7u))
@@ -2569,7 +2662,6 @@ float apply_surface_wetness(
     const float wet = wetness * up * lerp(0.6f, 1.0f, puddle);
     albedo.rgb *= lerp(1.0f, 0.7f, wet);
     return lerp(roughness, lerp(0.22f, 0.06f, puddle), wet);
-#endif
 }
 
 #if !BTBH_LEAN
@@ -2858,8 +2950,8 @@ FragmentOutput shade_fragment(FragmentInput input)
     ).rgb;
     float3 world_gradient = float3(0.0f, 0.0f, 0.0f);
 #if BTBH_LEAN
-    // RFC 0022: no world detail, surface detail or rain in the lean tier: the batch's own material and the surface
-    // variants it keeps.
+    // RFC 0022: no world detail or rain in the lean tier: the batch's own material and the surface variants it keeps;
+    // since 0.25.0 the surface detail's albedo from the baked array, its samples before the discard (no bump).
     apply_surface(
         input,
         albedo_sample,
@@ -2868,6 +2960,7 @@ FragmentOutput shade_fragment(FragmentInput input)
         orm
     );
     float3 detail_gradient = float3(0.0f, 0.0f, 0.0f);
+    btbh_lean_surface_detail(input.world_position, albedo_sample);
 #else
     if (world_detail_mode.x != 0u)
     {
@@ -3197,16 +3290,26 @@ FragmentOutput shade_fragment(FragmentInput input)
     if (procedural_controls.y > 0.5f)
     {
 #if BTBH_LEAN
-        // RFC 0022: the lean tier's ambient, the irradiance from the first four of the nine SH coefficients (the same
-        // basis as evaluate_irradiance_sh), diffuse only: no sky, no reflection, no specular occlusion.
-        irradiance = max(
+        // RFC 0022 phase 2 (since 0.25.0): the lean tier's ambient, the full shader's irradiance (all nine SH
+        // coefficients), and an L1 SH reflection: the first four coefficients at the reflection (the same basis and
+        // clamp as evaluate_irradiance_sh) times the specular occlusion, as the full shader's broad radiance; no
+        // procedural sky.
+        irradiance = evaluate_irradiance_sh(normal);
+        irradiance *=
+            ambient_color_energy.w * occlusion;
+        const float3 reflection = reflect(-view, normal);
+        radiance = max(
             irradiance_sh[0].rgb * 0.2820948f +
-            irradiance_sh[1].rgb * (0.48860252f * normal.y) +
-            irradiance_sh[2].rgb * (0.48860252f * normal.z) +
-            irradiance_sh[3].rgb * (0.48860252f * normal.x),
+            irradiance_sh[1].rgb * (0.48860252f * reflection.y) +
+            irradiance_sh[2].rgb * (0.48860252f * reflection.z) +
+            irradiance_sh[3].rgb * (0.48860252f * reflection.x),
             0.0f
-        ) * ambient_color_energy.w * occlusion;
-        radiance = 0.0f;
+        );
+        radiance *= specular_occlusion(
+            normal_dot_view,
+            occlusion,
+            roughness
+        );
 #else
         const float3 reflection = reflect(-view, normal);
         irradiance = evaluate_irradiance_sh(normal);
@@ -3254,6 +3357,18 @@ FragmentOutput shade_fragment(FragmentInput input)
         spot_visibility(input.world_position, normal);
     const float spot_occluder =
         spot_occluder_share(input.world_position, spot_shadow_visibility);
+    // BTBHGPUSceneLighting.spot_occluder_ambient_share (since 0.25.0, secondary_directional_shadow_controls.w, 0 to 1):
+    // with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY the occluder's share also takes that much of the ambient diffuse and
+    // reflection, which keep 1 - share x it (at 0, all of them, as before). Without SUN_ONLY the share takes the
+    // ambient whole with the sun and the fill below, and this is 1. (Arithmetic, no branch: the flag's bit as 0 or 1.)
+    // production_model_lean.frag draws no occluder share (spot_occluder is 0 there): the factor would be exactly 1, so
+    // it is left out of that file.
+#if !BTBH_LEAN || BTBH_LEAN_SPOT_ONLY
+    const float spot_occluder_ambient_keep = 1.0f - spot_occluder *
+        (secondary_directional_shadow_controls.w * (float)(spot_occluder_mode() & 1u));
+    ambient_diffuse_lighting *= spot_occluder_ambient_keep;
+    ambient_specular_lighting *= spot_occluder_ambient_keep;
+#endif
 #else
     const float spot_shadow_visibility = 1.0f;
     const float spot_occluder = 0.0f;

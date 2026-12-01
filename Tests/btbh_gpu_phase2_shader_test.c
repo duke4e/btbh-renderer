@@ -456,13 +456,14 @@ int main(void)
         !require_text(BTBH_PRODUCTION_COVER_RC_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "\"samplers\": 10") ||
         !require_text(BTBH_PRODUCTION_COVER_RC_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 4") ||
         /* RFC 0022 (0.24.0): the lean files' own list (btbh_gpu_scene_lean_sampler_count): the first five, the sun's
-           or the spot's map through the comparison sampler, the dig mask; 6 unshadowed. They read the material's block
+           or the spot's map through the comparison sampler, the dig mask, and (since 0.25.0) the baked surface detail;
+           7 unshadowed. They read the material's block
            and the batch's (the dig mask's), not the world-detail table's. _lean_spot writes SV_Target0 alone, the
            others all six. */
-        !require_text(BTBH_PRODUCTION_LEAN_FRAGMENT_REFLECTION_PATH, "\"samplers\": 7, \"storage_textures\": 0") ||
+        !require_text(BTBH_PRODUCTION_LEAN_FRAGMENT_REFLECTION_PATH, "\"samplers\": 8, \"storage_textures\": 0") ||
         !require_text(BTBH_PRODUCTION_LEAN_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
         !require_text(BTBH_PRODUCTION_LEAN_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
-        !require_text(BTBH_PRODUCTION_LEAN_SPOT_FRAGMENT_REFLECTION_PATH, "\"samplers\": 7, \"storage_textures\": 0") ||
+        !require_text(BTBH_PRODUCTION_LEAN_SPOT_FRAGMENT_REFLECTION_PATH, "\"samplers\": 8, \"storage_textures\": 0") ||
         !require_text(BTBH_PRODUCTION_LEAN_SPOT_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
         !require_text(
             BTBH_PRODUCTION_LEAN_SPOT_FRAGMENT_REFLECTION_PATH,
@@ -470,10 +471,18 @@ int main(void)
         ) ||
         !require_text(
             BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH,
-            "\"samplers\": 6, \"storage_textures\": 0"
+            "\"samplers\": 7, \"storage_textures\": 0"
         ) ||
         !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
         !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
+        /* RFC 0022 phase 2 (0.25.0): the lean surface detail's bake, as btbh_gpu_scene_lean_detail_bake loads it: no
+           sampler, one uniform block (its 32 bytes of controls), one target. */
+        !require_text(
+            BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH,
+            "\"samplers\": 0, \"storage_textures\": 0, \"storage_buffers\": 0, \"uniform_buffers\": 1"
+        ) ||
+        !require_text(BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target0") ||
+        !forbid_text(BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target1") ||
         /* RFC 0010: the trace's and the finish's last texture is the sources' tops. */
         !require_text(
             BTBH_PRODUCTION_HRC_TRACE_REFLECTION_PATH,

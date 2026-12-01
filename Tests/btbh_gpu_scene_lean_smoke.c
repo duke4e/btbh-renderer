@@ -23,16 +23,16 @@
  *       views' prewarm picks as their present.
  * - Lit scenes: the sun's PCF on a lit and an unlit-shadowed slab (softness 1 and 2) within SHADOW_LEVELS of the full
  *   shader's TENT_PCF and TENT frames, a lean frame the same bytes whatever the filter (TENT, SOFT, TENT_PCF), and with
- *   the test's zero comparison map the fully shadowed frame (the taps drew, at both call sites). The L1 ambient on the
- *   six faces of a cube (SH with L0, L1 and L2 set) within KEPT_LEVELS of the same face lit by a flat ambient of the
- *   colour worked out on the CPU from the first four coefficients. The dig mask's hole and the alpha cut-off's holes at
- *   the same pixels as the full shader's.
+ *   the test's zero comparison map the fully shadowed frame (the taps drew, at both call sites). The dig mask's hole
+ *   and the alpha cut-off's holes at the same pixels as the full shader's. (Since 0.25.0 the lean look's ambient, its
+ *   reflection, the wetness and the baked surface detail have a smoke of their own: btbh_gpu_scene_lean_look_smoke.)
  * - Degraded means drawn, not broken: water, pixel water, glints, glitter, static glitter, a world detail, a
- *   world-detail table, the ground and paving patterns, wetness and rain, clouds, a cover layer, lamps and point
- *   lights, the spot light, the fill's shadow and the omni shadow each draw as the same frame without them, to the
- *   byte, where the full shaders' frames with and without them differ (the check can tell); flat ice as the batch
- *   without it with its lift and roughness given as colour and factor; a REFRACT batch draws nothing, and a lean
- *   prewarm with it makes what one without it makes (no refraction copy), where a full one makes more.
+ *   world-detail table, the patterns' bump, the rain on wet ground, the lit windows and the lamp lens's glow, clouds, a
+ *   cover layer, lamps and point lights, the spot light, the fill's shadow and the omni shadow each draw as the same
+ *   frame without them, to the byte, where the full shaders' frames with and without them differ (the check can
+ *   tell); flat ice as the batch without it with its lift and roughness given as colour and factor; a REFRACT batch
+ *   draws nothing, and a lean prewarm with it makes what one without it makes (no refraction copy), where a full one
+ *   makes more.
  * - A window's lean present (copied out with btbh_gpu_window_copy_pending_scene_texture) is the same scene rendered
  *   into a target of its size, to the byte, with the sun's shadow and with the spot's.
  * - Pipelines: a lean prewarm (window, views, render into a target) then lean frames (presents, views, renders) make 0
@@ -53,7 +53,9 @@
  * passes' (btbh_gpu_smoke_runs_verify.h). BTBH_LEAN_SMOKE_COST_LOG=1 (CTest's btbh_gpu_scene_lean_smoke_cost_log): only
  * the cost log's check (check_cost_log), its lines read back from stdout: a lean present's frame line ends with
  * tier=lean, a full one's doesn't; a lean present dropped (its scene copied out, submitted outside the canvas) or
- * failed (no lean file), then a canvas-only frame: no tier=lean; FSR 3's lean frames (the sun's and (f), degraded),
+ * failed (no lean file), then a canvas-only frame: no tier=lean; a frozen frame (the present captured with
+ * btbh_gpu_window_capture_pending_scene_texture, then the canvas, since 0.25.0): tier=lean from a lean present, none
+ * from a full one, none on the canvas-only frame after; FSR 3's lean frames (the sun's and (f), degraded),
  * after a lean prewarm with FSR 3, draw, make nothing, and say tier=lean (on Metal, which keeps FSR 1, the same frames
  * through FSR 1, (f) not degraded); a render into a target's line says it for a lean render alone. On Metal two lean
  * files that draw the same light may differ by 1 level (its fast math); Vulkan draws them to the byte.
@@ -1593,86 +1595,6 @@ static void check_spot_targets(BTBHGPUDevice *device) {
     close_window(&fresh);
 }
 
-/* ------------------------------------------------------------------------------------ the L1 ambient */
-
-static void check_ambient(SmokeWindow *smoke) {
-    /* The first nine coefficients (rgb each): L0, L1 (y, z, x) and L2, which the lean tier leaves out. */
-    static const float sh[9][3] = {
-        {0.9f, 0.8f, 0.7f}, {0.3f, 0.2f, 0.1f}, {-0.2f, 0.1f, 0.25f}, {0.15f, -0.1f, 0.05f},
-        {0.2f, -0.3f, 0.4f}, {-0.1f, 0.2f, 0.1f}, {0.3f, 0.1f, -0.2f}, {0.05f, 0.15f, 0.2f}, {-0.25f, 0.1f, 0.3f},
-    };
-    static const float normals[6][3] = {
-        {1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f},
-        {0.0f, 0.0f, -1.0f},
-    };
-    int largest = 0;
-    for (uint32_t face = 0u; face < 6u; ++face) {
-        const float *n = normals[face];
-        const float eye[3] = {n[0] * 9.0f, n[1] * 9.0f, n[2] * 9.0f};
-        const float centre[3] = {0.0f, 0.0f, 0.0f};
-        const float up_y[3] = {0.0f, 1.0f, 0.0f};
-        const float up_z[3] = {0.0f, 0.0f, 1.0f};
-        const SmokeCamera camera = look_at_up(eye, centre, fabsf(n[1]) > 0.5f ? up_z : up_y, 0.5f, NULL);
-        BTBHGPUSceneLighting lighting = base_lighting(to_sun_side, 0.0f, 0.9f);
-        lighting.ibl_enabled = 1u;
-        memcpy(lighting.irradiance_sh, sh, sizeof(sh));
-        lighting.sky_top_red = 0.4f;
-        lighting.sky_top_green = 0.6f;
-        lighting.sky_top_blue = 1.0f;
-        lighting.sky_energy = 1.0f;
-        LeanScene sh_scene;
-        scene_begin(&sh_scene, &camera, &lighting);
-        BTBHGPUSceneGeometryBatch cube = cube_batch(smoke);
-        cube.roughness = 0.9f;
-        scene_add(&sh_scene, cube, 0.0f, 0.0f, 0.0f, 3.0f, 3.0f, 3.0f, white);
-        /* The analytic reference: the same face under a flat ambient of the L1 irradiance at its normal, worked out
-           here with the shader's basis constants. */
-        LeanScene flat_scene = sh_scene;
-        flat_scene.lighting.ibl_enabled = 0u;
-        float *colour = &flat_scene.lighting.ambient_red;
-        for (uint32_t channel = 0u; channel < 3u; ++channel) {
-            const float value = sh[0][channel] * 0.2820948f + sh[1][channel] * (0.48860252f * n[1]) +
-                sh[2][channel] * (0.48860252f * n[2]) + sh[3][channel] * (0.48860252f * n[0]);
-            colour[channel] = value > 0.0f ? value : 0.0f;
-        }
-        uint8_t *lean = picture(smoke, &sh_scene, true);
-        uint8_t *reference = picture(smoke, &flat_scene, true);
-        uint8_t *full = picture(smoke, &sh_scene, false);
-        int face_largest = 0;
-        int full_largest = 0;
-        uint32_t face_lit = 0u;
-        for (uint32_t y = PICTURE_SIZE / 2u - 20u; y < PICTURE_SIZE / 2u + 20u; ++y) {
-            for (uint32_t x = PICTURE_SIZE / 2u - 20u; x < PICTURE_SIZE / 2u + 20u; ++x) {
-                const uint32_t at = (y * PICTURE_SIZE + x) * 4u;
-                int sum = 0;
-                for (uint32_t channel = 0u; channel < 3u; ++channel) {
-                    const int d = abs((int)lean[at + channel] - (int)reference[at + channel]);
-                    face_largest = d > face_largest ? d : face_largest;
-                    const int f = abs((int)lean[at + channel] - (int)full[at + channel]);
-                    full_largest = f > full_largest ? f : full_largest;
-                    sum += lean[at + channel];
-                }
-                face_lit += sum > 30 ? 1u : 0u;
-            }
-        }
-        printf("L1 ambient, normal (%.0f, %.0f, %.0f): against the CPU's L1 as a flat ambient largest %d "
-            "levels; against the full shader (L2, the sky's and the SH's reflection) %d\n",
-            (double)n[0], (double)n[1], (double)n[2], face_largest, full_largest);
-        assert(face_lit >= 1200u);
-        assert(face_largest <= KEPT_LEVELS);
-        largest = face_largest > largest ? face_largest : largest;
-        char name[64];
-        (void)snprintf(name, sizeof(name), "ambient-%u-lean", face);
-        dump(name, lean);
-        (void)snprintf(name, sizeof(name), "ambient-%u-reference", face);
-        dump(name, reference);
-        free(lean);
-        free(reference);
-        free(full);
-    }
-    printf("L1 ambient: six normals within %d levels of the analytic reference\n", largest);
-}
-
 /* ------------------------------------------------------------------------------------ the dig mask and the cut-off */
 
 /* Whether a texel shows the magenta clear colour (after the post's tone map), which no surface here has. */
@@ -1924,26 +1846,39 @@ static void check_degrade(SmokeWindow *smoke) {
     with.batches[0].world_detail_table = &table;
     with.batches[body].world_detail_table = &table;
     expect_degraded(smoke, "a world-detail table", &with, &plain, NULL);
-    /* The ground and paving patterns. */
+    /* The ground and paving patterns' bump (since 0.25.0 their albedo draws, from the baked array: the lean look's
+       smoke), and the rain's ripples on the wet ground (its wetness draws). */
     for (uint32_t pattern = 0u; pattern < 2u; ++pattern) {
-        with = plain;
-        with.batches[0].detail_parameters[0] = 0.2f;
-        with.batches[0].detail_parameters[1] = 0.05f;
-        with.batches[0].detail_parameters[2] = 2.0f;
-        with.batches[0].detail_parameters[3] = pattern == 0u ? (float)BTBH_GPU_SCENE_DETAIL_GROUND
+        LeanScene flat = plain;
+        flat.batches[0].detail_parameters[0] = 0.2f;
+        flat.batches[0].detail_parameters[2] = 2.0f;
+        flat.batches[0].detail_parameters[3] = pattern == 0u ? (float)BTBH_GPU_SCENE_DETAIL_GROUND
             : (float)BTBH_GPU_SCENE_DETAIL_PAVING;
-        expect_degraded(smoke, pattern == 0u ? "the ground pattern" : "the paving pattern", &with, &plain, NULL);
+        with = flat;
+        with.batches[0].detail_parameters[1] = 0.05f;
+        expect_degraded(smoke, pattern == 0u ? "the ground pattern's bump" : "the paving pattern's bump", &with,
+            &flat, NULL);
     }
-    /* Wetness and rain on the ground pattern. */
     LeanScene ground = plain;
     ground.batches[0].detail_parameters[0] = 0.2f;
-    ground.batches[0].detail_parameters[1] = 0.05f;
     ground.batches[0].detail_parameters[2] = 2.0f;
     ground.batches[0].detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_GROUND;
+    ground.batches[0].surface_time = 1.25f;
+    ground.lighting.surface_wetness = 1.0f;
     with = ground;
-    with.lighting.surface_wetness = 1.0f;
     with.lighting.rain = 1.0f;
-    expect_degraded(smoke, "wetness and rain", &with, &ground, NULL);
+    expect_degraded(smoke, "the rain on wet ground", &with, &ground, NULL);
+    /* The glass's lit windows and the lamp lens's glow at night (window_glow), on the cube. */
+    for (uint32_t pattern = 0u; pattern < 2u; ++pattern) {
+        LeanScene dark = plain;
+        dark.batches[body].detail_parameters[1] = pattern == 0u ? 0.6f : 0.0f;
+        dark.batches[body].detail_parameters[2] = 3.0f;
+        dark.batches[body].detail_parameters[3] = pattern == 0u ? (float)BTBH_GPU_SCENE_DETAIL_GLASS
+            : (float)BTBH_GPU_SCENE_DETAIL_LAMP_LENS;
+        with = dark;
+        with.lighting.window_glow = 2.0f;
+        expect_degraded(smoke, pattern == 0u ? "the lit windows" : "the lamp lens's glow", &with, &dark, NULL);
+    }
     /* Clouds. */
     with = plain;
     with.lighting.cloud_strength = 0.8f;
@@ -2852,6 +2787,32 @@ static int check_cost_log(BTBHGPUDevice *device) {
     said = capture_end(&capture);
     expect_frame_lines("a lean frame copied out, then a canvas-only frame", said, 1u, 0u);
     SDL_free(said);
+    /* A frozen frame (Be The Bullet Hell v2's present_frozen with a fresh scene): the present captured
+       (btbh_gpu_window_capture_pending_scene_texture: submitted outside the canvas, the scene still the window's
+       pending frame), then the canvas: since 0.25.0 its line says the tier the scene drew, a full one's none; and the
+       canvas-only frame after them none. */
+    for (uint32_t lean = 0u; lean < 2u; ++lean) {
+        capture = capture_begin();
+        assert(present_only(&smoke, &sun_frame, lean != 0u, &report) == BTBH_GPU_OK);
+        BTBHGPUTextureReport captured_report;
+        memset(&captured_report, 0, sizeof(captured_report));
+        BTBHGPUTexture *captured = btbh_gpu_window_capture_pending_scene_texture(smoke.window, &captured_report);
+        if (captured == NULL) {
+            fprintf(stderr, "capture: %s\n", captured_report.message);
+        }
+        assert(captured != NULL);
+        canvas_present(&smoke);
+        said = capture_end(&capture);
+        expect_frame_lines(lean != 0u ? "a frozen frame from a lean present" : "a frozen frame from a full present",
+            said, 1u, lean);
+        SDL_free(said);
+        btbh_gpu_texture_destroy(captured);
+    }
+    capture = capture_begin();
+    canvas_present(&smoke);
+    said = capture_end(&capture);
+    expect_frame_lines("a canvas-only frame after the frozen one", said, 1u, 0u);
+    SDL_free(said);
     /* A lean frame that fails (its lean file missing), then the canvas alone. */
     char folder[1024];
     (void)snprintf(folder, sizeof(folder), "%s/../btbh_lean_smoke_cost_shaders", BTBH_GPU_SMOKE_SHADER_DIR);
@@ -3030,7 +2991,6 @@ int main(void) {
     check_sun(&smoke);
     check_skinned_sun(&smoke);
     check_spot(&smoke);
-    check_ambient(&smoke);
     check_cutouts(&smoke);
     check_degrade(&smoke);
     check_present_against_target(&smoke);

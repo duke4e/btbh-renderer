@@ -745,7 +745,7 @@ static FrameLog drain_log(BTBHGPUWindow *window, bool print, const char *label) 
                 log.created_covered_ms += ms;
             }
             if (print) {
-                printf("STAGE lazy %s frame=%llu call=%u kind=%u prewarm=%u ms=%.3f %s\n", label,
+                printf("STAGE lazy %s frame=%llu call=%u kind=%u prewarm_covers=%u ms=%.3f %s\n", label,
                     (unsigned long long)entry->frame_index, (unsigned)entry->call, (unsigned)entry->kind,
                     (unsigned)entry->prewarm_covers, ms, entry->name);
             }

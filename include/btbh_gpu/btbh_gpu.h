@@ -1726,7 +1726,23 @@ typedef struct BTBHGPUSceneLighting {
     float surface_wetness;
     /* The night's lit windows (the glass surface detail, pattern 5): their light's energy, 0 by day. */
     float window_glow;
-    float ibl_reserved[1];
+    /* The share of the ambient light (the sky's diffuse light and its reflection) the spot occluder's shadow takes
+       with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY, 0 to 1 (since 0.25.0, asked for by Be The Bullet Hell v2; byte 364,
+       which was ibl_reserved[0], so the struct keeps its 3,340 bytes). 0, as before: SUN_ONLY's occluder
+       takes the sun's light alone. Above 0 it also dims the ambient diffuse and reflection under its shadow to
+       1 - spot_occluder_ambient_share x the share it takes of the sun (spot_occluder_shadow_strength where the spot map
+       shadows fully), so a night or storm shadow, whose sun is weak, keeps its contrast; the fill stays out of it.
+       Without SUN_ONLY the occluder takes the sun, the fill and the ambient whole, as before, and this is ignored.
+       The scene shaders with the spot's shadow read it (production_model*.frag with BTBH_DIRECTIONAL_SHADOWS, and
+       production_model_lean_spot.frag; production_model_lean.frag and _lean_unshadowed draw no occluder shadow), per
+       view (BTBHGPUSceneView.lighting). Not finite, below 0 or above 1 fails the call that takes the lighting (a
+       present, a present of views, a render into a target, a prewarm) with BTBH_GPU_INVALID_ARGUMENT; a renderer
+       before 0.25.0 ignores it (it was reserved, never read): check BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE.
+       A host fades it with the occluder's height above the ground: in a leap, a full share would throw a hard
+       silhouette of the occluder, detached from its body, along the light. Be The Bullet Hell v2 sets about 0.5-0.6 at
+       night and in storms and 0.1-0.2 by day, times 1 - the kaiju's height over its leap's peak (clamped to 0..1). The
+       shaders then need no depth read and no sampler of their own. */
+    float spot_occluder_ambient_share;
     float directional_shadow_view_projection[16];
     float secondary_directional_shadow_view_projection[16];
     float spot_shadow_view_projection[16];
@@ -1808,10 +1824,11 @@ enum {
     /* The occluder's darkening takes only the primary directional light (the sun, with its own shadow), not the
      * sun, fill (the secondary directional light) and sky (the ambient light) together: the spot map then acts as
      * a sharper sun shadow of what it holds, and that can leave the sun's map (taking the fill and sky too, a shadow
-     * at dusk came out brown). The spot light's own shadow is as before. Radiance cascades that aren't additive
-     * light the surface with their own field, which carries the sun and the sky together, so their light is still
-     * darkened as before (else the field would fill the shadow in); additive ones add bounce light that the
-     * occluder takes either way. */
+     * at dusk came out brown). Since 0.25.0, spot_occluder_ambient_share above 0 takes that part of the sky (the
+     * ambient diffuse and reflection) with the sun, the fill still left out. The spot light's own shadow is as before.
+     * Radiance cascades that aren't additive light the surface with their own field, which carries the sun and the sky
+     * together, so their light is still darkened as before (else the field would fill the shadow in); additive ones
+     * add bounce light that the occluder takes either way. */
     BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY = 1u << 0,
     /* The spot matrix (spot_shadow_view_projection) is orthographic: a directional light's map. Its depth is read
      * as linear from its near plane, so spot_occluder_shadow_reach is the occluder's distance from that plane, in
@@ -1824,6 +1841,9 @@ enum {
 
 /* Defined when BTBHGPUSceneLighting.spot_occluder_flags and its two bits exist (since 0.10.0). */
 #define BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_FLAGS 1
+
+/* Defined when BTBHGPUSceneLighting.spot_occluder_ambient_share exists (since 0.25.0). */
+#define BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_AMBIENT_SHARE 1
 
 /* BTBHGPUSceneLighting.particle_shadow (RFC 0013 phase 2, since 0.14.0, asked for by Be The Bullet Hell v2): who reads
  * the particle transmittance map that batches with BTBH_GPU_SCENE_BATCH_PARTICLE_SHADOW draw, and its size. */
@@ -2194,23 +2214,44 @@ enum {
      * - What they keep: the material (albedo, normal map, ORM, the alpha cut-off, emission and the instance light
      *   factor), the unlit modes (unlit 2's sun shadow included), the dig mask, the sun (diffuse and GGX; its shadow
      *   through the tent's comparison taps whatever directional_shadow_filter says: SOFT and TENT draw as TENT_PCF) and
-     *   the fill (unshadowed), the BRDF lookup's multiscatter, an ambient from the first four irradiance_sh
-     *   coefficients (diffuse only, with image-based lighting on; ambient_color otherwise, as before), the RIM,
-     *   SHATTER, DISSOLVE and SOFT_PARTICLE surfaces, and ICE as a flat lift (its albedo times 1 plus
+     *   the fill (unshadowed), the BRDF lookup's multiscatter, the RIM, SHATTER, DISSOLVE and SOFT_PARTICLE surfaces,
+     *   and ICE as a flat lift (its albedo times 1 plus
      *   surface_parameters0.z, clamped at 1, its roughness surface_parameters1.z, not scaled by the batch's factor;
      *   where they are 0, ICE's defaults: a 0.5 lift and 0.06; its occlusion the batch's; no plates or cracks, and a
      *   flat normal). _lean_spot draws the spot's
      *   shadow as Be The Bullet Hell v2's kaiju takes it: its share (spot_occluder_shadow_strength) of the light where
      *   the spot's own map shadows, through comparison taps, without the occluder's distance test
      *   (spot_occluder_shadow_reach only needs to be above 0), the sun's light alone with
-     *   BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY, every light without it; the spot light itself isn't drawn.
+     *   BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY (and spot_occluder_ambient_share of the ambient, since 0.25.0), every
+     *   light without it; the spot light itself isn't drawn.
+     * - The lean look (RFC 0022 phase 2, since 0.25.0, the look Be The Bullet Hell v2 picked on its phone; 0.24.0 drew
+     *   an L1 ambient alone, dry, without the patterns), in all three files:
+     *   - with image-based lighting on, the full shaders' ambient from all nine irradiance_sh coefficients (diffuse),
+     *     and a reflection from the first four at the reflected view, times the specular occlusion (no procedural sky:
+     *     the full shaders blend it in by the roughness); ambient_color with it off, as before;
+     *   - the surface wetness (surface_wetness: the ground and paving darker and glossy in puddles, the facades' steep
+     *     faces darker and semi-gloss), as the full shaders;
+     *   - the surface detail patterns' albedo (ground, grass, facade, paving, glass, the facade's weather), from an
+     *     array the renderer bakes from the full shaders' own pattern functions (production_detail_bake.frag), sampled
+     *     trilinear: grain, stains, slabs, joints, panes and frames, fading with distance as the full shaders' do. The
+     *     paving's tile (8 x 8 cells) is varied block by block, its slabs mirrored or moved by whole slabs, so it
+     *     doesn't repeat as a grid; its joints are the full shaders'.
+     *   The bake: 3 layers of 512 x 512 RGBA8 with their mips, 4,194,300 bytes of video memory, once a device: drawn on
+     *   the GPU (30 draws, waited for) by the first lean pipeline any of the device's scene runtimes makes (a window's
+     *   frame, its render into a target, a target view, or a lean prewarm of any of them), so prewarm the lean tier at
+     *   load to bake there; every runtime that draws lean on the device shares it, and the last one released (its
+     *   window's scene released or destroyed, btbh_gpu_window_scene_release_target_view) or the device's shutdown
+     *   releases it. Measured: 1-14 ms on an RTX 3070 Ti with the driver's pipeline cache warm, 66-114 ms cold (most of
+     *   it the pipeline's compile), and 254-289 ms on v2's Adreno 650 (Round 7). The first bake in a process says on
+     *   stdout what it baked (layers, size, bytes, milliseconds). A host that never sets the flag bakes nothing, makes
+     *   no bake pipeline and opens no bake shader.
      * - What they draw without (the batch degrades, it never falls back): world detail and its tables, the surface
-     *   detail patterns, wetness, rain, cloud shadows, the cover (a covered batch draws uncovered), the other
-     *   surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and GLITTER_STATIC as SURFACE_NONE, each with its own material),
-     *   the street lamps and point lights (and the dark scene's spot term on unlit surfaces), the spot light, the
-     *   fill's, the omni and the particles' shadows on surfaces, the sky's reflection and the SH reflection. _lean
-     *   draws no spot shadow (with the sun's shadow on, a caster casts into the sun's map). A REFRACT batch isn't
-     *   drawn, and the refraction copy isn't made.
+     *   detail's bump, the rain's ripples, the glass's lit windows and the lamp lens's glow at night, cloud shadows,
+     *   the cover (a covered batch draws uncovered), the other surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and
+     *   GLITTER_STATIC as SURFACE_NONE, each with its own material), the street lamps and point lights (and the dark
+     *   scene's spot term on unlit surfaces), the spot light, the fill's, the omni and the particles' shadows on
+     *   surfaces, and the sky's sharp reflection. _lean draws no spot shadow (with the sun's shadow on, a caster casts
+     *   into the sun's map). A REFRACT batch isn't drawn, and the refraction copy isn't made.
      * - Unlit transparent batches (production_model_unlit.frag), lit particles and the volumes draw as before.
      * - Every call that takes a post takes it: presents, views, renders into targets, and the prewarms, which then make
      *   the lean pipelines in place of the full ones (a prewarm without it makes the full ones, as before). A lean
@@ -2222,12 +2263,18 @@ enum {
      * - With the radiance cascades on (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF), the present, the present of
      *   views (btbh_gpu_window_scene_present_views), a render into a target and the prewarms fail with
      *   BTBH_GPU_INVALID_ARGUMENT: the lean files have no cascades variant.
-     * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag): a frame
-     *   with the flag without the one it draws with fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a
-     *   prewarm. The file is looked for again by each frame until it is there. No full lit scene shader is read in a
+     * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag), and,
+     *   until the device has baked, production_detail_bake.frag beside them (since 0.25.0) and the call's post vertex
+     *   shader, which the bake draws with: a frame with the flag without one fails with BTBH_GPU_INVALID_ARGUMENT
+     *   naming the file; so does a prewarm. The file is looked for again by each frame until it is there. A SPIR-V
+     *   lean file from before 0.25.0 (it doesn't sample the baked surface detail) fails the same way, naming it, rather
+     *   than draw the old look beside a new bake shader; a metallib is taken by its name alone. SPIR-V lean files keep
+     *   their debug names (OpName) for these checks: a module stripped of every name isn't refused as stale, but can't
+     *   be checked either (and a dug batch's still needs the dig mask's name). No full lit scene shader is read in a
      *   lean frame.
      * - The cost log's line for a lean frame (BTBH_GPU_COST_LOG: its frame, pass frame or render into a target) ends
-     *   with tier=lean.
+     *   with tier=lean; since 0.25.0 so does a frozen frame's (the lean present captured with
+     *   btbh_gpu_window_capture_pending_scene_texture, then the canvas, whose line is that frame's).
      * - The debug switch BTBH_GPU_SCENE_LEAN (read with SDL_getenv by each present, render into a target and prewarm,
      *   to try it without changing the host; trailing spaces, tabs, CRs and LFs ignored): "1" draws a frame as with
      *   the flag (but one with the radiance cascades on, which it leaves to the full shaders), "0" as without it (and
@@ -3785,7 +3832,8 @@ typedef struct BTBHGPUSceneView {
          map), drawn from its own camera and shadow_visibility;
        - the spot light: spot_position_*, spot_range, spot_direction_*, spot_energy, spot_red, _green, _blue,
          spot_falloff, spot_inner_cutoff, spot_outer_cutoff, spot_occluder_shadow_strength, spot_occluder_shadow_reach,
-         spot_occluder_flags, spot_shadow_softness, spot_shadow_near and spot_shadow_view_projection, whose map is shared
+         spot_occluder_flags, spot_occluder_ambient_share (since 0.25.0), spot_shadow_softness, spot_shadow_near and
+         spot_shadow_view_projection, whose map is shared
          or the view's own by the same rule. Whether the spot casts a shadow, and whether it is omni, are the call's
          (spot_shadow_enabled, spot_shadow_is_omni). An omni map is always the call's: drawn from the call's
          omni_shadow_view_projection and spot position, and shared by the views;
@@ -4580,7 +4628,9 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls
    in them that took 1 ms or more over their usual time. It names what a prewarm missed. Off by default: turn it on
    per window with btbh_gpu_window_set_lazy_creation_log_enabled, or for every window with the environment variable
-   BTBH_GPU_LOG_LAZY_CREATION=1, which also prints each entry with SDL_Log as one line starting "BTBH_GPU_LAZY".
+   BTBH_GPU_LOG_LAZY_CREATION=1, which also prints each entry with SDL_Log as one line starting "BTBH_GPU_LAZY": its
+   frame=, call=, kind=, ms= and prewarm_covers= (the field below; since 0.25.0, "prewarm=" before, which read as "made
+   by a prewarm"), then its name.
    Off, nothing is timed or kept, and on or off the frames are the same to the byte.
    - Recorded: shaders (the file read and the module), graphics and compute pipelines, samplers, textures (the scene's
      targets, the shadow maps, lookup tables, FSR 3's and the radiance cascades' resources), buffers and transfer

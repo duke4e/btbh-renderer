@@ -358,6 +358,10 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_lean.frag|fragment"
         "production_model_lean_unshadowed.frag|fragment"
         "production_model_lean_spot.frag|fragment"
+        # The lean look (RFC 0022 phase 2, since 0.25.0): the procedural surface detail's bake into the lean files'
+        # array, drawn with production_post.vert into each layer and level the first time a lean frame or prewarm
+        # makes a lean pipeline.
+        "production_detail_bake.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -385,6 +389,9 @@ if(BTBH_BUILD_GPU_SPIKE)
             shadercross
             "${_shader_source}"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_surface.hlsli"
+            # (Since 0.25.0: the slab and pane functions, moved verbatim out of production_model.frag.hlsl, which the
+            # surface detail's bake shares.)
+            "${BTBH_RENDERER_ROOT}/shaders/gpu/production_surface_detail.hlsli"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_dig_mask.hlsli"
             "${BTBH_RENDERER_ROOT}/shaders/gpu/production_world_detail.hlsli"
             # RFC 0020 (since 0.18.0): the cover and still ice, which the scene fragment shaders include.
@@ -1225,6 +1232,7 @@ if(BTBH_BUILD_GPU_SPIKE)
                 BTBH_PRODUCTION_LEAN_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean.frag.json"
                 BTBH_PRODUCTION_LEAN_SPOT_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot.frag.json"
                 BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_unshadowed.frag.json"
+                BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_detail_bake.frag.json"
                 BTBH_PRODUCTION_SSAO_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao.frag.json"
                 BTBH_PRODUCTION_SSAO_DENOISE_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao_denoise.frag.json"
                 BTBH_PRODUCTION_SSAO_RESOLVE_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao_resolve.frag.json"
@@ -1694,7 +1702,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         set_tests_properties(btbh_gpu_scene_shadow_pcf_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The lean scene shaders (RFC 0022, since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the kept features and
-        # the body shadows against the full shaders, the L1 ambient against its CPU reference, the degraded batches,
+        # the body shadows against the full shaders, the degraded batches,
         # the pipelines (prewarms, folders without the full or the lean files, the lazy creation log), a window's
         # present against a render into a target, the cascades' refusal and the debug switch; hidden windows. Its
         # _cost_log run (BTBH_LEAN_SMOKE_COST_LOG=1) checks the cost log's tier=lean alone, FSR 3's lean frames among
@@ -1733,6 +1741,40 @@ if(BTBH_BUILD_GPU_SPIKE)
             SKIP_RETURN_CODE 77
             ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
         )
+
+        # The lean look (RFC 0022 phase 2, since 0.25.0): the surface detail's bake (once a device, shared by every
+        # runtime, its line once a process, a lean prewarm's, none without the bit, a missing bake shader, a stale lean
+        # file), and in each lean file the L2 ambient, the L1 reflection, the wetness and the bake up close against the
+        # full shaders; in _lean_spot the means over large surfaces, the shimmer, the paving's blocks (seams, whole
+        # slabs, the tile's period) and the ambient share; hidden windows.
+        add_executable(btbh_gpu_scene_lean_look_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_lean_look_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_lean_look_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_lean_look_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_lean_look_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_lean_look_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_lean_look_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_lean_look_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_lean_look_smoke COMMAND btbh_gpu_scene_lean_look_smoke)
+        set_tests_properties(btbh_gpu_scene_lean_look_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
