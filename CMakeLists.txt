@@ -1468,7 +1468,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         # the untouched window's to the byte, SDL's own swapchain (read from its window data) with the present mode,
         # HDR and the images of 3 frames in flight again, minimized and hidden frames skipped without a try and the
         # count started again, a persistent loss an error after 60 frames that tried, SDL_Log's line once; shown
-        # windows.
+        # windows. Since the SDL 3.4.22 bump: SDL 3.4.6+'s no-image answer to a loss, read as Android does.
         add_executable(btbh_gpu_surface_lost_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_surface_lost_smoke.c"
         )

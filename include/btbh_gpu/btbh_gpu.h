@@ -178,9 +178,10 @@ typedef struct BTBHGPUWindowReport {
     uint8_t minimized;
     uint8_t hidden;
     /* 1 (since 0.24.1) when btbh_gpu_window_present_clear returned OK but skipped the frame because the window's
-       swapchain surface is lost (see btbh_gpu_window_present_clear), minimized or hidden or not: nothing was presented.
-       0 otherwise, the frame of a minimized or hidden window whose surface isn't lost included (it presents nothing
-       either, as before). It takes a reserved byte: the report keeps 0.24.0's size. */
+       swapchain surface is lost (see btbh_gpu_window_present_clear), minimized or hidden or not: nothing was presented
+       (on Android, since the SDL 3.4.22 bump, every present of a minimized or hidden window). 0 otherwise, the frame of
+       a minimized or hidden window whose surface isn't lost included (off Android; it presents nothing either, as
+       before). It takes a reserved byte: the report keeps 0.24.0's size. */
     uint8_t swapchain_skipped;
     uint8_t reserved[4];
     char message[256];
@@ -249,7 +250,9 @@ typedef struct BTBHGPUGamepadSnapshot {
 #define BTBH_GPU_GAMEPAD_CAPACITY 8u
 
 /* BTBHGPUGamepadInfo.type: the kind of pad, for button glyphs (SDL 3's SDL_GamepadType, in its
-   order). STANDARD is a pad SDL knows by mapping only; UNKNOWN one it can't tell. */
+   order). STANDARD is a pad SDL knows by mapping only; UNKNOWN one it can't tell. STEAM (SDL 3.4.18 and
+   later; the renderer's SDL since its 3.4.22 bump): Valve's Steam Controllers and the Steam Deck's own
+   controls, which SDL reported as STANDARD before. */
 typedef enum BTBHGPUGamepadType {
     BTBH_GPU_GAMEPAD_TYPE_UNKNOWN = 0,
     BTBH_GPU_GAMEPAD_TYPE_STANDARD = 1,
@@ -262,7 +265,8 @@ typedef enum BTBHGPUGamepadType {
     BTBH_GPU_GAMEPAD_TYPE_JOYCON_LEFT = 8,
     BTBH_GPU_GAMEPAD_TYPE_JOYCON_RIGHT = 9,
     BTBH_GPU_GAMEPAD_TYPE_JOYCON_PAIR = 10,
-    BTBH_GPU_GAMEPAD_TYPE_GAMECUBE = 11
+    BTBH_GPU_GAMEPAD_TYPE_GAMECUBE = 11,
+    BTBH_GPU_GAMEPAD_TYPE_STEAM = 12
 } BTBHGPUGamepadType;
 
 /* BTBHGPUGamepadInfo.connection. */
@@ -1922,7 +1926,8 @@ typedef enum BTBHGPUSceneOpaqueSort {
  * silicon Macs among them. Apple's tile layout may also round a target up to its alignment (the RGBA8 normal lies
  * between 8-byte targets), which makes 40 and 44 bytes: over 32 either way, under 64. On a 32-byte device a host turns
  * off the SSAO, the HBAO, the reflections, the cascades and FSR 3 (FSR 1 instead). The renderer doesn't detect such a
- * device: SDL 3.4.2's GPU API exposes neither the limit nor the GPU family, so it can't fall back by itself. */
+ * device: SDL 3.4's GPU API (3.4.22 too) exposes neither the limit nor the GPU family, so it can't fall back by
+ * itself. */
 typedef struct BTBHGPUScenePost {
     BTBHGPUTexture *lut_texture;
     float tonemap_white;
@@ -2458,9 +2463,17 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
 /* Presents the window's frame: the pending scene composited, or without one the window cleared to the colour.
 
    A lost swapchain surface (since 0.24.1; this call and btbh_gpu_window_canvas_present alike). Android destroys the
-   window's surface when the app goes to the background; with SDL 3.4.2's Vulkan backend every later swapchain acquire
+   window's surface when the app goes to the background; with SDL 3.4's Vulkan backend every later swapchain acquire
    can then fail ("vkGetPhysicalDeviceSurfacePresentModesKHR VK_ERROR_SURFACE_LOST_KHR"), which 0.24.0 returned as
-   an error. Now an acquire whose SDL error names a lost surface skips the frame instead:
+   an error. Now an acquire whose SDL error names a lost surface skips the frame instead. Since the SDL 3.4.22 bump so
+   does, before SDL is asked, a surface re-make SDL has pending (SDL 3.4.6 and later flag the surface when
+   vkAcquireNextImageKHR or vkQueuePresentKHR meets the loss, answer the acquire with no image and the present with
+   success, and would make the surface again at their next acquire: on Windows that leaves the old swapchain holding
+   the window, on Android in the background it fails), and on Android a present while SDL reports the window minimized
+   or hidden (the app is in the background), which doesn't ask SDL for an image. The renderer reads SDL's flag only on
+   the SDL versions whose window data it knows (3.4.2 to 3.4.22): with another SDL a present's loss is SDL's own
+   re-make again, which on Windows leaves the window dead. The renderer's recovery replaces SDL's re-make in every
+   case:
    - the call returns BTBH_GPU_OK, and btbh_gpu_window_frame_skipped says 1 (this call's report also has
      swapchain_skipped 1): the frame's offscreen work (the scene, the canvas's target passes) is submitted, nothing is
      presented, and a read-back requested for the frame fails, as on a minimized window;
@@ -2468,7 +2481,8 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
      and claims it again, which makes a new surface, and gives the new swapchain the window's present mode (chosen
      again for the host's request) and its HDR composition (RFC 0017; SDR with the fallback LOST if the new surface
      doesn't offer it); the frames in flight, the device's setting, carry over. That frame draws as usual, and the
-     first one says so with SDL_Log (logcat on Android), once a process, with the frames skipped;
+     first one says so with SDL_Log (logcat on Android), once a process, with the frames skipped. A re-make SDL has
+     pending at a frame's start is made there, and that frame draws;
    - while the window is hidden, minimized (Android minimizes it in the background, at the pump below) or 0 x 0, the
      frames are skipped, no new surface is tried, and each waits for the GPU to finish the one before; at most one try
      a frame, at its start;
@@ -2480,13 +2494,20 @@ BTBHGPUResult btbh_gpu_window_set_present_mode(
    The host must pump events (SDL_PollEvent or btbh_gpu_window_poll_events) between a skipped frame and its next
    present. On Android SDL marks the window minimized only when events are pumped, while Android drops the window's
    ANativeWindow as soon as the surface goes; a present before that pump would make the new surface from a window that
-   is gone, which SDL 3.4.2 hands to the driver as NULL, and the process dies. SDL keeps no public sign of that (its
-   SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER isn't cleared), and the renderer doesn't pump events inside a present. The
-   pump makes that unlikely, not impossible: the surface can still go between the pump and that frame's try, as it
-   can in SDL 3.4.2's own surface re-make; SDL 3.4.14 (0a7820f) fails such a claim instead, and the renderer tries
-   again at the next frame. A host that pumps once a frame, or stops drawing between SDL's background and foreground
-   events, sees one skipped frame when the app comes back. Call the presents, and btbh_gpu_window_hdr_state, on one
-   thread: a recovery releases SDL's window data. Other acquire failures fail the frame as before. */
+   is gone, which SDL 3.4.2 handed to the driver as NULL, and the process died; SDL 3.4.14 and later (0a7820f; the
+   renderer pins 3.4.22) almost always fail that claim instead (SDL checks the window without its lock and reads it
+   again for the driver: a race nanoseconds wide), and the renderer tries again at the next frame, counting it toward
+   the bound. The renderer doesn't pump events inside a present. The pump makes such a try unlikely, not impossible:
+   the surface can still go between the pump and that frame's try. A host that pumps once a frame sees one skipped
+   frame in the background (SDL 3.4.22's pump returns once after the pause) and none or one when the app comes back;
+   one that stops drawing on SDL_EVENT_WILL_ENTER_BACKGROUND until SDL_EVENT_DID_ENTER_FOREGROUND sees none or one
+   when it comes back. SDL's own failed surface re-make ("Failed to recreate Vulkan surface!") can't happen through
+   the renderer's acquires on SDL 3.4.2 to 3.4.22 any more; if it did, SDL keeps the destroyed surface, and neither a
+   release nor SDL's next acquire is safe: that present fails, and so does every present of the window after it,
+   without asking SDL (the setters keep their requests); the window can't present again, and its destroy still
+   releases it from SDL, which destroys that surface again. A host that stops drawing in the background avoids it.
+   Call the presents, and btbh_gpu_window_hdr_state, on one thread: a recovery releases SDL's window data. Other
+   acquire failures fail the frame as before. */
 BTBHGPUResult btbh_gpu_window_present_clear(
     BTBHGPUWindow *window,
     uint8_t red,
@@ -2497,10 +2518,12 @@ BTBHGPUResult btbh_gpu_window_present_clear(
 );
 /* Since 0.24.1 (BTBH_GPU_WINDOW_HAS_SWAPCHAIN_SKIPPED): 1 when the window's last present,
    btbh_gpu_window_canvas_present or btbh_gpu_window_present_clear, returned BTBH_GPU_OK but skipped its frame because
-   the window's swapchain surface is lost (see btbh_gpu_window_present_clear), the window minimized or hidden or not:
-   nothing was presented. 0 otherwise: a frame presented, a present that failed, the frame of a minimized or hidden
-   window whose surface isn't lost (which presents nothing either, as before), no present yet, or a NULL window. The
-   canvas's way to know (BTBHGPUCanvasReport keeps 0.24.0's layout); present_clear's report also says it. */
+   the window's swapchain surface is lost (see btbh_gpu_window_present_clear), the window minimized or hidden or not
+   (on Android, since the SDL 3.4.22 bump, every present of a minimized or hidden window: the app is in the
+   background): nothing was presented. 0 otherwise: a frame presented, a present that failed, the frame of a
+   minimized or hidden window whose surface isn't lost (off Android; it presents nothing either, as before), no
+   present yet, or a NULL window. The canvas's way to know (BTBHGPUCanvasReport keeps 0.24.0's layout);
+   present_clear's report also says it. */
 uint8_t btbh_gpu_window_frame_skipped(const BTBHGPUWindow *window);
 BTBHGPUResult btbh_gpu_window_poll_events(
     BTBHGPUWindow *window,
@@ -2517,9 +2540,9 @@ BTBHGPUResult btbh_gpu_window_poll_events(
      extended linear first on Apple.
    - The window's frame is drawn in RGBA16_FLOAT (its frame format) and an encode pass writes the swapchain image.
      Render targets and render_to_target stay in the SDR target format.
-   SDL 3.4.2 sends no HDR metadata (metadata_set stays 0), and does not update a window's HDR properties when it moves
-   to another display (SDL issue #16068): os_hdr_enabled, sdr_white_level and hdr_headroom may be the old display's
-   until SDL 3.6; `available` follows the swapchain's colour spaces there. */
+   SDL 3.4 (3.4.22 too) sends no HDR metadata (metadata_set stays 0), and does not update a window's HDR properties
+   when it moves to another display (SDL issue #16068): os_hdr_enabled, sdr_white_level and hdr_headroom may be the
+   old display's until SDL 3.6; `available` follows the swapchain's colour spaces there. */
 typedef enum BTBHGPUHDRMode {
     BTBH_GPU_HDR_MODE_OFF = 0,    /* SDR, as before (the zero value) */
     /* HDR while BTBHGPUWindowHDRState.available is 1, SDR otherwise, following the OS and the display: a change is
@@ -2616,7 +2639,7 @@ typedef enum BTBHGPUHDRPeakSource {
        macOS moves the headroom with the display's brightness, and the peak follows: the renderer reads SDL's value
        whenever it asks SDL again (a set_hdr that switches, btbh_gpu_window_hdr_state, an SDL HDR or display event, and
        AUTO's frame-start re-check once a second), and a change takes effect like a nits change, from the next frame.
-       SDL 3.4.2 refreshes that value on macOS's screen-parameter notifications (and reports the current headroom when it
+       SDL 3.4 refreshes that value on macOS's screen-parameter notifications (and reports the current headroom when it
        is above 1, else the potential one). */
     BTBH_GPU_HDR_PEAK_EDR = 4
 } BTBHGPUHDRPeakSource;
@@ -2687,7 +2710,7 @@ typedef struct BTBHGPUWindowHDRState {
     uint8_t supported[4];
     uint8_t under_wine;                        /* 1: running under Wine/Proton */
     uint8_t relative_luminance;                /* 1 on Apple: paper white is the system's SDR white, nits are ratios */
-    uint8_t metadata_set;                      /* 1: HDR metadata reached the swapchain. 0 with SDL 3.4.2 (no call) */
+    uint8_t metadata_set;                      /* 1: HDR metadata reached the swapchain. 0 with SDL 3.4 (no call) */
     uint8_t fallback;                          /* BTBHGPUHDRFallback */
     float sdr_white_level;                     /* SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT (1.0 = 80 nits) */
     float hdr_headroom;                        /* SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT */

@@ -6,6 +6,265 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### SDL 3.4.22
+
+On `feature/sdl-3.4-bump` (from `candidate/v0.25.0`, `6d3672e9`), for Be The Bullet Hell v2. `external/SDL` goes from
+`release-3.4.2` (`683181b4`) to `release-3.4.22` (`4efb4a0d`, tagged 2026-11-30; 822 commits; its GitHub release page
+isn't published yet, the latest published one is 3.4.20). `external/SDL_shadercross` is unchanged: it embeds no SDL,
+builds against the renderer's (it takes the parent's `SDL3::SDL3-static`), and its 345 outputs are byte for byte
+0.25.0's. No struct changed; one enum value is new.
+
+Hosts:
+- **Rebuild SDL 3.4.22 and everything that links it:** the prebuilt `SDL3-static` (CHIMERA's `tools/build_prebuilt.ps1`,
+  v2's `tools/stage_prebuilt.py`), the renderer's CMake builds (`build-gpu-game.ps1/.sh`), and the Swift package's link.
+  Don't mix a 3.4.2 `SDL3-static` with this renderer: its Android loss handling and the gamepad type below assume
+  3.4.22.
+- **Android (v2):** take SDL 3.4.22's Java sources (`android-project/app/src/main/java/org/libsdl/app/`) into the app
+  with the native library. `SDLActivity` checks that its version is the library's and refuses to start otherwise, and
+  the native methods changed (`onNativePadDown` and `onNativePadUp` take the key's scan code). The background events now
+  arrive while the app is in the background (53d026e, below): what the game does on them runs then, not on its return.
+  The pump rule (0.24.1) stands.
+- **Rust bindings:** regenerate for `BTBH_GPU_GAMEPAD_TYPE_STEAM`; bindings from 0.25.0's header stay memory-safe
+  without it (a Steam pad's type then reads 12 with no constant for it). **Swift:** `GPUGamepadType` gains `.steam`; an
+  exhaustive `switch` over it needs the case.
+- **Gamepad glyphs:** a Steam Controller and the Steam Deck's own controls (read through SDL's HIDAPI driver, not
+  Steam's virtual pad) report `BTBH_GPU_GAMEPAD_TYPE_STEAM` (12) instead of `STANDARD` (1); give them their glyphs or
+  treat them as `STANDARD`.
+- **Shaders:** unchanged (0.25.0's).
+
+#### SDL changes that reach the renderer
+- **A lost surface on Vulkan.** [3939fb0] (3.4.6): when `vkAcquireNextImageKHR` itself returns
+  `VK_ERROR_SURFACE_LOST_KHR`, the acquire returns true with no image and no error, and SDL's next acquire destroys the
+  surface and makes one from the window (`SDL_gpu_vulkan.c:10139`-`:10156`, `:10219`-`:10224`). That re-make takes
+  Android's current `ANativeWindow`, which is NULL while the app is in the background: it then fails ("Failed to
+  recreate Vulkan surface!") and keeps the destroyed handle, which SDL's next acquire and a release destroy again; it
+  also drops the old swapchain without destroying it, and fails a window whose new surface doesn't offer its HDR
+  composition (also on SDL's main). The renderer's adaptation is below. When the swapchain's own re-make meets the loss
+  first (0.24.1's case, v2's crash), SDL still fails the acquire with the support query's error, as in 3.4.2: the
+  renderer's recovery stays. [0a7820f] (3.4.14): a claim from a NULL `ANativeWindow` almost always fails ("Android
+  native window is not available for surface creation, usually because of backgrounding") instead of crashing in the
+  driver; the renderer's try at a frame's start then fails and is tried again at the next frame. Almost:
+  `Android_Vulkan_CreateSurface` checks the window without SDL's `Android_ActivityMutex` and reads it again for the
+  driver, so a drop on the Java thread between the two still hands the driver NULL or a released window (SDL's race,
+  nanoseconds wide). [7eaceaa] (3.4.14): `SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER` is cleared when the `ANativeWindow`
+  goes. [a92c2f3] (3.4.22): a claim whose new surface is 0 x 0 keeps the window and makes the swapchain at a later
+  acquire (3.4.2 kept nothing and leaked the surface); the renderer's check for a claim SDL didn't keep now passes
+  there. The error texts the renderer reads are unchanged: `VK_ERROR_SURFACE_LOST_KHR` and
+  `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR` after the Vulkan call's name, "This surface does not support presenting!" and
+  "Failed to recreate Vulkan surface!".
+- **Vulkan synchronisation and memory** (the same pictures here; below): textures move between usages with one barrier
+  over the whole texture instead of one a subresource, 3D textures' subresource barriers cover every slice ([ee49e69],
+  [1704eb5], 3.4.10); a buffer with several read usages takes all of them in its barriers, where 3.4.2 took only the
+  first ([e101570], 3.4.14; each of the renderer's buffers has one usage); the defragmenter no longer moves an
+  allocation that a pending transfer uses and barriers the old copy ([96c4104] 3.4.4, its crash fixes [543b8b9] 3.4.6
+  and [d348116] 3.4.10; [9326474] and 3D mips [6d84236] 3.4.22); a texture whose memory couldn't be bound is no longer
+  destroyed twice ([e2ba643], 3.4.20); leaks in the command buffer's acquire and pool ([8bf6e23], [c226a67]). A resolve
+  target's framebuffer is looked up by its own layer and level ([4efb4a0], 3.4.22; the renderer resolves nothing).
+  `SDL_GenerateMipmapsForGPUTexture` still blits zero-sized levels on Vulkan, so the renderer's own blits of them (since
+  0.14.1) stay.
+- **New refusals** (the renderer meets none; `check.ps1` runs smokes in SDL's debug mode): a buffer or transfer buffer
+  under 4 bytes ([b8f305a], 3.4.22, always); `first_binding + num_bindings` past `MAX_VERTEX_BUFFERS` ([1e0bcb5],
+  3.4.20, always); a NULL fence in `SDL_WaitForGPUFences`'s list ([3eb8ec9], 3.4.22, always); in debug mode a 2D texture
+  with a layer count other than 1 ([7a827b1], 3.4.10), a transfer buffer's usage ([81c39b0], 3.4.14), a viewport or
+  scissor larger than the pass's targets ([2224531], 3.4.18) and a multisample texture bound as a sampler ([42c7543],
+  3.4.18). Depth array textures are allowed ([a14da0d], 3.4.10; the renderer's feature probe asks the backend and is
+  unchanged).
+- **Metal** (not run here): fences are the command buffer's own status, and a wait blocks in `waitUntilCompleted`
+  instead of spinning ([6c10cdb] and [7e593a2], 3.4.14; the CPU that RFC 0022 saw spin at 51 % on the Mac);
+  `SDL_QueryGPUFence` ([b79a5e2], 3.4.16) and `SDL_SubmitGPUCommandBufferAndAcquireFence` ([39664f3], [51ef86a], 3.4.18)
+  race-free; samplers and storage are bound again after every pipeline switch ([bcbdcaf], 3.4.14); the blit's sampler is
+  zeroed before it is made ([75b812f], 3.4.20); a lock in the pending destroys ([cc150bc], 3.4.6) and an ARC leak of a
+  window's data ([cb99c46], 3.4.18).
+- **Android** (not run here): the pump reads its own pause state ([53d026e], 3.4.22). With the default
+  `SDL_HINT_ANDROID_BLOCK_ON_PAUSE`, 3.4.2 blocked inside the pump that handled the pause until the resume, so a game
+  saw the background events only on its return; 3.4.22 returns from that pump once, so the game sees them in the
+  background and runs one more loop iteration with the window minimized before the next pump blocks (on Android the
+  renderer doesn't ask SDL for that frame's image, below); with the hint off, other threads' events no longer keep the
+  pump from returning. The keyboard focus comes back after the background ([628c35c], 3.4.20); the controllers' USB
+  access is let go in the background and claimed on the input thread ([a97d8b3] 3.4.10, [c7e04ec] 3.4.20); gamepad
+  mappings keep their first button ([7e101bd], 3.4.10) and Joy-Cons map right ([3013f97]); controllers' motion sensors
+  ([52b6bce], 3.4.10); SDL wakes to poll joysticks and sensors ([04937d7], 3.4.22); the window surface's pixel formats
+  ([d3926e7], 3.4.22; not the GPU swapchain).
+- **Gamepads:** `SDL_GAMEPAD_TYPE_STEAM` ([fc6a7f4], 3.4.18); missing joystick axes ignored ([e5a1919], 3.4.18); no busy
+  loop in the joystick thread on Windows during a device change ([0bf801b], 3.4.20); no fake 10 % battery from XInput
+  pads ([ef9963d], 3.4.10); many controllers added or remapped.
+- **Desktop video:** the Windows desktop mode scaled for DPI-unaware processes ([62c1160], 3.4.22; SDL's default
+  awareness is per-monitor v2, so the renderer's windows see no change); X11 no longer reports a hidden window minimized
+  ([700368e], 3.4.20); Wayland sets the SDR white level of HDR displays ([78397bd], 3.4.20). HDR metadata and the HDR
+  properties' refresh after a display move (#16068) are still not in 3.4.
+- **D3D12** fixes (a minimized window's 8 x 8 swapchain, the frame counter, fences, samplers): the renderer has no D3D12
+  shaders and doesn't use it.
+- **No API the renderer uses was deprecated or removed.**
+
+#### Changed
+- **The renderer makes a lost surface itself; SDL's own re-make never runs.** SDL 3.4.6 and later flag the surface
+  (`needsSurfaceRecreate` and `needsSwapchainRecreate`) where `vkAcquireNextImageKHR` or `vkQueuePresentKHR` meets
+  `VK_ERROR_SURFACE_LOST_KHR`, answer the acquire with no image and the present with success, and make the surface again
+  at their next acquire. That re-make makes the new swapchain without retiring the old one: on Windows the old one keeps
+  the window, so the re-make fails with `vkCreateSwapchainKHR VK_ERROR_NATIVE_WINDOW_IN_USE_KHR` and every claim after
+  it the same way (the review's experiment on this PC: the window dead after the 60-frame bound). On Android in the
+  background it fails ("Failed to recreate Vulkan surface!", a failed present) and keeps the destroyed surface, which
+  SDL destroys again later; and it fails a window whose new surface doesn't offer its HDR composition. So, on every
+  platform:
+  - **SDL's flag is read** (`btbh_gpu_window_sdl_remake`: SDL's Vulkan window data, the property
+    `SDL.internal.gpu.vulkan.data`, its first fields the same in every SDL from 3.4.2 to 3.4.22 and on main; checked on
+    every read, and "unknown" for an SDL outside those versions or data that doesn't hold the layout). A re-make SDL has
+    pending is taken by the renderer: at a frame's start (made there, and that frame draws), at
+    `btbh_gpu_window_set_present_mode` and an HDR switch (kept for the new swapchain, SDL not asked), and at an acquire
+    (the frame skipped with `BTBH_GPU_OK`, made at the next frame's start). An acquire with no image and the flag set
+    (3939fb0's answer) is the loss; with no flag it is a hidden window's or a 0 x 0 surface's
+    (`VULKAN_INTERNAL_TRY_AGAIN`), a frame with no image as before. Where the flag can't be read, no image for a window
+    that can show (shown, not minimized, not 0 x 0) is the loss: a misread costs one release and claim.
+  - **On Android SDL isn't asked for an image while it reports the window minimized or hidden**: the app is in the
+    background (SDL minimizes every window when the pump handles the pause; since 3.4.22 that pump returns once, so a
+    game that draws every iteration draws one frame there), and the surface is going or gone. The frame is skipped with
+    `BTBH_GPU_OK` (`btbh_gpu_window_frame_skipped` 1), and the first frame that can show releases and claims the window,
+    whatever happened in the background.
+  - The renderer's release finds SDL's surface not yet destroyed and frees the swapchain, then the surface, and SDL's
+    window data with its flags; the claim makes both again, with the window's present mode and HDR composition (SDR,
+    `LOST`, when the new surface doesn't offer it). The bound, the once-a-process line and the pump rule are 0.24.1's.
+  - SDL's own failed re-make ("Failed to recreate Vulkan surface!") can't happen through the renderer's acquires on this
+    SDL. If it did (another caller, an SDL whose flag can't be read), SDL keeps the destroyed surface with its flag set:
+    a release would destroy it again, and so would SDL's next acquire. The present fails, as in 0.24.0, and so does
+    every present of the window after it, without asking SDL (since the delta review; before, the next present asked
+    SDL, which destroyed the surface again): the setters keep their requests, SDL's lists aren't read, and the flag
+    isn't read as a loss. The window can't present again, and its destroy (or the device's) still releases it from SDL,
+    which destroys the surface again. Nothing safe can be done there short of writing SDL's private state; a host that
+    stops drawing between the background and foreground events avoids it.
+  - **Which path takes which loss:**
+    - `vkAcquireNextImageKHR` meets it (no image, the flag set): the renderer, everywhere (new);
+    - the swapchain's re-make meets it in its support query (a pending resize or `VK_ERROR_OUT_OF_DATE_KHR`; SDL's
+      error): the renderer, everywhere, as in 0.24.1;
+    - `vkQueuePresentKHR` meets it (success, the flag set): the renderer at the next frame's start, everywhere SDL is
+      3.4.2 to 3.4.22 (new; SDL's own re-make before, which failed in the background on Android). With another SDL the
+      flag isn't read and SDL's own re-make runs again: on the desktop that is the dead window above; on Android it is
+      harmless (the minimized rule releases the window first, or SDL makes the surface after the resume);
+    - the app goes to the background on Android: no SDL acquire at all until the window shows;
+    - the renderer's own claim meets it again: the try almost always fails (0a7820f's race above) and the next frame
+      tries again.
+- **A claim sets SDL's frames in flight only when they change** (`BTBH_GPU_ALLOWED_FRAMES_IN_FLIGHT`, the device's
+  setting): SDL makes every claimed window's swapchain again when they are set, and a window whose surface SDL had
+  flagged lost got its new swapchain over the old one there. On this PC (the delta review's experiment D) another
+  window's claim then failed with `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`, and the flagged window was dead for the process.
+  Now the device's first claim sets them; a later claim with the same value leaves the other windows' swapchains alone
+  (and skips their rebuild and a GPU wait).
+- **A canvas pass into a target clamps the host's scissor to the target** (the same pixels): SDL 3.4.18's debug mode
+  asserts on a scissor past the pass's targets and drops it, and Vulkan forbids a negative offset. Screen passes were
+  clamped already.
+- **`BTBH_GPU_GAMEPAD_TYPE_STEAM` (12)** in `BTBHGPUGamepadType` and Swift's `GPUGamepadType.steam`: SDL 3.4.18's
+  `SDL_GAMEPAD_TYPE_STEAM`, value for value as the other types (the roster test asserts every SDL type has one).
+- **The HDR state's line** says `metadata=0 (SDL 3.4 has no call)` (it said `SDL 3.4.2`); the header's notes on SDL's
+  behaviour name 3.4 or 3.4.22 where they hold for both.
+- **`btbh_gpu_surface_lost_smoke`** reads SDL 3.4.22's Vulkan window data (the same fields as 3.4.2's; another SDL fails
+  its build, and the renderer's reader reading "unknown" on the pinned SDL fails it at run time) and sets SDL's re-make
+  flags in it, the state SDL leaves: an acquire's loss (with the internal hook
+  `btbh_gpu_window_set_acquire_no_image_test`'s no image), a present's, a present mode set meanwhile, a loss between a
+  scene and its canvas, no image without the flags, a minimized window, the flags unread
+  (`btbh_gpu_window_set_sdl_data_unreadable_test`), SDL's own failed re-make (every present after it fails, SDL not
+  asked: its surface, swapchain and flags untouched), an HDR switch to HDR10 and back to SDR (where SDL offers HDR10),
+  another window's claim; and, read as Android, the background (minimized and hidden, a present's loss before the
+  pause): SDL not asked, its surface, swapchain and flags untouched, the window made again when it shows.
+  `btbh_gpu_font_smoke` (debug mode) draws a target pass with scissors past the target: no SDL assertion, the same
+  pixels as with the scissors inside.
+
+#### Checks
+On this PC (Windows 10, Vulkan, RTX 3070 Ti), build `%LOCALAPPDATA%\btbh-wt-sdl`:
+- `check.ps1`: all checks passed, 65/65, 114 shaders, the public headers C11 and C++17 with `/W4 /WX`, at the bump and
+  again after the review's fixes. The cold build first failed in the roster test's static assert (SDL's new gamepad
+  type), which the new enum value fixes.
+- The Swift suite: 306 tests, 2 skipped, 0 failures, at the bump and after the review's fixes.
+- clang 19 `-Werror` (`-Wall -Wextra -Wpedantic`), natively and as `__APPLE__`, on the six C files touched: 12 of 12
+  clean; after the review's fixes, the four C files they touch 8 of 8, and `btbh_gpu_canvas.c` and `btbh_gpu_window.c`
+  with `SDL_PLATFORM_ANDROID` 4 of 4.
+- Identity against 0.16.0's images in all ten runs (four modes, the same through `present_views`, plain and verify with
+  the cost log and its pass frames): 421 images each, 0 px different, every run-verify line 0 mismatches, no
+  `tier=lean`; the views smoke passes in the four modes. The same after the review's fixes.
+- The shaders: all 4,816 generated files (the 345 production outputs and the tests' variant sets) byte for byte the
+  0.25.0 candidate's, at the bump and after the review's fixes.
+- `btbh_gpu_surface_lost_smoke` (with SDL 3.4.22's own swapchain read back after the recovery: the present mode and 3
+  images as before) and `btbh_gpu_hdr_smoke` pass; against the 0.25.0 candidate's build their output is the same but for
+  the new parts and the HDR line's "SDL 3.4"; `btbh_gpu_font_smoke` and `btbh_gpu_window_smoke` pass. Six mutants of the
+  review's fixes (SDL's flag never read, the frame start or the present mode setter not taking it, the Android rule off,
+  no image without the flag read as the loss, the target pass's scissor not clamped) each fail their smoke at the check
+  meant for it (the last with 1 SDL assertion and 432 pixels different). After the delta review's fixes: `check.ps1`
+  65/65, clang 6 of 6 (and 4 of 4 with `SDL_PLATFORM_ANDROID`), identity in the plain and verify modes (each also
+  through `present_views`: 421 images, 0 px different, 0 run-verify mismatches), and four mutants (every claim setting
+  the frames in flight, the acquire or `set_present_mode` asking SDL after its failed re-make, the HDR switch not taking
+  SDL's re-make) each failing the surface-lost smoke at its check.
+- The frame bench at the Deck preset and at 4K (v2's 4K High through FSR 3), 4 processes a build in ABBA order on a
+  quiet machine, against the 0.25.0 candidate's build (SDL 3.4.2): the GPU's opaque pass is the same (Deck 0.863 to
+  0.866 ms, 4K 2.365 to 2.362 ms; whole frames within 0.003 ms), and the CPU's submit takes about 1-2 µs more (Deck 22.6
+  to 24.4 µs, 4K 24.2 to 25.2 µs: SDL 3.4.4's refcounting of allocations in transfers) while the Deck's geometry encode
+  takes about 7 µs less (233.6 to 226.9 µs: the whole-texture barriers). The bench's windows are hidden, so no swapchain
+  image is acquired or presented. Measured before the review's fixes, which add a property read and a few field reads to
+  a claimed window's frame start (not measured).
+
+#### Known
+- **Not run on Android or on Metal.** The Android rule and SDL's flags run through test hooks and the smoke's writes to
+  SDL's window data (this PC loses no surface); the release and claim they lead to are real. `check.sh` and the Metal
+  build weren't run.
+- **SDL's private layout:** the flag is read from SDL's own window data. The renderer reads it only for the SDL versions
+  whose layout it knows (3.4.2 to 3.4.22) and checks the fields it can on every read; another SDL falls back to reading
+  no image for a window that can show as the loss, and a present's loss is then SDL's own re-make again (on the desktop
+  the dead window). The smoke fails on another SDL, so a bump has to check the layout again.
+- **A change of `BTBH_GPU_ALLOWED_FRAMES_IN_FLIGHT` between two claims** still sets SDL's frames in flight, and with it
+  makes every claimed window's swapchain again: one whose surface SDL has flagged lost at that moment would die as
+  before. Changing it while windows are claimed is unlikely; the renderer doesn't look at the device's other windows.
+- **A present in the window between Android's onStop and the pump**: its loss is flagged by SDL and taken at the next
+  frame's start, which with the pump sees the window minimized, so SDL is never asked; without the pump the renderer's
+  claim meets the missing window, almost always fails (0a7820f) and is tried again each frame up to the bound.
+- **3.4.22 is a day old,** and its release notes aren't published; 3.4.20 is the newest published release.
+
+[3939fb0]: https://github.com/libsdl-org/SDL/commit/3939fb03bf40036dbc8f36e8ee13cbd11277ec67
+[0a7820f]: https://github.com/libsdl-org/SDL/commit/0a7820fca3b9bc709985c1381dad67a1bfeddc0a
+[7eaceaa]: https://github.com/libsdl-org/SDL/commit/7eaceaa1d76da656bb384897c424d7d503495f43
+[a92c2f3]: https://github.com/libsdl-org/SDL/commit/a92c2f3c3c3feb416ebc7c5008b3b46ee7df8d90
+[ee49e69]: https://github.com/libsdl-org/SDL/commit/ee49e69ed7ca0b53960fe6846fd3314c60b0eb77
+[1704eb5]: https://github.com/libsdl-org/SDL/commit/1704eb5e2e7a3c2998c3246cf96c2a01e385e255
+[e101570]: https://github.com/libsdl-org/SDL/commit/e1015700c62d72d891e4924b500f8e23785df87c
+[96c4104]: https://github.com/libsdl-org/SDL/commit/96c4104523a6a38f763dbdb3015d87aa5acca706
+[543b8b9]: https://github.com/libsdl-org/SDL/commit/543b8b9b12ebadf6efb1d71ac784a16b52341a7b
+[d348116]: https://github.com/libsdl-org/SDL/commit/d34811615703a85dd82726ae91570efd4bdee2f9
+[9326474]: https://github.com/libsdl-org/SDL/commit/9326474231ec926a5a4e4315baf9ecef72c3935c
+[6d84236]: https://github.com/libsdl-org/SDL/commit/6d8423631779d4dcf7f63635fed6551956f41429
+[e2ba643]: https://github.com/libsdl-org/SDL/commit/e2ba64318b91fb29766fcd211293782bced4a1e3
+[8bf6e23]: https://github.com/libsdl-org/SDL/commit/8bf6e231641fdc4d8438e51db3ac5b4863f05af2
+[c226a67]: https://github.com/libsdl-org/SDL/commit/c226a67760938c756ab102b43715ed46f1bc299f
+[4efb4a0]: https://github.com/libsdl-org/SDL/commit/4efb4a0d95e8187a77f2574d197e6843e483c5bf
+[b8f305a]: https://github.com/libsdl-org/SDL/commit/b8f305a1fded5e073d2ae32cc4e71c94193c29de
+[1e0bcb5]: https://github.com/libsdl-org/SDL/commit/1e0bcb5b19bc15af177d34270e1faa5c5bc5a9c5
+[3eb8ec9]: https://github.com/libsdl-org/SDL/commit/3eb8ec92b9f8df51f2dad014081bc0847cd1afb2
+[7a827b1]: https://github.com/libsdl-org/SDL/commit/7a827b145afe1fce20d466d00ebff41619f72687
+[81c39b0]: https://github.com/libsdl-org/SDL/commit/81c39b0cc5577fa57690efaef51b28d92a44c097
+[2224531]: https://github.com/libsdl-org/SDL/commit/22245316bf41514b939270ec341e3f6ffc35fa18
+[42c7543]: https://github.com/libsdl-org/SDL/commit/42c75433d330000fd10080ff1c5d7c65483a7807
+[a14da0d]: https://github.com/libsdl-org/SDL/commit/a14da0d366877999bc80a0b725af45a0b8342090
+[6c10cdb]: https://github.com/libsdl-org/SDL/commit/6c10cdb6ebcdbede48a0019c1b538be662c49ef3
+[7e593a2]: https://github.com/libsdl-org/SDL/commit/7e593a2b4f2d858f1315920e3655ac1903403e86
+[b79a5e2]: https://github.com/libsdl-org/SDL/commit/b79a5e27ffa9ada1f1f8d1d0cef1587e44fdef42
+[39664f3]: https://github.com/libsdl-org/SDL/commit/39664f3b775f9c2b531cb2c554b313b4f505bb8e
+[51ef86a]: https://github.com/libsdl-org/SDL/commit/51ef86a11fcce73eb588b1e098a17a9b43a97152
+[bcbdcaf]: https://github.com/libsdl-org/SDL/commit/bcbdcaf6e4c2c8665b4642c04be73e8274a5b307
+[75b812f]: https://github.com/libsdl-org/SDL/commit/75b812f289470be85eef505e5791563437ec2164
+[cc150bc]: https://github.com/libsdl-org/SDL/commit/cc150bc5666124b8b906c5283588a25ad0b611e2
+[cb99c46]: https://github.com/libsdl-org/SDL/commit/cb99c462c18d9940080b906b774da803c303a68d
+[53d026e]: https://github.com/libsdl-org/SDL/commit/53d026e1eb7e83e9036f8b8f368044c5f0135188
+[628c35c]: https://github.com/libsdl-org/SDL/commit/628c35c9ab6666d116897e2f5c0948d4db7f5762
+[a97d8b3]: https://github.com/libsdl-org/SDL/commit/a97d8b3848be7acb1e10442531a8f1db0aec0622
+[c7e04ec]: https://github.com/libsdl-org/SDL/commit/c7e04ec5e0e046b0e08ed3b96909fa09822af065
+[7e101bd]: https://github.com/libsdl-org/SDL/commit/7e101bdce94c8a69b0214add49dc80d89695c9b2
+[3013f97]: https://github.com/libsdl-org/SDL/commit/3013f975ac3b31fa9acf710f10322af7e46cd51e
+[52b6bce]: https://github.com/libsdl-org/SDL/commit/52b6bceedf36f88f24e3864aa5b5309b36ecc788
+[04937d7]: https://github.com/libsdl-org/SDL/commit/04937d7b29702c80885cf91cff292b20ea54a017
+[d3926e7]: https://github.com/libsdl-org/SDL/commit/d3926e74bd58eaf5f157ff809f0cb781f2a574b0
+[fc6a7f4]: https://github.com/libsdl-org/SDL/commit/fc6a7f42622db6a53dcb66704a06a6192b224f44
+[e5a1919]: https://github.com/libsdl-org/SDL/commit/e5a191986bc2be80709c7ede5523e485773d9b5c
+[0bf801b]: https://github.com/libsdl-org/SDL/commit/0bf801b5bebe5382808d1436892ed2ab1ae9be27
+[ef9963d]: https://github.com/libsdl-org/SDL/commit/ef9963df0d28a8a22e9af97bb75bb148fa0d859e
+[62c1160]: https://github.com/libsdl-org/SDL/commit/62c1160f2bca13dcbd11a18bbadfe849b1b92834
+[700368e]: https://github.com/libsdl-org/SDL/commit/700368ecf27dd0517799f7f6c9c938832631ab96
+[78397bd]: https://github.com/libsdl-org/SDL/commit/78397bd35fc8217d0ebeed815260acb87dd488be
+
 ## [0.25.0] — 2026-12-01
 
 0.25.0: the lean tier's look, for phones (RFC 0022 phase 2). The three lean scene shader files now draw the full

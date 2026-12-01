@@ -96,14 +96,14 @@ static uint32_t btbh_gpu_texture_levels(
     return generate_mipmaps;
 }
 
-/* Fills a texture's mip chain from its level 0 (every layer). SDL 3.4's Vulkan GenerateMipmaps (release-3.4.2, and
-   SDL's main so far) sizes each level as the base extent shifted right without clamping it to one texel, as its D3D12
-   backend does: in a texture whose sides differ, the levels past the short side's last texel get blits of zero height
-   or width and keep whatever the memory held (the 1x1 level of a 2048x1024, levels 7 and 8 of a 256x64). A sampler
-   reaches them on far or steep surfaces and in 2x2 quads across thin edges, and reads bytes that differ from run to
-   run. Those levels are blitted again here, each from the one above, both extents at least one texel: what SDL's
-   clamped blit gives (since 0.14.1). Square textures and the other backends (Metal generates natively) are left as
-   SDL made them. */
+/* Fills a texture's mip chain from its level 0 (every layer). SDL 3.4's Vulkan GenerateMipmaps (release-3.4.2 to
+   3.4.22, and SDL's main so far) sizes each level as the base extent shifted right without clamping it to one texel,
+   as its D3D12 backend does: in a texture whose sides differ, the levels past the short side's last texel get blits of
+   zero height or width and keep whatever the memory held (the 1x1 level of a 2048x1024, levels 7 and 8 of a 256x64). A
+   sampler reaches them on far or steep surfaces and in 2x2 quads across thin edges, and reads bytes that differ from
+   run to run. Those levels are blitted again here, each from the one above, both extents at least one texel: what
+   SDL's clamped blit gives (since 0.14.1). Square textures and the other backends (Metal generates natively) are left
+   as SDL made them. */
 static void btbh_gpu_texture_generate_mipmaps(
     SDL_GPUDevice *device,
     SDL_GPUCommandBuffer *command,

@@ -26,6 +26,8 @@ public enum GPUGamepadType: UInt32, Equatable, Sendable, CaseIterable {
     case joyConRight
     case joyConPair
     case gameCube
+    /// A Steam Controller or the Steam Deck's own controls (SDL 3.4.18 and later; `standard` before).
+    case steam
 }
 
 /// How a pad is connected (`BTBHGPUGamepadConnection`).

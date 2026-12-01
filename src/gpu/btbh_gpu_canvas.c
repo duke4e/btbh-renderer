@@ -2260,14 +2260,46 @@ static BTBHGPUResult btbh_gpu_window_canvas_present_internal(
    the query that says so). Not "Failed to recreate Vulkan surface!": SDL's own re-make after a present met the loss
    destroyed the surface before it failed and keeps the destroyed handle (SDL_gpu_vulkan.c:9991-10002), which the
    release would destroy a second time (:9876); SDL's next acquire would as well, so that failure stays an error, as in
-   0.24.0. (On 3.4.2 it is reached only if vkCreateAndroidSurfaceKHR fails without crashing; 3.4.14's
-   Android_Vulkan_CreateSurface fails there for a NULL window, which a pin bump must look at.) */
+   0.24.0, and since the delta review every acquire after it fails without asking SDL
+   (btbh_gpu_window_acquire_swapchain). (SDL 3.4.22: the same phrases and the same handle kept,
+   SDL_gpu_vulkan.c:10139-10156; since 3.4.14 Android_Vulkan_CreateSurface fails for a NULL ANativeWindow, so that
+   re-make fails there rather than crash in the driver. Since the SDL 3.4.22 bump the renderer doesn't let SDL's
+   re-make run: btbh_gpu_window_take_sdl_remake and the Android rule below.) */
 static bool btbh_gpu_swapchain_surface_lost_error(const char *error) {
     return error != NULL && (
         SDL_strstr(error, "SURFACE_LOST") != NULL ||
         SDL_strstr(error, "NATIVE_WINDOW_IN_USE") != NULL ||
         SDL_strstr(error, "does not support presenting") != NULL
     );
+}
+
+/* SDL 3.4.22 bump: the renderer makes a lost surface itself, and SDL's own re-make never runs.
+   - SDL 3.4.6+ (3939fb0) answers an acquire whose vkAcquireNextImageKHR met VK_ERROR_SURFACE_LOST_KHR with no image
+     and no error, and a present that met it with success; either leaves SDL's needsSurfaceRecreate set, and SDL's next
+     acquire then destroys the surface and makes one from the window (SDL_gpu_vulkan.c:10139-10156, :10219-10224,
+     :10896-10900). That re-make makes the new swapchain without retiring the old one (on Windows the old one keeps the
+     window: "vkCreateSwapchainKHR VK_ERROR_NATIVE_WINDOW_IN_USE_KHR", and every claim after it fails the same way),
+     fails a window whose new surface doesn't offer its HDR composition, and on Android in the background fails
+     ("Failed to recreate Vulkan surface!") and keeps the destroyed handle, which SDL destroys again later. So before
+     each acquire, and after an acquire with no image, the renderer reads that flag (btbh_gpu_window_sdl_remake): set,
+     the frame takes the lost path, and the renderer's release at a frame's start, which finds SDL's surface not yet
+     destroyed, frees the swapchain and then the surface. Not set, no image is SDL's other answer: a hidden window, a
+     0 x 0 surface (VULKAN_INTERNAL_TRY_AGAIN), a frame with no image as before. Where the flag can't be read (an SDL
+     whose layout the renderer doesn't know), no image for a window that can show (shown, not minimized, not 0 x 0) is
+     read as the loss: a misread costs one release and claim. A present's loss isn't seen there, so SDL's own re-make
+     still runs for it (on the desktop the dead window above).
+   - On Android SDL isn't asked for an image while it reports the window minimized or hidden: the app is in the
+     background (SDL minimizes every window when the pump handles the pause, which since 3.4.22's 53d026e returns once
+     before the next pump blocks), and the surface is going or gone. The frame takes the lost path, and the window is
+     released and claimed at the first frame that can show. (btbh_gpu_window_set_acquire_no_image_test reads a window
+     as Android does on any platform.) */
+static bool btbh_gpu_window_reads_as_android(const BTBHGPUWindow *window) {
+#if defined(SDL_PLATFORM_ANDROID)
+    (void)window;
+    return true;
+#else
+    return window->test_no_image_android;
+#endif
 }
 
 BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window) {
@@ -2284,7 +2316,16 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
         BTBHGPUHDRSavedError host_error;
         btbh_gpu_hdr_save_error(&host_error);
         SDL_ClearError();
+        if (window->sdl_surface_stale) {
+            /* SDL's own re-make failed on an earlier acquire (below): SDL keeps the destroyed surface with its flags
+               set, and its next acquire would destroy it again (SDL_gpu_vulkan.c:10143 in 3.4.22). SDL isn't asked:
+               the frame fails, as every one after it. */
+            btbh_gpu_hdr_discard_error(&host_error);
+            (void)SDL_SetError("%s", BTBH_GPU_SDL_STALE_REASON);
+            return BTBH_GPU_SWAPCHAIN_FAILED;
+        }
         bool acquired;
+        const char *lost_error = NULL;
         if (window->test_acquire_failures > 0u) {
             /* (btbh_gpu_window_set_acquire_failure_test, _set_surface_lost_test.) */
             if (window->test_acquire_failures != UINT32_MAX) {
@@ -2294,6 +2335,25 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
                 (void)SDL_SetError("%s", window->test_acquire_error);
             }
             acquired = false;
+        } else if (btbh_gpu_window_sdl_remake(window) == BTBH_GPU_SDL_REMAKE_PENDING) {
+            /* (A re-make SDL has pending that the frame's start didn't take: a frame with no start of its own.) */
+            lost_error = BTBH_GPU_SDL_REMAKE_REASON;
+            acquired = false;
+        } else if (btbh_gpu_window_reads_as_android(window) &&
+            (SDL_GetWindowFlags(window->window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) != 0u) {
+            lost_error = "the window is minimized or hidden on Android (in the background): SDL isn't asked for an "
+                "image, and the surface is made again when the window shows";
+            acquired = false;
+        } else if (window->test_acquire_no_image > 0u) {
+            /* (btbh_gpu_window_set_acquire_no_image_test: SDL's no-image answer, without asking it, and the state SDL
+               leaves with it.) */
+            if (window->test_acquire_no_image != UINT32_MAX) {
+                window->test_acquire_no_image -= 1u;
+            }
+            if (window->test_no_image_sdl_state != NULL) {
+                window->test_no_image_sdl_state(window);
+            }
+            acquired = true;
         } else {
             acquired = SDL_WaitAndAcquireGPUSwapchainTexture(
                 window->pending_command,
@@ -2302,6 +2362,21 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
                 &window->pending_drawable_width,
                 &window->pending_drawable_height
             );
+        }
+        if (acquired && window->pending_swapchain == NULL) {
+            /* SDL's no-image answer: the loss when SDL flagged it (3939fb0), else a hidden window or a 0 x 0 surface;
+               where the flag can't be read, the loss when the window can show (see above). */
+            const BTBHGPUSDLRemake remake = btbh_gpu_window_sdl_remake(window);
+            if (remake == BTBH_GPU_SDL_REMAKE_PENDING) {
+                lost_error = "no swapchain image, SDL's needsSurfaceRecreate set (SDL 3.4.6+'s answer to "
+                    "vkAcquireNextImageKHR VK_ERROR_SURFACE_LOST_KHR)";
+            } else if (remake == BTBH_GPU_SDL_REMAKE_UNKNOWN && btbh_gpu_window_surface_showable(window)) {
+                lost_error = "no swapchain image for a window that can show (SDL 3.4.6+'s answer to "
+                    "vkAcquireNextImageKHR VK_ERROR_SURFACE_LOST_KHR; SDL's flags unread)";
+            }
+            if (lost_error != NULL) {
+                acquired = false;
+            }
         }
         if (acquired) {
             btbh_gpu_hdr_restore_error(&host_error);
@@ -2335,17 +2410,26 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
             window->surface_shown_failures = 0u;
             return BTBH_GPU_SWAPCHAIN_ACQUIRED;
         }
-        const char *error = SDL_GetError();
-        if (error[0] == '\0') {
-            btbh_gpu_hdr_discard_error(&host_error);
-            (void)SDL_SetError("%s", "SDL_WaitAndAcquireGPUSwapchainTexture failed and set no error");
-            return BTBH_GPU_SWAPCHAIN_FAILED;
+        if (lost_error == NULL) {
+            const char *error = SDL_GetError();
+            if (error[0] == '\0') {
+                btbh_gpu_hdr_discard_error(&host_error);
+                (void)SDL_SetError("%s", "SDL_WaitAndAcquireGPUSwapchainTexture failed and set no error");
+                return BTBH_GPU_SWAPCHAIN_FAILED;
+            }
+            if (!btbh_gpu_swapchain_surface_lost_error(error)) {
+                /* SDL's own failed re-make keeps the destroyed surface with its flag set: from now on the renderer
+                   asks SDL for no image (above) and doesn't read that flag as a loss (its release would destroy the
+                   surface again). */
+                if (SDL_strstr(error, "Failed to recreate Vulkan surface") != NULL) {
+                    window->sdl_surface_stale = true;
+                }
+                btbh_gpu_hdr_discard_error(&host_error);
+                return BTBH_GPU_SWAPCHAIN_FAILED;
+            }
+            lost_error = error;
         }
-        if (!btbh_gpu_swapchain_surface_lost_error(error)) {
-            btbh_gpu_hdr_discard_error(&host_error);
-            return BTBH_GPU_SWAPCHAIN_FAILED;
-        }
-        (void)snprintf(window->surface_error, sizeof(window->surface_error), "%s", error);
+        (void)snprintf(window->surface_error, sizeof(window->surface_error), "%s", lost_error);
         btbh_gpu_hdr_restore_error(&host_error);
         window->surface_recreate_error[0] = '\0';
         window->surface_lost = true;
@@ -2667,10 +2751,18 @@ static bool btbh_gpu_window_canvas_draw(
                         target_height
                     );
                 } else {
-                    scissor.x = batch->scissor_x;
-                    scissor.y = batch->scissor_y;
-                    scissor.w = batch->scissor_width;
-                    scissor.h = batch->scissor_height;
+                    /* The target's pixels, clamped to the target (the same pixels: SDL 3.4.18's debug mode refuses a
+                       scissor past the pass's targets, and Vulkan a negative offset). */
+                    const int64_t left = SDL_max((int64_t)batch->scissor_x, (int64_t)0);
+                    const int64_t top = SDL_max((int64_t)batch->scissor_y, (int64_t)0);
+                    const int64_t right = SDL_min(
+                        (int64_t)batch->scissor_x + batch->scissor_width, (int64_t)target_width);
+                    const int64_t bottom = SDL_min(
+                        (int64_t)batch->scissor_y + batch->scissor_height, (int64_t)target_height);
+                    scissor.x = (int)left;
+                    scissor.y = (int)top;
+                    scissor.w = right > left ? (int)(right - left) : 0;
+                    scissor.h = bottom > top ? (int)(bottom - top) : 0;
                 }
             } else {
                 scissor.x = 0;
