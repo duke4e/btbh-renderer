@@ -57,6 +57,9 @@ struct BTBHGPUCanvasRuntime {
     SDL_GPUTransferBuffer *upload_transfer;
     uint32_t vertex_capacity;
     uint32_t upload_capacity;
+    /* Made by a scene prewarm (btbh_gpu_canvas_prewarm, since 0.27.0) and not yet taken by a canvas present: the first
+       present keeps it only for its own shader paths, shader format and target format. */
+    bool prewarmed;
 };
 
 static void btbh_gpu_canvas_error(
@@ -1527,6 +1530,67 @@ void btbh_gpu_window_hdr_prewarm(BTBHGPUWindow *window) {
     btbh_gpu_hdr_restore_error(&saved);
 }
 
+void btbh_gpu_canvas_prewarm(
+    BTBHGPUWindow *window,
+    const BTBHGPUFrameContext *frame_context,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format
+) {
+    if (window == NULL || window->canvas_runtime != NULL || window->device == NULL || window->device->gpu == NULL ||
+        window->device->shutdown || !window->claimed || frame_context == NULL || post_fragment_shader_path == NULL ||
+        btbh_gpu_canvas_shader_format(shader_format) == SDL_GPU_SHADERFORMAT_INVALID) {
+        return;
+    }
+    /* The canvas's production shaders beside the post's, by the names a host passes the canvas (as the HDR passes find
+       theirs beside the post's); a host whose canvas shaders are elsewhere, or named otherwise, keeps 0.26.1's lazy
+       creation. */
+    const char *extension = shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
+    char filename[128];
+    char vertex_path[BTBH_GPU_CANVAS_PATH_CAPACITY];
+    char fragment_path[BTBH_GPU_CANVAS_PATH_CAPACITY];
+    char textured_path[BTBH_GPU_CANVAS_PATH_CAPACITY];
+    (void)snprintf(filename, sizeof(filename), "production_canvas.vert.%s", extension);
+    bool found = btbh_gpu_canvas_sibling_path(post_fragment_shader_path, filename, vertex_path);
+    (void)snprintf(filename, sizeof(filename), "production_canvas.frag.%s", extension);
+    found = found && btbh_gpu_canvas_sibling_path(post_fragment_shader_path, filename, fragment_path);
+    (void)snprintf(filename, sizeof(filename), "production_canvas_textured.frag.%s", extension);
+    found = found && btbh_gpu_canvas_sibling_path(post_fragment_shader_path, filename, textured_path);
+    /* (Nothing here changes the prewarm's result or SDL's error the host sees after it.) */
+    BTBHGPUHDRSavedError saved;
+    btbh_gpu_hdr_save_error(&saved);
+    found = found && SDL_GetPathInfo(vertex_path, NULL) && SDL_GetPathInfo(fragment_path, NULL) &&
+        SDL_GetPathInfo(textured_path, NULL);
+    BTBHGPUCanvasReport report;
+    SDL_zero(report);
+    if (found && btbh_gpu_canvas_create_runtime(
+            window,
+            vertex_path,
+            fragment_path,
+            textured_path,
+            shader_format,
+            frame_context->target_format,
+            &report
+        )) {
+        window->canvas_runtime->prewarmed = true;
+        /* The coverage set when the window has a one-channel texture (an R8 font atlas) a batch may draw. */
+        bool coverage = false;
+        for (const BTBHGPUTexture *texture = window->texture_head; texture != NULL && !coverage;
+             texture = texture->next) {
+            coverage = btbh_gpu_canvas_texture_is_coverage(texture);
+        }
+        if (coverage) {
+            (void)btbh_gpu_canvas_ensure_coverage_pipelines(
+                window, vertex_path, textured_path, shader_format, window->canvas_runtime->format, &report);
+        }
+        /* An HDR frame's screen passes draw into RGBA16F. */
+        if (frame_context->hdr_active && window->canvas_runtime->format != SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT) {
+            (void)btbh_gpu_canvas_ensure_float_pipelines(
+                window, coverage && window->canvas_runtime->coverage_pipelines[0] != NULL, &report);
+        }
+    }
+    btbh_gpu_hdr_restore_error(&saved);
+}
+
 /* Halves to RGBA8 (an HDR frame's RGBA8 read-back: clamped and rounded), or RGBA8/BGRA8 widened to halves. */
 static void btbh_gpu_hdr_convert_row(
     const uint8_t *source,
@@ -2170,6 +2234,21 @@ static BTBHGPUResult btbh_gpu_window_canvas_present_internal(
             "Invalid GPU canvas submission"
         );
         return report->result;
+    }
+    /* (Since 0.27.0: a runtime a scene prewarm made (btbh_gpu_canvas_prewarm) is this present's when it was made from
+       these very shaders for this target format; otherwise it goes, never drawn with, and the present makes its own
+       below, as before.) */
+    if (window->canvas_runtime != NULL && window->canvas_runtime->prewarmed) {
+        const BTBHGPUCanvasRuntime *prewarmed = window->canvas_runtime;
+        if (prewarmed->shader_format == shader_format &&
+            prewarmed->format == frame_context->target_format &&
+            strcmp(prewarmed->vertex_shader_path, vertex_shader_path) == 0 &&
+            strcmp(prewarmed->fragment_shader_path, fragment_shader_path) == 0 &&
+            strcmp(prewarmed->textured_fragment_shader_path, textured_fragment_shader_path) == 0) {
+            window->canvas_runtime->prewarmed = false;
+        } else {
+            btbh_gpu_window_release_canvas(window);
+        }
     }
     if (
         window->canvas_runtime == NULL &&

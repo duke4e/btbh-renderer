@@ -20036,6 +20036,11 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
         0u,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (Since 0.27.0: the canvas's pipelines the first canvas present would make, btbh_gpu_canvas_prewarm; counted
+           as the prewarm's.) */
+        btbh_gpu_canvas_prewarm(window, &frame_context, post_fragment_shader_path, shader_format);
+    }
     return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm", report, result);
 }
 
@@ -20509,6 +20514,11 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
         view_count,
         report
     );
+    if (result == BTBH_GPU_OK) {
+        /* (Since 0.27.0: the canvas's pipelines the first canvas present would make, btbh_gpu_canvas_prewarm; counted
+           as the prewarm's.) */
+        btbh_gpu_canvas_prewarm(window, &frame_context, post_fragment_shader_path, shader_format);
+    }
     return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm_views", report, result);
 }
 

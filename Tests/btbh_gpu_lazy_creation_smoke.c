@@ -9,7 +9,11 @@
  * Every frame of A and B is C's to the byte. A's log names what its frames made: in frame 0 and EFFECT_FRAME only,
  * shaders, pipelines (as many graphics pipelines as btbh_gpu_creation_stats counted), samplers and textures marked
  * prewarm_covers, and of what isn't, only the buffers that grow with the instances; frame_index is the frame. B's log has nothing a
- * prewarm covers. A's canvas present and render to a target are logged as theirs. The report's refusals, its copy in
+ * prewarm covers. A's canvas present and render to a target are logged as theirs. Since 0.27.0 a scene prewarm makes the
+ * canvas's pipelines too (btbh_gpu_canvas_prewarm): a prewarmed window's first frame, its scene and a canvas drawing
+ * every blend mode solid, textured and as coverage, makes no shader and no pipeline (by the creation counts and by the
+ * log), with the same canvas picture as a window not prewarmed; a canvas given its shaders from another folder makes
+ * its own, as before. The report's refusals, its copy in
  * pieces and turning the log off are checked. Then, with the budget, textures of every upload path (made, updated,
  * loaded, an array, a heightfield, many small ones in a row, one bigger than the budget) read back as their pixels,
  * and the budget's refusals; and instance buffers (plain and NO_CYCLE uploads, NO_CYCLE into a frame waiting for its
@@ -1020,6 +1024,209 @@ static void canvas_frame(BTBHGPUWindow *window) {
         SMOKE_SHADER_FORMAT, NULL, 0u, NULL, 0u, &pass, 1u, &report) == BTBH_GPU_OK);
 }
 
+/* A canvas frame drawing, into `target`, a quad of each blend mode solid and textured with `texture` (and, with
+   `coverage`, one of each drawing it as coverage: an R8 texture), then the screen; `target` read back. The canvas's
+   shaders from `paths` (shader_paths' 11-13, or copies elsewhere). */
+static uint8_t *canvas_frame_drawing(BTBHGPUWindow *window, const char *const paths[3], BTBHGPUTexture *target,
+    BTBHGPUTexture *texture, BTBHGPUTexture *coverage) {
+    BTBHGPUCanvasVertex vertices[12u * 6u];
+    BTBHGPUCanvasBatch batches[12];
+    memset(vertices, 0, sizeof(vertices));
+    memset(batches, 0, sizeof(batches));
+    const uint32_t kinds = coverage != NULL ? 3u : 2u;
+    uint32_t batch_count = 0u;
+    for (uint32_t kind = 0u; kind < kinds; ++kind) {
+        for (uint32_t blend = 0u; blend < 4u; ++blend) {
+            const float x = 4.0f + 22.0f * (float)blend;
+            const float y = 4.0f + 16.0f * (float)kind;
+            const float corners[6][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 0 }, { 1, 1 }, { 0, 1 } };
+            for (uint32_t corner = 0u; corner < 6u; ++corner) {
+                BTBHGPUCanvasVertex *vertex = &vertices[batch_count * 6u + corner];
+                vertex->x = x + 30.0f * corners[corner][0];
+                vertex->y = y + 20.0f * corners[corner][1];
+                vertex->u = corners[corner][0];
+                vertex->v = corners[corner][1];
+                vertex->red = 0.9f - 0.2f * (float)blend;
+                vertex->green = 0.3f + 0.2f * (float)kind;
+                vertex->blue = 0.6f;
+                vertex->alpha = 0.7f;
+            }
+            BTBHGPUCanvasBatch *batch = &batches[batch_count];
+            batch->first_vertex = batch_count * 6u;
+            batch->vertex_count = 6u;
+            batch->texture = kind == 0u ? NULL : (kind == 1u ? texture : coverage);
+            batch->blend_mode = (BTBHGPUCanvasBlendMode)blend;
+            batch_count += 1u;
+        }
+    }
+    BTBHGPUCanvasPass passes[2];
+    memset(passes, 0, sizeof(passes));
+    passes[0].first_batch = 0u;
+    passes[0].batch_count = batch_count;
+    passes[0].target = target;
+    passes[0].clear_enabled = 1u;
+    passes[0].clear_red = 20u;
+    passes[0].clear_green = 40u;
+    passes[0].clear_blue = 60u;
+    passes[0].clear_alpha = 255u;
+    passes[1].first_batch = batch_count;
+    BTBHGPUCanvasReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_canvas_present(window, paths[0], paths[1], paths[2],
+        SMOKE_SHADER_FORMAT, vertices, batch_count * 6u, batches, batch_count, passes, 2u, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "canvas frame: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    return read_texture(window, target, 0u);
+}
+
+/* Since 0.27.0 (Be The Bullet Hell v2's frame 0 made its canvas's pipelines): a scene prewarm makes the canvas's
+   pipelines too, when its shaders sit beside the post's (btbh_gpu_canvas_prewarm), and the first frame, a scene present
+   and a canvas present drawing every blend mode solid, textured and as coverage, makes no shader and no pipeline: by
+   the process's creation counts and by the window's lazy creation log. Against a window not prewarmed (its first
+   canvas present makes them, as before) the canvas's picture is the same to the byte. A canvas present given the same
+   shaders from another folder releases the prewarm's (never drawn with) and makes its own, as before; the same
+   picture. */
+static void check_canvas_prewarm(BTBHGPUDevice *device) {
+    /* Copies of the canvas's shaders elsewhere: a host whose canvas shaders aren't the post's siblings. */
+    const char *base = SDL_GetBasePath();
+    char folder[1024];
+    (void)snprintf(folder, sizeof(folder), "%scanvas-prewarm-copies", base != NULL ? base : "./");
+    (void)SDL_CreateDirectory(folder);
+    static char copies[3][1024];
+    const char *copied[3];
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        size_t size = 0u;
+        void *bytes = SDL_LoadFile(shader_paths[11u + index], &size);
+        assert(bytes != NULL);
+        (void)snprintf(copies[index], sizeof(copies[index]), "%s/%s%s", folder, shader_names[11u + index],
+            SMOKE_SHADER_EXTENSION);
+        assert(SDL_SaveFile(copies[index], bytes, size));
+        SDL_free(bytes);
+        copied[index] = copies[index];
+    }
+    const char *production[3] = { shader_paths[11], shader_paths[12], shader_paths[13] };
+    /* The ways: not prewarmed (each a reference: its canvas present makes the pipelines, as 0.26.1); prewarmed; with an
+       R8 atlas held and drawn as coverage, not prewarmed and prewarmed; prewarmed, the canvas given the copies. */
+    typedef struct Way {
+        const char *label;
+        bool prewarmed;
+        bool atlas;
+        bool copies;
+    } Way;
+    static const Way ways[] = {
+        { "not prewarmed", false, false, false },
+        { "prewarmed", true, false, false },
+        { "not prewarmed, an R8 atlas drawn", false, true, false },
+        { "prewarmed, an R8 atlas drawn", true, true, false },
+        { "prewarmed, the canvas's shaders from another folder", true, false, true },
+    };
+    uint8_t *references[2] = { NULL, NULL };
+    for (uint32_t way_index = 0u; way_index < (uint32_t)SDL_arraysize(ways); ++way_index) {
+        const Way *way = &ways[way_index];
+        SmokeWindow smoke = open_window(device, "canvas prewarm", false);
+        btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+        uint8_t *pattern_pixels = pattern(8u, 8u, 31u);
+        BTBHGPUTexture *texture = texture_from(smoke.window, pattern_pixels, 8u, 8u);
+        free(pattern_pixels);
+        BTBHGPUTexture *atlas = NULL;
+        if (way->atlas) {
+            uint8_t coverage_pixels[16 * 16];
+            for (uint32_t index = 0u; index < 16u * 16u; ++index) {
+                coverage_pixels[index] = (uint8_t)(index * 7u);
+            }
+            BTBHGPUTextureReport atlas_report;
+            atlas = btbh_gpu_window_texture_create_r8(smoke.window, coverage_pixels, 16u, 16u,
+                BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, &atlas_report);
+            assert(atlas != NULL);
+        }
+        BTBHGPUTextureReport target_report;
+        BTBHGPUTexture *target = btbh_gpu_window_render_target_create(smoke.window, 96u, 40u,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, &target_report);
+        assert(target != NULL);
+        const BTBHGPUCreationStats before_prewarm = creation_stats();
+        uint32_t prewarm_made = 0u;
+        if (way->prewarmed) {
+            const BTBHGPUSceneLighting lighting = smoke_lighting();
+            const BTBHGPUScenePost post = smoke_post();
+            BTBHGPUSceneGeometryBatch batches[4];
+            const uint32_t batch_count = smoke_batches(&smoke, 0u, batches);
+            BTBHGPUSceneReport report;
+            assert(btbh_gpu_window_scene_prewarm(smoke.window, shader_paths[0], shader_paths[1], shader_paths[2],
+                shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7], shader_paths[8],
+                shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, RENDER_WIDTH, RENDER_HEIGHT, &lighting, &post,
+                batches, batch_count, &report) == BTBH_GPU_OK);
+            prewarm_made = report.prewarm_created_count;
+            /* A second prewarm (a host's parts) makes nothing more, the canvas's included. */
+            assert(btbh_gpu_window_scene_prewarm(smoke.window, shader_paths[0], shader_paths[1], shader_paths[2],
+                shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7], shader_paths[8],
+                shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, RENDER_WIDTH, RENDER_HEIGHT, &lighting, &post,
+                batches, batch_count, &report) == BTBH_GPU_OK);
+            assert(report.prewarm_created_count == 0u);
+        }
+        const BTBHGPUCreationStats after_prewarm = creation_stats();
+        /* (The prewarm made the window's canvas, from the post's siblings; nothing else does before a canvas present.) */
+        assert((smoke.window->canvas_runtime != NULL) == way->prewarmed);
+        /* Frame 0: the scene (left for its canvas), then the canvas. */
+        run_frame_leaves_pending = true;
+        (void)run_frame(&smoke, 0u, NULL);
+        run_frame_leaves_pending = false;
+        const BTBHGPUCreationStats after_scene = creation_stats();
+        uint8_t *drawn = canvas_frame_drawing(smoke.window, way->copies ? copied : production, target, texture, atlas);
+        const BTBHGPUCreationStats after_canvas = creation_stats();
+        /* The window's lazy creation log of frame 0, its scene present's and its canvas present's entries. */
+        const LogCounts logged = drain(smoke.window, BTBH_GPU_LAZY_CREATION_CALL_CANVAS_PRESENT, 0u, ENTRY_CAPACITY);
+        const uint64_t canvas_pipelines = after_canvas.graphics_pipelines - after_scene.graphics_pipelines;
+        const uint64_t canvas_shaders = after_canvas.shaders - after_scene.shaders;
+        const uint64_t prewarm_pipelines = after_prewarm.graphics_pipelines - before_prewarm.graphics_pipelines;
+        printf("canvas prewarm, %s: the prewarm made %u objects (%llu graphics pipelines); frame 0's scene %llu "
+               "pipelines, its canvas %llu pipelines and %llu shaders; the log %u shaders, %u graphics pipelines\n",
+            way->label, prewarm_made, (unsigned long long)prewarm_pipelines,
+            (unsigned long long)(after_scene.graphics_pipelines - after_prewarm.graphics_pipelines),
+            (unsigned long long)canvas_pipelines, (unsigned long long)canvas_shaders, logged.shaders,
+            logged.graphics_pipelines);
+        assert(logged.wrong_frame == 0u);
+        assert(logged.graphics_pipelines == after_canvas.graphics_pipelines - after_prewarm.graphics_pipelines);
+        assert(logged.shaders == after_canvas.shaders - after_prewarm.shaders);
+        /* (Not prewarmed, or given other paths: the first canvas present makes its 4 solid and 4 textured pipelines
+           from 3 shaders, and with the atlas its 4 coverage ones from 2 more, as before.) */
+        const uint64_t own_pipelines = way->atlas ? 12u : 8u;
+        const uint64_t own_shaders = way->atlas ? 5u : 3u;
+        uint8_t **reference = &references[way->atlas ? 1u : 0u];
+        if (!way->prewarmed) {
+            assert(canvas_pipelines == own_pipelines && canvas_shaders == own_shaders);
+            assert(*reference == NULL);
+            *reference = drawn;
+        } else {
+            assert(after_scene.graphics_pipelines == after_prewarm.graphics_pipelines);
+            assert(after_scene.shaders == after_prewarm.shaders);
+            assert(prewarm_pipelines >= own_pipelines);
+            if (way->copies) {
+                /* The prewarm's, made from the post's siblings, go unused; the present makes its own from its paths. */
+                assert(canvas_pipelines == own_pipelines && canvas_shaders == own_shaders);
+            } else {
+                /* Frame 0 makes no shader and no pipeline, the canvas's included: none in the log either. */
+                assert(canvas_pipelines == 0u && canvas_shaders == 0u);
+                assert(logged.graphics_pipelines == 0u && logged.shaders == 0u);
+            }
+            assert(*reference != NULL);
+            assert_same(*reference, drawn, 96u, 40u, way->label);
+            free(drawn);
+        }
+        btbh_gpu_texture_destroy(target);
+        btbh_gpu_texture_destroy(atlas);
+        btbh_gpu_texture_destroy(texture);
+        btbh_gpu_window_destroy(smoke.window);
+    }
+    free(references[0]);
+    free(references[1]);
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        (void)SDL_RemovePath(copies[index]);
+    }
+    (void)SDL_RemovePath(folder);
+}
+
 /* Frame telemetry's fences (0.11.0 fix): SDL hands a released fence to the next submission at once, so the core must
    not release one before its frame has run. A frame that presented nothing (a hidden or minimized window) is held only
    by the core's reference. The GPU is kept busy by blits submitted first (their fence `busy`); a frame follows them;
@@ -1137,6 +1344,7 @@ int main(void) {
         return SMOKE_SKIP;
     }
     check_log(device);
+    check_canvas_prewarm(device);
     check_staging(device);
     check_staging_buffers(device);
     check_frame_telemetry_fences(device);

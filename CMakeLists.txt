@@ -1399,6 +1399,70 @@ if(BTBH_BUILD_GPU_SPIKE)
             ENVIRONMENT "BTBH_GPU_UPLOAD_BATCH=0"
         )
 
+        # A model load's images decoded on worker threads, the ORM pair's single decode and the load log (since 0.27.0):
+        # 1 to 8 workers, the log at 0 to 2 and a decoded-ahead bound of one byte against no workers: the same sharing,
+        # sizes, mips, formats and texels (every level read back), the same failure messages; three loads at once on
+        # two devices; the pool joined with the last device and made again; hidden windows. BTBH_DECODE_SMOKE_MODE=bench
+        # and texels run Be The Bullet Hell v2's BodyLibrary::load calls from a list.
+        add_executable(btbh_gpu_decode_pool_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_decode_pool_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_decode_pool_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_decode_pool_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_decode_pool_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_decode_pool_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_decode_pool_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(NAME btbh_gpu_decode_pool_smoke COMMAND btbh_gpu_decode_pool_smoke)
+        set_tests_properties(btbh_gpu_decode_pool_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # stb_image's decode as built (since 0.27.0 STBI_NEON on arm64, SSE2 on x86) against its generic C path and a
+        # stored hash of Fixtures/decode-check.jpg's pixels made on x86: on the Mac it proves the NEON path's bytes. No GPU.
+        add_executable(btbh_gpu_stb_decode_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_stb_decode_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_stb_decode_test
+            PRIVATE
+                "${BTBH_RENDERER_ROOT}/src/gpu"
+                "${BTBH_RENDERER_ROOT}/external/raylib/src/external"
+        )
+        target_compile_definitions(btbh_gpu_stb_decode_test
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_stb_decode_test
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_stb_decode_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_stb_decode_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(NAME btbh_gpu_stb_decode COMMAND btbh_gpu_stb_decode_test)
+
         # Target views (btbh_gpu_window_scene_render_to_target_view, since 0.15.0): view_id 0 as render_to_target, kept
         # views' shadow maps, two views beside a window's FSR 3 frames, a rect's clear outside and border band inside,
         # release, prewarm and refusals; hidden windows.

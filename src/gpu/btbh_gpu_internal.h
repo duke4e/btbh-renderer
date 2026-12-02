@@ -210,6 +210,9 @@ struct BTBHGPUDevice {
        swapchain over the old one, which on Windows kills that window and fails the claim (the delta review's
        experiment D). Since the SDL 3.4.22 bump's delta review. */
     uint32_t allowed_frames_in_flight;
+    /* Counted among the process's live devices (since 0.27.0, btbh_gpu_device.c): the last one's shutdown stops the
+       model loads' decode workers (btbh_gpu_decode_pool_stop). */
+    bool live_counted;
 };
 
 struct BTBHGPUWindow {
@@ -1305,6 +1308,23 @@ SDL_GPUGraphicsPipeline *btbh_gpu_window_hdr_create_pass_pipeline(
 /* Makes what an HDR frame's canvas present needs that doesn't depend on its batches: the frame texture at the drawable
    size, the encode pipeline, the canvas's RGBA16F pipelines (once the canvas has its shaders). For set_hdr's switch. */
 void btbh_gpu_window_hdr_prewarm(BTBHGPUWindow *window);
+/* Since 0.27.0 (Be The Bullet Hell v2's start: its canvas's pipelines were made by its first frame's canvas present,
+   73 ms on its Adreno 650): a scene prewarm of the window (btbh_gpu_window_scene_prewarm and _prewarm_views, when it
+   succeeds) also makes what the first canvas present would make that doesn't depend on its batches, when the window
+   has no canvas yet and the canvas's production shaders sit beside the post fragment shader under their names
+   (production_canvas.vert, production_canvas.frag, production_canvas_textured.frag, with the post's extension; the
+   HDR passes' shaders are found the same way): its pipelines for each blend mode, solid and textured, in the frame's
+   target format; the coverage ones when the window holds a one-channel texture (an R8 font atlas); and the RGBA16F
+   ones while HDR is on. Made through the same calls as the present's, counted as the prewarm's. The first canvas
+   present keeps them only when it is given those very paths and shader format and its target format is theirs;
+   otherwise it releases them, never drawn with, and makes its own as before. A host whose canvas shaders are elsewhere
+   keeps the lazy creation. Nothing it can't make changes the prewarm's result or SDL's error. */
+void btbh_gpu_canvas_prewarm(
+    BTBHGPUWindow *window,
+    const BTBHGPUFrameContext *frame_context,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format
+);
 /* Records the encode of the HDR frame `frame` into `destination` (the swapchain image, or the simulated one), both
    width x height, with the frame's latched numbers (btbh_gpu_canvas.c). False when it can't: no shader reference yet,
    or the pipeline could not be made (then remembered: hdr_encode_failed, never retried until a set_hdr switch). */
@@ -1823,5 +1843,200 @@ uint32_t btbh_gpu_unpresented_submit_count(void);
 #define SDL_CreateGPUSampler(device, info) btbh_gpu_create_sampler_at((device), (info), __func__)
 #define SDL_CreateGPUBuffer(device, info) btbh_gpu_create_buffer_at((device), (info), __func__)
 #define SDL_CreateGPUTransferBuffer(device, info) btbh_gpu_create_transfer_buffer_at((device), (info), __func__)
+
+/* ---- A model load's images decoded on worker threads (since 0.27.0; btbh_gpu_texture.c runs the jobs,
+   btbh_gpu_model.c queues and takes them; Be The Bullet Hell v2's start, Round 11's queue and take) ----
+   A model load (btbh_gpu_window_model_load_ex) that loads its material textures first walks its materials as its
+   material loop will (btbh_gpu_model_decode_queue) and queues every image source the loop would read and decode: an
+   external file by its resolved path (its exact spelling), an embedded image by its bytes. It skips what the window's
+   share cache will give the loop (what the cache holds, and what an earlier slot of the same model will have added), and
+   anything the loop would refuse (no image, a data URI, a bad buffer view: the loop reports it as before). A source is
+   queued once however many slots read it; the walk counts how often the loop will take it.
+   The process's decode workers take the queued jobs in order and only read the file (SDL_IOFromFile) and call
+   stb_image (RGBA8) into the job: they touch no window, device, texture or upload. The material loop then runs as before
+   on the calling thread; where it would read and decode a source it takes the job's result instead (running a job no
+   worker has started itself, else waiting for it), and makes every texture, upload and mip chain, and every ORM
+   composition, on the calling thread in the same order with the same calls: 0.26.1's upload batch, which belongs to the
+   device's thread, is untouched. A job's failure gives the loop the message it would have met itself (SDL's error,
+   taken on the worker, or stb_image's reason, a string literal). A job's pixels are freed once the loop has used them
+   as often as the walk counted (a take after that decodes again on the calling thread: the same pixels). Every job of a
+   load has run or been cancelled before its cgltf data is freed (embedded jobs point into cgltf's buffers), on every
+   path of the load.
+   The workers are a pool of SDL threads: made with the first load that has jobs, joined when the last device shuts down
+   (btbh_gpu_decode_pool_stop, from btbh_gpu_device_shutdown), made again by a later load. Loads on several threads or
+   devices share it: each load's own jobs are in its set, the calling thread runs any of them no worker has started, so
+   a load never waits for another load's work. A worker doesn't start a load's next job while that load holds
+   BTBH_GPU_DECODE_AHEAD_BYTES or more of decoded pixels it hasn't used yet (the calling thread still decodes what it
+   needs): a model of many big images doesn't hold them all at once.
+   BTBH_GPU_DECODE_THREADS (read once, at the first model load with material textures): unset or empty 2
+   (BTBH_GPU_DECODE_THREADS_DEFAULT), 0 none (every image read and decoded on the calling thread, as 0.26.1), 1 to
+   BTBH_GPU_DECODE_THREADS_MAX that many; anything else prints one error line (SDL_Log) and takes the default.
+   Since 0.27.0, too: an ORM texture whose occlusion and metallic-roughness are the same image (the same glTF image, the
+   same buffer view, or the same resolved path) decodes it once (0.26.1 decoded each view on its own); the composition
+   reads both read-only, so its texels are the same. */
+#define BTBH_GPU_DECODE_THREADS_DEFAULT 2u
+#define BTBH_GPU_DECODE_THREADS_MAX 8u
+#define BTBH_GPU_DECODE_AHEAD_BYTES (64u * 1024u * 1024u)
+typedef struct BTBHGPUDecodeSet BTBHGPUDecodeSet;
+typedef struct BTBHGPUDecodeResult {
+    bool read_ok;               /* a file: read whole (an embedded image: true) */
+    bool read_error_set;        /* the read failed on a worker that SDL set an error on: read_error holds it */
+    char read_error[1024];
+    size_t encoded_size;
+    const uint8_t *pixels;      /* stb_image's RGBA8 output (the set's), NULL when the decode failed */
+    uint32_t width;
+    uint32_t height;
+    const char *failure;        /* stbi_failure_reason() where it ran (a string literal), when the decode failed */
+} BTBHGPUDecodeResult;
+/* The switch's worker count (0: none), read once. */
+uint32_t btbh_gpu_decode_threads(void);
+/* A load's empty set; NULL with no workers (BTBH_GPU_DECODE_THREADS=0) or no memory: every image is then read and
+   decoded inline. */
+BTBHGPUDecodeSet *btbh_gpu_decode_set_create(void);
+/* Queues a source for the workers, or counts one more use of it when it is queued already (a file by its exact
+   spelling, an embedded image by its first byte's address; its bytes stay until the set is destroyed). False when it
+   couldn't (no memory): the loop then reads and decodes it inline. */
+bool btbh_gpu_decode_set_add_file(BTBHGPUDecodeSet *set, const char *path);
+bool btbh_gpu_decode_set_add_memory(BTBHGPUDecodeSet *set, const uint8_t *bytes, size_t size);
+/* The source's result once decoded (running it on the calling thread when no worker has started it); NULL when it was
+   never queued (or set is NULL). Valid until it is given back. */
+const BTBHGPUDecodeResult *btbh_gpu_decode_set_take_file(BTBHGPUDecodeSet *set, const char *path);
+const BTBHGPUDecodeResult *btbh_gpu_decode_set_take_memory(BTBHGPUDecodeSet *set, const uint8_t *bytes);
+/* The loop is done with a taken result's pixels (the texture is made, the ORM composed). */
+void btbh_gpu_decode_set_give_back(BTBHGPUDecodeSet *set, const BTBHGPUDecodeResult *result);
+/* Cancels the set's jobs no worker has started, waits for the running ones, frees every job and its pixels. */
+void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set);
+/* The last device's shutdown: the workers finish their job and are joined (a load still running on another thread
+   decodes the rest of its jobs itself). */
+void btbh_gpu_decode_pool_stop(void);
+/* btbh_gpu_window_texture_load_format's work after its read and decode, from a job's result: the same messages, then
+   the same texture (btbh_gpu_window_texture_create_rgba8_format: the same calls, in the same order). */
+BTBHGPUTexture *btbh_gpu_window_texture_load_decoded(
+    BTBHGPUWindow *window,
+    const BTBHGPUDecodeResult *result,
+    uint8_t generate_mipmaps,
+    BTBHGPUTextureFilter filter,
+    BTBHGPUTextureWrap wrap,
+    SDL_GPUTextureFormat format,
+    BTBHGPUTextureReport *report
+);
+/* The JPEG decode's SIMD in this build: "NEON" (arm64, STBI_NEON), "SSE2" (x86 with SSE2, found at run time with MSVC)
+   or "C" (stb_image's generic path). (btbh_gpu_stb_decode_test.) */
+const char *btbh_gpu_texture_decode_simd(void);
+/* Test-only (btbh_gpu_decode_pool_smoke): the worker count to use from now on in place of the switch's (the pool is
+   stopped first and made again by the next load that has jobs); the decoded-ahead bound in place of
+   BTBH_GPU_DECODE_AHEAD_BYTES (0: BTBH_GPU_DECODE_AHEAD_BYTES); and what the pool did since the process started. */
+void btbh_gpu_decode_test_set_threads(uint32_t threads);
+void btbh_gpu_decode_test_set_ahead_bytes(uint64_t bytes);
+typedef struct BTBHGPUDecodeTestStats {
+    uint64_t sets;              /* loads that queued jobs */
+    uint64_t jobs;              /* sources queued */
+    uint64_t uses;              /* the takes the walks counted */
+    uint64_t on_workers;        /* jobs a worker ran */
+    uint64_t on_caller;         /* jobs the calling thread ran (no worker had started them) */
+    uint64_t again;             /* takes after a job's pixels were freed (decoded again inline) */
+    uint64_t cancelled;         /* jobs a set's end cancelled before they ran */
+    uint64_t held_waits;        /* times a worker passed over a load's job for BTBH_GPU_DECODE_AHEAD_BYTES */
+    uint32_t threads_running;   /* the pool's threads now */
+    uint32_t pool_starts;       /* times the pool made its threads */
+    uint32_t pool_stops;        /* times it joined them */
+} BTBHGPUDecodeTestStats;
+void btbh_gpu_decode_test_stats(BTBHGPUDecodeTestStats *stats);
+
+/* ---- The load log (since 0.27.0; btbh_gpu_texture.c, btbh_gpu_model.c; Round 11's breakdown for hosts' perf runs) ----
+   BTBH_GPU_LOG_LOADS=1 (read once, at the first load call; anything but "1" or "2" is off) times every load call's steps
+   on its calling thread (SDL_GetTicksNS): btbh_gpu_window_model_load_ex and _load, btbh_gpu_animation_library_load,
+   btbh_gpu_window_texture_load_format and the public loads on it, btbh_gpu_window_texture_load_memory_format and its
+   public load. A call made inside another (a model's textures) counts in the outer one. The steps: the file reads
+   (model files: glb, gltf and their buffers; image files), cgltf's parse, buffers and validation, the image decodes by
+   format with their pixels, the CPU conversions (an ORM's composition, a decode's copy), the textures' creation (texture
+   and sampler), their uploads' recording (staging, the copy into it, the copy pass; the upload batch's submits inside
+   it counted apart too), their mips' recording, the geometry's unpacking and its uploads, the animations' decode; the
+   decode workers' reads and decodes (summed apart: they run beside the calling thread's clock), the pool's queueing,
+   the calling thread's waits and the sets' ends; the share cache's hits, misses and bytes; and which image sources were
+   decoded (to name one decoded more than once). The sums since the last report are printed on stdout as lines that
+   start with BTBH_GPU_LOAD_TIMES (Round 11's lines, which v2's scripts read) at the first frame's start after a load
+   (btbh_gpu_upload_batch_frame_start) and at a device's shutdown; BTBH_GPU_LOG_LOADS=2 also prints a line a call. Off,
+   a load call reads one variable and no clock, and counts nothing. */
+typedef enum BTBHGPULoadStep {
+    BTBH_GPU_LOAD_STEP_READ_MODEL = 0,  /* cgltf's file reads: the model file and its external buffers */
+    BTBH_GPU_LOAD_STEP_READ_IMAGE,      /* image files */
+    BTBH_GPU_LOAD_STEP_PARSE,           /* cgltf_parse_file, its reads apart */
+    BTBH_GPU_LOAD_STEP_BUFFERS,         /* cgltf_load_buffers, its reads apart */
+    BTBH_GPU_LOAD_STEP_VALIDATE,        /* cgltf_validate */
+    BTBH_GPU_LOAD_STEP_DECODE_PNG,      /* stb_image, by the encoded image's magic bytes */
+    BTBH_GPU_LOAD_STEP_DECODE_JPEG,
+    BTBH_GPU_LOAD_STEP_DECODE_OTHER,
+    BTBH_GPU_LOAD_STEP_CONVERT,         /* an ORM's composition, a decode's copy */
+    BTBH_GPU_LOAD_STEP_TEXTURE_CREATE,  /* the resource, SDL's texture and sampler */
+    BTBH_GPU_LOAD_STEP_TEXTURE_UPLOAD,  /* staging, the copy into it, recording the upload (its batch submits too) */
+    BTBH_GPU_LOAD_STEP_MIPS,            /* recording the mips' blits */
+    BTBH_GPU_LOAD_STEP_GEOMETRY_DECODE, /* the primitives' vertices and indices unpacked (CPU) */
+    BTBH_GPU_LOAD_STEP_GEOMETRY_UPLOAD, /* their arena uploads */
+    BTBH_GPU_LOAD_STEP_ANIMATION_DECODE,
+    BTBH_GPU_LOAD_STEP_DECODE_QUEUE,    /* walking the materials, queueing the jobs (the pool's start the first time) */
+    BTBH_GPU_LOAD_STEP_DECODE_WAIT,     /* the calling thread waiting for a worker's job */
+    BTBH_GPU_LOAD_STEP_DECODE_STOP,     /* the set's end: its running jobs waited for, every job freed */
+    BTBH_GPU_LOAD_STEP_BATCH_SUBMIT,    /* the upload batch's submits inside a load (inside the uploads above) */
+    BTBH_GPU_LOAD_STEP_COUNT
+} BTBHGPULoadStep;
+typedef enum BTBHGPULoadCall {
+    BTBH_GPU_LOAD_CALL_MODEL = 0,
+    BTBH_GPU_LOAD_CALL_ANIMATIONS,
+    BTBH_GPU_LOAD_CALL_TEXTURE,
+    BTBH_GPU_LOAD_CALL_COUNT
+} BTBHGPULoadCall;
+typedef enum BTBHGPULoadShare {
+    BTBH_GPU_LOAD_SHARE_HIT = 0,   /* a slot given a shared texture (nothing read or decoded) */
+    BTBH_GPU_LOAD_SHARE_MISS,      /* a texture made and handed to the share cache */
+    BTBH_GPU_LOAD_SHARE_UNSHARED,  /* an external image loaded for one slot (sharing off) */
+    BTBH_GPU_LOAD_SHARE_EMBEDDED,  /* an embedded image (never shared) */
+    BTBH_GPU_LOAD_SHARE_COUNT
+} BTBHGPULoadShare;
+typedef struct BTBHGPULoadScope {
+    bool timed;                 /* the log is on and this is the thread's outermost load call */
+    uint8_t level;              /* 1 or 2 */
+    BTBHGPULoadCall call;
+    const char *path;
+    uint64_t started;
+    uint64_t ns[BTBH_GPU_LOAD_STEP_COUNT];
+    uint64_t count[BTBH_GPU_LOAD_STEP_COUNT];
+    uint64_t bytes[BTBH_GPU_LOAD_STEP_COUNT];
+    uint64_t pixels[BTBH_GPU_LOAD_STEP_COUNT];
+    uint64_t worker_ns[BTBH_GPU_LOAD_STEP_COUNT];  /* the decode workers' reads and decodes */
+    uint32_t share[BTBH_GPU_LOAD_SHARE_COUNT];
+    uint64_t share_bytes[BTBH_GPU_LOAD_SHARE_COUNT];  /* level 0's RGBA8 bytes */
+    uint32_t decode_jobs;       /* jobs decoded */
+    uint32_t decode_unused;     /* of those, the loop didn't take (a share made meanwhile, an earlier failure) */
+    uint32_t decode_threads;
+} BTBHGPULoadScope;
+/* A load call's start and end (the outermost call of a thread is the timed one). */
+void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, const char *path);
+void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded);
+/* SDL_GetTicksNS() inside a timed call on this thread, else 0 (the hooks below then do nothing). */
+uint64_t btbh_gpu_load_clock(void);
+/* Adds the time since `since` (0: nothing) to `step`, with one to its count and `bytes` and `pixels` to its sums. */
+void btbh_gpu_load_step(BTBHGPULoadStep step, uint64_t since, uint64_t bytes, uint64_t pixels);
+/* The same with a time measured elsewhere: `worker` for the decode workers'. */
+void btbh_gpu_load_step_ns(BTBHGPULoadStep step, uint64_t ns, uint64_t bytes, uint64_t pixels, bool worker);
+/* The time `step` has summed so far in this thread's timed call (0 outside one). */
+uint64_t btbh_gpu_load_step_total(BTBHGPULoadStep step);
+/* The decode step of an encoded image (its magic bytes). */
+BTBHGPULoadStep btbh_gpu_load_decode_step(const uint8_t *encoded, size_t size);
+void btbh_gpu_load_share(BTBHGPULoadShare kind, uint64_t bytes);
+/* An image source decoded in this thread's timed call: a path, or NULL for an image embedded in the call's model (told
+   apart by its size). */
+void btbh_gpu_load_decoded_source(const char *path, size_t embedded_size);
+/* The decode jobs' counts for the call's line. */
+void btbh_gpu_load_decode_jobs(uint32_t jobs, uint32_t unused, uint32_t threads);
+/* The frame's start (btbh_gpu_upload_batch_frame_start) and a device's shutdown: the sums since the last report. */
+void btbh_gpu_load_times_report(bool shutdown);
+/* Test-only (btbh_gpu_decode_pool_smoke): the level to use from now on in place of the switch's (0 off, 1, 2); the
+   process's sums so far (every timed call) and the decoded sources' count (distinct, and how many were decoded more
+   than once); forgetting them. */
+void btbh_gpu_load_log_test_set_level(uint8_t level);
+void btbh_gpu_load_times_totals(BTBHGPULoadScope *totals, uint32_t *calls, uint32_t *distinct_sources,
+    uint32_t *repeated_sources);
+void btbh_gpu_load_times_forget(void);
 
 #endif

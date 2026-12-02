@@ -2452,6 +2452,38 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
    textures=u/o custom_meshes=u/o instance_buffers=u/o others=u/o flushes=... failed= lost= pool_fallbacks=n/m"
    (u/o: the uploads of each kind since the last line, and those submitted in a command buffer of their own; n/m:
    uploads the busy pool gave a buffer of their own, m of them while the batch was open). */
+/* A model load's images decoded on worker threads (since 0.27.0, for Be The Bullet Hell v2's start; nothing to call).
+   btbh_gpu_window_model_load_ex (and _load) first walks the model's materials as its material loop will and queues
+   every image the loop would read and decode (an external file, an embedded image), but those the window's share cache
+   will give it (BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES); the renderer's decode workers read the files and decode
+   them (stb_image) meanwhile. The loop then takes each image's pixels where it would have decoded it, and makes every
+   texture, its upload, its mips and every ORM composition on the calling thread in the same order with the same calls,
+   so the textures are the same to the byte, upload batching (above) is unchanged, and a failure gives the message it
+   gave. A source the model reads for several slots is decoded once. The workers touch no window, device or texture:
+   loads on several threads or devices share them, each load decoding itself what no worker has started, and none
+   waits for another load's images. Every queued image of a load is decoded or dropped before the call returns (an
+   embedded one before the model's glTF data is freed). Decoded images waiting for the loop are bounded at about
+   64 MiB a load (a worker waits; the calling thread still decodes what it needs). The workers are made with the
+   first load that has images to decode and joined when the process's last device shuts down; a later device's first
+   load makes them again. Texture loads (btbh_gpu_window_texture_load and the others) decode on the calling thread,
+   as before: one image a call.
+   Also since 0.27.0: an ORM texture whose occlusion and metallic-roughness are the same image (the same glTF image,
+   buffer view or resolved path) decodes it once; and on arm64 (Android arm64-v8a, Apple Silicon, iOS) stb_image's
+   JPEG decode takes its NEON paths (STBI_NEON), which stb documents as giving its C path's bytes, as SSE2 does on x86.
+   The environment variable BTBH_GPU_DECODE_THREADS, read once (at the first model load with material textures), sets
+   the workers: unset or empty 2, 0 none (every image read and decoded on the calling thread, as 0.26.1), 1 to 8 that
+   many; anything else prints an error line (SDL_Log) and takes 2.
+   BTBH_GPU_LOG_LOADS=1, read once (at the first load call; anything but 1 or 2 is off), times every load call's steps
+   on its calling thread (btbh_gpu_window_model_load_ex, btbh_gpu_animation_library_load, the texture loads from files
+   and from memory; a call inside another counts in the outer one) and prints their sums since the last report on
+   stdout, at the first frame's start after a load and at a device's shutdown, as lines that start with
+   "BTBH_GPU_LOAD_TIMES": the calls and their wall time; model and image file reads; glTF parse, buffers and
+   validation; decodes by format (PNG, JPEG, other) on the calling thread and on the decode workers, with their pixels
+   and encoded bytes; CPU conversions; texture creation, upload recording and mips; geometry unpacking and uploads;
+   animations' decode; the upload batch's submits inside them; the decode workers' jobs, the calling thread's waits
+   for them and the loads' sets' ends ("parallel decode: ... stopping"); the share cache's hits and misses and the
+   image sources decoded more than once; and the calls by asset folder. BTBH_GPU_LOG_LOADS=2 adds a line a call.
+   Off, a load call reads no clock and counts nothing (a few nanoseconds a call). */
 double btbh_gpu_monotonic_elapsed_seconds(void);
 BTBHGPUWindow *btbh_gpu_window_create(
     const BTBHGPUWindowDescriptor *descriptor,
@@ -3543,6 +3575,17 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
      and a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS that the prepass can't draw is prewarmed without the
      bit instead of refused (the present still refuses it); since 0.21.1 so is a batch with
      BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES that can't take it (opaque, refracting, or with IN_VOLUMES).
+   - Since 0.27.0 (asked for by Be The Bullet Hell v2, whose first frame made its canvas's pipelines: 73 ms on its
+     Adreno 650) a call that succeeds also makes what the window's first btbh_gpu_window_canvas_present would make
+     that doesn't depend on its batches, when the window has no canvas yet and the canvas's shaders sit beside
+     post_fragment_shader_path under their production names (production_canvas.vert, production_canvas.frag,
+     production_canvas_textured.frag, with the post shader's extension; the HDR passes' shaders are found the same
+     way): the canvas's pipelines for each blend mode, solid and textured, in the window's target format; the
+     coverage ones when the window holds a one-channel texture (an R8 font atlas); the RGBA16F ones while HDR is on.
+     They count in prewarm_created_count. The first canvas present keeps them when it is given those very paths and
+     shader format and its target format is theirs (a host that passes the canvas the shaders by the same spellings
+     as the scene's); otherwise it releases them, never drawn with, and makes its own as before. A host whose canvas
+     shaders are elsewhere gets 0.26.1's lazy creation. btbh_gpu_window_scene_prewarm_views does the same.
    Call it between frames. While a scene waits for its canvas it returns BTBH_GPU_INVALID_ARGUMENT and leaves the
    frame as it was. Arguments the present would refuse (but those flagged batches), NULL paths, lighting, post or
    batches, batch_count 0, a size of 0 or a prewarm_flags bit it doesn't know return BTBH_GPU_INVALID_ARGUMENT. A
@@ -4696,7 +4739,9 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
      after a window resize or at another render size counts too: only a prewarm after the change would have made it.
    - prewarm_covers 0: no prewarm makes it. The buffers that grow with a frame's instances, bones, motions, canvas
      vertices and the cascades' emitters and occlusion; everything the canvas makes (its pipelines are made by the
-     first canvas present, those for font atlases by the first batch that draws one); the slow calls. SDL's own
+     first canvas present, those for font atlases by the first batch that draws one; since 0.27.0 a scene prewarm
+     makes them ahead when it can, btbh_gpu_window_scene_prewarm, and what a canvas present still makes, the prewarm
+     didn't: no prewarm yet, the canvas's shaders from elsewhere, or a set it couldn't foresee); the slow calls. SDL's own
      lazy work (its descriptor pools and uniform buffers, its deferred releases and memory clean-up on a presenting
      submit) shows only as a slow call around it.
    - Only the thread that presents is recorded; work on other threads (loading) isn't. */
