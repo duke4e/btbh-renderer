@@ -17,6 +17,10 @@
  * BTBH_R9_SMOKE_COST_LOG=1 (CTest's btbh_gpu_scene_upscale_r9_smoke_cost_log; the cost log and its pass frames on): the
  * lean frames of moving=velocity, moving=mask and size=render,sharpen=none print tier=lean on every line, and their pass
  * lines time taau_moving, taau_resolve and taau_rcas (or taau_output for sharpen=none), each only where it ran.
+ * DIAGNOSTIC Round 9b (same branch): size=render with the moving pass (mask, silhouette, box); output=direct, each
+ * against its output=copy twin frame by frame (check_direct: bit for bit, or how far apart); moving=box (no moving pass:
+ * its boxes' sources and cover instead of the pass's draws and texels) and moving=silhouette; moving_draws. The ghost
+ * and body lines add the background round the box (what moving=box's box covers besides it).
  * BTBH_R9_SMOKE_DUMP=<dir> writes the pictures as PNGs; BTBH_R9_SMOKE_ONLY=<name> runs the pictures of one
  * configuration. It needs a GPU and the production shaders; with no device, or no Round 9 shader, it is skipped (77). */
 #undef NDEBUG
@@ -102,40 +106,87 @@ typedef struct Config {
     /* BTBH_GPU_DIAG_UPSCALE and BTBH_GPU_DIAG_TAAU (NULL: unset). */
     const char *upscale;
     const char *knob;
-    /* What the knob runs: a moving pass (1 velocity, 2 mask); the composite at the render size (LINEAR, and size=render
-       with sharpen=none: the window's present scales it). */
+    /* What the knob runs: a moving pass (1 velocity, 2 mask; Round 9b: 3 box, no pass; 4 silhouette); the composite at
+       the render size (LINEAR, and size=render with sharpen=none: the window's present scales it). */
     int moving;
     bool render_composite;
+    /* (Round 9b) moving_draws: 0 all, 1 skinned, 2 transient; whether the pictures (still, pan, ghost, body) measure it
+       (output=direct twins are checked against their copy twins instead: check_direct). */
+    int moving_draws;
+    bool pictures;
 } Config;
 
 #define CHEAP "history=rgba8,history_taps=1,neighbours=5"
 #define CHEAP_FRAGMENT "history=rgba8,history_taps=1,neighbours=5,pass=fragment"
+/* (Round 9b: the cheapest render-size resolve, and its moving=mask, without sharpening.) */
+#define RENDER_CHEAP "size=render,sharpen=none," CHEAP_FRAGMENT
+#define MOVING_BOX 3
+#define MOVING_SILHOUETTE 4
 
 static const Config configs[] = {
-    {"native", POST_NATIVE, NULL, NULL, 0, false},
-    {"linear", POST_LINEAR, NULL, NULL, 0, true},
-    {"fsr3", POST_TEMPORAL, NULL, NULL, 0, false},
-    {"taau_depth", POST_TEMPORAL, "taau_depth", NULL, 0, false},
-    {"rgba8", POST_TEMPORAL, "taau_depth", "history=rgba8", 0, false},
-    {"taps1", POST_TEMPORAL, "taau_depth", "history_taps=1", 0, false},
-    {"cross", POST_TEMPORAL, "taau_depth", "neighbours=5", 0, false},
-    {"cheap", POST_TEMPORAL, "taau_depth", CHEAP, 0, false},
-    {"fragment", POST_TEMPORAL, "taau_depth", "pass=fragment", 0, false},
-    {"cheap_fragment", POST_TEMPORAL, "taau_depth", CHEAP_FRAGMENT, 0, false},
-    {"no_sharpen", POST_TEMPORAL, "taau_depth", "sharpen=none", 0, false},
-    {"render_none", POST_TEMPORAL, "taau_depth", "size=render,sharpen=none", 0, true},
-    {"render_rcas", POST_TEMPORAL, "taau_depth", "size=render", 0, false},
-    {"render_cheap_rcas", POST_TEMPORAL, "taau_depth", "size=render," CHEAP, 0, false},
-    {"velocity", POST_TEMPORAL, "taau_depth", "moving=velocity", 1, false},
-    {"mask", POST_TEMPORAL, "taau_depth", "moving=mask", 2, false},
-    {"cheap_velocity", POST_TEMPORAL, "taau_depth", CHEAP ",moving=velocity", 1, false},
-    {"cheap_mask", POST_TEMPORAL, "taau_depth", CHEAP ",moving=mask", 2, false},
-    {"cheap_fragment_velocity", POST_TEMPORAL, "taau_depth", CHEAP_FRAGMENT ",moving=velocity", 1, false},
-    {"cheap_fragment_mask", POST_TEMPORAL, "taau_depth", CHEAP_FRAGMENT ",moving=mask", 2, false},
-    {"render_velocity", POST_TEMPORAL, "taau_depth", "size=render,sharpen=none,moving=velocity", 1, true},
+    {"native", POST_NATIVE, NULL, NULL, 0, false, 0, true},
+    {"linear", POST_LINEAR, NULL, NULL, 0, true, 0, true},
+    {"fsr3", POST_TEMPORAL, NULL, NULL, 0, false, 0, true},
+    {"taau_depth", POST_TEMPORAL, "taau_depth", NULL, 0, false, 0, true},
+    {"rgba8", POST_TEMPORAL, "taau_depth", "history=rgba8", 0, false, 0, true},
+    {"taps1", POST_TEMPORAL, "taau_depth", "history_taps=1", 0, false, 0, true},
+    {"cross", POST_TEMPORAL, "taau_depth", "neighbours=5", 0, false, 0, true},
+    {"cheap", POST_TEMPORAL, "taau_depth", CHEAP, 0, false, 0, true},
+    {"fragment", POST_TEMPORAL, "taau_depth", "pass=fragment", 0, false, 0, true},
+    {"cheap_fragment", POST_TEMPORAL, "taau_depth", CHEAP_FRAGMENT, 0, false, 0, true},
+    {"no_sharpen", POST_TEMPORAL, "taau_depth", "sharpen=none", 0, false, 0, true},
+    {"render_none", POST_TEMPORAL, "taau_depth", "size=render,sharpen=none", 0, true, 0, true},
+    {"render_rcas", POST_TEMPORAL, "taau_depth", "size=render", 0, false, 0, true},
+    {"render_cheap_rcas", POST_TEMPORAL, "taau_depth", "size=render," CHEAP, 0, false, 0, true},
+    {"velocity", POST_TEMPORAL, "taau_depth", "moving=velocity", 1, false, 0, true},
+    {"mask", POST_TEMPORAL, "taau_depth", "moving=mask", 2, false, 0, true},
+    {"cheap_velocity", POST_TEMPORAL, "taau_depth", CHEAP ",moving=velocity", 1, false, 0, true},
+    {"cheap_mask", POST_TEMPORAL, "taau_depth", CHEAP ",moving=mask", 2, false, 0, true},
+    {"cheap_fragment_velocity", POST_TEMPORAL, "taau_depth", CHEAP_FRAGMENT ",moving=velocity", 1, false, 0, true},
+    {"cheap_fragment_mask", POST_TEMPORAL, "taau_depth", CHEAP_FRAGMENT ",moving=mask", 2, false, 0, true},
+    {"render_velocity", POST_TEMPORAL, "taau_depth", "size=render,sharpen=none,moving=velocity", 1, true, 0, true},
+    /* DIAGNOSTIC Round 9b: size=render with the moving pass; output=direct; moving=box and silhouette; moving_draws. */
+    {"render_none_mask", POST_TEMPORAL, "taau_depth", "size=render,sharpen=none,moving=mask", 2, true, 0, true},
+    {"render_rcas_mask", POST_TEMPORAL, "taau_depth", "size=render,moving=mask", 2, false, 0, true},
+    {"render_cheap", POST_TEMPORAL, "taau_depth", RENDER_CHEAP, 0, true, 0, true},
+    {"render_cheap_mask", POST_TEMPORAL, "taau_depth", RENDER_CHEAP ",moving=mask", 2, true, 0, true},
+    {"render_cheap_box", POST_TEMPORAL, "taau_depth", RENDER_CHEAP ",moving=box", MOVING_BOX, true, 0, true},
+    {"render_cheap_silhouette", POST_TEMPORAL, "taau_depth", RENDER_CHEAP ",moving=silhouette", MOVING_SILHOUETTE,
+        true, 0, true},
+    {"box", POST_TEMPORAL, "taau_depth", "moving=box", MOVING_BOX, false, 0, true},
+    {"silhouette", POST_TEMPORAL, "taau_depth", "moving=silhouette", MOVING_SILHOUETTE, false, 0, true},
+    {"mask_skinned", POST_TEMPORAL, "taau_depth", "moving=mask,moving_draws=skinned", 2, false, 1, false},
+    {"mask_transient", POST_TEMPORAL, "taau_depth", "moving=mask,moving_draws=transient", 2, false, 2, false},
+    {"mask_largest", POST_TEMPORAL, "taau_depth", "moving=mask,moving_draws=largest", 2, false, 3, false},
+    {"box_skinned", POST_TEMPORAL, "taau_depth", "moving=box,moving_draws=skinned", MOVING_BOX, false, 1, false},
+    {"render_fragment_none", POST_TEMPORAL, "taau_depth", "size=render,sharpen=none,pass=fragment", 0, true, 0, false},
+    {"no_sharpen_fragment", POST_TEMPORAL, "taau_depth", "sharpen=none,pass=fragment", 0, false, 0, false},
+    {"render_cheap_direct", POST_TEMPORAL, "taau_depth", RENDER_CHEAP ",output=direct", 0, true, 0, false},
+    {"render_fragment_none_direct", POST_TEMPORAL, "taau_depth", "size=render,sharpen=none,pass=fragment,output=direct",
+        0, true, 0, false},
+    {"no_sharpen_fragment_direct", POST_TEMPORAL, "taau_depth", "sharpen=none,pass=fragment,output=direct", 0, false, 0,
+        false},
+    {"render_rcas_direct", POST_TEMPORAL, "taau_depth", "size=render,output=direct", 0, false, 0, false},
+    {"render_rcas_mask_direct", POST_TEMPORAL, "taau_depth", "size=render,moving=mask,output=direct", 2, false, 0,
+        false},
+    {"render_cheap_mask_direct", POST_TEMPORAL, "taau_depth", RENDER_CHEAP ",moving=mask,output=direct", 2, true, 0,
+        false},
+    {"render_cheap_box_direct", POST_TEMPORAL, "taau_depth", RENDER_CHEAP ",moving=box,output=direct", MOVING_BOX, true,
+        0, false},
+    {"render_cheap_silhouette_direct", POST_TEMPORAL, "taau_depth", RENDER_CHEAP ",moving=silhouette,output=direct",
+        MOVING_SILHOUETTE, true, 0, false},
 };
 #define CONFIG_COUNT (sizeof(configs) / sizeof(configs[0]))
 #define NATIVE (&configs[0])
+
+/* (Round 9b) Whether the configuration runs a moving pass (moving=box has none), and whether its knob holds `text`. */
+static bool has_pass(const Config *config) {
+    return config->moving != 0 && config->moving != MOVING_BOX;
+}
+
+static bool knob_has(const Config *config, const char *text) {
+    return config->knob != NULL && strstr(config->knob, text) != NULL;
+}
 
 static void set_switches(const Config *config) {
     if (config->upscale != NULL) {
@@ -799,6 +850,30 @@ static uint32_t moving_written(SmokeWindow *smoke, uint32_t *moved) {
     return written;
 }
 
+/* (Round 9b, moving=box) The render texels the window's last frame's boxes cover (their rectangles' areas summed), how
+   many boxes, and how many moving instances they came from. */
+static uint32_t box_texels(SmokeWindow *smoke, uint32_t *count, uint32_t *sources) {
+    float boxes[16u * 8u];
+    *count = btbh_gpu_window_scene_taau_boxes(smoke->window, boxes, sources);
+    double area = 0.0;
+    for (uint32_t index = 0u; index < *count; ++index) {
+        const float *box = &boxes[index * 8u];
+        area += (double)(box[2] - box[0]) * RENDER_WIDTH * (double)(box[3] - box[1]) * RENDER_HEIGHT;
+    }
+    return (uint32_t)(area + 0.5);
+}
+
+/* What the moving pass marked (or moving=box's boxes cover) after the window's last frame, in render texels. */
+static uint32_t moving_marked(SmokeWindow *smoke, const Config *config) {
+    uint32_t moved = 0u;
+    if (config->moving == MOVING_BOX) {
+        uint32_t count = 0u;
+        uint32_t sources = 0u;
+        return box_texels(smoke, &count, &sources);
+    }
+    return moving_written(smoke, &moved);
+}
+
 static void dump(const char *prefix, const char *name, const uint8_t *pixels) {
     const char *directory = SDL_getenv("BTBH_R9_SMOKE_DUMP");
     if (directory == NULL || directory[0] == '\0') {
@@ -1050,9 +1125,13 @@ static void check_prewarm(BTBHGPUDevice *device) {
                 0.1f * (float)frame};
             free(last);
             last = frame_pixels(&smoke, config, &shot, frame == 5u);
-            if (frame == 4u && config->moving != 0) {
+            if (frame == 4u && has_pass(config)) {
                 draws_both = btbh_gpu_window_scene_taau_moving_draws(smoke.window);
                 written_both = moving_written(&smoke, &moved_both);
+            } else if (frame == 4u && config->moving == MOVING_BOX) {
+                /* (Round 9b: the boxes' sources are its draws; the texels they cover its marks.) */
+                uint32_t count = 0u;
+                written_both = box_texels(&smoke, &count, &draws_both);
             }
         }
         /* The box standing still (no motion), the quad's pose still moving: the moving pass draws the quad alone. */
@@ -1063,9 +1142,12 @@ static void check_prewarm(BTBHGPUDevice *device) {
             const Shot shot = {0.0f, true, -0.75f, 0.0f, false, false, true, 0.6f + 0.1f * (float)frame};
             free(frame_pixels(&smoke, config, &shot, false));
         }
-        if (config->moving != 0) {
+        if (has_pass(config)) {
             draws_skinned = btbh_gpu_window_scene_taau_moving_draws(smoke.window);
             written_skinned = moving_written(&smoke, &moved_skinned);
+        } else if (config->moving == MOVING_BOX) {
+            uint32_t count = 0u;
+            written_skinned = box_texels(&smoke, &count, &draws_skinned);
         }
         const uint64_t made = made_since(&before);
         const uint32_t logged = lazy_take(smoke.window, NULL);
@@ -1082,16 +1164,29 @@ static void check_prewarm(BTBHGPUDevice *device) {
             printf("; moving pass, box and quad: %u draws, %u texels written (%u moved); the quad alone: %u draws, %u "
                 "texels (%u moved)", draws_both, written_both, moved_both, draws_skinned, written_skinned,
                 moved_skinned);
-        } else if (config->moving == 2) {
+        } else if (config->moving == 2 || config->moving == MOVING_SILHOUETTE) {
             printf("; moving pass, box and quad: %u draws, %u texels marked; the quad alone: %u draws, %u texels",
                 draws_both, written_both, draws_skinned, written_skinned);
+        } else if (config->moving == MOVING_BOX) {
+            printf("; boxes, box and quad: %u moving instances, %u render texels in their boxes; the quad alone: %u, %u "
+                "texels", draws_both, written_both, draws_skinned, written_skinned);
         }
         printf("\n");
         assert(prewarmed > 0u && made == 0u && logged == 0u);
         assert(light > PIXELS / 10u && dark > PIXELS / 10u);
         if (config->moving != 0) {
-            assert(draws_both == 2u && draws_skinned == 1u);
-            assert(written_both > written_skinned && written_skinned > 20u);
+            /* (Round 9b: moving_draws=skinned takes the quad alone, transient the box alone, largest one of the two.) */
+            const uint32_t want_both = config->moving_draws == 0 ? 2u : 1u;
+            const uint32_t want_skinned = config->moving_draws == 2 ? 0u : 1u;
+            assert(draws_both == want_both && draws_skinned == want_skinned);
+            assert(written_both > 20u);
+            if (config->moving_draws == 0) {
+                assert(written_both > written_skinned && written_skinned > 20u);
+            } else if (config->moving_draws == 2) {
+                assert(written_skinned == 0u);
+            } else {
+                assert(written_skinned > 20u);
+            }
             if (config->moving == 1) {
                 assert(moved_skinned > 20u);
             }
@@ -1166,7 +1261,10 @@ static void lean_scene(const SmokeWindow *smoke, uint32_t frame, Scene *scene) {
    too; FSR 3's six targets degrade it. */
 static void check_lean(BTBHGPUDevice *device) {
     static const char *const names[] = {
-        "fsr3", "taau_depth", "velocity", "mask", "cheap_velocity", "cheap_fragment_mask", "render_none"
+        "fsr3", "taau_depth", "velocity", "mask", "cheap_velocity", "cheap_fragment_mask", "render_none",
+        /* (Round 9b.) */
+        "render_none_mask", "render_cheap_mask_direct", "render_cheap_box_direct", "render_cheap_silhouette_direct",
+        "render_rcas_mask_direct", "box", "silhouette", "mask_skinned"
     };
     for (uint32_t which = 0u; which < sizeof(names) / sizeof(names[0]); ++which) {
         const Config *config = config_named(names[which]);
@@ -1197,15 +1295,22 @@ static void check_lean(BTBHGPUDevice *device) {
                 } else {
                     assert(named[0] > 0u && named[1] == 0u);
                 }
-                assert((named[2] > 0u) == (config->moving != 0));
+                /* (Round 9b: moving=box makes no moving-pass pipeline, and moving_draws=skinned none for the cube.) */
+                assert((named[2] > 0u) == (has_pass(config) && config->moving_draws != 1));
             }
             if (frame == 2u) {
-                draws = btbh_gpu_window_scene_taau_moving_draws(smoke.window);
-                printf("; its third frame's moving pass drew %u\n", draws);
+                if (config->moving == MOVING_BOX) {
+                    uint32_t count = 0u;
+                    (void)box_texels(&smoke, &count, &draws);
+                    printf("; its third frame's boxes came from %u moving instances\n", draws);
+                } else {
+                    draws = btbh_gpu_window_scene_taau_moving_draws(smoke.window);
+                    printf("; its third frame's moving pass drew %u\n", draws);
+                }
             }
         }
         if (config->moving != 0) {
-            assert(draws == 1u);
+            assert(draws == (config->moving_draws == 1 ? 0u : 1u));
         }
         BTBHGPUTexture *target = config->render_composite ? smoke.render_frame : smoke.frame;
         uint8_t *pixels = read_texture_rgba8(smoke.window, target);
@@ -1231,14 +1336,32 @@ static void check_knob_lines(BTBHGPUDevice *device) {
         {"history=rgba32", "BTBH_GPU_DIAG_TAAU=history=rgba32: error: history=rgba32: no such value (rgba16f, rgba8)"},
         {"moving", "BTBH_GPU_DIAG_TAAU=moving: error: 'moving' is no key=value"},
         {"history=rgba16f, pass=compute ,", "BTBH_GPU_DIAG_TAAU=history=rgba16f, pass=compute ,: taau_depth with "
-            "history=rgba16f,history_taps=5,neighbours=9,pass=compute,size=output,sharpen=rcas,moving=none -> Round 8's "
-            "taau_depth as it is"},
+            "history=rgba16f,history_taps=5,neighbours=9,pass=compute,size=output,sharpen=rcas,moving=none,output=copy,"
+            "moving_draws=all -> Round 8's taau_depth as it is"},
         {" moving = mask ,history=rgba8\r\n", "BTBH_GPU_DIAG_TAAU= moving = mask ,history=rgba8: taau_depth with "
-            "history=rgba8,history_taps=5,neighbours=9,pass=compute,size=output,sharpen=rcas,moving=mask -> "},
+            "history=rgba8,history_taps=5,neighbours=9,pass=compute,size=output,sharpen=rcas,moving=mask,output=copy,"
+            "moving_draws=all -> "},
+        /* (Round 9b: the new keys' values and the combinations that can't run.) */
+        {"moving=boxes", "BTBH_GPU_DIAG_TAAU=moving=boxes: error: moving=boxes: no such value (none, velocity, mask, box, "
+            "silhouette)"},
+        {"output=direct", "BTBH_GPU_DIAG_TAAU=output=direct: error: output=direct needs sharpen=none or size=render"},
+        {"sharpen=none,output=direct", "BTBH_GPU_DIAG_TAAU=sharpen=none,output=direct: error: output=direct with "
+            "sharpen=none needs pass=fragment"},
+        {"moving_draws=skinned", "BTBH_GPU_DIAG_TAAU=moving_draws=skinned: error: moving_draws=skinned needs "
+            "moving=velocity, mask, box or silhouette"},
+        {"moving=box,moving_draws=largest", "BTBH_GPU_DIAG_TAAU=moving=box,moving_draws=largest: error: "
+            "moving_draws=largest needs a moving pass"},
+        {"size=render,sharpen=none,pass=fragment,moving=box,output=direct,moving_draws=transient",
+            "BTBH_GPU_DIAG_TAAU=size=render,sharpen=none,pass=fragment,moving=box,output=direct,moving_draws=transient: "
+            "taau_depth with history=rgba16f,history_taps=5,neighbours=9,pass=fragment,size=render,sharpen=none,"
+            "moving=box,output=direct,moving_draws=transient -> "},
     };
     SmokeWindow smoke = open_window(device, "BTBH upscale r9 smoke (knob)", OUTPUT_WIDTH, OUTPUT_HEIGHT);
     for (uint32_t which = 0u; which < sizeof(cases) / sizeof(cases[0]); ++which) {
-        const Config config = {"knob", POST_TEMPORAL, "taau_depth", cases[which].knob, 0, false};
+        /* (A render-size composite for size=render with sharpen=none, as it runs.) */
+        const bool render_composite = strstr(cases[which].knob, "size=render") != NULL &&
+            strstr(cases[which].knob, "sharpen=none") != NULL;
+        const Config config = {"knob", POST_TEMPORAL, "taau_depth", cases[which].knob, 0, render_composite, 0, false};
         Capture capture = capture_begin();
         for (uint32_t frame = 0u; frame < 3u; ++frame) {
             const Shot shot = {0.0f, true, -1.0f + 0.05f * (float)frame, 0.05f, frame == 0u, false, false, 0.0f};
@@ -1349,8 +1472,14 @@ typedef struct GhostResult {
     uint32_t inside_off;
     double inside_mean_stopped;
     uint32_t inside_off_stopped;
-    /* The moving pass on the last moving frame: the render texels it wrote. */
+    /* The moving pass on the last moving frame: the render texels it wrote (Round 9b, moving=box: its boxes cover). */
     uint32_t moving_written;
+    /* (Round 9b) The background round the box on the last moving frame (the end footprint's bounding rectangle grown by
+       3 pixels, less the footprint grown by 2: what a box of its bounds covers besides it) against the native 4-sample
+       frame of the same moment: its texels, the mean over RGB and the texels past TRAIL_LEVELS. */
+    uint32_t background;
+    double background_mean;
+    uint32_t background_off;
 } GhostResult;
 
 static uint32_t trail(const uint8_t *frame, const uint8_t *background, const bool *region) {
@@ -1437,12 +1566,13 @@ static bool *footprint(SmokeWindow *native, const uint8_t *without, float x, int
 
 /* The ghost (Round 8's plain box) or the body (striped): the box crosses the checker for 23 frames, then stops. */
 static GhostResult ghost(SmokeWindow *smoke, const Config *config, const bool *region, const bool *inside,
-    const uint8_t *moving_reference, const uint8_t *stopped_reference, bool striped) {
+    const bool *box_background, const uint8_t *moving_reference, const uint8_t *stopped_reference, bool striped) {
     GhostResult result;
     memset(&result, 0, sizeof(result));
     for (uint32_t index = 0u; index < PIXELS; ++index) {
         result.region += region[index] ? 1u : 0u;
         result.inside += inside[index] ? 1u : 0u;
+        result.background += box_background[index] ? 1u : 0u;
     }
     uint8_t *background = NULL;
     for (uint32_t frame = 0u; frame < 64u; ++frame) {
@@ -1459,9 +1589,9 @@ static GhostResult ghost(SmokeWindow *smoke, const Config *config, const bool *r
             result.moving = trail(pixels, background, region);
             result.moving_unsettled = unsettled(pixels, background, region);
             inside_error(pixels, moving_reference, inside, &result.inside_mean, &result.inside_off);
+            inside_error(pixels, moving_reference, box_background, &result.background_mean, &result.background_off);
             if (config->moving != 0) {
-                uint32_t moved = 0u;
-                result.moving_written = moving_written(smoke, &moved);
+                result.moving_written = moving_marked(smoke, config);
             }
             dump(striped ? "body_moving" : "ghost_moving", config->name, pixels);
         }
@@ -1498,7 +1628,11 @@ static void print_ghost(const char *what, const Config *config, const GhostResul
         ghost_result->after_unsettled[1], ghost_result->after_unsettled[2], ghost_result->inside,
         ghost_result->inside_mean, ghost_result->inside_off, TRAIL_LEVELS, ghost_result->inside_mean_stopped,
         ghost_result->inside_off_stopped);
-    if (config->moving != 0) {
+    printf("; the background round it (%u texels) while moving: mean %.2f, %u past %d levels", ghost_result->background,
+        ghost_result->background_mean, ghost_result->background_off, TRAIL_LEVELS);
+    if (config->moving == MOVING_BOX) {
+        printf("; its boxes covered %u render texels", ghost_result->moving_written);
+    } else if (config->moving != 0) {
         printf("; the moving pass wrote %u render texels", ghost_result->moving_written);
     }
     printf("\n");
@@ -1576,6 +1710,32 @@ static void check_pictures(BTBHGPUDevice *device) {
             region[index] = !end_grown[index];
         }
     }
+    /* (Round 9b) The background round the box at its end: its footprint's bounding rectangle grown by 3 pixels (a box
+       of its bounds and moving=box's margin of 1.5 render texels), less the footprint grown by 2. */
+    int end_x0 = (int)OUTPUT_WIDTH;
+    int end_x1 = -1;
+    int end_y0 = (int)OUTPUT_HEIGHT;
+    int end_y1 = -1;
+    for (int y = 0; y < (int)OUTPUT_HEIGHT; ++y) {
+        for (int x = 0; x < (int)OUTPUT_WIDTH; ++x) {
+            if (end_mask[(uint32_t)y * OUTPUT_WIDTH + (uint32_t)x]) {
+                end_x0 = x < end_x0 ? x : end_x0;
+                end_x1 = x > end_x1 ? x : end_x1;
+                end_y0 = y < end_y0 ? y : end_y0;
+                end_y1 = y > end_y1 ? y : end_y1;
+            }
+        }
+    }
+    bool *box_background = calloc(PIXELS, sizeof(bool));
+    assert(box_background != NULL && end_x1 > end_x0);
+    for (int y = end_y0 - 3; y <= end_y1 + 3; ++y) {
+        for (int x = end_x0 - 3; x <= end_x1 + 3; ++x) {
+            if (x >= 0 && y >= 0 && x < (int)OUTPUT_WIDTH && y < (int)OUTPUT_HEIGHT) {
+                const uint32_t index = (uint32_t)y * OUTPUT_WIDTH + (uint32_t)x;
+                box_background[index] = !end_grown[index];
+            }
+        }
+    }
     /* The native 4-sample frames of the last moving and the stopped moments (the box at `end`). */
     const Shot plain_end = {0.0f, true, end, 0.0f, false, false, false, 0.0f};
     const Shot striped_end = {0.0f, true, end, 0.0f, false, true, false, 0.0f};
@@ -1587,7 +1747,7 @@ static void check_pictures(BTBHGPUDevice *device) {
         max_x - min_x + 1, max_y - min_y + 1);
     for (uint32_t which = 1u; which < CONFIG_COUNT; ++which) {
         const Config *config = &configs[which];
-        if (only != NULL && only[0] != '\0' && strcmp(only, config->name) != 0) {
+        if (only != NULL && only[0] != '\0' ? strcmp(only, config->name) != 0 : !config->pictures) {
             continue;
         }
         SmokeWindow smoke = open_window(device, "BTBH upscale r9 smoke", OUTPUT_WIDTH, OUTPUT_HEIGHT);
@@ -1612,11 +1772,11 @@ static void check_pictures(BTBHGPUDevice *device) {
             pan_result.difference.mean, pan_result.difference.p99, pan_result.difference.over8,
             100.0 * (double)pan_result.line.red / (double)pan_result.line_reference.red,
             (double)pan_result.line.rows / 8.0, (double)pan_result.line_reference.rows / 8.0);
-        const GhostResult ghost_result = ghost(&smoke, config, region, end_inside, plain_reference, plain_reference,
-            false);
+        const GhostResult ghost_result = ghost(&smoke, config, region, end_inside, box_background, plain_reference,
+            plain_reference, false);
         print_ghost("ghost", config, &ghost_result);
-        const GhostResult body_result = ghost(&smoke, config, region, end_inside_striped, striped_reference,
-            striped_reference, true);
+        const GhostResult body_result = ghost(&smoke, config, region, end_inside_striped, box_background,
+            striped_reference, striped_reference, true);
         print_ghost("body", config, &body_result);
         if (config->moving != 0) {
             assert(ghost_result.moving_written > 20u && body_result.moving_written > 20u);
@@ -1628,6 +1788,7 @@ static void check_pictures(BTBHGPUDevice *device) {
     free(end_grown);
     free(end_inside);
     free(end_inside_striped);
+    free(box_background);
     free(region);
     free(plain_reference);
     free(striped_reference);
@@ -1636,6 +1797,103 @@ static void check_pictures(BTBHGPUDevice *device) {
     free(reference1);
     close_window(&native);
     close_window(&big);
+}
+
+/* ------------------------------------------------------------------------------------ output=direct (Round 9b) */
+
+/* The composite after a present (FSR 3 reported), read back at its own size: the render size for a render-size one. */
+static uint8_t *frame_raw(SmokeWindow *smoke, const Config *config, const Shot *shot, uint32_t *texels) {
+    Scene scene;
+    test_scene(smoke, config, shot, &scene);
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = present_scene(smoke, config, &scene, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "present (%s): %s\n", config->name, report.message);
+    }
+    assert(result == BTBH_GPU_OK && report.upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3);
+    BTBHGPUTexture *target = config->render_composite ? smoke->render_frame : smoke->frame;
+    BTBHGPUTextureReport copied;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, target, &copied) == BTBH_GPU_OK);
+    *texels = target->width * target->height;
+    return read_texture_rgba8(smoke->window, target);
+}
+
+/* Each output=direct configuration against its output=copy twin, frame by frame from the same start: 16 still frames,
+   the striped body crossing for 24 and standing for 8, then 8 of the pan. Their composites, at their own size, are
+   compared texel for texel. */
+static void check_direct(BTBHGPUDevice *device) {
+    static const char *const pairs[][2] = {
+        {"render_cheap", "render_cheap_direct"},
+        {"render_cheap_mask", "render_cheap_mask_direct"},
+        {"render_cheap_box", "render_cheap_box_direct"},
+        {"render_cheap_silhouette", "render_cheap_silhouette_direct"},
+        {"render_fragment_none", "render_fragment_none_direct"},
+        {"no_sharpen_fragment", "no_sharpen_fragment_direct"},
+        {"render_rcas", "render_rcas_direct"},
+        {"render_rcas_mask", "render_rcas_mask_direct"},
+    };
+    for (uint32_t which = 0u; which < sizeof(pairs) / sizeof(pairs[0]); ++which) {
+        const Config *copy = config_named(pairs[which][0]);
+        const Config *direct = config_named(pairs[which][1]);
+        SmokeWindow copy_window = open_window(device, "BTBH upscale r9 smoke (copy)", OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        SmokeWindow direct_window = open_window(device, "BTBH upscale r9 smoke (direct)", OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        uint32_t frames = 0u;
+        uint32_t identical = 0u;
+        uint64_t differing = 0u;
+        uint64_t compared = 0u;
+        uint32_t most = 0u;
+        int largest = 0;
+        uint64_t sum = 0u;
+        uint32_t histogram[4] = {0u, 0u, 0u, 0u};
+        const float end = GHOST_START + GHOST_STEP * (float)(GHOST_FRAMES - 1u);
+        for (uint32_t frame = 0u; frame < 56u; ++frame) {
+            Shot shot = {0.0f, false, 0.0f, 0.0f, frame == 0u, false, false, 0.0f};
+            if (frame >= 16u && frame < 40u) {
+                const uint32_t step = frame - 16u;
+                shot.box = true;
+                shot.striped = true;
+                shot.box_x = GHOST_START + GHOST_STEP * (float)step;
+                shot.box_dx = step == 0u ? 0.0f : GHOST_STEP;
+            } else if (frame >= 40u && frame < 48u) {
+                shot.box = true;
+                shot.striped = true;
+                shot.box_x = end;
+            } else if (frame >= 48u) {
+                shot.pan = 0.06f * (float)(frame - 47u);
+            }
+            uint32_t texels = 0u;
+            uint32_t direct_texels = 0u;
+            uint8_t *a = frame_raw(&copy_window, copy, &shot, &texels);
+            uint8_t *b = frame_raw(&direct_window, direct, &shot, &direct_texels);
+            assert(texels == direct_texels);
+            uint32_t frame_differing = 0u;
+            for (uint32_t index = 0u; index < texels; ++index) {
+                int worst = 0;
+                for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                    const int difference = abs((int)a[index * 4u + channel] - (int)b[index * 4u + channel]);
+                    worst = difference > worst ? difference : worst;
+                    sum += (uint64_t)difference;
+                }
+                frame_differing += worst > 0 ? 1u : 0u;
+                histogram[worst >= 3 ? 3 : worst] += 1u;
+                largest = worst > largest ? worst : largest;
+            }
+            frames += 1u;
+            identical += frame_differing == 0u ? 1u : 0u;
+            differing += frame_differing;
+            compared += texels;
+            most = frame_differing > most ? frame_differing : most;
+            free(a);
+            free(b);
+        }
+        printf("direct, %s against %s: %u frames, %u bit-identical; texels differing %llu of %llu (%.3f %%; at most %u "
+            "in a frame); by their largest channel difference: 1 level %u, 2 levels %u, 3 or more %u; the largest %d "
+            "levels, the mean over all texels and channels %.4f\n", direct->name, copy->name, frames, identical,
+            (unsigned long long)differing, (unsigned long long)compared, 100.0 * (double)differing / (double)compared,
+            most, histogram[1], histogram[2], histogram[3], largest, (double)sum / (3.0 * (double)compared));
+        close_window(&copy_window);
+        close_window(&direct_window);
+    }
 }
 
 /* ------------------------------------------------------------------------------------ the cost log */
@@ -1683,7 +1941,12 @@ static void cost_lines(const char *text, const char *prefix, const char *needle,
 }
 
 static int check_cost_log(BTBHGPUDevice *device) {
-    static const char *const names[] = {"taau_depth", "velocity", "mask", "render_none", "cheap_fragment_velocity"};
+    static const char *const names[] = {
+        "taau_depth", "velocity", "mask", "render_none", "cheap_fragment_velocity",
+        /* (Round 9b.) */
+        "render_none_mask", "render_cheap_mask_direct", "render_rcas_mask_direct", "render_cheap_box_direct", "box",
+        "render_cheap_silhouette_direct", "no_sharpen_fragment_direct"
+    };
     static const char *const steps[4] = {"taau_moving_ms=", "taau_resolve_ms=", "taau_rcas_ms=", "taau_output_ms="};
     for (uint32_t which = 0u; which < sizeof(names) / sizeof(names[0]); ++which) {
         const Config *config = config_named(names[which]);
@@ -1707,10 +1970,10 @@ static int check_cost_log(BTBHGPUDevice *device) {
         for (uint32_t step = 0u; step < 4u; ++step) {
             cost_lines(said, "BTBH_GPU_COST_PASSES", steps[step], &passes, &passes_lean, &with[step]);
         }
+        /* (Round 9b: moving=box runs no moving pass; output=direct no output pass.) */
         const bool expected[4] = {
-            config->moving != 0, true, config->knob == NULL || strstr(config->knob, "sharpen=none") == NULL,
-            config->knob != NULL && (strstr(config->knob, "sharpen=none") != NULL || strstr(config->knob, "size=render")
-                != NULL)
+            has_pass(config), true, !knob_has(config, "sharpen=none"),
+            (knob_has(config, "sharpen=none") || knob_has(config, "size=render")) && !knob_has(config, "output=direct")
         };
         printf("cost log, %s's lean frames: %u frame lines (%u tier=lean), %u pass lines (%u tier=lean; with "
             "taau_moving_ms %u, taau_resolve_ms %u, taau_rcas_ms %u, taau_output_ms %u)\n", config->name, frames,
@@ -1747,11 +2010,13 @@ int main(void) {
             return SMOKE_SKIP;
         }
     }
-    static const char *const round9_names[4] = {
+    static const char *const round9_names[6] = {
         "production_taau_resolve.comp", "production_taau_r9_resolve_8_t1_n5_vel.comp",
-        "production_taau_r9_resolve_t1_n5_mask.frag", "production_taau_r9_moving_velocity.frag"
+        "production_taau_r9_resolve_t1_n5_mask.frag", "production_taau_r9_moving_velocity.frag",
+        /* (Round 9b.) */
+        "production_taau_r9_resolve_t1_n5_box_direct.frag", "production_taau_r9_rcas_linear.frag"
     };
-    for (int index = 0; index < 4; ++index) {
+    for (int index = 0; index < 6; ++index) {
         char path[1024];
         (void)snprintf(path, sizeof(path), "%s/%s%s", BTBH_GPU_SMOKE_SHADER_DIR, round9_names[index],
             SMOKE_SHADER_EXTENSION);
@@ -1798,6 +2063,7 @@ int main(void) {
         check_knob_lines(device);
         check_lean(device);
         check_prewarm(device);
+        check_direct(device);
         check_pictures(device);
         printf("upscale r9 smoke passed\n");
     }
