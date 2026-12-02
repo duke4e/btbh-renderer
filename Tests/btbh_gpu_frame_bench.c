@@ -321,8 +321,9 @@ typedef struct BenchWindow {
        +r8depth, +r8mv; NULL: unset). */
     const char *r8_upscale;
     /* DIAGNOSTIC Round 9 (branch diag/phone-upscale-round9): BTBH_GPU_DIAG_TAAU around this window's presents
-       (+taau=<key=value,...>, the rest of the option up to the next +; empty: unset). */
-    char r9_taau[128];
+       (+taau=<key=value,...>, the rest of the option up to the next +; empty: unset). (Round 9b: 256 bytes; 128 cut
+       a nine-key value.) */
+    char r9_taau[256];
     BTBHGPUCustomMesh *cube;
     uint32_t kaiju_first;
     uint32_t anim_frame;

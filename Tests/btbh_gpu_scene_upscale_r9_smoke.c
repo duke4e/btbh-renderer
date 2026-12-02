@@ -1351,6 +1351,13 @@ static void check_knob_lines(BTBHGPUDevice *device) {
             "moving=velocity, mask, box or silhouette"},
         {"moving=box,moving_draws=largest", "BTBH_GPU_DIAG_TAAU=moving=box,moving_draws=largest: error: "
             "moving_draws=largest needs a moving pass"},
+        /* (A value past 128 characters is shown whole, and its last key wins.) */
+        {"size=render,sharpen=none,history=rgba8,history_taps=1,neighbours=5,pass=fragment,moving=mask,output=direct,"
+            "moving_draws=largest,moving_draws=transient",
+            "BTBH_GPU_DIAG_TAAU=size=render,sharpen=none,history=rgba8,history_taps=1,neighbours=5,pass=fragment,"
+            "moving=mask,output=direct,moving_draws=largest,moving_draws=transient: taau_depth with history=rgba8,"
+            "history_taps=1,neighbours=5,pass=fragment,size=render,sharpen=none,moving=mask,output=direct,"
+            "moving_draws=transient -> "},
         {"size=render,sharpen=none,pass=fragment,moving=box,output=direct,moving_draws=transient",
             "BTBH_GPU_DIAG_TAAU=size=render,sharpen=none,pass=fragment,moving=box,output=direct,moving_draws=transient: "
             "taau_depth with history=rgba16f,history_taps=5,neighbours=9,pass=fragment,size=render,sharpen=none,"

@@ -12913,14 +12913,15 @@ static bool btbh_gpu_scene_diag_taau(
             (void)memcpy(resolve_path, path, sizeof(resolve_path));
         }
     }
+    /* (Round 9b: the first 256 characters, hashed and shown; a nine-key value runs past 128.) */
     uint32_t hash = 2166136261u;
-    for (size_t index = 0u; index < length && index < 128u; ++index) {
+    for (size_t index = 0u; index < length && index < 256u; ++index) {
         hash = (hash ^ (uint8_t)value[index]) * 16777619u;
     }
     const int state = (int)(0x40000000u | ((hash & 0x0fffffffu) << 1u) | (problem[0] != '\0' ? 1u : 0u));
     if (SDL_SetAtomicInt(&said_state, state) != state && SDL_GetAtomicInt(&said_count) < 16 &&
         SDL_AddAtomicInt(&said_count, 1) < 16) {
-        const int shown = (int)(length < 128u ? length : 128u);
+        const int shown = (int)(length < 256u ? length : 256u);
         if (problem[0] != '\0') {
             (void)fprintf(stdout, "BTBH_GPU_DIAG_TAAU=%.*s: error: %s; Round 8's taau_depth runs (diagnostic build, branch "
                 "diag/phone-upscale-round9)\n", shown, value, problem);
