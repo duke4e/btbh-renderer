@@ -150,12 +150,13 @@ static void btbh_gpu_texture_generate_mipmaps(
    set is to be cancelled). */
 static BTBHGPUUploadBatchUse btbh_gpu_texture_upload_begin(
     SDL_GPUDevice *device,
+    SDL_GPUTransferBuffer *transfer,
     uint32_t staged_bytes,
     SDL_GPUCommandBuffer **command,
     SDL_GPUCopyPass **copy
 ) {
     *command = NULL;
-    const BTBHGPUUploadBatchUse use = btbh_gpu_upload_batch_begin(device, staged_bytes, copy);
+    const BTBHGPUUploadBatchUse use = btbh_gpu_upload_batch_begin(device, &transfer, 1u, staged_bytes, copy);
     if (use == BTBH_GPU_UPLOAD_OWN) {
         *command = SDL_AcquireGPUCommandBuffer(device);
         *copy = *command != NULL ? SDL_BeginGPUCopyPass(*command) : NULL;
@@ -525,7 +526,7 @@ static BTBHGPUTexture *btbh_gpu_window_texture_create_rgba8_format(
     SDL_GPUCommandBuffer *command = NULL;
     SDL_GPUCopyPass *copy = NULL;
     const BTBHGPUUploadBatchUse use =
-        btbh_gpu_texture_upload_begin(window->device->gpu, (uint32_t)byte_count, &command, &copy);
+        btbh_gpu_texture_upload_begin(window->device->gpu, transfer, (uint32_t)byte_count, &command, &copy);
     if (copy == NULL) {
         btbh_gpu_texture_error(report, SDL_GetError());
         if (command != NULL) {
@@ -1003,7 +1004,7 @@ BTBHGPUTexture *btbh_gpu_window_texture_load_format(
     SDL_GPUCommandBuffer *command = NULL;
     SDL_GPUCopyPass *copy = NULL;
     const BTBHGPUUploadBatchUse use =
-        btbh_gpu_texture_upload_begin(window->device->gpu, (uint32_t)byte_count, &command, &copy);
+        btbh_gpu_texture_upload_begin(window->device->gpu, transfer, (uint32_t)byte_count, &command, &copy);
     if (copy == NULL) {
         btbh_gpu_texture_error(report, SDL_GetError());
         if (command != NULL) {
@@ -1239,7 +1240,8 @@ BTBHGPUTexture *btbh_gpu_window_texture_array_create_rgba8_ex(
     /* (Since 0.26.1 into the device thread's upload batch, btbh_gpu_texture_upload_end.) */
     SDL_GPUCommandBuffer *command = NULL;
     SDL_GPUCopyPass *copy = NULL;
-    const BTBHGPUUploadBatchUse use = btbh_gpu_texture_upload_begin(device, (uint32_t)byte_count, &command, &copy);
+    const BTBHGPUUploadBatchUse use =
+        btbh_gpu_texture_upload_begin(device, transfer, (uint32_t)byte_count, &command, &copy);
     if (copy == NULL) {
         btbh_gpu_texture_error(report, SDL_GetError());
         if (command != NULL) {
@@ -1478,7 +1480,8 @@ BTBHGPUTexture *btbh_gpu_window_heightfield_create(
     /* (Since 0.26.1 into the device thread's upload batch, btbh_gpu_texture_upload_end.) */
     SDL_GPUCommandBuffer *command = NULL;
     SDL_GPUCopyPass *copy_pass = NULL;
-    const BTBHGPUUploadBatchUse use = btbh_gpu_texture_upload_begin(device, (uint32_t)byte_count, &command, &copy_pass);
+    const BTBHGPUUploadBatchUse use =
+        btbh_gpu_texture_upload_begin(device, transfer, (uint32_t)byte_count, &command, &copy_pass);
     if (copy_pass == NULL) {
         btbh_gpu_texture_error(report, SDL_GetError());
         if (command != NULL) {

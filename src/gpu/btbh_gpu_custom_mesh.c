@@ -81,7 +81,7 @@ static bool btbh_gpu_custom_mesh_upload_buffers(
     const uint64_t staged_total = (uint64_t)vertex_byte_count + index_byte_count;
     const uint32_t staged_bytes = staged_total > UINT32_MAX ? UINT32_MAX : (uint32_t)staged_total;
     const BTBHGPUUploadBatchUse use = batch && into == NULL
-        ? btbh_gpu_upload_batch_begin(device, staged_bytes, &copy)
+        ? btbh_gpu_upload_batch_begin(device, transfers, 2u, staged_bytes, &copy)
         : BTBH_GPU_UPLOAD_OWN;
     if (use == BTBH_GPU_UPLOAD_OWN) {
         command = into != NULL ? into : SDL_AcquireGPUCommandBuffer(device);

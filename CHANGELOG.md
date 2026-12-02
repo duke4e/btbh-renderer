@@ -24,11 +24,18 @@ any other command buffer or submit) took the libraries from 33.7-47.6 s to 2.9-4
   the geometry arena's copies (models' primitives, `BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS` meshes), the textures made
   from pixels or files (2D, with their mips; arrays; heightfields; a model's textures; font atlases) and the custom
   meshes made with buffers of their own are recorded into it, in one copy pass (a texture's mips end it for their
-  blits; the next upload opens another), instead of a command buffer each. An upload call that returns success has
-  recorded its copy; the batch is submitted ("flushed"):
-  - after 512 ranges (`BTBH_GPU_UPLOAD_BATCH_COPIES`, the diagnostic's), or when it would hold more than half the
-    staging budget (16 MiB of the default 32; without a budget, 32 MiB of upload buffers of their own): before the
-    upload that would pass the cap, or after the one that reached it;
+  blits; the next upload opens another), instead of a command buffer each. A batched upload's success means its copy
+  is recorded; it is submitted at the next flush point. The batch is submitted ("flushed"):
+  - after 512 ranges (`BTBH_GPU_UPLOAD_BATCH_COPIES`, the diagnostic's), or at its staging caps, counted in what it
+    pins: the pool chunks it has ranges in (each pinned whole until its fence) at half the budget's bytes or half the
+    pool's 16 slots, and its uploads' buffers of their own at half the budget (32 MiB without a budget). Before the
+    upload that would pass a cap, or after the one that reached it;
+  - when an upload on the batch's thread finds the staging pool busy while the batch holds chunks of it. On that
+    thread a busy pool is then tried again, making room from chunks nothing is lent from (idle ones first, else ones
+    the GPU may still read: SDL frees them after), so no upload of that thread, a streaming update's included, takes
+    a one-off upload buffer while a chunk can be freed. This also covers a case 0.26.0's pool has on any thread: its
+    16 slots held by idle chunks too small for an upload while the budget has room (it drops chunks only to make room
+    in the budget), so every bigger upload got a buffer of its own; with a 128 MiB budget, 16 chunks of 4 MiB do it;
   - before any other command buffer the core acquires (the internal `SDL_AcquireGPUCommandBuffer` macro: a frame's, a
     render into a target's, a read-back's, an update's, the cost log's) and before any other submit (the counted
     submit macros), so everything submitted later runs after it, as each upload's own command buffer did;
@@ -38,17 +45,20 @@ any other command buffer or submit) took the libraries from 33.7-47.6 s to 2.9-4
     batch's descriptor cache comes back too), and at `btbh_gpu_device_shutdown`.
 - **One batch a device, on the thread that made the device.** SDL uses and submits a command buffer only on the thread
   that acquired it (`SDL_gpu.h`), and Vulkan's command pools are per thread, so the batch can't be shared under a
-  lock: uploads made on other threads submit their own command buffer, as in 0.26.0, and leave the batch alone; a
-  flush point on another thread can't submit it. The shutdown submits it from any thread (the device is going).
+  lock: uploads made on other threads are not batched (each submits its own command buffer, as in 0.26.0) and leave
+  the batch alone; a flush point on another thread can't submit it. `btbh_gpu_device_shutdown` on another thread
+  submits an open batch from that thread (the device is going). Both are documented limits (below).
 - **Staging:** a pool range recorded into the batch stays lent until the batch is submitted (so its chunk neither starts
   again from 0 nor is trimmed or dropped), then is read by the batch's fence like any upload's; an upload buffer of its
   own is released once recorded (SDL frees it after the batch has run). A budget lowered meanwhile trims only idle
   chunks, as before.
-- **A failed batch submit** is logged once a process (`SDL_Log`, logcat on Android), and the next upload that would
-  join a batch on that device fails with "An earlier upload batch failed to submit, its <n> uploads lost: <SDL's
-  error>" in its report; later uploads batch again. The failed batch's pool chunks aren't trusted again (as a failed
-  upload's). A batch that can't be opened (its acquire or copy pass) fails that upload with SDL's error, as 0.26.0's
-  acquire did.
+- **A failed batch submit:** every one is logged (`SDL_Log`, logcat on Android: its uploads, the flush point and
+  SDL's error), and the next upload that would join a batch on that device fails with "An earlier upload batch failed
+  to submit, its <n> uploads lost: <SDL's error>" in its report; later uploads batch again. The failed batch's pool
+  chunks aren't trusted again (as a failed upload's), and an untrusted chunk now stays so: a later successful submit
+  that read it (a batch's, or 0.26.0's own-submit path's) no longer gives it a finished serial back, so it never starts
+  again and goes once nothing is lent from it. A batch that can't be opened (its acquire or copy pass) fails that
+  upload with SDL's error, as 0.26.0's acquire did.
 - **Not batched** (counted): texture updates (`btbh_gpu_texture_update_rgba8`), custom mesh updates, instance buffer
   uploads with a submission of their own, the BRDF table and the SDF terrain's mask: a host may stream them each
   frame; uploads recorded into a waiting frame and queued uploads stay in their frame.
@@ -56,8 +66,10 @@ any other command buffer or submit) took the libraries from 33.7-47.6 s to 2.9-4
   upload, the same calls in the same order (only the counts below are kept). For this release.
 - **`BTBH_GPU_LOG_UPLOADS=1`** prints a `BTBH_GPU_UPLOADS` line at the first frame's start after a load's uploads and
   at the device's shutdown: the uploads of each kind since the last line and those submitted on their own (arena,
-  textures, custom meshes, instance buffers, others), the batches and why each was submitted, every submit the core
-  made, failed batches and lost uploads. With the batch off it gives 0.26.0's counts.
+  textures, custom meshes, instance buffers, others), the batches and why each was submitted (`count`, `bytes` for the
+  caps, `acquire`, `submit`, `readback`, `frame`, `wait`, `release`, `pool`), every submit the core made, failed
+  batches, lost uploads, and `pool_fallbacks=n/m`: uploads the busy pool gave a buffer of their own, m of them while
+  the batch was open. With the batch off it gives 0.26.0's counts.
 
 #### Counts and numbers
 On Windows (Vulkan, RTX 3070 Ti), uploads and the core's submits, with the batch on and with `BTBH_GPU_UPLOAD_BATCH=0`:
@@ -80,13 +92,15 @@ tap-to-menu and the libraries' time, three runs each with the batch on and off, 
 the Metal build (`check.sh`).
 
 #### Limits
-- **The batch is the device's thread's.** A host that uploads on the thread that made the device and hands the
-  resource to GPU work on another thread (a read-back, an update) before the device's thread acquires, submits,
-  presents or waits again may see that work run before the batch: turn the batch off there. Uploads made on other
-  threads aren't batched (as in 0.26.0, one command buffer each); none of the renderer's hosts upload elsewhere (v2's
-  `Gpu` and the Swift layer are on one thread).
-- **What an upload call's success means:** its copy is recorded, not submitted; a failed batch fails a later upload,
-  not the ones it held (their resources exist with undefined contents).
+- **Uploads from a thread other than the device's are not batched**, and a flush point there can't submit the
+  device's thread's batch: a host that uploads on the thread that made the device and hands the resource to GPU work
+  on another thread (a read-back, an update) before the device's thread acquires, submits, presents or waits again
+  may see that work run before the batch; turn the batch off there. The renderer's consumers are single-threaded
+  (v2's and CHIMERA's Rust `Gpu` types hold raw pointers and aren't `Send`; the Swift layer is `@MainActor`).
+- **Shutdown from another thread** submits an open batch from that thread, against SDL's rule, since the device is
+  going and nothing else of it may run then.
+- **What a batched upload's success means:** its copy is recorded; it is submitted at the next flush point. A failed
+  batch fails a later upload, not the ones it held (their resources exist with undefined contents).
 - Only the arena's copies, texture creation and plain custom mesh creation are batched; updates and instance buffer
   uploads keep a command buffer each (counted as `others`, `custom_meshes` and `instance_buffers` own submits).
 - A load's batch is still split wherever another command buffer is acquired between its uploads: an update, an

@@ -7,6 +7,9 @@
  *   their mips, a 2-layer array and 150 custom meshes with buffers of their own, then a wait for the GPU. Its submits
  *   are counted: one an upload with the batch off, a few batches with it on (past BTBH_GPU_UPLOAD_BATCH_COPIES);
  * - the staging cap: with a 1 MiB budget (a 512 KiB cap), 64 textures of 64 KiB and one of 2 MiB (past the budget);
+ * - the pool under pressure (the 0.26.1 review): a 128 MiB budget, 20 textures just over 4 MiB (8 MiB chunks), a whole
+ *   texture updated mid-batch and the budget cut under an open batch: no batch holds more than 8 of the 16 chunks, and
+ *   with the batch on no upload gets a buffer of its own from the busy pool;
  * - mid-batch: a command buffer acquired before the batch opens and submitted while it is open, and a read-back of an
  *   upload still in the open batch (its acquire submits the batch first);
  * - a frame's start (btbh_gpu_window_present_clear) and another thread's uploads while this thread's batch is open
@@ -443,6 +446,70 @@ static RunResult run_device(bool expect_batch) {
                 before_cap.flushes[BTBH_GPU_UPLOAD_FLUSH_BYTES]));
     }
     check_pieces(gpu, pieces.items + cap_first, pieces.count - cap_first, "the staging cap");
+
+    /* The pool under pressure (the 0.26.1 review): a 128 MiB budget and textures just over 4 MiB, each in an 8 MiB
+       chunk of its own, so the batch's chunks reach its caps (half the budget, half the 16 slots) long before its
+       staged bytes would (the pool's slots may also still hold the small chunks of the phase before, which only a
+       retry drops); a whole texture updated on this thread mid-batch (its staging, a chunk of its own, is taken before
+       its command buffer submits the batch); then the budget cut to 32 MiB under an open batch holding more than
+       that, so the next upload finds the pool busy, submits the batch (reason pool) and takes a chunk after all. With
+       the batch on, no batch holds more than 8 chunks and no upload gets a buffer of its own from the busy pool. */
+    (void)SDL_WaitForGPUIdle(gpu);
+    assert(btbh_gpu_device_set_upload_staging_budget(device, 128u * 1024u * 1024u) == BTBH_GPU_OK);
+    const BTBHGPUUploadStats before_pool = stats_now();
+    const uint32_t pool_first = pieces.count;
+    const uint32_t big_width = 1025u;
+    const uint32_t big_height = 1024u;
+    BTBHGPUTexture *updated = NULL;
+    for (uint32_t index = 0u; index < 17u; ++index) {
+        BTBHGPUTexture *texture = make_texture(window, &pieces, 90000u + index, big_width, big_height);
+        assert(texture != NULL);
+        if (index == 2u) {
+            updated = texture;
+        }
+        if (index == 12u) {
+            /* (Texture 2 written again whole: its staging needs a chunk of its own, taken before the update's command
+               buffer submits the batch.) */
+            const uint32_t size = big_width * big_height * 4u;
+            uint8_t *pixels = (uint8_t *)malloc(size);
+            assert(pixels != NULL);
+            fill_bytes(pixels, size, 90100u);
+            CHECK(btbh_gpu_texture_update_rgba8(updated, pixels, 0u, 0u, big_width, big_height) == BTBH_GPU_OK,
+                "%s: the update mid-batch failed", mode);
+            memcpy(pieces.items[pool_first + 2u].expected, pixels, size);
+            free(pixels);
+        }
+    }
+    CHECK(btbh_gpu_upload_batch_test_open(gpu) == expect_batch, "%s: a batch open before the budget's cut", mode);
+    assert(btbh_gpu_device_set_upload_staging_budget(device, 32u * 1024u * 1024u) == BTBH_GPU_OK);
+    for (uint32_t index = 17u; index < 20u; ++index) {
+        assert(make_texture(window, &pieces, 90000u + index, big_width, big_height) != NULL);
+    }
+    const BTBHGPUUploadStats after_pool = stats_now();
+    printf("%s: the pool under pressure: %llu flushes at the caps, %llu for the pool, at most %u chunks in a batch, "
+           "%llu buffers of their own from the busy pool (%llu with a batch open)\n", mode,
+        (unsigned long long)(after_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_BYTES] -
+            before_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_BYTES]),
+        (unsigned long long)(after_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_POOL] -
+            before_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_POOL]),
+        (unsigned)after_pool.largest_batch_chunks,
+        (unsigned long long)(after_pool.pool_fallbacks - before_pool.pool_fallbacks),
+        (unsigned long long)(after_pool.pool_fallbacks_batch_open - before_pool.pool_fallbacks_batch_open));
+    if (expect_batch) {
+        CHECK(after_pool.pool_fallbacks == before_pool.pool_fallbacks,
+            "%s: the busy pool gave %llu buffers of their own", mode,
+            (unsigned long long)(after_pool.pool_fallbacks - before_pool.pool_fallbacks));
+        CHECK(after_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_BYTES] - before_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_BYTES] >= 1u,
+            "%s: no flush at the chunk caps", mode);
+        /* (Half the pool's 16 slots.) */
+        CHECK(after_pool.largest_batch_chunks <= 8u, "%s: a batch held %u of the pool's chunks", mode,
+            (unsigned)after_pool.largest_batch_chunks);
+        CHECK(after_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_POOL] - before_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_POOL] >= 1u,
+            "%s: no flush for the busy pool", mode);
+        CHECK(after_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_ACQUIRE] > before_pool.flushes[BTBH_GPU_UPLOAD_FLUSH_ACQUIRE],
+            "%s: the update's command buffer didn't submit the batch", mode);
+    }
+    check_pieces(gpu, pieces.items + pool_first, pieces.count - pool_first, "the pool under pressure");
     assert(btbh_gpu_device_set_upload_staging_budget(device, BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET) == BTBH_GPU_OK);
 
     /* Mid-batch: a command buffer acquired before the batch opens and submitted while it is open; a read-back of an

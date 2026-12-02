@@ -2426,23 +2426,31 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
    on the thread that made the device (models' primitives and BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS meshes, textures
    made, loaded, as arrays or heightfields, custom meshes made with buffers of their own) are recorded into one command
    buffer, the batch, instead of one each: on an Adreno 650 each command buffer cost about 5.6 ms (GPU memory the
-   kernel allocates), on an RTX 3070 Ti about 0.025 ms. An upload call that returns success has recorded its copy, not
-   yet submitted it. The batch is submitted after 512 uploads' ranges or half the staging budget's bytes (32 MiB of
-   upload buffers without a budget), and on that thread before any command buffer the renderer acquires or submits
-   after it (a frame's, a render into a target's, a read-back's, another upload's), at a frame's start, before a wait
-   for the GPU and at btbh_gpu_device_shutdown (from any thread). So everything the renderer submits later on that
-   thread runs after it, as each upload's own command buffer did. Updates (textures, meshes, instance buffers) and
-   uploads made on other threads still submit their own command buffer. A host that uses a resource uploaded on the
-   device's thread from another thread's GPU work, before the device's thread presents, acquires or waits again, must
-   turn the batch off (below).
+   kernel allocates), on an RTX 3070 Ti about 0.025 ms. A batched upload's success means its copy is recorded; it is
+   submitted at the next flush point: after 512 uploads' ranges; when the staging pool's chunks it holds reach half
+   the budget or half the pool's slots (or its uploads' buffers of their own half the budget; 32 MiB without a
+   budget); when the pool is busy for another upload on that thread while the batch holds chunks of it (that thread
+   then retries the pool, dropping chunks nothing is lent from to make room, instead of taking a one-off upload
+   buffer); on that thread before any command buffer the renderer acquires or submits after it (a frame's, a render
+   into a target's, a read-back's, an update's); at a frame's start; before a wait for the GPU; and at
+   btbh_gpu_device_shutdown. So
+   everything the renderer submits later on that thread runs after it, as each upload's own command buffer did.
+   Updates (textures, meshes, instance buffers) still submit their own command buffer.
+   Limits, as documented: uploads made on a thread other than the one that made the device are not batched (each
+   submits its own command buffer, as before), and a flush point reached on another thread can't submit the batch
+   (SDL submits a command buffer only on the thread that acquired it): a host that uses a resource uploaded on the
+   device's thread in another thread's GPU work, before the device's thread presents, acquires or waits again, must
+   turn the batch off (below). btbh_gpu_device_shutdown called on another thread submits an open batch from that
+   thread (the device is going; nothing else of it may run then).
    Every batch whose submit fails is logged (SDL_Log, logcat on Android: its uploads and SDL's error), and the next
    upload that would join a batch on that device fails with "An earlier upload batch failed to submit, its <n> uploads
    lost: <SDL's error>" in its report; later uploads batch again.
    The environment variable BTBH_GPU_UPLOAD_BATCH=0, read when a device is made, turns it off for that device (0.26.0's
    command buffer an upload). BTBH_GPU_LOG_UPLOADS=1 prints, at the first frame's start after a load's uploads and at
    the device's shutdown, a line "BTBH_GPU_UPLOADS batch=on|off uploads= own_submits= batches= submits= arena=u/o
-   textures=u/o custom_meshes=u/o instance_buffers=u/o others=u/o flushes=... failed= lost=" (u/o: the uploads of each
-   kind since the last line, and those submitted in a command buffer of their own). */
+   textures=u/o custom_meshes=u/o instance_buffers=u/o others=u/o flushes=... failed= lost= pool_fallbacks=n/m"
+   (u/o: the uploads of each kind since the last line, and those submitted in a command buffer of their own; n/m:
+   uploads the busy pool gave a buffer of their own, m of them while the batch was open). */
 double btbh_gpu_monotonic_elapsed_seconds(void);
 BTBHGPUWindow *btbh_gpu_window_create(
     const BTBHGPUWindowDescriptor *descriptor,

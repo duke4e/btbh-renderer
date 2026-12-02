@@ -1296,7 +1296,7 @@ bool btbh_gpu_geometry_copy(
        btbh_gpu_internal.h. Otherwise a command buffer of its own, as before.) */
     SDL_GPUCommandBuffer *command = NULL;
     SDL_GPUCopyPass *copy = NULL;
-    const BTBHGPUUploadBatchUse use = btbh_gpu_upload_batch_begin(device, size, &copy);
+    const BTBHGPUUploadBatchUse use = btbh_gpu_upload_batch_begin(device, &transfer, 1u, size, &copy);
     if (use == BTBH_GPU_UPLOAD_OWN) {
         command = SDL_AcquireGPUCommandBuffer(device);
         copy = command != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
