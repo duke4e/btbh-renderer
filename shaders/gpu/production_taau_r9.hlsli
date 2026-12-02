@@ -43,8 +43,11 @@
 #ifndef TAAU_DIRECT
 #define TAAU_DIRECT 0
 #endif
-// (Round 9b: the boxes the block holds at most; BTBH_GPU_TAAU_R9_BOXES in btbh_gpu_fsr3.h.)
+// (Round 9b: the boxes the block holds at most; BTBH_GPU_TAAU_R9_BOXES in btbh_gpu_fsr3.h. The screen's tiles for
+// them, TAAU_TILES_X x TAAU_TILES_Y: each tile's 16 bits say which boxes touch it, two tiles a uint.)
 #define TAAU_BOXES 16
+#define TAAU_TILES_X 16
+#define TAAU_TILES_Y 8
 
 #if TAAU_FRAGMENT
 Texture2D<float4> color_texture : register(t0, space2);
@@ -91,6 +94,8 @@ cbuffer TaauUniforms : register(b0, space2)
     // x, max y), [2 i + 1].xy its depth range (nearest, farthest; standard depth).
     float4 box_count;
     float4 boxes[TAAU_BOXES * 2];
+    // The tiles' masks: tile t (row-major, TAAU_TILES_X a row over the UV square) in bits 16 (t & 1) of uint t / 2.
+    uint4 box_tiles[TAAU_TILES_X * TAAU_TILES_Y / 8];
 #endif
 };
 
@@ -277,17 +282,21 @@ float2 moving_velocity(int2 texel)
 
 #if TAAU_MOVING == 3
 // (Round 9b) Whether the pixel (its UV) at `depth` lies in one of the moving draws' boxes: inside its rectangle and its
-// depth range.
+// depth range. Only the boxes its tile's mask names are tested.
 bool in_moving_box(float2 uv, float depth)
 {
+    const uint2 tile = min(uint2(saturate(uv) * float2(TAAU_TILES_X, TAAU_TILES_Y)),
+        uint2(TAAU_TILES_X - 1, TAAU_TILES_Y - 1));
+    const uint index = tile.y * TAAU_TILES_X + tile.x;
+    uint bits = (box_tiles[index >> 3u][(index >> 1u) & 3u] >> ((index & 1u) * 16u)) & 0xffffu;
     bool inside = false;
-    const uint count = min((uint)box_count.x, (uint)TAAU_BOXES);
-    for (uint index = 0u; index < count; ++index)
+    while (bits != 0u && !inside)
     {
-        const float4 rect = boxes[index * 2u];
-        const float2 range = boxes[index * 2u + 1u].xy;
-        inside = inside ||
-            (all(uv >= rect.xy) && all(uv <= rect.zw) && depth >= range.x && depth <= range.y);
+        const uint box = firstbitlow(bits);
+        bits &= bits - 1u;
+        const float4 rect = boxes[box * 2u];
+        const float2 range = boxes[box * 2u + 1u].xy;
+        inside = all(uv >= rect.xy) && all(uv <= rect.zw) && depth >= range.x && depth <= range.y;
     }
     return inside;
 }

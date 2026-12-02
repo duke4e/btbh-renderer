@@ -1486,12 +1486,22 @@ typedef struct BTBHGPUTAAUR9Uniforms {
 #define BTBH_GPU_TAAU_R9_RGBA8_WEIGHT_SCALE (1.0f / 32.0f)
 #define BTBH_GPU_TAAU_R9_RGBA8_DITHER (1.0f / 255.0f)
 
-/* (Round 9b) moving=box's block: Round 9's, the box count and the boxes (TaauUniforms with TAAU_MOVING 3). */
+/* (Round 9b) moving=box's block: Round 9's, the box count, the boxes and the tiles' masks (tile t's 16 bits at 16 (t & 1)
+   of word t / 2; TaauUniforms with TAAU_MOVING 3). */
 typedef struct BTBHGPUTAAUR9BoxUniforms {
     BTBHGPUTAAUR9Uniforms base;
     float box_count[4];
     float boxes[BTBH_GPU_TAAU_R9_BOXES * BTBH_GPU_TAAU_R9_BOX_FLOATS];
+    uint32_t box_tiles[BTBH_GPU_TAAU_R9_TILES_X * BTBH_GPU_TAAU_R9_TILES_Y / 2u];
 } BTBHGPUTAAUR9BoxUniforms;
+
+/* (Round 9b) The tiles a UV span [low, high] touches along an axis of `tiles` (the shader's floor, clamped). */
+static void btbh_gpu_taau_r9_tile_span(float low, float high, uint32_t tiles, uint32_t *first, uint32_t *last) {
+    const float a = floorf(fminf(fmaxf(low, 0.0f), 1.0f) * (float)tiles);
+    const float b = floorf(fminf(fmaxf(high, 0.0f), 1.0f) * (float)tiles);
+    *first = a >= (float)(tiles - 1u) ? tiles - 1u : (uint32_t)a;
+    *last = b >= (float)(tiles - 1u) ? tiles - 1u : (uint32_t)b;
+}
 
 uint32_t btbh_gpu_taau_r9_resolve_moving(const BTBHGPUTAAUKnob *knob) {
     if (knob == NULL) {
@@ -1714,6 +1724,21 @@ SDL_GPUTexture *btbh_gpu_taau_encode_r9(
         box_uniforms.box_count[0] = (float)count;
         if (count > 0u) {
             (void)memcpy(box_uniforms.boxes, inputs->boxes, (size_t)count * BTBH_GPU_TAAU_R9_BOX_FLOATS * sizeof(float));
+        }
+        for (uint32_t box = 0u; box < count; ++box) {
+            const float *rect = &inputs->boxes[(size_t)box * BTBH_GPU_TAAU_R9_BOX_FLOATS];
+            uint32_t x0;
+            uint32_t x1;
+            uint32_t y0;
+            uint32_t y1;
+            btbh_gpu_taau_r9_tile_span(rect[0], rect[2], BTBH_GPU_TAAU_R9_TILES_X, &x0, &x1);
+            btbh_gpu_taau_r9_tile_span(rect[1], rect[3], BTBH_GPU_TAAU_R9_TILES_Y, &y0, &y1);
+            for (uint32_t y = y0; y <= y1; ++y) {
+                for (uint32_t x = x0; x <= x1; ++x) {
+                    const uint32_t tile = y * BTBH_GPU_TAAU_R9_TILES_X + x;
+                    box_uniforms.box_tiles[tile >> 1u] |= (1u << box) << ((tile & 1u) * 16u);
+                }
+            }
         }
         uniform_data = &box_uniforms;
         uniform_size = (uint32_t)sizeof(box_uniforms);

@@ -236,6 +236,10 @@ typedef enum BTBHGPUTAAUMoving {
 #define BTBH_GPU_TAAU_R9_RESOLVE_MOVING 4u
 #define BTBH_GPU_TAAU_R9_BOXES 16u
 #define BTBH_GPU_TAAU_R9_BOX_FLOATS 8u
+/* (Round 9b: the screen's tiles for the boxes, TAAU_TILES_X x TAAU_TILES_Y: each tile's 16 bits say which boxes touch
+   it, so a pixel tests those alone.) */
+#define BTBH_GPU_TAAU_R9_TILES_X 16u
+#define BTBH_GPU_TAAU_R9_TILES_Y 8u
 
 /* DIAGNOSTIC Round 9b: which of the moving draws the moving pass (or the boxes) takes: all; the skinned ones; the
    transient batches' instances (the static vertex shaders); the moving pass's heaviest draw alone (its indices, or
