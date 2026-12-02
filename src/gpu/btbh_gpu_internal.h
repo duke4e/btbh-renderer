@@ -42,7 +42,8 @@ BTBHGPUGeometryBlock *btbh_gpu_geometry_arena_upload(
     uint32_t *offset
 );
 /* Copies `size` bytes into `buffer` at `offset`, without cycling it: the copy is ordered after the GPU's earlier use
-   of the buffer and before its later use. False when the GPU failed. */
+   of the buffer and before its later use. False when the GPU failed. (Since 0.26.1 recorded into the device thread's
+   upload batch, below, which is submitted before any later command buffer of that thread.) */
 bool btbh_gpu_geometry_copy(
     SDL_GPUDevice *device,
     SDL_GPUBuffer *buffer,
@@ -1693,17 +1694,131 @@ bool btbh_gpu_staging_submit_into(
 void btbh_gpu_staging_abandon(SDL_GPUDevice *device, SDL_GPUTransferBuffer *transfer);
 /* Releases the pool (btbh_gpu_device_shutdown, before the device goes). */
 void btbh_gpu_staging_release_device(SDL_GPUDevice *device);
+/* Upload batching (since 0.26.1, btbh_gpu_device.c; Be The Bullet Hell v2's Android start). The uploads a load makes
+   (the geometry arena's copies, the textures made from pixels or files, the custom meshes with buffers of their own)
+   are recorded into one command buffer per device, the "batch", in one copy pass, instead of a command buffer each:
+   on the Adreno 650 each command buffer's acquire and begin allocates GPU memory through the kernel, about 5.6 ms an
+   upload. The batch belongs to the thread that made the device (SDL: a command buffer is used and submitted only on
+   the thread that acquired it); uploads on other threads submit their own command buffer, as before. The batch is
+   submitted (a "flush"):
+   - at BTBH_GPU_UPLOAD_BATCH_COPIES ranges, or at its staging caps, after the upload that reached one or before one
+     that would pass it: the pool's bytes lent to its uploads at half the budget, or the pool's slots whose chunks
+     hold its ranges at half the 16 (each such chunk pinned whole until the batch's fence), and its uploads' buffers
+     of their own at half the budget (with no pool, BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET's bytes). (The 0.26.1
+     reviews: counting staged bytes alone let chunks' unused tails pin every slot; counting chunks' capacity made one
+     chunk of half the budget, a big texture's, submit every batch that took a small range from it.)
+   - on its thread, when btbh_gpu_staging_acquire finds the pool busy while the batch holds chunks of it. On that
+     thread every busy acquire, with or without an open batch, then tries the pool again, making room from chunks
+     nothing is lent from (idle ones too small first, else ones the GPU may still read: SDL frees them after), so no
+     upload of that thread, a streaming update's included, takes a buffer of its own while a chunk can be freed;
+   - on its thread, before any other command buffer the core acquires and before any other submit (the macros below),
+     before a read-back, at a frame's start (btbh_gpu_window_hdr_frame_start, where every present starts), before a
+     wait for the GPU (SDL_WaitForGPUIdle, below; the scene prewarm's settling wait);
+   - at the device's shutdown (from any thread: the device is going).
+   So every later command buffer of the device's thread runs after the batch, as each upload's own did. A batched
+   upload's success means its copy is recorded; it is submitted at the next flush. The pool's ranges recorded into it
+   stay lent until it is submitted, then are read by its fence (btbh_gpu_staging_submit_into's rules); upload buffers
+   of their own are released once recorded (SDL frees them after the batch has run).
+   Every batch whose submit fails is logged (SDL_Log: its uploads, their copy ranges and SDL's error), and the next
+   upload that would join a batch on that device fails with its message (its caller returns the usual failure);
+   later ones batch again.
+   BTBH_GPU_UPLOAD_BATCH=0, read when a device is made, turns it off for that device: 0.26.0's command buffer an
+   upload. BTBH_GPU_LOG_UPLOADS=1 prints the counts below (a "BTBH_GPU_UPLOADS" line) at the first frame's start after
+   a load's uploads, and at the device's shutdown. */
+#define BTBH_GPU_UPLOAD_BATCH_COPIES 512u
+typedef enum BTBHGPUUploadKind {
+    BTBH_GPU_UPLOAD_KIND_ARENA = 0,       /* btbh_gpu_geometry_copy: a model's primitive, a shared mesh (batched) */
+    BTBH_GPU_UPLOAD_KIND_TEXTURE,         /* a texture made from pixels or a file, an array, a heightfield (batched) */
+    BTBH_GPU_UPLOAD_KIND_CUSTOM_MESH,     /* a custom mesh's own buffers: made (batched), updated (not) */
+    BTBH_GPU_UPLOAD_KIND_INSTANCE_BUFFER, /* an instance buffer's upload with a submission of its own (not batched) */
+    BTBH_GPU_UPLOAD_KIND_OTHER,           /* texture updates, the BRDF table, the SDF terrain's mask (not batched) */
+    BTBH_GPU_UPLOAD_KIND_COUNT
+} BTBHGPUUploadKind;
+typedef enum BTBHGPUUploadFlush {
+    BTBH_GPU_UPLOAD_FLUSH_COUNT = 0,      /* BTBH_GPU_UPLOAD_BATCH_COPIES ranges */
+    BTBH_GPU_UPLOAD_FLUSH_BYTES,          /* the staging caps */
+    BTBH_GPU_UPLOAD_FLUSH_ACQUIRE,        /* before another command buffer */
+    BTBH_GPU_UPLOAD_FLUSH_SUBMIT,         /* before another submit */
+    BTBH_GPU_UPLOAD_FLUSH_READBACK,       /* before a read-back */
+    BTBH_GPU_UPLOAD_FLUSH_FRAME,          /* at a frame's start */
+    BTBH_GPU_UPLOAD_FLUSH_WAIT,           /* before a wait for the GPU */
+    BTBH_GPU_UPLOAD_FLUSH_RELEASE,        /* at the device's shutdown */
+    BTBH_GPU_UPLOAD_FLUSH_POOL,           /* the pool busy while the batch holds chunks of it */
+    BTBH_GPU_UPLOAD_FLUSH_REASON_COUNT
+} BTBHGPUUploadFlush;
+/* The process's counts since it started (every device). */
+typedef struct BTBHGPUUploadStats {
+    uint64_t uploads[BTBH_GPU_UPLOAD_KIND_COUNT];     /* uploads made (recorded) */
+    uint64_t own_submits[BTBH_GPU_UPLOAD_KIND_COUNT]; /* of those, each submitted in a command buffer of its own */
+    uint64_t batches;                                 /* batches submitted, or failed */
+    uint64_t flushes[BTBH_GPU_UPLOAD_FLUSH_REASON_COUNT];
+    uint64_t failed_batches;
+    uint64_t lost_uploads;                            /* uploads in the failed batches */
+    uint64_t submits;                                 /* every command buffer the core submitted, the batches too */
+    uint64_t pool_fallbacks;                          /* uploads the busy pool gave a buffer of their own */
+    uint64_t pool_fallbacks_batch_open;               /* of those, while the thread's batch was open */
+    uint32_t largest_batch;                           /* ranges */
+    uint32_t largest_batch_chunks;                    /* the pool's chunks a batch held at most */
+} BTBHGPUUploadStats;
+typedef enum BTBHGPUUploadBatchUse {
+    BTBH_GPU_UPLOAD_OWN = 0,     /* not batched: acquire, record and submit a command buffer of its own (0.26.0's) */
+    BTBH_GPU_UPLOAD_BATCHED,     /* record into the copy pass given, then btbh_gpu_upload_batch_add */
+    BTBH_GPU_UPLOAD_BATCH_FAILED /* fail the upload (hand its staging back): SDL's error says why */
+} BTBHGPUUploadBatchUse;
+/* btbh_gpu_device_create (the calling thread batches) and btbh_gpu_device_shutdown (submits an open batch, frees the
+   device's slot; prints the counts line with BTBH_GPU_LOG_UPLOADS=1). */
+void btbh_gpu_upload_batch_start(SDL_GPUDevice *device);
+void btbh_gpu_upload_batch_stop(SDL_GPUDevice *device);
+/* Before recording an upload whose staging ranges (`transfers`, NULL ones skipped; `staged_bytes` in all) are already
+   written: whether to batch it, and then the batch's copy pass (opened as needed; flushed first when the upload's
+   chunks or buffers would pass the caps). */
+BTBHGPUUploadBatchUse btbh_gpu_upload_batch_begin(
+    SDL_GPUDevice *device,
+    SDL_GPUTransferBuffer *const *transfers,
+    uint32_t transfer_count,
+    uint32_t staged_bytes,
+    SDL_GPUCopyPass **copy
+);
+/* The batch's command buffer with its copy pass ended, for blits after an upload (a texture's mips); the next upload
+   opens a new pass. Only between btbh_gpu_upload_batch_begin's BTBH_GPU_UPLOAD_BATCHED and _add. */
+SDL_GPUCommandBuffer *btbh_gpu_upload_batch_blit_command(SDL_GPUDevice *device);
+/* Hands the recorded upload's transfer buffers (NULL ones skipped) to the batch and counts it; flushes at the caps. */
+void btbh_gpu_upload_batch_add(
+    SDL_GPUDevice *device,
+    BTBHGPUUploadKind kind,
+    SDL_GPUTransferBuffer *const *transfers,
+    uint32_t transfer_count,
+    uint32_t staged_bytes
+);
+/* Submits the calling thread's open batch of `device` (NULL: of every device), if any. */
+void btbh_gpu_upload_batch_flush(SDL_GPUDevice *device, BTBHGPUUploadFlush reason);
+/* A frame's start: the flush, then the counts line after a load (BTBH_GPU_LOG_UPLOADS=1). */
+void btbh_gpu_upload_batch_frame_start(SDL_GPUDevice *device);
+/* Counts an upload submitted in a command buffer of its own. */
+void btbh_gpu_upload_count_own(BTBHGPUUploadKind kind);
+void btbh_gpu_upload_stats(BTBHGPUUploadStats *stats);
+/* Test-only (btbh_gpu_upload_batch_smoke): whether the calling thread has an open batch on `device`; and the next
+   batch's flush on `device` cancels its command buffer instead of submitting it, as a failed submit. */
+bool btbh_gpu_upload_batch_test_open(SDL_GPUDevice *device);
+void btbh_gpu_upload_batch_test_fail_next_submit(SDL_GPUDevice *device);
+/* SDL_AcquireGPUCommandBuffer and SDL_WaitForGPUIdle in the core (the macros below): the calling thread's batch is
+   submitted first. */
+SDL_GPUCommandBuffer *btbh_gpu_acquire_command_buffer(SDL_GPUDevice *device);
+bool btbh_gpu_wait_for_idle(SDL_GPUDevice *device);
 /* The command buffers the core submitted since the last frame that presented (since 0.13.0, btbh_gpu_device.c): every
    SDL_SubmitGPUCommandBuffer and SDL_SubmitGPUCommandBufferAndAcquireFence in the core counts (the macros below), and
    btbh_gpu_note_command_buffers_settled (SDL took back what finished command buffers held: the canvas's submit of a
    frame with a swapchain image, or a wait for idle) starts it again from 0.
-   btbh_gpu_window_scene_prewarm reads it. */
+   btbh_gpu_window_scene_prewarm reads it. Since 0.26.1 they also submit the calling thread's upload batch first (above),
+   whose own submits count too. */
 bool btbh_gpu_submit_counted(SDL_GPUCommandBuffer *command);
 SDL_GPUFence *btbh_gpu_submit_counted_and_acquire_fence(SDL_GPUCommandBuffer *command);
 void btbh_gpu_note_command_buffers_settled(void);
 uint32_t btbh_gpu_unpresented_submit_count(void);
 #define SDL_SubmitGPUCommandBuffer(command) btbh_gpu_submit_counted(command)
 #define SDL_SubmitGPUCommandBufferAndAcquireFence(command) btbh_gpu_submit_counted_and_acquire_fence(command)
+#define SDL_AcquireGPUCommandBuffer(device) btbh_gpu_acquire_command_buffer(device)
+#define SDL_WaitForGPUIdle(device) btbh_gpu_wait_for_idle(device)
 #define SDL_CreateGPUTexture(device, info) btbh_gpu_create_texture_at((device), (info), __func__)
 #define SDL_CreateGPUSampler(device, info) btbh_gpu_create_sampler_at((device), (info), __func__)
 #define SDL_CreateGPUBuffer(device, info) btbh_gpu_create_buffer_at((device), (info), __func__)

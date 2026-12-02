@@ -319,6 +319,10 @@ BTBHGPUResult btbh_gpu_instance_buffer_upload_ex(
     destination.buffer = buffer->vertex_buffer;
     SDL_UploadToGPUBuffer(copy, &source, &destination, cycle);
     SDL_EndGPUCopyPass(copy);
+    if (into == NULL) {
+        /* (Not batched: a host streams these, 0.26.1's upload batching. Counted for BTBH_GPU_LOG_UPLOADS.) */
+        btbh_gpu_upload_count_own(BTBH_GPU_UPLOAD_KIND_INSTANCE_BUFFER);
+    }
     /* (Recorded into a frame, the transfer buffer is released now and freed by SDL once that frame has run.) */
     const bool submitted = btbh_gpu_staging_submit_into(device, command, into, &transfer, 1u);
     if (!submitted) {

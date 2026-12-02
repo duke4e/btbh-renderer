@@ -1367,6 +1367,38 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_texture_mips_smoke COMMAND btbh_gpu_texture_mips_smoke)
         set_tests_properties(btbh_gpu_texture_mips_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Upload batching (since 0.26.1): thousands of uploads through the batch's caps, mid-batch submits and
+        # read-backs, another thread and a failed batch, read back byte for byte; the submits counted with the batch on
+        # and with BTBH_GPU_UPLOAD_BATCH=0 (the _off test runs it all with the batch off), one hidden window.
+        add_executable(btbh_gpu_upload_batch_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_upload_batch_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_upload_batch_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_upload_batch_smoke PRIVATE SDL_MAIN_HANDLED)
+        target_link_libraries(
+            btbh_gpu_upload_batch_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_upload_batch_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_upload_batch_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(NAME btbh_gpu_upload_batch_smoke COMMAND btbh_gpu_upload_batch_smoke)
+        set_tests_properties(btbh_gpu_upload_batch_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_upload_batch_smoke_off COMMAND btbh_gpu_upload_batch_smoke)
+        set_tests_properties(btbh_gpu_upload_batch_smoke_off PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_GPU_UPLOAD_BATCH=0"
+        )
+
         # Target views (btbh_gpu_window_scene_render_to_target_view, since 0.15.0): view_id 0 as render_to_target, kept
         # views' shadow maps, two views beside a window's FSR 3 frames, a rect's clear outside and border band inside,
         # release, prewarm and refusals; hidden windows.

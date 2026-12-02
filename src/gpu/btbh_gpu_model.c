@@ -1292,9 +1292,15 @@ bool btbh_gpu_geometry_copy(
     }
     memcpy((uint8_t *)mapped + staging_offset, bytes, size);
     SDL_UnmapGPUTransferBuffer(device, transfer);
-    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
-    SDL_GPUCopyPass *copy =
-        command != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
+    /* (Since 0.26.1 into the device thread's upload batch, submitted with the next ones before anything later runs:
+       btbh_gpu_internal.h. Otherwise a command buffer of its own, as before.) */
+    SDL_GPUCommandBuffer *command = NULL;
+    SDL_GPUCopyPass *copy = NULL;
+    const BTBHGPUUploadBatchUse use = btbh_gpu_upload_batch_begin(device, &transfer, 1u, size, &copy);
+    if (use == BTBH_GPU_UPLOAD_OWN) {
+        command = SDL_AcquireGPUCommandBuffer(device);
+        copy = command != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
+    }
     if (copy == NULL) {
         if (command != NULL) {
             (void) SDL_CancelGPUCommandBuffer(command);
@@ -1310,7 +1316,12 @@ bool btbh_gpu_geometry_copy(
     destination.offset = offset;
     destination.size = size;
     SDL_UploadToGPUBuffer(copy, &source, &destination, false);
+    if (use == BTBH_GPU_UPLOAD_BATCHED) {
+        btbh_gpu_upload_batch_add(device, BTBH_GPU_UPLOAD_KIND_ARENA, &transfer, 1u, size);
+        return true;
+    }
     SDL_EndGPUCopyPass(copy);
+    btbh_gpu_upload_count_own(BTBH_GPU_UPLOAD_KIND_ARENA);
     return btbh_gpu_staging_submit(device, command, transfer);
 }
 

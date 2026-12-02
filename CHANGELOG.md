@@ -6,6 +6,128 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.26.1: upload batching
+
+On `feature/0.26.1-upload-batch` (from master's `b5c0674f`: v0.26.0 and two CHANGELOG/CONSUMERS commits), for Be The
+Bullet Hell v2's start on Android: the production form of the Mac's diagnostic `mac/diag-upload-batch` (`eb2b67e9`),
+agreed with v2. No struct, call or enum changed; hosts change nothing. Shaders: unchanged (0.25.0's).
+
+Why: on v2's Xiaomi 12X (Adreno 650) tap-to-menu took 49-62 s. simpleperf put 89 % of the load in the kernel's GPU
+memory allocation (`ioctl_kgsl_sharedmem_alloc`), under SDL's `vkAllocateCommandBuffers` (37 %),
+`vkBeginCommandBuffer` (36 %) and `vkCmdCopyBuffer` (19 %): `btbh_gpu_geometry_copy` acquired, recorded and submitted a
+command buffer for every arena copy, about 5.6 ms a copy there against 0.025 ms on the Mac, and v2's kit makes 4,656 of
+them (24-39 s of its 27-40 s). The diagnostic (the arena's copies in one command buffer, submitted at 512 and before
+any other command buffer or submit) took the libraries from 33.7-47.6 s to 2.9-4.8 s and tap-to-menu to 16-28 s.
+
+#### Changed
+- **A load's uploads share one command buffer, the batch** (`btbh_gpu_device.c`, declared in `btbh_gpu_internal.h`):
+  the geometry arena's copies (models' primitives, `BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS` meshes), the textures made
+  from pixels or files (2D, with their mips; arrays; heightfields; a model's textures; font atlases) and the custom
+  meshes made with buffers of their own are recorded into it, in one copy pass (a texture's mips end it for their
+  blits; the next upload opens another), instead of a command buffer each. A batched upload's success means its copy
+  is recorded; it is submitted at the next flush point. The batch is submitted ("flushed"):
+  - after 512 ranges (`BTBH_GPU_UPLOAD_BATCH_COPIES`, the diagnostic's), or at its staging caps: the pool's bytes
+    lent to its uploads at half the budget, or the pool's slots whose chunks hold its ranges at half the 16 (each such
+    chunk pinned whole until the batch's fence), and its uploads' buffers of their own at half the budget (32 MiB
+    without a budget). Before the upload that would pass a cap, or after the one that reached it. Neither staged bytes
+    alone (chunks' unused tails let a batch pin all 16 slots: the first review) nor the chunks' capacity (one chunk of
+    half the budget or more, made for an upload over a quarter of it, counted as full from its first range, and every
+    batch that took a small range from it was submitted alone: the second review, 2,000 submits for 2,000 arena copies
+    after a 4096 x 4096 texture at 128 MiB);
+  - when an upload on the batch's thread finds the staging pool busy, can't make room from the chunks the batch
+    doesn't hold, and the batch holds chunks of it. On that thread every busy acquire, with or without an open batch,
+    first tries the pool again making room from chunks nothing is lent from (idle ones first, else ones the GPU may
+    still read: SDL frees them after, so the pool can stand over its budget until then, as after 0.26.0's trim), then
+    submits the batch and tries once more; so no upload of that thread, a streaming update's included, takes a one-off
+    upload buffer while a chunk can be freed. On that thread this also covers a case 0.26.0's pool has: its 16 slots
+    held by idle chunks too small for an upload while the budget has room (it drops chunks only to make room in the
+    budget), so every bigger upload got a buffer of its own; with a 128 MiB budget, 16 chunks of 4 MiB do it. Other
+    threads, and batching off, keep 0.26.0's fallback;
+  - before any other command buffer the core acquires (the internal `SDL_AcquireGPUCommandBuffer` macro: a frame's, a
+    render into a target's, a read-back's, an update's, the cost log's) and before any other submit (the counted
+    submit macros), so everything submitted later runs after it, as each upload's own command buffer did;
+  - before a read-back (`btbh_gpu_window_readback_presented_frame`, its HDR form), at a frame's start
+    (`btbh_gpu_window_hdr_frame_start`, where every present and a scene prewarm start), before a wait for the GPU
+    (`SDL_WaitForGPUIdle` through a macro, and before the scene prewarm's settling wait reads its count, so that the
+    batch's descriptor cache comes back too), and at `btbh_gpu_device_shutdown`.
+- **One batch a device, on the thread that made the device.** SDL uses and submits a command buffer only on the thread
+  that acquired it (`SDL_gpu.h`), and Vulkan's command pools are per thread, so the batch can't be shared under a
+  lock: uploads made on other threads are not batched (each submits its own command buffer, as in 0.26.0) and leave
+  the batch alone; a flush point on another thread can't submit it. `btbh_gpu_device_shutdown` on another thread
+  submits an open batch from that thread (the device is going). Both are documented limits (below).
+- **Staging:** a pool range recorded into the batch stays lent until the batch is submitted (so its chunk neither starts
+  again from 0 nor is trimmed or dropped), then is read by the batch's fence like any upload's; an upload buffer of its
+  own is released once recorded (SDL frees it after the batch has run). A budget lowered meanwhile trims only idle
+  chunks, as before.
+- **A failed batch submit:** every one is logged (`SDL_Log`, logcat on Android: its uploads, their copy ranges, the
+  flush point and SDL's error), and the next upload that would join a batch on that device fails with "An earlier
+  upload batch failed to submit, its <n> uploads (<m> copy ranges) lost: <SDL's error>" in its report; later uploads
+  batch again. The failed batch's pool chunks aren't trusted again (as a failed upload's), and an untrusted chunk now
+  stays so: a later successful submit that read it (a batch's, or 0.26.0's own-submit path's) no longer gives it a
+  finished serial back, so nothing is lent from it again; it goes when a trim (a budget lowered, or room needed for a
+  new chunk) or the batching thread's retry drops it, once nothing is lent from it. A batch that can't be opened (its
+  acquire or copy pass) fails that upload with SDL's error, as 0.26.0's acquire did.
+- **Not batched** (counted): texture updates (`btbh_gpu_texture_update_rgba8`), custom mesh updates, instance buffer
+  uploads with a submission of their own, the BRDF table and the SDF terrain's mask: a host may stream them each
+  frame; uploads recorded into a waiting frame and queued uploads stay in their frame.
+- **`BTBH_GPU_UPLOAD_BATCH=0`**, read when a device is made, turns it off for that device: 0.26.0's command buffer an
+  upload, the same calls in the same order (only the counts below are kept). For this release.
+- **`BTBH_GPU_LOG_UPLOADS=1`** prints a `BTBH_GPU_UPLOADS` line at the first frame's start after a load's uploads and
+  at the device's shutdown: the uploads of each kind since the last line and those submitted on their own (arena,
+  textures, custom meshes, instance buffers, others), the batches and why each was submitted (`count`, `bytes` for the
+  caps, `acquire`, `submit`, `readback`, `frame`, `wait`, `release`, `pool`), every submit the core made, failed
+  batches, lost uploads, and `pool_fallbacks=n/m`: uploads the busy pool gave a buffer of their own, m of them while
+  the batch was open. With the batch off it gives 0.26.0's counts.
+
+#### Counts and numbers
+On Windows (Vulkan, RTX 3070 Ti), uploads and the core's submits, with the batch on and with `BTBH_GPU_UPLOAD_BATCH=0`:
+- `btbh_gpu_upload_batch_smoke`'s load (2,400 arena copies, 209 textures, 150 plain custom meshes): 2,759 submits off,
+  **6** on (5 batches at 512 ranges, 1 at the wait).
+- The frame bench's `ring+arena` scene, made: 514 arena copies, 3 textures, 33 custom meshes, 9 instance buffer
+  uploads: 559 submits off, **11** on (2 batches and the 9 instance buffer uploads, not batched).
+- A load the size of v2's kit (the smoke's `BTBH_UPLOAD_BATCH_SMOKE_BENCH`: 2,328 shared meshes, so 4,656 arena copies,
+  100 textures of 64 x 64 and 200 plain meshes; a new device each time, timed to the end of a wait for the GPU, six
+  loads each way in alternating order, under the machine's perf lock): **11 submits, 23.8-36.1 ms (median 32.9)** on,
+  4,956 submits, 218-389 ms (median 248) off. Windows doesn't show the Adreno's 5.6 ms a command buffer; the counts
+  are what carries over. After the review's fixes the counts are the same (no cap or pool flush in this load).
+- The smoke's pool under pressure (a 128 MiB budget, 20 textures just over 4 MiB, a whole texture updated mid-batch,
+  the budget cut to 32 MiB under an open batch): at most 8 chunks a batch, 1 flush at the caps, 1 for the pool, no
+  one-off upload buffer, every byte read back. With the slot cap taken out a batch held 13 chunks; with the retry
+  taken out the busy pool gave 11 one-off buffers while the batch was open.
+- The smoke's big chunks (the second review's probe): a 4096 x 4096 texture at a 128 MiB budget, with and without a
+  wait after it, a 3000 x 3000 one, and a 1500 x 1500 one at the default budget, each on an emptied pool and followed
+  by 2,000 arena copies: 4 submits each with the batch on (2,000 off), every byte read back. Capping on the chunks'
+  capacity instead brings back 2,000.
+
+Checks on the branch, before and again after the independent review's fixes (Windows, Vulkan): `check.ps1` 67/67
+(0.26.0's 65, `btbh_gpu_upload_batch_smoke` and its `_off` run); the Swift suite 306 tests (2 skipped, 0 failures);
+identity against 0.16.0's build in four modes, 421 images a mode, 0 px different, 0 run-verify mismatches, the same
+through `present_views` and with the cost log and its pass frames on; the views smoke in the four modes; the changed C
+files through clang 19 `-Wall -Wextra -Wpedantic -Werror` natively and as `__APPLE__`. The SPIR-V outputs are byte for
+byte 0.26.0's. An independent review found no ordering or staging-lifetime bug on the device's thread; its findings 2
+and 4 are fixed above, and a delta review's finding on that fix (the chunk-capacity cap, its probe's 2,000 submits
+after a big texture) too: the probe's four cases now take 4 submits each, and the checks above ran again on the
+fix. Still to run: v2 on the Xiaomi (cold
+tap-to-menu and the libraries' time, three runs each with the batch on and off, and the `BTBH_GPU_UPLOADS` lines), and
+the Metal build (`check.sh`).
+
+#### Limits
+- **Uploads from a thread other than the device's are not batched**, and a flush point there can't submit the
+  device's thread's batch: a host that uploads on the thread that made the device and hands the resource to GPU work
+  on another thread (a read-back, an update) before the device's thread acquires, submits, presents or waits again
+  may see that work run before the batch; turn the batch off there. The renderer's consumers are single-threaded
+  (v2's and CHIMERA's Rust `Gpu` types hold raw pointers and aren't `Send`; the Swift layer is `@MainActor`).
+- **Shutdown from another thread** submits an open batch from that thread, against SDL's rule, since the device is
+  going and nothing else of it may run then.
+- **What a batched upload's success means:** its copy is recorded; it is submitted at the next flush point. A failed
+  batch fails a later upload, not the ones it held (their resources exist with undefined contents).
+- Only the arena's copies, texture creation and plain custom mesh creation are batched; updates and instance buffer
+  uploads keep a command buffer each (counted as `others`, `custom_meshes` and `instance_buffers` own submits).
+- A load's batch is still split wherever another command buffer is acquired between its uploads: an update, an
+  instance buffer upload, a render into a target, a prewarm.
+- Measured on Windows (RTX 3070 Ti, Vulkan) only: the Adreno's gain is the diagnostic's measurement, with only arena
+  copies batched; v2's numbers with this build are to come (above).
+
 ## [0.26.0] — 2026-12-01
 
 0.26.0: SDL 3.4.22, for Be The Bullet Hell v2. `external/SDL` goes from 3.4.2 to 3.4.22 (`4efb4a0d`). The renderer now

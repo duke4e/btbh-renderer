@@ -1584,6 +1584,8 @@ static SDL_GPUTransferBuffer *btbh_gpu_hdr_download(
     transfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     transfer_info.size = (uint32_t)transfer_bytes;
     SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(gpu, &transfer_info);
+    /* (0.26.1: the device thread's upload batch first.) */
+    btbh_gpu_upload_batch_flush(gpu, BTBH_GPU_UPLOAD_FLUSH_READBACK);
     SDL_GPUCommandBuffer *command = transfer != NULL ? SDL_AcquireGPUCommandBuffer(gpu) : NULL;
     SDL_GPUCopyPass *copy = command != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
     if (copy == NULL) {
@@ -1804,6 +1806,9 @@ BTBHGPUResult btbh_gpu_window_readback_presented_frame(
         );
         return report->result;
     }
+    /* (Since 0.26.1: the device thread's upload batch first, before the read-back's own command buffer; its acquire
+       would too.) */
+    btbh_gpu_upload_batch_flush(window->device->gpu, BTBH_GPU_UPLOAD_FLUSH_READBACK);
     BTBHGPUTexture *frame = window->presented_frame;
     if (frame->format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT) {
         /* RFC 0017: an HDR frame, clamped to 0-1 and rounded. */
