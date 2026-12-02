@@ -6,13 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.26.0] — 2026-12-01
+
+0.26.0: SDL 3.4.22, for Be The Bullet Hell v2. `external/SDL` goes from 3.4.2 to 3.4.22 (`4efb4a0d`). The renderer now
+reads SDL's flag for a lost Vulkan surface and makes the surface again itself, on every platform: SDL's own re-make
+destroys the surface before its swapchain, leaks the old swapchain and keeps a destroyed handle when it fails (reported
+upstream as libsdl-org/SDL#16878). On Android it asks SDL for no image while the window is minimized or hidden. A Steam
+Controller and the Steam Deck's controls report the new `BTBH_GPU_GAMEPAD_TYPE_STEAM` (12). The frames in flight are set
+only when they change, and a canvas scissor is clamped to its target. No struct changed. Hosts: rebuild SDL 3.4.22 and
+everything that links it; Android apps take 3.4.22's Java sources. Shaders: unchanged (0.25.0's, 114). Rust bindings:
+regenerate for the new enum value.
+
+The renderer's checks on the merged release (on 0.25.0): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 65/65, the Swift
+suite 306 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode, 0 px
+different, 0 run-verify mismatches, the same through `present_views` with one view and with the cost log and its pass
+frames on; the views smoke passes in the four modes. The shader outputs are byte for byte 0.25.0's. An independent
+review (1 high, 1 medium, 5 low) and a delta review (4 low) were all fixed before the release.
+
+Be The Bullet Hell v2 adopted it (SDL 3.4.22 rebuilt on every platform, with 3.4.22's Java sources on Android) and ran
+the release's guards:
+- Xiaomi 12X (Android, Adreno 650): home five times in a stage, five times in the menus, and a 120 s trip to the browser
+  all come back, with 0-1 frames skipped and no canvas or window failure; the surface is made again in 103-240 ms. HDR
+  isn't offered there.
+- iPhone Air (Metal, vsync, `HDR_EXTENDED_LINEAR`): six leaves and returns (home and lock) with no Metal error and no
+  frame skipped; a saved run resumes paused; five display and graphics changes make five prewarms with no pipeline and
+  one HDR set.
+- Metal: `check.sh` 65/65 and the Metal build.
+- Windows: v2's 1,604 tests and its UI tour's 146 shots, unchanged.
+
+Still to run after v2 pins this tag: the Xiaomi's recents and power rounds by hand, and a Steam Controller.
+
 ### SDL 3.4.22
 
 On `feature/sdl-3.4-bump` (from `candidate/v0.25.0`, `6d3672e9`), for Be The Bullet Hell v2. `external/SDL` goes from
 `release-3.4.2` (`683181b4`) to `release-3.4.22` (`4efb4a0d`, tagged 2026-11-30; 822 commits; its GitHub release page
-isn't published yet, the latest published one is 3.4.20). `external/SDL_shadercross` is unchanged: it embeds no SDL,
-builds against the renderer's (it takes the parent's `SDL3::SDL3-static`), and its 345 outputs are byte for byte
-0.25.0's. No struct changed; one enum value is new.
+was published on 2026-12-01). `external/SDL_shadercross` is unchanged: it embeds no SDL, builds against the renderer's
+(it takes the parent's `SDL3::SDL3-static`), and its 345 outputs are byte for byte 0.25.0's. No struct changed; one enum
+value is new.
 
 Hosts:
 - **Rebuild SDL 3.4.22 and everything that links it:** the prebuilt `SDL3-static` (CHIMERA's `tools/build_prebuilt.ps1`,
@@ -202,7 +232,7 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti), build `%LOCALAPPDATA%\btbh-wt-sdl`
 #### Known
 - **Not run on Android or on Metal.** The Android rule and SDL's flags run through test hooks and the smoke's writes to
   SDL's window data (this PC loses no surface); the release and claim they lead to are real. `check.sh` and the Metal
-  build weren't run.
+  build weren't run here: Be The Bullet Hell v2 ran them, and its phones, for the release (above).
 - **SDL's private layout:** the flag is read from SDL's own window data. The renderer reads it only for the SDL versions
   whose layout it knows (3.4.2 to 3.4.22) and checks the fields it can on every read; another SDL falls back to reading
   no image for a window that can show as the loss, and a present's loss is then SDL's own re-make again (on the desktop
@@ -213,7 +243,7 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti), build `%LOCALAPPDATA%\btbh-wt-sdl`
 - **A present in the window between Android's onStop and the pump**: its loss is flagged by SDL and taken at the next
   frame's start, which with the pump sees the window minimized, so SDL is never asked; without the pump the renderer's
   claim meets the missing window, almost always fails (0a7820f) and is tried again each frame up to the bound.
-- **3.4.22 is a day old,** and its release notes aren't published; 3.4.20 is the newest published release.
+- **3.4.22 is new:** tagged 2026-11-30, its release page published 2026-12-01.
 
 [3939fb0]: https://github.com/libsdl-org/SDL/commit/3939fb03bf40036dbc8f36e8ee13cbd11277ec67
 [0a7820f]: https://github.com/libsdl-org/SDL/commit/0a7820fca3b9bc709985c1381dad67a1bfeddc0a
