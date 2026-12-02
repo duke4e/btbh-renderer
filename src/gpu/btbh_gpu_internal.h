@@ -681,6 +681,18 @@ bool btbh_gpu_scene_prepare_bones_for_test(
     uint32_t *palette_hit_count
 );
 
+/* DIAGNOSTIC Round 9 (BTBH_GPU_DIAG_TAAU's moving=velocity or mask, branch diag/phone-upscale-round9), for its smoke: the
+   draws the window's last moving pass drew (0 without one). */
+uint32_t btbh_gpu_window_scene_taau_moving_draws(const BTBHGPUWindow *window);
+/* DIAGNOSTIC Round 9, for its smoke: the moving pass's target (RG16F velocity or R8 mask, at the render size; NULL
+   before a frame made one), its size and format. */
+SDL_GPUTexture *btbh_gpu_window_scene_taau_moving_texture(
+    const BTBHGPUWindow *window,
+    uint32_t *width,
+    uint32_t *height,
+    SDL_GPUTextureFormat *format
+);
+
 /* RFC 0011 phase 1b, the run key (btbh_gpu_scene.c): whether `batch` continues the run of `previous`, the batch the
    pass drew before it, so that it binds and pushes nothing but its vertex and index buffers. True when the two are
    equal, byte for byte, in every field but kind, model, custom_mesh, material_slot, first_instance and
@@ -1113,7 +1125,12 @@ typedef enum BTBHGPUCostStep {
        upscale's two passes, printed only by the frames that run them. */
     BTBH_GPU_COST_STEP_TAAU_RESOLVE = 21,
     BTBH_GPU_COST_STEP_TAAU_RCAS = 22,
-    BTBH_GPU_COST_STEP_COUNT = 23
+    /* DIAGNOSTIC Round 9 (BTBH_GPU_DIAG_TAAU, branch diag/phone-upscale-round9): the moving pass (moving=velocity or
+       mask), and the output pass (the history into the frame's format: sharpen=none, or size=render's LINEAR upscale
+       before RCAS); each printed only by the frames that run it, as Round 9 prints Round 8's two. */
+    BTBH_GPU_COST_STEP_TAAU_MOVING = 23,
+    BTBH_GPU_COST_STEP_TAAU_OUTPUT = 24,
+    BTBH_GPU_COST_STEP_COUNT = 25
 } BTBHGPUCostStep;
 /* In a pass frame: the passes recorded since the current step began go to it (submitted, waited for and the next
    command buffer acquired, as btbh_gpu_cost_split does), and `step` begins; a group's split ends the current step.

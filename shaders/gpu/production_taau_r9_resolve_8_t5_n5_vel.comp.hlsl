@@ -1,0 +1,7 @@
+// DIAGNOSTIC Round 9 (BTBH_GPU_DIAG_TAAU with BTBH_GPU_DIAG_UPSCALE=taau_depth, branch diag/phone-upscale-round9;
+// not a release shader): the resolve with history=rgba8, history_taps=5, neighbours=5, pass=compute, moving=velocity (production_taau_r9.hlsli).
+#define TAAU_RGBA8 1
+#define TAAU_TAPS 5
+#define TAAU_NEIGHBOURS 5
+#define TAAU_MOVING 1
+#include "production_taau_r9.hlsli"

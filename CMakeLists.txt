@@ -369,6 +369,49 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_fsr3_accumulate_lite.comp|compute"
         "production_taau_resolve.comp|compute"
         "production_taau_resolve_mv.comp|compute"
+        # DIAGNOSTIC Round 9 (branch diag/phone-upscale-round9, BTBH_GPU_DIAG_TAAU with BTBH_GPU_DIAG_UPSCALE=taau_depth;
+        # not release shaders): the cheaper resolves, one file a combination of the knob's shader keys from
+        # production_taau_r9.hlsli (compute: history 16f or 8, taps 5 or 1, neighbours 9 or 5, moving none, vel or mask,
+        # less Round 8's own; fragment: taps, neighbours and moving), the moving pass's two fragment shaders and the
+        # history's output pass.
+        "production_taau_r9_resolve_16f_t5_n9_vel.comp|compute"
+        "production_taau_r9_resolve_16f_t5_n9_mask.comp|compute"
+        "production_taau_r9_resolve_16f_t5_n5.comp|compute"
+        "production_taau_r9_resolve_16f_t5_n5_vel.comp|compute"
+        "production_taau_r9_resolve_16f_t5_n5_mask.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n9.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n9_vel.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n9_mask.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n5.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n5_vel.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n5_mask.comp|compute"
+        "production_taau_r9_resolve_8_t5_n9.comp|compute"
+        "production_taau_r9_resolve_8_t5_n9_vel.comp|compute"
+        "production_taau_r9_resolve_8_t5_n9_mask.comp|compute"
+        "production_taau_r9_resolve_8_t5_n5.comp|compute"
+        "production_taau_r9_resolve_8_t5_n5_vel.comp|compute"
+        "production_taau_r9_resolve_8_t5_n5_mask.comp|compute"
+        "production_taau_r9_resolve_8_t1_n9.comp|compute"
+        "production_taau_r9_resolve_8_t1_n9_vel.comp|compute"
+        "production_taau_r9_resolve_8_t1_n9_mask.comp|compute"
+        "production_taau_r9_resolve_8_t1_n5.comp|compute"
+        "production_taau_r9_resolve_8_t1_n5_vel.comp|compute"
+        "production_taau_r9_resolve_8_t1_n5_mask.comp|compute"
+        "production_taau_r9_resolve_t5_n9.frag|fragment"
+        "production_taau_r9_resolve_t5_n9_vel.frag|fragment"
+        "production_taau_r9_resolve_t5_n9_mask.frag|fragment"
+        "production_taau_r9_resolve_t5_n5.frag|fragment"
+        "production_taau_r9_resolve_t5_n5_vel.frag|fragment"
+        "production_taau_r9_resolve_t5_n5_mask.frag|fragment"
+        "production_taau_r9_resolve_t1_n9.frag|fragment"
+        "production_taau_r9_resolve_t1_n9_vel.frag|fragment"
+        "production_taau_r9_resolve_t1_n9_mask.frag|fragment"
+        "production_taau_r9_resolve_t1_n5.frag|fragment"
+        "production_taau_r9_resolve_t1_n5_vel.frag|fragment"
+        "production_taau_r9_resolve_t1_n5_mask.frag|fragment"
+        "production_taau_r9_moving_velocity.frag|fragment"
+        "production_taau_r9_moving_mask.frag|fragment"
+        "production_taau_r9_output.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -513,6 +556,23 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_taau_resolve.comp.hlsl"
+            )
+        endif()
+        # (DIAGNOSTIC Round 9: the resolves are production_taau_r9.hlsli with defines; the moving mask is the velocity
+        # shader's source with a define, and both read production_temporal.hlsli.)
+        if(_shader_name MATCHES "^production_taau_r9_resolve_")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_taau_r9.hlsli"
+            )
+        endif()
+        if(_shader_name MATCHES "^production_taau_r9_moving_")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_temporal.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_taau_r9_moving_velocity.frag.hlsl"
             )
         endif()
         if(_shader_name MATCHES "^production_smaa_")
@@ -698,6 +758,11 @@ if(BTBH_BUILD_GPU_SPIKE)
         # the pass it replaces does; the resolve's MSL was never compiled on a Mac, so it isn't made a metallib either
         # and cannot break a Mac build: the switch then says it is missing and FSR 3 runs, which is FSR 1 on Metal.)
         if(_shader_name MATCHES "^production_(fsr3_accumulate_lite|taau_resolve(_mv)?)\\.comp$")
+            set(_shader_metallib_supported FALSE)
+        endif()
+        # (DIAGNOSTIC Round 9: likewise for the Android phone: no metallib for its shaders. On Metal
+        # BTBH_GPU_DIAG_UPSCALE=taau_depth already says its resolve is missing, so the knob isn't read there.)
+        if(_shader_name MATCHES "^production_taau_r9_")
             set(_shader_metallib_supported FALSE)
         endif()
         if(APPLE AND _shader_metallib_supported)

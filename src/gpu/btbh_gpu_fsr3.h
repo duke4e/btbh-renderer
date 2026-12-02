@@ -210,6 +210,37 @@ void btbh_gpu_fsr3_jitter_offset(
    and blends into a history at the output size, and the scene's FSR 1 RCAS pass sharpens it. It takes FSR 3's jitter
    (btbh_gpu_fsr3_next_jitter on the scene's FSR 3 runtime) and the scene's depth; taau_depth reprojects through the
    previous view-projection, taau_mv through FSR 3's motion vectors. */
+/* ---- DIAGNOSTIC Round 9 (BTBH_GPU_DIAG_TAAU with BTBH_GPU_DIAG_UPSCALE=taau_depth, branch diag/phone-upscale-round9) ----
+   The knob's cheaper options for taau_depth (the scene parses BTBH_GPU_DIAG_TAAU into it). Its zero value with sharpen
+   set is Round 8's taau_depth, and so is every value whose `r9` is false. */
+typedef enum BTBHGPUTAAUMoving {
+    BTBH_GPU_TAAU_MOVING_NONE = 0,
+    /* The moving pass writes the moving draws' screen motion (RG16F at the render size); the resolve reprojects by it. */
+    BTBH_GPU_TAAU_MOVING_VELOCITY = 1,
+    /* The moving pass marks where a draw moves of its own (R8); the resolve drops the history there. */
+    BTBH_GPU_TAAU_MOVING_MASK = 2,
+    BTBH_GPU_TAAU_MOVING_COUNT = 3
+} BTBHGPUTAAUMoving;
+
+typedef struct BTBHGPUTAAUKnob {
+    /* Anything not Round 8's: the frame runs Round 9's paths (false: Round 8's taau_depth as it was). */
+    bool r9;
+    /* history=rgba8 (RGBA8 in place of RGBA16F). */
+    bool history_rgba8;
+    /* history_taps=1 (one bilinear tap in place of Catmull-Rom's 5). */
+    bool one_tap;
+    /* neighbours=5 (the cross in place of the 3 x 3). */
+    bool cross;
+    /* pass=fragment (a fullscreen fragment pass in place of the compute pass). */
+    bool fragment;
+    /* size=render (the history at the render size, then the frame's LINEAR upscale). */
+    bool render_size;
+    /* sharpen=rcas (Round 8's; false: none). */
+    bool sharpen;
+    /* BTBHGPUTAAUMoving. */
+    uint8_t moving;
+} BTBHGPUTAAUKnob;
+
 typedef struct BTBHGPUTAAURuntime {
     /* [0] from the depth, [1] from the motion vectors. */
     SDL_GPUComputePipeline *resolve[2];
@@ -223,6 +254,17 @@ typedef struct BTBHGPUTAAURuntime {
     bool history_valid;
     bool unavailable;
     bool logged_failure;
+    /* DIAGNOSTIC Round 9: the knob's compute resolves by [history_rgba8][one_tap][cross][moving] (Round 8's own at
+       [0][0][0][0] is resolve[0], never made here), and its fragment resolves by the same keys, made by the scene with
+       production_post.vert for the history's format (btbh_gpu_scene's, released here). The history's format and use
+       while Round 9 made it (0: Round 8's), the frames it resolved (the dither's seed), and whether a Round 9 failure was
+       said. */
+    SDL_GPUComputePipeline *r9_compute[2][2][2][BTBH_GPU_TAAU_MOVING_COUNT];
+    SDL_GPUGraphicsPipeline *r9_fragment[2][2][2][BTBH_GPU_TAAU_MOVING_COUNT];
+    SDL_GPUTextureFormat r9_history_format;
+    SDL_GPUTextureUsageFlags r9_history_usage;
+    uint32_t r9_frame;
+    bool r9_logged_failure;
 } BTBHGPUTAAURuntime;
 
 typedef struct BTBHGPUTAAUInputs {
@@ -242,6 +284,8 @@ typedef struct BTBHGPUTAAUInputs {
     float previous_view_projection[16];
     float inverse_view_projection[16];
     bool reset;
+    /* DIAGNOSTIC Round 9: the moving pass's target at the render size (velocity or mask; NULL without one). */
+    SDL_GPUTexture *moving;
 } BTBHGPUTAAUInputs;
 
 /* Loads the resolve's pipeline (the motion-vector one with `motion_vectors`) and sizes the history. False with the
@@ -266,6 +310,38 @@ SDL_GPUTexture *btbh_gpu_taau_encode(
 );
 
 void btbh_gpu_taau_invalidate_history(BTBHGPUTAAURuntime *runtime);
+
+/* DIAGNOSTIC Round 9: the resolve file the knob runs, without its extension (Round 8's production_taau_resolve.comp
+   for the shader keys at Round 8's values and pass=compute). */
+void btbh_gpu_taau_r9_resolve_name(const BTBHGPUTAAUKnob *knob, char *name, size_t capacity);
+
+/* DIAGNOSTIC Round 9: the knob's history format (RGBA8 or RGBA16F). */
+SDL_GPUTextureFormat btbh_gpu_taau_r9_history_format(const BTBHGPUTAAUKnob *knob);
+
+/* DIAGNOSTIC Round 9: loads the knob's compute resolve (pass=compute) and sizes the history at output_width x
+   output_height (the render size for size=render) in the knob's format, for its pass. pass=fragment's pipeline is the
+   scene's (r9_fragment). False with the message when it cannot run. */
+bool btbh_gpu_taau_prepare_r9(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime,
+    const char *shader_reference_path,
+    BTBHGPUShaderFormat shader_format,
+    const BTBHGPUTAAUKnob *knob,
+    uint32_t output_width,
+    uint32_t output_height,
+    char *message,
+    size_t message_capacity
+);
+
+/* DIAGNOSTIC Round 9: encodes the knob's resolve (its compute pass, or pass=fragment's fullscreen draw) into the next
+   history texture, returned (NULL when it failed). inputs->output_* is the history's size; inputs->moving the moving
+   pass's target when the knob has one. */
+SDL_GPUTexture *btbh_gpu_taau_encode_r9(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUTAAURuntime *runtime,
+    const BTBHGPUTAAUInputs *inputs,
+    const BTBHGPUTAAUKnob *knob
+);
 
 void btbh_gpu_taau_release(
     SDL_GPUDevice *device,

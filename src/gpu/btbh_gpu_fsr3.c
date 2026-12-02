@@ -1284,6 +1284,9 @@ static void btbh_gpu_taau_release_history(SDL_GPUDevice *device, BTBHGPUTAAURunt
     runtime->output_width = 0u;
     runtime->output_height = 0u;
     runtime->history_valid = false;
+    /* (DIAGNOSTIC Round 9: the next history is Round 8's unless Round 9 makes it.) */
+    runtime->r9_history_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    runtime->r9_history_usage = 0u;
 }
 
 bool btbh_gpu_taau_prepare(
@@ -1356,8 +1359,9 @@ bool btbh_gpu_taau_prepare(
             return false;
         }
     }
+    /* (DIAGNOSTIC Round 9: a history Round 9 made is made again as Round 8's.) */
     if (runtime->history[0] == NULL || runtime->output_width != output_width ||
-        runtime->output_height != output_height) {
+        runtime->output_height != output_height || runtime->r9_history_format != SDL_GPU_TEXTUREFORMAT_INVALID) {
         btbh_gpu_taau_release_history(device, runtime);
         for (uint32_t index = 0u; index < 2u; ++index) {
             runtime->history[index] = btbh_gpu_fsr3_create_texture(
@@ -1466,6 +1470,260 @@ void btbh_gpu_taau_invalidate_history(BTBHGPUTAAURuntime *runtime) {
     }
 }
 
+/* ---- DIAGNOSTIC Round 9 (BTBH_GPU_DIAG_TAAU with BTBH_GPU_DIAG_UPSCALE=taau_depth, branch diag/phone-upscale-round9) ---- */
+
+/* TaauUniforms in production_taau_r9.hlsli (Round 8's block and history_controls; Round 8's shader reads the first
+   112 bytes). */
+typedef struct BTBHGPUTAAUR9Uniforms {
+    float reprojection[16];
+    float render_metrics[4];
+    float output_metrics[4];
+    float jitter_history[4];
+    float history_controls[4];
+} BTBHGPUTAAUR9Uniforms;
+
+/* An RGBA8 history stores the weight at 1/32 (at most 16 + 9 fits), and is dithered by one level. */
+#define BTBH_GPU_TAAU_R9_RGBA8_WEIGHT_SCALE (1.0f / 32.0f)
+#define BTBH_GPU_TAAU_R9_RGBA8_DITHER (1.0f / 255.0f)
+
+/* Whether the knob's resolve is Round 8's own file (its shader keys at Round 8's values, pass=compute). */
+static bool btbh_gpu_taau_r9_runs_round8_resolve(const BTBHGPUTAAUKnob *knob) {
+    return !knob->fragment && !knob->history_rgba8 && !knob->one_tap && !knob->cross &&
+        knob->moving == (uint8_t)BTBH_GPU_TAAU_MOVING_NONE;
+}
+
+void btbh_gpu_taau_r9_resolve_name(const BTBHGPUTAAUKnob *knob, char *name, size_t capacity) {
+    if (name == NULL || capacity == 0u) {
+        return;
+    }
+    if (knob == NULL || btbh_gpu_taau_r9_runs_round8_resolve(knob)) {
+        (void)snprintf(name, capacity, "%s", btbh_gpu_taau_specs[0].name);
+        return;
+    }
+    static const char *const moving_suffix[BTBH_GPU_TAAU_MOVING_COUNT] = {"", "_vel", "_mask"};
+    const uint8_t moving = knob->moving < (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT ? knob->moving : 0u;
+    if (knob->fragment) {
+        (void)snprintf(name, capacity, "production_taau_r9_resolve_t%u_n%u%s.frag", knob->one_tap ? 1u : 5u,
+            knob->cross ? 5u : 9u, moving_suffix[moving]);
+    } else {
+        (void)snprintf(name, capacity, "production_taau_r9_resolve_%s_t%u_n%u%s.comp", knob->history_rgba8 ? "8" : "16f",
+            knob->one_tap ? 1u : 5u, knob->cross ? 5u : 9u, moving_suffix[moving]);
+    }
+}
+
+SDL_GPUTextureFormat btbh_gpu_taau_r9_history_format(const BTBHGPUTAAUKnob *knob) {
+    return knob != NULL && knob->history_rgba8
+        ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+        : SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+}
+
+bool btbh_gpu_taau_prepare_r9(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime,
+    const char *shader_reference_path,
+    BTBHGPUShaderFormat shader_format,
+    const BTBHGPUTAAUKnob *knob,
+    uint32_t output_width,
+    uint32_t output_height,
+    char *message,
+    size_t message_capacity
+) {
+    if (message != NULL && message_capacity > 0u) {
+        message[0] = '\0';
+    }
+    if (device == NULL || runtime == NULL || knob == NULL || shader_reference_path == NULL || output_width == 0u ||
+        output_height == 0u || knob->moving >= (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT) {
+        btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale has no device or output", NULL);
+        return false;
+    }
+    if (runtime->unavailable) {
+        btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale is unavailable on this device", NULL);
+        return false;
+    }
+    const SDL_GPUTextureFormat format = btbh_gpu_taau_r9_history_format(knob);
+    const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
+        (knob->fragment ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+    if (!SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_2D, usage)) {
+        btbh_gpu_fsr3_message(message, message_capacity, knob->fragment
+            ? "the history's format is no colour target on this device"
+            : "the history's format is no storage texture on this device", NULL);
+        return false;
+    }
+    if (!knob->fragment) {
+        SDL_GPUComputePipeline **slot = btbh_gpu_taau_r9_runs_round8_resolve(knob)
+            ? &runtime->resolve[0]
+            : &runtime->r9_compute[knob->history_rgba8 ? 1 : 0][knob->one_tap ? 1 : 0][knob->cross ? 1 : 0]
+                [knob->moving];
+        if (*slot == NULL) {
+            char name[128];
+            btbh_gpu_taau_r9_resolve_name(knob, name, sizeof(name));
+            const BTBHGPUFSR3PipelineSpec spec = {
+                name,
+                knob->moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE ? 4u : 3u,
+                1u,
+                1u,
+                8u,
+                8u
+            };
+            *slot = btbh_gpu_fsr3_create_pipeline(device, shader_reference_path, shader_format, &spec, message,
+                message_capacity);
+            if (*slot == NULL) {
+                return false;
+            }
+        }
+    }
+    if (runtime->point_sampler == NULL || runtime->linear_sampler == NULL) {
+        SDL_GPUSamplerCreateInfo sampler;
+        SDL_zero(sampler);
+        sampler.min_filter = SDL_GPU_FILTER_NEAREST;
+        sampler.mag_filter = SDL_GPU_FILTER_NEAREST;
+        sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        sampler.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        if (runtime->point_sampler == NULL) {
+            runtime->point_sampler = SDL_CreateGPUSampler(device, &sampler);
+        }
+        sampler.min_filter = SDL_GPU_FILTER_LINEAR;
+        sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
+        if (runtime->linear_sampler == NULL) {
+            runtime->linear_sampler = SDL_CreateGPUSampler(device, &sampler);
+        }
+        if (runtime->point_sampler == NULL || runtime->linear_sampler == NULL) {
+            btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale's samplers", SDL_GetError());
+            return false;
+        }
+    }
+    if (runtime->history[0] == NULL || runtime->output_width != output_width ||
+        runtime->output_height != output_height || runtime->r9_history_format != format ||
+        runtime->r9_history_usage != usage) {
+        btbh_gpu_taau_release_history(device, runtime);
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            runtime->history[index] = btbh_gpu_fsr3_create_texture(device, format, output_width, output_height, 1u,
+                usage);
+        }
+        if (runtime->history[0] == NULL || runtime->history[1] == NULL) {
+            btbh_gpu_taau_release_history(device, runtime);
+            btbh_gpu_fsr3_message(message, message_capacity, "the temporal upscale's history", SDL_GetError());
+            return false;
+        }
+        runtime->output_width = output_width;
+        runtime->output_height = output_height;
+        runtime->write_index = 0u;
+        runtime->r9_history_format = format;
+        runtime->r9_history_usage = usage;
+    }
+    return true;
+}
+
+SDL_GPUTexture *btbh_gpu_taau_encode_r9(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUTAAURuntime *runtime,
+    const BTBHGPUTAAUInputs *inputs,
+    const BTBHGPUTAAUKnob *knob
+) {
+    const bool moving = knob != NULL && knob->moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE &&
+        knob->moving < (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT;
+    SDL_GPUComputePipeline *compute = NULL;
+    SDL_GPUGraphicsPipeline *fragment = NULL;
+    if (knob != NULL && knob->moving < (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT) {
+        const int rgba8 = knob->history_rgba8 ? 1 : 0;
+        const int one_tap = knob->one_tap ? 1 : 0;
+        const int cross = knob->cross ? 1 : 0;
+        if (knob->fragment) {
+            fragment = runtime != NULL ? runtime->r9_fragment[rgba8][one_tap][cross][knob->moving] : NULL;
+        } else if (runtime != NULL) {
+            compute = btbh_gpu_taau_r9_runs_round8_resolve(knob)
+                ? runtime->resolve[0]
+                : runtime->r9_compute[rgba8][one_tap][cross][knob->moving];
+        }
+    }
+    if (command == NULL || runtime == NULL || inputs == NULL || knob == NULL || (compute == NULL && fragment == NULL) ||
+        runtime->history[0] == NULL || runtime->history[1] == NULL || inputs->color == NULL ||
+        inputs->depth == NULL || (moving && inputs->moving == NULL) || inputs->render_width == 0u ||
+        inputs->render_height == 0u || inputs->output_width != runtime->output_width ||
+        inputs->output_height != runtime->output_height || inputs->render_width > inputs->output_width ||
+        inputs->render_height > inputs->output_height ||
+        runtime->r9_history_format != btbh_gpu_taau_r9_history_format(knob)) {
+        SDL_SetError("the temporal upscale's inputs do not match its resources (Round 9)");
+        return NULL;
+    }
+    const bool history_holds = runtime->history_valid && !inputs->reset;
+    SDL_GPUTexture *read = runtime->history[runtime->write_index ^ 1u];
+    SDL_GPUTexture *written = runtime->history[runtime->write_index];
+    BTBHGPUTAAUR9Uniforms uniforms;
+    SDL_zero(uniforms);
+    btbh_gpu_taau_multiply(inputs->previous_view_projection, inputs->inverse_view_projection, uniforms.reprojection);
+    uniforms.render_metrics[0] = 1.0f / (float)inputs->render_width;
+    uniforms.render_metrics[1] = 1.0f / (float)inputs->render_height;
+    uniforms.render_metrics[2] = (float)inputs->render_width;
+    uniforms.render_metrics[3] = (float)inputs->render_height;
+    uniforms.output_metrics[0] = 1.0f / (float)inputs->output_width;
+    uniforms.output_metrics[1] = 1.0f / (float)inputs->output_height;
+    uniforms.output_metrics[2] = (float)inputs->output_width;
+    uniforms.output_metrics[3] = (float)inputs->output_height;
+    uniforms.jitter_history[0] = inputs->jitter_x;
+    uniforms.jitter_history[1] = inputs->jitter_y;
+    uniforms.jitter_history[2] = history_holds ? 1.0f : 0.0f;
+    uniforms.history_controls[0] = knob->history_rgba8 ? BTBH_GPU_TAAU_R9_RGBA8_WEIGHT_SCALE : 1.0f;
+    uniforms.history_controls[1] = 1.0f / uniforms.history_controls[0];
+    uniforms.history_controls[2] = knob->history_rgba8 ? BTBH_GPU_TAAU_R9_RGBA8_DITHER : 0.0f;
+    uniforms.history_controls[3] = (float)(runtime->r9_frame % 4096u);
+    SDL_GPUTextureSamplerBinding samplers[4];
+    SDL_zeroa(samplers);
+    samplers[0].texture = inputs->color;
+    samplers[0].sampler = runtime->point_sampler;
+    samplers[1].texture = inputs->depth;
+    samplers[1].sampler = runtime->point_sampler;
+    samplers[2].texture = read;
+    samplers[2].sampler = runtime->linear_sampler;
+    samplers[3].texture = inputs->moving;
+    samplers[3].sampler = runtime->point_sampler;
+    const uint32_t sampler_count = moving ? 4u : 3u;
+    if (fragment != NULL) {
+        SDL_InsertGPUDebugLabel(command, "BTBH Round 9 TAAU Resolve (fragment)");
+        SDL_GPUColorTargetInfo target;
+        SDL_zero(target);
+        target.texture = written;
+        target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        target.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_PushGPUFragmentUniformData(command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
+        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &target, 1u, NULL);
+        if (pass == NULL) {
+            runtime->history_valid = false;
+            return NULL;
+        }
+        SDL_BindGPUGraphicsPipeline(pass, fragment);
+        SDL_BindGPUFragmentSamplers(pass, 0u, samplers, sampler_count);
+        SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+        SDL_EndGPURenderPass(pass);
+    } else {
+        SDL_InsertGPUDebugLabel(command, "BTBH Round 9 TAAU Resolve (compute)");
+        SDL_GPUStorageTextureReadWriteBinding storage;
+        SDL_zero(storage);
+        storage.texture = written;
+        SDL_PushGPUComputeUniformData(command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
+        SDL_GPUComputePass *pass = SDL_BeginGPUComputePass(command, &storage, 1u, NULL, 0u);
+        if (pass == NULL) {
+            runtime->history_valid = false;
+            return NULL;
+        }
+        SDL_BindGPUComputePipeline(pass, compute);
+        SDL_BindGPUComputeSamplers(pass, 0u, samplers, sampler_count);
+        SDL_DispatchGPUCompute(
+            pass,
+            btbh_gpu_fsr3_groups(inputs->output_width, BTBH_GPU_FSR3_TILE),
+            btbh_gpu_fsr3_groups(inputs->output_height, BTBH_GPU_FSR3_TILE),
+            1u
+        );
+        SDL_EndGPUComputePass(pass);
+    }
+    runtime->history_valid = true;
+    runtime->write_index ^= 1u;
+    runtime->r9_frame += 1u;
+    return written;
+}
+
 void btbh_gpu_taau_release(
     SDL_GPUDevice *device,
     BTBHGPUTAAURuntime *runtime
@@ -1477,6 +1735,23 @@ void btbh_gpu_taau_release(
         if (runtime->resolve[index] != NULL) {
             SDL_ReleaseGPUComputePipeline(device, runtime->resolve[index]);
             runtime->resolve[index] = NULL;
+        }
+    }
+    /* (DIAGNOSTIC Round 9: the knob's resolves.) */
+    for (uint32_t rgba8 = 0u; rgba8 < 2u; ++rgba8) {
+        for (uint32_t one_tap = 0u; one_tap < 2u; ++one_tap) {
+            for (uint32_t cross = 0u; cross < 2u; ++cross) {
+                for (uint32_t moving = 0u; moving < (uint32_t)BTBH_GPU_TAAU_MOVING_COUNT; ++moving) {
+                    if (runtime->r9_compute[rgba8][one_tap][cross][moving] != NULL) {
+                        SDL_ReleaseGPUComputePipeline(device, runtime->r9_compute[rgba8][one_tap][cross][moving]);
+                        runtime->r9_compute[rgba8][one_tap][cross][moving] = NULL;
+                    }
+                    if (runtime->r9_fragment[rgba8][one_tap][cross][moving] != NULL) {
+                        SDL_ReleaseGPUGraphicsPipeline(device, runtime->r9_fragment[rgba8][one_tap][cross][moving]);
+                        runtime->r9_fragment[rgba8][one_tap][cross][moving] = NULL;
+                    }
+                }
+            }
         }
     }
     btbh_gpu_taau_release_history(device, runtime);
