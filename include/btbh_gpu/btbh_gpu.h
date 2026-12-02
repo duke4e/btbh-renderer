@@ -2422,6 +2422,27 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
 #define BTBH_GPU_HAS_UPLOAD_STAGING_BUDGET 1
 /* The upload staging budget a Vulkan device starts with (since 0.13.0). */
 #define BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET (32u * 1024u * 1024u)
+/* Upload batching (since 0.26.1, for Be The Bullet Hell v2's start on Android; nothing to call). A load's uploads made
+   on the thread that made the device (models' primitives and BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS meshes, textures
+   made, loaded, as arrays or heightfields, custom meshes made with buffers of their own) are recorded into one command
+   buffer, the batch, instead of one each: on an Adreno 650 each command buffer cost about 5.6 ms (GPU memory the
+   kernel allocates), on an RTX 3070 Ti about 0.025 ms. An upload call that returns success has recorded its copy, not
+   yet submitted it. The batch is submitted after 512 uploads' ranges or half the staging budget's bytes (32 MiB of
+   upload buffers without a budget), and on that thread before any command buffer the renderer acquires or submits
+   after it (a frame's, a render into a target's, a read-back's, another upload's), at a frame's start, before a wait
+   for the GPU and at btbh_gpu_device_shutdown (from any thread). So everything the renderer submits later on that
+   thread runs after it, as each upload's own command buffer did. Updates (textures, meshes, instance buffers) and
+   uploads made on other threads still submit their own command buffer. A host that uses a resource uploaded on the
+   device's thread from another thread's GPU work, before the device's thread presents, acquires or waits again, must
+   turn the batch off (below).
+   A batch whose submit fails is logged once a process (SDL_Log, logcat on Android), and the next upload that would
+   join a batch on that device fails with "An earlier upload batch failed to submit, its <n> uploads lost: <SDL's
+   error>" in its report; later uploads batch again.
+   The environment variable BTBH_GPU_UPLOAD_BATCH=0, read when a device is made, turns it off for that device (0.26.0's
+   command buffer an upload). BTBH_GPU_LOG_UPLOADS=1 prints, at the first frame's start after a load's uploads and at
+   the device's shutdown, a line "BTBH_GPU_UPLOADS batch=on|off uploads= own_submits= batches= submits= arena=u/o
+   textures=u/o custom_meshes=u/o instance_buffers=u/o others=u/o flushes=... failed= lost=" (u/o: the uploads of each
+   kind since the last line, and those submitted in a command buffer of their own). */
 double btbh_gpu_monotonic_elapsed_seconds(void);
 BTBHGPUWindow *btbh_gpu_window_create(
     const BTBHGPUWindowDescriptor *descriptor,

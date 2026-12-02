@@ -1610,6 +1610,11 @@ static void btbh_gpu_hdr_recheck(BTBHGPUWindow *window) {
 }
 
 void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window) {
+    /* (Since 0.26.1: every present, and a scene prewarm, starts here, so the device thread's upload batch is submitted
+       here, before anything the frame makes again, records or waits for; btbh_gpu_internal.h.) */
+    if (window != NULL && window->device != NULL && window->device->gpu != NULL) {
+        btbh_gpu_upload_batch_frame_start(window->device->gpu);
+    }
     if (window == NULL || !window->claimed || window->device == NULL || window->device->gpu == NULL ||
         window->pending_command != NULL || window->pending_scene_ready) {
         return;

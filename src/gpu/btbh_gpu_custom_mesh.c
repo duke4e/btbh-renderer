@@ -34,7 +34,9 @@ static void btbh_gpu_custom_mesh_error(
    rest of the block would be lost), nor must a partial update's (the rest of the mesh would be). `into`: NULL to
    acquire and submit a command buffer of its own (as since 0.1.0); otherwise the copy pass is recorded into that one
    (a frame waiting for the canvas, the upload queue's ordering rules) and nothing is submitted. The data is staged
-   through the upload staging pool when the device has a budget and `into` is NULL (btbh_gpu_staging_acquire_into). */
+   through the upload staging pool when the device has a budget and `into` is NULL (btbh_gpu_staging_acquire_into).
+   `batch` (since 0.26.1, a mesh's creation; `into` NULL): into the device thread's upload batch instead of a command
+   buffer of its own (btbh_gpu_internal.h). */
 static bool btbh_gpu_custom_mesh_upload_buffers(
     SDL_GPUDevice *device,
     SDL_GPUBuffer *vertex_buffer,
@@ -47,6 +49,7 @@ static bool btbh_gpu_custom_mesh_upload_buffers(
     uint32_t index_byte_count,
     bool cycle,
     SDL_GPUCommandBuffer *into,
+    bool batch,
     BTBHGPUCustomMeshReport *report
 ) {
     SDL_GPUTransferBuffer *transfers[2] = { NULL, NULL };
@@ -73,10 +76,17 @@ static bool btbh_gpu_custom_mesh_upload_buffers(
         SDL_UnmapGPUTransferBuffer(device, transfers[part]);
     }
 
-    SDL_GPUCommandBuffer *command = into != NULL ? into : SDL_AcquireGPUCommandBuffer(device);
-    SDL_GPUCopyPass *copy = command != NULL
-        ? SDL_BeginGPUCopyPass(command)
-        : NULL;
+    SDL_GPUCommandBuffer *command = NULL;
+    SDL_GPUCopyPass *copy = NULL;
+    const uint64_t staged_total = (uint64_t)vertex_byte_count + index_byte_count;
+    const uint32_t staged_bytes = staged_total > UINT32_MAX ? UINT32_MAX : (uint32_t)staged_total;
+    const BTBHGPUUploadBatchUse use = batch && into == NULL
+        ? btbh_gpu_upload_batch_begin(device, staged_bytes, &copy)
+        : BTBH_GPU_UPLOAD_OWN;
+    if (use == BTBH_GPU_UPLOAD_OWN) {
+        command = into != NULL ? into : SDL_AcquireGPUCommandBuffer(device);
+        copy = command != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
+    }
     if (copy == NULL) {
         btbh_gpu_custom_mesh_error(
             report,
@@ -121,7 +131,14 @@ static bool btbh_gpu_custom_mesh_upload_buffers(
             cycle
         );
     }
+    if (use == BTBH_GPU_UPLOAD_BATCHED) {
+        btbh_gpu_upload_batch_add(device, BTBH_GPU_UPLOAD_KIND_CUSTOM_MESH, transfers, 2u, staged_bytes);
+        return true;
+    }
     SDL_EndGPUCopyPass(copy);
+    if (into == NULL) {
+        btbh_gpu_upload_count_own(BTBH_GPU_UPLOAD_KIND_CUSTOM_MESH);
+    }
     /* (Recorded into a frame, the transfer buffers are released now and freed by SDL once that frame has run.) */
     const bool submitted = btbh_gpu_staging_submit_into(device, command, into, transfers, 2u);
     if (!submitted) {
@@ -395,6 +412,7 @@ static bool btbh_gpu_custom_mesh_create_own_buffers(
             index_count * (uint32_t) sizeof(uint32_t),
             true,
             NULL,
+            true,
             report
         )
     ) {
@@ -1255,6 +1273,7 @@ BTBHGPUResult btbh_gpu_custom_mesh_update_ex(
                 index_byte_count,
                 false,
                 into,
+                false,
                 report
             )
         ) {
@@ -1330,6 +1349,7 @@ BTBHGPUResult btbh_gpu_custom_mesh_update_ex(
             index_byte_count,
             true,
             NULL,
+            false,
             report
         )
     ) {
@@ -1505,6 +1525,7 @@ BTBHGPUResult btbh_gpu_custom_mesh_update_range(
                 index_byte_count,
                 false,
                 into,
+                false,
                 report
             )
         ) {

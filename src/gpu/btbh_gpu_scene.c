@@ -3810,6 +3810,7 @@ static bool btbh_gpu_scene_ensure_brdf_lookup(
     destination.d = 1u;
     SDL_UploadToGPUTexture(copy, &upload, &destination, false);
     SDL_EndGPUCopyPass(copy);
+    btbh_gpu_upload_count_own(BTBH_GPU_UPLOAD_KIND_OTHER);
     const bool submitted = SDL_SubmitGPUCommandBuffer(command);
     SDL_ReleaseGPUTransferBuffer(device, transfer);
     if (!submitted) {
@@ -19827,7 +19828,9 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
        that presents, or in a wait. A load's uploads emptied the pool, so the first frame after it drew with a new, empty
        cache and made a descriptor pool for each layout it bound, 15 for a scene: about 0.5 ms, and 24 ms once when the
        driver stalled in one. The wait gives every cache back, those the frames filled on top. Without such submissions
-       nothing waits. */
+       nothing waits. (Since 0.26.1 the device thread's upload batch is submitted first, so that an open one counts
+       and its command buffer's cache comes back too.) */
+    btbh_gpu_upload_batch_flush(window->device->gpu, BTBH_GPU_UPLOAD_FLUSH_WAIT);
     if (btbh_gpu_unpresented_submit_count() > 0u) {
         const char *driver = SDL_GetGPUDeviceDriver(window->device->gpu);
         if (driver != NULL && strcmp(driver, "vulkan") == 0) {

@@ -3059,6 +3059,7 @@ static void sdf_gpu_upload_mask(BTBHGPUSdfTerrain *t) {
     }
     SDL_UnmapGPUTransferBuffer(device, transfer);
     SDL_EndGPUCopyPass(copy);
+    btbh_gpu_upload_count_own(BTBH_GPU_UPLOAD_KIND_OTHER);
     (void)btbh_gpu_staging_submit(device, command, transfer);
     t->mask_upload_all = 0u;
     memset(t->mask_tile_dirty, 0, tiles);

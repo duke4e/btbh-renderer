@@ -265,6 +265,8 @@ BTBHGPUDevice *btbh_gpu_device_create(
 
     report->error_stage = BTBH_GPU_ERROR_STAGE_NONE;
     btbh_gpu_staging_start(device, descriptor->backend);
+    /* (Since 0.26.1: this thread's uploads are batched, btbh_gpu_internal.h.) */
+    btbh_gpu_upload_batch_start(device->gpu);
     return device;
 }
 
@@ -274,6 +276,8 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
     }
     device->shutdown = true;
     if (device->gpu != NULL) {
+        /* (0.26.1: the upload batch is submitted first, before the pool's wait for the GPU.) */
+        btbh_gpu_upload_batch_stop(device->gpu);
         btbh_gpu_staging_release_device(device->gpu);
         /* (0.23.0: a test's slot-8 hook made on this device, btbh_gpu_scene_set_shadow_compare_test.) */
         btbh_gpu_scene_release_shadow_compare_test(device->gpu);
@@ -1621,15 +1625,493 @@ void btbh_gpu_staging_abandon(SDL_GPUDevice *device, SDL_GPUTransferBuffer *tran
 /* ---- Submissions since the last presented frame (since 0.13.0) ---- */
 
 static SDL_AtomicInt btbh_gpu_unpresented_submits;
+/* Every submit the core made (since 0.26.1, BTBHGPUUploadStats.submits). */
+static SDL_AtomicInt btbh_gpu_all_submits;
 
-bool btbh_gpu_submit_counted(SDL_GPUCommandBuffer *command) {
+/* The counted submits without the upload batch's flush (the batch's own submit). */
+static bool btbh_gpu_submit_counted_unbatched(SDL_GPUCommandBuffer *command) {
     (void)SDL_AddAtomicInt(&btbh_gpu_unpresented_submits, 1);
+    (void)SDL_AddAtomicInt(&btbh_gpu_all_submits, 1);
     return (SDL_SubmitGPUCommandBuffer)(command);
 }
 
-SDL_GPUFence *btbh_gpu_submit_counted_and_acquire_fence(SDL_GPUCommandBuffer *command) {
+static SDL_GPUFence *btbh_gpu_submit_counted_and_acquire_fence_unbatched(SDL_GPUCommandBuffer *command) {
     (void)SDL_AddAtomicInt(&btbh_gpu_unpresented_submits, 1);
+    (void)SDL_AddAtomicInt(&btbh_gpu_all_submits, 1);
     return (SDL_SubmitGPUCommandBufferAndAcquireFence)(command);
+}
+
+/* ---- Upload batching (since 0.26.1, btbh_gpu_internal.h) ---- */
+
+/* The devices that can batch at once (the renderer runs one); a device past them doesn't batch. */
+#define BTBH_GPU_UPLOAD_BATCH_DEVICES 4u
+
+typedef struct BTBHGPUUploadBatch {
+    SDL_GPUDevice *device;          /* NULL: a free slot */
+    SDL_ThreadID home;              /* the thread that made the device: the only one that batches */
+    bool enabled;                   /* BTBH_GPU_UPLOAD_BATCH isn't "0" (read when the device was made) */
+    /* The rest is touched only on the home thread (and at the device's shutdown). */
+    SDL_GPUCommandBuffer *command;  /* the open batch (NULL: none) */
+    SDL_GPUCopyPass *copy;          /* its copy pass, while one is open */
+    uint32_t copies;                /* the ranges recorded */
+    uint32_t staged_bytes;          /* their staging, each upload's rounded up to the pool's alignment */
+    uint32_t chunk_ranges[BTBH_GPU_STAGING_CHUNKS]; /* the pool's ranges in it, by chunk (each still lent) */
+    bool failed;                    /* a batch's submit failed: the next batched upload fails with `failure` */
+    bool test_fail_next;            /* btbh_gpu_upload_batch_test_fail_next_submit */
+    char failure[256];
+} BTBHGPUUploadBatch;
+
+/* The slots' device, home and enabled, and the counts. */
+static SDL_SpinLock btbh_gpu_upload_lock;
+static BTBHGPUUploadBatch btbh_gpu_upload_batches[BTBH_GPU_UPLOAD_BATCH_DEVICES];
+/* Batches open on any device: at 0 the wrappers return at once (one atomic load). */
+static SDL_AtomicInt btbh_gpu_upload_batches_open;
+static BTBHGPUUploadStats btbh_gpu_upload_totals;
+/* The totals when the last BTBH_GPU_UPLOADS line was printed. */
+static BTBHGPUUploadStats btbh_gpu_upload_printed;
+static SDL_AtomicInt btbh_gpu_upload_failure_said;
+static int btbh_gpu_upload_log_environment = -1;
+
+static bool btbh_gpu_upload_log_enabled(void) {
+    if (btbh_gpu_upload_log_environment < 0) {
+        const char *value = SDL_getenv("BTBH_GPU_LOG_UPLOADS");
+        btbh_gpu_upload_log_environment = value != NULL && SDL_strcmp(value, "1") == 0 ? 1 : 0;
+    }
+    return btbh_gpu_upload_log_environment == 1;
+}
+
+static uint32_t btbh_gpu_upload_round(uint32_t bytes) {
+    const uint64_t rounded = ((uint64_t)bytes + BTBH_GPU_STAGING_ALIGNMENT - 1u) &
+        ~(uint64_t)(BTBH_GPU_STAGING_ALIGNMENT - 1u);
+    return rounded > UINT32_MAX ? UINT32_MAX : (uint32_t)rounded;
+}
+
+/* The staging a batch holds at most: half the pool's budget, so that the other half serves the uploads meanwhile;
+   without a pool on the device, BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET's bytes of upload buffers of their own. */
+static uint32_t btbh_gpu_upload_batch_cap(SDL_GPUDevice *device) {
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    const uint32_t budget = device == btbh_gpu_staging_device ? btbh_gpu_staging_budget : 0u;
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    if (budget == 0u) {
+        return (uint32_t)BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET;
+    }
+    return SDL_max(budget / 2u, BTBH_GPU_STAGING_ALIGNMENT);
+}
+
+/* The calling thread's batch slot for `device`, or NULL (another thread's device, batching off, no slot). */
+static BTBHGPUUploadBatch *btbh_gpu_upload_batch_of_thread(SDL_GPUDevice *device) {
+    if (device == NULL) {
+        return NULL;
+    }
+    const SDL_ThreadID thread = SDL_GetCurrentThreadID();
+    BTBHGPUUploadBatch *found = NULL;
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    for (uint32_t index = 0u; index < BTBH_GPU_UPLOAD_BATCH_DEVICES && found == NULL; ++index) {
+        BTBHGPUUploadBatch *batch = &btbh_gpu_upload_batches[index];
+        if (batch->device == device && batch->enabled && batch->home == thread) {
+            found = batch;
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+    return found;
+}
+
+/* btbh_gpu_staging_submit_into for a batch: submits `command` and hands back the pool's ranges it holds (`ranges`, by
+   chunk); `cancel` cancels it instead, as a failed submit (the test hook). False when it failed. */
+static bool btbh_gpu_staging_submit_batch(
+    SDL_GPUDevice *device,
+    SDL_GPUCommandBuffer *command,
+    const uint32_t *ranges,
+    bool cancel
+) {
+    bool pooled = false;
+    for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+        pooled = pooled || ranges[index] > 0u;
+    }
+    SDL_GPUFence *fence = NULL;
+    bool submitted = false;
+    if (cancel) {
+        (void)SDL_CancelGPUCommandBuffer(command);
+        SDL_SetError("%s", "The upload batch was cancelled (btbh_gpu_upload_batch_test_fail_next_submit)");
+    } else if (pooled) {
+        fence = btbh_gpu_submit_counted_and_acquire_fence_unbatched(command);
+        submitted = fence != NULL;
+    } else {
+        submitted = btbh_gpu_submit_counted_unbatched(command);
+    }
+    if (!pooled) {
+        return submitted;
+    }
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+        /* (A chunk with ranges lent is never dropped, so it is still the one they came from.) */
+        if (ranges[index] > 0u && btbh_gpu_staging_chunks[index].transfer != NULL) {
+            btbh_gpu_staging_chunks[index].lent -= ranges[index];
+        }
+    }
+    if (!submitted) {
+        /* (As a failed upload's: its chunks aren't trusted again.) */
+        for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+            BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
+            if (ranges[index] == 0u || chunk->transfer == NULL) {
+                continue;
+            }
+            if (chunk->lent == 0u) {
+                btbh_gpu_staging_drop(index);
+            } else {
+                chunk->cursor = chunk->size;
+                chunk->last_serial = UINT64_MAX;
+            }
+        }
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        return false;
+    }
+    if (btbh_gpu_staging_fence_count == btbh_gpu_staging_fence_capacity) {
+        const uint32_t capacity = btbh_gpu_staging_fence_capacity == 0u ? 64u : btbh_gpu_staging_fence_capacity * 2u;
+        BTBHGPUStagingFence *fences =
+            SDL_realloc(btbh_gpu_staging_fences, capacity * sizeof(*btbh_gpu_staging_fences));
+        if (fences == NULL) {
+            /* (Out of memory: this batch is waited for instead; its chunks' last serials stay finished ones.) */
+            SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+            (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+            SDL_ReleaseGPUFence(device, fence);
+            return true;
+        }
+        btbh_gpu_staging_fences = fences;
+        btbh_gpu_staging_fence_capacity = capacity;
+    }
+    btbh_gpu_staging_submitted_serial += 1u;
+    btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].fence = fence;
+    btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].serial = btbh_gpu_staging_submitted_serial;
+    btbh_gpu_staging_fence_count += 1u;
+    for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+        if (ranges[index] > 0u) {
+            btbh_gpu_staging_chunks[index].last_serial = btbh_gpu_staging_submitted_serial;
+        }
+    }
+    btbh_gpu_staging_poll();
+    btbh_gpu_staging_trim(btbh_gpu_staging_budget);
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    return true;
+}
+
+/* Submits `batch`'s open command buffer (its copy pass ended) and hands its ranges back. (Its home thread, or the
+   device's shutdown.) */
+static void btbh_gpu_upload_batch_submit(BTBHGPUUploadBatch *batch, BTBHGPUUploadFlush reason) {
+    SDL_GPUCommandBuffer *command = batch->command;
+    if (command == NULL) {
+        return;
+    }
+    if (batch->copy != NULL) {
+        SDL_EndGPUCopyPass(batch->copy);
+        batch->copy = NULL;
+    }
+    batch->command = NULL;
+    (void)SDL_AddAtomicInt(&btbh_gpu_upload_batches_open, -1);
+    uint32_t ranges[BTBH_GPU_STAGING_CHUNKS];
+    SDL_memcpy(ranges, batch->chunk_ranges, sizeof(ranges));
+    SDL_zeroa(batch->chunk_ranges);
+    const uint32_t copies = batch->copies;
+    batch->copies = 0u;
+    batch->staged_bytes = 0u;
+    const bool cancel = batch->test_fail_next;
+    batch->test_fail_next = false;
+    const bool submitted = btbh_gpu_staging_submit_batch(batch->device, command, ranges, cancel);
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    btbh_gpu_upload_totals.batches += 1u;
+    btbh_gpu_upload_totals.flushes[reason] += 1u;
+    btbh_gpu_upload_totals.largest_batch = SDL_max(btbh_gpu_upload_totals.largest_batch, copies);
+    if (!submitted) {
+        btbh_gpu_upload_totals.failed_batches += 1u;
+        btbh_gpu_upload_totals.lost_uploads += copies;
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+    if (!submitted) {
+        const char *error = SDL_GetError();
+        (void)snprintf(
+            batch->failure,
+            sizeof(batch->failure),
+            "An earlier upload batch failed to submit, its %u uploads lost: %s",
+            (unsigned)copies,
+            error != NULL && error[0] != '\0' ? error : "SDL set no error"
+        );
+        batch->failed = true;
+        if (SDL_CompareAndSwapAtomicInt(&btbh_gpu_upload_failure_said, 0, 1)) {
+            SDL_Log("BTBH_GPU_UPLOADS: %s (said once a process; BTBH_GPU_LOG_UPLOADS=1 counts them)", batch->failure);
+        }
+    }
+}
+
+/* Prints the counts since the last line, after a load (an upload of a batched kind since then, batched or not) or,
+   with `force`, after any upload. (BTBH_GPU_LOG_UPLOADS=1.) */
+static void btbh_gpu_upload_print(SDL_GPUDevice *device, bool force) {
+    if (!btbh_gpu_upload_log_enabled()) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    BTBHGPUUploadStats delta = btbh_gpu_upload_totals;
+    const BTBHGPUUploadStats *before = &btbh_gpu_upload_printed;
+    uint64_t uploads = 0u;
+    uint64_t own = 0u;
+    for (uint32_t kind = 0u; kind < (uint32_t)BTBH_GPU_UPLOAD_KIND_COUNT; ++kind) {
+        delta.uploads[kind] -= before->uploads[kind];
+        delta.own_submits[kind] -= before->own_submits[kind];
+        uploads += delta.uploads[kind];
+        own += delta.own_submits[kind];
+    }
+    for (uint32_t reason = 0u; reason < (uint32_t)BTBH_GPU_UPLOAD_FLUSH_REASON_COUNT; ++reason) {
+        delta.flushes[reason] -= before->flushes[reason];
+    }
+    delta.batches -= before->batches;
+    delta.failed_batches -= before->failed_batches;
+    delta.lost_uploads -= before->lost_uploads;
+    const uint64_t loads = delta.uploads[BTBH_GPU_UPLOAD_KIND_ARENA] + delta.uploads[BTBH_GPU_UPLOAD_KIND_TEXTURE] +
+        delta.uploads[BTBH_GPU_UPLOAD_KIND_CUSTOM_MESH];
+    if (loads == 0u && !(force && (uploads > 0u || delta.batches > 0u))) {
+        SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+        return;
+    }
+    btbh_gpu_upload_totals.submits = (uint64_t)(uint32_t)SDL_GetAtomicInt(&btbh_gpu_all_submits);
+    delta.submits = btbh_gpu_upload_totals.submits - before->submits;
+    btbh_gpu_upload_printed = btbh_gpu_upload_totals;
+    bool enabled = false;
+    for (uint32_t index = 0u; index < BTBH_GPU_UPLOAD_BATCH_DEVICES; ++index) {
+        if (btbh_gpu_upload_batches[index].device == device) {
+            enabled = btbh_gpu_upload_batches[index].enabled;
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+    const uint64_t *u = delta.uploads;
+    const uint64_t *o = delta.own_submits;
+    const uint64_t *f = delta.flushes;
+    SDL_Log(
+        "BTBH_GPU_UPLOADS batch=%s uploads=%llu own_submits=%llu batches=%llu submits=%llu "
+        "arena=%llu/%llu textures=%llu/%llu custom_meshes=%llu/%llu instance_buffers=%llu/%llu others=%llu/%llu "
+        "flushes=count:%llu,bytes:%llu,acquire:%llu,submit:%llu,readback:%llu,frame:%llu,wait:%llu,release:%llu "
+        "failed=%llu lost=%llu",
+        enabled ? "on" : "off",
+        (unsigned long long)uploads,
+        (unsigned long long)own,
+        (unsigned long long)delta.batches,
+        (unsigned long long)delta.submits,
+        (unsigned long long)u[BTBH_GPU_UPLOAD_KIND_ARENA], (unsigned long long)o[BTBH_GPU_UPLOAD_KIND_ARENA],
+        (unsigned long long)u[BTBH_GPU_UPLOAD_KIND_TEXTURE], (unsigned long long)o[BTBH_GPU_UPLOAD_KIND_TEXTURE],
+        (unsigned long long)u[BTBH_GPU_UPLOAD_KIND_CUSTOM_MESH], (unsigned long long)o[BTBH_GPU_UPLOAD_KIND_CUSTOM_MESH],
+        (unsigned long long)u[BTBH_GPU_UPLOAD_KIND_INSTANCE_BUFFER],
+        (unsigned long long)o[BTBH_GPU_UPLOAD_KIND_INSTANCE_BUFFER],
+        (unsigned long long)u[BTBH_GPU_UPLOAD_KIND_OTHER], (unsigned long long)o[BTBH_GPU_UPLOAD_KIND_OTHER],
+        (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_COUNT], (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_BYTES],
+        (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_ACQUIRE], (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_SUBMIT],
+        (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_READBACK], (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_FRAME],
+        (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_WAIT], (unsigned long long)f[BTBH_GPU_UPLOAD_FLUSH_RELEASE],
+        (unsigned long long)delta.failed_batches,
+        (unsigned long long)delta.lost_uploads
+    );
+}
+
+void btbh_gpu_upload_batch_start(SDL_GPUDevice *device) {
+    if (device == NULL) {
+        return;
+    }
+    const char *value = SDL_getenv("BTBH_GPU_UPLOAD_BATCH");
+    const bool enabled = value == NULL || SDL_strcmp(value, "0") != 0;
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    for (uint32_t index = 0u; index < BTBH_GPU_UPLOAD_BATCH_DEVICES; ++index) {
+        BTBHGPUUploadBatch *batch = &btbh_gpu_upload_batches[index];
+        if (batch->device == NULL) {
+            SDL_zerop(batch);
+            batch->device = device;
+            batch->home = SDL_GetCurrentThreadID();
+            batch->enabled = enabled;
+            break;
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+}
+
+void btbh_gpu_upload_batch_stop(SDL_GPUDevice *device) {
+    if (device == NULL) {
+        return;
+    }
+    BTBHGPUUploadBatch *found = NULL;
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    for (uint32_t index = 0u; index < BTBH_GPU_UPLOAD_BATCH_DEVICES && found == NULL; ++index) {
+        if (btbh_gpu_upload_batches[index].device == device) {
+            found = &btbh_gpu_upload_batches[index];
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+    if (found == NULL) {
+        return;
+    }
+    /* (From any thread: the device is going, so no other command buffer of its thread can still be recorded. What
+       the batch copied finishes before the staging pool lets go of its chunks: its wait for the GPU.) */
+    btbh_gpu_upload_batch_submit(found, BTBH_GPU_UPLOAD_FLUSH_RELEASE);
+    btbh_gpu_upload_print(device, true);
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    SDL_zerop(found);
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+}
+
+BTBHGPUUploadBatchUse btbh_gpu_upload_batch_begin(SDL_GPUDevice *device, uint32_t staged_bytes, SDL_GPUCopyPass **copy) {
+    *copy = NULL;
+    BTBHGPUUploadBatch *batch = btbh_gpu_upload_batch_of_thread(device);
+    if (batch == NULL) {
+        return BTBH_GPU_UPLOAD_OWN;
+    }
+    const uint32_t bytes = btbh_gpu_upload_round(staged_bytes);
+    if (batch->command != NULL && batch->copies > 0u &&
+        (uint64_t)batch->staged_bytes + bytes > (uint64_t)btbh_gpu_upload_batch_cap(device)) {
+        btbh_gpu_upload_batch_submit(batch, BTBH_GPU_UPLOAD_FLUSH_BYTES);
+    }
+    if (batch->failed) {
+        /* (The failure is said once, by the upload after it: later ones batch again.) */
+        batch->failed = false;
+        SDL_SetError("%s", batch->failure);
+        return BTBH_GPU_UPLOAD_BATCH_FAILED;
+    }
+    if (batch->command == NULL) {
+        batch->command = (SDL_AcquireGPUCommandBuffer)(device);
+        if (batch->command == NULL) {
+            return BTBH_GPU_UPLOAD_BATCH_FAILED;
+        }
+        (void)SDL_AddAtomicInt(&btbh_gpu_upload_batches_open, 1);
+    }
+    if (batch->copy == NULL) {
+        batch->copy = SDL_BeginGPUCopyPass(batch->command);
+        if (batch->copy == NULL) {
+            return BTBH_GPU_UPLOAD_BATCH_FAILED;
+        }
+    }
+    *copy = batch->copy;
+    return BTBH_GPU_UPLOAD_BATCHED;
+}
+
+SDL_GPUCommandBuffer *btbh_gpu_upload_batch_blit_command(SDL_GPUDevice *device) {
+    BTBHGPUUploadBatch *batch = btbh_gpu_upload_batch_of_thread(device);
+    if (batch == NULL || batch->command == NULL) {
+        return NULL;
+    }
+    if (batch->copy != NULL) {
+        SDL_EndGPUCopyPass(batch->copy);
+        batch->copy = NULL;
+    }
+    return batch->command;
+}
+
+void btbh_gpu_upload_batch_add(
+    SDL_GPUDevice *device,
+    BTBHGPUUploadKind kind,
+    SDL_GPUTransferBuffer *const *transfers,
+    uint32_t transfer_count,
+    uint32_t staged_bytes
+) {
+    BTBHGPUUploadBatch *batch = btbh_gpu_upload_batch_of_thread(device);
+    for (uint32_t index = 0u; index < transfer_count; ++index) {
+        if (transfers[index] == NULL) {
+            continue;
+        }
+        SDL_LockSpinlock(&btbh_gpu_staging_lock);
+        const uint32_t chunk = btbh_gpu_staging_lending_chunk(device, transfers[index]);
+        if (chunk != BTBH_GPU_STAGING_CHUNKS && batch != NULL) {
+            /* (The range stays lent until the batch is submitted, so its chunk neither starts again nor goes.) */
+            batch->chunk_ranges[chunk] += 1u;
+        }
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        if (chunk == BTBH_GPU_STAGING_CHUNKS) {
+            /* (An upload buffer of its own: released now, freed by SDL once the batch has run.) */
+            SDL_ReleaseGPUTransferBuffer(device, transfers[index]);
+        }
+        if (batch != NULL) {
+            batch->copies += 1u;
+        }
+    }
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    btbh_gpu_upload_totals.uploads[kind] += 1u;
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+    if (batch == NULL || batch->command == NULL) {
+        return;
+    }
+    const uint64_t bytes = (uint64_t)batch->staged_bytes + btbh_gpu_upload_round(staged_bytes);
+    batch->staged_bytes = bytes > UINT32_MAX ? UINT32_MAX : (uint32_t)bytes;
+    if (batch->copies >= BTBH_GPU_UPLOAD_BATCH_COPIES) {
+        btbh_gpu_upload_batch_submit(batch, BTBH_GPU_UPLOAD_FLUSH_COUNT);
+    } else if (batch->staged_bytes >= btbh_gpu_upload_batch_cap(device)) {
+        btbh_gpu_upload_batch_submit(batch, BTBH_GPU_UPLOAD_FLUSH_BYTES);
+    }
+}
+
+void btbh_gpu_upload_batch_flush(SDL_GPUDevice *device, BTBHGPUUploadFlush reason) {
+    if (SDL_GetAtomicInt(&btbh_gpu_upload_batches_open) <= 0) {
+        return;
+    }
+    const SDL_ThreadID thread = SDL_GetCurrentThreadID();
+    for (uint32_t index = 0u; index < BTBH_GPU_UPLOAD_BATCH_DEVICES; ++index) {
+        BTBHGPUUploadBatch *batch = &btbh_gpu_upload_batches[index];
+        SDL_LockSpinlock(&btbh_gpu_upload_lock);
+        const bool mine = batch->device != NULL && batch->home == thread && (device == NULL || batch->device == device);
+        SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+        /* (Another thread's batch is left alone: SDL submits a command buffer only on the thread that acquired it.) */
+        if (mine && batch->command != NULL) {
+            btbh_gpu_upload_batch_submit(batch, reason);
+        }
+    }
+}
+
+void btbh_gpu_upload_batch_frame_start(SDL_GPUDevice *device) {
+    btbh_gpu_upload_batch_flush(device, BTBH_GPU_UPLOAD_FLUSH_FRAME);
+    btbh_gpu_upload_print(device, false);
+}
+
+void btbh_gpu_upload_count_own(BTBHGPUUploadKind kind) {
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    btbh_gpu_upload_totals.uploads[kind] += 1u;
+    btbh_gpu_upload_totals.own_submits[kind] += 1u;
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+}
+
+void btbh_gpu_upload_stats(BTBHGPUUploadStats *stats) {
+    if (stats == NULL) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_upload_lock);
+    btbh_gpu_upload_totals.submits = (uint64_t)(uint32_t)SDL_GetAtomicInt(&btbh_gpu_all_submits);
+    *stats = btbh_gpu_upload_totals;
+    SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
+}
+
+bool btbh_gpu_upload_batch_test_open(SDL_GPUDevice *device) {
+    const BTBHGPUUploadBatch *batch = btbh_gpu_upload_batch_of_thread(device);
+    return batch != NULL && batch->command != NULL;
+}
+
+void btbh_gpu_upload_batch_test_fail_next_submit(SDL_GPUDevice *device) {
+    BTBHGPUUploadBatch *batch = btbh_gpu_upload_batch_of_thread(device);
+    if (batch != NULL) {
+        batch->test_fail_next = true;
+    }
+}
+
+SDL_GPUCommandBuffer *btbh_gpu_acquire_command_buffer(SDL_GPUDevice *device) {
+    btbh_gpu_upload_batch_flush(device, BTBH_GPU_UPLOAD_FLUSH_ACQUIRE);
+    return (SDL_AcquireGPUCommandBuffer)(device);
+}
+
+bool btbh_gpu_wait_for_idle(SDL_GPUDevice *device) {
+    btbh_gpu_upload_batch_flush(device, BTBH_GPU_UPLOAD_FLUSH_WAIT);
+    return (SDL_WaitForGPUIdle)(device);
+}
+
+bool btbh_gpu_submit_counted(SDL_GPUCommandBuffer *command) {
+    /* (Any device's batch on this thread: SDL doesn't say which device a command buffer is of. The batch's own submit
+       comes through btbh_gpu_submit_counted_unbatched.) */
+    btbh_gpu_upload_batch_flush(NULL, BTBH_GPU_UPLOAD_FLUSH_SUBMIT);
+    return btbh_gpu_submit_counted_unbatched(command);
+}
+
+SDL_GPUFence *btbh_gpu_submit_counted_and_acquire_fence(SDL_GPUCommandBuffer *command) {
+    btbh_gpu_upload_batch_flush(NULL, BTBH_GPU_UPLOAD_FLUSH_SUBMIT);
+    return btbh_gpu_submit_counted_and_acquire_fence_unbatched(command);
 }
 
 void btbh_gpu_note_command_buffers_settled(void) {
