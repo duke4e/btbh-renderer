@@ -35,8 +35,8 @@ the release's guards:
 - Windows: v2's 1,604 tests and its UI tour's 146 shots, unchanged.
 
 Still to run after v2 pins this tag: the Xiaomi's recents and power rounds by hand. `BTBH_GPU_GAMEPAD_TYPE_STEAM` (12)
-is untested on hardware: v2's owner has no Steam Controller, so v2 reads its own pad's log instead, to check that SDL
-3.4.22 still reads that pad and its type.
+is untested on hardware: v2's owner has no Steam Controller. The owner's own pad works with 3.4.22 on the Steam Machine
+under Proton (several sessions, the game's controls and the menus; its type line wasn't kept).
 
 ### SDL 3.4.22
 
