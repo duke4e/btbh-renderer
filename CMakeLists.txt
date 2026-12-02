@@ -1815,6 +1815,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_prewarm_r10_smoke COMMAND btbh_gpu_prewarm_r10_smoke)
         set_tests_properties(btbh_gpu_prewarm_r10_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Round 11 (diagnostic build, branch diag/start-bodies-round11): the load calls' time breakdown
+        # (BTBH_GPU_DIAG_LOAD_TIMES), the parallel decode (BTBH_GPU_DIAG_DECODE_THREADS, _PREFETCH) and the ORM pair's
+        # single decode (BTBH_GPU_DIAG_DECODE_PAIR): every configuration gives the unset run's textures (every level read
+        # back), sharing and failure messages, the share cache spans calls; hidden windows. BTBH_R11_MODE=bench and
+        # texels run Be The Bullet Hell v2's BodyLibrary::load calls from a list.
+        add_executable(btbh_gpu_bodies_r11_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_bodies_r11_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_bodies_r11_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_bodies_r11_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_bodies_r11_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_bodies_r11_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_bodies_r11_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(NAME btbh_gpu_bodies_r11_smoke COMMAND btbh_gpu_bodies_r11_smoke)
+        set_tests_properties(btbh_gpu_bodies_r11_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # The lean look (RFC 0022 phase 2, since 0.25.0): the surface detail's bake (once a device, shared by every
         # runtime, its line once a process, a lean prewarm's, none without the bit, a missing bake shader, a stale lean
         # file), and in each lean file the L2 ambient, the L1 reflection, the wetness and the bake up close against the
