@@ -219,8 +219,33 @@ typedef enum BTBHGPUTAAUMoving {
     BTBH_GPU_TAAU_MOVING_VELOCITY = 1,
     /* The moving pass marks where a draw moves of its own (R8); the resolve drops the history there. */
     BTBH_GPU_TAAU_MOVING_MASK = 2,
-    BTBH_GPU_TAAU_MOVING_COUNT = 3
+    /* DIAGNOSTIC Round 9b: no moving pass. The CPU projects the bounds of the draws moving of their own into up to
+       BTBH_GPU_TAAU_R9_BOXES screen rectangles and depth ranges in the resolve's block; the resolve drops the history
+       where a pixel lies in a rectangle and its depth in that box's range. */
+    BTBH_GPU_TAAU_MOVING_BOX = 3,
+    /* DIAGNOSTIC Round 9b: the moving pass as the mask's, but only the draws the CPU finds moving of their own, drawn
+       without their previous pose (temporal_controls.w 0) by a fragment shader that reads nothing: every texel they
+       cover is marked; the resolve reads it as the mask. */
+    BTBH_GPU_TAAU_MOVING_SILHOUETTE = 4,
+    BTBH_GPU_TAAU_MOVING_COUNT = 5
 } BTBHGPUTAAUMoving;
+
+/* DIAGNOSTIC Round 9b: the resolve's moving variants (none, velocity, mask, box: silhouette reads its mask as the mask's),
+   the boxes its block holds at most (TAAU_BOXES in production_taau_r9.hlsli) and their floats (rectangle, depth range
+   and two unused, a box). */
+#define BTBH_GPU_TAAU_R9_RESOLVE_MOVING 4u
+#define BTBH_GPU_TAAU_R9_BOXES 16u
+#define BTBH_GPU_TAAU_R9_BOX_FLOATS 8u
+
+/* DIAGNOSTIC Round 9b: which of the moving draws the moving pass (or the boxes) takes: all; the skinned ones; the
+   transient batches' instances (the static vertex shaders); the moving pass's heaviest draw alone (its indices, or
+   vertices, times its instances: a kaiju among an army of small bodies), for a moving pass only. */
+typedef enum BTBHGPUTAAUMovingDraws {
+    BTBH_GPU_TAAU_MOVING_DRAWS_ALL = 0,
+    BTBH_GPU_TAAU_MOVING_DRAWS_SKINNED = 1,
+    BTBH_GPU_TAAU_MOVING_DRAWS_TRANSIENT = 2,
+    BTBH_GPU_TAAU_MOVING_DRAWS_LARGEST = 3
+} BTBHGPUTAAUMovingDraws;
 
 typedef struct BTBHGPUTAAUKnob {
     /* Anything not Round 8's: the frame runs Round 9's paths (false: Round 8's taau_depth as it was). */
@@ -239,6 +264,11 @@ typedef struct BTBHGPUTAAUKnob {
     bool sharpen;
     /* BTBHGPUTAAUMoving. */
     uint8_t moving;
+    /* DIAGNOSTIC Round 9b: output=direct (no output pass: with sharpen=none the fragment resolve writes the frame's
+       composite as its second target; for size=render with RCAS, RCAS reads the render-size history bilinearly). */
+    bool direct;
+    /* DIAGNOSTIC Round 9b: BTBHGPUTAAUMovingDraws. */
+    uint8_t moving_draws;
 } BTBHGPUTAAUKnob;
 
 typedef struct BTBHGPUTAAURuntime {
@@ -258,9 +288,11 @@ typedef struct BTBHGPUTAAURuntime {
        [0][0][0][0] is resolve[0], never made here), and its fragment resolves by the same keys, made by the scene with
        production_post.vert for the history's format (btbh_gpu_scene's, released here). The history's format and use
        while Round 9 made it (0: Round 8's), the frames it resolved (the dither's seed), and whether a Round 9 failure was
-       said. */
-    SDL_GPUComputePipeline *r9_compute[2][2][2][BTBH_GPU_TAAU_MOVING_COUNT];
-    SDL_GPUGraphicsPipeline *r9_fragment[2][2][2][BTBH_GPU_TAAU_MOVING_COUNT];
+       said. (Round 9b: by the resolve's moving variant, btbh_gpu_taau_r9_resolve_moving; the fragment ones also by
+       output=direct, whose second target is r9_direct_format, the frame's format they were made for.) */
+    SDL_GPUComputePipeline *r9_compute[2][2][2][BTBH_GPU_TAAU_R9_RESOLVE_MOVING];
+    SDL_GPUGraphicsPipeline *r9_fragment[2][2][2][BTBH_GPU_TAAU_R9_RESOLVE_MOVING][2];
+    SDL_GPUTextureFormat r9_direct_format;
     SDL_GPUTextureFormat r9_history_format;
     SDL_GPUTextureUsageFlags r9_history_usage;
     uint32_t r9_frame;
@@ -286,6 +318,11 @@ typedef struct BTBHGPUTAAUInputs {
     bool reset;
     /* DIAGNOSTIC Round 9: the moving pass's target at the render size (velocity or mask; NULL without one). */
     SDL_GPUTexture *moving;
+    /* DIAGNOSTIC Round 9b: output=direct's second target, the frame's composite at the history's size (NULL without
+       it); moving=box's boxes, BTBH_GPU_TAAU_R9_BOX_FLOATS floats each. */
+    SDL_GPUTexture *composite;
+    const float *boxes;
+    uint32_t box_count;
 } BTBHGPUTAAUInputs;
 
 /* Loads the resolve's pipeline (the motion-vector one with `motion_vectors`) and sizes the history. False with the
@@ -317,6 +354,14 @@ void btbh_gpu_taau_r9_resolve_name(const BTBHGPUTAAUKnob *knob, char *name, size
 
 /* DIAGNOSTIC Round 9: the knob's history format (RGBA8 or RGBA16F). */
 SDL_GPUTextureFormat btbh_gpu_taau_r9_history_format(const BTBHGPUTAAUKnob *knob);
+
+/* DIAGNOSTIC Round 9b: the resolve's moving variant of the knob (0 none, 1 velocity, 2 mask (mask and silhouette), 3
+   box). */
+uint32_t btbh_gpu_taau_r9_resolve_moving(const BTBHGPUTAAUKnob *knob);
+
+/* DIAGNOSTIC Round 9b: whether the knob's fragment resolve writes the frame's composite too (output=direct with
+   sharpen=none: a second target). */
+bool btbh_gpu_taau_r9_resolve_direct(const BTBHGPUTAAUKnob *knob);
 
 /* DIAGNOSTIC Round 9: loads the knob's compute resolve (pass=compute) and sizes the history at output_width x
    output_height (the render size for size=render) in the knob's format, for its pass. pass=fragment's pipeline is the

@@ -692,6 +692,10 @@ SDL_GPUTexture *btbh_gpu_window_scene_taau_moving_texture(
     uint32_t *height,
     SDL_GPUTextureFormat *format
 );
+/* DIAGNOSTIC Round 9b (moving=box and silhouette), for the smoke: the boxes the window's last frame gave the resolve
+   (`boxes` takes up to 16 of 8 floats: the UV rectangle's min x, min y, max x, max y, then the depth range, nearest and
+   farthest, then two unused), returned as their count; `sources`: the moving instances they came from before merging. */
+uint32_t btbh_gpu_window_scene_taau_boxes(const BTBHGPUWindow *window, float *boxes, uint32_t *sources);
 
 /* RFC 0011 phase 1b, the run key (btbh_gpu_scene.c): whether `batch` continues the run of `previous`, the batch the
    pass drew before it, so that it binds and pushes nothing but its vertex and index buffers. True when the two are

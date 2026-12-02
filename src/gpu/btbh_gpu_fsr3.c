@@ -1486,10 +1486,38 @@ typedef struct BTBHGPUTAAUR9Uniforms {
 #define BTBH_GPU_TAAU_R9_RGBA8_WEIGHT_SCALE (1.0f / 32.0f)
 #define BTBH_GPU_TAAU_R9_RGBA8_DITHER (1.0f / 255.0f)
 
+/* (Round 9b) moving=box's block: Round 9's, the box count and the boxes (TaauUniforms with TAAU_MOVING 3). */
+typedef struct BTBHGPUTAAUR9BoxUniforms {
+    BTBHGPUTAAUR9Uniforms base;
+    float box_count[4];
+    float boxes[BTBH_GPU_TAAU_R9_BOXES * BTBH_GPU_TAAU_R9_BOX_FLOATS];
+} BTBHGPUTAAUR9BoxUniforms;
+
+uint32_t btbh_gpu_taau_r9_resolve_moving(const BTBHGPUTAAUKnob *knob) {
+    if (knob == NULL) {
+        return 0u;
+    }
+    switch (knob->moving) {
+    case BTBH_GPU_TAAU_MOVING_VELOCITY:
+        return 1u;
+    case BTBH_GPU_TAAU_MOVING_MASK:
+    case BTBH_GPU_TAAU_MOVING_SILHOUETTE:
+        return 2u;
+    case BTBH_GPU_TAAU_MOVING_BOX:
+        return 3u;
+    default:
+        return 0u;
+    }
+}
+
+bool btbh_gpu_taau_r9_resolve_direct(const BTBHGPUTAAUKnob *knob) {
+    return knob != NULL && knob->direct && knob->fragment && !knob->sharpen;
+}
+
 /* Whether the knob's resolve is Round 8's own file (its shader keys at Round 8's values, pass=compute). */
 static bool btbh_gpu_taau_r9_runs_round8_resolve(const BTBHGPUTAAUKnob *knob) {
     return !knob->fragment && !knob->history_rgba8 && !knob->one_tap && !knob->cross &&
-        knob->moving == (uint8_t)BTBH_GPU_TAAU_MOVING_NONE;
+        btbh_gpu_taau_r9_resolve_moving(knob) == 0u;
 }
 
 void btbh_gpu_taau_r9_resolve_name(const BTBHGPUTAAUKnob *knob, char *name, size_t capacity) {
@@ -1500,11 +1528,11 @@ void btbh_gpu_taau_r9_resolve_name(const BTBHGPUTAAUKnob *knob, char *name, size
         (void)snprintf(name, capacity, "%s", btbh_gpu_taau_specs[0].name);
         return;
     }
-    static const char *const moving_suffix[BTBH_GPU_TAAU_MOVING_COUNT] = {"", "_vel", "_mask"};
-    const uint8_t moving = knob->moving < (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT ? knob->moving : 0u;
+    static const char *const moving_suffix[BTBH_GPU_TAAU_R9_RESOLVE_MOVING] = {"", "_vel", "_mask", "_box"};
+    const uint32_t moving = btbh_gpu_taau_r9_resolve_moving(knob);
     if (knob->fragment) {
-        (void)snprintf(name, capacity, "production_taau_r9_resolve_t%u_n%u%s.frag", knob->one_tap ? 1u : 5u,
-            knob->cross ? 5u : 9u, moving_suffix[moving]);
+        (void)snprintf(name, capacity, "production_taau_r9_resolve_t%u_n%u%s%s.frag", knob->one_tap ? 1u : 5u,
+            knob->cross ? 5u : 9u, moving_suffix[moving], btbh_gpu_taau_r9_resolve_direct(knob) ? "_direct" : "");
     } else {
         (void)snprintf(name, capacity, "production_taau_r9_resolve_%s_t%u_n%u%s.comp", knob->history_rgba8 ? "8" : "16f",
             knob->one_tap ? 1u : 5u, knob->cross ? 5u : 9u, moving_suffix[moving]);
@@ -1550,16 +1578,17 @@ bool btbh_gpu_taau_prepare_r9(
         return false;
     }
     if (!knob->fragment) {
+        const uint32_t moving = btbh_gpu_taau_r9_resolve_moving(knob);
         SDL_GPUComputePipeline **slot = btbh_gpu_taau_r9_runs_round8_resolve(knob)
             ? &runtime->resolve[0]
-            : &runtime->r9_compute[knob->history_rgba8 ? 1 : 0][knob->one_tap ? 1 : 0][knob->cross ? 1 : 0]
-                [knob->moving];
+            : &runtime->r9_compute[knob->history_rgba8 ? 1 : 0][knob->one_tap ? 1 : 0][knob->cross ? 1 : 0][moving];
         if (*slot == NULL) {
             char name[128];
             btbh_gpu_taau_r9_resolve_name(knob, name, sizeof(name));
+            /* (The moving pass's target is a fourth texture for velocity and the mask; box has none.) */
             const BTBHGPUFSR3PipelineSpec spec = {
                 name,
-                knob->moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE ? 4u : 3u,
+                moving == 1u || moving == 2u ? 4u : 3u,
                 1u,
                 1u,
                 8u,
@@ -1622,8 +1651,11 @@ SDL_GPUTexture *btbh_gpu_taau_encode_r9(
     const BTBHGPUTAAUInputs *inputs,
     const BTBHGPUTAAUKnob *knob
 ) {
-    const bool moving = knob != NULL && knob->moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE &&
-        knob->moving < (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT;
+    /* (Round 9b: the resolve's moving variant; velocity and the mask read the moving pass's target, box its boxes.) */
+    const uint32_t resolve_moving = btbh_gpu_taau_r9_resolve_moving(knob);
+    const bool moving = resolve_moving == 1u || resolve_moving == 2u;
+    const bool boxes = resolve_moving == 3u;
+    const bool direct = btbh_gpu_taau_r9_resolve_direct(knob);
     SDL_GPUComputePipeline *compute = NULL;
     SDL_GPUGraphicsPipeline *fragment = NULL;
     if (knob != NULL && knob->moving < (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT) {
@@ -1631,16 +1663,18 @@ SDL_GPUTexture *btbh_gpu_taau_encode_r9(
         const int one_tap = knob->one_tap ? 1 : 0;
         const int cross = knob->cross ? 1 : 0;
         if (knob->fragment) {
-            fragment = runtime != NULL ? runtime->r9_fragment[rgba8][one_tap][cross][knob->moving] : NULL;
+            fragment = runtime != NULL ? runtime->r9_fragment[rgba8][one_tap][cross][resolve_moving][direct ? 1 : 0]
+                : NULL;
         } else if (runtime != NULL) {
             compute = btbh_gpu_taau_r9_runs_round8_resolve(knob)
                 ? runtime->resolve[0]
-                : runtime->r9_compute[rgba8][one_tap][cross][knob->moving];
+                : runtime->r9_compute[rgba8][one_tap][cross][resolve_moving];
         }
     }
     if (command == NULL || runtime == NULL || inputs == NULL || knob == NULL || (compute == NULL && fragment == NULL) ||
         runtime->history[0] == NULL || runtime->history[1] == NULL || inputs->color == NULL ||
-        inputs->depth == NULL || (moving && inputs->moving == NULL) || inputs->render_width == 0u ||
+        inputs->depth == NULL || (moving && inputs->moving == NULL) || (direct && inputs->composite == NULL) ||
+        (boxes && inputs->box_count > 0u && inputs->boxes == NULL) || inputs->render_width == 0u ||
         inputs->render_height == 0u || inputs->output_width != runtime->output_width ||
         inputs->output_height != runtime->output_height || inputs->render_width > inputs->output_width ||
         inputs->render_height > inputs->output_height ||
@@ -1651,6 +1685,9 @@ SDL_GPUTexture *btbh_gpu_taau_encode_r9(
     const bool history_holds = runtime->history_valid && !inputs->reset;
     SDL_GPUTexture *read = runtime->history[runtime->write_index ^ 1u];
     SDL_GPUTexture *written = runtime->history[runtime->write_index];
+    /* (Round 9b: moving=box's block is Round 9's with the boxes after it.) */
+    BTBHGPUTAAUR9BoxUniforms box_uniforms;
+    SDL_zero(box_uniforms);
     BTBHGPUTAAUR9Uniforms uniforms;
     SDL_zero(uniforms);
     btbh_gpu_taau_multiply(inputs->previous_view_projection, inputs->inverse_view_projection, uniforms.reprojection);
@@ -1669,6 +1706,18 @@ SDL_GPUTexture *btbh_gpu_taau_encode_r9(
     uniforms.history_controls[1] = 1.0f / uniforms.history_controls[0];
     uniforms.history_controls[2] = knob->history_rgba8 ? BTBH_GPU_TAAU_R9_RGBA8_DITHER : 0.0f;
     uniforms.history_controls[3] = (float)(runtime->r9_frame % 4096u);
+    const void *uniform_data = &uniforms;
+    uint32_t uniform_size = (uint32_t)sizeof(uniforms);
+    if (boxes) {
+        const uint32_t count = inputs->box_count < BTBH_GPU_TAAU_R9_BOXES ? inputs->box_count : BTBH_GPU_TAAU_R9_BOXES;
+        box_uniforms.base = uniforms;
+        box_uniforms.box_count[0] = (float)count;
+        if (count > 0u) {
+            (void)memcpy(box_uniforms.boxes, inputs->boxes, (size_t)count * BTBH_GPU_TAAU_R9_BOX_FLOATS * sizeof(float));
+        }
+        uniform_data = &box_uniforms;
+        uniform_size = (uint32_t)sizeof(box_uniforms);
+    }
     SDL_GPUTextureSamplerBinding samplers[4];
     SDL_zeroa(samplers);
     samplers[0].texture = inputs->color;
@@ -1681,14 +1730,20 @@ SDL_GPUTexture *btbh_gpu_taau_encode_r9(
     samplers[3].sampler = runtime->point_sampler;
     const uint32_t sampler_count = moving ? 4u : 3u;
     if (fragment != NULL) {
-        SDL_InsertGPUDebugLabel(command, "BTBH Round 9 TAAU Resolve (fragment)");
-        SDL_GPUColorTargetInfo target;
-        SDL_zero(target);
-        target.texture = written;
-        target.load_op = SDL_GPU_LOADOP_DONT_CARE;
-        target.store_op = SDL_GPU_STOREOP_STORE;
-        SDL_PushGPUFragmentUniformData(command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
-        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &target, 1u, NULL);
+        SDL_InsertGPUDebugLabel(command, direct ? "BTBH Round 9b TAAU Resolve (fragment, direct)"
+            : "BTBH Round 9 TAAU Resolve (fragment)");
+        /* (Round 9b, output=direct: the frame's composite as the second target, cleared as the output pass clears it.) */
+        SDL_GPUColorTargetInfo targets[2];
+        SDL_zeroa(targets);
+        targets[0].texture = written;
+        targets[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
+        targets[0].store_op = SDL_GPU_STOREOP_STORE;
+        targets[1].texture = inputs->composite;
+        targets[1].clear_color.a = 1.0f;
+        targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
+        targets[1].store_op = SDL_GPU_STOREOP_STORE;
+        SDL_PushGPUFragmentUniformData(command, 0u, uniform_data, uniform_size);
+        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, targets, direct ? 2u : 1u, NULL);
         if (pass == NULL) {
             runtime->history_valid = false;
             return NULL;
@@ -1702,7 +1757,7 @@ SDL_GPUTexture *btbh_gpu_taau_encode_r9(
         SDL_GPUStorageTextureReadWriteBinding storage;
         SDL_zero(storage);
         storage.texture = written;
-        SDL_PushGPUComputeUniformData(command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
+        SDL_PushGPUComputeUniformData(command, 0u, uniform_data, uniform_size);
         SDL_GPUComputePass *pass = SDL_BeginGPUComputePass(command, &storage, 1u, NULL, 0u);
         if (pass == NULL) {
             runtime->history_valid = false;
@@ -1737,18 +1792,21 @@ void btbh_gpu_taau_release(
             runtime->resolve[index] = NULL;
         }
     }
-    /* (DIAGNOSTIC Round 9: the knob's resolves.) */
+    /* (DIAGNOSTIC Round 9: the knob's resolves; Round 9b's direct fragment ones too.) */
     for (uint32_t rgba8 = 0u; rgba8 < 2u; ++rgba8) {
         for (uint32_t one_tap = 0u; one_tap < 2u; ++one_tap) {
             for (uint32_t cross = 0u; cross < 2u; ++cross) {
-                for (uint32_t moving = 0u; moving < (uint32_t)BTBH_GPU_TAAU_MOVING_COUNT; ++moving) {
+                for (uint32_t moving = 0u; moving < BTBH_GPU_TAAU_R9_RESOLVE_MOVING; ++moving) {
                     if (runtime->r9_compute[rgba8][one_tap][cross][moving] != NULL) {
                         SDL_ReleaseGPUComputePipeline(device, runtime->r9_compute[rgba8][one_tap][cross][moving]);
                         runtime->r9_compute[rgba8][one_tap][cross][moving] = NULL;
                     }
-                    if (runtime->r9_fragment[rgba8][one_tap][cross][moving] != NULL) {
-                        SDL_ReleaseGPUGraphicsPipeline(device, runtime->r9_fragment[rgba8][one_tap][cross][moving]);
-                        runtime->r9_fragment[rgba8][one_tap][cross][moving] = NULL;
+                    for (uint32_t direct = 0u; direct < 2u; ++direct) {
+                        if (runtime->r9_fragment[rgba8][one_tap][cross][moving][direct] != NULL) {
+                            SDL_ReleaseGPUGraphicsPipeline(device,
+                                runtime->r9_fragment[rgba8][one_tap][cross][moving][direct]);
+                            runtime->r9_fragment[rgba8][one_tap][cross][moving][direct] = NULL;
+                        }
                     }
                 }
             }

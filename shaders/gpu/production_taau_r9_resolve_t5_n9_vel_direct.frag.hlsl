@@ -1,0 +1,8 @@
+// DIAGNOSTIC Round 9b (BTBH_GPU_DIAG_TAAU with BTBH_GPU_DIAG_UPSCALE=taau_depth, branch diag/phone-upscale-round9;
+// not a release shader): the resolve with history_taps=5, neighbours=9, pass=fragment, moving=velocity, output=direct: the history and the frame's composite at once (either history format) (production_taau_r9.hlsli).
+#define TAAU_FRAGMENT 1
+#define TAAU_TAPS 5
+#define TAAU_NEIGHBOURS 9
+#define TAAU_MOVING 1
+#define TAAU_DIRECT 1
+#include "production_taau_r9.hlsli"

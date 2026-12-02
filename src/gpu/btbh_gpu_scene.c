@@ -882,9 +882,30 @@ struct BTBHGPUSceneRuntime {
     SDL_GPUTextureFormat taau_moving_format;
     uint32_t taau_moving_width;
     uint32_t taau_moving_height;
-    SDL_GPUGraphicsPipeline *taau_moving_pipelines[2][5];
+    /* (Round 9b: [pass - 1] by btbh_gpu_scene_taau_moving_pass: velocity, mask, silhouette.) */
+    SDL_GPUGraphicsPipeline *taau_moving_pipelines[3][5];
     SDL_GPUGraphicsPipeline *taau_output_pipeline;
     uint32_t taau_moving_draws;
+    /* DIAGNOSTIC Round 9b (BTBH_GPU_DIAG_TAAU's output=direct, moving=box and moving=silhouette):
+       - output=direct with size=render and sharpen=none: the frame's composite at the render size in the frame's format
+         (the fragment resolve's second target; final_color is its input), and that format;
+       - output=direct with size=render and RCAS: RCAS reading the history bilinearly, for the frame's format and tail
+         class it was made for;
+       - the boxes of the draws moving of their own (BTBH_GPU_TAAU_R9_BOX_FLOATS floats each: UV rectangle, depth range),
+         their count, and the draws or instances they came from before merging;
+       - by prepared geometry, whether it moves of its own this frame (moving=box and silhouette; its capacity). */
+    SDL_GPUTexture *taau_direct_texture;
+    SDL_GPUTextureFormat taau_direct_format;
+    uint32_t taau_direct_width;
+    uint32_t taau_direct_height;
+    SDL_GPUGraphicsPipeline *taau_rcas_linear_pipeline;
+    SDL_GPUTextureFormat taau_rcas_linear_format;
+    bool taau_rcas_linear_hdr;
+    float taau_boxes[BTBH_GPU_TAAU_R9_BOXES * BTBH_GPU_TAAU_R9_BOX_FLOATS];
+    uint32_t taau_box_count;
+    uint32_t taau_box_sources;
+    uint8_t *taau_geometry_moving;
+    uint32_t taau_geometry_moving_capacity;
     SDL_GPUTexture *velocity_texture;
     SDL_GPUTexture *reactive_texture;
     uint32_t temporal_target_width;
@@ -12668,35 +12689,70 @@ static uint8_t btbh_gpu_scene_diag_upscale(const char *post_fragment_shader_path
      where the resolve drops the history. The opaque pass is Round 8's taau_depth's (one colour target).
    Items are comma-separated, spaces round them ignored, the last of a key wins; trailing spaces, tabs, CRs and LFs are
    dropped. Unset or empty, nothing changes. A line on stdout says what runs (`->`), or `error:` and why (no such key or
-   value, a missing shader): Round 8's taau_depth then runs. Again when that changes, at most 16 lines a process. */
-#define BTBH_GPU_SCENE_DIAG_TAAU_KEYS 7u
+   value, a missing shader): Round 8's taau_depth then runs. Again when that changes, at most 16 lines a process.
+   DIAGNOSTIC Round 9b (same branch), two keys and two values more:
+   - output=copy|direct: Round 9's output pass, or none: with sharpen=none (pass=fragment) the resolve writes the frame's
+     composite as a second target; for size=render with RCAS, RCAS reads the render-size history bilinearly (the LINEAR
+     upscale folded in);
+   - moving=box: no moving pass; the CPU projects the bounds of the draws moving of their own into screen rectangles and
+     depth ranges (at most 16) in the resolve's block, which drops the history inside them;
+   - moving=silhouette: the moving pass as the mask's, for the draws the CPU finds moving of their own, without their
+     previous pose and with a fragment shader that reads nothing: every texel they cover is marked;
+   - moving_draws=all|skinned|transient|largest: which moving draws the moving pass (or the boxes) takes; largest, the
+     pass's heaviest draw alone (a moving pass only). */
+#define BTBH_GPU_SCENE_DIAG_TAAU_KEYS 9u
 static const struct {
     const char *key;
-    const char *values[3];
+    const char *values[5];
     uint8_t count;
 } btbh_gpu_scene_diag_taau_keys[BTBH_GPU_SCENE_DIAG_TAAU_KEYS] = {
-    {"history", {"rgba16f", "rgba8", NULL}, 2u},
-    {"history_taps", {"5", "1", NULL}, 2u},
-    {"neighbours", {"9", "5", NULL}, 2u},
-    {"pass", {"compute", "fragment", NULL}, 2u},
-    {"size", {"output", "render", NULL}, 2u},
-    {"sharpen", {"rcas", "none", NULL}, 2u},
-    {"moving", {"none", "velocity", "mask"}, 3u},
+    {"history", {"rgba16f", "rgba8", NULL, NULL, NULL}, 2u},
+    {"history_taps", {"5", "1", NULL, NULL, NULL}, 2u},
+    {"neighbours", {"9", "5", NULL, NULL, NULL}, 2u},
+    {"pass", {"compute", "fragment", NULL, NULL, NULL}, 2u},
+    {"size", {"output", "render", NULL, NULL, NULL}, 2u},
+    {"sharpen", {"rcas", "none", NULL, NULL, NULL}, 2u},
+    {"moving", {"none", "velocity", "mask", "box", "silhouette"}, 5u},
+    {"output", {"copy", "direct", NULL, NULL, NULL}, 2u},
+    {"moving_draws", {"all", "skinned", "transient", "largest", NULL}, 4u},
 };
 
-static const char *const btbh_gpu_scene_taau_moving_files[2] = {
-    "production_taau_r9_moving_velocity.frag", "production_taau_r9_moving_mask.frag"
+/* (Round 9b: by btbh_gpu_scene_taau_moving_pass - 1.) */
+static const char *const btbh_gpu_scene_taau_moving_files[3] = {
+    "production_taau_r9_moving_velocity.frag", "production_taau_r9_moving_mask.frag",
+    "production_taau_r9_moving_silhouette.frag"
 };
 #define BTBH_GPU_SCENE_TAAU_OUTPUT_FILE "production_taau_r9_output.frag"
+#define BTBH_GPU_SCENE_TAAU_RCAS_LINEAR_FILE "production_taau_r9_rcas_linear.frag"
+#define BTBH_GPU_SCENE_TAAU_RCAS_LINEAR_HDR_FILE "production_taau_r9_rcas_linear_hdr.frag"
 
 static void btbh_gpu_scene_taau_knob_default(BTBHGPUTAAUKnob *knob) {
     SDL_zerop(knob);
     knob->sharpen = true;
 }
 
-/* Whether the knob runs the output pass (the history into the frame's format). */
+/* Whether the knob runs the output pass (the history into the frame's format). (Round 9b: never with output=direct.) */
 static bool btbh_gpu_scene_taau_knob_output_pass(const BTBHGPUTAAUKnob *knob) {
-    return knob->r9 && (!knob->sharpen || knob->render_size);
+    return knob->r9 && (!knob->sharpen || knob->render_size) && !knob->direct;
+}
+
+/* DIAGNOSTIC Round 9b: the moving pass the knob runs: 0 none (moving=none or box), 1 velocity, 2 mask, 3 silhouette. */
+static uint32_t btbh_gpu_scene_taau_moving_pass(uint8_t moving) {
+    switch (moving) {
+    case BTBH_GPU_TAAU_MOVING_VELOCITY:
+        return 1u;
+    case BTBH_GPU_TAAU_MOVING_MASK:
+        return 2u;
+    case BTBH_GPU_TAAU_MOVING_SILHOUETTE:
+        return 3u;
+    default:
+        return 0u;
+    }
+}
+
+/* DIAGNOSTIC Round 9b: whether RCAS reads the render-size history itself (output=direct, size=render, sharpen=rcas). */
+static bool btbh_gpu_scene_taau_knob_rcas_linear(const BTBHGPUTAAUKnob *knob) {
+    return knob->r9 && knob->direct && knob->render_size && knob->sharpen;
 }
 
 /* Whether [start, end) of `text` is `word`. */
@@ -12770,7 +12826,8 @@ static bool btbh_gpu_scene_diag_taau(
                     first : 48u), value + first);
             } else if (key == BTBH_GPU_SCENE_DIAG_TAAU_KEYS) {
                 (void)snprintf(problem, sizeof(problem), "no such key '%.*s' (history, history_taps, neighbours, pass, "
-                    "size, sharpen, moving)", (int)(key_end - first < 48u ? key_end - first : 48u), value + first);
+                    "size, sharpen, moving, output, moving_draws)", (int)(key_end - first < 48u ? key_end - first : 48u),
+                    value + first);
             } else {
                 uint8_t picked = UINT8_MAX;
                 for (uint8_t index = 0u; index < btbh_gpu_scene_diag_taau_keys[key].count; ++index) {
@@ -12780,12 +12837,17 @@ static bool btbh_gpu_scene_diag_taau(
                     }
                 }
                 if (picked == UINT8_MAX) {
-                    (void)snprintf(problem, sizeof(problem), "%s=%.*s: no such value (%s, %s%s%s)",
+                    /* (Round 9b: up to five values a key.) */
+                    char values[96];
+                    values[0] = '\0';
+                    for (uint8_t index = 0u; index < btbh_gpu_scene_diag_taau_keys[key].count; ++index) {
+                        const size_t used = strlen(values);
+                        (void)snprintf(values + used, sizeof(values) - used, "%s%s", index > 0u ? ", " : "",
+                            btbh_gpu_scene_diag_taau_keys[key].values[index]);
+                    }
+                    (void)snprintf(problem, sizeof(problem), "%s=%.*s: no such value (%s)",
                         btbh_gpu_scene_diag_taau_keys[key].key, (int)(last - value_start < 48u ? last - value_start : 48u),
-                        value + value_start, btbh_gpu_scene_diag_taau_keys[key].values[0],
-                        btbh_gpu_scene_diag_taau_keys[key].values[1],
-                        btbh_gpu_scene_diag_taau_keys[key].count > 2u ? ", " : "",
-                        btbh_gpu_scene_diag_taau_keys[key].count > 2u ? btbh_gpu_scene_diag_taau_keys[key].values[2] : "");
+                        value + value_start, values);
                 } else {
                     chosen[key] = picked;
                 }
@@ -12802,21 +12864,42 @@ static bool btbh_gpu_scene_diag_taau(
     parsed.render_size = chosen[4] == 1u;
     parsed.sharpen = chosen[5] == 0u;
     parsed.moving = chosen[6];
+    parsed.direct = chosen[7] == 1u;
+    parsed.moving_draws = chosen[8];
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_DIAG_TAAU_KEYS; ++index) {
         parsed.r9 = parsed.r9 || chosen[index] != 0u;
     }
-    /* The files the knob runs: its resolve, the moving pass's fragment shader, the output pass's. */
+    /* (Round 9b: the combinations that can't run.) */
+    if (problem[0] == '\0' && parsed.direct && parsed.sharpen && !parsed.render_size) {
+        (void)snprintf(problem, sizeof(problem), "output=direct needs sharpen=none or size=render (at the output size "
+            "RCAS already reads the history: there is no output pass to drop)");
+    } else if (problem[0] == '\0' && parsed.direct && !parsed.sharpen && !parsed.fragment) {
+        (void)snprintf(problem, sizeof(problem), "output=direct with sharpen=none needs pass=fragment (the resolve writes "
+            "the frame's composite as a second colour target)");
+    } else if (problem[0] == '\0' && parsed.moving_draws != (uint8_t)BTBH_GPU_TAAU_MOVING_DRAWS_ALL &&
+               (parsed.moving == (uint8_t)BTBH_GPU_TAAU_MOVING_NONE)) {
+        (void)snprintf(problem, sizeof(problem), "moving_draws=%s needs moving=velocity, mask, box or silhouette",
+            btbh_gpu_scene_diag_taau_keys[8].values[parsed.moving_draws]);
+    } else if (problem[0] == '\0' && parsed.moving_draws == (uint8_t)BTBH_GPU_TAAU_MOVING_DRAWS_LARGEST &&
+               parsed.moving == (uint8_t)BTBH_GPU_TAAU_MOVING_BOX) {
+        (void)snprintf(problem, sizeof(problem), "moving_draws=largest needs a moving pass (moving=velocity, mask or "
+            "silhouette)");
+    }
+    /* The files the knob runs: its resolve, the moving pass's fragment shader, the output pass's (Round 9b: or the
+       RCAS that reads the history). */
     const char *extension = shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
     char resolve_name[128];
     btbh_gpu_taau_r9_resolve_name(&parsed, resolve_name, sizeof(resolve_name));
-    const char *files[3] = {
+    const uint32_t moving_pass = btbh_gpu_scene_taau_moving_pass(parsed.moving);
+    const char *files[4] = {
         resolve_name,
-        parsed.moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE ? btbh_gpu_scene_taau_moving_files[parsed.moving - 1u] : NULL,
-        btbh_gpu_scene_taau_knob_output_pass(&parsed) ? BTBH_GPU_SCENE_TAAU_OUTPUT_FILE : NULL
+        moving_pass != 0u ? btbh_gpu_scene_taau_moving_files[moving_pass - 1u] : NULL,
+        btbh_gpu_scene_taau_knob_output_pass(&parsed) ? BTBH_GPU_SCENE_TAAU_OUTPUT_FILE : NULL,
+        btbh_gpu_scene_taau_knob_rcas_linear(&parsed) ? BTBH_GPU_SCENE_TAAU_RCAS_LINEAR_FILE : NULL
     };
     char resolve_path[BTBH_GPU_SCENE_PATH_CAPACITY];
     resolve_path[0] = '\0';
-    for (uint32_t index = 0u; index < 3u && problem[0] == '\0' && parsed.r9; ++index) {
+    for (uint32_t index = 0u; index < 4u && problem[0] == '\0' && parsed.r9; ++index) {
         if (files[index] == NULL) {
             continue;
         }
@@ -12842,36 +12925,51 @@ static bool btbh_gpu_scene_diag_taau(
             (void)fprintf(stdout, "BTBH_GPU_DIAG_TAAU=%.*s: error: %s; Round 8's taau_depth runs (diagnostic build, branch "
                 "diag/phone-upscale-round9)\n", shown, value, problem);
         } else {
-            char settings[160];
+            char settings[224];
             (void)snprintf(settings, sizeof(settings),
-                "history=%s,history_taps=%s,neighbours=%s,pass=%s,size=%s,sharpen=%s,moving=%s",
+                "history=%s,history_taps=%s,neighbours=%s,pass=%s,size=%s,sharpen=%s,moving=%s,output=%s,moving_draws=%s",
                 btbh_gpu_scene_diag_taau_keys[0].values[chosen[0]], btbh_gpu_scene_diag_taau_keys[1].values[chosen[1]],
                 btbh_gpu_scene_diag_taau_keys[2].values[chosen[2]], btbh_gpu_scene_diag_taau_keys[3].values[chosen[3]],
                 btbh_gpu_scene_diag_taau_keys[4].values[chosen[4]], btbh_gpu_scene_diag_taau_keys[5].values[chosen[5]],
-                btbh_gpu_scene_diag_taau_keys[6].values[chosen[6]]);
+                btbh_gpu_scene_diag_taau_keys[6].values[chosen[6]], btbh_gpu_scene_diag_taau_keys[7].values[chosen[7]],
+                btbh_gpu_scene_diag_taau_keys[8].values[chosen[8]]);
+            static const char *const moving_texts[BTBH_GPU_TAAU_MOVING_COUNT] = {
+                "",
+                "; the moving draws' velocity after the opaque pass (RG16F, depth EQUAL), reprojected by",
+                "; a mask of the draws moving of their own after the opaque pass (R8, depth EQUAL), no history there",
+                "; the boxes of the draws moving of their own (at most 16 screen rectangles and depth ranges from the CPU, "
+                "no moving pass), no history in them",
+                "; the silhouettes of the draws moving of their own after the opaque pass (R8, depth EQUAL, drawn without "
+                "their previous pose), no history there"
+            };
+            static const char *const draws_texts[4] = {
+                "", " (its skinned draws alone)", " (its transient instances alone)", " (its heaviest draw alone)"
+            };
             if (!parsed.r9) {
                 (void)fprintf(stdout, "BTBH_GPU_DIAG_TAAU=%.*s: taau_depth with %s -> Round 8's taau_depth as it is "
                     "(diagnostic build, branch diag/phone-upscale-round9)\n", shown, value, settings);
             } else {
-                (void)fprintf(stdout, "BTBH_GPU_DIAG_TAAU=%.*s: taau_depth with %s -> %s%s%s%s%s%s (Round 9: %s history, %s, "
-                    "%s, a %s pass, %s, %s%s; the opaque pass as Round 8's taau_depth's, one colour target; diagnostic "
-                    "build, branch diag/phone-upscale-round9)\n", shown, value, settings, resolve_path,
+                (void)fprintf(stdout, "BTBH_GPU_DIAG_TAAU=%.*s: taau_depth with %s -> %s%s%s%s%s%s%s%s (Round 9: %s history, "
+                    "%s, %s, a %s pass, %s, %s%s%s; the opaque pass as Round 8's taau_depth's, one colour target; "
+                    "diagnostic build, branch diag/phone-upscale-round9)\n", shown, value, settings, resolve_path,
                     files[1] != NULL ? " + the moving pass's " : "", files[1] != NULL ? files[1] : "",
                     files[2] != NULL ? " + the output pass's " : "", files[2] != NULL ? files[2] : "",
-                    files[1] != NULL || files[2] != NULL ? " (beside it)" : "",
+                    files[3] != NULL ? " + RCAS's " : "", files[3] != NULL ? files[3] : "",
+                    files[1] != NULL || files[2] != NULL || files[3] != NULL ? " (beside it)" : "",
                     parsed.history_rgba8 ? "an RGBA8 (its weight at 1/32, dithered)" : "an RGBA16F",
                     parsed.one_tap ? "one bilinear history tap" : "Catmull-Rom from 5 history taps",
                     parsed.cross ? "the cross of 5 render texels" : "the 3 x 3 render texels",
                     parsed.fragment ? "fullscreen fragment" : "compute",
                     parsed.render_size ? "at the render size, then LINEAR to the output" : "at the output size",
-                    parsed.sharpen ? (parsed.render_size ? "RCAS after the LINEAR upscale" : "RCAS")
-                        : "no sharpening",
-                    parsed.moving == (uint8_t)BTBH_GPU_TAAU_MOVING_VELOCITY
-                        ? "; the moving draws' velocity after the opaque pass (RG16F, depth EQUAL), reprojected by"
-                        : (parsed.moving == (uint8_t)BTBH_GPU_TAAU_MOVING_MASK
-                            ? "; a mask of the draws moving of their own after the opaque pass (R8, depth EQUAL), "
-                              "no history there"
-                            : ""));
+                    parsed.sharpen
+                        ? (parsed.render_size
+                            ? (parsed.direct ? "RCAS reading the history bilinearly (Round 9b: no output pass)"
+                                : "RCAS after the LINEAR upscale")
+                            : "RCAS")
+                        : (parsed.direct ? "no sharpening, the frame's composite written by the resolve (Round 9b: no "
+                            "output pass)" : "no sharpening"),
+                    parsed.moving < (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT ? moving_texts[parsed.moving] : "",
+                    parsed.moving_draws < 4u ? draws_texts[parsed.moving_draws] : "");
             }
         }
         (void)fflush(stdout);
@@ -12891,12 +12989,34 @@ static bool btbh_gpu_scene_ensure_taau_fragment_pipeline(
     const char *post_vertex_shader_path,
     const char *post_fragment_shader_path,
     BTBHGPUShaderFormat shader_format,
+    SDL_GPUTextureFormat frame_format,
     char *message,
     size_t message_capacity
 ) {
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    /* (Round 9b: by the resolve's moving variant and output=direct, whose second target is the frame's format: made
+       again when that changes.) */
+    const uint32_t moving = btbh_gpu_taau_r9_resolve_moving(knob);
+    const bool direct = btbh_gpu_taau_r9_resolve_direct(knob);
+    if (direct && runtime->taau.r9_direct_format != frame_format) {
+        SDL_GPUDevice *device = window->device->gpu;
+        for (uint32_t rgba8 = 0u; rgba8 < 2u; ++rgba8) {
+            for (uint32_t one_tap = 0u; one_tap < 2u; ++one_tap) {
+                for (uint32_t cross = 0u; cross < 2u; ++cross) {
+                    for (uint32_t variant = 0u; variant < BTBH_GPU_TAAU_R9_RESOLVE_MOVING; ++variant) {
+                        SDL_GPUGraphicsPipeline **old = &runtime->taau.r9_fragment[rgba8][one_tap][cross][variant][1];
+                        if (*old != NULL) {
+                            SDL_ReleaseGPUGraphicsPipeline(device, *old);
+                            *old = NULL;
+                        }
+                    }
+                }
+            }
+        }
+        runtime->taau.r9_direct_format = frame_format;
+    }
     SDL_GPUGraphicsPipeline **slot = &runtime->taau.r9_fragment[knob->history_rgba8 ? 1 : 0][knob->one_tap ? 1 : 0]
-        [knob->cross ? 1 : 0][knob->moving];
+        [knob->cross ? 1 : 0][moving][direct ? 1 : 0];
     if (*slot != NULL) {
         return true;
     }
@@ -12909,13 +13029,16 @@ static bool btbh_gpu_scene_ensure_taau_fragment_pipeline(
     BTBHGPUSceneReport report;
     SDL_zero(report);
     if (!btbh_gpu_scene_sibling_path(post_fragment_shader_path, filename, path) ||
-        !btbh_gpu_scene_create_fullscreen_pipeline(
+        !btbh_gpu_scene_create_fullscreen_pipeline_staged(
             window,
             post_vertex_shader_path,
             path,
             shader_format,
             btbh_gpu_taau_r9_history_format(knob),
-            knob->moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE ? 4u : 3u,
+            direct ? frame_format : SDL_GPU_TEXTUREFORMAT_INVALID,
+            moving == 1u || moving == 2u ? 4u : 3u,
+            NULL,
+            0u,
             slot,
             &report
         )) {
@@ -12968,7 +13091,9 @@ static bool btbh_gpu_scene_ensure_taau_moving_texture(
 ) {
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
     SDL_GPUDevice *device = window->device->gpu;
-    const SDL_GPUTextureFormat format = moving == (uint8_t)BTBH_GPU_TAAU_MOVING_MASK
+    /* (Round 9b: the silhouette's mask is R8 too.) */
+    const SDL_GPUTextureFormat format = moving == (uint8_t)BTBH_GPU_TAAU_MOVING_MASK ||
+            moving == (uint8_t)BTBH_GPU_TAAU_MOVING_SILHOUETTE
         ? SDL_GPU_TEXTUREFORMAT_R8_UNORM
         : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
     if (runtime->taau_moving_texture != NULL && runtime->taau_moving_format == format &&
@@ -12987,6 +13112,78 @@ static bool btbh_gpu_scene_ensure_taau_moving_texture(
     runtime->taau_moving_format = format;
     runtime->taau_moving_width = width;
     runtime->taau_moving_height = height;
+    return true;
+}
+
+/* DIAGNOSTIC Round 9b (output=direct with size=render and sharpen=none): the frame's composite at the render size in the
+   frame's format, the fragment resolve's second target (final_color is the resolve's input, so it can't be). */
+static bool btbh_gpu_scene_ensure_taau_direct_texture(
+    BTBHGPUWindow *window,
+    SDL_GPUTextureFormat frame_format,
+    uint32_t width,
+    uint32_t height,
+    char *message,
+    size_t message_capacity
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    SDL_GPUDevice *device = window->device->gpu;
+    if (runtime->taau_direct_texture != NULL && runtime->taau_direct_format == frame_format &&
+        runtime->taau_direct_width == width && runtime->taau_direct_height == height) {
+        return true;
+    }
+    if (runtime->taau_direct_texture != NULL) {
+        SDL_ReleaseGPUTexture(device, runtime->taau_direct_texture);
+        runtime->taau_direct_texture = NULL;
+    }
+    runtime->taau_direct_texture = btbh_gpu_scene_create_smaa_target(device, width, height, frame_format);
+    if (runtime->taau_direct_texture == NULL) {
+        (void)snprintf(message, message_capacity, "output=direct's composite: %s", SDL_GetError());
+        return false;
+    }
+    runtime->taau_direct_format = frame_format;
+    runtime->taau_direct_width = width;
+    runtime->taau_direct_height = height;
+    return true;
+}
+
+/* DIAGNOSTIC Round 9b (output=direct with size=render and sharpen=rcas): RCAS reading the render-size history bilinearly
+   (production_taau_r9_rcas_linear.frag, or its HDR twin on an HDR frame) into the frame's format; made again when the
+   format or the class changes. */
+static bool btbh_gpu_scene_ensure_taau_rcas_linear_pipeline(
+    BTBHGPUWindow *window,
+    const char *post_vertex_shader_path,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    SDL_GPUTextureFormat frame_format,
+    bool hdr,
+    char *message,
+    size_t message_capacity
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    if (runtime->taau_rcas_linear_pipeline != NULL && runtime->taau_rcas_linear_format == frame_format &&
+        runtime->taau_rcas_linear_hdr == hdr) {
+        return true;
+    }
+    if (runtime->taau_rcas_linear_pipeline != NULL) {
+        SDL_ReleaseGPUGraphicsPipeline(window->device->gpu, runtime->taau_rcas_linear_pipeline);
+        runtime->taau_rcas_linear_pipeline = NULL;
+    }
+    char filename[160];
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    (void)snprintf(filename, sizeof(filename), "%s.%s",
+        hdr ? BTBH_GPU_SCENE_TAAU_RCAS_LINEAR_HDR_FILE : BTBH_GPU_SCENE_TAAU_RCAS_LINEAR_FILE,
+        shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    BTBHGPUSceneReport report;
+    SDL_zero(report);
+    if (!btbh_gpu_scene_sibling_path(post_fragment_shader_path, filename, path) ||
+        !btbh_gpu_scene_create_fullscreen_pipeline(window, post_vertex_shader_path, path, shader_format, frame_format, 1u,
+            &runtime->taau_rcas_linear_pipeline, &report)) {
+        (void)snprintf(message, message_capacity, "%s: %s", filename, report.message[0] != '\0' ? report.message :
+            "its pipeline");
+        return false;
+    }
+    runtime->taau_rcas_linear_format = frame_format;
+    runtime->taau_rcas_linear_hdr = hdr;
     return true;
 }
 
@@ -13140,12 +13337,22 @@ static bool btbh_gpu_scene_prepare_frame(
                 ) &&
                 (!taau_knob.fragment ||
                  btbh_gpu_scene_ensure_taau_fragment_pipeline(window, &taau_knob, post_vertex_shader_path,
-                     post_fragment_shader_path, shader_format, r9_message, sizeof(r9_message))) &&
+                     post_fragment_shader_path, shader_format, frame_context->frame_format, r9_message,
+                     sizeof(r9_message))) &&
                 (!btbh_gpu_scene_taau_knob_output_pass(&taau_knob) ||
                  btbh_gpu_scene_ensure_taau_output_pipeline(window, post_vertex_shader_path, post_fragment_shader_path,
                      shader_format, frame_context->frame_format, r9_message, sizeof(r9_message))) &&
-                (taau_knob.moving == (uint8_t)BTBH_GPU_TAAU_MOVING_NONE ||
+                /* (Round 9b: the moving pass's target only for a pass, not for moving=box; output=direct's
+                   render-size composite or RCAS reading the history.) */
+                (btbh_gpu_scene_taau_moving_pass(taau_knob.moving) == 0u ||
                  btbh_gpu_scene_ensure_taau_moving_texture(window, taau_knob.moving, render_width, render_height,
+                     r9_message, sizeof(r9_message))) &&
+                (!(btbh_gpu_taau_r9_resolve_direct(&taau_knob) && taau_knob.render_size) ||
+                 btbh_gpu_scene_ensure_taau_direct_texture(window, frame_context->frame_format, render_width,
+                     render_height, r9_message, sizeof(r9_message))) &&
+                (!btbh_gpu_scene_taau_knob_rcas_linear(&taau_knob) ||
+                 btbh_gpu_scene_ensure_taau_rcas_linear_pipeline(window, post_vertex_shader_path,
+                     post_fragment_shader_path, shader_format, frame_context->frame_format, frame_context->hdr_active,
                      r9_message, sizeof(r9_message)));
             if (!taau_r9 && !runtime->taau.r9_logged_failure) {
                 (void)fprintf(stdout, "BTBH_GPU_DIAG_TAAU: error: %s; Round 8's taau_depth runs (diagnostic build, branch "
@@ -13619,6 +13826,19 @@ static bool btbh_gpu_scene_taau_moving_candidate(const BTBHGPUSceneGeometryBatch
         (animated || batch->instance_buffer == NULL);
 }
 
+/* DIAGNOSTIC Round 9b (moving_draws): whether the knob takes a moving draw of this kind (skinned, or a transient batch's
+   instances drawn by the static vertex shaders). */
+static bool btbh_gpu_scene_taau_moving_selected(const BTBHGPUTAAUKnob *knob, bool animated) {
+    switch (knob->moving_draws) {
+    case BTBH_GPU_TAAU_MOVING_DRAWS_SKINNED:
+        return animated;
+    case BTBH_GPU_TAAU_MOVING_DRAWS_TRANSIENT:
+        return !animated;
+    default:
+        return true;
+    }
+}
+
 /* The moving pass's vertex kinds: 0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with a table. */
 static uint32_t btbh_gpu_scene_taau_moving_kind(const BTBHGPUSceneGeometryBatch *batch, bool animated) {
     if (animated) {
@@ -13646,10 +13866,12 @@ static void btbh_gpu_scene_ensure_taau_moving_pipeline(
 ) {
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
     static bool said;
-    if (moving == (uint8_t)BTBH_GPU_TAAU_MOVING_NONE || moving >= (uint8_t)BTBH_GPU_TAAU_MOVING_COUNT || kind >= 5u ||
-        runtime->taau_moving_pipelines[moving - 1u][kind] != NULL) {
+    /* (Round 9b: by the moving pass, btbh_gpu_scene_taau_moving_pass: velocity, mask, silhouette; box has none.) */
+    const uint32_t pass = btbh_gpu_scene_taau_moving_pass(moving);
+    if (pass == 0u || kind >= 5u || runtime->taau_moving_pipelines[pass - 1u][kind] != NULL) {
         return;
     }
+    const bool r8_target = pass != 1u;
     const bool animated = kind == 1u;
     const bool lifted = kind >= 3u;
     const char *extension = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
@@ -13666,7 +13888,7 @@ static void btbh_gpu_scene_ensure_taau_moving_pipeline(
         paths = btbh_gpu_scene_sibling_path(vertex_shader_path, filename, vertex_path);
         selected_vertex_shader_path = vertex_path;
     }
-    (void)snprintf(filename, sizeof(filename), "%s.%s", btbh_gpu_scene_taau_moving_files[moving - 1u], extension);
+    (void)snprintf(filename, sizeof(filename), "%s.%s", btbh_gpu_scene_taau_moving_files[pass - 1u], extension);
     paths = paths && btbh_gpu_scene_sibling_path(post_vertex_shader_path, filename, fragment_path);
     SDL_GPUDevice *device = window->device->gpu;
     const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
@@ -13679,7 +13901,7 @@ static void btbh_gpu_scene_ensure_taau_moving_pipeline(
         : NULL;
     SDL_GPUShader *fragment_shader = vertex_shader != NULL
         ? btbh_gpu_scene_load_shader(device, fragment_path, entrypoint, format, SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, 0u,
-            moving == (uint8_t)BTBH_GPU_TAAU_MOVING_MASK ? 1u : 0u, &report)
+            pass == 2u ? 1u : 0u, &report)
         : NULL;
     if (fragment_shader != NULL) {
         /* (btbh_gpu_scene_create_model_pipeline's vertex input, attribute for attribute.) */
@@ -13691,9 +13913,7 @@ static void btbh_gpu_scene_ensure_taau_moving_pipeline(
         SDL_zero(vertex_buffer);
         SDL_zeroa(attributes);
         SDL_zero(info);
-        color_target.format = moving == (uint8_t)BTBH_GPU_TAAU_MOVING_MASK
-            ? SDL_GPU_TEXTUREFORMAT_R8_UNORM
-            : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+        color_target.format = r8_target ? SDL_GPU_TEXTUREFORMAT_R8_UNORM : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
         color_target.blend_state.color_write_mask = 0x0fu;
         vertex_buffer.slot = 0u;
         vertex_buffer.pitch = BTBH_GPU_MODEL_VERTEX_STRIDE;
@@ -13737,8 +13957,8 @@ static void btbh_gpu_scene_ensure_taau_moving_pipeline(
         info.target_info.num_color_targets = 1u;
         info.target_info.depth_stencil_format = runtime->depth_format;
         info.target_info.has_depth_stencil_target = true;
-        runtime->taau_moving_pipelines[moving - 1u][kind] = btbh_gpu_create_graphics_pipeline(device, &info);
-        if (runtime->taau_moving_pipelines[moving - 1u][kind] == NULL) {
+        runtime->taau_moving_pipelines[pass - 1u][kind] = btbh_gpu_create_graphics_pipeline(device, &info);
+        if (runtime->taau_moving_pipelines[pass - 1u][kind] == NULL) {
             btbh_gpu_scene_error(&report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
         }
     }
@@ -13748,7 +13968,7 @@ static void btbh_gpu_scene_ensure_taau_moving_pipeline(
     if (vertex_shader != NULL) {
         SDL_ReleaseGPUShader(device, vertex_shader);
     }
-    if (runtime->taau_moving_pipelines[moving - 1u][kind] == NULL && !said) {
+    if (runtime->taau_moving_pipelines[pass - 1u][kind] == NULL && !said) {
         said = true;
         (void)fprintf(stdout, "BTBH_GPU_DIAG_TAAU: error: the moving pass's pipeline for vertex kind %u: %s; those draws "
             "stay out of the moving pass (diagnostic build, branch diag/phone-upscale-round9)\n", kind,
@@ -13845,10 +14065,12 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
             const bool animated =
                 bone_offsets[pipeline_geometry_cursor] != UINT32_MAX;
             pipeline_geometry_cursor += 1u;
-            /* (DIAGNOSTIC Round 9: the moving pass's pipeline for the geometry's vertex kind, in presents and prewarms.) */
+            /* (DIAGNOSTIC Round 9: the moving pass's pipeline for the geometry's vertex kind, in presents and prewarms.
+               Round 9b: for a pass (not moving=box), and the draws moving_draws takes.) */
             if (setup->taau_depth &&
-                setup->taau_knob.moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE &&
-                btbh_gpu_scene_taau_moving_candidate(batch, animated)) {
+                btbh_gpu_scene_taau_moving_pass(setup->taau_knob.moving) != 0u &&
+                btbh_gpu_scene_taau_moving_candidate(batch, animated) &&
+                btbh_gpu_scene_taau_moving_selected(&setup->taau_knob, animated)) {
                 btbh_gpu_scene_ensure_taau_moving_pipeline(window, vertex_shader_path, animated_vertex_shader_path,
                     post_vertex_shader_path, shader_format, setup->taau_knob.moving,
                     btbh_gpu_scene_taau_moving_kind(batch, animated));
@@ -15890,6 +16112,445 @@ static bool btbh_gpu_scene_encode_prepass(
     return true;
 }
 
+/* ---- DIAGNOSTIC Round 9b (BTBH_GPU_DIAG_TAAU's moving=box and moving=silhouette, branch diag/phone-upscale-round9) ----
+   The CPU's view of what moves of its own: by prepared geometry, whether any of its instances moves past half an output
+   pixel this frame by itself (its instance motion, and for a skinned one its pose: this palette against the previous
+   one), and (box) the screen rectangles and depth ranges of those instances' bounds. */
+
+/* btbh_world_bend (production_temporal.hlsli) on the CPU. */
+static void btbh_gpu_scene_taau_world_bend(const float curvature[4], float position[3]) {
+    const float k = curvature[0];
+    if (fabsf(k) < 1e-5f) {
+        return;
+    }
+    const float offset_x = position[0] - curvature[1];
+    const float offset_z = position[2] - curvature[2];
+    const float r = sqrtf(offset_x * offset_x + offset_z * offset_z);
+    if (r < 1e-6f) {
+        return;
+    }
+    const float direction_x = offset_x / r;
+    const float direction_z = offset_z / r;
+    if (k > 0.0f) {
+        const float angle = fminf(r * k, 3.14159265f);
+        const float sag = (1.0f - cosf(angle)) / k;
+        const float lean = position[1] * sinf(angle);
+        position[0] = curvature[1] + direction_x * (r + lean);
+        position[2] = curvature[2] + direction_z * (r + lean);
+        position[1] = position[1] * cosf(angle) - sag;
+        return;
+    }
+    const float span = 2.0f / -k;
+    const float u = r / span;
+    const float compressed = span * tanhf(u);
+    const float shrink = 1.0f / (coshf(u) * coshf(u));
+    const float rim = compressed / span;
+    position[0] = curvature[1] + direction_x * compressed;
+    position[2] = curvature[2] + direction_z * compressed;
+    position[1] = position[1] * shrink + 0.75f * span * rim * rim;
+}
+
+/* A point through a column-major 4 x 4 matrix (out = matrix x (point, 1)). */
+static void btbh_gpu_scene_taau_transform(const float matrix[16], const float point[3], float out[4]) {
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        out[row] = matrix[row] * point[0] + matrix[4u + row] * point[1] + matrix[8u + row] * point[2] + matrix[12u + row];
+    }
+}
+
+/* A world point's UV and depth under the frame's view-projection (bent first); false behind the camera. */
+static bool btbh_gpu_scene_taau_project(
+    const float view_projection[16],
+    const float curvature[4],
+    const float world[3],
+    float *u,
+    float *v,
+    float *depth
+) {
+    float bent[3] = {world[0], world[1], world[2]};
+    btbh_gpu_scene_taau_world_bend(curvature, bent);
+    float clip[4];
+    btbh_gpu_scene_taau_transform(view_projection, bent, clip);
+    if (!(clip[3] > 1e-6f)) {
+        return false;
+    }
+    *u = clip[0] / clip[3] * 0.5f + 0.5f;
+    *v = 0.5f - clip[1] / clip[3] * 0.5f;
+    *depth = clip[2] / clip[3];
+    return isfinite(*u) && isfinite(*v) && isfinite(*depth);
+}
+
+/* The 8 corners of a box. */
+static void btbh_gpu_scene_taau_corners(const float minimum[3], const float maximum[3], float corners[8][3]) {
+    for (uint32_t index = 0u; index < 8u; ++index) {
+        corners[index][0] = (index & 1u) != 0u ? maximum[0] : minimum[0];
+        corners[index][1] = (index & 2u) != 0u ? maximum[1] : minimum[1];
+        corners[index][2] = (index & 4u) != 0u ? maximum[2] : minimum[2];
+    }
+}
+
+/* The largest column length of a column-major matrix's 3 x 3 (its largest scale). */
+static float btbh_gpu_scene_taau_max_scale(const float matrix[16]) {
+    float largest = 0.0f;
+    for (uint32_t column = 0u; column < 3u; ++column) {
+        const float *c = &matrix[column * 4u];
+        largest = fmaxf(largest, sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]));
+    }
+    return largest;
+}
+
+/* Output pixels between two world points' projections (FLT_MAX when either is behind the camera). */
+static float btbh_gpu_scene_taau_screen_distance(
+    const float view_projection[16],
+    const float curvature[4],
+    const float a[3],
+    const float b[3],
+    uint32_t output_width,
+    uint32_t output_height
+) {
+    float au;
+    float av;
+    float ad;
+    float bu;
+    float bv;
+    float bd;
+    if (!btbh_gpu_scene_taau_project(view_projection, curvature, a, &au, &av, &ad) ||
+        !btbh_gpu_scene_taau_project(view_projection, curvature, b, &bu, &bv, &bd)) {
+        return FLT_MAX;
+    }
+    const float dx = (bu - au) * (float)output_width;
+    const float dy = (bv - av) * (float)output_height;
+    return sqrtf(dx * dx + dy * dy);
+}
+
+/* Adds a box (UV rectangle, depth range) to the runtime's, merging into the one it grows least once all are taken. */
+static void btbh_gpu_scene_taau_add_box(BTBHGPUSceneRuntime *runtime, const float box[BTBH_GPU_TAAU_R9_BOX_FLOATS]) {
+    runtime->taau_box_sources += 1u;
+    if (runtime->taau_box_count < BTBH_GPU_TAAU_R9_BOXES) {
+        (void)memcpy(&runtime->taau_boxes[runtime->taau_box_count * BTBH_GPU_TAAU_R9_BOX_FLOATS], box,
+            sizeof(float) * BTBH_GPU_TAAU_R9_BOX_FLOATS);
+        runtime->taau_box_count += 1u;
+        return;
+    }
+    uint32_t best = 0u;
+    float best_growth = FLT_MAX;
+    for (uint32_t index = 0u; index < runtime->taau_box_count; ++index) {
+        const float *old = &runtime->taau_boxes[index * BTBH_GPU_TAAU_R9_BOX_FLOATS];
+        const float area = (old[2] - old[0]) * (old[3] - old[1]);
+        const float merged = (fmaxf(old[2], box[2]) - fminf(old[0], box[0])) *
+            (fmaxf(old[3], box[3]) - fminf(old[1], box[1]));
+        if (merged - area < best_growth) {
+            best_growth = merged - area;
+            best = index;
+        }
+    }
+    float *old = &runtime->taau_boxes[best * BTBH_GPU_TAAU_R9_BOX_FLOATS];
+    old[0] = fminf(old[0], box[0]);
+    old[1] = fminf(old[1], box[1]);
+    old[2] = fmaxf(old[2], box[2]);
+    old[3] = fmaxf(old[3], box[3]);
+    old[4] = fminf(old[4], box[4]);
+    old[5] = fmaxf(old[5], box[5]);
+}
+
+/* The box of world points (their UV rectangle grown by 1.5 render texels for the jitter and the resolve's 2 x 2, and
+   their depth range): false when none is in front of the camera or the rectangle is off the screen. A point behind the
+   camera makes the rectangle the screen and the range [0, 1]. */
+static bool btbh_gpu_scene_taau_box_of(
+    const float view_projection[16],
+    const float curvature[4],
+    const float (*points)[3],
+    uint32_t point_count,
+    uint32_t render_width,
+    uint32_t render_height,
+    float box[BTBH_GPU_TAAU_R9_BOX_FLOATS]
+) {
+    float u0 = FLT_MAX;
+    float v0 = FLT_MAX;
+    float u1 = -FLT_MAX;
+    float v1 = -FLT_MAX;
+    float d0 = FLT_MAX;
+    float d1 = -FLT_MAX;
+    uint32_t behind = 0u;
+    for (uint32_t index = 0u; index < point_count; ++index) {
+        float u;
+        float v;
+        float depth;
+        if (!btbh_gpu_scene_taau_project(view_projection, curvature, points[index], &u, &v, &depth)) {
+            behind += 1u;
+            continue;
+        }
+        u0 = fminf(u0, u);
+        v0 = fminf(v0, v);
+        u1 = fmaxf(u1, u);
+        v1 = fmaxf(v1, v);
+        d0 = fminf(d0, depth);
+        d1 = fmaxf(d1, depth);
+    }
+    if (behind == point_count) {
+        return false;
+    }
+    if (behind > 0u) {
+        u0 = 0.0f;
+        v0 = 0.0f;
+        u1 = 1.0f;
+        v1 = 1.0f;
+        d0 = 0.0f;
+        d1 = 1.0f;
+    }
+    const float margin_u = 1.5f / (float)render_width;
+    const float margin_v = 1.5f / (float)render_height;
+    box[0] = fmaxf(u0 - margin_u, 0.0f);
+    box[1] = fmaxf(v0 - margin_v, 0.0f);
+    box[2] = fminf(u1 + margin_u, 1.0f);
+    box[3] = fminf(v1 + margin_v, 1.0f);
+    box[4] = fmaxf(d0 - 1e-6f, 0.0f);
+    box[5] = fminf(d1 + 1e-6f, 1.0f);
+    box[6] = 0.0f;
+    box[7] = 0.0f;
+    return box[2] > box[0] && box[3] > box[1];
+}
+
+/* By prepared geometry, whether it moves of its own (runtime->taau_geometry_moving, grown as needed; left NULL when it
+   can't be), and with `boxes` the boxes of its moving instances (runtime->taau_boxes). The geometries are the moving
+   pass's: visible in the window's view, opaque, skinned or of transient instances, of the kind moving_draws takes. A
+   skinned geometry's bounds are the model's under each joint of this frame's palette (a skinned point lies in the
+   hull of its joints' images); a billboard's the sphere round its instance; a lifted one's are lifted where its corners
+   stand. An instance moves of its own when its motion carries its centre, or its pose (this palette against the
+   previous one) a point of its bounds, past half an output pixel under this frame's view-projection; a vertex-animated
+   instance (motion w) always does. */
+static void btbh_gpu_scene_taau_prepare_moving(
+    BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUTAAUKnob *knob,
+    bool boxes,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    const uint8_t *view_visibility,
+    const uint32_t *bone_offsets,
+    uint32_t prepared_geometry_count,
+    const float *bone_matrices,
+    uint32_t bone_count,
+    const float *instances,
+    uint32_t transient_instance_count,
+    const float *motions,
+    const float view_projection[16],
+    const float curvature[4],
+    uint32_t render_width,
+    uint32_t render_height,
+    uint32_t output_width,
+    uint32_t output_height
+) {
+    runtime->taau_box_count = 0u;
+    runtime->taau_box_sources = 0u;
+    if (prepared_geometry_count > runtime->taau_geometry_moving_capacity) {
+        uint8_t *grown = realloc(runtime->taau_geometry_moving, prepared_geometry_count);
+        if (grown == NULL) {
+            return;
+        }
+        runtime->taau_geometry_moving = grown;
+        runtime->taau_geometry_moving_capacity = prepared_geometry_count;
+    }
+    if (runtime->taau_geometry_moving == NULL) {
+        return;
+    }
+    (void)memset(runtime->taau_geometry_moving, 0, prepared_geometry_count);
+    uint32_t cursor = 0u;
+    for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
+        const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
+        const uint32_t geometry_count = batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL ? batch->model->primitive_count : 1u;
+        const bool visible = !(scene_visibility != NULL && scene_visibility[batch_index] == 0u) &&
+            !(view_visibility != NULL && view_visibility[batch_index] == 0u);
+        for (uint32_t geometry_index = 0u; geometry_index < geometry_count; ++geometry_index) {
+            if (!btbh_gpu_scene_batch_uses_geometry(batch, geometry_index)) {
+                continue;
+            }
+            const uint32_t place = cursor;
+            cursor += 1u;
+            if (place >= prepared_geometry_count) {
+                return;
+            }
+            const uint32_t bone_offset = bone_offsets[place];
+            const uint32_t previous_bone_offset = bone_offsets[prepared_geometry_count + place];
+            const bool animated = bone_offset != UINT32_MAX;
+            if (!visible || !btbh_gpu_scene_taau_moving_candidate(batch, animated) ||
+                !btbh_gpu_scene_taau_moving_selected(knob, animated) || batch->instance_buffer != NULL ||
+                instances == NULL || batch->instance_count == 0u ||
+                (size_t)batch->first_instance + batch->instance_count > transient_instance_count) {
+                /* (Instances in a persistent buffer aren't on the CPU: no box, and the silhouette leaves them.) */
+                continue;
+            }
+            /* The geometry's bounds in model space (a skinned one's under this frame's palette), and how far its pose
+               moved a point of them since the previous frame. */
+            const float *minimum = NULL;
+            const float *maximum = NULL;
+            if (batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL) {
+                minimum = batch->model->minimum;
+                maximum = batch->model->maximum;
+            } else if (batch->custom_mesh != NULL && batch->custom_mesh->bounds_valid) {
+                minimum = batch->custom_mesh->minimum;
+                maximum = batch->custom_mesh->maximum;
+            }
+            float local_min[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+            float local_max[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+            bool bounded = minimum != NULL;
+            float pose_motion = 0.0f;
+            if (bounded) {
+                float corners[8][3];
+                btbh_gpu_scene_taau_corners(minimum, maximum, corners);
+                (void)memcpy(local_min, minimum, sizeof(local_min));
+                (void)memcpy(local_max, maximum, sizeof(local_max));
+                if (animated) {
+                    const int32_t skin_index = batch->model->primitives[geometry_index].skin_index;
+                    const uint32_t joint_count = skin_index < 0 ? 0u : (batch->animation_pose != NULL
+                        ? btbh_gpu_animation_pose_skin_joint_count(batch->animation_pose, (uint32_t)skin_index)
+                        : btbh_gpu_animation_library_skin_joint_count(batch->animation_library, (uint32_t)skin_index));
+                    const bool previous = previous_bone_offset != bone_offset &&
+                        (size_t)previous_bone_offset + joint_count <= bone_count;
+                    if (joint_count == 0u || (size_t)bone_offset + joint_count > bone_count || bone_matrices == NULL) {
+                        bounded = false;
+                    } else {
+                        for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                            local_min[axis] = FLT_MAX;
+                            local_max[axis] = -FLT_MAX;
+                        }
+                        for (uint32_t joint = 0u; joint < joint_count; ++joint) {
+                            const float *current = &bone_matrices[((size_t)bone_offset + joint) * 16u];
+                            const float *before = previous
+                                ? &bone_matrices[((size_t)previous_bone_offset + joint) * 16u]
+                                : NULL;
+                            for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                                float now[4];
+                                btbh_gpu_scene_taau_transform(current, corners[corner], now);
+                                for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                                    local_min[axis] = fminf(local_min[axis], now[axis]);
+                                    local_max[axis] = fmaxf(local_max[axis], now[axis]);
+                                }
+                                if (before != NULL) {
+                                    float then[4];
+                                    btbh_gpu_scene_taau_transform(before, corners[corner], then);
+                                    const float dx = now[0] - then[0];
+                                    const float dy = now[1] - then[1];
+                                    const float dz = now[2] - then[2];
+                                    pose_motion = fmaxf(pose_motion, sqrtf(dx * dx + dy * dy + dz * dz));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const float centre[3] = {
+                bounded ? 0.5f * (local_min[0] + local_max[0]) : 0.0f,
+                bounded ? 0.5f * (local_min[1] + local_max[1]) : 0.0f,
+                bounded ? 0.5f * (local_min[2] + local_max[2]) : 0.0f
+            };
+            float corners[8][3];
+            if (bounded) {
+                btbh_gpu_scene_taau_corners(local_min, local_max, corners);
+            }
+            const BTBHGPUSceneHeightLift *lift = btbh_gpu_height_lift_active(batch) ? batch->height_lift : NULL;
+            for (uint32_t instance = 0u; instance < batch->instance_count; ++instance) {
+                const uint32_t instance_index = batch->first_instance + instance;
+                const float *matrix = &instances[(size_t)instance_index * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+                const float *motion = motions != NULL ? &motions[(size_t)instance_index * 4u] : NULL;
+                float world_centre[4];
+                btbh_gpu_scene_taau_transform(matrix, centre, world_centre);
+                /* Its own motion: the instance's translation, then its pose (a sphere of the pose's reach round its
+                   centre, measured as the farthest of six points). */
+                float own = 0.0f;
+                if (motion != NULL && motion[3] != 0.0f) {
+                    own = FLT_MAX;
+                } else if (motion != NULL && (motion[0] != 0.0f || motion[1] != 0.0f || motion[2] != 0.0f)) {
+                    const float before[3] = {
+                        world_centre[0] - motion[0], world_centre[1] - motion[1], world_centre[2] - motion[2]
+                    };
+                    own = btbh_gpu_scene_taau_screen_distance(view_projection, curvature, world_centre, before,
+                        output_width, output_height);
+                }
+                if (pose_motion > 0.0f && own < FLT_MAX) {
+                    const float reach = pose_motion * btbh_gpu_scene_taau_max_scale(matrix);
+                    float widest = 0.0f;
+                    for (uint32_t axis = 0u; axis < 6u; ++axis) {
+                        float point[3] = {world_centre[0], world_centre[1], world_centre[2]};
+                        point[axis % 3u] += axis < 3u ? reach : -reach;
+                        widest = fmaxf(widest, btbh_gpu_scene_taau_screen_distance(view_projection, curvature,
+                            world_centre, point, output_width, output_height));
+                    }
+                    own = widest >= FLT_MAX ? FLT_MAX : own + widest;
+                }
+                if (!(own > 0.5f)) {
+                    continue;
+                }
+                runtime->taau_geometry_moving[place] = 1u;
+                if (!boxes) {
+                    continue;
+                }
+                float box[BTBH_GPU_TAAU_R9_BOX_FLOATS];
+                if (!bounded) {
+                    /* (A mesh without bounds: the whole screen, every depth.) */
+                    const float whole[BTBH_GPU_TAAU_R9_BOX_FLOATS] = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+                    btbh_gpu_scene_taau_add_box(runtime, whole);
+                    continue;
+                }
+                float points[8][3];
+                if (batch->billboard_mode != 0u) {
+                    /* A billboard turns round its instance's origin: the cube round the sphere its bounds sweep. */
+                    float radius = 0.0f;
+                    for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                        radius = fmaxf(radius, sqrtf(corners[corner][0] * corners[corner][0] +
+                            corners[corner][1] * corners[corner][1] + corners[corner][2] * corners[corner][2]));
+                    }
+                    radius *= btbh_gpu_scene_taau_max_scale(matrix);
+                    for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                        points[corner][0] = matrix[12] + ((corner & 1u) != 0u ? radius : -radius);
+                        points[corner][1] = matrix[13] + ((corner & 2u) != 0u ? radius : -radius);
+                        points[corner][2] = matrix[14] + ((corner & 4u) != 0u ? radius : -radius);
+                    }
+                } else {
+                    for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                        float world[4];
+                        btbh_gpu_scene_taau_transform(matrix, corners[corner], world);
+                        points[corner][0] = world[0];
+                        points[corner][1] = world[1];
+                        points[corner][2] = world[2];
+                    }
+                }
+                if (lift != NULL && lift->heightfield != NULL && lift->heightfield->heights != NULL) {
+                    /* (Lifted where each corner stands; the lowest and highest lift over the corners for all.) */
+                    float low = FLT_MAX;
+                    float high = -FLT_MAX;
+                    for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                        const float height = btbh_gpu_height_lift_height(lift, lift->heightfield->heights,
+                            lift->heightfield->width, lift->heightfield->height, points[corner][0], points[corner][2]);
+                        low = fminf(low, height);
+                        high = fmaxf(high, height);
+                    }
+                    for (uint32_t corner = 0u; corner < 8u; ++corner) {
+                        points[corner][1] += (corner & 2u) != 0u ? high : low;
+                    }
+                }
+                if (btbh_gpu_scene_taau_box_of(view_projection, curvature, (const float (*)[3])points, 8u, render_width,
+                        render_height, box)) {
+                    btbh_gpu_scene_taau_add_box(runtime, box);
+                }
+            }
+        }
+    }
+}
+
+uint32_t btbh_gpu_window_scene_taau_boxes(const BTBHGPUWindow *window, float *boxes, uint32_t *sources) {
+    const BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
+    if (sources != NULL) {
+        *sources = runtime != NULL ? runtime->taau_box_sources : 0u;
+    }
+    if (runtime == NULL) {
+        return 0u;
+    }
+    if (boxes != NULL) {
+        (void)memcpy(boxes, runtime->taau_boxes, sizeof(float) * BTBH_GPU_TAAU_R9_BOX_FLOATS * runtime->taau_box_count);
+    }
+    return runtime->taau_box_count;
+}
+
 /* DIAGNOSTIC Round 9 (BTBH_GPU_DIAG_TAAU's moving=velocity or mask, branch diag/phone-upscale-round9): the moving pass,
    after the frame's opaque (and transparent) passes and before the resolve, in the post group (the cost log's
    taau_moving step). It clears the moving target (velocity to 64, the resolve's "not written"; the mask to 0), then
@@ -15899,7 +16560,10 @@ static bool btbh_gpu_scene_encode_prepass(
    view-projection, its bones, its billboard and surface fields, its lift), so its depth is the opaque pass's to the bit,
    with temporal_controls.w set (and z for a transient batch with motions) for the previous position: depth EQUAL
    against the scene's depth, no writes. The mask's shader takes the frame's reprojection and the output's size. With
-   nothing moving it only clears. False when a pass can't begin. */
+   nothing moving it only clears. False when a pass can't begin.
+   DIAGNOSTIC Round 9b: moving_draws limits the draws to the skinned ones or the transient instances; moving=silhouette
+   draws the geometries geometry_moving marks (moving of their own, found on the CPU: btbh_gpu_scene_taau_prepare_moving)
+   with temporal_controls.w and z at 0 (no previous pose, no motions) into the R8 mask. */
 static bool btbh_gpu_scene_encode_taau_moving(
     SDL_GPUCommandBuffer *command,
     BTBHGPUSceneRuntime *runtime,
@@ -15910,6 +16574,7 @@ static bool btbh_gpu_scene_encode_taau_moving(
     const uint8_t *view_visibility,
     const uint32_t *bone_offsets,
     uint32_t prepared_geometry_count,
+    const uint8_t *geometry_moving,
     const float *motions,
     SDL_GPUBuffer *transient_instance_buffer,
     SDL_GPUBuffer *bone_buffer,
@@ -15919,9 +16584,14 @@ static bool btbh_gpu_scene_encode_taau_moving(
     uint32_t output_width,
     uint32_t output_height
 ) {
-    const uint8_t moving = setup->taau_knob.moving;
-    const bool mask = moving == (uint8_t)BTBH_GPU_TAAU_MOVING_MASK;
+    const uint32_t moving_pass = btbh_gpu_scene_taau_moving_pass(setup->taau_knob.moving);
+    const bool mask = moving_pass == 2u;
+    const bool silhouette = moving_pass == 3u;
     runtime->taau_moving_draws = 0u;
+    if (moving_pass == 0u) {
+        SDL_SetError("the knob runs no moving pass");
+        return false;
+    }
     /* The geometries to draw, by their place among the prepared ones. */
     uint32_t to_draw = 0u;
     uint32_t cursor = 0u;
@@ -15938,12 +16608,13 @@ static bool btbh_gpu_scene_encode_taau_moving(
         SDL_SetError("the moving pass's geometries don't match the frame's");
         return false;
     }
-    SDL_InsertGPUDebugLabel(command, mask ? "BTBH Round 9 TAAU Moving (mask)" : "BTBH Round 9 TAAU Moving (velocity)");
+    SDL_InsertGPUDebugLabel(command, silhouette ? "BTBH Round 9b TAAU Moving (silhouette)"
+        : (mask ? "BTBH Round 9 TAAU Moving (mask)" : "BTBH Round 9 TAAU Moving (velocity)"));
     SDL_GPUColorTargetInfo target;
     SDL_zero(target);
     target.texture = runtime->taau_moving_texture;
-    target.clear_color.r = mask ? 0.0f : 64.0f;
-    target.clear_color.g = mask ? 0.0f : 64.0f;
+    target.clear_color.r = mask || silhouette ? 0.0f : 64.0f;
+    target.clear_color.g = mask || silhouette ? 0.0f : 64.0f;
     target.load_op = SDL_GPU_LOADOP_CLEAR;
     target.store_op = SDL_GPU_STOREOP_STORE;
     SDL_GPUDepthStencilTargetInfo depth;
@@ -15954,7 +16625,17 @@ static bool btbh_gpu_scene_encode_taau_moving(
     depth.stencil_load_op = SDL_GPU_LOADOP_LOAD;
     depth.stencil_store_op = SDL_GPU_STOREOP_STORE;
     depth.cycle = false;
-    /* Which geometries move. */
+    /* Which geometries move, by their place among the prepared ones (Round 9b: the pick in one array, which the drawing
+       loop reads; the silhouette's own pick; moving_draws, largest keeping the heaviest alone: its indices, or vertices,
+       times its instances). */
+    uint8_t *draw = malloc(prepared_geometry_count > 0u ? prepared_geometry_count : 1u);
+    if (draw == NULL) {
+        SDL_OutOfMemory();
+        return false;
+    }
+    const bool largest = setup->taau_knob.moving_draws == (uint8_t)BTBH_GPU_TAAU_MOVING_DRAWS_LARGEST;
+    uint32_t heaviest = UINT32_MAX;
+    uint64_t heaviest_weight = 0u;
     cursor = 0u;
     for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
@@ -15970,28 +16651,52 @@ static bool btbh_gpu_scene_encode_taau_moving(
             if (!btbh_gpu_scene_batch_uses_geometry(batch, geometry_index)) {
                 continue;
             }
+            const uint32_t place = cursor;
             const uint32_t bone_offset = bone_offsets[cursor];
             const uint32_t previous_bone_offset = bone_offsets[prepared_geometry_count + cursor];
             cursor += 1u;
+            draw[place] = 0u;
             const bool animated = bone_offset != UINT32_MAX;
+            const bool moves = silhouette
+                ? geometry_moving != NULL && geometry_moving[place] != 0u
+                : (instances_move || (animated && previous_bone_offset != bone_offset));
             if ((scene_visibility != NULL && scene_visibility[batch_index] == 0u) ||
                 (view_visibility != NULL && view_visibility[batch_index] == 0u) ||
                 !btbh_gpu_scene_taau_moving_candidate(batch, animated) ||
-                !(instances_move || (animated && previous_bone_offset != bone_offset)) ||
-                runtime->taau_moving_pipelines[moving - 1u][btbh_gpu_scene_taau_moving_kind(batch, animated)] == NULL ||
+                !btbh_gpu_scene_taau_moving_selected(&setup->taau_knob, animated) ||
+                !moves ||
+                runtime->taau_moving_pipelines[moving_pass - 1u][btbh_gpu_scene_taau_moving_kind(batch, animated)] ==
+                    NULL ||
                 (setup->lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
                  batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT)) {
                 continue;
             }
+            draw[place] = 1u;
             to_draw += 1u;
+            if (largest) {
+                const BTBHGPUSceneGeometryDraw geometry = btbh_gpu_scene_geometry_draw(batch, geometry_index);
+                const uint64_t weight = (uint64_t)(geometry.index_buffer != NULL && geometry.index_count > 0u
+                    ? geometry.index_count : geometry.vertex_count) * (uint64_t)batch->instance_count;
+                if (heaviest == UINT32_MAX || weight > heaviest_weight) {
+                    heaviest = place;
+                    heaviest_weight = weight;
+                }
+            }
         }
+    }
+    if (largest && heaviest != UINT32_MAX) {
+        (void)memset(draw, 0, prepared_geometry_count);
+        draw[heaviest] = 1u;
+        to_draw = 1u;
     }
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, &target, 1u, to_draw > 0u ? &depth : NULL);
     if (pass == NULL) {
+        free(draw);
         return false;
     }
     if (to_draw == 0u) {
         SDL_EndGPURenderPass(pass);
+        free(draw);
         return true;
     }
     if (mask) {
@@ -16006,7 +16711,8 @@ static bool btbh_gpu_scene_encode_taau_moving(
         SDL_PushGPUFragmentUniformData(command, 0u, moving_uniforms, (uint32_t)sizeof(moving_uniforms));
     }
     BTBHGPUSceneUniforms uniforms = *frame_uniforms;
-    uniforms.temporal_controls[3] = 1.0f;
+    /* (Round 9b: the silhouette draws no previous position.) */
+    uniforms.temporal_controls[3] = silhouette ? 0.0f : 1.0f;
     SDL_GPUGraphicsPipeline *bound_pipeline = NULL;
     SDL_GPUBuffer *bound_vertex_buffer = NULL;
     SDL_GPUBuffer *bound_index_buffer = NULL;
@@ -16014,13 +16720,6 @@ static bool btbh_gpu_scene_encode_taau_moving(
     for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
         const uint32_t geometry_count = batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL ? batch->model->primitive_count : 1u;
-        bool instances_move = false;
-        if (motions != NULL && batch->instance_buffer == NULL) {
-            for (uint32_t instance = 0u; instance < batch->instance_count && !instances_move; ++instance) {
-                const float *motion = &motions[(size_t)(batch->first_instance + instance) * 4u];
-                instances_move = motion[0] != 0.0f || motion[1] != 0.0f || motion[2] != 0.0f || motion[3] != 0.0f;
-            }
-        }
         SDL_GPUBuffer *batch_instance_buffer =
             batch->instance_buffer != NULL ? batch->instance_buffer->buffer : transient_instance_buffer;
         const bool batch_motion = motions != NULL && motion_buffer != NULL && batch->instance_buffer == NULL;
@@ -16028,18 +16727,13 @@ static bool btbh_gpu_scene_encode_taau_moving(
             if (!btbh_gpu_scene_batch_uses_geometry(batch, geometry_index)) {
                 continue;
             }
+            const uint32_t place = cursor;
             const uint32_t bone_offset = bone_offsets[cursor];
             const uint32_t previous_bone_offset = bone_offsets[prepared_geometry_count + cursor];
             cursor += 1u;
             const bool animated = bone_offset != UINT32_MAX;
             const uint32_t kind = btbh_gpu_scene_taau_moving_kind(batch, animated);
-            if ((scene_visibility != NULL && scene_visibility[batch_index] == 0u) ||
-                (view_visibility != NULL && view_visibility[batch_index] == 0u) ||
-                !btbh_gpu_scene_taau_moving_candidate(batch, animated) ||
-                !(instances_move || (animated && previous_bone_offset != bone_offset)) ||
-                runtime->taau_moving_pipelines[moving - 1u][kind] == NULL ||
-                (setup->lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
-                 batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT)) {
+            if (draw[place] == 0u) {
                 continue;
             }
             /* The opaque pass's vertex fields (btbh_gpu_window_scene_present_instances_internal's draw loop). */
@@ -16052,9 +16746,9 @@ static bool btbh_gpu_scene_encode_taau_moving(
             uniforms.surface_controls[0] = batch->surface_time;
             (void)memcpy(uniforms.surface_parameters0, batch->surface_parameters0, sizeof(uniforms.surface_parameters0));
             (void)memcpy(uniforms.surface_parameters1, batch->surface_parameters1, sizeof(uniforms.surface_parameters1));
-            uniforms.temporal_controls[2] = batch_motion ? 1.0f : 0.0f;
+            uniforms.temporal_controls[2] = batch_motion && !silhouette ? 1.0f : 0.0f;
             SDL_PushGPUVertexUniformData(command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
-            SDL_GPUGraphicsPipeline *pipeline = runtime->taau_moving_pipelines[moving - 1u][kind];
+            SDL_GPUGraphicsPipeline *pipeline = runtime->taau_moving_pipelines[moving_pass - 1u][kind];
             if (pipeline != bound_pipeline) {
                 SDL_BindGPUGraphicsPipeline(pass, pipeline);
                 bound_pipeline = pipeline;
@@ -16104,6 +16798,7 @@ static bool btbh_gpu_scene_encode_taau_moving(
         }
     }
     SDL_EndGPURenderPass(pass);
+    free(draw);
     return true;
 }
 
@@ -16443,8 +17138,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     /* DIAGNOSTIC Round 9 (BTBH_GPU_DIAG_TAAU's moving=velocity or mask): the moving pass reads the transient instances'
        motions (uploaded as for FSR 3) and the previous frame's bone palettes (kept as for FSR 3); the opaque pass stays
        Round 8's taau_depth's (temporal_active false: no motion read there). */
-    const bool taau_moving = setup.taau_depth && setup.taau_knob.moving != (uint8_t)BTBH_GPU_TAAU_MOVING_NONE &&
+    /* (Round 9b: taau_moving is a moving pass, which moving=box doesn't run; taau_boxes the boxes; taau_cpu_moving the
+       CPU's own-motion pick of box and silhouette. Each keeps the previous palettes as the moving pass does.) */
+    const bool taau_moving = setup.taau_depth &&
+        btbh_gpu_scene_taau_moving_pass(setup.taau_knob.moving) != 0u &&
         runtime->taau_moving_texture != NULL;
+    const bool taau_boxes = setup.taau_depth && setup.taau_knob.moving == (uint8_t)BTBH_GPU_TAAU_MOVING_BOX;
+    const bool taau_cpu_moving = taau_boxes ||
+        (taau_moving && setup.taau_knob.moving == (uint8_t)BTBH_GPU_TAAU_MOVING_SILHOUETTE);
     const bool taau_motion_ready =
         taau_moving &&
         post->temporal_instance_motions != NULL &&
@@ -16580,7 +17281,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         !runtime->temporal_previous_valid) {
         runtime->temporal_palette_count = 0u;
     }
-    if (taau_moving && post->temporal_reset == 0u && runtime->temporal_previous_valid) {
+    if ((taau_moving || taau_boxes) && post->temporal_reset == 0u && runtime->temporal_previous_valid) {
         runtime->temporal_palette_count = taau_kept_palettes;
     }
     if (
@@ -16593,7 +17294,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             &bone_count,
             detailed_prepare_telemetry,
             telemetry,
-            taau_moving ? runtime : (temporal_active ? runtime : NULL),
+            taau_moving || taau_boxes ? runtime : (temporal_active ? runtime : NULL),
             window != NULL ? &window->bone_palette_cache : NULL
         ) ||
         bone_count > UINT32_MAX / (sizeof(float) * 16u) ||
@@ -16959,6 +17660,34 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             btbh_gpu_upload_queue_write(window, (uint8_t *)mapped + mesh_queue_offset);
         }
         SDL_UnmapGPUTransferBuffer(device, transfer);
+    }
+    /* DIAGNOSTIC Round 9b (moving=box and silhouette): the CPU's own-motion pick and the boxes, while the palettes are
+       here (btbh_gpu_scene_taau_prepare_moving). */
+    if (taau_cpu_moving) {
+        btbh_gpu_scene_taau_prepare_moving(
+            runtime,
+            &setup.taau_knob,
+            taau_boxes,
+            batches,
+            batch_count,
+            scene_visibility,
+            view_frames[0].visibility,
+            bone_offsets,
+            prepared_geometry_count,
+            bone_matrices,
+            bone_count,
+            instances,
+            transient_instance_count,
+            post->temporal_instance_motions != NULL && transient_instance_count > 0u
+                ? post->temporal_instance_motions
+                : NULL,
+            requested_view_projection,
+            post->world_curvature,
+            render_width,
+            render_height,
+            frame_context->drawable_width,
+            frame_context->drawable_height
+        );
     }
     free(bone_matrices);
     bone_matrices = NULL;
@@ -20195,6 +20924,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             btbh_gpu_scene_invert_matrix4(requested_view_projection, taau_inputs.inverse_view_projection);
         taau_inputs.reset = !invertible;
         taau_inputs.moving = taau_moving ? runtime->taau_moving_texture : NULL;
+        /* (Round 9b: output=direct's composite, the render-size one or the sharpened target at the output size; the
+           boxes.) */
+        const bool taau_direct = btbh_gpu_taau_r9_resolve_direct(knob);
+        taau_inputs.composite = taau_direct
+            ? (knob->render_size ? runtime->taau_direct_texture : runtime->sharpened_color_texture)
+            : NULL;
+        taau_inputs.boxes = taau_boxes ? runtime->taau_boxes : NULL;
+        taau_inputs.box_count = taau_boxes ? runtime->taau_box_count : 0u;
         if (taau_moving) {
             /* The opaque pass's frame block for the window's view (its first view), as its draw loop fills it. */
             BTBHGPUSceneViewFrame *const moving_view = &view_frames[0];
@@ -20244,6 +20981,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     moving_view->visibility,
                     bone_offsets,
                     prepared_geometry_count,
+                    runtime->taau_geometry_moving_capacity >= prepared_geometry_count
+                        ? runtime->taau_geometry_moving
+                        : NULL,
                     taau_motion_ready ? post->temporal_instance_motions : NULL,
                     transient_instance_buffer,
                     bone_buffer,
@@ -20295,22 +21035,33 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             taau_composite_width = render_size_out ? render_width : drawable_width;
             taau_composite_height = render_size_out ? render_height : drawable_height;
         }
+        /* (Round 9b, output=direct with sharpen=none: the resolve wrote the composite.) */
+        if (taau_output != NULL && taau_direct) {
+            taau_composite = taau_inputs.composite;
+            taau_composite_width = knob->render_size ? render_width : drawable_width;
+            taau_composite_height = knob->render_size ? render_height : drawable_height;
+        }
         if (taau_output != NULL && fullscreen_ok && knob->sharpen) {
             BTBHGPUSceneSMAAUniforms rcas_uniforms;
             rcas_uniforms.metrics[0] = 1.0f / (float)drawable_width;
             rcas_uniforms.metrics[1] = 1.0f / (float)drawable_height;
             rcas_uniforms.metrics[2] = (float)drawable_width;
             rcas_uniforms.metrics[3] = (float)drawable_height;
+            /* (Round 9b, output=direct with size=render: RCAS reads the render-size history through the bilinear
+               sampler, the LINEAR upscale folded in.) */
+            const bool rcas_linear = btbh_gpu_scene_taau_knob_rcas_linear(knob);
             SDL_GPUTextureSamplerBinding rcas_sampler;
             SDL_zero(rcas_sampler);
-            rcas_sampler.texture = knob->render_size ? runtime->upscaled_color_texture : taau_output;
-            rcas_sampler.sampler = runtime->scene_color_sampler;
+            rcas_sampler.texture = rcas_linear
+                ? taau_output
+                : (knob->render_size ? runtime->upscaled_color_texture : taau_output);
+            rcas_sampler.sampler = rcas_linear ? runtime->taau.linear_sampler : runtime->scene_color_sampler;
             fullscreen_ok =
                 btbh_gpu_cost_step(&command, BTBH_GPU_COST_STEP_TAAU_RCAS, NULL) &&
                 btbh_gpu_scene_render_fullscreen(
                     command,
-                    "BTBH Round 9 TAAU RCAS",
-                    runtime->upscale_fsr_rcas_pipeline,
+                    rcas_linear ? "BTBH Round 9b TAAU RCAS (reading the history)" : "BTBH Round 9 TAAU RCAS",
+                    rcas_linear ? runtime->taau_rcas_linear_pipeline : runtime->upscale_fsr_rcas_pipeline,
                     runtime->sharpened_color_texture,
                     btbh_gpu_scene_rcas_uniforms(frame_context, &rcas_uniforms, &rcas_hdr_uniforms),
                     frame_context->hdr_active
@@ -23107,7 +23858,7 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
             SDL_ReleaseGPUTexture(device, window->scene_runtime->taau_moving_texture);
             window->scene_runtime->taau_moving_texture = NULL;
         }
-        for (uint32_t mode = 0u; mode < 2u; ++mode) {
+        for (uint32_t mode = 0u; mode < 3u; ++mode) {
             for (uint32_t kind = 0u; kind < 5u; ++kind) {
                 if (window->scene_runtime->taau_moving_pipelines[mode][kind] != NULL) {
                     SDL_ReleaseGPUGraphicsPipeline(device, window->scene_runtime->taau_moving_pipelines[mode][kind]);
@@ -23119,6 +23870,18 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
             SDL_ReleaseGPUGraphicsPipeline(device, window->scene_runtime->taau_output_pipeline);
             window->scene_runtime->taau_output_pipeline = NULL;
         }
+        /* (DIAGNOSTIC Round 9b: output=direct's composite and RCAS reading the history; the own-motion flags.) */
+        if (window->scene_runtime->taau_direct_texture != NULL) {
+            SDL_ReleaseGPUTexture(device, window->scene_runtime->taau_direct_texture);
+            window->scene_runtime->taau_direct_texture = NULL;
+        }
+        if (window->scene_runtime->taau_rcas_linear_pipeline != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(device, window->scene_runtime->taau_rcas_linear_pipeline);
+            window->scene_runtime->taau_rcas_linear_pipeline = NULL;
+        }
+        free(window->scene_runtime->taau_geometry_moving);
+        window->scene_runtime->taau_geometry_moving = NULL;
+        window->scene_runtime->taau_geometry_moving_capacity = 0u;
         btbh_gpu_scene_release_hbao_pipelines(window->scene_runtime, device);
         btbh_gpu_scene_release_hbao_targets(window->scene_runtime, device);
         /* RFC 0021: the half-size reflections' targets and one-view pipelines (the clipped ones: view_pipelines). */

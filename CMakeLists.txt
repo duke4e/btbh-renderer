@@ -412,6 +412,41 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_taau_r9_moving_velocity.frag|fragment"
         "production_taau_r9_moving_mask.frag|fragment"
         "production_taau_r9_output.frag|fragment"
+        # DIAGNOSTIC Round 9b (same branch and knob): the resolves with moving=box (the moving draws' boxes in the
+        # block, no moving pass) for every compute and fragment combination, and with output=direct (the history and the
+        # frame's composite in one fragment pass) for every fragment one; the moving pass's silhouette; RCAS reading the
+        # render-size history bilinearly (size=render's LINEAR upscale folded in), and its HDR twin.
+        "production_taau_r9_resolve_16f_t5_n9_box.comp|compute"
+        "production_taau_r9_resolve_16f_t5_n5_box.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n9_box.comp|compute"
+        "production_taau_r9_resolve_16f_t1_n5_box.comp|compute"
+        "production_taau_r9_resolve_8_t5_n9_box.comp|compute"
+        "production_taau_r9_resolve_8_t5_n5_box.comp|compute"
+        "production_taau_r9_resolve_8_t1_n9_box.comp|compute"
+        "production_taau_r9_resolve_8_t1_n5_box.comp|compute"
+        "production_taau_r9_resolve_t5_n9_box.frag|fragment"
+        "production_taau_r9_resolve_t5_n5_box.frag|fragment"
+        "production_taau_r9_resolve_t1_n9_box.frag|fragment"
+        "production_taau_r9_resolve_t1_n5_box.frag|fragment"
+        "production_taau_r9_resolve_t5_n9_direct.frag|fragment"
+        "production_taau_r9_resolve_t5_n9_vel_direct.frag|fragment"
+        "production_taau_r9_resolve_t5_n9_mask_direct.frag|fragment"
+        "production_taau_r9_resolve_t5_n9_box_direct.frag|fragment"
+        "production_taau_r9_resolve_t5_n5_direct.frag|fragment"
+        "production_taau_r9_resolve_t5_n5_vel_direct.frag|fragment"
+        "production_taau_r9_resolve_t5_n5_mask_direct.frag|fragment"
+        "production_taau_r9_resolve_t5_n5_box_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n9_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n9_vel_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n9_mask_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n9_box_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n5_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n5_vel_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n5_mask_direct.frag|fragment"
+        "production_taau_r9_resolve_t1_n5_box_direct.frag|fragment"
+        "production_taau_r9_moving_silhouette.frag|fragment"
+        "production_taau_r9_rcas_linear.frag|fragment"
+        "production_taau_r9_rcas_linear_hdr.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -573,6 +608,14 @@ if(BTBH_BUILD_GPU_SPIKE)
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_temporal.hlsli"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_taau_r9_moving_velocity.frag.hlsl"
+            )
+        endif()
+        # (DIAGNOSTIC Round 9b: RCAS's HDR twin is its source with BTBH_HDR_OUTPUT.)
+        if(_shader_name STREQUAL "production_taau_r9_rcas_linear_hdr.frag")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_taau_r9_rcas_linear.frag.hlsl"
             )
         endif()
         if(_shader_name MATCHES "^production_smaa_")
@@ -1906,6 +1949,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         # moving box and a skinned quad, the lean frame keeps _lean_spot with it, the knob's lines, and the pictures
         # (still, pan, Round 8's ghost, a striped body, the thin line) against Round 8's taau_depth; hidden windows. Its
         # _cost_log run (BTBH_R9_SMOKE_COST_LOG=1) checks the cost log's tier=lean and the taau steps each frame runs.
+        # (Round 9b: size=render with the moving pass, output=direct against output=copy frame by frame, moving=box and
+        # silhouette, moving_draws.)
         add_executable(btbh_gpu_scene_upscale_r9_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_upscale_r9_smoke.c"
         )

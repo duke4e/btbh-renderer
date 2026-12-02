@@ -19,6 +19,12 @@
 // otherwise stall the blend's small steps (at 1/17 of the way a frame, a gap under 8 levels never closes).
 // For size=render the renderer runs the same files with the output at the render size (scale 1, the kernel in render
 // pixels).
+// DIAGNOSTIC Round 9b (same branch):
+// - TAAU_MOVING 3 (box): no moving pass; the uniform block carries up to TAAU_BOXES screen rectangles (UV) and depth
+//   ranges of the moving draws' bounds (the CPU projects them), and the history is dropped where the pixel lies in a
+//   rectangle and its nearest depth in that box's range (as the mask drops it);
+// - TAAU_DIRECT 1 (fragment, output=direct with sharpen=none): the pass writes the history (target 0) and the frame's
+//   composite (target 1, the frame's format, alpha 1) at once, so no output pass copies the one into the other.
 #ifndef TAAU_FRAGMENT
 #define TAAU_FRAGMENT 0
 #endif
@@ -34,6 +40,11 @@
 #ifndef TAAU_MOVING
 #define TAAU_MOVING 0
 #endif
+#ifndef TAAU_DIRECT
+#define TAAU_DIRECT 0
+#endif
+// (Round 9b: the boxes the block holds at most; BTBH_GPU_TAAU_R9_BOXES in btbh_gpu_fsr3.h.)
+#define TAAU_BOXES 16
 
 #if TAAU_FRAGMENT
 Texture2D<float4> color_texture : register(t0, space2);
@@ -42,7 +53,7 @@ Texture2D<float> depth_texture : register(t1, space2);
 SamplerState depth_sampler : register(s1, space2);
 Texture2D<float4> history_texture : register(t2, space2);
 SamplerState history_sampler : register(s2, space2);
-#if TAAU_MOVING
+#if TAAU_MOVING == 1 || TAAU_MOVING == 2
 Texture2D<float4> moving_texture : register(t3, space2);
 SamplerState moving_sampler : register(s3, space2);
 #endif
@@ -54,7 +65,7 @@ Texture2D<float> depth_texture : register(t1, space0);
 SamplerState depth_sampler : register(s1, space0);
 Texture2D<float4> history_texture : register(t2, space0);
 SamplerState history_sampler : register(s2, space0);
-#if TAAU_MOVING
+#if TAAU_MOVING == 1 || TAAU_MOVING == 2
 Texture2D<float4> moving_texture : register(t3, space0);
 SamplerState moving_sampler : register(s3, space0);
 #endif
@@ -75,6 +86,12 @@ cbuffer TaauUniforms : register(b0, space2)
     float4 jitter_history;
     // x: the stored alpha per unit of weight; y: its inverse; z: the dither (1/255 for RGBA8, else 0); w: the seed.
     float4 history_controls;
+#if TAAU_MOVING == 3
+    // (Round 9b, moving=box) x: the boxes this frame; yzw unused. Box i: [2 i] its rectangle in UV (min x, min y, max
+    // x, max y), [2 i + 1].xy its depth range (nearest, farthest; standard depth).
+    float4 box_count;
+    float4 boxes[TAAU_BOXES * 2];
+#endif
 };
 
 #define TAAU_TILE 8
@@ -258,6 +275,24 @@ float2 moving_velocity(int2 texel)
 }
 #endif
 
+#if TAAU_MOVING == 3
+// (Round 9b) Whether the pixel (its UV) at `depth` lies in one of the moving draws' boxes: inside its rectangle and its
+// depth range.
+bool in_moving_box(float2 uv, float depth)
+{
+    bool inside = false;
+    const uint count = min((uint)box_count.x, (uint)TAAU_BOXES);
+    for (uint index = 0u; index < count; ++index)
+    {
+        const float4 rect = boxes[index * 2u];
+        const float2 range = boxes[index * 2u + 1u].xy;
+        inside = inside ||
+            (all(uv >= rect.xy) && all(uv <= rect.zw) && depth >= range.x && depth <= range.y);
+    }
+    return inside;
+}
+#endif
+
 // A dither in [-0.5, 0.5) for the pixel and the frame.
 float dither(int2 pixel)
 {
@@ -291,9 +326,12 @@ float4 resolve(int2 pixel)
         previous_uv = uv + velocity;
     }
 #endif
+#if TAAU_MOVING == 3
+    moving = in_moving_box(uv, depth);
+#endif
     bool history_holds = jitter_history.z > 0.5f &&
         all(previous_uv >= 0.0f) && all(previous_uv <= 1.0f);
-#if TAAU_MOVING == 2
+#if TAAU_MOVING >= 2
     history_holds = history_holds && !moving;
 #endif
     float4 history = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -345,7 +383,24 @@ float4 resolve(int2 pixel)
     return float4(result, total * history_controls.x);
 }
 
-#if TAAU_FRAGMENT
+#if TAAU_FRAGMENT && TAAU_DIRECT
+// (Round 9b, output=direct) The history, and the frame's composite: the same colour (as the output pass would copy it)
+// with alpha 1.
+struct ResolveOutput
+{
+    float4 history : SV_Target0;
+    float4 composite : SV_Target1;
+};
+
+ResolveOutput main(float4 position : SV_Position)
+{
+    const float4 history = resolve(int2(position.xy));
+    ResolveOutput output;
+    output.history = history;
+    output.composite = float4(history.rgb, 1.0f);
+    return output;
+}
+#elif TAAU_FRAGMENT
 float4 main(float4 position : SV_Position) : SV_Target0
 {
     return resolve(int2(position.xy));
