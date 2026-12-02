@@ -2979,7 +2979,16 @@ static bool btbh_gpu_staging_submit_batch(
 
 /* Submits `batch`'s open command buffer (its copy pass ended) and hands its ranges back. (Its home thread, or the
    device's shutdown.) */
+static void btbh_gpu_upload_batch_submit_inline(BTBHGPUUploadBatch *batch, BTBHGPUUploadFlush reason);
+
+/* (Round 11: inside a timed load call, BTBH_GPU_DIAG_LOAD_TIMES counts the submit's time.) */
 static void btbh_gpu_upload_batch_submit(BTBHGPUUploadBatch *batch, BTBHGPUUploadFlush reason) {
+    const uint64_t since = batch->command != NULL ? btbh_gpu_load_clock() : 0u;
+    btbh_gpu_upload_batch_submit_inline(batch, reason);
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_BATCH_SUBMIT, since, 0u, 0u);
+}
+
+static void btbh_gpu_upload_batch_submit_inline(BTBHGPUUploadBatch *batch, BTBHGPUUploadFlush reason) {
     SDL_GPUCommandBuffer *command = batch->command;
     if (command == NULL) {
         return;
@@ -3180,6 +3189,7 @@ void btbh_gpu_upload_batch_stop(SDL_GPUDevice *device) {
        the batch copied finishes before the staging pool lets go of its chunks: its wait for the GPU.) */
     btbh_gpu_upload_batch_submit(found, BTBH_GPU_UPLOAD_FLUSH_RELEASE);
     btbh_gpu_upload_print(device, true);
+    btbh_gpu_load_times_report(true);
     SDL_LockSpinlock(&btbh_gpu_upload_lock);
     SDL_zerop(found);
     SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
@@ -3314,6 +3324,8 @@ void btbh_gpu_upload_batch_flush(SDL_GPUDevice *device, BTBHGPUUploadFlush reaso
 void btbh_gpu_upload_batch_frame_start(SDL_GPUDevice *device) {
     btbh_gpu_upload_batch_flush(device, BTBH_GPU_UPLOAD_FLUSH_FRAME);
     btbh_gpu_upload_print(device, false);
+    /* (Round 11: BTBH_GPU_DIAG_LOAD_TIMES's sums after a load; nothing when none was timed.) */
+    btbh_gpu_load_times_report(false);
 }
 
 void btbh_gpu_upload_count_own(BTBHGPUUploadKind kind) {

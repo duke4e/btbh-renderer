@@ -301,7 +301,40 @@ static void btbh_gpu_model_error(
     );
 }
 
+static cgltf_result btbh_gpu_model_file_read_inline(
+    const cgltf_memory_options *memory_options,
+    const cgltf_file_options *file_options,
+    const char *path,
+    cgltf_size *size,
+    void **data
+);
+
+/* (Round 11) The file options' user data of an image's read (btbh_gpu_model_decode_texture); cgltf's own reads (the
+   model file, its buffers) pass the options' NULL. */
+static char btbh_gpu_model_image_read_marker;
+
+/* (Round 11: timed inside a timed load call, as a model file's read or, with the marker, an image file's.) */
 static cgltf_result btbh_gpu_model_file_read(
+    const cgltf_memory_options *memory_options,
+    const cgltf_file_options *file_options,
+    const char *path,
+    cgltf_size *size,
+    void **data
+) {
+    const uint64_t since = btbh_gpu_load_clock();
+    const cgltf_result result = btbh_gpu_model_file_read_inline(memory_options, file_options, path, size, data);
+    btbh_gpu_load_step(
+        file_options != NULL && file_options->user_data == &btbh_gpu_model_image_read_marker
+            ? BTBH_GPU_LOAD_STEP_READ_IMAGE
+            : BTBH_GPU_LOAD_STEP_READ_MODEL,
+        since,
+        result == cgltf_result_success ? (uint64_t)*size : 0u,
+        0u
+    );
+    return result;
+}
+
+static cgltf_result btbh_gpu_model_file_read_inline(
     const cgltf_memory_options *memory_options,
     const cgltf_file_options *file_options,
     const char *path,
@@ -764,17 +797,47 @@ bool btbh_gpu_model_compose_orm_rgba8(
     return true;
 }
 
-static bool btbh_gpu_model_decode_texture(
-    const cgltf_texture_view *view,
-    const char *model_path,
+/* (Round 11 (b)) An ORM source's job: its pixels (the set's: *borrowed, not to be freed), or the messages the inline
+   read and decode below give. */
+static bool btbh_gpu_model_decode_texture_job(
+    const BTBHGPUDecodeResult *result,
+    bool external,
     uint8_t **pixels,
     uint32_t *width,
     uint32_t *height,
+    bool *borrowed,
+    BTBHGPUModelReport *model_report
+) {
+    if (external && (!result->read_ok || result->encoded_size == 0u || result->encoded_size > (size_t)INT_MAX)) {
+        btbh_gpu_model_error(model_report, "Could not read external glTF texture");
+        return false;
+    }
+    if (result->pixels == NULL) {
+        btbh_gpu_model_error(model_report, "Could not decode glTF texture for ORM composition");
+        return false;
+    }
+    /* (Read only: the composition reads it; the set frees it.) */
+    *pixels = (uint8_t *)(uintptr_t)result->pixels;
+    *width = result->width;
+    *height = result->height;
+    *borrowed = true;
+    return true;
+}
+
+static bool btbh_gpu_model_decode_texture(
+    const cgltf_texture_view *view,
+    const char *model_path,
+    BTBHGPUDecodeSet *decode,
+    uint8_t **pixels,
+    uint32_t *width,
+    uint32_t *height,
+    bool *borrowed,
     BTBHGPUModelReport *model_report
 ) {
     *pixels = NULL;
     *width = 0u;
     *height = 0u;
+    *borrowed = false;
     if (view == NULL || view->texture == NULL) {
         return true;
     }
@@ -810,6 +873,12 @@ static bool btbh_gpu_model_decode_texture(
             (const uint8_t *)buffer_view->buffer->data +
             buffer_view->offset;
         encoded_size = (size_t)buffer_view->size;
+        /* (Round 11 (b): decoded on a worker when queued.) */
+        const BTBHGPUDecodeResult *job = btbh_gpu_decode_set_take_memory(decode, encoded);
+        if (job != NULL) {
+            return btbh_gpu_model_decode_texture_job(job, false, pixels, width, height, borrowed, model_report);
+        }
+        btbh_gpu_load_decoded_source(NULL, encoded_size);
     } else {
         char *texture_path = btbh_gpu_model_resolve_texture_path(
             model_path,
@@ -825,8 +894,15 @@ static bool btbh_gpu_model_decode_texture(
             );
             return false;
         }
+        /* (Round 11 (b): read and decoded on a worker when queued.) */
+        const BTBHGPUDecodeResult *job = btbh_gpu_decode_set_take_file(decode, texture_path);
+        if (job != NULL) {
+            free(texture_path);
+            return btbh_gpu_model_decode_texture_job(job, true, pixels, width, height, borrowed, model_report);
+        }
         cgltf_memory_options memory_options = {0};
         cgltf_file_options file_options = {0};
+        file_options.user_data = &btbh_gpu_model_image_read_marker;
         cgltf_size external_size = 0u;
         const cgltf_result read_result = btbh_gpu_model_file_read(
             &memory_options,
@@ -835,6 +911,9 @@ static bool btbh_gpu_model_decode_texture(
             &external_size,
             &external_bytes
         );
+        if (read_result == cgltf_result_success) {
+            btbh_gpu_load_decoded_source(texture_path, 0u);
+        }
         free(texture_path);
         if (
             read_result != cgltf_result_success ||
@@ -869,12 +948,53 @@ static bool btbh_gpu_model_decode_texture(
     return true;
 }
 
+/* (Round 11) What a model load's material loop does with its images: (b)'s jobs (NULL: read and decoded inline, as
+   0.26.1) and BTBH_GPU_DIAG_DECODE_PAIR. */
+typedef struct BTBHGPUModelDecode {
+    BTBHGPUDecodeSet *set;
+    bool owned;          /* the load's own set (destroyed by it); else a batch's */
+    bool pair;
+} BTBHGPUModelDecode;
+
+/* (Round 11) Whether two texture views read the same image source: the same glTF image, the same buffer view, or two
+   external images whose resolved paths are the same once normalised (the share cache's key: the same file to it). */
+static bool btbh_gpu_model_same_image(
+    const cgltf_texture_view *a,
+    const cgltf_texture_view *b,
+    const char *model_path
+) {
+    if (a == NULL || b == NULL || a->texture == NULL || b->texture == NULL || a->texture->image == NULL ||
+        b->texture->image == NULL) {
+        return false;
+    }
+    const cgltf_image *left = a->texture->image;
+    const cgltf_image *right = b->texture->image;
+    if (left == right) {
+        return true;
+    }
+    if (left->buffer_view != NULL || right->buffer_view != NULL) {
+        return left->buffer_view == right->buffer_view;
+    }
+    char *left_path = btbh_gpu_model_resolve_texture_path(model_path, left->uri);
+    char *right_path = btbh_gpu_model_resolve_texture_path(model_path, right->uri);
+    bool same = false;
+    if (left_path != NULL && right_path != NULL) {
+        btbh_gpu_model_normalize_texture_path(left_path);
+        btbh_gpu_model_normalize_texture_path(right_path);
+        same = strcmp(left_path, right_path) == 0;
+    }
+    free(right_path);
+    free(left_path);
+    return same;
+}
+
 static bool btbh_gpu_model_load_orm_texture(
     BTBHGPUWindow *window,
     const cgltf_texture_view *occlusion_view,
     const cgltf_texture_view *metallic_roughness_view,
     const char *model_path,
     bool share,
+    const BTBHGPUModelDecode *decode,
     BTBHGPUTexture **texture,
     BTBHGPUModelReport *model_report
 ) {
@@ -915,6 +1035,8 @@ static bool btbh_gpu_model_load_orm_texture(
         if (existing != NULL) {
             existing->reference_count += 1u;
             *texture = existing->texture;
+            btbh_gpu_load_share(BTBH_GPU_LOAD_SHARE_HIT,
+                (uint64_t)existing->texture->width * existing->texture->height * 4u);
             free(metallic_roughness_key);
             free(occlusion_key);
             return true;
@@ -923,31 +1045,45 @@ static bool btbh_gpu_model_load_orm_texture(
     uint8_t *occlusion = NULL;
     uint32_t occlusion_width = 0u;
     uint32_t occlusion_height = 0u;
+    bool occlusion_borrowed = false;
     uint8_t *metallic_roughness = NULL;
     uint32_t metallic_roughness_width = 0u;
     uint32_t metallic_roughness_height = 0u;
+    bool metallic_roughness_borrowed = false;
     uint8_t *composed = NULL;
     uint32_t composed_width = 0u;
     uint32_t composed_height = 0u;
     bool success = btbh_gpu_model_decode_texture(
         occlusion_view,
         model_path,
+        decode->set,
         &occlusion,
         &occlusion_width,
         &occlusion_height,
+        &occlusion_borrowed,
         model_report
     );
-    if (success) {
+    if (success && decode->pair && occlusion != NULL &&
+        btbh_gpu_model_same_image(occlusion_view, metallic_roughness_view, model_path)) {
+        /* (Round 11, BTBH_GPU_DIAG_DECODE_PAIR=1: the same image's decode is the same pixels.) */
+        metallic_roughness = occlusion;
+        metallic_roughness_width = occlusion_width;
+        metallic_roughness_height = occlusion_height;
+        metallic_roughness_borrowed = true;
+    } else if (success) {
         success = btbh_gpu_model_decode_texture(
             metallic_roughness_view,
             model_path,
+            decode->set,
             &metallic_roughness,
             &metallic_roughness_width,
             &metallic_roughness_height,
+            &metallic_roughness_borrowed,
             model_report
         );
     }
     if (success) {
+        const uint64_t compose_since = btbh_gpu_load_clock();
         success = btbh_gpu_model_compose_orm_rgba8(
             occlusion,
             occlusion_width,
@@ -959,6 +1095,8 @@ static bool btbh_gpu_model_load_orm_texture(
             &composed_width,
             &composed_height
         );
+        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_CONVERT, compose_since, (uint64_t)composed_width * composed_height * 4u,
+            (uint64_t)composed_width * composed_height);
         if (!success) {
             btbh_gpu_model_error(
                 model_report,
@@ -988,8 +1126,17 @@ static bool btbh_gpu_model_load_orm_texture(
         }
     }
     free(composed);
-    free(metallic_roughness);
-    free(occlusion);
+    if (!metallic_roughness_borrowed) {
+        free(metallic_roughness);
+    }
+    if (!occlusion_borrowed) {
+        free(occlusion);
+    }
+    if (success) {
+        btbh_gpu_load_share(
+            shared ? BTBH_GPU_LOAD_SHARE_MISS : share ? BTBH_GPU_LOAD_SHARE_EMBEDDED : BTBH_GPU_LOAD_SHARE_UNSHARED,
+            (uint64_t)composed_width * composed_height * 4u);
+    }
     if (success && shared) {
         btbh_gpu_model_texture_share_add(
             window,
@@ -1012,6 +1159,7 @@ static bool btbh_gpu_model_load_texture(
     const char *model_path,
     SDL_GPUTextureFormat format,
     bool share,
+    const BTBHGPUModelDecode *decode,
     BTBHGPUTexture **texture,
     BTBHGPUModelReport *model_report
 ) {
@@ -1059,23 +1207,41 @@ static bool btbh_gpu_model_load_texture(
             if (existing != NULL) {
                 existing->reference_count += 1u;
                 *texture = existing->texture;
+                btbh_gpu_load_share(BTBH_GPU_LOAD_SHARE_HIT,
+                    (uint64_t)existing->texture->width * existing->texture->height * 4u);
                 free(share_key);
                 free(texture_path);
                 return true;
             }
         }
         BTBHGPUTextureReport texture_report = {0};
-        *texture = btbh_gpu_window_texture_load_format(
-            window,
-            texture_path,
-            1u,
-            BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
-            BTBH_GPU_TEXTURE_WRAP_REPEAT,
-            format,
-            &texture_report
-        );
+        /* (Round 11 (b): read and decoded on a worker when queued; made here as inline.) */
+        const BTBHGPUDecodeResult *job = btbh_gpu_decode_set_take_file(decode->set, texture_path);
+        if (job != NULL) {
+            *texture = btbh_gpu_window_texture_load_decoded(
+                window,
+                job,
+                1u,
+                BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
+                BTBH_GPU_TEXTURE_WRAP_REPEAT,
+                format,
+                &texture_report
+            );
+        } else {
+            *texture = btbh_gpu_window_texture_load_format(
+                window,
+                texture_path,
+                1u,
+                BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
+                BTBH_GPU_TEXTURE_WRAP_REPEAT,
+                format,
+                &texture_report
+            );
+        }
         free(texture_path);
         if (*texture != NULL) {
+            btbh_gpu_load_share(share_key != NULL ? BTBH_GPU_LOAD_SHARE_MISS : BTBH_GPU_LOAD_SHARE_UNSHARED,
+                (uint64_t)(*texture)->width * (*texture)->height * 4u);
             if (share_key != NULL) {
                 btbh_gpu_model_texture_share_add(
                     window,
@@ -1126,17 +1292,33 @@ static bool btbh_gpu_model_load_texture(
         return false;
     }
     BTBHGPUTextureReport texture_report = {0};
-    *texture = btbh_gpu_window_texture_load_memory_format(
-        window,
-        encoded,
-        (size_t)buffer_view->size,
-        1u,
-        BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
-        BTBH_GPU_TEXTURE_WRAP_REPEAT,
-        format,
-        &texture_report
-    );
+    /* (Round 11 (b): decoded on a worker when queued; made here as inline.) */
+    const BTBHGPUDecodeResult *job = btbh_gpu_decode_set_take_memory(decode->set, encoded);
+    if (job != NULL) {
+        *texture = btbh_gpu_window_texture_load_decoded(
+            window,
+            job,
+            1u,
+            BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
+            BTBH_GPU_TEXTURE_WRAP_REPEAT,
+            format,
+            &texture_report
+        );
+    } else {
+        btbh_gpu_load_decoded_source(NULL, (size_t)buffer_view->size);
+        *texture = btbh_gpu_window_texture_load_memory_format(
+            window,
+            encoded,
+            (size_t)buffer_view->size,
+            1u,
+            BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
+            BTBH_GPU_TEXTURE_WRAP_REPEAT,
+            format,
+            &texture_report
+        );
+    }
     if (*texture != NULL) {
+        btbh_gpu_load_share(BTBH_GPU_LOAD_SHARE_EMBEDDED, (uint64_t)(*texture)->width * (*texture)->height * 4u);
         return true;
     }
     btbh_gpu_model_error(
@@ -1148,12 +1330,240 @@ static bool btbh_gpu_model_load_texture(
     return false;
 }
 
+/* (Round 11 (b)) A share the material loop will have made by the time it reaches a later slot of this model: the
+   pending ones of btbh_gpu_model_decode_queue, as btbh_gpu_model_texture_share_find keys them. */
+typedef struct BTBHGPUModelPendingShare {
+    char *path;
+    char *second_path;
+    SDL_GPUTextureFormat format;
+    bool composed_orm;
+} BTBHGPUModelPendingShare;
+
+typedef struct BTBHGPUModelDecodeQueue {
+    BTBHGPUDecodeSet *set;
+    BTBHGPUWindow *window;
+    const char *model_path;
+    const void *owner;          /* the model's cgltf data (its embedded images' bytes) */
+    bool share;
+    bool external;
+    bool embedded;
+    BTBHGPUModelPendingShare pending[256];
+    uint32_t pending_count;
+} BTBHGPUModelDecodeQueue;
+
+static bool btbh_gpu_model_decode_queue_shared(
+    const BTBHGPUModelDecodeQueue *queue,
+    const char *path,
+    const char *second_path,
+    SDL_GPUTextureFormat format,
+    bool composed_orm
+) {
+    if (btbh_gpu_model_texture_share_find(queue->window, path, second_path, format, composed_orm) != NULL) {
+        return true;
+    }
+    for (uint32_t index = 0u; index < queue->pending_count; ++index) {
+        const BTBHGPUModelPendingShare *pending = &queue->pending[index];
+        if (pending->format == format && pending->composed_orm == composed_orm &&
+            btbh_gpu_model_texture_share_path_equal(pending->path, path) &&
+            btbh_gpu_model_texture_share_path_equal(pending->second_path, second_path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Takes the keys either way. False when the list is full (the slot is then simply queued: at worst decoded twice). */
+static bool btbh_gpu_model_decode_queue_pend(
+    BTBHGPUModelDecodeQueue *queue,
+    char *path,
+    char *second_path,
+    SDL_GPUTextureFormat format,
+    bool composed_orm
+) {
+    if (queue->pending_count >= SDL_arraysize(queue->pending)) {
+        free(path);
+        free(second_path);
+        return false;
+    }
+    BTBHGPUModelPendingShare *pending = &queue->pending[queue->pending_count++];
+    pending->path = path;
+    pending->second_path = second_path;
+    pending->format = format;
+    pending->composed_orm = composed_orm;
+    return true;
+}
+
+/* An image the loop would read and decode (btbh_gpu_model_decode_texture's and btbh_gpu_model_load_texture's sources):
+   a valid embedded one by its bytes, an external one by its resolved path. Anything the loop would refuse is left to
+   it (it reports it as inline). */
+static void btbh_gpu_model_decode_queue_image(BTBHGPUModelDecodeQueue *queue, const cgltf_texture_view *view) {
+    if (view == NULL || view->texture == NULL || view->texture->image == NULL) {
+        return;
+    }
+    const cgltf_image *image = view->texture->image;
+    if (image->buffer_view != NULL) {
+        const cgltf_buffer_view *buffer_view = image->buffer_view;
+        if (queue->embedded && buffer_view->buffer != NULL && buffer_view->buffer->data != NULL &&
+            buffer_view->offset <= buffer_view->buffer->size &&
+            buffer_view->size <= buffer_view->buffer->size - buffer_view->offset && buffer_view->size > 0u &&
+            buffer_view->size <= (cgltf_size)INT_MAX) {
+            (void)btbh_gpu_decode_set_add_memory(queue->set,
+                (const uint8_t *)buffer_view->buffer->data + buffer_view->offset, (size_t)buffer_view->size,
+                queue->owner);
+        }
+        return;
+    }
+    if (!queue->external) {
+        return;
+    }
+    char *texture_path = btbh_gpu_model_resolve_texture_path(queue->model_path, image->uri);
+    if (texture_path != NULL) {
+        (void)btbh_gpu_decode_set_add_file(queue->set, texture_path);
+        free(texture_path);
+    }
+}
+
+/* A single texture's slot (albedo, normal, emission): its image queued unless the share cache will give it. */
+static void btbh_gpu_model_decode_queue_texture(
+    BTBHGPUModelDecodeQueue *queue,
+    const cgltf_texture_view *view,
+    SDL_GPUTextureFormat format
+) {
+    if (view == NULL || view->texture == NULL || view->texture->image == NULL) {
+        return;
+    }
+    const cgltf_image *image = view->texture->image;
+    if (image->buffer_view == NULL && queue->share) {
+        char *texture_path = btbh_gpu_model_resolve_texture_path(queue->model_path, image->uri);
+        char *key = texture_path != NULL ? btbh_gpu_model_texture_share_key(texture_path) : NULL;
+        free(texture_path);
+        if (key != NULL) {
+            if (btbh_gpu_model_decode_queue_shared(queue, key, NULL, format, false)) {
+                free(key);
+                return;
+            }
+            (void)btbh_gpu_model_decode_queue_pend(queue, key, NULL, format, false);
+        }
+    }
+    btbh_gpu_model_decode_queue_image(queue, view);
+}
+
+/* An ORM slot: both sources queued unless the share cache will give its composition. */
+static void btbh_gpu_model_decode_queue_orm(
+    BTBHGPUModelDecodeQueue *queue,
+    const cgltf_texture_view *occlusion_view,
+    const cgltf_texture_view *metallic_roughness_view
+) {
+    if ((occlusion_view == NULL || occlusion_view->texture == NULL) &&
+        (metallic_roughness_view == NULL || metallic_roughness_view->texture == NULL)) {
+        return;
+    }
+    char *occlusion_key = NULL;
+    char *metallic_roughness_key = NULL;
+    const bool shared = queue->share &&
+        btbh_gpu_model_orm_share_key(occlusion_view, queue->model_path, &occlusion_key) &&
+        btbh_gpu_model_orm_share_key(metallic_roughness_view, queue->model_path, &metallic_roughness_key);
+    if (shared) {
+        if (btbh_gpu_model_decode_queue_shared(queue, occlusion_key, metallic_roughness_key,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, true)) {
+            free(metallic_roughness_key);
+            free(occlusion_key);
+            return;
+        }
+        (void)btbh_gpu_model_decode_queue_pend(queue, occlusion_key, metallic_roughness_key,
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, true);
+    } else {
+        free(metallic_roughness_key);
+        free(occlusion_key);
+    }
+    btbh_gpu_model_decode_queue_image(queue, occlusion_view);
+    btbh_gpu_model_decode_queue_image(queue, metallic_roughness_view);
+}
+
+/* Round 11 (b): walks one model's materials as btbh_gpu_model_load_gltf_materials will and queues every image source it
+   would read and decode (external ones and/or embedded ones). The queue's pending shares carry over to the next model
+   it walks (a batch: the share cache as the models' loads, in order, will leave it). */
+static void btbh_gpu_model_decode_queue_model(
+    BTBHGPUModelDecodeQueue *queue,
+    const cgltf_data *data,
+    const char *model_path,
+    bool external,
+    bool embedded
+) {
+    queue->model_path = model_path;
+    queue->owner = data;
+    queue->external = external;
+    queue->embedded = embedded;
+    for (cgltf_size index = 0u; index < data->materials_count; index += 1u) {
+        const cgltf_material *source = &data->materials[index];
+        if (source->has_pbr_metallic_roughness) {
+            btbh_gpu_model_decode_queue_texture(queue, &source->pbr_metallic_roughness.base_color_texture,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB);
+        }
+        btbh_gpu_model_decode_queue_orm(queue, &source->occlusion_texture,
+            &source->pbr_metallic_roughness.metallic_roughness_texture);
+        btbh_gpu_model_decode_queue_texture(queue, &source->normal_texture, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+        btbh_gpu_model_decode_queue_texture(queue, &source->emissive_texture, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB);
+    }
+}
+
+static BTBHGPUModelDecodeQueue *btbh_gpu_model_decode_queue_begin(
+    BTBHGPUDecodeSet *set,
+    BTBHGPUWindow *window,
+    bool share
+) {
+    if (set == NULL) {
+        return NULL;
+    }
+    BTBHGPUModelDecodeQueue *queue = (BTBHGPUModelDecodeQueue *)calloc(1u, sizeof(*queue));
+    if (queue == NULL) {
+        return NULL;
+    }
+    queue->set = set;
+    queue->window = window;
+    queue->share = share;
+    return queue;
+}
+
+static void btbh_gpu_model_decode_queue_end(BTBHGPUModelDecodeQueue *queue) {
+    if (queue == NULL) {
+        return;
+    }
+    for (uint32_t index = 0u; index < queue->pending_count; ++index) {
+        free(queue->pending[index].path);
+        free(queue->pending[index].second_path);
+    }
+    free(queue);
+}
+
+/* One model's queue (a model load's own set): its images, then the workers started. */
+static void btbh_gpu_model_decode_queue(
+    BTBHGPUDecodeSet *set,
+    BTBHGPUWindow *window,
+    const cgltf_data *data,
+    const char *model_path,
+    bool share,
+    bool external,
+    bool embedded
+) {
+    const uint64_t since = btbh_gpu_load_clock();
+    BTBHGPUModelDecodeQueue *queue = btbh_gpu_model_decode_queue_begin(set, window, share);
+    if (queue == NULL) {
+        return;
+    }
+    btbh_gpu_model_decode_queue_model(queue, data, model_path, external, embedded);
+    btbh_gpu_model_decode_queue_end(queue);
+    btbh_gpu_decode_set_start(set);
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_DECODE_QUEUE, since, 0u, 0u);
+}
+
 static bool btbh_gpu_model_load_gltf_materials(
     BTBHGPUModel *model,
     const cgltf_data *data,
     const char *model_path,
     bool load_material_textures,
     bool share_external_textures,
+    const BTBHGPUModelDecode *decode,
     BTBHGPUModelReport *report
 ) {
     model->materials = calloc(
@@ -1208,6 +1618,7 @@ static bool btbh_gpu_model_load_gltf_materials(
                     model_path,
                     SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
                     share_external_textures,
+                    decode,
                     &destination->albedo_texture,
                     report
                 )) {
@@ -1221,6 +1632,7 @@ static bool btbh_gpu_model_load_gltf_materials(
                     .metallic_roughness_texture,
                 model_path,
                 share_external_textures,
+                decode,
                 &destination->orm_texture,
                 report
             )) {
@@ -1232,6 +1644,7 @@ static bool btbh_gpu_model_load_gltf_materials(
                     model_path,
                     SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                     share_external_textures,
+                    decode,
                     &destination->normal_texture,
                     report
                 )) {
@@ -1256,6 +1669,7 @@ static bool btbh_gpu_model_load_gltf_materials(
                 model_path,
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
                 share_external_textures,
+                decode,
                 &destination->emission_texture,
                 report
             )) {
@@ -1420,6 +1834,7 @@ static bool btbh_gpu_model_upload_vertices(
     uint32_t vertex_size
 ) {
     uint32_t offset = 0u;
+    const uint64_t upload_since = btbh_gpu_load_clock();
     destination->vertex_block = btbh_gpu_geometry_arena_upload(
         model->owner->device->gpu,
         &model->owner->vertex_arena,
@@ -1430,6 +1845,7 @@ static bool btbh_gpu_model_upload_vertices(
         vertex_size,
         &offset
     );
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_GEOMETRY_UPLOAD, upload_since, vertex_size, 0u);
     if (destination->vertex_block == NULL) {
         return false;
     }
@@ -1446,6 +1862,7 @@ static bool btbh_gpu_model_upload_indices(
     uint32_t index_size
 ) {
     uint32_t offset = 0u;
+    const uint64_t upload_since = btbh_gpu_load_clock();
     destination->index_block = btbh_gpu_geometry_arena_upload(
         model->owner->device->gpu,
         &model->owner->index_arena,
@@ -1456,6 +1873,7 @@ static bool btbh_gpu_model_upload_indices(
         index_size,
         &offset
     );
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_GEOMETRY_UPLOAD, upload_since, index_size, 0u);
     if (destination->index_block == NULL) {
         return false;
     }
@@ -2659,11 +3077,163 @@ static BTBHGPUModel *btbh_gpu_window_model_load_assimp(
 }
 #endif
 
+/* (Round 11) The time since `since` (0: not timed) into `step`, what `inner` summed meanwhile (counted on its own)
+   apart. */
+static void btbh_gpu_model_note_apart(
+    BTBHGPULoadStep step,
+    uint64_t since,
+    BTBHGPULoadStep inner,
+    uint64_t inner_before
+) {
+    if (since == 0u) {
+        return;
+    }
+    const uint64_t now = SDL_GetTicksNS();
+    const uint64_t inside = btbh_gpu_load_step_total(inner) - inner_before;
+    const uint64_t elapsed = now > since ? now - since : 0u;
+    btbh_gpu_load_step_ns(step, elapsed > inside ? elapsed - inside : 0u, 0u, 0u, false);
+}
+
+/* (Round 11) cgltf's parse, buffers and validation, each timed with its file reads apart. */
+static cgltf_result btbh_gpu_model_parse_timed(
+    const cgltf_options *options,
+    const char *path,
+    cgltf_data **data
+) {
+    const uint64_t since = btbh_gpu_load_clock();
+    const uint64_t reads = btbh_gpu_load_step_total(BTBH_GPU_LOAD_STEP_READ_MODEL);
+    const cgltf_result result = cgltf_parse_file(options, path, data);
+    btbh_gpu_model_note_apart(BTBH_GPU_LOAD_STEP_PARSE, since, BTBH_GPU_LOAD_STEP_READ_MODEL, reads);
+    return result;
+}
+
+static cgltf_result btbh_gpu_model_buffers_and_validate_timed(
+    const cgltf_options *options,
+    cgltf_data *data,
+    const char *path
+) {
+    uint64_t since = btbh_gpu_load_clock();
+    const uint64_t reads = btbh_gpu_load_step_total(BTBH_GPU_LOAD_STEP_READ_MODEL);
+    cgltf_result result = cgltf_load_buffers(options, data, path);
+    btbh_gpu_model_note_apart(BTBH_GPU_LOAD_STEP_BUFFERS, since, BTBH_GPU_LOAD_STEP_READ_MODEL, reads);
+    if (result == cgltf_result_success) {
+        since = btbh_gpu_load_clock();
+        result = cgltf_validate(data);
+        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_VALIDATE, since, 0u, 0u);
+    }
+    return result;
+}
+
+/* (Round 11 (b)) The load's own decode set ends (its workers stopped, its jobs freed: they may read `data`'s embedded
+   images), or in a batch's set this model's embedded images are let go; then cgltf_free, as before. */
+static void btbh_gpu_model_free_data(cgltf_data *data, BTBHGPUModelDecode *decode) {
+    if (decode->owned) {
+        btbh_gpu_decode_set_destroy(decode->set);
+    } else {
+        btbh_gpu_decode_set_release_owner(decode->set, data);
+    }
+    decode->set = NULL;
+    cgltf_free(data);
+}
+
+/* (Round 11, the batch's measurement) A model parsed ahead: cgltf's parse, buffers and validation done (`result` how
+   they ended; `data` NULL when the parse failed), its images queued in the batch's decode set. */
+typedef struct BTBHGPUModelPrepared {
+    cgltf_data *data;
+    cgltf_result result;
+    BTBHGPUDecodeSet *set;
+} BTBHGPUModelPrepared;
+
+static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
+    BTBHGPUWindow *window,
+    const char *path,
+    uint32_t import_flags,
+    BTBHGPUModelReport *report,
+    const BTBHGPUModelPrepared *prepared
+);
+
+/* (Round 11: a load call, timed with BTBH_GPU_DIAG_LOAD_TIMES.) */
 BTBHGPUModel *btbh_gpu_window_model_load_ex(
     BTBHGPUWindow *window,
     const char *path,
     uint32_t import_flags,
     BTBHGPUModelReport *report
+) {
+    BTBHGPULoadScope load_scope;
+    btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL, path);
+    BTBHGPUModel *model = btbh_gpu_window_model_load_ex_body(window, path, import_flags, report, NULL);
+    btbh_gpu_load_scope_end(&load_scope, model != NULL);
+    return model;
+}
+
+void btbh_gpu_window_models_load_batch_test(
+    BTBHGPUWindow *window,
+    const char *const *paths,
+    uint32_t count,
+    uint32_t import_flags,
+    uint32_t threads,
+    BTBHGPUModel **models,
+    BTBHGPUModelReport *reports
+) {
+    if (window == NULL || paths == NULL || models == NULL || reports == NULL) {
+        return;
+    }
+    BTBHGPUModelPrepared *prepared = (BTBHGPUModelPrepared *)calloc(count > 0u ? count : 1u, sizeof(*prepared));
+    if (prepared == NULL) {
+        return;
+    }
+    const bool load_material_textures = (import_flags & BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES) == 0u;
+    const bool share = (import_flags & BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES) != 0u;
+    BTBHGPUDecodeSet *set = load_material_textures ? btbh_gpu_decode_set_create(threads) : NULL;
+    cgltf_options options = {0};
+    options.file.read = btbh_gpu_model_file_read;
+    options.file.release = btbh_gpu_model_file_release;
+    /* Parse ahead, one model after the other, each one's images queued as soon as it is parsed: the workers decode
+       across the models while the calling thread parses the next ones. */
+    {
+        BTBHGPULoadScope load_scope;
+        btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL, "(batch: parse ahead, queue)");
+        BTBHGPUModelDecodeQueue *queue = btbh_gpu_model_decode_queue_begin(set, window, share);
+        for (uint32_t index = 0u; index < count; ++index) {
+            prepared[index].set = set;
+            prepared[index].result = btbh_gpu_model_parse_timed(&options, paths[index], &prepared[index].data);
+            if (prepared[index].result == cgltf_result_success) {
+                prepared[index].result =
+                    btbh_gpu_model_buffers_and_validate_timed(&options, prepared[index].data, paths[index]);
+            }
+            if (queue != NULL && prepared[index].result == cgltf_result_success) {
+                const uint64_t since = btbh_gpu_load_clock();
+                btbh_gpu_model_decode_queue_model(queue, prepared[index].data, paths[index], true, true);
+                btbh_gpu_decode_set_start(set);
+                btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_DECODE_QUEUE, since, 0u, 0u);
+            }
+        }
+        btbh_gpu_model_decode_queue_end(queue);
+        btbh_gpu_load_scope_end(&load_scope, true);
+    }
+    /* Then each model, in order, as its own load call. */
+    for (uint32_t index = 0u; index < count; ++index) {
+        BTBHGPULoadScope load_scope;
+        btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL, paths[index]);
+        models[index] = btbh_gpu_window_model_load_ex_body(window, paths[index], import_flags, &reports[index],
+            &prepared[index]);
+        btbh_gpu_load_scope_end(&load_scope, models[index] != NULL);
+    }
+    {
+        BTBHGPULoadScope load_scope;
+        btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL, "(batch: the decode set's end)");
+        btbh_gpu_decode_set_destroy(set);
+        btbh_gpu_load_scope_end(&load_scope, true);
+    }
+    free(prepared);
+}
+
+static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
+    BTBHGPUWindow *window,
+    const char *path,
+    uint32_t import_flags,
+    BTBHGPUModelReport *report,
+    const BTBHGPUModelPrepared *prepared
 ) {
     if (
         window == NULL ||
@@ -2674,23 +3244,45 @@ BTBHGPUModel *btbh_gpu_window_model_load_ex(
         path == NULL ||
         report == NULL
     ) {
+        if (prepared != NULL) {
+            cgltf_free(prepared->data);
+        }
         return NULL;
     }
     memset(report, 0, sizeof(*report));
+
+    /* (Round 11 (b): the decode jobs, with BTBH_GPU_DIAG_DECODE_THREADS, or a batch's; none otherwise.) */
+    const bool load_material_textures = (import_flags & BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES) == 0u;
+    const bool share_external_textures = (import_flags & BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES) != 0u;
+    const uint32_t decode_threads =
+        load_material_textures && prepared == NULL ? btbh_gpu_decode_thread_request() : 0u;
+    const bool prefetch = decode_threads > 0u && btbh_gpu_decode_prefetch_request();
+    BTBHGPUModelDecode decode;
+    SDL_zero(decode);
+    decode.owned = prepared == NULL;
+    decode.pair = btbh_gpu_decode_pair_request();
 
     cgltf_options options = {0};
     options.file.read = btbh_gpu_model_file_read;
     options.file.release = btbh_gpu_model_file_release;
     cgltf_data *data = NULL;
-    cgltf_result result = cgltf_parse_file(&options, path, &data);
-    if (result == cgltf_result_success) {
-        result = cgltf_load_buffers(&options, data, path);
-    }
-    if (result == cgltf_result_success) {
-        result = cgltf_validate(data);
+    cgltf_result result;
+    if (prepared != NULL) {
+        data = prepared->data;
+        result = prepared->result;
+        decode.set = prepared->set;
+    } else {
+        result = btbh_gpu_model_parse_timed(&options, path, &data);
+        if (result == cgltf_result_success && prefetch) {
+            decode.set = btbh_gpu_decode_set_create(decode_threads);
+            btbh_gpu_model_decode_queue(decode.set, window, data, path, share_external_textures, true, false);
+        }
+        if (result == cgltf_result_success) {
+            result = btbh_gpu_model_buffers_and_validate_timed(&options, data, path);
+        }
     }
     if (result != cgltf_result_success || data == NULL) {
-        cgltf_free(data);
+        btbh_gpu_model_free_data(data, &decode);
 #if defined(BTBH_GPU_HAS_ASSIMP)
         return btbh_gpu_window_model_load_assimp(
             window,
@@ -2704,14 +3296,14 @@ BTBHGPUModel *btbh_gpu_window_model_load_ex(
     }
 
     if (data->materials_count >= UINT32_MAX) {
-        cgltf_free(data);
+        btbh_gpu_model_free_data(data, &decode);
         btbh_gpu_model_error(report, "glTF material count exceeds GPU limits");
         return NULL;
     }
     const uint32_t primitive_count =
         btbh_gpu_model_primitive_count(data);
     if (primitive_count == 0u) {
-        cgltf_free(data);
+        btbh_gpu_model_free_data(data, &decode);
         btbh_gpu_model_error(
             report,
             "glTF model contains no instantiated triangle meshes"
@@ -2721,7 +3313,7 @@ BTBHGPUModel *btbh_gpu_window_model_load_ex(
 
     BTBHGPUModel *model = calloc(1, sizeof(*model));
     if (model == NULL) {
-        cgltf_free(data);
+        btbh_gpu_model_free_data(data, &decode);
         btbh_gpu_model_error(report, "Could not allocate GPU model resource");
         return NULL;
     }
@@ -2731,7 +3323,7 @@ BTBHGPUModel *btbh_gpu_window_model_load_ex(
         sizeof(*model->primitives)
     );
     if (model->primitives == NULL) {
-        cgltf_free(data);
+        btbh_gpu_model_free_data(data, &decode);
         free(model);
         btbh_gpu_model_error(report, "Could not allocate GPU model meshes");
         return NULL;
@@ -2744,25 +3336,41 @@ BTBHGPUModel *btbh_gpu_window_model_load_ex(
     window->model_head = model;
     model->primitive_count = primitive_count;
     model->material_count = (uint32_t) data->materials_count + 1u;
+    if (decode_threads > 0u) {
+        if (decode.set == NULL) {
+            decode.set = btbh_gpu_decode_set_create(decode_threads);
+            btbh_gpu_model_decode_queue(decode.set, window, data, path, share_external_textures, true, true);
+        } else {
+            /* (The prefetch queued the external images after the parse; the embedded ones now, with the buffers.) */
+            btbh_gpu_model_decode_queue(decode.set, window, data, path, share_external_textures, false, true);
+        }
+    }
     if (!btbh_gpu_model_load_gltf_materials(
             model,
             data,
             path,
-            (import_flags
-                & BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES) == 0u,
-            (import_flags
-                & BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES) != 0u,
+            load_material_textures,
+            share_external_textures,
+            &decode,
             report
         )) {
-        cgltf_free(data);
+        btbh_gpu_model_free_data(data, &decode);
         btbh_gpu_model_destroy(model);
         return NULL;
     }
+    if (decode.owned) {
+        btbh_gpu_decode_set_destroy(decode.set);
+    } else {
+        btbh_gpu_decode_set_release_owner(decode.set, data);
+    }
+    decode.set = NULL;
     for (uint32_t axis = 0; axis < 3u; axis += 1u) {
         model->minimum[axis] = FLT_MAX;
         model->maximum[axis] = -FLT_MAX;
     }
 
+    const uint64_t geometry_since = btbh_gpu_load_clock();
+    const uint64_t geometry_uploads = btbh_gpu_load_step_total(BTBH_GPU_LOAD_STEP_GEOMETRY_UPLOAD);
     uint32_t output_index = 0u;
     bool valid = true;
     for (
@@ -2828,6 +3436,8 @@ BTBHGPUModel *btbh_gpu_window_model_load_ex(
             output_index += 1u;
         }
     }
+    btbh_gpu_model_note_apart(BTBH_GPU_LOAD_STEP_GEOMETRY_DECODE, geometry_since, BTBH_GPU_LOAD_STEP_GEOMETRY_UPLOAD,
+        geometry_uploads);
     cgltf_free(data);
 
     if (!valid || output_index != primitive_count) {
@@ -3522,7 +4132,24 @@ static bool btbh_gpu_animation_library_decode(BTBHGPUAnimationLibrary *library) 
     return decoded;
 }
 
+static BTBHGPUAnimationLibrary *btbh_gpu_animation_library_load_body(
+    const char *path,
+    BTBHGPUAnimationLibraryReport *report
+);
+
+/* (Round 11: a load call, timed with BTBH_GPU_DIAG_LOAD_TIMES.) */
 BTBHGPUAnimationLibrary *btbh_gpu_animation_library_load(
+    const char *path,
+    BTBHGPUAnimationLibraryReport *report
+) {
+    BTBHGPULoadScope load_scope;
+    btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_ANIMATIONS, path);
+    BTBHGPUAnimationLibrary *library = btbh_gpu_animation_library_load_body(path, report);
+    btbh_gpu_load_scope_end(&load_scope, library != NULL);
+    return library;
+}
+
+static BTBHGPUAnimationLibrary *btbh_gpu_animation_library_load_body(
     const char *path,
     BTBHGPUAnimationLibraryReport *report
 ) {
@@ -3534,12 +4161,9 @@ BTBHGPUAnimationLibrary *btbh_gpu_animation_library_load(
     options.file.read = btbh_gpu_model_file_read;
     options.file.release = btbh_gpu_model_file_release;
     cgltf_data *data = NULL;
-    cgltf_result result = cgltf_parse_file(&options, path, &data);
+    cgltf_result result = btbh_gpu_model_parse_timed(&options, path, &data);
     if (result == cgltf_result_success) {
-        result = cgltf_load_buffers(&options, data, path);
-    }
-    if (result == cgltf_result_success) {
-        result = cgltf_validate(data);
+        result = btbh_gpu_model_buffers_and_validate_timed(&options, data, path);
     }
     if (
         result != cgltf_result_success ||
@@ -3571,7 +4195,10 @@ BTBHGPUAnimationLibrary *btbh_gpu_animation_library_load(
     }
     library->data = data;
     library->serial = btbh_gpu_animation_next_serial();
-    if (!btbh_gpu_animation_library_decode(library)) {
+    const uint64_t decode_since = btbh_gpu_load_clock();
+    const bool decoded = btbh_gpu_animation_library_decode(library);
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_ANIMATION_DECODE, decode_since, 0u, 0u);
+    if (!decoded) {
         btbh_gpu_animation_library_free_decoded(library);
         cgltf_free(data);
         free(library);
