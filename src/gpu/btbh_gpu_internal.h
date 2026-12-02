@@ -1710,8 +1710,8 @@ void btbh_gpu_staging_release_device(SDL_GPUDevice *device);
    So every later command buffer of the device's thread runs after the batch, as each upload's own did. The pool's
    ranges recorded into it stay lent until it is submitted, then are read by its fence (btbh_gpu_staging_submit_into's
    rules); upload buffers of their own are released once recorded (SDL frees them after the batch has run).
-   A batch whose submit fails is logged once a process (SDL_Log), and the next upload that would join a batch on that
-   device fails with its message (its caller returns the usual failure); later ones batch again.
+   Every batch whose submit fails is logged (SDL_Log: its uploads and SDL's error), and the next upload that would
+   join a batch on that device fails with its message (its caller returns the usual failure); later ones batch again.
    BTBH_GPU_UPLOAD_BATCH=0, read when a device is made, turns it off for that device: 0.26.0's command buffer an
    upload. BTBH_GPU_LOG_UPLOADS=1 prints the counts below (a "BTBH_GPU_UPLOADS" line) at the first frame's start after
    a load's uploads, and at the device's shutdown. */

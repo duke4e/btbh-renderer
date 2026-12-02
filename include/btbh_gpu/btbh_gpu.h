@@ -2435,9 +2435,9 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
    uploads made on other threads still submit their own command buffer. A host that uses a resource uploaded on the
    device's thread from another thread's GPU work, before the device's thread presents, acquires or waits again, must
    turn the batch off (below).
-   A batch whose submit fails is logged once a process (SDL_Log, logcat on Android), and the next upload that would
-   join a batch on that device fails with "An earlier upload batch failed to submit, its <n> uploads lost: <SDL's
-   error>" in its report; later uploads batch again.
+   Every batch whose submit fails is logged (SDL_Log, logcat on Android: its uploads and SDL's error), and the next
+   upload that would join a batch on that device fails with "An earlier upload batch failed to submit, its <n> uploads
+   lost: <SDL's error>" in its report; later uploads batch again.
    The environment variable BTBH_GPU_UPLOAD_BATCH=0, read when a device is made, turns it off for that device (0.26.0's
    command buffer an upload). BTBH_GPU_LOG_UPLOADS=1 prints, at the first frame's start after a load's uploads and at
    the device's shutdown, a line "BTBH_GPU_UPLOADS batch=on|off uploads= own_submits= batches= submits= arena=u/o

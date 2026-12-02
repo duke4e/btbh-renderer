@@ -1586,7 +1586,10 @@ bool btbh_gpu_staging_submit_into(
     btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].serial = btbh_gpu_staging_submitted_serial;
     btbh_gpu_staging_fence_count += 1u;
     for (uint32_t index = 0u; index < transfer_count; ++index) {
-        if (chunks[index] != BTBH_GPU_STAGING_CHUNKS) {
+        /* (Since 0.26.1 a chunk a failed submit left untrusted, last_serial UINT64_MAX, stays so: it never starts
+           again, and goes once nothing is lent from it.) */
+        if (chunks[index] != BTBH_GPU_STAGING_CHUNKS &&
+            btbh_gpu_staging_chunks[chunks[index]].last_serial != UINT64_MAX) {
             btbh_gpu_staging_chunks[chunks[index]].last_serial = btbh_gpu_staging_submitted_serial;
         }
     }
@@ -1669,7 +1672,6 @@ static SDL_AtomicInt btbh_gpu_upload_batches_open;
 static BTBHGPUUploadStats btbh_gpu_upload_totals;
 /* The totals when the last BTBH_GPU_UPLOADS line was printed. */
 static BTBHGPUUploadStats btbh_gpu_upload_printed;
-static SDL_AtomicInt btbh_gpu_upload_failure_said;
 static int btbh_gpu_upload_log_environment = -1;
 
 static bool btbh_gpu_upload_log_enabled(void) {
@@ -1678,6 +1680,13 @@ static bool btbh_gpu_upload_log_enabled(void) {
         btbh_gpu_upload_log_environment = value != NULL && SDL_strcmp(value, "1") == 0 ? 1 : 0;
     }
     return btbh_gpu_upload_log_environment == 1;
+}
+
+static const char *btbh_gpu_upload_flush_name(BTBHGPUUploadFlush reason) {
+    static const char *const names[BTBH_GPU_UPLOAD_FLUSH_REASON_COUNT] = {
+        "count", "bytes", "acquire", "submit", "readback", "frame", "wait", "release",
+    };
+    return (uint32_t)reason < (uint32_t)BTBH_GPU_UPLOAD_FLUSH_REASON_COUNT ? names[reason] : "?";
 }
 
 static uint32_t btbh_gpu_upload_round(uint32_t bytes) {
@@ -1785,7 +1794,8 @@ static bool btbh_gpu_staging_submit_batch(
     btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].serial = btbh_gpu_staging_submitted_serial;
     btbh_gpu_staging_fence_count += 1u;
     for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
-        if (ranges[index] > 0u) {
+        /* (A chunk another upload's failed submit left untrusted stays so.) */
+        if (ranges[index] > 0u && btbh_gpu_staging_chunks[index].last_serial != UINT64_MAX) {
             btbh_gpu_staging_chunks[index].last_serial = btbh_gpu_staging_submitted_serial;
         }
     }
@@ -1836,9 +1846,9 @@ static void btbh_gpu_upload_batch_submit(BTBHGPUUploadBatch *batch, BTBHGPUUploa
             error != NULL && error[0] != '\0' ? error : "SDL set no error"
         );
         batch->failed = true;
-        if (SDL_CompareAndSwapAtomicInt(&btbh_gpu_upload_failure_said, 0, 1)) {
-            SDL_Log("BTBH_GPU_UPLOADS: %s (said once a process; BTBH_GPU_LOG_UPLOADS=1 counts them)", batch->failure);
-        }
+        /* (Every one: a failed submit is rare, a lost device's.) */
+        SDL_Log("BTBH_GPU_UPLOADS: an upload batch failed to submit (%u uploads lost, at %s): %s", (unsigned)copies,
+            btbh_gpu_upload_flush_name(reason), error != NULL && error[0] != '\0' ? error : "SDL set no error");
     }
 }
 
