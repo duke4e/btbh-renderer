@@ -1292,11 +1292,12 @@ bool btbh_gpu_geometry_copy(
     }
     memcpy((uint8_t *)mapped + staging_offset, bytes, size);
     SDL_UnmapGPUTransferBuffer(device, transfer);
-    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    const bool batched = btbh_gpu_upload_batch_on();
+    SDL_GPUCommandBuffer *command = batched ? btbh_gpu_upload_batch_command(device) : SDL_AcquireGPUCommandBuffer(device);
     SDL_GPUCopyPass *copy =
         command != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
     if (copy == NULL) {
-        if (command != NULL) {
+        if (command != NULL && !batched) {
             (void) SDL_CancelGPUCommandBuffer(command);
         }
         btbh_gpu_staging_abandon(device, transfer);
@@ -1311,6 +1312,10 @@ bool btbh_gpu_geometry_copy(
     destination.size = size;
     SDL_UploadToGPUBuffer(copy, &source, &destination, false);
     SDL_EndGPUCopyPass(copy);
+    if (batched) {
+        btbh_gpu_upload_batch_add(device, transfer);
+        return true;
+    }
     return btbh_gpu_staging_submit(device, command, transfer);
 }
 

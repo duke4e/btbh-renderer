@@ -1709,4 +1709,16 @@ uint32_t btbh_gpu_unpresented_submit_count(void);
 #define SDL_CreateGPUBuffer(device, info) btbh_gpu_create_buffer_at((device), (info), __func__)
 #define SDL_CreateGPUTransferBuffer(device, info) btbh_gpu_create_transfer_buffer_at((device), (info), __func__)
 
+/* DIAGNOSTIC (the Xiaomi's start, 2026-12-02): the geometry arena's copies recorded into one command buffer and
+   submitted before any other command buffer is acquired (so in order), instead of a command buffer each: on the
+   Adreno 650 each acquire and begin allocates GPU memory through the kernel (ioctl_kgsl_sharedmem_alloc), about
+   5.6 ms a copy. BTBH_GPU_DIAG_UPLOAD_BATCH=0 turns it off. */
+bool btbh_gpu_upload_batch_on(void);
+SDL_GPUCommandBuffer *btbh_gpu_upload_batch_command(SDL_GPUDevice *device);
+void btbh_gpu_upload_batch_add(SDL_GPUDevice *device, SDL_GPUTransferBuffer *transfer);
+void btbh_gpu_upload_batch_flush(void);
+SDL_GPUCommandBuffer *btbh_gpu_acquire_command_buffer_flushing(SDL_GPUDevice *device);
+#define SDL_AcquireGPUCommandBuffer(device) btbh_gpu_acquire_command_buffer_flushing(device)
+
 #endif
+

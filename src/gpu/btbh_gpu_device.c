@@ -1362,6 +1362,7 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
 }
 
 void btbh_gpu_staging_release_device(SDL_GPUDevice *device) {
+    btbh_gpu_upload_batch_flush();
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
     const bool pooled = device != NULL && btbh_gpu_staging_device == device;
     SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
@@ -1593,6 +1594,144 @@ bool btbh_gpu_staging_submit_into(
     return true;
 }
 
+/* DIAGNOSTIC: btbh_gpu_staging_submit_into's pooled path for any number of transfer buffers (one entry per range). */
+static bool btbh_gpu_staging_submit_many(
+    SDL_GPUDevice *device,
+    SDL_GPUCommandBuffer *command,
+    SDL_GPUTransferBuffer *const *transfers,
+    uint32_t transfer_count
+) {
+    uint32_t *chunks = SDL_malloc(SDL_max(transfer_count, 1u) * sizeof(*chunks));
+    if (chunks == NULL) {
+        return false;
+    }
+    uint32_t pooled = 0u;
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    for (uint32_t index = 0u; index < transfer_count; ++index) {
+        chunks[index] = btbh_gpu_staging_lending_chunk(device, transfers[index]);
+        pooled += chunks[index] != BTBH_GPU_STAGING_CHUNKS ? 1u : 0u;
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    SDL_GPUFence *fence = pooled == 0u ? NULL : SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    const bool submitted = pooled == 0u ? SDL_SubmitGPUCommandBuffer(command) : fence != NULL;
+    for (uint32_t index = 0u; index < transfer_count; ++index) {
+        if (transfers[index] != NULL && chunks[index] == BTBH_GPU_STAGING_CHUNKS) {
+            SDL_ReleaseGPUTransferBuffer(device, transfers[index]);
+        }
+    }
+    if (pooled == 0u) {
+        SDL_free(chunks);
+        return submitted;
+    }
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    for (uint32_t index = 0u; index < transfer_count; ++index) {
+        if (chunks[index] != BTBH_GPU_STAGING_CHUNKS) {
+            btbh_gpu_staging_chunks[chunks[index]].lent -= 1u;
+        }
+    }
+    if (fence == NULL) {
+        for (uint32_t index = 0u; index < transfer_count; ++index) {
+            if (chunks[index] != BTBH_GPU_STAGING_CHUNKS && btbh_gpu_staging_chunks[chunks[index]].transfer != NULL) {
+                btbh_gpu_staging_chunks[chunks[index]].cursor = btbh_gpu_staging_chunks[chunks[index]].size;
+                btbh_gpu_staging_chunks[chunks[index]].last_serial = UINT64_MAX;
+            }
+        }
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        SDL_free(chunks);
+        return false;
+    }
+    if (btbh_gpu_staging_fence_count == btbh_gpu_staging_fence_capacity) {
+        const uint32_t capacity = btbh_gpu_staging_fence_capacity == 0u ? 64u : btbh_gpu_staging_fence_capacity * 2u;
+        BTBHGPUStagingFence *fences = SDL_realloc(btbh_gpu_staging_fences, capacity * sizeof(*btbh_gpu_staging_fences));
+        if (fences == NULL) {
+            SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+            (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+            SDL_ReleaseGPUFence(device, fence);
+            SDL_free(chunks);
+            return true;
+        }
+        btbh_gpu_staging_fences = fences;
+        btbh_gpu_staging_fence_capacity = capacity;
+    }
+    btbh_gpu_staging_submitted_serial += 1u;
+    btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].fence = fence;
+    btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].serial = btbh_gpu_staging_submitted_serial;
+    btbh_gpu_staging_fence_count += 1u;
+    for (uint32_t index = 0u; index < transfer_count; ++index) {
+        if (chunks[index] != BTBH_GPU_STAGING_CHUNKS) {
+            btbh_gpu_staging_chunks[chunks[index]].last_serial = btbh_gpu_staging_submitted_serial;
+        }
+    }
+    btbh_gpu_staging_poll();
+    btbh_gpu_staging_trim(btbh_gpu_staging_budget);
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    SDL_free(chunks);
+    return true;
+}
+
+static struct {
+    SDL_GPUDevice *device;
+    SDL_GPUCommandBuffer *command;
+    SDL_GPUTransferBuffer **transfers;
+    uint32_t count;
+    uint32_t capacity;
+} btbh_gpu_upload_batch;
+
+bool btbh_gpu_upload_batch_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *value = SDL_getenv("BTBH_GPU_DIAG_UPLOAD_BATCH");
+        on = value == NULL || SDL_strcmp(value, "0") != 0 ? 1 : 0;
+    }
+    return on == 1;
+}
+
+SDL_GPUCommandBuffer *btbh_gpu_upload_batch_command(SDL_GPUDevice *device) {
+    if (btbh_gpu_upload_batch.command != NULL && btbh_gpu_upload_batch.device != device) {
+        btbh_gpu_upload_batch_flush();
+    }
+    if (btbh_gpu_upload_batch.command == NULL) {
+        btbh_gpu_upload_batch.command = (SDL_AcquireGPUCommandBuffer)(device);
+        btbh_gpu_upload_batch.device = device;
+    }
+    return btbh_gpu_upload_batch.command;
+}
+
+void btbh_gpu_upload_batch_add(SDL_GPUDevice *device, SDL_GPUTransferBuffer *transfer) {
+    (void)device;
+    if (btbh_gpu_upload_batch.count == btbh_gpu_upload_batch.capacity) {
+        const uint32_t capacity = btbh_gpu_upload_batch.capacity == 0u ? 256u : btbh_gpu_upload_batch.capacity * 2u;
+        SDL_GPUTransferBuffer **transfers =
+            SDL_realloc(btbh_gpu_upload_batch.transfers, capacity * sizeof(*btbh_gpu_upload_batch.transfers));
+        if (transfers == NULL) {
+            btbh_gpu_upload_batch_flush();
+            return;
+        }
+        btbh_gpu_upload_batch.transfers = transfers;
+        btbh_gpu_upload_batch.capacity = capacity;
+    }
+    btbh_gpu_upload_batch.transfers[btbh_gpu_upload_batch.count++] = transfer;
+    if (btbh_gpu_upload_batch.count >= 512u) {
+        btbh_gpu_upload_batch_flush();
+    }
+}
+
+void btbh_gpu_upload_batch_flush(void) {
+    if (btbh_gpu_upload_batch.command == NULL) {
+        return;
+    }
+    SDL_GPUCommandBuffer *command = btbh_gpu_upload_batch.command;
+    btbh_gpu_upload_batch.command = NULL;
+    (void)btbh_gpu_staging_submit_many(btbh_gpu_upload_batch.device, command, btbh_gpu_upload_batch.transfers,
+                                       btbh_gpu_upload_batch.count);
+    btbh_gpu_upload_batch.count = 0u;
+}
+
+SDL_GPUCommandBuffer *btbh_gpu_acquire_command_buffer_flushing(SDL_GPUDevice *device) {
+    btbh_gpu_upload_batch_flush();
+    return (SDL_AcquireGPUCommandBuffer)(device);
+}
+
 bool btbh_gpu_staging_submit(
     SDL_GPUDevice *device,
     SDL_GPUCommandBuffer *command,
@@ -1623,11 +1762,17 @@ void btbh_gpu_staging_abandon(SDL_GPUDevice *device, SDL_GPUTransferBuffer *tran
 static SDL_AtomicInt btbh_gpu_unpresented_submits;
 
 bool btbh_gpu_submit_counted(SDL_GPUCommandBuffer *command) {
+    if (command != btbh_gpu_upload_batch.command) {
+        btbh_gpu_upload_batch_flush();
+    }
     (void)SDL_AddAtomicInt(&btbh_gpu_unpresented_submits, 1);
     return (SDL_SubmitGPUCommandBuffer)(command);
 }
 
 SDL_GPUFence *btbh_gpu_submit_counted_and_acquire_fence(SDL_GPUCommandBuffer *command) {
+    if (command != btbh_gpu_upload_batch.command) {
+        btbh_gpu_upload_batch_flush();
+    }
     (void)SDL_AddAtomicInt(&btbh_gpu_unpresented_submits, 1);
     return (SDL_SubmitGPUCommandBufferAndAcquireFence)(command);
 }
