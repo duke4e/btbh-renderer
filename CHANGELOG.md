@@ -105,7 +105,9 @@ identity against 0.16.0's build in four modes, 421 images a mode, 0 px different
 through `present_views` and with the cost log and its pass frames on; the views smoke in the four modes; the changed C
 files through clang 19 `-Wall -Wextra -Wpedantic -Werror` natively and as `__APPLE__`. The SPIR-V outputs are byte for
 byte 0.26.0's. An independent review found no ordering or staging-lifetime bug on the device's thread; its findings 2
-and 4 are fixed above. Still to run: v2 on the Xiaomi (cold
+and 4 are fixed above, and a delta review's finding on that fix (the chunk-capacity cap, its probe's 2,000 submits
+after a big texture) too: the probe's four cases now take 4 submits each, and the checks above ran again on the
+fix. Still to run: v2 on the Xiaomi (cold
 tap-to-menu and the libraries' time, three runs each with the batch on and off, and the `BTBH_GPU_UPLOADS` lines), and
 the Metal build (`check.sh`).
 
