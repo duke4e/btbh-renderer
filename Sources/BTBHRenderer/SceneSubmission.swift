@@ -430,6 +430,8 @@ public struct FrameDescriptor: Sendable {
     public let resetsTemporalHistory: Bool
     /// Seconds since the previous frame, for the temporal upscaler.
     public let frameSeconds: Float
+    /// `UpscaleMode.taauPhone`'s options (since 0.27.0); ignored by the other modes.
+    public let phoneTAAU: PhoneTAAUOptions
 
     public init(
         camera: RenderCamera,
@@ -440,7 +442,8 @@ public struct FrameDescriptor: Sendable {
         postChain: PostChainDescriptor = .empty,
         viewport: NormalizedViewport = .full,
         resetsTemporalHistory: Bool = false,
-        frameSeconds: Float = 1.0 / 60.0
+        frameSeconds: Float = 1.0 / 60.0,
+        phoneTAAU: PhoneTAAUOptions = .default
     ) {
         self.camera = camera
         self.environment = environment
@@ -451,6 +454,7 @@ public struct FrameDescriptor: Sendable {
         self.viewport = viewport
         self.resetsTemporalHistory = resetsTemporalHistory
         self.frameSeconds = frameSeconds
+        self.phoneTAAU = phoneTAAU
     }
 }
 

@@ -682,6 +682,37 @@ bool btbh_gpu_scene_prepare_bones_for_test(
     uint32_t *palette_hit_count
 );
 
+/* The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE), for its smoke: what the window's scene runtime holds
+   and what its last frame did (btbh_gpu_window_scene_taau_state). */
+typedef struct BTBHGPUTAAUState {
+    /* The resolve's pipelines made: [0] the mask's, [1] the boxes' (BTBHGPUTAAUResolve). */
+    bool resolve_made[2];
+    /* The silhouette pass's pipelines made, a bit by vertex kind: 1 static, 2 skinned, 4 with a world-detail table,
+       8 lifted, 16 lifted with a table. */
+    uint32_t silhouette_kinds;
+    /* The history (RGBA8), the composite (the frame's format) and the silhouette mask (R8), their sizes (0: none). */
+    uint32_t history_width;
+    uint32_t history_height;
+    uint32_t composite_width;
+    uint32_t composite_height;
+    uint32_t mask_width;
+    uint32_t mask_height;
+    /* The last frame that ran the mode: whether it did (false after a frame that didn't), the prepared geometries the
+       CPU found moving of their own and of them those it kept (one or none with the heaviest alone), the draws its
+       silhouette pass drew, and its boxes (count, and the moving instances they came from before merging). */
+    bool ran;
+    uint32_t moving_geometries;
+    uint32_t kept_geometries;
+    uint32_t silhouette_draws;
+    uint32_t box_count;
+    uint32_t box_sources;
+    float boxes[16u * 8u];
+} BTBHGPUTAAUState;
+/* Fills `state` (zeroed without a scene runtime). */
+void btbh_gpu_window_scene_taau_state(const BTBHGPUWindow *window, BTBHGPUTAAUState *state);
+/* The silhouette mask (R8 at the render size; NULL before a frame made one), for the smoke's read-back. */
+SDL_GPUTexture *btbh_gpu_window_scene_taau_mask(const BTBHGPUWindow *window, uint32_t *width, uint32_t *height);
+
 /* RFC 0011 phase 1b, the run key (btbh_gpu_scene.c): whether `batch` continues the run of `previous`, the batch the
    pass drew before it, so that it binds and pushes nothing but its vertex and index buffers. True when the two are
    equal, byte for byte, in every field but kind, model, custom_mesh, material_slot, first_instance and
@@ -1110,7 +1141,11 @@ typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_DISTORTION = 20,                  /* post: RFC 0018's source pass, before bloom (printed only
                                                             by the frames that draw it; the displaced composite stays
                                                             in composite) */
-    BTBH_GPU_COST_STEP_COUNT = 21
+    BTBH_GPU_COST_STEP_TAAU_MOVING = 21,                 /* post (0.27.0): the phone TAAU's silhouette pass (printed
+                                                            only by the frames that run it: not with the boxes) */
+    BTBH_GPU_COST_STEP_TAAU_RESOLVE = 22,                /* post (0.27.0): the phone TAAU's resolve, history and
+                                                            composite at once (printed only by the frames that run it) */
+    BTBH_GPU_COST_STEP_COUNT = 23
 } BTBHGPUCostStep;
 /* In a pass frame: the passes recorded since the current step began go to it (submitted, waited for and the next
    command buffer acquired, as btbh_gpu_cost_split does), and `step` begins; a group's split ends the current step.

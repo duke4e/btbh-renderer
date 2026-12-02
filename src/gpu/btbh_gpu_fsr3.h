@@ -188,4 +188,97 @@ void btbh_gpu_fsr3_jitter_offset(
     float *jitter_y
 );
 
+/* ---- The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) ----
+   Its history and its resolve, a fullscreen fragment pass (production_taau_resolve_mask.frag or _boxes.frag with
+   production_post.vert, whose pipelines the scene makes for the frame's format and keeps here): the frame blended into an
+   RGBA8 history at the render size, and the frame's composite written beside it (production_taau.hlsli). It takes FSR 3's
+   jitter (btbh_gpu_fsr3_next_jitter on the scene's FSR 3 runtime, at a ratio of 1) and the scene's depth. Round 9b's
+   resolve (diag/phone-upscale-round9) for the options Be The Bullet Hell v2 measured on its phone. */
+
+/* The resolve's two variants: the silhouette pass's mask, or the moving draws' boxes in its block. */
+typedef enum BTBHGPUTAAUResolve {
+    BTBH_GPU_TAAU_RESOLVE_MASK = 0,
+    BTBH_GPU_TAAU_RESOLVE_BOXES = 1,
+    BTBH_GPU_TAAU_RESOLVE_COUNT = 2
+} BTBHGPUTAAUResolve;
+
+/* The boxes the box resolve's block holds at most (TAAU_BOXES in production_taau.hlsli), the floats of a box (its UV
+   rectangle: min x, min y, max x, max y; its depth range: nearest, farthest; two unused), and the screen's tiles
+   (TAAU_TILES_X x TAAU_TILES_Y): each tile's 16 bits say which boxes touch it, so a pixel tests those alone. */
+#define BTBH_GPU_TAAU_BOXES 16u
+#define BTBH_GPU_TAAU_BOX_FLOATS 8u
+#define BTBH_GPU_TAAU_TILES_X 16u
+#define BTBH_GPU_TAAU_TILES_Y 8u
+
+typedef struct BTBHGPUTAAURuntime {
+    /* The resolve's pipelines by BTBHGPUTAAUResolve, made by the scene (NULL until a frame or prewarm needs one) for
+       resolve_composite_format, the frame's format they write the composite in; released here. */
+    SDL_GPUGraphicsPipeline *resolve[BTBH_GPU_TAAU_RESOLVE_COUNT];
+    SDL_GPUTextureFormat resolve_composite_format;
+    SDL_GPUSampler *point_sampler;
+    SDL_GPUSampler *linear_sampler;
+    /* RGBA8 at the render size: rgb the picture, a the weight it has accumulated (at 1/32); written in turn. */
+    SDL_GPUTexture *history[2];
+    uint32_t width;
+    uint32_t height;
+    uint32_t write_index;
+    /* The frames resolved (the dither's seed). */
+    uint32_t frame;
+    bool history_valid;
+    /* An encode failed: the mode runs as LINEAR from then on (said once, with logged_failure). */
+    bool unavailable;
+    bool logged_failure;
+} BTBHGPUTAAURuntime;
+
+typedef struct BTBHGPUTAAUInputs {
+    /* The frame (its post chain's result in the frame's format) and the scene's depth, at the render size. */
+    SDL_GPUTexture *color;
+    SDL_GPUTexture *depth;
+    /* The silhouette pass's R8 mask at the render size (BTBH_GPU_TAAU_RESOLVE_MASK). */
+    SDL_GPUTexture *mask;
+    /* The frame's composite, the render size in the frame's format: the resolve's second target. */
+    SDL_GPUTexture *composite;
+    uint32_t width;
+    uint32_t height;
+    /* This frame's jitter in render pixels (FSR 3's: x right, y down). */
+    float jitter_x;
+    float jitter_y;
+    /* Both without the jitter (column-major, clip = matrix x position): the previous frame's view-projection and the
+       inverse of this frame's. */
+    float previous_view_projection[16];
+    float inverse_view_projection[16];
+    bool reset;
+    /* BTBH_GPU_TAAU_RESOLVE_BOXES: the boxes, BTBH_GPU_TAAU_BOX_FLOATS floats each (at most BTBH_GPU_TAAU_BOXES taken). */
+    const float *boxes;
+    uint32_t box_count;
+} BTBHGPUTAAUInputs;
+
+/* Makes the samplers and sizes the history (RGBA8, the render size; made again at a new size, the history then
+   starting anew). False with the message when it can't. */
+bool btbh_gpu_taau_prepare(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime,
+    uint32_t width,
+    uint32_t height,
+    char *message,
+    size_t message_capacity
+);
+
+/* Encodes the resolve (`resolve`'s pipeline, which must be made) into the next history texture and the composite;
+   returns the history texture written, NULL when it failed (SDL's error says why). */
+SDL_GPUTexture *btbh_gpu_taau_encode(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUTAAURuntime *runtime,
+    BTBHGPUTAAUResolve resolve,
+    const BTBHGPUTAAUInputs *inputs
+);
+
+/* The next frame starts a new history. */
+void btbh_gpu_taau_invalidate_history(BTBHGPUTAAURuntime *runtime);
+
+void btbh_gpu_taau_release(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime
+);
+
 #endif

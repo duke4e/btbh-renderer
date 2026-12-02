@@ -362,6 +362,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # array, drawn with production_post.vert into each layer and level the first time a lean frame or prewarm
         # makes a lean pipeline.
         "production_detail_bake.frag|fragment"
+        # The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE): its resolve, production_taau.hlsli with the
+        # silhouette pass's mask or with the moving draws' screen boxes (BTBH_GPU_SCENE_TAAU_MOVING_BOXES), and the
+        # silhouette pass's fragment shader, drawn with the opaque pass's own vertex shaders.
+        "production_taau_resolve_mask.frag|fragment"
+        "production_taau_resolve_boxes.frag|fragment"
+        "production_taau_silhouette.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -499,6 +505,14 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/fsr3/*.hlsli"
             )
             list(APPEND _shader_dependencies ${_fsr3_headers})
+        endif()
+        # (0.27.0: the phone TAAU's two resolves are production_taau.hlsli with a define.)
+        if(_shader_name MATCHES "^production_taau_resolve_")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_taau.hlsli"
+            )
         endif()
         if(_shader_name MATCHES "^production_smaa_")
             list(
@@ -677,6 +691,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # storage textures), so they do not compile to metallib; btbh_gpu_fsr3 keeps FSR 1 on Metal.
         set(_shader_metallib_supported TRUE)
         if(_shader_name MATCHES "^production_fsr3_(accumulate|luma_instability|luma_pyramid|prepare_inputs|prepare_reactivity|shading_change_pyramid)\\.comp$")
+            set(_shader_metallib_supported FALSE)
+        endif()
+        # (0.27.0: the phone TAAU's shaders were made for Android's Vulkan; their MSL is generated and checked, but they
+        # have never been compiled on a Mac, so they make no metallib and cannot break a Mac build. On Metal the mode
+        # finds its resolve missing and the frame runs LINEAR, as its report says.)
+        if(_shader_name MATCHES "^production_taau_")
             set(_shader_metallib_supported FALSE)
         endif()
         if(APPLE AND _shader_metallib_supported)
@@ -1807,6 +1827,47 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_scene_lean_look_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_scene_lean_look_smoke COMMAND btbh_gpu_scene_lean_look_smoke)
         set_tests_properties(btbh_gpu_scene_lean_look_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) in its four variants (the silhouette pass or
+        # the boxes; the heaviest moving draw or all): its prewarm makes exactly its resources and its frames nothing, the
+        # CPU's pick of the draws moving of their own (a moving box, a skinned quad), the lean frame's _lean_spot, the
+        # fallbacks to LINEAR and the refused bit, the frames byte for byte in two windows, a still scene's convergence
+        # and a striped moving body kept solid; hidden windows. Its _cost_log run (BTBH_TAAU_SMOKE_COST_LOG=1) checks the
+        # cost log's tier=lean and the taau steps each variant runs.
+        add_executable(btbh_gpu_scene_taau_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_taau_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_taau_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_taau_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_taau_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_taau_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_taau_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_taau_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_taau_smoke COMMAND btbh_gpu_scene_taau_smoke)
+        set_tests_properties(btbh_gpu_scene_taau_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_scene_taau_smoke_cost_log COMMAND btbh_gpu_scene_taau_smoke)
+        set_tests_properties(btbh_gpu_scene_taau_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_TAAU_SMOKE_COST_LOG=1"
+        )
 
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
