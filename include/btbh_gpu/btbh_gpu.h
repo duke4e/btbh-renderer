@@ -861,18 +861,32 @@ typedef enum BTBHGPUSceneUpscaleMode {
      *   for bit) and keeps the body whose screen box (its moving draws' boxes, below, together) covers the most render
      *   pixels, every primitive of it (the first of equals; a body without bounds counts 0). So a kaiju larger on the
      *   screen than any one member of an army is the one kept, however many draws, indices or instances the army has;
-     *   an army of small bodies keeps its largest member alone, and the rest smear. BTBH_GPU_SCENE_TAAU_MOVING_ALL
-     *   keeps every moving draw. Then either a silhouette pass (the cost log's taau_moving step: those draws again,
-     *   with their own vertex shaders, depth EQUAL against the scene's depth, into an R8 mask) marks their texels, or
-     *   (BTBH_GPU_SCENE_TAAU_MOVING_BOXES) their boxes, at most 16, go to the resolve with no pass. A draw's box is its
-     *   bounds (a skinned one's: each joint's own vertices' box under that joint's palette; a billboard's sphere; a
-     *   lift's range) projected, clipped to the screen and to the near plane, grown by 1.5 render texels, with its
-     *   depth range; without bounds (a custom mesh made without them), the whole screen at every depth. A skinned box
-     *   is still loose: on Be The Bullet Hell v2's kaiju, framed to fill the screen, 23.5 to 37 % of it where their
-     *   silhouettes' own rectangles are 16.5 to 23 %. Only the transient instances (no persistent instance buffer: their
-     *   instances aren't on the CPU) of opaque batches, skinned or not, are looked at. A moving draw shows this frame
-     *   alone there, solid but not anti-aliased while it moves, and softer than LINEAR; it gets its history back the
-     *   frame it stops.
+     *   an army of small bodies keeps its largest member alone, and the rest smear. A part drawn as a draw of its own
+     *   (a weapon or prop as another model or mesh, at its own transform) is a body of its own, and smears while the
+     *   body is kept. The body kept last frame by its pose (its BTBHGPUAnimationPose, the one identity a body keeps
+     *   from frame to frame) stays kept unless another covers 1.25 times its pixels; other bodies have no lasting
+     *   identity (their keys hold their transforms), so two of them close in size can trade places from frame to frame,
+     *   the one not kept smearing those frames. A rigid body (an instance of an unposed model or custom mesh, neither
+     *   billboarded nor lifted) is bounded first, cheaply (a sphere round its box, projected; under a bend, with the
+     *   bend's reach): one that can't beat the body kept so far isn't looked at further, and one whose bound covers
+     *   fewer than 64 render texels counts only when nothing larger moves (then the moving one with the largest bound
+     *   is kept). The pick's CPU time grows with the moving instances on the screen, a few tens of nanoseconds each
+     *   while a larger body is kept: on a desktop, 2,000 moving shots, 500 moving enemies, the world bent at 1/160 and
+     *   a kaiju-sized body walking, about 35 us a frame; with no body larger than the enemies moving, about 0.2 ms
+     *   (each enemy could be the largest, and most are looked at whole). BTBH_GPU_SCENE_TAAU_MOVING_ALL keeps every
+     *   moving draw (looking at a geometry's instances until one moves, with the silhouette pass; at every moving
+     *   instance's box, about half a microsecond each, with the boxes). Then either a silhouette pass (the cost log's
+     *   taau_moving step: those draws again, with their own vertex shaders, depth EQUAL against the scene's depth, into
+     *   an R8 mask) marks their texels, or (BTBH_GPU_SCENE_TAAU_MOVING_BOXES) their boxes, at most 16, go to the
+     *   resolve with no pass. A draw's box is its bounds (a skinned one's: each joint's own vertices' box under that
+     *   joint's palette; a billboard's sphere; a lift's range) projected, clipped to the screen and to the near plane
+     *   (of the renderer's standard depth, 0 near and 1 far: a reversed-depth projection would under-cover), grown by
+     *   1.5 render texels, with its depth range; without bounds (a custom mesh made without them), the whole screen at
+     *   every depth. A skinned box is still loose: on Be The Bullet Hell v2's kaiju, framed to fill the screen, 23.5 to
+     *   37 % of it where their silhouettes' own rectangles are 16.5 to 23 %. Only the transient instances (no
+     *   persistent instance buffer: their instances aren't on the CPU) of opaque batches, skinned or not, are looked
+     *   at. A moving draw shows this frame alone there, solid but not anti-aliased while it moves, and softer than
+     *   LINEAR; it gets its history back the frame it stops.
      * - The history follows the camera alone, reprojected from the depth as the world is drawn: with world curvature
      *   (post->world_curvature) whose centre moves between frames (a top-down camera's: the Swift layer's default
      *   centre is the camera's target, which moves with every pan) the ground's bend moves under the history, which the
@@ -886,10 +900,13 @@ typedef enum BTBHGPUSceneUpscaleMode {
      * - It runs on a window's present of one view over the whole frame, in SDR. Elsewhere it runs as LINEAR (with
      *   post->anti_aliasing as asked), and the report says LINEAR: a present of clipped views, a render into a target
      *   or a target view (never temporal, as FSR 3), a radiance cascades debug view, an HDR frame (RFC 0017: its RGBA8
-     *   history can't hold one), and a device or build without its resources (its shaders, an RGBA8 colour target);
-     *   a resolve or silhouette pass that fails, or a silhouette pipeline that can't be made, turns the mode off for the
-     *   window from that frame on. One warning in SDL's log says why, once a window, and nothing is tried again
-     *   (a missing file is looked for once). Its shaders are production_taau_resolve_mask.frag (or _boxes.frag with
+     *   history can't hold one), and a device or build without its resources (its shaders, an RGBA8 colour target).
+     *   A variant whose resolve shader is missing or whose resolve pipeline can't be made runs as LINEAR (the other
+     *   resolve's variants can still run); a silhouette pipeline that can't be made turns the two silhouette variants
+     *   off for the window (the boxes still run); a silhouette pass that can't begin, or a resolve that fails, turns
+     *   the mode off for the window. Each from that frame on: nothing is tried again (a missing file is looked for
+     *   once), and one warning in SDL's log, once a window, says the first. Its shaders are
+     *   production_taau_resolve_mask.frag (or _boxes.frag with
      *   BTBH_GPU_SCENE_TAAU_MOVING_BOXES) beside the present's post fragment shader and production_taau_silhouette.frag
      *   beside its post vertex shader; on Metal none is built (0.27.0 never compiled them on a Mac: the build makes no
      *   metallib of them and tools/check.sh asks for none), so it runs as LINEAR there, its history never made.

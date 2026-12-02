@@ -463,9 +463,12 @@ typedef struct BTBHGPUSceneTemporalPalette {
 } BTBHGPUSceneTemporalPalette;
 
 /* The phone TAAU's pick (btbh_gpu_scene_taau_prepare_moving): one moving instance of one prepared geometry (its place
-   among them, its instance, the body it joins, its body key but for the transform, whether it has bounds, its screen
-   box's UV rectangle and depth range), and one body (its key: source, words, hash and the instance whose 16 transform
-   floats it holds; whether a mover of it has bounds and one hasn't, and its movers' box). */
+   among them, its instance, the body it joins, its body key but for the transform, whether it has bounds, whether its
+   source is a BTBHGPUAnimationPose, its screen box's UV rectangle and depth range), and one body (its key: source,
+   words, hash and the instance whose 16 transform floats it holds; whether a mover of it has bounds and one hasn't,
+   whether it is a pose's, and its movers' box); and a rigid geometry or instance the pick bounds first (its batch, its
+   geometry in the batch, its place, its instance, the render texels its bound covers, its order among those set
+   aside). */
 typedef struct BTBHGPUSceneTAAUMover {
     uint32_t place;
     uint32_t instance;
@@ -473,6 +476,7 @@ typedef struct BTBHGPUSceneTAAUMover {
     uint32_t key_a;
     uint32_t key_b;
     bool bounded;
+    bool posed;
     const void *source;
     float box[6];
 } BTBHGPUSceneTAAUMover;
@@ -485,8 +489,18 @@ typedef struct BTBHGPUSceneTAAUBody {
     uint32_t instance;
     bool bounded;
     bool unbounded;
+    bool posed;
     float box[6];
 } BTBHGPUSceneTAAUBody;
+
+typedef struct BTBHGPUSceneTAAURigid {
+    uint32_t batch;
+    uint32_t geometry;
+    uint32_t place;
+    uint32_t instance;
+    float texels;
+    uint32_t order;
+} BTBHGPUSceneTAAURigid;
 
 /* RFC 0012: one set of static model pipelines, indexed as model_pipelines. */
 typedef SDL_GPUGraphicsPipeline *BTBHGPUSceneModelPipelineSet[
@@ -957,6 +971,16 @@ struct BTBHGPUSceneRuntime {
     uint32_t taau_body_capacity;
     uint32_t *taau_body_table;
     uint32_t taau_body_table_capacity;
+    /* The pick's rigid geometries, the rigid instances it looks at whole and its tiny ones (each with its capacity),
+       and the pose of the body it kept last (NULL: none, or a body without one): that body stays kept until another
+       is clearly larger. */
+    BTBHGPUSceneTAAURigid *taau_rigid;
+    uint32_t taau_rigid_capacity;
+    BTBHGPUSceneTAAURigid *taau_ranked;
+    uint32_t taau_ranked_capacity;
+    BTBHGPUSceneTAAURigid *taau_tiny;
+    uint32_t taau_tiny_capacity;
+    const void *taau_kept_pose;
     float taau_boxes[BTBH_GPU_TAAU_BOXES * BTBH_GPU_TAAU_BOX_FLOATS];
     uint32_t taau_box_count;
     uint32_t taau_box_sources;
@@ -12616,6 +12640,11 @@ static const char *const btbh_gpu_scene_taau_resolve_files[BTBH_GPU_TAAU_RESOLVE
 #define BTBH_GPU_SCENE_TAAU_KINDS 5u
 /* A draw moves of its own when its own motion this frame is past this many output pixels (Round 9b's threshold). */
 #define BTBH_GPU_SCENE_TAAU_MOVING_PIXELS 0.5f
+/* The largest-body pick: a rigid mover whose bound covers fewer render texels than this (an 8 x 8 box, its margin
+   included) is tiny, and counts only when no other body moves; the body kept last frame (by its pose) stays kept until
+   another covers this many times its texels. */
+#define BTBH_GPU_SCENE_TAAU_TINY_TEXELS 64.0f
+#define BTBH_GPU_SCENE_TAAU_HYSTERESIS 1.25f
 
 /* The resolve's pipeline for `resolve`: production_post.vert and its file, into the RGBA8 history and the composite in the
    frame's format; made once, and again (both) when the frame's format changes. A missing file (a Metal build ships none:
@@ -12925,7 +12954,8 @@ static bool btbh_gpu_scene_prepare_frame(
         if (!taau_active && !runtime->taau.logged_failure) {
             SDL_LogWarn(
                 SDL_LOG_CATEGORY_RENDER,
-                "The phone TAAU is unavailable, using LINEAR: %s",
+                "The phone TAAU can't run with taau_flags 0x%x, using LINEAR: %s",
+                (unsigned int)post->taau_flags,
                 taau_message[0] != '\0' ? taau_message : "its resources can't be made"
             );
             runtime->taau.logged_failure = true;
@@ -13361,8 +13391,8 @@ static uint32_t btbh_gpu_scene_taau_kind(const BTBHGPUSceneGeometryBatch *batch,
    btbh_gpu_scene_ensure_model_pipeline picks it, with its vertex input and resources (so the depth is the opaque pass's
    to the bit), and production_taau_silhouette.frag into the R8 mask; no cull (back faces and alpha-cut holes fail EQUAL
    anyway), depth EQUAL without writes, no stencil. A failure is remembered and said once in SDL's log (with the TAAU's
-   own failures): no pipeline is tried again, and the silhouette mode runs as LINEAR from that frame on, as a mask
-   missing the kind's draws would leave them ghosting. */
+   own failures): no pipeline is tried again, and the silhouette variants run as LINEAR from that frame on (the boxes
+   still run), as a mask missing the kind's draws would leave them ghosting. */
 static void btbh_gpu_scene_ensure_taau_silhouette_pipeline(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -13475,8 +13505,9 @@ static void btbh_gpu_scene_ensure_taau_silhouette_pipeline(
     if (runtime->taau_silhouette_pipelines[kind] == NULL) {
         runtime->taau_silhouette_failed = true;
         if (!runtime->taau_silhouette_failure_said && !runtime->taau.logged_failure) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "The phone TAAU's silhouette pass can't draw vertex kind %u, using "
-                "LINEAR: %s", kind, !paths ? "a shader path is too long" : report.message);
+            SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "The phone TAAU's silhouette pass can't draw vertex kind %u, its "
+                "silhouette variants using LINEAR (the boxes still run): %s", kind,
+                !paths ? "a shader path is too long" : report.message);
         }
         runtime->taau_silhouette_failure_said = true;
         runtime->taau.logged_failure = true;
@@ -16153,6 +16184,164 @@ static void btbh_gpu_scene_taau_grow_box(float body[6], const float box[6]) {
     body[5] = fmaxf(body[5], box[5]);
 }
 
+/* Whether a batch's geometry is a rigid one the pick bounds cheaply first: its body is the geometry's own source and
+   transform (no pose or animation library), its bounds are the model's or the custom mesh's box under the instance (no
+   billboard, no lift), and it has bounds. */
+static bool btbh_gpu_scene_taau_rigid(const BTBHGPUSceneGeometryBatch *batch) {
+    if (batch->billboard_mode != 0u || btbh_gpu_height_lift_active(batch)) {
+        return false;
+    }
+    if (batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL) {
+        return batch->animation_pose == NULL && batch->animation_library == NULL;
+    }
+    return batch->custom_mesh != NULL && batch->custom_mesh->bounds_valid;
+}
+
+/* The rigid bound's constants for a frame (btbh_gpu_scene_taau_rigid_bound): the view-projection, the lengths of its
+   4 rows' first 3 columns, the bend (0 when flat) and 1 / its magnitude, and the render size with its 1.5-texel margin
+   in NDC. */
+typedef struct BTBHGPUSceneTAAUBounding {
+    const float *view_projection;
+    float row_lengths[4];
+    const float *curvature;
+    float bend;
+    float inverse_bend;
+    float width;
+    float height;
+    float slack_x;
+    float slack_y;
+} BTBHGPUSceneTAAUBounding;
+
+/* (Plain comparisons: MSVC calls fminf and fmaxf.) */
+static float btbh_gpu_scene_taau_less(float a, float b) {
+    return a < b ? a : b;
+}
+
+static float btbh_gpu_scene_taau_more(float a, float b) {
+    return a > b ? a : b;
+}
+
+static void btbh_gpu_scene_taau_bounding(
+    const float view_projection[16],
+    const float curvature[4],
+    uint32_t render_width,
+    uint32_t render_height,
+    BTBHGPUSceneTAAUBounding *bounding
+) {
+    bounding->view_projection = view_projection;
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        const float *column = &view_projection[row];
+        bounding->row_lengths[row] =
+            sqrtf(column[0] * column[0] + column[4] * column[4] + column[8] * column[8]);
+    }
+    bounding->curvature = curvature;
+    bounding->bend = fabsf(curvature[0]) >= 1e-5f ? curvature[0] : 0.0f;
+    bounding->inverse_bend = bounding->bend != 0.0f ? 1.0f / fabsf(bounding->bend) : 0.0f;
+    bounding->width = (float)render_width;
+    bounding->height = (float)render_height;
+    bounding->slack_x = 1.0f + 3.0f / (float)render_width;
+    bounding->slack_y = 1.0f + 3.0f / (float)render_height;
+}
+
+/* A rigid instance's cheap bound, against `to_beat` (the render texels the body kept so far covers): the sphere round
+   its box (its bounds' centre under the instance, their half diagonal times the instance's largest scale), projected
+   to the render texels it covers at most, with the box's 1.5-texel margin (no less than the clipped box's,
+   btbh_gpu_scene_taau_box_of). Under a bend, its radius grows by the bend's most stretch about it (1 + (|y| + r) |k|,
+   k > 0; 1.6 + (|y| + r) |k|, k < 0), and its centre moves by the bend: first, without bending it, the sphere round the
+   centre grown by how far the bend moves it at most (its sag and lean, from its distance to the bend's centre), which
+   costs no trigonometry and settles most instances; then, where that can still beat to_beat, the bent centre itself.
+   False when the instance can't count (the sphere is wholly off the screen, or behind the near plane) or can't beat
+   to_beat; else true with *texels. A sphere reaching to the camera's plane bounds the whole screen. */
+static bool btbh_gpu_scene_taau_rigid_bound(
+    const BTBHGPUSceneTAAUBounding *bounding,
+    const float local_centre[3],
+    float local_radius,
+    const float *matrix,
+    float to_beat,
+    float *texels
+) {
+    const float *vp = bounding->view_projection;
+    const float *rows = bounding->row_lengths;
+    float centre[3];
+    for (uint32_t row = 0u; row < 3u; ++row) {
+        centre[row] = matrix[row] * local_centre[0] + matrix[4u + row] * local_centre[1] +
+            matrix[8u + row] * local_centre[2] + matrix[12u + row];
+    }
+    const float scale = btbh_gpu_scene_taau_more(matrix[0] * matrix[0] + matrix[1] * matrix[1] + matrix[2] * matrix[2],
+        btbh_gpu_scene_taau_more(matrix[4] * matrix[4] + matrix[5] * matrix[5] + matrix[6] * matrix[6],
+            matrix[8] * matrix[8] + matrix[9] * matrix[9] + matrix[10] * matrix[10]));
+    float radius = local_radius * sqrtf(scale);
+    const float k = bounding->bend;
+    if (k != 0.0f) {
+        const float lift = fabsf(centre[1]);
+        radius *= (k > 0.0f ? 1.0f : 1.6f) + (lift + radius) * fabsf(k);
+        /* The bend's displacement of the centre, at most (btbh_gpu_scene_taau_world_bend's sag and lean, or its
+           compression and rim): the unbent centre's sphere grown by it holds the bent one's. */
+        const float offset_x = centre[0] - bounding->curvature[1];
+        const float offset_z = centre[2] - bounding->curvature[2];
+        const float distance = sqrtf(offset_x * offset_x + offset_z * offset_z);
+        float moved = 0.0f;
+        if (k > 0.0f) {
+            const float angle = btbh_gpu_scene_taau_less(distance * k, 3.14159265f);
+            const float droop = btbh_gpu_scene_taau_less(0.5f * angle * angle, 2.0f);
+            moved = droop * bounding->inverse_bend + lift * (btbh_gpu_scene_taau_less(angle, 1.0f) + droop);
+        } else {
+            const float u = distance * -k * 0.5f;
+            const float square = btbh_gpu_scene_taau_less(u * u, 1.0f);
+            moved = btbh_gpu_scene_taau_less(distance, distance * u * u * (1.0f / 3.0f)) + lift * square +
+                1.5f * bounding->inverse_bend * square;
+        }
+        const float coarse = (radius + moved) * 1.01f + 1e-5f;
+        const float w = vp[3] * centre[0] + vp[7] * centre[1] + vp[11] * centre[2] + vp[15];
+        const float nearest = w - rows[3] * coarse;
+        if (nearest > 1e-6f) {
+            /* (One division for both: 1 / w and 1 / nearest.) */
+            const float both = 1.0f / (w * nearest);
+            const float x = (vp[0] * centre[0] + vp[4] * centre[1] + vp[8] * centre[2] + vp[12]) * nearest * both;
+            const float y = (vp[1] * centre[0] + vp[5] * centre[1] + vp[9] * centre[2] + vp[13]) * nearest * both;
+            const float reach = coarse * w * both;
+            const float reach_x = reach * (rows[0] + fabsf(x) * rows[3]);
+            const float reach_y = reach * (rows[1] + fabsf(y) * rows[3]);
+            if (x - reach_x > bounding->slack_x || x + reach_x < -bounding->slack_x ||
+                y - reach_y > bounding->slack_y || y + reach_y < -bounding->slack_y) {
+                return false;
+            }
+            if (btbh_gpu_scene_taau_less(reach_x * bounding->width + 3.0f, bounding->width) *
+                    btbh_gpu_scene_taau_less(reach_y * bounding->height + 3.0f, bounding->height) <= to_beat) {
+                return false;
+            }
+        }
+        btbh_gpu_scene_taau_world_bend(bounding->curvature, centre);
+    }
+    /* (A float's slack.) */
+    radius = radius * 1.01f + 1e-5f;
+    const float z = vp[2] * centre[0] + vp[6] * centre[1] + vp[10] * centre[2] + vp[14];
+    if (z + rows[2] * radius < 0.0f) {
+        return false;
+    }
+    const float w = vp[3] * centre[0] + vp[7] * centre[1] + vp[11] * centre[2] + vp[15];
+    const float nearest = w - rows[3] * radius;
+    const float clip_x = vp[0] * centre[0] + vp[4] * centre[1] + vp[8] * centre[2] + vp[12];
+    const float clip_y = vp[1] * centre[0] + vp[5] * centre[1] + vp[9] * centre[2] + vp[13];
+    if (!(nearest > 1e-6f) || !isfinite(clip_x) || !isfinite(clip_y)) {
+        *texels = bounding->width * bounding->height;
+        return true;
+    }
+    const float both = 1.0f / (w * nearest);
+    const float x = clip_x * nearest * both;
+    const float y = clip_y * nearest * both;
+    const float reach = radius * w * both;
+    const float reach_x = reach * (rows[0] + fabsf(x) * rows[3]);
+    const float reach_y = reach * (rows[1] + fabsf(y) * rows[3]);
+    if (x - reach_x > bounding->slack_x || x + reach_x < -bounding->slack_x || y - reach_y > bounding->slack_y ||
+        y + reach_y < -bounding->slack_y) {
+        return false;
+    }
+    *texels = btbh_gpu_scene_taau_less(reach_x * bounding->width + 3.0f, bounding->width) *
+        btbh_gpu_scene_taau_less(reach_y * bounding->height + 3.0f, bounding->height);
+    return *texels > to_beat;
+}
+
 /* By prepared geometry, whether the frame keeps it (runtime->taau_geometry_moving) and which of its instances the
    silhouette pass draws (runtime->taau_geometry_instance: UINT32_MAX for all of them), and with `boxes` the boxes
    (runtime->taau_boxes); left keeping nothing when an array can't be grown. The geometries looked at: visible in the
@@ -16164,12 +16353,22 @@ static void btbh_gpu_scene_taau_grow_box(float body[6], const float box[6]) {
 
    With `all`, each mover's geometry is kept whole (all its instances drawn), each mover with its box.
 
-   Otherwise the movers are grouped into bodies by their source (btbh_gpu_scene_taau_body_source) and their instance's
-   16 transform floats, bit for bit, in an open-addressed hash table. A body's area is the render pixels its movers'
-   boxes' union covers (each box already clipped to the screen and to the near plane; a mover without bounds adds
-   nothing). The body with the most is kept (the first of equals in the prepared order): every primitive of it, its
-   movers and the other visible candidates with its key (a part of it its pose leaves still this frame), each drawing
-   that instance alone, with each its box. */
+   Otherwise the body whose box covers the most render texels is kept:
+   - The posed geometries (a pose's or an animation library's), the billboards, the lifted ones and those without bounds
+     first: their movers are grouped into bodies by their source (btbh_gpu_scene_taau_body_source) and their instance's
+     16 transform floats, bit for bit, in an open-addressed hash table; a body's area is the render texels its movers'
+     boxes' union covers (a mover without bounds adds nothing). The largest is kept (the first of equals), but the body
+     of the pose kept last frame stays kept unless another covers BTBH_GPU_SCENE_TAAU_HYSTERESIS times its texels.
+   - Then the rigid geometries' instances (btbh_gpu_scene_taau_rigid: each a body of its own, its box its area), each
+     bounded first (btbh_gpu_scene_taau_rigid_bound, a few dozen nanoseconds): one off the screen or behind the near
+     plane, or whose bound can't beat the body kept so far, is skipped there, before its motion is looked at. One whose
+     bound is tiny (BTBH_GPU_SCENE_TAAU_TINY_TEXELS) waits; the others are looked at whole (their motion, their box),
+     the two largest bounds first, then in the prepared order, and only while their bound can still beat the body kept
+     so far; one larger than it is kept instead.
+   - When nothing moves but tiny rigid instances, the one with the largest bound that moves is kept (its bound ranks
+     them, not its box: a tiny body's box is a few texels; after 9 that don't move, the first of the rest that does).
+   Every primitive of the kept body is kept: its movers and the other visible candidates with its key (a part of it its
+   pose leaves still this frame), each drawing that instance alone, with each its box. */
 static void btbh_gpu_scene_taau_prepare_moving(
     BTBHGPUSceneRuntime *runtime,
     bool all,
@@ -16193,6 +16392,8 @@ static void btbh_gpu_scene_taau_prepare_moving(
     uint32_t output_height
 ) {
     const uint64_t started_ticks = SDL_GetTicksNS();
+    const void *kept_pose = runtime->taau_kept_pose;
+    runtime->taau_kept_pose = NULL;
     runtime->taau_box_count = 0u;
     runtime->taau_box_sources = 0u;
     runtime->taau_moving_geometries = 0u;
@@ -16215,6 +16416,7 @@ static void btbh_gpu_scene_taau_prepare_moving(
         runtime->taau_geometry_instance[place] = UINT32_MAX;
     }
     uint32_t mover_count = 0u;
+    uint32_t rigid_count = 0u;
     bool movers_lost = false;
     uint32_t cursor = 0u;
     for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
@@ -16236,6 +16438,22 @@ static void btbh_gpu_scene_taau_prepare_moving(
             if (!visible || !btbh_gpu_scene_taau_moving_candidate(batch, animated) || instances == NULL ||
                 batch->instance_count == 0u ||
                 (size_t)batch->first_instance + batch->instance_count > transient_instance_count) {
+                continue;
+            }
+            if (!all && !animated && btbh_gpu_scene_taau_rigid(batch)) {
+                /* (Bounded first, after the posed bodies.) */
+                if (!btbh_gpu_scene_taau_reserve((void **)&runtime->taau_rigid, &runtime->taau_rigid_capacity,
+                        rigid_count + 1u, sizeof(BTBHGPUSceneTAAURigid))) {
+                    movers_lost = true;
+                    continue;
+                }
+                BTBHGPUSceneTAAURigid *rigid = &runtime->taau_rigid[rigid_count];
+                rigid_count += 1u;
+                rigid->batch = batch_index;
+                rigid->geometry = geometry_index;
+                rigid->place = place;
+                rigid->instance = 0u;
+                rigid->texels = 0.0f;
                 continue;
             }
             BTBHGPUSceneTAAUGeometry geometry;
@@ -16283,6 +16501,7 @@ static void btbh_gpu_scene_taau_prepare_moving(
                 mover->key_a = key_a;
                 mover->key_b = key_b;
                 mover->bounded = geometry.bounded;
+                mover->posed = batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL && batch->animation_pose != NULL;
                 (void)memcpy(mover->box, box, sizeof(mover->box));
             }
             if (moves) {
@@ -16297,108 +16516,338 @@ static void btbh_gpu_scene_taau_prepare_moving(
         return;
     }
     (void)memset(runtime->taau_geometry_moving, 0, prepared_geometry_count);
-    /* The bodies: a table of body indices (1 + index; 0 empty), a power of two of at least twice the movers. */
-    uint32_t table_size = 64u;
-    while (table_size < mover_count && table_size <= UINT32_MAX / 4u) {
-        table_size *= 2u;
-    }
-    table_size *= 2u;
-    if (mover_count == 0u || movers_lost ||
-        !btbh_gpu_scene_taau_reserve((void **)&runtime->taau_body_table, &runtime->taau_body_table_capacity, table_size,
-            sizeof(uint32_t)) ||
-        !btbh_gpu_scene_taau_reserve((void **)&runtime->taau_bodies, &runtime->taau_body_capacity, mover_count,
-            sizeof(BTBHGPUSceneTAAUBody))) {
-        runtime->taau_moving_geometries = mover_count == 0u ? runtime->taau_moving_geometries : 0u;
+    if (movers_lost) {
+        runtime->taau_moving_geometries = 0u;
         runtime->taau_pick_nanoseconds = SDL_GetTicksNS() - started_ticks;
         return;
     }
-    (void)memset(runtime->taau_body_table, 0, (size_t)table_size * sizeof(uint32_t));
-    const uint32_t table_mask = table_size - 1u;
+    /* The posed (and other) bodies: a table of body indices (1 + index; 0 empty), a power of two of at least twice the
+       movers. */
     uint32_t body_count = 0u;
-    for (uint32_t index = 0u; index < mover_count; ++index) {
-        BTBHGPUSceneTAAUMover *mover = &runtime->taau_movers[index];
-        const float *matrix = &instances[(size_t)mover->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
-        const uint32_t hash = btbh_gpu_scene_taau_body_hash(mover->source, mover->key_a, mover->key_b, matrix);
-        uint32_t slot = hash & table_mask;
-        uint32_t body = UINT32_MAX;
-        while (runtime->taau_body_table[slot] != 0u) {
-            const uint32_t found_index = runtime->taau_body_table[slot] - 1u;
-            const BTBHGPUSceneTAAUBody *found = &runtime->taau_bodies[found_index];
-            if (found->hash == hash && found->source == mover->source && found->key_a == mover->key_a &&
-                found->key_b == mover->key_b &&
-                memcmp(&instances[(size_t)found->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS], matrix,
-                    16u * sizeof(float)) == 0) {
-                body = found_index;
-                break;
-            }
-            slot = (slot + 1u) & table_mask;
-        }
-        if (body == UINT32_MAX) {
-            body = body_count;
-            body_count += 1u;
-            runtime->taau_body_table[slot] = body + 1u;
-            BTBHGPUSceneTAAUBody *made = &runtime->taau_bodies[body];
-            SDL_zerop(made);
-            made->source = mover->source;
-            made->key_a = mover->key_a;
-            made->key_b = mover->key_b;
-            made->hash = hash;
-            made->instance = mover->instance;
-            made->box[0] = FLT_MAX;
-            made->box[1] = FLT_MAX;
-            made->box[2] = -FLT_MAX;
-            made->box[3] = -FLT_MAX;
-            made->box[4] = FLT_MAX;
-            made->box[5] = -FLT_MAX;
-        }
-        mover->body = body;
-        BTBHGPUSceneTAAUBody *target = &runtime->taau_bodies[body];
-        if (mover->bounded) {
-            target->bounded = true;
-            btbh_gpu_scene_taau_grow_box(target->box, mover->box);
-        } else {
-            target->unbounded = true;
-        }
-    }
     uint32_t winner = UINT32_MAX;
     float winner_area = -1.0f;
-    for (uint32_t body = 0u; body < body_count; ++body) {
-        const BTBHGPUSceneTAAUBody *candidate = &runtime->taau_bodies[body];
-        const float area = candidate->bounded
-            ? (candidate->box[2] - candidate->box[0]) * (float)render_width *
-                (candidate->box[3] - candidate->box[1]) * (float)render_height
-            : 0.0f;
-        if (area > winner_area) {
-            winner = body;
-            winner_area = area;
+    /* What a rigid body must cover to be kept instead: the kept body's area, or HYSTERESIS times the last frame's. */
+    float to_beat = -1.0f;
+    if (mover_count > 0u) {
+        uint32_t table_size = 64u;
+        while (table_size < mover_count && table_size <= UINT32_MAX / 4u) {
+            table_size *= 2u;
+        }
+        table_size *= 2u;
+        if (!btbh_gpu_scene_taau_reserve((void **)&runtime->taau_body_table, &runtime->taau_body_table_capacity,
+                table_size, sizeof(uint32_t)) ||
+            !btbh_gpu_scene_taau_reserve((void **)&runtime->taau_bodies, &runtime->taau_body_capacity, mover_count,
+                sizeof(BTBHGPUSceneTAAUBody))) {
+            runtime->taau_moving_geometries = 0u;
+            runtime->taau_pick_nanoseconds = SDL_GetTicksNS() - started_ticks;
+            return;
+        }
+        (void)memset(runtime->taau_body_table, 0, (size_t)table_size * sizeof(uint32_t));
+        const uint32_t table_mask = table_size - 1u;
+        for (uint32_t index = 0u; index < mover_count; ++index) {
+            BTBHGPUSceneTAAUMover *mover = &runtime->taau_movers[index];
+            const float *matrix = &instances[(size_t)mover->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+            const uint32_t hash = btbh_gpu_scene_taau_body_hash(mover->source, mover->key_a, mover->key_b, matrix);
+            uint32_t slot = hash & table_mask;
+            uint32_t body = UINT32_MAX;
+            while (runtime->taau_body_table[slot] != 0u) {
+                const uint32_t found_index = runtime->taau_body_table[slot] - 1u;
+                const BTBHGPUSceneTAAUBody *found = &runtime->taau_bodies[found_index];
+                if (found->hash == hash && found->source == mover->source && found->key_a == mover->key_a &&
+                    found->key_b == mover->key_b &&
+                    memcmp(&instances[(size_t)found->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS], matrix,
+                        16u * sizeof(float)) == 0) {
+                    body = found_index;
+                    break;
+                }
+                slot = (slot + 1u) & table_mask;
+            }
+            if (body == UINT32_MAX) {
+                body = body_count;
+                body_count += 1u;
+                runtime->taau_body_table[slot] = body + 1u;
+                BTBHGPUSceneTAAUBody *made = &runtime->taau_bodies[body];
+                SDL_zerop(made);
+                made->source = mover->source;
+                made->key_a = mover->key_a;
+                made->key_b = mover->key_b;
+                made->hash = hash;
+                made->instance = mover->instance;
+                made->posed = mover->posed;
+                made->box[0] = FLT_MAX;
+                made->box[1] = FLT_MAX;
+                made->box[2] = -FLT_MAX;
+                made->box[3] = -FLT_MAX;
+                made->box[4] = FLT_MAX;
+                made->box[5] = -FLT_MAX;
+            }
+            mover->body = body;
+            BTBHGPUSceneTAAUBody *target = &runtime->taau_bodies[body];
+            if (mover->bounded) {
+                target->bounded = true;
+                btbh_gpu_scene_taau_grow_box(target->box, mover->box);
+            } else {
+                target->unbounded = true;
+            }
+        }
+        /* The largest, and the last frame's pose's largest body. */
+        uint32_t last = UINT32_MAX;
+        float last_area = -1.0f;
+        for (uint32_t body = 0u; body < body_count; ++body) {
+            const BTBHGPUSceneTAAUBody *candidate = &runtime->taau_bodies[body];
+            const float area = candidate->bounded
+                ? (candidate->box[2] - candidate->box[0]) * (float)render_width *
+                    (candidate->box[3] - candidate->box[1]) * (float)render_height
+                : 0.0f;
+            if (area > winner_area) {
+                winner = body;
+                winner_area = area;
+            }
+            if (kept_pose != NULL && candidate->posed && candidate->source == kept_pose && area > last_area) {
+                last = body;
+                last_area = area;
+            }
+        }
+        to_beat = winner_area;
+        if (last != UINT32_MAX && !(winner_area >= BTBH_GPU_SCENE_TAAU_HYSTERESIS * last_area)) {
+            winner = last;
+            winner_area = last_area;
+            to_beat = BTBH_GPU_SCENE_TAAU_HYSTERESIS * last_area;
         }
     }
-    runtime->taau_moving_bodies = body_count;
-    runtime->taau_kept_area = winner_area > 0.0f ? winner_area : 0.0f;
-    const BTBHGPUSceneTAAUBody *kept_body = &runtime->taau_bodies[winner];
-    bool whole_screen = kept_body->unbounded;
-    uint32_t members = 0u;
-    for (uint32_t index = 0u; index < mover_count; ++index) {
-        const BTBHGPUSceneTAAUMover *mover = &runtime->taau_movers[index];
-        if (mover->body != winner) {
+    /* The rigid instances: each bounded against the body kept so far, and set aside when it can still beat it (or, with
+       no body kept, when it is tiny). */
+    BTBHGPUSceneTAAUBounding bounding;
+    btbh_gpu_scene_taau_bounding(view_projection, curvature, render_width, render_height, &bounding);
+    uint32_t rigid_bodies = 0u;
+    uint32_t ranked_count = 0u;
+    uint32_t tiny_count = 0u;
+    bool ranked_lost = false;
+    for (uint32_t index = 0u; index < rigid_count; ++index) {
+        const BTBHGPUSceneTAAURigid *rigid = &runtime->taau_rigid[index];
+        const BTBHGPUSceneGeometryBatch *batch = &batches[rigid->batch];
+        BTBHGPUSceneTAAUGeometry geometry;
+        btbh_gpu_scene_taau_geometry(batch, rigid->geometry, UINT32_MAX, UINT32_MAX, NULL, 0u, &geometry);
+        const float *low = geometry.corners[0];
+        const float *high = geometry.corners[7];
+        const float half[3] = {0.5f * (high[0] - low[0]), 0.5f * (high[1] - low[1]), 0.5f * (high[2] - low[2])};
+        const float local_radius = sqrtf(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
+        for (uint32_t instance = 0u; instance < batch->instance_count; ++instance) {
+            const uint32_t instance_index = batch->first_instance + instance;
+            const float *matrix = &instances[(size_t)instance_index * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+            float texels = 0.0f;
+            if (!btbh_gpu_scene_taau_rigid_bound(&bounding, geometry.centre, local_radius, matrix, to_beat, &texels)) {
+                continue;
+            }
+            const bool tiny = texels < BTBH_GPU_SCENE_TAAU_TINY_TEXELS;
+            if (tiny && winner != UINT32_MAX) {
+                continue;
+            }
+            BTBHGPUSceneTAAURigid **list = tiny ? &runtime->taau_tiny : &runtime->taau_ranked;
+            uint32_t *list_capacity = tiny ? &runtime->taau_tiny_capacity : &runtime->taau_ranked_capacity;
+            uint32_t *list_count = tiny ? &tiny_count : &ranked_count;
+            if (!btbh_gpu_scene_taau_reserve((void **)list, list_capacity, *list_count + 1u,
+                    sizeof(BTBHGPUSceneTAAURigid))) {
+                ranked_lost = ranked_lost || !tiny;
+                continue;
+            }
+            BTBHGPUSceneTAAURigid *entry = &(*list)[*list_count];
+            *list_count += 1u;
+            *entry = *rigid;
+            entry->instance = instance_index;
+            entry->texels = texels;
+            entry->order = *list_count;
+        }
+    }
+    if (ranked_lost) {
+        runtime->taau_moving_geometries = 0u;
+        runtime->taau_pick_nanoseconds = SDL_GetTicksNS() - started_ticks;
+        return;
+    }
+    /* Then looked at whole (its motion, its box) while its bound can still beat the body kept so far: the two largest
+       bounds first (one of them usually sets the bar the rest can't reach), then the rest in the prepared order; one
+       larger is kept instead (the first of equals in the prepared order). */
+    const BTBHGPUSceneTAAURigid *rigid_winner = NULL;
+    BTBHGPUSceneTAAURigid rigid_kept;
+    SDL_zero(rigid_kept);
+    float rigid_box[BTBH_GPU_TAAU_BOX_FLOATS];
+    SDL_zeroa(rigid_box);
+    uint32_t next = 0u;
+    for (uint32_t step = 0u; step < ranked_count; ++step) {
+        uint32_t pick = UINT32_MAX;
+        if (step < 2u) {
+            for (uint32_t index = 0u; index < ranked_count; ++index) {
+                if (runtime->taau_ranked[index].texels >= 0.0f &&
+                    (pick == UINT32_MAX || runtime->taau_ranked[index].texels > runtime->taau_ranked[pick].texels)) {
+                    pick = index;
+                }
+            }
+        } else {
+            while (next < ranked_count && runtime->taau_ranked[next].texels < 0.0f) {
+                next += 1u;
+            }
+            pick = next < ranked_count ? next : UINT32_MAX;
+        }
+        if (pick == UINT32_MAX) {
+            break;
+        }
+        BTBHGPUSceneTAAURigid *entry = &runtime->taau_ranked[pick];
+        const float bound = entry->texels;
+        /* (Looked at: not again.) */
+        entry->texels = -1.0f;
+        if (!(bound >= to_beat)) {
             continue;
         }
-        members += 1u;
-        if (runtime->taau_geometry_moving[mover->place] == 0u) {
-            runtime->taau_geometry_moving[mover->place] = 1u;
-            runtime->taau_kept_geometries += 1u;
-            runtime->taau_geometry_instance[mover->place] = mover->instance;
-        } else if (runtime->taau_geometry_instance[mover->place] != mover->instance) {
-            /* (Two instances of one geometry with one transform: the batch is drawn whole.) */
-            runtime->taau_geometry_instance[mover->place] = UINT32_MAX;
+        const BTBHGPUSceneGeometryBatch *batch = &batches[entry->batch];
+        BTBHGPUSceneTAAUGeometry geometry;
+        btbh_gpu_scene_taau_geometry(batch, entry->geometry, UINT32_MAX, UINT32_MAX, NULL, 0u, &geometry);
+        const float *matrix = &instances[(size_t)entry->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+        const float *motion = motions != NULL ? &motions[(size_t)entry->instance * 4u] : NULL;
+        if (!(btbh_gpu_scene_taau_own_motion(&geometry, matrix, motion, view_projection, curvature, output_width,
+                output_height) > BTBH_GPU_SCENE_TAAU_MOVING_PIXELS)) {
+            continue;
         }
-        if (boxes && mover->bounded) {
-            btbh_gpu_scene_taau_add_box(runtime, mover->box);
+        float box[BTBH_GPU_TAAU_BOX_FLOATS];
+        if (!btbh_gpu_scene_taau_instance_box(batch, &geometry, matrix, view_projection, curvature, render_width,
+                render_height, box)) {
+            continue;
+        }
+        /* (Seen moving: 2 until the kept body is marked.) */
+        if (runtime->taau_geometry_moving[entry->place] == 0u) {
+            runtime->taau_geometry_moving[entry->place] = 2u;
+            runtime->taau_moving_geometries += 1u;
+        }
+        rigid_bodies += 1u;
+        const float area = (box[2] - box[0]) * (float)render_width * (box[3] - box[1]) * (float)render_height;
+        if (area > to_beat || (area == to_beat && rigid_winner != NULL && entry->order < rigid_kept.order)) {
+            to_beat = area;
+            rigid_kept = *entry;
+            rigid_kept.texels = area;
+            rigid_winner = &rigid_kept;
+            (void)memcpy(rigid_box, box, sizeof(rigid_box));
+        }
+    }
+    for (uint32_t index = 0u; index < ranked_count; ++index) {
+        if (runtime->taau_geometry_moving[runtime->taau_ranked[index].place] == 2u) {
+            runtime->taau_geometry_moving[runtime->taau_ranked[index].place] = 0u;
+        }
+    }
+    /* Nothing moves but tiny rigid instances: the one with the largest bound that moves (a few tries at the largest
+       bounds, then the first of the rest that moves). */
+    if (winner == UINT32_MAX && rigid_winner == NULL && tiny_count > 0u) {
+        for (uint32_t pass = 0u; pass < tiny_count + 1u && rigid_winner == NULL; ++pass) {
+            uint32_t largest = UINT32_MAX;
+            for (uint32_t index = 0u; index < tiny_count; ++index) {
+                if (runtime->taau_tiny[index].texels >= 0.0f &&
+                    (largest == UINT32_MAX || runtime->taau_tiny[index].texels > runtime->taau_tiny[largest].texels)) {
+                    largest = index;
+                }
+            }
+            if (largest == UINT32_MAX) {
+                break;
+            }
+            BTBHGPUSceneTAAURigid *tiny = &runtime->taau_tiny[largest];
+            const float bound = tiny->texels;
+            tiny->texels = -1.0f;
+            const BTBHGPUSceneGeometryBatch *batch = &batches[tiny->batch];
+            BTBHGPUSceneTAAUGeometry geometry;
+            btbh_gpu_scene_taau_geometry(batch, tiny->geometry, UINT32_MAX, UINT32_MAX, NULL, 0u, &geometry);
+            const float *matrix = &instances[(size_t)tiny->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+            const float *motion = motions != NULL ? &motions[(size_t)tiny->instance * 4u] : NULL;
+            float box[BTBH_GPU_TAAU_BOX_FLOATS];
+            if (btbh_gpu_scene_taau_own_motion(&geometry, matrix, motion, view_projection, curvature, output_width,
+                    output_height) > BTBH_GPU_SCENE_TAAU_MOVING_PIXELS &&
+                btbh_gpu_scene_taau_instance_box(batch, &geometry, matrix, view_projection, curvature, render_width,
+                    render_height, box)) {
+                rigid_kept = *tiny;
+                rigid_kept.texels = bound;
+                rigid_winner = &rigid_kept;
+                (void)memcpy(rigid_box, box, sizeof(rigid_box));
+                rigid_bodies += 1u;
+                runtime->taau_moving_geometries += 1u;
+            }
+            if (pass == 8u && rigid_winner == NULL) {
+                /* (Past a few tries, the rest in their order, the first that moves.) */
+                for (uint32_t index = 0u; index < tiny_count && rigid_winner == NULL; ++index) {
+                    BTBHGPUSceneTAAURigid *rest = &runtime->taau_tiny[index];
+                    if (rest->texels < 0.0f) {
+                        continue;
+                    }
+                    const BTBHGPUSceneGeometryBatch *rest_batch = &batches[rest->batch];
+                    BTBHGPUSceneTAAUGeometry rest_geometry;
+                    btbh_gpu_scene_taau_geometry(rest_batch, rest->geometry, UINT32_MAX, UINT32_MAX, NULL, 0u,
+                        &rest_geometry);
+                    const float *rest_matrix = &instances[(size_t)rest->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+                    const float *rest_motion = motions != NULL ? &motions[(size_t)rest->instance * 4u] : NULL;
+                    if (btbh_gpu_scene_taau_own_motion(&rest_geometry, rest_matrix, rest_motion, view_projection,
+                            curvature, output_width, output_height) > BTBH_GPU_SCENE_TAAU_MOVING_PIXELS &&
+                        btbh_gpu_scene_taau_instance_box(rest_batch, &rest_geometry, rest_matrix, view_projection,
+                            curvature, render_width, render_height, box)) {
+                        rigid_kept = *rest;
+                        rigid_winner = &rigid_kept;
+                        (void)memcpy(rigid_box, box, sizeof(rigid_box));
+                        rigid_bodies += 1u;
+                        runtime->taau_moving_geometries += 1u;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    runtime->taau_moving_bodies = body_count + rigid_bodies;
+    if (winner == UINT32_MAX && rigid_winner == NULL) {
+        runtime->taau_pick_nanoseconds = SDL_GetTicksNS() - started_ticks;
+        return;
+    }
+    /* The kept body's key, and its movers. */
+    const void *kept_source = NULL;
+    uint32_t kept_key_a = 0u;
+    uint32_t kept_key_b = 0u;
+    const float *kept_matrix = NULL;
+    bool whole_screen = false;
+    uint32_t members = 0u;
+    if (rigid_winner != NULL) {
+        btbh_gpu_scene_taau_body_source(&batches[rigid_winner->batch], &kept_source, &kept_key_a, &kept_key_b);
+        kept_matrix = &instances[(size_t)rigid_winner->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+        runtime->taau_kept_area = (rigid_box[2] - rigid_box[0]) * (float)render_width *
+            (rigid_box[3] - rigid_box[1]) * (float)render_height;
+        members = 1u;
+        runtime->taau_geometry_moving[rigid_winner->place] = 1u;
+        runtime->taau_kept_geometries = 1u;
+        runtime->taau_geometry_instance[rigid_winner->place] = rigid_winner->instance;
+        if (boxes) {
+            btbh_gpu_scene_taau_add_box(runtime, rigid_box);
+        }
+    } else {
+        const BTBHGPUSceneTAAUBody *kept_body = &runtime->taau_bodies[winner];
+        kept_source = kept_body->source;
+        kept_key_a = kept_body->key_a;
+        kept_key_b = kept_body->key_b;
+        kept_matrix = &instances[(size_t)kept_body->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+        runtime->taau_kept_area = winner_area > 0.0f ? winner_area : 0.0f;
+        runtime->taau_kept_pose = kept_body->posed ? kept_body->source : NULL;
+        whole_screen = kept_body->unbounded;
+        for (uint32_t index = 0u; index < mover_count; ++index) {
+            const BTBHGPUSceneTAAUMover *mover = &runtime->taau_movers[index];
+            if (mover->body != winner) {
+                continue;
+            }
+            members += 1u;
+            if (runtime->taau_geometry_moving[mover->place] == 0u) {
+                runtime->taau_geometry_moving[mover->place] = 1u;
+                runtime->taau_kept_geometries += 1u;
+                runtime->taau_geometry_instance[mover->place] = mover->instance;
+            } else if (runtime->taau_geometry_instance[mover->place] != mover->instance) {
+                /* (Two instances of one geometry with one transform: the batch is drawn whole.) */
+                runtime->taau_geometry_instance[mover->place] = UINT32_MAX;
+            }
+            if (boxes && mover->bounded) {
+                btbh_gpu_scene_taau_add_box(runtime, mover->box);
+            }
         }
     }
     /* The body's other primitives: the visible candidates with its key that didn't move past the threshold (a part its
-       pose leaves still this frame) or weren't on the screen. */
-    const float *kept_matrix = &instances[(size_t)kept_body->instance * BTBH_GPU_SCENE_INSTANCE_FLOATS];
+       pose leaves still this frame) or weren't on the screen, or that another batch draws. */
     cursor = 0u;
     for (uint32_t batch_index = 0u; batch_index < batch_count; ++batch_index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[batch_index];
@@ -16410,7 +16859,7 @@ static void btbh_gpu_scene_taau_prepare_moving(
         uint32_t key_a = 0u;
         uint32_t key_b = 0u;
         btbh_gpu_scene_taau_body_source(batch, &source, &key_a, &key_b);
-        const bool same_source = source == kept_body->source && key_a == kept_body->key_a && key_b == kept_body->key_b;
+        const bool same_source = source == kept_source && key_a == kept_key_a && key_b == kept_key_b;
         for (uint32_t geometry_index = 0u; geometry_index < geometry_count; ++geometry_index) {
             if (!btbh_gpu_scene_batch_uses_geometry(batch, geometry_index)) {
                 continue;
@@ -16435,13 +16884,10 @@ static void btbh_gpu_scene_taau_prepare_moving(
                 if (memcmp(matrix, kept_matrix, 16u * sizeof(float)) != 0) {
                     continue;
                 }
-                bool mover = false;
-                for (uint32_t index = 0u; index < mover_count && !mover; ++index) {
-                    mover = runtime->taau_movers[index].body == winner &&
-                        runtime->taau_movers[index].place == place &&
-                        runtime->taau_movers[index].instance == instance_index;
-                }
-                if (mover) {
+                /* (Kept already: one of its movers, or its batch drawn whole.) */
+                if (runtime->taau_geometry_moving[place] != 0u &&
+                    (runtime->taau_geometry_instance[place] == instance_index ||
+                        runtime->taau_geometry_instance[place] == UINT32_MAX)) {
                     continue;
                 }
                 members += 1u;
@@ -16449,7 +16895,7 @@ static void btbh_gpu_scene_taau_prepare_moving(
                     runtime->taau_geometry_moving[place] = 1u;
                     runtime->taau_kept_geometries += 1u;
                     runtime->taau_geometry_instance[place] = instance_index;
-                } else if (runtime->taau_geometry_instance[place] != instance_index) {
+                } else {
                     runtime->taau_geometry_instance[place] = UINT32_MAX;
                 }
                 if (!boxes) {
@@ -20675,9 +21121,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     }
     /* The phone TAAU (since 0.27.0): the silhouette pass (the cost log's taau_moving step; not with the boxes), then the
        resolve (taau_resolve) into the history and the frame's composite at the render size, which the window's present
-       scales as a LINEAR frame's; Mirror Curse mirrors the composite last (the history stays unmirrored). A failed
-       silhouette pass (its pass, or a kind's pipeline this frame) or resolve leaves the frame as LINEAR's, and later
-       frames too (said once). */
+       scales as a LINEAR frame's; Mirror Curse mirrors the composite last (the history stays unmirrored). A silhouette
+       pipeline that couldn't be made (this frame or before) leaves the silhouette variants' frames as LINEAR's; a
+       silhouette pass that can't begin, or a resolve that fails, leaves this frame and the window's later ones in every
+       variant as LINEAR's (said once). */
     bool taau_resolved = false;
     if (fullscreen_ok && setup.taau) {
         bool silhouettes_drawn = true;
@@ -20736,7 +21183,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     bone_buffer,
                     &silhouette_uniforms
                 );
-            if (fullscreen_ok && !silhouettes_drawn) {
+            /* (A silhouette pipeline that couldn't be made, this frame or before, turns the silhouette variants off,
+               said where it failed: the boxes still run. A pass that can't begin turns the mode off.) */
+            if (fullscreen_ok && !silhouettes_drawn && !runtime->taau_silhouette_failed) {
                 if (!runtime->taau.logged_failure) {
                     SDL_LogWarn(
                         SDL_LOG_CATEGORY_RENDER,
@@ -24214,6 +24663,9 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     free(window->scene_runtime->taau_movers);
     free(window->scene_runtime->taau_bodies);
     free(window->scene_runtime->taau_body_table);
+    free(window->scene_runtime->taau_rigid);
+    free(window->scene_runtime->taau_ranked);
+    free(window->scene_runtime->taau_tiny);
     free(window->scene_runtime->view_opaque_order);
     free(window->scene_runtime->view_visibility);
     free(window->scene_runtime->run_verify);
