@@ -2125,7 +2125,8 @@ typedef struct BTBHGPUScenePost {
      * before; a bit the prewarm doesn't know fails it with BTBH_GPU_INVALID_ARGUMENT, naming the field. A renderer
      * before 0.21.0 ignores the byte (it was reserved, never read): check BTBH_GPU_SCENE_HAS_PREWARM_FLAGS. A host
      * that fills the post field by field without zeroing it must now set this byte to 0 before a prewarm: 0.20.0 never
-     * read it, so a leftover value passed unnoticed, where now bits 1-7 refuse the prewarm and bit 0 adds pipelines. */
+     * read it, so a leftover value passed unnoticed, where now bits 2-7 refuse the prewarm, bit 0 adds pipelines and
+     * bit 1 (since 0.27.0) leaves out the canvas's. */
     uint8_t prewarm_flags;
     /* BTBH_GPU_SCENE_TAAU_* bits (since 0.27.0; in the byte that was temporal_reserved[0], so the struct keeps its size
      * and every other field its place): the phone TAAU's options, read only when upscale_mode is
