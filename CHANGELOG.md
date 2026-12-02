@@ -81,13 +81,19 @@ On Windows (Vulkan, RTX 3070 Ti), uploads and the core's submits, with the batch
   100 textures of 64 x 64 and 200 plain meshes; a new device each time, timed to the end of a wait for the GPU, six
   loads each way in alternating order, under the machine's perf lock): **11 submits, 23.8-36.1 ms (median 32.9)** on,
   4,956 submits, 218-389 ms (median 248) off. Windows doesn't show the Adreno's 5.6 ms a command buffer; the counts
-  are what carries over.
+  are what carries over. After the review's fixes the counts are the same (no cap or pool flush in this load).
+- The smoke's pool under pressure (a 128 MiB budget, 20 textures just over 4 MiB, a whole texture updated mid-batch,
+  the budget cut to 32 MiB under an open batch): at most 8 chunks a batch, 1 flush at the chunk caps, 4-5 for the
+  pool, no one-off upload buffer, every byte read back. With the chunk caps taken out a batch held all 16 chunks; with
+  the retry taken out the busy pool gave 11 one-off buffers while the batch was open.
 
-Checks on the branch (Windows, Vulkan): `check.ps1` 67/67 (0.26.0's 65, `btbh_gpu_upload_batch_smoke` and its `_off`
-run); the Swift suite 306 tests (2 skipped, 0 failures); identity against 0.16.0's build in four modes, 421 images a
-mode, 0 px different, 0 run-verify mismatches, the same through `present_views` and with the cost log and its pass
-frames on; the views smoke in the four modes; the changed C files through clang 19 `-Wall -Wextra -Wpedantic -Werror`
-natively and as `__APPLE__`. The SPIR-V outputs are byte for byte 0.26.0's. Still to run: v2 on the Xiaomi (cold
+Checks on the branch, before and again after the independent review's fixes (Windows, Vulkan): `check.ps1` 67/67
+(0.26.0's 65, `btbh_gpu_upload_batch_smoke` and its `_off` run); the Swift suite 306 tests (2 skipped, 0 failures);
+identity against 0.16.0's build in four modes, 421 images a mode, 0 px different, 0 run-verify mismatches, the same
+through `present_views` and with the cost log and its pass frames on; the views smoke in the four modes; the changed C
+files through clang 19 `-Wall -Wextra -Wpedantic -Werror` natively and as `__APPLE__`. The SPIR-V outputs are byte for
+byte 0.26.0's. An independent review found no ordering or staging-lifetime bug on the device's thread; its findings 2
+and 4 are fixed above. Still to run: v2 on the Xiaomi (cold
 tap-to-menu and the libraries' time, three runs each with the batch on and off, and the `BTBH_GPU_UPLOADS` lines), and
 the Metal build (`check.sh`).
 
