@@ -89,9 +89,9 @@ still made lazily at frame 0 (73 ms; 41-57 with a warm pipeline cache): the scen
     finishes with a canvas present (it finishes by copies or into targets) or whose canvas runs other shaders: no canvas
     is made, 8 objects fewer (up to 24 with an atlas and HDR), and the first canvas present makes them as in 0.26.1.
     The default (0) is the canvas included. Bit 2 and up are still refused; a renderer before 0.27.0 refuses bit 1.
-- Every pipeline is still made in `btbh_gpu_create_graphics_pipeline_at` and `btbh_gpu_create_compute_pipeline_from`:
-  the one place where a pipeline cache (Round 10's, waiting on the decision to carry an SDL patch) would be handed to
-  SDL. Round 10's threaded prewarm isn't ported: on the Adreno its threads contend (5.5 s of creations summed at 2
+- Every pipeline is still made in `btbh_gpu_create_graphics_pipeline_at` and `btbh_gpu_create_compute_pipeline_from`,
+  through the device's pipeline cache when it has one (`### 0.27.0: a pipeline cache`, below, with the SDL patch). Round
+  10's threaded prewarm isn't ported: on the Adreno its threads contend (5.5 s of creations summed at 2
   threads, 7.4 s at 4, against 4.9 s serial), and with a warm cache they gain nothing (2.9 s either way).
 
 #### Added
@@ -263,6 +263,176 @@ After the delta review's fixes (the same machine):
   `-Wall -Wextra -Wpedantic -Werror`) and, after the review, by MSVC's ARM64 compiler with the library's flags (`/W4
   /WX`, C11, `/O2`; the changed files): clean, the object ARM64 with the NEON branch. Never linked or run (no ARM64
   SDL or machine here).
+
+### 0.27.0: a pipeline cache
+
+On `feature/0.27.0-pipeline-cache` (from `feature/0.27.0-start`'s `053d0f98`), for Be The Bullet Hell v2's Android start:
+the production form of Round 10's diagnostic Vulkan pipeline cache (`diag/start-prewarm-round10`, `e928e11a`; its
+threaded prewarm and `BTBH_GPU_DIAG_UNIQUE_SHADERS` aren't ported), with an SDL patch the repository carries. New calls,
+types and a CMake option; no struct or call changed. A host that names no file changes nothing, and an unpatched SDL,
+Metal or any other backend runs as before. Shaders: unchanged.
+
+Why: on v2's Xiaomi 12X (Adreno 650) Round 10 measured its title prewarm at 4.9 s without a pipeline cache, 1.45 s with an
+empty one (the Adreno reuses compiled stages within one `VkPipelineCache`) and 0.12 s with a warm one; tap-to-menu 7.7 s,
+4.3 s and 2.9 s. The Adreno kept the data (the file 431,251 bytes, its driver data all there after the load), the save
+took 1.4 ms, and an unchanged cache wasn't written again.
+
+#### Added
+- **`btbh_gpu_device_create_ex`** with **`BTBHGPUDeviceOptions`** (`pipeline_cache_path`: the file, UTF-8; seven reserved
+  words, zero, refused otherwise): the host names the file, in its own data folder; the renderer never picks a folder.
+  `btbh_gpu_device_create` is `_create_ex` without options. `BTBH_GPU_HAS_PIPELINE_CACHE`.
+- **`btbh_gpu_device_pipeline_cache_status`** (`BTBHGPUPipelineCacheStatus`): the state (`OFF`, `UNAVAILABLE`, `EMPTY`,
+  `LOADED`, `REJECTED`), its reason (22 of them: `SDL_UNPATCHED`, `NOT_VULKAN`, `NO_FILE`, `HASH_MISMATCH`,
+  `OTHER_DRIVER`, ...), the file's size, the driver's data handed over, the driver's cache's size just after the load
+  (the proof the data reached the driver), the last save's sizes, the saves written, unchanged and failed, the load's
+  and the last write's milliseconds, and the load's and the last save's words. Any thread.
+- **`btbh_gpu_device_pipeline_cache_save`**: saves now (v2: when the app goes to the background, where Android may kill
+  it without a shutdown); `BTBH_GPU_OK` when the file holds the driver's data afterwards or there is no cache,
+  `BTBH_GPU_DEVICE_FAILURE` when the save failed (the file as it was). Any thread while the device lives; saves are
+  serialised under the cache's mutex.
+- **The file** (`src/gpu/btbh_gpu_pipeline_cache.c`): a 48-byte header ("BTBHVKPC", format 2, the header's size, the
+  renderer's version, the driver's data's size and a 64-bit hash of it: FNV-1a's constants on 64-bit words with an
+  xorshift and splitmix64's finaliser), then `vkGetPipelineCacheData`'s bytes. Round 10's format 1 files are rejected.
+- **The checks, before anything reaches SDL or the driver:** the file's size against
+  `BTBH_GPU_PIPELINE_CACHE_MAX_BYTES` (64 MiB, read only if under it; v2's title cache is 0.4 MB), the magic, the format
+  and header size, the renderer's version (another version, a game update, starts the cache fresh, so the file never
+  piles up old pipelines), the data size the header gives (cut short, appended to), the hash, and the driver's own
+  `VkPipelineCacheHeaderVersionOne` at the data's start against the device's: its size and version, `vendorID`,
+  `deviceID` and `pipelineCacheUUID` (a driver update). The device's header comes from its empty cache's data, read
+  through the patch's hook after the device is made and before any pipeline. Any failure: `REJECTED` and why, nothing
+  handed over, the cache starts empty, the next save replaces the file. The patch checks the header again inside SDL.
+- **Saves:** after the outermost scene prewarm (window, views, renders into targets) when pipelines were made since the
+  last load or save, at most once every 2 s while prewarms keep making them (Round 10's throttle, kept: v2's graphics
+  measure prewarms in parts; its first part saves, then every 2 s, and the first call that makes none saves the rest);
+  at `btbh_gpu_device_shutdown` when pipelines were made since; on the host's call. Nothing is written when no pipeline
+  was made since, or when the driver's data has the size and hash the file holds. A write goes to `<file>.tmp`, is
+  closed and renamed over the file (`SDL_RenamePath`: `MoveFileExW` on Windows, `rename` on Android): a kill leaves the
+  old file or the new one; a failed save removes the temporary.
+- **The log** (`SDL_Log`, logcat on Android), only when a file is named: one line a device at its creation
+  (`BTBH_GPU_PIPELINE_CACHE <file> (the host's): loaded: ... the driver's cache holds ... bytes`, `empty (no file yet: a
+  first start)`, `rejected (another driver's: the pipelineCacheUUID differs (a driver update)): ...`, `unavailable (this
+  SDL has no pipeline cache: ...)`), a line for each file written, one for the first save a device finds unchanged, one
+  for each failed save.
+- **One live device per file** (a second gets `UNAVAILABLE`, `FILE_IN_USE`); paths compared as given.
+- **`BTBH_GPU_PIPELINE_CACHE`** (tests, benches, phone runs; read at each device's creation): a path wins over the
+  host's; `0` turns the cache off over the host's file (`OFF`, `TURNED_OFF`).
+- **`patches/sdl-vk-pipeline-cache.patch`** (hook version 2; `.gitattributes` keeps `patches/*.patch` byte for byte): SDL
+  3.4.22's Vulkan backend (`external/SDL` at `4efb4a0d`), one C file, 162 lines added and 3 changed; SDL's version,
+  headers, exports and Java glue untouched. A creation property makes an empty `VkPipelineCache` that both create calls
+  take; the device's properties hold `get_data` (`vkGetPipelineCacheData`) and, new since Round 10, `set_data`: the
+  cache made anew from the file's data, after SDL's own header check, refused once the cache has grown. So the data goes
+  to SDL only after the renderer has checked it against the device (Round 10 handed it over with the device's creation
+  properties, before the device existed). The patch goes once SDL has a pipeline cache of its own
+  (libsdl-org/SDL#11629).
+- **CMake:** `BTBH_SDL_SOURCE_DIR` (SDL's tree, default the submodule) and `BTBH_SDL_PATCH_PIPELINE_CACHE` (default
+  `OFF`): a copy of the tree's HEAD in the build folder (`sdl-patched-src`, `git archive` with `core.autocrlf` off, its
+  own `git init`, `git apply --check`, `git apply`), stamped with the patch's SHA-256 and SDL's commit and made again
+  when either changes (`cmake/BTBHPatchedSDL.cmake`). The default build, CHIMERA's, is the submodule as before.
+- **Swift:** `GPUDeviceProbe(request:debugMode:pipelineCachePath:)` and `GPUWindowProbe(..., pipelineCachePath:)`,
+  `GPUPlatform.pipelineCachePath` (before `openWindow`), `pipelineCacheStatus` (`GPUPipelineCacheStatus`,
+  `GPUPipelineCacheState`, `GPUPipelineCacheReason`) and `savePipelineCache()` on all three; defaults keep the old calls.
+- **`tools/pipeline_cache_file.py`:** a file's header and hash (`info`), and copies that look like a driver update
+  (`driver-update`: a `pipelineCacheUUID` byte changed, the hash made again) or another renderer version, for the
+  phone's runs.
+- **Tests:** `btbh_gpu_pipeline_cache_smoke` (CTest) on Round 10's v2-like title prewarm (82 pipelines), a device each
+  step. Every build: no file (`OFF`, no line, the save a no-op), a reserved word refused, `BTBH_GPU_PIPELINE_CACHE=0`, a
+  path too long, a file in use. With the patched SDL: cold (`EMPTY`, saved after the prewarm, no `.tmp`; a second
+  window's prewarm held back by the throttle, then unchanged; an explicit save with nothing made: unchanged), warm
+  (`LOADED`, the patch's load "accepted", the driver's cache 1,023,066 bytes after the load against the empty cache's
+  36, the same prewarm and frame byte for byte, unchanged after the prewarm, the file's bytes as before), the explicit
+  save (an FXAA frame's lazy pipeline written, then unchanged), the shutdown's save (a Lanczos frame's), 13 refused
+  files (20 bytes, half its data, 16 bytes appended, another magic, format 1, an older renderer version, a flipped data
+  byte, another `vendorID`, `deviceID`, `pipelineCacheUUID`, Vulkan header version or size with the hash made again, 64
+  MiB + 1 byte), each `REJECTED` with its reason, the patch's load still "empty" (nothing handed over), the driver's
+  cache 36 bytes, drawn as cold, saved good again; a folder at the path (`READ_FAILED`, every save failing, the explicit
+  one `BTBH_GPU_DEVICE_FAILURE`, no `.tmp`); a torn `.tmp` written over; the environment's file over the host's. One
+  load line a device. Unpatched, the cache part says why and is skipped; on Metal it expects `NOT_VULKAN`. It skips
+  itself (77) without a device, so `check.ps1`'s and `check.sh`'s GPU lists don't name it. The Swift suite's
+  `GPUDeviceProbeTests` checks the calls through Swift (`.unavailable` unpatched; `.empty`, a save and `.loaded` patched).
+  `BTBH_CACHE_SMOKE_MODE=bench` times one prewarm.
+
+#### Changed
+- `btbh_gpu_device_create` calls `btbh_gpu_device_create_ex` with no options: the same device, unless
+  `BTBH_GPU_PIPELINE_CACHE` names a file.
+- The scene prewarm's note in `btbh_gpu.h` ("nothing is kept between runs") now names the cache.
+
+#### Numbers (desktop: Windows 10, Ryzen 9 9950X, RTX 3070 Ti, Vulkan)
+The smoke's bench (`BTBH_CACHE_SMOKE_MODE=bench`, the patched SDL's build): Round 10's v2-like title prewarm (82
+pipelines, 113 objects) in a fresh process each, every process with its own empty `__GL_SHADER_DISK_CACHE_PATH` (so only
+the file can make a run warm: NVIDIA's own disk cache starts empty), 7 rounds of the three interleaved, every other round
+reversed, under the machine's perf lock. Medians:
+
+| run | prewarm | its pipelines' creation | the device (with the load) | the load | the save |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| no cache (`BTBH_GPU_PIPELINE_CACHE` unset) | 912.2 ms | 888.7 ms | 112.2 ms | | |
+| cold (the file named, absent) | 895.6 ms (0.98x) | 870.7 ms | 114.7 ms | 0.32 ms | 1.40 ms (1,023,114 bytes) |
+| **warm** (the file a cold run saved) | **93.7 ms (0.10x)** | **72.7 ms** | 117.0 ms | 5.18 ms | not written (unchanged) |
+
+An empty cache costs nothing measurable here (the Adreno gained from it: 1.45 s against 4.9 s); a warm one makes the
+prewarm's creations 12x faster on this driver, whose own disk cache is otherwise what makes later runs fast.
+
+#### Checks
+On the branch's code commit (`b19b1747`; Windows 10, Vulkan, RTX 3070 Ti):
+- `check.ps1` on the submodule's SDL (`btbh-wt-0270-cache`): 70/70 (the start's 69 and `btbh_gpu_pipeline_cache_smoke`,
+  its cache part skipped: "this SDL has no pipeline cache"), 114 shaders, the public headers C11/C++17. On a patched
+  SDL's build (`BTBH_SDL_PATCH_PIPELINE_CACHE=ON`, `btbh-wt-0270-cp`): 70/70, the smoke with its cache part. In a
+  patched build folder with a longer path (`btbh-wt-0270-cache-sdlpatched`) `btbh_gpu_scene_lean_smoke` and its
+  `_runs_verify` fail one check, and only there: the missing-shader message it looks for `production_model_lean_spot.frag`
+  in is cut at the report's 256 bytes by the longer path (260 bytes needed; 249 in `btbh-wt-0270-cache`), the smoke's
+  own limit, not the patch's.
+- The smoke on both builds: the patched one runs every step (12 s), the unpatched one the calls without a cache and
+  the skip (2 s); both exit 0.
+- Identity against 0.16.x's build (Round 11's references): plain, shared, noruns and verify, each also through
+  `present_views`, and plain and verify with the cost log and its pass frames, on the unpatched build and on the
+  patched SDL's build with the cache unset (20 runs); and on the patched build with `BTBH_GPU_PIPELINE_CACHE` naming one
+  file for every process, a cold pass (the file absent at first) and a warm pass of the four modes (8 runs): 421 images
+  a run, 0 px different, every run-verify line "0 mismatches", every smoke exiting 0. No `BTBH_GPU_PIPELINE_CACHE` line
+  in the unset runs. The cold pass: 1 "empty", 43 loads as the smokes filled the file, 13 saves, 39 unchanged, no
+  error; the warm pass: 44 loads, 0 saves, 44 unchanged; the file 15,293,275 bytes, no `.tmp` left.
+- The Swift suite (GPU tests on): 307 tests (the start's 306 and the cache's), 2 skipped, 0 failures, against the
+  unpatched build (the cache `.unavailable`) and against the patched SDL's (`.empty`, a save of 84 bytes, `.loaded`).
+- clang 19 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`: `btbh_gpu_pipeline_cache.c`,
+  `btbh_gpu_device.c` and the smoke, 6/6 clean; MSVC `/W4 /WX` builds them. The patched `SDL_gpu_vulkan.c` with
+  SDL3-static's own flags (`-Wall -Wextra -Wpedantic`): the patch adds no diagnostic (one, as the pristine file: SDL's
+  anonymous union at line 470).
+- The patch: `git apply --check` clean on an LF copy of `external/SDL` at `4efb4a0d` (`git archive`) and on a copy of
+  the Windows working tree (CRLF); `patch -p1 --dry-run` clean; built into SDL3-static for Windows x64 (MSVC) by
+  `BTBH_SDL_PATCH_PIPELINE_CACHE=ON`. The submodule itself untouched (no change in its status).
+- `tools/pipeline_cache_file.py`: its hash matches the renderer's on the bench's file; its `driver-update` copy is
+  rejected as "another driver's: the pipelineCacheUUID differs (a driver update)" and saved again with the device's
+  UUID; its `renderer-version 0.26.0` copy is rejected as "written by renderer 0.26.0, this is 0.26.1".
+- v2's `build-android.sh` block (in the report, not v2's file): spliced into a copy of v2's script, `bash -n` clean; its
+  stamps run here with a stubbed `cmake` (Git Bash): patched (a copy made and patched, built), again (nothing built),
+  `BTBH_SDL_PATCH=0` (built from the submodule), again (nothing), patched again (built from the kept copy).
+- A trial merge with `feature/0.27.0-phone-taau`: only `CHANGELOG.md` conflicts; with `feature/0.27.0-start`'s newer
+  tip: clean.
+
+#### Still to run
+- **The phone (v2, Xiaomi 12X), on the candidate's patched `libSDL3.so`:** the pipeline cache's runs, three of each,
+  with `BTBH_GPU_LOG_LAZY_CREATION=1`: **cold** (the file absent: `empty (no file yet: a first start)`, then `saved ...
+  (after a prewarm; ... pipelines made ...)`), **warm** (`loaded: ...; the driver's cache holds` about the file's data
+  less 48 bytes, then `unchanged (after a prewarm)`), and a **driver update** (the file through
+  `tools/pipeline_cache_file.py driver-update`: `rejected (another driver's: the pipelineCacheUUID differs (a driver
+  update))`, the cache empty, saved again, the next start warm). Record the prewarm (`BTBH_GPU_PREWARM call=prewarm ...
+  ms=`), tap-to-menu, the load's and the save's milliseconds and the file's size. Expected: about Round 10's 1.45 s
+  and 4.3 s cold, 0.12 s and 2.9 s warm, the driver-update run as cold. Then v2's own `btbh_gpu_device_create_ex` with
+  its internal files folder and a save on going to the background.
+- **The Mac:** `check.sh` (the smoke's Metal path: `UNAVAILABLE`, `NOT_VULKAN`, nothing written) and the Swift suite.
+- **Android's build of the patch:** the NDK's compile of the patched `SDL_gpu_vulkan.c` happens in v2's
+  `build-android.sh` (no NDK here); Round 10's patch built there.
+
+#### Limits
+- **An SDL patch until SDL has its own cache** (libsdl-org/SDL#11629): v2's Android build applies it to a copy (the
+  renderer's report gives the `build-android.sh` block); desktop builds opt in with `BTBH_SDL_PATCH_PIPELINE_CACHE`. A
+  host with an unpatched SDL gets `UNAVAILABLE`.
+- **Unchanged means byte for byte:** a driver that writes the same pipelines' data in another order would write the
+  file again after each warm start (harmless, about a millisecond); NVIDIA and the Adreno write the same bytes.
+- **No `fsync`:** a kill leaves the old or the new file; a power cut right after a save could leave a cut file, which the
+  next load rejects (size or hash) and the next save replaces.
+- **One file per live device**, compared by its path as given (two spellings of one file aren't caught; the rename is
+  still atomic and a torn file is rejected).
+- **`DRIVER_REFUSED`** (every check passed, SDL or `vkCreatePipelineCache` refused the data) isn't reachable from a test
+  here: the renderer's checks are the patch's.
 
 ## [0.26.1] — 2026-12-02
 

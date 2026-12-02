@@ -239,8 +239,32 @@ the report's `prewarm_created_count` (8, 4 more with an R8 atlas, 8 more with HD
 host that prewarms a window it never draws a canvas on sets `BTBH_GPU_SCENE_PREWARM_NO_CANVAS` in the post's
 `prewarm_flags` (v2 draws one and leaves it 0). The batch load for the bodies is RFC 0025 (draft).
 
+Coming in 0.27.0 (`feature/0.27.0-pipeline-cache`, not released): the Vulkan pipeline cache, Round 10's diagnostic made
+a feature (its phone runs: the title prewarm 4.9 s without it, 1.45 s with an empty one, 0.12 s warm; tap-to-menu 7.7,
+4.3 and 2.9 s). What a host does, in `btbh_gpu.h`'s notes above `BTBHGPUDeviceOptions`:
+- **Build SDL with `patches/sdl-vk-pipeline-cache.patch`** (a copy of `external/SDL`; the submodule stays unpatched):
+  Android through `tools/build-android.sh` (the renderer's report gives v2 its block: the cached `libSDL3.so` is
+  stamped with the patch's hash and SDL's commit), a desktop CMake build with `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`. An
+  unpatched SDL still runs: the cache is `BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE` (`SDL_UNPATCHED`) and nothing changes.
+- **Name the file:** `btbh_gpu_device_create_ex` with `BTBHGPUDeviceOptions.pipeline_cache_path` (Swift:
+  `GPUDeviceProbe`/`GPUWindowProbe(pipelineCachePath:)`, `GPUPlatform.pipelineCachePath` before `openWindow`), an
+  absolute path in the app's own data folder that exists (on Android the internal files folder,
+  `SDL_GetAndroidInternalStoragePath()` or `SDL_GetPrefPath`: a relative path would be read from the APK's assets; on
+  the desktop `SDL_GetPrefPath`). The renderer never picks a folder. One file a device; a second live device on the
+  same file runs without the cache.
+- **Save when the app leaves:** `btbh_gpu_device_pipeline_cache_save` when it goes to the background (Android may kill
+  it there without a shutdown), from any thread while the device lives. The renderer itself saves after prewarms that
+  made pipelines and at `btbh_gpu_device_shutdown`; nothing is written when nothing changed, and a write is atomic.
+- **Log the status if wanted:** `btbh_gpu_device_pipeline_cache_status` (state, reason, sizes, the verdict's words); the
+  renderer already logs one `BTBH_GPU_PIPELINE_CACHE` line a device (logcat on Android) when a file is named.
+- **Nothing to clean up:** a file another renderer version, GPU or driver wrote, or a cut or corrupt one, is rejected
+  before anything reaches the driver and replaced by the next save; a game update starts the cache fresh. Clearing the
+  app's data removes it.
+- `BTBH_GPU_PIPELINE_CACHE=<file>` in the environment (tests, phone runs) wins over the host's path; `=0` turns the cache
+  off. Hosts that name no file (v1, CHIMERA, Tyrian3D today) see no change at all.
+
 Later (0.27.0): the rest of the Android start, the prewarm's 117 pipelines (12-18 s on its Xiaomi; SDL keeps no pipeline
-cache): Round 10 measures a threaded compile and a pipeline cache in SDL. A cheaper anti-aliasing for phones (phone Low
+cache): Round 10 measured a threaded compile and a pipeline cache in SDL (the cache is above). A cheaper anti-aliasing for phones (phone Low
 stays LINEAR meanwhile): Round 9 on `diag/phone-upscale-round9` measured the renderer's own temporal upscale's options
 on its Adreno 650. TAA at the render size costs 3.2 ms but ghosts the walking kaiju; a moving pass's mask keeps it solid
 for about 1.7 ms more, most of it the skinned vertex stage. Round 9b tries the mask at the render size, cheaper masks
