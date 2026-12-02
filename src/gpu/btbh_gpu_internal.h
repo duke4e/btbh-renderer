@@ -71,6 +71,14 @@ typedef struct BTBHGPUModelPrimitive {
     uint32_t index_count;
     int32_t material_slot;
     int32_t skin_index;
+    /* (0.27.0, the phone TAAU's moving bodies) By joint index (the vertices' joint slots, which index the skin's joints
+       and so the bone palette), the bounds of the vertices that joint weighs (weight above 0), in `positions`' space:
+       6 floats a joint (min x, y, z, max x, y, z; min above max where no vertex is weighed). A skinned vertex is a
+       blend, with weights that add up to 1, of its joints' palettes applied to it, so it lies in the bounds of the
+       joints' boxes under their palettes. NULL (count 0) when it couldn't be made: the model's bounds under every joint
+       stand in. */
+    float *joint_bounds;
+    uint32_t joint_bound_count;
 } BTBHGPUModelPrimitive;
 
 typedef struct BTBHGPUSceneRuntime BTBHGPUSceneRuntime;
@@ -685,6 +693,77 @@ bool btbh_gpu_scene_prepare_bones_for_test(
     uint32_t *palette_hit_count
 );
 
+/* The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE), for its smoke: what the window's scene runtime holds
+   and what its last frame did (btbh_gpu_window_scene_taau_state). */
+typedef struct BTBHGPUTAAUState {
+    /* The resolve's pipelines made: [0] the mask's, [1] the boxes' (BTBHGPUTAAUResolve). */
+    bool resolve_made[2];
+    /* The silhouette pass's pipelines made, a bit by vertex kind: 1 static, 2 skinned, 4 with a world-detail table,
+       8 lifted, 16 lifted with a table. */
+    uint32_t silhouette_kinds;
+    /* The history (RGBA8), the composite (the frame's format) and the silhouette mask (R8), their sizes (0: none). */
+    uint32_t history_width;
+    uint32_t history_height;
+    uint32_t composite_width;
+    uint32_t composite_height;
+    uint32_t mask_width;
+    uint32_t mask_height;
+    /* The last frame that ran the mode: whether it did (false after a frame that didn't), whether its resolve blended
+       the history (false: it started one), the prepared geometries the CPU found moving of their own among those it
+       looked at (without MOVING_ALL, a rigid geometry counts only when one of its instances was looked at whole and
+       moved: one whose moving instances its bounds all ruled out isn't counted) and of them those it kept (without
+       MOVING_ALL: the largest body's primitives), the moving bodies it ranked (without MOVING_ALL: the posed and other
+       bodies, and the rigid instances looked at whole that moved), the kept body's area (render pixels), the pick's CPU
+       time (nanoseconds), the draws its silhouette pass drew, and its boxes (count, and the instances they came from
+       before merging). */
+    bool ran;
+    bool continued;
+    /* The mode failed on the window: its frames run as LINEAR (BTBHGPUTAAURuntime.unavailable). */
+    bool unavailable;
+    uint32_t moving_geometries;
+    uint32_t kept_geometries;
+    uint32_t moving_bodies;
+    float kept_area;
+    uint64_t pick_nanoseconds;
+    uint32_t silhouette_draws;
+    uint32_t box_count;
+    uint32_t box_sources;
+    float boxes[16u * 8u];
+    /* Without MOVING_ALL: the rigid instances the pick looked at whole (their motion and their box; the others were
+       ruled out by their bound, or still). */
+    uint32_t rigid_looked;
+} BTBHGPUTAAUState;
+/* Fills `state` (zeroed without a scene runtime). */
+void btbh_gpu_window_scene_taau_state(const BTBHGPUWindow *window, BTBHGPUTAAUState *state);
+/* For Tests/btbh_gpu_taau_bound_test.c: the pick's cheap bound of a rigid instance (a box local_minimum to
+   local_maximum under `matrix`, column-major) against to_beat (false: it can't count, or can't beat to_beat; else
+   *texels), the clipped screen box it bounds (BTBH_GPU_TAAU_BOX_FLOATS floats; false: off the screen or behind the near
+   plane), and a matrix's 3 x 3's largest stretch as the pick takes it, all as btbh_gpu_scene.c computes them. */
+bool btbh_gpu_scene_taau_rigid_bound_for_test(
+    const float view_projection[16],
+    const float curvature[4],
+    uint32_t render_width,
+    uint32_t render_height,
+    const float local_minimum[3],
+    const float local_maximum[3],
+    const float matrix[16],
+    float to_beat,
+    float *texels
+);
+bool btbh_gpu_scene_taau_box_for_test(
+    const float view_projection[16],
+    const float curvature[4],
+    uint32_t render_width,
+    uint32_t render_height,
+    const float local_minimum[3],
+    const float local_maximum[3],
+    const float matrix[16],
+    float box[8]
+);
+float btbh_gpu_scene_taau_max_scale_for_test(const float matrix[16]);
+/* The silhouette mask (R8 at the render size; NULL before a frame made one), for the smoke's read-back. */
+SDL_GPUTexture *btbh_gpu_window_scene_taau_mask(const BTBHGPUWindow *window, uint32_t *width, uint32_t *height);
+
 /* RFC 0011 phase 1b, the run key (btbh_gpu_scene.c): whether `batch` continues the run of `previous`, the batch the
    pass drew before it, so that it binds and pushes nothing but its vertex and index buffers. True when the two are
    equal, byte for byte, in every field but kind, model, custom_mesh, material_slot, first_instance and
@@ -1113,7 +1192,11 @@ typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_DISTORTION = 20,                  /* post: RFC 0018's source pass, before bloom (printed only
                                                             by the frames that draw it; the displaced composite stays
                                                             in composite) */
-    BTBH_GPU_COST_STEP_COUNT = 21
+    BTBH_GPU_COST_STEP_TAAU_MOVING = 21,                 /* post (0.27.0): the phone TAAU's silhouette pass (printed
+                                                            only by the frames that run it: not with the boxes) */
+    BTBH_GPU_COST_STEP_TAAU_RESOLVE = 22,                /* post (0.27.0): the phone TAAU's resolve, history and
+                                                            composite at once (printed only by the frames that run it) */
+    BTBH_GPU_COST_STEP_COUNT = 23
 } BTBHGPUCostStep;
 /* In a pass frame: the passes recorded since the current step began go to it (submitted, waited for and the next
    command buffer acquired, as btbh_gpu_cost_split does), and `step` begins; a group's split ends the current step.

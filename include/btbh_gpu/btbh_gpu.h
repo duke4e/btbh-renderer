@@ -838,8 +838,126 @@ typedef enum BTBHGPUSceneUpscaleMode {
      * sub-pixel jitter, motion vectors and a reactive mask, and the upscaler accumulates the frames at
      * the output size, then RCAS sharpens. It replaces the anti-aliasing. A device without its storage
      * formats falls back to FSR 1. */
-    BTBH_GPU_SCENE_UPSCALE_FSR3 = 3
+    BTBH_GPU_SCENE_UPSCALE_FSR3 = 3,
+    /* The phone TAAU (since 0.27.0, asked for by Be The Bullet Hell v2 for its Adreno 650 phone): a cheap temporal
+     * anti-aliasing at the render size, then the window's LINEAR upscale. Its picture is soft (an anti-aliased render
+     * stretched LINEAR, unsharpened), but it costs a fraction of FSR 3 and adds no colour target to the scene pass,
+     * so a lean frame keeps its file (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS). What runs:
+     * - The scene renders with a sub-pixel jitter (8 phases a cycle) and the texture LOD bias for a render-size output
+     *   (-1; BTBH_FSR3_MIP_BIAS overrides it, as FSR 3's), with no motion vectors and no reactive mask: one colour
+     *   target, as without an upscaler. It replaces the anti-aliasing (post->anti_aliasing is not run).
+     * - After the post chain a fullscreen fragment pass (the cost log's taau_resolve step) blends the frame into an RGBA8
+     *   history at the render size (the camera's motion reprojected from the depth, a YCoCg clamp of the cross of 5
+     *   render texels, one bilinear history tap) and writes the frame's composite beside it: no sharpening and no
+     *   output pass. The composite is at the render size, in the frame's format; the window's present scales it as a
+     *   LINEAR frame's (captures and copies of the scene read it as they read a LINEAR frame's).
+     * - Draws that move of their own would smear through a history that follows the camera alone (Round 9's kaiju), so
+     *   the history is dropped where they are. The CPU finds the moving instances: a transient batch's instance whose
+     *   temporal_instance_motions entry carries its centre, or whose skinned pose moves a point of its bounds, past
+     *   half an output pixel under this frame's camera (one with a surface motion, w, always), and whose bounds reach
+     *   the screen in front of the near plane (one wholly off the screen or behind the camera doesn't count). By
+     *   default it groups them into bodies (every moving draw of one instance across batches: a posed model's pose,
+     *   whatever material slots its batches draw, or an unposed model or custom mesh, at one instance transform, bit
+     *   for bit) and keeps the body whose screen box (its moving draws' boxes, below, together) covers the most render
+     *   pixels, every primitive of it (the first of equals; a body without bounds counts 0). So a kaiju larger on the
+     *   screen than any one member of an army is the one kept, however many draws, indices or instances the army has;
+     *   an army of small bodies keeps its largest member alone, and the rest smear. A part drawn as a draw of its own
+     *   (a weapon or prop as another model or mesh, at its own transform) is a body of its own, and smears while the
+     *   body is kept. The body kept last frame by its pose (its BTBHGPUAnimationPose, the one identity a body keeps
+     *   from frame to frame) stays kept unless another covers 1.25 times its pixels; other bodies have no lasting
+     *   identity (their keys hold their transforms), so two of them close in size can trade places from frame to frame,
+     *   the one not kept smearing those frames. A rigid body (an instance of an unposed model or custom mesh, neither
+     *   billboarded nor lifted) is bounded first, cheaply, once its motion is found not 0: a sphere round its box, its
+     *   radius its box's half diagonal times the instance matrix's largest stretch (shears and scales after the
+     *   rotation included), grown under a bend by the bend's most stretch over it (which grows with its distance from
+     *   the bend's centre), projected; never smaller than its clipped box (Tests/btbh_gpu_taau_bound_test.c). One that
+     *   can't beat the body kept so far isn't looked at further. One whose bound covers fewer than 64 render texels is
+     *   looked at only when no other moving body with bounds is kept (no posed, billboarded or lifted one with bounds,
+     *   no rigid one looked at whole): then the one with the largest bound that moves is kept (after 9 that don't, the
+     *   first of the rest that moves, in the prepared order). A body without bounds (a custom mesh with a non-finite
+     *   vertex, a skinned one whose palette is missing) counts 0: it ranks below every moving body with bounds, tiny
+     *   ones included, and is kept only when nothing with bounds moves (with the boxes, then, the whole screen at every
+     *   depth loses its history). The pick's CPU time grows with the transient instances of the frame's visible opaque
+     *   batches: a still rigid one costs a look at its motion; a moving one its bound, a few tens of nanoseconds, on
+     *   the screen or off it; one looked at whole about half a microsecond. On a desktop, 2,000 moving shots, 500
+     *   moving enemies, the world bent at 1/160 round the camera's target and a kaiju-sized body walking, about 42 us a
+     *   frame; with no body larger than the enemies moving, about 0.22 ms (each enemy could be the largest, and most
+     *   are looked at whole). BTBH_GPU_SCENE_TAAU_MOVING_ALL keeps every moving draw (looking at a geometry's instances
+     *   until one moves, with the silhouette pass; at every moving instance's box, about half a microsecond each, with
+     *   the boxes). Then either a silhouette pass (the cost log's taau_moving step: those draws again, with their own
+     *   vertex shaders, depth EQUAL against the scene's depth, into an R8 mask) marks their texels, or
+     *   (BTBH_GPU_SCENE_TAAU_MOVING_BOXES) their boxes, at most 16, go to the resolve with no pass. A draw's box is its
+     *   bounds (a skinned one's: each joint's own vertices' box under that joint's palette; a billboard's sphere; a
+     *   lift's range) projected, clipped to the screen and to the near plane (of the renderer's standard depth, 0 near
+     *   and 1 far: a reversed-depth projection would under-cover), grown by 1.5 render texels, with its depth range;
+     *   without bounds (a custom mesh made without them), the whole screen at every depth. A skinned box is still
+     *   loose: on Be The Bullet Hell v2's kaiju, framed to fill the screen, 23.5 to 37 % of it where their silhouettes'
+     *   own rectangles are 16.5 to 23 %. Only the transient instances (no persistent instance buffer: their instances
+     *   aren't on the CPU) of opaque batches, skinned or not, are looked at. A moving draw shows this frame alone
+     *   there, solid but not anti-aliased while it moves, and softer than LINEAR; it gets its history back the frame it
+     *   stops.
+     * - The history follows the camera alone, reprojected from the depth as the world is drawn: with world curvature
+     *   (post->world_curvature) whose centre moves between frames (a top-down camera's: the Swift layer's default
+     *   centre is the camera's target, which moves with every pan) the ground's bend moves under the history, which the
+     *   reprojection doesn't follow: it lands a little off, more the farther from the centre, and the clamp holds the
+     *   error to a blur while the centre moves (a known limit of 0.27.0; FSR 3's motion vectors bend both frames).
+     * - The history starts anew on temporal_reset, a new render size, a change of the frame's format or class, after
+     *   a window frame that didn't run it (another upscaler, a frame of views), and after a frame that was dropped
+     *   unsubmitted (presented, then refused or never finished: btbh_gpu_window_scene_present_instances refuses a
+     *   frame while the last one waits for its canvas): that frame is the jittered frame alone, through a kernel at
+     *   render pixels.
+     * - It runs on a window's present of one view over the whole frame, in SDR. Elsewhere it runs as LINEAR (with
+     *   post->anti_aliasing as asked), and the report says LINEAR: a present of clipped views, a render into a target
+     *   or a target view (never temporal, as FSR 3), a radiance cascades debug view, an HDR frame (RFC 0017: its RGBA8
+     *   history can't hold one), and a device or build without its resources (its shaders, an RGBA8 colour target).
+     *   A variant whose resolve shader is missing or whose resolve pipeline can't be made runs as LINEAR (the other
+     *   resolve's variants can still run); a silhouette pipeline that can't be made turns the two silhouette variants
+     *   off for the window (the boxes still run); a silhouette pass that can't begin, or a resolve that fails, turns
+     *   the mode off for the window. Each from that frame on: nothing is tried again (a missing file is looked for
+     *   once), and one warning in SDL's log, once a window, says the first. Its shaders are
+     *   production_taau_resolve_mask.frag (or _boxes.frag with
+     *   BTBH_GPU_SCENE_TAAU_MOVING_BOXES) beside the present's post fragment shader and production_taau_silhouette.frag
+     *   beside its post vertex shader; on Metal none is built (0.27.0 never compiled them on a Mac: the build makes no
+     *   metallib of them and tools/check.sh asks for none), so it runs as LINEAR there, its history never made.
+     * - Prewarm with the post the frames use (its upscale_mode and taau_flags) at their render size:
+     *   btbh_gpu_window_scene_prewarm then makes the resolve's pipeline, its history, composite and mask, and the
+     *   silhouette pass's pipeline for each vertex kind its batches draw with, so its frames make nothing
+     *   (prewarm_created_count counts them). A frame at another render size makes its history, composite and mask
+     *   again (textures, no pipeline).
+     * - post->temporal_instance_motions (the count, the transient instance count) and the bone poses are its only
+     *   inputs besides the frame; temporal_reset starts a new history. temporal_camera_near, _far, _vertical_fov,
+     *   _frame_seconds, _meters_per_unit and _reactive_scale are not read (nor checked). The other post fields are as
+     *   for any upscaler. */
+    BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE = 4
 } BTBHGPUSceneUpscaleMode;
+
+/* Defined when BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE, BTBHGPUScenePost.taau_flags and its BTBH_GPU_SCENE_TAAU_* bits exist
+   (since 0.27.0). A renderer before 0.27.0 refuses upscale_mode 4 with BTBH_GPU_INVALID_ARGUMENT. */
+#define BTBH_GPU_SCENE_HAS_TAAU_PHONE 1
+
+/* BTBHGPUScenePost.taau_flags (since 0.27.0): the phone TAAU's options, read only when upscale_mode is
+   BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE (any other mode ignores the byte, as it ignored the reserved byte it was). 0 is the
+   mode's default: the silhouette pass of the largest body moving of its own. A bit the renderer doesn't know fails,
+   with BTBH_GPU_INVALID_ARGUMENT, whatever asks for the mode with it: btbh_gpu_window_scene_present_instances (and
+   _present_views), btbh_gpu_window_scene_prewarm, and a render into a target and its prewarm (which run the mode as
+   LINEAR, but refuse the byte as a window's frame would). */
+enum {
+    /* Every draw moving of its own loses its history, not only the largest body's. With the silhouette pass it draws
+     * them all (its cost grows with their vertices); with the boxes, a crowd merges into large boxes (past 16, each new
+     * one merges into the box it grows least), which drop the history of everything at their depths: Round 9b's phone
+     * run found the boxes of v2's whole army covering most of its city, as jagged as LINEAR. */
+    BTBH_GPU_SCENE_TAAU_MOVING_ALL = 1u << 0,
+    /* No silhouette pass: the CPU projects the moving draws' bounds (a skinned one's: each joint's own vertices' box
+     * under that joint's palette, so every vertex is inside; a billboard's sphere, a lift's range) into screen
+     * rectangles, clipped to the screen and the near plane and grown by 1.5 render texels, and depth ranges, and the
+     * resolve drops the history inside them at those depths. The cheapest mode (no second draw of a skinned body, no
+     * mask), at the price of the ground round a moving body (in its box, at its depths) losing its anti-aliasing while
+     * the body moves. The box is the bounds' corners' (bent, and lifted by the heightfield under them, along world y):
+     * under a strong bend, a tilted lifted instance, or a surface's displacement (dissolve, shatter) a part can fall
+     * outside it and keep its history. */
+    BTBH_GPU_SCENE_TAAU_MOVING_BOXES = 1u << 1
+    /* (Bits 2 and up: refused.) */
+};
 
 typedef enum BTBHGPUSceneTonemapMode {
     BTBH_GPU_SCENE_TONEMAP_REINHARD = 0,
@@ -1914,7 +2032,8 @@ typedef enum BTBHGPUSceneOpaqueSort {
  * normal, the specular ambient and the emission. They are on while any of these runs: the SSAO or the HBAO
  * (ssao_enabled 1 or 2), the reflections (ssr_intensity, ssr_max_roughness and ssr_max_distance all above 0: they ride
  * the SSAO's resolve), the radiance cascades (radiance_cascades.tier not OFF, and running), FSR 3 (upscale_mode
- * BTBH_GPU_SCENE_UPSCALE_FSR3, while it runs), which adds a sixth target, the motion. A radiance cascades debug view
+ * BTBH_GPU_SCENE_UPSCALE_FSR3, while it runs), which adds a sixth target, the motion (the phone TAAU,
+ * BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE, adds none). A radiance cascades debug view
  * drops the SSAO and the reflections. With the scene colour in RGBA16F (wherever that format can be a render target):
  *   - none of them:                                     8 bytes (RGBA16F);
  *   - the SSAO, the HBAO, the reflections, the cascades: 36 bytes (4 x RGBA16F + RGBA8);
@@ -2008,7 +2127,12 @@ typedef struct BTBHGPUScenePost {
      * that fills the post field by field without zeroing it must now set this byte to 0 before a prewarm: 0.20.0 never
      * read it, so a leftover value passed unnoticed, where now bits 1-7 refuse the prewarm and bit 0 adds pipelines. */
     uint8_t prewarm_flags;
-    uint8_t temporal_reserved[2];
+    /* BTBH_GPU_SCENE_TAAU_* bits (since 0.27.0; in the byte that was temporal_reserved[0], so the struct keeps its size
+     * and every other field its place): the phone TAAU's options, read only when upscale_mode is
+     * BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE (every other mode ignores the byte, as before). 0: the silhouette pass of the
+     * largest body moving of its own. */
+    uint8_t taau_flags;
+    uint8_t temporal_reserved[1];
     /* Render-only world curvature: x the signed curvature (1 / radius in world units; positive bends
      * the ground down around the centre like a small planet, negative compresses distance like a
      * hyperbolic plane, 0 draws the world flat), y and z the world x and z it bends around. Gameplay,
@@ -2364,7 +2488,9 @@ typedef struct BTBHGPUSceneReport {
        BTBH_GPU_SCENE_UPSCALE_FSR1 where FSR 3 was asked for and is unavailable (the device lacks
        its formats or shaders, an encode failed, or the scene was rendered to a target), and
        BTBH_GPU_SCENE_UPSCALE_LINEAR for a scene rendered to a target at its size or bigger. 0 when
-       the present failed. */
+       the present failed. Since 0.27.0: BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE where the phone TAAU ran (in a prewarm's
+       report: where its frames will run it), and BTBH_GPU_SCENE_UPSCALE_LINEAR where it was asked for and didn't run
+       (a render into a target, a frame of clipped views, an HDR frame, a device or build without its resources). */
     uint8_t upscale_mode;
     /* RFC 0018 (since 0.18.0, in the byte that was upscale_reserved[0], so the report keeps its size): the distortion
        sources the frame drew in any view, after skipping and culling (btbh_gpu_window_scene_set_distortion); 0 when no

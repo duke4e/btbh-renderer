@@ -122,6 +122,13 @@
  *   BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR at custom x 1 (the same pixels as light-off: light - light-off is what
  *   the flag costs); light-mixed at 1, 0.5 and 0 by instance (a district going dark). Before 0.11.0 both draw as
  *   light-off.
+ * - The phone TAAU (0.27.0's bench, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE): BTBH_FRAME_BENCH_PRESET=4k-half (3840 x 2160
+ *   from 1920 x 1080) and deck-half (1280 x 800 from 640 x 400): render scale 50 % through FSR 3 with the HBAO off, Be
+ *   The Bullet Hell v2's phone Low post (Round 8's diagnostic presets). Window options for any preset: +linear puts
+ *   LINEAR in the preset's upscale, +taau the phone TAAU (its default: the silhouette pass of the largest moving body),
+ *   +taau_all with BTBH_GPU_SCENE_TAAU_MOVING_ALL, +taau_box with BTBH_GPU_SCENE_TAAU_MOVING_BOXES, +taau_box_all with
+ *   both; each turns the anti-aliasing off (as FSR 3 does), and with +kaiju gives the mode the cubes' motions. The pass
+ *   frames (BTBH_GPU_COST_PASSES=1) time its taau_moving and taau_resolve steps.
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
  *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
@@ -1846,6 +1853,23 @@ static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScene
     if (bench->kit.f2b) {
         result.opaque_sort = BTBH_GPU_SCENE_OPAQUE_SORT_FRONT_TO_BACK;
     }
+    /* (0.27.0's bench: +linear, or the phone TAAU in place of the preset's upscale, the anti-aliasing off.) */
+    if (mode_has(bench->mode, "linear")) {
+        result.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+        result.anti_aliasing = 0u;
+    }
+#if defined(BTBH_GPU_SCENE_HAS_TAAU_PHONE)
+    if (mode_has(bench->mode, "taau") || mode_has(bench->mode, "taau_all") || mode_has(bench->mode, "taau_box") ||
+        mode_has(bench->mode, "taau_box_all")) {
+        result.upscale_mode = BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE;
+        result.anti_aliasing = 0u;
+        result.taau_flags = (uint8_t)(
+            (mode_has(bench->mode, "taau_all") || mode_has(bench->mode, "taau_box_all")
+                ? BTBH_GPU_SCENE_TAAU_MOVING_ALL : 0u) |
+            (mode_has(bench->mode, "taau_box") || mode_has(bench->mode, "taau_box_all")
+                ? BTBH_GPU_SCENE_TAAU_MOVING_BOXES : 0u));
+    }
+#endif
     if (bench->distortion != 0) {
         /* v2's bloom, so the frame runs the HDR composite with or without the distortion. */
         result.bloom_enabled = 1u;
@@ -2134,7 +2158,8 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
         }
     }
     BTBHGPUScenePost frame_post = window_post(bench, post);
-    if (bench->kaiju && frame_post.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3) {
+    /* (0.27.0's bench: the phone TAAU, upscale mode 4, takes the cubes' motions too.) */
+    if (bench->kaiju && (frame_post.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3 || frame_post.upscale_mode == 4u)) {
         frame_post.temporal_instance_motions = bench->motions;
         frame_post.temporal_instance_motion_count = bench->instance_count;
     }
@@ -2710,6 +2735,16 @@ int main(void) {
         BENCH_RENDER_WIDTH = preset_4k_native ? 3840u : 2560u;
         BENCH_RENDER_HEIGHT = preset_4k_native ? 2160u : 1440u;
     }
+    /* (0.27.0's bench: render scale 50 % through FSR 3, the HBAO off, Be The Bullet Hell v2's phone Low post: 4k-half,
+       3840 x 2160 from 1920 x 1080, and deck-half, 1280 x 800 from 640 x 400.) */
+    const bool preset_4k_half = preset != NULL && strcmp(preset, "4k-half") == 0;
+    const bool preset_deck_half = preset != NULL && strcmp(preset, "deck-half") == 0;
+    if (preset_4k_half || preset_deck_half) {
+        BENCH_WIDTH = preset_4k_half ? 3840u : 1280u;
+        BENCH_HEIGHT = preset_4k_half ? 2160u : 800u;
+        BENCH_RENDER_WIDTH = BENCH_WIDTH / 2u;
+        BENCH_RENDER_HEIGHT = BENCH_HEIGHT / 2u;
+    }
     const bool preset_1440p = preset != NULL && strcmp(preset, "1440p") == 0;
     if (preset_1440p) {
         /* v2's High at 1440 lines: native, SMAA. */
@@ -2755,7 +2790,11 @@ int main(void) {
     printf("BENCH views %u\n", bench_view_count);
     const BTBHGPUSceneLighting lighting = bench_lighting();
     BTBHGPUScenePost post = bench_post();
-    if (preset_4k) {
+    if (preset_4k_half || preset_deck_half) {
+        /* (0.27.0's bench: as 4k below, without the HBAO.) */
+        post.ssao_enabled = 0u;
+    }
+    if (preset_4k || preset_4k_half || preset_deck_half) {
         /* v2's 4K High: FSR 3 Quality, which replaces the anti-aliasing (4k-native: FSR 3 at render scale 1). */
         post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR3;
         post.anti_aliasing = 0u;

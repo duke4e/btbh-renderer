@@ -132,12 +132,23 @@ _Static_assert(offsetof(BTBHGPUScenePost, flags) == 427u, "flags is the old ssao
 /* 0.21.0: the prewarms' options take the byte after temporal_reset, the old temporal_reserved[0]. */
 _Static_assert(offsetof(BTBHGPUScenePost, prewarm_flags) == offsetof(BTBHGPUScenePost, temporal_reset) + 1u,
     "prewarm_flags is the old temporal_reserved[0]");
-_Static_assert(offsetof(BTBHGPUScenePost, temporal_reserved) == offsetof(BTBHGPUScenePost, temporal_reset) + 2u &&
-    sizeof(((BTBHGPUScenePost *)0)->temporal_reserved) == 2u, "temporal_reserved keeps the other two bytes");
+/* 0.27.0: the phone TAAU's options take the next, the old temporal_reserved[0] of the two left. */
+_Static_assert(offsetof(BTBHGPUScenePost, taau_flags) == offsetof(BTBHGPUScenePost, temporal_reset) + 2u,
+    "taau_flags is the old temporal_reserved[0] of the two");
+_Static_assert(offsetof(BTBHGPUScenePost, temporal_reserved) == offsetof(BTBHGPUScenePost, temporal_reset) + 3u &&
+    sizeof(((BTBHGPUScenePost *)0)->temporal_reserved) == 1u, "temporal_reserved keeps the last byte");
 _Static_assert(offsetof(BTBHGPUScenePost, world_curvature) == offsetof(BTBHGPUScenePost, temporal_reset) + 4u,
     "world_curvature keeps its place");
 #endif
 _Static_assert(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS == 1, "the prewarm's both-variants option is bit 0");
+/* 0.27.0: the phone TAAU's mode after FSR 3, and its two options. */
+_Static_assert(BTBH_GPU_SCENE_UPSCALE_FSR3 == 3 && BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE == 4,
+    "the phone TAAU is upscale mode 4");
+_Static_assert(BTBH_GPU_SCENE_TAAU_MOVING_ALL == 1 && BTBH_GPU_SCENE_TAAU_MOVING_BOXES == 2, "the phone TAAU's bits");
+_Static_assert(sizeof(((BTBHGPUScenePost *)0)->taau_flags) == 1u, "taau_flags is a byte");
+#if !defined(BTBH_GPU_SCENE_HAS_TAAU_PHONE)
+#error "BTBH_GPU_SCENE_HAS_TAAU_PHONE is defined with the phone TAAU (0.27.0)"
+#endif
 #if !defined(BTBH_GPU_SCENE_HAS_PREWARM_FLAGS) || !defined(BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS)
 #error "BTBH_GPU_SCENE_HAS_PREWARM_FLAGS and BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS are defined (0.21.0)"
 #endif

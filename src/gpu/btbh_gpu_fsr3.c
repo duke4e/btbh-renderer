@@ -1176,3 +1176,249 @@ void btbh_gpu_fsr3_release(
         runtime->linear_sampler = NULL;
     }
 }
+
+/* ---- The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) ---- */
+
+/* TaauUniforms in production_taau.hlsli: the reprojection, the render size's metrics and the history's (equal here),
+   the jitter and whether the history holds, and the RGBA8 history's controls. */
+typedef struct BTBHGPUTAAUUniforms {
+    float reprojection[16];
+    float render_metrics[4];
+    float output_metrics[4];
+    float jitter_history[4];
+    float history_controls[4];
+} BTBHGPUTAAUUniforms;
+
+/* The box resolve's block: the above, then the box count, the boxes and the tiles' masks (tile t's 16 bits at 16 (t & 1)
+   of word t / 2). */
+typedef struct BTBHGPUTAAUBoxUniforms {
+    BTBHGPUTAAUUniforms base;
+    float box_count[4];
+    float boxes[BTBH_GPU_TAAU_BOXES * BTBH_GPU_TAAU_BOX_FLOATS];
+    uint32_t box_tiles[BTBH_GPU_TAAU_TILES_X * BTBH_GPU_TAAU_TILES_Y / 2u];
+} BTBHGPUTAAUBoxUniforms;
+
+/* The RGBA8 history keeps its weight at 1/32 (at most 16 + 5 fits in 8 bits, in steps of 1/8), and its colour is
+   dithered by one level before it is rounded. */
+#define BTBH_GPU_TAAU_WEIGHT_SCALE (1.0f / 32.0f)
+#define BTBH_GPU_TAAU_DITHER (1.0f / 255.0f)
+
+static void btbh_gpu_taau_release_history(SDL_GPUDevice *device, BTBHGPUTAAURuntime *runtime) {
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        btbh_gpu_fsr3_release_texture(device, &runtime->history[index]);
+    }
+    runtime->width = 0u;
+    runtime->height = 0u;
+    runtime->history_valid = false;
+}
+
+bool btbh_gpu_taau_prepare(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime,
+    uint32_t width,
+    uint32_t height,
+    char *message,
+    size_t message_capacity
+) {
+    if (message != NULL && message_capacity > 0u) {
+        message[0] = '\0';
+    }
+    if (device == NULL || runtime == NULL || width == 0u || height == 0u) {
+        btbh_gpu_fsr3_message(message, message_capacity, "the TAAU has no device or size", NULL);
+        return false;
+    }
+    if (runtime->unavailable) {
+        btbh_gpu_fsr3_message(message, message_capacity, "the TAAU failed earlier on this window", NULL);
+        return false;
+    }
+    const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    if (!SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_2D, usage)) {
+        btbh_gpu_fsr3_message(message, message_capacity, "RGBA8 is no colour target on this device", NULL);
+        return false;
+    }
+    if (runtime->point_sampler == NULL || runtime->linear_sampler == NULL) {
+        SDL_GPUSamplerCreateInfo sampler;
+        SDL_zero(sampler);
+        sampler.min_filter = SDL_GPU_FILTER_NEAREST;
+        sampler.mag_filter = SDL_GPU_FILTER_NEAREST;
+        sampler.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        sampler.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        sampler.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        if (runtime->point_sampler == NULL) {
+            runtime->point_sampler = SDL_CreateGPUSampler(device, &sampler);
+        }
+        sampler.min_filter = SDL_GPU_FILTER_LINEAR;
+        sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
+        if (runtime->linear_sampler == NULL) {
+            runtime->linear_sampler = SDL_CreateGPUSampler(device, &sampler);
+        }
+        if (runtime->point_sampler == NULL || runtime->linear_sampler == NULL) {
+            btbh_gpu_fsr3_message(message, message_capacity, "the TAAU's samplers", SDL_GetError());
+            return false;
+        }
+    }
+    if (runtime->history[0] == NULL || runtime->history[1] == NULL || runtime->width != width ||
+        runtime->height != height) {
+        btbh_gpu_taau_release_history(device, runtime);
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            runtime->history[index] = btbh_gpu_fsr3_create_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, width,
+                height, 1u, usage);
+        }
+        if (runtime->history[0] == NULL || runtime->history[1] == NULL) {
+            btbh_gpu_taau_release_history(device, runtime);
+            btbh_gpu_fsr3_message(message, message_capacity, "the TAAU's history", SDL_GetError());
+            return false;
+        }
+        runtime->width = width;
+        runtime->height = height;
+        runtime->write_index = 0u;
+    }
+    return true;
+}
+
+/* out = a x b, column-major (out[column * 4 + row]). */
+static void btbh_gpu_taau_multiply(const float a[16], const float b[16], float out[16]) {
+    for (uint32_t column = 0u; column < 4u; ++column) {
+        for (uint32_t row = 0u; row < 4u; ++row) {
+            float sum = 0.0f;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                sum += a[k * 4u + row] * b[column * 4u + k];
+            }
+            out[column * 4u + row] = sum;
+        }
+    }
+}
+
+/* The tiles a UV span [low, high] touches along an axis of `tiles` (the shader's floor, clamped). */
+static void btbh_gpu_taau_tile_span(float low, float high, uint32_t tiles, uint32_t *first, uint32_t *last) {
+    const float a = floorf(fminf(fmaxf(low, 0.0f), 1.0f) * (float)tiles);
+    const float b = floorf(fminf(fmaxf(high, 0.0f), 1.0f) * (float)tiles);
+    *first = a >= (float)(tiles - 1u) ? tiles - 1u : (uint32_t)a;
+    *last = b >= (float)(tiles - 1u) ? tiles - 1u : (uint32_t)b;
+}
+
+SDL_GPUTexture *btbh_gpu_taau_encode(
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUTAAURuntime *runtime,
+    BTBHGPUTAAUResolve resolve,
+    const BTBHGPUTAAUInputs *inputs
+) {
+    const bool boxes = resolve == BTBH_GPU_TAAU_RESOLVE_BOXES;
+    if (command == NULL || runtime == NULL || inputs == NULL || (uint32_t)resolve >= BTBH_GPU_TAAU_RESOLVE_COUNT ||
+        runtime->resolve[resolve] == NULL || runtime->history[0] == NULL || runtime->history[1] == NULL ||
+        runtime->point_sampler == NULL || runtime->linear_sampler == NULL || inputs->color == NULL ||
+        inputs->depth == NULL || inputs->composite == NULL || (!boxes && inputs->mask == NULL) ||
+        (boxes && inputs->box_count > 0u && inputs->boxes == NULL) || inputs->width != runtime->width ||
+        inputs->height != runtime->height) {
+        SDL_SetError("the TAAU's inputs do not match its resources");
+        return NULL;
+    }
+    const bool history_holds = runtime->history_valid && !inputs->reset;
+    SDL_GPUTexture *read = runtime->history[runtime->write_index ^ 1u];
+    SDL_GPUTexture *written = runtime->history[runtime->write_index];
+    BTBHGPUTAAUBoxUniforms uniforms;
+    SDL_zero(uniforms);
+    BTBHGPUTAAUUniforms *base = &uniforms.base;
+    btbh_gpu_taau_multiply(inputs->previous_view_projection, inputs->inverse_view_projection, base->reprojection);
+    base->render_metrics[0] = 1.0f / (float)inputs->width;
+    base->render_metrics[1] = 1.0f / (float)inputs->height;
+    base->render_metrics[2] = (float)inputs->width;
+    base->render_metrics[3] = (float)inputs->height;
+    (void)memcpy(base->output_metrics, base->render_metrics, sizeof(base->output_metrics));
+    base->jitter_history[0] = inputs->jitter_x;
+    base->jitter_history[1] = inputs->jitter_y;
+    base->jitter_history[2] = history_holds ? 1.0f : 0.0f;
+    base->history_controls[0] = BTBH_GPU_TAAU_WEIGHT_SCALE;
+    base->history_controls[1] = 1.0f / BTBH_GPU_TAAU_WEIGHT_SCALE;
+    base->history_controls[2] = BTBH_GPU_TAAU_DITHER;
+    base->history_controls[3] = (float)(runtime->frame % 4096u);
+    if (boxes) {
+        const uint32_t count = inputs->box_count < BTBH_GPU_TAAU_BOXES ? inputs->box_count : BTBH_GPU_TAAU_BOXES;
+        uniforms.box_count[0] = (float)count;
+        if (count > 0u) {
+            (void)memcpy(uniforms.boxes, inputs->boxes, (size_t)count * BTBH_GPU_TAAU_BOX_FLOATS * sizeof(float));
+        }
+        for (uint32_t box = 0u; box < count; ++box) {
+            const float *rect = &inputs->boxes[(size_t)box * BTBH_GPU_TAAU_BOX_FLOATS];
+            uint32_t x0;
+            uint32_t x1;
+            uint32_t y0;
+            uint32_t y1;
+            btbh_gpu_taau_tile_span(rect[0], rect[2], BTBH_GPU_TAAU_TILES_X, &x0, &x1);
+            btbh_gpu_taau_tile_span(rect[1], rect[3], BTBH_GPU_TAAU_TILES_Y, &y0, &y1);
+            for (uint32_t y = y0; y <= y1; ++y) {
+                for (uint32_t x = x0; x <= x1; ++x) {
+                    const uint32_t tile = y * BTBH_GPU_TAAU_TILES_X + x;
+                    uniforms.box_tiles[tile >> 1u] |= (1u << box) << ((tile & 1u) * 16u);
+                }
+            }
+        }
+    }
+    SDL_GPUTextureSamplerBinding samplers[4];
+    SDL_zeroa(samplers);
+    samplers[0].texture = inputs->color;
+    samplers[0].sampler = runtime->point_sampler;
+    samplers[1].texture = inputs->depth;
+    samplers[1].sampler = runtime->point_sampler;
+    samplers[2].texture = read;
+    samplers[2].sampler = runtime->linear_sampler;
+    samplers[3].texture = inputs->mask;
+    samplers[3].sampler = runtime->point_sampler;
+    /* The history and the composite, both written whole by the fullscreen triangle: nothing loaded or cleared. */
+    SDL_GPUColorTargetInfo targets[2];
+    SDL_zeroa(targets);
+    targets[0].texture = written;
+    targets[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
+    targets[0].store_op = SDL_GPU_STOREOP_STORE;
+    targets[1].texture = inputs->composite;
+    targets[1].load_op = SDL_GPU_LOADOP_DONT_CARE;
+    targets[1].store_op = SDL_GPU_STOREOP_STORE;
+    SDL_InsertGPUDebugLabel(command, boxes ? "BTBH TAAU Resolve (boxes)" : "BTBH TAAU Resolve (mask)");
+    SDL_PushGPUFragmentUniformData(command, 0u, &uniforms,
+        boxes ? (uint32_t)sizeof(uniforms) : (uint32_t)sizeof(uniforms.base));
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, targets, 2u, NULL);
+    if (pass == NULL) {
+        runtime->history_valid = false;
+        return NULL;
+    }
+    SDL_BindGPUGraphicsPipeline(pass, runtime->resolve[resolve]);
+    SDL_BindGPUFragmentSamplers(pass, 0u, samplers, boxes ? 3u : 4u);
+    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+    SDL_EndGPURenderPass(pass);
+    runtime->continued = history_holds;
+    runtime->history_valid = true;
+    runtime->write_index ^= 1u;
+    runtime->frame += 1u;
+    return written;
+}
+
+void btbh_gpu_taau_invalidate_history(BTBHGPUTAAURuntime *runtime) {
+    if (runtime != NULL) {
+        runtime->history_valid = false;
+    }
+}
+
+void btbh_gpu_taau_release(
+    SDL_GPUDevice *device,
+    BTBHGPUTAAURuntime *runtime
+) {
+    if (device == NULL || runtime == NULL) {
+        return;
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_TAAU_RESOLVE_COUNT; ++index) {
+        if (runtime->resolve[index] != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(device, runtime->resolve[index]);
+            runtime->resolve[index] = NULL;
+        }
+    }
+    btbh_gpu_taau_release_history(device, runtime);
+    if (runtime->point_sampler != NULL) {
+        SDL_ReleaseGPUSampler(device, runtime->point_sampler);
+        runtime->point_sampler = NULL;
+    }
+    if (runtime->linear_sampler != NULL) {
+        SDL_ReleaseGPUSampler(device, runtime->linear_sampler);
+        runtime->linear_sampler = NULL;
+    }
+}

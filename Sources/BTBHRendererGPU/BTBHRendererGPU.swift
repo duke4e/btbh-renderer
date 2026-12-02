@@ -62,7 +62,16 @@ enum GPUUpscaleModeProjection {
         case .lanczos: 1
         case .fsr1: 2
         case .fsr3: 3
+        case .taauPhone: 4
         }
+    }
+}
+
+/// `PhoneTAAUOptions` as `BTBHGPUScenePost.taau_flags` (since 0.27.0).
+enum GPUPhoneTAAUProjection {
+    static func native(_ options: PhoneTAAUOptions) -> UInt8 {
+        (options.movingDraws == .all ? UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_TAAU_MOVING_ALL) : 0) |
+            (options.movingMask == .boxes ? UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_TAAU_MOVING_BOXES) : 0)
     }
 }
 
@@ -1126,6 +1135,8 @@ struct GPUScenePostProbe {
     var reflections = ScreenSpaceReflectionDescriptor.off
     /// `EnvironmentDescriptor.ambientOcclusion`.
     var ambientOcclusion = AmbientOcclusionDescriptor.standard
+    /// `FrameDescriptor.phoneTAAU` (since 0.27.0), for `UpscaleMode.taauPhone`.
+    var phoneTAAU = PhoneTAAUOptions.default
 
     func withRadianceCascades(
         _ radianceCascades: RadianceCascadesDescriptor
@@ -2511,6 +2522,9 @@ public final class GPUWindowProbe {
             GPUAntiAliasingProjection.native(post.antiAliasing)
         nativePost.upscale_mode =
             GPUUpscaleModeProjection.native(post.upscaleMode)
+        nativePost.taau_flags = post.upscaleMode == .taauPhone
+            ? GPUPhoneTAAUProjection.native(post.phoneTAAU)
+            : 0
         nativePost.mirror_horizontal = post.mirrorHorizontally ? 1 : 0
         nativePost.fog_enabled = post.fog.isEnabled ? 1 : 0
         nativePost.fog_color = (

@@ -298,6 +298,320 @@ After the third review's fixes (the same machine):
   /WX`, C11, `/O2`; the changed files): clean, the object ARM64 with the NEON branch. Never linked or run (no ARM64
   SDL or machine here).
 
+### 0.27.0: a temporal upscale for phones
+
+On `feature/0.27.0-phone-taau` (from master's `96d691f8`: v0.26.1 and a CONSUMERS commit), for Be The Bullet Hell v2's
+Xiaomi 12X (Adreno 650): the production form of the diagnostic `diag/phone-upscale-round9` (Rounds 8, 9 and 9b, tip
+`5340d5b4`), with only the paths v2's phone runs chose. One enum value and one struct byte are new; every existing
+configuration renders as before.
+
+Why: at render scale 0.5 v2's LINEAR upscale is jagged (the glass grid, the far plaza, thin lines broken into dots), and
+FSR 3 costs the phone far over its frame. Round 9b measured the renderer's own temporal anti-aliasing at the render size
+on the phone (frame ms, the upscale's steps ms; v2's runs, stage 2, phone Low, render scale 0.5, HBAO and SSR off):
+
+| Run | Setting (`BTBH_GPU_DIAG_TAAU`) | Frame / steps | Notes |
+| --- | --- | --- | --- |
+| 1 | LINEAR | 33.2 | |
+| 2 | `size=render,sharpen=none` | 38.5 / 3.98 | the kaiju ghosts (no moving mask) |
+| 3 | + `moving=mask` | 37.8 / 6.23 | |
+| 4 | + RCAS | 38.5 / 8.07 | |
+| 5 | the cheapest render-size resolve, `moving=mask`, `output=direct` | 37.9 / 3.99 | moving 2.21, resolve 1.78 |
+| 6 | run 5 with `moving=box` | 35.0 / 1.74 | the glass grid and far plaza as jagged as LINEAR (a) |
+| 7 | run 5 with `moving_draws=largest` | 36.4 / 3.36 | moving 1.65, resolve 1.71; the kaiju solid (b) |
+| 8 | run 5 with `moving=silhouette` | 37.5 / 3.38 | moving 1.66 against the mask's 2.14 |
+
+(a) With every moving draw the boxes cover most of the frame; `box` with `moving_draws=largest` was refused. (b) No
+ghosting on the units in view. Runs 3-8 keep the kaiju solid; without sharpening the far roof props blur.
+
+**v2's bar: a frame of at most about 36 ms and upscale steps of at most about 4-5 ms.** Run 7 meets it. Turnip on the
+Adreno 650: the silhouette with
+`production_model.vert` 9 registers, 14 waves; with `production_animated_model.vert` 32 registers, 4 waves; the mask's
+vertex stage 1,384 instructions. v2 proposed the silhouette with the heaviest draw (run 7's pick) as the phone's
+default, and a box mode that works with it: the boxes are the only path under 2 ms. 0.27.0 keeps the largest moving
+body on the screen instead of the heaviest draw (below): on v2's kaiju the heaviest draw is one primitive of the body,
+and a group of enemies can outweigh it.
+
+**Still to run on the phone:** this mode's default (the silhouette of the largest moving body: runs 7 and 8 together,
+with another pick) and the boxes of the largest body (Round 9b refused the boxes with one body) were never measured on
+the phone. Their desktop costs are below; a desktop number can't stand for the Adreno's.
+
+#### Added
+- **`BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE` (4)**, a `BTBHGPUScenePost.upscale_mode` (`BTBH_GPU_SCENE_HAS_TAAU_PHONE`): a
+  cheap temporal anti-aliasing at the render size, then the window's LINEAR upscale, unsharpened. It is Round 9b's
+  run 5 resolve family (`size=render,sharpen=none,history=rgba8,history_taps=1,neighbours=5,pass=fragment,
+  output=direct`): an RGBA8 history at the render size (its weight in alpha at 1/32, its colour dithered by a level),
+  one bilinear history tap, a YCoCg clamp of the cross of 5 render texels, the camera's motion from the nearest depth
+  of the 2 x 2 and the previous view-projection, and the frame's composite written by the resolve beside the history (a
+  fullscreen fragment pass, the cost log's `taau_resolve` step; no output pass). The scene renders with a jitter of 8
+  phases and the texture LOD bias for a render-size output (-1; `BTBH_FSR3_MIP_BIAS` overrides it, as FSR 3's), with no
+  motion vectors and no reactive mask: one colour target, so a lean frame keeps `production_model_lean_spot.frag`. It
+  replaces the anti-aliasing. The composite, at the render size in the frame's format, is what the window's present
+  scales (as a LINEAR frame's) and what captures and copies read.
+- **The moving draws lose their history** (Round 9's kaiju smeared through a history that follows the camera alone).
+  The CPU finds the moving instances: a transient instance whose `temporal_instance_motions` entry carries its centre,
+  or whose skinned pose moves a point of its bounds, past half an output pixel under the frame's camera (a surface
+  motion, w, always), and whose box (below) reaches the screen in front of the near plane: one wholly off the screen or
+  behind the camera doesn't count. By default it groups them into **bodies** (every moving draw of one instance across
+  batches: a posed model's pose, whatever material slots its batches draw, or an unposed model or custom mesh, at one
+  instance transform, bit for bit) and keeps **the body whose box covers the most render pixels, every primitive of
+  it** (the first of equals). So a kaiju larger on the screen than any one member of an army is the one kept, however
+  many draws, indices or instances the army has; an army of small bodies keeps its largest member alone. **The body
+  kept last frame by its pose** (its `BTBHGPUAnimationPose`) stays kept unless another covers 1.25 times its pixels.
+  **A rigid body** (an instance of an unposed model or custom mesh, neither billboarded nor lifted) **is bounded
+  first**, cheaply, once its motion is found not 0 (a still one is skipped at once): a sphere round its box, its radius
+  the box's half diagonal times the instance matrix's largest stretch (a Gershgorin bound, right for shears and scales
+  after the rotation), grown under a bend by the bend's most stretch over it (which grows with its distance from the
+  bend's centre), projected, **never smaller than its clipped box** (`Tests/btbh_gpu_taau_bound_test.c` holds it to
+  that). One that can't beat the body kept so far isn't looked at further. **One whose bound covers fewer than 64
+  render texels is looked at only when no other moving body with bounds is kept** (no posed, billboarded or lifted
+  one with bounds, no rigid one looked at whole): then the one with the largest bound that moves is kept (after 9 that
+  don't, the first of the rest that moves, in the prepared order). **A body without bounds** (a custom mesh with a
+  non-finite vertex, a skinned one whose palette is missing) counts 0: it ranks below every moving body with bounds,
+  tiny ones included, and is kept only when nothing with bounds moves (with the boxes, then, the whole screen at every
+  depth loses its history). Or it keeps every moving draw (`BTBH_GPU_SCENE_TAAU_MOVING_ALL`). Then either:
+  - **the silhouette pass** (the default; the cost log's `taau_moving` step): those draws again after the opaque pass
+    (the kept body's own instance alone), each with its own vertex shader, vertex input and resources (so the depth is
+    the opaque pass's to the bit), depth EQUAL without writes, into an R8 mask, with no previous pose and no motion, by
+    `production_taau_silhouette.frag`, which reads none of the vertex stage's outputs (the driver may strip the stage
+    to its position); the resolve drops the history where the mask is marked (`production_taau_resolve_mask.frag`); or
+  - **the boxes** (`BTBH_GPU_SCENE_TAAU_MOVING_BOXES`): no pass; the kept draws' boxes, at most 16, binned into 16 x 8
+    screen tiles in the resolve's block (`production_taau_resolve_boxes.frag`), which drops the history inside them at
+    their depths. The ground round a moving body (in its box, at its depths) loses its anti-aliasing while the body
+    moves.
+
+  A draw's box is its bounds, bent, projected, **clipped to the screen and to the near plane** (a body from in front of
+  the camera to behind it gets the part in front; the renderer's standard depth, 0 near and 1 far: a reversed-depth
+  projection would under-cover), grown by 1.5 render texels, with its depth range: a skinned draw's
+  bounds are **each joint's own vertices' box** (made at load) under that joint's palette, so every vertex is inside; a
+  billboard's, the sphere it sweeps (its radius under the instance matrix's largest stretch, as the rigid bound's); a
+  lifted one's, its lift's range. A custom mesh made without bounds gets the whole screen at every depth (and counts 0
+  for the largest body). The skinned boxes are still loose: on v2's kaiju, each
+  framed to fill the screen with its first animation playing, they cover 23.5-37 % of the screen where the silhouette's
+  own rectangle covers 16.5-23 % (the model's whole box under every joint, as Round 9b took it: 41-100 %).
+- **`BTBHGPUScenePost.taau_flags`**, in the byte that was `temporal_reserved[0]` (the struct keeps its 432 bytes and
+  every other field its place; `temporal_reserved` keeps one byte), read only in this mode:
+  `BTBH_GPU_SCENE_TAAU_MOVING_ALL` (1) keeps every moving draw instead of the largest body;
+  `BTBH_GPU_SCENE_TAAU_MOVING_BOXES` (2) takes the boxes instead of the silhouette pass. 0 is the mode's default: the
+  silhouette of the largest body. **An unknown bit fails whatever asks for the mode with it** with
+  `BTBH_GPU_INVALID_ARGUMENT`: a window's present (and `present_views`) and prewarm, and a render into a target and its
+  prewarm, which run the mode as LINEAR but refuse the byte as a window's frame would. Any other mode ignores the byte,
+  as before.
+- **The boxes with one body**, which Round 9b refused: it picked the heaviest among the moving pass's draws, and the
+  boxes run no pass. The body is now picked on the CPU, among the instances found moving, before any pass, so the
+  silhouette pass and the boxes keep the same body. With one body the boxes cover it alone, not an army.
+- **The prewarm makes all of it** for a post with the mode (`btbh_gpu_window_scene_prewarm` and `_prewarm_views`): the
+  resolve's pipeline of the post's variant, the history (two textures) and its samplers, the composite, and with the
+  silhouette pass its mask and its pipeline for each vertex kind the batches draw with (static, skinned, with a
+  world-detail table, lifted, lifted with a table). A frame after it makes nothing (the smoke counts it); prewarm with
+  each `taau_flags` the frames use, at their render size (a frame at another size makes its history, composite and mask
+  again: textures, no pipeline). The prewarm's report says `BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE`.
+- **Where it doesn't run, the frame is LINEAR's**, with its anti-aliasing, and the report says
+  `BTBH_GPU_SCENE_UPSCALE_LINEAR`: a render into a target or a target view, a present of clipped views, a radiance
+  cascades debug view, an HDR frame (its RGBA8 history can't hold one), and a device or build without its resources (an
+  RGBA8 colour target, its shaders). **A variant whose resolve shader is missing or whose resolve pipeline can't be
+  made runs as LINEAR** (the other resolve's variants can still run); **a silhouette pipeline that can't be made turns
+  the two silhouette variants off** for the window (the boxes still run); **a silhouette pass that can't begin, or a
+  resolve that fails, turns the mode off** for the window. Each from that frame on: nothing is tried again (a missing
+  shader is looked for once, before any history is made), and one warning in SDL's log, once a window, says the first.
+  **On Metal** its shaders are not
+  built (they were never compiled on a Mac): CMake makes no metallib of `production_taau_*`, as of Round 8's and 9's,
+  and `tools/check.sh` asks a Mac for none, so the build and the release check pass there and the mode runs as LINEAR.
+- **Swift:** `UpscaleMode.taauPhone` and `FrameDescriptor.phoneTAAU` (`PhoneTAAUOptions`: `movingDraws` `.largest` or
+  `.all`, `movingMask` `.silhouette` or `.boxes`); the scene backend runs it where it would run FSR 3 (a perspective
+  camera over the whole viewport; `.linear` elsewhere) and gives it the draws' motions. An exhaustive `switch` over
+  `UpscaleMode` needs the case.
+- **The cost log** prints `taau_moving_ms` and `taau_resolve_ms` on a pass frame that ran them (every other line keeps
+  its fields).
+- **The frame bench:** `BTBH_FRAME_BENCH_PRESET=4k-half` and `deck-half` (render scale 50 % through FSR 3, the HBAO off:
+  Round 8's diagnostic presets), and the window options `+linear`, `+taau`, `+taau_all`, `+taau_box` and
+  `+taau_box_all`.
+
+#### Fixed
+- **A frame dropped before it was submitted no longer leaves a history the GPU never wrote** (FSR 3's too, a gap as old
+  as it): a scene frame presented and then refused by the next present before its canvas, or cancelled by a failed
+  acquire or canvas, recorded its resolve's history (and FSR 3's) as written; the next frame now starts the history
+  anew, as after a reset.
+
+#### Known limits
+- **World curvature:** the history is reprojected by the camera alone, from the depth as the world is drawn. With
+  `world_curvature` whose centre moves between frames (a top-down camera's: the Swift layer's default centre is the
+  camera's target), the ground's bend moves under the history, which lands a little off (more the farther from the
+  centre: the review's estimate is sub-pixel, about a pixel at v2's map edge at walking speed); the clamp holds it to a
+  slight blur while the centre moves. FSR 3's motion vectors bend both frames.
+- **The boxes' other approximations:** the bend is applied to a box's corners, the lift sampled under them along world
+  y, and a surface's displacement (dissolve, shatter) isn't bounded: under a strong bend, a tilted lifted instance or a
+  shattering surface, a part can fall outside its box and keep its history.
+- **Bodies without a pose can trade places:** only a pose (`BTBHGPUAnimationPose`) gives a body an identity that lasts
+  from frame to frame (the other bodies' keys hold their transforms), so the 1.25 times hysteresis keeps a posed body
+  alone; two rigid bodies, or two driven by an animation library's time, close in size can trade places from frame to
+  frame, the one not kept smearing those frames.
+- **The pick's CPU time with no larger body moving:** a rigid body's bound (a sphere round its box, with the box's
+  margin and, under a bend, the bend's most stretch) is loose, so a crowd of bodies of a similar size, none of which the
+  bound can rule out, is mostly looked at whole: about 0.22 ms for 500 on this desktop with the kaiju-sized body still
+  (below).
+- **The silhouette pass's EQUAL test** relies on a second pipeline producing the opaque pass's depth to the bit (the
+  same vertex shader, input and block); a driver that doesn't would leave the mask empty, and the body would smear as
+  without the mode's mask. Check it on each new GPU.
+
+Hosts (v2):
+- **Rust bindings:** regenerate for the enum value, `taau_flags` and the macro. A post zeroed whole has `taau_flags` 0.
+- **Shaders:** 3 new files beside the others (117 shaders, 0.26.1's 114): `production_taau_resolve_mask.frag`,
+  `production_taau_resolve_boxes.frag` (each `production_taau.hlsli` with a define) and
+  `production_taau_silhouette.frag`. v2's `build_shaders.py` reads CMake's list; on iOS and the Mac leave the three out
+  of the metallibs (its `NO_METALLIB`), as Round 8's and 9's.
+- **To run it:** `upscale_mode = BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE` (and `taau_flags`), the transient instances'
+  motions in `temporal_instance_motions` as for FSR 3, `temporal_reset` on a camera cut; prewarm with that post at the
+  frames' render size. A kaiju drawn as one batch per material slot is one body as long as its batches share its pose
+  (or library, animation and time) and its instance transform; drive it with a `BTBHGPUAnimationPose` for the
+  hysteresis. A part drawn as a draw of its own (a weapon or prop as another model or mesh, at its own transform) is a
+  body of its own, and smears while the kaiju is kept.
+
+#### What Round 9b's diagnostic keeps and what goes
+- Kept, to the bit: the resolve's maths for its RGBA8, one-tap, cross, fragment, `output=direct` paths with the mask or
+  the boxes (the three new SPIR-V files are byte for byte Round 9b's `production_taau_r9_resolve_t1_n5_mask_direct.frag`,
+  `_box_direct.frag` and `production_taau_r9_moving_silhouette.frag`), the jitter, the LOD bias, the boxes' tiles, the
+  silhouette pass's pipelines and draws.
+- Gone: `BTBH_GPU_DIAG_UPSCALE`, `BTBH_GPU_DIAG_TAAU` and its other values (the output-size history, RGBA16F,
+  Catmull-Rom, the 3 x 3, the compute resolve, RCAS, the output pass, the velocity and the mask's own pass,
+  `moving_draws=skinned` and `transient`), FSR 3 lite, and 69 of the diagnostic's 72 shaders (its 186 against 0.26.0's
+  114).
+- Changed: the pick is the largest moving body on the screen, every primitive of it, on the CPU before any pass (Round
+  9b: the heaviest moving draw, its indices times its batch's instances, from the moving pass), a rigid instance bounded
+  first so a crowd costs little, a posed body kept with a hysteresis; an instance wholly off the screen or behind the
+  camera isn't moving; a box is clipped at the near plane (Round 9b's took the whole screen at every depth once a corner
+  was behind the camera); a skinned bound is each joint's own vertices' box under its palette (Round 9b: the model's
+  whole box under every joint), each taken as its axis-aligned box from its middle and half extents, and its pose motion
+  as an upper bound from the palette's change (Round 9b: 8 corners under each palette and the previous one, about three
+  times the CPU's work); the silhouette pass uploads no motions (it reads none), and a frame of the mode uploads no
+  previous palettes (its pick reads them on the CPU); the history continues only after a frame that ran the mode (Round
+  8's continued across an FSR 3 frame), and not after a dropped one; the composite isn't cleared before the resolve
+  writes it whole; the opaque pass's frame state is the mode's own (`taau_previous_valid`), so FSR 3's history isn't
+  kept across a TAAU frame either.
+
+#### CPU cost of the pick (this desktop's CPU, not the phone's)
+The pick's time a frame (`BTBHGPUTAAUState.pick_nanoseconds`) grows with the transient instances of the frame's visible
+opaque batches, less what their bounds rule out. With the largest body (the default), a still rigid instance costs a
+look at its motion; a moving one that can't beat the body kept so far, or is off the screen, a few tens of nanoseconds
+(its bound); one that is looked at whole (its motion, its clipped box) about half a microsecond; a skinned body its
+primitives' joints (below).
+- **v2's perf gate** (the smoke's `check_pick_cost`, timed by a scratch bench of the same frames against this build,
+  `bd31822f`'s (the delta review's) and `0270757f`'s, the median of 128 frames, three times each in turn, under the
+  machine's perf lock): 2,000 moving shots and 500 moving enemies (rigid transient instances with their motions; 1,200
+  x 540 from 600 x 270) under a top-down camera with the world bent at 1/160 round its target, and a kaiju-sized
+  two-part skinned body (in brackets, `bd31822f`'s; `0270757f`'s):
+
+  | the pick | the body walking | the body still (an enemy kept) |
+  | --- | ---: | ---: |
+  | largest body, bent at 1/160 | 42-43 us (35-37; 958-1,059) | 218-220 us (206-209; 963-1,113) |
+  | largest body, flat | 34-35 us (27; 726-728) | 121 us (118-119; 726-732) |
+  | `MOVING_ALL`, silhouette | 5 us (5; 5) | 4 us (4; 4) |
+  | `MOVING_ALL`, boxes | 1.39-1.40 ms (1.40-1.41; 1.39-1.41) | 1.37-1.38 ms (1.39-1.41; 1.40) |
+
+  The third review's true bound costs about 7 us a frame against `bd31822f` with the body walking (about 3 ns for each
+  of the 2,500 rigid movers: its motion read before its bound, and the Gershgorin stretch) and 3 to 6 % with it still
+  (bent, 403 enemies looked at whole instead of 396, as the bend's stretch grows the bound; flat, 340 both).
+
+  The boxes and the silhouette pass with `MOVING_ALL` are unchanged: the boxes look at every moving instance's box
+  (about 0.54 us each), the silhouette pass at a geometry's instances until one moves.
+- **v2's kaiju** (read from its assets, unchanged), each its own pose and transform, all walking (the mean of 32
+  frames): one crab (6 skinned primitives, up to 24 joints) 6.2 us with the largest body, 5.3 us with all; 16 crabs
+  66 / 58 us; 64 crabs 251 / 218 us; one mecha (2 primitives, 123 joints) 5.5 / 4.7 us, 16 mechas 56 / 49 us. Before
+  the first review's fix (the 8-corner loop under each palette and the previous one, as in Round 9b): one crab 19.6 us,
+  64 crabs 1,088 us. A skinned body's cost grows with its primitives and their joints, not with their vertices.
+
+A phone's CPU is several times slower; the pick wasn't timed on one.
+
+#### Desktop cost (not the phone's)
+The frame bench (`btbh_gpu_frame_bench`: its city of 2,001 draws panning, HBAO and SSR off, the anti-aliasing off;
+`+kaiju`'s 32 moving cubes, transient instances with their motions, so the moving draws are there; no skinned draw),
+six hidden windows interleaved in one process, each preset run twice, the second with the windows reversed (30 rounds
+of 8 frames, each turn's first 2 dropped), under the machine's perf lock on a quiet GPU (RTX 3070 Ti, Vulkan), on the
+review's fixes. Medians in ms; the steps from 87-93 pass frames a window (`BTBH_GPU_COST_PASSES`), post and main from
+the split frames; "steps" is the upscale's own steps summed (FSR 3's eight, the TAAU's two). 4K-class, 3840 x 2160 from
+1920 x 1080 (`4k-half`):
+
+| window | taau_moving | taau_resolve | steps | post | main | gpu |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| LINEAR | | | | 0.095 | 1.412 | 2.039 |
+| FSR 3 (the existing temporal upscale) | | | 1.779 | 1.906 | 1.804 | 4.274 |
+| TAAU, silhouette, largest body (the default) | 0.012 | 0.091 | 0.105 | 0.201 | 1.419 | 2.155 |
+| TAAU, silhouette, all | 0.011 | 0.091 | 0.101 | 0.196 | 1.428 | 2.135 |
+| TAAU, boxes, largest body | | 0.093 | 0.093 | 0.188 | 1.431 | 2.145 |
+| TAAU, boxes, all | | 0.093 | 0.093 | 0.191 | 1.417 | 2.134 |
+
+Deck-class, 1280 x 800 from 640 x 400 (`deck-half`): every TAAU variant's steps 0.009-0.017 ms (at the floor
+subtraction's noise), FSR 3's 0.249; post 0.075-0.085 against LINEAR's 0.061 and FSR 3's 0.325; main 0.70-0.71
+throughout. Before the review's fixes (`7fa8ce31`, the same bench) the TAAU's 4K steps were 0.092-0.101 and its post
+0.196-0.212: the same within the runs' spread (this run's LINEAR is 0.13 ms faster in gpu_ms, the machine's own drift).
+The TAAU's steps are Round 9b's for the same resolves (its `RENDER_CHEAP` with the mask, the box and the silhouette,
+`output=direct`: 0.102, 0.093, 0.101), and `main_ms` doesn't move with the mode. The bench's moving draws are 32 small
+cubes of one mesh: the largest body is one cube, the silhouette pass's vertex work is near nothing, and the skinned
+vertex stage the silhouette was made to cut isn't there. **These numbers rank the variants on a desktop GPU; they can't
+stand for the Adreno 650's**, whose ratios Round 9 measured at 15-19 times the desktop's per pass, and whose silhouette
+pass cost 1.66 ms for v2's army and kaiju.
+
+#### Checks (Windows, Vulkan, RTX 3070 Ti; on the review's fixes)
+- **`tools/check.ps1`: 70 of 70** (0.26.1's 67, `btbh_gpu_scene_taau_smoke` and its `_cost_log` run, and
+  `btbh_gpu_taau_bound`), **117 shaders**, SPIR-V and MSL present, the public headers in C11 and C++17.
+- **The rigid bound against its box** (`btbh_gpu_taau_bound`, CPU only): 15 scenarios at 600 x 270 and 1,200 x 540
+  (flat; bent at +1/160 round the camera's target and 64, 100, 150 and 250 units from it; bent at -1/160; TRS, S x R
+  and v2's slope tilt; partly off the screen; third person; the near plane under a 2.0 field of view), 12,000 random
+  instances and a 4,000-step hill climb from the worst each, and two of the third review's cases: 0 instances whose box
+  is larger than its bound, called off the screen while on it, or ruled out by the coarse bound against a body just
+  under it; the matrices' largest stretch against 768,000 random directions: never exceeded. Built against the delta
+  review's stretch (the largest column, and 1 + (|y| + r) k under a bend), the test fails: 39,414 instances in 16 of
+  its 30 scenario runs, the S x R case's stretch (1.58 for 2), 70,380 of the directions.
+- **Identity against 0.16.0's references:** 0 px in all ten runs (plain, shared meshes, runs off, runs verify, each
+  also through `present_views`; plain and verify with the cost log and its pass frames): 421 images, 19,113,856 px each,
+  every run-verify window 0 mismatches, no TAAU step or line in any log.
+- **Shaders:** 0.26.1's 342 outputs (114 shaders' SPIR-V, MSL and reflection) byte for byte; the three new files'
+  SPIR-V, MSL and reflection byte for byte Round 9b's (`production_taau_r9_resolve_t1_n5_mask_direct.frag`,
+  `_box_direct.frag`, `production_taau_r9_moving_silhouette.frag`), the same bytes as on `7fa8ce31` (where
+  `spirv-val --target-env vulkan1.0` passed 3 of 3).
+- **Against the diagnostic build** (`diag/phone-upscale-round9` at `5340d5b4`, its knob): one program, built against
+  each, runs 56 frames (16 still, the striped body crossing for 24 and standing for 8 with the skinned quad bobbing,
+  8 of a pan) and reads each composite back. Byte for byte, 56 of 56 frames each: LINEAR; the silhouette with every
+  moving draw (Round 9b's run 8 knob), and against run 5's mask with every draw; the boxes with every moving draw
+  (run 6's). With one body the pick differs from Round 9b's on purpose: from frame 17, where the striped body (300
+  indices, the heaviest) and the quad (1.2 units, the larger on the screen) both move, this build keeps the quad and
+  the diagnostic the striped body, so the silhouette of the largest body matches the diagnostic's run 7 and run 8
+  knobs (`moving_draws=largest`) on frames 0-16 alone (17 of 56; frames 17-55 differ, the later ones through the
+  history), and the boxes of one body match neither the diagnostic's transient draws' boxes nor this build's boxes of
+  every draw after frame 16 (17 of 56 each). The delta review's cheaper pick and the third review's fixes change none
+  of it: all eight configurations' 56 frames are byte for byte those of `0270757f` and `bd31822f`.
+- **The smoke** (`btbh_gpu_scene_taau_smoke`): a prewarm with the mode's post after LINEAR's makes exactly 9 objects
+  (the silhouette variants) or 6 (the boxes), 10 frames after it make 0 (the counters and the lazy creation log); with
+  the box and the quad moving the largest pick keeps the quad (721 texels marked, 969 boxed; the quad alone 756, 988)
+  and all keeps both (1,247, 1,663), none when nothing moves; the largest pick's texels are the quad-alone frame's
+  within a quarter, and largest and all keep each body moving alone alike, texel for texel. The two-part body against 12
+  moving cubes (3,600 indices x instances against its 12), with a big mover behind the camera and one off the screen:
+  the body's 2 primitives kept (both quads marked or boxed), no cube, the crowd bounded and never looked at whole (2
+  geometries moving, in 1 body); all keeps the crowd too; with the body still, the crowd's nearest member alone (one
+  instance of its batch: 25 of 25 texels round it marked, 0 round another). The box from z 4 to 9 through the camera's
+  plane: u 0.599-1.000, depth 0-0.977 (7fa8ce31: the whole screen, 0-1). A dropped frame: the resolve blends 1, 1, then
+  0 on the frame after it, then 1. The hysteresis: the quad (by its pose) stays kept against a box 1.06 times its
+  texels, which a fresh window keeps; a box 1.96 times it is kept; that box, kept, shrunk to 0.90 of the quad (over 1 /
+  1.25 of it), the quad is kept at once (no hysteresis for a rigid body); between two posed bodies, the kept quad stays
+  against the two-part body at 1.19 times it, the body at 1.62 times is kept, the kept body stays against the quad at
+  1.06 times it (fresh windows keep the larger each time). A moving body without bounds yields to a tiny moving cube
+  (boxed alone, 19 texels); alone moving, it is kept (with the boxes, the whole screen). v2's perf gate (above): the
+  walking body kept and no rigid instance looked at whole; the body still, an enemy kept, enemies looked at whole and no
+  shot. The lean frame keeps `_lean_spot`; the fallbacks report LINEAR; 0x4 is refused by the present, the prewarm, a
+  render into a target and its prewarm; LINEAR with `taau_flags` 0xff is LINEAR's frames byte for byte; each variant 56
+  of 56 frames byte for byte in two windows; the still scene 5.68 levels from TAA at the render size's target (LINEAR
+  9.31), the striped body's inside 17.28 moving and 16.34 four frames after it stops (LINEAR 13.70; Round 9's unmasked
+  36.6). The cost-log run: every line `tier=lean`, `taau_resolve_ms` on every pass line, `taau_moving_ms` with the
+  silhouette alone.
+- **The Swift suite:** 307 tests, 2 skipped, 0 failures.
+- **clang 19 `-Wall -Wextra -Wpedantic -Werror`, native and as `__APPLE__`:** `btbh_gpu_scene.c`, `btbh_gpu_fsr3.c`,
+  `btbh_gpu_model.c`, the smoke, the frame bench, the order test and the bound test, 14 of 14 clean; MSVC `/W4 /WX`
+  builds them.
+- **Merge with `feature/0.27.0-start`** (`947f6685`, a trial `git merge-tree` of this tree): everything merges
+  cleanly (of the files both change: the scene, the model loader, the internal and public headers, CMake, the order
+  test) but `CHANGELOG.md` on `[Unreleased]`, where each adds its 0.27.0 section: keep both.
+- **Not run:** nothing on an Adreno, on Android or on Metal (`tools/check.sh`'s Darwin branch was read, not run); no
+  Vulkan validation layers on this machine.
+
 ## [0.26.1] — 2026-12-02
 
 0.26.1: upload batching, for Be The Bullet Hell v2's start on Android. A load's uploads (the geometry arena's copies,

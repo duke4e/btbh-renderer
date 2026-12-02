@@ -414,6 +414,13 @@ final class GPUSceneBackend: SceneBackend {
             currentFrame.upscaleMode == .fsr3 &&
             currentFrame.camera.projection == .perspective &&
             currentFrame.viewport == .full
+        // The phone TAAU (0.27.0) runs where FSR 3 would; other frames take LINEAR. It reads the draws' motions too
+        // (to find those moving of their own).
+        let phoneTAAUActive =
+            currentFrame.upscaleMode == .taauPhone &&
+            currentFrame.camera.projection == .perspective &&
+            currentFrame.viewport == .full
+        let motionsActive = temporalActive || phoneTAAUActive
         packedMotions.removeAll(keepingCapacity: true)
         var packedInstances = submissionScratch.takePackedInstances()
         var batches = submissionScratch.takeBatches()
@@ -437,7 +444,7 @@ final class GPUSceneBackend: SceneBackend {
                     custom: GPUInstanceRecordPacking.zeroCustom,
                     to: &packedInstances
                 )
-                if temporalActive, draw.motion != .zero {
+                if motionsActive, draw.motion != .zero {
                     appendMotion(draw.motion, firstInstance: firstInstance)
                 }
                 try appendModelBatches(
@@ -649,7 +656,7 @@ final class GPUSceneBackend: SceneBackend {
                         message: "Could not pack GPU model transform streams"
                     )
                 }
-                if temporalActive, draw.motions != nil || draw.surfaceMotions != nil {
+                if motionsActive, draw.motions != nil || draw.surfaceMotions != nil {
                     appendMotions(
                         draw.motions,
                         surfaceMotions: draw.surfaceMotions,
@@ -775,7 +782,7 @@ final class GPUSceneBackend: SceneBackend {
                         message: "Could not pack GPU mesh transform streams"
                     )
                 }
-                if temporalActive, let motions = draw.motions {
+                if motionsActive, let motions = draw.motions {
                     appendMotions(
                         motions,
                         sourceStart: draw.sourceStart,
@@ -803,7 +810,7 @@ final class GPUSceneBackend: SceneBackend {
                     custom: GPUInstanceRecordPacking.zeroCustom,
                     to: &packedInstances
                 )
-                if temporalActive, draw.motion != .zero {
+                if motionsActive, draw.motion != .zero {
                     appendMotion(draw.motion, firstInstance: firstInstance)
                 }
                 try appendModelBatches(
@@ -897,7 +904,7 @@ final class GPUSceneBackend: SceneBackend {
                         message: "Could not pack GPU animated transform streams"
                     )
                 }
-                if temporalActive, draw.motions != nil || draw.surfaceMotions != nil {
+                if motionsActive, draw.motions != nil || draw.surfaceMotions != nil {
                     appendMotions(
                         draw.motions,
                         surfaceMotions: draw.surfaceMotions,
@@ -1025,15 +1032,20 @@ final class GPUSceneBackend: SceneBackend {
             antiAliasing: currentFrame.antiAliasing,
             upscaleMode: temporalActive
                 ? .fsr3
-                : (currentFrame.upscaleMode == .fsr3 ? .fsr1 : currentFrame.upscaleMode)
+                : (phoneTAAUActive
+                    ? .taauPhone
+                    : (currentFrame.upscaleMode == .fsr3
+                        ? .fsr1
+                        : (currentFrame.upscaleMode == .taauPhone ? .linear : currentFrame.upscaleMode)))
         )
+        post.phoneTAAU = currentFrame.phoneTAAU
         if !RenderWorldCurvature.isFlat(currentFrame.camera.worldCurvature) {
             let center = RenderWorldCurvature.center(of: currentFrame.camera)
             post.worldCurvature = currentFrame.camera.worldCurvature
             post.worldCurvatureCenterX = center.x
             post.worldCurvatureCenterZ = center.z
         }
-        let temporal: GPUSceneTemporalProbe? = temporalActive
+        let temporal: GPUSceneTemporalProbe? = motionsActive
             ? GPUSceneTemporalProbe(
                 instanceMotions: packedMotions.isEmpty ? nil : packedMotions,
                 cameraNear: Self.cameraNearPlane,

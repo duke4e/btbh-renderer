@@ -40,6 +40,30 @@ final class GPUTemporalUpscaleTests: XCTestCase {
         XCTAssertEqual(frame.frameSeconds, 1.0 / 60.0)
     }
 
+    func testThePhoneTAAUProjectsToItsNativeModeAndFlags() throws {
+        XCTAssertEqual(GPUUpscaleModeProjection.native(.taauPhone), 4)
+        XCTAssertEqual(BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE.rawValue, 4)
+        XCTAssertEqual(UpscaleMode.taauPhone.rawValue, 4)
+        XCTAssertEqual(GPUPhoneTAAUProjection.native(.default), 0)
+        XCTAssertEqual(GPUPhoneTAAUProjection.native(.init(movingDraws: .all)), 1)
+        XCTAssertEqual(GPUPhoneTAAUProjection.native(.init(movingMask: .boxes)), 2)
+        XCTAssertEqual(GPUPhoneTAAUProjection.native(.init(movingDraws: .all, movingMask: .boxes)), 3)
+        // In the byte after prewarm_flags, the old temporal_reserved[0]; the struct keeps its size.
+        XCTAssertEqual(
+            try XCTUnwrap(MemoryLayout<BTBHGPUScenePost>.offset(of: \.taau_flags)),
+            try XCTUnwrap(MemoryLayout<BTBHGPUScenePost>.offset(of: \.prewarm_flags)) + 1
+        )
+        let frame = FrameDescriptor(
+            camera: .init(position: .zero, target: .init(x: 0, y: 0, z: 1), up: .init(x: 0, y: 1, z: 0),
+                verticalFOVDegrees: 45, projection: .perspective),
+            environment: .default,
+            upscaleMode: .taauPhone
+        )
+        XCTAssertEqual(frame.phoneTAAU, .default)
+        XCTAssertEqual(frame.phoneTAAU.movingDraws, .largest)
+        XCTAssertEqual(frame.phoneTAAU.movingMask, .silhouette)
+    }
+
     func testEveryPassIsBuiltStagedAndBoundAsItsShaderDeclares() throws {
         let cmake = try read("CMakeLists.txt")
         let fsr3 = try read("src/gpu/btbh_gpu_fsr3.c")
@@ -203,8 +227,9 @@ final class GPUTemporalUpscaleTests: XCTestCase {
             "    uint previous_bone_offset; \\\n    uint instance_uv_rect; \\\n    uint2 temporal_reserved;"
         ))
         // The previous palettes sit in the bone buffer after this frame's, one per pose and skin, and
-        // only a temporal frame that continues the previous one reads them.
-        XCTAssertTrue(scene.contains("temporal_active ? runtime : NULL"))
+        // only a temporal frame that continues the previous one reads them (since 0.27.0 the phone TAAU's frames
+        // keep them too, for the CPU's pick of the draws moving of their own).
+        XCTAssertTrue(scene.contains("temporal_active ? runtime : (setup.taau ? runtime : NULL)"))
         XCTAssertTrue(scene.contains(
             "if (!temporal_active ||\n        post->temporal_reset != 0u ||\n        !runtime->temporal_previous_valid) {\n" +
                 "        runtime->temporal_palette_count = 0u;"

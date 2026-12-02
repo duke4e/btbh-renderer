@@ -1458,7 +1458,44 @@ public enum UpscaleMode: UInt8, Sendable {
     /// scale of 1 (native anti-aliasing). Draws that move give their motion since the previous frame (`motions`,
     /// `motion`); anything that moves without it smears. Backends without it, an orthographic camera or a
     /// partial viewport use `fsr1`.
-    case linear, lanczos, fsr1, fsr3
+    /// `taauPhone` (since 0.27.0): the renderer's phone TAAU (`BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE`), a cheap temporal
+    /// anti-aliasing at the render size, then the LINEAR upscale, unsharpened: soft, but a fraction of `fsr3`'s cost,
+    /// for phones. It replaces the anti-aliasing. Draws that move of their own drop their history (they show this
+    /// frame alone, solid) where `FrameDescriptor.phoneTAAU` says; they give their motion as for `fsr3`. Where it
+    /// can't run (an orthographic camera, a partial viewport, Metal, an HDR frame) the frame is `linear`.
+    case linear, lanczos, fsr1, fsr3, taauPhone
+}
+
+/// The phone TAAU's options (`UpscaleMode.taauPhone`, since 0.27.0; the renderer's `BTBHGPUScenePost.taau_flags`):
+/// which of the draws moving of their own drop their history, and how their place is found. The default is the
+/// renderer's: the largest such body on the screen (every draw of one instance, a pose's batches together), by a
+/// silhouette pass.
+public struct PhoneTAAUOptions: Sendable, Equatable {
+    public enum MovingDraws: Sendable, Equatable {
+        /// The body moving of its own whose screen box is the largest, every draw of it, alone (a kaiju larger on
+        /// the screen than any one member of an army is the one kept).
+        case largest
+        /// Every draw moving of its own (`BTBH_GPU_SCENE_TAAU_MOVING_ALL`).
+        case all
+    }
+
+    public enum MovingMask: Sendable, Equatable {
+        /// The draws again, depth-tested against the scene, into a mask.
+        case silhouette
+        /// Their bounds' screen boxes, with no pass (`BTBH_GPU_SCENE_TAAU_MOVING_BOXES`): cheaper, but the ground
+        /// round a moving body loses its anti-aliasing while it moves.
+        case boxes
+    }
+
+    public var movingDraws: MovingDraws
+    public var movingMask: MovingMask
+
+    public init(movingDraws: MovingDraws = .largest, movingMask: MovingMask = .silhouette) {
+        self.movingDraws = movingDraws
+        self.movingMask = movingMask
+    }
+
+    public static let `default` = Self()
 }
 
 /// Soft-threshold bloom on the HDR image before grading. `threshold` is in exposed linear units
