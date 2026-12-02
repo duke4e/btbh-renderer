@@ -141,6 +141,11 @@ _Static_assert(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS == 1, "the prewarm's
 #if !defined(BTBH_GPU_SCENE_HAS_PREWARM_FLAGS) || !defined(BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS)
 #error "BTBH_GPU_SCENE_HAS_PREWARM_FLAGS and BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS are defined (0.21.0)"
 #endif
+/* 0.27.0: the prewarms leave the canvas out with bit 1. */
+_Static_assert(BTBH_GPU_SCENE_PREWARM_NO_CANVAS == 2, "the prewarm's no-canvas option is bit 1");
+#if !defined(BTBH_GPU_SCENE_HAS_PREWARM_NO_CANVAS)
+#error "BTBH_GPU_SCENE_HAS_PREWARM_NO_CANVAS is defined (0.27.0)"
+#endif
 /* 0.9.0: a batch flag and the post flags, in bytes that were there. */
 _Static_assert(BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW == 1 && BTBH_GPU_SCENE_BATCH_KEEP_ORDER == 2 &&
     BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE == 4, "the batch flags keep their bits");

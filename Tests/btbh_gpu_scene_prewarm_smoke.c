@@ -1468,10 +1468,12 @@ int main(void) {
     assert(fsr3_fell_back || last_prewarm_upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3);
     printf("B prewarm: upscaling %s\n", fsr3_fell_back ? "FSR 1 (FSR 3 unavailable)" : "FSR 3");
     assert(b_created > prewarm_made.graphics_pipelines);
-    /* It made what A's frames made, no more. */
-    assert(prewarm_made.shaders == cold_made[0].shaders + cold_made[EFFECT_FRAME].shaders);
+    /* It made what A's frames made, no more, and (since 0.27.0, btbh_gpu_canvas_prewarm) the canvas's 4 solid and 4
+       textured pipelines from its 3 shaders, which A's frames, finished by copies and not by a canvas, don't make. */
+    assert(b.window->canvas_runtime != NULL && a.window->canvas_runtime == NULL);
+    assert(prewarm_made.shaders == cold_made[0].shaders + cold_made[EFFECT_FRAME].shaders + 3u);
     assert(prewarm_made.graphics_pipelines ==
-           cold_made[0].graphics_pipelines + cold_made[EFFECT_FRAME].graphics_pipelines);
+           cold_made[0].graphics_pipelines + cold_made[EFFECT_FRAME].graphics_pipelines + 8u);
     assert(prewarm_made.compute_pipelines == cold_made[0].compute_pipelines);
     /* Again: nothing more. */
     {
@@ -1605,8 +1607,9 @@ int main(void) {
     SmokeWindow c = open_window(device, "BTBH prewarm smoke C (prewarmed, cascades)");
     const BTBHGPUCreationStats lit_made = prewarm(&c, &lit, &prewarm_milliseconds);
     print_made("C prewarm", &lit_made, prewarm_milliseconds);
-    assert(lit_made.shaders == cold_made[0].shaders);
-    assert(lit_made.graphics_pipelines == cold_made[0].graphics_pipelines);
+    /* (And the canvas's, since 0.27.0, as B's.) */
+    assert(lit_made.shaders == cold_made[0].shaders + 3u);
+    assert(lit_made.graphics_pipelines == cold_made[0].graphics_pipelines + 8u);
     assert(lit_made.compute_pipelines == cold_made[0].compute_pipelines);
     run_sequence(&c, "C prewarmed", &lit, EFFECT_FRAME, LIT_FRAMES, true, warm, warm_made);
     assert_same_frames(cold, warm, LIT_FRAMES, "C and D");

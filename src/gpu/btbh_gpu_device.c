@@ -158,6 +158,9 @@ static BTBHGPUFeatureFlags btbh_gpu_query_features(SDL_GPUDevice *device) {
 
 static void btbh_gpu_staging_start(const BTBHGPUDevice *device, BTBHGPUBackendRequest backend);
 
+/* The devices made and not yet shut down (since 0.27.0): the last one's shutdown stops the decode workers. */
+static SDL_AtomicInt btbh_gpu_live_devices;
+
 BTBHGPUDevice *btbh_gpu_device_create(
     const BTBHGPUDeviceDescriptor *descriptor,
     BTBHGPUDeviceReport *report
@@ -267,6 +270,9 @@ BTBHGPUDevice *btbh_gpu_device_create(
     btbh_gpu_staging_start(device, descriptor->backend);
     /* (Since 0.26.1: this thread's uploads are batched, btbh_gpu_internal.h.) */
     btbh_gpu_upload_batch_start(device->gpu);
+    /* (Since 0.27.0: counted among the live devices; the last one's shutdown stops the decode workers.) */
+    device->live_counted = true;
+    (void)SDL_AddAtomicInt(&btbh_gpu_live_devices, 1);
     return device;
 }
 
@@ -278,6 +284,8 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
     if (device->gpu != NULL) {
         /* (0.26.1: the upload batch is submitted first, before the pool's wait for the GPU.) */
         btbh_gpu_upload_batch_stop(device->gpu);
+        /* (Since 0.27.0: BTBH_GPU_LOG_LOADS's sums since the last report.) */
+        btbh_gpu_load_times_report(true);
         btbh_gpu_staging_release_device(device->gpu);
         /* (0.23.0: a test's slot-8 hook made on this device, btbh_gpu_scene_set_shadow_compare_test.) */
         btbh_gpu_scene_release_shadow_compare_test(device->gpu);
@@ -298,6 +306,15 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
     if (device->owns_video_subsystem) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         device->owns_video_subsystem = false;
+    }
+    /* (Since 0.27.0: the model loads' decode workers are joined with the process's last device. They hold nothing of
+       any device, so a later device's first load makes them again; a load still running on another thread decodes
+       what is left of its own images itself.) */
+    if (device->live_counted) {
+        device->live_counted = false;
+        if (SDL_AddAtomicInt(&btbh_gpu_live_devices, -1) == 1) {
+            btbh_gpu_decode_pool_stop();
+        }
     }
 }
 
@@ -812,6 +829,10 @@ SDL_GPUShader *btbh_gpu_create_shader_from(
     return shader;
 }
 
+/* Every graphics pipeline the renderer makes (a prewarm's, a present's, the canvas's, since 0.27.0 the canvas's made by a
+   scene prewarm) is made here, and every compute pipeline in btbh_gpu_create_compute_pipeline_from: the one place
+   where a pipeline cache (Round 10's VkPipelineCache, waiting on the decision to carry an SDL patch) would hand SDL its
+   cache, and where a threaded prewarm would queue them. */
 SDL_GPUGraphicsPipeline *btbh_gpu_create_graphics_pipeline_at(
     SDL_GPUDevice *device,
     const SDL_GPUGraphicsPipelineCreateInfo *info,
@@ -1959,9 +1980,18 @@ static bool btbh_gpu_staging_submit_batch(
     return true;
 }
 
+static void btbh_gpu_upload_batch_submit_inline(BTBHGPUUploadBatch *batch, BTBHGPUUploadFlush reason);
+
 /* Submits `batch`'s open command buffer (its copy pass ended) and hands its ranges back. (Its home thread, or the
-   device's shutdown.) */
+   device's shutdown.) Since 0.27.0 inside a timed load call the load log counts the submit's time
+   (BTBH_GPU_LOG_LOADS). */
 static void btbh_gpu_upload_batch_submit(BTBHGPUUploadBatch *batch, BTBHGPUUploadFlush reason) {
+    const uint64_t since = batch->command != NULL ? btbh_gpu_load_clock() : 0u;
+    btbh_gpu_upload_batch_submit_inline(batch, reason);
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_BATCH_SUBMIT, since, 0u, 0u);
+}
+
+static void btbh_gpu_upload_batch_submit_inline(BTBHGPUUploadBatch *batch, BTBHGPUUploadFlush reason) {
     SDL_GPUCommandBuffer *command = batch->command;
     if (command == NULL) {
         return;
@@ -2296,6 +2326,8 @@ void btbh_gpu_upload_batch_flush(SDL_GPUDevice *device, BTBHGPUUploadFlush reaso
 void btbh_gpu_upload_batch_frame_start(SDL_GPUDevice *device) {
     btbh_gpu_upload_batch_flush(device, BTBH_GPU_UPLOAD_FLUSH_FRAME);
     btbh_gpu_upload_print(device, false);
+    /* (Since 0.27.0: BTBH_GPU_LOG_LOADS's sums after a load; nothing when none was timed, one atomic read.) */
+    btbh_gpu_load_times_report(false);
 }
 
 void btbh_gpu_upload_count_own(BTBHGPUUploadKind kind) {
