@@ -296,25 +296,28 @@ took 1.4 ms, and an unchanged cache wasn't written again.
   xorshift and splitmix64's finaliser), then `vkGetPipelineCacheData`'s bytes. Round 10's format 1 files are rejected.
 - **The checks, before anything reaches SDL or the driver:** the file's size against
   `BTBH_GPU_PIPELINE_CACHE_MAX_BYTES` (64 MiB, read only if under it; v2's title cache is 0.4 MB), the magic, the format
-  and header size, the renderer's version (another version, a game update, starts the cache fresh, so the file never
-  piles up old pipelines), the data size the header gives (cut short, appended to), the hash, and the driver's own
+  and header size, the renderer's version (another renderer version starts the cache fresh, so the file never piles up
+  old renderers' pipelines; a game update that keeps the renderer's version doesn't: Limits), the data size the header
+  gives (cut short, appended to), the hash, and the driver's own
   `VkPipelineCacheHeaderVersionOne` at the data's start against the device's: its size and version, `vendorID`,
   `deviceID` and `pipelineCacheUUID` (a driver update). The device's header comes from its empty cache's data, read
   through the patch's hook after the device is made and before any pipeline. Any failure: `REJECTED` and why, nothing
   handed over, the cache starts empty, the first save with pipelines in it replaces the file. The patch checks the
   header again inside SDL.
 - **Saves:** after the outermost scene prewarm (window, views, renders into targets) when the driver's cache may hold
-  what the file doesn't (a pipeline made since the last load or save, or a driver data size other than the file's:
-  SDL's own blit pipelines are counted by no one), at most once every 2 s while prewarms keep making them (Round 10's
-  throttle, kept: v2's graphics measure prewarms in parts; its first part saves, then every 2 s, and the first call that
-  makes none saves the rest; after a failed save, 2 s in any case); at `btbh_gpu_device_shutdown` on the same
-  condition; on the host's call. Nothing is written when the driver's data has the size and hash the file holds (and
-  the file is still there), nor ever for an empty cache (a rejected file stays until there is something to replace it
-  with). A save reads the driver's data size, the data into a buffer of that size (its capacity kept apart from the
-  size the driver gives back), then the size again: a cache that changed meanwhile (pipelines made on another thread)
-  is read once more, then not written ("the driver's cache changed while it was read": a failed save, tried again
-  later); a size past the buffer or under the driver's header is refused, and the data must start with the device's
-  header. A write goes to `<file>.<process id>.tmp`, is closed and renamed over the file (`SDL_RenamePath`:
+  what the file doesn't (a pipeline made since the last load or save; or, asked at most every 2 s by prewarms that
+  made none, a driver size query's answer other than the one that went with the file: SDL's own blit pipelines are
+  counted by no one), at most once every 2 s while prewarms keep making them (Round 10's throttle, kept: v2's graphics
+  measure prewarms in parts; its first part saves, then every 2 s, and the first call that makes none saves the rest;
+  after a failed save, 2 s in any case); at `btbh_gpu_device_shutdown` on the same condition (the size always asked);
+  on the host's call. Nothing is written when the driver's data has the size and hash the file holds (the host's save
+  also writes a file gone missing; the prewarms' and the shutdown's only when something is new), nor ever for an empty
+  cache, by the size asked or the bytes given (a rejected file stays until there is something to replace it with). A
+  save reads the driver's data size, the data into a buffer of that size (its capacity kept apart from the size the
+  driver gives back), then the size again: a cache that changed meanwhile (pipelines made on another thread) is read
+  again at its new size and written if it held still that time; if it moved again, nothing is written ("the driver's
+  cache changed while it was read": a failed save, tried again later); a size past the buffer or under the driver's
+  header is refused, and the data must start with the device's header, whole. A write goes to `<file>.<process id>.tmp`, is closed and renamed over the file (`SDL_RenamePath`:
   `MoveFileExW` on Windows, `rename` on Android): a kill leaves the old file or the new one; a failed save removes its
   temporary; another process's temporary is never touched.
 - **The log** (`SDL_Log`, logcat on Android), only when a file is named: one line a device at its creation
@@ -327,7 +330,8 @@ took 1.4 ms, and an unchanged cache wasn't written again.
 - **`BTBH_GPU_PIPELINE_CACHE`** (tests, benches, phone runs; read at each device's creation): a path wins over the
   host's; `0` turns the cache off over the host's file (`OFF`, `TURNED_OFF`); a switch's value (`1`, `on`, `true`,
   `yes`, `off`, `false`, `no`, any case) is refused, never a file's name: one error line, `OFF`,
-  `ENVIRONMENT_INVALID` (reason 23).
+  `ENVIRONMENT_INVALID` (reason 23). Spaces, tabs and line ends around the value are left out to tell those apart (`0 `
+  is off, ` 1 ` refused, only spaces is unset); a path is taken as given.
 - **`patches/sdl-vk-pipeline-cache.patch`** (hook version 2; `.gitattributes` keeps `patches/*.patch` byte for byte): SDL
   3.4.22's Vulkan backend (`external/SDL` at `4efb4a0d`), one C file, 167 lines added and 3 changed; SDL's version,
   headers, exports and Java glue untouched. A creation property makes an empty `VkPipelineCache` that both create calls
@@ -338,11 +342,15 @@ took 1.4 ms, and an unchanged cache wasn't written again.
   has a pipeline cache of its own (libsdl-org/SDL#11629).
 - **CMake:** `BTBH_SDL_SOURCE_DIR` (SDL's tree; empty, the default, is this checkout's submodule) and
   `BTBH_SDL_PATCH_PIPELINE_CACHE` (default `OFF`): a copy of the tree in the build folder (`sdl-patched-src`: `git
-  archive` of the HEAD commit's tree, so every file gets the time it is unpacked, with `core.autocrlf` off; its own `git
-  init`, `git apply --check`, `git apply`), stamped with the patch's SHA-256 and SDL's commit. The patch and the SDL
-  tree's git HEAD (and its branch's ref) are configure dependencies, so a new patch or an SDL bump makes `cmake --build`
-  configure again by itself; a stamp that changed makes the copy again and deletes SDL's objects, so SDL is built again
-  whole from the new copy (`cmake/BTBHPatchedSDL.cmake`). The default build, CHIMERA's, is the submodule as before.
+  archive` of the SDL folder's own tree at HEAD, so every file gets the time it is unpacked, with `core.autocrlf` off;
+  its own `git init`, `git apply --check`, `git apply`), stamped with the patch's SHA-256 and the SDL folder's tree id
+  (not the commit: SDL inside a larger repository isn't made again for other folders' commits). The patch and the SDL
+  tree's git `HEAD`, `logs/HEAD`, its branch's ref, `packed-refs` and a reftable's `tables.list` (those that exist) are
+  configure dependencies, so a new patch or an SDL bump makes `cmake --build` configure again by itself; a stamp that
+  changed makes the copy again and deletes SDL's objects, so SDL is built again whole from the new copy
+  (`cmake/BTBHPatchedSDL.cmake`). The patched configure refuses an in-source build, and never deletes a folder that is,
+  or lies inside, SDL's tree or the project's source (outside the build folder), nor one holding a `CMakeLists.txt` or a
+  `.git`: it stops with what the folder is. The default build, CHIMERA's, is the submodule as before.
 - **Swift:** `GPUDeviceProbe(request:debugMode:pipelineCachePath:)` and `GPUWindowProbe(..., pipelineCachePath:)`,
   `GPUPlatform.pipelineCachePath` (before `openWindow`), `pipelineCacheStatus` (`GPUPipelineCacheStatus`,
   `GPUPipelineCacheState`, `GPUPipelineCacheReason`) and `savePipelineCache()` on all three; defaults keep the old calls.
@@ -458,6 +466,30 @@ After the review's fixes (`186c4281`; the same machine):
   marker gone.
 - v2's `build-android.sh` block, now archiving `HEAD^{tree}`: `bash -n` clean, its stamps as before with a stubbed
   `cmake` (builds 1, 0, 1, 0, 1), the copied files dated now.
+
+After the delta review's fixes (`70e02f10`; the same machine):
+- `check.ps1`: 70/70 on the submodule's SDL and 70/70 on the patched SDL's short build folder (whose copy was made once
+  more for the stamp's new form, the SDL tree's id).
+- The smoke on both builds, exit 0 (patched: the steps above, a size query above the bytes read once then not again,
+  an empty cache's bytes not written, no driver call by prewarms that make nothing within 2 s then one size query;
+  concurrent saves 45,157 calls, 119 files, every next load `LOADED`; both: `" 0 \t"` off over the host's file, only
+  spaces unset).
+- An in-source configure, on a throwaway project calling `cmake/BTBHPatchedSDL.cmake` as `CMakeLists.txt` does, its
+  `external/SDL` a fake git SDL with a commit and an uncommitted file (the real submodule never used): stopped, the
+  fake SDL intact; SDL's binary folder pointed at the SDL tree, or at a folder of the project's source: stopped, both
+  intact; a build folder inside the source (`out/build`): works; in a normal build folder a commit in the fake SDL made
+  the copy again and deleted SDL's objects, with `.git\HEAD` and `.git\logs\HEAD` among `build.ninja`'s dependencies;
+  SDL as a folder of a larger repository: a commit elsewhere kept the copy, a commit inside the folder made it again
+  with that folder's files only.
+- The M2 bump test again on the short patched build: a clone at the same tree kept the copy (0 compiled; its
+  `.git\HEAD` and `.git\logs\HEAD` dependencies); a commit in the clone, then `cmake --build` alone: reconfigured, the
+  copy made again (files dated now), 263 objects compiled, the marker in `SDL3-static.lib`; back to the submodule:
+  263 compiled, the marker gone.
+- Identity (the C that runs with the cache unset changed only by the env value's trimming): the unpatched build and the
+  patched one with the cache unset, 10 runs each: 0 px different (421 images every run), every run-verify line 0
+  mismatches, every smoke exiting 0, no cache line.
+- clang 19 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`: the three files, 6/6 clean. The patch is
+  unchanged (`feac47be...`): `git apply --check` clean on LF and CRLF copies, `patch -p1 --dry-run` clean.
 
 #### Still to run
 - **The phone (v2, Xiaomi 12X), on the candidate's patched `libSDL3.so`:** the pipeline cache's runs, three of each,

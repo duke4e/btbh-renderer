@@ -263,7 +263,8 @@ a feature (its phone runs: the title prewarm 4.9 s without it, 1.45 s with an em
 - **Log the status if wanted:** `btbh_gpu_device_pipeline_cache_status` (state, reason, sizes, the verdict's words); the
   renderer already logs one `BTBH_GPU_PIPELINE_CACHE` line a device (logcat on Android) when a file is named.
 - **Nothing to clean up:** a file another renderer version, GPU or driver wrote, or a cut or corrupt one, is rejected
-  before anything reaches the driver and replaced by the next save; a game update starts the cache fresh. Clearing the
+  before anything reaches the driver and replaced by the first save with pipelines in it. Only a renderer version bump
+  starts the cache fresh; a game update that keeps the renderer's version adds its pipelines to the file. Clearing the
   app's data removes it.
 - `BTBH_GPU_PIPELINE_CACHE=<file>` in the environment (tests, phone runs) wins over the host's path; `=0` turns the cache
   off; `=1`, `on`, `true` and the like are refused (an error line, the cache off), never taken as a file. Hosts that name
