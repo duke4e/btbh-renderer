@@ -1050,6 +1050,12 @@ static void check_without_cache(void) {
 
     /* A switch's value in the environment: refused, the cache off, no file of that name (review nit 6). */
     static const char *const switches[] = {"1", "On", " true ", "YES", "off", "False", "no"};
+    /* (What the current folder already holds under those names, and "0", stays as it was: nothing is made.) */
+    bool had[SDL_arraysize(switches) + 1u];
+    for (uint32_t index = 0u; index < SDL_arraysize(switches); ++index) {
+        had[index] = exists(switches[index]);
+    }
+    had[SDL_arraysize(switches)] = exists("0");
     for (uint32_t index = 0u; index < SDL_arraysize(switches); ++index) {
         (void)SDL_setenv_unsafe("BTBH_GPU_PIPELINE_CACHE", switches[index], 1);
         load_lines = 0u;
@@ -1062,10 +1068,33 @@ static void check_without_cache(void) {
         assert(load_lines == 1u && strstr(last_load_line, "is a switch's value, not a file") != NULL);
         assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
         btbh_gpu_device_destroy(device);
-        assert(!exists(switches[index]) && !exists("1") && !exists(path));
+        assert(exists(switches[index]) == had[index] && exists("1") == had[0] && !exists(path));
     }
     printf("cache smoke: BTBH_GPU_PIPELINE_CACHE=1, On, true, YES, off, False, no: refused, OFF, no file (%s)\n",
         status.message);
+
+    /* The value trimmed the same way for "0" (delta review S2): "0 " with a tab is off over the host's file, no file
+       "0" made; only spaces and line ends is unset (no host file: no cache, no line). */
+    (void)SDL_setenv_unsafe("BTBH_GPU_PIPELINE_CACHE", " 0 \t", 1);
+    load_lines = 0u;
+    device = make_device(path, NULL, &report);
+    assert(device != NULL);
+    read_status(device, &status);
+    assert(status.state == BTBH_GPU_PIPELINE_CACHE_OFF && status.reason == BTBH_GPU_PIPELINE_CACHE_TURNED_OFF &&
+        load_lines == 1u);
+    btbh_gpu_device_destroy(device);
+    (void)SDL_setenv_unsafe("BTBH_GPU_PIPELINE_CACHE", " \t\r\n", 1);
+    load_lines = 0u;
+    cache_lines = 0u;
+    device = make_device(NULL, NULL, &report);
+    assert(device != NULL);
+    read_status(device, &status);
+    assert(status.state == BTBH_GPU_PIPELINE_CACHE_OFF && status.reason == BTBH_GPU_PIPELINE_CACHE_REASON_NONE &&
+        load_lines == 0u && cache_lines == 0u);
+    btbh_gpu_device_destroy(device);
+    (void)SDL_unsetenv_unsafe("BTBH_GPU_PIPELINE_CACHE");
+    assert(exists("0") == had[SDL_arraysize(switches)] && !exists(" 0 \t") && !exists(path));
+    printf("cache smoke: BTBH_GPU_PIPELINE_CACHE=\" 0 \\t\": TURNED_OFF over the host's file; only spaces: unset\n");
 
     /* One live device a file: a second gets FILE_IN_USE while the first's cache is usable; a first whose cache turns
        out unusable (an unpatched SDL) lets the file go, and the second then says why itself (review nit 10). */
@@ -1221,15 +1250,24 @@ typedef enum Twist {
     TWIST_SHORT,
     /* A data call fails (as the patch's get_data does on VK_INCOMPLETE), the size unmoved. */
     TWIST_FAILS,
+    /* Every size query says 128 bytes more than the data call writes, steadily (the query is a maximum: delta review
+       S1). */
+    TWIST_QUERY_ABOVE,
+    /* A data call gives only an empty cache's bytes (delta review S10). */
+    TWIST_EMPTY_BYTES,
+    /* The patch's own get_data, every call counted. */
+    TWIST_COUNT,
 } Twist;
 
 static BTBHGPUPipelineCacheGetData real_get_data;
 static Twist twist;
 static size_t twist_offset;
 static uint32_t twist_data_calls;
+static uint32_t twist_size_calls;
 
 static bool SDLCALL twisted_get_data(SDL_GPUDevice *device, void *data, size_t *size) {
     if (data == NULL) {
+        twist_size_calls += 1u;
         const bool ok = real_get_data(device, NULL, size);
         if (ok) {
             *size += twist_offset;
@@ -1251,13 +1289,17 @@ static bool SDLCALL twisted_get_data(SDL_GPUDevice *device, void *data, size_t *
     if (ok && twist == TWIST_SHORT) {
         *size = 16u;
     }
+    if (ok && twist == TWIST_EMPTY_BYTES) {
+        *size = (size_t)empty_driver_bytes;
+    }
     return ok;
 }
 
 static void set_twist(BTBHGPUDevice *device, Twist value) {
     twist = value;
-    twist_offset = 0u;
+    twist_offset = value == TWIST_QUERY_ABOVE ? 128u : 0u;
     twist_data_calls = 0u;
+    twist_size_calls = 0u;
     BTBHGPUPipelineCacheGetData original = NULL;
     assert(btbh_gpu_pipeline_cache_test_get_data(device, value == TWIST_NONE ? NULL : twisted_get_data, &original));
     real_get_data = original;
@@ -1325,6 +1367,50 @@ static void check_moving_cache(void) {
     assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
     read_status(device, &status);
     assert(status.saves == 1u && strncmp(status.save_message, "unchanged (the host's save)", 27u) == 0);
+    size_t file_size = 0u;
+    uint8_t *file = read_file(path, &file_size);
+    assert(file != NULL);
+    /* A size query steadily above what the data call writes (delta review S1): read once, unchanged, and from then
+       on the query's own answer goes with the file: the next save reads no data. */
+    set_twist(device, TWIST_QUERY_ABOVE);
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+    read_status(device, &status);
+    assert(status.saves == 1u && twist_data_calls == 1u && strstr(status.save_message, "as the file holds") != NULL);
+    twist_data_calls = 0u;
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+    read_status(device, &status);
+    assert(twist_data_calls == 0u && strstr(status.save_message, "no pipeline made since") != NULL);
+    /* A data call that gives only an empty cache's bytes (delta review S10): nothing written. */
+    set_twist(device, TWIST_EMPTY_BYTES);
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+    read_status(device, &status);
+    assert(status.saves == 1u && twist_data_calls == 1u && strstr(status.save_message, "the driver's cache is empty"));
+    {
+        size_t size = 0u;
+        uint8_t *now = read_file(path, &size);
+        assert(now != NULL && size == file_size && memcmp(now, file, size) == 0);
+        SDL_free(now);
+    }
+    SDL_free(file);
+    /* Prewarms that make nothing (delta review S1): no driver call within 2 s of the last look; then one size query,
+       no data, and none again right after. */
+    set_twist(device, TWIST_NONE);
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+    set_twist(device, TWIST_COUNT);
+    const uint64_t looked = SDL_GetTicksNS();
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        prewarm_scene(&smoke, scene, &result);
+        assert(result.pipelines == 0u);
+    }
+    if (SDL_GetTicksNS() - looked < 1500000000ull) {
+        assert(twist_size_calls == 0u && twist_data_calls == 0u);
+    }
+    SDL_Delay(2100u);
+    prewarm_scene(&smoke, scene, &result);
+    assert(twist_size_calls == 1u && twist_data_calls == 0u);
+    prewarm_scene(&smoke, scene, &result);
+    assert(twist_size_calls == 1u && twist_data_calls == 0u);
+    set_twist(device, TWIST_NONE);
     free(scene);
     close_window(&smoke);
     btbh_gpu_device_destroy(device);
@@ -1336,7 +1422,9 @@ static void check_moving_cache(void) {
     (void)SDL_RemovePath(path);
     printf("cache smoke: a moving cache (get_data put in): growing while read, refused twice then left (the prewarm's "
            "and the host's); a prewarm right after a failure doesn't try again; a size past the buffer, a short read and "
-           "a failed read refused; grown once: read again and written whole; the next load LOADED\n");
+           "a failed read refused; grown once: read again and written whole; a size query above the bytes: read once, "
+           "then no data read; an empty cache's bytes: not written; prewarms that make nothing: no driver call within "
+           "2 s, then one size query; the next load LOADED\n");
     (void)fflush(stdout);
 }
 
