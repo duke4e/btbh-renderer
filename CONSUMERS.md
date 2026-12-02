@@ -247,21 +247,27 @@ a feature (its phone runs: the title prewarm 4.9 s without it, 1.45 s with an em
   stamped with the patch's hash and SDL's commit), a desktop CMake build with `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`. An
   unpatched SDL still runs: the cache is `BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE` (`SDL_UNPATCHED`) and nothing changes.
 - **Name the file:** `btbh_gpu_device_create_ex` with `BTBHGPUDeviceOptions.pipeline_cache_path` (Swift:
-  `GPUDeviceProbe`/`GPUWindowProbe(pipelineCachePath:)`, `GPUPlatform.pipelineCachePath` before `openWindow`), an
-  absolute path in the app's own data folder that exists (on Android the internal files folder,
-  `SDL_GetAndroidInternalStoragePath()` or `SDL_GetPrefPath`: a relative path would be read from the APK's assets; on
-  the desktop `SDL_GetPrefPath`). The renderer never picks a folder. One file a device; a second live device on the
-  same file runs without the cache.
+  `GPUDeviceProbe`/`GPUWindowProbe(pipelineCachePath:)`, `GPUPlatform.pipelineCachePath` before `openWindow`): an
+  absolute path in the app's own data folder, which must exist: `SDL_GetPrefPath` + a file name, or on Android the
+  app's files folder (`SDL_GetAndroidInternalStoragePath()`). Not a relative path: SDL resolves one against the current
+  folder (on Android against internal storage, falling back to the APK's assets for reads only), which is not a place
+  to count on. The renderer never picks a folder. One file a device; a second live device on the same file runs
+  without the cache.
 - **Save when the app leaves:** `btbh_gpu_device_pipeline_cache_save` when it goes to the background (Android may kill
-  it there without a shutdown), from any thread while the device lives. The renderer itself saves after prewarms that
-  made pipelines and at `btbh_gpu_device_shutdown`; nothing is written when nothing changed, and a write is atomic.
+  it there without a shutdown), from any thread while the device lives. Best from the thread that renders (then it
+  never meets a pipeline being made); from another thread (an event watch) it is safe: a save that overlaps a prewarm
+  or a frame making pipelines writes nothing and says so (`BTBH_GPU_DEVICE_FAILURE`, "changed while it was read"), and
+  a later save tries again. The renderer itself saves after prewarms when the driver's cache may hold something new
+  and at `btbh_gpu_device_shutdown`; nothing is written when nothing changed or the cache is empty, and a write is
+  atomic.
 - **Log the status if wanted:** `btbh_gpu_device_pipeline_cache_status` (state, reason, sizes, the verdict's words); the
   renderer already logs one `BTBH_GPU_PIPELINE_CACHE` line a device (logcat on Android) when a file is named.
 - **Nothing to clean up:** a file another renderer version, GPU or driver wrote, or a cut or corrupt one, is rejected
   before anything reaches the driver and replaced by the next save; a game update starts the cache fresh. Clearing the
   app's data removes it.
 - `BTBH_GPU_PIPELINE_CACHE=<file>` in the environment (tests, phone runs) wins over the host's path; `=0` turns the cache
-  off. Hosts that name no file (v1, CHIMERA, Tyrian3D today) see no change at all.
+  off; `=1`, `on`, `true` and the like are refused (an error line, the cache off), never taken as a file. Hosts that name
+  no file (v1, CHIMERA, Tyrian3D today) see no change at all.
 
 Later (0.27.0): the rest of the Android start, the prewarm's 117 pipelines (12-18 s on its Xiaomi; SDL keeps no pipeline
 cache): Round 10 measured a threaded compile and a pipeline cache in SDL (the cache is above). A cheaper anti-aliasing for phones (phone Low
