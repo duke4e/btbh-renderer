@@ -1,0 +1,249 @@
+sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backend, for btbh-renderer's pipeline cache
+(since 0.27.0; BTBHGPUDeviceOptions.pipeline_cache_path, btbh_gpu.h). Hook version 2 (Round 10's diagnostic was 1).
+
+- Applies to SDL release-3.4.22 (external/SDL at 4efb4a0d), C only, one file (src/gpu/vulkan/SDL_gpu_vulkan.c); SDL's
+  version, its public headers, its exports and its Java glue are untouched. From the SDL source root (a copy: the
+  renderer's submodule is never patched):
+      git apply --check /path/to/btbh-renderer/patches/sdl-vk-pipeline-cache.patch
+      git apply /path/to/btbh-renderer/patches/sdl-vk-pipeline-cache.patch
+  (or, outside a git work tree: patch -p1 < .../sdl-vk-pipeline-cache.patch). The renderer's CMake does this for a
+  desktop build with -DBTBH_SDL_PATCH_PIPELINE_CACHE=ON (a copy in the build folder).
+- Without the creation property below, a device runs exactly as unpatched: both create calls get VK_NULL_HANDLE.
+- With SDL.gpu.device.create.vulkan.btbh_pipeline_cache true, the device makes one empty VkPipelineCache after its
+  logical device; vkCreateGraphicsPipelines and vkCreateComputePipelines take it (it is internally synchronised for
+  them: no VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT). It is destroyed before the logical device.
+- The device's properties (SDL_GetGPUDeviceProperties) then hold SDL.gpu.device.vulkan.btbh_pipeline_cache, a pointer
+  to { Uint32 version = 2; Uint32 size; bool (SDLCALL *get_data)(SDL_GPUDevice *, void *data, size_t *size);
+  bool (SDLCALL *set_data)(SDL_GPUDevice *, const void *data, size_t size); }, and
+  SDL.gpu.device.vulkan.btbh_pipeline_cache_load (empty / accepted / rejected: why / failed: ...) and ..._start_size
+  (the cache's data size after the last load). get_data is vkGetPipelineCacheData, failing on VK_INCOMPLETE too (a
+  buffer the cache outgrew since its size was asked gets no partial data): the empty cache's data is this device's
+  VkPipelineCacheHeaderVersionOne, which the renderer checks its file against before it hands anything over.
+  set_data makes the cache anew from the file's data, after checking its header against this device's (size, version,
+  vendorID, deviceID, pipelineCacheUUID: the driver's version) again; it refuses once the cache has grown (the device
+  has made pipelines) and when vkCreatePipelineCache fails with the data, the empty cache then kept. The renderer finds
+  the hook at run time, so an unpatched SDL (static or shared) keeps working: no hook, no cache. The file, its format
+  and when it is saved are the renderer's.
+- Drop this patch once SDL has a pipeline cache of its own (libsdl-org/SDL#11629): the renderer's checks and its file
+  stay, its hook lookup then reads SDL's API instead.
+
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
+index f4da635..ea4e81e 100644
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -1218,6 +1218,11 @@ struct VulkanRenderer
+     SDL_Mutex *descriptorSetLayoutFetchLock;
+     SDL_Mutex *windowLock;
+ 
++    // BTBH patch (sdl-vk-pipeline-cache): VK_NULL_HANDLE unless the device's creation properties ask for one; the size
++    // of its data while it is empty (set_data refuses once it has grown).
++    VkPipelineCache pipelineCache;
++    size_t pipelineCacheEmptySize;
++
+     Uint8 defragInProgress;
+ 
+     VulkanMemoryAllocation **allocationsToDefrag;
+@@ -5071,6 +5076,11 @@ static void VULKAN_DestroyDevice(
+     SDL_DestroyMutex(renderer->descriptorSetLayoutFetchLock);
+     SDL_DestroyMutex(renderer->windowLock);
+ 
++    // BTBH patch (sdl-vk-pipeline-cache)
++    if (renderer->pipelineCache != VK_NULL_HANDLE) {
++        renderer->vkDestroyPipelineCache(renderer->logicalDevice, renderer->pipelineCache, NULL);
++    }
++
+     renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
+     renderer->vkDestroyInstance(renderer->instance, NULL);
+ 
+@@ -5088,6 +5098,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
+     return renderer->props;
+ }
+ 
++/* BTBH patch (sdl-vk-pipeline-cache, hook version 2; btbh-renderer 0.27.0, for Be The Bullet Hell): a VkPipelineCache
++   that both pipeline create calls use, made empty with the logical device, only when the creation property below is
++   true. The caller (the renderer) reads this device's VkPipelineCacheHeaderVersionOne from the empty cache's data
++   (get_data), checks its own file against it, and only then hands the file's data over (set_data), before the device
++   makes any pipeline: set_data checks the header again (size, version, vendor, device, the driver's cache UUID) and
++   makes the cache anew from the data. The caller reads the data back with get_data to save it. The file is the
++   caller's: SDL reads none, writes none and logs nothing. An unpatched SDL has no hook in the device's properties: no
++   cache, nothing changes. Dropped once SDL has a pipeline cache of its own (libsdl-org/SDL#11629). */
++#define BTBH_PROP_CREATE_PIPELINE_CACHE_BOOLEAN    "SDL.gpu.device.create.vulkan.btbh_pipeline_cache"
++#define BTBH_PROP_PIPELINE_CACHE_HOOKS_POINTER     "SDL.gpu.device.vulkan.btbh_pipeline_cache"
++#define BTBH_PROP_PIPELINE_CACHE_LOAD_STRING       "SDL.gpu.device.vulkan.btbh_pipeline_cache_load"
++#define BTBH_PROP_PIPELINE_CACHE_START_SIZE_NUMBER "SDL.gpu.device.vulkan.btbh_pipeline_cache_start_size"
++
++typedef struct BTBHVulkanPipelineCacheHooks
++{
++    Uint32 version; // 2
++    Uint32 size;    // sizeof(BTBHVulkanPipelineCacheHooks)
++    // vkGetPipelineCacheData: data NULL, the size into *size; else up to *size bytes, *size set to those written. False
++    // (SDL's error set) on any failure, VK_INCOMPLETE included: a buffer the cache outgrew since its size was asked
++    // (pipelines made meanwhile on another thread) gets no partial data.
++    bool (SDLCALL *get_data)(SDL_GPUDevice *device, void *data, size_t *size);
++    // The cache made anew from `data` (vkGetPipelineCacheData's, from an earlier run) when its header is this device's.
++    // Refused (false, SDL's error set, the cache as it was) once the cache has grown (the device made pipelines), on a
++    // header that isn't this device's, or when vkCreatePipelineCache fails with it. Not while another thread makes
++    // pipelines on the device.
++    bool (SDLCALL *set_data)(SDL_GPUDevice *device, const void *data, size_t size);
++} BTBHVulkanPipelineCacheHooks;
++
++static bool SDLCALL VULKAN_INTERNAL_BTBHGetPipelineCacheData(SDL_GPUDevice *device, void *data, size_t *size)
++{
++    VulkanRenderer *renderer;
++    VkResult result;
++
++    if (!device || !size) {
++        return SDL_InvalidParamError("device");
++    }
++    renderer = (VulkanRenderer *)device->driverData;
++    if (renderer->pipelineCache == VK_NULL_HANDLE) {
++        return SDL_SetError("The device has no pipeline cache");
++    }
++    result = renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, size, data);
++    if (result == VK_INCOMPLETE) {
++        // (The cache grew past *size since its size was asked: no partial data for the caller to keep.)
++        return SDL_SetError("vkGetPipelineCacheData VK_INCOMPLETE: the cache grew while it was read");
++    }
++    if (result != VK_SUCCESS) {
++        return SDL_SetError("vkGetPipelineCacheData %s", VkErrorMessages(result));
++    }
++    return true;
++}
++
++static bool SDLCALL VULKAN_INTERNAL_BTBHSetPipelineCacheData(SDL_GPUDevice *device, const void *data, size_t size)
++{
++    VulkanRenderer *renderer;
++    const VkPhysicalDeviceProperties *properties;
++    VkPipelineCacheHeaderVersionOne header;
++    VkPipelineCacheCreateInfo createInfo;
++    VkPipelineCache cache = VK_NULL_HANDLE;
++    const char *refused = NULL;
++    size_t current = 0;
++    VkResult result = VK_SUCCESS;
++
++    if (!device || !data || size == 0) {
++        return SDL_InvalidParamError("data");
++    }
++    renderer = (VulkanRenderer *)device->driverData;
++    properties = &renderer->physicalDeviceProperties.properties;
++    if (renderer->pipelineCache == VK_NULL_HANDLE) {
++        return SDL_SetError("The device has no pipeline cache");
++    }
++    if (renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, &current, NULL) != VK_SUCCESS ||
++        current != renderer->pipelineCacheEmptySize) {
++        refused = "rejected: the device's cache isn't empty (pipelines were made)";
++    } else if (size < sizeof(header)) {
++        refused = "rejected: shorter than the Vulkan pipeline cache header";
++    } else {
++        SDL_memcpy(&header, data, sizeof(header));
++        if (header.headerSize < sizeof(header) || (Uint64)header.headerSize > (Uint64)size) {
++            refused = "rejected: its header's size is wrong";
++        } else if (header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
++            refused = "rejected: another header version";
++        } else if (header.vendorID != properties->vendorID) {
++            refused = "rejected: another GPU vendor's";
++        } else if (header.deviceID != properties->deviceID) {
++            refused = "rejected: another GPU's";
++        } else if (SDL_memcmp(header.pipelineCacheUUID, properties->pipelineCacheUUID, VK_UUID_SIZE) != 0) {
++            refused = "rejected: another driver's (the pipeline cache UUID differs)";
++        }
++    }
++    if (!refused) {
++        SDL_zero(createInfo);
++        createInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++        createInfo.initialDataSize = size;
++        createInfo.pInitialData = data;
++        result = renderer->vkCreatePipelineCache(renderer->logicalDevice, &createInfo, NULL, &cache);
++        if (result != VK_SUCCESS) {
++            cache = VK_NULL_HANDLE;
++            refused = "rejected: vkCreatePipelineCache failed with it";
++        }
++    }
++    if (refused) {
++        SDL_SetStringProperty(renderer->props, BTBH_PROP_PIPELINE_CACHE_LOAD_STRING, refused);
++        if (result != VK_SUCCESS) {
++            return SDL_SetError("%s (%s)", refused, VkErrorMessages(result));
++        }
++        return SDL_SetError("%s", refused);
++    }
++    // (The empty cache goes: no pipeline was made with it.)
++    renderer->vkDestroyPipelineCache(renderer->logicalDevice, renderer->pipelineCache, NULL);
++    renderer->pipelineCache = cache;
++    current = 0;
++    (void)renderer->vkGetPipelineCacheData(renderer->logicalDevice, cache, &current, NULL);
++    SDL_SetStringProperty(renderer->props, BTBH_PROP_PIPELINE_CACHE_LOAD_STRING, "accepted");
++    SDL_SetNumberProperty(renderer->props, BTBH_PROP_PIPELINE_CACHE_START_SIZE_NUMBER, (Sint64)current);
++    return true;
++}
++
++static BTBHVulkanPipelineCacheHooks VULKAN_INTERNAL_BTBHPipelineCacheHooks = {
++    2,
++    sizeof(BTBHVulkanPipelineCacheHooks),
++    VULKAN_INTERNAL_BTBHGetPipelineCacheData,
++    VULKAN_INTERNAL_BTBHSetPipelineCacheData
++};
++
++static void VULKAN_INTERNAL_BTBHCreatePipelineCache(
++    VulkanRenderer *renderer,
++    SDL_PropertiesID props)
++{
++    VkPipelineCacheCreateInfo createInfo;
++    const char *load = "empty";
++    VkResult result;
++
++    if (!SDL_GetBooleanProperty(props, BTBH_PROP_CREATE_PIPELINE_CACHE_BOOLEAN, false)) {
++        return;
++    }
++    SDL_zero(createInfo);
++    createInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++    result = renderer->vkCreatePipelineCache(renderer->logicalDevice, &createInfo, NULL, &renderer->pipelineCache);
++    renderer->pipelineCacheEmptySize = 0;
++    if (result != VK_SUCCESS) {
++        renderer->pipelineCache = VK_NULL_HANDLE;
++        load = "failed: vkCreatePipelineCache (no cache)";
++    } else {
++        (void)renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, &renderer->pipelineCacheEmptySize, NULL);
++    }
++    SDL_SetStringProperty(renderer->props, BTBH_PROP_PIPELINE_CACHE_LOAD_STRING, load);
++    SDL_SetNumberProperty(renderer->props, BTBH_PROP_PIPELINE_CACHE_START_SIZE_NUMBER, (Sint64)renderer->pipelineCacheEmptySize);
++    SDL_SetPointerProperty(renderer->props, BTBH_PROP_PIPELINE_CACHE_HOOKS_POINTER, &VULKAN_INTERNAL_BTBHPipelineCacheHooks);
++}
++
+ static DescriptorSetCache *VULKAN_INTERNAL_AcquireDescriptorSetCache(
+     VulkanRenderer *renderer)
+ {
+@@ -6614,10 +6774,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+     vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
+     vkPipelineCreateInfo.basePipelineIndex = 0;
+ 
+-    // TODO: enable pipeline caching
++    // BTBH patch (sdl-vk-pipeline-cache): the device's cache, VK_NULL_HANDLE unless asked for.
+     vulkanResult = renderer->vkCreateGraphicsPipelines(
+         renderer->logicalDevice,
+-        VK_NULL_HANDLE,
++        renderer->pipelineCache,
+         1,
+         &vkPipelineCreateInfo,
+         NULL,
+@@ -6750,9 +6910,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
+     vkShaderCreateInfo.basePipelineHandle = (VkPipeline)VK_NULL_HANDLE;
+     vkShaderCreateInfo.basePipelineIndex = 0;
+ 
++    // BTBH patch (sdl-vk-pipeline-cache): the device's cache, VK_NULL_HANDLE unless asked for.
+     vulkanResult = renderer->vkCreateComputePipelines(
+         renderer->logicalDevice,
+-        (VkPipelineCache)VK_NULL_HANDLE,
++        renderer->pipelineCache,
+         1,
+         &vkShaderCreateInfo,
+         NULL,
+@@ -12892,6 +13053,9 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+         return NULL;
+     }
+ 
++    // BTBH patch (sdl-vk-pipeline-cache)
++    VULKAN_INTERNAL_BTBHCreatePipelineCache(renderer, props);
++
+     // FIXME: just move this into this function
+     result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(SDL_GPUDevice));
+     ASSIGN_DRIVER(VULKAN)

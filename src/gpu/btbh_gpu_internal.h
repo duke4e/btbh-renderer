@@ -221,6 +221,9 @@ struct BTBHGPUDevice {
     /* Counted among the process's live devices (since 0.27.0, btbh_gpu_device.c): the last one's shutdown stops the
        model loads' decode workers (btbh_gpu_decode_pool_stop). */
     bool live_counted;
+    /* The Vulkan pipeline cache (since 0.27.0, btbh_gpu_pipeline_cache.c): NULL when no file is named; else its state
+       (an UNAVAILABLE one too, for the status), freed by the shutdown. */
+    struct BTBHGPUPipelineCache *pipeline_cache;
 };
 
 struct BTBHGPUWindow {
@@ -1663,6 +1666,47 @@ SDL_GPUComputePipeline *btbh_gpu_create_compute_pipeline_from(
     const char *function
 );
 void btbh_gpu_creation_stats(BTBHGPUCreationStats *stats);
+
+/* ---- The Vulkan pipeline cache (since 0.27.0, btbh_gpu_pipeline_cache.c; btbh_gpu.h's BTBHGPUDeviceOptions) ----
+   Every pipeline is made through btbh_gpu_create_graphics_pipeline_at and _compute_pipeline_from, with the device's
+   VkPipelineCache inside the patched SDL (patches/sdl-vk-pipeline-cache.patch); the renderer only loads its file
+   before the first pipeline and saves it after. */
+typedef struct BTBHGPUPipelineCache BTBHGPUPipelineCache;
+/* Before SDL_CreateGPUDeviceWithProperties: the file (BTBH_GPU_PIPELINE_CACHE over `host_path`) and, for a Vulkan
+   device, the patched SDL's creation property that makes its cache (an unpatched SDL ignores it). NULL when no file is
+   named (nothing set: the device is made as before 0.27.0); else the state the device keeps, an OFF or UNAVAILABLE one
+   too (for the status and its line). */
+BTBHGPUPipelineCache *btbh_gpu_pipeline_cache_prepare(
+    SDL_PropertiesID properties,
+    BTBHGPUBackendRequest backend,
+    const char *host_path
+);
+/* After the device was made and validated (before any pipeline): finds the patch's hook, reads the device's header
+   from its empty cache, checks the file against it and hands its data over; logs the line. */
+void btbh_gpu_pipeline_cache_open(BTBHGPUPipelineCache *cache, SDL_GPUDevice *gpu);
+/* The outermost scene prewarm's end (btbh_gpu_prewarm_count_end) on `device`, which made `pipelines_made`. */
+void btbh_gpu_pipeline_cache_prewarm_end(BTBHGPUDevice *device, uint32_t pipelines_made);
+/* btbh_gpu_device_shutdown, before SDL_DestroyGPUDevice (or a failed creation): saves when pipelines were made since
+   the last load or save, then frees it. NULL does nothing. */
+void btbh_gpu_pipeline_cache_close(BTBHGPUPipelineCache *cache);
+/* The file header's hash of the driver's data (64-bit words, FNV-1a's prime, an xorshift a word; tests make files
+   with it). */
+uint64_t btbh_gpu_pipeline_cache_hash(const void *bytes, size_t size);
+/* The patch's get_data (vkGetPipelineCacheData: data NULL, the size into *size; else up to *size bytes, *size set to
+   what was written; false on a failure, VK_INCOMPLETE included). */
+typedef bool (SDLCALL *BTBHGPUPipelineCacheGetData)(SDL_GPUDevice *device, void *data, size_t *size);
+/* Test-only (btbh_gpu_pipeline_cache_smoke): `get_data` in place of the patch's for the device's saves and size
+   checks (NULL puts the patch's back); *original, when given, gets the patch's. False without a usable cache. */
+bool btbh_gpu_pipeline_cache_test_get_data(
+    BTBHGPUDevice *device,
+    BTBHGPUPipelineCacheGetData get_data,
+    BTBHGPUPipelineCacheGetData *original
+);
+/* The file's layout (btbh_gpu.h): its header's bytes, the format's version. */
+#define BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES 48u
+#define BTBH_GPU_PIPELINE_CACHE_FORMAT 2u
+/* Saves after prewarms: at most every 2 s while they keep making pipelines (Round 10's throttle). */
+#define BTBH_GPU_PIPELINE_CACHE_SAVE_INTERVAL_NS 2000000000ull
 #define btbh_gpu_create_shader(device, info) \
     btbh_gpu_create_shader_from((device), (info), NULL, 0u, __func__)
 #define btbh_gpu_create_graphics_pipeline(device, info) \

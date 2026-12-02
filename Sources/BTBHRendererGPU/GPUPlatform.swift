@@ -158,6 +158,9 @@ public final class GPUPlatform: GamePlatform {
     private var canvasPresentTelemetryMilliseconds: [Double] = []
     /// The destructible terrain the scene draws and digs with (`setSdfTerrain`); nil draws as before.
     public private(set) var sdfTerrain: GPUSdfTerrain?
+    /// The Vulkan pipeline cache's file (since 0.27.0) for the device the next `openWindow` makes: a path in the app's
+    /// data folder (the renderer never picks one); nil (the default) for none, as before. See `GPUDeviceProbe`.
+    public var pipelineCachePath: String?
 
     public init(
         request: GPUBackendRequest = .platformDefault,
@@ -220,7 +223,8 @@ public final class GPUPlatform: GamePlatform {
             resizable: descriptor.resizable,
             fullscreenToggle: descriptor.fullscreenToggle,
             displayPercent: displayPercent,
-            debugMode: debugMode
+            debugMode: debugMode,
+            pipelineCachePath: pipelineCachePath
         )
         window.setFrameTelemetryEnabled(frameTelemetryEnabled)
         if frameTelemetryEnabled {
@@ -285,6 +289,18 @@ public final class GPUPlatform: GamePlatform {
         targetFramesPerSecond = 0
         frameRatePolicy = .uncapped
         previousFrameStart = nil
+    }
+
+    /// The open window's device's Vulkan pipeline cache (since 0.27.0); nil without a window.
+    public var pipelineCacheStatus: GPUPipelineCacheStatus? {
+        window?.pipelineCacheStatus
+    }
+
+    /// Saves the pipeline cache now (since 0.27.0), e.g. when the app goes to the background; true when the file
+    /// holds the driver's data afterwards or there is no cache, false when the save failed or no window is open.
+    @discardableResult
+    public func savePipelineCache() -> Bool {
+        window?.savePipelineCache() ?? false
     }
 
     /// The present mode the open window took: `.vsync`, `.immediate` or `.mailbox` (never `.automatic`).
