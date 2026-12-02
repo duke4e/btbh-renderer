@@ -2315,9 +2315,21 @@ enum {
      * pipelines alone, as in 0.20.0. A batch without the bit, and one whose bit the prewarm drops (one the prepass
      * can't draw: see BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS), is prewarmed as without the flag. With
      * BTBH_GPU_SCENE_PREPASS=0 (the bit ignored) a flagged batch's pipelines are its unflagged ones, flag or not. */
-    BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS = 1u << 0
-    /* (Bit 1 and up: refused by the prewarms.) */
+    BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS = 1u << 0,
+    /* Since 0.27.0: btbh_gpu_window_scene_prewarm and _prewarm_views leave the canvas alone: they don't make the
+     * canvas's pipelines (and the shaders they load for them) that they make by default when the canvas's production
+     * shaders sit beside the post shader (btbh_gpu_window_scene_prewarm, below). For a host that prewarms a window it
+     * finishes without btbh_gpu_window_canvas_present (by copies, renders into targets), or whose canvas runs other
+     * shaders: its first prewarm then makes 8 pipelines fewer (12 with an R8 atlas held, 16 or 24 while HDR is on).
+     * The window's first canvas present makes them, as before 0.27.0. The render-to-target prewarms never make the
+     * canvas's, bit or not. Refused (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.27.0: check
+     * BTBH_GPU_SCENE_HAS_PREWARM_NO_CANVAS. */
+    BTBH_GPU_SCENE_PREWARM_NO_CANVAS = 1u << 1
+    /* (Bit 2 and up: refused by the prewarms.) */
 };
+/* Defined when BTBH_GPU_SCENE_PREWARM_NO_CANVAS exists and the scene prewarms make the canvas's pipelines (since
+   0.27.0). */
+#define BTBH_GPU_SCENE_HAS_PREWARM_NO_CANVAS 1
 
 /* Defined when BTBHGPUScenePost.prewarm_flags and BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS exist (since 0.21.0). */
 #define BTBH_GPU_SCENE_HAS_PREWARM_FLAGS 1
@@ -3579,13 +3591,17 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
      Adreno 650) a call that succeeds also makes what the window's first btbh_gpu_window_canvas_present would make
      that doesn't depend on its batches, when the window has no canvas yet and the canvas's shaders sit beside
      post_fragment_shader_path under their production names (production_canvas.vert, production_canvas.frag,
-     production_canvas_textured.frag, with the post shader's extension; the HDR passes' shaders are found the same
-     way): the canvas's pipelines for each blend mode, solid and textured, in the window's target format; the
-     coverage ones when the window holds a one-channel texture (an R8 font atlas); the RGBA16F ones while HDR is on.
-     They count in prewarm_created_count. The first canvas present keeps them when it is given those very paths and
-     shader format and its target format is theirs (a host that passes the canvas the shaders by the same spellings
-     as the scene's); otherwise it releases them, never drawn with, and makes its own as before. A host whose canvas
-     shaders are elsewhere gets 0.26.1's lazy creation. btbh_gpu_window_scene_prewarm_views does the same.
+     production_canvas_textured.frag, each with shader_format's extension, .spv or .metallib; the HDR passes'
+     shaders are found the same way): the canvas's pipelines for each blend mode, solid and textured, in the window's
+     target format; the coverage ones when the window holds a one-channel texture (an R8 font atlas); the RGBA16F
+     ones while HDR is on. They count in prewarm_created_count (pipelines are counted, shaders aren't): 8 at the
+     window's first prewarm, 4 more with an R8 atlas held, 8 more while HDR is on (12 with the atlas). The first
+     canvas present keeps them when it is given those very paths and shader format and its target format is theirs
+     (a host that passes the canvas the shaders by the same spellings as the scene's); otherwise it releases them,
+     never drawn with, and makes its own as before. A host whose canvas shaders are elsewhere gets 0.26.1's lazy
+     creation. A host that prewarms a window it doesn't finish with a canvas present (or doesn't want the canvas's
+     prewarmed) sets BTBH_GPU_SCENE_PREWARM_NO_CANVAS in the post's prewarm_flags. btbh_gpu_window_scene_prewarm_views
+     does the same.
    Call it between frames. While a scene waits for its canvas it returns BTBH_GPU_INVALID_ARGUMENT and leaves the
    frame as it was. Arguments the present would refuse (but those flagged batches), NULL paths, lighting, post or
    batches, batch_count 0, a size of 0 or a prewarm_flags bit it doesn't know return BTBH_GPU_INVALID_ARGUMENT. A

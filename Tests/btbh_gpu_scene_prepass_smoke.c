@@ -2670,7 +2670,7 @@ static void check_prewarm_both(BTBHGPUDevice *device) {
     SmokeWindow smoke;
     open_window(&smoke, device, "BTBH prepass smoke (an unknown prewarm bit)");
     options.prepass = true;
-    options.prewarm_flags = (uint8_t)(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS << 1);
+    options.prewarm_flags = (uint8_t)(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS << 2); /* (bit 1 is 0.27.0's NO_CANVAS) */
     build_scene(&smoke, &options, &flagged);
     options.prewarm_flags = 0u;
     BTBHGPUSceneReport report;

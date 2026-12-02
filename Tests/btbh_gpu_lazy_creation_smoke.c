@@ -13,7 +13,8 @@
  * canvas's pipelines too (btbh_gpu_canvas_prewarm): a prewarmed window's first frame, its scene and a canvas drawing
  * every blend mode solid, textured and as coverage, makes no shader and no pipeline (by the creation counts and by the
  * log), with the same canvas picture as a window not prewarmed; a canvas given its shaders from another folder makes
- * its own, as before. The report's refusals, its copy in
+ * its own, as before, and so does one prewarmed with BTBH_GPU_SCENE_PREWARM_NO_CANVAS (whose prewarm makes 8 objects
+ * fewer). The report's refusals, its copy in
  * pieces and turning the log off are checked. Then, with the budget, textures of every upload path (made, updated,
  * loaded, an array, a heightfield, many small ones in a row, one bigger than the budget) read back as their pixels,
  * and the budget's refusals; and instance buffers (plain and NO_CYCLE uploads, NO_CYCLE into a frame waiting for its
@@ -1087,7 +1088,9 @@ static uint8_t *canvas_frame_drawing(BTBHGPUWindow *window, const char *const pa
    the process's creation counts and by the window's lazy creation log. Against a window not prewarmed (its first
    canvas present makes them, as before) the canvas's picture is the same to the byte. A canvas present given the same
    shaders from another folder releases the prewarm's (never drawn with) and makes its own, as before; the same
-   picture. */
+   picture. With BTBH_GPU_SCENE_PREWARM_NO_CANVAS in the post's prewarm_flags (since the 0.27.0 review) the prewarm
+   makes no canvas and 8 objects fewer (the canvas's pipelines), and the first canvas present makes them, as 0.26.1;
+   the same picture. */
 static void check_canvas_prewarm(BTBHGPUDevice *device) {
     /* Copies of the canvas's shaders elsewhere: a host whose canvas shaders aren't the post's siblings. */
     const char *base = SDL_GetBasePath();
@@ -1108,21 +1111,26 @@ static void check_canvas_prewarm(BTBHGPUDevice *device) {
     }
     const char *production[3] = { shader_paths[11], shader_paths[12], shader_paths[13] };
     /* The ways: not prewarmed (each a reference: its canvas present makes the pipelines, as 0.26.1); prewarmed; with an
-       R8 atlas held and drawn as coverage, not prewarmed and prewarmed; prewarmed, the canvas given the copies. */
+       R8 atlas held and drawn as coverage, not prewarmed and prewarmed; prewarmed, the canvas given the copies;
+       prewarmed with BTBH_GPU_SCENE_PREWARM_NO_CANVAS. */
     typedef struct Way {
         const char *label;
         bool prewarmed;
         bool atlas;
         bool copies;
+        bool no_canvas;
     } Way;
     static const Way ways[] = {
-        { "not prewarmed", false, false, false },
-        { "prewarmed", true, false, false },
-        { "not prewarmed, an R8 atlas drawn", false, true, false },
-        { "prewarmed, an R8 atlas drawn", true, true, false },
-        { "prewarmed, the canvas's shaders from another folder", true, false, true },
+        { "not prewarmed", false, false, false, false },
+        { "prewarmed", true, false, false, false },
+        { "not prewarmed, an R8 atlas drawn", false, true, false, false },
+        { "prewarmed, an R8 atlas drawn", true, true, false, false },
+        { "prewarmed, the canvas's shaders from another folder", true, false, true, false },
+        { "prewarmed with BTBH_GPU_SCENE_PREWARM_NO_CANVAS", true, false, false, true },
     };
     uint8_t *references[2] = { NULL, NULL };
+    /* (The "prewarmed" way's count, the canvas's 8 pipelines among it.) */
+    uint32_t prewarm_made_with_canvas = 0u;
     for (uint32_t way_index = 0u; way_index < (uint32_t)SDL_arraysize(ways); ++way_index) {
         const Way *way = &ways[way_index];
         SmokeWindow smoke = open_window(device, "canvas prewarm", false);
@@ -1149,7 +1157,10 @@ static void check_canvas_prewarm(BTBHGPUDevice *device) {
         uint32_t prewarm_made = 0u;
         if (way->prewarmed) {
             const BTBHGPUSceneLighting lighting = smoke_lighting();
-            const BTBHGPUScenePost post = smoke_post();
+            BTBHGPUScenePost post = smoke_post();
+            if (way->no_canvas) {
+                post.prewarm_flags |= (uint8_t)BTBH_GPU_SCENE_PREWARM_NO_CANVAS;
+            }
             BTBHGPUSceneGeometryBatch batches[4];
             const uint32_t batch_count = smoke_batches(&smoke, 0u, batches);
             BTBHGPUSceneReport report;
@@ -1166,8 +1177,16 @@ static void check_canvas_prewarm(BTBHGPUDevice *device) {
             assert(report.prewarm_created_count == 0u);
         }
         const BTBHGPUCreationStats after_prewarm = creation_stats();
-        /* (The prewarm made the window's canvas, from the post's siblings; nothing else does before a canvas present.) */
-        assert((smoke.window->canvas_runtime != NULL) == way->prewarmed);
+        /* (The prewarm made the window's canvas, from the post's siblings, unless told not to; nothing else does before a
+           canvas present.) */
+        assert((smoke.window->canvas_runtime != NULL) == (way->prewarmed && !way->no_canvas));
+        if (way->prewarmed && !way->atlas && !way->copies && !way->no_canvas) {
+            prewarm_made_with_canvas = prewarm_made;
+        }
+        if (way->no_canvas) {
+            /* The canvas's 4 solid and 4 textured pipelines not made (its shaders aren't counted). */
+            assert(prewarm_made_with_canvas != 0u && prewarm_made + 8u == prewarm_made_with_canvas);
+        }
         /* Frame 0: the scene (left for its canvas), then the canvas. */
         run_frame_leaves_pending = true;
         (void)run_frame(&smoke, 0u, NULL);
@@ -1202,9 +1221,11 @@ static void check_canvas_prewarm(BTBHGPUDevice *device) {
             assert(after_scene.graphics_pipelines == after_prewarm.graphics_pipelines);
             assert(after_scene.shaders == after_prewarm.shaders);
             assert(prewarm_pipelines >= own_pipelines);
-            if (way->copies) {
-                /* The prewarm's, made from the post's siblings, go unused; the present makes its own from its paths. */
+            if (way->copies || way->no_canvas) {
+                /* The prewarm's, made from the post's siblings, go unused (or weren't made); the present makes its own
+                   from its paths, as 0.26.1. */
                 assert(canvas_pipelines == own_pipelines && canvas_shaders == own_shaders);
+                assert(logged.graphics_pipelines == own_pipelines && logged.shaders == own_shaders);
             } else {
                 /* Frame 0 makes no shader and no pipeline, the canvas's included: none in the log either. */
                 assert(canvas_pipelines == 0u && canvas_shaders == 0u);

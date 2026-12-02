@@ -482,6 +482,13 @@ static bool btbh_gpu_canvas_ensure_float_pipelines(
         if (!btbh_gpu_canvas_make_float_set(
                 window, runtime->textured_fragment_shader_path, 1u, runtime->float_textured_pipelines, report
             )) {
+            /* (Since the 0.27.0 review: the solid set goes too, so the next call doesn't make it over the pointers.) */
+            for (uint32_t index = 0u; index < BTBH_GPU_CANVAS_PIPELINE_COUNT; ++index) {
+                if (runtime->float_solid_pipelines[index] != NULL) {
+                    SDL_ReleaseGPUGraphicsPipeline(window->device->gpu, runtime->float_solid_pipelines[index]);
+                    runtime->float_solid_pipelines[index] = NULL;
+                }
+            }
             return false;
         }
         runtime->float_ready = true;

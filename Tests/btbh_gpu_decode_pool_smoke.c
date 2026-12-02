@@ -11,29 +11,33 @@
  * run with no decode workers (btbh_gpu_decode_test_set_threads(0): 0.26.1's inline reads and decodes):
  * - every material slot's texture: the same sharing (which slots hold one texture), size, mips, format and texels (every
  *   level read back), byte for byte;
- * - every failure's message, the same;
+ * - every failure's message, the same, and SDL_GetError() after it (cleared before each call), the same;
  * - the window's textures back to where they were once the models are destroyed (no leak, nothing freed twice);
  * - the decodes (the load log on): the second model, whose every image the first loaded, decodes nothing (the share
  *   cache spans calls); the ORMs of one image decode it once; with workers each source a model reads twice is decoded
  *   once.
  * The configurations: 1, 2 (the default), 4 and 8 workers with the load log at 1 and 2 and off; 2 workers with a
- * decoded-ahead bound of 1 byte (a worker waits for the loop after each image of a load). Then three loads at once on
- * two devices (two threads off the devices' threads, and the main thread), every slot as the single-threaded run's;
- * the pool's threads joined with the last device and made again by the next load; BTBH_GPU_DECODE_THREADS's reading
- * (a refused value takes the default).
+ * decoded-ahead bound of 1 byte (no worker decodes an image with a size: the calling thread decodes each use). The
+ * bound (the 0.27.0 review): big.gltf, 18 images of 4 MiB each used twice, with 4 and 8 workers held to 1 byte,
+ * 6 MiB, 16 MiB and the default 64 MiB: the pixels the load held and had in flight never passed the bound by more than
+ * two images, and the textures are the inline load's. Then three loads at once on two devices (two threads off the
+ * devices' threads, and the main thread), every slot as the single-threaded run's; the pool's threads joined with the
+ * last device and made again by the next load; BTBH_GPU_DECODE_THREADS's reading (a refused value takes the default).
  *
  * BTBH_DECODE_SMOKE_MODE=bench BTBH_DECODE_SMOKE_LIST=<file>: Be The Bullet Hell v2's BodyLibrary::load (a line a call:
  * "model <path>", "animations <path>", "texture_srgb_clamp <path>", "texture_linear_clamp <path>") on one device and
  * window as v2 makes them (no debug mode, a 128 MB staging budget), BTBH_DECODE_SMOKE_PASSES times (default 2: the first
  * is cold, the first loads in the process; then everything is destroyed and loaded again): a line a pass, "DECODE_BENCH
  * pass=<p> calls=<n> total_ms=... models_ms=... animations_ms=... textures_ms=... settle_ms=... threads=... log=...",
- * and with BTBH_GPU_LOG_LOADS the load log's lines after each pass. BTBH_DECODE_SMOKE_MODE=texels: the same calls once,
+ * a "DECODE_POOL pass=<p> ..." line (the pool's counts since the process started: jobs, where they ran, given back and
+ * waits for the bound, the most pixels a load held and had in flight), and with BTBH_GPU_LOG_LOADS the load log's lines
+ * after each pass. BTBH_DECODE_SMOKE_MODE=texels: the same calls once,
  * then a line a texture of every model's material slots and every texture call ("DECODE_TEX": its sharing, size, mips,
  * format and a hash of every level read back) to compare runs with. Both read v2's files where they are, write nothing
  * there, and take BTBH_GPU_DECODE_THREADS and BTBH_GPU_LOG_LOADS from the environment as a host would.
  * BTBH_DECODE_SMOKE_MODE=hooks: the load log's hooks with the log off, ns a call (no GPU).
  *
- * It needs a GPU; with no device it is skipped (77). */
+ * It needs a GPU and a display; with no device or no window it is skipped (77). */
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
@@ -392,6 +396,42 @@ static void write_smoke_files(void) {
     }
 }
 
+/* big.gltf (the bound, since the 0.27.0 review): BIG_IMAGES copies of placeholder.png (1024 x 1024: 4 MiB of RGBA8
+   each, 72 MiB in all, past the default bound's 64), material i's albedo image i and its normal image i + 1, so each
+   image is used twice (image 0 by the first material and the last). */
+#define BIG_IMAGES 18u
+#define BIG_IMAGE_BYTES (1024u * 1024u * 4u)
+
+static void write_big_model(void) {
+    char from[PATH_CAPACITY];
+    (void)snprintf(from, sizeof(from), "%s/placeholder.png", BTBH_GPU_SMOKE_FIXTURE_DIR);
+    size_t size = 0u;
+    void *bytes = SDL_LoadFile(from, &size);
+    assert(bytes != NULL);
+    char materials[4096];
+    char textures[1024];
+    char images[1024];
+    size_t m = 0u;
+    size_t t = 0u;
+    size_t i = 0u;
+    for (uint32_t index = 0u; index < BIG_IMAGES; ++index) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "big%02u.png", (unsigned)index);
+        char to[PATH_CAPACITY];
+        smoke_path(to, name);
+        assert(SDL_SaveFile(to, bytes, size));
+        const char *separator = index > 0u ? ", " : "";
+        m += (size_t)snprintf(materials + m, sizeof(materials) - m,
+            "%s{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": %u}}, \"normalTexture\": {\"index\": %u}}",
+            separator, (unsigned)index, (unsigned)((index + 1u) % BIG_IMAGES));
+        t += (size_t)snprintf(textures + t, sizeof(textures) - t, "%s{\"source\": %u}", separator, (unsigned)index);
+        i += (size_t)snprintf(images + i, sizeof(images) - i, "%s{\"uri\": \"%s\"}", separator, name);
+        assert(m < sizeof(materials) && t < sizeof(textures) && i < sizeof(images));
+    }
+    SDL_free(bytes);
+    write_model("big.gltf", materials, textures, images, NULL, NULL);
+}
+
 typedef struct SlotDigest {
     int32_t same_as;     /* the first slot of the run with this texture; -1: its own; -2: none */
     uint32_t width;
@@ -406,6 +446,7 @@ typedef struct RunDigest {
     const BTBHGPUTexture *textures[MAX_SLOTS];
     uint32_t slot_count;
     char messages[MAX_FAILS][256];
+    char errors[MAX_FAILS][256];    /* SDL_GetError() after each failed call (cleared before each call) */
     uint32_t fail_count;
     uint64_t decodes;           /* every decode (the log on) */
     uint64_t used_decodes;      /* of those, the ones the loads took */
@@ -479,13 +520,19 @@ static void load_calls(BTBHGPUWindow *window, const char *label, RunDigest *run,
         const uint64_t before = decodes_so_far(false);
         BTBHGPUModelReport report;
         memset(&report, 0, sizeof(report));
+        SDL_ClearError();
         models[call] = btbh_gpu_window_model_load_ex(window, path, smoke_calls[call].flags, &report);
+        /* (Before anything else that might set SDL's error.) */
+        const char *error = SDL_GetError();
+        char error_after[256];
+        (void)snprintf(error_after, sizeof(error_after), "%s", error != NULL ? error : "");
         if (call == 1u) {
             run->second_model_decodes = decodes_so_far(false) - before;
         }
         if (smoke_calls[call].fails) {
             CHECK(models[call] == NULL, "%s: %s should fail", label, smoke_calls[call].file);
             assert(run->fail_count < MAX_FAILS);
+            (void)snprintf(run->errors[run->fail_count], sizeof(run->errors[0]), "%s", error_after);
             (void)snprintf(run->messages[run->fail_count++], sizeof(run->messages[0]), "%s", report.message);
         } else {
             CHECK(models[call] != NULL, "%s: %s failed: %s", label, smoke_calls[call].file, report.message);
@@ -560,7 +607,95 @@ static void compare_runs(const char *label, const RunDigest *base, const RunDige
     for (uint32_t index = 0u; index < SDL_min(base->fail_count, run->fail_count); ++index) {
         CHECK(strcmp(base->messages[index], run->messages[index]) == 0, "%s: failure %u: \"%s\", inline \"%s\"", label,
             index, run->messages[index], base->messages[index]);
+        CHECK(strcmp(base->errors[index], run->errors[index]) == 0,
+            "%s: failure %u: SDL_GetError() \"%s\" after it, inline \"%s\"", label, index, run->errors[index],
+            base->errors[index]);
     }
+}
+
+/* big.gltf into a fresh window: its slots read back into run, then the model destroyed. */
+static void load_big(BTBHGPUDevice *device, const char *label, RunDigest *run) {
+    memset(run, 0, sizeof(*run));
+    BTBHGPUWindow *window = open_window(device);
+    const uint32_t baseline = texture_count(window);
+    char path[PATH_CAPACITY];
+    smoke_path(path, "big.gltf");
+    BTBHGPUModelReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUModel *model = btbh_gpu_window_model_load_ex(window, path, 0u, &report);
+    CHECK(model != NULL, "%s: big.gltf failed: %s", label, report.message);
+    if (model != NULL) {
+        /* (Its 18 and the loader's default material.) */
+        CHECK(model->material_count == BIG_IMAGES + 1u, "%s: %u materials", label, model->material_count);
+        for (uint32_t slot = 0u; slot < model->material_count; ++slot) {
+            BTBHGPUModelMaterialInfo info;
+            assert(btbh_gpu_model_material_info(model, slot, &info) == BTBH_GPU_OK);
+            digest_slot(window, run, info.albedo_texture);
+            digest_slot(window, run, info.orm_texture);
+            digest_slot(window, run, info.normal_texture);
+            digest_slot(window, run, info.emission_texture);
+        }
+    }
+    btbh_gpu_model_destroy(model);
+    CHECK(texture_count(window) == baseline, "%s: %u textures left after the model's destroy (%u before)", label,
+        texture_count(window), baseline);
+    btbh_gpu_window_destroy(window);
+}
+
+/* The bound (the 0.27.0 review): big.gltf's 18 images of 4 MiB, each used twice, with the workers held to a bound of
+   1 byte, 6 MiB (4 workers), 16 MiB (8 workers: three decodes in flight beside image 0, which the load holds for its
+   last material, fill it, so the decodes in flight must count) and the default 64 MiB (4 workers). The load's decoded
+   pixels held and in flight (by the headers' sizes) never pass the bound by more than two images (the calling
+   thread's, which it decodes whatever the bound: 0.26.1's peak); the textures are the inline load's. */
+static void run_bound(BTBHGPUDevice *device) {
+    static RunDigest base;
+    static RunDigest run;
+    btbh_gpu_decode_test_set_threads(0u);
+    btbh_gpu_decode_test_set_ahead_bytes(0u);
+    load_big(device, "big.gltf inline", &base);
+    CHECK(base.slot_count == (BIG_IMAGES + 1u) * 4u, "big.gltf inline: %u slots", base.slot_count);
+    typedef struct BoundConfig {
+        const char *label;
+        uint32_t threads;
+        uint64_t ahead;      /* 0: the default bound */
+    } BoundConfig;
+    static const BoundConfig configs[] = {
+        { "big.gltf, 4 workers, 1 byte decoded ahead", 4u, 1u },
+        { "big.gltf, 4 workers, 6 MiB decoded ahead", 4u, 6u * 1024u * 1024u },
+        { "big.gltf, 8 workers, 16 MiB decoded ahead", 8u, 16u * 1024u * 1024u },
+        { "big.gltf, 4 workers, the default bound (64 MiB)", 4u, 0u },
+    };
+    for (uint32_t index = 0u; index < (uint32_t)SDL_arraysize(configs); ++index) {
+        const BoundConfig *config = &configs[index];
+        btbh_gpu_decode_test_set_threads(config->threads);
+        btbh_gpu_decode_test_set_ahead_bytes(config->ahead);
+        BTBHGPUDecodeTestStats before;
+        btbh_gpu_decode_test_stats(&before);
+        load_big(device, config->label, &run);
+        BTBHGPUDecodeTestStats after;
+        btbh_gpu_decode_test_stats(&after);
+        compare_runs(config->label, &base, &run);
+        const uint64_t bound = config->ahead != 0u ? config->ahead : (uint64_t)BTBH_GPU_DECODE_AHEAD_BYTES;
+        const uint64_t limit = bound + 2u * (uint64_t)BIG_IMAGE_BYTES;
+        printf("DECODE_SMOKE %s: at most %.2f MiB of pixels held and in flight (the limit %.2f MiB: the bound and two "
+               "images); %llu jobs on the workers, %llu on the calling thread, %llu given back, %llu waits for the "
+               "bound, %llu decoded again\n", config->label, (double)after.peak_bytes / 1048576.0,
+            (double)limit / 1048576.0, (unsigned long long)(after.on_workers - before.on_workers),
+            (unsigned long long)(after.on_caller - before.on_caller),
+            (unsigned long long)(after.given_back - before.given_back),
+            (unsigned long long)(after.held_waits - before.held_waits),
+            (unsigned long long)(after.again - before.again));
+        CHECK(after.peak_bytes > 0u && after.peak_bytes <= limit, "%s: %llu bytes held and in flight, past %llu",
+            config->label, (unsigned long long)after.peak_bytes, (unsigned long long)limit);
+        CHECK(after.jobs - before.jobs == BIG_IMAGES, "%s: %llu jobs", config->label,
+            (unsigned long long)(after.jobs - before.jobs));
+        if (config->ahead != 0u) {
+            /* (18 images of 4 MiB against a bound of 16 MiB or less: some worker met it.) */
+            CHECK(after.held_waits + after.given_back > before.held_waits + before.given_back,
+                "%s: the bound never held a worker back", config->label);
+        }
+    }
+    btbh_gpu_decode_test_set_ahead_bytes(0u);
 }
 
 /* ---- three loads at once, two devices ---- */
@@ -652,6 +787,7 @@ static int run_smoke(void) {
     }
     (void)SDL_CreateDirectory(smoke_dir);
     write_smoke_files();
+    write_big_model();
 
     /* BTBH_GPU_DECODE_THREADS, read once: a refused value takes the default (2) and says so once. */
     (void)SDL_setenv_unsafe("BTBH_GPU_DECODE_THREADS", " 12x\r\n", 1);
@@ -666,6 +802,22 @@ static int run_smoke(void) {
     if (device == NULL) {
         return SMOKE_SKIP;
     }
+    {
+        /* (No display, no window: skipped too, as with no device, so a SKIP_GPU_TESTS run of check.ps1 or check.sh
+           needn't name it.) */
+        const BTBHGPUWindowDescriptor descriptor = { .title = "BTBH decode pool smoke", .width = 64, .height = 64,
+            .hidden = 1 };
+        BTBHGPUWindowReport report;
+        memset(&report, 0, sizeof(report));
+        BTBHGPUWindow *window = btbh_gpu_window_create(&descriptor, &report);
+        if (window == NULL || btbh_gpu_window_claim(device, window, &report) != BTBH_GPU_OK) {
+            fprintf(stderr, "skipped: no window (%s)\n", report.message);
+            btbh_gpu_window_destroy(window);
+            btbh_gpu_device_destroy(device);
+            return SMOKE_SKIP;
+        }
+        btbh_gpu_window_destroy(window);
+    }
     static RunDigest base;
     static RunDigest run;
     btbh_gpu_decode_test_set_threads(0u);
@@ -673,9 +825,12 @@ static int run_smoke(void) {
     run_smoke_config(device, "inline (no workers)", &base);
     printf("DECODE_SMOKE inline failures:");
     for (uint32_t index = 0u; index < base.fail_count; ++index) {
-        printf(" [%s]", base.messages[index]);
+        printf(" [%s | SDL_GetError: %s]", base.messages[index], base.errors[index]);
     }
     printf("\n");
+    /* (missing.gltf's and missing_orm.gltf's reads failed: SDL said why, on the calling thread.) */
+    CHECK(strstr(base.errors[1], "missing.png") != NULL && strstr(base.errors[3], "missing.png") != NULL,
+        "inline: SDL_GetError() after the failed reads: \"%s\", \"%s\"", base.errors[1], base.errors[3]);
     CHECK(base.fail_count == 7u, "inline: %u failures, 7 expected", base.fail_count);
     CHECK(strcmp(base.messages[2], "Could not decode glTF texture for ORM composition") == 0, "bad_orm: \"%s\"",
         base.messages[2]);
@@ -724,8 +879,10 @@ static int run_smoke(void) {
             (unsigned long long)(after.on_caller - before.on_caller),
             (unsigned long long)(after.cancelled - before.cancelled), (unsigned long long)(after.again - before.again),
             (unsigned long long)(after.held_waits - before.held_waits), after.threads_running);
-        CHECK(after.again == before.again, "%s: %llu takes decoded again", config->label,
-            (unsigned long long)(after.again - before.again));
+        if (config->ahead == 0u) {
+            CHECK(after.again == before.again, "%s: %llu takes decoded again", config->label,
+                (unsigned long long)(after.again - before.again));
+        }
         if (config->threads > 0u) {
             CHECK(after.jobs > before.jobs && after.threads_running == config->threads, "%s: %llu jobs, %u threads",
                 config->label, (unsigned long long)(after.jobs - before.jobs), after.threads_running);
@@ -735,12 +892,18 @@ static int run_smoke(void) {
             CHECK(after.jobs == before.jobs, "%s: jobs queued", config->label);
         }
         if (config->ahead == 1u) {
-            CHECK(after.held_waits > before.held_waits, "%s: no worker waited for the bound", config->label);
+            /* (Every pixel past the bound: the workers decode nothing that has a size, the calling thread decodes each
+               image it takes, one at a time, two for an ORM, and frees it at once; a later take decodes again, as
+               0.26.1 decoded each use. The smoke's largest image is a.png, 4 MiB.) */
+            CHECK(after.held_waits + after.given_back > before.held_waits + before.given_back,
+                "%s: no worker waited for the bound", config->label);
+            CHECK(after.peak_bytes <= 1u + 2u * (uint64_t)BIG_IMAGE_BYTES, "%s: %llu bytes held and in flight",
+                config->label, (unsigned long long)after.peak_bytes);
         }
         if (config->log > 0u) {
             CHECK(run.second_model_decodes == 0u, "%s: the second model decoded %llu images (the share cache should "
                 "give every one)", config->label, (unsigned long long)run.second_model_decodes);
-            if (config->threads > 0u) {
+            if (config->threads > 0u && config->ahead == 0u) {
                 if (worker_decodes == 0u) {
                     worker_decodes = run.used_decodes;
                 }
@@ -760,6 +923,9 @@ static int run_smoke(void) {
        taken, aren't counted: how many depends on the workers' timing.) */
     CHECK(base.decodes == 30u, "inline: %llu decodes, 30 expected", (unsigned long long)base.decodes);
     CHECK(worker_decodes == 22u, "with workers: %llu decodes, 22 expected", (unsigned long long)worker_decodes);
+
+    btbh_gpu_load_log_test_set_level(0u);
+    run_bound(device);
 
     btbh_gpu_decode_test_set_threads(2u);
     btbh_gpu_load_log_test_set_level(0u);
@@ -957,6 +1123,16 @@ static int run_v2(bool texels) {
                                                                                                     : "texture",
                     calls[index].ms, calls[index].path);
             }
+        }
+        {
+            /* (The pool since the process started: whether the bound held a worker back on v2's calls.) */
+            BTBHGPUDecodeTestStats stats;
+            btbh_gpu_decode_test_stats(&stats);
+            printf("DECODE_POOL pass=%d jobs=%llu on_workers=%llu on_caller=%llu given_back=%llu held_waits=%llu "
+                   "again=%llu peak_mib=%.1f\n", pass, (unsigned long long)stats.jobs,
+                (unsigned long long)stats.on_workers, (unsigned long long)stats.on_caller,
+                (unsigned long long)stats.given_back, (unsigned long long)stats.held_waits,
+                (unsigned long long)stats.again, (double)stats.peak_bytes / 1048576.0);
         }
         (void)fflush(stdout);
         btbh_gpu_load_times_report(false);

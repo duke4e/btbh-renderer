@@ -232,7 +232,12 @@ decodes it once (the cocoon); stb_image's NEON JPEG paths on arm64; the scene pr
 (what the phone's frame 0 still made for the canvas, 73 ms), as the canvas's shaders sit beside the post shader in v2's
 folder.
 `BTBH_GPU_LOG_LOADS=1` prints Round 11's `BTBH_GPU_LOAD_TIMES` lines (the same lines: v2's scripts read them), `=2` a line
-a call. The batch load for the bodies is RFC 0025 (draft).
+a call. Both switches are read once per process (`BTBH_GPU_DECODE_THREADS` at the first model load with material
+textures, `BTBH_GPU_LOG_LOADS` at the first load call): set them before the process loads anything; an Android activity
+restarted in a live process keeps the first values, so measure cold starts. The canvas's prewarmed pipelines count in
+the report's `prewarm_created_count` (8, 4 more with an R8 atlas, 8 more with HDR on; the 3 shaders aren't counted); a
+host that prewarms a window it never draws a canvas on sets `BTBH_GPU_SCENE_PREWARM_NO_CANVAS` in the post's
+`prewarm_flags` (v2 draws one and leaves it 0). The batch load for the bodies is RFC 0025 (draft).
 
 Later (0.27.0): the rest of the Android start, the prewarm's 117 pipelines (12-18 s on its Xiaomi; SDL keeps no pipeline
 cache): Round 10 measures a threaded compile and a pipeline cache in SDL. A cheaper anti-aliasing for phones (phone Low

@@ -809,6 +809,10 @@ static bool btbh_gpu_model_decode_texture_job(
     BTBHGPUModelReport *model_report
 ) {
     if (external && (!result->read_ok || result->encoded_size == 0u || result->encoded_size > (size_t)INT_MAX)) {
+        if (result->read_error_set) {
+            /* (The worker's read error on the calling thread too, as 0.26.1's inline read left it.) */
+            SDL_SetError("%s", result->read_error);
+        }
         btbh_gpu_model_error(model_report, "Could not read external glTF texture");
         return false;
     }
@@ -875,7 +879,7 @@ static bool btbh_gpu_model_decode_texture(
             buffer_view->offset;
         encoded_size = (size_t)buffer_view->size;
         /* (Since 0.27.0 decoded on a worker when the load queued it.) */
-        const BTBHGPUDecodeResult *taken = btbh_gpu_decode_set_take_memory(decode_set, encoded);
+        const BTBHGPUDecodeResult *taken = btbh_gpu_decode_set_take_memory(decode_set, encoded, encoded_size);
         if (taken != NULL) {
             *job = taken;
             return btbh_gpu_model_decode_texture_job(taken, false, pixels, width, height, model_report);
@@ -1292,7 +1296,8 @@ static bool btbh_gpu_model_load_texture(
     }
     BTBHGPUTextureReport texture_report = {0};
     /* (Since 0.27.0 decoded on a worker when the load queued it; made here, as inline.) */
-    const BTBHGPUDecodeResult *job = btbh_gpu_decode_set_take_memory(decode_set, encoded);
+    const BTBHGPUDecodeResult *job =
+        btbh_gpu_decode_set_take_memory(decode_set, encoded, (size_t)buffer_view->size);
     if (job != NULL) {
         *texture = btbh_gpu_window_texture_load_decoded(
             window,
@@ -1339,15 +1344,14 @@ typedef struct BTBHGPUModelPendingShare {
     bool composed_orm;
 } BTBHGPUModelPendingShare;
 
-#define BTBH_GPU_MODEL_PENDING_SHARES 256u
-
 typedef struct BTBHGPUModelDecodeQueue {
     BTBHGPUDecodeSet *set;
     BTBHGPUWindow *window;
     const char *model_path;
     bool share;
-    BTBHGPUModelPendingShare pending[BTBH_GPU_MODEL_PENDING_SHARES];
+    BTBHGPUModelPendingShare *pending;   /* grown as the walk needs (the 0.27.0 review: no fixed 6 KB a load) */
     uint32_t pending_count;
+    uint32_t pending_capacity;
 } BTBHGPUModelDecodeQueue;
 
 static bool btbh_gpu_model_decode_queue_shared(
@@ -1371,8 +1375,8 @@ static bool btbh_gpu_model_decode_queue_shared(
     return false;
 }
 
-/* Takes the keys either way. When the list is full the slot is simply queued (its source then counts one use the
-   loop won't take: its pixels wait for the set's end). */
+/* Takes the keys either way. When the list can't grow (no memory) the slot is simply queued (its source then counts
+   one use the loop won't take: its pixels wait for the set's end, or the bound frees them). */
 static void btbh_gpu_model_decode_queue_pend(
     BTBHGPUModelDecodeQueue *queue,
     char *path,
@@ -1380,10 +1384,17 @@ static void btbh_gpu_model_decode_queue_pend(
     SDL_GPUTextureFormat format,
     bool composed_orm
 ) {
-    if (queue->pending_count >= BTBH_GPU_MODEL_PENDING_SHARES) {
-        free(path);
-        free(second_path);
-        return;
+    if (queue->pending_count == queue->pending_capacity) {
+        const uint32_t capacity = queue->pending_capacity == 0u ? 16u : queue->pending_capacity * 2u;
+        BTBHGPUModelPendingShare *grown =
+            (BTBHGPUModelPendingShare *)realloc(queue->pending, capacity * sizeof(*grown));
+        if (grown == NULL) {
+            free(path);
+            free(second_path);
+            return;
+        }
+        queue->pending = grown;
+        queue->pending_capacity = capacity;
     }
     BTBHGPUModelPendingShare *pending = &queue->pending[queue->pending_count++];
     pending->path = path;
@@ -1492,10 +1503,9 @@ static void btbh_gpu_model_decode_queue(
         return;
     }
     const uint64_t since = btbh_gpu_load_clock();
-    BTBHGPUModelDecodeQueue *queue = (BTBHGPUModelDecodeQueue *)calloc(1u, sizeof(*queue));
-    if (queue == NULL) {
-        return;
-    }
+    BTBHGPUModelDecodeQueue walk;
+    SDL_zero(walk);
+    BTBHGPUModelDecodeQueue *queue = &walk;
     queue->set = set;
     queue->window = window;
     queue->model_path = model_path;
@@ -1515,7 +1525,7 @@ static void btbh_gpu_model_decode_queue(
         free(queue->pending[index].path);
         free(queue->pending[index].second_path);
     }
-    free(queue);
+    free(queue->pending);
     btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_DECODE_QUEUE, since, 0u, 0u);
 }
 
