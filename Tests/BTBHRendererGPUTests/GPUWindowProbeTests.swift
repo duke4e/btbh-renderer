@@ -1323,8 +1323,14 @@ final class GPUWindowProbeTests: XCTestCase {
         let upscale = try XCTUnwrap(nativeScene.range(of: "\"BTBH Lanczos Upscale\""))
         XCTAssertLessThan(blend.lowerBound, mirror.lowerBound, "the mirror follows anti-aliasing")
         XCTAssertLessThan(mirror.lowerBound, upscale.lowerBound, "the upscale reads the mirrored image")
-        // FSR 3 mirrors after it upscales instead (its history and motion vectors stay unmirrored).
-        XCTAssertEqual(nativeScene.components(separatedBy: "flip_mode").count - 1, 2)
+        // FSR 3 mirrors after it upscales instead (its history and motion vectors stay unmirrored), and since 0.27.0
+        // the phone TAAU after its resolve (its history stays unmirrored).
+        XCTAssertEqual(nativeScene.components(separatedBy: "flip_mode").count - 1, 3)
+        let taauResolve = try XCTUnwrap(nativeScene.range(of: "taau_resolved = btbh_gpu_taau_encode("))
+        let taauMirror = try XCTUnwrap(nativeScene.range(
+            of: "mirror_blit.source.texture = runtime->composite_color_texture;"
+        ))
+        XCTAssertLessThan(taauResolve.lowerBound, taauMirror.lowerBound, "the TAAU mirrors its composite")
     }
 
     func testScenePostCarriesTheMirrorFlagOnlyWhenRequested() throws {

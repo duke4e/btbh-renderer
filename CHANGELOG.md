@@ -23,13 +23,16 @@ on the phone (frame ms, the upscale's steps ms; v2's runs, stage 2, phone Low, r
 | 2 | `size=render,sharpen=none` | 38.5 / 3.98 | the kaiju ghosts (no moving mask) |
 | 3 | + `moving=mask` | 37.8 / 6.23 | |
 | 4 | + RCAS | 38.5 / 8.07 | |
-| 5 | the cheapest render-size resolve (`pass=fragment`), `moving=mask`, `output=direct` | 37.9 / 3.99 | moving pass 2.21, resolve 1.78 |
-| 6 | run 5 with `moving=box` | 35.0 / 1.74 | the glass grid and far plaza as jagged as LINEAR: with all the moving draws the boxes cover most of the frame; `box` with `moving_draws=largest` was refused |
-| 7 | run 5 with `moving_draws=largest` | 36.4 / 3.36 | moving 1.65, resolve 1.71; the kaiju solid, no ghosting on the units in view |
+| 5 | the cheapest render-size resolve, `moving=mask`, `output=direct` | 37.9 / 3.99 | moving 2.21, resolve 1.78 |
+| 6 | run 5 with `moving=box` | 35.0 / 1.74 | the glass grid and far plaza as jagged as LINEAR (a) |
+| 7 | run 5 with `moving_draws=largest` | 36.4 / 3.36 | moving 1.65, resolve 1.71; the kaiju solid (b) |
 | 8 | run 5 with `moving=silhouette` | 37.5 / 3.38 | moving 1.66 against the mask's 2.14 |
 
-Runs 3-8 keep the kaiju solid; without sharpening the far roof props blur. **v2's bar: a frame of at most about 36 ms
-and upscale steps of at most about 4-5 ms.** Run 7 meets it. Turnip on the Adreno 650: the silhouette with
+(a) With every moving draw the boxes cover most of the frame; `box` with `moving_draws=largest` was refused. (b) No
+ghosting on the units in view. Runs 3-8 keep the kaiju solid; without sharpening the far roof props blur.
+
+**v2's bar: a frame of at most about 36 ms and upscale steps of at most about 4-5 ms.** Run 7 meets it. Turnip on the
+Adreno 650: the silhouette with
 `production_model.vert` 9 registers, 14 waves; with `production_animated_model.vert` 32 registers, 4 waves; the mask's
 vertex stage 1,384 instructions. v2 proposed the silhouette with the heaviest draw as the phone's default, and a box
 mode that works with it: the boxes are the only path under 2 ms.
@@ -67,9 +70,10 @@ are below; a desktop number can't stand for the Adreno's.
     ground round a moving body (in its box, at its depths) loses its anti-aliasing while the body moves.
 - **`BTBHGPUScenePost.taau_flags`**, in the byte that was `temporal_reserved[0]` (the struct keeps its 432 bytes and
   every other field its place; `temporal_reserved` keeps one byte), read only in this mode:
-  `BTBH_GPU_SCENE_TAAU_MOVING_ALL` (1) keeps every moving draw instead of the heaviest; `BTBH_GPU_SCENE_TAAU_MOVING_BOXES`
-  (2) takes the boxes instead of the silhouette pass. 0 is the mode's default: the silhouette of the heaviest. An unknown
-  bit fails the present and the prewarm with `BTBH_GPU_INVALID_ARGUMENT`; any other mode ignores the byte, as before.
+  `BTBH_GPU_SCENE_TAAU_MOVING_ALL` (1) keeps every moving draw instead of the heaviest;
+  `BTBH_GPU_SCENE_TAAU_MOVING_BOXES` (2) takes the boxes instead of the silhouette pass. 0 is the mode's default: the
+  silhouette of the heaviest. An unknown bit fails the present and the prewarm with `BTBH_GPU_INVALID_ARGUMENT`; any
+  other mode ignores the byte, as before.
 - **The boxes with the heaviest draw alone**, which Round 9b refused: it picked the heaviest among the moving pass's
   draws, and the boxes run no pass. The heaviest is now picked on the CPU, among the draws found moving, before any
   pass, so the silhouette pass and the boxes take the same draw. With the heaviest alone the boxes cover one body, not
@@ -109,9 +113,10 @@ Hosts (v2):
   the boxes (the three new SPIR-V files are byte for byte Round 9b's `production_taau_r9_resolve_t1_n5_mask_direct.frag`,
   `_box_direct.frag` and `production_taau_r9_moving_silhouette.frag`), the jitter, the LOD bias, the CPU's own-motion
   test, the boxes and their tiles, the silhouette pass's pipelines and draws.
-- Gone: `BTBH_GPU_DIAG_UPSCALE`, `BTBH_GPU_DIAG_TAAU` and its other values (the output-size history, RGBA16F, Catmull-Rom,
-  the 3 x 3, the compute resolve, RCAS, the output pass, the velocity and the mask's own pass, `moving_draws=skinned`
-  and `transient`), FSR 3 lite, and 69 of the diagnostic's 72 shaders (its 186 against 0.26.0's 114).
+- Gone: `BTBH_GPU_DIAG_UPSCALE`, `BTBH_GPU_DIAG_TAAU` and its other values (the output-size history, RGBA16F,
+  Catmull-Rom, the 3 x 3, the compute resolve, RCAS, the output pass, the velocity and the mask's own pass,
+  `moving_draws=skinned` and `transient`), FSR 3 lite, and 69 of the diagnostic's 72 shaders (its 186 against 0.26.0's
+  114).
 - Changed: the heaviest draw is picked before any pass (above); the silhouette pass uploads no motions (it reads none);
   the history continues only after a frame that ran the mode (Round 8's continued across an FSR 3 frame); the opaque
   pass's frame state is the mode's own (`taau_previous_valid`), so FSR 3's history isn't kept across a TAAU frame either.
@@ -141,6 +146,43 @@ cubes of one mesh: the heaviest is one cube, the silhouette pass's vertex work i
 stage the silhouette was made to cut isn't there. **These numbers rank the variants on a desktop GPU; they can't stand
 for the Adreno 650's**, whose ratios Round 9 measured at 15-19 times the desktop's per pass, and whose silhouette pass
 cost 1.66 ms for v2's army and kaiju.
+
+#### Checks (Windows, Vulkan, RTX 3070 Ti; on `179d258a`, the Swift suite on the tip)
+- **`tools/check.ps1`: 69 of 69** (0.26.1's 67, `btbh_gpu_scene_taau_smoke` and its `_cost_log` run), **117 shaders**,
+  SPIR-V and MSL present, the public headers in C11 and C++17. The first run had one failure:
+  `btbh_gpu_scene_lean_smoke_runs_verify`'s lean present against its render into a target, 1 texel of 14,400 by 1 level
+  (`_lean_spot`), while four other sessions' `v2-game` processes held the GPU at 100 %; nothing the mode touches runs
+  there (no TAAU post). It passed 3 of 3 alone and in the full rerun (69 of 69).
+- **Identity against 0.16.0's references:** 0 px in all ten runs (plain, shared meshes, runs off, runs verify, each
+  also through `present_views`; plain and verify with the cost log and its pass frames): 421 images, 19,113,856 px each,
+  0 run-verify mismatches, no TAAU step or line in any log (2,884 cost lines, 16 pass lines).
+- **Shaders:** 0.26.1's 342 outputs (114 shaders' SPIR-V, MSL and reflection) byte for byte; the three new files'
+  SPIR-V, MSL and reflection byte for byte Round 9b's (`production_taau_r9_resolve_t1_n5_mask_direct.frag`,
+  `_box_direct.frag`, `production_taau_r9_moving_silhouette.frag`); `spirv-val --target-env vulkan1.0` 3 of 3.
+- **Against the diagnostic build** (`diag/phone-upscale-round9` at `5340d5b4`, its knob): one program, built against
+  each, runs 56 frames (still, the striped body crossing and stopping with the skinned quad bobbing, a pan) and reads
+  each composite back. Byte for byte, 56 of 56 frames each: LINEAR; the silhouette with every moving draw (Round 9b's
+  run 8 knob) and with the heaviest; the boxes with every moving draw (run 6's); the silhouette with the heaviest
+  against run 7's mask with the heaviest, and with every draw against run 5's mask (the smoke's bodies move whole, so
+  silhouette and mask mark the same texels). The boxes with the heaviest have no diagnostic twin; here the heaviest is
+  the one transient draw moving, and they match the diagnostic's boxes of its transient draws alone, 56 of 56.
+- **The smoke** (`btbh_gpu_scene_taau_smoke`): a prewarm with the mode's post after LINEAR's makes exactly 9 objects
+  (the silhouette variants) or 6 (the boxes), 10 frames after it make 0 (the counters and the lazy creation log); the
+  CPU finds the box and the quad moving and keeps 1 (the box: 526 texels marked, 694 boxed) or 2 (1,247 marked, 1,663
+  boxed, Round 9b's numbers), the quad alone (756, 988), none when nothing moves; the lean frame keeps `_lean_spot`;
+  the fallbacks report LINEAR; 0x4 is refused; LINEAR with `taau_flags` 0xff is LINEAR's frames byte for byte; each
+  variant 56 of 56 frames byte for byte in two windows; the still scene 5.68 levels from TAA at the render size's target
+  (LINEAR 9.31), the striped body's inside 17.28 moving and 16.34 four frames after it stops (LINEAR 13.70; Round 9's
+  unmasked 36.6). The cost-log run: every line `tier=lean`, `taau_resolve_ms` on every pass line, `taau_moving_ms` with
+  the silhouette alone.
+- **The Swift suite:** 307 tests, 2 skipped, 0 failures (0.26.1's 306 and the mode's projection test; one literal the
+  temporal tests look for, and the count of mirror sites, follow the new code).
+- **clang 19 `-Wall -Wextra -Wpedantic -Werror`, native and as `__APPLE__`:** `btbh_gpu_scene.c`, `btbh_gpu_fsr3.c`,
+  the smoke, the frame bench and the order test, 10 of 10 clean; MSVC `/W4 /WX` builds the smoke.
+- **Merge with `feature/0.27.0-start`** (`2229910c`, a trial `git merge-tree`): the C, the header and CMake merge
+  cleanly; `tools/check.ps1` and `check.sh` conflict on their one GPU-list line, where each adds its
+  smoke.
+- **Not run:** nothing on an Adreno, on Android or on Metal; no Vulkan validation layers on this machine.
 
 ## [0.26.1] — 2026-12-02
 
