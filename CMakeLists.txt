@@ -1901,6 +1901,46 @@ if(BTBH_BUILD_GPU_SPIKE)
             ENVIRONMENT "BTBH_R8_SMOKE_COST_LOG=1"
         )
 
+        # DIAGNOSTIC Round 9 (branch diag/phone-upscale-round9, BTBH_GPU_DIAG_TAAU with BTBH_GPU_DIAG_UPSCALE=taau_depth;
+        # not a release test): every knob value draws and makes nothing after its prewarm, the moving pass redraws a
+        # moving box and a skinned quad, the lean frame keeps _lean_spot with it, the knob's lines, and the pictures
+        # (still, pan, Round 8's ghost, a striped body, the thin line) against Round 8's taau_depth; hidden windows. Its
+        # _cost_log run (BTBH_R9_SMOKE_COST_LOG=1) checks the cost log's tier=lean and the taau steps each frame runs.
+        add_executable(btbh_gpu_scene_upscale_r9_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_upscale_r9_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_upscale_r9_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_upscale_r9_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_upscale_r9_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_upscale_r9_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_upscale_r9_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_upscale_r9_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_upscale_r9_smoke COMMAND btbh_gpu_scene_upscale_r9_smoke)
+        set_tests_properties(btbh_gpu_scene_upscale_r9_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_scene_upscale_r9_smoke_cost_log COMMAND btbh_gpu_scene_upscale_r9_smoke)
+        set_tests_properties(btbh_gpu_scene_upscale_r9_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_R9_SMOKE_COST_LOG=1"
+        )
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke

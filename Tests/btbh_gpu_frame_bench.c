@@ -127,6 +127,8 @@
  *   The Bullet Hell v2's phone Low post. Options for any mode: +fsr1 and +linear put FSR 1 or LINEAR in the preset's
  *   upscale (the anti-aliasing off); +r8lite, +r8depth and +r8mv set BTBH_GPU_DIAG_UPSCALE (fsr3_lite, taau_depth,
  *   taau_mv) around the window's presents. The pass frames time each upscale's steps (BTBH_GPU_COST_PASSES=1).
+ *   DIAGNOSTIC Round 9 (branch diag/phone-upscale-round9): +taau=<key=value,...> sets BTBH_GPU_DIAG_TAAU (taau_depth's
+ *   knob) around the window's presents, with +r8depth; the rest of the option up to the next + is the knob.
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
  *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
@@ -200,6 +202,8 @@ static uint32_t BENCH_RENDER_HEIGHT = 600u;
 #define BENCH_MAX_RENDER_PIXELS (3840u * 2160u)
 /* DIAGNOSTIC Round 8: a window asks for BTBH_GPU_DIAG_UPSCALE (+r8lite, +r8depth, +r8mv). */
 static bool bench_r8_windows;
+/* DIAGNOSTIC Round 9: a window asks for BTBH_GPU_DIAG_TAAU (+taau=<key=value,...>). */
+static bool bench_r9_windows;
 #define BENCH_PIECES 32u
 #define BENCH_MAX_WINDOWS 10u
 #define BENCH_FLOATS 24u
@@ -316,6 +320,9 @@ typedef struct BenchWindow {
     /* DIAGNOSTIC Round 8 (branch diag/phone-upscale-round8): BTBH_GPU_DIAG_UPSCALE around this window's presents (+r8lite,
        +r8depth, +r8mv; NULL: unset). */
     const char *r8_upscale;
+    /* DIAGNOSTIC Round 9 (branch diag/phone-upscale-round9): BTBH_GPU_DIAG_TAAU around this window's presents
+       (+taau=<key=value,...>, the rest of the option up to the next +; empty: unset). */
+    char r9_taau[128];
     BTBHGPUCustomMesh *cube;
     uint32_t kaiju_first;
     uint32_t anim_frame;
@@ -1579,6 +1586,16 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     bench->r8_upscale = mode_has(bench->mode, "r8lite") ? "fsr3_lite"
         : (mode_has(bench->mode, "r8depth") ? "taau_depth" : (mode_has(bench->mode, "r8mv") ? "taau_mv" : NULL));
     bench_r8_windows = bench_r8_windows || bench->r8_upscale != NULL;
+    /* (DIAGNOSTIC Round 9: +taau=<knob>, the knob's commas and equals signs kept.) */
+    bench->r9_taau[0] = '\0';
+    const char *taau_option = strstr(bench->mode, "+taau=");
+    if (taau_option != NULL) {
+        const char *knob = taau_option + 6;
+        const char *knob_end = strchr(knob, '+');
+        const size_t knob_length = knob_end != NULL ? (size_t)(knob_end - knob) : strlen(knob);
+        (void)snprintf(bench->r9_taau, sizeof(bench->r9_taau), "%.*s", (int)knob_length, knob);
+        bench_r9_windows = true;
+    }
 #if !defined(BTBH_GPU_SCENE_HAS_VIEWS)
     if (bench->split) {
         fprintf(stderr, "+split needs 0.16.0's views\n");
@@ -2151,6 +2168,12 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
         (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_DIAG_UPSCALE", bench->r8_upscale, true);
     } else if (bench_r8_windows) {
         (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_DIAG_UPSCALE");
+    }
+    /* (DIAGNOSTIC Round 9: the window's knob, likewise.) */
+    if (bench->r9_taau[0] != '\0') {
+        (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_DIAG_TAAU", bench->r9_taau, true);
+    } else if (bench_r9_windows) {
+        (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_DIAG_TAAU");
     }
     if (bench->kaiju) {
         kaiju_place(bench, bench->anim_frame);
