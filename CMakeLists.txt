@@ -162,8 +162,14 @@ if(BTBH_BUILD_GPU_SPIKE OR BTBH_BUILD_GPU_PACKAGE_RUNTIME)
             string(REGEX REPLACE "(^| )[/-]Z[7iI]( |$)" " " ${_btbh_variable} "${${_btbh_variable}}")
         endforeach()
     endif()
+    # Round 10 (diagnostic build, branch diag/start-prewarm-round10): SDL's source tree, the submodule unless a build
+    # points it at a copy with patches/sdl-vk-pipeline-cache.patch applied (the submodule itself is never patched).
+    set(BTBH_SDL_SOURCE_DIR "${BTBH_RENDERER_ROOT}/external/SDL" CACHE PATH "SDL3's source tree")
+    if(NOT BTBH_SDL_SOURCE_DIR STREQUAL "${BTBH_RENDERER_ROOT}/external/SDL")
+        message(STATUS "BTBH_SDL_SOURCE_DIR: SDL3 from ${BTBH_SDL_SOURCE_DIR}")
+    endif()
     add_subdirectory(
-        "${BTBH_RENDERER_ROOT}/external/SDL"
+        "${BTBH_SDL_SOURCE_DIR}"
         "${CMAKE_CURRENT_BINARY_DIR}/external/SDL"
         EXCLUDE_FROM_ALL
     )

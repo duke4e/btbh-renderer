@@ -1998,6 +1998,54 @@ static SDL_GPUShaderFormat btbh_gpu_scene_shader_format(
     }
 }
 
+/* Round 10 (diagnostic build, branch diag/start-prewarm-round10; for the desktop bench only):
+   BTBH_GPU_DIAG_UNIQUE_SHADERS=1 (read at each scene shader load) gives every scene shader a SPIR-V module of its own:
+   an OpSourceExtension "btbh-r10-<n>" (a debug instruction, n counted a process) right after the module's execution
+   modes, where the debug section starts. The code is the same; only its bytes differ, so a driver that reuses a
+   compiled shader for pipelines that share one (NVIDIA's, between pipelines that differ only in state; Adreno's
+   compiles each pipeline) compiles each pipeline in full, as the phone does. Unset, or not SPIR-V: the file's bytes as
+   they are. Returns the new bytes (SDL_free them) or NULL. */
+static void *btbh_gpu_scene_diag_unique_shader(const void *bytes, size_t byte_count, size_t *unique_count) {
+    const char *value = SDL_getenv("BTBH_GPU_DIAG_UNIQUE_SHADERS");
+    if (value == NULL || value[0] != '1' || byte_count < 20u || byte_count % 4u != 0u) {
+        return NULL;
+    }
+    const uint32_t *words = (const uint32_t *)bytes;
+    const size_t word_count = byte_count / 4u;
+    if (words[0] != 0x07230203u) {
+        return NULL;
+    }
+    /* (After capabilities 17, extensions 10, imports 11, the memory model 14, entry points 15 and execution modes 16
+       and 331: the debug section's place.) */
+    size_t at = 5u;
+    while (at < word_count) {
+        const uint32_t opcode = words[at] & 0xffffu;
+        const uint32_t length = words[at] >> 16u;
+        if (length == 0u || at + length > word_count ||
+            !(opcode == 17u || opcode == 10u || opcode == 11u || opcode == 14u || opcode == 15u || opcode == 16u ||
+              opcode == 331u)) {
+            break;
+        }
+        at += length;
+    }
+    static SDL_AtomicInt counter;
+    char text[32];
+    (void)snprintf(text, sizeof(text), "btbh-r10-%d", SDL_AddAtomicInt(&counter, 1));
+    const size_t text_words = strlen(text) / 4u + 1u;
+    const size_t insert_words = 1u + text_words;
+    uint32_t *out = (uint32_t *)SDL_malloc((word_count + insert_words) * 4u);
+    if (out == NULL) {
+        return NULL;
+    }
+    (void)memcpy(out, words, at * 4u);
+    out[at] = ((uint32_t)insert_words << 16u) | 4u; /* OpSourceExtension */
+    (void)memset(&out[at + 1u], 0, text_words * 4u);
+    (void)memcpy(&out[at + 1u], text, strlen(text));
+    (void)memcpy(&out[at + insert_words], &words[at], (word_count - at) * 4u);
+    *unique_count = (word_count + insert_words) * 4u;
+    return out;
+}
+
 static SDL_GPUShader *btbh_gpu_scene_load_shader(
     SDL_GPUDevice *device,
     const char *path,
@@ -2020,6 +2068,16 @@ static SDL_GPUShader *btbh_gpu_scene_load_shader(
             path
         );
         return NULL;
+    }
+    if (format == SDL_GPU_SHADERFORMAT_SPIRV) {
+        /* (Round 10's bench-only switch, above.) */
+        size_t unique_count = 0u;
+        void *unique = btbh_gpu_scene_diag_unique_shader(bytes, byte_count, &unique_count);
+        if (unique != NULL) {
+            SDL_free(bytes);
+            bytes = unique;
+            byte_count = unique_count;
+        }
     }
     SDL_GPUShaderCreateInfo info;
     SDL_zero(info);
@@ -2436,9 +2494,10 @@ static bool btbh_gpu_scene_create_model_pipeline(
         color_targets[1].blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
         color_targets[1].blend_state.color_write_mask = 0x01u;
     }
-    *pipeline = btbh_gpu_create_graphics_pipeline(device, &info);
-    SDL_ReleaseGPUShader(device, fragment_shader);
-    SDL_ReleaseGPUShader(device, vertex_shader);
+    /* (Round 10, diagnostic: queued in a threaded prewarm, made now otherwise; its shaders released after it.) */
+    *pipeline = btbh_gpu_prewarm_graphics_pipeline(device, &info, pipeline);
+    btbh_gpu_prewarm_release_shader(device, fragment_shader);
+    btbh_gpu_prewarm_release_shader(device, vertex_shader);
     if (*pipeline == NULL) {
         btbh_gpu_scene_error(
             report,
@@ -2535,10 +2594,11 @@ static bool btbh_gpu_scene_ensure_post_pipeline(
     info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
     info.target_info.color_target_descriptions = &color_target;
     info.target_info.num_color_targets = 1u;
+    /* (Round 10, diagnostic: queued in a threaded prewarm, made now otherwise; its shaders released after it.) */
     runtime->post_pipeline =
-        btbh_gpu_create_graphics_pipeline(device, &info);
-    SDL_ReleaseGPUShader(device, fragment_shader);
-    SDL_ReleaseGPUShader(device, vertex_shader);
+        btbh_gpu_prewarm_graphics_pipeline(device, &info, &runtime->post_pipeline);
+    btbh_gpu_prewarm_release_shader(device, fragment_shader);
+    btbh_gpu_prewarm_release_shader(device, vertex_shader);
     if (runtime->post_pipeline == NULL) {
         btbh_gpu_scene_error(
             report,
@@ -2659,9 +2719,10 @@ static bool btbh_gpu_scene_create_fullscreen_pipeline_staged(
     info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
     info.target_info.color_target_descriptions = color_targets;
     info.target_info.num_color_targets = second_target_format != SDL_GPU_TEXTUREFORMAT_INVALID ? 2u : 1u;
-    *pipeline = btbh_gpu_create_graphics_pipeline(device, &info);
-    SDL_ReleaseGPUShader(device, fragment_shader);
-    SDL_ReleaseGPUShader(device, vertex_shader);
+    /* (Round 10, diagnostic: queued in a threaded prewarm, made now otherwise; its shaders released after it.) */
+    *pipeline = btbh_gpu_prewarm_graphics_pipeline(device, &info, pipeline);
+    btbh_gpu_prewarm_release_shader(device, fragment_shader);
+    btbh_gpu_prewarm_release_shader(device, vertex_shader);
     if (*pipeline == NULL) {
         btbh_gpu_scene_error(
             report,
@@ -5216,31 +5277,45 @@ static bool btbh_gpu_scene_create_shadow_pipelines(
         info.vertex_shader = shadow_vertex_shader;
         info.fragment_shader = shadow_fragment_shader;
         info.vertex_input_state.num_vertex_attributes = 1u;
-        window->scene_runtime->shadow_pipelines[cull_index] =
-            btbh_gpu_create_graphics_pipeline(device, &info);
+        /* (Round 10, diagnostic: each queued in a threaded prewarm; the shaders released at its join.) */
+        window->scene_runtime->shadow_pipelines[cull_index] = btbh_gpu_prewarm_graphics_pipeline(
+            device,
+            &info,
+            &window->scene_runtime->shadow_pipelines[cull_index]
+        );
         info.fragment_shader = fast_shadow_fragment_shader;
-        window->scene_runtime
-            ->non_discard_shadow_pipelines[cull_index] =
-                btbh_gpu_create_graphics_pipeline(device, &info);
+        window->scene_runtime->non_discard_shadow_pipelines[cull_index] = btbh_gpu_prewarm_graphics_pipeline(
+            device,
+            &info,
+            &window->scene_runtime->non_discard_shadow_pipelines[cull_index]
+        );
         info.vertex_shader = fast_shadow_vertex_shader;
         info.vertex_input_state.num_vertex_buffers = 2u;
         info.vertex_input_state.vertex_attributes =
             fast_shadow_attributes;
         info.vertex_input_state.num_vertex_attributes = 5u;
-        window->scene_runtime->fast_shadow_pipelines[cull_index] =
-            btbh_gpu_create_graphics_pipeline(device, &info);
+        window->scene_runtime->fast_shadow_pipelines[cull_index] = btbh_gpu_prewarm_graphics_pipeline(
+            device,
+            &info,
+            &window->scene_runtime->fast_shadow_pipelines[cull_index]
+        );
         info.vertex_shader = animated_shadow_vertex_shader;
         info.fragment_shader = shadow_fragment_shader;
         info.vertex_input_state.num_vertex_buffers = 1u;
         info.vertex_input_state.vertex_attributes = shadow_attributes;
         info.vertex_input_state.num_vertex_attributes = 3u;
-        window->scene_runtime
-            ->animated_shadow_pipelines[cull_index] =
-                btbh_gpu_create_graphics_pipeline(device, &info);
+        window->scene_runtime->animated_shadow_pipelines[cull_index] = btbh_gpu_prewarm_graphics_pipeline(
+            device,
+            &info,
+            &window->scene_runtime->animated_shadow_pipelines[cull_index]
+        );
         info.fragment_shader = fast_shadow_fragment_shader;
-        window->scene_runtime
-            ->animated_non_discard_shadow_pipelines[cull_index] =
-                btbh_gpu_create_graphics_pipeline(device, &info);
+        window->scene_runtime->animated_non_discard_shadow_pipelines[cull_index] =
+            btbh_gpu_prewarm_graphics_pipeline(
+                device,
+                &info,
+                &window->scene_runtime->animated_non_discard_shadow_pipelines[cull_index]
+            );
         if (
             window->scene_runtime->shadow_pipelines[cull_index] == NULL ||
             window->scene_runtime
@@ -5253,17 +5328,17 @@ static bool btbh_gpu_scene_create_shadow_pipelines(
                 ->animated_non_discard_shadow_pipelines[cull_index] ==
                     NULL
         ) {
-            SDL_ReleaseGPUShader(
+            btbh_gpu_prewarm_release_shader(
                 device,
                 fast_shadow_fragment_shader
             );
-            SDL_ReleaseGPUShader(device, fast_shadow_vertex_shader);
-            SDL_ReleaseGPUShader(
+            btbh_gpu_prewarm_release_shader(device, fast_shadow_vertex_shader);
+            btbh_gpu_prewarm_release_shader(
                 device,
                 animated_shadow_vertex_shader
             );
-            SDL_ReleaseGPUShader(device, shadow_vertex_shader);
-            SDL_ReleaseGPUShader(device, shadow_fragment_shader);
+            btbh_gpu_prewarm_release_shader(device, shadow_vertex_shader);
+            btbh_gpu_prewarm_release_shader(device, shadow_fragment_shader);
             btbh_gpu_scene_error(
                 report,
                 BTBH_GPU_DEVICE_FAILURE,
@@ -5272,11 +5347,11 @@ static bool btbh_gpu_scene_create_shadow_pipelines(
             return false;
         }
     }
-    SDL_ReleaseGPUShader(device, fast_shadow_fragment_shader);
-    SDL_ReleaseGPUShader(device, fast_shadow_vertex_shader);
-    SDL_ReleaseGPUShader(device, animated_shadow_vertex_shader);
-    SDL_ReleaseGPUShader(device, shadow_vertex_shader);
-    SDL_ReleaseGPUShader(device, shadow_fragment_shader);
+    btbh_gpu_prewarm_release_shader(device, fast_shadow_fragment_shader);
+    btbh_gpu_prewarm_release_shader(device, fast_shadow_vertex_shader);
+    btbh_gpu_prewarm_release_shader(device, animated_shadow_vertex_shader);
+    btbh_gpu_prewarm_release_shader(device, shadow_vertex_shader);
+    btbh_gpu_prewarm_release_shader(device, shadow_fragment_shader);
     return true;
 }
 
@@ -13027,9 +13102,11 @@ static bool btbh_gpu_scene_ensure_prepass_pipeline(
     info.target_info.num_color_targets = 0u;
     info.target_info.depth_stencil_format = runtime->depth_format;
     info.target_info.has_depth_stencil_target = true;
-    runtime->prepass_pipelines->pipelines[kind][cull] = btbh_gpu_create_graphics_pipeline(device, &info);
-    SDL_ReleaseGPUShader(device, fragment_shader);
-    SDL_ReleaseGPUShader(device, vertex_shader);
+    /* (Round 10, diagnostic: queued in a threaded prewarm, made now otherwise; its shaders released after it.) */
+    runtime->prepass_pipelines->pipelines[kind][cull] =
+        btbh_gpu_prewarm_graphics_pipeline(device, &info, &runtime->prepass_pipelines->pipelines[kind][cull]);
+    btbh_gpu_prewarm_release_shader(device, fragment_shader);
+    btbh_gpu_prewarm_release_shader(device, vertex_shader);
     if (runtime->prepass_pipelines->pipelines[kind][cull] == NULL) {
         btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
         return false;
@@ -19513,7 +19590,7 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances(
    (RFC 0014) btbh_gpu_window_scene_prewarm_views with views (NULL for the others; checked): a clipped frame's
    settings, its pipelines and a second view's own maps. batches: btbh_gpu_scene_prewarm_internal's (RFC 0016: the
    flagged batches the prepass can't draw without the bit). */
-static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
+static BTBHGPUResult btbh_gpu_scene_prewarm_batches_steps(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
     const char *vertex_shader_path,
@@ -19846,6 +19923,75 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
     report->upscale_mode = setup.upscale_mode;
     report->message[0] = '\0';
     return report->result;
+}
+
+static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
+    BTBHGPUWindow *window,
+    const BTBHGPUFrameContext *frame_context,
+    const char *vertex_shader_path,
+    const char *animated_vertex_shader_path,
+    const char *fast_shadow_vertex_shader_path,
+    const char *fast_shadow_fragment_shader_path,
+    const char *shadow_vertex_shader_path,
+    const char *animated_shadow_vertex_shader_path,
+    const char *shadow_fragment_shader_path,
+    const char *fragment_shader_path,
+    const char *unshadowed_fragment_shader_path,
+    const char *post_vertex_shader_path,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    uint32_t render_width,
+    uint32_t render_height,
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUScenePost *post,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    uint32_t output_width,
+    uint32_t output_height,
+    const BTBHGPUSceneView *views,
+    uint32_t view_count,
+    BTBHGPUSceneReport *report
+) {
+    /* Round 10 (diagnostic, BTBH_GPU_DIAG_PREWARM_THREADS; btbh_gpu_internal.h): the steps' pipelines queued for worker
+       threads and joined here, at the prewarm's end. Unset, defer is NULL and the steps run as before. */
+    BTBHGPUPrewarmDefer *defer = window != NULL && window->device != NULL && window->device->gpu != NULL
+        ? btbh_gpu_prewarm_defer_begin(window->device->gpu)
+        : NULL;
+    BTBHGPUResult result = btbh_gpu_scene_prewarm_batches_steps(
+        window,
+        frame_context,
+        vertex_shader_path,
+        animated_vertex_shader_path,
+        fast_shadow_vertex_shader_path,
+        fast_shadow_fragment_shader_path,
+        shadow_vertex_shader_path,
+        animated_shadow_vertex_shader_path,
+        shadow_fragment_shader_path,
+        fragment_shader_path,
+        unshadowed_fragment_shader_path,
+        post_vertex_shader_path,
+        post_fragment_shader_path,
+        shader_format,
+        render_width,
+        render_height,
+        lighting,
+        post,
+        batches,
+        batch_count,
+        output_width,
+        output_height,
+        views,
+        view_count,
+        report
+    );
+    char message[sizeof(((BTBHGPUSceneReport *)NULL)->message)];
+    message[0] = '\0';
+    if (!btbh_gpu_prewarm_defer_end(defer, message, sizeof(message)) && report != NULL && result == BTBH_GPU_OK) {
+        /* (A queued creation failed: the prewarm fails with SDL's error, as single-threaded.) */
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, message);
+        result = report->result;
+    }
+    return result;
 }
 
 /* btbh_gpu_scene_prewarm_batches with the prewarm's own rules on top (since 0.21.0, asked for by Be The Bullet Hell

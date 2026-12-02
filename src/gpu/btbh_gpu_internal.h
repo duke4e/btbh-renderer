@@ -1824,4 +1824,91 @@ uint32_t btbh_gpu_unpresented_submit_count(void);
 #define SDL_CreateGPUBuffer(device, info) btbh_gpu_create_buffer_at((device), (info), __func__)
 #define SDL_CreateGPUTransferBuffer(device, info) btbh_gpu_create_transfer_buffer_at((device), (info), __func__)
 
+/* ---- Round 10 (diagnostic build, branch diag/start-prewarm-round10; btbh_gpu_device.c) ----
+   The threaded prewarm, BTBH_GPU_DIAG_PREWARM_THREADS=<n> (1 to 16; read with SDL_getenv at each scene prewarm; unset,
+   empty or 0: everything as in 0.26.1). Each scene prewarm (btbh_gpu_window_scene_prewarm, _prewarm_views,
+   _prewarm_render_to_target and its _view form) then queues the graphics pipelines it would make in the steps below and
+   n worker threads (SDL threads) make them while the calling thread goes on with the prewarm's other steps (it loads
+   every shader, makes the targets, samplers and the rest, records every upload); at the prewarm's end the calling
+   thread makes what is still queued too, waits for the workers, and in queue order writes each pipeline into the slot
+   it was asked for, counts it (btbh_gpu_creation_stats, prewarm_created_count), names it in the lazy creation listing
+   and releases the shaders. FSR 3's compute pipelines are queued too and joined at once (FSR 3 checks them there).
+   - Queued: the model pipelines (btbh_gpu_scene_create_model_pipeline), the depth prepass's, the shadow maps', the
+     full-screen passes' (btbh_gpu_scene_create_fullscreen_pipeline_staged and the post pipeline) and FSR 3's.
+   - While queued, a slot holds the job's marker (non-NULL: the steps that test a slot see it made, as they would see
+     the pipeline single-threaded). The workers call only SDL_CreateGPUGraphicsPipeline and SDL_CreateGPUComputePipeline;
+     they never touch the renderer's state, record nothing and upload nothing.
+   - SDL_ReleaseGPUGraphicsPipeline and SDL_ReleaseGPUComputePipeline (the macros below) on a queued marker cancel the
+     job: its pipeline is released at the join and its slot left as the releasing step left it.
+   - A failed creation fails the prewarm at the join with SDL's error for the first failed job in queue order; its slot
+     and every later job's stay NULL (single-threaded, the prewarm stops at the first failure). */
+typedef struct BTBHGPUPrewarmDefer BTBHGPUPrewarmDefer;
+/* Begins the calling thread's threaded prewarm when the switch asks for one; NULL otherwise (nothing changes). */
+BTBHGPUPrewarmDefer *btbh_gpu_prewarm_defer_begin(SDL_GPUDevice *device);
+/* The join (above), then ends the scope and stops the workers. False with `message` set when a queued creation failed
+   (a NULL scope: true). Prints the call's line (BTBH_GPU_DIAG_PREWARM_THREADS: ...). */
+bool btbh_gpu_prewarm_defer_end(BTBHGPUPrewarmDefer *defer, char *message, size_t message_capacity);
+/* The join without ending the scope (FSR 3's pipelines, which it checks at once); false when a creation failed. A
+   failed job whose slot lies in [handled, handled + handled_bytes) is the caller's to handle; any other failure is
+   kept for btbh_gpu_prewarm_defer_end, which then fails the prewarm with it. */
+bool btbh_gpu_prewarm_defer_join(
+    const void *handled,
+    size_t handled_bytes,
+    char *message,
+    size_t message_capacity
+);
+/* Whether this thread's prewarm queues its pipelines now. */
+bool btbh_gpu_prewarm_deferring(void);
+/* What to write into `slot`: while deferring, the queued job's marker (the info is copied: its arrays, the shaders'
+   handles; the shaders must stay alive until the join: btbh_gpu_prewarm_release_shader); else
+   btbh_gpu_create_graphics_pipeline_at's pipeline, made now. NULL: not made (SDL's error set on this thread). */
+SDL_GPUGraphicsPipeline *btbh_gpu_prewarm_graphics_pipeline_at(
+    SDL_GPUDevice *device,
+    const SDL_GPUGraphicsPipelineCreateInfo *info,
+    SDL_GPUGraphicsPipeline **slot,
+    const char *function
+);
+/* The same for a compute pipeline (its code copied while deferring). */
+SDL_GPUComputePipeline *btbh_gpu_prewarm_compute_pipeline_from(
+    SDL_GPUDevice *device,
+    const SDL_GPUComputePipelineCreateInfo *info,
+    const char *path,
+    uint64_t load_started_ticks,
+    SDL_GPUComputePipeline **slot,
+    const char *function
+);
+/* SDL_ReleaseGPUShader, or while deferring at the join (after the queued pipelines that use it). */
+void btbh_gpu_prewarm_release_shader(SDL_GPUDevice *device, SDL_GPUShader *shader);
+/* The error a slot's queued creation failed with at the last join (FSR 3's message), or NULL. */
+const char *btbh_gpu_prewarm_slot_error(const void *slot);
+#define btbh_gpu_prewarm_graphics_pipeline(device, info, slot) \
+    btbh_gpu_prewarm_graphics_pipeline_at((device), (info), (slot), __func__)
+void btbh_gpu_release_graphics_pipeline_at(SDL_GPUDevice *device, SDL_GPUGraphicsPipeline *pipeline);
+void btbh_gpu_release_compute_pipeline_at(SDL_GPUDevice *device, SDL_GPUComputePipeline *pipeline);
+#define SDL_ReleaseGPUGraphicsPipeline(device, pipeline) btbh_gpu_release_graphics_pipeline_at((device), (pipeline))
+#define SDL_ReleaseGPUComputePipeline(device, pipeline) btbh_gpu_release_compute_pipeline_at((device), (pipeline))
+
+/* Round 10's pipeline cache, BTBH_GPU_DIAG_PIPELINE_CACHE=<file> (read when a device is made; unset or empty: nothing
+   changes). It takes an SDL built with patches/sdl-vk-pipeline-cache.patch (Vulkan): the device is made with the file's
+   data as its VkPipelineCache's initial data (the patch's creation properties, which an unpatched SDL ignores), the
+   load's result is printed once, and the cache's data is written back to the file (atomically: a temporary file, then
+   renamed) at a prewarm's end when the prewarms made pipelines since the last save (throttled, below), and at the
+   device's shutdown. An unpatched SDL (no hook in the device's properties) or another backend says so once and saves
+   nothing. btbh_gpu_device_create calls _open (before SDL_CreateGPUDeviceWithProperties: it adds the properties) and
+   _opened (after); btbh_gpu_device_shutdown calls _close. */
+void btbh_gpu_pipeline_cache_open(SDL_PropertiesID properties);
+void btbh_gpu_pipeline_cache_opened(SDL_GPUDevice *device);
+void btbh_gpu_pipeline_cache_close(SDL_GPUDevice *device);
+/* A prewarm's end (btbh_gpu_prewarm_count_end, the outermost scope): saves when pipelines were made since the last
+   save and (this call made none, or none was saved yet, or 2 s passed since the last save). */
+void btbh_gpu_pipeline_cache_prewarm_end(SDL_GPUDevice *device, uint32_t pipelines_made);
+/* Test-only (btbh_gpu_prewarm_r10_smoke): the cache's state for the device that has it. */
+typedef struct BTBHGPUPipelineCacheTestState {
+    bool requested;      /* the switch was set when the device was made */
+    bool hooked;         /* its SDL has the patch's hook */
+    const char *verdict; /* the renderer's own verdict on the file (no file, or rejected by it), NULL when it passed */
+    uint32_t saves;      /* files written by the process so far */
+} BTBHGPUPipelineCacheTestState;
+void btbh_gpu_pipeline_cache_test_state(BTBHGPUPipelineCacheTestState *state);
+
 #endif

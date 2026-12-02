@@ -102,6 +102,8 @@ static SDL_GPUComputePipeline *btbh_gpu_fsr3_create_pipeline(
     const char *shader_reference_path,
     BTBHGPUShaderFormat shader_format,
     const BTBHGPUFSR3PipelineSpec *spec,
+    /* Round 10 (diagnostic): where it goes, for a threaded prewarm's queue (btbh_gpu_internal.h). */
+    SDL_GPUComputePipeline **slot,
     char *message,
     size_t message_capacity
 ) {
@@ -146,8 +148,9 @@ static SDL_GPUComputePipeline *btbh_gpu_fsr3_create_pipeline(
     info.threadcount_x = spec->threads_x;
     info.threadcount_y = spec->threads_y;
     info.threadcount_z = 1u;
+    /* (Round 10, diagnostic: queued in a threaded prewarm, its code copied; made now otherwise.) */
     SDL_GPUComputePipeline *pipeline =
-        btbh_gpu_create_compute_pipeline_from(device, &info, path, load_started_ticks, NULL);
+        btbh_gpu_prewarm_compute_pipeline_from(device, &info, path, load_started_ticks, slot, NULL);
     SDL_free(bytes);
     if (pipeline == NULL) {
         btbh_gpu_fsr3_message(message, message_capacity, spec->name, SDL_GetError());
@@ -551,6 +554,7 @@ bool btbh_gpu_fsr3_prepare(
                 shader_reference_path,
                 shader_format,
                 &btbh_gpu_fsr3_pipeline_specs[index],
+                &runtime->pipelines[index],
                 message,
                 message_capacity
             );
@@ -558,6 +562,33 @@ bool btbh_gpu_fsr3_prepare(
                 for (uint32_t created = 0u; created < index; ++created) {
                     SDL_ReleaseGPUComputePipeline(device, runtime->pipelines[created]);
                     runtime->pipelines[created] = NULL;
+                }
+                runtime->unavailable = true;
+                return false;
+            }
+        }
+        if (btbh_gpu_prewarm_deferring()) {
+            /* Round 10 (diagnostic, a threaded prewarm): the queued ones made now (with what was queued before them)
+               and checked as single-threaded would have: the first failed one releases those before it. A failure
+               of a job queued before them stays the prewarm's. */
+            char joined[256];
+            (void)btbh_gpu_prewarm_defer_join(runtime->pipelines, sizeof(runtime->pipelines), joined, sizeof(joined));
+            for (uint32_t index = 0u; index < BTBH_GPU_FSR3_PIPELINE_COUNT; ++index) {
+                if (runtime->pipelines[index] != NULL) {
+                    continue;
+                }
+                const char *error = btbh_gpu_prewarm_slot_error(&runtime->pipelines[index]);
+                btbh_gpu_fsr3_message(
+                    message,
+                    message_capacity,
+                    btbh_gpu_fsr3_pipeline_specs[index].name,
+                    error != NULL ? error : "not made (a pipeline queued before it failed)"
+                );
+                for (uint32_t created = 0u; created < BTBH_GPU_FSR3_PIPELINE_COUNT; ++created) {
+                    if (runtime->pipelines[created] != NULL) {
+                        SDL_ReleaseGPUComputePipeline(device, runtime->pipelines[created]);
+                        runtime->pipelines[created] = NULL;
+                    }
                 }
                 runtime->unavailable = true;
                 return false;

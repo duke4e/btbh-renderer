@@ -61,3 +61,8 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+###############################################################################
+# Round 10 (diagnostic): patches for external/SDL apply to LF sources; kept byte for byte.
+###############################################################################
+patches/*.patch -text
