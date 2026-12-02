@@ -777,7 +777,8 @@ static bool btbh_gpu_read_file(
 }
 
 /* The whole file into a malloc'd buffer: false when it can't be opened (SDL's error set), is empty, too big for memory
-   or not read whole. (A decode worker's read too: btbh_gpu_decode_run.) */
+   or not read whole. (The calling thread's read of a model's image too, btbh_gpu_decode_begin; a worker reads the same
+   way in two parts, btbh_gpu_decode_head and btbh_gpu_decode_rest.) */
 static bool btbh_gpu_read_file_inline(
     const char *path,
     uint8_t **bytes,
@@ -2401,8 +2402,9 @@ static void btbh_gpu_decode_note_peak(const BTBHGPUDecodeSet *set) {
     btbh_gpu_decode_pool.stats.peak_bytes = SDL_max(btbh_gpu_decode_pool.stats.peak_bytes, taken);
 }
 
-/* A file's head, what a worker reads before it reserves: enough for stb_image's header of every format it reads (a
-   JPEG's frame header comes after its APP segments; one whose segments pass this goes to the calling thread). */
+/* A file's head, what a worker reads before it reserves: enough for stb_image's header of every format it reads. An
+   image whose header lies past it (a JPEG's frame header after large EXIF, XMP or ICC segments; a PNG's IDAT after
+   large metadata chunks) goes to the calling thread: never decoded ahead. */
 #define BTBH_GPU_DECODE_HEAD_BYTES (64u * 1024u)
 /* stb_image's decoder state and tables beside its buffers (the JPEG decoder's ~18 KiB, GIF's ~35 KiB). */
 #define BTBH_GPU_DECODE_FIXED_BYTES (64u * 1024u)
@@ -2431,34 +2433,68 @@ static int btbh_gpu_decode_jpeg_frame(const uint8_t *head, size_t length) {
     return -1;
 }
 
+static const uint8_t btbh_gpu_decode_png_signature[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+
+/* Whether stb_image's PNG header scan stays inside this head and away from its shared state: it walks the chunks until
+   IDAT or tRNS (stb 2.30's stbi__parse_png_file with STBI__SCAN_header), and on a critical chunk it doesn't know it
+   writes the chunk's name into a static that isn't thread-local (invalid_chunk). So a worker calls it only when the
+   head reaches IDAT, tRNS or IEND through chunks stb knows, or ancillary ones it skips; else the image is the calling
+   thread's (as one whose header lies past the head). */
+static bool btbh_gpu_decode_png_scannable(const uint8_t *head, size_t length) {
+    size_t at = 8u;
+    while (length >= 8u && at <= length - 8u) {
+        const uint32_t chunk = ((uint32_t)head[at] << 24) | ((uint32_t)head[at + 1u] << 16) |
+            ((uint32_t)head[at + 2u] << 8) | (uint32_t)head[at + 3u];
+        const uint8_t *type = head + at + 4u;
+        if (memcmp(type, "IDAT", 4u) == 0 || memcmp(type, "tRNS", 4u) == 0 || memcmp(type, "IEND", 4u) == 0) {
+            return true;
+        }
+        const bool known = memcmp(type, "IHDR", 4u) == 0 || memcmp(type, "PLTE", 4u) == 0 ||
+            memcmp(type, "CgBI", 4u) == 0;
+        /* (Ancillary: the type's first letter lower case, bit 29 of the type set, which stb skips.) */
+        if (!known && (type[0] & 0x20u) == 0u) {
+            return false;
+        }
+        if ((uint64_t)chunk + 12u > (uint64_t)(length - at)) {
+            return false;
+        }
+        at += (size_t)chunk + 12u;
+    }
+    return false;
+}
+
 /* stb_image 2.30's memory for one decode to RGBA8 (req_comp 4), the output included, in quarters of the output's
-   w x h x 4 bytes: what it allocates, read from its code (external/raylib/src/external/stb_image.h; not measured):
+   w x h x 4 bytes: what it allocates, read from its code (external/raylib/src/external/stb_image.h) and measured
+   (btbh_gpu_stb_decode_test counts its allocations against the need) -- 2.25x to 7.25x:
    - JPEG, baseline or extended (SOF0, SOF1): a plane a component (raw_data, padded to whole MCUs) beside the output:
      1.375x (4:2:0), 1.75x (4:4:4), 2x (4 components): 9 (2.25x).
    - JPEG, progressive (SOF2), or no frame header in the head: those planes and 2 bytes a coefficient (raw_coeff):
      2.125x (4:2:0), 3.25x (4:4:4), 4x (4 components): 17.
    - PNG of 8 bits or fewer: the zlib-expanded rows (a->expanded) and the image (a->out) at once, then the conversion
-     to 4 channels: RGBA 2x, RGB 1.75x, grey, grey and alpha, palette 1.25x-1.5x: 9; interlaced, the largest pass's rows
-     beside the final image (2.5x): 11.
-   - PNG of 16 bits: the same at 2 bytes a sample, then the conversion to 8 bits: 4x: 17; interlaced 5x: 21. (A head
-     whose IHDR isn't the first chunk, Apple's CgBI: 21.)
+     to 4 channels: RGBA 2x, RGB 1.75x, grey, grey and alpha, palette 1.25x-1.5x: 9.
+   - PNG of 16 bits: the same at 2 bytes a sample, then the conversion to 8 bits: 4x: 17.
+   - Interlaced PNG: stb sizes the zlib output for one filter byte a row of the whole image, but the 7 passes have
+     about 15h/8 rows, so the inflate overflows it and stbi__zexpand doubles the buffer, which stays beside the final
+     image and each pass's own rows (the last pass w x h/2) through the de-interlacing: 8 bits RGBA 3.5x (RGB 3x): 15;
+     16 bits RGBA 7x (RGB 6x): 29. (A head whose IHDR isn't the first chunk, Apple's CgBI: 29.)
    - Radiance HDR: the float image (16 bytes a pixel) beside its 8-bit conversion, 5x: 21.
    - Any other (GIF 2.25x, PSD of 16 bits 3x, PNM of 16 bits 3.5x, TGA 1.75x, BMP and PIC 1x): 17.
-   Sets *png for a PNG: its IDAT stream is copied whole (btbh_gpu_decode_need). */
+   Not covered: a PNG whose zlib stream runs on past the image's bytes (trailing data, which stb accepts) doubles the
+   same buffer without interlacing (8 bits up to 3x, 16 bits up to 6x). Sets *png for a PNG: its IDAT stream is copied
+   whole (btbh_gpu_decode_need). */
 static uint64_t btbh_gpu_decode_quarters(const uint8_t *head, size_t length, bool *png) {
-    static const uint8_t png_signature[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
     *png = false;
     if (length >= 3u && head[0] == 0xFFu && head[1] == 0xD8u && head[2] == 0xFFu) {
         return btbh_gpu_decode_jpeg_frame(head, length) == 0 ? 9u : 17u;
     }
-    if (length >= 8u && memcmp(head, png_signature, 8u) == 0) {
+    if (length >= 8u && memcmp(head, btbh_gpu_decode_png_signature, 8u) == 0) {
         *png = true;
         if (length < 29u || memcmp(head + 12u, "IHDR", 4u) != 0) {
-            return 21u;
+            return 29u;
         }
         const bool wide = head[24] > 8u;
         const bool interlaced = head[28] != 0u;
-        return wide ? (interlaced ? 21u : 17u) : (interlaced ? 11u : 9u);
+        return wide ? (interlaced ? 29u : 17u) : (interlaced ? 15u : 9u);
     }
     if (stbi_is_hdr_from_memory(head, (int)length)) {
         return 21u;
@@ -2467,18 +2503,21 @@ static uint64_t btbh_gpu_decode_quarters(const uint8_t *head, size_t length, boo
 }
 
 /* The bytes one read and decode of an image needs while it runs, from its head (its first bytes, or all of it; 0:
-   stb_image can't read its header, or its size is out of range): the output and stb's working memory
-   (btbh_gpu_decode_quarters); an edge term for stb's padded planes (up to 15 pixels a side, 4 components, 3 bytes
-   each with progressive coefficients), its row and line buffers and PNG's filter bytes, 192 bytes a pixel of width and
-   height; a PNG's IDAT stream, copied into a buffer that grows by doubling (3x its encoded bytes at most while it
-   grows); the encoded file when the run reads one (`file`; an embedded image's bytes are the model's); and stb's fixed
-   state. */
+   stb_image can't read its header from the head, or must not on a worker (btbh_gpu_decode_png_scannable), or its
+   size is out of range): the output and stb's working memory (btbh_gpu_decode_quarters); an edge term, 448 bytes a
+   pixel of width and height (and 32 more of each): a JPEG's planes padded to whole MCUs (up to 31 pixels a side at 4x4
+   sampling, 4 components, 3 bytes each with progressive coefficients: 384), and the row and line buffers (PNG's two
+   filter rows of up to 8 bytes a pixel, JPEG's lines, HDR's scanline); a PNG's IDAT stream, copied into a buffer that
+   grows by doubling (3x its encoded bytes at most while it grows); the encoded file when the run reads one (`file`; an
+   embedded image's bytes are the model's); and stb's fixed state. */
 static uint64_t btbh_gpu_decode_need(const uint8_t *head, size_t length, uint64_t encoded_size, bool file) {
     int width = 0;
     int height = 0;
     int channels = 0;
     if (head == NULL || length == 0u || length > (size_t)INT_MAX || encoded_size == 0u ||
         encoded_size > (uint64_t)INT_MAX ||
+        (length >= 8u && memcmp(head, btbh_gpu_decode_png_signature, 8u) == 0 &&
+            !btbh_gpu_decode_png_scannable(head, length)) ||
         !stbi_info_from_memory(head, (int)length, &width, &height, &channels) || width <= 0 || height <= 0) {
         return 0u;
     }
@@ -2487,7 +2526,7 @@ static uint64_t btbh_gpu_decode_need(const uint8_t *head, size_t length, uint64_
     /* (Clamped to stb's own STBI_MAX_DIMENSIONS, which HDR's and PSD's info don't check: no wrap below.) */
     const uint64_t w = SDL_min((uint64_t)width, (uint64_t)1u << 24);
     const uint64_t h = SDL_min((uint64_t)height, (uint64_t)1u << 24);
-    return w * h * quarters + 192u * (w + h + 16u) + (png ? 3u * encoded_size : 0u) + (file ? encoded_size : 0u) +
+    return w * h * quarters + 448u * (w + h + 32u) + (png ? 3u * encoded_size : 0u) + (file ? encoded_size : 0u) +
         BTBH_GPU_DECODE_FIXED_BYTES;
 }
 

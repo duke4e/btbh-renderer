@@ -17,6 +17,12 @@
  * JPEGs were compared than --expect-files N and --expect-embedded M ask. A real game's JPEGs, then, on the machine
  * whose decode is to be proven (v2's: 18 files and 1 embedded):
  *     btbh_gpu_stb_decode_test --expect-files 18 --expect-embedded 1 <Be-The-Bullet-Hell>/v2/assets
+ *
+ * stb's memory (since the third review): the generic copy counts its allocations (a realloc as the old and the new
+ * block at once), and every image it decodes, the fixtures, Fixtures/interlaced-rgba8.png, -rgba16.png and -rgb8.png
+ * (Adam7, flat colour so that they compress well: the worst case for the decode workers' reservation) and every folder
+ * JPEG, must allocate at most the need a decode worker reserves for it (btbh_gpu_decode_test_need, without the file);
+ * and a PNG whose 64 KiB head ends inside a big tEXt chunk, or with an unknown critical chunk, is the calling thread's.
  * No GPU. */
 #undef NDEBUG
 
@@ -34,7 +40,60 @@
 #include <sys/stat.h>
 #endif
 
-/* stb_image's generic C path: a copy of its own, static, beside the renderer's. */
+/* The generic copy's allocations, counted: what it holds now, the most it held (a realloc as the old and the new block
+   at once, as while it copies). A size header before each block. (One thread.) */
+static uint64_t counted_now;
+static uint64_t counted_peak;
+#define COUNTED_HEADER 16u
+
+static void counted_note(uint64_t extra) {
+    counted_peak = counted_now + extra > counted_peak ? counted_now + extra : counted_peak;
+}
+
+static void *counted_malloc(size_t size) {
+    unsigned char *block = (unsigned char *)malloc(size + COUNTED_HEADER);
+    if (block == NULL) {
+        return NULL;
+    }
+    memcpy(block, &size, sizeof(size));
+    counted_now += size;
+    counted_note(0u);
+    return block + COUNTED_HEADER;
+}
+
+static void counted_free(void *pointer) {
+    if (pointer == NULL) {
+        return;
+    }
+    unsigned char *block = (unsigned char *)pointer - COUNTED_HEADER;
+    size_t size = 0u;
+    memcpy(&size, block, sizeof(size));
+    counted_now -= size;
+    free(block);
+}
+
+static void *counted_realloc(void *pointer, size_t size) {
+    if (pointer == NULL) {
+        return counted_malloc(size);
+    }
+    unsigned char *block = (unsigned char *)pointer - COUNTED_HEADER;
+    size_t old = 0u;
+    memcpy(&old, block, sizeof(old));
+    counted_note(size);
+    unsigned char *grown = (unsigned char *)realloc(block, size + COUNTED_HEADER);
+    if (grown == NULL) {
+        return NULL;
+    }
+    memcpy(grown, &size, sizeof(size));
+    counted_now = counted_now - old + size;
+    counted_note(0u);
+    return grown + COUNTED_HEADER;
+}
+
+/* stb_image's generic C path: a copy of its own, static, beside the renderer's, its allocations counted. */
+#define STBI_MALLOC(size) counted_malloc(size)
+#define STBI_REALLOC(pointer, size) counted_realloc(pointer, size)
+#define STBI_FREE(pointer) counted_free(pointer)
 #define STBI_NO_STDIO
 #define STBI_NO_SIMD
 #define STB_IMAGE_STATIC
@@ -89,6 +148,15 @@ typedef struct FolderCounts {
     uint64_t encoded_bytes;   /* the JPEG files' */
 } FolderCounts;
 
+/* stb's allocations against the decode workers' need, over every image decoded. */
+typedef struct MemoryCheck {
+    uint32_t weighed;         /* decodes weighed (a need the workers would reserve) */
+    uint32_t over;            /* of those, more allocated than the need */
+    double most_of_need;      /* the largest peak / need */
+    double most_of_output;    /* the largest peak / the RGBA8 output */
+} MemoryCheck;
+static MemoryCheck memory_check;
+
 static bool ends_with(const char *name, const char *suffix) {
     const size_t length = strlen(name);
     const size_t suffix_length = strlen(suffix);
@@ -107,7 +175,26 @@ static int compare_one(const uint8_t *encoded, size_t size, const char *what, ui
     int generic_width = 0;
     int generic_height = 0;
     int channels = 0;
+    const uint64_t before = counted_now;
+    counted_peak = counted_now;
     stbi_uc *generic = stbi_load_from_memory(encoded, (int)size, &generic_width, &generic_height, &channels, 4);
+    const uint64_t peak = counted_peak - before;
+    if (generic != NULL) {
+        /* (What a decode worker would reserve for it: 0 when it leaves it to the calling thread.) */
+        const uint64_t need = btbh_gpu_decode_test_need(encoded, size, false);
+        if (need > 0u) {
+            const double output = (double)generic_width * (double)generic_height * 4.0;
+            memory_check.weighed += 1u;
+            memory_check.most_of_need = SDL_max(memory_check.most_of_need, (double)peak / (double)need);
+            memory_check.most_of_output = SDL_max(memory_check.most_of_output, (double)peak / output);
+            if (peak > need) {
+                printf("OVER THE NEED %s %dx%d: stb allocated %llu bytes at most (%.2fx the output), the need is %llu\n",
+                    what, generic_width, generic_height, (unsigned long long)peak, (double)peak / output,
+                    (unsigned long long)need);
+                memory_check.over += 1u;
+            }
+        }
+    }
     int result = 0;
     if (!renderer_ok && generic == NULL) {
         result = 0;
@@ -212,18 +299,24 @@ typedef struct Walk {
 
 static void walk(const char *folder, FolderCounts *counts);
 
-/* An entry's kind, not following links: 'd' a folder, 'f' a file, 'l' a link (or a Windows junction: not walked, so a
-   tree's links can't count its JPEGs twice or loop), 'o' anything else, 0 when it can't be looked at. */
+/* An entry's kind, not following links: 'd' a folder, 'f' a file, 'l' a link (on Windows a folder that is a reparse
+   point: a junction or a link; not walked, so a tree's links can't count its JPEGs twice or loop; a file that is one, a
+   OneDrive placeholder or a deduplicated file, is a file), 'o' anything else, 0 when it can't be looked at. On Windows
+   SDL's UTF-8 path is made UTF-16 first (any name). */
 static char entry_kind(const char *path) {
 #if defined(_WIN32)
-    const DWORD attributes = GetFileAttributesA(path);
+    wchar_t wide[PATH_CAPACITY];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, (int)PATH_CAPACITY) == 0) {
+        return 0;
+    }
+    const DWORD attributes = GetFileAttributesW(wide);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         return 0;
     }
-    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
-        return 'l';
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u ? 'l' : 'd';
     }
-    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u ? 'd' : 'f';
+    return 'f';
 #else
     struct stat info;
     if (lstat(path, &info) != 0) {
@@ -339,6 +432,12 @@ static int check_folders(int argc, char **argv) {
         (double)counts.pixels / 1000000.0, btbh_gpu_texture_decode_simd(), (unsigned)counts.differ,
         (unsigned)counts.refused, (unsigned)counts.unreadable, (unsigned)counts.links);
     int result = counts.differ == 0u && counts.unreadable == 0u ? 0 : 1;
+    printf("stb's allocations: %u decodes weighed, %u over the need; at most %.3f of the need, %.3fx the output\n",
+        (unsigned)memory_check.weighed, (unsigned)memory_check.over, memory_check.most_of_need,
+        memory_check.most_of_output);
+    if (memory_check.over != 0u) {
+        result = 1;
+    }
     if (counts.files + counts.embedded == 0u) {
         printf("nothing compared: no JPEG under the folders given\n");
         result = 1;
@@ -349,6 +448,22 @@ static int check_folders(int argc, char **argv) {
         result = 1;
     }
     return result;
+}
+
+/* `png` with a chunk of `type` and `length` zero bytes after its IHDR (stb reads no CRC). The caller frees it. */
+static uint8_t *png_with_chunk(const uint8_t *png, size_t size, const char *type, uint32_t length, size_t *out_size) {
+    const size_t after_ihdr = 8u + 25u;
+    *out_size = size + 12u + length;
+    uint8_t *out = (uint8_t *)calloc(1u, *out_size);
+    assert(out != NULL && size > after_ihdr);
+    memcpy(out, png, after_ihdr);
+    out[after_ihdr] = (uint8_t)(length >> 24);
+    out[after_ihdr + 1u] = (uint8_t)(length >> 16);
+    out[after_ihdr + 2u] = (uint8_t)(length >> 8);
+    out[after_ihdr + 3u] = (uint8_t)length;
+    memcpy(out + after_ihdr + 4u, type, 4u);
+    memcpy(out + after_ihdr + 12u + length, png + after_ihdr, size - after_ihdr);
+    return out;
 }
 
 int main(int argc, char **argv) {
@@ -403,7 +518,63 @@ int main(int argc, char **argv) {
 #endif
     stbi_image_free(generic);
     free(renderer);
+    /* stb's allocations against the need: the JPEG fixture and the interlaced PNGs (both decodes the same bytes too). */
+    uint64_t fixture_pixels = 0u;
+    assert(compare_one(encoded, size, "decode-check.jpg", &fixture_pixels) == 1);
     SDL_free(encoded);
+    static const char *const interlaced[3] = { "interlaced-rgba8.png", "interlaced-rgba16.png", "interlaced-rgb8.png" };
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        char path[PATH_CAPACITY];
+        (void)snprintf(path, sizeof(path), "%s/%s", BTBH_GPU_FIXTURE_DIR, interlaced[index]);
+        size_t png_size = 0u;
+        uint8_t *png = (uint8_t *)SDL_LoadFile(path, &png_size);
+        if (png == NULL) {
+            fprintf(stderr, "%s: %s\n", interlaced[index], SDL_GetError());
+            return 1;
+        }
+        const uint32_t over = memory_check.over;
+        counted_peak = counted_now;
+        const int compared = compare_one(png, png_size, interlaced[index], &fixture_pixels);
+        int w = 0;
+        int h = 0;
+        int c = 0;
+        assert(stbi_info_from_memory(png, (int)png_size, &w, &h, &c));
+        printf("%s %dx%d: both decodes the same: %s; stb allocated %.3fx the output, the need %.3fx\n",
+            interlaced[index], w, h, compared == 1 ? "yes" : "no", (double)counted_peak / ((double)w * h * 4.0),
+            (double)btbh_gpu_decode_test_need(png, png_size, false) / ((double)w * h * 4.0));
+        SDL_free(png);
+        if (compared != 1 || memory_check.over != over) {
+            fprintf(stderr, "%s: the decodes differ or stb allocated more than the need\n", interlaced[index]);
+            return 1;
+        }
+    }
+    {
+        /* The PNG head walk (the third review's N2): stb's PNG header scan walks the chunks to IDAT or tRNS and writes a
+           shared static on a critical chunk it doesn't know, so a decode worker sizes a PNG only when its head reaches
+           IDAT through chunks stb knows or skips; else the image is the calling thread's (need 0). */
+        char path[PATH_CAPACITY];
+        (void)snprintf(path, sizeof(path), "%s/interlaced-rgb8.png", BTBH_GPU_FIXTURE_DIR);
+        size_t png_size = 0u;
+        uint8_t *png = (uint8_t *)SDL_LoadFile(path, &png_size);
+        assert(png != NULL);
+        size_t text_size = 0u;
+        uint8_t *text = png_with_chunk(png, png_size, "tEXt", 70000u, &text_size);
+        size_t unknown_size = 0u;
+        uint8_t *unknown = png_with_chunk(png, png_size, "ABCD", 4u, &unknown_size);
+        const uint64_t head_need = btbh_gpu_decode_test_need(text, 64u * 1024u, false);
+        const uint64_t whole_need = btbh_gpu_decode_test_need(text, text_size, false);
+        const uint64_t unknown_need = btbh_gpu_decode_test_need(unknown, unknown_size, false);
+        printf("PNG heads: a 70,000-byte tEXt before IDAT, its 64 KiB head: need %llu (the calling thread's), the whole "
+               "file: need %llu; an unknown critical chunk: need %llu (the calling thread's)\n",
+            (unsigned long long)head_need, (unsigned long long)whole_need, (unsigned long long)unknown_need);
+        free(text);
+        free(unknown);
+        SDL_free(png);
+        if (head_need != 0u || whole_need == 0u || unknown_need != 0u) {
+            fprintf(stderr, "the PNG head walk: a worker would scan a head stb must not\n");
+            return 1;
+        }
+    }
     const int folders = check_folders(argc, argv);
     if (folders == 2) {
         return 2;

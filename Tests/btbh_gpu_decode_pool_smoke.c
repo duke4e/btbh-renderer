@@ -649,20 +649,20 @@ static void compare_runs(const char *label, const RunDigest *base, const RunDige
     }
 }
 
-/* big.gltf into a fresh window: its slots read back into run, then the model destroyed. */
-static void load_big(BTBHGPUDevice *device, const char *label, RunDigest *run) {
+/* A smoke folder's model into a fresh window: its slots read back into run, then the model destroyed. `materials`: its
+   materials and the loader's default one. */
+static void load_digest(BTBHGPUDevice *device, const char *file, uint32_t materials, const char *label, RunDigest *run) {
     memset(run, 0, sizeof(*run));
     BTBHGPUWindow *window = open_window(device);
     const uint32_t baseline = texture_count(window);
     char path[PATH_CAPACITY];
-    smoke_path(path, "big.gltf");
+    smoke_path(path, file);
     BTBHGPUModelReport report;
     memset(&report, 0, sizeof(report));
     BTBHGPUModel *model = btbh_gpu_window_model_load_ex(window, path, 0u, &report);
-    CHECK(model != NULL, "%s: big.gltf failed: %s", label, report.message);
+    CHECK(model != NULL, "%s: %s failed: %s", label, file, report.message);
     if (model != NULL) {
-        /* (Its 18 and the loader's default material.) */
-        CHECK(model->material_count == BIG_IMAGES + 1u, "%s: %u materials", label, model->material_count);
+        CHECK(model->material_count == materials, "%s: %u materials", label, model->material_count);
         for (uint32_t slot = 0u; slot < model->material_count; ++slot) {
             BTBHGPUModelMaterialInfo info;
             assert(btbh_gpu_model_material_info(model, slot, &info) == BTBH_GPU_OK);
@@ -690,7 +690,7 @@ static void run_bound(BTBHGPUDevice *device) {
     static RunDigest run;
     btbh_gpu_decode_test_set_threads(0u);
     btbh_gpu_decode_test_set_ahead_bytes(0u);
-    load_big(device, "big.gltf inline", &base);
+    load_digest(device, "big.gltf", BIG_IMAGES + 1u, "big.gltf inline", &base);
     CHECK(base.slot_count == (BIG_IMAGES + 1u) * 4u, "big.gltf inline: %u slots", base.slot_count);
     typedef struct BoundConfig {
         const char *label;
@@ -710,7 +710,7 @@ static void run_bound(BTBHGPUDevice *device) {
         btbh_gpu_decode_test_set_ahead_bytes(config->ahead);
         BTBHGPUDecodeTestStats before;
         btbh_gpu_decode_test_stats(&before);
-        load_big(device, config->label, &run);
+        load_digest(device, "big.gltf", BIG_IMAGES + 1u, config->label, &run);
         BTBHGPUDecodeTestStats after;
         btbh_gpu_decode_test_stats(&after);
         compare_runs(config->label, &base, &run);
@@ -740,6 +740,46 @@ static void run_bound(BTBHGPUDevice *device) {
         }
     }
     btbh_gpu_decode_test_set_ahead_bytes(0u);
+}
+
+/* Interlaced PNGs (the third review): the fixtures' Adam7 images, 8 bits RGBA, 16 bits RGBA and 8 bits RGB, as a
+   model's albedo, normal and emission, read and decoded by 2 workers (their needs from the IHDR's interlace and depth),
+   every level the inline load's. (btbh_gpu_stb_decode_test weighs stb's allocations for them against the need.) */
+static void run_interlaced(BTBHGPUDevice *device) {
+    static const char *const names[3] = { "interlaced-rgba8.png", "interlaced-rgba16.png", "interlaced-rgb8.png" };
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        char from[PATH_CAPACITY];
+        (void)snprintf(from, sizeof(from), "%s/%s", BTBH_GPU_SMOKE_FIXTURE_DIR, names[index]);
+        copy_file(from, names[index]);
+    }
+    write_model("interlaced.gltf",
+        "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}, \"normalTexture\": {\"index\": 1}, "
+        "\"emissiveTexture\": {\"index\": 2}, \"emissiveFactor\": [1, 1, 1]}",
+        "{\"source\": 0}, {\"source\": 1}, {\"source\": 2}",
+        "{\"uri\": \"interlaced-rgba8.png\"}, {\"uri\": \"interlaced-rgba16.png\"}, {\"uri\": \"interlaced-rgb8.png\"}",
+        NULL, NULL);
+    static RunDigest base;
+    static RunDigest run;
+    btbh_gpu_decode_test_set_threads(0u);
+    btbh_gpu_decode_test_set_ahead_bytes(0u);
+    load_digest(device, "interlaced.gltf", 2u, "interlaced.gltf inline", &base);
+    btbh_gpu_decode_test_set_threads(2u);
+    BTBHGPUDecodeTestStats before;
+    btbh_gpu_decode_test_stats(&before);
+    load_digest(device, "interlaced.gltf", 2u, "interlaced.gltf, 2 workers", &run);
+    BTBHGPUDecodeTestStats after;
+    btbh_gpu_decode_test_stats(&after);
+    compare_runs("interlaced.gltf, 2 workers", &base, &run);
+    uint32_t textures = 0u;
+    for (uint32_t index = 0u; index < base.slot_count; ++index) {
+        textures += base.slots[index].same_as == -1 ? 1u : 0u;
+    }
+    CHECK(base.slot_count == 8u && textures == 3u, "interlaced.gltf: %u textures in %u slots, 3 expected", textures,
+        base.slot_count);
+    printf("DECODE_SMOKE interlaced.gltf, 2 workers: %llu jobs, %llu on the workers, %llu on the calling thread, the "
+           "textures the inline load's\n", (unsigned long long)(after.jobs - before.jobs),
+        (unsigned long long)(after.on_workers - before.on_workers),
+        (unsigned long long)(after.on_caller - before.on_caller));
 }
 
 /* A failed load's leftovers (the delta review's F2): fail_early.gltf's first albedo isn't there, its 16 others are the
@@ -1024,6 +1064,7 @@ static int run_smoke(void) {
     btbh_gpu_load_log_test_set_level(0u);
     run_bound(device);
     run_fail_early(device);
+    run_interlaced(device);
 
     btbh_gpu_decode_test_set_threads(2u);
     btbh_gpu_load_log_test_set_level(0u);

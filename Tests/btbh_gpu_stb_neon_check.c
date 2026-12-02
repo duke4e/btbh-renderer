@@ -87,6 +87,10 @@ unsigned char *btbh_stb_check_generic(const unsigned char *encoded, int size, in
 /* (fopen, as on every other platform.) */
 #define _CRT_SECURE_NO_WARNINGS
 #endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+/* (lstat and S_ISLNK are POSIX.1-2008's: glibc declares them under -std=c11 only when asked; bionic and macOS always.) */
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -330,8 +334,10 @@ static void check_entry(const char *folder, const char *name, Counts *counts) {
         counts->unreadable += 1u;
         return;
     }
-    link = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u;
+    /* (A folder that is a reparse point is a junction or a link; a file that is one, a OneDrive placeholder or a
+       deduplicated file, is read.) */
     directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    link = directory && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u;
 #else
     struct stat info;
     if (lstat(path, &info) != 0) {

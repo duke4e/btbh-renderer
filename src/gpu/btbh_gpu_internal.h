@@ -1872,18 +1872,22 @@ uint32_t btbh_gpu_unpresented_submit_count(void);
    The bound (since the 0.27.0 reviews): a load's decoded pixels held and its reads and decodes in flight stay within
    BTBH_GPU_DECODE_AHEAD_BYTES as far as the workers go. A run in flight counts its need (btbh_gpu_texture.c's
    btbh_gpu_decode_need): the RGBA8 output and stb_image's working memory beside it, by format from the image's header
-   (2.25x the output for a baseline JPEG and a PNG of 8 bits, 2.75x interlaced; 4.25x for a progressive JPEG, a PNG of
-   16 bits and the other formats; 5.25x for an interlaced PNG of 16 bits and HDR: stb 2.30's allocations as read from
-   its code), its padded planes and row buffers, a PNG's IDAT copy, the encoded file and stb's fixed state. A worker
-   reads a file's head first (64 KiB: the header), sizes the run, and reserves it under the lock before it reads the
-   rest: a run that wouldn't fit beside what the load holds and has in flight goes back to the front of the queue with
-   only its head read (for a worker once the load has used some pixels, or for the calling thread when it needs it),
-   and one whose header stb can't read goes to the calling thread. The calling thread reads and decodes what it needs
+   (2.25x to 7.25x the output: 2.25x for a baseline JPEG and a PNG of 8 bits, 3.75x interlaced; 4.25x for a progressive
+   JPEG, a PNG of 16 bits and the other formats; 5.25x for HDR; 7.25x for an interlaced PNG of 16 bits: stb 2.30's
+   allocations as read from its code and measured, btbh_gpu_stb_decode_test), its padded planes and row buffers, a
+   PNG's IDAT copy, the encoded file and stb's fixed state. A worker reads a file's head first (64 KiB: the header),
+   sizes the run, and reserves it under the lock before it reads the rest: a run that wouldn't fit beside what the load
+   holds and has in flight goes back to the front of the queue with only its head read (for a worker once the load has
+   used some pixels, or for the calling thread when it needs it), and one whose header stb can't read from the head (or
+   mustn't on a worker: a PNG whose chunks don't reach IDAT inside it) goes to the calling thread: an image whose
+   header lies past its first 64 KiB is never decoded ahead. The calling thread reads and decodes what it needs
    whatever the bound, as 0.26.1 did (one image at a time, two for an ORM), its need counted too. Pixels kept for a
    later use are freed early while the load is past the bound (that use decodes again: a source read for several slots
    is decoded once only while it fits under the bound). So, by those allocations, a load's images take at most 0.26.1's
-   peak plus the bound, and a 64 KiB head a worker reading one; an image bigger than the bound is only ever read and
-   decoded by the calling thread.
+   peak plus the bound, and a 64 KiB head a worker reading one; an image bigger than the bound is only ever decoded by
+   the calling thread (a worker reads its head once). The exception: a PNG whose zlib stream runs on past its image's
+   bytes (trailing data, which stb accepts) doubles stb's inflate buffer, up to 3x (8 bits) or 6x (16 bits) where 2.25x
+   or 4.25x is counted.
    BTBH_GPU_DECODE_THREADS (read once, at the first model load with material textures): unset or empty 2
    (BTBH_GPU_DECODE_THREADS_DEFAULT), 0 none (every image read and decoded on the calling thread, as 0.26.1), 1 to
    BTBH_GPU_DECODE_THREADS_MAX that many; anything else prints one error line (SDL_Log) and takes the default.
