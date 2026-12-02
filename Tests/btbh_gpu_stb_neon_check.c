@@ -6,19 +6,23 @@
  *   STBI_NEON on arm64), and the renderer's decode: stbi_load_from_memory to RGBA8, as
  *   btbh_gpu_texture_decode_memory_rgba8 calls it;
  * - with BTBH_STB_CHECK_GENERIC: the same stb_image with STBI_NO_SIMD, its generic C path;
- * - with neither: main. Every folder given is walked; every .jpg and .jpeg file under it, and every JPEG embedded in a
- *   .glb under it (each JPEG start in its binary chunk), is decoded both ways and compared byte for byte. It prints each
- *   file that differs, then the counts, and exits 1 when one differs or a folder can't be read.
- * The NDK, from the renderer checkout (CC: the NDK's aarch64-linux-android26-clang; also any C11 compiler with POSIX
- * dirent, and MSVC):
+ * - with neither: main. Every folder given is walked (links and Windows junctions aren't followed); every .jpg and
+ *   .jpeg file under it, and every JPEG embedded in a .glb under it (each JPEG start in its binary chunk), is decoded
+ *   both ways and compared byte for byte. It prints each file that differs, then the counts, and exits 1 when one
+ *   differs, an entry can't be read, nothing was compared, or (since the delta review) fewer files or embedded JPEGs were
+ *   compared than --expect-files N and --expect-embedded M ask; 2 for a bad option.
+ * The NDK, from the renderer checkout (CC: the NDK's aarch64-linux-android26-clang, a PIE by default; also any C11
+ * compiler with POSIX dirent, the Mac's cc, and MSVC; -lm for stb's pow and ldexp, which bionic and glibc keep in libm):
  *     for part in RENDERER GENERIC MAIN; do
  *         "$CC" -O2 -std=c11 -DBTBH_STB_CHECK_$part -Iexternal/raylib/src/external \
  *             -c Tests/btbh_gpu_stb_neon_check.c -o "/tmp/stb-check-$part.o"
  *     done
- *     "$CC" -o /tmp/btbh_stb_check /tmp/stb-check-RENDERER.o /tmp/stb-check-GENERIC.o /tmp/stb-check-MAIN.o
- *     adb push /tmp/btbh_stb_check /data/local/tmp/ && adb push <Be-The-Bullet-Hell>/v2/assets /data/local/tmp/v2-assets
- *     adb shell /data/local/tmp/btbh_stb_check /data/local/tmp/v2-assets
- * (BTBH_STB_CHECK_MAIN is only a name for the loop: main is what neither of the others defines.) */
+ *     "$CC" -o /tmp/btbh_stb_check /tmp/stb-check-RENDERER.o /tmp/stb-check-GENERIC.o /tmp/stb-check-MAIN.o -lm
+ *     adb push /tmp/btbh_stb_check /data/local/tmp/ && adb shell chmod 755 /data/local/tmp/btbh_stb_check
+ *     adb push <Be-The-Bullet-Hell>/v2/assets /data/local/tmp/v2-assets
+ *     adb shell /data/local/tmp/btbh_stb_check --expect-files 18 --expect-embedded 1 /data/local/tmp/v2-assets
+ * (v2's assets: 18 JPEG files and 1 embedded. BTBH_STB_CHECK_MAIN is only a name for the loop: main is what neither of
+ * the others defines.) */
 #if defined(BTBH_STB_CHECK_RENDERER) || defined(BTBH_STB_CHECK_GENERIC)
 
 #include <stddef.h>
@@ -108,6 +112,7 @@ typedef struct Counts {
     unsigned refused;
     unsigned differ;
     unsigned unreadable;
+    unsigned links;
     unsigned long long pixels;
     unsigned long long bytes;
 } Counts;
@@ -219,7 +224,9 @@ static void check_glb(const char *path, Counts *counts) {
                 ((uint32_t)bytes[offset + 2u] << 16) | ((uint32_t)bytes[offset + 3u] << 24);
             const bool binary = memcmp(bytes + offset + 4u, "BIN\0", 4u) == 0;
             const size_t start = offset + 8u;
-            const size_t end = start + length <= size ? start + length : size;
+            /* (A chunk whose length passes the file's end is read to the end: no offset wraps, on 32 bits either.) */
+            const size_t chunk = (size_t)length <= size - start ? (size_t)length : size - start;
+            const size_t end = start + chunk;
             if (binary) {
                 for (size_t at = start; at + 3u <= end; ++at) {
                     if (bytes[at] != 0xFFu || bytes[at + 1u] != 0xD8u || bytes[at + 2u] != 0xFFu) {
@@ -235,7 +242,10 @@ static void check_glb(const char *path, Counts *counts) {
                     }
                 }
             }
-            offset = start + ((length + 3u) & ~3u);
+            if (chunk < (size_t)length || size - end < 8u) {
+                break;
+            }
+            offset = end + ((4u - (chunk & 3u)) & 3u);
         }
     }
     free(bytes);
@@ -262,14 +272,14 @@ static void check_jpeg(const char *path, Counts *counts) {
     free(bytes);
 }
 
-static void check_entry(const char *path, const char *name, bool directory, Counts *counts);
+static void check_entry(const char *folder, const char *name, Counts *counts);
 
 static void walk(const char *folder, Counts *counts) {
 #if defined(_WIN32)
     char pattern[PATH_CAPACITY];
-    (void)snprintf(pattern, sizeof(pattern), "%s\\*", folder);
+    const int wrote = snprintf(pattern, sizeof(pattern), "%s\\*", folder);
     WIN32_FIND_DATAA entry;
-    HANDLE find = FindFirstFileA(pattern, &entry);
+    HANDLE find = wrote > 0 && (size_t)wrote < sizeof(pattern) ? FindFirstFileA(pattern, &entry) : INVALID_HANDLE_VALUE;
     if (find == INVALID_HANDLE_VALUE) {
         printf("UNREADABLE folder %s\n", folder);
         counts->unreadable += 1u;
@@ -277,9 +287,7 @@ static void walk(const char *folder, Counts *counts) {
     }
     do {
         if (strcmp(entry.cFileName, ".") != 0 && strcmp(entry.cFileName, "..") != 0) {
-            char path[PATH_CAPACITY];
-            (void)snprintf(path, sizeof(path), "%s\\%s", folder, entry.cFileName);
-            check_entry(path, entry.cFileName, (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u, counts);
+            check_entry(folder, entry.cFileName, counts);
         }
     } while (FindNextFileA(find, &entry));
     FindClose(find);
@@ -291,22 +299,52 @@ static void walk(const char *folder, Counts *counts) {
         return;
     }
     for (struct dirent *entry = readdir(directory); entry != NULL; entry = readdir(directory)) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
-        char path[PATH_CAPACITY];
-        (void)snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
-        struct stat info;
-        if (stat(path, &info) == 0) {
-            check_entry(path, entry->d_name, S_ISDIR(info.st_mode), counts);
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+            check_entry(folder, entry->d_name, counts);
         }
     }
     closedir(directory);
 #endif
 }
 
-static void check_entry(const char *path, const char *name, bool directory, Counts *counts) {
-    if (directory) {
+/* An entry: a folder walked, a JPEG or glb compared; a link (or a Windows junction) not followed, so a tree's links
+   can't count its JPEGs twice or loop; one that can't be looked at, or whose path is too long, unreadable. */
+static void check_entry(const char *folder, const char *name, Counts *counts) {
+    char path[PATH_CAPACITY];
+#if defined(_WIN32)
+    const int wrote = snprintf(path, sizeof(path), "%s\\%s", folder, name);
+#else
+    const int wrote = snprintf(path, sizeof(path), "%s/%s", folder, name);
+#endif
+    if (wrote < 0 || (size_t)wrote >= sizeof(path)) {
+        printf("UNREADABLE %s/%s: the path is longer than %u bytes\n", folder, name, (unsigned)PATH_CAPACITY);
+        counts->unreadable += 1u;
+        return;
+    }
+    bool directory = false;
+    bool link = false;
+#if defined(_WIN32)
+    const DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        printf("UNREADABLE %s\n", path);
+        counts->unreadable += 1u;
+        return;
+    }
+    link = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u;
+    directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+#else
+    struct stat info;
+    if (lstat(path, &info) != 0) {
+        printf("UNREADABLE %s\n", path);
+        counts->unreadable += 1u;
+        return;
+    }
+    link = S_ISLNK(info.st_mode);
+    directory = S_ISDIR(info.st_mode);
+#endif
+    if (link) {
+        counts->links += 1u;
+    } else if (directory) {
         walk(path, counts);
     } else if (ends_with(name, ".jpg") || ends_with(name, ".jpeg")) {
         check_jpeg(path, counts);
@@ -315,26 +353,67 @@ static void check_entry(const char *path, const char *name, bool directory, Coun
     }
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s <folder> [...]\n", argv[0]);
-        return 2;
+/* A count option's value: a whole number. */
+static bool parse_count(const char *text, unsigned *value) {
+    if (text == NULL || text[0] == '\0') {
+        return false;
     }
+    unsigned long long parsed = 0u;
+    for (const char *digit = text; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') {
+            return false;
+        }
+        parsed = parsed * 10u + (unsigned long long)(*digit - '0');
+        if (parsed > 0xFFFFFFFFull) {
+            return false;
+        }
+    }
+    *value = (unsigned)parsed;
+    return true;
+}
+
+int main(int argc, char **argv) {
     Counts counts;
     memset(&counts, 0, sizeof(counts));
+    unsigned folders = 0u;
+    unsigned expect_files = 0u;
+    unsigned expect_embedded = 0u;
     for (int index = 1; index < argc; ++index) {
+        if (strcmp(argv[index], "--expect-files") == 0 || strcmp(argv[index], "--expect-embedded") == 0) {
+            unsigned *value = strcmp(argv[index], "--expect-files") == 0 ? &expect_files : &expect_embedded;
+            if (index + 1 >= argc || !parse_count(argv[index + 1], value)) {
+                fprintf(stderr, "%s needs a count\n", argv[index]);
+                return 2;
+            }
+            index += 1;
+            continue;
+        }
         walk(argv[index], &counts);
+        folders += 1u;
     }
-    printf("folders (%d): %u JPEG files (%.1f MB) and %u JPEGs embedded in %u glb files compared (%.1f Mpx) with the "
-           "renderer's decode (%s) against stb's generic C: %u differ; %u JPEG files refused by both, %u unreadable\n",
-        argc - 1, counts.files, (double)counts.bytes / 1048576.0, counts.embedded, counts.glbs,
-        (double)counts.pixels / 1000000.0, btbh_stb_check_renderer_simd(), counts.differ, counts.refused,
-        counts.unreadable);
-    if (counts.differ != 0u || counts.unreadable != 0u) {
-        return 1;
+    if (folders == 0u) {
+        fprintf(stderr, "usage: %s [--expect-files N] [--expect-embedded M] <folder> [...]\n", argv[0]);
+        return 2;
     }
-    printf("stb check passed\n");
-    return 0;
+    printf("folders (%u): %u JPEG files (%.1f MB) and %u JPEGs embedded in %u glb files compared (%.1f Mpx) with the "
+           "renderer's decode (%s) against stb's generic C: %u differ; %u JPEG files refused by both, %u unreadable, %u "
+           "links not followed\n", folders, counts.files, (double)counts.bytes / 1048576.0, counts.embedded,
+        counts.glbs, (double)counts.pixels / 1000000.0, btbh_stb_check_renderer_simd(), counts.differ, counts.refused,
+        counts.unreadable, counts.links);
+    int result = counts.differ == 0u && counts.unreadable == 0u ? 0 : 1;
+    if (counts.files + counts.embedded == 0u) {
+        printf("nothing compared: no JPEG under the folders given\n");
+        result = 1;
+    }
+    if (counts.files < expect_files || counts.embedded < expect_embedded) {
+        printf("fewer JPEGs than expected: %u files (at least %u expected), %u embedded (at least %u expected)\n",
+            counts.files, expect_files, counts.embedded, expect_embedded);
+        result = 1;
+    }
+    if (result == 0) {
+        printf("stb check passed\n");
+    }
+    return result;
 }
 
 #endif

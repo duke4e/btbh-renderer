@@ -39,17 +39,24 @@ still made lazily at frame 0 (73 ms; 41-57 with a warm pipeline cache): the scen
     nothing of a device, so the pool is the process's: loads on several threads or devices share it, each load's
     calling thread running any of its own jobs no worker has started, so no load waits for another's images.
   - **Lifetimes:** every job of a load has run or been cancelled before the load returns, and before `cgltf_free` on
-    every path (embedded jobs point into cgltf's buffers). A job's pixels are freed once the loop has used them as often
-    as the walk counted, or earlier while the load is past the bound (a later use decodes again, as 0.26.1 decoded each
-    use).
-  - **The bound** (`BTBH_GPU_DECODE_AHEAD_BYTES`, 64 MiB a load): the pixels a load holds and its decodes in flight,
-    each counted by its image header's w x h x 4 (`stbi_info_from_memory` after the read, reserved under the pool's lock
-    before the decode). A worker decodes a job only when it fits beside them; else it drops its read and leaves the job
-    to a worker once the load has used some pixels, or to the calling thread, which decodes what it needs whatever the
-    bound (one image at a time, two for an ORM, as 0.26.1, counted too). So a load holds at most the bound and the
-    images its loop is using: 0.26.1's peak plus 64 MiB. An image bigger than the bound is only ever decoded by the
-    calling thread. (Besides: each worker's one file read until it is decoded or dropped, and stb's scratch while it
-    decodes, as 0.26.1's one decode had.)
+    every path (embedded jobs point into cgltf's buffers). A load's end cancels every job no worker has started at once
+    and only then waits for the running ones, so a load that fails early doesn't decode its later images for nothing. A
+    job's pixels are freed once the loop has used them as often as the walk counted, or earlier while the load is past
+    the bound (a later use decodes again, as 0.26.1 decoded each use: a source read for several slots is decoded once
+    only while it fits under the bound).
+  - **The bound** (`BTBH_GPU_DECODE_AHEAD_BYTES`, 64 MiB a load): the pixels a load holds and its reads and decodes in
+    flight, each counted by its need (`btbh_gpu_decode_need`): the RGBA8 output and stb_image's working memory beside
+    it, by format from the image's header (the factors, from stb 2.30's allocations as read from its code: 2.25x the
+    output for a baseline JPEG and a PNG of 8 bits, 2.75x interlaced; 4.25x for a progressive JPEG, a PNG of 16 bits
+    and every other format; 5.25x for an interlaced PNG of 16 bits and HDR), its padded planes and row buffers, a PNG's
+    IDAT copy, the encoded file, and stb's fixed state. A worker reads a file's first 64 KiB, sizes the run from the
+    header, and reserves it under the pool's lock before it reads the rest (the file stays open: each byte is read
+    once); a run that wouldn't fit goes back to the front of the queue with only its head read, for a worker once the
+    load has used some pixels or for the calling thread, and an image whose header stb can't read goes to the calling
+    thread. The calling thread reads and decodes what it needs whatever the bound, as 0.26.1 did (one image at a time,
+    two for an ORM), its need counted too. So a load's images take at most 0.26.1's memory plus 64 MiB, and a 64 KiB head
+    a worker reading one (by those allocations; not measured). An image bigger than the bound is only ever read and
+    decoded by the calling thread.
   - **`BTBH_GPU_DECODE_THREADS`**, read once (at the first model load with material textures): unset or empty 2, `0`
     0.26.1's inline reads and decodes, `1` to `8` that many workers; anything else prints one error line (`SDL_Log`) and
     takes 2. Texture loads (`btbh_gpu_window_texture_load*`) still decode on the calling thread: one image a call.
@@ -99,15 +106,18 @@ still made lazily at frame 0 (73 ms; 41-57 with a warm pipeline cache): the scen
   sources decoded more than once; and the calls by asset folder. `=2` adds a line a call (`BTBH_GPU_LOAD_TIMES
   call=model ok path=... ms=...`). Off (the variable read once, at the first load call), each hook reads one atomic and
   no clock: 3-5 ns each here.
-- **Tests:** `btbh_gpu_decode_pool_smoke` (CTest, the GPU lists of `check.ps1` and `check.sh`): 15 model loads (images
+- **Tests:** `btbh_gpu_decode_pool_smoke` (CTest): 15 model loads (images
   shared across calls, ORMs of one image by one image, two textures, two spellings and embedded, the fixtures' nested
   model, then failures: an image that doesn't decode, one that isn't there, the same as an ORM's sources, a corrupt
   embedded image, a first slot that fails with embedded jobs queued after it) with 1, 2, 4 and 8 workers, the log at
   0, 1 and 2, and a decoded-ahead bound of one byte, each against no workers: every slot's sharing, size, mips, format
   and texels (every level read back), every failure's message and `SDL_GetError()` after it, the window's textures
-  after the destroys, the decodes (30 inline, 22 used with workers); the bound: a model of 18 images of 4 MiB, each
-  used twice, with 4 and 8 workers held to 1 byte, 6 MiB, 16 MiB and the default 64 MiB, the pixels held and in flight
-  never past the bound and two images, the textures the inline load's; three loads at once on two devices (two threads
+  after the destroys, the decodes (30 inline, 22 used with workers); the bound: a model of 18 images of 4 MiB (a run's
+  need 9.46 MiB), each used twice, with 4 and 8 workers held to 1 byte, 16 MiB, 32 MiB and the default 64 MiB, the
+  pixels held and the runs in flight never past the bound and two runs, each file read whole once a run (a re-decode
+  after an early free reads it again), the textures the inline load's; a load that fails at its first slot with 16
+  images behind it: its leftovers cancelled (at most the workers' runs read and decoded), its message and
+  `SDL_GetError()` the inline load's; three loads at once on two devices (two threads
   off the devices' thread and the main thread), each as the single-threaded run; the pool joined with the last device
   and made again; a refused `BTBH_GPU_DECODE_THREADS`. It skips itself (77) with no device or no window, so the
   `SKIP_GPU_TESTS` lists of `check.ps1` and `check.sh` don't name it (left for the merge with
@@ -117,11 +127,12 @@ still made lazily at frame 0 (73 ms; 41-57 with a warm pipeline cache): the scen
   stb's three SIMD kernels and their scalar tails) through the renderer's decode and through a copy of stb_image built
   with `STBI_NO_SIMD`, both against a hash made here with SSE2 (`ce875dc7be9273f2`); on an arm64 build it also checks
   that the renderer's decode is the NEON one. Given folders (arguments, or `BTBH_STB_DECODE_DIR`, `;`-separated), it
-  also compares the two decodes byte for byte on every `.jpg`/`.jpeg` under them and every JPEG embedded in a `.glb`,
-  prints each that differs and the counts, and fails on a difference or an unreadable folder.
-  `Tests/btbh_gpu_stb_neon_check.c`: the same folder check without SDL or the renderer (stb_image as
-  `btbh_gpu_texture.c` compiles it, against its C path), for the phone, which this repository's CMake doesn't build
-  for; its header has the NDK's build. The lazy creation smoke now checks that a prewarmed window's frame 0 (a
+  also compares the two decodes byte for byte on every `.jpg`/`.jpeg` under them and every JPEG embedded in a `.glb`
+  (links and junctions not followed), prints each that differs and the counts, and fails on a difference, an entry it
+  can't read, nothing compared, or fewer files or embedded JPEGs than `--expect-files N` and `--expect-embedded M` ask.
+  `Tests/btbh_gpu_stb_neon_check.c`: the same folder check, options and failures without SDL or the renderer
+  (stb_image as `btbh_gpu_texture.c` compiles it, against its C path), for the phone, which this repository's CMake
+  doesn't build for; its header has the NDK's build. The lazy creation smoke now checks that a prewarmed window's frame 0 (a
   scene, then a canvas drawing every blend mode solid, textured and as coverage) makes no shader and no pipeline, by
   the creation counts and by the log, with the canvas's picture of a window not prewarmed; that a canvas given its
   shaders from another folder makes its own; and that with `BTBH_GPU_SCENE_PREWARM_NO_CANVAS` the prewarm makes no
@@ -179,7 +190,7 @@ After the review's fixes (the same machine):
   the bound, at most 24 MiB held and in flight (16 with one worker): the bound never binds on v2's bodies, so the
   default path only adds a header read a job (`stbi_info_from_memory`) and a lock round trip; not benched again.
 - The decode pool smoke 10 times in a row more: every run passed; the most held and in flight, by bound: 4 MiB (1
-  byte), 8 MiB (6 MiB), 20 MiB (16 MiB, 8 workers), 44-52 MiB (64 MiB, 4 workers).
+  byte), 8 MiB (6 MiB), 20 MiB (16 MiB, 8 workers), 44-56 MiB (64 MiB, 4 workers).
 - v2's JPEGs, the renderer's decode (SSE2) against stb's generic C, byte for byte (`btbh_gpu_stb_decode_test
   <Be-The-Bullet-Hell>/v2/assets`): 18 files (12.9 MB) and 1 JPEG embedded in 1,550 glbs, 34.6 Mpx, 0 differ. Both
   game repositories whole (Be The Bullet Hell and RTS, read only): 1,557 files (576.6 MB) and 43 embedded in 4,744
@@ -189,6 +200,30 @@ After the review's fixes (the same machine):
   changed tests, 20/20 clean; `btbh_gpu_texture.c` for `aarch64-pc-windows-msvc`, NEON in, clean;
   `btbh_gpu_stb_neon_check.c`'s three parts for `aarch64-pc-windows-msvc`, clean. MSVC ARM64 (`/W4 /WX`): the five
   library files and the check's three parts, clean.
+
+After the delta review's fixes (the same machine):
+- `check.ps1` 69/69, 114 shaders, the public headers; the Swift suite 306 tests (2 skipped, 0 failures).
+- Identity against 0.16.x's build, the same 20 runs (the defaults and `BTBH_GPU_DECODE_THREADS=0`): 0 px different,
+  every run-verify line "found 0 mismatches", every smoke exiting 0.
+- v2's bodies, every texture's every level read back: 1,070 slots and 40 textures the same in the 8 configurations and
+  as 0.26.1's code's; "40 decodes of 40 distinct, 0 decoded more than once". The pool, the needs now with stb's working
+  memory: 0 given back, 0 waits for the bound, 0 decoded again; at most 47.7 MiB held and in flight with 2 workers
+  (27.9 with 1, 59.0 with 4 and 8): the bound still never binds on v2's bodies.
+- One quick paired run under the perf lock (5 rounds each, interleaved): the defaults 226.8 ms, inline 296.1 ms, 0.766
+  (before the fixes 230.9 and 299.2, 0.772): the header-first read and the larger reservations cost nothing measurable;
+  not benched again.
+- The decode pool smoke 10 times in a row: every run passed. The most held and in flight, by bound (a run's need
+  9.46 MiB): 9.46 MiB (1 byte), 22.93 MiB (16 MiB), 38.9-40.4 MiB (32 MiB, 8 workers), 61.9-62.9 MiB (64 MiB);
+  whole-file reads one a run (18, or 36 with 18 re-decodes at 1 byte); the load failing at its first slot: 1-2 of its
+  17 jobs run, 15-16 cancelled.
+- Both JPEG tools on v2's assets with `--expect-files 18 --expect-embedded 1`: 18 files and 1 embedded, 0 differ, exit
+  0; 19 files or 2 embedded expected, an empty folder, a folder of glbs without JPEGs (`v2/assets/enemies`), a missing
+  folder: exit 1; a bad count: exit 2; a folder with a junction loop and a junction to its own JPEGs: 2 links not
+  followed, each JPEG compared once.
+- clang 19 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`: the five library files and six tests (the
+  order test with them), 22/22 clean; `btbh_gpu_texture.c` for `aarch64-pc-windows-msvc`, NEON in, clean; the NEON
+  check's three parts for `aarch64-pc-windows-msvc`, clean. MSVC ARM64 (`/W4 /WX`): the five library files and the
+  check's three parts, clean.
 
 #### Still to run
 - **The phone (v2, Xiaomi 12X):** three cold starts each, alternating, with `BTBH_GPU_LOG_LOADS=1` in every run: the
@@ -201,16 +236,21 @@ After the review's fixes (the same machine):
   prewarm.
 - **The Mac:** `check.sh` (the decode pool smoke on Metal, and `btbh_gpu_stb_decode` on arm64: the NEON decode
   against the x86 hash), and v2 to its menu with `BTBH_GPU_LOG_LOADS=1`. Then v2's JPEGs through NEON against stb's C
-  path, byte for byte (here, SSE2: 18 files and 1 embedded, 0 differ):
-  `"${TMPDIR:-/tmp}/btbh-renderer-check/bin/btbh_gpu_stb_decode_test" <Be-The-Bullet-Hell>/v2/assets`
-  (check.sh's default build folder). Expected: `the renderer's decode (NEON) against stb's generic C: 0 differ` and
-  `stb decode test passed`. If any differs, `STBI_NEON` goes (`btbh_gpu_texture.c`) before the release.
+  path, byte for byte, with v2's counts so that a wrong or partial folder fails (here, SSE2: 18 files and 1 embedded,
+  0 differ):
+  `"${TMPDIR:-/tmp}/btbh-renderer-check/bin/btbh_gpu_stb_decode_test" --expect-files 18 --expect-embedded 1 <Be-The-Bullet-Hell>/v2/assets`
+  (check.sh's default build folder). Expected: `18 JPEG files (12.9 MB) and 1 JPEGs embedded in 1550 glb files
+  compared ... the renderer's decode (NEON) against stb's generic C: 0 differ` and `stb decode test passed` (exit 0).
+  If any differs, `STBI_NEON` goes (`btbh_gpu_texture.c`) before the release.
 - **The phone (a test binary, not v2):** `Tests/btbh_gpu_stb_neon_check.c` with the NDK's clang from the Mac, its
-  header's commands: build its three parts with `aarch64-linux-android26-clang -O2 -std=c11`, link,
-  `adb push /tmp/btbh_stb_check /data/local/tmp/`, `adb push <Be-The-Bullet-Hell>/v2/assets /data/local/tmp/v2-assets`
-  (200 MB), `adb shell /data/local/tmp/btbh_stb_check /data/local/tmp/v2-assets`. Expected: `(NEON) ... 0 differ` and
-  `stb check passed`. Built here only with MSVC (x64, run on v2's JPEGs: 0 differ) and compiled for ARM64 by MSVC and
-  clang; its POSIX folder walk is untried until the Mac (`cc`, the same three parts) or the phone runs it.
+  header's commands: build its three parts with `aarch64-linux-android26-clang -O2 -std=c11`, link them with `-lm`
+  (stb's `pow` and `ldexp`; bionic keeps them in libm; the NDK's clang makes a PIE by default), then
+  `adb push /tmp/btbh_stb_check /data/local/tmp/`, `adb shell chmod 755 /data/local/tmp/btbh_stb_check`,
+  `adb push <Be-The-Bullet-Hell>/v2/assets /data/local/tmp/v2-assets` (200 MB),
+  `adb shell /data/local/tmp/btbh_stb_check --expect-files 18 --expect-embedded 1 /data/local/tmp/v2-assets`.
+  Expected: the same counts, `(NEON) ... 0 differ` and `stb check passed` (exit 0). Built here only with MSVC (x64,
+  run on v2's JPEGs: 0 differ) and compiled for ARM64 by MSVC and clang; its POSIX folder walk and the NDK link are
+  untried until the Mac (`cc`, the same three parts, `-lm`) or the phone runs it.
 
 #### Limits
 - The decode is per model load: a load's images decode beside its own material loop only, so a model of one image, a

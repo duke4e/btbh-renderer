@@ -10,11 +10,13 @@
  * Mac's tools/check.sh proves the NEON path gives the x86 bytes.
  *
  * Folders (since the 0.27.0 review): every folder given as an argument, and every one in BTBH_STB_DECODE_DIR (several
- * separated by ';'), is walked; every .jpg and .jpeg file under it, and every JPEG embedded in a .glb under it (each
- * JPEG start in its binary chunk, as stb finds an image there), is decoded both ways and compared byte for byte. It
- * prints each file that differs, then the counts, and fails when one differs or a folder can't be read. A real game's
- * JPEGs, then, on the machine whose decode is to be proven:
- *     btbh_gpu_stb_decode_test <Be-The-Bullet-Hell>/v2/assets
+ * separated by ';'), is walked (links and Windows junctions aren't followed); every .jpg and .jpeg file under it, and
+ * every JPEG embedded in a .glb under it (each JPEG start in its binary chunk, as stb finds an image there), is decoded
+ * both ways and compared byte for byte. It prints each file that differs, then the counts, and fails when one differs,
+ * when an entry can't be read, when nothing was compared, or (since the delta review) when fewer files or embedded
+ * JPEGs were compared than --expect-files N and --expect-embedded M ask. A real game's JPEGs, then, on the machine
+ * whose decode is to be proven (v2's: 18 files and 1 embedded):
+ *     btbh_gpu_stb_decode_test --expect-files 18 --expect-embedded 1 <Be-The-Bullet-Hell>/v2/assets
  * No GPU. */
 #undef NDEBUG
 
@@ -25,6 +27,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 /* stb_image's generic C path: a copy of its own, static, beside the renderer's. */
 #define STBI_NO_STDIO
@@ -75,7 +83,8 @@ typedef struct FolderCounts {
     uint32_t embedded;        /* JPEGs in them compared */
     uint32_t refused;         /* JPEG files neither decode reads (both refuse them: the same) */
     uint32_t differ;
-    uint32_t unreadable;      /* files or folders that couldn't be read */
+    uint32_t unreadable;      /* entries, files or folders that couldn't be read */
+    uint32_t links;           /* links and junctions not followed */
     uint64_t pixels;
     uint64_t encoded_bytes;   /* the JPEG files' */
 } FolderCounts;
@@ -132,7 +141,8 @@ static int compare_one(const uint8_t *encoded, size_t size, const char *what, ui
 }
 
 /* A .glb's binary chunk: each JPEG start (FF D8 FF) in it decoded both ways from there to the chunk's end, as stb reads
-   an embedded image; starts both decodes refuse aren't images (vertex data that happens to hold the bytes). */
+   an embedded image; starts both decodes refuse aren't images (vertex data that happens to hold the bytes). A chunk
+   whose length passes the file's end is read to the end (no offset wraps, on 32 bits either). */
 static void compare_glb(const char *path, FolderCounts *counts) {
     size_t size = 0u;
     uint8_t *bytes = (uint8_t *)SDL_LoadFile(path, &size);
@@ -149,7 +159,8 @@ static void compare_glb(const char *path, FolderCounts *counts) {
                 ((uint32_t)bytes[offset + 2u] << 16) | ((uint32_t)bytes[offset + 3u] << 24);
             const bool binary = memcmp(bytes + offset + 4u, "BIN\0", 4u) == 0;
             const size_t start = offset + 8u;
-            const size_t end = start + length <= size ? start + length : size;
+            const size_t chunk = (size_t)length <= size - start ? (size_t)length : size - start;
+            const size_t end = start + chunk;
             if (binary) {
                 for (size_t at = start; at + 3u <= end; ++at) {
                     if (bytes[at] != 0xFFu || bytes[at + 1u] != 0xD8u || bytes[at + 2u] != 0xFFu) {
@@ -165,7 +176,10 @@ static void compare_glb(const char *path, FolderCounts *counts) {
                     }
                 }
             }
-            offset = start + ((length + 3u) & ~3u);
+            if (chunk < (size_t)length || size - end < 8u) {
+                break;
+            }
+            offset = end + ((4u - (chunk & 3u)) & 3u);
         }
     }
     SDL_free(bytes);
@@ -198,19 +212,48 @@ typedef struct Walk {
 
 static void walk(const char *folder, FolderCounts *counts);
 
+/* An entry's kind, not following links: 'd' a folder, 'f' a file, 'l' a link (or a Windows junction: not walked, so a
+   tree's links can't count its JPEGs twice or loop), 'o' anything else, 0 when it can't be looked at. */
+static char entry_kind(const char *path) {
+#if defined(_WIN32)
+    const DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return 0;
+    }
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return 'l';
+    }
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u ? 'd' : 'f';
+#else
+    struct stat info;
+    if (lstat(path, &info) != 0) {
+        return 0;
+    }
+    return S_ISLNK(info.st_mode) ? 'l' : S_ISDIR(info.st_mode) ? 'd' : S_ISREG(info.st_mode) ? 'f' : 'o';
+#endif
+}
+
 static SDL_EnumerationResult SDLCALL walk_entry(void *data, const char *directory, const char *name) {
     Walk *state = (Walk *)data;
     char path[PATH_CAPACITY];
     const size_t length = strlen(directory);
     const bool separated = length > 0u && (directory[length - 1u] == '/' || directory[length - 1u] == '\\');
-    (void)snprintf(path, sizeof(path), "%s%s%s", directory, separated ? "" : "/", name);
-    SDL_PathInfo info;
-    if (!SDL_GetPathInfo(path, &info)) {
+    const int wrote = snprintf(path, sizeof(path), "%s%s%s", directory, separated ? "" : "/", name);
+    if (wrote < 0 || (size_t)wrote >= sizeof(path)) {
+        printf("UNREADABLE %s%s%s: the path is longer than %u bytes\n", directory, separated ? "" : "/", name,
+            (unsigned)PATH_CAPACITY);
+        state->counts->unreadable += 1u;
         return SDL_ENUM_CONTINUE;
     }
-    if (info.type == SDL_PATHTYPE_DIRECTORY) {
+    const char kind = entry_kind(path);
+    if (kind == 0) {
+        printf("UNREADABLE %s\n", path);
+        state->counts->unreadable += 1u;
+    } else if (kind == 'l') {
+        state->counts->links += 1u;
+    } else if (kind == 'd') {
         walk(path, state->counts);
-    } else if (info.type == SDL_PATHTYPE_FILE) {
+    } else if (kind == 'f') {
         if (ends_with(name, ".jpg") || ends_with(name, ".jpeg")) {
             compare_jpeg_file(path, state->counts);
         } else if (ends_with(name, ".glb")) {
@@ -228,11 +271,44 @@ static void walk(const char *folder, FolderCounts *counts) {
     }
 }
 
+/* A count option's value: a whole number. */
+static bool parse_count(const char *text, uint32_t *value) {
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    uint64_t parsed = 0u;
+    for (const char *digit = text; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') {
+            return false;
+        }
+        parsed = parsed * 10u + (uint64_t)(*digit - '0');
+        if (parsed > UINT32_MAX) {
+            return false;
+        }
+    }
+    *value = (uint32_t)parsed;
+    return true;
+}
+
+/* The folders (arguments, BTBH_STB_DECODE_DIR) and the counts they must reach (--expect-files N, --expect-embedded
+   M); 0 when every JPEG compared gave the same bytes, at least one was compared (when a folder was given), the counts
+   reached the expected ones, and nothing was unreadable; 2 for a bad option. */
 static int check_folders(int argc, char **argv) {
     FolderCounts counts;
     memset(&counts, 0, sizeof(counts));
     uint32_t folders = 0u;
+    uint32_t expect_files = 0u;
+    uint32_t expect_embedded = 0u;
     for (int index = 1; index < argc; ++index) {
+        if (strcmp(argv[index], "--expect-files") == 0 || strcmp(argv[index], "--expect-embedded") == 0) {
+            uint32_t *value = strcmp(argv[index], "--expect-files") == 0 ? &expect_files : &expect_embedded;
+            if (index + 1 >= argc || !parse_count(argv[index + 1], value)) {
+                fprintf(stderr, "%s needs a count\n", argv[index]);
+                return 2;
+            }
+            index += 1;
+            continue;
+        }
         walk(argv[index], &counts);
         folders += 1u;
     }
@@ -250,14 +326,29 @@ static int check_folders(int argc, char **argv) {
         SDL_free(copy);
     }
     if (folders == 0u) {
+        if (expect_files != 0u || expect_embedded != 0u) {
+            fprintf(stderr, "expected counts given but no folder\n");
+            return 1;
+        }
         return 0;
     }
     printf("folders (%u): %u JPEG files (%.1f MB) and %u JPEGs embedded in %u glb files compared (%.1f Mpx) "
            "with the renderer's decode (%s) against stb's generic C: %u differ; %u JPEG files refused by both, %u "
-           "unreadable\n", (unsigned)folders, (unsigned)counts.files, (double)counts.encoded_bytes / 1048576.0,
-        (unsigned)counts.embedded, (unsigned)counts.glbs, (double)counts.pixels / 1000000.0, btbh_gpu_texture_decode_simd(),
-        (unsigned)counts.differ, (unsigned)counts.refused, (unsigned)counts.unreadable);
-    return counts.differ == 0u && counts.unreadable == 0u ? 0 : 1;
+           "unreadable, %u links not followed\n", (unsigned)folders, (unsigned)counts.files,
+        (double)counts.encoded_bytes / 1048576.0, (unsigned)counts.embedded, (unsigned)counts.glbs,
+        (double)counts.pixels / 1000000.0, btbh_gpu_texture_decode_simd(), (unsigned)counts.differ,
+        (unsigned)counts.refused, (unsigned)counts.unreadable, (unsigned)counts.links);
+    int result = counts.differ == 0u && counts.unreadable == 0u ? 0 : 1;
+    if (counts.files + counts.embedded == 0u) {
+        printf("nothing compared: no JPEG under the folders given\n");
+        result = 1;
+    }
+    if (counts.files < expect_files || counts.embedded < expect_embedded) {
+        printf("fewer JPEGs than expected: %u files (at least %u expected), %u embedded (at least %u expected)\n",
+            (unsigned)counts.files, (unsigned)expect_files, (unsigned)counts.embedded, (unsigned)expect_embedded);
+        result = 1;
+    }
+    return result;
 }
 
 int main(int argc, char **argv) {
@@ -313,8 +404,12 @@ int main(int argc, char **argv) {
     stbi_image_free(generic);
     free(renderer);
     SDL_free(encoded);
-    if (check_folders(argc, argv) != 0) {
-        fprintf(stderr, "stb decode test: the folders' JPEGs differ or couldn't be read\n");
+    const int folders = check_folders(argc, argv);
+    if (folders == 2) {
+        return 2;
+    }
+    if (folders != 0) {
+        fprintf(stderr, "stb decode test: the folders' check failed (above)\n");
         return 1;
     }
     printf("stb decode test passed\n");

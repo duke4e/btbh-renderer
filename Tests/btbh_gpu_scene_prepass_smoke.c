@@ -2666,18 +2666,22 @@ static void check_prewarm_both(BTBHGPUDevice *device) {
         }
         close_window(&smoke);
     }
-    /* A bit the prewarm doesn't know. */
+    /* The bits the prewarm doesn't know, each (bit 1 is 0.27.0's NO_CANVAS). */
     SmokeWindow smoke;
     open_window(&smoke, device, "BTBH prepass smoke (an unknown prewarm bit)");
     options.prepass = true;
-    options.prewarm_flags = (uint8_t)(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS << 2); /* (bit 1 is 0.27.0's NO_CANVAS) */
-    build_scene(&smoke, &options, &flagged);
     options.prewarm_flags = 0u;
-    BTBHGPUSceneReport report;
-    const BTBHGPUResult status = prewarm_scene(&smoke, &flagged, false, &report);
-    printf("both variants: a prewarm with an unknown prewarm_flags bit: %d %s\n", (int)status, report.message);
-    assert(status == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "prewarm_flags") != NULL);
-    assert(report.prewarm_created_count == 0u);
+    build_scene(&smoke, &options, &flagged);
+    for (uint32_t bit = 2u; bit < 8u; ++bit) {
+        flagged.post.prewarm_flags = (uint8_t)(1u << bit);
+        BTBHGPUSceneReport report;
+        const BTBHGPUResult status = prewarm_scene(&smoke, &flagged, false, &report);
+        printf("both variants: a prewarm with prewarm_flags bit %u: %d %s\n", (unsigned)bit, (int)status,
+            report.message);
+        assert(status == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "prewarm_flags") != NULL);
+        assert(report.prewarm_created_count == 0u);
+    }
+    flagged.post.prewarm_flags = 0u;
     close_window(&smoke);
 }
 

@@ -2470,14 +2470,19 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
    will give it (BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES); the renderer's decode workers read the files and decode
    them (stb_image) meanwhile. The loop then takes each image's pixels where it would have decoded it, and makes every
    texture, its upload, its mips and every ORM composition on the calling thread in the same order with the same calls,
-   so the textures are the same to the byte, upload batching (above) is unchanged, and a failure gives the message it
-   gave. A source the model reads for several slots is decoded once. The workers touch no window, device or texture:
-   loads on several threads or devices share them, each load decoding itself what no worker has started, and none
-   waits for another load's images. Every queued image of a load is decoded or dropped before the call returns (an
-   embedded one before the model's glTF data is freed). Decoded images waiting for the loop are bounded at about
-   64 MiB a load (a worker waits; the calling thread still decodes what it needs). The workers are made with the
-   first load that has images to decode and joined when the process's last device shuts down; a later device's first
-   load makes them again. Texture loads (btbh_gpu_window_texture_load and the others) decode on the calling thread,
+   so the textures are the same to the byte, upload batching (above) is unchanged, and a failure gives the message
+   (and leaves SDL_GetError()) as it did. The workers touch no window, device or texture: loads on several threads or
+   devices share them, each load decoding itself what no worker has started, and none waits for another load's images.
+   Every queued image of a load is decoded or dropped before the call returns (an embedded one before the model's glTF
+   data is freed; a failed load's images no worker has started are dropped at once). A load's memory for its images is
+   bounded: the decoded images it holds for the loop and the workers' reads and decodes in flight (each counted with
+   stb_image's working memory, 2.25x to 5.25x its RGBA8 pixels by format, and its file) stay within 64 MiB; a worker
+   reads an image's header first and the rest only if it fits, else leaves it to a later worker or to the calling
+   thread, which reads and decodes what it needs as before. So a load takes at most 0.26.1's memory plus 64 MiB (and
+   64 KiB a worker reading a header). A source the model reads for several slots is decoded once while it fits under
+   that bound; past it the image is freed after a use and decoded again for the next, as 0.26.1 decoded each use. The
+   workers are made with the first load that has images to decode and joined when the process's last device shuts
+   down; a later device's first load makes them again. Texture loads (btbh_gpu_window_texture_load and the others) decode on the calling thread,
    as before: one image a call.
    Also since 0.27.0: an ORM texture whose occlusion and metallic-roughness are the same image (the same glTF image,
    buffer view or resolved path) decodes it once; and on arm64 (Android arm64-v8a, Apple Silicon, iOS) stb_image's

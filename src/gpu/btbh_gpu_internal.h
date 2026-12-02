@@ -1869,15 +1869,21 @@ uint32_t btbh_gpu_unpresented_submit_count(void);
    (btbh_gpu_decode_pool_stop, from btbh_gpu_device_shutdown), made again by a later load. Loads on several threads or
    devices share it: each load's own jobs are in its set, the calling thread runs any of them no worker has started, so
    a load never waits for another load's work.
-   The bound (since the 0.27.0 review): a load's decoded pixels held and its decodes in flight, each in flight counted
-   by its image header's w x h x 4 (stbi_info_from_memory after the read, reserved under the lock before the decode),
-   stay within BTBH_GPU_DECODE_AHEAD_BYTES as far as the workers go: a worker decodes a job only when its pixels fit
-   beside what the load holds and has in flight, else drops its read and gives it back to the front of the queue (for a
-   worker once the load has used some pixels, or for the calling thread when it needs it; whoever runs it reads it
-   again). The calling thread decodes what it needs whatever the bound (counted too, so the workers see it), as 0.26.1
-   did: one image at a time, two for an ORM. So a load holds at most the bound and the images the calling thread is
-   using, about 0.26.1's peak plus the bound; an image bigger than the bound is only ever decoded by the calling thread.
-   (Besides: each worker's one file read, held only until it is decoded or dropped.)
+   The bound (since the 0.27.0 reviews): a load's decoded pixels held and its reads and decodes in flight stay within
+   BTBH_GPU_DECODE_AHEAD_BYTES as far as the workers go. A run in flight counts its need (btbh_gpu_texture.c's
+   btbh_gpu_decode_need): the RGBA8 output and stb_image's working memory beside it, by format from the image's header
+   (2.25x the output for a baseline JPEG and a PNG of 8 bits, 2.75x interlaced; 4.25x for a progressive JPEG, a PNG of
+   16 bits and the other formats; 5.25x for an interlaced PNG of 16 bits and HDR: stb 2.30's allocations as read from
+   its code), its padded planes and row buffers, a PNG's IDAT copy, the encoded file and stb's fixed state. A worker
+   reads a file's head first (64 KiB: the header), sizes the run, and reserves it under the lock before it reads the
+   rest: a run that wouldn't fit beside what the load holds and has in flight goes back to the front of the queue with
+   only its head read (for a worker once the load has used some pixels, or for the calling thread when it needs it),
+   and one whose header stb can't read goes to the calling thread. The calling thread reads and decodes what it needs
+   whatever the bound, as 0.26.1 did (one image at a time, two for an ORM), its need counted too. Pixels kept for a
+   later use are freed early while the load is past the bound (that use decodes again: a source read for several slots
+   is decoded once only while it fits under the bound). So, by those allocations, a load's images take at most 0.26.1's
+   peak plus the bound, and a 64 KiB head a worker reading one; an image bigger than the bound is only ever read and
+   decoded by the calling thread.
    BTBH_GPU_DECODE_THREADS (read once, at the first model load with material textures): unset or empty 2
    (BTBH_GPU_DECODE_THREADS_DEFAULT), 0 none (every image read and decoded on the calling thread, as 0.26.1), 1 to
    BTBH_GPU_DECODE_THREADS_MAX that many; anything else prints one error line (SDL_Log) and takes the default.
@@ -1891,7 +1897,7 @@ typedef struct BTBHGPUDecodeSet BTBHGPUDecodeSet;
 typedef struct BTBHGPUDecodeResult {
     bool read_ok;               /* a file: read whole (an embedded image: true) */
     bool read_error_set;        /* the read failed on a worker that SDL set an error on: read_error holds it */
-    char read_error[1024];
+    char *read_error;           /* SDL's error, whole (the job's), when read_error_set */
     size_t encoded_size;
     const uint8_t *pixels;      /* stb_image's RGBA8 output (the set's), NULL when the decode failed */
     uint32_t width;
@@ -1914,7 +1920,8 @@ const BTBHGPUDecodeResult *btbh_gpu_decode_set_take_file(BTBHGPUDecodeSet *set, 
 const BTBHGPUDecodeResult *btbh_gpu_decode_set_take_memory(BTBHGPUDecodeSet *set, const uint8_t *bytes, size_t size);
 /* The loop is done with a taken result's pixels (the texture is made, the ORM composed). */
 void btbh_gpu_decode_set_give_back(BTBHGPUDecodeSet *set, const BTBHGPUDecodeResult *result);
-/* Cancels the set's jobs no worker has started, waits for the running ones, frees every job and its pixels. */
+/* Cancels the set's jobs no worker has started, then waits for the running ones (cancelling any a worker gives back
+   meanwhile), frees every job and its pixels. */
 void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set);
 /* The last device's shutdown: the workers finish their job and are joined (a load still running on another thread
    decodes the rest of its jobs itself). */
@@ -1935,10 +1942,11 @@ BTBHGPUTexture *btbh_gpu_window_texture_load_decoded(
 const char *btbh_gpu_texture_decode_simd(void);
 /* Test-only (btbh_gpu_decode_pool_smoke): the worker count to use from now on in place of the switch's (the pool is
    stopped first and made again by the next load that has jobs); the decoded-ahead bound in place of
-   BTBH_GPU_DECODE_AHEAD_BYTES (0: BTBH_GPU_DECODE_AHEAD_BYTES; it also starts peak_bytes again); and what the pool did
-   since the process started. */
+   BTBH_GPU_DECODE_AHEAD_BYTES (0: BTBH_GPU_DECODE_AHEAD_BYTES; it also starts peak_bytes again); the need a run of
+   these encoded bytes reserves (`file`: read from a file); and what the pool did since the process started. */
 void btbh_gpu_decode_test_set_threads(uint32_t threads);
 void btbh_gpu_decode_test_set_ahead_bytes(uint64_t bytes);
+uint64_t btbh_gpu_decode_test_need(const uint8_t *encoded, size_t size, bool file);
 typedef struct BTBHGPUDecodeTestStats {
     uint64_t sets;              /* loads that queued jobs */
     uint64_t jobs;              /* sources queued */
@@ -1948,8 +1956,9 @@ typedef struct BTBHGPUDecodeTestStats {
     uint64_t again;             /* takes after a job's pixels were freed (decoded again inline) */
     uint64_t cancelled;         /* jobs a set's end cancelled before they ran */
     uint64_t held_waits;        /* times a worker passed over a load's job for BTBH_GPU_DECODE_AHEAD_BYTES */
-    uint64_t given_back;        /* jobs a worker read and gave back, their pixels past the bound */
-    uint64_t peak_bytes;        /* the most a load held and had in flight (pixels, by the headers' sizes) */
+    uint64_t given_back;        /* jobs a worker gave back after their head: past the bound, or a header it can't read */
+    uint64_t peak_bytes;        /* the most a load held and had in flight (pixels held, runs by their need) */
+    uint64_t file_reads;        /* whole-file reads (a worker's head and rest count as one) */
     uint32_t threads_running;   /* the pool's threads now */
     uint32_t pool_starts;       /* times the pool made its threads */
     uint32_t pool_stops;        /* times it joined them */

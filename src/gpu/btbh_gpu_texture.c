@@ -2259,14 +2259,16 @@ struct BTBHGPUDecodeJob {
     bool started;                /* a worker or the calling thread has it (under the pool's lock) */
     bool done;                   /* (under the pool's lock) */
     bool cancelled;              /* the set ended before it ran: never runs */
+    bool caller_only;            /* its header doesn't read: only the calling thread runs it (under the pool's lock) */
     bool on_worker;              /* its last decode was a worker's */
     bool read_on_worker;         /* its last read was a worker's */
+    bool read_whole;             /* its last run read the whole file */
     bool freed;                  /* its pixels were freed (a later take decodes again) */
     bool uncounted;              /* a run whose times the load log hasn't taken yet */
     BTBHGPUDecodeResult result;
     uint8_t *file;               /* a file's bytes, between a run's read and its decode */
-    uint64_t estimate;           /* its pixels' bytes from the image's header (w x h x 4), 0 until known */
-    uint64_t reserved;           /* what its decode in flight reserved on the set (under the pool's lock) */
+    uint64_t need;               /* what its decode needs (btbh_gpu_decode_need), 0 until its head was read (lock) */
+    uint64_t reserved;           /* what its run in flight reserved on the set (under the pool's lock) */
     stbi_uc *pixels;
     uint64_t pixel_bytes;
     BTBHGPULoadStep decode_step;
@@ -2282,7 +2284,7 @@ struct BTBHGPUDecodeSet {
     BTBHGPUDecodeJob *first;
     BTBHGPUDecodeJob *last;
     uint64_t held_bytes;         /* decoded pixels not freed yet (under the pool's lock) */
-    uint64_t reserved_bytes;     /* the decodes in flight, each by its header's w x h x 4 (under the pool's lock) */
+    uint64_t reserved_bytes;     /* the reads and decodes in flight, each by its need (under the pool's lock) */
     uint32_t threads;            /* the switch's count when it was made */
     bool timed;                  /* the load log times this load: its jobs read the clock */
 };
@@ -2384,12 +2386,13 @@ static uint64_t btbh_gpu_decode_ahead(void) {
     return btbh_gpu_decode_ahead_bytes != 0u ? btbh_gpu_decode_ahead_bytes : (uint64_t)BTBH_GPU_DECODE_AHEAD_BYTES;
 }
 
-/* Whether a worker may decode a job of `set` whose pixels take `estimate` bytes (0: not known yet, the header not
-   read): the set's held pixels and its decodes in flight with it stay within the bound. (Under the pool's lock.) */
-static bool btbh_gpu_decode_fits(const BTBHGPUDecodeSet *set, uint64_t estimate) {
+/* Whether a worker may run a job of `set` whose read and decode need `need` bytes (btbh_gpu_decode_need; 0: not known
+   yet, its head not read): the set's held pixels and its reads and decodes in flight with it stay within the bound.
+   (Under the pool's lock.) */
+static bool btbh_gpu_decode_fits(const BTBHGPUDecodeSet *set, uint64_t need) {
     const uint64_t taken = set->held_bytes + set->reserved_bytes;
     const uint64_t ahead = btbh_gpu_decode_ahead();
-    return estimate == 0u ? taken < ahead : taken <= ahead && estimate <= ahead - taken;
+    return need == 0u ? taken < ahead : taken <= ahead && need <= ahead - taken;
 }
 
 /* (Under the pool's lock.) The set's high-water mark, for the test's stats. */
@@ -2398,12 +2401,99 @@ static void btbh_gpu_decode_note_peak(const BTBHGPUDecodeSet *set) {
     btbh_gpu_decode_pool.stats.peak_bytes = SDL_max(btbh_gpu_decode_pool.stats.peak_bytes, taken);
 }
 
-/* A job's run, first part: reads a file into job->file (an embedded image is the model's). False when there is nothing
-   to decode (the read failed, the size is out of range: the result says so). On a worker SDL's error is cleared first,
-   so a failed read can tell whether SDL set one; on the calling thread it is left as it is (the loop reads it then, as
-   inline). The clock is read only for a timed load. */
-static bool btbh_gpu_decode_begin(BTBHGPUDecodeJob *job, bool on_worker) {
-    const bool timed = job->set->timed;
+/* A file's head, what a worker reads before it reserves: enough for stb_image's header of every format it reads (a
+   JPEG's frame header comes after its APP segments; one whose segments pass this goes to the calling thread). */
+#define BTBH_GPU_DECODE_HEAD_BYTES (64u * 1024u)
+/* stb_image's decoder state and tables beside its buffers (the JPEG decoder's ~18 KiB, GIF's ~35 KiB). */
+#define BTBH_GPU_DECODE_FIXED_BYTES (64u * 1024u)
+
+/* A JPEG head's frame: 1 progressive (SOF2, or a frame stb refuses), 0 baseline or extended (SOF0, SOF1), -1 not in
+   the head. */
+static int btbh_gpu_decode_jpeg_frame(const uint8_t *head, size_t length) {
+    size_t at = 2u;
+    while (at + 4u <= length) {
+        if (head[at] != 0xFFu) {
+            return -1;
+        }
+        const uint8_t marker = head[at + 1u];
+        if (marker == 0xFFu) {
+            at += 1u;
+        } else if (marker == 0xC0u || marker == 0xC1u) {
+            return 0;
+        } else if (marker >= 0xC2u && marker <= 0xCFu && marker != 0xC4u && marker != 0xC8u && marker != 0xCCu) {
+            return 1;
+        } else if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) {
+            at += 2u;
+        } else {
+            at += 2u + (((size_t)head[at + 2u] << 8) | (size_t)head[at + 3u]);
+        }
+    }
+    return -1;
+}
+
+/* stb_image 2.30's memory for one decode to RGBA8 (req_comp 4), the output included, in quarters of the output's
+   w x h x 4 bytes: what it allocates, read from its code (external/raylib/src/external/stb_image.h; not measured):
+   - JPEG, baseline or extended (SOF0, SOF1): a plane a component (raw_data, padded to whole MCUs) beside the output:
+     1.375x (4:2:0), 1.75x (4:4:4), 2x (4 components): 9 (2.25x).
+   - JPEG, progressive (SOF2), or no frame header in the head: those planes and 2 bytes a coefficient (raw_coeff):
+     2.125x (4:2:0), 3.25x (4:4:4), 4x (4 components): 17.
+   - PNG of 8 bits or fewer: the zlib-expanded rows (a->expanded) and the image (a->out) at once, then the conversion
+     to 4 channels: RGBA 2x, RGB 1.75x, grey, grey and alpha, palette 1.25x-1.5x: 9; interlaced, the largest pass's rows
+     beside the final image (2.5x): 11.
+   - PNG of 16 bits: the same at 2 bytes a sample, then the conversion to 8 bits: 4x: 17; interlaced 5x: 21. (A head
+     whose IHDR isn't the first chunk, Apple's CgBI: 21.)
+   - Radiance HDR: the float image (16 bytes a pixel) beside its 8-bit conversion, 5x: 21.
+   - Any other (GIF 2.25x, PSD of 16 bits 3x, PNM of 16 bits 3.5x, TGA 1.75x, BMP and PIC 1x): 17.
+   Sets *png for a PNG: its IDAT stream is copied whole (btbh_gpu_decode_need). */
+static uint64_t btbh_gpu_decode_quarters(const uint8_t *head, size_t length, bool *png) {
+    static const uint8_t png_signature[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    *png = false;
+    if (length >= 3u && head[0] == 0xFFu && head[1] == 0xD8u && head[2] == 0xFFu) {
+        return btbh_gpu_decode_jpeg_frame(head, length) == 0 ? 9u : 17u;
+    }
+    if (length >= 8u && memcmp(head, png_signature, 8u) == 0) {
+        *png = true;
+        if (length < 29u || memcmp(head + 12u, "IHDR", 4u) != 0) {
+            return 21u;
+        }
+        const bool wide = head[24] > 8u;
+        const bool interlaced = head[28] != 0u;
+        return wide ? (interlaced ? 21u : 17u) : (interlaced ? 11u : 9u);
+    }
+    if (stbi_is_hdr_from_memory(head, (int)length)) {
+        return 21u;
+    }
+    return 17u;
+}
+
+/* The bytes one read and decode of an image needs while it runs, from its head (its first bytes, or all of it; 0:
+   stb_image can't read its header, or its size is out of range): the output and stb's working memory
+   (btbh_gpu_decode_quarters); an edge term for stb's padded planes (up to 15 pixels a side, 4 components, 3 bytes
+   each with progressive coefficients), its row and line buffers and PNG's filter bytes, 192 bytes a pixel of width and
+   height; a PNG's IDAT stream, copied into a buffer that grows by doubling (3x its encoded bytes at most while it
+   grows); the encoded file when the run reads one (`file`; an embedded image's bytes are the model's); and stb's fixed
+   state. */
+static uint64_t btbh_gpu_decode_need(const uint8_t *head, size_t length, uint64_t encoded_size, bool file) {
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    if (head == NULL || length == 0u || length > (size_t)INT_MAX || encoded_size == 0u ||
+        encoded_size > (uint64_t)INT_MAX ||
+        !stbi_info_from_memory(head, (int)length, &width, &height, &channels) || width <= 0 || height <= 0) {
+        return 0u;
+    }
+    bool png = false;
+    const uint64_t quarters = btbh_gpu_decode_quarters(head, length, &png);
+    /* (Clamped to stb's own STBI_MAX_DIMENSIONS, which HDR's and PSD's info don't check: no wrap below.) */
+    const uint64_t w = SDL_min((uint64_t)width, (uint64_t)1u << 24);
+    const uint64_t h = SDL_min((uint64_t)height, (uint64_t)1u << 24);
+    return w * h * quarters + 192u * (w + h + 16u) + (png ? 3u * encoded_size : 0u) + (file ? encoded_size : 0u) +
+        BTBH_GPU_DECODE_FIXED_BYTES;
+}
+
+/* A run's start: the job's last result and timings dropped (its runner's alone: the job is started). */
+static void btbh_gpu_decode_reset(BTBHGPUDecodeJob *job, bool on_worker) {
+    free(job->result.read_error);
     SDL_zero(job->result);
     job->file = NULL;
     job->pixels = NULL;
@@ -2412,25 +2502,45 @@ static bool btbh_gpu_decode_begin(BTBHGPUDecodeJob *job, bool on_worker) {
     job->read_ns = 0u;
     job->decode_ns = 0u;
     job->read_on_worker = on_worker;
-    job->uncounted = timed;
+    job->read_whole = false;
+    job->uncounted = job->set->timed;
     job->result.read_ok = true;
     job->result.encoded_size = job->memory_size;
-    if (job->path != NULL) {
-        if (on_worker) {
-            SDL_ClearError();
+}
+
+/* A file's read failed: the result says so. On a worker, SDL's error (cleared before the read) is kept, whole, to be
+   set again on the calling thread (btbh_gpu_window_texture_load_decoded, btbh_gpu_model.c); on the calling thread
+   it is SDL's own, as inline. */
+static void btbh_gpu_decode_read_failed(BTBHGPUDecodeJob *job, bool on_worker) {
+    job->result.read_ok = false;
+    const char *error = SDL_GetError();
+    if (on_worker && error != NULL && error[0] != '\0') {
+        const size_t length = strlen(error);
+        job->result.read_error = (char *)malloc(length + 1u);
+        if (job->result.read_error != NULL) {
+            (void)memcpy(job->result.read_error, error, length + 1u);
+            job->result.read_error_set = true;
         }
-        const uint64_t read_since = timed ? SDL_GetTicksNS() : 0u;
+    }
+}
+
+/* The calling thread's read (a job no worker started, or one given back, or a take after the pixels went): the whole
+   file into job->file, as btbh_gpu_window_texture_load_format reads it (an embedded image is the model's). False when
+   there is nothing to decode (the read failed, the size is out of range: the result says so). */
+static bool btbh_gpu_decode_begin(BTBHGPUDecodeJob *job) {
+    const bool timed = job->set->timed;
+    btbh_gpu_decode_reset(job, false);
+    if (job->path != NULL) {
+        const uint64_t since = timed ? SDL_GetTicksNS() : 0u;
         size_t size = 0u;
-        job->result.read_ok = btbh_gpu_read_file_inline(job->path, &job->file, &size);
-        job->read_ns = timed ? SDL_GetTicksNS() - read_since : 0u;
-        if (!job->result.read_ok) {
-            const char *error = SDL_GetError();
-            job->result.read_error_set = on_worker && error != NULL && error[0] != '\0';
-            (void)snprintf(job->result.read_error, sizeof(job->result.read_error), "%s",
-                job->result.read_error_set ? error : "");
+        const bool read = btbh_gpu_read_file_inline(job->path, &job->file, &size);
+        job->read_ns = timed ? SDL_GetTicksNS() - since : 0u;
+        if (!read) {
             job->file = NULL;
+            btbh_gpu_decode_read_failed(job, false);
             return false;
         }
+        job->read_whole = true;
         job->result.encoded_size = size;
     }
     if (job->result.encoded_size == 0u || job->result.encoded_size > (size_t)INT_MAX) {
@@ -2441,21 +2551,98 @@ static bool btbh_gpu_decode_begin(BTBHGPUDecodeJob *job, bool on_worker) {
     return true;
 }
 
-/* The pixels' bytes the image's header promises (w x h x 4), 0 when stb_image can't read it (the decode will fail). */
-static uint64_t btbh_gpu_decode_estimate(const BTBHGPUDecodeJob *job) {
-    const uint8_t *encoded = job->file != NULL ? job->file : job->memory;
-    int width = 0;
-    int height = 0;
-    int channels = 0;
-    if (encoded == NULL ||
-        !stbi_info_from_memory(encoded, (int)job->result.encoded_size, &width, &height, &channels) ||
-        width <= 0 || height <= 0) {
-        return 0u;
+/* What a worker reads first: a file's head, the file left open for the rest (an embedded image is all there). */
+typedef struct BTBHGPUDecodeHead {
+    SDL_IOStream *stream;
+    uint8_t *bytes;              /* a file's head (owned) */
+    const uint8_t *view;         /* the head: bytes, or the embedded image */
+    size_t length;
+    uint64_t size;               /* the whole image's */
+} BTBHGPUDecodeHead;
+
+static void btbh_gpu_decode_close(BTBHGPUDecodeHead *head) {
+    if (head->stream != NULL) {
+        SDL_CloseIO(head->stream);
+        head->stream = NULL;
     }
-    return (uint64_t)width * (uint64_t)height * 4u;
+    free(head->bytes);
+    head->bytes = NULL;
+    head->view = NULL;
 }
 
-/* A job's run, second part: stb_image to RGBA8 (as btbh_gpu_window_texture_load_format and btbh_gpu_model.c's
+/* A worker's first read: the head (the same calls as btbh_gpu_read_file_inline, its first part; SDL's error cleared
+   first). False when the read failed (the result says so). */
+static bool btbh_gpu_decode_head(BTBHGPUDecodeJob *job, BTBHGPUDecodeHead *head) {
+    SDL_zerop(head);
+    if (job->path == NULL) {
+        head->view = job->memory;
+        head->length = job->memory_size;
+        head->size = job->memory_size;
+        return true;
+    }
+    const bool timed = job->set->timed;
+    const uint64_t since = timed ? SDL_GetTicksNS() : 0u;
+    SDL_ClearError();
+    head->stream = SDL_IOFromFile(job->path, "rb");
+    bool read = head->stream != NULL;
+    if (read) {
+        const Sint64 length = SDL_GetIOSize(head->stream);
+        read = length > 0 && (uint64_t)length <= (uint64_t)SIZE_MAX;
+        if (read) {
+            head->size = (uint64_t)length;
+            head->length = (size_t)SDL_min(head->size, (uint64_t)BTBH_GPU_DECODE_HEAD_BYTES);
+            head->bytes = (uint8_t *)malloc(head->length);
+            read = head->bytes != NULL && SDL_ReadIO(head->stream, head->bytes, head->length) == head->length;
+        }
+    }
+    job->read_ns += timed ? SDL_GetTicksNS() - since : 0u;
+    if (!read) {
+        btbh_gpu_decode_read_failed(job, true);
+        btbh_gpu_decode_close(head);
+        return false;
+    }
+    head->view = head->bytes;
+    return true;
+}
+
+/* A worker's second read, once its need is reserved: the whole file into job->file (the head's bytes first, then the
+   rest from where the head stopped: each byte read once), the file closed. False when the read failed or there is
+   nothing to decode (the result says so, as btbh_gpu_decode_begin). */
+static bool btbh_gpu_decode_rest(BTBHGPUDecodeJob *job, BTBHGPUDecodeHead *head) {
+    if (job->path == NULL) {
+        btbh_gpu_decode_close(head);
+        return job->result.encoded_size > 0u && job->result.encoded_size <= (size_t)INT_MAX;
+    }
+    const bool timed = job->set->timed;
+    const uint64_t since = timed ? SDL_GetTicksNS() : 0u;
+    bool read = true;
+    if (head->size <= (uint64_t)INT_MAX) {
+        uint8_t *data = (uint8_t *)malloc((size_t)head->size);
+        read = data != NULL;
+        if (read) {
+            (void)memcpy(data, head->bytes, head->length);
+            const size_t rest = (size_t)head->size - head->length;
+            read = rest == 0u || SDL_ReadIO(head->stream, data + head->length, rest) == rest;
+        }
+        if (read) {
+            job->file = data;
+            job->read_whole = true;
+        } else {
+            free(data);
+        }
+    }
+    btbh_gpu_decode_close(head);
+    job->read_ns += timed ? SDL_GetTicksNS() - since : 0u;
+    if (!read) {
+        btbh_gpu_decode_read_failed(job, true);
+        return false;
+    }
+    /* (Past INT_MAX nothing is read: the result's size says "too large", as after the inline read.) */
+    job->result.encoded_size = (size_t)head->size;
+    return job->file != NULL;
+}
+
+/* A job's decode: stb_image to RGBA8 (as btbh_gpu_window_texture_load_format and btbh_gpu_model.c's
    btbh_gpu_model_decode_texture decode), the file's bytes freed after. */
 static void btbh_gpu_decode_finish(BTBHGPUDecodeJob *job, bool on_worker) {
     const bool timed = job->set->timed;
@@ -2484,26 +2671,41 @@ static void btbh_gpu_decode_finish(BTBHGPUDecodeJob *job, bool on_worker) {
     job->file = NULL;
 }
 
-/* A job run on the calling thread (no worker had started it, or one gave it back): read, decode, its decode reserved
-   on the set while in flight (so workers count it), and done. Called and returning with the pool's lock held. */
+/* (Under the pool's lock.) A run's end: its reservation released, its pixels held, done; the loads waiting told, and
+   the workers too (the room it reserved, less its pixels, is free again). */
+static void btbh_gpu_decode_end(BTBHGPUDecodeSet *set, BTBHGPUDecodeJob *job) {
+    BTBHGPUDecodePool *pool = &btbh_gpu_decode_pool;
+    pool->stats.file_reads += job->read_whole ? 1u : 0u;
+    set->reserved_bytes -= SDL_min(set->reserved_bytes, job->reserved);
+    job->reserved = 0u;
+    set->held_bytes += job->pixel_bytes;
+    btbh_gpu_decode_note_peak(set);
+    job->done = true;
+    SDL_BroadcastCondition(pool->finished);
+    SDL_BroadcastCondition(pool->wake);
+}
+
+/* A job run on the calling thread (no worker had started it, or one gave it back, or a take after its pixels went):
+   read whole, its need reserved on the set while it decodes (so the workers count it), decoded, done. Called and
+   returning with the pool's lock held. */
 static void btbh_gpu_decode_run_here(BTBHGPUDecodeSet *set, BTBHGPUDecodeJob *job) {
     BTBHGPUDecodePool *pool = &btbh_gpu_decode_pool;
     SDL_UnlockMutex(pool->lock);
-    const bool decodable = btbh_gpu_decode_begin(job, false);
-    const uint64_t estimate = decodable ? btbh_gpu_decode_estimate(job) : 0u;
+    const bool decodable = btbh_gpu_decode_begin(job);
+    const uint8_t *encoded = job->file != NULL ? job->file : job->memory;
+    const uint64_t need = decodable
+        ? btbh_gpu_decode_need(encoded, job->result.encoded_size, job->result.encoded_size, job->file != NULL)
+        : 0u;
     SDL_LockMutex(pool->lock);
-    set->reserved_bytes += estimate;
+    job->reserved = need;
+    set->reserved_bytes += need;
     btbh_gpu_decode_note_peak(set);
     SDL_UnlockMutex(pool->lock);
     if (decodable) {
         btbh_gpu_decode_finish(job, false);
     }
     SDL_LockMutex(pool->lock);
-    set->reserved_bytes -= estimate;
-    set->held_bytes += job->pixel_bytes;
-    btbh_gpu_decode_note_peak(set);
-    job->done = true;
-    SDL_BroadcastCondition(pool->finished);
+    btbh_gpu_decode_end(set, job);
 }
 
 static int SDLCALL btbh_gpu_decode_worker(void *data) {
@@ -2511,13 +2713,13 @@ static int SDLCALL btbh_gpu_decode_worker(void *data) {
     BTBHGPUDecodePool *pool = &btbh_gpu_decode_pool;
     SDL_LockMutex(pool->lock);
     while (!pool->stopping) {
-        /* The first job in queue order whose decode keeps its load within BTBH_GPU_DECODE_AHEAD_BYTES of pixels held
-           and in flight (by its header's size once known). */
+        /* The first job in queue order that isn't the calling thread's alone and whose run keeps its load within
+           BTBH_GPU_DECODE_AHEAD_BYTES (by its need once known; while there is room at all before). */
         BTBHGPUDecodeJob *job = pool->queue_first;
         bool passed = false;
-        while (job != NULL && !btbh_gpu_decode_fits(job->set, job->estimate)) {
+        while (job != NULL && (job->caller_only || !btbh_gpu_decode_fits(job->set, job->need))) {
+            passed = passed || !job->caller_only;
             job = job->queue_next;
-            passed = true;
         }
         pool->stats.held_waits += passed ? 1u : 0u;
         if (job == NULL) {
@@ -2527,23 +2729,28 @@ static int SDLCALL btbh_gpu_decode_worker(void *data) {
         btbh_gpu_decode_unqueue(job);
         job->started = true;
         BTBHGPUDecodeSet *set = job->set;
-        /* (A job given back before has its size: reserved now, so no other worker takes the room while this one reads
-           it, and it isn't given back twice.) */
-        job->reserved = job->estimate;
+        /* (A job whose need is known, given back before, is reserved now: no other worker takes its room while this one
+           reads it, and it isn't given back twice.) */
+        const bool sized = job->need != 0u;
+        job->reserved = job->need;
         set->reserved_bytes += job->reserved;
         btbh_gpu_decode_note_peak(set);
         SDL_UnlockMutex(pool->lock);
-        const bool decodable = btbh_gpu_decode_begin(job, true);
-        const uint64_t estimate = !decodable ? 0u : job->estimate != 0u ? job->estimate : btbh_gpu_decode_estimate(job);
+        btbh_gpu_decode_reset(job, true);
+        BTBHGPUDecodeHead head;
+        const bool opened = btbh_gpu_decode_head(job, &head);
+        const uint64_t need = !opened || sized ? job->need
+                                              : btbh_gpu_decode_need(head.view, head.length, head.size, job->path != NULL);
         SDL_LockMutex(pool->lock);
-        if (job->reserved == 0u && estimate > 0u && !btbh_gpu_decode_fits(set, estimate)) {
-            /* Its pixels would pass the bound: its read dropped (whoever runs it reads it again, so no encoded file
-               waits in memory either) and back to the front of the queue, for a worker once the load has used some of
-               its pixels, or for the calling thread when it needs it (0.26.1's one image at a time). */
-            uint8_t *file = job->file;
-            job->file = NULL;
-            job->estimate = estimate;
+        if (opened && !sized && (need == 0u || !btbh_gpu_decode_fits(set, need))) {
+            /* Its header doesn't read (the calling thread runs it: a decode the bound can't size), or its read and
+               decode would pass the bound: back to the front of the queue, its head dropped and nothing reserved (the
+               rest of the file was never read); for a worker once the load has used some pixels, or for the calling
+               thread when it needs it (0.26.1's one image at a time). */
+            job->need = need;
+            job->caller_only = need == 0u;
             job->started = false;
+            job->uncounted = false;
             job->queue_next = pool->queue_first;
             if (pool->queue_first != NULL) {
                 pool->queue_first->queue_previous = job;
@@ -2555,28 +2762,25 @@ static int SDLCALL btbh_gpu_decode_worker(void *data) {
             /* (A take waiting for it runs it itself.) */
             SDL_BroadcastCondition(pool->finished);
             SDL_UnlockMutex(pool->lock);
-            free(file);
+            btbh_gpu_decode_close(&head);
             SDL_LockMutex(pool->lock);
             continue;
         }
-        /* (Its decode's room: reserved at the pick, or now; none when there is nothing to decode.) */
-        set->reserved_bytes -= job->reserved;
-        job->reserved = estimate;
-        job->estimate = decodable ? estimate : job->estimate;
-        set->reserved_bytes += job->reserved;
-        btbh_gpu_decode_note_peak(set);
+        if (!sized) {
+            /* (0 when the read failed: nothing to decode.) */
+            job->need = need;
+            job->reserved = need;
+            set->reserved_bytes += need;
+            btbh_gpu_decode_note_peak(set);
+        }
         pool->stats.on_workers += 1u;
         SDL_UnlockMutex(pool->lock);
-        if (decodable) {
+        if (opened && btbh_gpu_decode_rest(job, &head)) {
             btbh_gpu_decode_finish(job, true);
         }
+        btbh_gpu_decode_close(&head);
         SDL_LockMutex(pool->lock);
-        set->reserved_bytes -= job->reserved;
-        job->reserved = 0u;
-        set->held_bytes += job->pixel_bytes;
-        btbh_gpu_decode_note_peak(set);
-        job->done = true;
-        SDL_BroadcastCondition(pool->finished);
+        btbh_gpu_decode_end(set, job);
     }
     SDL_UnlockMutex(pool->lock);
     return 0;
@@ -2758,7 +2962,7 @@ static const BTBHGPUDecodeResult *btbh_gpu_decode_set_take(BTBHGPUDecodeSet *set
     SDL_LockMutex(pool->lock);
     for (;;) {
         if (!job->started) {
-            /* No worker has it (or one gave it back for the bound): run here. */
+            /* No worker has it (or one gave it back: the bound, or a header it can't read): run here. */
             btbh_gpu_decode_unqueue(job);
             job->started = true;
             pool->stats.on_caller += 1u;
@@ -2845,23 +3049,25 @@ void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set) {
     const uint64_t since = btbh_gpu_load_clock();
     BTBHGPUDecodePool *pool = &btbh_gpu_decode_pool;
     SDL_LockMutex(pool->lock);
-    /* Every job not started is cancelled; a running one is waited for (a worker may give one back meanwhile: then it
-       is cancelled too). */
-    for (BTBHGPUDecodeJob *job = set->first; job != NULL; job = job->next) {
-        for (;;) {
+    /* Every job not started is cancelled at once, then the running ones are waited for, in passes: a job a worker gives
+       back meanwhile is cancelled by the next. (So a failed load's later images aren't read and decoded for nothing.) */
+    for (;;) {
+        bool running = false;
+        for (BTBHGPUDecodeJob *job = set->first; job != NULL; job = job->next) {
             if (!job->started) {
                 btbh_gpu_decode_unqueue(job);
                 job->started = true;
                 job->done = true;
                 job->cancelled = true;
                 pool->stats.cancelled += 1u;
-                break;
+            } else if (!job->done) {
+                running = true;
             }
-            if (job->done) {
-                break;
-            }
-            SDL_WaitCondition(pool->finished, pool->lock);
         }
+        if (!running) {
+            break;
+        }
+        SDL_WaitCondition(pool->finished, pool->lock);
     }
     SDL_UnlockMutex(pool->lock);
     BTBHGPUDecodeJob *job = set->first;
@@ -2870,6 +3076,7 @@ void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set) {
         /* (A job a worker decoded that the loop never took: its decode happened, so it counts, unused.) */
         btbh_gpu_decode_count(job, true);
         stbi_image_free(job->pixels);
+        free(job->result.read_error);
         free(job->file);
         free(job->path);
         free(job);
@@ -2894,6 +3101,10 @@ void btbh_gpu_decode_test_set_ahead_bytes(uint64_t bytes) {
     btbh_gpu_decode_pool.stats.peak_bytes = 0u;
     SDL_BroadcastCondition(btbh_gpu_decode_pool.wake);
     SDL_UnlockMutex(btbh_gpu_decode_pool.lock);
+}
+
+uint64_t btbh_gpu_decode_test_need(const uint8_t *encoded, size_t size, bool file) {
+    return btbh_gpu_decode_need(encoded, size, size, file);
 }
 
 void btbh_gpu_decode_test_stats(BTBHGPUDecodeTestStats *stats) {
