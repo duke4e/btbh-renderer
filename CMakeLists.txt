@@ -1780,6 +1780,41 @@ if(BTBH_BUILD_GPU_SPIKE)
             ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
         )
 
+        # Round 10 (diagnostic build, branch diag/start-prewarm-round10): the threaded prewarm
+        # (BTBH_GPU_DIAG_PREWARM_THREADS: each value makes what the single-threaded prewarm makes, nothing after it, the
+        # same pictures; the window's prewarm, the views' and in parts) and the pipeline cache
+        # (BTBH_GPU_DIAG_PIPELINE_CACHE: load, save, reload and refused files; skipped without the patched SDL) on a scene
+        # like Be The Bullet Hell v2's title prewarm; hidden windows. BTBH_R10_MODE=bench times one prewarm.
+        add_executable(btbh_gpu_prewarm_r10_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_prewarm_r10_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_prewarm_r10_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_prewarm_r10_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_prewarm_r10_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_prewarm_r10_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_prewarm_r10_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_prewarm_r10_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_prewarm_r10_smoke COMMAND btbh_gpu_prewarm_r10_smoke)
+        set_tests_properties(btbh_gpu_prewarm_r10_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # The lean look (RFC 0022 phase 2, since 0.25.0): the surface detail's bake (once a device, shared by every
         # runtime, its line once a process, a lean prewarm's, none without the bit, a missing bake shader, a stale lean
         # file), and in each lean file the L2 ambient, the L1 reflection, the wetness and the bake up close against the
