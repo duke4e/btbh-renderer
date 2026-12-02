@@ -1702,14 +1702,15 @@ void btbh_gpu_staging_release_device(SDL_GPUDevice *device);
    the thread that acquired it); uploads on other threads submit their own command buffer, as before. The batch is
    submitted (a "flush"):
    - at BTBH_GPU_UPLOAD_BATCH_COPIES ranges, or at its staging caps, after the upload that reached one or before one
-     that would pass it: the pool's chunks it has ranges in (each pinned whole until its fence) at half the budget's
-     bytes or half the pool's slots, and its uploads' buffers of their own at half the budget (with no pool,
-     BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET's bytes) (since the 0.26.1 review: it counted staged bytes, so chunks'
-     unused tails let it pin every slot);
+     that would pass it: the pool's bytes lent to its uploads at half the budget, or the pool's slots whose chunks
+     hold its ranges at half the 16 (each such chunk pinned whole until the batch's fence), and its uploads' buffers
+     of their own at half the budget (with no pool, BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET's bytes). (The 0.26.1
+     reviews: counting staged bytes alone let chunks' unused tails pin every slot; counting chunks' capacity made one
+     chunk of half the budget, a big texture's, submit every batch that took a small range from it.)
    - on its thread, when btbh_gpu_staging_acquire finds the pool busy while the batch holds chunks of it. On that
-     thread a busy pool is then tried again, making room from chunks nothing is lent from (idle ones too small first,
-     else ones the GPU may still read: SDL frees them after), so no upload of that thread, a streaming update's
-     included, takes a buffer of its own while a chunk can be freed;
+     thread every busy acquire, with or without an open batch, then tries the pool again, making room from chunks
+     nothing is lent from (idle ones too small first, else ones the GPU may still read: SDL frees them after), so no
+     upload of that thread, a streaming update's included, takes a buffer of its own while a chunk can be freed;
    - on its thread, before any other command buffer the core acquires and before any other submit (the macros below),
      before a read-back, at a frame's start (btbh_gpu_window_hdr_frame_start, where every present starts), before a
      wait for the GPU (SDL_WaitForGPUIdle, below; the scene prewarm's settling wait);
@@ -1718,8 +1719,9 @@ void btbh_gpu_staging_release_device(SDL_GPUDevice *device);
    upload's success means its copy is recorded; it is submitted at the next flush. The pool's ranges recorded into it
    stay lent until it is submitted, then are read by its fence (btbh_gpu_staging_submit_into's rules); upload buffers
    of their own are released once recorded (SDL frees them after the batch has run).
-   Every batch whose submit fails is logged (SDL_Log: its uploads and SDL's error), and the next upload that would
-   join a batch on that device fails with its message (its caller returns the usual failure); later ones batch again.
+   Every batch whose submit fails is logged (SDL_Log: its uploads, their copy ranges and SDL's error), and the next
+   upload that would join a batch on that device fails with its message (its caller returns the usual failure);
+   later ones batch again.
    BTBH_GPU_UPLOAD_BATCH=0, read when a device is made, turns it off for that device: 0.26.0's command buffer an
    upload. BTBH_GPU_LOG_UPLOADS=1 prints the counts below (a "BTBH_GPU_UPLOADS" line) at the first frame's start after
    a load's uploads, and at the device's shutdown. */
@@ -1751,7 +1753,7 @@ typedef struct BTBHGPUUploadStats {
     uint64_t batches;                                 /* batches submitted, or failed */
     uint64_t flushes[BTBH_GPU_UPLOAD_FLUSH_REASON_COUNT];
     uint64_t failed_batches;
-    uint64_t lost_uploads;                            /* ranges in the failed batches */
+    uint64_t lost_uploads;                            /* uploads in the failed batches */
     uint64_t submits;                                 /* every command buffer the core submitted, the batches too */
     uint64_t pool_fallbacks;                          /* uploads the busy pool gave a buffer of their own */
     uint64_t pool_fallbacks_batch_open;               /* of those, while the thread's batch was open */

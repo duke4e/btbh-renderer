@@ -1421,8 +1421,9 @@ static SDL_GPUTransferBuffer *btbh_gpu_staging_lend(uint32_t index, uint32_t siz
 
 /* Drops a chunk nothing is lent from, to free a slot or room in the budget: the largest the GPU is done with (too
    small for the range, or the search would have taken it), else the largest it may still read (SDL frees its buffer
-   once the GPU is done with it); false when every chunk is lent. (Lock held, polled; 0.26.1's retry on the device's
-   batching thread.) */
+   once the GPU is done with it, so until then the pool's memory can stand over the budget, as after 0.26.0's trim of
+   such a chunk); false when every chunk is lent. (Lock held, polled; 0.26.1's retry on the device's batching
+   thread.) */
 static bool btbh_gpu_staging_drop_unlent(void) {
     uint32_t pick = BTBH_GPU_STAGING_CHUNKS;
     bool pick_idle = false;
@@ -1518,8 +1519,27 @@ static SDL_GPUTransferBuffer *btbh_gpu_staging_try_lend(
     return transfer;
 }
 
+static bool btbh_gpu_upload_batch_on_thread(SDL_GPUDevice *device);
 static bool btbh_gpu_upload_batch_relieve_pool(SDL_GPUDevice *device);
 static void btbh_gpu_upload_note_pool_fallback(SDL_GPUDevice *device);
+
+/* btbh_gpu_staging_try_lend with make_room, if the device still has the pool and a budget for `size`. (Takes the
+   lock.) */
+static SDL_GPUTransferBuffer *btbh_gpu_staging_lend_making_room(
+    SDL_GPUDevice *device,
+    uint32_t size,
+    uint32_t *offset,
+    bool *busy
+) {
+    SDL_GPUTransferBuffer *transfer = NULL;
+    *busy = true;
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    if (device == btbh_gpu_staging_device && size <= btbh_gpu_staging_budget) {
+        transfer = btbh_gpu_staging_try_lend(device, size, offset, true, busy);
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    return transfer;
+}
 
 SDL_GPUTransferBuffer *btbh_gpu_staging_acquire(SDL_GPUDevice *device, uint32_t size, uint32_t *offset) {
     *offset = 0u;
@@ -1535,18 +1555,21 @@ SDL_GPUTransferBuffer *btbh_gpu_staging_acquire(SDL_GPUDevice *device, uint32_t 
     if (transfer != NULL || !busy) {
         return transfer;
     }
-    /* The pool is busy. Since 0.26.1, on the thread that batches the device's uploads: its open batch is submitted when
-       it holds chunks of the pool (they are then lent to nothing), and the pool tried again, making room from chunks
-       nothing is lent from, so that no upload of that thread, a streaming update's included, takes a buffer of its
-       own while a chunk could be freed. (Batching off, or another thread: 0.26.0's way.) */
-    if (btbh_gpu_upload_batch_relieve_pool(device)) {
-        SDL_LockSpinlock(&btbh_gpu_staging_lock);
-        if (device == btbh_gpu_staging_device && size <= btbh_gpu_staging_budget) {
-            transfer = btbh_gpu_staging_try_lend(device, size, offset, true, &busy);
-        }
-        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    /* The pool is busy. Since 0.26.1, on the thread that batches the device's uploads, whether or not a batch is open:
+       the pool is tried again, making room from chunks nothing is lent from (those the open batch holds are lent);
+       when that isn't enough and the open batch holds chunks of the pool, it is submitted (they are then lent to
+       nothing) and the pool tried once more. So no upload of that thread, a streaming update's included, takes a
+       buffer of its own while a chunk could be freed. (Batching off, or another thread: 0.26.0's way.) */
+    if (btbh_gpu_upload_batch_on_thread(device)) {
+        transfer = btbh_gpu_staging_lend_making_room(device, size, offset, &busy);
         if (transfer != NULL || !busy) {
             return transfer;
+        }
+        if (btbh_gpu_upload_batch_relieve_pool(device)) {
+            transfer = btbh_gpu_staging_lend_making_room(device, size, offset, &busy);
+            if (transfer != NULL || !busy) {
+                return transfer;
+            }
         }
     }
     /* Still busy: an upload buffer of its own, as without a budget. */
@@ -1654,8 +1677,9 @@ bool btbh_gpu_staging_submit_into(
     btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].serial = btbh_gpu_staging_submitted_serial;
     btbh_gpu_staging_fence_count += 1u;
     for (uint32_t index = 0u; index < transfer_count; ++index) {
-        /* (Since 0.26.1 a chunk a failed submit left untrusted, last_serial UINT64_MAX, stays so: it never starts
-           again, and goes once nothing is lent from it.) */
+        /* (Since 0.26.1 a chunk a failed submit left untrusted, last_serial UINT64_MAX, stays so: nothing is lent from
+           it again (no room after its cursor, never idle), and it goes when a trim or the batching thread's retry drops
+           it, once nothing is lent from it.) */
         if (chunks[index] != BTBH_GPU_STAGING_CHUNKS &&
             btbh_gpu_staging_chunks[chunks[index]].last_serial != UINT64_MAX) {
             btbh_gpu_staging_chunks[chunks[index]].last_serial = btbh_gpu_staging_submitted_serial;
@@ -1724,8 +1748,10 @@ typedef struct BTBHGPUUploadBatch {
     /* The rest is touched only on the home thread (and at the device's shutdown). */
     SDL_GPUCommandBuffer *command;  /* the open batch (NULL: none) */
     SDL_GPUCopyPass *copy;          /* its copy pass, while one is open */
-    uint32_t copies;                /* the ranges recorded */
-    uint64_t own_bytes;             /* its uploads with upload buffers of their own, rounded to the pool's alignment */
+    uint32_t uploads;               /* the uploads recorded */
+    uint32_t copies;                /* their copy ranges (a custom mesh's 2) */
+    uint64_t pool_bytes;            /* the pool's bytes lent to them, each upload's rounded to the pool's alignment */
+    uint64_t own_bytes;             /* their upload buffers of their own, rounded the same way */
     uint32_t chunk_ranges[BTBH_GPU_STAGING_CHUNKS]; /* the pool's ranges in it, by chunk (each still lent) */
     bool failed;                    /* a batch's submit failed: the next batched upload fails with `failure` */
     bool test_fail_next;            /* btbh_gpu_upload_batch_test_fail_next_submit */
@@ -1763,16 +1789,19 @@ static uint32_t btbh_gpu_upload_round(uint32_t bytes) {
     return rounded > UINT32_MAX ? UINT32_MAX : (uint32_t)rounded;
 }
 
-/* What a batch holds against its caps (since the 0.26.1 review): the pool's chunks it has ranges in, each pinned whole
-   until the batch is submitted and its fence has signalled, by capacity and by slot; and its uploads' buffers of their
-   own, by bytes. The caps: half the budget's bytes and half the pool's slots (the other half serves the uploads
-   meanwhile), and half the budget of buffers of their own (BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET's bytes without a
-   pool). */
+/* What a batch holds against its caps (since the 0.26.1 reviews): of the pool, the bytes lent to its uploads and the
+   slots whose chunks hold its ranges (each chunk pinned until the batch is submitted and its fence has signalled); and
+   its uploads' buffers of their own, by bytes. The caps: half the budget's bytes lent, or half the pool's 16 slots
+   (so the other half serves the uploads meanwhile: the first review's finding, a batch pinning every slot through its
+   chunks' unused tails), and half the budget of buffers of their own (BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET's bytes
+   without a pool). Not the chunks' capacity: one chunk of half the budget or more (made for an upload over a quarter of
+   it, a 4096 x 4096 texture's at 128 MiB) would then count as full from the first range, and every batch that took a
+   small range from it would be submitted alone (the second review's finding: 2,000 arena copies, 2,000 submits). */
 typedef struct BTBHGPUUploadBatchHold {
-    uint64_t chunk_bytes;
+    uint64_t lent_bytes;
     uint32_t chunks;
     uint64_t own_bytes;
-    uint64_t chunk_cap;
+    uint64_t pool_cap;
     uint64_t own_cap;
 } BTBHGPUUploadBatchHold;
 
@@ -1788,12 +1817,12 @@ static BTBHGPUUploadBatchHold btbh_gpu_upload_batch_hold(
     bool counted[BTBH_GPU_STAGING_CHUNKS];
     SDL_zeroa(counted);
     bool extra_own = false;
+    bool extra_pooled = false;
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
     const uint32_t budget = batch->device == btbh_gpu_staging_device ? btbh_gpu_staging_budget : 0u;
     for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
         if (batch->chunk_ranges[index] > 0u && btbh_gpu_staging_chunks[index].transfer != NULL) {
             counted[index] = true;
-            hold.chunk_bytes += btbh_gpu_staging_chunks[index].size;
             hold.chunks += 1u;
         }
     }
@@ -1804,28 +1833,32 @@ static BTBHGPUUploadBatchHold btbh_gpu_upload_batch_hold(
         const uint32_t chunk = btbh_gpu_staging_lending_chunk(batch->device, extra[index]);
         if (chunk == BTBH_GPU_STAGING_CHUNKS) {
             extra_own = true;
-        } else if (!counted[chunk]) {
-            counted[chunk] = true;
-            hold.chunk_bytes += btbh_gpu_staging_chunks[chunk].size;
-            hold.chunks += 1u;
+        } else {
+            extra_pooled = true;
+            if (!counted[chunk]) {
+                counted[chunk] = true;
+                hold.chunks += 1u;
+            }
         }
     }
     SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    /* (An upload with ranges of both kinds, a custom mesh's, counts its bytes in both: never less than it holds.) */
+    hold.lent_bytes = batch->pool_bytes + (extra_pooled ? btbh_gpu_upload_round(extra_bytes) : 0u);
     hold.own_bytes = batch->own_bytes + (extra_own ? btbh_gpu_upload_round(extra_bytes) : 0u);
-    hold.chunk_cap = SDL_max(budget / 2u, BTBH_GPU_STAGING_ALIGNMENT);
-    hold.own_cap = budget > 0u ? hold.chunk_cap : (uint64_t)BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET;
+    hold.pool_cap = SDL_max(budget / 2u, BTBH_GPU_STAGING_ALIGNMENT);
+    hold.own_cap = budget > 0u ? hold.pool_cap : (uint64_t)BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET;
     return hold;
 }
 
 /* Whether `hold` passes the caps (`reached`: or reaches them). */
 static bool btbh_gpu_upload_batch_hold_over(const BTBHGPUUploadBatchHold *hold, bool reached) {
     const uint64_t half_slots = BTBH_GPU_STAGING_CHUNKS / 2u;
-    const bool chunks_over = hold->chunks > 0u &&
-        (reached ? hold->chunk_bytes >= hold->chunk_cap || hold->chunks >= half_slots
-                 : hold->chunk_bytes > hold->chunk_cap || hold->chunks > half_slots);
+    const bool pool_over = hold->chunks > 0u &&
+        (reached ? hold->lent_bytes >= hold->pool_cap || hold->chunks >= half_slots
+                 : hold->lent_bytes > hold->pool_cap || hold->chunks > half_slots);
     const bool own_over = hold->own_bytes > 0u &&
         (reached ? hold->own_bytes >= hold->own_cap : hold->own_bytes > hold->own_cap);
-    return chunks_over || own_over;
+    return pool_over || own_over;
 }
 
 /* The calling thread's batch slot for `device`, or NULL (another thread's device, batching off, no slot). */
@@ -1942,8 +1975,11 @@ static void btbh_gpu_upload_batch_submit(BTBHGPUUploadBatch *batch, BTBHGPUUploa
     uint32_t ranges[BTBH_GPU_STAGING_CHUNKS];
     SDL_memcpy(ranges, batch->chunk_ranges, sizeof(ranges));
     SDL_zeroa(batch->chunk_ranges);
+    const uint32_t uploads = batch->uploads;
     const uint32_t copies = batch->copies;
+    batch->uploads = 0u;
     batch->copies = 0u;
+    batch->pool_bytes = 0u;
     batch->own_bytes = 0u;
     const bool cancel = batch->test_fail_next;
     batch->test_fail_next = false;
@@ -1959,7 +1995,7 @@ static void btbh_gpu_upload_batch_submit(BTBHGPUUploadBatch *batch, BTBHGPUUploa
     btbh_gpu_upload_totals.largest_batch_chunks = SDL_max(btbh_gpu_upload_totals.largest_batch_chunks, chunks);
     if (!submitted) {
         btbh_gpu_upload_totals.failed_batches += 1u;
-        btbh_gpu_upload_totals.lost_uploads += copies;
+        btbh_gpu_upload_totals.lost_uploads += uploads;
     }
     SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
     if (!submitted) {
@@ -1967,33 +2003,42 @@ static void btbh_gpu_upload_batch_submit(BTBHGPUUploadBatch *batch, BTBHGPUUploa
         (void)snprintf(
             batch->failure,
             sizeof(batch->failure),
-            "An earlier upload batch failed to submit, its %u uploads lost: %s",
+            "An earlier upload batch failed to submit, its %u uploads (%u copy ranges) lost: %s",
+            (unsigned)uploads,
             (unsigned)copies,
             error != NULL && error[0] != '\0' ? error : "SDL set no error"
         );
         batch->failed = true;
         /* (Every one: a failed submit is rare, a lost device's.) */
-        SDL_Log("BTBH_GPU_UPLOADS: an upload batch failed to submit (%u uploads lost, at %s): %s", (unsigned)copies,
-            btbh_gpu_upload_flush_name(reason), error != NULL && error[0] != '\0' ? error : "SDL set no error");
+        SDL_Log("BTBH_GPU_UPLOADS: an upload batch failed to submit (%u uploads, %u copy ranges lost, at %s): %s",
+            (unsigned)uploads, (unsigned)copies, btbh_gpu_upload_flush_name(reason),
+            error != NULL && error[0] != '\0' ? error : "SDL set no error");
     }
 }
 
-/* btbh_gpu_staging_acquire's busy pool: whether the calling thread batches `device`'s uploads (then the pool is tried
-   again, making room), its open batch submitted first (reason "pool") when it holds chunks of the pool, so that
-   nothing is lent from them. */
+/* btbh_gpu_staging_acquire's busy pool, when making room from the chunks nothing is lent from wasn't enough: the
+   calling thread's open batch on `device` is submitted (reason "pool") if it holds chunks of the pool, so that nothing
+   is lent from them; false when there was none. */
 static bool btbh_gpu_upload_batch_relieve_pool(SDL_GPUDevice *device) {
     BTBHGPUUploadBatch *batch = btbh_gpu_upload_batch_of_thread(device);
-    if (batch == NULL) {
+    if (batch == NULL || batch->command == NULL) {
         return false;
     }
     bool holds = false;
     for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
         holds = holds || batch->chunk_ranges[index] > 0u;
     }
-    if (batch->command != NULL && holds) {
-        btbh_gpu_upload_batch_submit(batch, BTBH_GPU_UPLOAD_FLUSH_POOL);
+    if (!holds) {
+        return false;
     }
+    btbh_gpu_upload_batch_submit(batch, BTBH_GPU_UPLOAD_FLUSH_POOL);
     return true;
+}
+
+/* Whether the calling thread batches `device`'s uploads (its home thread, batching on): btbh_gpu_staging_acquire then
+   retries a busy pool. */
+static bool btbh_gpu_upload_batch_on_thread(SDL_GPUDevice *device) {
+    return btbh_gpu_upload_batch_of_thread(device) != NULL;
 }
 
 /* Counts an upload the busy pool gave a buffer of its own, and whether the calling thread's batch was open then. */
@@ -2185,6 +2230,7 @@ void btbh_gpu_upload_batch_add(
 ) {
     BTBHGPUUploadBatch *batch = btbh_gpu_upload_batch_of_thread(device);
     bool own = false;
+    bool pooled = false;
     for (uint32_t index = 0u; index < transfer_count; ++index) {
         if (transfers[index] == NULL) {
             continue;
@@ -2194,6 +2240,7 @@ void btbh_gpu_upload_batch_add(
         if (chunk != BTBH_GPU_STAGING_CHUNKS && batch != NULL) {
             /* (The range stays lent until the batch is submitted, so its chunk neither starts again nor goes.) */
             batch->chunk_ranges[chunk] += 1u;
+            pooled = true;
         }
         SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
         if (chunk == BTBH_GPU_STAGING_CHUNKS) {
@@ -2210,6 +2257,11 @@ void btbh_gpu_upload_batch_add(
     SDL_UnlockSpinlock(&btbh_gpu_upload_lock);
     if (batch == NULL || batch->command == NULL) {
         return;
+    }
+    batch->uploads += 1u;
+    /* (An upload with ranges of both kinds counts its bytes in both, as btbh_gpu_upload_batch_hold does.) */
+    if (pooled) {
+        batch->pool_bytes += btbh_gpu_upload_round(staged_bytes);
     }
     if (own) {
         batch->own_bytes += btbh_gpu_upload_round(staged_bytes);

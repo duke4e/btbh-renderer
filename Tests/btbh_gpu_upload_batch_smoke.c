@@ -10,6 +10,9 @@
  * - the pool under pressure (the 0.26.1 review): a 128 MiB budget, 20 textures just over 4 MiB (8 MiB chunks), a whole
  *   texture updated mid-batch and the budget cut under an open batch: no batch holds more than 8 of the 16 chunks, and
  *   with the batch on no upload gets a buffer of its own from the busy pool;
+ * - one big chunk (the second review): a 4096 x 4096 texture at a 128 MiB budget (with and without a wait after it), a
+ *   3000 x 3000 one, and a 1500 x 1500 one at the default budget, each on an emptied pool and followed by 2,000 arena
+ *   copies: with the batch on at most 8 submits each, not one a copy;
  * - mid-batch: a command buffer acquired before the batch opens and submitted while it is open, and a read-back of an
  *   upload still in the open batch (its acquire submits the batch first);
  * - a frame's start (btbh_gpu_window_present_clear) and another thread's uploads while this thread's batch is open
@@ -510,6 +513,55 @@ static RunResult run_device(bool expect_batch) {
             "%s: the update's command buffer didn't submit the batch", mode);
     }
     check_pieces(gpu, pieces.items + pool_first, pieces.count - pool_first, "the pool under pressure");
+
+    /* One big chunk (the second review): an upload over a quarter of the budget takes a chunk of half the budget or
+       more, and later small uploads land in it (in its free tail, or from its start once its fence has signalled).
+       Each case on an emptied pool: the big texture (and a wait for it, in one), then 1,000 shared meshes (2,000 arena
+       copies) and a wait. With the batch on they take a handful of submits, not one each. */
+    static const struct {
+        uint32_t budget_mib;
+        uint32_t side;
+        bool wait;
+    } big_cases[] = {
+        { 128u, 4096u, false },
+        { 128u, 4096u, true },
+        { 128u, 3000u, false },
+        { 32u, 1500u, false },
+    };
+    for (uint32_t big = 0u; big < (uint32_t)SDL_arraysize(big_cases); ++big) {
+        Pieces big_pieces;
+        memset(&big_pieces, 0, sizeof(big_pieces));
+        (void)SDL_WaitForGPUIdle(gpu);
+        /* (Budget 0 drops every chunk, none being lent after the wait.) */
+        assert(btbh_gpu_device_set_upload_staging_budget(device, 0u) == BTBH_GPU_OK);
+        assert(btbh_gpu_device_set_upload_staging_budget(device, big_cases[big].budget_mib * 1024u * 1024u) ==
+            BTBH_GPU_OK);
+        BTBHGPUTexture *texture = make_texture(window, &big_pieces, 95000u + big, big_cases[big].side,
+            big_cases[big].side);
+        assert(texture != NULL);
+        if (big_cases[big].wait) {
+            (void)SDL_WaitForGPUIdle(gpu);
+        }
+        const BTBHGPUUploadStats before_big = stats_now();
+        for (uint32_t index = 0u; index < 1000u; ++index) {
+            (void)make_mesh(window, &big_pieces, 96000u + big * 1000u + index, true);
+        }
+        (void)SDL_WaitForGPUIdle(gpu);
+        const BTBHGPUUploadStats after_big = stats_now();
+        const unsigned long long submits = (unsigned long long)(after_big.submits - before_big.submits);
+        printf("%s: a %ux%u texture at a %u MiB budget%s, then 2,000 arena copies: %llu submits\n", mode,
+            (unsigned)big_cases[big].side, (unsigned)big_cases[big].side, (unsigned)big_cases[big].budget_mib,
+            big_cases[big].wait ? " and a wait" : "", submits);
+        if (expect_batch) {
+            CHECK(submits <= 8u, "%s: a %u texture's chunk made 2,000 arena copies take %llu submits", mode,
+                (unsigned)big_cases[big].side, submits);
+        } else {
+            CHECK(submits == 2000u, "%s: 2,000 arena copies took %llu submits", mode, submits);
+        }
+        check_pieces(gpu, big_pieces.items, big_pieces.count, "a big chunk");
+        pieces_free(&big_pieces);
+        btbh_gpu_texture_destroy(texture);
+    }
     assert(btbh_gpu_device_set_upload_staging_budget(device, BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET) == BTBH_GPU_OK);
 
     /* Mid-batch: a command buffer acquired before the batch opens and submitted while it is open; a read-back of an

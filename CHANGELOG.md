@@ -26,16 +26,23 @@ any other command buffer or submit) took the libraries from 33.7-47.6 s to 2.9-4
   meshes made with buffers of their own are recorded into it, in one copy pass (a texture's mips end it for their
   blits; the next upload opens another), instead of a command buffer each. A batched upload's success means its copy
   is recorded; it is submitted at the next flush point. The batch is submitted ("flushed"):
-  - after 512 ranges (`BTBH_GPU_UPLOAD_BATCH_COPIES`, the diagnostic's), or at its staging caps, counted in what it
-    pins: the pool chunks it has ranges in (each pinned whole until its fence) at half the budget's bytes or half the
-    pool's 16 slots, and its uploads' buffers of their own at half the budget (32 MiB without a budget). Before the
-    upload that would pass a cap, or after the one that reached it;
-  - when an upload on the batch's thread finds the staging pool busy while the batch holds chunks of it. On that
-    thread a busy pool is then tried again, making room from chunks nothing is lent from (idle ones first, else ones
-    the GPU may still read: SDL frees them after), so no upload of that thread, a streaming update's included, takes
-    a one-off upload buffer while a chunk can be freed. This also covers a case 0.26.0's pool has on any thread: its
-    16 slots held by idle chunks too small for an upload while the budget has room (it drops chunks only to make room
-    in the budget), so every bigger upload got a buffer of its own; with a 128 MiB budget, 16 chunks of 4 MiB do it;
+  - after 512 ranges (`BTBH_GPU_UPLOAD_BATCH_COPIES`, the diagnostic's), or at its staging caps: the pool's bytes
+    lent to its uploads at half the budget, or the pool's slots whose chunks hold its ranges at half the 16 (each such
+    chunk pinned whole until the batch's fence), and its uploads' buffers of their own at half the budget (32 MiB
+    without a budget). Before the upload that would pass a cap, or after the one that reached it. Neither staged bytes
+    alone (chunks' unused tails let a batch pin all 16 slots: the first review) nor the chunks' capacity (one chunk of
+    half the budget or more, made for an upload over a quarter of it, counted as full from its first range, and every
+    batch that took a small range from it was submitted alone: the second review, 2,000 submits for 2,000 arena copies
+    after a 4096 x 4096 texture at 128 MiB);
+  - when an upload on the batch's thread finds the staging pool busy, can't make room from the chunks the batch
+    doesn't hold, and the batch holds chunks of it. On that thread every busy acquire, with or without an open batch,
+    first tries the pool again making room from chunks nothing is lent from (idle ones first, else ones the GPU may
+    still read: SDL frees them after, so the pool can stand over its budget until then, as after 0.26.0's trim), then
+    submits the batch and tries once more; so no upload of that thread, a streaming update's included, takes a one-off
+    upload buffer while a chunk can be freed. On that thread this also covers a case 0.26.0's pool has: its 16 slots
+    held by idle chunks too small for an upload while the budget has room (it drops chunks only to make room in the
+    budget), so every bigger upload got a buffer of its own; with a 128 MiB budget, 16 chunks of 4 MiB do it. Other
+    threads, and batching off, keep 0.26.0's fallback;
   - before any other command buffer the core acquires (the internal `SDL_AcquireGPUCommandBuffer` macro: a frame's, a
     render into a target's, a read-back's, an update's, the cost log's) and before any other submit (the counted
     submit macros), so everything submitted later runs after it, as each upload's own command buffer did;
@@ -52,13 +59,14 @@ any other command buffer or submit) took the libraries from 33.7-47.6 s to 2.9-4
   again from 0 nor is trimmed or dropped), then is read by the batch's fence like any upload's; an upload buffer of its
   own is released once recorded (SDL frees it after the batch has run). A budget lowered meanwhile trims only idle
   chunks, as before.
-- **A failed batch submit:** every one is logged (`SDL_Log`, logcat on Android: its uploads, the flush point and
-  SDL's error), and the next upload that would join a batch on that device fails with "An earlier upload batch failed
-  to submit, its <n> uploads lost: <SDL's error>" in its report; later uploads batch again. The failed batch's pool
-  chunks aren't trusted again (as a failed upload's), and an untrusted chunk now stays so: a later successful submit
-  that read it (a batch's, or 0.26.0's own-submit path's) no longer gives it a finished serial back, so it never starts
-  again and goes once nothing is lent from it. A batch that can't be opened (its acquire or copy pass) fails that
-  upload with SDL's error, as 0.26.0's acquire did.
+- **A failed batch submit:** every one is logged (`SDL_Log`, logcat on Android: its uploads, their copy ranges, the
+  flush point and SDL's error), and the next upload that would join a batch on that device fails with "An earlier
+  upload batch failed to submit, its <n> uploads (<m> copy ranges) lost: <SDL's error>" in its report; later uploads
+  batch again. The failed batch's pool chunks aren't trusted again (as a failed upload's), and an untrusted chunk now
+  stays so: a later successful submit that read it (a batch's, or 0.26.0's own-submit path's) no longer gives it a
+  finished serial back, so nothing is lent from it again; it goes when a trim (a budget lowered, or room needed for a
+  new chunk) or the batching thread's retry drops it, once nothing is lent from it. A batch that can't be opened (its
+  acquire or copy pass) fails that upload with SDL's error, as 0.26.0's acquire did.
 - **Not batched** (counted): texture updates (`btbh_gpu_texture_update_rgba8`), custom mesh updates, instance buffer
   uploads with a submission of their own, the BRDF table and the SDF terrain's mask: a host may stream them each
   frame; uploads recorded into a waiting frame and queued uploads stay in their frame.
@@ -83,9 +91,13 @@ On Windows (Vulkan, RTX 3070 Ti), uploads and the core's submits, with the batch
   4,956 submits, 218-389 ms (median 248) off. Windows doesn't show the Adreno's 5.6 ms a command buffer; the counts
   are what carries over. After the review's fixes the counts are the same (no cap or pool flush in this load).
 - The smoke's pool under pressure (a 128 MiB budget, 20 textures just over 4 MiB, a whole texture updated mid-batch,
-  the budget cut to 32 MiB under an open batch): at most 8 chunks a batch, 1 flush at the chunk caps, 4-5 for the
-  pool, no one-off upload buffer, every byte read back. With the chunk caps taken out a batch held all 16 chunks; with
-  the retry taken out the busy pool gave 11 one-off buffers while the batch was open.
+  the budget cut to 32 MiB under an open batch): at most 8 chunks a batch, 1 flush at the caps, 1 for the pool, no
+  one-off upload buffer, every byte read back. With the slot cap taken out a batch held 13 chunks; with the retry
+  taken out the busy pool gave 11 one-off buffers while the batch was open.
+- The smoke's big chunks (the second review's probe): a 4096 x 4096 texture at a 128 MiB budget, with and without a
+  wait after it, a 3000 x 3000 one, and a 1500 x 1500 one at the default budget, each on an emptied pool and followed
+  by 2,000 arena copies: 4 submits each with the batch on (2,000 off), every byte read back. Capping on the chunks'
+  capacity instead brings back 2,000.
 
 Checks on the branch, before and again after the independent review's fixes (Windows, Vulkan): `check.ps1` 67/67
 (0.26.0's 65, `btbh_gpu_upload_batch_smoke` and its `_off` run); the Swift suite 306 tests (2 skipped, 0 failures);
