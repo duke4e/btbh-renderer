@@ -162,8 +162,31 @@ if(BTBH_BUILD_GPU_SPIKE OR BTBH_BUILD_GPU_PACKAGE_RUNTIME)
             string(REGEX REPLACE "(^| )[/-]Z[7iI]( |$)" " " ${_btbh_variable} "${${_btbh_variable}}")
         endforeach()
     endif()
+    # SDL's source tree (since 0.27.0): the external/SDL submodule, unpatched, unless BTBH_SDL_SOURCE_DIR names another
+    # tree or BTBH_SDL_PATCH_PIPELINE_CACHE asks for a patched copy (the Vulkan pipeline cache, btbh_gpu.h's
+    # BTBHGPUDeviceOptions). The submodule itself is never patched.
+    set(BTBH_SDL_SOURCE_DIR "${BTBH_RENDERER_ROOT}/external/SDL" CACHE PATH
+        "SDL3's source tree (default: the external/SDL submodule, unpatched)")
+    option(
+        BTBH_SDL_PATCH_PIPELINE_CACHE
+        "Build SDL3 from a copy of BTBH_SDL_SOURCE_DIR (a git work tree) in the build folder with patches/sdl-vk-pipeline-cache.patch applied"
+        OFF
+    )
+    set(_btbh_sdl_tree "${BTBH_SDL_SOURCE_DIR}")
+    if(BTBH_SDL_PATCH_PIPELINE_CACHE)
+        include("${BTBH_RENDERER_ROOT}/cmake/BTBHPatchedSDL.cmake")
+        btbh_patched_sdl_copy(
+            "${BTBH_SDL_SOURCE_DIR}"
+            "${BTBH_RENDERER_ROOT}/patches/sdl-vk-pipeline-cache.patch"
+            "${CMAKE_CURRENT_BINARY_DIR}/sdl-patched-src"
+            _btbh_sdl_tree
+        )
+        message(STATUS "BTBH_SDL_PATCH_PIPELINE_CACHE: SDL3 from ${_btbh_sdl_tree} (patches/sdl-vk-pipeline-cache.patch)")
+    elseif(NOT BTBH_SDL_SOURCE_DIR STREQUAL "${BTBH_RENDERER_ROOT}/external/SDL")
+        message(STATUS "BTBH_SDL_SOURCE_DIR: SDL3 from ${BTBH_SDL_SOURCE_DIR}")
+    endif()
     add_subdirectory(
-        "${BTBH_RENDERER_ROOT}/external/SDL"
+        "${_btbh_sdl_tree}"
         "${CMAKE_CURRENT_BINARY_DIR}/external/SDL"
         EXCLUDE_FROM_ALL
     )
@@ -756,6 +779,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_fsr3.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_instance_buffer.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_model.c"
+        "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_pipeline_cache.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_holographic_radiance_cascades.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_radiance_cascades.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_resources.c"
@@ -2042,6 +2066,42 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_lazy_creation_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_lazy_creation_smoke COMMAND btbh_gpu_lazy_creation_smoke)
         set_tests_properties(btbh_gpu_lazy_creation_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # The Vulkan pipeline cache (0.27.0, BTBHGPUDeviceOptions): every build checks the calls without a cache (no
+        # file, BTBH_GPU_PIPELINE_CACHE=0, a path too long, a file in use); with an SDL built with
+        # patches/sdl-vk-pipeline-cache.patch (BTBH_SDL_PATCH_PIPELINE_CACHE=ON) also cold, warm, unchanged, the
+        # explicit and the shutdown's saves, 13 refused files, failing saves, a torn .tmp and the environment's file,
+        # on Round 10's v2-like title prewarm; unpatched or on Metal that part is skipped. Hidden windows.
+        # BTBH_CACHE_SMOKE_MODE=bench times one prewarm.
+        add_executable(btbh_gpu_pipeline_cache_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_pipeline_cache_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_pipeline_cache_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_pipeline_cache_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_pipeline_cache_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_pipeline_cache_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_pipeline_cache_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_pipeline_cache_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_pipeline_cache_smoke COMMAND btbh_gpu_pipeline_cache_smoke)
+        set_tests_properties(btbh_gpu_pipeline_cache_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # RFC 0011 phase 1 (0.10.0): custom meshes in the shared geometry buffers and same-material runs draw byte
         # for byte as before, through every pass that encodes batches; the shared meshes' refusals and lifetime

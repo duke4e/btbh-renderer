@@ -165,6 +165,14 @@ BTBHGPUDevice *btbh_gpu_device_create(
     const BTBHGPUDeviceDescriptor *descriptor,
     BTBHGPUDeviceReport *report
 ) {
+    return btbh_gpu_device_create_ex(descriptor, NULL, report);
+}
+
+BTBHGPUDevice *btbh_gpu_device_create_ex(
+    const BTBHGPUDeviceDescriptor *descriptor,
+    const BTBHGPUDeviceOptions *options,
+    BTBHGPUDeviceReport *report
+) {
     if (descriptor == NULL || report == NULL) {
         return NULL;
     }
@@ -178,6 +186,19 @@ BTBHGPUDevice *btbh_gpu_device_create(
             "Invalid GPU backend request"
         );
         return NULL;
+    }
+    if (options != NULL) {
+        for (size_t index = 0u; index < SDL_arraysize(options->reserved); ++index) {
+            if (options->reserved[index] != 0u) {
+                btbh_gpu_set_report_error(
+                    report,
+                    BTBH_GPU_INVALID_ARGUMENT,
+                    BTBH_GPU_ERROR_STAGE_DEVICE_PROPERTIES,
+                    "BTBHGPUDeviceOptions.reserved must be zero"
+                );
+                return NULL;
+            }
+        }
     }
 
     BTBHGPUDevice *device = calloc(1, sizeof(*device));
@@ -222,6 +243,13 @@ BTBHGPUDevice *btbh_gpu_device_create(
         return NULL;
     }
 
+    /* (Since 0.27.0: a named pipeline cache file asks the patched SDL for its VkPipelineCache; NULL and nothing set when
+       none is named, btbh_gpu_pipeline_cache.c.) */
+    device->pipeline_cache = btbh_gpu_pipeline_cache_prepare(
+        properties,
+        descriptor->backend,
+        options != NULL ? options->pipeline_cache_path : NULL
+    );
     device->gpu = SDL_CreateGPUDeviceWithProperties(properties);
     SDL_DestroyProperties(properties);
     if (device->gpu == NULL) {
@@ -267,6 +295,8 @@ BTBHGPUDevice *btbh_gpu_device_create(
     }
 
     report->error_stage = BTBH_GPU_ERROR_STAGE_NONE;
+    /* (Since 0.27.0: the pipeline cache's file checked against the device and handed over, before any pipeline.) */
+    btbh_gpu_pipeline_cache_open(device->pipeline_cache, device->gpu);
     btbh_gpu_staging_start(device, descriptor->backend);
     /* (Since 0.26.1: this thread's uploads are batched, btbh_gpu_internal.h.) */
     btbh_gpu_upload_batch_start(device->gpu);
@@ -300,9 +330,15 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
         device->lean_detail_sampler = NULL;
         device->lean_detail_texture = NULL;
         device->lean_detail_users = 0u;
+        /* (Since 0.27.0: the pipeline cache saved when pipelines were made since its last load or save.) */
+        btbh_gpu_pipeline_cache_close(device->pipeline_cache);
+        device->pipeline_cache = NULL;
         SDL_DestroyGPUDevice(device->gpu);
         device->gpu = NULL;
     }
+    /* (A device whose creation failed before SDL's device: its cache's state only.) */
+    btbh_gpu_pipeline_cache_close(device->pipeline_cache);
+    device->pipeline_cache = NULL;
     if (device->owns_video_subsystem) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         device->owns_video_subsystem = false;
@@ -830,9 +866,11 @@ SDL_GPUShader *btbh_gpu_create_shader_from(
 }
 
 /* Every graphics pipeline the renderer makes (a prewarm's, a present's, the canvas's, since 0.27.0 the canvas's made by a
-   scene prewarm) is made here, and every compute pipeline in btbh_gpu_create_compute_pipeline_from: the one place
-   where a pipeline cache (Round 10's VkPipelineCache, waiting on the decision to carry an SDL patch) would hand SDL its
-   cache, and where a threaded prewarm would queue them. */
+   scene prewarm) is made here, and every compute pipeline in btbh_gpu_create_compute_pipeline_from, and where a
+   threaded prewarm would queue them. Since 0.27.0 a device with a pipeline cache (btbh_gpu_pipeline_cache.c) makes them
+   through the patched SDL's VkPipelineCache, which the device holds: nothing to hand over here; the file is loaded
+   before the device's first pipeline and saved after prewarms (btbh_gpu_prewarm_count_end), on the host's call and at
+   the shutdown. */
 SDL_GPUGraphicsPipeline *btbh_gpu_create_graphics_pipeline_at(
     SDL_GPUDevice *device,
     const SDL_GPUGraphicsPipelineCreateInfo *info,
@@ -1050,6 +1088,14 @@ uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char 
             (unsigned)count->shaders,
             (unsigned)count->transfer_buffers,
             (double)(SDL_GetTicksNS() - scope->started_ticks) / 1000000.0
+        );
+    }
+    if (scope->previous == NULL && scope->window != NULL && scope->window->device != NULL) {
+        /* (Since 0.27.0: the pipeline cache's save after the outermost prewarm, when pipelines were made since its last
+           load or save; at most every 2 s while prewarms keep making them. Nothing without a cache.) */
+        btbh_gpu_pipeline_cache_prewarm_end(
+            scope->window->device,
+            count->graphics_pipelines + count->compute_pipelines
         );
     }
     return made;

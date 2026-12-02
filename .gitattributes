@@ -61,3 +61,9 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+###############################################################################
+# Since 0.27.0: patches for external/SDL (patches/sdl-vk-pipeline-cache.patch) apply to SDL's LF sources; kept byte
+# for byte on every checkout (no line-ending conversion).
+###############################################################################
+patches/*.patch -text

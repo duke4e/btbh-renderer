@@ -117,15 +117,110 @@ public enum GPUDeviceProbeError: Error, Equatable {
     case creationFailed(stage: Int32, message: String)
 }
 
+/// A device's Vulkan pipeline cache (`BTBHGPUPipelineCacheState`, since 0.27.0): see `GPUPipelineCacheStatus`.
+public enum GPUPipelineCacheState: UInt32, Equatable, Sendable {
+    /// No file named (or `BTBH_GPU_PIPELINE_CACHE=0`): the device runs as before 0.27.0.
+    case off = 0
+    /// A file was named but this device has no cache (not Vulkan, an SDL without the patch, the file in use, ...).
+    case unavailable = 1
+    /// The cache started empty: no file yet. The next save writes it.
+    case empty = 2
+    /// The file's data was handed to the driver.
+    case loaded = 3
+    /// The file was refused; nothing of it reached the driver, the cache started empty, the next save replaces it.
+    case rejected = 4
+}
+
+/// Why a pipeline cache is in its state (`BTBHGPUPipelineCacheReason`, since 0.27.0; btbh_gpu.h says each).
+public enum GPUPipelineCacheReason: UInt32, Equatable, Sendable {
+    /// (`BTBH_GPU_PIPELINE_CACHE_REASON_NONE`: loaded, or off without a file named.)
+    case noReason = 0
+    case turnedOff = 1
+    case notVulkan = 2
+    case sdlUnpatched = 3
+    case sdlPatchVersion = 4
+    case driverNoCache = 5
+    case fileInUse = 6
+    case pathTooLong = 7
+    case noMemory = 8
+    case noFile = 9
+    case readFailed = 10
+    case tooLarge = 11
+    case truncated = 12
+    case sizeMismatch = 13
+    case badMagic = 14
+    case formatVersion = 15
+    case rendererVersion = 16
+    case hashMismatch = 17
+    case vulkanHeader = 18
+    case otherVendor = 19
+    case otherDevice = 20
+    case otherDriver = 21
+    case driverRefused = 22
+}
+
+/// A device's Vulkan pipeline cache (`BTBHGPUPipelineCacheStatus`, since 0.27.0): the state, why, the sizes in bytes
+/// and the log's words, for a host's own log line.
+public struct GPUPipelineCacheStatus: Equatable, Sendable {
+    public let state: GPUPipelineCacheState
+    public let reason: GPUPipelineCacheReason
+    /// The file's size as found at the device's creation (0: none).
+    public let fileBytes: UInt64
+    /// The driver's data handed over (`.loaded`; else 0).
+    public let loadedBytes: UInt64
+    /// The driver's cache just after the load: about `loadedBytes` when the driver kept the data.
+    public let driverBytesAtLoad: UInt64
+    /// The driver's data at this device's last save (0 before the first).
+    public let driverBytes: UInt64
+    /// The file's size after this device's last write (0 before the first).
+    public let savedBytes: UInt64
+    public let saves: UInt32
+    public let unchangedSaves: UInt32
+    public let failedSaves: UInt32
+    public let loadMilliseconds: Double
+    public let saveMilliseconds: Double
+    /// The load's verdict, as the log line gives it after the file's path.
+    public let message: String
+    /// The last save's outcome ("saved ...", "unchanged ...", "error: ..."); "" before the first.
+    public let saveMessage: String
+
+    @MainActor
+    fileprivate init(_ status: inout BTBHGPUPipelineCacheStatus) {
+        state = GPUPipelineCacheState(
+            rawValue: UInt32(truncatingIfNeeded: status.state.rawValue)
+        ) ?? .unavailable
+        reason = GPUPipelineCacheReason(
+            rawValue: UInt32(truncatingIfNeeded: status.reason.rawValue)
+        ) ?? .noReason
+        fileBytes = status.file_bytes
+        loadedBytes = status.loaded_bytes
+        driverBytesAtLoad = status.driver_bytes_at_load
+        driverBytes = status.driver_bytes
+        savedBytes = status.saved_bytes
+        saves = status.saves
+        unchangedSaves = status.unchanged_saves
+        failedSaves = status.failed_saves
+        loadMilliseconds = status.load_milliseconds
+        saveMilliseconds = status.save_milliseconds
+        message = GPUDeviceProbe.string(from: &status.message)
+        saveMessage = GPUDeviceProbe.string(from: &status.save_message)
+    }
+}
+
 @MainActor
 public final class GPUDeviceProbe {
     public let diagnostics: GPUDeviceDiagnostics
     public private(set) var isShutdown = false
     fileprivate var device: OpaquePointer?
 
+    /// `pipelineCachePath` (since 0.27.0): the Vulkan pipeline cache's file, in the app's data folder (the renderer
+    /// never picks one); nil for none, as before. It needs an SDL built with patches/sdl-vk-pipeline-cache.patch;
+    /// without it, or on Metal, the cache is `.unavailable` and nothing changes. `BTBH_GPU_PIPELINE_CACHE` in the
+    /// environment wins over it (a path, or "0" for off).
     public init(
         request: GPUBackendRequest = .platformDefault,
-        debugMode: Bool
+        debugMode: Bool,
+        pipelineCachePath: String? = nil
     ) throws {
         var descriptor = BTBHGPUDeviceDescriptor()
         descriptor.backend = request == .vulkan
@@ -135,10 +230,17 @@ public final class GPUDeviceProbe {
         descriptor.debug_mode = debugMode ? 1 : 0
 
         var report = BTBHGPUDeviceReport()
-        guard let createdDevice = btbh_gpu_device_create(
-            &descriptor,
-            &report
-        ) else {
+        var options = BTBHGPUDeviceOptions()
+        let created: OpaquePointer?
+        if let pipelineCachePath {
+            created = pipelineCachePath.withCString { path in
+                options.pipeline_cache_path = path
+                return btbh_gpu_device_create_ex(&descriptor, &options, &report)
+            }
+        } else {
+            created = btbh_gpu_device_create(&descriptor, &report)
+        }
+        guard let createdDevice = created else {
             throw GPUDeviceProbeError.creationFailed(
                 stage: Int32(report.error_stage.rawValue),
                 message: Self.string(from: &report.message)
@@ -166,6 +268,26 @@ public final class GPUDeviceProbe {
         btbh_gpu_device_destroy(device)
         self.device = nil
         isShutdown = true
+    }
+
+    /// The device's Vulkan pipeline cache now (since 0.27.0); nil once the device is shut down.
+    public var pipelineCacheStatus: GPUPipelineCacheStatus? {
+        guard let device else { return nil }
+        var status = BTBHGPUPipelineCacheStatus()
+        guard btbh_gpu_device_pipeline_cache_status(device, &status) == BTBH_GPU_OK else {
+            return nil
+        }
+        return GPUPipelineCacheStatus(&status)
+    }
+
+    /// Saves the pipeline cache now (since 0.27.0), e.g. when the app goes to the background: only if pipelines were
+    /// made since the last load or save and the driver's data isn't what the file holds; atomically. True when the
+    /// file holds the driver's data afterwards, or the device has no cache (nothing to do); false when the save
+    /// failed (`pipelineCacheStatus?.saveMessage` says why) or the device is shut down.
+    @discardableResult
+    public func savePipelineCache() -> Bool {
+        guard let device else { return false }
+        return btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK
     }
 
     deinit {
@@ -1332,6 +1454,15 @@ public final class GPUWindowProbe {
     public var deviceDiagnostics: GPUDeviceDiagnostics {
         deviceProbe.diagnostics
     }
+    /// The device's Vulkan pipeline cache (since 0.27.0, `GPUDeviceProbe.pipelineCacheStatus`); nil once shut down.
+    public var pipelineCacheStatus: GPUPipelineCacheStatus? {
+        deviceProbe.pipelineCacheStatus
+    }
+    /// Saves the device's pipeline cache now (since 0.27.0, `GPUDeviceProbe.savePipelineCache`).
+    @discardableResult
+    public func savePipelineCache() -> Bool {
+        deviceProbe.savePipelineCache()
+    }
     public private(set) var windowDiagnostics: GPUWindowDiagnostics
     public private(set) var isShutdown = false
 
@@ -1367,11 +1498,13 @@ public final class GPUWindowProbe {
         fullscreenToggle: Bool = false,
         displayPercent: UInt8 = 0,
         presentMode: GPUPresentMode = .automatic,
-        debugMode: Bool
+        debugMode: Bool,
+        pipelineCachePath: String? = nil
     ) throws {
         deviceProbe = try GPUDeviceProbe(
             request: request,
-            debugMode: debugMode
+            debugMode: debugMode,
+            pipelineCachePath: pipelineCachePath
         )
         var report = BTBHGPUWindowReport()
         var createdWindow: OpaquePointer?
