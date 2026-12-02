@@ -225,6 +225,15 @@ there). The Mac's start: the libraries in 838 ms, 27 submits. v2 loads and prese
 makes the device, which is the only thread whose uploads are batched. `BTBH_GPU_UPLOAD_BATCH=0` brings back 0.26.0's
 calls for this release; `BTBH_GPU_LOG_UPLOADS=1` prints the counts.
 
+Coming in 0.27.0 (`feature/0.27.0-start`, not released; nothing for v2 to change): a model load's images are read and
+decoded on 2 renderer worker threads while its material loop makes the textures on v2's thread (Round 11's design, a
+persistent pool; `BTBH_GPU_DECODE_THREADS=0` brings back 0.26.1's inline decode, 1-8 sets the count); an ORM of one image
+decodes it once (the cocoon); stb_image's NEON JPEG paths on arm64; the scene prewarm makes the canvas's pipelines too
+(what the phone's frame 0 still made for the canvas, 73 ms), as the canvas's shaders sit beside the post shader in v2's
+folder.
+`BTBH_GPU_LOG_LOADS=1` prints Round 11's `BTBH_GPU_LOAD_TIMES` lines (the same lines: v2's scripts read them), `=2` a line
+a call. The batch load for the bodies is RFC 0025 (draft).
+
 Later (0.27.0): the rest of the Android start, the prewarm's 117 pipelines (12-18 s on its Xiaomi; SDL keeps no pipeline
 cache): Round 10 measures a threaded compile and a pipeline cache in SDL. A cheaper anti-aliasing for phones (phone Low
 stays LINEAR meanwhile): Round 9 on `diag/phone-upscale-round9` measured the renderer's own temporal upscale's options

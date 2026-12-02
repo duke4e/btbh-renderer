@@ -6,6 +6,159 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.27.0: the start
+
+On `feature/0.27.0-start` (from master's `96d691f8`: v0.26.1 and a CONSUMERS commit), for Be The Bullet Hell v2's
+Android start: the production form of Round 11's diagnostic (`diag/start-bodies-round11`, `fcf50220`) and what its
+phone runs asked for, plus the canvas's pipelines in the prewarm. No struct, call or enum changed; hosts change nothing.
+Shaders: unchanged (0.25.0's, 114).
+
+Why: on v2's Xiaomi 12X (Adreno 650) with 0.26.1 the bodies step (`BodyLibrary::load`: 122 models, 45 animation
+libraries, 2 textures) took 790 ms, half of it stb_image's decodes on v2's thread. Round 11's per-call decode on 2
+threads took it to ~606 ms (4 threads the same); about 320 ms of decodes stayed on the calling thread (PNG ~220, JPEG
+~110 across the start's libraries), the JPEGs on stb's generic C path (no NEON asked for). And 16 canvas entries were
+still made lazily at frame 0 (73 ms; 41-57 with a warm pipeline cache): the scene prewarm never touches the canvas.
+
+#### Changed
+- **A model load's images are decoded on worker threads** (`btbh_gpu_texture.c`, `btbh_gpu_model.c`; the rules in
+  `btbh_gpu_internal.h`). `btbh_gpu_window_model_load_ex` walks its materials as its material loop will
+  (`btbh_gpu_model_decode_queue`) and queues every image source the loop would read and decode: an external file by its
+  resolved path, an embedded image by its bytes, but not what the window's share cache will give it, nor what the loop
+  would refuse. The workers only read the file and call stb_image (RGBA8); they touch no window, device or texture. The
+  loop then takes each image's pixels where it would have decoded it (running a job no worker has started itself,
+  else waiting for it) and makes every texture, its upload, its mips and every ORM composition on the calling thread
+  in the same order with the same calls (`btbh_gpu_window_texture_load_decoded` is `_load_format`'s work after its
+  decode): the textures are the same to the byte, 0.26.1's upload batch is unchanged, and a failure gives the message
+  it gave (SDL's error taken on the worker, stb_image's reason). A source a model reads for several slots (an albedo
+  that is also an ORM's occlusion) is decoded once.
+  - **A persistent pool:** SDL threads made with the first model load that has jobs, joined when the process's last
+    device shuts down (`btbh_gpu_device_shutdown`), made again by a later device's first load. The workers hold
+    nothing of a device, so the pool is the process's: loads on several threads or devices share it, each load's
+    calling thread running any of its own jobs no worker has started, so no load waits for another's images.
+  - **Lifetimes:** every job of a load has run or been cancelled before the load returns, and before `cgltf_free` on
+    every path (embedded jobs point into cgltf's buffers). A job's pixels are freed once the loop has used them as often
+    as the walk counted. Decoded pixels a load hasn't used yet are bounded at about 64 MiB a load
+    (`BTBH_GPU_DECODE_AHEAD_BYTES`): a worker doesn't start that load's next job until the loop has used some, while the
+    calling thread still decodes what it needs.
+  - **`BTBH_GPU_DECODE_THREADS`**, read once (at the first model load with material textures): unset or empty 2, `0`
+    0.26.1's inline reads and decodes, `1` to `8` that many workers; anything else prints one error line (`SDL_Log`) and
+    takes 2. Texture loads (`btbh_gpu_window_texture_load*`) still decode on the calling thread: one image a call.
+- **An ORM of one image decodes it once:** when an ORM's occlusion and metallic-roughness are the same glTF image, the
+  same buffer view or the same resolved path, the composition reads one decode as both (it reads them read only, so
+  the texels are the same). Always on. v2's cocoon decoded its embedded ORM image (1024 x 1024) twice.
+- **stb_image's NEON paths on arm64:** `STBI_NEON` is defined where stb_image's implementation is compiled
+  (`btbh_gpu_texture.c`) for `__aarch64__` and `_M_ARM64` (Android arm64-v8a, Apple Silicon, iOS), as stb takes SSE2
+  on x86 by itself. stb documents its NEON IDCT and its reduced-precision colour conversion as giving its C path's
+  bytes; `btbh_gpu_stb_decode_test` (below) proves it on the Mac. Round 11 measured the generic C path at about twice
+  SSE2's time for v2's JPEGs.
+- **The scene prewarm makes the canvas's pipelines** (`btbh_gpu_canvas_prewarm`, from `btbh_gpu_window_scene_prewarm`
+  and `_prewarm_views` when they succeed). Why they were missed: the canvas's pipelines are made by its first
+  `btbh_gpu_window_canvas_present` (a call of its own, with its own shader paths), and the lazy creation log marked
+  them `prewarm_covers=0` ("everything the canvas makes"); on v2's desktop frame 0 its canvas made 3 shaders, 8
+  pipelines (solid and textured, four blend modes, in the swapchain's format) and 2 buffers. Now, when the window has
+  no canvas yet and the canvas's production shaders sit beside the post fragment shader (`production_canvas.vert`,
+  `production_canvas.frag`, `production_canvas_textured.frag` with the post shader's extension: the way the HDR passes
+  find theirs), the prewarm makes the solid and textured pipelines for each blend mode in the window's target format,
+  the coverage ones when the window holds an R8 texture (a font atlas), and the RGBA16F ones while HDR is on, through
+  the same calls (counted in `prewarm_created_count`). The first canvas present keeps them when it is given those very
+  paths and shader format and its target format is theirs; otherwise it releases them, never drawn with, and makes
+  its own as before. No public API change: v2 passes its canvas the shaders by the same spellings as its scene's.
+- Every pipeline is still made in `btbh_gpu_create_graphics_pipeline_at` and `btbh_gpu_create_compute_pipeline_from`:
+  the one place where a pipeline cache (Round 10's, waiting on the decision to carry an SDL patch) would be handed to
+  SDL. Round 10's threaded prewarm isn't ported: on the Adreno its threads contend (5.5 s of creations summed at 2
+  threads, 7.4 s at 4, against 4.9 s serial), and with a warm cache they gain nothing (2.9 s either way).
+
+#### Added
+- **`BTBH_GPU_LOG_LOADS=1`**, read once (as `BTBH_GPU_LOG_UPLOADS`; anything but `1` or `2` is off): Round 11's load-time
+  breakdown for hosts' perf runs, with its lines and their `BTBH_GPU_LOAD_TIMES` prefix (v2's scripts read them), on
+  stdout, at the first frame's start after loads and at a device's shutdown: the calls and their wall time; model and
+  image file reads; glTF parse, buffers and validation; decodes by format (PNG, JPEG, other) on the calling thread and
+  on the decode workers, with pixels and encoded bytes; CPU conversions; textures' creation, upload recording and mips;
+  geometry unpacking and uploads; animations' decode; the upload batch's submits inside the loads; `parallel decode:
+  N jobs (U decoded but not used; up to W workers); queueing, the calling thread waiting, stopping` (stopping is now
+  a load's set's end: its running jobs waited for, no thread joined); the share cache's hits and misses with the
+  sources decoded more than once; and the calls by asset folder. `=2` adds a line a call (`BTBH_GPU_LOAD_TIMES
+  call=model ok path=... ms=...`). Off, a load call reads no variable and no clock: its hooks cost 3-5 ns each here.
+- **Tests:** `btbh_gpu_decode_pool_smoke` (CTest, the GPU lists of `check.ps1` and `check.sh`): 15 model loads (images
+  shared across calls, ORMs of one image by one image, two textures, two spellings and embedded, the fixtures' nested
+  model, then failures: an image that doesn't decode, one that isn't there, the same as an ORM's sources, a corrupt
+  embedded image, a first slot that fails with embedded jobs queued after it) with 1, 2, 4 and 8 workers, the log at
+  0, 1 and 2, and a decoded-ahead bound of one byte, each against no workers: every slot's sharing, size, mips, format
+  and texels (every level read back), every failure's message, the window's textures after the destroys, the decodes
+  (30 inline, 22 used with workers); three loads at once on two devices (two threads off the devices' thread and the
+  main thread), each as the single-threaded run; the pool joined with the last device and made again; a refused
+  `BTBH_GPU_DECODE_THREADS`. Its `BTBH_DECODE_SMOKE_MODE=bench` and `texels` run v2's bodies calls from a list.
+  `btbh_gpu_stb_decode_test` (no GPU): `Fixtures/decode-check.jpg` (100 x 60, baseline, 4:2:0, made for it with Pillow:
+  stb's three SIMD kernels and their scalar tails) through the renderer's decode and through a copy of stb_image built
+  with `STBI_NO_SIMD`, both against a hash made here with SSE2 (`ce875dc7be9273f2`); on an arm64 build it also checks
+  that the renderer's decode is the NEON one. The lazy creation smoke now checks that a prewarmed window's frame 0 (a
+  scene, then a canvas drawing every blend mode solid, textured and as coverage) makes no shader and no pipeline, by
+  the creation counts and by the log, with the canvas's picture of a window not prewarmed; and that a canvas given its
+  shaders from another folder makes its own. The prewarm smoke counts the canvas's 3 shaders and 8 pipelines in the
+  prewarm.
+
+#### Numbers (desktop: Windows 10, Ryzen 9 9950X, RTX 3070 Ti, Vulkan)
+v2's bodies: its 169 calls in its order with its flag, on a device and window made as v2 makes them (a 128 MB staging
+budget), reading its assets in place (`btbh_gpu_decode_pool_smoke`, `BTBH_DECODE_SMOKE_MODE=bench`); two passes a
+process (the first the process's first loads, the second after everything was destroyed; the files in the OS cache
+both times); each configuration a fresh process, 7 rounds interleaved, every other round reversed, under the machine's
+perf lock with no other heavy process and the CPU at 0.6 % when it started. Medians, ms of the 169 calls:
+
+| configuration | pass 1 | vs 0 workers | models | pass 2 | vs 0 workers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BTBH_GPU_DECODE_THREADS=0` (0.26.1's inline decode, with the ORM pair) | 299.2 | 1.000 | 254.4 | 299.2 | 1.000 |
+| **the defaults (2 workers)** | **230.9** | **0.772** | 185.9 | 227.8 | 0.761 |
+| the defaults with `BTBH_GPU_LOG_LOADS=1` | 229.9 | 0.768 | 184.6 | 228.5 | 0.764 |
+| `BTBH_GPU_DECODE_THREADS=4` | 219.2 | 0.733 | 173.9 | 217.3 | 0.726 |
+
+- With the defaults the calling thread decodes 22-25 ms of the bodies' 40 images (the 2 texture calls' ~18 ms of it:
+  one image a call, on the calling thread as before) against ~175 ms inline; the workers decode 133-137 ms meanwhile and
+  the calling thread waits 62-65 ms for them. Queueing 0.5 ms and the sets' ends 0.0 ms in all, against Round 11's
+  per-call threads' 3.2 and 6.5 ms. "40 decodes of 40 distinct, 0 decoded more than once."
+- `BTBH_GPU_LOG_LOADS=1` costs nothing measurable (229.9 against 230.9); off, a load call's scope costs 3.7 ns and a
+  step's hook 2.5 ns here (`BTBH_DECODE_SMOKE_MODE=hooks`), a few microseconds for the 169 calls.
+- More workers help a little on 16 idle cores (4: 0.733); the phone asked for 2 (4 gave nothing more there).
+
+#### Checks
+On the branch's code commit (Windows 10, Vulkan, RTX 3070 Ti):
+- `check.ps1` 69/69 (0.26.1's 67, `btbh_gpu_decode_pool_smoke` and `btbh_gpu_stb_decode`), 114 shaders, the public
+  headers C11/C++17; the Swift suite 306 tests (2 skipped, 0 failures).
+- Identity against 0.16.x's build: plain, shared, noruns and verify, each also through `present_views`, and plain and
+  verify with the cost log and its pass frames, with the defaults (2 workers) and with `BTBH_GPU_DECODE_THREADS=0`
+  (20 runs), and plain and verify with `BTBH_GPU_LOG_LOADS=2` and 4 workers: 421 images a run, 0 px different, every
+  run-verify window "found 0 mismatches", every smoke exiting 0.
+- v2's bodies (its 169 calls, its assets read in place), every texture's every level read back (1,070 material slots,
+  40 textures): the same with the defaults, `BTBH_GPU_DECODE_THREADS` 0, 1, 2, 4 and 8, and `BTBH_GPU_LOG_LOADS` 1 and
+  2, and the same as 0.26.1's code (Round 11's run with its switches unset). With the log on: "40 decodes of 40
+  distinct, 0 decoded more than once" (0.26.1 decoded the cocoon's ORM image twice).
+- The failure messages (the decode pool smoke's 7 failing loads): the same in every configuration as with no workers,
+  and those 0.26.1 gave (Round 11's unset run) for the six it has.
+- clang 19 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`: `btbh_gpu_texture`, `_model`, `_device`,
+  `_scene`, `_canvas` (with `-Wno-unused-function` for `stb_image_write.h`, as before) and the four changed or new tests;
+  `btbh_gpu_texture.c` also for `aarch64-pc-windows-msvc`, where its stb NEON code is compiled: clean.
+
+#### Still to run
+- **The phone (v2, Xiaomi 12X):** three cold starts each, alternating, with `BTBH_GPU_LOG_LOADS=1` in every run: the
+  defaults; `BTBH_GPU_DECODE_THREADS=0`; `BTBH_GPU_DECODE_THREADS=4`. Record v2's "bodies" and tap-to-menu, the
+  `by folder` line (enemies + kaiju + cocoon is the renderer's part of the bodies), the decode lines (how much stays on
+  the calling thread; JPEG's time against Round 11's ~110 ms with NEON now), the `parallel decode` line (its waiting),
+  the share cache line ("0 decoded more than once" for the bodies), and with `BTBH_GPU_LOG_LAZY_CREATION=1` that frame
+  0 has no `call=canvas kind=graphics_pipeline` or `kind=shader` line. Expected: the bodies at or under Round 11's
+  ~606 ms (no thread made or joined per call; NEON on the JPEGs), the canvas's 73 ms out of frame 0 and into the
+  prewarm.
+- **The Mac:** `check.sh` (the decode pool smoke on Metal, and `btbh_gpu_stb_decode` on arm64: the NEON decode
+  against the x86 hash), and v2 to its menu with `BTBH_GPU_LOG_LOADS=1`.
+
+#### Limits
+- The decode is per model load: a load's images decode beside its own material loop only, so a model of one image, a
+  texture load and the models whose every image the share cache gives gain nothing. Decoding across models (and the
+  animation libraries from the same parse) is RFC 0025's batch load (draft).
+- The canvas prewarm needs the canvas's production shaders beside the post shader, under their names, and the first
+  canvas present to pass them by the same spellings; a host whose canvas shaders are elsewhere keeps the lazy
+  creation. It can't foresee a pass into an RGBA16F target without HDR, nor an R8 atlas made after the prewarm.
+- `STBI_NEON` with MSVC for Windows on ARM (`_M_ARM64`) is compiled here only by clang (`--target=aarch64-pc-windows-msvc`,
+  `-Wall -Wextra -Wpedantic -Werror`: clean); no MSVC ARM64 build was tried.
+
 ## [0.26.1] — 2026-12-02
 
 0.26.1: upload batching, for Be The Bullet Hell v2's start on Android. A load's uploads (the geometry arena's copies,
