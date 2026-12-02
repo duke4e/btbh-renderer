@@ -6,13 +6,16 @@
  * Every build (no cache needed): a device without a file (OFF, nothing logged, its save a no-op); options with a
  * reserved word set (refused); BTBH_GPU_PIPELINE_CACHE=0 over the host's file (OFF, TURNED_OFF, nothing written); a path
  * past BTBH_GPU_PIPELINE_CACHE_PATH_CAPACITY (UNAVAILABLE, PATH_TOO_LONG); a second live device on a file another holds
- * (UNAVAILABLE, FILE_IN_USE; the file free again once the first is gone); the status and save calls' refusals.
+ * (UNAVAILABLE, FILE_IN_USE, or the first's own reason when its cache is unusable; the file free again once the first is
+ * gone); BTBH_GPU_PIPELINE_CACHE set to a switch's value ("1", "On", " true ", ...: OFF, ENVIRONMENT_INVALID, no such
+ * file); the status and save calls' refusals.
  *
  * With an SDL built with patches/sdl-vk-pipeline-cache.patch (on Vulkan), the cache itself, each step a device made
  * with the file, a window, the prewarm, a frame read back, then the device destroyed:
  * - cold (no file): EMPTY, NO_FILE; the prewarm makes the scene's pipelines and saves the file after it (no ".tmp"
  *   left); a second window's prewarm on the same device makes the same pipelines again, which the driver's data
- *   already holds: unchanged, not written; an explicit save with nothing made since: unchanged;
+ *   already holds: unchanged, not written; an explicit save with nothing made since: unchanged; whatever the frame
+ *   put in the driver's cache unseen (SDL's own blit pipelines) saved at the shutdown;
  * - warm: LOADED, the driver's cache holding about the file's data after the load (the data reached the driver), the
  *   patch's load property "accepted"; the prewarm makes as many pipelines as cold and the frame is cold's, byte for
  *   byte; its save after the prewarm finds the driver's data as the file holds: unchanged, not written (the file's
@@ -27,11 +30,19 @@
  *   BTBH_GPU_PIPELINE_CACHE_MAX_BYTES; each REJECTED with its reason, the patch's load property still "empty" (nothing
  *   was handed over), the driver's cache its empty size, the prewarm and the frame as cold, and the file saved good
  *   again after the prewarm; and a folder where the file should be: REJECTED, READ_FAILED, every save failing (the
- *   explicit one BTBH_GPU_DEVICE_FAILURE), no ".tmp" left;
- * - a ".tmp" left behind (a process killed mid-save): the next save writes over it and renames it: none left;
+ *   explicit one BTBH_GPU_DEVICE_FAILURE), a prewarm that makes nothing right after a failure not trying again, no
+ *   ".tmp" left;
+ * - temporaries ("<file>.<process id>.tmp"): this process's own left behind (written over and renamed: none left),
+ *   another process's (untouched);
  * - BTBH_GPU_PIPELINE_CACHE=<file> over the host's other file: the environment's file is used and written, the host's
  *   untouched;
- * - a last warm start: LOADED.
+ * - a last warm start: LOADED;
+ * - a driver cache that moves while it is read (review M1), through a get_data the test puts in
+ *   (btbh_gpu_pipeline_cache_test_get_data): a cache that keeps growing (the prewarm's save and the host's: read twice,
+ *   not written), a size past the buffer, a read shorter than the driver's header, a failed read (refused, nothing
+ *   written), a cache that grew once (read again, written whole), then LOADED;
+ * - concurrent saves with the real driver: 3 cold prewarms while another thread saves all along; every file whole and
+ *   LOADED next.
  * Each device's creation logs exactly one "BTBH_GPU_PIPELINE_CACHE ..." line when a file is named, none without.
  * With an unpatched SDL every device with a file is UNAVAILABLE (SDL_UNPATCHED) and writes nothing: the cache part is
  * skipped with a line; on Metal, UNAVAILABLE (NOT_VULKAN).
@@ -59,6 +70,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <process.h>
+static unsigned long process_id(void) {
+    return (unsigned long)_getpid();
+}
+#else
+#include <unistd.h>
+static unsigned long process_id(void) {
+    return (unsigned long)getpid();
+}
+#endif
 
 #define SMOKE_SKIP 77
 #define WINDOW_WIDTH 320u
@@ -803,9 +826,14 @@ static bool exists(const char *path) {
     return SDL_GetPathInfo(path, &info);
 }
 
+/* This process's temporary beside `path` ("<file>.<process id>.tmp"). */
+static void temporary_of(const char *path, char *out, size_t capacity) {
+    (void)snprintf(out, capacity, "%s.%lu.tmp", path, process_id());
+}
+
 static bool temporary_exists(const char *path) {
-    char temporary[1100];
-    (void)snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    char temporary[1200];
+    temporary_of(path, temporary, sizeof(temporary));
     return exists(temporary);
 }
 
@@ -1020,13 +1048,40 @@ static void check_without_cache(void) {
     free(long_path);
     printf("cache smoke: BTBH_GPU_PIPELINE_CACHE=0: OFF, TURNED_OFF, nothing written; a path too long: UNAVAILABLE\n");
 
-    /* One live device a file. */
+    /* A switch's value in the environment: refused, the cache off, no file of that name (review nit 6). */
+    static const char *const switches[] = {"1", "On", " true ", "YES", "off", "False", "no"};
+    for (uint32_t index = 0u; index < SDL_arraysize(switches); ++index) {
+        (void)SDL_setenv_unsafe("BTBH_GPU_PIPELINE_CACHE", switches[index], 1);
+        load_lines = 0u;
+        device = make_device(index % 2u == 0u ? NULL : path, NULL, &report);
+        (void)SDL_unsetenv_unsafe("BTBH_GPU_PIPELINE_CACHE");
+        assert(device != NULL);
+        read_status(device, &status);
+        assert(status.state == BTBH_GPU_PIPELINE_CACHE_OFF &&
+            status.reason == BTBH_GPU_PIPELINE_CACHE_ENVIRONMENT_INVALID);
+        assert(load_lines == 1u && strstr(last_load_line, "is a switch's value, not a file") != NULL);
+        assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+        btbh_gpu_device_destroy(device);
+        assert(!exists(switches[index]) && !exists("1") && !exists(path));
+    }
+    printf("cache smoke: BTBH_GPU_PIPELINE_CACHE=1, On, true, YES, off, False, no: refused, OFF, no file (%s)\n",
+        status.message);
+
+    /* One live device a file: a second gets FILE_IN_USE while the first's cache is usable; a first whose cache turns
+       out unusable (an unpatched SDL) lets the file go, and the second then says why itself (review nit 10). */
     BTBHGPUDevice *first = make_device(path, NULL, &report);
     assert(first != NULL);
+    BTBHGPUPipelineCacheStatus first_status;
+    read_status(first, &first_status);
     BTBHGPUDevice *second = make_device(path, NULL, &report);
     assert(second != NULL);
     read_status(second, &status);
-    assert(status.state == BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE && status.reason == BTBH_GPU_PIPELINE_CACHE_FILE_IN_USE);
+    assert(status.state == BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE);
+    if (first_status.state == BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE) {
+        assert(status.reason == first_status.reason);
+    } else {
+        assert(status.reason == BTBH_GPU_PIPELINE_CACHE_FILE_IN_USE);
+    }
     btbh_gpu_device_destroy(second);
     btbh_gpu_device_destroy(first);
     BTBHGPUDevice *third = make_device(path, NULL, &report);
@@ -1034,8 +1089,11 @@ static void check_without_cache(void) {
     read_status(third, &status);
     assert(status.reason != BTBH_GPU_PIPELINE_CACHE_FILE_IN_USE);
     btbh_gpu_device_destroy(third);
-    (void)SDL_RemovePath(path);
-    printf("cache smoke: a second live device on the same file: UNAVAILABLE, FILE_IN_USE; free again after\n");
+    /* (Devices that made no pipeline write nothing: an empty cache.) */
+    assert(!exists(path));
+    printf("cache smoke: a second live device on the same file: UNAVAILABLE, %s; free again after\n",
+        first_status.state == BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE ? "the first's own reason (it let the file go)" :
+        "FILE_IN_USE");
     (void)fflush(stdout);
 }
 
@@ -1131,6 +1189,234 @@ static void shutdown_save_extra(BTBHGPUDevice *device, SmokeWindow *smoke, const
     assert(lazy_made > 0u);
 }
 
+/* The folder step's extra: a second prewarm right after the failed save (it makes nothing, under 2 s: no new try),
+   then the explicit save (tries, fails). */
+static void folder_extra(BTBHGPUDevice *device, SmokeWindow *smoke, const CacheScene *scene, Step *step) {
+    (void)step;
+    BTBHGPUPipelineCacheStatus before;
+    read_status(device, &before);
+    const uint64_t started = SDL_GetTicksNS();
+    PrewarmResult nothing;
+    prewarm_scene(smoke, scene, &nothing);
+    assert(nothing.pipelines == 0u);
+    BTBHGPUPipelineCacheStatus after;
+    read_status(device, &after);
+    if (SDL_GetTicksNS() - started < 1500000000ull) {
+        assert(after.failed_saves == before.failed_saves && strcmp(after.save_message, before.save_message) == 0);
+    }
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_DEVICE_FAILURE);
+}
+
+/* ---- a driver cache that moves while it is read (review M1), through get_data put in by the test ---- */
+
+typedef enum Twist {
+    TWIST_NONE = 0,
+    /* Every size asked after a data call is 64 bytes larger again: never the same twice (a cache that keeps growing). */
+    TWIST_GROWS,
+    /* The size grows by 64 bytes once, after the first data call (a cache that grew once). */
+    TWIST_GROWS_ONCE,
+    /* A data call says it wrote 4 KiB more than the buffer (a driver against the spec). */
+    TWIST_OVERREPORTS,
+    /* A data call gives 16 bytes (less than the driver's header). */
+    TWIST_SHORT,
+    /* A data call fails (as the patch's get_data does on VK_INCOMPLETE), the size unmoved. */
+    TWIST_FAILS,
+} Twist;
+
+static BTBHGPUPipelineCacheGetData real_get_data;
+static Twist twist;
+static size_t twist_offset;
+static uint32_t twist_data_calls;
+
+static bool SDLCALL twisted_get_data(SDL_GPUDevice *device, void *data, size_t *size) {
+    if (data == NULL) {
+        const bool ok = real_get_data(device, NULL, size);
+        if (ok) {
+            *size += twist_offset;
+        }
+        return ok;
+    }
+    twist_data_calls += 1u;
+    const size_t capacity = *size;
+    if (twist == TWIST_FAILS) {
+        return SDL_SetError("vkGetPipelineCacheData VK_INCOMPLETE: the cache grew while it was read (test)");
+    }
+    const bool ok = real_get_data(device, data, size);
+    if (twist == TWIST_GROWS || (twist == TWIST_GROWS_ONCE && twist_data_calls == 1u)) {
+        twist_offset += 64u;
+    }
+    if (ok && twist == TWIST_OVERREPORTS) {
+        *size = capacity + 4096u;
+    }
+    if (ok && twist == TWIST_SHORT) {
+        *size = 16u;
+    }
+    return ok;
+}
+
+static void set_twist(BTBHGPUDevice *device, Twist value) {
+    twist = value;
+    twist_offset = 0u;
+    twist_data_calls = 0u;
+    BTBHGPUPipelineCacheGetData original = NULL;
+    assert(btbh_gpu_pipeline_cache_test_get_data(device, value == TWIST_NONE ? NULL : twisted_get_data, &original));
+    real_get_data = original;
+}
+
+static void check_moving_cache(void) {
+    char path[1100];
+    path_in_dir(path, sizeof(path), "pipelines-moving.bin");
+    (void)SDL_RemovePath(path);
+    BTBHGPUDeviceReport report;
+    BTBHGPUDevice *device = make_device(path, NULL, &report);
+    assert(device != NULL);
+    SmokeWindow smoke = open_window(device, "btbh_gpu_pipeline_cache_smoke moving");
+    CacheScene *scene = (CacheScene *)malloc(sizeof(CacheScene));
+    assert(scene != NULL);
+    build_scene(&smoke, scene);
+    /* The prewarm's save meets a cache that keeps growing: read twice, not written, a later save tries again. */
+    set_twist(device, TWIST_GROWS);
+    PrewarmResult result;
+    prewarm_scene(&smoke, scene, &result);
+    assert(result.pipelines > 0u);
+    BTBHGPUPipelineCacheStatus status;
+    read_status(device, &status);
+    assert(status.saves == 0u && status.failed_saves == 1u && twist_data_calls == 2u);
+    assert(strstr(status.save_message, "the driver's cache changed while it was read") != NULL);
+    assert(!exists(path) && !temporary_exists(path));
+    /* (A prewarm that makes nothing right after: no new try.) */
+    const uint64_t started = SDL_GetTicksNS();
+    prewarm_scene(&smoke, scene, &result);
+    assert(result.pipelines == 0u);
+    read_status(device, &status);
+    if (SDL_GetTicksNS() - started < 1500000000ull) {
+        assert(status.failed_saves == 1u);
+    }
+    /* A driver that says it wrote past the buffer, one that gives less than its header, one that fails: refused, no
+       byte past the buffer read, nothing written. */
+    static const struct {
+        Twist twist;
+        const char *says;
+    } refused[] = {
+        {TWIST_OVERREPORTS, "bytes for a buffer of"},
+        {TWIST_SHORT, "the driver gave 16 bytes for a buffer of"},
+        {TWIST_FAILS, "the driver gave no data (vkGetPipelineCacheData VK_INCOMPLETE"},
+        {TWIST_GROWS, "the driver's cache changed while it was read"},
+    };
+    uint32_t failed = status.failed_saves;
+    for (uint32_t index = 0u; index < SDL_arraysize(refused); ++index) {
+        set_twist(device, refused[index].twist);
+        assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_DEVICE_FAILURE);
+        read_status(device, &status);
+        failed += 1u;
+        if (strstr(status.save_message, refused[index].says) == NULL) {
+            fprintf(stderr, "twist %u: %s\n", (unsigned)refused[index].twist, status.save_message);
+        }
+        assert(status.saves == 0u && status.failed_saves == failed && strstr(status.save_message, refused[index].says));
+        assert(!exists(path) && !temporary_exists(path));
+    }
+    /* A cache that grew once: read again at its new size, then written whole. */
+    set_twist(device, TWIST_GROWS_ONCE);
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+    read_status(device, &status);
+    assert(status.saves == 1u && twist_data_calls == 2u && strncmp(status.save_message, "saved ", 6u) == 0);
+    expect_good_file(path);
+    set_twist(device, TWIST_NONE);
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+    read_status(device, &status);
+    assert(status.saves == 1u && strncmp(status.save_message, "unchanged (the host's save)", 27u) == 0);
+    free(scene);
+    close_window(&smoke);
+    btbh_gpu_device_destroy(device);
+    BTBHGPUDevice *again = make_device(path, NULL, &report);
+    assert(again != NULL);
+    read_status(again, &status);
+    assert(status.state == BTBH_GPU_PIPELINE_CACHE_LOADED);
+    btbh_gpu_device_destroy(again);
+    (void)SDL_RemovePath(path);
+    printf("cache smoke: a moving cache (get_data put in): growing while read, refused twice then left (the prewarm's "
+           "and the host's); a prewarm right after a failure doesn't try again; a size past the buffer, a short read and "
+           "a failed read refused; grown once: read again and written whole; the next load LOADED\n");
+    (void)fflush(stdout);
+}
+
+/* ---- saves on another thread while the device's thread makes pipelines (review M1, the real driver) ---- */
+
+typedef struct Saver {
+    BTBHGPUDevice *device;
+    SDL_AtomicInt stop;
+    uint32_t calls;
+    uint32_t ok;
+    uint32_t failed;
+} Saver;
+
+static int SDLCALL saver_thread(void *data) {
+    Saver *saver = (Saver *)data;
+    while (SDL_GetAtomicInt(&saver->stop) == 0) {
+        const BTBHGPUResult result = btbh_gpu_device_pipeline_cache_save(saver->device);
+        saver->calls += 1u;
+        if (result == BTBH_GPU_OK) {
+            saver->ok += 1u;
+        } else {
+            assert(result == BTBH_GPU_DEVICE_FAILURE);
+            saver->failed += 1u;
+        }
+    }
+    return 0;
+}
+
+static void check_concurrent_saves(void) {
+    char path[1100];
+    path_in_dir(path, sizeof(path), "pipelines-concurrent.bin");
+    uint32_t calls = 0u;
+    uint32_t written = 0u;
+    uint32_t moved = 0u;
+    uint32_t failed = 0u;
+    for (uint32_t round = 0u; round < 3u; ++round) {
+        (void)SDL_RemovePath(path);
+        BTBHGPUDeviceReport report;
+        BTBHGPUDevice *device = make_device(path, NULL, &report);
+        assert(device != NULL);
+        SmokeWindow smoke = open_window(device, "btbh_gpu_pipeline_cache_smoke concurrent");
+        CacheScene *scene = (CacheScene *)malloc(sizeof(CacheScene));
+        assert(scene != NULL);
+        build_scene(&smoke, scene);
+        Saver *saver = (Saver *)calloc(1u, sizeof(Saver));
+        assert(saver != NULL);
+        saver->device = device;
+        SDL_Thread *thread = SDL_CreateThread(saver_thread, "btbh cache saver", saver);
+        assert(thread != NULL);
+        PrewarmResult result;
+        prewarm_scene(&smoke, scene, &result);
+        uint64_t made = 0u;
+        free(frame(&smoke, scene, NULL, &made));
+        SDL_SetAtomicInt(&saver->stop, 1);
+        SDL_WaitThread(thread, NULL);
+        BTBHGPUPipelineCacheStatus status;
+        read_status(device, &status);
+        assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+        calls += saver->calls;
+        written += status.saves;
+        failed += status.failed_saves;
+        moved += saver->failed;
+        free(saver);
+        free(scene);
+        close_window(&smoke);
+        btbh_gpu_device_destroy(device);
+        expect_good_file(path);
+        BTBHGPUDevice *again = make_device(path, NULL, &report);
+        assert(again != NULL);
+        read_status(again, &status);
+        assert(status.state == BTBH_GPU_PIPELINE_CACHE_LOADED);
+        btbh_gpu_device_destroy(again);
+    }
+    (void)SDL_RemovePath(path);
+    printf("cache smoke: concurrent saves (3 cold prewarms, another thread saving all along): %u saves called, %u files "
+           "written, %u refused as the cache moved (%u failed saves in all); every file whole, every next load LOADED\n",
+        (unsigned)calls, (unsigned)written, (unsigned)moved, (unsigned)failed);
+    (void)fflush(stdout);
+}
+
 /* A refused file's step: as cold, the file saved good again after the prewarm. */
 static void expect_rejected(const char *what, const Step *step, BTBHGPUPipelineCacheReason reason) {
     if (step->at_create.state != BTBH_GPU_PIPELINE_CACHE_REJECTED || step->at_create.reason != reason) {
@@ -1155,7 +1441,7 @@ static void expect_rejected(const char *what, const Step *step, BTBHGPUPipelineC
 static void check_cache(void) {
     path_in_dir(cache_path, sizeof(cache_path), "pipelines.bin");
     char temporary[1200];
-    (void)snprintf(temporary, sizeof(temporary), "%s.tmp", cache_path);
+    temporary_of(cache_path, temporary, sizeof(temporary));
     (void)SDL_RemovePath(cache_path);
     (void)SDL_RemovePath(temporary);
 
@@ -1197,8 +1483,12 @@ static void check_cache(void) {
     expect_good_file(cache_path);
     size_t good_size = 0u;
     uint8_t *good = read_file(cache_path, &good_size);
-    assert(good != NULL && good_size == cold.after.saved_bytes);
-    printf("cache smoke: cold: saved %zu bytes after the prewarm (the empty cache %llu)\n", good_size,
+    /* (The frame after the prewarm counted no pipeline; whatever it put in the driver's cache unseen, SDL's own blit
+       pipelines, the shutdown saved: review nit 2. The warm step below then finds nothing new.) */
+    assert(good != NULL && good_size >= cold.after_prewarm.saved_bytes);
+    printf("cache smoke: cold: saved %llu bytes after the prewarm, %zu at the shutdown (%s; the empty cache %llu)\n",
+        (unsigned long long)cold.after_prewarm.saved_bytes, good_size,
+        good_size > cold.after_prewarm.saved_bytes ? "uncounted pipelines saved" : "nothing uncounted",
         (unsigned long long)empty_driver_bytes);
 
     /* 2. Warm: loaded, the driver holding the data, unchanged after the prewarm. */
@@ -1325,53 +1615,50 @@ static void check_cache(void) {
         free_step(&step);
     }
 
-    /* 6. A folder where the file should be: rejected, every save failing, no ".tmp" left. */
+    /* 6. A folder where the file should be: rejected, every save failing, no ".tmp" left; a prewarm that makes
+       nothing right after a failed save doesn't try again (review nit 1); the explicit save does. */
     char folder[1100];
     path_in_dir(folder, sizeof(folder), "a-folder.bin");
     (void)SDL_CreateDirectory(folder);
     Step failing;
-    run_step("a folder where the file should be", folder, NULL, &failing);
+    run_step("a folder where the file should be", folder, folder_extra, &failing);
     assert(failing.at_create.state == BTBH_GPU_PIPELINE_CACHE_REJECTED &&
         failing.at_create.reason == BTBH_GPU_PIPELINE_CACHE_READ_FAILED);
     assert(failing.after_prewarm.saves == 0u && failing.after_prewarm.failed_saves == 1u);
     assert(strncmp(failing.after_prewarm.save_message, "error: not saved (after a prewarm)", 34u) == 0);
+    assert(failing.after.failed_saves == 2u &&
+        strncmp(failing.after.save_message, "error: not saved (the host's save)", 34u) == 0);
     assert(!temporary_exists(folder));
     expect_same_pixels("a folder", cold_pixels, failing.pixels);
     free_step(&failing);
-    {
-        /* The explicit save's failure. */
-        BTBHGPUDeviceReport report;
-        BTBHGPUDevice *device = make_device(folder, NULL, &report);
-        assert(device != NULL);
-        SmokeWindow smoke = open_window(device, "btbh_gpu_pipeline_cache_smoke folder");
-        CacheScene *scene = (CacheScene *)malloc(sizeof(CacheScene));
-        assert(scene != NULL);
-        build_scene(&smoke, scene);
-        PrewarmResult result;
-        prewarm_scene(&smoke, scene, &result);
-        assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_DEVICE_FAILURE);
-        BTBHGPUPipelineCacheStatus status;
-        read_status(device, &status);
-        assert(status.failed_saves == 2u && strncmp(status.save_message, "error: not saved (the host's save)", 34u) == 0);
-        free(scene);
-        close_window(&smoke);
-        btbh_gpu_device_destroy(device);
-        assert(!temporary_exists(folder));
-    }
     (void)SDL_RemovePath(folder);
-    printf("cache smoke: a folder at the path: REJECTED, READ_FAILED; the saves failed (the explicit one "
-           "BTBH_GPU_DEVICE_FAILURE), no .tmp left\n");
+    printf("cache smoke: a folder at the path: REJECTED, READ_FAILED; the prewarm's save failed, a prewarm that made "
+           "nothing right after didn't try again, the explicit one failed (BTBH_GPU_DEVICE_FAILURE), no .tmp left\n");
 
-    /* 7. A ".tmp" left by a kill: the next save writes over it and renames it. */
-    write_file(temporary, (const uint8_t *)"torn", 4u);
+    /* 7. Temporaries: this process's own, left by a save that died (written over and renamed: none left), and another
+       process's (never touched: review nit 4). */
+    char own[1200];
+    temporary_of(cache_path, own, sizeof(own));
+    char foreign[1200];
+    (void)snprintf(foreign, sizeof(foreign), "%s.4000000001.tmp", cache_path);
+    write_file(own, (const uint8_t *)"torn", 4u);
+    write_file(foreign, (const uint8_t *)"another process's", 17u);
     (void)SDL_RemovePath(cache_path);
     Step torn;
     run_step("a .tmp left behind, no file", cache_path, NULL, &torn);
     assert(torn.at_create.state == BTBH_GPU_PIPELINE_CACHE_EMPTY && torn.after_prewarm.saves == 1u);
     assert(!temporary_exists(cache_path));
     expect_good_file(cache_path);
+    {
+        size_t size = 0u;
+        uint8_t *bytes = read_file(foreign, &size);
+        assert(bytes != NULL && size == 17u && memcmp(bytes, "another process's", 17u) == 0);
+        SDL_free(bytes);
+    }
+    (void)SDL_RemovePath(foreign);
     free_step(&torn);
-    printf("cache smoke: a .tmp left behind: written over and renamed, none left\n");
+    printf("cache smoke: temporaries: this process's left behind, written over and renamed (none left); another "
+           "process's untouched\n");
 
     /* 8. The environment's file over the host's. */
     char host_file[1100];
@@ -1398,8 +1685,12 @@ static void check_cache(void) {
     SDL_free(good);
     free_step(&cold);
     cold_pixels = NULL;
+
+    /* 10. A driver cache that moves while it is read, then saves from another thread (review M1). */
+    check_moving_cache();
+    check_concurrent_saves();
     printf("cache smoke: cold, warm, unchanged, the explicit and the shutdown's saves, 13 refused files, failing saves, "
-           "a torn .tmp and the environment's file as asked\n");
+           "temporaries, the environment's file, a moving cache and concurrent saves as asked\n");
     (void)fflush(stdout);
 }
 

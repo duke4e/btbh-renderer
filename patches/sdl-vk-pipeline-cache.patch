@@ -16,8 +16,9 @@ sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backe
   to { Uint32 version = 2; Uint32 size; bool (SDLCALL *get_data)(SDL_GPUDevice *, void *data, size_t *size);
   bool (SDLCALL *set_data)(SDL_GPUDevice *, const void *data, size_t size); }, and
   SDL.gpu.device.vulkan.btbh_pipeline_cache_load (empty / accepted / rejected: why / failed: ...) and ..._start_size
-  (the cache's data size after the last load). get_data is vkGetPipelineCacheData: the empty cache's data is this
-  device's VkPipelineCacheHeaderVersionOne, which the renderer checks its file against before it hands anything over.
+  (the cache's data size after the last load). get_data is vkGetPipelineCacheData, failing on VK_INCOMPLETE too (a
+  buffer the cache outgrew since its size was asked gets no partial data): the empty cache's data is this device's
+  VkPipelineCacheHeaderVersionOne, which the renderer checks its file against before it hands anything over.
   set_data makes the cache anew from the file's data, after checking its header against this device's (size, version,
   vendorID, deviceID, pipelineCacheUUID: the driver's version) again; it refuses once the cache has grown (the device
   has made pipelines) and when vkCreatePipelineCache fails with the data, the empty cache then kept. The renderer finds
@@ -27,7 +28,7 @@ sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backe
   stay, its hook lookup then reads SDL's API instead.
 
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..f24dc9a 100644
+index f4da635..ea4e81e 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
 @@ -1218,6 +1218,11 @@ struct VulkanRenderer
@@ -54,7 +55,7 @@ index f4da635..f24dc9a 100644
      renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
      renderer->vkDestroyInstance(renderer->instance, NULL);
  
-@@ -5088,6 +5098,151 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
+@@ -5088,6 +5098,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
      return renderer->props;
  }
  
@@ -75,7 +76,9 @@ index f4da635..f24dc9a 100644
 +{
 +    Uint32 version; // 2
 +    Uint32 size;    // sizeof(BTBHVulkanPipelineCacheHooks)
-+    // vkGetPipelineCacheData: data NULL, the size into *size; else up to *size bytes, *size set to those written.
++    // vkGetPipelineCacheData: data NULL, the size into *size; else up to *size bytes, *size set to those written. False
++    // (SDL's error set) on any failure, VK_INCOMPLETE included: a buffer the cache outgrew since its size was asked
++    // (pipelines made meanwhile on another thread) gets no partial data.
 +    bool (SDLCALL *get_data)(SDL_GPUDevice *device, void *data, size_t *size);
 +    // The cache made anew from `data` (vkGetPipelineCacheData's, from an earlier run) when its header is this device's.
 +    // Refused (false, SDL's error set, the cache as it was) once the cache has grown (the device made pipelines), on a
@@ -96,9 +99,12 @@ index f4da635..f24dc9a 100644
 +    if (renderer->pipelineCache == VK_NULL_HANDLE) {
 +        return SDL_SetError("The device has no pipeline cache");
 +    }
-+    // (VK_INCOMPLETE: *size bytes were written, which are valid data too.)
 +    result = renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, size, data);
-+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
++    if (result == VK_INCOMPLETE) {
++        // (The cache grew past *size since its size was asked: no partial data for the caller to keep.)
++        return SDL_SetError("vkGetPipelineCacheData VK_INCOMPLETE: the cache grew while it was read");
++    }
++    if (result != VK_SUCCESS) {
 +        return SDL_SetError("vkGetPipelineCacheData %s", VkErrorMessages(result));
 +    }
 +    return true;
@@ -206,7 +212,7 @@ index f4da635..f24dc9a 100644
  static DescriptorSetCache *VULKAN_INTERNAL_AcquireDescriptorSetCache(
      VulkanRenderer *renderer)
  {
-@@ -6614,10 +6769,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -6614,10 +6774,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -219,7 +225,7 @@ index f4da635..f24dc9a 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -6750,9 +6905,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
+@@ -6750,9 +6910,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
      vkShaderCreateInfo.basePipelineHandle = (VkPipeline)VK_NULL_HANDLE;
      vkShaderCreateInfo.basePipelineIndex = 0;
  
@@ -231,7 +237,7 @@ index f4da635..f24dc9a 100644
          1,
          &vkShaderCreateInfo,
          NULL,
-@@ -12892,6 +13048,9 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -12892,6 +13053,9 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
          return NULL;
      }
  

@@ -2411,8 +2411,10 @@ void btbh_gpu_device_destroy(BTBHGPUDevice *device);
      Vulkan backend makes its pipelines without a cache; libsdl-org/SDL#11629 would give it one, and the patch goes
      when that lands). The renderer finds the patch at run time. With an unpatched SDL, on Metal or any other backend,
      the cache is a clean no-op: nothing is read or written, the device runs as without a file, and the status says
-     BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE and why. The renderer never chooses a folder: the host names the file (its
-     app data folder: Android's internal files folder, SDL_GetPrefPath on the desktop). The folder must exist.
+     BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE and why. The renderer never chooses a folder: the host names the file, an
+     absolute path in its app data folder (SDL_GetPrefPath, or Android's internal files folder); the folder must
+     exist. (SDL resolves a relative path against the current folder, on Android against internal storage, with the
+     APK's assets as a fallback for reads only.)
    - The file: a 48-byte header ("BTBHVKPC", the format's version 2, the header's size, the renderer's version
      (BTBH_GPU_VERSION_MAJOR, _MINOR, _PATCH), the driver's data's size and a 64-bit hash of it, little-endian), then
      the driver's data (vkGetPipelineCacheData). Before anything reaches SDL or the driver the renderer checks the
@@ -2420,27 +2422,36 @@ void btbh_gpu_device_destroy(BTBHGPUDevice *device);
      gives, the hash, and the driver's own header at the data's start (VkPipelineCacheHeaderVersionOne: its size and
      version, vendorID, deviceID and pipelineCacheUUID) against the device's (read from the device's empty cache). A
      file that fails any check is ignored, never handed over (BTBH_GPU_PIPELINE_CACHE_REJECTED and why): the cache
-     starts empty, as on a first start, and the next save replaces the file. So another renderer version (a game
-     update), another GPU or a driver update (its pipelineCacheUUID changes) starts the cache fresh, and the file
-     holds one version's pipelines, never a pile of old ones.
+     starts empty, as on a first start, and the first save with pipelines in it replaces the file. So another
+     renderer version (a game update), another GPU or a driver update (its pipelineCacheUUID changes) starts the cache
+     fresh, and the file holds one renderer version's pipelines, never a pile of old ones.
    - Saves: after a scene prewarm (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and
-     _prewarm_render_to_target_view) that made pipelines, at most once every 2 s while prewarms keep making pipelines (a
-     prewarm in parts saves after its first part, then every 2 s, and the first call that makes none saves the rest), at
-     btbh_gpu_device_shutdown, and when the host asks (btbh_gpu_device_pipeline_cache_save, e.g. when the app goes to
-     the background: Android may kill it there without a shutdown). Nothing is written when no pipeline was made since
-     the last load or save, or when the driver's data is what the file holds (the same size and hash). A write goes to
-     "<file>.tmp" beside the file, is closed, then renamed over the file (MoveFileExW on Windows, rename on POSIX): a
-     process killed at any moment leaves the old file or the new one, never part of one (a torn ".tmp" left by a kill
-     is written over by the next save; one cut by a power loss is rejected by its size or hash). A failed save leaves
-     the file as it was and says why (the status, one SDL_Log line).
+     _prewarm_render_to_target_view) when the driver's cache may hold what the file doesn't (a pipeline made since the
+     last load or save, or a driver data size other than the file's), at most once every 2 s while prewarms keep making
+     pipelines (a prewarm in parts saves after its first part, then every 2 s, and the first call that makes none saves
+     the rest; after a failed save, 2 s in any case); at btbh_gpu_device_shutdown on the same condition; and when the
+     host asks (btbh_gpu_device_pipeline_cache_save, e.g. when the app goes to the background: Android may kill it there
+     without a shutdown). Nothing is written when the driver's data is what the file holds (the same size and hash,
+     the file still there), nor ever for an empty cache (a device that made no pipeline writes nothing; a rejected file
+     stays until a save has pipelines to replace it with). A save reads the driver's data size, the data into a buffer
+     of that size, then the size again: a cache that changed meanwhile (pipelines made on another thread) is read
+     once more, then not written (a failed save: "the driver's cache changed while it was read"), and a later save
+     tries again; nothing cut short or past the buffer is ever written. A write goes to "<file>.<process id>.tmp"
+     beside the file, is closed, then renamed over the file (MoveFileExW on Windows, rename on POSIX): a process killed
+     at any moment leaves the old file or the new one, never part of one (one cut by a power loss is rejected by its
+     size or hash). A temporary is only ever written, renamed or removed by its own process (another process's, left
+     by a kill inside a save, stays). A failed save leaves the file as it was and says why (the status, one SDL_Log
+     line).
    - The log (SDL_Log, logcat on Android): one line a device at its creation, only when a file is named, starting
      "BTBH_GPU_PIPELINE_CACHE" (the file, its state and why, the sizes and the load's time), a line for each file
-     written, one for the first save that found nothing changed, and one for each failed save.
+     written, one for the first save a device finds with nothing to write, and one for each failed save.
    - One live device per file: a second device made with a file another live device holds runs without the cache
      (BTBH_GPU_PIPELINE_CACHE_FILE_IN_USE). Files are compared by their path as given.
    - The environment variable BTBH_GPU_PIPELINE_CACHE (for tests and benches; read at each device's creation): a path
      names the file for every device and wins over the host's; "0" turns the cache off even when the host names a
-     file (the status then says BTBH_GPU_PIPELINE_CACHE_TURNED_OFF); unset or empty, the host's path is used. */
+     file (the status then says BTBH_GPU_PIPELINE_CACHE_TURNED_OFF); unset or empty, the host's path is used. A
+     switch's value ("1", "on", "true", "yes", "off", "false", "no", any case) is refused, never taken as a file's name:
+     one error line, the cache off (BTBH_GPU_PIPELINE_CACHE_ENVIRONMENT_INVALID). */
 #define BTBH_GPU_HAS_PIPELINE_CACHE 1
 /* The largest pipeline cache file the renderer reads or writes, its header included (64 MiB; v2's title cache on the
    Adreno was 0.4 MB). A larger file is rejected unread (BTBH_GPU_PIPELINE_CACHE_TOO_LARGE); driver data that would
@@ -2464,12 +2475,12 @@ typedef enum BTBHGPUPipelineCacheState {
     /* A file was named, but this device has no cache: not Vulkan, an SDL without the patch, the file in use, ...
        (the reason). Nothing is read or written. */
     BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE = 1,
-    /* The cache started empty: no file yet (a first start). The next save writes it. */
+    /* The cache started empty: no file yet (a first start). The first save with pipelines in it writes it. */
     BTBH_GPU_PIPELINE_CACHE_EMPTY = 2,
     /* The file's data was handed to the driver. */
     BTBH_GPU_PIPELINE_CACHE_LOADED = 3,
     /* The file was refused (the reason) and nothing of it reached SDL or the driver: the cache started empty and the
-       next save replaces the file. */
+       first save with pipelines in it replaces the file. */
     BTBH_GPU_PIPELINE_CACHE_REJECTED = 4
 } BTBHGPUPipelineCacheState;
 
@@ -2519,7 +2530,9 @@ typedef enum BTBHGPUPipelineCacheReason {
     /* (REJECTED) Another driver's (pipelineCacheUUID: a driver update). */
     BTBH_GPU_PIPELINE_CACHE_OTHER_DRIVER = 21,
     /* (REJECTED) Every check passed, but SDL's patch or vkCreatePipelineCache refused the data (the message says). */
-    BTBH_GPU_PIPELINE_CACHE_DRIVER_REFUSED = 22
+    BTBH_GPU_PIPELINE_CACHE_DRIVER_REFUSED = 22,
+    /* (OFF) BTBH_GPU_PIPELINE_CACHE holds a switch's value ("1", "on", ...), not a file. */
+    BTBH_GPU_PIPELINE_CACHE_ENVIRONMENT_INVALID = 23
 } BTBHGPUPipelineCacheReason;
 
 /* A device's pipeline cache (btbh_gpu_device_pipeline_cache_status). Sizes in bytes. */
@@ -2538,7 +2551,8 @@ typedef struct BTBHGPUPipelineCacheStatus {
     /* The file's size after this device's last write; 0 before the first. */
     uint64_t saved_bytes;
     /* Files this device wrote; saves that wrote nothing as the data was what the file holds (or no pipeline was made
-       since the last load or save); saves that failed. */
+       since the last load or save, or the driver's cache was empty); saves that failed (a write that failed, or a
+       driver cache that changed while it was read). */
     uint32_t saves;
     uint32_t unchanged_saves;
     uint32_t failed_saves;
@@ -2572,11 +2586,16 @@ BTBHGPUResult btbh_gpu_device_pipeline_cache_status(
     BTBHGPUPipelineCacheStatus *status
 );
 /* Saves the device's pipeline cache now (since 0.27.0), e.g. when the app goes to the background: the driver's data,
-   if any pipeline was made since the last load or save and it isn't what the file holds, atomically (above); no
-   2-second wait. BTBH_GPU_OK when the file holds the driver's data afterwards (written, or unchanged) and when the
-   device has no cache (OFF or UNAVAILABLE: nothing is done); BTBH_GPU_DEVICE_FAILURE when the save failed (the file as
-   it was; the status's save_message says why); BTBH_GPU_INVALID_ARGUMENT for a NULL or shut-down device. Any thread,
-   while the device lives (saves are serialised; not during btbh_gpu_device_shutdown). */
+   when it isn't what the file holds and the cache isn't empty, atomically (above); no 2-second wait. BTBH_GPU_OK when
+   the file holds the driver's data afterwards (written, or unchanged), when the driver's cache is empty (nothing
+   written), and when the device has no cache (OFF or UNAVAILABLE: nothing is done); BTBH_GPU_DEVICE_FAILURE when the
+   save failed (the file as it was; the status's save_message says why); BTBH_GPU_INVALID_ARGUMENT for a NULL or
+   shut-down device. Threads: any thread while the device lives (saves and the status are serialised; not during
+   btbh_gpu_device_shutdown). The renderer holds no lock around its own pipeline creation (a device's windows are
+   presented from one thread), so a save from another thread (an Android lifecycle callback) may overlap that
+   thread's prewarm or frame: the driver allows it, and a cache that changed while it was read is not written
+   (BTBH_GPU_DEVICE_FAILURE, "changed while it was read"; a later save tries again). From the rendering thread no save
+   ever meets that. */
 BTBHGPUResult btbh_gpu_device_pipeline_cache_save(BTBHGPUDevice *device);
 /* Upload staging (since 0.11.0, asked for by Be The Bullet Hell v2): keeps up to `bytes` of upload buffers for reuse.
    Every upload copies its data into a transfer buffer (host-visible memory) first. By default (a budget of 0) each

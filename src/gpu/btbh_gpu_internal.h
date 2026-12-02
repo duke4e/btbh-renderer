@@ -1609,6 +1609,16 @@ void btbh_gpu_pipeline_cache_close(BTBHGPUPipelineCache *cache);
 /* The file header's hash of the driver's data (64-bit words, FNV-1a's prime, an xorshift a word; tests make files
    with it). */
 uint64_t btbh_gpu_pipeline_cache_hash(const void *bytes, size_t size);
+/* The patch's get_data (vkGetPipelineCacheData: data NULL, the size into *size; else up to *size bytes, *size set to
+   what was written; false on a failure, VK_INCOMPLETE included). */
+typedef bool (SDLCALL *BTBHGPUPipelineCacheGetData)(SDL_GPUDevice *device, void *data, size_t *size);
+/* Test-only (btbh_gpu_pipeline_cache_smoke): `get_data` in place of the patch's for the device's saves and size
+   checks (NULL puts the patch's back); *original, when given, gets the patch's. False without a usable cache. */
+bool btbh_gpu_pipeline_cache_test_get_data(
+    BTBHGPUDevice *device,
+    BTBHGPUPipelineCacheGetData get_data,
+    BTBHGPUPipelineCacheGetData *original
+);
 /* The file's layout (btbh_gpu.h): its header's bytes, the format's version. */
 #define BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES 48u
 #define BTBH_GPU_PIPELINE_CACHE_FORMAT 2u

@@ -162,28 +162,35 @@ if(BTBH_BUILD_GPU_SPIKE OR BTBH_BUILD_GPU_PACKAGE_RUNTIME)
             string(REGEX REPLACE "(^| )[/-]Z[7iI]( |$)" " " ${_btbh_variable} "${${_btbh_variable}}")
         endforeach()
     endif()
-    # SDL's source tree (since 0.27.0): the external/SDL submodule, unpatched, unless BTBH_SDL_SOURCE_DIR names another
-    # tree or BTBH_SDL_PATCH_PIPELINE_CACHE asks for a patched copy (the Vulkan pipeline cache, btbh_gpu.h's
-    # BTBHGPUDeviceOptions). The submodule itself is never patched.
-    set(BTBH_SDL_SOURCE_DIR "${BTBH_RENDERER_ROOT}/external/SDL" CACHE PATH
-        "SDL3's source tree (default: the external/SDL submodule, unpatched)")
+    # SDL's source tree (since 0.27.0): the external/SDL submodule of this checkout, unpatched, unless
+    # BTBH_SDL_SOURCE_DIR names another tree or BTBH_SDL_PATCH_PIPELINE_CACHE asks for a patched copy (the Vulkan
+    # pipeline cache, btbh_gpu.h's BTBHGPUDeviceOptions). The submodule itself is never patched. (Empty by default, so a
+    # build folder configured from another checkout still takes this checkout's submodule.)
+    set(BTBH_SDL_SOURCE_DIR "" CACHE PATH
+        "SDL3's source tree (empty: this checkout's external/SDL submodule, unpatched)")
     option(
         BTBH_SDL_PATCH_PIPELINE_CACHE
-        "Build SDL3 from a copy of BTBH_SDL_SOURCE_DIR (a git work tree) in the build folder with patches/sdl-vk-pipeline-cache.patch applied"
+        "Build SDL3 from a copy of SDL's tree (a git work tree) in the build folder with patches/sdl-vk-pipeline-cache.patch applied"
         OFF
     )
-    set(_btbh_sdl_tree "${BTBH_SDL_SOURCE_DIR}")
+    if(BTBH_SDL_SOURCE_DIR STREQUAL "")
+        set(_btbh_sdl_source "${BTBH_RENDERER_ROOT}/external/SDL")
+    else()
+        set(_btbh_sdl_source "${BTBH_SDL_SOURCE_DIR}")
+    endif()
+    set(_btbh_sdl_tree "${_btbh_sdl_source}")
     if(BTBH_SDL_PATCH_PIPELINE_CACHE)
         include("${BTBH_RENDERER_ROOT}/cmake/BTBHPatchedSDL.cmake")
         btbh_patched_sdl_copy(
-            "${BTBH_SDL_SOURCE_DIR}"
+            "${_btbh_sdl_source}"
             "${BTBH_RENDERER_ROOT}/patches/sdl-vk-pipeline-cache.patch"
             "${CMAKE_CURRENT_BINARY_DIR}/sdl-patched-src"
+            "${CMAKE_CURRENT_BINARY_DIR}/external/SDL"
             _btbh_sdl_tree
         )
         message(STATUS "BTBH_SDL_PATCH_PIPELINE_CACHE: SDL3 from ${_btbh_sdl_tree} (patches/sdl-vk-pipeline-cache.patch)")
-    elseif(NOT BTBH_SDL_SOURCE_DIR STREQUAL "${BTBH_RENDERER_ROOT}/external/SDL")
-        message(STATUS "BTBH_SDL_SOURCE_DIR: SDL3 from ${BTBH_SDL_SOURCE_DIR}")
+    elseif(NOT _btbh_sdl_source STREQUAL "${BTBH_RENDERER_ROOT}/external/SDL")
+        message(STATUS "BTBH_SDL_SOURCE_DIR: SDL3 from ${_btbh_sdl_source}")
     endif()
     add_subdirectory(
         "${_btbh_sdl_tree}"

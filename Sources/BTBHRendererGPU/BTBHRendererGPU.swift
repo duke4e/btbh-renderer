@@ -157,6 +157,8 @@ public enum GPUPipelineCacheReason: UInt32, Equatable, Sendable {
     case otherDevice = 20
     case otherDriver = 21
     case driverRefused = 22
+    /// (`.off`) `BTBH_GPU_PIPELINE_CACHE` holds a switch's value ("1", "on", ...), not a file.
+    case environmentInvalid = 23
 }
 
 /// A device's Vulkan pipeline cache (`BTBHGPUPipelineCacheStatus`, since 0.27.0): the state, why, the sizes in bytes

@@ -4,21 +4,37 @@
 
    - SDL 3.4's Vulkan backend makes its pipelines without a VkPipelineCache. patches/sdl-vk-pipeline-cache.patch gives
      a device one when asked (a creation property) and two hooks in the device's properties: get_data
-     (vkGetPipelineCacheData) and set_data (the cache made anew from a file's data, after SDL's own header check). An
-     unpatched SDL ignores the property and has no hook: the cache is then UNAVAILABLE and nothing else changes.
+     (vkGetPipelineCacheData; false on VK_INCOMPLETE too) and set_data (the cache made anew from a file's data, after
+     SDL's own header check). An unpatched SDL ignores the property and has no hook: the cache is then UNAVAILABLE and
+     nothing else changes.
    - The order: btbh_gpu_pipeline_cache_prepare (before the device: the file's path, the property), the device made and
      validated, btbh_gpu_pipeline_cache_open (the hook; the device's own VkPipelineCacheHeaderVersionOne from its empty
      cache; the file read and checked against it; only then set_data), then saves (after prewarms, on the host's call,
      at the shutdown: btbh_gpu_pipeline_cache_close).
-   - Saves and the status are under the cache's mutex: the host's save may come from another thread (an Android
-     lifecycle callback) than the prewarm's. vkGetPipelineCacheData needs no external synchronisation against pipeline
-     creation (the patch's cache is internally synchronised). */
+   - Threads: saves and the status are under the cache's mutex (the host's save may come from another thread, an
+     Android lifecycle callback, than the prewarm's). The renderer has no lock around its own pipeline creation (a
+     device's windows are presented from one thread), so a save may run while that thread makes pipelines: the driver's
+     cache is internally synchronised (vkGetPipelineCacheData and the create calls may overlap), and a save reads the
+     size, the data into a buffer of that size (get_data fails rather than give part of it), then the size again; a
+     cache that grew meanwhile is not written (review M1) and a later save retries. */
 #include "btbh_gpu_internal.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <process.h>
+static unsigned long btbh_gpu_pipeline_cache_process_id(void) {
+    return (unsigned long)_getpid();
+}
+#else
+#include <unistd.h>
+static unsigned long btbh_gpu_pipeline_cache_process_id(void) {
+    return (unsigned long)getpid();
+}
+#endif
 
 /* What patches/sdl-vk-pipeline-cache.patch adds to SDL's Vulkan backend (hook version 2). */
 #define BTBH_GPU_SDL_VK_CACHE_CREATE_BOOLEAN "SDL.gpu.device.create.vulkan.btbh_pipeline_cache"
@@ -28,8 +44,8 @@ typedef struct BTBHGPUSDLVulkanPipelineCacheHooks {
     Uint32 version;
     Uint32 size;
     /* vkGetPipelineCacheData of the device's cache: data NULL, the size into *size; else up to *size bytes, *size set
-       to what was written. False on failure (SDL's error set). */
-    bool (SDLCALL *get_data)(SDL_GPUDevice *device, void *data, size_t *size);
+       to what was written. False on failure (SDL's error set), VK_INCOMPLETE included. */
+    BTBHGPUPipelineCacheGetData get_data;
     /* The cache made anew from `data`, when its header is the device's and the cache is still empty. False (SDL's
        error set, the cache as it was) otherwise. (Version 2.) */
     bool (SDLCALL *set_data)(SDL_GPUDevice *device, const void *data, size_t size);
@@ -57,35 +73,45 @@ typedef struct BTBHGPUVulkanCacheHeader {
 #define BTBH_GPU_PIPELINE_CACHE_AT_RESERVED 28u
 #define BTBH_GPU_PIPELINE_CACHE_AT_DATA_SIZE 32u
 #define BTBH_GPU_PIPELINE_CACHE_AT_HASH 40u
+/* "<file>.<process id>.tmp": the temporary's room past the path. */
+#define BTBH_GPU_PIPELINE_CACHE_TEMPORARY_EXTRA 32u
 
 struct BTBHGPUPipelineCache {
     /* Saves and the status (NULL only for an OFF or UNAVAILABLE state set before it was made). */
     SDL_Mutex *lock;
     SDL_GPUDevice *gpu;
-    /* The patch's hook, once the cache is usable (EMPTY, LOADED, REJECTED); NULL: nothing is read or written. */
+    /* The patch's hooks, copied (hook_table), once the cache is usable (EMPTY, LOADED, REJECTED); NULL: nothing is read
+       or written. The copy lets a test put another get_data in (btbh_gpu_pipeline_cache_test_get_data). */
     const BTBHGPUSDLVulkanPipelineCacheHooks *hooks;
+    BTBHGPUSDLVulkanPipelineCacheHooks hook_table;
     BTBHGPUPipelineCacheStatus status;
     /* Set by _prepare when the device is asked for its cache; _open then decides. */
     bool pending;
     /* In the live files' list (one live device per file). */
     bool registered;
     struct BTBHGPUPipelineCache *next_live;
-    /* The device's own header (from its empty cache). */
+    /* The device's own header and its empty cache's data size (from its empty cache): a driver cache of that size is
+       empty and never written. */
     BTBHGPUVulkanCacheHeader device_header;
+    size_t empty_size;
     /* The driver's data the file holds (an accepted load, or a write): the same again isn't written. */
     bool data_known;
     uint64_t known_hash;
     size_t known_size;
-    /* The last save's time (written, unchanged or failed: the prewarms' 2 s), whether one was tried. */
+    /* The last save's time (written, unchanged or failed: the prewarms' 2 s), whether one was tried, and whether it
+       failed (then even a prewarm that made nothing waits the 2 s: review nit 1). */
     bool saved_once;
+    bool last_failed;
     uint64_t saved_ticks;
     bool said_unchanged;
     /* btbh_gpu_creation_stats' pipelines at the load or the last save that read the data: more since, it may have
-       grown. */
+       grown. (SDL's own blit pipelines aren't counted: the driver's data size is looked at too.) */
     uint64_t pipelines_at_save;
     /* Whose path: "the host's", or the environment's. */
     char source[64];
     char path[BTBH_GPU_PIPELINE_CACHE_PATH_CAPACITY];
+    /* This process's temporary beside the file. */
+    char temporary[BTBH_GPU_PIPELINE_CACHE_PATH_CAPACITY + BTBH_GPU_PIPELINE_CACHE_TEMPORARY_EXTRA];
 };
 
 static SDL_SpinLock btbh_gpu_pipeline_cache_live_lock;
@@ -207,13 +233,13 @@ static void btbh_gpu_pipeline_cache_say_load(BTBHGPUPipelineCache *cache) {
             break;
         case BTBH_GPU_PIPELINE_CACHE_EMPTY:
             (void)snprintf(verdict, sizeof(verdict),
-                "empty (%s) in %.1f ms; the driver's cache holds %llu bytes; the next save writes the file", reason,
-                status->load_milliseconds, (unsigned long long)status->driver_bytes_at_load);
+                "empty (%s) in %.1f ms; the driver's cache holds %llu bytes; the first save with pipelines in it writes "
+                "the file", reason, status->load_milliseconds, (unsigned long long)status->driver_bytes_at_load);
             break;
         case BTBH_GPU_PIPELINE_CACHE_REJECTED:
             (void)snprintf(verdict, sizeof(verdict),
                 "rejected (%s): %llu bytes, nothing handed to the driver, in %.1f ms; the cache starts empty (the "
-                "driver's %llu bytes), the next save replaces the file",
+                "driver's %llu bytes), the first save with pipelines in it replaces the file",
                 reason, (unsigned long long)status->file_bytes, status->load_milliseconds,
                 (unsigned long long)status->driver_bytes_at_load);
             break;
@@ -278,6 +304,26 @@ static void btbh_gpu_pipeline_cache_unregister(BTBHGPUPipelineCache *cache) {
 
 /* ---- before and after the device's creation ---- */
 
+/* Whether the environment's value looks like a switch ("1", "on", "true", "yes", "off", "false", "no"; any case, spaces
+   around it), not a file: refused (review nit 6), rather than a file named "1". "0" is the documented off. */
+static bool btbh_gpu_pipeline_cache_switch_value(const char *value) {
+    static const char *const words[] = {"1", "on", "true", "yes", "off", "false", "no"};
+    while (*value == ' ' || *value == '\t') {
+        value += 1;
+    }
+    size_t length = strlen(value);
+    while (length > 0u && (value[length - 1u] == ' ' || value[length - 1u] == '\t' || value[length - 1u] == '\r' ||
+        value[length - 1u] == '\n')) {
+        length -= 1u;
+    }
+    for (size_t index = 0u; index < SDL_arraysize(words); ++index) {
+        if (strlen(words[index]) == length && SDL_strncasecmp(value, words[index], length) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 BTBHGPUPipelineCache *btbh_gpu_pipeline_cache_prepare(
     SDL_PropertiesID properties,
     BTBHGPUBackendRequest backend,
@@ -287,6 +333,7 @@ BTBHGPUPipelineCache *btbh_gpu_pipeline_cache_prepare(
     const bool environment_set = environment != NULL && environment[0] != '\0';
     const bool host_set = host_path != NULL && host_path[0] != '\0';
     const bool turned_off = environment_set && strcmp(environment, "0") == 0;
+    const bool switch_value = environment_set && !turned_off && btbh_gpu_pipeline_cache_switch_value(environment);
     if ((!environment_set || turned_off) && !host_set) {
         /* (No file named: nothing at all, as before 0.27.0.) */
         return NULL;
@@ -308,6 +355,12 @@ BTBHGPUPipelineCache *btbh_gpu_pipeline_cache_prepare(
     if (turned_off) {
         btbh_gpu_pipeline_cache_set(cache, BTBH_GPU_PIPELINE_CACHE_OFF, BTBH_GPU_PIPELINE_CACHE_TURNED_OFF,
             "turned off by BTBH_GPU_PIPELINE_CACHE=0");
+        return cache;
+    }
+    if (switch_value) {
+        btbh_gpu_pipeline_cache_set(cache, BTBH_GPU_PIPELINE_CACHE_OFF, BTBH_GPU_PIPELINE_CACHE_ENVIRONMENT_INVALID,
+            "error: BTBH_GPU_PIPELINE_CACHE=%s is a switch's value, not a file: the cache stays off (name a file, or 0 "
+            "for off)", path);
         return cache;
     }
     if (length >= sizeof(cache->path)) {
@@ -333,6 +386,9 @@ BTBHGPUPipelineCache *btbh_gpu_pipeline_cache_prepare(
         btbh_gpu_pipeline_cache_unregister(cache);
         return cache;
     }
+    /* (This process's temporary: two processes on one file never write into the same one; review nit 4.) */
+    (void)snprintf(cache->temporary, sizeof(cache->temporary), "%s.%lu.tmp", cache->path,
+        btbh_gpu_pipeline_cache_process_id());
     cache->pending = true;
     cache->status.state = BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE;
     return cache;
@@ -428,6 +484,13 @@ static bool btbh_gpu_pipeline_cache_check(BTBHGPUPipelineCache *cache, const uin
     return true;
 }
 
+/* An UNAVAILABLE verdict at the load: the file is let go (another device may take it, review nit 10) and the line
+   said. */
+static void btbh_gpu_pipeline_cache_unusable(BTBHGPUPipelineCache *cache) {
+    btbh_gpu_pipeline_cache_unregister(cache);
+    btbh_gpu_pipeline_cache_say_load(cache);
+}
+
 void btbh_gpu_pipeline_cache_open(BTBHGPUPipelineCache *cache, SDL_GPUDevice *gpu) {
     if (cache == NULL) {
         return;
@@ -448,7 +511,7 @@ void btbh_gpu_pipeline_cache_open(BTBHGPUPipelineCache *cache, SDL_GPUDevice *gp
     if (hooks == NULL) {
         btbh_gpu_pipeline_cache_set(cache, BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE, BTBH_GPU_PIPELINE_CACHE_SDL_UNPATCHED,
             "this SDL has no pipeline cache: build it with patches/sdl-vk-pipeline-cache.patch");
-        btbh_gpu_pipeline_cache_say_load(cache);
+        btbh_gpu_pipeline_cache_unusable(cache);
         return;
     }
     /* (A struct's size and version first: Round 10's version 1 has no set_data.) */
@@ -458,29 +521,45 @@ void btbh_gpu_pipeline_cache_open(BTBHGPUPipelineCache *cache, SDL_GPUDevice *gp
             "SDL's patch has hook version %u, this renderer takes %u: build SDL with this renderer's "
             "patches/sdl-vk-pipeline-cache.patch", (unsigned)hooks->version,
             (unsigned)BTBH_GPU_SDL_VK_CACHE_HOOKS_VERSION);
-        btbh_gpu_pipeline_cache_say_load(cache);
+        btbh_gpu_pipeline_cache_unusable(cache);
         return;
     }
+    cache->hook_table = *hooks;
+    hooks = &cache->hook_table;
     /* The device's own header: its empty cache's data starts with it. */
     size_t empty_size = 0u;
     uint8_t *empty = NULL;
-    bool header_read = hooks->get_data(gpu, NULL, &empty_size) && empty_size >= BTBH_GPU_VK_CACHE_HEADER_BYTES &&
-        empty_size <= BTBH_GPU_PIPELINE_CACHE_MAX_BYTES && (empty = (uint8_t *)malloc(empty_size)) != NULL &&
-        hooks->get_data(gpu, empty, &empty_size) && empty_size >= BTBH_GPU_VK_CACHE_HEADER_BYTES;
-    if (header_read) {
-        btbh_gpu_pipeline_cache_read_header(empty, &cache->device_header);
-        header_read = cache->device_header.header_version == BTBH_GPU_VK_CACHE_HEADER_VERSION_ONE &&
-            cache->device_header.header_size >= BTBH_GPU_VK_CACHE_HEADER_BYTES &&
-            cache->device_header.header_size <= empty_size;
+    const char *no_header = NULL;
+    if (!hooks->get_data(gpu, NULL, &empty_size)) {
+        no_header = SDL_GetError();
+    } else if (empty_size < BTBH_GPU_VK_CACHE_HEADER_BYTES || empty_size > BTBH_GPU_PIPELINE_CACHE_MAX_BYTES) {
+        no_header = "its size is out of range";
+    } else if ((empty = (uint8_t *)malloc(empty_size)) == NULL) {
+        no_header = "no memory";
+    } else {
+        size_t got = empty_size;
+        if (!hooks->get_data(gpu, empty, &got)) {
+            no_header = SDL_GetError();
+        } else if (got > empty_size || got < BTBH_GPU_VK_CACHE_HEADER_BYTES) {
+            no_header = "it gave a size out of range";
+        } else {
+            btbh_gpu_pipeline_cache_read_header(empty, &cache->device_header);
+            if (cache->device_header.header_version != BTBH_GPU_VK_CACHE_HEADER_VERSION_ONE ||
+                cache->device_header.header_size < BTBH_GPU_VK_CACHE_HEADER_BYTES ||
+                cache->device_header.header_size > got) {
+                no_header = "its header isn't VkPipelineCacheHeaderVersionOne";
+            }
+        }
     }
     free(empty);
-    if (!header_read) {
+    if (no_header != NULL) {
         btbh_gpu_pipeline_cache_set(cache, BTBH_GPU_PIPELINE_CACHE_UNAVAILABLE, BTBH_GPU_PIPELINE_CACHE_DRIVER_NO_CACHE,
-            "the device's cache gave no header the renderer knows (%llu bytes; %s)", (unsigned long long)empty_size,
-            SDL_GetError());
-        btbh_gpu_pipeline_cache_say_load(cache);
+            "the device's cache gave no header the renderer knows (%llu bytes: %s)", (unsigned long long)empty_size,
+            no_header);
+        btbh_gpu_pipeline_cache_unusable(cache);
         return;
     }
+    cache->empty_size = empty_size;
     cache->status.driver_bytes_at_load = empty_size;
     cache->pipelines_at_save = btbh_gpu_pipeline_cache_pipelines();
 
@@ -541,50 +620,150 @@ void btbh_gpu_pipeline_cache_open(BTBHGPUPipelineCache *cache, SDL_GPUDevice *gp
 
 /* ---- saves ---- */
 
-/* Writes the driver's data when it changed (under the cache's lock); true when the file holds it afterwards. */
+/* Whether the file is there with the size it was written or loaded with (review nit 7: a file deleted under the
+   process is written again, not taken as unchanged). */
+static bool btbh_gpu_pipeline_cache_file_holds(const BTBHGPUPipelineCache *cache) {
+    SDL_PathInfo info;
+    return SDL_GetPathInfo(cache->path, &info) && info.type == SDL_PATHTYPE_FILE &&
+        info.size == (Uint64)cache->known_size + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES;
+}
+
+/* Whether the driver's cache may hold what the file doesn't: a pipeline the renderer counted since the last load or
+   save, or a driver data size other than the file's (SDL's own blit pipelines, which no count sees: review nit 2) that
+   isn't the empty cache's. */
+static bool btbh_gpu_pipeline_cache_maybe_changed(BTBHGPUPipelineCache *cache) {
+    if (btbh_gpu_pipeline_cache_pipelines() != cache->pipelines_at_save) {
+        return true;
+    }
+    size_t size = 0u;
+    if (!cache->hooks->get_data(cache->gpu, NULL, &size)) {
+        return true;
+    }
+    return size > cache->empty_size && (!cache->data_known || size != cache->known_size);
+}
+
+/* A save that wrote nothing as the file already holds the data, or as there is none (an empty cache): the counters,
+   the words (logged once a device). */
+static void btbh_gpu_pipeline_cache_unchanged(
+    BTBHGPUPipelineCache *cache,
+    uint64_t pipelines,
+    const char *why,
+    const char *what
+) {
+    cache->pipelines_at_save = pipelines;
+    cache->last_failed = false;
+    cache->status.unchanged_saves += 1u;
+    btbh_gpu_pipeline_cache_say_save(cache, !cache->said_unchanged, "unchanged (%s): %s; not written%s", why, what,
+        cache->said_unchanged ? "" : " (said once a device)");
+    cache->said_unchanged = true;
+}
+
+/* A failed save: the counters, the words, the line; the file as it was, and pipelines_at_save as it was so a later
+   save tries again (no sooner than 2 s after a prewarm's: review nit 1). */
+static bool btbh_gpu_pipeline_cache_failed(BTBHGPUPipelineCache *cache, const char *why, const char *problem) {
+    cache->last_failed = true;
+    cache->status.failed_saves += 1u;
+    btbh_gpu_pipeline_cache_say_save(cache, true, "error: not saved (%s): %s; the file is as it was", why, problem);
+    return false;
+}
+
+/* Writes the driver's data when the file doesn't hold it (under the cache's lock); true when the file holds it
+   afterwards, or when the driver's cache is empty (nothing to write). */
 static bool btbh_gpu_pipeline_cache_save_locked(BTBHGPUPipelineCache *cache, const char *why) {
     const uint64_t started_ticks = SDL_GetTicksNS();
     const uint64_t pipelines = btbh_gpu_pipeline_cache_pipelines();
     const uint64_t made = pipelines - cache->pipelines_at_save;
     cache->saved_once = true;
     cache->saved_ticks = started_ticks;
-    if (made == 0u && (cache->data_known || cache->status.saves > 0u)) {
-        cache->status.unchanged_saves += 1u;
-        btbh_gpu_pipeline_cache_say_save(cache, false,
-            "unchanged (%s): no pipeline made since the last load or save, not written", why);
+    const BTBHGPUSDLVulkanPipelineCacheHooks *hooks = cache->hooks;
+    char problem[256];
+    size_t size = 0u;
+    if (!hooks->get_data(cache->gpu, NULL, &size)) {
+        (void)snprintf(problem, sizeof(problem), "the driver gave no size (%s)", SDL_GetError());
+        return btbh_gpu_pipeline_cache_failed(cache, why, problem);
+    }
+    /* Nothing new: the size the file holds, no counted pipeline since, the file there. No data read. */
+    if (cache->data_known && size == cache->known_size && made == 0u && btbh_gpu_pipeline_cache_file_holds(cache)) {
+        btbh_gpu_pipeline_cache_unchanged(cache, pipelines, why, "no pipeline made since the last load or save");
         return true;
     }
-    const BTBHGPUSDLVulkanPipelineCacheHooks *hooks = cache->hooks;
-    size_t size = 0u;
+    /* An empty cache is never written (a rejected file stays until there is something to replace it with). */
+    if (size <= cache->empty_size) {
+        btbh_gpu_pipeline_cache_unchanged(cache, pipelines, why, "the driver's cache is empty");
+        return true;
+    }
+    /* The data, into a buffer of the size just asked (its capacity kept apart from the size the driver gives back:
+       the data call may write less, never more), then the size again: a cache whose size moved meanwhile (pipelines
+       made on another thread) is read once more, then left for a later save (review M1). get_data fails rather than
+       give part of the data (VK_INCOMPLETE). */
     uint8_t *bytes = NULL;
-    const char *problem = NULL;
-    if (!hooks->get_data(cache->gpu, NULL, &size)) {
-        problem = "the driver gave no size";
-    } else if (size > BTBH_GPU_PIPELINE_CACHE_MAX_BYTES - BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES) {
-        problem = "the driver's data is past BTBH_GPU_PIPELINE_CACHE_MAX_BYTES";
-    } else if ((bytes = (uint8_t *)malloc(size + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES)) == NULL) {
-        problem = "no memory";
-    } else if (!hooks->get_data(cache->gpu, bytes + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES, &size)) {
-        problem = "the driver gave no data";
-    }
-    if (problem != NULL) {
+    size_t got = 0u;
+    for (uint32_t attempt = 0u;; ++attempt) {
+        if (size > BTBH_GPU_PIPELINE_CACHE_MAX_BYTES - BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES) {
+            (void)snprintf(problem, sizeof(problem), "the driver's data (%llu bytes) is past "
+                "BTBH_GPU_PIPELINE_CACHE_MAX_BYTES", (unsigned long long)size);
+            return btbh_gpu_pipeline_cache_failed(cache, why, problem);
+        }
+        const size_t capacity = size;
+        bytes = (uint8_t *)malloc(capacity + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES);
+        if (bytes == NULL) {
+            return btbh_gpu_pipeline_cache_failed(cache, why, "no memory");
+        }
+        got = capacity;
+        const bool read = hooks->get_data(cache->gpu, bytes + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES, &got);
+        char read_error[160];
+        (void)snprintf(read_error, sizeof(read_error), "%s", read ? "" : SDL_GetError());
+        if (read && (got > capacity || got < BTBH_GPU_VK_CACHE_HEADER_BYTES)) {
+            free(bytes);
+            (void)snprintf(problem, sizeof(problem), "the driver gave %llu bytes for a buffer of %llu",
+                (unsigned long long)got, (unsigned long long)capacity);
+            return btbh_gpu_pipeline_cache_failed(cache, why, problem);
+        }
+        size_t now = 0u;
+        if (!hooks->get_data(cache->gpu, NULL, &now)) {
+            free(bytes);
+            (void)snprintf(problem, sizeof(problem), "the driver gave no size (%s)", SDL_GetError());
+            return btbh_gpu_pipeline_cache_failed(cache, why, problem);
+        }
+        if (read && now == capacity) {
+            /* (Read whole, and the cache the size it was before the read.) */
+            break;
+        }
         free(bytes);
-        cache->status.failed_saves += 1u;
-        btbh_gpu_pipeline_cache_say_save(cache, true, "error: not saved (%s): %s (%s); the file is as it was", why,
-            problem, SDL_GetError());
-        return false;
+        bytes = NULL;
+        if (!read && now == capacity) {
+            /* (The same size, and still no data: the driver's own failure.) */
+            (void)snprintf(problem, sizeof(problem), "the driver gave no data (%s)", read_error);
+            return btbh_gpu_pipeline_cache_failed(cache, why, problem);
+        }
+        if (attempt >= 1u) {
+            (void)snprintf(problem, sizeof(problem), "the driver's cache changed while it was read (%llu bytes, then "
+                "%llu: pipelines being made); a later save tries again", (unsigned long long)capacity,
+                (unsigned long long)now);
+            return btbh_gpu_pipeline_cache_failed(cache, why, problem);
+        }
+        size = now;
     }
+    /* (The data's own header is the device's, as the next load will want it.) */
+    BTBHGPUVulkanCacheHeader header;
+    btbh_gpu_pipeline_cache_read_header(bytes + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES, &header);
+    if (header.header_size != cache->device_header.header_size ||
+        header.header_version != cache->device_header.header_version ||
+        header.vendor_id != cache->device_header.vendor_id || header.device_id != cache->device_header.device_id ||
+        memcmp(header.uuid, cache->device_header.uuid, sizeof(header.uuid)) != 0) {
+        free(bytes);
+        return btbh_gpu_pipeline_cache_failed(cache, why, "the driver's data doesn't start with the device's header");
+    }
+    size = got;
     const uint64_t hash = btbh_gpu_pipeline_cache_hash(bytes + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES, size);
     cache->status.driver_bytes = size;
-    if (cache->data_known && cache->known_size == size && cache->known_hash == hash) {
+    if (cache->data_known && cache->known_size == size && cache->known_hash == hash &&
+        btbh_gpu_pipeline_cache_file_holds(cache)) {
         free(bytes);
-        cache->pipelines_at_save = pipelines;
-        cache->status.unchanged_saves += 1u;
-        btbh_gpu_pipeline_cache_say_save(cache, !cache->said_unchanged,
-            "unchanged (%s): %llu bytes of the driver's data, as the file holds; not written (%llu pipelines made since "
-            "the last load or save)%s", why, (unsigned long long)size, (unsigned long long)made,
-            cache->said_unchanged ? "" : " (said once a device)");
-        cache->said_unchanged = true;
+        char what[160];
+        (void)snprintf(what, sizeof(what), "%llu bytes of the driver's data, as the file holds (%llu pipelines made "
+            "since the last load or save)", (unsigned long long)size, (unsigned long long)made);
+        btbh_gpu_pipeline_cache_unchanged(cache, pipelines, why, what);
         return true;
     }
     memcpy(bytes, BTBH_GPU_PIPELINE_CACHE_MAGIC, 8u);
@@ -597,26 +776,23 @@ static bool btbh_gpu_pipeline_cache_save_locked(BTBHGPUPipelineCache *cache, con
     btbh_gpu_pipeline_cache_put64(bytes + BTBH_GPU_PIPELINE_CACHE_AT_DATA_SIZE, (uint64_t)size);
     btbh_gpu_pipeline_cache_put64(bytes + BTBH_GPU_PIPELINE_CACHE_AT_HASH, hash);
     const size_t total = size + BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES;
-    /* A temporary beside the file, closed, then renamed over it. */
-    char temporary[BTBH_GPU_PIPELINE_CACHE_PATH_CAPACITY + 8u];
-    (void)snprintf(temporary, sizeof(temporary), "%s.tmp", cache->path);
-    SDL_IOStream *stream = SDL_IOFromFile(temporary, "wb");
+    /* This process's temporary beside the file (a leftover of its own is written over), closed, then renamed over
+       the file. */
+    SDL_IOStream *stream = SDL_IOFromFile(cache->temporary, "wb");
     bool written = stream != NULL && SDL_WriteIO(stream, bytes, total) == total;
     if (stream != NULL) {
         written = SDL_CloseIO(stream) && written;
     }
-    written = written && SDL_RenamePath(temporary, cache->path);
+    written = written && SDL_RenamePath(cache->temporary, cache->path);
     free(bytes);
     if (!written) {
         const char *error = SDL_GetError();
-        char reason[256];
-        (void)snprintf(reason, sizeof(reason), "%s", error != NULL ? error : "");
-        (void)SDL_RemovePath(temporary);
-        cache->status.failed_saves += 1u;
-        btbh_gpu_pipeline_cache_say_save(cache, true, "error: not saved (%s): %s; the file is as it was", why, reason);
-        return false;
+        (void)snprintf(problem, sizeof(problem), "%s", error != NULL ? error : "");
+        (void)SDL_RemovePath(cache->temporary);
+        return btbh_gpu_pipeline_cache_failed(cache, why, problem);
     }
     cache->pipelines_at_save = pipelines;
+    cache->last_failed = false;
     cache->data_known = true;
     cache->known_size = size;
     cache->known_hash = hash;
@@ -637,10 +813,12 @@ void btbh_gpu_pipeline_cache_prewarm_end(BTBHGPUDevice *device, uint32_t pipelin
     BTBHGPUPipelineCache *cache = device->pipeline_cache;
     SDL_LockMutex(cache->lock);
     /* (A prewarm in parts, v2's graphics measure, saves after its first part, then at most every 2 s, and the first
-       call that makes nothing, or the frame's own prewarm after them, saves the rest: Round 10's throttle.) */
-    if (btbh_gpu_pipeline_cache_pipelines() != cache->pipelines_at_save &&
-        (pipelines_made == 0u || !cache->saved_once ||
-            SDL_GetTicksNS() - cache->saved_ticks >= BTBH_GPU_PIPELINE_CACHE_SAVE_INTERVAL_NS)) {
+       call that makes nothing, or the frame's own prewarm after them, saves the rest: Round 10's throttle. After a
+       failed save even a call that makes nothing waits the 2 s.) */
+    const bool due = !cache->saved_once ||
+        SDL_GetTicksNS() - cache->saved_ticks >= BTBH_GPU_PIPELINE_CACHE_SAVE_INTERVAL_NS ||
+        (pipelines_made == 0u && !cache->last_failed);
+    if (due && btbh_gpu_pipeline_cache_maybe_changed(cache)) {
         (void)btbh_gpu_pipeline_cache_save_locked(cache, "after a prewarm");
     }
     SDL_UnlockMutex(cache->lock);
@@ -652,7 +830,7 @@ void btbh_gpu_pipeline_cache_close(BTBHGPUPipelineCache *cache) {
     }
     if (cache->hooks != NULL && cache->gpu != NULL) {
         SDL_LockMutex(cache->lock);
-        if (btbh_gpu_pipeline_cache_pipelines() != cache->pipelines_at_save) {
+        if (btbh_gpu_pipeline_cache_maybe_changed(cache)) {
             (void)btbh_gpu_pipeline_cache_save_locked(cache, "at the device's shutdown");
         }
         SDL_UnlockMutex(cache->lock);
@@ -662,6 +840,29 @@ void btbh_gpu_pipeline_cache_close(BTBHGPUPipelineCache *cache) {
         SDL_DestroyMutex(cache->lock);
     }
     free(cache);
+}
+
+bool btbh_gpu_pipeline_cache_test_get_data(
+    BTBHGPUDevice *device,
+    BTBHGPUPipelineCacheGetData get_data,
+    BTBHGPUPipelineCacheGetData *original
+) {
+    if (device == NULL || device->pipeline_cache == NULL || device->pipeline_cache->hooks == NULL) {
+        return false;
+    }
+    BTBHGPUPipelineCache *cache = device->pipeline_cache;
+    SDL_LockMutex(cache->lock);
+    const BTBHGPUSDLVulkanPipelineCacheHooks *sdl = (const BTBHGPUSDLVulkanPipelineCacheHooks *)SDL_GetPointerProperty(
+        SDL_GetGPUDeviceProperties(cache->gpu),
+        BTBH_GPU_SDL_VK_CACHE_HOOKS_POINTER,
+        NULL
+    );
+    if (original != NULL) {
+        *original = sdl != NULL ? sdl->get_data : NULL;
+    }
+    cache->hook_table.get_data = get_data != NULL ? get_data : (sdl != NULL ? sdl->get_data : NULL);
+    SDL_UnlockMutex(cache->lock);
+    return cache->hook_table.get_data != NULL;
 }
 
 /* ---- the public calls (btbh_gpu.h) ---- */
