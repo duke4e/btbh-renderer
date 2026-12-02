@@ -694,8 +694,9 @@ if(BTBH_BUILD_GPU_SPIKE)
             set(_shader_metallib_supported FALSE)
         endif()
         # (0.27.0: the phone TAAU's shaders were made for Android's Vulkan; their MSL is generated and checked, but they
-        # have never been compiled on a Mac, so they make no metallib and cannot break a Mac build. On Metal the mode
-        # finds its resolve missing and the frame runs LINEAR, as its report says.)
+        # have never been compiled on a Mac, so they make no metallib, and neither the build nor tools/check.sh (which
+        # skips them on Darwin) asks a Mac for one. On Metal the mode finds its resolve missing once and its frames run
+        # LINEAR, as their report says.)
         if(_shader_name MATCHES "^production_taau_")
             set(_shader_metallib_supported FALSE)
         endif()
@@ -1829,11 +1830,13 @@ if(BTBH_BUILD_GPU_SPIKE)
         set_tests_properties(btbh_gpu_scene_lean_look_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) in its four variants (the silhouette pass or
-        # the boxes; the heaviest moving draw or all): its prewarm makes exactly its resources and its frames nothing, the
-        # CPU's pick of the draws moving of their own (a moving box, a skinned quad), the lean frame's _lean_spot, the
-        # fallbacks to LINEAR and the refused bit, the frames byte for byte in two windows, a still scene's convergence
-        # and a striped moving body kept solid; hidden windows. Its _cost_log run (BTBH_TAAU_SMOKE_COST_LOG=1) checks the
-        # cost log's tier=lean and the taau steps each variant runs.
+        # the boxes; the largest moving body or all): its prewarm makes exactly its resources and its frames nothing,
+        # the CPU's pick of the draws moving of their own (a moving box, a skinned quad; a two-part body against a
+        # crowd, movers off the screen and behind the camera), a box clipped at the near plane, a dropped frame's
+        # history, the lean frame's _lean_spot, the fallbacks to LINEAR and the refused bit (into targets too), the
+        # frames byte for byte in two windows, a still scene's convergence and a striped moving body kept solid; hidden
+        # windows. Its _cost_log run (BTBH_TAAU_SMOKE_COST_LOG=1) checks the cost log's tier=lean and the taau steps
+        # each variant runs.
         add_executable(btbh_gpu_scene_taau_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_taau_smoke.c"
         )

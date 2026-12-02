@@ -71,6 +71,14 @@ typedef struct BTBHGPUModelPrimitive {
     uint32_t index_count;
     int32_t material_slot;
     int32_t skin_index;
+    /* (0.27.0, the phone TAAU's moving bodies) By joint index (the vertices' joint slots, which index the skin's joints
+       and so the bone palette), the bounds of the vertices that joint weighs (weight above 0), in `positions`' space:
+       6 floats a joint (min x, y, z, max x, y, z; min above max where no vertex is weighed). A skinned vertex is a
+       blend, with weights that add up to 1, of its joints' palettes applied to it, so it lies in the bounds of the
+       joints' boxes under their palettes. NULL (count 0) when it couldn't be made: the model's bounds under every joint
+       stand in. */
+    float *joint_bounds;
+    uint32_t joint_bound_count;
 } BTBHGPUModelPrimitive;
 
 typedef struct BTBHGPUSceneRuntime BTBHGPUSceneRuntime;
@@ -697,12 +705,20 @@ typedef struct BTBHGPUTAAUState {
     uint32_t composite_height;
     uint32_t mask_width;
     uint32_t mask_height;
-    /* The last frame that ran the mode: whether it did (false after a frame that didn't), the prepared geometries the
-       CPU found moving of their own and of them those it kept (one or none with the heaviest alone), the draws its
-       silhouette pass drew, and its boxes (count, and the moving instances they came from before merging). */
+    /* The last frame that ran the mode: whether it did (false after a frame that didn't), whether its resolve blended
+       the history (false: it started one), the prepared geometries the CPU found moving of their own and of them those
+       it kept (without MOVING_ALL: the largest body's primitives), the moving bodies it ranked (without MOVING_ALL), the
+       kept body's area (render pixels), the pick's CPU time (nanoseconds), the draws its silhouette pass drew, and its
+       boxes (count, and the instances they came from before merging). */
     bool ran;
+    bool continued;
+    /* The mode failed on the window: its frames run as LINEAR (BTBHGPUTAAURuntime.unavailable). */
+    bool unavailable;
     uint32_t moving_geometries;
     uint32_t kept_geometries;
+    uint32_t moving_bodies;
+    float kept_area;
+    uint64_t pick_nanoseconds;
     uint32_t silhouette_draws;
     uint32_t box_count;
     uint32_t box_sources;

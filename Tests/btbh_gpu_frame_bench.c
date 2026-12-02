@@ -125,7 +125,7 @@
  * - The phone TAAU (0.27.0's bench, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE): BTBH_FRAME_BENCH_PRESET=4k-half (3840 x 2160
  *   from 1920 x 1080) and deck-half (1280 x 800 from 640 x 400): render scale 50 % through FSR 3 with the HBAO off, Be
  *   The Bullet Hell v2's phone Low post (Round 8's diagnostic presets). Window options for any preset: +linear puts
- *   LINEAR in the preset's upscale, +taau the phone TAAU (its default: the silhouette pass of the heaviest moving draw),
+ *   LINEAR in the preset's upscale, +taau the phone TAAU (its default: the silhouette pass of the largest moving body),
  *   +taau_all with BTBH_GPU_SCENE_TAAU_MOVING_ALL, +taau_box with BTBH_GPU_SCENE_TAAU_MOVING_BOXES, +taau_box_all with
  *   both; each turns the anti-aliasing off (as FSR 3 does), and with +kaiju gives the mode the cubes' motions. The pass
  *   frames (BTBH_GPU_COST_PASSES=1) time its taau_moving and taau_resolve steps.

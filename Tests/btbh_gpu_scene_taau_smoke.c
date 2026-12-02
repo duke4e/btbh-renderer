@@ -1,19 +1,27 @@
 /* The phone TAAU (BTBHGPUScenePost.upscale_mode BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE, since 0.27.0) in its four variants
- * (taau_flags: the silhouette pass or BTBH_GPU_SCENE_TAAU_MOVING_BOXES; the heaviest moving draw or
+ * (taau_flags: the silhouette pass or BTBH_GPU_SCENE_TAAU_MOVING_BOXES; the largest moving body or
  * BTBH_GPU_SCENE_TAAU_MOVING_ALL), on hidden windows of 480 x 270 rendered at 240 x 135 (50 %):
  * - check_prewarm: a prewarm with the mode's post, in a window already prewarmed for LINEAR, makes exactly the mode's
  *   resources (the resolve's pipeline of its variant alone, the history's two textures and samplers, the composite;
  *   with the silhouette pass the mask and its pipelines for the static and the skinned vertex kinds), the report says
  *   the mode, and its frames make nothing after it (the creation counters and the lazy creation log). Its scene has a
  *   moving box (a transient instance with its motion) and a skinned quad bobbing through an animation pose: the CPU
- *   finds both moving and keeps the heaviest (the box) or both; with the box standing, the quad alone; with nothing
- *   moving, none. The silhouette pass draws what is kept and marks its texels (the mask read back); the boxes come from
- *   the kept instances. Every frame reports the mode.
+ *   finds both moving and keeps the larger body on the screen (the quad) or both; with the box standing, the quad alone;
+ *   with nothing moving, none. The silhouette pass draws what is kept and marks its texels (the mask read back); the
+ *   boxes come from the kept instances. Every frame reports the mode.
+ * - check_largest: that pick against all on the same frames, and each body moving alone.
+ * - check_bodies: a two-primitive skinned body (Tests/Fixtures/skinned-two-part.gltf as two batches of one pose) against
+ *   a crowd of 12 small moving cubes whose indices x instances are 300 times the body's: the body wins, both its
+ *   primitives kept (marked, or boxed) and no member of the crowd; big movers wholly behind the camera or off the screen
+ *   don't count; with the body still, the crowd's nearest member alone is kept (one instance of its batch).
+ * - check_near_plane: a moving box from in front of the camera to behind it gets its box clipped at the near plane, not
+ *   the whole screen at every depth.
+ * - check_dropped: a frame dropped before it was copied leaves no history: the next frame starts one.
  * - check_lean: the lean frame (Be The Bullet Hell v2's (f)) keeps production_model_lean_spot.frag under the mode (one
  *   colour target; no _lean_unshadowed), and its moving cube is kept (drawn by the silhouette pass, or boxed).
  * - check_fallbacks: a render into a target and a present of two clipped views run as LINEAR and say so; an unknown
- *   taau_flags bit is refused by the present and the prewarm; another mode ignores taau_flags (LINEAR with every bit set
- *   draws LINEAR's frames, byte for byte).
+ *   taau_flags bit is refused by the present and the prewarm, and by a render into a target and its prewarm; another
+ *   mode ignores taau_flags (LINEAR with every bit set draws LINEAR's frames, byte for byte).
  * - check_determinism: each variant's frames (still, the striped body crossing and stopping with the quad bobbing, a
  *   pan), twice in fresh windows, byte for byte.
  * - check_pictures: a still scene converges within CONVERGED_LEVELS of what TAA at the render size can reach (the native
@@ -66,6 +74,7 @@
 #define BODY_LEVELS 24.0
 #define TRAIL_LEVELS 24
 #define MAX_BATCHES 16u
+#define MAX_INSTANCES 32u
 #define CAMERA_NEAR 0.1f
 #define CAMERA_FAR 60.0f
 #define CAMERA_FOV 0.8f
@@ -337,6 +346,10 @@ typedef struct SmokeWindow {
     BTBHGPUModel *skinned;
     BTBHGPUAnimationLibrary *animation;
     BTBHGPUAnimationPose *pose;
+    /* Tests/Fixtures/skinned-two-part.gltf: two quads (material slots 1 and 2, 6 indices each) on two joints. */
+    BTBHGPUModel *two_part;
+    BTBHGPUAnimationLibrary *two_part_animation;
+    BTBHGPUAnimationPose *two_part_pose;
 } SmokeWindow;
 
 static void build_meshes(SmokeWindow *smoke) {
@@ -418,6 +431,17 @@ static SmokeWindow open_window(BTBHGPUDevice *device, const char *title, uint32_
     assert(smoke.animation != NULL);
     smoke.pose = btbh_gpu_animation_pose_create(smoke.animation);
     assert(smoke.pose != NULL);
+    smoke.two_part = btbh_gpu_window_model_load(smoke.window, BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-two-part.gltf",
+        &model_report);
+    if (smoke.two_part == NULL) {
+        fprintf(stderr, "skinned-two-part.gltf: %s\n", model_report.message);
+    }
+    assert(smoke.two_part != NULL);
+    smoke.two_part_animation = btbh_gpu_animation_library_load(BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-two-part.gltf",
+        &animation_report);
+    assert(smoke.two_part_animation != NULL);
+    smoke.two_part_pose = btbh_gpu_animation_pose_create(smoke.two_part_animation);
+    assert(smoke.two_part_pose != NULL);
     BTBHGPUTextureReport texture_report;
     smoke.frame = btbh_gpu_window_render_target_create(smoke.window, width, height, BTBH_GPU_TEXTURE_FILTER_LINEAR,
         &texture_report);
@@ -437,6 +461,9 @@ static void close_window(SmokeWindow *smoke) {
     btbh_gpu_animation_pose_destroy(smoke->pose);
     btbh_gpu_animation_library_destroy(smoke->animation);
     btbh_gpu_model_destroy(smoke->skinned);
+    btbh_gpu_animation_pose_destroy(smoke->two_part_pose);
+    btbh_gpu_animation_library_destroy(smoke->two_part_animation);
+    btbh_gpu_model_destroy(smoke->two_part);
     btbh_gpu_window_destroy(smoke->window);
     memset(smoke, 0, sizeof(*smoke));
 }
@@ -445,10 +472,12 @@ static void close_window(SmokeWindow *smoke) {
 
 typedef struct Scene {
     SmokeCamera camera;
-    float instances[MAX_BATCHES][24];
-    float motions[MAX_BATCHES][4];
+    float instances[MAX_INSTANCES][24];
+    float motions[MAX_INSTANCES][4];
     BTBHGPUSceneGeometryBatch batches[MAX_BATCHES];
+    /* Batches, and instances (one a batch but a crowd's). */
     uint32_t count;
+    uint32_t instance_count;
     BTBHGPUSceneLighting lighting;
     BTBHGPUScenePost post;
 } Scene;
@@ -475,15 +504,16 @@ static BTBHGPUSceneGeometryBatch batch_of(BTBHGPUCustomMesh *mesh, bool unlit) {
     return batch;
 }
 
-static void scene_add(Scene *scene, BTBHGPUSceneGeometryBatch batch, const float at[3], float scale,
-    const float colour[4], const float motion[3]) {
-    assert(scene->count < MAX_BATCHES);
-    const uint32_t index = scene->count;
+/* An instance (scaled by `scale` on each axis, at `at`, with its colour and its motion since the last frame). */
+static void scene_instance(Scene *scene, const float at[3], const float scale[3], const float colour[4],
+    const float motion[3]) {
+    assert(scene->instance_count < MAX_INSTANCES);
+    const uint32_t index = scene->instance_count;
     float *out = scene->instances[index];
     memset(out, 0, 24u * sizeof(float));
-    out[0] = scale;
-    out[5] = scale;
-    out[10] = scale;
+    out[0] = scale[0];
+    out[5] = scale[1];
+    out[10] = scale[2];
     out[12] = at[0];
     out[13] = at[1];
     out[14] = at[2];
@@ -493,10 +523,26 @@ static void scene_add(Scene *scene, BTBHGPUSceneGeometryBatch batch, const float
     scene->motions[index][1] = motion != NULL ? motion[1] : 0.0f;
     scene->motions[index][2] = motion != NULL ? motion[2] : 0.0f;
     scene->motions[index][3] = 0.0f;
-    batch.first_instance = index;
-    batch.instance_count = 1u;
-    scene->batches[index] = batch;
+    scene->instance_count += 1u;
+}
+
+/* A batch of `count` instances at `at` (count points), each scaled by `scale`. */
+static void scene_add_many(Scene *scene, BTBHGPUSceneGeometryBatch batch, uint32_t count, const float (*at)[3],
+    const float scale[3], const float colour[4], const float motion[3]) {
+    assert(scene->count < MAX_BATCHES);
+    batch.first_instance = scene->instance_count;
+    batch.instance_count = count;
+    for (uint32_t index = 0u; index < count; ++index) {
+        scene_instance(scene, at[index], scale, colour, motion);
+    }
+    scene->batches[scene->count] = batch;
     scene->count += 1u;
+}
+
+static void scene_add(Scene *scene, BTBHGPUSceneGeometryBatch batch, const float at[3], float scale,
+    const float colour[4], const float motion[3]) {
+    const float scales[3] = {scale, scale, scale};
+    scene_add_many(scene, batch, 1u, (const float (*)[3])at, scales, colour, motion);
 }
 
 /* The post of a configuration: LINEAR (at the output size, or from 50 %) or the phone TAAU with its flags. */
@@ -574,7 +620,7 @@ static void test_scene(SmokeWindow *smoke, const Config *config, const Shot *sho
     }
     if (config->post == POST_TAAU) {
         scene->post.temporal_instance_motions = &scene->motions[0][0];
-        scene->post.temporal_instance_motion_count = scene->count;
+        scene->post.temporal_instance_motion_count = scene->instance_count;
     }
 }
 
@@ -593,8 +639,8 @@ static BTBHGPUResult present_scene(SmokeWindow *smoke, const Config *config, con
         shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7], shader_paths[8],
         shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, render_width_of(smoke, config),
         render_height_of(smoke, config), scene->camera.view_projection, scene->camera.right, scene->camera.up,
-        scene->camera.position, &scene->lighting, &scene->post, &scene->instances[0][0], scene->count, scene->count,
-        scene->batches, scene->count, 30u, 34u, 40u, 255u, report);
+        scene->camera.position, &scene->lighting, &scene->post, &scene->instances[0][0], scene->instance_count,
+        scene->instance_count, scene->batches, scene->count, 30u, 34u, 40u, 255u, report);
 }
 
 static BTBHGPUResult prewarm_scene(SmokeWindow *smoke, const Config *config, const Scene *scene,
@@ -1026,8 +1072,10 @@ static void check_prewarm(BTBHGPUDevice *device) {
         assert(made == 0u && logged == 0u);
         assert(light > PIXELS / 10u && dark > PIXELS / 10u);
         assert(both.ran && quad.ran && still.ran);
-        /* Both found moving; kept: both, or the heaviest (the box: 30 indices against the quad's 6). */
+        /* Both found moving; kept: both, or the larger body on the screen (the quad: 1.2 units square against the box's
+           0.7-unit cube). */
         assert(both.moving_geometries == 2u && both.kept_geometries == (all ? 2u : 1u));
+        assert(both.moving_bodies == (all ? 0u : 2u) && quad.moving_bodies == (all ? 0u : 1u));
         assert(quad.moving_geometries == 1u && quad.kept_geometries == 1u);
         assert(still.moving_geometries == 0u && still.kept_geometries == 0u && marked_still == 0u);
         if (boxes) {
@@ -1046,12 +1094,16 @@ static void check_prewarm(BTBHGPUDevice *device) {
     }
 }
 
-/* The largest pick against all, on the same frame: with the heaviest alone, the box's texels are marked (or boxed) and
-   the quad's aren't; with all, both. The box alone moving (the quad still) is kept by both. */
+/* The largest pick against all, on the same frames: with both moving, the largest keeps the larger body on the screen
+   (the quad, 1.2 units square, against the box's 0.7-unit cube), its texels as when it moves alone; all keeps both. The
+   quad alone moving (the box standing) and the box alone moving (the quad's pose still) are kept by both, the same
+   texels. */
 static void check_largest(BTBHGPUDevice *device) {
     for (uint32_t boxes = 0u; boxes < 2u; ++boxes) {
         uint32_t marked[2] = {0u, 0u};
+        uint32_t marked_quad_alone[2] = {0u, 0u};
         uint32_t marked_box_alone[2] = {0u, 0u};
+        float area = 0.0f;
         for (uint32_t all = 0u; all < 2u; ++all) {
             const Config config = {all ? "all" : "largest", POST_TAAU,
                 (uint8_t)((boxes ? BTBH_GPU_SCENE_TAAU_MOVING_BOXES : 0u) | (all ? BTBH_GPU_SCENE_TAAU_MOVING_ALL : 0u))};
@@ -1064,21 +1116,363 @@ static void check_largest(BTBHGPUDevice *device) {
             }
             btbh_gpu_window_scene_taau_state(smoke.window, &state);
             marked[all] = boxes ? box_texels(&state) : mask_marked(&smoke);
-            const Shot box_alone = {0.0f, true, -0.8f, 0.05f, false, false, true, 0.2f};
+            assert(state.moving_geometries == 2u && state.kept_geometries == (all ? 2u : 1u));
+            if (!all) {
+                assert(state.moving_bodies == 2u && state.kept_area > 0.0f);
+                area = state.kept_area;
+            }
+            const Shot quad_alone = {0.0f, true, -0.9f, 0.0f, false, false, true, 0.3f};
+            free(frame_pixels(&smoke, &config, &quad_alone, false));
+            btbh_gpu_window_scene_taau_state(smoke.window, &state);
+            assert(state.moving_geometries == 1u && state.kept_geometries == 1u);
+            marked_quad_alone[all] = boxes ? box_texels(&state) : mask_marked(&smoke);
+            const Shot box_alone = {0.0f, true, -0.85f, 0.05f, false, false, true, 0.3f};
             free(frame_pixels(&smoke, &config, &box_alone, false));
             btbh_gpu_window_scene_taau_state(smoke.window, &state);
             assert(state.moving_geometries == 1u && state.kept_geometries == 1u);
             marked_box_alone[all] = boxes ? box_texels(&state) : mask_marked(&smoke);
             close_window(&smoke);
         }
-        printf("largest, %s: box and quad moving, the heaviest alone %u render texels, all %u; the box alone moving: %u "
-            "and %u\n", boxes ? "boxes" : "silhouette", marked[0], marked[1], marked_box_alone[0], marked_box_alone[1]);
-        /* The heaviest alone is the box: its texels as when it moves alone, fewer than both. */
+        printf("largest, %s: box and quad moving, the largest body alone %u render texels (its box %.0f), all %u; the "
+            "quad alone moving: %u and %u; the box alone moving: %u and %u\n", boxes ? "boxes" : "silhouette",
+            marked[0], (double)area, marked[1], marked_quad_alone[0], marked_quad_alone[1], marked_box_alone[0],
+            marked_box_alone[1]);
         assert(marked[0] > 20u && marked[1] > marked[0]);
-        assert(marked_box_alone[0] == marked_box_alone[1]);
-        assert(marked[0] <= marked_box_alone[0] + marked_box_alone[0] / 4u &&
-            marked_box_alone[0] <= marked[0] + marked[0] / 4u);
+        assert(marked_quad_alone[0] == marked_quad_alone[1] && marked_box_alone[0] == marked_box_alone[1]);
+        assert(marked_quad_alone[0] > marked_box_alone[0]);
+        /* The largest is the quad: its texels as when it moves alone (its pose a frame on). */
+        assert(marked[0] <= marked_quad_alone[0] + marked_quad_alone[0] / 4u &&
+            marked_quad_alone[0] <= marked[0] + marked[0] / 4u);
     }
+}
+
+/* A point's render texel under a camera (false behind it or off the render). */
+static bool render_texel(const SmokeCamera *camera, const float point[3], uint32_t *x, uint32_t *y) {
+    const float *m = camera->view_projection;
+    const float clip_x = m[0] * point[0] + m[4] * point[1] + m[8] * point[2] + m[12];
+    const float clip_y = m[1] * point[0] + m[5] * point[1] + m[9] * point[2] + m[13];
+    const float clip_w = m[3] * point[0] + m[7] * point[1] + m[11] * point[2] + m[15];
+    if (!(clip_w > 1e-4f)) {
+        return false;
+    }
+    const float u = clip_x / clip_w * 0.5f + 0.5f;
+    const float v = 0.5f - clip_y / clip_w * 0.5f;
+    if (!(u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f)) {
+        return false;
+    }
+    *x = (uint32_t)(u * (float)RENDER_WIDTH);
+    *y = (uint32_t)(v * (float)RENDER_HEIGHT);
+    return true;
+}
+
+/* The marked texels of `mask` in the 5 x 5 round a texel. */
+static uint32_t marked_round(const uint8_t *mask, uint32_t x, uint32_t y) {
+    uint32_t marked = 0u;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int px = (int)x + dx;
+            const int py = (int)y + dy;
+            if (px >= 0 && py >= 0 && px < (int)RENDER_WIDTH && py < (int)RENDER_HEIGHT) {
+                marked += mask[(uint32_t)py * RENDER_WIDTH + (uint32_t)px] > 127u ? 1u : 0u;
+            }
+        }
+    }
+    return marked;
+}
+
+/* Whether one of the window's last boxes holds a render texel. */
+static bool boxed(const BTBHGPUTAAUState *state, uint32_t x, uint32_t y) {
+    const float u = ((float)x + 0.5f) / (float)RENDER_WIDTH;
+    const float v = ((float)y + 0.5f) / (float)RENDER_HEIGHT;
+    for (uint32_t index = 0u; index < state->box_count; ++index) {
+        const float *box = &state->boxes[index * 8u];
+        if (u >= box[0] && u <= box[2] && v >= box[1] && v <= box[3]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The bodies scene: the floor and the wall; the two-part body (Tests/Fixtures/skinned-two-part.gltf, its two quads two
+   batches of one pose and one transform) at BODY_AT, its pose at `body_time`; a crowd of CROWD small striped cubes
+   (300 indices each, one batch) moving right by `crowd_dx`; with `away`, a striped cube 3 units across behind the
+   camera and one far off to the left, both moving. */
+#define CROWD 12u
+#define CROWD_SIZE 0.15f
+static const float BODY_AT[3] = {-1.5f, 0.05f, 1.0f};
+
+static float crowd_x(uint32_t index, float shift) {
+    return 0.5f + 0.2f * (float)index + shift;
+}
+
+/* (With `near_member`, the crowd's NEAR_MEMBER floats 2 units nearer the camera: the largest member on the screen.) */
+#define NEAR_MEMBER 7u
+#define NEAR_Y 1.0f
+#define NEAR_Z 4.0f
+
+static void bodies_scene(SmokeWindow *smoke, const Config *config, float body_time, float crowd_shift, float crowd_dx,
+    bool away, bool near_member, bool reset, Scene *scene) {
+    memset(scene, 0, sizeof(*scene));
+    scene->camera = scene_camera(0.0f);
+    scene->lighting.ambient_red = 1.0f;
+    scene->lighting.ambient_green = 1.0f;
+    scene->lighting.ambient_blue = 1.0f;
+    scene->lighting.ambient_energy = 0.4f;
+    scene->lighting.spot_range = 8.0f;
+    scene->lighting.spot_falloff = 1.0f;
+    scene->lighting.spot_inner_cutoff = 1.0f;
+    scene->post = base_post(config);
+    scene->post.temporal_reset = reset ? 1u : 0u;
+    const float origin[3] = {0.0f, 0.0f, 0.0f};
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    scene_add(scene, batch_of(smoke->meshes[MESH_FLOOR], true), origin, 1.0f, white, NULL);
+    scene_add(scene, batch_of(smoke->meshes[MESH_WALL], true), origin, 1.0f, white, NULL);
+    const uint32_t index = 0u;
+    const float weight = 1.0f;
+    assert(btbh_gpu_animation_pose_set_samples(smoke->two_part_pose, &index, &body_time, &weight, 1u) != 0u);
+    const float teal[4] = {0.2f, 0.8f, 0.75f, 1.0f};
+    /* (A glTF material's slot is its index + 1: slot 0 is the default material's.) */
+    for (int32_t slot = 1; slot <= 2; ++slot) {
+        BTBHGPUSceneGeometryBatch part = batch_of(NULL, true);
+        part.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
+        part.custom_mesh = NULL;
+        part.model = smoke->two_part;
+        part.material_slot = slot;
+        part.animation_library = smoke->two_part_animation;
+        part.animation_pose = smoke->two_part_pose;
+        part.animation_index = 0u;
+        part.animation_time = body_time;
+        scene_add(scene, part, BODY_AT, 1.0f, teal, NULL);
+    }
+    float crowd[CROWD][3];
+    for (uint32_t member = 0u; member < CROWD; ++member) {
+        crowd[member][0] = crowd_x(member, crowd_shift);
+        const bool near = near_member && member == NEAR_MEMBER;
+        crowd[member][1] = near ? NEAR_Y : 0.5f * CROWD_SIZE + 0.001f;
+        crowd[member][2] = near ? NEAR_Z : 2.0f;
+    }
+    const float crowd_scale[3] = {CROWD_SIZE, CROWD_SIZE, CROWD_SIZE};
+    const float crowd_motion[3] = {crowd_dx, 0.0f, 0.0f};
+    scene_add_many(scene, batch_of(smoke->meshes[MESH_STRIPED], true), CROWD, (const float (*)[3])crowd, crowd_scale,
+        white, crowd_motion);
+    if (away) {
+        const float behind[3] = {0.0f, 2.0f, 11.0f};
+        const float left[3] = {-60.0f, 1.0f, 0.0f};
+        const float away_motion[3] = {0.1f, 0.0f, 0.0f};
+        scene_add(scene, batch_of(smoke->meshes[MESH_STRIPED], true), behind, 3.0f, white, away_motion);
+        scene_add(scene, batch_of(smoke->meshes[MESH_STRIPED], true), left, 3.0f, white, away_motion);
+    }
+    scene->post.temporal_instance_motions = &scene->motions[0][0];
+    scene->post.temporal_instance_motion_count = scene->instance_count;
+}
+
+/* A multi-primitive body against a crowd heavier by the old measure (indices x instances: 12 small cubes of 300 indices,
+   3600, against the body's two quads, 12): with the largest pick the body wins, every one of its primitives kept (both
+   silhouette draws marking both quads, or both boxed) and no member of the crowd; two big movers wholly behind the
+   camera and wholly off the screen don't count at all. With all, the crowd is kept too. Then, the body's pose still,
+   the largest pick keeps the crowd's member nearest the camera alone (its batch's one instance drawn, or boxed). */
+static void check_bodies(BTBHGPUDevice *device) {
+    const uint32_t body_indices = 12u;
+    const uint32_t crowd_indices = CROWD * 300u;
+    assert(crowd_indices > body_indices);
+    for (uint32_t which = 0u; which < CONFIG_COUNT; ++which) {
+        const Config *config = &configs[which];
+        if (config->post != POST_TAAU) {
+            continue;
+        }
+        const bool boxes = boxes_of(config);
+        const bool all = all_of(config);
+        SmokeWindow smoke = open_window(device, "BTBH TAAU smoke (bodies)", OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        Scene scene;
+        BTBHGPUSceneReport report;
+        for (uint32_t frame = 0u; frame < 3u; ++frame) {
+            bodies_scene(&smoke, config, 0.1f * (float)frame, 0.05f * (float)frame, frame == 0u ? 0.0f : 0.05f, true,
+                false, frame == 0u, &scene);
+            const BTBHGPUResult result = present_scene(&smoke, config, &scene, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "bodies present (%s): %s\n", config->name, report.message);
+            }
+            assert(result == BTBH_GPU_OK && report.upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE);
+            BTBHGPUTextureReport copied;
+            assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, smoke.render_frame, &copied) == BTBH_GPU_OK);
+        }
+        BTBHGPUTAAUState state;
+        btbh_gpu_window_scene_taau_state(smoke.window, &state);
+        uint8_t *mask = NULL;
+        if (!boxes) {
+            uint32_t width = 0u;
+            uint32_t height = 0u;
+            SDL_GPUTexture *texture = btbh_gpu_window_scene_taau_mask(smoke.window, &width, &height);
+            assert(texture != NULL && width == RENDER_WIDTH && height == RENDER_HEIGHT);
+            mask = read_texture(smoke.window, texture, width, height, 1u);
+        }
+        /* The body's two quads at their middles (the left one 0.1 up at the pose's 0.2 s, the right one 0.1 down), and
+           the crowd's cubes. */
+        const float parts[2][3] = {
+            {BODY_AT[0] - 0.6f, BODY_AT[1] + 0.5f + 0.1f, BODY_AT[2]},
+            {BODY_AT[0] + 0.6f, BODY_AT[1] + 0.5f - 0.1f, BODY_AT[2]},
+        };
+        uint32_t parts_kept = 0u;
+        for (uint32_t part = 0u; part < 2u; ++part) {
+            uint32_t x = 0u;
+            uint32_t y = 0u;
+            assert(render_texel(&scene.camera, parts[part], &x, &y));
+            parts_kept += (boxes ? boxed(&state, x, y) : marked_round(mask, x, y) >= 20u) ? 1u : 0u;
+        }
+        uint32_t crowd_kept = 0u;
+        for (uint32_t member = 0u; member < CROWD; ++member) {
+            const float centre[3] = {crowd_x(member, 0.1f), 0.5f * CROWD_SIZE, 2.0f};
+            uint32_t x = 0u;
+            uint32_t y = 0u;
+            assert(render_texel(&scene.camera, centre, &x, &y));
+            crowd_kept += (boxes ? boxed(&state, x, y) : marked_round(mask, x, y) > 0u) ? 1u : 0u;
+        }
+        printf("bodies, %s: %u geometries moving in %u bodies, %u kept (%.0f render texels of box), %u silhouette "
+            "draws, %u boxes from %u instances; the body's parts kept %u of 2, the crowd's members %u of %u; the pick "
+            "%.1f us\n", config->name, state.moving_geometries, state.moving_bodies, state.kept_geometries,
+            (double)state.kept_area, state.silhouette_draws, state.box_count, state.box_sources, parts_kept,
+            crowd_kept, CROWD, (double)state.pick_nanoseconds / 1000.0);
+        /* (The two away: not moving at all, as the pick sees them.) */
+        assert(state.moving_geometries == 3u);
+        assert(parts_kept == 2u);
+        if (all) {
+            assert(state.kept_geometries == 3u && state.moving_bodies == 0u && crowd_kept == CROWD);
+        } else {
+            assert(state.moving_bodies == 1u + CROWD && state.kept_geometries == 2u && crowd_kept == 0u);
+            assert(boxes ? state.box_sources == 2u : state.silhouette_draws == 2u);
+        }
+        free(mask);
+        mask = NULL;
+        if (!all) {
+            /* The body's pose still and the crowd moving, its member NEAR_MEMBER nearer the camera than the rest: that
+               member alone is kept, drawn as its batch's one instance (or boxed), and no other member. */
+            for (uint32_t frame = 3u; frame < 5u; ++frame) {
+                bodies_scene(&smoke, config, 0.2f, 0.05f * (float)frame, 0.05f, true, true, false, &scene);
+                assert(present_scene(&smoke, config, &scene, &report) == BTBH_GPU_OK);
+                BTBHGPUTextureReport copied;
+                assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, smoke.render_frame, &copied) ==
+                    BTBH_GPU_OK);
+            }
+            btbh_gpu_window_scene_taau_state(smoke.window, &state);
+            if (!boxes) {
+                uint32_t width = 0u;
+                uint32_t height = 0u;
+                SDL_GPUTexture *texture = btbh_gpu_window_scene_taau_mask(smoke.window, &width, &height);
+                mask = read_texture(smoke.window, texture, width, height, 1u);
+            }
+            const float near_centre[3] = {crowd_x(NEAR_MEMBER, 0.2f), NEAR_Y, NEAR_Z};
+            const float first_centre[3] = {crowd_x(0u, 0.2f), 0.5f * CROWD_SIZE, 2.0f};
+            uint32_t x = 0u;
+            uint32_t y = 0u;
+            assert(render_texel(&scene.camera, near_centre, &x, &y));
+            const uint32_t near_marked = boxes ? (boxed(&state, x, y) ? 25u : 0u) : marked_round(mask, x, y);
+            assert(render_texel(&scene.camera, first_centre, &x, &y));
+            const uint32_t first_marked = boxes ? (boxed(&state, x, y) ? 25u : 0u) : marked_round(mask, x, y);
+            printf("bodies, %s, the crowd alone moving: %u geometries moving in %u bodies, %u kept, %u silhouette "
+                "draws, %u boxes from %u instances; texels marked or boxed round the nearest member %u of 25, round the "
+                "first %u\n", config->name, state.moving_geometries, state.moving_bodies, state.kept_geometries,
+                state.silhouette_draws, state.box_count, state.box_sources, near_marked, first_marked);
+            assert(state.moving_geometries == 1u && state.moving_bodies == CROWD && state.kept_geometries == 1u);
+            assert(boxes ? state.box_sources == 1u : state.silhouette_draws == 1u);
+            assert(near_marked >= 10u && first_marked == 0u);
+            free(mask);
+        }
+        close_window(&smoke);
+    }
+}
+
+/* A moving box from in front of the camera to behind it, on the screen's right: its box is clipped at the near plane
+   (its left edge where its far corners are, its depth below 1), not the whole screen at every depth. */
+static void check_near_plane(BTBHGPUDevice *device) {
+    for (uint32_t which = 0u; which < CONFIG_COUNT; ++which) {
+        const Config *config = &configs[which];
+        if (config->post != POST_TAAU || !boxes_of(config)) {
+            continue;
+        }
+        SmokeWindow smoke = open_window(device, "BTBH TAAU smoke (near plane)", OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        BTBHGPUTAAUState state;
+        for (uint32_t frame = 0u; frame < 2u; ++frame) {
+            Scene scene;
+            memset(&scene, 0, sizeof(scene));
+            scene.camera = scene_camera(0.0f);
+            scene.lighting.ambient_red = 1.0f;
+            scene.lighting.ambient_green = 1.0f;
+            scene.lighting.ambient_blue = 1.0f;
+            scene.lighting.ambient_energy = 0.4f;
+            scene.lighting.spot_range = 8.0f;
+            scene.lighting.spot_falloff = 1.0f;
+            scene.lighting.spot_inner_cutoff = 1.0f;
+            scene.post = base_post(config);
+            scene.post.temporal_reset = frame == 0u ? 1u : 0u;
+            const float origin[3] = {0.0f, 0.0f, 0.0f};
+            const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            scene_add(&scene, batch_of(smoke.meshes[MESH_FLOOR], true), origin, 1.0f, white, NULL);
+            /* x 0.6 to 3.0, y 0.5 to 2.5, z 4 to 9 (the camera at z 7.5). */
+            const float at[3] = {1.8f + 0.05f * (float)frame, 1.5f, 6.5f};
+            const float scale[3] = {2.4f, 2.0f, 5.0f};
+            const float motion[3] = {frame == 0u ? 0.0f : 0.05f, 0.0f, 0.0f};
+            const float warm[4] = {1.0f, 0.3f, 0.04f, 1.0f};
+            scene_add_many(&scene, batch_of(smoke.meshes[MESH_CUBE], true), 1u, (const float (*)[3])at, scale, warm,
+                motion);
+            scene.post.temporal_instance_motions = &scene.motions[0][0];
+            scene.post.temporal_instance_motion_count = scene.instance_count;
+            BTBHGPUSceneReport report;
+            const BTBHGPUResult result = present_scene(&smoke, config, &scene, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "near plane present (%s): %s\n", config->name, report.message);
+            }
+            assert(result == BTBH_GPU_OK);
+            BTBHGPUTextureReport copied;
+            assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, smoke.render_frame, &copied) == BTBH_GPU_OK);
+        }
+        btbh_gpu_window_scene_taau_state(smoke.window, &state);
+        printf("near plane, %s: %u moving, %u boxes; the box u %.3f to %.3f, v %.3f to %.3f, depth %.4f to %.4f\n",
+            config->name, state.moving_geometries, state.box_count, (double)state.boxes[0], (double)state.boxes[2],
+            (double)state.boxes[1], (double)state.boxes[3], (double)state.boxes[4], (double)state.boxes[5]);
+        assert(state.moving_geometries == 1u && state.box_count == 1u);
+        /* (Its far corners at u 0.60 and 0.61; the whole screen at every depth would be 0 to 1.) */
+        assert(state.boxes[0] > 0.45f && state.boxes[2] == 1.0f);
+        assert(state.boxes[4] == 0.0f && state.boxes[5] < 0.99f);
+        close_window(&smoke);
+    }
+}
+
+/* A dropped frame (presented, then refused by the next present before it was copied) leaves no history: the next frame
+   starts one (its resolve doesn't blend), as a frame after a reset; the frame after it continues. */
+static void check_dropped(BTBHGPUDevice *device) {
+    const Config *config = &configs[2];
+    SmokeWindow smoke = open_window(device, "BTBH TAAU smoke (dropped)", OUTPUT_WIDTH, OUTPUT_HEIGHT);
+    BTBHGPUTAAUState state;
+    bool continued[4] = {false, false, false, false};
+    for (uint32_t frame = 0u; frame < 3u; ++frame) {
+        const Shot shot = {0.0f, true, -1.0f + 0.05f * (float)frame, 0.05f, frame == 0u, false, true,
+            0.1f * (float)frame};
+        free(frame_pixels(&smoke, config, &shot, false));
+    }
+    btbh_gpu_window_scene_taau_state(smoke.window, &state);
+    continued[0] = state.continued;
+    /* Frame 3 presented, never copied; frame 4 refused, which drops it. */
+    Scene scene;
+    BTBHGPUSceneReport report;
+    const Shot dropped = {0.0f, true, -0.85f, 0.05f, false, false, true, 0.3f};
+    test_scene(&smoke, config, &dropped, &scene);
+    assert(present_scene(&smoke, config, &scene, &report) == BTBH_GPU_OK);
+    btbh_gpu_window_scene_taau_state(smoke.window, &state);
+    continued[1] = state.continued;
+    const Shot refused = {0.0f, true, -0.8f, 0.05f, false, false, true, 0.4f};
+    test_scene(&smoke, config, &refused, &scene);
+    assert(present_scene(&smoke, config, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    for (uint32_t frame = 0u; frame < 2u; ++frame) {
+        const Shot shot = {0.0f, true, -0.75f + 0.05f * (float)frame, 0.05f, false, false, true,
+            0.5f + 0.1f * (float)frame};
+        free(frame_pixels(&smoke, config, &shot, false));
+        btbh_gpu_window_scene_taau_state(smoke.window, &state);
+        continued[2u + frame] = state.continued;
+    }
+    printf("dropped: the resolve blended the history %d before, %d on the dropped frame, %d on the frame after it, "
+        "%d on the next\n", continued[0] ? 1 : 0, continued[1] ? 1 : 0, continued[2] ? 1 : 0, continued[3] ? 1 : 0);
+    assert(continued[0] && continued[1] && !continued[2] && continued[3]);
+    close_window(&smoke);
 }
 
 /* Be The Bullet Hell v2's (f): the sun's shadow off, the spot's own orthographic map along the sun with the occluder's
@@ -1139,7 +1533,7 @@ static void lean_scene(const SmokeWindow *smoke, const Config *config, uint32_t 
     const float cube_motion[3] = {frame == 0u ? 0.0f : 0.04f, 0.0f, 0.0f};
     scene_add(scene, batch_of(smoke->meshes[MESH_CUBE], false), cube_at, 1.4f, gold, cube_motion);
     scene->post.temporal_instance_motions = &scene->motions[0][0];
-    scene->post.temporal_instance_motion_count = scene->count;
+    scene->post.temporal_instance_motion_count = scene->instance_count;
 }
 
 /* The lean frame keeps _lean_spot under the mode (one colour target), and its moving cube is kept. */
@@ -1211,8 +1605,8 @@ static void check_fallbacks(BTBHGPUDevice *device) {
         shader_paths[1], shader_paths[2], shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6],
         shader_paths[7], shader_paths[8], shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, RENDER_WIDTH,
         RENDER_HEIGHT, scene.camera.view_projection, scene.camera.right, scene.camera.up, scene.camera.position,
-        &scene.lighting, &scene.post, &scene.instances[0][0], scene.count, scene.count, scene.batches, NULL, NULL,
-        scene.count, 30u, 34u, 40u, 255u, &report);
+        &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
+        scene.batches, NULL, NULL, scene.count, 30u, 34u, 40u, 255u, &report);
     if (result != BTBH_GPU_OK) {
         fprintf(stderr, "render to target: %s\n", report.message);
     }
@@ -1236,8 +1630,8 @@ static void check_fallbacks(BTBHGPUDevice *device) {
     result = btbh_gpu_window_scene_present_views(smoke.window, shader_paths[0], shader_paths[1], shader_paths[2],
         shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7], shader_paths[8],
         shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, RENDER_WIDTH, RENDER_HEIGHT, views, 2u,
-        &scene.lighting, &scene.post, &scene.instances[0][0], scene.count, scene.count, scene.batches, NULL, NULL,
-        scene.count, 30u, 34u, 40u, 255u, NULL, &report);
+        &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
+        scene.batches, NULL, NULL, scene.count, 30u, 34u, 40u, 255u, NULL, &report);
     if (result != BTBH_GPU_OK) {
         fprintf(stderr, "present views: %s\n", report.message);
     }
@@ -1257,6 +1651,22 @@ static void check_fallbacks(BTBHGPUDevice *device) {
     assert(present_scene(&smoke, taau, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     assert(prewarm_scene(&smoke, taau, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("fallbacks: taau_flags 0x4 is refused (%s)\n", report.message);
+    /* And by a render into a target and its prewarm, which run the mode as LINEAR. */
+    memset(&report, 0, sizeof(report));
+    result = btbh_gpu_window_scene_render_to_target(smoke.window, target, shader_paths[0],
+        shader_paths[1], shader_paths[2], shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6],
+        shader_paths[7], shader_paths[8], shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, RENDER_WIDTH,
+        RENDER_HEIGHT, scene.camera.view_projection, scene.camera.right, scene.camera.up, scene.camera.position,
+        &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
+        scene.batches, NULL, NULL, scene.count, 30u, 34u, 40u, 255u, &report);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT);
+    memset(&report, 0, sizeof(report));
+    result = btbh_gpu_window_scene_prewarm_render_to_target(smoke.window, target, shader_paths[0], shader_paths[1],
+        shader_paths[2], shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, RENDER_WIDTH, RENDER_HEIGHT,
+        &scene.lighting, &scene.post, scene.batches, scene.count, &report);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT);
+    printf("fallbacks: taau_flags 0x4 is refused into a target too (%s)\n", report.message);
     btbh_gpu_texture_destroy(target);
     close_window(&smoke);
     /* LINEAR ignores the byte: every bit set draws LINEAR's frames, byte for byte. */
@@ -1596,6 +2006,9 @@ int main(void) {
     } else {
         check_prewarm(device);
         check_largest(device);
+        check_bodies(device);
+        check_near_plane(device);
+        check_dropped(device);
         check_lean(device);
         check_fallbacks(device);
         check_determinism(device);

@@ -1365,15 +1365,14 @@ SDL_GPUTexture *btbh_gpu_taau_encode(
     samplers[2].sampler = runtime->linear_sampler;
     samplers[3].texture = inputs->mask;
     samplers[3].sampler = runtime->point_sampler;
-    /* The history (written whole by the fullscreen triangle) and the composite, cleared to opaque black first. */
+    /* The history and the composite, both written whole by the fullscreen triangle: nothing loaded or cleared. */
     SDL_GPUColorTargetInfo targets[2];
     SDL_zeroa(targets);
     targets[0].texture = written;
     targets[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
     targets[0].store_op = SDL_GPU_STOREOP_STORE;
     targets[1].texture = inputs->composite;
-    targets[1].clear_color.a = 1.0f;
-    targets[1].load_op = SDL_GPU_LOADOP_CLEAR;
+    targets[1].load_op = SDL_GPU_LOADOP_DONT_CARE;
     targets[1].store_op = SDL_GPU_STOREOP_STORE;
     SDL_InsertGPUDebugLabel(command, boxes ? "BTBH TAAU Resolve (boxes)" : "BTBH TAAU Resolve (mask)");
     SDL_PushGPUFragmentUniformData(command, 0u, &uniforms,
@@ -1387,6 +1386,7 @@ SDL_GPUTexture *btbh_gpu_taau_encode(
     SDL_BindGPUFragmentSamplers(pass, 0u, samplers, boxes ? 3u : 4u);
     SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
     SDL_EndGPURenderPass(pass);
+    runtime->continued = history_holds;
     runtime->history_valid = true;
     runtime->write_index ^= 1u;
     runtime->frame += 1u;

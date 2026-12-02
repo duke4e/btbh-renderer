@@ -215,6 +215,9 @@ typedef struct BTBHGPUTAAURuntime {
        resolve_composite_format, the frame's format they write the composite in; released here. */
     SDL_GPUGraphicsPipeline *resolve[BTBH_GPU_TAAU_RESOLVE_COUNT];
     SDL_GPUTextureFormat resolve_composite_format;
+    /* A resolve whose file is missing or whose pipeline failed: not tried again (the scene says it once, and the mode
+       runs as LINEAR). */
+    bool resolve_failed[BTBH_GPU_TAAU_RESOLVE_COUNT];
     SDL_GPUSampler *point_sampler;
     SDL_GPUSampler *linear_sampler;
     /* RGBA8 at the render size: rgb the picture, a the weight it has accumulated (at 1/32); written in turn. */
@@ -225,6 +228,8 @@ typedef struct BTBHGPUTAAURuntime {
     /* The frames resolved (the dither's seed). */
     uint32_t frame;
     bool history_valid;
+    /* Whether the last encode blended a history (false: it started one, from a reset or a frame that didn't resolve). */
+    bool continued;
     /* An encode failed: the mode runs as LINEAR from then on (said once, with logged_failure). */
     bool unavailable;
     bool logged_failure;

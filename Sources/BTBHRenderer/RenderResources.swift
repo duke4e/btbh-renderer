@@ -1468,10 +1468,12 @@ public enum UpscaleMode: UInt8, Sendable {
 
 /// The phone TAAU's options (`UpscaleMode.taauPhone`, since 0.27.0; the renderer's `BTBHGPUScenePost.taau_flags`):
 /// which of the draws moving of their own drop their history, and how their place is found. The default is the
-/// renderer's: the heaviest such draw (a kaiju among an army), by a silhouette pass.
+/// renderer's: the largest such body on the screen (every draw of one instance, a pose's batches together), by a
+/// silhouette pass.
 public struct PhoneTAAUOptions: Sendable, Equatable {
     public enum MovingDraws: Sendable, Equatable {
-        /// The heaviest draw moving of its own alone (its indices times its instances).
+        /// The body moving of its own whose screen box is the largest, every draw of it, alone (a kaiju larger on
+        /// the screen than any one member of an army is the one kept).
         case largest
         /// Every draw moving of its own (`BTBH_GPU_SCENE_TAAU_MOVING_ALL`).
         case all

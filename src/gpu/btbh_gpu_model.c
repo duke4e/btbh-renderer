@@ -1554,8 +1554,11 @@ static void btbh_gpu_model_release_handles(
         primitive->vertex_buffer = NULL;
         free(primitive->positions);
         free(primitive->indices);
+        free(primitive->joint_bounds);
         primitive->positions = NULL;
         primitive->indices = NULL;
+        primitive->joint_bounds = NULL;
+        primitive->joint_bound_count = 0u;
     }
 }
 
@@ -1795,6 +1798,55 @@ static void btbh_gpu_model_include_position(
     }
 }
 
+/* (0.27.0, the phone TAAU's moving bodies) The primitive's per-joint bounds (BTBHGPUModelPrimitive.joint_bounds) from
+   its decoded vertices: each joint slot with a weight above 0 grows its joint's box by the vertex's position. A failed
+   allocation leaves none (the model's bounds stand in). */
+static void btbh_gpu_model_store_joint_bounds(
+    BTBHGPUModelPrimitive *destination,
+    const BTBHGPUModelVertex *vertices,
+    uint32_t vertex_count
+) {
+    uint32_t joint_count = 0u;
+    for (uint32_t index = 0u; index < vertex_count; index += 1u) {
+        for (uint32_t slot = 0u; slot < 4u; slot += 1u) {
+            const float joint = vertices[index].joints[slot];
+            if (vertices[index].weights[slot] > 0.0f && joint >= 0.0f && joint <= (float) UINT8_MAX &&
+                (uint32_t) joint + 1u > joint_count) {
+                joint_count = (uint32_t) joint + 1u;
+            }
+        }
+    }
+    if (joint_count == 0u) {
+        return;
+    }
+    float *bounds = malloc((size_t) joint_count * 6u * sizeof(float));
+    if (bounds == NULL) {
+        return;
+    }
+    for (uint32_t joint = 0u; joint < joint_count; joint += 1u) {
+        for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+            bounds[joint * 6u + axis] = FLT_MAX;
+            bounds[joint * 6u + 3u + axis] = -FLT_MAX;
+        }
+    }
+    for (uint32_t index = 0u; index < vertex_count; index += 1u) {
+        const BTBHGPUModelVertex *vertex = &vertices[index];
+        for (uint32_t slot = 0u; slot < 4u; slot += 1u) {
+            const float joint = vertex->joints[slot];
+            if (!(vertex->weights[slot] > 0.0f) || joint < 0.0f || joint > (float) UINT8_MAX) {
+                continue;
+            }
+            float *box = &bounds[(uint32_t) joint * 6u];
+            for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+                box[axis] = fminf(box[axis], vertex->position[axis]);
+                box[3u + axis] = fmaxf(box[3u + axis], vertex->position[axis]);
+            }
+        }
+    }
+    destination->joint_bounds = bounds;
+    destination->joint_bound_count = joint_count;
+}
+
 static bool btbh_gpu_model_decode_vertices(
     BTBHGPUModel *model,
     const cgltf_primitive *primitive,
@@ -1955,6 +2007,7 @@ static bool btbh_gpu_model_decode_vertices(
             3u * sizeof(float)
         );
     }
+    btbh_gpu_model_store_joint_bounds(destination, vertices, vertex_count);
     free(vertices);
     destination->vertex_count = vertex_count;
     return true;
@@ -2416,6 +2469,7 @@ static bool btbh_gpu_model_decode_assimp_vertices(
             3u * sizeof(float)
         );
     }
+    btbh_gpu_model_store_joint_bounds(destination, vertices, vertex_count);
     free(vertices);
     destination->vertex_count = vertex_count;
     return true;

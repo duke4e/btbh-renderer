@@ -46,6 +46,8 @@ for name in $names; do
     done
     if [ "$(uname)" = "Darwin" ]; then
         case "$name" in
+            # Not built for Metal yet (CMakeLists.txt); the phone TAAU runs as LINEAR there.
+            production_taau_resolve_mask.frag|production_taau_resolve_boxes.frag|production_taau_silhouette.frag) ;;
             # Not built for Metal yet (CMakeLists.txt); FSR 3 falls back to FSR 1 there.
             production_fsr3_accumulate.comp|production_fsr3_luma_instability.comp|production_fsr3_luma_pyramid.comp|            production_fsr3_prepare_inputs.comp|production_fsr3_prepare_reactivity.comp|production_fsr3_shading_change_pyramid.comp) ;;
             *) [ -f "$out/$name.metallib" ] || { echo "missing $name.metallib"; missing=1; } ;;

@@ -852,31 +852,52 @@ typedef enum BTBHGPUSceneUpscaleMode {
      *   output pass. The composite is at the render size, in the frame's format; the window's present scales it as a
      *   LINEAR frame's (captures and copies of the scene read it as they read a LINEAR frame's).
      * - Draws that move of their own would smear through a history that follows the camera alone (Round 9's kaiju), so
-     *   the history is dropped where they are: the CPU finds the draws moving of their own this frame (a transient
-     *   batch's instance whose temporal_instance_motions entry carries its centre, or a skinned pose whose palette
-     *   moves a point of its bounds, past half an output pixel under this frame's camera; an instance with a surface
-     *   motion, w, always), and by default keeps the heaviest of them alone (its indices, or vertices, times its
-     *   instances: a kaiju among an army); BTBH_GPU_SCENE_TAAU_MOVING_ALL keeps them all. Then either a silhouette pass
-     *   (the cost log's taau_moving step: those draws again, with their own vertex shaders, depth EQUAL against the
-     *   scene's depth, into an R8 mask) marks their texels, or (BTBH_GPU_SCENE_TAAU_MOVING_BOXES) their bounds'
-     *   screen rectangles and depth ranges, at most 16, go to the resolve with no pass. Only the transient
-     *   instances (no persistent instance buffer: their instances aren't on the CPU) of opaque batches, skinned or
-     *   not, are looked at. A moving draw shows this frame alone there, solid but not anti-aliased while it moves, and
-     *   softer than LINEAR; it gets its history back the frame it stops.
-     * - The history starts anew on temporal_reset, a new render size, a change of the frame's format or class, and
-     *   after a window frame that didn't run it (another upscaler, a frame of views): that frame is the jittered frame
-     *   alone, through a kernel at render pixels.
+     *   the history is dropped where they are. The CPU finds the moving instances: a transient batch's instance whose
+     *   temporal_instance_motions entry carries its centre, or whose skinned pose moves a point of its bounds, past
+     *   half an output pixel under this frame's camera (one with a surface motion, w, always), and whose bounds reach
+     *   the screen in front of the near plane (one wholly off the screen or behind the camera doesn't count). By
+     *   default it groups them into bodies (every moving draw of one instance across batches: a posed model's pose,
+     *   whatever material slots its batches draw, or an unposed model or custom mesh, at one instance transform, bit
+     *   for bit) and keeps the body whose screen box (its moving draws' boxes, below, together) covers the most render
+     *   pixels, every primitive of it (the first of equals; a body without bounds counts 0). So a kaiju larger on the
+     *   screen than any one member of an army is the one kept, however many draws, indices or instances the army has;
+     *   an army of small bodies keeps its largest member alone, and the rest smear. BTBH_GPU_SCENE_TAAU_MOVING_ALL
+     *   keeps every moving draw. Then either a silhouette pass (the cost log's taau_moving step: those draws again,
+     *   with their own vertex shaders, depth EQUAL against the scene's depth, into an R8 mask) marks their texels, or
+     *   (BTBH_GPU_SCENE_TAAU_MOVING_BOXES) their boxes, at most 16, go to the resolve with no pass. A draw's box is its
+     *   bounds (a skinned one's: each joint's own vertices' box under that joint's palette; a billboard's sphere; a
+     *   lift's range) projected, clipped to the screen and to the near plane, grown by 1.5 render texels, with its
+     *   depth range; without bounds (a custom mesh made without them), the whole screen at every depth. A skinned box
+     *   is still loose: on Be The Bullet Hell v2's kaiju, framed to fill the screen, 23.5 to 37 % of it where their
+     *   silhouettes' own rectangles are 16.5 to 23 %. Only the transient instances (no persistent instance buffer: their
+     *   instances aren't on the CPU) of opaque batches, skinned or not, are looked at. A moving draw shows this frame
+     *   alone there, solid but not anti-aliased while it moves, and softer than LINEAR; it gets its history back the
+     *   frame it stops.
+     * - The history follows the camera alone, reprojected from the depth as the world is drawn: with world curvature
+     *   (post->world_curvature) whose centre moves between frames (a top-down camera's: the Swift layer's default
+     *   centre is the camera's target, which moves with every pan) the ground's bend moves under the history, which the
+     *   reprojection doesn't follow: it lands a little off, more the farther from the centre, and the clamp holds the
+     *   error to a blur while the centre moves (a known limit of 0.27.0; FSR 3's motion vectors bend both frames).
+     * - The history starts anew on temporal_reset, a new render size, a change of the frame's format or class, after
+     *   a window frame that didn't run it (another upscaler, a frame of views), and after a frame that was dropped
+     *   unsubmitted (presented, then refused or never finished: btbh_gpu_window_scene_present_instances refuses a
+     *   frame while the last one waits for its canvas): that frame is the jittered frame alone, through a kernel at
+     *   render pixels.
      * - It runs on a window's present of one view over the whole frame, in SDR. Elsewhere it runs as LINEAR (with
      *   post->anti_aliasing as asked), and the report says LINEAR: a present of clipped views, a render into a target
      *   or a target view (never temporal, as FSR 3), a radiance cascades debug view, an HDR frame (RFC 0017: its RGBA8
-     *   history can't hold one), and a device or build without its resources (its shaders, an RGBA8 colour target),
-     *   which one warning in SDL's log says once. Its shaders are production_taau_resolve_mask.frag (or _boxes.frag
-     *   with BTBH_GPU_SCENE_TAAU_MOVING_BOXES) beside the present's post fragment shader and
-     *   production_taau_silhouette.frag beside its post vertex shader; on Metal none is built (0.27.0 never compiled
-     *   them on a Mac), so it runs as LINEAR there.
-     * - Prewarm with the post the frames use (its upscale_mode and taau_flags): btbh_gpu_window_scene_prewarm then
-     *   makes the resolve's pipeline, its history, composite and mask, and the silhouette pass's pipeline for each
-     *   vertex kind its batches draw with, so its frames make nothing (prewarm_created_count counts them).
+     *   history can't hold one), and a device or build without its resources (its shaders, an RGBA8 colour target);
+     *   a resolve or silhouette pass that fails, or a silhouette pipeline that can't be made, turns the mode off for the
+     *   window from that frame on. One warning in SDL's log says why, once a window, and nothing is tried again
+     *   (a missing file is looked for once). Its shaders are production_taau_resolve_mask.frag (or _boxes.frag with
+     *   BTBH_GPU_SCENE_TAAU_MOVING_BOXES) beside the present's post fragment shader and production_taau_silhouette.frag
+     *   beside its post vertex shader; on Metal none is built (0.27.0 never compiled them on a Mac: the build makes no
+     *   metallib of them and tools/check.sh asks for none), so it runs as LINEAR there, its history never made.
+     * - Prewarm with the post the frames use (its upscale_mode and taau_flags) at their render size:
+     *   btbh_gpu_window_scene_prewarm then makes the resolve's pipeline, its history, composite and mask, and the
+     *   silhouette pass's pipeline for each vertex kind its batches draw with, so its frames make nothing
+     *   (prewarm_created_count counts them). A frame at another render size makes its history, composite and mask
+     *   again (textures, no pipeline).
      * - post->temporal_instance_motions (the count, the transient instance count) and the bone poses are its only
      *   inputs besides the frame; temporal_reset starts a new history. temporal_camera_near, _far, _vertical_fov,
      *   _frame_seconds, _meters_per_unit and _reactive_scale are not read (nor checked). The other post fields are as
@@ -890,19 +911,24 @@ typedef enum BTBHGPUSceneUpscaleMode {
 
 /* BTBHGPUScenePost.taau_flags (since 0.27.0): the phone TAAU's options, read only when upscale_mode is
    BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE (any other mode ignores the byte, as it ignored the reserved byte it was). 0 is the
-   mode's default: the silhouette pass of the heaviest draw moving of its own. A bit the renderer doesn't know fails the
-   present (and the prewarm) with BTBH_GPU_INVALID_ARGUMENT. */
+   mode's default: the silhouette pass of the largest body moving of its own. A bit the renderer doesn't know fails,
+   with BTBH_GPU_INVALID_ARGUMENT, whatever asks for the mode with it: btbh_gpu_window_scene_present_instances (and
+   _present_views), btbh_gpu_window_scene_prewarm, and a render into a target and its prewarm (which run the mode as
+   LINEAR, but refuse the byte as a window's frame would). */
 enum {
-    /* Every draw moving of its own loses its history, not only the heaviest. With the silhouette pass it draws them
-     * all (its cost grows with their vertices); with the boxes, a crowd merges into large boxes (past 16, each new one
-     * merges into the box it grows least), which drop the history of everything at their depths: Round 9b's phone run
-     * found the boxes of v2's whole army covering most of its city, as jagged as LINEAR. */
+    /* Every draw moving of its own loses its history, not only the largest body's. With the silhouette pass it draws
+     * them all (its cost grows with their vertices); with the boxes, a crowd merges into large boxes (past 16, each new
+     * one merges into the box it grows least), which drop the history of everything at their depths: Round 9b's phone
+     * run found the boxes of v2's whole army covering most of its city, as jagged as LINEAR. */
     BTBH_GPU_SCENE_TAAU_MOVING_ALL = 1u << 0,
-    /* No silhouette pass: the CPU projects the moving draws' bounds (a skinned one's under each joint of its palette,
-     * so every vertex is inside; a billboard's sphere, a lift's range) into screen rectangles, grown by 1.5 render
-     * texels, and depth ranges, and the resolve drops the history inside them at those depths. The cheapest mode (no
-     * second draw of a skinned body, no mask), at the price of the ground round a moving body (in its box, at its
-     * depths) losing its anti-aliasing while the body moves. */
+    /* No silhouette pass: the CPU projects the moving draws' bounds (a skinned one's: each joint's own vertices' box
+     * under that joint's palette, so every vertex is inside; a billboard's sphere, a lift's range) into screen
+     * rectangles, clipped to the screen and the near plane and grown by 1.5 render texels, and depth ranges, and the
+     * resolve drops the history inside them at those depths. The cheapest mode (no second draw of a skinned body, no
+     * mask), at the price of the ground round a moving body (in its box, at its depths) losing its anti-aliasing while
+     * the body moves. The box is the bounds' corners' (bent, and lifted by the heightfield under them, along world y):
+     * under a strong bend, a tilted lifted instance, or a surface's displacement (dissolve, shatter) a part can fall
+     * outside it and keep its history. */
     BTBH_GPU_SCENE_TAAU_MOVING_BOXES = 1u << 1
     /* (Bits 2 and up: refused.) */
 };
@@ -2078,7 +2104,7 @@ typedef struct BTBHGPUScenePost {
     /* BTBH_GPU_SCENE_TAAU_* bits (since 0.27.0; in the byte that was temporal_reserved[0], so the struct keeps its size
      * and every other field its place): the phone TAAU's options, read only when upscale_mode is
      * BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE (every other mode ignores the byte, as before). 0: the silhouette pass of the
-     * heaviest draw moving of its own. */
+     * largest body moving of its own. */
     uint8_t taau_flags;
     uint8_t temporal_reserved[1];
     /* Render-only world curvature: x the signed curvature (1 / radius in world units; positive bends
