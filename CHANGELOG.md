@@ -6,7 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.26.1: upload batching
+## [0.26.1] — 2026-12-02
+
+0.26.1: upload batching, for Be The Bullet Hell v2's start on Android. A load's uploads (the geometry arena's copies,
+every texture creation, custom meshes made with buffers of their own) now share one command buffer per device, on the
+thread that made it, instead of one each: on v2's Xiaomi 12X (Adreno 650) a command buffer cost about 5.6 ms in the
+kernel's GPU allocations, and v2's kit makes 4,656 arena copies. On that phone tap-to-menu goes from 62-73 s (the batch
+off) to 18-27 s, and the libraries from 44-48 s to 3.1-4.4 s: a start's 10,369 uploads take 25 submits instead of
+10,369. No struct, call or enum changed; hosts change nothing. `BTBH_GPU_UPLOAD_BATCH=0` turns it off,
+`BTBH_GPU_LOG_UPLOADS=1` counts it. Shaders: unchanged (0.25.0's, 114).
+
+The renderer's checks on the merged release (on 0.26.0): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 67/67, the Swift
+suite 306 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode, 0 px
+different, 0 run-verify mismatches, the same through `present_views` with one view, with the cost log and its pass
+frames on, and with `BTBH_GPU_UPLOAD_BATCH=0`; the views smoke passes in the four modes. An independent review (no
+ordering or staging-lifetime bug on the device's thread; two lower findings) and two delta reviews (one high: a cap that
+counted chunks' capacity; then nothing blocking) were all fixed before the release.
+
+Be The Bullet Hell v2 adopted it and ran the release's guards:
+- Xiaomi 12X (Android, Adreno 650; not rebooted, 45.8 °C), three cold starts each way, alternating: with the batch on,
+  tap-to-menu 18.3-26.5 s and the libraries 3.10-4.39 s (the kit 0.87-1.32 s, its 4,656 arena copies 0.10-0.16 s of GPU
+  calls); with `BTBH_GPU_UPLOAD_BATCH=0`, 62.2-73.0 s and 44-48 s. `BTBH_GPU_UPLOADS`: the start's 10,369 uploads (9,884
+  arena copies, 120 textures, 365 custom meshes) in 25 batches and 25 submits, none submitted on its own, 0 failed, the
+  same in all four starts with the batch on; 10,369 submits with it off. What's left of the start is the prewarm (117
+  pipelines, 12-18 s, no pipeline cache) and the bodies' texture decode on the CPU (about 2 s).
+- The Mac (Metal): `check.sh` 67/67 on the candidate, and v2 to its menu: the libraries in 838 ms (the kit 401 ms), 27
+  submits, 0 failed, no error.
+- Windows: v2's 1,677 tests and its UI tour's 154 shots (152 of 152 required), with no stale-handle or GPU error line.
+
+### Upload batching
 
 On `feature/0.26.1-upload-batch` (from master's `b5c0674f`: v0.26.0 and two CHANGELOG/CONSUMERS commits), for Be The
 Bullet Hell v2's start on Android: the production form of the Mac's diagnostic `mac/diag-upload-batch` (`eb2b67e9`),
@@ -105,11 +133,9 @@ identity against 0.16.0's build in four modes, 421 images a mode, 0 px different
 through `present_views` and with the cost log and its pass frames on; the views smoke in the four modes; the changed C
 files through clang 19 `-Wall -Wextra -Wpedantic -Werror` natively and as `__APPLE__`. The SPIR-V outputs are byte for
 byte 0.26.0's. An independent review found no ordering or staging-lifetime bug on the device's thread; its findings 2
-and 4 are fixed above, and a delta review's finding on that fix (the chunk-capacity cap, its probe's 2,000 submits
-after a big texture) too: the probe's four cases now take 4 submits each, and the checks above ran again on the
-fix. Still to run: v2 on the Xiaomi (cold
-tap-to-menu and the libraries' time, three runs each with the batch on and off, and the `BTBH_GPU_UPLOADS` lines), and
-the Metal build (`check.sh`).
+and 4 are fixed above, and a delta review's finding on that fix (the chunk-capacity cap, its probe's 2,000 submits after
+a big texture) too: the probe's four cases now take 4 submits each, and the checks above ran again on the fix. v2's runs
+for the release, on the Xiaomi, the Mac and Windows, are above.
 
 #### Limits
 - **Uploads from a thread other than the device's are not batched**, and a flush point there can't submit the
@@ -125,8 +151,7 @@ the Metal build (`check.sh`).
   uploads keep a command buffer each (counted as `others`, `custom_meshes` and `instance_buffers` own submits).
 - A load's batch is still split wherever another command buffer is acquired between its uploads: an update, an
   instance buffer upload, a render into a target, a prewarm.
-- Measured on Windows (RTX 3070 Ti, Vulkan) only: the Adreno's gain is the diagnostic's measurement, with only arena
-  copies batched; v2's numbers with this build are to come (above).
+- Measured here on Windows (RTX 3070 Ti, Vulkan) only; the Adreno's numbers with this build are v2's (above).
 
 ## [0.26.0] — 2026-12-01
 
