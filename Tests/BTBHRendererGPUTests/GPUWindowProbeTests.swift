@@ -677,15 +677,24 @@ final class GPUWindowProbeTests: XCTestCase {
             "btbh_gpu_window_texture_create_rgba8_mipmapped("
         ))
         // SDL generates the chain; since 0.14.1 btbh_gpu_texture_generate_mipmaps also writes the levels SDL's Vulkan
-        // backend leaves unwritten in a texture whose sides differ.
+        // backend leaves unwritten in a texture whose sides differ. Since 0.26.1 every texture made from pixels or a
+        // file ends its upload in btbh_gpu_texture_upload_end, which makes the chain in the upload batch's command
+        // buffer or in the upload's own.
         XCTAssertTrue(textureLoader.contains(
             "SDL_GenerateMipmapsForGPUTexture(command, texture);"
         ))
         XCTAssertTrue(textureLoader.contains(
-            "btbh_gpu_texture_generate_mipmaps(\n            window->device->gpu, command, resource->texture"
-        ) || textureLoader.contains(
-            "btbh_gpu_texture_generate_mipmaps(\r\n            window->device->gpu, command, resource->texture"
+            "btbh_gpu_upload_batch_blit_command(device), texture, width, height, layer_count, level_count);"
         ))
+        XCTAssertTrue(textureLoader.contains(
+            "btbh_gpu_texture_generate_mipmaps(device, command, texture, width, height, layer_count, level_count);"
+        ))
+        XCTAssertGreaterThanOrEqual(
+            textureLoader.components(
+                separatedBy: "btbh_gpu_texture_upload_end("
+            ).count - 1,
+            5
+        )
     }
 
     func testTextureLoadDefaultSamplingMatchesLegacyPointFilter() {
