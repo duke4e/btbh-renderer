@@ -885,6 +885,31 @@ if(BTBH_BUILD_GPU_SPIKE)
             COMMAND btbh_gpu_scene_order_test
         )
 
+        # The phone TAAU's cheap rigid bound against the clipped box it bounds (since 0.27.0): on the CPU, never smaller
+        # (bent worlds far from the bend's centre, sheared matrices, off the screen, the near plane).
+        add_executable(btbh_gpu_taau_bound_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_taau_bound_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_taau_bound_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(
+            btbh_gpu_taau_bound_test
+            PRIVATE btbh_gpu SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_taau_bound_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_taau_bound_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(
+            NAME btbh_gpu_taau_bound
+            COMMAND btbh_gpu_taau_bound_test
+        )
+
         # RFC 0017: HDR output's curves on the CPU (btbh_gpu_hdr.h: the gain, the knee, PQ, the encode, the fold) and
         # the public structs' layout, without a GPU.
         add_executable(btbh_gpu_hdr_test

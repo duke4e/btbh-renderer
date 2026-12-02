@@ -706,10 +706,13 @@ typedef struct BTBHGPUTAAUState {
     uint32_t mask_width;
     uint32_t mask_height;
     /* The last frame that ran the mode: whether it did (false after a frame that didn't), whether its resolve blended
-       the history (false: it started one), the prepared geometries the CPU found moving of their own and of them those
-       it kept (without MOVING_ALL: the largest body's primitives), the moving bodies it ranked (without MOVING_ALL), the
-       kept body's area (render pixels), the pick's CPU time (nanoseconds), the draws its silhouette pass drew, and its
-       boxes (count, and the instances they came from before merging). */
+       the history (false: it started one), the prepared geometries the CPU found moving of their own among those it
+       looked at (without MOVING_ALL, a rigid geometry counts only when one of its instances was looked at whole and
+       moved: one whose moving instances its bounds all ruled out isn't counted) and of them those it kept (without
+       MOVING_ALL: the largest body's primitives), the moving bodies it ranked (without MOVING_ALL: the posed and other
+       bodies, and the rigid instances looked at whole that moved), the kept body's area (render pixels), the pick's CPU
+       time (nanoseconds), the draws its silhouette pass drew, and its boxes (count, and the instances they came from
+       before merging). */
     bool ran;
     bool continued;
     /* The mode failed on the window: its frames run as LINEAR (BTBHGPUTAAURuntime.unavailable). */
@@ -723,9 +726,38 @@ typedef struct BTBHGPUTAAUState {
     uint32_t box_count;
     uint32_t box_sources;
     float boxes[16u * 8u];
+    /* Without MOVING_ALL: the rigid instances the pick looked at whole (their motion and their box; the others were
+       ruled out by their bound, or still). */
+    uint32_t rigid_looked;
 } BTBHGPUTAAUState;
 /* Fills `state` (zeroed without a scene runtime). */
 void btbh_gpu_window_scene_taau_state(const BTBHGPUWindow *window, BTBHGPUTAAUState *state);
+/* For Tests/btbh_gpu_taau_bound_test.c: the pick's cheap bound of a rigid instance (a box local_minimum to
+   local_maximum under `matrix`, column-major) against to_beat (false: it can't count, or can't beat to_beat; else
+   *texels), the clipped screen box it bounds (BTBH_GPU_TAAU_BOX_FLOATS floats; false: off the screen or behind the near
+   plane), and a matrix's 3 x 3's largest stretch as the pick takes it, all as btbh_gpu_scene.c computes them. */
+bool btbh_gpu_scene_taau_rigid_bound_for_test(
+    const float view_projection[16],
+    const float curvature[4],
+    uint32_t render_width,
+    uint32_t render_height,
+    const float local_minimum[3],
+    const float local_maximum[3],
+    const float matrix[16],
+    float to_beat,
+    float *texels
+);
+bool btbh_gpu_scene_taau_box_for_test(
+    const float view_projection[16],
+    const float curvature[4],
+    uint32_t render_width,
+    uint32_t render_height,
+    const float local_minimum[3],
+    const float local_maximum[3],
+    const float matrix[16],
+    float box[8]
+);
+float btbh_gpu_scene_taau_max_scale_for_test(const float matrix[16]);
 /* The silhouette mask (R8 at the render size; NULL before a frame made one), for the smoke's read-back. */
 SDL_GPUTexture *btbh_gpu_window_scene_taau_mask(const BTBHGPUWindow *window, uint32_t *width, uint32_t *height);
 

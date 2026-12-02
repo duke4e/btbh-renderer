@@ -867,26 +867,35 @@ typedef enum BTBHGPUSceneUpscaleMode {
      *   from frame to frame) stays kept unless another covers 1.25 times its pixels; other bodies have no lasting
      *   identity (their keys hold their transforms), so two of them close in size can trade places from frame to frame,
      *   the one not kept smearing those frames. A rigid body (an instance of an unposed model or custom mesh, neither
-     *   billboarded nor lifted) is bounded first, cheaply (a sphere round its box, projected; under a bend, with the
-     *   bend's reach): one that can't beat the body kept so far isn't looked at further, and one whose bound covers
-     *   fewer than 64 render texels counts only when nothing larger moves (then the moving one with the largest bound
-     *   is kept). The pick's CPU time grows with the moving instances on the screen, a few tens of nanoseconds each
-     *   while a larger body is kept: on a desktop, 2,000 moving shots, 500 moving enemies, the world bent at 1/160 and
-     *   a kaiju-sized body walking, about 35 us a frame; with no body larger than the enemies moving, about 0.2 ms
-     *   (each enemy could be the largest, and most are looked at whole). BTBH_GPU_SCENE_TAAU_MOVING_ALL keeps every
-     *   moving draw (looking at a geometry's instances until one moves, with the silhouette pass; at every moving
-     *   instance's box, about half a microsecond each, with the boxes). Then either a silhouette pass (the cost log's
-     *   taau_moving step: those draws again, with their own vertex shaders, depth EQUAL against the scene's depth, into
-     *   an R8 mask) marks their texels, or (BTBH_GPU_SCENE_TAAU_MOVING_BOXES) their boxes, at most 16, go to the
-     *   resolve with no pass. A draw's box is its bounds (a skinned one's: each joint's own vertices' box under that
-     *   joint's palette; a billboard's sphere; a lift's range) projected, clipped to the screen and to the near plane
-     *   (of the renderer's standard depth, 0 near and 1 far: a reversed-depth projection would under-cover), grown by
-     *   1.5 render texels, with its depth range; without bounds (a custom mesh made without them), the whole screen at
-     *   every depth. A skinned box is still loose: on Be The Bullet Hell v2's kaiju, framed to fill the screen, 23.5 to
-     *   37 % of it where their silhouettes' own rectangles are 16.5 to 23 %. Only the transient instances (no
-     *   persistent instance buffer: their instances aren't on the CPU) of opaque batches, skinned or not, are looked
-     *   at. A moving draw shows this frame alone there, solid but not anti-aliased while it moves, and softer than
-     *   LINEAR; it gets its history back the frame it stops.
+     *   billboarded nor lifted) is bounded first, cheaply, once its motion is found not 0: a sphere round its box, its
+     *   radius its box's half diagonal times the instance matrix's largest stretch (shears and scales after the
+     *   rotation included), grown under a bend by the bend's most stretch over it (which grows with its distance from
+     *   the bend's centre), projected; never smaller than its clipped box (Tests/btbh_gpu_taau_bound_test.c). One that
+     *   can't beat the body kept so far isn't looked at further. One whose bound covers fewer than 64 render texels is
+     *   looked at only when no other moving body with bounds is kept (no posed, billboarded or lifted one with bounds,
+     *   no rigid one looked at whole): then the one with the largest bound that moves is kept (after 9 that don't, the
+     *   first of the rest that moves, in the prepared order). A body without bounds (a custom mesh with a non-finite
+     *   vertex, a skinned one whose palette is missing) counts 0: it ranks below every moving body with bounds, tiny
+     *   ones included, and is kept only when nothing with bounds moves (with the boxes, then, the whole screen at every
+     *   depth loses its history). The pick's CPU time grows with the transient instances of the frame's visible opaque
+     *   batches: a still rigid one costs a look at its motion; a moving one its bound, a few tens of nanoseconds, on
+     *   the screen or off it; one looked at whole about half a microsecond. On a desktop, 2,000 moving shots, 500
+     *   moving enemies, the world bent at 1/160 round the camera's target and a kaiju-sized body walking, about 42 us a
+     *   frame; with no body larger than the enemies moving, about 0.22 ms (each enemy could be the largest, and most
+     *   are looked at whole). BTBH_GPU_SCENE_TAAU_MOVING_ALL keeps every moving draw (looking at a geometry's instances
+     *   until one moves, with the silhouette pass; at every moving instance's box, about half a microsecond each, with
+     *   the boxes). Then either a silhouette pass (the cost log's taau_moving step: those draws again, with their own
+     *   vertex shaders, depth EQUAL against the scene's depth, into an R8 mask) marks their texels, or
+     *   (BTBH_GPU_SCENE_TAAU_MOVING_BOXES) their boxes, at most 16, go to the resolve with no pass. A draw's box is its
+     *   bounds (a skinned one's: each joint's own vertices' box under that joint's palette; a billboard's sphere; a
+     *   lift's range) projected, clipped to the screen and to the near plane (of the renderer's standard depth, 0 near
+     *   and 1 far: a reversed-depth projection would under-cover), grown by 1.5 render texels, with its depth range;
+     *   without bounds (a custom mesh made without them), the whole screen at every depth. A skinned box is still
+     *   loose: on Be The Bullet Hell v2's kaiju, framed to fill the screen, 23.5 to 37 % of it where their silhouettes'
+     *   own rectangles are 16.5 to 23 %. Only the transient instances (no persistent instance buffer: their instances
+     *   aren't on the CPU) of opaque batches, skinned or not, are looked at. A moving draw shows this frame alone
+     *   there, solid but not anti-aliased while it moves, and softer than LINEAR; it gets its history back the frame it
+     *   stops.
      * - The history follows the camera alone, reprojected from the depth as the world is drawn: with world curvature
      *   (post->world_curvature) whose centre moves between frames (a top-down camera's: the Swift layer's default
      *   centre is the camera's target, which moves with every pan) the ground's bend moves under the history, which the
