@@ -2991,6 +2991,8 @@ public final class GPUWindowProbe {
             nativeBatch.surface_time = surfaceTime
             nativeBatch.surface_parameters0 = surfaceParameters0
             nativeBatch.surface_parameters1 = surfaceParameters1
+            // (0.27.1: the soft_fade surface's BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE; 0 for every other surface.)
+            nativeBatch.flags2 = surface.batchFlags2
             nativeBatch.detail_parameters = GPUSceneSurfaceDetailParameters.native(
                 material?.detail ?? .none
             )

@@ -3244,10 +3244,27 @@ static void check_refusals(SmokeWindow *smoke) {
        are RFC 0020's cover (btbh_gpu_scene_cover_smoke), so 1 and 4 to 7 stay unknown. 0.20.0: bit 4 is RFC 0016's
        depth prepass (btbh_gpu_scene_prepass_smoke), so 1 and 5 to 7 stay unknown (bit 1, IN_VOLUMES, is refused on this
        opaque batch). 0.21.x: bit 5 is RFC 0019's BEFORE_VOLUMES (btbh_gpu_volumes_smoke): the present refuses it on
-       this opaque batch too, and the prewarm drops it there, as the prepass's bit where it can't apply. */
+       this opaque batch too, and the prewarm drops it there, as the prepass's bit where it can't apply. 0.27.1: bit 6
+       is the fast unlit shader's soft fade (btbh_gpu_scene_soft_fade_smoke), ignored on this opaque batch: the present
+       and the prewarm take it; so bits 1 and 7 stay unknown. */
     for (uint32_t bit = 1u; bit < 8u; ++bit) {
 #if defined(BTBH_GPU_SCENE_HAS_COVER)
         if (bit == 2u || bit == 3u) {
+            continue;
+        }
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_SOFT_FADE)
+        if (bit == 6u) {
+            build_scene(smoke, &options, &scene);
+            scene.batches[1].flags2 = (uint8_t)((1u << bit) | BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
+            free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+            assert(btbh_gpu_window_scene_prewarm(
+                smoke->window,
+                shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+                shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+                shader_paths[8], shader_paths[9], shader_paths[10],
+                SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE, &scene.lighting, &scene.post, scene.batches, scene.count,
+                &prewarm_report) == BTBH_GPU_OK);
             continue;
         }
 #endif

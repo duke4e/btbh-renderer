@@ -129,6 +129,16 @@
  *   +taau_all with BTBH_GPU_SCENE_TAAU_MOVING_ALL, +taau_box with BTBH_GPU_SCENE_TAAU_MOVING_BOXES, +taau_box_all with
  *   both; each turns the anti-aliasing off (as FSR 3 does), and with +kaiju gives the mode the cubes' motions. The pass
  *   frames (BTBH_GPU_COST_PASSES=1) time its taau_moving and taau_resolve steps.
+ * - 0.27.1's fire (the soft fade on the fast unlit shader, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE): fire-off, fire and
+ *   fire-soft add Be The Bullet Hell v2's flames: 600 unlit premultiplied cards (12 fires of 50 in a ring 5 units round
+ *   the camera's target, billboards 0.4 to 1.2 units, their feet in the street), 4 batches of a 4-cell atlas (v2's fire
+ *   texture's cells), each far to near; fire-soft sets the bit on them (a fade of 0.6, v2's smoke's), fire draws them
+ *   without it, fire-off draws none. +dist adds one small SOFT_PARTICLE card in every window, so that the distance pass
+ *   runs in all three (fire-soft - fire is then the fade's own per-fragment cost). Printed: the share of the render the
+ *   cards' quads cover (once, 3 and 10 deep), the deepest stack and their fragments, before the depth test. The cost
+ *   log's transparent_ms holds the distance pass and the cards. With +close the cards are at v2's scale (about 76
+ *   render pixels a unit at 1440 lines); +plaza clears +kaiju's plaza round them (the pieces within 16 units sunk out
+ *   of sight), so that no building hides them. Before 0.27.1 fire-soft draws as fire.
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
  *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
@@ -284,6 +294,10 @@ typedef struct BenchMeshCopy {
 #define SMOKE_COLUMN_PUFFS 12u
 #define SMOKE_LIGHTS 6u
 #define SMOKE_NEON 4u
+/* 0.27.1's fire: FIRE_SPOTS fires of FIRE_SPOT_CARDS cards. */
+#define FIRE_SPOTS 12u
+#define FIRE_SPOT_CARDS 50u
+#define FIRE_CARDS (FIRE_SPOTS * FIRE_SPOT_CARDS)
 /* RFC 0021 phase 2 (0.22.0's bench): +kaiju's cubes. */
 #define KAIJU_GOLD 24u
 #define KAIJU_RED 8u
@@ -295,6 +309,11 @@ typedef struct BenchWindow {
     int smoke;
     /* RFC 0013 phase 2: +quarter, the particle transmittance map at a quarter of the sun map's size. */
     bool smoke_quarter;
+    /* 0.27.1's fire: 0 none, 1 fire-off, 2 fire, 3 fire-soft; +dist (a soft particle in every window); its atlas. */
+    int fire;
+    bool fire_distance;
+    bool plaza;
+    BTBHGPUTexture *fire_atlas;
     /* The light factor: 0 none, 1 light-off, 2 light, 3 light-mixed. */
     int light;
     /* RFC 0018's distortion: 0 none, 1 dist-none (bloom), 2 dist-off (and the flag), 3 dist-typical, 4 dist-worst. */
@@ -786,8 +805,8 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
     }
     const char *mode = bench->mode;
     uint32_t state = 12345u;
-    bench->instances = calloc(((size_t)draws * 5u + 2u + SMOKE_PUFFS) * BENCH_FLOATS, sizeof(float));
-    bench->batches = calloc((size_t)draws + 1u + 2u * RING_PIECES + 1u + 16u, sizeof(BTBHGPUSceneGeometryBatch));
+    bench->instances = calloc(((size_t)draws * 5u + 2u + SMOKE_PUFFS + FIRE_CARDS + 1u) * BENCH_FLOATS, sizeof(float));
+    bench->batches = calloc((size_t)draws + 1u + 2u * RING_PIECES + 1u + 24u, sizeof(BTBHGPUSceneGeometryBatch));
     if (bench->instances == NULL || bench->batches == NULL) {
         fprintf(stderr, "out of memory\n");
         exit(1);
@@ -870,8 +889,9 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
             const float z = -72.0f + 3.0f * (float)(lot / 64u) + bench_unit(&state);
             float y = 3.0f * (float)(bench_random(&state) % 4u);
             const float yaw = 1.5707963f * (float)(bench_random(&state) % 4u);
-            if (bench->kaiju && (x * x + (z - 9.0f) * (z - 9.0f)) < 16.0f * 16.0f) {
-                /* (RFC 0021 phase 2: +kaiju clears a plaza round its effects, the pieces sunk out of sight.) */
+            if ((bench->kaiju || bench->plaza) && (x * x + (z - 9.0f) * (z - 9.0f)) < 16.0f * 16.0f) {
+                /* (RFC 0021 phase 2: +kaiju clears a plaza round its effects, the pieces sunk out of sight; 0.27.1:
+                   +plaza the same for the fire.) */
                 y = -60.0f;
             }
             float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
@@ -1519,6 +1539,216 @@ static void build_smoke(BenchWindow *bench, const BenchCamera *camera, const BTB
     }
 }
 
+/* 0.27.1's fire: a 256 x 64 atlas of 4 cells of 64 pixels, each a flame (a rounded foot, a tip that thins upward, a
+   ragged edge), premultiplied (colour times alpha, linear), white-hot at the core to orange at the edge. */
+static BTBHGPUTexture *fire_texture(BTBHGPUWindow *window) {
+    uint8_t *pixels = malloc(256u * 64u * 4u);
+    if (pixels == NULL) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    uint32_t state = 77u;
+    for (uint32_t y = 0u; y < 64u; ++y) {
+        for (uint32_t x = 0u; x < 256u; ++x) {
+            const uint32_t cell = x / 64u;
+            const float u = ((float)(x % 64u) + 0.5f) / 32.0f - 1.0f;
+            const float v = ((float)y + 0.5f) / 32.0f - 1.0f;
+            /* (Narrower toward the top, v -1; each cell a little wider.) */
+            const float width = (0.45f + 0.08f * (float)cell) * (1.2f + 0.6f * v);
+            const float r = sqrtf((u / (width > 0.05f ? width : 0.05f)) * (u / (width > 0.05f ? width : 0.05f)) +
+                (v * 0.9f) * (v * 0.9f));
+            float coverage = 1.0f - r + 0.12f * (bench_unit(&state) - 0.5f);
+            coverage = coverage < 0.0f ? 0.0f : (coverage > 1.0f ? 1.0f : coverage);
+            const float heat = coverage * coverage;
+            uint8_t *texel = &pixels[(y * 256u + x) * 4u];
+            texel[0] = (uint8_t)(255.0f * coverage);
+            texel[1] = (uint8_t)(255.0f * coverage * (0.35f + 0.6f * heat));
+            texel[2] = (uint8_t)(255.0f * coverage * 0.15f * heat);
+            texel[3] = (uint8_t)(255.0f * coverage);
+        }
+    }
+    BTBHGPUTextureReport report;
+    BTBHGPUTexture *texture = btbh_gpu_window_texture_create_rgba8_ex(window, pixels, 256u, 64u, 1u,
+        BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &report);
+    free(pixels);
+    if (texture == NULL) {
+        fprintf(stderr, "fire texture: %s\n", report.message);
+        exit(1);
+    }
+    return texture;
+}
+
+/* 0.27.1's fire after the frame's draws (and the smoke's): FIRE_SPOTS fires on a ring of 5 units round the camera's
+   target (+close's at v2's scale, else the frame's), FIRE_SPOT_CARDS cards each, a batch per atlas cell (the cards
+   dealt to the cells in turn), each batch far to near; fire-soft with the bit. +dist: one small soft particle at the
+   ring's middle in every window. Prints what the cards cover at the render size. */
+static void build_fire(BenchWindow *bench, const BenchCamera *frame_camera) {
+    if (bench->fire == 0) {
+        return;
+    }
+    BenchCamera close_camera;
+    const BenchCamera *camera = frame_camera;
+    float target[3] = { 0.0f, 0.0f, 0.0f };
+    if (bench->close) {
+        const float eye[3] = { 0.0f, 14.0f, 23.0f };
+        target[2] = 9.0f;
+        close_camera = look_at(eye, target, 0.9f, (float)BENCH_WIDTH / (float)BENCH_HEIGHT);
+        camera = &close_camera;
+    }
+    if (bench->fire_distance) {
+        /* (Unlit straight alpha, the smoke's atlas, fade 0.3: the distance pass's cost in every window.) */
+        const uint32_t first = bench->instance_count;
+        float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
+        memset(instance, 0, BENCH_FLOATS * sizeof(float));
+        instance[0] = instance[5] = instance[10] = 0.3f;
+        instance[12] = target[0];
+        instance[13] = 0.2f;
+        instance[14] = target[2];
+        instance[15] = 1.0f;
+        instance[16] = instance[17] = instance[18] = 1.0f;
+        instance[19] = 0.5f;
+        BTBHGPUSceneGeometryBatch dot;
+        fill_batch(&dot, bench->puff, first, 1u);
+        dot.albedo_texture = bench->smoke_atlas;
+        dot.uv_scale_x = 0.5f;
+        dot.uv_scale_y = 0.5f;
+        dot.unlit_enabled = 1u;
+        dot.transparency_enabled = 1u;
+        dot.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
+        dot.billboard_mode = BTBH_GPU_SCENE_BILLBOARD_FRONT;
+        dot.cull_mode = BTBH_GPU_SCENE_CULL_NONE;
+        dot.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+        dot.spot_shadow_visible = 0u;
+        dot.surface_variant = BTBH_GPU_SCENE_SURFACE_SOFT_PARTICLE;
+        dot.surface_parameters0[0] = 0.3f;
+        bench->batches[bench->batch_count++] = dot;
+    }
+    if (bench->fire == 1) {
+        printf("BENCH fire %s: no cards%s\n", bench->mode, bench->fire_distance ? ", the distance pass's card" : "");
+        return;
+    }
+    typedef struct FireCard {
+        float position[3];
+        float scale;
+        float depth;
+    } FireCard;
+    static FireCard cards[4u][FIRE_CARDS / 4u];
+    uint32_t counts[4u] = { 0u, 0u, 0u, 0u };
+    uint32_t state = 9001u;
+    float forward[3];
+    cross3(camera->up, camera->right, forward);
+    for (uint32_t spot = 0u; spot < FIRE_SPOTS; ++spot) {
+        const float angle = 6.2831853f * (float)spot / (float)FIRE_SPOTS;
+        const float spot_x = target[0] + 5.0f * cosf(angle);
+        const float spot_z = target[2] + 5.0f * sinf(angle);
+        for (uint32_t k = 0u; k < FIRE_SPOT_CARDS; ++k) {
+            const uint32_t cell = (spot * FIRE_SPOT_CARDS + k) % 4u;
+            FireCard *card = &cards[cell][counts[cell]++];
+            card->scale = 0.4f + 0.8f * bench_unit(&state);
+            card->position[0] = spot_x + 1.6f * (bench_unit(&state) - 0.5f);
+            card->position[2] = spot_z + 1.6f * (bench_unit(&state) - 0.5f);
+            /* (A tongue's foot in the street: its centre up to its half height above it, a quarter of them rising.) */
+            card->position[1] = card->scale * (0.3f + 0.6f * bench_unit(&state)) + (k % 4u == 0u ? 1.0f : 0.0f);
+            const float offset[3] = {
+                card->position[0] - camera->position[0], card->position[1] - camera->position[1],
+                card->position[2] - camera->position[2],
+            };
+            card->depth = dot3(offset, forward);
+        }
+    }
+    /* What they cover: each card's quad at the render size. */
+    static uint8_t layers[BENCH_MAX_RENDER_PIXELS];
+    memset(layers, 0, sizeof(layers));
+    const float *m = camera->view_projection;
+    for (uint32_t cell = 0u; cell < 4u; ++cell) {
+        for (uint32_t index = 0u; index < counts[cell]; ++index) {
+            const FireCard *card = &cards[cell][index];
+            const float *p = card->position;
+            const float clip_x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+            const float clip_y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+            const float clip_w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+            const float cx = (clip_x / clip_w * 0.5f + 0.5f) * (float)BENCH_RENDER_WIDTH;
+            const float cy = (0.5f - clip_y / clip_w * 0.5f) * (float)BENCH_RENDER_HEIGHT;
+            const float half = card->scale * (1.0f / tanf(0.45f)) / clip_w * 0.5f * (float)BENCH_RENDER_HEIGHT;
+            for (int y = (int)(cy - half); y <= (int)(cy + half); ++y) {
+                for (int x = (int)(cx - half); x <= (int)(cx + half); ++x) {
+                    if (x >= 0 && y >= 0 && x < (int)BENCH_RENDER_WIDTH && y < (int)BENCH_RENDER_HEIGHT &&
+                        layers[y * (int)BENCH_RENDER_WIDTH + x] < 255u) {
+                        layers[y * (int)BENCH_RENDER_WIDTH + x] += 1u;
+                    }
+                }
+            }
+        }
+    }
+    uint32_t covered[3] = { 0u, 0u, 0u };
+    uint32_t deepest = 0u;
+    uint64_t fragments = 0u;
+    for (uint32_t index = 0u; index < BENCH_RENDER_WIDTH * BENCH_RENDER_HEIGHT; ++index) {
+        covered[0] += layers[index] >= 1u ? 1u : 0u;
+        covered[1] += layers[index] >= 3u ? 1u : 0u;
+        covered[2] += layers[index] >= 10u ? 1u : 0u;
+        deepest = layers[index] > deepest ? layers[index] : deepest;
+        fragments += layers[index];
+    }
+    const double pixels = (double)BENCH_RENDER_WIDTH * BENCH_RENDER_HEIGHT;
+    printf("BENCH fire %s: %u cards, covered >=1 %.1f %%, >=3 %.1f %%, >=10 %.1f %%, deepest %u, %.2f M card "
+        "fragments (%.2f a render pixel)%s\n", bench->mode, (unsigned)FIRE_CARDS, 100.0 * covered[0] / pixels,
+        100.0 * covered[1] / pixels, 100.0 * covered[2] / pixels, deepest, (double)fragments / 1.0e6,
+        (double)fragments / pixels, bench->fire_distance ? ", the distance pass's card" : "");
+    for (uint32_t cell = 0u; cell < 4u; ++cell) {
+        /* Far to near. */
+        for (uint32_t i = 1u; i < counts[cell]; ++i) {
+            const FireCard moving = cards[cell][i];
+            uint32_t j = i;
+            while (j > 0u && cards[cell][j - 1u].depth < moving.depth) {
+                cards[cell][j] = cards[cell][j - 1u];
+                j -= 1u;
+            }
+            cards[cell][j] = moving;
+        }
+        const uint32_t first = bench->instance_count;
+        for (uint32_t index = 0u; index < counts[cell]; ++index) {
+            const FireCard *card = &cards[cell][index];
+            float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
+            memset(instance, 0, BENCH_FLOATS * sizeof(float));
+            instance[0] = card->scale;
+            instance[5] = card->scale;
+            instance[10] = card->scale;
+            instance[12] = card->position[0];
+            instance[13] = card->position[1];
+            instance[14] = card->position[2];
+            instance[15] = 1.0f;
+            /* (v2's ramp: a ramp colour times its cover, the hot core brighter.) */
+            instance[16] = 0.9f;
+            instance[17] = 0.55f;
+            instance[18] = 0.35f;
+            instance[19] = 0.85f;
+        }
+        BTBHGPUSceneGeometryBatch batch;
+        fill_batch(&batch, bench->puff, first, counts[cell]);
+        batch.albedo_texture = bench->fire_atlas;
+        batch.uv_scale_x = 0.25f;
+        batch.uv_offset_x = 0.25f * (float)cell;
+        batch.unlit_enabled = 1u;
+        batch.transparency_enabled = 1u;
+        batch.blend_mode = BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA;
+        batch.billboard_mode = BTBH_GPU_SCENE_BILLBOARD_FRONT;
+        batch.cull_mode = BTBH_GPU_SCENE_CULL_NONE;
+        batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+        batch.spot_shadow_visible = 0u;
+        batch.ssao_mode = (uint8_t)BTBH_GPU_SCENE_SSAO_NONE;
+        batch.flags = (uint8_t)BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+        batch.alpha_cutoff = 0.0f;
+        batch.surface_parameters0[0] = 0.6f;
+#if defined(BTBH_GPU_SCENE_HAS_SOFT_FADE)
+        if (bench->fire == 3) {
+            batch.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE;
+        }
+#endif
+        bench->batches[bench->batch_count++] = batch;
+    }
+}
+
 static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const char *directory, uint32_t number,
     uint32_t draws) {
     memset(bench, 0, sizeof(*bench));
@@ -1558,6 +1788,10 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
         (strncmp(bench->mode, "smoke-soft", 10) == 0 ? 2 : (strncmp(bench->mode, "smoke-lit", 9) == 0 ? 3 :
         (strncmp(bench->mode, "smoke-shadow", 12) == 0 ? 4 : (strncmp(bench->mode, "smoke-ground", 12) == 0 ? 5 : 0))));
     bench->smoke_quarter = mode_has(bench->mode, "quarter");
+    bench->fire = strncmp(bench->mode, "fire-off", 8) == 0 ? 1 :
+        (strncmp(bench->mode, "fire-soft", 9) == 0 ? 3 : (strncmp(bench->mode, "fire", 4) == 0 ? 2 : 0));
+    bench->fire_distance = mode_has(bench->mode, "dist");
+    bench->plaza = mode_has(bench->mode, "plaza");
     bench->distortion = strncmp(bench->mode, "dist-none", 9) == 0 ? 1 :
         (strncmp(bench->mode, "dist-off", 8) == 0 ? 2 : (strncmp(bench->mode, "dist-typical", 12) == 0 ? 3 :
         (strncmp(bench->mode, "dist-worst", 10) == 0 ? 4 : 0)));
@@ -1704,9 +1938,17 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
         }
 #endif
     }
-    if (bench->smoke != 0) {
-        bench->smoke_atlas = smoke_texture(bench->window, false);
-        bench->smoke_normals = smoke_texture(bench->window, true);
+    if (bench->fire != 0) {
+        bench->fire_atlas = fire_texture(bench->window);
+        if (bench->smoke == 0) {
+            bench->smoke_atlas = smoke_texture(bench->window, false);
+        }
+    }
+    if (bench->smoke != 0 || bench->fire != 0) {
+        if (bench->smoke != 0) {
+            bench->smoke_atlas = smoke_texture(bench->window, false);
+            bench->smoke_normals = smoke_texture(bench->window, true);
+        }
         /* The puff: a quad over local x and y facing +z, tangent +x, uv 0..1. */
         float vertices[4u * BENCH_FLOATS];
         memset(vertices, 0, sizeof(vertices));
@@ -2820,6 +3062,7 @@ int main(void) {
         {
             const BTBHGPUSceneLighting smoke_lighting = window_lighting(&windows[window_count], &lighting);
             build_smoke(&windows[window_count], &camera, &smoke_lighting);
+            build_fire(&windows[window_count], &camera);
         }
         printf("BENCH window %u %s mode=%s draws=%u instances=%u triangles=%llu ring=%u%s\n", window_count,
             directory, windows[window_count].mode, windows[window_count].batch_count,

@@ -62,6 +62,9 @@ struct GPUSceneSurfaceProjection: Equatable {
     let variant: GPUSceneSurfaceVariant
     let parameters0: RenderVec4
     let parameters1: RenderVec4
+    /// The batch's `flags2` bits the surface asks for (0.27.1: `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` for `soft_fade`);
+    /// 0 for every other surface.
+    var batchFlags2: UInt8 = 0
 
     static func classify(
         fragmentPath: String,
@@ -150,6 +153,23 @@ struct GPUSceneSurfaceProjection: Equatable {
                     w: 0
                 ),
                 parameters1: .init(x: 0, y: 0, z: 0, w: 0)
+            )
+        case "soft_fade":
+            // 0.27.1: the fast unlit shader's soft fade (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE): no surface variant, so an
+            // unlit see-through material keeps the fast unlit shader and fades over u_fadeDistance render units where it
+            // meets the opaque scene behind it (fire, smoke and dust cards). On a lit or opaque material the core
+            // ignores the bit and it draws as with no surface shader. soft_particle's fade instead takes the full scene
+            // shader.
+            return .init(
+                variant: .none,
+                parameters0: .init(
+                    x: float("u_fadeDistance", default: 0.5),
+                    y: 0,
+                    z: 0,
+                    w: 0
+                ),
+                parameters1: .init(x: 0, y: 0, z: 0, w: 0),
+                batchFlags2: UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE)
             )
         case "lit_particle":
             // RFC 0013 (since 0.11.0): smoke, dust and steam lit per pixel (BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE). The
