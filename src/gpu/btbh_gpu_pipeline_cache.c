@@ -109,6 +109,9 @@ struct BTBHGPUPipelineCache {
     bool last_failed;
     uint64_t saved_ticks;
     bool said_unchanged;
+    /* The clock the 2 s above read (size_looked_ticks, saved_ticks and the prewarms' now): NULL, SDL_GetTicksNS; a
+       test's own through btbh_gpu_pipeline_cache_test_clock. Durations always read SDL_GetTicksNS. */
+    BTBHGPUPipelineCacheClock clock;
     /* btbh_gpu_creation_stats' pipelines at the load or the last save that read the data: more since, it may have
        grown. (SDL's own blit pipelines aren't counted: the driver's data size is looked at too.) */
     uint64_t pipelines_at_save;
@@ -187,6 +190,11 @@ static uint64_t btbh_gpu_pipeline_cache_pipelines(void) {
 
 static double btbh_gpu_pipeline_cache_milliseconds(uint64_t started_ticks) {
     return (double)(SDL_GetTicksNS() - started_ticks) / 1000000.0;
+}
+
+/* The now of the prewarms' 2 s (SDL_GetTicksNS unless a test put its own clock in). */
+static uint64_t btbh_gpu_pipeline_cache_now(const BTBHGPUPipelineCache *cache) {
+    return cache->clock != NULL ? cache->clock() : SDL_GetTicksNS();
 }
 
 static const char *btbh_gpu_pipeline_cache_state_name(BTBHGPUPipelineCacheState state) {
@@ -635,7 +643,7 @@ void btbh_gpu_pipeline_cache_open(BTBHGPUPipelineCache *cache, SDL_GPUDevice *gp
         /* (The size query that goes with the file's data, whatever it says against the file's size.) */
         cache->known_query_size = now;
     }
-    cache->size_looked_ticks = SDL_GetTicksNS();
+    cache->size_looked_ticks = btbh_gpu_pipeline_cache_now(cache);
     cache->hooks = hooks;
     cache->status.load_milliseconds = btbh_gpu_pipeline_cache_milliseconds(started_ticks);
     btbh_gpu_pipeline_cache_say_load(cache);
@@ -697,11 +705,12 @@ static bool btbh_gpu_pipeline_cache_failed(BTBHGPUPipelineCache *cache, const ch
    afterwards, or when the driver's cache is empty (nothing to write). */
 static bool btbh_gpu_pipeline_cache_save_locked(BTBHGPUPipelineCache *cache, const char *why) {
     const uint64_t started_ticks = SDL_GetTicksNS();
+    const uint64_t saved_ticks = btbh_gpu_pipeline_cache_now(cache);
     const uint64_t pipelines = btbh_gpu_pipeline_cache_pipelines();
     const uint64_t made = pipelines - cache->pipelines_at_save;
     cache->saved_once = true;
-    cache->saved_ticks = started_ticks;
-    cache->size_looked_ticks = started_ticks;
+    cache->saved_ticks = saved_ticks;
+    cache->size_looked_ticks = saved_ticks;
     const BTBHGPUSDLVulkanPipelineCacheHooks *hooks = cache->hooks;
     char problem[256];
     size_t size = 0u;
@@ -857,7 +866,7 @@ void btbh_gpu_pipeline_cache_prewarm_end(BTBHGPUDevice *device, uint32_t pipelin
        failed save even a call that makes nothing waits the 2 s. With no counted pipeline since the last load or save,
        only SDL's uncounted ones could be new: the driver's size is asked at most every 2 s then, so a host that
        prewarms every frame calls the driver no more often than that (delta review S1).) */
-    const uint64_t now = SDL_GetTicksNS();
+    const uint64_t now = btbh_gpu_pipeline_cache_now(cache);
     const bool due = !cache->saved_once || now - cache->saved_ticks >= BTBH_GPU_PIPELINE_CACHE_SAVE_INTERVAL_NS ||
         (pipelines_made == 0u && !cache->last_failed);
     if (due) {
@@ -912,6 +921,17 @@ bool btbh_gpu_pipeline_cache_test_get_data(
     cache->hook_table.get_data = get_data != NULL ? get_data : (sdl != NULL ? sdl->get_data : NULL);
     SDL_UnlockMutex(cache->lock);
     return cache->hook_table.get_data != NULL;
+}
+
+bool btbh_gpu_pipeline_cache_test_clock(BTBHGPUDevice *device, BTBHGPUPipelineCacheClock clock) {
+    if (device == NULL || device->pipeline_cache == NULL || device->pipeline_cache->hooks == NULL) {
+        return false;
+    }
+    BTBHGPUPipelineCache *cache = device->pipeline_cache;
+    SDL_LockMutex(cache->lock);
+    cache->clock = clock;
+    SDL_UnlockMutex(cache->lock);
+    return true;
 }
 
 /* ---- the public calls (btbh_gpu.h) ---- */

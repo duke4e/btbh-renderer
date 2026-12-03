@@ -1702,6 +1702,13 @@ bool btbh_gpu_pipeline_cache_test_get_data(
     BTBHGPUPipelineCacheGetData get_data,
     BTBHGPUPipelineCacheGetData *original
 );
+/* A clock in SDL_GetTicksNS's nanoseconds. */
+typedef uint64_t (SDLCALL *BTBHGPUPipelineCacheClock)(void);
+/* Test-only (btbh_gpu_pipeline_cache_smoke): `clock` in place of SDL_GetTicksNS for the device's 2 s (the prewarms'
+   save throttle and size look: the times of the last save and look, and a prewarm's now), so a loaded machine can't
+   open a window a test means shut; NULL puts SDL_GetTicksNS back. Times taken before are kept: a clock that starts
+   below them is the test's mistake. Durations stay on SDL_GetTicksNS. False without a usable cache. */
+bool btbh_gpu_pipeline_cache_test_clock(BTBHGPUDevice *device, BTBHGPUPipelineCacheClock clock);
 /* The file's layout (btbh_gpu.h): its header's bytes, the format's version. */
 #define BTBH_GPU_PIPELINE_CACHE_HEADER_BYTES 48u
 #define BTBH_GPU_PIPELINE_CACHE_FORMAT 2u

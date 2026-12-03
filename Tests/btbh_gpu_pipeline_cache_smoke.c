@@ -907,6 +907,28 @@ static void read_status(BTBHGPUDevice *device, BTBHGPUPipelineCacheStatus *statu
     assert(btbh_gpu_device_pipeline_cache_status(device, status) == BTBH_GPU_OK);
 }
 
+/* The cache's 2 s (the prewarms' save throttle and size look) on the smoke's own clock
+   (btbh_gpu_pipeline_cache_test_clock): it stands still unless the smoke moves it on, so a check that a prewarm comes
+   within 2 s of a save or a look holds however slowly a loaded machine runs (the release check's failure: a second
+   window's prewarm saved, 2 s after the first one's save). The concurrent saves keep SDL_GetTicksNS (another thread
+   saves there). */
+static uint64_t smoke_clock_now;
+
+static uint64_t SDLCALL smoke_clock(void) {
+    return smoke_clock_now;
+}
+
+/* From now on `device`'s 2 s read the smoke's clock, stopped at SDL_GetTicksNS's now (never below the times the
+   cache took before, its load's). Nothing without a usable cache. */
+static void stop_cache_clock(BTBHGPUDevice *device) {
+    smoke_clock_now = SDL_GetTicksNS();
+    (void)btbh_gpu_pipeline_cache_test_clock(device, smoke_clock);
+}
+
+static void move_cache_clock(uint64_t nanoseconds) {
+    smoke_clock_now += nanoseconds;
+}
+
 typedef struct Step {
     BTBHGPUPipelineCacheStatus at_create;
     BTBHGPUPipelineCacheStatus after_prewarm;
@@ -917,8 +939,9 @@ typedef struct Step {
     uint8_t *pixels;
 } Step;
 
-/* A step: a device made with `host_path`, its status, a window's prewarm (its status), a frame (no creation), the
-   status, the window closed, the device destroyed. `extra`, when given, runs before the window closes. */
+/* A step: a device made with `host_path` (its cache's 2 s on the smoke's stopped clock), its status, a window's prewarm
+   (its status), a frame (no creation), the status, the window closed, the device destroyed. `extra`, when given, runs
+   before the window closes. */
 typedef void (*StepExtra)(BTBHGPUDevice *device, SmokeWindow *smoke, const CacheScene *scene, Step *step);
 
 static void run_step(const char *label, const char *host_path, StepExtra extra, Step *out) {
@@ -930,6 +953,7 @@ static void run_step(const char *label, const char *host_path, StepExtra extra, 
         fprintf(stderr, "%s: no device: %s\n", label, report.message);
     }
     assert(device != NULL);
+    stop_cache_clock(device);
     out->load_lines = load_lines;
     read_status(device, &out->at_create);
     (void)snprintf(out->patch_load, sizeof(out->patch_load), "%s",
@@ -1133,9 +1157,9 @@ static PrewarmResult cold_prewarm;
 static uint64_t empty_driver_bytes;
 static char cache_path[1100];
 
-/* The cold step's extra: a second window's prewarm (the same pipelines again, within 2 s of the save: not saved), its
-   second prewarm (makes nothing: saves the rest, which the driver's data already held: unchanged), then an explicit
-   save with nothing made since. */
+/* The cold step's extra: a second window's prewarm (the same pipelines again, within 2 s of the save on the smoke's
+   stopped clock: not saved), its second prewarm (makes nothing: saves the rest, which the driver's data already held:
+   unchanged), then an explicit save with nothing made since. */
 static void cold_extra(BTBHGPUDevice *device, SmokeWindow *smoke, const CacheScene *scene, Step *step) {
     (void)smoke;
     (void)scene;
@@ -1152,15 +1176,12 @@ static void cold_extra(BTBHGPUDevice *device, SmokeWindow *smoke, const CacheSce
     assert(again != NULL);
     build_scene(&second, again);
     PrewarmResult result;
-    const uint64_t started = SDL_GetTicksNS();
     prewarm_scene(&second, again, &result);
     BTBHGPUPipelineCacheStatus after;
     read_status(device, &after);
     /* (The second window made its own pipelines; the throttle held their save back.) */
     assert(result.pipelines > 0u);
-    if (SDL_GetTicksNS() - started < 1500000000ull) {
-        assert(after.saves == before.saves && after.unchanged_saves == before.unchanged_saves);
-    }
+    assert(after.saves == before.saves && after.unchanged_saves == before.unchanged_saves);
     PrewarmResult nothing;
     prewarm_scene(&second, again, &nothing);
     assert(nothing.pipelines == 0u);
@@ -1168,7 +1189,7 @@ static void cold_extra(BTBHGPUDevice *device, SmokeWindow *smoke, const CacheSce
     close_window(&second);
     read_status(device, &after);
     /* (The driver's cache already held every one.) */
-    assert(after.saves == before.saves && after.unchanged_saves >= before.unchanged_saves + 1u);
+    assert(after.saves == before.saves && after.unchanged_saves == before.unchanged_saves + 1u);
     assert(strncmp(after.save_message, "unchanged (after a prewarm): ", 29u) == 0);
     before = after;
     assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
@@ -1218,21 +1239,18 @@ static void shutdown_save_extra(BTBHGPUDevice *device, SmokeWindow *smoke, const
     assert(lazy_made > 0u);
 }
 
-/* The folder step's extra: a second prewarm right after the failed save (it makes nothing, under 2 s: no new try),
-   then the explicit save (tries, fails). */
+/* The folder step's extra: a second prewarm right after the failed save (it makes nothing, within 2 s on the smoke's
+   stopped clock: no new try), then the explicit save (tries, fails). */
 static void folder_extra(BTBHGPUDevice *device, SmokeWindow *smoke, const CacheScene *scene, Step *step) {
     (void)step;
     BTBHGPUPipelineCacheStatus before;
     read_status(device, &before);
-    const uint64_t started = SDL_GetTicksNS();
     PrewarmResult nothing;
     prewarm_scene(smoke, scene, &nothing);
     assert(nothing.pipelines == 0u);
     BTBHGPUPipelineCacheStatus after;
     read_status(device, &after);
-    if (SDL_GetTicksNS() - started < 1500000000ull) {
-        assert(after.failed_saves == before.failed_saves && strcmp(after.save_message, before.save_message) == 0);
-    }
+    assert(after.failed_saves == before.failed_saves && strcmp(after.save_message, before.save_message) == 0);
     assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_DEVICE_FAILURE);
 }
 
@@ -1312,6 +1330,7 @@ static void check_moving_cache(void) {
     BTBHGPUDeviceReport report;
     BTBHGPUDevice *device = make_device(path, NULL, &report);
     assert(device != NULL);
+    stop_cache_clock(device);
     SmokeWindow smoke = open_window(device, "btbh_gpu_pipeline_cache_smoke moving");
     CacheScene *scene = (CacheScene *)malloc(sizeof(CacheScene));
     assert(scene != NULL);
@@ -1326,14 +1345,11 @@ static void check_moving_cache(void) {
     assert(status.saves == 0u && status.failed_saves == 1u && twist_data_calls == 2u);
     assert(strstr(status.save_message, "the driver's cache changed while it was read") != NULL);
     assert(!exists(path) && !temporary_exists(path));
-    /* (A prewarm that makes nothing right after: no new try.) */
-    const uint64_t started = SDL_GetTicksNS();
+    /* (A prewarm that makes nothing right after, the smoke's clock stopped: no new try.) */
     prewarm_scene(&smoke, scene, &result);
     assert(result.pipelines == 0u);
     read_status(device, &status);
-    if (SDL_GetTicksNS() - started < 1500000000ull) {
-        assert(status.failed_saves == 1u);
-    }
+    assert(status.failed_saves == 1u && twist_data_calls == 2u);
     /* A driver that says it wrote past the buffer, one that gives less than its header, one that fails: refused, no
        byte past the buffer read, nothing written. */
     static const struct {
@@ -1392,24 +1408,30 @@ static void check_moving_cache(void) {
         SDL_free(now);
     }
     SDL_free(file);
-    /* Prewarms that make nothing (delta review S1): no driver call within 2 s of the last look; then one size query,
-       no data, and none again right after. */
+    /* Prewarms that make nothing (delta review S1), on the smoke's clock: no driver call within 2 s of the last look
+       (the save's); the clock moved on 2.1 s, one size query, no data, and none again right after. */
     set_twist(device, TWIST_NONE);
     assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
     set_twist(device, TWIST_COUNT);
-    const uint64_t looked = SDL_GetTicksNS();
     for (uint32_t index = 0u; index < 3u; ++index) {
         prewarm_scene(&smoke, scene, &result);
         assert(result.pipelines == 0u);
     }
-    if (SDL_GetTicksNS() - looked < 1500000000ull) {
-        assert(twist_size_calls == 0u && twist_data_calls == 0u);
-    }
+    assert(twist_size_calls == 0u && twist_data_calls == 0u);
+    move_cache_clock(2100000000ull);
+    prewarm_scene(&smoke, scene, &result);
+    assert(twist_size_calls == 1u && twist_data_calls == 0u);
+    prewarm_scene(&smoke, scene, &result);
+    assert(twist_size_calls == 1u && twist_data_calls == 0u);
+    /* The same 2 s on SDL_GetTicksNS (the clock a host's cache reads): 2.1 s after a save, a prewarm that makes nothing
+       asks the size once. (Only the side a slow machine can't break: more time passing only makes it surer.) */
+    set_twist(device, TWIST_NONE);
+    assert(btbh_gpu_pipeline_cache_test_clock(device, NULL));
+    assert(btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK);
+    set_twist(device, TWIST_COUNT);
     SDL_Delay(2100u);
     prewarm_scene(&smoke, scene, &result);
-    assert(twist_size_calls == 1u && twist_data_calls == 0u);
-    prewarm_scene(&smoke, scene, &result);
-    assert(twist_size_calls == 1u && twist_data_calls == 0u);
+    assert(result.pipelines == 0u && twist_size_calls == 1u && twist_data_calls == 0u);
     set_twist(device, TWIST_NONE);
     free(scene);
     close_window(&smoke);
@@ -1424,7 +1446,8 @@ static void check_moving_cache(void) {
            "and the host's); a prewarm right after a failure doesn't try again; a size past the buffer, a short read and "
            "a failed read refused; grown once: read again and written whole; a size query above the bytes: read once, "
            "then no data read; an empty cache's bytes: not written; prewarms that make nothing: no driver call within "
-           "2 s, then one size query; the next load LOADED\n");
+           "2 s, then one size query (the smoke's clock), and one 2.1 s after a save on SDL_GetTicksNS; the next load "
+           "LOADED\n");
     (void)fflush(stdout);
 }
 
@@ -1846,9 +1869,14 @@ int main(void) {
         printf("btbh_gpu_pipeline_cache_smoke: no GPU device, skipped\n");
         return SMOKE_SKIP;
     }
-    btbh_gpu_device_destroy(probe);
+    /* (The probe, its cache off, stays alive to the end: this smoke makes and destroys some 40 devices, a host one. With
+       no other device alive the NVIDIA driver (32.0.16.2114) stops its worker threads at each device's end and starts
+       them again with the next; under a heavy CPU load one started late called through its freed data, an access
+       violation in nvoglv64.dll's own thread, in 3 of the release check fix's loaded runs. A device alive throughout
+       keeps them.) */
     check_without_cache();
     check_cache();
+    btbh_gpu_device_destroy(probe);
     printf("btbh_gpu_pipeline_cache_smoke: passed\n");
     return 0;
 }
