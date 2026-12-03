@@ -1,7 +1,9 @@
 # RFC 0026: An FX card: one unlit card coloured by a ramp, eaten by noise and flipbooked, on the fast unlit pipeline
 
-- **Status:** Draft (2026-12-03), for 0.28.0. Nothing built. v2 has accepted the design points it was asked
-  ("v2's answers so far", at the end); the questions left are under "Open questions for v2".
+- **Status:** Accepted by v2 (2026-12-03), for 0.28.0. v2 answered the draft's six questions the same day ("Decisions
+  (v2, 2026-12-03)", at the end): the budget is the FX card's extra cost, with a real Deck's bar at 0.15 ms; its card
+  sizes; custom w read now as a per-instance noise offset; the rest as drafted. Nothing built: the implementation starts
+  once 0.27.1 (the soft fade, which it builds on) is on master.
 - **Requested by:** Be The Bullet Hell v2, "Request A" in its effects style plan (`v2/docs/vfx-style.md` on branch
   `land-n40`, `d7f5a6be`, read only), for the VFX style experiment: hits, statuses, zones, pads and its projectiles.
 - **Affects:**
@@ -29,15 +31,16 @@
   shader's source. Its texture holds a shape's intensity in R, an erosion noise in G and the coverage in A. Colour is
   ramp(R, row) times the instance's colour; alpha is A times the ramp's alpha. A per-instance threshold discards where
   G is below it, and a band above it walks toward the ramp's hot end with a gain. Two blended flipbook taps; the noise
-  scrolls on `surface_time`, optionally in polar coordinates.
+  scrolls on `surface_time`, optionally in polar coordinates, and each instance may offset it so that a crowd doesn't
+  erode alike.
 - **The ramp** comes from the batch's `orm_texture` field, which the fast unlit path never reads. In the shader it
   takes register t1, the emission texture's (an FX card has no emission), so every variant keeps the fast unlit
   shader's sampler and block counts and Metal indices. The renderer samples it through a clamp-linear sampler of its
   own, at mip 0. A NULL ramp draws a built-in grey ramp.
 - **Parameters:** `surface_parameters0` x the soft fade (0.27.1, unchanged), y the band's width, z its gain, w the frame
   count; `surface_parameters1` xy the noise's scroll, z the polar mapping, w the grid's columns. One frame's size is
-  `uv_scale`, the grid's corner `uv_offset`. Custom x, y and z per instance: the threshold, the ramp row, the frame and
-  its blend; w is not read.
+  `uv_scale`, the grid's corner `uv_offset`. The four custom floats per instance: the threshold, the ramp row, the
+  frame and its blend, and the noise's offset (0: none).
 - **Refused** with `BTBH_GPU_INVALID_ARGUMENT`, naming the batch: `INSTANCE_UV_RECT`, `INSTANCE_LIGHT_FACTOR`,
   `PARTICLE_SHADOW`, a lit or opaque FX card, a world detail with a texture, a table with `map_layers`, a parameter out
   of range. DISSOLVE, SHATTER and GLITTER can't combine with it: a batch has one variant.
@@ -45,7 +48,9 @@
   card that frame with a lean file: one frame tap and the ramp tap (the fast unlit shader's two), no blend, no scroll,
   no polar. A prewarm with the bit makes the lean pipelines. Without an FX card, the bit changes nothing.
 - **Cost:** the full card reads two textures more than the fast unlit shader at worst (the second frame, the noise),
-  the lean card none more. No new pass. Estimates against v2's budget are in "Cost"; the benches decide.
+  the lean card none more. No new pass. v2's bars are the FX card's extra cost over the same cards on the fast unlit
+  shader; the estimates meet them on the desktop and a real Deck, and on the phone with the lean cut ("Cost"). The
+  benches decide.
 - **Identity:** a host that never draws variant 13 gets 0.27.1's frames, byte for byte, and loads no new file.
   "Identity" says how that is proven.
 
@@ -148,7 +153,7 @@ These came with the request and are built on here:
 The variant is the better fit: what decides is where the card draws. A bit is a modifier of a shader that would draw
 the batch anyway; an FX card can't be drawn by any other shader, so it is a surface, as the lit particle is. The
 predicate `btbh_gpu_scene_uses_fast_unlit_pipeline` stays as it is (surface `NONE` only), which keeps every existing
-batch's path byte for byte. v2 agreed ("v2's answers so far").
+batch's path byte for byte. v2 agreed ("Decisions").
 
 ### API
 
@@ -171,15 +176,16 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      * - The instance's custom floats: x the erosion threshold t (0 or less: none; 1 or more: nothing drawn; a NaN 0),
      *   y the ramp's row (clamped to the ramp's rows; between two whole rows it blends them; a NaN 0), z the frame and
      *   its blend (the whole part the frame, the fraction the share of the next one, both wrapped to the frame count; a
-     *   NaN 0), w not read (keep it 0).
+     *   NaN 0), w the noise's offset (0: none; otherwise the noise tap reads g moved by (w, frac(1.618 w)) texture
+     *   widths, so that cards at one threshold and frame erode apart; a NaN or an infinity 0).
      * - Erosion (t above 0): a fragment whose noise is below t is discarded; above it the card fades in over one
      *   pixel's change of the noise (an anti-aliased edge); within surface_parameters0.y of t (the band) its ramp
      *   coordinate moves toward the ramp's hot end (r = 1) and its colour is multiplied by up to surface_parameters0.z.
      * - The frames: one frame is uv_scale in size, the grid's corner is uv_offset, frame k is column k mod c and row
      *   k / c of the grid (c the columns). Two taps blended by z's fraction; frame count - 1 blends into frame 0.
-     * - The noise: with no scroll and no polar mapping, g comes from the frame taps. With either, one more tap reads g
-     *   over the whole texture at the card's own coordinate (0..1 across one frame), turned to (angle / 2 pi, radius)
-     *   with the polar mapping, plus the scroll times surface_time, wrapped.
+     * - The noise: with no scroll, no polar mapping and custom w 0, g comes from the frame taps. With any of them, one
+     *   more tap reads g over the whole texture at the card's own coordinate (0..1 across one frame), turned to
+     *   (angle / 2 pi, radius) with the polar mapping, plus the scroll times surface_time and w's offset, wrapped.
      * surface_parameters0: x the soft fade's distance (with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE, as on the fast unlit
      *   shader; otherwise unused); y the band's width in noise units, 0..1 (0: no band); z the band's gain at the edge,
      *   0 or more (0 means 1); w the frame count, a whole number 0..4096 (0: the columns times round(1 / uv_scale_y)).
@@ -209,13 +215,13 @@ typedef enum BTBHGPUSceneSurfaceVariant {
     /* The FX cards' lean cut (RFC 0026, since 0.28.0, asked for by Be The Bullet Hell v2 for its phone tier): every
      * BTBH_GPU_SCENE_SURFACE_FX_CARD batch the frame draws takes production_model_unlit_fx_lean.frag (its _soft,
      * _volumes and _soft_volumes siblings) in place of the full FX files: one frame tap at the nearest frame (z
-     * rounded, no blend), erosion and its band from that frame's noise (no scroll, no polar mapping, no noise tap) and
-     * the ramp tap: the fast unlit shader's two texture reads. Everything else as the full files. Every call that takes
-     * a post takes it (presents, views, renders into targets, the prewarms, which then make the lean FX pipelines in
-     * place of the full ones). On a frame without an FX card the bit changes nothing, to the byte. Independent of
-     * BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, and allowed with the radiance cascades. The debug switch
-     * BTBH_GPU_SCENE_LEAN_FX ("1" as with the bit, "0" as without; read by each present, render into a target and
-     * prewarm) overrides it. A renderer before 0.28.0 refuses the bit (an unknown bit). */
+     * rounded, no blend), erosion and its band from that frame's noise (no scroll, no polar mapping, no custom w
+     * offset: no noise tap) and the ramp tap: the fast unlit shader's two texture reads. Everything else as the full
+     * files. Every call that takes a post takes it (presents, views, renders into targets, the prewarms, which then
+     * make the lean FX pipelines in place of the full ones). On a frame without an FX card the bit changes nothing, to
+     * the byte. Independent of BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, and allowed with the radiance cascades. The
+     * debug switch BTBH_GPU_SCENE_LEAN_FX ("1" as with the bit, "0" as without; read by each present, render into a
+     * target and prewarm) overrides it. A renderer before 0.28.0 refuses the bit (an unknown bit). */
     BTBH_GPU_SCENE_POST_LEAN_FX_CARDS = 1u << 6
 
 /* Defined when BTBH_GPU_SCENE_POST_LEAN_FX_CARDS exists (RFC 0026, since 0.28.0). */
@@ -254,7 +260,7 @@ coloured by the ramp's row 0, with no erosion, no band, no scroll and no polar m
 | custom x | the erosion threshold t | any (a NaN 0) | no erosion |
 | custom y | the ramp's row | any, clamped to 0..rows - 1 (a NaN 0) | row 0 |
 | custom z | frame + blend | any, wrapped (a NaN 0) | frame 0 |
-| custom w | not read | keep 0 | |
+| custom w | the noise's offset, (w, frac(1.618 w)) texture widths | any finite (a NaN or an infinity 0); (0, 1] is enough | no offset |
 
 The frame count may be below the grid's cells (a 6-frame loop in a 4 x 2 grid). A derived columns or frame count of 0
 (a `uv_scale` of about 2 or more) is refused. The request had the band in `.x` and `.y`, the scroll in `.zw` and polar
@@ -270,10 +276,11 @@ One fragment of the full card (`BTBH_FX`):
    exact): `k = floor(z) mod n`, `f = frac(z)`, `k2 = (k + 1) mod n`, n the frame count. Tap A at
    `tc + (k mod c, k / c) * uv_scale`; tap B at k2's cell when `f > 0` and `n > 1` (a branch, the same for the whole
    instance). `s = lerp(A, B, f)`: R the shape, G the noise, A the coverage.
-2. **The noise.** With no scroll and no polar mapping, `g = s.g`. Otherwise (`fx_noise.w`) one more tap: the card's own
-   coordinate `l = (tc - uv_offset) / uv_scale` (0..1 across one frame), or with the polar mapping
-   `(angle / 2 pi, 2 |l - 0.5|)`, plus the scroll's offset, wrapped: `g = G(frac(l' + offset))` over the whole texture,
-   through `SampleGrad` with explicit gradients ("Scroll and polar").
+2. **The noise.** With no scroll, no polar mapping and custom w 0, `g = s.g`. Otherwise (`fx_noise.w`, or w not 0: a
+   branch, the same for the whole instance) one more tap: the card's own coordinate `l = (tc - uv_offset) / uv_scale`
+   (0..1 across one frame), or with the polar mapping `(angle / 2 pi, 2 |l - 0.5|)`, plus the scroll's offset and w's
+   (w's bits checked first: a NaN or an infinity is 0), wrapped: `g = G(frac(l' + scroll + (w, frac(1.618 w))))` over
+   the whole texture, through `SampleGrad` with explicit gradients ("Scroll and polar").
 3. **Before any discard**, `fwidth(g)` (derivatives are undefined in a quad after a discard), as the fast unlit shader
    samples its emission before its discard.
 4. **The coverage cut.** `a = s.a * colour.a`; below `alpha_cutoff`, or dug, discard (as the fast unlit shader's test on
@@ -350,10 +357,28 @@ shader's code, unchanged.
 - **The noise's offset** is `frac(scroll * surface_time)`, worked out on the CPU in double for each batch, so that a
   long session doesn't step the scroll by float rounding in the shader. `surface_time` is the host's float; a host that
   runs for hours should wrap it, as for `REFRACT`'s flow.
-- **The noise tap reads G over the whole texture**, one tile across the card: a scrolling or polar batch's G channel is
-  one tiling noise image (for a one-frame grid, just the texture's G). Without scroll or polar, G comes from the frame
-  taps and each frame keeps its own noise. Keeping the tap off the frame cells avoids seams at the cells' edges, where
-  the filter would read the next cell.
+- **The noise tap reads G over the whole texture**, one tile across the card: a scrolling, polar or offset card's G
+  channel is one tiling noise image (for a one-frame grid, just the texture's G). Without scroll, polar or an offset,
+  G comes from the frame taps. Keeping the tap off the frame cells avoids seams at the cells' edges, where the filter
+  would read the next cell. v2 authors one tiling noise in G across each family's atlas, independent of the shape
+  cells, at the cards' aspect (its tails are 2:1), so a card shows the same noise whichever way it reads it.
+- **The per-instance offset (custom w).** Crowds of shots and hits start at one threshold and one frame, and an offset
+  of the frame alone leaves cards on the same frame eroding alike. So w moves the noise tap by `(w, frac(1.618 w))`
+  texture widths (the golden ratio's fraction, so that nearby values of w part in both directions):
+  - **w = 0 means no offset.** On a batch without scroll or polar it also means no noise tap: the instance draws as
+    without the parameter, to the byte. Any w other than 0 takes the noise tap, as scroll and polar do, so the batch's
+    choice (`fx_noise.w`) becomes a branch per instance (coherent: w is the same across an instance).
+  - **Where:** after the polar mapping and the scroll, before the wrap: `frac(l' + scroll + offset)`. So a polar card's
+    offset turns its rings and moves them outward, as a scroll would, and the wrap stays the only jump.
+  - **The gradients don't change:** the offset is a constant across the instance, so `SampleGrad`'s gradients stay
+    those of `l'` (the frame coordinate's, or the chain rule's through the polar mapping): the same mip as at w = 0,
+    shifted.
+  - **On a grid of several frames without scroll or polar**, an instance with w 0 reads G from its frame's cell and one
+    with w not 0 reads the whole texture's G across the card: with a noise over the whole atlas (v2's), the second shows
+    the noise at the scale of the texture, not of a cell. Give every instance of such a batch a w (a random w in (0, 1]
+    is enough), or none.
+  - **Range:** any finite w; the offset wraps, so (0, 1] gives every value. A NaN or an infinity counts as 0 (tested on
+    its bits, for Metal's fast math).
 - **The polar mapping** is centred on the frame's centre (l = (0.5, 0.5)); the radius is 1 at the inscribed circle,
   above 1 in the corners (wrapped like any coordinate). The angle is 0 along +u and grows toward +v. At the exact
   centre the angle is taken as 0 (Metal's fast math gives no guarantee for atan2(0, 0)). Scroll x turns the noise,
@@ -367,8 +392,8 @@ shader's code, unchanged.
     centre, where a polar noise's texels converge and would otherwise shimmer. About 10 more ALU, polar cards only.
   - **The cheaper fallback:** the non-polar coordinate's gradients. Seam-free too, but one to two mip levels off near
     the rim and aliased at the centre.
-  - Without the polar mapping the scrolled coordinate's gradients are `ddx(tc) / uv_scale` (the wrap of `frac` is the
-    only jump).
+  - Without the polar mapping the scrolled (or offset) coordinate's gradients are `ddx(tc) / uv_scale` (the wrap of
+    `frac` is the only jump).
 
 ### The phone's lean cut (v2's choice: in the renderer, per tier, by a post bit)
 
@@ -380,11 +405,12 @@ on every tier. This RFC adopts that.
   budget may hold on the Adreno without the cut, and the cut may suit a weak desktop). With the radiance cascades it is
   allowed: the FX files never take the cascades' shader.
 - **What the lean files draw:** tap A at the nearest frame (`round(z) mod n`, no tap B), G from that frame (no noise
-  tap, so no scroll and no polar mapping), the ramp tap, the erosion, the edge and the band. Two texture reads, the
+  tap, so no scroll, no polar mapping and no custom w offset: same-frame cards erode alike there), the ramp tap, the
+  erosion, the edge and the band. Two texture reads, the
   fast unlit shader's count, and about 15 ALU fewer than the worst full card without polar. The card keeps its hot
   core: the ramp is a 4 KiB texture that stays in the texture cache, as the emission fallback the fast unlit shader
   reads today does. v2 wrote "the ramp's body colour"; that would be one colour a card for the same two reads, so it
-  isn't proposed (open question 5).
+  isn't proposed (v2 agreed: decision 5).
 - **Files, not a uniform switch.** RFC 0022 measured on this phone that code a frame never runs still costs registers
   (7 ms in a small shader: 67 ms against 60), and Qualcomm's guide ranks a compile-time constant above a uniform. So the
   cut is four files of its own: `production_model_unlit_fx_lean.frag` and its `_soft`, `_volumes` and `_soft_volumes`
@@ -400,10 +426,10 @@ on every tier. This RFC adopts that.
 - **What it does to identity:**
   - Without the bit: nothing reads it; the FX cards draw with the full files.
   - With the bit and no FX card in the frame: byte for byte as without it (it only picks FX pipelines). Checked.
-  - With the bit, an FX card that uses nothing the cut drops (one frame or a whole z, no scroll, no polar) draws the
-    same within one level (1/255) as with the full files: the same arithmetic in a different program. Checked.
-  - Otherwise the lean card is a different picture by design (snapped frames, still noise), with its own reference
-    in the smoke.
+  - With the bit, an FX card that uses nothing the cut drops (one frame or a whole z, no scroll, no polar, w 0) draws
+    the same within one level (1/255) as with the full files: the same arithmetic in a different program. Checked.
+  - Otherwise the lean card is a different picture by design (snapped frames, still noise, no offset), with its own
+    reference in the smoke.
 - **The cost log** ends a frame's line with `fx=lean` when it drew a lean FX card, as a lean frame's ends with
   `tier=lean`.
 
@@ -415,9 +441,9 @@ The host-drawn alternative is under "Alternatives".
 | --- | --- |
 | **0.27.1's soft fade** (`SOFT_FADE`) | Honoured: the `_soft` FX files fade by `surface_parameters0.x` after the erosion's edge, by the blend's way, with the same curve, distance pass and per-view camera. A frame with such a card (x above 0) runs the distance pass, once, shared as before. Where the fade is whole the fragment is as without the bit |
 | **`IN_VOLUMES`** | Honoured: the `_volumes` FX files, the fade first, then the media in front, at the card's depth. `BEFORE_VOLUMES`: drawn in that pass. Both on a frame with volumes, as on the fast unlit shader |
-| **The cover bits** | Ignored, as on a batch the fast unlit shader draws (`btbh_gpu_scene_batch_takes_cover` gains the FX case): the card draws, runs and prewarms as without them |
-| **The radiance cascades, as its shader** | None: the FX files with or without the cascades, `KEEP_HBAO` or not; `KEEP_CASCADES_LOOK` ignored. Under non-additive cascades an unlit batch otherwise takes their scene shader (point lights, dark scene); an FX card doesn't. The FX sets hold the transparent pass's targets only, as the soft fade's, which the implementation confirms under non-additive cascades (the soft fade never draws there) |
-| **The radiance cascades, as a source** | Never (`btbh_gpu_scene_batch_material_source` gains the FX case): the source pass would draw the noise channel as colour. Today an unlit card is a source unless `NO_RC_SOURCE` (open question 4) |
+| **The cover bits** | Ignored, as on a batch the fast unlit shader draws (`btbh_gpu_scene_batch_takes_cover` gains the FX case): the card draws, runs and prewarms as without them. v2: its cards never take the city's cover |
+| **The radiance cascades, as its shader** | None: the FX files with or without the cascades, `KEEP_HBAO` or not; `KEEP_CASCADES_LOOK` ignored (v2: only its weapon beams use it, and they stay plain fast unlit cards). Under non-additive cascades an unlit batch otherwise takes their scene shader (point lights, dark scene); an FX card doesn't. The FX sets hold the transparent pass's targets only, as the soft fade's, which the implementation confirms under non-additive cascades (the soft fade never draws there) |
+| **The radiance cascades, as a source** | Never (`btbh_gpu_scene_batch_material_source` gains the FX case): the source pass would draw the noise channel as colour. v2: fine; its unlit cards are receivers, not sources (v2-platform's `rc_role`), and its shots' and gems' light comes from explicit emitters, the street's from decal pools. `rc_receiver` is ignored on an FX card, as the fast unlit shader takes no bounce light under `KEEP_HBAO` |
 | **`PARTICLE_SHADOW`** | Refused (the existing rule takes `NONE`, `SOFT_PARTICLE` and `LIT_PARTICLE` only). The map's shaders read frame 0's alpha without erosion: a later phase if v2 wants FX smoke to shadow; its smoke is a lit particle |
 | **Skinned and lifted cards** | Drawn: the FX sets keep the soft fade's three kinds, with the same vertex shaders, which pass the custom floats (the light factor reads them on skinned batches today). No new file. Uses: auras on bodies (v2's package B), zones on a heightfield (package C). A lifted card can't be a billboard (the lift's own rule) |
 | **`INSTANCE_UV_RECT`, `INSTANCE_LIGHT_FACTOR`** | Refused (decision 2): the frame grid replaces the rect |
@@ -458,7 +484,8 @@ typedef struct BTBHGPUSceneFxUniforms {
     float dig_mask_scale[4];
     float cell[4];        /* xy one frame's size (uv_scale), zw the grid's corner (uv_offset) */
     float grid[4];        /* x the columns, y the frame count, z the band's width, w its gain (0 taken as 1) */
-    float noise[4];       /* xy frac(scroll * surface_time) in double, z 1 polar, w 1 when the noise tap runs */
+    float noise[4];       /* xy frac(scroll * surface_time) in double, z 1 polar, w 1 when the batch scrolls or is polar
+                             (then every instance takes the noise tap; otherwise only one whose custom w isn't 0) */
     float ramp[4];        /* x (W - 1) / W, y 0.5 / W, z 1 / H, w H - 1 */
     uint32_t options[4];  /* x the blend's way (BTBH_GPU_SCENE_SOFT_FADE_*'s values), yzw 0 */
 } BTBHGPUSceneFxUniforms;  /* 112 bytes, asserted; a run layout for the run verifier */
@@ -516,7 +543,7 @@ shots.flags2 = BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE;
 instance.custom[0] = age / life;                              /* eaten away as it ends */
 instance.custom[1] = (float)element;                          /* the palette's row */
 instance.custom[2] = fmodf(age * fire_frame_rate, 4.0f);      /* frame and blend */
-instance.custom[3] = 0.0f;
+instance.custom[3] = shot_random01;                           /* the noise's offset, in (0, 1]: crowds erode apart */
 
 post.flags |= tier_is_phone_low ? BTBH_GPU_SCENE_POST_LEAN_FX_CARDS : 0u;
 ```
@@ -548,9 +575,9 @@ With the feature unused nothing changes. How that is proven, as 0.27.1 proved it
 | | Texture reads | ALU (estimate) |
 | --- | --- | --- |
 | The fast unlit shader | 2 (albedo, emission) | about 15 |
-| FX, one frame or a whole z, no scroll | 2 (frame, ramp) | about 35 |
+| FX, one frame or a whole z, no noise tap | 2 (frame, ramp) | about 35 |
 | FX, two frames blended | 3 | about 40 |
-| FX, two frames and the scrolled noise (the worst) | **4: two more** | about 45 |
+| FX, two frames and the noise tap (scroll, or custom w not 0: the worst) | **4: two more** | about 45 |
 | FX with polar | 4 (the noise through `SampleGrad`, as with the scroll) | about 65 |
 | The lean cut | 2 | about 30 |
 
@@ -558,50 +585,76 @@ The dig mask's read, when dug, adds one to each, as today. Memory: 108 KiB of po
 cards (another 108 with the lean cut), one sampler, an 8-byte ramp. CPU: the checks and, at a run's start, the block
 (two doubles' products and their fractions). No pass, no target.
 
-### Against the budget (estimates; the benches below replace them)
+### Against v2's bars (estimates; the benches below replace them)
 
-The anchor is 0.27.1's fire bench on this desktop (RTX 3070 Ti, Vulkan): 600 premultiplied fast unlit cards cost
-0.184 ms for 10.8 M fragments at v2's 4K High (2560 x 1440 rendered, FSR 3), about **17 ps a fragment**, most of it the
-blend into the RGBA16F target. The soft fade's extra read and matrix didn't show beside that blend.
+**The bars** (v2, 2026-12-03) are the FX card's **extra** cost over the same cards drawn with the fast unlit shader,
+not the cards' whole cost:
 
-v2's projectile cards are much smaller than those flames (18,000 render pixels a card on average at the bench's close
-camera). Let P be the render pixels a card covers at 4K High's 1440p; 1,500 cards are 1,500 x P fragments. The table
-assumes the worst card (two frames, scrolled noise) and that its extra work doesn't hide under the blend: two reads and
-about 30 ALU more, by the published peak rates about 10 ps a fragment on this desktop.
+| Where | Bar (extra) |
+| --- | ---: |
+| 4K High (2560 x 1440 rendered, FSR 3), this desktop (RTX 3070 Ti) | 0.08 ms |
+| the Deck preset (960 x 600 rendered, a 1280 x 800 window), this desktop | 0.03 ms |
+| a real Steam Deck, at the Deck preset's render size (no v2 number so far is from one) | 0.15 ms |
+| the phone's lean tier, Adreno 650 (v2's Low: 1608 x 724) | 0.1 ms |
 
-| Where | Render size | 1,500 cards at P = 1,000 | at P = 3,000 | Budget |
+A tier whose measure goes over sets the lean cut's post bit (a choice per tier): the phone's does from the start, the
+Deck's would if a real Deck measures over 0.15 ms.
+
+**The anchor** is 0.27.1's fire bench on this desktop (RTX 3070 Ti, Vulkan): 600 premultiplied fast unlit cards cost
+0.184 ms for 10.8 M fragments at v2's 4K High, about **17 ps a fragment**, most of it the blend into the RGBA16F target.
+The soft fade's extra read and matrix didn't show beside that blend.
+
+**The cards** (v2's answer 2): at v2's camera a cell is 76.8 render pixels at 4K High's 1440p. A comet's body card
+covers P = 5,600 (kinetic) to 8,700 (fire) render pixels, about 6,000 on average, and the core card it folds in another
+28 % of that. In a crowd (any scene with 1,500 cards) the crowd factor shortens the tails to 0.6: P about 2,000-3,100.
+So the two scenes: **1,500 cards at P = 2,000** (the crowd) and **300 cards at P = 6,000** (a few hundred full
+cards). The worst card (two frames and the noise tap) does two reads and about 30 ALU more than the fast unlit
+shader: by the published peak rates about 10 ps a fragment on this desktop, assuming none of it hides under the blend.
+Other render sizes scale P by their pixels.
+
+| Where | Render size | 1,500 cards at P = 2,000 | 300 cards at P = 6,000 | Bar |
 | --- | --- | ---: | ---: | ---: |
-| 4K High (this desktop) | 2560 x 1440 | 1.5 M fragments: **+0.015 ms** | 4.5 M: **+0.045 ms** | 0.08 ms |
-| native 4K (this desktop) | 3840 x 2160 | 3.4 M: +0.034 ms | 10.1 M: +0.10 ms | (none given) |
-| the Deck preset (this desktop) | 960 x 600 | 0.23 M: +0.002 ms | 0.70 M: +0.007 ms | 0.03 ms |
-| a real Steam Deck (published peaks: ~1/7 of the texture rate, ~1/13 of the ALU) | 960 x 600 | 0.23 M at ~75 ps: +0.02 ms | 0.70 M: +0.05 ms | 0.03 ms |
-| the phone, lean cut (Adreno 650, v2's Low; ~15 ALU more at ~25 ps) | 1608 x 724 | 0.47 M: about +0.01 ms | 1.4 M: about +0.04 ms | 0.1 ms |
-| the phone, full card | 1608 x 724 | 0.47 M at 100-200 ps: +0.05 to +0.09 ms | 1.4 M: +0.14 to +0.28 ms | 0.1 ms |
+| 4K High (this desktop) | 2560 x 1440 | 3.0 M fragments: **+0.030 ms** | 1.8 M: **+0.018 ms** | 0.08 ms |
+| native 4K (this desktop) | 3840 x 2160 | 6.8 M: +0.068 ms | 4.1 M: +0.041 ms | (none) |
+| the Deck preset (this desktop) | 960 x 600 | 0.47 M: **+0.005 ms** | 0.28 M: **+0.003 ms** | 0.03 ms |
+| a real Steam Deck (published peaks: ~1/7 of the texture rate, ~1/13 of the ALU: ~75 ps) | 960 x 600 | 0.47 M: **+0.035 ms** | 0.28 M: **+0.021 ms** | 0.15 ms |
+| the phone, lean cut (~15 ALU more at ~25 ps) | 1608 x 724 | 0.95 M: **about +0.024 ms** | 0.57 M: **about +0.014 ms** | 0.1 ms |
+| the phone, full card (100-200 ps, the least certain) | 1608 x 724 | 0.95 M: +0.095 to +0.19 ms | 0.57 M: +0.057 to +0.11 ms | 0.1 ms |
 
-- **Folding the layers pays some of it back.** A shot today is a body card and a core card at 0.45 of its size; the core
-  is about a fifth of the body's area, and its blend (about 17 ps a fragment here) goes with it.
-- **The least certain row is the phone's:** no per-fragment number of the fast unlit shader exists on the Adreno 650.
-  v2's own measure is the better anchor: its 2,000-shot stress at phone lean drew the transparent pass in 0.209 ms
-  in the old look and 0.226 in the style. If the shots' cards are S of that pass, the full FX card adds at most about S
-  (its reads double) less the core layer's share; under 0.1 ms whenever S is. The lean cut adds about nothing (the same
-  reads, a little ALU).
+- **On these estimates every bar holds** with the full card on the desktop (4K High at about 40 % of its bar, the Deck
+  preset at a sixth) and on a real Deck (about a quarter of 0.15 ms), and on the phone with the lean cut (about a
+  quarter of 0.1 ms). The full card on the phone straddles its bar, which is why v2's phone tier sets the cut; the A/B
+  says whether it must.
+- **v2's cross-check:** its 2,000-shot stress cost about +0.17 ms of transparent pass at 4K High over the old needles:
+  about 10 M fragments at 17 ps, about 5,000 render pixels a shot with its core and every fourth floor pool. Its card
+  sizes and the 17 ps anchor agree.
+- **Folding the layers pays some of it back** (not counted against the bars, which compare the same cards): the core
+  card's 28 % of a body card goes, with its blend at about 17 ps a fragment. In the crowd that is about 0.014 ms at 4K
+  High, about half the FX card's estimated extra there.
+- **The phone's row is the least certain:** no per-fragment number of the fast unlit shader exists on the Adreno 650.
+  v2's own measure is the better anchor: its 2,000-shot stress at phone lean drew the transparent pass in 0.209 ms in
+  the old look and 0.226 in the style. If the shots' cards are S of that pass, the full FX card adds at most about S
+  (its reads double) less the core layer's share. The lean cut adds only its ALU (the same reads).
 - **Polar** cards add about 20 ALU more, on the few cards that turn.
-- So on these estimates 4K High and the Deck preset meet the budget for cards up to a few thousand render pixels; a real
-  Deck is tight from P of about 1,700; the phone needs the lean cut unless S is small, which is why v2's phone tier
-  sets it and the A/B decides whether it must.
+- **The VFX gallery's camera** stands at 0.55 of the game's distance, so its cards are 3.3 times the area (P about
+  18,000-30,000): a bench or capture there scales P by (its render pixels a cell / 76.8)^2.
 
 ### The benches
 
-1. **The renderer's frame bench**, new modes beside 0.27.1's fire: `fx-off`; `fx-layers` (v2's style today: per shot a
-   body card and a core card at 0.45 its size, fast unlit, premultiplied); `fx` (one FX card a shot: two frames
-   blended, scrolled noise, erosion with a band); `fx-polar`; `fx-lean` (the post bit). 1,500 cards of v2's comet's size
-   (open question 2), printing their fragments so that a result scales to other sizes. At `4k` (v2's 4K High), the Deck
-   preset and `4k-native`; 90 rounds of 8 frames, the windows interleaved and run twice (the second reversed), under
-   the machine's perf lock; the cost log's `transparent_ms`, each round's difference, its median and a 90 % bootstrap
-   interval, as 0.27.1 did.
+1. **The renderer's frame bench**, new modes beside 0.27.1's fire: `fx-off`; `fx-plain` (the same cards, one a shot,
+   on the fast unlit shader); `fx-layers` (v2's style today: per shot a body card and a core card at 28 % of its area,
+   fast unlit, premultiplied); `fx` (one FX card a shot: two frames blended, the noise scrolled and offset by a w per
+   card, erosion with a band); `fx-polar`; `fx-lean` (the post bit).
+   By default the crowd, **1,500 cards at P = 2,000**; with `+near`, **300 cards at P = 6,000**. The cards are sized
+   from v2's 76.8 render pixels a cell at the `4k` preset, and the bench prints their fragments, so that a result
+   scales to other sizes. At `4k` (v2's 4K High), the Deck preset and `4k-native`; 90 rounds of 8 frames, the windows
+   interleaved and run twice (the second reversed), under the machine's perf lock; the cost log's `transparent_ms`,
+   each round's difference (`fx` - `fx-plain` is the bars' extra, `fx` - `fx-layers` the net against today's look), its
+   median and a 90 % bootstrap interval, as 0.27.1 did.
 2. **v2's `tools/gpu_cost.py`** on its fight and its 2,000-shot stress, the layered style against the FX style, GPU
-   frame and transparent pass medians over 600 frames: at 4K High; on a real Steam Deck; on the phone (Xiaomi 12X,
-   Adreno 650) at phone lean with `BTBH_GPU_SCENE_LEAN_FX=0` and `=1` (the full and the lean card, one build).
+   frame and transparent pass medians over 600 frames: at 4K High and the Deck preset (this desktop); on a real Steam
+   Deck (its bar 0.15 ms; over it, the Deck tier sets the lean bit); on the phone (Xiaomi 12X, Adreno 650) at phone lean
+   with `BTBH_GPU_SCENE_LEAN_FX=0` and `=1` (the full and the lean card, one build).
 3. **The phone's compiles:** an FX pipeline's compile time, full and lean, with 0.27.0's pipeline cache cold and warm;
    and, if the Mac session can, their registers from Qualcomm's compiler (RFC 0022's way).
 
@@ -609,9 +662,10 @@ about 30 ALU more, by the published peak rates about 10 ps a fragment on this de
 
 - **`btbh_gpu_fx_card_test`** (new, CPU, on a header of the FX math as `btbh_gpu_particle.h` is for the lit particle):
   the frame and its blend from z (the wrap at n, a negative z, a NaN, the 1/4096 step, z past 4,096); the ramp's u on
-  texel centres and its row's v; the noise offset in double against float at `surface_time` 36,000 s; the polar mapping
-  and its gradient against finite differences, continuous across the seam; the grid's derivation (columns and count
-  0); every parameter rule and its message; the block's layout and size.
+  texel centres and its row's v; the noise offset in double against float at `surface_time` 36,000 s; custom w's offset
+  (w, frac(1.618 w)) and its NaN, infinity and 0; the polar mapping and its gradient against finite differences,
+  continuous across the seam, with w's offset after it (the gradient unchanged by w); the grid's derivation (columns
+  and count 0); every parameter rule and its message; the block's layout and size.
 - **`btbh_gpu_scene_fx_card_smoke`** (new, GPU; with a `_runs_verify` run; in `check.ps1`'s and `check.sh`'s GPU lists),
   each check against the CPU's reference:
   - the ramp: a known texture and ramp, every blend (premultiplied, additive with and without transparency, straight
@@ -622,6 +676,10 @@ about 30 ALU more, by the published peak rates about 10 ps a fragment on this de
   - the flipbook: a 2 x 2 grid of distinct frames at z = 0, 1.5 and 3.5 (frame 3 into frame 0), a 3-frame loop in a
     2 x 2 grid, a grid in a corner of a larger atlas (`uv_offset`, explicit columns), z NaN and negative;
   - the scroll: the offset at a given `surface_time`, against the CPU's;
+  - custom w: w = 0 to the byte as without it (no noise tap on a batch without scroll or polar); w = 0.25 and 0.7 the
+    noise moved by the CPU's offset, with and without scroll, with polar (after the mapping, before the wrap); two cards
+    on one frame at one threshold with different w eroding apart; the mip the same as at w = 0 (the offset moves no
+    gradient: a still card's pixels against the CPU's shifted reference); a NaN and an infinity as 0;
   - polar: across the seam no line (each pixel against its neighbours within the noise's own gradient), the centre
     without a NaN on any backend;
   - with `SOFT_FADE`: the fade against 0.27.1's curve, and the pixels it leaves whole as without the bit, to the byte;
@@ -631,8 +689,8 @@ about 30 ALU more, by the published peak rates about 10 ps a fragment on this de
     card; the cascades' field the same with the card as without it (never a source);
   - FSR 3: the reactive mask equal to the final alpha times the scale (read back), and `reactive_mode` NONE;
   - every refusal, by present and by prewarm, naming the batch and the field;
-  - the lean cut: its reference (frames snapped, the noise still), a card using nothing it drops within 1/255 of the
-    full card, the bit on a frame without FX cards 0 px, `BTBH_GPU_SCENE_LEAN_FX` both ways;
+  - the lean cut: its reference (frames snapped, the noise still, w ignored), a card using nothing it drops within
+    1/255 of the full card, the bit on a frame without FX cards 0 px, `BTBH_GPU_SCENE_LEAN_FX` both ways;
   - the prewarm: FX templates (full and lean, soft, volumes, temporal), then their frames make 0 pipelines and 0
     shaders; a frame without FX cards makes and opens nothing new;
   - a missing FX file fails the FX card's present, naming it; frames without FX cards are unaffected;
@@ -654,8 +712,9 @@ about 30 ALU more, by the published peak rates about 10 ps a fragment on this de
   unknown) instead of drawing the noise as colour.
 - **Be The Bullet Hell v2:** nothing changes until it opts in. To adopt: bump the pin; its `build_shaders.py` reads
   CMake's list and builds the eight files (all make metallibs: nothing new for `NO_METALLIB`); bake its FX atlases (r a
-  shape, g a noise that tiles over the texture for scrolling cards, a the coverage) and its palette ramp; replace the
-  body and core layers with one FX card; set the post bit on its phone tier; prewarm its FX kinds.
+  shape per cell, g one tiling noise over the whole texture at the cards' aspect, a the coverage) and its palette ramp;
+  replace the body and core layers with one FX card, a w per card; set the post bit on its phone tier (and on the
+  Deck's if a real Deck measures over 0.15 ms); prewarm its FX kinds.
 - **Be The Bullet Hell (v1, Swift):** nothing; the enum's case and the `fx_card` surface are there if it wants them.
 - **CHIMERA, Tyrian3D:** nothing.
 
@@ -672,6 +731,8 @@ about 30 ALU more, by the published peak rates about 10 ps a fragment on this de
 | **The band as a second ramp read** (the hot end) | One read more; moving the coordinate toward 1 does it in one |
 | **The noise tap in the current frame's cell** | The filter reads the neighbouring cell across a cell's edge (a seam in a scrolling or polar noise), and the noise would jump at frame changes. The whole texture's G wraps cleanly |
 | **A noise texture of its own** (the normal texture's field) | Independent tiling and scale, but another binding and texture; v2 put the noise in G. The field stays free on an FX card for a later phase |
+| **Custom w unread** (the request and the draft) | v2's answer 3: crowds of shots and hits start at one threshold and one frame, and the frame alone leaves same-frame cards eroding alike. w now offsets the noise |
+| **A frame offset per instance alone** (z) | The same: cards on one frame read one noise |
 | **The non-polar gradients for polar cards** | Seam-free and about 10 ALU cheaper, but one to two mips off near the rim and aliased at the centre. Kept as the fallback if polar cards cost too much |
 | **The host draws a plain fast unlit card on the lean tier** (v2's first idea, "or else the lean tier draws a plain fast-unlit card with the ramp's body colour") | Rejected by v2's preference (one draw path). Its trade-offs: v2 keeps two draw paths per effect and picks one per tier; the plain card needs colour textures or a second atlas (the FX texture's channels aren't colours), and the body colour a lookup on the CPU; v2 prewarms two kinds per tier; the renderer adds nothing (no files, no pipelines, identity trivial). The renderer-side cut costs four files and a pipeline set, and keeps v2 to one path, one texture and one prewarm per kind |
 | **The lean cut as a uniform switch in the FX files** | No new files, no second set, a tier switch free; but on the Adreno a branch never taken still costs its registers (RFC 0022: 7 ms in a small shader). Worth measuring beside the files in the phone's A/B; the files are the safe default |
@@ -679,34 +740,49 @@ about 30 ALU more, by the published peak rates about 10 ps a fragment on this de
 | **A per-batch lean bit** | flags2's last bit, for what is a frame's choice |
 | **The lean cut with one body colour** (v2's words) | The same two reads as the lean cut with the ramp, and the card loses its hot core. A further cut if the phone shows the ramp read matters |
 | **Refuse skinned and lifted cards** | They cost no file and no pipeline until used; auras on bodies and zones on heightfields are v2's packages B and C |
-| **FX cards as cascade sources** (the source pass drawing the ramp's colour) | A source variant to write and test; v2's floor light is decals. A later phase if v2 asks (open question 4) |
+| **FX cards as cascade sources** (the source pass drawing the ramp's colour) | A source variant to write and test; v2's cards are receivers, its floor light decals and explicit emitters (decision 4) |
 
-## Open questions for v2
+## Decisions (v2, 2026-12-03)
 
-1. **The budget's reading.** Is 0.08 / 0.03 / 0.1 ms the FX card's cost over the same cards drawn with the fast unlit
-   shader (this RFC's reading), or the cards' whole cost? And is the Deck's 0.03 ms on a real Steam Deck or the Deck
-   preset on the desktop? (The estimates differ by about ten times between the two.)
-2. **The cards' size.** How many render pixels does a comet card cover at 4K High at your camera (P above), for the
-   bench?
-3. **Custom w.** Not read in 0.28.0, as you asked. The natural later use is a per-instance offset of the noise, so that
-   a crowd of cards at one threshold doesn't erode alike. Do you want it now?
-4. **The cascades.** FX cards are never a source of the cascades' light. Your unlit cards are sources today unless they
-   set `NO_RC_SOURCE`: is losing their light on desktop streets right (your floor pools are decals)?
-5. **The lean cut keeps the ramp per pixel** (two reads, as the fast unlit shader) rather than one body colour per
-   card. Agreed?
-6. **The noise of scrolling and polar cards** is one tiling image over the whole texture's G; cards that don't scroll
-   keep a noise per frame. Does that suit your atlases?
+v2 accepted the draft's design points first (relayed by the coordinator): among the seven, the slots as this RFC places
+them, a surface variant rather than a flags2 bit, and the refusals of the combinations. On the phone's fallback it
+preferred the renderer-side option, chosen per tier through a post flag, so that it keeps one draw path for FX cards on
+every tier: adopted as `BTBH_GPU_SCENE_POST_LEAN_FX_CARDS`, with the host-drawn plain card under "Alternatives".
 
-## v2's answers so far (2026-12-03, relayed by the coordinator)
+It then answered the six open questions (`D:\btbh-checks\n40-vfx-style\rfc0026-answers.md`, on `78f6b2dc`):
 
-- v2 accepted all seven design points it was asked, among them: the slots as this RFC places them, a surface variant
-  rather than a flags2 bit, and the refusals of the combinations.
-- **The phone's fallback:** v2 prefers the renderer-side option, chosen per tier through a post flag, so that it keeps
-  one draw path for FX cards on every tier. Adopted: `BTBH_GPU_SCENE_POST_LEAN_FX_CARDS` ("The phone's lean cut");
-  the host-drawn plain card is under "Alternatives".
+1. **The budget** is the FX card's extra cost over the same cards on the fast unlit shader, not their whole cost. The
+   Deck's 0.03 ms was the Deck preset on this desktop (RTX 3070 Ti, a 1280 x 800 window): no v2 number so far is from a
+   real Deck. **A real Deck's bar is 0.15 ms extra at the Deck preset's render size;** if it measures over, the Deck
+   tier sets the lean cut's post bit too, a choice per tier. "Cost" is restated against these bars.
+2. **The cards' size** at 4K High (2560 x 1440 rendered): a cell at v2's camera is 76.8 render pixels. A comet's body
+   card covers about 5,600 (kinetic) to 8,700 (fire), about 6,000 on average; the core card it folds in is another
+   28 % of that. In a crowd (any 1,500-card scene) the tails drop to 0.6: P about 2,000-3,100. **Bench at P = 2,000 for
+   1,500 cards and P = 6,000 for a few hundred** ("The benches": 300 with `+near`). v2's cross-check: the 2,000-shot
+   stress cost about +0.17 ms of transparent pass at 4K High, about 10 M fragments at 17 ps, about 5,000 render
+   pixels a shot with its pools. The VFX gallery's camera is at 0.55 of the distance: 3.3 times the area.
+3. **Custom w is read now,** as a per-instance offset of the noise: w not 0 takes the noise tap, moved by
+   (w, frac(1.618 w)) texture widths before the wrap. Crowds of shots and hits start at one threshold, and a frame
+   offset alone leaves same-frame cards eroding alike. As specified here: w = 0 is no offset (and no tap where nothing
+   else asks for one); the offset comes after the polar mapping and before the wrap; it moves no gradient ("Scroll and
+   polar"). The lean cut has no noise tap, so it ignores w.
+4. **Never a cascades source: fine.** v2's unlit cards are receivers, not sources (v2-platform's `rc_role`); no style
+   card is a source; its shots' and gems' light comes from explicit emitters, the street's from decal pools.
+5. **The lean cut keeps the full ramp per pixel: agreed.** It keeps the hot core, the style's first balance rule (only
+   the core nears white).
+6. **One tiling noise in G over the whole texture suits v2:** a tileable noise per family atlas, independent of the
+   shape cells, authored at the cards' aspect (the tails are 2:1); no per-cell noise. The polar mapping on the frame's
+   centre is what rings and sigils need. A noise scale (tiles across a card) is welcome later, not needed for 0.28.0
+   ("Phases").
+
+**The departures from the request,** confirmed: (a) the cover bits and `KEEP_CASCADES_LOOK` ignored on an FX card (its
+cards never take the city's cover; only its weapon beams use `KEEP_CASCADES_LOOK`, and they stay plain fast unlit
+cards); (b) never a cascades source.
+
+No question is open. The implementation starts once 0.27.1 (the soft fade) is on master.
 
 ## Phases
 
-One phase, for 0.28.0. Later, each only if v2 asks: a per-instance noise offset (custom w), FX cards in the particle
-transmittance map, FX cards as cascade sources, a noise texture of its own with a scale, marking eroded pixels in the
-reactive mask.
+One phase, for 0.28.0, after 0.27.1 is on master. Later, each only if v2 asks: a noise scale (tiles of the noise
+across a card; v2 would welcome it, not needed for 0.28.0), FX cards in the particle transmittance map, FX cards as
+cascade sources, a noise texture of its own, marking eroded pixels in the reactive mask.
