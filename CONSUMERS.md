@@ -270,6 +270,13 @@ a feature (its phone runs: the title prewarm 4.9 s without it, 1.45 s with an em
   off; `=1`, `on`, `true` and the like are refused (an error line, the cache off), never taken as a file. Hosts that name
   no file (v1, CHIMERA, Tyrian3D today) see no change at all.
 
+Coming in 0.27.1 (`feature/0.27.1-soft-fade`, not released): the soft fade on the fast unlit shader for v2's fire pass,
+`BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` (`BTBH_GPU_SCENE_HAS_SOFT_FADE`) with the fade's distance in
+`surface_parameters0.x`, on an unlit see-through batch of surface 0: its flames, smoke and dust cards fade where they
+stand in the street instead of cutting a line, and stay on the fast unlit shader (`SOFT_PARTICLE` takes the full scene
+shader, and its batches, v2's soft smoke and CHIMERA's, draw as before). Two new shaders, read from the CMake list; a
+draw without the bit is byte for byte 0.27.0's. What v2 changes: CHANGELOG `### 0.27.1`'s ADOPT block.
+
 Later (0.27.0): the rest of the Android start, the prewarm's 117 pipelines (12-18 s on its Xiaomi; SDL keeps no pipeline
 cache): Round 10 measured a threaded compile and a pipeline cache in SDL (the cache is above). A cheaper anti-aliasing for phones (phone Low
 stays LINEAR meanwhile): Round 9 on `diag/phone-upscale-round9` measured the renderer's own temporal upscale's options
