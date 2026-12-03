@@ -1,13 +1,15 @@
 /* A report's message that names a file by its path, in the smokes (since 0.27.1). A report's message holds 255
  * characters (BTBHGPUSceneReport.message[256] and its siblings: public structs, whose size doesn't change), so in a
  * long build folder (macOS's TMPDIR, /var/folders/<2>/<28>/T/..., or a long worktree name) a message that ends with a
- * path is cut short, and the file's name at its end is the first thing lost. A smoke that checks which file a refusal
- * names checks the path with smoke_message_names: whole, or as much of it as the message kept. */
+ * path is cut short. Since 0.27.1 every refusal that names a shader by its path names the file first, then the path:
+ * a smoke checks which file a refusal names with smoke_message_names, the path whole, or the file's name and as much
+ * of the path as the message kept. */
 #ifndef BTBH_GPU_SMOKE_MESSAGE_H
 #define BTBH_GPU_SMOKE_MESSAGE_H
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 /* The fewest characters of the path a cut message must have kept: every message that ends with a path says what it is
@@ -16,9 +18,15 @@
 #define SMOKE_MESSAGE_PATH_KEPT 32u
 
 /* Whether `message` (a report's, `capacity` bytes) names `path`, or the start of one (a folder and the start of a file
-   name): the message holds it whole; or the message filled its capacity (it was cut) and ends with the path's first
-   characters, at least SMOKE_MESSAGE_PATH_KEPT of them. A message that wasn't cut must hold the whole path. */
+   name: the part after its last '/' or '\\' is taken as the file's name). True when the message holds it whole; or
+   when the message filled its capacity (it was cut), names the file (its name anywhere in the message: a refusal names
+   it before the path) and ends with the path's first characters, at least SMOKE_MESSAGE_PATH_KEPT of them. False for
+   an empty path, and for a message that wasn't cut and doesn't hold the whole path. A cut message without the file's
+   name says so on stderr: it could name any file in the folder. */
 static inline bool smoke_message_names(const char *message, size_t capacity, const char *path) {
+    if (message == NULL || path == NULL || path[0] == '\0') {
+        return false;
+    }
     if (strstr(message, path) != NULL) {
         return true;
     }
@@ -28,6 +36,17 @@ static inline bool smoke_message_names(const char *message, size_t capacity, con
     }
     const size_t path_length = strlen(path);
     if (path_length <= SMOKE_MESSAGE_PATH_KEPT) {
+        return false;
+    }
+    const char *name = path;
+    for (const char *at = path; *at != '\0'; ++at) {
+        if (*at == '/' || *at == '\\') {
+            name = at + 1;
+        }
+    }
+    if (name[0] == '\0' || strstr(message, name) == NULL) {
+        fprintf(stderr, "smoke_message_names: the message was cut before the file's name (%s), so it could name any "
+            "file in its folder: \"%s\"\n", name, message);
         return false;
     }
     for (size_t kept = path_length - 1u < length ? path_length - 1u : length; kept >= SMOKE_MESSAGE_PATH_KEPT;

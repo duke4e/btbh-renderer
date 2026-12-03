@@ -105,11 +105,17 @@ static SDL_GPUShader *btbh_gpu_canvas_load_shader(
     void *bytes = SDL_LoadFile(path, &byte_count);
     if (bytes == NULL || byte_count == 0u) {
         SDL_free(bytes);
-        btbh_gpu_canvas_error(
-            report,
-            BTBH_GPU_INVALID_ARGUMENT,
-            path
-        );
+        /* (Its file name first, then its path, as the scene's refusals since 0.27.1: a report cut at its 255
+           characters still names it.) */
+        const char *name = path;
+        for (const char *at = path; *at != '\0'; ++at) {
+            if (*at == '/' || *at == '\\') {
+                name = at + 1;
+            }
+        }
+        char message[sizeof(report->message)];
+        (void)snprintf(message, sizeof(message), "A shader file, %s, is missing or empty: %s", name, path);
+        btbh_gpu_canvas_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
         return NULL;
     }
     SDL_GPUShaderCreateInfo info;

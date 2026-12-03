@@ -21,38 +21,59 @@ a static inline function (the Swift package's core; the same code). Hosts change
   `btbh_gpu_scene_lean_smoke` (and its `_runs_verify` run) looked for at its end (line 2555). Other smokes asserted a
   file's name or path at the end of such a message too; earlier releases shortened their folders' names instead
   (`lift_old`, `table_old`, `views_old`), which only moved the limit.
-- **The library's messages (decided here): the "is missing" refusals name the file before its path**, as 0.25.0's lean
-  detail messages already did, so that a cut message still names the file for a host too; each check's other refusal
-  (the file is there but stale) follows it. The path stays whole at the end. `btbh_gpu_scene.c` (a helper,
-  `btbh_gpu_scene_shader_file_error`, for the four checks that read one file) and `btbh_gpu_fsr3.c`:
-  - `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: production_model_lean.frag.spv, the lean scene shader, is missing (build
-    the shaders from 0.24.0 or later): <path>` (also `doesn't sample the dig mask`);
-  - `A batch has a height_lift, and its vertex shader, <name>, is missing (...): <path>` (also `doesn't read a
-    heightfield`);
-  - `A lit particle's fragment shader, <name>, is missing (...)` (also `doesn't draw lit particles`);
-  - `A covered or still-ice batch's cover shader, <name>, is missing (...)` (also `doesn't name the cover's block`);
-  - `A particle shadow's map shader, <name>, is missing (...)` (also `doesn't draw the map`);
-  - `FSR3 shader, <name>, is missing: <path>`.
+- **The library's messages (decided here, completed after the review): every refusal that names a shader file by its
+  path names the file first**, as 0.25.0's lean detail messages already did, so that a cut message still names the
+  file for a host too. The path stays whole at the end. One form, `<subject>, <file name>, <problem>: <path>`, through
+  a helper in `btbh_gpu_scene.c` (`btbh_gpu_scene_file_error`), and the same in `btbh_gpu_canvas.c`,
+  `btbh_gpu_radiance_cascades.c` and `btbh_gpu_fsr3.c`:
+  - the files the core picks beside the host's: `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: production_model_lean.frag.spv,
+    the lean scene shader, is missing (build the shaders from 0.24.0 or later): <path>` (also `doesn't sample the dig
+    mask`); `A batch has a height_lift, and its vertex shader, <name>, is missing (...)` (also `doesn't read a
+    heightfield`); `A lit particle's fragment shader, <name>, is missing (...)` (also `doesn't draw lit particles`); `A
+    covered or still-ice batch's cover shader, <name>, is missing (...)` (also `doesn't name the cover's block`); `A
+    particle shadow's map shader, <name>, is missing (...)` (also `doesn't draw the map`); `FSR3 shader, <name>, is
+    missing: <path>`; `The scene views' vertex shader beside the post vertex shader, <name>, is missing (...)`;
+  - a capability a shader lacks: `A batch has dug_by, and a scene shader, <name>, doesn't sample the dig mask (build the
+    shaders from 0.5.0 or later): <path>` (was "the scene shaders don't ... (build them from ...)"), and the same for
+    `world_detail` (0.6.0) and the table (0.8.0); `A batch has a UV rect (INSTANCE_UV_RECT), and its vertex shader,
+    <name>, doesn't read it (...)`; `particle_shadow is set, and a lit particle shader, <name>, doesn't read its map
+    (...)`; `particle_shadow is 2, and a scene shader, <name>, ...`; `radiance_cascades.source_tops is on, and the
+    radiance cascades' trace shader, <name>, doesn't read the sources' tops (...)`; `Scene views need vertex shaders
+    that write the clip distance; a vertex shader, <name>, doesn't (...)`;
+  - a shader that can't be read, which was its path alone: `A shader file, <name>, is missing or empty: <path>` (the
+    scene's shaders and compute shaders, the canvas's, the radiance cascades'); and the scene's two lookup tables
+    beside the shaders (SMAA's, the BRDF's): `A lookup table's file, <name>, is missing or not its size: <path>`.
 
-  Not changed: the refusals of a capability the host's own shader set lacks (`dug_by`'s dig mask, `world_detail`, the
-  table, the UV rect, `particle_shadow`'s reads, the sources' tops, the views' clip distance), which still end with the
-  path, and a shader that can't be loaded, whose message is its path alone (cut only past 255 characters of path).
+  Not changed: the texture array's refusals (`Texture array: layer <n>, <path>, ...`), a texture the host names, whose
+  path comes first after 24 characters.
 - **The smokes hold at any path length:** `Tests/btbh_gpu_smoke_message.h`'s `smoke_message_names(message, capacity,
-  path)` is true when the message holds the path whole or, when the message filled its capacity, ends with the path's
-  first characters (at least 32: every such message says what it is about in fewer than 223). A smoke now checks the
-  file's name where the message puts it first, and the path with the helper: the lean smoke (its three refusals), the
-  height lift smoke (2), the lit particle smoke (8), the cover smoke (its two folders, and the missing shader's text
-  without "cover shader is"), the world detail smoke (4, the texture array's two among them), the prewarm smoke (2),
-  the SSR half smoke, the distortion smoke, the volumes smoke (2), the views smoke (its refusal helper; the clip
-  distance by `old.paths[0]`), the SDF terrain smoke and the RC tops smoke's old-shader run (now given its folder). The
-  font smoke's canvas refusal names a fixed relative path and is unaffected.
+  path)` is true when the message holds the path whole; or when the message filled its capacity (255 characters of
+  256), names the file (the part of `path` after its last separator, anywhere in the message: the refusal names it
+  first) and ends with the path's first characters (at least 32: every such message says what it is about in fewer
+  than 223). So a cut message must name the right file and the folder as far as it kept it; one cut before the file's
+  name fails, saying so on stderr; an empty path fails. A smoke checks the file's name where the message puts it first,
+  and the path with the helper: the lean smoke (its three refusals), the height lift smoke (2), the lit particle smoke
+  (8), the cover smoke (its two folders, and the missing shader's text without "cover shader is"), the world detail
+  smoke (4, the texture array's two among them), the prewarm smoke (2), the SSR half smoke, the distortion smoke, the
+  volumes smoke (2), the views smoke (its refusal helper; the clip distance by `old.paths[0]`), the SDF terrain smoke
+  and the RC tops smoke's old-shader run (now given its folder). The font smoke's canvas refusal names a fixed relative
+  path and is unaffected.
 - **Proof (Windows, Vulkan):** a build folder named for it,
-  `%LOCALAPPDATA%\btbh-wt-0271-mac-long-build-folder-pad-0123`, where the lean refusal is 255 characters as on the Mac. At `441444d8`: 64 of 73 tests pass; the lean smoke fails at
-  line 2555 exactly as on the Mac, and so do the cover, world detail, height lift and lit particle smokes, each with
-  its `_runs_verify` run (9 failures). With the fix: 73 of 73, the refusals cut at 255 and naming the file (`...:
-  production_model_lean.frag.spv, the lean scene shader, is missing (build the shaders from 0.24.0 or later):
+  `%LOCALAPPDATA%\btbh-wt-0271-mac-long-build-folder-pad-0123`, where the lean refusal is 255 characters as on the
+  Mac. At `441444d8`: 64 of 73 tests pass; the lean smoke fails at line 2555 exactly as on the Mac, and so do the
+  cover, world detail, height lift and lit particle smokes, each with its `_runs_verify` run (9 failures). With the
+  fix: 73 of 73, the refusals cut at 255 and naming the file (`...: production_model_lean.frag.spv, the lean scene
+  shader, is missing (build the shaders from 0.24.0 or later):
   C:/Users/.../btbh-wt-0271-mac-long-build-folder-pad-0123/generated/btbh_gpu/shaders/../btb`). `check.ps1` in
   `btbh-wt-0271-mac`: 73/73.
+- **The helper refuses a wrong file (after the review):** the long folder's real cut refusals (10 of them:
+  the lean, lift, lit particle, particle shadow, UV rect and table ones), each checked against its own path and a
+  sibling's in the same folder: every own path named, every sibling refused. A harness of the cases the review raised
+  (built against the helper of `3c1fa634` and the new one): a cut name-first message against a wrong file of its
+  folder, a path-last message cut before the name (against its own file and a wrong one), an empty path, and a path
+  alone cut at 255. The old helper took all six; the new one refuses them, and still takes the right file, a
+  255-character path held whole and a name-first message cut in a 262-character path. A 254-character message (not
+  cut) still has to hold the whole path.
 - **The Mac reruns** `tools/check.sh` in a build folder under its TMPDIR (the one that failed): every smoke, the lean
   smoke and its `_runs_verify` run among them.
 
@@ -63,7 +84,7 @@ a static inline function (the Swift package's core; the same code). Hosts change
   the core across an image boundary, where it doesn't.
 - **Fix (decided here: no export to hosts):** the rule moves to the core's private header
   `Sources/BTBHRendererCore/btbh_handle_generation.h` as a static inline function, which `btbh_renderer_core.c`
-  includes (the core now has no symbol for it at all; the code is the same). A new C target,
+  includes (the core exports no symbol for it; the code is the same). A new C target,
   `BTBHRendererCoreTestSupport` (`Tests/BTBHRendererCoreTestSupport`, in no product, a dependency of
   `BTBHRendererTests` only), compiles the same header into `btbh_renderer_core_test_generation_advance`, which the two
   generation tests call. Nothing a host links exports it. One test more, through the public calls alone: a released
@@ -88,15 +109,22 @@ a static inline function (the Swift package's core; the same code). Hosts change
 
 #### Checks
 On Windows 10 (Vulkan, RTX 3070 Ti):
-- `check.ps1` in `btbh-wt-0271-mac`: 73/73, 117 shaders (SPIR-V and MSL), the public headers C11 and C++17.
-- The long build folder (item 1): 64/73 at `441444d8`, 73/73 with the fix.
-- The Swift suite (GPU tests on, the native build system): 309 tests, 2 skipped, 0 failures.
+- `check.ps1` in `btbh-wt-0271-mac`: 73/73, 117 shaders (SPIR-V and MSL), the public headers C11 and C++17; again
+  after the review's fixes: 73/73, 117 shaders, the headers.
+- The long build folder (item 1): 64/73 at `441444d8`, 73/73 with the fix, and 73/73 after the review's fixes (one
+  run, tests 1-60 and 61-73 apart: it paused while another session held the perf lock), with no "cut before the
+  file's name" line from any smoke.
+- The Swift suite (GPU tests on, the native build system): 309 tests, 2 skipped, 0 failures, before the review's fixes
+  and again after them.
 - clang 19.1.5 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__` (a wrapper that includes `SDL3/SDL.h`
   first), with `-D_CRT_SECURE_NO_WARNINGS -Wno-language-extension-token` for this host's MSVC headers and the scene's
-  `__forceinline` (its `_MSC_VER` branch, which no Apple build takes): `btbh_gpu_scene.c`, `btbh_gpu_fsr3.c`, the twelve
-  changed smokes, `btbh_renderer_core.c` and the test support's file, 32 of 32 clean; MSVC `/W4 /WX` builds the
-  CMake ones.
-- Not run: anything on Metal, and swiftbuild (item 2). Pixel identity wasn't rerun: the GPU core changed only messages.
+  `__forceinline` (its `_MSC_VER` branch, which no Apple build takes), and `-Wno-unused-function` for the canvas's
+  `stb_image_write.h` as before: `btbh_gpu_scene.c`, `btbh_gpu_fsr3.c`, `btbh_gpu_canvas.c`,
+  `btbh_gpu_radiance_cascades.c`, the twelve changed smokes, `btbh_renderer_core.c` and the test support's file, 36 of
+  36 clean; MSVC `/W4 /WX` builds the CMake ones.
+- Pixel identity on `3c1fa634` (the coordinator's): 0 px in all 4 modes, 0 run-verify mismatches; the review's fixes
+  change messages and tests only.
+- Not run: anything on Metal, and swiftbuild (item 2).
 
 The Mac reruns: `tools/check.sh` in a build folder under its TMPDIR, and `swift test` with swiftbuild and with
 `--build-system native` (GPU tests on), where `testRadianceCascadesReuseRegisteredLightForIndirectColor` should pass
