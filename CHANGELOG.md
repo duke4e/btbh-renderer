@@ -992,9 +992,11 @@ and the lit particle's (lit). v2's bar: one depth read a pixel, at most 0.05 ms 
 - **A host without the files** (shaders from before 0.27.1, a build that leaves them out, or a shader folder whose path
   is too long to name them): the flagged batch draws as without the bit, to the byte (its fast unlit pipeline), **with no
   distance pass for it** and nothing else made, and one warning in SDL's log names the file; SDL's error is left as the
-  host set it. Both files are looked for at once, by a scene runtime's first frame (or prewarm) that draws a flagged
-  batch, once per scene runtime (the window's frames, its renders into targets, each kept target view), and never
-  again. A present never fails for it.
+  host set it. Each scene runtime (the window's frames, its renders into targets, each kept target view) looks for
+  both files with its first frame (or prewarm) that draws a flagged batch, and counts its batches again after the look,
+  so that frame runs no distance pass for a batch whose file is missing either; it looks for each file again before it
+  makes a pipeline from it, so a file removed later falls back too (a file found missing stays so for the runtime). A
+  present never fails for it.
 - **Swift:** a surface shader named `soft_fade` (`u_fadeDistance`, default 0.5) gives a material no surface variant and
   the bit (`GPUSceneSurfaceProjection.batchFlags2`), so an unlit see-through material keeps the fast unlit shader and
   fades; `soft_particle` is unchanged. The scene backend writes the batch's `flags2` from it (0 for every other
@@ -1011,32 +1013,35 @@ and the lit particle's (lit). v2's bar: one depth read a pixel, at most 0.05 ms 
 - **Identity against `441444d8`** (the same tooling as 0.27.0's: the eleven image smokes, their images compared pixel by
   pixel against a build of `441444d8`): **0 pixels differ** in all ten runs (plain, shared meshes, runs off, runs
   verify, each also through `present_views`; plain and verify with the cost log and its pass frames): 421 images,
-  19,113,856 px each, every run-verify window 0 mismatches; after the review's fixes the eight runs without the cost
-  log again, 0 px each.
+  19,113,856 px each, every run-verify window 0 mismatches; after each of the two reviews' fixes the eight runs
+  without the cost log again, 0 px each.
 - **Shaders:** `441444d8`'s 354 outputs (117 shaders' SPIR-V, MSL and reflection) byte for byte, `production_model_unlit.frag`
   and its `_volumes` sibling among them; 6 new files. The new reflections: 4 samplers and 3 blocks (`_soft`), 9 and 4
   (`_soft_volumes`); their MSL gives every texture, sampler and buffer its own index (0-3 / 0-8, 0-2 / 0-3).
-- **The smoke** (`btbh_gpu_scene_soft_fade_smoke`, 32 checks; a card of 1 unit standing 0.6 into a floor, a fade of 0.5,
+- **The smoke** (`btbh_gpu_scene_soft_fade_smoke`, 33 checks; a card of 1 unit standing 0.6 into a floor, a fade of 0.5,
   128 x 128): the fade against the CPU's over 200 fading pixels, at most **0.0118** (premultiplied), 0.0079 (additive),
-  0.0121 (additive without transparency), 0.0138 (straight alpha), 0.0109 (multiplied, over a light floor), and with
-  the card's alpha at 0.5: 0.0206 (straight alpha), 0.0146 (additive), 0.0113 (premultiplied); the 1,800 pixels it
-  leaves whole and every pixel off the card the same to the byte as unflagged, each blend. **Lifted** (a heightfield
-  under the card, `production_model_lift.vert`) and **skinned** (`production_animated_model.vert`): 144 fading pixels
-  each, 0.0125, the rest 0 px. **Against the lit particle's fade** (the same card as a `LIT_PARTICLE`, the same `x`): at
-  most 0.0172 flat, **0.0192 with the world bent at 1/30** (`SOFT_PARTICLE`'s 0.0434 there, from the flat position). To
-  the byte as without the bit: `x` 0, a lit particle, a `SOFT_PARTICLE`, a lit see-through card, an opaque unlit card,
-  non-additive cascades, `KEEP_CASCADES_LOOK` under additive cascades with `KEEP_HBAO` (0 px each); additive cascades
-  with `KEEP_HBAO` fade (0.0118). Fog 0.0177; `IN_VOLUMES` 0.0180 and `BEFORE_VOLUMES` 0.0188 (analytic volumes, window
-  frames); two views through `present_views`, a low and a high camera, 0.0112 and 0.0117, each half against its own
-  camera. Over 8 still frames: **the phone TAAU 0.0366**, 0 px elsewhere; **FSR 3 0.1036** (its RCAS sharpens the ramp's
-  ends, as any gradient's), 48 whole pixels and 2 off the card within 2 levels (RCAS's taps). Prewarm: into a target, 13
-  pipelines and 26 shaders, then the renders 0 and 0; the window under FSR 3, its frames after its prewarm 0 and 0.
-  **Without the files** (a copy of the 354 other outputs in a folder of its own, removed after): into a target and in
-  the window's frames with analytic volumes and `IN_VOLUMES`, the flagged card's frames make **0 pipelines and 0
-  shaders** more than the unflagged card's (0.27.1's first cut made the distance pass's pipeline there, 1 and 2, and
-  ran the pass every frame: the check fails on it), draw as unflagged (0 px), and leave the host's SDL error as it was.
-  Runs: two flagged cards in one run and an unflagged one after them, each flagged card's fade counted on its own (160
-  and 200 px, 0 outside their bands), 0 px differ on the unflagged one; its `_runs_verify` run 0 mismatches.
+  0.0121 (additive without transparency), 0.0138 (straight alpha), 0.0109 (multiplied, over a light floor), and with the
+  card's alpha at 0.5: 0.0206 (straight alpha), 0.0146 (additive), 0.0113 (premultiplied); the 1,800 pixels it leaves
+  whole and every pixel off the card the same to the byte as unflagged, each blend. **Lifted** (0.3 by a heightfield,
+  `production_model_lift.vert`) and **skinned** (the fixture's quad at its clip's end, its joint raised:
+  `production_animated_model.vert`), each standing where only its own vertex shader puts it: 144 fading pixels each,
+  0.0125, the rest 0 px (a soft pipeline given `production_model.vert` for the lifted card fails it). **Against the lit
+  particle's fade** (the same card as a `LIT_PARTICLE`, the same `x`): at most 0.0172 flat, **0.0192 with the world bent
+  at 1/30** (`SOFT_PARTICLE`'s 0.0434 there, from the flat position). To the byte as without the bit: `x` 0, a lit
+  particle, a `SOFT_PARTICLE`, a lit see-through card, an opaque unlit card, non-additive cascades, `KEEP_CASCADES_LOOK`
+  under additive cascades with `KEEP_HBAO` (0 px each); additive cascades with `KEEP_HBAO` fade (0.0118). Fog 0.0177;
+  `IN_VOLUMES` 0.0180 and `BEFORE_VOLUMES` 0.0188 (analytic volumes, window frames); two views through `present_views`,
+  a low and a high camera, 0.0112 and 0.0117, each half against its own camera. Over 8 still frames: **the phone TAAU
+  0.0366**, 0 px elsewhere; **FSR 3 0.1036** (its RCAS sharpens the ramp's ends, as any gradient's), 48 whole pixels and
+  2 off the card within 2 levels (RCAS's taps). Prewarm: into a target, 13 pipelines and 26 shaders, then the renders 0
+  and 0; the window under FSR 3, its frames after its prewarm 0 and 0. **Without the files** (a copy of the 354 other
+  outputs in a folder of the run's own, removed after): into a target and in the window's frames with analytic volumes
+  and `IN_VOLUMES`, the flagged card's frames make **0 pipelines and 0 shaders** more than the unflagged card's
+  (0.27.1's first cut made the distance pass's pipeline there, 1 and 2, and ran the pass every frame: the check fails on
+  it), draw as unflagged (0 px), and leave the host's SDL error as it was; with the plain file alone missing, a fresh
+  runtime's first flagged render makes 0 and 0 more too (the fix's first cut made the distance pass's pipeline there
+  once). Runs: two flagged cards in one run and an unflagged one after them, each flagged card's fade counted on its own
+  (160 and 200 px, 0 outside their bands), 0 px differ on the unflagged one; its `_runs_verify` run 0 mismatches.
 - **`tools/check.ps1`: 75 of 75** (`441444d8`'s 73, the smoke and its `_runs_verify` run), **119 shaders**, SPIR-V and
   MSL present, the public headers C11 and C++17.
 - **The Swift suite:** 308 tests, 2 skipped, 0 failures.
@@ -1063,16 +1068,17 @@ windows, its median over the rounds and a 90 % bootstrap interval:
 So the bit's cost is the distance pass where nothing else runs it; the fade itself doesn't show beside the cards' own
 blending (most likely hidden under it: 600 cards at about 3 fragments a render pixel, blended into RGBA16F, against one
 R32F read and a matrix a fragment). At **native 4K** (3840 x 2160 rendered, `4k-native`, 24.1 M card fragments; 30
-rounds, the reversed run alone: the forward one was disturbed) the bit costs **+0.085 ms** [+0.078, +0.097], **about 70 %
-over v2's 0.05 ms bar**: the distance pass is a fixed cost of the render size, 2.25 times 1440p's pixels. On frames that
-already run it (v2's lit smoke) the bit costs about nothing there too (-0.003 ms); a native 4K frame with fire and no
-smoke pays the 0.085 ms. (Measured on `18fb76be`; the review's fixes below change no draw.) **Not slower without the bit:** the same bench source built against
-`441444d8`'s library and this one, two windows (`fire` and the plain city), alternating three times at each preset (30
-rounds each, the cost log): `transparent_ms` 0.1077 / 0.1061 ms (Deck) and 0.2772 / 0.2763 ms (4K), `gpu_ms` 1.213 / 1.202
-and 4.162 / 4.185 (10th percentiles 4.132 / 4.138); the CPU's geometry encode (`BTBH_FRAME_BENCH_CPU=1`, six alternating
-runs a build at the Deck preset) 10th percentiles 0.360 / 0.361 ms with the cards and 0.354 / 0.363 ms without (this
-machine's process-to-process medians move between 0.37 and 0.64 ms with its clocks). Without the bit the GPU runs the
-same shaders, pipelines and bindings; the CPU adds one bit test a batch in the frame's setup and its pipelines' pass.
+rounds, the reversed run alone: the forward one was disturbed) the bit costs **+0.085 ms** [+0.078, +0.097], **about 70
+% over v2's 0.05 ms bar**: the distance pass is a fixed cost of the render size, 2.25 times 1440p's pixels. On frames
+that already run it (v2's lit smoke) the bit costs about nothing there too (-0.003 ms); a native 4K frame with fire and
+no smoke pays the 0.085 ms. (Measured on `18fb76be`; the later fixes change no draw on a frame whose files are there.)
+**Not slower without the bit:** the same bench source built against `441444d8`'s library and this one, two windows
+(`fire` and the plain city), alternating three times at each preset (30 rounds each, the cost log): `transparent_ms`
+0.1077 / 0.1061 ms (Deck) and 0.2772 / 0.2763 ms (4K), `gpu_ms` 1.213 / 1.202 and 4.162 / 4.185 (10th percentiles 4.132
+/ 4.138); the CPU's geometry encode (`BTBH_FRAME_BENCH_CPU=1`, six alternating runs a build at the Deck preset) 10th
+percentiles 0.360 / 0.361 ms with the cards and 0.354 / 0.363 ms without (this machine's process-to-process medians move
+between 0.37 and 0.64 ms with its clocks). Without the bit the GPU runs the same shaders, pipelines and bindings; the
+CPU adds one bit test a batch in the frame's setup and its pipelines' pass.
 
 #### Known
 - **The distance pass is the fade's fixed cost** on a frame where nothing else runs it (no soft or lit particle, no
@@ -1096,9 +1102,10 @@ same shaders, pipelines and bindings; the CPU adds one bit test a batch in the f
   phone TAAU a multiplied card's fading edge is marked up to fully reactive. Its colour is right; no consumer fades a
   multiplied card today.
 - **One file there and the other missing** (a broken install, not a build that leaves both out): a batch with
-  `IN_VOLUMES` counts for the distance pass if either file is there, since which variant it takes is settled later in
-  the frame; on a frame where it takes the missing one the pass runs for nothing. With both missing, or both there,
-  the pass runs exactly when something fades.
+  `IN_VOLUMES` counts for the distance pass if either file is there, since which variant it takes depends on each
+  view's volumes; on a frame where it takes the missing one the pass runs for nothing. A batch without `IN_VOLUMES`
+  counts only with the plain file there, from the runtime's first frame on (the smoke checks it). With both missing, or
+  both there, the pass runs exactly when something fades.
 - **The curve is the lit particle's, not `SOFT_PARTICLE`'s:** where both are used on one effect under a bend (v2's soft
   smoke beside the fire), they differ by a few hundredths at the line (the smoke test: 0.04 at a bend of 1/30).
 

@@ -8,8 +8,9 @@
  * - Each blend (premultiplied, additive with and without transparency, straight alpha, multiplied; straight alpha,
  *   additive and premultiplied again at half alpha): f_got against the CPU's within 0.03 over the fading pixels; every
  *   pixel the fade leaves whole (s - d past x) and every pixel off the card the same to the byte as unflagged.
- * - The other vertex kinds' soft pipelines: a quad standing in the plane z 0, lifted (a flat heightfield) and skinned
- *   (Tests/Fixtures/skinned-quad.gltf at rest), against the CPU's fade over that plane.
+ * - The other vertex kinds' soft pipelines: a quad standing in the plane z 0, lifted 0.3 (a flat heightfield) and
+ *   skinned (Tests/Fixtures/skinned-quad.gltf at its clip's end, its joint raised), against the CPU's fade over that
+ *   plane: only the right vertex shader puts the card there.
  * - The lit particle's curve: a LIT_PARTICLE card with the same fade gives the same share within 0.03 over the fading
  *   pixels, on a flat world and on one bent by world_curvature (where SOFT_PARTICLE's, from the flat position, drifts).
  * - Where the bit does nothing, to the byte as without it: x 0; a lit batch, a SOFT_PARTICLE one and an opaque one with
@@ -24,8 +25,9 @@
  *   pipeline or shader (the soft fade's pipelines and the distance pass's).
  * - A shader directory without production_model_unlit_soft*.frag: the flagged card draws as unflagged, to the byte, the
  *   present succeeds with SDL's error left as the host set it, and its frames make nothing the unflagged card's didn't
- *   (no soft pipeline, no distance pass's), into a target and in the window's frames with volumes and IN_VOLUMES. The
- *   copied folder is removed.
+ *   (no soft pipeline, no distance pass's), into a target and in the window's frames with volumes and IN_VOLUMES; with
+ *   the plain file alone missing, a fresh runtime's first flagged render makes nothing more either. The copied folder
+ *   is the run's own (its runs mode and a tick in its name) and is removed, with an earlier crashed run's of the mode.
  * - Runs: two flagged cards in one batch run (each fading on its own) and an unflagged one of the same material after
  *   them; started with BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_soft_fade_smoke_runs_verify) every continued
  *   draw is checked.
@@ -525,8 +527,9 @@ typedef struct Setup {
 } Setup;
 
 /* The card's shape: a billboard (the custom quad facing the camera), or a quad standing in the plane z 0 facing +z:
-   lifted by a flat heightfield (production_model_lift.vert), or skinned (Tests/Fixtures/skinned-quad.gltf at rest,
-   production_animated_model.vert). */
+   lifted 0.3 by a flat heightfield (production_model_lift.vert), or skinned (Tests/Fixtures/skinned-quad.gltf at the
+   end of its clip, its joint raised 0.5: production_animated_model.vert). Each stands where only its own vertex shader
+   puts it (production_model.vert would draw it 0.3 or 1 lower). */
 enum {
     SHAPE_BILLBOARD = 0,
     SHAPE_LIFTED = 1,
@@ -654,7 +657,8 @@ static BTBHGPUSceneGeometryBatch card_batch(const SmokeWindow *smoke, const Setu
         batch.model = shape_assets.skinned;
         batch.animation_library = shape_assets.animation;
         batch.animation_index = 0u;
-        batch.animation_time = 0.0f;
+        /* (The clip "bob" ends with the joint at +0.5: away from the rest pose, which skinning would leave alone.) */
+        batch.animation_time = 1.0f;
     }
     return batch;
 }
@@ -726,10 +730,11 @@ static void build_scene(const SmokeWindow *smoke, const Setup *setup, Card card,
     scene->batches[scene->batch_count++] = floor;
     if (card != CARD_NONE) {
         BTBHGPUSceneGeometryBatch batch = card_batch(smoke, setup, card);
-        /* (The skinned quad spans x -0.5 to 0.5 and y 0 to 1: doubled and lowered, the same x and y -0.9 to 1.1.) */
+        /* (The skinned quad spans x -0.5 to 0.5 and y 0.5 to 1.5 at the clip's end: doubled and lowered, the same x and
+           y -0.9 to 1.1. The lifted quad is lowered by the lift's 0.3: y -1 to 1, as the billboard.) */
         batch.first_instance = setup->shape == SHAPE_SKINNED
-            ? add_instance(scene, card_x, -0.9f, 0.0f, 2.0f)
-            : add_instance(scene, card_x, 0.0f, 0.0f, 1.0f);
+            ? add_instance(scene, card_x, -1.9f, 0.0f, 2.0f)
+            : add_instance(scene, card_x, setup->shape == SHAPE_LIFTED ? -0.3f : 0.0f, 0.0f, 1.0f);
         scene->batches[scene->batch_count++] = batch;
     }
 }
@@ -1148,9 +1153,10 @@ static void check_ignored(SmokeWindow *smoke) {
 
 /* ------------------------------------------------------------------------------------------------- shapes */
 
-/* The soft pipelines of the other vertex kinds: a quad standing in the plane z 0, lifted by a flat heightfield (all 0:
-   production_model_lift.vert, which the lift check reads) and skinned (the fixture's quad at rest), each against the
-   CPU's fade over that plane, whole and off-card pixels to the byte as unflagged. */
+/* The soft pipelines of the other vertex kinds: a quad standing in the plane z 0, lifted by a flat heightfield (all 0,
+   height_offset 0.3: production_model_lift.vert, which the lift check reads) and skinned (the fixture's quad at the end
+   of its clip, its joint raised), each against the CPU's fade over that plane (where only the right vertex shader puts
+   the card: a static one would draw it 0.3 or 1 lower), whole and off-card pixels to the byte as unflagged. */
 #define SHAPE_FIELD 17u
 static void check_shapes(SmokeWindow *smoke) {
     puts("shapes (into a target):");
@@ -1163,6 +1169,8 @@ static void check_shapes(SmokeWindow *smoke) {
     assert(shape_assets.field != NULL);
     memset(&shape_assets.lift, 0, sizeof(shape_assets.lift));
     shape_assets.lift.heightfield = shape_assets.field;
+    /* (Every vertex rises 0.3: the instance stands 0.3 lower, build_scene.) */
+    shape_assets.lift.height_offset = 0.3f;
     /* (A lattice of 0.5 from -4, as the lit particle smoke's; flat, so where it reads changes nothing.) */
     shape_assets.lift.world_to_uv[0] = 1.0f / ((float)SHAPE_FIELD * 0.5f);
     shape_assets.lift.world_to_uv[1] = 1.0f / ((float)SHAPE_FIELD * 0.5f);
@@ -1490,25 +1498,62 @@ typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
     uint32_t copied;
-    char names[512][128];
+    uint32_t failed;  /* files not copied (a path too long, a failed copy): the check fails on any */
 } ShaderCopy;
 
+/* Copies every file of the shader folder but the soft fade's two (no cap on their count; a name that doesn't fit the
+   path, or a copy that fails, is counted and named). */
 static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char *dirname, const char *fname) {
     ShaderCopy *copy = (ShaderCopy *)userdata;
     (void)dirname;
-    if (strncmp(fname, "production_model_unlit_soft", 27) == 0 || copy->copied >= 512u ||
-        strlen(fname) >= sizeof(copy->names[0])) {
+    if (strncmp(fname, "production_model_unlit_soft", 27) == 0) {
         return SDL_ENUM_CONTINUE;
     }
     char from[2300];
     char to[2300];
-    (void)snprintf(from, sizeof(from), "%s/%s", copy->from, fname);
-    (void)snprintf(to, sizeof(to), "%s/%s", copy->to, fname);
-    if (SDL_CopyFile(from, to)) {
-        (void)snprintf(copy->names[copy->copied], sizeof(copy->names[0]), "%s", fname);
-        copy->copied += 1u;
+    const int from_length = snprintf(from, sizeof(from), "%s/%s", copy->from, fname);
+    const int to_length = snprintf(to, sizeof(to), "%s/%s", copy->to, fname);
+    SDL_PathInfo info;
+    if (from_length > 0 && (size_t)from_length < sizeof(from) && SDL_GetPathInfo(from, &info) &&
+        info.type == SDL_PATHTYPE_DIRECTORY) {
+        return SDL_ENUM_CONTINUE;
     }
+    if (from_length <= 0 || (size_t)from_length >= sizeof(from) || to_length <= 0 || (size_t)to_length >= sizeof(to) ||
+        !SDL_CopyFile(from, to)) {
+        fprintf(stderr, "check_missing: could not copy %s/%s into %s\n", copy->from, fname, copy->to);
+        copy->failed += 1u;
+        return SDL_ENUM_CONTINUE;
+    }
+    copy->copied += 1u;
     return SDL_ENUM_CONTINUE;
+}
+
+/* Removes the folder `path` and every file in it, whatever put them there; false (and what is left named) when
+   something stays. *removed: the files removed. */
+static bool remove_folder(const char *path, uint32_t *removed) {
+    *removed = 0u;
+    bool all = true;
+    int listed = 0;
+    char **names = SDL_GlobDirectory(path, NULL, 0, &listed);
+    if (names != NULL) {
+        /* (Deepest first: a subfolder's files before it.) */
+        for (int index = listed - 1; index >= 0; --index) {
+            char file[2300];
+            const int length = snprintf(file, sizeof(file), "%s/%s", path, names[index]);
+            if (length > 0 && (size_t)length < sizeof(file) && SDL_RemovePath(file)) {
+                *removed += 1u;
+            } else {
+                printf("  left behind: %s/%s\n", path, names[index]);
+                all = false;
+            }
+        }
+        SDL_free(names);
+    }
+    if (!SDL_RemovePath(path)) {
+        printf("  left behind: the folder %s\n", path);
+        all = false;
+    }
+    return all;
 }
 
 /* What the window made since `before`: its pipelines and shaders. */
@@ -1524,16 +1569,40 @@ static void expect_nothing_made(const BTBHGPUCreationStats *before, const char *
    them out): a flagged card draws as unflagged, to the byte, and makes nothing an unflagged card doesn't: no soft
    pipeline, and no distance pass (its pipeline is never made, so the pass never runs), from the frame that first looks
    for the files on: into a target, and in the window's frames with volumes set and IN_VOLUMES (both files looked for at
-   once). SDL's error is left as the host set it. The copied folder is removed afterwards. */
+   once). SDL's error is left as the host set it. The copied folder is removed afterwards. The folder is this run's own
+   (the runs mode and a tick in its name: the smoke and its _runs_verify run can run side by side), and an earlier run's
+   of the same mode that a crash left behind is removed first. */
 static void check_missing(BTBHGPUDevice *device) {
     puts("a shader directory without the soft fade's files:");
     static ShaderCopy copy;
     memset(&copy, 0, sizeof(copy));
+    const char *runs = SDL_getenv("BTBH_GPU_SCENE_RUNS");
+    const char *mode = runs == NULL || runs[0] == '\0' ? "plain" : (strcmp(runs, "verify") == 0 ? "verify" : "runs");
+    char parent[1100];
+    (void)snprintf(parent, sizeof(parent), "%s/..", BTBH_GPU_SMOKE_SHADER_DIR);
+    char stale_pattern[128];
+    (void)snprintf(stale_pattern, sizeof(stale_pattern), "btbh_soft_fade_smoke_shaders_%s_*", mode);
+    int stale_count = 0;
+    char **stale = SDL_GlobDirectory(parent, stale_pattern, 0, &stale_count);
+    if (stale != NULL) {
+        for (int index = 0; index < stale_count; ++index) {
+            char stale_path[1400];
+            (void)snprintf(stale_path, sizeof(stale_path), "%s/%s", parent, stale[index]);
+            if (strchr(stale[index], '/') == NULL && strchr(stale[index], '\\') == NULL) {
+                uint32_t stale_removed = 0u;
+                (void)remove_folder(stale_path, &stale_removed);
+                printf("  an earlier run's folder removed: %s (%u files)\n", stale[index], stale_removed);
+            }
+        }
+        SDL_free(stale);
+    }
     (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
-    (void)snprintf(copy.to, sizeof(copy.to), "%s/../btbh_soft_fade_smoke_shaders", BTBH_GPU_SMOKE_SHADER_DIR);
-    (void)SDL_CreateDirectory(copy.to);
+    const int to_length = snprintf(copy.to, sizeof(copy.to), "%s/btbh_soft_fade_smoke_shaders_%s_%llx", parent, mode,
+        (unsigned long long)SDL_GetPerformanceCounter());
+    assert(to_length > 0 && (size_t)to_length < sizeof(copy.to));
+    assert(SDL_CreateDirectory(copy.to));
     assert(SDL_EnumerateDirectory(copy.from, copy_shader_file, &copy));
-    assert(copy.copied > 50u);
+    assert(copy.failed == 0u && copy.copied > 50u);
     ShaderSet old;
     shader_set_in(&old, copy.to);
     SmokeWindow smoke = open_window(device, SIZE, SIZE);
@@ -1623,16 +1692,49 @@ static void check_missing(BTBHGPUDevice *device) {
     free(frames[0]);
     free(frames[1]);
     close_window(&smoke);
-    /* (The copies go, and their folder.) */
-    uint32_t removed = 0u;
-    for (uint32_t index = 0u; index < copy.copied; ++index) {
-        char path[2300];
-        (void)snprintf(path, sizeof(path), "%s/%s", copy.to, copy.names[index]);
-        removed += SDL_RemovePath(path) ? 1u : 0u;
+    /* Only the plain file missing (the volumes one there: a broken install): a fresh window's first flagged render into
+       a target without IN_VOLUMES (the runtime's first look, in that frame) makes nothing more than the unflagged one
+       and draws the same: no distance pass for a batch that can't fade. */
+    {
+        char from[2300];
+        char to[2300];
+        (void)snprintf(from, sizeof(from), "%s/production_model_unlit_soft_volumes.frag%s", copy.from,
+            SMOKE_SHADER_EXTENSION);
+        (void)snprintf(to, sizeof(to), "%s/production_model_unlit_soft_volumes.frag%s", copy.to,
+            SMOKE_SHADER_EXTENSION);
+        assert(SDL_CopyFile(from, to));
     }
-    assert(removed == copy.copied);
-    assert(SDL_RemovePath(copy.to));
-    printf("  the %u copies and their folder removed\n", removed);
+    SmokeWindow half = open_window(device, SIZE, SIZE);
+    for (int which = 0; which < 2; ++which) {
+        Setup setup = setup_default();
+        build_scene(&half, &setup, which == 0 ? CARD_PLAIN : CARD_FLAGGED, default_eye, 1.0f, 0.0f, &scene);
+        if (which == 1) {
+            before = creation_stats();
+        }
+        BTBHGPUSceneReport report;
+        const BTBHGPUResult result = render_with(&half, &old, &scene, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "plain file missing (%d): %s\n", which, report.message);
+        }
+        assert(result == BTBH_GPU_OK);
+        pictures[which] = read_texture(half.window, half.target);
+    }
+    expect_nothing_made(&before, "the plain file alone missing, the first flagged render's after the unflagged one's");
+    const uint32_t half_count = differing(pictures[0], pictures[1], TEXELS);
+    printf("  the plain file alone missing, the flagged card drew as unflagged: %u pixels differ\n", half_count);
+    assert(half_count == 0u);
+    checks += 1;
+    free(pictures[0]);
+    free(pictures[1]);
+    close_window(&half);
+    /* (The copies go, and their folder: whatever is in it. Not a check: what stays is named, and the next run of this
+       mode removes it.) */
+    uint32_t removed = 0u;
+    if (remove_folder(copy.to, &removed)) {
+        printf("  the %u copies and their folder removed\n", removed);
+    } else {
+        printf("  %u of the %u copies removed; the rest left behind (above)\n", removed, copy.copied);
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------- runs */
