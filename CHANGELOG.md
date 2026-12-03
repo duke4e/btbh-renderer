@@ -6,7 +6,52 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.27.1: test fixes from the Mac
+## [0.27.1] — 2026-12-03
+
+0.27.1: a soft fade on the fast unlit pipeline for Be The Bullet Hell v2's fire, and the test fixes the Mac found. One
+batch bit (`BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE`, flags2 bit 6, the fade's distance in `surface_parameters0.x`, on an
+unlit see-through batch of surface 0) and its `HAS_` macro are new; no struct changed; a host that doesn't set the bit
+draws byte for byte as 0.27.0. Shaders: 119 (two new, the soft fade's, with metallibs). The renderer's own refusals that
+name a file by its path now name the file first, so that a message cut at 255 characters still names it (texts only; v2
+matches none of the changed ones). The Swift package's tests link with Swift 6.4's default build system.
+
+The renderer's checks on the merged release (`3b782121`, on 0.27.0): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 75/75,
+the Swift suite 309 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode,
+0 px different, 0 run-verify mismatches, the same through `present_views` with one view. With the patched SDL:
+`check.ps1` 75/75 and identity 0 px with the cache unset, cold and warm (a 15.3 MB file). On the candidate (`ab62b4aa`:
+the last review's nits, one warning's text, a smoke's cleanup and docs) `check.ps1` 75/75 again. Each part had an
+independent review and delta reviews (the soft fade three), all fixed before the release.
+
+Be The Bullet Hell v2 adopted it (its branch `n49-renderer-0271`) and ran the release's guards:
+- The Mac (macOS, Metal, M4 Pro, Swift 6.4.2) on the candidate `ab62b4aa`: `tools/check.sh` 75/75 in macOS's default
+  `TMPDIR` build folder (a fresh Ninja build; the lean smoke and its `_runs_verify` run pass there, which failed on
+  0.27.0's `441444d8`; the two phone upscale smokes skipped on Metal as on 0.27.0); the Swift suite with GPU tests on,
+  309 tests, 0 failures, 1 skipped (`testProductionFileDialogCancellationSmoke`, which needs its own environment), both
+  with Swift 6.4's default build system (it now links) and with `--build-system native`, the radiance cascades test and
+  the handle pool's generation tests passing in both; the soft fade's two metallibs compile (7,771 and 18,251 bytes;
+  nothing new for `NO_METALLIB`), and its smoke and `_runs_verify` run pass on Metal: all 8 blends, the fading pixels at
+  most 0.0230 from the CPU's share, the whole pixels and those off the card 0 different from an unflagged card.
+- Windows (Vulkan, RTX 3070 Ti), v2 at `94d82a142` on the candidate: v2's 1,857 tests, its UI tour's 170 of 170, nothing
+  made after the fire scene's prewarm and no RENDER warning; its 119 shaders, the 117 it shares with 0.27.0 byte for
+  byte the same. The fade off (`BTBH_SOFT_FADE=0`) against v2 on 0.27.0: 0 px stable change in five scenes (fire by day,
+  heat by night, smoke by day, stage 3 by night, dusk on the Deck preset). The fade on: changes only where fire, soot
+  and the VFX style's standing cards meet the scene (4,991 to 35,372 px a scene). The cost log's `transparent_ms`, the
+  fire scene interleaved (an upper bound, with the dust's fade on): native 4K +0.050 ms with the lit smoke and +0.031
+  without (v2's bar 0.05 ms); 4K High (a 2560x1440 render) and the Deck preset about 0 (-0.002 to +0.002), the jets'
+  heat shimmer (a refraction) already running the distance pass; a fight without fire at native 4K +0.040, about 0.027
+  of it the dust's.
+- Xiaomi 12X (Android, Adreno 650; the lean tier, the GPU capped at 490 MHz, 37.1-38.6 °C), v2 at `94d82a142`: the
+  shipped game (the lit smoke on), 6 runs each interleaved, the fade on against `BTBH_SOFT_FADE=0`: `transparent_ms`
+  3.71 against 3.65 ms raw (+0.06, the clock wandering about 10 % between runs), -0.02 ± 0.04 ms normalised by `post_ms`
+  (which the fade doesn't touch): under v2's 0.1 ms phone bar, so its lean tier keeps the fade. The frame 60.7-65.0 ms
+  either way. With the lit smoke off (a dev switch the game never ships) +0.30 ms normalised: the distance pass there
+  runs for the fade alone. The prewarm makes the soft pipelines; no graphics pipeline made after the first frame in any
+  of 16 runs.
+- v2's fades: the flames 0.4 render units, the soot 0.6, the VFX style's standing cards 0.3, the unlit dust off by
+  default (its specks would start the distance pass in nearly every fight; `BTBH_SOFT_FADE=dust=0.3` turns it on); the
+  bit only on see-through unlit draws of surface 0, and a fade of 0 adds nothing to its run and order keys.
+
+### Test fixes from the Mac
 
 On `feature/0.27.1-mac-tests` (from `441444d8`, the 0.27.0 candidate): three test failures the Mac found (macOS,
 Metal, Xcode 27.2, Swift 6.4.2). None is a regression: 0.26.0 fails them the same way. No public struct, call or header
@@ -144,11 +189,10 @@ On Windows 10 (Vulkan, RTX 3070 Ti):
   change messages and tests only.
 - Not run: anything on Metal, and swiftbuild (item 2).
 
-The Mac reruns: `tools/check.sh` in a build folder under its TMPDIR, and `swift test` with swiftbuild and with
-`--build-system native` (GPU tests on), where `testRadianceCascadesReuseRegisteredLightForIndirectColor` should pass
-with its 231.
+The Mac ran them for the release, on the candidate: `tools/check.sh` 75/75 in its default `TMPDIR`, and the Swift suite
+309 tests with 0 failures with swiftbuild and with `--build-system native` (0.27.1's head above).
 
-### 0.27.1: a soft fade on the unlit pipeline
+### A soft fade on the unlit pipeline
 
 On `feature/0.27.1-soft-fade` (from `release/0.27.0`'s `441444d8`, the 0.27.0 candidate), for Be The Bullet Hell v2's
 fire pass: a batch bit that gives the fast unlit shader the lit particle's soft fade. One flags2 bit and one `HAS_`
@@ -341,7 +385,12 @@ CPU adds one bit test a batch in the frame's setup and its pipelines' pass.
 - **The curve is the lit particle's, not `SOFT_PARTICLE`'s:** where both are used on one effect under a bend (v2's soft
   smoke beside the fire), they differ by a few hundredths at the line (the smoke test: 0.04 at a bend of 1/30).
 
-#### Still to run
+#### Run for the release
+
+v2 ran the Mac's checks, the Windows gate and the phone's A/B for the release, and picked its distances; the results are
+in 0.27.1's head above. Untried: iOS (the fire's fade on an iPhone) and a real Steam Deck (v2 measured its Deck preset
+on the desktop).
+
 - **v2, the Deck preset on a real Steam Deck** (its fire pass with the bit, the Deck's frame and the cost log's
   `transparent_ms` with and without it, with and without smoke): this desktop's numbers can't stand for its APU.
 - **v2, the phone (Xiaomi 12X, Adreno 650):** the same A/B; the distance pass is a full-screen R32F write and read on a
