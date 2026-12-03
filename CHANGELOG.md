@@ -6,7 +6,65 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.27.0: the start
+## [0.27.0] — 2026-12-03
+
+0.27.0: Be The Bullet Hell v2's Android start, and a temporal upscale for phones. Three parts: the start (a process-wide
+pool for a load's texture decodes, NEON for stb's JPEGs on arm64, and the canvas's pipelines in the scene prewarm); a
+temporal upscale at the render size for phones (`BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE`); and a Vulkan pipeline cache in a
+file the host names, with an SDL patch the repository carries (`patches/sdl-vk-pipeline-cache.patch`,
+`-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`) until SDL has its own (libsdl-org/SDL#11629). On v2's Xiaomi 12X the bodies step
+goes from 790 ms (0.26.1) to 596 ms, and the title prewarm from 5.0 s to 1.53 s with an empty cache file and 0.13 s with
+a warm one (tap-to-menu 4.1 s and 2.7 s). New: one upscale mode, one struct byte (`BTBHGPUScenePost.taau_flags`, the old
+reserved byte; the struct stays 432 bytes) and its two flags, one prewarm flag (`BTBH_GPU_SCENE_PREWARM_NO_CANVAS`),
+`btbh_gpu_device_create_ex` with `BTBHGPUDeviceOptions` and the cache's status and save calls, and their `HAS_` macros.
+A host that uses none of them renders as before; a window's first prewarm makes 8 more pipelines (the canvas's).
+Shaders: 117 (three new, the phone upscale's; no metallib for them, so on Metal that mode runs as LINEAR).
+
+The renderer's checks on the merged release (`441444d8`, on 0.26.1): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 73/73,
+the Swift suite 308 tests (2 skipped, 0 failures), and identity against 0.16.0's build in four modes: 421 images a mode,
+0 px different, 0 run-verify mismatches, the same through `present_views` with one view; on the candidate before the
+smokes' test-only fixes (`aadc6a8c`) also with the cost log and its pass frames, the SSR half flag,
+`BTBH_GPU_UPLOAD_BATCH=0` and `BTBH_GPU_DECODE_THREADS=0`. With the patched SDL: `check.ps1` 73/73 and identity 0 px
+with the cache unset, cold and warm (a 15.3 MB file). Each part had an independent review and delta reviews, all fixed
+before the release. Under heavy machine load the release check found two smokes timing what they shouldn't (the decode
+pool's and the pipeline cache's; fixed in the tests, the cache's with a test-only clock), and an NVIDIA driver crash
+(`nvoglv64.dll` 32.0.16.2114, on a thread of its own) when one process makes and ends some 40 devices, which the cache
+smoke now avoids by keeping one alive.
+
+Be The Bullet Hell v2 adopted it (its branch `n34-renderer-027`) and ran the release's guards:
+- Xiaomi 12X (Android, Adreno 650; on the charger, 31 °C, the GPU capped at 525 MHz, not rebooted), on the candidate
+  `aadc6a8c` (the smokes' fixes since change no library behaviour): no error line, and no pipeline or shader made after
+  frame 0 in any run. **The start** (no cache file), three cold starts each, alternating: the bodies 587-630 ms with the
+  default 2 decode workers (median 596; Round 11's diagnostic ~606, 0.26.1's 790), 704 ms with
+  `BTBH_GPU_DECODE_THREADS=0`, 596 with 4; the JPEGs through NEON on the calling thread 157-161 ms against Round 11's
+  235.7 on stb's C path; the share cache 72 decodes of 72 distinct images, none twice; frame 0 makes no canvas pipeline,
+  and the prewarm makes 138 in 4.96-5.03 s. **The pipeline cache**, on the patched `libSDL3.so`: empty, the prewarm 1.53
+  s and tap-to-menu 4.1 s, then saved (482,222 bytes, about 1 ms); warm, loaded in 0.9-1.9 ms, the prewarm 0.13 s,
+  tap-to-menu 2.7 s, and not written again (the cold and warm files byte for byte the same); a simulated driver update
+  and a file from another renderer version rejected, then cold and saved again; v2's own file through
+  `btbh_gpu_device_create_ex` the same, its save on going to the background "unchanged". The save at quit is untried
+  (MIUI blocks adb's input).
+- Xiaomi 12X, **the phone upscale** (stage 2 by day, phone Low, render scale 0.5, HBAO and SSR off; LINEAR 33.3 ms in
+  the stage's fast state): the upscale's own passes 3.35-3.39 ms for the largest moving body's silhouette, 2.16-2.22 ms
+  for its boxes, 3.52-3.55 ms for every moving body's silhouette and 2.23-2.28 ms for their boxes, all under v2's 4-5 ms
+  bar. Over LINEAR: the largest body's silhouette +5.0 ms in the fast state and +3.0 in the slow one, its boxes +1.9-2.1
+  ms in the slow one (the frame bar of about 36 ms isn't met in the fast state, where LINEAR is already 33.3). The kaiju
+  solid with no ghost in all four, standing and moving; the glass grid and the far plaza smooth where LINEAR is jagged.
+  The prewarm makes 137 (silhouette) or 134 (boxes) against LINEAR's 128. The 2,000-shot sandbox, the silhouette over
+  LINEAR: the GPU +2.5-3.0 ms, the CPU's rest (the pick with it) about 1 ms at most, within the runs' noise. v2's phones
+  default to the largest body's boxes (`BTBH_GPU_SCENE_TAAU_MOVING_BOXES`).
+- The Mac (Metal; Xcode 27.2, Swift 6.4.2): `check.sh` 73/73 on `441444d8` (in a short build folder: in macOS's long
+  `TMPDIR` a message of 255 characters cuts the file name the lean smoke looks for, a test fix in 0.27.1), the Swift
+  suite 306 of 308 with `--build-system native` (the one failure, a radiance cascades margin, the same on 0.26.0; Swift
+  6.4's default build system can't link the tests, also since before 0.27.0; both fixed in 0.27.1); v2's JPEGs through
+  NEON against stb's C path: 18 files and 1 embedded, 0 differ (`STBI_NEON` stays); v2 to its menu: the bodies in 147
+  ms, the prewarm 177 pipelines in 33.7 ms, nothing made at frame 0.
+- Windows: v2's 1,759 tests, its pixel comparison against 0.26.1 with no difference that holds across runs, and the
+  phone upscale forced on: nothing made after frame 0, the same world, the kaiju solid. v2 leaves the pipeline cache off
+  on Windows (NVIDIA's own disk cache: a 61 ms prewarm, against 55 ms warm and 231 ms cold with the file).
+- Still to run: the iPhone (v2 to its menu), and the NEON check's test binary on the phone (below).
+
+### The start
 
 On `feature/0.27.0-start` (from master's `96d691f8`: v0.26.1 and a CONSUMERS commit), for Be The Bullet Hell v2's
 Android start: the production form of Round 11's diagnostic (`diag/start-bodies-round11`, `fcf50220`) and what its
@@ -261,7 +319,11 @@ checked deterministically instead (above). Test changes only.
 - clang 19, natively and as `__APPLE__`: 22/22 clean; aarch64 and MSVC ARM64 as before, clean. The phone tool's
   POSIX branch (with `_POSIX_C_SOURCE`) is still compiled only on the Mac or the phone: no POSIX toolchain here.
 
-#### Still to run
+#### Run for the release
+
+v2 ran the first two for the release; the results are in 0.27.0's head above. The third, the test binary on the phone,
+is still to run.
+
 - **The phone (v2, Xiaomi 12X):** three cold starts each, alternating, with `BTBH_GPU_LOG_LOADS=1` in every run: the
   defaults; `BTBH_GPU_DECODE_THREADS=0`; `BTBH_GPU_DECODE_THREADS=4`. Record v2's "bodies" and tap-to-menu, the
   `by folder` line (enemies + kaiju + cocoon is the renderer's part of the bodies), the decode lines (how much stays on
@@ -309,7 +371,7 @@ checked deterministically instead (above). Test changes only.
   /WX`, C11, `/O2`; the changed files): clean, the object ARM64 with the NEON branch. Never linked or run (no ARM64
   SDL or machine here).
 
-### 0.27.0: a temporal upscale for phones
+### A temporal upscale for phones
 
 On `feature/0.27.0-phone-taau` (from master's `96d691f8`: v0.26.1 and a CONSUMERS commit), for Be The Bullet Hell v2's
 Xiaomi 12X (Adreno 650): the production form of the diagnostic `diag/phone-upscale-round9` (Rounds 8, 9 and 9b, tip
@@ -342,9 +404,9 @@ default, and a box mode that works with it: the boxes are the only path under 2 
 body on the screen instead of the heaviest draw (below): on v2's kaiju the heaviest draw is one primitive of the body,
 and a group of enemies can outweigh it.
 
-**Still to run on the phone:** this mode's default (the silhouette of the largest moving body: runs 7 and 8 together,
-with another pick) and the boxes of the largest body (Round 9b refused the boxes with one body) were never measured on
-the phone. Their desktop costs are below; a desktop number can't stand for the Adreno's.
+**Measured on the phone for the release** (0.27.0's head above): this mode's default (the silhouette of the largest
+moving body) and the boxes of the largest body (Round 9b refused the boxes with one body). The desktop costs below don't
+stand for the Adreno's.
 
 #### Added
 - **`BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE` (4)**, a `BTBHGPUScenePost.upscale_mode` (`BTBH_GPU_SCENE_HAS_TAAU_PHONE`): a
@@ -623,7 +685,7 @@ pass cost 1.66 ms for v2's army and kaiju.
 - **Not run:** nothing on an Adreno, on Android or on Metal (`tools/check.sh`'s Darwin branch was read, not run); no
   Vulkan validation layers on this machine.
 
-### 0.27.0: a pipeline cache
+### A pipeline cache
 
 On `feature/0.27.0-pipeline-cache` (from `feature/0.27.0-start`'s `053d0f98`), for Be The Bullet Hell v2's Android start:
 the production form of Round 10's diagnostic Vulkan pipeline cache (`diag/start-prewarm-round10`, `e928e11a`; its
@@ -877,7 +939,11 @@ After the release check's failure (`9cd652fa`, `254fa030`; the same machine):
   exit 0, the concurrent saves 449 to 310,996 calls a run, none refused; unpatched: exit 0. clang 19 `-Wall -Wextra
   -Wpedantic -Werror`, natively and as `__APPLE__`: the three files, 6/6 clean.
 
-#### Still to run
+#### Run for the release
+
+v2 ran all three for the release (v2's `build-android.sh` built the patched SDL with the NDK); the results are in
+0.27.0's head above. Untried: the save at quit on the phone (MIUI blocks adb's input), and iOS.
+
 - **The phone (v2, Xiaomi 12X), on the candidate's patched `libSDL3.so`:** the pipeline cache's runs, three of each,
   with `BTBH_GPU_LOG_LAZY_CREATION=1`: **cold** (the file absent: `empty (no file yet: a first start)`, then `saved ...
   (after a prewarm; ... pipelines made ...)`), **warm** (`loaded: ...; the driver's cache holds` about the file's data
