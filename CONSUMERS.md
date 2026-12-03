@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.26.1` (tag `v0.26.1`; BTBH `0a10d668e`, 2026-12-02) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.27.0` (tag `v0.27.0`; BTBH `dcb17a9f2`, 2026-12-03) |
 
 ## Features used
 
@@ -225,12 +225,19 @@ there). The Mac's start: the libraries in 838 ms, 27 submits. v2 loads and prese
 makes the device, which is the only thread whose uploads are batched. `BTBH_GPU_UPLOAD_BATCH=0` brings back 0.26.0's
 calls for this release; `BTBH_GPU_LOG_UPLOADS=1` prints the counts.
 
-Coming in 0.27.0 (`feature/0.27.0-start`, not released; nothing for v2 to change): a model load's images are read and
-decoded on 2 renderer worker threads while its material loop makes the textures on v2's thread (Round 11's design, a
-persistent pool; `BTBH_GPU_DECODE_THREADS=0` brings back 0.26.1's inline decode, 1-8 sets the count); an ORM of one image
-decodes it once (the cocoon); stb_image's NEON JPEG paths on arm64; the scene prewarm makes the canvas's pipelines too
-(what the phone's frame 0 still made for the canvas, 73 ms), as the canvas's shaders sit beside the post shader in v2's
-folder.
+Since 0.27.0 (shaders `shaders-270`, three new files, the phone upscale's: `production_taau_resolve_mask.frag`,
+`production_taau_resolve_boxes.frag` and `production_taau_silhouette.frag`, no metallib for them): the start, a temporal
+upscale for phones and a Vulkan pipeline cache. On its Xiaomi 12X the bodies step takes 596 ms (0.26.1: 790) and the
+title prewarm 1.53 s with an empty cache file and 0.13 s with a warm one (5.0 s before; tap-to-menu 4.1 and 2.7 s); its
+iPhone Air reaches its menu with the bodies in 203 ms and the prewarm in 36.7 ms. v2's gate at `dcb17a9f2` on Windows
+(its workspace's tests, the release build, the UI tour's 166 of 166) ran with `shaders-270` and its unpatched SDL
+3.4.22.
+
+The start (nothing for v2 to change): a model load's images are read and decoded on 2 renderer worker threads while its
+material loop makes the textures on v2's thread (Round 11's design, a persistent pool; `BTBH_GPU_DECODE_THREADS=0`
+brings back 0.26.1's inline decode, 1-8 sets the count); an ORM of one image decodes it once (the cocoon); stb_image's
+NEON JPEG paths on arm64; the scene prewarm makes the canvas's pipelines too (what the phone's frame 0 still made for
+the canvas, 73 ms), as the canvas's shaders sit beside the post shader in v2's folder.
 `BTBH_GPU_LOG_LOADS=1` prints Round 11's `BTBH_GPU_LOAD_TIMES` lines (the same lines: v2's scripts read them), `=2` a line
 a call. Both switches are read once per process (`BTBH_GPU_DECODE_THREADS` at the first model load with material
 textures, `BTBH_GPU_LOG_LOADS` at the first load call): set them before the process loads anything; an Android activity
@@ -239,9 +246,17 @@ the report's `prewarm_created_count` (8, 4 more with an R8 atlas, 8 more with HD
 host that prewarms a window it never draws a canvas on sets `BTBH_GPU_SCENE_PREWARM_NO_CANVAS` in the post's
 `prewarm_flags` (v2 draws one and leaves it 0). The batch load for the bodies is RFC 0025 (draft).
 
-Coming in 0.27.0 (`feature/0.27.0-pipeline-cache`, not released): the Vulkan pipeline cache, Round 10's diagnostic made
-a feature (its phone runs: the title prewarm 4.9 s without it, 1.45 s with an empty one, 0.12 s warm; tap-to-menu 7.7,
-4.3 and 2.9 s). What a host does, in `btbh_gpu.h`'s notes above `BTBHGPUDeviceOptions`:
+The phone upscale (`BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE`, `BTBHGPUScenePost.taau_flags`): every phone tier draws it as the
+largest moving body's boxes (`BTBH_GPU_SCENE_TAAU_MOVING_BOXES`, BTBH `65e4a4ee1`); the Graphics tab's Phone TAA row and
+`BTBH_PHONE_TAAU` pick the other three. On the Xiaomi 12X (stage 2 by day, phone Low at a render scale of 0.5) its
+passes take 2.16-2.22 ms in that mode, the kaiju solid, the glass grid and the far plaza smooth. v2 prewarms with the
+same post. Not on Metal (no metallib for its shaders; the renderer runs the mode as LINEAR there): an iPhone's tiers
+leave it off.
+
+The Vulkan pipeline cache: v2 names a file on Android (`WindowOptions::pipeline_cache`, in its internal files folder;
+`tools/build-android.sh` builds SDL with the patch) and saves it on going to the background and at quit. A desktop names
+none (NVIDIA's own disk cache does as well: a 61 ms prewarm; `tools/stage_prebuilt.py` stages a patched SDL for Windows
+when one is wanted). What a host does, in `btbh_gpu.h`'s notes above `BTBHGPUDeviceOptions`:
 - **Build SDL with `patches/sdl-vk-pipeline-cache.patch`** (a copy of `external/SDL`; the submodule stays unpatched):
   Android through `tools/build-android.sh` (the renderer's report gives v2 its block: the cached `libSDL3.so` is
   stamped with the patch's hash and SDL's commit), a desktop CMake build with `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`. An
@@ -270,16 +285,13 @@ a feature (its phone runs: the title prewarm 4.9 s without it, 1.45 s with an em
   off; `=1`, `on`, `true` and the like are refused (an error line, the cache off), never taken as a file. Hosts that name
   no file (v1, CHIMERA, Tyrian3D today) see no change at all.
 
-Later (0.27.0): the rest of the Android start, the prewarm's 117 pipelines (12-18 s on its Xiaomi; SDL keeps no pipeline
-cache): Round 10 measured a threaded compile and a pipeline cache in SDL (the cache is above). A cheaper anti-aliasing for phones (phone Low
-stays LINEAR meanwhile): Round 9 on `diag/phone-upscale-round9` measured the renderer's own temporal upscale's options
-on its Adreno 650. TAA at the render size costs 3.2 ms but ghosts the walking kaiju; a moving pass's mask keeps it solid
-for about 1.7 ms more, most of it the skinned vertex stage. Round 9b tries the mask at the render size, cheaper masks
-and no output pass. Then skipping the kaiju's spot map when no file samples it, `_lean_unshadowed`'s register gap, the
-bake off the start (a disk cache or a quiet frame), the bodies' texture decode off the start, the ground fog's five
-asks, the compile's margin on a hot phone; 0.28.0: culling (RFC 0024); then multi-draw indirect (RFC 0011 phase 2), the
-frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats
-(RFC 0008 phase 2), and descriptor pools made before the first frames.
+Later (0.27.1): a soft depth fade on the fast unlit pipeline (v2's n32: fire cards that meet the ground without a hard
+line; `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE`, two new shaders), and the test fixes the Mac found (a long build folder,
+Swift 6.4's build system, a radiance cascades margin). Then skipping the kaiju's spot map when no file samples it,
+`_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies
+(RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; 0.28.0: culling (RFC 0024); then
+multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view
+(RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
