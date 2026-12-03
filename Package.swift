@@ -99,9 +99,17 @@ var rendererTargets: [Target] = [
             .unsafeFlags(["-O"], .when(configuration: .debug))
         ]
     ),
+    // The core's private rules for its tests (since 0.27.1): in no product, so nothing it exports reaches a host. The
+    // tests used to call a hidden symbol of the core, which swiftbuild (Swift 6.4's default) can't link.
+    .target(
+        name: "BTBHRendererCoreTestSupport",
+        dependencies: ["BTBHRendererCore"],
+        path: "Tests/BTBHRendererCoreTestSupport",
+        publicHeadersPath: "include"
+    ),
     .testTarget(
         name: "BTBHRendererTests",
-        dependencies: ["BTBHRenderer"],
+        dependencies: ["BTBHRenderer", "BTBHRendererCoreTestSupport"],
         path: "Tests/BTBHRendererTests"
     )
 ]

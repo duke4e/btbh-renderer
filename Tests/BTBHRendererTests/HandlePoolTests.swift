@@ -1,12 +1,9 @@
 import XCTest
 @testable import BTBHRenderer
 import BTBHRendererCore
-
-@_silgen_name("btbh_handle_generation_advance")
-private func btbh_handle_generation_advance(
-    _ generation: UInt32,
-    _ outGeneration: UnsafeMutablePointer<UInt32>
-) -> BTBHHandleResult
+// The core's generation rule, compiled from its private header into a test-only target: the core exports no symbol
+// for it (a hidden one, called through @_silgen_name, didn't link under swiftbuild).
+import BTBHRendererCoreTestSupport
 
 final class HandlePoolTests: XCTestCase {
     func testReleasedSlotChangesGenerationBeforeReuse() throws {
@@ -65,15 +62,28 @@ final class HandlePoolTests: XCTestCase {
         XCTAssertEqual(HandlePoolError(coreResult: BTBH_HANDLE_EXHAUSTED), .exhausted)
     }
 
+    func testCoreReleaseAdvancesTheSlotGenerationByOne() throws {
+        let pool = try XCTUnwrap(btbh_handle_pool_create(1))
+        defer { btbh_handle_pool_destroy(pool) }
+
+        var first: UInt64 = 0
+        XCTAssertEqual(btbh_handle_pool_acquire(pool, &first), BTBH_HANDLE_OK)
+        XCTAssertEqual(btbh_handle_pool_release(pool, first), BTBH_HANDLE_OK)
+        var second: UInt64 = 0
+        XCTAssertEqual(btbh_handle_pool_acquire(pool, &second), BTBH_HANDLE_OK)
+        XCTAssertEqual(UInt32(truncatingIfNeeded: second), UInt32(truncatingIfNeeded: first))
+        XCTAssertEqual(UInt32(second >> 32), UInt32(first >> 32) + 1)
+    }
+
     func testGenerationAdvanceIncrementsOrdinaryValue() {
         var nextGeneration: UInt32 = 0
-        XCTAssertEqual(btbh_handle_generation_advance(41, &nextGeneration), BTBH_HANDLE_OK)
+        XCTAssertEqual(btbh_renderer_core_test_generation_advance(41, &nextGeneration), BTBH_HANDLE_OK)
         XCTAssertEqual(nextGeneration, 42)
     }
 
     func testGenerationAdvanceExhaustsInsteadOfWrapping() {
         var nextGeneration: UInt32 = 0
-        XCTAssertEqual(btbh_handle_generation_advance(UInt32.max, &nextGeneration), BTBH_HANDLE_EXHAUSTED)
+        XCTAssertEqual(btbh_renderer_core_test_generation_advance(UInt32.max, &nextGeneration), BTBH_HANDLE_EXHAUSTED)
         XCTAssertEqual(nextGeneration, 0)
     }
 }
