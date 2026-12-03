@@ -356,6 +356,21 @@ _Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES & (BTBH_GPU_SCENE_BAT
 #error "BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES is defined with the bit"
 #endif
 
+/* 0.27.1: the fast unlit shader's soft fade is flags2 bit 6, the first free one after BEFORE_VOLUMES: the batch keeps its
+   288 bytes and flags2 its byte (bit 7 stays free). */
+_Static_assert(BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE == 64u, "SOFT_FADE is flags2 bit 6");
+_Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE & (BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 | BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES)) == 0, "the bit is its own");
+#if !defined(BTBH_GPU_SCENE_HAS_SOFT_FADE)
+#error "BTBH_GPU_SCENE_HAS_SOFT_FADE is defined with the bit"
+#endif
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes");
+_Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u, "flags2 keeps its byte");
+#endif
+
 /* 0.23.0: the sun's tent through comparison taps is the shadow filter's third value, in the byte that was there. */
 _Static_assert(BTBH_GPU_SCENE_SHADOW_FILTER_TENT == 0 && BTBH_GPU_SCENE_SHADOW_FILTER_SOFT == 1 &&
     BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF == 2 && BTBH_GPU_SCENE_SHADOW_FILTER_COUNT == 3,
@@ -712,6 +727,10 @@ static void check_run_key(void) {
     /* The other flags2 bits still part them. */
     covered1 = plain;
     covered1.flags2 = (uint8_t)(plain.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
+    assert(!btbh_gpu_scene_batch_continues_run(&plain, &covered1, NULL));
+    /* (0.27.1: the soft fade's bit too: a flagged batch draws from its own pipeline and pushes its own block.) */
+    covered1 = plain;
+    covered1.flags2 = (uint8_t)(plain.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE);
     assert(!btbh_gpu_scene_batch_continues_run(&plain, &covered1, NULL));
     printf("run key: the cover bits as the layers make them (a bit whose layer is off continues a run; 0.19.1: so do "
         "the ignored bits of a fast unlit batch, a lit particle and a refracting batch)\n");

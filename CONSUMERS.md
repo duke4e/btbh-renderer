@@ -285,13 +285,21 @@ when one is wanted). What a host does, in `btbh_gpu.h`'s notes above `BTBHGPUDev
   off; `=1`, `on`, `true` and the like are refused (an error line, the cache off), never taken as a file. Hosts that name
   no file (v1, CHIMERA, Tyrian3D today) see no change at all.
 
-Later (0.27.1): a soft depth fade on the fast unlit pipeline (v2's n32: fire cards that meet the ground without a hard
-line; `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE`, two new shaders), and the test fixes the Mac found (a long build folder,
-Swift 6.4's build system, a radiance cascades margin). Then skipping the kaiju's spot map when no file samples it,
-`_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies
-(RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; 0.28.0: culling (RFC 0024); then
-multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view
-(RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
+Coming in 0.27.1 (`release/0.27.1`, not released): the soft fade on the fast unlit shader for v2's fire pass,
+`BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` (`BTBH_GPU_SCENE_HAS_SOFT_FADE`) with the fade's distance in
+`surface_parameters0.x`, on an unlit see-through batch of surface 0: its flames, smoke and dust cards fade where they
+stand in the street instead of cutting a line, and stay on the fast unlit shader (`SOFT_PARTICLE` takes the full scene
+shader, and its batches, v2's soft smoke and CHIMERA's, draw as before). Two new shaders, read from the CMake list; a
+draw without the bit is byte for byte 0.27.0's. What v2 changes: CHANGELOG `### 0.27.1`'s ADOPT block. Also the Mac's
+test fixes (a long build folder, Swift 6.4's build system, a radiance cascades margin): the renderer's own refusals now
+name the file before its path, so a message cut at 255 characters still names it (v2 matches none of the changed texts).
+
+Later (0.28.0): an FX card on the fast unlit pipeline (RFC 0026, accepted by v2: one grey shape coloured along a ramp,
+eaten by noise, in flipbook frames, for its VFX style) and culling (RFC 0024). Then skipping the kaiju's spot map when
+no file samples it, `_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch
+load for the bodies (RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; then multi-draw
+indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014
+phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,

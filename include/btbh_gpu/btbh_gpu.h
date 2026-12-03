@@ -675,7 +675,9 @@ typedef enum BTBHGPUSceneSurfaceVariant {
     BTBH_GPU_SCENE_SURFACE_GLITTER = 5,
     /* A see-through billboard that fades over surface_parameters0.x render units where it meets the opaque scene
      * behind it, instead of cutting a straight edge through it (in the transparent pass; elsewhere, or when the
-     * scene's distance can't be drawn, it draws as NONE). Its other parameters are unused. */
+     * scene's distance can't be drawn, it draws as NONE). Its other parameters are unused. It draws with the full scene
+     * shader; an unlit see-through batch that wants a soft edge on the fast unlit shader instead sets
+     * BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE (since 0.27.1) with surface NONE. */
     BTBH_GPU_SCENE_SURFACE_SOFT_PARTICLE = 6,
     /* A self-lit rim in a tint (parameters0: rgb tint, w rim strength; parameters1.x body glow). */
     BTBH_GPU_SCENE_SURFACE_RIM = 7,
@@ -1681,7 +1683,51 @@ enum {
      * - Runs: the bit isn't in the run key's shared part (it changes nothing a pass binds or pushes); the transparent
      *   pass compares it on a frame that draws the flagged batches apart.
      * - The cost log: the pass is in the transparent group (transparent_ms; with two views each view's part). */
-    BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES = 1u << 5
+    BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES = 1u << 5,
+    /* The soft fade on the fast unlit shader (since 0.27.1, asked for by Be The Bullet Hell v2 for its fire, smoke and
+     * dust cards, which cut a hard line where they stand in the ground or a wall): where the batch draws with the fast
+     * unlit shader (unlit, drawn in the transparent pass, surface variant NONE, no world detail with a texture, no table
+     * with map_layers; without the radiance cascades, or under additive cascades with
+     * BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO and without BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK), it
+     * fades over surface_parameters0.x render units where it meets the opaque scene behind it, the curve
+     * BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE's soft fade draws: f = saturate((s - d) / x), d the fragment's distance from
+     * the view's camera (from its pixel and depth, the world as drawn, bent by world_curvature) and s the opaque scene's
+     * at that pixel (the distance pass's, measured the same way; over the background nothing is behind it, f 1). Before,
+     * a batch that wanted a soft edge had to take SOFT_PARTICLE and with it the full scene shader.
+     * - By the blend: ALPHA, and ADDITIVE with transparency_enabled (both weigh the colour by the alpha), fade the alpha;
+     *   PREMULTIPLIED_ALPHA, and ADDITIVE without transparency_enabled (both add the colour as it is), the colour and
+     *   the alpha; MULTIPLIED takes the colour toward white (c f + 1 - f). Where f is 1 (x or more in front of the
+     *   scene, or over the background) the fragment is as without the bit, to the byte. alpha_cutoff is taken before
+     *   the fade, as without the bit. The reactive mask of FSR 3 and the phone TAAU is taken from the faded alpha: it
+     *   falls with the fade for every blend but MULTIPLIED, whose alpha goes toward 1 with its colour, so a multiplied
+     *   card is marked more reactive (up to fully) where it fades out (its colour is right: the multiplied blend reads
+     *   no source alpha).
+     * - surface_parameters0.x 0 or less: no fade (the pixels as without the bit). The other surface parameters stay
+     *   unused (a batch of surface NONE), and nothing refuses the bit.
+     * - Views (present_views, the target views): each view's own camera and distance. FSR 3 and the phone TAAU: the
+     *   scene's jitter is in the fragment's depth and the distance alike. Fog: as without the bit (the composite fogs
+     *   the pixel at the opaque depth behind it). With BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES on a frame with volumes
+     *   the fade comes first, then the volumes in front of it; with BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES it fades
+     *   in that pass. The scene draws without multisampling, so there is one depth a pixel.
+     * - Elsewhere the bit is silently ignored and the batch draws, and prewarms, as without it: a lit batch, a surface
+     *   variant (SOFT_PARTICLE and LIT_PARTICLE have their own fade), a batch the opaque pass draws, a world detail
+     *   with a texture or a table with map_layers, and under the radiance cascades a batch their scene shader draws.
+     *   The run key compares it, so a flagged batch never continues an unflagged one's run.
+     * - It draws with production_model_unlit_soft.frag (production_model_unlit_soft_volumes.frag with IN_VOLUMES on a
+     *   frame with volumes), beside the host's fast unlit shader, on pipelines of their own, made by the first such
+     *   batch or by a prewarm with one (btbh_gpu_window_scene_prewarm and the other prewarms make them for a batch with
+     *   the bit, and the distance pass's pipeline only for one whose surface_parameters0.x is above 0: prewarm with the
+     *   fade the frames use). A host without the files (shaders from before 0.27.1, a build that leaves them out, or a
+     *   shader folder whose path is too long to name them): the batch draws as without the bit, to the byte, with no
+     *   distance pass for it, and one warning in SDL's log names the file. Each scene runtime (the window's frames, its
+     *   renders into targets, each kept target view) looks for both files with its first such batch, and for each again
+     *   before it makes a pipeline from it (a file removed later falls back too); a file found missing stays so for
+     *   that runtime.
+     * - Cost: one read of the distance a fragment, and on a frame that draws a flagged batch (one the call's
+     *   scene_visibility lets in, with x above 0) the distance pass, one fullscreen pass a view at the render size (a
+     *   depth read and an R32F write a pixel), which soft and lit particles and refraction share: a frame that has one
+     *   of them pays it once. In the cost log both are in transparent_ms. */
+    BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE = 1u << 6
 };
 
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS and BTBHGPUSceneReport.draw_call_count exist (RFC 0016, since
@@ -1692,6 +1738,8 @@ enum {
 #define BTBH_GPU_SCENE_HAS_PREWARM_DROPS_PREPASS 1
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES exists (RFC 0019, since 0.21.1). */
 #define BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES 1
+/* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE exists (since 0.27.1). */
+#define BTBH_GPU_SCENE_HAS_SOFT_FADE 1
 
 /* Defined when BTBHGPUSceneGeometryBatch.flags2 and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK exist (since
    0.12.0). */

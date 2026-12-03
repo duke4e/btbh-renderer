@@ -2804,6 +2804,21 @@ final class GPUWindowProbeTests: XCTestCase {
             GPUSceneSurfaceVariant.softParticle.rawValue,
             UInt32(BTBH_GPU_SCENE_SURFACE_SOFT_PARTICLE.rawValue)
         )
+        XCTAssertEqual(soft.batchFlags2, 0)
+        // 0.27.1: the fast unlit shader's soft fade, no surface variant and the batch bit.
+        let fade = try GPUSceneSurfaceProjection.classify(
+            fragmentPath: "C:/game/Shaders/soft_fade.glsl",
+            parameters: ["u_fadeDistance": .float(0.6)]
+        )
+        XCTAssertEqual(fade.variant, .none)
+        XCTAssertEqual(fade.parameters0, .init(x: 0.6, y: 0, z: 0, w: 0))
+        XCTAssertEqual(fade.batchFlags2, UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE))
+        XCTAssertEqual(fade.batchFlags2, 64)
+        XCTAssertEqual(
+            try GPUSceneSurfaceProjection.classify(fragmentPath: "soft_fade.glsl", parameters: [:]).parameters0.x,
+            0.5
+        )
+        XCTAssertEqual(GPUSceneSurfaceProjection.none.batchFlags2, 0)
         // RFC 0013 (since 0.11.0): lit particles.
         let lit = try GPUSceneSurfaceProjection.classify(
             fragmentPath: "C:/game/Shaders/lit_particle.glsl",

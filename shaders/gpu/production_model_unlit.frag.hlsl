@@ -21,6 +21,19 @@ Texture2D<float4> volume_field1_previous_texture : register(t7, space2);
 SamplerState volume_field1_previous_sampler : register(s7, space2);
 #include "production_volume_in.hlsli"
 #endif
+#if BTBH_SOFT_FADE
+// 0.27.1 (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE: production_model_unlit_soft.frag, and _soft_volumes.frag with the volumes'
+// textures): the opaque scene's distance from the view's camera per pixel (production_scene_distance; 1e6 over the
+// background), after the variant's other textures, read at the pixel through a nearest sampler (a texture only loaded
+// would be reflected as a storage texture), or a fallback never read when the block says the batch doesn't fade.
+#if BTBH_IN_VOLUMES
+Texture2D<float> soft_fade_scene_distance : register(t8, space2);
+SamplerState soft_fade_scene_distance_sampler : register(s8, space2);
+#else
+Texture2D<float> soft_fade_scene_distance : register(t3, space2);
+SamplerState soft_fade_scene_distance_sampler : register(s3, space2);
+#endif
+#endif
 
 #include "production_temporal.hlsli"
 #include "production_dig_mask.hlsli"
@@ -46,9 +59,51 @@ cbuffer DigMask : register(b1, space3)
     float4 dig_mask_scale;
 };
 
+#if BTBH_SOFT_FADE
+// 0.27.1: the flagged batch's block in its view (btbh_gpu_scene.c's BTBHGPUSceneSoftFadeUniforms), after the variant's
+// other blocks (fragment slot 2; 3 after the volumes' VolumeIn).
+#if BTBH_IN_VOLUMES
+cbuffer SoftFade : register(b3, space3)
+#else
+cbuffer SoftFade : register(b2, space3)
+#endif
+{
+    // The view's inverse view-projection as the scene draws it (the distance pass's: FSR 3's jitter in it).
+    float4x4 soft_fade_inverse_view_projection;
+    // xyz the view's camera (the distance pass's), w 0
+    float4 soft_fade_camera;
+    // x, y 1 / the render size; z the fade's distance (surface_parameters0.x); w 1 when the batch fades (the distance
+    // drawn and z above 0), else 0 (nothing read: the fragment as without the bit)
+    float4 soft_fade_pixel;
+    // x how the blend takes the fade: 0 the alpha (ALPHA, ADDITIVE with transparency), 1 the colour and the alpha
+    // (PREMULTIPLIED_ALPHA, ADDITIVE without), 2 the colour toward white (MULTIPLIED); yzw 0
+    uint4 soft_fade_options;
+};
+
+// What the soft fade leaves of the fragment, the lit particle's curve (production_particle_lit.frag): saturate((s - d) /
+// x), d its distance from the camera where its pixel's ray meets its depth (the world as drawn, bent by the curvature)
+// and s the opaque scene's along the same ray, as the distance pass measures it.
+float soft_fade_share(float4 pixel_position)
+{
+    if (soft_fade_pixel.w < 0.5f)
+    {
+        return 1.0f;
+    }
+    const float2 pixel_uv = pixel_position.xy * soft_fade_pixel.xy;
+    const float4 homogeneous = mul(
+        soft_fade_inverse_view_projection,
+        float4(pixel_uv.x * 2.0f - 1.0f, 1.0f - pixel_uv.y * 2.0f, pixel_position.z, 1.0f)
+    );
+    const float camera_distance = length(homogeneous.xyz / homogeneous.w - soft_fade_camera.xyz);
+    const float scene_distance =
+        soft_fade_scene_distance.SampleLevel(soft_fade_scene_distance_sampler, pixel_uv, 0.0f);
+    return saturate((scene_distance - camera_distance) / soft_fade_pixel.z);
+}
+#endif
+
 struct FragmentInput
 {
-#if BTBH_IN_VOLUMES
+#if BTBH_IN_VOLUMES || BTBH_SOFT_FADE
     float4 pixel_position : SV_Position;
 #endif
     [[vk::location(0)]] float4 color : TEXCOORD0;
@@ -99,6 +154,29 @@ FragmentOutput main(FragmentInput input)
     }
     FragmentOutput output;
     output.color = float4(albedo.rgb + emission, albedo.a);
+#if BTBH_SOFT_FADE
+    {
+        // 0.27.1: the soft fade where it meets the scene behind it, by its blend, before the volumes in front of it. A
+        // fragment it leaves whole (x or more in front of the scene, over the background) is as without the bit.
+        const float share = soft_fade_share(input.pixel_position);
+        [branch]
+        if (share < 1.0f)
+        {
+            if (soft_fade_options.x == 0u)
+            {
+                output.color.a *= share;
+            }
+            else if (soft_fade_options.x == 1u)
+            {
+                output.color *= share;
+            }
+            else
+            {
+                output.color = output.color * share + (1.0f - share);
+            }
+        }
+    }
+#endif
 #if BTBH_IN_VOLUMES
     {
         // RFC 0019: the media in front of it at its own depth, by its blend.

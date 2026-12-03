@@ -320,6 +320,25 @@ typedef struct BTBHGPUSceneDistanceUniforms {
     float camera_position[4];
 } BTBHGPUSceneDistanceUniforms;
 
+/* 0.27.1 (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE): production_model_unlit.frag.hlsl's SoftFade block, a flagged batch's in
+   a view (fragment slot 2 in production_model_unlit_soft.frag, 3 in its _volumes sibling): the view's inverse
+   view-projection and camera as the distance pass takes them; 1 / the render size, the fade's distance
+   (surface_parameters0.x) and 1 when the batch fades (the distance drawn and the distance above 0); how its blend takes
+   the fade (BTBH_GPU_SCENE_SOFT_FADE_*). */
+typedef struct BTBHGPUSceneSoftFadeUniforms {
+    float inverse_view_projection[16];
+    float camera_position[4];
+    float pixel[4];
+    uint32_t options[4];
+} BTBHGPUSceneSoftFadeUniforms;
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_soft_fade_uniforms_size, sizeof(BTBHGPUSceneSoftFadeUniforms) == 112u);
+/* How the blend takes the fade (the block's options x): the alpha (straight alpha, and additive with transparency:
+   both weigh the colour by it), the colour and the alpha (premultiplied, additive without transparency: both add the
+   colour as it is), the colour toward white (multiplied). */
+#define BTBH_GPU_SCENE_SOFT_FADE_ALPHA 0u
+#define BTBH_GPU_SCENE_SOFT_FADE_COLOUR 1u
+#define BTBH_GPU_SCENE_SOFT_FADE_TOWARD_WHITE 2u
+
 typedef struct BTBHGPUSceneCompositeUniforms {
     float inverse_view_projection[16];
     float fog_color_density[4];
@@ -541,6 +560,22 @@ typedef struct BTBHGPUSceneVolumePipelines {
         [BTBH_GPU_SCENE_STENCIL_VARIANT_COUNT];
 } BTBHGPUSceneVolumePipelines;
 
+/* 0.27.1: the soft fade's pipelines (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE on a batch the fast unlit shader draws):
+   production_model_unlit_soft.frag's and its _volumes sibling's, [0 static, 1 skinned, 2 lifted][0 plain, 1 with the
+   volumes][1 while the temporal upscaler runs (the reactive mask's target)][blend][depth][transparent][cull][stencil].
+   Only the transparent pass draws them, so they have no auxiliary outputs and no cascades' colour targets: the sets
+   hold the slots model_pipelines' layout would leave empty out (54 KiB of pointers, not its 432). Made by the first such
+   batch, or a prewarm with one, so a host that flags nothing never holds them. */
+typedef SDL_GPUGraphicsPipeline *BTBHGPUSceneSoftFadePipelineSet[2]
+    [BTBH_GPU_SCENE_BLEND_COUNT]
+    [BTBH_GPU_SCENE_DEPTH_COUNT]
+    [BTBH_GPU_SCENE_TRANSPARENCY_COUNT]
+    [BTBH_GPU_SCENE_CULL_COUNT]
+    [BTBH_GPU_SCENE_STENCIL_VARIANT_COUNT];
+typedef struct BTBHGPUSceneSoftFadePipelines {
+    BTBHGPUSceneSoftFadePipelineSet unlit[3][2];
+} BTBHGPUSceneSoftFadePipelines;
+
 /* RFC 0016: the depth prepass's static vertex shaders (btbh_gpu_scene_prepass_kind). */
 #define BTBH_GPU_SCENE_PREPASS_KIND_COUNT 4u
 
@@ -709,6 +744,16 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUSceneLiftPipelines *lift_pipelines;
     BTBHGPUSceneCoverPipelines *cover_pipelines;
     BTBHGPUSceneVolumePipelines *volume_pipelines;
+    /* 0.27.1: NULL until a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that the fast unlit shader draws made them.
+       soft_fade_probed: the soft fade's two files were looked for (both at once, by the first such batch's pipeline:
+       a build makes or leaves out both; each again before a pipeline is made from it); soft_fade_missing, per variant
+       (0 plain, 1 with the volumes): its file isn't there, or its path is too long to name (the batches that would
+       take it draw as without the bit, and run no distance pass for it; a file found missing stays so for the
+       runtime). Said once in SDL's log (soft_fade_said). */
+    BTBHGPUSceneSoftFadePipelines *soft_fade_pipelines;
+    bool soft_fade_probed;
+    bool soft_fade_missing[2];
+    bool soft_fade_said;
     /* RFC 0016: NULL until a flagged batch made them. */
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one. */
@@ -3728,6 +3773,43 @@ static bool btbh_gpu_scene_batches_have_soft_particles(
     return false;
 }
 
+static bool btbh_gpu_scene_batch_soft_fade(
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool radiance_cascades_active,
+    bool cascades_fast_unlit
+);
+
+/* 0.27.1: the fast unlit shader's soft fade reads the scene's distance, so the distance pass runs on frames that draw a
+   batch that fades (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE where it is honoured, surface_parameters0.x above 0, the call's
+   scene_visibility letting it in) and whose file the runtime hasn't found missing: the plain variant's, or for a batch
+   with IN_VOLUMES the volumes' too (which it takes depends on the frame's volumes, settled later; a batch either could
+   draw counts). A runtime that found both missing runs no distance pass for the bit. Before the first look (a runtime's
+   first such frame) every such batch counts: btbh_gpu_scene_soft_fade_recount counts again after it. */
+static bool btbh_gpu_scene_batches_have_soft_fade(
+    const BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    bool radiance_cascades_active,
+    bool cascades_fast_unlit
+) {
+    if (runtime->soft_fade_missing[0] && runtime->soft_fade_missing[1]) {
+        return false;
+    }
+    for (uint32_t index = 0u; index < batch_count; ++index) {
+        const BTBHGPUSceneGeometryBatch *batch = &batches[index];
+        if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u &&
+            batch->surface_parameters0[0] > 0.0f &&
+            (scene_visibility == NULL || scene_visibility[index] != 0u) &&
+            (!runtime->soft_fade_missing[0] ||
+             ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u && !runtime->soft_fade_missing[1])) &&
+            btbh_gpu_scene_batch_soft_fade(batch, radiance_cascades_active, cascades_fast_unlit)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* RFC 0013: lit particles read the scene's distance (their soft fade and their fog's make-up), so the distance pass
    runs on frames that draw one. */
 static bool btbh_gpu_scene_batches_have_lit_particles(
@@ -4163,6 +4245,55 @@ static bool btbh_gpu_scene_batch_keeps_cascades_look(
     return cascades_fast_unlit &&
         (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK) != 0u &&
         btbh_gpu_scene_uses_fast_unlit_pipeline(batch);
+}
+
+/* 0.27.1: BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE where it is honoured: a batch the fast unlit shader draws this frame
+   (btbh_gpu_scene_batch_fast_unlit). Everywhere else the bit is ignored. Such a batch draws with the soft fade's
+   pipeline when its file is there (btbh_gpu_scene_soft_fade_slot holds one), else as without the bit; whether it fades
+   is its block's (the distance drawn, surface_parameters0.x above 0). */
+static bool btbh_gpu_scene_batch_soft_fade(
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool radiance_cascades_active,
+    bool cascades_fast_unlit
+) {
+    return (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u &&
+        btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit);
+}
+
+/* 0.27.1: a soft fade batch's slot in the soft fade's sets (NULL until they are made), by its vertex shader's kind and
+   whether it takes the volumes: the transparent pass's targets (no auxiliary outputs; the reactive mask while the
+   temporal upscaler runs). */
+static SDL_GPUGraphicsPipeline **btbh_gpu_scene_soft_fade_slot(
+    BTBHGPUSceneRuntime *runtime,
+    bool temporal,
+    bool animated,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneStencilVariant stencil_variant,
+    bool volumes
+) {
+    if (runtime->soft_fade_pipelines == NULL) {
+        return NULL;
+    }
+    const uint32_t kind = animated ? 1u : (btbh_gpu_height_lift_active(batch) ? 2u : 0u);
+    return &runtime->soft_fade_pipelines->unlit[kind][volumes ? 1u : 0u][temporal ? 1u : 0u]
+        [(uint32_t)batch->blend_mode][(uint32_t)batch->depth_compare][(uint32_t)batch->transparency_enabled]
+        [(uint32_t)batch->cull_mode][(uint32_t)stencil_variant];
+}
+
+/* 0.27.1: how a soft fade batch's blend takes the fade (production_model_unlit.frag.hlsl's soft_fade_options.x). */
+static uint32_t btbh_gpu_scene_soft_fade_blend(const BTBHGPUSceneGeometryBatch *batch) {
+    switch (batch->blend_mode) {
+    case BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA:
+        return BTBH_GPU_SCENE_SOFT_FADE_COLOUR;
+    case BTBH_GPU_SCENE_BLEND_ADDITIVE:
+        /* (btbh_gpu_scene_resolve_blend_state: with transparency the colour is weighed by the alpha, without it added
+           as it is.) */
+        return batch->transparency_enabled != 0u ? BTBH_GPU_SCENE_SOFT_FADE_ALPHA : BTBH_GPU_SCENE_SOFT_FADE_COLOUR;
+    case BTBH_GPU_SCENE_BLEND_MULTIPLIED:
+        return BTBH_GPU_SCENE_SOFT_FADE_TOWARD_WHITE;
+    default:
+        return BTBH_GPU_SCENE_SOFT_FADE_ALPHA;
+    }
 }
 
 static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *batch);
@@ -5136,6 +5267,176 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         slot,
         report
     );
+}
+
+/* 0.27.1: a soft fade batch's pipeline (btbh_gpu_scene_batch_soft_fade), made where missing: its vertex shader as the
+   fast unlit pipeline's (static, skinned or lifted) and production_model_unlit_soft.frag (its _volumes sibling with
+   `volumes`) beside the fast unlit shader the frame's variant picks, the transparent pass's targets. Its samplers are
+   the fast unlit shader's, then the scene's distance (4; 9 with the volumes'), its blocks the fast unlit shader's, then
+   the fade's (3; 4). *made: the pipeline is there. A missing file isn't an error: the runtime's first look notes both
+   files, and each pipeline made later looks for its own again (soft_fade_missing; a path too long to name counts as
+   missing, said once in SDL's log, SDL's error left as it was), *made stays false, and the caller makes the pipeline
+   the batch has without the bit. */
+static bool btbh_gpu_scene_ensure_soft_fade_pipeline(
+    BTBHGPUWindow *window,
+    const char *vertex_shader_path,
+    const char *animated_vertex_shader_path,
+    const char *fragment_shader_path,
+    const char *unshadowed_fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool temporal,
+    bool radiance_cascades_active,
+    bool shadows_active,
+    bool omni_shadows_active,
+    bool animated,
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool volumes,
+    bool *made,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    *made = false;
+    if (runtime->soft_fade_probed && runtime->soft_fade_missing[volumes ? 1u : 0u]) {
+        return true;
+    }
+    BTBHGPUSceneStencilVariant stencil_variant;
+    if (!btbh_gpu_scene_stencil_variant(batch, &stencil_variant)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Unsupported GPU scene stencil material state");
+        return false;
+    }
+    SDL_GPUGraphicsPipeline **slot =
+        btbh_gpu_scene_soft_fade_slot(runtime, temporal, animated, batch, stencil_variant, volumes);
+    if (slot != NULL && *slot != NULL) {
+        *made = true;
+        return true;
+    }
+    /* The path the fast unlit pipeline is named beside (btbh_gpu_scene_ensure_model_pipeline's: a fast unlit batch
+       never takes a lean file, in a lean frame too), so the soft files are looked for in the fast unlit shader's
+       folder, and a path too long here fails the frame without the bit as well (the same report). */
+    char variant_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_variant_fragment_shader_path(
+            fragment_shader_path,
+            unshadowed_fragment_shader_path,
+            project_format,
+            shadows_active,
+            omni_shadows_active,
+            radiance_cascades_active,
+            false,
+            variant_path,
+            report
+        )) {
+        return false;
+    }
+    const char *extension = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
+    static const char *const soft_names[2] = {
+        "production_model_unlit_soft.frag.%s",
+        "production_model_unlit_soft_volumes.frag.%s",
+    };
+    char soft_paths[2][BTBH_GPU_SCENE_PATH_CAPACITY];
+    bool soft_named[2];
+    for (uint32_t variant = 0u; variant < 2u; ++variant) {
+        char filename[128];
+        (void)snprintf(filename, sizeof(filename), soft_names[variant], extension);
+        soft_named[variant] = btbh_gpu_scene_sibling_path(variant_path, filename, soft_paths[variant]);
+    }
+    /* The runtime's first look takes both files at once (a build makes or leaves out both), so that a runtime that
+       finds them missing runs no distance pass for a batch that would take either
+       (btbh_gpu_scene_batches_have_soft_fade, btbh_gpu_scene_soft_fade_recount); a later pipeline looks for its own
+       file again, so a file gone since (or a frame whose variant names another folder) falls back as a missing one
+       did, rather than fail the frame. Shaders from before 0.27.1, or a build that leaves them out (a Metal build
+       without their metallibs): the batches keep their hard edge. A path too long to name counts as missing. The look
+       may set SDL's error; the host's is put back. */
+    const uint32_t wanted = volumes ? 1u : 0u;
+    BTBHGPUHDRSavedError saved_error;
+    btbh_gpu_hdr_save_error(&saved_error);
+    for (uint32_t variant = 0u; variant < 2u; ++variant) {
+        if (variant == wanted || !runtime->soft_fade_probed) {
+            runtime->soft_fade_missing[variant] =
+                !soft_named[variant] || !SDL_GetPathInfo(soft_paths[variant], NULL);
+        }
+    }
+    btbh_gpu_hdr_restore_error(&saved_error);
+    runtime->soft_fade_probed = true;
+    for (uint32_t variant = 0u; variant < 2u && !runtime->soft_fade_said; ++variant) {
+        if (!runtime->soft_fade_missing[variant]) {
+            continue;
+        }
+        if (soft_named[variant]) {
+            SDL_LogWarn(
+                SDL_LOG_CATEGORY_RENDER,
+                "The soft fade's shader is missing (build the shaders from 0.27.1 or later); batches with "
+                "BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that would take it draw as without it: %s",
+                soft_paths[variant]
+            );
+        } else {
+            SDL_LogWarn(
+                SDL_LOG_CATEGORY_RENDER,
+                "The soft fade's shader can't be named beside this one, its folder's path being too long; batches "
+                "with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that would take it draw as without it: %s",
+                variant_path
+            );
+        }
+        runtime->soft_fade_said = true;
+    }
+    if (runtime->soft_fade_missing[volumes ? 1u : 0u]) {
+        return true;
+    }
+    const char *soft_path = soft_paths[volumes ? 1u : 0u];
+    if (slot == NULL) {
+        /* The first soft fade batch makes the sets. */
+        runtime->soft_fade_pipelines =
+            (BTBHGPUSceneSoftFadePipelines *)calloc(1u, sizeof(BTBHGPUSceneSoftFadePipelines));
+        if (runtime->soft_fade_pipelines == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the soft fade's pipelines");
+            return false;
+        }
+        slot = btbh_gpu_scene_soft_fade_slot(runtime, temporal, animated, batch, stencil_variant, volumes);
+    }
+    /* The fast unlit pipeline's vertex shader: production_model.vert, the skinned one, or production_model_lift.vert
+       beside the first (a fast unlit batch has no table with map_layers). */
+    const bool lifted = !animated && btbh_gpu_height_lift_active(batch);
+    const char *selected_vertex_shader_path = animated ? animated_vertex_shader_path : vertex_shader_path;
+    char lift_vertex_shader_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (lifted) {
+        char lift_filename[128];
+        (void)snprintf(
+            lift_filename,
+            sizeof(lift_filename),
+            "production_model_lift.vert.%s",
+            project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
+        );
+        if (!btbh_gpu_scene_sibling_path(vertex_shader_path, lift_filename, lift_vertex_shader_path)) {
+            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Lifted vertex shader path is too long");
+            return false;
+        }
+        selected_vertex_shader_path = lift_vertex_shader_path;
+        if (!btbh_gpu_scene_check_lift_shader(selected_vertex_shader_path, project_format, report)) {
+            return false;
+        }
+    }
+    if (!btbh_gpu_scene_create_model_pipeline(
+            window,
+            selected_vertex_shader_path,
+            soft_path,
+            project_format,
+            animated,
+            lifted,
+            /* The fast unlit shader's (the albedo, the emission, the dig mask; the volumes' five), then the distance. */
+            volumes ? 9u : 4u,
+            /* The material, the dig mask, (the volumes' block,) the fade's. */
+            volumes ? 4u : 3u,
+            false,
+            temporal,
+            batch,
+            stencil_variant,
+            false,
+            slot,
+            report
+        )) {
+        return false;
+    }
+    *made = true;
+    return true;
 }
 
 static bool btbh_gpu_scene_create_shadow_pipelines(
@@ -6628,7 +6929,8 @@ static bool btbh_gpu_scene_validate_batches(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS |
-                BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES
+                BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES |
+                BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE
             )) == 0u &&
             btbh_gpu_scene_detail_parameters_valid(batch->detail_parameters) &&
             (batch->albedo_texture == NULL ||
@@ -7049,7 +7351,9 @@ static bool btbh_gpu_scene_batch_uses_geometry(
    pass and the cascades' material source draw a flagged batch as any other, and the opaque pass compares it itself, only
    while the prepass runs (btbh_gpu_scene_batch_continues_opaque_run). RFC 0019 (0.21.x): nor is BEFORE_VOLUMES, which
    changes nothing a pass binds or pushes for the batch, only the pass that draws it; the geometry passes compare it
-   while a frame draws the flagged batches apart (btbh_gpu_scene_batch_continues_opaque_run). */
+   while a frame draws the flagged batches apart (btbh_gpu_scene_batch_continues_opaque_run). 0.27.1: SOFT_FADE is
+   compared: a batch that fades draws from its own pipeline and pushes the fade's block. Where the bit is ignored (an
+   opaque or lit batch, a surface variant) it still parts a run of unflagged batches, in every pass (CHANGELOG, Known). */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -7354,6 +7658,14 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_volume_in_fields[] = 
     BTBH_GPU_SCENE_RUN_FIELD(BTBHVolumeInUniforms, analytic),
 };
 
+/* (0.27.1: the soft fade's block, fragment slot 2, or 3 after the volumes'.) */
+static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_soft_fade_fields[] = {
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneSoftFadeUniforms, inverse_view_projection),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneSoftFadeUniforms, camera_position),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneSoftFadeUniforms, pixel),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneSoftFadeUniforms, options),
+};
+
 /* (RFC 0020, 0.18.0: the cover's block, fragment slot 3.) */
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, color_roughness),
@@ -7395,6 +7707,8 @@ static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_cover_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUCoverUniforms", btbh_gpu_scene_run_cover_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_volume_in_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHVolumeInUniforms", btbh_gpu_scene_run_volume_in_fields);
+static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_soft_fade_layout =
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneSoftFadeUniforms", btbh_gpu_scene_run_soft_fade_fields);
 
 #undef BTBH_GPU_SCENE_RUN_LAYOUT
 #undef BTBH_GPU_SCENE_RUN_FIELD
@@ -10824,6 +11138,9 @@ typedef struct BTBHGPUSceneFrameSetup {
     bool soft_particles_active;
     /* RFC 0013: a batch is a lit particle (the distance pass runs). */
     bool lit_particles_active;
+    /* 0.27.1: a batch the call's scene_visibility lets in fades on the fast unlit shader (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE
+       where it is honoured, surface_parameters0.x above 0, its file not found missing): the distance pass runs. */
+    bool soft_fade_active;
     bool refraction_active;
     bool auxiliary_geometry_outputs;
     uint32_t shadow_enabled[3];
@@ -11437,6 +11754,30 @@ static bool btbh_gpu_scene_check_view_shaders(
     return true;
 }
 
+/* 0.27.1: the setup counts the batches that fade before the pipelines' pass looks for the soft fade's files (on a
+   runtime's first such frame or prewarm) or finds one gone (a pipeline made later looks again); after that pass the
+   present and the prewarm count again here, so the views' and the frame's distance pass (their pipelines and the pass)
+   is made and run only for a batch whose file is there, from the first such frame on. Nothing to count again while
+   no file is missing (the frames with both files there pay nothing). */
+static void btbh_gpu_scene_soft_fade_recount(
+    const BTBHGPUSceneRuntime *runtime,
+    BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility
+) {
+    if (setup->soft_fade_active && (runtime->soft_fade_missing[0] || runtime->soft_fade_missing[1])) {
+        setup->soft_fade_active = btbh_gpu_scene_batches_have_soft_fade(
+            runtime,
+            batches,
+            batch_count,
+            scene_visibility,
+            setup->radiance_cascades_active,
+            setup->cascades_fast_unlit
+        );
+    }
+}
+
 /* The clipped screen-space passes' pipelines a clipped frame with these settings draws with, made where missing:
    production_post_view.vert with the SSAO's three (with the SSAO resolve), the HBAO's three, the distance pass's (when
    a batch needs it: a missing one only leaves distance_ready false, as the present's own), the HDR composite's and
@@ -11476,7 +11817,8 @@ static bool btbh_gpu_scene_ensure_view_pipelines(
         {"production_hbao_denoise.frag", SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, one, 1u, false, setup->hbao_active},
         {"production_hbao_resolve.frag", runtime->scene_color_format, one, 6u, true, setup->hbao_active},
         {"production_scene_distance.frag", SDL_GPU_TEXTUREFORMAT_R32_FLOAT, one, 1u, false,
-            setup->soft_particles_active || setup->refraction_active || setup->lit_particles_active},
+            setup->soft_particles_active || setup->refraction_active || setup->lit_particles_active ||
+                setup->soft_fade_active},
         {"production_hdr_composite.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, one, 3u, false,
             setup->hdr_composite_active},
         /* RFC 0021: the half-size reflections' trace (since 0.22.0 with the classes beside it), temporal filter (0.20.0's
@@ -13034,6 +13376,18 @@ static bool btbh_gpu_scene_prepare_frame(
         radiance_cascades_active &&
         post->radiance_cascades.additive != 0u &&
         (post->flags & BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO) != 0u;
+    /* 0.27.1: a batch that fades on the fast unlit shader (the distance pass then runs). */
+    setup->soft_fade_active =
+        batch_count > 0u &&
+        batches != NULL &&
+        btbh_gpu_scene_batches_have_soft_fade(
+            runtime,
+            batches,
+            batch_count,
+            scene_visibility,
+            radiance_cascades_active,
+            setup->cascades_fast_unlit
+        );
     setup->ssr_surface_reflectivity =
         ssr_active &&
         !radiance_cascades_active &&
@@ -13526,6 +13880,35 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 const bool volumes = variant == 2u;
                 if (variant == 0u ? !want_plain : (cover ? !want_cover : !want_volumes)) {
                     continue;
+                }
+                /* 0.27.1: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that the fast unlit shader draws takes the
+                   soft fade's pipeline alone (plain or with the volumes): only the transparent pass draws it. Where
+                   that file is missing, the pipelines it has without the bit, below. */
+                if (!cover &&
+                    btbh_gpu_scene_batch_soft_fade(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit)) {
+                    bool soft_made = false;
+                    if (!btbh_gpu_scene_ensure_soft_fade_pipeline(
+                            window,
+                            vertex_shader_path,
+                            animated_vertex_shader_path,
+                            fragment_shader_path,
+                            unshadowed_fragment_shader_path,
+                            shader_format,
+                            setup->temporal_active,
+                            setup->radiance_cascades_active,
+                            setup->shadows_active,
+                            setup->omni_shadows_active,
+                            animated,
+                            batch,
+                            volumes,
+                            &soft_made,
+                            report
+                        )) {
+                        return false;
+                    }
+                    if (soft_made) {
+                        continue;
+                    }
                 }
                 /* RFC 0019: a present draws an IN_VOLUMES variant only in the transparent pass, which has no auxiliary
                    outputs, so (since 0.19.1) only that pipeline is made for it (0.19.0 also made one with them). */
@@ -15189,9 +15572,10 @@ static bool btbh_gpu_scene_ensure_frame_targets(
     SDL_zero(scene_distance_report);
     /* Refraction reads the distance too: a displaced sample nearer than the refracting surface (a unit in
        front of it) falls back to the undisplaced one. So do lit particles (RFC 0013): their soft fade, and their fog
-       made up for the composite's at the depth behind them. */
+       made up for the composite's at the depth behind them. And (0.27.1) the fast unlit shader's soft fade. */
     *scene_distance_ready =
-        (setup->soft_particles_active || setup->refraction_active || setup->lit_particles_active) &&
+        (setup->soft_particles_active || setup->refraction_active || setup->lit_particles_active ||
+         setup->soft_fade_active) &&
         btbh_gpu_scene_ensure_scene_distance_pipeline(
             window,
             post_vertex_shader_path,
@@ -17775,6 +18159,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         free(bone_offsets);
         return report->result;
     }
+    /* 0.27.1: the soft fade's files as the pipelines' pass found them (the distance pass's pipelines, below). */
+    btbh_gpu_scene_soft_fade_recount(runtime, &setup, batches, batch_count, scene_visibility);
     /* RFC 0014: which maps a second view has of its own, and for a clipped frame its screen-space passes' pipelines and
        those maps (made where missing). */
     bool own_sun = false;
@@ -19438,6 +19824,17 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 &particle_frame
             );
         }
+        /* 0.27.1: the soft fade's block, the view's part (its inverse view-projection and camera, as the distance pass
+           took them, and 1 / the render size); each soft fade batch writes its fade and blend over it and pushes it. */
+        BTBHGPUSceneSoftFadeUniforms soft_fade;
+        SDL_zero(soft_fade);
+        (void)memcpy(soft_fade.inverse_view_projection, view_frame->inverse_view_projection,
+            sizeof(soft_fade.inverse_view_projection));
+        soft_fade.camera_position[0] = views[view_index].position[0];
+        soft_fade.camera_position[1] = views[view_index].position[1];
+        soft_fade.camera_position[2] = views[view_index].position[2];
+        soft_fade.pixel[0] = 1.0f / (float)render_width;
+        soft_fade.pixel[1] = 1.0f / (float)render_height;
         /* RFC 0011: the batch whose state the pass holds (phase 1b; NULL before the first draw and after a skinned
            geometry), and the frame's part of both uniform blocks, filled once a pass (phase 1c; RFC 0014: once a view):
            each batch writes its own fields over it before it pushes them. */
@@ -19734,6 +20131,16 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u &&
                     ((!animated && btbh_gpu_particle_lit(batch)) ||
                      btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit));
+                /* 0.27.1: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that the fast unlit shader draws takes the
+                   soft fade's pipeline (plain or with the volumes, as above), which this frame's pipelines made where
+                   its file is there; without it, the batch draws as without the bit. */
+                SDL_GPUGraphicsPipeline **soft_fade_slot =
+                    transparent_phase &&
+                    btbh_gpu_scene_batch_soft_fade(batch, radiance_cascades_active, cascades_fast_unlit)
+                        ? btbh_gpu_scene_soft_fade_slot(window->scene_runtime, temporal_active, animated, batch,
+                            stencil_variant, batch_volume_variant)
+                        : NULL;
+                const bool batch_soft_fade = soft_fade_slot != NULL && *soft_fade_slot != NULL;
                 /* RFC 0016: a prepassed batch draws with LESS_EQUAL and no depth writes: it shades where the depth its
                    prepass wrote is its own, and leaves that depth as it is. BTBH_DEBUG_PREPASS=2 (the erosion finder):
                    with depth writes, from the ordinary LESS_EQUAL pipeline (a copy of the batch at LESS_EQUAL). Where
@@ -19748,7 +20155,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     erosion_batch = *batch;
                     erosion_batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
                 }
-                SDL_GPUGraphicsPipeline *model_pipeline = prepassed_batch && !erosion_finder
+                SDL_GPUGraphicsPipeline *model_pipeline = batch_soft_fade
+                    ? *soft_fade_slot
+                    : prepassed_batch && !erosion_finder
                     ? *btbh_gpu_scene_prepassed_pipeline_slot(
                         window->scene_runtime,
                         phase_auxiliary_geometry_outputs,
@@ -20103,6 +20512,36 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         /* (Fragment slot 2 held the last table batch's entries: the next one pushes its own again.) */
                         if (!run_check) {
                             pushed_table = NULL;
+                        }
+                    }
+                    if (batch_soft_fade) {
+                        /* 0.27.1: the scene's distance after the fast unlit shader's textures (the volumes' included; a
+                           fallback never read on a frame without it, through the fallback's nearest, clamped sampler),
+                           and the fade's block after its blocks: slot 2, or 3 after the volumes'. */
+                        samplers[bound_sampler_count].texture = scene_distance_ready
+                            ? runtime->scene_distance_texture
+                            : runtime->fallback_texture->texture;
+                        samplers[bound_sampler_count].sampler = runtime->fallback_texture->sampler;
+                        bound_sampler_count += 1u;
+                        soft_fade.pixel[2] = batch->surface_parameters0[0];
+                        soft_fade.pixel[3] = scene_distance_ready && batch->surface_parameters0[0] > 0.0f ? 1.0f : 0.0f;
+                        soft_fade.options[0] = btbh_gpu_scene_soft_fade_blend(batch);
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            batch_volume_variant ? 3u : 2u,
+                            &soft_fade,
+                            (uint32_t)sizeof(soft_fade),
+                            &btbh_gpu_scene_run_soft_fade_layout
+                        );
+                        /* (Slot 2 held the last table batch's entries, slot 3 the cover's block: the next batch that
+                           reads one pushes it again.) */
+                        if (!run_check) {
+                            if (batch_volume_variant) {
+                                cover_pushed = false;
+                            } else {
+                                pushed_table = NULL;
+                            }
                         }
                     }
                     btbh_gpu_scene_run_push_fragment_uniforms(
@@ -21914,6 +22353,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
         free(bone_offsets);
         return report->result;
     }
+    /* 0.27.1: the soft fade's files as the pipelines' pass found them (the distance pass's pipelines, below). */
+    btbh_gpu_scene_soft_fade_recount(window->scene_runtime, &setup, batches, batch_count, NULL);
     if (views_clipped) {
         /* RFC 0014: a clipped frame's shaders, pipelines and the second view's own maps, as the present decides them. */
         bool own_sun = false;
@@ -24567,6 +25008,14 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->volume_pipelines->lit_particle) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        if (window->scene_runtime->soft_fade_pipelines != NULL) {
+            /* 0.27.1: the soft fade's. */
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->soft_fade_pipelines->unlit[0][0][0][0][0][0][0][0],
+                sizeof(window->scene_runtime->soft_fade_pipelines->unlit) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
         if (window->scene_runtime->cover_pipelines != NULL) {
             for (uint32_t kind = 0u; kind < 5u; ++kind) {
                 for (uint32_t shadow_set = 0u; shadow_set < 3u; ++shadow_set) {
@@ -24620,6 +25069,8 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     window->scene_runtime->cover_pipelines = NULL;
     free(window->scene_runtime->volume_pipelines);
     window->scene_runtime->volume_pipelines = NULL;
+    free(window->scene_runtime->soft_fade_pipelines);
+    window->scene_runtime->soft_fade_pipelines = NULL;
     if (window->scene_runtime->fallback_texture != NULL) {
         btbh_gpu_texture_destroy(
             window->scene_runtime->fallback_texture

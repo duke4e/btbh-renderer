@@ -398,6 +398,10 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_taau_resolve_mask.frag|fragment"
         "production_taau_resolve_boxes.frag|fragment"
         "production_taau_silhouette.frag|fragment"
+        # The soft fade on the fast unlit shader (since 0.27.1, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE):
+        # production_model_unlit.frag with BTBH_SOFT_FADE, and with the IN_VOLUMES variant's define too.
+        "production_model_unlit_soft.frag|fragment"
+        "production_model_unlit_soft_volumes.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -457,6 +461,15 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_particle_lit.frag.hlsl"
+            )
+        endif()
+        # 0.27.1: the fast unlit shader's soft fade variant, built from its source with a define (the _volumes one is
+        # taken by the IN_VOLUMES rule below).
+        if(_shader_name STREQUAL "production_model_unlit_soft.frag")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model_unlit.frag.hlsl"
             )
         endif()
         # Vertex shaders built from another's source with a define (RFC 0009's table variant, RFC 0012's lifted ones,
@@ -1992,6 +2005,41 @@ if(BTBH_BUILD_GPU_SPIKE)
             ENVIRONMENT "BTBH_TAAU_SMOKE_COST_LOG=1"
         )
 
+        # The soft fade on the fast unlit shader (since 0.27.1, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE): a card standing
+        # through a floor, flagged and not, read back against the CPU's fade with each blend (also at half alpha), lifted
+        # and skinned, against the lit particle's curve (flat and bent), where the bit does nothing (to the byte), with
+        # fog and volumes, in two views, under FSR 3 and the phone TAAU, prewarmed, without its files (nothing made, no
+        # distance pass), and in runs (hidden windows).
+        add_executable(btbh_gpu_scene_soft_fade_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_soft_fade_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_soft_fade_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_soft_fade_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_soft_fade_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_soft_fade_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_soft_fade_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_soft_fade_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_soft_fade_smoke COMMAND btbh_gpu_scene_soft_fade_smoke)
+        set_tests_properties(btbh_gpu_scene_soft_fade_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke
@@ -2309,7 +2357,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         # 0.10.0 (lifted, light factor, UV rect, flags2, lit particles); the others add tables, dig masks, the
         # cascades' sources with tops, queued mesh updates and the lazy creation log's scenes, and (0.14.0) the lit
         # particle smoke runs of lit particles with RFC 0013 phase 2's particle shadow, interleaved with unflagged ones,
-        # and (0.18.0) the cover smoke runs of covered batches, and (0.20.0) the prepass smoke the depth prepass's runs.
+        # and (0.18.0) the cover smoke runs of covered batches, and (0.20.0) the prepass smoke the depth prepass's runs,
+        # and (0.27.1) the soft fade smoke runs of flagged cards beside an unflagged one.
         # (The height lift and prewarm smokes draw no run.)
         foreach(_verify_smoke
             btbh_gpu_scene_runs_smoke
@@ -2324,6 +2373,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_scene_cover_smoke
             btbh_gpu_scene_prepass_smoke
             btbh_gpu_scene_lean_smoke
+            btbh_gpu_scene_soft_fade_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES
