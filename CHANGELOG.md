@@ -491,6 +491,33 @@ After the delta review's fixes (`70e02f10`; the same machine):
 - clang 19 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`: the three files, 6/6 clean. The patch is
   unchanged (`feac47be...`): `git apply --check` clean on LF and CRLF copies, `patch -p1 --dry-run` clean.
 
+After the release check's failure (`9cd652fa`, `254fa030`; the same machine):
+- **The failure** (the release check's patched build, the machine loaded by other sessions): the smoke stopped at the
+  cold step's "a second window's prewarm within 2 s of the save is not saved". The throttle held as designed: that
+  prewarm ended more than 2 s after the first save, so it saved (`unchanged ... (81 pipelines made since the last load
+  or save)`); the smoke's guard timed only that prewarm, not the frame, the second window and its scene before it. The
+  release check's own binary under a like load: the same line in 1 of 3 runs. Not a library bug.
+- **The fix, in the tests:** a test-only hook, `btbh_gpu_pipeline_cache_test_clock` (the internal header, beside
+  `_test_get_data`), puts a test's clock in place of `SDL_GetTicksNS` for a device's 2 s (the last save's and size
+  look's times, a prewarm's now); unset, as for every host, it is `SDL_GetTicksNS` as before, and durations stay on it.
+  The smoke stops that clock for its steps' devices and the moving cache's, so every "within 2 s" check holds at any
+  speed: the cold step's second window (then exactly one unchanged save), the folder step's and the moving cache's
+  prewarm right after a failed save (the folder step's "2 failed saves" with it), the no-op prewarms' size look (the
+  clock moved on 2.1 s instead of a sleep, and none right after). One check stays on `SDL_GetTicksNS`: 2.1 s after a
+  save, a prewarm that makes nothing asks the size once (more time only makes it surer).
+- **A driver crash under the same loads:** 3 loaded runs died with an access violation on a thread of the NVIDIA
+  driver's own (`nvoglv64.dll` 32.0.16.2114: its worker routine, `+0xa3b690`, called into the DLL's data section
+  through an object already freed; no renderer or SDL frame on that thread), each in the concurrent saves at one
+  device's end and the next one's start. With no other device alive the driver stops 5 such workers at each device's
+  end and starts them with the next, and the smoke makes some 40 devices (a host, one). The smoke's probe device now
+  stays alive to the end (its cache off), which keeps them. With it, 11 runs under 32 busy processes:
+  0 failures (before it, the first such run died).
+- `check.ps1`: 70/70 on the submodule's SDL (151 s) and 70/70 on the patched SDL's short build folder (161 s). The
+  patched smoke: 10 runs unloaded, 16-20 s each, exit 0; 11 runs with 32 busy Python processes (one a logical core,
+  the CPU at 100 %; the sixth's stopped early when a bench took the perf lock, hence the eleventh), 185-465 s each,
+  exit 0, the concurrent saves 449 to 310,996 calls a run, none refused; unpatched: exit 0. clang 19 `-Wall -Wextra
+  -Wpedantic -Werror`, natively and as `__APPLE__`: the three files, 6/6 clean.
+
 #### Still to run
 - **The phone (v2, Xiaomi 12X), on the candidate's patched `libSDL3.so`:** the pipeline cache's runs, three of each,
   with `BTBH_GPU_LOG_LAZY_CREATION=1`: **cold** (the file absent: `empty (no file yet: a first start)`, then `saved ...
