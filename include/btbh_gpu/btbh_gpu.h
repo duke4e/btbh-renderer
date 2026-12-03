@@ -1698,7 +1698,10 @@ enum {
      *   PREMULTIPLIED_ALPHA, and ADDITIVE without transparency_enabled (both add the colour as it is), the colour and
      *   the alpha; MULTIPLIED takes the colour toward white (c f + 1 - f). Where f is 1 (x or more in front of the
      *   scene, or over the background) the fragment is as without the bit, to the byte. alpha_cutoff is taken before
-     *   the fade, as without the bit; FSR 3's reactive mask from the faded alpha.
+     *   the fade, as without the bit. The reactive mask of FSR 3 and the phone TAAU is taken from the faded alpha: it
+     *   falls with the fade for every blend but MULTIPLIED, whose alpha goes toward 1 with its colour, so a multiplied
+     *   card is marked more reactive (up to fully) where it fades out (its colour is right: the multiplied blend reads
+     *   no source alpha).
      * - surface_parameters0.x 0 or less: no fade (the pixels as without the bit). The other surface parameters stay
      *   unused (a batch of surface NONE), and nothing refuses the bit.
      * - Views (present_views, the target views): each view's own camera and distance. FSR 3 and the phone TAAU: the
@@ -1712,10 +1715,12 @@ enum {
      *   The run key compares it, so a flagged batch never continues an unflagged one's run.
      * - It draws with production_model_unlit_soft.frag (production_model_unlit_soft_volumes.frag with IN_VOLUMES on a
      *   frame with volumes), beside the host's fast unlit shader, on pipelines of their own, made by the first such
-     *   batch or by a prewarm with one (btbh_gpu_window_scene_prewarm and the other prewarms make them, and the
-     *   distance pass's, for a batch with the bit). A host without the file (shaders from before 0.27.1, a build that
-     *   leaves it out): the batch draws as without the bit, to the byte, and one warning in SDL's log names the file
-     *   (once for the window's frames, once for its renders into targets); the file isn't looked for again.
+     *   batch or by a prewarm with one (btbh_gpu_window_scene_prewarm and the other prewarms make them for a batch with
+     *   the bit, and the distance pass's pipeline only for one whose surface_parameters0.x is above 0: prewarm with the
+     *   fade the frames use). A host without the files (shaders from before 0.27.1, a build that leaves them out, or a
+     *   shader folder whose path is too long to name them): the batch draws as without the bit, to the byte, with no
+     *   distance pass for it, and one warning in SDL's log names the file; both files are looked for once per scene
+     *   runtime (the window's frames, its renders into targets, each kept target view), and never again.
      * - Cost: one read of the distance a fragment, and on a frame that draws a flagged batch (one the call's
      *   scene_visibility lets in, with x above 0) the distance pass, one fullscreen pass a view at the render size (a
      *   depth read and an R32F write a pixel), which soft and lit particles and refraction share: a frame that has one

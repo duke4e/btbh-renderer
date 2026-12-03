@@ -5,14 +5,16 @@
  * fragment's light linear in its fade, so per pixel the fade shows as f_got = (L_flagged - L_floor) / (L_card - L_floor)
  * in linear light, from three pictures: the floor alone, the card unflagged and the card flagged. The CPU's f is
  * saturate((s - d) / x), d and s the distances along the pixel's ray to the card's plane and to the floor.
- * - Each blend (premultiplied, additive with and without transparency, straight alpha, multiplied): f_got against the
- *   CPU's within 0.03 over the fading pixels; every pixel the fade leaves whole (s - d past x) and every pixel off the
- *   card the same to the byte as unflagged.
+ * - Each blend (premultiplied, additive with and without transparency, straight alpha, multiplied; straight alpha,
+ *   additive and premultiplied again at half alpha): f_got against the CPU's within 0.03 over the fading pixels; every
+ *   pixel the fade leaves whole (s - d past x) and every pixel off the card the same to the byte as unflagged.
+ * - The other vertex kinds' soft pipelines: a quad standing in the plane z 0, lifted (a flat heightfield) and skinned
+ *   (Tests/Fixtures/skinned-quad.gltf at rest), against the CPU's fade over that plane.
  * - The lit particle's curve: a LIT_PARTICLE card with the same fade gives the same share within 0.03 over the fading
  *   pixels, on a flat world and on one bent by world_curvature (where SOFT_PARTICLE's, from the flat position, drifts).
  * - Where the bit does nothing, to the byte as without it: x 0; a lit batch, a SOFT_PARTICLE one and an opaque one with
- *   the bit; non-additive radiance cascades (the scene shader draws the card). Under additive cascades with KEEP_HBAO
- *   (the fast unlit shader) it fades.
+ *   the bit; non-additive radiance cascades, and KEEP_CASCADES_LOOK under additive ones with KEEP_HBAO (the scene shader
+ *   draws the card). Under additive cascades with KEEP_HBAO (the fast unlit shader) it fades.
  * - Fog (the composite's, at the floor's depth): the fade as without it. IN_VOLUMES with analytic volumes set (window
  *   frames): the fade before the media. BEFORE_VOLUMES: the fade in that pass.
  * - Two views (present_views), each with its own camera: each half's card fades by its own view's distances.
@@ -20,10 +22,13 @@
  *   under FSR 3, whose RCAS sharpens the ramp's ends), and the frames elsewhere within 2 levels of unflagged.
  * - Prewarm: a fresh target, and a fresh window under FSR 3, prewarmed with the flagged scenes, then draw them making no
  *   pipeline or shader (the soft fade's pipelines and the distance pass's).
- * - A shader directory without production_model_unlit_soft*.frag: the flagged card draws as unflagged, to the byte, and
- *   the present succeeds.
- * - Runs: two flagged cards in one batch run and a flagged and an unflagged card of one material side by side; started
- *   with BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_soft_fade_smoke_runs_verify) every continued draw is checked.
+ * - A shader directory without production_model_unlit_soft*.frag: the flagged card draws as unflagged, to the byte, the
+ *   present succeeds with SDL's error left as the host set it, and its frames make nothing the unflagged card's didn't
+ *   (no soft pipeline, no distance pass's), into a target and in the window's frames with volumes and IN_VOLUMES. The
+ *   copied folder is removed.
+ * - Runs: two flagged cards in one batch run (each fading on its own) and an unflagged one of the same material after
+ *   them; started with BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_soft_fade_smoke_runs_verify) every continued
+ *   draw is checked.
  * - BTBH_SOFT_FADE_DUMP=<dir> writes the pictures.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -515,7 +520,31 @@ typedef struct Setup {
     bool in_volumes;
     bool before_volumes;
     uint8_t upscale;     /* BTBH_GPU_SCENE_UPSCALE_* */
+    float alpha;         /* the card's albedo alpha (0: 1) */
+    int shape;           /* SHAPE_*: a billboard, or a flat quad lifted or skinned */
 } Setup;
+
+/* The card's shape: a billboard (the custom quad facing the camera), or a quad standing in the plane z 0 facing +z:
+   lifted by a flat heightfield (production_model_lift.vert), or skinned (Tests/Fixtures/skinned-quad.gltf at rest,
+   production_animated_model.vert). */
+enum {
+    SHAPE_BILLBOARD = 0,
+    SHAPE_LIFTED = 1,
+    SHAPE_SKINNED = 2
+};
+
+/* The lifted and skinned shapes' assets (check_shapes's window's). */
+static struct {
+    BTBHGPUTexture *field;
+    BTBHGPUSceneHeightLift lift;
+    BTBHGPUModel *skinned;
+    BTBHGPUAnimationLibrary *animation;
+} shape_assets;
+
+/* What the CPU's fade takes the card for: false, a billboard (half size 1, facing the camera); true, a quad in the plane
+   z 0 over x within 1 of its centre and y from card_flat_y[0] to [1]. */
+static bool card_flat;
+static float card_flat_y[2];
 
 static Setup setup_default(void) {
     Setup setup;
@@ -610,6 +639,23 @@ static BTBHGPUSceneGeometryBatch card_batch(const SmokeWindow *smoke, const Setu
     if (setup->before_volumes) {
         batch.flags2 = (uint8_t)(batch.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES);
     }
+    if (setup->alpha > 0.0f) {
+        batch.albedo_alpha = level_byte(setup->alpha);
+    }
+    if (setup->shape == SHAPE_LIFTED) {
+        /* (A lifted batch is no billboard and casts no shadow.) */
+        batch.billboard_mode = BTBH_GPU_SCENE_BILLBOARD_DISABLED;
+        batch.height_lift = &shape_assets.lift;
+        batch.flags = (uint8_t)BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+    } else if (setup->shape == SHAPE_SKINNED) {
+        batch.billboard_mode = BTBH_GPU_SCENE_BILLBOARD_DISABLED;
+        batch.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
+        batch.custom_mesh = NULL;
+        batch.model = shape_assets.skinned;
+        batch.animation_library = shape_assets.animation;
+        batch.animation_index = 0u;
+        batch.animation_time = 0.0f;
+    }
     return batch;
 }
 
@@ -680,7 +726,10 @@ static void build_scene(const SmokeWindow *smoke, const Setup *setup, Card card,
     scene->batches[scene->batch_count++] = floor;
     if (card != CARD_NONE) {
         BTBHGPUSceneGeometryBatch batch = card_batch(smoke, setup, card);
-        batch.first_instance = add_instance(scene, card_x, 0.0f, 0.0f, 1.0f);
+        /* (The skinned quad spans x -0.5 to 0.5 and y 0 to 1: doubled and lowered, the same x and y -0.9 to 1.1.) */
+        batch.first_instance = setup->shape == SHAPE_SKINNED
+            ? add_instance(scene, card_x, -0.9f, 0.0f, 2.0f)
+            : add_instance(scene, card_x, 0.0f, 0.0f, 1.0f);
         scene->batches[scene->batch_count++] = batch;
     }
 }
@@ -757,17 +806,28 @@ static bool cpu_fade(const SmokeCamera *camera, int px, int py, uint32_t width, 
     float plane_normal[3];
     cross3(camera->right, camera->up, plane_normal);
     normalize3(plane_normal);
+    if (card_flat) {
+        plane_normal[0] = 0.0f;
+        plane_normal[1] = 0.0f;
+        plane_normal[2] = 1.0f;
+    }
     const float origin[3] = { card_x, 0.0f, 0.0f };
     float hit[3];
     const float d = ray_on_plane(camera, direction, origin, plane_normal, hit);
     if (d > 1.0e30f) {
         return false;
     }
-    const float local[3] = { hit[0] - card_x, hit[1], hit[2] };
-    const float local_x = dot3(local, camera->right);
-    const float local_y = dot3(local, camera->up);
-    if (fabsf(local_x) > 1.0f - inset || fabsf(local_y) > 1.0f - inset) {
-        return false;
+    if (card_flat) {
+        if (fabsf(hit[0] - card_x) > 1.0f - inset || hit[1] < card_flat_y[0] + inset || hit[1] > card_flat_y[1] - inset) {
+            return false;
+        }
+    } else {
+        const float local[3] = { hit[0] - card_x, hit[1], hit[2] };
+        const float local_x = dot3(local, camera->right);
+        const float local_y = dot3(local, camera->up);
+        if (fabsf(local_x) > 1.0f - inset || fabsf(local_y) > 1.0f - inset) {
+            return false;
+        }
     }
     const float floor_point[3] = { 0.0f, -0.6f, 0.0f };
     const float floor_normal[3] = { 0.0f, 1.0f, 0.0f };
@@ -897,7 +957,7 @@ static void expect_fade(const FadeResult *result, const char *what, float tolera
 
 static void check_blends(SmokeWindow *smoke) {
     puts("blends (into a target):");
-    for (int kind = 0; kind < 5; ++kind) {
+    for (int kind = 0; kind < 8; ++kind) {
         Setup setup = setup_default();
         const char *name = "premultiplied";
         switch (kind) {
@@ -920,6 +980,21 @@ static void check_blends(SmokeWindow *smoke) {
                 setup.floor_level = 0.8f;
                 setup.card_level = 0.25f;
                 name = "multiplied";
+                break;
+            /* (Alpha below 1: where the blend scales the alpha alone, a card at half its alpha still fades as f.) */
+            case 5:
+                setup.blend = BTBH_GPU_SCENE_BLEND_ALPHA;
+                setup.alpha = 0.5f;
+                name = "alpha-half";
+                break;
+            case 6:
+                setup.blend = BTBH_GPU_SCENE_BLEND_ADDITIVE;
+                setup.alpha = 0.5f;
+                name = "additive-half";
+                break;
+            case 7:
+                setup.alpha = 0.5f;
+                name = "premultiplied-half";
                 break;
             default:
                 break;
@@ -1002,7 +1077,7 @@ static uint32_t differing(const uint8_t *a, const uint8_t *b, uint32_t texels) {
 static void check_ignored(SmokeWindow *smoke) {
     puts("where the bit does nothing (to the byte as without it):");
     static Scene scene;
-    for (int kind = 0; kind < 6; ++kind) {
+    for (int kind = 0; kind < 7; ++kind) {
         Setup setup = setup_default();
         const char *what = "x 0";
         Card card = CARD_PLAIN;
@@ -1026,9 +1101,14 @@ static void check_ignored(SmokeWindow *smoke) {
                 setup.blend = BTBH_GPU_SCENE_BLEND_ALPHA;
                 setup.transparency = 0u;
                 break;
-            default:
+            case 5:
                 what = "non-additive cascades";
                 setup.cascades = 2u;
+                break;
+            default:
+                /* (KEEP_CASCADES_LOOK under KEEP_HBAO: the cascades' scene shader draws the card.) */
+                what = "KEEP_CASCADES_LOOK under additive cascades with KEEP_HBAO";
+                setup.cascades = 1u;
                 break;
         }
         uint8_t *pictures[2];
@@ -1039,6 +1119,9 @@ static void check_ignored(SmokeWindow *smoke) {
                 batch->unlit_enabled = 0u;
             }
             batch->flags2 = (uint8_t)(flagged ? BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE : 0u);
+            if (kind == 6) {
+                batch->flags2 = (uint8_t)(batch->flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
+            }
             char name[64];
             (void)snprintf(name, sizeof(name), "ignored-%d-%d", kind, flagged);
             pictures[flagged] = render(smoke, &scene, name);
@@ -1061,6 +1144,61 @@ static void check_ignored(SmokeWindow *smoke) {
     assert(result.whole_differ == 0u);
     checks += 1;
     free_triple(&triple);
+}
+
+/* ------------------------------------------------------------------------------------------------- shapes */
+
+/* The soft pipelines of the other vertex kinds: a quad standing in the plane z 0, lifted by a flat heightfield (all 0:
+   production_model_lift.vert, which the lift check reads) and skinned (the fixture's quad at rest), each against the
+   CPU's fade over that plane, whole and off-card pixels to the byte as unflagged. */
+#define SHAPE_FIELD 17u
+static void check_shapes(SmokeWindow *smoke) {
+    puts("shapes (into a target):");
+    float heights[SHAPE_FIELD * SHAPE_FIELD];
+    memset(heights, 0, sizeof(heights));
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    shape_assets.field = btbh_gpu_window_heightfield_create(smoke->window, heights, SHAPE_FIELD, SHAPE_FIELD,
+        &texture_report);
+    assert(shape_assets.field != NULL);
+    memset(&shape_assets.lift, 0, sizeof(shape_assets.lift));
+    shape_assets.lift.heightfield = shape_assets.field;
+    /* (A lattice of 0.5 from -4, as the lit particle smoke's; flat, so where it reads changes nothing.) */
+    shape_assets.lift.world_to_uv[0] = 1.0f / ((float)SHAPE_FIELD * 0.5f);
+    shape_assets.lift.world_to_uv[1] = 1.0f / ((float)SHAPE_FIELD * 0.5f);
+    shape_assets.lift.world_to_uv[2] = 0.5f / (float)SHAPE_FIELD + 4.0f * shape_assets.lift.world_to_uv[0];
+    shape_assets.lift.world_to_uv[3] = 0.5f / (float)SHAPE_FIELD + 4.0f * shape_assets.lift.world_to_uv[1];
+    BTBHGPUModelReport model_report;
+    memset(&model_report, 0, sizeof(model_report));
+    shape_assets.skinned = btbh_gpu_window_model_load(smoke->window, BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf",
+        &model_report);
+    assert(shape_assets.skinned != NULL);
+    BTBHGPUAnimationLibraryReport animation_report;
+    memset(&animation_report, 0, sizeof(animation_report));
+    shape_assets.animation = btbh_gpu_animation_library_load(BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf",
+        &animation_report);
+    assert(shape_assets.animation != NULL);
+    const SmokeCamera camera = look_at(default_eye, (const float[3]){ 0.0f, 0.0f, 0.0f }, 0.9f, 1.0f);
+    for (int shape = SHAPE_LIFTED; shape <= SHAPE_SKINNED; ++shape) {
+        Setup setup = setup_default();
+        setup.shape = shape;
+        Triple triple = render_triple(smoke, &setup, shape == SHAPE_LIFTED ? "lifted" : "skinned");
+        card_flat = true;
+        card_flat_y[0] = shape == SHAPE_LIFTED ? -1.0f : -0.9f;
+        card_flat_y[1] = shape == SHAPE_LIFTED ? 1.0f : 1.1f;
+        const FadeResult result = compare_fade(triple.floor, triple.card, triple.flagged, &camera, SIZE, SIZE, 0,
+            (int)SIZE, 0.0f, FADE, 0.03f);
+        card_flat = false;
+        expect_fade(&result, shape == SHAPE_LIFTED ? "lifted (production_model_lift.vert)"
+                                                   : "skinned (production_animated_model.vert)", 0.03f);
+        assert(result.whole_differ == 0u && result.off_differ == 0u);
+        checks += 1;
+        free_triple(&triple);
+    }
+    btbh_gpu_animation_library_destroy(shape_assets.animation);
+    btbh_gpu_model_destroy(shape_assets.skinned);
+    btbh_gpu_texture_destroy(shape_assets.field);
+    memset(&shape_assets, 0, sizeof(shape_assets));
 }
 
 /* -------------------------------------------------------------------------------------------------- fog and volumes */
@@ -1352,12 +1490,14 @@ typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
     uint32_t copied;
+    char names[512][128];
 } ShaderCopy;
 
 static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char *dirname, const char *fname) {
     ShaderCopy *copy = (ShaderCopy *)userdata;
     (void)dirname;
-    if (strncmp(fname, "production_model_unlit_soft", 27) == 0) {
+    if (strncmp(fname, "production_model_unlit_soft", 27) == 0 || copy->copied >= 512u ||
+        strlen(fname) >= sizeof(copy->names[0])) {
         return SDL_ENUM_CONTINUE;
     }
     char from[2300];
@@ -1365,14 +1505,29 @@ static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char
     (void)snprintf(from, sizeof(from), "%s/%s", copy->from, fname);
     (void)snprintf(to, sizeof(to), "%s/%s", copy->to, fname);
     if (SDL_CopyFile(from, to)) {
+        (void)snprintf(copy->names[copy->copied], sizeof(copy->names[0]), "%s", fname);
         copy->copied += 1u;
     }
     return SDL_ENUM_CONTINUE;
 }
 
+/* What the window made since `before`: its pipelines and shaders. */
+static void expect_nothing_made(const BTBHGPUCreationStats *before, const char *what) {
+    const BTBHGPUCreationStats now = creation_stats();
+    printf("  %s: %llu pipelines and %llu shaders made\n", what,
+        (unsigned long long)(now.graphics_pipelines - before->graphics_pipelines),
+        (unsigned long long)(now.shaders - before->shaders));
+    assert(now.graphics_pipelines == before->graphics_pipelines && now.shaders == before->shaders);
+}
+
+/* A shader folder without production_model_unlit_soft*.frag (shaders from before 0.27.1, or a Metal build that leaves
+   them out): a flagged card draws as unflagged, to the byte, and makes nothing an unflagged card doesn't: no soft
+   pipeline, and no distance pass (its pipeline is never made, so the pass never runs), from the frame that first looks
+   for the files on: into a target, and in the window's frames with volumes set and IN_VOLUMES (both files looked for at
+   once). SDL's error is left as the host set it. The copied folder is removed afterwards. */
 static void check_missing(BTBHGPUDevice *device) {
     puts("a shader directory without the soft fade's files:");
-    ShaderCopy copy;
+    static ShaderCopy copy;
     memset(&copy, 0, sizeof(copy));
     (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
     (void)snprintf(copy.to, sizeof(copy.to), "%s/../btbh_soft_fade_smoke_shaders", BTBH_GPU_SMOKE_SHADER_DIR);
@@ -1382,26 +1537,102 @@ static void check_missing(BTBHGPUDevice *device) {
     ShaderSet old;
     shader_set_in(&old, copy.to);
     SmokeWindow smoke = open_window(device, SIZE, SIZE);
-    Setup setup = setup_default();
     static Scene scene;
-    uint8_t *pictures[2];
-    for (int flagged = 0; flagged < 2; ++flagged) {
-        build_scene(&smoke, &setup, flagged ? CARD_FLAGGED : CARD_PLAIN, default_eye, 1.0f, 0.0f, &scene);
+    /* Into a target: the unflagged card first (its pipelines, the target's runtime), then the flagged one, which looks
+       for the files in the same frame that would otherwise make the distance pass's pipeline, then with IN_VOLUMES
+       (no volumes into a target: the plain variant). */
+    uint8_t *pictures[3];
+    BTBHGPUCreationStats before;
+    memset(&before, 0, sizeof(before));
+    for (int which = 0; which < 3; ++which) {
+        Setup setup = setup_default();
+        setup.in_volumes = which == 2;
+        build_scene(&smoke, &setup, which == 0 ? CARD_PLAIN : CARD_FLAGGED, default_eye, 1.0f, 0.0f, &scene);
+        if (which == 1) {
+            before = creation_stats();
+            SDL_SetError("the host's own error");
+        }
         BTBHGPUSceneReport report;
         const BTBHGPUResult result = render_with(&smoke, &old, &scene, &report);
         if (result != BTBH_GPU_OK) {
-            fprintf(stderr, "missing (%d): %s\n", flagged, report.message);
+            fprintf(stderr, "missing (%d): %s\n", which, report.message);
         }
         assert(result == BTBH_GPU_OK);
-        pictures[flagged] = read_texture(smoke.window, smoke.target);
+        if (which == 1) {
+            printf("  SDL's error after the flagged frame: \"%s\"\n", SDL_GetError());
+            assert(strcmp(SDL_GetError(), "the host's own error") == 0);
+        }
+        pictures[which] = read_texture(smoke.window, smoke.target);
     }
+    expect_nothing_made(&before, "into a target, the flagged card's frames after the unflagged one's");
     const uint32_t count = differing(pictures[0], pictures[1], TEXELS);
     printf("  the flagged card drew as unflagged: %u pixels differ (%u files copied)\n", count, copy.copied);
     assert(count == 0u);
     checks += 1;
-    free(pictures[0]);
-    free(pictures[1]);
+    for (int which = 0; which < 3; ++which) {
+        free(pictures[which]);
+    }
+    /* The window's frames with analytic volumes and IN_VOLUMES: the unflagged card's two frames, then the flagged card's
+       two, which make nothing more and draw the same. */
+    BTBHGPUSceneVolumes volumes;
+    memset(&volumes, 0, sizeof(volumes));
+    volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+    volumes.near_distance = 0.5f;
+    volumes.far_distance = 24.0f;
+    volumes.slice_curve = 0.5f;
+    volumes.global_albedo[0] = volumes.global_albedo[1] = volumes.global_albedo[2] = 1.0f;
+    volumes.global_density = 0.08f;
+    {
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        assert(btbh_gpu_window_scene_set_volumes(smoke.window, &volumes, &report) == BTBH_GPU_OK);
+    }
+    uint8_t *frames[2];
+    for (int flagged = 0; flagged < 2; ++flagged) {
+        Setup setup = setup_default();
+        setup.in_volumes = true;
+        build_scene(&smoke, &setup, flagged ? CARD_FLAGGED : CARD_PLAIN, default_eye, 1.0f, 0.0f, &scene);
+        if (flagged) {
+            before = creation_stats();
+        }
+        BTBHGPUSceneReport report;
+        for (int frame = 0; frame < 2; ++frame) {
+            memset(&report, 0, sizeof(report));
+            const BTBHGPUResult result = smoke_present_instances(smoke.window,
+                old.paths[0], old.paths[1], old.paths[2], old.paths[3], old.paths[4], old.paths[5], old.paths[6],
+                old.paths[7], old.paths[8], old.paths[9], old.paths[10], SMOKE_SHADER_FORMAT, SIZE, SIZE,
+                scene.camera.view_projection, scene.camera.right, scene.camera.up, scene.camera.position,
+                &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
+                scene.batches, scene.batch_count, 0u, 0u, 0u, 255u, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "missing, window (%d): %s\n", flagged, report.message);
+            }
+            assert(result == BTBH_GPU_OK);
+            BTBHGPUTextureReport copied;
+            memset(&copied, 0, sizeof(copied));
+            assert(btbh_gpu_window_copy_pending_scene_texture(smoke.window, smoke.frame, &copied) == BTBH_GPU_OK);
+        }
+        frames[flagged] = read_texture(smoke.window, smoke.frame);
+    }
+    expect_nothing_made(&before, "the window's frames with IN_VOLUMES, the flagged card's after the unflagged one's");
+    const uint32_t window_count = differing(frames[0], frames[1], TEXELS);
+    printf("  the window's flagged IN_VOLUMES card drew as unflagged: %u pixels differ\n", window_count);
+    assert(window_count == 0u);
+    checks += 1;
+    free(frames[0]);
+    free(frames[1]);
     close_window(&smoke);
+    /* (The copies go, and their folder.) */
+    uint32_t removed = 0u;
+    for (uint32_t index = 0u; index < copy.copied; ++index) {
+        char path[2300];
+        (void)snprintf(path, sizeof(path), "%s/%s", copy.to, copy.names[index]);
+        removed += SDL_RemovePath(path) ? 1u : 0u;
+    }
+    assert(removed == copy.copied);
+    assert(SDL_RemovePath(copy.to));
+    printf("  the %u copies and their folder removed\n", removed);
 }
 
 /* ------------------------------------------------------------------------------------------------- runs */
@@ -1427,29 +1658,36 @@ static void check_runs(SmokeWindow *smoke) {
         (void)snprintf(name, sizeof(name), "runs-%d", flagged);
         pictures[flagged] = render(smoke, &scene, name);
     }
-    /* The unflagged card (at x 2, where the middle card doesn't reach) the same, the flagged ones faded in their bands. */
+    /* Each flagged card on its own (at x -2, which starts the run, and at x 0, which continues it) faded in its band and
+       nowhere else; the unflagged card (at x 2, where the middle card doesn't reach) and everything else the same. */
     const SmokeCamera camera = look_at(default_eye, (const float[3]){ 0.0f, 0.0f, 0.0f }, 0.9f, 1.0f);
-    uint32_t left = 0u;
-    uint32_t right = 0u;
+    static const float flagged_x[2] = { -2.0f, 0.0f };
+    uint32_t faded[2] = { 0u, 0u };
+    uint32_t outside_band = 0u;
+    uint32_t elsewhere = 0u;
     for (int py = 0; py < (int)SIZE; ++py) {
         for (int px = 0; px < (int)SIZE; ++px) {
             const size_t at = ((size_t)py * SIZE + (size_t)px) * 4u;
             const bool differs = memcmp(&pictures[0][at], &pictures[1][at], 4u) != 0;
+            int on = -1;
             float f = 0.0f;
             float gap = 0.0f;
-            const bool on_flagged =
-                cpu_fade(&camera, px, py, SIZE, SIZE, -2.0f, -0.05f, FADE, &f, &gap) ||
-                cpu_fade(&camera, px, py, SIZE, SIZE, 0.0f, -0.05f, FADE, &f, &gap);
-            if (on_flagged) {
-                left += differs ? 1u : 0u;
-            } else {
-                right += differs ? 1u : 0u;
+            for (int which = 0; which < 2 && on < 0; ++which) {
+                if (cpu_fade(&camera, px, py, SIZE, SIZE, flagged_x[which], -0.05f, FADE, &f, &gap)) {
+                    on = which;
+                }
+            }
+            if (on < 0) {
+                elsewhere += differs ? 1u : 0u;
+            } else if (differs) {
+                faded[on] += 1u;
+                outside_band += gap > FADE + 0.05f ? 1u : 0u;
             }
         }
     }
-    printf("  two flagged cards in a run, one unflagged after them: %u pixels fade on the left, %u differ on the "
-        "right\n", left, right);
-    assert(left > 100u && right == 0u);
+    printf("  two flagged cards in a run, one unflagged after them: %u and %u pixels fade (the run's first and the card "
+        "that continues it), %u outside their bands, %u differ elsewhere\n", faded[0], faded[1], outside_band, elsewhere);
+    assert(faded[0] > 40u && faded[1] > 40u && outside_band == 0u && elsewhere == 0u);
     checks += 1;
     free(pictures[0]);
     free(pictures[1]);
@@ -1493,6 +1731,7 @@ int main(void) {
     check_blends(&smoke);
     check_lit_curve(&smoke);
     check_ignored(&smoke);
+    check_shapes(&smoke);
     check_fog(&smoke);
     check_runs(&smoke);
     check_volumes(&smoke);

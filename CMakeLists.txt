@@ -2006,9 +2006,10 @@ if(BTBH_BUILD_GPU_SPIKE)
         )
 
         # The soft fade on the fast unlit shader (since 0.27.1, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE): a card standing
-        # through a floor, flagged and not, read back against the CPU's fade with each blend, against the lit particle's
-        # curve (flat and bent), where the bit does nothing (to the byte), with fog and volumes, in two views, under FSR 3
-        # and the phone TAAU, prewarmed, without its files, and in runs (hidden windows).
+        # through a floor, flagged and not, read back against the CPU's fade with each blend (also at half alpha), lifted
+        # and skinned, against the lit particle's curve (flat and bent), where the bit does nothing (to the byte), with
+        # fog and volumes, in two views, under FSR 3 and the phone TAAU, prewarmed, without its files (nothing made, no
+        # distance pass), and in runs (hidden windows).
         add_executable(btbh_gpu_scene_soft_fade_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_soft_fade_smoke.c"
         )
@@ -2020,6 +2021,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             PRIVATE
                 SDL_MAIN_HANDLED
                 BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
         )
         target_link_libraries(
             btbh_gpu_scene_soft_fade_smoke
