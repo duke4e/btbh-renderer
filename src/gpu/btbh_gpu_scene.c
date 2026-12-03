@@ -2111,6 +2111,22 @@ static SDL_GPUShaderFormat btbh_gpu_scene_shader_format(
     }
 }
 
+/* A refusal about a file the core reads (BTBH_GPU_INVALID_ARGUMENT): "<subject>, <its file name>, <problem>: <its
+   path>". Since 0.27.1 every refusal that names a shader (or a lookup table beside them) by its path names the file
+   first, as 0.25.0's lean messages did, so that a report cut at its 255 characters (a long build folder, such as
+   macOS's TMPDIR) still names it. */
+static void btbh_gpu_scene_file_error(
+    BTBHGPUSceneReport *report,
+    const char *subject,
+    const char *problem,
+    const char *path
+) {
+    char message[sizeof(report->message)];
+    (void)snprintf(message, sizeof(message), "%s, %s, %s: %s", subject, btbh_gpu_path_name(path), problem,
+        btbh_gpu_path_text(path));
+    btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+}
+
 static SDL_GPUShader *btbh_gpu_scene_load_shader(
     SDL_GPUDevice *device,
     const char *path,
@@ -2127,11 +2143,7 @@ static SDL_GPUShader *btbh_gpu_scene_load_shader(
     void *bytes = SDL_LoadFile(path, &byte_count);
     if (bytes == NULL || byte_count == 0u) {
         SDL_free(bytes);
-        btbh_gpu_scene_error(
-            report,
-            BTBH_GPU_INVALID_ARGUMENT,
-            path
-        );
+        btbh_gpu_scene_file_error(report, "A shader file", "is missing or empty", path);
         return NULL;
     }
     SDL_GPUShaderCreateInfo info;
@@ -3088,11 +3100,7 @@ static bool btbh_gpu_scene_load_smaa_lookup(
     if (source == NULL ||
         source_size != pixel_count * (size_t)channels) {
         SDL_free(source);
-        btbh_gpu_scene_error(
-            report,
-            BTBH_GPU_INVALID_ARGUMENT,
-            path
-        );
+        btbh_gpu_scene_file_error(report, "A lookup table's file", "is missing or not its size", path);
         return false;
     }
     uint8_t *rgba = SDL_malloc(pixel_count * 4u);
@@ -3798,11 +3806,7 @@ static bool btbh_gpu_scene_ensure_brdf_lookup(
         width * height * 2u * (uint32_t)sizeof(uint16_t);
     if (source_pixels == NULL || source_size != byte_count) {
         SDL_free(source_pixels);
-        btbh_gpu_scene_error(
-            report,
-            BTBH_GPU_INVALID_ARGUMENT,
-            path
-        );
+        btbh_gpu_scene_file_error(report, "A lookup table's file", "is missing or not its size", path);
         return false;
     }
 
@@ -4683,7 +4687,7 @@ static bool btbh_gpu_scene_lean_detail_bake(
 }
 
 /* RFC 0012's name check: a lifted batch needs production_model_lift.vert (or production_model_detail_table_lift.vert),
-   files new in 0.11.0, beside the host's static vertex shader. A missing one fails the present with its path; a
+   files new in 0.11.0, beside the host's static vertex shader. A missing one fails the present naming it; a
    SPIR-V one must name the heightfield (height_lift_field: SPIR-V keeps its resources' names), so that a file of
    that name that doesn't lift isn't drawn with. Read when a lifted pipeline is made (once per pipeline). */
 static bool btbh_gpu_scene_check_lift_shader(
@@ -4691,18 +4695,12 @@ static bool btbh_gpu_scene_check_lift_shader(
     BTBHGPUShaderFormat project_format,
     BTBHGPUSceneReport *report
 ) {
+    static const char subject[] = "A batch has a height_lift, and its vertex shader";
     size_t byte_count = 0u;
     uint8_t *bytes = (uint8_t *)SDL_LoadFile(path, &byte_count);
-    char message[sizeof(report->message)];
     if (bytes == NULL || byte_count == 0u) {
         SDL_free(bytes);
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A batch has a height_lift, and its vertex shader is missing (build the shaders from 0.11.0 or later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, subject, "is missing (build the shaders from 0.11.0 or later)", path);
         return false;
     }
     static const char name[] = "height_lift_field";
@@ -4712,14 +4710,8 @@ static bool btbh_gpu_scene_check_lift_shader(
     }
     SDL_free(bytes);
     if (!named) {
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A batch has a height_lift, and its vertex shader doesn't read a heightfield (build the shaders from "
-            "0.11.0 or later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, subject,
+            "doesn't read a heightfield (build the shaders from 0.11.0 or later)", path);
         return false;
     }
     return true;
@@ -4734,18 +4726,12 @@ static bool btbh_gpu_scene_check_particle_shader(
     BTBHGPUShaderFormat project_format,
     BTBHGPUSceneReport *report
 ) {
+    static const char subject[] = "A lit particle's fragment shader";
     size_t byte_count = 0u;
     uint8_t *bytes = (uint8_t *)SDL_LoadFile(path, &byte_count);
-    char message[sizeof(report->message)];
     if (bytes == NULL || byte_count == 0u) {
         SDL_free(bytes);
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A lit particle's fragment shader is missing (build the shaders from 0.11.0 or later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, subject, "is missing (build the shaders from 0.11.0 or later)", path);
         return false;
     }
     static const char name[] = "particle_scene_distance";
@@ -4755,13 +4741,8 @@ static bool btbh_gpu_scene_check_particle_shader(
     }
     SDL_free(bytes);
     if (!named) {
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A lit particle's fragment shader doesn't draw lit particles (build the shaders from 0.11.0 or later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, subject,
+            "doesn't draw lit particles (build the shaders from 0.11.0 or later)", path);
         return false;
     }
     return true;
@@ -9112,38 +9093,19 @@ static bool btbh_gpu_scene_check_scene_shader(
         if (checked == NULL) {
             continue;
         }
-        char message[sizeof(report->message)];
         if (dug && !checked->has_dig_mask) {
-            (void)snprintf(
-                message,
-                sizeof(message),
-                "A batch has dug_by, and the scene shaders don't sample the dig mask (build them from 0.5.0 or later): "
-                "%s",
-                paths[which]
-            );
-            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+            btbh_gpu_scene_file_error(report, "A batch has dug_by, and a scene shader",
+                "doesn't sample the dig mask (build the shaders from 0.5.0 or later)", paths[which]);
             return false;
         }
         if (detailed && !checked->has_world_detail) {
-            (void)snprintf(
-                message,
-                sizeof(message),
-                "A batch has a world_detail, and the scene shaders don't sample it (build them from 0.6.0 or later): "
-                "%s",
-                paths[which]
-            );
-            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+            btbh_gpu_scene_file_error(report, "A batch has a world_detail, and a scene shader",
+                "doesn't sample it (build the shaders from 0.6.0 or later)", paths[which]);
             return false;
         }
         if (tabled && !checked->has_world_detail_table) {
-            (void)snprintf(
-                message,
-                sizeof(message),
-                "A batch has a world_detail_table, and the scene shaders don't sample it (build them from 0.8.0 or "
-                "later): %s",
-                paths[which]
-            );
-            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+            btbh_gpu_scene_file_error(report, "A batch has a world_detail_table, and a scene shader",
+                "doesn't sample it (build the shaders from 0.8.0 or later)", paths[which]);
             return false;
         }
     }
@@ -9175,15 +9137,8 @@ static bool btbh_gpu_scene_check_rc_shader(
     if (checked == NULL || checked->has_source_top) {
         return true;
     }
-    char message[sizeof(report->message)];
-    (void)snprintf(
-        message,
-        sizeof(message),
-        "radiance_cascades.source_tops is on, and the radiance-cascade shaders don't read the sources' tops (build "
-        "them from 0.10.0 or later): %s",
-        trace_path
-    );
-    btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+    btbh_gpu_scene_file_error(report, "radiance_cascades.source_tops is on, and the radiance cascades' trace shader",
+        "doesn't read the sources' tops (build the shaders from 0.10.0 or later)", trace_path);
     return false;
 }
 
@@ -9264,15 +9219,8 @@ static bool btbh_gpu_scene_check_uv_rect_shaders(
         if (checked == NULL || checked->has_instance_uv_rect) {
             continue;
         }
-        char message[sizeof(report->message)];
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A batch's UV rect (INSTANCE_UV_RECT) isn't read by its vertex shader (build the shaders from 0.11.0 or "
-            "later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, "A batch has a UV rect (INSTANCE_UV_RECT), and its vertex shader",
+            "doesn't read it (build the shaders from 0.11.0 or later)", path);
         return false;
     }
     return true;
@@ -9307,7 +9255,6 @@ static bool btbh_gpu_scene_check_particle_shadow_shaders(
         unshadowed_fragment_shader_path == NULL) {
         return true;
     }
-    char message[sizeof(report->message)];
     if (btbh_gpu_scene_batches_have_lit_particles(batches, batch_count)) {
         char particle_path[BTBH_GPU_SCENE_PATH_CAPACITY];
         const char *name = omni_shadows_active
@@ -9316,14 +9263,8 @@ static bool btbh_gpu_scene_check_particle_shadow_shaders(
         if (btbh_gpu_scene_sibling_path(fragment_shader_path, name, particle_path)) {
             const BTBHGPUSceneShaderCheck *checked = btbh_gpu_scene_shader_check(runtime, particle_path);
             if (checked != NULL && !checked->has_particle_transmittance) {
-                (void)snprintf(
-                    message,
-                    sizeof(message),
-                    "particle_shadow is set, and a lit particle shader doesn't read its map (build the shaders from "
-                    "0.14.0 or later): %s",
-                    particle_path
-                );
-                btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+                btbh_gpu_scene_file_error(report, "particle_shadow is set, and a lit particle shader",
+                    "doesn't read its map (build the shaders from 0.14.0 or later)", particle_path);
                 return false;
             }
         }
@@ -9352,14 +9293,8 @@ static bool btbh_gpu_scene_check_particle_shadow_shaders(
         if (checked == NULL || checked->has_particle_transmittance) {
             continue;
         }
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "particle_shadow is 2, and a scene shader doesn't read its map (build the shaders from 0.14.0 or later): "
-            "%s",
-            paths[which]
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, "particle_shadow is 2, and a scene shader",
+            "doesn't read its map (build the shaders from 0.14.0 or later)", paths[which]);
         return false;
     }
     return true;
@@ -9418,29 +9353,17 @@ static bool btbh_gpu_scene_check_cover_shaders(
         : NULL;
     const bool missing = checked == NULL && !SDL_GetPathInfo(variant_path, NULL);
     if (missing || (checked != NULL && !checked->has_cover)) {
-        char message[sizeof(report->message)];
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A covered or still-ice batch's cover shader %s (build the shaders from 0.18.0 or later): %s",
-            missing ? "is missing" : "doesn't name the cover's block",
+        btbh_gpu_scene_file_error(
+            report,
+            "A covered or still-ice batch's cover shader",
+            missing
+                ? "is missing (build the shaders from 0.18.0 or later)"
+                : "doesn't name the cover's block (build the shaders from 0.18.0 or later)",
             variant_path
         );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
         return false;
     }
     return true;
-}
-
-/* The file name at the end of `path` (after its last '/' or '\\'). */
-static const char *btbh_gpu_scene_path_name(const char *path) {
-    const char *name = path;
-    for (const char *at = path; *at != '\0'; ++at) {
-        if (*at == '/' || *at == '\\') {
-            name = at + 1;
-        }
-    }
-    return name;
 }
 
 /* RFC 0022: a lean frame (or prewarm) draws its lit batches with the lean file its lean set picks
@@ -9478,12 +9401,14 @@ static bool btbh_gpu_scene_check_lean_shader(
     }
     const bool spirv = shader_format == BTBH_GPU_SHADER_FORMAT_SPIRV;
     if (checked == NULL || (spirv && dug && !checked->has_dig_mask)) {
+        /* (Its file name first, as below, so that a long path cut short in the report still names it: since 0.27.1.) */
         char message[sizeof(report->message)];
         (void)snprintf(
             message,
             sizeof(message),
-            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: the lean scene shader %s (build the shaders from 0.24.0 or "
+            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s, the lean scene shader, %s (build the shaders from 0.24.0 or "
             "later): %s",
+            btbh_gpu_path_name(path),
             checked == NULL ? "is missing" : "doesn't sample the dig mask",
             path
         );
@@ -9494,7 +9419,7 @@ static bool btbh_gpu_scene_check_lean_shader(
         /* RFC 0022 phase 2 (since 0.25.0): a lean file from before 0.25.0 (it names its resources, but not the baked
            surface detail), named first so that a long path cut short in the report still names it. A module stripped
            of every name can't be told apart, and isn't refused. */
-        const char *name = btbh_gpu_scene_path_name(path);
+        const char *name = btbh_gpu_path_name(path);
         char message[sizeof(report->message)];
         (void)snprintf(
             message,
@@ -9518,7 +9443,7 @@ static bool btbh_gpu_scene_check_lean_shader(
         for (uint32_t which = 0u; which < 2u; ++which) {
             if (btbh_gpu_scene_shader_check(runtime, bake_paths[which]) == NULL) {
                 /* (Its file name first, so that a long path cut short in the report still names it.) */
-                const char *name = btbh_gpu_scene_path_name(bake_paths[which]);
+                const char *name = btbh_gpu_path_name(bake_paths[which]);
                 char message[sizeof(report->message)];
                 (void)snprintf(
                     message,
@@ -9789,31 +9714,20 @@ static bool btbh_gpu_scene_check_transmittance_shader(
     BTBHGPUShaderFormat project_format,
     BTBHGPUSceneReport *report
 ) {
+    static const char subject[] = "A particle shadow's map shader";
     size_t byte_count = 0u;
     uint8_t *bytes = (uint8_t *)SDL_LoadFile(path, &byte_count);
-    char message[sizeof(report->message)];
     if (bytes == NULL || byte_count == 0u) {
         SDL_free(bytes);
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A particle shadow's map shader is missing (build the shaders from 0.14.0 or later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, subject, "is missing (build the shaders from 0.14.0 or later)", path);
         return false;
     }
     const bool named =
         project_format != BTBH_GPU_SHADER_FORMAT_SPIRV || btbh_gpu_scene_bytes_name(bytes, byte_count, name);
     SDL_free(bytes);
     if (!named) {
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "A particle shadow's map shader doesn't draw the map (build the shaders from 0.14.0 or later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, subject,
+            "doesn't draw the map (build the shaders from 0.14.0 or later)", path);
         return false;
     }
     return true;
@@ -11448,7 +11362,6 @@ static bool btbh_gpu_scene_check_view_shaders(
     BTBHGPUShaderFormat shader_format,
     BTBHGPUSceneReport *report
 ) {
-    char message[sizeof(report->message)];
     char post_view_path[BTBH_GPU_SCENE_PATH_CAPACITY];
     if (!btbh_gpu_scene_sibling_path(
             post_vertex_shader_path,
@@ -11463,14 +11376,8 @@ static bool btbh_gpu_scene_check_view_shaders(
     /* (Kept by path in runtime->scene_shader_checks, as the clip distance's test: only a missing file is looked for
        again.) */
     if (btbh_gpu_scene_shader_check(runtime, post_view_path) == NULL) {
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "Scene views need production_post_view.vert beside the post vertex shader (build the shaders from 0.16.0 "
-            "or later): %s",
-            post_view_path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report, "The scene views' vertex shader beside the post vertex shader",
+            "is missing (build the shaders from 0.16.0 or later)", post_view_path);
         return false;
     }
     if (shader_format != BTBH_GPU_SHADER_FORMAT_SPIRV) {
@@ -11522,13 +11429,9 @@ static bool btbh_gpu_scene_check_view_shaders(
         if (checked == NULL || checked->has_clip_distance) {
             continue;
         }
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "Scene views need vertex shaders that write the clip distance (build the shaders from 0.16.0 or later): %s",
-            path
-        );
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+        btbh_gpu_scene_file_error(report,
+            "Scene views need vertex shaders that write the clip distance, and the vertex shader",
+            "doesn't write it (build the shaders from 0.16.0 or later)", path);
         return false;
     }
     return true;
@@ -14159,7 +14062,7 @@ static SDL_GPUComputePipeline *btbh_gpu_scene_volume_compute_pipeline(
     void *bytes = SDL_LoadFile(path, &byte_count);
     if (bytes == NULL || byte_count == 0u) {
         SDL_free(bytes);
-        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, path);
+        btbh_gpu_scene_file_error(report, "A shader file", "is missing or empty", path);
         return NULL;
     }
     SDL_GPUComputePipelineCreateInfo info;

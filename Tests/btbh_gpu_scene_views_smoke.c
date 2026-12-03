@@ -44,6 +44,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_meshes.h"
 #include "btbh_gpu_internal.h"
 
@@ -1377,15 +1378,17 @@ static void check_report_and_fallbacks(SmokeWindow *smoke) {
 
 /* ---- Refusals ---- */
 
+/* `named`: a part of the message, or a path it ends with (whole, or as much as the report's 255 characters hold). */
 static void expect_refused(SmokeWindow *smoke, const Frame *frame, const char *named, const char *what) {
     BTBHGPUSceneReport report;
     BTBHGPUSceneViewReport view_reports[2];
     const BTBHGPUResult result = present_frame(smoke, frame, view_reports, &report);
-    if (result != BTBH_GPU_INVALID_ARGUMENT || (named != NULL && strstr(report.message, named) == NULL)) {
+    if (result != BTBH_GPU_INVALID_ARGUMENT ||
+        (named != NULL && !smoke_message_names(report.message, sizeof(report.message), named))) {
         fprintf(stderr, "%s: result %d, \"%s\"\n", what, (int)result, report.message);
     }
     assert(result == BTBH_GPU_INVALID_ARGUMENT);
-    assert(named == NULL || strstr(report.message, named) != NULL);
+    assert(named == NULL || smoke_message_names(report.message, sizeof(report.message), named));
     assert(!smoke->window->pending_scene_ready && smoke->window->pending_command == NULL);
 }
 
@@ -1544,7 +1547,7 @@ static void check_refusals(SmokeWindow *smoke) {
     ShaderCopy copy;
     memset(&copy, 0, sizeof(copy));
     (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
-    /* (A short name: the refusal names the file by its whole path in the report's 255 characters.) */
+    /* (The refusal ends with the file's path: whole, or as much as the report's 255 characters hold.) */
     (void)snprintf(copy.to, sizeof(copy.to), "%s/../views_old", BTBH_GPU_SMOKE_SHADER_DIR);
     (void)SDL_CreateDirectory(copy.to);
     assert(SDL_EnumerateDirectory(copy.from, copy_shader_file, &copy));
@@ -1553,7 +1556,7 @@ static void check_refusals(SmokeWindow *smoke) {
     shader_set_in(&old, copy.to);
     strip_clip_distance(old.paths[0]);
     frame.shaders = &old;
-    expect_refused(smoke, &frame, "production_model.vert.spv", "a vertex shader without the clip distance");
+    expect_refused(smoke, &frame, old.paths[0], "a vertex shader without the clip distance");
     /* The window left as it was: a frame of two views with the cascades asked for, refused for its shaders, leaves the
        cascades' history to the next one-view frame. */
     Frame cascades = frame_default();
@@ -1564,7 +1567,7 @@ static void check_refusals(SmokeWindow *smoke) {
     free(frame_pixels(smoke, &cascades, NULL, &cascades_report));
     assert(cascades_report.radiance_cascades.pass_telemetry.temporal_history_valid == 1u);
     frame.chain = CHAIN_CASCADES;
-    expect_refused(smoke, &frame, "production_model.vert.spv", "old shaders with the cascades asked for");
+    expect_refused(smoke, &frame, old.paths[0], "old shaders with the cascades asked for");
     frame.chain = CHAIN_PLAIN;
     free(frame_pixels(smoke, &cascades, NULL, &cascades_report));
     assert(cascades_report.radiance_cascades.pass_telemetry.temporal_history_valid == 1u);

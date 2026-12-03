@@ -6,6 +6,148 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.27.1: test fixes from the Mac
+
+On `feature/0.27.1-mac-tests` (from `441444d8`, the 0.27.0 candidate): three test failures the Mac found (macOS,
+Metal, Xcode 27.2, Swift 6.4.2). None is a regression: 0.26.0 fails them the same way. No public struct, call or header
+changed; shaders unchanged. The library changes only messages (the GPU core) and makes the handle pool's generation rule
+a static inline function (the Swift package's core; the same code). Hosts change nothing.
+
+#### 1. The lean smoke in macOS's long TMPDIR
+- **Cause:** a report's message holds 255 characters (`message[256]` in the public report structs, kept for the ABI).
+  The lean refusal said `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: the lean scene shader is missing (build the shaders
+  from 0.24.0 or later): <path>`, about 115 characters before the path, so in a build folder under
+  `/var/folders/60/<28 characters>/T/` the message reached 255 and lost the file's name, which
+  `btbh_gpu_scene_lean_smoke` (and its `_runs_verify` run) looked for at its end (line 2555). Other smokes asserted a
+  file's name or path at the end of such a message too; earlier releases shortened their folders' names instead
+  (`lift_old`, `table_old`, `views_old`), which only moved the limit.
+- **The library's messages (decided here, completed after three reviews): every refusal the renderer words itself that
+  names a file by its path names the file first**, as 0.25.0's lean detail messages already did, so that a cut message
+  still names the file for a host too. The path stays whole after it. One form, `<subject>, <file name>, <problem>:
+  <path>`, through a helper in `btbh_gpu_scene.c` (`btbh_gpu_scene_file_error`), and the same in `btbh_gpu_canvas.c`,
+  `btbh_gpu_radiance_cascades.c`, `btbh_gpu_texture.c` and `btbh_gpu_fsr3.c`; the name comes from one helper,
+  `btbh_gpu_path_name` in `btbh_gpu_internal.h` (after the last `/` or `\`, separators at the end kept with it, the
+  whole path when it is only separators, `(no path)` for NULL), FSR 3's from the file name it builds itself:
+  - the files the core picks beside the host's: `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: production_model_lean.frag.spv,
+    the lean scene shader, is missing (build the shaders from 0.24.0 or later): <path>` (also `doesn't sample the dig
+    mask`); `A batch has a height_lift, and its vertex shader, <name>, is missing (...)` (also `doesn't read a
+    heightfield`); `A lit particle's fragment shader, <name>, is missing (...)` (also `doesn't draw lit particles`); `A
+    covered or still-ice batch's cover shader, <name>, is missing (...)` (also `doesn't name the cover's block`); `A
+    particle shadow's map shader, <name>, is missing (...)` (also `doesn't draw the map`); `FSR3 shader, <name>, is
+    missing: <path>`; `The scene views' vertex shader beside the post vertex shader, <name>, is missing (...)`;
+  - a capability a shader lacks: `A batch has dug_by, and a scene shader, <name>, doesn't sample the dig mask (build the
+    shaders from 0.5.0 or later): <path>` (was "the scene shaders don't ... (build them from ...)"), and the same for
+    `world_detail` (0.6.0) and the table (0.8.0); `A batch has a UV rect (INSTANCE_UV_RECT), and its vertex shader,
+    <name>, doesn't read it (...)`; `particle_shadow is set, and a lit particle shader, <name>, doesn't read its map
+    (...)`; `particle_shadow is 2, and a scene shader, <name>, ...`; `radiance_cascades.source_tops is on, and the
+    radiance cascades' trace shader, <name>, doesn't read the sources' tops (...)`; `Scene views need vertex shaders
+    that write the clip distance, and the vertex shader, <name>, doesn't write it (...)`;
+  - a shader that can't be read, which was its path alone: `A shader file, <name>, is missing or empty: <path>` (the
+    scene's shaders and compute shaders, the canvas's, the radiance cascades'). The canvas's HDR encode passes it on:
+    `BTBHGPUWindowHDRState.message` (`hdr_encode_error`, 96 bytes) now reads `The HDR encode is unavailable (A shader
+    file, production_hdr_encode.frag.spv, ...`, where it used to hold the folder's start. The canvas's coverage shader,
+    which replaced that message with its own, path last: `A one-channel texture (an R8 font atlas) needs the coverage
+    shader, <name>, and it is missing or empty: <path>`. The scene's two lookup tables beside the shaders (SMAA's, the
+    BRDF's): `A lookup table's file, <name>, is missing or not its size: <path>`;
+  - a texture array's layer, a file the host names: `Texture array: layer <n>, <name>, can't be read: <path> (<SDL's
+    error>)`, or `... is empty: <path>` and `... can't be read whole: <path>` when SDL gives no reason (SDL's error is
+    cleared for the read and put back when the layer reads, so a stale one isn't given), `... can't be decoded: <path>
+    (<why>)`, and `Texture array: layer <n>, <name>, is <w>x<h>, and the first layer, <name>, is <w>x<h>: <path> (the
+    first: <path>)` (was the path second and the reason or the first layer after it).
+
+  Not the renderer's words, and not changed: SDL's own `Couldn't open <path>`, which a single texture's or a font's
+  read passes on unchanged as its report's message, still ends with the path.
+- **The smokes hold at any path length:** `Tests/btbh_gpu_smoke_message.h`'s `smoke_message_names(message, capacity,
+  path)` is true when the message holds the path whole; or when the message filled its capacity (255 characters of 256),
+  names the file (the part of `path` after its last separator, taken as `btbh_gpu_path_name` takes it, anywhere in the
+  message: the refusal names it first) and ends with the path's first characters (at least 32: every such message says
+  what it is about in fewer than 223). So a cut message must name the right file and the folder as far as it kept it;
+  one without the file's name fails, and says on stderr whether it names another file or was cut before the name; an
+  empty path fails. A smoke checks the file's name where the message puts it first, and the path with the helper: the
+  lean smoke (its three refusals), the height lift smoke (2), the lit particle smoke (8), the cover smoke (its two
+  folders, and the missing shader's text without "cover shader is"), the world detail smoke (4, the texture array's two
+  among them), the prewarm smoke (2), the SSR half smoke, the distortion smoke, the volumes smoke (2), the views smoke
+  (its refusal helper; the clip distance by `old.paths[0]`), the SDF terrain smoke and the RC tops smoke's old-shader
+  run (now given its folder). The font smoke's canvas refusal names a fixed relative path and is unaffected.
+- **Proof (Windows, Vulkan):** a build folder named for it,
+  `%LOCALAPPDATA%\btbh-wt-0271-mac-long-build-folder-pad-0123`, where the lean refusal is 255 characters as on the
+  Mac. At `441444d8`: 64 of 73 tests pass; the lean smoke fails at line 2555 exactly as on the Mac, and so do the
+  cover, world detail, height lift and lit particle smokes, each with its `_runs_verify` run (9 failures). With the
+  fix: 73 of 73, the refusals cut at 255 and naming the file (`...: production_model_lean.frag.spv, the lean scene
+  shader, is missing (build the shaders from 0.24.0 or later):
+  C:/Users/.../btbh-wt-0271-mac-long-build-folder-pad-0123/generated/btbh_gpu/shaders/../btb`). `check.ps1` in
+  `btbh-wt-0271-mac`: 73/73.
+- **The helper refuses a wrong file (after the review):** the long folder's real cut refusals (10 of them:
+  the lean, lift, lit particle, particle shadow, UV rect and table ones), each checked against its own path and a
+  sibling's in the same folder: every own path named, every sibling refused. A harness of the cases the review raised
+  (built against the helper of `3c1fa634` and the new one): a cut name-first message against a wrong file of its
+  folder, a path-last message cut before the name (against its own file and a wrong one), an empty path, and a path
+  alone cut at 255. The old helper took all six; the new one refuses them, and still takes the right file, a
+  255-character path held whole and a name-first message cut in a 262-character path. A 254-character message (not
+  cut) still has to hold the whole path.
+- **The Mac reruns** `tools/check.sh` in a build folder under its TMPDIR (the one that failed): every smoke, the lean
+  smoke and its `_runs_verify` run among them.
+
+#### 2. swiftbuild can't link BTBHRendererTests
+- **Cause:** `HandlePoolTests.swift` declared `btbh_handle_generation_advance` itself (`@_silgen_name`) and called it;
+  the core defines it with `visibility("hidden")` (since `a6029dc1`). SwiftPM's native build links the core's objects
+  into the test bundle, where a hidden symbol still resolves; swiftbuild, Swift 6.4's default, links the bundle against
+  the core across an image boundary, where it doesn't.
+- **Fix (decided here: no export to hosts):** the rule moves to the core's private header
+  `Sources/BTBHRendererCore/btbh_handle_generation.h` as a static inline function, which `btbh_renderer_core.c`
+  includes (the core exports no symbol for it; the code is the same). A new C target,
+  `BTBHRendererCoreTestSupport` (`Tests/BTBHRendererCoreTestSupport`, in no product, a dependency of
+  `BTBHRendererTests` only), compiles the same header into `btbh_renderer_core_test_generation_advance`, which the two
+  generation tests call. Nothing a host links exports it. One test more, through the public calls alone: a released
+  slot comes back with its generation one higher.
+- **Proof here, the native build only:** the handle tests 9 of 9 and the suite (below). This machine's Swift (6.2.3,
+  Windows) takes `--build-system swiftbuild` but can't build this package with it at all: it loses the backslashes of
+  the module maps' paths (`module map file 'C:Usersduke4e...BTBHRendererCore.modulemap' not found`), drops the GPU
+  core's header search paths (`'SDL3/SDL.h' file not found`), and its build service crashed (0xC0000374); and the
+  Windows core never hid the symbol (`visibility` is under `__GNUC__`), so the failure can't be reproduced here either.
+- **The Mac reruns** `swift test` with Swift 6.4's default build system (swiftbuild) and with `--build-system native`.
+
+#### 3. The radiance cascades' blocked-light test on Metal
+- **Cause:** `testRadianceCascadesReuseRegisteredLightForIndirectColor` checks that a red omni light reaches the slab
+  through the radiance cascades (the centre's indirect red above 20 and twice green and blue), and that a caster
+  between the light and the slab dims it (`cubeBlockedRed < red - 12`). The caster takes about 5 % of the light at the
+  centre on both backends: 243 to 230 on Vulkan here (four runs, the same each time: both frames invalidate the
+  cascades' history), 243 to 231 on Metal. A margin of 12 sat on Metal's drop and a level under Vulkan's.
+- **Fix:** the margin is half the smaller drop, 6 levels (`blockedMargin`): clear of both backends and of a level of
+  rounding between them, while a caster that blocks nothing (two identical frames) still fails it. The first frame's
+  checks are unchanged.
+- **Proof:** on Vulkan it passes (243, 230). The Mac must run it (`swift test`) to see 231 pass.
+
+#### Checks
+On Windows 10 (Vulkan, RTX 3070 Ti):
+- `check.ps1` in `btbh-wt-0271-mac`: 73/73, 117 shaders (SPIR-V and MSL), the public headers C11 and C++17; again
+  after the review's fixes and after the delta review's: 73/73, 117 shaders, the headers.
+- The long build folder (item 1): 64/73 at `441444d8`, 73/73 with the fix, 73/73 after the review's fixes and 73/73
+  after the delta review's (each run in two parts: it paused while another session held the perf lock), with no "cut
+  before the file's name" line from any smoke. The texture array's and the canvas coverage shader's refusals there
+  name the file first (`Texture array: layer 3, world_detail_table_layer_3.png, is 16x16, and the first layer,
+  world_detail_table_layer_0.png, is 32x32: C:/...`); `btbh_gpu_path_name` and the smokes' helper on a separator at
+  the end, a path of separators only, NULL and a texture array's refusal cut in a 201-character folder: as wanted.
+- The Swift suite (GPU tests on, the native build system): 309 tests, 2 skipped, 0 failures, before the review's fixes
+  and again after each review's.
+- clang 19.1.5 `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__` (a wrapper that includes `SDL3/SDL.h`
+  first), with `-D_CRT_SECURE_NO_WARNINGS -Wno-language-extension-token` for this host's MSVC headers and the scene's
+  `__forceinline` (its `_MSC_VER` branch, which no Apple build takes), and `-Wno-unused-function` for the canvas's
+  `stb_image_write.h` as before: `btbh_gpu_scene.c`, `btbh_gpu_fsr3.c`, `btbh_gpu_canvas.c`,
+  `btbh_gpu_radiance_cascades.c`, `btbh_gpu_texture.c` (with `btbh_gpu_internal.h`), the twelve changed smokes,
+  `btbh_renderer_core.c` and the test support's file, 38 of 38 clean; MSVC `/W4 /WX` builds the CMake ones.
+- After the second delta review (the texture array's empty layer, the smokes' helper's stderr, wording): `check.ps1`
+  73/73, 117 shaders, the headers; the world detail smoke (now with an empty layer file, refused as `Texture array:
+  layer 1, empty_layer.png, is empty: <path>` with no stale SDL error, and SDL's error put back after a load that
+  reads) and the font smoke again, both passing; strict clang on the changed files, 16 of 16 clean.
+- Pixel identity on `3c1fa634` (the coordinator's): 0 px in all 4 modes, 0 run-verify mismatches; both reviews' fixes
+  change messages and tests only.
+- Not run: anything on Metal, and swiftbuild (item 2).
+
+The Mac reruns: `tools/check.sh` in a build folder under its TMPDIR, and `swift test` with swiftbuild and with
+`--build-system native` (GPU tests on), where `testRadianceCascadesReuseRegisteredLightForIndirectColor` should pass
+with its 231.
+
 ## [0.27.0] — 2026-12-03
 
 0.27.0: Be The Bullet Hell v2's Android start, and a temporal upscale for phones. Three parts: the start (a process-wide

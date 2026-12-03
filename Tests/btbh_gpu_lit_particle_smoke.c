@@ -51,6 +51,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_present.h"
 #include "btbh_gpu_internal.h"
 #include "btbh_gpu_particle.h"
@@ -2099,9 +2100,10 @@ static void check_old_shaders(SmokeWindow *fresh) {
     BTBHGPUSceneReport report;
     assert(render_with(fresh, &old, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("  no production_particle_lit*.frag: \"%s\"\n", report.message);
-    /* (The report's message may cut a long path short: its file's name comes first.) */
-    assert(strstr(report.message, "lit_old/production_particle_lit_2d_shadows") != NULL &&
-        strstr(report.message, "missing") != NULL);
+    /* (The report's message may cut a long path short: its file's name comes first, then the path, whole or as much
+       as the report's 255 characters hold.) */
+    assert(strstr(report.message, "shader, production_particle_lit_2d_shadows.frag.spv, is missing") != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), paths[1]));
     checks += 1;
     /* Every other batch draws: the puff as an unlit soft particle. */
     scene.batches[0].surface_variant = BTBH_GPU_SCENE_SURFACE_SOFT_PARTICLE;
@@ -2114,8 +2116,9 @@ static void check_old_shaders(SmokeWindow *fresh) {
     build_prewarm_scene(fresh, 1u, &scene);
     assert(render_with(fresh, &old, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("  a production_particle_lit_2d_shadows.frag that isn't the lit particle's: \"%s\"\n", report.message);
-    assert(strstr(report.message, "lit_old/production_particle_lit_2d_shadows") != NULL &&
-        strstr(report.message, "doesn't draw lit particles") != NULL);
+    assert(strstr(report.message, "shader, production_particle_lit_2d_shadows.frag.spv, doesn't draw lit particles") !=
+        NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), paths[1]));
     checks += 1;
     /* A static vertex shader that doesn't read the UV rect (the skinned one under its name): a rect batch fails
        naming it. */
@@ -2127,7 +2130,8 @@ static void check_old_shaders(SmokeWindow *fresh) {
     build_rect_scene(fresh, RECT_FAST_UNLIT, true, false, &scene);
     assert(render_with(fresh, &old, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("  a production_model.vert that doesn't read the UV rect: \"%s\"\n", report.message);
-    assert(strstr(report.message, "lit_old/production_model.vert") != NULL &&
+    /* (The path ends the message: whole, or as much as the report's 255 characters hold.) */
+    assert(smoke_message_names(report.message, sizeof(report.message), vertex_path) &&
         strstr(report.message, "UV rect") != NULL);
     checks += 1;
 }
@@ -2166,7 +2170,8 @@ static void check_base_shaders(SmokeWindow *now, SmokeWindow *before, const char
         free(old);
         build_rect_scene(before, (RectPath)path, true, false, &scene);
         assert(render_with(before, &base, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
-        assert(strstr(report.message, "production_model.vert") != NULL && strstr(report.message, "UV rect") != NULL);
+        assert(smoke_message_names(report.message, sizeof(report.message), base_path) &&
+            strstr(report.message, "UV rect") != NULL);
         checks += 2;
     }
     printf("  %s: unflagged batches as this release's production_model.vert draws them, to the byte; a rect "
@@ -2189,7 +2194,7 @@ static void check_base_shaders(SmokeWindow *now, SmokeWindow *before, const char
     assert(render_with(before, &with_old_source, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("  an old production_rc_material_source.vert, a rect batch that is the cascades' source: \"%s\"\n",
         report.message);
-    assert(strstr(report.message, "lit_old_rc/production_rc_material_source.vert") != NULL &&
+    assert(smoke_message_names(report.message, sizeof(report.message), source_path) &&
         strstr(report.message, "UV rect") != NULL);
     checks += 1;
 }
@@ -3084,8 +3089,9 @@ static void check_particle_shadow_old_shaders(SmokeWindow *fresh) {
     build_column(&column, fresh, 1u, true, false, 0.0f);
     assert(render_with(fresh, &old, &column.scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("  no production_particle_transmittance.vert: \"%s\"\n", report.message);
-    assert(strstr(report.message, "pshadow_old_map/production_particle_transmittance.vert") != NULL &&
-        strstr(report.message, "missing") != NULL);
+    /* (Each refusal ends with the file's path: whole, or as much as the report's 255 characters hold.) */
+    assert(strstr(report.message, "map shader, production_particle_transmittance.vert.spv, is missing") != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), path));
     column.scene.lighting.particle_shadow = 0u;
     assert(render_with(fresh, &old, &column.scene, &report) == BTBH_GPU_OK);
     checks += 2;
@@ -3097,7 +3103,7 @@ static void check_particle_shadow_old_shaders(SmokeWindow *fresh) {
     build_column(&column, fresh, 1u, true, false, 0.0f);
     assert(render_with(fresh, &old, &column.scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("  a production_particle_lit_2d_shadows.frag that doesn't read the map: \"%s\"\n", report.message);
-    assert(strstr(report.message, "pshadow_old_lit/production_particle_lit_2d_shadows") != NULL &&
+    assert(smoke_message_names(report.message, sizeof(report.message), path) &&
         strstr(report.message, "doesn't read its map") != NULL);
     checks += 1;
     /* A scene shader without the map (the unshadowed one under the _2d_shadows name), particle_shadow 2. */
@@ -3109,7 +3115,7 @@ static void check_particle_shadow_old_shaders(SmokeWindow *fresh) {
     assert(render_with(fresh, &old, &column.scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("  particle_shadow 2, a production_model_2d_shadows.frag that doesn't read the map: \"%s\"\n",
         report.message);
-    assert(strstr(report.message, "pshadow_old_scene/production_model_2d_shadows") != NULL &&
+    assert(smoke_message_names(report.message, sizeof(report.message), path) &&
         strstr(report.message, "doesn't read its map") != NULL);
     checks += 1;
 }

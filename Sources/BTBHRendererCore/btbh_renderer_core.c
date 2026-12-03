@@ -1,4 +1,5 @@
 #include "btbh_renderer_core.h"
+#include "btbh_handle_generation.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,18 +28,6 @@ static bool btbh_unpack_handle(uint64_t handle, uint32_t *index, uint32_t *gener
     *index = encoded_index - 1u;
     *generation = (uint32_t)(handle >> 32u);
     return *generation != 0u;
-}
-
-#if defined(__GNUC__)
-__attribute__((visibility("hidden")))
-#endif
-BTBHHandleResult btbh_handle_generation_advance(uint32_t generation, uint32_t *out_generation);
-
-BTBHHandleResult btbh_handle_generation_advance(uint32_t generation, uint32_t *out_generation) {
-    if (generation == 0u || !out_generation) return BTBH_HANDLE_INVALID_ARGUMENT;
-    if (generation == UINT32_MAX) return BTBH_HANDLE_EXHAUSTED;
-    *out_generation = generation + 1u;
-    return BTBH_HANDLE_OK;
 }
 
 static BTBHHandleResult btbh_handle_pool_grow(BTBHHandlePool *pool) {

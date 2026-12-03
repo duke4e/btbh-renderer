@@ -99,6 +99,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_hdr.h"
 #include "btbh_gpu_internal.h"
 
@@ -2372,11 +2373,13 @@ static void check_missing_shaders(BTBHGPUDevice *device) {
             params.split = split == 1u;
             BTBHGPUSceneReport report;
             const BTBHGPUResult result = present(&smoke, &params, &report);
-            if (result != BTBH_GPU_INVALID_ARGUMENT || strstr(report.message, missing_names[which]) == NULL) {
+            /* (The path ends the message: whole, or as much as the report's 255 characters hold.) */
+            const bool named = smoke_message_names(report.message, sizeof(report.message), missing);
+            if (result != BTBH_GPU_INVALID_ARGUMENT || !named) {
                 fprintf(stderr, "missing shader: %d '%s'\n", (int)result, report.message);
             }
             assert(result == BTBH_GPU_INVALID_ARGUMENT);
-            assert(strstr(report.message, missing_names[which]) != NULL);
+            assert(named);
             assert(!smoke.window->pending_scene_ready && smoke.window->pending_command == NULL);
         }
         /* The prewarm too. */
@@ -2390,7 +2393,8 @@ static void check_missing_shaders(BTBHGPUDevice *device) {
             partial.paths[2], partial.paths[3], partial.paths[4], partial.paths[5], partial.paths[6], partial.paths[7],
             partial.paths[8], partial.paths[9], partial.paths[10], SMOKE_SHADER_FORMAT, REF, REF, &lighting, &post,
             scene.batches, scene.count, &report);
-        assert(prewarmed == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, missing_names[which]) != NULL);
+        assert(prewarmed == BTBH_GPU_INVALID_ARGUMENT &&
+            smoke_message_names(report.message, sizeof(report.message), missing));
         close_window(&smoke);
         printf("a shader directory without %s: a frame with the flag and SSR refused (one view and two), and its "
                "prewarm, naming it; frames without SSR or without the flag drawn\n", missing_names[which]);

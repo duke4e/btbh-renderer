@@ -31,6 +31,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_cover.h"
 #include "btbh_gpu_hdr.h"
 #include "btbh_gpu_internal.h"
@@ -1739,6 +1740,24 @@ static void expect_present_refused(SmokeWindow *smoke, const Scene *scene, const
     assert(!smoke->window->pending_scene_ready && smoke->window->pending_command == NULL);
 }
 
+/* A present refused naming a cover shader in `folder` (beside the build's shaders): its file's name first, then its
+   path, whole or as much as the report's 255 characters hold (a long build folder cuts it). */
+static void expect_present_refused_in(SmokeWindow *smoke, const Scene *scene, const char *folder) {
+    char path[1300];
+    (void)snprintf(path, sizeof(path), "%s/../%s/production_model_cover", BTBH_GPU_SMOKE_SHADER_DIR, folder);
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = present(smoke, scene, &report);
+    const bool named = strstr(report.message, "cover shader, production_model_cover") != NULL &&
+        smoke_message_names(report.message, sizeof(report.message), path);
+    if (result != BTBH_GPU_INVALID_ARGUMENT || !named) {
+        fprintf(stderr, "present: expected a refusal naming a cover shader in \"%s\", got %d \"%s\"\n", path,
+            (int)result, report.message);
+    }
+    assert(result == BTBH_GPU_INVALID_ARGUMENT && named);
+    assert(!smoke->window->pending_scene_ready && smoke->window->pending_command == NULL);
+}
+
 static void check_refusals(SmokeWindow *smoke) {
     BTBHGPUSceneReport report;
     memset(&report, 0, sizeof(report));
@@ -1878,7 +1897,7 @@ static void check_old_shaders(SmokeWindow *smoke) {
     free(frame);
     scene = facets_scene(smoke, false, (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
     scene.shaders = &old;
-    expect_present_refused(smoke, &scene, "cover_old_shaders/production_model_cover");
+    expect_present_refused_in(smoke, &scene, "cover_old_shaders");
     expect_present_refused(smoke, &scene, "doesn't name the cover's block (build the shaders from 0.18.0");
     scene = ice_scene(smoke, false);
     scene.shaders = &old;
@@ -1897,8 +1916,8 @@ static void check_old_shaders(SmokeWindow *smoke) {
     set_cover(smoke, &cover);
     scene = facets_scene(smoke, false, (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
     scene.shaders = &old;
-    expect_present_refused(smoke, &scene, "cover shader is missing (build the shaders from 0.18.0");
-    expect_present_refused(smoke, &scene, "cover_none_shaders/production_model_cover");
+    expect_present_refused(smoke, &scene, ", is missing (build the shaders from 0.18.0");
+    expect_present_refused_in(smoke, &scene, "cover_none_shaders");
     scene = ice_scene(smoke, false);
     scene.shaders = &old;
     expect_present_refused(smoke, &scene, "still-ice batch's cover shader");

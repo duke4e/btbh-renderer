@@ -38,6 +38,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_distortion.h"
 #include "btbh_gpu_hdr.h"
 #include "btbh_gpu_internal.h"
@@ -1303,11 +1304,13 @@ static void check_missing_shader(BTBHGPUDevice *device) {
     set_sources(&smoke, &source, 1u, 0.0f);
     BTBHGPUSceneReport report;
     const BTBHGPUResult result = present(&smoke, &params, &report);
-    if (result != BTBH_GPU_INVALID_ARGUMENT || strstr(report.message, "production_distortion.frag") == NULL) {
+    /* (The path ends the message: whole, or as much as the report's 255 characters hold.) */
+    const bool named = smoke_message_names(report.message, sizeof(report.message), missing);
+    if (result != BTBH_GPU_INVALID_ARGUMENT || !named) {
         fprintf(stderr, "missing shader: %d '%s'\n", (int)result, report.message);
     }
     assert(result == BTBH_GPU_INVALID_ARGUMENT);
-    assert(strstr(report.message, "production_distortion.frag") != NULL);
+    assert(named);
     assert(!smoke.window->pending_scene_ready && smoke.window->pending_command == NULL);
     btbh_gpu_texture_destroy(smoke.frame);
     btbh_gpu_custom_mesh_destroy(smoke.ground);

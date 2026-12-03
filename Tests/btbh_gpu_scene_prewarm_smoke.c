@@ -30,6 +30,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_present.h"
 #include "btbh_gpu_smoke_meshes.h"
 #include "btbh_gpu_internal.h"
@@ -1290,7 +1291,7 @@ static void check_refusals(SmokeWindow *smoke, SmokeWindow *other) {
     bad[0].cull_mode = BTBH_GPU_SCENE_CULL_FRONT;
     assert(PREWARM_CALL(smoke->window, broken, SMOKE_SHADER_FORMAT, render_width, render_height, &lighting, &post,
         bad, batch_count, &report) == BTBH_GPU_INVALID_ARGUMENT);
-    assert(strstr(report.message, "missing_model.vert") != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), missing_vertex));
 #undef PREWARM_CALL
 }
 
@@ -1413,7 +1414,7 @@ static void check_target_refusals(SmokeWindow *smoke, SmokeWindow *other, BTBHGP
     BTBHGPUSceneRuntime *const runtime_before = smoke->window->scene_runtime;
     assert(TARGET_PREWARM_CALL(smoke->window, target, broken, SMOKE_SHADER_FORMAT, render_width, render_height,
         &lighting, &post, bad, batch_count, &report) == BTBH_GPU_INVALID_ARGUMENT);
-    assert(strstr(report.message, "missing_model.vert") != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), missing_vertex));
     assert(smoke->window->scene_runtime == runtime_before);
 #undef TARGET_PREWARM_CALL
     puts("target prewarm refusals: each argument, a scene waiting for its canvas, a missing shader");

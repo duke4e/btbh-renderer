@@ -71,6 +71,7 @@
 #include "btbh_gpu/btbh_gpu_sdf_terrain.h"
 #include "btbh_gpu_smoke_present.h"
 #include "btbh_gpu_smoke_meshes.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_runs_verify.h"
 #include "btbh_gpu_internal.h"
 
@@ -2546,17 +2547,31 @@ static void check_pipelines(BTBHGPUDevice *device) {
     assert(full_there != BTBH_GPU_OK);
     close_window(&bare);
     (void)copy_folder(folder, lean_names, 3u);
+    /* The refusal names the missing file first, then its path: whole, or as much as the report's 255 characters
+       hold (a long build folder cuts it, macOS's TMPDIR among them). */
+    static const char lean_missing[] =
+        ": production_model_lean.frag" SMOKE_SHADER_EXTENSION ", the lean scene shader, is missing";
+    static const char lean_spot_missing[] =
+        ": production_model_lean_spot.frag" SMOKE_SHADER_EXTENSION ", the lean scene shader, is missing";
+    char lean_path[1100];
+    char lean_spot_path[1100];
+    (void)snprintf(lean_path, sizeof(lean_path), "%s/production_model_lean.frag%s", folder, SMOKE_SHADER_EXTENSION);
+    (void)snprintf(lean_spot_path, sizeof(lean_spot_path), "%s/production_model_lean_spot.frag%s", folder,
+        SMOKE_SHADER_EXTENSION);
     SmokeWindow without_lean = open_window(device, "BTBH lean smoke: no lean file");
     frame_scene(&without_lean, true, &sun_frame);
     frame_scene(&without_lean, false, &spot_frame);
     assert(present_frame(&without_lean, &sun_frame, false, &report) == BTBH_GPU_OK);
     assert(present_frame(&without_lean, &sun_frame, true, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("pipelines: without the lean files, a lean frame: %s\n", report.message);
-    assert(strstr(report.message, "production_model_lean.frag") != NULL);
+    assert(strstr(report.message, lean_missing) != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), lean_path));
     assert(present_frame(&without_lean, &spot_frame, true, &report) == BTBH_GPU_INVALID_ARGUMENT);
-    assert(strstr(report.message, "production_model_lean_spot.frag") != NULL);
+    assert(strstr(report.message, lean_spot_missing) != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), lean_spot_path));
     (void)prewarm(&without_lean, &sun_frame, true, PREWARM_WINDOW, &result, &report);
-    assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "production_model_lean.frag") != NULL);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, lean_missing) != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), lean_path));
     assert(present_frame(&without_lean, &sun_frame, false, &report) == BTBH_GPU_OK);
     assert(btbh_gpu_scene_lean_pipeline_runtimes(without_lean.window) == 0u);
     close_window(&without_lean);
