@@ -220,13 +220,14 @@ and the lit particle's (lit). v2's bar: one depth read a pixel, at most 0.05 ms 
   with one of them pays it once). Without a distance (its pipeline couldn't be made) the batch draws unfaded, as a soft
   particle does.
 - **A host without the files** (shaders from before 0.27.1, a build that leaves them out, or a shader folder whose path
-  is too long to name them): the flagged batch draws as without the bit, to the byte (its fast unlit pipeline), **with no
-  distance pass for it** and nothing else made, and one warning in SDL's log names the file; SDL's error is left as the
-  host set it. Each scene runtime (the window's frames, its renders into targets, each kept target view) looks for
-  both files with its first frame (or prewarm) that draws a flagged batch, and counts its batches again after the look,
-  so that frame runs no distance pass for a batch whose file is missing either; it looks for each file again before it
-  makes a pipeline from it, so a file removed later falls back too (a file found missing stays so for the runtime). A
-  present never fails for it.
+  is too long to name them): the flagged batch draws as without the bit, to the byte (its fast unlit pipeline), **with
+  no distance pass for it** and nothing else made, and one warning in SDL's log names the file (category RENDER at WARN,
+  which SDL leaves out by default: `SDL_LOGGING=render=warn` shows it); SDL's error is left as the host set it. Each
+  scene runtime (the window's frames, its renders into targets, each kept target view) looks for both files with its
+  first frame (or prewarm) that draws a flagged batch, and counts its batches again after the look, so that frame runs
+  no distance pass for a batch whose file is missing either; it looks for each file again before it makes a pipeline
+  from it, so a file removed later falls back too (a file found missing stays so for the runtime). A present never fails
+  for it.
 - **Swift:** a surface shader named `soft_fade` (`u_fadeDistance`, default 0.5) gives a material no surface variant and
   the bit (`GPUSceneSurfaceProjection.batchFlags2`), so an unlit see-through material keeps the fast unlit shader and
   fades; `soft_particle` is unchanged. The scene backend writes the batch's `flags2` from it (0 for every other
@@ -332,10 +333,11 @@ CPU adds one bit test a batch in the frame's setup and its pipelines' pass.
   phone TAAU a multiplied card's fading edge is marked up to fully reactive. Its colour is right; no consumer fades a
   multiplied card today.
 - **One file there and the other missing** (a broken install, not a build that leaves both out): a batch with
-  `IN_VOLUMES` counts for the distance pass if either file is there, since which variant it takes depends on each
-  view's volumes; on a frame where it takes the missing one the pass runs for nothing. A batch without `IN_VOLUMES`
-  counts only with the plain file there, from the runtime's first frame on (the smoke checks it). With both missing, or
-  both there, the pass runs exactly when something fades.
+  `IN_VOLUMES` counts for the distance pass if either file is there (the recount doesn't look at the frame's volumes),
+  so on a frame where it takes the missing one the pass runs for nothing: with the plain file missing, every render into
+  a target and every window frame without volumes; with the volumes file missing, a window frame with volumes. A batch
+  without `IN_VOLUMES` counts only with the plain file there, from the runtime's first frame on (the smoke checks it).
+  With both missing, or both there, the pass runs exactly when something fades.
 - **The curve is the lit particle's, not `SOFT_PARTICLE`'s:** where both are used on one effect under a bend (v2's soft
   smoke beside the fire), they differ by a few hundredths at the line (the smoke test: 0.04 at a bend of 1/30).
 
@@ -357,9 +359,9 @@ CPU adds one bit test a batch in the frame's setup and its pipelines' pass.
   sampler with `SampleLevel`, one more block), and their MSL gives every resource its own index. Keep 0.27.0's three
   TAAU shaders (`production_taau_resolve_mask.frag`, `_resolve_boxes.frag`, `production_taau_silhouette.frag`) in
   `NO_METALLIB`. If the Mac's metallib step fails on the two new files, add both names there: the flagged cards then
-  draw with their hard edge on Metal (one warning in the log, no distance pass for them, nothing else changes: the
-  smoke's missing-files check counts what is made), and say so to the renderer. Leave out both or neither: with one
-  of them there, an `IN_VOLUMES` batch may still run the pass for nothing (Known).
+  draw with their hard edge on Metal (one warning in SDL's log, shown with `SDL_LOGGING=render=warn`; no distance pass
+  for them; nothing else changes: the smoke's missing-files check counts what is made), and say so to the renderer.
+  Leave out both or neither: with one of them there, an `IN_VOLUMES` batch may still run the pass for nothing (Known).
 - **Bindings:** regenerate for `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` (64) and `BTBH_GPU_SCENE_HAS_SOFT_FADE`; no struct
   changed (`flags2` is the byte v2 already writes).
 - **`Material`** (`v2-platform/src/gpu.rs`): a `soft_fade: f32` (0: off). Where v2 builds the batch: with it above 0 and

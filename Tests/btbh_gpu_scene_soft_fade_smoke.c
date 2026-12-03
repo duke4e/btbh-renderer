@@ -45,6 +45,8 @@
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_time.h>
+#include <SDL3/SDL_timer.h>
 
 #include <assert.h>
 #include <math.h>
@@ -1571,7 +1573,8 @@ static void expect_nothing_made(const BTBHGPUCreationStats *before, const char *
    for the files on: into a target, and in the window's frames with volumes set and IN_VOLUMES (both files looked for at
    once). SDL's error is left as the host set it. The copied folder is removed afterwards. The folder is this run's own
    (the runs mode and a tick in its name: the smoke and its _runs_verify run can run side by side), and an earlier run's
-   of the same mode that a crash left behind is removed first. */
+   of the same mode that a crash left behind is removed first: one older than ten minutes, so that a run of the same
+   mode still going beside this one (one started by hand) keeps its folder. */
 static void check_missing(BTBHGPUDevice *device) {
     puts("a shader directory without the soft fade's files:");
     static ShaderCopy copy;
@@ -1584,14 +1587,27 @@ static void check_missing(BTBHGPUDevice *device) {
     (void)snprintf(stale_pattern, sizeof(stale_pattern), "btbh_soft_fade_smoke_shaders_%s_*", mode);
     int stale_count = 0;
     char **stale = SDL_GlobDirectory(parent, stale_pattern, 0, &stale_count);
+    SDL_Time now = 0;
+    const bool have_now = SDL_GetCurrentTime(&now);
     if (stale != NULL) {
         for (int index = 0; index < stale_count; ++index) {
             char stale_path[1400];
             (void)snprintf(stale_path, sizeof(stale_path), "%s/%s", parent, stale[index]);
-            if (strchr(stale[index], '/') == NULL && strchr(stale[index], '\\') == NULL) {
-                uint32_t stale_removed = 0u;
-                (void)remove_folder(stale_path, &stale_removed);
+            if (strchr(stale[index], '/') != NULL || strchr(stale[index], '\\') != NULL) {
+                continue;
+            }
+            SDL_PathInfo info;
+            if (!have_now || !SDL_GetPathInfo(stale_path, &info) ||
+                now - info.modify_time < (SDL_Time)SDL_SECONDS_TO_NS(600)) {
+                printf("  left alone (not older than ten minutes, maybe a run still going): %s\n", stale[index]);
+                continue;
+            }
+            uint32_t stale_removed = 0u;
+            if (remove_folder(stale_path, &stale_removed)) {
                 printf("  an earlier run's folder removed: %s (%u files)\n", stale[index], stale_removed);
+            } else {
+                printf("  an earlier run's folder partly removed: %s (%u files; what is left named above)\n",
+                    stale[index], stale_removed);
             }
         }
         SDL_free(stale);

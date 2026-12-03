@@ -1719,10 +1719,10 @@ enum {
      *   the bit, and the distance pass's pipeline only for one whose surface_parameters0.x is above 0: prewarm with the
      *   fade the frames use). A host without the files (shaders from before 0.27.1, a build that leaves them out, or a
      *   shader folder whose path is too long to name them): the batch draws as without the bit, to the byte, with no
-     *   distance pass for it, and one warning in SDL's log names the file. Each scene runtime (the window's frames, its
-     *   renders into targets, each kept target view) looks for both files with its first such batch, and for each again
-     *   before it makes a pipeline from it (a file removed later falls back too); a file found missing stays so for
-     *   that runtime.
+     *   distance pass for it, and one warning in SDL's log (category RENDER at WARN, which SDL leaves out by default:
+     *   SDL_LOGGING=render=warn shows it) names the file. Each scene runtime (the window's frames, its renders into
+     *   targets, each kept target view) looks for both files with its first such batch, and for each again before it
+     *   makes a pipeline from it (a file removed later falls back too); a file found missing stays so for that runtime.
      * - Cost: one read of the distance a fragment, and on a frame that draws a flagged batch (one the call's
      *   scene_visibility lets in, with x above 0) the distance pass, one fullscreen pass a view at the render size (a
      *   depth read and an R32F write a pixel), which soft and lit particles and refraction share: a frame that has one

@@ -5332,12 +5332,12 @@ static bool btbh_gpu_scene_ensure_soft_fade_pipeline(
         "production_model_unlit_soft.frag.%s",
         "production_model_unlit_soft_volumes.frag.%s",
     };
+    char soft_files[2][64];
     char soft_paths[2][BTBH_GPU_SCENE_PATH_CAPACITY];
     bool soft_named[2];
     for (uint32_t variant = 0u; variant < 2u; ++variant) {
-        char filename[128];
-        (void)snprintf(filename, sizeof(filename), soft_names[variant], extension);
-        soft_named[variant] = btbh_gpu_scene_sibling_path(variant_path, filename, soft_paths[variant]);
+        (void)snprintf(soft_files[variant], sizeof(soft_files[variant]), soft_names[variant], extension);
+        soft_named[variant] = btbh_gpu_scene_sibling_path(variant_path, soft_files[variant], soft_paths[variant]);
     }
     /* The runtime's first look takes both files at once (a build makes or leaves out both), so that a runtime that
        finds them missing runs no distance pass for a batch that would take either
@@ -5371,8 +5371,9 @@ static bool btbh_gpu_scene_ensure_soft_fade_pipeline(
         } else {
             SDL_LogWarn(
                 SDL_LOG_CATEGORY_RENDER,
-                "The soft fade's shader can't be named beside this one, its folder's path being too long; batches "
-                "with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that would take it draw as without it: %s",
+                "The soft fade's shader, %s, can't be named beside %s (its folder's path is too long); batches "
+                "with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that would take it draw as without it",
+                soft_files[variant],
                 variant_path
             );
         }
