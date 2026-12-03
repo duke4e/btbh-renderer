@@ -737,16 +737,10 @@ static void *btbh_gpu_radiance_cascades_load_shader(
     void *bytes = SDL_LoadFile(path, size);
     if (bytes == NULL || size == NULL || *size == 0u) {
         SDL_free(bytes);
-        /* (Its file name first, then its path, as the scene's refusals since 0.27.1: a report cut at its 255
-           characters still names it.) */
-        const char *name = path;
-        for (const char *at = path; *at != '\0'; ++at) {
-            if (*at == '/' || *at == '\\') {
-                name = at + 1;
-            }
-        }
+        /* (Its file name first, then its path: btbh_gpu_path_name, since 0.27.1.) */
         if (message != NULL && message_capacity > 0u) {
-            (void)snprintf(message, message_capacity, "A shader file, %s, is missing or empty: %s", name, path);
+            (void)snprintf(message, message_capacity, "A shader file, %s, is missing or empty: %s",
+                btbh_gpu_path_name(path), btbh_gpu_path_text(path));
         }
         return NULL;
     }

@@ -1996,8 +1996,11 @@ BTBHGPUTexture *btbh_gpu_window_texture_array_load_ex(
         const char *path = layer_paths[layer];
         uint8_t *encoded = NULL;
         size_t encoded_size = 0u;
+        /* (Each refusal names the file first, then its whole path, then why: since 0.27.1, so that a report cut at its
+           255 characters still names it.) */
         if (!btbh_gpu_read_file(path, &encoded, &encoded_size)) {
-            btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE, "Texture array: layer %u, %s: %s", layer, path,
+            btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE,
+                "Texture array: layer %u, %s, can't be read: %s (%s)", layer, btbh_gpu_path_name(path), path,
                 SDL_GetError());
             decoded = false;
             break;
@@ -2006,8 +2009,9 @@ BTBHGPUTexture *btbh_gpu_window_texture_array_load_ex(
         uint32_t layer_height = 0u;
         if (!btbh_gpu_texture_decode_memory_rgba8(encoded, encoded_size, &pixels[layer], &layer_width,
                 &layer_height)) {
-            btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE, "Texture array: layer %u, %s: %s", layer, path,
-                stbi_failure_reason() != NULL ? stbi_failure_reason() : "can't be decoded");
+            btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE,
+                "Texture array: layer %u, %s, can't be decoded: %s (%s)", layer, btbh_gpu_path_name(path), path,
+                stbi_failure_reason() != NULL ? stbi_failure_reason() : "not an image stb_image reads");
             free(encoded);
             decoded = false;
             break;
@@ -2018,8 +2022,9 @@ BTBHGPUTexture *btbh_gpu_window_texture_array_load_ex(
             height = layer_height;
         } else if (layer_width != width || layer_height != height) {
             btbh_gpu_texture_refuse(report, BTBH_GPU_INVALID_ARGUMENT,
-                "Texture array: layer %u, %s, is %ux%u; the first layer (%s) is %ux%u", layer, path, layer_width,
-                layer_height, layer_paths[0], width, height);
+                "Texture array: layer %u, %s, is %ux%u, and the first layer, %s, is %ux%u: %s (the first: %s)", layer,
+                btbh_gpu_path_name(path), layer_width, layer_height, btbh_gpu_path_name(layer_paths[0]), width, height,
+                path, layer_paths[0]);
             decoded = false;
         }
     }

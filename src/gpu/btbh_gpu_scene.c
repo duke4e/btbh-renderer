@@ -2111,17 +2111,6 @@ static SDL_GPUShaderFormat btbh_gpu_scene_shader_format(
     }
 }
 
-/* The file name at the end of `path` (after its last '/' or '\\'). */
-static const char *btbh_gpu_scene_path_name(const char *path) {
-    const char *name = path;
-    for (const char *at = path; *at != '\0'; ++at) {
-        if (*at == '/' || *at == '\\') {
-            name = at + 1;
-        }
-    }
-    return name;
-}
-
 /* A refusal about a file the core reads (BTBH_GPU_INVALID_ARGUMENT): "<subject>, <its file name>, <problem>: <its
    path>". Since 0.27.1 every refusal that names a shader (or a lookup table beside them) by its path names the file
    first, as 0.25.0's lean messages did, so that a report cut at its 255 characters (a long build folder, such as
@@ -2133,7 +2122,8 @@ static void btbh_gpu_scene_file_error(
     const char *path
 ) {
     char message[sizeof(report->message)];
-    (void)snprintf(message, sizeof(message), "%s, %s, %s: %s", subject, btbh_gpu_scene_path_name(path), problem, path);
+    (void)snprintf(message, sizeof(message), "%s, %s, %s: %s", subject, btbh_gpu_path_name(path), problem,
+        btbh_gpu_path_text(path));
     btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
 }
 
@@ -9418,7 +9408,7 @@ static bool btbh_gpu_scene_check_lean_shader(
             sizeof(message),
             "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s, the lean scene shader, %s (build the shaders from 0.24.0 or "
             "later): %s",
-            btbh_gpu_scene_path_name(path),
+            btbh_gpu_path_name(path),
             checked == NULL ? "is missing" : "doesn't sample the dig mask",
             path
         );
@@ -9429,7 +9419,7 @@ static bool btbh_gpu_scene_check_lean_shader(
         /* RFC 0022 phase 2 (since 0.25.0): a lean file from before 0.25.0 (it names its resources, but not the baked
            surface detail), named first so that a long path cut short in the report still names it. A module stripped
            of every name can't be told apart, and isn't refused. */
-        const char *name = btbh_gpu_scene_path_name(path);
+        const char *name = btbh_gpu_path_name(path);
         char message[sizeof(report->message)];
         (void)snprintf(
             message,
@@ -9453,7 +9443,7 @@ static bool btbh_gpu_scene_check_lean_shader(
         for (uint32_t which = 0u; which < 2u; ++which) {
             if (btbh_gpu_scene_shader_check(runtime, bake_paths[which]) == NULL) {
                 /* (Its file name first, so that a long path cut short in the report still names it.) */
-                const char *name = btbh_gpu_scene_path_name(bake_paths[which]);
+                const char *name = btbh_gpu_path_name(bake_paths[which]);
                 char message[sizeof(report->message)];
                 (void)snprintf(
                     message,
@@ -11439,8 +11429,9 @@ static bool btbh_gpu_scene_check_view_shaders(
         if (checked == NULL || checked->has_clip_distance) {
             continue;
         }
-        btbh_gpu_scene_file_error(report, "Scene views need vertex shaders that write the clip distance; a vertex shader",
-            "doesn't (build the shaders from 0.16.0 or later)", path);
+        btbh_gpu_scene_file_error(report,
+            "Scene views need vertex shaders that write the clip distance, and the vertex shader",
+            "doesn't write it (build the shaders from 0.16.0 or later)", path);
         return false;
     }
     return true;

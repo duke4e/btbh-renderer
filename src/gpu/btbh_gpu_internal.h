@@ -7,6 +7,36 @@
 
 #include <stdbool.h>
 
+/* A refusal that names a file by its path names the file first, then the whole path (since 0.27.1), so that a report
+   cut at its 255 characters (a long build folder, such as macOS's TMPDIR) still names it. The name: the part of
+   `path` after its last '/' or '\\', separators at its end kept with it ("a/b/" gives "b/"); the whole path when it is
+   only separators; "(no path)" for NULL. */
+static inline const char *btbh_gpu_path_name(const char *path) {
+    if (path == NULL) {
+        return "(no path)";
+    }
+    const char *end = path;
+    while (*end != '\0') {
+        ++end;
+    }
+    while (end > path && (end[-1] == '/' || end[-1] == '\\')) {
+        --end;
+    }
+    if (end == path) {
+        return path;
+    }
+    const char *name = end;
+    while (name > path && name[-1] != '/' && name[-1] != '\\') {
+        --name;
+    }
+    return name;
+}
+
+/* A path in a refusal's text: "(no path)" for NULL. */
+static inline const char *btbh_gpu_path_text(const char *path) {
+    return path != NULL ? path : "(no path)";
+}
+
 /* One buffer of a window's geometry arena: model primitives, and custom meshes made with
    BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS (RFC 0011, since 0.10.0), take ranges of it instead of buffers of their own,
    so a frame binds a handful of buffers, not one or two per primitive (SDL tracks every bound buffer with a scan

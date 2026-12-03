@@ -1,9 +1,9 @@
 /* A report's message that names a file by its path, in the smokes (since 0.27.1). A report's message holds 255
  * characters (BTBHGPUSceneReport.message[256] and its siblings: public structs, whose size doesn't change), so in a
  * long build folder (macOS's TMPDIR, /var/folders/<2>/<28>/T/..., or a long worktree name) a message that ends with a
- * path is cut short. Since 0.27.1 every refusal that names a shader by its path names the file first, then the path:
- * a smoke checks which file a refusal names with smoke_message_names, the path whole, or the file's name and as much
- * of the path as the message kept. */
+ * path is cut short. Since 0.27.1 every refusal that names a file by its path (a shader, a lookup table, a texture
+ * array's layer) names the file first, then the path: a smoke checks which file a refusal names with
+ * smoke_message_names, the path whole, or the file's name and as much of the path as the message kept. */
 #ifndef BTBH_GPU_SMOKE_MESSAGE_H
 #define BTBH_GPU_SMOKE_MESSAGE_H
 
@@ -38,13 +38,20 @@ static inline bool smoke_message_names(const char *message, size_t capacity, con
     if (path_length <= SMOKE_MESSAGE_PATH_KEPT) {
         return false;
     }
-    const char *name = path;
-    for (const char *at = path; *at != '\0'; ++at) {
-        if (*at == '/' || *at == '\\') {
-            name = at + 1;
-        }
+    /* The file's name as the library takes it (btbh_gpu_path_name): after the last separator, those at its end kept
+       with it; the whole path when it is only separators. */
+    const char *end = path + path_length;
+    while (end > path && (end[-1] == '/' || end[-1] == '\\')) {
+        --end;
     }
-    if (name[0] == '\0' || strstr(message, name) == NULL) {
+    const char *name = end;
+    while (name > path && name[-1] != '/' && name[-1] != '\\') {
+        --name;
+    }
+    if (end == path) {
+        name = path;
+    }
+    if (strstr(message, name) == NULL) {
         fprintf(stderr, "smoke_message_names: the message was cut before the file's name (%s), so it could name any "
             "file in its folder: \"%s\"\n", name, message);
         return false;
