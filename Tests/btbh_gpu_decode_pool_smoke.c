@@ -21,7 +21,10 @@
  * bound (the 0.27.0 reviews): big.gltf, 18 images of 4 MiB each used twice, with 4 and 8 workers held to 1 byte,
  * 16 MiB, 32 MiB and the default 64 MiB: the pixels the load held and its runs in flight (each by its need: the output,
  * stb's working memory, the file) never passed the bound by more than two runs, each file was read whole once a run,
- * and the textures are the inline load's. A load that fails at its first slot with 16 images queued behind it
+ * and the textures are the inline load's. The workers against the bound deterministically (the release check's fix):
+ * the set's own calls with 1 worker and nothing taken until it settles, at 1 byte and at one held image and one run:
+ * exactly the runs, give-backs and whole-file reads the bound allows. Nothing here depends on which thread gets a job
+ * first: under load the calling thread may take every job before a worker wakes. A load that fails at its first slot with 16 images queued behind it
  * (fail_early.gltf): its leftovers cancelled, not decoded; its message and SDL_GetError() the inline load's. Then
  * three loads at once on two devices (two threads off the
  * devices' threads, and the main thread), every slot as the single-threaded run's; the pool's threads joined with the
@@ -678,6 +681,123 @@ static void load_digest(BTBHGPUDevice *device, const char *file, uint32_t materi
     btbh_gpu_window_destroy(window);
 }
 
+/* The bound's worker side, deterministically (the release check's fix): the decode set's own calls (btbh_gpu_internal.h)
+   on big.gltf's 18 files with 1 worker, and nothing taken until the worker has settled, so no take races it and the
+   end state is the bound's alone:
+   - a bound of 1 byte: the worker reads each file's head and gives every job back (18), decoding none and reading
+     none whole; the set's end cancels all 18.
+   - a bound of one held image and one run (4 MiB + a run's need + 1 MiB): it decodes exactly 2 (the second beside the
+     first's pixels), then reads each other file's head and gives it back (16), and passes over the given-back jobs
+     (waits for the bound); held and in flight never past the bound. Then the calling thread takes all 18 in order,
+     each the reference pixels, each file read whole once in all.
+   It waits for the settled counts (up to 5 minutes: under load the worker may be slow, never wrong), then checks that
+   nothing moves for 100 ms more. */
+static void run_bound_settled(void) {
+    char from[PATH_CAPACITY];
+    (void)snprintf(from, sizeof(from), "%s/placeholder.png", BTBH_GPU_SMOKE_FIXTURE_DIR);
+    size_t size = 0u;
+    void *bytes = SDL_LoadFile(from, &size);
+    assert(bytes != NULL);
+    uint8_t *reference = NULL;
+    uint32_t reference_width = 0u;
+    uint32_t reference_height = 0u;
+    assert(btbh_gpu_texture_decode_memory_rgba8((const uint8_t *)bytes, size, &reference, &reference_width,
+        &reference_height));
+    const uint64_t reference_hash = fnv1a(UINT64_C(14695981039346656037), reference,
+        (size_t)reference_width * reference_height * 4u);
+    free(reference);
+    SDL_free(bytes);
+    const uint64_t need = placeholder_need();
+    const uint64_t pixels = (uint64_t)reference_width * reference_height * 4u;
+    typedef struct Settled {
+        const char *label;
+        uint64_t ahead;
+        uint64_t decoded;      /* the worker's runs once settled */
+        uint64_t given_back;
+        bool take;             /* then the calling thread takes every job; else the set's end cancels them */
+    } Settled;
+    const Settled configs[2] = {
+        { "1 byte", 1u, 0u, BIG_IMAGES, false },
+        { "one held image and one run", pixels + need + 1024u * 1024u, 2u, BIG_IMAGES - 2u, true },
+    };
+    char paths[BIG_IMAGES][PATH_CAPACITY];
+    for (uint32_t index = 0u; index < BIG_IMAGES; ++index) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "big%02u.png", (unsigned)index);
+        smoke_path(paths[index], name);
+    }
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const Settled *config = &configs[index];
+        btbh_gpu_decode_test_set_threads(1u);
+        btbh_gpu_decode_test_set_ahead_bytes(config->ahead);
+        BTBHGPUDecodeTestStats before;
+        btbh_gpu_decode_test_stats(&before);
+        BTBHGPUDecodeSet *set = btbh_gpu_decode_set_create();
+        assert(set != NULL);
+        for (uint32_t job = 0u; job < BIG_IMAGES; ++job) {
+            assert(btbh_gpu_decode_set_add_file(set, paths[job]));
+        }
+        BTBHGPUDecodeTestStats now;
+        const uint64_t started = SDL_GetTicks();
+        bool settled = false;
+        for (;;) {
+            btbh_gpu_decode_test_stats(&now);
+            settled = now.on_workers - before.on_workers == config->decoded &&
+                now.given_back - before.given_back == config->given_back;
+            if (settled || SDL_GetTicks() - started > 300000u) {
+                break;
+            }
+            SDL_Delay(1u);
+        }
+        const double settle_ms = (double)(SDL_GetTicks() - started);
+        CHECK(settled, "settled bound, %s: after 5 minutes %llu runs and %llu given back, %llu and %llu expected",
+            config->label, (unsigned long long)(now.on_workers - before.on_workers),
+            (unsigned long long)(now.given_back - before.given_back), (unsigned long long)config->decoded,
+            (unsigned long long)config->given_back);
+        SDL_Delay(100u);
+        BTBHGPUDecodeTestStats still;
+        btbh_gpu_decode_test_stats(&still);
+        CHECK(still.on_workers == now.on_workers && still.given_back == now.given_back &&
+            still.file_reads == now.file_reads, "settled bound, %s: the worker went on after it settled", config->label);
+        CHECK(still.held_waits > before.held_waits, "settled bound, %s: the worker never passed a job over",
+            config->label);
+        CHECK(still.peak_bytes <= config->ahead, "settled bound, %s: %llu bytes held and in flight, past %llu",
+            config->label, (unsigned long long)still.peak_bytes, (unsigned long long)config->ahead);
+        CHECK(still.file_reads - before.file_reads == config->decoded,
+            "settled bound, %s: %llu files read whole for %llu runs (the others' heads only)", config->label,
+            (unsigned long long)(still.file_reads - before.file_reads), (unsigned long long)config->decoded);
+        if (config->take) {
+            for (uint32_t job = 0u; job < BIG_IMAGES; ++job) {
+                const BTBHGPUDecodeResult *result = btbh_gpu_decode_set_take_file(set, paths[job]);
+                CHECK(result != NULL && result->pixels != NULL && result->width == reference_width &&
+                    result->height == reference_height &&
+                    fnv1a(UINT64_C(14695981039346656037), result->pixels, (size_t)pixels) == reference_hash,
+                    "settled bound, %s: job %u's pixels", config->label, (unsigned)job);
+                btbh_gpu_decode_set_give_back(set, result);
+            }
+        }
+        btbh_gpu_decode_set_destroy(set);
+        BTBHGPUDecodeTestStats after;
+        btbh_gpu_decode_test_stats(&after);
+        const uint64_t reads = after.file_reads - before.file_reads;
+        const uint64_t cancelled = after.cancelled - before.cancelled;
+        printf("DECODE_SMOKE settled bound, %s, 1 worker: settled in %.0f ms: %llu runs, %llu given back after their "
+               "head, %llu waits for the bound, at most %.2f MiB held and in flight; then %llu cancelled, %llu "
+               "whole-file reads\n", config->label, settle_ms, (unsigned long long)(still.on_workers - before.on_workers),
+            (unsigned long long)(still.given_back - before.given_back),
+            (unsigned long long)(still.held_waits - before.held_waits), (double)still.peak_bytes / 1048576.0,
+            (unsigned long long)cancelled, (unsigned long long)reads);
+        if (config->take) {
+            CHECK(cancelled == 0u && reads == BIG_IMAGES, "settled bound, %s: %llu cancelled, %llu files read whole",
+                config->label, (unsigned long long)cancelled, (unsigned long long)reads);
+        } else {
+            CHECK(cancelled == BIG_IMAGES && reads == 0u, "settled bound, %s: %llu cancelled, %llu files read whole",
+                config->label, (unsigned long long)cancelled, (unsigned long long)reads);
+        }
+    }
+    btbh_gpu_decode_test_set_ahead_bytes(0u);
+}
+
 /* The bound (the 0.27.0 reviews): big.gltf's 18 images of 4 MiB, each used twice, with the workers held to a bound
    of 1 byte, 16 MiB (4 workers: one run in flight beside a held image), 32 MiB (8 workers: three runs in flight, so
    the runs in flight must count) and the default 64 MiB (4 workers; 170 MiB of runs). The load's pixels held and runs
@@ -733,11 +853,8 @@ static void run_bound(BTBHGPUDevice *device) {
             (unsigned long long)(after.jobs - before.jobs));
         CHECK(reads == BIG_IMAGES + again, "%s: %llu whole-file reads for %u images and %llu re-decodes", config->label,
             (unsigned long long)reads, (unsigned)BIG_IMAGES, (unsigned long long)again);
-        if (config->ahead != 0u) {
-            /* (18 runs of 9.5 MiB against a bound of 32 MiB or less: some worker met it.) */
-            CHECK(after.held_waits + after.given_back > before.held_waits + before.given_back,
-                "%s: the bound never held a worker back", config->label);
-        }
+        /* (How many runs the workers get, and whether one meets the bound, is the scheduler's: under load the calling
+           thread may take every job first. run_bound_settled checks the workers against the bound deterministically.) */
     }
     btbh_gpu_decode_test_set_ahead_bytes(0u);
 }
@@ -784,8 +901,8 @@ static void run_interlaced(BTBHGPUDevice *device) {
 
 /* A failed load's leftovers (the delta review's F2): fail_early.gltf's first albedo isn't there, its 16 others are the
    big images. With 2 workers the load fails at its first slot; its set's end cancels every job no worker has started
-   and then waits for the running ones, so at most the workers' runs when it failed (and the one each may have started
-   meanwhile) are read and decoded, the rest cancelled. The message and SDL_GetError() are the inline load's. */
+   and then waits for the running ones: every job ran once or was cancelled, none read whole without a decode. (How
+   many ran first is the scheduler's.) The message and SDL_GetError() are the inline load's. */
 static void run_fail_early(BTBHGPUDevice *device) {
     char path[PATH_CAPACITY];
     smoke_path(path, "fail_early.gltf");
@@ -820,10 +937,10 @@ static void run_fail_early(BTBHGPUDevice *device) {
             printf("DECODE_SMOKE fail_early.gltf, %u workers: %llu jobs, %llu run, %llu cancelled, %llu whole-file reads"
                    "\n", (unsigned)threads, (unsigned long long)jobs, (unsigned long long)ran,
                 (unsigned long long)cancelled, (unsigned long long)reads);
+            /* (How many ran before the load failed is the scheduler's: a calling thread held back lets the workers run
+               more, up to the bound. That every job ran once or was cancelled, and none read for nothing, isn't.) */
             CHECK(jobs == FAIL_EARLY_IMAGES + 1u && ran + cancelled == jobs, "fail_early.gltf: %llu jobs, %llu run, %llu "
                 "cancelled", (unsigned long long)jobs, (unsigned long long)ran, (unsigned long long)cancelled);
-            CHECK(ran <= 2u * threads + 1u, "fail_early.gltf: %llu jobs ran after the load failed at its first slot "
-                "(the workers kept decoding its leftovers)", (unsigned long long)ran);
             CHECK(reads <= ran, "fail_early.gltf: %llu reads for %llu runs", (unsigned long long)reads,
                 (unsigned long long)ran);
         }
@@ -1031,9 +1148,9 @@ static int run_smoke(void) {
         if (config->ahead == 1u) {
             /* (Every pixel past the bound: the workers decode nothing that has a size, the calling thread decodes each
                image it takes, one at a time, two for an ORM, and frees it at once; a later take decodes again, as
-               0.26.1 decoded each use. The smoke's largest image is a.png, 4 MiB.) */
-            CHECK(after.held_waits + after.given_back > before.held_waits + before.given_back,
-                "%s: no worker waited for the bound", config->label);
+               0.26.1 decoded each use. The smoke's largest image is a.png, 4 MiB. Whether a worker meets the bound
+               first or the calling thread takes every job before a worker wakes is the scheduler's: that is checked
+               deterministically by run_bound_settled, not here.) */
             CHECK(after.peak_bytes <= 1u + 2u * placeholder_need(), "%s: %llu bytes held and in flight",
                 config->label, (unsigned long long)after.peak_bytes);
         }
@@ -1062,6 +1179,7 @@ static int run_smoke(void) {
     CHECK(worker_decodes == 22u, "with workers: %llu decodes, 22 expected", (unsigned long long)worker_decodes);
 
     btbh_gpu_load_log_test_set_level(0u);
+    run_bound_settled();
     run_bound(device);
     run_fail_early(device);
     run_interlaced(device);

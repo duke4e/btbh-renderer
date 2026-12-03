@@ -116,10 +116,13 @@ still made lazily at frame 0 (73 ms; 41-57 with a warm pipeline cache): the scen
   0, 1 and 2, and a decoded-ahead bound of one byte, each against no workers: every slot's sharing, size, mips, format
   and texels (every level read back), every failure's message and `SDL_GetError()` after it, the window's textures
   after the destroys, the decodes (30 inline, 22 used with workers); the bound: a model of 18 images of 4 MiB (a run's
-  need 9.46 MiB), each used twice, with 4 and 8 workers held to 1 byte, 16 MiB, 32 MiB and the default 64 MiB, the
+  need 9.97 MiB), each used twice, with 4 and 8 workers held to 1 byte, 16 MiB, 32 MiB and the default 64 MiB, the
   pixels held and the runs in flight never past the bound and two runs, each file read whole once a run (a re-decode
-  after an early free reads it again), the textures the inline load's; a load that fails at its first slot with 16
-  images behind it: its leftovers cancelled (at most the workers' runs read and decoded), its message and
+  after an early free reads it again), the textures the inline load's; the workers against the bound
+  deterministically, through the decode set's own calls with 1 worker and nothing taken until it settles: at 1 byte no
+  run, 18 jobs given back after their head and no file read whole; at one held image and one run exactly 2 runs and
+  16 give-backs, never past the bound, then every job taken with the reference pixels; a load that fails at its first
+  slot with 16 images behind it: every job run once or cancelled, none read for nothing, its message and
   `SDL_GetError()` the inline load's; a model of three interlaced PNGs (8 bits RGBA, 16 bits RGBA, 8 bits RGB) through
   2 workers, its textures the inline load's; three loads at once on two devices (two threads
   off the devices' thread and the main thread), each as the single-threaded run; the pool joined with the last device
@@ -245,6 +248,14 @@ After the third review's fixes (the same machine):
   the test's 23 decodes (its fixtures, v2's 18 JPEGs and the embedded one) at most 0.806 of the need. A PNG whose
   64 KiB head ends inside a 70,000-byte tEXt chunk, and one with an unknown critical chunk: the calling thread's.
 - The decode pool smoke 5 times: every run passed; the interlaced model through 2 workers the inline load's.
+
+The release check's fix (the decode pool smoke failed once under heavy load, "no worker waited for the bound", its
+calling thread having taken every job before a worker woke): the smoke now asserts nothing that depends on which thread
+gets a job first. Three checks went: the 1-byte configuration's "a worker waited for the bound", the bound runs'
+"the bound held a worker back", and the failed load's "at most the workers' runs ran"; the bound's worker side is
+checked deterministically instead (above). Test changes only.
+- The decode pool smoke 10 times in a row under a CPU hog on every logical core (32 busy processes, the CPU at 100 %)
+  and 10 times without: every run passed.
 - Both JPEG tools on v2's assets with `--expect-files 18 --expect-embedded 1`: 0 differ, exit 0; the failing cases as
   before (16 of 16).
 - clang 19, natively and as `__APPLE__`: 22/22 clean; aarch64 and MSVC ARM64 as before, clean. The phone tool's
