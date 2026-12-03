@@ -21,13 +21,13 @@ a static inline function (the Swift package's core; the same code). Hosts change
   `btbh_gpu_scene_lean_smoke` (and its `_runs_verify` run) looked for at its end (line 2555). Other smokes asserted a
   file's name or path at the end of such a message too; earlier releases shortened their folders' names instead
   (`lift_old`, `table_old`, `views_old`), which only moved the limit.
-- **The library's messages (decided here, completed after two reviews): every refusal that names a file by its path
-  names the file first**, as 0.25.0's lean detail messages already did, so that a cut message still names the file
-  for a host too. The path stays whole after it. One form, `<subject>, <file name>, <problem>: <path>`, through a helper
-  in `btbh_gpu_scene.c` (`btbh_gpu_scene_file_error`), and the same in `btbh_gpu_canvas.c`,
+- **The library's messages (decided here, completed after three reviews): every refusal the renderer words itself that
+  names a file by its path names the file first**, as 0.25.0's lean detail messages already did, so that a cut message
+  still names the file for a host too. The path stays whole after it. One form, `<subject>, <file name>, <problem>:
+  <path>`, through a helper in `btbh_gpu_scene.c` (`btbh_gpu_scene_file_error`), and the same in `btbh_gpu_canvas.c`,
   `btbh_gpu_radiance_cascades.c`, `btbh_gpu_texture.c` and `btbh_gpu_fsr3.c`; the name comes from one helper,
   `btbh_gpu_path_name` in `btbh_gpu_internal.h` (after the last `/` or `\`, separators at the end kept with it, the
-  whole path when it is only separators, `(no path)` for NULL):
+  whole path when it is only separators, `(no path)` for NULL), FSR 3's from the file name it builds itself:
   - the files the core picks beside the host's: `BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: production_model_lean.frag.spv,
     the lean scene shader, is missing (build the shaders from 0.24.0 or later): <path>` (also `doesn't sample the dig
     mask`); `A batch has a height_lift, and its vertex shader, <name>, is missing (...)` (also `doesn't read a
@@ -49,22 +49,26 @@ a static inline function (the Swift package's core; the same code). Hosts change
     which replaced that message with its own, path last: `A one-channel texture (an R8 font atlas) needs the coverage
     shader, <name>, and it is missing or empty: <path>`. The scene's two lookup tables beside the shaders (SMAA's, the
     BRDF's): `A lookup table's file, <name>, is missing or not its size: <path>`;
-  - a texture array's layer, a file the host names: `Texture array: layer <n>, <name>, can't be read: <path>
-    (<why>)`, `... can't be decoded: <path> (<why>)`, and `Texture array: layer <n>, <name>, is <w>x<h>, and the first
-    layer, <name>, is <w>x<h>: <path> (the first: <path>)` (was the path second and the reason or the first layer
-    after it).
+  - a texture array's layer, a file the host names: `Texture array: layer <n>, <name>, can't be read: <path> (<SDL's
+    error>)`, or `... is empty: <path>` and `... can't be read whole: <path>` when SDL gives no reason (SDL's error is
+    cleared for the read and put back when the layer reads, so a stale one isn't given), `... can't be decoded: <path>
+    (<why>)`, and `Texture array: layer <n>, <name>, is <w>x<h>, and the first layer, <name>, is <w>x<h>: <path> (the
+    first: <path>)` (was the path second and the reason or the first layer after it).
+
+  Not the renderer's words, and not changed: SDL's own `Couldn't open <path>`, which a single texture's or a font's
+  read passes on unchanged as its report's message, still ends with the path.
 - **The smokes hold at any path length:** `Tests/btbh_gpu_smoke_message.h`'s `smoke_message_names(message, capacity,
   path)` is true when the message holds the path whole; or when the message filled its capacity (255 characters of 256),
   names the file (the part of `path` after its last separator, taken as `btbh_gpu_path_name` takes it, anywhere in the
   message: the refusal names it first) and ends with the path's first characters (at least 32: every such message says
   what it is about in fewer than 223). So a cut message must name the right file and the folder as far as it kept it;
-  one cut before the file's name fails, saying so on stderr; an empty path fails. A smoke checks the file's name where
-  the message puts it first, and the path with the helper: the lean smoke (its three refusals), the height lift smoke
-  (2), the lit particle smoke (8), the cover smoke (its two folders, and the missing shader's text without "cover shader
-  is"), the world detail smoke (4, the texture array's two among them), the prewarm smoke (2), the SSR half smoke, the
-  distortion smoke, the volumes smoke (2), the views smoke (its refusal helper; the clip distance by `old.paths[0]`),
-  the SDF terrain smoke and the RC tops smoke's old-shader run (now given its folder). The font smoke's canvas refusal
-  names a fixed relative path and is unaffected.
+  one without the file's name fails, and says on stderr whether it names another file or was cut before the name; an
+  empty path fails. A smoke checks the file's name where the message puts it first, and the path with the helper: the
+  lean smoke (its three refusals), the height lift smoke (2), the lit particle smoke (8), the cover smoke (its two
+  folders, and the missing shader's text without "cover shader is"), the world detail smoke (4, the texture array's two
+  among them), the prewarm smoke (2), the SSR half smoke, the distortion smoke, the volumes smoke (2), the views smoke
+  (its refusal helper; the clip distance by `old.paths[0]`), the SDF terrain smoke and the RC tops smoke's old-shader
+  run (now given its folder). The font smoke's canvas refusal names a fixed relative path and is unaffected.
 - **Proof (Windows, Vulkan):** a build folder named for it,
   `%LOCALAPPDATA%\btbh-wt-0271-mac-long-build-folder-pad-0123`, where the lean refusal is 255 characters as on the
   Mac. At `441444d8`: 64 of 73 tests pass; the lean smoke fails at line 2555 exactly as on the Mac, and so do the
@@ -132,6 +136,10 @@ On Windows 10 (Vulkan, RTX 3070 Ti):
   `stb_image_write.h` as before: `btbh_gpu_scene.c`, `btbh_gpu_fsr3.c`, `btbh_gpu_canvas.c`,
   `btbh_gpu_radiance_cascades.c`, `btbh_gpu_texture.c` (with `btbh_gpu_internal.h`), the twelve changed smokes,
   `btbh_renderer_core.c` and the test support's file, 38 of 38 clean; MSVC `/W4 /WX` builds the CMake ones.
+- After the second delta review (the texture array's empty layer, the smokes' helper's stderr, wording): `check.ps1`
+  73/73, 117 shaders, the headers; the world detail smoke (now with an empty layer file, refused as `Texture array:
+  layer 1, empty_layer.png, is empty: <path>` with no stale SDL error, and SDL's error put back after a load that
+  reads) and the font smoke again, both passing; strict clang on the changed files, 16 of 16 clean.
 - Pixel identity on `3c1fa634` (the coordinator's): 0 px in all 4 modes, 0 run-verify mismatches; both reviews' fixes
   change messages and tests only.
 - Not run: anything on Metal, and swiftbuild (item 2).

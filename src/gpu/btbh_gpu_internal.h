@@ -22,9 +22,7 @@ static inline const char *btbh_gpu_path_name(const char *path) {
     while (end > path && (end[-1] == '/' || end[-1] == '\\')) {
         --end;
     }
-    if (end == path) {
-        return path;
-    }
+    /* (Only separators: `end` is `path`, and so is the name.) */
     const char *name = end;
     while (name > path && name[-1] != '/' && name[-1] != '\\') {
         --name;

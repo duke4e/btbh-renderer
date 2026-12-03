@@ -3231,10 +3231,13 @@ static void check_table_refusals(SmokeWindow *smoke, SmokeWindow *other) {
         free(image);
         path_list[layer] = paths[layer];
     }
+    /* (Since 0.27.1 a load clears SDL's error for each layer's read and puts it back when the layer reads.) */
+    (void)SDL_SetError("an error from before the load");
     BTBHGPUTexture *loaded = btbh_gpu_window_texture_array_load_ex(smoke->window, path_list, 3u, 1u,
         BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &report);
     assert(loaded != NULL && report.width == 32u && report.height == 32u && report.mip_count == 6u &&
         loaded->layer_count == 3u);
+    assert(strcmp(SDL_GetError(), "an error from before the load") == 0);
     btbh_gpu_texture_destroy(loaded);
     assert(btbh_gpu_window_texture_array_load_ex(smoke->window, path_list, 4u, 1u,
         BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
@@ -3249,6 +3252,21 @@ static void check_table_refusals(SmokeWindow *smoke, SmokeWindow *other) {
         BTBH_GPU_TEXTURE_FILTER_NEAREST, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
         &report) == NULL);
     assert(report.result != BTBH_GPU_OK && smoke_message_names(report.message, sizeof(report.message), missing));
+    /* An empty layer file (since 0.27.1): "is empty", named first, and no stale SDL error given as its reason. */
+    char empty[1100];
+    (void)snprintf(empty, sizeof(empty), "%s/empty_layer.png", BTBH_GPU_SMOKE_SHADER_DIR);
+    SDL_IOStream *empty_file = SDL_IOFromFile(empty, "wb");
+    assert(empty_file != NULL && SDL_CloseIO(empty_file));
+    (void)SDL_SetError("a stale error from before the load");
+    const char *empty_list[2] = { paths[0], empty };
+    assert(btbh_gpu_window_texture_array_load_ex(smoke->window, empty_list, 2u, 0u,
+        BTBH_GPU_TEXTURE_FILTER_NEAREST, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+        &report) == NULL);
+    printf("arrays from files: an empty layer file refused: \"%s\"\n", report.message);
+    assert(report.result != BTBH_GPU_OK && strstr(report.message, "Texture array: layer 1, empty_layer.png, is empty: ")
+        != NULL && strstr(report.message, "stale") == NULL &&
+        smoke_message_names(report.message, sizeof(report.message), empty));
+    (void)SDL_RemovePath(empty);
     for (uint32_t layer = 0u; layer < 4u; ++layer) {
         (void)SDL_RemovePath(paths[layer]);
     }

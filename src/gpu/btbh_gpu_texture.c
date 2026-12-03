@@ -1996,15 +1996,30 @@ BTBHGPUTexture *btbh_gpu_window_texture_array_load_ex(
         const char *path = layer_paths[layer];
         uint8_t *encoded = NULL;
         size_t encoded_size = 0u;
-        /* (Each refusal names the file first, then its whole path, then why: since 0.27.1, so that a report cut at its
-           255 characters still names it.) */
+        /* (Each refusal names the file first, the whole path after it: since 0.27.1, so that a report cut at its 255
+           characters still names it. SDL's error is cleared for the read, so that a stale one isn't given as its
+           reason, and put back as it was when the layer reads: an empty file, or one not read whole, sets none.) */
+        BTBHGPUHDRSavedError saved;
+        btbh_gpu_hdr_save_error(&saved);
+        SDL_ClearError();
         if (!btbh_gpu_read_file(path, &encoded, &encoded_size)) {
-            btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE,
-                "Texture array: layer %u, %s, can't be read: %s (%s)", layer, btbh_gpu_path_name(path), path,
-                SDL_GetError());
+            const char *why = SDL_GetError();
+            SDL_PathInfo info;
+            if (why[0] != '\0') {
+                btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE,
+                    "Texture array: layer %u, %s, can't be read: %s (%s)", layer, btbh_gpu_path_name(path), path, why);
+            } else if (SDL_GetPathInfo(path, &info) && info.size == 0u) {
+                btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE, "Texture array: layer %u, %s, is empty: %s",
+                    layer, btbh_gpu_path_name(path), path);
+            } else {
+                btbh_gpu_texture_refuse(report, BTBH_GPU_DEVICE_FAILURE,
+                    "Texture array: layer %u, %s, can't be read whole: %s", layer, btbh_gpu_path_name(path), path);
+            }
+            btbh_gpu_hdr_discard_error(&saved);
             decoded = false;
             break;
         }
+        btbh_gpu_hdr_restore_error(&saved);
         uint32_t layer_width = 0u;
         uint32_t layer_height = 0u;
         if (!btbh_gpu_texture_decode_memory_rgba8(encoded, encoded_size, &pixels[layer], &layer_width,
