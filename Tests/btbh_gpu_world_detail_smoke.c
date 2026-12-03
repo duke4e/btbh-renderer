@@ -86,6 +86,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_meshes.h"
 #include "btbh_gpu_internal.h"
 #include "btbh_gpu_package_internal.h"
@@ -2065,7 +2066,7 @@ static void check_refusals(SmokeWindow *smoke, SmokeWindow *other) {
         uint8_t *refused_image = render_scene(other, &old, other->gallery, &old_scene, old_batches,
             BTBH_GPU_INVALID_ARGUMENT, &report);
         assert(refused_image == NULL);
-        assert(strstr(report.message, old.paths[7]) != NULL);
+        assert(smoke_message_names(report.message, sizeof(report.message), old.paths[7]));
         printf("old shaders: \"%s\"\n", report.message);
         /* Without the detail (or with one that has no texture) it draws, as before. */
         uint8_t *plain = render_scene(other, &old, other->gallery, &old_scene, NULL, BTBH_GPU_OK, &report);
@@ -3238,7 +3239,8 @@ static void check_table_refusals(SmokeWindow *smoke, SmokeWindow *other) {
     assert(btbh_gpu_window_texture_array_load_ex(smoke->window, path_list, 4u, 1u,
         BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
         &report) == NULL);
-    assert(report.result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, paths[3]) != NULL);
+    assert(report.result == BTBH_GPU_INVALID_ARGUMENT &&
+        smoke_message_names(report.message, sizeof(report.message), paths[3]));
     printf("arrays from files: three 32^2 layers with 6 mips; a fourth of 16^2 refused: \"%s\"\n", report.message);
     char missing[1100];
     (void)snprintf(missing, sizeof(missing), "%s/no_such_layer.png", BTBH_GPU_SMOKE_SHADER_DIR);
@@ -3246,7 +3248,7 @@ static void check_table_refusals(SmokeWindow *smoke, SmokeWindow *other) {
     assert(btbh_gpu_window_texture_array_load_ex(smoke->window, missing_list, 2u, 0u,
         BTBH_GPU_TEXTURE_FILTER_NEAREST, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
         &report) == NULL);
-    assert(report.result != BTBH_GPU_OK && strstr(report.message, missing) != NULL);
+    assert(report.result != BTBH_GPU_OK && smoke_message_names(report.message, sizeof(report.message), missing));
     for (uint32_t layer = 0u; layer < 4u; ++layer) {
         (void)SDL_RemovePath(paths[layer]);
     }
@@ -3399,8 +3401,7 @@ static void check_table_refusals(SmokeWindow *smoke, SmokeWindow *other) {
             ShaderCopy copy;
             memset(&copy, 0, sizeof(copy));
             (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
-            /* A short name: the refusal names the file by its whole path in the report's 255 characters, which a long
-               build directory's path filled. */
+            /* (The refusal ends with the file's path: whole, or as much as the report's 255 characters hold.) */
             (void)snprintf(copy.to, sizeof(copy.to), "%s/../table_old", BTBH_GPU_SMOKE_SHADER_DIR);
             (void)SDL_CreateDirectory(copy.to);
             SDL_PathInfo directory_info;
@@ -3430,7 +3431,7 @@ static void check_table_refusals(SmokeWindow *smoke, SmokeWindow *other) {
             uint8_t *refused_image = render_scene(&fresh, &old, fresh.gallery, &old_scene, old_batches,
                 BTBH_GPU_INVALID_ARGUMENT, &scene_report);
             assert(refused_image == NULL);
-            assert(strstr(scene_report.message, stale_path) != NULL);
+            assert(smoke_message_names(scene_report.message, sizeof(scene_report.message), stale_path));
             printf("old shaders (%s stale): \"%s\"\n", stale[which], scene_report.message);
             static Scene current_scene;
             gallery_scene(0u, smoke, &current_scene);

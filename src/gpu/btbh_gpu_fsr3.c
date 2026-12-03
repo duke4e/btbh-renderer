@@ -129,7 +129,10 @@ static SDL_GPUComputePipeline *btbh_gpu_fsr3_create_pipeline(
     void *bytes = SDL_LoadFile(path, &size);
     if (bytes == NULL || size == 0u) {
         SDL_free(bytes);
-        btbh_gpu_fsr3_message(message, message_capacity, "FSR3 shader is missing", path);
+        /* (Its file name first, so that a long path cut short in a report still names it: since 0.27.1.) */
+        char missing[sizeof(filename) + 32u];
+        (void)snprintf(missing, sizeof(missing), "FSR3 shader, %s, is missing", filename);
+        btbh_gpu_fsr3_message(message, message_capacity, missing, path);
         return NULL;
     }
     SDL_GPUComputePipelineCreateInfo info;

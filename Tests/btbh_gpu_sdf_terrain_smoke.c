@@ -27,6 +27,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_meshes.h"
 #include "btbh_gpu_internal.h"
 #include "btbh_gpu_package_internal.h"
@@ -411,7 +412,7 @@ static uint8_t *render(Scene *scene, RenderOptions options) {
         printf("old shaders with dug_by: %s%s", report.message, NEWLINE);
         assert(result == BTBH_GPU_INVALID_ARGUMENT);
         assert(strstr(report.message, "dig mask") != NULL);
-        assert(strstr(report.message, shader_paths[7]) != NULL);
+        assert(smoke_message_names(report.message, sizeof(report.message), shader_paths[7]));
         free(instances);
         free(batches);
         free(shadow_visibility);

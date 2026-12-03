@@ -68,6 +68,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_internal.h"
 #include "btbh_gpu_volumes.h"
 
@@ -5018,7 +5019,11 @@ static void check_missing_shader(BTBHGPUDevice *device) {
     grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);
     set_volumes(&smoke, &grid.volumes);
     const BTBHGPUResult result = present(&smoke, &params, &report);
-    assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "production_volume_froxel.comp") != NULL);
+    /* (The path ends the message: whole, or as much as the report's 255 characters hold.) */
+    char froxel_path[1200];
+    (void)snprintf(froxel_path, sizeof(froxel_path), "%s/production_volume_froxel.comp", copy.to);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT &&
+        smoke_message_names(report.message, sizeof(report.message), froxel_path));
     /* The analytic tier needs no compute shader. */
     grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true);
     set_volumes(&smoke, &grid.volumes);
@@ -5050,8 +5055,10 @@ static void check_missing_shader(BTBHGPUDevice *device) {
     params.shaders = &without_variant;
     set_volumes(&other, &grid.volumes);
     const BTBHGPUResult variant_result = present(&other, &params, &report);
+    char variant_path[1200];
+    (void)snprintf(variant_path, sizeof(variant_path), "%s/production_volume_integrate_global_cap.comp", variant.to);
     assert(variant_result == BTBH_GPU_INVALID_ARGUMENT &&
-        strstr(report.message, "production_volume_integrate_global_cap.comp") != NULL);
+        smoke_message_names(report.message, sizeof(report.message), variant_path));
     case_extra_flags = 0u;
     case_maximum_opacity = 0.0f;
     grid_case(&grid, NULL, NULL, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true);

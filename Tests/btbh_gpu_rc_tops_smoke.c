@@ -52,6 +52,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_meshes.h"
 #include "btbh_gpu_internal.h"
 
@@ -1428,8 +1429,11 @@ static void check_prewarm(SmokeWindow *smoke) {
     printf("prewarm with tops: ok\n");
 }
 
-/* An earlier release's shaders under this core: the gallery as with this release's, and tops refused. */
-static void check_old_shaders(SmokeWindow *old, uint8_t *const *images) {
+/* An earlier release's shaders under this core (in `directory`): the gallery as with this release's, and tops refused,
+   naming its trace shader (the path ends the message: whole, or as much as the report's 255 characters hold). */
+static void check_old_shaders(SmokeWindow *old, uint8_t *const *images, const char *directory) {
+    char trace_path[1200];
+    (void)snprintf(trace_path, sizeof(trace_path), "%s/production_hrc_trace.comp", directory);
     uint8_t **old_images = check_gallery(old, images, false);
     free_images(old_images);
     Options options = street_options("old shaders", BTBH_GPU_SCENE_RC_HIGH, true);
@@ -1439,11 +1443,11 @@ static void check_old_shaders(SmokeWindow *old, uint8_t *const *images) {
     BTBHGPUSceneReport report;
     (void)render_scene(old, &scene, BTBH_GPU_INVALID_ARGUMENT, &report);
     printf("old shaders, tops on: refused: %s\n", report.message);
-    assert(strstr(report.message, "production_hrc_trace.comp") != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), trace_path));
     const BTBHGPUResult result = prewarm(old, &options, &report);
     printf("old shaders, tops on, prewarm: %d: %s\n", (int)result, report.message);
     assert(result == BTBH_GPU_INVALID_ARGUMENT);
-    assert(strstr(report.message, "production_hrc_trace.comp") != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), trace_path));
 }
 #endif
 
@@ -1536,7 +1540,7 @@ int main(void) {
         if (load_shader_paths(&old_paths, old_dir)) {
             SmokeWindow old = open_smoke_window(device, "BTBH RC tops smoke (old shaders)",
                 (const ShaderPaths *)&old_paths);
-            check_old_shaders(&old, images);
+            check_old_shaders(&old, images, old_dir);
             close_smoke_window(&old);
         } else {
             fprintf(stderr, "BTBH_RC_TOPS_OLD_SHADER_DIR: no shaders in %s\n", old_dir);

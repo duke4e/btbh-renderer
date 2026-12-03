@@ -27,6 +27,7 @@
 #undef NDEBUG
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_smoke_present.h"
 #include "btbh_gpu_internal.h"
 #include "btbh_gpu_height_lift.h"
@@ -1345,8 +1346,8 @@ static void check_old_shaders(SmokeWindow *fresh) {
     ShaderCopy copy;
     memset(&copy, 0, sizeof(copy));
     (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
-    /* A short name: the refusal names the file by its whole path in the report's 255 characters, which a long
-       build directory's path filled. */
+    /* (The refusal names the file, then its path, whole or as much as the report's 255 characters hold: a long build
+       folder cuts it.) */
     (void)snprintf(copy.to, sizeof(copy.to), "%s/../lift_old", BTBH_GPU_SMOKE_SHADER_DIR);
     (void)SDL_CreateDirectory(copy.to);
     assert(SDL_EnumerateDirectory(copy.from, copy_shader_file, &copy));
@@ -1363,7 +1364,8 @@ static void check_old_shaders(SmokeWindow *fresh) {
     BTBHGPUSceneReport report;
     assert(render_with(fresh, &old, &scene, NULL, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("old shaders, no production_model_lift.vert: \"%s\"\n", report.message);
-    assert(strstr(report.message, lift_path) != NULL && strstr(report.message, "missing") != NULL);
+    assert(strstr(report.message, "vertex shader, production_model_lift.vert.spv, is missing") != NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), lift_path));
     build_scene(fresh, &sun, MODE_FLAT, &scene);
     assert(render_with(fresh, &old, &scene, NULL, &report) == BTBH_GPU_OK);
     /* A production_model_lift.vert that doesn't lift (production_model.vert under its name): refused. */
@@ -1373,7 +1375,9 @@ static void check_old_shaders(SmokeWindow *fresh) {
     build_scene(fresh, &sun, MODE_LIFTED, &scene);
     assert(render_with(fresh, &old, &scene, NULL, &report) == BTBH_GPU_INVALID_ARGUMENT);
     printf("old shaders, a production_model_lift.vert that doesn't lift: \"%s\"\n", report.message);
-    assert(strstr(report.message, lift_path) != NULL && strstr(report.message, "doesn't read a heightfield") != NULL);
+    assert(strstr(report.message, "vertex shader, production_model_lift.vert.spv, doesn't read a heightfield") !=
+        NULL);
+    assert(smoke_message_names(report.message, sizeof(report.message), lift_path));
 }
 
 /* ------------------------------------------------------------------------------------------------ main */
