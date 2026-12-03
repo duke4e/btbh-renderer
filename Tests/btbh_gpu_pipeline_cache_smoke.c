@@ -1869,9 +1869,14 @@ int main(void) {
         printf("btbh_gpu_pipeline_cache_smoke: no GPU device, skipped\n");
         return SMOKE_SKIP;
     }
-    btbh_gpu_device_destroy(probe);
+    /* (The probe, its cache off, stays alive to the end: this smoke makes and destroys some 40 devices, a host one. With
+       no other device alive the NVIDIA driver (32.0.16.2114) stops its worker threads at each device's end and starts
+       them again with the next; under a heavy CPU load one started late called through its freed data, an access
+       violation in nvoglv64.dll's own thread, in 3 of the release check fix's loaded runs. A device alive throughout
+       keeps them.) */
     check_without_cache();
     check_cache();
+    btbh_gpu_device_destroy(probe);
     printf("btbh_gpu_pipeline_cache_smoke: passed\n");
     return 0;
 }
