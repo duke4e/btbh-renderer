@@ -62,7 +62,9 @@ Be The Bullet Hell v2 adopted it (its branch `n34-renderer-027`) and ran the rel
 - Windows: v2's 1,759 tests, its pixel comparison against 0.26.1 with no difference that holds across runs, and the
   phone upscale forced on: nothing made after frame 0, the same world, the kaiju solid. v2 leaves the pipeline cache off
   on Windows (NVIDIA's own disk cache: a 61 ms prewarm, against 55 ms warm and 231 ms cold with the file).
-- Still to run: the iPhone (v2 to its menu), and the NEON check's test binary on the phone (below).
+- The iPhone Air (Metal), v2's release build on `aadc6a8c` to its menu: the bodies in 203 ms (72 decodes of 72 distinct
+  images), the prewarm 197 (131 graphics pipelines) in 36.7 ms, nothing made at frame 0 or after, no error line. Still
+  to run: the NEON check's test binary on the phone (below).
 
 ### The start
 
