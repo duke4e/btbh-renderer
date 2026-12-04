@@ -2040,6 +2040,40 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_soft_fade_smoke COMMAND btbh_gpu_scene_soft_fade_smoke)
         set_tests_properties(btbh_gpu_scene_soft_fade_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # The glTF winding (since 0.28.0, the loader reverses a glTF's triangles): Tests/Fixtures/winding-cube*.gltf
+        # (indexed, index-less, under a mirroring node, skinned) under a sun against the same cube as a custom mesh
+        # wound clockwise, culled back, none and front, under each sun shadow filter, and the loaded meshes' indices
+        # (a hidden window; BTBH_WINDING_SMOKE_DUMP=<dir> writes the pictures).
+        add_executable(btbh_gpu_gltf_winding_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_gltf_winding_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_gltf_winding_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_gltf_winding_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_gltf_winding_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_gltf_winding_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_gltf_winding_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_gltf_winding_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_gltf_winding_smoke COMMAND btbh_gpu_gltf_winding_smoke)
+        set_tests_properties(btbh_gpu_gltf_winding_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke
