@@ -3584,6 +3584,11 @@ BTBHGPUResult btbh_gpu_write_png_rgba8(
     uint32_t height,
     const uint8_t *rgba8
 );
+/* Front faces wind clockwise round their outward normal (BTBHGPUSceneCullMode's BACK culls the others), in custom
+ * meshes and loaded models alike. Since 0.28.0 a glTF's triangles (counter-clockwise in the file) are reversed at load,
+ * except an unskinned primitive's under a node whose global transform mirrors (which its baked vertices already turn
+ * clockwise); btbh_gpu_model_mesh_copy_indices gives the reversed order. A skinned primitive whose joints mirror it at
+ * draw time (a palette's determinant below 0) turns counter-clockwise again: the host draws it with the other cull. */
 BTBHGPUModel *btbh_gpu_window_model_load(
     BTBHGPUWindow *window,
     const char *path,

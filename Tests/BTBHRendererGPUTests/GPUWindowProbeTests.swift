@@ -1795,13 +1795,10 @@ final class GPUWindowProbeTests: XCTestCase {
             "nointerpolation float animated_model : TEXCOORD8;"
         ))
         XCTAssertTrue(fragmentShader.contains(
-            "input.animated_model > 0.5f"
+            "const bool flip_normal = !input.is_front_face;"
         ))
-        XCTAssertTrue(fragmentShader.contains(
+        XCTAssertFalse(fragmentShader.contains(
             "? input.is_front_face"
-        ))
-        XCTAssertTrue(fragmentShader.contains(
-            ": !input.is_front_face"
         ))
         XCTAssertTrue(fragmentShader.contains(
             "normal = -normal;"

@@ -3009,10 +3009,10 @@ FragmentOutput shade_fragment(FragmentInput input)
 #else
     normal = stable_normalize(normal - detail_gradient - world_gradient, normal);
 #endif
-    const bool flip_normal =
-        input.animated_model > 0.5f
-            ? input.is_front_face
-            : !input.is_front_face;
+    // (0.28.0) One rule for static and skinned draws: a back face (seen from inside, or the far side of a
+    // double-sided draw) turns its normal toward the viewer. Before 0.28.0 a skinned draw turned its front faces',
+    // because the glTF path left its triangles counter-clockwise (inside out to the pipelines' clockwise fronts).
+    const bool flip_normal = !input.is_front_face;
     if (flip_normal)
     {
         normal = -normal;
