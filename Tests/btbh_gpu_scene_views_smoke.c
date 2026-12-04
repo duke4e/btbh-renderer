@@ -1625,8 +1625,7 @@ static void check_stencil_mask(SmokeWindow *smoke) {
     const uint32_t off_differ = differing_pixels(plain, off, WIDTH, HEIGHT);
     const uint32_t written_differ = differing_pixels(plain, written, WIDTH, HEIGHT);
     printf("stencil mask: 0x3f with the stencil on refused; 0x3f with it off %u px from the plain frame, 0xff writing "
-        "it %u px
-", off_differ, written_differ);
+        "it %u px\n", off_differ, written_differ);
     assert(off_differ == 0u && written_differ == 0u);
     free(plain);
     free(off);
