@@ -6,6 +6,74 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.28.0: glTF winding
+
+A glTF's primitives showed their insides: the renderer's front faces wind clockwise round their outward normal (the
+model pipelines' `SDL_GPU_FRONTFACE_CLOCKWISE`; custom meshes and the Assimp path are made so), a glTF's
+counter-clockwise, and the glTF path kept the file's order. Under `BTBH_GPU_SCENE_CULL_BACK` every glTF primitive,
+skinned or not, was culled from outside and drew its far faces' inner sides. Be The Bullet Hell v2's Model Lab found it
+(a plain cube showed its inside) and confirmed it in RenderDoc on 0.27.0: its single-sided enemy bodies and the cocoon
+were hollow under the cull and solid under `CULL_FRONT`. The fragment shader's normal rule hid it on skinned draws: it
+turned a skinned draw's front faces' normals (a static draw's back faces'), so an inside-out body's visible inner walls
+faced the viewer and shaded like a darker solid body, lit from the mirrored side.
+
+#### What changes
+
+- **The loader** (`btbh_gpu_model.c`): each glTF triangle's second and third corners swap at load, in the index buffer
+  (after a sparse accessor's fixup) or, for a primitive without indices, in its vertex order. Not for an unskinned
+  primitive under a node whose global transform mirrors (a negative determinant): its vertices are baked with that
+  transform, which already turns it clockwise (glTF's rule for such a node). A skinned primitive is always reversed
+  (glTF ignores its node's transform). `btbh_gpu_model_mesh_copy_indices` gives the reversed order;
+  `btbh_gpu_model_mesh_copy_positions` an index-less primitive's vertices reversed in threes. The Assimp path is
+  unchanged (it reversed already).
+- **The normal rule** (`production_model.frag.hlsl`): one rule for static and skinned draws, a back face turns its
+  normal toward the viewer (`flip_normal = !input.is_front_face`). Skinned draws used the opposite, which fitted only
+  their inside-out triangles.
+- **Not followed:** a mirror applied at draw time (a joint palette whose determinant is below 0, an instance transform
+  that mirrors) turns a draw counter-clockwise on screen again: `CULL_BACK` shows its inside, and drawn with the other
+  cull or double-sided it is lit from inside. As before 0.28.0 for custom meshes; such parts want geometry with their
+  triangles reversed (the header's note above `btbh_gpu_window_model_load`).
+
+#### What it does to a host's pictures
+
+- **Skinned glTF drawn double-sided** (`CULL_NONE`: v2's kaiju, CHIMERA's units, the smokes' `skinned-quad.gltf`): the
+  same pixels. The visible faces turn from back to front and the rule turns with them.
+- **Skinned glTF with `CULL_BACK`** (v2's enemy bodies, the cocoon): they show their outsides, lit from the right side:
+  brighter than before. Their shadows are cast by their sunlit faces now, as a custom mesh's always were.
+- **Unskinned glTF**: with `CULL_BACK` the outside shows; drawn double-sided its outer faces are front faces now and
+  keep their normals, so a part that rendered dark (a cube's top lit as if it faced down) is lit right. A part under a
+  mirrored node looked right before and still does.
+- **Custom meshes, Assimp loads**: unchanged.
+
+#### Checks
+
+On Windows (Vulkan, RTX 3070 Ti): `check.ps1` 76/76 (the new `btbh_gpu_gltf_winding_smoke`), the Swift suite 309 tests
+(2 skipped, 0 failures), identity against 0.16.0's build in four modes, with and without `present_views`: 419 of 421
+images 0 px different, 0 run-verify mismatches. The two that differ are the world detail smoke's `skinned-omni` and
+`skinned-unshadowed` (89 px each, at the frame's left edge): their still `skinned-quad` (no animation, so the static
+path, `CULL_NONE`) is lit from its front now. The new smoke draws a unit cube loaded four ways (plain, under a mirrored
+node, without indices, skinned with its node mirrored, which glTF ignores) against the same cube as a clockwise custom
+mesh, with `CULL_BACK`, `CULL_NONE` and `CULL_FRONT`, under the tent, soft and PCF sun filters: every glTF picture is
+the custom cube's (0 px; the mirrored cube with `CULL_FRONT` 1 px), and each cube's inside view differs from it
+(14,466-14,695 px). With the loader from before 0.28.0 it fails. Two Swift tests looked at
+`sparse-attributes-and-indices.gltf` from behind its front (they passed because of the bug): their cameras look from its
+front now.
+
+#### v2: to adopt it (ADOPT)
+
+- **Drop, in the same change:** the Model Lab's double-sided step for unskinned primitives and its turn for rigid parts
+  under a mirrored node (both would correct twice now).
+- **Keep:** the turn for parts whose joints mirror them (the renderer doesn't follow a palette's handedness), the
+  inside-out mesh check and the normal repair (asset problems either way).
+- **Re-baseline** the bodies' and the cocoon's captures: their outsides, brighter. Look at their sunlit sides close up
+  for shadow acne (n39's `sheet_stripes`).
+
+#### CHIMERA
+
+CHIMERA draws everything with `CULL_NONE`: its skinned units keep their pixels; an unskinned glTF part it loads is lit
+from its outside now (it was lit as if its faces turned inward). Nothing to change; compare a capture with static glTF
+props.
+
 ## [0.27.1] — 2026-12-03
 
 0.27.1: a soft fade on the fast unlit pipeline for Be The Bullet Hell v2's fire, and the test fixes the Mac found. One
