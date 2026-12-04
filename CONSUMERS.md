@@ -298,7 +298,7 @@ renderer's own refusals name the file before its path (v2 matches none of the ch
 `e40137453` (the pin and ADOPT 1-5) and `df9d6a8b8`; its gate at `d3d8eba72` (its workspace's tests, doc tests,
 examples, the release build, `shaders-271`, the text check, the UI tour) passed.
 
-Coming in 0.28.0 (`feature/0.28.0-fx-card`, not released): RFC 0026's FX card for v2's effects style (its Request A),
+Coming in 0.28.0 (`release/0.28.0`, not released): RFC 0026's FX card for v2's effects style (its Request A),
 `BTBH_GPU_SCENE_SURFACE_FX_CARD` (13, `BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD`): one unlit see-through card a shot or effect,
 its texture's r a shape, g an erosion noise, a the coverage, coloured by a ramp in `orm_texture`, eaten by a threshold
 with a hot band, two blended flipbook frames on a grid from `uv_scale`, the noise scrolled, optionally polar and offset
@@ -307,14 +307,21 @@ per instance by custom w; and the lean cut for its phone tier, `BTBH_GPU_SCENE_P
 without variant 13 is byte for byte 0.27.1's. What v2 changes: CHANGELOG `### 0.28.0: an FX card on the fast unlit
 pipeline`'s ADOPT block.
 
-Later (0.28.0): the glTF loader's winding (a fix: a .glb's primitives keep glTF's counter-clockwise order, which this
-renderer takes as their back, so under back-face culling every one, skinned or not, shows its inside: v2's single-sided
-bodies and the cocoon, found by its Model Lab and confirmed in RenderDoc; the fix reverses them at load, gives the
-static and skinned paths one normal rule and keeps the single-sided faces' shadows free of stripes; v2 then drops its
-lab's double-sided step for unskinned parts and its turn for rigid parts under a mirrored node, and its bodies' captures
-change), an FX card on the fast unlit pipeline (RFC 0026, accepted by v2: one grey shape coloured along a ramp, eaten by
-noise, in flipbook frames, for its VFX style), culling (RFC 0024) and the stencil mask in the model pipeline's key (a
-fix; v2 and CHIMERA draw with 0xff, so neither meets it). Then skipping the kaiju's spot map when no file samples it,
+Also coming in 0.28.0, two fixes from v2's Model Lab. The glTF loader's winding: a glTF's triangles are reversed at load
+(an unskinned primitive's under a mirroring node excepted), and static and skinned draws share one normal rule, so under
+back-face culling a glTF shows its outside (v2's single-sided bodies and the cocoon showed their insides; drawn
+double-sided, skinned glTF keeps its pixels and static glTF is lit from the right side now). The soft sun shadow's
+receiver plane turns to the light and clamps at 87 degrees, not 73 (the lab's stripes on a grazing side). What v2
+changes: the CHANGELOG's `### 0.28.0: glTF winding` ADOPT block (drop the lab's double-sided step and the rigid-part
+turn, keep the mirrored-joint turn, re-baseline the bodies) and its sun matrix stays as it is (its single-sided draws
+cast from their faces turned from the sun, the city's and now the bodies'). CHIMERA (everything `CULL_NONE`): its
+skinned units keep their pixels, a static glTF part is lit from its outside now.
+
+Later (0.28.x and on): culling (RFC 0024) and the stencil mask in the model pipeline's key (a fix; v2 and CHIMERA draw
+with 0xff, so neither meets it); if v2's smooth bodies show terminator bars after the winding fix, a batch bit for
+`CULL_NONE` in the sun pass alone; the FX card's later phases (a noise scale, FX cards in the particle shadow map and as
+cascades sources, a separate noise texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive
+without `NORMAL` (the loader gives (0, 1, 0)). Then skipping the kaiju's spot map when no file samples it,
 `_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies
 (RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011
 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC
