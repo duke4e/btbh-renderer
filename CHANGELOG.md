@@ -76,6 +76,37 @@ CHIMERA draws everything with `CULL_NONE`: its skinned units keep their pixels; 
 from its outside now (it was lit as if its faces turned inward). Nothing to change; compare a capture with static glTF
 props.
 
+### 0.28.0: the soft sun shadow's receiver plane (stripes on a grazing side)
+
+v2's Model Lab drew vertical stripes, one a shadow texel, on a cube's side close up with the soft filter
+(`BTBH_GPU_SCENE_SHADOW_FILTER_SOFT`, v2's High). A RenderDoc capture of the lab frame showed the side 4.4 degrees past
+grazing, turned from the sun, lit through a normal turned in (0.27.0's glTF faces), and the sun map holding the side
+itself: v2's sun matrix turns the camera's winding round, so its single-sided draws leave in the map the faces turned
+from the sun (as its city's custom meshes have for months). The soft filter compares each tap against the receiver's
+plane (`shadow_receiver_gradient`), which came from the face's own normal: turned from the light it sloped the wrong
+way, and past 73 degrees the clamp left a fraction of its slope, so the side's own texels shadowed it.
+
+- **The plane** takes the face normal turned to the light (the plane is the same either way; only the clamp's side
+  changed), and **the clamp** moves from 73 degrees to 87 (`-0.05`). A face turned to the light within 73 degrees
+  computes what it did. One function, one caller; the normal it gets is the triangle's own (screen derivatives), not a
+  mapped one.
+- **Measured** (`btbh_gpu_gltf_winding_smoke`'s lab close up: 640 x 360, v2's sun and matrix, a 2048 map over 19.5
+  units): the inside-out cube culled back (n39's panels) 7.07 stripes a row, a spread of 19 levels -> 0 and 6; a lit
+  side 4.4 degrees past grazing in the map 7.29, 12 -> 0, 3; smooth normals culled back 3.52 -> 2.10 (not asserted).
+  `TENT` and `TENT_PCF` had none on flat faces. The checked cases assert none now.
+- **Known:** a face between 87 and 90 degrees whose shading normal still faces the sun keeps some stripes: smooth-normal
+  terminators on low-poly meshes (2.10 a row above, `TENT_PCF` 2.11). At a softness of 3 or more a grazing receiver's
+  shadow core is slightly lighter than before (the outer taps reach further along its steeper plane).
+
+#### v2
+
+- **Keep the sun matrix as it is** (v2's choice, 2026-12-04): its single-sided draws cast from their faces turned from
+  the sun, the city's and, after 0.28.0, the bodies' too; one rule for both. v2 pins it with a comment and a test in
+  `sun_shadow_view_projection`.
+- **Look** at the re-baselined bodies (the army, the kaiju, the Model Lab) in High and Medium for terminator bars on
+  smooth low-poly bodies. If they show, ask for a batch bit that draws a batch with `CULL_NONE` in the sun pass alone
+  (the shadow pipelines per cull exist already: no new pipeline).
+
 ## [0.27.1] — 2026-12-03
 
 0.27.1: a soft fade on the fast unlit pipeline for Be The Bullet Hell v2's fire, and the test fixes the Mac found. One
