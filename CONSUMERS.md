@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.27.0` (tag `v0.27.0`; BTBH `dcb17a9f2`, 2026-12-03) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.27.1` (tag `v0.27.1`; BTBH `d3d8eba72`, 2026-12-04) |
 
 ## Features used
 
@@ -285,23 +285,31 @@ when one is wanted). What a host does, in `btbh_gpu.h`'s notes above `BTBHGPUDev
   off; `=1`, `on`, `true` and the like are refused (an error line, the cache off), never taken as a file. Hosts that name
   no file (v1, CHIMERA, Tyrian3D today) see no change at all.
 
-Coming in 0.27.1 (`release/0.27.1`, not released): the soft fade on the fast unlit shader for v2's fire pass,
+Since 0.27.1 (shaders `shaders-271`, two new files, the soft fade's: `production_model_unlit_soft.frag` and
+`production_model_unlit_soft_volumes.frag`, with metallibs): the soft fade on the fast unlit shader,
 `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` (`BTBH_GPU_SCENE_HAS_SOFT_FADE`) with the fade's distance in
-`surface_parameters0.x`, on an unlit see-through batch of surface 0: its flames, smoke and dust cards fade where they
-stand in the street instead of cutting a line, and stay on the fast unlit shader (`SOFT_PARTICLE` takes the full scene
-shader, and its batches, v2's soft smoke and CHIMERA's, draw as before). Two new shaders, read from the CMake list; a
-draw without the bit is byte for byte 0.27.0's. What v2 changes: the CHANGELOG's ADOPT block, in its soft fade section.
-Also the Mac's test fixes (a long build folder, Swift 6.4's build system, a radiance cascades margin): the renderer's
-own refusals now name the file before its path, so a message cut at 255 characters still names it (v2 matches none of
-the changed texts).
+`surface_parameters0.x`, on an unlit see-through batch of surface 0. v2's `Material` carries a `soft_fade` (0 = off, in
+its run key and hash); its fire sets it: the flames 0.4 render units, the soot 0.6, the VFX style's standing cards 0.3,
+the unlit dust 0 by default (`BTBH_SOFT_FADE` switches them; `=0` turns the fade off), and its prewarm makes the soft
+pipelines. Its batches with `SOFT_PARTICLE` (the soft smoke) take the full scene shader as before. The fade costs at
+most +0.05 ms of `transparent_ms` at native 4K on its desktop, about 0 at 4K High and on the Deck preset, and -0.02 ±
+0.04 ms on its Xiaomi 12X's lean tier (the CHANGELOG's 0.27.1 head has the runs). Also the Mac's test fixes: the
+renderer's own refusals name the file before its path (v2 matches none of the changed texts). v2 adopted it in
+`e40137453` (the pin and ADOPT 1-5) and `df9d6a8b8`; its gate at `d3d8eba72` (its workspace's tests, doc tests,
+examples, the release build, `shaders-271`, the text check, the UI tour) passed.
 
-Later (0.28.0): an FX card on the fast unlit pipeline (RFC 0026, accepted by v2: one grey shape coloured along a ramp,
-eaten by noise, in flipbook frames, for its VFX style), culling (RFC 0024) and the stencil mask in the model pipeline's
-key (a fix; v2 and CHIMERA draw with 0xff, so neither meets it). Then skipping the kaiju's spot map when no file samples
-it, `_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the
-bodies (RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; then multi-draw indirect (RFC
-0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3),
-BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
+Later (0.28.0): the glTF loader's winding (a fix: a .glb's primitives keep glTF's counter-clockwise order, which this
+renderer takes as their back, so under back-face culling every one, skinned or not, shows its inside: v2's single-sided
+bodies and the cocoon, found by its Model Lab and confirmed in RenderDoc; the fix reverses them at load, gives the
+static and skinned paths one normal rule and keeps the single-sided faces' shadows free of stripes; v2 then drops its
+lab's double-sided step for unskinned parts and its turn for rigid parts under a mirrored node, and its bodies' captures
+change), an FX card on the fast unlit pipeline (RFC 0026, accepted by v2: one grey shape coloured along a ramp, eaten by
+noise, in flipbook frames, for its VFX style), culling (RFC 0024) and the stencil mask in the model pipeline's key (a
+fix; v2 and CHIMERA draw with 0xff, so neither meets it). Then skipping the kaiju's spot map when no file samples it,
+`_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies
+(RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011
+phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC
+texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
