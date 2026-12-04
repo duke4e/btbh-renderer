@@ -2241,6 +2241,7 @@ static bool btbh_gpu_model_decode_vertices(
     BTBHGPUModel *model,
     const cgltf_primitive *primitive,
     const float world_transform[16],
+    bool reverse,
     BTBHGPUModelPrimitive *destination
 ) {
     const cgltf_accessor *positions = btbh_gpu_model_attribute(
@@ -2373,6 +2374,15 @@ static bool btbh_gpu_model_decode_vertices(
     for (uint32_t index = 0; index < 7u; index += 1u) {
         btbh_gpu_model_release_attribute(&attributes[index]);
     }
+    /* A primitive without indices draws its vertices in order: its triangles are reversed here, as
+       btbh_gpu_model_decode_indices reverses an indexed one's (see there). */
+    if (reverse && primitive->indices == NULL) {
+        for (uint32_t first = 0u; first + 2u < vertex_count; first += 3u) {
+            const BTBHGPUModelVertex corner = vertices[first + 1u];
+            vertices[first + 1u] = vertices[first + 2u];
+            vertices[first + 2u] = corner;
+        }
+    }
 
     if (!btbh_gpu_model_upload_vertices(
             model,
@@ -2403,9 +2413,17 @@ static bool btbh_gpu_model_decode_vertices(
     return true;
 }
 
+/* (0.28.0) The renderer's front faces wind clockwise round their outward normal (the model pipelines'
+   SDL_GPU_FRONTFACE_CLOCKWISE; custom meshes and the Assimp path's triangles are made so), a glTF's counter-clockwise
+   (under a node whose global transform's determinant is positive). Before 0.28.0 the glTF path kept glTF's order, so
+   under BTBH_GPU_SCENE_CULL_BACK every glTF primitive, skinned or not, showed its inside. `reverse` swaps each
+   triangle's second and third corners, on the GPU and in the copy btbh_gpu_model_mesh_copy_indices gives: it is set
+   for every primitive except an unskinned one whose baked transform mirrors (a negative determinant), which the bake
+   has already turned clockwise. */
 static bool btbh_gpu_model_decode_indices(
     BTBHGPUModel *model,
     const cgltf_primitive *primitive,
+    bool reverse,
     BTBHGPUModelPrimitive *destination
 ) {
     if (primitive->indices == NULL) {
@@ -2491,6 +2509,13 @@ static bool btbh_gpu_model_decode_indices(
         index += 1u
     ) {
         valid = indices[index] < destination->vertex_count;
+    }
+    if (valid && reverse) {
+        for (uint32_t first = 0u; first + 2u < index_count; first += 3u) {
+            const uint32_t corner = indices[first + 1u];
+            indices[first + 1u] = indices[first + 2u];
+            indices[first + 2u] = corner;
+        }
     }
     if (valid) {
         valid = btbh_gpu_model_upload_indices(
@@ -3301,6 +3326,14 @@ static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
         const float *vertex_transform = node->skin != NULL
             ? identity_transform
             : world_transform;
+        /* A skinned primitive's vertices aren't baked (its joints place them each frame): reversed. An unskinned
+           one's are baked with the node's global transform: reversed unless that mirrors (see
+           btbh_gpu_model_decode_indices). */
+        const float determinant =
+            world_transform[0] * (world_transform[5] * world_transform[10] - world_transform[9] * world_transform[6]) -
+            world_transform[4] * (world_transform[1] * world_transform[10] - world_transform[9] * world_transform[2]) +
+            world_transform[8] * (world_transform[1] * world_transform[6] - world_transform[5] * world_transform[2]);
+        const bool reverse = node->skin != NULL || !(determinant < 0.0f);
         for (
             cgltf_size primitive_index = 0;
             valid && primitive_index < mesh->primitives_count;
@@ -3333,11 +3366,13 @@ static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
                     model,
                     primitive,
                     vertex_transform,
+                    reverse,
                     destination
                 ) &&
                 btbh_gpu_model_decode_indices(
                     model,
                     primitive,
+                    reverse,
                     destination
                 );
             output_index += 1u;

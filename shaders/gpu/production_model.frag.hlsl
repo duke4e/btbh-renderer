@@ -1343,15 +1343,24 @@ static const float2 shadow_search[4] = {
 // A directional (orthographic) shadow map's receiver plane: how the depth it stores changes per UV step
 // along its u and v on the plane through the point with the given normal, so that every tap of a wide
 // filter compares against the surface's own depth there (no acne on slopes, no light leaking). Where the
-// light grazes the plane it is clamped (at 73 degrees).
+// light grazes the plane it is clamped (at 87 degrees).
+// (0.28.0) The plane is the same whichever way its normal points, so a face turned from the light takes its normal
+// turned to it, and the clamp moved from 73 degrees to 87. Before, a face past 73 degrees took a fraction of its
+// slope (a quarter at 86) and one turned from the light (lit through a normal that turns to it: smooth normals round
+// the terminator, normals turned in) a plane sloping the other way: where the map held the face itself (one turned to
+// the light, or one turned from it in a map of back faces, which single-sided casters leave under a host's sun matrix
+// that turns the camera's winding round, Be The Bullet Hell v2's) its own texels shadowed it in stripes, one a texel
+// (Tests/btbh_gpu_gltf_winding_smoke.c, its lab cases).
 float2 shadow_receiver_gradient(float4x4 view_projection, float3 face_normal)
 {
     const float scale_u = length(view_projection[0].xyz);
     const float scale_v = length(view_projection[1].xyz);
     const float scale_z = length(view_projection[2].xyz);
-    const float normal_u = dot(face_normal, view_projection[0].xyz) / scale_u;
-    const float normal_v = dot(face_normal, view_projection[1].xyz) / scale_v;
-    const float normal_z = min(dot(face_normal, view_projection[2].xyz) / scale_z, -0.3f);
+    const float3 toward_light =
+        dot(face_normal, view_projection[2].xyz) > 0.0f ? -face_normal : face_normal;
+    const float normal_u = dot(toward_light, view_projection[0].xyz) / scale_u;
+    const float normal_v = dot(toward_light, view_projection[1].xyz) / scale_v;
+    const float normal_z = min(dot(toward_light, view_projection[2].xyz) / scale_z, -0.05f);
     // World depth per world step: -(normal_u, normal_v) / normal_z; a world step is 0.5 scale UV (v down).
     return float2(-normal_u / (0.5f * scale_u), normal_v / (0.5f * scale_v)) * (scale_z / normal_z);
 }
@@ -3009,10 +3018,10 @@ FragmentOutput shade_fragment(FragmentInput input)
 #else
     normal = stable_normalize(normal - detail_gradient - world_gradient, normal);
 #endif
-    const bool flip_normal =
-        input.animated_model > 0.5f
-            ? input.is_front_face
-            : !input.is_front_face;
+    // (0.28.0) One rule for static and skinned draws: a back face (seen from inside, or the far side of a
+    // double-sided draw) turns its normal toward the viewer. Before 0.28.0 a skinned draw turned its front faces',
+    // because the glTF path left its triangles counter-clockwise (inside out to the pipelines' clockwise fronts).
+    const bool flip_normal = !input.is_front_face;
     if (flip_normal)
     {
         normal = -normal;

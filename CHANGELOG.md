@@ -6,6 +6,111 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.28.0: glTF winding
+
+A glTF's primitives showed their insides: the renderer's front faces wind clockwise round their outward normal (the
+model pipelines' `SDL_GPU_FRONTFACE_CLOCKWISE`; custom meshes and the Assimp path are made so), a glTF's
+counter-clockwise, and the glTF path kept the file's order. Under `BTBH_GPU_SCENE_CULL_BACK` every glTF primitive,
+skinned or not, was culled from outside and drew its far faces' inner sides. Be The Bullet Hell v2's Model Lab found it
+(a plain cube showed its inside) and confirmed it in RenderDoc on 0.27.0: its single-sided enemy bodies and the cocoon
+were hollow under the cull and solid under `CULL_FRONT`. The fragment shader's normal rule hid it on skinned draws: it
+turned a skinned draw's front faces' normals (a static draw's back faces'), so an inside-out body's visible inner walls
+faced the viewer and shaded like a darker solid body, lit from the mirrored side.
+
+#### What changes
+
+- **The loader** (`btbh_gpu_model.c`): each glTF triangle's second and third corners swap at load, in the index buffer
+  (after a sparse accessor's fixup) or, for a primitive without indices, in its vertex order. Not for an unskinned
+  primitive under a node whose global transform mirrors (a negative determinant): its vertices are baked with that
+  transform, which already turns it clockwise (glTF's rule for such a node). A skinned primitive is always reversed
+  (glTF ignores its node's transform). `btbh_gpu_model_mesh_copy_indices` gives the reversed order;
+  `btbh_gpu_model_mesh_copy_positions` an index-less primitive's vertices reversed in threes. The Assimp path is
+  unchanged (it reversed already).
+- **The normal rule** (`production_model.frag.hlsl`): one rule for static and skinned draws, a back face turns its
+  normal toward the viewer (`flip_normal = !input.is_front_face`). Skinned draws used the opposite, which fitted only
+  their inside-out triangles.
+- **Not followed:** a mirror applied at draw time (a joint palette whose determinant is below 0, an instance transform
+  that mirrors) turns a draw counter-clockwise on screen again: `CULL_BACK` shows its inside, and drawn with the other
+  cull or double-sided it is lit from inside. As before 0.28.0 for custom meshes; such parts want geometry with their
+  triangles reversed (the header's note above `btbh_gpu_window_model_load`).
+
+#### What it does to a host's pictures
+
+- **Skinned glTF drawn double-sided** (`CULL_NONE`: v2's kaiju, CHIMERA's units, the smokes' `skinned-quad.gltf`): the
+  same pixels. The visible faces turn from back to front and the rule turns with them.
+- **Skinned glTF with `CULL_BACK`** (v2's enemy bodies, the cocoon): they show their outsides, lit from the right side:
+  brighter than before. Their shadows are cast by their sunlit faces now, as a custom mesh's always were.
+- **Unskinned glTF**: with `CULL_BACK` the outside shows; drawn double-sided its outer faces are front faces now and
+  keep their normals, so a part that rendered dark (a cube's top lit as if it faced down) is lit right. A part under a
+  mirrored node looked right before and still does.
+- **Custom meshes, Assimp loads**: unchanged.
+
+#### Checks
+
+On Windows (Vulkan, RTX 3070 Ti): `check.ps1` 76/76 (the new `btbh_gpu_gltf_winding_smoke`), the Swift suite 309 tests
+(2 skipped, 0 failures), identity against 0.16.0's build in four modes, with and without `present_views`: 410 of 421
+images 0 px different in every mode, 0 run-verify mismatches. The 11 that differ draw a glTF fixture double-sided
+through the static path: the world detail smoke's `skinned-omni` and `skinned-unshadowed` (89 px each, at the frame's
+left edge: its still `skinned-quad`, no animation, is lit from its front now) and the runs smoke's nine (6-26 px each:
+`instanced-transformed-default-material.gltf`'s small triangles, which have no `NORMAL`, so the loader's default (0, 1,
+0), seen from their back: that normal turns toward the viewer now, as glTF asks of a double-sided back face, and they
+are darker). The new smoke draws a unit cube loaded four ways (plain, under a mirrored node, without indices, skinned
+with its node mirrored, which glTF ignores) against the same cube as a clockwise custom mesh, with `CULL_BACK`,
+`CULL_NONE` and `CULL_FRONT`, under the tent, soft and PCF sun filters: every glTF picture is the custom cube's (0 px;
+the mirrored cube with `CULL_FRONT` 1 px), and each cube's inside view differs from it (14,466-14,695 px). With the
+loader from before 0.28.0 it fails. Two Swift tests looked at `sparse-attributes-and-indices.gltf` from behind its front
+(they passed because of the bug): their cameras look from its front now.
+
+#### v2: to adopt it (ADOPT)
+
+- **Drop, in the same change:** the Model Lab's double-sided step for unskinned primitives and its turn for rigid parts
+  under a mirrored node (both would correct twice now).
+- **Keep:** the turn for parts whose joints mirror them (the renderer doesn't follow a palette's handedness), the
+  inside-out mesh check and the normal repair (asset problems either way).
+- **Re-baseline** the bodies' and the cocoon's captures: their outsides, brighter. Look at their sunlit sides close up
+  for shadow acne (n39's `sheet_stripes`).
+
+#### CHIMERA
+
+CHIMERA draws everything with `CULL_NONE`: its skinned units keep their pixels; an unskinned glTF part it loads is lit
+from its outside now (it was lit as if its faces turned inward). Nothing to change; compare a capture with static glTF
+props.
+
+### 0.28.0: the soft sun shadow's receiver plane (stripes on a grazing side)
+
+v2's Model Lab drew vertical stripes, one a shadow texel, on a cube's side close up with the soft filter
+(`BTBH_GPU_SCENE_SHADOW_FILTER_SOFT`, v2's High). A RenderDoc capture of the lab frame showed the side 4.4 degrees past
+grazing, turned from the sun, lit through a normal turned in (0.27.0's glTF faces), and the sun map holding the side
+itself: v2's sun matrix turns the camera's winding round, so its single-sided draws leave in the map the faces turned
+from the sun (as its city's custom meshes have for months). The soft filter compares each tap against the receiver's
+plane (`shadow_receiver_gradient`), which came from the face's own normal: turned from the light it sloped the wrong
+way, and past 73 degrees the clamp left a fraction of its slope, so the side's own texels shadowed it.
+
+- **The plane** takes the face normal turned to the light (the plane is the same either way; only the clamp's side
+  changed), and **the clamp** moves from 73 degrees to 87 (`-0.05`). A face turned to the light within 73 degrees
+  computes what it did. One function, one caller; the normal it gets is the triangle's own (screen derivatives), not a
+  mapped one.
+- **Measured** (`btbh_gpu_gltf_winding_smoke`'s lab close up: 640 x 360, v2's sun and matrix, a 2048 map over 19.5
+  units): the inside-out cube culled back (n39's panels) 7.07 stripes a row, a spread of 19 levels -> 0 and 6; a lit
+  side 4.4 degrees past grazing in the map 7.29, 12 -> 0, 3; smooth normals culled back 3.52 -> 2.10 (not asserted).
+  `TENT` and `TENT_PCF` had none on flat faces. The checked cases assert none now.
+- **Checks** (Windows, Vulkan, RTX 3070 Ti, with the glTF winding fix): `check.ps1` 76/76, the Swift suite 309 tests (2
+  skipped, 0 failures); identity against 0.16.0's build: this change alone 106 px in 9 images (the runs smoke's 2-20 px
+  each, at most 7 levels; `world/unset-details-dry` 4 px, 11 levels), all brighter; with the winding fix 12 of 421
+  images differ, the same in all four modes with and without `present_views`, 0 run-verify mismatches.
+- **Known:** a face between 87 and 90 degrees whose shading normal still faces the sun keeps some stripes: smooth-normal
+  terminators on low-poly meshes (2.10 a row above, `TENT_PCF` 2.11). At a softness of 3 or more a grazing receiver's
+  shadow core is slightly lighter than before (the outer taps reach further along its steeper plane).
+
+#### v2
+
+- **Keep the sun matrix as it is** (v2's choice, 2026-12-04): its single-sided draws cast from their faces turned from
+  the sun, the city's and, after 0.28.0, the bodies' too; one rule for both. v2 pins it with a comment and a test in
+  `sun_shadow_view_projection`.
+- **Look** at the re-baselined bodies (the army, the kaiju, the Model Lab) in High and Medium for terminator bars on
+  smooth low-poly bodies. If they show, ask for a batch bit that draws a batch with `CULL_NONE` in the sun pass alone
+  (the shadow pipelines per cull exist already: no new pipeline).
+
 ## [0.27.1] — 2026-12-03
 
 0.27.1: a soft fade on the fast unlit pipeline for Be The Bullet Hell v2's fire, and the test fixes the Mac found. One
