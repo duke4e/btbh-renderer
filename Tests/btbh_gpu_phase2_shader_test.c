@@ -143,6 +143,9 @@
 #ifndef BTBH_PRODUCTION_POST_REFLECTION_PATH
 #error "BTBH_PRODUCTION_POST_REFLECTION_PATH must be defined"
 #endif
+#ifndef BTBH_PRODUCTION_SHADER_OUTPUT_DIR
+#error "BTBH_PRODUCTION_SHADER_OUTPUT_DIR must be defined"
+#endif
 
 static int require_text(const char *path, const char *needle)
 {
@@ -213,8 +216,67 @@ static int forbid_text(const char *path, const char *needle)
     return !found;
 }
 
+/* RFC 0026 (0.28.0): the FX card's eight files (production_model_unlit_fx*.frag, the full ones and the lean cut's) have
+   the samplers and blocks of the fast unlit file each mirrors (3 and 2; _soft 4 and 3; _volumes 8 and 3; _soft_volumes
+   9 and 4), the ramp in the emission's place (t1, s1), and their MSL gives every texture, sampler and buffer its own
+   index: 0 to n - 1, none past. 1 when they do. */
+static int check_fx_card_files(void)
+{
+    static const struct {
+        const char *suffix;
+        int samplers;
+        int blocks;
+    } variants[4] = {
+        { "", 3, 2 },
+        { "_soft", 4, 3 },
+        { "_volumes", 8, 3 },
+        { "_soft_volumes", 9, 4 },
+    };
+    for (int lean = 0; lean < 2; ++lean) {
+        for (int variant = 0; variant < 4; ++variant) {
+            char reflection[1024];
+            char msl[1024];
+            char needle[128];
+            (void)snprintf(reflection, sizeof(reflection), "%s/production_model_unlit_fx%s%s.frag.json",
+                BTBH_PRODUCTION_SHADER_OUTPUT_DIR, lean ? "_lean" : "", variants[variant].suffix);
+            (void)snprintf(msl, sizeof(msl), "%s/production_model_unlit_fx%s%s.frag.msl",
+                BTBH_PRODUCTION_SHADER_OUTPUT_DIR, lean ? "_lean" : "", variants[variant].suffix);
+            (void)snprintf(needle, sizeof(needle), "\"samplers\": %d, \"storage_textures\": 0, \"storage_buffers\": 0, "
+                "\"uniform_buffers\": %d", variants[variant].samplers, variants[variant].blocks);
+            if (!require_text(reflection, needle) ||
+                !require_text(msl, "fx_ramp_texture [[texture(1)]]") ||
+                !require_text(msl, "fx_ramp_sampler [[sampler(1)]]") ||
+                !forbid_text(msl, "emission_texture")) {
+                return 0;
+            }
+            for (int index = 0; index <= variants[variant].samplers; ++index) {
+                char texture[32];
+                char sampler[32];
+                (void)snprintf(texture, sizeof(texture), "[[texture(%d)]]", index);
+                (void)snprintf(sampler, sizeof(sampler), "[[sampler(%d)]]", index);
+                const int present = index < variants[variant].samplers;
+                if (present ? !require_text(msl, texture) || !require_text(msl, sampler)
+                            : !forbid_text(msl, texture) || !forbid_text(msl, sampler)) {
+                    return 0;
+                }
+            }
+            for (int index = 0; index <= variants[variant].blocks; ++index) {
+                char buffer[32];
+                (void)snprintf(buffer, sizeof(buffer), "[[buffer(%d)]]", index);
+                if (index < variants[variant].blocks ? !require_text(msl, buffer) : !forbid_text(msl, buffer)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 int main(void)
 {
+    if (!check_fx_card_files()) {
+        return 1;
+    }
     if (!require_text(
             BTBH_PRODUCTION_VERTEX_REFLECTION_PATH,
             "\"name\": \"in.var.TEXCOORD6\", \"type\": \"float4\", \"location\": 4"

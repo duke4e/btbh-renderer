@@ -298,6 +298,15 @@ renderer's own refusals name the file before its path (v2 matches none of the ch
 `e40137453` (the pin and ADOPT 1-5) and `df9d6a8b8`; its gate at `d3d8eba72` (its workspace's tests, doc tests,
 examples, the release build, `shaders-271`, the text check, the UI tour) passed.
 
+Coming in 0.28.0 (`feature/0.28.0-fx-card`, not released): RFC 0026's FX card for v2's effects style (its Request A),
+`BTBH_GPU_SCENE_SURFACE_FX_CARD` (13, `BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD`): one unlit see-through card a shot or effect,
+its texture's r a shape, g an erosion noise, a the coverage, coloured by a ramp in `orm_texture`, eaten by a threshold
+with a hot band, two blended flipbook frames on a grid from `uv_scale`, the noise scrolled, optionally polar and offset
+per instance by custom w; and the lean cut for its phone tier, `BTBH_GPU_SCENE_POST_LEAN_FX_CARDS` (post bit 6,
+`BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS`). Eight new shaders (127), all with metallibs, read from the CMake list; a frame
+without variant 13 is byte for byte 0.27.1's. What v2 changes: CHANGELOG `### 0.28.0: an FX card on the fast unlit
+pipeline`'s ADOPT block.
+
 Later (0.28.0): the glTF loader's winding (a fix: a .glb's primitives keep glTF's counter-clockwise order, which this
 renderer takes as their back, so under back-face culling every one, skinned or not, shows its inside: v2's single-sided
 bodies and the cocoon, found by its Model Lab and confirmed in RenderDoc; the fix reverses them at load, gives the

@@ -139,6 +139,19 @@
  *   log's transparent_ms holds the distance pass and the cards. With +close the cards are at v2's scale (about 76
  *   render pixels a unit at 1440 lines); +plaza clears +kaiju's plaza round them (the pieces within 16 units sunk out
  *   of sight), so that no building hides them. Before 0.27.1 fire-soft draws as fire.
+ * - 0.28.0's FX cards (RFC 0026, BTBH_GPU_SCENE_SURFACE_FX_CARD): fx-off, fx-plain, fx-layers, fx, fx-polar and fx-lean
+ *   add Be The Bullet Hell v2's shots as billboards round the camera's target (a disc 7 units round it, 0.3 to 2 units
+ *   up), by default the crowd: 1,500 cards of 2,000 render pixels each at the 4k preset (v2's 4K High, 2560 x 1440
+ *   rendered: v2's 76.8 render pixels a cell at +close), with +near 300 cards of 6,000; every card sized by its distance
+ *   so that it covers that many pixels at 1440 lines (other presets scale with their pixels), one batch far to near.
+ *   fx-plain draws them as fast unlit premultiplied cards (a 2 x 2 atlas of 128-pixel comets), fx-layers as v2's style
+ *   today (per shot a body card and a core card at 28 % of its area, two batches), fx as one FX card each (a 2 x 2 atlas:
+ *   r the shape, g a tiling noise, a the coverage; a 64 x 16 ramp; two frames blended, the noise scrolled tailward and
+ *   offset by a w per card, erosion with a band), fx-polar the same with the polar mapping, fx-lean the same with
+ *   BTBH_GPU_SCENE_POST_LEAN_FX_CARDS; fx-off draws none. fx - fx-plain is the FX card's extra cost (v2's bars), fx -
+ *   fx-layers the net against today's look. Printed: the cards' fragments (their quads before the depth test) and per
+ *   card. The cost log's transparent_ms holds them. Use +close (v2's camera scale) and +plaza (no building hides them).
+ *   Before 0.28.0 fx, fx-polar and fx-lean draw nothing (as fx-off).
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
  *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
@@ -298,6 +311,11 @@ typedef struct BenchMeshCopy {
 #define FIRE_SPOTS 12u
 #define FIRE_SPOT_CARDS 50u
 #define FIRE_CARDS (FIRE_SPOTS * FIRE_SPOT_CARDS)
+/* 0.28.0's FX cards: the crowd's cards and +near's, and their pixels each at 1440 render lines. */
+#define FX_CROWD_CARDS 1500u
+#define FX_NEAR_CARDS 300u
+#define FX_CROWD_PIXELS 2000.0f
+#define FX_NEAR_PIXELS 6000.0f
 /* RFC 0021 phase 2 (0.22.0's bench): +kaiju's cubes. */
 #define KAIJU_GOLD 24u
 #define KAIJU_RED 8u
@@ -314,6 +332,13 @@ typedef struct BenchWindow {
     bool fire_distance;
     bool plaza;
     BTBHGPUTexture *fire_atlas;
+    /* 0.28.0's FX cards (RFC 0026): 0 none, 1 fx-off, 2 fx-plain, 3 fx-layers, 4 fx, 5 fx-polar, 6 fx-lean; +near; the
+       FX atlas and its ramp, and the plain cards' atlas. */
+    int fx;
+    bool fx_near;
+    BTBHGPUTexture *fx_atlas;
+    BTBHGPUTexture *fx_ramp;
+    BTBHGPUTexture *fx_plain_atlas;
     /* The light factor: 0 none, 1 light-off, 2 light, 3 light-mixed. */
     int light;
     /* RFC 0018's distortion: 0 none, 1 dist-none (bloom), 2 dist-off (and the flag), 3 dist-typical, 4 dist-worst. */
@@ -805,8 +830,9 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
     }
     const char *mode = bench->mode;
     uint32_t state = 12345u;
-    bench->instances = calloc(((size_t)draws * 5u + 2u + SMOKE_PUFFS + FIRE_CARDS + 1u) * BENCH_FLOATS, sizeof(float));
-    bench->batches = calloc((size_t)draws + 1u + 2u * RING_PIECES + 1u + 24u, sizeof(BTBHGPUSceneGeometryBatch));
+    bench->instances = calloc(((size_t)draws * 5u + 2u + SMOKE_PUFFS + FIRE_CARDS + 1u + 2u * FX_CROWD_CARDS) *
+        BENCH_FLOATS, sizeof(float));
+    bench->batches = calloc((size_t)draws + 1u + 2u * RING_PIECES + 1u + 28u, sizeof(BTBHGPUSceneGeometryBatch));
     if (bench->instances == NULL || bench->batches == NULL) {
         fprintf(stderr, "out of memory\n");
         exit(1);
@@ -1749,6 +1775,237 @@ static void build_fire(BenchWindow *bench, const BenchCamera *frame_camera) {
     }
 }
 
+/* 0.28.0's FX cards: a 256 x 256 atlas of 2 x 2 cells of 128 pixels, each a comet (a round head, a tail thinning along
+   +u); `fx`: r the shape's intensity (hot at the head), g a noise tiling over the whole texture, a the coverage, linear;
+   else the plain cards' premultiplied colour (orange to white by the shape). With mips, repeated (v2's way). */
+static BTBHGPUTexture *fx_texture(BTBHGPUWindow *window, bool fx) {
+    uint8_t *pixels = malloc(256u * 256u * 4u);
+    if (pixels == NULL) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    for (uint32_t y = 0u; y < 256u; ++y) {
+        for (uint32_t x = 0u; x < 256u; ++x) {
+            const uint32_t cell = (y / 128u) * 2u + x / 128u;
+            const float u = ((float)(x % 128u) + 0.5f) / 64.0f - 1.0f;
+            const float v = ((float)(y % 128u) + 0.5f) / 64.0f - 1.0f;
+            /* (The head at u 0.4, the tail toward -u, thinner the farther; each cell a little longer.) */
+            const float along = (0.4f - u) / (1.2f + 0.1f * (float)cell);
+            const float width = 0.45f * (1.0f - 0.6f * (along > 0.0f ? along : 0.0f));
+            const float across = v / (width > 0.05f ? width : 0.05f);
+            const float head = (u - 0.4f) / 0.45f;
+            float shape = 1.0f - sqrtf(across * across + (along < 0.0f ? head * head : along * along));
+            shape = shape < 0.0f ? 0.0f : (shape > 1.0f ? 1.0f : shape);
+            const float coverage = shape > 0.0f ? (shape * 3.0f < 1.0f ? shape * 3.0f : 1.0f) : 0.0f;
+            /* (A noise of whole periods over the 256 texels: it tiles.) */
+            const float px = 6.2831853f * (float)x / 256.0f;
+            const float py = 6.2831853f * (float)y / 256.0f;
+            const float noise = 0.5f + 0.25f * sinf(3.0f * px + 2.0f * cosf(2.0f * py)) +
+                0.15f * sinf(7.0f * py + 1.5f * sinf(5.0f * px)) + 0.1f * sinf(11.0f * (px + py));
+            uint8_t *texel = &pixels[(y * 256u + x) * 4u];
+            if (fx) {
+                texel[0] = (uint8_t)(255.0f * shape);
+                texel[1] = (uint8_t)(255.0f * (noise < 0.0f ? 0.0f : (noise > 1.0f ? 1.0f : noise)));
+                texel[2] = 0u;
+                texel[3] = (uint8_t)(255.0f * coverage);
+            } else {
+                texel[0] = (uint8_t)(255.0f * coverage);
+                texel[1] = (uint8_t)(255.0f * coverage * (0.45f + 0.55f * shape));
+                texel[2] = (uint8_t)(255.0f * coverage * 0.25f * shape);
+                texel[3] = (uint8_t)(255.0f * coverage);
+            }
+        }
+    }
+    BTBHGPUTextureReport report;
+    BTBHGPUTexture *texture = btbh_gpu_window_texture_create_rgba8_ex(window, pixels, 256u, 256u, 1u,
+        BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &report);
+    free(pixels);
+    if (texture == NULL) {
+        fprintf(stderr, "FX texture: %s\n", report.message);
+        exit(1);
+    }
+    return texture;
+}
+
+/* 0.28.0's FX cards: v2's palette ramp, 64 x 16 linear RGBA8 without mips, a row an element (cold dark red to a
+   white-hot end, each row its own hue). */
+static BTBHGPUTexture *fx_ramp_texture(BTBHGPUWindow *window) {
+    uint8_t pixels[64u * 16u * 4u];
+    for (uint32_t row = 0u; row < 16u; ++row) {
+        for (uint32_t t = 0u; t < 64u; ++t) {
+            const float r = (float)t / 63.0f;
+            const float hue = (float)row / 16.0f;
+            uint8_t *texel = &pixels[(row * 64u + t) * 4u];
+            texel[0] = (uint8_t)(255.0f * (0.3f + 0.7f * r));
+            texel[1] = (uint8_t)(255.0f * (r * r * (0.6f + 0.4f * hue)));
+            texel[2] = (uint8_t)(255.0f * (r * r * r * (0.3f + 0.7f * (1.0f - hue))));
+            texel[3] = (uint8_t)(255.0f * (0.6f + 0.4f * r));
+        }
+    }
+    BTBHGPUTextureReport report;
+    BTBHGPUTexture *texture = btbh_gpu_window_texture_create_rgba8_ex(window, pixels, 64u, 16u, 0u,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &report);
+    if (texture == NULL) {
+        fprintf(stderr, "FX ramp: %s\n", report.message);
+        exit(1);
+    }
+    return texture;
+}
+
+/* 0.28.0's FX cards after the frame's draws (and the fire's): FX_CROWD_CARDS (+near: FX_NEAR_CARDS) billboards in a
+   disc 7 units round the camera's target (+close's at v2's scale, else the frame's), 0.3 to 2 units up, each sized by
+   its distance to cover FX_CROWD_PIXELS (FX_NEAR_PIXELS) at 1440 render lines; far to near. Prints what they cover at
+   the render size. */
+static void build_fx(BenchWindow *bench, const BenchCamera *frame_camera) {
+    if (bench->fx == 0) {
+        return;
+    }
+    if (bench->fx == 1) {
+        printf("BENCH fx %s: no cards\n", bench->mode);
+        return;
+    }
+    BenchCamera close_camera;
+    const BenchCamera *camera = frame_camera;
+    float target[3] = { 0.0f, 0.0f, 0.0f };
+    if (bench->close) {
+        const float eye[3] = { 0.0f, 14.0f, 23.0f };
+        target[2] = 9.0f;
+        close_camera = look_at(eye, target, 0.9f, (float)BENCH_WIDTH / (float)BENCH_HEIGHT);
+        camera = &close_camera;
+    }
+    typedef struct FxCard {
+        float position[3];
+        float half;
+        float depth;
+        float custom[4];
+    } FxCard;
+    static FxCard cards[FX_CROWD_CARDS];
+    const uint32_t count = bench->fx_near ? FX_NEAR_CARDS : FX_CROWD_CARDS;
+    const float pixels_each = bench->fx_near ? FX_NEAR_PIXELS : FX_CROWD_PIXELS;
+    const float focal = 1.0f / tanf(0.45f);
+    float forward[3];
+    cross3(camera->up, camera->right, forward);
+    uint32_t state = 4242u;
+    const float *m = camera->view_projection;
+    for (uint32_t index = 0u; index < count; ++index) {
+        FxCard *card = &cards[index];
+        const float angle = 6.2831853f * bench_unit(&state);
+        const float radius = 7.0f * sqrtf(bench_unit(&state));
+        card->position[0] = target[0] + radius * cosf(angle);
+        card->position[1] = 0.3f + 1.7f * bench_unit(&state);
+        card->position[2] = target[2] + radius * sinf(angle);
+        const float *p = card->position;
+        const float clip_w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        /* (A square of side sqrt(P) pixels at 1440 lines: half of it in world units at this distance.) */
+        card->half = 0.5f * sqrtf(pixels_each) * clip_w / (focal * 0.5f * 1440.0f);
+        const float offset[3] = {
+            p[0] - camera->position[0], p[1] - camera->position[1], p[2] - camera->position[2],
+        };
+        card->depth = dot3(offset, forward);
+        /* (The threshold 0.1 to 0.4, a palette row, a frame with a blend, a noise offset in (0, 1].) */
+        card->custom[0] = 0.1f + 0.3f * bench_unit(&state);
+        card->custom[1] = floorf(16.0f * bench_unit(&state) * 0.999f);
+        card->custom[2] = 4.0f * bench_unit(&state) * 0.999f;
+        card->custom[3] = 0.001f + 0.999f * bench_unit(&state);
+    }
+    /* Far to near. */
+    for (uint32_t i = 1u; i < count; ++i) {
+        const FxCard moving = cards[i];
+        uint32_t j = i;
+        while (j > 0u && cards[j - 1u].depth < moving.depth) {
+            cards[j] = cards[j - 1u];
+            j -= 1u;
+        }
+        cards[j] = moving;
+    }
+    /* What they cover: each card's quad (and with fx-layers its core's) at the render size. */
+    static uint8_t layers[BENCH_MAX_RENDER_PIXELS];
+    memset(layers, 0, sizeof(layers));
+    const uint32_t passes = bench->fx == 3 ? 2u : 1u;
+    for (uint32_t pass = 0u; pass < passes; ++pass) {
+        const float scale = pass == 0u ? 1.0f : 0.5291503f;
+        for (uint32_t index = 0u; index < count; ++index) {
+            const FxCard *card = &cards[index];
+            const float *p = card->position;
+            const float clip_x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+            const float clip_y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+            const float clip_w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+            const float cx = (clip_x / clip_w * 0.5f + 0.5f) * (float)BENCH_RENDER_WIDTH;
+            const float cy = (0.5f - clip_y / clip_w * 0.5f) * (float)BENCH_RENDER_HEIGHT;
+            const float half = card->half * scale * focal / clip_w * 0.5f * (float)BENCH_RENDER_HEIGHT;
+            for (int y = (int)floorf(cy - half + 0.5f); y < (int)floorf(cy + half + 0.5f); ++y) {
+                for (int x = (int)floorf(cx - half + 0.5f); x < (int)floorf(cx + half + 0.5f); ++x) {
+                    if (x >= 0 && y >= 0 && x < (int)BENCH_RENDER_WIDTH && y < (int)BENCH_RENDER_HEIGHT &&
+                        layers[y * (int)BENCH_RENDER_WIDTH + x] < 255u) {
+                        layers[y * (int)BENCH_RENDER_WIDTH + x] += 1u;
+                    }
+                }
+            }
+        }
+    }
+    uint64_t fragments = 0u;
+    uint32_t deepest = 0u;
+    for (uint32_t index = 0u; index < BENCH_RENDER_WIDTH * BENCH_RENDER_HEIGHT; ++index) {
+        fragments += layers[index];
+        deepest = layers[index] > deepest ? layers[index] : deepest;
+    }
+    printf("BENCH fx %s: %u cards of %.0f render pixels at 1440 lines, %.3f M card fragments (%.0f a card%s), deepest "
+        "%u\n", bench->mode, count, (double)pixels_each, (double)fragments / 1.0e6,
+        (double)fragments / (double)count, bench->fx == 3 ? " with its core" : "", deepest);
+    for (uint32_t pass = 0u; pass < passes; ++pass) {
+        const uint32_t first = bench->instance_count;
+        const float scale = pass == 0u ? 1.0f : 0.5291503f;
+        for (uint32_t index = 0u; index < count; ++index) {
+            const FxCard *card = &cards[index];
+            float *instance = &bench->instances[(size_t)bench->instance_count++ * BENCH_FLOATS];
+            memset(instance, 0, BENCH_FLOATS * sizeof(float));
+            instance[0] = card->half * scale;
+            instance[5] = card->half * scale;
+            instance[10] = card->half * scale;
+            instance[12] = card->position[0];
+            instance[13] = card->position[1];
+            instance[14] = card->position[2];
+            instance[15] = 1.0f;
+            instance[16] = instance[17] = instance[18] = instance[19] = 1.0f;
+            if (bench->fx >= 4) {
+                memcpy(&instance[20], card->custom, sizeof(card->custom));
+            }
+        }
+        BTBHGPUSceneGeometryBatch batch;
+        fill_batch(&batch, bench->puff, first, count);
+        batch.unlit_enabled = 1u;
+        batch.transparency_enabled = 1u;
+        batch.blend_mode = BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA;
+        batch.billboard_mode = BTBH_GPU_SCENE_BILLBOARD_FRONT;
+        batch.cull_mode = BTBH_GPU_SCENE_CULL_NONE;
+        batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+        batch.spot_shadow_visible = 0u;
+        batch.ssao_mode = (uint8_t)BTBH_GPU_SCENE_SSAO_NONE;
+        batch.flags = (uint8_t)BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+        batch.uv_scale_x = 0.5f;
+        batch.uv_scale_y = 0.5f;
+        if (bench->fx <= 3) {
+            /* (The plain cards: the body a comet, the core another cell.) */
+            batch.albedo_texture = bench->fx_plain_atlas;
+            batch.uv_offset_x = pass == 0u ? 0.0f : 0.5f;
+        } else {
+#if defined(BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD)
+            batch.surface_variant = BTBH_GPU_SCENE_SURFACE_FX_CARD;
+            batch.albedo_texture = bench->fx_atlas;
+            batch.orm_texture = bench->fx_ramp;
+            batch.surface_time = 1.0f;
+            batch.surface_parameters0[1] = 0.08f;
+            batch.surface_parameters0[2] = 2.5f;
+            batch.surface_parameters1[1] = -1.2f;
+            batch.surface_parameters1[2] = bench->fx == 5 ? 1.0f : 0.0f;
+#else
+            continue;
+#endif
+        }
+        bench->batches[bench->batch_count++] = batch;
+    }
+}
+
 static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const char *directory, uint32_t number,
     uint32_t draws) {
     memset(bench, 0, sizeof(*bench));
@@ -1792,6 +2049,11 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
         (strncmp(bench->mode, "fire-soft", 9) == 0 ? 3 : (strncmp(bench->mode, "fire", 4) == 0 ? 2 : 0));
     bench->fire_distance = mode_has(bench->mode, "dist");
     bench->plaza = mode_has(bench->mode, "plaza");
+    bench->fx = strncmp(bench->mode, "fx-off", 6) == 0 ? 1 :
+        (strncmp(bench->mode, "fx-plain", 8) == 0 ? 2 : (strncmp(bench->mode, "fx-layers", 9) == 0 ? 3 :
+        (strncmp(bench->mode, "fx-polar", 8) == 0 ? 5 : (strncmp(bench->mode, "fx-lean", 7) == 0 ? 6 :
+        (strncmp(bench->mode, "fx", 2) == 0 && (bench->mode[2] == '+' || bench->mode[2] == 0) ? 4 : 0)))));
+    bench->fx_near = mode_has(bench->mode, "near");
     bench->distortion = strncmp(bench->mode, "dist-none", 9) == 0 ? 1 :
         (strncmp(bench->mode, "dist-off", 8) == 0 ? 2 : (strncmp(bench->mode, "dist-typical", 12) == 0 ? 3 :
         (strncmp(bench->mode, "dist-worst", 10) == 0 ? 4 : 0)));
@@ -1944,7 +2206,12 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
             bench->smoke_atlas = smoke_texture(bench->window, false);
         }
     }
-    if (bench->smoke != 0 || bench->fire != 0) {
+    if (bench->fx >= 2) {
+        bench->fx_plain_atlas = fx_texture(bench->window, false);
+        bench->fx_atlas = fx_texture(bench->window, true);
+        bench->fx_ramp = fx_ramp_texture(bench->window);
+    }
+    if (bench->smoke != 0 || bench->fire != 0 || bench->fx != 0) {
         if (bench->smoke != 0) {
             bench->smoke_atlas = smoke_texture(bench->window, false);
             bench->smoke_normals = smoke_texture(bench->window, true);
@@ -2081,6 +2348,12 @@ static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScene
     if (mode_has(bench->mode, "lean")) {
         /* (0.24.0, RFC 0022: +lean, the lean scene shaders.) */
         result.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    }
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)
+    if (bench->fx == 6) {
+        /* (0.28.0, RFC 0026: fx-lean, the FX cards' lean cut.) */
+        result.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_FX_CARDS;
     }
 #endif
     if (bench->split) {
@@ -3063,6 +3336,7 @@ int main(void) {
             const BTBHGPUSceneLighting smoke_lighting = window_lighting(&windows[window_count], &lighting);
             build_smoke(&windows[window_count], &camera, &smoke_lighting);
             build_fire(&windows[window_count], &camera);
+            build_fx(&windows[window_count], &camera);
         }
         printf("BENCH window %u %s mode=%s draws=%u instances=%u triangles=%llu ring=%u%s\n", window_count,
             directory, windows[window_count].mode, windows[window_count].batch_count,

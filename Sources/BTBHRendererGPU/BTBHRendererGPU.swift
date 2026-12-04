@@ -3623,6 +3623,8 @@ public final class GPUWindowProbe {
             BTBH_GPU_SCENE_SURFACE_RIM
         case .litParticle:
             BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE
+        case .fxCard:
+            BTBH_GPU_SCENE_SURFACE_FX_CARD
         }
     }
 

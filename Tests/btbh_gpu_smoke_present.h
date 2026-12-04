@@ -14,7 +14,10 @@
  * From 0.20.0, BTBH_SMOKE_SSR_HALF=1 sets BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION in the post of every present whose
  * screen-space reflections are off (ssr_intensity, ssr_max_roughness or ssr_max_distance 0; RFC 0021): the frames must
  * stay byte for byte as without it. A present with reflections keeps its post. Before 0.20.0 (no
- * BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION) it does nothing. */
+ * BTBH_GPU_SCENE_HAS_SSR_HALF_RESOLUTION) it does nothing.
+ * From 0.28.0, BTBH_SMOKE_LEAN_FX=1 sets BTBH_GPU_SCENE_POST_LEAN_FX_CARDS in the post of every present (RFC 0026): on
+ * the smokes' frames, which draw no FX card, the frames must stay byte for byte as without it. Before 0.28.0 (no
+ * BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS) it does nothing. */
 #ifndef BTBH_GPU_SMOKE_PRESENT_H
 #define BTBH_GPU_SMOKE_PRESENT_H
 
@@ -138,6 +141,15 @@ static inline BTBHGPUResult smoke_present_instances(
         ssr_half_post = *post;
         ssr_half_post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
         post = &ssr_half_post;
+    }
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)
+    BTBHGPUScenePost lean_fx_post;
+    const char *lean_fx = SDL_getenv("BTBH_SMOKE_LEAN_FX");
+    if (lean_fx != NULL && lean_fx[0] == '1' && post != NULL) {
+        lean_fx_post = *post;
+        lean_fx_post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_FX_CARDS;
+        post = &lean_fx_post;
     }
 #endif
 #if defined(BTBH_GPU_SCENE_HAS_VIEWS)

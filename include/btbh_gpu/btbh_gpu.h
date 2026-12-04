@@ -761,13 +761,78 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      * btbh_gpu_window_scene_set_cover): a present that draws it where that file is missing or doesn't name the cover's
      * block (cover_color_roughness) fails, naming the file. btbh_gpu_window_scene_prewarm makes its pipelines. */
     BTBH_GPU_SCENE_SURFACE_ICE = 12,
-    BTBH_GPU_SCENE_SURFACE_COUNT = 13
+    /* An FX card (RFC 0026, since 0.28.0, asked for by Be The Bullet Hell v2): a see-through unlit card coloured along
+     * a ramp, eaten by noise and flipbooked, drawn with production_model_unlit_fx.frag (its _soft, _volumes and
+     * _soft_volumes siblings; the _lean ones with BTBH_GPU_SCENE_POST_LEAN_FX_CARDS), found beside the fast unlit
+     * shader the frame would pick (beside the host's fragment shader): a present or prewarm that draws one without its
+     * file fails with BTBH_GPU_INVALID_ARGUMENT, naming it (no other shader can draw it). In the transparent pass, with
+     * or without the radiance cascades (it never takes their scene shader).
+     * - Its texture (albedo_texture): r the shape's intensity, g an erosion noise, a the coverage; b isn't read.
+     * - Its ramp (orm_texture): a 2D texture of this window, a row a palette, read at (r, row) through the renderer's
+     *   own clamped, linear sampler at mip 0 (the texture's own sampler and mips are unused), its value taken as linear
+     *   (a linear texture is read as stored; an sRGB one is decoded). NULL: a grey ramp (r, r, r, 1).
+     * - Colour = ramp.rgb times the vertex's, the instance's and the material's colours; alpha = a times ramp.a times
+     *   theirs. The blend takes them as the fast unlit shader's output: straight alpha (ALPHA; ADDITIVE with
+     *   transparency) as they are, premultiplied (PREMULTIPLIED_ALPHA; ADDITIVE without transparency) the colour times
+     *   the alpha, MULTIPLIED the colour toward white by the alpha.
+     * - The instance's custom floats (taken flat: the same at every vertex): x the erosion threshold t (0 or less:
+     *   none; 1 or more: nothing drawn; a NaN as 0, +infinity as 1 or more, -infinity as 0 or less), y the ramp's row
+     *   (clamped to the ramp's rows; between two whole rows it blends them; a NaN row 0, +infinity the last row,
+     *   -infinity row 0), z the frame and its blend (taken to the nearest 1/4096; the whole part the frame, the
+     *   fraction the share of the next one, both wrapped to the frame count; a NaN or an infinity 0; keep it below
+     *   4,096 by wrapping it), w the noise's offset
+     *   (0: none; otherwise the noise tap reads g moved by (w, frac(1.618 w)) texture widths, so that cards at one
+     *   threshold and frame erode apart; a NaN or an infinity 0; (0, 1] gives every offset).
+     * - Erosion (t above 0): a fragment whose noise is below t is discarded; above it the card fades in over one
+     *   pixel's change of the noise (an anti-aliased edge); within surface_parameters0.y of t (the band) its ramp
+     *   coordinate moves toward the ramp's hot end (r = 1) and its colour is multiplied by up to surface_parameters0.z.
+     * - The frames: one frame is uv_scale in size, the grid's corner is uv_offset, frame k is column k mod c and row
+     *   k / c of the grid (c the columns). Two taps blended by z's fraction; frame count - 1 blends into frame 0.
+     * - The noise: with no scroll, no polar mapping and custom w 0, g comes from the frame taps. With any of them, one
+     *   more tap reads g over the whole texture at the card's own coordinate (0..1 across one frame), turned to
+     *   (angle / 2 pi, radius) with the polar mapping (centred on the frame, the radius 1 at the inscribed circle, the
+     *   angle 0 along +u growing toward +v), plus the scroll times surface_time (worked out per batch in double) and
+     *   w's offset, wrapped, at the mip the frame coordinate's gradients give (through the polar mapping): one tiling
+     *   noise over the whole texture. On a grid of several frames without scroll or polar, give every instance a w or
+     *   none: an instance with w 0 reads its frame's g, one with w not 0 the whole texture's.
+     * surface_parameters0: x the soft fade's distance (with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE, as on the fast unlit
+     *   shader; otherwise unused); y the band's width in noise units, 0..1 (0: no band); z the band's gain at the edge,
+     *   0 or more (0 means 1); w the frame count, a whole number 0..4096 (0: the columns times round(1 / uv_scale_y)).
+     * surface_parameters1: x, y the noise's scroll in texture widths a second; z the polar mapping, 0 off or 1 on (2
+     *   and up kept for later modes); w the grid's columns, a whole number 0..4096 (0: round(1 / uv_scale_x)).
+     * A columns or frame count taken from uv_scale must come to 1..4096 (a uv_scale of about 2 or more gives 0).
+     * Needs unlit_enabled 1 to 3 (all three draw alike), the transparent pass (transparency_enabled 1, or a blend other
+     * than ALPHA), uv_scale_x and uv_scale_y above 0, no world_detail with a texture, no world_detail_table with
+     * map_layers, an orm_texture that is a plain 2D texture (not an array or a heightfield), neither
+     * BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT nor BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (they read the custom
+     * floats) nor BTBH_GPU_SCENE_BATCH_PARTICLE_SHADOW, and the parameters above in range: otherwise the present (and
+     * the prewarm) fails with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the field ("GPU scene batch N:
+     * surface_variant FX_CARD: ..."; an array or a heightfield in orm_texture with the slots' own message, "GPU scene
+     * batch N: orm_texture: ..."). Static, skinned and lifted cards, billboards and flat cards, dug cards, stencils
+     * and every depth compare draw as on the fast unlit shader.
+     * Honoured as on the fast unlit shader: BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE, _IN_VOLUMES, _BEFORE_VOLUMES,
+     * reactive_mode (FSR 3's and the phone TAAU's reactive mask from the final alpha), alpha_cutoff (taken on the
+     * coverage, a times the colours' alphas, before the ramp). Ignored: the emission (texture, colour, energy), the
+     * normal texture, normal_scale, occlusion, roughness, metalness, detail_parameters, rc_receiver, ssao_mode, the
+     * cover bits and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK. It casts no shadow (it is transparent; with
+     * ADDITIVE and transparency_enabled 0 too) and is never a source of the radiance cascades' light (as if it had
+     * BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE).
+     * Pipelines of their own (the full files' set, and the lean files' set with the post bit), made by a scene
+     * runtime's first FX card or by a prewarm with one (btbh_gpu_window_scene_prewarm and the other prewarms make them
+     * for an FX template, the lean ones with the post bit), with the grey ramp; a host that draws no FX card holds
+     * none of it and opens no FX file. Cost: on the full files at most two texture reads more than the fast unlit
+     * shader's two (a second frame when z has a fraction, the noise tap with scroll, polar or custom w); on the lean
+     * files none more. A renderer before 0.28.0 refuses the variant (13 is past its COUNT). */
+    BTBH_GPU_SCENE_SURFACE_FX_CARD = 13,
+    BTBH_GPU_SCENE_SURFACE_COUNT = 14
 } BTBHGPUSceneSurfaceVariant;
 
 /* Defined when BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE exists (RFC 0013, since 0.11.0). */
 #define BTBH_GPU_SCENE_HAS_LIT_PARTICLE 1
 /* Defined when BTBH_GPU_SCENE_SURFACE_ICE exists (RFC 0020, since 0.18.0). */
 #define BTBH_GPU_SCENE_HAS_SURFACE_ICE 1
+/* Defined when BTBH_GPU_SCENE_SURFACE_FX_CARD exists (RFC 0026, since 0.28.0). */
+#define BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD 1
 
 /* How a batch takes part in the horizon-based ambient occlusion (BTBHGPUScenePost.ssao_enabled 2; the
  * occlusion of ssao_enabled 1 takes every batch fully). */
@@ -1688,7 +1753,9 @@ enum {
      * dust cards, which cut a hard line where they stand in the ground or a wall): where the batch draws with the fast
      * unlit shader (unlit, drawn in the transparent pass, surface variant NONE, no world detail with a texture, no table
      * with map_layers; without the radiance cascades, or under additive cascades with
-     * BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO and without BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK), it
+     * BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO and without BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK) or,
+     * since 0.28.0, with the FX files (BTBH_GPU_SCENE_SURFACE_FX_CARD, wherever it draws: production_model_unlit_fx_soft
+     * and its siblings, after the card's colour and erosion; a missing file fails the frame, as for any FX file), it
      * fades over surface_parameters0.x render units where it meets the opaque scene behind it, the curve
      * BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE's soft fade draws: f = saturate((s - d) / x), d the fragment's distance from
      * the view's camera (from its pixel and depth, the world as drawn, bent by world_curvature) and s the opaque scene's
@@ -1710,7 +1777,7 @@ enum {
      *   the fade comes first, then the volumes in front of it; with BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES it fades
      *   in that pass. The scene draws without multisampling, so there is one depth a pixel.
      * - Elsewhere the bit is silently ignored and the batch draws, and prewarms, as without it: a lit batch, a surface
-     *   variant (SOFT_PARTICLE and LIT_PARTICLE have their own fade), a batch the opaque pass draws, a world detail
+     *   variant other than FX_CARD (SOFT_PARTICLE and LIT_PARTICLE have their own fade), a batch the opaque pass draws, a world detail
      *   with a texture or a table with map_layers, and under the radiance cascades a batch their scene shader draws.
      *   The run key compares it, so a flagged batch never continues an unflagged one's run.
      * - It draws with production_model_unlit_soft.frag (production_model_unlit_soft_volumes.frag with IN_VOLUMES on a
@@ -2459,7 +2526,20 @@ enum {
      *   lifts the cascades' refusal); another value is ignored. While it is set, a line on stdout says what it does to
      *   the frame (again when that changes, at most 8 times a process).
      * A renderer before 0.24.0 refuses the flag (an unknown bit). */
-    BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS = 1u << 5
+    BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS = 1u << 5,
+    /* The FX cards' lean cut (RFC 0026, since 0.28.0, asked for by Be The Bullet Hell v2 for its phone tier): every
+     * BTBH_GPU_SCENE_SURFACE_FX_CARD batch the frame draws takes production_model_unlit_fx_lean.frag (its _soft,
+     * _volumes and _soft_volumes siblings) in place of the full FX files: one frame tap at the nearest frame (z
+     * rounded, no blend), erosion and its band from that frame's noise (no scroll, no polar mapping, no custom w
+     * offset: no noise tap) and the ramp tap: the fast unlit shader's two texture reads. Everything else as the full
+     * files. Every call that takes a post takes it (presents, views, renders into targets, the prewarms, which then
+     * make the lean FX pipelines in place of the full ones). On a frame without an FX card the bit changes nothing, to
+     * the byte. Independent of BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, and allowed with the radiance cascades. The
+     * cost log's line for a frame that drew an FX card with the lean files ends with fx=lean. The debug switch
+     * BTBH_GPU_SCENE_LEAN_FX ("1" as with the bit, "0" as without; read with SDL_getenv by each present, render into a
+     * target and prewarm; trailing spaces, tabs, CRs and LFs ignored; another value is ignored) overrides it. A
+     * renderer before 0.28.0 refuses the bit (an unknown bit). */
+    BTBH_GPU_SCENE_POST_LEAN_FX_CARDS = 1u << 6
 };
 
 /* Defined when BTBHGPUScenePost.flags and BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO exist (since 0.9.0). */
@@ -2475,6 +2555,8 @@ enum {
 #define BTBH_GPU_SCENE_HAS_SSR_HALF_TEMPORAL 1
 /* Defined when BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS exists (RFC 0022, since 0.24.0). */
 #define BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS 1
+/* Defined when BTBH_GPU_SCENE_POST_LEAN_FX_CARDS exists (RFC 0026, since 0.28.0). */
+#define BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS 1
 
 /* BTBHGPUScenePost.prewarm_flags (since 0.21.0): options of the prewarm calls, which presents ignore. */
 enum {

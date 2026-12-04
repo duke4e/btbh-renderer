@@ -3195,7 +3195,31 @@ static void check_refusals(SmokeWindow *smoke) {
     free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
 #endif
     build_scene(smoke, &options, &scene);
-#if defined(BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS)
+#if defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)
+    /* (Bit 3 is RFC 0018's distortion since 0.18.0: taken, a render into a target drawing none; bit 4 RFC 0021's
+       half-resolution reflections since 0.20.0, taken; bit 5 RFC 0022's lean scene shaders since 0.24.0, which
+       btbh_gpu_scene_lean_smoke takes (no identity smoke sets it); bit 6 RFC 0026's FX cards' lean cut since 0.28.0,
+       taken by the present and the prewarm on this scene without an FX card (btbh_gpu_scene_fx_card_smoke shows it
+       draws the same); bit 7 is unknown.) */
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_DISTORTION;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    assert(report.distortion_sources_drawn == 0u);
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_LEAN_FX_CARDS;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    {
+        BTBHGPUSceneReport fx_prewarm_report;
+        assert(btbh_gpu_window_scene_prewarm(
+            smoke->window,
+            shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+            shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+            shader_paths[8], shader_paths[9], shader_paths[10],
+            SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE, &scene.lighting, &scene.post, scene.batches, scene.count,
+            &fx_prewarm_report) == BTBH_GPU_OK);
+    }
+    scene.post.flags = (uint8_t)(1u << 7);
+#elif defined(BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS)
     /* (Bit 3 is RFC 0018's distortion since 0.18.0: taken, a render into a target drawing none; bit 4 RFC 0021's
        half-resolution reflections since 0.20.0, taken; bit 5 RFC 0022's lean scene shaders since 0.24.0, which
        btbh_gpu_scene_lean_smoke takes (no identity smoke sets it); bit 6 is unknown.) */
