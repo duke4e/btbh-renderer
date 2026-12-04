@@ -38,6 +38,8 @@
  *   not 0, a visibility byte above 1, an unknown flag, reserved set, an invalid lighting, a lifted batch that a view's
  *   shadow_visibility lets into its sun map; and (SPIR-V) old vertex shaders without the clip distance, and a missing
  *   production_post_view.vert, for two views but not for one.
+ * - (0.28.1) The stencil's mask: 0x3f with the stencil on refused (naming stencil_mask); 0x3f with it off, and 0xff
+ *   writing it, draw the default frame's pixels.
  *
  * BTBH_SMOKE_DUMP=<dir> writes the images. It needs a GPU and the production shaders; with no device it is skipped
  * (77). */
@@ -565,6 +567,9 @@ typedef struct Frame {
     const uint8_t *directional_shadow_visibility;
     /* The floor (batch 0) lifted by this (refusals). */
     const BTBHGPUSceneHeightLift *floor_lift;
+    /* (0.28.1) Batch 3's stencil: 0 as built (off, mask 0); 1 writing reference 1 with the mask 0x3f (refused); 2 the
+       mask 0x3f with the stencil off; 3 writing reference 1 with the mask 0xff. */
+    uint8_t stencil_mask_case;
 } Frame;
 
 static Frame frame_default(void) {
@@ -625,6 +630,10 @@ static BTBHGPUResult present_frame(SmokeWindow *smoke, const Frame *frame, BTBHG
     /* (A lifted batch casts into no spot map: RFC 0012 phase 1.) */
     batches[0].height_lift = frame->floor_lift;
     batches[0].spot_shadow_visible = frame->floor_lift != NULL ? 0u : batches[0].spot_shadow_visible;
+    if (frame->stencil_mask_case != 0u) {
+        batches[3].stencil_reference = frame->stencil_mask_case == 2u ? 0u : 1u;
+        batches[3].stencil_mask = frame->stencil_mask_case == 3u ? 0xffu : 0x3fu;
+    }
     BTBHGPUScenePost post = post_chain(frame->chain, frame->upscale_mode);
     post.temporal_reset = frame->temporal_reset;
     post.opaque_sort = frame->opaque_sort;
@@ -1600,6 +1609,30 @@ static void check_refusals(SmokeWindow *smoke) {
         "cascades' history kept)\n");
 }
 
+/* (0.28.1) The stencil's mask. The model pipelines bake it in and are keyed without it, so with the stencil on only 0xff
+   is drawn: another is refused, naming stencil_mask, with no frame left waiting. With the stencil off the mask isn't
+   used: a batch with 0x3f draws as one with 0. Writing the stencil with 0xff draws (nothing here reads the stencil: the
+   frame is the default one's). On every backend. */
+static void check_stencil_mask(SmokeWindow *smoke) {
+    Frame frame = frame_default();
+    uint8_t *plain = frame_pixels(smoke, &frame, NULL, NULL);
+    frame.stencil_mask_case = 1u;
+    expect_refused(smoke, &frame, "stencil_mask", "a stencil mask of 0x3f with the stencil on");
+    frame.stencil_mask_case = 2u;
+    uint8_t *off = frame_pixels(smoke, &frame, NULL, NULL);
+    frame.stencil_mask_case = 3u;
+    uint8_t *written = frame_pixels(smoke, &frame, NULL, NULL);
+    const uint32_t off_differ = differing_pixels(plain, off, WIDTH, HEIGHT);
+    const uint32_t written_differ = differing_pixels(plain, written, WIDTH, HEIGHT);
+    printf("stencil mask: 0x3f with the stencil on refused; 0x3f with it off %u px from the plain frame, 0xff writing "
+        "it %u px
+", off_differ, written_differ);
+    assert(off_differ == 0u && written_differ == 0u);
+    free(plain);
+    free(off);
+    free(written);
+}
+
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     shader_set_in(&shaders, BTBH_GPU_SMOKE_SHADER_DIR);
@@ -1635,6 +1668,7 @@ int main(void) {
     check_shadows(&b);
     check_report_and_fallbacks(&b);
     check_refusals(&a);
+    check_stencil_mask(&a);
 
     SmokeWindow *windows[2] = {&a, &b};
     for (uint32_t index = 0u; index < 2u; ++index) {

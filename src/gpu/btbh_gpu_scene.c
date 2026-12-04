@@ -7423,6 +7423,16 @@ static bool btbh_gpu_scene_validate_world_details(
                 return false;
             }
         }
+        /* (0.28.1) The model pipelines bake the stencil's compare and write masks in, and their slots are keyed by the
+           stencil's variant without them: a batch with the stencil on and another mask would draw with whichever mask
+           the slot's pipeline was made with. Every host draws with 0xff; another mask is refused. */
+        BTBHGPUSceneStencilVariant stencil_variant;
+        if (batch->stencil_mask != 0xffu && btbh_gpu_scene_stencil_variant(batch, &stencil_variant) &&
+            stencil_variant != BTBH_GPU_SCENE_STENCIL_DISABLED) {
+            btbh_gpu_scene_refuse_batch(report, index, "stencil_mask",
+                "isn't 0xff with the stencil on (the pipelines take one mask, 0xff, for its compare and its write)");
+            return false;
+        }
         if (btbh_gpu_particle_lit(batch)) {
             const char *problem = btbh_gpu_particle_lit_problem(batch);
             if (problem != NULL) {

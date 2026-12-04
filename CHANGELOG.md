@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.28.1: the stencil mask
+
+The model pipelines bake the stencil's compare and write masks in (SDL takes them with the pipeline), and their slots
+are keyed by the stencil's variant (off, writing a reference, kept where not equal) without the mask: a batch with the
+stencil on and a mask other than its slot's pipeline's drew with that pipeline's mask, whichever batch made it first.
+Every host draws with 0xff (v2, CHIMERA, Tyrian3D, the Swift layer's default), so none met it. Since 0.28.1 a batch with
+the stencil on (anything but reference 0, `ALWAYS`, `KEEP`, `KEEP`, `REPLACE`) and a `stencil_mask` other than 0xff is
+refused (`BTBH_GPU_INVALID_ARGUMENT`, "GPU scene batch N: stencil_mask: isn't 0xff with the stencil on ..."), by the
+present and the prewarm; with the stencil off the mask isn't used and any value draws as before. The header documents
+the field. A host that wants another mask asks for it (it would key the slots by the mask).
+
+`btbh_gpu_scene_views_smoke` checks it on every backend: 0x3f with the stencil on refused, naming the field, no frame
+left waiting; 0x3f with it off and 0xff writing it draw the default frame's pixels (0 px).
+
 ## [0.28.0] — 2026-12-04
 
 0.28.0: an FX card on the fast unlit pipeline for Be The Bullet Hell v2's effects style (RFC 0026), and two fixes its
