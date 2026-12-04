@@ -8257,6 +8257,45 @@ BTBH_GPU_SCENE_RUN_INLINE void btbh_gpu_scene_run_bind_fragment_samplers(
     SDL_BindGPUFragmentSamplers(pass, 0u, bindings, count);
 }
 
+/* RFC 0026 (0.28.0): an FX card's ramp in the fast unlit list's entry 1 (its orm_texture, or the grey ramp, through
+   the runtime's clamped, linear sampler) and its block in fragment slot 1 (the dig mask's, then the card's: 112
+   bytes). Out of line, so that the geometry passes' loop of a frame without FX cards carries none of it. */
+BTBH_GPU_SCENE_RUN_NOINLINE void btbh_gpu_scene_bind_fx_card(
+    BTBHGPUSceneRunVerify *verify,
+    SDL_GPUCommandBuffer *command,
+    const BTBHGPUSceneRuntime *runtime,
+    const BTBHGPUSceneGeometryBatch *batch,
+    const BTBHGPUSceneDigMaskUniforms *dig_mask,
+    SDL_GPUTextureSamplerBinding *ramp_binding
+) {
+    const BTBHGPUTexture *ramp = batch->orm_texture != NULL ? batch->orm_texture : runtime->fx_grey_ramp;
+    ramp_binding->texture = ramp->texture;
+    ramp_binding->sampler = runtime->scene_color_sampler;
+    BTBHGPUSceneFxUniforms uniforms;
+    SDL_zero(uniforms);
+    (void)memcpy(uniforms.dig_mask_origin, dig_mask->origin, sizeof(uniforms.dig_mask_origin));
+    (void)memcpy(uniforms.dig_mask_scale, dig_mask->scale, sizeof(uniforms.dig_mask_scale));
+    btbh_gpu_fx_card_pack(batch, ramp->width, ramp->height, btbh_gpu_scene_soft_fade_blend(batch), &uniforms);
+    btbh_gpu_scene_run_push_fragment_uniforms(verify, command, 1u, &uniforms, (uint32_t)sizeof(uniforms),
+        &btbh_gpu_scene_run_fx_layout);
+}
+
+/* RFC 0026: an FX card's pipeline this frame (btbh_gpu_scene_fx_slot's, which the frame's pipelines made), out of line
+   as above. */
+BTBH_GPU_SCENE_RUN_NOINLINE SDL_GPUGraphicsPipeline *btbh_gpu_scene_fx_pipeline(
+    BTBHGPUSceneRuntime *runtime,
+    bool lean,
+    bool temporal,
+    bool animated,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneStencilVariant stencil_variant,
+    bool volumes
+) {
+    SDL_GPUGraphicsPipeline **slot =
+        btbh_gpu_scene_fx_slot(runtime, lean, temporal, animated, batch, stencil_variant, volumes);
+    return slot != NULL ? *slot : NULL;
+}
+
 BTBH_GPU_SCENE_RUN_INLINE void btbh_gpu_scene_run_bind_vertex_samplers(
     BTBHGPUSceneRunVerify *verify,
     SDL_GPURenderPass *pass,
@@ -20477,17 +20516,6 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 /* RFC 0026 (0.28.0): an FX card draws (in the transparent pass only) with its FX pipeline (plain or with
                    the volumes, the lean files' with the frame's lean cut), which this frame's pipelines made. */
                 const bool batch_fx = transparent_phase && btbh_gpu_fx_card(batch);
-                SDL_GPUGraphicsPipeline **fx_slot = batch_fx
-                    ? btbh_gpu_scene_fx_slot(window->scene_runtime, setup.fx_lean, temporal_active, animated, batch,
-                        stencil_variant, batch_volume_variant)
-                    : NULL;
-                if (batch_fx && (fx_slot == NULL || *fx_slot == NULL)) {
-                    SDL_EndGPURenderPass(pass);
-                    btbh_gpu_scene_cancel_submission(window, command);
-                    free(bone_offsets);
-                    btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, "An FX card's pipeline wasn't made");
-                    return report->result;
-                }
                 const bool batch_fx_soft = batch_fx && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u;
                 /* 0.27.1: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that the fast unlit shader draws takes the
                    soft fade's pipeline (plain or with the volumes, as above), which this frame's pipelines made where
@@ -20514,7 +20542,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     erosion_batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
                 }
                 SDL_GPUGraphicsPipeline *model_pipeline = batch_fx
-                    ? *fx_slot
+                    ? btbh_gpu_scene_fx_pipeline(window->scene_runtime, setup.fx_lean, temporal_active, animated, batch,
+                        stencil_variant, batch_volume_variant)
                     : batch_soft_fade
                     ? *soft_fade_slot
                     : prepassed_batch && !erosion_finder
@@ -20876,14 +20905,6 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             pushed_table = NULL;
                         }
                     }
-                    if (batch_fx) {
-                        /* RFC 0026: the card's ramp in the emission's place (its orm_texture, or the grey ramp), through
-                           the runtime's clamped, linear sampler. */
-                        samplers[1].texture = batch->orm_texture != NULL
-                            ? batch->orm_texture->texture
-                            : runtime->fx_grey_ramp->texture;
-                        samplers[1].sampler = runtime->scene_color_sampler;
-                    }
                     if (batch_soft_fade || batch_fx_soft) {
                         /* 0.27.1: the scene's distance after the fast unlit shader's textures (the volumes' included; a
                            fallback never read on a frame without it, through the fallback's nearest, clamped sampler),
@@ -20915,26 +20936,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         }
                     }
                     if (batch_fx) {
-                        /* RFC 0026: slot 1 takes the dig mask's block, then the card's (112 bytes). */
-                        BTBHGPUSceneFxUniforms fx_uniforms;
-                        SDL_zero(fx_uniforms);
-                        (void)memcpy(fx_uniforms.dig_mask_origin, extension_uniforms.dig_mask.origin,
-                            sizeof(fx_uniforms.dig_mask_origin));
-                        (void)memcpy(fx_uniforms.dig_mask_scale, extension_uniforms.dig_mask.scale,
-                            sizeof(fx_uniforms.dig_mask_scale));
-                        const BTBHGPUTexture *ramp = batch->orm_texture != NULL
-                            ? batch->orm_texture
-                            : runtime->fx_grey_ramp;
-                        btbh_gpu_fx_card_pack(batch, ramp->width, ramp->height, btbh_gpu_scene_soft_fade_blend(batch),
-                            &fx_uniforms);
-                        btbh_gpu_scene_run_push_fragment_uniforms(
-                            run_verify,
-                            command,
-                            1u,
-                            &fx_uniforms,
-                            (uint32_t)sizeof(fx_uniforms),
-                            &btbh_gpu_scene_run_fx_layout
-                        );
+                        /* RFC 0026: the card's ramp in the emission's place, and slot 1 the dig mask's block, then the
+                           card's (btbh_gpu_scene_bind_fx_card). */
+                        btbh_gpu_scene_bind_fx_card(run_verify, command, runtime, batch, &extension_uniforms.dig_mask,
+                            &samplers[1]);
                     } else {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,

@@ -26,9 +26,10 @@
  * - The FX card against the fast unlit shader: a solid card (r 1, a set) with no ramp (the grey ramp's white end) is
  *   the white fast unlit card to the byte, under every blend, with the soft fade (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE)
  *   over a backdrop close behind, lifted and skinned, with IN_VOLUMES and BEFORE_VOLUMES (window frames, analytic
- *   volumes), in two views (present_views), under additive cascades with KEEP_HBAO, and under FSR 3 (8 window frames,
- *   within 2 levels). Under the cascades without KEEP_HBAO and not additive the FX card draws as under them with it
- *   (the FX files, never their scene shader).
+ *   volumes), in two views (present_views), under additive cascades with KEEP_HBAO, and under FSR 3 and the phone TAAU
+ *   (8 window frames each, within 2 levels). Under the cascades without KEEP_HBAO and not additive the FX card draws as
+ *   under them with it (the FX files, never their scene shader), and so does it with KEEP_CASCADES_LOOK; the cover's
+ *   bits under a cover change nothing.
  * - The lean cut: its own reference (the nearest frame, the noise from that frame, w ignored, no scroll or polar);
  *   a card that uses nothing the cut drops within one level of the full card; BTBH_GPU_SCENE_LEAN_FX=1 as the bit and
  *   "0" as without it, to the byte; the bit on a frame without an FX card changes nothing, to the byte.
@@ -902,7 +903,8 @@ typedef struct Comparison {
     uint32_t kept;
     uint32_t discarded;
     uint32_t wrong_discard;   /* discarded where the CPU keeps, or kept where it discards */
-    float largest;            /* the largest linear difference over the kept pixels */
+    float largest;            /* the largest linear difference over the kept pixels, less 2 % of the light */
+    float largest_absolute;   /* the largest linear difference over the kept pixels */
 } Comparison;
 
 /* The picture against the CPU's card: each kept pixel's linear light within `tolerance` (plus 2 % of it), each discarded
@@ -947,6 +949,7 @@ static Comparison compare_card(const uint8_t *picture, const uint8_t *backdrop, 
                 const float error = fabsf(got - light[channel]);
                 const float relative = error - 0.02f * light[channel];
                 result.largest = relative > result.largest ? relative : result.largest;
+                result.largest_absolute = error > result.largest_absolute ? error : result.largest_absolute;
                 if (relative > tolerance && result.largest == relative) {
                     fprintf(stderr, "%s: pixel (%d, %d) channel %d: %.4f, the CPU's %.4f\n", what, px, py, channel,
                         (double)got, (double)light[channel]);
@@ -954,8 +957,12 @@ static Comparison compare_card(const uint8_t *picture, const uint8_t *backdrop, 
             }
         }
     }
-    printf("  %-58s %4u compared (%u left out), %4u kept, %4u discarded, %u misplaced, largest %.4f\n", what,
-        result.compared, result.skipped, result.kept, result.discarded, result.wrong_discard, (double)result.largest);
+    printf("  %-48s %4u compared (%3u left out), %4u kept, %4u discarded, %u misplaced", what, result.compared,
+        result.skipped, result.kept, result.discarded, result.wrong_discard);
+    if (colour) {
+        printf(", the light at most %.4f off", (double)result.largest_absolute);
+    }
+    printf("\n");
     assert(result.wrong_discard == 0u);
     assert(!colour || result.largest <= tolerance);
     assert(result.compared > TEXELS / 2u);

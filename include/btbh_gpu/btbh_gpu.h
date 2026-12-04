@@ -817,7 +817,7 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      * Pipelines of their own (the full files' set, and the lean files' set with the post bit), made by a scene
      * runtime's first FX card or by a prewarm with one (btbh_gpu_window_scene_prewarm and the other prewarms make them
      * for an FX template, the lean ones with the post bit), with the grey ramp; a host that draws no FX card holds
-     * none of it and opens no FX file. Cost: on the full files one to three texture reads more than the fast unlit
+     * none of it and opens no FX file. Cost: on the full files at most two texture reads more than the fast unlit
      * shader's two (a second frame when z has a fraction, the noise tap with scroll, polar or custom w); on the lean
      * files none more. A renderer before 0.28.0 refuses the variant (13 is past its COUNT). */
     BTBH_GPU_SCENE_SURFACE_FX_CARD = 13,
