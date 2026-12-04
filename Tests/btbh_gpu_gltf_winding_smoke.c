@@ -32,6 +32,16 @@
  *   grazes the sunlit side (76 degrees off its normal) with a map four times as coarse, the reference culled back and
  *   none. For each picture the faces' mean levels, and on the sunlit side the jumps between neighbouring pixels along a
  *   row and its spread (the sun shadow's acne would show there as stripes).
+ * - Be The Bullet Hell v2's Model Lab stripes (0.28.0): its plain cube close up, 640 x 360, under its frame's sun (28
+ *   degrees high, 5 degrees round from the cube's +x side, so +z faces the sun 4.4 degrees past grazing and -z turns
+ *   from it as far, each 9.6 texels wide in the map) and its sun matrix (v2-platform camera.rs: its view's up is
+ *   forward x right, which turns the camera's winding round, so a culled draw leaves the faces the culling would keep
+ *   from the camera's side: CULL_BACK on a clockwise mesh puts its back faces in the map), the map 2048 texels over
+ *   19.5 units round the view. SOFT and TENT_PCF; normals out, in (the lab's inside-out cube, 0.27.0's glTF cube) and
+ *   smooth; culled back or none; a sun matrix v2's way round or the camera's. Where the map holds a grazing side that is
+ *   lit (+z culled none, or culled back under the camera's way round; -z lit through normals turned in, culled back
+ *   under v2's) SOFT's receiver plane left it stripes, one a texel (7 a row); since 0.28.0's plane none (checked, with
+ *   the cases without stripes before). The smooth cubes are for the record. lab-<filter>-<case>.png when dumping.
  *
  * BTBH_WINDING_SMOKE_DUMP=<dir> writes the pictures as PNGs: <filter>-<cube>-<cull>.png, <filter>-ground-back.png (no
  * cube) and grazing-<filter>-<cube>-<cull>.png. It needs a GPU and the production shaders; with no device it is skipped
@@ -405,7 +415,8 @@ typedef struct Sun {
    units. */
 static const Sun check_sun = {"", {0.55f, 1.0f, -0.45f}, 4.0f};
 /* For the record: a higher sun (72 degrees) that grazes the +x side (76 degrees off its normal, past the 73 degrees
-   where the SOFT filter's receiver plane clamps), its map 32 x 32 units (texels four times as wide). */
+   where the SOFT filter's receiver plane clamped before 0.28.0; it clamps at 87 now), its map 32 x 32 units (texels four
+   times as wide). */
 static const Sun grazing_sun = {"grazing-", {0.25f, 1.0f, -0.2f}, 16.0f};
 
 static const char *const filter_names[BTBH_GPU_SCENE_SHADOW_FILTER_COUNT] = {"tent", "soft", "tent-pcf"};
@@ -937,6 +948,340 @@ static void probe_grazing(SmokeWindow *smoke, uint8_t filter) {
     free(gltf);
 }
 
+/* ---- The Model Lab's stripes (Be The Bullet Hell v2) ---- */
+
+/* v2's lab frame (a RenderDoc capture of its plain cube, 2026-12-04): a cube 2.11 units a side seen close up under a
+   sun 28 degrees high whose map, 2048 texels a side, covers 19.5 units round the view (v2-platform camera.rs
+   sun_shadow_view_projection), from 5 degrees round the cube's +x side. One side faces the sun 4.4 degrees past
+   grazing (+z here, 9.6 of the map's texels wide), the opposite one turns from it as far (-z). */
+#define LAB_WIDTH 640u
+#define LAB_HEIGHT 360u
+#define LAB_PIXELS (LAB_WIDTH * LAB_HEIGHT)
+#define LAB_EDGE 2.11f
+#define LAB_RADIUS 19.5f
+/* A grazing side without stripes: its brightest pixel less its darkest, in levels, at most (6 on Vulkan here; room
+   for another GPU's rounding: the stripes it guards against spread 12 to 19). */
+#define LAB_SPREAD 11
+
+static const float lab_to_sun[3] = {0.87958f, 0.46947f, 0.07695f};
+
+/* The sun's matrix as v2 makes it (`mirrored`: its view's up is forward x right, so the map sees every triangle wound
+   the other way round from the camera, which looks along +forward with up = right x forward), or with up = right x
+   forward (as this smoke's look_at and the camera agree). */
+static void lab_sun_matrix(bool mirrored, float out[16]) {
+    const float forward[3] = {-lab_to_sun[0], -lab_to_sun[1], -lab_to_sun[2]};
+    const float back[3] = {0.0f, 0.0f, -1.0f};
+    float right[3];
+    cross3(back, forward, right);
+    normalize3(right);
+    float up[3];
+    if (mirrored) {
+        cross3(forward, right, up);
+    } else {
+        cross3(right, forward, up);
+    }
+    const float depth = LAB_RADIUS * 2.0f + 50.0f;
+    const float centre[3] = {0.0f, 0.5f * LAB_EDGE, 0.0f};
+    const float eye_at[3] = {centre[0] - forward[0] * depth, centre[1] - forward[1] * depth,
+        centre[2] - forward[2] * depth};
+    const float far_plane = depth * 2.0f;
+    const float view[16] = {
+        right[0], up[0], forward[0], 0.0f,
+        right[1], up[1], forward[1], 0.0f,
+        right[2], up[2], forward[2], 0.0f,
+        -dot3(eye_at, right), -dot3(eye_at, up), -dot3(eye_at, forward), 1.0f,
+    };
+    const float projection[16] = {
+        1.0f / LAB_RADIUS, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f / LAB_RADIUS, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f / far_plane, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    multiply(projection, view, out);
+}
+
+/* The lab's camera: 0.8 radians tall, close up. */
+static SmokeCamera lab_camera(const float at[3]) {
+    const float near_plane = 0.1f;
+    const float far_plane = 100.0f;
+    const float h = 1.0f / tanf(0.4f);
+    const float aspect = (float)LAB_WIDTH / (float)LAB_HEIGHT;
+    const float r = far_plane / (near_plane - far_plane);
+    const float projection[16] = {
+        h / aspect, 0.0f, 0.0f, 0.0f,
+        0.0f, h, 0.0f, 0.0f,
+        0.0f, 0.0f, r, -1.0f,
+        0.0f, 0.0f, r * near_plane, 0.0f,
+    };
+    const float target[3] = {0.0f, 0.5f * LAB_EDGE, 0.0f};
+    return look_at(at, target, projection);
+}
+
+/* The cubes: the reference's mesh (normals outward), the same mesh with its normals turned in (v2's inside-out test
+   cube, or 0.27.0's glTF cube, whose back faces turned their outward normals in) and with smooth normals (each corner's
+   along its diagonal, as a smooth-shaded body's round its terminator). */
+typedef enum LabNormals { LAB_NORMALS_OUT = 0, LAB_NORMALS_IN, LAB_NORMALS_SMOOTH, LAB_NORMALS_COUNT } LabNormals;
+
+static BTBHGPUCustomMesh *create_lab_cube(BTBHGPUWindow *window, LabNormals normals) {
+    float vertices[24][24];
+    uint32_t indices[36];
+    memset(vertices, 0, sizeof(vertices));
+    for (uint32_t index = 0u; index < 24u; ++index) {
+        float *vertex = vertices[index];
+        cube_vertex(index, &vertex[0], &vertex[3], &vertex[8], &vertex[6]);
+        if (normals == LAB_NORMALS_IN) {
+            vertex[3] = -vertex[3];
+            vertex[4] = -vertex[4];
+            vertex[5] = -vertex[5];
+        } else if (normals == LAB_NORMALS_SMOOTH) {
+            vertex[3] = vertex[0];
+            vertex[4] = vertex[1];
+            vertex[5] = vertex[2];
+            normalize3(&vertex[3]);
+        }
+        vertex[11] = 1.0f;
+        for (int channel = 12; channel < 16; ++channel) {
+            vertex[channel] = 1.0f;
+        }
+        vertex[20] = 1.0f;
+    }
+    for (uint32_t k = 0u; k < 36u; ++k) {
+        indices[k] = reference_index(k);
+    }
+    BTBHGPUCustomMeshReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUCustomMesh *mesh = smoke_custom_mesh_create(window, vertices, (uint32_t)sizeof(vertices), 24u, indices,
+        36u, &report);
+    assert(mesh != NULL);
+    return mesh;
+}
+
+/* Which side of the lab's cube each pixel shows (0 +x, 1 -x, 2 +y, 3 +z, 4 -z; 5 none), its hit 3 % of the edge
+   inside the side's edges. */
+static uint8_t lab_side_at(const SmokeCamera *view, uint32_t px, uint32_t py) {
+    const float ndc_x = 2.0f * ((float)px + 0.5f) / (float)LAB_WIDTH - 1.0f;
+    const float ndc_y = 1.0f - 2.0f * ((float)py + 0.5f) / (float)LAB_HEIGHT;
+    float points[2][3];
+    for (int which = 0; which < 2; ++which) {
+        const float depth = which == 0 ? 0.0f : 0.5f;
+        float h[4];
+        for (int row = 0; row < 4; ++row) {
+            h[row] = view->inverse[0 * 4 + row] * ndc_x + view->inverse[1 * 4 + row] * ndc_y +
+                view->inverse[2 * 4 + row] * depth + view->inverse[3 * 4 + row];
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            points[which][axis] = h[axis] / h[3];
+        }
+    }
+    const float half = 0.5f * LAB_EDGE;
+    const float centre[3] = {0.0f, half, 0.0f};
+    float best = 1.0e30f;
+    uint8_t side = 5u;
+    static const int axes[5] = {0, 0, 1, 2, 2};
+    static const float signs[5] = {1.0f, -1.0f, 1.0f, 1.0f, -1.0f};
+    for (uint8_t s = 0u; s < 5u; ++s) {
+        const int axis = axes[s];
+        const float direction = points[1][axis] - points[0][axis];
+        const float t = (centre[axis] + signs[s] * half - points[0][axis]) / direction;
+        if (!(t > 0.0f) || t >= best) {
+            continue;
+        }
+        bool inside = true;
+        for (int other = 0; other < 3; ++other) {
+            if (other != axis) {
+                const float at = points[0][other] + t * (points[1][other] - points[0][other]) - centre[other];
+                inside = inside && fabsf(at) <= half * 0.97f;
+            }
+        }
+        if (inside) {
+            best = t;
+            side = s;
+        }
+    }
+    return side;
+}
+
+typedef struct Stripes {
+    uint32_t pixels;    /* of the side */
+    double mean;        /* its mean level */
+    double bands;       /* light bands a row crosses, on average over the rows the side fills 40 pixels of: falls of 3
+                           levels from a row's last maximum (after a rise of 3 from its last minimum) */
+    int spread;         /* its brightest pixel less its darkest, in levels */
+} Stripes;
+
+static Stripes stripes_of(const SmokeCamera *view, const uint8_t *pixels, uint8_t side) {
+    Stripes result;
+    memset(&result, 0, sizeof(result));
+    double sum = 0.0;
+    int darkest = 255;
+    int brightest = 0;
+    uint32_t rows = 0u;
+    uint32_t falls = 0u;
+    for (uint32_t py = 0u; py < LAB_HEIGHT; ++py) {
+        double row[LAB_WIDTH];
+        uint32_t n = 0u;
+        for (uint32_t px = 0u; px < LAB_WIDTH; ++px) {
+            if (lab_side_at(view, px, py) != side) {
+                continue;
+            }
+            const int level = level_of(pixels, py * LAB_WIDTH + px) / 3;
+            sum += (double)level;
+            darkest = level < darkest ? level : darkest;
+            brightest = level > brightest ? level : brightest;
+            row[n++] = (double)level;
+        }
+        result.pixels += n;
+        if (n < 40u) {
+            continue;
+        }
+        rows += 1u;
+        double extreme = row[0];
+        bool falling = false;
+        for (uint32_t i = 1u; i < n; ++i) {
+            const double p = row[i];
+            if (!falling) {
+                if (p > extreme) {
+                    extreme = p;
+                } else if (extreme - p >= 3.0) {
+                    falls += 1u;
+                    falling = true;
+                    extreme = p;
+                }
+            } else if (p < extreme) {
+                extreme = p;
+            } else if (p - extreme >= 3.0) {
+                falling = false;
+                extreme = p;
+            }
+        }
+    }
+    result.mean = result.pixels > 0u ? sum / (double)result.pixels : 0.0;
+    result.bands = rows > 0u ? (double)falls / (double)rows : 0.0;
+    result.spread = result.pixels > 0u ? brightest - darkest : 0;
+    return result;
+}
+
+typedef struct LabCase {
+    const char *name;
+    bool mirrored;      /* v2's sun matrix */
+    LabNormals normals;
+    BTBHGPUSceneCullMode cull;
+    bool sunward_side;  /* the camera on the +z side (the side 4.4 degrees past grazing toward the sun), else -z */
+    bool checked;       /* its grazing side must show no stripes (the others are for the record) */
+} LabCase;
+
+static const LabCase lab_cases[] = {
+    /* v2's panels: the side turned from the sun lit through normals turned in (0.27.0's CCW cube culled front, or an
+       inside-out file culled back): the map holds the sides turned from the sun, the side itself among them. */
+    {"v2-in-back", true, LAB_NORMALS_IN, BTBH_GPU_SCENE_CULL_BACK, false, true},
+    /* Double-sided: the map holds the nearest, the sides toward the sun; the side lies behind the cube. */
+    {"v2-in-none", true, LAB_NORMALS_IN, BTBH_GPU_SCENE_CULL_NONE, false, false},
+    /* 0.28.0's bodies in v2: clockwise, normals out, culled back: the map holds the sides turned from the sun. */
+    {"v2-out-back", true, LAB_NORMALS_OUT, BTBH_GPU_SCENE_CULL_BACK, false, true},
+    {"v2-out-back-sunward", true, LAB_NORMALS_OUT, BTBH_GPU_SCENE_CULL_BACK, true, true},
+    /* The same with smooth normals: where they turn to the sun on the side turned from it, the side is lit and
+       compared against itself. */
+    {"v2-smooth-back", true, LAB_NORMALS_SMOOTH, BTBH_GPU_SCENE_CULL_BACK, false, false},
+    /* And double-sided (as v2 drew its skinned bodies before 0.28.0): the map holds the sides toward the sun. */
+    {"v2-smooth-none", true, LAB_NORMALS_SMOOTH, BTBH_GPU_SCENE_CULL_NONE, false, false},
+    /* The side toward the sun in the map: v2 double-sided, or culled back under a sun matrix the camera's way round. */
+    {"v2-out-none-sunward", true, LAB_NORMALS_OUT, BTBH_GPU_SCENE_CULL_NONE, true, true},
+    {"native-out-back-sunward", false, LAB_NORMALS_OUT, BTBH_GPU_SCENE_CULL_BACK, true, true},
+};
+
+static void probe_lab_stripes(BTBHGPUDevice *device) {
+    const BTBHGPUWindowDescriptor descriptor = {
+        .title = "BTBH lab stripes",
+        .width = LAB_WIDTH,
+        .height = LAB_HEIGHT,
+        .hidden = 1,
+        .high_pixel_density = 0,
+    };
+    BTBHGPUWindowReport window_report;
+    memset(&window_report, 0, sizeof(window_report));
+    BTBHGPUWindow *window = btbh_gpu_window_create(&descriptor, &window_report);
+    assert(window != NULL);
+    assert(btbh_gpu_window_claim(device, window, &window_report) == BTBH_GPU_OK);
+    BTBHGPUCustomMesh *ground = create_ground(window);
+    BTBHGPUCustomMesh *cubes[LAB_NORMALS_COUNT];
+    for (int normals = 0; normals < LAB_NORMALS_COUNT; ++normals) {
+        cubes[normals] = create_lab_cube(window, (LabNormals)normals);
+    }
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(window, LAB_WIDTH, LAB_HEIGHT,
+        BTBH_GPU_TEXTURE_FILTER_NEAREST, &texture_report);
+    assert(target != NULL);
+    static const float eye_from_shade[3] = {2.6f, 3.0f, -3.6f};
+    static const float eye_from_sun[3] = {2.6f, 3.0f, 3.6f};
+    static const uint8_t filters[2] = {BTBH_GPU_SCENE_SHADOW_FILTER_SOFT, BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF};
+    for (uint32_t f = 0u; f < 2u; ++f) {
+        for (uint32_t c = 0u; c < sizeof(lab_cases) / sizeof(lab_cases[0]); ++c) {
+            const LabCase *lab = &lab_cases[c];
+            const SmokeCamera view = lab_camera(lab->sunward_side ? eye_from_sun : eye_from_shade);
+            BTBHGPUSceneLighting lighting = sun_lighting(&check_sun, filters[f]);
+            lighting.directional_x = -lab_to_sun[0];
+            lighting.directional_y = -lab_to_sun[1];
+            lighting.directional_z = -lab_to_sun[2];
+            lighting.directional_energy = 4.8f;
+            lighting.ambient_energy = 0.6f;
+            lab_sun_matrix(lab->mirrored, lighting.directional_shadow_view_projection);
+            static const float ground_colour[4] = {0.55f, 0.55f, 0.55f, 1.0f};
+            static const float cube_colour[4] = {0.9f, 0.6f, 0.35f, 1.0f};
+            float instances[2][24];
+            instance(instances[0], 0.0f, ground_colour);
+            instance(instances[1], 0.502f * LAB_EDGE, cube_colour);
+            instances[1][0] = LAB_EDGE;
+            instances[1][5] = LAB_EDGE;
+            instances[1][10] = LAB_EDGE;
+            BTBHGPUSceneGeometryBatch batches[2];
+            batches[0] = base_batch(BTBH_GPU_SCENE_CULL_BACK);
+            batches[0].kind = BTBH_GPU_SCENE_GEOMETRY_CUSTOM_MESH;
+            batches[0].custom_mesh = ground;
+            batches[1] = base_batch(lab->cull);
+            batches[1].kind = BTBH_GPU_SCENE_GEOMETRY_CUSTOM_MESH;
+            batches[1].custom_mesh = cubes[lab->normals];
+            batches[1].first_instance = 1u;
+            const BTBHGPUScenePost post = plain_post();
+            BTBHGPUSceneReport report;
+            memset(&report, 0, sizeof(report));
+            const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target(window, target, shader_paths[0],
+                shader_paths[1], shader_paths[2], shader_paths[3], shader_paths[4], shader_paths[5], shader_paths[6],
+                shader_paths[7], shader_paths[8], shader_paths[9], shader_paths[10], SMOKE_SHADER_FORMAT, LAB_WIDTH,
+                LAB_HEIGHT, view.view_projection, view.right, view.up, view.position, &lighting, &post,
+                &instances[0][0], 2u, 2u, batches, NULL, NULL, 2u, 20u, 24u, 30u, 255u, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "lab %s: %s\n", lab->name, report.message);
+            }
+            assert(result == BTBH_GPU_OK);
+            uint8_t *pixels = read_texture(window, target);
+            const char *directory = SDL_getenv("BTBH_WINDING_SMOKE_DUMP");
+            if (directory != NULL && directory[0] != '\0') {
+                char path[1024];
+                (void)snprintf(path, sizeof(path), "%s/lab-%s-%s.png", directory, filter_names[filters[f]],
+                    lab->name);
+                (void)btbh_gpu_write_png_rgba8(path, LAB_WIDTH, LAB_HEIGHT, pixels);
+            }
+            const Stripes grazing = stripes_of(&view, pixels, lab->sunward_side ? 3u : 4u);
+            const Stripes lit = stripes_of(&view, pixels, 0u);
+            printf("lab %s %s: grazing side %u px, mean %.1f, %.2f bands a row, spread %d levels; +x side mean "
+                   "%.1f, %.2f bands a row%s\n", filter_names[filters[f]], lab->name, grazing.pixels, grazing.mean,
+                grazing.bands, grazing.spread, lit.mean, lit.bands, lab->checked ? "" : " (for the record)");
+            /* (Before 0.28.0's receiver plane, SOFT drew v2-in-back with 7.07 bands a row, a spread of 19 levels, and
+               v2-out-none-sunward and native-out-back-sunward with 7.29, 12 levels; TENT_PCF none.) */
+            assert(grazing.pixels > 20000u && lit.pixels > 10000u);
+            assert(!lab->checked || (grazing.bands < 0.05 && grazing.spread <= LAB_SPREAD));
+            free(pixels);
+        }
+    }
+    btbh_gpu_texture_destroy(target);
+    for (int normals = 0; normals < LAB_NORMALS_COUNT; ++normals) {
+        btbh_gpu_custom_mesh_destroy(cubes[normals]);
+    }
+    btbh_gpu_custom_mesh_destroy(ground);
+    btbh_gpu_window_destroy(window);
+}
+
 /* ---- Main ---- */
 
 static SmokeWindow open_window(BTBHGPUDevice *device) {
@@ -1036,6 +1381,7 @@ int main(void) {
     }
 
     close_window(&smoke);
+    probe_lab_stripes(device);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
     printf("glTF winding smoke passed\n");
