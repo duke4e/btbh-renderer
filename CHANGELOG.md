@@ -48,16 +48,18 @@ faced the viewer and shaded like a darker solid body, lit from the mirrored side
 #### Checks
 
 On Windows (Vulkan, RTX 3070 Ti): `check.ps1` 76/76 (the new `btbh_gpu_gltf_winding_smoke`), the Swift suite 309 tests
-(2 skipped, 0 failures), identity against 0.16.0's build in four modes, with and without `present_views`: 419 of 421
-images 0 px different, 0 run-verify mismatches. The two that differ are the world detail smoke's `skinned-omni` and
-`skinned-unshadowed` (89 px each, at the frame's left edge): their still `skinned-quad` (no animation, so the static
-path, `CULL_NONE`) is lit from its front now. The new smoke draws a unit cube loaded four ways (plain, under a mirrored
-node, without indices, skinned with its node mirrored, which glTF ignores) against the same cube as a clockwise custom
-mesh, with `CULL_BACK`, `CULL_NONE` and `CULL_FRONT`, under the tent, soft and PCF sun filters: every glTF picture is
-the custom cube's (0 px; the mirrored cube with `CULL_FRONT` 1 px), and each cube's inside view differs from it
-(14,466-14,695 px). With the loader from before 0.28.0 it fails. Two Swift tests looked at
-`sparse-attributes-and-indices.gltf` from behind its front (they passed because of the bug): their cameras look from its
-front now.
+(2 skipped, 0 failures), identity against 0.16.0's build in four modes, with and without `present_views`: 410 of 421
+images 0 px different in every mode, 0 run-verify mismatches. The 11 that differ draw a glTF fixture double-sided
+through the static path: the world detail smoke's `skinned-omni` and `skinned-unshadowed` (89 px each, at the frame's
+left edge: its still `skinned-quad`, no animation, is lit from its front now) and the runs smoke's nine (6-26 px each:
+`instanced-transformed-default-material.gltf`'s small triangles, which have no `NORMAL`, so the loader's default (0, 1,
+0), seen from their back: that normal turns toward the viewer now, as glTF asks of a double-sided back face, and they
+are darker). The new smoke draws a unit cube loaded four ways (plain, under a mirrored node, without indices, skinned
+with its node mirrored, which glTF ignores) against the same cube as a clockwise custom mesh, with `CULL_BACK`,
+`CULL_NONE` and `CULL_FRONT`, under the tent, soft and PCF sun filters: every glTF picture is the custom cube's (0 px;
+the mirrored cube with `CULL_FRONT` 1 px), and each cube's inside view differs from it (14,466-14,695 px). With the
+loader from before 0.28.0 it fails. Two Swift tests looked at `sparse-attributes-and-indices.gltf` from behind its front
+(they passed because of the bug): their cameras look from its front now.
 
 #### v2: to adopt it (ADOPT)
 
