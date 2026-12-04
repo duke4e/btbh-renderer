@@ -18,7 +18,12 @@
     {
       "name": "cube",
       "mesh": 0,
-      "skin": 0
+      "skin": 0,
+      "scale": [
+        -1,
+        1,
+        1
+      ]
     }
   ],
   "meshes": [
