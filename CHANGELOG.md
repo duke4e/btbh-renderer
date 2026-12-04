@@ -33,7 +33,9 @@ every family in one texture and one batch, on the fast unlit shader it keeps its
   - **The custom floats:** x the erosion threshold t (0 or less none, 1 or more nothing drawn), y the ramp's row
     (clamped; a fraction blends two rows), z the frame and its blend (to the nearest 1/4096; wrapped to the count; the
     last frame blends into frame 0), w the noise's offset ((w, frac(1.618 w)) texture widths; 0 none, and no noise tap
-    on a batch without scroll or polar). A NaN in any is 0, and an infinity in z or w.
+    on a batch without scroll or polar). They reach the FX files flat (the same at every vertex), so an infinity
+    arrives as set: x a NaN as 0, +infinity as 1 or more (nothing drawn), -infinity as 0 or less (none); y a NaN row 0,
+    +infinity the last row, -infinity row 0; z and w a NaN or an infinity 0.
   - **Erosion:** a fragment whose noise is below t is discarded; above it the card fades in over one pixel's change of
     the noise; within `surface_parameters0.y` of t its ramp coordinate walks to the hot end and its colour takes up to
     `surface_parameters0.z` (0 means 1).
@@ -47,7 +49,8 @@ every family in one texture and one batch, on the fast unlit shader it keeps its
     batch N: surface_variant FX_CARD: ..."): lit, opaque, a `uv_scale` of 0 or less, a world detail with a texture, a
     table with `map_layers`, `INSTANCE_UV_RECT`, `INSTANCE_LIGHT_FACTOR`, `PARTICLE_SHADOW`, a band outside 0..1, a
     negative gain, a frame count or columns not a whole number 0..4096 (or from `uv_scale` not 1..4096), a polar mapping
-    other than 0 or 1. (`orm_texture` as an array or a heightfield: the slots' own refusal.)
+    other than 0 or 1. (`orm_texture` as an array or a heightfield: the slots' own refusal and wording, "GPU scene
+    batch N: orm_texture: ...".)
   - Honoured as on the fast unlit shader: `SOFT_FADE` (its `_soft` files), `IN_VOLUMES`, `BEFORE_VOLUMES`,
     `reactive_mode`, `alpha_cutoff` (on the coverage), dug cards, stencils, every depth compare, billboards, skinned and
     lifted cards. Ignored: the emission, the normal and ORM factors, `detail_parameters`, `rc_receiver`, `ssao_mode`,
@@ -86,15 +89,21 @@ every family in one texture and one batch, on the fast unlit shader it keeps its
 - **The ramp's sampler** is the runtime's existing clamped, linear sampler (the scene copy's, `scene_color_sampler`,
   made with every scene runtime), not a new one made with the FX sets: the same state, one object fewer, and nothing
   made for it. Mip 0 always, as the RFC says.
+- **The custom floats are taken flat in the FX files** (`nointerpolation`, Metal's `[[flat]]`): they are the
+  instance's, the same at every vertex, and interpolated an infinity became a NaN (review 1: a threshold of +infinity,
+  ADOPT's age / life at life 0, drew the whole card). The shared vertex shaders are unchanged (they zero a NaN in x and
+  pass the rest), so the 119 existing outputs stay byte for byte; the FX files then take x and y on their bits (as
+  Metal's fast math needs): x +infinity as 1 (nothing drawn), -infinity and a NaN as 0 (none); y +infinity the last
+  row, -infinity and a NaN row 0, as the RFC says.
 - **z:** an infinity counts as 0 as a NaN does (the RFC names a NaN; an infinity can't be wrapped), and a z beyond
   +-2^24, where every float is whole, is taken at that bound (no host gets there: it keeps z below 4,096). **w:** its x
-  offset is taken as frac(w), the same wrap with w's size out of the sum. **y:** a NaN 0, an infinity clamped to the
-  last row, as the RFC says.
+  offset is taken as frac(w), the same wrap with w's size out of the sum; a NaN or an infinity 0, as the RFC says.
 - **A grid from `uv_scale`** must come to 1..4096 columns and frames (the RFC refused 0; 4,096 is the explicit values'
   bound and z's step).
-- **The second frame's tap and the noise tap** sample with explicit gradients (`SampleGrad`, the frame coordinate's
-  derivatives, worked out before any branch), since both sit in branches, where implicit derivatives are undefined; the
-  first frame's tap keeps `Sample`. The same mip as the first tap's.
+- **Every tap of the card's texture samples with explicit gradients** (`SampleGrad`, the frame coordinate's
+  derivatives, worked out before any branch): the second frame's and the noise tap sit in branches, where implicit
+  derivatives are undefined, and the first frame's would take its cell's offset into the quad's derivatives where z
+  sits a rounding from a frame's edge (review 1). Each the frame coordinate's mip.
 - **No shadow, ever:** the shadow pass's casters are batches without `transparency_enabled`, so an FX card with
   `ADDITIVE` and transparency 0 would have cast one; the pass now leaves FX cards out (a fast unlit card of that kind
   casts one as before).
@@ -120,38 +129,49 @@ every family in one texture and one batch, on the fast unlit shader it keeps its
   this change's.) The eight reflections: 3 samplers and 2 blocks, 4 and 3 (`_soft`), 8 and 3 (`_volumes`), 9 and 4
   (`_soft_volumes`), lean and full alike; their MSL gives every texture, sampler and buffer its own index, the ramp at
   `texture(1)`, `sampler(1)` (the shader test checks both).
-- **The smoke** (`btbh_gpu_scene_fx_card_smoke`, 100 checks; an orthographic 64 x 64 render the card fills, each pixel
+- **The smoke** (`btbh_gpu_scene_fx_card_smoke`, 105 checks; an orthographic 64 x 64 render the card fills, each pixel
   reading one texel of a nearest-filtered 128 x 128 atlas, against the CPU's copy of the shader through the post's sRGB
-  and dither): the light at most **0.0050** off the CPU's over 4,096 pixels for ramp rows 0, 1, 15, 1.5 and 40
-  (clamped), 0.0054 straight alpha, 0.0065 and 0.0063 additive with and without transparency, 0.0075 multiplied over a
-  light backdrop, 0.0051 an instance colour of 3, 0.0050 the grey ramp, 0.0074 an sRGB ramp; a `REPEAT` ramp 0 px from
-  the clamped one with the band at r 1. Erosion at t 0.5: 2,112 pixels discarded exactly where the CPU's noise is below
-  it (each the backdrop's to the byte), the other 1,984 within 0.0049, with the band (0.25, gain 2.5) 0.0051; t 0, a NaN
-  t and t -0.5 0 px from no custom floats; t 1 nothing drawn. The flipbook: z 0, 1, 1.5, 3.5 (frame 3 into 0), -1, a
-  3-frame loop at z 2.5 and a 2 x 2 grid of quarter cells in the atlas's corner at z 3.25, within 0.0051; a NaN z 0 px
-  from z 0. The noise tap (scroll at 1.3 s and at 36,000.37 s, w 0.25, w 0.7 with and without the scroll, polar, polar
-  with w, polar scrolled with w): 0 pixels kept or discarded against the CPU's tap (3,394 to 3,972 pixels compared each;
-  those whose tap falls within 1/100 texel of a noise block's edge, or that the edge's fade leaves faint, left out); two
-  cards at one threshold and frame, w 0.25 and 0.7, part on 2,280 pixels; the polar centre without a black pixel; custom
-  w -0, NaN, +inf and -inf 0 px from w 0. **Against the white fast unlit card** (a solid card, no ramp): 0 px under each
-  of the five blends, with the soft fade (the backdrop 0.1 behind, a fade of 0.5: every pixel fades), lifted and
-  skinned, `IN_VOLUMES` and `BEFORE_VOLUMES` with analytic volumes (1,605 pixels changed by them), two views, additive
-  cascades with `KEEP_HBAO`, FSR 3 and the phone TAAU (8 frames each); the FX card under cascades without `KEEP_HBAO`
-  and not additive, with `KEEP_CASCADES_LOOK`, and with `COVER_0` under a cover: 0 px from it without them. **The lean
-  cut:** its reference (z 1.4 as frame 1, the frame's noise, the scroll, polar and w dropped) 0 misplaced and within
-  0.0049; a card using nothing it drops 0 px from the full card; `BTBH_GPU_SCENE_LEAN_FX=1` without the bit 0 px from
-  the bit, `=0` with it 0 px from without; the bit on a frame without an FX card 0 px. A fast unlit card beside an FX
-  card, with the bit and without: 0 px of its half. 14 refusals, each by the present and the prewarm, naming the batch
-  and the field. Prewarm: six FX templates into a target (every blend, soft, lean) made 12 pipelines and 24 shaders,
-  then their renders 0 and 0; the window under FSR 3 with analytic volumes, `IN_VOLUMES` and the soft fade, full and
-  lean, 0 and 0 after its prewarm; a frame and a prewarm without an FX card, the bit on, 0 and 0. A folder without the
-  eight files (360 copies, removed): the FX card's render fails naming `production_model_unlit_fx.frag.spv`, a frame
-  without one 0 px from the full folder. Runs: two FX cards of one material and one with another ramp 0 px from each
-  drawn alone; its `_runs_verify` run 0 mismatches.
-- **The CPU test** (`btbh_gpu_fx_card_test`): 219 checks; the polar gradients against finite differences at most 9.6 %
-  apart where they are tiny (within 2 % plus 2e-7), the angle's gradient the same across the seam; the scroll at
-  36,000.37 s in double against the float product: 0.55297 against 0.55469 (1.7e-3 apart, a texel and a half of a
-  256-texel noise).
+  and dither, in the picture's 8-bit levels; the ramp's g and b step 120 and 180 levels from texel to texel and row to
+  row, so that a ramp read half a texel or half a row off is 30 to 90 levels off): at most **0.72** levels off the CPU's
+  over 4,096 pixels for ramp rows 0, 1, 15, 1.5 and 40 (clamped), 0.71 straight alpha, 0.91 additive with and without
+  transparency, 0.99 multiplied over a light backdrop, 0.72 an instance colour of 3, 0.87 the grey ramp, 2.10 an sRGB
+  ramp (decoded before the filter: the filter's 1/256 weights span more levels in the dark end); the tolerance 2.5
+  levels, its reasons in the smoke. Rows +infinity and -infinity 0 px from rows 15 and 0; a `REPEAT` ramp 0 px from the
+  clamped one with the band at r 1. Erosion at t 0.5: 2,112 pixels discarded exactly where the CPU's noise is below it
+  (each the backdrop's to the byte), the other 1,984 within 0.68 levels, with the band (0.25, gain 2.5) 0.79; t 0, a NaN
+  t, t -0.5 and t -infinity 0 px from no custom floats; t 1 and t +infinity nothing drawn. **The edge's fade:** a frame
+  over the whole atlas whose noise steps 4 levels from pixel to pixel inside every quad (fwidth 8/255), t 126/255: 124
+  faint pixels (a quarter of the card left) and the rest within 0.89 levels of the CPU's edge from the quad's
+  differences. The flipbook: z 0, 1, 1.5, 3.5 (frame 3 into 0), -1, a 3-frame loop at z 2.5 and a 2 x 2 grid of quarter
+  cells in the atlas's corner at z 3.25, within 0.82 levels; a NaN z 0 px from z 0. The noise tap (scroll at 1.3 s and
+  at 36,000.37 s, w 0.25, w 0.7 with and without the scroll, polar, polar with w, polar scrolled with w): 0 pixels kept
+  or discarded against the CPU's tap (3,394 to 3,972 pixels compared each; those whose tap falls within 1/100 texel of a
+  noise block's edge, or that the edge's fade leaves faint, left out); two cards at one threshold and frame, w 0.25 and
+  0.7, part on 2,279 pixels; **the polar mapping's exact centre** (the card shifted by (1/64, -1/64) so that pixel (32,
+  32)'s centre is the card's (0.5, 0.5), where the angle is taken as 0): every pixel kept or discarded as the CPU's
+  says, the centre pixel 0.29 levels from the CPU's colour; custom w -0, NaN, +inf and -inf 0 px from w 0. **Against the
+  white fast unlit card** (a solid card, no ramp): 0 px under each of the five blends, with the soft fade (the backdrop
+  0.1 behind, a fade of 0.5: every pixel fades), lifted and skinned, `IN_VOLUMES` and `BEFORE_VOLUMES` with analytic
+  volumes (1,605 pixels changed by them), two views, additive cascades with `KEEP_HBAO`, FSR 3 and the phone TAAU (8
+  frames each); the FX card under cascades without `KEEP_HBAO` and not additive, with `KEEP_CASCADES_LOOK`, and with
+  `COVER_0` under a cover: 0 px from it without them. **The lean cut:** its reference (z 1.6 as frame 2, rounded where
+  floor would take frame 1; the frame's noise, the scroll, polar and w dropped) 0 misplaced and within 0.81 levels; a
+  card using nothing it drops 0 px from the full card; `BTBH_GPU_SCENE_LEAN_FX=1` without the bit 0 px from the bit,
+  `=0` with it 0 px from without; the bit on a frame without an FX card 0 px. A fast unlit card with an emission drawn
+  after an FX card (a ramp left in its emission's entry would show), with the bit and without: 0 px of its half. 14
+  refusals, each by the present and the prewarm, naming the batch and the field. Prewarm: six FX templates into a target
+  (every blend, soft, lean) made 12 pipelines and 24 shaders, then their renders 0 and 0; the window under FSR 3 with
+  analytic volumes, `IN_VOLUMES` and the soft fade, full and lean, 0 and 0 after its prewarm; a frame and a prewarm
+  without an FX card, the bit on, 0 and 0. A folder without the eight files (360 copies, removed before the checks'
+  asserts, an earlier crashed run's first): the FX card's render fails naming `production_model_unlit_fx.frag.spv`, a
+  frame without one 0 px from the full folder. Runs: two FX cards of one material and one with another ramp 0 px from
+  each drawn alone; its `_runs_verify` run 0 mismatches. Made to fail on purpose (then put back): the CPU's edge without
+  the fade fails the edge's check (20 to 50 levels off), the lean reference by floor fails (58 levels), the ramp's u off
+  the texel centres fails the colour checks.
+- **The CPU test** (`btbh_gpu_fx_card_test`): 227 checks (the threshold's and the row's infinities among them); the
+  polar gradients against finite differences at most 9.6 % apart where they are tiny (within 2 % plus 2e-7), the angle's
+  gradient the same across the seam; the scroll at 36,000.37 s in double against the float product: 0.55297 against
+  0.55469 (1.7e-3 apart, a texel and a half of a 256-texel noise).
 - **clang 19 `-Wall -Wextra -Wpedantic -Werror`, native and as `__APPLE__`:** `btbh_gpu_scene.c`, the smoke, the CPU
   test, the frame bench, the order test, the flags smoke and the shader test, 14 of 14 clean; MSVC `/W4 /WX` builds
   them.
@@ -270,18 +290,21 @@ it.
    pipeline (and the grey ramp, when a card has no ramp).
 
 #### Checks
-On `15cf6af7` (Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **78 of 78** (0.27.1's 75, the CPU test, the smoke
-and its `_runs_verify` run), 127 shaders with SPIR-V and MSL, the public headers C11 and C++17; the Swift suite **309
-tests, 2 skipped, 0 failures**; identity against 0.27.1's release references **0 px in fourteen runs** of 421 images
-(the four modes, each through `present_views` too, the post bit and `BTBH_GPU_SCENE_LEAN_FX=1`, the cost log), every
-run-verify window 0 mismatches; the 119 existing shaders' 360 outputs byte for byte; clang 14 of 14 clean; the smoke 100
-checks (the light at most 0.0075 off the CPU's, 0 px against the fast unlit card everywhere it is compared), the CPU
-test 219. The frame bench (under the perf lock): the FX card's extra over the same cards on the fast unlit shader
-**+0.016 ms** (1,500 cards) and **+0.030 ms** (300 near ones) at 4K High against v2's 0.08 ms bar, **+0.009** and
-**+0.008 ms** at the Deck preset against 0.03; the lean cut +0.001 to +0.002 ms; native 4K +0.149 ms (no bar). Without
-FX cards: the GPU the same as 0.27.1 (`transparent_ms` and `gpu_ms` within a few microseconds both ways), the CPU's
-geometry encode +0.004 ms (1.5 %) after the binding went out of line. Not run here: the Mac (`check.sh`, the eight
-metallibs, the Swift suite on Metal), a real Steam Deck and the phone (v2's: above).
+On `1527e641` (review 1's fixes; Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **78 of 78** (0.27.1's 75, the CPU
+test, the smoke and its `_runs_verify` run), 127 shaders with SPIR-V and MSL, the public headers C11 and C++17; the
+Swift suite **309 tests, 2 skipped, 0 failures**; identity against 0.27.1's release references **0 px in eight runs** of
+421 images (the four modes, each through `present_views` too), every run-verify window 0 mismatches; the 119 existing
+shaders' 360 outputs byte for byte; clang clean on the scene, the smoke and the CPU test (natively, and the first two as
+`__APPLE__`); the smoke 105 checks (at most 0.99 levels off the CPU's, 2.10 the sRGB ramp, against 2.5; 0 px against the
+fast unlit card everywhere it is compared), the CPU test 227. On `15cf6af7`, before the fixes: the same check, Swift and
+clang, identity in fourteen runs (the post bit and `BTBH_GPU_SCENE_LEAN_FX=1` and the cost log too), all 0 px. The frame
+bench (on `15cf6af7`, under the perf lock; the fixes change only the FX files' interpolation of the custom floats and
+their first tap's gradients): the FX card's extra over the same cards on the fast unlit shader **+0.016 ms** (1,500
+cards) and **+0.030 ms** (300 near ones) at 4K High against v2's 0.08 ms bar, **+0.009** and **+0.008 ms** at the Deck
+preset against 0.03; the lean cut +0.001 to +0.002 ms; native 4K +0.149 ms (no bar). Without FX cards: the GPU the same
+as 0.27.1 (`transparent_ms` and `gpu_ms` within a few microseconds both ways), the CPU's geometry encode +0.004 ms (1.5
+%) after the binding went out of line. Not run here: the Mac (`check.sh`, the eight metallibs, the Swift suite on
+Metal), a real Steam Deck and the phone (v2's: above).
 
 ## [0.27.1] — 2026-12-03
 
