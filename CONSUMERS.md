@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.27.1` (tag `v0.27.1`; BTBH `d3d8eba72`, 2026-12-04) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.28.0` (tag `v0.28.0`; BTBH `8e57f381c`, 2026-12-05) |
 
 ## Features used
 
@@ -298,34 +298,36 @@ renderer's own refusals name the file before its path (v2 matches none of the ch
 `e40137453` (the pin and ADOPT 1-5) and `df9d6a8b8`; its gate at `d3d8eba72` (its workspace's tests, doc tests,
 examples, the release build, `shaders-271`, the text check, the UI tour) passed.
 
-Coming in 0.28.0 (`release/0.28.0`, not released): RFC 0026's FX card for v2's effects style (its Request A),
-`BTBH_GPU_SCENE_SURFACE_FX_CARD` (13, `BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD`): one unlit see-through card a shot or effect,
-its texture's r a shape, g an erosion noise, a the coverage, coloured by a ramp in `orm_texture`, eaten by a threshold
-with a hot band, two blended flipbook frames on a grid from `uv_scale`, the noise scrolled, optionally polar and offset
-per instance by custom w; and the lean cut for its phone tier, `BTBH_GPU_SCENE_POST_LEAN_FX_CARDS` (post bit 6,
-`BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS`). Eight new shaders (127), all with metallibs, read from the CMake list; a frame
-without variant 13 is byte for byte 0.27.1's. What v2 changes: CHANGELOG `### 0.28.0: an FX card on the fast unlit
-pipeline`'s ADOPT block.
+Since 0.28.0 (shaders `shaders-280`, eight new files, the FX card's `production_model_unlit_fx*.frag`, all with
+metallibs): RFC 0026's FX card for v2's effects style (its Request A), `BTBH_GPU_SCENE_SURFACE_FX_CARD` (13,
+`BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD`): one unlit see-through card a shot or effect, its texture's r a shape, g an
+erosion noise, a the coverage, coloured by a ramp in `orm_texture`, eaten by a threshold with a hot band, two blended
+flipbook frames on a grid from `uv_scale`, the noise scrolled, optionally polar and offset per instance by custom w; and
+the lean cut for its phone tier, `BTBH_GPU_SCENE_POST_LEAN_FX_CARDS` (post bit 6, `BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS`).
+v2 draws it behind its VFX style flag (off by default) and sets the lean bit on its phone tier: a real fight +0.012 ms
+at 4K High and +0.057 ms on its Xiaomi 12X's lean tier (bars 0.08 and 0.1). It adopted it in `c5ac20514`; its gate on
+the tag (its 1,943 tests, the UI tour's 184 of 184) passed.
 
-Also coming in 0.28.0, two fixes from v2's Model Lab. The glTF loader's winding: a glTF's triangles are reversed at load
-(an unskinned primitive's under a mirroring node excepted), and static and skinned draws share one normal rule, so under
-back-face culling a glTF shows its outside (v2's single-sided bodies and the cocoon showed their insides; drawn
-double-sided, skinned glTF keeps its pixels and static glTF is lit from the right side now). The soft sun shadow's
-receiver plane turns to the light and clamps at 87 degrees, not 73 (the lab's stripes on a grazing side). What v2
-changes: the CHANGELOG's `### 0.28.0: glTF winding` ADOPT block (drop the lab's double-sided step and the rigid-part
-turn, keep the mirrored-joint turn, re-baseline the bodies) and its sun matrix stays as it is (its single-sided draws
-cast from their faces turned from the sun, the city's and now the bodies'). CHIMERA (everything `CULL_NONE`): its
-skinned units keep their pixels, a static glTF part is lit from its outside now.
+Also since 0.28.0, two fixes from v2's Model Lab. The glTF loader's winding: a glTF's triangles are reversed at load (an
+unskinned primitive's under a mirroring node excepted), and static and skinned draws share one normal rule, so under
+back-face culling a glTF shows its outside: v2's single-sided bodies and the cocoon show their outsides now (it dropped
+its lab's stopgap and re-fit its body gain, 0.22 on the desktop and 0.47 on the lean tier); drawn double-sided, skinned
+glTF keeps its pixels and static glTF is lit from the right side. The soft sun shadow's receiver plane turns to the
+light and clamps at 87 degrees, not 73 (the lab's stripes on a grazing side; walls grazing the sun change a little in
+High). v2's sun matrix stays as it is, pinned by a test: its single-sided draws cast from their faces turned from the
+sun. CHIMERA (everything `CULL_NONE`): its skinned units keep their pixels, a static glTF part is lit from its outside
+now.
 
-Later (0.28.x and on): culling (RFC 0024) and the stencil mask in the model pipeline's key (a fix; v2 and CHIMERA draw
-with 0xff, so neither meets it); if v2's smooth bodies show terminator bars after the winding fix, a batch bit for
-`CULL_NONE` in the sun pass alone; the FX card's later phases (a noise scale, FX cards in the particle shadow map and as
-cascades sources, a separate noise texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive
-without `NORMAL` (the loader gives (0, 1, 0)). Then skipping the kaiju's spot map when no file samples it,
-`_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies
-(RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011
-phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC
-texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
+Later (0.28.x and on): culling (RFC 0024, draft, agreed with v2: its phase 0 measures on the phone first); the stencil
+mask refused when it isn't 0xff with the stencil on (0.28.1, a fix: every host draws with 0xff, so none meets it); if
+v2's smooth bodies show terminator bars after the winding fix, a batch bit for `CULL_NONE` in the sun pass alone; the FX
+card's later phases (a noise scale, FX cards in the particle shadow map and as cascades sources, a separate noise
+texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive without `NORMAL` (the loader gives (0,
+1, 0)). Then skipping the kaiju's spot map when no file samples it, `_lean_unshadowed`'s register gap, the bake off the
+start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's five asks, the
+compile's margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR
+3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor
+pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
