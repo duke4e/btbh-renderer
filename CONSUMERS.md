@@ -317,15 +317,16 @@ turn, keep the mirrored-joint turn, re-baseline the bodies) and its sun matrix s
 cast from their faces turned from the sun, the city's and now the bodies'). CHIMERA (everything `CULL_NONE`): its
 skinned units keep their pixels, a static glTF part is lit from its outside now.
 
-Later (0.28.x and on): culling (RFC 0024) and the stencil mask in the model pipeline's key (a fix; v2 and CHIMERA draw
-with 0xff, so neither meets it); if v2's smooth bodies show terminator bars after the winding fix, a batch bit for
-`CULL_NONE` in the sun pass alone; the FX card's later phases (a noise scale, FX cards in the particle shadow map and as
-cascades sources, a separate noise texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive
-without `NORMAL` (the loader gives (0, 1, 0)). Then skipping the kaiju's spot map when no file samples it,
-`_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies
-(RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011
-phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC
-texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
+Later (0.28.x and on): culling (RFC 0024, draft, agreed with v2: its phase 0 measures on the phone first); the stencil
+mask refused when it isn't 0xff with the stencil on (0.28.1, a fix: every host draws with 0xff, so none meets it); if
+v2's smooth bodies show terminator bars after the winding fix, a batch bit for `CULL_NONE` in the sun pass alone; the FX
+card's later phases (a noise scale, FX cards in the particle shadow map and as cascades sources, a separate noise
+texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive without `NORMAL` (the loader gives (0,
+1, 0)). Then skipping the kaiju's spot map when no file samples it, `_lean_unshadowed`'s register gap, the bake off the
+start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's five asks, the
+compile's margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR
+3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor
+pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,

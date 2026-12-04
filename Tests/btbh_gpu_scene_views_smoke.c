@@ -38,8 +38,8 @@
  *   not 0, a visibility byte above 1, an unknown flag, reserved set, an invalid lighting, a lifted batch that a view's
  *   shadow_visibility lets into its sun map; and (SPIR-V) old vertex shaders without the clip distance, and a missing
  *   production_post_view.vert, for two views but not for one.
- * - (0.28.1) The stencil's mask: 0x3f with the stencil on refused (naming stencil_mask); 0x3f with it off, and 0xff
- *   writing it, draw the default frame's pixels.
+ * - (0.28.1) The stencil's mask: 0x3f with the stencil on refused by the present and the prewarm (naming
+ *   stencil_mask); 0x3f with it off, and 0xff writing it, draw the default frame's pixels.
  *
  * BTBH_SMOKE_DUMP=<dir> writes the images. It needs a GPU and the production shaders; with no device it is skipped
  * (77). */
@@ -1627,6 +1627,33 @@ static void check_stencil_mask(SmokeWindow *smoke) {
     printf("stencil mask: 0x3f with the stencil on refused; 0x3f with it off %u px from the plain frame, 0xff writing "
         "it %u px\n", off_differ, written_differ);
     assert(off_differ == 0u && written_differ == 0u);
+    /* The prewarm refuses it too (two views, batch 3's stencil written with 0x3f). */
+    Frame split = frame_default();
+    set_vertical_split(&split);
+    BTBHGPUSceneView views[2];
+    memset(views, 0, sizeof(views));
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        const SmokeCamera camera = camera_at(split.angle[index]);
+        memcpy(views[index].view_projection, camera.view_projection, sizeof(views[index].view_projection));
+        memcpy(views[index].clip, split.clip[index], sizeof(views[index].clip));
+    }
+    BTBHGPUSceneLighting lighting = lighting_from(0u, true, -1);
+    BTBHGPUScenePost post = post_chain(CHAIN_PLAIN, BTBH_GPU_SCENE_UPSCALE_LINEAR);
+    BTBHGPUSceneGeometryBatch batch = cube_batch(smoke->cube, 0u, 1u);
+    batch.stencil_reference = 1u;
+    batch.stencil_mask = 0x3fu;
+    BTBHGPUSceneReport prewarm_report;
+    const BTBHGPUResult prewarmed = btbh_gpu_window_scene_prewarm_views(smoke->window,
+        shaders.paths[0], shaders.paths[1], shaders.paths[2], shaders.paths[3], shaders.paths[4], shaders.paths[5],
+        shaders.paths[6], shaders.paths[7], shaders.paths[8], shaders.paths[9], shaders.paths[10],
+        SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, views, 2u, &lighting, &post, &batch, 1u, &prewarm_report);
+    if (prewarmed != BTBH_GPU_INVALID_ARGUMENT ||
+        !smoke_message_names(prewarm_report.message, sizeof(prewarm_report.message), "stencil_mask")) {
+        fprintf(stderr, "prewarm with the stencil mask 0x3f: result %d, \"%s\"\n", (int)prewarmed,
+            prewarm_report.message);
+    }
+    assert(prewarmed == BTBH_GPU_INVALID_ARGUMENT);
+    assert(smoke_message_names(prewarm_report.message, sizeof(prewarm_report.message), "stencil_mask"));
     free(plain);
     free(off);
     free(written);
