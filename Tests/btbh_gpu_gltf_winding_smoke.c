@@ -415,7 +415,8 @@ typedef struct Sun {
    units. */
 static const Sun check_sun = {"", {0.55f, 1.0f, -0.45f}, 4.0f};
 /* For the record: a higher sun (72 degrees) that grazes the +x side (76 degrees off its normal, past the 73 degrees
-   where the SOFT filter's receiver plane clamps), its map 32 x 32 units (texels four times as wide). */
+   where the SOFT filter's receiver plane clamped before 0.28.0; it clamps at 87 now), its map 32 x 32 units (texels four
+   times as wide). */
 static const Sun grazing_sun = {"grazing-", {0.25f, 1.0f, -0.2f}, 16.0f};
 
 static const char *const filter_names[BTBH_GPU_SCENE_SHADOW_FILTER_COUNT] = {"tent", "soft", "tent-pcf"};
@@ -958,8 +959,9 @@ static void probe_grazing(SmokeWindow *smoke, uint8_t filter) {
 #define LAB_PIXELS (LAB_WIDTH * LAB_HEIGHT)
 #define LAB_EDGE 2.11f
 #define LAB_RADIUS 19.5f
-/* A grazing side without stripes: its brightest pixel less its darkest, in levels, at most (6 here). */
-#define LAB_SPREAD 8
+/* A grazing side without stripes: its brightest pixel less its darkest, in levels, at most (6 on Vulkan here; room
+   for another GPU's rounding: the stripes it guards against spread 12 to 19). */
+#define LAB_SPREAD 11
 
 static const float lab_to_sun[3] = {0.87958f, 0.46947f, 0.07695f};
 
