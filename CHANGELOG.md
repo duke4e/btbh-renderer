@@ -6,7 +6,52 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.28.0: an FX card on the fast unlit pipeline
+## [0.28.0] — 2026-12-04
+
+0.28.0: an FX card on the fast unlit pipeline for Be The Bullet Hell v2's effects style (RFC 0026), and two fixes its
+Model Lab found: the glTF loader's winding (a glTF showed its inside under back-face culling) and the soft sun shadow's
+receiver plane (stripes on a side grazing the sun). New: `BTBH_GPU_SCENE_SURFACE_FX_CARD` (13, the surfaces' count 14),
+the post bit `BTBH_GPU_SCENE_POST_LEAN_FX_CARDS` (64) and their `HAS_` macros; no struct changed. Shaders: 127 (eight
+new, the FX card's, with metallibs). A frame without an FX card or glTF content and without the soft filter draws as
+0.27.1; a glTF drawn with `CULL_BACK` shows its outside now, a static glTF drawn double-sided is lit from its right
+side, and the soft filter's receiver plane changes a side grazing the sun.
+
+The renderer's checks on the release (`87886c25`, on 0.27.1): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 79/79 (the FX
+card's smoke, its `_runs_verify` run and CPU test, the glTF winding smoke), the Swift suite 309 tests (2 skipped, 0
+failures), and identity against 0.16.0's build in 20 runs (the four modes with and without `present_views`, the cost
+log, SSR's half flag, uploads unbatched, the decode pool off, the patched SDL with the cache unset, cold and warm): each
+exactly 437 px in the same 12 of 421 images (the glTF fixtures the winding fix relights and the receiver plane's 106
+px), 0 run-verify mismatches. Each part had an independent review and delta reviews, all fixed before the release.
+
+Be The Bullet Hell v2 adopted it (its branch `n59-renderer-028`) and ran the release's guards:
+- The Mac (macOS, Metal, M4 Pro, Swift 6.4.2) on the candidate `87886c25`: `tools/check.sh` 79/79 in macOS's default
+  `TMPDIR` (the TAAU smoke and its cost-log run skipped on Metal as on 0.27.1); the eight FX metallibs compile (7,675 to
+  20,331 bytes); the FX card's smoke and its `_runs_verify` run pass on Metal, 105 checks each, 0 mismatches: the custom
+  x and y infinities through the flat input (row +inf the last row, -inf row 0; a threshold of +inf draws nothing, -inf
+  and NaN as 0), z and w's NaN and infinities as 0, the polar centre 0.29 levels from the CPU, the sRGB ramp at most
+  0.94 levels off (tolerance 2.5), every comparison with the white fast unlit card 0 px, 0 pipelines made after the
+  prewarm; the glTF winding smoke 0 px against the clockwise mesh under every filter (the mirrored cube culled front 1
+  px, as on Vulkan); the Swift suite with GPU tests 309 tests, 0 failures, 1 skipped, with Swift 6.4's build system and
+  with `--build-system native`.
+- Windows (Vulkan, RTX 3070 Ti), v2 at `3c2a56e72` on the candidate (its branch `n59-renderer-028`): its 1,926 tests,
+  its UI tour's 171 of 171; its 127 shaders, 107 of the 122 it shares with 0.27.1 byte for byte the same (the 15
+  `production_model*.frag` carry the normal rule and the receiver plane). Its VFX style off against v2 on 0.27.1: the
+  army drawn as boxes 0 px on the Deck preset and 1,659-20,679 px in the High scenes (19-1,457 of them over 8 levels, at
+  most 132: the receiver plane on walls turned from the sun or grazing it); with the army every scene moves (the bodies'
+  outsides, their shadows, the bloom and occlusion round them; the kaiju's pixels unchanged); v2 re-fit its body gain to
+  0.27.1's brightness. The FX card against two cards a tail, `transparent_ms`: its 2,000-shot stress +0.016 ms at 4K
+  High (bar 0.08) and +0.005 on the Deck preset (bar 0.03), a real fight +0.012 and -0.006; the prewarm makes the four
+  full or the four lean FX pipelines, nothing made in a frame. No terminator bars on its smooth or low-poly bodies in
+  High and Medium (the cocoon and five enemies close up): no sun-pass bit wanted.
+- Xiaomi 12X (Android, Adreno 650; the lean tier, `BTBH_GPU_SCENE_POST_LEAN_FX_CARDS` set), v2 at `3c2a56e72` with its
+  VFX style on, 600 frames a run, `transparent_ms` normalised by `post_ms`, 90 % bootstrap: a real fight (lockstep) the
+  lean FX card against two cards a tail +0.057 ms [+0.002, +0.123] (under v2's 0.1 ms phone bar), the full card against
+  the lean -0.014; its 2,000-shot stress, past any fight, about +0.15 ms (0.4 % of a 39 ms GPU frame; the full card
+  0.2-0.3 ms more there, so the lean cut is right). The prewarm makes the four lean FX pipelines (358 ms cold, 7 ms warm
+  with the pipeline cache); nothing made after the first frame in any of 47 runs. Its bodies show their outsides on the
+  phone too (v2 re-fits its body gain per tier).
+
+### An FX card on the fast unlit pipeline
 
 On `feature/0.28.0-fx-card` (from master `b5ad8d32`, 0.27.1 and a doc commit, with `rfc/0026-fx-card` merged), for Be
 The Bullet Hell v2's effects style (its Request A): RFC 0026 as v2 accepted it on 2026-12-03. One surface variant, one
@@ -251,6 +296,9 @@ reactive mask read back, the noise tap's mip on a mipped atlas, the cascades' fi
 it.
 
 #### Run for the release
+
+v2 ran the Mac's checks, the Windows gate and the phone's A/B for the release; the results are in 0.28.0's head above.
+Untried: a real Steam Deck (v2 measured its Deck preset on the desktop).
 - **The Mac:** `tools/check.sh` (the eight metallibs compile; the smoke and its `_runs_verify` run on Metal, which alone
   can prove: the x and y infinities, through the bit tests and the `[[flat]]` custom input (interpolated, an infinity
   would be a NaN); the NaN and infinity tests on z and w under fast math; the polar centre's guard on `atan2(0, 0)` (the
@@ -312,7 +360,7 @@ against 0.03; the lean cut +0.001 to +0.002 ms; native 4K +0.149 ms (no bar). Wi
 after the binding went out of line. Not run here: the Mac (`check.sh`, the eight metallibs, the Swift suite on Metal), a
 real Steam Deck and the phone (v2's: above).
 
-### 0.28.0: glTF winding
+### glTF winding
 
 A glTF's primitives showed their insides: the renderer's front faces wind clockwise round their outward normal (the
 model pipelines' `SDL_GPU_FRONTFACE_CLOCKWISE`; custom meshes and the Assimp path are made so), a glTF's
@@ -369,12 +417,14 @@ loader from before 0.28.0 it fails. Two Swift tests looked at `sparse-attributes
 
 #### v2: to adopt it (ADOPT)
 
-- **Drop, in the same change:** the Model Lab's double-sided step for unskinned primitives and its turn for rigid parts
-  under a mirrored node (both would correct twice now).
+- **Drop, in the same change:** the Model Lab's stopgap (on v2's main: its unskinned parts turned and its skinned
+  materials double-sided; before it, a double-sided step for unskinned primitives and a turn for rigid parts under a
+  mirrored node): each would correct twice now.
 - **Keep:** the turn for parts whose joints mirror them (the renderer doesn't follow a palette's handedness), the
   inside-out mesh check and the normal repair (asset problems either way).
-- **Re-baseline** the bodies' and the cocoon's captures: their outsides, brighter. Look at their sunlit sides close up
-  for shadow acne (n39's `sheet_stripes`).
+- **Re-baseline** the bodies' and the cocoon's captures: their outsides, brighter (v2 re-fit its body gain to 0.27.1's
+  brightness). Look at their sunlit sides close up for shadow acne (n39's `sheet_stripes`; v2 found none in High and
+  Medium).
 
 #### CHIMERA
 
@@ -382,7 +432,7 @@ CHIMERA draws everything with `CULL_NONE`: its skinned units keep their pixels; 
 from its outside now (it was lit as if its faces turned inward). Nothing to change; compare a capture with static glTF
 props.
 
-### 0.28.0: the soft sun shadow's receiver plane (stripes on a grazing side)
+### The soft sun shadow's receiver plane (stripes on a grazing side)
 
 v2's Model Lab drew vertical stripes, one a shadow texel, on a cube's side close up with the soft filter
 (`BTBH_GPU_SCENE_SHADOW_FILTER_SOFT`, v2's High). A RenderDoc capture of the lab frame showed the side 4.4 degrees past
