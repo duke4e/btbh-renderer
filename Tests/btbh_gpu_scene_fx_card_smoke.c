@@ -8,7 +8,8 @@
  * block's): a frame tap reads its texel exactly, and g is the same across each pixel quad there (no edge fade); the
  * noise tap reads the whole texture's g, which differs. The ramp is 64 x 16 linear RGBA8 (a row a palette), its g and b
  * stepping 120 and 180 levels from texel to texel and row to row, so that a ramp read half a texel or half a row off
- * fails. The CPU's reference (btbh_gpu_fx_card.h's copies of the shader's arithmetic, a bilinear ramp, the blends)
+ * fails; the sRGB ramp has its own bytes, out of the dark end, stepping 50 and 60 levels. The CPU's reference
+ * (btbh_gpu_fx_card.h's copies of the shader's arithmetic, a bilinear ramp, the blends)
  * gives each pixel's light, which the picture's level must match within LEVELS_TOLERANCE (the post's identity tone map,
  * sRGB and its dither undone).
  * - The colour: rows 0, 1, 15, 1.5 and 40 (clamped), +infinity (the last row) and -infinity (row 0), every blend
@@ -144,6 +145,7 @@ typedef struct Image {
 
 static Image atlas_image;
 static Image ramp_image;
+static Image ramp_srgb_image;
 
 /* The atlas's texel (x, y): frame k = 2 (y / 64) + x / 64, r 40 k + 2 (x mod 64), g the noise, b 0, a 255 - 20 k. */
 static void make_atlas(Image *image) {
@@ -173,6 +175,24 @@ static void make_ramp(Image *image) {
             texel[0] = (uint8_t)(4u * t);
             texel[1] = (uint8_t)((t & 1u) != 0u ? 188u : 68u);
             texel[2] = (uint8_t)((row & 1u) != 0u ? 220u : 40u);
+            texel[3] = (uint8_t)(255u - 2u * t);
+        }
+    }
+}
+
+/* The sRGB ramp's texel (t, row): r 4 t, g 150 and 200 by turns along t, b 150 and 210 by turns down the rows, a
+   255 - 2 t. Out of the dark end (where a linear step spans many sRGB levels) and with a smaller step in g than the
+   linear ramp's (a third of the linear step), so that the GPU's filter weights, whose precision varies from GPU to GPU,
+   stay well inside the tolerance; a read half a texel or half a row off is still about 27 levels off. */
+static void make_ramp_srgb(Image *image) {
+    image->width = RAMP_WIDTH;
+    image->height = RAMP_HEIGHT;
+    for (uint32_t row = 0u; row < RAMP_HEIGHT; ++row) {
+        for (uint32_t t = 0u; t < RAMP_WIDTH; ++t) {
+            uint8_t *texel = &image->pixels[(row * RAMP_WIDTH + t) * 4u];
+            texel[0] = (uint8_t)(4u * t);
+            texel[1] = (uint8_t)((t & 1u) != 0u ? 200u : 150u);
+            texel[2] = (uint8_t)((row & 1u) != 0u ? 210u : 150u);
             texel[3] = (uint8_t)(255u - 2u * t);
         }
     }
@@ -216,8 +236,10 @@ static bool atlas_nearest(const float coordinate[2], float margin, uint32_t mask
     return true;
 }
 
-/* The ramp at (u, v), bilinear, clamped (the renderer's sampler), as linear values (decoded from sRGB with `srgb`). */
+/* The ramp at (u, v), bilinear, clamped (the renderer's sampler), as linear values (with `srgb`, the sRGB ramp's,
+   decoded). */
 static void ramp_bilinear(const float coordinate[2], bool srgb, float out[4]) {
+    const Image *image = srgb ? &ramp_srgb_image : &ramp_image;
     double x = (double)coordinate[0] * RAMP_WIDTH - 0.5;
     double y = (double)coordinate[1] * RAMP_HEIGHT - 0.5;
     x = x < 0.0 ? 0.0 : (x > RAMP_WIDTH - 1.0 ? RAMP_WIDTH - 1.0 : x);
@@ -233,7 +255,7 @@ static void ramp_bilinear(const float coordinate[2], bool srgb, float out[4]) {
         const int xs[4] = { x0, x1, x0, x1 };
         const int ys[4] = { y0, y0, y1, y1 };
         for (int k = 0; k < 4; ++k) {
-            const float value = (float)ramp_image.pixels[((uint32_t)ys[k] * RAMP_WIDTH + (uint32_t)xs[k]) * 4u +
+            const float value = (float)image->pixels[((uint32_t)ys[k] * RAMP_WIDTH + (uint32_t)xs[k]) * 4u +
                 (uint32_t)channel] / 255.0f;
             corner[k] = srgb && channel < 3 ? srgb_to_linear(value) : value;
         }
@@ -409,7 +431,7 @@ typedef struct SmokeWindow {
     BTBHGPUTexture *atlas;        /* nearest, REPEAT, no mips */
     BTBHGPUTexture *ramp;         /* linear, clamped */
     BTBHGPUTexture *ramp_repeat;  /* the same, REPEAT */
-    BTBHGPUTexture *ramp_srgb;    /* the same bytes, sRGB */
+    BTBHGPUTexture *ramp_srgb;    /* make_ramp_srgb's, sRGB */
     BTBHGPUTexture *other_ramp;   /* the ramp's bytes as a second texture (runs) */
     BTBHGPUTexture *solid;        /* 4 x 4 (255, 128, 0, 200): r 1 */
     BTBHGPUTexture *white;        /* 4 x 4 (200, 200, 200, 200): the fast unlit card's premultiplied white */
@@ -462,7 +484,7 @@ static SmokeWindow open_window(BTBHGPUDevice *device, uint32_t width, uint32_t h
         BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
     smoke.ramp_repeat = texture_from(smoke.window, &ramp_image, BTBH_GPU_TEXTURE_FILTER_NEAREST,
         BTBH_GPU_TEXTURE_WRAP_REPEAT, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
-    smoke.ramp_srgb = texture_from(smoke.window, &ramp_image, BTBH_GPU_TEXTURE_FILTER_LINEAR,
+    smoke.ramp_srgb = texture_from(smoke.window, &ramp_srgb_image, BTBH_GPU_TEXTURE_FILTER_LINEAR,
         BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_SRGB);
     smoke.other_ramp = texture_from(smoke.window, &ramp_image, BTBH_GPU_TEXTURE_FILTER_LINEAR,
         BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
@@ -928,10 +950,12 @@ typedef struct Comparison {
 } Comparison;
 
 /* The colour comparisons' tolerance, in the picture's 8-bit sRGB levels, its dither taken out: the post rounds to half
-   a level; the GPU's bilinear filter weighs two texels in steps of 1/256, which on the ramp's 120-level steps in g is
-   up to half a level of the ramp, and more in the sRGB picture's dark end, where a linear step spans more levels (the
-   sRGB ramp's, decoded before the filter, most: measured 2.1 there, at most 1.0 elsewhere); the scene's half floats
-   keep 11 bits. Two and a half levels, where a ramp read half a texel or half a row off is 30 to 90 levels off. */
+   a level; the GPU's bilinear filter weighs two texels with a fixed-point weight whose precision is the GPU's own (8
+   bits on the RTX 3070 Ti, as few as 4 under Vulkan's minimum, Apple's unpublished), an error that scales with the
+   ramp's step between texels and grows in the sRGB picture's dark end, where a linear step spans more levels; the
+   scene's half floats keep 11 bits. On the RTX: at most 1.0 levels off (0.71 the sRGB ramp, which make_ramp_srgb keeps
+   out of the dark end and on a third of the linear ramp's step; on the linear ramp's bytes it was 2.1). Two and a half
+   levels, where a ramp read half a texel or half a row off is 25 to 90 levels off. */
 #define LEVELS_TOLERANCE 2.5f
 
 /* The picture against the CPU's card: each kept pixel's colour within `tolerance` levels, each discarded pixel the
@@ -2198,6 +2222,7 @@ int main(void) {
     }
     make_atlas(&atlas_image);
     make_ramp(&ramp_image);
+    make_ramp_srgb(&ramp_srgb_image);
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     const BTBHGPUDeviceDescriptor device_descriptor = {
         .backend = SMOKE_BACKEND,
