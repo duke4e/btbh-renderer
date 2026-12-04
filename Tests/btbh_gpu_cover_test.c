@@ -50,7 +50,8 @@ _Static_assert(offsetof(BTBHGPUSceneCover, flags) == 128u, "flags");
 _Static_assert(offsetof(BTBHGPUSceneCover, reserved) == 132u, "reserved");
 _Static_assert(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 == 4u && BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 == 8u,
     "flags2 bits 2 and 3 (bit 0 KEEP_CASCADES_LOOK, bit 1 RFC 0019's)");
-_Static_assert(BTBH_GPU_SCENE_SURFACE_ICE == 12 && BTBH_GPU_SCENE_SURFACE_COUNT == 13, "ICE is variant 12");
+/* (The count 13 until 0.28.0's FX card, variant 13.) */
+_Static_assert(BTBH_GPU_SCENE_SURFACE_ICE == 12 && BTBH_GPU_SCENE_SURFACE_COUNT == 14, "ICE is variant 12");
 _Static_assert(BTBH_GPU_SCENE_COVER_SNOW == 0 && BTBH_GPU_SCENE_COVER_SAND == 1 && BTBH_GPU_SCENE_COVER_MUD == 2 &&
     BTBH_GPU_SCENE_COVER_PATTERN_COUNT == 3, "the patterns");
 _Static_assert(BTBH_GPU_SCENE_COVER_LAYER_COARSE == 1u, "COARSE is layer flag bit 0");

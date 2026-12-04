@@ -39,6 +39,9 @@ enum GPUSceneSurfaceVariant: UInt32, Equatable {
     case rim = 7
     /// RFC 0013 (since 0.11.0): `BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE`, a see-through surface lit per pixel.
     case litParticle = 11
+    /// RFC 0026 (since 0.28.0): `BTBH_GPU_SCENE_SURFACE_FX_CARD`, an unlit see-through card coloured along a ramp (the
+    /// material's ORM texture), eaten by noise and flipbooked.
+    case fxCard = 13
 }
 
 /// A shader file's name without its directory and last extension, lower-cased (`glitter_static` for
@@ -79,6 +82,12 @@ struct GPUSceneSurfaceProjection: Equatable {
         }
         func vec3(_ key: String, default fallback: RenderVec3) -> RenderVec3 {
             guard case .vec3(let value)? = parameters[key] else {
+                return fallback
+            }
+            return value
+        }
+        func vec2(_ key: String, default fallback: RenderVec2) -> RenderVec2 {
+            guard case .vec2(let value)? = parameters[key] else {
                 return fallback
             }
             return value
@@ -190,6 +199,33 @@ struct GPUSceneSurfaceProjection: Equatable {
                     z: float("u_opticalDepth", default: 0),
                     w: 0
                 )
+            )
+        case "fx_card":
+            // RFC 0026 (since 0.28.0): an FX card (BTBH_GPU_SCENE_SURFACE_FX_CARD) on an unlit see-through material: its
+            // texture's r the shape, g an erosion noise, a the coverage; the ramp is the material's ORM texture (a row a
+            // palette; none: a grey ramp). One frame is the material's UV scale, the grid's corner its UV offset. The
+            // instances' custom floats are the erosion threshold, the ramp's row, the frame and its blend, and the
+            // noise's offset. Parameters: the soft fade's distance (with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE when
+            // above 0), the band's width and gain, the frame count (0: from the UV scale), the noise's scroll (texture
+            // widths a second), the polar mapping (0 or 1) and the grid's columns (0: from the UV scale). The core
+            // refuses what an FX card can't be (a lit or opaque material, a parameter out of range), naming the batch.
+            let fade = float("u_fadeDistance", default: 0)
+            let scroll = vec2("u_scroll", default: .init(x: 0, y: 0))
+            return .init(
+                variant: .fxCard,
+                parameters0: .init(
+                    x: fade,
+                    y: float("u_bandWidth", default: 0),
+                    z: float("u_bandGain", default: 0),
+                    w: float("u_frames", default: 0)
+                ),
+                parameters1: .init(
+                    x: scroll.x,
+                    y: scroll.y,
+                    z: float("u_polar", default: 0),
+                    w: float("u_columns", default: 0)
+                ),
+                batchFlags2: fade > 0 ? UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) : 0
             )
         case "glitter":
             let player = vec3("u_playerPos", default: .zero)

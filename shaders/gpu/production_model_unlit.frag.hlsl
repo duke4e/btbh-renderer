@@ -1,7 +1,16 @@
 Texture2D<float4> albedo_texture : register(t0, space2);
 SamplerState albedo_sampler : register(s0, space2);
+#if BTBH_FX
+// RFC 0026 (BTBH_GPU_SCENE_SURFACE_FX_CARD: production_model_unlit_fx*.frag): the card's ramp (the batch's orm_texture,
+// or the renderer's grey ramp) in the emission's place, which an FX card hasn't, so every FX file keeps the sampler
+// count, order and Metal indices of the fast unlit file it mirrors; read through the renderer's clamped, linear sampler
+// at mip 0 (SampleLevel: a sampled texture in the reflection).
+Texture2D<float4> fx_ramp_texture : register(t1, space2);
+SamplerState fx_ramp_sampler : register(s1, space2);
+#else
 Texture2D<float4> emission_texture : register(t1, space2);
 SamplerState emission_sampler : register(s1, space2);
+#endif
 // RFC 0007: an SDF terrain's dig mask (production_dig_mask.hlsli).
 Texture2D<float> dig_mask_texture : register(t2, space2);
 SamplerState dig_mask_sampler : register(s2, space2);
@@ -57,7 +66,20 @@ cbuffer DigMask : register(b1, space3)
 {
     float4 dig_mask_origin;
     float4 dig_mask_scale;
+#if BTBH_FX
+    // RFC 0026: the card's block after the dig mask's (btbh_gpu_scene.c's BTBHGPUSceneFxUniforms, 112 bytes; no fifth
+    // block is possible beside _soft_volumes' four): production_fx_card.hlsli says what each holds.
+    float4 fx_cell;
+    float4 fx_grid;
+    float4 fx_noise;
+    float4 fx_ramp;
+    uint4 fx_options;
+#endif
 };
+
+#if BTBH_FX
+#include "production_fx_card.hlsli"
+#endif
 
 #if BTBH_SOFT_FADE
 // 0.27.1: the flagged batch's block in its view (btbh_gpu_scene.c's BTBHGPUSceneSoftFadeUniforms), after the variant's
@@ -134,6 +156,29 @@ FragmentOutput main(FragmentInput input)
         dig_mask_scale,
         input.world_position
     );
+#if BTBH_FX
+    // RFC 0026: the FX card's colour in place of the albedo's and the emission's (production_fx_card.hlsli), in the form
+    // the fast unlit shader's output takes for the blend; a fragment cut by alpha_cutoff, dug or eroded is discarded
+    // there. Everything after it is the fast unlit shader's.
+    FragmentOutput output;
+    output.color = btbh_fx_card_colour(
+        albedo_texture,
+        albedo_sampler,
+        fx_ramp_texture,
+        fx_ramp_sampler,
+        input.texture_coordinate,
+        input.color,
+        input.instance_custom,
+        fx_cell,
+        fx_grid,
+        fx_noise,
+        fx_ramp,
+        fx_options.x,
+        alpha_cutoff,
+        dug
+    );
+    const float3 emission = 0.0f;
+#else
     const float4 raw_albedo = albedo_texture.Sample(
         albedo_sampler,
         input.texture_coordinate
@@ -154,6 +199,7 @@ FragmentOutput main(FragmentInput input)
     }
     FragmentOutput output;
     output.color = float4(albedo.rgb + emission, albedo.a);
+#endif
 #if BTBH_SOFT_FADE
     {
         // 0.27.1: the soft fade where it meets the scene behind it, by its blend, before the volumes in front of it. A

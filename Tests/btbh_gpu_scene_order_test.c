@@ -249,7 +249,7 @@ _Static_assert(BTBH_GPU_INSTANCE_BUFFER_UPLOAD_NO_CYCLE == 2u, "the in-place upl
 _Static_assert(BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE == 11, "LIT_PARTICLE is variant 11");
 /* RFC 0020 (0.18.0): still ice is variant 12 (the count 13); the cover's bits are flags2 bits 2 and 3 (bit 1 is RFC
    0019's); a layer is 64 bytes and the cover 136, with no pointer. No struct grows. */
-_Static_assert(BTBH_GPU_SCENE_SURFACE_ICE == 12 && BTBH_GPU_SCENE_SURFACE_COUNT == 13, "ICE is variant 12");
+_Static_assert(BTBH_GPU_SCENE_SURFACE_ICE == 12, "ICE is variant 12 (the count 13 until 0.28.0's FX card)");
 _Static_assert(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 == 4u && BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 == 8u,
     "the cover's bits are flags2 bits 2 and 3");
 _Static_assert(sizeof(BTBHGPUSceneCoverLayer) == 64u, "a cover layer is 64 bytes");
@@ -391,6 +391,25 @@ _Static_assert(sizeof(((BTBHGPUScenePost *)0)->flags) == 1u && BTBH_GPU_SCENE_PO
 #if !defined(BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS)
 #error "BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS is defined with the bit"
 #endif
+
+/* RFC 0026 (0.28.0): the FX card is surface variant 13 (the count 14), its lean cut post bit 6, in the byte that was
+   there (bit 7 stays free); no struct grows: the batch keeps its 288 bytes, the post its 432 and flags its byte. */
+_Static_assert(BTBH_GPU_SCENE_SURFACE_FX_CARD == 13 && BTBH_GPU_SCENE_SURFACE_COUNT == 14, "FX_CARD is variant 13");
+_Static_assert(BTBH_GPU_SCENE_POST_LEAN_FX_CARDS == 64, "LEAN_FX_CARDS is post bit 6");
+_Static_assert((BTBH_GPU_SCENE_POST_LEAN_FX_CARDS & (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO |
+    BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY | BTBH_GPU_SCENE_POST_SSR_FACING_HITS |
+    BTBH_GPU_SCENE_POST_DISTORTION | BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION |
+    BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS)) == 0, "the bit is its own");
+_Static_assert(sizeof(((BTBHGPUScenePost *)0)->flags) == 1u && BTBH_GPU_SCENE_POST_LEAN_FX_CARDS <= 0xff,
+    "it fits the post's flags byte");
+#if !defined(BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD) || !defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)
+#error "BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD and BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS are defined with them"
+#endif
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.28.0)");
+#endif
+_Static_assert(sizeof(BTBHGPUScenePost) == 432u && offsetof(BTBHGPUScenePost, flags) == 427u,
+    "the post keeps its 432 bytes and flags its byte (0.28.0)");
 
 /* RFC 0022 phase 2 (0.25.0): spot_occluder_ambient_share takes the float that was ibl_reserved[0], after window_glow:
    BTBHGPUSceneLighting keeps its 3,340 bytes and every other field its place. */
@@ -732,6 +751,15 @@ static void check_run_key(void) {
     covered1 = plain;
     covered1.flags2 = (uint8_t)(plain.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE);
     assert(!btbh_gpu_scene_batch_continues_run(&plain, &covered1, NULL));
+    /* (RFC 0026, 0.28.0: an FX card parts a run from the same batch on another surface, and two equal FX cards with
+       another ramp part too: the run key compares surface_variant and orm_texture.) */
+    covered1 = plain;
+    covered1.surface_variant = BTBH_GPU_SCENE_SURFACE_FX_CARD;
+    assert(!btbh_gpu_scene_batch_continues_run(&plain, &covered1, NULL));
+    BTBHGPUSceneGeometryBatch other_ramp = covered1;
+    other_ramp.orm_texture = (BTBHGPUTexture *)(uintptr_t)0x80u;
+    assert(btbh_gpu_scene_batch_continues_run(&covered1, &covered1, NULL));
+    assert(!btbh_gpu_scene_batch_continues_run(&covered1, &other_ramp, NULL));
     printf("run key: the cover bits as the layers make them (a bit whose layer is off continues a run; 0.19.1: so do "
         "the ignored bits of a fast unlit batch, a lit particle and a refracting batch)\n");
     printf("run key:%u fields over %u bytes (%u of padding); %u bytes break a run, %u keep it (the six fields "

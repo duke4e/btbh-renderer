@@ -6,6 +6,7 @@
 #include "btbh_gpu_world_detail.h"
 #include "btbh_gpu_height_lift.h"
 #include "btbh_gpu_particle.h"
+#include "btbh_gpu_fx_card.h"
 #include "btbh_gpu_distortion.h"
 #include "btbh_gpu_cover.h"
 #include "btbh_gpu_volumes.h"
@@ -576,6 +577,16 @@ typedef struct BTBHGPUSceneSoftFadePipelines {
     BTBHGPUSceneSoftFadePipelineSet unlit[3][2];
 } BTBHGPUSceneSoftFadePipelines;
 
+/* RFC 0026 (0.28.0): an FX card's pipelines (BTBH_GPU_SCENE_SURFACE_FX_CARD): production_model_unlit_fx.frag's and its
+   siblings', [0 static, 1 skinned, 2 lifted][0 plain, 1 with the volumes][0 without the soft fade, 1 with
+   BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE], each set the soft fade's shape (the transparent pass's targets alone: [1 while
+   the temporal upscaler runs][blend][depth][transparent][cull][stencil]): 12 sets, 108 KiB of pointers. A runtime holds
+   one for the full files and one for the lean cut's (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS), each made by its first FX card
+   that takes it, or a prewarm with one, so a host that draws no FX card (or never the lean cut) holds none. */
+typedef struct BTBHGPUSceneFxPipelines {
+    BTBHGPUSceneSoftFadePipelineSet unlit[3][2][2];
+} BTBHGPUSceneFxPipelines;
+
 /* RFC 0016: the depth prepass's static vertex shaders (btbh_gpu_scene_prepass_kind). */
 #define BTBH_GPU_SCENE_PREPASS_KIND_COUNT 4u
 
@@ -613,6 +624,13 @@ _Static_assert(BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS == 32u && (BTBH_GPU_SCENE_
     (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO | BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY |
      BTBH_GPU_SCENE_POST_SSR_FACING_HITS | BTBH_GPU_SCENE_POST_DISTORTION |
      BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION)) == 0u, "the lean scene shaders take post bit 5, a bit of their own");
+_Static_assert(BTBH_GPU_SCENE_POST_LEAN_FX_CARDS == 64u && (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS &
+    (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO | BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY |
+     BTBH_GPU_SCENE_POST_SSR_FACING_HITS | BTBH_GPU_SCENE_POST_DISTORTION |
+     BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION | BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS)) == 0u,
+    "the FX cards' lean cut takes post bit 6, a bit of its own (RFC 0026)");
+_Static_assert(BTBH_GPU_SCENE_SURFACE_FX_CARD == 13 && BTBH_GPU_SCENE_SURFACE_COUNT == 14,
+    "the FX card is surface variant 13 (RFC 0026)");
 
 /* RFC 0022: the lean files' pipelines, [0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with a
    table][BTBHGPUSceneLeanSet], indexed within as model_pipelines (never fast unlit, whose batches keep the full sets),
@@ -754,6 +772,12 @@ struct BTBHGPUSceneRuntime {
     bool soft_fade_probed;
     bool soft_fade_missing[2];
     bool soft_fade_said;
+    /* RFC 0026 (0.28.0): the FX cards' pipelines, [0 the full files, 1 the lean cut's], NULL until an FX card (or a
+       prewarm with one) made them; and the grey ramp a card without a ramp (orm_texture NULL) reads, a 2 x 1 linear
+       RGBA8 texture from black to white (alpha 1), made with the runtime's first FX pipeline. Every ramp is read through
+       scene_color_sampler (the runtime's clamped, linear sampler) at mip 0, never through its own. */
+    BTBHGPUSceneFxPipelines *fx_pipelines[2];
+    BTBHGPUTexture *fx_grey_ramp;
     /* RFC 0016: NULL until a flagged batch made them. */
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one. */
@@ -1644,12 +1668,17 @@ static double btbh_gpu_cost_measure_floor(SDL_GPUDevice *device) {
    its lines as before. */
 static bool btbh_gpu_cost_lean_frame;
 static bool btbh_gpu_cost_lean_target;
+/* RFC 0026 (0.28.0): the window's frame (or a render into a target) drew an FX card with the lean files
+   (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS): its line ends with fx=lean, set, kept and cleared as tier=lean is. */
+static bool btbh_gpu_cost_fx_lean_frame;
+static bool btbh_gpu_cost_fx_lean_target;
 
 void btbh_gpu_cost_abandon_frame(void) {
     btbh_gpu_cost_split_device = NULL;
     btbh_gpu_cost_pass_frame = false;
     btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
     btbh_gpu_cost_lean_frame = false;
+    btbh_gpu_cost_fx_lean_frame = false;
 }
 
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
@@ -1765,6 +1794,16 @@ static void btbh_gpu_cost_note_lean_tier(bool window_frame, bool lean) {
     }
 }
 
+/* RFC 0026: notes the FX cards' lean cut for the window frame's line (btbh_gpu_cost_fx_lean_frame) or the render into a
+   target's (btbh_gpu_cost_fx_lean_target): the frame drew an FX card with the lean files. */
+static void btbh_gpu_cost_note_fx_lean(bool window_frame, bool fx_lean) {
+    if (window_frame) {
+        btbh_gpu_cost_fx_lean_frame = fx_lean;
+    } else {
+        btbh_gpu_cost_fx_lean_target = fx_lean;
+    }
+}
+
 /* RFC 0016: the depth prepass's triangles and draws for a frame's line and a pass frame's, only on frames that drew
    one (a frame without keeps its line as before); "" otherwise. */
 static void btbh_gpu_cost_prepass_fields(char *out, size_t capacity) {
@@ -1818,13 +1857,14 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
     }
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s%s\n",
+        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s%s%s\n",
         btbh_gpu_cost_pieces_milliseconds + canvas_milliseconds,
         btbh_gpu_cost_pieces + 1u,
         btbh_gpu_cost_floor_milliseconds,
         steps,
         prepass,
-        btbh_gpu_cost_lean_frame ? " tier=lean" : ""
+        btbh_gpu_cost_lean_frame ? " tier=lean" : "",
+        btbh_gpu_cost_fx_lean_frame ? " fx=lean" : ""
     );
     (void)fflush(stdout);
 }
@@ -1845,6 +1885,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         SDL_zeroa(btbh_gpu_cost_draws);
         btbh_gpu_cost_rc_emitters = 0u;
         btbh_gpu_cost_lean_frame = false;
+        btbh_gpu_cost_fx_lean_frame = false;
         return;
     }
     /* A split frame's last piece is the canvas's; its gpu_ms is the sum of the pieces. */
@@ -1882,7 +1923,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         "shadow_city_tris=%llu shadow_other_tris=%llu "
         "rc_city_tris=%llu rc_other_tris=%llu "
         "main_city_draws=%llu main_other_draws=%llu "
-        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s%s\n",
+        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s%s%s\n",
         gpu_milliseconds,
         groups,
         (unsigned long long)btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_MAIN][1],
@@ -1897,13 +1938,15 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         (unsigned long long)btbh_gpu_cost_draws[BTBH_GPU_COST_PASS_SHADOW][0],
         btbh_gpu_cost_rc_emitters,
         prepass,
-        btbh_gpu_cost_lean_frame ? " tier=lean" : ""
+        btbh_gpu_cost_lean_frame ? " tier=lean" : "",
+        btbh_gpu_cost_fx_lean_frame ? " fx=lean" : ""
     );
     (void)fflush(stdout);
     SDL_zeroa(btbh_gpu_cost_triangles);
     SDL_zeroa(btbh_gpu_cost_draws);
     btbh_gpu_cost_rc_emitters = 0u;
     btbh_gpu_cost_lean_frame = false;
+    btbh_gpu_cost_fx_lean_frame = false;
 }
 
 /* The triangles a pass has drawn since the last frame's line, the city's and the rest. */
@@ -1948,7 +1991,7 @@ static bool btbh_gpu_cost_submit_target(
     }
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_TARGET gpu_ms=%.4f view=%s target=%ux%u render=%ux%u main_tris=%llu shadow_tris=%llu%s\n",
+        "BTBH_GPU_COST_TARGET gpu_ms=%.4f view=%s target=%ux%u render=%ux%u main_tris=%llu shadow_tris=%llu%s%s\n",
         gpu_milliseconds,
         view_id,
         target->width,
@@ -1957,10 +2000,12 @@ static bool btbh_gpu_cost_submit_target(
         render_height,
         (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_MAIN) - main_triangles),
         (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_SHADOW) - shadow_triangles),
-        btbh_gpu_cost_lean_target ? " tier=lean" : ""
+        btbh_gpu_cost_lean_target ? " tier=lean" : "",
+        btbh_gpu_cost_fx_lean_target ? " fx=lean" : ""
     );
     (void)fflush(stdout);
     btbh_gpu_cost_lean_target = false;
+    btbh_gpu_cost_fx_lean_target = false;
     return true;
 }
 
@@ -3784,7 +3829,8 @@ static bool btbh_gpu_scene_batch_soft_fade(
    scene_visibility letting it in) and whose file the runtime hasn't found missing: the plain variant's, or for a batch
    with IN_VOLUMES the volumes' too (which it takes depends on the frame's volumes, settled later; a batch either could
    draw counts). A runtime that found both missing runs no distance pass for the bit. Before the first look (a runtime's
-   first such frame) every such batch counts: btbh_gpu_scene_soft_fade_recount counts again after it. */
+   first such frame) every such batch counts: btbh_gpu_scene_soft_fade_recount counts again after it. RFC 0026 (0.28.0):
+   an FX card with the bit and x above 0 always counts (its FX files have the fade; a missing one fails the frame). */
 static bool btbh_gpu_scene_batches_have_soft_fade(
     const BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneGeometryBatch *batches,
@@ -3793,17 +3839,35 @@ static bool btbh_gpu_scene_batches_have_soft_fade(
     bool radiance_cascades_active,
     bool cascades_fast_unlit
 ) {
-    if (runtime->soft_fade_missing[0] && runtime->soft_fade_missing[1]) {
-        return false;
-    }
+    const bool soft_files = !(runtime->soft_fade_missing[0] && runtime->soft_fade_missing[1]);
     for (uint32_t index = 0u; index < batch_count; ++index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[index];
-        if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u &&
-            batch->surface_parameters0[0] > 0.0f &&
-            (scene_visibility == NULL || scene_visibility[index] != 0u) &&
+        if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) == 0u ||
+            !(batch->surface_parameters0[0] > 0.0f) ||
+            (scene_visibility != NULL && scene_visibility[index] == 0u)) {
+            continue;
+        }
+        if (btbh_gpu_fx_card(batch)) {
+            return true;
+        }
+        if (soft_files &&
             (!runtime->soft_fade_missing[0] ||
              ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u && !runtime->soft_fade_missing[1])) &&
             btbh_gpu_scene_batch_soft_fade(batch, radiance_cascades_active, cascades_fast_unlit)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* RFC 0026 (0.28.0): whether a frame draws an FX card (one the call's scene_visibility lets in). */
+static bool btbh_gpu_scene_batches_have_fx_cards(
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility
+) {
+    for (uint32_t index = 0u; index < batch_count; ++index) {
+        if (btbh_gpu_fx_card(&batches[index]) && (scene_visibility == NULL || scene_visibility[index] != 0u)) {
             return true;
         }
     }
@@ -5264,6 +5328,203 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         batch,
         stencil_variant,
         prepassed,
+        slot,
+        report
+    );
+}
+
+/* RFC 0026 (0.28.0): an FX card's slot in the FX sets (NULL until they are made): the full files' or, with the frame's
+   lean cut, the lean files', by its vertex shader's kind, whether it takes the volumes and whether it has the soft
+   fade's bit; within as the soft fade's (the transparent pass's targets). */
+static SDL_GPUGraphicsPipeline **btbh_gpu_scene_fx_slot(
+    BTBHGPUSceneRuntime *runtime,
+    bool lean,
+    bool temporal,
+    bool animated,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneStencilVariant stencil_variant,
+    bool volumes
+) {
+    BTBHGPUSceneFxPipelines *sets = runtime->fx_pipelines[lean ? 1u : 0u];
+    if (sets == NULL) {
+        return NULL;
+    }
+    const uint32_t kind = animated ? 1u : (btbh_gpu_height_lift_active(batch) ? 2u : 0u);
+    const uint32_t soft = (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u ? 1u : 0u;
+    return &sets->unlit[kind][volumes ? 1u : 0u][soft][temporal ? 1u : 0u]
+        [(uint32_t)batch->blend_mode][(uint32_t)batch->depth_compare][(uint32_t)batch->transparency_enabled]
+        [(uint32_t)batch->cull_mode][(uint32_t)stencil_variant];
+}
+
+/* RFC 0026's name check: an FX card needs production_model_unlit_fx.frag (or a sibling: _soft, _volumes,
+   _soft_volumes, and the _lean ones), files new in 0.28.0, beside the fast unlit shader. A missing one fails the
+   present or prewarm with its path: no other shader can draw an FX card, so it never falls back. A SPIR-V one must
+   name the ramp (fx_ramp_texture), so that a file of that name that isn't an FX file isn't drawn with. Read when its
+   pipeline is made (once per pipeline). */
+static bool btbh_gpu_scene_check_fx_shader(
+    const char *path,
+    BTBHGPUShaderFormat project_format,
+    BTBHGPUSceneReport *report
+) {
+    static const char subject[] = "An FX card's fragment shader";
+    size_t byte_count = 0u;
+    uint8_t *bytes = (uint8_t *)SDL_LoadFile(path, &byte_count);
+    if (bytes == NULL || byte_count == 0u) {
+        SDL_free(bytes);
+        btbh_gpu_scene_file_error(report, subject, "is missing (build the shaders from 0.28.0 or later)", path);
+        return false;
+    }
+    static const char name[] = "fx_ramp_texture";
+    bool named = project_format != BTBH_GPU_SHADER_FORMAT_SPIRV;
+    for (size_t offset = 0u; !named && offset + sizeof(name) - 1u <= byte_count; ++offset) {
+        named = memcmp(bytes + offset, name, sizeof(name) - 1u) == 0;
+    }
+    SDL_free(bytes);
+    if (!named) {
+        btbh_gpu_scene_file_error(report, subject,
+            "doesn't draw FX cards (build the shaders from 0.28.0 or later)", path);
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0026 (0.28.0): an FX card's pipeline, made where missing: its vertex shader as the fast unlit pipeline's (static,
+   skinned or lifted) and production_model_unlit_fx.frag (_lean with the frame's lean cut, then _soft with
+   BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE, then _volumes on a frame with volumes and IN_VOLUMES) beside the fast unlit
+   shader the frame's variant picks, the transparent pass's targets. Its samplers and blocks are those of the fast unlit
+   file it mirrors (3 and 2, 4 and 3 with the fade's distance and block, 8 and 3 with the volumes', 9 and 4 with both).
+   The runtime's first FX pipeline makes its grey ramp. A missing file fails the call, naming it. */
+static bool btbh_gpu_scene_ensure_fx_pipeline(
+    BTBHGPUWindow *window,
+    const char *vertex_shader_path,
+    const char *animated_vertex_shader_path,
+    const char *fragment_shader_path,
+    const char *unshadowed_fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool temporal,
+    bool radiance_cascades_active,
+    bool shadows_active,
+    bool omni_shadows_active,
+    bool animated,
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool volumes,
+    bool lean,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    BTBHGPUSceneStencilVariant stencil_variant;
+    if (!btbh_gpu_scene_stencil_variant(batch, &stencil_variant)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Unsupported GPU scene stencil material state");
+        return false;
+    }
+    SDL_GPUGraphicsPipeline **slot =
+        btbh_gpu_scene_fx_slot(runtime, lean, temporal, animated, batch, stencil_variant, volumes);
+    if (slot != NULL && *slot != NULL) {
+        return true;
+    }
+    /* The folder the fast unlit pipeline is named in (btbh_gpu_scene_ensure_model_pipeline's). */
+    char variant_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_variant_fragment_shader_path(
+            fragment_shader_path,
+            unshadowed_fragment_shader_path,
+            project_format,
+            shadows_active,
+            omni_shadows_active,
+            radiance_cascades_active,
+            false,
+            variant_path,
+            report
+        )) {
+        return false;
+    }
+    const bool soft = (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u;
+    char filename[96];
+    (void)snprintf(
+        filename,
+        sizeof(filename),
+        "production_model_unlit_fx%s%s%s.frag.%s",
+        lean ? "_lean" : "",
+        soft ? "_soft" : "",
+        volumes ? "_volumes" : "",
+        project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
+    );
+    char fx_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_sibling_path(variant_path, filename, fx_path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "An FX card's fragment shader path is too long");
+        return false;
+    }
+    if (!btbh_gpu_scene_check_fx_shader(fx_path, project_format, report)) {
+        return false;
+    }
+    if (runtime->fx_grey_ramp == NULL) {
+        /* The grey ramp a card without orm_texture reads: black to white, alpha 1 (its own sampler is never used). */
+        static const uint8_t grey[8] = { 0u, 0u, 0u, 255u, 255u, 255u, 255u, 255u };
+        BTBHGPUTextureReport texture_report;
+        runtime->fx_grey_ramp = btbh_gpu_window_texture_create_rgba8(
+            window,
+            grey,
+            2u,
+            1u,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR,
+            BTBH_GPU_TEXTURE_WRAP_CLAMP,
+            &texture_report
+        );
+        if (runtime->fx_grey_ramp == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, texture_report.message[0] != '\0'
+                ? texture_report.message
+                : "Could not make the FX cards' grey ramp");
+            return false;
+        }
+    }
+    if (slot == NULL) {
+        /* The first FX card that takes these files makes their sets. */
+        runtime->fx_pipelines[lean ? 1u : 0u] =
+            (BTBHGPUSceneFxPipelines *)calloc(1u, sizeof(BTBHGPUSceneFxPipelines));
+        if (runtime->fx_pipelines[lean ? 1u : 0u] == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the FX cards' pipelines");
+            return false;
+        }
+        slot = btbh_gpu_scene_fx_slot(runtime, lean, temporal, animated, batch, stencil_variant, volumes);
+    }
+    /* The fast unlit pipeline's vertex shader: production_model.vert, the skinned one, or production_model_lift.vert
+       beside the first (an FX card has no table with map_layers). */
+    const bool lifted = !animated && btbh_gpu_height_lift_active(batch);
+    const char *selected_vertex_shader_path = animated ? animated_vertex_shader_path : vertex_shader_path;
+    char lift_vertex_shader_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (lifted) {
+        char lift_filename[128];
+        (void)snprintf(
+            lift_filename,
+            sizeof(lift_filename),
+            "production_model_lift.vert.%s",
+            project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
+        );
+        if (!btbh_gpu_scene_sibling_path(vertex_shader_path, lift_filename, lift_vertex_shader_path)) {
+            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Lifted vertex shader path is too long");
+            return false;
+        }
+        selected_vertex_shader_path = lift_vertex_shader_path;
+        if (!btbh_gpu_scene_check_lift_shader(selected_vertex_shader_path, project_format, report)) {
+            return false;
+        }
+    }
+    return btbh_gpu_scene_create_model_pipeline(
+        window,
+        selected_vertex_shader_path,
+        fx_path,
+        project_format,
+        animated,
+        lifted,
+        /* The fast unlit shader's (the albedo, the ramp in the emission's place, the dig mask; the volumes' five), then
+           the soft fade's distance. */
+        (volumes ? 8u : 3u) + (soft ? 1u : 0u),
+        /* The material, the dig mask's with the card's, (the volumes' block,) (the fade's.) */
+        (volumes ? 3u : 2u) + (soft ? 1u : 0u),
+        false,
+        temporal,
+        batch,
+        stencil_variant,
+        false,
         slot,
         report
     );
@@ -7016,10 +7277,12 @@ static void btbh_gpu_scene_refuse_batch(
    surface variant, no world detail texture, no table with map_layers; under the cascades too, where the scene shader
    may draw it) has no cover variant: such a batch ignores the bits, in presents and prewarms alike (0.18.0 refused
    them, so a fast unlit kind that inherited a bit from a template failed the prewarm). It draws, runs and prewarms as
-   without them. Every cover decision goes through btbh_gpu_scene_cover_mode. */
+   without them. Every cover decision goes through btbh_gpu_scene_cover_mode. RFC 0026 (0.28.0): nor does an FX card,
+   which the FX files draw (as a batch the fast unlit shader draws). */
 static bool btbh_gpu_scene_batch_takes_cover(const BTBHGPUSceneGeometryBatch *batch) {
     return !btbh_gpu_particle_lit(batch) &&
         batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT &&
+        !btbh_gpu_fx_card(batch) &&
         !btbh_gpu_scene_uses_fast_unlit_pipeline(batch);
 }
 
@@ -7164,6 +7427,14 @@ static bool btbh_gpu_scene_validate_world_details(
             const char *problem = btbh_gpu_particle_lit_problem(batch);
             if (problem != NULL) {
                 btbh_gpu_scene_refuse_batch(report, index, "surface_variant LIT_PARTICLE", problem);
+                return false;
+            }
+        }
+        /* RFC 0026 (0.28.0): what an FX card may be (before the flags' own rules, so that the refusal names the card). */
+        if (btbh_gpu_fx_card(batch)) {
+            const char *problem = btbh_gpu_fx_card_problem(batch);
+            if (problem != NULL) {
+                btbh_gpu_scene_refuse_batch(report, index, "surface_variant FX_CARD", problem);
                 return false;
             }
         }
@@ -7667,6 +7938,17 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_soft_fade_fields[] = 
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneSoftFadeUniforms, options),
 };
 
+/* (RFC 0026, 0.28.0: an FX card's block, fragment slot 1: the dig mask's, then the card's.) */
+static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_fx_fields[] = {
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, dig_mask_origin),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, dig_mask_scale),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, cell),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, grid),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, noise),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, ramp),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, options),
+};
+
 /* (RFC 0020, 0.18.0: the cover's block, fragment slot 3.) */
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, color_roughness),
@@ -7710,6 +7992,8 @@ static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_volume_in_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHVolumeInUniforms", btbh_gpu_scene_run_volume_in_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_soft_fade_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneSoftFadeUniforms", btbh_gpu_scene_run_soft_fade_fields);
+static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_fx_layout =
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneFxUniforms", btbh_gpu_scene_run_fx_fields);
 
 #undef BTBH_GPU_SCENE_RUN_LAYOUT
 #undef BTBH_GPU_SCENE_RUN_FIELD
@@ -9127,7 +9411,8 @@ static bool btbh_gpu_scene_post_valid(
             BTBH_GPU_SCENE_POST_SSR_FACING_HITS |
             BTBH_GPU_SCENE_POST_DISTORTION |
             BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION |
-            BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS
+            BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS |
+            BTBH_GPU_SCENE_POST_LEAN_FX_CARDS
         )) == 0u &&
         (post->upscale_mode != BTBH_GPU_SCENE_UPSCALE_FSR3 ||
          (isfinite(post->temporal_camera_near) &&
@@ -9459,11 +9744,13 @@ static bool btbh_gpu_scene_check_rc_shader(
 
 /* Whether a batch is a source of the radiance cascades' light through their material pass
    (btbh_gpu_scene_encode_rc_material_sources): unlit and no receiver, or with an emission; never with
-   BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE, never refracting, and (RFC 0013) never a lit particle. */
+   BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE, never refracting, (RFC 0013) never a lit particle, and (RFC 0026, 0.28.0) never an
+   FX card (the source pass would draw its noise channel as colour). */
 static bool btbh_gpu_scene_batch_material_source(const BTBHGPUSceneGeometryBatch *batch) {
     return (batch->flags & BTBH_GPU_SCENE_BATCH_NO_RC_SOURCE) == 0u &&
         batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT &&
         !btbh_gpu_particle_lit(batch) &&
+        !btbh_gpu_fx_card(batch) &&
         ((batch->unlit_enabled != 0u && batch->rc_receiver == 0u) ||
          (batch->emission_energy > 0.0f &&
           (batch->emission_red != 0u ||
@@ -10386,8 +10673,10 @@ static bool btbh_gpu_scene_render_directional_shadow(
                 bone_offsets[geometry_cursor];
             geometry_cursor += 1u;
             /* The casters: opaque batches; in the spot (or omni) map those with spot_shadow_visible, in the
-               directional ones those the visibility bytes and BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW let in. */
+               directional ones those the visibility bytes and BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW let in. (RFC 0026:
+               never an FX card, see-through with an additive blend and transparency_enabled 0 too.) */
             if (batch->transparency_enabled != 0u ||
+                btbh_gpu_fx_card(batch) ||
                 (shadow_index == BTBH_GPU_SCENE_SHADOW_SPOT
                     ? batch->spot_shadow_visible == 0u ||
                         (spot_visibility != NULL && spot_visibility[batch_index] == 0u)
@@ -11213,6 +11502,11 @@ typedef struct BTBHGPUSceneFrameSetup {
        BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS after the debug switch BTBH_GPU_SCENE_LEAN (btbh_gpu_scene_lean_tier; read
        once a present or prewarm). */
     uint8_t lean_set;
+    /* RFC 0026 (0.28.0): the frame's FX cards take the lean files (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS after the debug
+       switch BTBH_GPU_SCENE_LEAN_FX, btbh_gpu_scene_lean_fx; read once a present or prewarm); and whether it draws one
+       so (the cost log's fx=lean). */
+    bool fx_lean;
+    bool fx_lean_drawn;
 } BTBHGPUSceneFrameSetup;
 
 enum {
@@ -12735,8 +13029,8 @@ static uint8_t btbh_gpu_scene_shadow_filter(uint8_t requested, bool sun_shadow) 
    spaces, tabs, CRs and LFs (an environment file written with CRLF): 1 for "1" (draw as with
    BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS), 2 for "0" (as without it), 0 unset, empty or another value (ignored).
    `length` takes the value's length without them (0 when unset). */
-static int btbh_gpu_scene_lean_switch(const char **value, size_t *length) {
-    *value = SDL_getenv("BTBH_GPU_SCENE_LEAN");
+static int btbh_gpu_scene_debug_switch(const char *name, const char **value, size_t *length) {
+    *value = SDL_getenv(name);
     *length = 0u;
     if (*value == NULL || (*value)[0] == '\0') {
         return 0;
@@ -12748,6 +13042,21 @@ static int btbh_gpu_scene_lean_switch(const char **value, size_t *length) {
     }
     *length = trimmed;
     return trimmed == 1u && (*value)[0] == '1' ? 1 : (trimmed == 1u && (*value)[0] == '0' ? 2 : 0);
+}
+
+static int btbh_gpu_scene_lean_switch(const char **value, size_t *length) {
+    return btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_LEAN", value, length);
+}
+
+/* RFC 0026 (0.28.0): whether a frame's FX cards take the lean cut: the post's BTBH_GPU_SCENE_POST_LEAN_FX_CARDS, after
+   the debug switch BTBH_GPU_SCENE_LEAN_FX, read as BTBH_GPU_SCENE_LEAN is (btbh_gpu_scene_debug_switch: "1" as with the
+   bit, "0" as without it, another value ignored), once a present, render into a target or prewarm, as it prepares its
+   frame. Allowed with the radiance cascades: the FX files never take their shader. */
+static bool btbh_gpu_scene_lean_fx(bool flag) {
+    const char *value = NULL;
+    size_t length = 0u;
+    const int recognised = btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_LEAN_FX", &value, &length);
+    return recognised == 1 ? true : (recognised == 2 ? false : flag);
 }
 
 /* RFC 0022: whether a post's BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS is refused: with the radiance cascades on
@@ -13470,6 +13779,12 @@ static bool btbh_gpu_scene_prepare_frame(
         );
         setup->refraction_active = false;
     }
+    /* RFC 0026 (0.28.0): the FX cards' lean cut, after BTBH_GPU_SCENE_LEAN_FX; on a frame without an FX card it picks
+       nothing. */
+    setup->fx_lean = btbh_gpu_scene_lean_fx((post->flags & BTBH_GPU_SCENE_POST_LEAN_FX_CARDS) != 0u);
+    setup->fx_lean_drawn =
+        setup->fx_lean && batch_count > 0u && batches != NULL &&
+        btbh_gpu_scene_batches_have_fx_cards(batches, batch_count, scene_visibility);
     return true;
 }
 
@@ -13875,11 +14190,36 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 in_volumes_bit &&
                 setup->volumes_active &&
                 ((!animated && btbh_gpu_particle_lit(batch)) ||
-                 btbh_gpu_scene_batch_fast_unlit(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit));
+                 btbh_gpu_scene_batch_fast_unlit(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit) ||
+                 btbh_gpu_fx_card(batch));
             for (uint32_t variant = 0u; variant < 3u; ++variant) {
                 const bool cover = variant == 1u;
                 const bool volumes = variant == 2u;
                 if (variant == 0u ? !want_plain : (cover ? !want_cover : !want_volumes)) {
+                    continue;
+                }
+                /* RFC 0026 (0.28.0): an FX card takes its FX pipeline alone (plain or with the volumes; the lean files'
+                   with the frame's lean cut): only the transparent pass draws it, with or without the cascades. */
+                if (btbh_gpu_fx_card(batch)) {
+                    if (!btbh_gpu_scene_ensure_fx_pipeline(
+                            window,
+                            vertex_shader_path,
+                            animated_vertex_shader_path,
+                            fragment_shader_path,
+                            unshadowed_fragment_shader_path,
+                            shader_format,
+                            setup->temporal_active,
+                            setup->radiance_cascades_active,
+                            setup->shadows_active,
+                            setup->omni_shadows_active,
+                            animated,
+                            batch,
+                            volumes,
+                            setup->fx_lean,
+                            report
+                        )) {
+                        return false;
+                    }
                     continue;
                 }
                 /* 0.27.1: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that the fast unlit shader draws takes the
@@ -17732,6 +18072,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        the frame is committed, below.) */
     if (output_width != 0u) {
         btbh_gpu_cost_note_lean_tier(false, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+        btbh_gpu_cost_note_fx_lean(false, setup.fx_lean_drawn);
     }
     setup.volume_view_count = view_count;
     BTBHGPUSceneTelemetryReport *telemetry =
@@ -20131,7 +20472,23 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     transparent_phase &&
                     (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u &&
                     ((!animated && btbh_gpu_particle_lit(batch)) ||
-                     btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit));
+                     btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit) ||
+                     btbh_gpu_fx_card(batch));
+                /* RFC 0026 (0.28.0): an FX card draws (in the transparent pass only) with its FX pipeline (plain or with
+                   the volumes, the lean files' with the frame's lean cut), which this frame's pipelines made. */
+                const bool batch_fx = transparent_phase && btbh_gpu_fx_card(batch);
+                SDL_GPUGraphicsPipeline **fx_slot = batch_fx
+                    ? btbh_gpu_scene_fx_slot(window->scene_runtime, setup.fx_lean, temporal_active, animated, batch,
+                        stencil_variant, batch_volume_variant)
+                    : NULL;
+                if (batch_fx && (fx_slot == NULL || *fx_slot == NULL)) {
+                    SDL_EndGPURenderPass(pass);
+                    btbh_gpu_scene_cancel_submission(window, command);
+                    free(bone_offsets);
+                    btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, "An FX card's pipeline wasn't made");
+                    return report->result;
+                }
+                const bool batch_fx_soft = batch_fx && (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u;
                 /* 0.27.1: a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that the fast unlit shader draws takes the
                    soft fade's pipeline (plain or with the volumes, as above), which this frame's pipelines made where
                    its file is there; without it, the batch draws as without the bit. */
@@ -20156,7 +20513,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     erosion_batch = *batch;
                     erosion_batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
                 }
-                SDL_GPUGraphicsPipeline *model_pipeline = batch_soft_fade
+                SDL_GPUGraphicsPipeline *model_pipeline = batch_fx
+                    ? *fx_slot
+                    : batch_soft_fade
                     ? *soft_fade_slot
                     : prepassed_batch && !erosion_finder
                     ? *btbh_gpu_scene_prepassed_pipeline_slot(
@@ -20380,11 +20739,13 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     /* Each variant's textures, then an SDF terrain's dig mask (RFC 0007), then the world detail's three
                        (RFC 0008) and the world-detail table's array (RFC 0009; these four not in the fast unlit shader),
                        with their placement in the fragment uniform slot 1, and a table's entries in slot 2. */
+                    /* (RFC 0026: an FX card binds the fast unlit shader's list, with its ramp in the emission's place,
+                       below.) */
                     const bool batch_fast_unlit = btbh_gpu_scene_batch_fast_unlit(
                         batch,
                         radiance_cascades_active,
                         cascades_fast_unlit
-                    );
+                    ) || batch_fx;
                     /* RFC 0022: a lean frame's lit batch binds the lean files' list: the first five, the lean set's
                        shadow map through the comparison sampler (the sun's, a test's zero map in its place as above, or
                        the spot's own; none unshadowed), the dig mask, and since 0.25.0 the baked surface detail; none
@@ -20515,7 +20876,15 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             pushed_table = NULL;
                         }
                     }
-                    if (batch_soft_fade) {
+                    if (batch_fx) {
+                        /* RFC 0026: the card's ramp in the emission's place (its orm_texture, or the grey ramp), through
+                           the runtime's clamped, linear sampler. */
+                        samplers[1].texture = batch->orm_texture != NULL
+                            ? batch->orm_texture->texture
+                            : runtime->fx_grey_ramp->texture;
+                        samplers[1].sampler = runtime->scene_color_sampler;
+                    }
+                    if (batch_soft_fade || batch_fx_soft) {
                         /* 0.27.1: the scene's distance after the fast unlit shader's textures (the volumes' included; a
                            fallback never read on a frame without it, through the fallback's nearest, clamped sampler),
                            and the fade's block after its blocks: slot 2, or 3 after the volumes'. */
@@ -20545,16 +20914,39 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             }
                         }
                     }
-                    btbh_gpu_scene_run_push_fragment_uniforms(
-                        run_verify,
-                        command,
-                        1u,
-                        &extension_uniforms,
-                        batch_fast_unlit
-                            ? (uint32_t)sizeof(extension_uniforms.dig_mask)
-                            : (uint32_t)sizeof(extension_uniforms),
-                        &btbh_gpu_scene_run_extension_layout
-                    );
+                    if (batch_fx) {
+                        /* RFC 0026: slot 1 takes the dig mask's block, then the card's (112 bytes). */
+                        BTBHGPUSceneFxUniforms fx_uniforms;
+                        SDL_zero(fx_uniforms);
+                        (void)memcpy(fx_uniforms.dig_mask_origin, extension_uniforms.dig_mask.origin,
+                            sizeof(fx_uniforms.dig_mask_origin));
+                        (void)memcpy(fx_uniforms.dig_mask_scale, extension_uniforms.dig_mask.scale,
+                            sizeof(fx_uniforms.dig_mask_scale));
+                        const BTBHGPUTexture *ramp = batch->orm_texture != NULL
+                            ? batch->orm_texture
+                            : runtime->fx_grey_ramp;
+                        btbh_gpu_fx_card_pack(batch, ramp->width, ramp->height, btbh_gpu_scene_soft_fade_blend(batch),
+                            &fx_uniforms);
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            1u,
+                            &fx_uniforms,
+                            (uint32_t)sizeof(fx_uniforms),
+                            &btbh_gpu_scene_run_fx_layout
+                        );
+                    } else {
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            1u,
+                            &extension_uniforms,
+                            batch_fast_unlit
+                                ? (uint32_t)sizeof(extension_uniforms.dig_mask)
+                                : (uint32_t)sizeof(extension_uniforms),
+                            &btbh_gpu_scene_run_extension_layout
+                        );
+                    }
                     btbh_gpu_scene_run_bind_fragment_samplers(
                         run_verify,
                         pass,
@@ -21864,6 +22256,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     /* (RFC 0022: the window's frame line says tier=lean only for a frame committed here.) */
     if (output_width == 0u) {
         btbh_gpu_cost_note_lean_tier(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+        btbh_gpu_cost_note_fx_lean(true, setup.fx_lean_drawn);
     }
     /* The queued uploads this scene copied are done with (a scene for the window waits for the canvas; one for a
        target is submitted by the caller). */
@@ -23183,8 +23576,9 @@ typedef struct BTBHGPUSceneAsideSwap {
     SDL_GPUDevice *window_cost_split_device;
     bool window_cost_pass_frame;
     int window_cost_current_step;
-    /* (RFC 0022: the window frame's tier=lean, kept across the render.) */
+    /* (RFC 0022: the window frame's tier=lean, kept across the render; RFC 0026: its fx=lean.) */
     bool window_cost_lean_frame;
+    bool window_cost_fx_lean_frame;
 } BTBHGPUSceneAsideSwap;
 
 /* The runtime in `slot` in place of the window's own (btbh_gpu_window_scene_render_to_target and its prewarm: the
@@ -23204,6 +23598,7 @@ static void btbh_gpu_scene_enter_aside(
     swap->window_cost_pass_frame = btbh_gpu_cost_pass_frame;
     swap->window_cost_current_step = btbh_gpu_cost_current_step;
     swap->window_cost_lean_frame = btbh_gpu_cost_lean_frame;
+    swap->window_cost_fx_lean_frame = btbh_gpu_cost_fx_lean_frame;
     btbh_gpu_cost_abandon_frame();
     window->scene_runtime = *slot;
 }
@@ -23218,6 +23613,7 @@ static void btbh_gpu_scene_leave_aside(BTBHGPUWindow *window, const BTBHGPUScene
     btbh_gpu_cost_pass_frame = swap->window_cost_pass_frame;
     btbh_gpu_cost_current_step = swap->window_cost_current_step;
     btbh_gpu_cost_lean_frame = swap->window_cost_lean_frame;
+    btbh_gpu_cost_fx_lean_frame = swap->window_cost_fx_lean_frame;
 }
 
 /* Where the runtime a render into a target uses lives (since 0.15.0): render_to_target's, for no view or view_id 0;
@@ -24090,10 +24486,13 @@ BTBHGPUTexture *btbh_gpu_window_capture_pending_scene_texture(
            window's pending frame, whose line the canvas still prints, so it keeps its tier: since 0.25.0, a frozen
            frame made from a lean present says tier=lean.) */
         const bool lean_frame = btbh_gpu_cost_lean_frame;
+        const bool fx_lean_frame = btbh_gpu_cost_fx_lean_frame;
         btbh_gpu_cost_abandon_frame();
         btbh_gpu_cost_lean_frame = lean_frame;
+        btbh_gpu_cost_fx_lean_frame = fx_lean_frame;
         if (!SDL_SubmitGPUCommandBuffer(scene_command)) {
             btbh_gpu_cost_lean_frame = false;
+            btbh_gpu_cost_fx_lean_frame = false;
             window->pending_scene_ready = false;
             btbh_gpu_window_scene_submission_finished(
                 window,
@@ -25017,6 +25416,16 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->soft_fade_pipelines->unlit) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        for (uint32_t cut = 0u; cut < 2u; ++cut) {
+            if (window->scene_runtime->fx_pipelines[cut] != NULL) {
+                /* RFC 0026: the FX cards' (the full files', the lean cut's). */
+                btbh_gpu_scene_release_pipeline_array(
+                    device,
+                    &window->scene_runtime->fx_pipelines[cut]->unlit[0][0][0][0][0][0][0][0][0],
+                    sizeof(window->scene_runtime->fx_pipelines[cut]->unlit) / sizeof(SDL_GPUGraphicsPipeline *)
+                );
+            }
+        }
         if (window->scene_runtime->cover_pipelines != NULL) {
             for (uint32_t kind = 0u; kind < 5u; ++kind) {
                 for (uint32_t shadow_set = 0u; shadow_set < 3u; ++shadow_set) {
@@ -25072,6 +25481,14 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     window->scene_runtime->volume_pipelines = NULL;
     free(window->scene_runtime->soft_fade_pipelines);
     window->scene_runtime->soft_fade_pipelines = NULL;
+    for (uint32_t cut = 0u; cut < 2u; ++cut) {
+        free(window->scene_runtime->fx_pipelines[cut]);
+        window->scene_runtime->fx_pipelines[cut] = NULL;
+    }
+    if (window->scene_runtime->fx_grey_ramp != NULL) {
+        btbh_gpu_texture_destroy(window->scene_runtime->fx_grey_ramp);
+        window->scene_runtime->fx_grey_ramp = NULL;
+    }
     if (window->scene_runtime->fallback_texture != NULL) {
         btbh_gpu_texture_destroy(
             window->scene_runtime->fallback_texture

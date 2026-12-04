@@ -2819,6 +2819,30 @@ final class GPUWindowProbeTests: XCTestCase {
             0.5
         )
         XCTAssertEqual(GPUSceneSurfaceProjection.none.batchFlags2, 0)
+        // RFC 0026 (since 0.28.0): the FX card, its parameters in the core's slots and the soft fade's bit with a fade.
+        let card = try GPUSceneSurfaceProjection.classify(
+            fragmentPath: "C:/game/Shaders/fx_card.glsl",
+            parameters: [
+                "u_fadeDistance": .float(0.4),
+                "u_bandWidth": .float(0.08),
+                "u_bandGain": .float(2.5),
+                "u_frames": .float(6),
+                "u_scroll": .vec2(.init(x: 0, y: -1.2)),
+                "u_polar": .float(1),
+                "u_columns": .float(4),
+            ]
+        )
+        XCTAssertEqual(card.variant, .fxCard)
+        XCTAssertEqual(card.parameters0, .init(x: 0.4, y: 0.08, z: 2.5, w: 6))
+        XCTAssertEqual(card.parameters1, .init(x: 0, y: -1.2, z: 1, w: 4))
+        XCTAssertEqual(card.batchFlags2, UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE))
+        XCTAssertEqual(GPUSceneSurfaceVariant.fxCard.rawValue, UInt32(BTBH_GPU_SCENE_SURFACE_FX_CARD.rawValue))
+        XCTAssertEqual(GPUSceneSurfaceVariant.fxCard.rawValue, 13)
+        let plainCard = try GPUSceneSurfaceProjection.classify(fragmentPath: "fx_card.glsl", parameters: [:])
+        XCTAssertEqual(plainCard.variant, .fxCard)
+        XCTAssertEqual(plainCard.parameters0, .init(x: 0, y: 0, z: 0, w: 0))
+        XCTAssertEqual(plainCard.parameters1, .init(x: 0, y: 0, z: 0, w: 0))
+        XCTAssertEqual(plainCard.batchFlags2, 0)
         // RFC 0013 (since 0.11.0): lit particles.
         let lit = try GPUSceneSurfaceProjection.classify(
             fragmentPath: "C:/game/Shaders/lit_particle.glsl",

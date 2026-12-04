@@ -402,6 +402,18 @@ if(BTBH_BUILD_GPU_SPIKE)
         # production_model_unlit.frag with BTBH_SOFT_FADE, and with the IN_VOLUMES variant's define too.
         "production_model_unlit_soft.frag|fragment"
         "production_model_unlit_soft_volumes.frag|fragment"
+        # The FX card (RFC 0026, since 0.28.0, BTBH_GPU_SCENE_SURFACE_FX_CARD): production_model_unlit.frag with BTBH_FX
+        # (production_fx_card.hlsli), with the soft fade's and the IN_VOLUMES variant's defines as the fast unlit
+        # shader's siblings have them, and the same four with BTBH_FX_LEAN, the lean cut
+        # (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS). All eight make metallibs.
+        "production_model_unlit_fx.frag|fragment"
+        "production_model_unlit_fx_soft.frag|fragment"
+        "production_model_unlit_fx_volumes.frag|fragment"
+        "production_model_unlit_fx_soft_volumes.frag|fragment"
+        "production_model_unlit_fx_lean.frag|fragment"
+        "production_model_unlit_fx_lean_soft.frag|fragment"
+        "production_model_unlit_fx_lean_volumes.frag|fragment"
+        "production_model_unlit_fx_lean_soft_volumes.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -470,6 +482,16 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model_unlit.frag.hlsl"
+            )
+        endif()
+        # RFC 0026 (0.28.0): the FX card's files, built from the fast unlit shader's source with defines, and the card's
+        # arithmetic.
+        if(_shader_name MATCHES "^production_model_unlit_fx")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model_unlit.frag.hlsl"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_fx_card.hlsli"
             )
         endif()
         # Vertex shaders built from another's source with a define (RFC 0009's table variant, RFC 0012's lifted ones,
@@ -1066,6 +1088,29 @@ if(BTBH_BUILD_GPU_SPIKE)
             COMMAND btbh_gpu_world_detail_test
         )
 
+        # RFC 0026 (0.28.0): the FX card's C copies (the frames, the ramp's coordinate, the noise's offsets, the polar
+        # mapping and its gradients, the erosion, the output by the blend), its refusals and its block, without a GPU.
+        add_executable(btbh_gpu_fx_card_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_fx_card_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_fx_card_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(btbh_gpu_fx_card_test PRIVATE btbh_gpu)
+        if(MSVC)
+            target_compile_options(btbh_gpu_fx_card_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_fx_card_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+            target_link_libraries(btbh_gpu_fx_card_test PRIVATE m)
+        endif()
+        add_test(
+            NAME btbh_gpu_fx_card
+            COMMAND btbh_gpu_fx_card_test
+        )
+
         # RFC 0013: the lit particle's C copies (the wrap, the phase, the transmission, the fog and its make-up), the
         # refusals of a lit particle and of the UV rect, and the frame block's layout, without a GPU.
         add_executable(btbh_gpu_particle_test
@@ -1351,6 +1396,8 @@ if(BTBH_BUILD_GPU_SPIKE)
                 BTBH_PRODUCTION_CAS_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_cas.frag.json"
                 BTBH_PRODUCTION_TILT_SHIFT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_tilt_shift.frag.json"
                 BTBH_PRODUCTION_POST_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_post.frag.json"
+                # RFC 0026 (0.28.0): the FX card's eight files, by name in the folder.
+                BTBH_PRODUCTION_SHADER_OUTPUT_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
         )
         add_dependencies(btbh_gpu_phase2_shader_test btbh_gpu_shaders)
         add_test(NAME btbh_gpu_phase2_shaders COMMAND btbh_gpu_phase2_shader_test)
@@ -2040,6 +2087,41 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_soft_fade_smoke COMMAND btbh_gpu_scene_soft_fade_smoke)
         set_tests_properties(btbh_gpu_scene_soft_fade_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # The FX card (RFC 0026, since 0.28.0, BTBH_GPU_SCENE_SURFACE_FX_CARD) and its lean cut
+        # (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS): a card filling an orthographic render, read back against the CPU's
+        # reference (the ramp, the blends, erosion and its band, the flipbook, the scroll, custom w, the polar mapping),
+        # against the white fast unlit card (every blend, the soft fade, lifted and skinned, the volumes, two views, the
+        # cascades, FSR 3), the lean cut, its refusals, prewarmed, without its files, and in runs (hidden windows).
+        add_executable(btbh_gpu_scene_fx_card_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_fx_card_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_fx_card_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_fx_card_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_fx_card_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_fx_card_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_fx_card_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_fx_card_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_fx_card_smoke COMMAND btbh_gpu_scene_fx_card_smoke)
+        set_tests_properties(btbh_gpu_scene_fx_card_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke
@@ -2358,7 +2440,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         # cascades' sources with tops, queued mesh updates and the lazy creation log's scenes, and (0.14.0) the lit
         # particle smoke runs of lit particles with RFC 0013 phase 2's particle shadow, interleaved with unflagged ones,
         # and (0.18.0) the cover smoke runs of covered batches, and (0.20.0) the prepass smoke the depth prepass's runs,
-        # and (0.27.1) the soft fade smoke runs of flagged cards beside an unflagged one.
+        # and (0.27.1) the soft fade smoke runs of flagged cards beside an unflagged one, and (0.28.0) the FX card smoke
+        # runs of FX cards.
         # (The height lift and prewarm smokes draw no run.)
         foreach(_verify_smoke
             btbh_gpu_scene_runs_smoke
@@ -2374,6 +2457,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_scene_prepass_smoke
             btbh_gpu_scene_lean_smoke
             btbh_gpu_scene_soft_fade_smoke
+            btbh_gpu_scene_fx_card_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES
