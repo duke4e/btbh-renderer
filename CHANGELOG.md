@@ -94,6 +94,10 @@ way, and past 73 degrees the clamp left a fraction of its slope, so the side's o
   units): the inside-out cube culled back (n39's panels) 7.07 stripes a row, a spread of 19 levels -> 0 and 6; a lit
   side 4.4 degrees past grazing in the map 7.29, 12 -> 0, 3; smooth normals culled back 3.52 -> 2.10 (not asserted).
   `TENT` and `TENT_PCF` had none on flat faces. The checked cases assert none now.
+- **Checks** (Windows, Vulkan, RTX 3070 Ti, with the glTF winding fix): `check.ps1` 76/76, the Swift suite 309 tests (2
+  skipped, 0 failures); identity against 0.16.0's build: this change alone 106 px in 9 images (the runs smoke's 2-20 px
+  each, at most 7 levels; `world/unset-details-dry` 4 px, 11 levels), all brighter; with the winding fix 12 of 421
+  images differ, the same in all four modes with and without `present_views`, 0 run-verify mismatches.
 - **Known:** a face between 87 and 90 degrees whose shading normal still faces the sun keeps some stripes: smooth-normal
   terminators on low-poly meshes (2.10 a row above, `TENT_PCF` 2.11). At a softness of 3 or more a grazing receiver's
   shadow core is slightly lighter than before (the outer taps reach further along its steeper plane).
