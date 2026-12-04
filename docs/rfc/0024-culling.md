@@ -1,8 +1,9 @@
 # RFC 0024: Culling in the renderer: draws hidden behind the city, skipped by a test against an earlier frame's depth
 
-- **Status:** Draft (2026-12-04), for v2's review. Nothing built. The coordinator's decision stands: option A (a CPU
-  test against a read-back Hi-Z) is preferred, but its read-back and test cost on the Adreno is measured before anything
-  is built ("Measure first"), and that measurement picks A, B or neither.
+- **Status:** Draft (2026-12-04). v2 answered its eight questions the same day ("Decisions (v2, 2026-12-04)", at the
+  end) and agrees with the plan: phase 0 first ("Measure first"), then A, B or neither by its thresholds. Nothing of
+  phase 1 is built: option A (a CPU test against a read-back Hi-Z) is preferred, but its read-back and test cost on the
+  Adreno is measured first, beside v2's own height-field test.
 - **Requested by:** Be The Bullet Hell v2: occlusion culling of its kit chunks, after its phone round (Xiaomi 12X,
   Adreno 650, phone Low, renderer 0.25.0). Its far cut's commit (`95737eb8`) says what is left: "Stage 2's bigger saving
   [...] is behind its towers: occlusion culling's, the renderer's later item."
@@ -52,7 +53,10 @@
 - **Cost (estimates):** 0.1-0.2 ms of GPU on the Adreno (the depth read once), 0.1-0.35 ms of CPU on v2's main thread,
   against about 5.7 µs a culled draw. On the desktop a draw costs the GPU 2.5 ns: culling pays on the phone.
 - **Measure first:** a diagnostic build run by v2 on the Xiaomi: the read-back's age and cost, the test's cost, the
-  yield, the main pass saved, the pixels changed, the Adreno's fixed cost a draw. Thresholds pick A, B or neither.
+  yield, the main pass saved, the pixels changed, the Adreno's fixed cost a draw, and v2's own height-field test on the
+  same frames. Thresholds pick A, B, v2's test or neither.
+- **v2's decisions:** per (chunk, mesh) boxes, per draw, phone Low only, the movers' holes and `changed` cells required,
+  0.28 % of the pixels at rest.
 
 ## Need
 
@@ -214,7 +218,8 @@ draft works A out in full and says what to measure; B stays an alternative until
 - **Bounds:** the host's world box for the batch, from the frame call ("API"). A batch without one: from its transient
   instances and its geometry's bounds, as the TAAU's moving boxes (billboards, lift, palettes), unioned; a persistent
   batch without a box is never culled. A box must hold everything the batch draws, lifted and displaced included; the
-  renderer bends it.
+  renderer bends it. v2 gives one box per (chunk, mesh) draw, built with the chunk's draws in `kitruns.rs` (decision
+  1); phase 0 measures chunk boxes too, and v2 takes them if they cull nearly as much.
 - **Per view**, against the read-back's record of that view:
   1. **Bend** the box by the old frame's `world_curvature`, conservatively: its y range widened by the bend's lowest
      and highest values over its footprint (the bend at its nearest and farthest points from the bend's centre).
@@ -260,12 +265,15 @@ What the test alone can't know, and how each is guarded:
 | The eye's move (parallax) | the margin; past `cut_distance`, no culling until a fresh read-back |
 | A region the old frame didn't show | drawn (off its screen, behind its near plane, the other view's half) |
 | A mover that hid something and moved on (the kaiju, a rival, cars) | **holes**: at its own present each opaque batch of transient instances (the TAAU's movers) or with a pose has its instances' screen rectangles (a sphere each: the geometry's radius times the largest scale) stored with the slot, and the test treats texels under them as far. `BTBH_GPU_SCENE_OCCLUSION_HOST_HOLES` turns this off for a host that gives its movers' boxes itself (cheaper) |
-| A persistent batch that moves, or anything else the rule misses | the frame's `holes`: world boxes stored like the movers' |
-| An occluder gone (a building collapsed, a cut slab, a LOD switch) | the frame's `changed`: world boxes; every read-back older than that frame gets a hole under each, in its own projection |
-| Anything else (a stage starts, a camera kind changes, a teleport) | the frame's reset flag: nothing culled until that frame's own read-back returns |
+| A persistent batch that moves, or anything else the rule misses | the frame's `holes`: world boxes stored like the movers'. v2's: traffic and boats (queued partial uploads), a toppling tower while it falls, debris; phase 0 lists every persistent buffer that moves (decision 5) |
+| An occluder gone (a building collapsed, a cut slab) | the frame's `changed`: world boxes; every read-back older than that frame gets a hole under each, in its own projection. v2 passes every cell emptied that frame: toppled towers, fallen blocks, the cells the kaiju digs, every frame while it digs (decision 3) |
+| Anything else | the frame's reset flag: nothing culled until that frame's own read-back returns. v2's resets: a stage's start, every camera cut it marks for the temporal histories (a camera kind's change, a replay seek, free-camera jumps, a respawn or teleport, the Seismograph round's intro framing), leaving a menu or the pause back into the run. v2's runtime kit LOD band is not a reset (decision 6) |
 
 - **After a cut, not one frame of drawing everything but `frames_late` of them:** the first read-back taken after the
   cut returns that many frames later.
+- **v2's bar (decision 3):** no late reveal behind the kaiju or through a collapse, so the automatic holes and the
+  `changed` cells are required; a reveal 2-3 frames late far from the kaiju is acceptable; at rest at most 0.28 % of the
+  pixels change. v2 judges it with `DRY_RUN` and `BTBH_DEBUG_OCCLUSION=1` before it ships.
 - **The debug view:** `BTBH_DEBUG_OCCLUSION=1` draws culled batches anyway, magenta (a colour override, no new shader):
   a magenta pixel on screen is a false cull. `BTBH_GPU_OCCLUSION=0` (read once a present) checks the inputs, then culls
   nothing: v2's A/B without a rebuild.
@@ -294,7 +302,8 @@ What the test alone can't know, and how each is guarded:
 ### How a host opts in
 
 - **Per window** (in effect per tier): `btbh_gpu_window_scene_set_occlusion_culling`, kept until the next call. While
-  on, every present builds and reads back the Hi-Z, candidates or not.
+  on, every present builds and reads back the Hi-Z, candidates or not. v2 turns it on at phone Low only; the Deck only
+  if its own numbers say so; not the desktop (decision 4).
 - **Per batch, per present:** the visibility byte 2, in the call's array (every view) or a view's (that view), and a box
   through `btbh_gpu_window_scene_set_occlusion_frame`, which the next present takes.
 - **Off:** byte 2 is taken as 1, so a host can pass 2 always and switch culling by tier.
@@ -465,8 +474,8 @@ The CPU's part, 0.1-0.35 ms on the phone, runs on v2's main thread until RFC 001
   camera rests, less while it moves (the margins). Net of the reduction pass: 1.5-3 ms, 6-12 % of the main pass. These
   are guesses until "Measure first".
 - **On the desktop and the Deck:** a draw's GPU cost is 2.5 ns, so the saving is the encode (0.12-0.16 µs a draw,
-  about 0.05-0.1 ms for 600 draws) and the hidden geometry's vertices: about what the test costs. Not worth turning on
-  there unless a measure says so ("Open questions", 4).
+  about 0.05-0.1 ms for 600 draws) and the hidden geometry's vertices: about what the test costs. Not turned on there
+  (decision 4).
 - **64 x 64 chunks** (v2's own next step) cut draws without any test, but coarser boxes are hidden less often. The two
   compete: the measurement takes both.
 
@@ -482,10 +491,11 @@ BTBHGPUResult btbh_gpu_window_scene_occlusion_probe_test(BTBHGPUWindow *window, 
     uint32_t count, uint8_t *culled, BTBHGPUSceneOcclusionReport *report);
 ```
 
-v2's diagnostic build gives its kit draws' boxes, sets their bytes to 0 where the probe culls (or only counts with a dry
-run), and logs. All on the Xiaomi 12X at phone Low, stage 2 (the towers) and stage 1 (the low suburb), frame 240 at
-rest as the far cut's measure, and a scripted pan; 600 frames a run, the cost log off except where it says, 90 %
-bootstrap intervals, the far cut on and off:
+v2's diagnostic build (built once this entry point exists, run by v2's Mac session on the Xiaomi: decision 7) gives
+its kit draws' boxes, sets their bytes to 0 where the probe culls (or only counts with a dry run), and logs. All on the
+Xiaomi 12X at phone Low, stage 2 (the towers) and stage 1 (the low suburb), frame 240 at rest as the far cut's measure,
+and a scripted pan; 600 frames a run, the cost log off except where it says, 90 % bootstrap intervals, the far cut on
+and off:
 
 | # | What | How |
 | --- | --- | --- |
@@ -497,13 +507,15 @@ bootstrap intervals, the far cut on and off:
 | M6 | **The saving** | the main pass's GPU time (the cost log's split frames, v2's `tools/gpu_cost.py`), culling on against `BTBH_GPU_OCCLUSION=0`, interleaved runs. The cost log makes every read-back 1 frame old, so the saving is scaled by M5's yield at M1's age (cost log off) over its yield at 1 frame |
 | M7 | **Popping** | the share of pixels changed against no culling (v2's far-cut method; its floor 0.17 %) at rest; in the pan, late reveals: draws culled that a later fresh read-back finds visible, and the magenta of `BTBH_DEBUG_OCCLUSION=1` in captures, behind the kaiju and through a collapse |
 | M8 | **The Adreno's fixed cost a draw** | v2's 64 x 64 chunks against 32 x 32 at phone Low with the culling off: the same triangles in fewer draws; the main pass's change over the draws' change is the fixed part F of the 5.7 µs |
+| M9 | **v2's height-field test** | in the same diagnostic branch: each chunk tested on the CPU against v2's 2.5D city height field (no latency); its yield on M5's frames and its CPU time against M4's (decision 8) |
 
 **What decides:**
 
 | Outcome | When |
 | --- | --- |
-| **A (phase 1)** | M6 saves at least 1.5 ms of stage 2's main pass, net of M2; M3 + M4 at most 0.3 ms on the main thread; M7 at most 0.3 % of the pixels at rest (the far cut's accepted 0.28 %) and no magenta that holds past one read-back in the pan |
-| **B (a refresh of this RFC, after RFC 0011 phase 2)** | F (M8) is under a fifth of 5.7 µs, so that B's 0-instance draws keep most of the saving; **and** either M7 fails A's bar, or A's yield is held back by its latency or granularity: the yield at 1 frame late (cost log on) is at least 1.5 times the yield at M1's age, or per-instance culling (M5 at instance level, from the same depth offline) culls at least 1.5 times the draws' worth |
+| **A (phase 1)** | M6 saves at least 1.5 ms of stage 2's main pass, net of M2; M3 + M4 at most 0.3 ms on the main thread; M7 at most 0.28 % of the pixels at rest (the far cut's bar, decision 3), no late reveal behind the kaiju or through a collapse, and no magenta far from them that holds past one read-back in the pan |
+| **B (a refresh of this RFC, after RFC 0011 phase 2)** | F (M8) is under a fifth of 5.7 µs, so that B's 0-instance draws keep most of the saving; **and** either M7 fails A's bar, or A's yield is held back by its latency or granularity: the yield at 1 frame late (cost log on) is at least 1.5 times the yield at M1's age, or per-instance culling (M5 at instance level, from the same depth offline) culls at least 1.5 times the draws' worth (decision 2: the only way to per-instance culling) |
+| **v2's height-field test instead** | M9 takes most of A's yield (M5) within the CPU bar (0.3 ms): then renderer culling may not be needed (v2's call) |
 | **Neither** | M5 culls under 10 % of the city's draws at rest (about 130, 0.75 ms): the nearly invisible draws are slivers, and the remedy is v2's: 64 x 64 chunks, merging, a coarser LOD |
 
 ## Risks
@@ -575,35 +587,44 @@ bootstrap intervals, the far cut on and off:
 | **Bounds in the batch** | The batch would grow from 288 bytes, or take `ssao_reserved[0]`, which CHIMERA uses |
 | **Renderer-kept boxes for persistent buffers** (a CPU copy of uploads) | Memory and a walk of each batch's range every frame; v2 has its boxes. Phase 2 if a host asks |
 | **Per-instance culling on the CPU** (compacting into transient instances) | 96 bytes an instance uploaded every frame; B's domain |
-| **v2's own test from its city's height field** (the acoustics' field: a cell's height) | No latency, no read-back, exact for buildings, but blind to everything else and v2's code to write. Worth v2's look beside this ("Open questions", 8) |
+| **More draws a chunk** (splitting a chunk's draws by sub-block, for finer culling) | v2 won't (decision 2) |
+| **v2's own test from its city's height field** (the acoustics' field: a cell's height) | No latency, no read-back, exact for buildings, but blind to everything else and v2's code. Measured in phase 0 (M9, decision 8): if it takes most of A's yield within the CPU bar, renderer culling may not be needed |
 | **A distance cut, bigger chunks** | v2 does both; complementary, measured together |
 
-## Open questions for v2
+## Decisions (v2, 2026-12-04)
 
-1. **Chunk bounds:** a box per (chunk, mesh) draw, from that mesh's instances when the chunk is built (tight; kept with
-   the chunk's draws in `kitruns.rs`), or the chunk's own box (its cells, `KIT_REACH`, `base` to `top`) for all its
-   draws? The first culls more; the second tests once a chunk (repeats). Both hold the Height experiment's lift and are
-   bent by the renderer.
-2. **Per draw or per instance:** A culls draws. Per-instance culling needs B (after RFC 0011 phase 2), or v2 splitting a
-   chunk's draws by sub-block (more draws). Is per draw enough at 32-cell chunks?
-3. **Acceptable popping:** the far cut's 0.28 % of the pixels at rest? Late reveals behind the kaiju and through a
-   collapse: are the renderer's automatic holes and v2's `changed` cells required, or is a reveal up to `frames_late`
-   frames late acceptable? `DRY_RUN` and `BTBH_DEBUG_OCCLUSION=1` let v2 judge before it ships.
-4. **The phone tier only, or all tiers?** The measure suggests the phone (5.7 µs a draw against the desktop's 2.5 ns);
-   the Deck only if its own numbers say so.
-5. **Movers:** do v2's transient opaque batches cover everything that moves, or does a persistent buffer move (it would
-   give its boxes as `holes`)?
-6. **Resets:** which events v2 marks: a stage's start, a camera kind's change (the kaiju camera), menus, a teleport;
-   and whether a LOD switch is one.
-7. **Phase 0:** will v2 run the diagnostic on the Xiaomi (M1-M8), including its 64 x 64 chunks for M5 and M8?
-8. **Its own height-field test:** v2's city is 2.5D (its acoustics' height field); a horizon test per chunk on the CPU
-   would have no latency. Worth trying beside phase 0?
+v2 answered the draft's eight questions the same day (relayed by the coordinator) and agrees with the plan: phase 0
+first, then A, B or neither by the thresholds in "Measure first".
+
+1. **Bounds:** one box per (chunk, mesh) draw for phase 1, built with the chunk's draws in `kitruns.rs`. Phase 0
+   measures both kinds (M5); if chunk boxes give nearly the same yield, v2 takes the cheaper.
+2. **Granularity:** per draw at 32-cell chunks. Per instance only if M5's instance-level yield reaches 1.5 times the
+   draws', and then through B. v2 won't split chunks into more draws.
+3. **Popping:** at rest at most 0.28 % of the pixels (the far cut's bar). No late reveals behind the kaiju or through
+   collapses: the automatic holes for movers are required, and v2 passes `changed` for every cell emptied that frame
+   (toppled towers, fallen blocks, the cells the kaiju digs, every frame while it digs). A reveal 2-3 frames late far
+   from the kaiju is acceptable. v2 judges it with `DRY_RUN` and `BTBH_DEBUG_OCCLUSION=1` before shipping.
+4. **Tiers:** phone Low only. The Deck only if its own numbers say so. Not the desktop.
+5. **Movers:** phase 0 lists every persistent buffer that moves; v2 passes their boxes as `holes` (traffic and boats
+   with queued partial uploads, a toppling tower while it falls, debris). Skinned and transient batches are covered by
+   the automatic holes.
+6. **Resets:** a stage's start; every camera cut v2 already marks for the temporal histories (since 0.22.0): a camera
+   kind's change, a replay seek, free-camera jumps, a respawn or teleport, the Seismograph round's intro framing; and
+   leaving a menu or the pause back into the run. Not a reset: v2's runtime kit LOD band.
+7. **Phase 0:** yes. v2's Mac session runs M1-M8 on the Xiaomi 12X, including v2's 64 x 64 chunks for M5 and M8, from a
+   v2 diagnostic branch built once the renderer's `diag/occlusion-probe` entry point exists.
+8. **The height-field test:** v2 also tries a CPU test of each chunk against its own 2.5D city height field, with no
+   latency, in the same diagnostic branch, and compares its yield on the same frames (M9). If it takes most of A's yield
+   at the CPU-cost bar, renderer culling may not be needed.
+
+No question is open. The next step is the renderer's phase-0 entry point (`diag/occlusion-probe`).
 
 ## Phases
 
-- **Phase 0, measure (before any implementation):** the diagnostic branch and v2's run, "Measure first". It decides A,
-  B or neither.
-- **Phase 1, option A (if chosen):** as proposed, for the window's presents and views, on Vulkan and Metal.
+- **Phase 0, measure (before any implementation):** the diagnostic branch and v2's run, "Measure first", with v2's
+  height-field test beside it. It decides A, B, v2's own test or neither.
+- **Phase 1, option A (if chosen):** as proposed, for the window's presents and views, on Vulkan and Metal; v2 turns it
+  on at phone Low.
 - **Phase 2 (each only if asked):** the prepass as the source where it runs; renderer-kept boxes for persistent buffers;
   culling in renders into targets; the tests on RFC 0015's frame thread once it exists.
 - **Option B:** only if phase 0 points there, as a refresh of this RFC after RFC 0011 phase 2.
