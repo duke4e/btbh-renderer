@@ -482,14 +482,8 @@ The CPU's part, 0.1-0.35 ms on the phone, runs on v2's main thread until RFC 001
 ## Measure first (phase 0, before any implementation)
 
 A diagnostic branch (`diag/occlusion-probe`, as Round 11's `_test` entry point): the reduction pass, the ring and the
-test, behind `BTBH_GPU_OCCLUSION_PROBE=1`, with one test-only call that takes v2's boxes and returns what it would cull:
-
-```c
-/* Diagnostic only: tests boxes (batch order) against the newest finished read-back of the window's first view;
- * culled[i] 1 where it would cull. No candidate byte: v2 zeroes the bytes it accepts before its present. */
-BTBHGPUResult btbh_gpu_window_scene_occlusion_probe_test(BTBHGPUWindow *window, const BTBHGPUSceneBox *boxes,
-    uint32_t count, uint8_t *culled, BTBHGPUSceneOcclusionReport *report);
-```
+test, turned on per window by a test-only call, and one test-only call that takes v2's boxes and returns what it would
+cull. "The probe as built" (below) has its API and what each M reads.
 
 v2's diagnostic build (built once this entry point exists, run by v2's Mac session on the Xiaomi: decision 7) gives
 its kit draws' boxes, sets their bytes to 0 where the probe culls (or only counts with a dry run), and logs. All on the
@@ -517,6 +511,74 @@ and off:
 | **B (a refresh of this RFC, after RFC 0011 phase 2)** | F (M8) is under a fifth of 5.7 µs, so that B's 0-instance draws keep most of the saving; **and** either M7 fails A's bar, or A's yield is held back by its latency or granularity: the yield at 1 frame late (cost log on) is at least 1.5 times the yield at M1's age, or per-instance culling (M5 at instance level, from the same depth offline) culls at least 1.5 times the draws' worth (decision 2: the only way to per-instance culling) |
 | **v2's height-field test instead** | M9 takes most of A's yield (M5) within the CPU bar (0.3 ms): then renderer culling may not be needed (v2's call) |
 | **Neither** | M5 culls under 10 % of the city's draws at rest (about 130, 0.75 ms): the nearly invisible draws are slivers, and the remedy is v2's: 64 x 64 chunks, merging, a coarser LOD |
+
+### The probe as built (`diag/occlusion-probe`)
+
+Test-only, in `btbh_gpu.h`'s "DIAGNOSTIC ONLY: RFC 0024 phase 0" section (so v2's bindgen sees it), in
+`src/gpu/btbh_gpu_occlusion_probe.c`, `shaders/gpu/production_occlusion_depth.frag.hlsl` (128 shaders) and
+`Tests/btbh_gpu_occlusion_probe_smoke.c`. Not the phase 1 API: no visibility byte 2, no frame call; v2's code writes
+the bytes through the probe. A window that never turns it on draws byte for byte as 0.28.0 (identity, below).
+
+```c
+/* Once (phone Low): on, with the RFC's defaults (texel 8, 4 frames late, cut 4 units, k 1.5, bias 1e-6). */
+BTBHGPUOcclusionProbeSettings settings = { .flags = BTBH_GPU_OCCLUSION_PROBE_ENABLED /* | _DRY_RUN */ };
+btbh_gpu_window_occlusion_probe_configure_test(window, &settings);
+
+/* Every frame, before its present: a box per batch in the present's order (kit draws; the rest empty), and the
+ * present's own visibility array, zeroed where the probe culls (not with DRY_RUN or BTBH_DEBUG_OCCLUSION=1). */
+BTBHGPUOcclusionProbeFrame frame = {
+    .boxes = boxes, .box_count = batch_count, .eye = { eye.x, eye.y, eye.z },
+    .flags = reset ? BTBH_GPU_OCCLUSION_PROBE_FRAME_RESET : 0u,     /* decision 6's resets */
+    .visibility = scene_visibility, .culled = culled,               /* culled: per batch, for v2's own counts */
+    .holes = moving_buffers, .hole_count = moving_count,            /* decision 5 */
+    .changed = emptied_cells, .changed_count = emptied_count,      /* decision 3 */
+};
+BTBHGPUOcclusionProbeReport report;
+btbh_gpu_window_occlusion_probe_test(window, &frame, &report);
+btbh_gpu_window_scene_present_instances_with_visibility(/* ... */ batches, scene_visibility, /* ... */);
+
+/* More box sets on the same frame (chunk boxes, instance boxes, a synthetic 20,000): nothing kept, no byte written. */
+BTBHGPUOcclusionProbeFrame query = { .boxes = chunk_boxes, .box_count = n, .eye = { /* ... */ },
+    .flags = BTBH_GPU_OCCLUSION_PROBE_FRAME_QUERY_ONLY, .culled = chunk_culled };
+btbh_gpu_window_occlusion_probe_test(window, &query, &chunk_report);
+```
+
+- **What runs where:** every window frame of one unclipped view (`present_instances`, `_with_visibility`,
+  `present_views` with one view) reduces the depth after the opaque pass (RG32F, R the farthest and G the nearest of
+  each 8 x 8 block; RGBA32F where RG32F isn't a colour target) and downloads it into a slot of a 4-slot ring. The
+  frame's submission (the canvas, the scene copy and capture) takes a fence for it, shares frame telemetry's (only
+  queried), or, under the cost log, knows it finished. The call polls the fences and never waits; it copies the newest
+  finished read-back out, builds the coarser levels, makes its holes far and tests. Renders into targets and frames of
+  two views (co-op) build nothing: those frames count, and the next call reads an older read-back.
+- **Movers' holes, automatic:** each opaque batch of transient instances (the TAAU's movers, and posed ones), a sphere
+  an instance (the geometry's farthest corner times its largest scale, x 1.5 posed; one transform an instance), made
+  at the frame's present. A lifted mover's lift isn't counted, and a posed batch over a persistent buffer gives none:
+  pass those as `holes`. One that reaches across the near plane makes that read-back unusable (`CUT_UNUSABLE`).
+- **The test** is the RFC's ("The test", "Camera motion"), with two simplifications: under world curvature a box is
+  bent at a 3 x 3 x 3 grid of its points (not the conservative range), and the margin's nearest depth is unprojected
+  at the rectangle's centre.
+- **`BTBH_DEBUG_OCCLUSION=1`** (read by each call): no byte written, and the next frame draws what would have been
+  culled magenta (albedo and emission, no texture; surface `NONE` batches only).
+
+| M | What v2 reads |
+| --- | --- |
+| M1 | `report.frames_late` each call (its histogram over 600 frames), cost log off; `cut_reason` (`TOO_LATE` past 4) |
+| M2 | the cost log's split frames: `occlusion_ms=` (the reduction and the download); `texel_pixels` 8 and 16 |
+| M3 | `cpu_poll_milliseconds`, `cpu_copy_milliseconds` (with `readback_width` x `readback_height` x 8 bytes: a slow copy is uncached memory), `cpu_levels_milliseconds` |
+| M4 | `cpu_test_milliseconds` over `candidate_count`, in the frame's call and in `QUERY_ONLY` calls (chunk boxes, a synthetic 20,000); `cpu_movers_milliseconds` (the movers' rectangles, at the read-back's present) |
+| M5 | `culled_count` and `culled[]`: (chunk, mesh) boxes in the frame's call, chunk boxes and instance boxes in `QUERY_ONLY` calls, at 32 and 64-cell chunks; `tested_count` and `margin_texels` say what the margins cost while the camera moves |
+| M6 | the cost log's `main_ms` with the probe culling against `DRY_RUN` (both build and read back; only the culled draws differ), interleaved; the cost log makes read-backs 1 frame old, so scale by M5's yield at M1's age |
+| M7 | captures with the probe culling against `DRY_RUN` along the same camera path (the share of pixels changed); `BTBH_DEBUG_OCCLUSION=1` captures in the pan, behind the kaiju and through a collapse (magenta is a late reveal) |
+| M8 | culling off (`DRY_RUN`, or the probe off), v2's 64 x 64 chunks against 32 x 32: `main_ms` over the draws' change |
+| M9 | v2's own code, on the same frames |
+
+**Verified here** (Windows, Vulkan, RTX 3070 Ti): `btbh_gpu_occlusion_probe_smoke` (1,097 checks; its `_cost_log` run,
+every read-back 1 frame old and `occlusion_ms` on 11 split frames), `check.ps1` 81/81, identity plain against 0.28.0
+(421 images, 0 pixels differ). **Only the Mac** can tell: the
+shader's metallib (Metal builds it only on a Mac), the gather on a `D32_FLOAT_S8` depth through Metal, the smoke on
+Metal. **Only the phone** can tell: everything M1-M8 measure; whether RG32F is a colour target there; whether SDL's
+download memory is cached; what the first read of the depth costs (its decompression); the lag at 3 frames in flight on
+a GPU-bound frame.
 
 ## Risks
 
