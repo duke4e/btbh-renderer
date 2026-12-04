@@ -5415,6 +5415,140 @@ BTBHGPUResult btbh_gpu_texture_update_rgba8(
 /* The SDL_Window behind a BTBH window, for hosts that drive SDL themselves. */
 struct SDL_Window *btbh_gpu_window_sdl_window(BTBHGPUWindow *window);
 
+/* ==== DIAGNOSTIC ONLY: RFC 0024 phase 0, the occlusion probe (branch diag/occlusion-probe) ====================
+ * Not part of any release and not the RFC's phase 1 API: test-only calls (their names end in _test) that measure
+ * option A on a device (docs/rfc/0024-culling.md, "Measure first", M1-M8). A window that never calls
+ * btbh_gpu_window_occlusion_probe_configure_test draws byte for byte as without this section, makes nothing and opens
+ * no file.
+ *
+ * While a window's probe is on, each of its window frames (btbh_gpu_window_scene_present_instances, _with_visibility,
+ * and present_views with one view whose clip is zero; never renders into targets) reduces the scene's depth after the
+ * opaque pass to one RG32F texel per texel_pixels x texel_pixels block (R the farthest depth, G the nearest) with
+ * production_occlusion_depth.frag (beside the present's post fragment shader: a frame without it fails, naming it),
+ * and downloads it into a ring of transfer buffers (the device's frames in flight plus one), each with its frame's
+ * fence. No call ever waits for one: btbh_gpu_window_occlusion_probe_test takes the newest whose frame has finished.
+ * Each such frame also keeps its movers' screen rectangles (opaque batches of transient instances: a sphere an
+ * instance, the geometry's farthest corner times the instance's largest scale, half as much again when posed); the
+ * test treats the read-back as far under them. The cost log (BTBH_GPU_COST_LOG=1) gives the reduction and the
+ * download as occlusion_ms on split frames; it waits for every frame, so under it every read-back is 1 frame old.
+ * BTBH_DEBUG_OCCLUSION=1 (read by each probe call): the call writes no visibility byte, and the next window frame draws
+ * the batches it would have culled (surface NONE) magenta (albedo and emission, no texture): a magenta pixel on screen
+ * is a false cull. */
+
+/* A box in world space, before world_curvature. Empty (a minimum above its maximum, or a value not finite): none. */
+typedef struct BTBHGPUOcclusionProbeBox {
+    float minimum[3];
+    float maximum[3];
+} BTBHGPUOcclusionProbeBox;
+
+/* BTBHGPUOcclusionProbeSettings.flags. */
+enum {
+    /* The probe is on: every window frame builds and downloads the reduced depth. */
+    BTBH_GPU_OCCLUSION_PROBE_ENABLED = 1u << 0,
+    /* The probe call counts and reports what it would cull, and writes no visibility byte. */
+    BTBH_GPU_OCCLUSION_PROBE_DRY_RUN = 1u << 1,
+    /* No movers' holes: transient and posed opaque batches occlude like the rest (the risk the RFC's holes remove). */
+    BTBH_GPU_OCCLUSION_PROBE_NO_AUTO_HOLES = 1u << 2
+};
+
+/* 32 bytes. A zeroed one turns the probe off (and frees its ring, targets and pipeline). */
+typedef struct BTBHGPUOcclusionProbeSettings {
+    uint32_t flags;            /* BTBH_GPU_OCCLUSION_PROBE_* bits */
+    uint32_t texel_pixels;     /* render pixels a read-back texel covers each way: 4, 8 or 16; 0: 8 */
+    uint32_t max_frames_late;  /* a read-back more frames old than this culls nothing; 0: 4 */
+    float cut_distance;        /* render units the eye may move since the read-back's frame; past it no culling; 0: 4 */
+    float margin_scale;        /* the parallax margin's factor k; 0: 1.5 */
+    float depth_bias;          /* taken off a box's nearest depth (0..1) before the compare; 0: 1e-6 */
+    uint32_t reserved[2];      /* 0 */
+} BTBHGPUOcclusionProbeSettings;
+
+/* Turns the window's probe on or off (settings NULL or flags 0: off) and sets its parameters; copied at the call.
+ * Refused with BTBH_GPU_INVALID_ARGUMENT, nothing changed: a NULL window, an unknown flag, texel_pixels not 0, 4, 8 or
+ * 16, a float not finite or below 0, reserved not 0, a window without a device. Each read-back keeps the texel_pixels it
+ * was made with. Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_occlusion_probe_configure_test(
+    BTBHGPUWindow *window,
+    const BTBHGPUOcclusionProbeSettings *settings
+);
+
+/* BTBHGPUOcclusionProbeFrame.flags. */
+enum {
+    /* The view changed beyond what the test can follow (a stage's start, a camera cut, a menu left): nothing is culled
+     * until a read-back of the next window frame or a later one. The post's temporal_reset does the same. */
+    BTBH_GPU_OCCLUSION_PROBE_FRAME_RESET = 1u << 0,
+    /* Test the boxes only: nothing is kept for the next window frame (its holes, changed boxes, reset and the debug
+     * view's set are ignored) and visibility isn't written. For more box sets on one frame (M4, M5). */
+    BTBH_GPU_OCCLUSION_PROBE_FRAME_QUERY_ONLY = 1u << 1
+};
+
+/* One call's inputs, for the window frame presented next. 72 bytes on 64-bit. */
+typedef struct BTBHGPUOcclusionProbeFrame {
+    const BTBHGPUOcclusionProbeBox *boxes;  /* box_count boxes, in the next present's batch order; empty: no candidate */
+    uint32_t box_count;
+    uint32_t flags;                         /* BTBH_GPU_OCCLUSION_PROBE_FRAME_* bits */
+    float eye[3];                           /* the next present's camera position */
+    uint32_t reserved0;                     /* 0 */
+    uint8_t *visibility;                    /* NULL, or box_count bytes: the next present's scene_visibility. A box
+                                               whose byte is 0 isn't a candidate; a culled candidate's byte is set to 0
+                                               (not with DRY_RUN, QUERY_ONLY or BTBH_DEBUG_OCCLUSION=1) */
+    uint8_t *culled;                        /* NULL, or box_count bytes written: 1 where the test culls, else 0 */
+    const BTBHGPUOcclusionProbeBox *holes;  /* the next frame's movers the automatic rule misses (persistent buffers
+                                               that move): never occluders while that frame's read-back is used */
+    uint32_t hole_count;
+    uint32_t changed_count;
+    const BTBHGPUOcclusionProbeBox *changed;  /* what stood in earlier frames and doesn't now (an emptied cell): far
+                                                 in every read-back of an earlier frame */
+} BTBHGPUOcclusionProbeFrame;
+
+/* BTBHGPUOcclusionProbeReport.cut_reason: why nothing was tested. */
+enum {
+    BTBH_GPU_OCCLUSION_PROBE_CUT_NONE = 0,
+    BTBH_GPU_OCCLUSION_PROBE_CUT_NO_READBACK = 1,   /* no frame finished yet, or none since a reset */
+    BTBH_GPU_OCCLUSION_PROBE_CUT_TOO_LATE = 2,      /* the newest finished read-back is older than max_frames_late */
+    BTBH_GPU_OCCLUSION_PROBE_CUT_EYE_MOVED = 3,     /* the eye moved more than cut_distance since its frame */
+    BTBH_GPU_OCCLUSION_PROBE_CUT_RESET = 4,         /* a reset (the frame flag or temporal_reset) after its frame */
+    BTBH_GPU_OCCLUSION_PROBE_CUT_UNUSABLE = 5       /* a mover, a hole or a changed box of it reached across the near
+                                                       plane, or a mover had no bounds */
+};
+
+/* What one probe call found (M1, M3, M4, M5). 120 bytes. */
+typedef struct BTBHGPUOcclusionProbeReport {
+    uint64_t frame;                  /* the window frame the boxes are for (the probe's count of its frames) */
+    uint64_t readback_frame;         /* the frame the read-back used was drawn in; 0: none */
+    uint32_t frames_late;            /* M1: frame - readback_frame; UINT32_MAX: none used */
+    uint32_t cut_reason;             /* BTBH_GPU_OCCLUSION_PROBE_CUT_* */
+    uint32_t candidate_count;        /* non-empty boxes whose visibility byte isn't 0 */
+    uint32_t tested_count;           /* of them compared with the depth (on the old screen, in front of its near plane,
+                                        within the margin's limit) */
+    uint32_t culled_count;           /* M5 */
+    uint32_t hole_count;             /* rectangles made far in the read-back: movers', the host's holes, changed */
+    uint32_t readback_width;         /* level 0's texels */
+    uint32_t readback_height;
+    uint32_t in_flight;              /* read-backs downloading */
+    uint32_t skipped_frames;         /* window frames so far that built no read-back (the ring full) */
+    float eye_shift;                 /* render units the eye moved since the read-back's frame */
+    float margin_texels;             /* the largest parallax margin used, level-0 texels */
+    double cpu_poll_milliseconds;    /* M3: the fence queries */
+    double cpu_copy_milliseconds;    /* M3: map, copy out, unmap (a slow copy is uncached memory) */
+    double cpu_levels_milliseconds;  /* M3: the coarser levels and the holes */
+    double cpu_test_milliseconds;    /* M4: the boxes' tests */
+    double cpu_movers_milliseconds;  /* M4: the movers' rectangles at the read-back's frame's present */
+    uint32_t reserved[4];
+} BTBHGPUOcclusionProbeReport;
+
+/* Tests frame->boxes against the newest finished read-back (the first view's camera of a frame before the next one)
+ * and keeps frame's holes, changed boxes and reset for the next window frame. report is required. With the probe off:
+ * BTBH_GPU_INVALID_ARGUMENT. Refused, nothing kept: a NULL window, frame or report; boxes NULL with box_count above 0;
+ * a count above 1,048,576; an unknown flag; reserved0 not 0; eye not finite; holes or changed NULL with a count. */
+BTBHGPUResult btbh_gpu_window_occlusion_probe_test(
+    BTBHGPUWindow *window,
+    const BTBHGPUOcclusionProbeFrame *frame,
+    BTBHGPUOcclusionProbeReport *report
+);
+
+/* Defined on the diagnostic branch only. */
+#define BTBH_GPU_HAS_OCCLUSION_PROBE_TEST 1
+
 #if defined(__cplusplus)
 }
 #endif

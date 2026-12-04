@@ -333,7 +333,9 @@ _Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS & (BTBH_GPU_SCENE_BATC
 _Static_assert(BTBH_GPU_COST_PASS_PREPASS == 3 && BTBH_GPU_COST_PASS_COUNT == 4, "the cost log's prepass pass");
 _Static_assert(BTBH_GPU_COST_GROUP_PREPASS == 13, "the cost log's prepass group");
 /* 0.21.0: the reflections' own group in split frames, after the prepass's. */
-_Static_assert(BTBH_GPU_COST_GROUP_SSR == 14 && BTBH_GPU_COST_GROUP_COUNT == 15, "the cost log's ssr group");
+_Static_assert(BTBH_GPU_COST_GROUP_SSR == 14, "the cost log's ssr group");
+/* RFC 0024 phase 0 (DIAGNOSTIC ONLY, diag/occlusion-probe): the occlusion probe's group, after the reflections'. */
+_Static_assert(BTBH_GPU_COST_GROUP_OCCLUSION == 15 && BTBH_GPU_COST_GROUP_COUNT == 16, "the occlusion probe's group");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(offsetof(BTBHGPUSceneReport, persistent_batch_count) == 32u, "persistent_batch_count keeps its place");
 _Static_assert(offsetof(BTBHGPUSceneReport, draw_call_count) == 36u, "draw_call_count is the padding at 36");

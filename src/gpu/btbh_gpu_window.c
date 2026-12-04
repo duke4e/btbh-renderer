@@ -3248,6 +3248,8 @@ void btbh_gpu_window_destroy(BTBHGPUWindow *window) {
         (void)btbh_gpu_window_finish_pending_frame(window, false);
     }
     btbh_gpu_window_release_frame_telemetry(window);
+    /* (RFC 0024 phase 0, DIAGNOSTIC ONLY: the occlusion probe, when the window had one.) */
+    btbh_gpu_occlusion_probe_release(window);
     if (window->scene_run_verify.checked_draw_count > 0u || window->scene_run_verify.mismatch_count > 0u) {
         /* BTBH_GPU_SCENE_RUNS=verify (since 0.13.0): the window's totals. */
         SDL_Log(

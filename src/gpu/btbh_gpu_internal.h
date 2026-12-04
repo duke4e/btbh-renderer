@@ -113,6 +113,8 @@ typedef struct BTBHGPUSceneRuntime BTBHGPUSceneRuntime;
 typedef struct BTBHGPUCanvasRuntime BTBHGPUCanvasRuntime;
 typedef struct BTBHGPUModelTextureShare BTBHGPUModelTextureShare;
 typedef struct BTBHGPULazyCreationLog BTBHGPULazyCreationLog;
+/* RFC 0024 phase 0 (DIAGNOSTIC ONLY, diag/occlusion-probe): btbh_gpu_occlusion_probe.c. */
+typedef struct BTBHGPUOcclusionProbe BTBHGPUOcclusionProbe;
 typedef struct BTBHGPUBonePaletteCache BTBHGPUBonePaletteCache;
 
 #define BTBH_GPU_FRAME_TELEMETRY_CAPACITY 256u
@@ -331,6 +333,9 @@ struct BTBHGPUWindow {
     uint32_t frame_telemetry_pending_count;
     /* The lazy creation log (since 0.11.0, btbh_gpu_device.c): made when it is first turned on. */
     BTBHGPULazyCreationLog *lazy_creation;
+    /* RFC 0024 phase 0 (DIAGNOSTIC ONLY): the occlusion probe, made by btbh_gpu_window_occlusion_probe_configure_test;
+       NULL for every window that never turns it on. */
+    BTBHGPUOcclusionProbe *occlusion_probe;
     /* The frames submitted so far (btbh_gpu_window_finish_pending_frame): the log's frame_index. */
     uint64_t submitted_frame_count;
     /* HDR output (RFC 0017, since 0.17.0; btbh_gpu_window.c). sdr_format: the SDR swapchain's format, kept from the
@@ -902,6 +907,53 @@ bool btbh_gpu_scene_uses_transparent_pass(
     BTBHGPUSceneBlendMode mode,
     bool transparency_enabled
 );
+/* ---- RFC 0024 phase 0: the occlusion probe (DIAGNOSTIC ONLY, branch diag/occlusion-probe; btbh_gpu_occlusion_probe.c,
+   btbh_gpu.h's "DIAGNOSTIC ONLY" section). Every hook is a no-op for a window without a probe. ---- */
+/* Whether the window's probe is on. */
+bool btbh_gpu_occlusion_probe_on(const BTBHGPUWindow *window);
+/* At a window frame's present, right after the opaque pass: the depth reduction and its download into the ring's next
+   slot, and the frame's record and movers' holes. `qualifies` false (two views, a clipped view): only the frame is
+   counted. False with `error` set when the probe's shader or a GPU object can't be made (the present then fails). */
+bool btbh_gpu_occlusion_probe_encode(
+    BTBHGPUWindow *window,
+    SDL_GPUCommandBuffer *command,
+    bool qualifies,
+    SDL_GPUTexture *depth_texture,
+    uint32_t render_width,
+    uint32_t render_height,
+    const float view_projection[16],
+    const float eye[3],
+    const float curvature[4],
+    bool temporal_reset,
+    const char *post_vertex_shader_path,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count,
+    const uint8_t *scene_visibility,
+    const uint8_t *view_visibility,
+    const float *instances,
+    uint32_t transient_instance_count,
+    char *error,
+    size_t error_capacity
+);
+/* The window frame's submission: SDL_SubmitGPUCommandBuffer, or, when the frame holds a probe download,
+   SDL_SubmitGPUCommandBufferAndAcquireFence with the fence kept for it. */
+bool btbh_gpu_occlusion_probe_submit(BTBHGPUWindow *window, SDL_GPUCommandBuffer *command);
+/* The frame was submitted with frame telemetry, whose fence (serial frame_serial) the telemetry keeps: the download is
+   done once the telemetry holds no frame up to it. */
+void btbh_gpu_occlusion_probe_note_telemetry(BTBHGPUWindow *window, uint64_t frame_serial);
+/* The frame was submitted and waited for (the cost log). */
+void btbh_gpu_occlusion_probe_note_finished(BTBHGPUWindow *window);
+/* BTBH_DEBUG_OCCLUSION=1: the batches with those the last probe call would have culled made magenta (a copy the probe
+   owns), or `batches`. */
+const BTBHGPUSceneGeometryBatch *btbh_gpu_occlusion_probe_debug_batches(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneGeometryBatch *batches,
+    uint32_t batch_count
+);
+/* Frees the window's probe (waiting for its downloads in flight). */
+void btbh_gpu_occlusion_probe_release(BTBHGPUWindow *window);
 /* RFC 0018 (0.19.1, btbh_gpu_scene.c): BTBH_DEBUG_DISTORTION's box for a view of a clipped frame of width x height
    (its clip-space plane), or false where no box fits in its half. */
 bool btbh_gpu_scene_distortion_debug_box(
@@ -1176,7 +1228,10 @@ typedef enum BTBHGPUCostGroup {
        denoise and upsample with the SSAO's resolve before them where the SSAO runs it. So ssr_ms means what the pass
        frames' ssr_ms means, in one view and with two. Printed only when a frame drew reflections. */
     BTBH_GPU_COST_GROUP_SSR = 14,
-    BTBH_GPU_COST_GROUP_COUNT = 15
+    /* RFC 0024 phase 0 (DIAGNOSTIC ONLY, diag/occlusion-probe): the occlusion probe's depth reduction and download,
+       right after the opaque pass. Printed only when a frame ran the probe. */
+    BTBH_GPU_COST_GROUP_OCCLUSION = 15,
+    BTBH_GPU_COST_GROUP_COUNT = 16
 } BTBHGPUCostGroup;
 /* Starts a scene frame; with the cost log about every other one is split. */
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device);

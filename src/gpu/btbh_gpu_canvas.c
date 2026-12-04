@@ -790,6 +790,8 @@ bool btbh_gpu_window_finish_pending_frame(
                 &fence,
                 1u
             );
+            /* (RFC 0024 phase 0, DIAGNOSTIC ONLY: an occlusion probe download in the frame is done.) */
+            btbh_gpu_occlusion_probe_note_finished(window);
             btbh_gpu_cost_emit_frame(
                 (double)(SDL_GetTicksNS() - submit_started_ticks) /
                 1000000.0
@@ -835,10 +837,14 @@ bool btbh_gpu_window_finish_pending_frame(
                     submit_started_ticks
                 ) / 1000000.0;
             window->frame_telemetry_pending_count += 1u;
+            /* (RFC 0024 phase 0, DIAGNOSTIC ONLY: an occlusion probe download in the frame finishes with this fence.) */
+            btbh_gpu_occlusion_probe_note_telemetry(window, pending->frame_serial);
         }
     } else {
+        /* (RFC 0024 phase 0, DIAGNOSTIC ONLY: SDL's submit, with a fence when the frame holds an occlusion probe
+           download.) */
         result = must_submit
-            ? SDL_SubmitGPUCommandBuffer(command)
+            ? btbh_gpu_occlusion_probe_submit(window, command)
             : SDL_CancelGPUCommandBuffer(command);
     }
     btbh_gpu_lazy_creation_call_timed(BTBH_GPU_LAZY_CALL_FRAME_SUBMIT, lazy_submit_started_ticks);

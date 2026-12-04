@@ -414,6 +414,9 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_unlit_fx_lean_soft.frag|fragment"
         "production_model_unlit_fx_lean_volumes.frag|fragment"
         "production_model_unlit_fx_lean_soft_volumes.frag|fragment"
+        # RFC 0024 phase 0 (DIAGNOSTIC ONLY, branch diag/occlusion-probe): the occlusion probe's depth reduction, drawn
+        # with production_post.vert. Makes a metallib (not yet compiled on a Mac: the Mac's check.sh is its first).
+        "production_occlusion_depth.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -842,6 +845,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_fsr3.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_instance_buffer.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_model.c"
+        # RFC 0024 phase 0 (DIAGNOSTIC ONLY, branch diag/occlusion-probe): the occlusion probe.
+        "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_occlusion_probe.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_pipeline_cache.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_holographic_radiance_cascades.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_radiance_cascades.c"
@@ -1834,6 +1839,46 @@ if(BTBH_BUILD_GPU_SPIKE)
         set_tests_properties(btbh_gpu_scene_prepass_smoke_cost_log PROPERTIES
             SKIP_RETURN_CODE 77
             ENVIRONMENT "BTBH_PREPASS_SMOKE_COST_LOG=1"
+        )
+
+        # RFC 0024 phase 0 (DIAGNOSTIC ONLY, branch diag/occlusion-probe): the occlusion probe on a synthetic scene (a wall
+        # with boxes behind and beside it, the camera moving): the read-back's lag, what the test culls (never a box the
+        # moving camera can see, the frames with the culled draws dropped byte for byte as with everything drawn), the
+        # movers' holes, changed boxes, resets and cuts, DRY_RUN, QUERY_ONLY, BTBH_DEBUG_OCCLUSION=1's magenta, the
+        # submissions (the scene copy, the canvas, frame telemetry); again under the cost log (every read-back 1 frame
+        # old, occlusion_ms printed).
+        add_executable(btbh_gpu_occlusion_probe_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_occlusion_probe_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_occlusion_probe_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_occlusion_probe_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_occlusion_probe_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_occlusion_probe_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_occlusion_probe_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_occlusion_probe_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_occlusion_probe_smoke COMMAND btbh_gpu_occlusion_probe_smoke)
+        set_tests_properties(btbh_gpu_occlusion_probe_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_occlusion_probe_smoke_cost_log COMMAND btbh_gpu_occlusion_probe_smoke)
+        set_tests_properties(btbh_gpu_occlusion_probe_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_GPU_COST_LOG=1"
         )
 
         # The cover laid by facing and still ice (btbh_gpu_window_scene_set_cover, BTBH_GPU_SCENE_SURFACE_ICE, RFC 0020,

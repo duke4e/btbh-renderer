@@ -1458,7 +1458,9 @@ static void btbh_gpu_cost_emit_models(void) {
 /* The per-pass split (see `BTBHGPUCostGroup`): the device is set while the current frame is split. */
 static const char *const btbh_gpu_cost_group_names[BTBH_GPU_COST_GROUP_COUNT] = {
     "upload", "shadow", "main", "rc_src", "rc_field", "rc_screen", "ssao", "transparent", "post", "ui",
-    "view1_main", "view1_transparent", "volume", "prepass", "ssr"
+    "view1_main", "view1_transparent", "volume", "prepass", "ssr",
+    /* (RFC 0024 phase 0, DIAGNOSTIC ONLY: the occlusion probe's reduction and download.) */
+    "occlusion"
 };
 static SDL_GPUDevice *btbh_gpu_cost_split_device;
 static uint64_t btbh_gpu_cost_frame_serial;
@@ -17968,6 +17970,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         );
         return report->result;
     }
+    /* RFC 0024 phase 0 (DIAGNOSTIC ONLY): BTBH_DEBUG_OCCLUSION=1 draws what the last probe call would have culled
+       magenta, in the window's frame it was for (a window without a probe: the batches as given). */
+    if (output_width == 0u && btbh_gpu_occlusion_probe_on(window)) {
+        batches = btbh_gpu_occlusion_probe_debug_batches(window, batches, batch_count);
+    }
     if (views_call) {
         if (view_reports != NULL && view_count >= 1u && view_count <= BTBH_GPU_SCENE_MAX_VIEWS) {
             (void)memset(view_reports, 0, sizeof(*view_reports) * view_count);
@@ -21081,6 +21088,44 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             )) {
             free(bone_offsets);
             return report->result;
+        }
+        if (!transparent_phase && output_width == 0u && btbh_gpu_occlusion_probe_on(window)) {
+            /* RFC 0024 phase 0 (DIAGNOSTIC ONLY): the occlusion probe's depth reduction and download, after every view's
+               opaque pass (a window frame of one view with a zero clip; any other window frame is only counted). */
+            char probe_error[sizeof(report->message)];
+            probe_error[0] = '\0';
+            if (!btbh_gpu_occlusion_probe_encode(
+                    window,
+                    command,
+                    view_count == 1u && !views_clipped && scissor == NULL,
+                    runtime->depth_texture,
+                    render_width,
+                    render_height,
+                    view_frames[0].view_projection,
+                    views[0].position,
+                    post->world_curvature,
+                    post->temporal_reset != 0u,
+                    post_vertex_shader_path,
+                    post_fragment_shader_path,
+                    shader_format,
+                    batches,
+                    batch_count,
+                    scene_visibility,
+                    view_frames[0].visibility,
+                    instances,
+                    transient_instance_count,
+                    probe_error,
+                    sizeof(probe_error)
+                )) {
+                btbh_gpu_scene_cancel_submission(window, command);
+                free(bone_offsets);
+                btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, probe_error);
+                return report->result;
+            }
+            if (!btbh_gpu_scene_cost_split(window, &command, BTBH_GPU_COST_GROUP_OCCLUSION, report)) {
+                free(bone_offsets);
+                return report->result;
+            }
         }
 
         if (!transparent_phase && hbao_before_cascades) {
@@ -24495,7 +24540,8 @@ BTBHGPUTexture *btbh_gpu_window_capture_pending_scene_texture(
         btbh_gpu_cost_abandon_frame();
         btbh_gpu_cost_lean_frame = lean_frame;
         btbh_gpu_cost_fx_lean_frame = fx_lean_frame;
-        if (!SDL_SubmitGPUCommandBuffer(scene_command)) {
+        /* (RFC 0024 phase 0, DIAGNOSTIC ONLY: with a fence when the frame holds an occlusion probe download.) */
+        if (!btbh_gpu_occlusion_probe_submit(window, scene_command)) {
             btbh_gpu_cost_lean_frame = false;
             btbh_gpu_cost_fx_lean_frame = false;
             window->pending_scene_ready = false;
@@ -24812,7 +24858,8 @@ BTBHGPUResult btbh_gpu_window_copy_pending_scene_texture(
         );
         SDL_EndGPUCopyPass(copy);
     }
-    const bool submitted = SDL_SubmitGPUCommandBuffer(command);
+    /* (RFC 0024 phase 0, DIAGNOSTIC ONLY: SDL's submit, with a fence when the frame holds an occlusion probe download.) */
+    const bool submitted = btbh_gpu_occlusion_probe_submit(window, command);
     if (submitted) {
         window->submitted_frame_count += 1u;
     }
