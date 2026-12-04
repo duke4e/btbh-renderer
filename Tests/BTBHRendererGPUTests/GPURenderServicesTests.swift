@@ -3196,10 +3196,12 @@ final class GPURenderServicesTests: XCTestCase {
         RenderServices.canvas.requestPresentedFrameReadback()
         RenderServices.canvas.beginFrame()
         RenderServices.canvas.submit(.clear(.black))
+        // The fixture's triangle faces +z (glTF's counter-clockwise front; since 0.28.0 its back is culled),
+        // so the camera looks from +z, at an inner point (not the edge through (0.5, 0.5)).
         RenderServices.scene.beginFrame(.init(
             camera: .init(
-                position: .init(x: 0.5, y: 0.5, z: -3),
-                target: .init(x: 0.5, y: 0.5, z: 0),
+                position: .init(x: 0.3, y: 0.3, z: 3),
+                target: .init(x: 0.3, y: 0.3, z: 0),
                 up: .up,
                 verticalFOVDegrees: 60,
                 projection: .perspective
@@ -3230,8 +3232,8 @@ final class GPURenderServicesTests: XCTestCase {
         RenderServices.canvas.beginFrame()
         RenderServices.scene.beginFrame(.init(
             camera: .init(
-                position: .init(x: 0.5, y: 0.5, z: -3),
-                target: .init(x: 0.5, y: 0.5, z: 0),
+                position: .init(x: 0.3, y: 0.3, z: 3),
+                target: .init(x: 0.3, y: 0.3, z: 0),
                 up: .up,
                 verticalFOVDegrees: 60,
                 projection: .perspective
@@ -5236,10 +5238,12 @@ final class GPURenderServicesTests: XCTestCase {
         RenderServices.canvas.requestPresentedFrameReadback()
         RenderServices.canvas.beginFrame()
         RenderServices.canvas.submit(.clear(.black))
+        // The fixture's triangle faces +z (glTF's counter-clockwise front; since 0.28.0 its back is culled),
+        // so the camera looks from +z, at an inner point (not the edge through (0.5, 0.5)).
         RenderServices.scene.beginFrame(.init(
             camera: .init(
-                position: .init(x: 0.5, y: 0.5, z: -3),
-                target: .init(x: 0.5, y: 0.5, z: 0),
+                position: .init(x: 0.3, y: 0.3, z: 3),
+                target: .init(x: 0.3, y: 0.3, z: 0),
                 up: .up,
                 verticalFOVDegrees: 60,
                 projection: .perspective
@@ -5277,8 +5281,8 @@ final class GPURenderServicesTests: XCTestCase {
         RenderServices.canvas.submit(.clear(.black))
         RenderServices.scene.beginFrame(.init(
             camera: .init(
-                position: .init(x: 0.5, y: 0.5, z: -3),
-                target: .init(x: 0.5, y: 0.5, z: 0),
+                position: .init(x: 0.3, y: 0.3, z: 3),
+                target: .init(x: 0.3, y: 0.3, z: 0),
                 up: .up,
                 verticalFOVDegrees: 60,
                 projection: .perspective
