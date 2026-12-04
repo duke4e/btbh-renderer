@@ -140,7 +140,21 @@ static void check_ramp(void) {
     btbh_gpu_fx_card_ramp_coordinate(0.0f, nan_value(), 64u, 16u, coordinate);
     expect_near(coordinate[1], 0.5 / 16.0, 1.0e-7, "a NaN row is row 0");
     btbh_gpu_fx_card_ramp_coordinate(0.0f, INFINITY, 64u, 16u, coordinate);
-    expect_near(coordinate[1], 15.5 / 16.0, 1.0e-6, "an infinite row clamped to the last");
+    expect_near(coordinate[1], 15.5 / 16.0, 1.0e-6, "+infinity: the last row");
+    btbh_gpu_fx_card_ramp_coordinate(0.0f, -INFINITY, 64u, 16u, coordinate);
+    expect_near(coordinate[1], 0.5 / 16.0, 1.0e-7, "-infinity: row 0");
+    /* The threshold: a NaN 0, +infinity 1 (nothing drawn), -infinity 0, others kept. */
+    expect_near(btbh_gpu_fx_card_threshold(nan_value()), 0.0, 0.0, "a NaN threshold");
+    expect_near(btbh_gpu_fx_card_threshold(INFINITY), 1.0, 0.0, "+infinity: nothing drawn");
+    expect_near(btbh_gpu_fx_card_threshold(-INFINITY), 0.0, 0.0, "-infinity: no erosion");
+    expect_near(btbh_gpu_fx_card_threshold(0.375f), 0.375, 0.0, "a threshold kept");
+    expect_near(btbh_gpu_fx_card_threshold(7.0f), 7.0, 0.0, "past 1 kept (nothing drawn)");
+    float edge;
+    float band;
+    assert(!btbh_gpu_fx_card_erosion(0.9f, btbh_gpu_fx_card_threshold(INFINITY), 0.0f, 0.0f, &edge, &band));
+    assert(btbh_gpu_fx_card_erosion(0.1f, btbh_gpu_fx_card_threshold(-INFINITY), 0.0f, 0.0f, &edge, &band) &&
+        edge == 1.0f && band == 0.0f);
+    checks += 2;
     /* The grey ramp (2 x 1): r on its two centres, so a linear filter gives r. */
     btbh_gpu_fx_card_ramp_coordinate(0.25f, 0.0f, 2u, 1u, coordinate);
     expect_near(coordinate[0], 0.375, 1.0e-7, "the grey ramp at r 0.25");

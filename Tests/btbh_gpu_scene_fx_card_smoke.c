@@ -6,15 +6,19 @@
  * nearest-filtered and without mips, a 2 x 2 grid of 64 x 64 frames: in frame k, r = 40 k + 2 x, a = 255 - 20 k, and g
  * one noise over the whole texture, constant over 2 x 2 texel blocks (4 ((bx mod 32) + (by mod 32)), bx and by the
  * block's): a frame tap reads its texel exactly, and g is the same across each pixel quad there (no edge fade); the
- * noise tap reads the whole texture's g, which differs. The ramp is 64 x 16 linear RGBA8 (a row a palette). The CPU's
- * reference (btbh_gpu_fx_card.h's copies of the shader's arithmetic, a bilinear ramp, the blends) gives each pixel's
- * linear light, which the picture's level (the post's identity tone map, sRGB and its dither undone) must match.
- * - The colour: rows 0, 1, 15, 1.5 and 40 (clamped), every blend (premultiplied, additive with and without
- *   transparency, straight alpha, multiplied over a light backdrop), an instance colour of 3 (HDR), no ramp (the grey
- *   ramp), an sRGB ramp, and a REPEAT ramp drawn as a clamped one to the byte (its own sampler is never used).
- * - Erosion: t 0 and a NaN t to the byte as no custom floats; t 0.5 discarding exactly where the CPU's noise is below
- *   it (those pixels the backdrop's to the byte) and the rest the CPU's colour; t 1 nothing drawn; the band's width
- *   and gain.
+ * noise tap reads the whole texture's g, which differs. The ramp is 64 x 16 linear RGBA8 (a row a palette), its g and b
+ * stepping 120 and 180 levels from texel to texel and row to row, so that a ramp read half a texel or half a row off
+ * fails. The CPU's reference (btbh_gpu_fx_card.h's copies of the shader's arithmetic, a bilinear ramp, the blends)
+ * gives each pixel's light, which the picture's level must match within LEVELS_TOLERANCE (the post's identity tone map,
+ * sRGB and its dither undone).
+ * - The colour: rows 0, 1, 15, 1.5 and 40 (clamped), +infinity (the last row) and -infinity (row 0), every blend
+ *   (premultiplied, additive with and without transparency, straight alpha, multiplied over a light backdrop), an
+ *   instance colour of 3 (HDR), no ramp (the grey ramp), an sRGB ramp, and a REPEAT ramp drawn as a clamped one to the
+ *   byte (its own sampler is never used).
+ * - Erosion: t 0, a NaN t and t -infinity to the byte as no custom floats; t 0.5 discarding exactly where the CPU's
+ *   noise is below it (those pixels the backdrop's to the byte) and the rest the CPU's colour; t 1 and t +infinity
+ *   nothing drawn; the band's width and gain; the edge's fade over one pixel's change of the noise, with a frame whose
+ *   noise steps inside every pixel quad (the faint pixels against the CPU's edge from the quad's differences).
  * - The flipbook: z 0, 1, 1.5, 3.5 (frame 3 into frame 0), -1 (the last frame) and a NaN (frame 0); a 3-frame loop in
  *   the 2 x 2 grid (z 2.5: frame 2 into frame 0); a 2 x 2 grid of quarter cells in a corner of the atlas (uv_offset,
  *   explicit columns).
@@ -22,7 +26,8 @@
  *   mapping (with w), each discarding exactly where the CPU's noise tap reads below the threshold (pixels whose tap
  *   lands within a hair of a texel block's edge are left out); two cards on one frame at one threshold with different
  *   w erode apart; custom w 0, -0, a NaN and the infinities draw as w 0 to the byte, and w 0 to the byte as a card
- *   that never had it (no noise tap).
+ *   that never had it (no noise tap). The polar mapping's exact centre: the card shifted by (1/64, -1/64) so that a
+ *   pixel's centre is the card's (0.5, 0.5), where the angle is taken as 0; that pixel the CPU's colour.
  * - The FX card against the fast unlit shader: a solid card (r 1, a set) with no ramp (the grey ramp's white end) is
  *   the white fast unlit card to the byte, under every blend, with the soft fade (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE)
  *   over a backdrop close behind, lifted and skinned, with IN_VOLUMES and BEFORE_VOLUMES (window frames, analytic
@@ -30,16 +35,18 @@
  *   (8 window frames each, within 2 levels). Under the cascades without KEEP_HBAO and not additive the FX card draws as
  *   under them with it (the FX files, never their scene shader), and so does it with KEEP_CASCADES_LOOK; the cover's
  *   bits under a cover change nothing.
- * - The lean cut: its own reference (the nearest frame, the noise from that frame, w ignored, no scroll or polar);
+ * - The lean cut: its own reference (the nearest frame: z 1.6 is frame 2, rounded, not floored; the noise from that
+ *   frame, w ignored, no scroll or polar);
  *   a card that uses nothing the cut drops within one level of the full card; BTBH_GPU_SCENE_LEAN_FX=1 as the bit and
  *   "0" as without it, to the byte; the bit on a frame without an FX card changes nothing, to the byte.
- * - A batch without the variant (the white fast unlit card) draws the same, to the byte, beside an FX card or not and
- *   with the post bit or not.
+ * - A batch without the variant (the white fast unlit card with an emission, drawn after an FX card: a ramp left in
+ *   its emission's entry would show) draws the same, to the byte, beside an FX card or not and with the post bit or not.
  * - Every refusal, by the present and by the prewarm, naming the batch and the field.
  * - Prewarm: FX templates (full and lean, soft, IN_VOLUMES with volumes set) into a target and in the window under FSR 3,
  *   then their frames make no pipeline and no shader; a frame without FX cards makes nothing new (with the bit too).
  * - A shader folder without production_model_unlit_fx*.frag: the FX card's present fails naming the file; frames
- *   without an FX card draw as before, to the byte. The copied folder is the run's own, and removed.
+ *   without an FX card draw as before, to the byte. The copied folder is the run's own, removed before the checks'
+ *   asserts (and an earlier crashed run's first).
  * - Runs: two FX cards of one batch's material in a run and a third with another ramp after them, each drawn as on its
  *   own; started with BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_fx_card_smoke_runs_verify) every continued
  *   draw is checked.
@@ -154,17 +161,19 @@ static void make_atlas(Image *image) {
     }
 }
 
-/* The ramp's texel (t, row): r 2 t + 3 row, g 255 - 2 t - row, b 60 + 10 row, a 255 - t. */
+/* The ramp's texel (t, row): r 4 t, g 68 and 188 by turns along t, b 40 and 220 by turns down the rows, a 255 - 2 t:
+   a ramp read half a texel or half a row off (u not on the texel centres, v not on the row's centre) is 60 or 90 levels
+   off in g or b, far past the comparisons' tolerance. */
 static void make_ramp(Image *image) {
     image->width = RAMP_WIDTH;
     image->height = RAMP_HEIGHT;
     for (uint32_t row = 0u; row < RAMP_HEIGHT; ++row) {
         for (uint32_t t = 0u; t < RAMP_WIDTH; ++t) {
             uint8_t *texel = &image->pixels[(row * RAMP_WIDTH + t) * 4u];
-            texel[0] = (uint8_t)(2u * t + 3u * row);
-            texel[1] = (uint8_t)(255u - 2u * t - row);
-            texel[2] = (uint8_t)(60u + 10u * row);
-            texel[3] = (uint8_t)(255u - t);
+            texel[0] = (uint8_t)(4u * t);
+            texel[1] = (uint8_t)((t & 1u) != 0u ? 188u : 68u);
+            texel[2] = (uint8_t)((row & 1u) != 0u ? 220u : 40u);
+            texel[3] = (uint8_t)(255u - 2u * t);
         }
     }
 }
@@ -245,6 +254,13 @@ static float post_dither(int px, int py, uint32_t height) {
     float n = 52.9829189f * d;
     n -= floorf(n);
     return (n - 0.5f) / 255.0f;
+}
+
+/* The sRGB value (0..1) of a linear light: production_post.frag.hlsl's linear_to_srgb, which level_linear inverts. */
+static float linear_srgb(float light) {
+    const float clamped = light < 0.0f ? 0.0f : (light > 1.0f ? 1.0f : light);
+    const float value = 1.055f * powf(clamped, 1.0f / 2.4f) - 0.055f;
+    return value > 0.0f ? value : 0.0f;
 }
 
 /* The linear light an 8-bit level stands for (the post's tone map is the identity, then sRGB and the dither). */
@@ -504,6 +520,9 @@ typedef struct Card {
     float uv_offset[2];
     float time;
     uint8_t flags2;
+    /* The card's place: x and y in world units (0: it fills the render). A shift of (1/64, -1/64) puts a pixel's centre
+       on the card's own centre, (0.5, 0.5). */
+    float shift[2];
 } Card;
 
 static Card card_default(void) {
@@ -685,8 +704,8 @@ static void add_card(Scene *scene, const SmokeWindow *smoke, const Card *card) {
     BTBHGPUSceneGeometryBatch batch = card_batch(smoke, card);
     const bool coloured = card->colour[0] != 0.0f || card->colour[1] != 0.0f || card->colour[2] != 0.0f ||
         card->colour[3] != 0.0f;
-    batch.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, coloured ? card->colour : NULL,
-        card->no_custom ? NULL : card->custom);
+    batch.first_instance = add_instance(scene, card->shift[0], card->shift[1], 0.0f, 1.0f,
+        coloured ? card->colour : NULL, card->no_custom ? NULL : card->custom);
     scene->batches[scene->batch_count++] = batch;
 }
 
@@ -757,8 +776,10 @@ static uint8_t *present(SmokeWindow *smoke, const Scene *scene, uint32_t frames,
 /* ------------------------------------------------------------------------------------------------- the CPU's card */
 
 /* The CPU's taps at pixel (px, py): the frames' sample and the noise g (the noise tap's when the card takes one,
-   *tapped); false where a tap is ambiguous. */
-static bool cpu_taps(const Card *card, int px, int py, bool lean, float sample[4], float *g, bool *tapped) {
+   *tapped); false where a tap is ambiguous in what is used (`every_channel`: the colour's too; otherwise the coverage
+   and the g the erosion takes) or the pixel is off the card. */
+static bool cpu_taps(const Card *card, int px, int py, bool lean, bool every_channel, float sample[4], float *g,
+    bool *tapped) {
     BTBHGPUSceneGeometryBatch batch;
     memset(&batch, 0, sizeof(batch));
     batch.surface_variant = BTBH_GPU_SCENE_SURFACE_FX_CARD;
@@ -771,13 +792,25 @@ static bool cpu_taps(const Card *card, int px, int py, bool lean, float sample[4
     batch.surface_time = card->time;
     const uint32_t columns = btbh_gpu_fx_card_columns(&batch);
     const uint32_t count = btbh_gpu_fx_card_frame_count(&batch);
-    const float uv[2] = { ((float)px + 0.5f) / (float)SIZE, ((float)py + 0.5f) / (float)SIZE };
+    /* (The pixel's world x is 2 (px + 0.5) / SIZE - 1 and y 1 - 2 (py + 0.5) / SIZE; the card's own u and v from them.) */
+    const float uv[2] = {
+        ((float)px + 0.5f) / (float)SIZE - 0.5f * card->shift[0],
+        ((float)py + 0.5f) / (float)SIZE + 0.5f * card->shift[1],
+    };
+    if (!(uv[0] > 0.0f && uv[0] < 1.0f && uv[1] > 0.0f && uv[1] < 1.0f)) {
+        return false;
+    }
+    BTBHGPUSceneFxUniforms uniforms;
+    btbh_gpu_fx_card_pack(&batch, RAMP_WIDTH, RAMP_HEIGHT, 0u, &uniforms);
+    const float w = btbh_gpu_fx_card_finite(card->custom[3]);
+    *tapped = !lean && (uniforms.noise[3] > 0.5f || w != 0.0f);
+    const uint32_t mask = every_channel ? 0xfu : (*tapped ? 0x8u : 0xau);
     const float tc[2] = { uv[0] * card->uv_scale[0] + card->uv_offset[0], uv[1] * card->uv_scale[1] + card->uv_offset[1] };
     const BTBHGPUFxCardFrames frames = btbh_gpu_fx_card_frames(card->custom[2], count, lean);
     uint32_t cell[2];
     btbh_gpu_fx_card_cell(frames.first, columns, cell);
     float at[2] = { tc[0] + (float)cell[0] * card->uv_scale[0], tc[1] + (float)cell[1] * card->uv_scale[1] };
-    if (!atlas_nearest(at, 0.02f, 0xfu, sample)) {
+    if (!atlas_nearest(at, 0.02f, mask, sample)) {
         return false;
     }
     if (!lean && frames.blend > 0.0f && count > 1u) {
@@ -785,7 +818,7 @@ static bool cpu_taps(const Card *card, int px, int py, bool lean, float sample[4
         at[0] = tc[0] + (float)cell[0] * card->uv_scale[0];
         at[1] = tc[1] + (float)cell[1] * card->uv_scale[1];
         float next[4];
-        if (!atlas_nearest(at, 0.02f, 0xfu, next)) {
+        if (!atlas_nearest(at, 0.02f, mask, next)) {
             return false;
         }
         for (int channel = 0; channel < 4; ++channel) {
@@ -793,10 +826,6 @@ static bool cpu_taps(const Card *card, int px, int py, bool lean, float sample[4
         }
     }
     *g = sample[1];
-    BTBHGPUSceneFxUniforms uniforms;
-    btbh_gpu_fx_card_pack(&batch, RAMP_WIDTH, RAMP_HEIGHT, 0u, &uniforms);
-    const float w = btbh_gpu_fx_card_finite(card->custom[3]);
-    *tapped = !lean && (uniforms.noise[3] > 0.5f || w != 0.0f);
     if (*tapped) {
         const float scroll[2] = { uniforms.noise[0], uniforms.noise[1] };
         float coordinate[2];
@@ -812,29 +841,27 @@ static bool cpu_taps(const Card *card, int px, int py, bool lean, float sample[4
 
 /* The CPU's FX card at pixel (px, py): false where its taps are ambiguous (left out); *kept false where it is
    discarded; else its linear light over the backdrop's (`back`, as measured) in `light`. The noise's change over a
-   pixel is the quad's (fine derivatives: the pixel's partners across x and y); *faint where the edge's fade leaves less
-   than half the card (a kept pixel that may look like the backdrop). */
-static bool cpu_card(const Card *card, int px, int py, bool lean, const float back[3], bool *kept, bool *faint,
-    float light[3]) {
+   pixel is the quad's (fine derivatives: the pixel's partners across x and y, which coarse ones equal where the noise
+   is linear across the quad); *faint where the edge's fade leaves less than half the card (a kept pixel that may look
+   like the backdrop). */
+static bool cpu_card(const Card *card, int px, int py, bool lean, bool every_channel, const float back[3], bool *kept,
+    bool *faint, float light[3]) {
     float sample[4];
     float g;
     bool tapped;
     *faint = false;
-    if (!cpu_taps(card, px, py, lean, sample, &g, &tapped)) {
+    if (!cpu_taps(card, px, py, lean, every_channel, sample, &g, &tapped)) {
         return false;
     }
-    float g_width = 0.0f;
-    if (tapped) {
-        float partner[4];
-        float g_x;
-        float g_y;
-        bool unused;
-        if (!cpu_taps(card, px ^ 1, py, lean, partner, &g_x, &unused) ||
-            !cpu_taps(card, px, py ^ 1, lean, partner, &g_y, &unused)) {
-            return false;
-        }
-        g_width = fabsf(g_x - g) + fabsf(g_y - g);
+    float partner[4];
+    float g_x;
+    float g_y;
+    bool unused;
+    if (!cpu_taps(card, px ^ 1, py, lean, false, partner, &g_x, &unused) ||
+        !cpu_taps(card, px, py ^ 1, lean, false, partner, &g_y, &unused)) {
+        return false;
     }
+    const float g_width = fabsf(g_x - g) + fabsf(g_y - g);
     const float colour[4] = {
         card->colour[3] != 0.0f ? card->colour[0] : 1.0f,
         card->colour[3] != 0.0f ? card->colour[1] : 1.0f,
@@ -844,14 +871,7 @@ static bool cpu_card(const Card *card, int px, int py, bool lean, const float ba
     const float coverage = sample[3] * colour[3];
     float edge;
     float band;
-    /* (The frame taps' noise is the same across each pixel quad: its change over a pixel is 0. The noise tap's isn't:
-       its pixels are only checked for whether they are kept.) */
-    float threshold = card->custom[0];
-    uint32_t threshold_bits;
-    memcpy(&threshold_bits, &threshold, sizeof(threshold_bits));
-    if ((threshold_bits & 0x7fffffffu) > 0x7f800000u) {
-        threshold = 0.0f;
-    }
+    const float threshold = btbh_gpu_fx_card_threshold(card->custom[0]);
     *kept = btbh_gpu_fx_card_erosion(g, threshold, g_width, card->parameters0[1], &edge, &band);
     if (!*kept) {
         return true;
@@ -903,12 +923,19 @@ typedef struct Comparison {
     uint32_t kept;
     uint32_t discarded;
     uint32_t wrong_discard;   /* discarded where the CPU keeps, or kept where it discards */
-    float largest;            /* the largest linear difference over the kept pixels, less 2 % of the light */
-    float largest_absolute;   /* the largest linear difference over the kept pixels */
+    uint32_t faint;           /* kept pixels the edge's fade leaves less than half of, compared */
+    float largest;            /* the largest difference over the kept pixels, in 8-bit sRGB levels */
 } Comparison;
 
-/* The picture against the CPU's card: each kept pixel's linear light within `tolerance` (plus 2 % of it), each discarded
-   pixel the backdrop's (`backdrop`, the backdrop alone) to the byte. colour false: only kept or discarded. */
+/* The colour comparisons' tolerance, in the picture's 8-bit sRGB levels, its dither taken out: the post rounds to half
+   a level; the GPU's bilinear filter weighs two texels in steps of 1/256, which on the ramp's 120-level steps in g is
+   up to half a level of the ramp, and more in the sRGB picture's dark end, where a linear step spans more levels (the
+   sRGB ramp's, decoded before the filter, most: measured 2.1 there, at most 1.0 elsewhere); the scene's half floats
+   keep 11 bits. Two and a half levels, where a ramp read half a texel or half a row off is 30 to 90 levels off. */
+#define LEVELS_TOLERANCE 2.5f
+
+/* The picture against the CPU's card: each kept pixel's colour within `tolerance` levels, each discarded pixel the
+   backdrop's (`backdrop`, the backdrop alone) to the byte. colour false: only kept or discarded. */
 static Comparison compare_card(const uint8_t *picture, const uint8_t *backdrop, const Card *card, bool lean,
     bool colour, float tolerance, const char *what) {
     Comparison result;
@@ -924,7 +951,7 @@ static Comparison compare_card(const uint8_t *picture, const uint8_t *backdrop, 
                 level_linear(backdrop[at + 1u], px, py, SIZE),
                 level_linear(backdrop[at + 2u], px, py, SIZE),
             };
-            if (!cpu_card(card, px, py, lean, back, &kept, &faint, light) || (kept && faint && !colour)) {
+            if (!cpu_card(card, px, py, lean, colour, back, &kept, &faint, light) || (kept && faint && !colour)) {
                 result.skipped += 1u;
                 continue;
             }
@@ -944,23 +971,26 @@ static Comparison compare_card(const uint8_t *picture, const uint8_t *backdrop, 
                 result.wrong_discard += same_as_backdrop ? 1u : 0u;
                 continue;
             }
+            result.faint += faint ? 1u : 0u;
             for (int channel = 0; channel < 3; ++channel) {
-                const float got = level_linear(picture[at + (size_t)channel], px, py, SIZE);
-                const float error = fabsf(got - light[channel]);
-                const float relative = error - 0.02f * light[channel];
-                result.largest = relative > result.largest ? relative : result.largest;
-                result.largest_absolute = error > result.largest_absolute ? error : result.largest_absolute;
-                if (relative > tolerance && result.largest == relative) {
-                    fprintf(stderr, "%s: pixel (%d, %d) channel %d: %.4f, the CPU's %.4f\n", what, px, py, channel,
-                        (double)got, (double)light[channel]);
+                const float got = (float)picture[at + (size_t)channel] / 255.0f - post_dither(px, py, SIZE);
+                const float error = fabsf(got - linear_srgb(light[channel])) * 255.0f;
+                if (error > tolerance && error > result.largest) {
+                    fprintf(stderr, "%s: pixel (%d, %d) channel %d: level %u, the CPU's light %.4f (%.2f levels off)\n",
+                        what, px, py, channel, (unsigned)picture[at + (size_t)channel], (double)light[channel],
+                        (double)error);
                 }
+                result.largest = error > result.largest ? error : result.largest;
             }
         }
     }
     printf("  %-48s %4u compared (%3u left out), %4u kept, %4u discarded, %u misplaced", what, result.compared,
         result.skipped, result.kept, result.discarded, result.wrong_discard);
     if (colour) {
-        printf(", the light at most %.4f off", (double)result.largest_absolute);
+        printf(", at most %.2f levels off", (double)result.largest);
+        if (result.faint > 0u) {
+            printf(" (%u faint)", result.faint);
+        }
     }
     printf("\n");
     assert(result.wrong_discard == 0u);
@@ -1020,9 +1050,25 @@ static void check_colour(SmokeWindow *smoke) {
         char name[64];
         (void)snprintf(name, sizeof(name), "colour-%u", (unsigned)index);
         uint8_t *picture = render_card(smoke, &card, name);
-        (void)compare_card(picture, cases[index].light ? light_back : back, &card, false, true, 0.012f,
+        (void)compare_card(picture, cases[index].light ? light_back : back, &card, false, true, LEVELS_TOLERANCE,
             cases[index].name);
         free(picture);
+    }
+    /* A row of +infinity is the last row, -infinity row 0, to the byte (taken flat: interpolated, either would be a NaN,
+       row 0). */
+    for (int sign = 0; sign < 2; ++sign) {
+        Card row_card = card_default();
+        row_card.custom[1] = sign == 0 ? 15.0f : 0.0f;
+        uint8_t *whole = render_card(smoke, &row_card, "row-whole");
+        row_card.custom[1] = sign == 0 ? INFINITY : -INFINITY;
+        uint8_t *infinite = render_card(smoke, &row_card, "row-infinite");
+        const uint32_t count = differing(whole, infinite, TEXELS);
+        printf("  a row of %sinfinity against row %s: %u pixels differ\n", sign == 0 ? "+" : "-", sign == 0 ? "15" : "0",
+            count);
+        assert(count == 0u);
+        checks += 1;
+        free(whole);
+        free(infinite);
     }
     /* A REPEAT ramp draws as the clamped one, to the byte (the renderer's own sampler: r 1 stays the hot end), with the
        band pushing r to 1. */
@@ -1069,21 +1115,47 @@ static void check_erosion(SmokeWindow *smoke) {
     /* t 0.5 (between the noise's levels 124 and 128): discarded exactly where the frame's noise is below it. */
     card.custom[0] = 127.5f / 255.0f;
     uint8_t *half = render_card(smoke, &card, "erosion-half");
-    const Comparison eroded = compare_card(half, back, &card, false, true, 0.012f, "t 0.5");
+    const Comparison eroded = compare_card(half, back, &card, false, true, LEVELS_TOLERANCE, "t 0.5");
     assert(eroded.discarded > 500u && eroded.kept > 500u);
     /* The band (width 0.25, gain 2.5): toward the ramp's hot end near the line, brighter. */
     card.parameters0[1] = 0.25f;
     card.parameters0[2] = 2.5f;
     card.custom[1] = 3.0f;
     uint8_t *band = render_card(smoke, &card, "erosion-band");
-    (void)compare_card(band, back, &card, false, true, 0.012f, "t 0.5 with a band 0.25 wide, gain 2.5");
-    /* t 1: nothing drawn. */
+    (void)compare_card(band, back, &card, false, true, LEVELS_TOLERANCE, "t 0.5 with a band 0.25 wide, gain 2.5");
+    /* t 1: nothing drawn; t +infinity as t 1 (taken flat, it reaches the fragment as it is: interpolated it would be a
+       NaN, and draw the card whole); t -infinity as no custom floats. */
     card.custom[0] = 1.0f;
     uint8_t *all = render_card(smoke, &card, "erosion-1");
     const uint32_t all_count = differing(all, back, TEXELS);
-    printf("  t 1: %u pixels differ from the backdrop alone\n", all_count);
-    assert(all_count == 0u);
+    card.custom[0] = INFINITY;
+    uint8_t *plus = render_card(smoke, &card, "erosion-plus-infinity");
+    const uint32_t plus_count = differing(plus, back, TEXELS);
+    Card unbanded = card_default();
+    unbanded.custom[0] = -INFINITY;
+    uint8_t *minus = render_card(smoke, &unbanded, "erosion-minus-infinity");
+    const uint32_t minus_count = differing(minus, none, TEXELS);
+    printf("  t 1 and t +infinity: %u and %u pixels differ from the backdrop alone; t -infinity: %u from no custom "
+        "floats\n", all_count, plus_count, minus_count);
+    assert(all_count == 0u && plus_count == 0u && minus_count == 0u);
     checks += 1;
+    free(plus);
+    free(minus);
+    /* The edge's fade over one pixel's change of the noise: one frame over the whole atlas (uv_scale 1, half a texel
+       in, so each pixel reads the centre of texel 2 px + 1), whose noise steps 4 levels from pixel to pixel across each
+       quad (8/255 a pixel by fwidth); at t 126/255 the pixels whose noise is 128/255 or 132/255 keep a quarter and three
+       quarters of the card, against the CPU's edge from the same quad's differences. A card drawn without the fade, or
+       with another fwidth, is far off on them. */
+    Card faded = card_default();
+    faded.uv_scale[0] = faded.uv_scale[1] = 1.0f;
+    faded.uv_offset[0] = faded.uv_offset[1] = 0.5f / (float)ATLAS;
+    faded.custom[0] = 126.0f / 255.0f;
+    faded.custom[1] = 5.0f;
+    uint8_t *edge = render_card(smoke, &faded, "erosion-edge");
+    const Comparison edges = compare_card(edge, back, &faded, false, true, LEVELS_TOLERANCE,
+        "the edge's fade, the noise changing inside each quad");
+    assert(edges.faint > 100u && edges.kept > 500u && edges.discarded > 500u);
+    free(edge);
     free(back);
     free(none);
     free(zero);
@@ -1127,7 +1199,7 @@ static void check_frames(SmokeWindow *smoke) {
         char name[64];
         (void)snprintf(name, sizeof(name), "frames-%u", (unsigned)index);
         uint8_t *picture = render_card(smoke, &card, name);
-        (void)compare_card(picture, back, &card, false, true, 0.012f, cases[index].name);
+        (void)compare_card(picture, back, &card, false, true, LEVELS_TOLERANCE, cases[index].name);
         free(picture);
     }
     /* A NaN z is frame 0, to the byte. */
@@ -1191,6 +1263,44 @@ static void check_noise(SmokeWindow *smoke) {
     printf("  two cards on one frame and threshold, w 0.25 and 0.7: %u pixels kept by one and not the other\n", apart);
     assert(apart > 500u);
     checks += 1;
+    /* The polar mapping's exact centre: the card shifted by (1/64, -1/64) so that pixel (32, 32)'s centre is the card's
+       (0.5, 0.5), where the angle is taken as 0 (atan2 has no value there; Metal's fast math gives none), half a texel
+       in so that the frame taps read texel centres; w 0.3 puts the centre's tap mid-block. Every pixel kept or
+       discarded where the CPU's says, and the centre pixel itself kept with the CPU's colour (its quad's top left: fine
+       and coarse derivatives agree there). */
+    {
+        Card centre = card_default();
+        centre.shift[0] = 1.0f / (float)SIZE;
+        centre.shift[1] = -1.0f / (float)SIZE;
+        centre.uv_offset[0] = centre.uv_offset[1] = 0.5f / (float)ATLAS;
+        centre.parameters1[2] = 1.0f;
+        centre.custom[0] = 0.1f;
+        centre.custom[1] = 2.0f;
+        centre.custom[3] = 0.3f;
+        uint8_t *picture = render_card(smoke, &centre, "polar-centre");
+        (void)compare_card(picture, back, &centre, false, false, 0.0f, "the polar mapping, a pixel on its centre");
+        bool kept = false;
+        bool faint = false;
+        float light[3];
+        const size_t at = ((size_t)32 * SIZE + 32u) * 4u;
+        const float centre_back[3] = {
+            level_linear(back[at + 0u], 32, 32, SIZE),
+            level_linear(back[at + 1u], 32, 32, SIZE),
+            level_linear(back[at + 2u], 32, 32, SIZE),
+        };
+        assert(cpu_card(&centre, 32, 32, false, true, centre_back, &kept, &faint, light) && kept);
+        float largest = 0.0f;
+        for (int channel = 0; channel < 3; ++channel) {
+            const float got = (float)picture[at + (size_t)channel] / 255.0f - post_dither(32, 32, SIZE);
+            const float error = fabsf(got - linear_srgb(light[channel])) * 255.0f;
+            largest = error > largest ? error : largest;
+        }
+        printf("  the polar mapping's centre pixel: (%u, %u, %u), %.2f levels from the CPU's\n", (unsigned)picture[at],
+            (unsigned)picture[at + 1u], (unsigned)picture[at + 2u], (double)largest);
+        assert(largest <= LEVELS_TOLERANCE);
+        checks += 1;
+        free(picture);
+    }
     /* The polar mapping's centre: no NaN there (each pixel round it the backdrop's or a card's colour, never black). */
     uint32_t black = 0u;
     for (int py = 28; py < 36; ++py) {
@@ -1225,7 +1335,7 @@ static void check_noise(SmokeWindow *smoke) {
     }
     /* (w 0 reads the frame's own noise, the CPU's reference without a tap.) */
     card.custom[3] = 0.0f;
-    (void)compare_card(w0, back, &card, false, true, 0.012f, "w 0: the frame's own noise (no noise tap)");
+    (void)compare_card(w0, back, &card, false, true, LEVELS_TOLERANCE, "w 0: the frame's own noise (no noise tap)");
     free(w0);
     free(back);
 }
@@ -1577,11 +1687,12 @@ static void check_temporal(BTBHGPUDevice *device, uint8_t upscale) {
 static void check_lean(SmokeWindow *smoke) {
     puts("the lean cut (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS, into a target):");
     uint8_t *back = backdrop_alone(smoke, 0.3f, "lean-backdrop");
-    /* Its own reference: z 1.4 (frame 1, no blend), the scroll, the polar mapping and w ignored (the frame's noise). */
+    /* Its own reference: z 1.6 (frame 2, rounded: floor would take frame 1; no blend), the scroll, the polar mapping and w
+       ignored (the frame's noise). */
     Card card = card_default();
     card.custom[0] = 127.5f / 255.0f;
     card.custom[1] = 2.0f;
-    card.custom[2] = 1.4f;
+    card.custom[2] = 1.6f;
     card.custom[3] = 0.7f;
     card.parameters1[0] = 0.25f;
     card.parameters1[2] = 1.0f;
@@ -1592,7 +1703,7 @@ static void check_lean(SmokeWindow *smoke) {
     build(&scene, smoke, &card);
     scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_LEAN_FX_CARDS;
     uint8_t *lean = render(smoke, &scene, "lean");
-    (void)compare_card(lean, back, &card, true, true, 0.012f, "the lean reference (frame 1, the frame's noise)");
+    (void)compare_card(lean, back, &card, true, true, LEVELS_TOLERANCE, "the lean reference (z 1.6 as frame 2, the frame's noise)");
     /* BTBH_GPU_SCENE_LEAN_FX=1 without the bit draws as with it; "0" with it as without. */
     scene.post.flags = 0u;
     uint8_t *full = render(smoke, &scene, "lean-full");
@@ -1648,8 +1759,9 @@ static void check_lean(SmokeWindow *smoke) {
 
 /* ------------------------------------------------------------------------------------------------- beside an FX card */
 
-/* A batch without the variant (the white fast unlit card, in the left half) draws the same with an FX card in the right
-   half or not, and with the post bit or not. */
+/* A batch without the variant (the white fast unlit card with an emission, in the left half, drawn after the FX card)
+   draws the same with an FX card in the right half or not, and with the post bit or not: a ramp left in the fast
+   unlit list's entry 1 (the emission's) would show on it. */
 static void check_unchanged(SmokeWindow *smoke) {
     puts("a batch without the variant:");
     static Scene scene;
@@ -1658,8 +1770,11 @@ static void check_unchanged(SmokeWindow *smoke) {
         Card plain = twin(true, BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA, 1u);
         scene_begin(&scene, 0.3f, -0.5f, smoke);
         BTBHGPUSceneGeometryBatch batch = card_batch(smoke, &plain);
+        batch.emission_red = 255u;
+        batch.emission_green = 128u;
+        batch.emission_blue = 32u;
+        batch.emission_energy = 0.25f;
         batch.first_instance = add_instance(&scene, -0.5f, 0.0f, 0.0f, 0.5f, NULL, NULL);
-        scene.batches[scene.batch_count++] = batch;
         if (which >= 1) {
             Card fx = card_default();
             fx.custom[0] = 0.3f;
@@ -1668,6 +1783,7 @@ static void check_unchanged(SmokeWindow *smoke) {
             fx_batch.first_instance = add_instance(&scene, 0.5f, 0.0f, 0.0f, 0.5f, NULL, custom);
             scene.batches[scene.batch_count++] = fx_batch;
         }
+        scene.batches[scene.batch_count++] = batch;
         if (which == 2) {
             scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_LEAN_FX_CARDS;
         }
@@ -1933,7 +2049,9 @@ static bool remove_folder(const char *path, uint32_t *removed) {
 
 /* A shader folder without the FX files (shaders from before 0.28.0): the FX card's render fails, naming
    production_model_unlit_fx.frag; a frame without one draws as with the full folder, to the byte. The folder is the
-   run's own (its runs mode and a tick in its name) and removed after. */
+   run's own (its runs mode and a tick in its name): it is removed before the checks' asserts, and an earlier run's of
+   the same mode that a crash left behind (older than ten minutes, so that a run of the mode still going keeps its own)
+   first, as the soft fade smoke's. */
 static void check_missing(BTBHGPUDevice *device) {
     puts("a shader directory without the FX files:");
     static ShaderCopy copy;
@@ -1942,6 +2060,32 @@ static void check_missing(BTBHGPUDevice *device) {
     const char *mode = runs == NULL || runs[0] == '\0' ? "plain" : (strcmp(runs, "verify") == 0 ? "verify" : "runs");
     char parent[1100];
     (void)snprintf(parent, sizeof(parent), "%s/..", BTBH_GPU_SMOKE_SHADER_DIR);
+    char stale_pattern[128];
+    (void)snprintf(stale_pattern, sizeof(stale_pattern), "btbh_fx_card_smoke_shaders_%s_*", mode);
+    int stale_count = 0;
+    char **stale = SDL_GlobDirectory(parent, stale_pattern, 0, &stale_count);
+    SDL_Time now = 0;
+    const bool have_now = SDL_GetCurrentTime(&now);
+    if (stale != NULL) {
+        for (int index = 0; index < stale_count; ++index) {
+            char stale_path[1400];
+            (void)snprintf(stale_path, sizeof(stale_path), "%s/%s", parent, stale[index]);
+            if (strchr(stale[index], '/') != NULL || strchr(stale[index], '\\') != NULL) {
+                continue;
+            }
+            SDL_PathInfo info;
+            if (!have_now || !SDL_GetPathInfo(stale_path, &info) ||
+                now - info.modify_time < (SDL_Time)SDL_SECONDS_TO_NS(600)) {
+                printf("  left alone (not older than ten minutes, maybe a run still going): %s\n", stale[index]);
+                continue;
+            }
+            uint32_t stale_removed = 0u;
+            const bool stale_gone = remove_folder(stale_path, &stale_removed);
+            printf("  an earlier run's folder %s: %s (%u files)\n", stale_gone ? "removed" : "partly removed",
+                stale[index], stale_removed);
+        }
+        SDL_free(stale);
+    }
     (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
     const int to_length = snprintf(copy.to, sizeof(copy.to), "%s/btbh_fx_card_smoke_shaders_%s_%llx", parent, mode,
         (unsigned long long)SDL_GetPerformanceCounter());
@@ -1956,31 +2100,32 @@ static void check_missing(BTBHGPUDevice *device) {
     Card plain = twin(true, BTBH_GPU_SCENE_BLEND_PREMULTIPLIED_ALPHA, 1u);
     build(&scene, &smoke, &plain);
     BTBHGPUSceneReport report;
-    assert(render_with(&smoke, &old, &scene, &report) == BTBH_GPU_OK);
+    const bool old_drawn = render_with(&smoke, &old, &scene, &report) == BTBH_GPU_OK;
     uint8_t *old_plain = read_texture(smoke.window, smoke.target);
-    assert(render_with(&smoke, &shaders, &scene, &report) == BTBH_GPU_OK);
+    const bool new_drawn = render_with(&smoke, &shaders, &scene, &report) == BTBH_GPU_OK;
     uint8_t *new_plain = read_texture(smoke.window, smoke.target);
     const uint32_t count = differing(old_plain, new_plain, TEXELS);
-    printf("  a frame without an FX card from the copied folder against the full one: %u pixels differ\n", count);
-    assert(count == 0u);
-    checks += 1;
     Card card = card_default();
     build(&scene, &smoke, &card);
     const BTBHGPUResult result = render_with(&smoke, &old, &scene, &report);
-    printf("  the FX card: %s\n", report.message);
-    assert(result == BTBH_GPU_INVALID_ARGUMENT);
-    assert(strstr(report.message, "An FX card's fragment shader, production_model_unlit_fx.frag") != NULL);
-    assert(strstr(report.message, "is missing") != NULL);
-    checks += 1;
     free(old_plain);
     free(new_plain);
     close_window(&smoke);
+    /* (The copies go, and their folder, whatever is in it, before an assert below can stop the run.) */
     uint32_t removed = 0u;
     if (remove_folder(copy.to, &removed)) {
         printf("  the %u copies and their folder removed\n", removed);
     } else {
         printf("  %u of the %u copies removed; the rest left behind (above)\n", removed, copy.copied);
     }
+    printf("  a frame without an FX card from the copied folder against the full one: %u pixels differ\n", count);
+    assert(old_drawn && new_drawn && count == 0u);
+    checks += 1;
+    printf("  the FX card: %s\n", report.message);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT);
+    assert(strstr(report.message, "An FX card's fragment shader, production_model_unlit_fx.frag") != NULL);
+    assert(strstr(report.message, "is missing") != NULL);
+    checks += 1;
 }
 
 /* ------------------------------------------------------------------------------------------------- runs */

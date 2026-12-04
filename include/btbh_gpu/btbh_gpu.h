@@ -775,10 +775,12 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      *   theirs. The blend takes them as the fast unlit shader's output: straight alpha (ALPHA; ADDITIVE with
      *   transparency) as they are, premultiplied (PREMULTIPLIED_ALPHA; ADDITIVE without transparency) the colour times
      *   the alpha, MULTIPLIED the colour toward white by the alpha.
-     * - The instance's custom floats: x the erosion threshold t (0 or less: none; 1 or more: nothing drawn; a NaN 0),
-     *   y the ramp's row (clamped to the ramp's rows; between two whole rows it blends them; a NaN 0), z the frame and
-     *   its blend (taken to the nearest 1/4096; the whole part the frame, the fraction the share of the next one, both
-     *   wrapped to the frame count; a NaN or an infinity 0; keep it below 4,096 by wrapping it), w the noise's offset
+     * - The instance's custom floats (taken flat: the same at every vertex): x the erosion threshold t (0 or less:
+     *   none; 1 or more: nothing drawn; a NaN as 0, +infinity as 1 or more, -infinity as 0 or less), y the ramp's row
+     *   (clamped to the ramp's rows; between two whole rows it blends them; a NaN row 0, +infinity the last row,
+     *   -infinity row 0), z the frame and its blend (taken to the nearest 1/4096; the whole part the frame, the
+     *   fraction the share of the next one, both wrapped to the frame count; a NaN or an infinity 0; keep it below
+     *   4,096 by wrapping it), w the noise's offset
      *   (0: none; otherwise the noise tap reads g moved by (w, frac(1.618 w)) texture widths, so that cards at one
      *   threshold and frame erode apart; a NaN or an infinity 0; (0, 1] gives every offset).
      * - Erosion (t above 0): a fragment whose noise is below t is discarded; above it the card fades in over one
@@ -805,7 +807,8 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      * BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT nor BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (they read the custom
      * floats) nor BTBH_GPU_SCENE_BATCH_PARTICLE_SHADOW, and the parameters above in range: otherwise the present (and
      * the prewarm) fails with BTBH_GPU_INVALID_ARGUMENT, naming the batch and the field ("GPU scene batch N:
-     * surface_variant FX_CARD: ..."). Static, skinned and lifted cards, billboards and flat cards, dug cards, stencils
+     * surface_variant FX_CARD: ..."; an array or a heightfield in orm_texture with the slots' own message, "GPU scene
+     * batch N: orm_texture: ..."). Static, skinned and lifted cards, billboards and flat cards, dug cards, stencils
      * and every depth compare draw as on the fast unlit shader.
      * Honoured as on the fast unlit shader: BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE, _IN_VOLUMES, _BEFORE_VOLUMES,
      * reactive_mode (FSR 3's and the phone TAAU's reactive mask from the final alpha), alpha_cutoff (taken on the

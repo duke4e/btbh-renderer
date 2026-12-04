@@ -196,11 +196,25 @@ static inline float btbh_gpu_fx_card_finite(float value) {
     return (bits & 0x7fffffffu) >= 0x7f800000u ? 0.0f : value;
 }
 
-/* btbh_fx_card_not_nan: a NaN 0, every other value kept. */
-static inline float btbh_gpu_fx_card_not_nan(float value) {
+/* btbh_fx_card_threshold: custom x, the erosion threshold: a NaN 0, +infinity 1 (nothing drawn), -infinity 0 (none),
+   every other value kept. */
+static inline float btbh_gpu_fx_card_threshold(float value) {
     uint32_t bits;
     (void)memcpy(&bits, &value, sizeof(bits));
-    return (bits & 0x7fffffffu) > 0x7f800000u ? 0.0f : value;
+    if (bits == 0x7f800000u) {
+        return 1.0f;
+    }
+    return (bits & 0x7fffffffu) >= 0x7f800000u ? 0.0f : value;
+}
+
+/* btbh_fx_card_row: custom y, the ramp's row, clamped to 0..last: a NaN row 0, +infinity the last row, -infinity
+   row 0. */
+static inline float btbh_gpu_fx_card_row(float value, float last) {
+    uint32_t bits;
+    (void)memcpy(&bits, &value, sizeof(bits));
+    float row = bits == 0x7f800000u ? last : ((bits & 0x7fffffffu) >= 0x7f800000u ? 0.0f : value);
+    row = row < 0.0f ? 0.0f : (row > last ? last : row);
+    return row;
 }
 
 /* The frames a z picks out of `count`: the first, the second (first + 1, the count's last into 0) and the second's
@@ -233,13 +247,12 @@ static inline void btbh_gpu_fx_card_cell(uint32_t frame, uint32_t columns, uint3
 }
 
 /* The ramp's coordinate for r and a row, on a W x H ramp: u on the texel centres ((r (W - 1) + 0.5) / W), v the row's
-   centre, the row clamped to 0..H - 1 (a NaN 0). */
+   centre, the row as btbh_gpu_fx_card_row takes it. */
 static inline void btbh_gpu_fx_card_ramp_coordinate(float r, float row, uint32_t width, uint32_t height,
     float coordinate[2]) {
     const float w = (float)width;
     const float h = (float)height;
-    float clamped = btbh_gpu_fx_card_not_nan(row);
-    clamped = clamped < 0.0f ? 0.0f : (clamped > h - 1.0f ? h - 1.0f : clamped);
+    const float clamped = btbh_gpu_fx_card_row(row, h - 1.0f);
     coordinate[0] = r * ((w - 1.0f) / w) + 0.5f / w;
     coordinate[1] = (clamped + 0.5f) * (1.0f / h);
 }

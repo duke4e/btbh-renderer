@@ -27,11 +27,20 @@ float btbh_fx_card_finite(float value)
     return asfloat((bits & 0x7fffffffu) >= 0x7f800000u ? 0u : bits);
 }
 
-// A float whose bits are a NaN made 0, every other value kept (custom y: an infinity is clamped to the ramp's rows).
-float btbh_fx_card_not_nan(float value)
+// Custom x, the erosion threshold: a NaN 0 (none), +infinity 1 (nothing drawn), -infinity 0 (none), every other value
+// kept. On the bits, as above. (The custom floats reach the FX files flat, so an infinity arrives as it was set.)
+float btbh_fx_card_threshold(float value)
 {
     const uint bits = asuint(value);
-    return asfloat((bits & 0x7fffffffu) > 0x7f800000u ? 0u : bits);
+    return bits == 0x7f800000u ? 1.0f : asfloat((bits & 0x7fffffffu) >= 0x7f800000u ? 0u : bits);
+}
+
+// Custom y, the ramp's row, clamped to 0..last: a NaN row 0, +infinity the last row, -infinity row 0. On the bits.
+float btbh_fx_card_row(float value, float last)
+{
+    const uint bits = asuint(value);
+    const float row = bits == 0x7f800000u ? last : asfloat((bits & 0x7fffffffu) >= 0x7f800000u ? 0u : bits);
+    return clamp(row, 0.0f, last);
 }
 
 // Frame k's cell in the grid: column k mod c, row k / c (k and c whole numbers below 4097, exact in floats).
@@ -71,8 +80,8 @@ void btbh_fx_card_polar(inout float2 coordinate, inout float2 gradient_x, inout 
 // One fragment of the card: its colour and alpha in the form the fast unlit shader's output takes for the blend
 // (straight, premultiplied, or toward white), or a discard where it is cut (alpha_cutoff on the coverage, the dig
 // mask) or eroded. frame_coordinate: frame 0's coordinate (the vertex shader's uv * uv_scale + uv_offset). colour: the
-// vertex's, the instance's and the material's colours. custom: the instance's floats (x the erosion threshold, its NaN
-// made 0 by the vertex shader; y the ramp's row; z the frame and its blend; w the noise's offset).
+// vertex's, the instance's and the material's colours. custom: the instance's floats, flat (x the erosion threshold; y
+// the ramp's row; z the frame and its blend; w the noise's offset).
 float4 btbh_fx_card_colour(
     Texture2D<float4> card_texture,
     SamplerState card_sampler,
@@ -90,9 +99,9 @@ float4 btbh_fx_card_colour(
     bool dug
 )
 {
-    // 1. The frames: z taken to the nearest 1/4096, so that a constant interpolated across the card is exact (a NaN
-    // or an infinity 0; beyond +-2^24, where every float is whole, at that bound), its whole part the frame (wrapped to
-    // the count), its fraction the share of the next one (the count's last frame blends into frame 0).
+    // 1. The frames: z taken to the nearest 1/4096, the steps the CPU's copy takes too (a NaN or an infinity 0; beyond
+    // +-2^24, where every float is whole, at that bound), its whole part the frame (wrapped to the count), its fraction
+    // the share of the next one (the count's last frame blends into frame 0).
     const float columns = grid.x;
     const float count = grid.y;
     const float z = clamp(btbh_fx_card_finite(custom.z), -16777216.0f, 16777216.0f);
@@ -109,7 +118,14 @@ float4 btbh_fx_card_colour(
     // them explicitly.)
     const float2 derivative_x = ddx(frame_coordinate);
     const float2 derivative_y = ddy(frame_coordinate);
-    float4 sample = card_texture.Sample(card_sampler, frame_coordinate + btbh_fx_card_cell(first, columns) * cell.xy);
+    // (Each frame tap with the frame coordinate's own derivatives: the cell's offset, a constant across the instance,
+    // never reaches the mip.)
+    float4 sample = card_texture.SampleGrad(
+        card_sampler,
+        frame_coordinate + btbh_fx_card_cell(first, columns) * cell.xy,
+        derivative_x,
+        derivative_y
+    );
 #if BTBH_FX_LEAN
     // (The lean cut: the noise from that frame; no scroll, no polar mapping, no custom w.)
     const float g = sample.g;
@@ -159,7 +175,7 @@ float4 btbh_fx_card_colour(
     // 5. Erosion (a threshold above 0): below it, or at a threshold of 1 or more, discarded; above it the card fades in
     // over one pixel's change of the noise (its edge), and within the band's width of it walks toward the ramp's hot
     // end with the band's gain.
-    const float threshold = custom.x;
+    const float threshold = btbh_fx_card_threshold(custom.x);
     float edge = 1.0f;
     float band = 0.0f;
     if (threshold > 0.0f)
@@ -174,7 +190,7 @@ float4 btbh_fx_card_colour(
     // 6. The ramp, one tap at mip 0: u on the texel centres (0 and 1 the first and last texels exactly), v the row's
     // centre (a fractional row blends two palettes).
     const float r = lerp(sample.r, 1.0f, band);
-    const float row = clamp(btbh_fx_card_not_nan(custom.y), 0.0f, ramp.w);
+    const float row = btbh_fx_card_row(custom.y, ramp.w);
     const float4 ramp_colour = ramp_texture.SampleLevel(
         ramp_sampler,
         float2(r * ramp.x + ramp.y, (row + 0.5f) * ramp.z),

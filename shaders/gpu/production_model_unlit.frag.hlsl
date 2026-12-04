@@ -132,7 +132,13 @@ struct FragmentInput
     [[vk::location(1)]] float2 texture_coordinate : TEXCOORD1;
     [[vk::location(2)]] float3 world_position : TEXCOORD2;
     // BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (since 0.11.0): custom x, the instance's light.
+#if BTBH_FX
+    // (RFC 0026: an FX card's custom floats, the instance's and the same at every vertex, taken flat: an infinity
+    // reaches the fragment as it is, where interpolation would make it a NaN.)
+    [[vk::location(5)]] nointerpolation float4 instance_custom : TEXCOORD5;
+#else
     [[vk::location(5)]] float4 instance_custom : TEXCOORD5;
+#endif
     [[vk::location(9)]] float4 motion_clip_xy : TEXCOORD9;
     [[vk::location(10)]] float2 motion_clip_w : TEXCOORD10;
 };
