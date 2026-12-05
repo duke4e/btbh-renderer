@@ -1676,7 +1676,8 @@ enum {
      *   keeps counting the opaque, transparent and refraction passes' meshes), and its encode in
      *   cpu_geometry_encode_milliseconds (and each view report's). With BTBH_GPU_COST_LOG=1, only on frames that drew a
      *   prepass: a split frame gives its GPU time as prepass_ms, a frame's line prepass_tris= and prepass_draws=, a
-     *   pass frame's line (BTBH_GPU_COST_PASSES=1) prepass_ms= (less the floor, as its steps), prepass_tris= and
+     *   pass frame's line (BTBH_GPU_COST_PASSES=1) prepass_ms= (less the floor, as its steps; since 0.29.0 n/a, as a
+     *   step's, when its piece came back under the floor instead of a number below 0), prepass_tris= and
      *   prepass_draws=, and a model's line (BTBH_GPU_COST_MODEL) prepass_ktris= at its end when the prepass drew it
      *   (its rank still counts the main, shadow and cascade-source triangles).
      * - btbh_gpu_window_scene_prewarm (and _prewarm_views, _prewarm_render_to_target and its _view form) makes, for a
