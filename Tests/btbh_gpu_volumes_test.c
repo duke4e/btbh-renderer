@@ -2015,7 +2015,8 @@ static void check_anchor(void) {
         /* (Review 1's N1) A large anchor_height over the flat heightfield still spans a step in float (the span
            widens by a ten-thousandth of it): the plane's point within float's precision there, not the point's own
            x, z. */
-        const float anchors[3] = {1.0e4f, -3.0e4f, 1.0e5f};
+        /* (Past 32,768, where float's step, 0.0039, is wider than the lift's 2 mm span without the widening.) */
+        const float anchors[3] = {-5.0e4f, 5.0e4f, 1.0e5f};
         for (uint32_t which = 0u; which < 3u; ++which) {
             BTBHVolumeFieldUniforms high = lifted;
             high.misc[1] = anchors[which];

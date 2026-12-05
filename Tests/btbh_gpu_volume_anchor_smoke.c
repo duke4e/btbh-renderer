@@ -15,13 +15,16 @@
  *   first's search). Every ANALYTIC pixel against btbh_volume_analytic_anchored and every MEDIUM froxel's extinction
  *   against the anchored read, a thousandth of the values outside 1 % + 2e-3 at most (69 and 36 here). A march of one
  *   step, without refinement, taking the last crossing or none fails it (118,933, 56,542, 98,857 and 531,255 outliers
- *   of 567,042 at ANALYTIC on this PC).
+ *   of 567,042 at ANALYTIC on this PC). And (review 2) the march itself against an independent one of 2,000 fine
+ *   steps: at least 99 % of the sampled rays' anchored points within 1 cm of the first crossing (99.2 and 99.3 %; a
+ *   last-crossing fault in both the shader and the C copy gives 85 %).
  * - The sight edge: at ANALYTIC (per pixel), MEDIUM and MEDIUM with the global medium's own cap (the froxel pass's
  *   global-cap anchor variant), each column's crossing of the fog's half (half its optical depth at ANALYTIC, half its
  *   transmittance in the grid) on both levels against the CPU's projection of the line z = -2 on that level: within a
  *   quarter pixel at ANALYTIC, half a froxel (3.4 px) in the grid. The same fields read on the plane y = 0 put level
  *   0's edge where the anchor does (to a twentieth of a pixel) and level 2's 3 units nearer the camera (55 px), where
- *   the CPU puts it, within a pixel.
+ *   the CPU puts it, within the same tolerances (columns with no contrast, by the ramp, have no edge and are
+ *   skipped).
  * - Two views (btbh_gpu_window_scene_present_views, two cameras split down the middle, one over each level): each
  *   half's edge against its own camera's projection, at ANALYTIC and MEDIUM.
  * - ANALYTIC: every pixel against btbh_volume_analytic_anchored (the heightfield read as the GPU does, the surface hit
@@ -691,11 +694,14 @@ typedef struct EdgeStats {
    (the picture over the opaque picture, T) crosses its half, against the row where `camera` sees the line z = EDGE_Z
    on that level. by_depth: half the optical depth -ln T (exact per pixel at ANALYTIC, the field's value crossing 0.5 on
    the texel boundary); otherwise half the transmittance between its plateaus (the grid's trilinear read of T, half way
-   between the two froxels either side of the edge). The crossing taken is the one nearest the expected row. */
+   between the two froxels either side of the edge). The crossing taken is the one nearest the expected row, moved by
+   `shift` px (where the plane puts level 2's edge). A column with no contrast (its fog and clear less than half the
+   larger apart: by the ramp, where no rows near the edge lie on the flat part) has no edge and is skipped (review 2:
+   three such columns took a noise crossing 54 px off). */
 static EdgeStats edge_stats(const float *opaque, const float *picture, const SmokeCamera *camera, float level,
-    uint32_t x0, uint32_t x1, bool by_depth) {
+    float shift, uint32_t x0, uint32_t x1, bool by_depth) {
     EdgeStats stats = {0u, 0.0f, 0.0f};
-    const float expected = project_row(camera, level, EDGE_Z);
+    const float expected = project_row(camera, level, EDGE_Z) + shift;
     double sum = 0.0;
     for (uint32_t x = x0; x < x1; ++x) {
         /* The column's rows on the level's flat part (a margin from the ramp and the rectangle's edges). */
@@ -719,7 +725,7 @@ static EdgeStats edge_stats(const float *opaque, const float *picture, const Smo
         }
         const int row = (int)floorf(expected);
         if (row < 30 || row + 30 >= (int)HEIGHT || !on_level[row - 30] || !on_level[row + 30] ||
-            fog == INFINITY || clear == -INFINITY) {
+            fog == INFINITY || clear == -INFINITY || fabsf(fog - clear) < 0.5f * fmaxf(fabsf(fog), fabsf(clear))) {
             continue;
         }
         const float half = 0.5f * (fog + clear);
@@ -773,30 +779,28 @@ static void check_edges(SmokeWindow *smoke, uint8_t quality, bool cap, float tol
         assert(btbh_gpu_window_scene_volume_passes(smoke->window) > 0u);
     }
     const bool by_depth = quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
-    const EdgeStats lifted0 = edge_stats(opaque, pictures[1], &camera, 0.0f, 0u, WIDTH, by_depth);
-    const EdgeStats lifted2 = edge_stats(opaque, pictures[1], &camera, LEVEL, 0u, WIDTH, by_depth);
-    const EdgeStats plane0 = edge_stats(opaque, pictures[0], &camera, 0.0f, 0u, WIDTH, by_depth);
-    const EdgeStats plane2 = edge_stats(opaque, pictures[0], &camera, LEVEL, 0u, WIDTH, by_depth);
-    printf("%s: the sight edge on the heightfield: level 0 %u columns, worst %.2f px (mean %+.2f); level 2 %u columns, "
-           "worst %.2f px (mean %+.2f); on the plane y = 0: level 0 worst %.2f px (mean %+.2f), level 2 mean %+.2f px "
-           "(toward the camera)\n", name, lifted0.columns, (double)lifted0.worst, (double)lifted0.mean,
-        lifted2.columns, (double)lifted2.worst, (double)lifted2.mean, (double)plane0.worst, (double)plane0.mean,
-        (double)plane2.mean);
-    assert(lifted0.columns > 150u && lifted2.columns > 150u && plane0.columns > 150u);
-    assert(lifted0.worst <= tolerance && lifted2.worst <= tolerance);
-    /* (The plane is right on level 0 and wrong on level 2, where the CPU puts it: at the ground point whose ray from
-       the eye reaches y = 0 at z = EDGE_Z, nearer the camera by (c.z - EDGE_Z) LEVEL / c.y, 3 units here, lower on
-       the screen.) */
-    assert(plane0.worst <= tolerance);
+    /* (Where the CPU puts the plane's edge on level 2: the ground point whose ray from the eye reaches y = 0 at
+       z = EDGE_Z, nearer the camera by (c.z - EDGE_Z) LEVEL / c.y, 3 units here, lower on the screen: on the same rays
+       as level 0's edge.) */
     const float plane_z = camera.position[2] + (EDGE_Z - camera.position[2]) * (camera.position[1] - LEVEL) /
         camera.position[1];
     const float plane_shift = project_row(&camera, LEVEL, plane_z) - project_row(&camera, LEVEL, EDGE_Z);
-    printf("%s: on the plane the CPU puts level 2's edge %.2f units nearer the camera, %.2f px lower: measured %+.2f "
-           "px\n", name, (double)(plane_z - EDGE_Z), (double)plane_shift, (double)plane2.mean);
-    /* (The plane's level-2 edge is the test's own check that it measures what it should: within a pixel (measured
-       0.6 px at ANALYTIC), or the grid's tolerance. On level 0 the plane and the anchor read the same: their edges
-       agree to a twentieth of a pixel.) */
-    assert(plane2.columns > 150u && fabsf(plane2.mean - plane_shift) <= fmaxf(tolerance, 1.0f));
+    const EdgeStats lifted0 = edge_stats(opaque, pictures[1], &camera, 0.0f, 0.0f, 0u, WIDTH, by_depth);
+    const EdgeStats lifted2 = edge_stats(opaque, pictures[1], &camera, LEVEL, 0.0f, 0u, WIDTH, by_depth);
+    const EdgeStats plane0 = edge_stats(opaque, pictures[0], &camera, 0.0f, 0.0f, 0u, WIDTH, by_depth);
+    const EdgeStats plane2 = edge_stats(opaque, pictures[0], &camera, LEVEL, plane_shift, 0u, WIDTH, by_depth);
+    printf("%s: the sight edge on the heightfield: level 0 %u columns, worst %.2f px (mean %+.2f); level 2 %u columns, "
+           "worst %.2f px (mean %+.2f); on the plane y = 0: level 0 worst %.2f px (mean %+.2f); level 2 %u columns, "
+           "worst %.2f px from where the CPU puts it (%.2f units nearer the camera, %.2f px lower)\n", name,
+        lifted0.columns, (double)lifted0.worst, (double)lifted0.mean, lifted2.columns, (double)lifted2.worst,
+        (double)lifted2.mean, (double)plane0.worst, (double)plane0.mean, plane2.columns, (double)plane2.worst,
+        (double)(plane_z - EDGE_Z), (double)plane_shift);
+    assert(lifted0.columns > 150u && lifted2.columns > 150u && plane0.columns > 150u && plane2.columns > 150u);
+    assert(lifted0.worst <= tolerance && lifted2.worst <= tolerance);
+    /* (The plane is right on level 0 and wrong on level 2, each where the CPU puts it, as exactly as the anchor's (the
+       plane's own place on level 2 is the test's check that it measures what it should). On level 0 the plane and
+       the anchor read the same: their edges agree to a twentieth of a pixel.) */
+    assert(plane0.worst <= tolerance && plane2.worst <= tolerance);
     assert(fabsf(lifted0.mean - plane0.mean) <= 0.05f);
     free(opaque);
     free(pictures[0]);
@@ -826,8 +830,8 @@ static void check_views(SmokeWindow *smoke, uint8_t quality, float tolerance, co
     const SmokeCamera left = camera_at(-4.0f);
     const SmokeCamera right = camera_at(4.0f);
     /* (A few columns' margin from the split.) */
-    const EdgeStats view0 = edge_stats(opaque, picture, &left, 0.0f, 0u, WIDTH / 2u - 2u, by_depth);
-    const EdgeStats view1 = edge_stats(opaque, picture, &right, LEVEL, WIDTH / 2u + 2u, WIDTH, by_depth);
+    const EdgeStats view0 = edge_stats(opaque, picture, &left, 0.0f, 0.0f, 0u, WIDTH / 2u - 2u, by_depth);
+    const EdgeStats view1 = edge_stats(opaque, picture, &right, LEVEL, 0.0f, WIDTH / 2u + 2u, WIDTH, by_depth);
     printf("%s, two views: view 0 (level 0) %u columns, worst %.2f px; view 1 (level 2) %u columns, worst %.2f px\n",
         name, view0.columns, (double)view0.worst, view1.columns, (double)view1.worst);
     assert(view0.columns > 150u && view1.columns > 150u);
@@ -1153,23 +1157,43 @@ static bool flat_hit(const SmokeCamera *camera, float x, float y, float point[3]
     return true;
 }
 
-/* How often the ray from c through p crosses the surface y = anchor + h downward, by fine steps (2 cm along y). */
-static uint32_t ridge_crossings(float anchor, const float c[3], const float p[3]) {
+/* The ridge's lowest and highest held height (the fine march's span). */
+static void ridge_span(float *low, float *high) {
+    *low = ridge_held[0];
+    *high = ridge_held[0];
+    for (uint32_t index = 1u; index < RIDGE_COLUMNS * RIDGE_ROWS; ++index) {
+        *low = fminf(*low, ridge_held[index]);
+        *high = fmaxf(*high, ridge_held[index]);
+    }
+}
+
+/* Review 2's independent check: the ray from c through p marched over the surface's heights (anchor plus low..high)
+   in 2,000 even steps (about 2 mm of height here, against the search's 16 and 4), with no false position: how often it
+   crosses the surface downward, and in *first the t of its first crossing (the last step's line; -1: none). */
+static uint32_t ridge_fine(float anchor, float low, float high, const float c[3], const float p[3], float *first) {
     const float d[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
     const float u_scale = 1.0f / ((float)RIDGE_COLUMNS * RIDGE_STEP);
     const float v_scale = 1.0f / ((float)RIDGE_ROWS * RIDGE_STEP);
-    const uint32_t steps = (uint32_t)(fabsf(d[1]) / 0.02f) + 1u;
+    const float t0 = fmaxf((anchor + high - c[1]) / d[1], 0.0f);
+    const float t1 = (anchor + low - c[1]) / d[1];
+    *first = -1.0f;
     uint32_t crossings = 0u;
-    bool above = true;
-    for (uint32_t step = 0u; step <= steps; ++step) {
-        const float t = (float)step / (float)steps;
+    float previous = 0.0f;
+    for (uint32_t step = 0u; step <= 2000u; ++step) {
+        const float t = t0 + (t1 - t0) * ((float)step / 2000.0f);
         const float x = c[0] + d[0] * t;
         const float z = c[2] + d[2] * t;
         const float h = anchor + ridge_height_read(NULL, (x - X0) * u_scale + 0.5f / (float)RIDGE_COLUMNS,
             (z - Z0) * v_scale + 0.5f / (float)RIDGE_ROWS);
-        const bool now_above = c[1] + d[1] * t > h;
-        crossings += above && !now_above ? 1u : 0u;
-        above = now_above;
+        const float above = c[1] + d[1] * t - h;
+        if (step > 0u && previous > 0.0f && above <= 0.0f) {
+            crossings += 1u;
+            if (*first < 0.0f) {
+                const float step_t = (t1 - t0) / 2000.0f;
+                *first = t - step_t + step_t * previous / (previous - above);
+            }
+        }
+        previous = above;
     }
     return crossings;
 }
@@ -1202,6 +1226,11 @@ static void check_ridge_analytic(SmokeWindow *smoke, BTBHGPUTexture *field_textu
     uint32_t pixels = 0u;
     uint32_t sampled = 0u;
     uint32_t multiple = 0u;
+    uint32_t within_cm[2] = {0u, 0u};
+    uint32_t crossed[2] = {0u, 0u};
+    float low = 0.0f;
+    float high = 0.0f;
+    ridge_span(&low, &high);
     uint32_t far_from_ground = 0u;
     double worst = 0.0;
     for (uint32_t y = 0u; y < HEIGHT; ++y) {
@@ -1228,11 +1257,24 @@ static void check_ridge_analytic(SmokeWindow *smoke, BTBHGPUTexture *field_textu
                read point more than half a unit from the pixel's own.) */
             if ((x & 1u) == 0u && (y & 1u) == 0u) {
                 sampled += 1u;
-                multiple += ridge_crossings(RIDGE_ANCHOR0, camera.position, point) > 1u ? 1u : 0u;
-                float xz[2];
-                btbh_volume_anchor_field_point(&analytic->fields[0], &block, ridge_height_read, NULL, camera.position,
-                    point, xz);
-                far_from_ground += fabsf(xz[0] - point[0]) + fabsf(xz[1] - point[2]) > 0.5f ? 1u : 0u;
+                for (uint32_t field = 0u; field < 2u; ++field) {
+                    float first = -1.0f;
+                    const uint32_t crossings = ridge_fine(analytic->fields[field].misc[1], low, high, camera.position,
+                        point, &first);
+                    multiple += field == 0u && crossings > 1u ? 1u : 0u;
+                    float xz[2];
+                    btbh_volume_anchor_field_point(&analytic->fields[field], &block, ridge_height_read, NULL,
+                        camera.position, point, xz);
+                    if (field == 0u) {
+                        far_from_ground += fabsf(xz[0] - point[0]) + fabsf(xz[1] - point[2]) > 0.5f ? 1u : 0u;
+                    }
+                    if (first >= 0.0f) {
+                        const float fx = camera.position[0] + (point[0] - camera.position[0]) * first;
+                        const float fz = camera.position[2] + (point[2] - camera.position[2]) * first;
+                        within_cm[field] += hypotf(xz[0] - fx, xz[1] - fz) <= 0.01f ? 1u : 0u;
+                        crossed[field] += 1u;
+                    }
+                }
             }
         }
     }
@@ -1242,6 +1284,15 @@ static void check_ridge_analytic(SmokeWindow *smoke, BTBHGPUTexture *field_textu
     /* (Every ray is read away from its ground point; thousands cross a ridge twice or more. Outliers: a thousandth of
        the values, as the volumes smoke allows (rays grazing a crest, where the GPU's and the CPU's filtering may part
        on whether the ray touches it); the controls' broken marches give far more.) */
+    /* (Review 2: the reference's search is the shader's own, line for line, so the comparison above can't see a fault
+       both share. The fine march is independent: at least 99 % of the sampled rays' anchored points lie within 1 cm
+       of its first crossing, for each field's anchor height (99.2 % measured by review 2 at 0.5 mm steps; the rest
+       are crests thinner than one of the 16 steps, the documented limit). A last-crossing fault in both copies puts
+       the 15 % of rays that cross more than once out.) */
+    printf("ridge, the march against 2,000 fine steps: field 0's anchored point within 1 cm of the first crossing on "
+           "%u of %u rays, field 1's on %u of %u\n", within_cm[0], crossed[0], within_cm[1], crossed[1]);
+    assert(crossed[0] > sampled * 9u / 10u && crossed[1] > sampled * 9u / 10u);
+    assert(within_cm[0] * 100u >= crossed[0] * 99u && within_cm[1] * 100u >= crossed[1] * 99u);
     assert(pixels > 150000u && far_from_ground == sampled && multiple > 1000u);
     assert(outliers <= compared / 1000u);
     free(opaque);

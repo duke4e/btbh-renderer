@@ -78,7 +78,7 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
   it the log names the anchor variant); a shader directory without either variant fails a frame that needs it, naming
   it.
 - **The volumes test:** the C search against fine steps, 2 µm (two levels, 200 rays) and 6 µm (a three-level envelope,
-  400 rays), the plane's point from a flat heightfield within 1 µm (and at `anchor_height` 1e4, -3e4 and 1e5), the
+  400 rays), the plane's point from a flat heightfield within 1 µm (and at `anchor_height` -5e4, 5e4 and 1e5), the
   refusal of the bit without `ALONG_VIEW`.
 - **Review 1** (an independent review: no blocker; one should-fix, five nits, all fixed):
   - **S1, the smoke couldn't tell a broken march from a right one** (its rays all met flat ground drawn as the
@@ -93,12 +93,26 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
     measured), half a froxel in the grid (3.4 px; 1.77-2.84 measured); level 0's edge on the anchor and on the plane
     agree to a twentieth of a pixel.
   - **N1:** the search's span also widens by a ten-thousandth of `anchor_height`, so a flat heightfield at any height
-    keeps a span in float (it read the point's own x, z at about 1e4 before).
-  - **N2-N5:** the anchor meets a lifted ground at its vertices and flat cells, not everywhere (the header, the RFC);
+    keeps a span in float. Before it, the search lost its span from about 32,768 up (float's step there, 0.0039, past
+    the 2 mm span) and read the point's own x, z; the volumes test's cases, -5e4, 5e4 and 1e5, all lie past it.
+  - **N2-N5:** the anchor meets a lifted ground at its vertices and planar cells, not everywhere (the header, the RFC);
     ADOPT's prewarm line (CHIMERA calls no prewarm); `BY_HEIGHT`'s comment names `ANCHOR_LIFT`; the anchor variants'
     CMake regex escapes its dot as its neighbours do (`\\.`).
   - **After the fixes:** `check.ps1` 80/80; identity, plain and runs verified, 421 images each, 0 px different, 0
     run-verify mismatches; the 384 existing shader files still 0.28.0's bytes.
+- **Review 2** (a delta review of review 1's fixes: no blocker; two should-fixes in the tests, two nits, all fixed):
+  - **The C reference marches as the shader does**, so a fault in both would pass. The ridge now also checks the march
+    against an independent one of 2,000 fine steps with no false position: field 0's anchored point lies within 1 cm
+    of the first crossing on 46,848 of 47,211 sampled rays, field 1's on 46,901 (at least 99 % asserted; the rest pass
+    over a crest thinner than a step). A last-crossing fault put in both the shader and the C copy passes the
+    per-pixel check (4 outliers) and fails this one (40,273 and 40,331 of 47,211); both files restored byte for byte
+    after.
+  - **The plane's 0.58 px on level 2 was the measurement's:** three columns by the ramp have no contrast and took a
+    noise crossing 54 px off. Columns with less than half their plateau's contrast are skipped; the plane's level-2
+    edge is now measured per column where the CPU puts it and asserted as the rest: 0.16 px at `ANALYTIC`, 2.91 in
+    the grid.
+  - **The N1 cases** are -5e4, 5e4 and 1e5 (the old code lost its span from 32,768 up); "planar cell" for "flat
+    cell".
 - **Identity** against the 0.28.0 build's images (`btbh-wt-0280-base`), the four modes (plain, shared meshes, no runs,
   runs verified) and the same four through `present_views`: 421 images each, 0 px different, every DIFFERS list
   empty, 0 run-verify mismatches.

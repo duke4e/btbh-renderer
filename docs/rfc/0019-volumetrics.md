@@ -1960,13 +1960,15 @@ and its collar down to the plane), on the field texture's own lattice. It is sta
   - 16 even steps over the span find the first one under the surface; 4 Illinois false-position steps refine the
     crossing within it; the last bracket's line gives t. That is 21 bilinear reads of the RGBA16F heightfield, the
     lift's own sampling (clamped edges). A ground drawn with the same lift meets the surface at its vertices and
-    wherever a lifted cell is flat; between vertices the lifted mesh is linear and the surface bilinear, so on a curved
-    cell they part by the bilinear's bulge (CHIMERA's sheet is a metre a vertex, its cells nearly planar).
+    wherever a lifted cell is planar; between vertices the lifted mesh is linear and the surface bilinear, so on a
+    curved cell they part by the bilinear's bulge (CHIMERA's sheet is a metre a vertex, its cells nearly planar).
   - Two fields with the same `anchor_height` share one search (CHIMERA's two do).
   - On CHIMERA's sheet, never steeper than its lines of sight (0.55 against 0.9), a ray's height over the surface falls
     monotonically: one crossing, which the steps can't step over. The C copy lands within 6 µm of fine steps (the
     volumes test, a three-level envelope seen from 30 m up); the smoke's sight edge lies within 0.1 px of the CPU's
-    projection at `ANALYTIC`.
+    projection at `ANALYTIC`. Over the smoke's two steep ridges (15 % of the rays cross the surface more than once)
+    99.2 % of the rays' points lie within 1 cm of a 2,000-step march's first crossing; the rest pass over a crest
+    thinner than a step.
   - On a general heightfield a feature thinner than a step (a sixteenth of the span along the ray) can be stepped over,
     and a later crossing is taken.
 - **Off the heightfield, and without one:**

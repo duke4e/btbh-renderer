@@ -5229,7 +5229,7 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
    lifted batch takes it: the surface is y = anchor_height + height_scale * h(u, v) + height_offset, h read bilinearly
    from the heightfield (btbh_gpu_window_heightfield_create) with clamped edges at u = x * world_to_uv[0] +
    world_to_uv[2], v = z * world_to_uv[1] + world_to_uv[3]. With the lift a host draws its ground with, the surface
-   meets that ground at the lifted vertices and wherever a lifted cell is flat; between vertices the lifted mesh is
+   meets that ground at the lifted vertices and wherever a lifted cell is planar; between vertices the lifted mesh is
    linear and the surface bilinear. The struct is copied at the call and the heightfield borrowed
    (btbh_gpu_texture_destroy of it clears the anchor); the setting stays until the next call, for every scene present
    and prewarm, with or without volumes set. NULL, or a heightfield NULL, clears it.
