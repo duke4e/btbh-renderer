@@ -5315,7 +5315,8 @@ BTBHGPUResult btbh_gpu_window_scene_set_volume_anchor(
 typedef struct BTBHGPUSceneVolumeChurn {
     /* Turns, finite. Octave k (0 the coarsest) turns its lattice (k + 1) times a turn, so the noise at phase n + x is the
        noise at x for any whole n, and at a whole phase its lattice is the lattice without a churn, to the bit (the
-       frame, drawn by the churn variants, matches the frame without a churn to the byte with Vulkan; on Metal see
+       frame, drawn by the churn variants, matched the frame without a churn to the byte as measured with Vulkan on one
+       driver, an RTX 3070 Ti's: it depends on how the driver's compiler contracts the arithmetic; see
        btbh_gpu_window_scene_set_volume_churn, Identity). The host moves it
        (its clock times a rate, about a quarter turn in the time its drift takes to cross a feature) and keeps it small:
        wrapping it at whole numbers (fract) changes nothing on screen, and past about 8,000 turns float's step is
@@ -5356,9 +5357,9 @@ typedef struct BTBHGPUSceneVolumeChurn {
      present or prewarm that would run a missing variant fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
    - Identity: a frame that runs the churn variants where nothing churns (a whole phase, a flat anchor at 0 under
      ANCHOR_SLAB) is the frame without them to the byte where the shader compiler contracts the variant's arithmetic as
-     the base pass's: measured with Vulkan (SPIR-V, an RTX 3070 Ti). The metallibs are compiled without
-     -fno-fast-math, so on Metal it is unverified: there such a frame may differ from the base pass's in the last
-     bits.
+     the base pass's: measured with Vulkan on one driver (SPIR-V, an RTX 3070 Ti's); another driver may contract it
+     otherwise. The metallibs are compiled without -fno-fast-math, so on Metal it is unverified: there such a frame
+     may differ from the base pass's in the last bits.
    - Every view takes the one phase.
    - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the churn it had: a NULL window, a phase that isn't finite, a bit
      of fields above 1, flags, reserved16 or a reserved word not 0. report may be NULL; otherwise only its result and

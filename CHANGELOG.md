@@ -204,6 +204,37 @@ An independent review: three findings in the slab and the smoke, and the docs; a
   compiled without `-fno-fast-math`); Checks and Cost say what runs at release time and wasn't run here.
 - **After the fixes:** `check.ps1` 82/82, 133 shaders, the 393 existing outputs byte for byte the parent build's.
 
+#### Delta review
+
+A review of review 1's fixes: all four closed; two minor items, both fixed.
+- **The off-map check couldn't see a per-axis fault.** Each edge terrain was level along the other axis, so a shader
+  that zeroed both slopes past either edge, or read the half texel in u for v's and in v for u's, passed it. The edge
+  terrains now slope along both axes: 0.25 a unit along x and 0.05 along z over 193 x 33 samples, and 0.1 along z and
+  0.1 along x over 25 x 257 (so that the half texels in u and in v part by 0.3 to 0.6 units at the edges). Every
+  `BY_HEIGHT` froxel of `MEDIUM`'s grid is checked against the smoke's own per-axis lift (level across an edge past it,
+  its slope along the edge kept), not against a level slab, and so is every `ANALYTIC` pixel along the view (without
+  `BY_HEIGHT`, and with it over a ground inside the slab), each counted past the edges, within a unit inside them and
+  elsewhere; a centimetre about every edge is skipped (the GPU's u and v and the smoke's x and z may round to either
+  side there):
+
+  | Edge terrain | Grid: in the slab past the edges, within a unit, elsewhere (froxels compared) | Mismatches beyond a face | `ANALYTIC` pixels: past, within a unit, elsewhere | Outliers |
+  | --- | --- | --- | --- | --- |
+  | along x | 3,935, 858, 14,644 (248,532) | 0 (4 by a face) | 21,492, 7,536, 201,236, three grounds | 0 (worst 0.12 of the tolerance) |
+  | along z | 2,223, 249, 14,707 (248,532) | 0 (9 by a face) | 49,250, 3,198, 177,748, two grounds (read at y = -10) | 0 (worst 0.10) |
+
+  The computed controls: past the edges the edge texels' slope across them would have put 3,911 and 2,221 of the
+  froxels out, both slopes zeroed 3,341 and 764. **By experiment** (the shader changed, the smoke's two off-map asserts
+  disabled to see every number, both files restored after and their hashes checked): zeroing both slopes past either
+  edge gives 3,341 hard mismatches past the x edges (and 21 and 269 more) and 764 past the z edge (142, 4,013), and at
+  `ANALYTIC` 20,218 and 21,491 outlier values past the x edges; the half texels swapped give 28, 234 and 38 hard
+  mismatches along x and 46, 150 and 323 along z, and 3,980, 834 and 1,885 outlier values within a unit inside the x
+  edges. Either fails the check. (The level-slab comparison of review 1 is replaced by this one.)
+- **The header overclaimed Vulkan:** whole-phase identity is "measured with Vulkan on one driver, an RTX 3070 Ti's"
+  (it depends on how the driver's compiler contracts the arithmetic), in the churn struct's comment and the Identity
+  bullet.
+- **After the fixes:** `check.ps1` 82/82, 133 shaders, the 393 existing outputs byte for byte the parent build's
+  (no shader changed); `swift build` complete.
+
 #### ADOPT (Be The Bullet Hell v2)
 
 1. Guard it with `BTBH_GPU_SCENE_HAS_VOLUME_CHURN` and `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR_SLAB`, and a switch of your
