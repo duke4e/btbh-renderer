@@ -39,16 +39,22 @@ files compile to the parent's bytes. Design and decisions: RFC 0018, "Phase 2: s
     comes from their screen derivatives, which follow the surface. A strip follows it the same way, its own rise kept.
     The lift rides in the source block's reserved words; the heightfield is the vertex stage's one sampler.
   - **Its bounds** (the views' frustums and halves) are raised and widened by the lowest and highest lift under it.
-  - **Its fold clamp** takes the lifted surface's projection, slope included, at about 30 points where the shape is
-    steep (a ring's band, a disc, a strip), so the band never folds.
+  - **Its fold clamp** (as revised after review 1, below) is one strength for the source in a view, the least of the
+    plane's (as without the flag, at the lifted height) and, wherever the slope makes the surface thinner on screen,
+    every heightfield cell and every grid triangle under the shape's band: no fold on the lift's surface at the
+    heightfield's resolution nor on the grid's triangles, within the clamp's margin; the plane's to the bit on level
+    ground. Not covered: a seam where the push's direction turns between grid triangles on a crease, ground folded over
+    on screen, and the cells of a shape wider than 64 samples each way (Known).
   - FSR 3's reactive mask, the split line's fade, the sum's clamp, the report and the debug view are unchanged: lifted
     sources draw into the same field.
   - A frame that draws a source on uneven ground needs `production_distortion_lift.vert` beside the post vertex shader;
     a prewarm with `BTBH_GPU_SCENE_POST_DISTORTION` while a lift is set makes its pipeline. Either fails naming the file
     when it is missing; frames whose lifted sources all lie on level ground don't need it.
 - **The CPU reference** (`btbh_gpu_distortion.h`): `btbh_distortion_lift_of`, `_lift_at`, `_footprint`,
-  `_lift_survey`, `_lift_place`, `_lift_scales`, `_lift_clamp_points`, `btbh_distortion_pack_lifted`, and for the tests
-  `btbh_distortion_lift_local_at` and `_lift_field_at` (each texel's ray met with the lift's own bilinear surface).
+  `_lift_survey`, `_lift_place`, `_lift_scales`, `_lift_clamp_points`, `btbh_distortion_pack_lifted` with the clamp's
+  `_projection`, `_lift_in_band`, `_lift_local_xz`, `_clamp_take`, `_lift_cells` and `_lift_triangles` (review 1), and
+  for the tests `btbh_distortion_lift_local_at` and `_lift_field_at` (each texel's ray met with the lift's own bilinear
+  surface).
 - **`btbh_gpu_distortion_lift_smoke`** (and its `_runs_verify` run), in `check.ps1` and `check.sh` with the GPU smokes.
 
 #### Changed
@@ -69,9 +75,10 @@ files compile to the parent's bytes. Design and decisions: RFC 0018, "Phase 2: s
    plain quad raised on the CPU, which also makes a flat lift exact.
 4. **No lift: drawn as without the flag** (not refused): the lift is a window setting a host may set after its sources,
    and refusing the present would drop a frame for an effect. `LIFT` without `FLAT` is refused.
-5. **The fold clamp on the surface:** it never folds, and a ring weakens where the ground falls away from the camera
-   about as steeply as the camera looks down (to nothing seen edge-on, as a flat shape's does). The plane's clamp would
-   keep the strength and fold there (the CPU test shows it).
+5. **The fold clamp on the surface:** one strength for the source, so a steep place dims the whole shape, to nothing
+   where the ground under its band turns edge-on to the camera (a slope as steep as the line of sight). The plane's
+   clamp would keep the strength and fold there (the CPU test shows it); a clamp per place would need a fragment
+   variant (later, if a play-test asks).
 
 #### Checks
 
@@ -115,6 +122,46 @@ On this PC (Windows, Vulkan, RTX 3070 Ti):
 - **`swift build`** (against this build's libraries): complete, no warnings.
 - Not run: macOS, Linux, a Steam Deck, v2 itself; no timed bench.
 
+#### Review 1 (an independent review of `c617dae7`)
+
+Four findings, all fixed; the reviewer's probes (`probe.c`, `fold.c`, `fold2.c`) reused.
+- **The clamp missed narrow steep ground** (medium-low): its 30 points let a feature between them, or a symmetric
+  crest where the central difference reads 0, go unseen. Under the CPU test's 45 degree camera, a ring of radius 4 and
+  width 1 at strength 5000 folded over a smooth ridge (sigma 0.3, 1.6 steep) between the points (lowest Jacobians
+  -0.53 to -1.15) and over a tent 0.5 wide even on a point (-0.70, -0.82). The clamp now takes every heightfield cell
+  under the band (bounds over each cell's slopes) and every grid triangle under it, besides the points. Lowest
+  Jacobian over every render pixel on the lift's own surface, the clamp against the first commit's: the ridge at
+  -78.75 degrees 0.310 at 0.781 px (-0.626 at 1.856 px); at -56.25 and 11.25 degrees its far flank is past edge-on, so
+  0 px (-1.153, -0.528); the wall 0.5 wide at -78.75 and -90 degrees 0.923 and 0.185 (-0.696, -0.816); the bank 1 wide
+  0.278 and 0.064 (-0.498, -0.452). `btbh_gpu_distortion_test` asserts each: positive with the clamp, negative with the
+  first.
+- **The strength popped between the paths** (low): on the same level ground the grid's clamp was 2-8 % stronger than
+  the plane's (at 1080 lines 16.87 against 16.03 px for radius 2.2 and width 1.4; 13.77 against 12.80 for 5 and 1.5).
+  The lifted clamp now takes the plane's points too and its other places only where the slope thins them, so on level
+  ground it is the plane's to the bit: the review's probe 16.033 = 16.033, 9.667 = 9.667, 8.228 = 8.228, 12.799 =
+  12.799 px; the test, four sizes under its own camera, 18.051, 11.199, 8.968, 15.122 px on both; the smoke's ring on
+  the grid over level ground 3.5700 px on both.
+- **The culled lifted ring passed without lifted bounds** (low): its PUSH ring's lifted centre lay behind the camera,
+  which culls it anyway. The test and the smoke's street half now use HAZE rings (no centre test), and the test adds
+  negative controls: with the bounds not lifted (a survey of 0 to 0) the ring out of view is drawn, and the sunk ring
+  lifted into view is culled.
+- **Gaps** (low), now covered:
+  - a negative `height_scale` (heights negated): the survey and record to the bit on the CPU, the GPU's field to the
+    bit;
+  - a negative `world_to_uv` scale (the field mirrored along x): the lift within 3.6e-7 and the same clamp on the CPU,
+    the GPU's field within 0.00024 px (1 texel of 14,400 differs);
+  - a ring across the heightfield's edge: the lift past it the edge column's to the bit, the survey's lowest the
+    edge's (-0.325, not the rise carried on), no fold (0.196); on the GPU 0 of 1,271 covered texels past the tolerance;
+  - a camera yawed 35 degrees: no fold (0.217); on the GPU 0 of 1,091 texels past the tolerance, the controls far off.
+- **The vertex shader didn't change:** every shader file is `c617dae7`'s (and the 393 existing ones the parent's).
+- **After the fixes** (the smoke's field against the CPU's, peak, largest error, texels past the tolerance): the ring
+  on the rise 3.26 px, 0.026, 0 of 1,406; over the ridge 1.84, 0.153, 1 of 836; with chroma 2.61, 0.190, 1 of 1,051;
+  past the clamp 2.77, 0.162, 0 of 913; the haze 2.90, 0.004, 0 of 720; the level strip 1.15, 0.126, 1 of 729; the
+  rising strip 0.69, 0.082, 0 of 593 (the smoke's least peak now 0.5 px); the ring and disc 5.99, 0.331, 0 of 1,501;
+  every frame 0 pixels past 4 levels. Runs verified: 50 run draws, 0 mismatches. `check.ps1` 83/83 (the CPU test now
+  7.0 s, 1.6 before); identity in plain mode against the parent's images again 1,105 of 1,107 at 0 px (the SSR half
+  smoke's two FSR 3 frames as before); the 393 existing shader files still the parent's; `swift build` complete.
+
 #### Known
 
 - **The grid is linear across each triangle:** a band follows a crest that is sharper than a cell (a 16th of the
@@ -122,7 +169,14 @@ On this PC (Windows, Vulkan, RTX 3070 Ti):
   cells) is finer than the grid for rings up to 16 cells across.
 - **No depth test,** as without the lift: where the ground hides part of a shape on screen (a ridge before a valley),
   every layer draws.
-- **On ground falling away as steeply as the view** a ring is clamped weaker (Decisions, 5).
+- **The clamp is one strength a source and view:** a steep place dims the whole shape, and where the ground under the
+  band turns edge-on to the camera it draws nothing (Decisions, 5). Against the first commit's clamp the smoke's rings
+  on uneven ground are 0-36 % weaker (a ring on the rise 4.27 to 3.26 px, the level strip 1.80 to 1.15).
+- **What the clamp doesn't cover:** the push's direction is a grid triangle's (the GPU's derivatives), so where the
+  ground creases between triangles the field has a seam; ground folded over on screen (a crest hiding part of the
+  band) draws its hidden part too, unclamped where it meets the crest; a shape wider than 64 samples each way (past
+  4,096 cells) is clamped by the grid's triangles and 30 steep points only, so a feature narrower than a grid cell can
+  fold under it; each cell and triangle is taken at its middle (the perspective within it).
 - **The cost is estimated, not measured** (RFC 0018 phase 2, "Cost"): no timed bench was run.
 - **Run only on Windows (Vulkan, RTX 3070 Ti).**
 

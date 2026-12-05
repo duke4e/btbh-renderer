@@ -1027,11 +1027,331 @@ static inline uint32_t btbh_distortion_lift_clamp_points(const BTBHGPUSceneDisto
     return count;
 }
 
+/* A record's quad in its plane, as production_distortion.vert and _lift.vert lay it: low and high corners. */
+static inline void btbh_distortion_quad(const BTBHDistortionRecord *record, float low[2], float high[2]) {
+    const uint32_t shape = (uint32_t)(record->kind + 0.5f) % 3u;
+    const float extent = shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING
+        ? record->radius + 0.5f * record->span
+        : record->radius;
+    low[0] = -extent;
+    low[1] = -extent;
+    high[0] = (shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP ? record->span : 0.0f) + extent;
+    high[1] = extent;
+}
+
+/* The projection at a world point of two world directions (btbh_distortion_plane_scales's): its largest singular
+   value a (render pixels a unit) and its signed determinant (a * b, b the smallest, its sign the orientation on
+   screen). False behind the camera. */
+static inline bool btbh_distortion_projection(
+    const float m[16],
+    const float point[3],
+    const float axis_u[3],
+    const float axis_v[3],
+    uint32_t render_width,
+    uint32_t render_height,
+    float *a,
+    float *det
+) {
+    float clip[4];
+    float du[4];
+    float dv[4];
+    for (int row = 0; row < 4; ++row) {
+        clip[row] = m[0 * 4 + row] * point[0] + m[1 * 4 + row] * point[1] + m[2 * 4 + row] * point[2] +
+            m[3 * 4 + row];
+        du[row] = m[0 * 4 + row] * axis_u[0] + m[1 * 4 + row] * axis_u[1] + m[2 * 4 + row] * axis_u[2];
+        dv[row] = m[0 * 4 + row] * axis_v[0] + m[1 * 4 + row] * axis_v[1] + m[2 * 4 + row] * axis_v[2];
+    }
+    if (!(clip[3] > 1.0e-6f)) {
+        return false;
+    }
+    const float w2 = clip[3] * clip[3];
+    const float sx = 0.5f * (float)render_width / w2;
+    const float sy = 0.5f * (float)render_height / w2;
+    const float ux = (du[0] * clip[3] - clip[0] * du[3]) * sx;
+    const float uy = (du[1] * clip[3] - clip[1] * du[3]) * sy;
+    const float vx = (dv[0] * clip[3] - clip[0] * dv[3]) * sx;
+    const float vy = (dv[1] * clip[3] - clip[1] * dv[3]) * sy;
+    const float p = ux * ux + uy * uy;
+    const float q = vx * vx + vy * vy;
+    const float c = ux * vx + uy * vy;
+    const float spread = sqrtf((p - q) * (p - q) + 4.0f * c * c);
+    *a = sqrtf(0.5f * (p + q + spread));
+    *det = ux * vy - uy * vx;
+    return true;
+}
+
+/* A point of a shape's plane (local u, v) against its support, the band where its profile has a slope (a ring's
+   radius -+ width / 2, a disc's or a strip's radius): whether a region `reach` round it (local units) meets the
+   band. */
+static inline bool btbh_distortion_lift_in_band(const BTBHDistortionRecord *record, float u, float v, float reach) {
+    const uint32_t shape = (uint32_t)(record->kind + 0.5f) % 3u;
+    float q = u;
+    if (shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP) {
+        q -= u < 0.0f ? 0.0f : (u > record->span ? record->span : u);
+    }
+    const float r = sqrtf(q * q + v * v);
+    const float inner = shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING
+        ? fmaxf(record->radius - 0.5f * record->span, 0.0f)
+        : 0.0f;
+    const float outer = shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING
+        ? record->radius + 0.5f * record->span
+        : record->radius;
+    return r - reach < outer && r + reach > inner;
+}
+
+/* A world point's local coordinates in a FLAT shape's plane (its axes' x and z; false where they are parallel
+   there). */
+static inline bool btbh_distortion_lift_local_xz(const BTBHDistortionRecord *record, float x, float z, float local[2]) {
+    const float det = record->axis_u[0] * record->axis_v[2] - record->axis_v[0] * record->axis_u[2];
+    if (fabsf(det) < 1.0e-12f) {
+        return false;
+    }
+    const float dx = x - record->origin[0];
+    const float dz = z - record->origin[2];
+    local[0] = (dx * record->axis_v[2] - record->axis_v[0] * dz) / det;
+    local[1] = (record->axis_u[0] * dz - dx * record->axis_u[2]) / det;
+    return true;
+}
+
+/* Takes a place's projection on the lifted surface (a, |determinant|) into the clamp's least b (thinnest) and least
+   b^2 / a (tangential), each where it is thinner than the same place's projection untilted (a_flat, magnitude_flat).
+   The untilted plane's thinness is the plane's points' to take (btbh_distortion_pack's rule, which the lifted pack
+   takes too), so a place the slope makes no thinner adds nothing, and level ground keeps the plane's clamp to the bit.
+   (A hundred-thousandth spares the float's rounding.) */
+static inline void btbh_distortion_clamp_take(float a, float magnitude, float a_flat, float magnitude_flat,
+    float *thinnest, float *tangential) {
+    if (!(a > 0.0f)) {
+        /* (A projection collapsed to a point: nothing may displace.) */
+        *thinnest = 0.0f;
+        *tangential = 0.0f;
+        return;
+    }
+    const float b = magnitude / a;
+    const float t = b * b / a;
+    const float b_flat = a_flat > 0.0f ? magnitude_flat / a_flat : INFINITY;
+    const float t_flat = a_flat > 0.0f ? b_flat * b_flat / a_flat : INFINITY;
+    if (b < b_flat * (1.0f - 1.0e-5f) && b < *thinnest) {
+        *thinnest = b;
+    }
+    if (t < t_flat * (1.0f - 1.0e-5f) && t < *tangential) {
+        *tangential = t;
+    }
+}
+
+/* The most heightfield cells btbh_distortion_lift_cells takes under one shape's footprint; past it the cells are not
+   taken (the grid's triangles and the steep points still are). */
+#define BTBH_DISTORTION_LIFT_CELL_LIMIT 4096
+
+/* The clamp over the heightfield's cells where a source drawn on the grid has its band (btbh_distortion_lift_in_band),
+   on the lift's own bilinear surface (the samples as halves). In a cell the surface's gradient (along x and z) lies in
+   the box its four corners' one-sided differences span; over that box the projection's determinant is affine and its
+   largest singular value convex, so |det| is least and a greatest at the box's corners: b >= least |det| / greatest a,
+   b^2 / a >= least |det|^2 / greatest a^3, and 0 where the determinant changes sign (the surface seen edge-on). Each
+   cell is taken at its middle, raised by the lift there; past the heightfield's edge (where it carries on, clamped) a
+   cell has no slope across the edge. False (nothing taken) past BTBH_DISTORTION_LIFT_CELL_LIMIT cells. */
+static inline bool btbh_distortion_lift_cells(
+    const BTBHGPUSceneDistortionSource *source,
+    const BTBHDistortionRecord *record,
+    const BTBHDistortionLift *lift,
+    const float m[16],
+    uint32_t render_width,
+    uint32_t render_height,
+    float *thinnest,
+    float *tangential
+) {
+    float box[4];
+    btbh_distortion_footprint(source, box);
+    const float width = (float)lift->width;
+    const float height = (float)lift->height;
+    /* (Texel coordinates s = u * width - 0.5: sample i at s = i, cell i between samples i and i + 1. Far off the field
+       the coordinates are held a few cells out, where the cells past the edge are all alike.) */
+    const float s0 = (box[0] * lift->world_to_uv[0] + lift->world_to_uv[2]) * width - 0.5f;
+    const float s1 = (box[2] * lift->world_to_uv[0] + lift->world_to_uv[2]) * width - 0.5f;
+    const float t0 = (box[1] * lift->world_to_uv[1] + lift->world_to_uv[3]) * height - 0.5f;
+    const float t1 = (box[3] * lift->world_to_uv[1] + lift->world_to_uv[3]) * height - 0.5f;
+    const float i_low = floorf(fminf(fmaxf(fminf(s0, s1), -4.0f), width + 3.0f)) - 1.0f;
+    const float i_high = floorf(fminf(fmaxf(fmaxf(s0, s1), -4.0f), width + 3.0f)) + 1.0f;
+    const float j_low = floorf(fminf(fmaxf(fminf(t0, t1), -4.0f), height + 3.0f)) - 1.0f;
+    const float j_high = floorf(fminf(fmaxf(fmaxf(t0, t1), -4.0f), height + 3.0f)) + 1.0f;
+    if ((i_high - i_low + 1.0f) * (j_high - j_low + 1.0f) > (float)BTBH_DISTORTION_LIFT_CELL_LIMIT) {
+        return false;
+    }
+    /* World units a sample along x and z (signed: a negative scale runs the field the other way). */
+    const float step_x = 1.0f / (width * lift->world_to_uv[0]);
+    const float step_z = 1.0f / (height * lift->world_to_uv[1]);
+    const float reach = 0.5f * sqrtf(step_x * step_x + step_z * step_z) /
+        fmaxf(sqrtf(record->axis_u[0] * record->axis_u[0] + record->axis_u[2] * record->axis_u[2]), 1.0e-6f);
+    const int last_i = (int)lift->width - 1;
+    const int last_j = (int)lift->height - 1;
+    for (int j = (int)j_low; j <= (int)j_high; ++j) {
+        const int j0 = j < 0 ? 0 : (j > last_j ? last_j : j);
+        const int j1 = j + 1 < 0 ? 0 : (j + 1 > last_j ? last_j : j + 1);
+        const float z = (((float)j + 1.0f) / height - lift->world_to_uv[3]) / lift->world_to_uv[1];
+        for (int i = (int)i_low; i <= (int)i_high; ++i) {
+            const float x = (((float)i + 1.0f) / width - lift->world_to_uv[2]) / lift->world_to_uv[0];
+            float local[2];
+            if (!btbh_distortion_lift_local_xz(record, x, z, local) ||
+                !btbh_distortion_lift_in_band(record, local[0], local[1], reach)) {
+                continue;
+            }
+            const int i0 = i < 0 ? 0 : (i > last_i ? last_i : i);
+            const int i1 = i + 1 < 0 ? 0 : (i + 1 > last_i ? last_i : i + 1);
+            const float h00 = btbh_distortion_lift_half(lift->heights[(size_t)j0 * lift->width + (size_t)i0]);
+            const float h10 = btbh_distortion_lift_half(lift->heights[(size_t)j0 * lift->width + (size_t)i1]);
+            const float h01 = btbh_distortion_lift_half(lift->heights[(size_t)j1 * lift->width + (size_t)i0]);
+            const float h11 = btbh_distortion_lift_half(lift->heights[(size_t)j1 * lift->width + (size_t)i1]);
+            const float gx[2] = {(h10 - h00) * lift->scale / step_x, (h11 - h01) * lift->scale / step_x};
+            const float gz[2] = {(h01 - h00) * lift->scale / step_z, (h11 - h10) * lift->scale / step_z};
+            const float point[3] = {
+                x,
+                record->origin[1] + record->axis_u[1] * local[0] + record->axis_v[1] * local[1] +
+                    btbh_distortion_lift_at(lift, x, z, true),
+                z,
+            };
+            float least = INFINITY;
+            float most = 0.0f;
+            bool positive = false;
+            bool negative = false;
+            bool seen = false;
+            for (int corner = 0; corner < 4; ++corner) {
+                const float sx = gx[corner & 1];
+                const float sz = gz[corner >> 1];
+                const float tilted_u[3] = {
+                    record->axis_u[0], record->axis_u[1] + sx * record->axis_u[0] + sz * record->axis_u[2],
+                    record->axis_u[2],
+                };
+                const float tilted_v[3] = {
+                    record->axis_v[0], record->axis_v[1] + sx * record->axis_v[0] + sz * record->axis_v[2],
+                    record->axis_v[2],
+                };
+                float a = 0.0f;
+                float det = 0.0f;
+                if (!btbh_distortion_projection(m, point, tilted_u, tilted_v, render_width, render_height, &a, &det)) {
+                    continue;
+                }
+                seen = true;
+                least = fminf(least, fabsf(det));
+                most = fmaxf(most, a);
+                positive = positive || det > 0.0f;
+                negative = negative || det < 0.0f;
+            }
+            float a_flat = 0.0f;
+            float det_flat = 0.0f;
+            if (!seen || !btbh_distortion_projection(m, point, record->axis_u, record->axis_v, render_width,
+                    render_height, &a_flat, &det_flat)) {
+                continue;
+            }
+            btbh_distortion_clamp_take(most, positive && negative ? 0.0f : least, a_flat, fabsf(det_flat), thinnest,
+                tangential);
+        }
+    }
+    return true;
+}
+
+/* The clamp over the grid's triangles where a source drawn on the grid has its band, as production_distortion_lift.vert
+   lays them (the lift read at each vertex from the halves, without the GPU's fixed-point filter weights): each
+   triangle's own plane (its legs along the shape's axes), taken at its middle. */
+static inline void btbh_distortion_lift_triangles(
+    const BTBHDistortionRecord *record,
+    const BTBHDistortionLift *lift,
+    const float m[16],
+    uint32_t render_width,
+    uint32_t render_height,
+    float *thinnest,
+    float *tangential
+) {
+    enum { SIDE = (int)BTBH_DISTORTION_LIFT_GRID + 1 };
+    float low[2];
+    float high[2];
+    btbh_distortion_quad(record, low, high);
+    float lifted[SIDE][SIDE][3];
+    float lifts[SIDE][SIDE];
+    float locals[SIDE][2];
+    for (int k = 0; k < SIDE; ++k) {
+        const float t = (float)k * (1.0f / (float)BTBH_DISTORTION_LIFT_GRID);
+        locals[k][0] = low[0] + t * (high[0] - low[0]);
+        locals[k][1] = low[1] + t * (high[1] - low[1]);
+    }
+    for (int l = 0; l < SIDE; ++l) {
+        for (int k = 0; k < SIDE; ++k) {
+            const float u = locals[k][0];
+            const float v = locals[l][1];
+            float *p = lifted[l][k];
+            p[0] = record->origin[0] + record->axis_u[0] * u + record->axis_v[0] * v;
+            p[1] = record->origin[1] + record->axis_u[1] * u + record->axis_v[1] * v;
+            p[2] = record->origin[2] + record->axis_u[2] * u + record->axis_v[2] * v;
+            lifts[l][k] = btbh_distortion_lift_at(lift, p[0], p[2], true);
+            p[1] += lifts[l][k];
+        }
+    }
+    const float du = (high[0] - low[0]) / (float)BTBH_DISTORTION_LIFT_GRID;
+    const float dv = (high[1] - low[1]) / (float)BTBH_DISTORTION_LIFT_GRID;
+    const float reach = 0.5f * sqrtf(du * du + dv * dv);
+    for (int l = 0; l < (int)BTBH_DISTORTION_LIFT_GRID; ++l) {
+        for (int k = 0; k < (int)BTBH_DISTORTION_LIFT_GRID; ++k) {
+            if (!btbh_distortion_lift_in_band(record, 0.5f * (locals[k][0] + locals[k + 1][0]),
+                    0.5f * (locals[l][1] + locals[l + 1][1]), reach)) {
+                continue;
+            }
+            /* The cell's two triangles (the shader's corners 0, 1, 2 and 3, 4, 5): (k, l), (k + 1, l), (k, l + 1) and
+               (k, l + 1), (k + 1, l), (k + 1, l + 1). */
+            /* (Each corner as its grid indices, column then row.) */
+            const int corners[2][3][2] = {
+                {{k, l}, {k + 1, l}, {k, l + 1}},
+                {{k, l + 1}, {k + 1, l}, {k + 1, l + 1}},
+            };
+            for (int which = 0; which < 2; ++which) {
+                /* The legs along u and along v: the first triangle's from its corner 0, the second's to its
+                   corner 2. */
+                const int *base_u = which == 0 ? corners[0][0] : corners[1][0];
+                const int *end_u = which == 0 ? corners[0][1] : corners[1][2];
+                const int *base_v = which == 0 ? corners[0][0] : corners[1][1];
+                const int *end_v = which == 0 ? corners[0][2] : corners[1][2];
+                float axis_u[3];
+                float axis_v[3];
+                float middle[3];
+                for (int c = 0; c < 3; ++c) {
+                    axis_u[c] = (lifted[end_u[1]][end_u[0]][c] - lifted[base_u[1]][base_u[0]][c]) / du;
+                    axis_v[c] = (lifted[end_v[1]][end_v[0]][c] - lifted[base_v[1]][base_v[0]][c]) / dv;
+                    middle[c] = (lifted[corners[which][0][1]][corners[which][0][0]][c] +
+                        lifted[corners[which][1][1]][corners[which][1][0]][c] +
+                        lifted[corners[which][2][1]][corners[which][2][0]][c]) / 3.0f;
+                }
+                /* The same legs without the lift: the triangle's untilted plane. */
+                const float flat_u[3] = {
+                    axis_u[0],
+                    axis_u[1] - (lifts[end_u[1]][end_u[0]] - lifts[base_u[1]][base_u[0]]) / du,
+                    axis_u[2],
+                };
+                const float flat_v[3] = {
+                    axis_v[0],
+                    axis_v[1] - (lifts[end_v[1]][end_v[0]] - lifts[base_v[1]][base_v[0]]) / dv,
+                    axis_v[2],
+                };
+                float a = 0.0f;
+                float det = 0.0f;
+                float a_flat = 0.0f;
+                float det_flat = 0.0f;
+                if (btbh_distortion_projection(m, middle, axis_u, axis_v, render_width, render_height, &a, &det) &&
+                    btbh_distortion_projection(m, middle, flat_u, flat_v, render_width, render_height, &a_flat,
+                        &det_flat)) {
+                    btbh_distortion_clamp_take(a, fabsf(det), a_flat, fabsf(det_flat), thinnest, tangential);
+                }
+            }
+        }
+    }
+}
+
 /* One source's record in one view where its survey found uneven ground (drawn on the grid), or false where it draws
    nothing there: btbh_distortion_pack's, with its bounds lifted by the survey's lowest and highest lift and the fold
-   clamp from the lifted surface's projection where the shape is steep (btbh_distortion_lift_scales at
-   btbh_distortion_lift_clamp_points; its centre, lifted, behind the camera: not drawn). The record's origin stays the
-   source's position: the vertex shader lifts each vertex. */
+   clamp taken (its centre, lifted, behind the camera: not drawn) at the least of:
+   - the plane's points (btbh_distortion_pack's centre and 3 x 3 over the quad), raised by the lift there and not
+     tilted, so that on level ground the clamp is the plane's and a source keeps its strength between the two paths;
+   - the steep points (btbh_distortion_lift_clamp_points, the slope by central differences);
+   - the heightfield's cells under the band (btbh_distortion_lift_cells: the bilinear surface's every slope there);
+   - the grid's triangles under the band (btbh_distortion_lift_triangles: the surface the GPU draws).
+   One strength for the whole source in a view: a steep place dims all of it. The record's origin stays the source's
+   position: the vertex shader lifts each vertex. */
 static inline bool btbh_distortion_pack_lifted(
     const BTBHGPUSceneDistortionSource *source,
     const BTBHDistortionLift *lift,
@@ -1061,6 +1381,7 @@ static inline bool btbh_distortion_pack_lifted(
     btbh_distortion_axes(source, right, up, record->axis_u, record->axis_v, &record->span);
     memcpy(record->origin, source->position, sizeof(record->origin));
     record->radius = source->radius;
+    record->kind = (float)(source->shape + 3u * source->mode);   /* (the band's and the quad's shape, for the clamp) */
     float strength = source->strength * (float)render_height / BTBH_DISTORTION_REFERENCE_LINES;
     if (source->mode == (uint32_t)BTBH_GPU_SCENE_DISTORTION_PUSH) {
         float scale_a = 0.0f;
@@ -1069,10 +1390,42 @@ static inline bool btbh_distortion_pack_lifted(
                 render_height, &scale_a, &scale_b)) {
             return false;   /* its centre behind the camera */
         }
-        float points[BTBH_DISTORTION_LIFT_CLAMP_POINTS][2];
-        const uint32_t point_count = btbh_distortion_lift_clamp_points(source, record->span, points);
         float thinnest = INFINITY;
         float tangential = INFINITY;
+        /* The plane's points (btbh_distortion_pack's centre, then 3 x 3 over the quad), raised by the lift (as the GPU
+           holds it) and not tilted. */
+        const float extent = source->shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING
+            ? source->radius + 0.5f * source->width
+            : source->radius;
+        const float quad_low[2] = {-extent, -extent};
+        const float quad_high[2] = {
+            (source->shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP ? record->span : 0.0f) + extent, extent,
+        };
+        for (int index = -1; index < 9; ++index) {
+            float point[3] = {centre[0], centre[1], centre[2]};
+            if (index >= 0) {
+                const float u = quad_low[0] + 0.5f * (float)(index % 3) * (quad_high[0] - quad_low[0]);
+                const float v = quad_low[1] + 0.5f * (float)(index / 3) * (quad_high[1] - quad_low[1]);
+                point[0] = source->position[0] + record->axis_u[0] * u + record->axis_v[0] * v;
+                point[1] = source->position[1] + record->axis_u[1] * u + record->axis_v[1] * v;
+                point[2] = source->position[2] + record->axis_u[2] * u + record->axis_v[2] * v;
+            }
+            point[1] += btbh_distortion_lift_at(lift, point[0], point[2], true);
+            float a = 0.0f;
+            float b = 0.0f;
+            if (btbh_distortion_plane_scales(view_projection, point, record->axis_u, record->axis_v, render_width,
+                    render_height, &a, &b)) {
+                thinnest = b < thinnest ? b : thinnest;
+                tangential = b * b / a < tangential ? b * b / a : tangential;
+            }
+        }
+        /* The steep points, the heightfield's cells and the grid's triangles under the band. */
+        float points[BTBH_DISTORTION_LIFT_CLAMP_POINTS][2];
+        const uint32_t point_count = btbh_distortion_lift_clamp_points(source, record->span, points);
+        (void)btbh_distortion_lift_cells(source, record, lift, view_projection, render_width, render_height,
+            &thinnest, &tangential);
+        btbh_distortion_lift_triangles(record, lift, view_projection, render_width, render_height, &thinnest,
+            &tangential);
         for (uint32_t index = 0u; index < point_count; ++index) {
             const float u = points[index][0];
             const float v = points[index][1];
@@ -1081,14 +1434,20 @@ static inline bool btbh_distortion_pack_lifted(
                 source->position[1] + record->axis_u[1] * u + record->axis_v[1] * v,
                 source->position[2] + record->axis_u[2] * u + record->axis_v[2] * v,
             };
+            const float raised[3] = {
+                point[0], point[1] + btbh_distortion_lift_at(lift, point[0], point[2], false), point[2],
+            };
             float a = 0.0f;
             float b = 0.0f;
+            float a_flat = 0.0f;
+            float b_flat = 0.0f;
             if (!btbh_distortion_lift_scales(view_projection, lift, point, record->axis_u, record->axis_v,
-                    render_width, render_height, &a, &b)) {
+                    render_width, render_height, &a, &b) ||
+                !btbh_distortion_plane_scales(view_projection, raised, record->axis_u, record->axis_v, render_width,
+                    render_height, &a_flat, &b_flat)) {
                 continue;
             }
-            thinnest = b < thinnest ? b : thinnest;
-            tangential = b * b / a < tangential ? b * b / a : tangential;
+            btbh_distortion_clamp_take(a, a * b, a_flat, a_flat * b_flat, &thinnest, &tangential);
         }
         if (!(thinnest < INFINITY)) {
             /* (Every point behind the camera: the centre's.) */
@@ -1122,18 +1481,6 @@ static inline bool btbh_distortion_pack_lifted(
     record->chroma = source->chroma;
     record->kind = (float)(source->shape + 3u * source->mode);
     return true;
-}
-
-/* A record's quad in its plane, as production_distortion.vert and _lift.vert lay it: low and high corners. */
-static inline void btbh_distortion_quad(const BTBHDistortionRecord *record, float low[2], float high[2]) {
-    const uint32_t shape = (uint32_t)(record->kind + 0.5f) % 3u;
-    const float extent = shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING
-        ? record->radius + 0.5f * record->span
-        : record->radius;
-    low[0] = -extent;
-    low[1] = -extent;
-    high[0] = (shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP ? record->span : 0.0f) + extent;
-    high[1] = extent;
 }
 
 /* How far a point of the ray (x, y, z) lies above a record's shape lifted by `lift` (the lift's own bilinear surface,

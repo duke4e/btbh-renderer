@@ -4730,10 +4730,17 @@ BTBHGPUResult btbh_gpu_window_scene_set_distortion(
        own x and z on the GPU (production_distortion_lift.vert): the shape follows the surface as a lifted mesh with
        vertices that far apart would (a ring 10 units across has one every 0.73 units), the surface linear across each
        triangle. A PUSH source's outward direction is taken on the surface as it lies on screen; the haze's noise stays
-       in the shape's plane coordinates; the fold clamp takes the surface's projection, its slope included, at about
-       30 points where the shape is steep (a ring's band, a disc, a strip), so the band never folds, and it weakens
-       where the ground falls away from the camera about as steeply as the camera looks down (to nothing seen
-       edge-on, as a flat shape's does).
+       in the shape's plane coordinates.
+     - The fold clamp (a PUSH source's) is one strength for the whole source in a view, the least of: the plane's, as
+       without the lift (at the lifted height); and, wherever the slope makes the surface thinner on screen than the
+       plane there, every heightfield cell under the shape's band (bounds over all the slopes the bilinear surface takes
+       in the cell) and every grid triangle under it (the surface the GPU draws), each taken at its middle. So the
+       picture doesn't fold on the lift's surface at the heightfield's resolution, nor on the grid's triangles (within
+       the clamp's margin); on level ground the clamp is the plane's to the bit. A steep place dims the whole shape,
+       to nothing where the ground under its band turns edge-on to the camera (a slope as steep as the line of sight).
+       Not covered: the push's direction turning from one grid triangle to the next where the ground creases between
+       them (a seam); ground folded over on screen (a crest hiding part of the band), whose hidden part still draws;
+       and, under a shape wider than 64 samples each way (past 4,096 cells), the cells (the triangles still count).
      - Its bounds (the culling by the views' frustums and halves) are lifted by the lowest and highest lift there.
      - No depth test, as without the lift: where the ground hides part of the shape on screen (a ridge before a valley)
        every layer of it draws.
@@ -4743,9 +4750,10 @@ BTBHGPUResult btbh_gpu_window_scene_set_distortion(
      prewarm with BTBH_GPU_SCENE_POST_DISTORTION while a lift is set makes its pipeline (set the lift before the
      prewarm). A present or prewarm that would draw with it missing fails with BTBH_GPU_INVALID_ARGUMENT, naming it;
      frames whose lifted sources all lie on level ground don't need it.
-   - Cost: nothing for a source without the flag. With it, the survey on the CPU and, on uneven ground, the clamp's
-     points in each view (microseconds a source); on the GPU 1,536 vertices a source on the grid instead of 6, each
-     with one bilinear read, and the same fill.
+   - Cost: nothing for a source without the flag. With it, the survey on the CPU and, on uneven ground, the clamp in
+     each view (the grid's 289 lifted vertices and the cells under the band: an estimated tens of microseconds a
+     source); on the GPU
+     1,536 vertices a source on the grid instead of 6, each with one bilinear read, and the same fill.
    - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the lift it had (as btbh_gpu_window_scene_set_volume_anchor): a
      NULL window; a heightfield that isn't one (btbh_gpu_window_heightfield_create) or is another window's; a lift its
      own checks refuse (BTBHGPUSceneHeightLift: flags beyond BTBH_GPU_SCENE_HEIGHT_LIFT_KEEP_NORMALS, which changes

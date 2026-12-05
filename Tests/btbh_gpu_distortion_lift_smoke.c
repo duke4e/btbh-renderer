@@ -15,15 +15,20 @@
  *   triangles) within LIFT_FIELD_TOLERANCE of the case's strongest displacement but for LIFT_FIELD_RIM_LIMIT of its
  *   texels, and the frame against the undisplaced one resampled by that field. Negative controls: the same rings
  *   level at their middle's ground plus their height (v2's way before this) and level at their own height (the plane)
- *   are each far off the GPU's field (more than NEGATIVE_SHARE of the covered texels past the tolerance).
+ *   are each far off the GPU's field (more than NEGATIVE_SHARE of the covered texels past the tolerance). The ring on
+ *   the rise on the same surface given other ways: heights negated under height_scale -1 (the field to the bit) and
+ *   mirrored along x under a negative world_to_uv scale (within GRID_LEVEL_TOLERANCE); a ring across the heightfield's
+ *   edge (the survey's lowest the edge column's); a ring under a camera turned 35 degrees.
  * - Level ground, to the byte: LIFT on `zero` draws the frame (and the field) of the same ring without the flag; on
  *   `zero` with height_offset 0.5, the frame of the unflagged ring 0.5 higher. On `bump` (level under the ring's band,
- *   not under all of its bounds: drawn on the grid) the field within GRID_LEVEL_TOLERANCE of the plane's.
+ *   not under all of its bounds: drawn on the grid) the clamp the plane's to the bit, past it, and the field within
+ *   GRID_LEVEL_TOLERANCE of the plane's.
  * - Without a lift, to the byte: LIFT with no lift set, a lift without a heightfield, a cleared lift and a destroyed
  *   heightfield draw the frame of the same sources without the flag; so does LIFT on a frame without the post flag
  *   (nothing drawn).
  * - Bounds: a lifted ring on `plateau` under a camera over it is drawn (unlifted it is culled there); with the camera
- *   at the street, the same ring lifted 30 units up and away is culled, and the frame is the frame without it.
+ *   at the street, a HAZE ring (no clamp, so no test of its centre behind the camera) lifted 30 units up and away is
+ *   culled, and the frame is the frame without it, where the same ring unflagged is drawn.
  * - Scene views: a vertical split of one camera with a lifted ring on the rise across the line equals the one-view
  *   frame farther than VIEW_BAND render pixels from the line.
  * - FSR 3 (from half the size, where the device has it): the reactive mask under a lifted ring holds min(1, |d| / 6)
@@ -135,7 +140,11 @@ enum {
     FIELD_ZERO = 1,
     FIELD_BUMP = 2,
     FIELD_PLATEAU = 3,
-    FIELD_COUNT = 4
+    /* `slope` given another way: its heights negated (drawn with height_scale -1), and mirrored along x (drawn with a
+       negative world_to_uv scale). */
+    FIELD_NEGATED = 4,
+    FIELD_MIRRORED = 5,
+    FIELD_COUNT = 6
 };
 
 static float field_heights[FIELD_COUNT][COLUMNS * ROWS];
@@ -164,6 +173,14 @@ static void fill_heights(void) {
     const uint32_t i = (uint32_t)((2.75f - X0) / STEP + 0.5f);
     const uint32_t j = (uint32_t)((2.75f - Z0) / STEP + 0.5f);
     field_heights[FIELD_BUMP][(size_t)j * COLUMNS + i] = 1.0f;
+    for (uint32_t row = 0u; row < ROWS; ++row) {
+        for (uint32_t column = 0u; column < COLUMNS; ++column) {
+            const size_t at = (size_t)row * COLUMNS + column;
+            field_heights[FIELD_NEGATED][at] = -field_heights[FIELD_SLOPE][at];
+            field_heights[FIELD_MIRRORED][at] =
+                field_heights[FIELD_SLOPE][(size_t)row * COLUMNS + (COLUMNS - 1u - column)];
+        }
+    }
 }
 
 /* ---- Windows ---- */
@@ -197,6 +214,46 @@ static BTBHDistortionLift cpu_lift(const SmokeWindow *smoke, uint32_t which, flo
     btbh_distortion_lift_of(&lift, field_heights[which], COLUMNS, ROWS, smoke->fields[which]->height_low,
         smoke->fields[which]->height_high, &out);
     return out;
+}
+
+/* A ground: the lift its tiles are drawn with, which the window's distortion lift takes too, and the CPU's reading of
+   it. SLOPE: `slope`; NEGATED and MIRRORED: the same surface from FIELD_NEGATED with height_scale -1, and from
+   FIELD_MIRRORED with world_to_uv[0] negated (and its offset 1 - it); SHIFTED: `slope` moved 15 units along +x and
+   raised 4.8, so that its edge (x -1, where its lowest column, at 0 to -1 or so, carries on flat) crosses the frame. */
+enum {
+    GROUND_SLOPE = 0,
+    GROUND_NEGATED = 1,
+    GROUND_MIRRORED = 2,
+    GROUND_SHIFTED = 3
+};
+
+typedef struct Ground {
+    BTBHGPUSceneHeightLift lift;
+    BTBHDistortionLift cpu;
+} Ground;
+
+static Ground ground_of(const SmokeWindow *smoke, int kind) {
+    Ground ground;
+    memset(&ground, 0, sizeof(ground));
+    uint32_t which = FIELD_SLOPE;
+    if (kind == GROUND_NEGATED) {
+        which = FIELD_NEGATED;
+    } else if (kind == GROUND_MIRRORED) {
+        which = FIELD_MIRRORED;
+    }
+    ground.lift = lift_of(smoke->fields[which], 0.0f);
+    if (kind == GROUND_NEGATED) {
+        ground.lift.height_scale = -1.0f;
+    } else if (kind == GROUND_MIRRORED) {
+        ground.lift.world_to_uv[0] = -ground.lift.world_to_uv[0];
+        ground.lift.world_to_uv[2] = 1.0f - ground.lift.world_to_uv[2];
+    } else if (kind == GROUND_SHIFTED) {
+        ground.lift.world_to_uv[2] -= 15.0f * ground.lift.world_to_uv[0];
+        ground.lift.height_offset = 4.8f;
+    }
+    btbh_distortion_lift_of(&ground.lift, field_heights[which], COLUMNS, ROWS, smoke->fields[which]->height_low,
+        smoke->fields[which]->height_high, &ground.cpu);
+    return ground;
 }
 
 static void set_lift(SmokeWindow *smoke, const BTBHGPUSceneHeightLift *lift) {
@@ -276,12 +333,14 @@ static void invert(const float m[16], float out[16]) {
     }
 }
 
-/* Looking down at 45 degrees on (eye_x, base, 0) from 8 up and 8 back. */
-static SmokeCamera camera_at(float eye_x, float base, uint32_t width, uint32_t height) {
+/* Looking down at 45 degrees on (eye_x, base, 0) from 8 up and 8 back, turned `yaw` radians about it (0: from +z). */
+static SmokeCamera camera_at(float eye_x, float base, float yaw, uint32_t width, uint32_t height) {
     SmokeCamera camera;
     memset(&camera, 0, sizeof(camera));
-    const float eye[3] = {eye_x, base + 8.0f, 8.0f};
-    float forward[3] = {0.0f, -8.0f, -8.0f};
+    const float side_step = yaw == 0.0f ? 0.0f : 8.0f * sinf(yaw);
+    const float back_step = yaw == 0.0f ? 8.0f : 8.0f * cosf(yaw);
+    const float eye[3] = {eye_x + side_step, base + 8.0f, back_step};
+    float forward[3] = {yaw == 0.0f ? 0.0f : -side_step, -8.0f, -back_step};
     (void)btbh_distortion_normalize3(forward, 0.0f);
     const float world_up[3] = {0.0f, 1.0f, 0.0f};
     float side[3];
@@ -465,6 +524,7 @@ typedef struct Params {
     uint32_t render_height;
     float eye_x;
     float base;
+    float yaw;
 } Params;
 
 static Params params_default(const BTBHGPUSceneHeightLift *ground) {
@@ -487,7 +547,7 @@ static BTBHGPUResult present(SmokeWindow *smoke, const Params *params, BTBHGPUSc
     };
     const BTBHGPUSceneLighting lighting = lighting_plain();
     const BTBHGPUScenePost post = post_plain(params->upscale_mode, params->flag);
-    const SmokeCamera camera = camera_at(params->eye_x, params->base, WIDTH, HEIGHT);
+    const SmokeCamera camera = camera_at(params->eye_x, params->base, params->yaw, WIDTH, HEIGHT);
     const ShaderSet *set = params->shaders;
     if (!params->split) {
         return btbh_gpu_window_scene_present_instances(smoke->window, set->paths[0], set->paths[1], set->paths[2],
@@ -950,15 +1010,14 @@ static void check_level(SmokeWindow *smoke) {
         free(expected_field);
         free(expected);
     }
-    /* On `bump`: uneven within its bounds, so drawn on the grid, but level (0) under its band. (At 15 px of 1080 lines,
-       under both fold clamps: the grid's clamp takes the shape where it is steep, the plane's its quad's corners too,
-       so past them the two would clamp it apart.) */
+    /* On `bump`: uneven within its bounds, so drawn on the grid, but level (0) under its band: past the clamp, the
+       grid's clamp is the plane's to the bit (the lifted clamp takes the plane's points, and its other places only
+       where the slope makes them thinner). */
     const BTBHGPUSceneHeightLift bump = lift_of(smoke->fields[FIELD_BUMP], 0.0f);
     Params params = params_default(&bump);
     BTBHGPUSceneReport report;
     set_lift(smoke, NULL);
     BTBHGPUSceneDistortionSource unflagged = ring_at(0.0f, 0.15f, 0.0f, false);
-    unflagged.strength = 15.0f;
     set_sources(smoke, &unflagged, 1u, 0.0f);
     uint8_t *expected = frame_pixels(smoke, &params, &report);
     uint32_t field_width = 0u;
@@ -966,21 +1025,23 @@ static void check_level(SmokeWindow *smoke) {
     float *expected_field = read_field(smoke, &field_width, &field_height);
     set_lift(smoke, &bump);
     BTBHGPUSceneDistortionSource lifted = ring_at(0.0f, 0.15f, 0.0f, true);
-    lifted.strength = 15.0f;
     BTBHDistortionSurvey survey;
     const BTBHDistortionLift cpu = cpu_lift(smoke, FIELD_BUMP, 0.0f);
     btbh_distortion_lift_survey(&lifted, &cpu, &survey);
     assert(survey.form == BTBH_DISTORTION_LIFT_UNEVEN);
     {
-        const SmokeCamera camera = camera_at(0.0f, 0.0f, WIDTH, HEIGHT);
+        const SmokeCamera camera = camera_at(0.0f, 0.0f, 0.0f, WIDTH, HEIGHT);
         BTBHDistortionRecord grid_record;
         BTBHDistortionRecord plane_record;
         assert(btbh_distortion_pack_lifted(&lifted, &cpu, &survey, camera.view_projection, NULL, camera.right,
             camera.up, WIDTH, HEIGHT, 0.0, &grid_record));
         assert(btbh_distortion_pack(&unflagged, camera.view_projection, NULL, camera.right, camera.up, WIDTH, HEIGHT,
             0.0, &plane_record));
+        printf("level ground on the grid (bump): the clamp %.4f px on the grid's path, %.4f on the plane's (asked "
+               "for %.4f)\n", (double)grid_record.strength, (double)plane_record.strength,
+            (double)(40.0f * (float)HEIGHT / 1080.0f));
         assert(grid_record.strength == plane_record.strength &&
-            grid_record.strength == 15.0f * (float)HEIGHT / 1080.0f);
+            grid_record.strength < 40.0f * (float)HEIGHT / 1080.0f);
     }
     set_sources(smoke, &lifted, 1u, 0.0f);
     uint8_t *frame = frame_pixels(smoke, &params, &report);
@@ -1027,15 +1088,17 @@ typedef struct Case {
     bool controls;
 } Case;
 
-/* One case on `slope` against the CPU's surface, and its negative controls: the GPU's field against the CPU's with the
-   first source level at its middle's ground plus its height, and level at its own height. */
-static void check_case(SmokeWindow *smoke, const uint8_t *plain, const Case *test) {
+/* One case on a ground under a camera turned `yaw`, against the CPU's surface, and its negative controls: the GPU's
+   field against the CPU's with the first source level at its middle's ground plus its height, and level at its own
+   height. Returns the GPU's field. */
+static float *check_case(SmokeWindow *smoke, const Case *test, const Ground *ground, float yaw) {
     const float time = 12.75f;
-    const BTBHGPUSceneHeightLift slope = lift_of(smoke->fields[FIELD_SLOPE], 0.0f);
-    const BTBHDistortionLift cpu = cpu_lift(smoke, FIELD_SLOPE, 0.0f);
-    set_lift(smoke, &slope);
+    const BTBHDistortionLift cpu = ground->cpu;
+    set_lift(smoke, &ground->lift);
+    Params params = params_default(&ground->lift);
+    params.yaw = yaw;
+    uint8_t *plain = frame_pixels(smoke, &params, NULL);
     set_sources(smoke, test->sources, test->count, time);
-    Params params = params_default(&slope);
     BTBHGPUSceneReport report;
     uint8_t *frame = frame_pixels(smoke, &params, &report);
     assert(report.distortion_sources_drawn == test->count);
@@ -1043,7 +1106,7 @@ static void check_case(SmokeWindow *smoke, const uint8_t *plain, const Case *tes
     uint32_t field_height = 0u;
     float *gpu = read_field(smoke, &field_width, &field_height);
     assert(field_width == (WIDTH + 1u) / 2u && field_height == (HEIGHT + 1u) / 2u);
-    const SmokeCamera camera = camera_at(0.0f, 0.0f, WIDTH, HEIGHT);
+    const SmokeCamera camera = camera_at(0.0f, 0.0f, yaw, WIDTH, HEIGHT);
     for (uint32_t index = 0u; index < test->count; ++index) {
         BTBHDistortionSurvey survey;
         btbh_distortion_lift_survey(&test->sources[index], &cpu, &survey);
@@ -1061,16 +1124,16 @@ static void check_case(SmokeWindow *smoke, const uint8_t *plain, const Case *tes
         field.covered, (double)(LIFT_FIELD_TOLERANCE * field.peak + LIFT_FIELD_FLOOR), image.outliers, IMAGE_TOLERANCE,
         image.largest);
     assert(field.covered > 50u);
-    assert(field.peak > 1.0f);
+    assert(field.peak > 0.5f);
     assert((float)field.outliers <= LIFT_FIELD_RIM_LIMIT * (float)field.covered + 1.0f);
     assert((float)image.outliers <= IMAGE_OUTLIERS * (float)(WIDTH * HEIGHT));
     if (test->controls) {
         /* v2's way before this: level at its middle's ground plus its height. */
         BTBHGPUSceneDistortionSource level = test->sources[0];
         level.flags &= ~(uint32_t)BTBH_GPU_SCENE_DISTORTION_LIFT;
-        const float ground = btbh_distortion_lift_at(&cpu, level.position[0], level.position[2], true);
-        level.position[1] += ground;
-        level.end[1] += level.shape == BTBH_GPU_SCENE_DISTORTION_STRIP ? ground : 0.0f;
+        const float under = btbh_distortion_lift_at(&cpu, level.position[0], level.position[2], true);
+        level.position[1] += under;
+        level.end[1] += level.shape == BTBH_GPU_SCENE_DISTORTION_STRIP ? under : 0.0f;
         float *middle = reference_field(&level, 1u, NULL, &camera, time, field_width, field_height);
         /* And level at its own height (the plane, as without the flag). */
         level = test->sources[0];
@@ -1087,16 +1150,34 @@ static void check_case(SmokeWindow *smoke, const uint8_t *plain, const Case *tes
         free(middle);
     }
     free(reference);
-    free(gpu);
     free(frame);
+    free(plain);
+    return gpu;
+}
+
+/* The largest difference of two fields' values, and the texels that differ at all. */
+static float field_difference(const float *a, const float *b, uint32_t *texels) {
+    const uint32_t count = ((WIDTH + 1u) / 2u) * ((HEIGHT + 1u) / 2u);
+    float largest = 0.0f;
+    *texels = 0u;
+    for (uint32_t texel = 0u; texel < count; ++texel) {
+        float texel_largest = 0.0f;
+        for (uint32_t channel = 0u; channel < 4u; ++channel) {
+            texel_largest = fmaxf(texel_largest, fabsf(a[texel * 4u + channel] - b[texel * 4u + channel]));
+        }
+        largest = fmaxf(largest, texel_largest);
+        *texels += texel_largest > 0.0f ? 1u : 0u;
+    }
+    return largest;
 }
 
 static void check_surface(SmokeWindow *smoke) {
-    const BTBHGPUSceneHeightLift slope = lift_of(smoke->fields[FIELD_SLOPE], 0.0f);
-    Params params = params_default(&slope);
-    set_lift(smoke, &slope);
+    const Ground slope = ground_of(smoke, GROUND_SLOPE);
+    Params params = params_default(&slope.lift);
+    set_lift(smoke, &slope.lift);
     uint8_t *plain = frame_pixels(smoke, &params, NULL);
     dump("surface-plain", plain, WIDTH, HEIGHT);
+    free(plain);
     Case cases[9];
     memset(cases, 0, sizeof(cases));
     uint32_t count = 0u;
@@ -1160,15 +1241,60 @@ static void check_surface(SmokeWindow *smoke) {
     cases[count].sources[1].chroma = 0.5f;
     cases[count].count = 2u;
     count += 1u;
+    float *rise = NULL;
     for (uint32_t index = 0u; index < count; ++index) {
-        check_case(smoke, plain, &cases[index]);
+        float *field = check_case(smoke, &cases[index], &slope, 0.0f);
+        if (index == 0u) {
+            rise = field;
+        } else {
+            free(field);
+        }
     }
+    /* The rise's ring on the same surface given another way: heights negated under height_scale -1 (the field to the
+       bit), and mirrored along x under a negative world_to_uv scale (the filter's coordinates mirrored). */
+    const Ground negated = ground_of(smoke, GROUND_NEGATED);
+    const Ground mirrored = ground_of(smoke, GROUND_MIRRORED);
+    Case variant = cases[0];
+    variant.controls = false;
+    variant.name = "ring-negated-scale";
+    float *negated_field = check_case(smoke, &variant, &negated, 0.0f);
+    variant.name = "ring-mirrored-uv";
+    float *mirrored_field = check_case(smoke, &variant, &mirrored, 0.0f);
+    uint32_t negated_texels = 0u;
+    uint32_t mirrored_texels = 0u;
+    const float negated_largest = field_difference(rise, negated_field, &negated_texels);
+    const float mirrored_largest = field_difference(rise, mirrored_field, &mirrored_texels);
+    printf("%-22s against the rise's field: negated %u texels differ (largest %.5f), mirrored %u (largest %.5f px)\n",
+        "", negated_texels, (double)negated_largest, mirrored_texels, (double)mirrored_largest);
+    assert(negated_texels == 0u);
+    assert(mirrored_largest <= GRID_LEVEL_TOLERANCE);
+    free(mirrored_field);
+    free(negated_field);
+    free(rise);
+    /* Partly off the heightfield: a ring across its edge (x -1, the lowest column carried on flat past it). */
+    const Ground shifted = ground_of(smoke, GROUND_SHIFTED);
+    variant = cases[0];
+    variant.name = "ring-off-the-edge";
+    variant.controls = false;
+    variant.sources[0].position[0] = -1.0f;
+    BTBHDistortionSurvey edge_survey;
+    btbh_distortion_lift_survey(&variant.sources[0], &shifted.cpu, &edge_survey);
+    /* (Its lowest is the edge column's, -0.1 z within the footprint's z: not the rise carried on past the edge.) */
+    printf("%-22s the survey past the edge: %.3f..%.3f\n", "", (double)edge_survey.low, (double)edge_survey.high);
+    assert(edge_survey.form == BTBH_DISTORTION_LIFT_UNEVEN && edge_survey.low >= -0.35f && edge_survey.high > 0.9f);
+    free(check_case(smoke, &variant, &shifted, 0.0f));
+    /* A camera turned 35 degrees: the shape's quad (and its grid) turned against the heightfield's lattice. */
+    variant = cases[0];
+    variant.name = "ring-yawed-camera";
+    variant.sources[0].position[0] = 1.0f;
+    variant.sources[0].position[2] = -1.0f;
+    free(check_case(smoke, &variant, &slope, 35.0f * 3.14159265f / 180.0f));
     set_lift(smoke, NULL);
-    free(plain);
 }
 
 /* The lifted bounds: on `plateau` under a camera over it the lifted ring is drawn (unlifted, culled); with the camera
-   at the street (the ground flat) the ring lifted 30 units up is culled, the frame the frame without it. */
+   at the street (the ground flat) a HAZE ring lifted 30 units up is culled, the frame the frame without it, where the
+   same ring unflagged is drawn. */
 static void check_bounds(SmokeWindow *smoke) {
     const BTBHGPUSceneHeightLift plateau = lift_of(smoke->fields[FIELD_PLATEAU], 0.0f);
     BTBHGPUSceneReport report;
@@ -1188,19 +1314,28 @@ static void check_bounds(SmokeWindow *smoke) {
     frame = frame_pixels(smoke, &high, &report);
     const uint32_t high_unflagged_drawn = report.distortion_sources_drawn;
     free(frame);
+    /* (At the street, HAZE rings: they have no clamp, so no test of a centre behind the camera, and only the lifted
+       bounds can cull the lifted one, 30 units up over the camera.) */
+    BTBHGPUSceneDistortionSource lifted_haze = lifted;
+    lifted_haze.mode = BTBH_GPU_SCENE_DISTORTION_HAZE;
+    lifted_haze.strength = 20.0f;
+    lifted_haze.haze_scale = 1.3f;
+    BTBHGPUSceneDistortionSource unflagged_haze = lifted_haze;
+    unflagged_haze.flags = BTBH_GPU_SCENE_DISTORTION_FLAT;
     Params street = params_default(NULL);
     uint8_t *street_plain = frame_pixels(smoke, &street, &report);
-    set_sources(smoke, &lifted, 1u, 0.0f);
+    set_sources(smoke, &lifted_haze, 1u, 0.0f);
     frame = frame_pixels(smoke, &street, &report);
     const uint32_t street_lifted_drawn = report.distortion_sources_drawn;
     const uint32_t street_changed = differing_pixels(street_plain, frame);
     free(frame);
-    set_sources(smoke, &unflagged, 1u, 0.0f);
+    set_sources(smoke, &unflagged_haze, 1u, 0.0f);
     frame = frame_pixels(smoke, &street, &report);
     const uint32_t street_unflagged_drawn = report.distortion_sources_drawn;
     free(frame);
     printf("bounds: over the plateau (30 up) the lifted ring drawn %u (%u px changed), the unflagged one %u; at the "
-           "street the lifted ring drawn %u (%u px changed), the unflagged one %u\n", high_lifted_drawn, high_changed,
+           "street the lifted haze ring drawn %u (%u px changed), the unflagged one %u\n", high_lifted_drawn,
+        high_changed,
         high_unflagged_drawn, street_lifted_drawn, street_changed, street_unflagged_drawn);
     assert(high_lifted_drawn == 1u && high_changed > 100u && high_unflagged_drawn == 0u);
     assert(street_lifted_drawn == 0u && street_changed == 0u && street_unflagged_drawn == 1u);
