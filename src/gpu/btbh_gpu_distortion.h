@@ -1116,8 +1116,9 @@ static inline bool btbh_distortion_lift_local_xz(const BTBHDistortionRecord *rec
 /* Takes a place's projection on the lifted surface (a, |determinant|) into the clamp's least b (thinnest) and least
    b^2 / a (tangential), each where it is thinner than the same place's projection untilted (a_flat, magnitude_flat).
    The untilted plane's thinness is the plane's points' to take (btbh_distortion_pack's rule, which the lifted pack
-   takes too), so a place the slope makes no thinner adds nothing, and level ground keeps the plane's clamp to the bit.
-   (A hundred-thousandth spares the float's rounding.) */
+   takes too), so a place the slope makes no thinner adds nothing, and level ground keeps the plane's clamp (to the bit
+   for rings and discs; a rising strip's axis is raised before and after its ends' difference on the two paths, within
+   rounding). (A hundred-thousandth spares the float's rounding.) */
 static inline void btbh_distortion_clamp_take(float a, float magnitude, float a_flat, float magnitude_flat,
     float *thinnest, float *tangential) {
     if (!(a > 0.0f)) {
@@ -1163,16 +1164,19 @@ static inline bool btbh_distortion_lift_cells(
     btbh_distortion_footprint(source, box);
     const float width = (float)lift->width;
     const float height = (float)lift->height;
-    /* (Texel coordinates s = u * width - 0.5: sample i at s = i, cell i between samples i and i + 1. Far off the field
-       the coordinates are held a few cells out, where the cells past the edge are all alike.) */
+    /* (Texel coordinates s = u * width - 0.5: sample i at s = i, cell i between samples i and i + 1. The cells are
+       visited where the footprint is, however far past the field's edge (each reads its samples clamped, so a cell past
+       the edge has no slope across it and the edge's along it); the coordinates are held within a billion only so
+       that they stay whole numbers an int holds, where the cell limit refuses them anyway.) */
+    const float far = 1.0e9f;
     const float s0 = (box[0] * lift->world_to_uv[0] + lift->world_to_uv[2]) * width - 0.5f;
     const float s1 = (box[2] * lift->world_to_uv[0] + lift->world_to_uv[2]) * width - 0.5f;
     const float t0 = (box[1] * lift->world_to_uv[1] + lift->world_to_uv[3]) * height - 0.5f;
     const float t1 = (box[3] * lift->world_to_uv[1] + lift->world_to_uv[3]) * height - 0.5f;
-    const float i_low = floorf(fminf(fmaxf(fminf(s0, s1), -4.0f), width + 3.0f)) - 1.0f;
-    const float i_high = floorf(fminf(fmaxf(fmaxf(s0, s1), -4.0f), width + 3.0f)) + 1.0f;
-    const float j_low = floorf(fminf(fmaxf(fminf(t0, t1), -4.0f), height + 3.0f)) - 1.0f;
-    const float j_high = floorf(fminf(fmaxf(fmaxf(t0, t1), -4.0f), height + 3.0f)) + 1.0f;
+    const float i_low = floorf(fminf(fmaxf(fminf(s0, s1), -far), far)) - 1.0f;
+    const float i_high = floorf(fminf(fmaxf(fmaxf(s0, s1), -far), far)) + 1.0f;
+    const float j_low = floorf(fminf(fmaxf(fminf(t0, t1), -far), far)) - 1.0f;
+    const float j_high = floorf(fminf(fmaxf(fmaxf(t0, t1), -far), far)) + 1.0f;
     if ((i_high - i_low + 1.0f) * (j_high - j_low + 1.0f) > (float)BTBH_DISTORTION_LIFT_CELL_LIMIT) {
         return false;
     }

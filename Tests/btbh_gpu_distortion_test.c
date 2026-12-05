@@ -1213,16 +1213,20 @@ static void check_lift_review(void) {
     float up[3];
     camera(view_projection, inverse, right, up, width, height);
     const float degrees = 3.14159265f / 180.0f;
+    /* (least: the strength the clamp must leave, half of what it gave when these were written, where the ground under
+       the band never turns edge-on to the camera; 0 where it does, or nearly: the ridge across the view, the wall at
+       -78.75 degrees.) */
     const struct {
         const char *name;
         float (*ground)(float x, float z);
         float width;
         float angle;
+        float least;
     } grounds[7] = {
-        {"ridge sigma 0.3", review_ridge, 0.3f, -78.75f}, {"ridge sigma 0.3", review_ridge, 0.3f, -56.25f},
-        {"ridge sigma 0.3", review_ridge, 0.3f, 11.25f}, {"wall 0.5 wide", review_tent, 0.25f, -78.75f},
-        {"wall 0.5 wide", review_tent, 0.25f, -90.0f}, {"bank 1 wide", review_tent, 0.5f, -78.75f},
-        {"bank 1 wide", review_tent, 0.5f, -90.0f},
+        {"ridge sigma 0.3", review_ridge, 0.3f, -78.75f, 0.39f}, {"ridge sigma 0.3", review_ridge, 0.3f, -56.25f, 0.0f},
+        {"ridge sigma 0.3", review_ridge, 0.3f, 11.25f, 0.0f}, {"wall 0.5 wide", review_tent, 0.25f, -78.75f, 0.0f},
+        {"wall 0.5 wide", review_tent, 0.25f, -90.0f, 0.42f}, {"bank 1 wide", review_tent, 0.5f, -78.75f, 0.43f},
+        {"bank 1 wide", review_tent, 0.5f, -90.0f, 0.65f},
     };
     for (uint32_t index = 0u; index < 7u; ++index) {
         review_width = grounds[index].width;
@@ -1246,7 +1250,40 @@ static void check_lift_review(void) {
             (double)old, (double)at_old);
         assert(own > 0.0f);
         assert(at_old < 0.0f);
+        /* (A clamp gone to 0 would pass the fold check: nothing displaced. So where the ground stays in view, a
+           strength it must leave.) */
+        assert(record.strength >= grounds[index].least);
     }
+    /* (Review 2) The cells past the heightfield's edge, however far: the same ridge along x (sigma 0.3, 0.8 high,
+       full from x 2 on, its edge column at x 12 carried on past it), a ring over it at x 14 and at x 20 (8 units past
+       the edge), each under a camera at its own place: the same ground, the same view, the same clamp. */
+    review_width = 0.3f;
+    review_angle = 0.0f;
+    BTBHDistortionLift along_x = lift_over(review_ridge, heights_review, 0.0f);
+    float past_edge[2] = {0.0f, 0.0f};
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        const float x = which == 0u ? 14.0f : 20.0f;
+        float place_projection[16];
+        float place_inverse[16];
+        float place_right[3];
+        float place_up[3];
+        const float place_eye[3] = {x, 10.0f, 10.0f};
+        const float place_target[3] = {x, 0.0f, 0.0f};
+        camera_from(place_eye, place_target, place_projection, place_inverse, place_right, place_up, width, height);
+        BTBHGPUSceneDistortionSource source = ring(4.0f, 1.0f, 5000.0f);
+        source.flags = BTBH_GPU_SCENE_DISTORTION_FLAT | BTBH_GPU_SCENE_DISTORTION_LIFT;
+        source.position[0] = x;
+        source.position[1] = 0.1f;
+        BTBHDistortionSurvey survey;
+        btbh_distortion_lift_survey(&source, &along_x, &survey);
+        BTBHDistortionRecord record;
+        assert(btbh_distortion_pack_lifted(&source, &along_x, &survey, place_projection, NULL, place_right, place_up,
+            width, height, 0.0, &record));
+        past_edge[which] = record.strength;
+    }
+    printf("lift review: a ring over the ridge past the heightfield's edge: %.4f px at x 14, %.4f px at x 20\n",
+        (double)past_edge[0], (double)past_edge[1]);
+    assert(fabsf(past_edge[1] - past_edge[0]) <= 1.0e-3f + 1.0e-3f * past_edge[0]);
     /* Level ground: the same strength on both paths, to the bit. */
     float wide_projection[16];
     float wide_inverse[16];
@@ -1358,6 +1395,7 @@ static void check_lift_review(void) {
     printf("lift review: a ring half off the heightfield: clamp %.3f px, lowest Jacobian %.3f\n",
         (double)record.strength, (double)own);
     assert(own > 0.0f);
+    assert(record.strength >= 1.32f);   /* (half of the 2.650 px it gave when this was written) */
     /* A yawed camera: the quad turned 35 degrees against the footprint's box, on ground falling away. */
     BTBHDistortionLift falling = lift_over(falling_height, heights_falling, 0.0f);
     float yaw_projection[16];
@@ -1376,6 +1414,7 @@ static void check_lift_review(void) {
     printf("lift review: a camera yawed 35 degrees: clamp %.3f px, lowest Jacobian %.3f\n", (double)record.strength,
         (double)own);
     assert(own > 0.0f);
+    assert(record.strength >= 1.03f);   /* (half of the 2.068 px it gave when this was written) */
 }
 
 int main(void) {

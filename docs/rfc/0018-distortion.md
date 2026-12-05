@@ -743,8 +743,9 @@ After v2's tests of 0.18.0 (0.19.1, `feature/0.19.1-small-asks`):
      the survey found (the heightfield's past the survey's limit).
    - **The fold clamp** (as revised after the review, below) is one strength for the source in a view, the least of:
      - the plane's (`btbh_distortion_pack`'s centre and 3 x 3 points over the quad), at the lifted height and not
-       tilted, so that on level ground it is the plane's to the bit and a source keeps its strength between the two
-       paths;
+       tilted, so that on level ground it is the plane's and a source keeps its strength between the two paths: to the
+       bit for rings and discs, within rounding for a rising strip (the two paths raise its ends before and after
+       taking their difference, about an ulp apart);
      - wherever the slope makes the surface thinner on screen than the untilted plane at the same place:
        - every heightfield cell under the shape's band. In a cell the bilinear surface's gradient lies in the box its
          four corners' one-sided differences span; over that box the projection's determinant is affine and its largest
@@ -791,8 +792,10 @@ After v2's tests of 0.18.0 (0.19.1, `feature/0.19.1-small-asks`):
 - **CPU, a lifted source:** the survey reads the samples under its footprint once a frame (a ring 10 cells across on
   v2's field of a sample a cell: about 200); on uneven ground, in each view, the clamp lifts the grid's 289 vertices,
   takes the triangles and the heightfield's cells under the band (four projections a cell) and the 30 steep points.
-  Estimated tens of microseconds a source (more on a fine heightfield: the smoke's lattice of 0.25 units puts several
-  hundred cells under a ring); not measured (the perf lock is for timed benches).
+  Measured by the delta review on this PC: about 23-33 microseconds a source and view for rings and discs of v2's
+  size, at most about 280 at the 4,096-cell limit, about 0.2 ms for 4 rings in 2 views. The 64-sample cliff: a shape
+  wider than 64 samples each way (past 4,096 cells under its footprint) skips the cells, so its cost drops to the
+  triangles' and points' and the clamp no longer sees a feature narrower than a grid cell.
 - **GPU, a source on uneven ground:** 1,536 vertices instead of 6, each one bilinear read of the heightfield, and the
   same fill (the grid covers the same quad). 240 such sources would be 369k vertices a view; v2's stomp rings are a
   handful. Not measured.
@@ -868,3 +871,10 @@ After v2's tests of 0.18.0 (0.19.1, `feature/0.19.1-small-asks`):
      the tolerance.
 
 The vertex shader didn't change (`production_distortion_lift.vert`, and every other shader file, as in `c617dae7`).
+
+A delta review of `ff4036a9` closed the four and measured the clamp's cost (Cost, above). Its three low items, fixed:
+the heightfield's cells are visited however far past its edge (they were held within 4 samples of it, so a ring 8
+units out on the same ground as one 2 units out clamped to 0.920 px instead of 0.004; the test now checks x 14 against
+x 20: 0.0169 and 0.0169 px); the test asks for a least strength where the ground never turns edge-on, so a clamp gone
+to 0 fails it (shown by forcing it); and "the plane's to the bit on level ground" is said for rings and discs, a
+rising strip within rounding.

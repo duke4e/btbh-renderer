@@ -42,9 +42,10 @@ files compile to the parent's bytes. Design and decisions: RFC 0018, "Phase 2: s
   - **Its fold clamp** (as revised after review 1, below) is one strength for the source in a view, the least of the
     plane's (as without the flag, at the lifted height) and, wherever the slope makes the surface thinner on screen,
     every heightfield cell and every grid triangle under the shape's band: no fold on the lift's surface at the
-    heightfield's resolution nor on the grid's triangles, within the clamp's margin; the plane's to the bit on level
-    ground. Not covered: a seam where the push's direction turns between grid triangles on a crease, ground folded over
-    on screen, and the cells of a shape wider than 64 samples each way (Known).
+    heightfield's resolution nor on the grid's triangles, within the clamp's margin; on level ground the plane's, to the
+    bit for rings and discs and within rounding for a rising strip. Not covered: a seam where the push's direction
+    turns between grid triangles on a crease, ground folded over on screen, and the cells of a shape wider than 64
+    samples each way (Known).
   - FSR 3's reactive mask, the split line's fade, the sum's clamp, the report and the debug view are unchanged: lifted
     sources draw into the same field.
   - A frame that draws a source on uneven ground needs `production_distortion_lift.vert` beside the post vertex shader;
@@ -79,6 +80,18 @@ files compile to the parent's bytes. Design and decisions: RFC 0018, "Phase 2: s
    where the ground under its band turns edge-on to the camera (a slope as steep as the line of sight). The plane's
    clamp would keep the strength and fold there (the CPU test shows it); a clamp per place would need a fragment
    variant (later, if a play-test asks).
+
+#### Cost
+
+- **Without the flag:** nothing (one flag test a source).
+- **CPU, a lifted source on uneven ground** (the delta review's measures on this PC, review 1's clamp): about 23-33 µs
+  a source and view for rings and discs of v2's size, at most about 280 µs at the 4,096-cell limit, about 0.2 ms for
+  4 rings in 2 views. On level ground a lifted source costs its survey only (as unflagged).
+- **The 64-sample cliff:** a shape wider than 64 samples each way under it (past 4,096 heightfield cells) skips the
+  cells: its clamp costs the grid's triangles and the 30 points only, and no longer sees a feature narrower than a grid
+  cell there (Known).
+- **GPU:** 1,536 vertices a source on uneven ground instead of 6, each with one bilinear read, and the same fill. Not
+  measured.
 
 #### Checks
 
@@ -138,7 +151,8 @@ Four findings, all fixed; the reviewer's probes (`probe.c`, `fold.c`, `fold2.c`)
 - **The strength popped between the paths** (low): on the same level ground the grid's clamp was 2-8 % stronger than
   the plane's (at 1080 lines 16.87 against 16.03 px for radius 2.2 and width 1.4; 13.77 against 12.80 for 5 and 1.5).
   The lifted clamp now takes the plane's points too and its other places only where the slope thins them, so on level
-  ground it is the plane's to the bit: the review's probe 16.033 = 16.033, 9.667 = 9.667, 8.228 = 8.228, 12.799 =
+  ground it is the plane's (to the bit for rings and discs; review 2: within rounding for a rising strip): the review's
+  probe 16.033 = 16.033, 9.667 = 9.667, 8.228 = 8.228, 12.799 =
   12.799 px; the test, four sizes under its own camera, 18.051, 11.199, 8.968, 15.122 px on both; the smoke's ring on
   the grid over level ground 3.5700 px on both.
 - **The culled lifted ring passed without lifted bounds** (low): its PUSH ring's lifted centre lay behind the camera,
@@ -161,6 +175,27 @@ Four findings, all fixed; the reviewer's probes (`probe.c`, `fold.c`, `fold2.c`)
   every frame 0 pixels past 4 levels. Runs verified: 50 run draws, 0 mismatches. `check.ps1` 83/83 (the CPU test now
   7.0 s, 1.6 before); identity in plain mode against the parent's images again 1,105 of 1,107 at 0 px (the SSR half
   smoke's two FSR 3 frames as before); the 393 existing shader files still the parent's; `swift build` complete.
+
+#### Review 2 (a delta review of `ff4036a9`)
+
+All four findings of review 1 closed, the clamp's cost measured as bounded (Cost, above); three low items, fixed:
+- **The cells past the heightfield's edge were skipped** more than about 4 samples out: their range was held to
+  [-4, width + 3]. A ring of radius 4 and width 1 over the review's ridge (sigma 0.3, 0.8 high, along x) clamped to
+  0.004 px at x 0 and 14 but 0.920 at x 20 on the same ground (the edge column carried on). The range is now held only
+  as far as an int needs (a billion); the 4,096-cell limit bounds the cost, and the clamped reads already give no slope
+  across the edge. `btbh_gpu_distortion_test` checks x 14 against x 20 under a camera at each: 0.0169 and 0.0169 px
+  (with the old range, 0.0169 and 0.6550: the test fails).
+- **The fold checks couldn't catch a clamp too strong:** a clamp gone to 0 displaces nothing, which no fold check
+  sees. The test now asks for a least strength where the ground under the band never turns edge-on (half the values
+  printed when they were written): the ridge at -78.75 degrees 0.39 px, the wall at -90 0.42, the bank 0.43 and 0.65,
+  the ring across the edge 1.32, the yawed camera 1.03. With the clamp forced to 0 in `btbh_distortion_pack_lifted`,
+  the test fails (in `check_lift`'s fold check first; with that one skipped, at the ridge's floor); both files restored
+  after, their hashes as before (`30de470e`, `5ba5b542`).
+- **"The plane's to the bit on level ground"** holds for rings and discs; a rising strip's axis is its ends' difference
+  raised by the lift before it on one path and after it on the other, about an ulp apart: the header, the RFC and this
+  file now say so.
+- **After the fixes:** `check.ps1` 83/83; no shader changed (the 393 existing files the parent's); `swift build`
+  complete.
 
 #### Known
 
