@@ -2237,11 +2237,102 @@ static void btbh_gpu_model_store_joint_bounds(
     destination->joint_bound_count = joint_count;
 }
 
+/* (0.30.0) glTF 2.0, 3.7.2.1 (Meshes, Overview): "When normals are not specified, client implementations MUST calculate
+   flat normals and the provided tangents (if present) MUST be ignored." Before 0.30.0 every vertex of a primitive
+   without NORMAL took (0, 1, 0). A triangle's flat normal: the unit normal round which its corners a, b, c, in the
+   file's order and space, turn counter-clockwise (glTF's front face), so outward; false for a triangle without area or
+   with a corner not finite, which keeps the default. (+ 0.0f: no negative zero, as a file's axis has none.) */
+static bool btbh_gpu_model_flat_normal(
+    const float a[3],
+    const float b[3],
+    const float c[3],
+    float normal[3]
+) {
+    const double ab[3] = {(double) b[0] - a[0], (double) b[1] - a[1], (double) b[2] - a[2]};
+    const double ac[3] = {(double) c[0] - a[0], (double) c[1] - a[1], (double) c[2] - a[2]};
+    const double cross[3] = {
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0]
+    };
+    const double length = sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+    if (!(length > 0.0) || !isfinite(length)) {
+        return false;
+    }
+    for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+        normal[axis] = (float) (cross[axis] / length) + 0.0f;
+    }
+    return true;
+}
+
+/* (0.30.0) A flat normal's tangent, glTF's TANGENT being ignored without NORMAL: the loader's default tangent (+x, w 1)
+   at right angles to the normal (+z instead where the normal lies within about 26 degrees of the x axis). The loader
+   makes no MikkTSpace tangents, here or for a primitive with NORMAL and without TANGENT. */
+static void btbh_gpu_model_flat_tangent(const float normal[3], float tangent[4]) {
+    const bool along_x = fabsf(normal[0]) >= 0.9f;
+    const float axis[3] = {along_x ? 0.0f : 1.0f, 0.0f, along_x ? 1.0f : 0.0f};
+    const float along = normal[0] * axis[0] + normal[1] * axis[1] + normal[2] * axis[2];
+    float length_squared = 0.0f;
+    for (uint32_t index = 0u; index < 3u; index += 1u) {
+        tangent[index] = axis[index] - normal[index] * along;
+        length_squared += tangent[index] * tangent[index];
+    }
+    const float length = sqrtf(length_squared);
+    for (uint32_t index = 0u; index < 3u; index += 1u) {
+        tangent[index] /= length;
+    }
+    tangent[3] = 1.0f;
+}
+
+/* (0.30.0) Flat normals for a primitive without NORMAL. `vertices` holds each triangle's three corners in a row,
+   `corner_count` of them (a last one or two left over keep the default), baked as the loop in
+   btbh_gpu_model_decode_vertices bakes them; corner c came from the file's vertex sources[c] (sources NULL: c), whose
+   position in the file's space `file_positions` holds. In the file's order, before any reversal: each triangle's
+   normal (btbh_gpu_model_flat_normal) goes through `normal_matrix` as a file's NORMAL does, its tangent
+   (btbh_gpu_model_flat_tangent) through `transform` as a file's TANGENT does, so they are outward for the renderer's
+   clockwise front and at right angles. */
+static void btbh_gpu_model_set_flat_normals(
+    BTBHGPUModelVertex *vertices,
+    uint32_t corner_count,
+    const uint32_t *sources,
+    const float *file_positions,
+    const float normal_matrix[9],
+    const float transform[16]
+) {
+    for (uint32_t first = 0u; first + 2u < corner_count; first += 3u) {
+        const float *corners[3];
+        for (uint32_t corner = 0u; corner < 3u; corner += 1u) {
+            const uint32_t source = sources != NULL ? sources[first + corner] : first + corner;
+            corners[corner] = &file_positions[(size_t) source * 3u];
+        }
+        float normal[3];
+        if (!btbh_gpu_model_flat_normal(corners[0], corners[1], corners[2], normal)) {
+            continue;
+        }
+        float tangent[4];
+        btbh_gpu_model_flat_tangent(normal, tangent);
+        btbh_gpu_model_transform_direction(normal, normal_matrix);
+        btbh_gpu_model_transform_tangent(tangent, transform);
+        for (uint32_t corner = 0u; corner < 3u; corner += 1u) {
+            memcpy(vertices[first + corner].normal, normal, sizeof(normal));
+            memcpy(vertices[first + corner].tangent, tangent, sizeof(tangent));
+        }
+    }
+}
+
+/* The primitive's vertices, baked with `world_transform`. `indices` and `index_count` hold its indices
+   (btbh_gpu_model_read_indices; NULL and 0 without). A primitive without NORMAL takes flat normals (0.30.0, see
+   btbh_gpu_model_flat_normal): an index-less one in place (its triangles have three vertices each already); an indexed
+   one is expanded, one vertex a corner in its indices' order, each with its source vertex's uv, colour, joints and
+   weights, and its indices are replaced by 0, 1, 2, ... (freed and set here; the caller still owns them). Its bounds
+   and joint boxes are its source vertices', as for any primitive. */
 static bool btbh_gpu_model_decode_vertices(
     BTBHGPUModel *model,
     const cgltf_primitive *primitive,
     const float world_transform[16],
     bool reverse,
+    uint32_t **indices,
+    uint32_t *index_count,
     BTBHGPUModelPrimitive *destination
 ) {
     const cgltf_accessor *positions = btbh_gpu_model_attribute(
@@ -2260,8 +2351,6 @@ static bool btbh_gpu_model_decode_vertices(
     }
 
     const uint32_t vertex_count = (uint32_t) positions->count;
-    const uint32_t vertex_size =
-        vertex_count * (uint32_t) sizeof(BTBHGPUModelVertex);
     BTBHGPUModelVertex *vertices = calloc(
         vertex_count,
         sizeof(*vertices)
@@ -2303,6 +2392,12 @@ static bool btbh_gpu_model_decode_vertices(
             0
         )
     };
+    /* (0.30.0) Without NORMAL: flat normals, and the file's TANGENT ignored (glTF's rule, at
+       btbh_gpu_model_flat_normal). */
+    const bool flat = accessors[1] == NULL;
+    if (flat) {
+        accessors[3] = NULL;
+    }
     BTBHGPUFloatAttribute attributes[7] = {0};
     bool valid = true;
     for (uint32_t index = 0; valid && index < 7u; index += 1u) {
@@ -2371,45 +2466,87 @@ static bool btbh_gpu_model_decode_vertices(
         );
         btbh_gpu_model_include_position(model, vertex->position);
     }
+    /* (0.30.0) The vertices drawn: `vertices` itself, or for an indexed primitive without NORMAL a vertex a corner. */
+    BTBHGPUModelVertex *drawn = vertices;
+    uint32_t drawn_count = vertex_count;
+    if (flat && *indices != NULL) {
+        const uint32_t corner_count = *index_count;
+        uint32_t *sequence = NULL;
+        drawn = NULL;
+        if (corner_count <= UINT32_MAX / (uint32_t) sizeof(BTBHGPUModelVertex)) {
+            drawn = malloc((size_t) corner_count * sizeof(*drawn));
+            sequence = malloc((size_t) corner_count * sizeof(*sequence));
+        }
+        if (drawn == NULL || sequence == NULL) {
+            free(drawn);
+            free(sequence);
+            for (uint32_t index = 0; index < 7u; index += 1u) {
+                btbh_gpu_model_release_attribute(&attributes[index]);
+            }
+            free(vertices);
+            return false;
+        }
+        for (uint32_t corner = 0u; corner < corner_count; corner += 1u) {
+            drawn[corner] = vertices[(*indices)[corner]];
+            sequence[corner] = corner;
+        }
+        btbh_gpu_model_set_flat_normals(drawn, corner_count, *indices, attributes[0].values, normal_matrix,
+            world_transform);
+        free(*indices);
+        *indices = sequence;
+        drawn_count = corner_count;
+    } else if (flat) {
+        btbh_gpu_model_set_flat_normals(vertices, vertex_count, NULL, attributes[0].values, normal_matrix,
+            world_transform);
+    }
     for (uint32_t index = 0; index < 7u; index += 1u) {
         btbh_gpu_model_release_attribute(&attributes[index]);
     }
     /* A primitive without indices draws its vertices in order: its triangles are reversed here, as
        btbh_gpu_model_decode_indices reverses an indexed one's (see there). */
     if (reverse && primitive->indices == NULL) {
-        for (uint32_t first = 0u; first + 2u < vertex_count; first += 3u) {
-            const BTBHGPUModelVertex corner = vertices[first + 1u];
-            vertices[first + 1u] = vertices[first + 2u];
-            vertices[first + 2u] = corner;
+        for (uint32_t first = 0u; first + 2u < drawn_count; first += 3u) {
+            const BTBHGPUModelVertex corner = drawn[first + 1u];
+            drawn[first + 1u] = drawn[first + 2u];
+            drawn[first + 2u] = corner;
         }
     }
 
     if (!btbh_gpu_model_upload_vertices(
             model,
             destination,
-            vertices,
-            vertex_size
+            drawn,
+            drawn_count * (uint32_t) sizeof(BTBHGPUModelVertex)
         )) {
+        if (drawn != vertices) {
+            free(drawn);
+        }
         free(vertices);
         return false;
     }
     destination->positions = malloc(
-        vertex_count * 3u * (uint32_t) sizeof(float)
+        drawn_count * 3u * (uint32_t) sizeof(float)
     );
     if (destination->positions == NULL) {
+        if (drawn != vertices) {
+            free(drawn);
+        }
         free(vertices);
         return false;
     }
-    for (uint32_t index = 0u; index < vertex_count; index += 1u) {
+    for (uint32_t index = 0u; index < drawn_count; index += 1u) {
         memcpy(
             &destination->positions[index * 3u],
-            vertices[index].position,
+            drawn[index].position,
             3u * sizeof(float)
         );
     }
     btbh_gpu_model_store_joint_bounds(destination, vertices, vertex_count);
+    if (drawn != vertices) {
+        free(drawn);
+    }
     free(vertices);
-    destination->vertex_count = vertex_count;
+    destination->vertex_count = drawn_count;
     return true;
 }
 
@@ -2419,17 +2556,57 @@ static bool btbh_gpu_model_decode_vertices(
    under BTBH_GPU_SCENE_CULL_BACK every glTF primitive, skinned or not, showed its inside. `reverse` swaps each
    triangle's second and third corners, on the GPU and in the copy btbh_gpu_model_mesh_copy_indices gives: it is set
    for every primitive except an unskinned one whose baked transform mirrors (a negative determinant), which the bake
-   has already turned clockwise. */
+   has already turned clockwise. `indices` (btbh_gpu_model_read_indices', or 0, 1, 2, ... for a primitive without
+   NORMAL: btbh_gpu_model_decode_vertices) become destination->indices on success; the caller frees them otherwise. */
 static bool btbh_gpu_model_decode_indices(
     BTBHGPUModel *model,
-    const cgltf_primitive *primitive,
+    uint32_t *indices,
+    uint32_t index_count,
     bool reverse,
     BTBHGPUModelPrimitive *destination
 ) {
+    if (indices == NULL) {
+        return true;
+    }
+    if (reverse) {
+        for (uint32_t first = 0u; first + 2u < index_count; first += 3u) {
+            const uint32_t corner = indices[first + 1u];
+            indices[first + 1u] = indices[first + 2u];
+            indices[first + 2u] = corner;
+        }
+    }
+    if (!btbh_gpu_model_upload_indices(
+            model,
+            destination,
+            indices,
+            index_count * (uint32_t) sizeof(uint32_t)
+        )) {
+        return false;
+    }
+    destination->indices = indices;
+    destination->index_count = index_count;
+    return true;
+}
+
+/* A primitive's indices (NULL and 0 without), after a sparse accessor's fixup, each below its POSITION count. False,
+   with none, when they can't be read or one is out of range. */
+static bool btbh_gpu_model_read_indices(
+    const cgltf_primitive *primitive,
+    uint32_t **indices_out,
+    uint32_t *index_count_out
+) {
+    *indices_out = NULL;
+    *index_count_out = 0u;
     if (primitive->indices == NULL) {
         return true;
     }
+    const cgltf_accessor *positions = btbh_gpu_model_attribute(
+        primitive,
+        cgltf_attribute_type_position,
+        0
+    );
     if (
+        positions == NULL ||
         primitive->indices->count == 0 ||
         primitive->indices->count > UINT32_MAX ||
         primitive->indices->count >
@@ -2508,29 +2685,14 @@ static bool btbh_gpu_model_decode_indices(
         valid && index < index_count;
         index += 1u
     ) {
-        valid = indices[index] < destination->vertex_count;
-    }
-    if (valid && reverse) {
-        for (uint32_t first = 0u; first + 2u < index_count; first += 3u) {
-            const uint32_t corner = indices[first + 1u];
-            indices[first + 1u] = indices[first + 2u];
-            indices[first + 2u] = corner;
-        }
-    }
-    if (valid) {
-        valid = btbh_gpu_model_upload_indices(
-            model,
-            destination,
-            indices,
-            index_size
-        );
+        valid = indices[index] < positions->count;
     }
     if (!valid) {
         free(indices);
         return false;
     }
-    destination->indices = indices;
-    destination->index_count = index_count;
+    *indices_out = indices;
+    *index_count_out = index_count;
     return true;
 }
 
@@ -3361,20 +3523,33 @@ static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
                     primitive->material - data->materials + 1
                 )
                 : 0;
+            uint32_t *indices = NULL;
+            uint32_t index_count = 0u;
             valid =
+                btbh_gpu_model_read_indices(
+                    primitive,
+                    &indices,
+                    &index_count
+                ) &&
                 btbh_gpu_model_decode_vertices(
                     model,
                     primitive,
                     vertex_transform,
                     reverse,
+                    &indices,
+                    &index_count,
                     destination
                 ) &&
                 btbh_gpu_model_decode_indices(
                     model,
-                    primitive,
+                    indices,
+                    index_count,
                     reverse,
                     destination
                 );
+            if (destination->indices != indices) {
+                free(indices);
+            }
             output_index += 1u;
         }
     }

@@ -42,6 +42,23 @@
  *   lit (+z culled none, or culled back under the camera's way round; -z lit through normals turned in, culled back
  *   under v2's) SOFT's receiver plane left it stripes, one a texel (7 a row); since 0.28.0's plane none (checked, with
  *   the cases without stripes before). The smooth cubes are for the record. lab-<filter>-<case>.png when dumping.
+ * - Flat normals (0.30.0): glTF 2.0 asks a client to calculate flat normals for a primitive without NORMAL, and to
+ *   ignore its TANGENT. The same cube without NORMAL, its triangles winding-cube.gltf's (the same corners in the same
+ *   order): flat-cube.gltf (its 8 corners shared by its 36 indices, a uv each, and a TANGENT along +y with w -1 to
+ *   ignore), flat-cube-unindexed.gltf (no indices), flat-cube-mirrored.gltf (under a node scaled (-1, 1, 1), its
+ *   positions and indices sparse: the base data is wrong where the sparse values put it right) and
+ *   flat-cube-skinned.gltf (two joints held still, the +x half's corners on joint 1, the -x half's on joint 0, its node
+ *   mirrored, which glTF ignores). Each draws, under every filter and cull above, what its twin with the normals given
+ *   draws, to the byte (and so the reference within the twin's bounds). Their mesh copies and their vertices on the
+ *   GPU, read back: 36 vertices, each triangle three of its own (indexed: the indices 0..35, reversed as above), each
+ *   with its face's outward normal, the renderer's front (clockwise) round it, a unit tangent at right angles to it
+ *   (w 1, -1 under the mirror), the colour white; the uvs, joints and weights of the corners they came from; the model's
+ *   bounds and the skinned cube's joint boxes those of the shared corners.
+ * - Primitives with NORMAL load as before 0.30.0, to the byte: winding-cube*.gltf's, skinned-quad.gltf's and
+ *   skinned-two-part.gltf's vertices and indices on the GPU, read back, hash to what 0.28.0's loader made of them;
+ *   winding-cube.gltf's indices and its vertices' positions, normals, uvs, tangents and colours are the reference
+ *   mesh's bytes. With the loader from before 0.30.0 the flat checks fail (8 vertices, each normal (0, 1, 0)) and these
+ *   pass.
  *
  * BTBH_WINDING_SMOKE_DUMP=<dir> writes the pictures as PNGs: <filter>-<cube>-<cull>.png, <filter>-ground-back.png (no
  * cube) and grazing-<filter>-<cube>-<cull>.png. It needs a GPU and the production shaders; with no device it is skipped
@@ -307,10 +324,14 @@ static uint32_t reference_index(uint32_t k) {
     return file_index(first + (corner == 0u ? 0u : 3u - corner));
 }
 
-static BTBHGPUCustomMesh *create_reference_cube(BTBHGPUWindow *window) {
-    float vertices[24][24];
-    uint32_t indices[36];
-    memset(vertices, 0, sizeof(vertices));
+/* A vertex as the loader and custom meshes have it: position 3, normal 3, uv 2, tangent 4, colour 4, joints 4,
+   weights 4 floats. */
+#define VERTEX_FLOATS 24u
+
+/* The reference's vertices and indices: winding-cube.gltf's indices, and its vertices' positions, normals, uvs,
+   tangents and colours, as the loader makes them, to the byte (the loader packs the joints and weights its own way). */
+static void reference_cube(float vertices[24][VERTEX_FLOATS], uint32_t indices[36]) {
+    memset(vertices, 0, 24u * VERTEX_FLOATS * sizeof(float));
     for (uint32_t index = 0u; index < 24u; ++index) {
         float *vertex = vertices[index];
         cube_vertex(index, &vertex[0], &vertex[3], &vertex[8], &vertex[6]);
@@ -323,6 +344,12 @@ static BTBHGPUCustomMesh *create_reference_cube(BTBHGPUWindow *window) {
     for (uint32_t k = 0u; k < 36u; ++k) {
         indices[k] = reference_index(k);
     }
+}
+
+static BTBHGPUCustomMesh *create_reference_cube(BTBHGPUWindow *window) {
+    float vertices[24][VERTEX_FLOATS];
+    uint32_t indices[36];
+    reference_cube(vertices, indices);
     BTBHGPUCustomMeshReport report;
     memset(&report, 0, sizeof(report));
     BTBHGPUCustomMesh *mesh = smoke_custom_mesh_create(window, vertices, (uint32_t)sizeof(vertices), 24u, indices,
@@ -377,25 +404,48 @@ typedef enum CubeKind {
     CUBE_UNINDEXED,     /* winding-cube-unindexed.gltf */
     CUBE_MIRRORED,      /* winding-cube-mirrored.gltf */
     CUBE_SKINNED,       /* winding-cube-skinned.gltf, animated */
+    CUBE_FLAT,          /* flat-cube.gltf: no NORMAL, 8 shared corners */
+    CUBE_FLAT_UNINDEXED, /* flat-cube-unindexed.gltf: no NORMAL, no indices */
+    CUBE_FLAT_MIRRORED, /* flat-cube-mirrored.gltf: no NORMAL, under a mirror, sparse */
+    CUBE_FLAT_SKINNED,  /* flat-cube-skinned.gltf: no NORMAL, two joints, animated */
     CUBE_KIND_COUNT,
     CUBE_ABSENT = CUBE_KIND_COUNT
 } CubeKind;
 
-static const char *const kind_names[CUBE_KIND_COUNT] = {"mesh", "gltf", "unindexed", "mirrored", "skinned"};
+static const char *const kind_names[CUBE_KIND_COUNT] = {"mesh", "gltf", "unindexed", "mirrored", "skinned", "flat",
+    "flat-unindexed", "flat-mirrored", "flat-skinned"};
 static const char *const fixture_names[CUBE_KIND_COUNT] = {
     NULL,
     "winding-cube.gltf",
     "winding-cube-unindexed.gltf",
     "winding-cube-mirrored.gltf",
     "winding-cube-skinned.gltf",
+    "flat-cube.gltf",
+    "flat-cube-unindexed.gltf",
+    "flat-cube-mirrored.gltf",
+    "flat-cube-skinned.gltf",
 };
+
+static bool kind_skinned(int kind) {
+    return kind == CUBE_SKINNED || kind == CUBE_FLAT_SKINNED;
+}
+
+static bool kind_mirrored(int kind) {
+    return kind == CUBE_MIRRORED || kind == CUBE_FLAT_MIRRORED;
+}
+
+/* A flat cube's twin: the same cube with its normals given (winding-cube*.gltf). */
+static int flat_twin(int kind) {
+    return kind - CUBE_FLAT + CUBE_GLTF;
+}
 
 typedef struct SmokeWindow {
     BTBHGPUWindow *window;
     BTBHGPUCustomMesh *ground;
     BTBHGPUCustomMesh *cube;
     BTBHGPUModel *models[CUBE_KIND_COUNT];
-    BTBHGPUAnimationLibrary *hold;
+    BTBHGPUAnimationLibrary *hold;        /* winding-cube-skinned.gltf's clip */
+    BTBHGPUAnimationLibrary *hold_flat;   /* flat-cube-skinned.gltf's (two joints) */
     BTBHGPUTexture *picture;
 } SmokeWindow;
 
@@ -582,8 +632,8 @@ static uint8_t *picture(SmokeWindow *smoke, CubeKind kind, BTBHGPUSceneCullMode 
             batches[1].kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
             batches[1].model = smoke->models[kind];
         }
-        if (kind == CUBE_SKINNED) {
-            batches[1].animation_library = smoke->hold;
+        if (kind_skinned(kind)) {
+            batches[1].animation_library = kind == CUBE_SKINNED ? smoke->hold : smoke->hold_flat;
             batches[1].animation_index = 0u;
             batches[1].animation_time = 0.25f;
         }
@@ -787,7 +837,7 @@ static bool clockwise_outward(const float *a, const float *b, const float *c) {
 }
 
 static void check_indices(const SmokeWindow *smoke) {
-    for (int kind = CUBE_GLTF; kind < CUBE_KIND_COUNT; ++kind) {
+    for (int kind = CUBE_GLTF; kind <= CUBE_SKINNED; ++kind) {
         const BTBHGPUModel *model = smoke->models[kind];
         BTBHGPUModelMeshInfo info;
         memset(&info, 0, sizeof(info));
@@ -841,32 +891,319 @@ static void check_indices(const SmokeWindow *smoke) {
            "round its outward normal\n");
 }
 
-/* The skinned cube's batch takes a bone palette (so the animated pipeline draws it): one joint, the identity. */
+/* The skinned cubes' batches take a bone palette (so the animated pipeline draws them): the identity for each joint
+   (one for winding-cube-skinned.gltf, two for flat-cube-skinned.gltf). */
 static void check_palette(const SmokeWindow *smoke) {
-    BTBHGPUSceneGeometryBatch batch = base_batch(BTBH_GPU_SCENE_CULL_BACK);
-    batch.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
-    batch.model = smoke->models[CUBE_SKINNED];
-    batch.animation_library = smoke->hold;
-    batch.animation_index = 0u;
-    batch.animation_time = 0.25f;
-    uint32_t *offsets = NULL;
-    uint32_t geometries = 0u;
-    float *matrices = NULL;
-    uint32_t bones = 0u;
-    assert(btbh_gpu_scene_prepare_bones_for_test(&batch, 1u, NULL, &offsets, &geometries, &matrices, &bones, NULL));
-    assert(geometries == 1u && bones == 1u && offsets != NULL && matrices != NULL);
-    assert(offsets[0] != UINT32_MAX);
-    float largest = 0.0f;
-    for (int element = 0; element < 16; ++element) {
-        const float identity = element % 5 == 0 ? 1.0f : 0.0f;
-        const float off = fabsf(matrices[offsets[0] * 16u + (uint32_t)element] - identity);
-        largest = off > largest ? off : largest;
+    for (int kind = CUBE_SKINNED; kind <= CUBE_FLAT_SKINNED; kind += CUBE_FLAT_SKINNED - CUBE_SKINNED) {
+        const uint32_t joints = kind == CUBE_SKINNED ? 1u : 2u;
+        BTBHGPUSceneGeometryBatch batch = base_batch(BTBH_GPU_SCENE_CULL_BACK);
+        batch.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
+        batch.model = smoke->models[kind];
+        batch.animation_library = kind == CUBE_SKINNED ? smoke->hold : smoke->hold_flat;
+        batch.animation_index = 0u;
+        batch.animation_time = 0.25f;
+        uint32_t *offsets = NULL;
+        uint32_t geometries = 0u;
+        float *matrices = NULL;
+        uint32_t bones = 0u;
+        assert(btbh_gpu_scene_prepare_bones_for_test(&batch, 1u, NULL, &offsets, &geometries, &matrices, &bones,
+            NULL));
+        assert(geometries == 1u && bones == joints && offsets != NULL && matrices != NULL);
+        assert(offsets[0] != UINT32_MAX);
+        float largest = 0.0f;
+        for (uint32_t element = 0u; element < 16u * joints; ++element) {
+            const float identity = element % 16u % 5u == 0u ? 1.0f : 0.0f;
+            const float off = fabsf(matrices[offsets[0] * 16u + element] - identity);
+            largest = off > largest ? off : largest;
+        }
+        printf("%s cube: its draw takes a palette of %u bone%s (the animated pipeline), %g off the identity at most\n",
+            kind_names[kind], bones, bones == 1u ? "" : "s", (double)largest);
+        assert(largest <= 1.0e-6f);
+        free(offsets);
+        free(matrices);
     }
-    printf("skinned cube: its draw takes a palette of %u bone (the animated pipeline), %g off the identity at most\n",
-        bones, (double)largest);
-    assert(largest <= 1.0e-6f);
-    free(offsets);
-    free(matrices);
+}
+
+/* ---- The loaded vertices on the GPU ---- */
+
+/* `size` bytes of `buffer` from `offset`, read back through SDL_GPU (after the thread's upload batch). */
+static uint8_t *read_buffer(BTBHGPUWindow *window, SDL_GPUBuffer *buffer, uint32_t offset, uint32_t size) {
+    SDL_GPUDevice *device = window->device->gpu;
+    btbh_gpu_upload_batch_flush(device, BTBH_GPU_UPLOAD_FLUSH_READBACK);
+    SDL_GPUTransferBufferCreateInfo info;
+    SDL_zero(info);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    info.size = size;
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    assert(transfer != NULL);
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    assert(command != NULL);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    SDL_GPUBufferRegion source;
+    SDL_zero(source);
+    source.buffer = buffer;
+    source.offset = offset;
+    source.size = size;
+    SDL_GPUTransferBufferLocation destination;
+    SDL_zero(destination);
+    destination.transfer_buffer = transfer;
+    SDL_DownloadFromGPUBuffer(copy, &source, &destination);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    assert(fence != NULL);
+    assert(SDL_WaitForGPUFences(device, true, &fence, 1u));
+    SDL_ReleaseGPUFence(device, fence);
+    uint8_t *bytes = malloc(size);
+    assert(bytes != NULL);
+    const void *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    assert(mapped != NULL);
+    memcpy(bytes, mapped, size);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    return bytes;
+}
+
+/* A loaded primitive's vertices (VERTEX_FLOATS a vertex) and indices (NULL without) as its GPU buffers hold them. */
+typedef struct GpuPrimitive {
+    float *vertices;
+    uint32_t vertex_count;
+    uint32_t *indices;
+    uint32_t index_count;
+} GpuPrimitive;
+
+static GpuPrimitive read_primitive(BTBHGPUWindow *window, const BTBHGPUModel *model, uint32_t mesh) {
+    assert(mesh < model->primitive_count);
+    const BTBHGPUModelPrimitive *primitive = &model->primitives[mesh];
+    GpuPrimitive result;
+    memset(&result, 0, sizeof(result));
+    const uint32_t vertex_bytes = VERTEX_FLOATS * (uint32_t)sizeof(float);
+    assert(primitive->vertex_base >= 0 && primitive->vertex_count > 0u);
+    result.vertex_count = primitive->vertex_count;
+    result.vertices = (float *)read_buffer(window, primitive->vertex_buffer,
+        (uint32_t)primitive->vertex_base * vertex_bytes, primitive->vertex_count * vertex_bytes);
+    result.index_count = primitive->index_count;
+    if (primitive->index_count > 0u) {
+        result.indices = (uint32_t *)read_buffer(window, primitive->index_buffer,
+            primitive->first_index * (uint32_t)sizeof(uint32_t), primitive->index_count * (uint32_t)sizeof(uint32_t));
+    }
+    return result;
+}
+
+static void free_primitive(GpuPrimitive *primitive) {
+    free(primitive->vertices);
+    free(primitive->indices);
+    memset(primitive, 0, sizeof(*primitive));
+}
+
+/* FNV-1a, 64 bits. */
+static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
+    const uint8_t *at = (const uint8_t *)bytes;
+    for (size_t index = 0u; index < size; ++index) {
+        hash ^= at[index];
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
+}
+
+/* The fixtures with NORMAL: each primitive's vertex count, index count, vertex bytes and index bytes on the GPU, hashed,
+   as 0.28.0's loader (master 0ff9583b) made them. Their values need no rounding (unit axes, identity or mirroring
+   transforms), so any compiler's build makes the same bytes. */
+typedef struct NormalFixture {
+    const char *name;
+    uint32_t meshes;
+    uint64_t hashes[2];
+} NormalFixture;
+
+static const NormalFixture normal_fixtures[] = {
+    {"winding-cube.gltf", 1u, {0x2ec90a94ac91a9f9ull}},
+    {"winding-cube-unindexed.gltf", 1u, {0x94cfe98cecc6c701ull}},
+    {"winding-cube-mirrored.gltf", 1u, {0xe1b7ab206bd58879ull}},
+    {"winding-cube-skinned.gltf", 1u, {0x2ec90a94ac91a9f9ull}},   /* (winding-cube.gltf's: its joint 0 at weight 1) */
+    {"skinned-quad.gltf", 1u, {0x7a8de9b381cdccc5ull}},
+    {"skinned-two-part.gltf", 2u, {0xbb057a29ea6bae49ull, 0x9713fb43d5bba329ull}},
+};
+
+static void check_with_normals(SmokeWindow *smoke) {
+    bool same = true;
+    for (size_t fixture = 0u; fixture < sizeof(normal_fixtures) / sizeof(normal_fixtures[0]); ++fixture) {
+        const NormalFixture *given = &normal_fixtures[fixture];
+        char path[1200];
+        (void)snprintf(path, sizeof(path), "%s/%s", BTBH_GPU_SMOKE_FIXTURE_DIR, given->name);
+        BTBHGPUModelReport report;
+        memset(&report, 0, sizeof(report));
+        BTBHGPUModel *model = btbh_gpu_window_model_load(smoke->window, path, &report);
+        if (model == NULL) {
+            fprintf(stderr, "%s: %s\n", given->name, report.message);
+        }
+        assert(model != NULL && model->primitive_count == given->meshes);
+        for (uint32_t mesh = 0u; mesh < given->meshes; ++mesh) {
+            GpuPrimitive gpu = read_primitive(smoke->window, model, mesh);
+            uint64_t hash = 0xcbf29ce484222325ull;
+            hash = fnv1a(hash, &gpu.vertex_count, sizeof(gpu.vertex_count));
+            hash = fnv1a(hash, &gpu.index_count, sizeof(gpu.index_count));
+            hash = fnv1a(hash, gpu.vertices, (size_t)gpu.vertex_count * VERTEX_FLOATS * sizeof(float));
+            if (gpu.indices != NULL) {
+                hash = fnv1a(hash, gpu.indices, (size_t)gpu.index_count * sizeof(uint32_t));
+            }
+            printf("with NORMAL: %s mesh %u: %u vertices, %u indices, bytes hash %016llx (0.28.0's %016llx)\n",
+                given->name, mesh, gpu.vertex_count, gpu.index_count, (unsigned long long)hash,
+                (unsigned long long)given->hashes[mesh]);
+            same = same && hash == given->hashes[mesh];
+            if (fixture == 0u) {
+                /* winding-cube.gltf: the reference mesh's positions, normals, uvs, tangents, colours and indices (its
+                   joints and weights are packed: weight 1 in slot 1). */
+                float vertices[24][VERTEX_FLOATS];
+                uint32_t indices[36];
+                reference_cube(vertices, indices);
+                assert(gpu.vertex_count == 24u && gpu.index_count == 36u);
+                for (uint32_t vertex = 0u; vertex < 24u; ++vertex) {
+                    assert(memcmp(&gpu.vertices[vertex * VERTEX_FLOATS], vertices[vertex], 16u * sizeof(float)) == 0);
+                }
+                assert(memcmp(gpu.indices, indices, sizeof(indices)) == 0);
+            }
+            free_primitive(&gpu);
+        }
+        btbh_gpu_model_destroy(model);
+    }
+    printf("with NORMAL: winding-cube.gltf's indices and vertices (but their packed joints and weights) on the GPU are "
+           "the reference mesh's, to the byte\n");
+    assert(same);
+}
+
+/* A flat cube's face for its triangle t (of the file's 12, two a face), the outward normal in the model's space. */
+static void face_normal(int kind, uint32_t t, float normal[3]) {
+    const float *n = cube_normals[t / 2u];
+    normal[0] = kind_mirrored(kind) ? -n[0] : n[0];
+    normal[1] = n[1];
+    normal[2] = n[2];
+}
+
+static void check_flat(SmokeWindow *smoke) {
+    for (int kind = CUBE_FLAT; kind < CUBE_KIND_COUNT; ++kind) {
+        const BTBHGPUModel *model = smoke->models[kind];
+        const bool unindexed = kind == CUBE_FLAT_UNINDEXED;
+        const bool mirrored = kind_mirrored(kind);
+        const bool skinned = kind_skinned(kind);
+        /* Each triangle has three vertices of its own. */
+        BTBHGPUModelMeshInfo info;
+        memset(&info, 0, sizeof(info));
+        assert(btbh_gpu_model_mesh_info(model, 0u, &info) == BTBH_GPU_OK);
+        if (info.vertex_count != 36u) {
+            fprintf(stderr, "%s: %u vertices, not 36\n", kind_names[kind], info.vertex_count);
+        }
+        assert(info.vertex_count == 36u);
+        assert(info.index_count == (unindexed ? 0u : 36u));
+        float positions[36 * 3];
+        assert(btbh_gpu_model_mesh_copy_positions(model, 0u, positions, 36u * 3u) == BTBH_GPU_OK);
+        uint32_t indices[36];
+        if (unindexed) {
+            assert(btbh_gpu_model_mesh_copy_indices(model, 0u, NULL, 0u) == BTBH_GPU_OK);
+            for (uint32_t k = 0u; k < 36u; ++k) {
+                indices[k] = k;
+            }
+        } else {
+            assert(btbh_gpu_model_mesh_copy_indices(model, 0u, indices, 36u) == BTBH_GPU_OK);
+            /* 0..35, each triangle's corners 1 and 2 swapped (the mirrored cube's in order). */
+            for (uint32_t k = 0u; k < 36u; ++k) {
+                const uint32_t corner = k % 3u;
+                const uint32_t expected = mirrored ? k : k - corner + (corner == 0u ? 0u : 3u - corner);
+                assert(indices[k] == expected);
+            }
+        }
+        GpuPrimitive gpu = read_primitive(smoke->window, model, 0u);
+        assert(gpu.vertex_count == 36u && gpu.index_count == info.index_count);
+        assert(unindexed || memcmp(gpu.indices, indices, sizeof(indices)) == 0);
+        for (uint32_t k = 0u; k < 36u; ++k) {
+            /* The drawn corner k: the file's, mirrored or reversed as its twin's. */
+            float expected[3];
+            file_position(mirrored ? file_index(k) : reference_index(k), expected);
+            if (mirrored) {
+                expected[0] = 0.0f - expected[0];
+            }
+            assert(same_position(&positions[indices[k] * 3u], expected));
+            assert(same_position(&gpu.vertices[indices[k] * VERTEX_FLOATS], expected));
+        }
+        for (uint32_t t = 0u; t < 12u; ++t) {
+            float normal[3];
+            face_normal(kind, t, normal);
+            const float *corners[3];
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                corners[c] = &gpu.vertices[indices[t * 3u + c] * VERTEX_FLOATS];
+            }
+            /* The renderer's front: clockwise round the outward normal. */
+            const float ab[3] = {corners[1][0] - corners[0][0], corners[1][1] - corners[0][1],
+                corners[1][2] - corners[0][2]};
+            const float ac[3] = {corners[2][0] - corners[0][0], corners[2][1] - corners[0][1],
+                corners[2][2] - corners[0][2]};
+            float turn[3];
+            cross3(ab, ac, turn);
+            assert(dot3(turn, normal) < 0.0f);
+            assert(clockwise_outward(corners[0], corners[1], corners[2]));
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                const float *vertex = corners[c];
+                const float *vertex_normal = &vertex[3];
+                const float *uv = &vertex[6];
+                const float *tangent = &vertex[8];
+                const float *colour = &vertex[12];
+                const float *joints = &vertex[16];
+                const float *weights = &vertex[20];
+                if (!(vertex_normal[0] == normal[0] && vertex_normal[1] == normal[1] &&
+                        vertex_normal[2] == normal[2])) {
+                    fprintf(stderr, "%s: triangle %u's corner %u has the normal (%g, %g, %g), not (%g, %g, %g)\n",
+                        kind_names[kind], t, c, (double)vertex_normal[0], (double)vertex_normal[1],
+                        (double)vertex_normal[2], (double)normal[0], (double)normal[1], (double)normal[2]);
+                }
+                assert(vertex_normal[0] == normal[0] && vertex_normal[1] == normal[1] &&
+                    vertex_normal[2] == normal[2]);
+                assert(fabsf(dot3(tangent, vertex_normal)) <= 1.0e-6f);
+                assert(fabsf(dot3(tangent, tangent) - 1.0f) <= 1.0e-6f);
+                assert(tangent[3] == (mirrored ? -1.0f : 1.0f));
+                assert(colour[0] == 1.0f && colour[1] == 1.0f && colour[2] == 1.0f && colour[3] == 1.0f);
+                /* Its corner's joint (the skinned cube's +x half joint 1, the rest joint 0) at weight 1, as the loader
+                   packs it. */
+                float expected_joints[4] = {skinned && vertex[0] > 0.0f ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+                float expected_weights[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                btbh_gpu_model_pack_gltf_bone_weights(expected_joints, expected_weights);
+                assert(memcmp(joints, expected_joints, sizeof(expected_joints)) == 0);
+                assert(memcmp(weights, expected_weights, sizeof(expected_weights)) == 0);
+                if (kind == CUBE_FLAT) {
+                    /* Its corner's uv: (x + 0.5, z + 0.5). */
+                    assert(uv[0] == vertex[0] + 0.5f && uv[1] == vertex[2] + 0.5f);
+                } else if (unindexed) {
+                    float file_uv[2];
+                    float unused[3];
+                    float unused_normal[3];
+                    cube_vertex(reference_index(indices[t * 3u + c]), unused, unused_normal, unused, file_uv);
+                    assert(uv[0] == file_uv[0] && uv[1] == file_uv[1]);
+                }
+            }
+        }
+        /* The model's bounds are its twin's; its joint boxes (the TAAU's moving bodies) the twin's (one joint, the
+           cube), the skinned cube's those of the corners each of its two joints weighs. */
+        const BTBHGPUModel *twin = smoke->models[flat_twin(kind)];
+        for (int axis = 0; axis < 3; ++axis) {
+            assert(model->minimum[axis] == twin->minimum[axis] && model->maximum[axis] == twin->maximum[axis]);
+        }
+        const BTBHGPUModelPrimitive *primitive = &model->primitives[0];
+        const BTBHGPUModelPrimitive *twin_primitive = &twin->primitives[0];
+        assert(primitive->joint_bounds != NULL && twin_primitive->joint_bound_count == 1u);
+        if (skinned) {
+            assert(primitive->joint_bound_count == 2u);
+            for (uint32_t joint = 0u; joint < 2u; ++joint) {
+                const float *box = &primitive->joint_bounds[joint * 6u];
+                const float x = joint == 0u ? -0.5f : 0.5f;
+                assert(box[0] == x && box[1] == -0.5f && box[2] == -0.5f);
+                assert(box[3] == x && box[4] == 0.5f && box[5] == 0.5f);
+            }
+        } else {
+            assert(primitive->joint_bound_count == 1u);
+            assert(memcmp(primitive->joint_bounds, twin_primitive->joint_bounds, 6u * sizeof(float)) == 0);
+        }
+        free_primitive(&gpu);
+        printf("%s: 36 vertices, three a triangle, each its face's outward normal (the clockwise front round it), a "
+               "unit tangent at right angles to it, its corner's attributes; bounds as %s's\n", kind_names[kind],
+            kind_names[flat_twin(kind)]);
+    }
 }
 
 /* ---- The pictures against the reference ---- */
@@ -892,8 +1229,16 @@ static void check_filter(SmokeWindow *smoke, uint8_t filter) {
     expect_outside(what, reference);
 
     for (int kind = 0; kind < CUBE_KIND_COUNT; ++kind) {
-        const uint32_t pixels = kind == CUBE_MIRRORED ? MIRRORED_PIXELS : (kind == CUBE_SKINNED ? SKINNED_PIXELS : 0u);
-        const int levels = kind == CUBE_MIRRORED ? MIRRORED_LEVELS : (kind == CUBE_SKINNED ? SKINNED_LEVELS : 0);
+        const uint32_t pixels = kind_mirrored(kind) ? MIRRORED_PIXELS : (kind_skinned(kind) ? SKINNED_PIXELS : 0u);
+        const int levels = kind_mirrored(kind) ? MIRRORED_LEVELS : (kind_skinned(kind) ? SKINNED_LEVELS : 0);
+        if (kind >= CUBE_FLAT) {
+            /* Without NORMAL: the twin's pictures (its normals given), to the byte. */
+            for (int cull = 0; cull < BTBH_GPU_SCENE_CULL_COUNT; ++cull) {
+                (void)snprintf(what, sizeof(what), "%s %s %s against %s (normals given)", filter_names[filter],
+                    kind_names[kind], cull_names[cull], kind_names[flat_twin(kind)]);
+                expect_match(what, pictures[kind][cull], pictures[flat_twin(kind)][cull], 0u, 0);
+            }
+        }
         if (kind != CUBE_MESH) {
             (void)snprintf(what, sizeof(what), "%s %s back against the reference", filter_names[filter],
                 kind_names[kind]);
@@ -1320,6 +1665,13 @@ static SmokeWindow open_window(BTBHGPUDevice *device) {
         fprintf(stderr, "winding-cube-skinned.gltf's clip: %s\n", animation_report.message);
     }
     assert(smoke.hold != NULL);
+    memset(&animation_report, 0, sizeof(animation_report));
+    smoke.hold_flat = btbh_gpu_animation_library_load(BTBH_GPU_SMOKE_FIXTURE_DIR "/flat-cube-skinned.gltf",
+        &animation_report);
+    if (smoke.hold_flat == NULL) {
+        fprintf(stderr, "flat-cube-skinned.gltf's clip: %s\n", animation_report.message);
+    }
+    assert(smoke.hold_flat != NULL);
     BTBHGPUTextureReport texture_report;
     memset(&texture_report, 0, sizeof(texture_report));
     smoke.picture = btbh_gpu_window_render_target_create(smoke.window, WIDTH, HEIGHT, BTBH_GPU_TEXTURE_FILTER_NEAREST,
@@ -1330,6 +1682,7 @@ static SmokeWindow open_window(BTBHGPUDevice *device) {
 
 static void close_window(SmokeWindow *smoke) {
     btbh_gpu_texture_destroy(smoke->picture);
+    btbh_gpu_animation_library_destroy(smoke->hold_flat);
     btbh_gpu_animation_library_destroy(smoke->hold);
     for (int kind = CUBE_GLTF; kind < CUBE_KIND_COUNT; ++kind) {
         btbh_gpu_model_destroy(smoke->models[kind]);
@@ -1372,6 +1725,8 @@ int main(void) {
     SmokeWindow smoke = open_window(device);
 
     check_indices(&smoke);
+    check_with_normals(&smoke);
+    check_flat(&smoke);
     check_palette(&smoke);
     for (uint8_t filter = 0u; filter < BTBH_GPU_SCENE_SHADOW_FILTER_COUNT; ++filter) {
         check_filter(&smoke, filter);
