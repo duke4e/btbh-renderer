@@ -47,6 +47,12 @@
 #if BTBH_LEAN_SPOT_ONLY && !(BTBH_LEAN && BTBH_DIRECTIONAL_SHADOWS)
 #error "BTBH_LEAN_SPOT_ONLY is a BTBH_LEAN variant with the shadow block (RFC 0022)"
 #endif
+// RFC 0028 (since 0.31.0, BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): the dithered height fade, in the fifteen _fade
+// files only (BTBH_HEIGHT_FADE 1), which a faded batch the depth prepass doesn't draw draws with: one more term in the
+// one discard (production_height_fade.hlsli), nothing else. 0 (every other file): this shader as it was, to the byte.
+#ifndef BTBH_HEIGHT_FADE
+#define BTBH_HEIGHT_FADE 0
+#endif
 // (A surface variant branch the lean tier drops, drawn as SURFACE_NONE: its condition is never true.)
 #if BTBH_LEAN
 #define BTBH_LEAN_OUT && false
@@ -65,6 +71,9 @@
 // (RFC 0022: the lean tier's flat ice takes btbh_ice_defaults from it.)
 #if BTBH_COVER || BTBH_LEAN
 #include "production_cover.hlsli"
+#endif
+#if BTBH_HEIGHT_FADE
+#include "production_height_fade.hlsli"
 #endif
 
 Texture2D<float4> albedo_texture : register(t0, space2);
@@ -308,7 +317,17 @@ struct FragmentInput
     float3 world_position : TEXCOORD2;
     float3 world_normal : TEXCOORD3;
     float3 world_tangent : TEXCOORD4;
+#if BTBH_HEIGHT_FADE
+    // RFC 0028: the instance's custom floats taken flat in the _fade files (the same at every vertex; the vertex
+    // shaders pass them as before), as the FX card's are: the height and the amount reach the cut as set, an infinity
+    // as it is where interpolation makes it a NaN, a finite value without a ULP's wobble. Custom x and w (the light
+    // factor, GLITTER's level, a world detail's seed) are exact here too, where the other files interpolate them: the
+    // same result except at a rounding edge, such as a custom x of +infinity (lit here; a NaN, dark, there) or a seed
+    // of 2^22 or more (btbh_gpu.h, RFC 0028).
+    nointerpolation float4 instance_custom : TEXCOORD5;
+#else
     float4 instance_custom : TEXCOORD5;
+#endif
     float3 world_bitangent : TEXCOORD6;
     float4 surface_data : TEXCOORD7;
     // 0 static, 1 skinned; RFC 0009: below 0, a world-detail table index (btbh_world_detail_table_unpack).
@@ -2993,7 +3012,16 @@ FragmentOutput shade_fragment(FragmentInput input)
         + btbh_rain_ripples(input);
 #endif
     // The only discard: the alpha cut-off, the dig mask and the coverage cut, after the last derivative.
+#if BTBH_HEIGHT_FADE
+    // RFC 0028: and the height fade's cut, by the instance's height and amount (custom y and z), the batch's band and
+    // least opacity (surface_parameters1.zw) and the frame's phase (lamp_controls.z, 0 but under
+    // BTBH_GPU_SCENE_HEIGHT_FADE=temporal), at the lifted, unbent world y.
+    if (albedo_sample.a < alpha_cutoff || dug || btbh_coverage_cut ||
+        btbh_height_fade_cut(input.pixel_position.xy, input.world_position.y, input.instance_custom,
+            surface_parameters1.zw, (uint)lamp_controls.z))
+#else
     if (albedo_sample.a < alpha_cutoff || dug || btbh_coverage_cut)
+#endif
     {
         discard;
     }

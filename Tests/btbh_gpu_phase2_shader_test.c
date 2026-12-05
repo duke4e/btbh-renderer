@@ -272,9 +272,101 @@ static int check_fx_card_files(void)
     return 1;
 }
 
+/* The whole of a text artifact (NUL-terminated, malloc'd), or NULL. */
+static char *read_text(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    long size;
+    char *text;
+
+    if (file == NULL ||
+        fseek(file, 0, SEEK_END) != 0 ||
+        (size = ftell(file)) < 0 ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "missing Phase 2 shader artifact: %s\n", path);
+        if (file != NULL) {
+            fclose(file);
+        }
+        return NULL;
+    }
+    text = (char *)malloc((size_t)size + 1u);
+    if (text == NULL || fread(text, 1u, (size_t)size, file) != (size_t)size) {
+        free(text);
+        fclose(file);
+        return NULL;
+    }
+    fclose(file);
+    text[size] = '\0';
+    return text;
+}
+
+/* RFC 0028 (0.31.0): the height fade's fifteen scene files read nothing new: each one's reflection (samplers, blocks,
+   inputs, outputs) is its sibling's to the byte, and each takes the custom floats flat (its MSL's user(locn5) flat;
+   the sibling's interpolated, as before). The prepass's production_prepass_fade.frag has no sampler and one block,
+   reads the scene vertex shaders' world position and custom floats at locations 2 and 5 (TEXCOORD2, TEXCOORD5; the
+   custom floats flat), writes no colour, and its MSL takes the block at buffer 0 and those inputs at user(locn2) and
+   user(locn5), no texture. 1 when they do. */
+static int check_height_fade_files(void)
+{
+    static const char *const siblings[15] = {
+        "production_model", "production_model_2d_shadows", "production_model_unshadowed", "production_model_rc",
+        "production_model_rc_2d_shadows", "production_model_rc_unshadowed", "production_model_cover",
+        "production_model_cover_2d_shadows", "production_model_cover_unshadowed", "production_model_cover_rc",
+        "production_model_cover_rc_2d_shadows", "production_model_cover_rc_unshadowed", "production_model_lean",
+        "production_model_lean_spot", "production_model_lean_unshadowed",
+    };
+    for (int index = 0; index < 15; ++index) {
+        char sibling_path[1024];
+        char fade_path[1024];
+        (void)snprintf(sibling_path, sizeof(sibling_path), "%s/%s.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            siblings[index]);
+        (void)snprintf(fade_path, sizeof(fade_path), "%s/%s_fade.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            siblings[index]);
+        char *sibling = read_text(sibling_path);
+        char *fade = read_text(fade_path);
+        const int same = sibling != NULL && fade != NULL && strcmp(sibling, fade) == 0;
+        if (!same) {
+            fprintf(stderr, "%s's reflection isn't its sibling's\n", fade_path);
+        }
+        free(sibling);
+        free(fade);
+        if (!same) {
+            return 0;
+        }
+        char sibling_msl[1024];
+        char fade_msl[1024];
+        (void)snprintf(sibling_msl, sizeof(sibling_msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            siblings[index]);
+        (void)snprintf(fade_msl, sizeof(fade_msl), "%s/%s_fade.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            siblings[index]);
+        if (!require_text(fade_msl, "in_var_TEXCOORD5 [[user(locn5), flat]]") ||
+            !require_text(sibling_msl, "in_var_TEXCOORD5 [[user(locn5)]]")) {
+            return 0;
+        }
+    }
+    char reflection[1024];
+    char msl[1024];
+    (void)snprintf(reflection, sizeof(reflection), "%s/production_prepass_fade.frag.json",
+        BTBH_PRODUCTION_SHADER_OUTPUT_DIR);
+    (void)snprintf(msl, sizeof(msl), "%s/production_prepass_fade.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR);
+    return require_text(reflection,
+               "\"samplers\": 0, \"storage_textures\": 0, \"storage_buffers\": 0, \"uniform_buffers\": 1") &&
+        require_text(reflection, "\"name\": \"in.var.TEXCOORD2\", \"type\": \"float3\", \"location\": 2") &&
+        require_text(reflection, "\"name\": \"in.var.TEXCOORD5\", \"type\": \"float4\", \"location\": 5") &&
+        require_text(reflection, "\"outputs\": []") &&
+        require_text(msl, "[[user(locn2)]]") &&
+        require_text(msl, "[[user(locn5), flat]]") &&
+        require_text(msl, "[[buffer(0)]]") &&
+        forbid_text(msl, "[[buffer(1)]]") &&
+        forbid_text(msl, "[[texture(");
+}
+
 int main(void)
 {
     if (!check_fx_card_files()) {
+        return 1;
+    }
+    if (!check_height_fade_files()) {
         return 1;
     }
     if (!require_text(

@@ -420,6 +420,26 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_volume_froxel_anchor.comp|compute"
         "production_volume_froxel_global_cap_anchor.comp|compute"
         "production_volume_analytic_anchor.frag|fragment"
+        # The dithered height fade (RFC 0028, since 0.31.0, BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): the depth prepass's
+        # fragment shader for a faded batch (production_height_fade.hlsli's cut, in place of production_shadow_fast.frag),
+        # and the fifteen scene fragment shaders a faded batch the prepass doesn't draw can take, each its sibling with
+        # BTBH_HEIGHT_FADE (production_model.frag.hlsl's one discard gains the cut). All sixteen make metallibs.
+        "production_prepass_fade.frag|fragment"
+        "production_model_fade.frag|fragment"
+        "production_model_2d_shadows_fade.frag|fragment"
+        "production_model_unshadowed_fade.frag|fragment"
+        "production_model_rc_fade.frag|fragment"
+        "production_model_rc_2d_shadows_fade.frag|fragment"
+        "production_model_rc_unshadowed_fade.frag|fragment"
+        "production_model_cover_fade.frag|fragment"
+        "production_model_cover_2d_shadows_fade.frag|fragment"
+        "production_model_cover_unshadowed_fade.frag|fragment"
+        "production_model_cover_rc_fade.frag|fragment"
+        "production_model_cover_rc_2d_shadows_fade.frag|fragment"
+        "production_model_cover_rc_unshadowed_fade.frag|fragment"
+        "production_model_lean_fade.frag|fragment"
+        "production_model_lean_spot_fade.frag|fragment"
+        "production_model_lean_unshadowed_fade.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -468,6 +488,26 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model.frag.hlsl"
+            )
+        endif()
+        # RFC 0028 (0.31.0): the height fade's files: production_model.frag.hlsl's fifteen _fade siblings (built from its
+        # source with BTBH_HEIGHT_FADE, the _cover and _lean ones taken by the rule above too) and the prepass's
+        # production_prepass_fade.frag, both with the fade's cut.
+        if(_shader_name MATCHES "^production_model.*_fade\\.frag$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model.frag.hlsl"
+            )
+        endif()
+        if(
+            _shader_name MATCHES "^production_model.*_fade\\.frag$" OR
+            _shader_name STREQUAL "production_prepass_fade.frag"
+        )
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_height_fade.hlsli"
             )
         endif()
         # RFC 0013: the lit particle's shadow variants, built from its source with a define.
@@ -1126,6 +1166,29 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(
             NAME btbh_gpu_fx_card
             COMMAND btbh_gpu_fx_card_test
+        )
+
+        # RFC 0028 (0.31.0): the height fade's C copy (the steps, the band, the least opacity, NaN and the infinities,
+        # the phase) and its refusals, without a GPU.
+        add_executable(btbh_gpu_height_fade_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_height_fade_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_height_fade_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(btbh_gpu_height_fade_test PRIVATE btbh_gpu SDL3::SDL3-static)
+        if(MSVC)
+            target_compile_options(btbh_gpu_height_fade_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_height_fade_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+            target_link_libraries(btbh_gpu_height_fade_test PRIVATE m)
+        endif()
+        add_test(
+            NAME btbh_gpu_height_fade
+            COMMAND btbh_gpu_height_fade_test
         )
 
         # RFC 0013: the lit particle's C copies (the wrap, the phase, the transmission, the fog and its make-up), the
@@ -2245,6 +2308,46 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_fx_card_smoke COMMAND btbh_gpu_scene_fx_card_smoke)
         set_tests_properties(btbh_gpu_scene_fx_card_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # The dithered height fade (RFC 0028, since 0.31.0, BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): a faded tower over a
+        # contrasting red box and ground, drawn through the prepass and through the _fade files and read back against
+        # the C copy (the cut height, the band's ramp, the least opacity, F 0 and A 1 to the byte, what lies below H and
+        # behind a cut pixel, the shadows, the two paths alike), every file a frame can pick (shadows, cascades, cover,
+        # lean), the refusals, the prewarm, a folder without the fade files, a negative control, and in runs (hidden
+        # windows).
+        add_executable(btbh_gpu_height_fade_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_height_fade_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_height_fade_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_height_fade_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_height_fade_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_height_fade_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_height_fade_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_height_fade_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_height_fade_smoke COMMAND btbh_gpu_height_fade_smoke)
+        set_tests_properties(btbh_gpu_height_fade_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_height_fade_smoke_cost_log COMMAND btbh_gpu_height_fade_smoke)
+        set_tests_properties(btbh_gpu_height_fade_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_HEIGHT_FADE_SMOKE_COST_LOG=1"
+        )
+
         # btbh_gpu_window_font_load_ex (RFC 0004 A): its checks, and a line of text at 10, 12 and
         # 16 px with and without it, read back into PNGs (font-smoke/ in the build directory).
         add_executable(btbh_gpu_font_smoke
@@ -2564,7 +2667,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         # particle smoke runs of lit particles with RFC 0013 phase 2's particle shadow, interleaved with unflagged ones,
         # and (0.18.0) the cover smoke runs of covered batches, and (0.20.0) the prepass smoke the depth prepass's runs,
         # and (0.27.1) the soft fade smoke runs of flagged cards beside an unflagged one, and (0.28.0) the FX card smoke
-        # runs of FX cards.
+        # runs of FX cards, and (0.31.0) the height fade smoke runs of faded towers beside unfaded ones (the prepass's
+        # fade block among them).
         # (The height lift and prewarm smokes draw no run.)
         foreach(_verify_smoke
             btbh_gpu_scene_runs_smoke
@@ -2581,6 +2685,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_scene_lean_smoke
             btbh_gpu_scene_soft_fade_smoke
             btbh_gpu_scene_fx_card_smoke
+            btbh_gpu_height_fade_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES

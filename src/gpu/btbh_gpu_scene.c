@@ -5,6 +5,7 @@
 #include "btbh_gpu_sdf_terrain_internal.h"
 #include "btbh_gpu_world_detail.h"
 #include "btbh_gpu_height_lift.h"
+#include "btbh_gpu_height_fade.h"
 #include "btbh_gpu_particle.h"
 #include "btbh_gpu_fx_card.h"
 #include "btbh_gpu_distortion.h"
@@ -651,6 +652,42 @@ typedef struct BTBHGPUSceneLeanPipelines {
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUSceneLeanPipelines;
 
+/* RFC 0028 (0.31.0): how a faded batch draws in the opaque pass this frame (btbh_gpu_scene_batch_fade_mode): not faded;
+   prepassed (today's files at EQUAL without depth writes, after the prepass cut it with production_prepass_fade.frag);
+   or from its _fade file (LESS with depth writes, the scene shader's discard cutting it). */
+enum {
+    BTBH_GPU_SCENE_FADE_NONE = 0,
+    BTBH_GPU_SCENE_FADE_EQUAL = 1,
+    BTBH_GPU_SCENE_FADE_FILES = 2
+};
+
+/* RFC 0028 (0.31.0): the height fade's pipelines (BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE). A faded batch keeps the
+   prepass's rules (opaque, blend ALPHA, no transparency, depth LESS, no stencil, never fast unlit, static), so its
+   pipelines need the prepassed set's dimensions alone:
+   - prepass: production_prepass_fade.frag's depth-only pipelines, as BTBHGPUScenePrepassPipelines.pipelines [vertex
+     shader kind (btbh_gpu_scene_prepass_kind)][cull];
+   - equal: a prepassed faded batch's opaque pipelines, the scene files as they are at EQUAL without depth writes, [0
+     the plain files, 1 the cover's][vertex shader kind][0 the sun's and the omni shadow, 1 the sun's only, 2
+     unshadowed][colour target variant, as model_pipelines][cull];
+   - faded: the _fade files' at LESS with depth writes, the same shape;
+   - lean_equal and lean_faded: their lean frames' twins, [vertex shader kind][BTBHGPUSceneLeanSet][colour target
+     variant][cull] (the lean files at EQUAL; the lean _fade files).
+   1,740 pointers, about 14 KiB, made by the runtime's first faded batch (a frame's or a prewarm's), so a host that fades
+   nothing holds none. */
+typedef struct BTBHGPUSceneHeightFadePipelines {
+    SDL_GPUGraphicsPipeline *prepass[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+    SDL_GPUGraphicsPipeline *equal[2][BTBH_GPU_SCENE_PREPASS_KIND_COUNT][3]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+    SDL_GPUGraphicsPipeline *faded[2][BTBH_GPU_SCENE_PREPASS_KIND_COUNT][3]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+    SDL_GPUGraphicsPipeline *lean_equal[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_LEAN_SET_COUNT]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+    SDL_GPUGraphicsPipeline *lean_faded[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_LEAN_SET_COUNT]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+} BTBHGPUSceneHeightFadePipelines;
+_Static_assert(sizeof(BTBHGPUSceneHeightFadePipelines) == 1740u * sizeof(SDL_GPUGraphicsPipeline *),
+    "the height fade's sets hold 1,740 pipelines (RFC 0028)");
+
 typedef struct BTBHGPUSceneRunVerify BTBHGPUSceneRunVerify;
 
 /* RFC 0014 (scene views, since 0.16.0): the screen-space passes that read a view's camera, drawn clipped to each view's
@@ -790,6 +827,11 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one. */
     BTBHGPUSceneLeanPipelines *lean_pipelines;
+    /* RFC 0028 (0.31.0): NULL until a faded batch (a frame's or a prewarm's) made them. height_fade_frame: the presents
+       that drew under BTBH_GPU_SCENE_HEIGHT_FADE=temporal with a temporal upscaler, whose low four bits are the
+       pattern's phase. */
+    BTBHGPUSceneHeightFadePipelines *height_fade_pipelines;
+    uint32_t height_fade_frame;
     /* RFC 0022 phase 2 (since 0.25.0): whether the runtime holds the device's baked surface detail
        (BTBHGPUDevice.lean_detail_texture and _sampler, counted in its lean_detail_users), which its first lean pipeline
        (a frame's or a prewarm's) takes, baking it if the device has none (btbh_gpu_scene_lean_detail_bake); false
@@ -1415,6 +1457,25 @@ void btbh_gpu_cost_record_draw(
     }
 }
 
+/* RFC 0028 (0.31.0): the opaque pass's faded draws (BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE, prepassed or from a _fade
+   file) since the last line, counted as the passes' draws are (a render into a target's join the next frame's line): a
+   frame's line, and a pass frame's, ends with fade_draws= when it drew one. */
+static uint64_t btbh_gpu_cost_fade_draws;
+
+static void btbh_gpu_cost_record_fade_draw(const BTBHGPUModel *model) {
+    if (btbh_gpu_cost_log_enabled() && !btbh_gpu_cost_skips_model(model)) {
+        btbh_gpu_cost_fade_draws += 1u;
+    }
+}
+
+/* " fade_draws=N" on a line whose frame drew a faded batch, "" otherwise. */
+static void btbh_gpu_cost_fade_field(char *out, size_t capacity) {
+    out[0] = '\0';
+    if (btbh_gpu_cost_fade_draws > 0u) {
+        (void)snprintf(out, capacity, " fade_draws=%llu", (unsigned long long)btbh_gpu_cost_fade_draws);
+    }
+}
+
 static int btbh_gpu_cost_model_compare(const void *left, const void *right) {
     const BTBHGPUCostModelEntry *a = left;
     const BTBHGPUCostModelEntry *b = right;
@@ -1901,16 +1962,20 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
         }
         (void)snprintf(prepass, sizeof(prepass), "%s", fields);
     }
+    /* RFC 0028: the faded draws, last. */
+    char fade[48];
+    btbh_gpu_cost_fade_field(fade, sizeof(fade));
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s%s%s\n",
+        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s%s%s%s\n",
         btbh_gpu_cost_pieces_milliseconds + canvas_milliseconds,
         btbh_gpu_cost_pieces + 1u,
         btbh_gpu_cost_floor_milliseconds,
         steps,
         prepass,
         btbh_gpu_cost_lean_frame ? " tier=lean" : "",
-        btbh_gpu_cost_fx_lean_frame ? " fx=lean" : ""
+        btbh_gpu_cost_fx_lean_frame ? " fx=lean" : "",
+        fade
     );
     (void)fflush(stdout);
 }
@@ -1929,6 +1994,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
         SDL_zeroa(btbh_gpu_cost_triangles);
         SDL_zeroa(btbh_gpu_cost_draws);
+        btbh_gpu_cost_fade_draws = 0u;
         btbh_gpu_cost_rc_emitters = 0u;
         btbh_gpu_cost_lean_frame = false;
         btbh_gpu_cost_fx_lean_frame = false;
@@ -1959,9 +2025,11 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         }
         btbh_gpu_cost_split_device = NULL;
     }
-    /* RFC 0016: the depth prepass's triangles and draws, at the line's end. */
+    /* RFC 0016: the depth prepass's triangles and draws, at the line's end (and RFC 0028's faded draws, last). */
     char prepass[96] = "";
     btbh_gpu_cost_prepass_fields(prepass, sizeof(prepass));
+    char fade[48];
+    btbh_gpu_cost_fade_field(fade, sizeof(fade));
     (void)fprintf(
         stdout,
         "BTBH_GPU_COST gpu_ms=%.4f %s "
@@ -1969,7 +2037,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         "shadow_city_tris=%llu shadow_other_tris=%llu "
         "rc_city_tris=%llu rc_other_tris=%llu "
         "main_city_draws=%llu main_other_draws=%llu "
-        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s%s%s\n",
+        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s%s%s%s\n",
         gpu_milliseconds,
         groups,
         (unsigned long long)btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_MAIN][1],
@@ -1985,11 +2053,13 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         btbh_gpu_cost_rc_emitters,
         prepass,
         btbh_gpu_cost_lean_frame ? " tier=lean" : "",
-        btbh_gpu_cost_fx_lean_frame ? " fx=lean" : ""
+        btbh_gpu_cost_fx_lean_frame ? " fx=lean" : "",
+        fade
     );
     (void)fflush(stdout);
     SDL_zeroa(btbh_gpu_cost_triangles);
     SDL_zeroa(btbh_gpu_cost_draws);
+    btbh_gpu_cost_fade_draws = 0u;
     btbh_gpu_cost_rc_emitters = 0u;
     btbh_gpu_cost_lean_frame = false;
     btbh_gpu_cost_fx_lean_frame = false;
@@ -4439,6 +4509,45 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
         [color_target_variant][(uint32_t)batch->cull_mode];
 }
 
+/* RFC 0028 (0.31.0): a faded batch's opaque pipeline in BTBHGPUSceneHeightFadePipelines (NULL until the sets are made):
+   with fade BTBH_GPU_SCENE_FADE_EQUAL its EQUAL one (equal, or in a lean frame lean_equal), with
+   BTBH_GPU_SCENE_FADE_FILES its _fade file's (faded, lean_faded); by its cover variant, its static vertex shader
+   (btbh_gpu_scene_prepass_kind), the frame's shadow set or lean set, the colour target variant and its cull mode. A
+   faded batch is opaque, LESS, without a stencil and never fast unlit or skinned, so nothing else picks it. */
+static SDL_GPUGraphicsPipeline **btbh_gpu_scene_height_fade_slot(
+    BTBHGPUSceneRuntime *runtime,
+    bool auxiliary_geometry_outputs,
+    bool temporal,
+    bool radiance_cascades_active,
+    bool shadows_active,
+    bool omni_shadows_active,
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool cover,
+    uint32_t lean_set,
+    uint32_t fade
+) {
+    BTBHGPUSceneHeightFadePipelines *sets = runtime->height_fade_pipelines;
+    if (sets == NULL) {
+        return NULL;
+    }
+    const uint32_t color_target_variant =
+        (temporal ? 4u : 0u) +
+        (radiance_cascades_active ? 2u : 0u) +
+        (auxiliary_geometry_outputs ? 1u : 0u);
+    const uint32_t kind = btbh_gpu_scene_prepass_kind(batch);
+    const uint32_t cull = (uint32_t)batch->cull_mode;
+    const bool equal = fade == BTBH_GPU_SCENE_FADE_EQUAL;
+    if (lean_set != BTBH_GPU_SCENE_LEAN_OFF) {
+        return equal
+            ? &sets->lean_equal[kind][lean_set][color_target_variant][cull]
+            : &sets->lean_faded[kind][lean_set][color_target_variant][cull];
+    }
+    const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+    return equal
+        ? &sets->equal[cover ? 1u : 0u][kind][shadow_set][color_target_variant][cull]
+        : &sets->faded[cover ? 1u : 0u][kind][shadow_set][color_target_variant][cull];
+}
+
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
     bool auxiliary_geometry_outputs,
@@ -4692,6 +4801,58 @@ static const char *btbh_gpu_scene_lean_file_name(uint32_t lean_set) {
 
 static uint32_t btbh_gpu_scene_lean_sampler_count(uint32_t lean_set) {
     return lean_set == BTBH_GPU_SCENE_LEAN_UNSHADOWED ? 7u : 8u;
+}
+
+/* RFC 0028 (0.31.0): a faded batch's _fade file beside the host's fragment shader: the sibling, with _fade before
+   .frag, of the file the frame picks for it (btbh_gpu_scene_variant_fragment_shader_path's: the shadow set, the
+   cascades, the cover; in a lean frame btbh_gpu_scene_lean_file_name's). False with the report set when the path is too
+   long. */
+static bool btbh_gpu_scene_height_fade_fragment_shader_path(
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool shadows_active,
+    bool omni_shadows_active,
+    bool radiance_cascades_active,
+    bool cover,
+    uint32_t lean_set,
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY],
+    BTBHGPUSceneReport *report
+) {
+    char name[96];
+    if (lean_set != BTBH_GPU_SCENE_LEAN_OFF) {
+        (void)snprintf(name, sizeof(name), "%s",
+            lean_set == BTBH_GPU_SCENE_LEAN_SUN
+                ? "production_model_lean_fade"
+                : (lean_set == BTBH_GPU_SCENE_LEAN_SPOT
+                    ? "production_model_lean_spot_fade"
+                    : "production_model_lean_unshadowed_fade"));
+    } else {
+        (void)snprintf(name, sizeof(name), "production_model%s%s%s_fade",
+            cover ? "_cover" : "",
+            radiance_cascades_active ? "_rc" : "",
+            !shadows_active ? "_unshadowed" : (omni_shadows_active ? "" : "_2d_shadows"));
+    }
+    char filename[128];
+    (void)snprintf(filename, sizeof(filename), "%s.frag.%s", name,
+        project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "A faded batch's fragment shader path is too long");
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0028's file check: a faded batch needs its _fade file (or the prepass's production_prepass_fade.frag), new in
+   0.31.0: a missing one fails the present or prewarm naming it, rather than draw the batch solid (it would hide, without
+   a word, what the fade shows). Read when its pipeline is made (once per pipeline). */
+static bool btbh_gpu_scene_check_height_fade_shader(const char *path, BTBHGPUSceneReport *report) {
+    SDL_PathInfo info;
+    if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0u) {
+        btbh_gpu_scene_file_error(report, "A faded batch's fragment shader",
+            "is missing (build the shaders from 0.31.0 or later)", path);
+        return false;
+    }
+    return true;
 }
 
 /* RFC 0022: the lean file's path, beside the host's fragment shader. False with the report set when it is too long. */
@@ -5014,6 +5175,11 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     /* RFC 0022 phase 2 (since 0.25.0): the call's post vertex shader, which the lean surface detail's bake draws
        with. */
     const char *post_vertex_shader_path,
+    /* RFC 0028 (0.31.0): BTBH_GPU_SCENE_FADE_NONE; BTBH_GPU_SCENE_FADE_EQUAL, a prepassed faded batch (`batch` its copy
+       at EQUAL): the frame's file without depth writes; BTBH_GPU_SCENE_FADE_FILES, a faded batch the prepass doesn't
+       draw: the frame's file's _fade sibling (btbh_gpu_scene_height_fade_fragment_shader_path). Both in the fade's sets
+       (`prepassed` false). */
+    uint32_t height_fade,
     BTBHGPUSceneReport *report
 ) {
     BTBHGPUSceneStencilVariant stencil_variant;
@@ -5033,7 +5199,20 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         !(!animated && btbh_gpu_particle_lit(batch)) &&
         !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit);
     const uint32_t batch_lean_set = lean ? lean_set : (uint32_t)BTBH_GPU_SCENE_LEAN_OFF;
-    SDL_GPUGraphicsPipeline **slot = prepassed
+    SDL_GPUGraphicsPipeline **slot = height_fade != BTBH_GPU_SCENE_FADE_NONE
+        ? btbh_gpu_scene_height_fade_slot(
+            window->scene_runtime,
+            auxiliary_geometry_outputs,
+            temporal,
+            radiance_cascades_active,
+            shadows_active,
+            omni_shadows_active,
+            batch,
+            cover,
+            batch_lean_set,
+            height_fade
+        )
+        : prepassed
         ? btbh_gpu_scene_prepassed_pipeline_slot(
             window->scene_runtime,
             auxiliary_geometry_outputs,
@@ -5069,6 +5248,27 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     if (lean && !btbh_gpu_scene_lean_detail_bake(window, fragment_shader_path, post_vertex_shader_path, project_format,
             report)) {
         return false;
+    }
+    if (slot == NULL && height_fade != BTBH_GPU_SCENE_FADE_NONE) {
+        /* RFC 0028 (0.31.0): the first faded batch makes the fade's sets. */
+        window->scene_runtime->height_fade_pipelines =
+            (BTBHGPUSceneHeightFadePipelines *)calloc(1u, sizeof(BTBHGPUSceneHeightFadePipelines));
+        if (window->scene_runtime->height_fade_pipelines == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the height fade's pipelines");
+            return false;
+        }
+        slot = btbh_gpu_scene_height_fade_slot(
+            window->scene_runtime,
+            auxiliary_geometry_outputs,
+            temporal,
+            radiance_cascades_active,
+            shadows_active,
+            omni_shadows_active,
+            batch,
+            cover,
+            batch_lean_set,
+            height_fade
+        );
     }
     if (slot == NULL && lean) {
         /* RFC 0022: the first batch that draws a lean file makes the lean sets. */
@@ -5271,6 +5471,22 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             )) {
         return false;
     }
+    /* RFC 0028 (0.31.0): a faded batch the prepass doesn't draw takes that file's _fade sibling instead, which must be
+       there. */
+    if (height_fade == BTBH_GPU_SCENE_FADE_FILES &&
+        (!btbh_gpu_scene_height_fade_fragment_shader_path(
+            fragment_shader_path,
+            project_format,
+            shadows_active,
+            omni_shadows_active,
+            radiance_cascades_active,
+            cover,
+            batch_lean_set,
+            variant_fragment_shader_path,
+            report
+        ) || !btbh_gpu_scene_check_height_fade_shader(variant_fragment_shader_path, report))) {
+        return false;
+    }
     const char *selected_fragment_shader_path =
         variant_fragment_shader_path;
     char fast_unlit_fragment_shader_path[
@@ -5373,7 +5589,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         temporal,
         batch,
         stencil_variant,
-        prepassed,
+        /* (RFC 0028: a prepassed faded batch's EQUAL pipeline writes no depth either.) */
+        prepassed || height_fade == BTBH_GPU_SCENE_FADE_EQUAL,
         slot,
         report
     );
@@ -7238,7 +7455,8 @@ static bool btbh_gpu_scene_validate_batches(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS |
                 BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES |
-                BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE
+                BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE |
+                BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE
             )) == 0u &&
             btbh_gpu_scene_detail_parameters_valid(batch->detail_parameters) &&
             (batch->albedo_texture == NULL ||
@@ -7411,6 +7629,64 @@ const char *btbh_gpu_scene_prepass_problem(const BTBHGPUSceneGeometryBatch *batc
     return NULL;
 }
 
+/* RFC 0028 (0.31.0): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE can't fade (btbh_gpu_internal.h), or NULL.
+   A faded batch keeps the prepass's rules with or without the prepass (so that a template valid with it is valid
+   without it, and the fade's pipeline sets need no blend, depth or stencil dimension), and nothing else on it may read
+   custom y and z (the height and the amount) or surface_parameters1.z and .w (the band and the least opacity). */
+const char *btbh_gpu_scene_height_fade_problem(const BTBHGPUSceneGeometryBatch *batch) {
+    if (batch == NULL || !btbh_gpu_height_fade(batch)) {
+        return NULL;
+    }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT ||
+        btbh_gpu_scene_uses_transparent_pass(batch->blend_mode, batch->transparency_enabled != 0u)) {
+        return "the transparent or refraction pass draws this batch (only an opaque batch fades: a see-through one "
+            "shows what is behind it already)";
+    }
+    if (batch->depth_compare != BTBH_GPU_SCENE_DEPTH_LESS) {
+        return "depth_compare isn't LESS (a faded batch keeps the depth prepass's rules)";
+    }
+    BTBHGPUSceneStencilVariant stencil_variant;
+    if (!btbh_gpu_scene_stencil_variant(batch, &stencil_variant) ||
+        stencil_variant != BTBH_GPU_SCENE_STENCIL_DISABLED) {
+        return "the batch has a stencil (a faded batch keeps reference 0, compare ALWAYS, KEEP, KEEP, REPLACE)";
+    }
+    if (batch->alpha_cutoff > 0.0f) {
+        return "alpha_cutoff is above 0 (a faded batch keeps the depth prepass's rules)";
+    }
+    if (batch->dug_by != NULL) {
+        return "dug_by is set (a faded batch keeps the depth prepass's rules)";
+    }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_DISSOLVE ||
+        batch->surface_variant == BTBH_GPU_SCENE_SURFACE_SHATTER) {
+        return "the DISSOLVE and SHATTER surfaces don't fade (they read custom y and z and cut their own fragments)";
+    }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_PIXEL_WATER ||
+        batch->surface_variant == BTBH_GPU_SCENE_SURFACE_ICE) {
+        return "the PIXEL_WATER and ICE surfaces don't fade (they read surface_parameters1.zw, the band and the least "
+            "opacity)";
+    }
+    if (batch->animation_library != NULL || batch->animation_pose != NULL) {
+        return "an animated model doesn't fade (RFC 0028: skinned batches are refused)";
+    }
+    if (btbh_gpu_particle_uv_rect(batch)) {
+        return "BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT is set (it reads custom y and z, the height and the amount)";
+    }
+    const uint8_t detail_seed = btbh_gpu_world_detail_active(batch) ? batch->world_detail->seed_component : 0u;
+    const uint8_t table_seed =
+        btbh_gpu_world_detail_table_active(batch) ? batch->world_detail_table->seed_component : 0u;
+    if (detail_seed == 2u || detail_seed == 3u || table_seed == 2u || table_seed == 3u) {
+        return "its world detail or world-detail table is seeded by custom y or z (seed_component 2 or 3: the height "
+            "and the amount)";
+    }
+    if (!(batch->surface_parameters1[2] >= 0.0f)) {
+        return "surface_parameters1.z, the band, is below 0";
+    }
+    if (!(batch->surface_parameters1[3] >= 0.0f && batch->surface_parameters1[3] <= 1.0f)) {
+        return "surface_parameters1.w, the least opacity, lies outside 0..1";
+    }
+    return NULL;
+}
+
 /* RFC 0019 (0.21.x): why a batch can't carry BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES (btbh_gpu_internal.h), or NULL.
    The bit moves a batch of the transparent pass to a pass of its own before the volumes' apply; a batch drawn anywhere
    else has no place there, and IN_VOLUMES asks for the opposite. */
@@ -7535,6 +7811,15 @@ static bool btbh_gpu_scene_validate_world_details(
             const char *problem = btbh_gpu_scene_prepass_problem(batch);
             if (problem != NULL) {
                 btbh_gpu_scene_refuse_batch(report, index, "flags2 DEPTH_PREPASS", problem);
+                return false;
+            }
+        }
+        /* RFC 0028 (0.31.0): what may fade (after the prepass's check, so that a batch with both bits names the prepass
+           for the rules they share), whether BTBH_GPU_SCENE_PREPASS or BTBH_GPU_SCENE_HEIGHT_FADE switch them off. */
+        if (btbh_gpu_height_fade(batch)) {
+            const char *problem = btbh_gpu_scene_height_fade_problem(batch);
+            if (problem != NULL) {
+                btbh_gpu_scene_refuse_batch(report, index, "flags2 HEIGHT_FADE", problem);
                 return false;
             }
         }
@@ -7681,7 +7966,9 @@ static bool btbh_gpu_scene_batch_uses_geometry(
    changes nothing a pass binds or pushes for the batch, only the pass that draws it; the geometry passes compare it
    while a frame draws the flagged batches apart (btbh_gpu_scene_batch_continues_opaque_run). 0.27.1: SOFT_FADE is
    compared: a batch that fades draws from its own pipeline and pushes the fade's block. Where the bit is ignored (an
-   opaque or lit batch, a surface variant) it still parts a run of unflagged batches, in every pass (CHANGELOG, Known). */
+   opaque or lit batch, a surface variant) it still parts a run of unflagged batches, in every pass (CHANGELOG, Known).
+   RFC 0028 (0.31.0): HEIGHT_FADE isn't compared: the shadow passes and the cascades' material sources draw a faded
+   batch whole, as any other; the opaque pass's key and the prepass's compare it. */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -7689,7 +7976,8 @@ bool btbh_gpu_scene_batch_continues_run(
 ) {
 #define BTBH_GPU_SCENE_RUN_SAME(field) (memcmp(&previous->field, &batch->field, sizeof(batch->field)) == 0)
     const uint8_t apart_bits = (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 |
-        BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS | BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES);
+        BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS | BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES |
+        BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE);
     return
         (previous->flags2 & (uint8_t)~apart_bits) == (batch->flags2 & (uint8_t)~apart_bits) &&
         btbh_gpu_scene_cover_mode(cover, previous, false) == btbh_gpu_scene_cover_mode(cover, batch, false) &&
@@ -7755,7 +8043,8 @@ bool btbh_gpu_scene_batch_continues_run(
    alpha cut-off). With BTBH_GPU_SCENE_PREPASS=0 the bit is ignored here too, so the runs are a frame's without it.
    RFC 0019 (0.21.x): the geometry passes' key (the transparent ones use it too), with before_volumes (the view draws
    its BEFORE_VOLUMES batches apart, before the volumes), the same BEFORE_VOLUMES bit; otherwise the runs are a frame's
-   without it. */
+   without it. RFC 0028 (0.31.0): always the same HEIGHT_FADE bit (a faded batch draws from its own pipeline, at EQUAL
+   or from a _fade file; with BTBH_GPU_SCENE_HEIGHT_FADE=0 the bit still parts runs, which changes no pixel). */
 bool btbh_gpu_scene_batch_continues_opaque_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -7765,9 +8054,11 @@ bool btbh_gpu_scene_batch_continues_opaque_run(
 ) {
     const uint8_t bit = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
     const uint8_t before_bit = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES;
+    const uint8_t fade_bit = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE;
     return
         (!prepass || (previous->flags2 & bit) == (batch->flags2 & bit)) &&
         (!before_volumes || (previous->flags2 & before_bit) == (batch->flags2 & before_bit)) &&
+        (previous->flags2 & fade_bit) == (batch->flags2 & fade_bit) &&
         btbh_gpu_scene_batch_continues_run(previous, batch, cover);
 }
 
@@ -7787,6 +8078,8 @@ bool btbh_gpu_scene_batch_continues_prepass_run(
 #define BTBH_GPU_SCENE_RUN_SAME(field) (memcmp(&previous->field, &batch->field, sizeof(batch->field)) == 0)
     return
         btbh_gpu_scene_prepass_kind(previous) == btbh_gpu_scene_prepass_kind(batch) &&
+        /* (RFC 0028: a faded batch's pipeline and block are its own.) */
+        btbh_gpu_height_fade(previous) == btbh_gpu_height_fade(batch) &&
         (!btbh_gpu_height_lift_active(batch) || BTBH_GPU_SCENE_RUN_SAME(height_lift)) &&
         BTBH_GPU_SCENE_RUN_SAME(cull_mode) &&
         BTBH_GPU_SCENE_RUN_SAME(instance_buffer) &&
@@ -8005,6 +8298,11 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_fx_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneFxUniforms, options),
 };
 
+/* (RFC 0028, 0.31.0: the depth prepass's fade block, fragment slot 0.) */
+static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_height_fade_fields[] = {
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUHeightFadeUniforms, controls),
+};
+
 /* (RFC 0020, 0.18.0: the cover's block, fragment slot 3.) */
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, color_roughness),
@@ -8050,6 +8348,8 @@ static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_soft_fade_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneSoftFadeUniforms", btbh_gpu_scene_run_soft_fade_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_fx_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneFxUniforms", btbh_gpu_scene_run_fx_fields);
+static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_height_fade_layout =
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUHeightFadeUniforms", btbh_gpu_scene_run_height_fade_fields);
 
 #undef BTBH_GPU_SCENE_RUN_LAYOUT
 #undef BTBH_GPU_SCENE_RUN_FIELD
@@ -11602,6 +11902,16 @@ typedef struct BTBHGPUSceneFrameSetup {
        so (the cost log's fx=lean). */
     bool fx_lean;
     bool fx_lean_drawn;
+    /* RFC 0028 (0.31.0): batches with BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE fade (BTBH_GPU_SCENE_HEIGHT_FADE isn't 0;
+       read once a present or prewarm). Off, the bit is checked, then ignored (btbh_gpu_scene_batch_fade_mode). */
+    bool height_fade;
+    /* RFC 0028: the pattern's phase this frame, 0..15: 0 but in a present under BTBH_GPU_SCENE_HEIGHT_FADE=temporal while
+       a temporal upscaler (FSR 3, the phone TAAU) runs, which takes the runtime's height_fade_frame's low bits and
+       advances it. The prepass's fade block's z and the fragment block's lamp_controls.z. */
+    uint8_t height_fade_phase;
+    /* RFC 0028, BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS in a prewarm's post (set by the prewarm after
+       btbh_gpu_scene_prepare_frame, false in a present): a faded batch's pipelines without the bit are made too. */
+    bool prewarm_height_fade_both_variants;
 } BTBHGPUSceneFrameSetup;
 
 enum {
@@ -11765,6 +12075,40 @@ static const BTBHGPUSceneGeometryBatch *btbh_gpu_scene_opaque_pipeline_batch(
     }
     *storage = *batch;
     storage->depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+    return storage;
+}
+
+/* RFC 0028 (0.31.0): how a batch draws in the opaque pass this frame: BTBH_GPU_SCENE_FADE_NONE without
+   BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE (or with BTBH_GPU_SCENE_HEIGHT_FADE=0); BTBH_GPU_SCENE_FADE_EQUAL for a faded
+   batch the prepass draws (and cuts); BTBH_GPU_SCENE_FADE_FILES for one it doesn't (its _fade file cuts it). The presents
+   refuse, and the prewarms drop the bit from, a batch the fade can't take (btbh_gpu_scene_height_fade_problem), so a
+   faded batch is opaque, static, LESS and without a stencil. */
+static uint32_t btbh_gpu_scene_batch_fade_mode(
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneGeometryBatch *batch
+) {
+    if (!setup->height_fade || !btbh_gpu_height_fade(batch)) {
+        return BTBH_GPU_SCENE_FADE_NONE;
+    }
+    return btbh_gpu_scene_batch_prepassed(setup, batch) ? BTBH_GPU_SCENE_FADE_EQUAL : BTBH_GPU_SCENE_FADE_FILES;
+}
+
+/* RFC 0028, test-only (btbh_gpu_internal.h): the compare a prepassed faded batch's opaque pipelines are made with,
+   EQUAL but in btbh_gpu_height_fade_smoke's negative control. */
+static BTBHGPUSceneDepthCompare btbh_gpu_scene_height_fade_test_compare = BTBH_GPU_SCENE_DEPTH_EQUAL;
+
+void btbh_gpu_scene_set_height_fade_test_compare(BTBHGPUSceneDepthCompare compare) {
+    btbh_gpu_scene_height_fade_test_compare = compare;
+}
+
+/* RFC 0028: the batch a prepassed faded batch's opaque pipelines are made from: a copy at EQUAL, in `storage`
+   (btbh_gpu_scene_ensure_model_pipeline makes them without depth writes, in the fade's sets). */
+static const BTBHGPUSceneGeometryBatch *btbh_gpu_scene_equal_pipeline_batch(
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneGeometryBatch *storage
+) {
+    *storage = *batch;
+    storage->depth_compare = btbh_gpu_scene_height_fade_test_compare;
     return storage;
 }
 
@@ -12860,6 +13204,11 @@ static void btbh_gpu_scene_frame_uniforms(
                 : BTBH_GPU_SCENE_MAX_LAMPS;
         fragment_uniforms->lamp_controls[0] = (float)lamp_count;
         fragment_uniforms->lamp_controls[1] = view_lighting->lamp_core_radius;
+        /* RFC 0028 (0.31.0): the height fade's phase, which only the _fade files read (0 but under
+           BTBH_GPU_SCENE_HEIGHT_FADE=temporal: the word stays 0, as before, on every other frame). */
+        if (setup->height_fade_phase != 0u) {
+            fragment_uniforms->lamp_controls[2] = (float)setup->height_fade_phase;
+        }
         if (lamp_count > 0u) {
             (void)memcpy(
                 fragment_uniforms->lamp_position_reach,
@@ -13833,6 +14182,17 @@ static bool btbh_gpu_scene_prepare_frame(
         : (strcmp(prepass_debug, "1") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_HOLES
             : (strcmp(prepass_debug, "2") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION
                 : BTBH_GPU_SCENE_PREPASS_DEBUG_OFF)));
+    /* RFC 0028 (0.31.0): BTBH_GPU_SCENE_HEIGHT_FADE=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE (v2's A/B);
+       "temporal" turns the pattern a place a present while a temporal upscaler runs (v2's look test). */
+    const char *height_fade = SDL_getenv("BTBH_GPU_SCENE_HEIGHT_FADE");
+    setup->height_fade = !(height_fade != NULL && strcmp(height_fade, "0") == 0);
+    setup->height_fade_phase = 0u;
+    if (!prewarm && setup->height_fade && height_fade != NULL && strcmp(height_fade, "temporal") == 0 &&
+        (setup->temporal_active || setup->taau)) {
+        setup->height_fade_phase = (uint8_t)(window->scene_runtime->height_fade_frame & 15u);
+        window->scene_runtime->height_fade_frame += 1u;
+    }
+    setup->prewarm_height_fade_both_variants = false;
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
     setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
     /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows, the spot occluder's
@@ -13889,28 +14249,65 @@ static bool btbh_gpu_scene_prepare_frame(
    the same resources and vertex input, so that both passes run the same vertex code on the same data; the host's
    production_shadow_fast.frag (no resources, writes nothing); no colour target; the scene's depth and stencil format;
    depth LESS with writes, no stencil test, the batch's cull mode. False with the report set when a shader can't be
-   loaded or the pipeline made. */
+   loaded or the pipeline made. RFC 0028 (0.31.0): `faded`, a faded batch's, in the fade's sets (made here if missing):
+   production_prepass_fade.frag beside the fast shadow fragment shader in its place (checked there: a missing one fails
+   the frame, naming it), with its one block (the band, the least opacity and the phase), the rest the same. */
 static bool btbh_gpu_scene_ensure_prepass_pipeline(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
     const char *fast_shadow_fragment_shader_path,
     BTBHGPUShaderFormat project_format,
     const BTBHGPUSceneGeometryBatch *batch,
+    bool faded,
     BTBHGPUSceneReport *report
 ) {
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
     const uint32_t kind = btbh_gpu_scene_prepass_kind(batch);
     const uint32_t cull = (uint32_t)batch->cull_mode;
-    if (runtime->prepass_pipelines != NULL && runtime->prepass_pipelines->pipelines[kind][cull] != NULL) {
-        return true;
-    }
-    if (runtime->prepass_pipelines == NULL) {
-        runtime->prepass_pipelines =
-            (BTBHGPUScenePrepassPipelines *)calloc(1u, sizeof(BTBHGPUScenePrepassPipelines));
+    if (faded) {
+        if (runtime->height_fade_pipelines != NULL && runtime->height_fade_pipelines->prepass[kind][cull] != NULL) {
+            return true;
+        }
+        if (runtime->height_fade_pipelines == NULL) {
+            runtime->height_fade_pipelines =
+                (BTBHGPUSceneHeightFadePipelines *)calloc(1u, sizeof(BTBHGPUSceneHeightFadePipelines));
+            if (runtime->height_fade_pipelines == NULL) {
+                btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the height fade's pipelines");
+                return false;
+            }
+        }
+    } else {
+        if (runtime->prepass_pipelines != NULL && runtime->prepass_pipelines->pipelines[kind][cull] != NULL) {
+            return true;
+        }
         if (runtime->prepass_pipelines == NULL) {
-            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the depth prepass's pipelines");
+            runtime->prepass_pipelines =
+                (BTBHGPUScenePrepassPipelines *)calloc(1u, sizeof(BTBHGPUScenePrepassPipelines));
+            if (runtime->prepass_pipelines == NULL) {
+                btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE,
+                    "Could not allocate the depth prepass's pipelines");
+                return false;
+            }
+        }
+    }
+    SDL_GPUGraphicsPipeline **slot = faded
+        ? &runtime->height_fade_pipelines->prepass[kind][cull]
+        : &runtime->prepass_pipelines->pipelines[kind][cull];
+    const char *fragment_shader_path = fast_shadow_fragment_shader_path;
+    char fade_fragment_shader_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (faded) {
+        char filename[64];
+        (void)snprintf(filename, sizeof(filename), "production_prepass_fade.frag.%s",
+            project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+        if (!btbh_gpu_scene_sibling_path(fast_shadow_fragment_shader_path, filename, fade_fragment_shader_path)) {
+            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT,
+                "The depth prepass's fade fragment shader path is too long");
             return false;
         }
+        if (!btbh_gpu_scene_check_height_fade_shader(fade_fragment_shader_path, report)) {
+            return false;
+        }
+        fragment_shader_path = fade_fragment_shader_path;
     }
     const bool lifted = btbh_gpu_height_lift_active(batch);
     const bool table = btbh_gpu_world_detail_table_active(batch);
@@ -13960,13 +14357,14 @@ static bool btbh_gpu_scene_ensure_prepass_pipeline(
     }
     SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(
         device,
-        fast_shadow_fragment_shader_path,
+        fragment_shader_path,
         entrypoint,
         format,
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         0u,
         0u,
-        0u,
+        /* (RFC 0028: production_prepass_fade.frag's block.) */
+        faded ? 1u : 0u,
         report
     );
     if (fragment_shader == NULL) {
@@ -14025,10 +14423,10 @@ static bool btbh_gpu_scene_ensure_prepass_pipeline(
     info.target_info.num_color_targets = 0u;
     info.target_info.depth_stencil_format = runtime->depth_format;
     info.target_info.has_depth_stencil_target = true;
-    runtime->prepass_pipelines->pipelines[kind][cull] = btbh_gpu_create_graphics_pipeline(device, &info);
+    *slot = btbh_gpu_create_graphics_pipeline(device, &info);
     SDL_ReleaseGPUShader(device, fragment_shader);
     SDL_ReleaseGPUShader(device, vertex_shader);
-    if (runtime->prepass_pipelines->pipelines[kind][cull] == NULL) {
+    if (*slot == NULL) {
         btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
         return false;
     }
@@ -14250,17 +14648,93 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
         BTBHGPUSceneGeometryBatch prepassed_storage;
         const BTBHGPUSceneGeometryBatch *pipeline_batch =
             btbh_gpu_scene_opaque_pipeline_batch(setup, batch, &prepassed_storage);
-        if (pipeline_batch != batch &&
+        const bool prepassed = pipeline_batch != batch;
+        /* RFC 0028 (0.31.0): a faded batch's instead: prepassed, the fade's depth-only pipeline and its opaque ones at
+           EQUAL (a copy); otherwise its _fade files' at LESS. A prewarm with
+           BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS makes those it has without the bit too, one with
+           BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS those it has without the prepass (below). */
+        const uint32_t fade = btbh_gpu_scene_batch_fade_mode(setup, batch);
+        const bool fade_both = prewarm && setup->prewarm_height_fade_both_variants && fade != BTBH_GPU_SCENE_FADE_NONE;
+        BTBHGPUSceneGeometryBatch equal_storage;
+        if (fade == BTBH_GPU_SCENE_FADE_EQUAL) {
+            (void)btbh_gpu_scene_equal_pipeline_batch(batch, &equal_storage);
+        }
+        if (prepassed &&
+            (fade == BTBH_GPU_SCENE_FADE_NONE || fade_both) &&
             !btbh_gpu_scene_ensure_prepass_pipeline(
                 window,
                 vertex_shader_path,
                 fast_shadow_fragment_shader_path,
                 shader_format,
                 batch,
+                false,
                 report
             )) {
             return false;
         }
+        if (fade == BTBH_GPU_SCENE_FADE_EQUAL &&
+            !btbh_gpu_scene_ensure_prepass_pipeline(
+                window,
+                vertex_shader_path,
+                fast_shadow_fragment_shader_path,
+                shader_format,
+                batch,
+                true,
+                report
+            )) {
+            return false;
+        }
+        /* The opaque pipelines a geometry of the batch takes (each made where missing): the batch they are made from,
+           whether it is the prepassed copy (LESS_EQUAL without depth writes) and its fade. */
+        const BTBHGPUSceneGeometryBatch *wanted_batches[5];
+        bool wanted_prepassed[5];
+        uint32_t wanted_fades[5];
+        uint32_t wanted_count = 0u;
+#define BTBH_GPU_SCENE_WANT(wanted_batch, wanted_prepass, wanted_fade) \
+        do { \
+            wanted_batches[wanted_count] = (wanted_batch); \
+            wanted_prepassed[wanted_count] = (wanted_prepass); \
+            wanted_fades[wanted_count] = (wanted_fade); \
+            wanted_count += 1u; \
+        } while (0)
+        if (fade == BTBH_GPU_SCENE_FADE_EQUAL) {
+            BTBH_GPU_SCENE_WANT(&equal_storage, false, BTBH_GPU_SCENE_FADE_EQUAL);
+        } else if (fade == BTBH_GPU_SCENE_FADE_FILES) {
+            BTBH_GPU_SCENE_WANT(batch, false, BTBH_GPU_SCENE_FADE_FILES);
+        } else {
+            BTBH_GPU_SCENE_WANT(pipeline_batch, prepassed, BTBH_GPU_SCENE_FADE_NONE);
+        }
+        /* RFC 0016, BTBH_DEBUG_PREPASS=2 (the erosion finder): the prepassed batch's LESS_EQUAL pipelines with depth
+           writes too (the first build's, the ordinary ones), made only in that mode (RFC 0028: not a faded batch's,
+           which stays at EQUAL without writes, but its unfaded twin's). */
+        if (prepassed &&
+            (fade == BTBH_GPU_SCENE_FADE_NONE || fade_both) &&
+            setup->prepass_debug == BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION) {
+            BTBH_GPU_SCENE_WANT(pipeline_batch, false, BTBH_GPU_SCENE_FADE_NONE);
+        }
+        /* RFC 0016, BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS (since 0.21.0; prewarms only): the prepassed batch's
+           pipelines as without the bit too, from the batch itself (LESS, in the ordinary set), for the frames that draw
+           its kind unflagged. RFC 0028: a faded one's _fade files' (and with fade_both its LESS ones too). */
+        if (prepassed && prewarm && setup->prewarm_prepass_both_variants) {
+            if (fade == BTBH_GPU_SCENE_FADE_NONE) {
+                BTBH_GPU_SCENE_WANT(batch, false, BTBH_GPU_SCENE_FADE_NONE);
+            } else {
+                BTBH_GPU_SCENE_WANT(batch, false, BTBH_GPU_SCENE_FADE_FILES);
+                if (fade_both) {
+                    BTBH_GPU_SCENE_WANT(batch, false, BTBH_GPU_SCENE_FADE_NONE);
+                }
+            }
+        }
+        /* RFC 0028, BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS (prewarms only): a faded batch's pipelines as
+           without the bit: prepassed, its LESS_EQUAL ones without depth writes; otherwise its LESS ones. */
+        if (fade_both) {
+            if (fade == BTBH_GPU_SCENE_FADE_EQUAL) {
+                BTBH_GPU_SCENE_WANT(pipeline_batch, true, BTBH_GPU_SCENE_FADE_NONE);
+            } else {
+                BTBH_GPU_SCENE_WANT(batch, false, BTBH_GPU_SCENE_FADE_NONE);
+            }
+        }
+#undef BTBH_GPU_SCENE_WANT
         for (uint32_t geometry_index = 0u;
              geometry_index < geometry_count;
              ++geometry_index) {
@@ -14349,87 +14823,32 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 /* RFC 0019: a present draws an IN_VOLUMES variant only in the transparent pass, which has no auxiliary
                    outputs, so (since 0.19.1) only that pipeline is made for it (0.19.0 also made one with them). */
                 const bool variant_auxiliary_outputs = setup->auxiliary_geometry_outputs && !volumes;
-                if (!btbh_gpu_scene_ensure_model_pipeline(
-                        window,
-                        vertex_shader_path,
-                        animated_vertex_shader_path,
-                        fragment_shader_path,
-                        unshadowed_fragment_shader_path,
-                        shader_format,
-                        variant_auxiliary_outputs,
-                        setup->temporal_active,
-                        setup->radiance_cascades_active,
-                        setup->cascades_fast_unlit,
-                        setup->shadows_active,
-                        setup->omni_shadows_active,
-                        animated,
-                        pipeline_batch,
-                        cover,
-                        volumes,
-                        pipeline_batch != batch,
-                        setup->lean_set,
-                        post_vertex_shader_path,
-                        report
-                    )) {
-                    return false;
-                }
-                /* RFC 0016, BTBH_DEBUG_PREPASS=2 (the erosion finder): the prepassed batch's LESS_EQUAL pipelines with
-                   depth writes too (the first build's, the ordinary ones), made only in that mode. */
-                if (pipeline_batch != batch &&
-                    setup->prepass_debug == BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION &&
-                    !btbh_gpu_scene_ensure_model_pipeline(
-                        window,
-                        vertex_shader_path,
-                        animated_vertex_shader_path,
-                        fragment_shader_path,
-                        unshadowed_fragment_shader_path,
-                        shader_format,
-                        variant_auxiliary_outputs,
-                        setup->temporal_active,
-                        setup->radiance_cascades_active,
-                        setup->cascades_fast_unlit,
-                        setup->shadows_active,
-                        setup->omni_shadows_active,
-                        animated,
-                        pipeline_batch,
-                        cover,
-                        volumes,
-                        false,
-                        setup->lean_set,
-                        post_vertex_shader_path,
-                        report
-                    )) {
-                    return false;
-                }
-                /* RFC 0016, BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS (since 0.21.0; prewarms only): the prepassed
-                   batch's pipelines as without the bit too, from the batch itself (LESS, in the ordinary set), for the
-                   frames that draw its kind unflagged. */
-                if (pipeline_batch != batch &&
-                    prewarm &&
-                    setup->prewarm_prepass_both_variants &&
-                    !btbh_gpu_scene_ensure_model_pipeline(
-                        window,
-                        vertex_shader_path,
-                        animated_vertex_shader_path,
-                        fragment_shader_path,
-                        unshadowed_fragment_shader_path,
-                        shader_format,
-                        variant_auxiliary_outputs,
-                        setup->temporal_active,
-                        setup->radiance_cascades_active,
-                        setup->cascades_fast_unlit,
-                        setup->shadows_active,
-                        setup->omni_shadows_active,
-                        animated,
-                        batch,
-                        cover,
-                        volumes,
-                        false,
-                        setup->lean_set,
-                        post_vertex_shader_path,
-                        report
-                    )) {
-                    return false;
+                for (uint32_t wanted = 0u; wanted < wanted_count; ++wanted) {
+                    if (!btbh_gpu_scene_ensure_model_pipeline(
+                            window,
+                            vertex_shader_path,
+                            animated_vertex_shader_path,
+                            fragment_shader_path,
+                            unshadowed_fragment_shader_path,
+                            shader_format,
+                            variant_auxiliary_outputs,
+                            setup->temporal_active,
+                            setup->radiance_cascades_active,
+                            setup->cascades_fast_unlit,
+                            setup->shadows_active,
+                            setup->omni_shadows_active,
+                            animated,
+                            wanted_batches[wanted],
+                            cover,
+                            volumes,
+                            wanted_prepassed[wanted],
+                            setup->lean_set,
+                            post_vertex_shader_path,
+                            wanted_fades[wanted],
+                            report
+                        )) {
+                        return false;
+                    }
                 }
                 if (
                     variant_auxiliary_outputs &&
@@ -14457,6 +14876,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         false,
                         setup->lean_set,
                         post_vertex_shader_path,
+                        BTBH_GPU_SCENE_FADE_NONE,
                         report
                     )
                 ) {
@@ -16391,8 +16811,26 @@ static bool btbh_gpu_scene_encode_prepass(
                         (uint32_t)sizeof(uniforms),
                         &btbh_gpu_scene_run_vertex_layout
                     );
-                    SDL_GPUGraphicsPipeline *pipeline = runtime->prepass_pipelines->pipelines
-                        [btbh_gpu_scene_prepass_kind(batch)][(uint32_t)batch->cull_mode];
+                    /* RFC 0028 (0.31.0): a faded batch's depth-only pipeline is the fade's (production_prepass_fade.frag),
+                       and it pushes the fade's block: its band and least opacity, the frame's phase. */
+                    const bool faded = btbh_gpu_scene_batch_fade_mode(setup, batch) == BTBH_GPU_SCENE_FADE_EQUAL;
+                    SDL_GPUGraphicsPipeline *pipeline = faded
+                        ? runtime->height_fade_pipelines->prepass
+                            [btbh_gpu_scene_prepass_kind(batch)][(uint32_t)batch->cull_mode]
+                        : runtime->prepass_pipelines->pipelines
+                            [btbh_gpu_scene_prepass_kind(batch)][(uint32_t)batch->cull_mode];
+                    if (faded) {
+                        BTBHGPUHeightFadeUniforms fade_uniforms;
+                        btbh_gpu_height_fade_pack(batch, setup->height_fade_phase, &fade_uniforms);
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            0u,
+                            &fade_uniforms,
+                            (uint32_t)sizeof(fade_uniforms),
+                            &btbh_gpu_scene_run_height_fade_layout
+                        );
+                    }
                     if (run_check) {
                         btbh_gpu_scene_run_verify_pipeline(run_verify, pipeline, bound_pipeline);
                     } else if (pipeline != bound_pipeline) {
@@ -20659,8 +21097,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                    pixel the opaque pass covers and the prepass didn't then keeps the flagged surface's depth, where
                    without it a farther surface drawn later shows through (erosion). */
                 const bool prepassed_batch = btbh_gpu_scene_batch_prepassed(&setup, batch);
+                /* RFC 0028 (0.31.0): a faded batch draws from the fade's sets: prepassed, the frame's file at EQUAL
+                   without depth writes (the prepass cut it; BTBH_DEBUG_PREPASS=2 leaves it so: an EQUAL draw can't
+                   erode); otherwise the frame's file's _fade sibling at LESS, which cuts it. */
+                const uint32_t batch_fade =
+                    transparent_phase ? (uint32_t)BTBH_GPU_SCENE_FADE_NONE : btbh_gpu_scene_batch_fade_mode(&setup, batch);
                 const bool erosion_finder =
-                    prepassed_batch && setup.prepass_debug == BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION;
+                    prepassed_batch && batch_fade == BTBH_GPU_SCENE_FADE_NONE &&
+                    setup.prepass_debug == BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION;
                 BTBHGPUSceneGeometryBatch erosion_batch;
                 if (erosion_finder) {
                     erosion_batch = *batch;
@@ -20671,6 +21115,19 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         stencil_variant, batch_volume_variant)
                     : batch_soft_fade
                     ? *soft_fade_slot
+                    : batch_fade != BTBH_GPU_SCENE_FADE_NONE
+                    ? *btbh_gpu_scene_height_fade_slot(
+                        window->scene_runtime,
+                        phase_auxiliary_geometry_outputs,
+                        temporal_active,
+                        radiance_cascades_active,
+                        shadows_active,
+                        omni_shadows_active,
+                        batch,
+                        btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
+                        setup.lean_set,
+                        batch_fade
+                    )
                     : prepassed_batch && !erosion_finder
                     ? *btbh_gpu_scene_prepassed_pipeline_slot(
                         window->scene_runtime,
@@ -21165,6 +21622,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     ? NULL
                     : batch->custom_mesh
             );
+            /* RFC 0028: the cost log's fade_draws. */
+            if (!transparent_phase &&
+                btbh_gpu_scene_batch_fade_mode(&setup, batch) != BTBH_GPU_SCENE_FADE_NONE) {
+                btbh_gpu_cost_record_fade_draw(batch->kind == BTBH_GPU_SCENE_GEOMETRY_MODEL ? batch->model : NULL);
+            }
             primitive_draw_count += 1u;
             view_frame->draw_count += 1u;
             if (!batch_drawn_in_view) {
@@ -22755,6 +23217,9 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
        too. */
     setup.prewarm_prepass_both_variants =
         (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS) != 0u;
+    /* RFC 0028 (0.31.0): BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS, the faded batches' unfaded pipelines too. */
+    setup.prewarm_height_fade_both_variants =
+        (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS) != 0u;
     /* Which geometries are skinned, as the present finds them (the poses are sampled and dropped; no temporal
        palette is kept). */
     uint32_t *bone_offsets = NULL;
@@ -22981,7 +23446,9 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
      there is such a batch (a prewarm without one allocates nothing new).
    - RFC 0019 (0.21.x): the same for BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES on a batch that can't carry it
      (btbh_gpu_scene_before_volumes_problem: opaque, refracting, or with IN_VOLUMES, which stays). The bit makes no
-     pipeline of its own, so a batch that can carry it is prewarmed with it as without it. */
+     pipeline of its own, so a batch that can carry it is prewarmed with it as without it.
+   - RFC 0028 (0.31.0): the same for BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE on a batch the fade can't take
+     (btbh_gpu_scene_height_fade_problem). */
 static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -23013,7 +23480,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
         return BTBH_GPU_INVALID_ARGUMENT;
     }
     if (post != NULL && (post->prewarm_flags & (uint8_t)~(uint8_t)(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS |
-                                                       BTBH_GPU_SCENE_PREWARM_NO_CANVAS)) != 0u) {
+                                                       BTBH_GPU_SCENE_PREWARM_NO_CANVAS |
+                                                       BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS)) != 0u) {
         (void)memset(report, 0, sizeof(*report));
         btbh_gpu_scene_error(
             report,
@@ -23030,7 +23498,9 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
             const bool drop_before_volumes =
                 (batches[index].flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES) != 0u &&
                 btbh_gpu_scene_before_volumes_problem(&batches[index]) != NULL;
-            if (!drop_prepass && !drop_before_volumes) {
+            const bool drop_height_fade =
+                btbh_gpu_height_fade(&batches[index]) && btbh_gpu_scene_height_fade_problem(&batches[index]) != NULL;
+            if (!drop_prepass && !drop_before_volumes && !drop_height_fade) {
                 continue;
             }
             if (dropped == NULL) {
@@ -23051,6 +23521,9 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
             }
             if (drop_before_volumes) {
                 dropped[index].flags2 &= (uint8_t)~(uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES;
+            }
+            if (drop_height_fade) {
+                dropped[index].flags2 &= (uint8_t)~(uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE;
             }
         }
     }
@@ -25640,9 +26113,20 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->lean_pipelines->prepassed) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        if (window->scene_runtime->height_fade_pipelines != NULL) {
+            /* RFC 0028: the height fade's, all five sets (the struct is pointers alone, without padding: its size is
+               asserted where it is defined). */
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                (SDL_GPUGraphicsPipeline **)(void *)window->scene_runtime->height_fade_pipelines,
+                sizeof(BTBHGPUSceneHeightFadePipelines) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
     }
     free(window->scene_runtime->prepass_pipelines);
     window->scene_runtime->prepass_pipelines = NULL;
+    free(window->scene_runtime->height_fade_pipelines);
+    window->scene_runtime->height_fade_pipelines = NULL;
     free(window->scene_runtime->lean_pipelines);
     window->scene_runtime->lean_pipelines = NULL;
     free(window->scene_runtime->lift_pipelines);

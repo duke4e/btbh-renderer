@@ -808,8 +808,9 @@ SDL_GPUTexture *btbh_gpu_window_scene_taau_mask(const BTBHGPUWindow *window, uin
    equal, byte for byte, in every field but kind, model, custom_mesh, material_slot, first_instance and
    instance_count (padding isn't compared; a float compares by its bits), but flags2's cover bits, which compare as
    the cover `cover` makes of them (RFC 0020; NULL: none), and its DEPTH_PREPASS and BEFORE_VOLUMES bits, which aren't
-   compared (RFC 0016 and RFC 0019: the geometry passes' key adds them). The passes also require both geometries to be
-   unskinned. */
+   compared (RFC 0016 and RFC 0019: the geometry passes' key adds them), nor (RFC 0028, since 0.31.0) its HEIGHT_FADE
+   bit (the shadow passes and the cascades' material sources draw a faded batch whole; the opaque pass's and the
+   prepass's keys add it). The passes also require both geometries to be unskinned. */
 bool btbh_gpu_scene_batch_continues_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -820,7 +821,9 @@ bool btbh_gpu_scene_batch_continues_run(
    (btbh_gpu_scene.c): btbh_gpu_scene_batch_continues_run and, with `prepass` (BTBH_GPU_SCENE_PREPASS isn't 0), the same
    flags2 DEPTH_PREPASS bit: a prepassed batch draws from its own pipeline and pushes its own alpha cut-off. RFC 0019
    (0.21.x): with `before_volumes` (the view draws its BEFORE_VOLUMES batches apart, before the volumes' apply), the
-   same flags2 BEFORE_VOLUMES bit, so that a flagged and an unflagged batch never share a run across that split. */
+   same flags2 BEFORE_VOLUMES bit, so that a flagged and an unflagged batch never share a run across that split. RFC
+   0028 (since 0.31.0): and always the same flags2 HEIGHT_FADE bit (a faded batch draws from its own pipeline, at EQUAL
+   or from a _fade file). */
 bool btbh_gpu_scene_batch_continues_opaque_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -889,13 +892,30 @@ uint32_t btbh_gpu_scene_lean_detail_runtimes(const BTBHGPUWindow *window);
    a stencil, alpha_cutoff above 0, dug_by, the DISSOLVE or SHATTER surface, an animated model. */
 const char *btbh_gpu_scene_prepass_problem(const BTBHGPUSceneGeometryBatch *batch);
 
+/* RFC 0028 (btbh_gpu_scene.c, since 0.31.0): why a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE can't fade, or NULL
+   (also NULL for a batch without the bit): the prepass's rules (drawn in the transparent or refraction pass,
+   depth_compare other than LESS, a stencil, alpha_cutoff above 0, dug_by, the DISSOLVE or SHATTER surface), the
+   PIXEL_WATER or ICE surface, an animated model, BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT, a world detail or table that
+   draws seeded by custom y or z, a band (surface_parameters1.z) below 0, a least opacity (.w) outside 0..1. The
+   presents refuse such a batch, naming "flags2 HEIGHT_FADE"; the prewarms drop the bit from it. */
+const char *btbh_gpu_scene_height_fade_problem(const BTBHGPUSceneGeometryBatch *batch);
+
+/* RFC 0028, test-only (btbh_gpu_scene.c, since 0.31.0): the depth compare a prepassed faded batch's opaque pipelines are
+   made with, BTBH_GPU_SCENE_DEPTH_EQUAL (the default) but in btbh_gpu_height_fade_smoke's negative control, which sets
+   BTBH_GPU_SCENE_DEPTH_LESS_EQUAL to show that the cut fragments then come through. The pipelines a runtime makes while
+   it is set keep it (they are cached by slot, not by compare): set it around a fresh window's frames, and back. Not
+   thread-safe, not in the public header. */
+void btbh_gpu_scene_set_height_fade_test_compare(BTBHGPUSceneDepthCompare compare);
+
 /* RFC 0016, the depth prepass's run key (btbh_gpu_scene.c): whether prepassed `batch` continues the prepass's run of
    `previous`, so that it binds and pushes nothing but its vertex and index buffers. The prepass binds the depth-only
    pipeline of the batch's static vertex shader (whether it has a world-detail table that draws, and a height lift
    that does) and cull mode, its instance buffer (or the call's transient instances), its height lift's heightfield
    and block, and pushes the vertex block's batch fields that move a vertex: the billboard mode and the surface variant
    with its time and parameters (the material's fields go as 0). Those fields are the key, compared byte for byte (a
-   float by its bits); every other field, a table's own and the material's among them, doesn't break the run. */
+   float by its bits); every other field, a table's own and the material's among them, doesn't break the run. RFC 0028
+   (since 0.31.0): and the flags2 HEIGHT_FADE bit (a faded batch draws with production_prepass_fade.frag and pushes the
+   fade's block, from surface_parameters1, which the key compares already). */
 bool btbh_gpu_scene_batch_continues_prepass_run(
     const BTBHGPUSceneGeometryBatch *previous,
     const BTBHGPUSceneGeometryBatch *batch
