@@ -29,37 +29,38 @@ bodies. From v0.5.1: craters (a torus rim and an ellipsoid bowl) and collapse ru
 chunks, smooth normals, concurrent jobs and a 1 ms update budget. It is drawn through `GPUPlatform.setSdfTerrain`;
 `dugByTerrain` is set on the floor tiles' `ModelMaterialPatch` and the kerb's `MaterialDescriptor`.
 
-**CHIMERA** (`crates/chimera-platform/src/gpu.rs`, bindgen): device and window, mouse buttons (keyboard
-and audio via raw SDL), fonts (`window_font_load`, glyphs, atlas), textures (`window_texture_load_ex`:
-sRGB/linear, trilinear, repeat), models (`window_model_load_ex`, ignore material textures), animation
-library and poses, custom meshes (create, update), `window_scene_present_instances` (model and custom
-mesh batches, directional + spot shadows, ACES tonemap, alpha/additive blend, `RIM` and
-`SOFT_PARTICLE` surfaces, stencil replace), canvas, presented-frame readback and PNG. Forces Vulkan
-and loads 14 named `.spv` shaders. Uses `REFRACT` (screen-space refraction, RFC 0005) for its Optical Fluid,
-when `BTBH_GPU_SCENE_HAS_REFRACTION` is defined. FSR 3 (since 2026-11-09: instance motions, lens, cuts, reactive
+**CHIMERA** (`crates/chimera-platform/src/gpu.rs`, bindgen): device and window, mouse buttons (keyboard and audio via
+raw SDL), fonts (`window_font_load`, glyphs, atlas), textures (`window_texture_load_ex`: sRGB/linear, trilinear,
+repeat), models (`window_model_load_ex`, ignore material textures), animation library and poses, custom meshes (create,
+update), `window_scene_present_instances` (model and custom mesh batches, directional + spot shadows, ACES tonemap,
+alpha/additive blend, `RIM` and `SOFT_PARTICLE` surfaces, stencil replace), canvas, presented-frame readback and PNG.
+Forces Vulkan and loads 14 named `.spv` shaders. Uses `REFRACT` (screen-space refraction, RFC 0005) for its Optical
+Fluid, when `BTBH_GPU_SCENE_HAS_REFRACTION` is defined. FSR 3 (since 2026-11-09: instance motions, lens, cuts, reactive
 scale 0.3). From v0.1.1 its live unit portrait can use `window_scene_render_to_target` and its ground detail
-`reactive_mode` (RFC 0006). From v0.2.0: the soft sun shadow filter (`directional_shadow_filter` SOFT, on from
-Medium up), `point_light_ceiling` 1.5, and the horizon-based occlusion as an opt-in "Ultra" AO in no preset. From
-v0.3.0: its Graphics tab's V-Sync row (`btbh_gpu_window_set_present_mode`, gated on
-`BTBH_GPU_WINDOW_HAS_PRESENT_MODE`). From v0.4.0: its HUD text through `window_font_load_ex` (RFC 0004 A:
-oversampled 3×1 up to 48 px, fractional advances, `coverage_gamma` 1.3 under 22 px) and `font_metrics`. From
-v0.5.1: all kerning pairs in one call (`font_kerning_pairs`), R8 font atlases, the x-height snap (rounded) for faces
-under 22 px, `NO_SUN_SHADOW` on ornaments under 4 px on screen, and `KEEP_ORDER` on its ground with the scenery
-drawn before it. `opaque_sort` and the floored snap are wired but off. `build.rs` gates them on
-`BTBH_GPU_SCENE_HAS_OPAQUE_SORT` and `BTBH_GPU_HAS_FONT_FLAGS`. From v0.14.2 (straight from v0.5.1): no new opt-in, and the
-32 MiB upload staging default applies. Its own shadow-only mark sits in the batch's last byte (`ssao_reserved[0]`,
-byte 255; it was `ssao_reserved[1]` up to 0.11.0), which the renderer keeps reserved and in the run key. Giving that
-byte a meaning needs CHIMERA to move its mark first. It presents through `_with_visibility` (`gpu.rs:2607`). Not
-used yet: terrain. Requested (drafts in `docs/rfc/`): layered terrain (0001), height fog and water at RTS scale
-(0002), light regions (0003). Its map lanterns and its structures' night lights go through `lamp_*`. Since v0.19.1 (from
-v0.14.2), lit volumes (RFC 0019), on by default: height fog for the abyss's lower mist and four lit boxes of canal mist,
-at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Since 0.21.1, its fog of war is a volumes
-field by default (`CHIMERA_VOLUMES=air` keeps the old sheet, `0` none), with
+`reactive_mode` (RFC 0006). From v0.2.0: the soft sun shadow filter (`directional_shadow_filter` SOFT, on from Medium
+up), `point_light_ceiling` 1.5, and the horizon-based occlusion as an opt-in "Ultra" AO in no preset. From v0.3.0: its
+Graphics tab's V-Sync row (`btbh_gpu_window_set_present_mode`, gated on `BTBH_GPU_WINDOW_HAS_PRESENT_MODE`). From
+v0.4.0: its HUD text through `window_font_load_ex` (RFC 0004 A: oversampled 3×1 up to 48 px, fractional advances,
+`coverage_gamma` 1.3 under 22 px) and `font_metrics`. From v0.5.1: all kerning pairs in one call (`font_kerning_pairs`),
+R8 font atlases, the x-height snap (rounded) for faces under 22 px, `NO_SUN_SHADOW` on ornaments under 4 px on screen,
+and `KEEP_ORDER` on its ground with the scenery drawn before it. `opaque_sort` and the floored snap are wired but off.
+`build.rs` gates them on `BTBH_GPU_SCENE_HAS_OPAQUE_SORT` and `BTBH_GPU_HAS_FONT_FLAGS`. From v0.14.2 (straight from
+v0.5.1): no new opt-in, and the 32 MiB upload staging default applies. Its own shadow-only mark sits in the batch's last
+byte (`ssao_reserved[0]`, byte 255; it was `ssao_reserved[1]` up to 0.11.0), which the renderer keeps reserved and in
+the run key. Giving that byte a meaning needs CHIMERA to move its mark first. It presents through `_with_visibility`
+(`gpu.rs:2607`). Not used yet: terrain. Requested (drafts in `docs/rfc/`): layered terrain (0001), height fog and water
+at RTS scale (0002), light regions (0003). Its map lanterns and its structures' night lights go through `lamp_*`. Since
+v0.19.1 (from v0.14.2), lit volumes (RFC 0019), on by default: height fog for the abyss's lower mist and four lit boxes
+of canal mist, at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Since 0.21.1, its fog of war is a
+volumes field by default (`CHIMERA_VOLUMES=air` keeps the old sheet, `0` none), with
 `BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES` on its see-through ground layers, creep, shore foam, the abyss veil, marks,
 light pools, steam and resource glows (+0.01 to +0.04 ms of GPU at High); its water is opaque. It warps the field per
-ground height on the CPU to put the sight edge right on raised levels; a heightfield anchor (RFC 0019 phase 2) would
-replace that. Still unflagged: its Optical Fluid refraction (refraction refuses the flag) and the waterfall spray
-(before the volumes the height fog swallows it, so it dims the spray itself). HDR output and distortion are off.
+ground height on the CPU to put the sight edge right on raised levels; the heightfield anchor coming in 0.29.0 (RFC 0019
+phase 2, `btbh_gpu_window_scene_set_volume_anchor` and `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT`) replaces that: the
+field is read where each view ray meets a heightfield made from its fog sheet (the CHANGELOG's `### 0.29.0: a
+heightfield anchor` ADOPT block). Still unflagged: its Optical Fluid refraction (refraction refuses the flag) and the
+waterfall spray (before the volumes the height fog swallows it, so it dims the spray itself). HDR output and distortion
+are off.
 
 **Be The Bullet Hell v2** (`v2/crates/v2-platform/src/gpu.rs`, bindgen; it took over CHIMERA's sys crate):
 instanced model batches with vertex colours, one albedo/normal/ORM set per batch (kit detail maps since BTBH
@@ -318,16 +319,20 @@ High). v2's sun matrix stays as it is, pinned by a test: its single-sided draws 
 sun. CHIMERA (everything `CULL_NONE`): its skinned units keep their pixels, a static glTF part is lit from its outside
 now.
 
-Later (0.28.x and on): culling (RFC 0024, draft, agreed with v2: its phase 0 measures on the phone first); the stencil
-mask refused when it isn't 0xff with the stencil on (0.28.1, a fix: every host draws with 0xff, so none meets it); if
-v2's smooth bodies show terminator bars after the winding fix, a batch bit for `CULL_NONE` in the sun pass alone; the FX
-card's later phases (a noise scale, FX cards in the particle shadow map and as cascades sources, a separate noise
-texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive without `NORMAL` (the loader gives (0,
-1, 0)). Then skipping the kaiju's spot map when no file samples it, `_lean_unshadowed`'s register gap, the bake off the
-start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's five asks, the
-compile's margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR
-3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor
-pools made before the first frames.
+Coming in 0.29.0 (`release/0.29.0`, not released; nothing for v2 to change): the heightfield anchor for CHIMERA's fog of
+war (v2 uses no volume fields); a stencil with a mask other than 0xff refused (v2 draws with 0xff); the cost log's pass
+lines print `n/a` where a step came back under the floor instead of a negative time (`BTBH_GPU_COST_PASSES` only: the
+`split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither: phase 0 culled nothing at v2's
+cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).
+
+Later (0.29.x and on): if v2's smooth bodies show terminator bars after the winding fix, a batch bit for `CULL_NONE` in
+the sun pass alone; the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
+sources, a separate noise texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive without
+`NORMAL` (the loader gives (0, 1, 0)). Then skipping the kaiju's spot map when no file samples it, `_lean_unshadowed`'s
+register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft),
+the ground fog's five asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame
+thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC
+0008 phase 2), and descriptor pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
