@@ -1817,9 +1817,15 @@ enum {
      *   passes, FSR 3, the phone TAAU) sees what is behind it there.
      * - The custom floats reach the cut flat (the same at every vertex, as an FX card's), so H and F are taken as
      *   set, an infinity as it is (interpolation would make it a NaN) and a finite H without a ULP's wobble. Side
-     *   effect: in the _fade files custom x and w (the light factor, GLITTER, a world detail's seed) are flat too,
-     *   where the other scene files interpolate them, so a faded batch drawn without the prepass may differ by a ULP
-     *   there (a byte at most, where it rounds) from its unfaded twin and from the prepassed path.
+     *   effect: the _fade files take custom x and w (the light factor, GLITTER's level, a world detail's seed)
+     *   exactly too, where the other scene files interpolate them, so they match those files except where a value
+     *   sits at a rounding edge. Two edges: a custom x of +infinity is 1 to the light factor (the bit clamp in
+     *   production_light_factor.hlsli) and above GLITTER's threshold in a _fade file, which lights the instance,
+     *   while the interpolated files see a NaN and leave it dark: the discard path is lit, the prepassed path and the
+     *   unfaded twin dark. And a world detail's seed of 2^22 or more (either sign), or an infinite one, may give
+     *   another detail offset (interpolated, a whole number that large may round to the next). In both the
+     *   interpolated files are the ones off their own contract, which predates 0.31.0 (custom x clamped to 0..1, only
+     *   a NaN 0; a seed exact up to 2^24).
      * - surface_parameters1: z the band B in world units, 0 or more (0: a hard edge at H); w the least opacity A, 0..1
      *   (F 1 keeps about A of the pixels above H + B: 3 of 16 at A 0.2). Unread without the bit, as on every opaque
      *   surface that may carry it. Keep them on a template whether the bit is on or not: every run key compares them,

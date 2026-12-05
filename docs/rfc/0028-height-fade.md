@@ -634,9 +634,15 @@ Built on `feature/0.31.0-height-fade` with every default of "Questions for v2". 
   "What the code does today" holds that the fragment stage receives y and z "bit for bit": interpolated, a per-vertex
   value equal at the three corners comes back within a ULP, and an infinity as a NaN (measured on the RTX 3070 Ti), so
   H -infinity and F +infinity cut nothing and y = H wobbled. Flat, they arrive as set. Side effect: custom x and w (the
-  light factor, GLITTER, a world detail's seed) are flat in the `_fade` files too, so a faded batch drawn without the
-  prepass may differ by a ULP there (a byte at most) from its unfaded twin and from the `EQUAL` path; none in the smoke,
-  whose towers' x and w are 0, where both paths stay byte-equal. The existing 130 shaders' outputs are unchanged.
+  light factor, GLITTER's level, a world detail's seed) are taken exactly in the `_fade` files too, so a faded batch
+  drawn without the prepass matches its unfaded twin and the `EQUAL` path except where a value sits at a rounding
+  edge; none in the smoke, whose towers' x and w are 0, where both paths stay byte-equal. Two edges: a custom x of
+  +infinity is 1 to the light factor (the bit clamp in `production_light_factor.hlsli`) and above GLITTER's threshold
+  in a `_fade` file, which lights the instance, while the interpolated files see a NaN and leave it dark: the discard
+  path is lit, the `EQUAL` path and the unfaded twin dark. And a world detail's seed of 2^22 or more (either sign), or
+  an infinite one, may give another detail offset (interpolated, a whole number that large may round to the next). In
+  both the interpolated files are the ones off their own documented contract (custom x clamped to 0..1, only a NaN 0;
+  a seed exact up to 2^24), which predates this branch. The existing 130 shaders' outputs are unchanged.
 - **The smoke** is `Tests/btbh_gpu_height_fade_smoke.c` (CTest `btbh_gpu_height_fade_smoke`, `_runs_verify` and
   `_cost_log`). It renders into a target and reads each pixel of the tower's flat front face against the C copy at the
   world y where the camera's ray through the pixel's centre meets the face's plane (in double), not the depth through

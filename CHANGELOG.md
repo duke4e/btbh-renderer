@@ -35,10 +35,15 @@ their own motion and custom floats, `alpha_cutoff` has no height. v2 cuts its st
     fog, the cascades' screen passes, FSR 3 and the phone TAAU see what is behind it.
   - **The custom floats are taken flat** (the same at every vertex, as an FX card's) by `production_prepass_fade.frag`
     and the `_fade` files: H and F reach the cut as set, an infinity as it is (interpolated, it arrived as a NaN), a
-    finite H without a ULP's wobble. The vertex shaders are unchanged. Side effect: in the `_fade` files custom x and w
-    (the light factor, GLITTER, a world detail's seed) are flat too, where the other scene files interpolate them, so a
-    faded batch drawn without the prepass may differ by a ULP there (a byte at most) from its unfaded twin and from the
-    prepassed path (none in the smoke, whose towers' x and w are 0).
+    finite H without a ULP's wobble. The vertex shaders are unchanged. Side effect: the `_fade` files take custom x and
+    w (the light factor, GLITTER's level, a world detail's seed) exactly too, so they match the interpolated scene files
+    except where a value sits at a rounding edge (none in the smoke, whose towers' x and w are 0). Two edges: a custom
+    x of +infinity is 1 to the light factor (the bit clamp in `production_light_factor.hlsli`) and above GLITTER's
+    threshold in a `_fade` file, which lights the instance, while the interpolated files see a NaN and leave it dark:
+    the discard path is lit, the `EQUAL` path and the unfaded twin dark. And a world detail's seed of 2^22 or more
+    (either sign), or an infinite one, may give another detail offset. In both the interpolated files are the ones off
+    their own documented contract (custom x clamped to 0..1, only a NaN 0; a seed exact up to 2^24), which predates
+    0.31.0.
   - **Two paths, picked per batch and frame.** With `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS` and the prepass running,
     the prepass cuts (`production_prepass_fade.frag`, beside the fast shadow fragment shader, in its place) and the
     opaque pass draws the batch at `EQUAL` without depth writes, with the scene files as they are: a kept pixel's depth

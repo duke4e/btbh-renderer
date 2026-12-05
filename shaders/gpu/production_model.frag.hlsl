@@ -321,8 +321,9 @@ struct FragmentInput
     // RFC 0028: the instance's custom floats taken flat in the _fade files (the same at every vertex; the vertex
     // shaders pass them as before), as the FX card's are: the height and the amount reach the cut as set, an infinity
     // as it is where interpolation makes it a NaN, a finite value without a ULP's wobble. Custom x and w (the light
-    // factor, GLITTER, a world detail's seed) are exact here too, where the other files interpolate them (a ULP apart
-    // at most).
+    // factor, GLITTER's level, a world detail's seed) are exact here too, where the other files interpolate them: the
+    // same result except at a rounding edge, such as a custom x of +infinity (lit here; a NaN, dark, there) or a seed
+    // of 2^22 or more (btbh_gpu.h, RFC 0028).
     nointerpolation float4 instance_custom : TEXCOORD5;
 #else
     float4 instance_custom : TEXCOORD5;
