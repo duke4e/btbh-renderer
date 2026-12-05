@@ -13,8 +13,11 @@ Meshes): "When normals are not specified, client implementations MUST calculate 
 (if present) MUST be ignored." The loader gave every vertex of such a primitive the normal (0, 1, 0), so each face was
 lit as if it looked straight up (seen from behind, straight down), and it kept the primitive's `TANGENT`. No function,
 struct or shader changed (the header's comments did). A primitive with `NORMAL` loads to the byte as before, except
-under a node scaled small enough to mirror wrongly (below); a frame without such a primitive or one lacking `NORMAL`
-draws as 0.28.0.
+under three kinds of node, all from the normal matrix's fix (below): one that mirrors scaled about 0.005 or less each
+way (its normals pointed inward, now outward), one that doesn't mirror scaled about 0.0003 or less (its normals were
+the scale squared long, now unit: the same pixels, as the shader normalises them, except where they were below its
+1e-30 cutoff, which made them (0, 0, 1), now right), and one whose determinant overflows (scaled past about 7e12: its
+normals were zero, now right). A frame without such a node or a glTF primitive lacking `NORMAL` draws as 0.28.0.
 
 #### What changes
 
@@ -45,7 +48,9 @@ draws as 0.28.0.
   node that mirrors, the normals pointed inward (the triangles weren't reversed, as for any mirroring node). It now
   scales the cofactors by a power of two with the determinant's sign, so they turn with the mirror; the power of two
   leaves the normalised normals of a small node that doesn't mirror to the byte as before, and a tiny one's (0.0003
-  and less) now normalise. Cofactors not finite give the identity.
+  and less) now normalise. A determinant that overflows to infinity (a node scaled past about 7e12) took 1/inf, a
+  normal matrix of zeros; it now takes the same power of two, so its normals are right. Cofactors not finite give the
+  identity.
 - **Errors:** a primitive without `NORMAL` past the corner limit, or whose expansion finds no memory, fails the load
   with a message naming it (`glTF mesh 0 "name" primitive 0 has no NORMAL and ... corners`); before, the report kept a
   stale message.
@@ -103,6 +108,15 @@ On this PC (Windows, Vulkan, RTX 3070 Ti):
   - The header's notes (N2), the errors (N4) and the default's wording (N6) as above.
   - After the fixes: `check.ps1` 79/79; the 7 hashes as 0.28.0's; identity as below, its 421 images each the same as
     before the review (0 px between the two runs, plain and runs verified); the Swift suite as below.
+- **Review 2** (a delta review of review 1's fixes: clean; two nits, both fixed):
+  - **The summary** above now names every node whose bytes change with `NORMAL` (a non-mirroring node scaled 0.0003 or
+    less, a determinant that overflows) as well as the small mirror.
+  - **The uv tangents through a node:** `flat-cube-uv-nodes.gltf` and its twin `winding-cube-uv-nodes.gltf`, the uv cube
+    under a mirroring node (scaled (-0.6, 0.6, 0.6)) and under a non-uniform scale (0.9, 0.36, 0.6) after
+    `flat-transformed.gltf`'s turn: each flat primitive's normals and tangents are the twin's to the byte (under the
+    mirror each w the plain uv cube's turned, under the stretched turn kept), and drawn with the ridges, culled back
+    and none, it draws the twin to the byte (the ridges move 9,738 px, up to 54 levels).
+  - After the fixes: the winding smoke passes; `check.ps1` 79/79.
 - **Identity** against the 0.28.0 build's images (`btbh-wt-0280-base`; this tree before the change matched them, 0 px
   in 421 images in the four modes), the four modes (plain, shared meshes, no runs, runs verified) and the same through
   `present_views`: 412 of 421 images 0 px different in every run, 0 run-verify mismatches. The 9 that differ are the

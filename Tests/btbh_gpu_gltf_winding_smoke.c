@@ -68,12 +68,14 @@
  *     draw: the load fails and its message names the primitive.
  *   - Posed: flat-cube-skinned.gltf and its twin skinned by cube-pose.gltf's palette, scale (1.6, 0.7, 1) after a turn
  *     of -35 degrees (normals through the animated shader's cofactor): the twin's picture to the byte, and the cube
- *     posed on the CPU (each face's normal from its posed corners) within the skinned bounds; that cube with its normals
- *     through the palette itself differs (the check can fail).
+ *     posed on the CPU (each face's normal from its posed corners) within the skinned bounds; that cube with its
+ *     normals through the palette itself differs (the check can fail).
  *   - A normal map: flat-cube-uv.gltf (no NORMAL, each face's uvs turned or mirrored) takes, triangle by triangle,
  *     the tangents of its twin winding-cube-uv.gltf, which gives glTF's (along increasing u, w so that the bitangent
  *     points up the image), to the byte; drawn with ridges in a normal map (culled back and none) it draws the twin to
- *     the byte, and the ridges change the picture.
+ *     the byte, and the ridges change the picture. (Review 2) The same pair under a mirroring node and under a
+ *     non-uniform scale after a turn (flat-cube-uv-nodes.gltf, winding-cube-uv-nodes.gltf): the same, the mirror's w
+ *     turned.
  * - Primitives with NORMAL load as before 0.30.0, to the byte: winding-cube*.gltf's, skinned-quad.gltf's and
  *   skinned-two-part.gltf's vertices and indices on the GPU, read back, hash to what 0.28.0's loader made of them;
  *   winding-cube.gltf's indices and its vertices' positions, normals, uvs, tangents and colours are the reference
@@ -1046,8 +1048,8 @@ static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
     return hash;
 }
 
-/* The fixtures with NORMAL: each primitive's vertex count, index count, vertex bytes and index bytes on the GPU, hashed,
-   as 0.28.0's loader (master 0ff9583b) made them. Their values need no rounding (unit axes, identity or mirroring
+/* The fixtures with NORMAL: each primitive's vertex count, index count, vertex bytes and index bytes on the GPU,
+   hashed, as 0.28.0's loader (master 0ff9583b) made them. Their values need no rounding (unit axes, identity or mirroring
    transforms), so any compiler's build makes the same bytes. */
 typedef struct NormalFixture {
     const char *name;
@@ -1282,8 +1284,8 @@ static void check_flat(SmokeWindow *smoke) {
                 assert(fabsf(dot3(tangent, tangent) - 1.0f) <= 1.0e-6f);
                 if (!(tangent[0] == expected_frame[0] && tangent[1] == expected_frame[1] &&
                         tangent[2] == expected_frame[2] && tangent[3] == expected_frame[3])) {
-                    fprintf(stderr, "%s: triangle %u's corner %u has the tangent (%g, %g, %g, %g), not (%g, %g, %g, %g)\n",
-                        kind_names[kind], t, c, (double)tangent[0], (double)tangent[1], (double)tangent[2],
+                    fprintf(stderr, "%s: triangle %u's corner %u has the tangent (%g, %g, %g, %g), not (%g, %g, %g, "
+                        "%g)\n", kind_names[kind], t, c, (double)tangent[0], (double)tangent[1], (double)tangent[2],
                         (double)tangent[3], (double)expected_frame[0], (double)expected_frame[1],
                         (double)expected_frame[2], (double)expected_frame[3]);
                 }
@@ -1675,81 +1677,115 @@ static BTBHGPUTexture *create_ridges(BTBHGPUWindow *window) {
     return texture;
 }
 
+static BTBHGPUModel *load_fixture(SmokeWindow *smoke, const char *name) {
+    char path[1200];
+    (void)snprintf(path, sizeof(path), "%s/%s", BTBH_GPU_SMOKE_FIXTURE_DIR, name);
+    BTBHGPUModelReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUModel *model = btbh_gpu_window_model_load(smoke->window, path, &report);
+    if (model == NULL) {
+        fprintf(stderr, "%s: %s\n", name, report.message);
+    }
+    assert(model != NULL);
+    return model;
+}
+
 /* flat-cube-uv.gltf (no NORMAL; each face's uvs turned a quarter more than the last, the second and fifth faces'
    mirrored in u) and its twin winding-cube-uv.gltf, whose TANGENT is glTF's (along increasing u; w so that
-   cross(normal, tangent) * w points up the image, v shrinking, as the normal texture's +Y). Read back, the flat cube's
-   tangents are the twin's to the byte, triangle by triangle; drawn with the ridges, culled back and none, it draws the
-   twin to the byte, and the ridges change it (it is not the cube drawn without them). */
+   cross(normal, tangent) * w points up the image, v shrinking, as the normal texture's +Y); and the same pair twice
+   over, flat-cube-uv-nodes.gltf and winding-cube-uv-nodes.gltf: under a mirroring node, and under a non-uniform scale
+   after a turn. Read back, each flat primitive's normals and tangents are its twin's to the byte, triangle by triangle
+   (under the mirror each w the plain cube's turned); drawn with the ridges, culled back and none, each flat model draws
+   its twin to the byte, and the ridges change it (it is not the model drawn without them). */
 static void check_normal_map(SmokeWindow *smoke) {
-    BTBHGPUModel *models[2];
-    static const char *const names[2] = {"flat-cube-uv.gltf", "winding-cube-uv.gltf"};
-    for (int which = 0; which < 2; ++which) {
-        char path[1200];
-        (void)snprintf(path, sizeof(path), "%s/%s", BTBH_GPU_SMOKE_FIXTURE_DIR, names[which]);
-        BTBHGPUModelReport report;
-        memset(&report, 0, sizeof(report));
-        models[which] = btbh_gpu_window_model_load(smoke->window, path, &report);
-        if (models[which] == NULL) {
-            fprintf(stderr, "%s: %s\n", names[which], report.message);
-        }
-        assert(models[which] != NULL);
-    }
-    GpuPrimitive flat = read_primitive(smoke->window, models[0], 0u);
-    GpuPrimitive given = read_primitive(smoke->window, models[1], 0u);
-    assert(flat.vertex_count == 36u && given.vertex_count == 24u);
-    uint32_t turned = 0u;
-    for (uint32_t t = 0u; t < 12u; ++t) {
-        const float *given_tangent = &given.vertices[given.indices[t * 3u] * VERTEX_FLOATS + 8u];
-        for (uint32_t c = 0u; c < 3u; ++c) {
-            const float *vertex = &flat.vertices[flat.indices[t * 3u + c] * VERTEX_FLOATS];
-            assert(memcmp(&vertex[8], given_tangent, 4u * sizeof(float)) == 0);
-            assert(memcmp(&vertex[3], &given.vertices[given.indices[t * 3u + c] * VERTEX_FLOATS + 3u],
-                3u * sizeof(float)) == 0);
-        }
-        float fallback[4];
-        (void)expected_tangent(NULL, NULL, cube_normals[t / 2u], fallback);
-        turned += memcmp(given_tangent, fallback, 4u * sizeof(float)) != 0 ? 1u : 0u;
-    }
-    printf("uv cube: the flat cube's tangents are the twin's glTF tangents to the byte; %u of 12 triangles' differ "
-           "from the default frame (their ridges would turn with it)\n", turned);
-    assert(turned >= 8u);
-    free_primitive(&flat);
-    free_primitive(&given);
+    static const char *const names[2][2] = {
+        {"flat-cube-uv.gltf", "winding-cube-uv.gltf"},
+        {"flat-cube-uv-nodes.gltf", "winding-cube-uv-nodes.gltf"},
+    };
+    static const char *const pair_names[2] = {"uv cube", "uv cubes under a mirror and a stretched turn"};
     BTBHGPUTexture *ridges = create_ridges(smoke->window);
-    const uint8_t filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT;
-    static const BTBHGPUSceneCullMode culls[2] = {BTBH_GPU_SCENE_CULL_BACK, BTBH_GPU_SCENE_CULL_NONE};
-    for (int which_cull = 0; which_cull < 2; ++which_cull) {
-        uint8_t *mapped[2];
-        for (int which = 0; which < 2; ++which) {
-            BTBHGPUSceneGeometryBatch batch = base_batch(culls[which_cull]);
-            batch.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
-            batch.model = models[which];
-            batch.normal_texture = ridges;
-            batch.normal_scale = 1.0f;
-            char name[64];
-            (void)snprintf(name, sizeof(name), "ridges-%s-%s", which == 0 ? "flat" : "given",
-                cull_names[culls[which_cull]]);
-            mapped[which] = picture_of(smoke, &batch, &check_sun, filter, name);
+    float plain_w[12];
+    for (int pair = 0; pair < 2; ++pair) {
+        BTBHGPUModel *models[2] = {load_fixture(smoke, names[pair][0]), load_fixture(smoke, names[pair][1])};
+        const uint32_t primitives = pair == 0 ? 1u : 2u;
+        assert(models[0]->primitive_count == primitives && models[1]->primitive_count == primitives);
+        uint32_t turned = 0u;
+        for (uint32_t primitive = 0u; primitive < primitives; ++primitive) {
+            GpuPrimitive flat = read_primitive(smoke->window, models[0], primitive);
+            GpuPrimitive given = read_primitive(smoke->window, models[1], primitive);
+            assert(flat.vertex_count == 36u && given.vertex_count == 24u);
+            for (uint32_t t = 0u; t < 12u; ++t) {
+                const float *given_tangent = &given.vertices[given.indices[t * 3u] * VERTEX_FLOATS + 8u];
+                for (uint32_t c = 0u; c < 3u; ++c) {
+                    const float *vertex = &flat.vertices[flat.indices[t * 3u + c] * VERTEX_FLOATS];
+                    if (memcmp(&vertex[8], given_tangent, 4u * sizeof(float)) != 0) {
+                        fprintf(stderr, "%s, primitive %u: triangle %u's tangent (%g, %g, %g, %g), the twin's (%g, %g, "
+                            "%g, %g)\n", names[pair][0], primitive, t, (double)vertex[8], (double)vertex[9],
+                            (double)vertex[10], (double)vertex[11], (double)given_tangent[0],
+                            (double)given_tangent[1], (double)given_tangent[2], (double)given_tangent[3]);
+                    }
+                    assert(memcmp(&vertex[8], given_tangent, 4u * sizeof(float)) == 0);
+                    assert(memcmp(&vertex[3], &given.vertices[given.indices[t * 3u + c] * VERTEX_FLOATS + 3u],
+                        3u * sizeof(float)) == 0);
+                    assert(fabsf(dot3(&vertex[3], &vertex[8])) <= 1.0e-5f);
+                }
+                if (pair == 0) {
+                    float fallback[4];
+                    (void)expected_tangent(NULL, NULL, cube_normals[t / 2u], fallback);
+                    turned += memcmp(given_tangent, fallback, 4u * sizeof(float)) != 0 ? 1u : 0u;
+                    plain_w[t] = given_tangent[3];
+                } else {
+                    /* Under the mirror (primitive 0) the handedness turns; under the stretched turn it stays. */
+                    assert(given_tangent[3] == (primitive == 0u ? -plain_w[t] : plain_w[t]));
+                }
+            }
+            free_primitive(&flat);
+            free_primitive(&given);
         }
-        BTBHGPUSceneGeometryBatch plain = base_batch(culls[which_cull]);
-        plain.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
-        plain.model = models[0];
-        uint8_t *unmapped = picture_of(smoke, &plain, &check_sun, filter, "ridges-none");
-        char what[160];
-        (void)snprintf(what, sizeof(what), "ridges on the flat uv cube %s against its twin (normals and tangents given)",
-            cull_names[culls[which_cull]]);
-        expect_match(what, mapped[0], mapped[1], 0u, 0);
-        const Difference ridged = difference(mapped[0], unmapped);
-        printf("ridges on the flat uv cube %s against no normal map: %u px differ, largest %d levels (at least 4000 "
-               "px, 24 levels)\n", cull_names[culls[which_cull]], ridged.pixels, ridged.largest);
-        assert(ridged.pixels >= 4000u && ridged.largest >= 24);
-        free(mapped[0]);
-        free(mapped[1]);
-        free(unmapped);
+        if (pair == 0) {
+            printf("uv cube: the flat cube's tangents are the twin's glTF tangents to the byte; %u of 12 triangles' "
+                   "differ from the default frame (their ridges would turn with it)\n", turned);
+            assert(turned >= 8u);
+        } else {
+            printf("uv cubes under a mirror and a stretched turn: each flat primitive's normals and tangents are the "
+                   "twin's to the byte (the mirror's w turned)\n");
+        }
+        const uint8_t filter = BTBH_GPU_SCENE_SHADOW_FILTER_TENT;
+        static const BTBHGPUSceneCullMode culls[2] = {BTBH_GPU_SCENE_CULL_BACK, BTBH_GPU_SCENE_CULL_NONE};
+        for (int which_cull = 0; which_cull < 2; ++which_cull) {
+            uint8_t *mapped[2];
+            for (int which = 0; which < 2; ++which) {
+                BTBHGPUSceneGeometryBatch batch = base_batch(culls[which_cull]);
+                batch.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
+                batch.model = models[which];
+                batch.normal_texture = ridges;
+                batch.normal_scale = 1.0f;
+                char name[64];
+                (void)snprintf(name, sizeof(name), "ridges%s-%s-%s", pair == 0 ? "" : "-nodes",
+                    which == 0 ? "flat" : "given", cull_names[culls[which_cull]]);
+                mapped[which] = picture_of(smoke, &batch, &check_sun, filter, name);
+            }
+            BTBHGPUSceneGeometryBatch plain = base_batch(culls[which_cull]);
+            plain.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
+            plain.model = models[0];
+            uint8_t *unmapped = picture_of(smoke, &plain, &check_sun, filter, pair == 0 ? "ridges-none" :
+                "ridges-nodes-none");
+            char what[160];
+            (void)snprintf(what, sizeof(what), "ridges on the flat %s %s against the twin (normals and tangents given)",
+                pair_names[pair], cull_names[culls[which_cull]]);
+            expect_match(what, mapped[0], mapped[1], 0u, 0);
+            const Difference ridged = difference(mapped[0], unmapped);
+            printf("ridges on the flat %s %s against no normal map: %u px differ, largest %d levels (at least 4000 "
+                   "px, 24 levels)\n", pair_names[pair], cull_names[culls[which_cull]], ridged.pixels, ridged.largest);
+            assert(ridged.pixels >= 4000u && ridged.largest >= 24);
+            free(mapped[0]);
+            free(mapped[1]);
+            free(unmapped);
+        }
+        btbh_gpu_model_destroy(models[0]);
+        btbh_gpu_model_destroy(models[1]);
     }
     btbh_gpu_texture_destroy(ridges);
-    btbh_gpu_model_destroy(models[0]);
-    btbh_gpu_model_destroy(models[1]);
 }
 
 /* For the record, under the grazing sun: the reference's sunlit side culled back and none (and the two pictures
