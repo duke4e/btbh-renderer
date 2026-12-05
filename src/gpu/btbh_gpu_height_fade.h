@@ -1,0 +1,107 @@
+/* RFC 0028 (0.31.0): the dithered height fade (BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE), shared by the core and the
+ * native tests, as btbh_gpu_height_lift.h is the lift's:
+ * - a C copy of production_height_fade.hlsli's cut, and of the pattern it calls (production_surface.hlsli's
+ *   btbh_surface_coverage_visible, SHATTER's 4 x 4 ordered pattern), in the shader's float arithmetic and order. The
+ *   GPU may divide through a reciprocal, so a share within a few ULP of a step can fall on either side there;
+ * - the prepass's fade block (production_prepass_fade.frag.hlsl, cbuffer HeightFade).
+ * The refusals are btbh_gpu_scene_height_fade_problem (btbh_gpu_internal.h), beside the prepass's. */
+#ifndef BTBH_GPU_HEIGHT_FADE_H
+#define BTBH_GPU_HEIGHT_FADE_H
+
+#include "btbh_gpu/btbh_gpu.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+/* The prepass's fade block: x the band B, y the least opacity A (the batch's surface_parameters1.z and .w), z the phase
+   (0 but under BTBH_GPU_SCENE_HEIGHT_FADE=temporal), w 0. */
+typedef struct BTBHGPUHeightFadeUniforms {
+    float controls[4];
+} BTBHGPUHeightFadeUniforms;
+
+static inline void btbh_gpu_height_fade_pack(
+    const BTBHGPUSceneGeometryBatch *batch,
+    uint32_t phase,
+    BTBHGPUHeightFadeUniforms *out
+) {
+    out->controls[0] = batch->surface_parameters1[2];
+    out->controls[1] = batch->surface_parameters1[3];
+    out->controls[2] = (float)phase;
+    out->controls[3] = 0.0f;
+}
+
+static inline bool btbh_gpu_height_fade(const BTBHGPUSceneGeometryBatch *batch) {
+    return (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE) != 0u;
+}
+
+/* Whether a float is a NaN, on its bits (as the shader tests it). */
+static inline bool btbh_gpu_height_fade_nan(float value) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7fffffffu) > 0x7f800000u;
+}
+
+/* btbh_surface_coverage_visible's threshold at pixel (x, y) (the render target's whole pixel: SV_Position truncated),
+   (k + 0.5) / 16 with k the pixel's place in the 4 x 4 Bayer matrix, its two low bits a side. */
+static inline float btbh_gpu_height_fade_threshold(uint32_t x, uint32_t y) {
+    const uint32_t px = x & 3u;
+    const uint32_t py = y & 3u;
+    const uint32_t low = ((px & 1u) ^ (py & 1u)) * 2u + (py & 1u);
+    const uint32_t high = ((px >> 1u) ^ (py >> 1u)) * 2u + (py >> 1u);
+    return ((float)(low * 4u + high) + 0.5f) / 16.0f;
+}
+
+/* btbh_surface_coverage_visible: kept where the coverage reaches the pixel's threshold. */
+static inline bool btbh_gpu_height_fade_coverage_visible(float coverage, uint32_t x, uint32_t y) {
+    return coverage >= btbh_gpu_height_fade_threshold(x, y);
+}
+
+static inline float btbh_gpu_height_fade_saturate(float value) {
+    return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+}
+
+/* The share s = F (1 - A) r the fade cuts at world y: r = saturate((y - H) / B), or with B 0 1 at or above H and 0
+   below; F = saturate(amount). 0 for a NaN H or F. In the shader's order. */
+static inline float btbh_gpu_height_fade_share(float y, float height, float amount, float band, float least) {
+    if (btbh_gpu_height_fade_nan(height) || btbh_gpu_height_fade_nan(amount)) {
+        return 0.0f;
+    }
+    const float r = band > 0.0f
+        ? btbh_gpu_height_fade_saturate((y - height) / band)
+        : (y >= height ? 1.0f : 0.0f);
+    return btbh_gpu_height_fade_saturate(amount) * (1.0f - least) * r;
+}
+
+/* production_height_fade.hlsli's btbh_height_fade_cut at pixel (x, y): the pattern read at the pixel moved by the
+   phase (x by phase & 3, y by phase >> 2). */
+static inline bool btbh_gpu_height_fade_cut(
+    uint32_t x,
+    uint32_t y,
+    float world_y,
+    float height,
+    float amount,
+    float band,
+    float least,
+    uint32_t phase
+) {
+    if (btbh_gpu_height_fade_nan(height) || btbh_gpu_height_fade_nan(amount)) {
+        return false;
+    }
+    const float s = btbh_gpu_height_fade_share(world_y, height, amount, band, least);
+    return !btbh_gpu_height_fade_coverage_visible(1.0f - s, x + (phase & 3u), y + (phase >> 2u));
+}
+
+/* How many of a 4 x 4 block's pixels a share s cuts: those whose threshold 1 - s falls short of (round(16 s), an exact
+   half step keeping its pixel). */
+static inline uint32_t btbh_gpu_height_fade_block_cuts(float s) {
+    uint32_t cuts = 0u;
+    for (uint32_t y = 0u; y < 4u; ++y) {
+        for (uint32_t x = 0u; x < 4u; ++x) {
+            cuts += btbh_gpu_height_fade_coverage_visible(1.0f - s, x, y) ? 0u : 1u;
+        }
+    }
+    return cuts;
+}
+
+#endif

@@ -1800,7 +1800,81 @@ enum {
      *   scene_visibility lets in, with x above 0) the distance pass, one fullscreen pass a view at the render size (a
      *   depth read and an R32F write a pixel), which soft and lit particles and refraction share: a frame that has one
      *   of them pays it once. In the cost log both are in transparent_ms. */
-    BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE = 1u << 6
+    BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE = 1u << 6,
+    /* RFC 0028 (since 0.31.0, asked for by Be The Bullet Hell v2 for its "Behind buildings: Above kaiju" camera, so that
+     * only what stands at or above the kaiju's highest point fades): a dithered height fade on an opaque batch. The
+     * flags2 byte's last bit (the next batch flag takes ssao_reserved[0] as a third flags byte); the batch keeps its 288
+     * bytes.
+     * - The rule: each instance's custom y is a height H and its custom z an amount F (clamped to 0..1). A fragment
+     *   whose world y (after height_lift, before world_curvature: the lifted, unbent y) lies at or above H is cut where
+     *   s = F (1 - A) r exceeds its pixel's place in a 4 x 4 ordered pattern on the render target's pixels (the SHATTER
+     *   surface's coverage pattern, 1 - s its coverage), r = saturate((y - H) / B) (with B 0: 1 at or above H). So a share
+     *   s of a 4 x 4 block's pixels, to the nearest 1/16 (an exact half step keeps its pixel), shows what is behind, the
+     *   same pixels every frame (the jitter moves the scene, not the pattern). Below H (and wherever s is 0) the batch
+     *   draws as without the bit, depth included. A NaN H or F cuts nothing; H +infinity nothing, -infinity the whole
+     *   instance by F (1 - A). A cut fragment leaves no colour, depth, motion or G-buffer value: everything that reads
+     *   the frame (SSAO, HBAO, SSR, the distance pass, the volumes, the fog, the cascades' screen passes, FSR 3, the
+     *   phone TAAU) sees what is behind it there.
+     * - surface_parameters1: z the band B in world units, 0 or more (0: a hard edge at H); w the least opacity A, 0..1
+     *   (F 1 keeps about A of the pixels above H + B: 3 of 16 at A 0.2). Unread without the bit, as on every opaque
+     *   surface that may carry it. Keep them on a template whether the bit is on or not: every run key compares them,
+     *   so a faded batch and its unfaded twin then continue one shadow run.
+     * - Zero values: with the bit and H, F, B and A all 0 nothing is cut (F is 0); an F of 0 draws the same pixels as
+     *   without the bit (on the faded pipelines).
+     * - Where the batch has BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS and the prepass runs, the prepass cuts
+     *   (production_prepass_fade.frag, beside the host's fast shadow fragment shader, in place of it) and the opaque pass
+     *   draws the batch at EQUAL without depth writes, with the scene files as they are (a kept pixel's depth is the
+     *   prepass's, a cut one's lies behind it, so EQUAL fails it early). Two corners differ from LESS_EQUAL's for a kept
+     *   pixel: a platform whose two passes don't compute the same depth shows a hole there (BTBH_DEBUG_PREPASS=1 shows
+     *   it magenta; a cut pixel isn't one, though the finder's magenta shows through it where the sky is behind); and an
+     *   opaque batch drawn before it with depth writes and a compare that passes a farther depth (ALWAYS, GREATER,
+     *   GREATER_EQUAL, NOT_EQUAL) covers its kept pixels where it wrote one (exact ties draw as at LESS_EQUAL).
+     *   BTBH_DEBUG_PREPASS=2 leaves a faded batch at EQUAL without writes (an EQUAL draw can't erode).
+     * - Otherwise (no DEPTH_PREPASS, or BTBH_GPU_SCENE_PREPASS=0) the opaque pass's scene shader cuts, in the one discard
+     *   it has, from its _fade files: production_model_fade.frag and the fourteen siblings of the files a frame picks
+     *   (production_model_2d_shadows_fade, _unshadowed_fade, _rc_fade, _rc_2d_shadows_fade, _rc_unshadowed_fade, the
+     *   six production_model_cover*_fade, and on a lean frame production_model_lean_fade, _lean_spot_fade and
+     *   _lean_unshadowed_fade), found beside the host's fragment shader, at LESS with depth writes. A lean frame's faded
+     *   batch takes its lean file's _fade sibling (prepassed, the lean file itself at EQUAL), never the full shader.
+     * - A present or prewarm that needs a missing fade file (shaders from before 0.31.0) fails with
+     *   BTBH_GPU_INVALID_ARGUMENT, naming it: a solid building would hide, without a word, what the fade shows.
+     * - Whole, as without the bit: the shadow maps (the sun's, the secondary sun's and the spot's or omni), the
+     *   particle transmittance map and the radiance cascades' material sources. FSR 3 and the phone TAAU anti-alias the
+     *   stable pattern's edges at the output size but don't blend it into a soft fade (a screen door of a 4-render-pixel
+     *   period); its reactive mask isn't marked (the opaque pass can't).
+     * - Refused (the presents, present_instances, _with_visibility, present_views, render_to_target and its _view
+     *   form, fail with BTBH_GPU_INVALID_ARGUMENT, naming the batch and "flags2 HEIGHT_FADE"), with the prepass or the
+     *   fade switched off too: a batch the transparent or refraction pass draws (transparency_enabled, a blend other
+     *   than ALPHA, REFRACT); depth_compare other than BTBH_GPU_SCENE_DEPTH_LESS; a stencil (anything but reference 0,
+     *   compare ALWAYS, KEEP, KEEP, REPLACE); alpha_cutoff above 0; dug_by set; the DISSOLVE and SHATTER surfaces (they
+     *   read custom y and z and cut their own fragments); the PIXEL_WATER and ICE surfaces (they read
+     *   surface_parameters1.zw); an animated model (animation_library or animation_pose set); the
+     *   BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT flag (it reads custom y and z); a world detail with a texture or a table
+     *   with map_layers seeded by custom y or z (seed_component 2 or 3); a band below 0; a least opacity outside 0..1.
+     *   The first five are the prepass's rules (a batch with both bits names "flags2 DEPTH_PREPASS" for them): a faded
+     *   batch keeps them with or without the prepass, so a template valid with the prepass is valid without it. The
+     *   prewarms drop the bit from such a batch and prewarm it as without it, as they do DEPTH_PREPASS's. Allowed: the
+     *   cover's bits, world details and tables seeded by custom x or w, the height lift, billboards, KEEP_ORDER,
+     *   BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR and GLITTER (custom x), lit and unlit, every other opaque surface.
+     * - Pipelines: the batch's own (a depth-only one a vertex shader and cull mode, and in place of its LESS or
+     *   LESS_EQUAL ones the same number of EQUAL or _fade ones; the lazy creation log names them "depth=eq" and by
+     *   their fade file), made by its runtime's first faded batch or by a prewarm with one: btbh_gpu_window_scene_prewarm
+     *   and the other prewarms make them for a template with the bit, and its unfaded ones too with
+     *   BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS. A host that never sets the bit makes none and opens no fade
+     *   file.
+     * - Runs: a faded batch and an unfaded one otherwise the same continue one run in the shadow passes and the
+     *   cascades' material sources; the opaque pass and the prepass part them.
+     * - Cost: about a dozen ALU a faded fragment. Prepassed, the prepass's faded draws write their depth late and the
+     *   opaque pass shades each pixel once, as before; otherwise a cut fragment runs the scene shader up to the discard
+     *   and what now shows behind it is shaded too (on a lean phone frame that can reach milliseconds for a large faded
+     *   area: keep F on the instances in the way, and 0 elsewhere). With BTBH_GPU_COST_LOG=1 a frame that drew a faded
+     *   batch ends its line with fade_draws= (the opaque pass's faded draws, both paths).
+     * - BTBH_GPU_SCENE_HEIGHT_FADE (read once a present or prewarm): "0" checks the bit, then ignores it: every batch
+     *   draws byte for byte as without it. "temporal" (a look test, not an option) turns the pattern through its 16
+     *   places, one a frame, while a temporal upscaler (FSR 3, the phone TAAU) runs, so that the accumulation averages
+     *   it into a soft fade at rest; it flickers without one, and the stable pattern is the default.
+     * A renderer before 0.31.0 refuses the bit (unknown): check BTBH_GPU_SCENE_HAS_HEIGHT_FADE. */
+    BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE = 1u << 7
 };
 
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS and BTBHGPUSceneReport.draw_call_count exist (RFC 0016, since
@@ -1813,6 +1887,9 @@ enum {
 #define BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES 1
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE exists (since 0.27.1). */
 #define BTBH_GPU_SCENE_HAS_SOFT_FADE 1
+/* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE and BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS exist
+   (RFC 0028, since 0.31.0). */
+#define BTBH_GPU_SCENE_HAS_HEIGHT_FADE 1
 
 /* Defined when BTBHGPUSceneGeometryBatch.flags2 and BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK exist (since
    0.12.0). */
@@ -2585,8 +2662,18 @@ enum {
      * The window's first canvas present makes them, as before 0.27.0. The render-to-target prewarms never make the
      * canvas's, bit or not. Refused (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.27.0: check
      * BTBH_GPU_SCENE_HAS_PREWARM_NO_CANVAS. */
-    BTBH_GPU_SCENE_PREWARM_NO_CANVAS = 1u << 1
-    /* (Bit 2 and up: refused by the prewarms.) */
+    BTBH_GPU_SCENE_PREWARM_NO_CANVAS = 1u << 1,
+    /* RFC 0028 (since 0.31.0, for Be The Bullet Hell v2, whose camera mode turns the fade on and off): for every
+     * template with BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE that the fade takes, the prewarm also makes the pipelines
+     * it draws with without the bit (its LESS ones, or with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS its prepass's
+     * depth-only one and its LESS_EQUAL ones), beside the faded ones it makes for the bit anyway, so one template covers
+     * its kind with the fade on and off: the mode's toggle makes nothing. With BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS
+     * a prepassed faded template also makes its _fade pipelines (the frames that draw it without the prepass), and with
+     * both bits its LESS ones too. A template whose bit the prewarm drops (one the fade refuses) is prewarmed as without
+     * the flag; with BTBH_GPU_SCENE_HEIGHT_FADE=0 a faded template's pipelines are its unfaded ones, flag or not. Refused
+     * (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.31.0: check BTBH_GPU_SCENE_HAS_HEIGHT_FADE. */
+    BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS = 1u << 2
+    /* (Bit 3 and up: refused by the prewarms.) */
 };
 /* Defined when BTBH_GPU_SCENE_PREWARM_NO_CANVAS exists and the scene prewarms make the canvas's pipelines (since
    0.27.0). */
@@ -4079,7 +4166,8 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
    - Since 0.21.0 the post's prewarm_flags (BTBH_GPU_SCENE_PREWARM_*) are the call's options, which presents ignore,
      and a batch with BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS that the prepass can't draw is prewarmed without the
      bit instead of refused (the present still refuses it); since 0.21.1 so is a batch with
-     BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES that can't take it (opaque, refracting, or with IN_VOLUMES).
+     BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES that can't take it (opaque, refracting, or with IN_VOLUMES), and since
+     0.31.0 (RFC 0028) one with BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE that the fade refuses.
    - Since 0.27.0 (asked for by Be The Bullet Hell v2, whose first frame made its canvas's pipelines: 73 ms on its
      Adreno 650) a call that succeeds also makes what the window's first btbh_gpu_window_canvas_present would make
      that doesn't depend on its batches, when the window has no canvas yet and the canvas's shaders sit beside

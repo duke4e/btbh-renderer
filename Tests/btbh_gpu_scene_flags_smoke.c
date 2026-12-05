@@ -3270,8 +3270,25 @@ static void check_refusals(SmokeWindow *smoke) {
        opaque batch). 0.21.x: bit 5 is RFC 0019's BEFORE_VOLUMES (btbh_gpu_volumes_smoke): the present refuses it on
        this opaque batch too, and the prewarm drops it there, as the prepass's bit where it can't apply. 0.27.1: bit 6
        is the fast unlit shader's soft fade (btbh_gpu_scene_soft_fade_smoke), ignored on this opaque batch: the present
-       and the prewarm take it; so bits 1 and 7 stay unknown. */
+       and the prewarm take it; so bits 1 and 7 stay unknown. 0.31.0: bit 7 is RFC 0028's height fade
+       (btbh_gpu_height_fade_smoke), which this opaque LESS batch without a stencil may take (its instances' custom y
+       and z are 0, so F is 0 and nothing is cut): the present and the prewarm take it; so bit 1 stays unknown. */
     for (uint32_t bit = 1u; bit < 8u; ++bit) {
+#if defined(BTBH_GPU_SCENE_HAS_HEIGHT_FADE)
+        if (bit == 7u) {
+            build_scene(smoke, &options, &scene);
+            scene.batches[1].flags2 = (uint8_t)((1u << bit) | BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
+            free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+            assert(btbh_gpu_window_scene_prewarm(
+                smoke->window,
+                shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+                shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+                shader_paths[8], shader_paths[9], shader_paths[10],
+                SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE, &scene.lighting, &scene.post, scene.batches, scene.count,
+                &prewarm_report) == BTBH_GPU_OK);
+            continue;
+        }
+#endif
 #if defined(BTBH_GPU_SCENE_HAS_COVER)
         if (bit == 2u || bit == 3u) {
             continue;

@@ -371,6 +371,26 @@ _Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 2
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u, "flags2 keeps its byte");
 #endif
 
+/* RFC 0028 (0.31.0): the dithered height fade is flags2 bit 7, the byte's last: the batch keeps its 288 bytes, flags2
+   its byte 254 and ssao_reserved its byte 255 (the last spare, the next batch flag's byte); the prewarm's option is
+   bit 2 of prewarm_flags. */
+_Static_assert(BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE == 128u, "HEIGHT_FADE is flags2 bit 7");
+_Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE & (BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1 | BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS |
+    BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES | BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE)) == 0, "the bit is its own");
+_Static_assert(BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS == 4, "the prewarm's height fade option is bit 2");
+_Static_assert((BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS & (BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS |
+    BTBH_GPU_SCENE_PREWARM_NO_CANVAS)) == 0, "the option is its own");
+#if !defined(BTBH_GPU_SCENE_HAS_HEIGHT_FADE)
+#error "BTBH_GPU_SCENE_HAS_HEIGHT_FADE is defined with the bit (0.31.0)"
+#endif
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.31.0)");
+_Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&
+    offsetof(BTBHGPUSceneGeometryBatch, ssao_reserved) == 255u, "flags2 and the last spare byte keep their places");
+#endif
+
 /* 0.23.0: the sun's tent through comparison taps is the shadow filter's third value, in the byte that was there. */
 _Static_assert(BTBH_GPU_SCENE_SHADOW_FILTER_TENT == 0 && BTBH_GPU_SCENE_SHADOW_FILTER_SOFT == 1 &&
     BTBH_GPU_SCENE_SHADOW_FILTER_TENT_PCF == 2 && BTBH_GPU_SCENE_SHADOW_FILTER_COUNT == 3,
@@ -878,9 +898,11 @@ static void check_prepass_key(void) {
     base.height_lift = &lift_a;
     base.surface_variant = BTBH_GPU_SCENE_SURFACE_GLINTS;
     assert(btbh_gpu_scene_batch_continues_prepass_run(&base, &base));
+    /* (RFC 0028, 0.31.0: flags2 breaks too, by its HEIGHT_FADE bit, bit 7, which the flip by 0xa5 turns; its other bits
+       keep the run, below.) */
     static const char *const key_fields[] = {
         "cull_mode", "instance_buffer", "billboard_mode", "surface_variant", "surface_time", "surface_parameters0",
-        "surface_parameters1",
+        "surface_parameters1", "flags2",
     };
     uint32_t breaking = 0u;
     uint32_t keeping = 0u;
@@ -979,8 +1001,34 @@ static void check_prepass_key(void) {
         other_bit.flags2 = (uint8_t)(flagged.flags2 ^ BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES);
         assert(!btbh_gpu_scene_batch_continues_run(&flagged, &other_bit, layers));
     }
+    /* RFC 0028 (0.31.0): the height fade's bit. The shared key leaves it out (the shadow passes and the cascades' sources
+       draw a faded batch whole), so a faded batch and its unfaded twin continue one shadow run; the opaque key compares
+       it always (with the prepass or without: the faded batch draws at EQUAL or from a _fade file), and so does the
+       prepass's (production_prepass_fade.frag and its block). The prepass key's other flags2 bits keep a run. */
+    BTBHGPUSceneGeometryBatch unfaded = wall;
+    unfaded.flags2 = (uint8_t)(wall.flags2 & ~(uint32_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE);
+    BTBHGPUSceneGeometryBatch faded = unfaded;
+    faded.flags2 = (uint8_t)(unfaded.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE);
+    for (uint32_t covered = 0u; covered < 2u; ++covered) {
+        const BTBHGPUSceneCover *layers = covered == 1u ? &cover : NULL;
+        assert(btbh_gpu_scene_batch_continues_run(&unfaded, &faded, layers));
+        assert(btbh_gpu_scene_batch_continues_run(&faded, &unfaded, layers));
+        for (uint32_t prepass = 0u; prepass < 2u; ++prepass) {
+            assert(!btbh_gpu_scene_batch_continues_opaque_run(&unfaded, &faded, layers, prepass == 1u, false));
+            assert(!btbh_gpu_scene_batch_continues_opaque_run(&faded, &unfaded, layers, prepass == 1u, false));
+            assert(btbh_gpu_scene_batch_continues_opaque_run(&faded, &faded, layers, prepass == 1u, false));
+        }
+    }
+    assert(!btbh_gpu_scene_batch_continues_prepass_run(&unfaded, &faded));
+    assert(!btbh_gpu_scene_batch_continues_prepass_run(&faded, &unfaded));
+    assert(btbh_gpu_scene_batch_continues_prepass_run(&faded, &faded));
+    BTBHGPUSceneGeometryBatch faded_other_bits = faded;
+    faded_other_bits.flags2 ^= (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS |
+        BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
+    assert(btbh_gpu_scene_batch_continues_prepass_run(&faded, &faded_other_bits));
     printf("prepass key: %u bytes break a run, %u keep it (the table and the lift by what draws); the shared key ignores "
-        "the bit, the opaque key compares it while the prepass runs\n", breaking, keeping);
+        "the bit, the opaque key compares it while the prepass runs; the height fade's bit parts the opaque and prepass "
+        "runs, not the shared one\n", breaking, keeping);
 }
 
 /* ---- RFC 0019 (0.21.x): BEFORE_VOLUMES's refusals and run key ---- */
