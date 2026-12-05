@@ -1467,7 +1467,8 @@ static double btbh_gpu_cost_group_milliseconds[BTBH_GPU_COST_GROUP_COUNT];
 static uint32_t btbh_gpu_cost_rc_emitters;
 
 /* The pass frames (see `BTBHGPUCostStep`, since 0.16.0): whether the current split frame is one, the step its passes
-   go to now, each step's time less the floor, the floor, the pieces submitted and their time. */
+   go to now, each step's time less the floor (or, since 0.29.0, that it has none), the floor, the pieces submitted and
+   their time. */
 static const char *const btbh_gpu_cost_step_names[BTBH_GPU_COST_STEP_COUNT] = {
     "ao", "ssr", "bloom", "composite", "lut", "cas", "output", "fxaa", "smaa",
     "fsr3_prepare_inputs", "fsr3_luma_pyramid", "fsr3_shading_change_pyramid", "fsr3_shading_change",
@@ -1487,6 +1488,14 @@ static uint64_t btbh_gpu_cost_split_serial;
 static bool btbh_gpu_cost_pass_frame;
 static int btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
 static double btbh_gpu_cost_step_milliseconds[BTBH_GPU_COST_STEP_COUNT];
+/* (0.29.0) The current pass frame's steps one of whose pieces came back from the GPU in less than the floor. The floor
+   and a piece are two submit-to-fence times on the CPU's clock, each with its own wait round the GPU's work (the
+   submit, the GPU's scheduling, the fence's signal, the thread's wake: the floor is 0.06-0.13 ms on an idle RTX 3070
+   Ti, about 1 ms while another process's frames share the GPU), so a step that costs less than that wait's spread, or
+   one whose pieces missed the other process's work the floor met, can finish under the floor. Its time less the floor
+   would be negative, which is no time: the line prints n/a for such a step instead of a number (its other pieces
+   don't count either). Until 0.29.0 it printed the negative number. */
+static bool btbh_gpu_cost_step_unavailable[BTBH_GPU_COST_STEP_COUNT];
 static double btbh_gpu_cost_floor_milliseconds;
 static uint32_t btbh_gpu_cost_pieces;
 static double btbh_gpu_cost_pieces_milliseconds;
@@ -1706,6 +1715,7 @@ void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
         }
         if (btbh_gpu_cost_pass_frame) {
             SDL_zeroa(btbh_gpu_cost_step_milliseconds);
+            SDL_zeroa(btbh_gpu_cost_step_unavailable);
             btbh_gpu_cost_distortion_step = false;
             btbh_gpu_cost_taau_steps = 0u;
             btbh_gpu_cost_pieces = 0u;
@@ -1738,6 +1748,17 @@ static bool btbh_gpu_cost_submit_piece(SDL_GPUCommandBuffer **command, double *m
     return *command != NULL;
 }
 
+/* In a pass frame: a piece of the current step, its time less the floor; a piece that came back under the floor leaves
+   the step unavailable (btbh_gpu_cost_step_unavailable, n/a on the line) instead of taking a negative time. */
+static void btbh_gpu_cost_add_step_piece(double milliseconds) {
+    const int step = btbh_gpu_cost_current_step;
+    if (milliseconds < btbh_gpu_cost_floor_milliseconds) {
+        btbh_gpu_cost_step_unavailable[step] = true;
+    } else {
+        btbh_gpu_cost_step_milliseconds[step] += milliseconds - btbh_gpu_cost_floor_milliseconds;
+    }
+}
+
 bool btbh_gpu_cost_split(SDL_GPUCommandBuffer **command, BTBHGPUCostGroup finished_group) {
     if (btbh_gpu_cost_split_device == NULL) {
         return true;
@@ -1747,8 +1768,7 @@ bool btbh_gpu_cost_split(SDL_GPUCommandBuffer **command, BTBHGPUCostGroup finish
     btbh_gpu_cost_group_milliseconds[finished_group] += milliseconds;
     if (btbh_gpu_cost_current_step != BTBH_GPU_COST_STEP_NONE) {
         /* A pass frame: the group's last step ends here. */
-        btbh_gpu_cost_step_milliseconds[btbh_gpu_cost_current_step] +=
-            milliseconds - btbh_gpu_cost_floor_milliseconds;
+        btbh_gpu_cost_add_step_piece(milliseconds);
         btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
     }
     return split;
@@ -1776,7 +1796,7 @@ bool btbh_gpu_cost_step(SDL_GPUCommandBuffer **command, BTBHGPUCostStep step, bo
     }
     double milliseconds = 0.0;
     const bool split = btbh_gpu_cost_submit_piece(command, &milliseconds);
-    btbh_gpu_cost_step_milliseconds[btbh_gpu_cost_current_step] += milliseconds - btbh_gpu_cost_floor_milliseconds;
+    btbh_gpu_cost_add_step_piece(milliseconds);
     btbh_gpu_cost_current_step = (int)step;
     if (submitted != NULL) {
         *submitted = true;
@@ -1824,7 +1844,8 @@ static void btbh_gpu_cost_prepass_fields(char *out, size_t capacity) {
 
 /* A pass frame's line (see `BTBHGPUCostStep`): gpu_ms and pieces count every piece, the canvas's last one too. RFC 0016:
    on a frame that drew a depth prepass, its piece's time less the floor (prepass_ms, as the steps'), its triangles
-   and its draws at the line's end. */
+   and its draws at the line's end. Since 0.29.0 a step one of whose pieces came back under the floor, and prepass_ms
+   when its piece did, print n/a instead of a negative number (btbh_gpu_cost_step_unavailable). */
 static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
     char steps[1024];
     int length = 0;
@@ -1838,21 +1859,38 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
             continue;
         }
         if (length >= 0 && (size_t)length < sizeof(steps)) {
-            length += snprintf(
-                steps + length,
-                sizeof(steps) - (size_t)length,
-                " %s_ms=%.4f",
-                btbh_gpu_cost_step_names[step],
-                btbh_gpu_cost_step_milliseconds[step]
-            );
+            if (btbh_gpu_cost_step_unavailable[step]) {
+                length += snprintf(
+                    steps + length,
+                    sizeof(steps) - (size_t)length,
+                    " %s_ms=n/a",
+                    btbh_gpu_cost_step_names[step]
+                );
+            } else {
+                length += snprintf(
+                    steps + length,
+                    sizeof(steps) - (size_t)length,
+                    " %s_ms=%.4f",
+                    btbh_gpu_cost_step_names[step],
+                    btbh_gpu_cost_step_milliseconds[step]
+                );
+            }
         }
     }
     char prepass[128] = "";
     btbh_gpu_cost_prepass_fields(prepass, sizeof(prepass));
     if (prepass[0] != '\0') {
+        const double prepass_milliseconds = btbh_gpu_cost_group_milliseconds[BTBH_GPU_COST_GROUP_PREPASS];
         char fields[96];
-        (void)snprintf(fields, sizeof(fields), " prepass_ms=%.4f%s",
-            btbh_gpu_cost_group_milliseconds[BTBH_GPU_COST_GROUP_PREPASS] - btbh_gpu_cost_floor_milliseconds, prepass);
+        if (prepass_milliseconds < btbh_gpu_cost_floor_milliseconds) {
+            /* Under the floor: the prepass piece's own wait came back short of the empty submits' (a cheap prepass),
+               or this frame drew no prepass piece at all (its draws went to a render into a target, whose time joins
+               the next frame's line), so there is nothing to time. Either way not a number. */
+            (void)snprintf(fields, sizeof(fields), " prepass_ms=n/a%s", prepass);
+        } else {
+            (void)snprintf(fields, sizeof(fields), " prepass_ms=%.4f%s",
+                prepass_milliseconds - btbh_gpu_cost_floor_milliseconds, prepass);
+        }
         (void)snprintf(prepass, sizeof(prepass), "%s", fields);
     }
     (void)fprintf(

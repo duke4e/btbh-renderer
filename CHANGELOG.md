@@ -20,6 +20,57 @@ the field. A host that wants another mask asks for it (it would key the slots by
 `btbh_gpu_scene_views_smoke` checks it on every backend: 0x3f with the stencil on refused, naming the field, no frame
 left waiting; 0x3f with it off and 0xff writing it draw the default frame's pixels (0 px).
 
+### 0.29.0: the cost log's GPU timings (no negative values)
+
+On `feature/0.29.0-cost-log-timings` (from master `0ff9583b`, 0.28.0). The cost-log smoke
+(`btbh_gpu_scene_prepass_smoke_cost_log`) once failed with another process's work on the GPU: a pass frame's `ao_ms`
+or `ssr_ms` came out as exactly `-1.0000`, which its parser read as "not printed", and 190 of the run's 211 pass frame
+lines held a time below 0.
+
+- **The cause** (`btbh_gpu_scene.c`: `btbh_gpu_cost_step` and `btbh_gpu_cost_split` since 0.16.0, the pass frame line's
+  `prepass_ms` since 0.20.0): a pass frame's step is its piece's submit-to-fence time less `floor_ms`, the median of
+  three empty command buffers' submit-to-fence times at the frame's start. Neither is a GPU timestamp (SDL's GPU API has
+  none): both are `SDL_GetTicksNS` readings round a fence wait, and each holds its own wait round the GPU's work (the
+  submit, the GPU's scheduling, the fence's signal, the thread's wake). A step that costs less than that wait's spread
+  reads below 0 about as often as above (0.16.0's note: "a hair below is possible"), and while another process's frames
+  share the GPU the floor waits behind them (a median of 1.16-1.19 ms instead of 0.09) where a piece may not, so steps
+  read down to -3.4 ms, many near -1. No other time in the log can go below 0: a split frame's groups, every `gpu_ms`,
+  `floor_ms` and a render into a target's time are whole submit-to-fence times (a difference of a monotonic clock).
+- **Measured before the fix** (RTX 3070 Ti, Vulkan; negative lines of the pass frame lines): the smoke's log on an idle
+  GPU 158 of 211 (`output_ms` on 118, `fxaa_ms` 107, `composite_ms` 102, `prepass_ms` 60, `ao_ms` 34, `ssr_ms` 32,
+  `bloom_ms` 31), the frame bench's (`BTBH_GPU_COST_PASSES=1`, 20 rounds) 23 of 42 (`output_ms`, `fsr1_rcas_ms`); with a
+  second GPU job (the frame bench at 1920 x 1080, 6,000 draws, its warming at 60 ms, in a loop) 184, 172 and 185 of 211
+  in three smoke runs and 35 of 42 in the bench's. The split and whole frames' lines: 0 negative in every run.
+- **The fix:** a step one of whose pieces came back under the floor prints `n/a` instead of a number (its other pieces
+  don't count either), and so does a pass frame's `prepass_ms` when its piece did. Every time printed is now a number at
+  least 0 or `n/a`. (Every step is one piece a frame today, so a step's `n/a` is exactly where its time was negative;
+  `prepass_ms` is also `n/a` on a pass frame that drew no prepass piece of its own.) Unchanged: the floor (still the
+  median of three), the pieces, which frames are split or pass frames, every time that was at least 0 (the same number),
+  the split frames', whole frames' and targets' lines, and every frame without the cost log.
+- **After the fix**, the same runs: 0 negative lines. The smoke's log on an idle GPU has `n/a` on 113 and 143 of 211
+  pass frame lines (two runs), the bench's on 16 of 42; with the second GPU job 187, 181 and 195 of 211 (the smoke
+  passes all three) and 25 of 42.
+- **The format** (for parsers): `n/a` appears only where 0.28.0 printed a negative number: on `BTBH_GPU_COST_PASSES`
+  lines, as a step's `<step>_ms` or as `prepass_ms`. A line without it reads as before. `BTBH_GPU_COST` lines (the
+  `split=1` groups v2's `tools/gpu_cost.py` reads: `shadow_ms`, `main_ms`, `ssao_ms`, `ssr_ms`, `transparent_ms`,
+  `post_ms`, ...) and `BTBH_GPU_COST_TARGET` lines don't change. A parser of pass frame lines that converts every
+  value with `float()` must take `n/a`; a pattern of `[\d.]+` (`tools/frame_bench_summary.py`, v2's `gpu_cost.py`,
+  which read no pass lines) never matched the negative numbers either. For a median or a percentile over frames, rank
+  `n/a` below every number, where the negative number stood: every percentile above the share of `n/a` stays what
+  0.28.0's numbers gave. A mean can't use it. Expect `n/a` often for a step that costs about the floor's spread or less
+  (the smoke's `output`, `fxaa` and `composite`, the bench's `output` and `fsr1_rcas`), on an idle GPU too, and on any
+  step while the GPU is shared: the pass frames still want a quiet machine.
+- **The smoke** (`btbh_gpu_scene_prepass_smoke`, its cost-log run) reads a field as absent, a number or `n/a` (no number
+  means "missing" any more; it was -1) and checks every time on every frame and pass frame line: a finite number, at
+  least 0 and at most the line's `gpu_ms` (but `floor_ms`), or `n/a` on a pass frame's line (not as `gpu_ms` or
+  `floor_ms`). A negative, NaN, infinite or unreadable time fails, after it prints how many pass frame lines it read,
+  how many held `n/a` and how many an impossible time, and the log stays beside the smoke. Its `ao_ms` and `ssr_ms`
+  must be on every pass frame line, a number or `n/a`; `prepass_ms` on a flagged split frame a number above 0, on a
+  flagged pass frame a number or `n/a`. Against 0.28.0's core it failed in all four runs (one idle, three shared).
+- **Checks** (Windows, Vulkan, RTX 3070 Ti, on `49b8ce94`): `check.ps1` 79/79 (the cost-log smoke and the TAAU smoke's
+  cost-log run among them), the Swift suite 309 tests (2 skipped, 0 failures); identity against 0.28.0's build, plain
+  and with `BTBH_GPU_COST_LOG=1 BTBH_GPU_COST_PASSES=1`: 421 images, 19,113,856 px each, 0 px different.
+
 ## [0.28.0] — 2026-12-04
 
 0.28.0: an FX card on the fast unlit pipeline for Be The Bullet Hell v2's effects style (RFC 0026), and two fixes its

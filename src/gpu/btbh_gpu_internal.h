@@ -1190,8 +1190,12 @@ bool btbh_gpu_cost_split(SDL_GPUCommandBuffer **command, BTBHGPUCostGroup finish
    sequence {k sqrt 2} >= 0.5 over the split frames) also cuts the post group at each pass (and the ssao and ssr
    groups, a step each), a piece a step below, and prints a `BTBH_GPU_COST_PASSES` line instead of its `BTBH_GPU_COST`
    line: each step's submit-to-fence time less the frame's submission floor (`floor_ms`, an empty command buffer's
-   submit-to-fence time), so the steps of a group add up to about its time less one floor. The other split frames and
-   the whole ones print as before. */
+   submit-to-fence time), so the steps of a group add up to about its time less one floor. Since 0.29.0 a step one of
+   whose pieces came back under the floor prints `n/a` instead of a number (until then the negative difference): the
+   floor and the piece are separate waits on the CPU's clock, so a step cheaper than their spread, or one that met
+   another process's work on the GPU, can't be timed. The same for the line's prepass_ms. Every other time is a
+   number at least 0, and a line without n/a reads as before. The other split frames and the whole ones print as
+   before (their times are a piece's whole submit-to-fence time, never below 0). */
 typedef enum BTBHGPUCostStep {
     BTBH_GPU_COST_STEP_NONE = -1,
     BTBH_GPU_COST_STEP_AO = 0,                           /* ssao: the HBAO or SSAO passes (and the SSAO's resolve
