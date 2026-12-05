@@ -1,7 +1,7 @@
 # RFC 0029: Volume churn and a field over the terrain: dust that boils in place, a slab on the hills
 
-- **Status:** Draft (2026-12-05), for 0.32.0 on `feature/0.32.0-volume-churn` (from `release/0.30.0` at `d6e88048`).
-  Nothing is built; it waits for v2's answers ("Questions for v2", each with a default).
+- **Status:** Accepted by v2 (2026-12-05): all eight defaults ("Decisions (v2, 2026-12-05)", at the end). Built for
+  0.32.0 on `feature/0.32.0-volume-churn` (from `release/0.30.0` at `d6e88048`).
 - **Requested by:** Be The Bullet Hell v2 on 2026-12-05, for its desert sandstorm, after the owner said the storm's
   brown clouds "look unrealistic when they move, and are very fast". v2 now draws lit, churning billows and drifts the
   slab at 0.96 cells a second (v2 `9e48e5896`, n78; its `docs/seventeenth-playtest-2026-11-28.md`, "The dust storm in
@@ -569,3 +569,17 @@ Each has a default. Answer only where you want otherwise.
    fields would carry a **Breaking** entry for nothing it uses. Default: additive.
 8. **Version and shaders:** 0.32.0, three new variants (133 shaders). The 130 existing ones keep their bytes, and your
    frames with both features off are 0.30.0's to the pixel. Default: as here.
+
+## Decisions (v2, 2026-12-05)
+
+- **1-8: the defaults.** The lattice turn ("the better churn"), one phase a window, (k+1) a turn, the analytic pass
+  churning and tilting while the `IN_VOLUMES` variants stay level at ANALYTIC, `BY_HEIGHT` over the anchor,
+  `ANCHOR_SLAB` combining freely, additive, 0.32.0.
+- **Its use:** the storm and the khamsin share one phase, driven by the storm's own clock (its integral, as the drift),
+  wrapped with `fract`; the slab with the terrain's own `BTBHGPUSceneHeightLift` through
+  `btbh_gpu_window_scene_set_volume_anchor`.
+- **The risks, as v2 takes them:** the 2.06x peak judged in the storm's captures (v2 lowers its slab's noise amplitude
+  if the rare peaks read as blotches); LOW's A, B, -A, -B cycle answered by a slower phase, not another knob; the
+  Adreno's registers measured in v2's gate B with the churn and the slab on and off, the churn left off on the lean tier
+  if it pays.
+- **Order on v2's side:** 0.30.0, then 0.31.0's height fade, then this.
