@@ -246,7 +246,9 @@ BTBHGPUResult btbh_gpu_window_scene_set_volume_churn(BTBHGPUWindow *window, cons
 
 - **The read:** one bilinear read of the anchor's heightfield at the point's x, z. It is the lift's own sampling
   (`production_volume_anchor.hlsli` `volume_anchor_above`, 25-31: clamped edges, off the heightfield its edges carry
-  on). There is no search.
+  on). There is no search. (As built, after the implementation's review: the clamped lift is level along an axis past
+  the heightfield's last samples, so the slope along it is 0 there, not the edge texel's: `BY_HEIGHT` and the analytic
+  plane take the level slab at the edge's height off the map.)
   - Both fields share it: same point, same anchor.
   - The 0.29.0 search took 21 reads.
 - **The profile:** `volume_profile(field, p.y - lift)` in place of `volume_profile(field, p.y)` (`froxel.comp` 308).

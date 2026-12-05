@@ -206,8 +206,8 @@ typedef struct BTBHVolumeAnalyticAnchorUniforms {
 /* (RFC 0029, since 0.32.0) The churn's block (production_volume_anchor.hlsli's volume_churn_turn and
    volume_churn_slab), which the churn variants read after the anchor's: turn[0] octave 0's (cos, sin) and octave 1's,
    turn[1] octave 2's and 0, 0 ((1, 0) each without a churn); slab the anchored slab's slope scales along x and z (what
-   the heightfield texel's slopes, in heights a sample, are multiplied by to give dL/dx and dL/dz), 0, 0
-   (btbh_volume_pack_churn). 48 bytes. */
+   the heightfield texel's slopes, in heights a sample, are multiplied by to give dL/dx and dL/dz), then half a texel
+   in u and in v (past the last texel centres the slopes are 0) (btbh_volume_pack_churn). 48 bytes. */
 typedef struct BTBHVolumeChurnUniforms {
     float turn[2][4];
     float slab[4];
@@ -1382,7 +1382,8 @@ static inline bool btbh_volume_churn_runs(const BTBHGPUSceneVolumes *volumes, co
 
 /* The churn block: each octave's turn for the churn's phase ((1, 0) without a churn: btbh_volume_churn_turn), and with
    an anchor (its checks passed, a heightfield of width x height samples) the slab's slope scales,
-   height_scale (0: 1) * world_to_uv[0] * width along x and the v counterpart along z. */
+   height_scale (0: 1) * world_to_uv[0] * width along x and the v counterpart along z, and half a texel in u and in v
+   (0.5 / width, 0.5 / height: past the last texel centres, where the clamped read is level, the slopes are 0). */
 static inline void btbh_volume_pack_churn(const BTBHGPUSceneVolumeChurn *churn, const BTBHGPUSceneHeightLift *anchor,
     uint32_t field_width, uint32_t field_height, BTBHVolumeChurnUniforms *out) {
     memset(out, 0, sizeof(*out));
@@ -1390,10 +1391,12 @@ static inline void btbh_volume_pack_churn(const BTBHGPUSceneVolumeChurn *churn, 
     btbh_volume_churn_turn(phase, 0u, &out->turn[0][0]);
     btbh_volume_churn_turn(phase, 1u, &out->turn[0][2]);
     btbh_volume_churn_turn(phase, 2u, &out->turn[1][0]);
-    if (anchor != NULL) {
+    if (anchor != NULL && field_width > 0u && field_height > 0u) {
         const float scale = anchor->height_scale == 0.0f ? 1.0f : anchor->height_scale;
         out->slab[0] = scale * anchor->world_to_uv[0] * (float)field_width;
         out->slab[1] = scale * anchor->world_to_uv[1] * (float)field_height;
+        out->slab[2] = 0.5f / (float)field_width;
+        out->slab[3] = 0.5f / (float)field_height;
     }
 }
 
@@ -1414,14 +1417,20 @@ static inline uint32_t btbh_volume_churn_field_flags(const BTBHGPUSceneVolumeFie
 
 /* The anchored slab at a world (x, z): out[0] the lift, scale * h + offset (the anchor's lift[0] and lift[1], as
    btbh_volume_anchor_above lifts its plane), out[1] and out[2] its slopes dL/dx and dL/dz (the texel's slopes times
-   the churn block's slab scales). production_volume_anchor.hlsli's volume_anchor_slab. */
+   the churn block's slab scales; 0 along an axis past the last texel centres, u outside
+   [slab[2], 1 - slab[2]] or v outside [slab[3], 1 - slab[3]], where the clamped read is level: review 1).
+   production_volume_anchor.hlsli's volume_anchor_slab. */
 static inline void btbh_volume_slab_lift(const BTBHVolumeAnchorUniforms *a, const BTBHVolumeChurnUniforms *churn,
     BTBHVolumeAnchorTexelReader texel, void *context, float x, float z, float out[3]) {
     float t[3];
-    texel(context, x * a->uv[0] + a->uv[2], z * a->uv[1] + a->uv[3], t);
+    const float u = x * a->uv[0] + a->uv[2];
+    const float v = z * a->uv[1] + a->uv[3];
+    texel(context, u, v, t);
+    const bool inside_u = u >= churn->slab[2] && u <= 1.0f - churn->slab[2];
+    const bool inside_v = v >= churn->slab[3] && v <= 1.0f - churn->slab[3];
     out[0] = a->lift[0] * t[0] + a->lift[1];
-    out[1] = t[1] * churn->slab[0];
-    out[2] = t[2] * churn->slab[1];
+    out[1] = inside_u ? t[1] * churn->slab[0] : 0.0f;
+    out[2] = inside_v ? t[2] * churn->slab[1] : 0.0f;
 }
 
 /* (The search's height reader from a texel reader: the texel's height.) */

@@ -2642,6 +2642,21 @@ static void check_slab(void) {
         world_high = fmaxf(world_high, (float)world);
     }
     assert(worst_rate < 2.0e-3f && world_high / world_low > 1.3f);
+    /* (Review 1) Off the heightfield along an axis (past its first or last sample, x -16 and 15 here) the clamped lift
+       is level along it: that slope 0, the other kept; on it, both the tilt's. */
+    {
+        const float points[6][2] = {{-20.0f, 0.0f}, {15.5f, 3.0f}, {2.0f, -17.0f}, {2.0f, 15.2f}, {40.0f, -30.0f},
+            {14.9f, -15.9f}};
+        const float slopes[6][2] = {{0.0f, -0.125f}, {0.0f, -0.125f}, {0.25f, 0.0f}, {0.25f, 0.0f}, {0.0f, 0.0f},
+            {0.25f, -0.125f}};
+        for (uint32_t index = 0u; index < 6u; ++index) {
+            float slab[3];
+            btbh_volume_slab_lift(&tilt_anchor, &tilt_block, slab_texel, &field, points[index][0], points[index][1],
+                slab);
+            assert(fabsf(slab[1] - slopes[index][0]) < 1.0e-6f && fabsf(slab[2] - slopes[index][1]) < 1.0e-6f);
+        }
+        assert(tilt_block.slab[2] == 0.5f / (float)W && tilt_block.slab[3] == 0.5f / (float)H);
+    }
     /* ANALYTIC: the tilted plane's closed form against a fine march along each pixel's ray (the plane through the read
        point tilted by its slopes is the tilt itself here). */
     BTBHVolumeAnalyticUniforms analytic;

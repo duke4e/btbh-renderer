@@ -149,8 +149,9 @@ float2 volume_anchor_field_point(VolumeField field, float3 c, float3 p, inout Vo
 // production_volume_froxel_global_cap_anchor_churn.comp and production_volume_analytic_anchor_churn.frag, their sources
 // with BTBH_VOLUME_CHURN 1 over BTBH_VOLUME_ANCHOR 1.) The includer also declares, in the cbuffer after the anchor's,
 // btbh_gpu_volumes.h's BTBHVolumeChurnUniforms as float4 volume_churn_turn[2] (octave 0's (cos, sin) and octave 1's,
-// octave 2's and 0, 0) and float4 volume_churn_slab (the slab's slope scales along x and z, 0, 0). Without an anchor set
-// the renderer binds a fallback texture here and packs no anchor bit, so nothing below reads it.
+// octave 2's and 0, 0) and float4 volume_churn_slab (the slab's slope scales along x and z; half a texel in u and in v,
+// the reach of the clamped edge). Without an anchor set the renderer binds a fallback texture here and packs no anchor
+// bit, so nothing below reads it.
 
 // A field's packed flags: VOLUME_FIELD_ANCHOR_SLAB its public bit 6; VOLUME_FIELD_CHURN the churn names it
 // (btbh_gpu_volumes.h's BTBH_VOLUME_FIELD_CHURN). A volume's record carries its public BTBH_GPU_SCENE_VOLUME_CHURN.
@@ -159,14 +160,17 @@ float2 volume_anchor_field_point(VolumeField field, float3 c, float3 p, inout Vo
 #define VOLUME_FLAG_CHURN 32u
 
 // The anchored slab at a world x, z: (the lift, scale * h + offset; its slopes dL/dx and dL/dz), one bilinear read of
-// the heightfield (its texel: the height, then its slopes along u and v in heights a sample). btbh_gpu_volumes.h's
-// btbh_volume_slab_lift.
+// the heightfield (its texel: the height, then its slopes along u and v in heights a sample). Past the last texel
+// centres along an axis (u outside [0.5 / width, 1 - 0.5 / width], v likewise) the clamped read is level along it, so
+// its slope there is 0, not the edge texel's. btbh_gpu_volumes.h's btbh_volume_slab_lift.
 float3 volume_anchor_slab(float2 xz)
 {
     const float2 uv = xz * volume_anchor_uv.xy + volume_anchor_uv.zw;
     const float4 texel = volume_anchor_texture.SampleLevel(volume_anchor_sampler, uv, 0.0f);
-    return float3(volume_anchor_lift.x * texel.r + volume_anchor_lift.y, texel.g * volume_churn_slab.x,
-        texel.b * volume_churn_slab.y);
+    const bool inside_u = uv.x >= volume_churn_slab.z && uv.x <= 1.0f - volume_churn_slab.z;
+    const bool inside_v = uv.y >= volume_churn_slab.w && uv.y <= 1.0f - volume_churn_slab.w;
+    return float3(volume_anchor_lift.x * texel.r + volume_anchor_lift.y,
+        inside_u ? texel.g * volume_churn_slab.x : 0.0f, inside_v ? texel.b * volume_churn_slab.y : 0.0f);
 }
 
 // The noise factor in the churn variants: a churning medium's lattice turned by the window's churn, any other's by

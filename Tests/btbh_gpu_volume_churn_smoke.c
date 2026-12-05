@@ -19,12 +19,21 @@
  *   - the CPU's 3D search for the best shift (two cells each way, in eighths) finds 0 at 1/16 turn, and finds a pure
  *     drift where there is one (its control).
  * - Identity: whole phases (0, 1, -3, 1000) run the churn variant and draw the frame without a churn, to the byte (the
- *   picture and the grid), at ANALYTIC, LOW, HIGH and LOW with the global medium's own cap. Against the frames with
- *   neither feature, 0 px and the passes without the variants: the churn cleared, a churn naming a field with no noise
- *   or no density, fields 0 beside volumes without the bit, ANCHOR_SLAB without an anchor, an anchor whose heightfield
- *   was destroyed; ANCHOR_LIFT alone runs the anchor variant. A flat heightfield at 0 under the slab draws the level
- *   slab. A local volume without the bit beside a churning field keeps its own extinction to the byte; with it, it
- *   churns; a clearing with it churns its edge.
+ *   output, the HDR picture's RGBA16F bytes and the grid), at ANALYTIC, LOW, HIGH and LOW with the global medium's own
+ *   cap. Against the frames with neither feature, 0 px in the output and the HDR picture, on the passes without the
+ *   variants: the churn cleared, a churn naming a field with no noise or no density, fields 0 beside volumes without
+ *   the bit, ANCHOR_SLAB without an anchor, an anchor whose heightfield was destroyed; ANCHOR_LIFT alone runs the
+ *   anchor variant. A flat heightfield at 0 under the slab draws the level slab. A local volume without the bit beside
+ *   a churning field keeps its own extinction to the byte; with it, it churns. Review 1: in a churn frame whose churn
+ *   names no field (volumes with the bit, clearings with it), every froxel whose centre lies outside every volume's
+ *   shape (worked out from the volumes as set) is the unchurned frame's to the byte: the noisy field stays unturned.
+ * - Off the heightfield (review 1): heights sloping 0.25 a unit to the lattice's x edges and 0.1 to its z edges, a
+ *   BY_HEIGHT slab reaching past them: in MEDIUM's grid every froxel past an edge is the level slab's at the edge's
+ *   height, to the byte, and at ANALYTIC (along the view, without BY_HEIGHT over a ground under both slabs and with it
+ *   over a ground inside each) every pixel read past an edge within 0.002 of it. The controls: on the lattice within 3
+ *   units of an edge (a real slope) they differ; the edge texels' slope would have changed the grid's froxels past it
+ *   by up to 51 %. (A shader still tilting by the edge texels' slopes fails both: every froxel past the edges and the
+ *   pictures 0.019 to 0.37 off.)
  * - The slab hugs a ridge (LOW, MEDIUM): two steep ridges on a rolling floor (world heights), a slab from 0.25 under the
  *   ground to 0.5 over it: every froxel against the smoke's own computation (density x [bottom <= y - L <= top], L its
  *   own bilinear read of the heights as halves), mismatches only within the filter's reach of the slab's faces, a
@@ -223,20 +232,21 @@ static void terrain_texel(void *context, float u, float v, float texel[3]) {
 }
 
 /* The smoke's own lift at a world (x, z): out[0] the height, out[1] and out[2] dL/dx and dL/dz (height_scale 1: a
-   slope in heights a sample over STEP). */
+   slope in heights a sample over STEP). Off the lattice along an axis (x outside X0..X1, its first and last samples;
+   z likewise) the clamped height doesn't change along it: no slope there (review 1). */
 static void terrain_lift(const Terrain *terrain, float x, float z, float out[3], float *range) {
     float texel[3];
     terrain_sample(terrain, (x - X0) / STEP, (z - Z0) / STEP, texel, range);
     out[0] = texel[0];
-    out[1] = texel[1] / STEP;
-    out[2] = texel[2] / STEP;
+    out[1] = x >= X0 && x <= X1 ? texel[1] / STEP : 0.0f;
+    out[2] = z >= Z0 && z <= Z1 ? texel[2] / STEP : 0.0f;
 }
 
 /* ---- Meshes and windows ---- */
 
-/* A white unlit mesh over a grid of side x side vertices, its heights from `heights` (side COLUMNS x ROWS: the
-   lattice's) or flat at y. */
-static BTBHGPUCustomMesh *mesh_create(BTBHGPUWindow *window, const float *heights, float y) {
+/* A white unlit mesh: the lattice's COLUMNS x ROWS vertices at `heights`, or 33 x 33 flat at y over the lattice's
+   rectangle widened by `reach` each way. */
+static BTBHGPUCustomMesh *mesh_create(BTBHGPUWindow *window, const float *heights, float y, float reach) {
     const uint32_t columns = heights != NULL ? COLUMNS : 33u;
     const uint32_t rows = heights != NULL ? ROWS : 33u;
     float *vertices = calloc((size_t)columns * rows * 24u, sizeof(float));
@@ -245,9 +255,9 @@ static BTBHGPUCustomMesh *mesh_create(BTBHGPUWindow *window, const float *height
     for (uint32_t j = 0u; j < rows; ++j) {
         for (uint32_t i = 0u; i < columns; ++i) {
             float *vertex = &vertices[((size_t)j * columns + i) * 24u];
-            vertex[0] = X0 + (X1 - X0) * (float)i / (float)(columns - 1u);
+            vertex[0] = X0 - reach + (X1 - X0 + 2.0f * reach) * (float)i / (float)(columns - 1u);
             vertex[1] = heights != NULL ? heights[j * COLUMNS + i] : y;
-            vertex[2] = Z0 + (Z1 - Z0) * (float)j / (float)(rows - 1u);
+            vertex[2] = Z0 - reach + (Z1 - Z0 + 2.0f * reach) * (float)j / (float)(rows - 1u);
             vertex[4] = 1.0f;
             vertex[6] = (float)i / (float)(columns - 1u);
             vertex[7] = (float)j / (float)(rows - 1u);
@@ -331,7 +341,7 @@ static SmokeWindow open_window(BTBHGPUDevice *device, const char *title) {
     smoke.window = btbh_gpu_window_create(&descriptor, &report);
     assert(smoke.window != NULL);
     assert(btbh_gpu_window_claim(device, smoke.window, &report) == BTBH_GPU_OK);
-    smoke.ground = mesh_create(smoke.window, NULL, FLOOR_Y);
+    smoke.ground = mesh_create(smoke.window, NULL, FLOOR_Y, 0.0f);
     BTBHGPUTextureReport texture_report;
     memset(&texture_report, 0, sizeof(texture_report));
     smoke.frame = btbh_gpu_window_render_target_create(smoke.window, WIDTH, HEIGHT, BTBH_GPU_TEXTURE_FILTER_LINEAR,
@@ -1244,6 +1254,97 @@ static uint32_t local_differences(const Grid *a, const Grid *b) {
     return count;
 }
 
+/* The HDR picture's bytes (the scene colour target, RGBA16F) after the last frame. */
+static uint8_t *hdr_bytes(SmokeWindow *smoke) {
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUTexture *texture = btbh_gpu_window_scene_color_texture(smoke->window, &format);
+    assert(texture != NULL && format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    return read_gpu_texture(smoke->window, texture, WIDTH, HEIGHT, 1u, 8u);
+}
+
+/* A frame's output (RGBA8, through the render target) and its HDR picture's bytes: the tonemap to 8 bits can hide a
+   difference in the HDR target, where the ANALYTIC pass writes (review 1). */
+typedef struct Picture {
+    uint8_t *pixels;
+    uint8_t *hdr;
+} Picture;
+
+static Picture picture_draw(SmokeWindow *smoke, const BTBHGPUSceneVolumes *volumes,
+    const BTBHGPUSceneVolumeChurn *churn, Grid *grid) {
+    Picture picture;
+    picture.pixels = draw(smoke, volumes, churn, grid, NULL);
+    picture.hdr = hdr_bytes(smoke);
+    return picture;
+}
+
+static void picture_free(Picture *picture) {
+    free(picture->pixels);
+    free(picture->hdr);
+    picture->pixels = NULL;
+    picture->hdr = NULL;
+}
+
+/* The pixels whose output differs, added to *px, and those whose HDR bytes differ, added to *hdr. */
+static void picture_differences(const Picture *a, const Picture *b, uint32_t *px, uint32_t *hdr) {
+    *px += differing_pixels(a->pixels, b->pixels);
+    for (size_t pixel = 0u; pixel < (size_t)WIDTH * HEIGHT; ++pixel) {
+        *hdr += memcmp(a->hdr + pixel * 8u, b->hdr + pixel * 8u, 8u) != 0 ? 1u : 0u;
+    }
+}
+
+/* Whether a point lies outside every volume of volume_list (r above 1.001 in its own frame: past the shell of an
+   ellipsoid or a Gaussian, past a box's faces), worked out from the volumes as set (their half-axes along x, y and z,
+   as volumes_fill makes them), not from anything the renderer packed (review 1). */
+static bool outside_volumes(const float p[3]) {
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        const BTBHGPUSceneVolume *volume = &volume_list[index];
+        assert(volume->axis_x[1] == 0.0f && volume->axis_x[2] == 0.0f && volume->axis_y[0] == 0.0f &&
+            volume->axis_y[2] == 0.0f && volume->axis_z[0] == 0.0f && volume->axis_z[1] == 0.0f);
+        const float q[3] = {(p[0] - volume->center[0]) / volume->axis_x[0],
+            (p[1] - volume->center[1]) / volume->axis_y[1], (p[2] - volume->center[2]) / volume->axis_z[2]};
+        const float r = volume->shape == (uint8_t)BTBH_GPU_SCENE_VOLUME_BOX
+            ? fmaxf(fabsf(q[0]), fmaxf(fabsf(q[1]), fabsf(q[2])))
+            : sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+        if (r <= 1.001f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct RegionDifference {
+    uint32_t outside;          /* froxels whose centre lies outside every volume */
+    uint32_t outside_differ;   /* of them, those whose scatter or emission bytes differ */
+    uint32_t inside_differ;    /* the others that differ */
+} RegionDifference;
+
+/* Two grids of the same camera compared froxel by froxel, outside every volume and inside one. */
+static RegionDifference region_difference(SmokeWindow *smoke, const Grid *a, const Grid *b) {
+    const BTBHVolumeFroxelUniforms *u = froxel_block(smoke, NULL);
+    RegionDifference difference = {0u, 0u, 0u};
+    for (uint32_t k = 0u; k < a->size[2]; ++k) {
+        for (uint32_t j = 0u; j < a->size[1]; ++j) {
+            for (uint32_t i = 0u; i < a->size[0]; ++i) {
+                float p[3];
+                if (!btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, a->size, u->depth,
+                        (float)i + 0.5f, (float)j + 0.5f, (float)k + 0.5f, p)) {
+                    continue;
+                }
+                const size_t texel = ((size_t)k * a->size[1] + j) * a->size[0] + i;
+                const bool differ = memcmp(a->scatter + texel * 8u, b->scatter + texel * 8u, 8u) != 0 ||
+                    memcmp(a->emission + texel * 8u, b->emission + texel * 8u, 8u) != 0;
+                if (outside_volumes(p)) {
+                    difference.outside += 1u;
+                    difference.outside_differ += differ ? 1u : 0u;
+                } else {
+                    difference.inside_differ += differ ? 1u : 0u;
+                }
+            }
+        }
+    }
+    return difference;
+}
+
 static void check_identity(SmokeWindow *smoke, BTBHGPUDevice *device) {
     BTBHGPUTexture *flat_field = heightfield_create(smoke->window, &flat);
     BTBHGPUTexture *hill_field = heightfield_create(smoke->window, &hill);
@@ -1266,74 +1367,85 @@ static void check_identity(SmokeWindow *smoke, BTBHGPUDevice *device) {
         set_anchor(smoke, NULL);
         Grid reference_grid;
         memset(&reference_grid, 0, sizeof(reference_grid));
-        uint8_t *reference = draw(smoke, &plain, NULL, grid ? &reference_grid : NULL, NULL);
+        Picture reference = picture_draw(smoke, &plain, NULL, grid ? &reference_grid : NULL);
         assert(variant(smoke) == 0u);
-        /* Whole phases run the churn variant and draw the frame without a churn. */
+        /* Whole phases run the churn variant and draw the frame without a churn: its output, its HDR picture and its
+           grid. */
         static const float whole[4] = {0.0f, 1.0f, -3.0f, 1000.0f};
         uint32_t whole_px = 0u;
+        uint32_t whole_hdr = 0u;
         GridDifference whole_grid = {0u, 0.0f};
         for (uint32_t index = 0u; index < 4u; ++index) {
             const BTBHGPUSceneVolumeChurn churn = churn_at(whole[index], 1u);
             Grid frame_grid;
-            uint8_t *frame = draw(smoke, &plain, &churn, grid ? &frame_grid : NULL, NULL);
+            Picture frame = picture_draw(smoke, &plain, &churn, grid ? &frame_grid : NULL);
             assert(variant(smoke) == 2u);
-            whole_px += differing_pixels(reference, frame);
+            picture_differences(&reference, &frame, &whole_px, &whole_hdr);
             if (grid) {
                 const GridDifference difference = grid_difference(&reference_grid, &frame_grid);
                 whole_grid.texels += difference.texels;
                 whole_grid.extinction = fmaxf(whole_grid.extinction, difference.extinction);
                 grid_free(&frame_grid);
             }
-            free(frame);
+            picture_free(&frame);
         }
         /* A phase that turns changes the picture. */
         const BTBHGPUSceneVolumeChurn turning = churn_at(0.3f, 1u);
-        uint8_t *frame = draw(smoke, &plain, &turning, NULL, NULL);
-        const uint32_t turned = differing_pixels(reference, frame);
-        free(frame);
+        uint32_t turned = 0u;
+        uint32_t turned_hdr = 0u;
+        Picture frame = picture_draw(smoke, &plain, &turning, NULL);
+        picture_differences(&reference, &frame, &turned, &turned_hdr);
+        picture_free(&frame);
+        /* The controls, each against the frame without either feature: px and HDR px. */
+        uint32_t cleared[2] = {0u, 0u};
+        uint32_t no_noise[2] = {0u, 0u};
+        uint32_t no_density[2] = {0u, 0u};
+        uint32_t slab_alone[2] = {0u, 0u};
+        uint32_t slab_churned[2] = {0u, 0u};
+        uint32_t destroyed[2] = {0u, 0u};
         /* The churn cleared. */
-        frame = draw(smoke, &plain, NULL, NULL, NULL);
-        const uint32_t cleared = differing_pixels(reference, frame);
+        frame = picture_draw(smoke, &plain, NULL, NULL);
+        picture_differences(&reference, &frame, &cleared[0], &cleared[1]);
         const uint32_t cleared_variant = variant(smoke);
-        free(frame);
+        picture_free(&frame);
         /* A churn naming a field with no noise, and one naming a field with no density (field 1). */
         BTBHGPUSceneVolumes quiet = plain;
         quiet.fields[0].noise_strength = 0.0f;
-        uint8_t *quiet_reference = draw(smoke, &quiet, NULL, NULL, NULL);
-        frame = draw(smoke, &quiet, &turning, NULL, NULL);
-        const uint32_t no_noise = differing_pixels(quiet_reference, frame);
+        Picture quiet_reference = picture_draw(smoke, &quiet, NULL, NULL);
+        frame = picture_draw(smoke, &quiet, &turning, NULL);
+        picture_differences(&quiet_reference, &frame, &no_noise[0], &no_noise[1]);
         const uint32_t no_noise_variant = variant(smoke);
-        free(frame);
-        free(quiet_reference);
+        picture_free(&frame);
+        picture_free(&quiet_reference);
         const BTBHGPUSceneVolumeChurn second = churn_at(0.3f, 2u);
-        frame = draw(smoke, &plain, &second, NULL, NULL);
-        const uint32_t no_density = differing_pixels(reference, frame);
+        frame = picture_draw(smoke, &plain, &second, NULL);
+        picture_differences(&reference, &frame, &no_density[0], &no_density[1]);
         const uint32_t no_density_variant = variant(smoke);
-        free(frame);
+        picture_free(&frame);
         /* ANCHOR_SLAB without an anchor: the level slab, the passes without the variants; with a churn, the variant's
            level slab. */
         BTBHGPUSceneVolumes slab = plain;
         slab.fields[0].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB;
-        frame = draw(smoke, &slab, NULL, NULL, NULL);
-        const uint32_t slab_alone = differing_pixels(reference, frame);
+        frame = picture_draw(smoke, &slab, NULL, NULL);
+        picture_differences(&reference, &frame, &slab_alone[0], &slab_alone[1]);
         const uint32_t slab_alone_variant = variant(smoke);
-        free(frame);
-        uint8_t *turned_reference = draw(smoke, &plain, &turning, NULL, NULL);
-        frame = draw(smoke, &slab, &turning, NULL, NULL);
-        const uint32_t slab_churned = differing_pixels(turned_reference, frame);
+        picture_free(&frame);
+        Picture turned_reference = picture_draw(smoke, &plain, &turning, NULL);
+        frame = picture_draw(smoke, &slab, &turning, NULL);
+        picture_differences(&turned_reference, &frame, &slab_churned[0], &slab_churned[1]);
         assert(variant(smoke) == 2u);
-        free(frame);
-        free(turned_reference);
+        picture_free(&frame);
+        picture_free(&turned_reference);
         /* An anchor whose heightfield was destroyed. */
         BTBHGPUTexture *doomed = heightfield_create(smoke->window, &hill);
         const BTBHGPUSceneHeightLift doomed_anchor = anchor_of(doomed);
         set_anchor(smoke, &doomed_anchor);
         btbh_gpu_texture_destroy(doomed);
         assert(smoke->window->volume_anchor.heightfield == NULL);
-        frame = draw(smoke, &slab, NULL, NULL, NULL);
-        const uint32_t destroyed = differing_pixels(reference, frame);
+        frame = picture_draw(smoke, &slab, NULL, NULL);
+        picture_differences(&reference, &frame, &destroyed[0], &destroyed[1]);
         const uint32_t destroyed_variant = variant(smoke);
-        free(frame);
+        picture_free(&frame);
         /* ANCHOR_LIFT alone runs the anchor variant, not the churn's. */
         const BTBHGPUSceneHeightLift hill_anchor = anchor_of(hill_field);
         set_anchor(smoke, &hill_anchor);
@@ -1345,46 +1457,56 @@ static void check_identity(SmokeWindow *smoke, BTBHGPUDevice *device) {
         const BTBHGPUSceneHeightLift flat_anchor = anchor_of(flat_field);
         set_anchor(smoke, &flat_anchor);
         Grid flat_grid;
-        frame = draw(smoke, &slab, NULL, grid ? &flat_grid : NULL, NULL);
+        frame = picture_draw(smoke, &slab, NULL, grid ? &flat_grid : NULL);
         assert(variant(smoke) == 2u);
-        const uint32_t flat_px = differing_pixels(reference, frame);
+        uint32_t flat_px = 0u;
+        uint32_t flat_hdr = 0u;
+        picture_differences(&reference, &frame, &flat_px, &flat_hdr);
         GridDifference flat_difference = {0u, 0.0f};
         if (grid) {
             flat_difference = grid_difference(&reference_grid, &flat_grid);
             grid_free(&flat_grid);
         }
-        free(frame);
+        picture_free(&frame);
         set_anchor(smoke, NULL);
-        printf("identity, %s: whole phases (0, 1, -3, 1000) %u px from the frame without a churn (the churn variant; "
-               "grid: %u texels, extinction up to %g); a flat heightfield at 0 under ANCHOR_SLAB %u px (%u texels, %g); "
-               "a phase of 0.3 %u px\n", names[which], whole_px, whole_grid.texels, (double)whole_grid.extinction,
-            flat_px, flat_difference.texels, (double)flat_difference.extinction, turned);
-        printf("identity, %s: the passes without the variants, 0 px each: the churn cleared %u, a field without noise "
-               "%u, a field without density %u, ANCHOR_SLAB without an anchor %u (with a churn: the variant's level "
-               "slab %u), a destroyed heightfield %u; variants %u %u %u %u %u; ANCHOR_LIFT alone runs variant %u\n",
-            names[which], cleared, no_noise, no_density, slab_alone, slab_churned, destroyed, cleared_variant,
-            no_noise_variant, no_density_variant, slab_alone_variant, destroyed_variant, lift_variant);
-        assert(whole_px == 0u && whole_grid.texels == 0u && flat_px == 0u && flat_difference.texels == 0u);
-        assert(turned > 10000u);
-        assert(cleared == 0u && no_noise == 0u && no_density == 0u && slab_alone == 0u && slab_churned == 0u &&
-            destroyed == 0u);
+        printf("identity, %s: whole phases (0, 1, -3, 1000) from the frame without a churn (the churn variant): %u px, "
+               "%u HDR px, grid %u texels (extinction up to %g); a flat heightfield at 0 under ANCHOR_SLAB %u px, %u "
+               "HDR px, %u texels (%g); a phase of 0.3 %u px, %u HDR px\n", names[which], whole_px, whole_hdr,
+            whole_grid.texels, (double)whole_grid.extinction, flat_px, flat_hdr, flat_difference.texels,
+            (double)flat_difference.extinction, turned, turned_hdr);
+        printf("identity, %s: the passes without the variants, px and HDR px each: the churn cleared %u %u, a field "
+               "without noise %u %u, a field without density %u %u, ANCHOR_SLAB without an anchor %u %u (with a churn: "
+               "the variant's level slab %u %u), a destroyed heightfield %u %u; variants %u %u %u %u %u; ANCHOR_LIFT "
+               "alone runs variant %u\n", names[which], cleared[0], cleared[1], no_noise[0], no_noise[1],
+            no_density[0], no_density[1], slab_alone[0], slab_alone[1], slab_churned[0], slab_churned[1],
+            destroyed[0], destroyed[1], cleared_variant, no_noise_variant, no_density_variant, slab_alone_variant,
+            destroyed_variant, lift_variant);
+        assert(whole_px == 0u && whole_hdr == 0u && whole_grid.texels == 0u);
+        assert(flat_px == 0u && flat_hdr == 0u && flat_difference.texels == 0u);
+        assert(turned > 10000u && turned_hdr > 10000u);
+        for (uint32_t kind = 0u; kind < 2u; ++kind) {
+            assert(cleared[kind] == 0u && no_noise[kind] == 0u && no_density[kind] == 0u && slab_alone[kind] == 0u &&
+                slab_churned[kind] == 0u && destroyed[kind] == 0u);
+        }
         assert(cleared_variant == 0u && no_noise_variant == 0u && no_density_variant == 0u &&
             slab_alone_variant == 0u && destroyed_variant == 0u && lift_variant == 1u);
         if (grid && which != 3u) {
             /* Local volumes: without the bit, beside fields 0, the passes without the variants to the byte; beside a
-               churning field, their own extinction to the byte; with the bit, it churns. A clearing with the bit
-               churns its edge. */
+               churning field, their own extinction to the byte; with the bit, they churn. With the bit and fields 0
+               (and a clearing with it), the noisy field the churn doesn't name stays unturned: every froxel outside
+               every volume's shape the unchurned frame's to the byte (review 1), inside some differ. */
             volumes_fill(0u);
             BTBHGPUSceneVolumes with_volumes = plain;
             with_volumes.volumes = volume_list;
             with_volumes.volume_count = 3u;
             Grid volume_reference;
-            uint8_t *volume_frame = draw(smoke, &with_volumes, NULL, &volume_reference, NULL);
+            Picture volume_frame = picture_draw(smoke, &with_volumes, NULL, &volume_reference);
             const BTBHGPUSceneVolumeChurn none_named = churn_at(0.3f, 0u);
-            frame = draw(smoke, &with_volumes, &none_named, NULL, NULL);
-            const uint32_t fields_zero = differing_pixels(volume_frame, frame);
+            uint32_t fields_zero[2] = {0u, 0u};
+            frame = picture_draw(smoke, &with_volumes, &none_named, NULL);
+            picture_differences(&volume_frame, &frame, &fields_zero[0], &fields_zero[1]);
             const uint32_t fields_zero_variant = variant(smoke);
-            free(frame);
+            picture_free(&frame);
             Grid churned;
             free(draw(smoke, &with_volumes, &turning, &churned, NULL));
             const uint32_t own = local_differences(&volume_reference, &churned);
@@ -1394,7 +1516,12 @@ static void check_identity(SmokeWindow *smoke, BTBHGPUDevice *device) {
             free(draw(smoke, &with_volumes, &turning, &churned, NULL));
             const uint32_t own_churned = local_differences(&volume_reference, &churned);
             grid_free(&churned);
-            /* (The clearing: field 0 not named, so only the clearing's bit turns anything.) */
+            /* (Volumes with the bit, the field not named: the field unturned outside them.) */
+            free(draw(smoke, &with_volumes, &none_named, &churned, NULL));
+            assert(variant(smoke) == 2u);
+            const RegionDifference volume_region = region_difference(smoke, &volume_reference, &churned);
+            grid_free(&churned);
+            /* (The clearings: field 0 not named, so only the clearings' bit turns anything.) */
             volumes_fill(BTBH_GPU_SCENE_VOLUME_CLEARS);
             Grid clearing_reference;
             free(draw(smoke, &with_volumes, &none_named, &clearing_reference, NULL));
@@ -1402,19 +1529,26 @@ static void check_identity(SmokeWindow *smoke, BTBHGPUDevice *device) {
             volumes_fill(BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CHURN);
             free(draw(smoke, &with_volumes, &none_named, &churned, NULL));
             assert(variant(smoke) == 2u);
-            const uint32_t clearing_moved = grid_difference(&clearing_reference, &churned).texels;
+            const RegionDifference clearing_region = region_difference(smoke, &clearing_reference, &churned);
             grid_free(&churned);
             grid_free(&clearing_reference);
-            printf("identity, %s: fields 0 beside volumes without the bit %u px (variant %u); beside a churning field "
-                   "their own extinction %u texels off (the field's %u); with the bit %u; a clearing with it changes "
-                   "%u texels\n", names[which], fields_zero, fields_zero_variant, own, field_moved, own_churned,
-                clearing_moved);
-            assert(fields_zero == 0u && fields_zero_variant == 0u && own == 0u && field_moved > 1000u);
-            assert(own_churned > 100u && clearing_moved > 100u);
-            free(volume_frame);
+            printf("identity, %s: fields 0 beside volumes without the bit %u px, %u HDR px (variant %u); beside a "
+                   "churning field their own extinction %u texels off (the field's %u); with the bit %u. The field "
+                   "not named in a churn frame: beside volumes with the bit, %u of %u froxels outside every volume "
+                   "differ (%u inside); beside clearings with it, %u of %u (%u inside)\n", names[which],
+                fields_zero[0], fields_zero[1], fields_zero_variant, own, field_moved, own_churned,
+                volume_region.outside_differ, volume_region.outside, volume_region.inside_differ,
+                clearing_region.outside_differ, clearing_region.outside, clearing_region.inside_differ);
+            assert(fields_zero[0] == 0u && fields_zero[1] == 0u && fields_zero_variant == 0u && own == 0u &&
+                field_moved > 1000u && own_churned > 100u);
+            assert(volume_region.outside > volume_region.inside_differ && volume_region.outside_differ == 0u &&
+                volume_region.inside_differ > 100u);
+            assert(clearing_region.outside > clearing_region.inside_differ && clearing_region.outside_differ == 0u &&
+                clearing_region.inside_differ > 100u);
+            picture_free(&volume_frame);
             grid_free(&volume_reference);
         }
-        free(reference);
+        picture_free(&reference);
         if (grid) {
             grid_free(&reference_grid);
         }
@@ -1424,6 +1558,242 @@ static void check_identity(SmokeWindow *smoke, BTBHGPUDevice *device) {
     set_churn(smoke, NULL);
     set_volumes(smoke, NULL);
     (void)device;
+}
+
+/* ---- The slab off the heightfield (review 1) ---- */
+
+/* Heights that slope up to the lattice's edges: 0.25 a unit along x (-6 at x -12, 0 at x 12), and 0.1 a unit along z
+   (-8 at z -24, -4.8 at z 8: low enough that the camera sees past the far edge within far_distance, 60 here). Past the edge the clamped read is level at the edge's height, so a slab there is the
+   level slab at that height; the edge texels' own slopes (0.25 and 0.1 a unit) mustn't tilt it. */
+static Terrain edge_x;
+static Terrain edge_z;
+
+static float edge_x_height(float x, float z) {
+    (void)z;
+    return 0.25f * x - 3.0f;
+}
+
+static float edge_z_height(float x, float z) {
+    (void)x;
+    return 0.1f * (z + 24.0f) - 8.0f;
+}
+
+#define EDGE_BOTTOM -1.0f
+#define EDGE_TOP 2.0f
+#define EDGE_DENSITY 0.25f
+
+/* The slab over the anchor (or, level, from lift + bottom to lift + top), unlit, BY_HEIGHT when by_height; along the
+   view at ANALYTIC, read where the ray meets y = 0. */
+static BTBHGPUSceneVolumes edge_slab(uint8_t quality, bool anchored, float lift, bool by_height) {
+    BTBHGPUSceneVolumes volumes = volumes_base(quality);
+    volumes.far_distance = 60.0f;
+    BTBHGPUSceneVolumeField *field = &volumes.fields[0];
+    field->bottom = EDGE_BOTTOM + lift;
+    field->top = EDGE_TOP + lift;
+    field->density = EDGE_DENSITY;
+    field->emission[0] = 1.0f;
+    field->emission[1] = 0.8f;
+    field->emission[2] = 0.6f;
+    field->flags = BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT | (by_height ? BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT : 0u) |
+        (anchored ? BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB : 0u) |
+        (quality == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC ? BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW : 0u);
+    return volumes;
+}
+
+/* The side of the lattice a world (x, z) lies past along `axis` (0: x, 1: z): -1 before its first sample, 1 after its
+   last, 0 on it (a centimetre's margin either way: 2 for neither). */
+static int edge_side(uint32_t axis, float x, float z) {
+    const float value = axis == 0u ? x : z;
+    const float low = axis == 0u ? X0 : Z0;
+    const float high = axis == 0u ? X1 : Z1;
+    if (value < low - 0.01f) {
+        return -1;
+    }
+    if (value > high + 0.01f) {
+        return 1;
+    }
+    return value > low + 0.01f && value < high - 0.01f ? 0 : 2;
+}
+
+static void check_off_map(SmokeWindow *smoke, uint32_t axis) {
+    const Terrain *terrain = axis == 0u ? &edge_x : &edge_z;
+    const char *name = axis == 0u ? "x" : "z";
+    /* The edges' heights as the GPU holds them, and their slopes in world units (what the old rule tilted by). */
+    const float edge_low = terrain->held[0];
+    const float edge_high = terrain->held[axis == 0u ? COLUMNS - 1u : (ROWS - 1u) * COLUMNS];
+    const float edge_slope = axis == 0u ? 0.25f : 0.1f;
+    BTBHGPUTexture *heightfield = heightfield_create(smoke->window, terrain);
+    const BTBHGPUSceneHeightLift anchor = anchor_of(heightfield);
+    set_anchor(smoke, &anchor);
+    /* MEDIUM's grid: the anchored slab, and the level slabs at each edge's height. */
+    const BTBHGPUSceneVolumes anchored = edge_slab(BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, true, 0.0f, true);
+    Grid grid;
+    free(draw(smoke, &anchored, NULL, &grid, NULL));
+    assert(variant(smoke) == 2u);
+    Grid level[2];
+    for (uint32_t side = 0u; side < 2u; ++side) {
+        const BTBHGPUSceneVolumes flat_slab =
+            edge_slab(BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, false, side == 0u ? edge_low : edge_high, true);
+        free(draw(smoke, &flat_slab, NULL, &level[side], NULL));
+        assert(variant(smoke) == 0u);
+    }
+    const BTBHVolumeFroxelUniforms *u = froxel_block(smoke, NULL);
+    const float camera[3] = {u->camera_position[0], u->camera_position[1], u->camera_position[2]};
+    uint32_t off[2] = {0u, 0u};          /* froxels past each edge in the level slab there */
+    uint32_t edge_mismatch = 0u;         /* of them, differing within a millimetre of a face */
+    uint32_t hard = 0u;                  /* differing beyond */
+    uint32_t old_rule = 0u;              /* of them, those the edge texel's slope would have changed past half's step */
+    double old_worst = 0.0;
+    uint32_t near_edge = 0u;             /* on the lattice within 3 units of an edge, in the anchored slab */
+    uint32_t near_differ = 0u;           /* of them, those the level slab at the edge's height misses */
+    for (uint32_t k = 0u; k < grid.size[2]; ++k) {
+        for (uint32_t j = 0u; j < grid.size[1]; ++j) {
+            for (uint32_t i = 0u; i < grid.size[0]; ++i) {
+                float p[3];
+                if (!btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, grid.size, u->depth,
+                        (float)i + 0.5f, (float)j + 0.5f, (float)k + 0.5f, p)) {
+                    continue;
+                }
+                const size_t texel = ((size_t)k * grid.size[1] + j) * grid.size[0] + i;
+                const int side = edge_side(axis, p[0], p[2]);
+                if (side == 0) {
+                    /* (The control: on the lattice near an edge the slope is real, and the level slab misses.) */
+                    const float value = axis == 0u ? p[0] : p[2];
+                    const float low = axis == 0u ? X0 : Z0;
+                    const float high = axis == 0u ? X1 : Z1;
+                    float lift[3];
+                    terrain_lift(terrain, p[0], p[2], lift, NULL);
+                    const float height = p[1] - lift[0];
+                    if ((value > high - 3.0f || value < low + 3.0f) && height > EDGE_BOTTOM + 0.05f &&
+                        height < EDGE_TOP - 0.05f) {
+                        const uint32_t which = value > high - 3.0f ? 1u : 0u;
+                        near_edge += 1u;
+                        near_differ += memcmp(grid.scatter + texel * 8u, level[which].scatter + texel * 8u, 8u) != 0
+                            ? 1u : 0u;
+                    }
+                    continue;
+                }
+                if (side == 2) {
+                    continue;
+                }
+                const uint32_t which = side > 0 ? 1u : 0u;
+                const float lift = which == 1u ? edge_high : edge_low;
+                const float height = p[1] - lift;
+                const bool differ = memcmp(grid.scatter + texel * 8u, level[which].scatter + texel * 8u, 8u) != 0 ||
+                    memcmp(grid.emission + texel * 8u, level[which].emission + texel * 8u, 8u) != 0;
+                if (differ) {
+                    const bool face = fabsf(height - EDGE_BOTTOM) < 1.0e-3f || fabsf(height - EDGE_TOP) < 1.0e-3f;
+                    edge_mismatch += face ? 1u : 0u;
+                    hard += face ? 0u : 1u;
+                }
+                if (height > EDGE_BOTTOM && height < EDGE_TOP) {
+                    off[which] += 1u;
+                    /* (The rule before the review: the edge texel's slope kept tilting BY_HEIGHT's rise.) */
+                    const float d[3] = {p[0] - camera[0], p[1] - camera[1], p[2] - camera[2]};
+                    const float along = axis == 0u ? d[0] : d[2];
+                    const double now = fabs((double)d[1]);
+                    const double before = fabs((double)d[1] - (double)edge_slope * along);
+                    const double change = fabs(before / now - 1.0);
+                    old_worst = fmax(old_worst, change);
+                    old_rule += change > 2.0e-3 ? 1u : 0u;
+                }
+            }
+        }
+    }
+    grid_free(&grid);
+    grid_free(&level[0]);
+    grid_free(&level[1]);
+    printf("off the heightfield along %s, MEDIUM: %u froxels in the slab past the low edge (level at %.3f) and %u past "
+           "the high one (at %.3f), the anchored slab the level slab's there to the byte but %u by a face, %u beyond; "
+           "the edge texels' slope (%.2f a unit) would have changed %u of them, by up to %.0f %%; the control, on the "
+           "lattice within 3 units of an edge, %u of %u froxels differ from the level slab\n", name, off[0],
+        (double)edge_low, off[1], (double)edge_high, edge_mismatch, hard, (double)edge_slope, old_rule,
+        100.0 * old_worst, near_differ, near_edge);
+    assert(off[0] + off[1] > 500u && hard == 0u && edge_mismatch <= (off[0] + off[1]) / 1000u);
+    assert(old_rule > (off[0] + off[1]) / 2u && near_differ > near_edge / 2u && near_edge > 500u);
+    if (axis == 0u) {
+        /* ANALYTIC, along the view: a pixel whose read point (where its ray meets y = 0) lies past an edge draws the
+           level slab at that edge's height, the plane not tilted. Three grounds, wide past the lattice: without
+           BY_HEIGHT under both slabs (every ray crosses a slab whole, whose length the tilt changes); with BY_HEIGHT on
+           a ground inside each slab in turn (a whole crossing counts the slab's height whatever the tilt, so the ray
+           must end inside it). */
+        static const bool by_heights[3] = {false, true, true};
+        static const float grounds[3] = {-8.0f, 0.5f, -5.5f};
+        static const uint32_t sides[3] = {3u, 2u, 1u};   /* bit 0 the low side, bit 1 the high one */
+        static const char *const modes[3] = {"without BY_HEIGHT, both edges",
+            "BY_HEIGHT, the high edge (a ground in its slab)", "BY_HEIGHT, the low edge (a ground in its slab)"};
+        const SmokeCamera view = camera_at(0.0f);
+        for (uint32_t mode = 0u; mode < 3u; ++mode) {
+            ground_swap(smoke, mesh_create(smoke->window, NULL, grounds[mode], 40.0f));
+            const BTBHGPUSceneVolumes along =
+                edge_slab(BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, true, 0.0f, by_heights[mode]);
+            float *picture = NULL;
+            free(draw(smoke, &along, NULL, NULL, &picture));
+            assert(variant(smoke) == 2u);
+            float *flat_picture[2] = {NULL, NULL};
+            for (uint32_t side = 0u; side < 2u; ++side) {
+                const BTBHGPUSceneVolumes flat_slab = edge_slab(BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, false,
+                    side == 0u ? edge_low : edge_high, by_heights[mode]);
+                free(draw(smoke, &flat_slab, NULL, NULL, &flat_picture[side]));
+                assert(variant(smoke) == 0u);
+            }
+            uint32_t pixels = 0u;
+            float worst = 0.0f;
+            uint32_t near_pixels = 0u;
+            uint32_t near_off = 0u;
+            for (uint32_t y = 0u; y < HEIGHT; ++y) {
+                for (uint32_t x = 0u; x < WIDTH; ++x) {
+                    BTBHVolumeRay ray;
+                    if (!pixel_ray(&view, (float)x + 0.5f, (float)y + 0.5f, &ray)) {
+                        continue;
+                    }
+                    const float t = -ray.origin[1] / ray.direction[1];
+                    const float read_x = ray.origin[0] + ray.direction[0] * t;
+                    const float read_z = ray.origin[2] + ray.direction[2] * t;
+                    const int side = edge_side(0u, read_x, read_z);
+                    const size_t at = ((size_t)y * WIDTH + x) * 4u;
+                    if (side == 0) {
+                        /* (The control: read on the lattice within 3 units of a counted edge, where the slope is
+                           real.) */
+                        const uint32_t which = read_x > X1 - 3.0f ? 1u : (read_x < X0 + 3.0f ? 0u : 2u);
+                        if (which < 2u && (sides[mode] & (1u << which)) != 0u) {
+                            near_pixels += 1u;
+                            float difference = 0.0f;
+                            for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                                difference = fmaxf(difference,
+                                    fabsf(picture[at + channel] - flat_picture[which][at + channel]));
+                            }
+                            near_off += difference > 0.01f ? 1u : 0u;
+                        }
+                        continue;
+                    }
+                    if (side == 2) {
+                        continue;
+                    }
+                    const uint32_t which = side > 0 ? 1u : 0u;
+                    if ((sides[mode] & (1u << which)) == 0u) {
+                        continue;
+                    }
+                    pixels += 1u;
+                    for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                        worst = fmaxf(worst, fabsf(picture[at + channel] - flat_picture[which][at + channel]));
+                    }
+                }
+            }
+            printf("off the heightfield along x, ANALYTIC, %s: %u pixels read past it, the anchored slab within %.5f of "
+                   "the level slab's picture there; the control, read on the lattice within 3 units of it, %u of %u "
+                   "pixels more than 0.01 off\n", modes[mode], pixels, (double)worst, near_off, near_pixels);
+            assert(pixels > 1000u && worst <= 2.0e-3f);
+            assert(near_off > near_pixels / 2u && near_pixels > 1000u);
+            free(picture);
+            free(flat_picture[0]);
+            free(flat_picture[1]);
+        }
+        ground_swap(smoke, mesh_create(smoke->window, NULL, FLOOR_Y, 0.0f));
+    }
+    set_anchor(smoke, NULL);
+    set_volumes(smoke, NULL);
+    btbh_gpu_texture_destroy(heightfield);
 }
 
 /* ---- The slab hugs a ridge ---- */
@@ -1654,7 +2024,7 @@ static void pixel_compare(const float *opaque, const float *picture, uint32_t x,
 }
 
 static void check_analytic(SmokeWindow *smoke, BTBHGPUTexture *heightfield) {
-    ground_swap(smoke, mesh_create(smoke->window, NULL, RIDGE_GROUND));
+    ground_swap(smoke, mesh_create(smoke->window, NULL, RIDGE_GROUND, 0.0f));
     const SmokeCamera camera = camera_at(0.0f);
     float *opaque = NULL;
     const BTBHGPUSceneVolumes off = volumes_base(BTBH_GPU_SCENE_VOLUME_QUALITY_OFF);
@@ -1778,7 +2148,7 @@ static void check_analytic(SmokeWindow *smoke, BTBHGPUTexture *heightfield) {
     set_churn(smoke, NULL);
     set_anchor(smoke, NULL);
     set_volumes(smoke, NULL);
-    ground_swap(smoke, mesh_create(smoke->window, NULL, FLOOR_Y));
+    ground_swap(smoke, mesh_create(smoke->window, NULL, FLOOR_Y, 0.0f));
 }
 
 /* ---- BY_HEIGHT over the anchor ---- */
@@ -1880,7 +2250,7 @@ static FaceStats face_stats(const float *opaque, const float *picture, float exp
 }
 
 static void check_by_height(SmokeWindow *smoke, BTBHGPUTexture *heightfield) {
-    ground_swap(smoke, mesh_create(smoke->window, hill.held, 0.0f));
+    ground_swap(smoke, mesh_create(smoke->window, hill.held, 0.0f, 0.0f));
     const BTBHGPUSceneHeightLift anchor = anchor_of(heightfield);
     const BTBHGPUSceneVolumes off = volumes_base(BTBH_GPU_SCENE_VOLUME_QUALITY_OFF);
     float *opaque = NULL;
@@ -1947,7 +2317,7 @@ static void check_by_height(SmokeWindow *smoke, BTBHGPUTexture *heightfield) {
     free(opaque);
     set_anchor(smoke, NULL);
     set_volumes(smoke, NULL);
-    ground_swap(smoke, mesh_create(smoke->window, NULL, FLOOR_Y));
+    ground_swap(smoke, mesh_create(smoke->window, NULL, FLOOR_Y, 0.0f));
 }
 
 /* ---- Refusals ---- */
@@ -2245,12 +2615,16 @@ int main(void) {
     terrain_fill(&ridge, ridge_height);
     terrain_fill(&hill, hill_height);
     terrain_fill(&flat, zero_height);
+    terrain_fill(&edge_x, edge_x_height);
+    terrain_fill(&edge_z, edge_z_height);
     SmokeWindow smoke = open_window(device, "BTBH volume churn smoke");
 
     check_identity(&smoke, device);
     check_refusals(&smoke);
     {
         BTBHGPUTexture *ridge_field = heightfield_create(smoke.window, &ridge);
+        check_off_map(&smoke, 0u);
+        check_off_map(&smoke, 1u);
         check_ridge_grid(&smoke, ridge_field, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, "LOW");
         check_ridge_grid(&smoke, ridge_field, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, "MEDIUM");
         check_ridge_churned(&smoke, ridge_field);

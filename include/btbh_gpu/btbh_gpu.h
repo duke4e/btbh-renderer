@@ -5005,7 +5005,9 @@ enum {
        bilinearly once a froxel (anchor_height plays no part). With a heightfield of world heights, bottom and top are
        heights over the ground: a slab that hugs the hills and sits on the valley floors. The texture and the noise are
        read as without the bit (at the point's own x, z and position; with ALONG_VIEW along the view, with ANCHOR_LIFT
-       on the anchor's surface). With BY_HEIGHT the density counts the height over the anchor a ray crosses. Taken with
+       on the anchor's surface). With BY_HEIGHT the density counts the height over the anchor a ray crosses. Off the
+       heightfield the lift carries its edge on (clamped) and is level there: past its last samples along x (or z) the
+       slope along it is 0, the level slab at the edge's height, not tilted by the edge texels' slopes. Taken with
        or without ALONG_VIEW, ANCHOR_LIFT and BY_HEIGHT. At QUALITY_ANALYTIC (ALONG_VIEW fields only) the slab is the
        plane tilted by the anchor's slopes at the field's read point; the IN_VOLUMES variants read it level there.
        Without an anchor set the field is the level slab, to the byte. */
@@ -5312,7 +5314,9 @@ BTBHGPUResult btbh_gpu_window_scene_set_volume_anchor(
    fields 4, flags 5, reserved16 6, reserved 8. */
 typedef struct BTBHGPUSceneVolumeChurn {
     /* Turns, finite. Octave k (0 the coarsest) turns its lattice (k + 1) times a turn, so the noise at phase n + x is the
-       noise at x for any whole n, and at a whole phase it is the noise without a churn, to the bit. The host moves it
+       noise at x for any whole n, and at a whole phase its lattice is the lattice without a churn, to the bit (the
+       frame, drawn by the churn variants, matches the frame without a churn to the byte with Vulkan; on Metal see
+       btbh_gpu_window_scene_set_volume_churn, Identity). The host moves it
        (its clock times a rate, about a quarter turn in the time its drift takes to cross a feature) and keeps it small:
        wrapping it at whole numbers (fract) changes nothing on screen, and past about 8,000 turns float's step is
        coarser than a 60 Hz frame's change. */
@@ -5329,7 +5333,8 @@ typedef struct BTBHGPUSceneVolumeChurn {
    call, for every scene present and prewarm, with or without volumes set. NULL clears it.
    - The churn: each lattice corner's value, today's a (the hash's low 24 bits, in -1..1) and the hash's top byte b,
      becomes a cos(theta_k) + b sin(theta_k), theta_k = 2 pi frac((k + 1) phase) for octave k; the sample points don't
-     move, so nothing slides. At a whole phase the turn is (1, 0), today's lattice to the bit. The noise's variance is
+     move, so nothing slides. At a whole phase the turn is (1, 0), today's lattice to the bit (the frame: Identity,
+     below). The noise's variance is
      the same at every phase (the contrast doesn't pulse). Against phase 0 the pattern correlates as cos(2 pi phase) at
      QUALITY_LOW (one octave): 0 at a quarter turn, its negative at a half; at MEDIUM and HIGH, whose finer octaves turn
      faster, -0.2 and -0.6 there. The values reach +-sqrt(2) mid-turn instead of +-1 (the mean unchanged): a
@@ -5346,9 +5351,14 @@ typedef struct BTBHGPUSceneVolumeChurn {
      production_volume_froxel_global_cap_anchor_churn.comp) or of the analytic pass
      (production_volume_analytic_anchor_churn.frag), which carry the anchor's search too. A whole phase still runs
      them, so a prewarm at phase 0 covers the frames after it. Inside them a field the churn doesn't name, a volume
-     without the bit and every medium at a whole phase take the turn (1, 0): today's values. Every other frame runs the
-     passes it ran before (the anchor variants with an ANCHOR_LIFT field and an anchor), to the byte. A present or
-     prewarm that would run a missing variant fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+     without the bit and every medium at a whole phase take the turn (1, 0): today's lattice values. Every other frame
+     runs the passes it ran before (the anchor variants with an ANCHOR_LIFT field and an anchor), to the byte. A
+     present or prewarm that would run a missing variant fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+   - Identity: a frame that runs the churn variants where nothing churns (a whole phase, a flat anchor at 0 under
+     ANCHOR_SLAB) is the frame without them to the byte where the shader compiler contracts the variant's arithmetic as
+     the base pass's: measured with Vulkan (SPIR-V, an RTX 3070 Ti). The metallibs are compiled without
+     -fno-fast-math, so on Metal it is unverified: there such a frame may differ from the base pass's in the last
+     bits.
    - Every view takes the one phase.
    - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the churn it had: a NULL window, a phase that isn't finite, a bit
      of fields above 1, flags, reserved16 or a reserved word not 0. report may be NULL; otherwise only its result and
