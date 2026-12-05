@@ -6,6 +6,154 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.32.0: distortion sources on the height lift
+
+On `feature/0.32.0-distortion-lift` (from `release/0.30.0`, `d6e88048`), asked for by Be The Bullet Hell v2 on
+2026-12-05 from its terrain audit (the owner: "everything gets tried on uneven terrain"): a `FLAT` distortion source can
+lie on the ground's heightfield instead of a level plane. v2's stomp ring sits level at its middle's ground + 0.15, so
+on a 0.3 slope its band is more than a cell off the street at the far side and parts from the dust and the shock ring
+it belongs to. New: one function, one source flag bit and one `HAS_` macro; no struct changed. Shaders: 131 (one new,
+`production_distortion_lift.vert`). A frame without the flag draws byte for byte as before, and the 393 existing shader
+files compile to the parent's bytes. Design and decisions: RFC 0018, "Phase 2: sources on the height lift".
+
+#### Added
+
+- **`btbh_gpu_window_scene_set_distortion_lift(window, const BTBHGPUSceneHeightLift *lift, report)`**: the window's
+  distortion lift, RFC 0012's lift as a lifted batch takes it (give the street tiles' own). Copied; the heightfield
+  borrowed (destroying it clears the lift); NULL or a NULL heightfield clears it; kept until the next call, for every
+  present and prewarm. Refused, keeping the lift it had, as `btbh_gpu_window_scene_set_volume_anchor` refuses: a NULL
+  window, a texture that isn't a heightfield or is another window's, and what the lift's own checks refuse
+  (`KEEP_NORMALS` is taken and changes nothing). The distortion's own setting: the volume anchor is apart.
+- **`BTBH_GPU_SCENE_DISTORTION_LIFT`** (`BTBHGPUSceneDistortionSource.flags` bit 1, 2; with `FLAT` only): each point of
+  the shape is drawn at the lift's surface under it plus the shape's own height, so `position[1]` (and a strip's
+  `end[1]`) is the height over the surface. Without a lift set the source draws as without the flag, to the byte.
+- **`BTBH_GPU_SCENE_HAS_DISTORTION_LIFT`.**
+- **How a lifted source is drawn,** each frame:
+  - **The survey** (CPU): the heightfield's samples a bilinear read takes under the shape's x-z footprint, one to spare
+    each way, up to 4,096 (past that, as uneven ground between the heightfield's lowest and highest).
+  - **Level ground** (those samples' halves all equal): as without the flag, raised by the lift there. A flat lift at 0
+    draws the unflagged frame to the byte; level ground costs nothing more.
+  - **Uneven ground:** `production_distortion_lift.vert` with the unchanged `production_distortion.frag`: a grid of
+    16 x 16 cells over the source's quad (1,536 vertices instead of 6), each vertex raised by the lift at its own x and
+    z (one bilinear read). The profile stays in the shape's plane coordinates, and a PUSH source's outward direction
+    comes from their screen derivatives, which follow the surface. A strip follows it the same way, its own rise kept.
+    The lift rides in the source block's reserved words; the heightfield is the vertex stage's one sampler.
+  - **Its bounds** (the views' frustums and halves) are raised and widened by the lowest and highest lift under it.
+  - **Its fold clamp** takes the lifted surface's projection, slope included, at about 30 points where the shape is
+    steep (a ring's band, a disc, a strip), so the band never folds.
+  - FSR 3's reactive mask, the split line's fade, the sum's clamp, the report and the debug view are unchanged: lifted
+    sources draw into the same field.
+  - A frame that draws a source on uneven ground needs `production_distortion_lift.vert` beside the post vertex shader;
+    a prewarm with `BTBH_GPU_SCENE_POST_DISTORTION` while a lift is set makes its pipeline. Either fails naming the file
+    when it is missing; frames whose lifted sources all lie on level ground don't need it.
+- **The CPU reference** (`btbh_gpu_distortion.h`): `btbh_distortion_lift_of`, `_lift_at`, `_footprint`,
+  `_lift_survey`, `_lift_place`, `_lift_scales`, `_lift_clamp_points`, `btbh_distortion_pack_lifted`, and for the tests
+  `btbh_distortion_lift_local_at` and `_lift_field_at` (each texel's ray met with the lift's own bilinear surface).
+- **`btbh_gpu_distortion_lift_smoke`** (and its `_runs_verify` run), in `check.ps1` and `check.sh` with the GPU smokes.
+
+#### Changed
+
+- **`btbh_gpu_window_scene_set_distortion`** takes flag bit 1 (refused as unknown before) and refuses `LIFT` without
+  `FLAT`. `btbh_gpu_distortion_test`'s unknown-flag case moves from bit 1 to bit 2.
+- **`btbh_gpu_texture_destroy`** of the distortion lift's heightfield clears the lift.
+- Internal: the distortion's pipeline maker takes a vertex sampler count; the source pass takes the window (for the
+  lift); the runtime keeps a second record array (the sources on uneven ground) and the lifted pipeline.
+
+#### Decisions where the ask left room (RFC 0018, phase 2's "Design")
+
+1. **The lift through a setter of its own,** mirroring the volume anchor: explicit and additive, no struct grows (the
+   source's 4 reserved bytes can't hold a pointer; the call has no frame struct), and no coupling to the volumes'
+   anchor, which a host sets and clears with its fog.
+2. **Bit 1 of the source's flags,** free since 0.18.0.
+3. **A new vertex shader file used only by lifted sources on uneven ground**, a 16 x 16 grid; level ground takes the
+   plain quad raised on the CPU, which also makes a flat lift exact.
+4. **No lift: drawn as without the flag** (not refused): the lift is a window setting a host may set after its sources,
+   and refusing the present would drop a frame for an effect. `LIFT` without `FLAT` is refused.
+5. **The fold clamp on the surface:** it never folds, and a ring weakens where the ground falls away from the camera
+   about as steeply as the camera looks down (to nothing seen edge-on, as a flat shape's does). The plane's clamp would
+   keep the strength and fold there (the CPU test shows it).
+
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 83/83** (the new `btbh_gpu_distortion_lift_smoke` and its `_runs_verify` run; 131 shaders, SPIR-V and
+  MSL present; the headers alone as C11 and C++17).
+- **The lift smoke** (320 x 180):
+  - **On the surface:** each case's field against the CPU's lifted shape (peak, largest error, texels past 5 % of the
+    peak + 0.05 px of those covered): a ring on the rise 4.27 px, 0.034, 0 of 1,406; over the ridge 2.06, 0.172, 1 of
+    836; with chroma 2.96, 0.216, 2 of 1,051; past the clamp 3.33, 0.195, 0 of 913; a disc's haze 2.90, 0.004, 0 of
+    720; a level strip 1.80, 0.197, 1 of 729; a rising strip 1.17, 0.138, 2 of 593; a lifted ring and a facing disc
+    5.99, 0.380, 1 of 1,501. Every frame against the undisplaced one resampled by the CPU's field: 0 pixels past 4
+    levels (largest 1).
+  - **Negative controls:** the same rings level at their middle's ground plus 0.15 (v2's way) and level at 0.15 are off
+    at 85-91 % of their covered texels (ring on the rise 1,315 of 1,557 and 1,405 of 1,646; over the ridge 943 of
+    1,105 and 1,035 of 1,197; the strip 777 of 885 and 770 of 860).
+  - **Level ground:** `LIFT` on a flat lift at 0, and raised by 0.5, against the unflagged ring (0.5 higher): 0 pixels
+    and the field byte for byte. On the grid over level ground (`bump`): the field within 0.0031 px of the plane's quad
+    (1,022 of 1,144 texels differ in their last bits), 8 pixels by 1 level.
+  - **No lift:** `LIFT` with no lift, a lift without a heightfield, a cleared lift, a destroyed heightfield: 0 px each
+    against the unflagged sources; `LIFT` without the post flag: 0 px against the frame without sources.
+  - **Bounds:** on the plateau 30 up the lifted ring is drawn (4,165 px changed) where the unflagged one is culled; at
+    the street the lifted ring is culled (0 px) where the unflagged one is drawn.
+  - **Views:** a split frame with a lifted ring across the line against the whole frame: 0 levels beyond 9.5 px of the
+    line. **FSR 3:** the reactive mask against min(1, |d| / 6) x 0.8: largest 0 levels, 1,416 px marked.
+  - **Prewarm:** with a lift set, the first frames with a lifted source on uneven ground made nothing; without, 3
+    things (the lifted vertex shader, the fragment shader's module, the pipeline), all a prewarm makes.
+  - The refusals; a missing `production_distortion_lift.vert` fails a frame on the rise and a prewarm with a lift,
+    naming it, while unflagged and level-ground frames draw. **Runs verified:** 34 run draws, 0 mismatches.
+- **The distortion test:** the lifted clamp on ground falling away from a 45 degree camera: lowest determinant 0.209
+  over the three shapes at chroma 0 and 0.6; the plane's clamp on the same ground folds in every case (at most
+  -0.028).
+- **Identity** against the parent's build (`d6e88048`, built here before the change), 25 image-dumping smokes in three
+  modes (plain, `BTBH_GPU_SCENE_RUNS=verify`, `BTBH_SMOKE_DISTORTION=1`), 1,107 images each: 1,105 are 0 px
+  different. The other two, the SSR half smoke's FSR 3 frames (`fsr3-pan-half`, `fsr3-still-half`), differ in every
+  mode and by 3,999 to 12,806 px between three runs of the same build (the reflections' and FSR 3's run-to-run
+  variance on NVIDIA, 0.22.0's Known); that smoke draws no distortion. After `check.ps1` rebuilt the final tree,
+  plain mode again: the same 1,105 at 0 px.
+- **Shader bytes:** all 393 files (SPIR-V, MSL, reflection) of the 130 existing shaders match the parent build's;
+  three files are new.
+- **`swift build`** (against this build's libraries): complete, no warnings.
+- Not run: macOS, Linux, a Steam Deck, v2 itself; no timed bench.
+
+#### Known
+
+- **The grid is linear across each triangle:** a band follows a crest that is sharper than a cell (a 16th of the
+  source's quad) by cutting its corner, as a lifted mesh that coarse would. v2's field (a sample a cell, nearly planar
+  cells) is finer than the grid for rings up to 16 cells across.
+- **No depth test,** as without the lift: where the ground hides part of a shape on screen (a ridge before a valley),
+  every layer draws.
+- **On ground falling away as steeply as the view** a ring is clamped weaker (Decisions, 5).
+- **The cost is estimated, not measured** (RFC 0018 phase 2, "Cost"): no timed bench was run.
+- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+
+#### For the Mac (only it can check)
+
+- **`production_distortion_lift.vert`'s metallib** (`tools/check.sh` builds and asks for it on Darwin): its MSL takes
+  the heightfield as `texture(0)` and `sampler(0)` and the block as `buffer(0)`; generated and read here, never compiled
+  to a metallib. If it fails, a frame with a lifted source on uneven ground fails naming it (level ground and unflagged
+  sources don't need it): say so to the renderer.
+- **`btbh_gpu_distortion_lift_smoke` on Metal** (Apple's filtering of the RGBA16F heightfield in the vertex stage; the
+  field's tolerances are 5 % of a case's peak and 0.05 px, 2 % of the texels allowed past them) and the distortion
+  test; the Swift suite.
+
+#### v2: to adopt it (ADOPT)
+
+- **Pin, bindings, shaders.** Regenerate the bindings: `btbh_gpu_window_scene_set_distortion_lift`,
+  `BTBH_GPU_SCENE_DISTORTION_LIFT` (2) and `BTBH_GPU_SCENE_HAS_DISTORTION_LIFT` are new; no struct changed. The shader
+  list from `CMakeLists.txt` gives the new `production_distortion_lift.vert` (and its metallib on the Mac).
+- **Set the lift** once a stage, when the heightfield is made and before the prewarm:
+  `btbh_gpu_window_scene_set_distortion_lift(window, &ground_lift, &report)` with the same `BTBHGPUSceneHeightLift` the
+  street tiles are drawn with. Clear it (NULL) or destroy the heightfield when the stage goes. The prewarm then makes
+  the lifted pipeline (with `BTBH_GPU_SCENE_POST_DISTORTION` in its post, as today).
+- **Flag the stomp rings** `BTBH_GPU_SCENE_DISTORTION_FLAT | BTBH_GPU_SCENE_DISTORTION_LIFT`, and give **`position[1]`
+  as the height over the street**: 0.15, not the middle's ground + 0.15. Radius, width, strength and chroma as today.
+- **The rest (defaults, RFC 0018 phase 2's "Decisions for v2"):** the desert's flat haze discs and a beam's strip on the
+  ground may take the flag the same way (their height over the ground in `position[1]`); facing sources (orbs, a fire's
+  haze) can't (refused) and keep their own heights. The clamp follows the surface; the grid is 16 cells.
+- **A/B:** a stomp on a 0.3 slope and on a hill's crest, with the flag and without: the band on the street at the far
+  side, with the dust and the shock ring; `BTBH_DEBUG_DISTORTION=1` shows the field. With an older renderer (no
+  `BTBH_GPU_SCENE_HAS_DISTORTION_LIFT`) keep today's level ring.
+
 ### 0.30.0: pose layers (RFC 0027)
 
 On `feature/0.30.0-pose-layers` (from master `0ff9583b`, v0.28.0, and RFC 0027's draft, `9066428e`), for Be The Bullet

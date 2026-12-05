@@ -362,7 +362,9 @@ typedef struct BTBHGPUSceneDistortionCompositeUniforms {
 
 /* RFC 0018: the source pass's vertex block (production_distortion.vert), 3,968 bytes: the view's matrix and its half's
    clip-space plane, then up to BTBH_DISTORTION_SOURCES_PER_DRAW records. Pushed whole (zeros past the draw's
-   sources), so no read of the block passes what was pushed. */
+   sources), so no read of the block passes what was pushed. (Since 0.32.0 production_distortion_lift.vert reads the
+   same block, the window's distortion lift in reserved: its world_to_uv, then its height scale and offset; 0 for the
+   plain one.) */
 typedef struct BTBHGPUSceneDistortionPassUniforms {
     float view_projection[16];
     float clip_plane[4];
@@ -1117,6 +1119,13 @@ struct BTBHGPUSceneRuntime {
     BTBHDistortionRecord distortion_records[BTBH_GPU_SCENE_MAX_VIEWS][BTBH_GPU_SCENE_MAX_DISTORTION_SOURCES];
     uint32_t distortion_record_counts[BTBH_GPU_SCENE_MAX_VIEWS];
     int distortion_debug_view;
+    /* RFC 0018 phase 2 (since 0.32.0): the lifted sources' pipeline (production_distortion_lift.vert with
+       production_distortion.frag), made by the first frame that draws a source on uneven ground (or a prewarm with
+       BTBH_GPU_SCENE_POST_DISTORTION while the window's distortion lift is set). Per frame: each view's records of the
+       sources on uneven ground (btbh_distortion_pack_lifted), drawn on the grid, and their count. */
+    SDL_GPUGraphicsPipeline *distortion_lift_pipeline;
+    BTBHDistortionRecord distortion_lift_records[BTBH_GPU_SCENE_MAX_VIEWS][BTBH_GPU_SCENE_MAX_DISTORTION_SOURCES];
+    uint32_t distortion_lift_record_counts[BTBH_GPU_SCENE_MAX_VIEWS];
     /* RFC 0019 (lit volumes, phase 1). */
     BTBHGPUSceneVolumeRuntime volumes;
 };
@@ -11564,6 +11573,10 @@ typedef struct BTBHGPUSceneFrameSetup {
        the cascades' debug views): a prewarm makes what they need. The present keeps it only when the frame draws a
        source. */
     bool distortion_active;
+    /* RFC 0018 phase 2 (since 0.32.0): with distortion_active, the lifted sources' pipeline is needed. Set by
+       btbh_gpu_scene_prepare_frame where the window's distortion lift is set (a prewarm makes it); the present keeps it
+       only when the frame draws a source on uneven ground (on the grid). */
+    bool distortion_lift_active;
     /* RFC 0020 (since 0.18.0): the window's cover (NULL: none) and its block (btbh_cover_pack, BTBH_DEBUG_COVER read
        once a present), the same for every pass and view of the frame. */
     const BTBHGPUSceneCover *cover;
@@ -13803,6 +13816,7 @@ static bool btbh_gpu_scene_prepare_frame(
         (post->flags & BTBH_GPU_SCENE_POST_DISTORTION) != 0u &&
         output_width == 0u &&
         !radiance_cascades_debug_output;
+    setup->distortion_lift_active = setup->distortion_active && window->distortion_lift.heightfield != NULL;
     setup->cover = window->cover_set ? &window->cover : NULL;
     /* RFC 0019: the window's volumes, at a quality the device can draw. */
     setup->volumes_active =
@@ -14494,6 +14508,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
 static bool btbh_gpu_scene_create_distortion_pipeline(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
+    uint32_t vertex_sampler_count,
     uint32_t vertex_uniform_count,
     const char *fragment_shader_path,
     uint32_t fragment_sampler_count,
@@ -14508,7 +14523,7 @@ static bool btbh_gpu_scene_create_distortion_pipeline(
     const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
     const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
     SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(device, vertex_shader_path, entrypoint, format,
-        SDL_GPU_SHADERSTAGE_VERTEX, 0u, 0u, vertex_uniform_count, report);
+        SDL_GPU_SHADERSTAGE_VERTEX, 0u, vertex_sampler_count, vertex_uniform_count, report);
     if (vertex_shader == NULL) {
         return false;
     }
@@ -14588,18 +14603,19 @@ static bool btbh_gpu_scene_ensure_distortion(
     char filename[128];
     char vertex_path[BTBH_GPU_SCENE_PATH_CAPACITY];
     char fragment_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    /* The field's target for the source pass: additive on all four channels. */
+    SDL_GPUColorTargetDescription field_target;
+    SDL_zero(field_target);
+    field_target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    field_target.blend_state.enable_blend = true;
+    field_target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    field_target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    field_target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    field_target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    field_target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    field_target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    field_target.blend_state.color_write_mask = 0x0fu;
     if (runtime->distortion_source_pipeline == NULL) {
-        SDL_GPUColorTargetDescription target;
-        SDL_zero(target);
-        target.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-        target.blend_state.enable_blend = true;
-        target.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-        target.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-        target.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        target.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        target.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        target.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        target.blend_state.color_write_mask = 0x0fu;
         char vertex_name[128];
         (void)snprintf(vertex_name, sizeof(vertex_name), "production_distortion.vert.%s", extension);
         (void)snprintf(filename, sizeof(filename), "production_distortion.frag.%s", extension);
@@ -14608,8 +14624,25 @@ static bool btbh_gpu_scene_ensure_distortion(
             btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "The distortion's shader path is too long");
             return false;
         }
-        if (!btbh_gpu_scene_create_distortion_pipeline(window, vertex_path, 1u, fragment_path, 0u, 0u, shader_format,
-                &target, 1u, &runtime->distortion_source_pipeline, report)) {
+        if (!btbh_gpu_scene_create_distortion_pipeline(window, vertex_path, 0u, 1u, fragment_path, 0u, 0u,
+                shader_format, &field_target, 1u, &runtime->distortion_source_pipeline, report)) {
+            return false;
+        }
+    }
+    /* RFC 0018 phase 2 (since 0.32.0): the lifted sources' pipeline, production_distortion_lift.vert beside the post
+       vertex shader (its one sampler: the heightfield) with the source pass's fragment shader, where a frame draws a
+       source on uneven ground or a prewarm finds the window's distortion lift set. */
+    if (setup->distortion_lift_active && runtime->distortion_lift_pipeline == NULL) {
+        char vertex_name[128];
+        (void)snprintf(vertex_name, sizeof(vertex_name), "production_distortion_lift.vert.%s", extension);
+        (void)snprintf(filename, sizeof(filename), "production_distortion.frag.%s", extension);
+        if (!btbh_gpu_scene_sibling_path(post_vertex_shader_path, vertex_name, vertex_path) ||
+            !btbh_gpu_scene_sibling_path(post_fragment_shader_path, filename, fragment_path)) {
+            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "The distortion's shader path is too long");
+            return false;
+        }
+        if (!btbh_gpu_scene_create_distortion_pipeline(window, vertex_path, 1u, 1u, fragment_path, 0u, 0u,
+                shader_format, &field_target, 1u, &runtime->distortion_lift_pipeline, report)) {
             return false;
         }
     }
@@ -14655,9 +14688,9 @@ static bool btbh_gpu_scene_ensure_distortion(
             btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "The distortion's shader path is too long");
             return false;
         }
-        if (!btbh_gpu_scene_create_distortion_pipeline(window, composite_vertex_path, views ? 1u : 0u, fragment_path,
-                4u, 1u, shader_format, targets, reactive ? 2u : 1u, &runtime->distortion_composite_pipelines[form],
-                report)) {
+        if (!btbh_gpu_scene_create_distortion_pipeline(window, composite_vertex_path, 0u, views ? 1u : 0u,
+                fragment_path, 4u, 1u, shader_format, targets, reactive ? 2u : 1u,
+                &runtime->distortion_composite_pipelines[form], report)) {
             return false;
         }
     }
@@ -14686,12 +14719,44 @@ static uint32_t btbh_gpu_scene_pack_distortion(
             render_height, clip_planes[view], uv_plane);
     }
     SDL_zeroa(runtime->distortion_record_counts);
+    SDL_zeroa(runtime->distortion_lift_record_counts);
+    /* RFC 0018 phase 2 (since 0.32.0): the window's distortion lift, where set. Each source with
+       BTBH_GPU_SCENE_DISTORTION_LIFT is surveyed once (btbh_distortion_lift_survey): on level ground it is packed as
+       without the flag, raised by the lift there; on uneven ground into the lifted records, drawn on the grid. A source
+       without the flag (or without a lift) is packed as before, to the bit. */
+    const BTBHGPUTexture *heightfield = window->distortion_lift.heightfield;
+    BTBHDistortionLift lift;
+    SDL_zero(lift);
+    if (heightfield != NULL) {
+        btbh_distortion_lift_of(&window->distortion_lift, heightfield->heights, heightfield->width,
+            heightfield->height, heightfield->height_low, heightfield->height_high, &lift);
+    }
     for (uint32_t index = 0u; index < window->distortion_source_count; ++index) {
+        const BTBHGPUSceneDistortionSource *source = &window->distortion_sources[index];
+        BTBHDistortionSurvey survey;
+        btbh_distortion_lift_survey(source, heightfield != NULL ? &lift : NULL, &survey);
+        BTBHGPUSceneDistortionSource placed;
+        if (survey.form == BTBH_DISTORTION_LIFT_LEVEL) {
+            placed = *source;
+            btbh_distortion_lift_place(&placed, &survey);
+            source = &placed;
+        }
         bool any = false;
         for (uint32_t view = 0u; view < view_count; ++view) {
+            if (survey.form == BTBH_DISTORTION_LIFT_UNEVEN) {
+                BTBHDistortionRecord *record =
+                    &runtime->distortion_lift_records[view][runtime->distortion_lift_record_counts[view]];
+                if (btbh_distortion_pack_lifted(source, &lift, &survey, views[view].view_projection,
+                        clip_planes[view], views[view].view->right, views[view].view->up, render_width,
+                        render_height, window->distortion_time, record)) {
+                    runtime->distortion_lift_record_counts[view] += 1u;
+                    any = true;
+                }
+                continue;
+            }
             BTBHDistortionRecord *record =
                 &runtime->distortion_records[view][runtime->distortion_record_counts[view]];
-            if (btbh_distortion_pack(&window->distortion_sources[index], views[view].view_projection,
+            if (btbh_distortion_pack(source, views[view].view_projection,
                     clip_planes[view], views[view].view->right, views[view].view->up, render_width, render_height,
                     window->distortion_time, record)) {
                 runtime->distortion_record_counts[view] += 1u;
@@ -14703,10 +14768,21 @@ static uint32_t btbh_gpu_scene_pack_distortion(
     return drawn;
 }
 
+/* RFC 0018 phase 2 (since 0.32.0): the records the frame draws on the grid, in every view. */
+static uint32_t btbh_gpu_scene_distortion_lift_records(const BTBHGPUSceneRuntime *runtime, uint32_t view_count) {
+    uint32_t count = 0u;
+    for (uint32_t view = 0u; view < view_count; ++view) {
+        count += runtime->distortion_lift_record_counts[view];
+    }
+    return count;
+}
+
 /* RFC 0018: the source pass, one render pass that clears the field and draws each view's records, a draw per
-   BTBH_DISTORTION_SOURCES_PER_DRAW of them, clipped to its half. False when the pass could not begin. */
+   BTBH_DISTORTION_SOURCES_PER_DRAW of them, clipped to its half; then (since 0.32.0) each view's lifted records on the
+   grid, with the window's distortion lift. False when the pass could not begin. */
 static bool btbh_gpu_scene_encode_distortion_sources(
     SDL_GPUCommandBuffer *command,
+    const BTBHGPUWindow *window,
     BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneViewFrame *views,
     uint32_t view_count
@@ -14734,6 +14810,38 @@ static bool btbh_gpu_scene_encode_distortion_sources(
                 sizeof(BTBHDistortionRecord) * draw_count);
             SDL_PushGPUVertexUniformData(command, 0u, &block, (uint32_t)sizeof(block));
             SDL_DrawGPUPrimitives(pass, 6u, draw_count, 0u, 0u);
+        }
+    }
+    /* RFC 0018 phase 2 (since 0.32.0): the sources on uneven ground, a grid of BTBH_DISTORTION_LIFT_GRID cells each
+       way a source (six vertices a cell), the heightfield the vertex stage's sampler, the lift in the block's reserved
+       words (production_distortion_lift.vert's distortion_lift: the mapping, then the height scale and offset). */
+    const BTBHGPUTexture *heightfield = window->distortion_lift.heightfield;
+    bool lift_bound = false;
+    for (uint32_t view = 0u; view < view_count && heightfield != NULL; ++view) {
+        const uint32_t count = runtime->distortion_lift_record_counts[view];
+        for (uint32_t first = 0u; first < count; first += BTBH_DISTORTION_SOURCES_PER_DRAW) {
+            if (!lift_bound) {
+                SDL_BindGPUGraphicsPipeline(pass, runtime->distortion_lift_pipeline);
+                SDL_GPUTextureSamplerBinding field_binding;
+                SDL_zero(field_binding);
+                field_binding.texture = heightfield->texture;
+                field_binding.sampler = heightfield->sampler;
+                SDL_BindGPUVertexSamplers(pass, 0u, &field_binding, 1u);
+                lift_bound = true;
+            }
+            const uint32_t draw_count = SDL_min(count - first, BTBH_DISTORTION_SOURCES_PER_DRAW);
+            SDL_zero(block);
+            (void)memcpy(block.view_projection, views[view].view_projection, sizeof(block.view_projection));
+            (void)memcpy(block.clip_plane, views[view].clip_plane, sizeof(block.clip_plane));
+            (void)memcpy(block.reserved, window->distortion_lift.world_to_uv, 4u * sizeof(float));
+            block.reserved[4] =
+                window->distortion_lift.height_scale == 0.0f ? 1.0f : window->distortion_lift.height_scale;
+            block.reserved[5] = window->distortion_lift.height_offset;
+            (void)memcpy(block.sources, &runtime->distortion_lift_records[view][first],
+                sizeof(BTBHDistortionRecord) * draw_count);
+            SDL_PushGPUVertexUniformData(command, 0u, &block, (uint32_t)sizeof(block));
+            SDL_DrawGPUPrimitives(pass, 6u * BTBH_DISTORTION_LIFT_GRID * BTBH_DISTORTION_LIFT_GRID, draw_count, 0u,
+                0u);
         }
     }
     SDL_EndGPURenderPass(pass);
@@ -18449,6 +18557,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             : 0u;
         setup.distortion_active = distortion_drawn > 0u;
     }
+    /* (Since 0.32.0: the lifted sources' pipeline only where a source is drawn on the grid.) */
+    setup.distortion_lift_active =
+        setup.distortion_active && btbh_gpu_scene_distortion_lift_records(runtime, view_count) > 0u;
     const bool distortion_active = setup.distortion_active;
 
     uint32_t *bone_offsets = NULL;
@@ -21439,7 +21550,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         /* RFC 0018: the sources into the offset field, which the composite then reads (a frame with sources runs the
            composite, whatever fog, bloom and the vignette say). */
         fullscreen_ok = btbh_gpu_cost_step(&command, BTBH_GPU_COST_STEP_DISTORTION, NULL) &&
-            btbh_gpu_scene_encode_distortion_sources(command, runtime, view_frames, view_count);
+            btbh_gpu_scene_encode_distortion_sources(command, window, runtime, view_frames, view_count);
         report->distortion_sources_drawn = fullscreen_ok ? (uint8_t)SDL_min(distortion_drawn, 255u) : 0u;
         if (runtime->distortion_debug_view == 0) {
             const char *debug = SDL_getenv("BTBH_DEBUG_DISTORTION");
@@ -23308,6 +23419,48 @@ void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPU
     if (window->volume_anchor.heightfield == texture) {
         SDL_zero(window->volume_anchor);
     }
+    /* (Since 0.32.0, RFC 0018 phase 2: and the distortion lift's clears that.) */
+    if (window->distortion_lift.heightfield == texture) {
+        SDL_zero(window->distortion_lift);
+    }
+}
+
+/* RFC 0018 phase 2 (the distortion lift, since 0.32.0): btbh_gpu.h. The checks are the volume anchor's. */
+BTBHGPUResult btbh_gpu_window_scene_set_distortion_lift(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneHeightLift *lift,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = NULL;
+    if (window == NULL) {
+        problem = "the window is NULL";
+    } else if (lift != NULL) {
+        problem = btbh_gpu_height_lift_problem(lift);
+        if (problem == NULL && lift->heightfield != NULL) {
+            if (!btbh_gpu_scene_texture_usable(window, lift->heightfield)) {
+                problem = "heightfield belongs to another window or was destroyed";
+            } else if (!btbh_gpu_texture_is_heightfield(lift->heightfield)) {
+                problem = "heightfield isn't one (btbh_gpu_window_heightfield_create)";
+            }
+        }
+    }
+    if (problem != NULL) {
+        if (report != NULL) {
+            report->result = BTBH_GPU_INVALID_ARGUMENT;
+            (void)snprintf(report->message, sizeof(report->message), "Distortion lift: %s", problem);
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (lift == NULL || lift->heightfield == NULL) {
+        SDL_zero(window->distortion_lift);
+    } else {
+        window->distortion_lift = *lift;
+    }
+    if (report != NULL) {
+        report->result = BTBH_GPU_OK;
+        report->message[0] = '\0';
+    }
+    return BTBH_GPU_OK;
 }
 
 void btbh_gpu_window_scene_volume_textures(
@@ -25224,6 +25377,9 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
         }
         if (window->scene_runtime->distortion_source_pipeline != NULL) {
             SDL_ReleaseGPUGraphicsPipeline(device, window->scene_runtime->distortion_source_pipeline);
+        }
+        if (window->scene_runtime->distortion_lift_pipeline != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(device, window->scene_runtime->distortion_lift_pipeline);
         }
         btbh_gpu_scene_release_pipeline_array(
             device,

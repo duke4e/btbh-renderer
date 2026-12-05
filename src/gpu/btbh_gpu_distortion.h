@@ -2,11 +2,13 @@
 #define BTBH_GPU_DISTORTION_H
 
 /* Screen-space distortion on the CPU (RFC 0018, since 0.18.0): the reference the shaders (production_distortion.hlsli,
-   production_distortion.vert and .frag, production_hdr_composite.frag's BTBH_DISTORTION blocks) follow, used by the
-   renderer (a setter's checks, each view's culling, the clamps, the records the source pass draws) and by the tests
-   (the field and the composite against the GPU's). Header only, no SDL. */
+   production_distortion.vert and .frag, production_hdr_composite.frag's BTBH_DISTORTION blocks; since 0.32.0
+   production_distortion_lift.vert) follow, used by the renderer (a setter's checks, each view's culling, the clamps,
+   the records the source pass draws, the survey of a lifted source's ground) and by the tests (the field and the
+   composite against the GPU's). Header only, no SDL. */
 
 #include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_height_lift.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -14,6 +16,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+/* The BTBHGPUSceneDistortionSource.flags bits the renderer knows (BTBH_GPU_SCENE_DISTORTION_LIFT since 0.32.0). */
+#define BTBH_DISTORTION_KNOWN_FLAGS \
+    ((uint32_t)BTBH_GPU_SCENE_DISTORTION_FLAT | (uint32_t)BTBH_GPU_SCENE_DISTORTION_LIFT)
 
 /* strength is in pixels of a frame this many lines high. */
 #define BTBH_DISTORTION_REFERENCE_LINES 1080.0f
@@ -107,8 +113,11 @@ static inline bool btbh_distortion_source_check(
         problem = "shape is unknown";
     } else if (source->mode >= (uint32_t)BTBH_GPU_SCENE_DISTORTION_MODE_COUNT) {
         problem = "mode is unknown";
-    } else if ((source->flags & ~(uint32_t)BTBH_GPU_SCENE_DISTORTION_FLAT) != 0u) {
+    } else if ((source->flags & ~BTBH_DISTORTION_KNOWN_FLAGS) != 0u) {
         problem = "flags has an unknown bit";
+    } else if ((source->flags & (uint32_t)BTBH_GPU_SCENE_DISTORTION_LIFT) != 0u &&
+               (source->flags & (uint32_t)BTBH_GPU_SCENE_DISTORTION_FLAT) == 0u) {
+        problem = "flags has LIFT without FLAT (a facing shape doesn't lie on the ground)";
     } else if (source->reserved != 0u) {
         problem = "reserved is not 0";
     } else if (source->radius < 0.0f) {
@@ -733,6 +742,564 @@ static inline void btbh_distortion_view_clamp(const float uv_plane[4], float inv
         uv[0] += push * (nx / scale) * inverse_width;
         uv[1] += push * (ny / scale) * inverse_height;
     }
+}
+
+/* ---- Sources on the height lift (RFC 0018 phase 2, since 0.32.0) ---- */
+
+/* A source with BTBH_GPU_SCENE_DISTORTION_LIFT on uneven ground is drawn as a grid of this many cells each way over its
+   quad (production_distortion_lift.vert's DISTORTION_LIFT_GRID), each vertex lifted at its own x and z. */
+#define BTBH_DISTORTION_LIFT_GRID 16u
+/* The most heightfield samples the survey of one source reads (btbh_distortion_lift_survey); past it the source is
+   drawn on the grid, bounded by the heightfield's lowest and highest sample. */
+#define BTBH_DISTORTION_LIFT_SURVEY_LIMIT 4096u
+/* The most points of a shape where the fold clamp of a source on the grid takes the lifted surface's projection
+   (btbh_distortion_lift_clamp_points). */
+#define BTBH_DISTORTION_LIFT_CLAMP_POINTS 33u
+
+/* The window's distortion lift as the CPU reads it (btbh_distortion_lift_of): a BTBHGPUSceneHeightLift whose checks
+   passed, with a heightfield, and that heightfield's CPU heights (width x height, row by row along u) and its lowest
+   and highest sample as the GPU holds them (halves: BTBHGPUTexture's height_low and height_high). */
+typedef struct BTBHDistortionLift {
+    const float *heights;
+    uint32_t width;
+    uint32_t height;
+    float world_to_uv[4];
+    float scale;          /* height_scale, 0 taken as 1 */
+    float offset;         /* height_offset */
+    float sample_low;
+    float sample_high;
+} BTBHDistortionLift;
+
+static inline void btbh_distortion_lift_of(
+    const BTBHGPUSceneHeightLift *lift,
+    const float *heights,
+    uint32_t width,
+    uint32_t height,
+    float sample_low,
+    float sample_high,
+    BTBHDistortionLift *out
+) {
+    out->heights = heights;
+    out->width = width;
+    out->height = height;
+    memcpy(out->world_to_uv, lift->world_to_uv, sizeof(out->world_to_uv));
+    out->scale = lift->height_scale == 0.0f ? 1.0f : lift->height_scale;
+    out->offset = lift->height_offset;
+    out->sample_low = sample_low;
+    out->sample_high = sample_high;
+}
+
+/* A height as the GPU holds it: rounded to a half. */
+static inline float btbh_distortion_lift_half(float value) {
+    return btbh_gpu_height_lift_from_half(btbh_gpu_height_lift_half(value));
+}
+
+/* The lift at a flat world (x, z): scale * h + offset, h read bilinearly with clamped edges (sample (i, j) at the texel
+   centre ((i + 0.5) / width, (j + 0.5) / height)) from the samples as the GPU holds them (`rounded`: halves) or as
+   given. production_distortion_lift.vert's read, without the GPU's fixed-point filter weights. */
+static inline float btbh_distortion_lift_at(const BTBHDistortionLift *lift, float x, float z, bool rounded) {
+    const float max_i = (float)(lift->width - 1u);
+    const float max_j = (float)(lift->height - 1u);
+    /* (Far off the field its edges carry on: clamped first, so that the floor of a huge coordinate stays in range.) */
+    const float sx = fminf(fmaxf((x * lift->world_to_uv[0] + lift->world_to_uv[2]) * (float)lift->width - 0.5f, -1.0f),
+        max_i + 1.0f);
+    const float sy = fminf(fmaxf((z * lift->world_to_uv[1] + lift->world_to_uv[3]) * (float)lift->height - 0.5f,
+        -1.0f), max_j + 1.0f);
+    const float fx = floorf(sx);
+    const float fy = floorf(sy);
+    const float tx = sx - fx;
+    const float ty = sy - fy;
+    const size_t i0 = (size_t)fminf(fmaxf(fx, 0.0f), max_i);
+    const size_t i1 = (size_t)fminf(fmaxf(fx + 1.0f, 0.0f), max_i);
+    const size_t j0 = (size_t)fminf(fmaxf(fy, 0.0f), max_j);
+    const size_t j1 = (size_t)fminf(fmaxf(fy + 1.0f, 0.0f), max_j);
+    float a = lift->heights[j0 * lift->width + i0];
+    float b = lift->heights[j0 * lift->width + i1];
+    float d = lift->heights[j1 * lift->width + i0];
+    float e = lift->heights[j1 * lift->width + i1];
+    if (rounded) {
+        a = btbh_distortion_lift_half(a);
+        b = btbh_distortion_lift_half(b);
+        d = btbh_distortion_lift_half(d);
+        e = btbh_distortion_lift_half(e);
+    }
+    const float top = a + (b - a) * tx;
+    const float bottom = d + (e - d) * tx;
+    return (top + (bottom - top) * ty) * lift->scale + lift->offset;
+}
+
+/* The x-z box where a source can displace: a ring's or a disc's square of radius (+ width / 2) about position, a
+   strip's box about its segment widened by its radius. box: x low, z low, x high, z high. */
+static inline void btbh_distortion_footprint(const BTBHGPUSceneDistortionSource *source, float box[4]) {
+    const float reach = source->shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING
+        ? source->radius + 0.5f * source->width
+        : source->radius;
+    float x0 = source->position[0];
+    float x1 = source->position[0];
+    float z0 = source->position[2];
+    float z1 = source->position[2];
+    if (source->shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP) {
+        x0 = fminf(x0, source->end[0]);
+        x1 = fmaxf(x1, source->end[0]);
+        z0 = fminf(z0, source->end[2]);
+        z1 = fmaxf(z1, source->end[2]);
+    }
+    box[0] = x0 - reach;
+    box[1] = z0 - reach;
+    box[2] = x1 + reach;
+    box[3] = z1 + reach;
+}
+
+/* How a source is drawn on the lift in a frame (btbh_distortion_lift_survey). */
+enum {
+    /* Without BTBH_GPU_SCENE_DISTORTION_LIFT, or without a lift: as without the flag. */
+    BTBH_DISTORTION_LIFT_NONE = 0,
+    /* Every sample under its footprint the same (level ground): as without the flag, raised by the lift there. */
+    BTBH_DISTORTION_LIFT_LEVEL = 1,
+    /* Uneven ground: on the grid (production_distortion_lift.vert, btbh_distortion_pack_lifted). */
+    BTBH_DISTORTION_LIFT_UNEVEN = 2
+};
+
+/* A source's survey: its form; the lift on its level ground (LEVEL); the lowest and highest lift under its footprint
+   (UNEVEN: the heightfield's lowest and highest past BTBH_DISTORTION_LIFT_SURVEY_LIMIT samples; LEVEL: level). */
+typedef struct BTBHDistortionSurvey {
+    uint32_t form;
+    float level;
+    float low;
+    float high;
+} BTBHDistortionSurvey;
+
+/* The samples a bilinear read takes over texture coordinates low..high along one axis of `count` samples: floor(s)
+   and the next for s = coordinate * count - 0.5, one more each way for the GPU's filter's rounding, clamped to the
+   field. */
+static inline void btbh_distortion_lift_span(float low, float high, uint32_t count, uint32_t *first, uint32_t *last) {
+    const float top = (float)(count - 1u);
+    const float a = floorf(fminf(fmaxf(low * (float)count - 0.5f, -4.0f), top + 4.0f)) - 1.0f;
+    const float b = floorf(fminf(fmaxf(high * (float)count - 0.5f, -4.0f), top + 4.0f)) + 2.0f;
+    *first = (uint32_t)fminf(fmaxf(a, 0.0f), top);
+    *last = (uint32_t)fminf(fmaxf(b, 0.0f), top);
+}
+
+/* A source's survey for a frame: NONE without the flag or without a lift (NULL); else the samples a bilinear read takes
+   under its footprint (btbh_distortion_footprint), up to BTBH_DISTORTION_LIFT_SURVEY_LIMIT of them, as halves: LEVEL
+   where they are all the same, UNEVEN otherwise (or past the limit). */
+static inline void btbh_distortion_lift_survey(
+    const BTBHGPUSceneDistortionSource *source,
+    const BTBHDistortionLift *lift,
+    BTBHDistortionSurvey *survey
+) {
+    memset(survey, 0, sizeof(*survey));
+    if (lift == NULL || (source->flags & (uint32_t)BTBH_GPU_SCENE_DISTORTION_LIFT) == 0u) {
+        return;
+    }
+    float box[4];
+    btbh_distortion_footprint(source, box);
+    const float u0 = box[0] * lift->world_to_uv[0] + lift->world_to_uv[2];
+    const float u1 = box[2] * lift->world_to_uv[0] + lift->world_to_uv[2];
+    const float v0 = box[1] * lift->world_to_uv[1] + lift->world_to_uv[3];
+    const float v1 = box[3] * lift->world_to_uv[1] + lift->world_to_uv[3];
+    uint32_t i0 = 0u;
+    uint32_t i1 = 0u;
+    uint32_t j0 = 0u;
+    uint32_t j1 = 0u;
+    btbh_distortion_lift_span(fminf(u0, u1), fmaxf(u0, u1), lift->width, &i0, &i1);
+    btbh_distortion_lift_span(fminf(v0, v1), fmaxf(v0, v1), lift->height, &j0, &j1);
+    float lowest = lift->sample_low;
+    float highest = lift->sample_high;
+    if ((uint64_t)(i1 - i0 + 1u) * (uint64_t)(j1 - j0 + 1u) <= (uint64_t)BTBH_DISTORTION_LIFT_SURVEY_LIMIT) {
+        float low = lift->heights[(size_t)j0 * lift->width + i0];
+        float high = low;
+        for (uint32_t j = j0; j <= j1; ++j) {
+            const float *row = &lift->heights[(size_t)j * lift->width];
+            for (uint32_t i = i0; i <= i1; ++i) {
+                low = fminf(low, row[i]);
+                high = fmaxf(high, row[i]);
+            }
+        }
+        /* (Rounding to halves keeps the order: every sample's half lies between these two.) */
+        lowest = btbh_distortion_lift_half(low);
+        highest = btbh_distortion_lift_half(high);
+        if (lowest == highest) {
+            survey->form = BTBH_DISTORTION_LIFT_LEVEL;
+            survey->level = lowest * lift->scale + lift->offset;
+            survey->low = survey->level;
+            survey->high = survey->level;
+            return;
+        }
+    }
+    const float a = lowest * lift->scale + lift->offset;
+    const float b = highest * lift->scale + lift->offset;
+    survey->form = BTBH_DISTORTION_LIFT_UNEVEN;
+    survey->low = fminf(a, b);
+    survey->high = fmaxf(a, b);
+}
+
+/* The source as it is drawn where its survey found level ground: position[1] (and a strip's end[1]) raised by the lift
+   there. Any other survey, or a lift of 0, leaves it as it is, to the bit. */
+static inline void btbh_distortion_lift_place(BTBHGPUSceneDistortionSource *source,
+    const BTBHDistortionSurvey *survey) {
+    if (survey->form != BTBH_DISTORTION_LIFT_LEVEL || survey->level == 0.0f) {
+        return;
+    }
+    source->position[1] += survey->level;
+    if (source->shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP) {
+        source->end[1] += survey->level;
+    }
+}
+
+/* The lifted surface's projection at a point of the shape's plane (btbh_distortion_plane_scales's a and b): the point
+   raised by the lift at its x and z, the plane's axes tilted by the lift's slope there (central differences across a
+   sample, the samples as given). False behind the camera. */
+static inline bool btbh_distortion_lift_scales(
+    const float m[16],
+    const BTBHDistortionLift *lift,
+    const float point[3],
+    const float axis_u[3],
+    const float axis_v[3],
+    uint32_t render_width,
+    uint32_t render_height,
+    float *a,
+    float *b
+) {
+    const float step_x = 0.5f / fabsf(lift->world_to_uv[0] * (float)lift->width);
+    const float step_z = 0.5f / fabsf(lift->world_to_uv[1] * (float)lift->height);
+    const float slope_x = (btbh_distortion_lift_at(lift, point[0] + step_x, point[2], false) -
+        btbh_distortion_lift_at(lift, point[0] - step_x, point[2], false)) / (2.0f * step_x);
+    const float slope_z = (btbh_distortion_lift_at(lift, point[0], point[2] + step_z, false) -
+        btbh_distortion_lift_at(lift, point[0], point[2] - step_z, false)) / (2.0f * step_z);
+    const float lifted[3] = {
+        point[0], point[1] + btbh_distortion_lift_at(lift, point[0], point[2], false), point[2],
+    };
+    const float tilted_u[3] = {
+        axis_u[0], axis_u[1] + slope_x * axis_u[0] + slope_z * axis_u[2], axis_u[2],
+    };
+    const float tilted_v[3] = {
+        axis_v[0], axis_v[1] + slope_x * axis_v[0] + slope_z * axis_v[2], axis_v[2],
+    };
+    return btbh_distortion_plane_scales(m, lifted, tilted_u, tilted_v, render_width, render_height, a, b);
+}
+
+/* The points of a shape's plane (local coordinates) where its profile is steep, so where a fold would begin: a ring's
+   band at radius -+ width / 4 (where it is steepest), a disc's centre and 0.45 and 0.9 of its radius, each in 16
+   directions; a strip's segment at 9 places, on it and 0.45 of its radius either side, and its caps 0.45 of its radius
+   past its ends. span: the record's (a strip's length). Returns the count, at most BTBH_DISTORTION_LIFT_CLAMP_POINTS.
+   (The lifted surface's slope varies over the shape, so the clamp takes it where it matters, not over the quad's
+   corners, which a ring or a disc doesn't reach.) */
+static inline uint32_t btbh_distortion_lift_clamp_points(const BTBHGPUSceneDistortionSource *source, float span,
+    float points[BTBH_DISTORTION_LIFT_CLAMP_POINTS][2]) {
+    uint32_t count = 0u;
+    if (source->shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP) {
+        const float across = 0.45f * source->radius;
+        for (int along = 0; along < 9; ++along) {
+            for (int side = -1; side <= 1; ++side) {
+                points[count][0] = span * (float)along / 8.0f;
+                points[count][1] = (float)side * across;
+                count += 1u;
+            }
+        }
+        points[count][0] = -across;
+        points[count][1] = 0.0f;
+        points[count + 1u][0] = span + across;
+        points[count + 1u][1] = 0.0f;
+        return count + 2u;
+    }
+    float radii[2];
+    if (source->shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING) {
+        radii[0] = fmaxf(source->radius - 0.25f * source->width, 0.0f);
+        radii[1] = source->radius + 0.25f * source->width;
+    } else {
+        radii[0] = 0.45f * source->radius;
+        radii[1] = 0.9f * source->radius;
+        points[count][0] = 0.0f;
+        points[count][1] = 0.0f;
+        count += 1u;
+    }
+    for (int direction = 0; direction < 16; ++direction) {
+        const float angle = (float)direction * (6.2831853f / 16.0f);
+        const float c = cosf(angle);
+        const float s = sinf(angle);
+        for (int which = 0; which < 2; ++which) {
+            points[count][0] = radii[which] * c;
+            points[count][1] = radii[which] * s;
+            count += 1u;
+        }
+    }
+    return count;
+}
+
+/* One source's record in one view where its survey found uneven ground (drawn on the grid), or false where it draws
+   nothing there: btbh_distortion_pack's, with its bounds lifted by the survey's lowest and highest lift and the fold
+   clamp from the lifted surface's projection where the shape is steep (btbh_distortion_lift_scales at
+   btbh_distortion_lift_clamp_points; its centre, lifted, behind the camera: not drawn). The record's origin stays the
+   source's position: the vertex shader lifts each vertex. */
+static inline bool btbh_distortion_pack_lifted(
+    const BTBHGPUSceneDistortionSource *source,
+    const BTBHDistortionLift *lift,
+    const BTBHDistortionSurvey *survey,
+    const float view_projection[16],
+    const float clip_plane[4],
+    const float right[3],
+    const float up[3],
+    uint32_t render_width,
+    uint32_t render_height,
+    double time_seconds,
+    BTBHDistortionRecord *record
+) {
+    memset(record, 0, sizeof(*record));
+    if (btbh_distortion_source_skipped(source)) {
+        return false;
+    }
+    float centre[3];
+    float bound = 0.0f;
+    btbh_distortion_bounds(source, centre, &bound);
+    const float lifted_centre[3] = {centre[0], centre[1] + 0.5f * (survey->low + survey->high), centre[2]};
+    const float lifted_bound = bound + 0.5f * (survey->high - survey->low);
+    if (!btbh_distortion_in_frustum(view_projection, lifted_centre, lifted_bound) ||
+        !btbh_distortion_in_half(view_projection, clip_plane, lifted_centre, lifted_bound)) {
+        return false;
+    }
+    btbh_distortion_axes(source, right, up, record->axis_u, record->axis_v, &record->span);
+    memcpy(record->origin, source->position, sizeof(record->origin));
+    record->radius = source->radius;
+    float strength = source->strength * (float)render_height / BTBH_DISTORTION_REFERENCE_LINES;
+    if (source->mode == (uint32_t)BTBH_GPU_SCENE_DISTORTION_PUSH) {
+        float scale_a = 0.0f;
+        float scale_b = 0.0f;
+        if (!btbh_distortion_lift_scales(view_projection, lift, centre, record->axis_u, record->axis_v, render_width,
+                render_height, &scale_a, &scale_b)) {
+            return false;   /* its centre behind the camera */
+        }
+        float points[BTBH_DISTORTION_LIFT_CLAMP_POINTS][2];
+        const uint32_t point_count = btbh_distortion_lift_clamp_points(source, record->span, points);
+        float thinnest = INFINITY;
+        float tangential = INFINITY;
+        for (uint32_t index = 0u; index < point_count; ++index) {
+            const float u = points[index][0];
+            const float v = points[index][1];
+            const float point[3] = {
+                source->position[0] + record->axis_u[0] * u + record->axis_v[0] * v,
+                source->position[1] + record->axis_u[1] * u + record->axis_v[1] * v,
+                source->position[2] + record->axis_u[2] * u + record->axis_v[2] * v,
+            };
+            float a = 0.0f;
+            float b = 0.0f;
+            if (!btbh_distortion_lift_scales(view_projection, lift, point, record->axis_u, record->axis_v,
+                    render_width, render_height, &a, &b)) {
+                continue;
+            }
+            thinnest = b < thinnest ? b : thinnest;
+            tangential = b * b / a < tangential ? b * b / a : tangential;
+        }
+        if (!(thinnest < INFINITY)) {
+            /* (Every point behind the camera: the centre's.) */
+            thinnest = scale_b;
+            tangential = scale_b * scale_b / scale_a;
+        }
+        float rise = 0.0f;
+        float fall = 0.0f;
+        float ratio = 0.0f;
+        btbh_distortion_profile_slopes(source, &rise, &fall, &ratio);
+        const float k = 1.0f + BTBH_DISTORTION_CHROMA_SPLIT * source->chroma;
+        if (strength > 0.0f) {
+            const float by_rise = thinnest / (k * rise);
+            const float by_ratio = tangential / (k * ratio);
+            const float limit = BTBH_DISTORTION_FOLD_MARGIN * (by_rise < by_ratio ? by_rise : by_ratio);
+            strength = strength > limit ? limit : strength;
+        } else {
+            const float limit = BTBH_DISTORTION_FOLD_MARGIN * thinnest / (k * fall);
+            strength = strength < -limit ? -limit : strength;
+        }
+    } else {
+        strength = fabsf(strength);
+        record->haze_scale = source->haze_scale > 0.0f ? source->haze_scale : 1.0f;
+        double drift = fmod(time_seconds * (double)source->haze_speed, BTBH_DISTORTION_HAZE_PERIOD);
+        if (drift < 0.0) {
+            drift += BTBH_DISTORTION_HAZE_PERIOD;
+        }
+        record->haze_drift = (float)drift;
+    }
+    record->strength = strength;
+    record->chroma = source->chroma;
+    record->kind = (float)(source->shape + 3u * source->mode);
+    return true;
+}
+
+/* A record's quad in its plane, as production_distortion.vert and _lift.vert lay it: low and high corners. */
+static inline void btbh_distortion_quad(const BTBHDistortionRecord *record, float low[2], float high[2]) {
+    const uint32_t shape = (uint32_t)(record->kind + 0.5f) % 3u;
+    const float extent = shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_RING
+        ? record->radius + 0.5f * record->span
+        : record->radius;
+    low[0] = -extent;
+    low[1] = -extent;
+    high[0] = (shape == (uint32_t)BTBH_GPU_SCENE_DISTORTION_STRIP ? record->span : 0.0f) + extent;
+    high[1] = extent;
+}
+
+/* How far a point of the ray (x, y, z) lies above a record's shape lifted by `lift` (the lift's own bilinear surface,
+   the samples as halves): its height less the plane's over its x and z less the lift there; its plane coordinates.
+   det: axis_u's and axis_v's x-z determinant. */
+static inline float btbh_distortion_lift_above(const BTBHDistortionRecord *record, const BTBHDistortionLift *lift,
+    float det, const float point[3], float local[2]) {
+    const float dx = point[0] - record->origin[0];
+    const float dz = point[2] - record->origin[2];
+    local[0] = (dx * record->axis_v[2] - record->axis_v[0] * dz) / det;
+    local[1] = (record->axis_u[0] * dz - dx * record->axis_u[2]) / det;
+    const float plane = record->origin[1] + record->axis_u[1] * local[0] + record->axis_v[1] * local[1];
+    return point[1] - plane - btbh_distortion_lift_at(lift, point[0], point[2], true);
+}
+
+/* (The tests' reference.) Where a pixel of the field (x, y as btbh_distortion_local_at) sees a record drawn on the
+   grid: the first point along its ray that passes under the shape lifted by `lift` (btbh_distortion_lift_above: the
+   lift's own bilinear surface, not the grid's triangles), found by 192 even steps over the heights the shape takes over
+   its quad (its plane's, plus the survey's lowest and highest lift) and 32 bisections; its local coordinates. False
+   when the ray runs level or upward, misses the quad's x-z box, or never passes under the shape. */
+static inline bool btbh_distortion_lift_local_at(
+    const BTBHDistortionRecord *record,
+    const BTBHDistortionLift *lift,
+    const BTBHDistortionSurvey *survey,
+    const float inverse_view_projection[16],
+    uint32_t field_width,
+    uint32_t field_height,
+    float x,
+    float y,
+    float local[2]
+) {
+    const float ndc_x = 2.0f * x / (float)field_width - 1.0f;
+    const float ndc_y = 1.0f - 2.0f * y / (float)field_height;
+    float points[2][3];
+    for (int which = 0; which < 2; ++which) {
+        const float depth = which == 0 ? 0.0f : 0.5f;
+        float h[4];
+        for (int row = 0; row < 4; ++row) {
+            h[row] = inverse_view_projection[0 * 4 + row] * ndc_x + inverse_view_projection[1 * 4 + row] * ndc_y +
+                inverse_view_projection[2 * 4 + row] * depth + inverse_view_projection[3 * 4 + row];
+        }
+        if (h[3] == 0.0f) {
+            return false;
+        }
+        points[which][0] = h[0] / h[3];
+        points[which][1] = h[1] / h[3];
+        points[which][2] = h[2] / h[3];
+    }
+    const float direction[3] = {
+        points[1][0] - points[0][0], points[1][1] - points[0][1], points[1][2] - points[0][2],
+    };
+    const float det = record->axis_u[0] * record->axis_v[2] - record->axis_v[0] * record->axis_u[2];
+    if (!(direction[1] < 0.0f) || fabsf(det) < 1.0e-12f) {
+        return false;
+    }
+    float low[2];
+    float high[2];
+    btbh_distortion_quad(record, low, high);
+    float box[4] = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    float plane_low = INFINITY;
+    float plane_high = -INFINITY;
+    for (int corner = 0; corner < 4; ++corner) {
+        const float u = (corner & 1) != 0 ? high[0] : low[0];
+        const float v = (corner & 2) != 0 ? high[1] : low[1];
+        const float p[3] = {
+            record->origin[0] + record->axis_u[0] * u + record->axis_v[0] * v,
+            record->origin[1] + record->axis_u[1] * u + record->axis_v[1] * v,
+            record->origin[2] + record->axis_u[2] * u + record->axis_v[2] * v,
+        };
+        box[0] = fminf(box[0], p[0]);
+        box[1] = fminf(box[1], p[2]);
+        box[2] = fmaxf(box[2], p[0]);
+        box[3] = fmaxf(box[3], p[2]);
+        plane_low = fminf(plane_low, p[1]);
+        plane_high = fmaxf(plane_high, p[1]);
+    }
+    const float top = plane_high + survey->high;
+    const float bottom = plane_low + survey->low;
+    const float margin = 1.0e-3f + 1.0e-4f * fmaxf(fabsf(top), fabsf(bottom));
+    float t_top = (top + margin - points[0][1]) / direction[1];
+    const float t_bottom = (bottom - margin - points[0][1]) / direction[1];
+    t_top = t_top > 0.0f ? t_top : 0.0f;
+    if (!(t_bottom > t_top)) {
+        return false;
+    }
+    const float ax = points[0][0] + direction[0] * t_top;
+    const float az = points[0][2] + direction[2] * t_top;
+    const float bx = points[0][0] + direction[0] * t_bottom;
+    const float bz = points[0][2] + direction[2] * t_bottom;
+    if (fmaxf(ax, bx) < box[0] || fminf(ax, bx) > box[2] || fmaxf(az, bz) < box[1] || fminf(az, bz) > box[3]) {
+        return false;
+    }
+    float t_above = t_top;
+    float t_under = -1.0f;
+    for (int step = 0; step <= 192; ++step) {
+        const float t = t_top + (t_bottom - t_top) * (float)step / 192.0f;
+        const float p[3] = {
+            points[0][0] + direction[0] * t, points[0][1] + direction[1] * t, points[0][2] + direction[2] * t,
+        };
+        float at[2];
+        if (btbh_distortion_lift_above(record, lift, det, p, at) <= 0.0f) {
+            t_under = t;
+            break;
+        }
+        t_above = t;
+    }
+    if (t_under < 0.0f) {
+        return false;
+    }
+    for (int step = 0; step < 32 && t_under > t_above; ++step) {
+        const float t = 0.5f * (t_above + t_under);
+        const float p[3] = {
+            points[0][0] + direction[0] * t, points[0][1] + direction[1] * t, points[0][2] + direction[2] * t,
+        };
+        float at[2];
+        if (btbh_distortion_lift_above(record, lift, det, p, at) > 0.0f) {
+            t_above = t;
+        } else {
+            t_under = t;
+        }
+    }
+    const float t = 0.5f * (t_above + t_under);
+    const float p[3] = {
+        points[0][0] + direction[0] * t, points[0][1] + direction[1] * t, points[0][2] + direction[2] * t,
+    };
+    (void)btbh_distortion_lift_above(record, lift, det, p, local);
+    return true;
+}
+
+/* (The tests' reference.) The field a record drawn on the grid writes at a field pixel, as btbh_distortion_field_at
+   with btbh_distortion_lift_local_at. */
+static inline void btbh_distortion_lift_field_at(
+    const BTBHDistortionRecord *record,
+    const BTBHDistortionLift *lift,
+    const BTBHDistortionSurvey *survey,
+    const float inverse_view_projection[16],
+    uint32_t field_width,
+    uint32_t field_height,
+    float x,
+    float y,
+    float out[4]
+) {
+    float centre[2];
+    float left[2];
+    float right[2];
+    float above[2];
+    float below[2];
+    out[0] = 0.0f;
+    out[1] = 0.0f;
+    out[2] = 0.0f;
+    out[3] = 0.0f;
+    if (!btbh_distortion_lift_local_at(record, lift, survey, inverse_view_projection, field_width, field_height, x, y,
+            centre) ||
+        !btbh_distortion_lift_local_at(record, lift, survey, inverse_view_projection, field_width, field_height,
+            x - 0.5f, y, left) ||
+        !btbh_distortion_lift_local_at(record, lift, survey, inverse_view_projection, field_width, field_height,
+            x + 0.5f, y, right) ||
+        !btbh_distortion_lift_local_at(record, lift, survey, inverse_view_projection, field_width, field_height, x,
+            y - 0.5f, above) ||
+        !btbh_distortion_lift_local_at(record, lift, survey, inverse_view_projection, field_width, field_height, x,
+            y + 0.5f, below)) {
+        return;
+    }
+    const float dl_dx[2] = {right[0] - left[0], right[1] - left[1]};
+    const float dl_dy[2] = {below[0] - above[0], below[1] - above[1]};
+    btbh_distortion_displacement(record, centre, dl_dx, dl_dy, out);
 }
 
 #endif
