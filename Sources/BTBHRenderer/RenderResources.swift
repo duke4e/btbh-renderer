@@ -434,6 +434,8 @@ public struct MaterialDescriptor: Hashable, Sendable {
     public var depthRangeFar: Float
     public var stencilCompare: CompareFunction
     public var stencilReference: UInt8
+    /// The stencil's compare and write mask: 0xFF whenever the stencil is on. Since renderer 0.28.1 another mask
+    /// with the stencil on is refused (the pipelines take one mask); with the stencil off it isn't used.
     public var stencilMask: UInt8
     public var stencilFail: StencilOperation
     public var stencilDepthFail: StencilOperation

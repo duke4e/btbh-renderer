@@ -1406,7 +1406,9 @@ typedef struct BTBHGPUSceneGeometryBatch {
     BTBHGPUSceneStencilOperation stencil_depth_fail;
     BTBHGPUSceneStencilOperation stencil_pass;
     uint8_t stencil_reference;
-    uint8_t stencil_mask;
+    uint8_t stencil_mask;   // The stencil's compare and write mask: 0xff whenever the stencil is on (a stencil other
+                            // than reference 0, ALWAYS, KEEP, KEEP, REPLACE); since 0.28.1 another mask is refused
+                            // ("stencil_mask"), before it drew with whichever mask its pipeline was made with.
     uint8_t transparency_enabled;
     uint8_t unlit_enabled;  // 1: unlit; 2: unlit, darkened in the primary directional shadow; 3: as 2, and with
                             // the soft sun shadow filter through four plain comparison taps (no soft penumbra:
