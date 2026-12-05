@@ -1485,26 +1485,11 @@ bool btbh_gpu_animation_library_sample_skin(
     float *matrices,
     uint32_t matrix_capacity
 );
-bool btbh_gpu_animation_pose_sample_skin(
-    const BTBHGPUAnimationPose *pose,
-    uint32_t skin_index,
-    float *matrices,
-    uint32_t matrix_capacity
-);
+/* (btbh_gpu_animation_pose_sample_skin and btbh_gpu_animation_pose_sample_local_transforms are public since 0.31.0,
+   the same functions and signatures: btbh_gpu.h.) */
 uint32_t btbh_gpu_animation_pose_skin_joint_count(
     const BTBHGPUAnimationPose *pose,
     uint32_t skin_index
-);
-/* For the tests (since 0.30.0, RFC 0027): the pose's blended local transforms (3, 4 and 3 floats a node; node_count
-   the library's), as its palettes are built from them: the layers when a sample is masked and there are two or more,
-   otherwise the base alone (set_samples's blend, the same arithmetic in the same order). False when the pose has no
-   samples or can't be sampled. */
-bool btbh_gpu_animation_pose_sample_local_transforms(
-    const BTBHGPUAnimationPose *pose,
-    float *translations,
-    float *rotations,
-    float *scales,
-    uint32_t node_count
 );
 /* The bytes the library's decoded arrays hold (since 0.16.0): key times, values, tracks, skins' joints and inverse
    bind matrices, the nodes' rest transforms. */

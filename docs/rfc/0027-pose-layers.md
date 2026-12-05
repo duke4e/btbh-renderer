@@ -270,6 +270,8 @@ Each has a default, and 0.30.0 is being built with it. Answer only where you wan
   included.
 - The test (12,391 checks on `Tests/Fixtures/layered-rig.gltf` and `layered-rig-negated-dig.gltf`, made by
   `layered-rig.py` byte for byte, and six other skinned fixtures) reads each node's local transform through an internal
-  hook, `btbh_gpu_animation_pose_sample_local_transforms` (`src/gpu/btbh_gpu_internal.h`).
+  hook, `btbh_gpu_animation_pose_sample_local_transforms` (`src/gpu/btbh_gpu_internal.h`). Since 0.31.0 it and
+  `btbh_gpu_animation_pose_sample_skin` are in the public header, unchanged, beside the skeleton transform queries (a
+  node's rest transform, and its world matrix at rest, in a clip or in a pose): CHANGELOG, 0.31.0.
 - Timing on the desktop (a record): a plain blend 1.8 microseconds, a layered one 1.6 on the 12-node rig, whose upper
   mask reaches 5 nodes.

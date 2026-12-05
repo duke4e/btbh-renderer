@@ -1290,6 +1290,39 @@ if(BTBH_BUILD_GPU_SPIKE)
             COMMAND btbh_gpu_animation_layers_test
         )
 
+        # Skeleton transforms (0.31.0): rest transforms and world matrices against cgltf's reading and the palettes to
+        # the bit, the refusals, and the two test hooks made public hashing to 0.30.0's outputs.
+        add_executable(btbh_gpu_animation_skeleton_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_animation_skeleton_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_animation_skeleton_test
+            PRIVATE
+                "${BTBH_RENDERER_ROOT}/src/gpu"
+                "${BTBH_RENDERER_ROOT}/external/raylib/src/external"
+        )
+        target_compile_definitions(
+            btbh_gpu_animation_skeleton_test
+            PRIVATE
+                BTBH_GPU_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_animation_skeleton_test
+            PRIVATE btbh_gpu SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_animation_skeleton_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_animation_skeleton_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+            target_link_libraries(btbh_gpu_animation_skeleton_test PRIVATE m)
+        endif()
+        add_test(
+            NAME btbh_gpu_animation_skeleton
+            COMMAND btbh_gpu_animation_skeleton_test
+        )
+
         add_executable(btbh_gpu_model_orm_test
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_model_orm_test.c"
         )
