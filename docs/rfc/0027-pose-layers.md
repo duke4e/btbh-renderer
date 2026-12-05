@@ -1,6 +1,7 @@
 # RFC 0027: Pose layers: masks by node, so a kaiju's legs walk while its body digs
 
-- **Status:** Draft (2026-12-05), built for 0.30.0 with the defaults below while v2 answers the questions at the end.
+- **Status:** Accepted by v2 (2026-12-05): all five defaults ("Decisions (v2, 2026-12-05)", at the end). Built for
+  0.30.0 on `feature/0.30.0-pose-layers`.
 - **Requested by:** Be The Bullet Hell v2, for its owner ("when we dig and move, the legs mostly stand still"), on
   2026-12-05, ahead of v2's other open asks. v2's proposal: joint masks on an animations object, a mask id on each blend
   sample, the samples normalised per joint, and skeleton queries.
@@ -42,8 +43,8 @@ then blends their clips with `btbh_gpu_animation_pose_set_samples`, whose weight
 While the kaiju digs, the dig channel goes to 1 and the gait to 0, even when the kaiju moves. The legs then play the dig
 clip, and the attack clips have planted feet. It shows on every kaiju, most on the owner's licensed Unity models.
 
-v2 wants the gait on the legs and the dig on the spine, arms, head and jaw, with a soft seam of one or two joints at 0.5.
-It builds the masks from the hierarchy, falling back to names for odd rigs (the centipede, the crab).
+v2 wants the gait on the legs and the dig on the spine, arms, head and jaw, with a soft seam of one or two joints at
+0.5. It builds the masks from the hierarchy, falling back to names for odd rigs (the centipede, the crab).
 
 ## Design
 
@@ -67,9 +68,11 @@ The call returns 1, or 0 and leaves the mask as it was when the arguments are wr
 - a count other than the library's node count;
 - a weight that isn't finite or lies outside [0, 1].
 
-The pose copies the weights. If its current samples name the mask and the weights' bits change, the pose's serial
-moves, so the palettes kept across presents are sampled again. Clearing a mask that the current samples name keeps the
-samples. The next `set_layered_samples` that names a cleared mask is refused.
+The pose copies the weights. If its current samples name the mask and the weights' bits change, the pose's serial moves,
+so the palettes kept across presents are sampled again. Clearing a mask (NULL weights; the count is then ignored, and
+clearing one never set does nothing) that the current samples name keeps the samples: the cleared mask counts as 0 at
+every node, so its samples drop out of the layer, and the serial moves. The next `set_layered_samples` that names a
+cleared mask is refused. A count of 0 is refused. "Same bits" is bitwise: -0 written over +0 is a change.
 
 **Masks are per node, not per skin joint.** The blend already runs on the library's nodes (`model.c`
 `btbh_gpu_animation_library_sample_skin_blended`), and a skin's joints are nodes. A node outside the skin, such as an
@@ -173,7 +176,7 @@ phone. The CPU test prints the time per layered and per plain blend on the fixtu
 
 ## Tests
 
-`Tests/btbh_gpu_animation_layers_test.c` (CPU, in `check.ps1` and `check.sh`):
+`Tests/btbh_gpu_animation_layers_test.c` (CPU, a ctest target, so `check.ps1` and `check.sh` run it):
 - **Identity:** bit-equal palettes from `set_samples` and from `set_layered_samples` with mask 0, for one to eight
   samples, also with masks set but unnamed.
 - **The rules:** a mask of 1 at strength 1 takes the layer's transform outright, and a mask of 0 keeps the base's bits.
@@ -207,3 +210,25 @@ Each has a default, and 0.30.0 is being built with it. Answer only where you wan
 4. **Seven masks a pose.** Default: 7 (v2 uses two or three).
 5. **Version:** 0.30.0, with the glTF loader's flat normals (no v2 asset is affected). It is tagged after 0.29.0 (which
    waits for the Mac's gate C) and after v2's gates on it. Default: 0.30.0.
+
+## Decisions (v2, 2026-12-05)
+
+- **1-5: the defaults.** The layer form (v2 agreed that normalising per joint snaps as a dig eases out), masks on the
+  pose, by node, seven a pose, 0.30.0 with the glTF loader's flat normals.
+- **v2's composition:** the upper mask from the node queries (1 from the spine up, 0 on the pelvis and legs, 0.5 at
+  the seam), hand overrides by node name for odd Unity rigs (the centipede, crab, beetles); the base the gait at its
+  weights plus the dig at dig x (1 - moving), the layer the digs and the hurt on the upper mask at dig x moving, so a
+  standing dig still plays on the whole body and standing and moving cross smoothly.
+- **Its switch:** `KaijuAnimator` sends layered samples only under `BTBH_GPU_HAS_ANIMATION_POSE_LAYERS` and a switch
+  of its own; with it off, today's samples, and v2's gate A pixel-checks the kaiju and the army unchanged from 0.29.0 to
+  0.30.0.
+
+## Implementation notes (0.30.0)
+
+- Every sample on mask 0 (or NULL ids) is stored as no ids: that pose is a `set_samples` pose, serial and palettes
+  included.
+- The test (4,047 checks on `Tests/Fixtures/layered-rig.gltf`, made by `layered-rig.py` byte for byte, and six other
+  skinned fixtures) reads each node's local transform through an internal hook,
+  `btbh_gpu_animation_pose_sample_local_transforms` (`src/gpu/btbh_gpu_internal.h`).
+- Timing on the desktop (a record): a plain blend 1.8 microseconds, a layered one 1.6 on the 12-node rig, whose upper
+  mask reaches 5 nodes.
