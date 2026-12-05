@@ -1,8 +1,7 @@
 # RFC 0028: A dithered height fade in the opaque pass, so the kaiju shows through the tops of tall buildings
 
-- **Status:** Draft (2026-12-05), for 0.31.0. Ten questions for v2 at the end, each with a default; the build starts
-  with v2's answers. Built on `feature/0.31.0-height-fade` with every default; where the build differs from this text,
-  "As built" at the end says so.
+- **Status:** Accepted by v2 (2026-12-05): all ten defaults, the `EQUAL` correction included ("Decisions (v2,
+  2026-12-05)", before "As built"). Built for 0.31.0 on `feature/0.31.0-height-fade`.
 - **Requested by:** Be The Bullet Hell v2, for its owner, on 2026-12-05, for a new camera mode, "Behind buildings: Above
   kaiju": fade only what stands at or above the player kaiju's highest point, so that only tall buildings' upper parts
   fade, precisely. v2's proposal: a batch flag; per instance a height H (custom y) and an amount F (custom z); a 4 x 4
@@ -605,6 +604,18 @@ Each has a default, and 0.31.0 would be built with it. Answer only where you wan
    shadows do. Default: ignore.
 9. **Split views:** one H per instance for both views. Default: one H (v2 picks, the lower of two kaijus').
 10. **Version:** 0.31.0, after 0.30.0. Default: 0.31.0.
+
+## Decisions (v2, 2026-12-05)
+
+- **1-10: the defaults**, with the `EQUAL` correction to v2's assumption 3 (the prepass's cut leaves the farther depth,
+  which `LESS_EQUAL` would let the faded fragment through).
+- **Landmarks:** CONSUMERS was right, the request's text wrong: v2's landmarks and set pieces ask for the prepass on
+  High and Medium (v2-platform `gpu.rs` `Material::depth_prepass`), so they take the `EQUAL` path there and the discard
+  path on Low, the Deck preset, the phone and Metal.
+- **Risks taken:** "Above kaiju" is opt-in (the x-ray stays the default) and fades only the cells the rays pick; v2
+  measures it on phone Low before offering it there and may hide it on the lean tier. v2 judges the stable dither with
+  the owner and tries the temporal switch if it reads as a screen door. `EQUAL` on RADV and Metal rides on RFC 0016's
+  open gates: v2's 0.31.0 gate adds a look at the mode on the Steam Machine (RADV), where the owner plays.
 
 ## As built (0.31.0)
 
