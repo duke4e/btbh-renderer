@@ -152,6 +152,18 @@
  *   fx-layers the net against today's look. Printed: the cards' fragments (their quads before the depth test) and per
  *   card. The cost log's transparent_ms holds them. Use +close (v2's camera scale) and +plaza (no building hides them).
  *   Before 0.28.0 fx, fx-polar and fx-lean draw nothing (as fx-off).
+ * - 0.29.0's kaiju map (the spot map skipped when nothing samples it), options for any mode: +kaijumap turns on Be The
+ *   Bullet Hell v2's kaiju map in the window's lighting (v2-render kaiju_light.rs, its Sun mode): the spot's 2D map
+ *   (1024^2) orthographic along the sun, 32 units across and 80 deep over the +kaiju cubes' orbit, SUN_ONLY |
+ *   ORTHOGRAPHIC, the occluder's share 0.8 with a reach of 2.5 depths, no light of its own; its casters the +kaiju
+ *   cubes alone (every other batch's spot_shadow_visible 0: v2's map holds the kaiju). +spotkeep sets
+ *   BTBH_GPU_SCENE_SPOT_SKIP=0 around the window's presents (every spot map drawn, as before 0.29.0). With +lean and
+ *   the sun's shadow on the lit batches draw production_model_lean.frag, which has no spot map: a frame skips it, so
+ *   +kaijumap+spotkeep - +kaijumap is what drawing it for nothing costs (shadow_ms). The first frame of a +kaijumap
+ *   window prints "BENCH window <n> spot_maps_skipped=<k>" (0.29.0's report). Before 0.29.0 +spotkeep changes nothing.
+ *   +nosun turns the sun's shadow off (v2's phone Low) and +noshare the map's share (0 with the map on: v2's kaiju
+ *   hidden or in its cocoon); with +lean the lit batches then draw production_model_lean_unshadowed.frag and the frame
+ *   draws the kaiju map alone, or nothing: shadow_ms is the map's pass.
  * - BTBH_FRAME_BENCH_CPU=1: no cost log; after each present a line "BENCH cpu <window> <round> ring=<0|1>
  *   prepare=<ms> shadow=<ms> geometry=<ms> present=<ms> draws=<n>" with the scene report's CPU fields and the
  *   present call's wall clock (tools/frame_bench_cpu.py summarises them). Since 0.19.0's bench (RFC 0011 phase 2's
@@ -357,6 +369,11 @@ typedef struct BenchWindow {
     bool kaiju;
     bool pan;
     bool close;
+    /* 0.29.0's bench: +kaijumap (v2's kaiju map in the window's lighting) and +spotkeep (BTBH_GPU_SCENE_SPOT_SKIP=0),
+       and whether its first frame's line was printed. */
+    bool kaiju_map;
+    bool spot_keep;
+    bool spot_said;
     BTBHGPUCustomMesh *cube;
     uint32_t kaiju_first;
     uint32_t anim_frame;
@@ -2066,6 +2083,8 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     bench->ssr_half = mode_has(bench->mode, "half");
     bench->split = mode_has(bench->mode, "split");
     bench->kaiju = mode_has(bench->mode, "kaiju");
+    bench->kaiju_map = mode_has(bench->mode, "kaijumap");
+    bench->spot_keep = mode_has(bench->mode, "spotkeep");
     bench->pan = mode_has(bench->mode, "pan");
     bench->close = mode_has(bench->mode, "close");
 #if !defined(BTBH_GPU_SCENE_HAS_VIEWS)
@@ -2321,6 +2340,15 @@ static void open_bench_window(BenchWindow *bench, BTBHGPUDevice *device, const c
     if (bench->rc) {
         build_occlusion(bench);
     }
+    if (bench->kaiju_map) {
+        /* (0.29.0's bench: v2's kaiju map holds the kaiju alone: the +kaiju cubes cast into it, nothing else.) */
+        for (uint32_t index = 0u; index < bench->batch_count; ++index) {
+            BTBHGPUSceneGeometryBatch *batch = &bench->batches[index];
+            batch->spot_shadow_visible =
+                bench->kaiju && batch->instance_buffer == NULL && batch->first_instance >= bench->kaiju_first &&
+                batch->first_instance < bench->kaiju_first + KAIJU_GOLD + KAIJU_RED ? 1u : 0u;
+        }
+    }
 }
 
 /* The window's post: the cascades as its mode asks. */
@@ -2454,6 +2482,59 @@ static BTBHGPUSceneLighting window_lighting(const BenchWindow *bench, const BTBH
     if (mode_has(bench->mode, "wide")) {
         /* (0.23.0: +wide, the sun's softness 2, v2's night: the tent's radius 3 texels, +pcf's 9 taps.) */
         result.directional_shadow_softness = 2.0f;
+    }
+    if (bench->kaiju_map) {
+        /* (0.29.0's bench: +kaijumap, v2's kaiju map in its Sun mode: an orthographic 2D spot map along the sun, 32
+           units across and 80 deep, round the +kaiju cubes' orbit (its middle (0, 2, 9)), the occluder's share of the
+           sun, the spot's own light off.) */
+        const float centre[3] = { 0.0f, 2.0f, 9.0f };
+        float forward[3] = { result.directional_x, result.directional_y, result.directional_z };
+        normalize3(forward);
+        const float eye[3] = { centre[0] - 40.0f * forward[0], centre[1] - 40.0f * forward[1],
+            centre[2] - 40.0f * forward[2] };
+        const float world_up[3] = { 0.0f, 0.0f, 1.0f };
+        float side[3];
+        cross3(forward, world_up, side);
+        normalize3(side);
+        float up[3];
+        cross3(side, forward, up);
+        const float view[16] = {
+            side[0], up[0], -forward[0], 0.0f,
+            side[1], up[1], -forward[1], 0.0f,
+            side[2], up[2], -forward[2], 0.0f,
+            -dot3(eye, side), -dot3(eye, up), dot3(eye, forward), 1.0f,
+        };
+        const float scale = 1.0f / 16.0f;
+        const float range = 1.0f / (1.0f - 81.0f);
+        const float orthographic[16] = {
+            scale, 0.0f, 0.0f, 0.0f,
+            0.0f, scale, 0.0f, 0.0f,
+            0.0f, 0.0f, range, 0.0f,
+            0.0f, 0.0f, range, 1.0f,
+        };
+        multiply(orthographic, view, result.spot_shadow_view_projection);
+        result.spot_position_x = eye[0];
+        result.spot_position_y = eye[1];
+        result.spot_position_z = eye[2];
+        result.spot_direction_x = forward[0];
+        result.spot_direction_y = forward[1];
+        result.spot_direction_z = forward[2];
+        result.spot_range = 80.0f;
+        result.spot_energy = 0.0f;
+        result.spot_shadow_enabled = 1u;
+        result.spot_shadow_is_omni = 0u;
+        result.spot_shadow_softness = 1.0f;
+        result.spot_occluder_shadow_strength = 0.8f;
+        result.spot_occluder_shadow_reach = 2.5f * 80.0f;
+        result.spot_occluder_flags = BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY | BTBH_GPU_SCENE_SPOT_OCCLUDER_ORTHOGRAPHIC;
+        if (mode_has(bench->mode, "noshare")) {
+            /* (+noshare: the share 0 with the map on, as v2's kaiju hidden or in its cocoon.) */
+            result.spot_occluder_shadow_strength = 0.0f;
+        }
+    }
+    if (mode_has(bench->mode, "nosun")) {
+        /* (0.29.0's bench: +nosun, the sun's shadow off, as v2's phone Low.) */
+        result.directional_shadow_enabled = 0u;
     }
     if (bench->kaiju && result.point_light_count < 8u) {
         /* RFC 0021 phase 2: the kaiju's glow lights the street round it, moving with its middle cube. */
@@ -2665,6 +2746,9 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
     if (bench->ring.runs_off) {
         (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS", "0", true);
     }
+    if (bench->spot_keep) {
+        (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_SPOT_SKIP", "0", true);
+    }
     if (bench->kaiju) {
         kaiju_place(bench, bench->anim_frame);
         /* (The water's waves and the rain's rings move with the frames, as in v2.) */
@@ -2761,10 +2845,19 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
     if (bench->ring.runs_off) {
         (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS");
     }
+    if (bench->spot_keep) {
+        (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_SPOT_SKIP");
+    }
     if (presented != BTBH_GPU_OK) {
         fprintf(stderr, "present: %s\n", report.message);
         exit(1);
     }
+#if defined(BTBH_GPU_SCENE_HAS_SPOT_MAP_SKIP)
+    if (bench->kaiju_map && !bench->spot_said) {
+        printf("BENCH window %u spot_maps_skipped=%u\n", number, (unsigned)report.spot_maps_skipped);
+        bench->spot_said = true;
+    }
+#endif
 #if defined(BTBH_GPU_SCENE_HAS_DISTORTION)
     if (bench->distortion >= 3 && report.distortion_sources_drawn == 0u) {
         fprintf(stderr, "the distortion drew no source\n");

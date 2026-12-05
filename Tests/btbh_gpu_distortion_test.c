@@ -42,9 +42,15 @@ _Static_assert(offsetof(BTBHGPUSceneDistortionSource, flags) == 56u, "flags");
 _Static_assert(offsetof(BTBHGPUSceneDistortionSource, reserved) == 60u, "reserved");
 _Static_assert(offsetof(BTBHGPUSceneReport, distortion_sources_drawn) == offsetof(BTBHGPUSceneReport, upscale_mode) + 1u,
     "distortion_sources_drawn takes upscale_reserved[0]");
-_Static_assert(offsetof(BTBHGPUSceneReport, upscale_reserved) == offsetof(BTBHGPUSceneReport, upscale_mode) + 2u,
-    "two reserved bytes stay");
-_Static_assert(sizeof(((BTBHGPUSceneReport *)0)->upscale_reserved) == 2u, "upscale_reserved[2]");
+/* (0.29.0: spot_maps_skipped takes upscale_reserved[0] of the two that stayed; one reserved byte stays.) */
+_Static_assert(offsetof(BTBHGPUSceneReport, spot_maps_skipped) == offsetof(BTBHGPUSceneReport, upscale_mode) + 2u,
+    "spot_maps_skipped takes the byte after distortion_sources_drawn");
+_Static_assert(offsetof(BTBHGPUSceneReport, upscale_reserved) == offsetof(BTBHGPUSceneReport, upscale_mode) + 3u,
+    "one reserved byte stays");
+_Static_assert(sizeof(((BTBHGPUSceneReport *)0)->upscale_reserved) == 1u, "upscale_reserved[1]");
+#if !defined(BTBH_GPU_SCENE_HAS_SPOT_MAP_SKIP)
+#error "BTBH_GPU_SCENE_HAS_SPOT_MAP_SKIP"
+#endif
 _Static_assert(BTBH_GPU_SCENE_POST_DISTORTION == 8u, "the post flag is bit 3");
 _Static_assert(BTBH_GPU_SCENE_MAX_DISTORTION_SOURCES == 4u * BTBH_DISTORTION_SOURCES_PER_DRAW, "four draws a view");
 _Static_assert(sizeof(BTBHDistortionRecord) == 64u, "a record is four float4");

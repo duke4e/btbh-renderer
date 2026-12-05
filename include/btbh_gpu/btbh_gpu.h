@@ -2627,7 +2627,23 @@ typedef struct BTBHGPUSceneReport {
        sources the frame drew in any view, after skipping and culling (btbh_gpu_window_scene_set_distortion); 0 when no
        distortion pass ran. */
     uint8_t distortion_sources_drawn;
-    uint8_t upscale_reserved[2];
+    /* Since 0.29.0 (in the byte that was upscale_reserved[0], so the report keeps its size and every other field its
+       place): the spot's maps the frame didn't draw because no batch it drew reads them, 0 to 2 (view 0's, and a second
+       view's own: RFC 0014). The spot's 2D map (spot_shadow_enabled 1, spot_shadow_is_omni 0) is drawn only where a
+       batch some view draws (the call's and the view's visibility let it in, in any pass) takes a file and a block that
+       sample it: a lit batch in the full scene shaders (an unlit one only to shadow the spot's light in a dark scene:
+       unlit_darkness and the view's spot_energy and spot_range above 0); in a lean frame
+       (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) a lit batch with production_model_lean_spot.frag alone; a lit particle
+       under the view's spot light (spot_energy and spot_range above 0); never a batch with
+       BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW, the fast unlit shader's or an FX card. Skipping one changes no
+       pixel: nothing reads it. The view report's spot_map still names the map the view binds. 0 where the spot's shadow
+       is off or omni (its cube is drawn as before: the radiance cascades read it too), where its update period is above
+       1 (btbh_gpu_window_scene_set_shadow_update_periods: a frame that reads it again would read its last update), with
+       BTBH_GPU_SCENE_SPOT_SKIP=0 (a switch for measuring, read with SDL_getenv each frame without trailing spaces,
+       tabs, CRs and LFs: every map drawn as before 0.29.0; another value is ignored), in a prewarm's report, when the
+       present failed, and from a core before 0.29.0, which zeroes the byte. */
+    uint8_t spot_maps_skipped;
+    uint8_t upscale_reserved[1];
     /* Since 0.19.1, in what was the report's tail padding (it keeps its 560 bytes on 64-bit), asked for by Be The Bullet
        Hell v2: in a prewarm's report (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its
        _view form), the GPU objects the call made: graphics and compute pipelines, samplers, textures and buffers (not
@@ -2638,6 +2654,10 @@ typedef struct BTBHGPUSceneReport {
        no window's log keeps them) and one with the counts by kind ("BTBH_GPU_PREWARM call=... made=..."). */
     uint32_t prewarm_created_count;
 } BTBHGPUSceneReport;
+
+/* Defined when BTBHGPUSceneReport.spot_maps_skipped exists and a frame skips the spot maps no batch it draws reads
+   (since 0.29.0). */
+#define BTBH_GPU_SCENE_HAS_SPOT_MAP_SKIP 1
 
 typedef struct BTBHGPUFrameTelemetrySample {
     uint64_t frame_serial;

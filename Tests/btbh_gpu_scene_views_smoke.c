@@ -28,6 +28,14 @@
  *   at a sun period of 2 the two maps take turns, one a frame. A second view's own lighting (its sun map, its spot
  *   light and map, a point light) draws its half as a one-view frame with that lighting does. The report's sun_map and
  *   spot_map say which map each view read.
+ * - The spot map skipped when nothing samples it (0.29.0): a frame draws a spot map (view 0's, a second view's own)
+ *   only where a batch a view reading it draws may sample it (BTBHGPUSceneReport.spot_maps_skipped counts the others,
+ *   and btbh_gpu_window_scene_shadow_render_count leaves them out): skipped with every batch RECEIVES_NO_SPOT_SHADOW or
+ *   unlit, a lit particle without the spot's light, the lean tier's sun and unshadowed files; drawn for an unlit batch
+ *   in a dark scene under the spot, a lit one in the transparent pass alone, a lit particle under the spot, the lean
+ *   spot file, a sampling batch in the second view alone (the map shared, or its own); at a spot period of 2 never
+ *   skipped. Each picture the same to the byte as with BTBH_GPU_SCENE_SPOT_SKIP=0 (every map drawn), after another
+ *   spot's depths went into the maps (so a batch that sampled a skipped map would show).
  * - The per-view report: each view's draws and instances, their sum the frame's draws.
  * - Fallbacks: two views with FSR 3 run FSR 1 (report.upscale_mode), with the radiance cascades none
  *   (BTBH_GPU_SCENE_RC_FALLBACK_VIEWS); the next one-view frame runs both again, the cascades with a new history. A
@@ -565,6 +573,9 @@ typedef struct Frame {
     const uint8_t *directional_shadow_visibility;
     /* The floor (batch 0) lifted by this (refusals). */
     const BTBHGPUSceneHeightLift *floor_lift;
+    /* 0.29.0 (the spot map's skip): each batch's SpotRole (NULL: every one as above), and post flags added. */
+    const uint8_t *spot_roles;
+    uint32_t post_flags;
 } Frame;
 
 static Frame frame_default(void) {
@@ -580,6 +591,34 @@ static Frame frame_default(void) {
     frame.render_width = WIDTH;
     frame.render_height = HEIGHT;
     return frame;
+}
+
+/* 0.29.0: how a batch takes the spot's map in the skip's frames (Frame.spot_roles). */
+enum SpotRole {
+    /* As cube_batch makes it: lit, opaque, receiving the spot's shadow (it samples the map). */
+    SPOT_AS_IS = 0,
+    /* BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW. */
+    SPOT_NONE = 1,
+    /* unlit_enabled 1, opaque (the full scene shader's unlit branch). */
+    SPOT_UNLIT = 2,
+    /* Lit and see-through: the transparent pass alone draws it. */
+    SPOT_SEE_THROUGH = 3,
+    /* A lit particle (BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE, see-through). */
+    SPOT_LIT_PARTICLE = 4
+};
+
+static void spot_role(BTBHGPUSceneGeometryBatch *batch, uint8_t role) {
+    if (role == SPOT_NONE) {
+        batch->flags |= BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW;
+    } else if (role == SPOT_UNLIT) {
+        batch->unlit_enabled = 1u;
+    } else if (role == SPOT_SEE_THROUGH || role == SPOT_LIT_PARTICLE) {
+        batch->transparency_enabled = 1u;
+        batch->albedo_alpha = 190u;
+        if (role == SPOT_LIT_PARTICLE) {
+            batch->surface_variant = BTBH_GPU_SCENE_SURFACE_LIT_PARTICLE;
+        }
+    }
 }
 
 /* Without the step, unless a visibility shows it. */
@@ -622,10 +661,14 @@ static BTBHGPUResult present_frame(SmokeWindow *smoke, const Frame *frame, BTBHG
     batches[2].emission_blue = 180u;
     batches[2].emission_energy = 6.0f;
     batches[3] = cube_batch(smoke->cube, 9u, 1u);
+    for (uint32_t index = 0u; frame->spot_roles != NULL && index < BATCH_COUNT; ++index) {
+        spot_role(&batches[index], frame->spot_roles[index]);
+    }
     /* (A lifted batch casts into no spot map: RFC 0012 phase 1.) */
     batches[0].height_lift = frame->floor_lift;
     batches[0].spot_shadow_visible = frame->floor_lift != NULL ? 0u : batches[0].spot_shadow_visible;
     BTBHGPUScenePost post = post_chain(frame->chain, frame->upscale_mode);
+    post.flags |= frame->post_flags;
     post.temporal_reset = frame->temporal_reset;
     post.opaque_sort = frame->opaque_sort;
     const uint8_t *scene_visibility = frame->scene_visibility != NULL ? frame->scene_visibility : NULL;
@@ -1268,6 +1311,169 @@ static void check_shadows(SmokeWindow *smoke) {
     printf("shadows: shared by equal matrices (one map), own by different ones (two), taking turns at period 2\n");
 }
 
+/* ---- The spot map skipped when nothing samples it (0.29.0) ---- */
+
+/* The spot's light and map moved to the other of lighting_from's two places (its matrix with it). */
+static void move_spot(BTBHGPUSceneLighting *lighting) {
+    const BTBHGPUSceneLighting other = lighting_from(0u, false, lighting->spot_position_x == 2.5f ? 1 : 0);
+    lighting->spot_position_x = other.spot_position_x;
+    lighting->spot_position_y = other.spot_position_y;
+    lighting->spot_position_z = other.spot_position_z;
+    lighting->spot_direction_x = other.spot_direction_x;
+    lighting->spot_direction_y = other.spot_direction_y;
+    lighting->spot_direction_z = other.spot_direction_z;
+    memcpy(lighting->spot_shadow_view_projection, other.spot_shadow_view_projection,
+        sizeof(lighting->spot_shadow_view_projection));
+}
+
+/* Draws other depths into the frame's spot maps (view 0's, and a second view's own where `frame` has one): every batch
+   lit and seen by both views, the full shaders, the spots moved. A map the next frame skips then holds these. */
+static void spoil_spot_maps(SmokeWindow *smoke, const Frame *frame) {
+    Frame spoiler = *frame;
+    spoiler.spot_roles = NULL;
+    spoiler.post_flags = 0u;
+    spoiler.scene_visibility = with_step;
+    spoiler.visibility[0] = NULL;
+    spoiler.visibility[1] = NULL;
+    move_spot(&spoiler.lighting);
+    BTBHGPUSceneLighting own;
+    if (frame->view_lighting[1] != NULL) {
+        own = *frame->view_lighting[1];
+        move_spot(&own);
+        spoiler.view_lighting[1] = &own;
+    }
+    BTBHGPUSceneReport report;
+    free(frame_pixels(smoke, &spoiler, NULL, &report));
+    assert(report.spot_maps_skipped == 0u);
+}
+
+static void spot_skip_switch(bool off) {
+    if (off) {
+        (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_SPOT_SKIP", "0", true);
+    } else {
+        (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_SPOT_SKIP");
+    }
+}
+
+/* Presents `frame` after other depths went into its spot maps (spoil_spot_maps), then again with
+   BTBH_GPU_SCENE_SPOT_SKIP=0 (every map drawn, as before 0.29.0): the maps each drew (`maps`, `maps_unskipped`: sun and
+   spot, btbh_gpu_window_scene_shadow_render_count) and the spot maps the first skipped (`skipped`, the report's), and
+   the two pictures the same to the byte. A skipped map holds the spoiler's depths, so a batch that sampled it would
+   show them. */
+static void expect_spot_maps(SmokeWindow *smoke, const Frame *frame, const char *what, int64_t maps, uint8_t skipped,
+    int64_t maps_unskipped) {
+    spoil_spot_maps(smoke, frame);
+    BTBHGPUSceneReport report;
+    int64_t before = shadow_maps(smoke);
+    uint8_t *pixels = frame_pixels(smoke, frame, NULL, &report);
+    const int64_t drawn = shadow_maps(smoke) - before;
+    spot_skip_switch(true);
+    BTBHGPUSceneReport unskipped_report;
+    before = shadow_maps(smoke);
+    uint8_t *unskipped = frame_pixels(smoke, frame, NULL, &unskipped_report);
+    const int64_t drawn_unskipped = shadow_maps(smoke) - before;
+    spot_skip_switch(false);
+    const uint32_t differ = differing_pixels(pixels, unskipped, WIDTH, HEIGHT);
+    printf("spot map skip, %s: %lld maps drawn, %u spot map(s) skipped; with BTBH_GPU_SCENE_SPOT_SKIP=0 %lld drawn; "
+        "%u pixels differ\n", what, (long long)drawn, (unsigned)report.spot_maps_skipped, (long long)drawn_unskipped,
+        (unsigned)differ);
+    static uint32_t dumped = 0u;
+    char name[96];
+    (void)snprintf(name, sizeof(name), "spot_skip_%02u", (unsigned)dumped++);
+    dump(name, pixels, WIDTH, HEIGHT);
+    assert(report.spot_maps_skipped == skipped);
+    assert(unskipped_report.spot_maps_skipped == 0u);
+    assert(drawn == maps);
+    assert(drawn_unskipped == maps_unskipped);
+    assert(differ == 0u && memcmp(pixels, unskipped, (size_t)WIDTH * HEIGHT * 4u) == 0);
+    free(pixels);
+    free(unskipped);
+}
+
+static void check_spot_map_skip(SmokeWindow *smoke) {
+    assert(btbh_gpu_window_scene_set_shadow_update_periods(smoke->window, 1u, 1u, 1u) == 1u);
+    static const uint8_t none[BATCH_COUNT] = {SPOT_NONE, SPOT_NONE, SPOT_NONE, SPOT_NONE};
+    static const uint8_t unlit[BATCH_COUNT] = {SPOT_UNLIT, SPOT_UNLIT, SPOT_UNLIT, SPOT_UNLIT};
+    static const uint8_t see_through[BATCH_COUNT] = {SPOT_NONE, SPOT_SEE_THROUGH, SPOT_NONE, SPOT_NONE};
+    static const uint8_t particle[BATCH_COUNT] = {SPOT_NONE, SPOT_NONE, SPOT_LIT_PARTICLE, SPOT_NONE};
+    static const uint8_t step_alone[BATCH_COUNT] = {SPOT_NONE, SPOT_NONE, SPOT_NONE, SPOT_AS_IS};
+    Frame frame = frame_default();
+    frame.chain = CHAIN_FOG;
+    frame.scene_visibility = no_step;
+    frame.lighting = lighting_from(0u, true, 0);
+    /* One view, the sun's map and the spot's. */
+    expect_spot_maps(smoke, &frame, "every batch lit", 2, 0u, 2);
+    frame.spot_roles = none;
+    expect_spot_maps(smoke, &frame, "every batch with RECEIVES_NO_SPOT_SHADOW", 1, 1u, 2);
+    frame.spot_roles = unlit;
+    expect_spot_maps(smoke, &frame, "every batch unlit", 1, 1u, 2);
+    /* A dark scene's unlit surfaces take the spot's light, with its shadow. */
+    frame.lighting.unlit_darkness = 0.6f;
+    expect_spot_maps(smoke, &frame, "every batch unlit in a dark scene under the spot", 2, 0u, 2);
+    frame.lighting.unlit_darkness = 0.0f;
+    frame.spot_roles = see_through;
+    expect_spot_maps(smoke, &frame, "one lit batch, in the transparent pass alone", 2, 0u, 2);
+    /* A lit particle's spot shadow darkens the spot's light alone. */
+    frame.spot_roles = particle;
+    expect_spot_maps(smoke, &frame, "a lit particle under the spot's light", 2, 0u, 2);
+    frame.lighting.spot_energy = 0.0f;
+    expect_spot_maps(smoke, &frame, "a lit particle, the spot's light off", 1, 1u, 2);
+    frame.lighting.spot_energy = 6.0f;
+    /* The lean tier (RFC 0022): its sun file has no spot map, its spot file samples it with the spot occluder's share,
+       its unshadowed file without. */
+    frame.spot_roles = NULL;
+    frame.post_flags = BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    expect_spot_maps(smoke, &frame, "lean, the sun's shadow on (production_model_lean.frag)", 1, 1u, 2);
+    frame.lighting.directional_shadow_enabled = 0u;
+    frame.lighting.spot_occluder_shadow_strength = 0.8f;
+    frame.lighting.spot_occluder_shadow_reach = 10.0f;
+    expect_spot_maps(smoke, &frame, "lean, the spot's share (production_model_lean_spot.frag)", 1, 0u, 1);
+    frame.spot_roles = none;
+    expect_spot_maps(smoke, &frame, "lean, the spot's share, every batch with RECEIVES_NO_SPOT_SHADOW", 0, 1u, 1);
+    frame.spot_roles = NULL;
+    frame.lighting.spot_occluder_shadow_strength = 0.0f;
+    expect_spot_maps(smoke, &frame, "lean, no share (production_model_lean_unshadowed.frag)", 0, 1u, 1);
+    frame.post_flags = 0u;
+    frame.lighting = lighting_from(0u, true, 0);
+    /* Two views of one spot map: the step, the only batch that samples it, in the second view alone. */
+    set_vertical_split(&frame);
+    frame.scene_visibility = NULL;
+    frame.spot_roles = step_alone;
+    frame.visibility[0] = no_step;
+    frame.visibility[1] = with_step;
+    expect_spot_maps(smoke, &frame, "two views sharing the map, the sampling batch in the second", 2, 0u, 2);
+    frame.visibility[1] = no_step;
+    expect_spot_maps(smoke, &frame, "two views sharing the map, the sampling batch in neither", 1, 1u, 2);
+    /* Two views with a spot map each (the second view's own spot; the sun's map shared): each drawn for its view. */
+    BTBHGPUSceneLighting own = frame.lighting;
+    move_spot(&own);
+    frame.view_lighting[1] = &own;
+    frame.visibility[1] = with_step;
+    expect_spot_maps(smoke, &frame, "a map each, the sampling batch in the second view", 2, 1u, 3);
+    frame.visibility[0] = with_step;
+    frame.visibility[1] = no_step;
+    expect_spot_maps(smoke, &frame, "a map each, the sampling batch in the first view", 2, 1u, 3);
+    frame.visibility[1] = with_step;
+    expect_spot_maps(smoke, &frame, "a map each, the sampling batch in both", 3, 0u, 3);
+    frame.visibility[0] = no_step;
+    frame.visibility[1] = no_step;
+    expect_spot_maps(smoke, &frame, "a map each, the sampling batch in neither", 1, 2u, 3);
+    /* A spot map kept over several frames (period 2) is drawn as before: never skipped. */
+    Frame kept = frame_default();
+    kept.chain = CHAIN_FOG;
+    kept.scene_visibility = no_step;
+    kept.lighting = lighting_from(0u, true, 0);
+    kept.spot_roles = none;
+    assert(btbh_gpu_window_scene_set_shadow_update_periods(smoke->window, 1u, 1u, 2u) == 1u);
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        BTBHGPUSceneReport report;
+        free(frame_pixels(smoke, &kept, NULL, &report));
+        assert(report.spot_maps_skipped == 0u);
+    }
+    assert(btbh_gpu_window_scene_set_shadow_update_periods(smoke->window, 1u, 1u, 1u) == 1u);
+    printf("spot map skip: a map no drawn batch samples is skipped, every picture the same to the byte\n");
+}
+
 /* ---- The report, fallbacks, prewarm ---- */
 
 static void check_report_and_fallbacks(SmokeWindow *smoke) {
@@ -1633,6 +1839,7 @@ int main(void) {
     check_taps_by_the_line(&b);
     check_diagonal_split(&b);
     check_shadows(&b);
+    check_spot_map_skip(&b);
     check_report_and_fallbacks(&b);
     check_refusals(&a);
 

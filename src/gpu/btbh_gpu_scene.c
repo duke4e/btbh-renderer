@@ -13225,6 +13225,90 @@ static bool btbh_gpu_scene_lean_spot_share(
     return false;
 }
 
+/* ---- The spot map skipped when nothing samples it (since 0.29.0, BTBHGPUSceneReport.spot_maps_skipped) ---- */
+
+/* Whether a batch a view draws this frame may sample the spot's 2D map, by the file it draws with (as
+   btbh_gpu_scene_pipeline_slot picks it) and its block; view_lighting is the view's (its spot light), lighting the
+   call's. Every reader returns before its taps with BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW (unlit_enabled bit 8);
+   the fast unlit shader (production_model_unlit.frag, its soft fade too) and the FX cards' files (a see-through card,
+   which only the transparent pass draws) have no map. A lit particle (production_particle_lit*.frag: never animated, so
+   always its own pipeline, in a lean frame too) samples it in particle_spot_visibility under the spot's light alone,
+   which is 0 without spot_energy and spot_range above 0. In a lean frame the other batches draw with the lean set's
+   file: production_model_lean_spot.frag samples it for a lit batch (spot_visibility; its unlit surfaces take no spot),
+   _lean and _lean_unshadowed have no map. In the full shaders (a frame with the spot's map on draws a shadowed variant)
+   a lit batch samples it (spot_visibility, spot_occluder_share's gather), and an unlit one only to shadow the spot's
+   light in a dark scene (the unlit branch's return comes first otherwise): the call's unlit_darkness and the view's
+   spot_energy and spot_range above 0. True errs on the safe side: a lit batch whose lights sum to 0, or a REFRACT one,
+   samples nothing but counts. */
+static bool btbh_gpu_scene_batch_samples_spot_map(
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUSceneLighting *view_lighting,
+    const BTBHGPUSceneGeometryBatch *batch
+) {
+    if ((batch->flags & BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW) != 0u ||
+        btbh_gpu_fx_card(batch) ||
+        btbh_gpu_scene_batch_fast_unlit(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit)) {
+        return false;
+    }
+    const bool spot_light = view_lighting->spot_energy > 0.0f && view_lighting->spot_range > 0.0f;
+    if (btbh_gpu_particle_lit(batch)) {
+        return spot_light;
+    }
+    const bool lit = (batch->unlit_enabled & 3u) == 0u;
+    if (setup->lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF) {
+        return lit && setup->lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_SPOT;
+    }
+    return lit || (lighting->unlit_darkness > 0.0f && spot_light);
+}
+
+/* Which of the frame's spot maps it draws (`drawn`, by slot as RFC 0014 keeps them: [0] view 0's, read by every view
+   that shares it, [1] a second view's own): one that a batch a view reading it draws (the call's scene_visibility and
+   the view's visibility let it in, in any pass) may sample (btbh_gpu_scene_batch_samples_spot_map). The shadow pass
+   skips the others: no file the frame draws samples them, so no pixel changes. Both are drawn, as before 0.29.0, where
+   the spot's map is off or omni (the cube: the radiance cascades read it too), where it is kept over several frames
+   (an update period above 1: a frame that samples it again would read what its last turn drew, which a skipped turn
+   didn't), and with the debug switch BTBH_GPU_SCENE_SPOT_SKIP=0 (read as BTBH_GPU_SCENE_LEAN is,
+   btbh_gpu_scene_debug_switch: "0" draws every map, for measuring; another value is ignored). A pass over the batches
+   a view, stopped at the first that samples. */
+static void btbh_gpu_scene_spot_maps_drawn(
+    const BTBHGPUSceneFrameSetup *setup,
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUSceneViewFrame *view_frames,
+    uint32_t view_count,
+    bool own_spot,
+    uint32_t spot_update_period,
+    const BTBHGPUSceneGeometryBatch *batches,
+    const uint8_t *scene_visibility,
+    uint32_t batch_count,
+    bool drawn[2]
+) {
+    drawn[0] = true;
+    drawn[1] = true;
+    if (setup->shadow_enabled[2] == 0u || lighting->spot_shadow_is_omni != 0u || spot_update_period != 1u) {
+        return;
+    }
+    const char *value = NULL;
+    size_t length = 0u;
+    if (btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_SPOT_SKIP", &value, &length) == 2) {
+        return;
+    }
+    drawn[0] = false;
+    drawn[1] = false;
+    for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
+        const uint32_t slot = view_index > 0u && own_spot ? 1u : 0u;
+        const BTBHGPUSceneViewFrame *frame = &view_frames[view_index];
+        for (uint32_t batch_index = 0u; batch_index < batch_count && !drawn[slot]; ++batch_index) {
+            if ((scene_visibility != NULL && scene_visibility[batch_index] == 0u) ||
+                (frame->visibility != NULL && frame->visibility[batch_index] == 0u)) {
+                continue;
+            }
+            drawn[slot] =
+                btbh_gpu_scene_batch_samples_spot_map(setup, lighting, frame->lighting, &batches[batch_index]);
+        }
+    }
+}
+
 /* ---- The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) ---- */
 
 /* The resolve's files by BTBHGPUTAAUResolve (beside the post fragment shader), and the silhouette pass's fragment
@@ -18869,6 +18953,21 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         btbh_gpu_scene_shadow_update_period(window, 1u),
         btbh_gpu_scene_shadow_update_period(window, 2u)
     };
+    /* 0.29.0: the spot maps a batch drawn this frame may sample, by slot; the pass skips the others. */
+    bool spot_maps_drawn[2];
+    btbh_gpu_scene_spot_maps_drawn(
+        &setup,
+        lighting,
+        view_frames,
+        view_count,
+        own_spot,
+        shadow_update_periods[BTBH_GPU_SCENE_SHADOW_SPOT],
+        batches,
+        scene_visibility,
+        batch_count,
+        spot_maps_drawn
+    );
+    uint8_t spot_maps_skipped = 0u;
     /* The maps in the order the update periods count them: a second view's own sun map right after view 0's, its own
        spot map after view 0's, so that two maps of a kind take turns. Without a second view's maps, as before 0.16.0:
        primary, secondary, spot. */
@@ -18910,6 +19009,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         const uint32_t update_phase =
             active_shadow_ordinal % shadow_update_period;
         active_shadow_ordinal += 1u;
+        if (shadow_index == BTBH_GPU_SCENE_SHADOW_SPOT && !spot_maps_drawn[shadow_slot]) {
+            /* 0.29.0: a spot map no batch drawn this frame samples isn't drawn (btbh_gpu_scene_spot_maps_drawn; only at
+               an update period of 1, so the turns of the maps after it stay as they were). It is left as a map that is
+               off: not ready, so its receivers' matrix is this frame's, as a map drawn now would have it, and the next
+               frame that samples it draws it; as a 2D map drawn now would, it says the spot isn't omni. Its texture
+               stays bound where a file declares it: no file the frame draws samples it. */
+            *retained_active = 0u;
+            *retained_ready = 0u;
+            if (shadow_slot == 0u) {
+                runtime->retained_spot_shadow_is_omni = 0u;
+            }
+            spot_maps_skipped += 1u;
+            continue;
+        }
         const bool force_update =
             *retained_active == 0u ||
             *retained_ready == 0u ||
@@ -22285,6 +22398,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     report->instance_count = logical_instance_count;
     report->transient_instance_count = transient_instance_count;
     report->persistent_batch_count = persistent_batch_count;
+    /* (0.29.0: the spot maps no batch drawn samples, which the shadow pass skipped.) */
+    report->spot_maps_skipped = spot_maps_skipped;
     /* What ran: FSR 3 only while it is available (a failed encode turns it off from then on). */
     report->upscale_mode =
         upscale_mode == (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3 &&
