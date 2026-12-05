@@ -5316,6 +5316,83 @@ uint8_t btbh_gpu_animation_pose_set_samples(
     const float *animation_weights,
     uint32_t sample_count
 );
+/* The skeleton (since 0.30.0, RFC 0027): the glTF's nodes and skins by the file's own indices, which are the same in
+ * the model loaded from that file. A NULL library returns 0, NULL or -1. */
+/* The library's nodes: a mask's weights (btbh_gpu_animation_pose_set_mask). */
+uint32_t btbh_gpu_animation_library_node_count(
+    const BTBHGPUAnimationLibrary *library
+);
+/* The node's glTF name, NUL-terminated, valid while the library lives; NULL when it has none or past the count. */
+const char *btbh_gpu_animation_library_node_name(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t node_index
+);
+/* The node's parent's index, or -1 for a root or past the count. */
+int32_t btbh_gpu_animation_library_node_parent(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t node_index
+);
+uint32_t btbh_gpu_animation_library_skin_count(
+    const BTBHGPUAnimationLibrary *library
+);
+/* The skin's joints (a palette's matrices for it), 0 past the count. */
+uint32_t btbh_gpu_animation_library_skin_joint_count(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t skin_index
+);
+/* The skin's joint's node, or -1 past the counts. */
+int32_t btbh_gpu_animation_library_skin_joint_node(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t skin_index,
+    uint32_t joint_index
+);
+/* Pose layers (since 0.30.0, RFC 0027): masks by node, so the legs walk while the body digs. A mask is a weight in
+ * [0, 1] for each of the library's nodes, kept on the pose under an id; each sample names a mask
+ * (btbh_gpu_animation_pose_set_layered_samples). At each node n:
+ * - The base: the samples on mask 0, each by its weight over the sum of theirs, blended as set_samples blends (every
+ *   node). With no sample on mask 0, or their weights summing to 0, the base is every sample's blend, the masks
+ *   ignored: no node falls back to its rest transform.
+ * - The layer: the masked samples, each weighing w * mask[n] there; L is the sum of those. The layer's transform
+ *   blends them by w * mask[n] / L, as the base blends.
+ * - The node moves from the base toward the layer by min(1, L): translations and scales linearly, the rotation by the
+ *   shortest slerp. Where L is 0 it keeps the base's bits; where L is 1 or more it takes the layer's transform.
+ * So a masked sample's weight is a strength, not a share: a dig on the upper mask at 0.4 moves the upper body 0.4 of
+ * the way from the gait to the dig, and fades out with its weight. The animated nodes a skin reads are every sample's.
+ * One sample poses as its clip whatever its mask (and shares the library's kept palettes, as with set_samples). With
+ * set_samples, NULL mask ids or every id 0, the palettes are bit for bit those before 0.30.0. CPU only: a layered blend
+ * adds a pass over the nodes and a slerp at each node the layer reaches, when its palette is sampled (once a skin each
+ * time its samples, or a mask they name, change). */
+/* The masks a pose keeps: ids 1 .. BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY - 1; id 0 is every node at 1 and can't be
+ * set. */
+#define BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY 8u
+/* Sets the pose's mask mask_id (1..7) to node_weights: node_count weights by library node, node_count the library's
+ * node count (btbh_gpu_animation_library_node_count). The pose copies them. NULL node_weights clears the mask
+ * (node_count unread): the samples that name it stay and leave the layer (as a mask of 0 would), and the next
+ * set_layered_samples that names it is refused. Returns 1, or 0 and leaves the mask as it was: a NULL pose, an id of 0
+ * or past 7, a node_count other than the library's (or 0), a weight that isn't finite or lies outside [0, 1]. When the
+ * pose's current samples name the mask and its bits change (or it is cleared), the pose's kept palettes are sampled
+ * again; weights with the same bits, or a mask its samples don't name, change nothing. */
+uint8_t btbh_gpu_animation_pose_set_mask(
+    BTBHGPUAnimationPose *pose,
+    uint32_t mask_id,
+    const float *node_weights,
+    uint32_t node_count
+);
+/* set_samples with a mask id a sample (sample_count ids; NULL: every sample on mask 0, which is set_samples). Refuses
+ * (0, the pose's samples as they were) what set_samples refuses (a NULL pose or array, no samples, a clip index past
+ * the clips, a time or weight that isn't finite, a negative weight, the weights' sum not finite or not above 0), and a
+ * mask id of 8 or more or one the pose has no mask for (btbh_gpu_animation_pose_set_mask). */
+uint8_t btbh_gpu_animation_pose_set_layered_samples(
+    BTBHGPUAnimationPose *pose,
+    const uint32_t *animation_indices,
+    const float *animation_times,
+    const float *animation_weights,
+    const uint32_t *mask_ids,
+    uint32_t sample_count
+);
+/* Defined when the skeleton queries, BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY and the two pose calls above exist (since
+ * 0.30.0). */
+#define BTBH_GPU_HAS_ANIMATION_POSE_LAYERS 1
 void btbh_gpu_animation_pose_destroy(
     BTBHGPUAnimationPose *pose
 );
