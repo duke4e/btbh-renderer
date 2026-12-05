@@ -52,6 +52,14 @@
  * configuration draws the volumes, the "on" ones the layers with the bit and the "off" ones without it, so that the
  * paired difference is the bit's cost.
  *
+ * BTBH_VOLUMES_BENCH_ANCHOR=[two][,lid][,pair] (0.29.0, RFC 0019 phase 2) sets the window's volume anchor (a 129 x 129
+ * heightfield of hills 0 to 3.5 units over the fog of war's rectangle) and gives the fog of war
+ * BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT; with two, the second field is the fog's twin (its texture and anchor at half
+ * its density, in the textureless mist's place), both anchored, as CHIMERA's two; with lid the fog's slab reaches 30
+ * units up (CHIMERA's lid, which nearly every froxel reads), its density scaled to keep its depth; with pair the "off"
+ * configurations draw the same volumes without the bit (not with BTBH_VOLUMES_BENCH_GLOBAL_CAP's pair), so that the
+ * paired difference is the anchor's cost.
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -971,8 +979,62 @@ int main(void) {
         scene.base_set = strstr(global_cap_text, "pair") != NULL;
         volumes->flags |= BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
     }
-    printf("BENCH volumes: maximum_opacity %.3f, flags 0x%02x%s\n", (double)volumes->maximum_opacity,
-        (unsigned)volumes->flags, scene.base_set ? ", \"off\" the same without the global cap" : "");
+    /* (0.29.0: the heightfield anchor, alone or paired with the same volumes without it.) */
+    const char *anchor_text = SDL_getenv("BTBH_VOLUMES_BENCH_ANCHOR");
+    BTBHGPUTexture *anchor_field = NULL;
+    if (anchor_text != NULL) {
+        enum { ANCHOR_SIDE = 129 };
+        static float anchor_heights[ANCHOR_SIDE * ANCHOR_SIDE];
+        for (int j = 0; j < ANCHOR_SIDE; ++j) {
+            for (int i = 0; i < ANCHOR_SIDE; ++i) {
+                anchor_heights[j * ANCHOR_SIDE + i] =
+                    1.5f + 1.5f * sinf(0.21f * (float)i) * cosf(0.17f * (float)j) + 0.5f * sinf(0.05f * (float)(i + j));
+            }
+        }
+        BTBHGPUTextureReport anchor_report;
+        memset(&anchor_report, 0, sizeof(anchor_report));
+        anchor_field = btbh_gpu_window_heightfield_create(scene.window, anchor_heights, ANCHOR_SIDE, ANCHOR_SIDE,
+            &anchor_report);
+        if (anchor_field == NULL) {
+            fprintf(stderr, "anchor heightfield: %s\n", anchor_report.message);
+            return 1;
+        }
+        BTBHGPUSceneHeightLift anchor;
+        memset(&anchor, 0, sizeof(anchor));
+        anchor.heightfield = anchor_field;
+        const float span = 2.0f * half;
+        anchor.world_to_uv[0] = 1.0f / span;
+        anchor.world_to_uv[1] = 1.0f / span;
+        anchor.world_to_uv[2] = 0.5f;
+        anchor.world_to_uv[3] = 0.5f;
+        BTBHGPUSceneReport anchor_set;
+        if (btbh_gpu_window_scene_set_volume_anchor(scene.window, &anchor, &anchor_set) != BTBH_GPU_OK) {
+            fprintf(stderr, "set_volume_anchor: %s\n", anchor_set.message);
+            return 1;
+        }
+        if (strstr(anchor_text, "lid") != NULL) {
+            /* (CHIMERA's lid: the fog of war's slab from the ground up to just under the camera, so that nearly every
+               froxel reads it, on and off.) */
+            volumes->fields[0].top = 30.0f;
+            volumes->fields[0].density *= 6.5f / 30.0f;
+        }
+        if (strstr(anchor_text, "two") != NULL) {
+            /* (CHIMERA's two fields: the fog of war's twin, the same texture and anchor at half the density.) */
+            volumes->fields[1] = volumes->fields[0];
+            volumes->fields[1].density = 0.5f * volumes->fields[0].density;
+        }
+        scene.base_volumes = *volumes;
+        scene.base_set = strstr(anchor_text, "pair") != NULL;
+        volumes->fields[0].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+        if (strstr(anchor_text, "two") != NULL) {
+            volumes->fields[1].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+        }
+    }
+    printf("BENCH volumes: maximum_opacity %.3f, flags 0x%02x%s%s\n", (double)volumes->maximum_opacity,
+        (unsigned)volumes->flags, scene.base_set ? (anchor_field != NULL ? ", \"off\" the same without the anchor" :
+        ", \"off\" the same without the global cap") : "",
+        anchor_field == NULL ? "" :
+            (volumes->fields[1].texture != NULL ? ", two fields anchored" : ", the fog anchored"));
     if (layers > 0u) {
         printf("BENCH layers: %u on the ground, %s\n", layers, scene.layer_pair
             ? "\"on\" with BEFORE_VOLUMES and \"off\" without it, the volumes on in both"
@@ -1072,6 +1134,9 @@ int main(void) {
         }
     }
     btbh_gpu_texture_destroy(scene.fog);
+    if (anchor_field != NULL) {
+        btbh_gpu_texture_destroy(anchor_field);
+    }
     btbh_gpu_texture_destroy(scene.frame);
     btbh_gpu_custom_mesh_destroy(cube);
     free(scene.instances);

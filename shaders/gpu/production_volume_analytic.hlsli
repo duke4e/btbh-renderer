@@ -88,6 +88,11 @@ VolumeAnalyticRay volume_analytic_ray(float3 ray_point, float z)
     ray.direction = direction / point_distance;
     ray.per_depth = point_distance / z;
     ray.start = camera + ray.direction * (volume_range.x * ray.per_depth);
+#if defined(BTBH_VOLUME_ANCHOR) && BTBH_VOLUME_ANCHOR
+    // (Since 0.29.0, the analytic pass's anchor variant: an ANCHOR_LIFT field where the ray meets the anchor's surface,
+    // production_volume_anchor.hlsli; the IN_VOLUMES variants don't define it and read every field on its plane.)
+    VolumeAnchorMemo anchor_memo = volume_anchor_memo();
+#endif
     [unroll]
     for (uint index = 0u; index < 2u; ++index)
     {
@@ -96,7 +101,11 @@ VolumeAnalyticRay volume_analytic_ray(float3 ray_point, float z)
         {
             continue;
         }
+#if defined(BTBH_VOLUME_ANCHOR) && BTBH_VOLUME_ANCHOR
+        const float2 xz = volume_anchor_field_point(field, camera, ray_point, anchor_memo);
+#else
         const float2 xz = volume_field_point(field, camera, ray_point);
+#endif
         float2 field_uv;
         if (!volume_field_uv(field, xz, field_uv))
         {

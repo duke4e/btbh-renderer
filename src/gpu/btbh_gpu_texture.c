@@ -2124,6 +2124,15 @@ BTBHGPUTexture *btbh_gpu_window_heightfield_create(
     resource->mip_count = 1u;
     resource->format = format;
     resource->heights = copy;
+    /* (RFC 0019 phase 2, since 0.29.0: the lowest and highest height as the texels hold them, the volume anchor's
+       bounds.) */
+    resource->height_low = btbh_gpu_height_lift_from_half(texels[0]);
+    resource->height_high = resource->height_low;
+    for (size_t index = 1u; index < sample_count; ++index) {
+        const float held = btbh_gpu_height_lift_from_half(texels[index * 4u]);
+        resource->height_low = held < resource->height_low ? held : resource->height_low;
+        resource->height_high = held > resource->height_high ? held : resource->height_high;
+    }
 
     SDL_GPUTextureCreateInfo texture_info = {0};
     texture_info.type = SDL_GPU_TEXTURETYPE_2D;

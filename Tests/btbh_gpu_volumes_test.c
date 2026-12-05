@@ -234,7 +234,9 @@ static void check_refusals(void) {
     REFUSE(v.fields[0].density = 1.0f, "Volume field 0: top is not above bottom");
     REFUSE(v.fields[1].density = 1.0f; v.fields[1].top = 1.0f; v.fields[1].world_rect[2] = 1.0f, "Volume field 1: world_rect");
     REFUSE(v.fields[0].channel = 4u, "channel is above 3");
-    REFUSE(v.fields[0].flags = 0x20u, "Volume field 0: flags has an unknown bit");
+    /* (0x20 is ANCHOR_LIFT since 0.29.0: refused without ALONG_VIEW; 0x40 is the first unknown bit.) */
+    REFUSE(v.fields[0].flags = 0x20u, "Volume field 0: flags has ANCHOR_LIFT without ALONG_VIEW");
+    REFUSE(v.fields[0].flags = 0x40u, "Volume field 0: flags has an unknown bit");
     REFUSE(v.fields[0].previous_texture = (BTBHGPUTexture *)&v, "previous_texture is set without a texture");
     REFUSE(v.fields[0].density = -1.0f, "Volume field 0: density is below 0");
     REFUSE(v.fields[0].top_softness = -1.0f, "top_softness");
@@ -1857,7 +1859,259 @@ static void check_composite_parity(void) {
         analytic_worst, capped, grid_worst);
 }
 
+/* ---- The heightfield anchor (RFC 0019 phase 2, since 0.29.0) ---- */
+
+#if !defined(BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR)
+#error "BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR"
+#endif
+_Static_assert(BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT == 32, "the field's anchor bit (0.29.0)");
+_Static_assert(sizeof(BTBHVolumeAnchorUniforms) == 32u, "the anchor's block is two float4");
+_Static_assert(sizeof(BTBHVolumeFroxelAnchorUniforms) == 3056u + 32u, "the froxel block, then the anchor's");
+_Static_assert(sizeof(BTBHVolumeAnalyticAnchorUniforms) == 480u + 32u, "the analytic block, then the anchor's");
+_Static_assert(offsetof(BTBHVolumeFroxelAnchorUniforms, anchor) == 3056u, "the anchor after the froxel block");
+_Static_assert(offsetof(BTBHVolumeAnalyticAnchorUniforms, anchor) == 480u, "the anchor after the analytic block");
+
+/* A heightfield of `width` x `height` samples (texel centres at (i + 0.5) / width), read bilinearly with clamped edges,
+   as the GPU reads it. */
+typedef struct AnchorField {
+    const float *heights;
+    uint32_t width;
+    uint32_t height;
+} AnchorField;
+
+static float anchor_field_read(void *context, float u, float v) {
+    const AnchorField *field = (const AnchorField *)context;
+    const float x = u * (float)field->width - 0.5f;
+    const float y = v * (float)field->height - 0.5f;
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float tx = x - fx;
+    const float ty = y - fy;
+    int i0 = (int)fx;
+    int j0 = (int)fy;
+    int i1 = i0 + 1;
+    int j1 = j0 + 1;
+    const int last_i = (int)field->width - 1;
+    const int last_j = (int)field->height - 1;
+    i0 = i0 < 0 ? 0 : (i0 > last_i ? last_i : i0);
+    i1 = i1 < 0 ? 0 : (i1 > last_i ? last_i : i1);
+    j0 = j0 < 0 ? 0 : (j0 > last_j ? last_j : j0);
+    j1 = j1 < 0 ? 0 : (j1 > last_j ? last_j : j1);
+    const float a = field->heights[j0 * (int)field->width + i0];
+    const float b = field->heights[j0 * (int)field->width + i1];
+    const float c = field->heights[j1 * (int)field->width + i0];
+    const float d = field->heights[j1 * (int)field->width + i1];
+    const float top = a + (b - a) * tx;
+    const float bottom = c + (d - c) * tx;
+    return top + (bottom - top) * ty;
+}
+
+/* The lift for a lattice of samples a unit apart from (x0, z0): sample (i, j) at (x0 + i, z0 + j) (btbh_gpu.h's
+   btbh_gpu_window_heightfield_create). */
+static BTBHGPUSceneHeightLift anchor_lift(uint32_t width, uint32_t height, float x0, float z0) {
+    BTBHGPUSceneHeightLift lift;
+    memset(&lift, 0, sizeof(lift));
+    lift.heightfield = (BTBHGPUTexture *)(uintptr_t)1u;
+    lift.world_to_uv[0] = 1.0f / (float)width;
+    lift.world_to_uv[1] = 1.0f / (float)height;
+    lift.world_to_uv[2] = 0.5f / (float)width - x0 / (float)width;
+    lift.world_to_uv[3] = 0.5f / (float)height - z0 / (float)height;
+    return lift;
+}
+
+/* The ray's first meeting with the surface by fine even steps (half a millimetre along y, the crossing interpolated
+   in the last), for the search's answer to be measured against. */
+static float anchor_brute_t(const BTBHVolumeAnchorUniforms *a, float anchor, const float c[3], const float p[3],
+    AnchorField *field) {
+    const float d[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+    const double step = 0.0005 / fabs((double)d[1]);
+    float previous = btbh_volume_anchor_above(a, anchor, c, d, 0.0f, anchor_field_read, field);
+    for (uint32_t n = 1u; n < 1000000u; ++n) {
+        const float t = (float)(step * (double)n);
+        const float f = btbh_volume_anchor_above(a, anchor, c, d, t, anchor_field_read, field);
+        if (f <= 0.0f) {
+            return t - (float)step * f / (f - previous);
+        }
+        previous = f;
+    }
+    return -1.0f;
+}
+
+static void check_anchor(void) {
+    /* The refusal: ANCHOR_LIFT needs ALONG_VIEW. */
+    {
+        BTBHGPUSceneVolumes volumes;
+        memset(&volumes, 0, sizeof(volumes));
+        volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+        volumes.far_distance = 50.0f;
+        volumes.fields[0].density = 1.0f;
+        volumes.fields[0].top = 1.0f;
+        volumes.fields[0].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+        char message[256];
+        assert(!btbh_volume_check(&volumes, message, sizeof(message)));
+        assert(strstr(message, "ANCHOR_LIFT without ALONG_VIEW") != NULL);
+        volumes.fields[0].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+        assert(btbh_volume_check(&volumes, message, sizeof(message)));
+        assert(btbh_volume_anchored(&volumes));
+        volumes.fields[0].density = 0.0f;
+        assert(!btbh_volume_anchored(&volumes));
+        volumes.fields[1] = volumes.fields[0];
+        volumes.fields[1].density = 0.5f;
+        volumes.fields[1].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+        assert(!btbh_volume_anchored(&volumes));
+        volumes.fields[1].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+        assert(btbh_volume_anchored(&volumes));
+        volumes.fields[1].flags = 1u << 6;
+        assert(!btbh_volume_check(&volumes, message, sizeof(message)));
+    }
+    /* The block: the scale (0 is 1, a negative one turns the span over), the offset, the span widened. */
+    {
+        BTBHGPUSceneHeightLift lift = anchor_lift(4u, 4u, 0.0f, 0.0f);
+        lift.height_offset = 1.5f;
+        BTBHVolumeAnchorUniforms a;
+        btbh_volume_pack_anchor(&lift, -2.0f, 3.0f, &a);
+        assert(a.lift[0] == 1.0f && a.lift[1] == 1.5f);
+        assert(fabsf(a.lift[2] - (-0.5f - 0.001f - 0.0001f * 4.5f)) < 1.0e-6f);
+        assert(fabsf(a.lift[3] - (4.5f + 0.001f + 0.0001f * 4.5f)) < 1.0e-6f);
+        assert(memcmp(a.uv, lift.world_to_uv, sizeof(a.uv)) == 0);
+        lift.height_scale = -2.0f;
+        btbh_volume_pack_anchor(&lift, -2.0f, 3.0f, &a);
+        assert(a.lift[0] == -2.0f && a.lift[2] < -4.5f && a.lift[3] > 5.5f && a.lift[3] < 5.51f);
+    }
+    /* A flat heightfield lifts nothing: the plane's point, a millimetre at most off over the views of a camera 9 units
+       up. */
+    {
+        float flat[16];
+        for (uint32_t index = 0u; index < 16u; ++index) {
+            flat[index] = 0.0f;
+        }
+        AnchorField field = {flat, 4u, 4u};
+        const BTBHGPUSceneHeightLift lift = anchor_lift(4u, 4u, 0.0f, 0.0f);
+        BTBHVolumeAnchorUniforms a;
+        btbh_volume_pack_anchor(&lift, 0.0f, 0.0f, &a);
+        BTBHVolumeFieldUniforms plane;
+        memset(&plane, 0, sizeof(plane));
+        plane.misc[1] = 0.35f;
+        plane.info[1] = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+        BTBHVolumeFieldUniforms lifted = plane;
+        lifted.info[1] |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+        const float c[3] = {1.0f, 9.0f, 12.0f};
+        float worst = 0.0f;
+        for (int k = 0; k < 64; ++k) {
+            const float p[3] = {-6.0f + 0.2f * (float)k, 2.0f - 0.05f * (float)k, 3.0f - 0.1f * (float)k};
+            float xz_plane[2];
+            float xz_lifted[2];
+            btbh_volume_field_point(&plane, c, p, xz_plane);
+            btbh_volume_anchor_field_point(&lifted, &a, anchor_field_read, &field, c, p, xz_lifted);
+            worst = fmaxf(worst, fmaxf(fabsf(xz_plane[0] - xz_lifted[0]), fabsf(xz_plane[1] - xz_lifted[1])));
+            /* Without the bit, or without an anchor, the plane's point to the bit. */
+            btbh_volume_anchor_field_point(&plane, &a, anchor_field_read, &field, c, p, xz_lifted);
+            assert(xz_lifted[0] == xz_plane[0] && xz_lifted[1] == xz_plane[1]);
+            btbh_volume_anchor_field_point(&lifted, NULL, anchor_field_read, &field, c, p, xz_lifted);
+            assert(xz_lifted[0] == xz_plane[0] && xz_lifted[1] == xz_plane[1]);
+        }
+        assert(worst < 0.001f);
+        printf("anchor: a flat heightfield reads the plane's point, %.6f at most off\n", (double)worst);
+    }
+    /* Two levels (0 for x < 8, 2.5 from x 10 on, a ramp between), a sample a unit, 24 x 16 from (-4, -4): every ray of
+       a camera looking down meets the surface where fine steps find it, to half a millimetre in y. */
+    {
+        enum { W = 24, H = 16 };
+        float heights[W * H];
+        for (int j = 0; j < H; ++j) {
+            for (int i = 0; i < W; ++i) {
+                const float x = -4.0f + (float)i;
+                heights[j * W + i] = x < 8.0f ? 0.0f : (x >= 10.0f ? 2.5f : 1.25f * (x - 8.0f));
+            }
+        }
+        AnchorField field = {heights, W, H};
+        const BTBHGPUSceneHeightLift lift = anchor_lift(W, H, -4.0f, -4.0f);
+        BTBHVolumeAnchorUniforms a;
+        btbh_volume_pack_anchor(&lift, 0.0f, 2.5f, &a);
+        float worst = 0.0f;
+        uint32_t rays = 0u;
+        for (int k = 0; k < 200; ++k) {
+            const float c[3] = {-2.0f + 0.1f * (float)k, 11.0f, 18.0f};
+            const float p[3] = {c[0] + 1.5f - 0.02f * (float)k, 3.0f, 6.0f + 0.03f * (float)k};
+            const float t = btbh_volume_anchor_t(&a, 0.0f, c, p, anchor_field_read, &field);
+            const float brute = anchor_brute_t(&a, 0.0f, c, p, &field);
+            assert(t >= 0.0f && brute >= 0.0f);
+            const float dy = fabsf(p[1] - c[1]) * fabsf(t - brute);
+            worst = fmaxf(worst, dy);
+            const float d[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+            assert(fabsf(btbh_volume_anchor_above(&a, 0.0f, c, d, t, anchor_field_read, &field)) < 0.0005f);
+            rays += 1u;
+        }
+        assert(worst < 0.0005f);
+        printf("anchor: two levels, %u rays, %.6f at most in y from fine steps\n", rays, (double)worst);
+        /* A ray on level 2 (x 14) meets it at y 2.5 exactly; the plane y = 0 would have it 2.5 further on. */
+        const float c[3] = {14.0f, 10.0f, 18.0f};
+        const float p[3] = {14.0f, 9.0f, 17.0f};
+        const float t = btbh_volume_anchor_t(&a, 0.0f, c, p, anchor_field_read, &field);
+        assert(fabsf(c[1] + (p[1] - c[1]) * t - 2.5f) < 1.0e-4f);
+        /* No meeting: a level ray, a rising one, a camera under the surface; the plane's rule there (p's own x, z). */
+        const float level[3] = {13.0f, 10.0f, 17.0f};
+        assert(btbh_volume_anchor_t(&a, 0.0f, c, level, anchor_field_read, &field) == -1.0f);
+        const float rising[3] = {13.0f, 11.0f, 17.0f};
+        assert(btbh_volume_anchor_t(&a, 0.0f, c, rising, anchor_field_read, &field) == -1.0f);
+        const float under[3] = {14.0f, 1.0f, 8.0f};
+        const float below[3] = {13.0f, 0.5f, 7.0f};
+        assert(btbh_volume_anchor_t(&a, 0.0f, under, below, anchor_field_read, &field) == -1.0f);
+        BTBHVolumeFieldUniforms lifted;
+        memset(&lifted, 0, sizeof(lifted));
+        lifted.info[1] = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+        float xz[2];
+        btbh_volume_anchor_field_point(&lifted, &a, anchor_field_read, &field, under, below, xz);
+        assert(xz[0] == below[0] && xz[1] == below[2]);
+        /* The anchor height raises the whole surface: anchor_height 1 meets level 2 at 3.5. */
+        const float raised = btbh_volume_anchor_t(&a, 1.0f, c, p, anchor_field_read, &field);
+        assert(fabsf(c[1] + (p[1] - c[1]) * raised - 3.5f) < 1.0e-4f);
+    }
+    /* CHIMERA's sheet: an upper envelope never steeper than 0.55 a unit (its lid over a cliff's foot), seen from 30
+       units up at 42 to 90 degrees down: the search lands within half a millimetre of fine steps. */
+    {
+        enum { N = 64 };
+        float heights[N * N];
+        for (int j = 0; j < N; ++j) {
+            for (int i = 0; i < N; ++i) {
+                const float level = (i / 16 + j / 21) % 3 == 0 ? 0.0f : ((i / 16 + j / 21) % 3 == 1 ? 2.0f : 4.0f);
+                heights[j * N + i] = level;
+            }
+        }
+        /* (The envelope, as fog.rs's, by passes until it no longer changes: 16 are enough here.) */
+        for (int pass = 0; pass < 16; ++pass) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < N; ++i) {
+                    float *h = &heights[j * N + i];
+                    const float west = i > 0 ? heights[j * N + i - 1] : 0.0f;
+                    const float north = j > 0 ? heights[(j - 1) * N + i] : 0.0f;
+                    const float east = i + 1 < N ? heights[j * N + i + 1] : 0.0f;
+                    const float south = j + 1 < N ? heights[(j + 1) * N + i] : 0.0f;
+                    *h = fmaxf(*h, fmaxf(fmaxf(west, north), fmaxf(east, south)) - 0.55f);
+                }
+            }
+        }
+        AnchorField field = {heights, N, N};
+        const BTBHGPUSceneHeightLift lift = anchor_lift(N, N, 0.0f, 0.0f);
+        BTBHVolumeAnchorUniforms a;
+        btbh_volume_pack_anchor(&lift, 0.0f, 4.0f, &a);
+        float worst = 0.0f;
+        for (int k = 0; k < 400; ++k) {
+            const float angle = 0.733f + 0.0021f * (float)k;
+            const float c[3] = {8.0f + 0.11f * (float)k, 30.0f, 60.0f};
+            const float p[3] = {c[0] + 0.3f * sinf((float)k), c[1] - sinf(angle), c[2] - cosf(angle)};
+            const float t = btbh_volume_anchor_t(&a, 0.12f, c, p, anchor_field_read, &field);
+            const float brute = anchor_brute_t(&a, 0.12f, c, p, &field);
+            assert(t >= 0.0f && brute >= 0.0f);
+            worst = fmaxf(worst, fabsf(p[1] - c[1]) * fabsf(t - brute));
+        }
+        assert(worst < 0.0005f);
+        printf("anchor: an envelope of three levels, 400 rays, %.6f at most in y from fine steps\n", (double)worst);
+    }
+}
+
 int main(void) {
+    check_anchor();
     check_refusals();
     check_slices();
     check_noise();

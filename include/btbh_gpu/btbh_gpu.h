@@ -4967,7 +4967,13 @@ enum {
        dy thick, takes density * texel * profile(y) * dy of optical depth from any ray that crosses it, at bottom, top
        and the soft top alike. The fog of war then fogs the screen's top, where rays run flatter and longer, no more
        than its middle. With ALONG_VIEW the texel is still read where the ray meets anchor_height. */
-    BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT = 1u << 4
+    BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT = 1u << 4,
+    /* Since 0.29.0 (RFC 0019 phase 2, asked for by CHIMERA): with ALONG_VIEW (refused without it), the plane
+       y = anchor_height is lifted by the window's volume anchor (btbh_gpu_window_scene_set_volume_anchor) as a
+       BTBHGPUSceneHeightLift lifts a vertex, and the texture is read where the eye's ray first meets that surface: the
+       sight edge lies on the ground at every height, not where the ray crosses one plane. Without an anchor set the
+       field reads its plane, as without the bit, to the byte. */
+    BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT = 1u << 5
 };
 
 /* A medium the game shapes with a texture over the world's x and z. 112 bytes on 64-bit: texture 0, previous_texture 8,
@@ -4995,7 +5001,9 @@ typedef struct BTBHGPUSceneVolumeField {
     float albedo[3];          /* 0..1 */
     float phase_g;            /* -0.95..0.95 */
     float emission[3];        /* as BTBHGPUSceneVolume.emission: an UNLIT field's colour, a lit field's glow */
-    float anchor_height;      /* ALONG_VIEW's plane (world y) */
+    /* ALONG_VIEW's plane (world y); with ANCHOR_LIFT (since 0.29.0) the plane the window's volume anchor lifts (0 for a
+       heightfield of world heights) */
+    float anchor_height;
     float noise_offset[3];    /* the noise, as BTBHGPUSceneVolume's, read at each point's own position */
     float noise_strength;     /* 0..1 */
     float noise_frequency;    /* cells per world unit (0: 1) */
@@ -5184,7 +5192,8 @@ typedef struct BTBHGPUSceneVolumeReport {
      BTBH_GPU_SCENE_MAX_VOLUMES, or volumes NULL with a count; a volume with a density (or CLEARS) whose half-axes don't
      span space; a field's texture or previous_texture that isn't a linear RGBA8 2D texture of this window, a
      previous_texture without a texture or of another size, a world_rect with no area (with a texture, or with a
-     density unless all four are 0), top not above bottom, a profile_exponent outside 0..8, a channel above 3.
+     density unless all four are 0), top not above bottom, a profile_exponent outside 0..8, a channel above 3; since
+     0.29.0 a field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT and without ALONG_VIEW.
      report may be NULL. Otherwise only its result and message are written; the message names the volume or field and
      the field.
    Call it on the thread that presents, between presents. */
@@ -5212,6 +5221,46 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 #define BTBH_GPU_SCENE_HAS_VOLUME_HAZE 1
 /* Defined when BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL exists (since 0.20.0). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_GLOBAL_CAP 1
+
+/* Sets the window's volume anchor (RFC 0019 phase 2, since 0.29.0, asked for by CHIMERA): the heightfield that lifts
+   the plane of each ALONG_VIEW field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT, so that the field is read where the
+   eye's ray first meets the ground instead of the plane y = anchor_height. `anchor` is a BTBHGPUSceneHeightLift as a
+   lifted batch takes it: the surface is y = anchor_height + height_scale * h(u, v) + height_offset, h read bilinearly
+   from the heightfield (btbh_gpu_window_heightfield_create) with clamped edges at u = x * world_to_uv[0] +
+   world_to_uv[2], v = z * world_to_uv[1] + world_to_uv[3]; the lift a host draws its ground with gives the drawn
+   ground. The struct is copied at the call and the heightfield borrowed (btbh_gpu_texture_destroy of it clears the
+   anchor); the setting stays until the next call, for every scene present and prewarm, with or without volumes set.
+   NULL, or a heightfield NULL, clears it.
+   - Where: each anchored field's ray (a froxel's centre's at the grid's qualities, a pixel's at QUALITY_ANALYTIC) is
+     searched where it lies within the surface's heights (the heightfield's lowest and highest samples, scaled and
+     offset): 16 even steps find the first step under the surface and 4 false-position steps refine the crossing, each a
+     bilinear read of the heightfield; two fields with the same anchor_height share one search. Off the heightfield its
+     edges carry on (clamped, as the lift's). Where the ray never meets the surface (it runs level, rises from under it,
+     or starts under it: a camera inside a hill) the field is read at the point's own x and z, as the plane's rule does
+     where the ray runs level or away from the plane.
+   - The frames that draw an anchored field (a field with a density, ALONG_VIEW and ANCHOR_LIFT, with an anchor set) run
+     the anchor variants of the froxel pass (production_volume_froxel_anchor.comp, with
+     BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping production_volume_froxel_global_cap_anchor.comp) or of the
+     analytic pass (production_volume_analytic_anchor.frag); every other frame runs the passes it ran before, to the
+     byte. A present or prewarm that would run a missing variant fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+   - The IN_VOLUMES variants (BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) take the anchored fields from the grid at the
+     grid's qualities; at QUALITY_ANALYTIC they read them on the plane y = anchor_height (they have no free texture
+     slot).
+   - Every view takes the one anchor, each along its own camera's rays.
+   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the anchor it had: a NULL window; a heightfield that isn't one
+     (btbh_gpu_window_heightfield_create) or is another window's; a lift its own checks refuse (BTBHGPUSceneHeightLift:
+     flags beyond BTBH_GPU_SCENE_HEIGHT_LIFT_KEEP_NORMALS, which changes nothing here; reserved not 0; world_to_uv,
+     height_scale or height_offset not finite; a world_to_uv scale of 0). report may be NULL; otherwise only its result
+     and message are written.
+   Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_volume_anchor(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneHeightLift *anchor,
+    BTBHGPUSceneReport *report
+);
+/* Defined when btbh_gpu_window_scene_set_volume_anchor and BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT exist (since
+   0.29.0). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR 1
 
 /* The lazy creation log (since 0.11.0, asked for by Be The Bullet Hell v2): what a window's scene presents, renders to
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls

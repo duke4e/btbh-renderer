@@ -181,6 +181,28 @@ typedef struct BTBHVolumeInUniforms {
     BTBHVolumeAnalyticUniforms analytic;
 } BTBHVolumeInUniforms;
 
+/* (RFC 0019 phase 2, since 0.29.0) The heightfield anchor's block (production_volume_anchor.hlsli), which the anchor
+   variants read after their pass's own block: uv the lift's world_to_uv; lift its height scale (0 resolved to 1), its
+   height offset, and the lowest and highest lift its heightfield gives (btbh_volume_pack_anchor). */
+typedef struct BTBHVolumeAnchorUniforms {
+    float uv[4];
+    float lift[4];
+} BTBHVolumeAnchorUniforms;
+
+/* The froxel pass's anchor variants' block (production_volume_froxel_anchor.comp and
+   production_volume_froxel_global_cap_anchor.comp): the froxel block, then the anchor's. */
+typedef struct BTBHVolumeFroxelAnchorUniforms {
+    BTBHVolumeFroxelUniforms froxel;
+    BTBHVolumeAnchorUniforms anchor;
+} BTBHVolumeFroxelAnchorUniforms;
+
+/* The analytic pass's anchor variant's block (production_volume_analytic_anchor.frag): the analytic block, then the
+   anchor's. */
+typedef struct BTBHVolumeAnalyticAnchorUniforms {
+    BTBHVolumeAnalyticUniforms analytic;
+    BTBHVolumeAnchorUniforms anchor;
+} BTBHVolumeAnalyticAnchorUniforms;
+
 /* ---- Small helpers ---- */
 
 static inline float btbh_volume_dot3(const float a[3], const float b[3]) {
@@ -432,9 +454,10 @@ static inline bool btbh_volume_check_field(const BTBHGPUSceneVolumeField *field,
             return false;
         }
     }
+    /* (Since 0.29.0 ANCHOR_LIFT, which needs ALONG_VIEW.) */
     const uint32_t known = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_INVERT |
         BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT | BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS |
-        BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT;
+        BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
     const bool rect_zero = field->world_rect[0] == 0.0f && field->world_rect[1] == 0.0f &&
         field->world_rect[2] == 0.0f && field->world_rect[3] == 0.0f;
     const bool rect_area = field->world_rect[2] > field->world_rect[0] && field->world_rect[3] > field->world_rect[1];
@@ -442,6 +465,9 @@ static inline bool btbh_volume_check_field(const BTBHGPUSceneVolumeField *field,
     const char *problem = NULL;
     if ((field->flags & ~known) != 0u) {
         problem = "flags has an unknown bit";
+    } else if ((field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT) != 0u &&
+               (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) == 0u) {
+        problem = "flags has ANCHOR_LIFT without ALONG_VIEW";
     } else if (field->channel > 3u) {
         problem = "channel is above 3";
     } else if (field->previous_texture != NULL && field->texture == NULL) {
@@ -1000,6 +1026,153 @@ static inline float btbh_volume_field_value(const BTBHVolumeFieldUniforms *field
         value = 1.0f - value;
     }
     return value;
+}
+
+/* ---- The heightfield anchor (RFC 0019 phase 2, since 0.29.0: BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT) ---- */
+
+/* The even steps that find the first step of an anchored field's ray under the surface, and the false-position steps
+   (Illinois) that refine the crossing within it (production_volume_anchor.hlsli's VOLUME_ANCHOR_STEPS and _REFINE). */
+#define BTBH_VOLUME_ANCHOR_STEPS 16u
+#define BTBH_VOLUME_ANCHOR_REFINE 4u
+/* How far the search's span reaches past the lift's lowest and highest (world units, plus this share of the larger's
+   size): the GPU's filtering never leaves it, and a flat heightfield (lowest = highest) still spans a step. */
+#define BTBH_VOLUME_ANCHOR_MARGIN 0.001f
+#define BTBH_VOLUME_ANCHOR_MARGIN_SHARE 0.0001f
+
+/* The anchor's block from a lift (its checks passed, a heightfield set) and its heightfield's lowest and highest sample
+   as the GPU holds them. */
+static inline void btbh_volume_pack_anchor(const BTBHGPUSceneHeightLift *lift, float low, float high,
+    BTBHVolumeAnchorUniforms *out) {
+    memset(out, 0, sizeof(*out));
+    memcpy(out->uv, lift->world_to_uv, sizeof(out->uv));
+    const float scale = lift->height_scale == 0.0f ? 1.0f : lift->height_scale;
+    float lowest = scale * low + lift->height_offset;
+    float highest = scale * high + lift->height_offset;
+    if (lowest > highest) {
+        const float swap = lowest;
+        lowest = highest;
+        highest = swap;
+    }
+    const float margin = BTBH_VOLUME_ANCHOR_MARGIN +
+        BTBH_VOLUME_ANCHOR_MARGIN_SHARE * fmaxf(fabsf(lowest), fabsf(highest));
+    out->lift[0] = scale;
+    out->lift[1] = lift->height_offset;
+    out->lift[2] = lowest - margin;
+    out->lift[3] = highest + margin;
+}
+
+/* Whether a field is read on the anchor's surface: a density, ALONG_VIEW and ANCHOR_LIFT. A frame with one, and an
+   anchor set, runs the anchor variants. */
+static inline bool btbh_volume_field_anchored(const BTBHGPUSceneVolumeField *field) {
+    const uint32_t both = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+    return field->density > 0.0f && (field->flags & both) == both;
+}
+
+static inline bool btbh_volume_anchored(const BTBHGPUSceneVolumes *volumes) {
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        if (btbh_volume_field_anchored(&volumes->fields[index])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The heightfield's h at (u, v), read bilinearly with clamped edges: the tests' copy of the GPU's read. */
+typedef float (*BTBHVolumeHeightReader)(void *context, float u, float v);
+
+/* How far the ray c + t d lies above the anchored surface y = anchor + scale * h + offset at t. */
+static inline float btbh_volume_anchor_above(const BTBHVolumeAnchorUniforms *a, float anchor, const float c[3],
+    const float d[3], float t, BTBHVolumeHeightReader height, void *context) {
+    const float x = c[0] + d[0] * t;
+    const float z = c[2] + d[2] * t;
+    const float h = height(context, x * a->uv[0] + a->uv[2], z * a->uv[1] + a->uv[3]);
+    return c[1] + d[1] * t - (anchor + a->lift[0] * h + a->lift[1]);
+}
+
+/* Where the ray c + t (p - c) first meets the surface y = anchor + scale * h(x, z) + offset: its t (0 or more), or -1
+   where it doesn't (it runs level; it starts under the surface; it leaves the lift's heights without meeting it). The
+   search spans the part of the ray within the lift's heights (anchor plus lift[2]..lift[3]):
+   BTBH_VOLUME_ANCHOR_STEPS even steps find the first under the surface, BTBH_VOLUME_ANCHOR_REFINE Illinois
+   false-position steps refine the crossing in that step, and the last bracket's line gives t. production_volume_anchor
+   .hlsli's volume_anchor_t. */
+static inline float btbh_volume_anchor_t(const BTBHVolumeAnchorUniforms *a, float anchor, const float c[3],
+    const float p[3], BTBHVolumeHeightReader height, void *context) {
+    const float d[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+    if (fabsf(d[1]) < 1.0e-6f) {
+        return -1.0f;
+    }
+    const float t_low = (anchor + a->lift[2] - c[1]) / d[1];
+    const float t_high = (anchor + a->lift[3] - c[1]) / d[1];
+    const float t0 = fmaxf(fminf(t_low, t_high), 0.0f);
+    const float t1 = fmaxf(t_low, t_high);
+    if (!(t1 > t0)) {
+        return -1.0f;
+    }
+    float ta = t0;
+    float fa = btbh_volume_anchor_above(a, anchor, c, d, t0, height, context);
+    if (!(fa > 0.0f)) {
+        return fa == 0.0f ? t0 : -1.0f;
+    }
+    float tb = t1;
+    float fb = 0.0f;
+    bool found = false;
+    for (uint32_t step = 1u; step <= BTBH_VOLUME_ANCHOR_STEPS; ++step) {
+        const float t = t0 + (t1 - t0) * ((float)step / (float)BTBH_VOLUME_ANCHOR_STEPS);
+        const float f = btbh_volume_anchor_above(a, anchor, c, d, t, height, context);
+        if (f <= 0.0f) {
+            tb = t;
+            fb = f;
+            found = true;
+            break;
+        }
+        ta = t;
+        fa = f;
+    }
+    if (!found) {
+        return -1.0f;
+    }
+    int side = 0;
+    for (uint32_t step = 0u; step < BTBH_VOLUME_ANCHOR_REFINE; ++step) {
+        const float t = ta + (tb - ta) * fa / (fa - fb);
+        const float f = btbh_volume_anchor_above(a, anchor, c, d, t, height, context);
+        if (f > 0.0f) {
+            ta = t;
+            fa = f;
+            if (side == 1) {
+                fb *= 0.5f;
+            }
+            side = 1;
+        } else {
+            tb = t;
+            fb = f;
+            if (side == -1) {
+                fa *= 0.5f;
+            }
+            side = -1;
+        }
+    }
+    return ta + (tb - ta) * fa / (fa - fb);
+}
+
+/* Where an anchored field (ANCHOR_LIFT with ALONG_VIEW) is read for p, the camera at c: where the ray meets the
+   anchor's surface, or (no meeting) p's own x and z, as the plane's rule where the ray runs level or away from it. Any
+   other field: btbh_volume_field_point. */
+static inline void btbh_volume_anchor_field_point(const BTBHVolumeFieldUniforms *field,
+    const BTBHVolumeAnchorUniforms *a, BTBHVolumeHeightReader height, void *context, const float c[3], const float p[3],
+    float out[2]) {
+    const uint32_t both = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+    if (a == NULL || (field->info[1] & both) != both) {
+        btbh_volume_field_point(field, c, p, out);
+        return;
+    }
+    const float t = btbh_volume_anchor_t(a, field->misc[1], c, p, height, context);
+    if (t >= 0.0f) {
+        out[0] = c[0] + (p[0] - c[0]) * t;
+        out[1] = c[2] + (p[2] - c[2]) * t;
+    } else {
+        out[0] = p[0];
+        out[1] = p[2];
+    }
 }
 
 /* ---- The global medium's start and ramp (since 0.19.1: global_start, global_ramp) ---- */
@@ -1901,9 +2074,12 @@ static inline void btbh_volume_analytic_global_capped(const float optical[3], co
 /* One pixel at the analytic tier: (S rgb, T) for the segment of the eye's ray from view depth near to `z` (the surface,
    or far for the background); `point` any world point on the ray beyond the camera (the surface's). Since 0.20.0 the
    global medium takes its own cap (u->scales[1], btbh_volume_global_cap; 0: none) where it passes it
-   (btbh_volume_analytic_global_capped); short of it the pixel is the one without the cap, to the bit. */
-static inline void btbh_volume_analytic(const BTBHVolumeAnalyticUniforms *u, const float point[3], float z,
-    BTBHVolumeFieldReader reader, void *context, float out[4]) {
+   (btbh_volume_analytic_global_capped); short of it the pixel is the one without the cap, to the bit. Since 0.29.0
+   (production_volume_analytic_anchor.frag) with `anchor` an ANCHOR_LIFT field is read where the ray meets the
+   anchor's surface (btbh_volume_anchor_field_point, its heightfield through `height`); NULL: on its plane. */
+static inline void btbh_volume_analytic_anchored(const BTBHVolumeAnalyticUniforms *u,
+    const BTBHVolumeAnchorUniforms *anchor, BTBHVolumeHeightReader height, void *height_context, const float point[3],
+    float z, BTBHVolumeFieldReader reader, void *context, float out[4]) {
     out[0] = 0.0f;
     out[1] = 0.0f;
     out[2] = 0.0f;
@@ -1960,7 +2136,7 @@ static inline void btbh_volume_analytic(const BTBHVolumeAnalyticUniforms *u, con
             continue;
         }
         float xz[2];
-        btbh_volume_field_point(field, camera, point, xz);
+        btbh_volume_anchor_field_point(field, anchor, height, height_context, camera, point, xz);
         float uv[2];
         if (!btbh_volume_field_uv(field, xz, uv)) {
             continue;
@@ -2012,6 +2188,13 @@ static inline void btbh_volume_analytic(const BTBHVolumeAnalyticUniforms *u, con
     }
     out[3] = transmittance;
     btbh_volume_cap(u->camera_position[3], out);
+}
+
+/* One pixel at the analytic tier without an anchor (production_volume_analytic.frag): every ALONG_VIEW field on its
+   plane. */
+static inline void btbh_volume_analytic(const BTBHVolumeAnalyticUniforms *u, const float point[3], float z,
+    BTBHVolumeFieldReader reader, void *context, float out[4]) {
+    btbh_volume_analytic_anchored(u, NULL, NULL, NULL, point, z, reader, context, out);
 }
 
 /* ---- Packing (the renderer's, from the host's setting) ---- */
