@@ -6,6 +6,83 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.30.0: glTF flat normals for a primitive without NORMAL
+
+On `feature/0.30.0-gltf-flat-normals` (from master `0ff9583b`, v0.28.0; not on 0.29.0's candidate). glTF 2.0 (3.7.2.1,
+Meshes): "When normals are not specified, client implementations MUST calculate flat normals and the provided tangents
+(if present) MUST be ignored." The loader gave every vertex of such a primitive the normal (0, 1, 0), so each face was
+lit as if it looked straight up (seen from behind, straight down), and it kept the primitive's `TANGENT`. No function,
+struct or shader changed. A primitive with `NORMAL` loads to the byte as before, and a frame without a glTF primitive
+lacking `NORMAL` draws as 0.28.0.
+
+#### What changes
+
+- **Flat normals** (`btbh_gpu_model.c`): each triangle of a triangle primitive without `NORMAL` takes, on its three
+  vertices, the unit normal round which its corners turn counter-clockwise in the file (glTF's front face, so outward),
+  computed in the file's space before 0.28.0's reversal and then put through the node's normal matrix as a file's
+  `NORMAL` is (the identity for a skinned primitive; a mirroring node's turns it with the mirror). So it is outward for
+  the renderer's clockwise front. A triangle without area keeps (0, 1, 0).
+- **Split vertices:** an indexed primitive is expanded to one vertex a corner, each with its source vertex's uv, colour,
+  joints and weights, and its indices become 0, 1, 2, ... (after a sparse accessor's fixup; reversed in threes as
+  before). An index-less primitive has three vertices a triangle already and keeps its count.
+  `btbh_gpu_model_mesh_info` gives the new vertex count (the index count is the file's);
+  `btbh_gpu_model_mesh_copy_positions` and `btbh_gpu_model_mesh_copy_indices` give the vertices and indices drawn, each
+  triangle clockwise round its outward normal as before. The model's bounds and each primitive's joint boxes (0.27.0's
+  TAAU moving bodies) still come from the file's vertices. Memory: 96 bytes a corner, about six times a closed mesh's
+  shared vertices; a primitive of more than 44,739,242 corners (a vertex range past 4 GiB) fails the load.
+- **Tangents:** without `NORMAL` the file's `TANGENT` is ignored; each triangle takes the loader's default tangent (+x,
+  w 1) made perpendicular to its normal (+z where the normal lies within about 26 degrees of the x axis), through the
+  node's transform as a `TANGENT` is. Not MikkTSpace (glTF's SHOULD): the loader makes none for any primitive without
+  `TANGENT`, so a normal map on such a primitive is read along this frame.
+- **Unchanged:** primitives with `NORMAL`, custom meshes, and the Assimp path (its `aiProcess_GenSmoothNormals` already
+  makes normals where a file has none: smooth ones, for the formats it loads and for a glTF cgltf can't parse).
+
+#### What it does to a host's pictures
+
+Only glTF primitives without `NORMAL` change: each face is lit by its own normal, as a glTF viewer lights it.
+- **Be The Bullet Hell v2:** none of its 1,779 glTF and GLB files (`v2/assets`, `customModels`, `out`, `unityModels`,
+  `tools`; each file's JSON read, nothing changed) has a drawn triangle primitive without `NORMAL`: no picture changes,
+  nothing to adopt. (The 15 files without it in that repository are test models under `City Generator
+  (r3d)/Vendor/BTBHRenderer`, an old vendored copy of this renderer.)
+- **CHIMERA:** none of its 375 (`assets-cache/models`, `art/decor`): no picture changes.
+
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 79/79** (the glTF winding smoke carries the new checks; 127 shaders, SPIR-V and MSL present).
+- **The glTF winding smoke** (`Tests/Fixtures/flat-cube*.gltf`): four cubes without `NORMAL`, their triangles
+  `winding-cube.gltf`'s: `flat-cube.gltf` (8 corners shared by 36 indices, a uv each, a `TANGENT` along +y to ignore),
+  index-less, under a mirroring node with sparse positions and indices (the base data wrong where the sparse values
+  right it), and skinned on two joints with its node mirrored (glTF ignores it). Each draws what its twin with the
+  normals given draws, under the three sun filters and the three culls: 36 comparisons, 0 px each (and so the clockwise
+  reference within its twin's bounds). Read back from the GPU: 36 vertices, three a triangle, each with its face's
+  outward normal and the triangle clockwise round it, a unit tangent at right angles to it (w -1 under the mirror), the
+  uv, joints and weights of the corner it came from; the bounds and joint boxes the shared corners'. The 7 primitives
+  with `NORMAL` (`winding-cube*.gltf`, `skinned-quad.gltf`, `skinned-two-part.gltf`), their vertices and indices on the
+  GPU, hash to what 0.28.0's loader made (recorded with this smoke on master's loader, where the flat checks fail: 8
+  vertices).
+- **Identity** against the 0.28.0 build's images (`btbh-wt-0280-base`; this tree before the change matched them, 0 px
+  in 421 images in the four modes), the four modes (plain, shared meshes, no runs, runs verified) and the same through
+  `present_views`: 412 of 421 images 0 px different in every run, 0 run-verify mismatches. The 9 that differ are the
+  runs smoke's, the same 384 px in every run: it draws `instanced-transformed-default-material.gltf`, a triangle
+  (0, 0, 0), (1, 0, 0), (0, 1, 1) without `NORMAL` in two primitives, double-sided.
+  - `runs-unshadowed`, `runs-sun`, `runs-sorted` (22 px each, at most 60 levels) and `runs-omni` (22 px, 115): the
+    street's camera sees the triangle's back. Its flat normal is (0, -0.71, 0.71), which 0.28.0's rule turns toward the
+    viewer, (0, 0.71, -0.71): it takes the sun (0.44 of it). The old (0, 1, 0) turned to (0, -1, 0) and took none. Its
+    slivers are brighter: the changed pixels' mean red 130 before, 177-185 now.
+  - `runs-cascades` (207 px, 8 levels): the slivers are faint under the radiance cascades; their low-resolution direct
+    light and normal-weighted reconstruction spread the change into a faint halo.
+  - `runs-waterfront-cascades-0` and `-1`, `runs-waterfront-rain-0` and `-1` (34, 6, 40 and 9 px; 86-97 levels): the
+    same triangles at the waterfront, turned about y, wet, under the spot and the lamps: brighter (mean 89-104 before,
+    106-145 now).
+  - The same smoke with the fixture's flat normals written into it as `NORMAL` draws the new pictures to the byte (the
+    nine, 0 px, plain and runs verified): the new pixels are what the triangle with its normal given draws.
+- **The Swift suite** (with the GPU tests): 309 tests, 2 skipped, 0 failures, as on this tree before the change; no
+  expectation changed (the tests that draw `sparse-attributes-and-indices.gltf`, a triangle without `NORMAL`, pass).
+- **clang 19.1.5** `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`: `btbh_gpu_model.c` and the smoke
+  clean.
+- Not run: macOS, Linux, v2 and CHIMERA themselves.
+
 ## [0.28.0] — 2026-12-04
 
 0.28.0: an FX card on the fast unlit pipeline for Be The Bullet Hell v2's effects style (RFC 0026), and two fixes its
