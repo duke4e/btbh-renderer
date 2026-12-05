@@ -4,6 +4,15 @@
 // medium (uniform and height fog, in closed form) and the ALONG_VIEW fields (production_volume_analytic.hlsli). Blended
 // as the grid's apply (dst * T + S), with the opacity capped. One view's (production_post.vert or
 // production_post_view.vert). btbh_gpu_volumes.h's btbh_volume_analytic is the reference.
+//
+// (Since 0.29.0, RFC 0019 phase 2) production_volume_analytic_anchor.frag is this source with BTBH_VOLUME_ANCHOR 1, the
+// pass of a frame with an anchored field (ALONG_VIEW and ANCHOR_LIFT, with the window's volume anchor set): the
+// heightfield in slot 5, the anchor's block after the analytic block (production_volume_anchor.hlsli;
+// btbh_volume_analytic_anchored is its reference). Without the define this source is what it was, to the byte.
+
+#ifndef BTBH_VOLUME_ANCHOR
+#define BTBH_VOLUME_ANCHOR 0
+#endif
 
 #include "production_volume.hlsli"
 
@@ -17,6 +26,10 @@ Texture2D<float4> volume_field1_texture : register(t3, space2);
 SamplerState volume_field1_sampler : register(s3, space2);
 Texture2D<float4> volume_field1_previous_texture : register(t4, space2);
 SamplerState volume_field1_previous_sampler : register(s4, space2);
+#if BTBH_VOLUME_ANCHOR
+Texture2D<float4> volume_anchor_texture : register(t5, space2);
+SamplerState volume_anchor_sampler : register(s5, space2);
+#endif
 
 // btbh_gpu_volumes.h's BTBHVolumeAnalyticUniforms.
 cbuffer AnalyticUniforms : register(b0, space3)
@@ -36,8 +49,16 @@ cbuffer AnalyticUniforms : register(b0, space3)
     // The pixels this view's pass owns (production_volume_apply.frag's owner_first and owner_second).
     float4 volume_owner_first;
     float4 volume_owner_second;
+#if BTBH_VOLUME_ANCHOR
+    // btbh_gpu_volumes.h's BTBHVolumeAnchorUniforms (BTBHVolumeAnalyticAnchorUniforms).
+    float4 volume_anchor_uv;
+    float4 volume_anchor_lift;
+#endif
 };
 
+#if BTBH_VOLUME_ANCHOR
+#include "production_volume_anchor.hlsli"
+#endif
 #include "production_volume_analytic.hlsli"
 
 struct FragmentInput

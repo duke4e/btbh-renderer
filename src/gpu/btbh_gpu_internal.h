@@ -431,6 +431,10 @@ struct BTBHGPUWindow {
     BTBHGPUSceneVolume volume_list[BTBH_GPU_SCENE_MAX_VOLUMES];
     bool volumes_set;
     BTBHGPUSceneVolumeReport volume_report;
+    /* RFC 0019 phase 2 (since 0.29.0; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volume_anchor set (copied, its
+       heightfield borrowed: btbh_gpu_window_volumes_forget_texture clears it), kept until the next call; heightfield
+       NULL: none. */
+    BTBHGPUSceneHeightLift volume_anchor;
     /* A lost swapchain surface (0.24.1; btbh_gpu_window_acquire_swapchain, btbh_gpu_window_surface_frame_start).
        surface_lost: an acquire failed because the surface is gone (Android destroys it in the background); the frames
        are skipped, and SDL is not asked for an image, until a frame's start has made it again. surface_released: the
@@ -506,6 +510,10 @@ struct BTBHGPUTexture {
        BTBHGPUSceneHeightLift.heightfield takes (btbh_gpu_texture_is_heightfield), and its heights on the CPU
        (width x height floats, row by row), for the opaque sort. NULL for every other texture. */
     float *heights;
+    /* RFC 0019 phase 2 (since 0.29.0): a heightfield's lowest and highest sample as the GPU holds them (rounded to
+       halves), which bound the volume anchor's search; 0 for every other texture. */
+    float height_low;
+    float height_high;
     /* Set while models share it (BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES): the share owns it,
        so btbh_gpu_texture_destroy leaves it alone; the last model that holds it frees it. */
     BTBHGPUModelTextureShare *share;

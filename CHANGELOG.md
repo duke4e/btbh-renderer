@@ -6,6 +6,185 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.29.0: a heightfield anchor for volume fields (RFC 0019 phase 2)
+
+On `feature/0.29.0-volume-height-anchor` (from master `0ff9583b`, v0.28.0), asked for by CHIMERA: an `ALONG_VIEW`
+field can be read where the eye's ray meets the ground's heightfield instead of one plane. CHIMERA reads its fog of war
+on the plane y = 0.35, which moves the sight edge about 4.0 m toward the camera on its terrain level 2 (0.15 m on level
+0), and rewrites both field writes per camera on the CPU meanwhile (`fog_warp.rs`). New: one function, one field flag
+bit and one `HAS_` macro; no struct changed. Shaders: 130 (three new, the anchor variants, with metallibs). A window
+that never sets an anchor draws byte for byte as 0.28.0, and the 384 existing shader files compile to 0.28.0's bytes.
+Design and alternatives: RFC 0019, "Phase 2: the heightfield anchor".
+
+#### Added
+
+- **`btbh_gpu_window_scene_set_volume_anchor(window, const BTBHGPUSceneHeightLift *anchor, report)`**: the window's
+  volume anchor, RFC 0012's lift as a lifted batch takes it (a heightfield from `btbh_gpu_window_heightfield_create`,
+  `world_to_uv`, `height_scale`, `height_offset`). Copied; the heightfield borrowed (destroying it clears the anchor);
+  NULL or a NULL heightfield clears it. It stays across `btbh_gpu_window_scene_set_volumes` calls. Refused, keeping the
+  anchor it had: a texture that isn't a heightfield or is another window's, and what the lift's own checks refuse
+  (`KEEP_NORMALS` is taken and changes nothing).
+- **`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT`** (field flags bit 5, 32; refused without `ALONG_VIEW`): the field's plane
+  y = `anchor_height` is lifted by the anchor, so the texture is read where the eye's ray first meets
+  y = `anchor_height` + `height_scale` · h + `height_offset` (`anchor_height` 0 for a heightfield of world heights).
+  Without an anchor set the field reads its plane, to the byte.
+- **`BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`.**
+- **Three shaders:** `production_volume_froxel_anchor.comp`, `production_volume_froxel_global_cap_anchor.comp` and
+  `production_volume_analytic_anchor.frag`, the froxel and analytic passes' sources with `BTBH_VOLUME_ANCHOR 1` and the
+  new `production_volume_anchor.hlsli`. A frame with an anchored field (a density, `ALONG_VIEW`, the bit, an anchor set)
+  runs them; every other frame runs what it ran. The prewarm makes them for the setting and anchor set when it runs.
+- **The search:** within the part of each ray between the surface's lowest and highest heights (the heightfield's
+  lowest and highest samples, kept at its creation), 16 even steps find the first one under the surface and 4 Illinois
+  false-position steps refine the crossing: 21 bilinear reads of the heightfield a froxel (or an analytic pixel), the
+  lift's own sampling. Two fields with the same `anchor_height` share one search. Off the heightfield its edges carry on
+  (clamped); where the ray never meets the surface, the point's own x and z, as the plane's rule.
+- **The CPU reference** (`btbh_gpu_volumes.h`): `btbh_volume_anchor_t`, `btbh_volume_anchor_field_point`,
+  `btbh_volume_pack_anchor` and `btbh_volume_analytic_anchored`.
+- **`btbh_gpu_volumes_bench`:** `BTBH_VOLUMES_BENCH_ANCHOR=[two][,lid][,pair]`.
+
+#### Measured
+
+This PC (RTX 3070 Ti, Vulkan), under the perf lock; `btbh_gpu_volumes_bench` with the full setting and
+`BTBH_VOLUMES_BENCH_ANCHOR=two,lid,pair` (CHIMERA's two fields, both anchored, over a lid 31 units deep that nearly
+every froxel reads; the "off" configurations draw the same volumes on their plane), 48 rounds, the renderer's cost log
+(`volume_ms`, the volume group by itself; medians of 520 frames, off then on, ms):
+
+| Setting | One view | Split |
+| --- | --- | --- |
+| `LOW`, the Deck preset (960 x 600 to 1280 x 800) | 0.228, 0.242 (+0.014) | 0.276, 0.282 (+0.006) |
+| `MEDIUM`, 1440p (CHIMERA's High) | 0.357, 0.370 (+0.013) | 0.495, 0.496 (+0.001) |
+| `HIGH`, 4K (CHIMERA's Ultra) | 0.729, 0.754 (+0.025) | 1.162, 1.186 (+0.025) |
+| `ANALYTIC`, 1440p (every pixel searches) | 0.376, 0.480 (+0.104) | 0.364, 0.472 (+0.108) |
+
+The grid pays about 0.01-0.03 ms; the whole frame (`gpu_ms`) moves within its noise. The bench's wall-clock pairs were
+too noisy to use that hour (another job used the GPU in bursts outside the lock); a first `MEDIUM` cost-log run hit the
+same bursts and was run again. CPU: the setter copies 40 bytes; a frame packs a 32-byte block; a heightfield's lowest
+and highest samples are found once, at its creation.
+
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
+- **`check.ps1` 80/80** (the new `btbh_gpu_volume_anchor_smoke`; 130 shaders, SPIR-V and MSL present).
+- **The anchor smoke** (640 x 360, a terrain of two levels 2.5 units apart, CHIMERA's two fields): the sight edge
+  against the CPU's projection of the line z = -2 on each level, worst over 228 columns on level 0 and 251 on level 2:
+  `ANALYTIC` 0.06 and 0.09 px; `MEDIUM` 2.84 and 1.77 px (the grid's half froxel, 3.3 px, as the plane's on level 0);
+  `MEDIUM` with the global cap the same. The same fields on the plane y = 0: level 0 the same, level 2 55.04 px lower,
+  where the CPU puts it (55.62 px, 3 units nearer the camera). Two views (one over each level): 0.06 and 0.09 px at
+  `ANALYTIC`, 2.84 and 1.77 at `MEDIUM`. Every `ANALYTIC` pixel against `btbh_volume_analytic_anchored`: 647,850 values,
+  66 outside 1 % + 2e-3 (a thousandth allowed), worst 2.99 times it. The plane to the byte at `ANALYTIC` and
+  `MEDIUM`: the bit without an anchor, an anchor no field takes, cleared, a lift without a heightfield, a destroyed
+  heightfield: 0 px each (the anchor taken: 22,407 and 26,796 px). A flat heightfield reads the plane's picture (0
+  values off by 0.01). The refusals; the prewarm (0 made after it at `ANALYTIC` and `MEDIUM`, one view and two; without
+  it the log names the anchor variant); a shader directory without either variant fails a frame that needs it, naming
+  it.
+- **The volumes test:** the C search against fine steps, 2 µm (two levels, 200 rays) and 6 µm (a three-level envelope,
+  400 rays), the plane's point from a flat heightfield within 1 µm (and at `anchor_height` -5e4, 5e4 and 1e5), the
+  refusal of the bit without `ALONG_VIEW`.
+- **Review 1** (an independent review: no blocker; one should-fix, five nits, all fixed):
+  - **S1, the smoke couldn't tell a broken march from a right one** (its rays all met flat ground drawn as the
+    heightfield). It now starts with a ridge in front of a valley: two steep ridges on a rolling floor (6,968 of 47,211
+    sampled rays cross the surface more than once), drawn over a flat ground 2 units under it (every pixel's own point
+    is off its crossing), two fields of smooth waves at anchor heights 0 and 0.75 (the second misses the first's
+    search). Every `ANALYTIC` pixel against `btbh_volume_analytic_anchored`: 69 of 567,042 values outside 1 % + 2e-3;
+    every `MEDIUM` froxel's extinction against the anchored read: 36 of 248,832; at most a thousandth each. The
+    review's four broken copies of `production_volume_anchor.hlsli` now fail it at `ANALYTIC`: one step 118,933
+    outliers, no refinement 56,542, the last crossing 98,857, no crossing 531,255 (the file restored byte for byte
+    after, its SPIR-V as before). The edge tolerances follow the measures: a quarter pixel at `ANALYTIC` (0.06-0.09
+    measured), half a froxel in the grid (3.4 px; 1.77-2.84 measured); level 0's edge on the anchor and on the plane
+    agree to a twentieth of a pixel.
+  - **N1:** the search's span also widens by a ten-thousandth of `anchor_height`, so a flat heightfield at any height
+    keeps a span in float. Before it, the search lost its span from about 32,768 up (float's step there, 0.0039, past
+    the 2 mm span) and read the point's own x, z; the volumes test's cases, -5e4, 5e4 and 1e5, all lie past it.
+  - **N2-N5:** the anchor meets a lifted ground at its vertices and planar cells, not everywhere (the header, the RFC);
+    ADOPT's prewarm line (CHIMERA calls no prewarm); `BY_HEIGHT`'s comment names `ANCHOR_LIFT`; the anchor variants'
+    CMake regex escapes its dot as its neighbours do (`\\.`).
+  - **After the fixes:** `check.ps1` 80/80; identity, plain and runs verified, 421 images each, 0 px different, 0
+    run-verify mismatches; the 384 existing shader files still 0.28.0's bytes.
+- **Review 2** (a delta review of review 1's fixes: no blocker; two should-fixes in the tests, two nits, all fixed):
+  - **The C reference marches as the shader does**, so a fault in both would pass. The ridge now also checks the march
+    against an independent one of 2,000 fine steps with no false position: field 0's anchored point lies within 1 cm
+    of the first crossing on 46,848 of 47,211 sampled rays, field 1's on 46,901 (at least 99 % asserted; the rest pass
+    over a crest thinner than a step). A last-crossing fault put in both the shader and the C copy passes the
+    per-pixel check (4 outliers) and fails this one (40,273 and 40,331 of 47,211); both files restored byte for byte
+    after.
+  - **The plane's 0.58 px on level 2 was the measurement's:** three columns by the ramp have no contrast and took a
+    noise crossing 54 px off. Columns with less than half their plateau's contrast are skipped; the plane's level-2
+    edge is now measured per column where the CPU puts it and asserted as the rest: 0.16 px at `ANALYTIC`, 2.91 in
+    the grid.
+  - **The N1 cases** are -5e4, 5e4 and 1e5 (the old code lost its span from 32,768 up); "planar cell" for "flat
+    cell".
+- **Identity** against the 0.28.0 build's images (`btbh-wt-0280-base`), the four modes (plain, shared meshes, no runs,
+  runs verified) and the same four through `present_views`: 421 images each, 0 px different, every DIFFERS list
+  empty, 0 run-verify mismatches.
+- **Shader bytes:** all 384 files (SPIR-V, MSL, reflection) of the 127 existing shaders match a 0.28.0 build's of this
+  tree; nine files are new.
+- **The volumes smoke** with `BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS` set to the 0.28.0 build's shaders: 0 px in its five
+  frames and the five with `maximum_opacity` 0.25.
+- **The Swift suite** (with the GPU tests): 309 tests, 2 skipped, 0 failures.
+- **clang 19.1.5** (the Swift toolchain's) `-Wall -Wextra -Wpedantic -Werror`, natively and with `__APPLE__`: the core's
+  two touched files, the anchor smoke, the volumes smoke and the bench clean; the volumes test natively.
+- Not run: macOS, Linux, a Steam Deck, CHIMERA itself.
+
+#### Known
+
+- **On a general heightfield** a feature thinner than one of the 16 steps (a sixteenth of the ray's span between the
+  lowest and highest heights) can be stepped over, and a later crossing taken. CHIMERA's sheet, never steeper than its
+  lines of sight, has one crossing a ray.
+- **The `IN_VOLUMES` variants at `QUALITY_ANALYTIC`** read an anchored field on its plane (no texture slot for the
+  heightfield there); at `LOW` and up they take it from the grid, anchored.
+- **In the grid** the edge is as sharp as a froxel, as before (within half a froxel of the CPU's projection in the
+  smoke, the plane's too).
+- **Run only on Windows (Vulkan, RTX 3070 Ti).** The Mac's part is below.
+
+#### For the Mac (only it can check)
+
+- **The three metallibs** (`tools/check.sh` builds and asks for them on Darwin, as every shader's): the froxel
+  variant's MSL gives textures and samplers 0 to 6 and the records buffer 1, the analytic variant's 0 to 5; generated
+  and read here, never compiled to a metallib. If one fails, an anchored frame on Metal fails naming it (the plane's
+  frames don't need them): say so to the renderer.
+- **`btbh_gpu_volume_anchor_smoke` on Metal:** the edges (Apple's bilinear filtering of the RGBA16F heightfield and the
+  RGBA8 field: the per-pixel check allows 1 % and 2e-3, a thousandth of the values outside), the plane's frames to the
+  byte, the prewarm (0 made), the missing-variant refusal.
+- **`btbh_gpu_volumes_smoke` and the volumes test on Metal** (the shared shaders' bytes are unchanged; the C core's
+  packing is).
+- **The Swift suite on the Mac.**
+
+#### CHIMERA: to adopt it (ADOPT)
+
+- **Pin, bindings, shaders.** `renderer.pin` to the release (it is on v0.21.1). `crates/btbh-gpu-sys`'s bindgen
+  allowlist (`btbh_gpu_.*`, `BTBHGPU.*`, `BTBH_GPU_.*`) takes `btbh_gpu_window_scene_set_volume_anchor`,
+  `btbh_gpu_window_heightfield_create`, `BTBHGPUSceneHeightLift`, `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT` (32) and
+  `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR` by itself; add the safe wrappers it wants (a heightfield handle, the anchor call,
+  the flag in `chimera-platform`'s `gpu` re-exports). `tools/build_shaders.py` reads CMake's list, so it builds the
+  three new files (`production_volume_froxel_anchor.comp`, `production_volume_froxel_global_cap_anchor.comp`,
+  `production_volume_analytic_anchor.frag`), and their metallibs on the Mac.
+- **The heightfield, once a map** (`chimera-render/src/fog.rs`, `Fog::new`, where the field's `Warp` is made): the
+  warp's `sheet` is the surface it marches today (the sheet's heights `tops + LIFT`, a sample a texel of the field's
+  texture with the warp's margin, and its collar down to `FRAME_Y` past the map). Give `Warp` a getter for it and make
+  `btbh_gpu_window_heightfield_create(window, sheet, tw, th)` (`warp.size()`), kept with the field and destroyed with
+  it (which clears the anchor).
+- **The anchor** (in `chimera-platform/src/volumes.rs`, once when the field is made and again only if it is remade; it
+  stays until changed, so not every frame): `btbh_gpu_window_scene_set_volume_anchor` with that heightfield,
+  `world_to_uv` = `[1 / (rect[2] - rect[0]), 1 / (rect[3] - rect[1]), -rect[0] / (rect[2] - rect[0]),
+  -rect[1] / (rect[3] - rect[1])]` (`rect` the fields' own from `fog.rs`, "a texel a vertex, its middle on the vertex":
+  each sample then sits on its texel's middle), `height_scale` 1, `height_offset` 0. Clear it (NULL) when the map
+  goes. CHIMERA calls no prewarm, so the first frame with an anchored field makes the variant it runs (one compute
+  pipeline at `LOW` to `HIGH`: 1.6 ms here, in the lazy creation log). A prewarm makes the variants only for what is
+  set when it runs: the anchor and an anchored field both.
+- **The fields** (`chimera-render/src/fow.rs`, `Hymn::layers`): `flags | VOLUME_FIELD_ANCHOR_LIFT` on both the dusk
+  and the deep dusk, and `anchor_height` 0 (the sheet holds world heights) instead of `plane` (`FRAME_Y`). Their two
+  searches are one.
+- **Drop the CPU remap** (`fog.rs`): no `warp.stale` / `remap` / `rewarp`. Each write goes to its texture as
+  `Warp::put` lays the vertices' fog out (the same texels, `COPIED` past the edge, none further) without warping, and a
+  camera move writes nothing. `Fog::along` (where the field takes the fog for what CHIMERA draws over it at one plan
+  point) can keep `Warp::along` on the CPU, or follow the renderer's surface, which is now the same sheet.
+- **A/B:** level 2 at normal and strategic zoom with the bit against today's warp: the sight edge on the same ground
+  (the warp's own tolerance was about 0.1 m, `NEAR_ENOUGH`); `CHIMERA_FOG_LOG`'s write times lose the warp's share
+  (the camera writes); the frame's GPU time per the cost above. With an older renderer (no
+  `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`) keep the warp.
+- **Not affected:** `CHIMERA_VOLUMES=air` and `lit` (the sheet, not the field), and the qualities it uses (`LOW` to
+  `HIGH`, the grid). At `QUALITY_ANALYTIC` an `IN_VOLUMES` batch reads the field on its plane (Known).
+
 ### 0.28.1: the stencil mask
 
 The model pipelines bake the stencil's compare and write masks in (SDL takes them with the pipeline), and their slots

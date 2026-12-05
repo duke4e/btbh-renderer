@@ -958,7 +958,8 @@ presets, prewarm). CHIMERA's: 2-3 days, after moving its pin from 0.14.2.
 - **A free slot in the full scene shader,** for `IN_VOLUMES` on `SOFT_PARTICLE` and refraction (RFC 0013's options: the
   sun map's comparison binding on `GatherCmp`, or the world detail's three maps as one array).
 - **Fields that follow the ground:** an optional heightfield (RFC 0012's `BTBHGPUSceneHeightLift` heightfield) as
-  `ALONG_VIEW`'s surface, for v2's Height terrain hills.
+  `ALONG_VIEW`'s surface, for v2's Height terrain hills. Built in 0.29.0 for CHIMERA: "Phase 2: the heightfield
+  anchor" below.
 - **Grids fitted to each view's half.** The apply folded into the SSAO resolve where that runs, if 4K's numbers ask for
   it.
 - **If asked:**
@@ -1043,7 +1044,8 @@ presets, prewarm). CHIMERA's: 2-3 days, after moving its pin from 0.14.2.
   the plane part by the hill's height. Phase 2's heightfield anchor fixes it. Flat stages are exact.
   - **CHIMERA on v0.21.1** (2026-11-29, measured on its shots; its field read on the one plane y = 0.35): the sight
     edge moves toward the camera by about 4.0 m on its terrain level 2 and 0.15 m on level 0. It remaps the field
-    texture per ground height on the CPU meanwhile; a heightfield anchor here would remove that.
+    texture per ground height on the CPU meanwhile; a heightfield anchor here would remove that. Done in 0.29.0
+    ("Phase 2: the heightfield anchor").
 - **The sun map covers only what v2 fits it to.** A volume outside the map is taken as lit, and a tall column may leave
   its depth range (clamped).
 - **The four changed shaders.** Their SPIR-V changes, and the identity runs must prove their pictures don't.
@@ -1918,3 +1920,94 @@ After v2's tests of 0.19.0 (0.19.1, `feature/0.19.1-empty-volumes`):
       48-round third at 4K High; one view / split, ms): the Deck preset (`LOW`) -0.001 and -0.005 / -0.009 and 0.003;
       4K High (`HIGH`, FSR 3) 0.021, 0.037 and 0.029 / 0.011, 0.009 and 0.006. Nothing measurable at the Deck preset,
       about 0.03 ms at 4K High with one view. A tile-based GPU's cost of the extra load and store isn't measured.
+
+## Phase 2: the heightfield anchor (0.29.0, `feature/0.29.0-volume-height-anchor`)
+
+The first piece of phase 2, asked for by CHIMERA ("Fields that follow the ground" above). The rest of phase 2 is
+unchanged.
+
+**Why.** CHIMERA reads its fog of war (two `ALONG_VIEW` fields) where the eye's ray meets the plane y = 0.35. On its
+terrain level 2 that puts the sight edge about 4.0 m toward the camera, 0.15 m on level 0 ("Risks"). It works round it
+on the CPU: `RTS/crates/chimera-render/src/fog_warp.rs` rewrites both field writes for the camera, each texel taking the
+fog where the eye's line through it meets its sheet (secant steps a texel), anew whenever the camera moves.
+
+**What CHIMERA's ground is, and what it can hand over.** Custom meshes (`chimera-render/src/terrain.rs`): no height lift
+(RFC 0012) and no SDF terrain (RFC 0007). The heightfield it has is its fog sheet's: `fog.rs`'s `framed_heights` plus
+`LIFT` (0.12 m), the ground's upper envelope a metre a vertex, never steeper than 0.55 a metre, its edge never under the
+frame at 0.35. That is exactly the surface `fog_warp.rs` marches today (`Warp::new`'s `sheet`, with the warp's margin
+and its collar down to the plane), on the field texture's own lattice. It is static per map: one
+`btbh_gpu_window_heightfield_create` per map.
+
+### The decision
+
+- **The API (additive; no struct grows, nothing renumbered):**
+  - `btbh_gpu_window_scene_set_volume_anchor(window, const BTBHGPUSceneHeightLift *anchor, report)`: the window's one
+    anchor, RFC 0012's lift struct as it is (heightfield, `world_to_uv`, `height_scale`, `height_offset`). Copied; the
+    heightfield borrowed (destroying it clears the anchor); NULL, or a NULL heightfield, clears it. It stays across
+    `btbh_gpu_window_scene_set_volumes` calls: CHIMERA sets its volumes every frame and the anchor once per map.
+  - `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT` (field flags bit 5, refused without `ALONG_VIEW`): the field's plane
+    y = `anchor_height` is lifted by the anchor as a lift lifts a vertex, so the texture is read where the eye's ray
+    first meets y = `anchor_height` + `height_scale` · h(u, v) + `height_offset`. With world heights in the heightfield,
+    `anchor_height` is 0.
+  - `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`.
+  - **Not in the volumes struct:** the field is 112 bytes with no free byte but flag bits, and the setting 328 with no
+    pointer-sized hole; a heightfield per field would grow both. A game has one ground: one anchor a window.
+- **The search (`production_volume_anchor.hlsli`; `btbh_volume_anchor_t` in `btbh_gpu_volumes.h` its C copy):**
+  - The span: the part of the ray between the surface's lowest and highest heights. The heightfield's lowest and
+    highest halves are kept at its creation, then scaled, offset and widened by a millimetre and a ten-thousandth of
+    their size and of `anchor_height`'s (so that float keeps a span over a flat heightfield at any height; past about
+    1e6 units the search loses float precision as the plane's read does).
+  - 16 even steps over the span find the first one under the surface; 4 Illinois false-position steps refine the
+    crossing within it; the last bracket's line gives t. That is 21 bilinear reads of the RGBA16F heightfield, the
+    lift's own sampling (clamped edges). A ground drawn with the same lift meets the surface at its vertices and
+    wherever a lifted cell is planar; between vertices the lifted mesh is linear and the surface bilinear, so on a
+    curved cell they part by the bilinear's bulge (CHIMERA's sheet is a metre a vertex, its cells nearly planar).
+  - Two fields with the same `anchor_height` share one search (CHIMERA's two do).
+  - On CHIMERA's sheet, never steeper than its lines of sight (0.55 against 0.9), a ray's height over the surface falls
+    monotonically: one crossing, which the steps can't step over. The C copy lands within 6 µm of fine steps (the
+    volumes test, a three-level envelope seen from 30 m up); the smoke's sight edge lies within 0.1 px of the CPU's
+    projection at `ANALYTIC`. Over the smoke's two steep ridges (15 % of the rays cross the surface more than once)
+    99.2 % of the rays' points lie within 1 cm of a 2,000-step march's first crossing; the rest pass over a crest
+    thinner than a step.
+  - On a general heightfield a feature thinner than a step (a sixteenth of the span along the ray) can be stepped over,
+    and a later crossing is taken.
+- **Off the heightfield, and without one:**
+  - Off its rectangle the edges carry on (clamped, as the lift's).
+  - Where the ray never meets the surface (it runs level, it rises from under it, the camera is under it) the field is
+    read at the point's own x and z, the plane's rule where its ray runs level or away.
+  - Without an anchor (never set, cleared, its heightfield destroyed) a field with the bit reads its plane, and frames
+    with no anchored field run the passes they ran before, to the byte.
+- **The passes:** variants, as the global cap's. A frame with an anchored field (a density, `ALONG_VIEW`, the bit, an
+  anchor set) runs `production_volume_froxel_anchor.comp` (with the global cap
+  `production_volume_froxel_global_cap_anchor.comp`) or `production_volume_analytic_anchor.frag`. The heightfield takes
+  the froxel pass's seventh sampler (the records move to binding 7) and the analytic pass's sixth. The anchor's 32-byte
+  block follows the pass's own block. Every other frame binds and pushes what it did; the 384 existing shader files are
+  0.28.0's to the byte. The integrate and apply passes don't change: the grid carries the anchored density.
+- **Views:** every view takes the one anchor along its own camera's rays.
+- **The analytic tier:** per pixel in the analytic pass's variant. The `IN_VOLUMES` variants read the anchored fields
+  from the grid at `LOW` and up, but at `ANALYTIC` on their plane. The heightfield would be their sixteenth slot (the
+  lit particle with both shadow maps uses 15 of the 16 a stage has) and change the nine `_volumes` shaders' code for a
+  tier CHIMERA doesn't run (it runs `LOW` and up).
+- **Metal:** the three variants' MSL is generated and checked here (the froxel variant: textures and samplers 0 to 6,
+  the records at buffer 1; the analytic one: 0 to 5). Their metallibs and the smoke on Metal are the Mac's to run.
+- **Cost** (the renderer's cost log's `volume_ms` on this PC, the volumes bench with CHIMERA's two anchored fields over a
+  lid nearly every froxel reads, paired with the same volumes on their plane, medians of 520 frames, one view / split):
+  the Deck preset (`LOW`) +0.014 / +0.006 ms over 0.23 / 0.28; 1440p `MEDIUM` (CHIMERA's High) +0.013 / +0.001 over
+  0.36 / 0.50; 4K `HIGH` (CHIMERA's Ultra) +0.025 / +0.025 over 0.73 / 1.16; 1440p `ANALYTIC` +0.104 / +0.108 over
+  0.38 (every pixel searches). The whole frame moves within its noise. CPU: an O(1) setter and a 32-byte block a frame;
+  the heightfield's lowest and highest are found once at its creation. No memory but the variants' pipelines.
+
+### Alternatives
+
+1. **A height channel in the field texture** (8 bits in b or a): no new binding, so the `IN_VOLUMES` variants would
+   take it at `ANALYTIC` too. But 8-bit heights (8 cm steps over CHIMERA's 20 m), a scale and offset with no field to
+   hold them, and the heights written again with every fog write. Rejected.
+2. **A heightfield per field:** struct growth for nothing CHIMERA needs. Rejected.
+3. **CHIMERA's warp on the GPU** (a compute pass per field and camera rewriting the texture): an extra pass, texture and
+   history per field and view, and the warp's single-root assumption built in. Rejected.
+4. **The SDF terrain:** sphere-tracing an SDF per froxel costs more, and CHIMERA doesn't use it. A host on an SDF
+   terrain can bake its heights into a heightfield.
+5. **Secant steps from the plane's point** (`fog_warp.rs`'s): fewer reads on a monotone sheet, but no bracket: on a
+   general heightfield it can settle on a later crossing or leave the span. The even steps cost a fixed 21 reads.
+6. **One search a froxel column** (all slices of a column share the ray; `groupshared` in the froxel pass): about 48
+   times fewer searches at `MEDIUM`. Not needed at the measured cost; kept for later.

@@ -446,6 +446,14 @@ typedef struct BTBHGPUSceneVolumeRuntime {
     SDL_GPUComputePipeline *integrate_global_cap_pipeline;
     SDL_GPUGraphicsPipeline *apply_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
     SDL_GPUGraphicsPipeline *analytic_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
+    /* Since 0.29.0 (RFC 0019 phase 2): the froxel pass's and the analytic pass's anchor variants, made by a setting
+       with an anchored field while the window's volume anchor is set (btbh_gpu_scene_volume_anchor_runs), which runs
+       them instead; anchor_uniforms the anchor's block the frame packed, anchor_texture its heightfield. */
+    SDL_GPUComputePipeline *froxel_anchor_pipeline;
+    SDL_GPUComputePipeline *froxel_global_cap_anchor_pipeline;
+    SDL_GPUGraphicsPipeline *analytic_anchor_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
+    BTBHVolumeAnchorUniforms anchor_uniforms;
+    SDL_GPUTexture *anchor_texture;
     SDL_GPUSampler *linear_sampler;
     SDL_GPUSampler *nearest_sampler;
     SDL_GPUSampler *compare_sampler;
@@ -14802,12 +14810,21 @@ static void btbh_gpu_scene_release_volumes(SDL_GPUDevice *device, BTBHGPUSceneVo
     if (volumes->integrate_global_cap_pipeline != NULL) {
         SDL_ReleaseGPUComputePipeline(device, volumes->integrate_global_cap_pipeline);
     }
+    if (volumes->froxel_anchor_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->froxel_anchor_pipeline);
+    }
+    if (volumes->froxel_global_cap_anchor_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->froxel_global_cap_anchor_pipeline);
+    }
     for (uint32_t form = 0u; form < BTBH_GPU_SCENE_VOLUME_APPLY_COUNT; ++form) {
         if (volumes->apply_pipelines[form] != NULL) {
             SDL_ReleaseGPUGraphicsPipeline(device, volumes->apply_pipelines[form]);
         }
         if (volumes->analytic_pipelines[form] != NULL) {
             SDL_ReleaseGPUGraphicsPipeline(device, volumes->analytic_pipelines[form]);
+        }
+        if (volumes->analytic_anchor_pipelines[form] != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(device, volumes->analytic_anchor_pipelines[form]);
         }
     }
     SDL_GPUSampler *samplers[3] = {volumes->linear_sampler, volumes->nearest_sampler, volumes->compare_sampler};
@@ -14986,11 +15003,19 @@ static SDL_GPUTexture *btbh_gpu_scene_volume_texture(
     return SDL_CreateGPUTexture(device, &info);
 }
 
+/* RFC 0019 phase 2 (since 0.29.0): whether the window's frames run the anchor variants (the froxel pass's, the analytic
+   pass's): its volume anchor is set and a field of its setting is anchored (btbh_volume_anchored). */
+static bool btbh_gpu_scene_volume_anchor_runs(const BTBHGPUWindow *window) {
+    return window->volume_anchor.heightfield != NULL && btbh_volume_anchored(&window->volumes);
+}
+
 /* What a frame (or prewarm) that draws the window's volumes needs, made where missing: the samplers and fallbacks; at
    the grid's qualities the froxel and integrate pipelines (since 0.20.0 their global-cap variants instead for a global
-   medium capping on its own), the records' buffers and each view's grid at the quality's
+   medium capping on its own; since 0.29.0 the froxel pass's anchor variant with an anchored field), the records'
+   buffers and each view's grid at the quality's
    size for this render size (made anew, its history dropped, when that changes); the apply pass's pipeline in the
-   frame's form (scene views, FSR 3's reactive mask, or plain). */
+   frame's form (scene views, FSR 3's reactive mask, or plain), or the analytic pass's (its anchor variant with an
+   anchored field). */
 static bool btbh_gpu_scene_ensure_volumes(
     BTBHGPUWindow *window,
     const BTBHGPUSceneFrameSetup *setup,
@@ -15080,16 +15105,23 @@ static bool btbh_gpu_scene_ensure_volumes(
         /* (Since 0.20.0 a global medium capping on its own runs the two passes' global-cap variants instead: only the
            pair the setting runs is made, so a setting without the flag makes what it did.) */
         const bool global_cap = btbh_volume_global_cap(&window->volumes) > 0.0f;
-        SDL_GPUComputePipeline **froxel = global_cap ? &volumes->froxel_global_cap_pipeline : &volumes->froxel_pipeline;
+        /* (Since 0.29.0 an anchored field runs the froxel pass's anchor variant, which also samples the heightfield:
+           seven samplers, the records' buffer after them.) */
+        const bool anchor = btbh_gpu_scene_volume_anchor_runs(window);
+        SDL_GPUComputePipeline **froxel = anchor
+            ? (global_cap ? &volumes->froxel_global_cap_anchor_pipeline : &volumes->froxel_anchor_pipeline)
+            : (global_cap ? &volumes->froxel_global_cap_pipeline : &volumes->froxel_pipeline);
         SDL_GPUComputePipeline **integrate =
             global_cap ? &volumes->integrate_global_cap_pipeline : &volumes->integrate_pipeline;
         if (*froxel == NULL) {
-            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path,
-                    global_cap ? "production_volume_froxel_global_cap.comp" : "production_volume_froxel.comp",
-                    shader_format, path, report)) {
+            const char *froxel_stem = anchor
+                ? (global_cap ? "production_volume_froxel_global_cap_anchor.comp"
+                              : "production_volume_froxel_anchor.comp")
+                : (global_cap ? "production_volume_froxel_global_cap.comp" : "production_volume_froxel.comp");
+            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, froxel_stem, shader_format, path, report)) {
                 return false;
             }
-            *froxel = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, 6u, 1u,
+            *froxel = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, anchor ? 7u : 6u, 1u,
                 3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, report);
             if (*froxel == NULL) {
                 return false;
@@ -15169,7 +15201,11 @@ static bool btbh_gpu_scene_ensure_volumes(
         : (grid && setup->temporal_active
             ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE
             : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
-    SDL_GPUGraphicsPipeline **pipeline = grid ? &volumes->apply_pipelines[form] : &volumes->analytic_pipelines[form];
+    /* (Since 0.29.0 an anchored field runs the analytic pass's anchor variant: six samplers.) */
+    const bool analytic_anchor = !grid && btbh_gpu_scene_volume_anchor_runs(window);
+    SDL_GPUGraphicsPipeline **pipeline = grid
+        ? &volumes->apply_pipelines[form]
+        : (analytic_anchor ? &volumes->analytic_anchor_pipelines[form] : &volumes->analytic_pipelines[form]);
     if (*pipeline == NULL) {
         const bool views = form == (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS;
         const bool reactive = form == (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE;
@@ -15186,11 +15222,12 @@ static bool btbh_gpu_scene_ensure_volumes(
             apply_vertex_path = vertex_path;
         }
         const char *stem = !grid
-            ? "production_volume_analytic.frag"
+            ? (analytic_anchor ? "production_volume_analytic_anchor.frag" : "production_volume_analytic.frag")
             : (reactive ? "production_volume_apply_reactive.frag" : "production_volume_apply.frag");
         if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, stem, shader_format, path, report) ||
             !btbh_gpu_scene_volume_apply_pipeline(window, apply_vertex_path, views ? 1u : 0u, path,
-                !grid ? 5u : (reactive ? 3u : 2u), reactive, shader_format, pipeline, report)) {
+                !grid ? (analytic_anchor ? 6u : 5u) : (reactive ? 3u : 2u), reactive, shader_format, pipeline,
+                report)) {
             return false;
         }
     }
@@ -15272,6 +15309,16 @@ static void btbh_gpu_scene_pack_volumes(
     BTBHVolumeFieldUniforms fields[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
         btbh_volume_pack_field(&setting->fields[index], &fields[index]);
+    }
+    /* (Since 0.29.0: with an anchored field and the window's volume anchor set, the anchor's block and heightfield,
+       which the anchor variants take; NULL: the passes run as before.) */
+    volumes->anchor_texture = NULL;
+    SDL_zero(volumes->anchor_uniforms);
+    if (btbh_gpu_scene_volume_anchor_runs(window)) {
+        const BTBHGPUTexture *heightfield = window->volume_anchor.heightfield;
+        btbh_volume_pack_anchor(&window->volume_anchor, heightfield->height_low, heightfield->height_high,
+            &volumes->anchor_uniforms);
+        volumes->anchor_texture = heightfield->texture;
     }
     float sky[3];
     btbh_volume_sky(lighting, sky);
@@ -15558,8 +15605,12 @@ static bool btbh_gpu_scene_encode_volume_grids(
        also samples the visibility the froxel pass just wrote, whose b marks the froxels holding the global medium and g
        then the local volumes' share of the rest's extinction.) */
     const bool global_cap = btbh_volume_global_cap(setting) > 0.0f;
-    SDL_GPUComputePipeline *froxel_pipeline =
-        global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline;
+    /* (Since 0.29.0: an anchored field runs the froxel pass's anchor variant, the heightfield in its seventh slot and
+       the anchor's block after the froxel block.) */
+    const bool anchor = volumes->anchor_texture != NULL;
+    SDL_GPUComputePipeline *froxel_pipeline = anchor
+        ? (global_cap ? volumes->froxel_global_cap_anchor_pipeline : volumes->froxel_anchor_pipeline)
+        : (global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline);
     SDL_GPUComputePipeline *integrate_pipeline =
         global_cap ? volumes->integrate_global_cap_pipeline : volumes->integrate_pipeline;
     for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
@@ -15582,7 +15633,7 @@ static bool btbh_gpu_scene_encode_volume_grids(
         if (pass == NULL) {
             return false;
         }
-        SDL_GPUTextureSamplerBinding samplers[6];
+        SDL_GPUTextureSamplerBinding samplers[7];
         SDL_zeroa(samplers);
         for (uint32_t field = 0u; field < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++field) {
             samplers[field * 2u].texture = btbh_gpu_scene_volume_field_texture(volumes, setting->fields[field].texture);
@@ -15598,10 +15649,19 @@ static bool btbh_gpu_scene_encode_volume_grids(
             ? view_frames[view_index].sun_map
             : volumes->fallback_shadow;
         samplers[5].sampler = volumes->compare_sampler;
+        samplers[6].texture = volumes->anchor_texture;
+        samplers[6].sampler = volumes->linear_sampler;
         SDL_BindGPUComputePipeline(pass, froxel_pipeline);
-        SDL_BindGPUComputeSamplers(pass, 0u, samplers, 6u);
+        SDL_BindGPUComputeSamplers(pass, 0u, samplers, anchor ? 7u : 6u);
         SDL_BindGPUComputeStorageBuffers(pass, 0u, &volumes->record_buffer, 1u);
-        SDL_PushGPUComputeUniformData(command, 0u, u, (uint32_t)sizeof(*u));
+        if (anchor) {
+            BTBHVolumeFroxelAnchorUniforms block;
+            block.froxel = *u;
+            block.anchor = volumes->anchor_uniforms;
+            SDL_PushGPUComputeUniformData(command, 0u, &block, (uint32_t)sizeof(block));
+        } else {
+            SDL_PushGPUComputeUniformData(command, 0u, u, (uint32_t)sizeof(*u));
+        }
         SDL_DispatchGPUCompute(
             pass,
             (u->grid[0] + BTBH_VOLUME_FROXEL_GROUP - 1u) / BTBH_VOLUME_FROXEL_GROUP,
@@ -15666,7 +15726,12 @@ static bool btbh_gpu_scene_encode_volume_apply(
     const uint32_t form = setup->views_clipped
         ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS
         : (reactive ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
-    SDL_GPUGraphicsPipeline *pipeline = grid ? volumes->apply_pipelines[form] : volumes->analytic_pipelines[form];
+    /* (Since 0.29.0: an anchored field runs the analytic pass's anchor variant, the heightfield in its sixth slot and
+       the anchor's block after the analytic block.) */
+    const bool analytic_anchor = !grid && volumes->anchor_texture != NULL;
+    SDL_GPUGraphicsPipeline *pipeline = grid
+        ? volumes->apply_pipelines[form]
+        : (analytic_anchor ? volumes->analytic_anchor_pipelines[form] : volumes->analytic_pipelines[form]);
     SDL_InsertGPUDebugLabel(command, setup->views_clipped ? "BTBH Volume Apply Views" : "BTBH Volume Apply");
     SDL_GPUColorTargetInfo targets[2];
     SDL_zeroa(targets);
@@ -15686,7 +15751,7 @@ static bool btbh_gpu_scene_encode_volume_apply(
         if ((view_mask & (1u << view_index)) == 0u) {
             continue;
         }
-        SDL_GPUTextureSamplerBinding samplers[5];
+        SDL_GPUTextureSamplerBinding samplers[6];
         SDL_zeroa(samplers);
         samplers[0].texture = runtime->depth_texture;
         samplers[0].sampler = volumes->nearest_sampler;
@@ -15707,6 +15772,11 @@ static bool btbh_gpu_scene_encode_volume_apply(
                 samplers[2u + field * 2u].sampler = volumes->linear_sampler;
             }
             sampler_count = 5u;
+            if (analytic_anchor) {
+                samplers[5].texture = volumes->anchor_texture;
+                samplers[5].sampler = volumes->linear_sampler;
+                sampler_count = 6u;
+            }
         }
         SDL_BindGPUFragmentSamplers(pass, 0u, samplers, sampler_count);
         /* The pixels this view owns (btbh_volume_owner_keeps): with two views the one whose half's plane gives the pixel
@@ -15738,7 +15808,14 @@ static bool btbh_gpu_scene_encode_volume_apply(
             BTBHVolumeAnalyticUniforms analytic = volumes->analytic_uniforms[view_index];
             memcpy(analytic.owner_first, owner_first, sizeof(owner_first));
             memcpy(analytic.owner_second, owner_second, sizeof(owner_second));
-            SDL_PushGPUFragmentUniformData(command, 0u, &analytic, (uint32_t)sizeof(analytic));
+            if (analytic_anchor) {
+                BTBHVolumeAnalyticAnchorUniforms block;
+                block.analytic = analytic;
+                block.anchor = volumes->anchor_uniforms;
+                SDL_PushGPUFragmentUniformData(command, 0u, &block, (uint32_t)sizeof(block));
+            } else {
+                SDL_PushGPUFragmentUniformData(command, 0u, &analytic, (uint32_t)sizeof(analytic));
+            }
         }
         SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
     }
@@ -23174,6 +23251,44 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
     return BTBH_GPU_OK;
 }
 
+/* RFC 0019 phase 2 (the volume anchor, since 0.29.0): btbh_gpu.h. */
+BTBHGPUResult btbh_gpu_window_scene_set_volume_anchor(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneHeightLift *anchor,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = NULL;
+    if (window == NULL) {
+        problem = "the window is NULL";
+    } else if (anchor != NULL) {
+        problem = btbh_gpu_height_lift_problem(anchor);
+        if (problem == NULL && anchor->heightfield != NULL) {
+            if (!btbh_gpu_scene_texture_usable(window, anchor->heightfield)) {
+                problem = "heightfield belongs to another window or was destroyed";
+            } else if (!btbh_gpu_texture_is_heightfield(anchor->heightfield)) {
+                problem = "heightfield isn't one (btbh_gpu_window_heightfield_create)";
+            }
+        }
+    }
+    if (problem != NULL) {
+        if (report != NULL) {
+            report->result = BTBH_GPU_INVALID_ARGUMENT;
+            (void)snprintf(report->message, sizeof(report->message), "Volume anchor: %s", problem);
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (anchor == NULL || anchor->heightfield == NULL) {
+        SDL_zero(window->volume_anchor);
+    } else {
+        window->volume_anchor = *anchor;
+    }
+    if (report != NULL) {
+        report->result = BTBH_GPU_OK;
+        report->message[0] = '\0';
+    }
+    return BTBH_GPU_OK;
+}
+
 /* RFC 0019: a texture going away leaves the window's volumes (btbh_gpu_texture_destroy): a field whose texture it is is
    dropped from the setting; one whose previous_texture it is reads its texture alone from then on. */
 void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPUTexture *texture) {
@@ -23188,6 +23303,10 @@ void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPU
             /* (The older write going first: the field reads texture alone.) */
             field->previous_texture = NULL;
         }
+    }
+    /* (Since 0.29.0: the volume anchor's heightfield going away clears the anchor.) */
+    if (window->volume_anchor.heightfield == texture) {
+        SDL_zero(window->volume_anchor);
     }
 }
 

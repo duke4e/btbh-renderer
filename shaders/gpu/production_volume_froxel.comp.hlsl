@@ -15,9 +15,18 @@
 // local volumes' share of the rest's extinction (the fields' and theirs) in 255ths in visibility_output.g, and 1 in
 // visibility_output.b
 // (btbh_volume_froxel_global_cap is its reference). Without the define this source is what it was, to the byte.
+//
+// (Since 0.29.0, RFC 0019 phase 2) production_volume_froxel_anchor.comp is this source with BTBH_VOLUME_ANCHOR 1, and
+// production_volume_froxel_global_cap_anchor.comp with both defines: the passes of a frame with an anchored field
+// (ALONG_VIEW and ANCHOR_LIFT, with the window's volume anchor set), which read the heightfield in slot 6 (the records
+// move to 7) and the anchor's block after the froxel block (production_volume_anchor.hlsli). Without the define this
+// source is what it was, to the byte.
 
 #ifndef BTBH_VOLUME_GLOBAL_CAP
 #define BTBH_VOLUME_GLOBAL_CAP 0
+#endif
+#ifndef BTBH_VOLUME_ANCHOR
+#define BTBH_VOLUME_ANCHOR 0
 #endif
 
 #include "production_volume.hlsli"
@@ -49,7 +58,14 @@ struct VolumeRecord
     float4 noise_light;
     uint4 info;
 };
+#if BTBH_VOLUME_ANCHOR
+// The volume anchor's heightfield (r its height), after the sampled textures; the records' buffer after it.
+Texture2D<float4> volume_anchor_texture : register(t6, space0);
+SamplerState volume_anchor_sampler : register(s6, space0);
+StructuredBuffer<VolumeRecord> records : register(t7, space0);
+#else
 StructuredBuffer<VolumeRecord> records : register(t6, space0);
+#endif
 
 [[vk::image_format("rgba16f")]] RWTexture3D<float4> scatter_output : register(u0, space1);
 [[vk::image_format("rgba16f")]] RWTexture3D<float4> emission_output : register(u1, space1);
@@ -92,7 +108,16 @@ cbuffer FroxelUniforms : register(b0, space2)
     float4 lamp_color_energy[40];
     float4 point_controls;
     float4 point_lights[64];
+#if BTBH_VOLUME_ANCHOR
+    // btbh_gpu_volumes.h's BTBHVolumeAnchorUniforms (BTBHVolumeFroxelAnchorUniforms).
+    float4 volume_anchor_uv;
+    float4 volume_anchor_lift;
+#endif
 };
+
+#if BTBH_VOLUME_ANCHOR
+#include "production_volume_anchor.hlsli"
+#endif
 
 float volume_field_texel(uint index, bool previous, float2 uv)
 {
@@ -269,6 +294,9 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
         medium.global_extinction = global * clear;
     }
 #endif
+#if BTBH_VOLUME_ANCHOR
+    VolumeAnchorMemo anchor_memo = volume_anchor_memo();
+#endif
     [unroll]
     for (uint field_index = 0u; field_index < 2u; ++field_index)
     {
@@ -283,7 +311,11 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
             continue;
         }
         float2 uv;
+#if BTBH_VOLUME_ANCHOR
+        if (!volume_field_uv(field, volume_anchor_field_point(field, camera_position.xyz, p, anchor_memo), uv))
+#else
         if (!volume_field_uv(field, volume_field_point(field, camera_position.xyz, p), uv))
+#endif
         {
             continue;
         }

@@ -414,6 +414,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_unlit_fx_lean_soft.frag|fragment"
         "production_model_unlit_fx_lean_volumes.frag|fragment"
         "production_model_unlit_fx_lean_soft_volumes.frag|fragment"
+        # The volumes' heightfield anchor (RFC 0019 phase 2, since 0.29.0, BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT): the
+        # froxel pass (and its global-cap variant) and the analytic pass with BTBH_VOLUME_ANCHOR
+        # (production_volume_anchor.hlsli), which a frame with an anchored field runs. All three make metallibs.
+        "production_volume_froxel_anchor.comp|compute"
+        "production_volume_froxel_global_cap_anchor.comp|compute"
+        "production_volume_analytic_anchor.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -665,6 +671,17 @@ if(BTBH_BUILD_GPU_SPIKE)
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume.hlsli"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_analytic.hlsli"
+            )
+        endif()
+        # RFC 0019 phase 2 (since 0.29.0): the anchor variants are their sources with BTBH_VOLUME_ANCHOR, and the
+        # anchor's helpers.
+        if(_shader_name MATCHES "^production_volume_[a-z_]*anchor\\.(comp|frag)$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_anchor.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_froxel.comp.hlsl"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_analytic.frag.hlsl"
             )
         endif()
         if(_shader_name STREQUAL "production_volume_apply_reactive.frag")
@@ -1795,6 +1812,41 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_volumes_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_volumes_smoke COMMAND btbh_gpu_volumes_smoke)
         set_tests_properties(btbh_gpu_volumes_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # The volumes' heightfield anchor (btbh_gpu_window_scene_set_volume_anchor, RFC 0019 phase 2, since 0.29.0): a
+        # fog-of-war field over a terrain of two levels, its sight edge on the ground at both against the CPU's
+        # projection (ANALYTIC, MEDIUM, two views), every pixel at ANALYTIC against the CPU reference, the plane's
+        # frames to the byte (no anchor, the bit without one, an anchor no field takes, a destroyed heightfield), the
+        # refusals, the prewarm, a missing variant; and first a ridge in front of a valley over a flat ground, every
+        # ANALYTIC pixel and MEDIUM froxel against the CPU, which a broken march fails; hidden windows.
+        add_executable(btbh_gpu_volume_anchor_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volume_anchor_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_volume_anchor_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_volume_anchor_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_volume_anchor_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_volume_anchor_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_volume_anchor_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_volume_anchor_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_volume_anchor_smoke COMMAND btbh_gpu_volume_anchor_smoke)
+        set_tests_properties(btbh_gpu_volume_anchor_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The depth prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS, RFC 0016, since 0.20.0): a kit city flagged and not,
         # byte for byte through four post chains, the opaque sort, the ground first and last, FSR 3 and FSR 1, two split
