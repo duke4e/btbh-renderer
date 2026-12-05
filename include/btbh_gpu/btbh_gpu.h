@@ -5357,7 +5357,9 @@ int32_t btbh_gpu_animation_library_skin_joint_node(
  * - The node moves from the base toward the layer by min(1, L): translations and scales linearly, the rotation by the
  *   shortest slerp. Where L is 0 it keeps the base's bits; where L is 1 or more it takes the layer's transform.
  * So a masked sample's weight is a strength, not a share: a dig on the upper mask at 0.4 moves the upper body 0.4 of
- * the way from the gait to the dig, and fades out with its weight. The animated nodes a skin reads are every sample's.
+ * the way from the gait to the dig, and fades out with its weight. The animated nodes a skin reads are the base's
+ * samples' at every node and a masked sample's where the layer reaches (L above 0): a node the layer doesn't reach is
+ * the base's, its mark included (which only matters for a node with a matrix that a clip animates).
  * One sample poses as its clip whatever its mask (and shares the library's kept palettes, as with set_samples). With
  * set_samples, NULL mask ids or every id 0, the palettes are bit for bit those before 0.30.0. CPU only: a layered blend
  * adds a pass over the nodes and a slerp at each node the layer reaches, when its palette is sampled (once a skin each

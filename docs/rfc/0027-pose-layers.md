@@ -117,7 +117,10 @@ mask for. A refused call leaves the pose's samples as they were, as `set_samples
    `slerp_shortest(base, layer, a)` (`model.c` `btbh_gpu_animation_slerp_shortest`). At `a = 1` the node takes the
    layer's transform outright, not the result of a slerp at 1.
 
-The animated-node marks the skin matrices read (`animated_nodes`) are the union of every sample's, as today.
+The animated-node marks the skin matrices read (`animated_nodes`) are the base's samples' at every node, as today, and a
+masked sample's at the nodes where the layer blends it (`L` above 0). So a node the layer doesn't reach is the base's,
+its mark included. A mark matters only at a node with a matrix that a clip animates (glTF forbids it, but
+`Tests/Fixtures/animation-samplers.gltf`'s arm is one): unmarked, its matrix poses it.
 
 **The base never fades.** Mask 0's samples are normalised among themselves, so at any weight above 0 they pose the whole
 body at full strength: easing them all toward 0 changes nothing until the sum reaches 0. In that step (or when the base's
@@ -183,11 +186,14 @@ same file.
 
 - `set_samples` keeps its code path. With every mask id 0 (or NULL ids), `set_layered_samples` runs the same arithmetic
   in the same order, so the palettes are bit for bit today's. The CPU test compares the palettes' bits for blends of
-  one to eight samples on the fixtures.
+  one to eight samples on the fixtures: 384 palettes.
 - The layered code itself (a masked sample in a blend of two or more) gives today's palettes where its layer is 0. The
   CPU test names a mask of 0 at every node: every sample on it (no base, so the whole list), two to eight samples, is
   `set_samples`'s palette of the list to the bit; one to eight samples on mask 0 and one more on it is `set_samples`'s
-  palette of the one to eight to the bit.
+  palette of the one to eight to the bit: 120 palettes.
+- Every palette compared is made (each call returns 1): on `animation-samplers.gltf`, which refuses some clips and
+  skins, the blends use only those it samples. Its refusals are checked apart: every pose refuses what `set_samples`
+  refuses (36 calls).
 - The renderer's 20-run identity check draws no layered pose, so it stays at 0 px against 0.29.0.
 - v2 checks its kaiju and its army with the masks off, and with the masks set but every sample on mask 0.
 
@@ -262,7 +268,7 @@ Each has a default, and 0.30.0 is being built with it. Answer only where you wan
 
 - Every sample on mask 0 (or NULL ids) is stored as no ids: that pose is a `set_samples` pose, serial and palettes
   included.
-- The test (12,138 checks on `Tests/Fixtures/layered-rig.gltf` and `layered-rig-negated-dig.gltf`, made by
+- The test (12,391 checks on `Tests/Fixtures/layered-rig.gltf` and `layered-rig-negated-dig.gltf`, made by
   `layered-rig.py` byte for byte, and six other skinned fixtures) reads each node's local transform through an internal
   hook, `btbh_gpu_animation_pose_sample_local_transforms` (`src/gpu/btbh_gpu_internal.h`).
 - Timing on the desktop (a record): a plain blend 1.8 microseconds, a layered one 1.6 on the 12-node rig, whose upper

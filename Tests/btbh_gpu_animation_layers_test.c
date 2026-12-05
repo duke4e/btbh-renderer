@@ -4,6 +4,9 @@
  *   blends of one to eight samples on every fixture with clips, also with masks set that no sample names, and the same
  *   kept-palette key. Through the layered code, with a mask of 0 at every node: every sample on it (no base), or one to
  *   eight on mask 0 and one more on it, give set_samples's palettes of the list, or of the one to eight, to the bit.
+ *   Every palette compared is made: the blends use only clips and skins the library samples (animation-samplers.gltf
+ *   refuses some); the refusals are checked apart, every pose refusing what set_samples refuses. A node with a matrix
+ *   that a clip animates keeps the base's mark where the layer doesn't reach it.
  * - The rules, on Tests/Fixtures/layered-rig.gltf (a root, a pelvis with two legs, a spine and chest with two arms
  *   and a head; Walk and Dig move every joint differently, Wave two): a mask of 1 at strength 1 takes the layer
  *   outright and a mask of 0 keeps the base's bits; a strength of 0.5 lies halfway (translations and scales exactly,
@@ -192,10 +195,73 @@ static BTBHGPUAnimationPose *plain_pose(
 
 /* ------------------------------------------------------------------ identity */
 
-/* The identity checks' blend of `count` samples over the clips: a zero weight among them from three samples on. */
-static void identity_samples(uint32_t count, uint32_t clip_count, uint32_t *clips, float *times, float *weights) {
+/* What a fixture's library can sample. animation-samplers.gltf is a refusal fixture: some of its clips and skins give
+   no palette (sample_skin refuses them). The identity checks blend only the clips that give a palette and compare only
+   the skins that take one, so each comparison is of two palettes that were made; test_refusals_agree checks the
+   refusals apart. */
+typedef struct Samplable {
+    uint32_t clips[16];    /* the clips that give some skin a palette, in order */
+    uint32_t clip_count;
+    uint32_t refused_clip; /* a clip that gives no skin a palette, or UINT32_MAX */
+    bool skins[16];        /* the skins with joints that take a palette from such a clip */
+    uint32_t refused_skin; /* the first skin with joints that takes none, or UINT32_MAX */
+} Samplable;
+
+static Samplable samplable(const BTBHGPUAnimationLibrary *library, uint32_t clip_count) {
+    Samplable result;
+    (void)memset(&result, 0, sizeof(result));
+    result.refused_clip = UINT32_MAX;
+    result.refused_skin = UINT32_MAX;
+    const uint32_t skin_count = btbh_gpu_animation_library_skin_count(library);
+    CHECK(clip_count <= 16u && skin_count <= 16u);
+    for (uint32_t clip = 0u; clip < clip_count; clip += 1u) {
+        bool any = false;
+        for (uint32_t skin = 0u; skin < skin_count; skin += 1u) {
+            const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, skin);
+            if (joint_count == 0u) {
+                continue;
+            }
+            float *palette = malloc((size_t)joint_count * 16u * sizeof(float));
+            CHECK(palette != NULL);
+            any = btbh_gpu_animation_library_sample_skin(library, clip, 0.5f, skin, palette, joint_count) || any;
+            free(palette);
+        }
+        if (any) {
+            result.clips[result.clip_count] = clip;
+            result.clip_count += 1u;
+        } else if (result.refused_clip == UINT32_MAX) {
+            result.refused_clip = clip;
+        }
+    }
+    CHECK(result.clip_count > 0u);
+    for (uint32_t skin = 0u; skin < skin_count; skin += 1u) {
+        const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, skin);
+        if (joint_count == 0u) {
+            continue;
+        }
+        float *palette = malloc((size_t)joint_count * 16u * sizeof(float));
+        CHECK(palette != NULL);
+        result.skins[skin] =
+            btbh_gpu_animation_library_sample_skin(library, result.clips[0], 0.5f, skin, palette, joint_count);
+        free(palette);
+        if (!result.skins[skin] && result.refused_skin == UINT32_MAX) {
+            result.refused_skin = skin;
+        }
+    }
+    return result;
+}
+
+/* The identity checks' blend of `count` samples over the clips that give a palette (all of them on every fixture but
+   animation-samplers.gltf): a zero weight among them from three samples on. */
+static void identity_samples(
+    uint32_t count,
+    const Samplable *usable,
+    uint32_t *clips,
+    float *times,
+    float *weights
+) {
     for (uint32_t sample = 0u; sample < count; sample += 1u) {
-        clips[sample] = (sample * 5u + count) % clip_count;
+        clips[sample] = usable->clips[(sample * 5u + count) % usable->clip_count];
         times[sample] = 0.07f + 0.31f * (float)sample + 0.113f * (float)count;
         weights[sample] = sample == 2u ? 0.0f : 0.15f + 0.21f * (float)((sample * 3u + count) % 5u);
     }
@@ -204,7 +270,7 @@ static void identity_samples(uint32_t count, uint32_t clip_count, uint32_t *clip
 /* Blends of one to eight samples through set_samples, set_layered_samples with NULL ids and with every id 0, and the
    last again after setting masks 1..7 that no sample names: the same palettes to the bit for every skin, the same key.
    These poses name no mask, so they all run the plain blend: this pins the API's routing, not the layered code (see
-   test_layered_identity). Returns the palettes compared. */
+   test_layered_identity). Every palette compared was made (each call returns 1). Returns the palettes compared. */
 static uint32_t test_identity(const char *name) {
     char *path = fixture_path(name);
     uint32_t clip_count = 0u;
@@ -212,6 +278,7 @@ static uint32_t test_identity(const char *name) {
     const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
     const uint32_t skin_count = btbh_gpu_animation_library_skin_count(library);
     CHECK(clip_count > 0u && node_count > 0u && skin_count > 0u);
+    const Samplable usable = samplable(library, clip_count);
     float *mask = malloc((size_t)node_count * sizeof(float));
     CHECK(mask != NULL);
     uint32_t compared = 0u;
@@ -220,7 +287,7 @@ static uint32_t test_identity(const char *name) {
         float times[8];
         float weights[8];
         const uint32_t zeros[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-        identity_samples(count, clip_count, clips, times, weights);
+        identity_samples(count, &usable, clips, times, weights);
         BTBHGPUAnimationPose *plain = btbh_gpu_animation_pose_create(library);
         BTBHGPUAnimationPose *null_ids = btbh_gpu_animation_pose_create(library);
         BTBHGPUAnimationPose *zero_ids = btbh_gpu_animation_pose_create(library);
@@ -245,16 +312,16 @@ static uint32_t test_identity(const char *name) {
             }
             for (uint32_t skin = 0u; skin < skin_count; skin += 1u) {
                 const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, skin);
-                if (joint_count == 0u) {
+                if (joint_count == 0u || !usable.skins[skin]) {
                     continue;
                 }
                 float *expected = malloc((size_t)joint_count * 16u * sizeof(float));
                 float *actual = malloc((size_t)joint_count * 16u * sizeof(float));
                 CHECK(expected != NULL && actual != NULL);
-                const bool expected_ok = pose_palette(plain, skin, expected, joint_count);
-                CHECK(pose_palette(null_ids, skin, actual, joint_count) == expected_ok);
+                CHECK(pose_palette(plain, skin, expected, joint_count));
+                CHECK(pose_palette(null_ids, skin, actual, joint_count));
                 CHECK(same_bits(expected, actual, (size_t)joint_count * 16u));
-                CHECK(pose_palette(zero_ids, skin, actual, joint_count) == expected_ok);
+                CHECK(pose_palette(zero_ids, skin, actual, joint_count));
                 CHECK(same_bits(expected, actual, (size_t)joint_count * 16u));
                 if (count == 1u) {
                     /* One sample is the library's palette. */
@@ -262,7 +329,7 @@ static uint32_t test_identity(const char *name) {
                     CHECK(library_palette != NULL);
                     fill_sentinel(library_palette, (size_t)joint_count * 16u);
                     CHECK(btbh_gpu_animation_library_sample_skin(
-                              library, clips[0], times[0], skin, library_palette, joint_count) == expected_ok);
+                        library, clips[0], times[0], skin, library_palette, joint_count));
                     CHECK(same_bits(expected, library_palette, (size_t)joint_count * 16u));
                     free(library_palette);
                 }
@@ -301,7 +368,7 @@ static uint32_t test_identity(const char *name) {
        every node; against set_samples of the same list;
    (b) one to eight samples on mask 0 and one more (clip, time and weight of its own) on that mask, in the middle of the
        list: the base is theirs and the layer's strength 0 at every node; against set_samples of the one to eight.
-   Returns the palettes compared. */
+   Every palette compared was made (each call returns 1). Returns the palettes compared. */
 static uint32_t test_layered_identity(const char *name) {
     enum { ZERO_MASK = 1 };
     char *path = fixture_path(name);
@@ -309,6 +376,7 @@ static uint32_t test_layered_identity(const char *name) {
     BTBHGPUAnimationLibrary *library = load_library(path, &clip_count);
     const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
     const uint32_t skin_count = btbh_gpu_animation_library_skin_count(library);
+    const Samplable usable = samplable(library, clip_count);
     float *zero_mask = calloc(node_count, sizeof(float));
     CHECK(zero_mask != NULL);
     uint32_t compared = 0u;
@@ -316,7 +384,7 @@ static uint32_t test_layered_identity(const char *name) {
         uint32_t clips[8];
         float times[8];
         float weights[8];
-        identity_samples(count, clip_count, clips, times, weights);
+        identity_samples(count, &usable, clips, times, weights);
         BTBHGPUAnimationPose *plain = plain_pose(library, clips, times, weights, count);
 
         /* (a) Every sample on the zero mask. */
@@ -340,7 +408,7 @@ static uint32_t test_layered_identity(const char *name) {
         uint32_t based_ids[9];
         for (uint32_t sample = 0u, from = 0u; sample <= count; sample += 1u) {
             if (sample == extra) {
-                based_clips[sample] = (count + 1u) % clip_count;
+                based_clips[sample] = usable.clips[(count + 1u) % usable.clip_count];
                 based_times[sample] = 0.5f;
                 based_weights[sample] = 0.8f;
                 based_ids[sample] = ZERO_MASK;
@@ -360,19 +428,19 @@ static uint32_t test_layered_identity(const char *name) {
 
         for (uint32_t skin = 0u; skin < skin_count; skin += 1u) {
             const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, skin);
-            if (joint_count == 0u) {
+            if (joint_count == 0u || !usable.skins[skin]) {
                 continue;
             }
             float *expected = malloc((size_t)joint_count * 16u * sizeof(float));
             float *actual = malloc((size_t)joint_count * 16u * sizeof(float));
             CHECK(expected != NULL && actual != NULL);
-            const bool expected_ok = pose_palette(plain, skin, expected, joint_count);
+            CHECK(pose_palette(plain, skin, expected, joint_count));
             if (no_base != NULL) {
-                CHECK(pose_palette(no_base, skin, actual, joint_count) == expected_ok);
+                CHECK(pose_palette(no_base, skin, actual, joint_count));
                 CHECK(same_bits(expected, actual, (size_t)joint_count * 16u));
                 compared += 1u;
             }
-            CHECK(pose_palette(based, skin, actual, joint_count) == expected_ok);
+            CHECK(pose_palette(based, skin, actual, joint_count));
             CHECK(same_bits(expected, actual, (size_t)joint_count * 16u));
             compared += 1u;
             free(actual);
@@ -386,6 +454,111 @@ static uint32_t test_layered_identity(const char *name) {
     btbh_gpu_animation_library_destroy(library);
     free(path);
     return compared;
+}
+
+/* A node with a matrix that a clip animates (not valid glTF; animation-samplers.gltf's arm, node 3, which only its
+   "step" clip, 1, animates): the matrix poses it where no sample in the blend animates it. A masked sample the layer
+   doesn't reach there leaves it to the base, its animated-node mark included: the base's palette to the bit. Where the
+   layer reaches it, the clip's mark counts and the palette differs. */
+static void test_matrix_node(void) {
+    enum { ARM = 3, CLIP_LINEAR = 0, CLIP_STEP = 1, ARM_MASK = 1 };
+    char *path = fixture_path("animation-samplers.gltf");
+    BTBHGPUAnimationLibrary *library = load_library(path, NULL);
+    const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
+    const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, 0u);
+    CHECK(joint_count == 5u && node_count == 7u);
+    float none[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float arm_only[7] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t clips[2] = {CLIP_LINEAR, CLIP_STEP};
+    const float times[2] = {0.3f, 0.5f};
+    const float weights[2] = {1.0f, 0.8f};
+    const uint32_t ids[2] = {0u, ARM_MASK};
+    float expected[5 * 16];
+    float actual[5 * 16];
+    BTBHGPUAnimationPose *base = plain_pose(library, clips, times, weights, 1u);
+    CHECK(pose_palette(base, 0u, expected, joint_count));
+    BTBHGPUAnimationPose *pose = btbh_gpu_animation_pose_create(library);
+    CHECK(pose != NULL);
+    CHECK(btbh_gpu_animation_pose_set_mask(pose, ARM_MASK, none, node_count) == 1u);
+    CHECK(btbh_gpu_animation_pose_set_layered_samples(pose, clips, times, weights, ids, 2u) == 1u);
+    CHECK(pose_palette(pose, 0u, actual, joint_count));
+    CHECK(same_bits(expected, actual, 5u * 16u));
+    CHECK(btbh_gpu_animation_pose_set_mask(pose, ARM_MASK, arm_only, node_count) == 1u);
+    CHECK(pose_palette(pose, 0u, actual, joint_count));
+    CHECK(max_difference(expected, actual, 5u * 16u) > 0.1f);
+    btbh_gpu_animation_pose_destroy(pose);
+    btbh_gpu_animation_pose_destroy(base);
+    btbh_gpu_animation_library_destroy(library);
+    free(path);
+}
+
+/* The refusals agree: where the library can't sample a clip or a skin (animation-samplers.gltf), every pose refuses
+   it as set_samples does: set_samples, NULL ids, every id 0, every sample on a mask of 0 at every node (no base), and
+   one sample on mask 0 with the other on that mask, both ways round. Checked for a refused clip in a blend of two over
+   every skin with joints, and for each refused skin with a blend of two clips that give palettes. Returns the refused
+   calls. */
+static uint32_t test_refusals_agree(const char *name) {
+    enum { ZERO_MASK = 1, POSES = 6 };
+    char *path = fixture_path(name);
+    uint32_t clip_count = 0u;
+    BTBHGPUAnimationLibrary *library = load_library(path, &clip_count);
+    const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
+    const uint32_t skin_count = btbh_gpu_animation_library_skin_count(library);
+    const Samplable usable = samplable(library, clip_count);
+    float *zero_mask = calloc(node_count, sizeof(float));
+    CHECK(zero_mask != NULL);
+    uint32_t refused = 0u;
+    for (uint32_t kind = 0u; kind < 2u; kind += 1u) {
+        /* kind 0: a refused clip after one that gives palettes, every skin; kind 1: two that give palettes, each refused
+           skin. */
+        const bool refused_clip = kind == 0u;
+        if (refused_clip ? usable.refused_clip == UINT32_MAX : usable.refused_skin == UINT32_MAX) {
+            continue;
+        }
+        const uint32_t clips[2] = {
+            usable.clips[0],
+            refused_clip ? usable.refused_clip : usable.clips[1u % usable.clip_count]
+        };
+        const float times[2] = {0.3f, 0.6f};
+        const float weights[2] = {0.7f, 0.4f};
+        const uint32_t zeros[2] = {0u, 0u};
+        const uint32_t masked[2] = {ZERO_MASK, ZERO_MASK};
+        const uint32_t base_first[2] = {0u, ZERO_MASK};
+        const uint32_t base_second[2] = {ZERO_MASK, 0u};
+        const uint32_t *const ids[POSES] = {NULL, NULL, zeros, masked, base_first, base_second};
+        BTBHGPUAnimationPose *poses[POSES];
+        for (uint32_t index = 0u; index < POSES; index += 1u) {
+            poses[index] = btbh_gpu_animation_pose_create(library);
+            CHECK(poses[index] != NULL);
+            CHECK(btbh_gpu_animation_pose_set_mask(poses[index], ZERO_MASK, zero_mask, node_count) == 1u);
+            if (index == 0u) {
+                CHECK(btbh_gpu_animation_pose_set_samples(poses[index], clips, times, weights, 2u) == 1u);
+            } else {
+                CHECK(btbh_gpu_animation_pose_set_layered_samples(poses[index], clips, times, weights, ids[index], 2u) ==
+                      1u);
+            }
+        }
+        for (uint32_t skin = 0u; skin < skin_count; skin += 1u) {
+            const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, skin);
+            if (joint_count == 0u || (!refused_clip && usable.skins[skin])) {
+                continue;
+            }
+            float *palette = malloc((size_t)joint_count * 16u * sizeof(float));
+            CHECK(palette != NULL);
+            for (uint32_t index = 0u; index < POSES; index += 1u) {
+                CHECK(!pose_palette(poses[index], skin, palette, joint_count));
+                refused += 1u;
+            }
+            free(palette);
+        }
+        for (uint32_t index = 0u; index < POSES; index += 1u) {
+            btbh_gpu_animation_pose_destroy(poses[index]);
+        }
+    }
+    free(zero_mask);
+    btbh_gpu_animation_library_destroy(library);
+    free(path);
+    return refused;
 }
 
 /* ------------------------------------------------------------------ the rules */
@@ -1224,14 +1397,20 @@ int main(void) {
     };
     uint32_t palettes = 0u;
     uint32_t layered_palettes = 0u;
+    uint32_t refusals = 0u;
     for (uint32_t index = 0u; index < sizeof(fixtures) / sizeof(fixtures[0]); index += 1u) {
         palettes += test_identity(fixtures[index]);
         layered_palettes += test_layered_identity(fixtures[index]);
+        refusals += test_refusals_agree(fixtures[index]);
         test_queries(fixtures[index]);
     }
+    /* animation-samplers.gltf's clips and skins that give no palette. */
+    CHECK(refusals > 0u);
+    test_matrix_node();
     printf("identity: %u palettes bit for bit over %u fixtures (1 to 8 samples, ids NULL and 0, masks set unnamed); "
-           "through the layered code, %u (a mask of 0 everywhere: every sample on it, or one more sample on it)\n",
-           palettes, (unsigned)(sizeof(fixtures) / sizeof(fixtures[0])), layered_palettes);
+           "through the layered code, %u (a mask of 0 everywhere: every sample on it, or one more sample on it); "
+           "each palette made; %u refused calls agreeing (clips and skins the library can't sample)\n",
+           palettes, (unsigned)(sizeof(fixtures) / sizeof(fixtures[0])), layered_palettes, refusals);
 
     char *path = fixture_path("layered-rig.gltf");
     char *negated_path = fixture_path("layered-rig-negated-dig.gltf");

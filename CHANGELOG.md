@@ -44,7 +44,10 @@ goes to 1 and the gait to 0 even when it moves: the legs play the dig clip, whos
     `btbh_gpu_animation_slerp_shortest`. Where `L` is 0 it keeps the base's bits; where `L` is 1 or more it takes the
     layer's transform outright (not a slerp at 1).
   - So a masked sample's weight is a strength, not a share: a dig at 0.4 on the upper mask moves the upper body 0.4 of
-    the way from the gait to the dig, and fades out with v2's ease. The animated nodes a skin reads are every sample's.
+    the way from the gait to the dig, and fades out with v2's ease. The animated nodes a skin reads are the base's
+    samples' at every node and a masked sample's where the layer reaches (`L` above 0), so a node the layer doesn't
+    reach is the base's, its mark included. (A mark matters only at a node with a matrix that a clip animates, which
+    glTF forbids; `animation-samplers.gltf`'s arm is one.)
     One sample poses as its clip whatever its mask, under its library's, clip's and time's palette key, as before.
 - **The skeleton queries:** `btbh_gpu_animation_library_node_count`, `_node_name` (the glTF's, `NULL` without one),
   `_node_parent` (-1 for a root), `_skin_count`, `_skin_joint_count` (internal until now, its definition unchanged) and
@@ -83,14 +86,21 @@ goes to 1 and the gait to 0 even when it moves: the legs play the dig clip, whos
 - **Code:** a pose without a masked sample, or of one sample, runs 0.28.0's blend unchanged (above); the layered path
   is a function of its own.
 - **The CPU test:** `set_samples`, `set_layered_samples` with `NULL` ids and with every id 0, and the last again after
-  setting masks 1 to 7 that no sample names: 480 palettes bit for bit for blends of one to eight samples (a weight of 0
+  setting masks 1 to 7 that no sample names: 384 palettes bit for bit for blends of one to eight samples (a weight of 0
   among them) on the seven fixtures with clips, the same keys, the serial still; a pose of one sample is the library's
   palette. Those poses name no mask, so they run the plain blend: they pin the calls' routing.
+- **Each palette compared is made:** every call in a comparison returns 1. `animation-samplers.gltf` refuses three of
+  its eight clips and two of its four skins, so its blends use only the five clips and two skins it samples; the
+  refusals are checked apart: 36 refused calls, set_samples, `NULL` ids, every id 0, no base and a base with a sample on
+  a mask of 0 (both ways round) refusing alike, for a refused clip on every skin and for each refused skin.
 - **Through the layered code** (a masked sample in a blend of two or more), with a mask of 0 at every node: every sample
   on it (no base, so the whole list; two to eight samples) is `set_samples`'s palette of the list, and one to eight
-  samples on mask 0 with one more on it (in the middle of the list) is `set_samples`'s palette of the one to eight: 150
+  samples on mask 0 with one more on it (in the middle of the list) is `set_samples`'s palette of the one to eight: 120
   palettes bit for bit on the seven fixtures. On the rig, a mask of 0 everywhere under a dig is the gait's palette to
-  the bit, and the joints below the upper mask's seam (the node and its ancestors at 0) are the base's to the bit.
+  the bit, and the joints below the upper mask's seam (the node and its ancestors at 0) are the base's to the bit. On
+  `animation-samplers.gltf`, a sample on mask 0 with the "step" clip on a mask of 0 is the first's palette to the bit
+  though only "step" animates the arm, a node with a matrix (the mark rule above); with the mask at 1 on the arm, it
+  differs.
 - The renderer's 20-run identity check draws no layered pose; nothing it draws changes.
 
 #### Cost
@@ -106,7 +116,7 @@ kaiju of about 150 joints that is microseconds a frame.
 #### Checks
 On this branch (Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **80 of 80** (0.28.0's 79 and the CPU test), 127
 shaders with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`; `swift build` complete (0 warnings).
-The CPU test, **12,138 checks**:
+The CPU test, **12,391 checks**:
 - identity, plain and through the layered code (above);
 - the rules: a mask of 1 at strength 1 is the layer's transform to the bit, a mask of 0 the base's; strength 0.5 at
   every node gives translations and scales `base + (layer - base) * 0.5` and rotations

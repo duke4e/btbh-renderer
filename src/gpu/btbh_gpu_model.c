@@ -5121,8 +5121,8 @@ static void btbh_gpu_animation_blend_add(
     }
 }
 
-/* The layered blend's local transforms into the scratch's translations, rotations and scales (and its animated nodes,
-   every sample's), RFC 0027:
+/* The layered blend's local transforms into the scratch's translations, rotations and scales (and its animated nodes:
+   the base's samples', and a masked sample's where L is above 0), RFC 0027:
    1. The base: the samples on mask 0, each by its weight over theirs; with none, or their weights summing to 0, every
       sample by its weight over all of them (the whole list, the masks ignored).
    2. The layer: each masked sample s weighs w_s * mask_s[n] at node n, L its sum there; where L is above 0 the layer
@@ -5229,8 +5229,14 @@ static bool btbh_gpu_animation_blend_layered(
                 }
             }
         }
+        /* The animated-node marks: a base sample's at every node; a masked sample's only where the layer blends it (L
+           above 0), so a node the layer doesn't reach is the base's, its mark included. (A mark only matters at a node
+           with a matrix that a clip animates.) */
+        const bool in_base = !own_base || mask_id == 0u;
         for (size_t node = 0u; node < node_count; node += 1u) {
-            scratch->animated_nodes[node] |= scratch->sample_animated_nodes[node];
+            if (in_base || (mask != NULL && scratch->strengths[node] > 0.0f)) {
+                scratch->animated_nodes[node] |= scratch->sample_animated_nodes[node];
+            }
         }
     }
 
