@@ -363,8 +363,10 @@ their place. A shape that bends over the terrain is a different feature, and nob
 - **Prewarms** make the variants for the churn, anchor and setting set when they run (set them first). A present or
   prewarm that needs a missing variant fails with `BTBH_GPU_INVALID_ARGUMENT`, naming it.
 - **The CPU reference:** the C copies are `btbh_volume_lattice_turned`, `btbh_volume_noise_turned`,
-  `btbh_volume_pack_churn` and `btbh_volume_slab_lift`. `btbh_volume_medium_at` (`volumes.h` 1284) and
-  `btbh_volume_analytic_anchored` (2082) take the churn block (NULL: as today).
+  `btbh_volume_pack_churn` and `btbh_volume_slab_lift`. (As built: `btbh_volume_medium_at_churned` and
+  `btbh_volume_analytic_churned` take the churn block with the anchor's block and a texel reader, a
+  `BTBHVolumeChurnRead`; `btbh_volume_medium_at` (`volumes.h` 1284) and `btbh_volume_analytic_anchored` (2082) keep
+  their signatures and read as today, so no caller changes.)
 - **Views:** every view takes the one phase and the one anchor, each along its own camera.
 - **Metal:** the MSL is generated and checked here. The metallibs and the smoke on Metal are the Mac's to run.
 
@@ -479,7 +481,9 @@ v2's figures are its n78 storm measure (seed 7's stage 3, the storm held) and, a
 
 - **The churn changes the pattern without translating it.** The setting is one field with no texture (a slab
   everywhere), `UNLIT` with an emission, noise strength 0.5 (so the density stays linear in the noise) at 0.5 cells a
-  unit. It is drawn at `LOW`, `MEDIUM` and `HIGH`.
+  unit. It is drawn at `LOW`, `MEDIUM` and `HIGH`. (As built: at 2 cells a unit. At 0.5 the slab holds about 1,600
+  cells, and the grid's correlations, mean and deviation wandered by 5 % from one realisation of the lattice to the
+  next, more than the bounds below.)
   - **Per froxel:** the extinction at phases 0.1, 0.37 and 0.8 matches `btbh_volume_medium_at` with the turn, at most
     0.1 % of froxels outside 1 % + 2e-3 (the anchor smoke's bound).
   - **Against a pure translation:** the frame at a quarter turn is compared with 81 frames without a churn, each with
@@ -499,7 +503,9 @@ v2's figures are its n78 storm measure (seed 7's stage 3, the storm held) and, a
     bottom or top over the surface, at most 0.1 %.
   - **The picture,** from the side: the fog's top edge in each column against the CPU's projection of the crest line
     lifted by 0.5, within half a froxel (the anchor smoke's grid bound). The same field without the bit puts its top
-    under the crests and 0.5 over the floor's level, where the CPU puts it.
+    under the crests and 0.5 over the floor's level, where the CPU puts it. (As built: not the picture; the per-froxel
+    check above is exact where this one would allow half a froxel. The same field without the bit is checked per
+    froxel against the level computation, and the anchored computation misses it by thousands of froxels.)
   - **`ANALYTIC`** (the same slab `ALONG_VIEW`): every pixel against the smoke's tilted-plane closed form, at most
     0.1 % outside 1 % + 2e-3.
   - **`BY_HEIGHT`:** the transmittance down to the ground over the camera-facing face, the far face and the floor

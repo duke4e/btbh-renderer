@@ -214,7 +214,9 @@ static void check_refusals(void) {
     REFUSE(v.volume_count = BTBH_GPU_SCENE_MAX_VOLUMES + 1u, "volume_count");
     REFUSE(v.volumes = NULL, "volumes is NULL");
     REFUSE(l[1].shape = BTBH_GPU_SCENE_VOLUME_SHAPE_COUNT, "Volume 1: shape is unknown");
+    /* (Since 0.32.0 0x20 is BTBH_GPU_SCENE_VOLUME_CHURN; 0x40 and 0x80 stay refused.) */
     REFUSE(l[0].flags = 0x40u, "Volume 0: flags has an unknown bit");
+    REFUSE(l[1].flags = 0x80u | BTBH_GPU_SCENE_VOLUME_CHURN, "Volume 1: flags has an unknown bit");
     REFUSE(l[0].reserved16 = 2u, "Volume 0: reserved is not 0");
     REFUSE(l[0].reserved[1] = 2u, "Volume 0: reserved is not 0");
     REFUSE(l[0].source = 1u, "Volume 0: source is not 0");
@@ -234,9 +236,11 @@ static void check_refusals(void) {
     REFUSE(v.fields[0].density = 1.0f, "Volume field 0: top is not above bottom");
     REFUSE(v.fields[1].density = 1.0f; v.fields[1].top = 1.0f; v.fields[1].world_rect[2] = 1.0f, "Volume field 1: world_rect");
     REFUSE(v.fields[0].channel = 4u, "channel is above 3");
-    /* (0x20 is ANCHOR_LIFT since 0.29.0: refused without ALONG_VIEW; 0x40 is the first unknown bit.) */
+    /* (0x20 is ANCHOR_LIFT since 0.29.0: refused without ALONG_VIEW; 0x40 is ANCHOR_SLAB since 0.32.0, accepted in
+       every combination; 0x80 is the first unknown bit.) */
     REFUSE(v.fields[0].flags = 0x20u, "Volume field 0: flags has ANCHOR_LIFT without ALONG_VIEW");
-    REFUSE(v.fields[0].flags = 0x40u, "Volume field 0: flags has an unknown bit");
+    REFUSE(v.fields[0].flags = 0x80u, "Volume field 0: flags has an unknown bit");
+    REFUSE(v.fields[1].flags = 0x80u | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB, "Volume field 1: flags has an unknown bit");
     REFUSE(v.fields[0].previous_texture = (BTBHGPUTexture *)&v, "previous_texture is set without a texture");
     REFUSE(v.fields[0].density = -1.0f, "Volume field 0: density is below 0");
     REFUSE(v.fields[0].top_softness = -1.0f, "top_softness");
@@ -1961,7 +1965,8 @@ static void check_anchor(void) {
         assert(!btbh_volume_anchored(&volumes));
         volumes.fields[1].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
         assert(btbh_volume_anchored(&volumes));
-        volumes.fields[1].flags = 1u << 6;
+        /* (Bit 6 is ANCHOR_SLAB since 0.32.0; bit 7 stays refused.) */
+        volumes.fields[1].flags = 1u << 7;
         assert(!btbh_volume_check(&volumes, message, sizeof(message)));
     }
     /* The block: the scale (0 is 1, a negative one turns the span over), the offset, the span widened. */
@@ -2132,7 +2137,577 @@ static void check_anchor(void) {
     }
 }
 
+/* The RFC's table: the noise at phase x against phase 0's, sum 4^-k cos(2 pi (k + 1) x) / sum 4^-k. */
+static double churn_expected_table(double phase, uint32_t octaves) {
+    double sum = 0.0;
+    double weight = 0.0;
+    double w = 1.0;
+    for (uint32_t octave = 0u; octave < octaves; ++octave) {
+        sum += w * cos(6.283185307179586 * (double)(octave + 1u) * phase);
+        weight += w;
+        w *= 0.25;
+    }
+    return sum / weight;
+}
+
+/* ---- The churn and the anchored slab (RFC 0029, since 0.32.0) ---- */
+
+static double churn_pearson(const float *a, const float *b, size_t count) {
+    double sa = 0.0;
+    double sb = 0.0;
+    for (size_t index = 0u; index < count; ++index) {
+        sa += a[index];
+        sb += b[index];
+    }
+    const double ma = sa / (double)count;
+    const double mb = sb / (double)count;
+    double saa = 0.0;
+    double sbb = 0.0;
+    double sab = 0.0;
+    for (size_t index = 0u; index < count; ++index) {
+        saa += (a[index] - ma) * (a[index] - ma);
+        sbb += (b[index] - mb) * (b[index] - mb);
+        sab += (a[index] - ma) * (b[index] - mb);
+    }
+    return sab / sqrt(saa * sbb);
+}
+
+static double churn_variance(const float *values, size_t count) {
+    double sum = 0.0;
+    for (size_t index = 0u; index < count; ++index) {
+        sum += values[index];
+    }
+    const double mean = sum / (double)count;
+    double squares = 0.0;
+    for (size_t index = 0u; index < count; ++index) {
+        squares += (values[index] - mean) * (values[index] - mean);
+    }
+    return squares / (double)count;
+}
+
+/* The noise at a phase from each octave's two parts (the a lattice's and the b lattice's value noise; the blend is
+   linear in the lattice's values): sum 2^-k (c_k A_k + s_k B_k) / sum 2^-k. */
+static void churn_combine(const float *parts, size_t count, uint32_t octaves, const BTBHVolumeChurnUniforms *block,
+    float *out) {
+    for (size_t index = 0u; index < count; ++index) {
+        float sum = 0.0f;
+        float weight = 0.0f;
+        float amplitude = 1.0f;
+        for (uint32_t octave = 0u; octave < octaves; ++octave) {
+            const float *turn = btbh_volume_churn_octave_turn(block, octave);
+            sum += amplitude * (turn[0] * parts[(index * 3u + octave) * 2u] +
+                turn[1] * parts[(index * 3u + octave) * 2u + 1u]);
+            weight += amplitude;
+            amplitude *= 0.5f;
+        }
+        out[index] = sum / weight;
+    }
+}
+
+static void check_churn(void) {
+    /* The turn at whole phases is (1, 0) exactly, and the turned lattice there is btbh_volume_lattice's to the bit over
+       10^6 corners. */
+    static const float whole[5] = {0.0f, 1.0f, -3.0f, 1000.0f, -0.0f};
+    for (uint32_t which = 0u; which < 5u; ++which) {
+        for (uint32_t octave = 0u; octave < 3u; ++octave) {
+            float turn[2];
+            btbh_volume_churn_turn(whole[which], octave, turn);
+            assert(turn[0] == 1.0f && turn[1] == 0.0f);
+        }
+    }
+    uint32_t state = 7u;
+    double sa = 0.0;
+    double sb = 0.0;
+    double saa = 0.0;
+    double sbb = 0.0;
+    double sab = 0.0;
+    const uint32_t corners = 1000000u;
+    const float identity[2] = {1.0f, 0.0f};
+    const float pure_b[2] = {0.0f, 1.0f};
+    for (uint32_t index = 0u; index < corners; ++index) {
+        int32_t c[3];
+        for (int axis = 0; axis < 3; ++axis) {
+            state = state * 1664525u + 1013904223u;
+            c[axis] = (int32_t)(state >> 11) - (1 << 20);
+        }
+        const float a = btbh_volume_lattice(c[0], c[1], c[2]);
+        const float turned = btbh_volume_lattice_turned(c[0], c[1], c[2], identity);
+        assert(memcmp(&a, &turned, sizeof(a)) == 0);
+        const float b = btbh_volume_lattice_turned(c[0], c[1], c[2], pure_b);
+        assert(b >= -255.0f / 256.0f && b <= 255.0f / 256.0f);
+        sa += a;
+        sb += b;
+        saa += (double)a * a;
+        sbb += (double)b * b;
+        sab += (double)a * b;
+    }
+    const double n = (double)corners;
+    const double r = (sab / n - sa / n * sb / n) /
+        sqrt((saa / n - sa / n * sa / n) * (sbb / n - sb / n * sb / n));
+    assert(fabs(r) < 0.005);
+    /* Periodic in the phase: phase 0.25 + n turns as 0.25, to the bit. */
+    for (uint32_t octave = 0u; octave < 3u; ++octave) {
+        float quarter[2];
+        btbh_volume_churn_turn(0.25f, octave, quarter);
+        static const float wraps[3] = {1.25f, -2.75f, 1000.25f};
+        for (uint32_t which = 0u; which < 3u; ++which) {
+            float turn[2];
+            btbh_volume_churn_turn(wraps[which], octave, turn);
+            assert(memcmp(turn, quarter, sizeof(turn)) == 0);
+        }
+    }
+    /* Over a 64^3 lattice of points 2.37 cells apart (each point's eight corners its own): each octave's a and b parts,
+       the noise at a phase from them as btbh_volume_noise_turned gives it, its variance at 64 phases within 0.5 % of
+       phase 0's and its correlation with phase 0's within 0.02 of the RFC's table, at one, two and three octaves. */
+    const size_t count = 64u * 64u * 64u;
+    float *points = malloc(count * 3u * sizeof(float));
+    float *parts = malloc(count * 6u * sizeof(float));
+    float *at_zero = malloc(count * sizeof(float));
+    float *at_phase = malloc(count * sizeof(float));
+    assert(points != NULL && parts != NULL && at_zero != NULL && at_phase != NULL);
+    for (size_t index = 0u; index < count; ++index) {
+        float *q = &points[index * 3u];
+        q[0] = 0.31f + 2.37f * (float)(index % 64u);
+        q[1] = 0.47f + 2.37f * (float)((index / 64u) % 64u);
+        q[2] = 0.13f + 2.37f * (float)(index / 4096u);
+        float scale = 1.0f;
+        for (uint32_t octave = 0u; octave < 3u; ++octave) {
+            const float shift = 17.31f * (float)octave;
+            parts[(index * 3u + octave) * 2u] =
+                btbh_volume_value_noise_turned(q[0] * scale + shift, q[1] * scale + shift, q[2] * scale + shift,
+                    identity);
+            parts[(index * 3u + octave) * 2u + 1u] =
+                btbh_volume_value_noise_turned(q[0] * scale + shift, q[1] * scale + shift, q[2] * scale + shift,
+                    pure_b);
+            scale *= 2.0f;
+        }
+    }
+    double worst_variance = 0.0;
+    double worst_table = 0.0;
+    double worst_linear = 0.0;
+    double table[3][4];
+    for (uint32_t octaves = 1u; octaves <= 3u; ++octaves) {
+        BTBHVolumeChurnUniforms block;
+        btbh_volume_pack_churn(NULL, NULL, 0u, 0u, &block);
+        churn_combine(parts, count, octaves, &block, at_zero);
+        const double variance_zero = churn_variance(at_zero, count);
+        for (uint32_t step = 1u; step < 64u; ++step) {
+            const BTBHGPUSceneVolumeChurn churn = {(float)step / 64.0f, 1u, 0u, 0u, {0u, 0u, 0u, 0u, 0u, 0u}};
+            btbh_volume_pack_churn(&churn, NULL, 0u, 0u, &block);
+            churn_combine(parts, count, octaves, &block, at_phase);
+            worst_variance = fmax(worst_variance, fabs(churn_variance(at_phase, count) / variance_zero - 1.0));
+            if (step % 4u == 0u && step <= 32u && (step & (step - 1u)) == 0u) {
+                const double expected = churn_expected_table((double)step / 64.0, octaves);
+                const double measured = churn_pearson(at_phase, at_zero, count);
+                worst_table = fmax(worst_table, fabs(measured - expected));
+                table[octaves - 1u][step == 4u ? 0 : (step == 8u ? 1 : (step == 16u ? 2 : 3))] = measured;
+            }
+            if (step == 23u) {
+                /* (The parts' combination is the noise btbh_volume_noise_turned reads.) */
+                for (size_t index = 0u; index < count; index += 997u) {
+                    const float *q = &points[index * 3u];
+                    const float direct = btbh_volume_noise_turned(q[0], q[1], q[2], octaves, &block);
+                    worst_linear = fmax(worst_linear, fabs((double)direct - at_phase[index]));
+                }
+            }
+        }
+    }
+    free(points);
+    free(parts);
+    free(at_zero);
+    free(at_phase);
+    printf("churn: whole phases turn (1, 0), the lattice to the bit over %u corners; a and b correlate %.5f; the "
+           "variance at 64 phases within %.3f %% of phase 0's; against phase 0 at 1/16, 1/8, 1/4, 1/2: LOW %.3f %.3f "
+           "%.3f %.3f, MEDIUM %.3f %.3f %.3f %.3f, HIGH %.3f %.3f %.3f %.3f (within %.4f of the table); the parts' "
+           "blend within %.1e of the noise\n", corners, r, 100.0 * worst_variance, table[0][0], table[0][1],
+        table[0][2], table[0][3], table[1][0], table[1][1], table[1][2], table[1][3], table[2][0], table[2][1],
+        table[2][2], table[2][3], worst_table, worst_linear);
+    assert(worst_variance < 0.005 && worst_table < 0.02 && worst_linear < 1.0e-5);
+    /* The RFC's table itself (two places). */
+    assert(fabs(churn_expected_table(1.0 / 16.0, 2u) - 0.88) < 0.005 && fabs(churn_expected_table(0.125, 3u) - 0.51) < 0.005);
+    assert(fabs(churn_expected_table(0.25, 2u) + 0.20) < 0.005 && fabs(churn_expected_table(0.5, 3u) + 0.62) < 0.005);
+    /* The setter's checks, the field flags the churn variants read, and when the frames run them. */
+    BTBHGPUSceneVolumeChurn churn;
+    memset(&churn, 0, sizeof(churn));
+    churn.fields = 3u;
+    assert(btbh_volume_churn_problem(&churn) == NULL);
+    churn.phase = NAN;
+    assert(strstr(btbh_volume_churn_problem(&churn), "phase") != NULL);
+    churn.phase = -INFINITY;
+    assert(strstr(btbh_volume_churn_problem(&churn), "phase") != NULL);
+    churn.phase = 1.0e30f;
+    assert(btbh_volume_churn_problem(&churn) == NULL);
+    churn.fields = 4u;
+    assert(strstr(btbh_volume_churn_problem(&churn), "fields") != NULL);
+    churn.fields = 1u;
+    churn.flags = 2u;
+    assert(strstr(btbh_volume_churn_problem(&churn), "flags") != NULL);
+    churn.flags = 0u;
+    churn.reserved16 = 1u;
+    assert(strstr(btbh_volume_churn_problem(&churn), "reserved16") != NULL);
+    churn.reserved16 = 0u;
+    churn.reserved[5] = 1u;
+    assert(strstr(btbh_volume_churn_problem(&churn), "reserved") != NULL);
+    churn.reserved[5] = 0u;
+    BTBHGPUSceneVolumes volumes;
+    memset(&volumes, 0, sizeof(volumes));
+    volumes.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    volumes.far_distance = 50.0f;
+    volumes.fields[0].density = 1.0f;
+    volumes.fields[0].top = 1.0f;
+    volumes.fields[0].noise_strength = 0.5f;
+    char message[256];
+    assert(btbh_volume_check(&volumes, message, sizeof(message)));
+    assert(!btbh_volume_churn_runs(&volumes, NULL, true, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    assert(btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    /* (At ANALYTIC only an ALONG_VIEW field counts.) */
+    assert(!btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    volumes.fields[0].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    assert(btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    volumes.fields[0].flags = 0u;
+    churn.fields = 2u;
+    assert(!btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    churn.fields = 1u;
+    volumes.fields[0].noise_strength = 0.0f;
+    assert(!btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    /* (ANCHOR_SLAB: taken without ALONG_VIEW; with an anchor set it runs them, without one not.) */
+    volumes.fields[0].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB;
+    assert(btbh_volume_check(&volumes, message, sizeof(message)));
+    assert(!btbh_volume_churn_runs(&volumes, NULL, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    assert(btbh_volume_churn_runs(&volumes, NULL, true, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    assert(!btbh_volume_churn_runs(&volumes, NULL, true, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    volumes.fields[0].flags = BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB | BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW |
+        BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT | BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT;
+    assert(btbh_volume_check(&volumes, message, sizeof(message)));
+    assert(btbh_volume_churn_runs(&volumes, NULL, true, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    assert(btbh_volume_churn_field_flags(&volumes.fields[0], 0u, &churn, false) ==
+        (BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT | BTBH_VOLUME_FIELD_CHURN));
+    assert(btbh_volume_churn_field_flags(&volumes.fields[0], 1u, &churn, true) == volumes.fields[0].flags);
+    volumes.fields[0].flags = 0u;
+    volumes.fields[0].density = 0.0f;
+    /* (A volume with the bit and a noise, drawn, from LOW up; not at ANALYTIC; not without the churn.) */
+    BTBHGPUSceneVolume volume = volume_default();
+    volume.noise_strength = 0.5f;
+    volume.flags = BTBH_GPU_SCENE_VOLUME_CHURN;
+    volumes.volumes = &volume;
+    volumes.volume_count = 1u;
+    assert(btbh_volume_check(&volumes, message, sizeof(message)));
+    churn.fields = 0u;
+    assert(btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    assert(!btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC));
+    assert(!btbh_volume_churn_runs(&volumes, NULL, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    volume.density = 0.0f;
+    assert(!btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    volume.flags |= BTBH_GPU_SCENE_VOLUME_CLEARS;
+    assert(btbh_volume_churn_runs(&volumes, &churn, false, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW));
+    printf("churn: the setter's checks; ANCHOR_SLAB taken in every combination; the frames that run the variants\n");
+}
+
+/* A heightfield's texels for the slab's tests: heights and slopes (heights a sample) as floats, a sample a unit from
+   (x0, z0), bilinear, clamped. */
+typedef struct SlabField {
+    const float *texels;   /* 3 a sample */
+    uint32_t width;
+    uint32_t height;
+} SlabField;
+
+static void slab_texel(void *context, float u, float v, float texel[3]) {
+    const SlabField *field = (const SlabField *)context;
+    const float x = u * (float)field->width - 0.5f;
+    const float y = v * (float)field->height - 0.5f;
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float tx = x - fx;
+    const float ty = y - fy;
+    int i0 = (int)fx;
+    int j0 = (int)fy;
+    int i1 = i0 + 1;
+    int j1 = j0 + 1;
+    const int last_i = (int)field->width - 1;
+    const int last_j = (int)field->height - 1;
+    i0 = i0 < 0 ? 0 : (i0 > last_i ? last_i : i0);
+    i1 = i1 < 0 ? 0 : (i1 > last_i ? last_i : i1);
+    j0 = j0 < 0 ? 0 : (j0 > last_j ? last_j : j0);
+    j1 = j1 < 0 ? 0 : (j1 > last_j ? last_j : j1);
+    for (int channel = 0; channel < 3; ++channel) {
+        const float a = field->texels[(j0 * (int)field->width + i0) * 3 + channel];
+        const float b = field->texels[(j0 * (int)field->width + i1) * 3 + channel];
+        const float c = field->texels[(j1 * (int)field->width + i0) * 3 + channel];
+        const float d = field->texels[(j1 * (int)field->width + i1) * 3 + channel];
+        const float top = a + (b - a) * tx;
+        const float bottom = c + (d - c) * tx;
+        texel[channel] = top + (bottom - top) * ty;
+    }
+}
+
+/* The texels of heights h(x, z) at the lattice (x0 + i, z0 + j): the height and its central differences (one-sided at
+   the edges), as btbh_gpu_window_heightfield_create writes them (without the halves). */
+static void slab_fill(float *texels, uint32_t width, uint32_t height, float x0, float z0, float (*h)(float, float)) {
+    for (uint32_t j = 0u; j < height; ++j) {
+        for (uint32_t i = 0u; i < width; ++i) {
+            const float x = x0 + (float)i;
+            const float z = z0 + (float)j;
+            float *texel = &texels[(j * width + i) * 3u];
+            texel[0] = h(x, z);
+            const float xl = i > 0u ? x - 1.0f : x;
+            const float xh = i + 1u < width ? x + 1.0f : x;
+            const float zl = j > 0u ? z - 1.0f : z;
+            const float zh = j + 1u < height ? z + 1.0f : z;
+            texel[1] = (h(xh, z) - h(xl, z)) / (xh - xl);
+            texel[2] = (h(x, zh) - h(x, zl)) / (zh - zl);
+        }
+    }
+}
+
+static float slab_wave(float x, float z) {
+    return 0.8f * sinf(0.3f * x) * cosf(0.2f * z) + 0.3f;
+}
+
+static float slab_tilt(float x, float z) {
+    return 0.25f * x - 0.125f * z + 0.5f;
+}
+
+static float slab_zero(float x, float z) {
+    (void)x;
+    (void)z;
+    return 0.0f;
+}
+
+static float slab_level(float x, float z) {
+    (void)x;
+    (void)z;
+    return 1.5f;
+}
+
+static void check_slab(void) {
+    enum { W = 32, H = 32 };
+    static float texels[W * H * 3];
+    const BTBHGPUSceneHeightLift lift = anchor_lift(W, H, -16.0f, -16.0f);
+    SlabField field = {texels, W, H};
+    /* The lift and its slopes: btbh_volume_slab_lift against fine sampling of the lift (a smooth wave, height_scale 2,
+       offset 0.5). */
+    slab_fill(texels, W, H, -16.0f, -16.0f, slab_wave);
+    BTBHGPUSceneHeightLift scaled = lift;
+    scaled.height_scale = 2.0f;
+    scaled.height_offset = 0.5f;
+    BTBHVolumeAnchorUniforms a;
+    btbh_volume_pack_anchor(&scaled, -0.5f, 1.1f, &a);
+    BTBHVolumeChurnUniforms block;
+    btbh_volume_pack_churn(NULL, &scaled, W, H, &block);
+    assert(block.turn[0][0] == 1.0f && block.turn[0][1] == 0.0f && block.turn[0][2] == 1.0f &&
+        block.turn[1][0] == 1.0f && block.slab[0] == 2.0f && block.slab[1] == 2.0f);
+    float worst_lift = 0.0f;
+    float worst_slope = 0.0f;
+    for (int k = 0; k < 400; ++k) {
+        const float x = -12.0f + 0.061f * (float)k;
+        const float z = -10.0f + 0.047f * (float)k;
+        float slab[3];
+        btbh_volume_slab_lift(&a, &block, slab_texel, &field, x, z, slab);
+        float texel[3];
+        slab_texel(&field, x * a.uv[0] + a.uv[2], z * a.uv[1] + a.uv[3], texel);
+        worst_lift = fmaxf(worst_lift, fabsf(slab[0] - (2.0f * texel[0] + 0.5f)));
+        /* (Against the lift's own derivative, by fine differences of its bilinear read, and the wave's: the slopes are
+           central differences at the samples, blended between, so within the wave's curvature over a sample.) */
+        const float e = 1.0e-3f;
+        float plus[3];
+        float minus[3];
+        btbh_volume_slab_lift(&a, &block, slab_texel, &field, x + e, z, plus);
+        btbh_volume_slab_lift(&a, &block, slab_texel, &field, x - e, z, minus);
+        const float dx = (plus[0] - minus[0]) / (2.0f * e);
+        btbh_volume_slab_lift(&a, &block, slab_texel, &field, x, z + e, plus);
+        btbh_volume_slab_lift(&a, &block, slab_texel, &field, x, z - e, minus);
+        const float dz = (plus[0] - minus[0]) / (2.0f * e);
+        worst_slope = fmaxf(worst_slope, fmaxf(fabsf(slab[1] - dx), fabsf(slab[2] - dz)));
+    }
+    /* (The bound: the lift's own slope is a cell's difference, the texels' central differences blended; they part by
+       up to height_scale x |h''| x half a sample, 2 x 0.072 x 0.5 here.) */
+    assert(worst_lift < 1.0e-5f && worst_slope < 0.1f);
+    /* A flat heightfield at 0 under ANCHOR_SLAB: the level profile, every froxel's medium to the bit; one at 1.5 with
+       bottom and top lowered by 1.5: the level slab's, within 1e-6. */
+    float view_projection[16];
+    float position[3];
+    camera(view_projection, position);
+    BTBHVolumeFroxelUniforms u;
+    memset(&u, 0, sizeof(u));
+    float inverse[16];
+    invert(view_projection, inverse);
+    memcpy(u.inverse_view_projection, inverse, sizeof(inverse));
+    memcpy(u.view_projection, view_projection, sizeof(u.view_projection));
+    memcpy(u.camera_position, position, sizeof(position));
+    u.grid[0] = 32u;
+    u.grid[1] = 18u;
+    u.grid[2] = 24u;
+    u.controls[1] = 2u;
+    u.depth[0] = 0.5f;
+    u.depth[1] = 60.0f;
+    u.depth[2] = btbh_volume_curve(0.5f, 60.0f, 0.5f);
+    BTBHGPUSceneVolumeField level_field;
+    memset(&level_field, 0, sizeof(level_field));
+    level_field.bottom = -0.5f;
+    level_field.top = 2.0f;
+    level_field.top_softness = 1.5f;
+    level_field.profile_exponent = 1.5f;
+    level_field.density = 0.7f;
+    level_field.noise_strength = 0.4f;
+    level_field.noise_frequency = 0.6f;
+    level_field.flags = BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT;
+    btbh_volume_pack_field(&level_field, &u.fields[0]);
+    BTBHVolumeFroxelUniforms slab_u = u;
+    slab_u.fields[0].info[1] |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB;
+    BTBHVolumeFroxelUniforms raised_u = slab_u;
+    raised_u.fields[0].profile[0] -= 1.5f;
+    raised_u.fields[0].profile[1] -= 1.5f;
+    slab_fill(texels, W, H, -16.0f, -16.0f, slab_zero);
+    static float level_texels[W * H * 3];
+    slab_fill(level_texels, W, H, -16.0f, -16.0f, slab_level);
+    SlabField level_slab = {level_texels, W, H};
+    BTBHVolumeAnchorUniforms flat_anchor;
+    btbh_volume_pack_anchor(&lift, 0.0f, 0.0f, &flat_anchor);
+    BTBHVolumeAnchorUniforms raised_anchor;
+    btbh_volume_pack_anchor(&lift, 1.5f, 1.5f, &raised_anchor);
+    BTBHVolumeChurnUniforms flat_block;
+    btbh_volume_pack_churn(NULL, &lift, W, H, &flat_block);
+    const BTBHVolumeChurnRead flat_read = {&flat_block, &flat_anchor, slab_texel, &field};
+    const BTBHVolumeChurnRead raised_read = {&flat_block, &raised_anchor, slab_texel, &level_slab};
+    uint32_t froxels = 0u;
+    uint32_t dense = 0u;
+    float worst_raised = 0.0f;
+    for (uint32_t k = 0u; k < u.grid[2]; ++k) {
+        for (uint32_t j = 0u; j < u.grid[1]; ++j) {
+            for (uint32_t i = 0u; i < u.grid[0]; ++i) {
+                float p[3];
+                if (!btbh_volume_froxel_point(u.inverse_view_projection, u.view_projection, u.grid, u.depth,
+                        (float)i + 0.5f, (float)j + 0.5f, (float)k + 0.5f, p)) {
+                    continue;
+                }
+                BTBHVolumeMedium plain;
+                BTBHVolumeMedium flat_medium;
+                BTBHVolumeMedium raised;
+                btbh_volume_medium_at(&u, NULL, i, j, k, p, no_field, NULL, &plain);
+                btbh_volume_medium_at_churned(&slab_u, NULL, i, j, k, p, no_field, NULL, &flat_read, &flat_medium);
+                btbh_volume_medium_at_churned(&raised_u, NULL, i, j, k, p, no_field, NULL, &raised_read, &raised);
+                assert(memcmp(&plain, &flat_medium, sizeof(plain)) == 0);
+                worst_raised = fmaxf(worst_raised, fabsf(raised.extinction - plain.extinction));
+                froxels += 1u;
+                dense += plain.extinction > 0.01f ? 1u : 0u;
+            }
+        }
+    }
+    assert(froxels > 10000u && dense > froxels / 10u && worst_raised < 1.0e-6f);
+    /* BY_HEIGHT on a plane tilted by the slopes (0.25 along x, -0.125 along z): a ray down through the slab takes
+       density x its depth, whatever its angle (a fine march of the medium along it), where world |y| parts. */
+    slab_fill(texels, W, H, -16.0f, -16.0f, slab_tilt);
+    BTBHVolumeAnchorUniforms tilt_anchor;
+    btbh_volume_pack_anchor(&lift, -4.0f, 6.0f, &tilt_anchor);
+    BTBHVolumeChurnUniforms tilt_block;
+    btbh_volume_pack_churn(NULL, &lift, W, H, &tilt_block);
+    const BTBHVolumeChurnRead tilt_read = {&tilt_block, &tilt_anchor, slab_texel, &field};
+    BTBHVolumeFroxelUniforms tilt_u = u;
+    BTBHGPUSceneVolumeField sheet = level_field;
+    sheet.top_softness = 0.0f;
+    sheet.profile_exponent = 0.0f;
+    sheet.noise_strength = 0.0f;
+    sheet.flags = BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB;
+    btbh_volume_pack_field(&sheet, &tilt_u.fields[0]);
+    float worst_rate = 0.0f;
+    float world_low = INFINITY;
+    float world_high = 0.0f;
+    for (int ray = 0; ray < 24; ++ray) {
+        const float angle = 0.35f + 0.05f * (float)ray;
+        const float heading = 0.4f * (float)ray;
+        const float d[3] = {cosf(angle) * cosf(heading), -sinf(angle), cosf(angle) * sinf(heading)};
+        const float start[3] = {-2.0f - 10.0f * d[0], 8.0f, -1.0f - 10.0f * d[2]};
+        tilt_u.camera_position[0] = start[0];
+        tilt_u.camera_position[1] = start[1];
+        tilt_u.camera_position[2] = start[2];
+        /* (March until the ray is well under the slab: 0.5 + 0.25 x - 0.125 z + bottom.) */
+        double optical = 0.0;
+        double world = 0.0;
+        const float step = 0.001f;
+        for (int n = 1; n < 500000; ++n) {
+            const float t = step * ((float)n - 0.5f);
+            const float p[3] = {start[0] + d[0] * t, start[1] + d[1] * t, start[2] + d[2] * t};
+            BTBHVolumeMedium medium;
+            btbh_volume_medium_at_churned(&tilt_u, NULL, 0u, 0u, 0u, p, no_field, NULL, &tilt_read, &medium);
+            optical += (double)medium.extinction * step;
+            const float ground = slab_tilt(p[0], p[2]);
+            const float over = p[1] - ground;
+            world += over >= sheet.bottom && over <= sheet.top ? (double)sheet.density * fabsf(d[1]) * step : 0.0;
+            if (over < sheet.bottom - 0.5f) {
+                break;
+            }
+        }
+        worst_rate = fmaxf(worst_rate, fabsf((float)optical / (sheet.density * (sheet.top - sheet.bottom)) - 1.0f));
+        world_low = fminf(world_low, (float)world);
+        world_high = fmaxf(world_high, (float)world);
+    }
+    assert(worst_rate < 2.0e-3f && world_high / world_low > 1.3f);
+    /* ANALYTIC: the tilted plane's closed form against a fine march along each pixel's ray (the plane through the read
+       point tilted by its slopes is the tilt itself here). */
+    BTBHVolumeAnalyticUniforms analytic;
+    memset(&analytic, 0, sizeof(analytic));
+    analytic.camera_position[0] = 1.0f;
+    analytic.camera_position[1] = 9.0f;
+    analytic.camera_position[2] = 12.0f;
+    analytic.camera_position[3] = 1.0f;
+    analytic.depth[0] = 0.5f;
+    analytic.depth[1] = 60.0f;
+    analytic.controls[0] = 1u;
+    BTBHGPUSceneVolumeField along = sheet;
+    along.top_softness = 1.0f;
+    along.profile_exponent = 1.0f;
+    along.emission[0] = 1.0f;
+    along.density = 0.4f;
+    along.flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT |
+        BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB;
+    btbh_volume_pack_field(&along, &analytic.fields[0]);
+    along.flags |= BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT;
+    along.density = 0.3f;
+    btbh_volume_pack_field(&along, &analytic.fields[1]);
+    double worst_march = 0.0;
+    for (int k = 0; k < 64; ++k) {
+        const float point[3] = {-6.0f + 0.2f * (float)k, slab_tilt(-6.0f + 0.2f * (float)k, -4.0f + 0.05f * (float)k) -
+            0.75f, -4.0f + 0.05f * (float)k};
+        const float *c = analytic.camera_position;
+        float d[3] = {point[0] - c[0], point[1] - c[1], point[2] - c[2]};
+        const float distance = sqrtf(btbh_volume_dot3(d, d));
+        /* (The view depth along this ray: the distance, a camera looking along it.) */
+        const float z = distance;
+        float result[4];
+        btbh_volume_analytic_churned(&analytic, &tilt_read, point, z, no_field, NULL, result);
+        d[0] /= distance;
+        d[1] /= distance;
+        d[2] /= distance;
+        double optical[2] = {0.0, 0.0};
+        const int steps = 200000;
+        const double length = (double)distance - 0.5;
+        for (int n = 0; n < steps; ++n) {
+            const double t = 0.5 + length * ((double)n + 0.5) / (double)steps;
+            const double y = c[1] + d[1] * t;
+            const double over = y - (double)slab_tilt((float)(c[0] + d[0] * t), (float)(c[2] + d[2] * t));
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                const float profile = btbh_volume_profile(&analytic.fields[index], (float)over);
+                double sigma = (double)analytic.fields[index].albedo_density[3] * profile;
+                if (index == 1u) {
+                    sigma *= fabs((double)d[1] - (0.25 * d[0] - 0.125 * d[2]));
+                }
+                optical[index] += sigma * length / (double)steps;
+            }
+        }
+        const double expected = exp(-(optical[0] + optical[1]));
+        worst_march = fmax(worst_march, fabs((double)result[3] - expected) / expected);
+    }
+    assert(worst_march < 1.0e-4);
+    printf("slab: the lift within %.1e of the heightfield's, its slopes within %.3f of its derivative; a flat "
+           "heightfield at 0 the level slab to the bit (%u froxels), one at 1.5 under a slab lowered by 1.5 within "
+           "%.1e; BY_HEIGHT on a tilt, 24 rays within %.2f %% of density x depth (world |y| parts them by %.2fx); the "
+           "analytic tilt within %.1e of a fine march\n", (double)worst_lift, (double)worst_slope, froxels,
+        (double)worst_raised, 100.0 * (double)worst_rate, (double)(world_high / world_low), worst_march);
+}
+
 int main(void) {
+    check_churn();
+    check_slab();
     check_anchor();
     check_refusals();
     check_slices();

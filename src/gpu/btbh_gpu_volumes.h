@@ -203,6 +203,32 @@ typedef struct BTBHVolumeAnalyticAnchorUniforms {
     BTBHVolumeAnchorUniforms anchor;
 } BTBHVolumeAnalyticAnchorUniforms;
 
+/* (RFC 0029, since 0.32.0) The churn's block (production_volume_anchor.hlsli's volume_churn_turn and
+   volume_churn_slab), which the churn variants read after the anchor's: turn[0] octave 0's (cos, sin) and octave 1's,
+   turn[1] octave 2's and 0, 0 ((1, 0) each without a churn); slab the anchored slab's slope scales along x and z (what
+   the heightfield texel's slopes, in heights a sample, are multiplied by to give dL/dx and dL/dz), 0, 0
+   (btbh_volume_pack_churn). 48 bytes. */
+typedef struct BTBHVolumeChurnUniforms {
+    float turn[2][4];
+    float slab[4];
+} BTBHVolumeChurnUniforms;
+
+/* The froxel pass's churn variants' block (production_volume_froxel_anchor_churn.comp and
+   production_volume_froxel_global_cap_anchor_churn.comp): the froxel block, the anchor's, the churn's. */
+typedef struct BTBHVolumeFroxelChurnUniforms {
+    BTBHVolumeFroxelUniforms froxel;
+    BTBHVolumeAnchorUniforms anchor;
+    BTBHVolumeChurnUniforms churn;
+} BTBHVolumeFroxelChurnUniforms;
+
+/* The analytic pass's churn variant's block (production_volume_analytic_anchor_churn.frag): the analytic block, the
+   anchor's, the churn's. */
+typedef struct BTBHVolumeAnalyticChurnUniforms {
+    BTBHVolumeAnalyticUniforms analytic;
+    BTBHVolumeAnchorUniforms anchor;
+    BTBHVolumeChurnUniforms churn;
+} BTBHVolumeAnalyticChurnUniforms;
+
 /* ---- Small helpers ---- */
 
 static inline float btbh_volume_dot3(const float a[3], const float b[3]) {
@@ -391,8 +417,10 @@ static inline bool btbh_volume_check_one(const BTBHGPUSceneVolume *volume, uint3
             return false;
         }
     }
+    /* (Since 0.32.0 CHURN, bit 5; bits 6 and 7 stay refused.) */
     const uint32_t known = BTBH_GPU_SCENE_VOLUME_UNLIT | BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS |
-        BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_SUN_SHADOW | BTBH_GPU_SCENE_VOLUME_HERO;
+        BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_SUN_SHADOW | BTBH_GPU_SCENE_VOLUME_HERO |
+        BTBH_GPU_SCENE_VOLUME_CHURN;
     const char *problem = NULL;
     if (volume->shape >= (uint8_t)BTBH_GPU_SCENE_VOLUME_SHAPE_COUNT) {
         problem = "shape is unknown";
@@ -454,10 +482,12 @@ static inline bool btbh_volume_check_field(const BTBHGPUSceneVolumeField *field,
             return false;
         }
     }
-    /* (Since 0.29.0 ANCHOR_LIFT, which needs ALONG_VIEW.) */
+    /* (Since 0.29.0 ANCHOR_LIFT, which needs ALONG_VIEW; since 0.32.0 ANCHOR_SLAB, refused in no combination; bit 7
+       stays refused.) */
     const uint32_t known = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_INVERT |
         BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT | BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS |
-        BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+        BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT |
+        BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB;
     const bool rect_zero = field->world_rect[0] == 0.0f && field->world_rect[1] == 0.0f &&
         field->world_rect[2] == 0.0f && field->world_rect[3] == 0.0f;
     const bool rect_area = field->world_rect[2] > field->world_rect[0] && field->world_rect[3] > field->world_rect[1];
@@ -850,6 +880,107 @@ static inline float btbh_volume_noise_factor(float strength, float frequency, co
     return factor > 0.0f ? factor : 0.0f;
 }
 
+/* ---- The churn's noise (RFC 0029, since 0.32.0: production_volume.hlsli's volume_lattice_turned and
+   volume_noise_turned) ---- */
+
+/* The lattice value at an integer point turned by (c, s) = turn: a c + b s, a today's value (the hash's low 24 bits,
+   btbh_volume_lattice's) and b the hash's top byte in -255/256..255/256. (1, 0) is btbh_volume_lattice's value to the
+   bit. */
+static inline float btbh_volume_lattice_turned(int32_t x, int32_t y, int32_t z, const float turn[2]) {
+    const uint32_t hash = btbh_volume_hash3(x, y, z);
+    const float a = (float)(hash & 0x00ffffffu) * (2.0f / 16777216.0f) - 1.0f;
+    const float b = (float)(hash >> 24) * (2.0f / 256.0f) - (255.0f / 256.0f);
+    return a * turn[0] + b * turn[1];
+}
+
+/* btbh_volume_value_noise with the lattice turned. */
+static inline float btbh_volume_value_noise_turned(float x, float y, float z, const float turn[2]) {
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float fz = floorf(z);
+    const int32_t ix = (int32_t)fx;
+    const int32_t iy = (int32_t)fy;
+    const int32_t iz = (int32_t)fz;
+    const float tx = x - fx;
+    const float ty = y - fy;
+    const float tz = z - fz;
+    const float wx = tx * tx * (3.0f - 2.0f * tx);
+    const float wy = ty * ty * (3.0f - 2.0f * ty);
+    const float wz = tz * tz * (3.0f - 2.0f * tz);
+    const float c000 = btbh_volume_lattice_turned(ix, iy, iz, turn);
+    const float c100 = btbh_volume_lattice_turned(ix + 1, iy, iz, turn);
+    const float c010 = btbh_volume_lattice_turned(ix, iy + 1, iz, turn);
+    const float c110 = btbh_volume_lattice_turned(ix + 1, iy + 1, iz, turn);
+    const float c001 = btbh_volume_lattice_turned(ix, iy, iz + 1, turn);
+    const float c101 = btbh_volume_lattice_turned(ix + 1, iy, iz + 1, turn);
+    const float c011 = btbh_volume_lattice_turned(ix, iy + 1, iz + 1, turn);
+    const float c111 = btbh_volume_lattice_turned(ix + 1, iy + 1, iz + 1, turn);
+    const float x00 = c000 + (c100 - c000) * wx;
+    const float x10 = c010 + (c110 - c010) * wx;
+    const float x01 = c001 + (c101 - c001) * wx;
+    const float x11 = c011 + (c111 - c011) * wx;
+    const float y0 = x00 + (x10 - x00) * wy;
+    const float y1 = x01 + (x11 - x01) * wy;
+    return y0 + (y1 - y0) * wz;
+}
+
+/* Octave k's turn in a churn block: turn[0]'s xy for octave 0, its zw for octave 1, turn[1]'s xy for octave 2 (and up:
+   the qualities run at most three). */
+static inline const float *btbh_volume_churn_octave_turn(const BTBHVolumeChurnUniforms *churn, uint32_t octave) {
+    return octave == 0u ? &churn->turn[0][0] : (octave == 1u ? &churn->turn[0][2] : &churn->turn[1][0]);
+}
+
+/* btbh_volume_noise with each octave's lattice turned by the churn block's turn (NULL: btbh_volume_noise). */
+static inline float btbh_volume_noise_turned(float x, float y, float z, uint32_t octaves,
+    const BTBHVolumeChurnUniforms *churn) {
+    if (churn == NULL) {
+        return btbh_volume_noise(x, y, z, octaves);
+    }
+    float sum = 0.0f;
+    float weight = 0.0f;
+    float amplitude = 1.0f;
+    float scale = 1.0f;
+    for (uint32_t octave = 0u; octave < octaves; ++octave) {
+        const float shift = 17.31f * (float)octave;
+        sum += amplitude * btbh_volume_value_noise_turned(x * scale + shift, y * scale + shift, z * scale + shift,
+            btbh_volume_churn_octave_turn(churn, octave));
+        weight += amplitude;
+        amplitude *= 0.5f;
+        scale *= 2.0f;
+    }
+    return weight > 0.0f ? sum / weight : 0.0f;
+}
+
+/* btbh_volume_noise_factor with the churn (NULL: btbh_volume_noise_factor). */
+static inline float btbh_volume_noise_factor_turned(float strength, float frequency, const float offset[3],
+    const float p[3], uint32_t octaves, const BTBHVolumeChurnUniforms *churn) {
+    if (churn == NULL) {
+        return btbh_volume_noise_factor(strength, frequency, offset, p, octaves);
+    }
+    if (strength <= 0.0f) {
+        return 1.0f;
+    }
+    const float n = btbh_volume_noise_turned(p[0] * frequency + offset[0], p[1] * frequency + offset[1],
+        p[2] * frequency + offset[2], octaves, churn);
+    const float factor = 1.0f + strength * n;
+    return factor > 0.0f ? factor : 0.0f;
+}
+
+/* Octave k's turn for a phase: (cos, sin) of 2 pi frac((k + 1) phase), in double from the float phase; exactly (1, 0)
+   where that fraction is 0 (a whole phase). */
+static inline void btbh_volume_churn_turn(float phase, uint32_t octave, float out[2]) {
+    const double turns = (double)(octave + 1u) * (double)phase;
+    const double fraction = turns - floor(turns);
+    if (!(fraction > 0.0) || !(fraction < 1.0)) {
+        out[0] = 1.0f;
+        out[1] = 0.0f;
+        return;
+    }
+    const double theta = 6.283185307179586476925 * fraction;
+    out[0] = (float)cos(theta);
+    out[1] = (float)sin(theta);
+}
+
 /* The cloud layer's 2D value noise (production_surface.hlsli's btbh_detail_noise). */
 static inline float btbh_volume_cloud_hash(float x, float y) {
     const int32_t cx = (int32_t)x;
@@ -1177,6 +1308,145 @@ static inline void btbh_volume_anchor_field_point(const BTBHVolumeFieldUniforms 
     }
 }
 
+/* ---- The churn and the anchored slab (RFC 0029, since 0.32.0: btbh_gpu_window_scene_set_volume_churn,
+   BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB) ---- */
+
+/* The churn variants' own bit in a field's packed flags (BTBHVolumeFieldUniforms.info[1], above the public byte): the
+   churn names the field (production_volume_anchor.hlsli's VOLUME_FIELD_CHURN). A volume carries its public
+   BTBH_GPU_SCENE_VOLUME_CHURN in its record's info[1]. */
+#define BTBH_VOLUME_FIELD_CHURN 256u
+
+/* The heightfield's texel at (u, v), read bilinearly with clamped edges: its height, then its slopes along u and v in
+   heights a sample (btbh_gpu_window_heightfield_create's RGBA16F): the tests' copy of the GPU's read. */
+typedef void (*BTBHVolumeAnchorTexelReader)(void *context, float u, float v, float texel[3]);
+
+/* The churn's setter's checks: NULL, or a reason. */
+static inline const char *btbh_volume_churn_problem(const BTBHGPUSceneVolumeChurn *churn) {
+    if (!isfinite(churn->phase)) {
+        return "phase is not finite";
+    }
+    if ((churn->fields & ~3u) != 0u) {
+        return "fields has a bit above 1 (two fields)";
+    }
+    if (churn->flags != 0u) {
+        return "flags is not 0";
+    }
+    if (churn->reserved16 != 0u) {
+        return "reserved16 is not 0";
+    }
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        if (churn->reserved[index] != 0u) {
+            return "reserved is not 0";
+        }
+    }
+    return NULL;
+}
+
+/* Whether a field churns: a churn that names it, a density and a noise_strength. */
+static inline bool btbh_volume_field_churns(const BTBHGPUSceneVolumeField *field, uint32_t index,
+    const BTBHGPUSceneVolumeChurn *churn) {
+    return churn != NULL && (churn->fields & (1u << index)) != 0u && field->density > 0.0f &&
+        field->noise_strength > 0.0f;
+}
+
+/* Whether a frame at `quality` runs the churn variants: with a churn set, a field it churns (btbh_volume_field_churns;
+   at QUALITY_ANALYTIC an ALONG_VIEW one) or, from QUALITY_LOW up, a volume drawn (btbh_volume_counts) with
+   BTBH_GPU_SCENE_VOLUME_CHURN and a noise_strength; with an anchor set, a field with a density and ANCHOR_SLAB (at
+   QUALITY_ANALYTIC an ALONG_VIEW one). Every other frame runs the passes it ran before. */
+static inline bool btbh_volume_churn_runs(const BTBHGPUSceneVolumes *volumes, const BTBHGPUSceneVolumeChurn *churn,
+    bool anchor_set, uint8_t quality) {
+    const bool grid = quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        const BTBHGPUSceneVolumeField *field = &volumes->fields[index];
+        if (!grid && (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) == 0u) {
+            continue;
+        }
+        if (btbh_volume_field_churns(field, index, churn)) {
+            return true;
+        }
+        if (anchor_set && field->density > 0.0f && (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB) != 0u) {
+            return true;
+        }
+    }
+    if (churn != NULL && grid && volumes->volumes != NULL) {
+        for (uint32_t index = 0u; index < volumes->volume_count; ++index) {
+            const BTBHGPUSceneVolume *volume = &volumes->volumes[index];
+            if ((volume->flags & BTBH_GPU_SCENE_VOLUME_CHURN) != 0u && volume->noise_strength > 0.0f &&
+                btbh_volume_counts(volume)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The churn block: each octave's turn for the churn's phase ((1, 0) without a churn: btbh_volume_churn_turn), and with
+   an anchor (its checks passed, a heightfield of width x height samples) the slab's slope scales,
+   height_scale (0: 1) * world_to_uv[0] * width along x and the v counterpart along z. */
+static inline void btbh_volume_pack_churn(const BTBHGPUSceneVolumeChurn *churn, const BTBHGPUSceneHeightLift *anchor,
+    uint32_t field_width, uint32_t field_height, BTBHVolumeChurnUniforms *out) {
+    memset(out, 0, sizeof(*out));
+    const float phase = churn != NULL ? churn->phase : 0.0f;
+    btbh_volume_churn_turn(phase, 0u, &out->turn[0][0]);
+    btbh_volume_churn_turn(phase, 1u, &out->turn[0][2]);
+    btbh_volume_churn_turn(phase, 2u, &out->turn[1][0]);
+    if (anchor != NULL) {
+        const float scale = anchor->height_scale == 0.0f ? 1.0f : anchor->height_scale;
+        out->slab[0] = scale * anchor->world_to_uv[0] * (float)field_width;
+        out->slab[1] = scale * anchor->world_to_uv[1] * (float)field_height;
+    }
+}
+
+/* A field's packed flags in a frame that runs the churn variants: the churn's own bit where the churn names the field
+   (BTBH_VOLUME_FIELD_CHURN); without an anchor set neither anchor bit (so the variant never searches or reads the
+   fallback in the heightfield's slot: the plane and the level slab, as without the bits). */
+static inline uint32_t btbh_volume_churn_field_flags(const BTBHGPUSceneVolumeField *field, uint32_t index,
+    const BTBHGPUSceneVolumeChurn *churn, bool anchor_set) {
+    uint32_t flags = field->flags;
+    if (!anchor_set) {
+        flags &= ~(uint32_t)(BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB);
+    }
+    if (churn != NULL && (churn->fields & (1u << index)) != 0u) {
+        flags |= BTBH_VOLUME_FIELD_CHURN;
+    }
+    return flags;
+}
+
+/* The anchored slab at a world (x, z): out[0] the lift, scale * h + offset (the anchor's lift[0] and lift[1], as
+   btbh_volume_anchor_above lifts its plane), out[1] and out[2] its slopes dL/dx and dL/dz (the texel's slopes times
+   the churn block's slab scales). production_volume_anchor.hlsli's volume_anchor_slab. */
+static inline void btbh_volume_slab_lift(const BTBHVolumeAnchorUniforms *a, const BTBHVolumeChurnUniforms *churn,
+    BTBHVolumeAnchorTexelReader texel, void *context, float x, float z, float out[3]) {
+    float t[3];
+    texel(context, x * a->uv[0] + a->uv[2], z * a->uv[1] + a->uv[3], t);
+    out[0] = a->lift[0] * t[0] + a->lift[1];
+    out[1] = t[1] * churn->slab[0];
+    out[2] = t[2] * churn->slab[1];
+}
+
+/* (The search's height reader from a texel reader: the texel's height.) */
+typedef struct BTBHVolumeTexelHeight {
+    BTBHVolumeAnchorTexelReader texel;
+    void *context;
+} BTBHVolumeTexelHeight;
+
+static inline float btbh_volume_texel_height(void *context, float u, float v) {
+    const BTBHVolumeTexelHeight *reader = (const BTBHVolumeTexelHeight *)context;
+    float t[3];
+    reader->texel(reader->context, u, v, t);
+    return t[0];
+}
+
+/* The churn variants' reading of the anchor in the C reference: the anchor's block and its heightfield through
+   `texel` (NULL anchor: none, as a frame without one packs), and the churn block (NULL: no churn and no slab, the
+   passes without the variants). */
+typedef struct BTBHVolumeChurnRead {
+    const BTBHVolumeChurnUniforms *churn;
+    const BTBHVolumeAnchorUniforms *anchor;
+    BTBHVolumeAnchorTexelReader texel;
+    void *context;
+} BTBHVolumeChurnRead;
+
 /* ---- The global medium's start and ramp (since 0.19.1: global_start, global_ramp) ---- */
 
 /* The start and the ramp as view depths: far_distance * value / 255. Both 0: none. */
@@ -1279,11 +1549,23 @@ static inline bool btbh_volume_box_holds(const BTBHVolumeRecord *record, uint32_
         k >= ((low >> (2u * BTBH_VOLUME_BOX_BITS)) & mask) && k <= ((high >> (2u * BTBH_VOLUME_BOX_BITS)) & mask);
 }
 
+/* (Since 0.32.0) the churn a record's noise takes in the churn variants: the read's churn block with
+   BTBH_GPU_SCENE_VOLUME_CHURN, NULL (unturned: (1, 0), today's values) otherwise. */
+static inline const BTBHVolumeChurnUniforms *btbh_volume_record_churn(const BTBHVolumeRecord *record,
+    const BTBHVolumeChurnRead *read) {
+    return read != NULL && read->churn != NULL && (record->info[1] & BTBH_GPU_SCENE_VOLUME_CHURN) != 0u
+        ? read->churn
+        : NULL;
+}
+
 /* The medium at froxel (i, j, k)'s centre p: the global medium and the fields (thinned by CLEARS volumes), the local
-   volumes whose box holds the froxel. */
-static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
+   volumes whose box holds the froxel. Since 0.32.0 (RFC 0029) as the churn variants take it with `read` (NULL: the
+   passes without them): a field with BTBH_VOLUME_FIELD_CHURN and a volume with BTBH_GPU_SCENE_VOLUME_CHURN turned by
+   its churn block; with its anchor, an ANCHOR_LIFT field read on the anchor's surface and an ANCHOR_SLAB field's
+   profile read over the anchor (and BY_HEIGHT counting the height over it). */
+static inline void btbh_volume_medium_at_churned(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
     uint32_t i, uint32_t j, uint32_t k, const float p[3], BTBHVolumeFieldReader reader, void *context,
-    BTBHVolumeMedium *out) {
+    const BTBHVolumeChurnRead *read, BTBHVolumeMedium *out) {
     memset(out, 0, sizeof(*out));
     const uint32_t octaves = u->controls[1];
     const uint32_t first = u->controls[0];
@@ -1297,9 +1579,18 @@ static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, cons
         float r = 0.0f;
         float w = btbh_volume_shape_weight(record, p, &r);
         if (w > 0.0f) {
-            w *= btbh_volume_noise_factor(record->inverse_y[3], record->inverse_z[3], record->noise_light, p, octaves);
+            w *= btbh_volume_noise_factor_turned(record->inverse_y[3], record->inverse_z[3], record->noise_light, p,
+                octaves, btbh_volume_record_churn(record, read));
             clear *= 1.0f - btbh_volume_saturate(w);
         }
+    }
+    /* (Since 0.32.0: the anchor as the churn variants read it.) */
+    const bool anchored = read != NULL && read->anchor != NULL && read->texel != NULL;
+    BTBHVolumeTexelHeight texel_height = {anchored ? read->texel : NULL, anchored ? read->context : NULL};
+    float slab[3] = {0.0f, 0.0f, 0.0f};
+    if (anchored && read->churn != NULL &&
+        ((u->fields[0].info[1] | u->fields[1].info[1]) & BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB) != 0u) {
+        btbh_volume_slab_lift(read->anchor, read->churn, read->texel, read->context, p[0], p[2], slab);
     }
     const float camera[3] = {u->camera_position[0], u->camera_position[1], u->camera_position[2]};
     const bool global_lit = (u->controls[2] & BTBH_VOLUME_CONTROL_GLOBAL_UNLIT) == 0u;
@@ -1324,13 +1615,20 @@ static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, cons
         if (!(field->albedo_density[3] > 0.0f)) {
             continue;
         }
-        const float profile = btbh_volume_profile(field, p[1]);
+        const uint32_t flags = field->info[1];
+        const bool slabbed = anchored && read->churn != NULL &&
+            (flags & BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB) != 0u;
+        const float profile = btbh_volume_profile(field, slabbed ? p[1] - slab[0] : p[1]);
         if (profile <= 0.0f) {
             continue;
         }
         float xz[2];
         float uv[2];
-        btbh_volume_field_point(field, camera, p, xz);
+        if (anchored) {
+            btbh_volume_anchor_field_point(field, read->anchor, btbh_volume_texel_height, &texel_height, camera, p, xz);
+        } else {
+            btbh_volume_field_point(field, camera, p, xz);
+        }
         if (!btbh_volume_field_uv(field, xz, uv)) {
             continue;
         }
@@ -1338,11 +1636,20 @@ static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, cons
         if (value <= 0.0f) {
             continue;
         }
-        const float noise = btbh_volume_noise_factor(field->noise[3], field->misc[0], field->noise, p, octaves);
+        const BTBHVolumeChurnUniforms *field_churn =
+            read != NULL && (flags & BTBH_VOLUME_FIELD_CHURN) != 0u ? read->churn : NULL;
+        const float noise = btbh_volume_noise_factor_turned(field->noise[3], field->misc[0], field->noise, p, octaves,
+            field_churn);
         float sigma = field->albedo_density[3] * value * profile * noise * clear;
-        const uint32_t flags = field->info[1];
         if ((flags & BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT) != 0u) {
-            sigma *= btbh_volume_by_height(camera, p);
+            if (slabbed) {
+                /* (Since 0.32.0: the height over the anchor crossed, |d.y - grad L . d.xz|.) */
+                const float d[3] = {p[0] - camera[0], p[1] - camera[1], p[2] - camera[2]};
+                const float length = sqrtf(btbh_volume_dot3(d, d));
+                sigma *= length > 1.0e-6f ? fabsf(d[1] - (slab[1] * d[0] + slab[2] * d[2])) / length : 1.0f;
+            } else {
+                sigma *= btbh_volume_by_height(camera, p);
+            }
         }
         btbh_volume_medium_add(out, sigma, field->albedo_density, field->emission_g[3], field->emission_g, 1.0f,
             (flags & BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT) == 0u,
@@ -1358,8 +1665,8 @@ static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, cons
         if (w <= 0.0f) {
             continue;
         }
-        const float noise = btbh_volume_noise_factor(record->inverse_y[3], record->inverse_z[3], record->noise_light,
-            p, octaves);
+        const float noise = btbh_volume_noise_factor_turned(record->inverse_y[3], record->inverse_z[3],
+            record->noise_light, p, octaves, btbh_volume_record_churn(record, read));
         const float sigma = record->center_density[3] * w * noise;
         if (sigma <= 0.0f) {
             continue;
@@ -1373,6 +1680,13 @@ static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, cons
             (flags & BTBH_GPU_SCENE_VOLUME_UNLIT) == 0u, (flags & BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS) == 0u);
         out->local_extinction += sigma;
     }
+}
+
+/* The medium as the passes without the churn variants take it (btbh_volume_medium_at_churned without a read). */
+static inline void btbh_volume_medium_at(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
+    uint32_t i, uint32_t j, uint32_t k, const float p[3], BTBHVolumeFieldReader reader, void *context,
+    BTBHVolumeMedium *out) {
+    btbh_volume_medium_at_churned(u, records, i, j, k, p, reader, context, NULL, out);
 }
 
 /* ---- Light ---- */
@@ -2078,10 +2392,16 @@ static inline void btbh_volume_analytic_global_capped(const float optical[3], co
    global medium takes its own cap (u->scales[1], btbh_volume_global_cap; 0: none) where it passes it
    (btbh_volume_analytic_global_capped); short of it the pixel is the one without the cap, to the bit. Since 0.29.0
    (production_volume_analytic_anchor.frag) with `anchor` an ANCHOR_LIFT field is read where the ray meets the
-   anchor's surface (btbh_volume_anchor_field_point, its heightfield through `height`); NULL: on its plane. */
-static inline void btbh_volume_analytic_anchored(const BTBHVolumeAnalyticUniforms *u,
-    const BTBHVolumeAnchorUniforms *anchor, BTBHVolumeHeightReader height, void *height_context, const float point[3],
-    float z, BTBHVolumeFieldReader reader, void *context, float out[4]) {
+   anchor's surface (btbh_volume_anchor_field_point, its heightfield through `height`); NULL: on its plane. Since
+   0.32.0 (RFC 0029, the churn variant, production_volume_analytic_anchor_churn.frag) with `read` (NULL: the passes
+   without it) an ALONG_VIEW field with BTBH_VOLUME_FIELD_CHURN has its one noise read turned, and one with ANCHOR_SLAB
+   is the slab over the plane through its read point tilted by the anchor's slopes there: the ray starts
+   y0 - (L0 + grad L . (x0 - x_read)) over it and rises d.y - grad L . d.xz a unit of its length, BY_HEIGHT times that
+   rise's magnitude. */
+static inline void btbh_volume_analytic_core(const BTBHVolumeAnalyticUniforms *u,
+    const BTBHVolumeAnchorUniforms *anchor, BTBHVolumeHeightReader height, void *height_context,
+    const BTBHVolumeChurnRead *read, const float point[3], float z, BTBHVolumeFieldReader reader, void *context,
+    float out[4]) {
     out[0] = 0.0f;
     out[1] = 0.0f;
     out[2] = 0.0f;
@@ -2145,12 +2465,23 @@ static inline void btbh_volume_analytic_anchored(const BTBHVolumeAnalyticUniform
         }
         const float value = btbh_volume_field_value(field, index, uv, reader, context);
         const float anchor_point[3] = {xz[0], field->misc[1], xz[1]};
-        const float noise = btbh_volume_noise_factor(field->noise[3], field->misc[0], field->noise, anchor_point,
-            octaves);
+        const BTBHVolumeChurnUniforms *field_churn =
+            read != NULL && (field->info[1] & BTBH_VOLUME_FIELD_CHURN) != 0u ? read->churn : NULL;
+        const float noise = btbh_volume_noise_factor_turned(field->noise[3], field->misc[0], field->noise,
+            anchor_point, octaves, field_churn);
+        float y0 = start[1];
+        float rise = direction[1];
+        if (read != NULL && read->churn != NULL && read->anchor != NULL && read->texel != NULL &&
+            (field->info[1] & BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB) != 0u) {
+            float slab[3];
+            btbh_volume_slab_lift(read->anchor, read->churn, read->texel, read->context, xz[0], xz[1], slab);
+            y0 = start[1] - (slab[0] + slab[1] * (start[0] - xz[0]) + slab[2] * (start[2] - xz[1]));
+            rise = direction[1] - (slab[1] * direction[0] + slab[2] * direction[2]);
+        }
         optical[index + 1u] = field->albedo_density[3] * value * noise *
-            btbh_volume_profile_integral(field, start[1], direction[1], length);
+            btbh_volume_profile_integral(field, y0, rise, length);
         if ((field->info[1] & BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT) != 0u) {
-            optical[index + 1u] *= fabsf(direction[1]);
+            optical[index + 1u] *= fabsf(rise);
         }
     }
     /* Each medium's flat colour: emission, plus albedo times the sky and the unshadowed sun when lit. */
@@ -2190,6 +2521,23 @@ static inline void btbh_volume_analytic_anchored(const BTBHVolumeAnalyticUniform
     }
     out[3] = transmittance;
     btbh_volume_cap(u->camera_position[3], out);
+}
+
+static inline void btbh_volume_analytic_anchored(const BTBHVolumeAnalyticUniforms *u,
+    const BTBHVolumeAnchorUniforms *anchor, BTBHVolumeHeightReader height, void *height_context, const float point[3],
+    float z, BTBHVolumeFieldReader reader, void *context, float out[4]) {
+    btbh_volume_analytic_core(u, anchor, height, height_context, NULL, point, z, reader, context, out);
+}
+
+/* (Since 0.32.0, RFC 0029) one pixel as the analytic pass's churn variant draws it
+   (production_volume_analytic_anchor_churn.frag): `read` its churn block and, with an anchor, the anchor's block and
+   heightfield (an ANCHOR_LIFT field read on the surface, an ANCHOR_SLAB field tilted over it). */
+static inline void btbh_volume_analytic_churned(const BTBHVolumeAnalyticUniforms *u, const BTBHVolumeChurnRead *read,
+    const float point[3], float z, BTBHVolumeFieldReader reader, void *context, float out[4]) {
+    const bool anchored = read != NULL && read->anchor != NULL && read->texel != NULL;
+    BTBHVolumeTexelHeight texel_height = {anchored ? read->texel : NULL, anchored ? read->context : NULL};
+    btbh_volume_analytic_core(u, anchored ? read->anchor : NULL, anchored ? btbh_volume_texel_height : NULL,
+        &texel_height, read, point, z, reader, context, out);
 }
 
 /* One pixel at the analytic tier without an anchor (production_volume_analytic.frag): every ALONG_VIEW field on its

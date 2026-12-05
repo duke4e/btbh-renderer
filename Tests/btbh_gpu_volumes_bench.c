@@ -60,6 +60,16 @@
  * configurations draw the same volumes without the bit (not with BTBH_VOLUMES_BENCH_GLOBAL_CAP's pair), so that the
  * paired difference is the anchor's cost.
  *
+ * BTBH_VOLUMES_BENCH_CHURN=[whole][,pair] (0.32.0, RFC 0029) churns both fields and every local volume
+ * (btbh_gpu_window_scene_set_volume_churn with fields 0b11, BTBH_GPU_SCENE_VOLUME_CHURN on the volumes) in the "on"
+ * configurations, the phase moving 0.04 turns a second at 60 Hz (v2's rate), or with whole held at a whole turn (the
+ * variants' fixed cost alone: today's noise, the churn variant's passes); the "off" ones set no churn. With pair the
+ * "off" configurations draw the same volumes, so that the paired difference is the churn's cost.
+ * BTBH_VOLUMES_BENCH_SLAB=[pair] (0.32.0) lays the textureless mist (field 1) over the window's volume anchor
+ * (BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB; the anchor's heightfield of BTBH_VOLUMES_BENCH_ANCHOR, set without it too);
+ * with pair the "off" configurations draw the same volumes without the bit. Either pair alone, not with
+ * BTBH_VOLUMES_BENCH_ANCHOR's or BTBH_VOLUMES_BENCH_GLOBAL_CAP's.
+ *
  * BTBH_VOLUMES_BENCH_BLOOM (set) turns bloom on, as v2's presets have it.
  * BTBH_VOLUMES_BENCH_UPSCALE=fsr3 runs FSR 3 at the frame's size (render scale 1; two views run FSR 1), as Be The Bullet
  * Hell v2's 4K High does, with the volumes' reactive mask.
@@ -399,6 +409,11 @@ typedef struct BenchScene {
        flag. */
     bool base_set;
     BTBHGPUSceneVolumes base_volumes;
+    /* (0.32.0, BTBH_VOLUMES_BENCH_CHURN) the "on" configurations churn, the phase moving with churn_frames or held at
+       a whole turn. */
+    bool churn;
+    bool churn_whole;
+    uint64_t churn_frames;
 } BenchScene;
 
 static bool bench_frame(BenchScene *scene, uint32_t config) {
@@ -416,6 +431,19 @@ static bool bench_frame(BenchScene *scene, uint32_t config) {
     if (btbh_gpu_window_scene_set_volumes(scene->window, setting, &report) != BTBH_GPU_OK) {
         fprintf(stderr, "set_volumes: %s\n", report.message);
         return false;
+    }
+    if (scene->churn) {
+        /* (0.32.0: the "on" configurations churn both fields and the volumes with the bit, 0.04 turns a second at 60 Hz
+           or a whole turn held; the "off" ones set none.) */
+        BTBHGPUSceneVolumeChurn churn;
+        memset(&churn, 0, sizeof(churn));
+        churn.fields = 3u;
+        scene->churn_frames += 1u;
+        churn.phase = scene->churn_whole ? 1.0f : (float)fmod((double)scene->churn_frames * (0.04 / 60.0), 1.0);
+        if (btbh_gpu_window_scene_set_volume_churn(scene->window, on ? &churn : NULL, &report) != BTBH_GPU_OK) {
+            fprintf(stderr, "set_volume_churn: %s\n", report.message);
+            return false;
+        }
     }
     const char *p[11];
     for (int index = 0; index < 11; ++index) {
@@ -981,8 +1009,10 @@ int main(void) {
     }
     /* (0.29.0: the heightfield anchor, alone or paired with the same volumes without it.) */
     const char *anchor_text = SDL_getenv("BTBH_VOLUMES_BENCH_ANCHOR");
+    /* (0.32.0: the anchored slab takes the same anchor.) */
+    const char *slab_text = SDL_getenv("BTBH_VOLUMES_BENCH_SLAB");
     BTBHGPUTexture *anchor_field = NULL;
-    if (anchor_text != NULL) {
+    if (anchor_text != NULL || slab_text != NULL) {
         enum { ANCHOR_SIDE = 129 };
         static float anchor_heights[ANCHOR_SIDE * ANCHOR_SIDE];
         for (int j = 0; j < ANCHOR_SIDE; ++j) {
@@ -1012,6 +1042,8 @@ int main(void) {
             fprintf(stderr, "set_volume_anchor: %s\n", anchor_set.message);
             return 1;
         }
+    }
+    if (anchor_text != NULL) {
         if (strstr(anchor_text, "lid") != NULL) {
             /* (CHIMERA's lid: the fog of war's slab from the ground up to just under the camera, so that nearly every
                froxel reads it, on and off.) */
@@ -1030,10 +1062,34 @@ int main(void) {
             volumes->fields[1].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
         }
     }
+    /* (0.32.0: the churn and the anchored slab, alone or paired with the same volumes without them.) */
+    const char *churn_text = SDL_getenv("BTBH_VOLUMES_BENCH_CHURN");
+    if (churn_text != NULL || slab_text != NULL) {
+        const bool pair = (churn_text != NULL && strstr(churn_text, "pair") != NULL) ||
+            (slab_text != NULL && strstr(slab_text, "pair") != NULL);
+        if (churn_text != NULL) {
+            scene.churn = true;
+            scene.churn_whole = strstr(churn_text, "whole") != NULL;
+            for (uint32_t index = 0u; index < VOLUMES; ++index) {
+                scene.volume_list[index].flags |= BTBH_GPU_SCENE_VOLUME_CHURN;
+            }
+        }
+        scene.base_volumes = *volumes;
+        scene.base_set = pair;
+        if (slab_text != NULL) {
+            volumes->fields[1].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB;
+        }
+        printf("BENCH churn and slab: %s%s%s\n", churn_text != NULL
+            ? (scene.churn_whole ? "the churn at a whole turn" : "the churn at 0.04 turns a second")
+            : "no churn", slab_text != NULL ? ", the mist over the anchor" : "",
+            pair ? ", \"off\" the same volumes without them" : "");
+    }
     printf("BENCH volumes: maximum_opacity %.3f, flags 0x%02x%s%s\n", (double)volumes->maximum_opacity,
-        (unsigned)volumes->flags, scene.base_set ? (anchor_field != NULL ? ", \"off\" the same without the anchor" :
-        ", \"off\" the same without the global cap") : "",
-        anchor_field == NULL ? "" :
+        (unsigned)volumes->flags, scene.base_set ? (churn_text != NULL || slab_text != NULL
+            ? ", \"off\" the same without the churn or the slab"
+            : (anchor_field != NULL ? ", \"off\" the same without the anchor" :
+                ", \"off\" the same without the global cap")) : "",
+        anchor_text == NULL ? "" :
             (volumes->fields[1].texture != NULL ? ", two fields anchored" : ", the fog anchored"));
     if (layers > 0u) {
         printf("BENCH layers: %u on the ground, %s\n", layers, scene.layer_pair

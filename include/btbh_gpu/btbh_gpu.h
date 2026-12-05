@@ -4933,7 +4933,13 @@ enum {
     /* RFC 0019 phase 2 (its sun-ward optical depth in the particle transmittance map). Accepted; nothing more yet. */
     BTBH_GPU_SCENE_VOLUME_SUN_SHADOW = 1u << 3,
     /* RFC 0019 phase 3 (raymarched per pixel at QUALITY_HIGH). Accepted; drawn in the grid as every volume is. */
-    BTBH_GPU_SCENE_VOLUME_HERO = 1u << 4
+    BTBH_GPU_SCENE_VOLUME_HERO = 1u << 4,
+    /* Since 0.32.0 (RFC 0029, asked for by Be The Bullet Hell v2): its noise churns with the window's volume churn
+       (btbh_gpu_window_scene_set_volume_churn): its lattice turns in place as the churn's phase moves, so its pattern
+       evolves without sliding (noise_offset still moves it). A CLEARS volume with it churns its ragged edge. Without a
+       churn set, or without a noise_strength, it draws as without the bit. */
+    BTBH_GPU_SCENE_VOLUME_CHURN = 1u << 5
+    /* (Bits 6 and 7: refused.) */
 };
 
 /* One local volume. 128 bytes, no pointer (the same on 32-bit): center 0, density 12, axis_x 16, edge_softness 28,
@@ -4983,14 +4989,28 @@ enum {
        dy thick, takes density * texel * profile(y) * dy of optical depth from any ray that crosses it, at bottom, top
        and the soft top alike. The fog of war then fogs the screen's top, where rays run flatter and longer, no more
        than its middle. With ALONG_VIEW the texel is still read where the ray meets anchor_height (with ANCHOR_LIFT,
-       since 0.29.0, where it meets the anchor's surface). */
+       since 0.29.0, where it meets the anchor's surface). With ANCHOR_SLAB (since 0.32.0) the height is counted over
+       the window's volume anchor: the extinction times |d.y - (dL/dx d.x + dL/dz d.z)|, d the ray's unit direction and
+       L the anchor's lift, so a ray down to the ground takes the same from the slab on a hill's faces as on the floor. */
     BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT = 1u << 4,
     /* Since 0.29.0 (RFC 0019 phase 2, asked for by CHIMERA): with ALONG_VIEW (refused without it), the plane
        y = anchor_height is lifted by the window's volume anchor (btbh_gpu_window_scene_set_volume_anchor) as a
        BTBHGPUSceneHeightLift lifts a vertex, and the texture is read where the eye's ray first meets that surface: the
        sight edge lies on the ground at every height, not where the ray crosses one plane. Without an anchor set the
        field reads its plane, as without the bit, to the byte. */
-    BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT = 1u << 5
+    BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT = 1u << 5,
+    /* Since 0.32.0 (RFC 0029, asked for by Be The Bullet Hell v2): bottom, top and the soft top lie over the window's
+       volume anchor (btbh_gpu_window_scene_set_volume_anchor). At a point (x, y, z) the profile is read at
+       y - lift(x, z), lift = height_scale * h(u, v) + height_offset, the lift the anchor gives a vertex at x, z, read
+       bilinearly once a froxel (anchor_height plays no part). With a heightfield of world heights, bottom and top are
+       heights over the ground: a slab that hugs the hills and sits on the valley floors. The texture and the noise are
+       read as without the bit (at the point's own x, z and position; with ALONG_VIEW along the view, with ANCHOR_LIFT
+       on the anchor's surface). With BY_HEIGHT the density counts the height over the anchor a ray crosses. Taken with
+       or without ALONG_VIEW, ANCHOR_LIFT and BY_HEIGHT. At QUALITY_ANALYTIC (ALONG_VIEW fields only) the slab is the
+       plane tilted by the anchor's slopes at the field's read point; the IN_VOLUMES variants read it level there.
+       Without an anchor set the field is the level slab, to the byte. */
+    BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB = 1u << 6
+    /* (Bit 7: refused.) */
 };
 
 /* A medium the game shapes with a texture over the world's x and z. 112 bytes on 64-bit: texture 0, previous_texture 8,
@@ -5194,8 +5214,9 @@ typedef struct BTBHGPUSceneVolumeReport {
      shader (since 0.20.0, from QUALITY_LOW up with BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping,
      production_volume_froxel_global_cap.comp and production_volume_integrate_global_cap.comp in the place of the first
      two), and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader (.spv or .metallib, of
-     this release). A present or prewarm that would draw volumes without the file it needs fails
-     with BTBH_GPU_INVALID_ARGUMENT, naming it.
+     this release); since 0.29.0 and 0.32.0 the anchor and churn variants for the frames that run them
+     (btbh_gpu_window_scene_set_volume_anchor, btbh_gpu_window_scene_set_volume_churn). A present or prewarm that would
+     draw volumes without the file it needs fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
    - Prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views) make the volumes' pipelines, grids and buffers for the
      setting set when they run, and the views they are given: set the volumes first, for each setting a preset uses.
      With BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES they also make the IN_VOLUMES variants of every batch that could
@@ -5263,6 +5284,9 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
      BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping production_volume_froxel_global_cap_anchor.comp) or of the
      analytic pass (production_volume_analytic_anchor.frag); every other frame runs the passes it ran before, to the
      byte. A present or prewarm that would run a missing variant fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+   - Since 0.32.0 (RFC 0029) the anchor also lifts the slab of each field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB
+     (one bilinear read a froxel, or a pixel at QUALITY_ANALYTIC, for both fields); the frames that draw such a field
+     run the churn variants (btbh_gpu_window_scene_set_volume_churn), which also search for ANCHOR_LIFT.
    - The IN_VOLUMES variants (BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) take the anchored fields from the grid at the
      grid's qualities; at QUALITY_ANALYTIC they read them on the plane y = anchor_height (they have no free texture
      slot).
@@ -5281,6 +5305,63 @@ BTBHGPUResult btbh_gpu_window_scene_set_volume_anchor(
 /* Defined when btbh_gpu_window_scene_set_volume_anchor and BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT exist (since
    0.29.0). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR 1
+/* Defined when BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB exists (since 0.32.0, RFC 0029). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR_SLAB 1
+
+/* The window's volume churn (RFC 0029, since 0.32.0): btbh_gpu_window_scene_set_volume_churn. 32 bytes: phase 0,
+   fields 4, flags 5, reserved16 6, reserved 8. */
+typedef struct BTBHGPUSceneVolumeChurn {
+    /* Turns, finite. Octave k (0 the coarsest) turns its lattice (k + 1) times a turn, so the noise at phase n + x is the
+       noise at x for any whole n, and at a whole phase it is the noise without a churn, to the bit. The host moves it
+       (its clock times a rate, about a quarter turn in the time its drift takes to cross a feature) and keeps it small:
+       wrapping it at whole numbers (fract) changes nothing on screen, and past about 8,000 turns float's step is
+       coarser than a 60 Hz frame's change. */
+    float phase;
+    uint8_t fields;           /* bit i: fields[i]'s noise churns (bits 0 and 1) */
+    uint8_t flags;            /* 0 */
+    uint16_t reserved16;      /* 0 */
+    uint32_t reserved[6];     /* 0 */
+} BTBHGPUSceneVolumeChurn;
+
+/* Sets the window's volume churn (RFC 0029, since 0.32.0, asked for by Be The Bullet Hell v2, whose sandstorm slid as
+   one piece when its noise_offset moved): the noise of the fields `fields` names and of the local volumes with
+   BTBH_GPU_SCENE_VOLUME_CHURN evolves in place as `phase` moves, at no extra taps. Copied; it stays until the next
+   call, for every scene present and prewarm, with or without volumes set. NULL clears it.
+   - The churn: each lattice corner's value, today's a (the hash's low 24 bits, in -1..1) and the hash's top byte b,
+     becomes a cos(theta_k) + b sin(theta_k), theta_k = 2 pi frac((k + 1) phase) for octave k; the sample points don't
+     move, so nothing slides. At a whole phase the turn is (1, 0), today's lattice to the bit. The noise's variance is
+     the same at every phase (the contrast doesn't pulse). Against phase 0 the pattern correlates as cos(2 pi phase) at
+     QUALITY_LOW (one octave): 0 at a quarter turn, its negative at a half; at MEDIUM and HIGH, whose finer octaves turn
+     faster, -0.2 and -0.6 there. The values reach +-sqrt(2) mid-turn instead of +-1 (the mean unchanged): a
+     noise_strength of s can thicken a corner to 1 + 1.41 s.
+   - Every quality churns: the grid's (LOW, MEDIUM, HIGH; fields, local volumes and clearings) and QUALITY_ANALYTIC's
+     ALONG_VIEW fields (read once a ray). The IN_VOLUMES variants take it from the grid; at QUALITY_ANALYTIC they read
+     the fields unchurned (no slot to tell them; RFC 0029, question 4).
+   - It doesn't make a frame draw: an empty frame stays empty (btbh_gpu_window_scene_set_volumes).
+   - The frames that draw a churning field (a churn set whose fields name a field with a density and a noise_strength;
+     at QUALITY_ANALYTIC an ALONG_VIEW one), a churning volume (from QUALITY_LOW up: BTBH_GPU_SCENE_VOLUME_CHURN, a
+     noise_strength, a density or CLEARS) or an anchored slab (BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB on a field with a
+     density, at QUALITY_ANALYTIC an ALONG_VIEW one, with the volume anchor set) run the churn variants of the froxel
+     pass (production_volume_froxel_anchor_churn.comp, with BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping
+     production_volume_froxel_global_cap_anchor_churn.comp) or of the analytic pass
+     (production_volume_analytic_anchor_churn.frag), which carry the anchor's search too. A whole phase still runs
+     them, so a prewarm at phase 0 covers the frames after it. Inside them a field the churn doesn't name, a volume
+     without the bit and every medium at a whole phase take the turn (1, 0): today's values. Every other frame runs the
+     passes it ran before (the anchor variants with an ANCHOR_LIFT field and an anchor), to the byte. A present or
+     prewarm that would run a missing variant fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+   - Every view takes the one phase.
+   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the churn it had: a NULL window, a phase that isn't finite, a bit
+     of fields above 1, flags, reserved16 or a reserved word not 0. report may be NULL; otherwise only its result and
+     message are written.
+   Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_volume_churn(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneVolumeChurn *churn,
+    BTBHGPUSceneReport *report
+);
+/* Defined when btbh_gpu_window_scene_set_volume_churn, BTBHGPUSceneVolumeChurn and BTBH_GPU_SCENE_VOLUME_CHURN exist
+   (since 0.32.0, RFC 0029). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_CHURN 1
 
 /* The lazy creation log (since 0.11.0, asked for by Be The Bullet Hell v2): what a window's scene presents, renders to
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls
