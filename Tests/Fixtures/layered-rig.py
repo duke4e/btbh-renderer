@@ -5,6 +5,11 @@ two joints only. One triangle a joint, bound to it alone. The skin's joints are 
 mesh node has no name. Everything in one embedded base64 buffer.
 
     python Tests/Fixtures/layered-rig.py Tests/Fixtures/layered-rig.gltf
+    python Tests/Fixtures/layered-rig.py --negate-dig Tests/Fixtures/layered-rig-negated-dig.gltf
+
+--negate-dig writes each of Dig's rotation keys as -q (the same rotation from the other hemisphere), and changes
+nothing else. A Walk and a Dig rotation then have a dot product below 0 where the first file's is above, so their blends
+take the shortest slerp's flip (the first file's never do), and the palettes stay the same.
 
 Tests/btbh_gpu_animation_layers_test.c names the nodes, parents and joints this writes."""
 
@@ -74,7 +79,7 @@ class Buffer:
         return self.add("f", values, 5126, kind, count, minmax, target)
 
 
-def main(path):
+def main(path, negate_dig=False):
     buffer = Buffer()
     # The mesh: a triangle at each joint's rest position, bound to that joint alone.
     positions, joints, weights = [], [], []
@@ -110,7 +115,8 @@ def main(path):
             for key in range(len(times)):
                 # 35 to 90 degrees, one sign a track (never near the identity between keys)
                 degrees = (35 + (13 * node + 29 * clip_index + 37 * key) % 56) * (-1) ** (node + clip_index)
-                values += quaternion(AXES[(node + 3 * clip_index) % len(AXES)], degrees)
+                q = quaternion(AXES[(node + 3 * clip_index) % len(AXES)], degrees)
+                values += [-c for c in q] if negate_dig and name == "Dig" else q
             channel(node, "rotation", values, "VEC4")
         for node, keys in translated:
             channel(node, "translation", [c for key in keys for c in key], "VEC3")
@@ -164,4 +170,7 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1:2] == ["--negate-dig"]:
+        main(sys.argv[2], negate_dig=True)
+    else:
+        main(sys.argv[1])

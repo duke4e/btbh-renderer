@@ -2,13 +2,18 @@
  *
  * - Identity: set_samples, and set_layered_samples with NULL ids or every id 0, give the same palettes to the bit for
  *   blends of one to eight samples on every fixture with clips, also with masks set that no sample names, and the same
- *   kept-palette key.
+ *   kept-palette key. Through the layered code, with a mask of 0 at every node: every sample on it (no base), or one to
+ *   eight on mask 0 and one more on it, give set_samples's palettes of the list, or of the one to eight, to the bit.
  * - The rules, on Tests/Fixtures/layered-rig.gltf (a root, a pelvis with two legs, a spine and chest with two arms
  *   and a head; Walk and Dig move every joint differently, Wave two): a mask of 1 at strength 1 takes the layer
  *   outright and a mask of 0 keeps the base's bits; a strength of 0.5 lies halfway (translations and scales exactly,
  *   rotations by the shortest slerp); a layer weight of 1e-6 lands within 1e-5 of the base and the pose is continuous
  *   as the weight eases to 0; strengths over 1 are capped; with no base the whole list is the base; one sample ignores
  *   its mask.
+ * - The base rule: the base never fades, so a base eased to 0 under a layer is flat and then jumps to the whole-list
+ *   fallback; v2's composition (the base's sum w0 + d + h) eases every channel with no jump.
+ * - The hemisphere: Tests/Fixtures/layered-rig-negated-dig.gltf (Dig's rotation keys as -q) gives the first file's
+ *   palettes to the bit, its blends through the shortest slerp's flip.
  * - Refusals: each leaves the pose's samples or mask as they were. The serial: it moves when the samples (their ids
  *   included) or a named mask's bits change, and only then.
  * - The skeleton queries against cgltf's own reading of each fixture.
@@ -187,9 +192,19 @@ static BTBHGPUAnimationPose *plain_pose(
 
 /* ------------------------------------------------------------------ identity */
 
+/* The identity checks' blend of `count` samples over the clips: a zero weight among them from three samples on. */
+static void identity_samples(uint32_t count, uint32_t clip_count, uint32_t *clips, float *times, float *weights) {
+    for (uint32_t sample = 0u; sample < count; sample += 1u) {
+        clips[sample] = (sample * 5u + count) % clip_count;
+        times[sample] = 0.07f + 0.31f * (float)sample + 0.113f * (float)count;
+        weights[sample] = sample == 2u ? 0.0f : 0.15f + 0.21f * (float)((sample * 3u + count) % 5u);
+    }
+}
+
 /* Blends of one to eight samples through set_samples, set_layered_samples with NULL ids and with every id 0, and the
    last again after setting masks 1..7 that no sample names: the same palettes to the bit for every skin, the same key.
-   Returns the palettes compared. */
+   These poses name no mask, so they all run the plain blend: this pins the API's routing, not the layered code (see
+   test_layered_identity). Returns the palettes compared. */
 static uint32_t test_identity(const char *name) {
     char *path = fixture_path(name);
     uint32_t clip_count = 0u;
@@ -205,12 +220,7 @@ static uint32_t test_identity(const char *name) {
         float times[8];
         float weights[8];
         const uint32_t zeros[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-        for (uint32_t sample = 0u; sample < count; sample += 1u) {
-            clips[sample] = (sample * 5u + count) % clip_count;
-            times[sample] = 0.07f + 0.31f * (float)sample + 0.113f * (float)count;
-            /* A zero weight among them from three samples on. */
-            weights[sample] = sample == 2u ? 0.0f : 0.15f + 0.21f * (float)((sample * 3u + count) % 5u);
-        }
+        identity_samples(count, clip_count, clips, times, weights);
         BTBHGPUAnimationPose *plain = btbh_gpu_animation_pose_create(library);
         BTBHGPUAnimationPose *null_ids = btbh_gpu_animation_pose_create(library);
         BTBHGPUAnimationPose *zero_ids = btbh_gpu_animation_pose_create(library);
@@ -279,6 +289,100 @@ static uint32_t test_identity(const char *name) {
         btbh_gpu_animation_pose_destroy(plain);
     }
     free(mask);
+    btbh_gpu_animation_library_destroy(library);
+    free(path);
+    return compared;
+}
+
+/* The identity through the layered code. A pose with a masked sample and two or more samples runs it
+   (btbh_gpu_animation_pose_sample_skin), so these name a mask of 0 at every node, and match set_samples's palettes to
+   the bit for every skin:
+   (a) two to eight samples, every one on that mask: no base (the whole list is the base) and the layer's strength 0 at
+       every node; against set_samples of the same list;
+   (b) one to eight samples on mask 0 and one more (clip, time and weight of its own) on that mask, in the middle of the
+       list: the base is theirs and the layer's strength 0 at every node; against set_samples of the one to eight.
+   Returns the palettes compared. */
+static uint32_t test_layered_identity(const char *name) {
+    enum { ZERO_MASK = 1 };
+    char *path = fixture_path(name);
+    uint32_t clip_count = 0u;
+    BTBHGPUAnimationLibrary *library = load_library(path, &clip_count);
+    const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
+    const uint32_t skin_count = btbh_gpu_animation_library_skin_count(library);
+    float *zero_mask = calloc(node_count, sizeof(float));
+    CHECK(zero_mask != NULL);
+    uint32_t compared = 0u;
+    for (uint32_t count = 1u; count <= 8u; count += 1u) {
+        uint32_t clips[8];
+        float times[8];
+        float weights[8];
+        identity_samples(count, clip_count, clips, times, weights);
+        BTBHGPUAnimationPose *plain = plain_pose(library, clips, times, weights, count);
+
+        /* (a) Every sample on the zero mask. */
+        BTBHGPUAnimationPose *no_base = NULL;
+        if (count >= 2u) {
+            uint32_t ids[8];
+            for (uint32_t sample = 0u; sample < count; sample += 1u) {
+                ids[sample] = ZERO_MASK;
+            }
+            no_base = btbh_gpu_animation_pose_create(library);
+            CHECK(no_base != NULL);
+            CHECK(btbh_gpu_animation_pose_set_mask(no_base, ZERO_MASK, zero_mask, node_count) == 1u);
+            CHECK(btbh_gpu_animation_pose_set_layered_samples(no_base, clips, times, weights, ids, count) == 1u);
+        }
+
+        /* (b) The samples on mask 0, and one more on the zero mask at `extra` (the first for one sample). */
+        const uint32_t extra = count / 2u;
+        uint32_t based_clips[9];
+        float based_times[9];
+        float based_weights[9];
+        uint32_t based_ids[9];
+        for (uint32_t sample = 0u, from = 0u; sample <= count; sample += 1u) {
+            if (sample == extra) {
+                based_clips[sample] = (count + 1u) % clip_count;
+                based_times[sample] = 0.5f;
+                based_weights[sample] = 0.8f;
+                based_ids[sample] = ZERO_MASK;
+            } else {
+                based_clips[sample] = clips[from];
+                based_times[sample] = times[from];
+                based_weights[sample] = weights[from];
+                based_ids[sample] = 0u;
+                from += 1u;
+            }
+        }
+        BTBHGPUAnimationPose *based = btbh_gpu_animation_pose_create(library);
+        CHECK(based != NULL);
+        CHECK(btbh_gpu_animation_pose_set_mask(based, ZERO_MASK, zero_mask, node_count) == 1u);
+        CHECK(btbh_gpu_animation_pose_set_layered_samples(
+                  based, based_clips, based_times, based_weights, based_ids, count + 1u) == 1u);
+
+        for (uint32_t skin = 0u; skin < skin_count; skin += 1u) {
+            const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, skin);
+            if (joint_count == 0u) {
+                continue;
+            }
+            float *expected = malloc((size_t)joint_count * 16u * sizeof(float));
+            float *actual = malloc((size_t)joint_count * 16u * sizeof(float));
+            CHECK(expected != NULL && actual != NULL);
+            const bool expected_ok = pose_palette(plain, skin, expected, joint_count);
+            if (no_base != NULL) {
+                CHECK(pose_palette(no_base, skin, actual, joint_count) == expected_ok);
+                CHECK(same_bits(expected, actual, (size_t)joint_count * 16u));
+                compared += 1u;
+            }
+            CHECK(pose_palette(based, skin, actual, joint_count) == expected_ok);
+            CHECK(same_bits(expected, actual, (size_t)joint_count * 16u));
+            compared += 1u;
+            free(actual);
+            free(expected);
+        }
+        btbh_gpu_animation_pose_destroy(based);
+        btbh_gpu_animation_pose_destroy(no_base);
+        btbh_gpu_animation_pose_destroy(plain);
+    }
+    free(zero_mask);
     btbh_gpu_animation_library_destroy(library);
     free(path);
     return compared;
@@ -594,6 +698,252 @@ static void test_rules(const BTBHGPUAnimationLibrary *library) {
     btbh_gpu_animation_pose_destroy(walk);
 }
 
+/* ------------------------------------------------------------------ the base rule and v2's composition */
+
+/* v2's channels (RFC 0027's "How v2 would use it"): the gait w0, three digs d_i (d their sum), the hurt h, moving m. */
+typedef struct Channels {
+    float gait;
+    float digs[3];
+    float hurt;
+    float moving;
+} Channels;
+
+/* The base is normalised among its own samples, so it never fades: under a layer, a base whose weight eases to 0
+   holds its pose to the bit and then jumps to the whole-list fallback in the step into 0 (and when its last sample is
+   dropped). v2's composition keeps the base's sum at w0 + d + h, so easing every channel moves the palette by small
+   steps only. */
+static void test_base_rule(const BTBHGPUAnimationLibrary *library) {
+    const uint32_t joint_count = 11u;
+    const uint32_t steps = 256u;
+    float walk_palette[11 * 16];
+    float expected[11 * 16];
+    float actual[11 * 16];
+    float previous[11 * 16];
+    float flat[11 * 16];
+
+    /* The bound: as in test_rules's ease, four times the dig's whole range (the upper mask at strength 1 against the
+       gait) over the steps, each step moving a channel by at most 1 / steps. */
+    const uint32_t clips[2] = {CLIP_WALK, CLIP_DIG};
+    const float times[2] = {0.3f, 0.7f};
+    const float full[2] = {1.0f, 1.0f};
+    const uint32_t upper_ids[2] = {0u, MASK_UPPER};
+    BTBHGPUAnimationPose *walk = plain_pose(library, &clips[0], &times[0], &full[0], 1u);
+    CHECK(pose_palette(walk, 0u, walk_palette, joint_count));
+    BTBHGPUAnimationPose *pose = rig_pose(library, clips, times, full, upper_ids, 2u);
+    CHECK(pose_palette(pose, 0u, actual, joint_count));
+    const float range = max_difference(actual, walk_palette, 11u * 16u);
+    CHECK(range > 0.1f);
+    const float bound = 4.0f * range / (float)steps;
+    btbh_gpu_animation_pose_destroy(pose);
+    btbh_gpu_animation_pose_destroy(walk);
+
+    /* [Walk w on mask 0, Dig 0.6 on the upper mask], w eased from 1 to 0: flat to the bit (w / w is 1), then the
+       step into 0 lands on the whole list's blend (set_samples's palette: its bits below the seam, and within rounding
+       where the layer, the dig over a base that is the dig, still reaches). */
+    pose = btbh_gpu_animation_pose_create(library);
+    CHECK(pose != NULL);
+    set_rig_masks(pose);
+    float jump = 0.0f;
+    for (uint32_t step = 0u; step <= steps; step += 1u) {
+        const float weights[2] = {1.0f - (float)step / (float)steps, 0.6f};
+        CHECK(btbh_gpu_animation_pose_set_layered_samples(pose, clips, times, weights, upper_ids, 2u) == 1u);
+        CHECK(pose_palette(pose, 0u, actual, joint_count));
+        if (step == 0u) {
+            (void)memcpy(flat, actual, sizeof(actual));
+        } else if (step < steps) {
+            CHECK(same_bits(actual, flat, 11u * 16u));
+        } else {
+            jump = max_difference(previous, actual, 11u * 16u);
+        }
+        (void)memcpy(previous, actual, sizeof(actual));
+    }
+    {
+        const float zero_base[2] = {0.0f, 0.6f};
+        BTBHGPUAnimationPose *whole = plain_pose(library, clips, times, zero_base, 2u);
+        CHECK(pose_palette(whole, 0u, expected, joint_count));
+        for (uint32_t joint = 0u; joint < joint_count; joint += 1u) {
+            const uint32_t node = (uint32_t)btbh_gpu_animation_library_skin_joint_node(library, 0u, joint);
+            if (below_the_seam(node)) {
+                CHECK(same_bits(&expected[joint * 16u], &previous[joint * 16u], 16u));
+            }
+        }
+        CHECK(max_difference(expected, previous, 11u * 16u) < 1e-5f);
+        btbh_gpu_animation_pose_destroy(whole);
+    }
+    /* The base's last sample dropped: the dig alone, which poses as its clip over the whole body. */
+    CHECK(btbh_gpu_animation_pose_set_layered_samples(pose, &clips[1], &times[1], &full[1], &upper_ids[1], 1u) == 1u);
+    CHECK(pose_palette(pose, 0u, actual, joint_count));
+    const float dropped = max_difference(flat, actual, 11u * 16u);
+    btbh_gpu_animation_pose_destroy(pose);
+    /* A jump: at least half the dig's whole range in one step, many times the bound. */
+    CHECK(jump > 0.5f * range);
+    CHECK(dropped > 0.5f * range);
+
+    /* v2's composition. The base (mask 0): the gait at w0 + (d + h) m, each dig at d_i (1 - m), the hurt at h (1 - m).
+       The layer (the upper mask): each dig at d_i m, the hurt at h m. The base's sum is w0 + d + h. Every channel eased
+       linearly between the states below, `steps` steps each, so a step moves a channel by at most 1 / steps. */
+    static const Channels states[] = {
+        {1.0f, {0.0f, 0.0f, 0.0f}, 0.0f, 1.0f}, /* walking */
+        {0.0f, {1.0f, 0.0f, 0.0f}, 0.0f, 1.0f}, /* digging while moving, the gait channel at 0 (the jump above) */
+        {0.0f, {0.0f, 1.0f, 0.0f}, 0.0f, 1.0f}, /* another dig while moving */
+        {0.0f, {0.0f, 1.0f, 0.0f}, 0.0f, 0.0f}, /* stops: the dig crosses from the layer to the base */
+        {0.0f, {0.0f, 0.0f, 1.0f}, 0.5f, 0.0f}, /* the third dig and a hurt, standing */
+        {0.0f, {0.0f, 0.0f, 0.4f}, 0.6f, 1.0f}, /* moves again */
+        {1.0f, {0.0f, 0.0f, 0.0f}, 0.0f, 0.0f}, /* everything at once, back to the gait standing */
+        {0.3f, {0.5f, 0.2f, 0.0f}, 0.1f, 0.6f}, /* everything at once */
+        {1.0f, {0.0f, 0.0f, 0.0f}, 0.0f, 1.0f}, /* walking */
+    };
+    const uint32_t state_count = (uint32_t)(sizeof(states) / sizeof(states[0]));
+    enum { SAMPLES = 9 };
+    const uint32_t v2_clips[SAMPLES] = {
+        CLIP_WALK, CLIP_DIG, CLIP_DIG, CLIP_DIG, CLIP_WAVE, CLIP_DIG, CLIP_DIG, CLIP_DIG, CLIP_WAVE
+    };
+    const float v2_times[SAMPLES] = {0.3f, 0.7f, 0.2f, 1.0f, 0.5f, 0.7f, 0.2f, 1.0f, 0.5f};
+    const uint32_t v2_ids[SAMPLES] = {0u, 0u, 0u, 0u, 0u, MASK_UPPER, MASK_UPPER, MASK_UPPER, MASK_UPPER};
+    pose = btbh_gpu_animation_pose_create(library);
+    CHECK(pose != NULL);
+    set_rig_masks(pose);
+    float largest = 0.0f;
+    uint32_t gait_at_zero = 0u;
+    for (uint32_t state = 0u; state + 1u < state_count; state += 1u) {
+        const Channels *from = &states[state];
+        const Channels *to = &states[state + 1u];
+        for (uint32_t step = state == 0u ? 0u : 1u; step <= steps; step += 1u) {
+            const float t = (float)step / (float)steps;
+            Channels c;
+            c.gait = from->gait + (to->gait - from->gait) * t;
+            for (uint32_t dig = 0u; dig < 3u; dig += 1u) {
+                c.digs[dig] = from->digs[dig] + (to->digs[dig] - from->digs[dig]) * t;
+            }
+            c.hurt = from->hurt + (to->hurt - from->hurt) * t;
+            c.moving = from->moving + (to->moving - from->moving) * t;
+            const float d = c.digs[0] + c.digs[1] + c.digs[2];
+            float weights[SAMPLES];
+            weights[0] = c.gait + (d + c.hurt) * c.moving;
+            for (uint32_t dig = 0u; dig < 3u; dig += 1u) {
+                weights[1u + dig] = c.digs[dig] * (1.0f - c.moving);
+                weights[5u + dig] = c.digs[dig] * c.moving;
+            }
+            weights[4] = c.hurt * (1.0f - c.moving);
+            weights[8] = c.hurt * c.moving;
+            /* The base never empties, also where the gait channel is 0 under a layer (where a base of the gait alone
+               would jump). */
+            CHECK(weights[0] + weights[1] + weights[2] + weights[3] + weights[4] > 0.0f);
+            gait_at_zero += c.gait == 0.0f && (d + c.hurt) * c.moving > 0.0f ? 1u : 0u;
+            CHECK(btbh_gpu_animation_pose_set_layered_samples(pose, v2_clips, v2_times, weights, v2_ids, SAMPLES) ==
+                  1u);
+            CHECK(pose_palette(pose, 0u, actual, joint_count));
+            if (state > 0u || step > 0u) {
+                largest = fmaxf(largest, max_difference(previous, actual, 11u * 16u));
+            }
+            (void)memcpy(previous, actual, sizeof(actual));
+        }
+    }
+    CHECK(gait_at_zero > steps);
+    CHECK(largest <= bound);
+    btbh_gpu_animation_pose_destroy(pose);
+    printf("the base rule: a base eased to 0 under a 0.6 layer is flat, then jumps %.6f into 0 (%.6f with it "
+           "dropped); v2's composition over %u eased states: largest palette step %.6f, bound %.6f (range %.6f)\n",
+           (double)jump, (double)dropped, state_count, (double)largest, (double)bound, (double)range);
+}
+
+/* ------------------------------------------------------------------ the rotation hemisphere */
+
+/* layered-rig-negated-dig.gltf is the rig with each of Dig's rotation keys written as -q (layered-rig.py
+   --negate-dig). Walk and Dig's rotations then have a dot product below 0 where the first file's are above, so the
+   blends take the shortest slerp's flip, which the first file never does. q and -q are one rotation: the palettes are
+   the first file's to the bit. */
+static void test_hemisphere(const BTBHGPUAnimationLibrary *library, const BTBHGPUAnimationLibrary *negated) {
+    const uint32_t joint_count = 11u;
+    float expected[11 * 16];
+    float actual[11 * 16];
+    const uint32_t clips[2] = {CLIP_WALK, CLIP_DIG};
+    const float times[2] = {0.3f, 0.7f};
+    const float full[2] = {1.0f, 1.0f};
+
+    /* The files differ in Dig's rotations' signs only, and every animated node takes the flip: Walk and Dig's dot
+       is above 0 in the first file, below 0 in the second. */
+    {
+        Locals walk;
+        Locals dig;
+        Locals negated_dig;
+        BTBHGPUAnimationPose *walk_pose = plain_pose(library, &clips[0], &times[0], &full[0], 1u);
+        BTBHGPUAnimationPose *dig_pose = plain_pose(library, &clips[1], &times[1], &full[1], 1u);
+        BTBHGPUAnimationPose *negated_pose = plain_pose(negated, &clips[1], &times[1], &full[1], 1u);
+        pose_locals(walk_pose, &walk);
+        pose_locals(dig_pose, &dig);
+        pose_locals(negated_pose, &negated_dig);
+        for (uint32_t node = 0u; node < RIG_NODE_COUNT; node += 1u) {
+            CHECK(same_bits(&dig.translations[node * 3u], &negated_dig.translations[node * 3u], 3u));
+            CHECK(same_bits(&dig.scales[node * 3u], &negated_dig.scales[node * 3u], 3u));
+            if (node == RIG_BODY) {
+                CHECK(same_bits(&dig.rotations[node * 4u], &negated_dig.rotations[node * 4u], 4u));
+                continue;
+            }
+            float dot = 0.0f;
+            float negated_dot = 0.0f;
+            for (uint32_t component = 0u; component < 4u; component += 1u) {
+                const float q = dig.rotations[node * 4u + component];
+                /* -q's value (a 0's sign may differ: the clip's own slerp between keys flips one of them). */
+                CHECK(negated_dig.rotations[node * 4u + component] == -q);
+                dot += walk.rotations[node * 4u + component] * q;
+                negated_dot += walk.rotations[node * 4u + component] * negated_dig.rotations[node * 4u + component];
+            }
+            CHECK(dot > 0.0f && negated_dot < 0.0f);
+        }
+        btbh_gpu_animation_pose_destroy(negated_pose);
+        btbh_gpu_animation_pose_destroy(dig_pose);
+        btbh_gpu_animation_pose_destroy(walk_pose);
+    }
+
+    /* The plain blend of the two, and the dig over the gait on the upper mask and on the half mask at strengths from
+       1e-6 to over 1: the first file's palettes to the bit. */
+    {
+        BTBHGPUAnimationPose *first = plain_pose(library, clips, times, full, 2u);
+        BTBHGPUAnimationPose *second = plain_pose(negated, clips, times, full, 2u);
+        CHECK(pose_palette(first, 0u, expected, joint_count));
+        CHECK(pose_palette(second, 0u, actual, joint_count));
+        CHECK(same_bits(expected, actual, 11u * 16u));
+        btbh_gpu_animation_pose_destroy(second);
+        btbh_gpu_animation_pose_destroy(first);
+    }
+    const float strengths[] = {1e-6f, 0.25f, 0.5f, 0.999f, 1.0f, 1.5f};
+    const uint32_t layer_masks[2] = {MASK_UPPER, MASK_HALF};
+    for (uint32_t which = 0u; which < 2u; which += 1u) {
+        const uint32_t ids[2] = {0u, layer_masks[which]};
+        for (uint32_t index = 0u; index < sizeof(strengths) / sizeof(strengths[0]); index += 1u) {
+            const float weights[2] = {1.0f, strengths[index]};
+            BTBHGPUAnimationPose *first = rig_pose(library, clips, times, weights, ids, 2u);
+            BTBHGPUAnimationPose *second = rig_pose(negated, clips, times, weights, ids, 2u);
+            CHECK(pose_palette(first, 0u, expected, joint_count));
+            CHECK(pose_palette(second, 0u, actual, joint_count));
+            CHECK(same_bits(expected, actual, 11u * 16u));
+            btbh_gpu_animation_pose_destroy(second);
+            btbh_gpu_animation_pose_destroy(first);
+        }
+    }
+
+    /* Three samples and no base (the whole list is the base; the layer is 1.2 from the chest up, so outright, 0.75 at
+       the spine and 0.3 below): the dig in the middle, then first. */
+    {
+        const uint32_t three_clips[2][3] = {{CLIP_WAVE, CLIP_DIG, CLIP_WALK}, {CLIP_DIG, CLIP_WALK, CLIP_WAVE}};
+        const float three_times[2][3] = {{0.2f, 0.7f, 0.3f}, {0.7f, 0.3f, 0.2f}};
+        const float three_weights[2][3] = {{0.4f, 0.5f, 0.3f}, {0.5f, 0.3f, 0.4f}};
+        const uint32_t three_ids[2][3] = {{MASK_UPPER, MASK_UPPER, MASK_ALL}, {MASK_UPPER, MASK_ALL, MASK_UPPER}};
+        for (uint32_t order = 0u; order < 2u; order += 1u) {
+            BTBHGPUAnimationPose *first =
+                rig_pose(library, three_clips[order], three_times[order], three_weights[order], three_ids[order], 3u);
+            BTBHGPUAnimationPose *second =
+                rig_pose(negated, three_clips[order], three_times[order], three_weights[order], three_ids[order], 3u);
+            CHECK(pose_palette(first, 0u, expected, joint_count));
+            CHECK(pose_palette(second, 0u, actual, joint_count));
+            CHECK(same_bits(expected, actual, 11u * 16u));
+            btbh_gpu_animation_pose_destroy(second);
+            btbh_gpu_animation_pose_destroy(first);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ refusals and the serial */
 
 static void test_refusals_and_serial(const BTBHGPUAnimationLibrary *library) {
@@ -873,21 +1223,32 @@ int main(void) {
         "animation-samplers.gltf",
     };
     uint32_t palettes = 0u;
+    uint32_t layered_palettes = 0u;
     for (uint32_t index = 0u; index < sizeof(fixtures) / sizeof(fixtures[0]); index += 1u) {
         palettes += test_identity(fixtures[index]);
+        layered_palettes += test_layered_identity(fixtures[index]);
         test_queries(fixtures[index]);
     }
-    printf("identity: %u palettes bit for bit over %u fixtures (1 to 8 samples, ids NULL and 0, masks set unnamed)\n",
-           palettes, (unsigned)(sizeof(fixtures) / sizeof(fixtures[0])));
+    printf("identity: %u palettes bit for bit over %u fixtures (1 to 8 samples, ids NULL and 0, masks set unnamed); "
+           "through the layered code, %u (a mask of 0 everywhere: every sample on it, or one more sample on it)\n",
+           palettes, (unsigned)(sizeof(fixtures) / sizeof(fixtures[0])), layered_palettes);
 
     char *path = fixture_path("layered-rig.gltf");
+    char *negated_path = fixture_path("layered-rig-negated-dig.gltf");
     uint32_t clip_count = 0u;
     BTBHGPUAnimationLibrary *library = load_library(path, &clip_count);
     CHECK(clip_count == 3u);
+    BTBHGPUAnimationLibrary *negated = load_library(negated_path, &clip_count);
+    CHECK(clip_count == 3u);
+    CHECK(btbh_gpu_animation_library_node_count(negated) == RIG_NODE_COUNT);
     test_rules(library);
+    test_base_rule(library);
+    test_hemisphere(library, negated);
     test_refusals_and_serial(library);
     time_blends(library);
+    btbh_gpu_animation_library_destroy(negated);
     btbh_gpu_animation_library_destroy(library);
+    free(negated_path);
     free(path);
 
     printf("btbh_gpu_animation_layers_test: %u checks passed\n", check_count);

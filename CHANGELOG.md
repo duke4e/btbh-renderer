@@ -31,7 +31,12 @@ goes to 1 and the gait to 0 even when it moves: the legs play the dig clip, whos
 - **The blend at node n** (RFC 0027's "The blend at a node"):
   - **the base:** mask 0's samples, each by its weight over theirs, blended as today; with none, or their weights
     summing to 0, every sample by its weight over all of them (the whole list, the masks ignored: no node falls back to
-    its rest pose);
+    its rest pose). **The base never fades:** normalised among its own samples, it poses the whole body at full
+    strength at any weight above 0, and jumps to that fallback in the step its sum reaches 0 (or its last sample is
+    dropped). A host keeps the base's weights summing above 0 while a layer plays; the fallback is for a host that sends
+    only masked samples. (Measured on the rig: `[Walk w on mask 0, Dig 0.6 on the upper mask]` with `w` eased from 1
+    to 0 is flat to the bit, then the step into `w = 0` moves the palette by 2.38.) ADOPT 4 gives v2 a composition
+    that keeps it;
   - **the layer:** each masked sample weighs `w * mask[n]` there, `L` their sum; the layer blends them by
     `w * mask[n] / L`, in the samples' order and as the base blends (translations and scales summed, the rotation by
     the running shortest slerp);
@@ -50,7 +55,10 @@ goes to 1 and the gait to 0 even when it moves: the legs play the dig clip, whos
   `Tests/Fixtures/layered-rig.gltf` (12.5 KB: a root, a pelvis with two legs of two joints, a spine and chest with two
   arms and a head, one triangle a joint; Walk and Dig rotate every joint by 35 to 90 degrees about other axes and move
   the root, the pelvis, the chest's and head's scales; Wave moves two joints; the skin's joints in another order than
-  the nodes; the mesh node unnamed), written by `Tests/Fixtures/layered-rig.py`.
+  the nodes; the mesh node unnamed), written by `Tests/Fixtures/layered-rig.py`; and
+  `Tests/Fixtures/layered-rig-negated-dig.gltf`, the same rig with each of Dig's rotation keys written as `-q`
+  (`layered-rig.py --negate-dig`), so Walk and Dig's rotations meet at a dot product below 0 and the blends take the
+  shortest slerp's flip.
 
 #### Changed
 - **`btbh_gpu_animation_pose_set_samples`** is `set_layered_samples` with `NULL` ids: the same checks, the same arrays
@@ -77,9 +85,12 @@ goes to 1 and the gait to 0 even when it moves: the legs play the dig clip, whos
 - **The CPU test:** `set_samples`, `set_layered_samples` with `NULL` ids and with every id 0, and the last again after
   setting masks 1 to 7 that no sample names: 480 palettes bit for bit for blends of one to eight samples (a weight of 0
   among them) on the seven fixtures with clips, the same keys, the serial still; a pose of one sample is the library's
-  palette. Through the layered code: a mask of 0 everywhere is the base's palette to the bit, the joints below the seam
-  (the node and its ancestors at 0) are the base's to the bit, and a pose without masks gives the same local transforms
-  as the plain blend.
+  palette. Those poses name no mask, so they run the plain blend: they pin the calls' routing.
+- **Through the layered code** (a masked sample in a blend of two or more), with a mask of 0 at every node: every sample
+  on it (no base, so the whole list; two to eight samples) is `set_samples`'s palette of the list, and one to eight
+  samples on mask 0 with one more on it (in the middle of the list) is `set_samples`'s palette of the one to eight: 150
+  palettes bit for bit on the seven fixtures. On the rig, a mask of 0 everywhere under a dig is the gait's palette to
+  the bit, and the joints below the upper mask's seam (the node and its ancestors at 0) are the base's to the bit.
 - The renderer's 20-run identity check draws no layered pose; nothing it draws changes.
 
 #### Cost
@@ -95,8 +106,8 @@ kaiju of about 150 joints that is microseconds a frame.
 #### Checks
 On this branch (Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **80 of 80** (0.28.0's 79 and the CPU test), 127
 shaders with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`; `swift build` complete (0 warnings).
-The CPU test, **4,047 checks**:
-- identity (above);
+The CPU test, **12,138 checks**:
+- identity, plain and through the layered code (above);
 - the rules: a mask of 1 at strength 1 is the layer's transform to the bit, a mask of 0 the base's; strength 0.5 at
   every node gives translations and scales `base + (layer - base) * 0.5` and rotations
   `slerp_shortest(base, layer, 0.5)` to the bit, every animated node through the slerp's sine branch; the upper mask's
@@ -107,6 +118,16 @@ The CPU test, **4,047 checks**:
   palette to the bit;
 - no base: the whole list's blend, its bits where the mask is 0, no node at rest; the same with mask 0's weight at 0;
   one masked sample is the library's palette and key;
+- the base rule: `[Walk w on mask 0, Dig 0.6 on the upper mask]` with `w` eased from 1 to 0 in 256 steps is flat to the
+  bit, then the step into `w = 0` moves the palette by 2.38 (to the whole list's blend: its bits below the seam, within
+  1e-5 above it), and 2.38 too with the walk dropped; ADOPT 4's composition with every channel eased linearly through
+  nine states, 256 steps each (the gait channel to 0 while digging and moving among them): the largest palette step
+  0.0220, under the bound of the dig's own ease, 4 x 1.92 / 256 = 0.0300;
+- the hemisphere: `layered-rig-negated-dig.gltf`'s Dig at 0.7 is the first rig's with every rotation negated (by value;
+  a 0's sign may differ) and meets Walk at a dot product below 0 at every animated node, where the first rig's is above
+  0. Its palettes are the first rig's to the bit: the plain blend of the two, the dig over the gait on the upper and the
+  half masks at strengths 1e-6, 0.25, 0.5, 0.999, 1 and 1.5, and three masked samples with no base (the dig in the
+  middle, then first);
 - 36 refused calls, each leaving the samples or the mask as they were (the palette and the serial the same, the old
   bits set again moving nothing);
 - the serial stays for the same samples, the same mask bits, an unnamed mask set or cleared; it moves for a named mask's
@@ -128,11 +149,19 @@ public header as C++17 clean. Not run here: the Mac (`check.sh`, Metal), the pho
    whole body).
 3. **`Animations::blend`** (`v2-platform/src/gpu.rs`): take a mask id a sample and call `set_layered_samples`; with
    none, keep `set_samples` (the same palettes either way).
-4. **`KaijuAnimator`** (`v2-render/src/bodies.rs`): moving and digging, **the gait on mask 0** at its weights and **the
-   digs and the hurt on the upper mask** at their eased weights, not renormalised against the gait (a weight is the
-   upper body's strength toward that clip; strengths summing past 1 are capped). Standing and digging: the dig on mask
-   0 as today (the whole body plays it); cross between the two with the base weights' ease, or push the dig on both
-   masks.
+4. **`KaijuAnimator`** (`v2-render/src/bodies.rs`): with the eased channels `w0` (the gait), `d_i` (the digs, `d` their
+   sum), `h` (the hurt) and moving `m`, send
+   - **on mask 0 (the base):** the gait clips at `w0 + (d + h) * m`, each dig at `d_i * (1 - m)`, the hurt at
+     `h * (1 - m)`;
+   - **on the upper mask (the layer):** each dig at `d_i * m`, the hurt at `h * m`, not renormalised against the gait
+     (a weight is the upper body's strength toward that clip; strengths summing past 1 are capped).
+
+   Moving, the legs walk and the upper body digs at the dig's strength; standing, the dig plays on the whole body as
+   today; `m` crosses between the two. **Keep the base's weights summing above 0 while a layer plays:** the base is
+   normalised among its own samples, so it never fades, and a base whose sum reaches 0 (or whose last sample is
+   dropped) jumps to the whole-list fallback in one step. This composition's base sums to `w0 + d + h`, so it never
+   empties, even with the gait channel at 0 while a dig plays. The fallback is for a host that sends only masked
+   samples.
 5. **Check:** the kaiju and the army with the masks off, and with the masks set but every sample on mask 0: the same
    captures as before. Then the owner's case: a kaiju digging while it moves walks with its legs, and the dig eases in
    and out over `BLEND_TAU` with no snap.

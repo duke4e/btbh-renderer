@@ -5351,7 +5351,7 @@ int32_t btbh_gpu_animation_library_skin_joint_node(
  * (btbh_gpu_animation_pose_set_layered_samples). At each node n:
  * - The base: the samples on mask 0, each by its weight over the sum of theirs, blended as set_samples blends (every
  *   node). With no sample on mask 0, or their weights summing to 0, the base is every sample's blend, the masks
- *   ignored: no node falls back to its rest transform.
+ *   ignored: no node falls back to its rest transform. The base never fades (set_layered_samples says what to send).
  * - The layer: the masked samples, each weighing w * mask[n] there; L is the sum of those. The layer's transform
  *   blends them by w * mask[n] / L, as the base blends.
  * - The node moves from the base toward the layer by min(1, L): translations and scales linearly, the rotation by the
@@ -5381,7 +5381,12 @@ uint8_t btbh_gpu_animation_pose_set_mask(
 /* set_samples with a mask id a sample (sample_count ids; NULL: every sample on mask 0, which is set_samples). Refuses
  * (0, the pose's samples as they were) what set_samples refuses (a NULL pose or array, no samples, a clip index past
  * the clips, a time or weight that isn't finite, a negative weight, the weights' sum not finite or not above 0), and a
- * mask id of 8 or more or one the pose has no mask for (btbh_gpu_animation_pose_set_mask). */
+ * mask id of 8 or more or one the pose has no mask for (btbh_gpu_animation_pose_set_mask).
+ * The base never fades: mask 0's samples are normalised among themselves, so at any weight above 0 they pose the whole
+ * body at full strength. When their weights reach 0, or the last of them is dropped, the pose jumps in one step to the
+ * fallback above (every sample's blend as the base, the layer over it). So while a layer plays, keep the base's weights
+ * summing above 0: move a share between clips on mask 0 rather than easing the base out (RFC 0027's "How v2 would use
+ * it" gives such a composition). The fallback is for a host that sends only masked samples. */
 uint8_t btbh_gpu_animation_pose_set_layered_samples(
     BTBHGPUAnimationPose *pose,
     const uint32_t *animation_indices,

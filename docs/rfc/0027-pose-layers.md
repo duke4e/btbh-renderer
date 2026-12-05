@@ -29,6 +29,8 @@
   v2's proposal.
 - **No base, no rest pose:** with no sample on mask 0 (or their weights summing to 0), the base is every sample's blend
   over the whole body, as today's rule would give it. No node falls back to its rest transform.
+- **The base never fades:** it is normalised among its own samples, so a host keeps its weights above 0 while a layer
+  plays. The fallback above is for a host that sends only masked samples ("The base never fades", below).
 - **Skeleton queries:** the library's node count, each node's name and parent, its skins, and each skin joint's node.
 - **Identity:** a pose blended with `set_samples`, or with `set_layered_samples` and every mask id 0, gives today's
   palettes, bit for bit. A node where the layer's strength is 0 keeps the base's bits.
@@ -117,6 +119,15 @@ mask for. A refused call leaves the pose's samples as they were, as `set_samples
 
 The animated-node marks the skin matrices read (`animated_nodes`) are the union of every sample's, as today.
 
+**The base never fades.** Mask 0's samples are normalised among themselves, so at any weight above 0 they pose the whole
+body at full strength: easing them all toward 0 changes nothing until the sum reaches 0. In that step (or when the base's
+last sample is dropped) the pose jumps to the fallback, the whole list over the whole body. The CPU test measures it on
+the rig: `[Walk w on mask 0, Dig 0.6 on the upper mask]` with `w` eased from 1 to 0 in 256 steps is flat to the bit,
+then moves the palette by 2.38 in the step into `w = 0` (the dig's whole range on the upper mask is 1.92). So **a host
+keeps the base's weights summing above 0 while a layer plays**: it moves a share between clips on mask 0 rather than
+easing the base out ("How v2 would use it" gives such a composition). The fallback is for a host that sends only masked
+samples: their layer then lies over the whole list's blend, not over the rest pose.
+
 **One sample** poses as its clip whatever its mask: a layer of one sample over a base of itself is itself. It is kept
 under its library's, clip's and time's key, as today, so the masked and unmasked single sample share palettes
 bit for bit.
@@ -134,10 +145,20 @@ form engines use for this, Unity's override layers with an avatar mask and Unrea
 
 - **Masks:** the upper mask is 1 from the spine up (arms, head, jaw), 0 on the pelvis and legs, and 0.5 on one or two
   joints at the seam. A legs mask isn't needed, because the base is the whole body.
-- **Moving and digging:** the gait on mask 0 at its weights; the digs and the hurt on the upper mask at their eased
-  weights. The legs walk, and the upper body digs at the dig's strength.
-- **Standing and digging:** the dig on mask 0 as today, so the whole body plays it. Crossing between the two is the base
-  weights' ease, or the dig pushed twice (on mask 0 and on the upper mask), which the blend takes as it takes any list.
+- **Moving and digging:** the gait on mask 0; the digs and the hurt on the upper mask at their eased weights. The legs
+  walk, and the upper body digs at the dig's strength.
+- **Standing and digging:** the dig on mask 0 as today, so the whole body plays it.
+- **The composition**, which crosses between the two and never empties the base. With v2's eased channels `w0` (the
+  gait), `d_i` (the digs, `d` their sum), `h` (the hurt) and moving `m`:
+  - the base (mask 0): the gait clips at `w0 + (d + h) * m`, each dig at `d_i * (1 - m)`, the hurt at `h * (1 - m)`;
+  - the layer (the upper mask): each dig at `d_i * m`, the hurt at `h * m`.
+
+  The base's sum stays `w0 + d + h`, whatever `m` is, so it never reaches 0 while a dig or the hurt plays, even with the
+  gait channel at 0. Moving, the gait takes the digs' and the hurt's share of the base and they play on the upper body
+  at their strength; standing, they play on the whole body as today. The CPU test eases all five channels linearly
+  through nine states (the gait channel to 0 while digging and moving, a dig changing while moving, stopping and
+  starting while digging, a hurt, every channel at once), 256 steps each: the largest palette step is 0.022, under the
+  bound of the dig's own ease (4 x 1.92 / 256 = 0.030), against the 2.38 of an emptied base.
 
 ### The skeleton queries
 
@@ -163,6 +184,10 @@ same file.
 - `set_samples` keeps its code path. With every mask id 0 (or NULL ids), `set_layered_samples` runs the same arithmetic
   in the same order, so the palettes are bit for bit today's. The CPU test compares the palettes' bits for blends of
   one to eight samples on the fixtures.
+- The layered code itself (a masked sample in a blend of two or more) gives today's palettes where its layer is 0. The
+  CPU test names a mask of 0 at every node: every sample on it (no base, so the whole list), two to eight samples, is
+  `set_samples`'s palette of the list to the bit; one to eight samples on mask 0 and one more on it is `set_samples`'s
+  palette of the one to eight to the bit.
 - The renderer's 20-run identity check draws no layered pose, so it stays at 0 px against 0.29.0.
 - v2 checks its kaiju and its army with the masks off, and with the masks set but every sample on mask 0.
 
@@ -184,6 +209,13 @@ phone. The CPU test prints the time per layered and per plain blend on the fixtu
   lands within 1e-5 of the base (no snap), and the pose is continuous across the dig weight's ease to 0. Weights over 1
   are capped (an `a` of 1).
 - **No base:** only masked samples give the unmasked whole-body blend at strength 0 nodes; no node at rest.
+- **The base rule:** a base eased to 0 under a layer is flat to the bit, then jumps to the fallback in the step into 0
+  (and when it is dropped); v2's composition above, every channel eased, keeps each palette step under the bound the
+  dig's own ease is held to (4 x its range / the steps).
+- **The hemisphere:** `Tests/Fixtures/layered-rig-negated-dig.gltf` (`layered-rig.py --negate-dig`: each of Dig's
+  rotation keys as `-q`) puts Walk and Dig's rotations at a dot product below 0, so the blends take the shortest slerp's
+  flip, which the first rig's never do. Its palettes are the first rig's to the bit, for the dig over the gait at
+  strengths 1e-6, 0.25, 0.5, 0.999, 1 and 1.5 and for three masked samples with no base.
 - **Refusals:** id 0, an id past the capacity, an unset id, the wrong node count, NaN, -0.1 and 1.1 weights. Each leaves
   the pose's samples or mask as they were.
 - **The serial:** it moves when a named mask's bits change, and stays when a mask is set to the same bits or a mask the
@@ -219,6 +251,9 @@ Each has a default, and 0.30.0 is being built with it. Answer only where you wan
   the seam), hand overrides by node name for odd Unity rigs (the centipede, crab, beetles); the base the gait at its
   weights plus the dig at dig x (1 - moving), the layer the digs and the hurt on the upper mask at dig x moving, so a
   standing dig still plays on the whole body and standing and moving cross smoothly.
+  - The review of the implementation added one term: as written, a moving dig with the gait channel at 0 empties the
+    base, which jumps ("The base never fades"). The composition in "How v2 would use it" gives the gait the digs' and
+    the hurt's share while moving (`w0 + (d + h) * m`), so the base's sum stays `w0 + d + h`.
 - **Its switch:** `KaijuAnimator` sends layered samples only under `BTBH_GPU_HAS_ANIMATION_POSE_LAYERS` and a switch
   of its own; with it off, today's samples, and v2's gate A pixel-checks the kaiju and the army unchanged from 0.29.0 to
   0.30.0.
@@ -227,8 +262,8 @@ Each has a default, and 0.30.0 is being built with it. Answer only where you wan
 
 - Every sample on mask 0 (or NULL ids) is stored as no ids: that pose is a `set_samples` pose, serial and palettes
   included.
-- The test (4,047 checks on `Tests/Fixtures/layered-rig.gltf`, made by `layered-rig.py` byte for byte, and six other
-  skinned fixtures) reads each node's local transform through an internal hook,
-  `btbh_gpu_animation_pose_sample_local_transforms` (`src/gpu/btbh_gpu_internal.h`).
+- The test (12,138 checks on `Tests/Fixtures/layered-rig.gltf` and `layered-rig-negated-dig.gltf`, made by
+  `layered-rig.py` byte for byte, and six other skinned fixtures) reads each node's local transform through an internal
+  hook, `btbh_gpu_animation_pose_sample_local_transforms` (`src/gpu/btbh_gpu_internal.h`).
 - Timing on the desktop (a record): a plain blend 1.8 microseconds, a layered one 1.6 on the 12-node rig, whose upper
   mask reaches 5 nodes.
