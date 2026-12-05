@@ -118,7 +118,7 @@ int main(void) {
         0u,
         blended,
         joint_count
-    ));
+    ) != 0u);
     bool differs_from_first = false;
     bool differs_from_last = false;
     for (uint32_t index = 0u; index < joint_count * 16u; index += 1u) {

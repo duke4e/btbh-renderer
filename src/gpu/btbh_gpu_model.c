@@ -5035,6 +5035,61 @@ static bool btbh_gpu_animation_sample_local_transforms(
     return true;
 }
 
+/* Every node's local and world matrix from the blended local transforms (local_matrices, world_matrices and states have
+   room for every node): a node with a matrix that no sample animates keeps its matrix, every other node takes its
+   translation, rotation and scale; a node's world matrix is its parent's times its local matrix. False when the
+   library has no nodes or a node's parents can't be composed. (Since 0.31.0 the skin palettes and the skeleton
+   transform queries both build their matrices here.) */
+static bool btbh_gpu_animation_build_world_matrices(
+    const BTBHGPUAnimationLibrary *library,
+    const float *translations,
+    const float *rotations,
+    const float *scales,
+    const uint8_t *animated_nodes,
+    float *local_matrices,
+    float *world_matrices,
+    uint8_t *states
+) {
+    const cgltf_data *data = library->data;
+    if (
+        data->nodes_count == 0u ||
+        data->nodes_count > SIZE_MAX / (sizeof(float) * 16u)
+    ) {
+        return false;
+    }
+    (void)memset(states, 0, data->nodes_count * sizeof(uint8_t));
+    for (cgltf_size index = 0u; index < data->nodes_count; index += 1u) {
+        const cgltf_node *node = &data->nodes[index];
+        float *local = &local_matrices[index * 16u];
+        if (node->has_matrix && animated_nodes[index] == 0u) {
+            (void)memcpy(local, node->matrix, sizeof(float) * 16u);
+        } else {
+            btbh_gpu_animation_matrix_srt_quaternion(
+                &scales[index * 3u],
+                &rotations[index * 4u],
+                &translations[index * 3u],
+                local
+            );
+        }
+    }
+    // Every local transform is set before any world transform is composed:
+    // a parent may come after its children in the node list (Blender exports
+    // put the armature last), and composing early multiplied by a zero matrix.
+    bool valid = true;
+    for (cgltf_size index = 0u;
+         valid && index < data->nodes_count;
+         index += 1u) {
+        valid = btbh_gpu_animation_world_matrix(
+            data,
+            local_matrices,
+            world_matrices,
+            states,
+            index
+        );
+    }
+    return valid;
+}
+
 /* The skin's palette from the blended local transforms: every node's local and world matrix (local_matrices,
    world_matrices and states have room for every node), then each joint's world matrix times its inverse bind. */
 static bool btbh_gpu_animation_build_skin_matrices(
@@ -5072,36 +5127,16 @@ static bool btbh_gpu_animation_build_skin_matrices(
     ) {
         return false;
     }
-    (void)memset(states, 0, data->nodes_count * sizeof(uint8_t));
-    for (cgltf_size index = 0u; index < data->nodes_count; index += 1u) {
-        const cgltf_node *node = &data->nodes[index];
-        float *local = &local_matrices[index * 16u];
-        if (node->has_matrix && animated_nodes[index] == 0u) {
-            (void)memcpy(local, node->matrix, sizeof(float) * 16u);
-        } else {
-            btbh_gpu_animation_matrix_srt_quaternion(
-                &scales[index * 3u],
-                &rotations[index * 4u],
-                &translations[index * 3u],
-                local
-            );
-        }
-    }
-    // Every local transform is set before any world transform is composed:
-    // a parent may come after its children in the node list (Blender exports
-    // put the armature last), and composing early multiplied by a zero matrix.
-    bool valid = true;
-    for (cgltf_size index = 0u;
-         valid && index < data->nodes_count;
-         index += 1u) {
-        valid = btbh_gpu_animation_world_matrix(
-            data,
-            local_matrices,
-            world_matrices,
-            states,
-            index
-        );
-    }
+    bool valid = btbh_gpu_animation_build_world_matrices(
+        library,
+        translations,
+        rotations,
+        scales,
+        animated_nodes,
+        local_matrices,
+        world_matrices,
+        states
+    );
 
     static const float identity[16] = {
         1.0f, 0.0f, 0.0f, 0.0f,
@@ -5127,19 +5162,116 @@ static bool btbh_gpu_animation_build_skin_matrices(
     return valid;
 }
 
+/* What a blend's local transforms are built into (since 0.31.0): the skin's palette (`matrices` set, room for
+   matrix_capacity matrices), or the world matrices of node_count nodes from first_node on (`matrices` NULL: 16 floats a
+   node into `world_output`; one node, or every node). Both come from btbh_gpu_animation_build_world_matrices, so a
+   joint's palette matrix is its node's world matrix times its inverse bind, to the bit. Either is written only when it
+   is made. */
+typedef struct BTBHGPUAnimationTarget {
+    uint32_t skin_index;
+    float *matrices;
+    uint32_t matrix_capacity;
+    uint32_t first_node;
+    uint32_t node_count;
+    float *world_output;
+} BTBHGPUAnimationTarget;
+
+/* The palette's target, as the palette calls took their arguments before 0.31.0. */
+static BTBHGPUAnimationTarget btbh_gpu_animation_palette_target(
+    uint32_t skin_index,
+    float *matrices,
+    uint32_t matrix_capacity
+) {
+    const BTBHGPUAnimationTarget target = {skin_index, matrices, matrix_capacity, 0u, 0u, NULL};
+    return target;
+}
+
+static BTBHGPUAnimationTarget btbh_gpu_animation_nodes_target(
+    uint32_t first_node,
+    uint32_t node_count,
+    float *world_output
+) {
+    const BTBHGPUAnimationTarget target = {0u, NULL, 0u, first_node, node_count, world_output};
+    return target;
+}
+
+/* A palette's skin is one of the library's (the palette calls' check before 0.31.0); world matrices' nodes are. */
+static bool btbh_gpu_animation_target_valid(
+    const cgltf_data *data,
+    const BTBHGPUAnimationTarget *target
+) {
+    if (target == NULL) {
+        return false;
+    }
+    return target->matrices != NULL
+        ? target->skin_index < data->skins_count
+        : target->world_output != NULL &&
+            target->node_count > 0u &&
+            target->first_node < data->nodes_count &&
+            target->node_count <= data->nodes_count - target->first_node;
+}
+
+/* The target from the blended local transforms: the skin's palette (btbh_gpu_animation_build_skin_matrices), or every
+   node's world matrix and then the target's nodes' copied out. */
+static bool btbh_gpu_animation_build_target(
+    const BTBHGPUAnimationLibrary *library,
+    const BTBHGPUAnimationTarget *target,
+    const float *translations,
+    const float *rotations,
+    const float *scales,
+    const uint8_t *animated_nodes,
+    float *local_matrices,
+    float *world_matrices,
+    uint8_t *states
+) {
+    if (target->matrices != NULL) {
+        return btbh_gpu_animation_build_skin_matrices(
+            library,
+            target->skin_index,
+            translations,
+            rotations,
+            scales,
+            animated_nodes,
+            local_matrices,
+            world_matrices,
+            states,
+            target->matrices,
+            target->matrix_capacity
+        );
+    }
+    if (!btbh_gpu_animation_build_world_matrices(
+            library,
+            translations,
+            rotations,
+            scales,
+            animated_nodes,
+            local_matrices,
+            world_matrices,
+            states
+        )) {
+        return false;
+    }
+    (void)memcpy(
+        target->world_output,
+        &world_matrices[(size_t)target->first_node * 16u],
+        (size_t)target->node_count * 16u * sizeof(float)
+    );
+    return true;
+}
+
 /* The floats a blended sample's scratch holds a node: the blend's translation, rotation and scale and its rotation
    weight, one sample's translation, rotation and scale, and the local and world matrices. */
 #define BTBH_GPU_ANIMATION_SCRATCH_FLOATS_PER_NODE (3u + 4u + 3u + 1u + 3u + 4u + 3u + 16u + 16u)
 
-static bool btbh_gpu_animation_library_sample_skin_blended(
+/* The samples' blend (each by its weight over theirs: translations and scales summed, the rotation by the running
+   shortest slerp) built into the target: a skin's palette, or since 0.31.0 a node's world matrix. */
+static bool btbh_gpu_animation_library_sample_blended(
     const BTBHGPUAnimationLibrary *library,
     const uint32_t *animation_indices,
     const float *animation_times,
     const float *animation_weights,
     uint32_t sample_count,
-    uint32_t skin_index,
-    float *matrices,
-    uint32_t matrix_capacity
+    const BTBHGPUAnimationTarget *target
 ) {
     if (
         library == NULL ||
@@ -5148,8 +5280,7 @@ static bool btbh_gpu_animation_library_sample_skin_blended(
         animation_times == NULL ||
         animation_weights == NULL ||
         sample_count == 0u ||
-        skin_index >= library->data->skins_count ||
-        matrices == NULL
+        !btbh_gpu_animation_target_valid(library->data, target)
     ) {
         return false;
     }
@@ -5257,18 +5388,16 @@ static bool btbh_gpu_animation_library_sample_skin_blended(
         }
     }
     if (valid) {
-        valid = btbh_gpu_animation_build_skin_matrices(
+        valid = btbh_gpu_animation_build_target(
             library,
-            skin_index,
+            target,
             translations,
             rotations,
             scales,
             animated_nodes,
             local_matrices,
             world_matrices,
-            states,
-            matrices,
-            matrix_capacity
+            states
         );
     }
     free(scratch);
@@ -5284,16 +5413,152 @@ bool btbh_gpu_animation_library_sample_skin(
     uint32_t matrix_capacity
 ) {
     const float weight = 1.0f;
-    return btbh_gpu_animation_library_sample_skin_blended(
+    const BTBHGPUAnimationTarget target =
+        btbh_gpu_animation_palette_target(skin_index, matrices, matrix_capacity);
+    return btbh_gpu_animation_library_sample_blended(
         library,
         &animation_index,
         &time,
         &weight,
         1u,
-        skin_index,
-        matrices,
-        matrix_capacity
+        &target
     );
+}
+
+/* ------------------------------------------------- Skeleton transforms (since 0.31.0) */
+
+uint8_t btbh_gpu_animation_library_node_rest_transform(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t node_index,
+    float translation[3],
+    float rotation[4],
+    float scale[3]
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        node_index >= library->data->nodes_count ||
+        translation == NULL ||
+        rotation == NULL ||
+        scale == NULL
+    ) {
+        return 0u;
+    }
+    /* The decoded rest arrays the samples start from (btbh_gpu_animation_library_decode). */
+    (void)memcpy(translation, &library->rest_translations[(size_t)node_index * 3u], sizeof(float) * 3u);
+    (void)memcpy(rotation, &library->rest_rotations[(size_t)node_index * 4u], sizeof(float) * 4u);
+    (void)memcpy(scale, &library->rest_scales[(size_t)node_index * 3u], sizeof(float) * 3u);
+    return 1u;
+}
+
+/* The rest pose built into the target: every node's rest transform, none animated (a node with a matrix keeps it). */
+static bool btbh_gpu_animation_library_build_rest(
+    const BTBHGPUAnimationLibrary *library,
+    const BTBHGPUAnimationTarget *target
+) {
+    const size_t node_count = library->data->nodes_count;
+    const size_t node_bytes = 32u * sizeof(float) + 2u;
+    if (node_count == 0u || node_count > SIZE_MAX / node_bytes) {
+        return false;
+    }
+    /* One block: the local and world matrices, then two bytes a node (the animated nodes, all 0; the states). */
+    uint8_t *scratch = malloc(node_count * node_bytes);
+    if (scratch == NULL) {
+        return false;
+    }
+    float *local_matrices = (float *)scratch;
+    float *world_matrices = local_matrices + node_count * 16u;
+    uint8_t *animated_nodes = (uint8_t *)(world_matrices + node_count * 16u);
+    uint8_t *states = animated_nodes + node_count;
+    (void)memset(animated_nodes, 0, node_count * sizeof(uint8_t));
+    const bool valid = btbh_gpu_animation_build_target(
+        library,
+        target,
+        library->rest_translations,
+        library->rest_rotations,
+        library->rest_scales,
+        animated_nodes,
+        local_matrices,
+        world_matrices,
+        states
+    );
+    free(scratch);
+    return valid;
+}
+
+/* The rest pose (BTBH_GPU_ANIMATION_REST) or the clip at `time` built into the target: the clip as a palette samples it
+   (btbh_gpu_animation_library_sample_skin), one sample of weight 1. */
+static bool btbh_gpu_animation_library_sample_target(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t animation_index,
+    float time,
+    const BTBHGPUAnimationTarget *target
+) {
+    if (animation_index == BTBH_GPU_ANIMATION_REST) {
+        return btbh_gpu_animation_library_build_rest(library, target);
+    }
+    const float weight = 1.0f;
+    return btbh_gpu_animation_library_sample_blended(
+        library,
+        &animation_index,
+        &time,
+        &weight,
+        1u,
+        target
+    );
+}
+
+uint8_t btbh_gpu_animation_library_node_world_matrix(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t animation_index,
+    float time,
+    uint32_t node_index,
+    float matrix[16]
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        node_index >= library->data->nodes_count ||
+        matrix == NULL
+    ) {
+        return 0u;
+    }
+    const BTBHGPUAnimationTarget target = btbh_gpu_animation_nodes_target(node_index, 1u, matrix);
+    return btbh_gpu_animation_library_sample_target(library, animation_index, time, &target) ? 1u : 0u;
+}
+
+uint8_t btbh_gpu_animation_library_world_matrices(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t animation_index,
+    float time,
+    float *matrices,
+    uint32_t node_count
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        matrices == NULL ||
+        node_count == 0u ||
+        node_count != library->data->nodes_count
+    ) {
+        return 0u;
+    }
+    const BTBHGPUAnimationTarget target = btbh_gpu_animation_nodes_target(0u, node_count, matrices);
+    return btbh_gpu_animation_library_sample_target(library, animation_index, time, &target) ? 1u : 0u;
+}
+
+const char *btbh_gpu_animation_library_animation_name(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t animation_index
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        animation_index >= library->data->animations_count
+    ) {
+        return NULL;
+    }
+    return library->data->animations[animation_index].name;
 }
 
 /* ------------------------------------------------- Pose layers (since 0.30.0, RFC 0027) */
@@ -5374,7 +5639,7 @@ static bool btbh_gpu_animation_layered_scratch_create(
 }
 
 /* One sample's local transform at `node` into a blend's sums, with the arithmetic and in the order of
-   btbh_gpu_animation_library_sample_skin_blended's: translations and scales summed, the rotation by the running
+   btbh_gpu_animation_library_sample_blended's: translations and scales summed, the rotation by the running
    shortest slerp. */
 static void btbh_gpu_animation_blend_add(
     float *translations,
@@ -5420,7 +5685,7 @@ static void btbh_gpu_animation_blend_add(
    3. The node: where L is 0 the base's bits; where L is 1 or more the layer's outright; between, the base moved toward
       the layer by L (translations and scales linearly, the rotation by the shortest slerp).
    A mask id that is 0 or names a cleared mask (NULL) leaves its sample out of the layer. mask_ids NULL: every sample
-   on mask 0. Checks the samples as sample_skin_blended does. */
+   on mask 0. Checks the samples as sample_blended does. */
 static bool btbh_gpu_animation_blend_layered(
     const BTBHGPUAnimationLibrary *library,
     const uint32_t *animation_indices,
@@ -5557,12 +5822,11 @@ static bool btbh_gpu_animation_blend_layered(
     return true;
 }
 
-/* A pose with a masked sample (and more than one sample): its layered blend's palette for the skin. */
-static bool btbh_gpu_animation_pose_sample_skin_layered(
+/* A pose with a masked sample (and more than one sample): its layered blend built into the target, the skin's palette
+   or (since 0.31.0) a node's world matrix. */
+static bool btbh_gpu_animation_pose_sample_layered(
     const BTBHGPUAnimationPose *pose,
-    uint32_t skin_index,
-    float *matrices,
-    uint32_t matrix_capacity
+    const BTBHGPUAnimationTarget *target
 ) {
     const BTBHGPUAnimationLibrary *library = pose->library;
     if (
@@ -5572,8 +5836,7 @@ static bool btbh_gpu_animation_pose_sample_skin_layered(
         pose->animation_times == NULL ||
         pose->animation_weights == NULL ||
         pose->sample_count == 0u ||
-        skin_index >= library->data->skins_count ||
-        matrices == NULL
+        !btbh_gpu_animation_target_valid(library->data, target)
     ) {
         return false;
     }
@@ -5592,25 +5855,24 @@ static bool btbh_gpu_animation_pose_sample_skin_layered(
         &scratch
     );
     if (valid) {
-        valid = btbh_gpu_animation_build_skin_matrices(
+        valid = btbh_gpu_animation_build_target(
             library,
-            skin_index,
+            target,
             scratch.translations,
             scratch.rotations,
             scratch.scales,
             scratch.animated_nodes,
             scratch.local_matrices,
             scratch.world_matrices,
-            scratch.states,
-            matrices,
-            matrix_capacity
+            scratch.states
         );
     }
     free(scratch.block);
     return valid;
 }
 
-bool btbh_gpu_animation_pose_sample_local_transforms(
+/* Public since 0.31.0 (btbh_gpu.h): the same function and behaviour, its result a uint8_t (it was a bool). */
+uint8_t btbh_gpu_animation_pose_sample_local_transforms(
     const BTBHGPUAnimationPose *pose,
     float *translations,
     float *rotations,
@@ -5628,11 +5890,11 @@ bool btbh_gpu_animation_pose_sample_local_transforms(
         scales == NULL ||
         node_count != pose->library->data->nodes_count
     ) {
-        return false;
+        return 0u;
     }
     BTBHGPUAnimationLayeredScratch scratch;
     if (!btbh_gpu_animation_layered_scratch_create(pose->library, &scratch)) {
-        return false;
+        return 0u;
     }
     /* As sample_skin poses it: one sample whatever its mask. */
     const bool valid = btbh_gpu_animation_blend_layered(
@@ -5651,7 +5913,7 @@ bool btbh_gpu_animation_pose_sample_local_transforms(
         (void)memcpy(scales, scratch.scales, (size_t)node_count * 3u * sizeof(float));
     }
     free(scratch.block);
-    return valid;
+    return valid ? 1u : 0u;
 }
 
 BTBHGPUAnimationPose *btbh_gpu_animation_pose_create(
@@ -5849,11 +6111,10 @@ uint8_t btbh_gpu_animation_pose_set_layered_samples(
     return 1u;
 }
 
-bool btbh_gpu_animation_pose_sample_skin(
+/* The pose built into the target, as a scene samples it: a palette, or (since 0.31.0) a node's world matrix. */
+static bool btbh_gpu_animation_pose_sample_target(
     const BTBHGPUAnimationPose *pose,
-    uint32_t skin_index,
-    float *matrices,
-    uint32_t matrix_capacity
+    const BTBHGPUAnimationTarget *target
 ) {
     if (pose == NULL) {
         return false;
@@ -5861,18 +6122,65 @@ bool btbh_gpu_animation_pose_sample_skin(
     /* A masked sample in a blend: the layers. Otherwise (and one sample, whatever its mask) the blend as before
        0.30.0, the same code. */
     if (pose->mask_ids != NULL && pose->sample_count > 1u) {
-        return btbh_gpu_animation_pose_sample_skin_layered(pose, skin_index, matrices, matrix_capacity);
+        return btbh_gpu_animation_pose_sample_layered(pose, target);
     }
-    return btbh_gpu_animation_library_sample_skin_blended(
+    return btbh_gpu_animation_library_sample_blended(
         pose->library,
         pose->animation_indices,
         pose->animation_times,
         pose->animation_weights,
         pose->sample_count,
-        skin_index,
-        matrices,
-        matrix_capacity
+        target
     );
+}
+
+/* Public since 0.31.0 (btbh_gpu.h): the same function and behaviour, its result a uint8_t (it was a bool). */
+uint8_t btbh_gpu_animation_pose_sample_skin(
+    const BTBHGPUAnimationPose *pose,
+    uint32_t skin_index,
+    float *matrices,
+    uint32_t matrix_capacity
+) {
+    const BTBHGPUAnimationTarget target =
+        btbh_gpu_animation_palette_target(skin_index, matrices, matrix_capacity);
+    return btbh_gpu_animation_pose_sample_target(pose, &target) ? 1u : 0u;
+}
+
+uint8_t btbh_gpu_animation_pose_node_world_matrix(
+    const BTBHGPUAnimationPose *pose,
+    uint32_t node_index,
+    float matrix[16]
+) {
+    if (
+        pose == NULL ||
+        pose->library == NULL ||
+        pose->library->data == NULL ||
+        node_index >= pose->library->data->nodes_count ||
+        matrix == NULL
+    ) {
+        return 0u;
+    }
+    const BTBHGPUAnimationTarget target = btbh_gpu_animation_nodes_target(node_index, 1u, matrix);
+    return btbh_gpu_animation_pose_sample_target(pose, &target) ? 1u : 0u;
+}
+
+uint8_t btbh_gpu_animation_pose_world_matrices(
+    const BTBHGPUAnimationPose *pose,
+    float *matrices,
+    uint32_t node_count
+) {
+    if (
+        pose == NULL ||
+        pose->library == NULL ||
+        pose->library->data == NULL ||
+        matrices == NULL ||
+        node_count == 0u ||
+        node_count != pose->library->data->nodes_count
+    ) {
+        return 0u;
+    }
+    const BTBHGPUAnimationTarget target = btbh_gpu_animation_nodes_target(0u, node_count, matrices);
+    return btbh_gpu_animation_pose_sample_target(pose, &target) ? 1u : 0u;
 }
 
 uint32_t btbh_gpu_animation_pose_skin_joint_count(

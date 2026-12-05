@@ -1047,7 +1047,8 @@ static void compare_blend(
         const size_t floats = (size_t)joint_count * 16u;
         fill_sentinel(expected, floats);
         fill_sentinel(actual, floats);
-        const bool actual_ok = set && btbh_gpu_animation_pose_sample_skin(pose, (uint32_t)skin, actual, joint_count);
+        const bool actual_ok =
+            set && btbh_gpu_animation_pose_sample_skin(pose, (uint32_t)skin, actual, joint_count) != 0u;
         if (short_inverse_binds(&reference->data->skins[skin])) {
             assert(!actual_ok);
             counts->blends += 1u;
@@ -1423,7 +1424,7 @@ static void test_pose_keys(const char *path) {
         assert(joint_count > 0u && joint_count <= 5u);
         fill_sentinel(from_pose, 5u * 16u);
         fill_sentinel(from_library, 5u * 16u);
-        assert(btbh_gpu_animation_pose_sample_skin(pose, skin, from_pose, joint_count));
+        assert(btbh_gpu_animation_pose_sample_skin(pose, skin, from_pose, joint_count) != 0u);
         assert(btbh_gpu_animation_library_sample_skin(library, clip, time, skin, from_library, joint_count));
         assert(memcmp(from_pose, from_library, sizeof(from_pose)) == 0);
     }

@@ -132,7 +132,7 @@ static void pose_locals(const BTBHGPUAnimationPose *pose, Locals *locals) {
         locals->rotations,
         locals->scales,
         RIG_NODE_COUNT
-    ));
+    ) != 0u);
 }
 
 static bool same_locals_at(const Locals *left, const Locals *right, uint32_t node) {
@@ -162,7 +162,7 @@ static float locals_distance_at(const Locals *left, const Locals *right, uint32_
 /* The pose's palette for the skin (true when it could be sampled), over a sentinel. */
 static bool pose_palette(const BTBHGPUAnimationPose *pose, uint32_t skin, float *matrices, uint32_t joint_count) {
     fill_sentinel(matrices, (size_t)joint_count * 16u);
-    return btbh_gpu_animation_pose_sample_skin(pose, skin, matrices, joint_count);
+    return btbh_gpu_animation_pose_sample_skin(pose, skin, matrices, joint_count) != 0u;
 }
 
 static uint64_t pose_serial(const BTBHGPUAnimationPose *pose) {
@@ -1357,7 +1357,7 @@ static void time_blends(const BTBHGPUAnimationLibrary *library) {
             bool sampled = true;
             const uint64_t start = SDL_GetPerformanceCounter();
             for (uint32_t blend = 0u; blend < blends; blend += 1u) {
-                sampled = btbh_gpu_animation_pose_sample_skin(pose, 0u, palette, 11u) && sampled;
+                sampled = btbh_gpu_animation_pose_sample_skin(pose, 0u, palette, 11u) != 0u && sampled;
             }
             const uint64_t elapsed = SDL_GetPerformanceCounter() - start;
             CHECK(sampled);
