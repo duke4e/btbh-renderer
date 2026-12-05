@@ -629,6 +629,14 @@ Built on `feature/0.31.0-height-fade` with every default of "Questions for v2". 
   fades.
 - **The missing file's message** takes the FX card's form: "A faded batch's fragment shader, <file>, is missing (build
   the shaders from 0.31.0 or later): <path>".
+- **The custom floats are taken flat** (review 1): `production_prepass_fade.frag` and the `_fade` files declare
+  `instance_custom` `nointerpolation` on the fragment input (the vertex shaders unchanged), as RFC 0026's FX card does.
+  "What the code does today" holds that the fragment stage receives y and z "bit for bit": interpolated, a per-vertex
+  value equal at the three corners comes back within a ULP, and an infinity as a NaN (measured on the RTX 3070 Ti), so
+  H -infinity and F +infinity cut nothing and y = H wobbled. Flat, they arrive as set. Side effect: custom x and w (the
+  light factor, GLITTER, a world detail's seed) are flat in the `_fade` files too, so a faded batch drawn without the
+  prepass may differ by a ULP there (a byte at most) from its unfaded twin and from the `EQUAL` path; none in the smoke,
+  whose towers' x and w are 0, where both paths stay byte-equal. The existing 130 shaders' outputs are unchanged.
 - **The smoke** is `Tests/btbh_gpu_height_fade_smoke.c` (CTest `btbh_gpu_height_fade_smoke`, `_runs_verify` and
   `_cost_log`). It renders into a target and reads each pixel of the tower's flat front face against the C copy at the
   world y where the camera's ray through the pixel's centre meets the face's plane (in double), not the depth through
@@ -639,13 +647,17 @@ Built on `feature/0.31.0-height-fade` with every default of "Questions for v2". 
   the tower lights the ground round it differently, so "behind" is held at the cut pixels only),
   `BTBH_GPU_SCENE_HEIGHT_FADE=0` and `=temporal` (under FSR 3 in window frames: the frames move off the stable ones'),
   the refusals (`dug_by` and the skinned model in the CPU test only: they need a terrain and a rig), the prewarm, a
-  folder without the fade files, runs and the cost log. Not in it: `world_curvature`, and `BTBH_DEBUG_PREPASS`'s finders
-  against a faded batch.
+  folder without the fade files, runs and the cost log; since review 1 also NaN and the infinities in H and F on both
+  paths, a prepassed faded batch under `BTBH_GPU_SCENE_PREPASS=0` (the prepass path's frame to the byte), two jitters
+  under FSR 3 (the render-size scene colour of window frames: the same render pixels cut where the face covers them in
+  both, above H + B) and two split views through `present_views` (each half the C copy's cut, the same cut set as one
+  view's; the split frames themselves aren't the one-view frames to the byte, unflagged too). Not in it:
+  `world_curvature`, and `BTBH_DEBUG_PREPASS`'s finders against a faded batch.
 - **A test-only hook, `btbh_gpu_scene_set_height_fade_test_compare`** (`btbh_gpu_internal.h`), not in the draft: the
   smoke's negative control makes a prepassed faded batch's opaque pipelines at `LESS_EQUAL` with it and counts the cut
   fragments that come through (every one, with the tower drawn after what lies behind it), showing that the checks fail
   where "`LESS_EQUAL` doesn't drop them" says they would.
 - **The CPU test** (`btbh_gpu_height_fade_test`, CTest `btbh_gpu_height_fade`) covers the C copy and every refusal's
   text; the order test the bit, the prewarm bit, the macro, the offsets and the three run keys; the shader reflection
-  test (`btbh_gpu_phase2_shader_test`) each fade file's reflection against its sibling's and the prepass file's
-  resources and locations.
+  test (`btbh_gpu_phase2_shader_test`) each fade file's reflection against its sibling's, their flat custom floats
+  (`user(locn5), flat` in the MSL) and the prepass file's resources and locations.

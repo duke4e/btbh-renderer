@@ -1812,9 +1812,14 @@ enum {
      *   s of a 4 x 4 block's pixels, to the nearest 1/16 (an exact half step keeps its pixel), shows what is behind, the
      *   same pixels every frame (the jitter moves the scene, not the pattern). Below H (and wherever s is 0) the batch
      *   draws as without the bit, depth included. A NaN H or F cuts nothing; H +infinity nothing, -infinity the whole
-     *   instance by F (1 - A). A cut fragment leaves no colour, depth, motion or G-buffer value: everything that reads
-     *   the frame (SSAO, HBAO, SSR, the distance pass, the volumes, the fog, the cascades' screen passes, FSR 3, the
-     *   phone TAAU) sees what is behind it there.
+     *   instance by F (1 - A); F +infinity is F 1. A cut fragment leaves no colour, depth, motion or G-buffer value:
+     *   everything that reads the frame (SSAO, HBAO, SSR, the distance pass, the volumes, the fog, the cascades' screen
+     *   passes, FSR 3, the phone TAAU) sees what is behind it there.
+     * - The custom floats reach the cut flat (the same at every vertex, as an FX card's), so H and F are taken as
+     *   set, an infinity as it is (interpolation would make it a NaN) and a finite H without a ULP's wobble. Side
+     *   effect: in the _fade files custom x and w (the light factor, GLITTER, a world detail's seed) are flat too,
+     *   where the other scene files interpolate them, so a faded batch drawn without the prepass may differ by a ULP
+     *   there (a byte at most, where it rounds) from its unfaded twin and from the prepassed path.
      * - surface_parameters1: z the band B in world units, 0 or more (0: a hard edge at H); w the least opacity A, 0..1
      *   (F 1 keeps about A of the pixels above H + B: 3 of 16 at A 0.2). Unread without the bit, as on every opaque
      *   surface that may carry it. Keep them on a template whether the bit is on or not: every run key compares them,

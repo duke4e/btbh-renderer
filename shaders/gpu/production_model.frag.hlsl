@@ -317,7 +317,16 @@ struct FragmentInput
     float3 world_position : TEXCOORD2;
     float3 world_normal : TEXCOORD3;
     float3 world_tangent : TEXCOORD4;
+#if BTBH_HEIGHT_FADE
+    // RFC 0028: the instance's custom floats taken flat in the _fade files (the same at every vertex; the vertex
+    // shaders pass them as before), as the FX card's are: the height and the amount reach the cut as set, an infinity
+    // as it is where interpolation makes it a NaN, a finite value without a ULP's wobble. Custom x and w (the light
+    // factor, GLITTER, a world detail's seed) are exact here too, where the other files interpolate them (a ULP apart
+    // at most).
+    nointerpolation float4 instance_custom : TEXCOORD5;
+#else
     float4 instance_custom : TEXCOORD5;
+#endif
     float3 world_bitangent : TEXCOORD6;
     float4 surface_data : TEXCOORD7;
     // 0 static, 1 skinned; RFC 0009: below 0, a world-detail table index (btbh_world_detail_table_unpack).

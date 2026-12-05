@@ -318,6 +318,52 @@ static uint8_t *read_texture(BTBHGPUWindow *window, BTBHGPUTexture *texture) {
     return pixels;
 }
 
+/* A texture's bytes as they are (texel_size bytes a texel, rows packed), for the window's render-size scene colour. */
+static uint8_t *read_raw(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
+    uint32_t texel_size) {
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t size = width * height * texel_size;
+    SDL_GPUTransferBufferCreateInfo info;
+    SDL_zero(info);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    info.size = size;
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    assert(transfer != NULL);
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    assert(command != NULL);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    SDL_GPUTextureRegion region;
+    SDL_zero(region);
+    region.texture = texture;
+    region.w = width;
+    region.h = height;
+    region.d = 1u;
+    SDL_GPUTextureTransferInfo destination;
+    SDL_zero(destination);
+    destination.transfer_buffer = transfer;
+    SDL_DownloadFromGPUTexture(copy, &region, &destination);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    assert(fence != NULL);
+    assert(SDL_WaitForGPUFences(device, true, &fence, 1u));
+    SDL_ReleaseGPUFence(device, fence);
+    uint8_t *bytes = malloc(size);
+    assert(bytes != NULL);
+    const void *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    assert(mapped != NULL);
+    memcpy(bytes, mapped, size);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    return bytes;
+}
+
+static float nan_value(void) {
+    const uint32_t bits = 0x7fc00000u;
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 static void dump(const char *name, const uint8_t *pixels) {
     const char *directory = SDL_getenv("BTBH_HEIGHT_FADE_DUMP");
     if (directory == NULL || directory[0] == '\0') {
@@ -1290,8 +1336,283 @@ static void check_switches(SmokeWindow *smoke) {
         free(off);
         free(temporal);
     }
+    /* RFC 0028: a prepassed faded batch under BTBH_GPU_SCENE_PREPASS=0 takes the _fade file and cuts the prepass path's
+       pixels, to the byte. */
+    tower.prepass = true;
+    uint8_t *prepassed = render_tower(smoke, setting, &tower, "switch-prepass");
+    set_env("BTBH_GPU_SCENE_PREPASS", "0");
+    uint8_t *prepass_off = render_tower(smoke, setting, &tower, "switch-prepass-off");
+    set_env("BTBH_GPU_SCENE_PREPASS", NULL);
+    const uint32_t prepass_count = differing(prepassed, prepass_off);
+    const uint32_t cut_count = differing(unflagged, prepass_off);
+    printf("  DEPTH_PREPASS with BTBH_GPU_SCENE_PREPASS=0 against the prepass path: %u pixels differ (%u cut)\n",
+        prepass_count, cut_count);
+    assert(prepass_count == 0u && cut_count > 1000u && differing(stable, prepass_off) == 0u);
+    checks += 1;
+    free(prepassed);
+    free(prepass_off);
     free(unflagged);
     free(stable);
+}
+
+/* ------------------------------------------------------------------------------------------------- NaN, infinities */
+
+/* The custom floats taken flat (the same at every vertex), both paths: a NaN H or F cuts nothing (the unflagged frame,
+   to the byte); H +infinity nothing; H -infinity the whole face by F (1 - A), below H too; F +infinity as F 1
+   (clamped), to the byte. Each against the C copy at the face's pixels. */
+static void check_special(SmokeWindow *smoke) {
+    puts("NaN and the infinities (the custom floats taken flat):");
+    const Setting *setting = &settings[0];
+    static Face face;
+    const Camera camera = main_camera();
+    face_of(&camera, 0.0f, &face);
+    Tower tower = tower_default();
+    uint8_t *unflagged = render_tower(smoke, setting, &tower, "special-unflagged");
+    tower.hidden = true;
+    uint8_t *behind = render_tower(smoke, setting, &tower, "special-behind");
+    tower.hidden = false;
+    static const struct {
+        const char *what;
+        int h;          /* 0 FADE_H, 1 NaN, 2 +infinity, 3 -infinity */
+        int f;          /* 0 1, 1 NaN, 2 +infinity */
+        bool unchanged; /* the unflagged frame, to the byte */
+    } cases[5] = {
+        { "H NaN", 1, 0, true },
+        { "F NaN", 0, 1, true },
+        { "H +infinity", 2, 0, true },
+        { "H -infinity", 3, 0, false },
+        { "F +infinity", 0, 2, false },
+    };
+    for (uint32_t path = 0u; path < 2u; ++path) {
+        Tower plain = tower_default();
+        plain.faded = true;
+        plain.prepass = path == 1u;
+        uint8_t *amount_one = render_tower(smoke, setting, &plain, "special-f-1");
+        for (uint32_t index = 0u; index < 5u; ++index) {
+            Tower special = plain;
+            special.h = cases[index].h == 1 ? nan_value()
+                : (cases[index].h == 2 ? INFINITY : (cases[index].h == 3 ? -INFINITY : FADE_H));
+            special.f = cases[index].f == 1 ? nan_value() : (cases[index].f == 2 ? INFINITY : 1.0f);
+            char name[64];
+            (void)snprintf(name, sizeof(name), "special-%u-%u", path, index);
+            uint8_t *faded = render_tower(smoke, setting, &special, name);
+            const Analysis analysis = analyse(&face, &special, unflagged, behind, faded, false);
+            char what[96];
+            (void)snprintf(what, sizeof(what), "%s (%s)", cases[index].what, path == 1u ? "prepass" : "_fade file");
+            expect_exact(what, &analysis, true);
+            const uint32_t against_unflagged = differing(unflagged, faded);
+            if (cases[index].unchanged) {
+                printf("    against the unflagged frame: %u pixels differ\n", against_unflagged);
+                assert(against_unflagged == 0u && analysis.expected_cut == 0u);
+            } else if (cases[index].f == 2) {
+                const uint32_t against_one = differing(amount_one, faded);
+                printf("    against F 1: %u pixels differ\n", against_one);
+                assert(against_one == 0u && analysis.cut > 1000u);
+            } else {
+                /* (The whole face, below H too: more than the F 1 frame cuts above H.) */
+                printf("    the whole face by 0.8: %u cut\n", analysis.cut);
+                assert(analysis.cut > 9000u);
+            }
+            checks += 1;
+            free(faded);
+        }
+        free(amount_one);
+    }
+    free(unflagged);
+    free(behind);
+}
+
+/* ------------------------------------------------------------------------------------------------- jitter, views */
+
+static uint8_t *present_frames(SmokeWindow *smoke, const Scene *scene, uint32_t frames);
+
+/* Window frames under FSR 3 at the render size (the window's): two windows, the tower unflagged and faded, present the
+   same frames (the same jitter, frame by frame); each frame's render-size scene colour is read back after it. Two
+   frames of different jitter (the unflagged frames differ: the scene moved) cut the same render pixels where the face
+   covers them in both and s is constant (above H + B: F (1 - A) everywhere), and those are the C copy's, the pattern
+   on the render target's pixels. The prepass path's frames are the _fade file's, to the byte. */
+static void check_jitter(BTBHGPUDevice *device) {
+    puts("two jitters under FSR 3 (the render-size scene colour):");
+    const Setting *setting = &settings[0];
+    static Face face;
+    const Camera camera = main_camera();
+    face_of(&camera, 0.0f, &face);
+    enum { FRAMES = 4 };
+    uint8_t *colours[3][FRAMES];
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        static Scene scene;
+        SmokeWindow smoke = open_window(device);
+        Tower tower = tower_default();
+        tower.faded = which != 0u;
+        tower.prepass = which == 2u;
+        build(&scene, &smoke, setting, &tower);
+        scene.post.upscale_mode = (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3;
+        scene.post.temporal_camera_near = CAMERA_NEAR;
+        scene.post.temporal_camera_far = CAMERA_FAR;
+        scene.post.temporal_vertical_fov = (float)CAMERA_FOV;
+        scene.post.temporal_frame_seconds = 1.0f / 60.0f;
+        scene.post.temporal_meters_per_unit = 1.0f;
+        scene.post.temporal_reactive_scale = 0.3f;
+        for (uint32_t frame = 0u; frame < FRAMES; ++frame) {
+            free(present_frames(&smoke, &scene, 1u));
+            SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+            SDL_GPUTexture *texture = btbh_gpu_window_scene_color_texture(smoke.window, &format);
+            assert(texture != NULL);
+            const uint32_t texel_size = SDL_GPUTextureFormatTexelBlockSize(format);
+            assert(texel_size == 8u);
+            colours[which][frame] = read_raw(smoke.window, texture, SIZE, SIZE, texel_size);
+        }
+        close_window(&smoke);
+    }
+    /* (Equal texels: 8 bytes each.) */
+#define SAME_TEXEL(a, b, index) (memcmp(&(a)[(size_t)(index) * 8u], &(b)[(size_t)(index) * 8u], 8u) == 0)
+    uint32_t moved = 0u;
+    uint32_t paths = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        moved += SAME_TEXEL(colours[0][2], colours[0][3], index) ? 0u : 1u;
+        for (uint32_t frame = 0u; frame < FRAMES; ++frame) {
+            paths += SAME_TEXEL(colours[1][frame], colours[2][frame], index) ? 0u : 1u;
+        }
+    }
+    uint32_t compared = 0u;
+    uint32_t apart = 0u;
+    uint32_t off_pattern = 0u;
+    uint32_t cut = 0u;
+    for (uint32_t py = 1u; py + 1u < SIZE; ++py) {
+        for (uint32_t px = 1u; px + 1u < SIZE; ++px) {
+            /* Well inside the face in both frames (the jitter moves it by under a pixel) and above H + B. */
+            bool inside = true;
+            for (int dy = -1; dy <= 1 && inside; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const uint32_t near_index = (uint32_t)((int)py + dy) * SIZE + (uint32_t)((int)px + dx);
+                    if (face.kind[near_index] != PIXEL_INSIDE ||
+                        face.y[near_index] < FADE_H + FADE_B + 0.1f) {
+                        inside = false;
+                        break;
+                    }
+                }
+            }
+            if (!inside) {
+                continue;
+            }
+            const uint32_t index = py * SIZE + px;
+            const bool cut2 = !SAME_TEXEL(colours[0][2], colours[1][2], index);
+            const bool cut3 = !SAME_TEXEL(colours[0][3], colours[1][3], index);
+            compared += 1u;
+            apart += cut2 != cut3 ? 1u : 0u;
+            cut += cut2 ? 1u : 0u;
+            const bool expected = btbh_gpu_height_fade_cut(px, py, 100.0f, FADE_H, 1.0f, FADE_B, FADE_A, 0u);
+            off_pattern += (cut2 != expected ? 1u : 0u) + (cut3 != expected ? 1u : 0u);
+        }
+    }
+#undef SAME_TEXEL
+    printf("  the unflagged frames 2 and 3: %u render pixels moved; above H + B, %u pixels well inside the face in "
+        "both, %u cut in frame 2, %u cut in one frame and not the other, %u off the C copy's pattern; the prepass "
+        "path's frames against the _fade file's: %u texels differ\n", moved, compared, cut, apart, off_pattern, paths);
+    assert(moved > 100u && compared > 2000u && cut > compared / 2u);
+    assert(apart == 0u && off_pattern == 0u && paths == 0u);
+    checks += 1;
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        for (uint32_t frame = 0u; frame < FRAMES; ++frame) {
+            free(colours[which][frame]);
+        }
+    }
+}
+
+/* Two scene views split down the middle (btbh_gpu_window_scene_present_views), each with the main camera: the faded
+   tower (across the split) cuts the C copy's pixels in each half, the pattern continuous across the line, through both
+   paths alike, and the same pixels as one view (present_views with one view) cuts. (The split frames aren't the
+   one-view frames to the byte, unflagged too: a few dozen pixels, the views' own.) */
+static uint8_t *present_split(SmokeWindow *smoke, const Scene *scene, uint32_t view_count) {
+    BTBHGPUSceneView views[2];
+    memset(views, 0, sizeof(views));
+    for (uint32_t index = 0u; index < view_count; ++index) {
+        memcpy(views[index].view_projection, scene->camera.view_projection, sizeof(views[index].view_projection));
+        memcpy(views[index].right, scene->camera.right, sizeof(views[index].right));
+        memcpy(views[index].up, scene->camera.up, sizeof(views[index].up));
+        memcpy(views[index].position, scene->camera.position, sizeof(views[index].position));
+        if (view_count == 2u) {
+            const float right_half[3] = { 1.0f, 0.0f, -0.5f * (float)SIZE };
+            const float left_half[3] = { -1.0f, 0.0f, 0.5f * (float)SIZE };
+            memcpy(views[index].clip, index == 0u ? right_half : left_half, sizeof(views[index].clip));
+        }
+    }
+    BTBHGPUSceneViewReport view_reports[2];
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_present_views(smoke->window,
+        shaders.paths[0], shaders.paths[1], shaders.paths[2], shaders.paths[3], shaders.paths[4], shaders.paths[5],
+        shaders.paths[6], shaders.paths[7], shaders.paths[8], shaders.paths[9], shaders.paths[10], SMOKE_SHADER_FORMAT,
+        SIZE, SIZE, views, view_count, &scene->lighting, &scene->post, &scene->instances[0][0], scene->instance_count,
+        scene->instance_count, scene->batches, NULL, NULL, scene->batch_count, 20u, 30u, 60u, 255u, view_reports,
+        &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "present_views: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    BTBHGPUTextureReport copied;
+    memset(&copied, 0, sizeof(copied));
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+    return read_texture(smoke->window, smoke->frame);
+}
+
+static void check_views(BTBHGPUDevice *device) {
+    puts("scene views (present_views, two views split down the middle):");
+    const Setting *setting = &settings[0];
+    static Face face;
+    const Camera camera = main_camera();
+    face_of(&camera, 0.0f, &face);
+    SmokeWindow smoke = open_window(device);
+    static Scene scene;
+    uint8_t *frames[3][2];
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        Tower tower = tower_default();
+        tower.faded = which != 0u;
+        tower.prepass = which == 2u;
+        build(&scene, &smoke, setting, &tower);
+        for (uint32_t views = 0u; views < 2u; ++views) {
+            frames[which][views] = present_split(&smoke, &scene, views + 1u);
+            char name[64];
+            (void)snprintf(name, sizeof(name), "views-%u-%u", which, views + 1u);
+            dump(name, frames[which][views]);
+        }
+    }
+    close_window(&smoke);
+    Tower tower = tower_default();
+    tower.faded = true;
+    for (uint32_t path = 0u; path < 2u; ++path) {
+        const Analysis analysis = analyse(&face, &tower, frames[0][1], frames[0][1], frames[1u + path][1], false);
+        char what[96];
+        (void)snprintf(what, sizeof(what), "two views (%s)", path == 1u ? "prepass" : "_fade file");
+        expect_exact(what, &analysis, false);
+    }
+    uint32_t left = 0u;
+    uint32_t right = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        if (!same_pixel(frames[0][1], frames[1][1], index)) {
+            if (index % SIZE < SIZE / 2u) {
+                left += 1u;
+            } else {
+                right += 1u;
+            }
+        }
+    }
+    const uint32_t paths = differing(frames[1][1], frames[2][1]);
+    uint32_t cut_apart = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        const bool cut_one = !same_pixel(frames[0][0], frames[1][0], index);
+        const bool cut_two = !same_pixel(frames[0][1], frames[1][1], index);
+        cut_apart += cut_one != cut_two ? 1u : 0u;
+    }
+    printf("  cut in the left view %u, in the right %u; the prepass path against the _fade file's: %u; pixels cut in "
+        "the split frame and not in one view's or the other way: %u (the split frames against one view's, unflagged: "
+        "%u)\n", left, right, paths, cut_apart, differing(frames[0][0], frames[0][1]));
+    assert(left > 1000u && right > 1000u && paths == 0u && cut_apart == 0u);
+    checks += 1;
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        free(frames[which][0]);
+        free(frames[which][1]);
+    }
 }
 
 /* Under FSR 3 (window frames), =temporal turns the pattern a place a frame: its frames differ from the stable ones,
@@ -1984,6 +2305,7 @@ int main(void) {
     SmokeWindow smoke = open_window(device);
     check_shape(&smoke);
     check_switches(&smoke);
+    check_special(&smoke);
     check_refusals(&smoke);
     check_runs(&smoke);
     smoke_check_runs_verify(smoke.window, "btbh_gpu_height_fade_smoke", runs_verify);
@@ -1991,6 +2313,8 @@ int main(void) {
     check_settings(device);
     check_controls(device);
     check_temporal(device);
+    check_jitter(device);
+    check_views(device);
     check_prewarm(device);
     check_missing(device);
     btbh_gpu_device_destroy(device);

@@ -301,10 +301,11 @@ static char *read_text(const char *path)
 }
 
 /* RFC 0028 (0.31.0): the height fade's fifteen scene files read nothing new: each one's reflection (samplers, blocks,
-   inputs, outputs) is its sibling's to the byte. The prepass's production_prepass_fade.frag has no sampler and one block,
-   reads the scene vertex shaders' world position and custom floats at locations 2 and 5 (TEXCOORD2, TEXCOORD5), writes
-   no colour, and its MSL takes the block at buffer 0 and those inputs at user(locn2) and user(locn5), no texture. 1 when
-   they do. */
+   inputs, outputs) is its sibling's to the byte, and each takes the custom floats flat (its MSL's user(locn5) flat;
+   the sibling's interpolated, as before). The prepass's production_prepass_fade.frag has no sampler and one block,
+   reads the scene vertex shaders' world position and custom floats at locations 2 and 5 (TEXCOORD2, TEXCOORD5; the
+   custom floats flat), writes no colour, and its MSL takes the block at buffer 0 and those inputs at user(locn2) and
+   user(locn5), no texture. 1 when they do. */
 static int check_height_fade_files(void)
 {
     static const char *const siblings[15] = {
@@ -332,6 +333,16 @@ static int check_height_fade_files(void)
         if (!same) {
             return 0;
         }
+        char sibling_msl[1024];
+        char fade_msl[1024];
+        (void)snprintf(sibling_msl, sizeof(sibling_msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            siblings[index]);
+        (void)snprintf(fade_msl, sizeof(fade_msl), "%s/%s_fade.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            siblings[index]);
+        if (!require_text(fade_msl, "in_var_TEXCOORD5 [[user(locn5), flat]]") ||
+            !require_text(sibling_msl, "in_var_TEXCOORD5 [[user(locn5)]]")) {
+            return 0;
+        }
     }
     char reflection[1024];
     char msl[1024];
@@ -344,7 +355,7 @@ static int check_height_fade_files(void)
         require_text(reflection, "\"name\": \"in.var.TEXCOORD5\", \"type\": \"float4\", \"location\": 5") &&
         require_text(reflection, "\"outputs\": []") &&
         require_text(msl, "[[user(locn2)]]") &&
-        require_text(msl, "[[user(locn5)]]") &&
+        require_text(msl, "[[user(locn5), flat]]") &&
         require_text(msl, "[[buffer(0)]]") &&
         forbid_text(msl, "[[buffer(1)]]") &&
         forbid_text(msl, "[[texture(");

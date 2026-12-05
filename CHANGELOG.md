@@ -30,8 +30,15 @@ their own motion and custom floats, `alpha_cutoff` has no height. v2 cuts its st
     pattern on the render target's pixels (`btbh_surface_coverage_visible`, 1 - s its coverage): a share s of each
     4 x 4 block, to the nearest 1/16, the same pixels every frame (v2's A 0.2 at F 1 cuts 13 of 16: 0.1875 shows). Below
     H, and wherever s is 0, the batch draws as without the bit, depth included. A NaN H or F cuts nothing (tested on the
-    bits, for Metal's fast math). A cut fragment leaves no colour, depth, motion or G-buffer value: SSAO, HBAO, SSR, the
-    distance pass, the volumes, the fog, the cascades' screen passes, FSR 3 and the phone TAAU see what is behind it.
+    bits, for Metal's fast math); H +infinity nothing, -infinity the whole instance by F (1 - A); F +infinity is F 1. A
+    cut fragment leaves no colour, depth, motion or G-buffer value: SSAO, HBAO, SSR, the distance pass, the volumes, the
+    fog, the cascades' screen passes, FSR 3 and the phone TAAU see what is behind it.
+  - **The custom floats are taken flat** (the same at every vertex, as an FX card's) by `production_prepass_fade.frag`
+    and the `_fade` files: H and F reach the cut as set, an infinity as it is (interpolated, it arrived as a NaN), a
+    finite H without a ULP's wobble. The vertex shaders are unchanged. Side effect: in the `_fade` files custom x and w
+    (the light factor, GLITTER, a world detail's seed) are flat too, where the other scene files interpolate them, so a
+    faded batch drawn without the prepass may differ by a ULP there (a byte at most) from its unfaded twin and from the
+    prepassed path (none in the smoke, whose towers' x and w are 0).
   - **Two paths, picked per batch and frame.** With `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS` and the prepass running,
     the prepass cuts (`production_prepass_fade.frag`, beside the fast shadow fragment shader, in its place) and the
     opaque pass draws the batch at `EQUAL` without depth writes, with the scene files as they are: a kept pixel's depth
@@ -113,8 +120,9 @@ benches") are left to run. Memory: 14 KiB of pointers with the first faded batch
 #### Checks
 On this PC (Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **85 of 85** (0.30.0's 81, and the CPU test, the smoke,
 its `_runs_verify` and `_cost_log` runs), 146 shaders with SPIR-V and MSL, the public headers C11 and C++17; `swift
-build` complete (0 warnings). The smoke (121 checks, the same under `BTBH_GPU_SCENE_RUNS=verify`, 12 run draws checked,
-0 mismatches): a tower 2 x 8 x 1 with H 3, B 1, A 0.2, F 1 before a red box, its 12,046 inside face pixels at 256 x 256:
+build` complete (0 warnings). The smoke (146 checks after review 1, below; the same under `BTBH_GPU_SCENE_RUNS=verify`,
+12 run draws checked, 0 mismatches): a tower 2 x 8 x 1 with H 3, B 1, A 0.2, F 1 before a red box, its 12,046 inside
+face pixels at 256 x 256:
 - the cut set the C copy's to the pixel (5,882 cut, 0 wrong, 0 within 1e-5 of a step, none off the face or below H),
   every cut pixel what lies behind to the byte, every other pixel the unflagged frame's (the face below H, the ground,
   the tower's 1,860 shadowed ground pixels), both paths, the two paths' frames the same to the byte;
@@ -137,9 +145,30 @@ build` complete (0 warnings). The smoke (121 checks, the same under `BTBH_GPU_SC
   bit 2 the unfaded frame makes 2); bit 3 refused;
 - a shader folder without the 48 fade files: the faded render fails naming `production_model_2d_shadows_fade.frag`,
   the prepassed one `production_prepass_fade.frag`; an unflagged frame 0 px from the full folder's;
-- the cost log: `fade_draws=1` last on the four faded frames' lines, none on the two others.
+- the cost log: `fade_draws=1` last on the four faded frames' lines, none on the two others;
+- (review 1) NaN and the infinities, both paths: H NaN, F NaN and H +infinity the unflagged frame to the byte; H
+  -infinity the whole face by 0.8 (9,782 cut, the C copy's); F +infinity the F 1 frame to the byte;
+- (review 1) a prepassed faded tower under `BTBH_GPU_SCENE_PREPASS=0` (the `_fade` file) the prepass path's frame to
+  the byte;
+- (review 1) two jitters under FSR 3 (window frames at the render size, its render-size scene colour read back): two
+  frames whose unflagged pictures differ in 25,705 pixels cut the same render pixels where the face covers them in both
+  above H + B (6,092 compared, 4,943 cut, 0 apart, 0 off the C copy's pattern), the prepass path's frames the `_fade`
+  file's;
+- (review 1) two views split down the middle (`present_views`, the main camera each): each half cuts the C copy's
+  pixels (3,001 and 2,989 cut, the tower across the line), the two paths alike, the same cut set as one view's.
 The CPU test: a block cuts round(16 s) over 1,601 shares; 22 refusals, 6 allowed materials. Not run here: the Mac
 (`check.sh`, the sixteen metallibs, the smoke on Metal), Linux, a Steam Deck, the phone, v2 itself.
+
+- **Review 1** (an independent review: one important finding, two minor, all fixed):
+  - **H and F arrived interpolated.** The custom floats reached the fade as a smooth varying: a per-vertex infinity
+    arrived as a NaN (measured on this RTX 3070 Ti), so H -infinity and F +infinity cut nothing, and a finite H could
+    wobble by a ULP. `production_prepass_fade.frag` and the `_fade` files now take them flat (`nointerpolation` on the
+    fragment input only, as RFC 0026's FX card does); the 130 existing shaders' 393 outputs are still 0.30.0's to the
+    byte, and the fifteen `_fade` files' reflection still their siblings' (their MSL: `user(locn5), flat`). The
+    smoke's two paths still agree to the byte everywhere.
+  - **No GPU test for NaN and the infinities:** added (above), both paths.
+  - **Three tests the RFC promised:** a prepassed faded batch under `BTBH_GPU_SCENE_PREPASS=0`, two jitters under FSR
+    3, split views: added (above).
 
 #### Known
 - **`EQUAL`'s corners** (prepassed only): a platform whose prepass and opaque pass don't compute the same depth leaves
@@ -152,7 +181,8 @@ The CPU test: a block cuts round(16 s) over 1,601 shares; 22 refusals, 6 allowed
 - **On the phone (not prepassed, lean)** a cut fragment costs its shading up to the discard and what shows behind it:
   keep F on the instances in the way.
 - **Not in the smoke:** `world_curvature` (the cut is at the unbent y by construction: the fragment shaders take the
-  unbent world position) and `BTBH_DEBUG_PREPASS`'s finders against a faded batch.
+  unbent world position) and `BTBH_DEBUG_PREPASS`'s finders against a faded batch. The split frames aren't the
+  one-view frames to the byte (32 px, unflagged too: the views' own); their cut sets are the same.
 
 #### For the Mac (only it can check)
 - **The sixteen metallibs** (`tools/check.sh` asks for them on Darwin): their MSL is generated and read here (the
@@ -162,8 +192,10 @@ The CPU test: a block cuts round(16 s) over 1,601 shares; 22 refusals, 6 allowed
   until RFC 0016's gate). The prepassed path's `EQUAL` needs the prepass and the opaque pass to compute the same depth
   (RFC 0016's invariance, an open gate on Metal): if the smoke finds the two paths' frames apart, or kept pixels
   missing on the prepassed path, that is the hole RFC 0028 "Two paths" describes, and v2's Metal frames should stay on
-  the `_fade` path (no `DEPTH_PREPASS` there, as today). The NaN tests run under fast math; H at plus and minus
-  infinity under fast math is in the CPU test only.
+  the `_fade` path (no `DEPTH_PREPASS` there, as today). The smoke's NaN and infinity instances (H NaN, F NaN, H plus
+  and minus infinity, F +infinity, both paths) run under Metal's fast math there: the shader tests NaN on the bits, and
+  `saturate` of an infinity is what fast math may change. The `[[flat]]` custom floats on the fragment side only (the
+  FX card's form) are Metal's first such scene files.
 - **The Swift suite on the Mac.**
 
 #### Be The Bullet Hell v2: to adopt it (ADOPT)
