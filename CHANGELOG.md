@@ -6,6 +6,176 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.30.0: pose layers (RFC 0027)
+
+On `feature/0.30.0-pose-layers` (from master `0ff9583b`, v0.28.0, and RFC 0027's draft, `9066428e`), for Be The Bullet
+Hell v2's owner ("when we dig and move, the legs mostly stand still"): masks by node on a pose and a layer over the
+base, so a kaiju's legs walk while its body digs. Additive: five skeleton queries and one made public, two pose calls, a
+capacity and a `HAS_` macro. No struct changed, no shader, nothing on the GPU; a pose that names no mask blends to the
+bit as 0.28.0 (proofs below).
+
+Why: v2's `KaijuAnimator` eases five channels (moving, three digs, hurt) and blends their clips with
+`btbh_gpu_animation_pose_set_samples`, whose weights are normalised over the whole skeleton. While a kaiju digs, the dig
+goes to 1 and the gait to 0 even when it moves: the legs play the dig clip, whose feet are planted.
+
+#### Added
+- **`BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY`** (8): a pose keeps masks 1 to 7; mask 0 is every node at 1 and can't be
+  set.
+- **`btbh_gpu_animation_pose_set_mask(pose, mask_id, node_weights, node_count)`:** a weight in [0, 1] for each of the
+  library's nodes (by the glTF's node index; `node_count` the library's), copied onto the pose. `NULL` weights clear the
+  mask. Refused (0, the mask as it was): a `NULL` pose, id 0 or 8 and up, another count than the library's, a weight
+  that isn't finite or lies outside [0, 1].
+- **`btbh_gpu_animation_pose_set_layered_samples(pose, indices, times, weights, mask_ids, sample_count)`:**
+  `set_samples` with a mask id a sample (`NULL` ids: every sample on mask 0). Refuses what `set_samples` refuses, and an
+  id of 8 or more or one the pose has no mask for; a refused call leaves the samples as they were.
+- **The blend at node n** (RFC 0027's "The blend at a node"):
+  - **the base:** mask 0's samples, each by its weight over theirs, blended as today; with none, or their weights
+    summing to 0, every sample by its weight over all of them (the whole list, the masks ignored: no node falls back to
+    its rest pose). **The base never fades:** normalised among its own samples, it poses the whole body at full
+    strength at any weight above 0, and jumps to that fallback in the step its sum reaches 0 (or its last sample is
+    dropped). A host keeps the base's weights summing above 0 while a layer plays; the fallback is for a host that sends
+    only masked samples. (Measured on the rig: `[Walk w on mask 0, Dig 0.6 on the upper mask]` with `w` eased from 1
+    to 0 is flat to the bit, then the step into `w = 0` moves the palette by 2.38.) ADOPT 4 gives v2 a composition
+    that keeps it;
+  - **the layer:** each masked sample weighs `w * mask[n]` there, `L` their sum; the layer blends them by
+    `w * mask[n] / L`, in the samples' order and as the base blends (translations and scales summed, the rotation by
+    the running shortest slerp);
+  - **the node** moves from the base toward the layer by `min(1, L)`: translations and scales linearly, the rotation by
+    `btbh_gpu_animation_slerp_shortest`. Where `L` is 0 it keeps the base's bits; where `L` is 1 or more it takes the
+    layer's transform outright (not a slerp at 1).
+  - So a masked sample's weight is a strength, not a share: a dig at 0.4 on the upper mask moves the upper body 0.4 of
+    the way from the gait to the dig, and fades out with v2's ease. The animated nodes a skin reads are the base's
+    samples' at every node and a masked sample's where the layer reaches (`L` above 0), so a node the layer doesn't
+    reach is the base's, its mark included. (A mark matters only at a node with a matrix that a clip animates, which
+    glTF forbids; `animation-samplers.gltf`'s arm is one.)
+    One sample poses as its clip whatever its mask, under its library's, clip's and time's palette key, as before.
+- **The skeleton queries:** `btbh_gpu_animation_library_node_count`, `_node_name` (the glTF's, `NULL` without one),
+  `_node_parent` (-1 for a root), `_skin_count`, `_skin_joint_count` (internal until now, its definition unchanged) and
+  `_skin_joint_node` (-1 past the counts). A `NULL` library gives 0, `NULL` or -1. Node indices are the file's, so the
+  same in the model loaded from it.
+- **`BTBH_GPU_HAS_ANIMATION_POSE_LAYERS`.**
+- **Tests:** `btbh_gpu_animation_layers_test` (CPU; ctest, so in `check.ps1` and `check.sh`) and its fixture
+  `Tests/Fixtures/layered-rig.gltf` (12.5 KB: a root, a pelvis with two legs of two joints, a spine and chest with two
+  arms and a head, one triangle a joint; Walk and Dig rotate every joint by 35 to 90 degrees about other axes and move
+  the root, the pelvis, the chest's and head's scales; Wave moves two joints; the skin's joints in another order than
+  the nodes; the mesh node unnamed), written by `Tests/Fixtures/layered-rig.py`; and
+  `Tests/Fixtures/layered-rig-negated-dig.gltf`, the same rig with each of Dig's rotation keys written as `-q`
+  (`layered-rig.py --negate-dig`), so Walk and Dig's rotations meet at a dot product below 0 and the blends take the
+  shortest slerp's flip.
+
+#### Changed
+- **`btbh_gpu_animation_pose_set_samples`** is `set_layered_samples` with `NULL` ids: the same checks, the same arrays
+  kept. **`btbh_gpu_animation_pose_sample_skin`** runs the layered blend only for a pose with a masked sample and two or
+  more samples; every other pose runs 0.28.0's `btbh_gpu_animation_library_sample_skin_blended`, unchanged.
+- **The pose's serial** (its blends' key in the kept palettes) also moves when its samples' mask ids change, and when a
+  mask its samples name changes its bits or is cleared. It stays when a mask is set to the same bits, when a mask no
+  sample names changes, and between `NULL` ids and every id 0 (one blend).
+- `btbh_gpu_animation_pose_destroy` frees the masks. `btbh_gpu_animation_library_skin_joint_count` left
+  `btbh_gpu_internal.h` for the public header. Internal, for the tests:
+  `btbh_gpu_animation_pose_sample_local_transforms` (a pose's blended local transforms, through the layered code).
+
+#### Decisions where the RFC left room
+- **A cleared mask that the samples still name** is 0 at every node: its samples leave the layer (they stay in a base
+  of the whole list). Clearing it moves the serial when they name it, since the palette changes.
+- **Every id 0 is kept as no ids,** so such a pose is `set_samples`'s to the bit, its serial included.
+- **`set_mask` with `NULL` weights** doesn't read `node_count`; clearing an unset mask returns 1 and changes nothing. A
+  count of 0 is refused (no library without nodes has a skin).
+- **"The same bits"** is compared on the bits: -0 for +0 is a change and moves the serial.
+
+#### Identity
+- **Code:** a pose without a masked sample, or of one sample, runs 0.28.0's blend unchanged (above); the layered path
+  is a function of its own.
+- **The CPU test:** `set_samples`, `set_layered_samples` with `NULL` ids and with every id 0, and the last again after
+  setting masks 1 to 7 that no sample names: 384 palettes bit for bit for blends of one to eight samples (a weight of 0
+  among them) on the seven fixtures with clips, the same keys, the serial still; a pose of one sample is the library's
+  palette. Those poses name no mask, so they run the plain blend: they pin the calls' routing.
+- **Each palette compared is made:** every call in a comparison returns 1. `animation-samplers.gltf` refuses three of
+  its eight clips and two of its four skins, so its blends use only the five clips and two skins it samples; the
+  refusals are checked apart: 36 refused calls, set_samples, `NULL` ids, every id 0, no base and a base with a sample on
+  a mask of 0 (both ways round) refusing alike, for a refused clip on every skin and for each refused skin.
+- **Through the layered code** (a masked sample in a blend of two or more), with a mask of 0 at every node: every sample
+  on it (no base, so the whole list; two to eight samples) is `set_samples`'s palette of the list, and one to eight
+  samples on mask 0 with one more on it (in the middle of the list) is `set_samples`'s palette of the one to eight: 120
+  palettes bit for bit on the seven fixtures. On the rig, a mask of 0 everywhere under a dig is the gait's palette to
+  the bit, and the joints below the upper mask's seam (the node and its ancestors at 0) are the base's to the bit. On
+  `animation-samplers.gltf`, a sample on mask 0 with the "step" clip on a mask of 0 is the first's palette to the bit
+  though only "step" animates the arm, a node with a matrix (the mark rule above); with the mask at 1 on the arm, it
+  differs.
+- The renderer's 20-run identity check draws no layered pose; nothing it draws changes.
+
+#### Cost
+CPU only, in the palette sampling a present does once a skin each time a blended pose's serial moves: a layered blend
+samples each clip once (as today), adds a pass over the nodes for the layer's samples, one for `L`, and a slerp at each
+node where `0 < L < 1`; the layer's samples are summed only where `L` is above 0. Its scratch holds 12 floats a node
+more (65 instead of 53). The CPU test's record on this desktop (layered-rig, 12 nodes, four samples, the palette of 11
+joints, best of 10 rounds of 4,000, the two interleaved): plain 1.79 to 1.88 us, layered (two on mask 0, two on the
+upper mask) 1.63 us over three runs. Layered is a little faster here because the upper mask reaches 5 of the 12 nodes,
+so its two samples are summed at 5 nodes, not 12; a mask over most of a body costs the passes and slerps above. For a
+kaiju of about 150 joints that is microseconds a frame.
+
+#### Checks
+On this branch (Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **80 of 80** (0.28.0's 79 and the CPU test), 127
+shaders with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`; `swift build` complete (0 warnings).
+The CPU test, **12,391 checks**:
+- identity, plain and through the layered code (above);
+- the rules: a mask of 1 at strength 1 is the layer's transform to the bit, a mask of 0 the base's; strength 0.5 at
+  every node gives translations and scales `base + (layer - base) * 0.5` and rotations
+  `slerp_shortest(base, layer, 0.5)` to the bit, every animated node through the slerp's sine branch; the upper mask's
+  seam the same at the spine;
+- the dig's weight eased from 1 to 0 in 256 steps: the largest palette step 0.0128 of a range 1.92, at 0 the base's
+  bits, at 1e-6 within 2.4e-6 of the base and not its bits;
+- the cap: strength 1.5 is the layer outright, 0.75 at the seam; two masked samples summing to 1.5 are their own blend's
+  palette to the bit;
+- no base: the whole list's blend, its bits where the mask is 0, no node at rest; the same with mask 0's weight at 0;
+  one masked sample is the library's palette and key;
+- the base rule: `[Walk w on mask 0, Dig 0.6 on the upper mask]` with `w` eased from 1 to 0 in 256 steps is flat to the
+  bit, then the step into `w = 0` moves the palette by 2.38 (to the whole list's blend: its bits below the seam, within
+  1e-5 above it), and 2.38 too with the walk dropped; ADOPT 4's composition with every channel eased linearly through
+  nine states, 256 steps each (the gait channel to 0 while digging and moving among them): the largest palette step
+  0.0220, under the bound of the dig's own ease, 4 x 1.92 / 256 = 0.0300;
+- the hemisphere: `layered-rig-negated-dig.gltf`'s Dig at 0.7 is the first rig's with every rotation negated (by value;
+  a 0's sign may differ) and meets Walk at a dot product below 0 at every animated node, where the first rig's is above
+  0. Its palettes are the first rig's to the bit: the plain blend of the two, the dig over the gait on the upper and the
+  half masks at strengths 1e-6, 0.25, 0.5, 0.999, 1 and 1.5, and three masked samples with no base (the dig in the
+  middle, then first);
+- 36 refused calls, each leaving the samples or the mask as they were (the palette and the serial the same, the old
+  bits set again moving nothing);
+- the serial stays for the same samples, the same mask bits, an unnamed mask set or cleared; it moves for a named mask's
+  bits (-0 for +0 too), the ids, `NULL` ids after masked ones, clearing a named mask and setting it back;
+- the queries against cgltf's reading of the seven fixtures (names, parents, skins, joints, past the counts) and the
+  rig's own.
+
+clang 19.1.5 (Swift 6.2.3's) with `-Wall -Wextra -Wpedantic -Werror`: `btbh_gpu_model.c` and the test clean, the
+public header as C++17 clean. Not run here: the Mac (`check.sh`, Metal), the phone, v2.
+
+#### v2: to adopt it (ADOPT)
+1. **Pin and bindings:** `renderer.pin` to the release; regenerate for `btbh_gpu_animation_pose_set_mask`,
+   `btbh_gpu_animation_pose_set_layered_samples`, the six skeleton queries, `BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY` and
+   `BTBH_GPU_HAS_ANIMATION_POSE_LAYERS`. No struct changed, no shader.
+2. **The upper mask** (`v2-platform/src/gpu.rs`, once a pose after `Gpu::own_pose`): from the skeleton queries
+   (`node_count`, `node_parent`, `node_name`), 1 from the chest up (arms, head, jaw), 0 on the pelvis and legs, 0.5 on
+   one or two joints at the seam (the lower spine); names for odd rigs (the centipede, the crab). Map skin joints to
+   nodes with `skin_joint_node`. `set_mask(pose, 1, weights, node_count)`; a legs mask isn't needed (the base is the
+   whole body).
+3. **`Animations::blend`** (`v2-platform/src/gpu.rs`): take a mask id a sample and call `set_layered_samples`; with
+   none, keep `set_samples` (the same palettes either way).
+4. **`KaijuAnimator`** (`v2-render/src/bodies.rs`): with the eased channels `w0` (the gait), `d_i` (the digs, `d` their
+   sum), `h` (the hurt) and moving `m`, send
+   - **on mask 0 (the base):** the gait clips at `w0 + (d + h) * m`, each dig at `d_i * (1 - m)`, the hurt at
+     `h * (1 - m)`;
+   - **on the upper mask (the layer):** each dig at `d_i * m`, the hurt at `h * m`, not renormalised against the gait
+     (a weight is the upper body's strength toward that clip; strengths summing past 1 are capped).
+
+   Moving, the legs walk and the upper body digs at the dig's strength; standing, the dig plays on the whole body as
+   today; `m` crosses between the two. **Keep the base's weights summing above 0 while a layer plays:** the base is
+   normalised among its own samples, so it never fades, and a base whose sum reaches 0 (or whose last sample is
+   dropped) jumps to the whole-list fallback in one step. This composition's base sums to `w0 + d + h`, so it never
+   empties, even with the gait channel at 0 while a dig plays. The fallback is for a host that sends only masked
+   samples.
+5. **Check:** the kaiju and the army with the masks off, and with the masks set but every sample on mask 0: the same
+   captures as before. Then the owner's case: a kaiju digging while it moves walks with its legs, and the dig eases in
+   and out over `BLEND_TAU` with no snap.
+
 ### 0.30.0: glTF flat normals for a primitive without NORMAL
 
 On `feature/0.30.0-gltf-flat-normals` (from master `0ff9583b`, v0.28.0; not on 0.29.0's candidate). glTF 2.0 (3.7.2.1,

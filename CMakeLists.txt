@@ -1257,6 +1257,39 @@ if(BTBH_BUILD_GPU_SPIKE)
             COMMAND btbh_gpu_animation_sampler_test
         )
 
+        # Pose layers (0.30.0, RFC 0027): masks by node and a layer over the base, the identity of unmasked blends to
+        # the bit, the refusals, the serial and the skeleton queries against cgltf's reading.
+        add_executable(btbh_gpu_animation_layers_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_animation_layers_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_animation_layers_test
+            PRIVATE
+                "${BTBH_RENDERER_ROOT}/src/gpu"
+                "${BTBH_RENDERER_ROOT}/external/raylib/src/external"
+        )
+        target_compile_definitions(
+            btbh_gpu_animation_layers_test
+            PRIVATE
+                BTBH_GPU_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_animation_layers_test
+            PRIVATE btbh_gpu SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_animation_layers_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_animation_layers_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+            target_link_libraries(btbh_gpu_animation_layers_test PRIVATE m)
+        endif()
+        add_test(
+            NAME btbh_gpu_animation_layers
+            COMMAND btbh_gpu_animation_layers_test
+        )
+
         add_executable(btbh_gpu_model_orm_test
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_model_orm_test.c"
         )

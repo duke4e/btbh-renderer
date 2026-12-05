@@ -282,10 +282,17 @@ struct BTBHGPUAnimationPose {
     uint32_t *animation_indices;
     float *animation_times;
     float *animation_weights;
+    /* Since 0.30.0 (RFC 0027): each sample's mask id, NULL when every sample is on mask 0 (set_samples, or
+       set_layered_samples with NULL ids or every id 0), which blends as before 0.30.0. */
+    uint32_t *mask_ids;
     uint32_t sample_count;
     /* A blend's (more than one sample) key for the palettes kept across presents: a new serial whenever its samples
-       change. A pose of one sample is kept under its library's, clip's and time's key instead. */
+       (their mask ids included) change, or a mask they name changes its bits. A pose of one sample is kept under its
+       library's, clip's and time's key instead. */
     uint64_t serial;
+    /* Since 0.30.0: the masks by id (btbh_gpu_animation_pose_set_mask), the library's node count of weights each,
+       NULL when unset; masks[0] is never set (mask 0 is every node at 1). */
+    float *masks[BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY];
 };
 
 static void btbh_gpu_model_error(
@@ -4855,6 +4862,102 @@ uint32_t btbh_gpu_animation_library_skin_joint_count(
     return (uint32_t)library->data->skins[skin_index].joints_count;
 }
 
+/* The skeleton queries (since 0.30.0, RFC 0027): the glTF's own nodes and skins, by its indices. */
+uint32_t btbh_gpu_animation_library_node_count(
+    const BTBHGPUAnimationLibrary *library
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        library->data->nodes_count > UINT32_MAX
+    ) {
+        return 0u;
+    }
+    return (uint32_t)library->data->nodes_count;
+}
+
+const char *btbh_gpu_animation_library_node_name(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t node_index
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        node_index >= library->data->nodes_count
+    ) {
+        return NULL;
+    }
+    return library->data->nodes[node_index].name;
+}
+
+/* A node of the library's as an index, or -1 when it isn't one of them (or doesn't fit). */
+static int32_t btbh_gpu_animation_library_node_index(
+    const BTBHGPUAnimationLibrary *library,
+    const cgltf_node *node
+) {
+    if (node == NULL) {
+        return -1;
+    }
+    const ptrdiff_t index = node - library->data->nodes;
+    if (
+        index < 0 ||
+        (cgltf_size)index >= library->data->nodes_count ||
+        index > (ptrdiff_t)INT32_MAX
+    ) {
+        return -1;
+    }
+    return (int32_t)index;
+}
+
+int32_t btbh_gpu_animation_library_node_parent(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t node_index
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        node_index >= library->data->nodes_count
+    ) {
+        return -1;
+    }
+    return btbh_gpu_animation_library_node_index(
+        library,
+        library->data->nodes[node_index].parent
+    );
+}
+
+uint32_t btbh_gpu_animation_library_skin_count(
+    const BTBHGPUAnimationLibrary *library
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        library->data->skins_count > UINT32_MAX
+    ) {
+        return 0u;
+    }
+    return (uint32_t)library->data->skins_count;
+}
+
+int32_t btbh_gpu_animation_library_skin_joint_node(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t skin_index,
+    uint32_t joint_index
+) {
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        skin_index >= library->data->skins_count ||
+        joint_index >= library->data->skins[skin_index].joints_count
+    ) {
+        return -1;
+    }
+    return btbh_gpu_animation_library_node_index(
+        library,
+        library->data->skins[skin_index].joints[joint_index]
+    );
+}
+
 /* The clip's local transforms at `time` into translations, rotations and scales (3, 4 and 3 floats a node), starting
    from the nodes' rest transforms; animated_nodes marks the nodes a channel set. `segments` has a place for each of
    the clip's time slots. */
@@ -5193,6 +5296,364 @@ bool btbh_gpu_animation_library_sample_skin(
     );
 }
 
+/* ------------------------------------------------- Pose layers (since 0.30.0, RFC 0027) */
+
+/* A layered blend's scratch, one block: the clip's segments, then the floats a node (the base's translation, rotation,
+   scale and rotation weight, which become the node's; the layer's the same and its strength there; one sample's
+   translation, rotation and scale; the local and world matrices), then three bytes a node (the blend's animated nodes,
+   one sample's, the world matrices' states). */
+#define BTBH_GPU_ANIMATION_LAYERED_FLOATS_PER_NODE \
+    (BTBH_GPU_ANIMATION_SCRATCH_FLOATS_PER_NODE + 3u + 4u + 3u + 1u + 1u)
+
+typedef struct BTBHGPUAnimationLayeredScratch {
+    uint8_t *block;
+    BTBHGPUAnimationSegment *segments;
+    float *translations;
+    float *rotations;
+    float *scales;
+    float *rotation_weight_sums;
+    float *layer_translations;
+    float *layer_rotations;
+    float *layer_scales;
+    float *layer_rotation_weight_sums;
+    float *strengths;
+    float *sample_translations;
+    float *sample_rotations;
+    float *sample_scales;
+    float *local_matrices;
+    float *world_matrices;
+    uint8_t *animated_nodes;
+    uint8_t *sample_animated_nodes;
+    uint8_t *states;
+} BTBHGPUAnimationLayeredScratch;
+
+static bool btbh_gpu_animation_layered_scratch_create(
+    const BTBHGPUAnimationLibrary *library,
+    BTBHGPUAnimationLayeredScratch *scratch
+) {
+    const size_t node_count = library->data->nodes_count;
+    const size_t node_bytes =
+        BTBH_GPU_ANIMATION_LAYERED_FLOATS_PER_NODE * sizeof(float) + 3u;
+    const size_t segment_bytes =
+        (size_t)library->max_time_slots * sizeof(BTBHGPUAnimationSegment);
+    if (
+        node_count == 0u ||
+        node_count > SIZE_MAX / (sizeof(float) * 16u) ||
+        node_count > (SIZE_MAX - segment_bytes) / node_bytes
+    ) {
+        return false;
+    }
+    uint8_t *block = malloc(segment_bytes + node_count * node_bytes);
+    if (block == NULL) {
+        return false;
+    }
+    scratch->block = block;
+    scratch->segments = (BTBHGPUAnimationSegment *)block;
+    scratch->translations = (float *)(block + segment_bytes);
+    scratch->rotations = scratch->translations + node_count * 3u;
+    scratch->scales = scratch->rotations + node_count * 4u;
+    scratch->rotation_weight_sums = scratch->scales + node_count * 3u;
+    scratch->layer_translations = scratch->rotation_weight_sums + node_count;
+    scratch->layer_rotations = scratch->layer_translations + node_count * 3u;
+    scratch->layer_scales = scratch->layer_rotations + node_count * 4u;
+    scratch->layer_rotation_weight_sums = scratch->layer_scales + node_count * 3u;
+    scratch->strengths = scratch->layer_rotation_weight_sums + node_count;
+    scratch->sample_translations = scratch->strengths + node_count;
+    scratch->sample_rotations = scratch->sample_translations + node_count * 3u;
+    scratch->sample_scales = scratch->sample_rotations + node_count * 4u;
+    scratch->local_matrices = scratch->sample_scales + node_count * 3u;
+    scratch->world_matrices = scratch->local_matrices + node_count * 16u;
+    scratch->animated_nodes = (uint8_t *)(scratch->world_matrices + node_count * 16u);
+    scratch->sample_animated_nodes = scratch->animated_nodes + node_count;
+    scratch->states = scratch->sample_animated_nodes + node_count;
+    /* The sums start at zero: the base's translations, rotations, scales and rotation weights, then the layer's and
+       its strengths, contiguous. */
+    (void)memset(scratch->translations, 0, node_count * 23u * sizeof(float));
+    (void)memset(scratch->animated_nodes, 0, node_count * sizeof(uint8_t));
+    return true;
+}
+
+/* One sample's local transform at `node` into a blend's sums, with the arithmetic and in the order of
+   btbh_gpu_animation_library_sample_skin_blended's: translations and scales summed, the rotation by the running
+   shortest slerp. */
+static void btbh_gpu_animation_blend_add(
+    float *translations,
+    float *rotations,
+    float *scales,
+    float *rotation_weight_sums,
+    const float *sample_translations,
+    const float *sample_rotations,
+    const float *sample_scales,
+    size_t node,
+    float weight
+) {
+    for (uint32_t component = 0u; component < 3u; component += 1u) {
+        translations[node * 3u + component] +=
+            sample_translations[node * 3u + component] * weight;
+        scales[node * 3u + component] +=
+            sample_scales[node * 3u + component] * weight;
+    }
+    if (weight > 0.0f) {
+        float *rotation = &rotations[node * 4u];
+        const float *sample_rotation = &sample_rotations[node * 4u];
+        const float previous_weight = rotation_weight_sums[node];
+        if (previous_weight <= 0.0f) {
+            (void)memcpy(rotation, sample_rotation, sizeof(float) * 4u);
+        } else {
+            btbh_gpu_animation_slerp_shortest(
+                rotation,
+                sample_rotation,
+                weight / (previous_weight + weight),
+                rotation
+            );
+        }
+        rotation_weight_sums[node] = previous_weight + weight;
+    }
+}
+
+/* The layered blend's local transforms into the scratch's translations, rotations and scales (and its animated nodes:
+   the base's samples', and a masked sample's where L is above 0), RFC 0027:
+   1. The base: the samples on mask 0, each by its weight over theirs; with none, or their weights summing to 0, every
+      sample by its weight over all of them (the whole list, the masks ignored).
+   2. The layer: each masked sample s weighs w_s * mask_s[n] at node n, L its sum there; where L is above 0 the layer
+      blends them by w_s * mask_s[n] / L, as the base blends.
+   3. The node: where L is 0 the base's bits; where L is 1 or more the layer's outright; between, the base moved toward
+      the layer by L (translations and scales linearly, the rotation by the shortest slerp).
+   A mask id that is 0 or names a cleared mask (NULL) leaves its sample out of the layer. mask_ids NULL: every sample
+   on mask 0. Checks the samples as sample_skin_blended does. */
+static bool btbh_gpu_animation_blend_layered(
+    const BTBHGPUAnimationLibrary *library,
+    const uint32_t *animation_indices,
+    const float *animation_times,
+    const float *animation_weights,
+    const uint32_t *mask_ids,
+    const float *const *masks,
+    uint32_t sample_count,
+    BTBHGPUAnimationLayeredScratch *scratch
+) {
+    const cgltf_data *data = library->data;
+    const size_t node_count = data->nodes_count;
+    float weight_sum = 0.0f;
+    float base_sum = 0.0f;
+    for (uint32_t sample = 0u; sample < sample_count; sample += 1u) {
+        if (
+            animation_indices[sample] >= data->animations_count ||
+            !isfinite(animation_times[sample]) ||
+            !isfinite(animation_weights[sample]) ||
+            animation_weights[sample] < 0.0f ||
+            (mask_ids != NULL && mask_ids[sample] >= BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY)
+        ) {
+            return false;
+        }
+        weight_sum += animation_weights[sample];
+        if (mask_ids == NULL || mask_ids[sample] == 0u) {
+            base_sum += animation_weights[sample];
+        }
+    }
+    if (!isfinite(weight_sum) || weight_sum <= 0.0f) {
+        return false;
+    }
+    /* Mask 0's samples are the base when they weigh anything; otherwise the whole list is. */
+    const bool own_base = base_sum > 0.0f;
+    const float base_divisor = own_base ? base_sum : weight_sum;
+
+    bool layered = false;
+    for (uint32_t sample = 0u; mask_ids != NULL && sample < sample_count; sample += 1u) {
+        const float *mask = masks[mask_ids[sample]];
+        if (mask_ids[sample] == 0u || mask == NULL) {
+            continue;
+        }
+        layered = true;
+        const float weight = animation_weights[sample];
+        for (size_t node = 0u; node < node_count; node += 1u) {
+            scratch->strengths[node] += weight * mask[node];
+        }
+    }
+
+    for (uint32_t sample = 0u; sample < sample_count; sample += 1u) {
+        if (!btbh_gpu_animation_sample_local_transforms(
+                library,
+                animation_indices[sample],
+                animation_times[sample],
+                scratch->sample_translations,
+                scratch->sample_rotations,
+                scratch->sample_scales,
+                scratch->sample_animated_nodes,
+                scratch->segments
+            )) {
+            return false;
+        }
+        const uint32_t mask_id = mask_ids != NULL ? mask_ids[sample] : 0u;
+        if (!own_base || mask_id == 0u) {
+            const float weight = animation_weights[sample] / base_divisor;
+            for (size_t node = 0u; node < node_count; node += 1u) {
+                btbh_gpu_animation_blend_add(
+                    scratch->translations,
+                    scratch->rotations,
+                    scratch->scales,
+                    scratch->rotation_weight_sums,
+                    scratch->sample_translations,
+                    scratch->sample_rotations,
+                    scratch->sample_scales,
+                    node,
+                    weight
+                );
+            }
+        }
+        const float *mask = mask_id != 0u ? masks[mask_id] : NULL;
+        if (mask != NULL) {
+            for (size_t node = 0u; node < node_count; node += 1u) {
+                const float strength = scratch->strengths[node];
+                if (strength > 0.0f) {
+                    btbh_gpu_animation_blend_add(
+                        scratch->layer_translations,
+                        scratch->layer_rotations,
+                        scratch->layer_scales,
+                        scratch->layer_rotation_weight_sums,
+                        scratch->sample_translations,
+                        scratch->sample_rotations,
+                        scratch->sample_scales,
+                        node,
+                        animation_weights[sample] * mask[node] / strength
+                    );
+                }
+            }
+        }
+        /* The animated-node marks: a base sample's at every node; a masked sample's only where the layer blends it (L
+           above 0), so a node the layer doesn't reach is the base's, its mark included. (A mark only matters at a node
+           with a matrix that a clip animates.) */
+        const bool in_base = !own_base || mask_id == 0u;
+        for (size_t node = 0u; node < node_count; node += 1u) {
+            if (in_base || (mask != NULL && scratch->strengths[node] > 0.0f)) {
+                scratch->animated_nodes[node] |= scratch->sample_animated_nodes[node];
+            }
+        }
+    }
+
+    for (size_t node = 0u; layered && node < node_count; node += 1u) {
+        const float strength = scratch->strengths[node];
+        if (!(strength > 0.0f) || !(scratch->layer_rotation_weight_sums[node] > 0.0f)) {
+            continue;
+        }
+        float *translation = &scratch->translations[node * 3u];
+        float *rotation = &scratch->rotations[node * 4u];
+        float *scale = &scratch->scales[node * 3u];
+        const float *layer_translation = &scratch->layer_translations[node * 3u];
+        const float *layer_rotation = &scratch->layer_rotations[node * 4u];
+        const float *layer_scale = &scratch->layer_scales[node * 3u];
+        if (strength >= 1.0f) {
+            (void)memcpy(translation, layer_translation, sizeof(float) * 3u);
+            (void)memcpy(rotation, layer_rotation, sizeof(float) * 4u);
+            (void)memcpy(scale, layer_scale, sizeof(float) * 3u);
+            continue;
+        }
+        for (uint32_t component = 0u; component < 3u; component += 1u) {
+            translation[component] =
+                translation[component] + (layer_translation[component] - translation[component]) * strength;
+            scale[component] = scale[component] + (layer_scale[component] - scale[component]) * strength;
+        }
+        btbh_gpu_animation_slerp_shortest(rotation, layer_rotation, strength, rotation);
+    }
+    return true;
+}
+
+/* A pose with a masked sample (and more than one sample): its layered blend's palette for the skin. */
+static bool btbh_gpu_animation_pose_sample_skin_layered(
+    const BTBHGPUAnimationPose *pose,
+    uint32_t skin_index,
+    float *matrices,
+    uint32_t matrix_capacity
+) {
+    const BTBHGPUAnimationLibrary *library = pose->library;
+    if (
+        library == NULL ||
+        library->data == NULL ||
+        pose->animation_indices == NULL ||
+        pose->animation_times == NULL ||
+        pose->animation_weights == NULL ||
+        pose->sample_count == 0u ||
+        skin_index >= library->data->skins_count ||
+        matrices == NULL
+    ) {
+        return false;
+    }
+    BTBHGPUAnimationLayeredScratch scratch;
+    if (!btbh_gpu_animation_layered_scratch_create(library, &scratch)) {
+        return false;
+    }
+    bool valid = btbh_gpu_animation_blend_layered(
+        library,
+        pose->animation_indices,
+        pose->animation_times,
+        pose->animation_weights,
+        pose->mask_ids,
+        (const float *const *)pose->masks,
+        pose->sample_count,
+        &scratch
+    );
+    if (valid) {
+        valid = btbh_gpu_animation_build_skin_matrices(
+            library,
+            skin_index,
+            scratch.translations,
+            scratch.rotations,
+            scratch.scales,
+            scratch.animated_nodes,
+            scratch.local_matrices,
+            scratch.world_matrices,
+            scratch.states,
+            matrices,
+            matrix_capacity
+        );
+    }
+    free(scratch.block);
+    return valid;
+}
+
+bool btbh_gpu_animation_pose_sample_local_transforms(
+    const BTBHGPUAnimationPose *pose,
+    float *translations,
+    float *rotations,
+    float *scales,
+    uint32_t node_count
+) {
+    if (
+        pose == NULL ||
+        pose->library == NULL ||
+        pose->library->data == NULL ||
+        pose->animation_indices == NULL ||
+        pose->sample_count == 0u ||
+        translations == NULL ||
+        rotations == NULL ||
+        scales == NULL ||
+        node_count != pose->library->data->nodes_count
+    ) {
+        return false;
+    }
+    BTBHGPUAnimationLayeredScratch scratch;
+    if (!btbh_gpu_animation_layered_scratch_create(pose->library, &scratch)) {
+        return false;
+    }
+    /* As sample_skin poses it: one sample whatever its mask. */
+    const bool valid = btbh_gpu_animation_blend_layered(
+        pose->library,
+        pose->animation_indices,
+        pose->animation_times,
+        pose->animation_weights,
+        pose->sample_count > 1u ? pose->mask_ids : NULL,
+        (const float *const *)pose->masks,
+        pose->sample_count,
+        &scratch
+    );
+    if (valid) {
+        (void)memcpy(translations, scratch.translations, (size_t)node_count * 3u * sizeof(float));
+        (void)memcpy(rotations, scratch.rotations, (size_t)node_count * 4u * sizeof(float));
+        (void)memcpy(scales, scratch.scales, (size_t)node_count * 3u * sizeof(float));
+    }
+    free(scratch.block);
+    return valid;
+}
+
 BTBHGPUAnimationPose *btbh_gpu_animation_pose_create(
     const BTBHGPUAnimationLibrary *library
 ) {
@@ -5206,11 +5667,97 @@ BTBHGPUAnimationPose *btbh_gpu_animation_pose_create(
     return pose;
 }
 
+/* True when the pose's current samples name the mask. */
+static bool btbh_gpu_animation_pose_names_mask(
+    const BTBHGPUAnimationPose *pose,
+    uint32_t mask_id
+) {
+    for (uint32_t index = 0u; pose->mask_ids != NULL && index < pose->sample_count; index += 1u) {
+        if (pose->mask_ids[index] == mask_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t btbh_gpu_animation_pose_set_mask(
+    BTBHGPUAnimationPose *pose,
+    uint32_t mask_id,
+    const float *node_weights,
+    uint32_t node_count
+) {
+    if (
+        pose == NULL ||
+        pose->library == NULL ||
+        pose->library->data == NULL ||
+        mask_id == 0u ||
+        mask_id >= BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY
+    ) {
+        return 0u;
+    }
+    if (node_weights == NULL) {
+        /* Cleared: a sample that still names it leaves the layer until the samples are set again. */
+        if (pose->masks[mask_id] != NULL) {
+            if (btbh_gpu_animation_pose_names_mask(pose, mask_id)) {
+                pose->serial = btbh_gpu_animation_next_serial();
+            }
+            free(pose->masks[mask_id]);
+            pose->masks[mask_id] = NULL;
+        }
+        return 1u;
+    }
+    if (
+        node_count == 0u ||
+        node_count != pose->library->data->nodes_count
+    ) {
+        return 0u;
+    }
+    for (uint32_t node = 0u; node < node_count; node += 1u) {
+        if (!isfinite(node_weights[node]) || node_weights[node] < 0.0f || node_weights[node] > 1.0f) {
+            return 0u;
+        }
+    }
+    const size_t bytes = (size_t)node_count * sizeof(float);
+    if (pose->masks[mask_id] != NULL && memcmp(pose->masks[mask_id], node_weights, bytes) == 0) {
+        return 1u;
+    }
+    float *mask = malloc(bytes);
+    if (mask == NULL) {
+        return 0u;
+    }
+    (void)memcpy(mask, node_weights, bytes);
+    /* The palettes kept under the serial were sampled with the mask's old bits. */
+    if (btbh_gpu_animation_pose_names_mask(pose, mask_id)) {
+        pose->serial = btbh_gpu_animation_next_serial();
+    }
+    free(pose->masks[mask_id]);
+    pose->masks[mask_id] = mask;
+    return 1u;
+}
+
 uint8_t btbh_gpu_animation_pose_set_samples(
     BTBHGPUAnimationPose *pose,
     const uint32_t *animation_indices,
     const float *animation_times,
     const float *animation_weights,
+    uint32_t sample_count
+) {
+    return btbh_gpu_animation_pose_set_layered_samples(
+        pose,
+        animation_indices,
+        animation_times,
+        animation_weights,
+        NULL,
+        sample_count
+    );
+}
+
+uint8_t btbh_gpu_animation_pose_set_layered_samples(
+    BTBHGPUAnimationPose *pose,
+    const uint32_t *animation_indices,
+    const float *animation_times,
+    const float *animation_weights,
+    const uint32_t *mask_ids,
     uint32_t sample_count
 ) {
     if (
@@ -5224,16 +5771,33 @@ uint8_t btbh_gpu_animation_pose_set_samples(
     ) {
         return 0u;
     }
+    /* Each id a mask the pose has (or 0). Every id 0 keeps no ids: the pose blends as set_samples's. */
+    bool masked = false;
+    for (uint32_t index = 0u; mask_ids != NULL && index < sample_count; index += 1u) {
+        const uint32_t mask_id = mask_ids[index];
+        if (
+            mask_id >= BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY ||
+            (mask_id != 0u && pose->masks[mask_id] == NULL)
+        ) {
+            return 0u;
+        }
+        masked = masked || mask_id != 0u;
+    }
     uint32_t *indices = malloc(
         (size_t)sample_count * sizeof(*indices)
     );
     float *times = malloc((size_t)sample_count * sizeof(*times));
     float *weights = malloc((size_t)sample_count * sizeof(*weights));
-    if (indices == NULL || times == NULL || weights == NULL) {
+    uint32_t *ids = masked ? malloc((size_t)sample_count * sizeof(*ids)) : NULL;
+    if (indices == NULL || times == NULL || weights == NULL || (masked && ids == NULL)) {
+        free(ids);
         free(weights);
         free(times);
         free(indices);
         return 0u;
+    }
+    if (ids != NULL) {
+        (void)memcpy(ids, mask_ids, (size_t)sample_count * sizeof(*ids));
     }
     float weight_sum = 0.0f;
     bool valid = true;
@@ -5254,27 +5818,33 @@ uint8_t btbh_gpu_animation_pose_set_samples(
         weight_sum += animation_weights[index];
     }
     if (!valid || !isfinite(weight_sum) || weight_sum <= 0.0f) {
+        free(ids);
         free(weights);
         free(times);
         free(indices);
         return 0u;
     }
-    /* The samples' bits, as before: the palettes kept under the pose's serial still hold. */
+    /* The samples' bits and mask ids, as before: the palettes kept under the pose's serial still hold. (A mask's
+       change moves the serial itself, btbh_gpu_animation_pose_set_mask.) */
     const bool unchanged =
         pose->serial != 0u &&
         pose->sample_count == sample_count &&
         memcmp(pose->animation_indices, indices, (size_t)sample_count * sizeof(*indices)) == 0 &&
         memcmp(pose->animation_times, times, (size_t)sample_count * sizeof(*times)) == 0 &&
-        memcmp(pose->animation_weights, weights, (size_t)sample_count * sizeof(*weights)) == 0;
+        memcmp(pose->animation_weights, weights, (size_t)sample_count * sizeof(*weights)) == 0 &&
+        (pose->mask_ids == NULL) == (ids == NULL) &&
+        (ids == NULL || memcmp(pose->mask_ids, ids, (size_t)sample_count * sizeof(*ids)) == 0);
     if (!unchanged) {
         pose->serial = btbh_gpu_animation_next_serial();
     }
+    free(pose->mask_ids);
     free(pose->animation_weights);
     free(pose->animation_times);
     free(pose->animation_indices);
     pose->animation_indices = indices;
     pose->animation_times = times;
     pose->animation_weights = weights;
+    pose->mask_ids = ids;
     pose->sample_count = sample_count;
     return 1u;
 }
@@ -5285,17 +5855,24 @@ bool btbh_gpu_animation_pose_sample_skin(
     float *matrices,
     uint32_t matrix_capacity
 ) {
-    return pose != NULL &&
-        btbh_gpu_animation_library_sample_skin_blended(
-            pose->library,
-            pose->animation_indices,
-            pose->animation_times,
-            pose->animation_weights,
-            pose->sample_count,
-            skin_index,
-            matrices,
-            matrix_capacity
-        );
+    if (pose == NULL) {
+        return false;
+    }
+    /* A masked sample in a blend: the layers. Otherwise (and one sample, whatever its mask) the blend as before
+       0.30.0, the same code. */
+    if (pose->mask_ids != NULL && pose->sample_count > 1u) {
+        return btbh_gpu_animation_pose_sample_skin_layered(pose, skin_index, matrices, matrix_capacity);
+    }
+    return btbh_gpu_animation_library_sample_skin_blended(
+        pose->library,
+        pose->animation_indices,
+        pose->animation_times,
+        pose->animation_weights,
+        pose->sample_count,
+        skin_index,
+        matrices,
+        matrix_capacity
+    );
 }
 
 uint32_t btbh_gpu_animation_pose_skin_joint_count(
@@ -5316,6 +5893,10 @@ void btbh_gpu_animation_pose_destroy(
     if (pose == NULL) {
         return;
     }
+    for (uint32_t mask_id = 0u; mask_id < BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY; mask_id += 1u) {
+        free(pose->masks[mask_id]);
+    }
+    free(pose->mask_ids);
     free(pose->animation_weights);
     free(pose->animation_times);
     free(pose->animation_indices);
