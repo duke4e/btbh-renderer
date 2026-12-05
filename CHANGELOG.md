@@ -6,6 +6,114 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.29.0: the spot map skipped when nothing samples it
+
+On `feature/0.29.0-spot-map-skip` (from master `0ff9583b`, 0.28.0 and its CONSUMERS line), the first item of Be The
+Bullet Hell v2's phone list: its Xiaomi 12X (Adreno 650, phone Low, the lean shaders) measured about 0.6 ms a frame on
+the kaiju's spot map. A frame drew the spot's 2D map whenever `spot_shadow_enabled` was 1, whether or not a file it drew
+sampled it. Now it draws it only where one may. One report byte and one `HAS_` macro are new; no struct grows (the
+report keeps its 560 bytes, every field its place); shaders unchanged (127, byte for byte 0.28.0's). No pixel changes.
+
+#### When the map was drawn for nothing
+
+The spot's 2D map (spot shadow on, not omni) is sampled by `production_model.frag`'s shadowed variants (`_2d_shadows`,
+`_rc*`, `_cover*`: `spot_visibility`, then `spot_occluder_share`'s gather), `production_model_lean_spot.frag` and the
+shadowed lit particle files (`particle_spot_visibility`), and by nothing else: not the fast unlit shader or its soft
+fade, the FX cards' files, `_lean`, `_lean_unshadowed`, the prepass, the distance pass, the particle transmittance map,
+the cascades (they read the omni cube), the volumes, the TAAU or a debug view. Within those files every reader returns
+before its taps for a batch with `BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW`; the full shaders' unlit branch returns
+before the lit path and samples it only to shadow the spot's light in a dark scene; the lean spot file's unlit surfaces
+take no spot; a lit particle samples it under the spot's light alone. So 0.28.0 drew it for nothing in:
+- **a lean frame with the sun's shadow on** (`production_model_lean.frag`) or **without the occluder's share**
+  (`_lean_unshadowed`: the kaiju hidden or in its cocoon, the share 0), and one whose lit batches degrade to
+  `_lean_unshadowed` (the sun off, the share on, into more than one colour target), unless a lit particle under the
+  spot's light is drawn;
+- **every drawn batch unlit** (no dark scene with the spot's light), **without the spot's shadow** (the flag), on the
+  fast unlit shader or an FX card, or a lit particle with the spot's light off;
+- **a second view's own map** whose view draws no batch that samples it, and view 0's map when only that second view's
+  batches sample.
+
+#### The rule now
+
+Before the shadow pass, a CPU pass over each view's batches (stopped at the first that samples; the call's
+`scene_visibility` and the view's `visibility` let a batch in, any pass: opaque, transparent, refraction) decides per
+map (view 0's, read by every view that shares it; a second view's own): a batch may sample it when, in the file
+`btbh_gpu_scene_pipeline_slot` gives it, it isn't flagged `RECEIVES_NO_SPOT_SHADOW`, fast unlit or an FX card, and is a
+lit particle under the view's spot light (`spot_energy` and `spot_range` above 0); in a lean frame lit with the lean
+spot file; in the full shaders lit, or unlit in a dark scene (`unlit_darkness` above 0) under the view's spot light. It
+errs on the safe side (a lit batch whose lights sum to 0, a `REFRACT` one, a batch with no instances count). A map no
+such batch reads isn't drawn and is left as a map that is off for the frame (not ready: its receivers' matrix is this
+frame's, as a drawn map's would be, and the next frame that samples it draws it); its texture stays bound where a file
+declares it (nothing samples it; layouts unchanged). Drawn as before 0.29.0:
+- the omni spot's cube (the radiance cascades read it too);
+- a map kept over several frames (`btbh_gpu_window_scene_set_shadow_update_periods` with a spot period above 1: a frame
+  that samples it again would read what its last turn drew, which a skipped turn didn't; v2 sets 1);
+- with the debug switch `BTBH_GPU_SCENE_SPOT_SKIP=0` (read as `BTBH_GPU_SCENE_LEAN` is, each frame; another value is
+  ignored), for measuring.
+
+#### Added
+- **`BTBHGPUSceneReport.spot_maps_skipped`** (in the byte that was `upscale_reserved[0]`; `upscale_reserved[1]` stays)
+  and `BTBH_GPU_SCENE_HAS_SPOT_MAP_SKIP`: the spot maps the frame skipped, 0 to 2. 0 in a prewarm's report, a failed
+  present's and from a core before 0.29.0 (which zeroes the byte). The view report's `spot_map` still names the map a
+  view binds. `btbh_gpu_window_scene_shadow_render_count` leaves a skipped map out, and so do the cost log's shadow
+  draws (`shadow_other_draws`) and the frame's "BTBH Shadow Local" debug label.
+- **The views smoke's `check_spot_map_skip`** (17 frames, each presented after another spot's depths went into the maps,
+  then again with `BTBH_GPU_SCENE_SPOT_SKIP=0`: the maps each drew, the report's count, the two pictures the same to the
+  byte): skipped with every batch `RECEIVES_NO_SPOT_SHADOW` or unlit, a lit particle without the spot's light, the lean
+  sun and unshadowed files and the lean spot file with no receiver; drawn for unlit batches in a dark scene under the
+  spot, a lit batch in the transparent pass alone, a lit particle under the spot, the lean spot file, a sampling batch
+  in the second view alone (the map shared: drawn; a map each: the second's drawn, view 0's skipped, and the other way
+  round); never skipped at a spot period of 2.
+- **The frame bench's `+kaijumap` and `+spotkeep`**: v2's kaiju map in the window's lighting (its Sun mode: orthographic
+  along the sun over the `+kaiju` cubes, `SUN_ONLY | ORTHOGRAPHIC`, the share 0.8, its casters the cubes alone) and
+  `BTBH_GPU_SCENE_SPOT_SKIP=0` around the window's presents.
+
+#### Changed
+- `btbh_gpu_distortion_test`: the report's layout (`spot_maps_skipped` after `distortion_sources_drawn`, one reserved
+  byte, still 560 bytes).
+
+#### Checks
+
+On Windows (Vulkan, RTX 3070 Ti), on the branch: `check.ps1` 79/79 (the views smoke with the new check), the Swift suite
+309 tests (2 skipped, 0 failures), and identity against 0.28.0's build in ten runs (the four modes, plain, shared
+meshes, runs off and runs verified, each with and without `BTBH_SMOKE_PRESENT_VIEWS=1`, and plain and verified with the
+cost log and its pass frames): 421 of 421 images 0 px different in every run, nothing only in one, 0 run-verify
+mismatches. The views smoke in the four modes: its 17 frames of the skip 0 px each against `BTBH_GPU_SCENE_SPOT_SKIP=0`,
+0 run-verify mismatches. A negative control (the rule forced to skip view 0's map on the smoke's first frame, every
+batch lit) differed by 12,780 px and failed the smoke: a skipped map holds the spoiler's depths, so the check sees a
+batch that samples one.
+
+#### Performance (this desktop; not the phone's)
+
+The frame bench under the machine's lock at a phone-like setting: `BTBH_FRAME_BENCH_PRESET=deck-half` (v2's phone Low
+post, 1280 x 800 from 640 x 400) with `+linear`, the sun map 1024, `+lean`, `+kaiju+close`, `+kaijumap`; four windows
+interleaved, 30 and 40 rounds, each run twice (the second with the windows reversed), `shadow_ms` of the split frames,
+the skip against `+spotkeep` (the map drawn for nothing):
+- **phone Low with the kaiju hidden** (`+nosun+noshare`: no sun map, the kaiju map on with its share 0, the lit batches
+  on `_lean_unshadowed`; the frame's shadow pass is that map alone): the skip saves 0.010 ms (10th percentile, 90 %
+  interval [0.008, 0.013]; paired median 0.011, [0.007, 0.014]); the whole frame 0.003, within its noise;
+- **the lean sun file** (`_lean`; the sun's 1024 map with the city's 2.2 million triangles beside the kaiju map): 0.002
+  ([-0.002, 0.006]), within the sun pass's noise.
+
+On this GPU the map's pass (a 1024 x 1024 D32 clear and the kaiju's two draws) costs about 0.01 ms; on a tiler it is a
+render pass of its own whose depth is cleared and stored, which the phone list measured at about 0.6 ms. **The phone's
+saving is v2's to measure** (below). The CPU's pass over the batches stops at the first that samples (the first lit
+batch in a full frame); a frame that samples nothing walks every batch a view once, a few cheap tests each.
+
+#### v2: what to measure on the phone
+
+Nothing to adopt: a host draws the same pictures, and the map is skipped where nothing samples it. On the Xiaomi 12X at
+phone Low with the lean shaders:
+- **The frames where it is skipped**: `spot_maps_skipped` in the scene report, or `shadow_other_draws` and `shadow_ms`
+  in the cost log (`BTBH_GPU_COST_LOG=1`). Which of v2's frames they are: by the rule, a lean frame on `_lean` (a phone
+  tier with the sun's map) or `_lean_unshadowed` (the kaiju hidden or in its cocoon, the share 0; a render into a target
+  that drops its sun map with the kaiju map still on), unless a lit particle under a lit spot is drawn.
+- **The saving**: the same scenes with `BTBH_GPU_SCENE_SPOT_SKIP=0` against without, interleaved: about the 0.6 ms the
+  phone list has where it is skipped, 0 where it is sampled (phone Low's own frame, the sun off and the share on,
+  samples it in `production_model_lean_spot.frag`: no saving there).
+- **Pictures**: `pixel_ab` on and off the switch: 0 px.
+- **The Mac** (Metal): `tools/check.sh` (the views smoke runs the new check); nothing Metal-specific changed.
+
 ## [0.28.0] — 2026-12-04
 
 0.28.0: an FX card on the fast unlit pipeline for Be The Bullet Hell v2's effects style (RFC 0026), and two fixes its
