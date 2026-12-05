@@ -84,7 +84,11 @@
  * carries none of them. Since 0.21.0 also the split frames' ssr group: ssr_ms beside ssao_ms with the SSAO and SSR
  * (full and half resolution, one view and two), with the contact HBAO and SSR (full and half resolution) and with
  * KEEP_HBAO's contact HBAO under the additive cascades and SSR; none without SSR; the pass frames' ao and ssr steps on
- * every pass line.
+ * every pass line. Since 0.29.0 every time on every frame and pass frame line is a number at least 0 (and at most the
+ * line's gpu_ms, but a pass frame's floor_ms), or n/a on a pass frame's line (a step or prepass_ms the GPU couldn't time:
+ * as many as there are, on a quiet GPU or a shared one); a negative, NaN, infinite or unreadable time fails, after the
+ * lines are counted (printed: the pass frames' lines, those with a time n/a, those with an impossible one), and the log
+ * stays beside the smoke.
  *
  * BTBH_PREPASS_SMOKE_DUMP=<dir> writes the frames. It needs a GPU and the production shaders; with no device it is
  * skipped (77). */
@@ -2736,12 +2740,81 @@ static void check_presents_ignore_prewarm_flags(SmokeWindow *smoke) {
     free(pixels[1]);
 }
 
-/* A field of a cost log line (" name=value"), or -1 when the line doesn't print it. */
-static double cost_field(const char *line, const char *name) {
+/* A field of a cost log line (" name=value"). Since 0.29.0 a pass frame's step, and its prepass_ms, print n/a where the
+   GPU couldn't time them (a piece came back under the frame's submission floor), so no number stands for "missing": a
+   real time could be any number (until 0.29.0 a negative one, which -1 once was). */
+typedef enum CostField {
+    COST_FIELD_ABSENT = 0,      /* the line doesn't print it */
+    COST_FIELD_VALUE = 1,       /* a number, in *value */
+    COST_FIELD_UNAVAILABLE = 2, /* n/a */
+    COST_FIELD_MALFORMED = 3    /* neither: nothing a number could be read from, or something after it */
+} CostField;
+
+/* The end of a field's value: a space, the line's end or nothing. */
+static bool cost_field_end(char c) {
+    return c == ' ' || c == '\n' || c == '\r' || c == '\0';
+}
+
+/* The value at `text` (just after "name="). */
+static CostField cost_value(const char *text, double *value) {
+    *value = 0.0;
+    if (strncmp(text, "n/a", 3) == 0 && cost_field_end(text[3])) {
+        return COST_FIELD_UNAVAILABLE;
+    }
+    char *end = NULL;
+    const double parsed = strtod(text, &end);
+    if (end == text || !cost_field_end(*end)) {
+        return COST_FIELD_MALFORMED;
+    }
+    *value = parsed;
+    return COST_FIELD_VALUE;
+}
+
+static CostField cost_field(const char *line, const char *name, double *value) {
     char key[64];
     (void)snprintf(key, sizeof(key), " %s=", name);
     const char *found = strstr(line, key);
-    return found != NULL ? strtod(found + strlen(key), NULL) : -1.0;
+    if (found == NULL) {
+        *value = 0.0;
+        return COST_FIELD_ABSENT;
+    }
+    return cost_value(found + strlen(key), value);
+}
+
+/* Every time on a frame's or a pass frame's line (each "<name>_ms=" field, gpu_ms first): a finite number, at least 0
+   and, but for a pass frame's floor_ms (a time apart from its pieces), at most the line's gpu_ms (which holds every
+   group's and every step's pieces), to its 4 decimals; or, on a pass frame's line only, n/a for a step or prepass_ms
+   the GPU couldn't time. A time on the CPU's clock from a submit to its fence can't be below 0. Adds the n/a fields to
+   `*unavailable` and the others (negative, NaN, infinite, above gpu_ms, n/a where it can't be, unreadable) to
+   `*impossible`, printing the first few of those to stderr. */
+static void check_cost_times(const char *line, bool pass_line, uint32_t *unavailable, uint32_t *impossible) {
+    double gpu = 0.0;
+    const CostField gpu_state = cost_field(line, "gpu_ms", &gpu);
+    const bool gpu_valid = gpu_state == COST_FIELD_VALUE && isfinite(gpu) && gpu >= 0.0;
+    for (const char *cursor = strstr(line, "_ms="); cursor != NULL; cursor = strstr(cursor + 4, "_ms=")) {
+        const char *start = cursor;
+        while (start > line && start[-1] != ' ') {
+            start -= 1;
+        }
+        char name[64];
+        (void)snprintf(name, sizeof(name), "%.*s", (int)(cursor + 3 - start), start);
+        double value = 0.0;
+        const CostField state = cost_value(cursor + 4, &value);
+        bool valid;
+        if (state == COST_FIELD_UNAVAILABLE) {
+            valid = pass_line && strcmp(name, "gpu_ms") != 0 && strcmp(name, "floor_ms") != 0;
+            *unavailable += valid ? 1u : 0u;
+        } else {
+            valid = gpu_valid && state == COST_FIELD_VALUE && isfinite(value) && value >= 0.0 &&
+                (strcmp(name, "floor_ms") == 0 || value <= gpu + 0.0001);
+        }
+        if (!valid) {
+            if (*impossible < 8u) {
+                fprintf(stderr, "an impossible cost time, %s: %s", name, line);
+            }
+            *impossible += 1u;
+        }
+    }
 }
 
 /* The cost log smoke's phases, in frame order: its frames and what they draw. */
@@ -2861,6 +2934,11 @@ static int check_cost_log(BTBHGPUDevice *device) {
     uint32_t without_fields = 0u;
     uint32_t model_lines = 0u;
     uint32_t model_prepass = 0u;
+    uint32_t pass_lines = 0u;
+    uint32_t unavailable = 0u;
+    uint32_t unavailable_lines = 0u;
+    uint32_t impossible = 0u;
+    uint32_t impossible_lines = 0u;
     uint32_t split_lines[COST_PHASE_COUNT];
     double ssao_sum[COST_PHASE_COUNT];
     double ssr_sum[COST_PHASE_COUNT];
@@ -2885,15 +2963,24 @@ static int check_cost_log(BTBHGPUDevice *device) {
         while (frames > phase_end[line_phase]) {
             line_phase += 1u;
         }
+        /* (0.29.0) Every time on the line: a number at least 0, or n/a on a pass frame's line. */
+        const uint32_t impossible_before = impossible;
+        const uint32_t unavailable_before = unavailable;
+        check_cost_times(line, pass_line, &unavailable, &impossible);
+        impossible_lines += impossible > impossible_before ? 1u : 0u;
+        unavailable_lines += unavailable > unavailable_before ? 1u : 0u;
+        pass_lines += pass_line ? 1u : 0u;
+        double ms = 0.0;
         const char *draws = strstr(line, "prepass_draws=");
         if (line_phase == COST_FLAGGED) {
             assert(draws != NULL && strtoul(draws + 14, NULL, 10) > 0u);
             assert(strstr(line, "prepass_tris=") != NULL);
             with_fields += 1u;
             if (pass_line || strstr(line, "split=1") != NULL) {
-                /* (A pass frame's prepass_ms is less the floor, as its steps'.) */
-                const char *ms = strstr(line, "prepass_ms=");
-                assert(ms != NULL && (pass_line || strtod(ms + 11, NULL) > 0.0));
+                /* (A pass frame's prepass_ms is less the floor, as its steps', or n/a.) */
+                const CostField prepass = cost_field(line, "prepass_ms", &ms);
+                assert(prepass == COST_FIELD_VALUE || (pass_line && prepass == COST_FIELD_UNAVAILABLE));
+                assert(pass_line || ms > 0.0);
                 split_with += pass_line ? 0u : 1u;
                 pass_with += pass_line ? 1u : 0u;
             }
@@ -2903,34 +2990,49 @@ static int check_cost_log(BTBHGPUDevice *device) {
         }
         /* Since 0.21.0 a split frame times the reflections in its ssr group (the passes a pass frame's ssr step times),
            apart from the occlusion's ssao group, in one view and with two; a frame without reflections prints no
-           ssr_ms. A pass frame prints its ao and ssr steps on every line, as before, and a whole frame no group. */
+           ssr_ms. A pass frame prints its ao and ssr steps on every line, as before (each a time or n/a), and a whole
+           frame no group. */
         if (pass_line) {
-            assert(cost_field(line, "ssr_ms") != -1.0 && cost_field(line, "ao_ms") != -1.0);
+            const CostField ssr = cost_field(line, "ssr_ms", &ms);
+            const CostField ao = cost_field(line, "ao_ms", &ms);
+            assert(ssr == COST_FIELD_VALUE || ssr == COST_FIELD_UNAVAILABLE);
+            assert(ao == COST_FIELD_VALUE || ao == COST_FIELD_UNAVAILABLE);
         } else if (strstr(line, "split=1") != NULL) {
-            const double ssao = cost_field(line, "ssao_ms");
-            const double ssr = cost_field(line, "ssr_ms");
+            double ssao = 0.0;
+            double ssr = 0.0;
+            assert(cost_field(line, "ssao_ms", &ssao) == COST_FIELD_VALUE);
+            const CostField ssr_state = cost_field(line, "ssr_ms", &ssr);
             split_lines[line_phase] += 1u;
             assert(ssao > 0.0);
             ssao_sum[line_phase] += ssao;
             if (line_phase == COST_NO_SSR) {
-                assert(ssr == -1.0);
+                assert(ssr_state == COST_FIELD_ABSENT);
             } else {
-                if (ssr <= 0.0) {
+                if (ssr_state != COST_FIELD_VALUE || ssr <= 0.0) {
                     fprintf(stderr, "a split frame with SSR and no ssr_ms (phase %u): %s", line_phase, line);
                 }
-                assert(ssr > 0.0);
+                assert(ssr_state == COST_FIELD_VALUE && ssr > 0.0);
                 ssr_sum[line_phase] += ssr;
             }
-            assert((line_phase == COST_VIEWS) == (cost_field(line, "view1_main_ms") > 0.0));
+            double view1_main = 0.0;
+            const CostField view1 = cost_field(line, "view1_main_ms", &view1_main);
+            assert(view1 == COST_FIELD_ABSENT || view1 == COST_FIELD_VALUE);
+            assert((line_phase == COST_VIEWS) == (view1 == COST_FIELD_VALUE && view1_main > 0.0));
         } else {
-            assert(strstr(line, "split=0") != NULL && cost_field(line, "ssr_ms") == -1.0);
+            assert(strstr(line, "split=0") != NULL && cost_field(line, "ssr_ms", &ms) == COST_FIELD_ABSENT);
         }
     }
     (void)fclose(log);
-    (void)remove(path);
     printf("cost log: %u frames; %u with the prepass's fields (%u split, %u pass frames, with prepass_ms), %u without "
         "any; %u model lines, %u with prepass_ktris\n", frames, with_fields, split_with, pass_with, without_fields,
         model_lines, model_prepass);
+    printf("cost log times: %u pass frame lines, %u lines with a time n/a (%u times), %u lines with an impossible time "
+        "(%u times: below 0, above gpu_ms or unreadable)\n", pass_lines, unavailable_lines, unavailable,
+        impossible_lines, impossible);
+    (void)fflush(stdout);
+    /* (The log stays beside the smoke when a time was impossible.) */
+    assert(impossible == 0u);
+    (void)remove(path);
     static const char *const phase_names[COST_PHASE_COUNT] = {
         "the prepass, SSAO and SSR", "SSAO and SSR", "SSAO and half-resolution SSR", "HBAO, no SSR",
         "two views, SSAO and SSR", "HBAO and SSR", "HBAO and half-resolution SSR",
