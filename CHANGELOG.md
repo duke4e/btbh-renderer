@@ -9,17 +9,22 @@ All notable changes to this project are documented here. The format follows
 ### 0.31.0: skeleton transforms and two test hooks made public (for v2's pose layers)
 
 On `feature/0.31.0-pose-queries` (from `release/0.30.0` at `d6e88048`), for Be The Bullet Hell v2, which adopted RFC
-0027 and asked for two things: it re-reads the glTF only to find its kaijus' leg heights for the masks, and its tests
-declare two internal functions by hand. Additive: three queries, a constant and a `HAS_` macro; two functions moved from
-`src/gpu/btbh_gpu_internal.h` to the public header unchanged. No struct changed, no shader, nothing on the GPU; the
-palettes are 0.30.0's to the bit (the hooks' outputs hash to 0.30.0's, below).
+0027 and asked for two things: it re-reads the glTF only to find its kaijus' leg heights for the masks (in each idle
+clip's first pose), and its tests declare two internal functions by hand. Additive: a clip's name, five skeleton
+transform queries, a constant and a `HAS_` macro; two functions moved from `src/gpu/btbh_gpu_internal.h` to the public
+header, their result now a `uint8_t` (it was a `bool`). No struct changed, no shader, nothing on the GPU; the palettes
+are 0.30.0's to the bit.
 
 #### Added
+- **`btbh_gpu_animation_library_animation_name(library, animation_index)`:** the clip's glTF name, NUL-terminated,
+  valid while the library lives; `NULL` when the clip has none or past the clips. A host finds a clip by name with it
+  (v2's idle clip).
 - **`btbh_gpu_animation_library_node_rest_transform(library, node, translation[3], rotation[4], scale[3])`:** the
   node's rest transform as the library decoded it, the transform every clip's channels start from: the file's floats
   (the rotation as written, not normalised; the matrices normalise it), or the identity's part where the node gives
   none (0; 0, 0, 0, 1; 1). **A node with a `matrix`** gives the identity's parts: the library keeps the matrix whole
-  (it doesn't decompose it), and the world matrices use it.
+  (it doesn't decompose it), and the world matrices use it. The rest pose is the file's node transforms, which a rig
+  may not stand in (a bind pose lying on its back): the header says to measure a standing rig in its idle clip.
 - **`btbh_gpu_animation_library_node_world_matrix(library, animation_index, time, node, matrix[16])`:** the node's world
   matrix at rest (`animation_index` **`BTBH_GPU_ANIMATION_REST`**, `0xFFFFFFFF`; the time unread), or in a clip at a
   time, through the palettes' own code: the clip sampled as one sample of weight 1
@@ -27,55 +32,66 @@ palettes are 0.30.0's to the bit (the hooks' outputs hash to 0.30.0's, below).
   same local-to-world composition. At rest every node takes its rest transform and a node with a matrix its matrix; in
   a clip such a node keeps its matrix unless the clip animates it (glTF forbids that). A time before a channel's first
   key or past its last holds that key, as the palettes do.
-- **`btbh_gpu_animation_pose_node_world_matrix(pose, node, matrix[16])`:** the same in the pose's current samples: their
-  blend, or the layers over the base when a sample is masked and there are two or more (RFC 0027), as a scene draws the
-  pose.
+- **`btbh_gpu_animation_library_world_matrices(library, animation_index, time, matrices, node_count)`:** every node's
+  world matrix in one call (`node_count * 16` floats by library node, `node_count` the library's node count), each the
+  bits `_node_world_matrix` gives. Each world matrix call samples and composes every node, so k `_node_world_matrix`
+  calls do that work k times; this does it once.
+- **`btbh_gpu_animation_pose_node_world_matrix(pose, node, matrix[16])`** and
+  **`btbh_gpu_animation_pose_world_matrices(pose, matrices, node_count)`:** the same in the pose's current samples:
+  their blend, or the layers over the base when a sample is masked and there are two or more (RFC 0027), as a scene
+  draws the pose.
 - **The convention** (the header says it): 16 floats, column-major as the palettes and glTF (row r, column c at
   `[c * 4 + r]`, the translation in `[12]`, `[13]`, `[14]`, a point mapped to `M p`), in the model's space (the glTF
   scene's, where its skinned vertices land) before the instance's transform; a node's height in the model is `[13]`. A
   joint's palette matrix is its node's world matrix times its inverse bind matrix, to the bit.
 - **Refusals:** each returns 1, or 0 with its outputs untouched: a `NULL` library, pose or output, a node past the
-  count, a clip past the clips (other than the rest), a time that isn't finite with a clip, a clip the library can't
-  sample (the palettes refuse it too), a pose without samples.
-- **`BTBH_GPU_HAS_ANIMATION_SKELETON_TRANSFORMS`:** the constant, the three queries and the two hooks below.
-- **Tests:** `btbh_gpu_animation_skeleton_test` (CPU; ctest, so in `check.ps1` and `check.sh`) and
-  `Tests/btbh_gpu_animation_hook_hash.h`.
+  count, a node count other than the library's (the all-node calls), a clip past the clips (other than the rest), a
+  time that isn't finite with a clip, a clip the library can't sample (the palettes refuse it too), a pose without
+  samples.
+- **`BTBH_GPU_HAS_ANIMATION_SKELETON_TRANSFORMS`:** the name call, the constant, the five queries and the two hooks
+  below.
+- **Tests:** `btbh_gpu_animation_skeleton_test` (CPU; ctest, so in `check.ps1` and `check.sh`),
+  `Tests/btbh_gpu_animation_hook_hash.h`, and `Tests/Fixtures/idle-clip.gltf` (2.4 KB: Hips 0.2 up and turned -90
+  degrees about x, lying on its back, with a Foot 1 below; an unnamed clip and an Idle clip that stands the hips 1.5
+  high).
 
-#### Moved to the public header (no signature change)
-- **`bool btbh_gpu_animation_pose_sample_skin(const BTBHGPUAnimationPose *pose, uint32_t skin_index, float *matrices,
-  uint32_t matrix_capacity)`** and **`bool btbh_gpu_animation_pose_sample_local_transforms(const BTBHGPUAnimationPose
-  *pose, float *translations, float *rotations, float *scales, uint32_t node_count)`**: for tests and tools, on the CPU
-  (a pose's palette and its blended local transforms as a scene computes them, sampled anew each call, without the
-  palettes a window keeps). Their signatures, `bool` included, and their behaviour are as before; the header documents
-  their refusals (false, the outputs untouched). `btbh_gpu_internal.h` no longer declares them; the renderer and the
-  tests see the public declarations.
-- **`btbh_gpu.h` includes `<stdbool.h>`** for that `bool` (C11 and C++17 checked; in C++ `bool` is the language's).
-  The rest of the header still uses `uint8_t` for its 0-or-1 results, the three new queries too.
+#### Moved to the public header (their result now `uint8_t`)
+- **`uint8_t btbh_gpu_animation_pose_sample_skin(const BTBHGPUAnimationPose *pose, uint32_t skin_index, float
+  *matrices, uint32_t matrix_capacity)`** and **`uint8_t btbh_gpu_animation_pose_sample_local_transforms(const
+  BTBHGPUAnimationPose *pose, float *translations, float *rotations, float *scales, uint32_t node_count)`**: for tests
+  and tools, on the CPU (a pose's palette and its blended local transforms as a scene computes them, sampled anew each
+  call, without the palettes a window keeps). The same names, parameters and behaviour; **the result is a `uint8_t`
+  (1, or 0 with the outputs untouched) where it was a `bool`**, like every other 0-or-1 result in the public headers,
+  none of which used `bool` (so `btbh_gpu.h` doesn't include `<stdbool.h>`). `btbh_gpu_internal.h` no longer declares
+  them; the renderer's caller (`btbh_gpu_scene.c`'s palette sampling) and the tests compare the result with `!= 0u`.
+  A host that declared them by hand returning `bool` must take the header's declarations (v2: ADOPT 2).
 
 #### Changed (internal)
 - The palette code builds every node's local and world matrices in one function
   (`btbh_gpu_animation_build_world_matrices`), which the palettes and the new queries share; the blends
   (`btbh_gpu_animation_library_sample_blended`, before `_sample_skin_blended`, and the layered one) build into a target,
-  a skin's palette or a node's world matrix. The same arithmetic in the same order: the palettes don't move a bit.
+  a skin's palette or a run of nodes' world matrices (one node, or every node). The same arithmetic in the same order:
+  the palettes don't move a bit.
 
 #### Cost
 CPU only, when called; nothing a frame does changes. A world matrix call is one palette's work: it allocates scratch for
-every node, samples (a pose: blends every sample) and composes every node's world matrix, then copies the node's. Read
-the nodes a frame needs once a frame (or once at load, as v2's leg heights), not once a vertex.
+every node, samples (a pose: blends every sample) and composes every node's world matrix, then copies out one node's or
+all of them. For several nodes, one `_world_matrices` call; once at load for v2's leg heights.
 
 #### Checks
 On this branch (Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **82 of 82** (`release/0.30.0`'s 81 and the CPU
 test), 130 shaders with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`; `swift build` complete (0
-warnings). clang 19.1.5 (Swift 6.2.3's) with `-Wall -Wextra -Wpedantic -Werror`: `btbh_gpu_model.c` and the test clean,
-the public header as C11 and C++17 clean.
-The CPU test, **5,972 checks**, on the seven fixtures with clips (the rig, `animation-samplers.gltf` with its two nodes
-with a matrix, one under a rotated parent scaled by 2):
+warnings). clang 19.1.5 (Swift 6.2.3's) with `-Wall -Wextra -Wpedantic -Werror`: `btbh_gpu_model.c`, `btbh_gpu_scene.c`
+(but for its `__forceinline`, an extension clang flags when it targets Windows, as before) and the tests clean, the
+public header as C11 and C++17 clean.
+The CPU test, **7,848 checks**, on the eight fixtures with clips (the rig, `animation-samplers.gltf` with its two nodes
+with a matrix, one under a rotated parent scaled by 2, `idle-clip.gltf`):
 - **rest:** every node's rest transform is cgltf's reading of the node to the bit; its local matrix
   (`cgltf_node_transform_local`) and its world matrix at rest (`cgltf_node_transform_world`) within 1e-5 (largest
-  difference 3e-8: cgltf composes in another order and doesn't normalise a rotation), and its parent's world matrix
+  difference 1.8e-7: cgltf composes in another order and doesn't normalise a rotation), and its parent's world matrix
   times its local matrix to the bit (the library's arithmetic, copied into the test); the time unread at rest (NaN and
   -inf give the same bits). The rig's leg heights: the shins at 0.45, the thighs at 0.9, 0.2 to each side;
-- **a clip at a time:** every clip at seven times (before, on and past its keys): 574 world matrices, and for 133
+- **a clip at a time:** every clip at seven times (before, on and past its keys): 602 world matrices, and for 133
   palettes each joint's node's world matrix times its inverse bind is the palette's matrix to the bit; the 21 refused
   clip and time pairs (`animation-samplers.gltf`'s three clips the library can't sample) are refused at every node and
   give no palette; a pose of that one sample gives the same world matrices to the bit;
@@ -86,30 +102,46 @@ with a matrix, one under a rotated parent scaled by 2):
   animates it); 25 plain poses with a clip the library can't sample are refused alike by the three calls. Under a dig
   on the upper mask, the root, pelvis and legs are the walk's world matrices to the bit; setting that mask to 0 at
   every node brings the chest back to the walk's (the next call reads the mask as set);
-- **refusals:** 48 checks, each output untouched; the hooks refuse as they did;
-- **the hooks unchanged:** `Tests/btbh_gpu_animation_hook_hash.h` hashes their outputs (palettes, local transforms and
-  results: plain blends of one to four samples on each fixture, refused clips and skins included, 24 layered blends on
-  the rig, and refused calls; 185 calls) to `0x921a5b2823baf6d4`, the value the same code gives linked against 0.30.0's
-  `btbh_gpu_model.c` (`d6e88048`, compiled with the build's own flags beside this branch's library). The test checks it
-  with MSVC on x64 and prints it elsewhere (another compiler may contract a multiply and an add). Their signatures are
-  checked against the header's at compile time.
+- **all nodes at once:** 382 calls of `_world_matrices` (at rest, every clip and time, every pose above), each every
+  node's `_node_world_matrix` to the bit, or refused alike with its output untouched (one matrix past the nodes never
+  written);
+- **names:** the 18 clips' names are cgltf's, `idle-clip.gltf`'s unnamed clip `NULL`, past the clips `NULL`, the same
+  pointer each call; v2's way to its leg heights on `idle-clip.gltf`: the clip named Idle found, its first pose's foot
+  at 0.5 high, where the rest pose (lying on its back) puts it at 0.2;
+- **refusals:** 71 checks, each output untouched; a refused `set_samples` (a negative weight, no samples) keeps the
+  pose's world matrices; the hooks refuse as they did;
+- **the hooks, a record:** `Tests/btbh_gpu_animation_hook_hash.h` hashes their outputs (palettes, local transforms and
+  results: plain blends of one to four samples on the seven first fixtures, refused clips and skins included, 24
+  layered blends on the rig, and refused calls; 185 calls). With MSVC 19.44 on x64, `/O2 /MD`, it is
+  `0x921a5b2823baf6d4` on this branch and on 0.30.0's `btbh_gpu_model.c` (`d6e88048`, compiled with the build's flags
+  and linked beside this branch's library). The test prints it beside that record and doesn't gate on it: the shortest
+  slerp's `acosf` and `sinf` come from the C runtime, and the UCRT's debug build rounds them differently from its
+  release build (the review measured `0x0038ce2792e48925` with `/MDd`, on both commits: 1 to 80 ULP in 10 floats), as
+  another Windows or CPU may. The palettes' bits are pinned by world x inverse bind = palette above. The hooks'
+  signatures are checked against the header's at compile time.
 
 Not run here: the Mac (`check.sh`, Metal), the phone, v2.
 
 #### v2: to adopt it (ADOPT)
-1. **Pin and bindings:** `renderer.pin` to the release; regenerate for the three queries, `BTBH_GPU_ANIMATION_REST`,
-   `BTBH_GPU_HAS_ANIMATION_SKELETON_TRANSFORMS` and the two hooks (they return C `bool`). No struct changed, no shader.
+1. **Pin and bindings:** `renderer.pin` to the release; regenerate for `btbh_gpu_animation_library_animation_name`,
+   the five queries, `BTBH_GPU_ANIMATION_REST`, `BTBH_GPU_HAS_ANIMATION_SKELETON_TRANSFORMS` and the two hooks (which
+   return `uint8_t`: `u8` in Rust, 1 or 0). No struct changed, no shader.
 2. **Drop v2's own declarations** of `btbh_gpu_animation_pose_sample_skin` and
-   `btbh_gpu_animation_pose_sample_local_transforms` in its tests and use the bindings' (the same signatures).
-3. **Leg heights without re-reading the glTF:** once a library is loaded, for each leg node (found with `node_count`,
-   `node_name`, `node_parent`, and `skin_joint_node` for joints), call
-   `btbh_gpu_animation_library_node_world_matrix(library, BTBH_GPU_ANIMATION_REST, 0, node, m)` and read `m[13]`, the
-   height in the model's space (`m[12..14]` the position); then drop the glTF read. It is `cgltf_node_transform_world`'s
-   matrix within 1e-5 (the node hierarchy only: the skinned mesh node's own transform isn't in it, as glTF ignores it
-   for skinned vertices); apply the instance's transform as v2 does today. For heights in motion, the clip at a time or
-   `btbh_gpu_animation_pose_node_world_matrix` on the kaiju's pose.
+   `btbh_gpu_animation_pose_sample_local_transforms` in its tests (they say `bool`) and use the bindings', comparing the
+   result with `!= 0`.
+3. **Leg heights without re-reading the glTF,** in the same pose as today (`pose_mask.rs`'s `probe_heights`, the idle
+   clip at time 0, since a bind pose such as the mecha's lies on its back): once a library is loaded, find the idle
+   clip by name (`btbh_gpu_animation_library_animation_name` over the clips, `report.animation_count` of them, with
+   v2's own name rule), then call `btbh_gpu_animation_library_world_matrices(library, idle, 0.0f, m, node_count)` once
+   and read each leg node's `m[node * 16 + 13]`, its height in the model's space (`[12..14]` its position). Only when a
+   kaiju has no idle clip, pass `BTBH_GPU_ANIMATION_REST` (the file's node transforms). The leg nodes as today, by
+   `node_count`, `node_name`, `node_parent`, and `skin_joint_node` for joints. Then drop the glTF read. The matrices are
+   the palettes' own (cgltf's `cgltf_node_transform_world` within 1e-5 at rest: the node hierarchy only, without the
+   skinned mesh node's transform, which glTF ignores for skinned vertices); apply the instance's transform as v2 does
+   today. For heights in motion, `btbh_gpu_animation_pose_world_matrices` on the kaiju's pose.
 4. **Check:** the masks built from the new heights are the ones v2 builds today (the same weight at every node of the
-   kaiju and the army), and v2's tests pass with the header's declarations.
+   kaiju and the army; the mecha's from its idle clip, not its bind pose), and v2's tests pass with the header's
+   declarations.
 
 ### 0.30.0: pose layers (RFC 0027)
 

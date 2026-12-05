@@ -1,8 +1,6 @@
 #ifndef BTBH_GPU_H
 #define BTBH_GPU_H
 
-/* stdbool.h for the two animation test hooks' bool (since 0.31.0); in C++ bool is the language's. */
-#include <stdbool.h>
 #include <stdint.h>
 
 #if defined(__cplusplus)
@@ -5471,24 +5469,35 @@ uint8_t btbh_gpu_animation_pose_set_layered_samples(
 /* Defined when the skeleton queries, BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY and the two pose calls above exist (since
  * 0.30.0). */
 #define BTBH_GPU_HAS_ANIMATION_POSE_LAYERS 1
-/* Skeleton transforms (since 0.31.0), on the CPU: a node's rest transform, and its world matrix at rest, in a clip at a
- * time or in a pose, computed as the palettes are (the same sampling and composition, the same arithmetic in the same
- * order), so a joint's palette matrix is its node's world matrix times its inverse bind matrix, to the bit.
+/* Skeleton transforms (since 0.31.0), on the CPU: a clip's name, a node's rest transform, and node world matrices at
+ * rest, in a clip at a time or in a pose, computed as the palettes are (the same sampling and composition, the same
+ * arithmetic in the same order), so a joint's palette matrix is its node's world matrix times its inverse bind matrix,
+ * to the bit.
  * - A matrix is 16 floats, column-major as the palettes and glTF: row r, column c at [c * 4 + r], the translation in
  *   [12], [13] and [14]; it maps a point p (a column vector) to M p.
  * - A world matrix is in the model's space (the glTF scene's, where its skinned vertices land), before the instance's
  *   transform: the node's parent's world matrix times the node's local matrix (a root's is its local matrix). The
  *   node's height in the model is [13].
  * - Each call returns 1, or 0 and leaves its outputs untouched: a NULL library, pose or output, a node past the count
- *   (btbh_gpu_animation_library_node_count), and as each says.
- * - A world matrix call samples anew: it allocates scratch for every node and composes every node's world matrix (a
- *   pose's call blends every sample, as its palette does), so read the nodes a frame needs once a frame. */
-/* The clip index that asks btbh_gpu_animation_library_node_world_matrix for the rest pose. */
+ *   (btbh_gpu_animation_library_node_count) or another node count, and as each says.
+ * - A world matrix call samples anew: it allocates scratch for every node, samples (a pose's call blends every sample,
+ *   as its palette does) and composes every node's world matrix, then copies out one node's (_node_world_matrix) or
+ *   every node's (_world_matrices). For more than one node, take them all in one call: k _node_world_matrix calls do
+ *   that work k times. Read them once a frame, not once a vertex. */
+/* The clip's glTF name, NUL-terminated, valid while the library lives; NULL when the clip has none or past the clips
+ * (the library load's report.animation_count). Find a clip by name with it (an idle clip, say). */
+const char *btbh_gpu_animation_library_animation_name(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t animation_index
+);
+/* The clip index that asks btbh_gpu_animation_library_node_world_matrix and _world_matrices for the rest pose. */
 #define BTBH_GPU_ANIMATION_REST 0xFFFFFFFFu
 /* The node's rest transform as the library decoded it, the transform every clip's channels start from: its translation,
  * rotation (x, y, z, w) and scale, each the file's floats (the rotation as written, not normalised; the matrices
  * normalise it), or the identity's part where the node gives none (0; 0, 0, 0, 1; 1). A node with a matrix gives the
- * identity's parts: the library keeps its matrix whole, not decomposed, and the world matrices below use it. */
+ * identity's parts: the library keeps its matrix whole, not decomposed, and the world matrices below use it. The rest
+ * pose is the nodes' transforms in the file, which may not be a pose a rig stands in (a bind pose lying on its back):
+ * measure a standing rig in a clip's first pose (its idle clip at time 0) where it has one. */
 uint8_t btbh_gpu_animation_library_node_rest_transform(
     const BTBHGPUAnimationLibrary *library,
     uint32_t node_index,
@@ -5511,6 +5520,15 @@ uint8_t btbh_gpu_animation_library_node_world_matrix(
     uint32_t node_index,
     float matrix[16]
 );
+/* Every node's world matrix at once, as _node_world_matrix gives each (the same bits): node_count * 16 floats in
+ * `matrices`, by library node; node_count the library's node count (another count is refused). One call's work. */
+uint8_t btbh_gpu_animation_library_world_matrices(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t animation_index,
+    float time,
+    float *matrices,
+    uint32_t node_count
+);
 /* The node's world matrix in the pose's current samples, as a scene draws the pose (BTBHGPUSceneGeometryBatch.
  * animation_pose): their blend (btbh_gpu_animation_pose_set_samples), or the layers over the base when a sample is
  * masked and there are two or more (btbh_gpu_animation_pose_set_layered_samples, its masks as set when called). Also
@@ -5520,16 +5538,23 @@ uint8_t btbh_gpu_animation_pose_node_world_matrix(
     uint32_t node_index,
     float matrix[16]
 );
-/* For tests and tools (public since 0.31.0; internal before, the same functions and signatures): a pose's palette and
- * local transforms computed on the CPU, as a scene samples the pose, without the palettes a window keeps across
- * presents (each call samples anew and allocates its scratch). A scene samples its poses itself: these aren't needed
- * to draw one. They return bool (stdbool.h), unlike the calls above.
+/* Every node's world matrix in the pose at once, as _node_world_matrix gives each (the same bits): node_count * 16
+ * floats, node_count the library's node count (another count is refused). One blend. */
+uint8_t btbh_gpu_animation_pose_world_matrices(
+    const BTBHGPUAnimationPose *pose,
+    float *matrices,
+    uint32_t node_count
+);
+/* For tests and tools (public since 0.31.0; internal before, the same functions, their result a uint8_t now where it was
+ * a bool): a pose's palette and local transforms computed on the CPU, as a scene samples the pose, without the palettes
+ * a window keeps across presents (each call samples anew and allocates its scratch). A scene samples its poses itself:
+ * these aren't needed to draw one.
  * The skin's palette for the pose: the skin's joint count (btbh_gpu_animation_library_skin_joint_count) of matrices,
  * 16 floats each, column-major (above), each joint's world matrix times its inverse bind matrix, the bone palette a
- * scene draws the pose with. matrix_capacity: the matrices `matrices` has room for, at least the joint count. False,
- * the matrices untouched: a NULL pose or matrices, a pose without samples, a skin past the count or without joints, a
- * capacity below the joint count, a clip or skin the library can't sample. */
-bool btbh_gpu_animation_pose_sample_skin(
+ * scene draws the pose with. matrix_capacity: the matrices `matrices` has room for, at least the joint count. Returns
+ * 1, or 0 with the matrices untouched: a NULL pose or matrices, a pose without samples, a skin past the count or
+ * without joints, a capacity below the joint count, a clip or skin the library can't sample. */
+uint8_t btbh_gpu_animation_pose_sample_skin(
     const BTBHGPUAnimationPose *pose,
     uint32_t skin_index,
     float *matrices,
@@ -5539,17 +5564,18 @@ bool btbh_gpu_animation_pose_sample_skin(
  * x, y, z, w, scale) by library node, node_count the library's node count. The base, or the layers over it when a
  * sample is masked and there are two or more (the palette's blend, the same arithmetic in the same order). Each
  * sample starts from the rest transforms (btbh_gpu_animation_library_node_rest_transform): a node with a matrix that
- * no sample animates blends the identity's parts here, though the palettes use its matrix. False, the arrays
- * untouched: a NULL pose or array, a pose without samples, another node count, a clip the library can't sample. */
-bool btbh_gpu_animation_pose_sample_local_transforms(
+ * no sample animates blends the identity's parts here, though the palettes use its matrix. Returns 1, or 0 with the
+ * arrays untouched: a NULL pose or array, a pose without samples, another node count, a clip the library can't
+ * sample. */
+uint8_t btbh_gpu_animation_pose_sample_local_transforms(
     const BTBHGPUAnimationPose *pose,
     float *translations,
     float *rotations,
     float *scales,
     uint32_t node_count
 );
-/* Defined when BTBH_GPU_ANIMATION_REST, the three skeleton transform calls and the two test hooks above are in this
- * header (since 0.31.0). */
+/* Defined when btbh_gpu_animation_library_animation_name, BTBH_GPU_ANIMATION_REST, the five skeleton transform calls
+ * and the two test hooks above are in this header (since 0.31.0). */
 #define BTBH_GPU_HAS_ANIMATION_SKELETON_TRANSFORMS 1
 void btbh_gpu_animation_pose_destroy(
     BTBHGPUAnimationPose *pose

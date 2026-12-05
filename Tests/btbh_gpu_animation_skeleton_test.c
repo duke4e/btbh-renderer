@@ -1,12 +1,15 @@
 /* Skeleton transforms (since 0.31.0) and the two animation test hooks made public, on the CPU.
  *
  * - Rest: each node's rest transform is cgltf's reading of the node to the bit (its translation, rotation and scale, or
- *   the identity's parts where it gives none or has a matrix), on the seven fixtures with clips; its local matrix
+ *   the identity's parts where it gives none or has a matrix), on the eight fixtures with clips; its local matrix
  *   (its matrix, or its parts through the library's arithmetic) is cgltf_node_transform_local's, and its world matrix
  *   at rest cgltf_node_transform_world's, within 1e-5 (cgltf composes in another order and doesn't normalise a
  *   rotation), and its parent's world matrix times its local matrix to the bit (the library's arithmetic, copied
  *   below). animation-samplers.gltf has two nodes with a matrix, one under a rotated and scaled parent. The rig's leg
  *   heights at rest.
+ * - Clip names: btbh_gpu_animation_library_animation_name against cgltf's (NULL for an unnamed clip and past the clips).
+ *   Tests/Fixtures/idle-clip.gltf lies on its back at rest and stands in its Idle clip: the foot's height found as v2
+ *   finds it (the idle clip by name, at time 0) differs from the rest pose's.
  * - A clip at a time: every clip at seven times (before its keys, on them, past them): for each skin the library
  *   samples, each joint's node's world matrix times its inverse bind is the palette's matrix to the bit; a clip the
  *   library can't sample is refused at every node and gives no palette; a pose of that one sample gives the same world
@@ -15,9 +18,13 @@
  *   and one of half at every node, strengths 1e-6 to 1.5, no base): the same against the pose's palette, and the pose's
  *   local transforms (btbh_gpu_animation_pose_sample_local_transforms) composed with the library's arithmetic give its
  *   world matrices to the bit.
+ * - All nodes at once: btbh_gpu_animation_library_world_matrices and btbh_gpu_animation_pose_world_matrices give every
+ *   node's _node_world_matrix to the bit, wherever the tests above call it, and refuse alike.
  * - Refusals: each returns 0 and leaves its outputs untouched.
- * - The hooks: their signatures are the public header's, and their outputs over the fixtures hash to what they gave on
- *   0.30.0 (Tests/btbh_gpu_animation_hook_hash.h; recorded with MSVC on x64, checked there, printed elsewhere). */
+ * - The hooks: their signatures are the public header's (uint8_t results). Their outputs over the fixtures are hashed
+ *   (Tests/btbh_gpu_animation_hook_hash.h) and printed beside 0.30.0's value with the release UCRT: informational, not
+ *   a gate, since the UCRT's acosf and sinf (the shortest slerp's) round differently in its debug build and may with
+ *   another Windows or CPU. The palettes' bits are pinned by world x inverse bind = palette above. */
 #undef NDEBUG
 
 #include "btbh_gpu_internal.h"
@@ -41,13 +48,15 @@
 #endif
 
 /* The hooks' signatures, as the public header declares them (a mismatch is an error under /W4 /WX and -Werror). */
-typedef bool (*SampleSkinHook)(const BTBHGPUAnimationPose *, uint32_t, float *, uint32_t);
-typedef bool (*SampleLocalTransformsHook)(const BTBHGPUAnimationPose *, float *, float *, float *, uint32_t);
+typedef uint8_t (*SampleSkinHook)(const BTBHGPUAnimationPose *, uint32_t, float *, uint32_t);
+typedef uint8_t (*SampleLocalTransformsHook)(const BTBHGPUAnimationPose *, float *, float *, float *, uint32_t);
 static const SampleSkinHook sample_skin_hook = btbh_gpu_animation_pose_sample_skin;
 static const SampleLocalTransformsHook sample_local_transforms_hook = btbh_gpu_animation_pose_sample_local_transforms;
 
-/* The hooks' hash on 0.30.0 (d6e88048's btbh_gpu_model.c, MSVC 19.44 x64 /O2, Release): see the hash's header. */
-#define HOOK_HASH_0300 UINT64_C(0x921a5b2823baf6d4)
+/* The hooks' hash on 0.30.0 (d6e88048's btbh_gpu_model.c, MSVC 19.44 x64 /O2 /MD: the release UCRT, Windows 10 on this
+   desktop's CPU), and on this branch there: see the hash's header. The debug UCRT (/MDd) gives 0x0038ce2792e48925 on
+   both (the review's measurement). A record, not a gate. */
+#define HOOK_HASH_0300_RELEASE_UCRT UINT64_C(0x921a5b2823baf6d4)
 #define HOOK_HASH_CALLS 185u
 
 static unsigned check_count;
@@ -69,6 +78,7 @@ static const char *const fixtures[] = {
     "skinned-two-part.gltf",
     "winding-cube-skinned.gltf",
     "animation-samplers.gltf",
+    "idle-clip.gltf",
 };
 #define FIXTURE_COUNT ((uint32_t)(sizeof(fixtures) / sizeof(fixtures[0])))
 
@@ -314,6 +324,44 @@ static bool palette_from_worlds(
     return same;
 }
 
+/* ------------------------------------------------------------------ all nodes at once */
+
+static uint32_t all_node_calls;
+
+/* btbh_gpu_animation_library_world_matrices (made) gives every node's per-node world matrix (`worlds`) to the bit, or
+   (refused) leaves its output untouched; one matrix past the nodes stays untouched either way. */
+static void check_library_all(
+    const BTBHGPUAnimationLibrary *library,
+    uint32_t animation_index,
+    float time,
+    const float *worlds,
+    bool made
+) {
+    const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
+    float *all = malloc(((size_t)node_count + 1u) * 16u * sizeof(float));
+    CHECK(all != NULL);
+    fill_sentinel(all, ((size_t)node_count + 1u) * 16u);
+    const uint8_t result = btbh_gpu_animation_library_world_matrices(library, animation_index, time, all, node_count);
+    CHECK(result == (made ? 1u : 0u));
+    CHECK(made ? same_bits(all, worlds, (size_t)node_count * 16u) : is_sentinel(all, (size_t)node_count * 16u));
+    CHECK(is_sentinel(&all[(size_t)node_count * 16u], 16u));
+    all_node_calls += 1u;
+    free(all);
+}
+
+/* The same for btbh_gpu_animation_pose_world_matrices. */
+static void check_pose_all(const BTBHGPUAnimationPose *pose, uint32_t node_count, const float *worlds, bool made) {
+    float *all = malloc(((size_t)node_count + 1u) * 16u * sizeof(float));
+    CHECK(all != NULL);
+    fill_sentinel(all, ((size_t)node_count + 1u) * 16u);
+    const uint8_t result = btbh_gpu_animation_pose_world_matrices(pose, all, node_count);
+    CHECK(result == (made ? 1u : 0u));
+    CHECK(made ? same_bits(all, worlds, (size_t)node_count * 16u) : is_sentinel(all, (size_t)node_count * 16u));
+    CHECK(is_sentinel(&all[(size_t)node_count * 16u], 16u));
+    all_node_calls += 1u;
+    free(all);
+}
+
 /* ------------------------------------------------------------------ rest */
 
 /* Returns the nodes with a matrix. */
@@ -381,6 +429,8 @@ static uint32_t test_rest(const char *name) {
                   library, BTBH_GPU_ANIMATION_REST, -INFINITY, node, again) == 1u);
         CHECK(same_bits(matrix, again, 16u));
     }
+    check_library_all(library, BTBH_GPU_ANIMATION_REST, 0.0f, world, true);
+    check_library_all(library, BTBH_GPU_ANIMATION_REST, nan_value(), world, true);
     if (strcmp(name, "layered-rig.gltf") == 0) {
         /* The leg heights v2 read from the file: the shins at 1 - 0.1 - 0.45, the thighs at 0.9, 0.2 to each side. */
         float shin_left[16];
@@ -446,6 +496,7 @@ static void test_clips(const char *name, ClipCounts *counts) {
             if (made == 0u) {
                 counts->refused += 1u;
             }
+            check_library_all(library, clip, times[step], world, made > 0u);
             for (uint32_t skin = 0u; skin < skin_count; skin += 1u) {
                 const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(library, skin);
                 if (joint_count == 0u) {
@@ -475,6 +526,7 @@ static void test_clips(const char *name, ClipCounts *counts) {
                 CHECK(posed == (made > 0u ? 1u : 0u));
                 CHECK(posed ? same_bits(matrix, &world[node * 16u], 16u) : is_sentinel(matrix, 16u));
             }
+            check_pose_all(pose, node_count, world, made > 0u);
             btbh_gpu_animation_pose_destroy(pose);
         }
     }
@@ -525,9 +577,10 @@ static uint32_t check_pose(
         made += btbh_gpu_animation_pose_node_world_matrix(pose, node, &world[node * 16u]);
     }
     CHECK(made == 0u || made == node_count);
+    check_pose_all(pose, node_count, world, made > 0u);
     fill_sentinel(locals, (size_t)node_count * 10u);
     const bool local = sample_local_transforms_hook(
-        pose, locals, locals + (size_t)node_count * 3u, locals + (size_t)node_count * 7u, node_count);
+        pose, locals, locals + (size_t)node_count * 3u, locals + (size_t)node_count * 7u, node_count) != 0u;
     CHECK(local == (made > 0u));
     uint32_t palettes = 0u;
     if (made > 0u) {
@@ -550,7 +603,7 @@ static uint32_t check_pose(
         }
         float *palette = malloc((size_t)joint_count * 16u * sizeof(float));
         CHECK(palette != NULL);
-        if (sample_skin_hook(pose, skin, palette, joint_count)) {
+        if (sample_skin_hook(pose, skin, palette, joint_count) != 0u) {
             CHECK(made > 0u);
             CHECK(palette_from_worlds(data, skin, world, palette));
             palettes += 1u;
@@ -732,12 +785,31 @@ static uint32_t test_refusals(void) {
     CHECK(btbh_gpu_animation_library_node_world_matrix(library, refused_clip, 0.5f, 3u, matrix) == 0u);
     CHECK(is_sentinel(matrix, 16u));
 
+    /* Every node's at once: the same refusals, and a node count other than the library's (one less, one more, 0). */
+    float all[8 * 16];
+    fill_sentinel(all, 8u * 16u);
+    CHECK(btbh_gpu_animation_library_world_matrices(NULL, BTBH_GPU_ANIMATION_REST, 0.0f, all, node_count) == 0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, BTBH_GPU_ANIMATION_REST, 0.0f, NULL, node_count) == 0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, BTBH_GPU_ANIMATION_REST, 0.0f, all, 0u) == 0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, BTBH_GPU_ANIMATION_REST, 0.0f, all, node_count - 1u) ==
+          0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, BTBH_GPU_ANIMATION_REST, 0.0f, all, node_count + 1u) ==
+          0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, 0u, 0.0f, all, node_count + 1u) == 0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, clip_count, 0.0f, all, node_count) == 0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, 0u, nan_value(), all, node_count) == 0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, 0u, INFINITY, all, node_count) == 0u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, refused_clip, 0.5f, all, node_count) == 0u);
+    CHECK(is_sentinel(all, 8u * 16u));
+
     /* The pose's world matrix: a NULL pose or output, a pose without samples, a node past the count, a clip the library
-       can't sample; a refused set_samples keeps the samples it had. */
+       can't sample. A refused set_samples keeps the samples the pose had, and so its world matrices. */
     BTBHGPUAnimationPose *pose = btbh_gpu_animation_pose_create(library);
     CHECK(pose != NULL);
     CHECK(btbh_gpu_animation_pose_node_world_matrix(NULL, 0u, matrix) == 0u);
     CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, 0u, matrix) == 0u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(NULL, all, node_count) == 0u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, all, node_count) == 0u);
     const uint32_t clips[2] = {0u, refused_clip};
     const float times[2] = {0.3f, 0.6f};
     const float weights[2] = {0.7f, 0.4f};
@@ -745,10 +817,25 @@ static uint32_t test_refusals(void) {
     CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, node_count, matrix) == 0u);
     CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, UINT32_MAX, matrix) == 0u);
     CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, 0u, NULL) == 0u);
-    CHECK(is_sentinel(matrix, 16u));
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, NULL, node_count) == 0u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, all, 0u) == 0u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, all, node_count - 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, all, node_count + 1u) == 0u);
+    CHECK(is_sentinel(matrix, 16u) && is_sentinel(all, 8u * 16u));
+    {
+        float kept[16];
+        float again[16];
+        const float negative[1] = {-0.5f};
+        CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, 2u, kept) == 1u);
+        CHECK(btbh_gpu_animation_pose_set_samples(pose, &clips[1], times, negative, 1u) == 0u);
+        CHECK(btbh_gpu_animation_pose_set_samples(pose, clips, times, weights, 0u) == 0u);
+        CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, 2u, again) == 1u);
+        CHECK(same_bits(kept, again, 16u));
+    }
     CHECK(btbh_gpu_animation_pose_set_samples(pose, clips, times, weights, 2u) == 1u);
     CHECK(btbh_gpu_animation_pose_node_world_matrix(pose, 0u, matrix) == 0u);
-    CHECK(is_sentinel(matrix, 16u));
+    CHECK(btbh_gpu_animation_pose_world_matrices(pose, all, node_count) == 0u);
+    CHECK(is_sentinel(matrix, 16u) && is_sentinel(all, 8u * 16u));
 
     /* The hooks refuse as they did (their outputs untouched): no pose, no output, a short capacity, a skin past the
        count, another node count. */
@@ -759,24 +846,84 @@ static uint32_t test_refusals(void) {
     CHECK(joint_count == 5u);
     fill_sentinel(palette, 8u * 16u);
     fill_sentinel(locals, 8u * 10u);
-    CHECK(!btbh_gpu_animation_pose_sample_skin(NULL, 0u, palette, joint_count));
-    CHECK(!btbh_gpu_animation_pose_sample_skin(pose, 0u, NULL, joint_count));
-    CHECK(!btbh_gpu_animation_pose_sample_skin(pose, 0u, palette, joint_count - 1u));
-    CHECK(!btbh_gpu_animation_pose_sample_skin(pose, btbh_gpu_animation_library_skin_count(library), palette, 8u));
-    CHECK(!btbh_gpu_animation_pose_sample_local_transforms(NULL, locals, locals + 24, locals + 56, node_count));
-    CHECK(!btbh_gpu_animation_pose_sample_local_transforms(pose, locals, locals + 24, locals + 56, node_count + 1u));
-    CHECK(!btbh_gpu_animation_pose_sample_local_transforms(pose, locals, NULL, locals + 56, node_count));
+    CHECK(btbh_gpu_animation_pose_sample_skin(NULL, 0u, palette, joint_count) == 0u);
+    CHECK(btbh_gpu_animation_pose_sample_skin(pose, 0u, NULL, joint_count) == 0u);
+    CHECK(btbh_gpu_animation_pose_sample_skin(pose, 0u, palette, joint_count - 1u) == 0u);
+    CHECK(btbh_gpu_animation_pose_sample_skin(pose, btbh_gpu_animation_library_skin_count(library), palette, 8u) == 0u);
+    CHECK(btbh_gpu_animation_pose_sample_local_transforms(NULL, locals, locals + 24, locals + 56, node_count) == 0u);
+    CHECK(btbh_gpu_animation_pose_sample_local_transforms(pose, locals, locals + 24, locals + 56, node_count + 1u) ==
+          0u);
+    CHECK(btbh_gpu_animation_pose_sample_local_transforms(pose, locals, NULL, locals + 56, node_count) == 0u);
     CHECK(is_sentinel(palette, 8u * 16u) && is_sentinel(locals, 8u * 10u));
-    CHECK(btbh_gpu_animation_pose_sample_skin(pose, 0u, palette, joint_count));
-    CHECK(btbh_gpu_animation_pose_sample_local_transforms(pose, locals, locals + 21, locals + 49, node_count));
+    CHECK(btbh_gpu_animation_pose_sample_skin(pose, 0u, palette, joint_count) == 1u);
+    CHECK(btbh_gpu_animation_pose_sample_local_transforms(pose, locals, locals + 21, locals + 49, node_count) == 1u);
     btbh_gpu_animation_pose_destroy(pose);
     btbh_gpu_animation_library_destroy(library);
     free(path);
     return check_count - before;
 }
 
+/* ------------------------------------------------------------------ clip names, and v2's leg heights */
+
+/* Each clip's name against cgltf's (NULL for an unnamed clip), NULL past the clips. Returns the clips named. */
+static uint32_t test_names(const char *name) {
+    char *path = fixture_path(name);
+    uint32_t clip_count = 0u;
+    BTBHGPUAnimationLibrary *library = load_library(path, &clip_count);
+    cgltf_data *data = parse_reference(path);
+    CHECK(clip_count == data->animations_count);
+    uint32_t named = 0u;
+    for (uint32_t clip = 0u; clip < clip_count; clip += 1u) {
+        const char *clip_name = btbh_gpu_animation_library_animation_name(library, clip);
+        const char *expected = data->animations[clip].name;
+        CHECK((clip_name == NULL) == (expected == NULL));
+        CHECK(clip_name == NULL || strcmp(clip_name, expected) == 0);
+        /* The same pointer each call: valid while the library lives. */
+        CHECK(btbh_gpu_animation_library_animation_name(library, clip) == clip_name);
+        named += clip_name != NULL ? 1u : 0u;
+    }
+    CHECK(btbh_gpu_animation_library_animation_name(library, clip_count) == NULL);
+    CHECK(btbh_gpu_animation_library_animation_name(library, BTBH_GPU_ANIMATION_REST) == NULL);
+    cgltf_free(data);
+    btbh_gpu_animation_library_destroy(library);
+    free(path);
+    return named;
+}
+
+/* idle-clip.gltf: Hips (0.2 up, turned -90 degrees about x: lying on its back) and its Foot 1 below it; an unnamed clip
+   moving the hips, and Idle, which stands them up 1.5 high. The foot's height as v2 measures it (ADOPT): the clip
+   named Idle at time 0, every node in one call; at rest it would be 0.2, the foot sticking out level with the hips. */
+static void test_idle_heights(void) {
+    enum { HIPS = 0, FOOT = 1 };
+    char *path = fixture_path("idle-clip.gltf");
+    uint32_t clip_count = 0u;
+    BTBHGPUAnimationLibrary *library = load_library(path, &clip_count);
+    const uint32_t node_count = btbh_gpu_animation_library_node_count(library);
+    CHECK(clip_count == 2u && node_count == 2u);
+    CHECK(btbh_gpu_animation_library_animation_name(library, 0u) == NULL);
+    uint32_t idle = BTBH_GPU_ANIMATION_REST;
+    for (uint32_t clip = 0u; clip < clip_count; clip += 1u) {
+        const char *clip_name = btbh_gpu_animation_library_animation_name(library, clip);
+        if (clip_name != NULL && strcmp(clip_name, "Idle") == 0) {
+            idle = clip;
+        }
+    }
+    CHECK(idle == 1u);
+    float standing[2 * 16];
+    float lying[2 * 16];
+    CHECK(btbh_gpu_animation_library_world_matrices(library, idle, 0.0f, standing, node_count) == 1u);
+    CHECK(btbh_gpu_animation_library_world_matrices(library, BTBH_GPU_ANIMATION_REST, 0.0f, lying, node_count) == 1u);
+    CHECK(fabsf(standing[HIPS * 16u + 13u] - 1.5f) <= 1e-6f && fabsf(standing[FOOT * 16u + 13u] - 0.5f) <= 1e-6f);
+    CHECK(fabsf(standing[FOOT * 16u + 14u]) <= 1e-6f);
+    CHECK(fabsf(lying[FOOT * 16u + 13u] - 0.2f) <= 1e-6f && fabsf(lying[FOOT * 16u + 14u] - 1.0f) <= 1e-6f);
+    btbh_gpu_animation_library_destroy(library);
+    free(path);
+}
+
 int main(void) {
+    CHECK(btbh_gpu_animation_library_animation_name(NULL, 0u) == NULL);
     uint32_t matrix_nodes = 0u;
+    uint32_t named_clips = 0u;
     ClipCounts clip_counts;
     (void)memset(&clip_counts, 0, sizeof(clip_counts));
     uint32_t plain_palettes = 0u;
@@ -785,8 +932,10 @@ int main(void) {
         matrix_nodes += test_rest(fixtures[index]);
         test_clips(fixtures[index], &clip_counts);
         plain_palettes += test_plain_poses(fixtures[index], &refused_poses);
+        named_clips += test_names(fixtures[index]);
     }
     CHECK(matrix_nodes == 2u);
+    test_idle_heights();
     CHECK(clip_counts.refused > 0u && refused_poses > 0u);
     const uint32_t layered_palettes = test_layered_poses();
     const uint32_t refusal_checks = test_refusals();
@@ -799,16 +948,22 @@ int main(void) {
     printf("poses: %u plain and %u layered palettes from the poses' world matrices to the bit, their local transforms "
            "composing to them; %u plain poses refused alike\n",
            plain_palettes, layered_palettes, refused_poses);
+    printf("all nodes at once: %u calls, every node's per-node world matrix to the bit or refused alike\n",
+           all_node_calls);
+    printf("names: %u clips named as cgltf names them, an unnamed one NULL; the idle clip found by name\n", named_clips);
     printf("refusals: %u checks, outputs untouched\n", refusal_checks);
 
+    /* The hooks' hash: printed, not checked (see HOOK_HASH_0300_RELEASE_UCRT). */
     uint32_t calls = 0u;
     const uint64_t hash = btbh_hook_hash(BTBH_GPU_FIXTURE_DIR, &calls);
-    printf("hooks: %u calls, hash 0x%016llx (0.30.0's 0x%016llx)\n", calls, (unsigned long long)hash,
-           (unsigned long long)HOOK_HASH_0300);
     CHECK(calls == HOOK_HASH_CALLS);
-#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
-    CHECK(hash == HOOK_HASH_0300);
-#endif
+    printf("hooks (a record, not a gate): %u calls, hash 0x%016llx\n", calls, (unsigned long long)hash);
+    if (hash != HOOK_HASH_0300_RELEASE_UCRT) {
+        printf("  not 0x%016llx, the value 0.30.0 and this branch give with the release UCRT on the desktop that "
+               "recorded it: another C runtime's acosf and sinf (the debug UCRT's, another Windows's or CPU's) round "
+               "differently\n",
+               (unsigned long long)HOOK_HASH_0300_RELEASE_UCRT);
+    }
 
     printf("btbh_gpu_animation_skeleton_test: %u checks passed\n", check_count);
     return 0;

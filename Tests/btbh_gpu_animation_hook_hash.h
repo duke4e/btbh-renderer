@@ -5,8 +5,11 @@
  * calls. FNV-1a, 64 bits.
  *
  * It calls only what 0.30.0 had, so the same code compiled against 0.30.0's src/gpu/btbh_gpu_model.c (d6e88048) gives
- * the value the hooks had before they moved; btbh_gpu_animation_skeleton_test checks it against that record. Include it
- * after btbh_gpu.h, <stdio.h>, <stdlib.h> and <string.h>. */
+ * the value the hooks had before they moved, with the same compiler, flags and C runtime: the shortest slerp's acosf
+ * and sinf come from the C runtime, and the UCRT's debug build (/MDd) rounds them differently from its release build
+ * (/MD), so the value moves with it (and may with another Windows or CPU). btbh_gpu_animation_skeleton_test prints it
+ * beside the release UCRT's record; it isn't a gate. Include it after btbh_gpu.h, <stdio.h>, <stdlib.h> and
+ * <string.h>. */
 #ifndef BTBH_GPU_ANIMATION_HOOK_HASH_H
 #define BTBH_GPU_ANIMATION_HOOK_HASH_H
 

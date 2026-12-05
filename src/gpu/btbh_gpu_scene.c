@@ -9143,7 +9143,7 @@ static bool btbh_gpu_scene_prepare_bones(
                                     (uint32_t)skin_index,
                                     palette,
                                     joint_count
-                                )
+                                ) != 0u
                                 : btbh_gpu_animation_library_sample_skin(
                                     batch->animation_library,
                                     batch->animation_index,

@@ -1486,7 +1486,7 @@ bool btbh_gpu_animation_library_sample_skin(
     uint32_t matrix_capacity
 );
 /* (btbh_gpu_animation_pose_sample_skin and btbh_gpu_animation_pose_sample_local_transforms are public since 0.31.0,
-   the same functions and signatures: btbh_gpu.h.) */
+   the same functions, their result a uint8_t where it was a bool: btbh_gpu.h.) */
 uint32_t btbh_gpu_animation_pose_skin_joint_count(
     const BTBHGPUAnimationPose *pose,
     uint32_t skin_index
