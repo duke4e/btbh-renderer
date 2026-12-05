@@ -6,6 +6,189 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.31.0: a dithered height fade (RFC 0028)
+
+On `feature/0.31.0-height-fade` (from `26177606`, RFC 0028's draft on `release/0.30.0`'s `4eed6f3a`), for Be The Bullet
+Hell v2's "Behind buildings: Above kaiju" camera: what stands at or above the player kaiju's highest point fades, the
+street-level city stays solid. RFC 0028 with every default of its "Questions for v2". New: one flags2 bit (the byte's
+last), one prewarm bit and one `HAS_` macro; no struct grows (the batch keeps its 288 bytes). Shaders: 16 new (146, all
+with metallibs); `production_model.frag.hlsl` gained `#if BTBH_HEIGHT_FADE` parts, and the 130 existing shaders' 393
+outputs are 0.30.0's byte for byte. A host that never sets the bit draws byte for byte as 0.30.0, opens no new file and
+makes no new pipeline (proofs below).
+
+Why: v2's camera mode keeps the camera above and behind the kaiju, where tall buildings hide it. Nothing fades part of
+an opaque batch today: transparency moves a whole batch out of the depth and the shadows, DISSOLVE and SHATTER come with
+their own motion and custom floats, `alpha_cutoff` has no height. v2 cuts its storeys and draws see-through copies.
+
+#### Added
+- **`BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE`** (flags2 bit 7, 128) and **`BTBH_GPU_SCENE_HAS_HEIGHT_FADE`**, on an
+  opaque batch:
+  - **The rule:** each instance's custom y is a height H and its custom z an amount F (clamped to 0..1);
+    `surface_parameters1.z` is the band B (world units, 0 or more) and `.w` the least opacity A (0..1). A fragment whose
+    world y (after `height_lift`, before `world_curvature`) lies at or above H is cut where
+    s = F (1 - A) saturate((y - H) / B) (B 0: 1 at or above H) exceeds its pixel's place in SHATTER's 4 x 4 ordered
+    pattern on the render target's pixels (`btbh_surface_coverage_visible`, 1 - s its coverage): a share s of each
+    4 x 4 block, to the nearest 1/16, the same pixels every frame (v2's A 0.2 at F 1 cuts 13 of 16: 0.1875 shows). Below
+    H, and wherever s is 0, the batch draws as without the bit, depth included. A NaN H or F cuts nothing (tested on the
+    bits, for Metal's fast math). A cut fragment leaves no colour, depth, motion or G-buffer value: SSAO, HBAO, SSR, the
+    distance pass, the volumes, the fog, the cascades' screen passes, FSR 3 and the phone TAAU see what is behind it.
+  - **Two paths, picked per batch and frame.** With `BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS` and the prepass running,
+    the prepass cuts (`production_prepass_fade.frag`, beside the fast shadow fragment shader, in its place) and the
+    opaque pass draws the batch at `EQUAL` without depth writes, with the scene files as they are: a kept pixel's depth
+    is the prepass's, a cut one's lies behind it, so `EQUAL` fails it early (`LESS_EQUAL`, the prepassed batches'
+    compare, would let it through and leave the wrong depth: RFC 0028, "`LESS_EQUAL` doesn't drop them"). Otherwise (no
+    `DEPTH_PREPASS`, `BTBH_GPU_SCENE_PREPASS=0`, a frame without a prepass) the scene shader's one discard cuts, from
+    the batch's `_fade` file at `LESS` with depth writes: `production_model_fade.frag` and the siblings of the files a
+    frame picks (`_2d_shadows`, `_unshadowed`, the cascades' three, the cover's six; on a lean frame the lean three),
+    found beside the host's fragment shader. A lean frame's faded batch keeps the lean tier (prepassed, its lean file at
+    `EQUAL`).
+  - **Whole, as without the bit:** the shadow maps (the sun's, the secondary sun's, the spot's, the omni cube), the
+    particle transmittance map, the radiance cascades' material sources.
+  - **Refused** by the presents (`BTBH_GPU_INVALID_ARGUMENT`, "GPU scene batch N: flags2 HEIGHT_FADE: ..."; a batch with
+    both bits names "flags2 DEPTH_PREPASS" for the rules they share), with the prepass or the fade switched off too: a
+    batch the transparent or refraction pass draws, `depth_compare` other than `LESS`, a stencil, `alpha_cutoff` above
+    0, `dug_by`, `DISSOLVE`, `SHATTER`, `PIXEL_WATER`, `ICE`, an animated model, `INSTANCE_UV_RECT`, a world detail with
+    a texture or a table with `map_layers` seeded by custom y or z, a band below 0, a least opacity outside 0..1. The
+    first five are the prepass's rules, kept with or without it: a template valid with the prepass is valid without.
+    The prewarms drop the bit from such a batch, as they do `DEPTH_PREPASS`'s.
+  - **A missing fade file** (shaders from before 0.31.0) fails the present or prewarm that needs it, naming it: "A faded
+    batch's fragment shader, <file>, is missing (build the shaders from 0.31.0 or later): <path>". A solid building
+    would hide, without a word, what the fade shows.
+- **`BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS`** (`prewarm_flags` bit 2, 4): a faded template also makes the
+  pipelines it draws with without the bit (with `DEPTH_PREPASS` the plain depth-only one and its `LESS_EQUAL` ones), so
+  the mode's toggle makes nothing; with `BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS` a prepassed faded template also
+  makes its `_fade` ones (and with both bits its `LESS` ones). Bit 3 and up stay refused.
+- **`BTBH_GPU_SCENE_HEIGHT_FADE`** (read once a present or prewarm): `0` checks the bit, then ignores it (every batch
+  draws byte for byte as without it: v2's A/B); `temporal` turns the pattern a place a present while FSR 3 or the phone
+  TAAU runs, so that the accumulation averages it (v2's look test; it flickers without them; the stable pattern is the
+  default).
+- **The cost log:** a frame's line (and a pass frame's) that drew a faded batch ends with `fade_draws=` (the opaque
+  pass's faded draws, both paths; a render into a target's join the next frame's line, as its draws do).
+- **Sixteen shaders:** `production_prepass_fade.frag` (no texture, one block: the band, the least opacity and the
+  phase; the scene vertex shaders' world position and custom floats at locations 2 and 5) and the fifteen
+  `production_model*_fade.frag` (each its sibling's source with `BTBH_HEIGHT_FADE 1`), on `production_height_fade.hlsli`
+  (its C copy `src/gpu/btbh_gpu_height_fade.h`). Their reflection is their siblings' to the byte: the fade reads
+  nothing new (the phase rides in `MaterialPBR.lamp_controls.z`, 0 and unread elsewhere). All make SPIR-V, MSL,
+  reflection and on the Mac a metallib.
+- **Pipelines of their own** (`BTBHGPUSceneHeightFadePipelines`, 1,740 pointers, about 14 KiB), made with a runtime's
+  first faded batch (a frame's or a prewarm's); the lazy creation log names them by their file and `depth=eq`.
+- **Tests:** `btbh_gpu_height_fade_test` (CPU, CTest `btbh_gpu_height_fade`: the C copy's steps, band, NaN and
+  infinities, phase; every refusal's text); `btbh_gpu_height_fade_smoke` (GPU, with `_runs_verify` and `_cost_log`
+  runs, in `check.ps1`'s and `check.sh`'s GPU lists); the order test's bit, prewarm bit, macro, offsets and run keys;
+  the flags smoke's bit 7 (taken now); the prepass smoke's unknown prewarm bits (from 3); the shader reflection test's
+  fade files. A test-only hook, `btbh_gpu_scene_set_height_fade_test_compare` (internal), for the smoke's negative
+  control.
+
+#### Changed
+- **The run keys:** the shared key leaves `HEIGHT_FADE` out (a faded batch and its unfaded twin continue one run in the
+  shadow passes and the cascades' sources); the opaque pass's key compares it always, and the prepass's too.
+- **`production_model.frag.hlsl`'s one discard** gains the fade's term under `BTBH_HEIGHT_FADE` (0 by default: the
+  preprocessor drops it from the 15 existing scene files, whose outputs are unchanged).
+
+#### Decisions where the RFC left room or was off
+- **The pattern's order, in words:** the RFC's prose called it SHATTER's "in reverse" (the pixels SHATTER keeps longest
+  cut first); its code, built as written, cuts first the pixels SHATTER drops first. The RFC is corrected ("As built").
+- **Rule 10** refuses only a world detail or table that draws (a texture, `map_layers`): only those read the seed.
+- **The missing file's message** takes the FX card's form, the file's name first.
+- **The smoke** is `Tests/btbh_gpu_height_fade_smoke.c` (the RFC named it `btbh_gpu_scene_height_fade_smoke`); it
+  reads each pixel's world y from the camera's ray met with the tower's face, not from the depth.
+
+#### Identity
+- **Shaders:** the 130 existing shaders' 393 outputs (SPIR-V, MSL, reflection) byte for byte against a build of
+  `26177606` (whose shaders are `4eed6f3a`'s: the RFC's commit touched docs only); 441 files now, 48 new.
+- **Pixels:** the 11 identity smokes against that build, four modes (plain, runs verified, runs off, through
+  `present_views`), 421 images each: 1,684 images, 0 px different, every run-verify window 0 mismatches. (The flags
+  smoke's bit 7, refused before, is drawn now on a batch whose custom floats are 0: its pictures are unchanged.)
+- **Nothing made:** a fresh window's first frame without the bit names no fade file and no `depth=eq` pipeline in the
+  lazy creation log. `BTBH_GPU_SCENE_HEIGHT_FADE=0`, F 0 and A 1 draw the unflagged frames to the byte, both paths.
+
+#### Cost
+Not measured: no bench was run for this change (the machine's perf lock wasn't taken). RFC 0028's estimates stand: about
+a dozen ALU a faded fragment; prepassed, the prepass's faded draws write their depth late and the opaque pass shades
+each pixel once (about neutral); otherwise a cut fragment runs the scene shader up to the discard and what shows behind
+it is shaded too: at the Deck preset on this desktop about +0.07-0.25 ms for a quarter of the frame faded, on v2's phone
+Low (lean) about +0.8-2.7 ms for a tenth. The frame bench's `+fade` modes and v2's `tools/gpu_cost.py` (RFC 0028, "The
+benches") are left to run. Memory: 14 KiB of pointers with the first faded batch; CPU: a 16-byte block a prepass run.
+
+#### Checks
+On this PC (Windows 10, Vulkan, RTX 3070 Ti): `tools/check.ps1` **85 of 85** (0.30.0's 81, and the CPU test, the smoke,
+its `_runs_verify` and `_cost_log` runs), 146 shaders with SPIR-V and MSL, the public headers C11 and C++17; `swift
+build` complete (0 warnings). The smoke (121 checks, the same under `BTBH_GPU_SCENE_RUNS=verify`, 12 run draws checked,
+0 mismatches): a tower 2 x 8 x 1 with H 3, B 1, A 0.2, F 1 before a red box, its 12,046 inside face pixels at 256 x 256:
+- the cut set the C copy's to the pixel (5,882 cut, 0 wrong, 0 within 1e-5 of a step, none off the face or below H),
+  every cut pixel what lies behind to the byte, every other pixel the unflagged frame's (the face below H, the ground,
+  the tower's 1,860 shadowed ground pixels), both paths, the two paths' frames the same to the byte;
+- the cut height (B 0): the lowest cut pixel 0.0018 above H, a row 0.0373; the band in eighths at B 4, the whole
+  blocks' cut share within 0.02 of their mean s (0.021/0.041 to 0.750/0.743); every whole block above H + B keeps 3 of
+  16 (398 blocks); F 0.5 cuts 6; A 1 and F 0 the unflagged frame; a faded and an unfaded instance in one batch (0 px on
+  the unfaded one); a lifted tower cut at the lifted y;
+- every file of the sixteen through both paths (the sun's, sun and omni, the spot's map alone, unshadowed, the
+  cascades' three, the cover's six, the lean three), each held as above, and each first frame naming one `_fade`
+  pipeline, one `production_prepass_fade.frag` and one `depth=eq`; under the cascades the frame that hides the tower
+  lights the ground round it differently (208 px: the cascades take the view's visibility), so there the tower's
+  pixels aren't compared against it (the cut set, the cut pixels' colours and the two paths still are, to the byte);
+- negative controls: the prepassed faded tower's opaque pipelines at `LESS_EQUAL` (the hook) let all 5,882 cut
+  fragments through (counted as wrong); the fade switched off, likewise;
+- `=temporal` without a temporal upscaler the stable frames to the byte; under FSR 3 (window frames) 8,267 px off the
+  stable ones, two stable windows 0 px apart;
+- the refusals by the present (eleven, each also with `BTBH_GPU_SCENE_HEIGHT_FADE=0` and with both bits under
+  `BTBH_GPU_SCENE_PREPASS=0`) and by the prewarm (passes; the unflagged render after it makes nothing);
+- the prewarm with bit 2, full and lean: the faded and unfaded frames after it make 0 pipelines and 0 shaders (without
+  bit 2 the unfaded frame makes 2); bit 3 refused;
+- a shader folder without the 48 fade files: the faded render fails naming `production_model_2d_shadows_fade.frag`,
+  the prepassed one `production_prepass_fade.frag`; an unflagged frame 0 px from the full folder's;
+- the cost log: `fade_draws=1` last on the four faded frames' lines, none on the two others.
+The CPU test: a block cuts round(16 s) over 1,601 shares; 22 refusals, 6 allowed materials. Not run here: the Mac
+(`check.sh`, the sixteen metallibs, the smoke on Metal), Linux, a Steam Deck, the phone, v2 itself.
+
+#### Known
+- **`EQUAL`'s corners** (prepassed only): a platform whose prepass and opaque pass don't compute the same depth leaves
+  a hole at a kept pixel (`BTBH_DEBUG_PREPASS=1` shows it magenta; NVIDIA holds the invariance, RADV and Metal are RFC
+  0016's open gates); an opaque batch drawn before a prepassed faded one that writes a farther depth (`ALWAYS`,
+  `GREATER`, `GREATER_EQUAL`, `NOT_EQUAL`) covers its kept pixels there (RFC 0028, question 7: accepted).
+- **FSR 3 and the phone TAAU** anti-alias the stable pattern's edges but don't blend it into a soft fade; in motion the
+  background behind a faded top is reprojected with the building's motion (FSR 3's depth dilation); the opaque pass
+  can't mark the reactive mask.
+- **On the phone (not prepassed, lean)** a cut fragment costs its shading up to the discard and what shows behind it:
+  keep F on the instances in the way.
+- **Not in the smoke:** `world_curvature` (the cut is at the unbent y by construction: the fragment shaders take the
+  unbent world position) and `BTBH_DEBUG_PREPASS`'s finders against a faded batch.
+
+#### For the Mac (only it can check)
+- **The sixteen metallibs** (`tools/check.sh` asks for them on Darwin): their MSL is generated and read here (the
+  prepass file's inputs at `user(locn2)` and `user(locn5)`, its block at `buffer(0)`), never compiled to a metallib. If
+  one fails, a faded frame on Metal fails naming it; say so to the renderer.
+- **`btbh_gpu_height_fade_smoke` on Metal:** both paths (the renderer runs the prepass on Metal; v2 keeps it off there
+  until RFC 0016's gate). The prepassed path's `EQUAL` needs the prepass and the opaque pass to compute the same depth
+  (RFC 0016's invariance, an open gate on Metal): if the smoke finds the two paths' frames apart, or kept pixels
+  missing on the prepassed path, that is the hole RFC 0028 "Two paths" describes, and v2's Metal frames should stay on
+  the `_fade` path (no `DEPTH_PREPASS` there, as today). The NaN tests run under fast math; H at plus and minus
+  infinity under fast math is in the CPU test only.
+- **The Swift suite on the Mac.**
+
+#### Be The Bullet Hell v2: to adopt it (ADOPT)
+1. **Pin and shaders:** `renderer.pin` to the release; `tools/build_shaders.py` reads CMake's list and builds the
+   sixteen new files (`production_prepass_fade.frag` and the fifteen `production_model*_fade.frag`), metallibs too. A
+   package that never fades may leave them out (they are looked for only when a faded batch needs one); one that fades
+   on the phone needs at least the three lean `_fade` files.
+2. **Bindings:** regenerate for `BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE` (128),
+   `BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS` (4) and `BTBH_GPU_SCENE_HAS_HEIGHT_FADE`. No struct changed.
+3. **The kit's chunks and the landmarks' templates:** `surface_parameters1.z` 0.15 cells (the band) and `.w` 0.2 (the
+   least opacity), on the templates whether the mode is on or not (every run key compares them: a faded batch and its
+   unfaded twin then continue one shadow run). Their custom y and z become the fade's: a world detail or table seeded by
+   y or z (seed 2 or 3) is refused with the bit (seed by x or w, as today's w).
+4. **In "Behind buildings: Above kaiju", each frame:** the bit on those batches; on every instance custom y = H, the
+   kaiju's highest world y this frame (its bounds' top, in the city's lifted world y), and custom z = F, 1 on the
+   instances between the camera and the kaiju and 0 on the rest (the faded area, and on the phone its cost, stays
+   small). Out of the mode the bit off (an F of 0 draws the same pixels, but on the faded pipelines).
+5. **Drop the workarounds:** the storey cut and the see-through copies of the cut storeys; the fade replaces both, keeps
+   the depth, the shadows and the cascades' light whole, and costs no extra draws.
+6. **Prewarm:** `BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS` in the post's `prewarm_flags` with the bit on those
+   templates (beside `BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS`, as today): the mode's toggle then makes nothing.
+7. **A/B and the look:** `BTBH_GPU_SCENE_HEIGHT_FADE=0` (the frames without the fade, no rebuild), `=temporal` for the
+   turning pattern under FSR 3 and the phone TAAU (a look test; say which v2 picks: RFC 0028, question 5). The cost
+   log's `fade_draws=` counts the faded draws; `tools/gpu_cost.py` with the mode on and off, on the phone at Low too.
+
 ### 0.30.0: pose layers (RFC 0027)
 
 On `feature/0.30.0-pose-layers` (from master `0ff9583b`, v0.28.0, and RFC 0027's draft, `9066428e`), for Be The Bullet

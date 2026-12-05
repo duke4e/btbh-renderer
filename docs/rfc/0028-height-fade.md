@@ -1,7 +1,8 @@
 # RFC 0028: A dithered height fade in the opaque pass, so the kaiju shows through the tops of tall buildings
 
 - **Status:** Draft (2026-12-05), for 0.31.0. Ten questions for v2 at the end, each with a default; the build starts
-  with v2's answers. Nothing built.
+  with v2's answers. Built on `feature/0.31.0-height-fade` with every default; where the build differs from this text,
+  "As built" at the end says so.
 - **Requested by:** Be The Bullet Hell v2, for its owner, on 2026-12-05, for a new camera mode, "Behind buildings: Above
   kaiju": fade only what stands at or above the player kaiju's highest point, so that only tall buildings' upper parts
   fade, precisely. v2's proposal: a batch flag; per instance a height H (custom y) and an amount F (custom z); a 4 x 4
@@ -147,9 +148,10 @@ bool btbh_height_fade_cut(float2 pixel, float y, float4 custom, float2 band_leas
 - **The steps:** each 4 x 4 block cuts round(16 s) of its pixels (an exact half step keeps its pixel). v2's A = 0.2 at
   F = 1 cuts 13 and keeps 3: 0.1875 shows, for the 0.2 asked. Across the band s climbs through up to 13 steps; v2's
   0.15 cells is about 12 render pixels on a wall facing the camera at its 4K High camera (76.8 render pixels a cell).
-- **The pattern** is SHATTER's in reverse order (`1 - s` as the coverage: the pixels SHATTER keeps longest are cut
-  first; any Bayer order spreads the cut as evenly). Its index is the render target's pixel, which the jitter doesn't
-  move.
+- **The pattern** is SHATTER's, with `1 - s` as the coverage: the pixels SHATTER drops first as its coverage falls are
+  cut first (any Bayer order spreads the cut as evenly). Its index is the render target's pixel, which the jitter
+  doesn't move. (The draft said "in reverse order: the pixels SHATTER keeps longest are cut first"; the code above was
+  always this, and the build is the code: see "As built".)
 - **Out of range:** F is clamped to 0..1; H +infinity cuts nothing, -infinity cuts the whole instance by F (1 - A).
 
 ### The switch: a flags2 bit, its numbers in `surface_parameters1`
@@ -303,7 +305,8 @@ names the prepass for the rules they share), when:
 7. its surface is PIXEL_WATER or ICE ("they read surface_parameters1.zw, the band and the least opacity");
 8. it is an animated model (`animation_library` or `animation_pose`: question 4);
 9. it has `BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT` ("it reads custom y and z");
-10. its `world_detail` or `world_detail_table` is seeded by custom y or z (`seed_component` 2 or 3);
+10. its `world_detail` or `world_detail_table` is seeded by custom y or z (`seed_component` 2 or 3) and draws (a
+    detail with a texture, a table with `map_layers`: only those read the seed; as built);
 11. `surface_parameters1.z` (the band) is below 0, or `.w` (the least opacity) outside 0..1 (finite is checked for
     every batch already, 7215-7223).
 
@@ -314,7 +317,8 @@ High stays valid on Low, and the fade's sets need no depth or stencil dimension.
 - **The prewarms** drop the bit where a present would refuse it, and prewarm the batch as without it (as 22974-23058
   does for DEPTH_PREPASS and BEFORE_VOLUMES).
 - **A missing fade file** fails the present or prewarm that needs it with `BTBH_GPU_INVALID_ARGUMENT`, naming it ("A
-  faded batch's fragment shader is missing (build the shaders from 0.31.0 or later): <path>"), as an FX card's does:
+  faded batch's fragment shader, <file>, is missing (build the shaders from 0.31.0 or later): <path>", as built: the FX
+  card's form, the file's name first), as an FX card's does:
   a solid building would hide, without a word, what v2 asked to show.
 - **Allowed:** the cover bits, world details and tables seeded by x or w (v2's seed is w), the height lift,
   billboards, KEEP_ORDER, `INSTANCE_LIGHT_FACTOR` and GLITTER (custom x), lit and unlit, every other opaque surface.
@@ -524,9 +528,10 @@ the main pass 22.0-24.5 ms at 1608 x 724 on the Adreno 650).
 - **`btbh_gpu_height_fade_test`** (new, CPU, a ctest target, so `check.ps1` and `check.sh` run it), on
   `src/gpu/btbh_gpu_height_fade.h`: the cut count of a 4 x 4 block is round(16 s) over a sweep of s; A 0.2 at F 1 cuts
   13; the band's ramp, row by row; B 0 a hard edge; y = H keeps; NaN H, NaN F, H at plus and minus infinity, F outside
-  0..1; the pattern equals SHATTER's in reverse order; the phase moves it and every pixel is cut round(16 s) times in
-  16 frames; every refusal's text (`btbh_gpu_scene_height_fade_problem`, through the internal header).
-- **`btbh_gpu_scene_height_fade_smoke`** (new, GPU, with a `_runs_verify` run, in `check.ps1`'s and `check.sh`'s GPU
+  0..1; the pattern is SHATTER's with 1 - s as its coverage; the phase moves it and every pixel is cut round(16 s)
+  times in 16 frames; every refusal's text (`btbh_gpu_scene_height_fade_problem`, through the internal header).
+- **`btbh_gpu_height_fade_smoke`** (as built: `Tests/btbh_gpu_height_fade_smoke.c`; new, GPU, with a `_runs_verify`
+  run and a `_cost_log` run, in `check.ps1`'s and `check.sh`'s GPU
   lists). A tower (a 1 x 8 x 1 box) on a ground plate, the sun's shadow on, a red box behind it in place of the kaiju,
   H 3, B 1, A 0.2, F 1; each pixel's world y from the unflagged frame's depth through the inverse view-projection,
   checked against the C copy:
@@ -600,3 +605,36 @@ Each has a default, and 0.31.0 would be built with it. Answer only where you wan
    shadows do. Default: ignore.
 9. **Split views:** one H per instance for both views. Default: one H (v2 picks, the lower of two kaijus').
 10. **Version:** 0.31.0, after 0.30.0. Default: 0.31.0.
+
+## As built (0.31.0)
+
+Built on `feature/0.31.0-height-fade` with every default of "Questions for v2". Where it differs from the text above:
+
+- **The pattern's order, in words only.** `btbh_height_fade_cut` is the code in "The rule", unchanged; the draft's prose
+  called the order SHATTER's "in reverse" (the pixels SHATTER keeps longest cut first). With `1 - s` as the coverage the
+  pixels SHATTER drops first are cut first. The text is corrected; nothing in the design depends on it.
+- **Rule 10 (a seeded world detail or table)** refuses only a detail or table that draws (a detail with a texture, a
+  table with `map_layers`), the ones whose shader reads the seed; a template with a seeded detail that draws nothing
+  fades.
+- **The missing file's message** takes the FX card's form: "A faded batch's fragment shader, <file>, is missing (build
+  the shaders from 0.31.0 or later): <path>".
+- **The smoke** is `Tests/btbh_gpu_height_fade_smoke.c` (CTest `btbh_gpu_height_fade_smoke`, `_runs_verify` and
+  `_cost_log`). It renders into a target and reads each pixel of the tower's flat front face against the C copy at the
+  world y where the camera's ray through the pixel's centre meets the face's plane (in double), not the depth through
+  the inverse view-projection: the cut set to the pixel (none left out at 1e-5 of a step), the band in eighths of whole
+  blocks at B 4 (at B 1 an eighth is 3.5 rows: no whole block), the least opacity, F 0.5, A 1 and F 0, a faded and an
+  unfaded instance in one batch, the shadows, the lift, the tower drawn first and last, every file of the sixteen
+  through both paths (the cover's and the cascades', each frame's cascades made afresh; under them the frame that hides
+  the tower lights the ground round it differently, so "behind" is held at the cut pixels only),
+  `BTBH_GPU_SCENE_HEIGHT_FADE=0` and `=temporal` (under FSR 3 in window frames: the frames move off the stable ones'),
+  the refusals (`dug_by` and the skinned model in the CPU test only: they need a terrain and a rig), the prewarm, a
+  folder without the fade files, runs and the cost log. Not in it: `world_curvature`, and `BTBH_DEBUG_PREPASS`'s finders
+  against a faded batch.
+- **A test-only hook, `btbh_gpu_scene_set_height_fade_test_compare`** (`btbh_gpu_internal.h`), not in the draft: the
+  smoke's negative control makes a prepassed faded batch's opaque pipelines at `LESS_EQUAL` with it and counts the cut
+  fragments that come through (every one, with the tower drawn after what lies behind it), showing that the checks fail
+  where "`LESS_EQUAL` doesn't drop them" says they would.
+- **The CPU test** (`btbh_gpu_height_fade_test`, CTest `btbh_gpu_height_fade`) covers the C copy and every refusal's
+  text; the order test the bit, the prewarm bit, the macro, the offsets and the three run keys; the shader reflection
+  test (`btbh_gpu_phase2_shader_test`) each fade file's reflection against its sibling's and the prepass file's
+  resources and locations.
