@@ -1954,10 +1954,14 @@ and its collar down to the plane), on the field texture's own lattice. It is sta
     pointer-sized hole; a heightfield per field would grow both. A game has one ground: one anchor a window.
 - **The search (`production_volume_anchor.hlsli`; `btbh_volume_anchor_t` in `btbh_gpu_volumes.h` its C copy):**
   - The span: the part of the ray between the surface's lowest and highest heights. The heightfield's lowest and
-    highest halves are kept at its creation, then scaled, offset and widened by a millimetre.
+    highest halves are kept at its creation, then scaled, offset and widened by a millimetre and a ten-thousandth of
+    their size and of `anchor_height`'s (so that float keeps a span over a flat heightfield at any height; past about
+    1e6 units the search loses float precision as the plane's read does).
   - 16 even steps over the span find the first one under the surface; 4 Illinois false-position steps refine the
     crossing within it; the last bracket's line gives t. That is 21 bilinear reads of the RGBA16F heightfield, the
-    lift's own sampling (clamped edges), so a ground drawn with the same lift is the surface exactly.
+    lift's own sampling (clamped edges). A ground drawn with the same lift meets the surface at its vertices and
+    wherever a lifted cell is flat; between vertices the lifted mesh is linear and the surface bilinear, so on a curved
+    cell they part by the bilinear's bulge (CHIMERA's sheet is a metre a vertex, its cells nearly planar).
   - Two fields with the same `anchor_height` share one search (CHIMERA's two do).
   - On CHIMERA's sheet, never steeper than its lines of sight (0.55 against 0.9), a ray's height over the surface falls
     monotonically: one crossing, which the steps can't step over. The C copy lands within 6 µm of fine steps (the

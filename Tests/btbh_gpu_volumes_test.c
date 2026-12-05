@@ -2012,6 +2012,27 @@ static void check_anchor(void) {
         }
         assert(worst < 0.001f);
         printf("anchor: a flat heightfield reads the plane's point, %.6f at most off\n", (double)worst);
+        /* (Review 1's N1) A large anchor_height over the flat heightfield still spans a step in float (the span
+           widens by a ten-thousandth of it): the plane's point within float's precision there, not the point's own
+           x, z. */
+        const float anchors[3] = {1.0e4f, -3.0e4f, 1.0e5f};
+        for (uint32_t which = 0u; which < 3u; ++which) {
+            BTBHVolumeFieldUniforms high = lifted;
+            high.misc[1] = anchors[which];
+            BTBHVolumeFieldUniforms high_plane = plane;
+            high_plane.misc[1] = anchors[which];
+            const float eye[3] = {1.0f, anchors[which] + 9.0f, 12.0f};
+            const float p[3] = {-2.0f, anchors[which] + 2.0f, 3.0f};
+            float xz_plane[2];
+            float xz_lifted[2];
+            btbh_volume_field_point(&high_plane, eye, p, xz_plane);
+            btbh_volume_anchor_field_point(&high, &a, anchor_field_read, &field, eye, p, xz_lifted);
+            const float off = fmaxf(fabsf(xz_plane[0] - xz_lifted[0]), fabsf(xz_plane[1] - xz_lifted[1]));
+            const float span = fmaxf(fabsf(xz_plane[0] - p[0]), fabsf(xz_plane[1] - p[2]));
+            printf("anchor: anchor_height %g over a flat heightfield, %.4f off the plane's point (p's own %.2f)\n",
+                (double)anchors[which], (double)off, (double)span);
+            assert(off < 0.05f && span > 1.0f);
+        }
     }
     /* Two levels (0 for x < 8, 2.5 from x 10 on, a ramp between), a sample a unit, 24 x 16 from (-4, -4): every ray of
        a camera looking down meets the surface where fine steps find it, to half a millimetre in y. */

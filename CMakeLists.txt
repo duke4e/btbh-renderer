@@ -675,7 +675,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         endif()
         # RFC 0019 phase 2 (since 0.29.0): the anchor variants are their sources with BTBH_VOLUME_ANCHOR, and the
         # anchor's helpers.
-        if(_shader_name MATCHES "^production_volume_[a-z_]*anchor\.(comp|frag)$")
+        if(_shader_name MATCHES "^production_volume_[a-z_]*anchor\\.(comp|frag)$")
             list(
                 APPEND
                 _shader_dependencies
@@ -1817,7 +1817,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         # fog-of-war field over a terrain of two levels, its sight edge on the ground at both against the CPU's
         # projection (ANALYTIC, MEDIUM, two views), every pixel at ANALYTIC against the CPU reference, the plane's
         # frames to the byte (no anchor, the bit without one, an anchor no field takes, a destroyed heightfield), the
-        # refusals, the prewarm, a missing variant; hidden windows.
+        # refusals, the prewarm, a missing variant; and first a ridge in front of a valley over a flat ground, every
+        # ANALYTIC pixel and MEDIUM froxel against the CPU, which a broken march fails; hidden windows.
         add_executable(btbh_gpu_volume_anchor_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volume_anchor_smoke.c"
         )

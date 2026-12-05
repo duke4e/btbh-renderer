@@ -78,7 +78,27 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
   it the log names the anchor variant); a shader directory without either variant fails a frame that needs it, naming
   it.
 - **The volumes test:** the C search against fine steps, 2 µm (two levels, 200 rays) and 6 µm (a three-level envelope,
-  400 rays), the plane's point from a flat heightfield within 1 µm, the refusal of the bit without `ALONG_VIEW`.
+  400 rays), the plane's point from a flat heightfield within 1 µm (and at `anchor_height` 1e4, -3e4 and 1e5), the
+  refusal of the bit without `ALONG_VIEW`.
+- **Review 1** (an independent review: no blocker; one should-fix, five nits, all fixed):
+  - **S1, the smoke couldn't tell a broken march from a right one** (its rays all met flat ground drawn as the
+    heightfield). It now starts with a ridge in front of a valley: two steep ridges on a rolling floor (6,968 of 47,211
+    sampled rays cross the surface more than once), drawn over a flat ground 2 units under it (every pixel's own point
+    is off its crossing), two fields of smooth waves at anchor heights 0 and 0.75 (the second misses the first's
+    search). Every `ANALYTIC` pixel against `btbh_volume_analytic_anchored`: 69 of 567,042 values outside 1 % + 2e-3;
+    every `MEDIUM` froxel's extinction against the anchored read: 36 of 248,832; at most a thousandth each. The
+    review's four broken copies of `production_volume_anchor.hlsli` now fail it at `ANALYTIC`: one step 118,933
+    outliers, no refinement 56,542, the last crossing 98,857, no crossing 531,255 (the file restored byte for byte
+    after, its SPIR-V as before). The edge tolerances follow the measures: a quarter pixel at `ANALYTIC` (0.06-0.09
+    measured), half a froxel in the grid (3.4 px; 1.77-2.84 measured); level 0's edge on the anchor and on the plane
+    agree to a twentieth of a pixel.
+  - **N1:** the search's span also widens by a ten-thousandth of `anchor_height`, so a flat heightfield at any height
+    keeps a span in float (it read the point's own x, z at about 1e4 before).
+  - **N2-N5:** the anchor meets a lifted ground at its vertices and flat cells, not everywhere (the header, the RFC);
+    ADOPT's prewarm line (CHIMERA calls no prewarm); `BY_HEIGHT`'s comment names `ANCHOR_LIFT`; the anchor variants'
+    CMake regex escapes its dot as its neighbours do (`\\.`).
+  - **After the fixes:** `check.ps1` 80/80; identity, plain and runs verified, 421 images each, 0 px different, 0
+    run-verify mismatches; the 384 existing shader files still 0.28.0's bytes.
 - **Identity** against the 0.28.0 build's images (`btbh-wt-0280-base`), the four modes (plain, shared meshes, no runs,
   runs verified) and the same four through `present_views`: 421 images each, 0 px different, every DIFFERS list
   empty, 0 run-verify mismatches.
@@ -133,8 +153,10 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
   stays until changed, so not every frame): `btbh_gpu_window_scene_set_volume_anchor` with that heightfield,
   `world_to_uv` = `[1 / (rect[2] - rect[0]), 1 / (rect[3] - rect[1]), -rect[0] / (rect[2] - rect[0]),
   -rect[1] / (rect[3] - rect[1])]` (`rect` the fields' own from `fog.rs`, "a texel a vertex, its middle on the vertex":
-  each sample then sits on its texel's middle), `height_scale` 1, `height_offset` 0. Set it before the prewarm, so the
-  prewarm makes the anchor variants. Clear it (NULL) when the map goes.
+  each sample then sits on its texel's middle), `height_scale` 1, `height_offset` 0. Clear it (NULL) when the map
+  goes. CHIMERA calls no prewarm, so the first frame with an anchored field makes the variant it runs (one compute
+  pipeline at `LOW` to `HIGH`: 1.6 ms here, in the lazy creation log). A prewarm makes the variants only for what is
+  set when it runs: the anchor and an anchored field both.
 - **The fields** (`chimera-render/src/fow.rs`, `Hymn::layers`): `flags | VOLUME_FIELD_ANCHOR_LIFT` on both the dusk
   and the deep dusk, and `anchor_height` 0 (the sheet holds world heights) instead of `plane` (`FRAME_Y`). Their two
   searches are one.

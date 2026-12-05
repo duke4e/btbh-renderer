@@ -4966,7 +4966,8 @@ enum {
        whatever its angle, as it would from a stack of horizontal sheets of the field's profile: each sheet at height y,
        dy thick, takes density * texel * profile(y) * dy of optical depth from any ray that crosses it, at bottom, top
        and the soft top alike. The fog of war then fogs the screen's top, where rays run flatter and longer, no more
-       than its middle. With ALONG_VIEW the texel is still read where the ray meets anchor_height. */
+       than its middle. With ALONG_VIEW the texel is still read where the ray meets anchor_height (with ANCHOR_LIFT,
+       since 0.29.0, where it meets the anchor's surface). */
     BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT = 1u << 4,
     /* Since 0.29.0 (RFC 0019 phase 2, asked for by CHIMERA): with ALONG_VIEW (refused without it), the plane
        y = anchor_height is lifted by the window's volume anchor (btbh_gpu_window_scene_set_volume_anchor) as a
@@ -5227,13 +5228,16 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
    eye's ray first meets the ground instead of the plane y = anchor_height. `anchor` is a BTBHGPUSceneHeightLift as a
    lifted batch takes it: the surface is y = anchor_height + height_scale * h(u, v) + height_offset, h read bilinearly
    from the heightfield (btbh_gpu_window_heightfield_create) with clamped edges at u = x * world_to_uv[0] +
-   world_to_uv[2], v = z * world_to_uv[1] + world_to_uv[3]; the lift a host draws its ground with gives the drawn
-   ground. The struct is copied at the call and the heightfield borrowed (btbh_gpu_texture_destroy of it clears the
-   anchor); the setting stays until the next call, for every scene present and prewarm, with or without volumes set.
-   NULL, or a heightfield NULL, clears it.
+   world_to_uv[2], v = z * world_to_uv[1] + world_to_uv[3]. With the lift a host draws its ground with, the surface
+   meets that ground at the lifted vertices and wherever a lifted cell is flat; between vertices the lifted mesh is
+   linear and the surface bilinear. The struct is copied at the call and the heightfield borrowed
+   (btbh_gpu_texture_destroy of it clears the anchor); the setting stays until the next call, for every scene present
+   and prewarm, with or without volumes set. NULL, or a heightfield NULL, clears it.
    - Where: each anchored field's ray (a froxel's centre's at the grid's qualities, a pixel's at QUALITY_ANALYTIC) is
      searched where it lies within the surface's heights (the heightfield's lowest and highest samples, scaled and
-     offset): 16 even steps find the first step under the surface and 4 false-position steps refine the crossing, each a
+     offset, widened by a millimetre and a ten-thousandth of their size and of anchor_height's, so that float keeps a
+     span; past about 1e6 units the search loses float precision as the plane's read does): 16 even steps find the
+     first step under the surface and 4 false-position steps refine the crossing, each a
      bilinear read of the heightfield; two fields with the same anchor_height share one search. Off the heightfield its
      edges carry on (clamped, as the lift's). Where the ray never meets the surface (it runs level, rises from under it,
      or starts under it: a camera inside a hill) the field is read at the point's own x and z, as the plane's rule does

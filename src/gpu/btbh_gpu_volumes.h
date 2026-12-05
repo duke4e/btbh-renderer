@@ -1091,8 +1091,9 @@ static inline float btbh_volume_anchor_above(const BTBHVolumeAnchorUniforms *a, 
 
 /* Where the ray c + t (p - c) first meets the surface y = anchor + scale * h(x, z) + offset: its t (0 or more), or -1
    where it doesn't (it runs level; it starts under the surface; it leaves the lift's heights without meeting it). The
-   search spans the part of the ray within the lift's heights (anchor plus lift[2]..lift[3]):
-   BTBH_VOLUME_ANCHOR_STEPS even steps find the first under the surface, BTBH_VOLUME_ANCHOR_REFINE Illinois
+   search spans the part of the ray within the lift's heights (anchor plus lift[2]..lift[3], widened by
+   BTBH_VOLUME_ANCHOR_MARGIN_SHARE of |anchor|, so that a large anchor_height over a flat heightfield keeps a span in
+   float): BTBH_VOLUME_ANCHOR_STEPS even steps find the first under the surface, BTBH_VOLUME_ANCHOR_REFINE Illinois
    false-position steps refine the crossing in that step, and the last bracket's line gives t. production_volume_anchor
    .hlsli's volume_anchor_t. */
 static inline float btbh_volume_anchor_t(const BTBHVolumeAnchorUniforms *a, float anchor, const float c[3],
@@ -1101,8 +1102,9 @@ static inline float btbh_volume_anchor_t(const BTBHVolumeAnchorUniforms *a, floa
     if (fabsf(d[1]) < 1.0e-6f) {
         return -1.0f;
     }
-    const float t_low = (anchor + a->lift[2] - c[1]) / d[1];
-    const float t_high = (anchor + a->lift[3] - c[1]) / d[1];
+    const float slack = BTBH_VOLUME_ANCHOR_MARGIN_SHARE * fabsf(anchor);
+    const float t_low = (anchor + a->lift[2] - slack - c[1]) / d[1];
+    const float t_high = (anchor + a->lift[3] + slack - c[1]) / d[1];
     const float t0 = fmaxf(fminf(t_low, t_high), 0.0f);
     const float t1 = fmaxf(t_low, t_high);
     if (!(t1 > t0)) {

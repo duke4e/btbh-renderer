@@ -17,6 +17,9 @@
 #define VOLUME_FIELD_ANCHOR_LIFT 32u
 #define VOLUME_ANCHOR_STEPS 16u
 #define VOLUME_ANCHOR_REFINE 4u
+// The span's widening by anchor_height's size (btbh_gpu_volumes.h's BTBH_VOLUME_ANCHOR_MARGIN_SHARE; the lift's own
+// margin is in volume_anchor_lift.zw), so that a large anchor_height over a flat heightfield keeps a span in float.
+#define VOLUME_ANCHOR_MARGIN_SHARE 0.0001f
 
 // How far the ray c + t d lies above the anchored surface y = anchor + scale * h + offset at t.
 float volume_anchor_above(float anchor, float3 c, float3 d, float t)
@@ -38,8 +41,9 @@ float volume_anchor_t(float anchor, float3 c, float3 p)
     {
         return -1.0f;
     }
-    const float t_low = (anchor + volume_anchor_lift.z - c.y) / d.y;
-    const float t_high = (anchor + volume_anchor_lift.w - c.y) / d.y;
+    const float slack = VOLUME_ANCHOR_MARGIN_SHARE * abs(anchor);
+    const float t_low = (anchor + volume_anchor_lift.z - slack - c.y) / d.y;
+    const float t_high = (anchor + volume_anchor_lift.w + slack - c.y) / d.y;
     const float t0 = max(min(t_low, t_high), 0.0f);
     const float t1 = max(t_low, t_high);
     if (!(t1 > t0))

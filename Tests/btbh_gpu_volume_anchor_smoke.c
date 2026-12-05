@@ -9,12 +9,19 @@
  * two densities) read along the view, BY_HEIGHT, a slab from -1 to 6, fog for z below -2 and clear above, the edge a
  * texel boundary (6.25 cm texels).
  *
+ * - A ridge in front of a valley (review 1's S1), first: a heightfield of two steep ridges on a rolling floor that is
+ *   NOT the ground drawn (a flat plane under it), so a ray over a crest crosses it three times and every pixel's own
+ *   point is far from its crossing; two fields of smooth waves at different anchor heights (the second misses the
+ *   first's search). Every ANALYTIC pixel against btbh_volume_analytic_anchored and every MEDIUM froxel's extinction
+ *   against the anchored read, a thousandth of the values outside 1 % + 2e-3 at most (69 and 36 here). A march of one
+ *   step, without refinement, taking the last crossing or none fails it (118,933, 56,542, 98,857 and 531,255 outliers
+ *   of 567,042 at ANALYTIC on this PC).
  * - The sight edge: at ANALYTIC (per pixel), MEDIUM and MEDIUM with the global medium's own cap (the froxel pass's
  *   global-cap anchor variant), each column's crossing of the fog's half (half its optical depth at ANALYTIC, half its
  *   transmittance in the grid) on both levels against the CPU's projection of the line z = -2 on that level: within a
- *   pixel at ANALYTIC, half a froxel and a pixel in the grid. The same fields read on the plane y = 0 put level 0's
- *   edge on the ground and level 2's 3 units nearer the camera (55 px), where the CPU puts it, within the same
- *   tolerance.
+ *   quarter pixel at ANALYTIC, half a froxel (3.4 px) in the grid. The same fields read on the plane y = 0 put level
+ *   0's edge where the anchor does (to a twentieth of a pixel) and level 2's 3 units nearer the camera (55 px), where
+ *   the CPU puts it, within a pixel.
  * - Two views (btbh_gpu_window_scene_present_views, two cameras split down the middle, one over each level): each
  *   half's edge against its own camera's projection, at ANALYTIC and MEDIUM.
  * - ANALYTIC: every pixel against btbh_volume_analytic_anchored (the heightfield read as the GPU does, the surface hit
@@ -545,9 +552,9 @@ static BTBHGPUResult present(SmokeWindow *smoke, const Shot *shot, BTBHGPUSceneR
 }
 
 static uint8_t *read_gpu_texture(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
-    uint32_t texel) {
+    uint32_t depth, uint32_t texel) {
     SDL_GPUDevice *device = window->device->gpu;
-    const uint32_t size = width * height * texel;
+    const uint32_t size = width * height * depth * texel;
     SDL_GPUTransferBufferCreateInfo info;
     SDL_zero(info);
     info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
@@ -562,7 +569,7 @@ static uint8_t *read_gpu_texture(BTBHGPUWindow *window, SDL_GPUTexture *texture,
     region.texture = texture;
     region.w = width;
     region.h = height;
-    region.d = 1u;
+    region.d = depth;
     SDL_GPUTextureTransferInfo destination;
     SDL_zero(destination);
     destination.transfer_buffer = transfer;
@@ -587,7 +594,7 @@ static float *read_hdr(SmokeWindow *smoke) {
     SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUTexture *texture = btbh_gpu_window_scene_color_texture(smoke->window, &format);
     assert(texture != NULL && format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
-    uint8_t *bytes = read_gpu_texture(smoke->window, texture, WIDTH, HEIGHT, 8u);
+    uint8_t *bytes = read_gpu_texture(smoke->window, texture, WIDTH, HEIGHT, 1u, 8u);
     const size_t count = (size_t)WIDTH * HEIGHT * 4u;
     float *values = malloc(count * sizeof(float));
     assert(values != NULL);
@@ -615,7 +622,7 @@ static uint8_t *frame_pixels(SmokeWindow *smoke, const Shot *shot, float **hdr) 
         fprintf(stderr, "copy: %s\n", copied.message);
     }
     assert(copy_result == BTBH_GPU_OK);
-    uint8_t *pixels = read_gpu_texture(smoke->window, smoke->frame->texture, WIDTH, HEIGHT, 4u);
+    uint8_t *pixels = read_gpu_texture(smoke->window, smoke->frame->texture, WIDTH, HEIGHT, 1u, 4u);
     /* (The HDR picture after the copy, which submits the frame.) */
     if (hdr != NULL) {
         *hdr = read_hdr(smoke);
@@ -786,7 +793,11 @@ static void check_edges(SmokeWindow *smoke, uint8_t quality, bool cap, float tol
     const float plane_shift = project_row(&camera, LEVEL, plane_z) - project_row(&camera, LEVEL, EDGE_Z);
     printf("%s: on the plane the CPU puts level 2's edge %.2f units nearer the camera, %.2f px lower: measured %+.2f "
            "px\n", name, (double)(plane_z - EDGE_Z), (double)plane_shift, (double)plane2.mean);
-    assert(plane2.columns > 150u && fabsf(plane2.mean - plane_shift) <= tolerance);
+    /* (The plane's level-2 edge is the test's own check that it measures what it should: within a pixel (measured
+       0.6 px at ANALYTIC), or the grid's tolerance. On level 0 the plane and the anchor read the same: their edges
+       agree to a twentieth of a pixel.) */
+    assert(plane2.columns > 150u && fabsf(plane2.mean - plane_shift) <= fmaxf(tolerance, 1.0f));
+    assert(fabsf(lifted0.mean - plane0.mean) <= 0.05f);
     free(opaque);
     free(pictures[0]);
     free(pictures[1]);
@@ -930,6 +941,421 @@ static void check_reference(SmokeWindow *smoke) {
     free(picture);
     set_volumes(smoke, NULL);
     set_anchor(smoke, NULL);
+}
+
+/* ---- A ridge in front of a valley, over a ground that isn't the heightfield (review 1's S1) ---- */
+
+/* The ridge's lattice: a sample every RIDGE_STEP over the fields' rectangle. */
+#define RIDGE_STEP 0.125f
+#define RIDGE_COLUMNS 193u
+#define RIDGE_ROWS 257u
+/* The ground drawn under it: flat, below every height of the heightfield, so that at ANALYTIC a pixel's own point is
+   never the crossing. */
+#define RIDGE_GROUND -2.0f
+/* The fields' texture: smooth waves in r (field 0) and g (field 1), a wave every 1.7 to 3.1 units, so that a read
+   point a few centimetres off changes the fog. */
+#define RIDGE_TEXTURE_WIDTH 256u
+#define RIDGE_TEXTURE_HEIGHT 512u
+/* The two fields' anchor heights: different, so that the second misses the first's search and runs its own. */
+#define RIDGE_ANCHOR0 0.0f
+#define RIDGE_ANCHOR1 0.75f
+
+static float ridge_held[RIDGE_COLUMNS * RIDGE_ROWS];
+static uint8_t ridge_pixels[RIDGE_TEXTURE_WIDTH * RIDGE_TEXTURE_HEIGHT * 4u];
+
+/* Two ridges across the view (at z -1 and -9, about 3 and 2.4 high, their sides up to 2.6 a unit: steeper than the
+   camera's lines of sight, so a ray over a crest goes into the ridge, out of its far side and down to the floor, three
+   crossings) on a rolling floor; both vary along x. */
+static float ridge_height(float x, float z) {
+    const float floor_height = 0.4f * sinf(0.7f * x) * cosf(0.5f * z);
+    const float near = 3.0f * (1.0f + 0.25f * sinf(0.6f * x)) * expf(-(z + 1.0f) * (z + 1.0f) / (2.0f * 0.7f * 0.7f));
+    const float far = 2.4f * (1.0f + 0.3f * cosf(0.45f * x)) * expf(-(z + 9.0f) * (z + 9.0f) / (2.0f * 0.6f * 0.6f));
+    return floor_height + near + far;
+}
+
+/* The heightfield as given (into `given`) and as the GPU holds it (halves), and the fields' texture. */
+static void ridge_fill(float *given) {
+    for (uint32_t j = 0u; j < RIDGE_ROWS; ++j) {
+        for (uint32_t i = 0u; i < RIDGE_COLUMNS; ++i) {
+            const float h = ridge_height(X0 + RIDGE_STEP * (float)i, Z0 + RIDGE_STEP * (float)j);
+            given[j * RIDGE_COLUMNS + i] = h;
+            ridge_held[j * RIDGE_COLUMNS + i] = btbh_volume_round_half(h);
+        }
+    }
+    const float pi2 = 6.2831853f;
+    for (uint32_t row = 0u; row < RIDGE_TEXTURE_HEIGHT; ++row) {
+        for (uint32_t column = 0u; column < RIDGE_TEXTURE_WIDTH; ++column) {
+            const float x = X0 + ((float)column + 0.5f) * (RECT_X1 - X0) / (float)RIDGE_TEXTURE_WIDTH;
+            const float z = Z0 + ((float)row + 0.5f) * (RECT_Z1 - Z0) / (float)RIDGE_TEXTURE_HEIGHT;
+            const float r = 0.5f + 0.5f * sinf(pi2 * z / 2.2f) * cosf(pi2 * x / 3.1f);
+            const float g = 0.5f + 0.5f * cosf(pi2 * (x + z) / 1.7f);
+            uint8_t *texel = &ridge_pixels[(row * RIDGE_TEXTURE_WIDTH + column) * 4u];
+            texel[0] = (uint8_t)(r * 255.0f + 0.5f);
+            texel[1] = (uint8_t)(g * 255.0f + 0.5f);
+            texel[2] = 0u;
+            texel[3] = 255u;
+        }
+    }
+}
+
+static BTBHGPUSceneHeightLift ridge_anchor_of(BTBHGPUTexture *heightfield) {
+    BTBHGPUSceneHeightLift lift;
+    memset(&lift, 0, sizeof(lift));
+    lift.heightfield = heightfield;
+    lift.world_to_uv[0] = 1.0f / ((float)RIDGE_COLUMNS * RIDGE_STEP);
+    lift.world_to_uv[1] = 1.0f / ((float)RIDGE_ROWS * RIDGE_STEP);
+    lift.world_to_uv[2] = 0.5f / (float)RIDGE_COLUMNS - X0 / ((float)RIDGE_COLUMNS * RIDGE_STEP);
+    lift.world_to_uv[3] = 0.5f / (float)RIDGE_ROWS - Z0 / ((float)RIDGE_ROWS * RIDGE_STEP);
+    lift.height_scale = 1.0f;
+    return lift;
+}
+
+/* The ridge's heightfield as the GPU holds it, bilinear, clamped (the reference's BTBHVolumeHeightReader). */
+static float ridge_height_read(void *context, float u, float v) {
+    (void)context;
+    const float x = u * (float)RIDGE_COLUMNS - 0.5f;
+    const float y = v * (float)RIDGE_ROWS - 0.5f;
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float tx = x - fx;
+    const float ty = y - fy;
+    float corners[4];
+    for (int corner = 0; corner < 4; ++corner) {
+        int cx = (int)fx + (corner & 1);
+        int cy = (int)fy + ((corner >> 1) & 1);
+        cx = cx < 0 ? 0 : (cx >= (int)RIDGE_COLUMNS ? (int)RIDGE_COLUMNS - 1 : cx);
+        cy = cy < 0 ? 0 : (cy >= (int)RIDGE_ROWS ? (int)RIDGE_ROWS - 1 : cy);
+        corners[corner] = ridge_held[(uint32_t)cy * RIDGE_COLUMNS + (uint32_t)cx];
+    }
+    const float top = corners[0] + (corners[1] - corners[0]) * tx;
+    const float bottom = corners[2] + (corners[3] - corners[2]) * tx;
+    return top + (bottom - top) * ty;
+}
+
+/* The fields' texture, field 0 its r and field 1 its g, bilinear, clamped (the reference's BTBHVolumeFieldReader). */
+static float ridge_field_read(void *context, uint32_t field, uint32_t which, float u, float v) {
+    (void)context;
+    (void)which;
+    const float x = u * (float)RIDGE_TEXTURE_WIDTH - 0.5f;
+    const float y = v * (float)RIDGE_TEXTURE_HEIGHT - 0.5f;
+    const float fx = floorf(x);
+    const float fy = floorf(y);
+    const float tx = x - fx;
+    const float ty = y - fy;
+    float corners[4];
+    for (int corner = 0; corner < 4; ++corner) {
+        int cx = (int)fx + (corner & 1);
+        int cy = (int)fy + ((corner >> 1) & 1);
+        cx = cx < 0 ? 0 : (cx >= (int)RIDGE_TEXTURE_WIDTH ? (int)RIDGE_TEXTURE_WIDTH - 1 : cx);
+        cy = cy < 0 ? 0 : (cy >= (int)RIDGE_TEXTURE_HEIGHT ? (int)RIDGE_TEXTURE_HEIGHT - 1 : cy);
+        corners[corner] =
+            (float)ridge_pixels[((uint32_t)cy * RIDGE_TEXTURE_WIDTH + (uint32_t)cx) * 4u + field] / 255.0f;
+    }
+    const float top = corners[0] + (corners[1] - corners[0]) * tx;
+    const float bottom = corners[2] + (corners[3] - corners[2]) * tx;
+    return top + (bottom - top) * ty;
+}
+
+/* A flat white ground at height y over the fields' rectangle, unlit. */
+static BTBHGPUCustomMesh *flat_ground_create(BTBHGPUWindow *window, float y) {
+    enum { SIDE = 33 };
+    float *vertices = calloc((size_t)SIDE * SIDE * 24u, sizeof(float));
+    uint32_t *indices = calloc((size_t)(SIDE - 1) * (SIDE - 1) * 6u, sizeof(uint32_t));
+    assert(vertices != NULL && indices != NULL);
+    for (uint32_t j = 0u; j < (uint32_t)SIDE; ++j) {
+        for (uint32_t i = 0u; i < (uint32_t)SIDE; ++i) {
+            float *vertex = &vertices[((size_t)j * SIDE + i) * 24u];
+            vertex[0] = X0 + (RECT_X1 - X0) * (float)i / (float)(SIDE - 1);
+            vertex[1] = y;
+            vertex[2] = Z0 + (RECT_Z1 - Z0) * (float)j / (float)(SIDE - 1);
+            vertex[4] = 1.0f;
+            vertex[6] = (float)i / (float)(SIDE - 1);
+            vertex[7] = (float)j / (float)(SIDE - 1);
+            vertex[8] = 1.0f;
+            vertex[11] = 1.0f;
+            vertex[12] = 1.0f;
+            vertex[13] = 1.0f;
+            vertex[14] = 1.0f;
+            vertex[15] = 1.0f;
+            vertex[20] = 1.0f;
+        }
+    }
+    uint32_t *index = indices;
+    for (uint32_t j = 0u; j + 1u < (uint32_t)SIDE; ++j) {
+        for (uint32_t i = 0u; i + 1u < (uint32_t)SIDE; ++i) {
+            const uint32_t a = j * SIDE + i;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + SIDE;
+            const uint32_t d = c + 1u;
+            const uint32_t quad[6] = {a, c, b, b, c, d};
+            memcpy(index, quad, sizeof(quad));
+            index += 6;
+        }
+    }
+    BTBHGPUCustomMeshReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUCustomMesh *mesh = btbh_gpu_window_custom_mesh_create(window, vertices,
+        (uint32_t)((size_t)SIDE * SIDE * 24u * sizeof(float)), SIDE * SIDE, indices, (SIDE - 1) * (SIDE - 1) * 6u,
+        &report);
+    assert(mesh != NULL);
+    free(vertices);
+    free(indices);
+    return mesh;
+}
+
+/* The ridge's two fields: field 0 r at anchor height RIDGE_ANCHOR0, field 1 g at RIDGE_ANCHOR1 and BY_HEIGHT; both
+   along the view, unlit, anchored, through a slab from under the ground to 6. */
+static BTBHGPUSceneVolumes ridge_fog(BTBHGPUTexture *field_texture, uint8_t quality) {
+    BTBHGPUSceneVolumes volumes;
+    memset(&volumes, 0, sizeof(volumes));
+    volumes.quality = quality;
+    volumes.flags = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+    volumes.near_distance = 0.5f;
+    volumes.far_distance = 60.0f;
+    volumes.slice_curve = 0.5f;
+    static const float emissions[2][3] = {{0.30f, 0.15f, 0.05f}, {0.05f, 0.12f, 0.35f}};
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        BTBHGPUSceneVolumeField *field = &volumes.fields[index];
+        field->texture = field_texture;
+        field->world_rect[0] = X0;
+        field->world_rect[1] = Z0;
+        field->world_rect[2] = RECT_X1;
+        field->world_rect[3] = RECT_Z1;
+        field->bottom = RIDGE_GROUND - 1.0f;
+        field->top = SLAB_TOP;
+        field->top_softness = index == 1u ? 1.0f : 0.0f;
+        field->density = index == 0u ? 0.45f : 0.3f;
+        memcpy(field->emission, emissions[index], sizeof(field->emission));
+        field->anchor_height = index == 0u ? RIDGE_ANCHOR0 : RIDGE_ANCHOR1;
+        field->channel = (uint8_t)index;
+        field->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT |
+            BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT | (index == 1u ? BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT : 0u);
+    }
+    return volumes;
+}
+
+/* Where the ray through pixel point (x, y) meets the flat ground. */
+static bool flat_hit(const SmokeCamera *camera, float x, float y, float point[3], float *z) {
+    const float ndc_x = 2.0f * x / (float)WIDTH - 1.0f;
+    const float ndc_y = 1.0f - 2.0f * y / (float)HEIGHT;
+    BTBHVolumeRay ray;
+    if (!btbh_volume_ray(camera->inverse, camera->view_projection, ndc_x, ndc_y, &ray) || ray.direction[1] >= 0.0f) {
+        return false;
+    }
+    const float t = (RIDGE_GROUND - ray.origin[1]) / ray.direction[1];
+    point[0] = ray.origin[0] + ray.direction[0] * t;
+    point[1] = RIDGE_GROUND;
+    point[2] = ray.origin[2] + ray.direction[2] * t;
+    if (point[0] < X0 + 0.25f || point[0] > RECT_X1 - 0.25f || point[2] < Z0 + 0.25f || point[2] > RECT_Z1 - 0.25f) {
+        return false;
+    }
+    *z = btbh_volume_view_depth(camera->view_projection, point);
+    return true;
+}
+
+/* How often the ray from c through p crosses the surface y = anchor + h downward, by fine steps (2 cm along y). */
+static uint32_t ridge_crossings(float anchor, const float c[3], const float p[3]) {
+    const float d[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+    const float u_scale = 1.0f / ((float)RIDGE_COLUMNS * RIDGE_STEP);
+    const float v_scale = 1.0f / ((float)RIDGE_ROWS * RIDGE_STEP);
+    const uint32_t steps = (uint32_t)(fabsf(d[1]) / 0.02f) + 1u;
+    uint32_t crossings = 0u;
+    bool above = true;
+    for (uint32_t step = 0u; step <= steps; ++step) {
+        const float t = (float)step / (float)steps;
+        const float x = c[0] + d[0] * t;
+        const float z = c[2] + d[2] * t;
+        const float h = anchor + ridge_height_read(NULL, (x - X0) * u_scale + 0.5f / (float)RIDGE_COLUMNS,
+            (z - Z0) * v_scale + 0.5f / (float)RIDGE_ROWS);
+        const bool now_above = c[1] + d[1] * t > h;
+        crossings += above && !now_above ? 1u : 0u;
+        above = now_above;
+    }
+    return crossings;
+}
+
+/* The ridge at ANALYTIC: every pixel against btbh_volume_analytic_anchored, the ground's point far from the crossing.
+   A march that takes one step, doesn't refine, takes the last crossing or none fails it (review 1's controls). */
+static void check_ridge_analytic(SmokeWindow *smoke, BTBHGPUTexture *field_texture, BTBHGPUTexture *heightfield) {
+    const Shot shot = shot_one(0.0f);
+    const SmokeCamera camera = camera_at(0.0f);
+    set_volumes(smoke, NULL);
+    float *opaque = NULL;
+    free(frame_pixels(smoke, &shot, &opaque));
+    const BTBHGPUSceneHeightLift anchor = ridge_anchor_of(heightfield);
+    set_anchor(smoke, &anchor);
+    const BTBHGPUSceneVolumes volumes = ridge_fog(field_texture, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC);
+    set_volumes(smoke, &volumes);
+    float *picture = NULL;
+    free(frame_pixels(smoke, &shot, &picture));
+    const BTBHVolumeFroxelUniforms *froxel = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &froxel, &integrate, &apply, &analytic, &records);
+    assert(analytic != NULL);
+    BTBHVolumeAnchorUniforms block;
+    btbh_volume_pack_anchor(&anchor, heightfield->height_low, heightfield->height_high, &block);
+    uint32_t compared = 0u;
+    uint32_t outliers = 0u;
+    uint32_t pixels = 0u;
+    uint32_t sampled = 0u;
+    uint32_t multiple = 0u;
+    uint32_t far_from_ground = 0u;
+    double worst = 0.0;
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            float point[3];
+            float z = 0.0f;
+            if (!flat_hit(&camera, (float)x + 0.5f, (float)y + 0.5f, point, &z)) {
+                continue;
+            }
+            pixels += 1u;
+            float result[4];
+            btbh_volume_analytic_anchored(analytic, &block, ridge_height_read, NULL, point, z, ridge_field_read, NULL,
+                result);
+            const size_t at = ((size_t)y * WIDTH + x) * 4u;
+            for (int channel = 0; channel < 3; ++channel) {
+                const float expected = opaque[at + (size_t)channel] * result[3] + result[channel];
+                const float error = fabsf(picture[at + (size_t)channel] - expected);
+                const float allowed = 0.01f * fmaxf(fabsf(expected), 0.05f) + 2.0e-3f;
+                worst = fmax(worst, (double)(error / allowed));
+                compared += 1u;
+                outliers += error > allowed ? 1u : 0u;
+            }
+            /* (The scene's own measures, every other pixel: rays that cross the surface more than once, and field 0's
+               read point more than half a unit from the pixel's own.) */
+            if ((x & 1u) == 0u && (y & 1u) == 0u) {
+                sampled += 1u;
+                multiple += ridge_crossings(RIDGE_ANCHOR0, camera.position, point) > 1u ? 1u : 0u;
+                float xz[2];
+                btbh_volume_anchor_field_point(&analytic->fields[0], &block, ridge_height_read, NULL, camera.position,
+                    point, xz);
+                far_from_ground += fabsf(xz[0] - point[0]) + fabsf(xz[1] - point[2]) > 0.5f ? 1u : 0u;
+            }
+        }
+    }
+    printf("ridge, ANALYTIC: %u pixels; of %u sampled rays %u cross the surface more than once and %u read field 0 "
+           "more than half a unit from the ground's point; %u values against btbh_volume_analytic_anchored, worst %.2f "
+           "of the tolerance, %u outliers\n", pixels, sampled, multiple, far_from_ground, compared, worst, outliers);
+    /* (Every ray is read away from its ground point; thousands cross a ridge twice or more. Outliers: a thousandth of
+       the values, as the volumes smoke allows (rays grazing a crest, where the GPU's and the CPU's filtering may part
+       on whether the ray touches it); the controls' broken marches give far more.) */
+    assert(pixels > 150000u && far_from_ground == sampled && multiple > 1000u);
+    assert(outliers <= compared / 1000u);
+    free(opaque);
+    free(picture);
+    set_volumes(smoke, NULL);
+    set_anchor(smoke, NULL);
+}
+
+/* The ridge in MEDIUM's grid: every froxel's extinction against the fields' density at its centre, read where its
+   column's ray meets the anchor's surface (btbh_volume_anchor_field_point), per field at its own anchor height. */
+static void check_ridge_grid(SmokeWindow *smoke, BTBHGPUTexture *field_texture, BTBHGPUTexture *heightfield) {
+    const Shot shot = shot_one(0.0f);
+    const BTBHGPUSceneHeightLift anchor = ridge_anchor_of(heightfield);
+    set_anchor(smoke, &anchor);
+    const BTBHGPUSceneVolumes volumes = ridge_fog(field_texture, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM);
+    set_volumes(smoke, &volumes);
+    free(frame_pixels(smoke, &shot, NULL));
+    SDL_GPUTexture *scatter = NULL;
+    SDL_GPUTexture *emission = NULL;
+    SDL_GPUTexture *integrated = NULL;
+    SDL_GPUTexture *local = NULL;
+    uint32_t size[3] = {0u, 0u, 0u};
+    btbh_gpu_window_scene_volume_textures(smoke->window, 0u, &scatter, &emission, &integrated, &local, size);
+    assert(scatter != NULL && size[0] > 0u);
+    uint8_t *bytes = read_gpu_texture(smoke->window, scatter, size[0], size[1], size[2], 8u);
+    const BTBHVolumeFroxelUniforms *u = NULL;
+    const BTBHVolumeIntegrateUniforms *integrate = NULL;
+    const BTBHVolumeApplyUniforms *apply = NULL;
+    const BTBHVolumeAnalyticUniforms *analytic = NULL;
+    const BTBHVolumeRecord *records = NULL;
+    btbh_gpu_window_scene_volume_blocks(smoke->window, 0u, &u, &integrate, &apply, &analytic, &records);
+    assert(u != NULL);
+    BTBHVolumeAnchorUniforms block;
+    btbh_volume_pack_anchor(&anchor, heightfield->height_low, heightfield->height_high, &block);
+    const float camera[3] = {u->camera_position[0], u->camera_position[1], u->camera_position[2]};
+    uint32_t compared = 0u;
+    uint32_t outliers = 0u;
+    uint32_t dense = 0u;
+    double worst = 0.0;
+    for (uint32_t k = 0u; k < size[2]; ++k) {
+        for (uint32_t j = 0u; j < size[1]; ++j) {
+            for (uint32_t i = 0u; i < size[0]; ++i) {
+                float p[3];
+                if (!btbh_volume_froxel_point(u->inverse_view_projection, u->view_projection, size, u->depth,
+                        (float)i + 0.5f, (float)j + 0.5f, (float)k + 0.5f, p)) {
+                    continue;
+                }
+                float expected = 0.0f;
+                for (uint32_t index = 0u; index < 2u; ++index) {
+                    const BTBHVolumeFieldUniforms *field = &u->fields[index];
+                    const float profile = btbh_volume_profile(field, p[1]);
+                    if (profile <= 0.0f) {
+                        continue;
+                    }
+                    float xz[2];
+                    float uv[2];
+                    btbh_volume_anchor_field_point(field, &block, ridge_height_read, NULL, camera, p, xz);
+                    if (!btbh_volume_field_uv(field, xz, uv)) {
+                        continue;
+                    }
+                    const float value = btbh_volume_field_value(field, index, uv, ridge_field_read, NULL);
+                    if (value <= 0.0f) {
+                        continue;
+                    }
+                    float sigma = field->albedo_density[3] * value * profile;
+                    if ((field->info[1] & BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT) != 0u) {
+                        sigma *= btbh_volume_by_height(camera, p);
+                    }
+                    expected += sigma;
+                }
+                const size_t at = ((((size_t)k * size[1] + j) * size[0] + i) * 4u + 3u) * 2u;
+                uint16_t half = 0u;
+                memcpy(&half, bytes + at, 2u);
+                const float gpu = btbh_volume_half_to_float(half);
+                const float error = fabsf(gpu - expected);
+                const float allowed = 0.01f * fabsf(expected) + 2.0e-3f;
+                worst = fmax(worst, (double)(error / allowed));
+                compared += 1u;
+                outliers += error > allowed ? 1u : 0u;
+                dense += expected > 0.05f ? 1u : 0u;
+            }
+        }
+    }
+    printf("ridge, MEDIUM: %u froxels (%u with a density) against the anchored read, worst %.2f of the tolerance, %u "
+           "outliers\n", compared, dense, worst, outliers);
+    assert(compared == size[0] * size[1] * size[2] && dense > compared / 10u);
+    assert(outliers <= compared / 1000u);
+    free(bytes);
+    set_volumes(smoke, NULL);
+    set_anchor(smoke, NULL);
+}
+
+static void check_ridge(SmokeWindow *smoke) {
+    float *given = calloc((size_t)RIDGE_COLUMNS * RIDGE_ROWS, sizeof(float));
+    assert(given != NULL);
+    ridge_fill(given);
+    BTBHGPUTextureReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUTexture *heightfield = btbh_gpu_window_heightfield_create(smoke->window, given, RIDGE_COLUMNS, RIDGE_ROWS,
+        &report);
+    assert(heightfield != NULL);
+    BTBHGPUTexture *field_texture = btbh_gpu_window_texture_create_rgba8_ex(smoke->window, ridge_pixels,
+        RIDGE_TEXTURE_WIDTH, RIDGE_TEXTURE_HEIGHT, 0u, BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP,
+        BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &report);
+    assert(field_texture != NULL);
+    BTBHGPUCustomMesh *terrain = smoke->ground;
+    smoke->ground = flat_ground_create(smoke->window, RIDGE_GROUND);
+    check_ridge_analytic(smoke, field_texture, heightfield);
+    check_ridge_grid(smoke, field_texture, heightfield);
+    btbh_gpu_custom_mesh_destroy(smoke->ground);
+    smoke->ground = terrain;
+    btbh_gpu_texture_destroy(field_texture);
+    btbh_gpu_texture_destroy(heightfield);
+    free(given);
 }
 
 /* ---- The plane, to the byte ---- */
@@ -1280,12 +1706,18 @@ int main(void) {
     terrain_fill();
     SmokeWindow smoke = open_window(device, "BTBH volume anchor smoke");
 
-    check_edges(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, false, 1.0f, "ANALYTIC");
-    /* (A froxel is 360 / 54 = 6.7 px tall at MEDIUM: half of it, and a pixel.) */
-    check_edges(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, false, 4.5f, "MEDIUM");
-    check_edges(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, true, 4.5f, "MEDIUM, the global medium's own cap");
-    check_views(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, 1.0f, "ANALYTIC");
-    check_views(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, 4.5f, "MEDIUM");
+    /* (First, the check a broken march fails: one step, no refinement, the last crossing, none.) */
+    check_ridge(&smoke);
+    /* (The tolerances, review 1: at ANALYTIC the crossing of half the optical depth is exact but for the field's
+       6.25 cm texel ramp sampled at pixel centres and the GPU's 8-bit filter weights, measured 0.06-0.09 px: a quarter
+       pixel. In MEDIUM's grid the field is read at froxel centres and the half transmittance falls midway between the
+       two either side of the edge, at most half a froxel off (360 / 54 / 2 = 3.33 px; measured 1.77 and 2.84, the
+       plane's on level 0 the same): 3.4 px.) */
+    check_edges(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, false, 0.25f, "ANALYTIC");
+    check_edges(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, false, 3.4f, "MEDIUM");
+    check_edges(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, true, 3.4f, "MEDIUM, the global medium's own cap");
+    check_views(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC, 0.25f, "ANALYTIC");
+    check_views(&smoke, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, 3.4f, "MEDIUM");
     check_reference(&smoke);
     check_plane(&smoke, device);
     check_refusals(&smoke, device);
