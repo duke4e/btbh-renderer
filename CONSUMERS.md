@@ -325,9 +325,18 @@ lines print `n/a` where a step came back under the floor instead of a negative t
 `split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither: phase 0 culled nothing at v2's
 cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).
 
-Later (0.29.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
-sources, a separate noise texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive without
-`NORMAL` (the loader gives (0, 1, 0)). Then `_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a
+Coming in 0.30.0 (`release/0.30.0`, not released; no shader changes): RFC 0027's pose layers, masks of 0..1 by library
+node kept on a pose (`btbh_gpu_animation_pose_set_mask`, ids 1..7) and blend samples that name one
+(`btbh_gpu_animation_pose_set_layered_samples`): mask 0's samples the base over the whole body as today, the masked
+samples a layer each node moves toward by its strength, with skeleton queries (nodes' names and parents, skins' joints)
+and `BTBH_GPU_HAS_ANIMATION_POSE_LAYERS`; without masks the palettes are 0.29.0's bit for bit. v2's `KaijuAnimator`
+takes it behind a switch (its legs walk while its upper body digs), with the base never emptied (the gait at
+`w0 + (d + h) * m`). And glTF's flat normals for a primitive without `NORMAL` (the loader gave (0, 1, 0)), with a tiny
+mirrored node's normals no longer turned inward; no v2 asset lacks `NORMAL`.
+
+Later (0.30.x and on): RFC 0028's dithered height fade for v2's "Above kaiju" mode (0.31.0, drafting); the FX card's
+later phases (a noise scale, FX cards in the particle shadow map and as cascades sources, a separate noise texture,
+eroded pixels in the reactive mask). Then `_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a
 quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot
 phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom
 per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first
