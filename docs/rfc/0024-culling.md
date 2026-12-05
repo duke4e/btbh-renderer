@@ -1,9 +1,9 @@
 # RFC 0024: Culling in the renderer: draws hidden behind the city, skipped by a test against an earlier frame's depth
 
-- **Status:** Draft (2026-12-04). v2 answered its eight questions the same day ("Decisions (v2, 2026-12-04)", at the
-  end) and agrees with the plan: phase 0 first ("Measure first"), then A, B or neither by its thresholds. Nothing of
-  phase 1 is built: option A (a CPU test against a read-back Hi-Z) is preferred, but its read-back and test cost on the
-  Adreno is measured first, beside v2's own height-field test.
+- **Status:** Closed: neither (2026-12-05), after phase 0's first run. v2 ran the probe (`diag/occlusion-probe`
+  e4b64d24) on its desktop at phone Low: nothing to cull at its cameras (the outcome below), so neither A nor B is
+  built. The design stays here for a later camera or city that hides more. Drafted 2026-12-04, v2's answers the same day
+  ("Decisions (v2, 2026-12-04)", at the end).
 - **Requested by:** Be The Bullet Hell v2: occlusion culling of its kit chunks, after its phone round (Xiaomi 12X,
   Adreno 650, phone Low, renderer 0.25.0). Its far cut's commit (`95737eb8`) says what is left: "Stage 2's bigger saving
   [...] is behind its towers: occlusion culling's, the renderer's later item."
@@ -28,6 +28,31 @@
   v2's phone numbers are from the coordinator's notes on its phone round and its far cut's commit. Every cost marked
   "estimate" is not measured.
 - **Number:** 0024, held for culling since RFC 0025.
+
+## Outcome (phase 0, 2026-12-05): neither
+
+v2's desktop run of the probe (its branch `diag/n65-occlusion-probe` 2dd9ced54, `BTBH_PHONE_LOW=1`, 42 runs of 600
+frames): the yield is nil, so the decision table's "neither" (under 10 % of the city's draws) holds without the phone's
+M1-M7. The yield is the cameras' and the city's, not the GPU's: the phone's frames are the same.
+
+- **Yield:** stage 2 at rest 0 of 662 kit draws culled; pans and the kaiju's camera 0-2.2 draws; chunk boxes 0 in every
+  scene; instances 0-4.3 %. M9 (v2's height-field test, no latency) 0 chunks hidden. Nearly every chunk's box reaches
+  past the screen's edge (the probe leaves such a box untested), and at v2's cameras the city behind its towers is
+  rarely hidden whole.
+- **Correctness:** read-backs usable in 25,072 of 25,200 frames, 1-4 frames old; culling against `DRY_RUN` changed 0.000
+  % of the pixels (M9 too), captures repeating bit for bit; no magenta behind the kaiju or where it digs.
+- **Cost:** 0.3-0.45 us a candidate (about three times the estimate) and the coarse levels 0.16-0.31 ms a new read-back:
+  over the 0.3 ms bar on the desktop already.
+- **What the probe met in v2's frames** (kept for a phase 1, if one ever comes): the automatic holes made every
+  read-back unusable (nine static transient draws a frame with spheres over 30 cells reaching the near plane; v2 ran
+  `NO_AUTO_HOLES` with its own movers); a turret tower's bind-pose bounds (+-240 x 403 at scale 1) made an 800-cell hole
+  (v2 passed stand-pose extents); a hole wholly off screen but across the near plane still made a read-back unusable (v2
+  dropped holes outside the frustum). A phase 1 would take holes from posed bounds, test them against the frustum first,
+  and keep transient spheres out of the holes.
+- **v2's own find:** 216-449 kit draws a frame (a third to a half) have their (chunk, mesh) box wholly outside the
+  frustum; v2 tests whole chunks only. A per-draw frustum test on those boxes, in v2, should save about 1.2-1.9 ms of
+  stage 2's main pass on the phone with no renderer change. v2 does it next; the phone (the Mac session) measures it and
+  M8 (the Adreno's fixed cost a draw, 64 x 64 chunks against 32).
 
 ## Summary
 
