@@ -439,6 +439,10 @@ struct BTBHGPUWindow {
        the next call; volume_churn_set false: none (NULL cleared it). */
     BTBHGPUSceneVolumeChurn volume_churn;
     bool volume_churn_set;
+    /* RFC 0018 phase 2 (since 0.32.0; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_distortion_lift set (copied,
+       its heightfield borrowed: btbh_gpu_window_volumes_forget_texture clears it), kept until the next call;
+       heightfield NULL: none. */
+    BTBHGPUSceneHeightLift distortion_lift;
     /* A lost swapchain surface (0.24.1; btbh_gpu_window_acquire_swapchain, btbh_gpu_window_surface_frame_start).
        surface_lost: an acquire failed because the surface is gone (Android destroys it in the background); the frames
        are skipped, and SDL is not asked for an image, until a frame's start has made it again. surface_released: the

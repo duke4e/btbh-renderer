@@ -353,6 +353,9 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_distortion.frag|fragment"
         "production_hdr_composite_distort.frag|fragment"
         "production_hdr_composite_distort_reactive.frag|fragment"
+        # Distortion sources on the height lift (RFC 0018 phase 2, since 0.32.0): the source pass's grid for the lifted
+        # sources on uneven ground (with production_distortion.frag).
+        "production_distortion_lift.vert|vertex"
         # The cover laid by facing and still ice (RFC 0020, since 0.18.0): production_model.frag and its five siblings
         # with BTBH_COVER, which a batch whose cover layer is on and a still-ice batch draw with.
         "production_model_cover.frag|fragment"
@@ -1926,6 +1929,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_distortion_smoke COMMAND btbh_gpu_scene_distortion_smoke)
         set_tests_properties(btbh_gpu_scene_distortion_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Distortion sources on the height lift (btbh_gpu_window_scene_set_distortion_lift, RFC 0018 phase 2, since
+        # 0.32.0): rings, strips and haze on a slope and a ridge against the CPU's surface, level ground and no lift
+        # to the byte, the lifted bounds, scene views, FSR 3's reactive mask, the refusals, prewarm and a missing
+        # shader; hidden windows. Its _runs_verify run is below.
+        add_executable(btbh_gpu_distortion_lift_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_distortion_lift_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_distortion_lift_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_distortion_lift_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_distortion_lift_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_distortion_lift_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_distortion_lift_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_distortion_lift_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_distortion_lift_smoke COMMAND btbh_gpu_distortion_lift_smoke)
+        set_tests_properties(btbh_gpu_distortion_lift_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # Lit volumes (btbh_gpu_window_scene_set_volumes, RFC 0019 phase 1): identity without them, every froxel, column
         # and pixel of the grid against the CPU reference (the global medium, the fields with the blend between writes,
         # the local volumes, the sun, sky, lamps and point lights), the analytic tier, the sun's shadow, scene views, the
@@ -2753,7 +2789,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         # and (0.18.0) the cover smoke runs of covered batches, and (0.20.0) the prepass smoke the depth prepass's runs,
         # and (0.27.1) the soft fade smoke runs of flagged cards beside an unflagged one, and (0.28.0) the FX card smoke
         # runs of FX cards, and (0.31.0) the height fade smoke runs of faded towers beside unfaded ones (the prepass's
-        # fade block among them).
+        # fade block among them), and (0.32.0) the distortion lift smoke a run of two lifted ground tiles.
         # (The height lift and prewarm smokes draw no run.)
         foreach(_verify_smoke
             btbh_gpu_scene_runs_smoke
@@ -2771,6 +2807,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_scene_soft_fade_smoke
             btbh_gpu_scene_fx_card_smoke
             btbh_gpu_height_fade_smoke
+            btbh_gpu_distortion_lift_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES

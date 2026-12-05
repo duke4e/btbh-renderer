@@ -4721,7 +4721,15 @@ enum {
        axes: the camera's right laid flat, and across it, up the screen; a strip: across its segment, horizontal).
        Without it the shape faces the camera: a ring or a disc lies in the camera's plane (right and up) through
        position, a circle on screen, and a strip is a ribbon about its segment, across it and the camera's view. */
-    BTBH_GPU_SCENE_DISTORTION_FLAT = 1u << 0
+    BTBH_GPU_SCENE_DISTORTION_FLAT = 1u << 0,
+    /* (Since 0.32.0, RFC 0018 phase 2.) With FLAT: the shape lies on the window's distortion lift
+       (btbh_gpu_window_scene_set_distortion_lift) instead of a level plane. Each point of it sits at the lift's surface
+       under it plus the shape's own height: position[1] (and a strip's end[1]) is read as the height over the surface
+       (a stomp's ring 0.15 over the street: position[1] = 0.15, whatever the street's height), and the shape's axes,
+       radius, width and profile stay in the x-z plane as FLAT lays them. Without a lift set the source draws as
+       without this flag, to the byte (position[1] is then the plane's height, as the surface is taken as 0). Without
+       FLAT it is refused (a facing shape doesn't lie on the ground: give its position's height yourself). */
+    BTBH_GPU_SCENE_DISTORTION_LIFT = 1u << 1
 };
 
 /* One distortion source for one frame. 64 bytes on 64-bit (no pointers): position 0, radius 12, end 16, width 28,
@@ -4784,8 +4792,9 @@ typedef struct BTBHGPUSceneDistortionSource {
        BTBH_GPU_SCENE_MAX_DISTORTION_SOURCES;
      - time_seconds not finite;
      - a source with a field that isn't finite; radius, width or haze_scale below 0; chroma outside 0..1; an unknown
-       shape, mode or flag; reserved not 0; a field its shape or mode doesn't use that isn't 0 (end for RING and DISC,
-       width for DISC and STRIP, haze_scale and haze_speed for PUSH).
+       shape, mode or flag; BTBH_GPU_SCENE_DISTORTION_LIFT without FLAT (since 0.32.0); reserved not 0; a field its
+       shape or mode doesn't use that isn't 0 (end for RING and DISC, width for DISC and STRIP, haze_scale and
+       haze_speed for PUSH).
      report may be NULL. Otherwise only its result and message are written; a refusal's message names the source and
      the field.
    Call it on the thread that presents, at any time between presents. */
@@ -4800,6 +4809,66 @@ BTBHGPUResult btbh_gpu_window_scene_set_distortion(
 /* Defined when btbh_gpu_window_scene_set_distortion, BTBHGPUSceneDistortionSource, its enums,
    BTBH_GPU_SCENE_POST_DISTORTION and BTBHGPUSceneReport.distortion_sources_drawn exist (since 0.18.0). */
 #define BTBH_GPU_SCENE_HAS_DISTORTION 1
+
+/* Sets the window's distortion lift (RFC 0018 phase 2, since 0.32.0, asked for by Be The Bullet Hell v2 for its stomp
+   rings on uneven streets): the heightfield that the sources with BTBH_GPU_SCENE_DISTORTION_LIFT lie on. `lift` is a
+   BTBHGPUSceneHeightLift as a lifted batch takes it (give the one the ground is drawn with): the surface is
+   y = height_scale * h(u, v) + height_offset, h read bilinearly from the heightfield
+   (btbh_gpu_window_heightfield_create) with clamped edges at u = x * world_to_uv[0] + world_to_uv[2],
+   v = z * world_to_uv[1] + world_to_uv[3], and the point
+   (x, y, z) of a lifted source's FLAT shape is drawn at (x, y + the surface's height there, z). The struct is copied at
+   the call and the heightfield borrowed (btbh_gpu_texture_destroy of it clears the lift); the setting stays until the
+   next call, for every scene present and prewarm. NULL, or a heightfield NULL, clears it. It is the distortion's own:
+   the volume anchor (btbh_gpu_window_scene_set_volume_anchor) and the batches' lifts are set apart.
+   - Each frame, the heightfield's samples under a lifted source's bounds (a ring's or a disc's square of radius
+     (+ width / 2) about position, a strip's box) are surveyed on the CPU, up to 4,096 of them (past that the source is
+     drawn as on uneven ground):
+     - Where they are all the same (level ground: a street, a plaza), the source is drawn as without the flag with
+       position[1] and end[1] raised by the lift there, to the byte: a flat lift at 0 draws the unflagged frame.
+     - Elsewhere it is drawn as a grid of 16 x 16 cells over its bounds instead of one quad, each vertex lifted at its
+       own x and z on the GPU (production_distortion_lift.vert): the shape follows the surface as a lifted mesh with
+       vertices that far apart would (a ring 10 units across has one every 0.73 units), the surface linear across each
+       triangle. A PUSH source's outward direction is taken on the surface as it lies on screen; the haze's noise stays
+       in the shape's plane coordinates.
+     - The fold clamp (a PUSH source's) is one strength for the whole source in a view, the least of: the plane's, as
+       without the lift (at the lifted height); and, wherever the slope makes the surface thinner on screen than the
+       plane there, every heightfield cell under the shape's band (bounds over all the slopes the bilinear surface takes
+       in the cell) and every grid triangle under it (the surface the GPU draws), each taken at its middle. So the
+       picture doesn't fold on the lift's surface at the heightfield's resolution, nor on the grid's triangles (within
+       the clamp's margin); on level ground the clamp is the plane's (to the bit for rings and discs, within rounding
+       for a rising strip). A steep place dims the whole shape, to nothing where the ground under its band turns
+       edge-on to the camera (a slope as steep as the line of sight). Not covered: the push's direction turning from
+       one grid triangle to the next where the ground creases between them (a seam); ground folded over on screen (a
+       crest hiding part of the band), whose hidden part still draws; and, under a shape wider than 64 samples each way
+       (past 4,096 cells), the cells (the triangles still count).
+     - Its bounds (the culling by the views' frustums and halves) are lifted by the lowest and highest lift there.
+     - No depth test, as without the lift: where the ground hides part of the shape on screen (a ridge before a valley)
+       every layer of it draws.
+   - Scene views, FSR 3's reactive mask, the sum's clamp, the report and the debug view are as without the lift: lifted
+     sources draw into the same field.
+   - A frame that draws a source on the grid needs production_distortion_lift.vert beside the post vertex shader, and a
+     prewarm with BTBH_GPU_SCENE_POST_DISTORTION while a lift is set makes its pipeline (set the lift before the
+     prewarm). A present or prewarm that would draw with it missing fails with BTBH_GPU_INVALID_ARGUMENT, naming it;
+     frames whose lifted sources all lie on level ground don't need it.
+   - Cost: nothing for a source without the flag. With it, the survey on the CPU and, on uneven ground, the clamp in
+     each view (the grid's 289 lifted vertices and the cells under the band): about 23-33 microseconds a source and
+     view for rings and discs of v2's size on the renderer's Windows PC, at most about 280 at the 4,096-cell limit.
+     Past the limit (a shape wider than 64 samples each way) the cells are skipped: the cost falls off a cliff, and so
+     does the clamp's cover of narrow features (see above). On the GPU 1,536 vertices a source on the grid instead of
+     6, each with one bilinear read, and the same fill.
+   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the lift it had (as btbh_gpu_window_scene_set_volume_anchor): a
+     NULL window; a heightfield that isn't one (btbh_gpu_window_heightfield_create) or is another window's; a lift its
+     own checks refuse (BTBHGPUSceneHeightLift: flags beyond BTBH_GPU_SCENE_HEIGHT_LIFT_KEEP_NORMALS, which changes
+     nothing here; reserved not 0; world_to_uv, height_scale or height_offset not finite; a world_to_uv scale of 0).
+     report may be NULL; otherwise only its result and message are written.
+   Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_distortion_lift(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneHeightLift *lift,
+    BTBHGPUSceneReport *report
+);
+/* Defined when btbh_gpu_window_scene_set_distortion_lift and BTBH_GPU_SCENE_DISTORTION_LIFT exist (since 0.32.0). */
+#define BTBH_GPU_SCENE_HAS_DISTORTION_LIFT 1
 
 /* A cover laid by facing (RFC 0020, since 0.18.0, asked for by Be The Bullet Hell v2 for its biomes): snow, sand or mud
    on whatever faces up, with a noisy edge, on the batches that ask for it. The window keeps two layers
