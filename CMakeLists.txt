@@ -909,7 +909,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             ${BTBH_GPU_RUNTIME_ASSET_ARTIFACTS}
     )
 
-    add_library(btbh_gpu STATIC
+    set(BTBH_GPU_SOURCES
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_canvas.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_contract.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_custom_mesh.c"
@@ -928,6 +928,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_texture.c"
         "${BTBH_RENDERER_ROOT}/src/gpu/btbh_gpu_window.c"
     )
+    add_library(btbh_gpu STATIC ${BTBH_GPU_SOURCES})
     # cgltf, stb_image and stb_truetype come from the pinned raylib submodule.
     target_include_directories(btbh_gpu
         PUBLIC
@@ -965,6 +966,29 @@ if(BTBH_BUILD_GPU_SPIKE)
     # Not every native test source is committed, so a checkout configures without
     # the tests unless they are asked for; the game builds need none of them.
     if(BTBH_BUILD_GPU_NATIVE_TESTS)
+        # The library without assimp (since 0.33.0): its sources once more with BTBH_GPU_HAS_ASSIMP undefined, as
+        # SwiftPM builds them off macOS, Windows and Linux, linked whole into a program that runs nothing, so a symbol
+        # only the assimp build defines (btbh_gpu_model_set_debug_name before 0.33.0) fails the build. Not a test.
+        add_executable(btbh_gpu_no_assimp_link
+            ${BTBH_GPU_SOURCES}
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_no_assimp_link.c"
+        )
+        target_include_directories(btbh_gpu_no_assimp_link
+            PRIVATE
+                "${BTBH_RENDERER_ROOT}/include"
+                "${BTBH_RENDERER_ROOT}/external/raylib/src/external"
+        )
+        target_compile_definitions(btbh_gpu_no_assimp_link PRIVATE SDL_MAIN_HANDLED)
+        target_link_libraries(btbh_gpu_no_assimp_link PRIVATE SDL3::SDL3-static)
+        set_property(TARGET btbh_gpu_no_assimp_link PROPERTY C_STANDARD 11)
+        if(MSVC)
+            target_compile_options(btbh_gpu_no_assimp_link PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_no_assimp_link PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+
         add_executable(btbh_gpu_contract_test
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_contract_test.c"
         )

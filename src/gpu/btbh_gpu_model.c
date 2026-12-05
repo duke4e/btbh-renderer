@@ -3233,7 +3233,10 @@ static bool btbh_gpu_model_decode_assimp_indices(
     destination->index_count = index_count;
     return true;
 }
+#endif
 
+/* Both loaders name their models with it (the cost log's per-model lines), so it stands between the assimp blocks:
+   inside one, a build without assimp didn't link (before 0.33.0). */
 void btbh_gpu_model_set_debug_name(BTBHGPUModel *model, const char *path) {
     if (model == NULL || path == NULL) {
         return;
@@ -3252,6 +3255,7 @@ void btbh_gpu_model_set_debug_name(BTBHGPUModel *model, const char *path) {
     (void)snprintf(model->debug_name, sizeof(model->debug_name), "%s", start);
 }
 
+#if defined(BTBH_GPU_HAS_ASSIMP)
 static BTBHGPUModel *btbh_gpu_window_model_load_assimp(
     BTBHGPUWindow *window,
     const char *path,
