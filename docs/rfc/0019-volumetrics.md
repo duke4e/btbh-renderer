@@ -1927,15 +1927,15 @@ The first piece of phase 2, asked for by CHIMERA ("Fields that follow the ground
 unchanged.
 
 **Why.** CHIMERA reads its fog of war (two `ALONG_VIEW` fields) where the eye's ray meets the plane y = 0.35. On its
-terrain level 2 that puts the sight edge about 4.0 m toward the camera, 0.15 m on level 0 ("Risks"). It works round it on
-the CPU: `RTS/crates/chimera-render/src/fog_warp.rs` rewrites both field writes for the camera, each texel taking the fog
-where the eye's line through it meets its sheet (secant steps a texel), anew whenever the camera moves.
+terrain level 2 that puts the sight edge about 4.0 m toward the camera, 0.15 m on level 0 ("Risks"). It works round it
+on the CPU: `RTS/crates/chimera-render/src/fog_warp.rs` rewrites both field writes for the camera, each texel taking the
+fog where the eye's line through it meets its sheet (secant steps a texel), anew whenever the camera moves.
 
 **What CHIMERA's ground is, and what it can hand over.** Custom meshes (`chimera-render/src/terrain.rs`): no height lift
 (RFC 0012) and no SDF terrain (RFC 0007). The heightfield it has is its fog sheet's: `fog.rs`'s `framed_heights` plus
 `LIFT` (0.12 m), the ground's upper envelope a metre a vertex, never steeper than 0.55 a metre, its edge never under the
-frame at 0.35. That is exactly the surface `fog_warp.rs` marches today (`Warp::new`'s `sheet`, with the warp's margin and
-its collar down to the plane), on the field texture's own lattice. It is static per map: one
+frame at 0.35. That is exactly the surface `fog_warp.rs` marches today (`Warp::new`'s `sheet`, with the warp's margin
+and its collar down to the plane), on the field texture's own lattice. It is static per map: one
 `btbh_gpu_window_heightfield_create` per map.
 
 ### The decision
@@ -1956,8 +1956,8 @@ its collar down to the plane), on the field texture's own lattice. It is static 
   - The span: the part of the ray between the surface's lowest and highest heights. The heightfield's lowest and
     highest halves are kept at its creation, then scaled, offset and widened by a millimetre.
   - 16 even steps over the span find the first one under the surface; 4 Illinois false-position steps refine the
-    crossing within it; the last bracket's line gives t. That is 21 bilinear reads of the RGBA16F heightfield, the lift's
-    own sampling (clamped edges), so a ground drawn with the same lift is the surface exactly.
+    crossing within it; the last bracket's line gives t. That is 21 bilinear reads of the RGBA16F heightfield, the
+    lift's own sampling (clamped edges), so a ground drawn with the same lift is the surface exactly.
   - Two fields with the same `anchor_height` share one search (CHIMERA's two do).
   - On CHIMERA's sheet, never steeper than its lines of sight (0.55 against 0.9), a ray's height over the surface falls
     monotonically: one crossing, which the steps can't step over. The C copy lands within 6 µm of fine steps (the
@@ -1979,12 +1979,17 @@ its collar down to the plane), on the field texture's own lattice. It is static 
   0.28.0's to the byte. The integrate and apply passes don't change: the grid carries the anchored density.
 - **Views:** every view takes the one anchor along its own camera's rays.
 - **The analytic tier:** per pixel in the analytic pass's variant. The `IN_VOLUMES` variants read the anchored fields
-  from the grid at `LOW` and up, but at `ANALYTIC` on their plane. The heightfield would be their sixteenth slot (the lit
-  particle with both shadow maps uses 15 of the 16 a stage has) and change the nine `_volumes` shaders' code for a tier
-  CHIMERA doesn't run (it runs `LOW` and up).
+  from the grid at `LOW` and up, but at `ANALYTIC` on their plane. The heightfield would be their sixteenth slot (the
+  lit particle with both shadow maps uses 15 of the 16 a stage has) and change the nine `_volumes` shaders' code for a
+  tier CHIMERA doesn't run (it runs `LOW` and up).
 - **Metal:** the three variants' MSL is generated and checked here (the froxel variant: textures and samplers 0 to 6,
   the records at buffer 1; the analytic one: 0 to 5). Their metallibs and the smoke on Metal are the Mac's to run.
-- **Cost:** see below (measured).
+- **Cost** (the renderer's cost log's `volume_ms` on this PC, the volumes bench with CHIMERA's two anchored fields over a
+  lid nearly every froxel reads, paired with the same volumes on their plane, medians of 520 frames, one view / split):
+  the Deck preset (`LOW`) +0.014 / +0.006 ms over 0.23 / 0.28; 1440p `MEDIUM` (CHIMERA's High) +0.013 / +0.001 over
+  0.36 / 0.50; 4K `HIGH` (CHIMERA's Ultra) +0.025 / +0.025 over 0.73 / 1.16; 1440p `ANALYTIC` +0.104 / +0.108 over
+  0.38 (every pixel searches). The whole frame moves within its noise. CPU: an O(1) setter and a 32-byte block a frame;
+  the heightfield's lowest and highest are found once at its creation. No memory but the variants' pipelines.
 
 ### Alternatives
 
