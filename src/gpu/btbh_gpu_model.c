@@ -2081,19 +2081,50 @@ static void btbh_gpu_model_normal_matrix(
         a * (e * i - f * h) -
         b * (d * i - f * g) +
         c * (d * h - e * g);
-    const float inverse_determinant =
-        fabsf(determinant) > FLT_EPSILON
-            ? 1.0f / determinant
-            : 1.0f;
-    normal_matrix[0] = (e * i - f * h) * inverse_determinant;
-    normal_matrix[1] = (f * g - d * i) * inverse_determinant;
-    normal_matrix[2] = (d * h - e * g) * inverse_determinant;
-    normal_matrix[3] = (c * h - b * i) * inverse_determinant;
-    normal_matrix[4] = (a * i - c * g) * inverse_determinant;
-    normal_matrix[5] = (b * g - a * h) * inverse_determinant;
-    normal_matrix[6] = (b * f - c * e) * inverse_determinant;
-    normal_matrix[7] = (c * d - a * f) * inverse_determinant;
-    normal_matrix[8] = (a * e - b * d) * inverse_determinant;
+    const float cofactors[9] = {
+        e * i - f * h,
+        f * g - d * i,
+        d * h - e * g,
+        c * h - b * i,
+        a * i - c * g,
+        b * g - a * h,
+        b * f - c * e,
+        c * d - a * f,
+        a * e - b * d
+    };
+    /* The inverse transpose: the cofactors over the determinant. (0.30.0) Where the determinant is at most
+       FLT_EPSILON (a node scaled about 0.005 or less, a part in millimetres) or not finite, the cofactors times a
+       power of two that brings the largest to 0.5..1, with the determinant's sign (as `reverse` reads it, below 0 or
+       not). Before 0.30.0 they were taken as they are, which dropped the sign: a small mirroring node's normals
+       pointed inward. A power of two leaves every product and so the normalised normal as the plain cofactors gave
+       it, and a tiny node's normals still normalise (btbh_gpu_model_transform_direction leaves a direction of
+       FLT_EPSILON or less as it is). Cofactors not finite: the identity. */
+    float scale;
+    if (fabsf(determinant) > FLT_EPSILON && isfinite(determinant)) {
+        scale = 1.0f / determinant;
+    } else {
+        float largest = 0.0f;
+        bool finite = true;
+        for (uint32_t index = 0u; index < 9u; index += 1u) {
+            finite = finite && isfinite(cofactors[index]);
+            largest = fmaxf(largest, fabsf(cofactors[index]));
+        }
+        if (!finite) {
+            for (uint32_t index = 0u; index < 9u; index += 1u) {
+                normal_matrix[index] = index % 4u == 0u ? 1.0f : 0.0f;
+            }
+            return;
+        }
+        int exponent = 0;
+        (void) frexpf(largest, &exponent);
+        if (exponent < -126) {
+            exponent = -126;
+        }
+        scale = ldexpf(determinant < 0.0f ? -1.0f : 1.0f, -exponent);
+    }
+    for (uint32_t index = 0u; index < 9u; index += 1u) {
+        normal_matrix[index] = cofactors[index] * scale;
+    }
 }
 
 static void btbh_gpu_model_transform_direction(
@@ -2265,9 +2296,69 @@ static bool btbh_gpu_model_flat_normal(
     return true;
 }
 
-/* (0.30.0) A flat normal's tangent, glTF's TANGENT being ignored without NORMAL: the loader's default tangent (+x, w 1)
-   at right angles to the normal (+z instead where the normal lies within about 26 degrees of the x axis). The loader
-   makes no MikkTSpace tangents, here or for a primitive with NORMAL and without TANGENT. */
+/* (0.30.0) A flat triangle's tangent from its uvs (TEXCOORD_0), glTF's TANGENT being ignored without NORMAL: what
+   MikkTSpace (glTF's SHOULD) gives a triangle whose vertices are its own. The direction in which u grows across the
+   triangle, at right angles to its normal; w the handedness, so that the bitangent, cross(normal, tangent) times w,
+   points up the image: v shrinking, as glTF's uvs run down an image and its normal textures' +Y is up. `corners` and
+   `uvs` in the file's order and space. False where the uvs have no area or u grows along the normal (not finite
+   either): btbh_gpu_model_flat_tangent stands in. */
+static bool btbh_gpu_model_uv_tangent(
+    const float *const corners[3],
+    const float *const uvs[3],
+    const float normal[3],
+    float tangent[4]
+) {
+    double ab[3];
+    double ac[3];
+    for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+        ab[axis] = (double) corners[1][axis] - corners[0][axis];
+        ac[axis] = (double) corners[2][axis] - corners[0][axis];
+    }
+    const double du_b = (double) uvs[1][0] - uvs[0][0];
+    const double dv_b = (double) uvs[1][1] - uvs[0][1];
+    const double du_c = (double) uvs[2][0] - uvs[0][0];
+    const double dv_c = (double) uvs[2][1] - uvs[0][1];
+    const double area = du_b * dv_c - du_c * dv_b;
+    if (!(fabs(area) > 0.0) || !isfinite(area)) {
+        return false;
+    }
+    /* The position's derivatives along u and v in the triangle's plane. */
+    double along_u[3];
+    double along_v[3];
+    for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+        along_u[axis] = (ab[axis] * dv_c - ac[axis] * dv_b) / area;
+        along_v[axis] = (ac[axis] * du_b - ab[axis] * du_c) / area;
+    }
+    const double into_normal = along_u[0] * normal[0] + along_u[1] * normal[1] + along_u[2] * normal[2];
+    double direction[3];
+    double length_squared = 0.0;
+    for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+        direction[axis] = along_u[axis] - normal[axis] * into_normal;
+        length_squared += direction[axis] * direction[axis];
+    }
+    const double length = sqrt(length_squared);
+    if (!(length > 0.0) || !isfinite(length)) {
+        return false;
+    }
+    for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+        direction[axis] /= length;
+    }
+    const double bitangent[3] = {
+        normal[1] * direction[2] - normal[2] * direction[1],
+        normal[2] * direction[0] - normal[0] * direction[2],
+        normal[0] * direction[1] - normal[1] * direction[0]
+    };
+    const double up_v = bitangent[0] * along_v[0] + bitangent[1] * along_v[1] + bitangent[2] * along_v[2];
+    for (uint32_t axis = 0u; axis < 3u; axis += 1u) {
+        tangent[axis] = (float) direction[axis] + 0.0f;
+    }
+    tangent[3] = up_v > 0.0 ? -1.0f : 1.0f;
+    return true;
+}
+
+/* (0.30.0) A flat normal's tangent where its uvs give none (btbh_gpu_model_uv_tangent) or the primitive has no
+   TEXCOORD_0: the loader's default tangent (+x, w 1) at right angles to the normal (+z instead where the normal lies
+   within about 26 degrees of the x axis), as a primitive with NORMAL and without TANGENT keeps +x. */
 static void btbh_gpu_model_flat_tangent(const float normal[3], float tangent[4]) {
     const bool along_x = fabsf(normal[0]) >= 0.9f;
     const float axis[3] = {along_x ? 0.0f : 1.0f, 0.0f, along_x ? 1.0f : 0.0f};
@@ -2287,30 +2378,36 @@ static void btbh_gpu_model_flat_tangent(const float normal[3], float tangent[4])
 /* (0.30.0) Flat normals for a primitive without NORMAL. `vertices` holds each triangle's three corners in a row,
    `corner_count` of them (a last one or two left over keep the default), baked as the loop in
    btbh_gpu_model_decode_vertices bakes them; corner c came from the file's vertex sources[c] (sources NULL: c), whose
-   position in the file's space `file_positions` holds. In the file's order, before any reversal: each triangle's
-   normal (btbh_gpu_model_flat_normal) goes through `normal_matrix` as a file's NORMAL does, its tangent
-   (btbh_gpu_model_flat_tangent) through `transform` as a file's TANGENT does, so they are outward for the renderer's
-   clockwise front and at right angles. */
+   position in the file's space `file_positions` holds, and its uv `file_uvs` (NULL without TEXCOORD_0). In the file's
+   order, before any reversal: each triangle's normal (btbh_gpu_model_flat_normal) goes through `normal_matrix` as a
+   file's NORMAL does, its tangent (btbh_gpu_model_uv_tangent, else btbh_gpu_model_flat_tangent) through `transform` as
+   a file's TANGENT does, so they are outward for the renderer's clockwise front and at right angles. A triangle
+   without area (or with a corner not finite) keeps the loop's default: (0, 1, 0) and +x through the same. */
 static void btbh_gpu_model_set_flat_normals(
     BTBHGPUModelVertex *vertices,
     uint32_t corner_count,
     const uint32_t *sources,
     const float *file_positions,
+    const float *file_uvs,
     const float normal_matrix[9],
     const float transform[16]
 ) {
     for (uint32_t first = 0u; first + 2u < corner_count; first += 3u) {
         const float *corners[3];
+        const float *uvs[3];
         for (uint32_t corner = 0u; corner < 3u; corner += 1u) {
             const uint32_t source = sources != NULL ? sources[first + corner] : first + corner;
             corners[corner] = &file_positions[(size_t) source * 3u];
+            uvs[corner] = file_uvs != NULL ? &file_uvs[(size_t) source * 2u] : NULL;
         }
         float normal[3];
         if (!btbh_gpu_model_flat_normal(corners[0], corners[1], corners[2], normal)) {
             continue;
         }
         float tangent[4];
-        btbh_gpu_model_flat_tangent(normal, tangent);
+        if (file_uvs == NULL || !btbh_gpu_model_uv_tangent(corners, uvs, normal, tangent)) {
+            btbh_gpu_model_flat_tangent(normal, tangent);
+        }
         btbh_gpu_model_transform_direction(normal, normal_matrix);
         btbh_gpu_model_transform_tangent(tangent, transform);
         for (uint32_t corner = 0u; corner < 3u; corner += 1u) {
@@ -2325,16 +2422,19 @@ static void btbh_gpu_model_set_flat_normals(
    btbh_gpu_model_flat_normal): an index-less one in place (its triangles have three vertices each already); an indexed
    one is expanded, one vertex a corner in its indices' order, each with its source vertex's uv, colour, joints and
    weights, and its indices are replaced by 0, 1, 2, ... (freed and set here; the caller still owns them). Its bounds
-   and joint boxes are its source vertices', as for any primitive. */
+   and joint boxes are its source vertices', as for any primitive. `mesh` and `primitive_index` name it in an error. */
 static bool btbh_gpu_model_decode_vertices(
     BTBHGPUModel *model,
-    const cgltf_primitive *primitive,
+    const cgltf_data *data,
+    const cgltf_mesh *mesh,
+    cgltf_size primitive_index,
     const float world_transform[16],
     bool reverse,
     uint32_t **indices,
     uint32_t *index_count,
     BTBHGPUModelPrimitive *destination
 ) {
+    const cgltf_primitive *primitive = &mesh->primitives[primitive_index];
     const cgltf_accessor *positions = btbh_gpu_model_attribute(
         primitive,
         cgltf_attribute_type_position,
@@ -2469,15 +2569,28 @@ static bool btbh_gpu_model_decode_vertices(
     /* (0.30.0) The vertices drawn: `vertices` itself, or for an indexed primitive without NORMAL a vertex a corner. */
     BTBHGPUModelVertex *drawn = vertices;
     uint32_t drawn_count = vertex_count;
+    /* (A TEXCOORD_0 of two components: its uvs give the flat tangents.) */
+    const float *file_uvs = attributes[2].component_count == 2u ? attributes[2].values : NULL;
     if (flat && *indices != NULL) {
         const uint32_t corner_count = *index_count;
+        const uint32_t corner_limit = UINT32_MAX / (uint32_t) sizeof(BTBHGPUModelVertex);
         uint32_t *sequence = NULL;
         drawn = NULL;
-        if (corner_count <= UINT32_MAX / (uint32_t) sizeof(BTBHGPUModelVertex)) {
+        if (corner_count <= corner_limit) {
             drawn = malloc((size_t) corner_count * sizeof(*drawn));
             sequence = malloc((size_t) corner_count * sizeof(*sequence));
         }
         if (drawn == NULL || sequence == NULL) {
+            const unsigned mesh_number = (unsigned) (mesh - data->meshes);
+            const char *name = mesh->name != NULL ? mesh->name : "";
+            if (corner_count > corner_limit) {
+                SDL_SetError("glTF mesh %u \"%s\" primitive %u has no NORMAL and %u corners: its flat normals want a "
+                    "vertex a corner, more than %u", mesh_number, name, (unsigned) primitive_index,
+                    (unsigned) corner_count, (unsigned) corner_limit);
+            } else {
+                SDL_SetError("glTF mesh %u \"%s\" primitive %u has no NORMAL: no memory for its flat normals' %u "
+                    "vertices", mesh_number, name, (unsigned) primitive_index, (unsigned) corner_count);
+            }
             free(drawn);
             free(sequence);
             for (uint32_t index = 0; index < 7u; index += 1u) {
@@ -2490,13 +2603,13 @@ static bool btbh_gpu_model_decode_vertices(
             drawn[corner] = vertices[(*indices)[corner]];
             sequence[corner] = corner;
         }
-        btbh_gpu_model_set_flat_normals(drawn, corner_count, *indices, attributes[0].values, normal_matrix,
+        btbh_gpu_model_set_flat_normals(drawn, corner_count, *indices, attributes[0].values, file_uvs, normal_matrix,
             world_transform);
         free(*indices);
         *indices = sequence;
         drawn_count = corner_count;
     } else if (flat) {
-        btbh_gpu_model_set_flat_normals(vertices, vertex_count, NULL, attributes[0].values, normal_matrix,
+        btbh_gpu_model_set_flat_normals(vertices, vertex_count, NULL, attributes[0].values, file_uvs, normal_matrix,
             world_transform);
     }
     for (uint32_t index = 0; index < 7u; index += 1u) {
@@ -3533,7 +3646,9 @@ static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
                 ) &&
                 btbh_gpu_model_decode_vertices(
                     model,
-                    primitive,
+                    data,
+                    mesh,
+                    primitive_index,
                     vertex_transform,
                     reverse,
                     &indices,
