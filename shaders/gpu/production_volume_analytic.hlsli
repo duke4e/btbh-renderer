@@ -13,6 +13,8 @@
 //   y the global medium's own cap: 0 without);
 //   VolumeField volume_fields[2]; float4 volume_sun_direction_energy; float4 volume_sun_color; float4 volume_sky;
 //   uint4 volume_controls (x the noise octaves).
+// (Since 0.32.0) with BTBH_VOLUME_CHURN 1 (the analytic pass's churn variant) also production_volume_anchor.hlsli's
+// churn helpers, before this; the IN_VOLUMES variants don't define it and read every field level and unchurned.
 
 #ifndef PRODUCTION_VOLUME_ANALYTIC_HLSLI
 #define PRODUCTION_VOLUME_ANALYTIC_HLSLI
@@ -65,6 +67,12 @@ struct VolumeAnalyticRay
     float per_depth;
     float3 start;
     float field_density[2];
+#if defined(BTBH_VOLUME_CHURN) && BTBH_VOLUME_CHURN
+    // (Since 0.32.0, the churn variant: each field's height at the start and its rise a unit of length, over its
+    // profile's plane: the start's y and the direction's, or over an anchored slab's plane tilted at its read point.)
+    float field_start[2];
+    float field_rise[2];
+#endif
 };
 
 // The ray through `ray_point`, a world point beyond the camera at view depth `z` (any point of the ray).
@@ -77,6 +85,12 @@ VolumeAnalyticRay volume_analytic_ray(float3 ray_point, float z)
     ray.start = volume_camera_cap.xyz;
     ray.field_density[0] = -1.0f;
     ray.field_density[1] = -1.0f;
+#if defined(BTBH_VOLUME_CHURN) && BTBH_VOLUME_CHURN
+    ray.field_start[0] = 0.0f;
+    ray.field_start[1] = 0.0f;
+    ray.field_rise[0] = -1.0f;
+    ray.field_rise[1] = -1.0f;
+#endif
     const float3 camera = volume_camera_cap.xyz;
     float3 direction = ray_point - camera;
     const float point_distance = length(direction);
@@ -88,6 +102,12 @@ VolumeAnalyticRay volume_analytic_ray(float3 ray_point, float z)
     ray.direction = direction / point_distance;
     ray.per_depth = point_distance / z;
     ray.start = camera + ray.direction * (volume_range.x * ray.per_depth);
+#if defined(BTBH_VOLUME_CHURN) && BTBH_VOLUME_CHURN
+    ray.field_start[0] = ray.start.y;
+    ray.field_start[1] = ray.start.y;
+    ray.field_rise[0] = ray.direction.y;
+    ray.field_rise[1] = ray.direction.y;
+#endif
 #if defined(BTBH_VOLUME_ANCHOR) && BTBH_VOLUME_ANCHOR
     // (Since 0.29.0, the analytic pass's anchor variant: an ANCHOR_LIFT field where the ray meets the anchor's surface,
     // production_volume_anchor.hlsli; the IN_VOLUMES variants don't define it and read every field on its plane.)
@@ -112,8 +132,23 @@ VolumeAnalyticRay volume_analytic_ray(float3 ray_point, float z)
             continue;
         }
         const float value = volume_analytic_field_value(index, field_uv);
+#if defined(BTBH_VOLUME_CHURN) && BTBH_VOLUME_CHURN
+        // (Since 0.32.0, the churn variant: the noise turned where the churn names the field; an anchored slab's plane
+        // tilted by the anchor's slopes at the read point, the ray's height over it and its rise.)
+        const float noise = volume_churn_noise_factor((field.info.y & VOLUME_FIELD_CHURN) != 0u, field.noise.w,
+            field.misc.x, field.noise.xyz, float3(xz.x, field.misc.y, xz.y), volume_controls.x);
+        [branch]
+        if ((field.info.y & VOLUME_FIELD_ANCHOR_SLAB) != 0u)
+        {
+            const float3 slab = volume_anchor_slab(xz);
+            ray.field_start[index] =
+                ray.start.y - (slab.x + slab.y * (ray.start.x - xz.x) + slab.z * (ray.start.z - xz.y));
+            ray.field_rise[index] = ray.direction.y - (slab.y * ray.direction.x + slab.z * ray.direction.z);
+        }
+#else
         const float noise = volume_noise_factor(field.noise.w, field.misc.x, field.noise.xyz,
             float3(xz.x, field.misc.y, xz.y), volume_controls.x);
+#endif
         ray.field_density[index] = field.albedo_density.w * value * noise;
     }
     return ray;
@@ -168,6 +203,19 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
     [unroll]
     for (uint index = 0u; index < 2u; ++index)
     {
+#if defined(BTBH_VOLUME_CHURN) && BTBH_VOLUME_CHURN
+        // (Since 0.32.0, the churn variant: each field over its own plane, an anchored slab's tilted.)
+        optical[index + 1u] = ray.field_density[index] >= 0.0f
+            ? ray.field_density[index] *
+                volume_profile_integral(volume_fields[index], ray.field_start[index], ray.field_rise[index],
+                    length_along)
+            : 0.0f;
+        [branch]
+        if ((volume_fields[index].info.y & VOLUME_FIELD_BY_HEIGHT) != 0u)
+        {
+            optical[index + 1u] *= abs(ray.field_rise[index]);
+        }
+#else
         optical[index + 1u] = ray.field_density[index] >= 0.0f
             ? ray.field_density[index] *
                 volume_profile_integral(volume_fields[index], ray.start.y, ray.direction.y, length_along)
@@ -178,6 +226,7 @@ float4 volume_analytic_segment(VolumeAnalyticRay ray, float z)
         {
             optical[index + 1u] *= abs(ray.direction.y);
         }
+#endif
     }
     const float total = optical[0] + optical[1] + optical[2];
     if (!(total > 0.0f))

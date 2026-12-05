@@ -435,6 +435,10 @@ struct BTBHGPUWindow {
        heightfield borrowed: btbh_gpu_window_volumes_forget_texture clears it), kept until the next call; heightfield
        NULL: none. */
     BTBHGPUSceneHeightLift volume_anchor;
+    /* RFC 0029 (since 0.32.0; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volume_churn set (copied), kept until
+       the next call; volume_churn_set false: none (NULL cleared it). */
+    BTBHGPUSceneVolumeChurn volume_churn;
+    bool volume_churn_set;
     /* A lost swapchain surface (0.24.1; btbh_gpu_window_acquire_swapchain, btbh_gpu_window_surface_frame_start).
        surface_lost: an acquire failed because the surface is gone (Android destroys it in the background); the frames
        are skipped, and SDL is not asked for an image, until a frame's start has made it again. surface_released: the
@@ -1082,6 +1086,10 @@ SDL_GPUTexture *btbh_gpu_window_scene_volume_visibility(BTBHGPUWindow *window, u
    analytic pass) the window's last frame encoded; 0 on a frame that drew none, an empty one included, and where the
    window has no runtime. */
 uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window);
+/* RFC 0029 (since 0.32.0), for the smokes: which variant of the froxel or analytic pass the window's last packed frame
+   ran: 0 the pass without one, 1 the anchor variant (0.29.0), 2 the churn variant; 0 where the window has no runtime. An
+   empty frame packs nothing and leaves the last value. */
+uint32_t btbh_gpu_window_scene_volume_variant(BTBHGPUWindow *window);
 /* For the smokes: the window's scene colour target (the HDR picture before the post chain; after a frame, the opaque and
    transparent passes' result where neither the SSAO resolve nor the radiance cascades ran) and its format. */
 SDL_GPUTexture *btbh_gpu_window_scene_color_texture(BTBHGPUWindow *window, SDL_GPUTextureFormat *format);

@@ -440,6 +440,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_lean_fade.frag|fragment"
         "production_model_lean_spot_fade.frag|fragment"
         "production_model_lean_unshadowed_fade.frag|fragment"
+        # The volumes' churn and anchored slab (RFC 0029, since 0.32.0, btbh_gpu_window_scene_set_volume_churn,
+        # BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB): the anchor variants with BTBH_VOLUME_CHURN, which a frame with a
+        # churning field or volume, or an anchored slab, runs. All three make metallibs.
+        "production_volume_froxel_anchor_churn.comp|compute"
+        "production_volume_froxel_global_cap_anchor_churn.comp|compute"
+        "production_volume_analytic_anchor_churn.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -716,6 +722,17 @@ if(BTBH_BUILD_GPU_SPIKE)
         # RFC 0019 phase 2 (since 0.29.0): the anchor variants are their sources with BTBH_VOLUME_ANCHOR, and the
         # anchor's helpers.
         if(_shader_name MATCHES "^production_volume_[a-z_]*anchor\\.(comp|frag)$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_anchor.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_froxel.comp.hlsl"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_analytic.frag.hlsl"
+            )
+        endif()
+        # RFC 0029 (since 0.32.0): the churn variants are the anchor variants' sources with BTBH_VOLUME_CHURN, and the
+        # anchor's helpers (the pattern above doesn't match _anchor_churn).
+        if(_shader_name MATCHES "^production_volume_[a-z_]*anchor_churn\\.(comp|frag)$")
             list(
                 APPEND
                 _shader_dependencies
@@ -1976,6 +1993,41 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_volume_anchor_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_volume_anchor_smoke COMMAND btbh_gpu_volume_anchor_smoke)
         set_tests_properties(btbh_gpu_volume_anchor_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # The volumes' churn and anchored slab (btbh_gpu_window_scene_set_volume_churn,
+        # BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB, RFC 0029, since 0.32.0): the churn against the C reference per froxel,
+        # against 81 translations, over the phase (no pulse, small steps smooth), the CPU's shift search; whole phases
+        # and the negative controls to the byte; the slab on a ridge against the smoke's own computation (LOW, MEDIUM),
+        # beside a churning field against the reference; ANALYTIC per pixel; BY_HEIGHT over the anchor on a hill's faces;
+        # the refusals; the prewarm; a missing variant; hidden windows.
+        add_executable(btbh_gpu_volume_churn_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volume_churn_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_volume_churn_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_volume_churn_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_volume_churn_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_volume_churn_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_volume_churn_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_volume_churn_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_volume_churn_smoke COMMAND btbh_gpu_volume_churn_smoke)
+        set_tests_properties(btbh_gpu_volume_churn_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The depth prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS, RFC 0016, since 0.20.0): a kit city flagged and not,
         # byte for byte through four post chains, the opaque sort, the ground first and last, FSR 3 and FSR 1, two split

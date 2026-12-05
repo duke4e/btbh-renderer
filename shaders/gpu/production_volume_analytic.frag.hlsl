@@ -9,9 +9,20 @@
 // pass of a frame with an anchored field (ALONG_VIEW and ANCHOR_LIFT, with the window's volume anchor set): the
 // heightfield in slot 5, the anchor's block after the analytic block (production_volume_anchor.hlsli;
 // btbh_volume_analytic_anchored is its reference). Without the define this source is what it was, to the byte.
+//
+// (Since 0.32.0, RFC 0029) production_volume_analytic_anchor_churn.frag is the anchor variant with BTBH_VOLUME_CHURN 1,
+// the pass of a frame with a churning ALONG_VIEW field or an anchored slab along the view: the churn's block after the
+// anchor's; its fields' one noise read turned, an anchored slab tilted over the anchor's slopes at its read point
+// (btbh_volume_analytic_churned is its reference). Without the define this source is what it was, to the byte.
 
 #ifndef BTBH_VOLUME_ANCHOR
 #define BTBH_VOLUME_ANCHOR 0
+#endif
+#ifndef BTBH_VOLUME_CHURN
+#define BTBH_VOLUME_CHURN 0
+#endif
+#if BTBH_VOLUME_CHURN && !BTBH_VOLUME_ANCHOR
+#error "BTBH_VOLUME_CHURN needs BTBH_VOLUME_ANCHOR"
 #endif
 
 #include "production_volume.hlsli"
@@ -53,6 +64,11 @@ cbuffer AnalyticUniforms : register(b0, space3)
     // btbh_gpu_volumes.h's BTBHVolumeAnchorUniforms (BTBHVolumeAnalyticAnchorUniforms).
     float4 volume_anchor_uv;
     float4 volume_anchor_lift;
+#endif
+#if BTBH_VOLUME_CHURN
+    // btbh_gpu_volumes.h's BTBHVolumeChurnUniforms (BTBHVolumeAnalyticChurnUniforms).
+    float4 volume_churn_turn[2];
+    float4 volume_churn_slab;
 #endif
 };
 

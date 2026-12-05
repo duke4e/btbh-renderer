@@ -455,6 +455,15 @@ typedef struct BTBHGPUSceneVolumeRuntime {
     SDL_GPUGraphicsPipeline *analytic_anchor_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
     BTBHVolumeAnchorUniforms anchor_uniforms;
     SDL_GPUTexture *anchor_texture;
+    /* Since 0.32.0 (RFC 0029): the froxel pass's and the analytic pass's churn variants, made by a setting with a
+       churning field or volume or an anchored slab (btbh_gpu_scene_volume_churn_runs), which runs them instead of the
+       anchor variants and the passes without them; churn_runs whether the frame packed for them (then anchor_texture is
+       the heightfield, or with no anchor set the fallback field, never read), churn_uniforms their churn block. */
+    SDL_GPUComputePipeline *froxel_churn_pipeline;
+    SDL_GPUComputePipeline *froxel_global_cap_churn_pipeline;
+    SDL_GPUGraphicsPipeline *analytic_churn_pipelines[BTBH_GPU_SCENE_VOLUME_APPLY_COUNT];
+    BTBHVolumeChurnUniforms churn_uniforms;
+    bool churn_runs;
     SDL_GPUSampler *linear_sampler;
     SDL_GPUSampler *nearest_sampler;
     SDL_GPUSampler *compare_sampler;
@@ -15236,7 +15245,16 @@ static void btbh_gpu_scene_release_volumes(SDL_GPUDevice *device, BTBHGPUSceneVo
     if (volumes->froxel_global_cap_anchor_pipeline != NULL) {
         SDL_ReleaseGPUComputePipeline(device, volumes->froxel_global_cap_anchor_pipeline);
     }
+    if (volumes->froxel_churn_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->froxel_churn_pipeline);
+    }
+    if (volumes->froxel_global_cap_churn_pipeline != NULL) {
+        SDL_ReleaseGPUComputePipeline(device, volumes->froxel_global_cap_churn_pipeline);
+    }
     for (uint32_t form = 0u; form < BTBH_GPU_SCENE_VOLUME_APPLY_COUNT; ++form) {
+        if (volumes->analytic_churn_pipelines[form] != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(device, volumes->analytic_churn_pipelines[form]);
+        }
         if (volumes->apply_pipelines[form] != NULL) {
             SDL_ReleaseGPUGraphicsPipeline(device, volumes->apply_pipelines[form]);
         }
@@ -15429,6 +15447,13 @@ static bool btbh_gpu_scene_volume_anchor_runs(const BTBHGPUWindow *window) {
     return window->volume_anchor.heightfield != NULL && btbh_volume_anchored(&window->volumes);
 }
 
+/* RFC 0029 (since 0.32.0): whether the window's frames at a quality run the churn variants (the froxel pass's, the
+   analytic pass's) instead: a churning field or volume, or an anchored slab (btbh_volume_churn_runs). */
+static bool btbh_gpu_scene_volume_churn_runs(const BTBHGPUWindow *window, uint8_t quality) {
+    return btbh_volume_churn_runs(&window->volumes, window->volume_churn_set ? &window->volume_churn : NULL,
+        window->volume_anchor.heightfield != NULL, quality);
+}
+
 /* What a frame (or prewarm) that draws the window's volumes needs, made where missing: the samplers and fallbacks; at
    the grid's qualities the froxel and integrate pipelines (since 0.20.0 their global-cap variants instead for a global
    medium capping on its own; since 0.29.0 the froxel pass's anchor variant with an anchored field), the records'
@@ -15526,23 +15551,30 @@ static bool btbh_gpu_scene_ensure_volumes(
            pair the setting runs is made, so a setting without the flag makes what it did.) */
         const bool global_cap = btbh_volume_global_cap(&window->volumes) > 0.0f;
         /* (Since 0.29.0 an anchored field runs the froxel pass's anchor variant, which also samples the heightfield:
-           seven samplers, the records' buffer after them.) */
-        const bool anchor = btbh_gpu_scene_volume_anchor_runs(window);
-        SDL_GPUComputePipeline **froxel = anchor
-            ? (global_cap ? &volumes->froxel_global_cap_anchor_pipeline : &volumes->froxel_anchor_pipeline)
-            : (global_cap ? &volumes->froxel_global_cap_pipeline : &volumes->froxel_pipeline);
+           seven samplers, the records' buffer after them. Since 0.32.0 a churning field or volume, or an anchored slab,
+           runs its churn variant instead, with the same slots.) */
+        const bool churn = btbh_gpu_scene_volume_churn_runs(window, setup->volume_quality);
+        const bool anchor = !churn && btbh_gpu_scene_volume_anchor_runs(window);
+        SDL_GPUComputePipeline **froxel = churn
+            ? (global_cap ? &volumes->froxel_global_cap_churn_pipeline : &volumes->froxel_churn_pipeline)
+            : (anchor
+                ? (global_cap ? &volumes->froxel_global_cap_anchor_pipeline : &volumes->froxel_anchor_pipeline)
+                : (global_cap ? &volumes->froxel_global_cap_pipeline : &volumes->froxel_pipeline));
         SDL_GPUComputePipeline **integrate =
             global_cap ? &volumes->integrate_global_cap_pipeline : &volumes->integrate_pipeline;
         if (*froxel == NULL) {
-            const char *froxel_stem = anchor
-                ? (global_cap ? "production_volume_froxel_global_cap_anchor.comp"
-                              : "production_volume_froxel_anchor.comp")
-                : (global_cap ? "production_volume_froxel_global_cap.comp" : "production_volume_froxel.comp");
+            const char *froxel_stem = churn
+                ? (global_cap ? "production_volume_froxel_global_cap_anchor_churn.comp"
+                              : "production_volume_froxel_anchor_churn.comp")
+                : (anchor
+                    ? (global_cap ? "production_volume_froxel_global_cap_anchor.comp"
+                                  : "production_volume_froxel_anchor.comp")
+                    : (global_cap ? "production_volume_froxel_global_cap.comp" : "production_volume_froxel.comp"));
             if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, froxel_stem, shader_format, path, report)) {
                 return false;
             }
-            *froxel = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, anchor ? 7u : 6u, 1u,
-                3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, report);
+            *froxel = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, churn || anchor ? 7u : 6u,
+                1u, 3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, report);
             if (*froxel == NULL) {
                 return false;
             }
@@ -15621,11 +15653,15 @@ static bool btbh_gpu_scene_ensure_volumes(
         : (grid && setup->temporal_active
             ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE
             : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
-    /* (Since 0.29.0 an anchored field runs the analytic pass's anchor variant: six samplers.) */
-    const bool analytic_anchor = !grid && btbh_gpu_scene_volume_anchor_runs(window);
+    /* (Since 0.29.0 an anchored field runs the analytic pass's anchor variant: six samplers. Since 0.32.0 a churning
+       ALONG_VIEW field or an anchored slab along the view runs its churn variant instead, with the same slots.) */
+    const bool analytic_churn = !grid && btbh_gpu_scene_volume_churn_runs(window, setup->volume_quality);
+    const bool analytic_anchor = !grid && !analytic_churn && btbh_gpu_scene_volume_anchor_runs(window);
     SDL_GPUGraphicsPipeline **pipeline = grid
         ? &volumes->apply_pipelines[form]
-        : (analytic_anchor ? &volumes->analytic_anchor_pipelines[form] : &volumes->analytic_pipelines[form]);
+        : (analytic_churn
+            ? &volumes->analytic_churn_pipelines[form]
+            : (analytic_anchor ? &volumes->analytic_anchor_pipelines[form] : &volumes->analytic_pipelines[form]));
     if (*pipeline == NULL) {
         const bool views = form == (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_VIEWS;
         const bool reactive = form == (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE;
@@ -15642,12 +15678,14 @@ static bool btbh_gpu_scene_ensure_volumes(
             apply_vertex_path = vertex_path;
         }
         const char *stem = !grid
-            ? (analytic_anchor ? "production_volume_analytic_anchor.frag" : "production_volume_analytic.frag")
+            ? (analytic_churn
+                ? "production_volume_analytic_anchor_churn.frag"
+                : (analytic_anchor ? "production_volume_analytic_anchor.frag" : "production_volume_analytic.frag"))
             : (reactive ? "production_volume_apply_reactive.frag" : "production_volume_apply.frag");
         if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, stem, shader_format, path, report) ||
             !btbh_gpu_scene_volume_apply_pipeline(window, apply_vertex_path, views ? 1u : 0u, path,
-                !grid ? (analytic_anchor ? 6u : 5u) : (reactive ? 3u : 2u), reactive, shader_format, pipeline,
-                report)) {
+                !grid ? (analytic_churn || analytic_anchor ? 6u : 5u) : (reactive ? 3u : 2u), reactive, shader_format,
+                pipeline, report)) {
             return false;
         }
     }
@@ -15734,11 +15772,33 @@ static void btbh_gpu_scene_pack_volumes(
        which the anchor variants take; NULL: the passes run as before.) */
     volumes->anchor_texture = NULL;
     SDL_zero(volumes->anchor_uniforms);
-    if (btbh_gpu_scene_volume_anchor_runs(window)) {
-        const BTBHGPUTexture *heightfield = window->volume_anchor.heightfield;
-        btbh_volume_pack_anchor(&window->volume_anchor, heightfield->height_low, heightfield->height_high,
-            &volumes->anchor_uniforms);
-        volumes->anchor_texture = heightfield->texture;
+    /* (Since 0.32.0: a frame that runs the churn variants packs their churn block, the anchor's block and heightfield
+       when an anchor is set (else the fallback field in its slot, never read), and the fields' flags as they read them:
+       the churn's bit on the fields it names, no anchor bit without an anchor.) */
+    volumes->churn_runs = false;
+    SDL_zero(volumes->churn_uniforms);
+    const BTBHGPUTexture *anchor_heightfield = window->volume_anchor.heightfield;
+    if (btbh_gpu_scene_volume_churn_runs(window, setup->volume_quality)) {
+        const BTBHGPUSceneVolumeChurn *churn = window->volume_churn_set ? &window->volume_churn : NULL;
+        volumes->churn_runs = true;
+        if (anchor_heightfield != NULL) {
+            btbh_volume_pack_anchor(&window->volume_anchor, anchor_heightfield->height_low,
+                anchor_heightfield->height_high, &volumes->anchor_uniforms);
+            volumes->anchor_texture = anchor_heightfield->texture;
+        } else {
+            volumes->anchor_texture = volumes->fallback_field;
+        }
+        btbh_volume_pack_churn(churn, anchor_heightfield != NULL ? &window->volume_anchor : NULL,
+            anchor_heightfield != NULL ? anchor_heightfield->width : 0u,
+            anchor_heightfield != NULL ? anchor_heightfield->height : 0u, &volumes->churn_uniforms);
+        for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+            fields[index].info[1] =
+                btbh_volume_churn_field_flags(&setting->fields[index], index, churn, anchor_heightfield != NULL);
+        }
+    } else if (btbh_gpu_scene_volume_anchor_runs(window)) {
+        btbh_volume_pack_anchor(&window->volume_anchor, anchor_heightfield->height_low,
+            anchor_heightfield->height_high, &volumes->anchor_uniforms);
+        volumes->anchor_texture = anchor_heightfield->texture;
     }
     float sky[3];
     btbh_volume_sky(lighting, sky);
@@ -16027,10 +16087,15 @@ static bool btbh_gpu_scene_encode_volume_grids(
     const bool global_cap = btbh_volume_global_cap(setting) > 0.0f;
     /* (Since 0.29.0: an anchored field runs the froxel pass's anchor variant, the heightfield in its seventh slot and
        the anchor's block after the froxel block.) */
+    /* (Since 0.32.0: a frame packed for the churn variants runs the froxel pass's churn variant, the same slots, its
+       block the froxel block, the anchor's and the churn's.) */
+    const bool churn = volumes->churn_runs;
     const bool anchor = volumes->anchor_texture != NULL;
-    SDL_GPUComputePipeline *froxel_pipeline = anchor
-        ? (global_cap ? volumes->froxel_global_cap_anchor_pipeline : volumes->froxel_anchor_pipeline)
-        : (global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline);
+    SDL_GPUComputePipeline *froxel_pipeline = churn
+        ? (global_cap ? volumes->froxel_global_cap_churn_pipeline : volumes->froxel_churn_pipeline)
+        : (anchor
+            ? (global_cap ? volumes->froxel_global_cap_anchor_pipeline : volumes->froxel_anchor_pipeline)
+            : (global_cap ? volumes->froxel_global_cap_pipeline : volumes->froxel_pipeline));
     SDL_GPUComputePipeline *integrate_pipeline =
         global_cap ? volumes->integrate_global_cap_pipeline : volumes->integrate_pipeline;
     for (uint32_t view_index = 0u; view_index < view_count; ++view_index) {
@@ -16074,7 +16139,13 @@ static bool btbh_gpu_scene_encode_volume_grids(
         SDL_BindGPUComputePipeline(pass, froxel_pipeline);
         SDL_BindGPUComputeSamplers(pass, 0u, samplers, anchor ? 7u : 6u);
         SDL_BindGPUComputeStorageBuffers(pass, 0u, &volumes->record_buffer, 1u);
-        if (anchor) {
+        if (churn) {
+            BTBHVolumeFroxelChurnUniforms block;
+            block.froxel = *u;
+            block.anchor = volumes->anchor_uniforms;
+            block.churn = volumes->churn_uniforms;
+            SDL_PushGPUComputeUniformData(command, 0u, &block, (uint32_t)sizeof(block));
+        } else if (anchor) {
             BTBHVolumeFroxelAnchorUniforms block;
             block.froxel = *u;
             block.anchor = volumes->anchor_uniforms;
@@ -16148,10 +16219,15 @@ static bool btbh_gpu_scene_encode_volume_apply(
         : (reactive ? (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_REACTIVE : (uint32_t)BTBH_GPU_SCENE_VOLUME_APPLY_PLAIN);
     /* (Since 0.29.0: an anchored field runs the analytic pass's anchor variant, the heightfield in its sixth slot and
        the anchor's block after the analytic block.) */
+    /* (Since 0.32.0: a frame packed for the churn variants runs the analytic pass's churn variant, the same slots, its
+       block the analytic block, the anchor's and the churn's.) */
+    const bool analytic_churn = !grid && volumes->churn_runs;
     const bool analytic_anchor = !grid && volumes->anchor_texture != NULL;
     SDL_GPUGraphicsPipeline *pipeline = grid
         ? volumes->apply_pipelines[form]
-        : (analytic_anchor ? volumes->analytic_anchor_pipelines[form] : volumes->analytic_pipelines[form]);
+        : (analytic_churn
+            ? volumes->analytic_churn_pipelines[form]
+            : (analytic_anchor ? volumes->analytic_anchor_pipelines[form] : volumes->analytic_pipelines[form]));
     SDL_InsertGPUDebugLabel(command, setup->views_clipped ? "BTBH Volume Apply Views" : "BTBH Volume Apply");
     SDL_GPUColorTargetInfo targets[2];
     SDL_zeroa(targets);
@@ -16228,7 +16304,13 @@ static bool btbh_gpu_scene_encode_volume_apply(
             BTBHVolumeAnalyticUniforms analytic = volumes->analytic_uniforms[view_index];
             memcpy(analytic.owner_first, owner_first, sizeof(owner_first));
             memcpy(analytic.owner_second, owner_second, sizeof(owner_second));
-            if (analytic_anchor) {
+            if (analytic_churn) {
+                BTBHVolumeAnalyticChurnUniforms block;
+                block.analytic = analytic;
+                block.anchor = volumes->anchor_uniforms;
+                block.churn = volumes->churn_uniforms;
+                SDL_PushGPUFragmentUniformData(command, 0u, &block, (uint32_t)sizeof(block));
+            } else if (analytic_anchor) {
                 BTBHVolumeAnalyticAnchorUniforms block;
                 block.analytic = analytic;
                 block.anchor = volumes->anchor_uniforms;
@@ -23762,6 +23844,39 @@ BTBHGPUResult btbh_gpu_window_scene_set_volume_anchor(
     return BTBH_GPU_OK;
 }
 
+/* RFC 0029 (the volume churn, since 0.32.0): btbh_gpu.h. */
+BTBHGPUResult btbh_gpu_window_scene_set_volume_churn(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneVolumeChurn *churn,
+    BTBHGPUSceneReport *report
+) {
+    const char *problem = NULL;
+    if (window == NULL) {
+        problem = "the window is NULL";
+    } else if (churn != NULL) {
+        problem = btbh_volume_churn_problem(churn);
+    }
+    if (problem != NULL) {
+        if (report != NULL) {
+            report->result = BTBH_GPU_INVALID_ARGUMENT;
+            (void)snprintf(report->message, sizeof(report->message), "Volume churn: %s", problem);
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (churn == NULL) {
+        SDL_zero(window->volume_churn);
+        window->volume_churn_set = false;
+    } else {
+        window->volume_churn = *churn;
+        window->volume_churn_set = true;
+    }
+    if (report != NULL) {
+        report->result = BTBH_GPU_OK;
+        report->message[0] = '\0';
+    }
+    return BTBH_GPU_OK;
+}
+
 /* RFC 0019: a texture going away leaves the window's volumes (btbh_gpu_texture_destroy): a field whose texture it is is
    dropped from the setting; one whose previous_texture it is reads its texture alone from then on. */
 void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPUTexture *texture) {
@@ -23835,6 +23950,14 @@ SDL_GPUTexture *btbh_gpu_window_scene_volume_visibility(BTBHGPUWindow *window, u
 uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window) {
     BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
     return runtime != NULL ? runtime->volumes.encoded_passes : 0u;
+}
+
+uint32_t btbh_gpu_window_scene_volume_variant(BTBHGPUWindow *window) {
+    BTBHGPUSceneRuntime *runtime = window != NULL ? window->scene_runtime : NULL;
+    if (runtime == NULL) {
+        return 0u;
+    }
+    return runtime->volumes.churn_runs ? 2u : (runtime->volumes.anchor_texture != NULL ? 1u : 0u);
 }
 
 SDL_GPUTexture *btbh_gpu_window_scene_color_texture(BTBHGPUWindow *window, SDL_GPUTextureFormat *format) {

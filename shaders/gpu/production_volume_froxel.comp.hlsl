@@ -21,12 +21,25 @@
 // (ALONG_VIEW and ANCHOR_LIFT, with the window's volume anchor set), which read the heightfield in slot 6 (the records
 // move to 7) and the anchor's block after the froxel block (production_volume_anchor.hlsli). Without the define this
 // source is what it was, to the byte.
+//
+// (Since 0.32.0, RFC 0029) production_volume_froxel_anchor_churn.comp and
+// production_volume_froxel_global_cap_anchor_churn.comp are the anchor variants with BTBH_VOLUME_CHURN 1: the passes of
+// a frame with a churning field or volume, or an anchored slab (btbh_gpu_window_scene_set_volume_churn,
+// BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB), which turn the noise's lattice of the media the churn names, read an
+// ANCHOR_SLAB field's profile over the anchor (one heightfield read a froxel for both fields) and take the churn's block
+// after the anchor's. Without the define this source is what it was, to the byte.
 
 #ifndef BTBH_VOLUME_GLOBAL_CAP
 #define BTBH_VOLUME_GLOBAL_CAP 0
 #endif
 #ifndef BTBH_VOLUME_ANCHOR
 #define BTBH_VOLUME_ANCHOR 0
+#endif
+#ifndef BTBH_VOLUME_CHURN
+#define BTBH_VOLUME_CHURN 0
+#endif
+#if BTBH_VOLUME_CHURN && !BTBH_VOLUME_ANCHOR
+#error "BTBH_VOLUME_CHURN needs BTBH_VOLUME_ANCHOR"
 #endif
 
 #include "production_volume.hlsli"
@@ -112,6 +125,11 @@ cbuffer FroxelUniforms : register(b0, space2)
     // btbh_gpu_volumes.h's BTBHVolumeAnchorUniforms (BTBHVolumeFroxelAnchorUniforms).
     float4 volume_anchor_uv;
     float4 volume_anchor_lift;
+#endif
+#if BTBH_VOLUME_CHURN
+    // btbh_gpu_volumes.h's BTBHVolumeChurnUniforms (BTBHVolumeFroxelChurnUniforms).
+    float4 volume_churn_turn[2];
+    float4 volume_churn_slab;
 #endif
 };
 
@@ -270,7 +288,12 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
         float w = volume_shape_weight(record, p, r);
         if (w > 0.0f)
         {
+#if BTBH_VOLUME_CHURN
+            w *= volume_churn_noise_factor((record.info.y & VOLUME_FLAG_CHURN) != 0u, record.inverse_y.w,
+                record.inverse_z.w, record.noise_light.xyz, p, octaves);
+#else
             w *= volume_noise_factor(record.inverse_y.w, record.inverse_z.w, record.noise_light.xyz, p, octaves);
+#endif
             clear *= 1.0f - saturate(w);
         }
     }
@@ -297,6 +320,15 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
 #if BTBH_VOLUME_ANCHOR
     VolumeAnchorMemo anchor_memo = volume_anchor_memo();
 #endif
+#if BTBH_VOLUME_CHURN
+    // (Since 0.32.0: the anchored slab's lift and slopes at p, one read for both fields.)
+    float3 slab = float3(0.0f, 0.0f, 0.0f);
+    [branch]
+    if (((fields[0].info.y | fields[1].info.y) & VOLUME_FIELD_ANCHOR_SLAB) != 0u)
+    {
+        slab = volume_anchor_slab(p.xz);
+    }
+#endif
     [unroll]
     for (uint field_index = 0u; field_index < 2u; ++field_index)
     {
@@ -305,7 +337,13 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
         {
             continue;
         }
+#if BTBH_VOLUME_CHURN
+        // (An anchored slab's profile at the height over the anchor.)
+        const bool slabbed = (field.info.y & VOLUME_FIELD_ANCHOR_SLAB) != 0u;
+        const float profile = volume_profile(field, slabbed ? p.y - slab.x : p.y);
+#else
         const float profile = volume_profile(field, p.y);
+#endif
         if (profile <= 0.0f)
         {
             continue;
@@ -324,7 +362,12 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
         {
             continue;
         }
+#if BTBH_VOLUME_CHURN
+        const float noise = volume_churn_noise_factor((field.info.y & VOLUME_FIELD_CHURN) != 0u, field.noise.w,
+            field.misc.x, field.noise.xyz, p, octaves);
+#else
         const float noise = volume_noise_factor(field.noise.w, field.misc.x, field.noise.xyz, p, octaves);
+#endif
         float sigma = field.albedo_density.w * value * profile * noise * clear;
         [branch]
         if ((field.info.y & VOLUME_FIELD_BY_HEIGHT) != 0u)
@@ -332,7 +375,13 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
             // (Since 0.19.1: the density by height crossed, the ray direction's |y|.)
             const float3 to_point = p - camera_position.xyz;
             const float to_point_length = length(to_point);
+#if BTBH_VOLUME_CHURN
+            // (Since 0.32.0: on an anchored slab the height over the anchor crossed, d.y - grad L . d.xz.)
+            const float rise = slabbed ? to_point.y - (slab.y * to_point.x + slab.z * to_point.z) : to_point.y;
+            sigma *= to_point_length > 0.000001f ? abs(rise) / to_point_length : 1.0f;
+#else
             sigma *= to_point_length > 0.000001f ? abs(to_point.y) / to_point_length : 1.0f;
+#endif
         }
         volume_medium_add(medium, sigma, field.albedo_density.xyz, field.emission_g.w, field.emission_g.xyz, 1.0f,
             (field.info.y & VOLUME_FIELD_UNLIT) == 0u, (field.info.y & VOLUME_FIELD_NO_LOCAL_LIGHTS) == 0u);
@@ -351,8 +400,13 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
         {
             continue;
         }
+#if BTBH_VOLUME_CHURN
+        const float noise = volume_churn_noise_factor((record.info.y & VOLUME_FLAG_CHURN) != 0u, record.inverse_y.w,
+            record.inverse_z.w, record.noise_light.xyz, p, octaves);
+#else
         const float noise = volume_noise_factor(record.inverse_y.w, record.inverse_z.w, record.noise_light.xyz, p,
             octaves);
+#endif
         const float sigma = record.center_density.w * w * noise;
         if (sigma <= 0.0f)
         {

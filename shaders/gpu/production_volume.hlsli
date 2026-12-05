@@ -183,6 +183,73 @@ float volume_noise_factor(float strength, float frequency, float3 offset, float3
     return max(0.0f, 1.0f + strength * volume_noise(p * frequency + offset, octaves));
 }
 
+#if defined(BTBH_VOLUME_CHURN) && BTBH_VOLUME_CHURN
+// (Since 0.32.0, RFC 0029: the churn variants.) A lattice value turned in place by turn = (cos, sin): today's value a
+// (the hash's low 24 bits, volume_lattice's) and the hash's top byte b, a * turn.x + b * turn.y; (1, 0) gives
+// volume_lattice's value to the bit. btbh_gpu_volumes.h's btbh_volume_lattice_turned.
+float volume_lattice_turned(int3 cell, float2 turn)
+{
+    const uint hash = volume_hash3(cell);
+    const float a = (float)(hash & 0x00ffffffu) * (2.0f / 16777216.0f) - 1.0f;
+    const float b = (float)(hash >> 24) * (2.0f / 256.0f) - (255.0f / 256.0f);
+    return a * turn.x + b * turn.y;
+}
+
+float volume_value_noise_turned(float3 p, float2 turn)
+{
+    const float3 cell = floor(p);
+    const int3 i = (int3)cell;
+    const float3 t = p - cell;
+    const float3 w = t * t * (3.0f - 2.0f * t);
+    const float c000 = volume_lattice_turned(i, turn);
+    const float c100 = volume_lattice_turned(i + int3(1, 0, 0), turn);
+    const float c010 = volume_lattice_turned(i + int3(0, 1, 0), turn);
+    const float c110 = volume_lattice_turned(i + int3(1, 1, 0), turn);
+    const float c001 = volume_lattice_turned(i + int3(0, 0, 1), turn);
+    const float c101 = volume_lattice_turned(i + int3(1, 0, 1), turn);
+    const float c011 = volume_lattice_turned(i + int3(0, 1, 1), turn);
+    const float c111 = volume_lattice_turned(i + int3(1, 1, 1), turn);
+    const float x00 = c000 + (c100 - c000) * w.x;
+    const float x10 = c010 + (c110 - c010) * w.x;
+    const float x01 = c001 + (c101 - c001) * w.x;
+    const float x11 = c011 + (c111 - c011) * w.x;
+    const float y0 = x00 + (x10 - x00) * w.y;
+    const float y1 = x01 + (x11 - x01) * w.y;
+    return y0 + (y1 - y0) * w.z;
+}
+
+// volume_noise with octave k's lattice turned: octave 0 by turns.xy, octave 1 by turns.zw, octave 2 by turn2
+// (btbh_volume_noise_turned).
+float volume_noise_turned(float3 p, uint octaves, float4 turns, float2 turn2)
+{
+    float sum = 0.0f;
+    float weight = 0.0f;
+    float amplitude = 1.0f;
+    float scale = 1.0f;
+    [loop]
+    for (uint octave = 0u; octave < octaves; ++octave)
+    {
+        const float shift = 17.31f * (float)octave;
+        const float2 turn = octave == 0u ? turns.xy : (octave == 1u ? turns.zw : turn2);
+        sum += amplitude * volume_value_noise_turned(p * scale + shift, turn);
+        weight += amplitude;
+        amplitude *= 0.5f;
+        scale *= 2.0f;
+    }
+    return weight > 0.0f ? sum / weight : 0.0f;
+}
+
+float volume_noise_factor_turned(float strength, float frequency, float3 offset, float3 p, uint octaves, float4 turns,
+    float2 turn2)
+{
+    if (strength <= 0.0f)
+    {
+        return 1.0f;
+    }
+    return max(0.0f, 1.0f + strength * volume_noise_turned(p * frequency + offset, octaves, turns, turn2));
+}
+#endif
+
 // The cloud layer's noise (production_surface.hlsli's btbh_detail_noise).
 float volume_cloud_hash(float2 cell)
 {

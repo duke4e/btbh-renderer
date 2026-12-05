@@ -6,6 +6,271 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.32.0: volume churn and a field slab over the terrain (RFC 0029)
+
+On `feature/0.32.0-volume-churn` (from `release/0.30.0` at `d6e88048` and RFC 0029's draft, `f62efdd6`), asked for by
+Be The Bullet Hell v2 for its desert sandstorm, whose brown clouds "look unrealistic when they move": the volumes' noise
+can evolve in place instead of sliding, and a field's slab can lie over the terrain instead of one height for the map.
+Built with every default of the RFC's "Questions for v2". Additive: one function and its 32-byte struct, a field flag
+bit, a volume flag bit, two `HAS_` macros and three shaders (130 to 133, with metallibs). No struct grows. The 393
+existing shader outputs are the parent build's bytes, and a frame that uses neither feature runs the passes it ran,
+to the byte.
+
+#### Added
+
+- **`btbh_gpu_window_scene_set_volume_churn(window, const BTBHGPUSceneVolumeChurn *churn, report)`** and
+  **`BTBHGPUSceneVolumeChurn`** (32 bytes: `phase` 0, `fields` 4, `flags` 5, `reserved16` 6, `reserved[6]` 8): one
+  phase a window, in turns. Copied; it stays across `set_volumes` calls, for every present and prewarm; `NULL` clears
+  it. `fields` bit i names `fields[i]`; a local volume opts in with **`BTBH_GPU_SCENE_VOLUME_CHURN`** (volume flags bit
+  5, 32). Refused, keeping the churn it had: a `NULL` window, a phase that isn't finite (NaN, either infinity), a
+  `fields` bit above 1, `flags`, `reserved16` or a reserved word not 0.
+- **The churn: a lattice turn.** Each lattice corner's value, today's `a` (the hash's low 24 bits) and the hash's top
+  byte `b` (thrown away until now, `-255/256..255/256`), becomes `a cos(theta_k) + b sin(theta_k)`,
+  `theta_k = 2 pi frac((k + 1) phase)` for octave k. The taps are the same (eight hashes an octave); the sample points
+  don't move, so nothing translates. The CPU computes the three `(cos, sin)` pairs in double from the float phase and
+  gives exactly `(1, 0)` where the fraction is 0: at a whole phase the noise is today's to the bit. The variance is the
+  same at every phase (no pulse); against phase 0 the pattern correlates as the RFC's table (`LOW` `cos 2 pi x`: 0 at a
+  quarter turn, -1 at a half; `MEDIUM` and `HIGH` -0.2 and -0.6 there). The values reach `+-sqrt 2` mid-turn, the mean
+  unchanged. Every quality churns, `LOW` included: the grid's fields, local volumes and clearings (a `CLEARS` volume
+  with the bit churns its ragged edge), and `QUALITY_ANALYTIC`'s `ALONG_VIEW` fields (read once a ray).
+- **`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB`** (field flags bit 6, 64): the profile (`bottom`, `top`, the soft top)
+  is read at `y - lift(x, z)`, `lift = height_scale * h + height_offset` from the window's volume anchor
+  (`btbh_gpu_window_scene_set_volume_anchor`, 0.29.0): one bilinear read a froxel for both fields, no search. The
+  texture and the noise are read as without the bit. It combines with everything (refused in no combination):
+  - with `ALONG_VIEW` and `ANCHOR_LIFT` the texture is read as before and the profile follows the ground under each
+    point;
+  - with `BY_HEIGHT` the density counts the height over the anchor a ray crosses, `|d.y - (dL/dx d.x + dL/dz d.z)|`,
+    the slopes from the same texel (its g and b times `height_scale * width * world_to_uv[0]` and the v counterpart):
+    a ray down to the ground takes the same from the slab on a hill's faces as on the floor;
+  - at `QUALITY_ANALYTIC` an `ALONG_VIEW` slab is the plane through its read point tilted by the anchor's slopes
+    there, the closed form run in height over it (one read a pixel); `BY_HEIGHT` times the rise's magnitude;
+  - without an anchor set the field is the level slab, to the byte.
+- **`BTBH_GPU_SCENE_HAS_VOLUME_CHURN`** and **`BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR_SLAB`.**
+- **Three shaders**, the anchor variants' sources with `BTBH_VOLUME_CHURN 1`: `production_volume_froxel_anchor_churn.comp`,
+  `production_volume_froxel_global_cap_anchor_churn.comp` (heightfield slot 6, records 7) and
+  `production_volume_analytic_anchor_churn.frag` (heightfield slot 5). Their block is the anchor variant's followed by a
+  48-byte `BTBHVolumeChurnUniforms` (the three turns, the slab's two slope scales and half a texel in u and v: past
+  the heightfield's last samples along an axis the slab's slope along it is 0, as the clamped lift is level there). The new code sits under
+  `#if BTBH_VOLUME_CHURN` in `production_volume.hlsli` (`volume_lattice_turned`, `volume_noise_turned`),
+  `production_volume_anchor.hlsli` (`volume_anchor_slab`, `volume_churn_noise_factor`),
+  `production_volume_froxel.comp.hlsl`, `production_volume_analytic.frag.hlsl` and `production_volume_analytic.hlsli`.
+- **When they run:** a frame runs the churn variants when a churn is set that names a field with a density and a
+  `noise_strength`, or (from `LOW` up) the setting has a drawn volume with `BTBH_GPU_SCENE_VOLUME_CHURN` and a
+  `noise_strength`; or an anchor is set and a field has a density and `ANCHOR_SLAB`. At `ANALYTIC` only `ALONG_VIEW`
+  fields count, and no volume. Otherwise a frame with an anchored field (`ANCHOR_LIFT`) runs 0.29.0's anchor variants
+  and every other frame the passes without them. A whole phase still runs the variants, so a prewarm at phase 0 covers
+  the frames after it. Inside them a field the churn doesn't name, a volume without the bit and every medium at a whole
+  phase take the turn `(1, 0)`; a frame packs no anchor bit when no anchor is set (the 1 x 1 fallback field sits in the
+  heightfield's slot, never read). The churn doesn't make a frame draw: an empty frame stays empty.
+- **The CPU reference** (`btbh_gpu_volumes.h`): `btbh_volume_lattice_turned`, `btbh_volume_value_noise_turned`,
+  `btbh_volume_noise_turned`, `btbh_volume_noise_factor_turned`, `btbh_volume_churn_turn`, `btbh_volume_pack_churn`,
+  `btbh_volume_slab_lift`, `btbh_volume_churn_runs`, `btbh_volume_churn_field_flags`, `btbh_volume_churn_problem`,
+  and `btbh_volume_medium_at_churned` and `btbh_volume_analytic_churned`, which take a `BTBHVolumeChurnRead` (the churn
+  block, the anchor's block and a texel reader); `btbh_volume_medium_at` and `btbh_volume_analytic_anchored` keep
+  their signatures and read as before.
+- **`btbh_gpu_volume_churn_smoke`** (ctest, so in `check.ps1` and `check.sh`; below) and the volumes test's
+  `check_churn` and `check_slab`.
+- **`btbh_gpu_volumes_bench`:** `BTBH_VOLUMES_BENCH_CHURN=[whole][,pair]` (both fields and every volume churning at
+  0.04 turns a second, or held at a whole turn: the variants' fixed cost alone) and `BTBH_VOLUMES_BENCH_SLAB=[pair]`
+  (the textureless mist over the anchor's hills), each paired with the same setting without.
+- Internal, for the smokes: `btbh_gpu_window_scene_volume_variant` (which pass variant the last frame packed).
+
+#### Changed
+
+- `btbh_volume_check` takes field bit 6 and volume bit 5; field bit 7 and volume bits 6 and 7 stay refused. The
+  volumes test's refusals moved from 0x40 to 0x80 for a field.
+
+#### Identity
+
+- **Shaders: 130 before, 133 after.** All 393 existing outputs (the 130 shaders' SPIR-V, MSL and reflection, and the
+  three assets) are byte for byte those of a build of the parent commit (`f62efdd6`) in the same build tree, the five
+  touched sources included (their new code under the define); nine files are new.
+- **Frames with neither feature** run the passes they ran with the blocks they packed: the base passes' fields carry
+  their public flags as before (the churn's internal bit and the anchor-bit strip are packed only for the churn
+  variants), and the anchor variants' frames are 0.29.0's.
+- **In the smoke, against frames with neither feature, 0 px** at `ANALYTIC`, `LOW`, `HIGH` and `LOW` with the global
+  cap, each on the passes without the variants: the churn cleared, a churn naming a field with no noise, one naming a
+  field with no density, `fields` 0 beside volumes without the bit, `ANCHOR_SLAB` without an anchor, an anchor whose
+  heightfield was destroyed; `ANCHOR_LIFT` alone still runs the anchor variant. **Inside the variants, to the byte,
+  with Vulkan on this PC:** whole phases 0, 1, -3 and 1000 draw the frame without a churn (0 px in the output and 0 in
+  the HDR picture's RGBA16F bytes; the grid's scatter and emission textures 0 texels different); a flat heightfield at
+  0 under `ANCHOR_SLAB` draws the level slab (0 px, 0 HDR px, 0 texels); `ANCHOR_SLAB` without an anchor beside a
+  churn is the churn's level slab (0 px, 0 HDR px); a local volume without the bit beside a churning field keeps its
+  own extinction to the byte (0 texels); in a churn frame that names no field, every froxel outside every volume's
+  shape is the unchurned frame's (0 of 73,485 at `LOW`, 0 of 918,294 at `HIGH`, beside volumes and beside clearings
+  with the bit).
+- **On Metal the variants' identity is unverified:** the metallibs are compiled without `-fno-fast-math`, so the Mac's
+  compiler may contract the variant's arithmetic otherwise than the base pass's, and a frame at a whole phase may
+  differ from the frame without a churn in the last bits there (the header says so).
+- **Not run on this branch** (they run at release time): the release's 20-run identity check against 0.30.0's images,
+  `btbh_gpu_volumes_smoke` with `BTBH_VOLUMES_SMOKE_REFERENCE_SHADERS` set to 0.30.0's shaders, and the Swift suite
+  with the GPU tests (`swift build` only, here).
+
+#### Cost
+
+Not measured on this branch (the bench runs under the perf lock at release time; this branch's session doesn't take
+the lock). The RFC's estimate stands: about four ALU operations a
+lattice corner (32 a froxel at `LOW`, 96 at `HIGH`, for each churning medium whose box holds the froxel), one bilinear
+read a froxel for the slab, and the variants' fixed cost (the heightfield's sampler, a block 80 bytes longer than the
+base pass's); under 0.005 ms at the Deck preset, about 0.02-0.03 ms at 4K `HIGH`, about 0.05 ms on the phone. The
+variants' SPIR-V is 73,144 and 74,784 bytes (the anchor variants' 65,436 and 67,076) and 41,700 for the analytic one
+(37,520). To measure, under the lock: `btbh_gpu_volumes_bench` with `BTBH_VOLUMES_BENCH_CHURN=pair`,
+`BTBH_VOLUMES_BENCH_CHURN=whole,pair` (the fixed cost alone) and `BTBH_VOLUMES_BENCH_SLAB=pair`, 48 rounds with the
+cost log, at the Deck preset, 1440p `MEDIUM`, 4K `HIGH` and 1440p `ANALYTIC`, one view and split. CPU: the setter
+copies 32 bytes; a frame that runs the variants takes three sine-cosine pairs in double and packs 48 bytes a view.
+
+#### Checks
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti); the release's 20-run identity check, the volumes smoke with 0.30.0's
+reference shaders, the Swift suite with the GPU tests and the bench run at release time, not here:
+- **`check.ps1` 82/82** (0.30.0's 81 and the new `btbh_gpu_volume_churn_smoke`), **133 shaders** with SPIR-V and MSL,
+  the public headers C11 and C++17 with `/W4 /WX`; `swift build` complete (0 warnings). clang 19 (the Swift
+  toolchain's) with `-Wall -Wextra -Wpedantic -Werror`, natively and with `__APPLE__`: `btbh_gpu_scene.c`, the churn
+  smoke, the volumes test and the bench clean; the public header as C11 and C++17 clean.
+- **`btbh_gpu_volume_churn_smoke`** (640 x 360, `NO_TEMPORAL`, about 13 s):
+  - **Per froxel:** every froxel's extinction at phases 0.1, 0.37 and 0.8 against `btbh_volume_medium_at_churned`: 0
+    outliers outside 1 % + 2e-3 of 221,184 (`LOW`), 746,496 (`MEDIUM`) and 2,764,800 (`HIGH`), worst 0.07 of the
+    tolerance.
+  - **No translation:** the quarter turn's best Pearson correlation with 81 unchurned grids whose `noise_offset` moves
+    over plus or minus a noise cell in quarter cells: **0.030 (`LOW`), 0.017 (`MEDIUM`), 0.011 (`HIGH`)** (bound 0.4).
+    The controls, translated and not churned: 1.0000 on one of the offsets, 0.954, 0.928 and 0.906 between them (a
+    churn that slid would be caught).
+  - **Over the phase** (against phase 0, the table in brackets): `LOW` 0.923 (0.924), 0.710 (0.707), 0.019 (0.000),
+    -1.000 (-1.000) at 1/16, 1/8, 1/4, 1/2; `MEDIUM` 0.881 (0.881), 0.572 (0.566), -0.184 (-0.200), -0.597 (-0.600);
+    `HIGH` 0.857 (0.857), 0.509 (0.505), -0.182 (-0.190), -0.622 (-0.619): within 0.05. **No pulse:** over 16 phases
+    the mean within 1.22, 1.02, 0.76 % and the deviation within 1.75, 1.14, 1.18 % of phase 0's (bound 2 %).
+  - **Smooth:** a step of 1/600 turn keeps a correlation of 0.99989 or more, no froxel moving more than 0.0042 (the
+    turn's own bound 0.0057 to 0.0078; a quarter turn moves one by 0.40 to 0.46).
+  - **The CPU's 3D shift search** (two cells each way, in eighths): at 1/16 turn the best shift is (0, 0, 0) at every
+    quality; a pure drift of (0.5, 0.125, -0.375), its control, is found exactly (correlation 1.0000).
+  - **The slab hugs a ridge** (the anchor smoke's two steep ridges on a rolling floor, a slab from 0.25 under the ground
+    to 0.5 over it): every froxel against the smoke's own computation (density x `[bottom <= y - L <= top]`, L its own
+    bilinear read of the heights as halves): `LOW` 73,728 froxels, 2,066 in the slab (342 on the crests, above y 1.5),
+    0 mismatches; `MEDIUM` 248,832, 6,685 (940), 2 within the filter's reach of a face, 0 beyond. The control: without
+    the bit the slab is level (0 mismatches against the level computation) and misses the anchored one by 1,678 and
+    4,971 froxels. Beside a churning `BY_HEIGHT` field over the anchor at `MEDIUM`: 248,832 froxels against
+    `btbh_volume_medium_at_churned`, 2 outliers.
+  - **`ANALYTIC`:** the ridge's two slabs along the view (one `BY_HEIGHT`), every pixel against the smoke's own
+    tilted-plane closed form: 52 of 567,042 values outside 1 % + 2e-3 (a thousandth allowed); the level slabs miss it on
+    87,474 of 141,633. The churn, `ANCHOR_LIFT`, `ANCHOR_SLAB` and `BY_HEIGHT` together against
+    `btbh_volume_analytic_churned`: 72 of 567,042; the reference without the turn misses 127,403 of 141,633.
+  - **`BY_HEIGHT` over the anchor** (a gentle hill): the transmittance down to the ground (e^-0.5 = 0.6065) at
+    `ANALYTIC` 0.6062 on the camera-facing face, 0.6062 on the far face, 0.6064 on the floor (worst pixel 0.0008 off);
+    in `MEDIUM`'s grid 0.6085, 0.6057, 0.6070 (a spread of 0.0028; bound 0.03). World `|y|` would give 0.6806, 0.3930
+    and 0.6062 (a spread of 0.29).
+  - **Off the heightfield:** the level slab at the edge's height, past every edge (Review 1, below).
+  - **Identity and the controls:** above. **The refusals:** 20, the churn kept (0 px); `ANCHOR_SLAB` alone and with
+    every bit, a volume's `CHURN`, taken. **Prewarm:** with a churn and a slab set, 0 made after it at `ANALYTIC`,
+    `LOW`, `MEDIUM` (one view and two) and `MEDIUM` with the global cap; without it the lazy log names the churn
+    variant. A shader directory without `production_volume_analytic_anchor_churn.frag` or
+    `production_volume_froxel_anchor_churn.comp` fails a churning frame naming it; the frame without the churn draws.
+  - (The churn's medium has its noise at 2 cells a unit, not the RFC's 0.5: at 0.5 the slab holds about 1,600 cells
+    and the grid's statistics wandered by 5 % from one realisation of the lattice to the next, more than the bounds.)
+- **The volumes test:** whole phases turn `(1, 0)` and the turned lattice is the lattice to the bit over 10^6 corners;
+  `a` and `b` correlate -0.0005; over 262,144 independent points the variance at 64 phases within 0.31 % of phase 0's
+  and the correlation table within 0.003 at one, two and three octaves; phase 0.25 + n turns as 0.25 to the bit; the
+  slab's lift and slopes against the heightfield's; a flat heightfield at 0 the level slab to the bit, one at 1.5 under
+  a slab lowered by 1.5 the same; `BY_HEIGHT` on a tilted plane within 0.03 % of density x depth for 24 rays (world
+  `|y|` parts them by 2.6x); the analytic tilted plane within 1.8e-7 of a fine march; the setter's checks and when
+  the frames run the variants.
+
+#### Review 1
+
+An independent review: three findings in the slab and the smoke, and the docs; all fixed.
+- **The slab's slopes off the heightfield.** The sampler clamps, so past the last texel centres the lift is level, but
+  the texel's g and b still gave the edge texel's one-sided slope: off a map whose edge slopes 0.25, `BY_HEIGHT` took
+  `|d.y - 0.25 d.x|` instead of `|d.y|`, and at `ANALYTIC` the plane tilted where the grid's slab is level. Now
+  `volume_anchor_slab` and `btbh_volume_slab_lift` give 0 along an axis whose coordinate lies outside
+  `[0.5 / width, 1 - 0.5 / width]` (v: `height`), the half texels packed in the churn block's `slab.zw`. The smoke:
+  heights sloping 0.25 a unit to the x edges and 0.1 to the z edges, a `BY_HEIGHT` slab reaching past them. In
+  `MEDIUM`'s grid 3,663 froxels past the x edges and 2,496 past the far z edge, every one the level slab's at the
+  edge's height to the byte; at `ANALYTIC` 21,492 pixels read past the x edges (without `BY_HEIGHT`, a ground under
+  both slabs) and 10,746 past each (with it, a ground inside that slab) within 0.00000 of the level slab's picture
+  (bound 0.002). The controls: on the lattice within 3 units of an edge, where the slope is real, every one of 2,803
+  and 672 froxels and 25,700 of 30,086, 15,043 of 15,043 and 15,043 of 15,043 pixels differ; the edge texels' slope
+  would have changed the froxels past the edges by up to 51 % (x) and 26 % (z). With the clamp taken out of the
+  shader the check fails: all 3,663 and 2,496 froxels, the pictures 0.372, 0.019 and 0.125 off (the file restored
+  byte for byte after). The volumes test checks the C copy at six points on and off the lattice. Only the three churn
+  variants changed bytes: the 393 existing outputs are still the parent build's.
+- **`ANALYTIC` identity covers the HDR target.** The `ANALYTIC` pass writes only the scene colour target, which the
+  tonemap to 8 bits could hide a difference in: every identity comparison now also compares its RGBA16F bytes (0 HDR
+  px for the whole phases, the flat heightfield and every control, at each quality; a phase of 0.3 differs in
+  191,525 HDR px at `ANALYTIC`).
+- **An unnamed noisy field stays unturned in a churn frame.** Beside volumes with the bit, and clearings with it, a
+  churn naming no field: every froxel whose centre lies outside every volume's shape (worked out from the volumes as
+  set, not from the packed flags) is the unchurned frame's to the byte, 0 of 73,485 at `LOW` and 0 of 918,294 at
+  `HIGH`; inside them 242 and 3,283 froxels (the volumes), 220 and 2,999 (the clearings) differ.
+- **Docs:** the header says whole-phase identity is measured with Vulkan and unverified on Metal (the metallibs are
+  compiled without `-fno-fast-math`); Checks and Cost say what runs at release time and wasn't run here.
+- **After the fixes:** `check.ps1` 82/82, 133 shaders, the 393 existing outputs byte for byte the parent build's.
+
+#### Delta review
+
+A review of review 1's fixes: all four closed; two minor items, both fixed.
+- **The off-map check couldn't see a per-axis fault.** Each edge terrain was level along the other axis, so a shader
+  that zeroed both slopes past either edge, or read the half texel in u for v's and in v for u's, passed it. The edge
+  terrains now slope along both axes: 0.25 a unit along x and 0.05 along z over 193 x 33 samples, and 0.1 along z and
+  0.1 along x over 25 x 257 (so that the half texels in u and in v part by 0.3 to 0.6 units at the edges). Every
+  `BY_HEIGHT` froxel of `MEDIUM`'s grid is checked against the smoke's own per-axis lift (level across an edge past it,
+  its slope along the edge kept), not against a level slab, and so is every `ANALYTIC` pixel along the view (without
+  `BY_HEIGHT`, and with it over a ground inside the slab), each counted past the edges, within a unit inside them and
+  elsewhere; a centimetre about every edge is skipped (the GPU's u and v and the smoke's x and z may round to either
+  side there):
+
+  | Edge terrain | Grid: in the slab past the edges, within a unit, elsewhere (froxels compared) | Mismatches beyond a face | `ANALYTIC` pixels: past, within a unit, elsewhere | Outliers |
+  | --- | --- | --- | --- | --- |
+  | along x | 3,935, 858, 14,644 (248,532) | 0 (4 by a face) | 21,492, 7,536, 201,236, three grounds | 0 (worst 0.12 of the tolerance) |
+  | along z | 2,223, 249, 14,707 (248,532) | 0 (9 by a face) | 49,250, 3,198, 177,748, two grounds (read at y = -10) | 0 (worst 0.10) |
+
+  The computed controls: past the edges the edge texels' slope across them would have put 3,911 and 2,221 of the
+  froxels out, both slopes zeroed 3,341 and 764. **By experiment** (the shader changed, the smoke's two off-map asserts
+  disabled to see every number, both files restored after and their hashes checked): zeroing both slopes past either
+  edge gives 3,341 hard mismatches past the x edges (and 21 and 269 more) and 764 past the z edge (142, 4,013), and at
+  `ANALYTIC` 20,218 and 21,491 outlier values past the x edges; the half texels swapped give 28, 234 and 38 hard
+  mismatches along x and 46, 150 and 323 along z, and 3,980, 834 and 1,885 outlier values within a unit inside the x
+  edges. Either fails the check. (The level-slab comparison of review 1 is replaced by this one.)
+- **The header overclaimed Vulkan:** whole-phase identity is "measured with Vulkan on one driver, an RTX 3070 Ti's"
+  (it depends on how the driver's compiler contracts the arithmetic), in the churn struct's comment and the Identity
+  bullet.
+- **After the fixes:** `check.ps1` 82/82, 133 shaders, the 393 existing outputs byte for byte the parent build's
+  (no shader changed); `swift build` complete.
+
+#### ADOPT (Be The Bullet Hell v2)
+
+1. Guard it with `BTBH_GPU_SCENE_HAS_VOLUME_CHURN` and `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR_SLAB`, and a switch of your
+   own: with it off your frames are 0.30.0's.
+2. **The anchor, once a stage:** `btbh_gpu_window_scene_set_volume_anchor` with the `BTBHGPUSceneHeightLift` the Height
+   terrain draws with (`ground.rs` 495: its heightfield, `world_to_uv`, `height_scale` 1, `height_offset` 0). `NULL`
+   (or destroying the heightfield) clears it.
+3. **The storm and the khamsin:** `slab_field` and `fog_field` with `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB`, their
+   `bottom` and `top` heights over the ground (drop `f.ground`: `bottom: s.bottom`, `top: s.top`). The storm hugs the
+   hills and sits on the valley floors; the khamsin (`BY_HEIGHT`) then counts its height over the ground. The ground
+   fog can take the bit too.
+4. **The churn, every frame:** `btbh_gpu_window_scene_set_volume_churn` with `phase = fract(seconds * rate)`, computed
+   in f64 and wrapped with `fract` before the cast (about 0.04 turns a second: a quarter turn in the 6.5 s the drift
+   takes to cross a feature), and the field mask `fields = 0b11` (the khamsin is field 0, the storm field 1). Keep the
+   wind's `noise_offset` drift; it can drift slower now that the shape evolves on its own.
+5. Local volumes (dust, gas, steam, blasts) can take `BTBH_GPU_SCENE_VOLUME_CHURN` one by one.
+6. **Prewarm** after setting the anchor, the volumes and the churn (at any phase, 0 included): it makes the churn
+   variants for the frames that run them.
+
+#### Known
+
+- **The `IN_VOLUMES` variants at `QUALITY_ANALYTIC`** read every field level and unchurned (no texture slot; RFC 0029,
+  question 4). At `LOW` and up they take the churn and the slab from the grid.
+- **In the grid** the slab's faces are sampled at the froxel centres, as a level slab's are.
+- **Past about 8,000 turns** the float phase's step is coarser than a 60 Hz frame's change: wrap it.
+- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+
+#### For the Mac (only it can check)
+
+- **The three metallibs** (`tools/check.sh` asks for them on Darwin): the froxel variants' MSL gives textures and
+  samplers 0 to 6 and the records buffer 1, the analytic variant's 0 to 5, as the anchor variants'; generated and read
+  here, never compiled to a metallib.
+- **`btbh_gpu_volume_churn_smoke` on Metal**, whose identity checks (whole phases, the flat heightfield) expect 0 px: if
+  Metal's compiler contracts the variant's arithmetic differently from the base pass's, they report the difference.
+- **`btbh_gpu_volumes_smoke`, `btbh_gpu_volume_anchor_smoke` and the volumes test on Metal.**
+
 ### 0.31.0: a dithered height fade (RFC 0028)
 
 On `feature/0.31.0-height-fade` (from `26177606`, RFC 0028's draft on `release/0.30.0`'s `4eed6f3a`), for Be The Bullet
