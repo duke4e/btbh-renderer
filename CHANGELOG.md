@@ -29,9 +29,10 @@ lines held a time below 0.
   in three smoke runs and 35 of 42 in the bench's. The split and whole frames' lines: 0 negative in every run.
 - **The fix:** a step one of whose pieces came back under the floor prints `n/a` instead of a number (its other pieces
   don't count either), and so does a pass frame's `prepass_ms` when its piece did. Every time printed is now a number at
-  least 0 or `n/a`. Unchanged: the floor (still the median of three), the pieces, which frames are split or pass
-  frames, every time that was at least 0 (the same number), the split frames', whole frames' and targets' lines, and
-  every frame without the cost log.
+  least 0 or `n/a`. (Every step is one piece a frame today, so a step's `n/a` is exactly where its time was negative;
+  `prepass_ms` is also `n/a` on a pass frame that drew no prepass piece of its own.) Unchanged: the floor (still the
+  median of three), the pieces, which frames are split or pass frames, every time that was at least 0 (the same number),
+  the split frames', whole frames' and targets' lines, and every frame without the cost log.
 - **After the fix**, the same runs: 0 negative lines. The smoke's log on an idle GPU has `n/a` on 113 and 143 of 211
   pass frame lines (two runs), the bench's on 16 of 42; with the second GPU job 187, 181 and 195 of 211 (the smoke
   passes all three) and 25 of 42.

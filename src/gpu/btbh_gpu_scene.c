@@ -1883,6 +1883,9 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
         const double prepass_milliseconds = btbh_gpu_cost_group_milliseconds[BTBH_GPU_COST_GROUP_PREPASS];
         char fields[96];
         if (prepass_milliseconds < btbh_gpu_cost_floor_milliseconds) {
+            /* Under the floor: the prepass piece's own wait came back short of the empty submits' (a cheap prepass),
+               or this frame drew no prepass piece at all (its draws went to a render into a target, whose time joins
+               the next frame's line), so there is nothing to time. Either way not a number. */
             (void)snprintf(fields, sizeof(fields), " prepass_ms=n/a%s", prepass);
         } else {
             (void)snprintf(fields, sizeof(fields), " prepass_ms=%.4f%s",

@@ -2805,7 +2805,7 @@ static void check_cost_times(const char *line, bool pass_line, uint32_t *unavail
             valid = pass_line && strcmp(name, "gpu_ms") != 0 && strcmp(name, "floor_ms") != 0;
             *unavailable += valid ? 1u : 0u;
         } else {
-            valid = gpu_valid && state == COST_FIELD_VALUE && isfinite(value) && value >= 0.0 &&
+            valid = gpu_valid && state == COST_FIELD_VALUE && isfinite(value) && value >= 0.0 && !signbit(value) &&
                 (strcmp(name, "floor_ms") == 0 || value <= gpu + 0.0001);
         }
         if (!valid) {
