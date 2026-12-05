@@ -213,6 +213,35 @@ All four findings of review 1 closed, the clamp's cost measured as bounded (Cost
   4,096 cells) is clamped by the grid's triangles and 30 steep points only, so a feature narrower than a grid cell can
   fold under it; each cell and triangle is taken at its middle (the perspective within it).
 - **The cost is estimated, not measured** (RFC 0018 phase 2, "Cost"): no timed bench was run.
+- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+
+#### For the Mac (only it can check)
+
+- **`production_distortion_lift.vert`'s metallib** (`tools/check.sh` builds and asks for it on Darwin): its MSL takes
+  the heightfield as `texture(0)` and `sampler(0)` and the block as `buffer(0)`; generated and read here, never compiled
+  to a metallib. If it fails, a frame with a lifted source on uneven ground fails naming it (level ground and unflagged
+  sources don't need it): say so to the renderer.
+- **`btbh_gpu_distortion_lift_smoke` on Metal** (Apple's filtering of the RGBA16F heightfield in the vertex stage; the
+  field's tolerances are 5 % of a case's peak and 0.05 px, 2 % of the texels allowed past them) and the distortion
+  test; the Swift suite.
+
+#### v2: to adopt it (ADOPT)
+
+- **Pin, bindings, shaders.** Regenerate the bindings: `btbh_gpu_window_scene_set_distortion_lift`,
+  `BTBH_GPU_SCENE_DISTORTION_LIFT` (2) and `BTBH_GPU_SCENE_HAS_DISTORTION_LIFT` are new; no struct changed. The shader
+  list from `CMakeLists.txt` gives the new `production_distortion_lift.vert` (and its metallib on the Mac).
+- **Set the lift** once a stage, when the heightfield is made and before the prewarm:
+  `btbh_gpu_window_scene_set_distortion_lift(window, &ground_lift, &report)` with the same `BTBHGPUSceneHeightLift` the
+  street tiles are drawn with. Clear it (NULL) or destroy the heightfield when the stage goes. The prewarm then makes
+  the lifted pipeline (with `BTBH_GPU_SCENE_POST_DISTORTION` in its post, as today).
+- **Flag the stomp rings** `BTBH_GPU_SCENE_DISTORTION_FLAT | BTBH_GPU_SCENE_DISTORTION_LIFT`, and give **`position[1]`
+  as the height over the street**: 0.15, not the middle's ground + 0.15. Radius, width, strength and chroma as today.
+- **The rest (defaults, RFC 0018 phase 2's "Decisions for v2"):** the desert's flat haze discs and a beam's strip on the
+  ground may take the flag the same way (their height over the ground in `position[1]`); facing sources (orbs, a fire's
+  haze) can't (refused) and keep their own heights. The clamp follows the surface; the grid is 16 cells.
+- **A/B:** a stomp on a 0.3 slope and on a hill's crest, with the flag and without: the band on the street at the far
+  side, with the dust and the shock ring; `BTBH_DEBUG_DISTORTION=1` shows the field. With an older renderer (no
+  `BTBH_GPU_SCENE_HAS_DISTORTION_LIFT`) keep today's level ring.
 
 ### 0.32.0: volume churn and a field slab over the terrain (RFC 0029)
 
@@ -471,32 +500,6 @@ A review of review 1's fixes: all four closed; two minor items, both fixed.
 - **Run only on Windows (Vulkan, RTX 3070 Ti).**
 
 #### For the Mac (only it can check)
-
-- **`production_distortion_lift.vert`'s metallib** (`tools/check.sh` builds and asks for it on Darwin): its MSL takes
-  the heightfield as `texture(0)` and `sampler(0)` and the block as `buffer(0)`; generated and read here, never compiled
-  to a metallib. If it fails, a frame with a lifted source on uneven ground fails naming it (level ground and unflagged
-  sources don't need it): say so to the renderer.
-- **`btbh_gpu_distortion_lift_smoke` on Metal** (Apple's filtering of the RGBA16F heightfield in the vertex stage; the
-  field's tolerances are 5 % of a case's peak and 0.05 px, 2 % of the texels allowed past them) and the distortion
-  test; the Swift suite.
-
-#### v2: to adopt it (ADOPT)
-
-- **Pin, bindings, shaders.** Regenerate the bindings: `btbh_gpu_window_scene_set_distortion_lift`,
-  `BTBH_GPU_SCENE_DISTORTION_LIFT` (2) and `BTBH_GPU_SCENE_HAS_DISTORTION_LIFT` are new; no struct changed. The shader
-  list from `CMakeLists.txt` gives the new `production_distortion_lift.vert` (and its metallib on the Mac).
-- **Set the lift** once a stage, when the heightfield is made and before the prewarm:
-  `btbh_gpu_window_scene_set_distortion_lift(window, &ground_lift, &report)` with the same `BTBHGPUSceneHeightLift` the
-  street tiles are drawn with. Clear it (NULL) or destroy the heightfield when the stage goes. The prewarm then makes
-  the lifted pipeline (with `BTBH_GPU_SCENE_POST_DISTORTION` in its post, as today).
-- **Flag the stomp rings** `BTBH_GPU_SCENE_DISTORTION_FLAT | BTBH_GPU_SCENE_DISTORTION_LIFT`, and give **`position[1]`
-  as the height over the street**: 0.15, not the middle's ground + 0.15. Radius, width, strength and chroma as today.
-- **The rest (defaults, RFC 0018 phase 2's "Decisions for v2"):** the desert's flat haze discs and a beam's strip on the
-  ground may take the flag the same way (their height over the ground in `position[1]`); facing sources (orbs, a fire's
-  haze) can't (refused) and keep their own heights. The clamp follows the surface; the grid is 16 cells.
-- **A/B:** a stomp on a 0.3 slope and on a hill's crest, with the flag and without: the band on the street at the far
-  side, with the dust and the shock ring; `BTBH_DEBUG_DISTORTION=1` shows the field. With an older renderer (no
-  `BTBH_GPU_SCENE_HAS_DISTORTION_LIFT`) keep today's level ring.
 
 - **The three metallibs** (`tools/check.sh` asks for them on Darwin): the froxel variants' MSL gives textures and
   samplers 0 to 6 and the records buffer 1, the analytic variant's 0 to 5, as the anchor variants'; generated and read
