@@ -342,14 +342,20 @@ variants; shadows and the RC sources whole. And the skeleton queries v2's masks 
 transform and its world matrices (at rest, in a clip at a time, in a pose; one node or all), and
 `btbh_gpu_animation_pose_sample_skin` and `_sample_local_transforms` public (their result a `uint8_t`).
 
-Later (0.31.x and on): 0.32.0 with RFC 0029's volume churn (a lattice turn of the noise, one phase a window) and a field
-slab over the terrain (`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB`) for v2's sandstorm, and distortion sources on the
-height lift (`btbh_gpu_window_scene_set_distortion_lift`, `BTBH_GPU_SCENE_DISTORTION_LIFT`); the FX card's later phases
-(a noise scale, FX cards in the particle shadow map and as cascades sources, a separate noise texture, eroded pixels in
-the reactive mask). Then `_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a quiet frame), the
-batch load for the bodies (RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot phone; then
-multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view
-(RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first frames.
+Coming in 0.32.0 (`release/0.32.0`, not released; shaders 150, four new, the existing 146 byte for byte): RFC 0029 for
+v2's sandstorm, a churn that turns the volume noise's lattice in place by one window phase
+(`btbh_gpu_window_scene_set_volume_churn`, fields by a mask, volumes by `BTBH_GPU_SCENE_VOLUME_CHURN`; the same taps)
+and a field slab that follows the volume anchor's terrain (`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB`); and distortion
+sources on the height lift (`btbh_gpu_window_scene_set_distortion_lift`, `BTBH_GPU_SCENE_DISTORTION_LIFT` with FLAT:
+`position.y` the height over the surface; a stomp ring lies on a slope instead of level at its middle). A frame using
+none of them draws as 0.31.0.
+
+Later (0.32.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
+sources, a separate noise texture, eroded pixels in the reactive mask). Then `_lean_unshadowed`'s register gap, the bake
+off the start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's five
+asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase
+1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and
+descriptor pools made before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
