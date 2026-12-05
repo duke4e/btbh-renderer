@@ -625,6 +625,9 @@ typedef struct BTBHGPUModelMaterialInfo {
     uint8_t reserved;
 } BTBHGPUModelMaterialInfo;
 
+/* A loaded primitive's counts (btbh_gpu_model_mesh_info): the vertices and indices it draws. Since 0.30.0 a glTF
+ * primitive without NORMAL draws a vertex a corner (its flat normals, see btbh_gpu_window_model_load): an indexed
+ * one's vertex_count is its index_count, not its file's vertex count; an index-less one's is the file's. */
 typedef struct BTBHGPUModelMeshInfo {
     uint32_t vertex_count;
     uint32_t index_count;
@@ -3677,7 +3680,14 @@ BTBHGPUResult btbh_gpu_write_png_rgba8(
  * The renderer doesn't follow a mirror applied at draw time: a skinned primitive whose joints mirror it (a palette's
  * determinant below 0), or any draw whose instance transform mirrors, is counter-clockwise on screen again, so BACK
  * shows its inside, and drawn with the other cull or double-sided its faces are lit from inside (a back face turns its
- * normal toward the viewer). Such parts want their own geometry with the triangles reversed. */
+ * normal toward the viewer). Such parts want their own geometry with the triangles reversed.
+ * Since 0.30.0 a glTF triangle primitive without NORMAL takes flat normals, as glTF 2.0 asks (before, every vertex
+ * (0, 1, 0)): each triangle the outward normal of its face, through the node's transform as a NORMAL goes, and a
+ * tangent from its uvs (TEXCOORD_0; its TANGENT is ignored, as glTF asks), so each triangle has three vertices of its
+ * own. An indexed primitive is expanded to a vertex a corner, its indices then 0, 1, 2, ... (reversed as above):
+ * btbh_gpu_model_mesh_info gives its index count as its vertex count, btbh_gpu_model_mesh_copy_positions a position a
+ * corner and btbh_gpu_model_mesh_copy_indices those indices; a host that welds by index gets three vertices a
+ * triangle (weld by position instead). A primitive with NORMAL loads as before. */
 BTBHGPUModel *btbh_gpu_window_model_load(
     BTBHGPUWindow *window,
     const char *path,
@@ -3703,6 +3713,9 @@ BTBHGPUResult btbh_gpu_model_mesh_info(
     uint32_t mesh_index,
     BTBHGPUModelMeshInfo *info
 );
+/* The vertices' positions and the indices a primitive draws, as btbh_gpu_model_mesh_info counts them: since 0.30.0 a
+ * glTF primitive without NORMAL gives a position a corner, and, indexed, the indices 0, 1, 2, ... (reversed in threes;
+ * see btbh_gpu_window_model_load). */
 BTBHGPUResult btbh_gpu_model_mesh_copy_positions(
     const BTBHGPUModel *model,
     uint32_t mesh_index,

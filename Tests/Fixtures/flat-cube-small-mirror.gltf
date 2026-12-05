@@ -1,0 +1,102 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "small-mirror",
+      "scale": [
+        -0.001,
+        0.001,
+        0.001
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "name": "cube",
+      "mesh": 0
+    }
+  ],
+  "meshes": [
+    {
+      "name": "cube",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0
+          },
+          "material": 0,
+          "indices": 1
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "single-sided",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.6
+      },
+      "doubleSided": false
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 168,
+      "uri": "data:application/octet-stream;base64,AAD6QwAA+kMAAPrDAAD6QwAA+kMAAPpDAAD6QwAA+sMAAPpDAAD6QwAA+sMAAPrDAAD6wwAA+kMAAPpDAAD6wwAA+kMAAPrDAAD6wwAA+sMAAPrDAAD6wwAA+sMAAPpDAAABAAIAAAACAAMABAAFAAYABAAGAAcABAABAAAABAAAAAUAAgAHAAYAAgAGAAMAAgABAAQAAgAEAAcAAAADAAYAAAAGAAUA"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 96
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 96,
+      "byteLength": 72
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 8,
+      "type": "VEC3",
+      "min": [
+        -500.0,
+        -500.0,
+        -500.0
+      ],
+      "max": [
+        500.0,
+        500.0,
+        500.0
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5123,
+      "count": 36,
+      "type": "SCALAR"
+    }
+  ]
+}

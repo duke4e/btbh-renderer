@@ -6,6 +6,143 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.30.0: glTF flat normals for a primitive without NORMAL
+
+On `feature/0.30.0-gltf-flat-normals` (from master `0ff9583b`, v0.28.0; not on 0.29.0's candidate). glTF 2.0 (3.7.2.1,
+Meshes): "When normals are not specified, client implementations MUST calculate flat normals and the provided tangents
+(if present) MUST be ignored." The loader gave every vertex of such a primitive the normal (0, 1, 0), so each face was
+lit as if it looked straight up (seen from behind, straight down), and it kept the primitive's `TANGENT`. No function,
+struct or shader changed (the header's comments did). A primitive with `NORMAL` loads to the byte as before, except
+under three kinds of node, all from the normal matrix's fix (below): one that mirrors scaled about 0.005 or less each
+way (its normals pointed inward, now outward), one that doesn't mirror scaled about 0.0003 or less (its normals were
+the scale squared long, now unit: the same pixels, as the shader normalises them, except where they were below its
+1e-30 cutoff, which made them (0, 0, 1), now right), and one whose determinant overflows (scaled past about 7e12: its
+normals were zero, now right). A frame without such a node or a glTF primitive lacking `NORMAL` draws as 0.28.0.
+
+#### What changes
+
+- **Flat normals** (`btbh_gpu_model.c`): each triangle of a triangle primitive without `NORMAL` takes, on its three
+  vertices, the unit normal round which its corners turn counter-clockwise in the file (glTF's front face, so outward),
+  computed in the file's space before 0.28.0's reversal and then put through the node's normal matrix as a file's
+  `NORMAL` is (the identity for a skinned primitive; a mirroring node's turns it with the mirror). So it is outward for
+  the renderer's clockwise front. A triangle without area, or with a corner not finite, keeps the loader's default:
+  (0, 1, 0) through the node's normal matrix (and +x through its transform).
+- **Split vertices:** an indexed primitive is expanded to one vertex a corner, each with its source vertex's uv, colour,
+  joints and weights, and its indices become 0, 1, 2, ... (after a sparse accessor's fixup; reversed in threes as
+  before). An index-less primitive has three vertices a triangle already and keeps its count.
+  `btbh_gpu_model_mesh_info` gives the new vertex count (the index count is the file's);
+  `btbh_gpu_model_mesh_copy_positions` and `btbh_gpu_model_mesh_copy_indices` give the vertices and indices drawn, each
+  triangle clockwise round its outward normal as before. The model's bounds and each primitive's joint boxes (0.27.0's
+  TAAU moving bodies) still come from the file's vertices. Memory: 96 bytes a corner, about six times a closed mesh's
+  shared vertices; a primitive of more than 44,739,242 corners (a vertex range past 4 GiB) fails the load.
+- **Tangents:** without `NORMAL` the file's `TANGENT` is ignored. Each triangle takes the tangent its uvs give
+  (`TEXCOORD_0`), what MikkTSpace (glTF's SHOULD) gives a triangle whose vertices are its own: the direction in which u
+  grows across it, perpendicular to its normal, w so that the bitangent, cross(normal, tangent) times w, points up the
+  image (v shrinking: glTF's uvs run down an image and its normal textures' +Y is up). So a normal map's bumps follow
+  the uvs. Where the uvs have no area (or the primitive has none), the loader's default tangent (+x, w 1) made
+  perpendicular to the normal (+z where the normal lies within about 26 degrees of the x axis). Either goes through the
+  node's transform as a `TANGENT` does. (A primitive with `NORMAL` and without `TANGENT` still takes +x, as before.)
+- **A small mirroring node** (a fix for every glTF primitive, with `NORMAL` or without; the bug was older): where a
+  node's transform has a determinant of at most `FLT_EPSILON` (scaled about 0.005 or less each way, a part in
+  millimetres), the normal matrix took the cofactors as they are, which dropped the determinant's sign: under such a
+  node that mirrors, the normals pointed inward (the triangles weren't reversed, as for any mirroring node). It now
+  scales the cofactors by a power of two with the determinant's sign, so they turn with the mirror; the power of two
+  leaves the normalised normals of a small node that doesn't mirror to the byte as before, and a tiny one's (0.0003
+  and less) now normalise. A determinant that overflows to infinity (a node scaled past about 7e12) took 1/inf, a
+  normal matrix of zeros; it now takes the same power of two, so its normals are right. Cofactors not finite give the
+  identity.
+- **Errors:** a primitive without `NORMAL` past the corner limit, or whose expansion finds no memory, fails the load
+  with a message naming it (`glTF mesh 0 "name" primitive 0 has no NORMAL and ... corners`); before, the report kept a
+  stale message.
+- **The header:** `BTBHGPUModelMeshInfo`, `btbh_gpu_window_model_load` and the mesh copies say that a primitive without
+  `NORMAL` gives a vertex a corner (a host that welds by index gets three vertices a triangle).
+- **Unchanged:** primitives with `NORMAL`, custom meshes, and the Assimp path (its `aiProcess_GenSmoothNormals` already
+  makes normals where a file has none: smooth ones, for the formats it loads and for a glTF cgltf can't parse).
+
+#### What it does to a host's pictures
+
+Only glTF primitives without `NORMAL` change: each face is lit by its own normal, as a glTF viewer lights it.
+- **Be The Bullet Hell v2:** none of its 1,779 glTF and GLB files (`v2/assets`, `customModels`, `out`, `unityModels`,
+  `tools`; each file's JSON read, nothing changed) has a drawn triangle primitive without `NORMAL`: no picture changes,
+  nothing to adopt. (The 15 files without it in that repository are test models under `City Generator
+  (r3d)/Vendor/BTBHRenderer`, an old vendored copy of this renderer.)
+- **CHIMERA:** none of its 375 (`assets-cache/models`, `art/decor`): no picture changes.
+
+#### Checks
+
+On this PC (Windows, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 79/79** (the glTF winding smoke carries the new checks; 127 shaders, SPIR-V and MSL present).
+- **The glTF winding smoke** (`Tests/Fixtures/flat-cube*.gltf`): four cubes without `NORMAL`, their triangles
+  `winding-cube.gltf`'s: `flat-cube.gltf` (8 corners shared by 36 indices, a uv each, a `TANGENT` along +y to ignore),
+  index-less, under a mirroring node with sparse positions and indices (the base data wrong where the sparse values
+  right it), and skinned on two joints with its node mirrored (glTF ignores it). Each draws what its twin with the
+  normals given draws, under the three sun filters and the three culls: 36 comparisons, 0 px each (and so the clockwise
+  reference within its twin's bounds). Read back from the GPU: 36 vertices, three a triangle, each with its face's
+  outward normal and the triangle clockwise round it, a unit tangent at right angles to it (glTF's from the uvs where
+  they have area, else the default; w turned under the mirror), the uv, joints and weights of the corner it came from;
+  the bounds and joint boxes the shared corners'. The 7 primitives with `NORMAL` (`winding-cube*.gltf`,
+  `skinned-quad.gltf`, `skinned-two-part.gltf`), their vertices and indices on the GPU, hash to what 0.28.0's loader
+  made (recorded with this smoke on master's loader, where the flat checks fail: 8 vertices).
+- **Review 1** (an independent review: no blocker; one should-fix, five nits, all fixed). The smoke's new checks:
+  - **S1, inward normals under a small mirroring node:** `winding-cube-small-mirror.gltf` (with `NORMAL`) and
+    `flat-cube-small-mirror.gltf` (without), the cube 1000 times as large under a node scaled (-0.001, 0.001, 0.001)
+    (a determinant of -1e-9), draw the cube under the mirror scaled 1 to the byte, under every filter and cull (18
+    comparisons, 0 px). With the old normal matrix the flat one's +x face reads back (1, 0, 0), inward, and the smoke
+    fails.
+  - **The tangents along the uvs:** `flat-cube-uv.gltf` (no `NORMAL`; each face's uvs a quarter turn on from the last,
+    two faces mirrored in u) takes, triangle by triangle, the `TANGENT` its twin `winding-cube-uv.gltf` gives as glTF
+    has it, to the byte (all 12 differ from the default frame). Drawn with a normal map of ridges along v leaning up
+    the image, culled back and none, it draws the twin to the byte; the ridges move 10,228 px (up to 37 levels) from
+    the cube drawn without them.
+  - **A transform that isn't its own inverse transpose** (`flat-transformed.gltf`: scaled (1.5, 0.6, 1) after a turn
+    of 30 degrees about y and 20 about x): the cube without `NORMAL` and with it, every normal perpendicular to its
+    baked face within 1.6e-7 (a normal through the transform itself would lean off it), outward, the flat one the
+    given one's to the byte. Two triangles without area (collinear corners, a repeated corner) keep (0, 1, 0) and +x
+    through the transforms (the given cube's top's to the byte), nothing not finite.
+  - **A palette that isn't its own inverse transpose** (`cube-pose.gltf`, an animation library: scale (1.6, 0.7, 1)
+    after a turn of -35 degrees about y): `flat-cube-skinned.gltf` skinned by it draws its twin to the byte and the
+    cube posed on the CPU (each face's normal from its posed corners) to the byte (bounds 64 px, 2 levels); that cube
+    with its normals through the palette itself is 8,694 px over 8 levels off.
+  - **The corner limit** (`flat-corner-limit.gltf`: 44,739,243 indices without a buffer view on a triangle without
+    `NORMAL`): the load fails with `glTF mesh 0 "limit" primitive 0 has no NORMAL and 44739243 corners: ...`.
+  - The header's notes (N2), the errors (N4) and the default's wording (N6) as above.
+  - After the fixes: `check.ps1` 79/79; the 7 hashes as 0.28.0's; identity as below, its 421 images each the same as
+    before the review (0 px between the two runs, plain and runs verified); the Swift suite as below.
+- **Review 2** (a delta review of review 1's fixes: clean; two nits, both fixed):
+  - **The summary** above now names every node whose bytes change with `NORMAL` (a non-mirroring node scaled 0.0003 or
+    less, a determinant that overflows) as well as the small mirror.
+  - **The uv tangents through a node:** `flat-cube-uv-nodes.gltf` and its twin `winding-cube-uv-nodes.gltf`, the uv cube
+    under a mirroring node (scaled (-0.6, 0.6, 0.6)) and under a non-uniform scale (0.9, 0.36, 0.6) after
+    `flat-transformed.gltf`'s turn: each flat primitive's normals and tangents are the twin's to the byte (under the
+    mirror each w the plain uv cube's turned, under the stretched turn kept), and drawn with the ridges, culled back
+    and none, it draws the twin to the byte (the ridges move 9,738 px, up to 54 levels).
+  - After the fixes: the winding smoke passes; `check.ps1` 79/79.
+- **Identity** against the 0.28.0 build's images (`btbh-wt-0280-base`; this tree before the change matched them, 0 px
+  in 421 images in the four modes), the four modes (plain, shared meshes, no runs, runs verified) and the same through
+  `present_views`: 412 of 421 images 0 px different in every run, 0 run-verify mismatches. The 9 that differ are the
+  runs smoke's, the same 384 px in every run: it draws `instanced-transformed-default-material.gltf`, a triangle
+  (0, 0, 0), (1, 0, 0), (0, 1, 1) without `NORMAL` in two primitives, double-sided.
+  - `runs-unshadowed`, `runs-sun`, `runs-sorted` (22 px each, at most 60 levels) and `runs-omni` (22 px, 115): the
+    street's camera sees the triangle's back. Its flat normal is (0, -0.71, 0.71), which 0.28.0's rule turns toward the
+    viewer, (0, 0.71, -0.71): it takes the sun (0.44 of it). The old (0, 1, 0) turned to (0, -1, 0) and took none. Its
+    slivers are brighter: the changed pixels' mean red 130 before, 177-185 now.
+  - `runs-cascades` (207 px, 8 levels): the slivers are faint under the radiance cascades; their low-resolution direct
+    light and normal-weighted reconstruction spread the change into a faint halo.
+  - `runs-waterfront-cascades-0` and `-1`, `runs-waterfront-rain-0` and `-1` (34, 6, 40 and 9 px; 86-97 levels): the
+    same triangles at the waterfront, turned about y, wet, under the spot and the lamps: brighter (mean 89-104 before,
+    106-145 now).
+  - The same smoke with the fixture's flat normals written into it as `NORMAL` draws the new pictures to the byte (the
+    nine, 0 px, plain and runs verified): the new pixels are what the triangle with its normal given draws.
+  - After review 1 the same eight runs give the same DIFFERS list, and plain and runs verified are 0 px from the first
+    branch's images in all 421 (no fixture the identity smokes draw has a node small enough for the normal matrix's
+    fix, nor uvs on a primitive without `NORMAL`).
+- **The Swift suite** (with the GPU tests): 309 tests, 2 skipped, 0 failures, as on this tree before the change; no
+  expectation changed (the tests that draw `sparse-attributes-and-indices.gltf`, a triangle without `NORMAL`, pass).
+  The same after review 1.
+- **clang 19.1.5** `-Wall -Wextra -Wpedantic -Werror`, natively and as `__APPLE__`: `btbh_gpu_model.c` and the smoke
+  clean (after review 1 too).
+- Not run: macOS, Linux, v2 and CHIMERA themselves.
+
 ### 0.29.0: a heightfield anchor for volume fields (RFC 0019 phase 2)
 
 On `feature/0.29.0-volume-height-anchor` (from master `0ff9583b`, v0.28.0), asked for by CHIMERA: an `ALONG_VIEW`

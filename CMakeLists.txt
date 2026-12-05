@@ -2142,7 +2142,11 @@ if(BTBH_BUILD_GPU_SPIKE)
         # The glTF winding (since 0.28.0, the loader reverses a glTF's triangles): Tests/Fixtures/winding-cube*.gltf
         # (indexed, index-less, under a mirroring node, skinned) under a sun against the same cube as a custom mesh
         # wound clockwise, culled back, none and front, under each sun shadow filter, and the loaded meshes' indices
-        # (a hidden window; BTBH_WINDING_SMOKE_DUMP=<dir> writes the pictures).
+        # (a hidden window; BTBH_WINDING_SMOKE_DUMP=<dir> writes the pictures). Since 0.30.0 also glTF's flat normals
+        # for a primitive without NORMAL: Tests/Fixtures/flat-cube*.gltf against their twins with normals given, their
+        # vertices read back from the GPU; the primitives with NORMAL hashed against 0.28.0's loader; a small mirroring
+        # node, a transform that isn't its own inverse transpose, a posed palette, a normal map along the uvs and the
+        # corner limit.
         add_executable(btbh_gpu_gltf_winding_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_gltf_winding_smoke.c"
         )
