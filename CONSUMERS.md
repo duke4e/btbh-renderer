@@ -325,14 +325,13 @@ lines print `n/a` where a step came back under the floor instead of a negative t
 `split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither: phase 0 culled nothing at v2's
 cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).
 
-Later (0.29.x and on): if v2's smooth bodies show terminator bars after the winding fix, a batch bit for `CULL_NONE` in
-the sun pass alone; the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
+Later (0.29.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask); glTF's flat normals for a primitive without
-`NORMAL` (the loader gives (0, 1, 0)). Then skipping the kaiju's spot map when no file samples it, `_lean_unshadowed`'s
-register gap, the bake off the start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft),
-the ground fog's five asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame
-thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC
-0008 phase 2), and descriptor pools made before the first frames.
+`NORMAL` (the loader gives (0, 1, 0)). Then `_lean_unshadowed`'s register gap, the bake off the start (a disk cache or a
+quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's five asks, the compile's margin on a hot
+phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom
+per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first
+frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
