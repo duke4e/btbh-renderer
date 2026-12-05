@@ -987,6 +987,8 @@ if(BTBH_BUILD_GPU_SPIKE)
             target_compile_options(btbh_gpu_no_assimp_link PRIVATE
                 -Wall -Wextra -Wpedantic -Werror
             )
+            # The library's own sources need libm where it is separate (Linux), as the tests that compile them do.
+            target_link_libraries(btbh_gpu_no_assimp_link PRIVATE m)
         endif()
 
         add_executable(btbh_gpu_contract_test
