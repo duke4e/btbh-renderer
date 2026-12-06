@@ -5101,12 +5101,20 @@ enum {
        anchored field; their global-cap twins with BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping), and the pass
        it runs without them when it runs them. So one prewarm of a setting covers its frames with a share or a
        clearing's share and without: the shares are per frame, the churn, the anchor and the cap are the setting's
-       (prewarm with the churn and the anchor that the frames will run set, as before). One compute pipeline more at
-       most, once a window (0 where it exists already; prewarm_created_count counts it), and its file is needed beside
-       the post fragment shader: a prewarm that can't load it fails with BTBH_GPU_INVALID_ARGUMENT, naming it. At
-       QUALITY_ANALYTIC, asked or on the DEVICE fallback, the shares never run and the bit makes nothing: it is taken at
-       every quality, so a host may set it on every setting. Presents ignore it: no frame changes, to the byte. Without
-       it a prewarm makes what it made in 0.33.0: the variant the setting runs as set. */
+       (prewarm with the churn and the anchor that the frames will run set, as before). A frame that turns a churn or an
+       anchor on that the prewarmed setting didn't run still makes its variant. Among them: a CLEARS_SHARE clearing with
+       BTBH_GPU_SCENE_VOLUME_CHURN (a churn set, a noise_strength) that is in the setting only while it thins, or at
+       density 0 otherwise (where it doesn't count): the setting without it runs no churn, so its twin is
+       production_volume_froxel_shares.comp while the thinning frame runs
+       production_volume_froxel_anchor_churn_shares.comp, and the other way round. At most one compute pipeline more a
+       prewarm (0 where it exists; prewarm_created_count counts it), made last, after all the setting's own frames need:
+       its file is needed beside the post fragment shader, and a prewarm that can't load it fails with
+       BTBH_GPU_INVALID_ARGUMENT, naming it, the rest made. At QUALITY_ANALYTIC, asked or on the DEVICE fallback, the
+       shares never run and the bit makes nothing: it is taken at every quality, so a host may set it on every setting.
+       Presents ignore it: no frame changes, to the byte. Without it a prewarm makes what it made in 0.33.0: the variant
+       the setting runs as set. Its value, 64, is also BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE's, a volume's flag
+       (BTBHGPUSceneVolume.flags): that bit on the setting's flags was refused through 0.33.0 and is this one since
+       0.34.0, taken without a word; set each on its own struct. */
     BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES = 1u << 6
     /* (Bit 7: refused.) */
 };
@@ -5146,7 +5154,8 @@ enum {
        clearing can fade in place instead of shrinking. From QUALITY_LOW up, a frame whose setting has such a clearing
        with a density above 0 and below 1 (counted, even if culled: outside every view's grid) runs the froxel pass's
        shares variants (btbh_gpu_window_scene_set_volume_lights). QUALITY_ANALYTIC draws no clearing, with the bit or
-       without. */
+       without. (A volume's flag: the same value on the setting's flags, BTBHGPUSceneVolumes.flags, is
+       BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES since 0.34.0, refused before.) */
     BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE = 1u << 6
     /* (Bit 7: refused.) */
 };

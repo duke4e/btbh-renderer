@@ -11946,10 +11946,6 @@ typedef struct BTBHGPUSceneFrameSetup {
     /* RFC 0028, BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS in a prewarm's post (set by the prewarm after
        btbh_gpu_scene_prepare_frame, false in a present): a faded batch's pipelines without the bit are made too. */
     bool prewarm_height_fade_both_variants;
-    /* RFC 0030 phase 1b (0.34.0), BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES on the window's volumes (set by the prewarm
-       after btbh_gpu_scene_prepare_frame, false in a present): the froxel pass's variant the setting runs the other way
-       round with the shares is made too (btbh_gpu_scene_ensure_volumes). */
-    bool prewarm_volume_shares;
 } BTBHGPUSceneFrameSetup;
 
 enum {
@@ -14232,7 +14228,6 @@ static bool btbh_gpu_scene_prepare_frame(
         window->scene_runtime->height_fade_frame += 1u;
     }
     setup->prewarm_height_fade_both_variants = false;
-    setup->prewarm_volume_shares = false;
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
     setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
     /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows, the spot occluder's
@@ -15599,10 +15594,63 @@ static bool btbh_gpu_scene_volume_shares_runs(const BTBHGPUWindow *window, uint8
         quality);
 }
 
+/* The froxel pass's pipeline at the grid's qualities, made where missing: with the shares or without them, in the
+   variant for the setting's churn, anchor and global cap (since 0.20.0 the global-cap variant for a global medium
+   capping on its own; since 0.29.0 the anchor variant with an anchored field; since 0.32.0 the churn variant for a
+   churning field or volume, or an anchored slab, with the anchor's slots; since 0.33.0 a shares variant for a field's
+   share of the lamps or a clearing's share: the churn variant's with the churn or the anchor, its slots, the pass's own
+   without them, its slots). A frame's with its shares (btbh_gpu_scene_ensure_volumes); since 0.34.0 a prewarm's twin
+   the other way round too (btbh_gpu_scene_ensure_volume_twin). */
+static bool btbh_gpu_scene_ensure_volume_froxel(
+    BTBHGPUWindow *window,
+    uint8_t quality,
+    bool shares,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneVolumeRuntime *volumes = &window->scene_runtime->volumes;
+    const bool global_cap = btbh_volume_global_cap(&window->volumes) > 0.0f;
+    const bool churn = btbh_gpu_scene_volume_churn_runs(window, quality);
+    const bool anchor = !churn && btbh_gpu_scene_volume_anchor_runs(window);
+    SDL_GPUComputePipeline **froxel = shares
+        ? (churn || anchor
+            ? (global_cap ? &volumes->froxel_global_cap_churn_shares_pipeline : &volumes->froxel_churn_shares_pipeline)
+            : (global_cap ? &volumes->froxel_global_cap_shares_pipeline : &volumes->froxel_shares_pipeline))
+        : (churn
+            ? (global_cap ? &volumes->froxel_global_cap_churn_pipeline : &volumes->froxel_churn_pipeline)
+            : (anchor
+                ? (global_cap ? &volumes->froxel_global_cap_anchor_pipeline : &volumes->froxel_anchor_pipeline)
+                : (global_cap ? &volumes->froxel_global_cap_pipeline : &volumes->froxel_pipeline)));
+    if (*froxel != NULL) {
+        return true;
+    }
+    const char *froxel_stem = shares
+        ? (churn || anchor
+            ? (global_cap ? "production_volume_froxel_global_cap_anchor_churn_shares.comp"
+                          : "production_volume_froxel_anchor_churn_shares.comp")
+            : (global_cap ? "production_volume_froxel_global_cap_shares.comp" : "production_volume_froxel_shares.comp"))
+        : (churn
+            ? (global_cap ? "production_volume_froxel_global_cap_anchor_churn.comp"
+                          : "production_volume_froxel_anchor_churn.comp")
+            : (anchor
+                ? (global_cap ? "production_volume_froxel_global_cap_anchor.comp"
+                              : "production_volume_froxel_anchor.comp")
+                : (global_cap ? "production_volume_froxel_global_cap.comp" : "production_volume_froxel.comp")));
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, froxel_stem, shader_format, path, report)) {
+        return false;
+    }
+    /* (The anchor and churn variants also sample the heightfield: seven samplers, the records' buffer after them.) */
+    *froxel = btbh_gpu_scene_volume_compute_pipeline(window->device->gpu, path, shader_format,
+        churn || anchor ? 7u : 6u, 1u, 3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP,
+        report);
+    return *froxel != NULL;
+}
+
 /* What a frame (or prewarm) that draws the window's volumes needs, made where missing: the samplers and fallbacks; at
-   the grid's qualities the froxel and integrate pipelines (since 0.20.0 their global-cap variants instead for a global
-   medium capping on its own; since 0.29.0 the froxel pass's anchor variant with an anchored field; since 0.34.0, in a
-   prewarm with BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES, the froxel pass's shares twin too), the records'
+   the grid's qualities the froxel pass's pipeline for the frame (btbh_gpu_scene_ensure_volume_froxel) and the integrate
+   pass's (since 0.20.0 its global-cap variant instead for a global medium capping on its own), the records'
    buffers and each view's grid at the quality's
    size for this render size (made anew, its history dropped, when that changes); the apply pass's pipeline in the
    frame's form (scene views, FSR 3's reactive mask, or plain), or the analytic pass's (its anchor variant with an
@@ -15696,54 +15744,10 @@ static bool btbh_gpu_scene_ensure_volumes(
         /* (Since 0.20.0 a global medium capping on its own runs the two passes' global-cap variants instead: only the
            pair the setting runs is made, so a setting without the flag makes what it did.) */
         const bool global_cap = btbh_volume_global_cap(&window->volumes) > 0.0f;
-        /* (Since 0.29.0 an anchored field runs the froxel pass's anchor variant, which also samples the heightfield:
-           seven samplers, the records' buffer after them. Since 0.32.0 a churning field or volume, or an anchored slab,
-           runs its churn variant instead, with the same slots. Since 0.33.0 a field's share of the lamps or a
-           clearing's share runs a shares variant instead: the churn variant's with the churn or the anchor (its slots),
-           the pass's own without them (its slots).) */
-        const bool shares = btbh_gpu_scene_volume_shares_runs(window, setup->volume_quality);
-        const bool churn = btbh_gpu_scene_volume_churn_runs(window, setup->volume_quality);
-        const bool anchor = !churn && btbh_gpu_scene_volume_anchor_runs(window);
-        /* (Since 0.34.0, RFC 0030 phase 1b: a prewarm with BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES also makes the variant
-           this setting runs the other way round with the shares, its churn, anchor and cap as they are: the shares are
-           per frame, the rest the setting's. The frame's own first, as without the bit.) */
-        const uint32_t froxel_count = setup->prewarm_volume_shares ? 2u : 1u;
-        for (uint32_t froxel_index = 0u; froxel_index < froxel_count; ++froxel_index) {
-            const bool with_shares = froxel_index == 0u ? shares : !shares;
-            SDL_GPUComputePipeline **froxel = with_shares
-                ? (churn || anchor
-                    ? (global_cap ? &volumes->froxel_global_cap_churn_shares_pipeline
-                                  : &volumes->froxel_churn_shares_pipeline)
-                    : (global_cap ? &volumes->froxel_global_cap_shares_pipeline : &volumes->froxel_shares_pipeline))
-                : (churn
-                    ? (global_cap ? &volumes->froxel_global_cap_churn_pipeline : &volumes->froxel_churn_pipeline)
-                    : (anchor
-                        ? (global_cap ? &volumes->froxel_global_cap_anchor_pipeline : &volumes->froxel_anchor_pipeline)
-                        : (global_cap ? &volumes->froxel_global_cap_pipeline : &volumes->froxel_pipeline)));
-            if (*froxel != NULL) {
-                continue;
-            }
-            const char *froxel_stem = with_shares
-                ? (churn || anchor
-                    ? (global_cap ? "production_volume_froxel_global_cap_anchor_churn_shares.comp"
-                                  : "production_volume_froxel_anchor_churn_shares.comp")
-                    : (global_cap ? "production_volume_froxel_global_cap_shares.comp"
-                                  : "production_volume_froxel_shares.comp"))
-                : (churn
-                    ? (global_cap ? "production_volume_froxel_global_cap_anchor_churn.comp"
-                                  : "production_volume_froxel_anchor_churn.comp")
-                    : (anchor
-                        ? (global_cap ? "production_volume_froxel_global_cap_anchor.comp"
-                                      : "production_volume_froxel_anchor.comp")
-                        : (global_cap ? "production_volume_froxel_global_cap.comp" : "production_volume_froxel.comp")));
-            if (!btbh_gpu_scene_volume_path(post_fragment_shader_path, froxel_stem, shader_format, path, report)) {
-                return false;
-            }
-            *froxel = btbh_gpu_scene_volume_compute_pipeline(device, path, shader_format, churn || anchor ? 7u : 6u,
-                1u, 3u, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, BTBH_VOLUME_FROXEL_GROUP, report);
-            if (*froxel == NULL) {
-                return false;
-            }
+        if (!btbh_gpu_scene_ensure_volume_froxel(window, setup->volume_quality,
+                btbh_gpu_scene_volume_shares_runs(window, setup->volume_quality), post_fragment_shader_path,
+                shader_format, report)) {
+            return false;
         }
         SDL_GPUComputePipeline **integrate =
             global_cap ? &volumes->integrate_global_cap_pipeline : &volumes->integrate_pipeline;
@@ -15858,6 +15862,29 @@ static bool btbh_gpu_scene_ensure_volumes(
         }
     }
     return true;
+}
+
+/* RFC 0030 phase 1b (since 0.34.0): a prewarm's shares twin, for BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES on the window's
+   volumes, at the frames' quality (`quality`, from btbh_gpu_scene_prewarm_batches: 0 for none): the froxel pass's
+   variant this setting runs the other way round with the shares (its shares variant when its frames run without them,
+   the pass without them when they run them), its churn, anchor and global cap as they are (the shares are per frame,
+   the rest the setting's). Made where missing, at the grid's qualities only: at QUALITY_ANALYTIC, asked or on the
+   DEVICE fallback, no frame runs the shares and nothing is made. The prewarm's last step
+   (btbh_gpu_window_scene_prewarm, _prewarm_views: after the scene's, the settle wait and the canvas's), so a twin that
+   fails (a missing file: BTBH_GPU_INVALID_ARGUMENT naming it) leaves all the rest made, as a prewarm without the bit
+   makes it. */
+static bool btbh_gpu_scene_ensure_volume_twin(
+    BTBHGPUWindow *window,
+    uint8_t quality,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    BTBHGPUSceneReport *report
+) {
+    if (window == NULL || window->scene_runtime == NULL || quality < (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW) {
+        return true;
+    }
+    return btbh_gpu_scene_ensure_volume_froxel(window, quality, !btbh_gpu_scene_volume_shares_runs(window, quality),
+        post_fragment_shader_path, shader_format, report);
 }
 
 /* The Halton sequence's n-th value in a base (the lighting sample's jitter). */
@@ -23403,8 +23430,12 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
     uint32_t output_height,
     const BTBHGPUSceneView *views,
     uint32_t view_count,
+    uint8_t *volume_twin_quality,
     BTBHGPUSceneReport *report
 ) {
+    if (volume_twin_quality != NULL) {
+        *volume_twin_quality = 0u;
+    }
     if (report == NULL) {
         return BTBH_GPU_INVALID_ARGUMENT;
     }
@@ -23501,10 +23532,6 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
     /* RFC 0028 (0.31.0): BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS, the faded batches' unfaded pipelines too. */
     setup.prewarm_height_fade_both_variants =
         (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS) != 0u;
-    /* RFC 0030 phase 1b (0.34.0): BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES, the froxel pass's shares twin too (the
-       volumes' own option, as PREWARM_IN_VOLUMES). */
-    setup.prewarm_volume_shares =
-        window->volumes_set && (window->volumes.flags & BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES) != 0u;
     /* Which geometries are skinned, as the present finds them (the poses are sampled and dropped; no temporal
        palette is kept). */
     uint32_t *bone_offsets = NULL;
@@ -23712,6 +23739,13 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             btbh_gpu_note_command_buffers_settled();
         }
     }
+    /* RFC 0030 phase 1b (0.34.0): with BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES (the volumes' own option, as
+       PREWARM_IN_VOLUMES) the froxel pass's shares twin is due at the frames' quality: the caller makes it last
+       (btbh_gpu_scene_ensure_volume_twin), so a twin that fails leaves the rest made. */
+    if (volume_twin_quality != NULL && setup.volumes_active && window->volumes_set &&
+        (window->volumes.flags & BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES) != 0u) {
+        *volume_twin_quality = setup.volume_quality;
+    }
     report->result = BTBH_GPU_OK;
     report->drawable_width = drawable_width;
     report->drawable_height = drawable_height;
@@ -23733,7 +23767,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
      (btbh_gpu_scene_before_volumes_problem: opaque, refracting, or with IN_VOLUMES, which stays). The bit makes no
      pipeline of its own, so a batch that can carry it is prewarmed with it as without it.
    - RFC 0028 (0.31.0): the same for BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE on a batch the fade can't take
-     (btbh_gpu_scene_height_fade_problem). */
+     (btbh_gpu_scene_height_fade_problem).
+   *volume_twin_quality (RFC 0030 phase 1b, 0.34.0; NULL: not asked): btbh_gpu_scene_prewarm_batches's. */
 static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context,
@@ -23759,8 +23794,12 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     uint32_t output_height,
     const BTBHGPUSceneView *views,
     uint32_t view_count,
+    uint8_t *volume_twin_quality,
     BTBHGPUSceneReport *report
 ) {
+    if (volume_twin_quality != NULL) {
+        *volume_twin_quality = 0u;
+    }
     if (report == NULL) {
         return BTBH_GPU_INVALID_ARGUMENT;
     }
@@ -23837,6 +23876,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
         output_height,
         views,
         view_count,
+        volume_twin_quality,
         report
     );
     free(dropped);
@@ -23892,7 +23932,8 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
     }
     BTBHGPUFrameContext frame_context;
     btbh_gpu_window_frame_context_fill(window, &frame_context);
-    const BTBHGPUResult result = btbh_gpu_scene_prewarm_internal(
+    uint8_t volume_twin_quality = 0u;
+    BTBHGPUResult result = btbh_gpu_scene_prewarm_internal(
         window,
         &frame_context,
         vertex_shader_path,
@@ -23917,12 +23958,19 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
         0u,
         NULL,
         0u,
+        &volume_twin_quality,
         report
     );
     if (result == BTBH_GPU_OK && (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_NO_CANVAS) == 0u) {
         /* (Since 0.27.0: the canvas's pipelines the first canvas present would make, btbh_gpu_canvas_prewarm; counted
            as the prewarm's. BTBH_GPU_SCENE_PREWARM_NO_CANVAS leaves them to the present.) */
         btbh_gpu_canvas_prewarm(window, &frame_context, post_fragment_shader_path, shader_format);
+    }
+    /* RFC 0030 phase 1b (0.34.0): BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES's twin, last of all, so that a twin that fails
+       leaves everything else made (btbh_gpu_scene_ensure_volume_twin). */
+    if (result == BTBH_GPU_OK && !btbh_gpu_scene_ensure_volume_twin(window, volume_twin_quality,
+            post_fragment_shader_path, shader_format, report)) {
+        result = report->result;
     }
     return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm", report, result);
 }
@@ -24534,7 +24582,8 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
     }
     BTBHGPUFrameContext frame_context;
     btbh_gpu_window_frame_context_fill(window, &frame_context);
-    const BTBHGPUResult result = btbh_gpu_scene_prewarm_internal(
+    uint8_t volume_twin_quality = 0u;
+    BTBHGPUResult result = btbh_gpu_scene_prewarm_internal(
         window,
         &frame_context,
         vertex_shader_path,
@@ -24559,12 +24608,19 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
         0u,
         views,
         view_count,
+        &volume_twin_quality,
         report
     );
     if (result == BTBH_GPU_OK && (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_NO_CANVAS) == 0u) {
         /* (Since 0.27.0: the canvas's pipelines the first canvas present would make, btbh_gpu_canvas_prewarm; counted
            as the prewarm's. BTBH_GPU_SCENE_PREWARM_NO_CANVAS leaves them to the present.) */
         btbh_gpu_canvas_prewarm(window, &frame_context, post_fragment_shader_path, shader_format);
+    }
+    /* RFC 0030 phase 1b (0.34.0): BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES's twin, last of all, so that a twin that fails
+       leaves everything else made (btbh_gpu_scene_ensure_volume_twin). */
+    if (result == BTBH_GPU_OK && !btbh_gpu_scene_ensure_volume_twin(window, volume_twin_quality,
+            post_fragment_shader_path, shader_format, report)) {
+        result = report->result;
     }
     return btbh_gpu_scene_prewarm_counted(&count_scope, "prewarm_views", report, result);
 }
@@ -24973,6 +25029,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_to_target_internal(
         target->height,
         NULL,
         0u,
+        NULL,
         report
     );
     if (result == BTBH_GPU_OK &&

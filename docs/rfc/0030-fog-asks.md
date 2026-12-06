@@ -821,14 +821,25 @@ ADOPT, step 5).
   | a shares variant (a share or a clearing's share set) | the pass it runs without them: the base, anchor or churn variant |
 
   Both ways round, so a prewarm that happens while a wake fades (the shares running) still covers the frames after it.
-  It is one compute pipeline at most, once a window; `prewarm_created_count` counts it.
+  It is at most one compute pipeline more a prewarm (0 where it exists); `prewarm_created_count` counts it.
+- **What it doesn't cover:** a frame that turns on a churn or an anchor the prewarmed setting didn't run, as without
+  the bit. One such case is easy to miss: a `CLEARS_SHARE` clearing with `BTBH_GPU_SCENE_VOLUME_CHURN` (a churn set, a
+  noise) that is in the setting only while it thins, or at density 0 otherwise (where it doesn't count). The setting
+  without it runs no churn, so its twin is `_shares` while the thinning frame runs `_anchor_churn_shares`, and the
+  other way round. v2 never sets `CHURN` on a volume (`gpu.rs` `Volume::raw`), so v2 is unaffected.
 - **Where shares can't run, it makes nothing:** at `QUALITY_ANALYTIC`, asked or on the `DEVICE` fallback, the grid
   doesn't run and neither does the twin. The bit is taken at every quality, not refused: the fallback is the device's,
   found at the frame, after the host set the setting, so a refusal would refuse the whole setting on such a device (or
   make every host test for it first). `ANALYTIC_SLABS` and `PREWARM_IN_VOLUMES` are taken at every quality too.
 - **A missing file:** the twin's file is needed beside the post fragment shader, as a frame that runs it needs it. A
-  prewarm that can't load it fails with `BTBH_GPU_INVALID_ARGUMENT`, naming it (what it made before stays).
+  prewarm that can't load it fails with `BTBH_GPU_INVALID_ARGUMENT`, naming it. The twin is the prewarm's last step
+  (after the scene's pipelines and targets, the volumes' grids and passes, the distance pass, the Vulkan settle wait and
+  the canvas's pipelines), so such a prewarm has made everything a prewarm without the bit makes: the setting's own
+  frames make nothing lazily.
 - **Presents ignore it.** No frame changes and no shader changes. Without the bit a prewarm makes what 0.33.0's made.
+- **A look-alike:** its value, 64, is also `BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE`'s, a volume's flag. That value on the
+  setting's flags was refused through 0.33.0 and is this bit since 0.34.0, taken without a word. The header says so at
+  both, and the volumes test asserts they are equal.
 - **Where it lives** (the volumes flags' bit 6; bit 7 and bit 2, the first 0.19.0 build's removed fold, stay free, and
   `BTBHGPUSceneVolumes` has no reserved word):
   - **(a) A volumes flag: chosen.** The twin belongs to the setting (its churn, anchor and cap), and the volumes' only
@@ -842,23 +853,46 @@ ADOPT, step 5).
 
 ### As built
 
-- `btbh_gpu_scene.c`: a frame setup field, `prewarm_volume_shares`, set by the prewarm (false in a present), as
-  `prewarm_height_fade_both_variants` is. `btbh_gpu_scene_ensure_volumes` makes the frame's froxel variant first, as
-  before, then with the field the twin (the same choice with the shares flipped). `btbh_volume_check` takes bit 6.
-- **Tests** (`btbh_gpu_volume_shares_smoke`, Vulkan, RTX 3070 Ti): five settings (plain at `LOW` with a clearing's
+- `btbh_gpu_scene.c`: `btbh_gpu_scene_ensure_volume_froxel` makes the froxel pass's pipeline for the setting's
+  churn, anchor and cap with the shares or without (taken out of `btbh_gpu_scene_ensure_volumes`, which makes the
+  frame's, as before). `btbh_gpu_scene_prewarm_batches` says, after its settle wait, whether a twin is due and at which
+  quality (with the bit, the volumes active, at the frames' quality); `btbh_gpu_window_scene_prewarm` and
+  `_prewarm_views` make it after the canvas's pipelines, last (`btbh_gpu_scene_ensure_volume_twin`: the same choice
+  with the shares flipped, from `QUALITY_LOW` up). The renders to a target don't ask (their volumes never run).
+  `btbh_volume_check` takes bit 6.
+- **Tests** (`btbh_gpu_volume_shares_smoke`, Vulkan, RTX 3070 Ti): seven settings (plain at `LOW` with a clearing's
   share; at `MEDIUM` the global cap with a field's share, churned with a clearing's share, anchored with a clearing's
-  share, an anchored field's share), each way round, a window with the bit against one without:
-  - with the bit the other state's frames (one view, two) make 0 things; without it 1, naming the twin's file;
+  share, an anchored field's share, the global cap churned and the global cap anchored with a clearing's share), each
+  way round, a window with the bit against one without:
+  - with the bit the other state's frames (one view, two) make 0 things; without it 1, naming the twin's file (the
+    global cap's `_global_cap_anchor_churn_shares` with the churn and with the anchor, and the other way round
+    `_global_cap_anchor_churn` and `_global_cap_anchor`);
   - the bit's prewarms make exactly one object more (58 against 57);
   - every frame is the frame without the bit to the byte: 0 px, 0 HDR px, 0 grid texels, the froxel block equal;
     the two states' frames differ (427 to 10,387 px), so the comparison sees the shares.
 
-  At `ANALYTIC` asked and on the `DEVICE` fallback the bit makes nothing: 41 objects with it and without, the frames
-  with the shares make 0 either way, 0 px; the same setting at `LOW` makes one more (58 against 57; the control).
-  Without a shares variant's file the ordinary setting's prewarm with the bit fails naming it; without the bit, or at
-  `ANALYTIC` (asked, the fallback), it succeeds. The volumes test: bit 6 taken at every quality, alone and with
-  every other known bit; bit 7 refused alone and with bits 4, 5 and 6.
+  Then:
+  - **`_prewarm_views` alone** (two views, no prewarm of one; plain and the global cap anchored): the frames of two
+    views with the shares and without make 0 pipelines with the bit; without it 1, the twin (57 objects against 56).
+  - **The bit set late:** after a prewarm without it, the prewarms with it make exactly 1 object, then 0; the other
+    state's frames make nothing (each way round).
+  - **Presents ignore it:** with the bit and no prewarm, each of the seven settings in each state (14) draws its first
+    frames (one view, two) making what it makes without the bit, entry for entry by name (994 entries), none naming the
+    twin, 0 px and 0 HDR px.
+  - At `ANALYTIC` asked and on the `DEVICE` fallback the bit makes nothing: 41 objects with it and without, the frames
+    with the shares make 0 either way, 0 px; the same setting at `LOW` makes one more (58 against 57; the control).
+  - **A missing file:** without a shares variant's file the ordinary setting's prewarm with the bit fails naming it;
+    without the bit, or at `ANALYTIC` (asked, the fallback), it succeeds. In windows of their own both prewarms with
+    the bit (one view, two) fail naming it having made 57 objects, as many as without the bit, and the first frames
+    without a share after them make no pipeline and nothing of the volumes', as after the prewarms without the bit; a
+    window not prewarmed makes 9 pipelines and 29 things of the volumes' there (the control).
+
+  The volumes test: bit 6 taken at every quality, alone and with every other known bit; bit 7 refused alone and with
+  bits 4, 5 and 6; `CLEARS_SHARE` and `PREWARM_SHARES` asserted equal (the look-alike).
 - **For v2:** set `BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES` on every setting, beside `PREWARM_IN_VOLUMES`, under
   `BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES`. 0.33.0's step 5 goes: v2's second prewarm with the other setting
   (`present.rs`, under `VolumeFeed::warms_both`, with `apply_other`, at BTBH `0f4f86d0a`). A renderer before 0.34.0
-  refuses the bit, the whole setting with it.
+  refuses the bit, the whole setting with it. One behaviour changes: v2's second prewarm only warned when it failed
+  (`present.rs` 138), but its main prewarm returns its error (`?`, 125), so with the bit a twin that fails fails that
+  prewarm and `Game::frame` returns the error. The risk is low: v2 lists all four shares files (`gpu.rs` 1768-1771,
+  `VOLUME_SHARES_SHADERS`), so a folder without them is refused at the start.

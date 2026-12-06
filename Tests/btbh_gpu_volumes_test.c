@@ -42,6 +42,10 @@ _Static_assert((BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES & (BTBH_GPU_SCENE_VOLUMES_
     BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT | BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES |
     BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS)) == 0,
     "PREWARM_SHARES shares no bit with the other volumes flags");
+/* (The look-alikes: a volume's CLEARS_SHARE, BTBHGPUSceneVolume.flags, has the setting's PREWARM_SHARES value. On the
+   setting's flags that value was refused through 0.33.0 and is the prewarm bit since 0.34.0, taken without a word.) */
+_Static_assert((unsigned)BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE == (unsigned)BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES,
+    "a volume's CLEARS_SHARE and the setting's PREWARM_SHARES are both 64: set each on its own struct");
 
 _Static_assert(sizeof(BTBHGPUSceneVolume) == 128u, "BTBHGPUSceneVolume is 128 bytes");
 _Static_assert(offsetof(BTBHGPUSceneVolume, center) == 0u, "center");

@@ -580,7 +580,8 @@ static inline bool btbh_volume_check(const BTBHGPUSceneVolumes *volumes, char *m
         }
     }
     /* (Bit 2 is free: the first build's composite fold, removed, refused as unknown. Since 0.33.0 ANALYTIC_SLABS, bit
-       5, at every quality; since 0.34.0 PREWARM_SHARES, bit 6, at every quality; bit 7 stays refused.) */
+       5, at every quality; since 0.34.0 PREWARM_SHARES, bit 6, at every quality, so a volume's CLEARS_SHARE (64 too)
+       put here by mistake is taken as it; bit 7 stays refused.) */
     const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
         BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL |
         BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES;
