@@ -366,11 +366,11 @@ implicit device; `btbh_gpu_device_lean_detail_status`), for v2's title opening h
 prewarm for the fog's frames with the shares and without (`BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES`, at most one compute
 pipeline more a prewarm). A device without the flag and a setting without the bit draw and prewarm as 0.33.0.
 
-Coming in 0.35.0 (`feature/0.35.0-fade-temporal`, not released; shaders 154, the sixteen fade files changed, the other
-138 byte for byte): RFC 0028 phase 2, the height fade's temporal pattern for v2's "Above kaiju"
-(`btbh_gpu_window_scene_set_height_fade_pattern`, `TEMPORAL`: interleaved gradient noise turned each frame while FSR 3
-or the phone TAAU runs, the stable pattern on every other frame; `BTBH_GPU_SCENE_HEIGHT_FADE=stable` beside
-`=temporal`). A window that never calls it draws as 0.34.0.
+Coming in 0.35.0 (`release/0.35.0`, not released; shaders 154, the sixteen fade files changed, the other 138 byte for
+byte): RFC 0028 phase 2, the height fade's temporal pattern for v2's see-through behind buildings (Ghost and Above;
+`btbh_gpu_window_scene_set_height_fade_pattern`, `TEMPORAL`: interleaved gradient noise turned each frame while FSR 3 or
+the phone TAAU runs, the stable pattern on every other frame, and so always on Metal, which has neither;
+`BTBH_GPU_SCENE_HEIGHT_FADE=stable` beside `=temporal`). A window that never calls it draws as 0.34.0.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
