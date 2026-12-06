@@ -1484,8 +1484,10 @@ typedef struct BTBHVolumeChurnRead {
 /* ---- The lamps' share per field and a clearing's share (RFC 0030, since 0.33.0:
    btbh_gpu_window_scene_set_volume_lights, BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE) ---- */
 
-/* The largest share the setter takes: a half float's largest (the grid's texels are halves). A larger finite share
-   could overflow the scattering to infinity, and infinity times a froxel no lamp reaches (0) is NaN (review 1). */
+/* The largest share the setter takes: a half float's largest (the grid's texels are halves; review 1). It keeps the
+   share finite for any real density: a larger finite one, FLT_MAX, overflows the scattering to infinity, and infinity
+   times a froxel no lamp reaches (0) is NaN. It doesn't bound the product: an absurd density (a field's sigma * albedo
+   past about 1e33) can still overflow at 65504, as a huge local_light_scale already could (the delta review). */
 #define BTBH_VOLUME_SHARE_MAX 65504.0f
 
 /* The light shares' setter's checks: true, or false with `message` naming the word. */
@@ -1524,8 +1526,8 @@ static inline float btbh_volume_clear_share(const BTBHGPUSceneVolume *volume) {
 
 /* Whether a frame at `quality` runs the froxel pass's shares variants: from QUALITY_LOW up (QUALITY_ANALYTIC draws no
    lamps and no clearings), a share other than 1 (btbh_volume_field_share) for a field with a density, lit and taking
-   local lights, or a CLEARS_SHARE clearing drawn (btbh_volume_counts) with a density below 1. Every other frame runs
-   the passes it ran before. */
+   local lights, or a CLEARS_SHARE clearing counted (btbh_volume_counts: a density above 0; even if culled, outside
+   every view's grid) with a density below 1. Every other frame runs the passes it ran before. */
 static inline bool btbh_volume_shares_runs(const BTBHGPUSceneVolumes *volumes, const BTBHGPUSceneVolumeLights *lights,
     uint8_t quality) {
     if (quality < (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW) {

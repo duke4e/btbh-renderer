@@ -1175,19 +1175,32 @@ static void check_slabs(BTBHGPUDevice *device, bool fallback) {
     assert(reference.pixels > 150000u && reference.outliers <= reference.compared / 1000u);
     assert(packed_as_twin == 2u && twin_px[0] == 0u && twin_px[1] == 0u);
     assert(haze_px[0] == 0u && haze_px[1] == 0u && lit_moved[0] > 50000u);
-    /* A setting of ALONG_VIEW fields only (the twin) with the bit: the frame and the analytic block without it, to the
-       byte (the bit packs no ALONG_VIEW field anew; review 1). */
+    /* A setting of ALONG_VIEW fields only (the twin, each read 1 above its middle: where the slabs' packing writes
+       the middle, a packing that took ALONG_VIEW fields would show; the delta review) with the bit: the frame and the
+       analytic block without it, to the byte (the bit packs no ALONG_VIEW field anew; review 1). */
     BTBHGPUSceneVolumes along = twin;
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        along.fields[index].anchor_height = (along.fields[index].bottom + along.fields[index].top) * 0.5f + 1.0f;
+    }
+    Picture along_plain = draw(&smoke, &along, NULL, NULL);
+    const BTBHVolumeAnalyticUniforms along_plain_block = *analytic_block(&smoke);
+    bool along_moved = true;
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        along_moved = along_moved && along_plain_block.fields[index].misc[1] == along.fields[index].anchor_height &&
+            along_plain_block.fields[index].misc[1] != twin_block.fields[index].misc[1];
+    }
     along.flags = (uint8_t)(along.flags | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS);
     Picture along_picture = draw(&smoke, &along, NULL, NULL);
-    const bool along_block = memcmp(analytic_block(&smoke), &twin_block, sizeof(twin_block)) == 0;
+    const bool along_block = memcmp(analytic_block(&smoke), &along_plain_block, sizeof(along_plain_block)) == 0;
     const uint32_t along_variant = variant(&smoke);
     uint32_t along_px[2] = {0u, 0u};
-    picture_differences(&twin_picture, &along_picture, along_px);
+    picture_differences(&along_plain, &along_picture, along_px);
     picture_free(&along_picture);
-    printf("slabs, %s: ALONG_VIEW fields only with the bit against without it: %u px, %u HDR px, the analytic block "
-           "%s, variant %u\n", name, along_px[0], along_px[1], along_block ? "the same" : "DIFFERS", along_variant);
-    assert(along_px[0] == 0u && along_px[1] == 0u && along_block && along_variant == 0u);
+    picture_free(&along_plain);
+    printf("slabs, %s: ALONG_VIEW fields only, read 1 above their middles (%s), with the bit against without it: %u "
+           "px, %u HDR px, the analytic block %s, variant %u\n", name, along_moved ? "packed so" : "NOT PACKED SO",
+        along_px[0], along_px[1], along_block ? "the same" : "DIFFERS", along_variant);
+    assert(along_moved && along_px[0] == 0u && along_px[1] == 0u && along_block && along_variant == 0u);
     /* The noisy slab churning without an anchor (the churn naming field 0): with the bit the churn variant, every pixel
        against btbh_volume_analytic_churned with the churn (the unchurned reference misses); without it the passes
        without the variant, the haze's frame (review 1). */
@@ -1940,7 +1953,9 @@ static void check_anchored_shares(BTBHGPUDevice *device) {
         unshared.outliers, shared_px[0], far_variant, far_px[0], far_px[1], far_texels);
     assert(plain_variant == 1u && shared_variant == 4u && far_variant == 4u);
     assert(against.outliers <= against.compared / 1000u);
-    assert(unanchored.outliers > 200u && unshared.outliers > 200u && shared_px[0] > 500u);
+    /* The controls miss more than the pass may (the delta review). */
+    assert(unanchored.outliers > against.compared / 1000u && unshared.outliers > against.compared / 1000u);
+    assert(shared_px[0] > 500u);
     assert(far_px[0] == 0u && far_px[1] == 0u && far_texels == 0u);
     picture_free(&plain);
     picture_free(&shared);
@@ -2138,7 +2153,9 @@ static void check_clear_shares(BTBHGPUDevice *device) {
     printf("clearing shares, MEDIUM churned at 0.5 (the churn and shares variant): %u froxels against the reference, "
            "%u outliers (worst %.2f); the whole clearing misses %u\n", churn_check.compared, churn_check.outliers,
         churn_check.worst, churn_control.outliers);
-    assert(churn_check.outliers <= churn_check.compared / 1000u && churn_control.outliers > 200u);
+    /* The control misses more than the pass may (the delta review). */
+    assert(churn_check.outliers <= churn_check.compared / 1000u);
+    assert(churn_control.outliers > churn_check.compared / 1000u);
     set_churn(&smoke, NULL);
     picture_free(&churned_picture);
     grid_free(&churned);
