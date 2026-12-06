@@ -439,6 +439,10 @@ struct BTBHGPUWindow {
        the next call; volume_churn_set false: none (NULL cleared it). */
     BTBHGPUSceneVolumeChurn volume_churn;
     bool volume_churn_set;
+    /* RFC 0030 (since 0.33.0; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volume_lights set (copied), kept until
+       the next call; volume_lights_set false: none (NULL cleared it). */
+    BTBHGPUSceneVolumeLights volume_lights;
+    bool volume_lights_set;
     /* RFC 0018 phase 2 (since 0.32.0; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_distortion_lift set (copied,
        its heightfield borrowed: btbh_gpu_window_volumes_forget_texture clears it), kept until the next call;
        heightfield NULL: none. */
@@ -1091,8 +1095,10 @@ SDL_GPUTexture *btbh_gpu_window_scene_volume_visibility(BTBHGPUWindow *window, u
    window has no runtime. */
 uint32_t btbh_gpu_window_scene_volume_passes(BTBHGPUWindow *window);
 /* RFC 0029 (since 0.32.0), for the smokes: which variant of the froxel or analytic pass the window's last packed frame
-   ran: 0 the pass without one, 1 the anchor variant (0.29.0), 2 the churn variant; 0 where the window has no runtime. An
-   empty frame packs nothing and leaves the last value. */
+   ran: 0 the pass without one, 1 the anchor variant (0.29.0), 2 the churn variant; since 0.33.0 (RFC 0030) 3 the froxel
+   pass's shares variant (production_volume_froxel_shares.comp or its global-cap twin) and 4 its churn and shares
+   variant (production_volume_froxel_anchor_churn_shares.comp or its twin); 0 where the window has no runtime. An empty
+   frame packs nothing and leaves the last value. */
 uint32_t btbh_gpu_window_scene_volume_variant(BTBHGPUWindow *window);
 /* For the smokes: the window's scene colour target (the HDR picture before the post chain; after a frame, the opaque and
    transparent passes' result where neither the SSAO resolve nor the radiance cascades ran) and its format. */

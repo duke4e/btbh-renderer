@@ -449,6 +449,14 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_volume_froxel_anchor_churn.comp|compute"
         "production_volume_froxel_global_cap_anchor_churn.comp|compute"
         "production_volume_analytic_anchor_churn.frag|fragment"
+        # The fog's asks (RFC 0030, since 0.33.0, btbh_gpu_window_scene_set_volume_lights,
+        # BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE): the froxel pass with BTBH_VOLUME_SHARES, alone (a frame without a churn
+        # or an anchor) and on the churn variants (a frame with one), which a frame with a field's share of the lamps
+        # or a clearing's share runs. All four make metallibs.
+        "production_volume_froxel_shares.comp|compute"
+        "production_volume_froxel_global_cap_shares.comp|compute"
+        "production_volume_froxel_anchor_churn_shares.comp|compute"
+        "production_volume_froxel_global_cap_anchor_churn_shares.comp|compute"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -742,6 +750,16 @@ if(BTBH_BUILD_GPU_SPIKE)
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_anchor.hlsli"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_froxel.comp.hlsl"
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_analytic.frag.hlsl"
+            )
+        endif()
+        # RFC 0030 (since 0.33.0): the shares variants are the froxel pass's source with BTBH_VOLUME_SHARES (and the
+        # churn variants' defines), and the anchor's helpers (the patterns above don't match _shares).
+        if(_shader_name MATCHES "^production_volume_froxel_[a-z_]*shares\\.comp$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_anchor.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_froxel.comp.hlsl"
             )
         endif()
         if(_shader_name STREQUAL "production_volume_apply_reactive.frag")
@@ -2090,6 +2108,41 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_volume_churn_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_volume_churn_smoke COMMAND btbh_gpu_volume_churn_smoke)
         set_tests_properties(btbh_gpu_volume_churn_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # The fog's asks, phase 1 (RFC 0030, since 0.33.0: BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS,
+        # btbh_gpu_window_scene_set_volume_lights, BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE): ANALYTIC's slabs (asked and on
+        # the DEVICE fallback) against the smoke's closed form and the reference, their twins to the byte, an IN_VOLUMES
+        # quad; an anchored slab searched on the ground; the lamps' share per field and a clearing's share per froxel
+        # against the reference (LOW, MEDIUM, churned, the global cap), only the field's lamp light changing; the
+        # negative controls to the byte; the refusals; the prewarm; a missing variant; hidden windows.
+        add_executable(btbh_gpu_volume_shares_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volume_shares_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_volume_shares_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_volume_shares_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_volume_shares_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_volume_shares_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_volume_shares_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_volume_shares_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_volume_shares_smoke COMMAND btbh_gpu_volume_shares_smoke)
+        set_tests_properties(btbh_gpu_volume_shares_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # The depth prepass (BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS, RFC 0016, since 0.20.0): a kit city flagged and not,
         # byte for byte through four post chains, the opaque sort, the ground first and last, FSR 3 and FSR 1, two split

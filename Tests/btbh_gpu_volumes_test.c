@@ -11,6 +11,7 @@
 #include "btbh_gpu_volumes.h"
 
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -183,11 +184,13 @@ static void check_refusals(void) {
     REFUSE(v.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT, "quality is unknown");
     REFUSE(v.flags = 0x80u, "flags has an unknown bit");
     /* (0.20.0: bit 4 is BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL; bit 2, the first 0.19.0 build's composite fold,
-       stays refused, and so does every bit from 5 up, alone or with the known ones.) */
+       stays refused, and so does every bit from 6 up (since 0.33.0 bit 5 is ANALYTIC_SLABS), alone or with the known
+       ones.) */
     REFUSE(v.flags = 0x04u, "flags has an unknown bit");
     REFUSE(v.flags = 0x04u | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, "flags has an unknown bit");
-    REFUSE(v.flags = 0x20u, "flags has an unknown bit");
+    REFUSE(v.flags = 0x40u, "flags has an unknown bit");
     REFUSE(v.flags = 0x40u | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, "flags has an unknown bit");
+    REFUSE(v.flags = 0x80u | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS, "flags has an unknown bit");
     REFUSE(v.grid_width = 8u, "grid_width");
     REFUSE(v.grid_width = 300u, "grid_width");
     REFUSE(v.grid_depth = 4u, "grid_depth");
@@ -214,9 +217,16 @@ static void check_refusals(void) {
     REFUSE(v.volume_count = BTBH_GPU_SCENE_MAX_VOLUMES + 1u, "volume_count");
     REFUSE(v.volumes = NULL, "volumes is NULL");
     REFUSE(l[1].shape = BTBH_GPU_SCENE_VOLUME_SHAPE_COUNT, "Volume 1: shape is unknown");
-    /* (Since 0.32.0 0x20 is BTBH_GPU_SCENE_VOLUME_CHURN; 0x40 and 0x80 stay refused.) */
-    REFUSE(l[0].flags = 0x40u, "Volume 0: flags has an unknown bit");
+    /* (Since 0.32.0 0x20 is BTBH_GPU_SCENE_VOLUME_CHURN; since 0.33.0 0x40 is CLEARS_SHARE, with CLEARS only and a
+       density of 1 at most; 0x80 stays refused.) */
+    REFUSE(l[0].flags = 0x40u, "Volume 0: flags has CLEARS_SHARE without CLEARS");
+    REFUSE(l[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE | BTBH_GPU_SCENE_VOLUME_CHURN,
+        "Volume 0: flags has CLEARS_SHARE without CLEARS");
+    REFUSE(l[1].flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE; l[1].density = 1.01f,
+        "Volume 1: density is above 1 with CLEARS_SHARE");
     REFUSE(l[1].flags = 0x80u | BTBH_GPU_SCENE_VOLUME_CHURN, "Volume 1: flags has an unknown bit");
+    REFUSE(l[1].flags = 0x80u | BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE,
+        "Volume 1: flags has an unknown bit");
     REFUSE(l[0].reserved16 = 2u, "Volume 0: reserved is not 0");
     REFUSE(l[0].reserved[1] = 2u, "Volume 0: reserved is not 0");
     REFUSE(l[0].source = 1u, "Volume 0: source is not 0");
@@ -233,6 +243,10 @@ static void check_refusals(void) {
     REFUSE(l[0].axis_z[2] = 0.0f, "Volume 0: its half-axes don't span space");
     REFUSE(l[0].axis_y[0] = 1.0f; l[0].axis_y[1] = 0.0f, "half-axes don't span space");
     REFUSE(l[0].density = 0.0f; l[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS; l[0].axis_x[0] = 0.0f, "span space");
+    /* (Since 0.33.0 also a CLEARS_SHARE clearing at 0, which isn't counted: CLEARS checks its axes whatever its
+       density, review 1.) */
+    REFUSE(l[0].density = 0.0f; l[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
+        l[0].axis_y[1] = 0.0f, "Volume 0: its half-axes don't span space");
     REFUSE(v.fields[0].density = 1.0f, "Volume field 0: top is not above bottom");
     REFUSE(v.fields[1].density = 1.0f; v.fields[1].top = 1.0f; v.fields[1].world_rect[2] = 1.0f, "Volume field 1: world_rect");
     REFUSE(v.fields[0].channel = 4u, "channel is above 3");
@@ -265,6 +279,18 @@ static void check_refusals(void) {
     v.fields[0].density = 0.5f;
     v.fields[0].top = 2.0f;
     v.cascade_scale = 1.0f;
+    assert(btbh_volume_check(&v, message, sizeof(message)));
+    /* (Since 0.33.0: ANALYTIC_SLABS at every quality; CLEARS_SHARE with CLEARS at densities 0 and 1.) */
+    for (uint8_t quality = 0u; quality < (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT; ++quality) {
+        BTBHGPUSceneVolumes slabs = v;
+        slabs.quality = quality;
+        slabs.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL |
+            BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+        assert(btbh_volume_check(&slabs, message, sizeof(message)));
+    }
+    accepted[1].flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE | BTBH_GPU_SCENE_VOLUME_CHURN;
+    assert(btbh_volume_check(&v, message, sizeof(message)));
+    accepted[1].density = 1.0f;
     assert(btbh_volume_check(&v, message, sizeof(message)));
     /* The setter: a NULL window. */
     BTBHGPUSceneReport report;
@@ -2720,7 +2746,306 @@ static void check_slab(void) {
         (double)worst_raised, 100.0 * (double)worst_rate, (double)(world_high / world_low), worst_march);
 }
 
+/* ---- RFC 0030 (0.33.0): the fallback's slabs, the lamps' share per field, a clearing's share ---- */
+
+/* A field's profile along y0 + dy t, t in 0..length, by the midpoint rule (the closed form's check). */
+static double fog_profile_march(const BTBHVolumeFieldUniforms *field, float y0, float dy, float length) {
+    const uint32_t steps = 200000u;
+    double sum = 0.0;
+    for (uint32_t step = 0u; step < steps; ++step) {
+        const double t = ((double)step + 0.5) * (double)length / (double)steps;
+        sum += (double)btbh_volume_profile(field, (float)((double)y0 + (double)dy * t));
+    }
+    return sum * (double)length / (double)steps;
+}
+
+static void check_fog_asks(void) {
+    /* Item 5: a textureless field that isn't ALONG_VIEW packs as one at its middle with the bit, at QUALITY_ANALYTIC
+       (the renderer packs it there only); with ANCHOR_SLAB and an anchor also as ANCHOR_LIFT. */
+    BTBHGPUSceneVolume none[1] = {volume_default()};
+    BTBHGPUSceneVolumes v = volumes_default(none, 0u);
+    v.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
+    BTBHGPUSceneVolumeField *slab = &v.fields[0];
+    slab->bottom = -2.0f;
+    slab->top = 3.0f;
+    slab->top_softness = 1.0f;
+    slab->profile_exponent = 1.0f;
+    slab->density = 0.4f;
+    slab->emission[0] = 0.5f;
+    slab->anchor_height = 7.0f;
+    slab->noise_strength = 0.3f;
+    slab->flags = BTBH_GPU_SCENE_VOLUME_FIELD_BY_HEIGHT | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB |
+        BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT;
+    BTBHGPUSceneVolumeField *textured = &v.fields[1];
+    textured->texture = (BTBHGPUTexture *)(uintptr_t)64u;
+    textured->world_rect[0] = -5.0f;
+    textured->world_rect[1] = -5.0f;
+    textured->world_rect[2] = 5.0f;
+    textured->world_rect[3] = 5.0f;
+    textured->top = 1.0f;
+    textured->density = 0.3f;
+    char message[256];
+    assert(btbh_volume_check(&v, message, sizeof(message)));
+    BTBHVolumeFieldUniforms before[2];
+    BTBHVolumeFieldUniforms after[2];
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        btbh_volume_pack_field(&v.fields[index], &before[index]);
+        after[index] = before[index];
+        btbh_volume_pack_analytic_slab(&v, index, true, &after[index]);
+        assert(memcmp(&before[index], &after[index], sizeof(after[index])) == 0);
+    }
+    const uint8_t analytic = BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
+    const uint8_t low = BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+    assert(!btbh_volume_media_show(&v, analytic) && btbh_volume_media_show(&v, low));
+    assert(!btbh_volume_churn_runs(&v, NULL, true, analytic) && btbh_volume_churn_runs(&v, NULL, true, low));
+    v.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
+    assert(btbh_volume_field_analytic(&v, slab) && !btbh_volume_field_analytic(&v, textured));
+    assert(btbh_volume_media_show(&v, analytic) && btbh_volume_media_show(&v, low));
+    assert(btbh_volume_churn_runs(&v, NULL, true, analytic) && !btbh_volume_churn_runs(&v, NULL, false, analytic));
+    /* (A churning slab without an anchor, the churn naming it and a noise_strength: at QUALITY_ANALYTIC the churn
+       variant runs with the bit and not without it; from QUALITY_LOW up with it or without, review 1.) */
+    BTBHGPUSceneVolumeChurn churn;
+    memset(&churn, 0, sizeof(churn));
+    churn.phase = 0.3f;
+    churn.fields = 1u;
+    assert(slab->noise_strength > 0.0f && btbh_volume_field_churns(slab, 0u, &churn));
+    BTBHGPUSceneVolumes unflagged = v;
+    unflagged.flags &= (uint8_t)~BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
+    assert(btbh_volume_churn_runs(&v, &churn, false, analytic) &&
+        !btbh_volume_churn_runs(&unflagged, &churn, false, analytic));
+    assert(btbh_volume_churn_runs(&v, &churn, false, low) && btbh_volume_churn_runs(&unflagged, &churn, false, low));
+    churn.fields = 2u;
+    assert(!btbh_volume_churn_runs(&v, &churn, false, analytic));
+    const uint32_t lifted = (uint32_t)slab->flags | BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW |
+        BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+    for (uint32_t anchor = 0u; anchor < 2u; ++anchor) {
+        after[0] = before[0];
+        btbh_volume_pack_analytic_slab(&v, 0u, anchor == 1u, &after[0]);
+        assert(after[0].misc[1] == 0.5f);
+        assert(after[0].info[1] ==
+            (anchor == 1u ? lifted : (lifted & ~(uint32_t)BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT)));
+        /* (The block is the twin's: the same field with ALONG_VIEW (and ANCHOR_LIFT) and anchor_height its middle.) */
+        BTBHGPUSceneVolumeField twin = *slab;
+        twin.flags = (uint8_t)(anchor == 1u ? lifted : (uint32_t)twin.flags | BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW);
+        twin.anchor_height = 0.5f;
+        BTBHVolumeFieldUniforms twin_block;
+        btbh_volume_pack_field(&twin, &twin_block);
+        assert(memcmp(&twin_block, &after[0], sizeof(twin_block)) == 0);
+        after[1] = before[1];
+        btbh_volume_pack_analytic_slab(&v, 1u, anchor == 1u, &after[1]);
+        assert(memcmp(&before[1], &after[1], sizeof(after[1])) == 0);
+    }
+    /* (An ALONG_VIEW field keeps its block, its own anchor_height.) */
+    BTBHGPUSceneVolumes along = v;
+    along.fields[0].flags |= BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    BTBHVolumeFieldUniforms along_block;
+    btbh_volume_pack_field(&along.fields[0], &along_block);
+    BTBHVolumeFieldUniforms along_after = along_block;
+    btbh_volume_pack_analytic_slab(&along, 0u, true, &along_after);
+    assert(memcmp(&along_block, &along_after, sizeof(along_block)) == 0 && along_after.misc[1] == 7.0f);
+    /* The closed form for the slab everywhere (BY_HEIGHT, a top-heavy profile and a soft top, unlit) against a march
+       of the profile along the ray, the noise held (none). */
+    BTBHVolumeAnalyticUniforms u;
+    memset(&u, 0, sizeof(u));
+    float view_projection[16];
+    float eye[3];
+    camera(view_projection, eye);
+    invert(view_projection, u.inverse_view_projection);
+    memcpy(u.camera_position, eye, sizeof(eye));
+    u.camera_position[3] = 1.0f;
+    u.depth[0] = 0.5f;
+    u.depth[1] = 40.0f;
+    v.fields[0].noise_strength = 0.0f;
+    btbh_volume_pack_field(&v.fields[0], &u.fields[0]);
+    btbh_volume_pack_analytic_slab(&v, 0u, false, &u.fields[0]);
+    double worst = 0.0;
+    uint32_t points = 0u;
+    for (int row = 0; row < 7; ++row) {
+        for (int column = 0; column < 9; ++column) {
+            const float point[3] = {
+                -8.0f + 2.0f * (float)column, -3.0f + 0.25f * (float)row, -18.0f + 2.0f * (float)row,
+            };
+            const float z = btbh_volume_view_depth(view_projection, point);
+            float out[4];
+            btbh_volume_analytic(&u, point, z, NULL, NULL, out);
+            float d[3] = {point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]};
+            const float distance = sqrtf(btbh_volume_dot3(d, d));
+            d[0] /= distance;
+            d[1] /= distance;
+            d[2] /= distance;
+            const float per_depth = distance / z;
+            const float length = ((z < u.depth[1] ? z : u.depth[1]) - u.depth[0]) * per_depth;
+            const float y0 = eye[1] + d[1] * u.depth[0] * per_depth;
+            const double expected = (double)slab->density * fog_profile_march(&u.fields[0], y0, d[1], length) *
+                fabs((double)d[1]);
+            const double got = -log((double)out[3]);
+            worst = fmax(worst, fabs(got - expected) / (expected + 1.0e-3));
+            points += 1u;
+        }
+    }
+    assert(worst < 1.0e-4);
+    /* Item 3: the setter's checks, the share's resolution, when the variants run, the reference. */
+    BTBHGPUSceneVolumeLights lights;
+    memset(&lights, 0, sizeof(lights));
+    assert(btbh_volume_lights_check(&lights, message, sizeof(message)));
+    /* (Since review 1 also a share above 65504, a half float's largest: a finite FLT_MAX overflowed the scattering.) */
+    const float bad[6] = {NAN, INFINITY, -INFINITY, -0.5f, nextafterf(65504.0f, INFINITY), FLT_MAX};
+    static const char *const bad_names[6] = {"is not finite", "is not finite", "is not finite", "is below 0",
+        "is above 65504", "is above 65504"};
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        for (uint32_t which = 0u; which < 6u; ++which) {
+            BTBHGPUSceneVolumeLights wrong = lights;
+            wrong.field_local_light_scale[index] = bad[which];
+            assert(!btbh_volume_lights_check(&wrong, message, sizeof(message)));
+            assert(strstr(message, bad_names[which]) != NULL);
+            assert(strstr(message, index == 0u ? "[0]" : "[1]") != NULL);
+        }
+        BTBHGPUSceneVolumeLights largest = lights;
+        largest.field_local_light_scale[index] = 65504.0f;
+        assert(btbh_volume_lights_check(&largest, message, sizeof(message)));
+    }
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        BTBHGPUSceneVolumeLights wrong = lights;
+        wrong.reserved[index] = 1u;
+        assert(!btbh_volume_lights_check(&wrong, message, sizeof(message)) && strstr(message, "reserved") != NULL);
+    }
+    lights.field_local_light_scale[1] = 2.5f;
+    assert(btbh_volume_field_share(NULL, 0u) == 1.0f && btbh_volume_field_share(&lights, 0u) == 1.0f &&
+        btbh_volume_field_share(&lights, 1u) == 2.5f);
+    BTBHGPUSceneVolumes lit = volumes_default(none, 0u);
+    lit.fields[1].top = 2.0f;
+    lit.fields[1].density = 0.5f;
+    lit.fields[1].albedo[0] = 0.8f;
+    lit.fields[1].albedo[1] = 0.8f;
+    lit.fields[1].albedo[2] = 0.8f;
+    assert(btbh_volume_shares_runs(&lit, &lights, low));
+    assert(!btbh_volume_shares_runs(&lit, &lights, analytic) && !btbh_volume_shares_runs(&lit, NULL, low));
+    BTBHGPUSceneVolumeLights ones = lights;
+    ones.field_local_light_scale[1] = 1.0f;
+    assert(!btbh_volume_shares_runs(&lit, &ones, low));
+    BTBHGPUSceneVolumes dark = lit;
+    dark.fields[1].flags = BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS;
+    assert(!btbh_volume_shares_runs(&dark, &lights, low));
+    dark.fields[1].flags = BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT;
+    assert(!btbh_volume_shares_runs(&dark, &lights, low));
+    dark = lit;
+    dark.fields[1].density = 0.0f;
+    assert(!btbh_volume_shares_runs(&dark, &lights, low));
+    /* (The reference: field 1 alone at share 3 under local_light_scale 1 against share 1 under 3; a field with
+       NO_LOCAL_LIGHTS takes none whatever its share.) */
+    BTBHVolumeFroxelUniforms f;
+    memset(&f, 0, sizeof(f));
+    memcpy(f.camera_position, eye, sizeof(eye));
+    btbh_volume_pack_field(&lit.fields[1], &f.fields[1]);
+    /* (A field packs its share slot, misc[3], as 0: only a frame that runs the shares variants writes it.) */
+    assert(f.fields[1].misc[3] == 0.0f);
+    f.sky[0] = 0.3f;
+    f.sky[1] = 0.3f;
+    f.sky[2] = 0.4f;
+    f.scales[0] = 1.0f;
+    f.lamp_controls[0] = 1.0f;
+    f.lamp_controls[1] = 0.5f;
+    const float lamp[8] = {0.5f, 1.0f, -1.0f, 6.0f, 1.0f, 0.8f, 0.6f, 4.0f};
+    memcpy(f.lamp_position_reach[0], lamp, 4u * sizeof(float));
+    memcpy(f.lamp_color_energy[0], &lamp[4], 4u * sizeof(float));
+    f.point_controls[0] = 1.0f;
+    const float point_light[8] = {-1.0f, 1.5f, 0.0f, 5.0f, 0.3f, 0.5f, 1.0f, 2.0f};
+    memcpy(f.point_lights[0], point_light, 4u * sizeof(float));
+    memcpy(f.point_lights[1], &point_light[4], 4u * sizeof(float));
+    f.scales[2] = 1.5f;
+    const float p[3] = {0.0f, 1.0f, 0.0f};
+    const float view[3] = {0.0f, 0.70710678f, 0.70710678f};
+    float lit_share[3];
+    float lit_scale[3];
+    float lit_plain[3];
+    BTBHVolumeMedium medium;
+    f.fields[1].misc[3] = 3.0f;
+    f.scales[1] = 1.0f;
+    btbh_volume_medium_at_shared(&f, NULL, 0u, 0u, 0u, p, NULL, NULL, NULL, true, &medium);
+    btbh_volume_lit(&f, &medium, p, view, 1.0f, lit_share);
+    f.fields[1].misc[3] = 1.0f;
+    f.scales[1] = 3.0f;
+    btbh_volume_medium_at_shared(&f, NULL, 0u, 0u, 0u, p, NULL, NULL, NULL, true, &medium);
+    btbh_volume_lit(&f, &medium, p, view, 1.0f, lit_scale);
+    f.scales[1] = 1.0f;
+    btbh_volume_medium_at(&f, NULL, 0u, 0u, 0u, p, NULL, NULL, &medium);
+    btbh_volume_lit(&f, &medium, p, view, 1.0f, lit_plain);
+    for (int channel = 0; channel < 3; ++channel) {
+        assert(fabsf(lit_share[channel] - lit_scale[channel]) <= 1.0e-6f * fabsf(lit_scale[channel]));
+        assert(lit_share[channel] > 1.2f * lit_plain[channel]);
+    }
+    f.fields[1].info[1] = BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS;
+    float dark_share[3];
+    float dark_plain[3];
+    f.fields[1].misc[3] = 3.0f;
+    btbh_volume_medium_at_shared(&f, NULL, 0u, 0u, 0u, p, NULL, NULL, NULL, true, &medium);
+    btbh_volume_lit(&f, &medium, p, view, 1.0f, dark_share);
+    btbh_volume_medium_at(&f, NULL, 0u, 0u, 0u, p, NULL, NULL, &medium);
+    btbh_volume_lit(&f, &medium, p, view, 1.0f, dark_plain);
+    assert(memcmp(dark_share, dark_plain, sizeof(dark_plain)) == 0);
+    /* Item 2: a clearing's share counts above 0; a frame with one below 1 runs the variants; it thins by 1 - s w, 1
+       as CLEARS to the bit. */
+    BTBHGPUSceneVolume clearing = volume_default();
+    clearing.shape = BTBH_GPU_SCENE_VOLUME_BOX;
+    clearing.axis_x[0] = 4.0f;
+    clearing.axis_y[1] = 4.0f;
+    clearing.axis_z[2] = 4.0f;
+    clearing.flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
+    clearing.density = 0.0f;
+    assert(!btbh_volume_counts(&clearing) && !btbh_volume_shows(&clearing));
+    clearing.density = 0.5f;
+    assert(btbh_volume_counts(&clearing) && !btbh_volume_shows(&clearing) &&
+        btbh_volume_clear_share(&clearing) == 0.5f);
+    BTBHGPUSceneVolumes cleared = volumes_default(&clearing, 1u);
+    assert(btbh_volume_shares_runs(&cleared, NULL, low) && !btbh_volume_shares_runs(&cleared, NULL, analytic));
+    clearing.density = 1.0f;
+    assert(!btbh_volume_shares_runs(&cleared, NULL, low));
+    clearing.flags = BTBH_GPU_SCENE_VOLUME_CLEARS;
+    clearing.density = 0.5f;
+    assert(!btbh_volume_shares_runs(&cleared, NULL, low) && btbh_volume_clear_share(&clearing) == 1.0f);
+    memset(&f, 0, sizeof(f));
+    f.global_albedo_density[3] = 0.8f;
+    f.grid[3] = 1u;
+    f.controls[1] = 2u;
+    /* (At a point on the clearing's soft edge, its noise on: w within 0..1.) */
+    clearing.edge_softness = 0.5f;
+    clearing.noise_strength = 0.3f;
+    clearing.noise_frequency = 1.0f;
+    const float edge_point[3] = {3.0f, 1.0f, 0.5f};
+    static const float shares[4] = {0.0f, 0.25f, 0.5f, 1.0f};
+    BTBHVolumeRecord record;
+    BTBHVolumeMedium whole;
+    clearing.flags = BTBH_GPU_SCENE_VOLUME_CLEARS;
+    btbh_volume_pack_record(&clearing, &record);
+    record.info[3] = btbh_volume_box_pack(1u, 1u, 1u);
+    btbh_volume_medium_at(&f, &record, 0u, 0u, 0u, edge_point, NULL, NULL, &whole);
+    const float w = 1.0f - whole.extinction / 0.8f;
+    assert(w > 0.1f && w < 0.9f);
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        clearing.flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
+        clearing.density = shares[index];
+        btbh_volume_pack_record(&clearing, &record);
+        record.center_density[3] = btbh_volume_clear_share(&clearing);
+        record.info[3] = btbh_volume_box_pack(1u, 1u, 1u);
+        btbh_volume_medium_at_shared(&f, &record, 0u, 0u, 0u, edge_point, NULL, NULL, NULL, true, &medium);
+        assert(fabsf(medium.extinction - 0.8f * (1.0f - shares[index] * w)) <= 1.0e-6f);
+    }
+    assert(memcmp(&medium, &whole, sizeof(whole)) == 0);
+    /* (Without the read's shares a clearing's density isn't read: the record of a half clearing thins whole.) */
+    btbh_volume_medium_at(&f, &record, 0u, 0u, 0u, edge_point, NULL, NULL, &medium);
+    record.center_density[3] = 0.5f;
+    BTBHVolumeMedium unread;
+    btbh_volume_medium_at(&f, &record, 0u, 0u, 0u, edge_point, NULL, NULL, &unread);
+    assert(memcmp(&medium, &whole, sizeof(whole)) == 0 && memcmp(&unread, &whole, sizeof(whole)) == 0);
+    printf("fog asks (RFC 0030): a slab packs as ALONG_VIEW at its middle with the bit at ANALYTIC (ANCHOR_LIFT with "
+           "ANCHOR_SLAB and an anchor), the twin's block; a churning slab runs the churn variant at ANALYTIC with the "
+           "bit only; its closed form within %.1e of a march over %u rays; the lights' refusals (above 65504 too); a "
+           "share of 3 under scale 1 as scale 3; NO_LOCAL_LIGHTS ignores it; a clearing's share thins by 1 - s w, 1 "
+           "as CLEARS to the bit\n", worst, points);
+}
+
 int main(void) {
+    check_fog_asks();
     check_churn();
     check_slab();
     check_anchor();
