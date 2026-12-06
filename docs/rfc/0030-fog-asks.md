@@ -6,6 +6,8 @@
   plan to turn them on). v2's order, relayed by its coordinator on 2026-12-06: item 5 (correctness first), item 1 (the
   biggest look), item 3, item 2. v2 asked that items 5 and 3, and 2 if it fits, ship first if item 1 is much bigger. It
   is ("Phasing"), and item 2 fits without a layout break. v2 then put item 5 last of phase 1, kept as a fallback.
+  **Phase 1b** (0.34.0, on `feature/0.34.0-prewarm-shares` from `release/0.33.0` at `1a8a2098a`): a prewarm flag that
+  makes the setting's shares twin too ("Phase 1b: prewarming the shares twin", at the end).
 - **Requested by:** Be The Bullet Hell v2, its `docs/volumes.md` "For the renderer" (293-313), items 1, 2, 3 and 5,
   written for its ground fog (2026-11-30). Item 4, a field over the terrain, was RFC 0029's (0.32.0). The numbers
   below are v2's.
@@ -790,3 +792,73 @@ Built on `feature/0.33.0-fog-asks` with every default. Where the build differs f
     a share at `MEDIUM` (the churn shares variant without a churn, against the reference with the anchor), a churning
     slab at `ANALYTIC` without an anchor (the churn variant with the bit, not without), and `CLEARS` clearings alone
     in the shares variant (the base pass's frame).
+
+## Phase 1b: prewarming the shares twin (0.34.0)
+
+Asked for by Be The Bullet Hell v2 after 0.33.0, through its coordinator: a prewarm flag that also makes the setting's
+shares twin, so that one prewarm of the ordinary setting makes every froxel variant its frames can run, with the shares
+or without. Its use is the day ground fog's stages, where a wake's `CLEARS_SHARE` clearing runs the shares variant on
+the frames it fades (k between 0 and 1) and not on the others. Until now a host prewarmed two settings by hand (0.33.0's
+ADOPT, step 5).
+
+### The API
+
+```c
+/* BTBHGPUSceneVolumes.flags, after BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS: */
+    BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES = 1u << 6
+    /* (Bit 7: refused.) */
+#define BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES 1
+```
+
+- **What it makes:** a prewarm (`btbh_gpu_window_scene_prewarm`, `_prewarm_views`) with the volumes set makes, beside
+  the froxel variant the setting runs as set, the one it runs the other way round with the shares. The churn, the
+  anchor and the cap are the setting's; only the shares change from frame to frame. So the twin is:
+
+  | The setting runs | The twin |
+  | --- | --- |
+  | the base pass (`_global_cap`) | `production_volume_froxel_shares.comp` (`_global_cap_shares`) |
+  | the anchor or the churn variant | `production_volume_froxel_anchor_churn_shares.comp` (`_global_cap_anchor_churn_shares`) |
+  | a shares variant (a share or a clearing's share set) | the pass it runs without them: the base, anchor or churn variant |
+
+  Both ways round, so a prewarm that happens while a wake fades (the shares running) still covers the frames after it.
+  It is one compute pipeline at most, once a window; `prewarm_created_count` counts it.
+- **Where shares can't run, it makes nothing:** at `QUALITY_ANALYTIC`, asked or on the `DEVICE` fallback, the grid
+  doesn't run and neither does the twin. The bit is taken at every quality, not refused: the fallback is the device's,
+  found at the frame, after the host set the setting, so a refusal would refuse the whole setting on such a device (or
+  make every host test for it first). `ANALYTIC_SLABS` and `PREWARM_IN_VOLUMES` are taken at every quality too.
+- **A missing file:** the twin's file is needed beside the post fragment shader, as a frame that runs it needs it. A
+  prewarm that can't load it fails with `BTBH_GPU_INVALID_ARGUMENT`, naming it (what it made before stays).
+- **Presents ignore it.** No frame changes and no shader changes. Without the bit a prewarm makes what 0.33.0's made.
+- **Where it lives** (the volumes flags' bit 6; bit 7 and bit 2, the first 0.19.0 build's removed fold, stay free, and
+  `BTBHGPUSceneVolumes` has no reserved word):
+  - **(a) A volumes flag: chosen.** The twin belongs to the setting (its churn, anchor and cap), and the volumes' only
+    prewarm option already lives there (`PREWARM_IN_VOLUMES`, 0.19.1). v2 sets it where it sets that one, on every
+    setting (`gpu.rs` `Gpu::set_volumes`).
+  - **(b) The post's `prewarm_flags` (bit 3),** where 0.21.0's and 0.31.0's `_BOTH_VARIANTS` twins of batches live. It
+    would spare the volumes byte (two bits left after this one), but every prewarm call would have to carry a volume
+    option, and a host that sets the volumes in one place and prewarms in another would keep them in step by hand.
+  - **(c) Always (no bit):** every host with volumes (CHIMERA too) would make a pipeline more at every prewarm, and
+    0.33.0's prewarm wouldn't be kept for a host that doesn't ask.
+
+### As built
+
+- `btbh_gpu_scene.c`: a frame setup field, `prewarm_volume_shares`, set by the prewarm (false in a present), as
+  `prewarm_height_fade_both_variants` is. `btbh_gpu_scene_ensure_volumes` makes the frame's froxel variant first, as
+  before, then with the field the twin (the same choice with the shares flipped). `btbh_volume_check` takes bit 6.
+- **Tests** (`btbh_gpu_volume_shares_smoke`, Vulkan, RTX 3070 Ti): five settings (plain at `LOW` with a clearing's
+  share; at `MEDIUM` the global cap with a field's share, churned with a clearing's share, anchored with a clearing's
+  share, an anchored field's share), each way round, a window with the bit against one without:
+  - with the bit the other state's frames (one view, two) make 0 things; without it 1, naming the twin's file;
+  - the bit's prewarms make exactly one object more (58 against 57);
+  - every frame is the frame without the bit to the byte: 0 px, 0 HDR px, 0 grid texels, the froxel block equal;
+    the two states' frames differ (427 to 10,387 px), so the comparison sees the shares.
+
+  At `ANALYTIC` asked and on the `DEVICE` fallback the bit makes nothing: 41 objects with it and without, the frames
+  with the shares make 0 either way, 0 px; the same setting at `LOW` makes one more (58 against 57; the control).
+  Without a shares variant's file the ordinary setting's prewarm with the bit fails naming it; without the bit, or at
+  `ANALYTIC` (asked, the fallback), it succeeds. The volumes test: bit 6 taken at every quality, alone and with
+  every other known bit; bit 7 refused alone and with bits 4, 5 and 6.
+- **For v2:** set `BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES` on every setting, beside `PREWARM_IN_VOLUMES`, under
+  `BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES`. 0.33.0's step 5 goes: v2's second prewarm with the other setting
+  (`present.rs`, under `VolumeFeed::warms_both`, with `apply_other`, at BTBH `0f4f86d0a`). A renderer before 0.34.0
+  refuses the bit, the whole setting with it.

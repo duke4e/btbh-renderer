@@ -34,6 +34,14 @@ _Static_assert(BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY == 4, "the empty frame's fal
 #error "BTBH_GPU_SCENE_HAS_VOLUME_GLOBAL_CAP"
 #endif
 _Static_assert(BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL == 16, "the global medium's own cap (0.20.0)");
+#if !defined(BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES)
+#error "BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES"
+#endif
+_Static_assert(BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES == 64, "the shares twin's prewarm (0.34.0, RFC 0030 phase 1b)");
+_Static_assert((BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES & (BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL |
+    BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT | BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES |
+    BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS)) == 0,
+    "PREWARM_SHARES shares no bit with the other volumes flags");
 
 _Static_assert(sizeof(BTBHGPUSceneVolume) == 128u, "BTBHGPUSceneVolume is 128 bytes");
 _Static_assert(offsetof(BTBHGPUSceneVolume, center) == 0u, "center");
@@ -184,13 +192,13 @@ static void check_refusals(void) {
     REFUSE(v.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT, "quality is unknown");
     REFUSE(v.flags = 0x80u, "flags has an unknown bit");
     /* (0.20.0: bit 4 is BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL; bit 2, the first 0.19.0 build's composite fold,
-       stays refused, and so does every bit from 6 up (since 0.33.0 bit 5 is ANALYTIC_SLABS), alone or with the known
-       ones.) */
+       stays refused, and so does bit 7 (since 0.33.0 bit 5 is ANALYTIC_SLABS, since 0.34.0 bit 6 PREWARM_SHARES),
+       alone or with the known ones.) */
     REFUSE(v.flags = 0x04u, "flags has an unknown bit");
     REFUSE(v.flags = 0x04u | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, "flags has an unknown bit");
-    REFUSE(v.flags = 0x40u, "flags has an unknown bit");
-    REFUSE(v.flags = 0x40u | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, "flags has an unknown bit");
+    REFUSE(v.flags = 0x80u | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL, "flags has an unknown bit");
     REFUSE(v.flags = 0x80u | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS, "flags has an unknown bit");
+    REFUSE(v.flags = 0x80u | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES, "flags has an unknown bit");
     REFUSE(v.grid_width = 8u, "grid_width");
     REFUSE(v.grid_width = 300u, "grid_width");
     REFUSE(v.grid_depth = 4u, "grid_depth");
@@ -280,12 +288,17 @@ static void check_refusals(void) {
     v.fields[0].top = 2.0f;
     v.cascade_scale = 1.0f;
     assert(btbh_volume_check(&v, message, sizeof(message)));
-    /* (Since 0.33.0: ANALYTIC_SLABS at every quality; CLEARS_SHARE with CLEARS at densities 0 and 1.) */
+    /* (Since 0.33.0: ANALYTIC_SLABS at every quality; CLEARS_SHARE with CLEARS at densities 0 and 1. Since 0.34.0
+       PREWARM_SHARES at every quality, alone and with every other known bit: bits 0 to 6 but 2.) */
     for (uint8_t quality = 0u; quality < (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT; ++quality) {
         BTBHGPUSceneVolumes slabs = v;
         slabs.quality = quality;
         slabs.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL |
             BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL;
+        assert(btbh_volume_check(&slabs, message, sizeof(message)));
+        slabs.flags = BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES;
+        assert(btbh_volume_check(&slabs, message, sizeof(message)));
+        slabs.flags = 0x7bu;
         assert(btbh_volume_check(&slabs, message, sizeof(message)));
     }
     accepted[1].flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE | BTBH_GPU_SCENE_VOLUME_CHURN;

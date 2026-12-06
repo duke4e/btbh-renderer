@@ -49,6 +49,18 @@
  *   with the global cap, MEDIUM churned, MEDIUM with an anchored field at share 3, ANALYTIC with an anchored slab);
  *   without it the lazy creation log names the variant. A shader directory without a shares variant fails the frame
  *   that needs it, naming it; the frame without the shares draws.
+ * - Prewarming the shares twin (0.34.0, RFC 0030 phase 1b: BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES), on five settings
+ *   (plain at LOW with a clearing's share; at MEDIUM the global cap with a field's share, churned, anchored with a
+ *   clearing's share, an anchored field's share), each way round (the ordinary setting prewarmed, then frames with the
+ *   shares; the shares' setting prewarmed, then frames without), a window with the bit against one without:
+ *   - with the bit the other state's frames (one view, two) make nothing; without it they make its variant, named;
+ *   - the bit's prewarms make exactly one GPU object more;
+ *   - every frame is the frame without the bit to the byte (the output, the HDR picture, the grid, the froxel block);
+ *     the two states' frames differ.
+ *   At ANALYTIC asked and on the DEVICE fallback the bit makes nothing (as many objects, nothing made by the frames
+ *   with the shares, 0 px), where the same setting at LOW makes one more (the control). Without a shares variant's
+ *   file, the ordinary setting's prewarm with the bit fails naming it; without the bit, or at ANALYTIC (asked, the
+ *   fallback), it succeeds.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -77,6 +89,10 @@ _Static_assert(sizeof(BTBHGPUSceneVolumeLights) == 32u, "BTBHGPUSceneVolumeLight
 _Static_assert(offsetof(BTBHGPUSceneVolumeLights, field_local_light_scale) == 0u &&
     offsetof(BTBHGPUSceneVolumeLights, reserved) == 8u, "BTBHGPUSceneVolumeLights's layout");
 _Static_assert(BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS == 32 && BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE == 64, "the new bits");
+#if !defined(BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES)
+#error "BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES"
+#endif
+_Static_assert(BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES == 64, "the shares twin's prewarm, volumes flags bit 6 (0.34.0)");
 _Static_assert(sizeof(BTBHVolumeFieldUniforms) == 112u, "the field block keeps its size (the share rides in misc[3])");
 
 #define SMOKE_SKIP 77
@@ -2229,7 +2245,8 @@ static void check_refusals(BTBHGPUDevice *device) {
         refuse_lights(&smoke, &wrong, needle);
         refused += 1u;
     }
-    /* The new bits: volume bit 6 without CLEARS, with it a density above 1, volume bit 7, volumes bits 6 and 7. */
+    /* The new bits: volume bit 6 without CLEARS, with it a density above 1, volume bit 7, volumes bit 7 (on the
+       setting's NO_TEMPORAL, and with bits 5 and 6: since 0.34.0 bit 6 is PREWARM_SHARES). */
     BTBHGPUSceneVolumes wrong = clear_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true, 0.5f);
     clear_list[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
     refuse_volumes(&smoke, &wrong, "Volume 0: flags has CLEARS_SHARE without CLEARS");
@@ -2246,9 +2263,9 @@ static void check_refusals(BTBHGPUDevice *device) {
     refuse_volumes(&smoke, &wrong, "Volume 1: flags has an unknown bit");
     clear_list[1].flags = BTBH_GPU_SCENE_VOLUME_CLEARS;
     BTBHGPUSceneVolumes flags = wrong;
-    flags.flags |= 0x40u;
+    flags.flags |= 0x80u;
     refuse_volumes(&smoke, &flags, "Volumes: flags has an unknown bit");
-    flags.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | 0x80u;
+    flags.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES | 0x80u;
     refuse_volumes(&smoke, &flags, "Volumes: flags has an unknown bit");
     refused += 6u;
     /* (Each kept the shares and the setting it had: the same frame.) */
@@ -2259,11 +2276,16 @@ static void check_refusals(BTBHGPUDevice *device) {
     assert(kept[0] == 0u && kept[1] == 0u && variant(&smoke) == 3u);
     picture_free(&frame);
     picture_free(&reference);
-    /* Taken: shares of 65504, bit 5 at every quality, CLEARS_SHARE with CHURN and at 0 and 1. */
+    /* Taken: shares of 65504, bit 5 at every quality (since 0.34.0 bit 6 too, alone and with bit 5), CLEARS_SHARE
+       with CHURN and at 0 and 1. */
     const BTBHGPUSceneVolumeLights largest = lights_of(65504.0f, 65504.0f);
     set_lights(&smoke, &largest);
     for (uint8_t quality = 0u; quality < (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT; ++quality) {
         BTBHGPUSceneVolumes right = plain_slab(quality, true);
+        set_volumes(&smoke, &right);
+        right.flags |= BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES;
+        set_volumes(&smoke, &right);
+        right.flags &= (uint8_t)~BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
         set_volumes(&smoke, &right);
     }
     BTBHGPUSceneVolumes right = clear_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, true, 0.0f);
@@ -2277,8 +2299,9 @@ static void check_refusals(BTBHGPUDevice *device) {
     close_window(&smoke);
     printf("refusals: %u (a NULL window, each share NaN, infinite, negative or above 65504, each reserved word; "
            "volume bit 6 without CLEARS, a share above 1, a CLEARS_SHARE clearing at 0 whose half-axes don't span "
-           "space, volume bit 7, volumes bits 6 and 7), the shares and the setting kept (%u px); shares of 65504, "
-           "ANALYTIC_SLABS at every quality, CLEARS_SHARE with CHURN, at 0 and at 1, taken\n", refused, kept[0]);
+           "space, volume bit 7, volumes bit 7 twice, the second with bits 5 and 6), the shares and the setting kept "
+           "(%u px); shares of 65504, ANALYTIC_SLABS and PREWARM_SHARES at every quality, CLEARS_SHARE with CHURN, at "
+           "0 and at 1, taken\n", refused, kept[0]);
     assert(refused == 26u);
 }
 
@@ -2407,6 +2430,339 @@ static void check_prewarm(BTBHGPUDevice *device) {
     }
 }
 
+/* ---- Prewarming the shares twin (0.34.0, RFC 0030 phase 1b: BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES) ---- */
+
+/* Both prewarms, as check_prewarm runs them (one view, then two) with the shader set `set`; the GPU objects they made
+   added in *created. The first failure's result, its report in *report. */
+static BTBHGPUResult prewarm_both(SmokeWindow *smoke, const ShaderSet *set, uint32_t *created,
+    BTBHGPUSceneReport *report) {
+    const BTBHGPUSceneLighting lighting = lighting_plain();
+    const BTBHGPUScenePost post = post_plain();
+    const BTBHGPUSceneGeometryBatch batch = mesh_batch(smoke->ground, 0u);
+    memset(report, 0, sizeof(*report));
+    BTBHGPUResult result = btbh_gpu_window_scene_prewarm(smoke->window, set->paths[0], set->paths[1], set->paths[2],
+        set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
+        set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, &lighting, &post, &batch, 1u, report);
+    *created += report->prewarm_created_count;
+    if (result != BTBH_GPU_OK) {
+        return result;
+    }
+    BTBHGPUSceneView views[2];
+    views_fill(views);
+    memset(report, 0, sizeof(*report));
+    result = btbh_gpu_window_scene_prewarm_views(smoke->window, set->paths[0], set->paths[1], set->paths[2],
+        set->paths[3], set->paths[4], set->paths[5], set->paths[6], set->paths[7], set->paths[8], set->paths[9],
+        set->paths[10], SMOKE_SHADER_FORMAT, WIDTH, HEIGHT, views, 2u, &lighting, &post, &batch, 1u, report);
+    *created += report->prewarm_created_count;
+    return result;
+}
+
+/* The five settings whose froxel variant takes a shares twin, each in the state without the shares (the ordinary
+   frame) and with them: */
+typedef struct TwinCase {
+    const char *name;
+    uint8_t quality;
+    uint32_t variants[2];        /* btbh_gpu_window_scene_volume_variant without the shares, with them */
+    const char *needles[2];      /* the froxel variant's file without the shares, with them */
+} TwinCase;
+
+static const TwinCase twin_cases[5] = {
+    {"plain (LOW, a clearing's share)", BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, {0u, 3u},
+        {"production_volume_froxel.comp", "production_volume_froxel_shares.comp"}},
+    {"the global cap (MEDIUM, a field's share)", BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, {0u, 3u},
+        {"production_volume_froxel_global_cap.comp", "production_volume_froxel_global_cap_shares.comp"}},
+    {"churned (MEDIUM, a clearing's share)", BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, {2u, 4u},
+        {"production_volume_froxel_anchor_churn.comp", "production_volume_froxel_anchor_churn_shares.comp"}},
+    {"anchored (MEDIUM, a clearing's share)", BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, {1u, 4u},
+        {"production_volume_froxel_anchor.comp", "production_volume_froxel_anchor_churn_shares.comp"}},
+    {"an anchored field's share (MEDIUM)", BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, {1u, 4u},
+        {"production_volume_froxel_anchor.comp", "production_volume_froxel_anchor_churn_shares.comp"}},
+};
+
+static BTBHGPUSceneVolume twin_list[2];
+
+/* Case `which`'s setting with the shares (`shared`) or without, with PREWARM_SHARES when `flagged`, and the light
+   shares it takes in *lights (NULL: none). The shares are a clearing's (at 0.5, 1 without: counted either way, so only
+   its share changes) or a lit field's (2 or 3, the call cleared without). The churn, the anchor and the cap are the
+   setting's, the same in both states (set by twin_open). */
+static BTBHGPUSceneVolumes twin_setting(uint32_t which, bool shared, bool flagged,
+    const BTBHGPUSceneVolumeLights **lights) {
+    static BTBHGPUSceneVolumeLights share;
+    BTBHGPUSceneVolumes volumes;
+    *lights = NULL;
+    if (which <= 2u) {
+        volumes = clear_setting(twin_cases[which].quality, true, which == 1u || !shared ? 1.0f : 0.5f);
+        volumes.fields[0].flags = 0u;
+        volumes.fields[0].albedo[0] = 0.7f;
+        volumes.fields[0].albedo[1] = 0.7f;
+        volumes.fields[0].albedo[2] = 0.7f;
+        if (which == 1u) {
+            volumes.flags |= BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+            volumes.maximum_opacity = 0.4f;
+            volumes.global_density = 0.03f;
+            if (shared) {
+                share = lights_of(2.0f, 0.0f);
+                *lights = &share;
+            }
+        }
+        if (which == 2u) {
+            volumes.fields[0].noise_strength = 0.4f;
+        }
+    } else {
+        volumes = anchored_setting();
+        if (which == 3u) {
+            /* (A half clearing over the anchored field, in view: far_clearing's, moved in.) */
+            twin_list[0] = lamp_volume;
+            twin_list[1] = far_clearing();
+            twin_list[1].center[0] = 0.0f;
+            twin_list[1].center[1] = 0.5f;
+            twin_list[1].center[2] = -8.0f;
+            twin_list[1].axis_x[0] = 2.5f;
+            twin_list[1].density = shared ? 0.5f : 1.0f;
+            volumes.volumes = twin_list;
+            volumes.volume_count = 2u;
+        } else if (shared) {
+            share = lights_of(3.0f, 0.0f);
+            *lights = &share;
+        }
+    }
+    if (flagged) {
+        volumes.flags |= BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES;
+    }
+    return volumes;
+}
+
+/* A window for case `which`: lamps on, its churn (case 2) or anchor (3, 4) set; *heightfield the anchor's. */
+static SmokeWindow twin_open(BTBHGPUDevice *device, uint32_t which, BTBHGPUTexture **heightfield) {
+    SmokeWindow smoke = open_window(device, "BTBH volume shares smoke (prewarm, the shares twin)");
+    lamps_on = true;
+    *heightfield = NULL;
+    if (which == 2u) {
+        const BTBHGPUSceneVolumeChurn churn = churn_at(0.3f, 1u);
+        set_churn(&smoke, &churn);
+    }
+    if (which >= 3u) {
+        *heightfield = heightfield_create(smoke.window, &ridge);
+        const BTBHGPUSceneHeightLift anchor = anchor_of(*heightfield);
+        set_anchor(&smoke, &anchor);
+    }
+    return smoke;
+}
+
+static void twin_close(SmokeWindow *smoke, BTBHGPUTexture *heightfield) {
+    set_churn(smoke, NULL);
+    set_lights(smoke, NULL);
+    set_anchor(smoke, NULL);
+    set_volumes(smoke, NULL);
+    if (heightfield != NULL) {
+        btbh_gpu_texture_destroy(heightfield);
+    }
+    lamps_on = false;
+    close_window(smoke);
+}
+
+/* Sets case `which`'s state (shares or not) on the window. */
+static void twin_state(SmokeWindow *smoke, uint32_t which, bool shared, bool flagged) {
+    const BTBHGPUSceneVolumeLights *lights = NULL;
+    const BTBHGPUSceneVolumes volumes = twin_setting(which, shared, flagged, &lights);
+    set_volumes(smoke, &volumes);
+    set_lights(smoke, lights);
+}
+
+/* One window's run: prewarmed in one state (`reverse`: with the shares), then a frame in that state, then frames (one
+   view, two) in the other. */
+typedef struct TwinRun {
+    uint32_t created;            /* the prewarms' prewarm_created_count */
+    uint32_t made[2];            /* the volumes' things the frames made: the prewarmed state's frame, the other's */
+    uint32_t named;              /* of made[1], those naming the other state's froxel variant */
+    uint32_t variants[2];
+    Picture pictures[2];         /* each state's one-view frame */
+    Grid grids[2];
+    BTBHVolumeFroxelUniforms blocks[2];
+} TwinRun;
+
+static TwinRun twin_run(BTBHGPUDevice *device, uint32_t which, bool flagged, bool reverse) {
+    TwinRun run;
+    memset(&run, 0, sizeof(run));
+    BTBHGPUTexture *heightfield = NULL;
+    SmokeWindow smoke = twin_open(device, which, &heightfield);
+    twin_state(&smoke, which, reverse, flagged);
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = prewarm_both(&smoke, &shaders, &run.created, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "prewarm: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    uint32_t named = 0u;
+    (void)volume_entries(smoke.window, "volume", &named, false);
+    for (uint32_t state = 0u; state < 2u; ++state) {
+        const bool shared = state == 0u ? reverse : !reverse;
+        twin_state(&smoke, which, shared, flagged);
+        Shot shot = {&shaders, 0u, 0u};
+        run.pictures[state] = shoot(&smoke, &shot);
+        run.grids[state] = grid_read(&smoke);
+        run.blocks[state] = *froxel_block(&smoke, NULL);
+        run.variants[state] = variant(&smoke);
+        if (state == 1u) {
+            shot.views = 2u;
+            Picture both = shoot(&smoke, &shot);
+            picture_free(&both);
+        }
+        run.made[state] = volume_entries(smoke.window, twin_cases[which].needles[shared ? 1u : 0u], &named,
+            !flagged && state == 1u);
+        if (state == 1u) {
+            run.named = named;
+        }
+    }
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
+    twin_close(&smoke, heightfield);
+    return run;
+}
+
+static void twin_free(TwinRun *run) {
+    for (uint32_t state = 0u; state < 2u; ++state) {
+        picture_free(&run->pictures[state]);
+        grid_free(&run->grids[state]);
+    }
+}
+
+/* For each case and each way round (the ordinary setting prewarmed, then frames with the shares; the shares' setting
+   prewarmed, then frames without), a window with PREWARM_SHARES against one without (0.33.0's prewarm):
+   - with the bit the frames of the other state make nothing; without it they make the other variant, named (the
+     control);
+   - the bit's prewarm makes exactly one GPU object more (the twin's compute pipeline);
+   - every frame is the frame without the bit to the byte (the output, the HDR picture, the grid and the froxel block),
+     and the two states' frames differ (so the comparison sees the shares). */
+static void check_prewarm_shares(BTBHGPUDevice *device) {
+    for (uint32_t which = 0u; which < 5u; ++which) {
+        for (uint32_t way = 0u; way < 2u; ++way) {
+            const bool reverse = way == 1u;
+            TwinRun runs[2];
+            runs[0] = twin_run(device, which, false, reverse);
+            runs[1] = twin_run(device, which, true, reverse);
+            const TwinRun *plain = &runs[0];
+            const TwinRun *flagged = &runs[1];
+            uint32_t px[2][2] = {{0u, 0u}, {0u, 0u}};
+            uint32_t texels[2] = {0u, 0u};
+            bool blocks_equal = true;
+            for (uint32_t state = 0u; state < 2u; ++state) {
+                picture_differences(&plain->pictures[state], &flagged->pictures[state], px[state]);
+                texels[state] = grid_differences(&plain->grids[state], &flagged->grids[state]);
+                blocks_equal = blocks_equal &&
+                    memcmp(&plain->blocks[state], &flagged->blocks[state], sizeof(plain->blocks[state])) == 0;
+            }
+            uint32_t states_px[2] = {0u, 0u};
+            picture_differences(&flagged->pictures[0], &flagged->pictures[1], states_px);
+            const uint32_t states_texels = grid_differences(&flagged->grids[0], &flagged->grids[1]);
+            const uint32_t first = reverse ? 1u : 0u;
+            printf("prewarm with PREWARM_SHARES, %s, %s: variants %u then %u; the prewarms made %u objects with the "
+                   "bit, %u without; the %s frame made %u and %u; the %s frames (one view, two) made %u with the bit, "
+                   "%u without (%u naming %s); against the frames without the bit %u px, %u HDR px, %u texels (%s), "
+                   "%u px, %u HDR px, %u texels (%s), blocks %s; the two states differ by %u px, %u texels\n",
+                twin_cases[which].name, reverse ? "the shares' setting prewarmed" : "the ordinary setting prewarmed",
+                flagged->variants[0], flagged->variants[1], flagged->created, plain->created,
+                reverse ? "shares'" : "ordinary", flagged->made[0], plain->made[0],
+                reverse ? "ordinary" : "shares'", flagged->made[1], plain->made[1], plain->named,
+                twin_cases[which].needles[reverse ? 0u : 1u], px[first][0], px[first][1], texels[first],
+                reverse ? "shares" : "ordinary", px[1u - first][0], px[1u - first][1], texels[1u - first],
+                reverse ? "ordinary" : "shares", blocks_equal ? "equal" : "DIFFER", states_px[0], states_texels);
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                const TwinRun *run = &runs[index];
+                assert(run->variants[0] == twin_cases[which].variants[reverse ? 1u : 0u]);
+                assert(run->variants[1] == twin_cases[which].variants[reverse ? 0u : 1u]);
+                /* (The prewarmed state's own frame makes nothing, with the bit or without.) */
+                assert(run->made[0] == 0u);
+            }
+            assert(flagged->made[1] == 0u);
+            assert(plain->made[1] >= 1u && plain->named >= 1u);
+            assert(flagged->created == plain->created + 1u);
+            assert(px[0][0] == 0u && px[0][1] == 0u && texels[0] == 0u);
+            assert(px[1][0] == 0u && px[1][1] == 0u && texels[1] == 0u);
+            assert(blocks_equal);
+            assert(states_px[0] > 0u && states_texels > 0u);
+            twin_free(&runs[0]);
+            twin_free(&runs[1]);
+        }
+    }
+}
+
+/* Where the shares can't run, the bit makes nothing: at QUALITY_ANALYTIC asked, and on the DEVICE fallback (a setting
+   asking for LOW). Plain's setting with ANALYTIC_SLABS (so the slab draws there): with the bit and without, the
+   prewarms make as many objects, the frames with a clearing's and a field's share make nothing and are the frames
+   without the bit to the byte. The control: the same setting at LOW on a device with storage makes one more with the
+   bit. */
+static void check_prewarm_shares_quiet(BTBHGPUDevice *device) {
+    static const char *const names[3] = {"LOW (the control)", "ANALYTIC asked", "the DEVICE fallback"};
+    for (uint32_t mode = 0u; mode < 3u; ++mode) {
+        if (mode == 2u) {
+            (void)SDL_setenv_unsafe("BTBH_DEBUG_VOLUMES_NO_STORAGE", "1", 1);
+        }
+        const uint8_t quality = mode == 1u ? BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC : BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
+        uint32_t created[2] = {0u, 0u};
+        uint32_t made[2] = {0u, 0u};
+        uint32_t reported[2] = {0u, 0u};
+        Picture pictures[2][2];
+        for (uint32_t flagged = 0u; flagged < 2u; ++flagged) {
+            BTBHGPUTexture *heightfield = NULL;
+            SmokeWindow smoke = twin_open(device, 0u, &heightfield);
+            const BTBHGPUSceneVolumeLights *lights = NULL;
+            BTBHGPUSceneVolumes volumes = twin_setting(0u, false, flagged == 1u, &lights);
+            volumes.quality = quality;
+            volumes.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
+            set_volumes(&smoke, &volumes);
+            btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+            BTBHGPUSceneReport report;
+            assert(prewarm_both(&smoke, &shaders, &created[flagged], &report) == BTBH_GPU_OK);
+            uint32_t named = 0u;
+            (void)volume_entries(smoke.window, "volume", &named, false);
+            Shot shot = {&shaders, 0u, 0u};
+            pictures[flagged][0] = shoot(&smoke, &shot);
+            made[flagged] += volume_entries(smoke.window, "froxel", &named, false);
+            /* The shares: the clearing at 0.5 and field 0 at 2. */
+            clear_list[0].density = 0.5f;
+            set_volumes(&smoke, &volumes);
+            const BTBHGPUSceneVolumeLights share = lights_of(2.0f, 0.0f);
+            set_lights(&smoke, &share);
+            pictures[flagged][1] = shoot(&smoke, &shot);
+            reported[flagged] = report_of(&smoke).quality;
+            shot.views = 2u;
+            Picture both = shoot(&smoke, &shot);
+            picture_free(&both);
+            made[flagged] += volume_entries(smoke.window, "volume", &named, true);
+            /* (The setting runs the shares at the quality it asks for, but on the fallback, and only there.) */
+            assert(variant(&smoke) == (mode == 0u ? 3u : 0u) &&
+                btbh_volume_shares_runs(&volumes, &share, volumes.quality) == (mode != 1u));
+            btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
+            twin_close(&smoke, heightfield);
+        }
+        if (mode == 2u) {
+            (void)SDL_unsetenv_unsafe("BTBH_DEBUG_VOLUMES_NO_STORAGE");
+        }
+        uint32_t px[2][2] = {{0u, 0u}, {0u, 0u}};
+        picture_differences(&pictures[0][0], &pictures[1][0], px[0]);
+        picture_differences(&pictures[0][1], &pictures[1][1], px[1]);
+        printf("prewarm with PREWARM_SHARES, %s: the prewarms made %u objects with the bit, %u without; frames at "
+               "quality %u; the frames with the shares made %u with the bit, %u without; against the frames without "
+               "the bit %u px, %u HDR px (ordinary) and %u px, %u HDR px (the shares)\n", names[mode], created[1],
+            created[0], reported[1], made[1], made[0], px[0][0], px[0][1], px[1][0], px[1][1]);
+        if (mode == 0u) {
+            assert(created[1] == created[0] + 1u && made[1] == 0u && made[0] >= 1u);
+            assert(reported[0] == BTBH_GPU_SCENE_VOLUME_QUALITY_LOW &&
+                reported[1] == BTBH_GPU_SCENE_VOLUME_QUALITY_LOW);
+        } else {
+            assert(created[1] == created[0] && made[1] == 0u && made[0] == 0u);
+            assert(reported[0] == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC &&
+                reported[1] == BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC);
+        }
+        assert(px[0][0] == 0u && px[0][1] == 0u && px[1][0] == 0u && px[1][1] == 0u);
+        for (uint32_t flagged = 0u; flagged < 2u; ++flagged) {
+            picture_free(&pictures[flagged][0]);
+            picture_free(&pictures[flagged][1]);
+        }
+    }
+}
+
 /* ---- A missing variant ---- */
 
 typedef struct ShaderCopy {
@@ -2480,12 +2836,49 @@ static void check_missing(BTBHGPUDevice *device) {
             fprintf(stderr, "missing %s: %d \"%s\"\n", skipped[which], (int)result, report.message);
             assert(false);
         }
+        /* (0.34.0) The ordinary setting (the clearing at 1): its prewarm with PREWARM_SHARES reaches for the twin and
+           fails naming it; without the bit it makes what 0.33.0's made and succeeds; at ANALYTIC with the bit (asked,
+           and on the DEVICE fallback in a window of its own) it reaches for nothing and succeeds. */
+        clear_list[0].density = 1.0f;
+        BTBHGPUSceneVolumes flagged = volumes;
+        flagged.flags |= BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES;
+        set_volumes(&smoke, &flagged);
+        uint32_t created = 0u;
+        const BTBHGPUResult twin = prewarm_both(&smoke, &missing, &created, &report);
+        if (twin != BTBH_GPU_INVALID_ARGUMENT || !smoke_message_names(report.message, sizeof(report.message), path)) {
+            fprintf(stderr, "missing %s, prewarmed with PREWARM_SHARES: %d \"%s\"\n", skipped[which], (int)twin,
+                report.message);
+            assert(false);
+        }
+        set_volumes(&smoke, &volumes);
+        assert(prewarm_both(&smoke, &missing, &created, &report) == BTBH_GPU_OK);
+        BTBHGPUSceneVolumes analytic = flagged;
+        analytic.quality = BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC;
+        analytic.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
+        set_volumes(&smoke, &analytic);
+        assert(prewarm_both(&smoke, &missing, &created, &report) == BTBH_GPU_OK);
         set_churn(&smoke, NULL);
         close_window(&smoke);
+        (void)SDL_setenv_unsafe("BTBH_DEBUG_VOLUMES_NO_STORAGE", "1", 1);
+        SmokeWindow fallback = open_window(device, "BTBH volume shares smoke (missing variant, no storage)");
+        if (which == 1u) {
+            const BTBHGPUSceneVolumeChurn churn = churn_at(0.3f, 0u);
+            set_churn(&fallback, &churn);
+        }
+        /* (It asks for MEDIUM and runs ANALYTIC, where the slab draws.) */
+        BTBHGPUSceneVolumes asked = flagged;
+        asked.flags |= BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
+        set_volumes(&fallback, &asked);
+        assert(prewarm_both(&fallback, &missing, &created, &report) == BTBH_GPU_OK);
+        set_churn(&fallback, NULL);
+        close_window(&fallback);
+        (void)SDL_unsetenv_unsafe("BTBH_DEBUG_VOLUMES_NO_STORAGE");
     }
     printf("missing variant: without production_volume_froxel_shares.comp (MEDIUM) or "
            "production_volume_froxel_anchor_churn_shares.comp (MEDIUM churned) a frame with a half clearing fails "
-           "naming it; the frame with the clearing at 1 draws\n");
+           "naming it; the frame with the clearing at 1 draws. With PREWARM_SHARES the prewarm of the setting with "
+           "the clearing at 1 fails naming it, without the bit it succeeds, and with the bit at ANALYTIC (asked, and "
+           "on the DEVICE fallback) it succeeds\n");
 }
 
 int main(void) {
@@ -2523,6 +2916,8 @@ int main(void) {
     check_clear_shares(device);
     check_refusals(device);
     check_prewarm(device);
+    check_prewarm_shares(device);
+    check_prewarm_shares_quiet(device);
     check_missing(device);
 
     btbh_gpu_device_shutdown(device);

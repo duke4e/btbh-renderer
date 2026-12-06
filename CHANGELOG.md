@@ -6,6 +6,112 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.34.0: one prewarm for the fog's frames with the shares and without (RFC 0030, phase 1b)
+
+On `feature/0.34.0-prewarm-shares` (from `release/0.33.0` at `1a8a2098a`), asked for by Be The Bullet Hell v2 for its
+day ground-fog stages, where a wake's `CLEARS_SHARE` clearing runs the froxel pass's shares variant on the frames it
+fades and not on the others. Until now a host prewarmed the setting without the shares and a "shares twin" by hand
+(0.33.0's ADOPT, step 5; v2's adoption at BTBH `0f4f86d0a` runs a second prewarm with the other setting). Additive and
+opt-in: one volumes flag bit and one `HAS_` macro. No struct grows and no shader changes: the 465 shader outputs are
+`1a8a2098a`'s build's to the byte. A setting without the bit prewarms what 0.33.0 prewarmed, and presents ignore the
+bit, so every frame is 0.33.0's.
+
+#### Added
+
+- **`BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES`** (volumes flags bit 6, 64; taken at every quality; presents ignore it): a
+  prewarm (`btbh_gpu_window_scene_prewarm`, `_prewarm_views`) with the volumes set also makes the froxel pass's variant
+  the setting runs the other way round with the shares (a field's share of the lamps, or a clearing's share):
+  - a setting that runs without them gets its shares variant too: `production_volume_froxel_shares.comp` beside the
+    base pass, `production_volume_froxel_anchor_churn_shares.comp` beside the anchor or the churn variant, their
+    `_global_cap` twins with the global medium's own cap;
+  - a setting that runs them gets the pass it runs without them (the base, anchor or churn variant).
+
+  The churn, the anchor and the cap are the setting's, so prewarm with those the frames will run set, as before; only
+  the shares change from frame to frame. One compute pipeline more at most, once a window (`prewarm_created_count`
+  counts it; 0 where it exists). At `QUALITY_ANALYTIC`, asked or on the `DEVICE` fallback, the shares never run and
+  the bit makes nothing. Its file is needed beside the post fragment shader: a prewarm that can't load it fails with
+  `BTBH_GPU_INVALID_ARGUMENT`, naming it.
+- **`BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES`.**
+- Internal: `BTBHGPUSceneFrameSetup.prewarm_volume_shares`, set by the prewarm as `prewarm_height_fade_both_variants`
+  is; `btbh_gpu_scene_ensure_volumes` makes the frame's froxel variant first, as before, then the twin.
+
+#### Changed
+
+- `btbh_volume_check` takes volumes flags bit 6; bit 7 stays refused. The volumes test's and the shares smoke's
+  refusals of bit 6 moved to bit 7 (alone and with the known bits).
+
+#### Identity
+
+- **Shaders:** no shader source or shader rule changed. This branch's build's 465 outputs (the 154 shaders' SPIR-V, MSL
+  and reflection, and the three assets) are the 0.33.0 candidate's (`1a8a2098a`, its own build tree), byte for byte,
+  and this build's before the change's.
+- **Frames:** presents never read the bit, and a prewarm without it makes what 0.33.0's made (the frame's froxel
+  variant alone, by the same choice). In the smoke, on five settings each way round, every frame after a prewarm with
+  the bit is the frame after a prewarm without it to the byte: 0 px, 0 HDR px, 0 grid texels and the froxel block
+  equal, the frames of the two states differing by 274 to 7,503 texels (so the comparison sees the shares); at
+  `ANALYTIC` asked and on the `DEVICE` fallback, 0 px and 0 HDR px.
+- **On Metal unverified** (the smoke runs there only on the Mac).
+
+#### Cost
+
+One compute pipeline at the prewarm, once a window, for a host that sets the bit (58 objects against 57 in the smoke):
+what the first frame with the shares would have made on screen. Nothing at a frame. Not timed (the lazy creation log's
+`ms` gives it per device).
+
+#### Checks
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 90/90** (no new target: the new checks are in `btbh_gpu_volume_shares_smoke`), **154 shaders** with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`;
+  `swift build` complete. clang 19 (Swift 6.2.3's) with `-Wall -Wextra -Wpedantic -Werror`: the volumes test natively
+  and with `__APPLE__`, the shares smoke natively (with `_CRT_SECURE_NO_WARNINGS`) and `btbh_gpu_scene.c` natively
+  (with `-Wno-language-extension-token`) clean.
+- **`btbh_gpu_volume_shares_smoke`, the shares twin** (`check_prewarm_shares`): five settings (plain at `LOW` with a
+  clearing's share; at `MEDIUM` the global cap with a field's share, churned with a clearing's share, anchored with a
+  clearing's share, an anchored field's share at 3), each way round (the ordinary setting prewarmed, then frames with
+  the shares; the shares' setting prewarmed, then frames without), a window with the bit against one without:
+  - with the bit the other state's frames (one view, then two) make 0 things of the volumes'; without it 1, naming the
+    twin's file (`_shares`, `_global_cap_shares`, `_anchor_churn_shares`; the other way round the base, global-cap,
+    churn and anchor files): the control;
+  - the bit's prewarms make exactly one object more, 58 against 57, in all ten;
+  - the prewarmed state's own frame makes 0 either way; the variants run are the expected ones (0/3, 0/3, 2/4, 1/4,
+    1/4);
+  - the identity above.
+- **Where the shares can't run** (`check_prewarm_shares_quiet`, plain's setting with `ANALYTIC_SLABS`): at `ANALYTIC`
+  asked and on the `DEVICE` fallback (the setting asking for `LOW`, whose shares would run there) the prewarms make 41
+  objects with the bit and without, the frames with a clearing's and a field's share make 0 either way, 0 px and 0 HDR
+  px; the control, the same setting at `LOW`: 58 against 57, and the frames with the shares make 0 with the bit and 1
+  without.
+- **A missing file** (`check_missing`): in a shader directory without `production_volume_froxel_shares.comp` (or
+  `_anchor_churn_shares.comp`, churned), the ordinary setting's prewarm with the bit fails naming it; without the bit
+  it succeeds, and so it does with the bit at `ANALYTIC`, asked and on the `DEVICE` fallback.
+- **Refusals:** the shares smoke's 26 kept (volumes bit 7 on the setting's `NO_TEMPORAL`, and with bits 5 and 6, in
+  place of bit 6); bit 6 taken at every quality, alone and with bit 5. The volumes test: bit 6 at every quality alone and with every other
+  known bit (`0x7b`); bit 7 refused alone and with bits 4, 5 and 6.
+- **Not run on this branch** (they run at release time): the release's 20-run identity check against 0.33.0's images,
+  the Swift suite with the GPU tests (`swift build` only, here) and the bench.
+
+#### ADOPT (Be The Bullet Hell v2)
+
+1. Under `BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES`, set `BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES` on every setting, beside
+   `PREWARM_IN_VOLUMES` (`gpu.rs` `Gpu::set_volumes`). A renderer before 0.34.0 refuses the bit, and the whole
+   setting with it: keep it under the macro.
+2. **It replaces 0.33.0's ADOPT step 5:** the prewarm's second pass under `VolumeFeed::warms_both` (`present.rs`
+   128-143 and `volumes.rs` `apply_other` at BTBH `0f4f86d0a`) goes. The one prewarm in the frame's state makes the
+   other state's froxel variant too, whichever way round: the day frame without a wake makes the shares variant a
+   thinning wake runs, and a frame with a wake thinning makes the pass without it.
+3. Set the churn and the anchor before the prewarm, as since 0.32.0: the twin takes the setting's churn, anchor and
+   cap. The shares part of the prewarm key (`warm().1`) no longer changes what a prewarm makes.
+
+#### Known
+
+- **The twin is the setting's:** a frame that turns a churn or an anchor on that the prewarmed setting didn't have
+  still makes its variants (prewarm with them set, as since 0.32.0).
+- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+
+#### For the Mac (only it can check)
+
+- **`btbh_gpu_volume_shares_smoke` on Metal,** its new checks included (the twin's metallib is loaded by the prewarm).
+
 ### 0.33.0: fog asks, phase 1 (RFC 0030): textureless slabs at ANALYTIC, a lamp share per field, a clearing's strength
 
 On `feature/0.33.0-fog-asks` (from `release/0.32.0` at `cd6c9da6` and RFC 0030's draft, `ccc350ac`), asked for by Be

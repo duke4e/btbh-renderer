@@ -2114,7 +2114,9 @@ if(BTBH_BUILD_GPU_SPIKE)
         # the DEVICE fallback) against the smoke's closed form and the reference, their twins to the byte, an IN_VOLUMES
         # quad; an anchored slab searched on the ground; the lamps' share per field and a clearing's share per froxel
         # against the reference (LOW, MEDIUM, churned, the global cap), only the field's lamp light changing; the
-        # negative controls to the byte; the refusals; the prewarm; a missing variant; hidden windows.
+        # negative controls to the byte; the refusals; the prewarm (since 0.34.0 also
+        # BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES: the shares twin, each way round, and nothing at ANALYTIC); a missing
+        # variant; hidden windows.
         add_executable(btbh_gpu_volume_shares_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_volume_shares_smoke.c"
         )
