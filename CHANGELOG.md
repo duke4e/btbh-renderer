@@ -38,12 +38,14 @@ that uses none of the new things runs the passes it ran, to the byte.
   volumes keep `local_light_scale` alone; a field that takes no local light (`UNLIT`, `NO_LOCAL_LIGHTS`) takes none
   whatever its share. The point lights are still eased under `point_light_ceiling`; the sun, the sky, the emission and
   the mixture's phase don't change. `ANALYTIC` draws no lamps, so the shares change nothing there. Refused, keeping
-  the shares it had: a `NULL` window, a share that isn't finite or is below 0, a reserved word not 0.
+  the shares it had: a `NULL` window, a share that isn't finite, is below 0 or is above 65504 (a half float's
+  largest: a larger one could overflow the scattering), a reserved word not 0.
 - **`BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE`** (volume flags bit 6, 64; with `CLEARS` only): `density`, 0..1, is the share
   the clearing thins: inside its shape the global medium and the fields thin by `1 - density * saturate(w)`. 1 is
-  `CLEARS` alone, to the byte; 0 thins nothing (the volume is skipped and counted in `volumes_culled`), so a clearing
-  fades in place. It combines with `CHURN`, every shape and other clearings (their factors multiply). Refused: the bit
-  without `CLEARS`, and a density above 1 with it. Without the bit a clearing's density is ignored, as before.
+  `CLEARS` alone, to the byte; 0 thins nothing (the volume is skipped and counted in `volumes_culled`; its half-axes
+  are still checked), so a clearing fades in place. It combines with `CHURN`, every shape and other clearings (their
+  factors multiply). Refused: the bit without `CLEARS`, and a density above 1 with it. Without the bit a clearing's
+  density is ignored, as before.
 - **`BTBH_GPU_SCENE_HAS_VOLUME_ANALYTIC_SLABS`**, **`_HAS_VOLUME_LIGHTS`** and **`_HAS_VOLUME_CLEARS_SHARE`.**
 - **Four shaders**, the froxel pass with `BTBH_VOLUME_SHARES 1`:
   `production_volume_froxel_shares.comp` and `production_volume_froxel_global_cap_shares.comp` (the base pass's
@@ -54,11 +56,12 @@ that uses none of the new things runs the passes it ran, to the byte.
   after a field's `volume_medium_add` what it takes beyond a share of 1,
   `scatter_local += sigma * albedo * (misc.w - 1)`.
 - **When they run:** from `LOW` up, when the light call gives a share other than 1 (and 0) to a field with a density
-  that is lit and takes local lights, or the setting has a drawn `CLEARS_SHARE` clearing with a density below 1. The
-  shares-only pair on a frame without a churn or an anchored field, the churn shares pair on one with (the churn's
-  packing: the anchor's block or the 1 x 1 fallback field, the turn `(1, 0)` without a churn). Otherwise a frame runs
-  what 0.32.0 runs. A share of 1 and a clearing at 1 run nothing new, so a host prewarms with the shares it will use
-  set (a share on a lit field, or a clearing below 1).
+  that is lit and takes local lights, or the setting has a `CLEARS_SHARE` clearing with a density above 0 and below 1
+  (counted, even if culled: outside every view's grid, as 0.32.0's churning volume). The shares-only pair on a frame
+  without a churn or an anchored field, the churn shares pair on one with (the churn's packing: the anchor's block or
+  the 1 x 1 fallback field, the turn `(1, 0)` without a churn). Otherwise a frame runs what 0.32.0 runs. A share of 1
+  and a clearing at 1 run nothing new, so a host prewarms with the shares it will use set (a share on a lit field, or
+  a clearing below 1).
 - **The CPU reference** (`btbh_gpu_volumes.h`): `btbh_volume_field_analytic`, `btbh_volume_pack_analytic_slab`,
   `btbh_volume_lights_check`, `btbh_volume_field_share`, `btbh_volume_clear_share`, `btbh_volume_shares_runs`,
   `btbh_volume_medium_add_share`, `btbh_volume_froxel_churned` and `btbh_volume_froxel_global_cap_churned` (a froxel
@@ -75,7 +78,8 @@ that uses none of the new things runs the passes it ran, to the byte.
 #### Changed
 
 - `btbh_volume_check` takes volumes flags bit 5 and volume flags bit 6; volumes bits 6 and 7 and volume bit 7 stay
-  refused. `btbh_volume_counts` skips a `CLEARS_SHARE` clearing of density 0. The volumes test's and the churn smoke's
+  refused. `btbh_volume_counts` skips a `CLEARS_SHARE` clearing of density 0, and `btbh_volume_check_one` checks a
+  `CLEARS` volume's half-axes whatever its density (that clearing's too). The volumes test's and the churn smoke's
   refusal of volume bit 6 now names "CLEARS_SHARE without CLEARS" (it was an unknown bit); the volumes test's refusal
   of volumes bit 5 moved to bits 6 and 7.
 
@@ -104,6 +108,11 @@ that uses none of the new things runs the passes it ran, to the byte.
   (4,645 and 15,605) is the frame without the call's to the byte. **The slabs' twins:** with the bit the frame is the
   twin's (`ALONG_VIEW`, `anchor_height` the middle; with `ANCHOR_LIFT` for the anchored slab) to the byte, the output
   and the HDR picture, and their analytic blocks are equal.
+- **Review 1's identities, each 0 px and 0 HDR px:** the slabs' bit from `LOW` up (`LOW` and `MEDIUM`, without the
+  shares and with them: also 0 grid texels, the fields' blocks equal, the same variant, 0 and 3); the bit on a setting
+  of `ALONG_VIEW` fields only at `ANALYTIC`, asked and on the `DEVICE` fallback (the analytic block equal, variant 0);
+  `CLEARS` clearings alone inside the grid with the shares variant running, against the base pass (0 texels); shares of
+  1 with an anchored field (the churn shares variant) against the anchor variant's frame (0 texels).
 - **On Metal the variants' identity is unverified,** as 0.32.0's churn variants' is (the metallibs are compiled
   without `-fno-fast-math`).
 - **Not run on this branch** (they run at release time): the release's 20-run identity check against 0.32.0's images,
@@ -137,7 +146,10 @@ reference shaders, the Swift suite with the GPU tests and the bench run at relea
     133,443. The lit, noisy, top-heavy slab with a soft top and a `BY_HEIGHT` rect slab beside a haze: 535,158 values
     against `btbh_volume_analytic` on the frame's block, 0 outliers (worst 0.10). An `IN_VOLUMES` quad inside the slab
     differs from the quad over the volumes on 4,628 px with the bit, 0 without. The fallback's frame is the asked
-    `ANALYTIC` frame's (0 px, 0 HDR px).
+    `ANALYTIC` frame's (0 px, 0 HDR px). (Review 1) The noisy slab churning without an anchor (the churn naming it,
+    phase 0.3): the churn variant with the bit, 535,158 values against `btbh_volume_analytic_churned` with the churn,
+    0 outliers (worst 0.10), the unchurned reference missing 110,664 of 133,443; without the bit variant 0, the haze's
+    frame (0 px).
   - **An anchored slab at `ANALYTIC`** (the churn smoke's ridge as the anchor): the churn variant runs; 189,014 pixels
     against `btbh_volume_analytic_churned`, 87 of 567,042 values outside the tolerance (a thousandth allowed); against
     the smoke's own search of the ground (a march in hundredths along the ray to where it meets the lift plus the
@@ -151,27 +163,76 @@ reference shaders, the Swift suite with the GPU tests and the bench run at relea
     against share 1 under 3, field 0 alone taking local lights: 13,312 and 45,120 lit froxels, the largest difference 0
     (bound two half-float steps). At `MEDIUM` with field 1 churning (the churn shares variant) and with the global
     medium's own cap (its shares variant): 248,832 froxels each against the reference, 0 outliers; without the shares
-    2,494 and 2,494 miss.
+    2,494 and 2,494 miss. A frame without the shares packs 0 in both fields' `misc[3]`.
+  - **An anchored field's share** (review 1; `MEDIUM`, the ridge as the anchor, no churn): field 0 `ALONG_VIEW` and
+    `ANCHOR_LIFT` in a rect over the far ridge, at 3. The anchor variant without the shares, the churn shares variant
+    with them; 248,832 froxels against `btbh_volume_froxel_churned` with the anchor read and the shares, 0 outliers
+    (worst 0.08); without the anchor the reference misses 493, without the shares 372; 4,797 px change.
   - **A clearing's share** (`LOW`): at 0.25, 0.5 and 0.75 every froxel against the reference, 0 outliers of 73,728
     (worst 0.07), the whole clearing missing 252, 246 and 236; both records packed as their shares (the clearing's
     density, 1 for the `CLEARS` box beside it). The core's extinction (the field's 0.6) at 0, 0.25, 0.5, 0.75 and 1:
     0.5996, 0.4500, 0.2998, 0.1499, 0.0000, falling as the share rises, each within a half's rounding of
     `0.6 (1 - s)`. At `MEDIUM` with both clearings churning (the churn shares variant): 248,832 froxels, 0 outliers;
-    the whole clearing misses 850.
-  - **The refusals:** 21 (a `NULL` window, each share NaN, infinite or negative, each reserved word; volume bit 6
-    without `CLEARS`, a share above 1, volume bit 7, volumes bits 6 and 7), the shares and the setting kept (0 px);
-    `ANALYTIC_SLABS` at every quality, `CLEARS_SHARE` with `CHURN`, at 0 and at 1, taken. **Prewarm:** with the shares
-    and a half clearing set, 0 made after it at `LOW`, `MEDIUM` (one view and two), `MEDIUM` with the global cap,
-    `MEDIUM` churned and `ANALYTIC` with an anchored slab; without it the lazy log names the variant. A shader directory
-    without `production_volume_froxel_shares.comp` or `production_volume_froxel_anchor_churn_shares.comp` fails the
-    frame with a half clearing naming it; the frame with the clearing at 1 draws.
+    the whole clearing misses 850. (Review 1) `CLEARS` clearings alone inside the grid with the shares variant
+    running: the base pass's frame (above).
+  - **The refusals:** 26 (a `NULL` window, each share NaN, infinite, negative or above 65504, each reserved word;
+    volume bit 6 without `CLEARS`, a share above 1, a `CLEARS_SHARE` clearing at 0 whose half-axes don't span space,
+    volume bit 7, volumes bits 6 and 7), the shares and the setting kept (0 px); shares of 65504, `ANALYTIC_SLABS` at
+    every quality, `CLEARS_SHARE` with `CHURN`, at 0 and at 1, taken. **Prewarm:** with the shares and a half clearing
+    set, 0 made after it at `LOW`, `MEDIUM` (one view and two), `MEDIUM` with the global cap, `MEDIUM` churned,
+    `MEDIUM` with an anchored field at 3 (review 1) and `ANALYTIC` with an anchored slab; without it the lazy log names
+    the variant. A shader directory without `production_volume_froxel_shares.comp` or
+    `production_volume_froxel_anchor_churn_shares.comp` fails the frame with a half clearing naming it; the frame with
+    the clearing at 1 draws.
 - **The volumes test** (`check_fog_asks`): a slab packs as `ALONG_VIEW` at its middle with the bit at `ANALYTIC`
-  (`ANCHOR_LIFT` with `ANCHOR_SLAB` and an anchor), the twin's block to the byte; a textured field, an `ALONG_VIEW` field
-  and every field without the bit keep theirs; the empty-frame rule and `btbh_volume_churn_runs` with and without it;
-  the slab everywhere (`BY_HEIGHT`, top-heavy, a soft top) within 9.6e-8 of a march of the profile over 63 rays; the
-  lights' refusals; share 3 under scale 1 as share 1 under 3 within 1e-6; `NO_LOCAL_LIGHTS` ignores the share; a
-  clearing thins by `1 - s w` (s 0, 0.25, 0.5, 1), 1 as `CLEARS` to the bit, and its density unread without the
-  shares.
+  (`ANCHOR_LIFT` with `ANCHOR_SLAB` and an anchor), the twin's block to the byte; a textured field, an `ALONG_VIEW`
+  field and every field without the bit keep theirs; the empty-frame rule and `btbh_volume_churn_runs` with and
+  without it (a churning slab without an anchor: at `ANALYTIC` with the bit only, from `LOW` up either way); the slab
+  everywhere (`BY_HEIGHT`, top-heavy, a soft top) within 9.6e-8 of a march of the profile over 63 rays; the lights'
+  refusals (above 65504 too; 65504 taken); a field packs 0 in `misc[3]`; share 3 under scale 1 as share 1 under 3
+  within 1e-6; `NO_LOCAL_LIGHTS` ignores the share; a clearing thins by `1 - s w` (s 0, 0.25, 0.5, 1), 1 as `CLEARS`
+  to the bit, and its density unread without the shares; a `CLEARS_SHARE` clearing at 0 whose half-axes don't span
+  space is refused.
+
+#### Review 1 (an independent review of `8adf7562`)
+
+No blocker; three gaps in the tests and eight smaller items, all fixed:
+- **The slabs' bit from `LOW` up was said to change nothing, unchecked** (the header; the RFC's planned controls,
+  never built). The smoke draws the lamp setting at `LOW` and `MEDIUM` with the bit and without it, without the shares
+  and with them: 0 px, 0 HDR px, 0 grid texels, the fields' blocks equal, variants 0 and 3. And a setting of
+  `ALONG_VIEW` fields only at `ANALYTIC`, asked and on the fallback: 0 px, 0 HDR px, the analytic block equal.
+- **An anchored field with a share was untested:** the churn shares variant without a churn (`scene.c`'s ensure, pack
+  and encode) ran only at `ANALYTIC`. A `MEDIUM` case (Checks, above): 0 outliers of 248,832 against the reference
+  with the anchor read, the controls without the anchor (493) and without the shares (372) missing; shares of 1 there
+  the anchor variant's frame to the byte. The prewarm check has the same case: 29 things made without the prewarm,
+  0 after it.
+- **A churning slab at `ANALYTIC` without an anchor was claimed, unchecked.** The volumes test:
+  `btbh_volume_churn_runs` with the churn naming the slab is true at `ANALYTIC` with the bit and false without it. The
+  smoke: the churn variant with the bit, 0 outliers against `btbh_volume_analytic_churned` (the unchurned reference
+  misses 110,664 of 133,443); without the bit variant 0, the haze's frame.
+- **A huge finite share** (`FLT_MAX`) overflowed `sigma * albedo * (share - 1)` to infinity, and infinity times a
+  froxel no lamp reaches is NaN (the half texel saturates to 65504; a GPU's `min` of NaN is undefined). The setter
+  refuses a share above 65504, a half float's largest, keeping the shares it had (the header; 4 more refusals in the
+  smoke, 65504 taken).
+- **"Drawn" was "counted":** a `CLEARS_SHARE` clearing culled from every grid still runs the shares variant
+  (`btbh_volume_counts`, as 0.32.0's churning volume). The header (the flag, the setter) and "When they run" now say
+  "counted, even if culled".
+- **A `CLEARS_SHARE` clearing at 0 whose half-axes don't span space was taken** (it isn't counted, and the check ran on
+  counted volumes only), though the header refuses any `CLEARS` volume's. `btbh_volume_check_one` now checks a
+  `CLEARS` volume's half-axes whatever its density; a refusal each in the volumes test and the smoke (26 in all).
+- **ADOPT:** step 4 clamps k to 0..1 on the host (a density above 1 or NaN refuses the whole `set_volumes` call);
+  step 5 prewarms the setting without the shares as well as the one with them.
+- **The identity wording:** the header said a share of 1 "multiplies by 1"; as built the variant adds
+  `s * (share - 1)`, 0 for a share of 1, after the pass's own sum (and a clearing without `CLEARS_SHARE` thins by
+  `1 * saturate(w)`).
+- **Two small tests:** `CLEARS` clearings alone inside the grid with the shares variant running, the base pass's frame
+  (0 px, 0 HDR px, 0 texels); a frame without the shares packs 0 in `misc[3]` (the smoke; `btbh_volume_pack_field` in
+  the volumes test).
+- **The RFC's phase 2 counts:** on phase 1 as built, probably four `_cascades` variants, 156 to 158 shaders, and
+  0.33.0's 465 outputs (not 459) to keep; the README's row too. Phase 2 stays parked.
+- **Two lines** past 120 columns, wrapped (the header's `CLEARS_SHARE` comment, the smoke's second line).
+- **After the fixes:** `check.ps1` 90/90, 154 shaders; no shader source changed, and the 465 outputs are the first
+  build's (the 453 existing ones against the parent's as in Identity, above); `swift build` complete.
 
 #### ADOPT (Be The Bullet Hell v2)
 
@@ -185,11 +246,13 @@ reference shaders, the Swift suite with the GPU tests and the bench run at relea
    mist's `NIGHT_LAMPS`, set when the stage or the hour changes (`v2-game/src/volumes.rs` `atmosphere`); `NULL` clears
    it on other stages. Shares of 0 or 1 run nothing new.
 4. **The wake:** `FogFeed::clear` (`ground_fog.rs` 235-300) at its full size (`across`, not `across * k`) with
-   `CLEARS | CLEARS_SHARE` and `density = k`. At 0 the volume is skipped; at 1 it is today's clearing. The blasts'
-   rings can open and fill the same way.
-5. **Prewarm** with a share other than 1 on a lit field, or a clearing below 1, set (and the churn, if you run it): it
-   makes the shares variant the frames will run (the shares-only one, or the churn shares one with a churn or an
-   anchored field).
+   `CLEARS | CLEARS_SHARE` and `density = k`. At 0 the volume is skipped; at 1 it is today's clearing. **Clamp k to
+   0..1 on your side:** a density above 1 (or NaN) refuses the whole `set_volumes` call, which keeps the previous
+   setting. The blasts' rings can open and fill the same way.
+5. **Prewarm both settings:** the one without the shares (a day frame at a share of 1, or a wake at k = 1, runs
+   0.32.0's passes) and the shares setting, with a share other than 1 on a lit field, or a clearing above 0 and below
+   1, set (and the churn, if you run it). The second makes the shares variant the frames will run (the shares-only
+   one, or the churn shares one with a churn or an anchored field).
 
 #### Known
 

@@ -466,7 +466,10 @@ static inline bool btbh_volume_check_one(const BTBHGPUSceneVolume *volume, uint3
         problem = "emission_falloff is outside 0..1";
     } else if (volume->light_scale < 0.0f) {
         problem = "light_scale is below 0";
-    } else if (btbh_volume_counts(volume) && !btbh_volume_axes_span(volume)) {
+    } else if ((btbh_volume_counts(volume) || (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) != 0u) &&
+        !btbh_volume_axes_span(volume)) {
+        /* (A density, or CLEARS whatever its density: since 0.33.0 also a CLEARS_SHARE clearing at 0, which isn't
+           counted, review 1.) */
         problem = "its half-axes don't span space";
     }
     if (problem != NULL) {
@@ -1481,13 +1484,17 @@ typedef struct BTBHVolumeChurnRead {
 /* ---- The lamps' share per field and a clearing's share (RFC 0030, since 0.33.0:
    btbh_gpu_window_scene_set_volume_lights, BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE) ---- */
 
+/* The largest share the setter takes: a half float's largest (the grid's texels are halves). A larger finite share
+   could overflow the scattering to infinity, and infinity times a froxel no lamp reaches (0) is NaN (review 1). */
+#define BTBH_VOLUME_SHARE_MAX 65504.0f
+
 /* The light shares' setter's checks: true, or false with `message` naming the word. */
 static inline bool btbh_volume_lights_check(const BTBHGPUSceneVolumeLights *lights, char *message, size_t capacity) {
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
         const float share = lights->field_local_light_scale[index];
-        if (!isfinite(share) || share < 0.0f) {
+        if (!isfinite(share) || share < 0.0f || share > BTBH_VOLUME_SHARE_MAX) {
             (void)snprintf(message, capacity, "Volume lights: field_local_light_scale[%u] is %s", index,
-                isfinite(share) ? "below 0" : "not finite");
+                !isfinite(share) ? "not finite" : (share < 0.0f ? "below 0" : "above 65504"));
             return false;
         }
     }

@@ -1,8 +1,8 @@
 /* The fog's asks, phase 1 (RFC 0030, since 0.33.0): the device fallback's slabs
- * (BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS), the lamps' share per field (btbh_gpu_window_scene_set_volume_lights) and a clearing's share
- * (BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE). Hidden windows of 640 x 360, NO_TEMPORAL; the grid read back through
- * btbh_gpu_window_scene_volume_textures, the HDR picture through btbh_gpu_window_scene_color_texture, the frames
- * through a render target.
+ * (BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS), the lamps' share per field (btbh_gpu_window_scene_set_volume_lights) and
+ * a clearing's share (BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE). Hidden windows of 640 x 360, NO_TEMPORAL; the grid read
+ * back through btbh_gpu_window_scene_volume_textures, the HDR picture through btbh_gpu_window_scene_color_texture, the
+ * frames through a render target.
  *
  * - Slabs at ANALYTIC, asked and on the DEVICE fallback (BTBH_DEBUG_VOLUMES_NO_STORAGE=1):
  *   - an unlit textureless slab with the bit: every pixel against the smoke's own closed form of the level slab, and
@@ -11,6 +11,10 @@
  *   - a lit, noisy, top-heavy slab and a BY_HEIGHT rect slab beside a haze: every pixel against btbh_volume_analytic
  *     on the frame's block; the block is the twin's (ALONG_VIEW, anchor_height the middle) and the frame is the twin's
  *     to the byte (the output and the HDR picture); without the bit, the haze's frame to the byte;
+ *   - a setting of ALONG_VIEW fields only (the twin) with the bit: the frame and the analytic block without it, to the
+ *     byte;
+ *   - the slab churning without an anchor (the churn naming it): with the bit the churn variant, every pixel against
+ *     btbh_volume_analytic_churned with the churn (the unchurned reference misses); without it the haze's frame;
  *   - an IN_VOLUMES quad inside the slab is fogged by it with the bit (it differs from the quad without IN_VOLUMES),
  *     and without the bit it isn't;
  *   - the DEVICE fallback draws the asked ANALYTIC frame to the byte.
@@ -21,6 +25,8 @@
  *   middle (the reference without the internal ANCHOR_LIFT, and the smoke's own), miss it.
  * - The lamps' share (LOW, MEDIUM): with lamps and point lights, field 0 at share 3 beside field 1, a lit haze and a
  *   lit local volume:
+ *   - the slabs' bit changes nothing from QUALITY_LOW up: with it the frame, the grid and the fields' blocks without
+ *     it, to the byte, with the shares and without them; a frame without the shares packs 0 in misc[3];
  *   - every froxel against btbh_volume_froxel_churned with the shares read (the control without them misses);
  *   - only field 0's lamp light changes: every froxel outside field 0, and every one in it out of every light's reach,
  *     is the frame without the call's to the byte; many in it and in reach differ;
@@ -30,15 +36,19 @@
  *     without it to the byte (the output, the HDR picture and the grid);
  *   - at MEDIUM with a churn (the churn variant's shares variant) and with the global medium's own cap, every froxel
  *     against the reference, and the same identity.
+ * - An anchored field's share (MEDIUM, no churn): the anchor and an ALONG_VIEW, ANCHOR_LIFT rect field at share 3 run
+ *   the churn variant's shares variant; every froxel against btbh_volume_froxel_churned with the anchor read (the
+ *   controls, without the anchor or without the shares, miss); shares of 1 there draw the anchor variant's frame.
  * - A clearing's share (LOW; MEDIUM churned): at 0 the frame without the clearing, at 1 the frame of CLEARS alone,
  *   to the byte; without the bit a clearing's density changes nothing (0 px); at 0.25, 0.5 and 0.75 every froxel
  *   against the reference (the control, the whole clearing, misses), its core's extinction (1 - s) of the field's, and
- *   the core's extinction falling as the share rises; a CLEARS clearing beside it in the variant thins whole.
+ *   the core's extinction falling as the share rises; a CLEARS clearing beside it in the variant thins whole; CLEARS
+ *   clearings alone inside the grid, the variant running (a half clearing outside every grid), the base pass's frame.
  * - The refusals (the setter's, the new bits'), the shares and the setting kept.
  * - Prewarm: with the shares and a half clearing set nothing is made after it (LOW, MEDIUM one view and two, MEDIUM
- *   with the global cap, MEDIUM churned, ANALYTIC with an anchored slab); without it the lazy creation log names the
- *   variant. A shader directory without a shares variant fails the frame that needs it, naming it; the frame without
- *   the shares draws.
+ *   with the global cap, MEDIUM churned, MEDIUM with an anchored field at share 3, ANALYTIC with an anchored slab);
+ *   without it the lazy creation log names the variant. A shader directory without a shares variant fails the frame
+ *   that needs it, naming it; the frame without the shares draws.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -52,6 +62,7 @@
 #include <SDL3/SDL_hints.h>
 
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -1144,6 +1155,7 @@ static void check_slabs(BTBHGPUDevice *device, bool fallback) {
     }
     free(picture);
     Picture twin_picture = draw(&smoke, &twin, NULL, NULL);
+    const BTBHVolumeAnalyticUniforms twin_block = *analytic_block(&smoke);
     uint32_t twin_px[2] = {0u, 0u};
     picture_differences(&lit_picture, &twin_picture, twin_px);
     BTBHGPUSceneVolumes haze = lit_slabs(quality, false);
@@ -1163,6 +1175,67 @@ static void check_slabs(BTBHGPUDevice *device, bool fallback) {
     assert(reference.pixels > 150000u && reference.outliers <= reference.compared / 1000u);
     assert(packed_as_twin == 2u && twin_px[0] == 0u && twin_px[1] == 0u);
     assert(haze_px[0] == 0u && haze_px[1] == 0u && lit_moved[0] > 50000u);
+    /* A setting of ALONG_VIEW fields only (the twin) with the bit: the frame and the analytic block without it, to the
+       byte (the bit packs no ALONG_VIEW field anew; review 1). */
+    BTBHGPUSceneVolumes along = twin;
+    along.flags = (uint8_t)(along.flags | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS);
+    Picture along_picture = draw(&smoke, &along, NULL, NULL);
+    const bool along_block = memcmp(analytic_block(&smoke), &twin_block, sizeof(twin_block)) == 0;
+    const uint32_t along_variant = variant(&smoke);
+    uint32_t along_px[2] = {0u, 0u};
+    picture_differences(&twin_picture, &along_picture, along_px);
+    picture_free(&along_picture);
+    printf("slabs, %s: ALONG_VIEW fields only with the bit against without it: %u px, %u HDR px, the analytic block "
+           "%s, variant %u\n", name, along_px[0], along_px[1], along_block ? "the same" : "DIFFERS", along_variant);
+    assert(along_px[0] == 0u && along_px[1] == 0u && along_block && along_variant == 0u);
+    /* The noisy slab churning without an anchor (the churn naming field 0): with the bit the churn variant, every pixel
+       against btbh_volume_analytic_churned with the churn (the unchurned reference misses); without it the passes
+       without the variant, the haze's frame (review 1). */
+    const BTBHGPUSceneVolumeChurn churn = churn_at(0.3f, 1u);
+    set_churn(&smoke, &churn);
+    Picture churned_picture = draw(&smoke, &lit, NULL, NULL);
+    const uint32_t churned_variant = variant(&smoke);
+    const BTBHVolumeAnalyticUniforms churned_block = *analytic_block(&smoke);
+    BTBHVolumeChurnUniforms churn_uniforms;
+    btbh_volume_pack_churn(&churn, NULL, 0u, 0u, &churn_uniforms);
+    const BTBHVolumeChurnRead churn_read = {&churn_uniforms, NULL, NULL, NULL};
+    picture = hdr_values(churned_picture.hdr);
+    PixelCheck churned;
+    PixelCheck unchurned;
+    memset(&churned, 0, sizeof(churned));
+    memset(&unchurned, 0, sizeof(unchurned));
+    for (uint32_t y = 0u; y < HEIGHT; ++y) {
+        for (uint32_t x = 0u; x < WIDTH; ++x) {
+            float point[3];
+            float z = 0.0f;
+            if (!flat_hit(&camera, FLOOR_Y, (float)x + 0.5f, (float)y + 0.5f, point, &z)) {
+                continue;
+            }
+            float result[4];
+            btbh_volume_analytic_churned(&churned_block, &churn_read, point, z, no_field, NULL, result);
+            pixel_compare(opaque, picture, x, y, result, &churned);
+            if ((x & 1u) == 0u && (y & 1u) == 0u) {
+                btbh_volume_analytic(&churned_block, point, z, no_field, NULL, result);
+                pixel_compare(opaque, picture, x, y, result, &unchurned);
+            }
+        }
+    }
+    free(picture);
+    const BTBHGPUSceneVolumes churn_no_bit = lit_slabs(quality, false);
+    Picture churn_haze = draw(&smoke, &churn_no_bit, NULL, NULL);
+    const uint32_t churn_haze_variant = variant(&smoke);
+    uint32_t churn_haze_px[2] = {0u, 0u};
+    picture_differences(&haze_picture, &churn_haze, churn_haze_px);
+    set_churn(&smoke, NULL);
+    picture_free(&churned_picture);
+    picture_free(&churn_haze);
+    printf("slabs, %s: the slab churning (variant %u), %u values against btbh_volume_analytic_churned, %u outliers "
+           "(worst %.2f); the unchurned reference misses %u of %u; without the bit variant %u, the haze's frame %u px, "
+           "%u HDR px off\n", name, churned_variant, churned.compared, churned.outliers, churned.worst,
+        unchurned.outliers, unchurned.compared, churn_haze_variant, churn_haze_px[0], churn_haze_px[1]);
+    assert(churned_variant == 2u && churned.pixels > 150000u && churned.outliers <= churned.compared / 1000u);
+    assert(unchurned.outliers > unchurned.compared / 50u);
+    assert(churn_haze_variant == 0u && churn_haze_px[0] == 0u && churn_haze_px[1] == 0u);
     /* An IN_VOLUMES quad inside the slab: fogged with the bit (it differs from the quad without IN_VOLUMES), not
        without it (an empty frame: the quad's plain pipeline). The twin's quad to the byte. */
     uint32_t fogged[2] = {0u, 0u};
@@ -1589,10 +1662,14 @@ static void check_lamp_shares(BTBHGPUDevice *device, uint8_t quality, const char
     Grid plain_grid;
     Picture plain = draw(&smoke, &volumes, NULL, &plain_grid);
     assert(variant(&smoke) == 0u);
+    /* (A frame without the shares packs 0 in the fields' share slots, misc[3]: review 1.) */
+    const BTBHVolumeFroxelUniforms plain_block = *froxel_block(&smoke, NULL);
+    assert(plain_block.fields[0].misc[3] == 0.0f && plain_block.fields[1].misc[3] == 0.0f);
     Grid shared_grid;
     Picture shared = draw(&smoke, &volumes, &share, &shared_grid);
     assert(variant(&smoke) == 3u);
-    const BTBHVolumeFroxelUniforms *u = froxel_block(&smoke, NULL);
+    const BTBHVolumeFroxelUniforms shared_block = *froxel_block(&smoke, NULL);
+    const BTBHVolumeFroxelUniforms *u = &shared_block;
     assert(u->fields[0].misc[3] == 3.0f && u->fields[1].misc[3] == 1.0f);
     const FroxelCheck against = grid_reference(&smoke, &shared_grid, NULL, true, false);
     const FroxelCheck without = grid_reference(&smoke, &shared_grid, NULL, false, false);
@@ -1611,6 +1688,28 @@ static void check_lamp_shares(BTBHGPUDevice *device, uint8_t quality, const char
     assert(regions.inside_dark > 100u && regions.inside_dark_differ == 0u);
     assert(regions.inside_reached > 500u && regions.inside_reached_differ > regions.inside_reached / 4u);
     assert(shared_px[0] > 1000u);
+    /* The slabs' bit changes nothing from QUALITY_LOW up (both fields are textureless slabs): with it the frame, the
+       grid and the fields' blocks without it, to the byte, without the shares and with them (review 1). */
+    BTBHGPUSceneVolumes slabbed = volumes;
+    slabbed.flags = (uint8_t)(slabbed.flags | BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS);
+    for (uint32_t with_shares = 0u; with_shares < 2u; ++with_shares) {
+        Grid slab_grid;
+        Picture slab_frame = draw(&smoke, &slabbed, with_shares == 1u ? &share : NULL, &slab_grid);
+        const uint32_t slab_variant = variant(&smoke);
+        const BTBHVolumeFroxelUniforms *expected = with_shares == 1u ? &shared_block : &plain_block;
+        const bool same_fields =
+            memcmp(froxel_block(&smoke, NULL)->fields, expected->fields, sizeof(expected->fields)) == 0;
+        uint32_t slab_px[2] = {0u, 0u};
+        picture_differences(with_shares == 1u ? &shared : &plain, &slab_frame, slab_px);
+        const uint32_t slab_texels = grid_differences(with_shares == 1u ? &shared_grid : &plain_grid, &slab_grid);
+        picture_free(&slab_frame);
+        grid_free(&slab_grid);
+        printf("lamp shares, %s: ANALYTIC_SLABS %s the shares against without the bit: %u px, %u HDR px, %u texels, "
+               "the fields' blocks %s, variant %u\n", name, with_shares == 1u ? "with" : "without", slab_px[0],
+            slab_px[1], slab_texels, same_fields ? "the same" : "DIFFER", slab_variant);
+        assert(slab_px[0] == 0u && slab_px[1] == 0u && slab_texels == 0u && same_fields);
+        assert(slab_variant == (with_shares == 1u ? 3u : 0u));
+    }
     /* The controls, against the frame without the call: the passes without the variants, to the byte. */
     uint32_t controls[5][2];
     memset(controls, 0, sizeof(controls));
@@ -1776,6 +1875,86 @@ static void check_lamp_shares(BTBHGPUDevice *device, uint8_t quality, const char
     close_window(&smoke);
 }
 
+/* ---- An anchored field's share (MEDIUM, no churn; review 1) ---- */
+
+/* lamp_setting at MEDIUM with field 0 read on the anchor's surface (ALONG_VIEW, ANCHOR_LIFT, half a unit over the
+   ridge) inside a rect over the far ridge, so the read point decides which froxels it fills. */
+static BTBHGPUSceneVolumes anchored_setting(void) {
+    BTBHGPUSceneVolumes volumes = lamp_setting(BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM);
+    BTBHGPUSceneVolumeField *field = &volumes.fields[0];
+    field->flags = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+    field->world_rect[0] = -3.0f;
+    field->world_rect[1] = -12.0f;
+    field->world_rect[2] = 3.0f;
+    field->world_rect[3] = -5.0f;
+    field->anchor_height = 0.5f;
+    return volumes;
+}
+
+static void check_anchored_shares(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH volume shares smoke (anchored field)");
+    lamps_on = true;
+    BTBHGPUTexture *heightfield = heightfield_create(smoke.window, &ridge);
+    const BTBHGPUSceneHeightLift anchor = anchor_of(heightfield);
+    set_anchor(&smoke, &anchor);
+    const BTBHGPUSceneVolumes volumes = anchored_setting();
+    /* Without the shares the anchor variant; with field 0 at 3 the churn variant's shares variant (no churn). */
+    Grid plain_grid;
+    Picture plain = draw(&smoke, &volumes, NULL, &plain_grid);
+    const uint32_t plain_variant = variant(&smoke);
+    const BTBHGPUSceneVolumeLights share = lights_of(3.0f, 0.0f);
+    Grid shared_grid;
+    Picture shared = draw(&smoke, &volumes, &share, &shared_grid);
+    const uint32_t shared_variant = variant(&smoke);
+    const uint32_t lifted = BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW | BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+    const BTBHVolumeFroxelUniforms *u = froxel_block(&smoke, NULL);
+    assert((u->fields[0].info[1] & lifted) == lifted && u->fields[0].misc[3] == 3.0f);
+    BTBHVolumeAnchorUniforms anchor_block;
+    btbh_volume_pack_anchor(&anchor, heightfield->height_low, heightfield->height_high, &anchor_block);
+    BTBHVolumeChurnUniforms still;
+    btbh_volume_pack_churn(NULL, &anchor, COLUMNS, ROWS, &still);
+    const BTBHVolumeChurnRead read = {&still, &anchor_block, terrain_texel, &ridge};
+    const BTBHVolumeChurnRead level = {&still, NULL, NULL, NULL};
+    const FroxelCheck against = grid_reference(&smoke, &shared_grid, &read, true, false);
+    const FroxelCheck unanchored = grid_reference(&smoke, &shared_grid, &level, true, false);
+    const FroxelCheck unshared = grid_reference(&smoke, &shared_grid, &read, false, false);
+    uint32_t shared_px[2] = {0u, 0u};
+    picture_differences(&plain, &shared, shared_px);
+    /* Shares of 1 there (a half clearing outside every grid runs the variant): the anchor variant's frame. */
+    BTBHGPUSceneVolume far_list[2] = {lamp_volume, far_clearing()};
+    BTBHGPUSceneVolumes with_far = volumes;
+    with_far.volumes = far_list;
+    with_far.volume_count = 2u;
+    const BTBHGPUSceneVolumeLights ones = lights_of(1.0f, 1.0f);
+    Grid far_grid;
+    Picture far_picture = draw(&smoke, &with_far, &ones, &far_grid);
+    const uint32_t far_variant = variant(&smoke);
+    uint32_t far_px[2] = {0u, 0u};
+    picture_differences(&plain, &far_picture, far_px);
+    const uint32_t far_texels = grid_differences(&plain_grid, &far_grid);
+    printf("anchored field's share, MEDIUM: variant %u without the shares, %u with field 0 at 3; %u froxels against "
+           "btbh_volume_froxel_churned with the anchor read and the shares, %u outliers (worst %.2f); without the "
+           "anchor the reference misses %u, without the shares %u; %u px differ from the frame without the call; "
+           "shares of 1 there (variant %u) draw the anchor variant's frame: %u px, %u HDR px, %u texels\n",
+        plain_variant, shared_variant, against.compared, against.outliers, against.worst, unanchored.outliers,
+        unshared.outliers, shared_px[0], far_variant, far_px[0], far_px[1], far_texels);
+    assert(plain_variant == 1u && shared_variant == 4u && far_variant == 4u);
+    assert(against.outliers <= against.compared / 1000u);
+    assert(unanchored.outliers > 200u && unshared.outliers > 200u && shared_px[0] > 500u);
+    assert(far_px[0] == 0u && far_px[1] == 0u && far_texels == 0u);
+    picture_free(&plain);
+    picture_free(&shared);
+    picture_free(&far_picture);
+    grid_free(&plain_grid);
+    grid_free(&shared_grid);
+    grid_free(&far_grid);
+    set_lights(&smoke, NULL);
+    set_anchor(&smoke, NULL);
+    btbh_gpu_texture_destroy(heightfield);
+    lamps_on = false;
+    close_window(&smoke);
+}
+
 /* ---- A clearing's share ---- */
 
 #define CLEAR_DENSITY 0.6f
@@ -1883,6 +2062,26 @@ static void check_clear_shares(BTBHGPUDevice *device) {
     assert(zero_px[0] == 0u && zero_px[1] == 0u && zero_variant == 0u && zero_report.volumes_culled == 1u);
     assert(one_px[0] == 0u && one_px[1] == 0u && one_variant == 0u);
     assert(ignored_px[0] == 0u && ignored_px[1] == 0u && ignored_variant == 0u);
+    /* CLEARS clearings alone inside the grid, the variant running (a half clearing outside every grid): the base
+       pass's frame to the byte, a clearing without CLEARS_SHARE thinning by 1 * saturate(w) there (review 1). */
+    BTBHGPUSceneVolume far_list[3] = {clear_list[0], clear_list[1], far_clearing()};
+    BTBHGPUSceneVolumes far_setting = setting;
+    far_setting.volumes = far_list;
+    far_setting.volume_count = 3u;
+    Grid far_grid;
+    Picture far_picture = draw(&smoke, &far_setting, NULL, &far_grid);
+    const uint32_t far_variant = variant(&smoke);
+    const BTBHGPUSceneVolumeReport far_report = report_of(&smoke);
+    uint32_t far_px[2] = {0u, 0u};
+    picture_differences(&whole, &far_picture, far_px);
+    const uint32_t far_texels = grid_differences(&whole_grid, &far_grid);
+    picture_free(&far_picture);
+    grid_free(&far_grid);
+    printf("clearing shares, LOW: CLEARS alone in the shares variant (variant %u; drawn %u, culled %u) against the "
+           "base pass: %u px, %u HDR px, %u texels\n", far_variant, far_report.volumes_drawn, far_report.volumes_culled,
+        far_px[0], far_px[1], far_texels);
+    assert(far_variant == 3u && far_report.volumes_drawn == 2u && far_report.volumes_culled == 1u);
+    assert(far_px[0] == 0u && far_px[1] == 0u && far_texels == 0u);
     /* The shares between: every froxel against the reference, the core thinned by s, falling as s rises. */
     static const float shares[3] = {0.25f, 0.5f, 0.75f};
     uint32_t core_count = 0u;
@@ -1991,14 +2190,16 @@ static void check_refusals(BTBHGPUDevice *device) {
         report.result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "NULL") != NULL);
     assert(btbh_gpu_window_scene_set_volume_lights(NULL, NULL, NULL) == BTBH_GPU_INVALID_ARGUMENT);
     refused += 2u;
-    static const float bad[4] = {NAN, INFINITY, -INFINITY, -0.25f};
+    /* (Since review 1 also a share above 65504, a half float's largest: a finite FLT_MAX overflowed the scattering.) */
+    const float bad[6] = {NAN, INFINITY, -INFINITY, -0.25f, nextafterf(65504.0f, INFINITY), FLT_MAX};
+    static const char *const bad_names[6] = {"not finite", "not finite", "not finite", "below 0", "above 65504",
+        "above 65504"};
     for (uint32_t index = 0u; index < 2u; ++index) {
-        for (uint32_t which = 0u; which < 4u; ++which) {
+        for (uint32_t which = 0u; which < 6u; ++which) {
             BTBHGPUSceneVolumeLights wrong = share;
             wrong.field_local_light_scale[index] = bad[which];
             char needle[64];
-            (void)snprintf(needle, sizeof(needle), "field_local_light_scale[%u] is %s", index,
-                which < 3u ? "not finite" : "below 0");
+            (void)snprintf(needle, sizeof(needle), "field_local_light_scale[%u] is %s", index, bad_names[which]);
             refuse_lights(&smoke, &wrong, needle);
             refused += 1u;
         }
@@ -2018,6 +2219,11 @@ static void check_refusals(BTBHGPUDevice *device) {
     clear_list[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
     clear_list[0].density = 1.5f;
     refuse_volumes(&smoke, &wrong, "Volume 0: density is above 1 with CLEARS_SHARE");
+    /* (At 0 it isn't counted, but CLEARS checks its axes whatever its density: review 1.) */
+    clear_list[0].density = 0.0f;
+    clear_list[0].axis_y[1] = 0.0f;
+    refuse_volumes(&smoke, &wrong, "Volume 0: its half-axes don't span space");
+    clear_list[0].axis_y[1] = 2.5f;
     clear_list[0].density = 0.5f;
     clear_list[1].flags = 0x80u | BTBH_GPU_SCENE_VOLUME_CLEARS;
     refuse_volumes(&smoke, &wrong, "Volume 1: flags has an unknown bit");
@@ -2027,7 +2233,7 @@ static void check_refusals(BTBHGPUDevice *device) {
     refuse_volumes(&smoke, &flags, "Volumes: flags has an unknown bit");
     flags.flags = BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS | 0x80u;
     refuse_volumes(&smoke, &flags, "Volumes: flags has an unknown bit");
-    refused += 5u;
+    refused += 6u;
     /* (Each kept the shares and the setting it had: the same frame.) */
     const Shot shot = {&shaders, 0u, 0u};
     Picture frame = shoot(&smoke, &shot);
@@ -2036,7 +2242,9 @@ static void check_refusals(BTBHGPUDevice *device) {
     assert(kept[0] == 0u && kept[1] == 0u && variant(&smoke) == 3u);
     picture_free(&frame);
     picture_free(&reference);
-    /* Taken: bit 5 at every quality, CLEARS_SHARE with CHURN and at 0 and 1. */
+    /* Taken: shares of 65504, bit 5 at every quality, CLEARS_SHARE with CHURN and at 0 and 1. */
+    const BTBHGPUSceneVolumeLights largest = lights_of(65504.0f, 65504.0f);
+    set_lights(&smoke, &largest);
     for (uint8_t quality = 0u; quality < (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT; ++quality) {
         BTBHGPUSceneVolumes right = plain_slab(quality, true);
         set_volumes(&smoke, &right);
@@ -2050,10 +2258,11 @@ static void check_refusals(BTBHGPUDevice *device) {
     set_volumes(&smoke, NULL);
     lamps_on = false;
     close_window(&smoke);
-    printf("refusals: %u (a NULL window, each share NaN, infinite or negative, each reserved word; volume bit 6 "
-           "without CLEARS, a share above 1, volume bit 7, volumes bits 6 and 7), the shares and the setting kept "
-           "(%u px); ANALYTIC_SLABS at every quality, CLEARS_SHARE with CHURN, at 0 and at 1, taken\n", refused,
-        kept[0]);
+    printf("refusals: %u (a NULL window, each share NaN, infinite, negative or above 65504, each reserved word; "
+           "volume bit 6 without CLEARS, a share above 1, a CLEARS_SHARE clearing at 0 whose half-axes don't span "
+           "space, volume bit 7, volumes bits 6 and 7), the shares and the setting kept (%u px); shares of 65504, "
+           "ANALYTIC_SLABS at every quality, CLEARS_SHARE with CHURN, at 0 and at 1, taken\n", refused, kept[0]);
+    assert(refused == 26u);
 }
 
 /* ---- Prewarm ---- */
@@ -2083,23 +2292,31 @@ static uint32_t volume_entries(BTBHGPUWindow *window, const char *needle, uint32
 }
 
 static void check_prewarm(BTBHGPUDevice *device) {
-    static const char *const names[5] = {"LOW", "MEDIUM", "MEDIUM with the global cap", "MEDIUM churned",
-        "ANALYTIC, an anchored slab"};
-    static const char *const needles[5] = {"froxel_shares", "froxel_shares", "global_cap_shares",
-        "anchor_churn_shares", "analytic_anchor_churn"};
-    static const uint32_t variants[5] = {3u, 3u, 3u, 4u, 2u};
-    for (uint32_t which = 0u; which < 5u; ++which) {
+    static const char *const names[6] = {"LOW", "MEDIUM", "MEDIUM with the global cap", "MEDIUM churned",
+        "MEDIUM, an anchored field at 3", "ANALYTIC, an anchored slab"};
+    static const char *const needles[6] = {"froxel_shares", "froxel_shares", "global_cap_shares",
+        "anchor_churn_shares", "anchor_churn_shares", "analytic_anchor_churn"};
+    static const uint32_t variants[6] = {3u, 3u, 3u, 4u, 4u, 2u};
+    for (uint32_t which = 0u; which < 6u; ++which) {
         for (uint32_t prewarmed = 0u; prewarmed < 2u; ++prewarmed) {
             SmokeWindow smoke = open_window(device, "BTBH volume shares smoke (prewarm)");
             lamps_on = true;
-            const bool analytic = which == 4u;
+            const bool anchored = which == 4u;
+            const bool analytic = which == 5u;
             BTBHGPUTexture *heightfield = NULL;
             BTBHGPUSceneVolumes volumes;
-            if (analytic) {
+            if (anchored || analytic) {
                 heightfield = heightfield_create(smoke.window, &ridge);
                 const BTBHGPUSceneHeightLift anchor = anchor_of(heightfield);
                 set_anchor(&smoke, &anchor);
+            }
+            if (analytic) {
                 volumes = ridge_slab(true);
+            } else if (anchored) {
+                /* (Review 1: the anchor and an anchored field at share 3, no churn.) */
+                volumes = anchored_setting();
+                const BTBHGPUSceneVolumeLights share = lights_of(3.0f, 0.0f);
+                set_lights(&smoke, &share);
             } else {
                 volumes = clear_setting(which == 0u ? BTBH_GPU_SCENE_VOLUME_QUALITY_LOW
                                                     : BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, true, 0.5f);
@@ -2285,6 +2502,7 @@ int main(void) {
     check_anchored_slab(device);
     check_lamp_shares(device, BTBH_GPU_SCENE_VOLUME_QUALITY_LOW, "LOW");
     check_lamp_shares(device, BTBH_GPU_SCENE_VOLUME_QUALITY_MEDIUM, "MEDIUM");
+    check_anchored_shares(device);
     check_clear_shares(device);
     check_refusals(device);
     check_prewarm(device);

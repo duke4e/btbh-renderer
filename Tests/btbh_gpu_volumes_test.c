@@ -11,6 +11,7 @@
 #include "btbh_gpu_volumes.h"
 
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -242,6 +243,10 @@ static void check_refusals(void) {
     REFUSE(l[0].axis_z[2] = 0.0f, "Volume 0: its half-axes don't span space");
     REFUSE(l[0].axis_y[0] = 1.0f; l[0].axis_y[1] = 0.0f, "half-axes don't span space");
     REFUSE(l[0].density = 0.0f; l[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS; l[0].axis_x[0] = 0.0f, "span space");
+    /* (Since 0.33.0 also a CLEARS_SHARE clearing at 0, which isn't counted: CLEARS checks its axes whatever its
+       density, review 1.) */
+    REFUSE(l[0].density = 0.0f; l[0].flags = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
+        l[0].axis_y[1] = 0.0f, "Volume 0: its half-axes don't span space");
     REFUSE(v.fields[0].density = 1.0f, "Volume field 0: top is not above bottom");
     REFUSE(v.fields[1].density = 1.0f; v.fields[1].top = 1.0f; v.fields[1].world_rect[2] = 1.0f, "Volume field 1: world_rect");
     REFUSE(v.fields[0].channel = 4u, "channel is above 3");
@@ -2797,6 +2802,20 @@ static void check_fog_asks(void) {
     assert(btbh_volume_field_analytic(&v, slab) && !btbh_volume_field_analytic(&v, textured));
     assert(btbh_volume_media_show(&v, analytic) && btbh_volume_media_show(&v, low));
     assert(btbh_volume_churn_runs(&v, NULL, true, analytic) && !btbh_volume_churn_runs(&v, NULL, false, analytic));
+    /* (A churning slab without an anchor, the churn naming it and a noise_strength: at QUALITY_ANALYTIC the churn
+       variant runs with the bit and not without it; from QUALITY_LOW up with it or without, review 1.) */
+    BTBHGPUSceneVolumeChurn churn;
+    memset(&churn, 0, sizeof(churn));
+    churn.phase = 0.3f;
+    churn.fields = 1u;
+    assert(slab->noise_strength > 0.0f && btbh_volume_field_churns(slab, 0u, &churn));
+    BTBHGPUSceneVolumes unflagged = v;
+    unflagged.flags &= (uint8_t)~BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
+    assert(btbh_volume_churn_runs(&v, &churn, false, analytic) &&
+        !btbh_volume_churn_runs(&unflagged, &churn, false, analytic));
+    assert(btbh_volume_churn_runs(&v, &churn, false, low) && btbh_volume_churn_runs(&unflagged, &churn, false, low));
+    churn.fields = 2u;
+    assert(!btbh_volume_churn_runs(&v, &churn, false, analytic));
     const uint32_t lifted = (uint32_t)slab->flags | BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW |
         BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
     for (uint32_t anchor = 0u; anchor < 2u; ++anchor) {
@@ -2869,15 +2888,21 @@ static void check_fog_asks(void) {
     BTBHGPUSceneVolumeLights lights;
     memset(&lights, 0, sizeof(lights));
     assert(btbh_volume_lights_check(&lights, message, sizeof(message)));
-    static const float bad[4] = {NAN, INFINITY, -INFINITY, -0.5f};
+    /* (Since review 1 also a share above 65504, a half float's largest: a finite FLT_MAX overflowed the scattering.) */
+    const float bad[6] = {NAN, INFINITY, -INFINITY, -0.5f, nextafterf(65504.0f, INFINITY), FLT_MAX};
+    static const char *const bad_names[6] = {"is not finite", "is not finite", "is not finite", "is below 0",
+        "is above 65504", "is above 65504"};
     for (uint32_t index = 0u; index < 2u; ++index) {
-        for (uint32_t which = 0u; which < 4u; ++which) {
+        for (uint32_t which = 0u; which < 6u; ++which) {
             BTBHGPUSceneVolumeLights wrong = lights;
             wrong.field_local_light_scale[index] = bad[which];
             assert(!btbh_volume_lights_check(&wrong, message, sizeof(message)));
-            assert(strstr(message, which < 3u ? "is not finite" : "is below 0") != NULL);
+            assert(strstr(message, bad_names[which]) != NULL);
             assert(strstr(message, index == 0u ? "[0]" : "[1]") != NULL);
         }
+        BTBHGPUSceneVolumeLights largest = lights;
+        largest.field_local_light_scale[index] = 65504.0f;
+        assert(btbh_volume_lights_check(&largest, message, sizeof(message)));
     }
     for (uint32_t index = 0u; index < 6u; ++index) {
         BTBHGPUSceneVolumeLights wrong = lights;
@@ -2912,6 +2937,8 @@ static void check_fog_asks(void) {
     memset(&f, 0, sizeof(f));
     memcpy(f.camera_position, eye, sizeof(eye));
     btbh_volume_pack_field(&lit.fields[1], &f.fields[1]);
+    /* (A field packs its share slot, misc[3], as 0: only a frame that runs the shares variants writes it.) */
+    assert(f.fields[1].misc[3] == 0.0f);
     f.sky[0] = 0.3f;
     f.sky[1] = 0.3f;
     f.sky[2] = 0.4f;
@@ -3011,9 +3038,10 @@ static void check_fog_asks(void) {
     btbh_volume_medium_at(&f, &record, 0u, 0u, 0u, edge_point, NULL, NULL, &unread);
     assert(memcmp(&medium, &whole, sizeof(whole)) == 0 && memcmp(&unread, &whole, sizeof(whole)) == 0);
     printf("fog asks (RFC 0030): a slab packs as ALONG_VIEW at its middle with the bit at ANALYTIC (ANCHOR_LIFT with "
-           "ANCHOR_SLAB and an anchor), the twin's block; its closed form within %.1e of a march over %u rays; the "
-           "lights' refusals; a share of 3 under scale 1 as scale 3; NO_LOCAL_LIGHTS ignores it; a clearing's share "
-           "thins by 1 - s w, 1 as CLEARS to the bit\n", worst, points);
+           "ANCHOR_SLAB and an anchor), the twin's block; a churning slab runs the churn variant at ANALYTIC with the "
+           "bit only; its closed form within %.1e of a march over %u rays; the lights' refusals (above 65504 too); a "
+           "share of 3 under scale 1 as scale 3; NO_LOCAL_LIGHTS ignores it; a clearing's share thins by 1 - s w, 1 "
+           "as CLEARS to the bit\n", worst, points);
 }
 
 int main(void) {

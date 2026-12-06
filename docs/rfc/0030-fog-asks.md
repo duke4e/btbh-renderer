@@ -15,8 +15,10 @@
     `v2-game/src/ground_fog.rs` (`FogFeed::clear`: the wake thins in place).
   - CHIMERA (pinned at v0.21.1), Be The Bullet Hell (v1, Swift) and Tyrian3D change nothing.
   - Additive. Phase 1: one function and its 32-byte struct, a volumes flag bit, a volume flag bit, two `HAS_` macros
-    and two shaders (150 to 152). Phase 2: two shaders (154), `cascade_scale` and `cascade_height` read at last, the
-    light struct's first reserved word named. No struct grows, and every existing shader keeps its bytes.
+    and two shaders (150 to 152; as built three macros and four shaders, 154). Phase 2: `_cascades` variants of phase
+    1's as built, probably four (158; at least the churn shares pair's two, 156), `cascade_scale` and `cascade_height`
+    read at last, the light struct's first reserved word named. No struct grows, and every existing shader keeps its
+    bytes.
 - **Depends on:** RFC 0019 (the volumes, and phase 2's cascade fields in `BTBHGPUSceneVolumes`), RFC 0029 (0.32.0's
   churn variants, which phase 1's variants extend) and the radiance cascades (RFC 0010's field, phase 2).
 - **Sources:** this repository at `cd6c9da6` (every line number below is its); v2 at BTBH `b44fff3f0`, paths under
@@ -48,11 +50,13 @@
   field block's free float and the clearing's record. ANALYTIC needs none: it draws no lamps and no local volumes.
   (As built: two more, `production_volume_froxel_shares.comp` and its global-cap twin, the base pass with the shares
   and without the anchor's and the churn's code, for frames with neither; 154 shaders.)
-- **Item 1, the cascades' light** (phase 2, parked until a host ships cascades). The froxel pass reads the cascades' filtered quadrant atlas, the texture
-  lit particles read, at the froxel's x and z. Each quadrant goes through the medium's phase, and the light fades with
-  height over `cascade_height` above a base (the volume anchor's lift, or a world height). It is a local light: the
-  media that take lamps take it, and item 3's shares scale it. On those frames the grid's passes move after the
-  cascades' compose, so the light is this frame's. Two variants with `BTBH_VOLUME_CASCADES` (154).
+- **Item 1, the cascades' light** (phase 2, parked until a host ships cascades). The froxel pass reads the cascades'
+  filtered quadrant atlas, the texture lit particles read, at the froxel's x and z. Each quadrant goes through the
+  medium's phase, and the light fades with height over `cascade_height` above a base (the volume anchor's lift, or a
+  world height). It is a local light: the media that take lamps take it, and item 3's shares scale it. On those frames
+  the grid's passes move after the cascades' compose, so the light is this frame's. Variants with
+  `BTBH_VOLUME_CASCADES`: two on the design's pair (154); on phase 1 as built, probably four, one on each shares
+  variant (158; at least two, 156).
 - **Two findings for v2:**
   - ANALYTIC is reached only on a device without 3D RGBA16F storage, or when asked. Its phone Low and the Deck run the
     `LOW` grid (its own `docs/volumes.md` 252-257), so item 5 changes no frame v2 has measured.
@@ -471,7 +475,8 @@ base  = cascade_base, plus the volume anchor's lift at p.xz when one is set (RFC
   - `base`: `cascade_base`, 1 with the anchor, 0, 0.
 - **Files:** `production_volume_froxel_anchor_churn_shares_cascades.comp` and its global-cap twin, phase 1's with
   `BTBH_VOLUME_CASCADES 1`. Their code is a new include, `production_volume_cascades.hlsli`, read under the define in
-  `froxel.comp`. 152 to 154.
+  `froxel.comp`. 152 to 154. (On phase 1 as built, 154 shaders, probably four files, the shares-only pair's
+  `_cascades` too for the same Adreno reason: 158; at least the churn shares pair's two, 156.)
 - **When they run:** all of these hold:
   - the frame is at `LOW` or up;
   - `cascade_scale` is above 0, and so is `indirect_intensity`;
@@ -487,13 +492,14 @@ base  = cascade_base, plus the volume anchor's lift at p.xz when one is set (RFC
 
 ## Identity
 
-- **Shaders: 150 now, 152 after phase 1, 154 after phase 2.**
+- **Shaders: 150 now, 152 after phase 1, 154 after phase 2.** (As built: 154 after phase 1, and 156 to 158 after
+  phase 2.)
   - **The existing outputs keep 0.32.0's bytes:** all 453 of them (the 150 shaders' SPIR-V, MSL and reflection, and
     the three assets).
     - Phase 1 changes one source's text, `froxel.comp`, under `BTBH_VOLUME_SHARES`.
     - Item 5 changes no shader.
-    - Phase 2 adds `BTBH_VOLUME_CASCADES` code to `froxel.comp` and a new include. 0.33.0's 459 outputs keep their
-      bytes.
+    - Phase 2 adds `BTBH_VOLUME_CASCADES` code to `froxel.comp` and a new include. 0.33.0's 465 outputs keep their
+      bytes (its 154 shaders as built, three outputs each, and the three assets; 459 for the design's 152).
   - That includes the six existing froxel files, which include `froxel.comp`.
 - **A host that sets none of the new things** packs the same blocks and records and runs the passes it ran, to the
   byte. Such a host:
@@ -638,7 +644,7 @@ Report `volume_ms` medians of 520 frames over 48 rounds, as 0.29.0, at the Deck 
 
 - `check.ps1`, one target more each phase;
 - the 20-run identity, plain and runs verified;
-- the 453 existing outputs against a 0.32.0 build's (459 against 0.33.0's for phase 2);
+- the 453 existing outputs against a 0.32.0 build's (465 against 0.33.0's for phase 2: its 154 shaders as built);
 - the Swift suite with the GPU tests, with no expectation changed;
 - clang `-Wall -Wextra -Wpedantic -Werror` on the touched files and the smokes, natively and with `__APPLE__`;
 - the bench (above).
@@ -712,8 +718,8 @@ every default, phase 2 parked; each question's decision follows it.
 10. **Additive, and the shader count:** 0.33.0 adds a call, two flag bits and two variants (152); 0.34.0 adds two more
     (154) and reads `cascade_scale` and `cascade_height` at last. The existing shaders keep their bytes, and your
     frames with the new things unset are 0.32.0's to the pixel. Default: as here.
-    **Decided:** additive, as here; as built phase 1 adds four variants (154, "As built, phase 1"), and phase 2's two
-    wait with it.
+    **Decided:** additive, as here; as built phase 1 adds four variants (154, "As built, phase 1"), and phase 2's
+    variants (probably four on those, 158; at least two, 156) wait with it.
 
 ## Decisions (v2, 2026-12-06)
 
@@ -768,3 +774,19 @@ Built on `feature/0.33.0-fog-asks` with every default. Where the build differs f
   (`-Wmissing-field-initializers`) refuses with `-Werror`, the Mac build's flags.
 - **The smoke** is `btbh_gpu_volume_shares_smoke` as planned; the bench's `BTBH_VOLUMES_BENCH_SHARES` and
   `_ANALYTIC_SLAB` cases aren't built (gate B measures on v2's side).
+- **After review 1** (of `8adf7562`):
+  - **A share above 65504 is refused** (a half float's largest), with those the design refused, keeping the shares
+    it had. A finite share as large as `FLT_MAX` overflowed `sigma * albedo * (share - 1)` to infinity, and infinity
+    times a froxel no lamp reaches is NaN, which the half texel turns to 65504 (and a GPU's `min` of NaN is
+    undefined).
+  - **A clearing's half-axes are checked with `CLEARS` whatever its density.** A `CLEARS_SHARE` clearing at 0 isn't
+    counted (`btbh_volume_counts`), so the first build took one whose half-axes don't span space; the header always
+    said a `CLEARS` volume's must.
+  - **A `CLEARS_SHARE` clearing runs the variants when it is counted, even if culled** (outside every view's grid),
+    as 0.32.0's churning volume does; the header and the CHANGELOG said "drawn".
+  - **The planned controls are built** ("Tests", item 5's negative controls): the bit from `LOW` up (the frame, the
+    grid and the fields' blocks without it, to the byte, with the shares and without), and the bit on a setting of
+    `ALONG_VIEW` fields only at `ANALYTIC` (the frame and the analytic block). Also an anchored `ALONG_VIEW` field with
+    a share at `MEDIUM` (the churn shares variant without a churn, against the reference with the anchor), a churning
+    slab at `ANALYTIC` without an anchor (the churn variant with the bit, not without), and `CLEARS` clearings alone
+    in the shares variant (the base pass's frame).

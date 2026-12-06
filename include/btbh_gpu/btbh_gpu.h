@@ -5125,10 +5125,12 @@ enum {
     /* Since 0.33.0 (RFC 0030, asked for by Be The Bullet Hell v2), with CLEARS (refused without it): density, 0..1, is
        the share the clearing thins. Inside its shape the global medium and the fields thin by
        1 - density * saturate(w), w its shape's weight times its noise (with CHURN, churned); several clearings'
-       factors multiply, as without the bit. 1 is CLEARS without the bit, to the byte; 0 thins nothing (the volume is skipped, as a volume of density 0
-       is, and counted in volumes_culled). So a clearing can fade in place instead of shrinking. From QUALITY_LOW up, a
-       frame with such a clearing drawn with a density below 1 runs the froxel pass's shares variants
-       (btbh_gpu_window_scene_set_volume_lights). QUALITY_ANALYTIC draws no clearing, with the bit or without. */
+       factors multiply, as without the bit. 1 is CLEARS without the bit, to the byte; 0 thins nothing (the volume is
+       skipped, as a volume of density 0 is, and counted in volumes_culled; its half-axes are still checked). So a
+       clearing can fade in place instead of shrinking. From QUALITY_LOW up, a frame whose setting has such a clearing
+       with a density above 0 and below 1 (counted, even if culled: outside every view's grid) runs the froxel pass's
+       shares variants (btbh_gpu_window_scene_set_volume_lights). QUALITY_ANALYTIC draws no clearing, with the bit or
+       without. */
     BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE = 1u << 6
     /* (Bit 7: refused.) */
 };
@@ -5425,12 +5427,12 @@ typedef struct BTBHGPUSceneVolumeReport {
      (when not 0); slice_curve, temporal_blend, maximum_opacity, an albedo, edge_softness, noise_strength,
      emission_falloff or write_blend outside 0..1; a phase_g outside -0.95..0.95; a negative density, emission, scale,
      noise_frequency or top_softness; height_falloff not above 0 with a height_density; volume_count above
-     BTBH_GPU_SCENE_MAX_VOLUMES, or volumes NULL with a count; a volume with a density (or CLEARS) whose half-axes don't
-     span space; a field's texture or previous_texture that isn't a linear RGBA8 2D texture of this window, a
-     previous_texture without a texture or of another size, a world_rect with no area (with a texture, or with a
-     density unless all four are 0), top not above bottom, a profile_exponent outside 0..8, a channel above 3; since
-     0.29.0 a field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT and without ALONG_VIEW; since 0.33.0 a volume with
-     BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE and without CLEARS, or with both and a density above 1.
+     BTBH_GPU_SCENE_MAX_VOLUMES, or volumes NULL with a count; a volume with a density (or CLEARS, whatever its
+     density) whose half-axes don't span space; a field's texture or previous_texture that isn't a linear RGBA8 2D
+     texture of this window, a previous_texture without a texture or of another size, a world_rect with no area (with
+     a texture, or with a density unless all four are 0), top not above bottom, a profile_exponent outside 0..8, a
+     channel above 3; since 0.29.0 a field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT and without ALONG_VIEW; since
+     0.33.0 a volume with BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE and without CLEARS, or with both and a density above 1.
      report may be NULL. Otherwise only its result and message are written; the message names the volume or field and
      the field.
    Call it on the thread that presents, between presents. */
@@ -5578,9 +5580,10 @@ BTBHGPUResult btbh_gpu_window_scene_set_volume_churn(
 /* The window's volume light shares (RFC 0030, since 0.33.0): btbh_gpu_window_scene_set_volume_lights. 32 bytes:
    field_local_light_scale 0, reserved 8. */
 typedef struct BTBHGPUSceneVolumeLights {
-    /* fields[i]'s share of the lamps and point lights, times BTBHGPUSceneVolumes.local_light_scale: finite, >= 0 (0: 1,
-       as without the call). A field that takes no local light (BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT, _NO_LOCAL_LIGHTS)
-       takes none whatever its share. The global medium and the local volumes take local_light_scale alone. */
+    /* fields[i]'s share of the lamps and point lights, times BTBHGPUSceneVolumes.local_light_scale: finite, 0..65504
+       (a half float's largest; 0: 1, as without the call). A field that takes no local light
+       (BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT, _NO_LOCAL_LIGHTS) takes none whatever its share. The global medium and the
+       local volumes take local_light_scale alone. */
     float field_local_light_scale[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
     uint32_t reserved[6];     /* 0 */
 } BTBHGPUSceneVolumeLights;
@@ -5597,21 +5600,25 @@ typedef struct BTBHGPUSceneVolumeLights {
      nothing there. The IN_VOLUMES variants take the shares from the grid.
    - It doesn't make a frame draw: an empty frame stays empty (btbh_gpu_window_scene_set_volumes).
    - From QUALITY_LOW up, the frames that give a share other than 1 (and 0) to a field with a density that is lit and
-     takes local lights, or that draw a BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE clearing with a density below 1, run the
-     froxel pass's shares variants: production_volume_froxel_shares.comp (with
+     takes local lights, or whose setting has a BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE clearing with a density above 0 and
+     below 1 (counted, even if culled: outside every view's grid), run the froxel pass's shares variants:
+     production_volume_froxel_shares.comp (with
      BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping production_volume_froxel_global_cap_shares.comp), or, on a
      frame that runs the churn or the anchor variants, production_volume_froxel_anchor_churn_shares.comp (and
      production_volume_froxel_global_cap_anchor_churn_shares.comp), which carry the churn's and the anchor's reads. A
      share of 1 (or 0) and a clearing at 1 run nothing new, so a host prewarms with the shares it will use set. Every
      other frame runs the passes it ran before, to the byte. A present or prewarm that would run a missing variant
      fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
-   - Identity: inside the variants a share of 1 and a clearing without CLEARS_SHARE multiply by 1, so a frame that
-     runs them where neither is used is the frame without them to the byte where the shader compiler contracts the
-     variant's arithmetic as the base pass's (measured with Vulkan on one driver, an RTX 3070 Ti's; on Metal
-     unverified, as the churn's: btbh_gpu_window_scene_set_volume_churn).
+   - Identity: inside the variants a field's lamps take its scattering at 1, as the pass without them does, and then
+     add what its share takes beyond 1, the scattering times (share - 1): 0 for a share of 1; a clearing without
+     CLEARS_SHARE thins by 1 * saturate(w), its share 1. So a frame that runs them where neither is used is the frame
+     without them to the byte where the shader compiler contracts the variant's arithmetic as the base pass's
+     (measured with Vulkan on one driver, an RTX 3070 Ti's; on Metal unverified, as the churn's:
+     btbh_gpu_window_scene_set_volume_churn).
    - Every view takes the same shares.
-   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the shares it had: a NULL window, a share that isn't finite or is
-     below 0, a reserved word not 0. report may be NULL; otherwise only its result and message are written.
+   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the shares it had: a NULL window, a share that isn't finite, is
+     below 0 or is above 65504 (a half float's largest: a larger one could overflow the scattering), a reserved word
+     not 0. report may be NULL; otherwise only its result and message are written.
    Call it on the thread that presents, between presents. */
 BTBHGPUResult btbh_gpu_window_scene_set_volume_lights(
     BTBHGPUWindow *window,
