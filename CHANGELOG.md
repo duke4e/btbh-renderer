@@ -31,7 +31,9 @@ bit, so every frame is 0.33.0's.
   `prewarm_created_count` counts it). At `QUALITY_ANALYTIC`, asked or on the `DEVICE` fallback, the shares never run
   and the bit makes nothing. The twin is the prewarm's last step, after the canvas's pipelines; its file is needed
   beside the post fragment shader, and a prewarm that can't load it fails with `BTBH_GPU_INVALID_ARGUMENT`, naming
-  it, having made everything a prewarm without the bit makes.
+  it, having made everything a prewarm without the bit makes: the canvas's pipelines too, and its report keeps
+  `drawable_width`/`height`, `batch_count`, `prepared_geometry_count` and `upscale_mode`, which every other failure
+  leaves at 0 (the header's prewarm says so).
 - **`BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES`.**
 - Internal: `btbh_gpu_scene_ensure_volume_froxel` (the froxel pass's pipeline with the shares or without, out of
   `btbh_gpu_scene_ensure_volumes`, which makes the frame's as before) and `btbh_gpu_scene_ensure_volume_twin`;
@@ -93,7 +95,8 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   volumes'.
 - **Presents never make the twin** (`check_prewarm_shares_presents`): with the bit and no prewarm, each of the seven
   settings in each of its states (14) draws its first frames (one view, two) making what the same frames make without
-  the bit, entry for entry by name (994 entries; slow calls aside), none naming the twin, 0 px and 0 HDR px.
+  the bit, entry for entry by name (994 entries, at most 71 a window, every one compared, none dropped; slow calls
+  aside), none naming the twin, 0 px and 0 HDR px.
 - **Where the shares can't run** (`check_prewarm_shares_quiet`, plain's setting with `ANALYTIC_SLABS`): at `ANALYTIC`
   asked and on the `DEVICE` fallback (the setting asking for `LOW`, whose shares would run there) the prewarms make 41
   objects with the bit and without, the frames with a clearing's and a field's share make 0 either way, 0 px and 0 HDR

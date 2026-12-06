@@ -2654,30 +2654,42 @@ static void twin_free(TwinRun *run) {
 }
 
 /* The window's lazy creation log since its last report, the slow calls aside (their timing varies): how many entries,
-   how many of them pipelines, how many naming `needle` (NULL: none), and the first LAZY_NAMES names. */
-#define LAZY_NAMES 48u
+   how many of them pipelines, how many naming `needle` (NULL: none), and all their names (at most LAZY_NAMES,
+   asserted, so a comparison by name sees every entry); the first entry's sequence and the gaps in the sequence (the
+   window's log drops its oldest past BTBH_GPU_LAZY_CREATION_WINDOW_CAPACITY, the slow calls counted). */
+#define LAZY_NAMES 128u
 
 typedef struct LazyLog {
     uint32_t count;
     uint32_t pipelines;
     uint32_t named;
+    uint32_t gaps;
+    uint64_t first;
     char names[LAZY_NAMES][BTBH_GPU_LAZY_CREATION_NAME_CAPACITY];
 } LazyLog;
 
 static void lazy_log(BTBHGPUWindow *window, const char *needle, LazyLog *log) {
     memset(log, 0, sizeof(*log));
     BTBHGPULazyCreationEntry entries[64];
+    bool any = false;
+    uint64_t next = 0u;
     for (;;) {
         uint32_t count = 0u;
         assert(btbh_gpu_window_lazy_creation_report(window, entries, 64u, &count) == BTBH_GPU_OK);
         for (uint32_t index = 0u; index < count; ++index) {
             const BTBHGPULazyCreationEntry *entry = &entries[index];
+            if (!any) {
+                log->first = entry->sequence;
+                any = true;
+            } else if (entry->sequence != next) {
+                log->gaps += 1u;
+            }
+            next = entry->sequence + 1u;
             if (entry->kind == BTBH_GPU_LAZY_CREATION_SLOW_CALL) {
                 continue;
             }
-            if (log->count < LAZY_NAMES) {
-                memcpy(log->names[log->count], entry->name, sizeof(entry->name));
-            }
+            assert(log->count < LAZY_NAMES);
+            memcpy(log->names[log->count], entry->name, sizeof(entry->name));
             log->count += 1u;
             log->pipelines += entry->kind == BTBH_GPU_LAZY_CREATION_GRAPHICS_PIPELINE ||
                 entry->kind == BTBH_GPU_LAZY_CREATION_COMPUTE_PIPELINE ? 1u : 0u;
@@ -2694,7 +2706,7 @@ static bool lazy_logs_equal(const LazyLog *a, const LazyLog *b) {
     if (a->count != b->count || a->pipelines != b->pipelines) {
         return false;
     }
-    for (uint32_t index = 0u; index < a->count && index < LAZY_NAMES; ++index) {
+    for (uint32_t index = 0u; index < a->count; ++index) {
         if (strcmp(a->names[index], b->names[index]) != 0) {
             return false;
         }
@@ -2951,6 +2963,7 @@ static void check_prewarm_shares_late(BTBHGPUDevice *device) {
    entry by name, none naming the twin, and draw the same frame to the byte. */
 static void check_prewarm_shares_presents(BTBHGPUDevice *device) {
     uint32_t entries = 0u;
+    uint32_t most = 0u;
     uint32_t settings = 0u;
     for (uint32_t which = 0u; which < TWIN_CASES; ++which) {
         for (uint32_t state = 0u; state < 2u; ++state) {
@@ -2973,6 +2986,8 @@ static void check_prewarm_shares_presents(BTBHGPUDevice *device) {
             }
             uint32_t px[2] = {0u, 0u};
             picture_differences(&pictures[0], &pictures[1], px);
+            /* (Each log whole: from the window's first entry, none dropped.) */
+            assert(logs[0].first == 0u && logs[0].gaps == 0u && logs[1].first == 0u && logs[1].gaps == 0u);
             if (!lazy_logs_equal(&logs[0], &logs[1]) || logs[1].named != 0u || px[0] != 0u || px[1] != 0u) {
                 fprintf(stderr, "presents with PREWARM_SHARES, %s, %s: %u entries (%u pipelines, %u naming the twin) "
                     "against %u (%u); %u px, %u HDR px\n", twin_cases[which].name, state == 1u ? "shares" : "ordinary",
@@ -2981,14 +2996,15 @@ static void check_prewarm_shares_presents(BTBHGPUDevice *device) {
             }
             assert(logs[0].count > 0u && logs[0].pipelines > 0u);
             entries += logs[1].count;
+            most = logs[1].count > most ? logs[1].count : most;
             settings += 1u;
             picture_free(&pictures[0]);
             picture_free(&pictures[1]);
         }
     }
     printf("presents with PREWARM_SHARES and no prewarm: %u settings in their own state, the first frames (one view, "
-           "two) made what they make without the bit, %u entries by name, none naming the twin, 0 px, 0 HDR px\n",
-        settings, entries);
+           "two) made what they make without the bit, %u entries by name (at most %u a window, all compared, none "
+           "dropped), none naming the twin, 0 px, 0 HDR px\n", settings, entries, most);
 }
 
 /* ---- A missing variant ---- */

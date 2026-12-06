@@ -835,7 +835,8 @@ ADOPT, step 5).
   prewarm that can't load it fails with `BTBH_GPU_INVALID_ARGUMENT`, naming it. The twin is the prewarm's last step
   (after the scene's pipelines and targets, the volumes' grids and passes, the distance pass, the Vulkan settle wait and
   the canvas's pipelines), so such a prewarm has made everything a prewarm without the bit makes: the setting's own
-  frames make nothing lazily.
+  frames make nothing lazily. Its report keeps the scene's fields (`drawable_width`/`height`, `batch_count`,
+  `prepared_geometry_count`, `upscale_mode`), which every other failure leaves at 0; the header's prewarm says so.
 - **Presents ignore it.** No frame changes and no shader changes. Without the bit a prewarm makes what 0.33.0's made.
 - **A look-alike:** its value, 64, is also `BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE`'s, a volume's flag. That value on the
   setting's flags was refused through 0.33.0 and is this bit since 0.34.0, taken without a word. The header says so at
@@ -877,8 +878,8 @@ ADOPT, step 5).
   - **The bit set late:** after a prewarm without it, the prewarms with it make exactly 1 object, then 0; the other
     state's frames make nothing (each way round).
   - **Presents ignore it:** with the bit and no prewarm, each of the seven settings in each state (14) draws its first
-    frames (one view, two) making what it makes without the bit, entry for entry by name (994 entries), none naming the
-    twin, 0 px and 0 HDR px.
+    frames (one view, two) making what it makes without the bit, entry for entry by name (994 entries, at most 71 a
+    window, every one compared, none dropped), none naming the twin, 0 px and 0 HDR px.
   - At `ANALYTIC` asked and on the `DEVICE` fallback the bit makes nothing: 41 objects with it and without, the frames
     with the shares make 0 either way, 0 px; the same setting at `LOW` makes one more (58 against 57; the control).
   - **A missing file:** without a shares variant's file the ordinary setting's prewarm with the bit fails naming it;

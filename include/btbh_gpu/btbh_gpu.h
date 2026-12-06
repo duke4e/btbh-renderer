@@ -4201,7 +4201,9 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
    message; what was made before it stays. On success the report holds drawable_width/height, batch_count,
    prepared_geometry_count and upscale_mode (what the frames will run: FSR 1 where FSR 3 is unavailable); its timings
    stay 0. Since 0.19.1 its prewarm_created_count says how many GPU objects the call made (0: it covered nothing
-   new). */
+   new). Since 0.34.0 one failure differs: a call with BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES that fails only at the
+   volumes' shares twin, its last step, has made the canvas's pipelines too and its report keeps drawable_width/height,
+   batch_count, prepared_geometry_count and upscale_mode, which every other failure leaves at 0. */
 BTBHGPUResult btbh_gpu_window_scene_prewarm(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
