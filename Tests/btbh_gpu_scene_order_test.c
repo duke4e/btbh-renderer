@@ -385,6 +385,13 @@ _Static_assert((BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS & (BTBH_GPU_SCE
 #if !defined(BTBH_GPU_SCENE_HAS_HEIGHT_FADE)
 #error "BTBH_GPU_SCENE_HAS_HEIGHT_FADE is defined with the bit (0.31.0)"
 #endif
+/* RFC 0028 phase 2 (0.35.0): the pattern is a window setting (btbh_gpu_window_scene_set_height_fade_pattern), not a
+   batch bit: STABLE 0 (the default, a window that never calls it), TEMPORAL 1. */
+_Static_assert(BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE == 0 && BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL == 1,
+    "the patterns' values");
+#if !defined(BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL)
+#error "BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL is defined with the call (0.35.0)"
+#endif
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.31.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&

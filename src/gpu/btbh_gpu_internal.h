@@ -456,6 +456,9 @@ struct BTBHGPUWindow {
        the next call; volume_lights_set false: none (NULL cleared it). */
     BTBHGPUSceneVolumeLights volume_lights;
     bool volume_lights_set;
+    /* RFC 0028 phase 2 (since 0.35.0; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_height_fade_pattern set
+       (BTBHGPUSceneHeightFadePattern: 0 STABLE, the default, or 1 TEMPORAL), kept until the next call. */
+    uint8_t height_fade_pattern;
     /* RFC 0018 phase 2 (since 0.32.0; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_distortion_lift set (copied,
        its heightfield borrowed: btbh_gpu_window_volumes_forget_texture clears it), kept until the next call;
        heightfield NULL: none. */

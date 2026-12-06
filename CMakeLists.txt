@@ -1233,7 +1233,7 @@ if(BTBH_BUILD_GPU_SPIKE)
         )
 
         # RFC 0028 (0.31.0): the height fade's C copy (the steps, the band, the least opacity, NaN and the infinities,
-        # the phase) and its refusals, without a GPU.
+        # the phase; since 0.35.0 the temporal pattern's noise) and its refusals, without a GPU.
         add_executable(btbh_gpu_height_fade_test
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_height_fade_test.c"
         )
@@ -2550,7 +2550,9 @@ if(BTBH_BUILD_GPU_SPIKE)
         # the C copy (the cut height, the band's ramp, the least opacity, F 0 and A 1 to the byte, what lies below H and
         # behind a cut pixel, the shadows, the two paths alike), every file a frame can pick (shadows, cascades, cover,
         # lean), the refusals, the prewarm, a folder without the fade files, a negative control, and in runs (hidden
-        # windows).
+        # windows); since 0.35.0 the window's pattern (btbh_gpu_window_scene_set_height_fade_pattern: TEMPORAL's noise
+        # under FSR 3 and the phone TAAU alone, the count through present_views and renders into targets, the overrides,
+        # the refusals, the prewarm).
         add_executable(btbh_gpu_height_fade_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_height_fade_smoke.c"
         )
