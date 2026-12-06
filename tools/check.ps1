@@ -4,7 +4,8 @@
 # mesh queue, lit particle, lazy creation, HDR, distortion, distortion lift, cover, volumes, volume anchor, volume churn, SSR half, depth prepass, shadow PCF, lean, lean look, surface lost, upload batch, TAAU, soft fade, FX card, glTF winding and height fade smoke tests need a GPU and a display, which this machine has; those whose
 # scenes have same-material runs run again with BTBH_GPU_SCENE_RUNS=verify, the *_runs_verify tests, and the upload
 # batch smoke again with BTBH_GPU_UPLOAD_BATCH=0, its _off test) and compiles the
-# public headers on their own.
+# public headers on their own. The build also links the C core without assimp (btbh_gpu_no_assimp_link, since 0.33.0;
+# alone: cmake --build <dir> --target btbh_gpu_no_assimp_link).
 #
 #   powershell -ExecutionPolicy Bypass -File tools/check.ps1 [-BuildDir <dir>] [-SkipGpuTests]
 #

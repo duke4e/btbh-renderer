@@ -1,7 +1,8 @@
 #!/bin/sh
 # Local release check for the renderer on macOS (and Linux): builds the C core, every production shader
 # (SPIR-V, MSL, and metallib on macOS) and the native tests with the vendored SDL_shadercross, runs the tests
-# and compiles the public headers on their own.
+# and compiles the public headers on their own. The build also links the C core without assimp
+# (btbh_gpu_no_assimp_link, since 0.33.0; alone: cmake --build <dir> --target btbh_gpu_no_assimp_link).
 #
 #   tools/check.sh [build-dir]        SKIP_GPU_TESTS=1 skips the device, window, scene-target, scene target view, scene views, model-texture-share, font, SDF terrain, world detail, scene prewarm, scene flags, scene runs, RC tops, height lift, mesh queue, lit particle, lazy creation, HDR, distortion, distortion lift, cover, volumes, volume anchor, volume churn, SSR half, depth prepass, shadow PCF, lean, lean look, surface lost, upload batch, TAAU, decode pool, pipeline cache, soft fade, FX card, glTF winding and height fade smoke tests (and the *_runs_verify runs of those with same-material runs, and the upload batch smoke's _off run)
 #

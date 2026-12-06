@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.33.0: the library links without assimp
+
+On `fix/0.33.0-no-assimp-link` (from `release/0.32.0`, `cd6c9da6`), found by a reviewer who built the core without
+assimp. `btbh_gpu_model_set_debug_name` (`btbh_gpu_model.c`, a model's name for the cost log since 2026-10-16) was
+defined inside the `#if defined(BTBH_GPU_HAS_ASSIMP)` block beside the Assimp loader, but the glTF loader outside the
+block calls it too. A build without `BTBH_GPU_HAS_ASSIMP` (SwiftPM's on a platform other than macOS, Windows and Linux,
+or one made by hand; the CMake build always defines it) compiled, and every program that linked the model loader failed
+on that one unresolved symbol: 64 of the 75 programs of a check build with the define taken away (`/U`). Every release
+since 0.1.0 has it.
+
+- **The fix:** the function stays where it was, between the Assimp helpers and the Assimp loader; the `#if` closes
+  before it and opens again after it. Nothing else was missing: with the fix the same build links all 75 programs, and
+  the library compiles clean without assimp (`/W4 /WX`; clang's `-Wall -Wextra -Wpedantic -Werror` on the model file).
+- **The assimp build is unchanged:** `btbh_gpu_model.c` compiles to 0.32.0's object, byte for byte but the compile
+  time in its header; no other object changed. Shaders: unchanged.
+- **A guard:** `btbh_gpu_no_assimp_link` (with `BTBH_BUILD_GPU_NATIVE_TESTS`, so `check.ps1` and `check.sh` build it):
+  the library's sources compiled once more without `BTBH_GPU_HAS_ASSIMP` and linked whole into a program that runs
+  nothing, so a symbol only the assimp build defines fails the build. With 0.32.0's `btbh_gpu_model.c` it fails on the
+  same symbol. It costs one more compile of the library. Alone: `cmake --build <dir> --target btbh_gpu_no_assimp_link`.
+- **Checks** (Windows): `check.ps1` 89/89 with the guard built; `swift build`; the no-assimp build of every target
+  (the library, the 75 programs and the guard).
+
 ### 0.32.0: distortion sources on the height lift
 
 On `feature/0.32.0-distortion-lift` (from `release/0.30.0`, `d6e88048`), asked for by Be The Bullet Hell v2 on
