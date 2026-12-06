@@ -32,7 +32,8 @@ float btbh_height_fade_noise(float2 pixel, uint phase)
 // in the pattern (taken in reverse: 1 - s as SHATTER's coverage), so a share s of the pixels, to the nearest 1/16, is
 // cut (an exact half step keeps its pixel); in the temporal pattern where the same coverage 1 - s falls short of 1 -
 // the pixel's noise (s above the noise: s 0 cuts nothing, s 1 every pixel). Below H, r and s are 0 and nothing is cut;
-// a NaN H or F cuts nothing; a NaN s (a NaN y with B above 0) fails both compares alike, so both patterns cut it. The
+// a NaN H or F cuts nothing; a NaN s fails both compares alike, so both patterns cut it (in the C copy a NaN y with B
+// above 0 gives one; here whether a NaN y reaches s is the backend's clamp, which may give 0 and cut nothing). The
 // coverage is the stable pattern's, computed where it was before 0.35.0 (one use of s, the noise's branch after it), so
 // the stable path's operations are 0.34.0's.
 bool btbh_height_fade_cut(float2 pixel, float y, float4 custom, float2 band_least, uint phase)

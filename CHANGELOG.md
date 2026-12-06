@@ -18,7 +18,7 @@ noise, in a branch the stable pattern never takes), with the same names, so a ho
 other 138 are the base build's to the byte. On this PC (Vulkan, RTX 3070 Ti) a window that never calls the setter
 (CHIMERA, Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) draws the base build's frames to the byte; on Metal
 that waits for the Mac (For the Mac). Design, measures and decisions: [RFC 0028 phase 2](docs/rfc/0028-phase2.md).
-Review 1's fixes are in (Review 1, below).
+Review 1's and the delta review's fixes are in (below).
 
 #### Added
 
@@ -34,7 +34,8 @@ Review 1's fixes are in (Review 1, below).
   into a target) draws the stable pattern and leaves the turn where it is: without a temporal upscaler TEMPORAL is a
   no-op and never flickers at the frame rate. One count a window, moved once by a present that runs a temporal upscaler
   and returns `BTBH_GPU_OK` (a refused present leaves it); a prewarm moves nothing and makes what a STABLE window's
-  makes.
+  makes. Metal runs neither upscaler yet (FSR 3 keeps FSR 1 there, the TAAU runs as LINEAR), so on a Mac or an iPhone
+  TEMPORAL draws the stable pattern.
 - **`BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL`.**
 - **`BTBH_GPU_SCENE_HEIGHT_FADE=stable`** forces STABLE whatever the window's setting, for an A/B (`=temporal` forces
   TEMPORAL, `=0` ignores the bit, as before).
@@ -106,7 +107,7 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   starts up to the count's last 16; s 0 cut nowhere and s 1 everywhere, exactly, there and over all 65536 turns at 16
   pixels; a NaN share (a NaN y with B 1) cut by both patterns, a NaN y with B 0 cutting nothing; the region's share over
   16 frames within 1/512 of s. The order test: the enum's values and the macro.
-- **`btbh_gpu_height_fade_smoke`** (167 checks), both paths (the `_fade` file and the prepass): two windows present the
+- **`btbh_gpu_height_fade_smoke`** (168 checks), both paths (the `_fade` file and the prepass): two windows present the
   same frames, the tower unflagged and faded, and each frame's scene colour is matched against the C copy at the phase
   the window's count says and told apart from the stable pattern's and the next turn's (about 1,900 and 2,400 pixels off
   them). A fresh TEMPORAL window under FSR 3 takes turns 0 to 4; LINEAR and FSR 1 frames draw the stable pattern to the
@@ -117,11 +118,15 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   add; the check allows 8). Over the first 16 temporal frames no pixel of the faded region (6,092) was cut further than
   2 times from 16 s, and the region's share was 0.8001 against s 0.8. The phone TAAU turns it from a fresh window's
   first frame (on SPIR-V the check fails unless the TAAU runs; on Metal, which has no TAAU, it says SKIP). Every
-  setting's file, all 16 fade files with the lean ones, draws turns 0 and 1 under FSR 3 (its jitter off). A fresh
-  TEMPORAL window's first present, refused after its frame is prepared (a folder without the fade files: the faded
-  batch's pipeline), leaves the count: the next two take turns 0 and 1. In renders into a target the window's TEMPORAL
-  and `=stable` draw the stable frames to the byte; a TEMPORAL window's prewarm makes the STABLE one's 33 pipelines, and
-  its temporal frames make no pipeline or shader.
+  setting's file draws turns 0 and 1, the file each frame drew read from the window's lazy creation log (its pipeline
+  made by that frame, no other fade file's): all 16 fade files, 15 under FSR 3 (its jitter off) and the lean spot file
+  under the phone TAAU (a lean frame into FSR 3's six colour targets swaps it for the lean unshadowed file; the phone
+  draws it under the TAAU). A fresh TEMPORAL window's first present, refused after its frame is prepared (a folder
+  without the fade files: the faded batch's pipeline), leaves the count: the next two take turns 0 and 1. In renders
+  into a target the window's TEMPORAL and `=stable` draw the stable frames to the byte; a TEMPORAL window's prewarm
+  makes the STABLE one's 33 pipelines, and its temporal frames make no pipeline or shader. On Metal, where no temporal
+  upscaler runs, the smoke expects the stable pattern and a count that never moves, and its TAAU, per-file and
+  refused-present checks print SKIP.
 
 #### Decisions (the renderer's, recorded in the RFC)
 
@@ -143,17 +148,20 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 
 #### ADOPT (Be The Bullet Hell v2)
 
-1. **Pin and shaders:** `renderer.pin` to the release, then `tools/build_shaders.py`. Nothing else rebuilds them:
-   `cargo build` compiles the new C core but not the shaders, and `Gpu::open` (`gpu.rs` 2270 at BTBH `4714dc13a`) checks
-   only that each file is there. The sixteen fade shaders change (`production_prepass_fade.frag` and the fifteen
-   `production_model*_fade.frag`, metallibs too), with the same names and still 154 shaders, none new. A 0.34.0 fade
-   shader reads the new phase word (16 + q) as the 4 x 4 moved by (q & 3, (4 + q / 4) & 3): the turned 4 x 4 in a random
-   order, the crawl v2's look test rejected, drawn under TEMPORAL without an error, never the noise. **Check:**
-   `<target>/shaders/renderer.stamp` names the 0.35.0 commit; on screen, with FSR 3 and
-   `BTBH_GPU_SCENE_HEIGHT_FADE=temporal`, a faded window's frames show no 4-pixel period at rest or panning (v2's
-   4-pixel share of a faded window at the no-fade level, 0.2-0.4 % here; a 0.34.0 fade shader leaves the turned 4 x 4's
-   several percent, most clearly in a pan). The line for `build_shaders.py`'s docstring: "Renderer 0.35.0 changes the
-   sixteen fade shaders, none new".
+1. **Pin and shaders:** `renderer.pin` to the release, then `tools/build_shaders.py`. v2's own paths do it (at BTBH
+   `f8dc98042`): `play.cmd` when `renderer.pin` differs from the copy in `target\shaders` (70-71, 85-88, 97-100),
+   `tools/package.ps1` (67) and the `tools/build-*.sh` scripts always. `cargo build` and `cargo run` don't (they compile
+   the new C core alone), and `Gpu::open` (`gpu.rs` 2270) checks only that each file is there. The sixteen fade shaders
+   change (`production_prepass_fade.frag` and the fifteen `production_model*_fade.frag`, metallibs too), with the same
+   names and still 154 shaders, none new. A 0.34.0 fade shader reads the new phase word (16 + q) as the 4 x 4 moved by
+   (q & 3, (4 + q / 4) & 3): the turned 4 x 4 in a random order, the crawl v2's look test rejected, drawn under TEMPORAL
+   without an error, never the noise. **Check:** `<target>/shaders/renderer.stamp` names the 0.35.0 commit; on screen,
+   with FSR 3 and `BTBH_GPU_SCENE_HEIGHT_FADE=temporal`, a faded window's frames show no 4-pixel period at rest or
+   panning (v2's 4-pixel share of a faded window at the no-fade level, 0.2-0.4 % here; a 0.34.0 fade shader leaves the
+   turned 4 x 4's several percent, most clearly in a pan). `build_shaders.py`'s docstring takes the line "Renderer
+   0.35.0 changes the sixteen fade shaders, none new", and its "154 shaders from renderer 0.34.0, 0.33.0's byte for
+   byte; ..." (26-28) becomes "154 shaders from renderer 0.35.0, 0.34.0's but the sixteen fade shaders; 0.34.0's were
+   0.33.0's byte for byte; ...".
 2. **The bindings** (`btbh-gpu-sys`): nothing to add. The allowlists' patterns (`build.rs` 236-238 at BTBH `4714dc13a`:
    `btbh_gpu_.*`, `BTBHGPU.*`, `BTBH_GPU_.*`) bring `BTBHGPUSceneHeightFadePattern`,
    `btbh_gpu_window_scene_set_height_fade_pattern` and `BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL`. bindgen prefixes a
@@ -174,9 +182,9 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
    wants the choice in Options (or per occlusion mode), call it again on that change, between presents on the presenting
    thread (`present.rs` beside `set_height_fade_warm`, 119-120, is the place); never per frame.
 5. **It is a no-op without a temporal upscaler:** with FSR 1, Lanczos, LINEAR, SMAA or FXAA, in split co-op (two views
-   run FSR 1 in FSR 3's place) and in renders into a target, TEMPORAL draws the stable pattern and the turn waits: no
-   host check, no flicker at the frame rate, the same frames as now. The prewarm is unchanged (no new pipeline;
-   `set_height_fade_warm` as before).
+   run FSR 1 in FSR 3's place), in renders into a target and on Metal (a Mac, an iPhone: FSR 3 keeps FSR 1 there and the
+   TAAU runs as LINEAR), TEMPORAL draws the stable pattern and the turn waits: no host check, no flicker at the frame
+   rate, the same frames as now. The prewarm is unchanged (no new pipeline; `set_height_fade_warm` as before).
 6. **A/B and captures:** `BTBH_GPU_SCENE_HEIGHT_FADE=stable` and `=temporal` force the pattern over the setting, `=0`
    ignores the bit (read once a present). v2's deterministic frame captures with fades under FSR 3 or the TAAU change on
    every frame with TEMPORAL: take them with `=stable`.
@@ -190,7 +198,7 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
    1600 x 900, Ghost and Above): the 4-pixel pattern's energy in the moving faded region should fall to the no-fade
    level (it rose 3-35 % short of that with 0.34.0's `=temporal`), with the flicker there about that run's; watch slow
    vertical pans (about 1.24 render pixels a frame is the noise's worst speed). At 4K, FSR 3 at 1.5x. The TAAU half on
-   the Mac.
+   the Android phone (Vulkan): on Metal the TAAU runs as LINEAR, so a Mac shows the stable pattern.
 
 #### Known
 
@@ -201,6 +209,7 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   kept as a patch in the renderer sessions' notes folder (`renderer-0.35.0-fade-temporal-t4b.patch`).
 - **A fade shader from before 0.35.0 isn't caught at run time** (Decisions): with one, TEMPORAL draws the crawl. ADOPT
   step 1's stamp and look are the check.
+- **TEMPORAL does nothing on Metal** (a Mac, an iPhone) until FSR 3 or the TAAU runs there.
 - **No timed GPU cost** of the noise.
 - **Run only on Windows (Vulkan, RTX 3070 Ti).**
 
@@ -210,11 +219,13 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   and the scene smokes' against a 0.34.0 build's on Metal, 0 differing pixels. The stable path's MSL computes the
   coverage in 0.34.0's words, but the Apple compiler could still contract it differently and flip pixels a ULP from a
   step; if it does, that is the place to look.
-- **`btbh_gpu_height_fade_smoke` and `btbh_gpu_height_fade_test` on Metal** (`check.sh` runs them): the noise against
-  the C copy within the smoke's slack of 8 pixels (Metal's float contraction may differ); the TAAU check says SKIP there
-  (no TAAU on Metal).
+- **`btbh_gpu_height_fade_smoke` and `btbh_gpu_height_fade_test` on Metal** (`check.sh` runs them), never run there yet
+  (the fade smoke came after the Mac's last gate C, on 0.28.0): Metal draws no temporal frame (FSR 3 keeps FSR 1, the
+  TAAU runs as LINEAR), so the smoke expects the stable pattern everywhere and a count that never moves, and its TAAU,
+  per-file and refused-present checks print SKIP; 0.31.0's `=temporal` check, which expected a turn under FSR 3, expects
+  none there now. The CPU test is the C copy's, the same on every platform.
 - **The Swift layer on macOS** (`swift build`, and the two new tests with the GPU tests).
-- **The phone TAAU** look test in motion (v2's queued half).
+- **The phone TAAU** look test in motion (v2's queued half), on the Android phone.
 
 #### Review 1 (an independent review of `1e4fbc912`)
 
@@ -238,6 +249,28 @@ No blockers; one important finding and nine nits, all taken but the optional 16-
   the public header; ADOPT names v2's own words that go stale and `=stable` for captures; the two shader comments about
   phases 1..15 are current (the model file's is comment-only: its other 138 shaders are still the base build's to the
   byte); CONSUMERS.md's 0.35.0 paragraph is wrapped.
+
+#### Delta review (of `2c313c2dd`)
+
+Clean for release; four nits, all taken, and a fifth point found while taking the first:
+- **D1, the lean spot file under TEMPORAL:** the per-file check's lean spot row drew the lean unshadowed file (a lean
+  frame into FSR 3's six colour targets swaps it; `_lean_spot` writes one) and passed without looking. The row now runs
+  under the phone TAAU, where the file draws, as on the phone, and every row asserts the file its frame drew from the
+  window's lazy creation log (its pipeline made, no other fade file's), and the check that all 16 fade files were drawn.
+- **D2, ADOPT step 1's reason:** v2's `play.cmd` rebuilds the shaders when the pin changes, `package.ps1` and the
+  `build-*.sh` scripts always; only `cargo build` and `cargo run` skip them. The step says so, and gives the second
+  docstring edit ("154 shaders from renderer 0.35.0, ...").
+- **D3, the NaN comment:** `production_height_fade.hlsli` says that a NaN y reaching s is the C copy's case, and on the
+  GPU the backend's clamp's (which may give 0). Comment only: all 465 shader outputs are `2c313c2dd`'s to the byte.
+- **D4, the copied folder:** the refused present is made while the folder is there and asserted after its removal, with
+  the two turns, so a failure leaves no folder; the comment above `check_missing` says so.
+- **Metal** (found with D1): neither temporal upscaler runs on Metal, so the per-file and refused-present checks, the
+  prewarm check and `check_pattern`'s 16-frame average would have failed there (they asserted FSR 3 ran), and so would
+  0.31.0's `=temporal` check. They now expect the stable pattern and a still count on Metal, or print SKIP; the header,
+  ADOPT, Known and "For the Mac" say what TEMPORAL does there (nothing).
+
+After it: the smoke has 168 checks; `check.ps1` 91 of 91; `swift test` 312 tests, 0 failures (the 2 skipped as before);
+the shaders 465 of 465 as `2c313c2dd`'s, so 433 of 465 as 0.34.0's.
 
 ### 0.34.0: the lean surface detail baked when the host says (RFC 0031, phase 1)
 

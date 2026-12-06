@@ -41,10 +41,14 @@
  *   with =temporal turns; the refused values (2, 0xffffffff, a NULL window) keep the pattern it had. Over the first 16
  *   temporal frames each pixel is cut within 2 times of 16 s (11 to 14 of 16 at s 0.8, but where a frame's few odd
  *   pixels moved it) and the region's share is s within 1/128. The phone TAAU turns it from a fresh window's first
- *   frame too (it must run on SPIR-V; on Metal, which builds no TAAU shader, the check prints SKIP). Every setting's
- *   _fade file and the prepass draw the noise under FSR 3 (a fresh TEMPORAL window each, turns 0 and 1). A present
- *   refused after its frame is prepared (the fade files missing) leaves the count. A TEMPORAL window's prewarm makes
- *   what a STABLE one's makes, and its temporal frames make no pipeline or shader.
+ *   frame too (it must run on SPIR-V). Every setting's _fade file and the prepass draw the noise (a fresh TEMPORAL
+ *   window each, turns 0 and 1, the file each frame drew read from the lazy creation log): FSR 3 for 15 of the 16
+ *   files, the phone TAAU for the lean spot file, which a frame into FSR 3's six targets swaps for the lean unshadowed
+ *   one. A present refused after its frame is prepared (the fade files missing) leaves the count. A TEMPORAL window's
+ *   prewarm makes what a STABLE one's makes, and its temporal frames make no pipeline or shader. Metal runs neither
+ *   temporal upscaler (FSR 3 keeps FSR 1 there, the TAAU runs as LINEAR), so there TEMPORAL and =temporal draw the
+ *   stable pattern and the count never moves: the checks expect that, and the TAAU, per-file and refused-present
+ *   checks print SKIP.
  * - Negative controls (each shows the checks can fail): the prepassed faded batch's opaque pipelines at LESS_EQUAL
  *   instead of EQUAL (a test-only hook, btbh_gpu_scene_set_height_fade_test_compare) let the cut fragments of the tower
  *   drawn last through, which the checks count; with the fade switched off the cut set check counts every pixel the C
@@ -1697,7 +1701,12 @@ static void check_temporal(BTBHGPUDevice *device) {
         printf("  %s: two stable windows differ in %u pixels; the turning pattern's against the stable in %u\n",
             path == 1u ? "prepass" : "_fade file", control, turned);
         if (control == 0u) {
+#if defined(__APPLE__)
+            /* (Metal keeps FSR 1 for FSR 3, so =temporal has no temporal frame to turn: the frames are the stable.) */
+            assert(turned == 0u);
+#else
             assert(turned > 100u);
+#endif
             checks += 1;
         } else {
             printf("  (FSR 3's frames aren't the same run to run here: the turn isn't told apart)\n");
@@ -1735,6 +1744,16 @@ static void temporal_post(Scene *scene, uint8_t upscale_mode) {
     scene->post.temporal_frame_seconds = 1.0f / 60.0f;
     scene->post.temporal_meters_per_unit = 1.0f;
     scene->post.temporal_reactive_scale = 0.3f;
+}
+
+/* Whether a frame that asked for FSR 3 ran what this backend runs: FSR 3 on Vulkan; on Metal FSR 3's passes have no
+   metallib, so it keeps FSR 1 (btbh_gpu_fsr3.c), and no frame there is temporal. */
+static bool fsr3_as_backend(uint8_t mode) {
+#if defined(__APPLE__)
+    return mode != BTBH_GPU_SCENE_UPSCALE_FSR3;
+#else
+    return mode == BTBH_GPU_SCENE_UPSCALE_FSR3;
+#endif
 }
 
 /* One frame by `call`; returns the upscale mode it ran, and (but for a render into a target, whose runtime is its own)
@@ -2016,6 +2035,13 @@ static void check_pattern(BTBHGPUDevice *device) {
                 free(t_colour);
             }
         }
+#if defined(__APPLE__)
+        /* Metal: FSR 3 keeps FSR 1 there, so no frame drew the temporal pattern and the count never moved. */
+        printf("  %son Metal no temporal frame (FSR 3 keeps FSR 1): %u frames averaged, the count %u\n",
+            path == 1u ? "prepass, " : "", averaged, count);
+        assert(averaged == 0u && count == 0u);
+        (void)averaged_off;
+#else
         /* Over the first 16 temporal frames (turns 0..15) every pixel was cut within 2 times of 16 s (s = F (1 - A) =
            0.8: 11 to 14 times), but where one of those frames' few odd pixels moved it; the region's share is s. */
         uint32_t pixels = 0u;
@@ -2035,6 +2061,7 @@ static void check_pattern(BTBHGPUDevice *device) {
             pixels, outside, averaged_off, mean, share);
         assert(averaged == 16u && count == 18u && pixels > 2000u && outside <= averaged_off);
         assert(fabs(mean - share) <= 1.0 / 128.0);
+#endif
         checks += 1;
         close_window(&t);
         close_window(&u);
@@ -2091,57 +2118,102 @@ static void check_pattern_taau(BTBHGPUDevice *device) {
 #endif
 }
 
-/* Every setting's _fade file and the prepass draw the noise (review 1: the window checks above draw the sun's file and
-   the prepass alone): per setting a fresh TEMPORAL window presents the faded tower under FSR 3 through its _fade file
-   (turn 0), then through the prepass (turn 1), each frame matched against the C copy as check_pattern's are, against
-   the unflagged tower a STABLE window presents. FSR 3's jitter is off (BTBH_FSR3_JITTER=off), so the two windows need
-   not present alike. */
+/* Every setting's _fade file and the prepass draw the noise (review 1; the delta review: the file each frame drew is
+   read from the window's lazy creation log, so a frame that swaps its file fails). Per setting a fresh TEMPORAL window
+   T presents the faded tower through its _fade file (turn 0), then through the prepass (turn 1), and a STABLE window U
+   the unflagged tower in step; each T frame is matched against the C copy as check_pattern's are. FSR 3 draws 15 of the
+   16 files. The lean spot file writes one colour target, so a lean frame with the spot's share into FSR 3's six takes
+   the lean unshadowed file (btbh_gpu_scene_lean_set): its row runs under the phone TAAU, as the phone draws it. FSR 3's
+   jitter is off (BTBH_FSR3_JITTER=off). Metal runs neither temporal upscaler, so there the check prints SKIP. */
 static void check_pattern_files(BTBHGPUDevice *device) {
-    puts("the temporal pattern through every setting's file and the prepass (FSR 3, its jitter off):");
+    puts("the temporal pattern through every setting's file and the prepass (FSR 3, its jitter off; the lean spot "
+        "file under the TAAU):");
+#if defined(__APPLE__)
+    (void)device;
+    puts("  SKIP: neither temporal upscaler runs on Metal (FSR 3 keeps FSR 1, the TAAU runs as LINEAR)");
+#else
     static Face face;
     const Camera camera = main_camera();
     face_of(&camera, 0.0f, &face);
     set_env("BTBH_FSR3_JITTER", "off");
+    const char *drawn[SETTING_COUNT + 1u];
+    uint32_t drawn_count = 0u;
     for (size_t index = 0u; index < SETTING_COUNT; ++index) {
         const Setting *setting = &settings[index];
+        const bool taau = strcmp(setting->fade_file, "production_model_lean_spot_fade.frag") == 0;
+        const uint8_t upscale =
+            taau ? (uint8_t)BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE : (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3;
         static Scene unflagged_scene;
         static Scene faded_scene;
+        static LazyLog log;
         SmokeWindow u = open_window(device);
         SmokeWindow t = open_window(device);
         Tower tower = tower_default();
         build(&unflagged_scene, &u, setting, &tower);
-        temporal_post(&unflagged_scene, BTBH_GPU_SCENE_UPSCALE_FSR3);
-        uint8_t *u_colour = NULL;
-        const uint8_t u_mode = pattern_frame(&u, &unflagged_scene, PATTERN_PRESENT, &u_colour);
+        temporal_post(&unflagged_scene, upscale);
         BTBHGPUSceneReport report;
         assert(btbh_gpu_window_scene_set_height_fade_pattern(t.window, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL,
             &report) == BTBH_GPU_OK);
+        btbh_gpu_window_set_lazy_creation_log_enabled(t.window, 1u);
+        read_lazy(t.window, &log);
         for (uint32_t path = 0u; path < 2u; ++path) {
+            const char *file = path == 1u ? "production_prepass_fade.frag" : setting->fade_file;
             tower.faded = true;
             tower.prepass = path == 1u;
             build(&faded_scene, &t, setting, &tower);
-            temporal_post(&faded_scene, BTBH_GPU_SCENE_UPSCALE_FSR3);
+            temporal_post(&faded_scene, upscale);
+            uint8_t *u_colour = NULL;
             uint8_t *t_colour = NULL;
+            const uint8_t u_mode = pattern_frame(&u, &unflagged_scene, PATTERN_PRESENT, &u_colour);
             const uint8_t t_mode = pattern_frame(&t, &faded_scene, PATTERN_PRESENT, &t_colour);
-            if (t_mode != BTBH_GPU_SCENE_UPSCALE_FSR3 || u_mode != t_mode) {
-                fprintf(stderr, "%s: FSR 3 didn't run: upscale modes %u and %u\n", setting->name, (unsigned)u_mode,
-                    (unsigned)t_mode);
+            read_lazy(t.window, &log);
+            if (t_mode != upscale || u_mode != t_mode) {
+                fprintf(stderr, "%s: the upscaler didn't run: upscale modes %u and %u, not %u\n", setting->name,
+                    (unsigned)u_mode, (unsigned)t_mode, (unsigned)upscale);
             }
-            assert(u_mode == BTBH_GPU_SCENE_UPSCALE_FSR3 && t_mode == BTBH_GPU_SCENE_UPSCALE_FSR3);
-            char what[160];
-            (void)snprintf(what, sizeof(what), "%s, %s", setting->name,
-                path == 1u ? "production_prepass_fade.frag" : setting->fade_file);
+            assert(u_mode == upscale && t_mode == upscale);
+            /* The file the frame drew: its pipeline made by this frame, and no other fade file opened or drawn (the
+               log names a pipeline's shaders as "fs=<file>", a shader it opens by its file name). */
+            char needle[96];
+            (void)snprintf(needle, sizeof(needle), "fs=%s", file);
+            const uint32_t named = lazy_count(&log, needle, NULL);
+            uint32_t other = 0u;
+            for (uint32_t entry = 0u; entry < log.count; ++entry) {
+                if (strstr(log.entries[entry].name, "_fade.frag") != NULL &&
+                    strstr(log.entries[entry].name, file) == NULL) {
+                    other += 1u;
+                    printf("  %s: another fade file's pipeline: %s\n", setting->name, log.entries[entry].name);
+                }
+            }
+            char what[192];
+            (void)snprintf(what, sizeof(what), "%s, %s (%s; made %u of its pipelines, %u of another fade file)",
+                setting->name, file, taau ? "the TAAU" : "FSR 3", named, other);
             const uint32_t cut = pattern_read(&face, u_colour, t_colour, NULL);
             (void)pattern_expect(&face, cut, (int)btbh_gpu_height_fade_temporal_phase(path),
                 btbh_gpu_height_fade_temporal_phase(path + 1u), what);
+            assert(named >= 1u && other == 0u);
+            bool seen = false;
+            for (uint32_t known = 0u; known < drawn_count; ++known) {
+                seen = seen || strcmp(drawn[known], file) == 0;
+            }
+            if (!seen) {
+                assert(drawn_count < SETTING_COUNT + 1u);
+                drawn[drawn_count++] = file;
+            }
+            free(u_colour);
             free(t_colour);
         }
+        btbh_gpu_window_set_lazy_creation_log_enabled(t.window, 0u);
+        read_lazy(t.window, &log);
         checks += 1;
-        free(u_colour);
         close_window(&t);
         close_window(&u);
     }
+    printf("  %u fade files drawn under TEMPORAL, each named by its frame's pipelines\n", drawn_count);
+    assert(drawn_count == 16u);
+    checks += 1;
     set_env("BTBH_FSR3_JITTER", NULL);
+#endif
 }
 
 static void build_templates(Scene *scene, const SmokeWindow *smoke, const Setting *setting, bool faded);
@@ -2171,14 +2243,14 @@ static void check_pattern_prewarm(BTBHGPUDevice *device) {
         if (result != BTBH_GPU_OK) {
             fprintf(stderr, "prewarm: %s\n", report.message);
         }
-        assert(result == BTBH_GPU_OK && report.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3);
+        assert(result == BTBH_GPU_OK && fsr3_as_backend(report.upscale_mode));
         const BTBHGPUCreationStats prewarmed = creation_stats();
         made[which] = prewarmed.graphics_pipelines - before.graphics_pipelines;
         if (which == 1u) {
             btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
             for (uint32_t frame = 0u; frame < 6u; ++frame) {
                 uint8_t *colour = NULL;
-                assert(pattern_frame(&smoke, &scene, PATTERN_PRESENT, &colour) == BTBH_GPU_SCENE_UPSCALE_FSR3);
+                assert(fsr3_as_backend(pattern_frame(&smoke, &scene, PATTERN_PRESENT, &colour)));
                 free(colour);
             }
             static LazyLog log;
@@ -2565,6 +2637,25 @@ static bool remove_folder(const char *path, uint32_t *removed) {
     return all;
 }
 
+/* Review 1 (0.35.0): a present refused after its frame is prepared leaves the temporal pattern's count. A fresh
+   TEMPORAL window under FSR 3 (its jitter off, so the unflagged window needs no matching frames) presents the faded
+   tower first through `fadeless`, the folder without the fade files: refused when the opaque pass makes the faded
+   batch's pipeline, after btbh_gpu_scene_prepare_frame (the window's pipelines are made once, so this has to be its
+   first faded frame). Then through the full folder twice: turns 0 and 1 (with the count moved in prepare_frame, as
+   before the fix, 1 and 2). refused_count_begin makes the refused present while the folder is there and keeps what it
+   said; refused_count_check, after the folder's removal (so a failing assert leaves no folder behind), asserts it and
+   draws the two turns. Metal runs no temporal upscaler (the count never moves there): SKIP. */
+typedef struct RefusedCount {
+    bool ran;
+    SmokeWindow u;
+    SmokeWindow t;
+    Scene unflagged_scene;
+    Scene faded_scene;
+    BTBHGPUResult refused;
+    char message[256];
+} RefusedCount;
+
+#if !defined(__APPLE__)
 /* A window present of `scene` through `set` (the window's frame, not read back); its result. */
 static BTBHGPUResult present_through(SmokeWindow *smoke, const ShaderSet *set, const Scene *scene,
     BTBHGPUSceneReport *report) {
@@ -2576,39 +2667,49 @@ static BTBHGPUResult present_through(SmokeWindow *smoke, const ShaderSet *set, c
         &scene->lighting, &scene->post, &scene->instances[0][0], scene->instance_count, scene->instance_count,
         scene->batches, scene->batch_count, 20u, 30u, 60u, 255u, report);
 }
+#endif
 
-/* Review 1 (0.35.0): a present refused after its frame is prepared leaves the temporal pattern's count. A fresh
-   TEMPORAL window under FSR 3 (its jitter off, so the unflagged window needs no matching frames) presents the faded
-   tower first through `fadeless`, the folder without the fade files: refused when the opaque pass makes the faded
-   batch's pipeline, after btbh_gpu_scene_prepare_frame (the window's pipelines are made once, so this has to be its
-   first faded frame). Then through the full folder twice: turns 0 and 1 (with the count moved in prepare_frame, as
-   before the fix, 1 and 2). */
-static void check_refused_count(BTBHGPUDevice *device, const ShaderSet *fadeless) {
+static void refused_count_begin(BTBHGPUDevice *device, const ShaderSet *fadeless, RefusedCount *state) {
+    state->ran = false;
+#if defined(__APPLE__)
+    (void)device;
+    (void)fadeless;
+#else
+    set_env("BTBH_FSR3_JITTER", "off");
+    state->u = open_window(device);
+    state->t = open_window(device);
+    Tower tower = tower_default();
+    build(&state->unflagged_scene, &state->u, &settings[0], &tower);
+    temporal_post(&state->unflagged_scene, BTBH_GPU_SCENE_UPSCALE_FSR3);
+    tower.faded = true;
+    build(&state->faded_scene, &state->t, &settings[0], &tower);
+    temporal_post(&state->faded_scene, BTBH_GPU_SCENE_UPSCALE_FSR3);
+    BTBHGPUSceneReport report;
+    assert(btbh_gpu_window_scene_set_height_fade_pattern(state->t.window, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL,
+        &report) == BTBH_GPU_OK);
+    state->refused = present_through(&state->t, fadeless, &state->faded_scene, &report);
+    (void)snprintf(state->message, sizeof(state->message), "%s", report.message);
+    printf("  a fresh TEMPORAL window's first present, through it: %s\n", state->message);
+    state->ran = true;
+#endif
+}
+
+static void refused_count_check(RefusedCount *state) {
+    if (!state->ran) {
+        puts("  SKIP: the count on a refused present (no temporal upscaler on Metal: the count never moves there)");
+        return;
+    }
+    assert(state->refused == BTBH_GPU_INVALID_ARGUMENT && strstr(state->message, "is missing") != NULL);
     static Face face;
     const Camera camera = main_camera();
     face_of(&camera, 0.0f, &face);
-    set_env("BTBH_FSR3_JITTER", "off");
-    static Scene unflagged_scene;
-    static Scene faded_scene;
-    SmokeWindow u = open_window(device);
-    SmokeWindow t = open_window(device);
-    Tower tower = tower_default();
-    build(&unflagged_scene, &u, &settings[0], &tower);
-    temporal_post(&unflagged_scene, BTBH_GPU_SCENE_UPSCALE_FSR3);
-    tower.faded = true;
-    build(&faded_scene, &t, &settings[0], &tower);
-    temporal_post(&faded_scene, BTBH_GPU_SCENE_UPSCALE_FSR3);
-    BTBHGPUSceneReport report;
-    assert(btbh_gpu_window_scene_set_height_fade_pattern(t.window, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL,
-        &report) == BTBH_GPU_OK);
-    const BTBHGPUResult refused = present_through(&t, fadeless, &faded_scene, &report);
-    printf("  a fresh TEMPORAL window's first present, through it: %s\n", report.message);
-    assert(refused == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "is missing") != NULL);
     uint8_t *u_colour = NULL;
-    assert(pattern_frame(&u, &unflagged_scene, PATTERN_PRESENT, &u_colour) == BTBH_GPU_SCENE_UPSCALE_FSR3);
+    assert(pattern_frame(&state->u, &state->unflagged_scene, PATTERN_PRESENT, &u_colour) ==
+        BTBH_GPU_SCENE_UPSCALE_FSR3);
     for (uint32_t turn = 0u; turn < 2u; ++turn) {
         uint8_t *t_colour = NULL;
-        assert(pattern_frame(&t, &faded_scene, PATTERN_PRESENT, &t_colour) == BTBH_GPU_SCENE_UPSCALE_FSR3);
+        assert(pattern_frame(&state->t, &state->faded_scene, PATTERN_PRESENT, &t_colour) ==
+            BTBH_GPU_SCENE_UPSCALE_FSR3);
         char what[96];
         (void)snprintf(what, sizeof(what), "then through the full folder, turn %u", turn);
         const uint32_t cut = pattern_read(&face, u_colour, t_colour, NULL);
@@ -2618,15 +2719,16 @@ static void check_refused_count(BTBHGPUDevice *device, const ShaderSet *fadeless
     }
     checks += 1;
     free(u_colour);
-    close_window(&t);
-    close_window(&u);
+    close_window(&state->t);
+    close_window(&state->u);
     set_env("BTBH_FSR3_JITTER", NULL);
 }
 
 /* A shader folder without the fade files (shaders from before 0.31.0): a faded render fails naming its file; an
    unflagged one draws as with the full folder, to the byte; a TEMPORAL window's faded present through it is refused and
-   leaves the count (check_refused_count). The folder is the run's own (its runs mode and a tick in its name), removed
-   before the checks' asserts, and an earlier crashed run's of the same mode (older than ten minutes) first. */
+   leaves the count (refused_count_begin and _check). The folder is the run's own (its runs mode and a tick in its
+   name), removed before any of the checks' asserts, and an earlier crashed run's of the same mode (older than ten
+   minutes) first. */
 static void check_missing(BTBHGPUDevice *device) {
     puts("a shader folder without the fade files:");
     static ShaderCopy copy;
@@ -2691,7 +2793,8 @@ static void check_missing(BTBHGPUDevice *device) {
     free(old_plain);
     free(new_plain);
     close_window(&smoke);
-    check_refused_count(device, &old);
+    static RefusedCount refused_count;
+    refused_count_begin(device, &old, &refused_count);
     uint32_t removed = 0u;
     if (remove_folder(copy.to, &removed)) {
         printf("  the %u copies and their folder removed\n", removed);
@@ -2714,6 +2817,7 @@ static void check_missing(BTBHGPUDevice *device) {
     assert(prepassed_result == BTBH_GPU_INVALID_ARGUMENT);
     assert(strstr(prepassed_report.message, "A faded batch's fragment shader, production_prepass_fade.frag") != NULL);
     checks += 1;
+    refused_count_check(&refused_count);
 }
 
 /* ------------------------------------------------------------------------------------------------- runs */

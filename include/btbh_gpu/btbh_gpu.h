@@ -5825,8 +5825,9 @@ typedef enum BTBHGPUSceneHeightFadePattern {
      FSR 3 where it doesn't run (it falls back to FSR 1), two views (present_views with clipped views: split co-op runs
      no temporal upscaler), a render into a target and its views (renderer-owned, apart from the window's history),
      a prewarm. So without a temporal upscaler TEMPORAL changes nothing, and the pattern never flickers at the frame
-     rate. One count a window: a frame of one view (present, present_views with one view) takes the next place once the
-     present returns BTBH_GPU_OK (a refused present leaves the count where it was).
+     rate. On Metal neither upscaler runs yet (FSR 3 keeps FSR 1, the TAAU runs as LINEAR), so there TEMPORAL draws the
+     stable pattern. One count a window: a frame of one view (present, present_views with one view) takes the next
+     place once the present returns BTBH_GPU_OK (a refused present leaves the count where it was).
    - Cost: about a dozen ALU a faded fragment on a temporal frame (the noise, in a branch on the phase, uniform over the
      draw), none on any other frame; the phase rides in the word it had (the prepass's fade block's z and the _fade
      files' lamp_controls.z); no new shader or pipeline, so a prewarm covers both patterns.
