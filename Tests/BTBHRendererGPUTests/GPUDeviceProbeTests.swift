@@ -111,4 +111,83 @@ final class GPUDeviceProbeTests: XCTestCase {
             XCTFail("unexpected pipeline cache state \(status.state): \(status.message)")
         }
     }
+
+    /// The lean surface detail's bake through Swift (since 0.34.0, RFC 0031): a device without the flag says so and
+    /// holds nothing; an explicit one says so; a missing shader throws the renderer's words and holds nothing; with
+    /// the shader folder, the bake is `.baked` (4,194,300 bytes, held by the device), again `.held` at no cost; a
+    /// device shut down has no status and throws.
+    func testLeanDetailBakeThroughSwift() throws {
+        let request = GPUBackendRequest.platformDefault
+        let plain = try GPUDeviceProbe(request: request, debugMode: false)
+        let none = try XCTUnwrap(plain.leanDetailStatus)
+        XCTAssertEqual(none.source, .notHeld)
+        XCTAssertFalse(none.isHeld)
+        XCTAssertFalse(none.isExplicit)
+        XCTAssertEqual(none.refusedCalls, 0)
+        XCTAssertEqual(none.bytes, 0)
+        plain.shutdown()
+
+        let probe = try GPUDeviceProbe(request: request, debugMode: false, leanDetailExplicit: true)
+        let fresh = try XCTUnwrap(probe.leanDetailStatus)
+        XCTAssertTrue(fresh.isExplicit)
+        XCTAssertEqual(fresh.source, .notHeld)
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("btbh-lean-detail-\(UUID().uuidString)")
+        XCTAssertThrowsError(try probe.bakeLeanDetail(
+            bakeFragmentShaderPath: missing.appendingPathComponent("production_detail_bake.frag.spv").path,
+            postVertexShaderPath: missing.appendingPathComponent("production_post.vert.spv").path
+        )) { error in
+            guard case let GPULeanDetailBakeError.failed(result, message) = error else {
+                return XCTFail("\(error)")
+            }
+            XCTAssertEqual(result, Int32(truncatingIfNeeded: BTBH_GPU_INVALID_ARGUMENT.rawValue))
+            XCTAssertTrue(
+                message.hasPrefix("btbh_gpu_device_bake_lean_detail: production_detail_bake.frag.spv"),
+                message
+            )
+        }
+        let failed = try XCTUnwrap(probe.leanDetailStatus)
+        XCTAssertFalse(failed.isHeld)
+        XCTAssertEqual(failed.bytes, 0)
+
+        guard let folder = ProcessInfo.processInfo.environment["BTBH_GPU_SHADER_DIR"] else {
+            probe.shutdown()
+            throw XCTSkip("BTBH_GPU_SHADER_DIR names no shader folder for the bake")
+        }
+        let shaderExtension = request == .vulkan ? "spv" : "metallib"
+        let directory = URL(fileURLWithPath: folder)
+        func path(_ name: String) -> String {
+            directory.appendingPathComponent("\(name).\(shaderExtension)").path
+        }
+        let baked = try probe.bakeLeanDetail(
+            bakeFragmentShaderPath: path("production_detail_bake.frag"),
+            postVertexShaderPath: path("production_post.vert")
+        )
+        XCTAssertEqual(baked.source, .baked)
+        XCTAssertTrue(baked.isHeld)
+        XCTAssertTrue(baked.isHeldByDevice)
+        XCTAssertEqual(baked.bytes, 4_194_300)
+        XCTAssertGreaterThan(baked.milliseconds, 0)
+        XCTAssertTrue(baked.message.hasPrefix("baked by btbh_gpu_device_bake_lean_detail in "), baked.message)
+        let again = try probe.bakeLeanDetail(
+            bakeFragmentShaderPath: path("production_detail_bake.frag"),
+            postVertexShaderPath: path("production_post.vert")
+        )
+        XCTAssertEqual(again.source, .held)
+        XCTAssertEqual(again.milliseconds, 0)
+        let status = try XCTUnwrap(probe.leanDetailStatus)
+        XCTAssertEqual(status.source, .baked)
+        XCTAssertEqual(status.milliseconds, baked.milliseconds)
+        probe.shutdown()
+        XCTAssertNil(probe.leanDetailStatus)
+        XCTAssertThrowsError(try probe.bakeLeanDetail(
+            bakeFragmentShaderPath: path("production_detail_bake.frag"),
+            postVertexShaderPath: path("production_post.vert")
+        )) { error in
+            XCTAssertEqual(error as? GPULeanDetailBakeError, .failed(
+                result: Int32(truncatingIfNeeded: BTBH_GPU_INVALID_ARGUMENT.rawValue),
+                message: "btbh_gpu_device_bake_lean_detail: the device is NULL or shut down"
+            ))
+        }
+    }
 }

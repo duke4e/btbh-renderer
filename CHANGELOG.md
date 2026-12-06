@@ -6,6 +6,168 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.34.0: the lean surface detail baked when the host says (RFC 0031, phase 1)
+
+On `feature/0.34.0-detail-bake` (from `release/0.33.0` at `1a8a2098a` and RFC 0031's draft, `525f607fa`), asked for by
+Be The Bullet Hell v2: its note on 0.25.0 asked for the bake's 0.25-0.34 s at every launch to come off the start. Built
+with v2's answers of 2026-12-06: every default of the RFC's questions but question 3, where a release build catches
+a refusal, bakes and retries the call once (Decisions, below). Phase 1 only (B, the host-timed bake); phase 2 (A, the
+disk cache) waits for the phone's measurement (M1). Additive and opt-in: one device flag (in the device options'
+first reserved word), two functions, two structs, two enums, one `HAS_` macro, and the Swift layer's mirror. No
+shader changes: the 465 shader outputs are `1a8a2098a`'s build's to the byte. A device without the flag that never
+makes the call (CHIMERA, Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) runs 0.33.0's code path.
+
+#### Added
+
+- **`btbh_gpu_device_bake_lean_detail(device, bake, status)`** with **`BTBHGPULeanDetailBake`** (the bake shader's
+  path, `production_detail_bake.frag`; the post vertex shader's, `production_post.vert`; the format; `cache_path`,
+  phase 2's, refused when not NULL or ""; reserved words, refused when not zero). It runs 0.25.0's bake now (the same
+  function the first lean pipeline runs: 30 draws into 3 layers of 512 x 512 RGBA8 with 10 mips, 4,194,300 bytes,
+  waited for) and makes the device hold the array until `btbh_gpu_device_shutdown`: no window's release releases it,
+  and no lean frame or prewarm bakes again, a tier switch included. It needs no window. On a device that holds the
+  array already: `BTBH_GPU_OK` and `HELD`, nothing done (0 ms), the device holding it from then on.
+  `BTBH_GPU_INVALID_ARGUMENT` for a NULL or shut-down device, a NULL bake, a non-zero reserved word, a format other
+  than SPIR-V or metallib, a `cache_path`, a path NULL, empty or longer than 1023 bytes, or a shader file missing or
+  empty (checked before anything is made, named first, then its path); `BTBH_GPU_DEVICE_FAILURE` when SDL fails. A
+  failure holds nothing new, an explicit device keeps refusing, and the call may be made again.
+- **`btbh_gpu_device_lean_detail_status(device, status)`** with **`BTBHGPULeanDetailStatus`**: how the array was made
+  (`BTBHGPULeanDetailSource`: `NONE`, `BAKED`, `HELD` as a call's outcome only, `LOADED` for phase 2), whether the
+  device holds it and holds it until its shutdown, the explicit mode and `refused_calls`, the bytes, and the last
+  bake's milliseconds with its parts (the shaders, pipeline, array and sampler made; the draws, waited for), whoever
+  baked: the call or a lean pipeline. Phase 2's cache fields are 0. The message is the device's last word: a bake, a
+  call's outcome or error, a refusal.
+- **`BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT`** (`BTBHGPUDeviceFlags`, in **`BTBHGPUDeviceOptions.flags`**): the bake
+  only by the call. Until it succeeds, each lean call of the device's windows returns `BTBH_GPU_INVALID_ARGUMENT` as
+  its first step: `btbh_gpu_window_scene_present_instances`, `_present_instances_with_visibility`, `_present_views`,
+  `_render_to_target`, `_render_to_target_view`, `_prewarm`, `_prewarm_views`, `_prewarm_render_to_target` and
+  `_prewarm_render_to_target_view`, lean by the post bit or by `BTBH_GPU_SCENE_LEAN=1`. The report says
+  "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: the lean surface detail isn't baked: the device is
+  BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT; call btbh_gpu_device_bake_lean_detail before any lean call (refused: <the
+  call>)"; the device logs it once (`SDL_Log`, logcat on Android) and counts every refusal. A refusal leaves nothing
+  behind: no runtime, target, pipeline or shader made, no swapchain texture acquired, no command buffer, no frame
+  begun, no HDR frame start, no prewarm count, no pipeline cache save, no frame counted. **Refused, then the call, then
+  the same call again is supported** (v2's release builds do it once, after a warning). Full calls are unaffected; a
+  lean call with the radiance cascades on gets the lean tier's cascades error (RFC 0022), uncounted.
+- **`BTBH_GPU_HAS_LEAN_DETAIL_BAKE`.**
+- **The Swift layer:** `GPUDeviceProbe(..., leanDetailExplicit:)`, `.leanDetailStatus` and
+  `.bakeLeanDetail(bakeFragmentShaderPath:postVertexShaderPath:)` (the device's format), the same on
+  `GPUWindowProbe`; `GPUPlatform.leanDetailExplicit` (for the next `openWindow`'s device), `.leanDetailStatus` and
+  `.bakeLeanDetail()` (from its shader folder); `GPULeanDetailSource` (`.notHeld`, `.baked`, `.held`, `.loaded`),
+  `GPULeanDetailStatus` and `GPULeanDetailBakeError`.
+- **`btbh_gpu_lean_detail_bake_smoke`** (Checks).
+
+#### Changed
+
+- **`BTBHGPUDeviceOptions.reserved[7]` is `flags` and `reserved[6]`:** the same 64 bytes, every field in its place. An
+  unknown bit is refused (`BTBH_GPU_INVALID_ARGUMENT`, `BTBH_GPU_ERROR_STAGE_DEVICE_PROPERTIES`), as any non-zero
+  reserved word was. Bindings that name the array rename it.
+- **The bake is the device's** (`btbh_gpu_scene_lean_detail_bake`, the same body): the runtime path and the call both
+  run it, and it records the status. The stdout line is said once a process, as before.
+
+#### Identity
+
+- **Shaders:** none changed. The 465 outputs (154 shaders' SPIR-V, MSL and reflection, and the assets) are the
+  `1a8a2098a` build's (`btbh-wt-0330-release`) byte for byte, and this branch's own build's before and after.
+- **A device without the flag and the call** (CHIMERA, Tyrian3D, v1): the lean look smoke built at `1a8a2098a` and at
+  this branch, each from its own build, writes 124 of 124 pictures equal to the byte
+  (`BTBH_LEAN_LOOK_SMOKE_DUMP`), and the two runs' logs differ only in times and paths. In the code, the refusal returns
+  at its first test on such a device, and the first lean pipeline bakes, holds and releases as before.
+- **An explicit device after the call:** its lean frames are the implicit device's to the byte (0 px), all five kinds;
+  its array is the implicit bake's (0 of 4,194,300 bytes). After a refusal and the call, each retry is a device
+  without the flag's to the byte, and its lazy creation log the same entry for entry.
+- **`check.ps1` 91/91,** with the GPU smokes: every other smoke's pictures and checks as before.
+
+#### Checks
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 91/91** (0.33.0's 90 and the new smoke), **154 shaders** with SPIR-V and MSL, the public headers C11
+  and C++17 with `/W4 /WX`.
+- **`swift build`** complete, no warnings; **`swift test` with the GPU tests** (`BTBH_ENABLE_GPU_TESTS=1`, linked
+  against this build's SDL and assimp with `-Xlinker /LIBPATH:`): 310 tests, 0 failures, 2 skipped (the interactive
+  file dialog; no high-density display), the new `testLeanDetailBakeThroughSwift` among them with the shader folder
+  (it bakes: 4,194,300 bytes, `.baked`, then `.held`; a missing shader and a device shut down throw the renderer's
+  words).
+- **`btbh_gpu_lean_detail_bake_smoke`** (160 x 90, 7 s in `check.ps1`, every check with its control):
+  - **The flag:** unknown bits (`0x2`, `0x8000000000000000`) refuse the device's creation at the properties stage;
+    the flag alone makes a device with `explicit_mode` 1.
+  - **The nine refused in a row**, each with its own message, `refused_calls` 1 to 9, the window struct, its target's
+    and copy's texture structs and the device struct unchanged but the count, no runtime, an empty lazy creation log,
+    no prewarm count; one log line for the nine. Then the nine full calls draw (128 lazy entries, none of the bake's,
+    still no array); `BTBH_GPU_SCENE_LEAN=1` on a full present is refused; `BTBH_GPU_SCENE_LEAN=0` on a lean present
+    draws full, bakes nothing; the cascades' frame gets their error, uncounted.
+  - **The call:** `BAKED`, held by the device, 4,194,300 bytes, the stdout line once (68.9 ms: 64.4 made, 4.6 the
+    draws; a debug device, not a measurement); again `HELD`, 0 ms, the same array, the device one user.
+  - **Against an implicit device** (the reference: its first lean frame makes 4 of the bake's objects, all five frame
+    kinds' lean pictures are equal, a lean picture is 8,394 of 14,400 texels from the full one and 10,110 from the
+    scene without its patterns): the call's array 0 bytes apart (its three layers differ from one another); after
+    the call, the five frames 0 texels apart, the four prewarms draw (8, 0, 0 and 0 made, after the frames), and the
+    array and the bake's record are unchanged after all nine.
+  - **The hold:** lean, full, lean: nothing of the bake's, 0 texels; the window closed, the device keeps the array
+    (one user); a new window's lean frame makes nothing of the bake's among 68 entries, says no bake line, 0 texels.
+    The control without the call: its first window's close releases the array, the next window's lean frame bakes
+    again (4 objects), and so does a prewarm then.
+  - **Refused, baked, retried** (v2's question 3), each of the nine on an explicit device of its own beside a twin
+    without the flag that bakes by the call and makes the same calls but the refused one: the refusal as above, one
+    log line; the call changes nothing of the window; the retry draws, 0 texels from the implicit device's frame and
+    from the twin's, its lazy log the twin's (68 entries: kind, call, coverage, frame index, name); a prewarm makes the
+    twin's count (54, 54, 46, 46) and the frame it warms is the implicit device's and the twin's (3 entries, the
+    twin's, nothing of the bake's); `refused_calls` 1; no bake by the retry.
+  - **The call's errors:** 13 cases (above), each `BTBH_GPU_INVALID_ARGUMENT` with its words, nothing held, the
+    status's message the same; then the device still refuses (logged once); then the right paths (`cache_path` "")
+    bake and a lean render draws. The status call refuses a NULL device or status; a device shut down refuses both
+    calls and holds nothing.
+  - **Without the flag:** the call first bakes and holds, and the first lean frame makes nothing of the bake's (0
+    texels from the implicit device's); the call after a lean frame's bake is `HELD`, and the array outlives the window.
+- **The lean look smoke** (no flag, no call) passes unchanged: the first lean pipeline bakes, the last runtime
+  releases, the stdout line once.
+
+#### Decisions (v2, 2026-12-06)
+
+- **Every default but question 3:** the call once a process at the top of the present path, ahead of every path to a
+  lean pipeline, on every platform and whatever the preset (4,194,300 bytes on a desktop that may never draw lean is
+  fine); the draws waited for; the disk cache phase 2, gated by M1; nothing shipped.
+- **Question 3:** a refusal is fatal in debug, dev and scripted runs, tours, captures and v2's gate; a release build
+  logs one warning, calls `btbh_gpu_device_bake_lean_detail` and retries the call once. So a refusal leaves nothing
+  behind (Added), and the smoke retries each refused path.
+- **The title's 1.6 s fade from black holds the bake's frame.**
+
+#### ADOPT (Be The Bullet Hell v2)
+
+1. **The bindings** (`btbh-gpu-sys`, bindgen from the header): `BTBHGPUDeviceOptions` gets `flags` where
+   `reserved[0]` was (`..Default::default()` keeps it 0), and the allowlists bring `BTBHGPUDeviceFlags`,
+   `BTBHGPULeanDetailBake`, `BTBHGPULeanDetailSource`, `BTBHGPULeanDetailStatus`, the two functions and
+   `BTBH_GPU_HAS_LEAN_DETAIL_BAKE`.
+2. **The flag at `Gpu::open`** (`gpu.rs`, `btbh_gpu_device_create_ex`), on every platform: `options.flags =
+   BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT`.
+3. **The call, once a process, at the top of the present path** (`present.rs`), before any prewarm or scene frame,
+   with the bake's and the post vertex shader's paths from `Gpu`'s shader list (`production_detail_bake.frag`,
+   `production_post.vert`) and `cache_path` NULL; anything that calls the renderer outside that path calls the same
+   `Gpu` method first. Log the status's message through your logger.
+4. **The title** (`screens.rs`): hold the fade at black for the frame that bakes (`m.intro` at 0).
+5. **A refusal** (`BTBH_GPU_INVALID_ARGUMENT` with "the lean surface detail isn't baked"): fatal in debug, dev and
+   scripted runs, tours, captures and your gate (your `?` path); in a release build, one warning, the call, and the
+   refused call once more. Read `refused_calls` at exit; it should be 0.
+6. **Check:** a desktop start with `BTBH_PHONE_LOW=1` logs the bake once and `refused_calls` 0; each path first in a
+   fresh process (a tour, a capture, the measure with its progress cleared, `BTBH_PREWARM=0`) with no refusal; one run
+   with the call removed ends with the renderer's message (debug) or warns and draws (release); Low, Medium, Low in
+   Options with `BTBH_GPU_LOG_LAZY_CREATION=1` and no bake pipeline after the start. On the phone, M3.
+
+#### Known
+
+- **It saves no time:** the bake moves to a moment the host picks and never recurs. Phase 2 (the disk cache) is
+  what would save it, if M1 shows it worth it.
+- **`BTBH_GPU_DEVICE_FAILURE` from the call isn't tested:** nothing makes SDL fail on demand (a shader of the other
+  backend's format trips SDL's own `SDL_assert_release` in a debug device).
+- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+
+#### For the Mac (only it can check)
+
+- **`btbh_gpu_lean_detail_bake_smoke` on Metal** (`check.sh` runs it): the bake from metallibs, its 0-byte and
+  0-texel identities against the implicit device, the refusals and the retries.
+- **The Swift layer on macOS** (`swift build`, and the new test with the GPU tests).
+- **The phone:** M3 (the call's status on warm and cold starts, tap-to-menu, `refused_calls` 0 after a tour and the
+  measure), after v2 adopts.
+
 ### 0.33.0: fog asks, phase 1 (RFC 0030): textureless slabs at ANALYTIC, a lamp share per field, a clearing's strength
 
 On `feature/0.33.0-fog-asks` (from `release/0.32.0` at `cd6c9da6` and RFC 0030's draft, `ccc350ac`), asked for by Be

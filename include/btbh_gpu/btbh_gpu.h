@@ -2583,7 +2583,9 @@ enum {
      *   releases it. Measured: 1-14 ms on an RTX 3070 Ti with the driver's pipeline cache warm, 66-114 ms cold (most of
      *   it the pipeline's compile), and 254-289 ms on v2's Adreno 650 (Round 7). The first bake in a process says on
      *   stdout what it baked (layers, size, bytes, milliseconds). A host that never sets the flag bakes nothing, makes
-     *   no bake pipeline and opens no bake shader.
+     *   no bake pipeline and opens no bake shader. Since 0.34.0 (RFC 0031) the host may bake it at a moment it picks
+     *   with btbh_gpu_device_bake_lean_detail, after which the device holds it until its shutdown; a device made with
+     *   BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT bakes only there, and refuses every lean call before it.
      * - What they draw without (the batch degrades, it never falls back): world detail and its tables, the surface
      *   detail's bump, the rain's ripples, the glass's lit windows and the lamp lens's glow at night, cloud shadows,
      *   the cover (a covered batch draws uncovered), the other surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and
@@ -2605,7 +2607,8 @@ enum {
      * - Needs the lean files beside the present's fragment shader (this release's production_model_lean*.frag), and,
      *   until the device has baked, production_detail_bake.frag beside them (since 0.25.0) and the call's post vertex
      *   shader, which the bake draws with: a frame with the flag without one fails with BTBH_GPU_INVALID_ARGUMENT
-     *   naming the file; so does a prewarm. The file is looked for again by each frame until it is there. A SPIR-V
+     *   naming the file; so does a prewarm (a device that has baked, by btbh_gpu_device_bake_lean_detail or a lean
+     *   pipeline, and holds the array, needs neither). The file is looked for again by each frame until it is there. A SPIR-V
      *   lean file from before 0.25.0 (it doesn't sample the baked surface detail) fails the same way, naming it, rather
      *   than draw the old look beside a new bake shader; a metallib is taken by its name alone. SPIR-V lean files keep
      *   their debug names (OpName) for these checks: a module stripped of every name isn't refused as stale, but can't
@@ -2826,13 +2829,37 @@ void btbh_gpu_device_destroy(BTBHGPUDevice *device);
 /* The longest file path the cache takes, in bytes, its terminator included (a longer one: _PATH_TOO_LONG). */
 #define BTBH_GPU_PIPELINE_CACHE_PATH_CAPACITY 1024u
 
+/* BTBHGPUDeviceOptions.flags (since 0.34.0). */
+typedef enum BTBHGPUDeviceFlags {
+    /* The lean surface detail (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) is baked only by btbh_gpu_device_bake_lean_detail
+       (RFC 0031, asked for by Be The Bullet Hell v2). Until a call succeeds, each lean call of the device's windows
+       fails with BTBH_GPU_INVALID_ARGUMENT and makes, draws and presents nothing: a present
+       (btbh_gpu_window_scene_present_instances and _with_visibility), a present of views, a render into a target or a
+       target view, and the four prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and
+       _prewarm_render_to_target_view), with the post bit or with BTBH_GPU_SCENE_LEAN=1 (a call the frame would draw
+       lean: not one with the radiance cascades on, which fails as before). The refusal is the call's first step: the
+       report's message names the call ("BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: the lean surface detail isn't baked:
+       the device is BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT; call btbh_gpu_device_bake_lean_detail before any lean
+       call (refused: btbh_gpu_window_scene_prewarm)"), the device logs it once (SDL_Log, at its first refusal) and
+       counts every one (BTBHGPULeanDetailStatus.refused_calls). Full calls are unaffected. A refused call leaves
+       nothing behind (no scene runtime, target, pipeline or shader made, no swapchain texture acquired, no command
+       buffer or frame begun, no HDR or frame start, nothing of the prewarm's counts or the pipeline cache's saves, no
+       frame counter moved), so a host may answer a refusal by calling btbh_gpu_device_bake_lean_detail and making the
+       same call again: the retry draws what the call would have drawn on a device without the flag that had baked
+       (Be The Bullet Hell v2's release builds do so, once, after a warning; its debug runs end on the refusal). */
+    BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT = 1u << 0
+} BTBHGPUDeviceFlags;
+
 /* btbh_gpu_device_create_ex's options (since 0.27.0). Zero it, then set what you need. */
 typedef struct BTBHGPUDeviceOptions {
     /* The pipeline cache's file (UTF-8, as SDL's file calls take it): NULL or "" for none. Read at the call; the
        renderer keeps its own copy. */
     const char *pipeline_cache_path;
+    /* BTBHGPUDeviceFlags (since 0.34.0, the place of 0.27.0's reserved[0]): 0 as before. An unknown bit is refused
+       (BTBH_GPU_INVALID_ARGUMENT, BTBH_GPU_ERROR_STAGE_DEVICE_PROPERTIES). */
+    uint64_t flags;
     /* Zero (a non-zero word is refused: BTBH_GPU_INVALID_ARGUMENT), for options to come. */
-    uint64_t reserved[7];
+    uint64_t reserved[6];
 } BTBHGPUDeviceOptions;
 
 typedef enum BTBHGPUPipelineCacheState {
@@ -2937,7 +2964,8 @@ typedef struct BTBHGPUPipelineCacheStatus {
 } BTBHGPUPipelineCacheStatus;
 
 /* btbh_gpu_device_create with options (since 0.27.0): `options` NULL is btbh_gpu_device_create. A non-zero reserved
-   word is refused (BTBH_GPU_INVALID_ARGUMENT, BTBH_GPU_ERROR_STAGE_DEVICE_PROPERTIES). The pipeline cache never fails
+   word, or a flags bit this renderer doesn't know (since 0.34.0), is refused (BTBH_GPU_INVALID_ARGUMENT,
+   BTBH_GPU_ERROR_STAGE_DEVICE_PROPERTIES). The pipeline cache never fails
    the device's creation: its outcome is in btbh_gpu_device_pipeline_cache_status. */
 BTBHGPUDevice *btbh_gpu_device_create_ex(
     const BTBHGPUDeviceDescriptor *descriptor,
@@ -2963,6 +2991,102 @@ BTBHGPUResult btbh_gpu_device_pipeline_cache_status(
    size, and one that changed again then is not written (BTBH_GPU_DEVICE_FAILURE, "changed while it was read"; a later
    save tries again). From the rendering thread no save ever meets that. */
 BTBHGPUResult btbh_gpu_device_pipeline_cache_save(BTBHGPUDevice *device);
+/* ---- The lean surface detail, baked when the host says (since 0.34.0, RFC 0031, for Be The Bullet Hell v2) ----
+   The lean files' baked surface detail (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: 3 layers of 512 x 512 RGBA8 with their
+   mips, 4,194,300 bytes) is baked by the first lean pipeline any of the device's scene runtimes makes, unless the host
+   bakes it first with btbh_gpu_device_bake_lean_detail: at a moment it picks (Be The Bullet Hell v2: the title's first
+   frame, its fade held at black), the same bake to the byte (the same shaders, draws, command buffer and wait; the
+   frames after it are the same to the byte too). After a call that succeeds the device holds the array until its
+   shutdown (it counts as one of its users, so releasing every window and target view releases nothing), and no lean
+   frame, render or prewarm bakes again: a tier switch mid-session costs nothing. A device made with
+   BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT bakes only there: until the call, its lean calls are refused (see the flag: a
+   refusal, then this call, then the same lean call again is supported). Without the flag and without the call nothing
+   changes (CHIMERA, Tyrian3D and Be The Bullet Hell v1 draw no lean frame and bake nothing). A host may call it
+   without the flag: it bakes there, and a lean frame before it bakes as before. */
+#define BTBH_GPU_HAS_LEAN_DETAIL_BAKE 1
+
+/* btbh_gpu_device_bake_lean_detail's input. Zero it, then set what you need. */
+typedef struct BTBHGPULeanDetailBake {
+    /* production_detail_bake.frag (.spv or .metallib), built and shipped with the lean files (since 0.25.0). UTF-8, as
+       SDL's file calls take it; 1023 bytes at most. */
+    const char *bake_fragment_shader_path;
+    /* The post vertex shader the frames take (production_post.vert): the bake draws its full-screen triangle. */
+    const char *post_vertex_shader_path;
+    BTBHGPUShaderFormat shader_format;
+    /* Zero (a non-zero word is refused). */
+    uint32_t reserved0;
+    /* RFC 0031's phase 2 (a cache file the bake is read from on a later start): NULL or "". This renderer has no
+       phase 2: a non-empty path is refused (BTBH_GPU_INVALID_ARGUMENT). */
+    const char *cache_path;
+    /* Zero (a non-zero word is refused). */
+    uint64_t reserved[4];
+} BTBHGPULeanDetailBake;
+
+typedef enum BTBHGPULeanDetailSource {
+    /* The device holds no array (nothing baked yet, or released with its last lean runtime). */
+    BTBH_GPU_LEAN_DETAIL_NONE = 0,
+    /* Baked: by the call, or (without it) by the first lean pipeline. */
+    BTBH_GPU_LEAN_DETAIL_BAKED = 1,
+    /* (The call's outcome only.) The call found the device holding the array already: nothing done, at no cost; the
+       device holds it from then on. */
+    BTBH_GPU_LEAN_DETAIL_HELD = 2,
+    /* RFC 0031's phase 2: uploaded from the cache file (never in this renderer). */
+    BTBH_GPU_LEAN_DETAIL_LOADED = 3
+} BTBHGPULeanDetailSource;
+
+/* The device's lean surface detail (btbh_gpu_device_bake_lean_detail's outcome, btbh_gpu_device_lean_detail_status). */
+typedef struct BTBHGPULeanDetailStatus {
+    /* The call's: BAKED, HELD (or NONE when it failed). The status's: how the array the device holds was made (BAKED),
+       NONE when it holds none. */
+    BTBHGPULeanDetailSource source;
+    /* 1 while the device holds the array; 1 once a call has made the device hold it until its shutdown. */
+    uint32_t held;
+    uint32_t held_by_device;
+    /* 1 with BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT; the lean calls it refused (all of them, not only the logged one). */
+    uint32_t explicit_mode;
+    uint32_t refused_calls;
+    /* 4,194,300 while the device holds the array, else 0. */
+    uint64_t bytes;
+    /* The last bake's wall time, and its parts: the shaders, pipeline, array and sampler made; the 30 draws recorded,
+       submitted and waited for (with what the GPU had queued before them). Whoever baked: the call or a lean pipeline.
+       The call's HELD outcome: 0 (nothing done); the status keeps the bake's. */
+    double milliseconds;
+    double made_milliseconds;
+    double draw_milliseconds;
+    /* RFC 0031's phase 2 (always 0 in this renderer). */
+    uint32_t cache_state;
+    uint32_t cache_reason;
+    double cache_read_milliseconds;
+    double cache_upload_milliseconds;
+    double cache_save_milliseconds;
+    /* The call's outcome ("baked ... in 4.02 ms (...)", "held already: ...", or its error); the status's: the device's
+       last outcome (a bake, a call, a refusal's message); "" before any. */
+    char message[256];
+    uint64_t reserved[4];
+} BTBHGPULeanDetailStatus;
+
+/* Bakes the lean surface detail now and makes the device hold it until btbh_gpu_device_shutdown. On the thread that
+   presents the device's windows, between their calls (it needs no window: the bake records on a command buffer of its
+   own and waits for it). The stdout line of the first bake in a process is said as before.
+   - BTBH_GPU_OK when the device holds the array after the call: BAKED, or HELD (it held it already, baked by an earlier
+     call or a lean pipeline: nothing done, 0 ms).
+   - BTBH_GPU_INVALID_ARGUMENT for a NULL or shut-down device, a NULL bake, a path NULL, empty or too long, a shader file
+     missing (named first, then its path), a format other than SPIR-V or metallib, a non-zero reserved word, or a
+     cache_path (above); nothing is made.
+   - BTBH_GPU_DEVICE_FAILURE when a shader, the pipeline, the array, the sampler or the draws fail (SDL's error).
+   On a failure the device holds nothing it didn't hold, an explicit device keeps refusing, and the call may be made
+   again. `status` may be NULL; it gets the outcome, its message the report's. */
+BTBHGPUResult btbh_gpu_device_bake_lean_detail(
+    BTBHGPUDevice *device,
+    const BTBHGPULeanDetailBake *bake,
+    BTBHGPULeanDetailStatus *status
+);
+/* The device's lean surface detail now: BTBH_GPU_OK and `*status` filled (NONE, nothing held, before any bake);
+   BTBH_GPU_INVALID_ARGUMENT for a NULL device or status, or a device shut down. The thread that presents. */
+BTBHGPUResult btbh_gpu_device_lean_detail_status(
+    const BTBHGPUDevice *device,
+    BTBHGPULeanDetailStatus *status
+);
 /* Upload staging (since 0.11.0, asked for by Be The Bullet Hell v2): keeps up to `bytes` of upload buffers for reuse.
    Every upload copies its data into a transfer buffer (host-visible memory) first. By default (a budget of 0) each
    upload makes its own and releases it, and SDL frees that memory at the next frame that presents: after a level's

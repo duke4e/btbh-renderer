@@ -78,6 +78,8 @@ struct GPUSceneShaderPaths {
     let unshadowedFragmentShaderPath: String
     let postVertexShaderPath: String
     let postFragmentShaderPath: String
+    /// production_detail_bake.frag (the lean surface detail's bake, `GPUPlatform.bakeLeanDetail`, since 0.34.0).
+    let leanDetailBakeFragmentShaderPath: String
     let canvasVertexShaderPath: String
     let canvasFragmentShaderPath: String
     let canvasTexturedFragmentShaderPath: String
@@ -128,6 +130,7 @@ struct GPUSceneShaderPaths {
             path("production_model_unshadowed.frag")
         postVertexShaderPath = path("production_post.vert")
         postFragmentShaderPath = path("production_post.frag")
+        leanDetailBakeFragmentShaderPath = path("production_detail_bake.frag")
         canvasVertexShaderPath = path("production_canvas.vert")
         canvasFragmentShaderPath = path("production_canvas.frag")
         canvasTexturedFragmentShaderPath =
@@ -161,6 +164,10 @@ public final class GPUPlatform: GamePlatform {
     /// The Vulkan pipeline cache's file (since 0.27.0) for the device the next `openWindow` makes: a path in the app's
     /// data folder (the renderer never picks one); nil (the default) for none, as before. See `GPUDeviceProbe`.
     public var pipelineCachePath: String?
+    /// The lean surface detail's bake by the host only (since 0.34.0, RFC 0031) for the device the next `openWindow`
+    /// makes: `bakeLeanDetail` bakes it, and every lean call before is refused. False (the default): the first lean
+    /// pipeline bakes it, as before. See `GPUDeviceProbe`.
+    public var leanDetailExplicit = false
 
     public init(
         request: GPUBackendRequest = .platformDefault,
@@ -224,7 +231,8 @@ public final class GPUPlatform: GamePlatform {
             fullscreenToggle: descriptor.fullscreenToggle,
             displayPercent: displayPercent,
             debugMode: debugMode,
-            pipelineCachePath: pipelineCachePath
+            pipelineCachePath: pipelineCachePath,
+            leanDetailExplicit: leanDetailExplicit
         )
         window.setFrameTelemetryEnabled(frameTelemetryEnabled)
         if frameTelemetryEnabled {
@@ -301,6 +309,24 @@ public final class GPUPlatform: GamePlatform {
     @discardableResult
     public func savePipelineCache() -> Bool {
         window?.savePipelineCache() ?? false
+    }
+
+    /// The open window's device's lean surface detail (since 0.34.0, RFC 0031); nil without a window.
+    public var leanDetailStatus: GPULeanDetailStatus? {
+        window?.leanDetailStatus
+    }
+
+    /// Bakes the open window's device's lean surface detail now (since 0.34.0, RFC 0031), from the scene shaders'
+    /// folder (production_detail_bake.frag and production_post.vert), and makes the device hold it until the window
+    /// closes: `.baked`, or `.held` (nothing done). Throws `GPUPlatformError.windowNotOpen` without a window,
+    /// `GPULeanDetailBakeError` on a failure.
+    @discardableResult
+    public func bakeLeanDetail() throws -> GPULeanDetailStatus {
+        guard let window else { throw GPUPlatformError.windowNotOpen }
+        return try window.bakeLeanDetail(
+            bakeFragmentShaderPath: sceneShaderPaths.leanDetailBakeFragmentShaderPath,
+            postVertexShaderPath: sceneShaderPaths.postVertexShaderPath
+        )
     }
 
     /// The present mode the open window took: `.vsync`, `.immediate` or `.mailbox` (never `.automatic`).

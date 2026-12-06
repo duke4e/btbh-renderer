@@ -1,8 +1,9 @@
 # RFC 0031: The detail bake off the start: a bake the host times, lean frames refused before it, a disk cache on top
 
-- **Status:** Draft (2026-12-06), for 0.34.0 on `feature/0.34.0-detail-bake` (from `release/0.33.0` at `1a8a2098a`).
-  v2's decisions, relayed by its coordinator on 2026-12-06, are recorded in "Decisions already made"; "Questions for
-  v2" holds what is left, each with a default. Nothing built.
+- **Status:** Phase 1 (B) built for 0.34.0 (2026-12-06) on `feature/0.34.0-detail-bake` (from `release/0.33.0` at
+  `1a8a2098a`), not yet released. v2 answered on 2026-12-06: every default but question 3, whose refusal its release
+  builds catch, bake and retry once ("Decisions (v2, 2026-12-06)"). What differs from the design: "As built, phase 1
+  (0.34.0)". Phase 2 (A, the disk cache) is not built: gated by M1, as designed.
 - **Requested by:** Be The Bullet Hell v2. Its note on 0.25.0 (CHANGELOG, 0.25.0) asked for the bake's 0.25-0.34 s at
   every launch to come off the start, by a disk cache or by a bake in the title's first quiet frame.
 - **Affects:**
@@ -200,9 +201,9 @@ Not inputs:
 - lzma: 699,432 (16.7 %).
 - A stores it raw (question 7): inflating on the phone would cost about what it saves in the read.
 
-## Decisions already made (v2, 2026-12-06)
+## Decisions (v2, 2026-12-06)
 
-v2 decided these, from its main at `fcbaf5520` (`screens.rs`), relayed by its coordinator:
+v2 decided these, from its main at `fcbaf5520` (`screens.rs`), relayed by its coordinator, before the questions:
 
 1. **The quiet slot is the title's first frame.**
    - The title fades up from black over `TITLE_OPENING_S` = 1.6 s (`screens.rs` 173; the black overlay, 286-290).
@@ -218,6 +219,25 @@ v2 decided these, from its main at `fcbaf5520` (`screens.rs`), relayed by its co
 6. **B with optional A, unless the measurements show a real problem.** They don't:
    - B is today's bake at another moment, and the bytes don't depend on the moment or the path (27 of 27);
    - A's hit uploads that device's own bytes (25 of 25 equal).
+
+Then v2 answered "Questions for v2" (below), relayed by its coordinator on 2026-12-06:
+
+7. **Every default but question 3:** questions 1, 2 and 4 to 10 as their defaults say. The call goes once a process
+   at the top of the present path, ahead of every path to a lean pipeline, on every platform and whatever the preset
+   (questions 1, 2 and 4: 4,194,300 bytes of video memory on a desktop that may never draw lean is fine). The bake
+   waits for its draws (question 5). The disk cache is phase 2, gated by M1 (questions 6 to 9), and nothing is shipped
+   (question 10).
+8. **Question 3, the refusal: fatal while developing, a late bake in release.**
+   - In debug, dev and scripted runs, tours, captures and v2's gate, a refusal ends the run (the `?` path), as the
+     default says.
+   - A release build instead logs one warning, calls `btbh_gpu_device_bake_lean_detail`, and retries the refused call
+     once.
+   - So the renderer must leave nothing behind a refusal that breaks the bake or the retry: no swapchain texture
+     acquired, no command buffer open, no frame half begun, no pipeline set partly made, and no counter that holds back
+     the next frame. Refused, then the call, then the same call again, on each refused path: the retry draws, a
+     frame's picture is an implicit device's to the byte, `refused_calls` stays at the refusals, and the refused call
+     made nothing. The header says the sequence is supported. Built so ("As built, phase 1 (0.34.0)").
+9. **The title's fade holds the bake's frame:** the 1.6 s fade from black (`TITLE_OPENING_S`) covers it.
 
 ## Design
 
@@ -753,9 +773,58 @@ Common to all: a cool phone (under 35 °C at the start), interleaved starts, log
 - **M5, once, with A built:** compare the Xiaomi's `lean_detail.bin` payload with the desktop's and the Mac's, layer
   by layer and level by level. It informs D only.
 
+## As built, phase 1 (0.34.0)
+
+Built on `feature/0.34.0-detail-bake` with v2's decisions (every default, question 3 as v2 answered it). Where the
+build differs from the design above:
+
+- **The refusal is each lean call's first step, not `btbh_gpu_scene_check_lean_shader`'s.** By the time that check
+  runs, the call has already started a frame: the wrappers open the lazy creation scope and the HDR frame start, the
+  prewarms their count scope, and the internal paths fill the report and telemetry, create the window's runtime
+  (`prepare_frame`), take the frame's `distortion_pending` and the height fade's frame. A refusal there would leave
+  some of that behind, which question 3's retry can't have. As built, each of the nine public calls
+  (`btbh_gpu_window_scene_present_instances`, `_present_instances_with_visibility`, `_present_views`,
+  `_render_to_target`, `_render_to_target_view`, `_prewarm`, `_prewarm_views`, `_prewarm_render_to_target`,
+  `_prewarm_render_to_target_view`) asks `btbh_gpu_scene_lean_detail_refused` first. It decides lean as the frame
+  will (the post bit and `BTBH_GPU_SCENE_LEAN`, `btbh_gpu_scene_lean_tier`) and, on an explicit device that holds no
+  array, fills the report, counts and logs, and returns `BTBH_GPU_INVALID_ARGUMENT` before anything else. No other
+  path makes a lean pipeline: the internal paths are reached only through these nine. The runtime's guard stays
+  (`btbh_gpu_scene_lean_detail_take`: an explicit device without the array refuses rather than bakes).
+- **Every path is clean.** The smoke snapshots the window struct (with its swapchain, command buffer, frame and
+  counters), its target and copy textures' structs, and the device struct around each refusal: unchanged but the
+  refusal's count, flag and message; no runtime; an empty lazy creation log. Then the call, then the same call
+  again, against a twin device without the flag that makes the same calls but the refused one: the retry's lazy log
+  equals the twin's entry for entry (kind, call, prewarm coverage, frame index, name), its picture is the implicit
+  device's and the twin's to the byte, a prewarm makes the twin's count and the frame it warms draws as the twin's.
+- **The message is shorter:** "...: the device is BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT; call
+  btbh_gpu_device_bake_lean_detail before any lean call (refused: <the call>)", 254 bytes with the longest call's
+  name. The design's (", so call ... before its first lean call") made 263, more than the report's 256-byte message
+  holds with its terminator.
+- **A cascades frame isn't refused by the flag.** Lean with the radiance cascades on is still RFC 0022's error (the
+  lean files have no cascades variant), and `btbh_gpu_scene_lean_tier` reads it as full; it isn't counted.
+- **`HELD` is the call's outcome only.** The status keeps how the array was made (`BAKED`) and that bake's times;
+  its message is the device's last word (a bake, a call's outcome or error, a refusal).
+- **The call checks both files before it makes anything** (`SDL_GetPathInfo`: a file, not empty), naming the file
+  first and then its path, as the frames' check names a missing lean file. So a missing file fails with
+  `BTBH_GPU_INVALID_ARGUMENT` and holds nothing, as the design says, without a shader made.
+- **Not tested: `BTBH_GPU_DEVICE_FAILURE`.** A shader of the other backend's format would fail SDL's own
+  `SDL_assert_release` in a debug device (it asserts on an incompatible format) instead of returning, and nothing
+  else fails on demand. The path returns the report's result and leaves the device as a missing file does.
+- **The Swift layer mirrors it** (the design said v1 needs none; asked for with the device options):
+  `GPUDeviceProbe(..., leanDetailExplicit:)`, `leanDetailStatus` and `bakeLeanDetail(bakeFragmentShaderPath:
+  postVertexShaderPath:)` (the device's format), the same on `GPUWindowProbe`, and `GPUPlatform.leanDetailExplicit`,
+  `.leanDetailStatus` and `.bakeLeanDetail()` from its shader folder. `GPULeanDetailSource`'s first case is
+  `.notHeld` (Swift's `.none` reads as an optional's).
+- **Identity, as "Identity" says:** the 465 shader outputs are the `1a8a2098a` build's byte for byte, and the lean
+  look smoke (no flag, no call) built at `1a8a2098a` and here writes 124 of 124 pictures equal to the byte.
+- **The smoke** is `btbh_gpu_lean_detail_bake_smoke`, with the lean look smoke's scene. Beyond "Tests": each refused
+  path refused, baked and retried on a device of its own (question 3); the device's hold against a control without the
+  call (whose last window's release does release the array, and whose prewarm then bakes); and the unknown flag bits.
+  It inits SDL's video itself, so its devices, made and shut down overlapping, don't take it from each other.
+
 ## Questions for v2
 
-Each has a default. Answer only where you want otherwise.
+Answered on 2026-12-06: "Decisions (v2, 2026-12-06)", items 7 to 9. Each had a default.
 
 1. **Where the call goes.**
    - **Default:** once a process, in the present path before any prewarm or scene frame (a once-flag in `Gpu`). On a
