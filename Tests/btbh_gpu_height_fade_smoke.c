@@ -47,8 +47,8 @@
  *   one. A present refused after its frame is prepared (the fade files missing) leaves the count. A TEMPORAL window's
  *   prewarm makes what a STABLE one's makes, and its temporal frames make no pipeline or shader. Metal runs neither
  *   temporal upscaler (FSR 3 keeps FSR 1 there, the TAAU runs as LINEAR), so there TEMPORAL and =temporal draw the
- *   stable pattern and the count never moves: the checks expect that, and the TAAU, per-file and refused-present
- *   checks print SKIP.
+ *   stable pattern, the count never moves and a frame that asks for FSR 3 has no jitter: the checks expect that (the
+ *   jitter check, 0.31.0's, the same frames twice), and the TAAU, per-file and refused-present checks print SKIP.
  * - Negative controls (each shows the checks can fail): the prepassed faded batch's opaque pipelines at LESS_EQUAL
  *   instead of EQUAL (a test-only hook, btbh_gpu_scene_set_height_fade_test_compare) let the cut fragments of the tower
  *   drawn last through, which the checks count; with the fade switched off the cut set check counts every pixel the C
@@ -1463,7 +1463,8 @@ static uint8_t *present_frames(SmokeWindow *smoke, const Scene *scene, uint32_t 
    same frames (the same jitter, frame by frame); each frame's render-size scene colour is read back after it. Two
    frames of different jitter (the unflagged frames differ: the scene moved) cut the same render pixels where the face
    covers them in both and s is constant (above H + B: F (1 - A) everywhere), and those are the C copy's, the pattern
-   on the render target's pixels. The prepass path's frames are the _fade file's, to the byte. */
+   on the render target's pixels. The prepass path's frames are the _fade file's, to the byte. On Metal FSR 3 keeps
+   FSR 1, which has no jitter: the unflagged frames are the same there, and the rest holds as it is. */
 static void check_jitter(BTBHGPUDevice *device) {
     puts("two jitters under FSR 3 (the render-size scene colour):");
     const Setting *setting = &settings[0];
@@ -1542,7 +1543,12 @@ static void check_jitter(BTBHGPUDevice *device) {
     printf("  the unflagged frames 2 and 3: %u render pixels moved; above H + B, %u pixels well inside the face in "
         "both, %u cut in frame 2, %u cut in one frame and not the other, %u off the C copy's pattern; the prepass "
         "path's frames against the _fade file's: %u texels differ\n", moved, compared, cut, apart, off_pattern, paths);
+#if defined(__APPLE__)
+    /* (Metal keeps FSR 1 for FSR 3: no jitter, so nothing moves.) */
+    assert(moved == 0u && compared > 2000u && cut > compared / 2u);
+#else
     assert(moved > 100u && compared > 2000u && cut > compared / 2u);
+#endif
     assert(apart == 0u && off_pattern == 0u && paths == 0u);
     checks += 1;
     for (uint32_t which = 0u; which < 3u; ++which) {
@@ -1747,10 +1753,11 @@ static void temporal_post(Scene *scene, uint8_t upscale_mode) {
 }
 
 /* Whether a frame that asked for FSR 3 ran what this backend runs: FSR 3 on Vulkan; on Metal FSR 3's passes have no
-   metallib, so it keeps FSR 1 (btbh_gpu_fsr3.c), and no frame there is temporal. */
+   metallib, so it keeps FSR 1 (btbh_gpu_fsr3.c), the mode a present and a prewarm report there, and no frame there is
+   temporal. */
 static bool fsr3_as_backend(uint8_t mode) {
 #if defined(__APPLE__)
-    return mode != BTBH_GPU_SCENE_UPSCALE_FSR3;
+    return mode == BTBH_GPU_SCENE_UPSCALE_FSR1;
 #else
     return mode == BTBH_GPU_SCENE_UPSCALE_FSR3;
 #endif
