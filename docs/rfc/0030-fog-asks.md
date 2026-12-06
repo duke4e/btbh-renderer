@@ -1,9 +1,11 @@
 # RFC 0030: The fog's four asks: slabs at the fallback, the lamps per field, a clearing's share, the windows' light
 
-- **Status:** Draft (2026-12-06), on `feature/0.33.0-fog-asks` (from `release/0.32.0` at `cd6c9da6`). Two phases:
-  phase 1 for 0.33.0 (v2's items 5, 3 and 2), phase 2 for 0.34.0 (item 1). v2's order, relayed by its coordinator on
-  2026-12-06: item 5 (correctness first), item 1 (the biggest look), item 3, item 2. v2 asked that items 5 and 3, and
-  2 if it fits, ship first if item 1 is much bigger. It is ("Phasing"), and item 2 fits without a layout break.
+- **Status:** Phase 1 built for 0.33.0 (2026-12-06) on `feature/0.33.0-fog-asks` (from `release/0.32.0` at
+  `cd6c9da6`), with every default ("Decisions (v2, 2026-12-06)"; what differs from the design: "As built, phase 1").
+  Phase 2 (item 1) is parked: **phase 2, when a host ships cascades** (v2 ships them off in every preset and has no
+  plan to turn them on). v2's order, relayed by its coordinator on 2026-12-06: item 5 (correctness first), item 1 (the
+  biggest look), item 3, item 2. v2 asked that items 5 and 3, and 2 if it fits, ship first if item 1 is much bigger. It
+  is ("Phasing"), and item 2 fits without a layout break. v2 then put item 5 last of phase 1, kept as a fallback.
 - **Requested by:** Be The Bullet Hell v2, its `docs/volumes.md` "For the renderer" (293-313), items 1, 2, 3 and 5,
   written for its ground fog (2026-11-30). Item 4, a field over the terrain, was RFC 0029's (0.32.0). The numbers
   below are v2's.
@@ -27,8 +29,10 @@
 ## Summary
 
 - **Order and phasing.** v2's order is 5, 1, 3, 2. Phase 1 (0.33.0) ships 5, 3 and 2: item 5 is CPU only, and 3 and 2
-  are a multiply each in one pair of froxel variants. Phase 2 (0.34.0) ships 1: it reads another subsystem's texture,
-  moves the grid's passes in the frame, takes a texture slot, and its tests need the cascades running.
+  are a multiply each in the froxel pass's shares variants (as built, two pairs: "As built, phase 1"). Phase 2 would
+  ship 1: it reads another subsystem's texture, moves the grid's passes in the frame, takes a texture slot, and its
+  tests need the cascades running. **Parked by v2 (2026-12-06): phase 2, when a host ships cascades.** Its design below
+  stays as the plan for that day.
 - **Item 5, the device fallback's slabs** (`BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS`, volumes flags bit 5). With the bit,
   `QUALITY_ANALYTIC` draws a field with no texture that isn't `ALONG_VIEW` as if it were, read at the slab's middle
   height. The renderer only packs the analytic block differently: no shader changes, and the `IN_VOLUMES` variants
@@ -42,7 +46,9 @@
 - **Phase 1's passes:** two variants, `production_volume_froxel_anchor_churn_shares.comp` and its global-cap twin.
   They are 0.32.0's churn variants with `BTBH_VOLUME_SHARES`, with the same slots and block. The shares ride in the
   field block's free float and the clearing's record. ANALYTIC needs none: it draws no lamps and no local volumes.
-- **Item 1, the cascades' light** (phase 2). The froxel pass reads the cascades' filtered quadrant atlas, the texture
+  (As built: two more, `production_volume_froxel_shares.comp` and its global-cap twin, the base pass with the shares
+  and without the anchor's and the churn's code, for frames with neither; 154 shaders.)
+- **Item 1, the cascades' light** (phase 2, parked until a host ships cascades). The froxel pass reads the cascades' filtered quadrant atlas, the texture
   lit particles read, at the froxel's x and z. Each quadrant goes through the medium's phase, and the light fades with
   height over `cascade_height` above a base (the volume anchor's lift, or a world height). It is a local light: the
   media that take lamps take it, and item 3's shares scale it. On those frames the grid's passes move after the
@@ -163,7 +169,7 @@ is a fix for such devices. It doesn't change a frame v2 has captured.
   - Item 5 is a packing rule and a flag.
   - Items 3 and 2 are a multiply each, in one pair of froxel variants that need no new block, slot or include.
   - About three or four days with the tests.
-- **Phase 2, 0.34.0:** item 1.
+- **Phase 2 (planned for 0.34.0; parked by v2 on 2026-12-06 until a host ships cascades):** item 1.
   - It reads the cascades' atlas, a texture of another subsystem with its own lifetime and fallbacks.
   - It moves the grid's passes within the frame on the frames that read it.
   - It takes a sampler slot and a block, and adds an include.
@@ -382,7 +388,10 @@ in phase 1.
   The blasts' rings can open and fill the same way.
 - **Its switch:** each under its `HAS_` macro and a switch of its own. With them off, the frames are 0.32.0's.
 
-### Phase 2 (0.34.0): the cascades' light in the volumes (v2's item 1)
+### Phase 2 (parked: when a host ships cascades): the cascades' light in the volumes (v2's item 1)
+
+Parked by v2 on 2026-12-06 ("Decisions (v2, 2026-12-06)"): every shipped v2 preset has the cascades off. The design
+below is the plan for the day a host ships them; "0.34.0" in it reads as that release.
 
 #### Which cascade, at what height
 
@@ -650,10 +659,12 @@ Report `volume_ms` medians of 520 frames over 48 rounds, as 0.29.0, at the Deck 
 
 ## Questions for v2
 
-Each has a default. Answer only where you want otherwise.
+Each has a default. Answer only where you want otherwise. v2 answered on 2026-12-06 ("Decisions (v2, 2026-12-06)"):
+every default, phase 2 parked; each question's decision follows it.
 
 1. **Order and phasing.** Phase 1 in 0.33.0: items 5, 3 and 2. Phase 2 in 0.34.0: item 1, which reads the cascades,
    moves the grid in the frame and needs the cascades in its tests. Default: as here.
+   **Decided:** phase 1 in 0.33.0, built; phase 2 parked, "phase 2, when a host ships cascades".
 2. **Item 5 opts in** through `BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS` (volumes flags bit 5), set on every setting.
    - It reads each slab once a ray at its middle height, over the anchor for an anchored slab.
    - The `IN_VOLUMES` variants take it level.
@@ -662,33 +673,98 @@ Each has a default. Answer only where you want otherwise.
    Your presets, phone Low and the Deck run the grid, so it changes none of your measured frames. Default: as here.
    The alternative is to make it automatic, with no bit. Then every host's ANALYTIC frames with such a slab change:
    only yours and the renderer's smoke have one.
+   **Decided:** the default (opt-in, packing only), item 5 the lowest of phase 1's three, kept as a fallback for a
+   device without 3D RGBA16F storage.
 3. **Item 3's home:** `btbh_gpu_window_scene_set_volume_lights`, a share for each field, times `local_light_scale`, 0
    meaning 1, kept until the next call. The alternatives:
    - a mask with one scale, which can't tell your two fields apart;
    - growing the field struct, a layout break.
 
    Default: the table.
+   **Decided:** the table.
 4. **What a share scales:** a field's lamps and point lights (and from phase 2 the cascades' light). The global
    medium (your haze) and the local volumes keep `local_light_scale` alone, so at night you would set it to 1 and give
    field 1 its x3. Default: as here.
+   **Decided:** as here (the cascades' part parked with phase 2).
 5. **Item 2 takes a bit:** `BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE` (volume flags bit 6). With it, `density` 0..1 is the
    share, and 0 skips the volume. The alternative: `density` as the share with no bit, 0 meaning the whole clearing as
    today. That changes any host's clearing that carries a density, and a fade must drop the volume before 0. Default:
    the bit.
+   **Decided:** the bit.
 6. **The cascades' light is this frame's:** on the frames that read it, the grid's passes move after the cascades'
    compose. The alternative: read last frame's atlas before the cascades run, with no move, a frame late, with the
    cascades' generation checked. Default: this frame's.
+   **Decided:** the default, parked with phase 2.
 7. **The cascades' light is a local light seen through the phase:**
    - each quadrant goes through the medium's phase at its direction (the mean at g 0);
    - the media that take lamps take it, and item 3's shares scale it.
 
    RFC 0019 said isotropic. Default: the phase, and a local light.
+   **Decided:** the default, parked with phase 2.
 8. **The height fade:** linear from a base to `cascade_height` above it (0: 1 unit). The base is the volume anchor's
    lift where one is set, plus `cascade_base` (the light struct's first reserved word, named in 0.34.0; world y without
    an anchor). Default: as here.
+   **Decided:** the default, parked with phase 2.
 9. **The cascades are off in every preset you ship** (`graphics.rs` `PRESET_RC`; the lean tier refuses them; split
    frames have none). Item 1 lights the fog only where your glow row turns them on. Default: build it as asked in
    phase 2. A source of the windows' light without the cascades would be its own RFC.
+   **Decided:** v2 has no plan to turn the cascades on in a shipped preset: phase 2 is parked until a host ships them.
 10. **Additive, and the shader count:** 0.33.0 adds a call, two flag bits and two variants (152); 0.34.0 adds two more
     (154) and reads `cascade_scale` and `cascade_height` at last. The existing shaders keep their bytes, and your
     frames with the new things unset are 0.32.0's to the pixel. Default: as here.
+    **Decided:** additive, as here; as built phase 1 adds four variants (154, "As built, phase 1"), and phase 2's two
+    wait with it.
+
+## Decisions (v2, 2026-12-06)
+
+v2 answered through its coordinator on 2026-12-06:
+
+1. **Phase 1 goes ahead with every default** (questions 2 to 5 and 10). Item 5 is confirmed as the lowest priority of
+   the three: it stays opt-in and packing only, a fallback for a device without 3D RGBA16F storage. v2's phone Low and
+   the Deck run the `LOW` grid.
+2. **Phase 2 (item 1) is deferred indefinitely:** every shipped v2 preset has the cascades off, and v2 has no plan to
+   turn them on. It is parked as **phase 2, when a host ships cascades**; its design (questions 6 to 9) stays as the
+   plan for that day.
+3. **The Adreno concern** ("Risks", the superset's fixed cost): if it can be done cleanly, a frame that uses only the
+   shares, or only `CLEARS_SHARE`, should not pay for 0.32.0's anchor and churn code, as a separate permutation or a
+   uniform branch that compiles out, with the shader count kept reasonable. v2's gate B measures the registers and the
+   cost with the shares on and off either way. Built as a separate permutation ("As built, phase 1").
+
+## As built, phase 1 (0.33.0)
+
+Built on `feature/0.33.0-fog-asks` with every default. Where the build differs from the design above:
+
+- **Four variants, not two: 154 shaders** (v2's third answer, the Adreno concern). The design's superset ran 0.32.0's
+  anchor and churn code on a frame with only a share or only `CLEARS_SHARE`. As built a frame packs and runs:
+
+  | Frame | Variant | Slots, block |
+  | --- | --- | --- |
+  | shares, no churn and no anchor | `production_volume_froxel_shares.comp` (`_global_cap_shares` with the global cap) | the base pass's (records 6, `BTBHVolumeFroxelUniforms`) |
+  | shares with a churn or an anchored field | `production_volume_froxel_anchor_churn_shares.comp` (`_global_cap_anchor_churn_shares`) | the churn variant's (heightfield 6, records 7, `BTBHVolumeFroxelChurnUniforms`) |
+
+  A separate permutation, not a uniform branch: a branch on a uniform doesn't compile out, and a GPU allocates
+  registers for the longest path either way, so only a variant without the code spares them. The shares-only pair is
+  the base pass plus the shares' few operations (SPIR-V 61,028 and 62,668 bytes, against the churn shares pair's 73,536
+  and 75,176).
+  An anchored `ALONG_VIEW` field with a share runs the churn shares variant at the turn `(1, 0)`, as 0.32.0's churn
+  without an anchor runs its superset; no `_anchor_shares` pair. The `#error` is now "the shares with the anchor need
+  the churn".
+- **The field's share is added after `volume_medium_add`, as what it takes beyond 1:**
+  `scatter_local += sigma * albedo * (misc.w - 1)` for a lit field that takes local lights, `volume_medium_add` itself
+  unchanged (the design passed a `local_share` into it). The first build multiplied `s * local_share` inside it: a share
+  of 1 then left 1 of 68,096 froxels outside the shared field one half-float step off the frame without the call (the
+  driver contracted the variant's sum otherwise than the base pass's). Adding `s * 0` after the unchanged sum leaves it
+  the base pass's whatever the compiler contracts. The C reference does the same (`btbh_volume_medium_add_share`).
+- **Three `HAS_` macros, one a feature:** `BTBH_GPU_SCENE_HAS_VOLUME_ANALYTIC_SLABS`, `_HAS_VOLUME_LIGHTS` and
+  `_HAS_VOLUME_CLEARS_SHARE` ("How v2 would use phase 1": each under its own switch).
+- **The C reference's names:** `btbh_volume_lights_check` (a message naming the word, instead of `_problem`),
+  `btbh_volume_field_share`, `btbh_volume_clear_share`, `btbh_volume_shares_runs`, `btbh_volume_field_analytic`,
+  `btbh_volume_pack_analytic_slab`, `btbh_volume_medium_add_share`, and `btbh_volume_froxel_churned` and
+  `btbh_volume_froxel_global_cap_churned` (the froxel and its global-cap form with a `BTBHVolumeChurnRead` and the
+  shares; the old names call them with `NULL` and false).
+- **The shares are an argument, not a member of `BTBHVolumeChurnRead`:** `btbh_volume_medium_at_shared(..., read,
+  shares, out)`, which `btbh_volume_medium_at_churned` calls with false. A new member would leave the existing smokes'
+  and tests' positional initializers (`{&block, NULL, NULL, NULL}`) one short, which clang's `-Wextra`
+  (`-Wmissing-field-initializers`) refuses with `-Werror`, the Mac build's flags.
+- **The smoke** is `btbh_gpu_volume_shares_smoke` as planned; the bench's `BTBH_VOLUMES_BENCH_SHARES` and
+  `_ANALYTIC_SLAB` cases aren't built (gate B measures on v2's side).

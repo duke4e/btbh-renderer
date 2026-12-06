@@ -5029,8 +5029,9 @@ typedef enum BTBHGPUSceneVolumeQuality {
     /* Nothing (as without the call). */
     BTBH_GPU_SCENE_VOLUME_QUALITY_OFF = 0,
     /* No grid: each pixel takes the global medium and the ALONG_VIEW fields in closed form, unshadowed; local volumes and
-       other fields aren't drawn. Laid over the opaque picture in a pass of its own before the transparent pass, as the
-       grid is. The fallback on a device without 3D RGBA16F and RGBA8 storage textures. */
+       other fields aren't drawn (since 0.33.0, with BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS, a field without a texture is
+       drawn too). Laid over the opaque picture in a pass of its own before the transparent pass, as the grid is. The
+       fallback on a device without 3D RGBA16F and RGBA8 storage textures. */
     BTBH_GPU_SCENE_VOLUME_QUALITY_ANALYTIC = 1,
     /* The grid: 64 froxels across, 32 slices; one shadow tap; one noise octave. */
     BTBH_GPU_SCENE_VOLUME_QUALITY_LOW = 2,
@@ -5077,8 +5078,21 @@ enum {
        production_volume_integrate_global_cap.comp); the grid's memory is the same. There a froxel holding the global
        medium stores its emission with its light per unit extinction, so with the bit that emission also stops at 65504
        a unit of opacity (Light, at btbh_gpu_window_scene_set_volumes). */
-    BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL = 1u << 4
-    /* (Bit 5 and up: refused.) */
+    BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL = 1u << 4,
+    /* Since 0.33.0 (RFC 0030, asked for by Be The Bullet Hell v2): at QUALITY_ANALYTIC (asked, or on the DEVICE
+       fallback) a field with a density, no texture and no ALONG_VIEW (a slab: mist, a storm, a ground fog) is drawn
+       too, as an ALONG_VIEW field at its middle: its noise and world_rect are read once a ray, where the eye's ray
+       meets y = (bottom + top) / 2, and its profile is integrated along the ray in closed form (exact for a slab
+       everywhere, world_rect all 0; the noise doesn't vary along the ray, as every ALONG_VIEW field's there). With
+       BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB and the window's volume anchor set it is read where the ray first meets
+       the anchor's surface lifted by that middle, and the slab is the plane tilted there (RFC 0029): such a frame runs
+       the analytic pass's churn variant, which carries the anchor's search. The IN_VOLUMES variants take it level, on
+       the middle plane. A world_rect's walls lean along the view. It takes the sky and the unshadowed sun, as every
+       field there. A field with a texture and without ALONG_VIEW stays out. From QUALITY_LOW up the bit changes
+       nothing. Without it such a field isn't drawn at QUALITY_ANALYTIC, as before, and the frames are those without
+       it, to the byte. With it, a frame of only such a slab at QUALITY_ANALYTIC draws instead of being empty. */
+    BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS = 1u << 5
+    /* (Bits 6 and 7: refused.) */
 };
 
 /* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
@@ -5096,7 +5110,8 @@ enum {
     BTBH_GPU_SCENE_VOLUME_UNLIT = 1u << 0,            /* no light: its emission only */
     BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS = 1u << 1,  /* the sun and the sky only (no lamps or point lights) */
     /* Inside its shape the global medium and the fields thin by (1 - w), w its shape's weight times its noise; its
-       density, albedo, emission and light_scale are ignored (a clearing: the kaiju's presence, a vent parting mist). */
+       density (without CLEARS_SHARE), albedo, emission and light_scale are ignored (a clearing: the kaiju's presence, a
+       vent parting mist). */
     BTBH_GPU_SCENE_VOLUME_CLEARS = 1u << 2,
     /* RFC 0019 phase 2 (its sun-ward optical depth in the particle transmittance map). Accepted; nothing more yet. */
     BTBH_GPU_SCENE_VOLUME_SUN_SHADOW = 1u << 3,
@@ -5106,17 +5121,25 @@ enum {
        (btbh_gpu_window_scene_set_volume_churn): its lattice turns in place as the churn's phase moves, so its pattern
        evolves without sliding (noise_offset still moves it). A CLEARS volume with it churns its ragged edge. Without a
        churn set, or without a noise_strength, it draws as without the bit. */
-    BTBH_GPU_SCENE_VOLUME_CHURN = 1u << 5
-    /* (Bits 6 and 7: refused.) */
+    BTBH_GPU_SCENE_VOLUME_CHURN = 1u << 5,
+    /* Since 0.33.0 (RFC 0030, asked for by Be The Bullet Hell v2), with CLEARS (refused without it): density, 0..1, is
+       the share the clearing thins. Inside its shape the global medium and the fields thin by
+       1 - density * saturate(w), w its shape's weight times its noise (with CHURN, churned); several clearings'
+       factors multiply, as without the bit. 1 is CLEARS without the bit, to the byte; 0 thins nothing (the volume is skipped, as a volume of density 0
+       is, and counted in volumes_culled). So a clearing can fade in place instead of shrinking. From QUALITY_LOW up, a
+       frame with such a clearing drawn with a density below 1 runs the froxel pass's shares variants
+       (btbh_gpu_window_scene_set_volume_lights). QUALITY_ANALYTIC draws no clearing, with the bit or without. */
+    BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE = 1u << 6
+    /* (Bit 7: refused.) */
 };
 
 /* One local volume. 128 bytes, no pointer (the same on 32-bit): center 0, density 12, axis_x 16, edge_softness 28,
    axis_y 32, noise_strength 44, axis_z 48, noise_frequency 60, albedo 64, phase_g 76, emission 80, emission_falloff 92,
    noise_offset 96, light_scale 108, shape 112, flags 113, reserved16 114, source 116, reserved 120. A volume of density
-   0 (and not CLEARS) is skipped. */
+   0 (and not CLEARS, or CLEARS with CLEARS_SHARE) is skipped. */
 typedef struct BTBHGPUSceneVolume {
     float center[3];          /* world position */
-    float density;            /* extinction at the core, >= 0 */
+    float density;            /* extinction at the core, >= 0 (since 0.33.0 with CLEARS_SHARE: 0..1, its share) */
     /* The half-axes (each a direction times its half-extent, world units): any orientation and scale, but with a density
        (or CLEARS) the three must span space. */
     float axis_x[3];
@@ -5276,7 +5299,9 @@ typedef struct BTBHGPUSceneVolumes {
     float height_base;
     float height_falloff;       /* 1 / world units, > 0 with a height_density */
     float sky_scale;            /* the sky's share of the light (0: 1), >= 0 */
-    float local_light_scale;    /* the lamps' and point lights' share (0: 1), >= 0 */
+    /* the lamps' and point lights' share (0: 1), >= 0; since 0.33.0 a field's times its own
+       (btbh_gpu_window_scene_set_volume_lights) */
+    float local_light_scale;
     float cascade_scale;        /* RFC 0019 phase 2 (the radiance cascades' share): >= 0, accepted and not read yet */
     float cascade_height;       /* RFC 0019 phase 2: >= 0, accepted and not read yet */
     uint32_t volume_count;      /* 0..BTBH_GPU_SCENE_MAX_VOLUMES */
@@ -5293,7 +5318,8 @@ enum {
     /* An empty frame (since 0.19.1, btbh_gpu_window_scene_set_volumes): nothing of the setting showed at the frame's
        quality, so no volume pass ran (it takes the place of ORTHOGRAPHIC where nothing could show at all). On the
        DEVICE fallback, where the ANALYTIC tier can't draw what the setting would show at the asked quality (local
-       volumes, fields not along the view), the empty frame says DEVICE, with quality ANALYTIC and view_count 0. */
+       volumes, fields not along the view: since 0.33.0 those with a texture, or all without
+       BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS), the empty frame says DEVICE, with quality ANALYTIC and view_count 0. */
     BTBH_GPU_SCENE_VOLUME_FALLBACK_EMPTY = 4
 };
 
@@ -5338,7 +5364,8 @@ typedef struct BTBHGPUSceneVolumeReport {
      sun-ward transmittance, times 4 pi times Henyey-Greenstein's phase over pi, as a lit surface takes the sun; the sky
      (the irradiance SH's mean with image-based lighting, else the ambient colour, times ambient_energy and sky_scale);
      each street lamp in reach (its falloff, the phase, 1 / pi) and point light (its falloff squared and the phase, eased
-     under point_light_ceiling) times local_light_scale. A view's own lamps and point lights light its grid. Since
+     under point_light_ceiling) times local_light_scale (since 0.33.0 a field's times its share too:
+     btbh_gpu_window_scene_set_volume_lights). A view's own lamps and point lights light its grid. Since
      0.19.1 the light a medium scatters stops at 65504 (half float's largest) a unit of opacity, so that no light scale
      (a volume's light_scale, a field's light_scale_256, sky_scale, local_light_scale) writes an infinity into the grid
      or the picture for the temporal history and bloom to spread; emission isn't limited, but for (since 0.20.0) a
@@ -5361,8 +5388,8 @@ typedef struct BTBHGPUSceneVolumeReport {
      frame is empty when its setting, at the quality the frame runs (ANALYTIC on the DEVICE fallback), has:
      - no global_density and no height_density;
      - no field with a density, with a texture or without one (a slab); at QUALITY_ANALYTIC no ALONG_VIEW field with
-       one (the tier draws no other). A field with a density counts whatever its texture holds and wherever its
-       world_rect lies;
+       one (the tier draws no other; since 0.33.0 with BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS no field without a texture
+       either). A field with a density counts whatever its texture holds and wherever its world_rect lies;
      - and no local volume with a density, not CLEARS, that reaches a view's grid (the report's volumes_drawn less the
        clearings; none does when no view has slices, near past far); at QUALITY_ANALYTIC none counts, the tier drawing
        no local volume.
@@ -5385,8 +5412,9 @@ typedef struct BTBHGPUSceneVolumeReport {
      production_volume_froxel_global_cap.comp and production_volume_integrate_global_cap.comp in the place of the first
      two), and with IN_VOLUMES batches the _volumes variants beside its scene fragment shader (.spv or .metallib, of
      this release); since 0.29.0 and 0.32.0 the anchor and churn variants for the frames that run them
-     (btbh_gpu_window_scene_set_volume_anchor, btbh_gpu_window_scene_set_volume_churn). A present or prewarm that would
-     draw volumes without the file it needs fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+     (btbh_gpu_window_scene_set_volume_anchor, btbh_gpu_window_scene_set_volume_churn); since 0.33.0 the shares
+     variants (btbh_gpu_window_scene_set_volume_lights, BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE). A present or prewarm that
+     would draw volumes without the file it needs fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
    - Prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views) make the volumes' pipelines, grids and buffers for the
      setting set when they run, and the views they are given: set the volumes first, for each setting a preset uses.
      With BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES they also make the IN_VOLUMES variants of every batch that could
@@ -5401,7 +5429,8 @@ typedef struct BTBHGPUSceneVolumeReport {
      span space; a field's texture or previous_texture that isn't a linear RGBA8 2D texture of this window, a
      previous_texture without a texture or of another size, a world_rect with no area (with a texture, or with a
      density unless all four are 0), top not above bottom, a profile_exponent outside 0..8, a channel above 3; since
-     0.29.0 a field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT and without ALONG_VIEW.
+     0.29.0 a field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT and without ALONG_VIEW; since 0.33.0 a volume with
+     BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE and without CLEARS, or with both and a density above 1.
      report may be NULL. Otherwise only its result and message are written; the message names the volume or field and
      the field.
    Call it on the thread that presents, between presents. */
@@ -5429,6 +5458,10 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 #define BTBH_GPU_SCENE_HAS_VOLUME_HAZE 1
 /* Defined when BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL exists (since 0.20.0). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_GLOBAL_CAP 1
+/* Defined when BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS exists (since 0.33.0, RFC 0030). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_ANALYTIC_SLABS 1
+/* Defined when BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE exists (since 0.33.0, RFC 0030). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_CLEARS_SHARE 1
 
 /* Sets the window's volume anchor (RFC 0019 phase 2, since 0.29.0, asked for by CHIMERA): the heightfield that lifts
    the plane of each ALONG_VIEW field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT, so that the field is read where the
@@ -5541,6 +5574,52 @@ BTBHGPUResult btbh_gpu_window_scene_set_volume_churn(
 /* Defined when btbh_gpu_window_scene_set_volume_churn, BTBHGPUSceneVolumeChurn and BTBH_GPU_SCENE_VOLUME_CHURN exist
    (since 0.32.0, RFC 0029). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_CHURN 1
+
+/* The window's volume light shares (RFC 0030, since 0.33.0): btbh_gpu_window_scene_set_volume_lights. 32 bytes:
+   field_local_light_scale 0, reserved 8. */
+typedef struct BTBHGPUSceneVolumeLights {
+    /* fields[i]'s share of the lamps and point lights, times BTBHGPUSceneVolumes.local_light_scale: finite, >= 0 (0: 1,
+       as without the call). A field that takes no local light (BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT, _NO_LOCAL_LIGHTS)
+       takes none whatever its share. The global medium and the local volumes take local_light_scale alone. */
+    float field_local_light_scale[BTBH_GPU_SCENE_VOLUME_FIELD_COUNT];
+    uint32_t reserved[6];     /* 0 */
+} BTBHGPUSceneVolumeLights;
+
+/* Sets the window's volume light shares (RFC 0030, since 0.33.0, asked for by Be The Bullet Hell v2, whose night fog
+   took its lamps x3 through local_light_scale and lifted them in its smoke, its gas and its haze with it): each field's
+   share of the lamps and point lights. Copied; it stays until the next call, for every scene present and prewarm, with
+   or without volumes set. NULL clears it.
+   - The rule: a field's lamps and point lights are local_light_scale times its share, their falloff and phase
+     unchanged. The point lights are still eased under point_light_ceiling against the froxel's whole light: a share
+     lifts what goes in, the ceiling still bounds what comes out. The sun, the sky, the emission and the mixture's phase
+     don't change. The global medium (the haze) and the local volumes keep local_light_scale alone.
+   - Only the grid's qualities (LOW, MEDIUM, HIGH) take lamps; QUALITY_ANALYTIC draws none, so the shares change
+     nothing there. The IN_VOLUMES variants take the shares from the grid.
+   - It doesn't make a frame draw: an empty frame stays empty (btbh_gpu_window_scene_set_volumes).
+   - From QUALITY_LOW up, the frames that give a share other than 1 (and 0) to a field with a density that is lit and
+     takes local lights, or that draw a BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE clearing with a density below 1, run the
+     froxel pass's shares variants: production_volume_froxel_shares.comp (with
+     BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping production_volume_froxel_global_cap_shares.comp), or, on a
+     frame that runs the churn or the anchor variants, production_volume_froxel_anchor_churn_shares.comp (and
+     production_volume_froxel_global_cap_anchor_churn_shares.comp), which carry the churn's and the anchor's reads. A
+     share of 1 (or 0) and a clearing at 1 run nothing new, so a host prewarms with the shares it will use set. Every
+     other frame runs the passes it ran before, to the byte. A present or prewarm that would run a missing variant
+     fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+   - Identity: inside the variants a share of 1 and a clearing without CLEARS_SHARE multiply by 1, so a frame that
+     runs them where neither is used is the frame without them to the byte where the shader compiler contracts the
+     variant's arithmetic as the base pass's (measured with Vulkan on one driver, an RTX 3070 Ti's; on Metal
+     unverified, as the churn's: btbh_gpu_window_scene_set_volume_churn).
+   - Every view takes the same shares.
+   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the shares it had: a NULL window, a share that isn't finite or is
+     below 0, a reserved word not 0. report may be NULL; otherwise only its result and message are written.
+   Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_volume_lights(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneVolumeLights *lights,
+    BTBHGPUSceneReport *report
+);
+/* Defined when btbh_gpu_window_scene_set_volume_lights and BTBHGPUSceneVolumeLights exist (since 0.33.0, RFC 0030). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_LIGHTS 1
 
 /* The lazy creation log (since 0.11.0, asked for by Be The Bullet Hell v2): what a window's scene presents, renders to
    a target and canvas presents made because nothing had made it before, with how long each took, and the SDL calls

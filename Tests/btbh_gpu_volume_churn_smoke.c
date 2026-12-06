@@ -2421,8 +2421,8 @@ static void check_refusals(SmokeWindow *smoke) {
     assert(kept == 0u && variant(smoke) == 2u);
     free(frame);
     free(reference);
-    /* The new bits: field bit 7 and volume bits 6 and 7 refused; ANCHOR_SLAB alone or with every other bit, and a
-       volume's CHURN, taken. */
+    /* The new bits: field bit 7 and volume bits 6 and 7 refused (since 0.33.0 bit 6 is CLEARS_SHARE, refused without
+       CLEARS); ANCHOR_SLAB alone or with every other bit, and a volume's CHURN, taken. */
     BTBHGPUSceneVolumes wrong = volumes;
     wrong.fields[0].flags = 0x80u;
     refuse_volumes(smoke, &wrong, "Volume field 0: flags has an unknown bit");
@@ -2433,7 +2433,7 @@ static void check_refusals(SmokeWindow *smoke) {
     wrong = volumes;
     wrong.volumes = volume_list;
     wrong.volume_count = 3u;
-    refuse_volumes(smoke, &wrong, "Volume 0: flags has an unknown bit");
+    refuse_volumes(smoke, &wrong, "Volume 0: flags has CLEARS_SHARE without CLEARS");
     volumes_fill(0x80u | BTBH_GPU_SCENE_VOLUME_CHURN);
     refuse_volumes(smoke, &wrong, "Volume 0: flags has an unknown bit");
     refused += 4u;

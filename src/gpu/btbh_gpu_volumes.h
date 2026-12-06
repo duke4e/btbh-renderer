@@ -81,7 +81,9 @@ typedef struct BTBHVolumeFieldUniforms {
     float albedo_density[4];     /* albedo rgb, density (0: no field) */
     float emission_g[4];         /* emission rgb, phase_g */
     float noise[4];              /* noise_offset xyz, noise_strength */
-    float misc[4];               /* noise_frequency (resolved), anchor_height, write_blend, 0 */
+    /* noise_frequency (resolved), anchor_height, write_blend, 0 (since 0.33.0, in a frame that runs the froxel pass's
+       shares variants, the field's share of the lamps and point lights: btbh_volume_field_share) */
+    float misc[4];
     uint32_t info[4];            /* channel, flags, has texture, has previous texture */
 } BTBHVolumeFieldUniforms;
 
@@ -360,9 +362,10 @@ static inline bool btbh_volume_axes_span(const BTBHGPUSceneVolume *volume) {
     return scale > 1.0e-12f && fabsf(btbh_volume_determinant(volume)) > 1.0e-3f * scale;
 }
 
-/* A volume drawn: a density, or CLEARS. */
+/* A volume drawn: a density, or CLEARS (since 0.33.0, with CLEARS_SHARE a density too: a share of 0 thins nothing). */
 static inline bool btbh_volume_counts(const BTBHGPUSceneVolume *volume) {
-    return volume->density > 0.0f || (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) != 0u;
+    return volume->density > 0.0f || ((volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) != 0u &&
+        (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE) == 0u);
 }
 
 /* ---- What shows (since 0.19.1: the empty frame, btbh_gpu.h's btbh_gpu_window_scene_set_volumes) ---- */
@@ -373,12 +376,22 @@ static inline bool btbh_volume_shows(const BTBHGPUSceneVolume *volume) {
     return volume->density > 0.0f && (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) == 0u;
 }
 
+/* (Since 0.33.0, RFC 0030) Whether QUALITY_ANALYTIC draws a field, its density aside: ALONG_VIEW, or with
+   BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS no texture (a slab, packed as ALONG_VIEW at its middle:
+   btbh_volume_pack_analytic_slab). A field with a texture and without ALONG_VIEW stays out. */
+static inline bool btbh_volume_field_analytic(const BTBHGPUSceneVolumes *volumes,
+    const BTBHGPUSceneVolumeField *field) {
+    return (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) != 0u ||
+        ((volumes->flags & BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS) != 0u && field->texture == NULL);
+}
+
 /* Whether a setting's global medium or fields show anything at a quality, wherever the views look: a global or height
    fog density, or a field with a density (with a texture or without one, a slab; whatever its texture holds, wherever
-   its world_rect lies); at QUALITY_ANALYTIC only an ALONG_VIEW field (the tier draws no other). Every medium emits
-   density times its emission, so without a density its emission shows nothing either. A frame is empty when these show
-   nothing and no local volume that shows (btbh_volume_shows) reaches a view's grid (at QUALITY_ANALYTIC none counts:
-   the tier draws no local volume). */
+   its world_rect lies); at QUALITY_ANALYTIC only a field the tier draws (btbh_volume_field_analytic: ALONG_VIEW, and
+   since 0.33.0 with BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS a slab). Every medium emits density times its emission, so
+   without a density its emission shows nothing either. A frame is empty when these show nothing and no local volume
+   that shows (btbh_volume_shows) reaches a view's grid (at QUALITY_ANALYTIC none counts: the tier draws no local
+   volume). */
 static inline bool btbh_volume_media_show(const BTBHGPUSceneVolumes *volumes, uint8_t quality) {
     if (volumes->global_density > 0.0f || volumes->height_density > 0.0f) {
         return true;
@@ -386,7 +399,7 @@ static inline bool btbh_volume_media_show(const BTBHGPUSceneVolumes *volumes, ui
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
         const BTBHGPUSceneVolumeField *field = &volumes->fields[index];
         if (field->density > 0.0f && (quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW ||
-                (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) != 0u)) {
+                btbh_volume_field_analytic(volumes, field))) {
             return true;
         }
     }
@@ -417,21 +430,26 @@ static inline bool btbh_volume_check_one(const BTBHGPUSceneVolume *volume, uint3
             return false;
         }
     }
-    /* (Since 0.32.0 CHURN, bit 5; bits 6 and 7 stay refused.) */
+    /* (Since 0.32.0 CHURN, bit 5; since 0.33.0 CLEARS_SHARE, bit 6, with CLEARS only; bit 7 stays refused.) */
     const uint32_t known = BTBH_GPU_SCENE_VOLUME_UNLIT | BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS |
         BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_SUN_SHADOW | BTBH_GPU_SCENE_VOLUME_HERO |
-        BTBH_GPU_SCENE_VOLUME_CHURN;
+        BTBH_GPU_SCENE_VOLUME_CHURN | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
+    const bool clears_share = (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE) != 0u;
     const char *problem = NULL;
     if (volume->shape >= (uint8_t)BTBH_GPU_SCENE_VOLUME_SHAPE_COUNT) {
         problem = "shape is unknown";
     } else if ((volume->flags & ~known) != 0u) {
         problem = "flags has an unknown bit";
+    } else if (clears_share && (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS) == 0u) {
+        problem = "flags has CLEARS_SHARE without CLEARS";
     } else if (volume->reserved16 != 0u || volume->reserved[0] != 0u || volume->reserved[1] != 0u) {
         problem = "reserved is not 0";
     } else if (volume->source != 0u) {
         problem = "source is not 0 (RFC 0019 phase 3's)";
     } else if (volume->density < 0.0f) {
         problem = "density is below 0";
+    } else if (clears_share && volume->density > 1.0f) {
+        problem = "density is above 1 with CLEARS_SHARE";
     } else if (volume->edge_softness < 0.0f || volume->edge_softness > 1.0f) {
         problem = "edge_softness is outside 0..1";
     } else if (volume->noise_strength < 0.0f || volume->noise_strength > 1.0f) {
@@ -558,9 +576,11 @@ static inline bool btbh_volume_check(const BTBHGPUSceneVolumes *volumes, char *m
             return false;
         }
     }
-    /* (Bit 2 is free: the first build's composite fold, removed, refused as unknown.) */
+    /* (Bit 2 is free: the first build's composite fold, removed, refused as unknown. Since 0.33.0 ANALYTIC_SLABS, bit
+       5, at every quality; bits 6 and 7 stay refused.) */
     const uint32_t known = BTBH_GPU_SCENE_VOLUMES_NO_TEMPORAL | BTBH_GPU_SCENE_VOLUMES_GLOBAL_UNLIT |
-        BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL;
+        BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES | BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL |
+        BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS;
     const char *problem = NULL;
     if (volumes->quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_COUNT) {
         problem = "quality is unknown";
@@ -1350,15 +1370,16 @@ static inline bool btbh_volume_field_churns(const BTBHGPUSceneVolumeField *field
 }
 
 /* Whether a frame at `quality` runs the churn variants: with a churn set, a field it churns (btbh_volume_field_churns;
-   at QUALITY_ANALYTIC an ALONG_VIEW one) or, from QUALITY_LOW up, a volume drawn (btbh_volume_counts) with
+   at QUALITY_ANALYTIC one the tier draws, btbh_volume_field_analytic: ALONG_VIEW, or since 0.33.0 a slab with
+   BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS) or, from QUALITY_LOW up, a volume drawn (btbh_volume_counts) with
    BTBH_GPU_SCENE_VOLUME_CHURN and a noise_strength; with an anchor set, a field with a density and ANCHOR_SLAB (at
-   QUALITY_ANALYTIC an ALONG_VIEW one). Every other frame runs the passes it ran before. */
+   QUALITY_ANALYTIC one the tier draws). Every other frame runs the passes it ran before. */
 static inline bool btbh_volume_churn_runs(const BTBHGPUSceneVolumes *volumes, const BTBHGPUSceneVolumeChurn *churn,
     bool anchor_set, uint8_t quality) {
     const bool grid = quality >= (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW;
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
         const BTBHGPUSceneVolumeField *field = &volumes->fields[index];
-        if (!grid && (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) == 0u) {
+        if (!grid && !btbh_volume_field_analytic(volumes, field)) {
             continue;
         }
         if (btbh_volume_field_churns(field, index, churn)) {
@@ -1448,13 +1469,79 @@ static inline float btbh_volume_texel_height(void *context, float u, float v) {
 
 /* The churn variants' reading of the anchor in the C reference: the anchor's block and its heightfield through
    `texel` (NULL anchor: none, as a frame without one packs), and the churn block (NULL: no churn and no slab, the
-   passes without the variants). */
+   passes without the variants). (Since 0.33.0 the froxel pass's shares variants are read with a `shares` argument
+   beside it: btbh_volume_medium_at_shared.) */
 typedef struct BTBHVolumeChurnRead {
     const BTBHVolumeChurnUniforms *churn;
     const BTBHVolumeAnchorUniforms *anchor;
     BTBHVolumeAnchorTexelReader texel;
     void *context;
 } BTBHVolumeChurnRead;
+
+/* ---- The lamps' share per field and a clearing's share (RFC 0030, since 0.33.0:
+   btbh_gpu_window_scene_set_volume_lights, BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE) ---- */
+
+/* The light shares' setter's checks: true, or false with `message` naming the word. */
+static inline bool btbh_volume_lights_check(const BTBHGPUSceneVolumeLights *lights, char *message, size_t capacity) {
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        const float share = lights->field_local_light_scale[index];
+        if (!isfinite(share) || share < 0.0f) {
+            (void)snprintf(message, capacity, "Volume lights: field_local_light_scale[%u] is %s", index,
+                isfinite(share) ? "below 0" : "not finite");
+            return false;
+        }
+    }
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        if (lights->reserved[index] != 0u) {
+            (void)snprintf(message, capacity, "Volume lights: reserved[%u] is not 0", index);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A field's share of the lamps and point lights: its field_local_light_scale (0: 1); 1 without the call. */
+static inline float btbh_volume_field_share(const BTBHGPUSceneVolumeLights *lights, uint32_t index) {
+    if (lights == NULL) {
+        return 1.0f;
+    }
+    const float share = lights->field_local_light_scale[index];
+    return share > 0.0f ? share : 1.0f;
+}
+
+/* A clearing's share as the shares variants read it from its record's density: its density with CLEARS_SHARE, 1
+   without (CLEARS alone thins by its whole weight). */
+static inline float btbh_volume_clear_share(const BTBHGPUSceneVolume *volume) {
+    return (volume->flags & BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE) != 0u ? volume->density : 1.0f;
+}
+
+/* Whether a frame at `quality` runs the froxel pass's shares variants: from QUALITY_LOW up (QUALITY_ANALYTIC draws no
+   lamps and no clearings), a share other than 1 (btbh_volume_field_share) for a field with a density, lit and taking
+   local lights, or a CLEARS_SHARE clearing drawn (btbh_volume_counts) with a density below 1. Every other frame runs
+   the passes it ran before. */
+static inline bool btbh_volume_shares_runs(const BTBHGPUSceneVolumes *volumes, const BTBHGPUSceneVolumeLights *lights,
+    uint8_t quality) {
+    if (quality < (uint8_t)BTBH_GPU_SCENE_VOLUME_QUALITY_LOW) {
+        return false;
+    }
+    const uint32_t dark = BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT | BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS;
+    for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VOLUME_FIELD_COUNT; ++index) {
+        const BTBHGPUSceneVolumeField *field = &volumes->fields[index];
+        if (field->density > 0.0f && (field->flags & dark) == 0u && btbh_volume_field_share(lights, index) != 1.0f) {
+            return true;
+        }
+    }
+    if (volumes->volumes != NULL) {
+        const uint32_t both = BTBH_GPU_SCENE_VOLUME_CLEARS | BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE;
+        for (uint32_t index = 0u; index < volumes->volume_count; ++index) {
+            const BTBHGPUSceneVolume *volume = &volumes->volumes[index];
+            if ((volume->flags & both) == both && btbh_volume_counts(volume) && volume->density < 1.0f) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 /* ---- The global medium's start and ramp (since 0.19.1: global_start, global_ramp) ---- */
 
@@ -1544,6 +1631,19 @@ static inline void btbh_volume_medium_add(BTBHVolumeMedium *medium, float sigma,
     medium->phase_sum += weight * g;
 }
 
+/* (Since 0.33.0, RFC 0030) a field's share of the lamps and point lights, after btbh_volume_medium_add took it at 1:
+   what it takes beyond 1, sigma * albedo * (share - 1), joins scatter_local when it is lit and takes local lights (the
+   shares variants' order, so that a share of 1 adds 0 and leaves the sum the pass's without them). */
+static inline void btbh_volume_medium_add_share(BTBHVolumeMedium *medium, float sigma, const float albedo[3], bool lit,
+    bool local_lights, float share) {
+    if (!(sigma > 0.0f) || !lit || !local_lights) {
+        return;
+    }
+    medium->scatter_local[0] += sigma * albedo[0] * (share - 1.0f);
+    medium->scatter_local[1] += sigma * albedo[1] * (share - 1.0f);
+    medium->scatter_local[2] += sigma * albedo[2] * (share - 1.0f);
+}
+
 /* A froxel box: each corner's coordinates in BTBH_VOLUME_BOX_BITS bits. */
 static inline uint32_t btbh_volume_box_pack(uint32_t x, uint32_t y, uint32_t z) {
     return x | (y << BTBH_VOLUME_BOX_BITS) | (z << (2u * BTBH_VOLUME_BOX_BITS));
@@ -1571,10 +1671,13 @@ static inline const BTBHVolumeChurnUniforms *btbh_volume_record_churn(const BTBH
    volumes whose box holds the froxel. Since 0.32.0 (RFC 0029) as the churn variants take it with `read` (NULL: the
    passes without them): a field with BTBH_VOLUME_FIELD_CHURN and a volume with BTBH_GPU_SCENE_VOLUME_CHURN turned by
    its churn block; with its anchor, an ANCHOR_LIFT field read on the anchor's surface and an ANCHOR_SLAB field's
-   profile read over the anchor (and BY_HEIGHT counting the height over it). */
-static inline void btbh_volume_medium_at_churned(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
+   profile read over the anchor (and BY_HEIGHT counting the height over it). Since 0.33.0 (RFC 0030) with `shares`
+   as the shares variants take it (false: the passes without them): a clearing thins by 1 - share * saturate(w), its
+   share its record's density (btbh_volume_clear_share), and a field's scattering joins the local lights' times its
+   block's misc[3] (btbh_volume_medium_add_share). */
+static inline void btbh_volume_medium_at_shared(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
     uint32_t i, uint32_t j, uint32_t k, const float p[3], BTBHVolumeFieldReader reader, void *context,
-    const BTBHVolumeChurnRead *read, BTBHVolumeMedium *out) {
+    const BTBHVolumeChurnRead *read, bool shares, BTBHVolumeMedium *out) {
     memset(out, 0, sizeof(*out));
     const uint32_t octaves = u->controls[1];
     const uint32_t first = u->controls[0];
@@ -1590,7 +1693,12 @@ static inline void btbh_volume_medium_at_churned(const BTBHVolumeFroxelUniforms 
         if (w > 0.0f) {
             w *= btbh_volume_noise_factor_turned(record->inverse_y[3], record->inverse_z[3], record->noise_light, p,
                 octaves, btbh_volume_record_churn(record, read));
-            clear *= 1.0f - btbh_volume_saturate(w);
+            if (shares) {
+                /* (Since 0.33.0: the clearing's share, its record's density.) */
+                clear *= 1.0f - btbh_volume_saturate(w) * record->center_density[3];
+            } else {
+                clear *= 1.0f - btbh_volume_saturate(w);
+            }
         }
     }
     /* (Since 0.32.0: the anchor as the churn variants read it.) */
@@ -1663,6 +1771,12 @@ static inline void btbh_volume_medium_at_churned(const BTBHVolumeFroxelUniforms 
         btbh_volume_medium_add(out, sigma, field->albedo_density, field->emission_g[3], field->emission_g, 1.0f,
             (flags & BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT) == 0u,
             (flags & BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS) == 0u);
+        if (shares) {
+            /* (Since 0.33.0: the field's share of the lamps and point lights, its block's misc[3].) */
+            btbh_volume_medium_add_share(out, sigma, field->albedo_density,
+                (flags & BTBH_GPU_SCENE_VOLUME_FIELD_UNLIT) == 0u,
+                (flags & BTBH_GPU_SCENE_VOLUME_FIELD_NO_LOCAL_LIGHTS) == 0u, field->misc[3]);
+        }
     }
     for (uint32_t index = 0u; index < count; ++index) {
         const BTBHVolumeRecord *record = &records[first + index];
@@ -1689,6 +1803,13 @@ static inline void btbh_volume_medium_at_churned(const BTBHVolumeFroxelUniforms 
             (flags & BTBH_GPU_SCENE_VOLUME_UNLIT) == 0u, (flags & BTBH_GPU_SCENE_VOLUME_NO_LOCAL_LIGHTS) == 0u);
         out->local_extinction += sigma;
     }
+}
+
+/* The medium as the churn variants take it (btbh_volume_medium_at_shared without the shares). */
+static inline void btbh_volume_medium_at_churned(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
+    uint32_t i, uint32_t j, uint32_t k, const float p[3], BTBHVolumeFieldReader reader, void *context,
+    const BTBHVolumeChurnRead *read, BTBHVolumeMedium *out) {
+    btbh_volume_medium_at_shared(u, records, i, j, k, p, reader, context, read, false, out);
 }
 
 /* The medium as the passes without the churn variants take it (btbh_volume_medium_at_churned without a read). */
@@ -1911,10 +2032,12 @@ static inline void btbh_volume_lit_global(const BTBHVolumeFroxelUniforms *u, con
 
 /* The froxel pass at (i, j, k) for a given sun visibility (the sun map's share, which the GPU reads at a jittered point
    and blends with the last frame's; 1 without a shadow): scatter = (light scattered per unit extinction, extinction),
-   emission = (emission per unit length, the local volumes' extinction), as the GPU stores them (halves). */
-static inline void btbh_volume_froxel(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records, uint32_t i,
-    uint32_t j, uint32_t k, float sun_visibility, BTBHVolumeFieldReader reader, void *context, float scatter[4],
-    float emission[4]) {
+   emission = (emission per unit length, the local volumes' extinction), as the GPU stores them (halves). Since 0.33.0
+   (RFC 0030) as a variant takes it with `read` and `shares` (btbh_volume_medium_at_shared; NULL and false: the pass
+   without one). */
+static inline void btbh_volume_froxel_churned(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
+    uint32_t i, uint32_t j, uint32_t k, float sun_visibility, BTBHVolumeFieldReader reader, void *context,
+    const BTBHVolumeChurnRead *read, bool shares, float scatter[4], float emission[4]) {
     const uint32_t grid[3] = {u->grid[0], u->grid[1], u->grid[2]};
     float p[3];
     memset(scatter, 0, 4u * sizeof(float));
@@ -1924,7 +2047,7 @@ static inline void btbh_volume_froxel(const BTBHVolumeFroxelUniforms *u, const B
         return;
     }
     BTBHVolumeMedium medium;
-    btbh_volume_medium_at(u, records, i, j, k, p, reader, context, &medium);
+    btbh_volume_medium_at_shared(u, records, i, j, k, p, reader, context, read, shares, &medium);
     float view[3] = {u->camera_position[0] - p[0], u->camera_position[1] - p[1], u->camera_position[2] - p[2]};
     const float length = sqrtf(btbh_volume_dot3(view, view));
     if (length > 1.0e-6f) {
@@ -1948,6 +2071,12 @@ static inline void btbh_volume_froxel(const BTBHVolumeFroxelUniforms *u, const B
     emission[3] = btbh_volume_round_half(medium.local_extinction);
 }
 
+static inline void btbh_volume_froxel(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records, uint32_t i,
+    uint32_t j, uint32_t k, float sun_visibility, BTBHVolumeFieldReader reader, void *context, float scatter[4],
+    float emission[4]) {
+    btbh_volume_froxel_churned(u, records, i, j, k, sun_visibility, reader, context, NULL, false, scatter, emission);
+}
+
 /* (Since 0.20.0) the local volumes' share of the rest's extinction (the fields' and theirs: not the global medium's,
    which would take up the 8 bits) as the global-cap variant stores it in a froxel holding the global medium: in 255ths
    (the visibility texture's g, RGBA8), rounded; 0 without a rest. */
@@ -1968,10 +2097,13 @@ static inline float btbh_volume_local_share(const BTBHVolumeMedium *medium) {
    btbh_volume_local_share; 1); the rest's source is the whole less the global medium's. A froxel of the global medium
    alone stores its source in both, so that the rest's is 0 to the bit. (Since the review: the first build stored the
    global medium's share of the extinction in 255ths and its source per unit of the whole extinction; in a thin haze in
-   a dense field the rounded share and the source parted, and its light fell with depth past the cap.) */
-static inline void btbh_volume_froxel_global_cap(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
-    uint32_t i, uint32_t j, uint32_t k, float sun_visibility, BTBHVolumeFieldReader reader, void *context,
-    float scatter[4], float emission[4], float visibility_gb[2]) {
+   a dense field the rounded share and the source parted, and its light fell with depth past the cap.) Since 0.33.0
+   (RFC 0030) as a variant takes it with `read` and `shares` (btbh_volume_medium_at_shared; NULL and false: the pass
+   without one). */
+static inline void btbh_volume_froxel_global_cap_churned(const BTBHVolumeFroxelUniforms *u,
+    const BTBHVolumeRecord *records, uint32_t i, uint32_t j, uint32_t k, float sun_visibility,
+    BTBHVolumeFieldReader reader, void *context, const BTBHVolumeChurnRead *read, bool shares, float scatter[4],
+    float emission[4], float visibility_gb[2]) {
     const uint32_t grid[3] = {u->grid[0], u->grid[1], u->grid[2]};
     float p[3];
     memset(scatter, 0, 4u * sizeof(float));
@@ -1983,7 +2115,7 @@ static inline void btbh_volume_froxel_global_cap(const BTBHVolumeFroxelUniforms 
         return;
     }
     BTBHVolumeMedium medium;
-    btbh_volume_medium_at(u, records, i, j, k, p, reader, context, &medium);
+    btbh_volume_medium_at_shared(u, records, i, j, k, p, reader, context, read, shares, &medium);
     float view[3] = {u->camera_position[0] - p[0], u->camera_position[1] - p[1], u->camera_position[2] - p[2]};
     const float length = sqrtf(btbh_volume_dot3(view, view));
     if (length > 1.0e-6f) {
@@ -2022,6 +2154,13 @@ static inline void btbh_volume_froxel_global_cap(const BTBHVolumeFroxelUniforms 
         emission[channel] = btbh_volume_round_half(stored_emission[channel]);
     }
     scatter[3] = btbh_volume_round_half(medium.extinction);
+}
+
+static inline void btbh_volume_froxel_global_cap(const BTBHVolumeFroxelUniforms *u, const BTBHVolumeRecord *records,
+    uint32_t i, uint32_t j, uint32_t k, float sun_visibility, BTBHVolumeFieldReader reader, void *context,
+    float scatter[4], float emission[4], float visibility_gb[2]) {
+    btbh_volume_froxel_global_cap_churned(u, records, i, j, k, sun_visibility, reader, context, NULL, false, scatter,
+        emission, visibility_gb);
 }
 
 /* The integrate pass down column (i, j): scatter and emission as the froxel pass wrote them (4 floats a froxel, slice
@@ -2584,6 +2723,26 @@ static inline void btbh_volume_pack_field(const BTBHGPUSceneVolumeField *field, 
     out->info[1] = field->flags;
     out->info[2] = field->texture != NULL ? 1u : 0u;
     out->info[3] = field->texture != NULL && field->previous_texture != NULL ? 1u : 0u;
+}
+
+/* (Since 0.33.0, RFC 0030, BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS) a field's block in a frame at QUALITY_ANALYTIC: a
+   slab the bit draws (a field without a texture and without ALONG_VIEW) packs as an ALONG_VIEW field read at its
+   middle, (bottom + top) / 2, and, with ANCHOR_SLAB and the window's volume anchor set (`anchor_set`), as ANCHOR_LIFT
+   too, so that the churn variant searches the anchor's surface lifted by that middle and tilts the slab there. The
+   block is then the one of the same field with ALONG_VIEW (and ANCHOR_LIFT) and anchor_height at its middle. Every
+   other field, and every field without the bit, keeps its block. */
+static inline void btbh_volume_pack_analytic_slab(const BTBHGPUSceneVolumes *volumes, uint32_t index, bool anchor_set,
+    BTBHVolumeFieldUniforms *out) {
+    const BTBHGPUSceneVolumeField *field = &volumes->fields[index];
+    if ((volumes->flags & BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS) == 0u || field->texture != NULL ||
+        (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW) != 0u) {
+        return;
+    }
+    out->info[1] |= BTBH_GPU_SCENE_VOLUME_FIELD_ALONG_VIEW;
+    out->misc[1] = (field->bottom + field->top) * 0.5f;
+    if (anchor_set && (field->flags & BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB) != 0u) {
+        out->info[1] |= BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT;
+    }
 }
 
 /* A volume's record, without its froxel box (btbh_volume_box). */

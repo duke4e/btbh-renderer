@@ -28,6 +28,16 @@
 // BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB), which turn the noise's lattice of the media the churn names, read an
 // ANCHOR_SLAB field's profile over the anchor (one heightfield read a froxel for both fields) and take the churn's block
 // after the anchor's. Without the define this source is what it was, to the byte.
+//
+// (Since 0.33.0, RFC 0030) production_volume_froxel_shares.comp and production_volume_froxel_global_cap_shares.comp are
+// this source and the global-cap variant with BTBH_VOLUME_SHARES 1, and
+// production_volume_froxel_anchor_churn_shares.comp and production_volume_froxel_global_cap_anchor_churn_shares.comp
+// the churn variants with it: the passes of a frame
+// with a field's share of the lamps (btbh_gpu_window_scene_set_volume_lights) or a clearing's share
+// (BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE), the first pair without a churn or an anchor to read (the slots and block of the
+// pass without them), the second with one. A field's lamps and point lights take its share, its block's misc.w (the
+// global medium and the local volumes take local_light_scale alone), and a clearing thins by its share, its record's
+// density (1 for CLEARS alone). No new slot or block. Without the define this source is what it was, to the byte.
 
 #ifndef BTBH_VOLUME_GLOBAL_CAP
 #define BTBH_VOLUME_GLOBAL_CAP 0
@@ -40,6 +50,12 @@
 #endif
 #if BTBH_VOLUME_CHURN && !BTBH_VOLUME_ANCHOR
 #error "BTBH_VOLUME_CHURN needs BTBH_VOLUME_ANCHOR"
+#endif
+#ifndef BTBH_VOLUME_SHARES
+#define BTBH_VOLUME_SHARES 0
+#endif
+#if BTBH_VOLUME_SHARES && BTBH_VOLUME_ANCHOR && !BTBH_VOLUME_CHURN
+#error "BTBH_VOLUME_SHARES with BTBH_VOLUME_ANCHOR needs BTBH_VOLUME_CHURN (the churn variant's shares variant)"
 #endif
 
 #include "production_volume.hlsli"
@@ -294,7 +310,12 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
 #else
             w *= volume_noise_factor(record.inverse_y.w, record.inverse_z.w, record.noise_light.xyz, p, octaves);
 #endif
+#if BTBH_VOLUME_SHARES
+            // (Since 0.33.0: the clearing's share, its record's density: the host's with CLEARS_SHARE, 1 without.)
+            clear *= 1.0f - saturate(w) * record.center_density.w;
+#else
             clear *= 1.0f - saturate(w);
+#endif
         }
     }
     const bool global_lit = (controls.z & VOLUME_CONTROL_GLOBAL_UNLIT) == 0u;
@@ -385,6 +406,16 @@ VolumeMedium volume_medium_at(uint3 froxel, float3 p)
         }
         volume_medium_add(medium, sigma, field.albedo_density.xyz, field.emission_g.w, field.emission_g.xyz, 1.0f,
             (field.info.y & VOLUME_FIELD_UNLIT) == 0u, (field.info.y & VOLUME_FIELD_NO_LOCAL_LIGHTS) == 0u);
+#if BTBH_VOLUME_SHARES
+        // (Since 0.33.0: the field's share of the lamps and point lights, its block's misc.w. What it takes beyond 1
+        // joins the local lights' scattering after volume_medium_add, so a share of 1 adds s * 0 and leaves the sum
+        // the pass's without the variant, however the compiler contracts it.)
+        [branch]
+        if (sigma > 0.0f && (field.info.y & (VOLUME_FIELD_UNLIT | VOLUME_FIELD_NO_LOCAL_LIGHTS)) == 0u)
+        {
+            medium.scatter_local += sigma * field.albedo_density.xyz * (field.misc.w - 1.0f);
+        }
+#endif
     }
     [loop]
     for (uint volume_index = 0u; volume_index < count; ++volume_index)
