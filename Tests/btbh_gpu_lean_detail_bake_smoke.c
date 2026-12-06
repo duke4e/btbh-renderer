@@ -37,9 +37,11 @@
  *   the next window's lean frame bakes again; then, nothing holding the array, a prewarm bakes it too.
  * - The call's refusals: a NULL or shut-down device, a NULL bake, a reserved word, a format neither SPIR-V nor metallib
  *   or the other backend's, a cache_path (phase 2), a path NULL, empty or too long, a file that is there with another
- *   shader's name (for either path), a missing bake or post vertex shader (named first, its path checked with
+ *   shader's name as the bake shader, a missing bake or post vertex shader (named first, its path checked with
  *   smoke_message_names: a long build folder cuts it), status NULL. After each the device holds nothing and still
- *   refuses; then the right paths bake. The status call's refusals; every status's reserved words 0.
+ *   refuses. The control: the post vertex shader under another name bakes (its name is the host's, as the frames'),
+ *   on a device of its own, the array the implicit device's. Then the right paths bake. The status call's refusals;
+ *   every status's reserved words 0.
  * - Without the flag: the call first bakes and holds, and the first lean frame bakes nothing; the call after a lean
  *   frame's bake is HELD and holds it past its window; the status of a device without the flag (explicit 0, refused 0,
  *   baked by the first lean pipeline).
@@ -1002,7 +1004,7 @@ static void expect_refused(SmokeWindow *smoke, uint32_t which, bool lean, bool f
     assert(status.refused_calls == before + 1u && status.explicit_mode == 1u);
     assert(status.source == BTBH_GPU_LEAN_DETAIL_NONE && status.held == 0u && status.bytes == 0u);
     assert(report.prewarm_created_count == 0u);
-    /* (Review 1: a refused present of views zeroes its view reports, as its other refusals do.) */
+    /* (Review 1: a refused present of views zeroes its view reports, as the views' checks do.) */
     assert(which != CALL_PRESENT_VIEWS || view_reports_zero());
     assert(window_same && device_same);
     assert(lazy.count == 0u);
@@ -1494,9 +1496,9 @@ static void check_retry(uint32_t which, const Reference *reference) {
     end_device(twin_device);
 }
 
-/* The call's refusals, on an explicit device: each leaves it holding nothing and still refusing; then the right paths
-   bake. Then its shutdown. */
-static void check_errors(void) {
+/* The call's refusals, on an explicit device: each leaves it holding nothing and still refusing; a control (the post
+   vertex shader under another name bakes, on a device of its own); then the right paths bake. Then its shutdown. */
+static void check_errors(const Reference *reference) {
     BTBHGPUDevice *device = must_device((uint64_t)BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT);
     SmokeWindow smoke = open_window(device, "BTBH lean detail bake smoke: errors");
     BTBHGPULeanDetailStatus status;
@@ -1504,14 +1506,25 @@ static void check_errors(void) {
     BTBHGPULeanDetailBake bake;
     char missing[1024];
     char missing_vertex[1024];
+    char renamed_vertex[1024];
     char long_path[1100];
     memset(long_path, 'a', sizeof(long_path) - 1u);
     long_path[sizeof(long_path) - 1u] = '\0';
-    /* (Each named as the call wants it, in a folder that isn't there.) */
+    /* (Each named as the shipped file, in a folder that isn't there.) */
     (void)snprintf(missing, sizeof(missing), "%s/missing/production_detail_bake.frag%s", BTBH_GPU_SMOKE_SHADER_DIR,
         SMOKE_SHADER_EXTENSION);
     (void)snprintf(missing_vertex, sizeof(missing_vertex), "%s/missing/production_post.vert%s",
         BTBH_GPU_SMOKE_SHADER_DIR, SMOKE_SHADER_EXTENSION);
+    /* (The control's post vertex shader: production_post.vert's bytes under another name, beside the shader folder.) */
+    (void)snprintf(renamed_vertex, sizeof(renamed_vertex), "%s/../btbh_lean_detail_bake_smoke_renamed_post%s",
+        BTBH_GPU_SMOKE_SHADER_DIR, SMOKE_SHADER_EXTENSION);
+    {
+        size_t size = 0u;
+        void *bytes = SDL_LoadFile(shader_paths[9], &size);
+        assert(bytes != NULL && size > 0u);
+        assert(SDL_SaveFile(renamed_vertex, bytes, size));
+        SDL_free(bytes);
+    }
     typedef struct Case {
         const char *what;
         BTBHGPUResult result;
@@ -1533,9 +1546,8 @@ static void check_errors(void) {
         {"another file as the bake shader", BTBH_GPU_INVALID_ARGUMENT,
             "bake_fragment_shader_path's file isn't production_detail_bake.frag" SMOKE_SHADER_EXTENSION " (the lean "
             "surface detail's bake shader in the format given): production_post.vert" SMOKE_SHADER_EXTENSION},
-        {"another file as the post vertex shader", BTBH_GPU_INVALID_ARGUMENT,
-            "post_vertex_shader_path's file isn't production_post.vert" SMOKE_SHADER_EXTENSION " (the post vertex "
-            "shader in the format given): production_detail_bake.frag" SMOKE_SHADER_EXTENSION},
+        {"the control: the post vertex shader under another name", BTBH_GPU_OK,
+            "baked by btbh_gpu_device_bake_lean_detail in "},
         {"a missing bake shader", BTBH_GPU_INVALID_ARGUMENT,
             ": production_detail_bake.frag" SMOKE_SHADER_EXTENSION ", the lean surface detail's bake shader, "
             "is missing or empty: "},
@@ -1547,6 +1559,7 @@ static void check_errors(void) {
         bake = good;
         const BTBHGPULeanDetailBake *given = &bake;
         BTBHGPULeanDetailStatus *out = &status;
+        BTBHGPUDevice *target = device;
         switch (index) {
             case 0: given = NULL; break;
             case 1: bake.reserved0 = 1u; break;
@@ -1561,19 +1574,42 @@ static void check_errors(void) {
             case 8: bake.bake_fragment_shader_path = ""; break;
             case 9: bake.bake_fragment_shader_path = long_path; break;
             case 10: bake.post_vertex_shader_path = NULL; break;
-            /* (Review 1: files that are there, with another shader's name: refused by the name, never read.) */
+            /* (Review 1: a file that is there, with another shader's name: refused by the name, never read.) */
             case 11: bake.bake_fragment_shader_path = shader_paths[9]; break;
-            case 12: bake.post_vertex_shader_path = bake_shader_path; break;
+            /* (The delta review: the post vertex shader's name is the host's, as the frames take it. A control, on an
+               explicit device of its own: the right bytes under another name bake.) */
+            case 12:
+                bake.post_vertex_shader_path = renamed_vertex;
+                target = must_device((uint64_t)BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT);
+                break;
             case 13: bake.bake_fragment_shader_path = missing; break;
             case 14: bake.post_vertex_shader_path = missing_vertex; break;
             default: given = NULL; out = NULL; break;
         }
         memset(&status, 0xcd, sizeof(status));
-        const BTBHGPUResult result = btbh_gpu_device_bake_lean_detail(device, given, out);
+        const BTBHGPUResult result = btbh_gpu_device_bake_lean_detail(target, given, out);
         printf("errors: %s: %d (%s)\n", cases[index].what, (int)result, out != NULL ? status.message : "no status");
         (void)fflush(stdout);
         assert(result == cases[index].result);
-        if (out != NULL) {
+        if (target != device) {
+            assert(starts_with(status.message, cases[index].needle));
+            assert(status.source == BTBH_GPU_LEAN_DETAIL_BAKED && status.held == 1u && status.held_by_device == 1u);
+            assert(status.bytes == BAKED_BYTES && status.explicit_mode == 1u && status.refused_calls == 0u);
+            assert(status_reserved_zero(&status));
+            uint8_t *baked = read_array(target);
+            uint8_t *implicit = read_array(reference->device);
+            size_t apart = 0u;
+            for (size_t byte = 0u; byte < BAKED_BYTES; ++byte) {
+                apart += baked[byte] != implicit[byte] ? 1u : 0u;
+            }
+            printf("errors: the control's array against the implicit device's: %zu of %u bytes apart\n", apart,
+                BAKED_BYTES);
+            (void)fflush(stdout);
+            assert(apart == 0u);
+            free(baked);
+            free(implicit);
+            end_device(target);
+        } else if (out != NULL) {
             assert(strstr(status.message, cases[index].needle) != NULL);
             assert(starts_with(status.message, "btbh_gpu_device_bake_lean_detail: "));
             assert(status.source == BTBH_GPU_LEAN_DETAIL_NONE && status.held == 0u && status.held_by_device == 0u);
@@ -1591,6 +1627,7 @@ static void check_errors(void) {
         assert(device->lean_detail_texture == NULL && device->lean_detail_users == 0u &&
             !device->lean_detail_device_held);
     }
+    (void)SDL_RemovePath(renamed_vertex);
     /* Still refusing: a lean render is refused (the device's first refusal: logged). */
     const uint32_t lines = refusal_lines;
     expect_refused(&smoke, CALL_RENDER, true, true, "errors, after them");
@@ -1712,7 +1749,7 @@ int main(void) {
     for (uint32_t which = 0u; which < CALLS; ++which) {
         check_retry(which, &reference);
     }
-    check_errors();
+    check_errors(&reference);
     check_without_flag(&reference);
     end_reference(&reference);
     SDL_SetLogOutputFunction(sdl_output, sdl_output_data);

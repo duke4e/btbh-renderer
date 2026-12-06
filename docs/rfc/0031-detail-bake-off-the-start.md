@@ -3,8 +3,8 @@
 - **Status:** Phase 1 (B) built for 0.34.0 (2026-12-06) on `feature/0.34.0-detail-bake` (from `release/0.33.0` at
   `1a8a2098a`), not yet released. v2 answered on 2026-12-06: every default but question 3, whose refusal its release
   builds catch, bake and retry once ("Decisions (v2, 2026-12-06)"). What differs from the design: "As built, phase 1
-  (0.34.0)", review 1's fixes in it ("After review 1"). Phase 2 (A, the disk cache) is not built: gated by M1, as
-  designed.
+  (0.34.0)", review 1's fixes and the delta review's two in it ("After review 1"). Phase 2 (A, the disk cache) is not
+  built: gated by M1, as designed.
 - **Requested by:** Be The Bullet Hell v2. Its note on 0.25.0 (CHANGELOG, 0.25.0) asked for the bake's 0.25-0.34 s at
   every launch to come off the start, by a disk cache or by a bake in the title's first quiet frame.
 - **Affects:**
@@ -845,13 +845,16 @@ No blockers; one important finding and eight nits, each taken:
 5. **Full calls unaffected is checked:** each of the five full frame kinds an explicit device draws before its bake
    is the implicit device's full frame, 0 px. The HDR frame start and the pipeline cache's save after a refusal hold
    by construction (above).
-6. **A refused present of views zeroes its view reports,** as its other refusals before a view is drawn do (the
-   frame's views check); the smoke fills them with garbage before each call and checks a refusal's are zero, a drawn
-   one's written.
+6. **A refused present of views zeroes its view reports,** as the views' checks do; the smoke fills them with garbage
+   before each call and checks a refusal's are zero, a drawn one's written. (The delta review: only as the views'
+   checks do. The two refusals before them, a NULL report and a frame Canvas2D hasn't finalized, leave the reports as
+   they were, on any device; the zeroing isn't moved, which would change those errors for implicit devices too.)
 7. **Hygiene:** `BTBHGPULeanDetailStatus.reserved0` takes the 4 bytes of padding after `refused_calls` (0; the smoke
    asserts the offsets, the size unchanged). The call refuses a bake shader whose file isn't
-   `production_detail_bake.frag` and a post vertex shader whose file isn't `production_post.vert`, each in the format
-   given (`.spv` or `.metallib`), the folder free: loud, not wrong. Two smoke cases, with files that are there.
+   `production_detail_bake.frag` in the format given (`.spv` or `.metallib`), the folder free: loud, not wrong. A smoke
+   case, with a file that is there. (The delta review: the post vertex shader's name is the host's, as the frames take
+   it, so the call doesn't check it; the format and backend checks hold for both shaders. Its smoke case is a control
+   now: `production_post.vert` copied under another name bakes, the array the implicit device's.)
 8. **ADOPT:** bindgen's spelling of the flag (`ffi::BTBHGPUDeviceFlags_BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT as u64`),
    a refusal told by `refused_calls` rising rather than the message's words, and v2's two sites that swallow a
    prewarm's error and mark the work done (`present.rs` 111-117, the graphics measure's `b.warm_report(1, 1)`; 169-178,

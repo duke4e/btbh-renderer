@@ -5196,9 +5196,10 @@ static const char *btbh_gpu_scene_lean_detail_path_problem(const char *path) {
     return NULL;
 }
 
-/* RFC 0031 (review 1): the file name a path of btbh_gpu_device_bake_lean_detail's must have (`stem` and the format's
+/* RFC 0031 (review 1): the file name btbh_gpu_device_bake_lean_detail's bake shader must have (`stem` and the format's
    extension, written into `expected`), the folder free: true when it has it. Loud, not wrong: another file (another
-   shader, the other backend's) is refused before it is read. */
+   shader, the other backend's) is refused before it is read. (The post vertex shader's name is the host's, as the
+   frames take it: the delta review.) */
 static bool btbh_gpu_scene_lean_detail_name_is(
     const char *path,
     const char *stem,
@@ -5241,7 +5242,6 @@ BTBHGPUResult btbh_gpu_device_bake_lean_detail(
         const char *fragment_problem = btbh_gpu_scene_lean_detail_path_problem(bake->bake_fragment_shader_path);
         const char *vertex_problem = btbh_gpu_scene_lean_detail_path_problem(bake->post_vertex_shader_path);
         char fragment_name[64];
-        char vertex_name[64];
         /* (Review 1: SDL asserts on a format its backend doesn't take, in a debug device, and reads the bytes wrong in
            a release one: refused first.) */
         const SDL_GPUShaderFormat sdl_format = btbh_gpu_scene_shader_format(bake->shader_format);
@@ -5269,11 +5269,6 @@ BTBHGPUResult btbh_gpu_device_bake_lean_detail(
             (void)snprintf(message, sizeof(message), "%s: bake_fragment_shader_path's file isn't %s (the lean surface "
                 "detail's bake shader in the format given): %s", call, fragment_name,
                 btbh_gpu_path_name(bake->bake_fragment_shader_path));
-        } else if (!btbh_gpu_scene_lean_detail_name_is(bake->post_vertex_shader_path, "production_post.vert",
-                       bake->shader_format, vertex_name, sizeof(vertex_name))) {
-            (void)snprintf(message, sizeof(message), "%s: post_vertex_shader_path's file isn't %s (the post vertex "
-                "shader in the format given): %s", call, vertex_name,
-                btbh_gpu_path_name(bake->post_vertex_shader_path));
         }
     }
     if (message[0] == '\0' && device->lean_detail_texture != NULL) {
@@ -24723,7 +24718,8 @@ BTBHGPUResult btbh_gpu_window_scene_present_views(
     /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
        (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
     if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
-        /* (Review 1: the views' reports zeroed, as the frame's other refusals before a view is drawn zero them.) */
+        /* (Review 1: the views' reports zeroed, as the views' checks zero them. A NULL report or a frame Canvas2D
+           hasn't finalized is refused before those checks and leaves them as they were, on any device.) */
         if (view_reports != NULL && view_count >= 1u && view_count <= BTBH_GPU_SCENE_MAX_VIEWS) {
             (void)memset(view_reports, 0, sizeof(*view_reports) * view_count);
         }

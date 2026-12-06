@@ -28,10 +28,10 @@ makes the call (CHIMERA, Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts
   no window. On a device that holds the array already: `BTBH_GPU_OK` and `HELD`, nothing done (0 ms), the device
   holding it from then on. `BTBH_GPU_INVALID_ARGUMENT`, nothing made, for a NULL or shut-down device, a NULL bake, a
   non-zero reserved word, a format other than SPIR-V or metallib or one the device's backend doesn't take (review 1),
-  a `cache_path`, a path NULL, empty or longer than 1023 bytes, a file not named `production_detail_bake.frag` and
-  `production_post.vert` in that format (review 1; any folder), or a shader file missing or empty (named first, then
-  its path); `BTBH_GPU_DEVICE_FAILURE` when SDL fails. A failure holds nothing new, an explicit device keeps refusing,
-  and the call may be made again.
+  a `cache_path`, a path NULL, empty or longer than 1023 bytes, a bake shader whose file isn't
+  `production_detail_bake.frag` in that format (review 1; any folder; the post vertex shader's name is the host's, as
+  the frames take it), or a shader file missing or empty (named first, then its path); `BTBH_GPU_DEVICE_FAILURE` when
+  SDL fails. A failure holds nothing new, an explicit device keeps refusing, and the call may be made again.
 - **`btbh_gpu_device_lean_detail_status(device, status)`** with **`BTBHGPULeanDetailStatus`**: how the array was made
   (`BTBHGPULeanDetailSource`: `NONE`, `BAKED`, `HELD` as a call's outcome only, `LOADED` for phase 2), whether the
   device holds it and holds it until its shutdown, the explicit mode and `refused_calls`, the bytes, and the last
@@ -51,7 +51,7 @@ makes the call (CHIMERA, Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts
   acquired, no command buffer, no frame begun, no HDR frame start, no prewarm count, no pipeline cache save, no frame
   counted (the smoke checks the window's, its targets' and the device's structs, the runtimes and the lazy log; the
   HDR frame start and the pipeline cache's save hold by construction). A refused present of views zeroes its view
-  reports, as its other refusals do (review 1). **Refused, then the call, then the same call again is supported**
+  reports, as the views' checks do (review 1). **Refused, then the call, then the same call again is supported**
   (v2's release builds do it once, after a warning). Full calls are unaffected (their frames the implicit device's, 0
   px); a lean call with the radiance cascades on gets the lean tier's cascades error (RFC 0022), uncounted.
 - **`BTBH_GPU_HAS_LEAN_DETAIL_BAKE`.**
@@ -122,12 +122,13 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
     from the twin's, its lazy log the twin's (68 entries: kind, call, coverage, frame index, name); a prewarm makes the
     twin's count (54, 54, 46, 46) and the frame it warms is the implicit device's and the twin's (3 entries, the
     twin's, nothing of the bake's); `refused_calls` 1; no bake by the retry.
-  - **The call's errors:** 16 cases (above; review 1 added the other backend's format, and a file that is there with
-    another shader's name for either path), each `BTBH_GPU_INVALID_ARGUMENT` with its words, nothing held, the
+  - **The call's errors:** 15 refusals (above; review 1 added the other backend's format, and a file that is there
+    with another shader's name as the bake shader), each `BTBH_GPU_INVALID_ARGUMENT` with its words, nothing held, the
     status's message the same, its reserved words 0; a missing file's path checked with `smoke_message_names` (whole,
-    or as much as the 255 characters kept); then the device still refuses (logged once); then the right paths
-    (`cache_path` "") bake and a lean render draws. The status call refuses a NULL device or status; a device shut
-    down refuses both calls and holds nothing.
+    or as much as the 255 characters kept). And a control: `production_post.vert` copied under another name bakes, on
+    an explicit device of its own, its array the implicit device's (0 bytes apart). Then the device still refuses
+    (logged once); then the right paths (`cache_path` "") bake and a lean render draws. The status call refuses a NULL
+    device or status; a device shut down refuses both calls and holds nothing.
   - **Without the flag:** the call first bakes and holds, and the first lean frame makes nothing of the bake's (0
     texels from the implicit device's); the call after a lean frame's bake is `HELD`, and the array outlives the window.
 - **The lean look smoke** (no flag, no call) passes unchanged: the first lean pipeline bakes, the last runtime
@@ -185,16 +186,24 @@ No blockers; one important finding and eight nits, all taken:
   and the array show it.
 - **Full calls unaffected** is a check now: each full frame kind of the explicit device before its bake is the
   implicit device's, 0 px.
-- **A refused present of views zeroes its view reports.**
+- **A refused present of views zeroes its view reports,** as the views' checks do.
 - **`BTBHGPULeanDetailStatus.reserved0`** in place of 4 bytes of padding (the smoke asserts the offsets; the size is
   the same).
-- **The file names:** the call refuses a bake shader not named `production_detail_bake.frag` and a post vertex shader
-  not named `production_post.vert`, in the format given (the folder free).
+- **The bake shader's file name:** the call refuses a bake shader not named `production_detail_bake.frag` in the
+  format given (the folder free).
 - **ADOPT:** bindgen's spelling of the flag, a refusal told by `refused_calls`, and v2's two sites that swallow a
   prewarm's error.
 
-After review 1: the smoke has 16 error cases (13 before) and the five full-frame checks; `check.ps1` 91 of 91;
-`swift test` 310 tests, 0 failures (the 2 skipped as before); the shaders still 465 of 465 as 0.33.0's.
+The delta review (of `73cc98083`), two nits, both taken:
+- **The view reports' words** match the code: zeroed as the views' checks zero them. The two refusals before those
+  checks, a NULL report and a frame Canvas2D hasn't finalized, leave them as they were, on any device (the zeroing
+  isn't moved: that would change those errors for implicit devices too).
+- **The post vertex shader's name is free,** as the frames take it: review 1's name check on it is gone (the format
+  and the backend are still checked for both shaders). Its smoke case is a control: a copy under another name bakes.
+
+After both: the smoke has 15 error cases (13 before review 1) and the control (it fails on `73cc98083`'s library),
+and the five full-frame checks; `check.ps1` 91 of 91; `swift test` 310 tests, 0 failures (the 2 skipped as before);
+the shaders still 465 of 465 as 0.33.0's.
 
 #### Known
 
