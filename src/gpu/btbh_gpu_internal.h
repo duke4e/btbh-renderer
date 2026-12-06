@@ -234,12 +234,25 @@ struct BTBHGPUDevice {
        detail and its sampler, one for the device: baked by the first scene runtime that makes a lean pipeline, shared
        by every runtime that draws lean (a window's, its render into a target's, its target views'), each counted in
        lean_detail_users while it holds it; released with the last one (btbh_gpu_window_release_scene) or by the
-       device's shutdown. NULL until then. Neither the pointers nor the count is atomic or locked: the renderer presents
+       device's shutdown. NULL until then. Since 0.34.0 (RFC 0031) btbh_gpu_device_bake_lean_detail may bake it
+       first, and the device then holds it too (one of the users, until its shutdown: no runtime's release releases
+       it). Neither the pointers nor the count is atomic or locked: the renderer presents
        a device's windows from one thread. A frame thread (RFC 0015) that bakes, takes or gives it back must do so
        under a lock of the device's. */
     SDL_GPUTexture *lean_detail_texture;
     SDL_GPUSampler *lean_detail_sampler;
     uint32_t lean_detail_users;
+    /* RFC 0031 phase 1 (since 0.34.0, btbh_gpu_scene.c): BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT (the lean calls refused
+       until btbh_gpu_device_bake_lean_detail); the device's own hold on the array (set by that call, counted as one of
+       lean_detail_users until the shutdown); the lean calls refused, and whether the first was logged; and the
+       record btbh_gpu_device_lean_detail_status reads: source (BAKED once a bake made the array), the last bake's
+       times and the device's last outcome's message (the rest is filled from the fields above when it is read). The
+       same thread as the fields above. */
+    bool lean_detail_explicit;
+    bool lean_detail_device_held;
+    bool lean_detail_refusal_logged;
+    uint32_t lean_detail_refused_calls;
+    BTBHGPULeanDetailStatus lean_detail_status;
     /* The frames in flight a claim set on SDL's device (SDL_SetGPUAllowedFramesInFlight; 0 until the first claim). SDL
        makes every claimed window's swapchain again when they are set (SDL_gpu_vulkan.c:10403-10424 in 3.4.22), so a
        claim sets them only when they change: a window whose surface SDL has flagged lost would otherwise get its new

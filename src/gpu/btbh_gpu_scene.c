@@ -4912,6 +4912,8 @@ static bool btbh_gpu_scene_lean_fragment_shader_path(
 #define BTBH_GPU_SCENE_LEAN_DETAIL_SIZE 512u
 #define BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS 3u
 #define BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS 10u
+/* (The array's bytes, its mips included: RFC 0031's status.) */
+#define BTBH_GPU_SCENE_LEAN_DETAIL_BYTES 4194300u
 
 /* RFC 0022 phase 2: the bake's two shaders: production_detail_bake.frag beside `fragment_shader_path` (a lean file's
    or the host's: the same folder; it is a scene shader, built and shipped with the lean files) and the call's own post
@@ -4941,51 +4943,38 @@ static bool btbh_gpu_scene_lean_detail_paths(
     return true;
 }
 
-/* RFC 0022 phase 2 (since 0.25.0): gives the runtime (window->scene_runtime) the device's baked surface detail
-   (BTBHGPUDevice.lean_detail_texture and _sampler), baking it first when the device has none: once a device, by the
-   first lean pipeline of any of its runtimes (a frame's or a prewarm's, a window's, a render into a target's or a
-   target view's), the others sharing it (each counted in lean_detail_users until btbh_gpu_window_release_scene gives
-   it back; the last one releases it). The bake draws every level of every layer with production_detail_bake.frag
-   (beside the lean file) and the call's post vertex shader's triangle into the array, 30 draws in a command buffer of
-   its own that it waits for, and makes the sampler, repeat-wrapped and trilinear. The first bake in a process says one
-   line on stdout: the layers, size, levels, bytes and time taken (the shaders, pipeline, array and sampler made; the
-   GPU's draws waited for). The frame's check (btbh_gpu_scene_check_lean_shader) has found both files. False with the
-   report set when one can't be made (the frame or prewarm then fails, its runtime holding nothing). */
+/* RFC 0022 phase 2 (since 0.25.0; since 0.34.0 the device's, RFC 0031): bakes the device's lean surface detail
+   (BTBHGPUDevice.lean_detail_texture and _sampler, which it has none of) from production_detail_bake.frag at
+   `bake_fragment_shader_path` and the post vertex shader at `post_vertex_shader_path`: it draws every level of every
+   layer with the bake shader and the vertex shader's triangle into the array, 30 draws in a command buffer of its own
+   that it waits for, and makes the sampler, repeat-wrapped and trilinear. Who holds it is the caller's
+   (btbh_gpu_scene_lean_detail_take: a runtime; btbh_gpu_device_bake_lean_detail: the device), who counts itself in
+   lean_detail_users. The bake is the same whoever calls it: the same shaders, pipeline, array, sampler, uniforms,
+   viewport, passes, command buffer and wait. It records BAKED, its times and a message naming `by` in the device's
+   lean_detail_status; the first bake in a process says one line on stdout: the layers, size, levels, bytes and time
+   taken (the shaders, pipeline, array and sampler made; the GPU's draws waited for). The array, sampler and pipeline
+   are made here, in a function of this name, which the lazy creation log gives as theirs. False with the report set
+   when one can't be made (nothing kept). */
 static bool btbh_gpu_scene_lean_detail_bake(
-    BTBHGPUWindow *window,
-    const char *fragment_shader_path,
+    BTBHGPUDevice *owner,
+    const char *bake_fragment_shader_path,
     const char *post_vertex_shader_path,
     BTBHGPUShaderFormat project_format,
+    const char *by,
     BTBHGPUSceneReport *report
 ) {
-    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
-    BTBHGPUDevice *owner = window->device;
-    if (runtime->lean_detail_held) {
-        return true;
-    }
-    if (owner->lean_detail_texture != NULL) {
-        /* (Baked already, by another runtime of the device: shared.) */
-        owner->lean_detail_users += 1u;
-        runtime->lean_detail_held = true;
-        return true;
-    }
     SDL_GPUDevice *device = owner->gpu;
     const uint64_t started_ticks = SDL_GetTicksNS();
-    char paths[2][BTBH_GPU_SCENE_PATH_CAPACITY];
-    if (!btbh_gpu_scene_lean_detail_paths(fragment_shader_path, post_vertex_shader_path, project_format, paths,
-            report)) {
-        return false;
-    }
     const SDL_GPUShaderFormat format = btbh_gpu_scene_shader_format(project_format);
     const char *entrypoint = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "main0" : "main";
     SDL_GPUShader *vertex_shader = btbh_gpu_scene_load_shader(
-        device, paths[1], entrypoint, format, SDL_GPU_SHADERSTAGE_VERTEX, 0u, 0u, 0u, report);
+        device, post_vertex_shader_path, entrypoint, format, SDL_GPU_SHADERSTAGE_VERTEX, 0u, 0u, 0u, report);
     if (vertex_shader == NULL) {
         return false;
     }
     /* (The fragment stage: its block, the layer, the level's size and the points a texel averages.) */
     SDL_GPUShader *fragment_shader = btbh_gpu_scene_load_shader(
-        device, paths[0], entrypoint, format, SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, 0u, 1u, report);
+        device, bake_fragment_shader_path, entrypoint, format, SDL_GPU_SHADERSTAGE_FRAGMENT, 0u, 0u, 1u, report);
     if (fragment_shader == NULL) {
         SDL_ReleaseGPUShader(device, vertex_shader);
         return false;
@@ -5091,8 +5080,28 @@ static bool btbh_gpu_scene_lean_detail_bake(
     const uint64_t done_ticks = SDL_GetTicksNS();
     owner->lean_detail_texture = texture;
     owner->lean_detail_sampler = sampler;
-    owner->lean_detail_users = 1u;
-    runtime->lean_detail_held = true;
+    /* (RFC 0031: the status's record, whoever baked.) */
+    BTBHGPULeanDetailStatus *record = &owner->lean_detail_status;
+    record->source = BTBH_GPU_LEAN_DETAIL_BAKED;
+    record->milliseconds = (double)(done_ticks - started_ticks) / 1000000.0;
+    record->made_milliseconds = (double)(made_ticks - started_ticks) / 1000000.0;
+    record->draw_milliseconds = (double)(done_ticks - made_ticks) / 1000000.0;
+    (void)snprintf(
+        record->message,
+        sizeof(record->message),
+        "baked by %s in %.2f ms (shaders, pipeline, array and sampler %.2f ms; the GPU's %u draws, waited for, %.2f "
+        "ms): %u layers of %u x %u RGBA8, %u mips each, %llu bytes",
+        by,
+        record->milliseconds,
+        record->made_milliseconds,
+        (unsigned)(BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS * BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS),
+        record->draw_milliseconds,
+        (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_LAYERS,
+        (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_SIZE,
+        (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_SIZE,
+        (unsigned)BTBH_GPU_SCENE_LEAN_DETAIL_LEVELS,
+        (unsigned long long)bytes
+    );
     static SDL_AtomicInt said;
     if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
         (void)fprintf(
@@ -5114,6 +5123,236 @@ static bool btbh_gpu_scene_lean_detail_bake(
         (void)fflush(stdout);
     }
     return true;
+}
+
+/* RFC 0022 phase 2 (since 0.25.0): gives the runtime (window->scene_runtime) the device's baked surface detail, baking
+   it first (btbh_gpu_scene_lean_detail_bake) when the device has none: once a device, by the first lean pipeline of any
+   of its runtimes (a frame's or a prewarm's, a window's, a render into a target's or a target view's), the others
+   sharing it (each counted in lean_detail_users until btbh_gpu_window_release_scene gives it back; the last one
+   releases it, unless the device holds it: RFC 0031). The bake's shaders: production_detail_bake.frag beside the lean
+   file and the call's post vertex shader (the frame's check, btbh_gpu_scene_check_lean_shader, has found both). Since
+   0.34.0 (RFC 0031) a device made with BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT never bakes here: its lean calls are
+   refused at their start until it holds the array (btbh_gpu_scene_lean_detail_refused), so this refuses too, a guard
+   for a caller that would come round that (nothing made). False with the report set when the array can't be had (the
+   frame or prewarm then fails, its runtime holding nothing). */
+static bool btbh_gpu_scene_lean_detail_take(
+    BTBHGPUWindow *window,
+    const char *fragment_shader_path,
+    const char *post_vertex_shader_path,
+    BTBHGPUShaderFormat project_format,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    BTBHGPUDevice *owner = window->device;
+    if (runtime->lean_detail_held) {
+        return true;
+    }
+    if (owner->lean_detail_texture == NULL) {
+        if (owner->lean_detail_explicit) {
+            btbh_gpu_scene_error(
+                report,
+                BTBH_GPU_INVALID_ARGUMENT,
+                "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: the lean surface detail isn't baked: the device is "
+                "BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT; call btbh_gpu_device_bake_lean_detail before any lean call "
+                "(refused: a lean pipeline)"
+            );
+            return false;
+        }
+        char paths[2][BTBH_GPU_SCENE_PATH_CAPACITY];
+        if (!btbh_gpu_scene_lean_detail_paths(fragment_shader_path, post_vertex_shader_path, project_format, paths,
+                report) ||
+            !btbh_gpu_scene_lean_detail_bake(owner, paths[0], paths[1], project_format, "the first lean pipeline",
+                report)) {
+            return false;
+        }
+    }
+    /* (Baked here, or already by another runtime of the device or by the device's call: shared.) */
+    owner->lean_detail_users += 1u;
+    runtime->lean_detail_held = true;
+    return true;
+}
+
+/* RFC 0031: the device's lean surface detail for the status: its record (lean_detail_status: the source of the array
+   it holds, the last bake's times, its last outcome's message), with what it holds now. */
+static void btbh_gpu_scene_lean_detail_fill(const BTBHGPUDevice *device, BTBHGPULeanDetailStatus *status) {
+    *status = device->lean_detail_status;
+    const bool held = device->lean_detail_texture != NULL;
+    status->source = held ? device->lean_detail_status.source : BTBH_GPU_LEAN_DETAIL_NONE;
+    status->held = held ? 1u : 0u;
+    status->held_by_device = device->lean_detail_device_held ? 1u : 0u;
+    status->explicit_mode = device->lean_detail_explicit ? 1u : 0u;
+    status->refused_calls = device->lean_detail_refused_calls;
+    status->bytes = held ? (uint64_t)BTBH_GPU_SCENE_LEAN_DETAIL_BYTES : 0u;
+}
+
+/* RFC 0031: a path of btbh_gpu_device_bake_lean_detail's (`field`): NULL when it is usable, else why. */
+static const char *btbh_gpu_scene_lean_detail_path_problem(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return "is NULL or empty";
+    }
+    if (strlen(path) >= BTBH_GPU_SCENE_PATH_CAPACITY) {
+        return "is too long (1023 bytes at most)";
+    }
+    return NULL;
+}
+
+/* RFC 0031 (review 1): the file name btbh_gpu_device_bake_lean_detail's bake shader must have (`stem` and the format's
+   extension, written into `expected`), the folder free: true when it has it. Loud, not wrong: another file (another
+   shader, the other backend's) is refused before it is read. (The post vertex shader's name is the host's, as the
+   frames take it: the delta review.) */
+static bool btbh_gpu_scene_lean_detail_name_is(
+    const char *path,
+    const char *stem,
+    BTBHGPUShaderFormat format,
+    char *expected,
+    size_t expected_capacity
+) {
+    (void)snprintf(expected, expected_capacity, "%s.%s", stem,
+        format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    return strcmp(btbh_gpu_path_name(path), expected) == 0;
+}
+
+/* RFC 0031 phase 1 (since 0.34.0): btbh_gpu.h. The call's checks (each a refusal that makes nothing), then HELD when
+   the device holds the array already, else the bake (btbh_gpu_scene_lean_detail_bake, the same as a lean pipeline's);
+   either way the device holds it from then on (counted once in lean_detail_users, so no runtime's release releases it;
+   btbh_gpu_device_shutdown does). */
+BTBHGPUResult btbh_gpu_device_bake_lean_detail(
+    BTBHGPUDevice *device,
+    const BTBHGPULeanDetailBake *bake,
+    BTBHGPULeanDetailStatus *status
+) {
+    static const char call[] = "btbh_gpu_device_bake_lean_detail";
+    BTBHGPULeanDetailStatus outcome;
+    memset(&outcome, 0, sizeof(outcome));
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    report.result = BTBH_GPU_OK;
+    char message[sizeof(report.message)];
+    message[0] = '\0';
+    const bool usable = device != NULL && !device->shutdown && device->gpu != NULL;
+    if (!usable) {
+        (void)snprintf(message, sizeof(message), "%s: the device is NULL or shut down", call);
+    } else if (bake == NULL) {
+        (void)snprintf(message, sizeof(message), "%s: the bake is NULL", call);
+    } else {
+        bool reserved = bake->reserved0 != 0u;
+        for (size_t index = 0u; index < SDL_arraysize(bake->reserved); ++index) {
+            reserved = reserved || bake->reserved[index] != 0u;
+        }
+        const char *fragment_problem = btbh_gpu_scene_lean_detail_path_problem(bake->bake_fragment_shader_path);
+        const char *vertex_problem = btbh_gpu_scene_lean_detail_path_problem(bake->post_vertex_shader_path);
+        char fragment_name[64];
+        /* (Review 1: SDL asserts on a format its backend doesn't take, in a debug device, and reads the bytes wrong in
+           a release one: refused first.) */
+        const SDL_GPUShaderFormat sdl_format = btbh_gpu_scene_shader_format(bake->shader_format);
+        if (reserved) {
+            (void)snprintf(message, sizeof(message), "%s: BTBHGPULeanDetailBake.reserved0 and reserved must be zero",
+                call);
+        } else if (bake->shader_format != BTBH_GPU_SHADER_FORMAT_SPIRV &&
+            bake->shader_format != BTBH_GPU_SHADER_FORMAT_METALLIB) {
+            (void)snprintf(message, sizeof(message), "%s: shader_format is %d, neither BTBH_GPU_SHADER_FORMAT_SPIRV nor "
+                "_METALLIB", call, (int)bake->shader_format);
+        } else if ((SDL_GetGPUShaderFormats(device->gpu) & sdl_format) == 0u) {
+            (void)snprintf(message, sizeof(message), "%s: shader_format is BTBH_GPU_SHADER_FORMAT_%s, which this "
+                "device's backend (%s) doesn't take", call,
+                bake->shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "METALLIB" : "SPIRV",
+                SDL_GetGPUDeviceDriver(device->gpu));
+        } else if (bake->cache_path != NULL && bake->cache_path[0] != '\0') {
+            (void)snprintf(message, sizeof(message), "%s: cache_path is RFC 0031's phase 2, which this renderer hasn't "
+                "got: pass NULL or \"\"", call);
+        } else if (fragment_problem != NULL) {
+            (void)snprintf(message, sizeof(message), "%s: bake_fragment_shader_path %s", call, fragment_problem);
+        } else if (vertex_problem != NULL) {
+            (void)snprintf(message, sizeof(message), "%s: post_vertex_shader_path %s", call, vertex_problem);
+        } else if (!btbh_gpu_scene_lean_detail_name_is(bake->bake_fragment_shader_path, "production_detail_bake.frag",
+                       bake->shader_format, fragment_name, sizeof(fragment_name))) {
+            (void)snprintf(message, sizeof(message), "%s: bake_fragment_shader_path's file isn't %s (the lean surface "
+                "detail's bake shader in the format given): %s", call, fragment_name,
+                btbh_gpu_path_name(bake->bake_fragment_shader_path));
+        }
+    }
+    if (message[0] == '\0' && device->lean_detail_texture != NULL) {
+        /* (Held already: baked by an earlier call or by a lean pipeline. Nothing done; the device holds it from now.) */
+        if (!device->lean_detail_device_held) {
+            device->lean_detail_device_held = true;
+            device->lean_detail_users += 1u;
+        }
+        (void)snprintf(device->lean_detail_status.message, sizeof(device->lean_detail_status.message),
+            "held already (baked by an earlier call or a lean pipeline): nothing done; the device holds it until its "
+            "shutdown");
+        btbh_gpu_scene_lean_detail_fill(device, &outcome);
+        outcome.source = BTBH_GPU_LEAN_DETAIL_HELD;
+        outcome.milliseconds = 0.0;
+        outcome.made_milliseconds = 0.0;
+        outcome.draw_milliseconds = 0.0;
+        if (status != NULL) {
+            *status = outcome;
+        }
+        return BTBH_GPU_OK;
+    }
+    if (message[0] == '\0') {
+        /* (Both files there before anything is made, each named as the frames' check names it.) */
+        const char *paths[2] = {bake->bake_fragment_shader_path, bake->post_vertex_shader_path};
+        const char *subjects[2] = {"the lean surface detail's bake shader", "the post vertex shader"};
+        for (uint32_t which = 0u; which < 2u && message[0] == '\0'; ++which) {
+            SDL_PathInfo info;
+            if (!SDL_GetPathInfo(paths[which], &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0u) {
+                (void)snprintf(message, sizeof(message), "%s: %s, %s, is missing or empty: %s", call,
+                    btbh_gpu_path_name(paths[which]), subjects[which], paths[which]);
+            }
+        }
+    }
+    BTBHGPUResult result = BTBH_GPU_INVALID_ARGUMENT;
+    if (message[0] == '\0') {
+        if (btbh_gpu_scene_lean_detail_bake(device, bake->bake_fragment_shader_path, bake->post_vertex_shader_path,
+                bake->shader_format, call, &report)) {
+            device->lean_detail_device_held = true;
+            device->lean_detail_users += 1u;
+            result = BTBH_GPU_OK;
+        } else {
+            result = report.result != BTBH_GPU_OK ? report.result : BTBH_GPU_DEVICE_FAILURE;
+            (void)snprintf(message, sizeof(message), "%s: %s", call, report.message);
+        }
+    }
+    if (usable) {
+        if (result != BTBH_GPU_OK) {
+            (void)snprintf(device->lean_detail_status.message, sizeof(device->lean_detail_status.message), "%s",
+                message);
+        }
+        btbh_gpu_scene_lean_detail_fill(device, &outcome);
+        if (result != BTBH_GPU_OK) {
+            /* (A failed call: no bake of its own, whatever the device's last one was.) */
+            outcome.source = BTBH_GPU_LEAN_DETAIL_NONE;
+            outcome.milliseconds = 0.0;
+            outcome.made_milliseconds = 0.0;
+            outcome.draw_milliseconds = 0.0;
+        }
+    } else {
+        (void)snprintf(outcome.message, sizeof(outcome.message), "%s", message);
+    }
+    if (status != NULL) {
+        *status = outcome;
+    }
+    return result;
+}
+
+/* RFC 0031 phase 1 (since 0.34.0): btbh_gpu.h. */
+BTBHGPUResult btbh_gpu_device_lean_detail_status(
+    const BTBHGPUDevice *device,
+    BTBHGPULeanDetailStatus *status
+) {
+    if (status != NULL) {
+        memset(status, 0, sizeof(*status));
+    }
+    if (device == NULL || status == NULL || device->shutdown || device->gpu == NULL) {
+        if (status != NULL) {
+            (void)snprintf(status->message, sizeof(status->message),
+                "btbh_gpu_device_lean_detail_status: the device or the status is NULL, or the device is shut down");
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    btbh_gpu_scene_lean_detail_fill(device, status);
+    return BTBH_GPU_OK;
 }
 
 /* RFC 0012's name check: a lifted batch needs production_model_lift.vert (or production_model_detail_table_lift.vert),
@@ -5273,7 +5512,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     /* RFC 0022 phase 2 (since 0.25.0): a lean pipeline reads the baked surface detail after the dig mask: the runtime
        takes the device's here, by its first lean pipeline, baking it if the device has none; before the lean sets are
        made, so that a failed bake leaves none. */
-    if (lean && !btbh_gpu_scene_lean_detail_bake(window, fragment_shader_path, post_vertex_shader_path, project_format,
+    if (lean && !btbh_gpu_scene_lean_detail_take(window, fragment_shader_path, post_vertex_shader_path, project_format,
             report)) {
         return false;
     }
@@ -13596,6 +13835,54 @@ static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
         (void)fflush(stdout);
     }
     return lean;
+}
+
+/* RFC 0031 phase 1 (since 0.34.0): a lean call (`call`, its name) of a window whose device was made with
+   BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT and holds no baked surface detail yet: refused as the call's first step, before
+   anything is read, made, acquired, begun or counted (the lazy creation log's scope, the HDR's frame start, the
+   prewarm's count, a scene runtime, a target, a pipeline, a swapchain texture, a command buffer, a frame), so that after
+   btbh_gpu_device_bake_lean_detail the same call draws what it would have drawn (Be The Bullet Hell v2's release
+   builds retry it so). True when refused: `report` (when there is one) BTBH_GPU_INVALID_ARGUMENT with the message naming
+   the call; the device counts it (lean_detail_refused_calls), keeps the message as its last outcome, and logs it at
+   its first refusal (SDL_Log, once a device). False for every other call, which goes on as before: a device without
+   the flag (read first: the lean switch below isn't read for it), or holding the array, or shut down, a call without a
+   window or a post (refused as before), or one that doesn't draw lean (btbh_gpu_scene_lean_tier, as the frame decides:
+   the post's flag after BTBH_GPU_SCENE_LEAN; never with the radiance cascades on, which the call refuses as before). */
+static bool btbh_gpu_scene_lean_detail_refused(
+    BTBHGPUWindow *window,
+    const BTBHGPUScenePost *post,
+    const char *call,
+    BTBHGPUSceneReport *report
+) {
+    if (window == NULL || window->device == NULL || !window->device->lean_detail_explicit ||
+        window->device->lean_detail_texture != NULL || window->device->shutdown || post == NULL ||
+        !btbh_gpu_scene_lean_tier(
+            (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u,
+            post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF
+        )) {
+        return false;
+    }
+    BTBHGPUDevice *device = window->device;
+    char message[sizeof(device->lean_detail_status.message)];
+    (void)snprintf(
+        message,
+        sizeof(message),
+        "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: the lean surface detail isn't baked: the device is "
+        "BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT; call btbh_gpu_device_bake_lean_detail before any lean call "
+        "(refused: %s)",
+        call
+    );
+    if (report != NULL) {
+        memset(report, 0, sizeof(*report));
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
+    }
+    device->lean_detail_refused_calls += 1u;
+    (void)snprintf(device->lean_detail_status.message, sizeof(device->lean_detail_status.message), "%s", message);
+    if (!device->lean_detail_refusal_logged) {
+        device->lean_detail_refusal_logged = true;
+        SDL_Log("%s", message);
+    }
+    return true;
 }
 
 /* RFC 0022: the lean file a lean frame's lit batches draw with (BTBHGPUSceneLeanSet): production_model_lean.frag with
@@ -23203,6 +23490,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
     uint8_t clear_alpha,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     BTBHGPUSceneView camera_view;
     const bool camera_given =
         btbh_gpu_scene_camera_view(view_projection, camera_right, camera_up, camera_position, &camera_view);
@@ -23295,6 +23587,11 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances(
     uint8_t clear_alpha,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     BTBHGPUSceneView camera_view;
     const bool camera_given =
         btbh_gpu_scene_camera_view(view_projection, camera_right, camera_up, camera_position, &camera_view);
@@ -23860,6 +24157,11 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
     uint32_t batch_count,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     /* (0.19.1: what it makes is counted, for its report's prewarm_created_count.) */
     BTBHGPUPrewarmCountScope count_scope;
     btbh_gpu_prewarm_count_begin(window, &count_scope);
@@ -24413,6 +24715,16 @@ BTBHGPUResult btbh_gpu_window_scene_present_views(
     BTBHGPUSceneViewReport *view_reports,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        /* (Review 1: the views' reports zeroed, as the views' checks zero them. A NULL report or a frame Canvas2D
+           hasn't finalized is refused before those checks and leaves them as they were, on any device.) */
+        if (view_reports != NULL && view_count >= 1u && view_count <= BTBH_GPU_SCENE_MAX_VIEWS) {
+            (void)memset(view_reports, 0, sizeof(*view_reports) * view_count);
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     /* RFC 0017: the HDR passes' shader reference, then the frame's start inside the log's scope (an AUTO window takes
        an HDR change there, and the log names the switch's wait and what it makes). */
     btbh_gpu_window_hdr_remember_shaders(window, post_fragment_shader_path, shader_format);
@@ -24495,6 +24807,11 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
     uint32_t batch_count,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     if (report == NULL) {
         return BTBH_GPU_INVALID_ARGUMENT;
     }
@@ -24987,6 +25304,11 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target(
     uint32_t batch_count,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     /* (0.19.1: what it makes is counted, for its report's prewarm_created_count.) */
     BTBHGPUPrewarmCountScope count_scope;
     btbh_gpu_prewarm_count_begin(window, &count_scope);
@@ -25041,6 +25363,11 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_render_to_target_view(
     const BTBHGPUSceneTargetView *view,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     /* (0.19.1: what it makes is counted, for its report's prewarm_created_count.) */
     BTBHGPUPrewarmCountScope count_scope;
     btbh_gpu_prewarm_count_begin(window, &count_scope);
@@ -25366,6 +25693,11 @@ BTBHGPUResult btbh_gpu_window_scene_render_to_target(
     uint8_t clear_alpha,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     return btbh_gpu_scene_render_to_target_internal(
         window,
         target,
@@ -25442,6 +25774,11 @@ BTBHGPUResult btbh_gpu_window_scene_render_to_target_view(
     const BTBHGPUSceneTargetView *view,
     BTBHGPUSceneReport *report
 ) {
+    /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
+       (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
+    if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     return btbh_gpu_scene_render_to_target_internal(
         window,
         target,

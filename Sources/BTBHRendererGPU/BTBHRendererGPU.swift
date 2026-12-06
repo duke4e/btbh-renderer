@@ -218,20 +218,88 @@ public struct GPUPipelineCacheStatus: Equatable, Sendable {
     }
 }
 
+/// How the device's lean surface detail was made (`BTBHGPULeanDetailSource`, since 0.34.0, RFC 0031).
+public enum GPULeanDetailSource: UInt32, Equatable, Sendable {
+    /// The device holds no array (nothing baked yet, or released with its last lean runtime); a failed bake call.
+    case notHeld = 0
+    /// Baked: by `bakeLeanDetail`, or (without it) by the first lean pipeline.
+    case baked = 1
+    /// (`bakeLeanDetail`'s outcome only.) The device held the array already: nothing done, at no cost.
+    case held = 2
+    /// RFC 0031's phase 2 (a cache file): never in this renderer.
+    case loaded = 3
+}
+
+/// The device's lean surface detail (`BTBHGPULeanDetailStatus`, since 0.34.0, RFC 0031): `bakeLeanDetail`'s outcome,
+/// or `leanDetailStatus` now.
+public struct GPULeanDetailStatus: Equatable, Sendable {
+    /// The outcome's: `.baked` or `.held`. The status's: `.baked` while the device holds the array, else `.notHeld`.
+    public let source: GPULeanDetailSource
+    /// The device holds the array.
+    public let isHeld: Bool
+    /// A bake call made the device hold it until its shutdown.
+    public let isHeldByDevice: Bool
+    /// The device was made with `leanDetailExplicit`.
+    public let isExplicit: Bool
+    /// The lean calls the explicit device refused before its bake (every one; the first is logged).
+    public let refusedCalls: UInt32
+    /// 4,194,300 while the device holds the array, else 0.
+    public let bytes: UInt64
+    /// The last bake's wall time, and its parts (the shaders, pipeline, array and sampler made; the 30 draws, waited
+    /// for). The outcome `.held`: 0 (nothing done).
+    public let milliseconds: Double
+    public let madeMilliseconds: Double
+    public let drawMilliseconds: Double
+    /// The outcome's words ("baked by ... in 4.02 ms (...)", "held already: ..."); the status's: the device's last
+    /// outcome (a bake, a call, a refusal's message); "" before any.
+    public let message: String
+
+    @MainActor
+    fileprivate init(_ status: inout BTBHGPULeanDetailStatus) {
+        source = GPULeanDetailSource(
+            rawValue: UInt32(truncatingIfNeeded: status.source.rawValue)
+        ) ?? .notHeld
+        isHeld = status.held != 0
+        isHeldByDevice = status.held_by_device != 0
+        isExplicit = status.explicit_mode != 0
+        refusedCalls = status.refused_calls
+        bytes = status.bytes
+        milliseconds = status.milliseconds
+        madeMilliseconds = status.made_milliseconds
+        drawMilliseconds = status.draw_milliseconds
+        message = GPUDeviceProbe.string(from: &status.message)
+    }
+}
+
+/// `bakeLeanDetail`'s failure (since 0.34.0): `result` is `BTBHGPUResult`'s value (`BTBH_GPU_INVALID_ARGUMENT` for a
+/// path, a missing shader file or a device shut down; `BTBH_GPU_DEVICE_FAILURE` for SDL's error) and `message` the
+/// renderer's words. The device holds nothing it didn't hold, an explicit device keeps refusing, and the call may be
+/// made again.
+public enum GPULeanDetailBakeError: Error, Equatable {
+    case failed(result: Int32, message: String)
+}
+
 @MainActor
 public final class GPUDeviceProbe {
     public let diagnostics: GPUDeviceDiagnostics
     public private(set) var isShutdown = false
     fileprivate var device: OpaquePointer?
+    private let shaderFormat: BTBHGPUShaderFormat
 
     /// `pipelineCachePath` (since 0.27.0): the Vulkan pipeline cache's file, in the app's data folder (the renderer
     /// never picks one); nil for none, as before. It needs an SDL built with patches/sdl-vk-pipeline-cache.patch;
     /// without it, or on Metal, the cache is `.unavailable` and nothing changes. `BTBH_GPU_PIPELINE_CACHE` in the
     /// environment wins over it (a path, or "0" for off).
+    ///
+    /// `leanDetailExplicit` (since 0.34.0, RFC 0031, `BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT`): the lean scene shaders'
+    /// surface detail is baked only by `bakeLeanDetail`, and every lean call before it is refused (no frame drawn,
+    /// nothing made; the call may be made again after the bake). False (the default): the first lean pipeline bakes
+    /// it, as before.
     public init(
         request: GPUBackendRequest = .platformDefault,
         debugMode: Bool,
-        pipelineCachePath: String? = nil
+        pipelineCachePath: String? = nil,
+        leanDetailExplicit: Bool = false
     ) throws {
         var descriptor = BTBHGPUDeviceDescriptor()
         descriptor.backend = request == .vulkan
@@ -239,15 +307,23 @@ public final class GPUDeviceProbe {
             : BTBH_GPU_BACKEND_METAL
         descriptor.required_features = 0x1ff
         descriptor.debug_mode = debugMode ? 1 : 0
+        shaderFormat = request == .vulkan
+            ? BTBH_GPU_SHADER_FORMAT_SPIRV
+            : BTBH_GPU_SHADER_FORMAT_METALLIB
 
         var report = BTBHGPUDeviceReport()
         var options = BTBHGPUDeviceOptions()
+        options.flags = leanDetailExplicit
+            ? UInt64(truncatingIfNeeded: BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT.rawValue)
+            : 0
         let created: OpaquePointer?
         if let pipelineCachePath {
             created = pipelineCachePath.withCString { path in
                 options.pipeline_cache_path = path
                 return btbh_gpu_device_create_ex(&descriptor, &options, &report)
             }
+        } else if leanDetailExplicit {
+            created = btbh_gpu_device_create_ex(&descriptor, &options, &report)
         } else {
             created = btbh_gpu_device_create(&descriptor, &report)
         }
@@ -299,6 +375,45 @@ public final class GPUDeviceProbe {
     public func savePipelineCache() -> Bool {
         guard let device else { return false }
         return btbh_gpu_device_pipeline_cache_save(device) == BTBH_GPU_OK
+    }
+
+    /// The device's lean surface detail now (since 0.34.0, RFC 0031); nil once the device is shut down.
+    public var leanDetailStatus: GPULeanDetailStatus? {
+        guard let device else { return nil }
+        var status = BTBHGPULeanDetailStatus()
+        guard btbh_gpu_device_lean_detail_status(device, &status) == BTBH_GPU_OK else {
+            return nil
+        }
+        return GPULeanDetailStatus(&status)
+    }
+
+    /// Bakes the lean scene shaders' surface detail now (since 0.34.0, RFC 0031, `btbh_gpu_device_bake_lean_detail`)
+    /// and makes the device hold it until its shutdown: a moment the host picks (a title's fade), instead of the first
+    /// lean frame. `bakeFragmentShaderPath` is production_detail_bake.frag's file, `postVertexShaderPath`
+    /// production_post.vert's, in the device's format. The outcome: `.baked`, or `.held` (it held it already: nothing
+    /// done). Throws `GPULeanDetailBakeError` on a failure.
+    @discardableResult
+    public func bakeLeanDetail(
+        bakeFragmentShaderPath: String,
+        postVertexShaderPath: String
+    ) throws -> GPULeanDetailStatus {
+        var bake = BTBHGPULeanDetailBake()
+        bake.shader_format = shaderFormat
+        var outcome = BTBHGPULeanDetailStatus()
+        let result = bakeFragmentShaderPath.withCString { fragment in
+            postVertexShaderPath.withCString { vertex in
+                bake.bake_fragment_shader_path = fragment
+                bake.post_vertex_shader_path = vertex
+                return btbh_gpu_device_bake_lean_detail(device, &bake, &outcome)
+            }
+        }
+        guard result == BTBH_GPU_OK else {
+            throw GPULeanDetailBakeError.failed(
+                result: Int32(truncatingIfNeeded: result.rawValue),
+                message: Self.string(from: &outcome.message)
+            )
+        }
+        return GPULeanDetailStatus(&outcome)
     }
 
     deinit {
@@ -1476,6 +1591,21 @@ public final class GPUWindowProbe {
     public func savePipelineCache() -> Bool {
         deviceProbe.savePipelineCache()
     }
+    /// The device's lean surface detail (since 0.34.0, `GPUDeviceProbe.leanDetailStatus`); nil once shut down.
+    public var leanDetailStatus: GPULeanDetailStatus? {
+        deviceProbe.leanDetailStatus
+    }
+    /// Bakes the device's lean surface detail now (since 0.34.0, `GPUDeviceProbe.bakeLeanDetail`).
+    @discardableResult
+    public func bakeLeanDetail(
+        bakeFragmentShaderPath: String,
+        postVertexShaderPath: String
+    ) throws -> GPULeanDetailStatus {
+        try deviceProbe.bakeLeanDetail(
+            bakeFragmentShaderPath: bakeFragmentShaderPath,
+            postVertexShaderPath: postVertexShaderPath
+        )
+    }
     public private(set) var windowDiagnostics: GPUWindowDiagnostics
     public private(set) var isShutdown = false
 
@@ -1512,12 +1642,14 @@ public final class GPUWindowProbe {
         displayPercent: UInt8 = 0,
         presentMode: GPUPresentMode = .automatic,
         debugMode: Bool,
-        pipelineCachePath: String? = nil
+        pipelineCachePath: String? = nil,
+        leanDetailExplicit: Bool = false
     ) throws {
         deviceProbe = try GPUDeviceProbe(
             request: request,
             debugMode: debugMode,
-            pipelineCachePath: pipelineCachePath
+            pipelineCachePath: pipelineCachePath,
+            leanDetailExplicit: leanDetailExplicit
         )
         var report = BTBHGPUWindowReport()
         var createdWindow: OpaquePointer?

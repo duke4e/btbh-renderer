@@ -188,6 +188,17 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
         return NULL;
     }
     if (options != NULL) {
+        /* (Since 0.34.0: BTBHGPUDeviceFlags, RFC 0031.) */
+        if ((options->flags & ~(uint64_t)BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT) != 0u) {
+            btbh_gpu_set_report_error(
+                report,
+                BTBH_GPU_INVALID_ARGUMENT,
+                BTBH_GPU_ERROR_STAGE_DEVICE_PROPERTIES,
+                "BTBHGPUDeviceOptions.flags has a bit this renderer doesn't know (it knows "
+                "BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT)"
+            );
+            return NULL;
+        }
         for (size_t index = 0u; index < SDL_arraysize(options->reserved); ++index) {
             if (options->reserved[index] != 0u) {
                 btbh_gpu_set_report_error(
@@ -212,6 +223,9 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
         return NULL;
     }
 
+    /* (Since 0.34.0, RFC 0031: the lean calls refused until btbh_gpu_device_bake_lean_detail, btbh_gpu_scene.c.) */
+    device->lean_detail_explicit =
+        options != NULL && (options->flags & (uint64_t)BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT) != 0u;
     device->owns_video_subsystem =
         (SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) == 0;
     if (device->owns_video_subsystem && !SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -330,6 +344,8 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
         device->lean_detail_sampler = NULL;
         device->lean_detail_texture = NULL;
         device->lean_detail_users = 0u;
+        /* (Since 0.34.0, RFC 0031: the device's own hold, which btbh_gpu_device_bake_lean_detail gave it, ends here.) */
+        device->lean_detail_device_held = false;
         /* (Since 0.27.0: the pipeline cache saved when pipelines were made since its last load or save.) */
         btbh_gpu_pipeline_cache_close(device->pipeline_cache);
         device->pipeline_cache = NULL;

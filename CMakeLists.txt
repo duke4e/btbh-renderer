@@ -2357,6 +2357,41 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_scene_lean_look_smoke COMMAND btbh_gpu_scene_lean_look_smoke)
         set_tests_properties(btbh_gpu_scene_lean_look_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # The lean surface detail baked when the host says (RFC 0031 phase 1, since 0.34.0):
+        # btbh_gpu_device_bake_lean_detail, BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT's refusals of the nine lean calls
+        # (nothing left behind: the window, its targets and the device byte for byte, one log line a device), each
+        # refused, baked and retried beside a twin without the flag (the frames to the byte), the array against an
+        # implicit bake's, the device's hold (a tier switch, every window closed), and the call's refusals; hidden
+        # windows.
+        add_executable(btbh_gpu_lean_detail_bake_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_lean_detail_bake_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_lean_detail_bake_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_lean_detail_bake_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_lean_detail_bake_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_lean_detail_bake_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_lean_detail_bake_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_lean_detail_bake_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_lean_detail_bake_smoke COMMAND btbh_gpu_lean_detail_bake_smoke)
+        set_tests_properties(btbh_gpu_lean_detail_bake_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) in its four variants (the silhouette pass or
         # the boxes; the largest moving body or all): its prewarm makes exactly its resources and its frames nothing,
         # the CPU's pick of the draws moving of their own (a moving box, a skinned quad; a two-part body against a
