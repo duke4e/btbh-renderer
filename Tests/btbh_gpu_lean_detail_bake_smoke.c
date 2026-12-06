@@ -11,10 +11,13 @@
  *   command buffer, swapchain texture or scene, no frame counter, no HDR state moved), its targets' too, the device's
  *   but for its count and message, the window's lazy creation log empty, a prewarm's count 0. refused_calls counts each;
  *   the device logs the first alone (SDL_Log, captured: one line for nine refusals, and another device's first refusal
- *   logs again). A full present draws and isn't counted; BTBH_GPU_SCENE_LEAN=1 makes a full present lean, refused;
- *   =0 draws a lean post full, baking nothing; with the radiance cascades on the call fails as before, uncounted.
+ *   logs again); a refused present of views zeroes its view reports. Each full call draws and isn't counted, its
+ *   frame the implicit device's full frame to the byte (the full calls unaffected by the flag); BTBH_GPU_SCENE_LEAN=1
+ *   makes a full present lean, refused; =0 draws a lean post full, baking nothing; with the radiance cascades on the
+ *   call fails as before, uncounted.
  * - The call (the process's first bake): BTBH_GPU_OK, BAKED, held by the device, 4,194,300 bytes, its times, the stdout
- *   line once; again: HELD, 0 ms, the same array, nothing made.
+ *   line (said once a process: only this first bake can show it); again: HELD, 0 ms, the same array, the bake's record
+ *   kept.
  * - The array read back (its 30 regions) is an implicit device's (baked by its first lean frame) byte for byte; its
  *   layers differ from each other (the comparison can fail).
  * - After the call every lean call draws, each frame the implicit device's to the byte (a lean frame is 1000 texels or
@@ -27,14 +30,16 @@
  *   and the frame after it draws the implicit device's picture, making what the twin's frame makes, none of the bake's
  *   objects; refused_calls stays 1; the retry bakes nothing (the call's array and record); the retry changes the window
  *   (the snapshot's control).
- * - Held by the device: lean, full, lean frames bake nothing; with its window closed the device keeps the array
- *   (users 1); a new window's lean frame bakes nothing and draws the same picture. The control, a device without the
- *   call: its first lean frame bakes (the bake's objects in its lazy log), closing the window releases the array, and
+ * - Held by the device: with its window closed the device keeps the array (users 1); a new window's lean frame bakes
+ *   nothing (no bake object in its lazy log, the same array and record) and draws the same picture. (Lean, full, lean
+ *   on a live window bakes nothing too, but so it does without the call.) The control, a device without the call: its
+ *   first lean frame bakes (the bake's objects in its lazy log), closing the window releases the array, and
  *   the next window's lean frame bakes again; then, nothing holding the array, a prewarm bakes it too.
- * - The call's refusals: a NULL or shut-down device, a NULL bake, a reserved word, a format neither SPIR-V nor metallib,
- *   a cache_path (phase 2), a path NULL, empty or too long, a missing bake or post vertex shader (named first), status
- *   NULL. After each the device holds nothing and still refuses; then the right paths bake. The status call's
- *   refusals.
+ * - The call's refusals: a NULL or shut-down device, a NULL bake, a reserved word, a format neither SPIR-V nor metallib
+ *   or the other backend's, a cache_path (phase 2), a path NULL, empty or too long, a file that is there with another
+ *   shader's name (for either path), a missing bake or post vertex shader (named first, its path checked with
+ *   smoke_message_names: a long build folder cuts it), status NULL. After each the device holds nothing and still
+ *   refuses; then the right paths bake. The status call's refusals; every status's reserved words 0.
  * - Without the flag: the call first bakes and holds, and the first lean frame bakes nothing; the call after a lean
  *   frame's bake is HELD and holds it past its window; the status of a device without the flag (explicit 0, refused 0,
  *   baked by the first lean pipeline).
@@ -47,6 +52,7 @@
 
 #include "btbh_gpu/btbh_gpu.h"
 #include "btbh_gpu_smoke_meshes.h"
+#include "btbh_gpu_smoke_message.h"
 #include "btbh_gpu_internal.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -102,6 +108,11 @@ _Static_assert(offsetof(BTBHGPUDeviceOptions, reserved) == offsetof(BTBHGPUDevic
     "BTBHGPUDeviceOptions.reserved follows flags");
 _Static_assert(sizeof(((BTBHGPUDeviceOptions *)0)->reserved) == 6u * sizeof(uint64_t),
     "BTBHGPUDeviceOptions.reserved has 6 words");
+/* (Review 1: the status has no implicit padding: reserved0 takes the 4 bytes before `bytes`.) */
+_Static_assert(offsetof(BTBHGPULeanDetailStatus, reserved0) == offsetof(BTBHGPULeanDetailStatus, refused_calls) + 4u,
+    "BTBHGPULeanDetailStatus.reserved0 follows refused_calls");
+_Static_assert(offsetof(BTBHGPULeanDetailStatus, bytes) == offsetof(BTBHGPULeanDetailStatus, reserved0) + 4u,
+    "BTBHGPULeanDetailStatus.bytes follows reserved0, no padding between");
 
 static const char *const shader_names[11] = {
     "production_model.vert",
@@ -613,8 +624,22 @@ static bool is_prewarm(uint32_t which) {
     return which >= CALL_PREWARM;
 }
 
+/* The present of views' view reports (one view), filled with garbage before each call (a refusal must zero them). */
+static BTBHGPUSceneViewReport view_reports[1];
+
+/* Whether the view reports are all zero (a refusal's), or still the garbage `call` filled them with. */
+static bool view_reports_zero(void) {
+    const uint8_t *bytes = (const uint8_t *)view_reports;
+    for (size_t index = 0u; index < sizeof(view_reports); ++index) {
+        if (bytes[index] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* The window's call `which` with its scene (`patterns` false: the scene without them), lean or full, at 160 x 90; the
-   report filled with garbage first (the call must write it). */
+   report (and the view reports) filled with garbage first (the call must write it). */
 static BTBHGPUResult call(SmokeWindow *smoke, uint32_t which, bool lean, bool patterns, BTBHGPUSceneReport *report) {
     LookScene plain;
     const LookScene *scene = &smoke->scene;
@@ -635,7 +660,7 @@ static BTBHGPUResult call(SmokeWindow *smoke, uint32_t which, bool lean, bool pa
     view.visibility = scene->scene_visibility;
     view.shadow_visibility = scene->shadow_visibility;
     view.lighting = &scene->lighting;
-    BTBHGPUSceneViewReport view_reports[1];
+    memset(view_reports, 0x5a, sizeof(view_reports));
     BTBHGPUSceneTargetView target_view;
     memset(&target_view, 0, sizeof(target_view));
     target_view.view_id = 1u;
@@ -852,10 +877,20 @@ static bool lazy_same(const LazyLog *a, const LazyLog *b) {
 
 /* ------------------------------------------------------------------------------------ the device's state */
 
+/* A status's reserved words, which the calls write 0 into (review 1: reserved0 in place of the padding). */
+static bool status_reserved_zero(const BTBHGPULeanDetailStatus *status) {
+    bool zero = status->reserved0 == 0u;
+    for (size_t index = 0u; index < sizeof(status->reserved) / sizeof(status->reserved[0]); ++index) {
+        zero = zero && status->reserved[index] == 0u;
+    }
+    return zero;
+}
+
 static BTBHGPULeanDetailStatus status_of(const BTBHGPUDevice *device) {
     BTBHGPULeanDetailStatus status;
     memset(&status, 0xcd, sizeof(status));
     assert(btbh_gpu_device_lean_detail_status(device, &status) == BTBH_GPU_OK);
+    assert(status_reserved_zero(&status));
     return status;
 }
 
@@ -885,7 +920,7 @@ static BTBHGPULeanDetailStatus bake_now(BTBHGPUDevice *device) {
     if (result != BTBH_GPU_OK) {
         fprintf(stderr, "bake: %s\n", status.message);
     }
-    assert(result == BTBH_GPU_OK);
+    assert(result == BTBH_GPU_OK && status_reserved_zero(&status));
     return status;
 }
 
@@ -967,6 +1002,8 @@ static void expect_refused(SmokeWindow *smoke, uint32_t which, bool lean, bool f
     assert(status.refused_calls == before + 1u && status.explicit_mode == 1u);
     assert(status.source == BTBH_GPU_LEAN_DETAIL_NONE && status.held == 0u && status.bytes == 0u);
     assert(report.prewarm_created_count == 0u);
+    /* (Review 1: a refused present of views zeroes its view reports, as its other refusals do.) */
+    assert(which != CALL_PRESENT_VIEWS || view_reports_zero());
     assert(window_same && device_same);
     assert(lazy.count == 0u);
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY && fresh; ++index) {
@@ -1032,6 +1069,10 @@ static void expect_fresh(const BTBHGPUDevice *device, uint32_t explicit_mode) {
 
 /* The explicit device's refusals on one window: the nine in a row (one log line), then the full calls and the debug
    switch, then the radiance cascades. */
+/* The explicit device's full pictures before its bake (check_refusals), each frame kind's: compared with the implicit
+   device's (check_full). */
+static uint8_t *explicit_full[FRAMES];
+
 static void check_refusals(BTBHGPUDevice *device) {
     static LazyLog lazy;
     expect_fresh(device, 1u);
@@ -1049,9 +1090,17 @@ static void check_refusals(BTBHGPUDevice *device) {
     assert(refusal_lines - lines == 1u && strcmp(last_refusal_line, expected) == 0);
 
     /* A full call of each kind draws (not refused, not counted) and bakes nothing; the lazy log records it (the
-       refusals' empty log isn't one that records nothing). */
+       refusals' empty log isn't one that records nothing). The frames' pictures are kept for check_full; the present of
+       views writes its view report (the control for the refusal's zeroed one). */
     for (uint32_t which = 0u; which < CALLS; ++which) {
-        free(drawn(&smoke, which, false, true, NULL));
+        uint8_t *pixels = drawn(&smoke, which, false, true, NULL);
+        if (which == CALL_PRESENT_VIEWS) {
+            assert(!view_reports_zero() && view_reports[0].primitive_draw_count > 0u &&
+                view_reports[0].primitive_draw_count != 0x5a5a5a5au);
+        }
+        if (which < FRAMES) {
+            explicit_full[which] = pixels;
+        }
     }
     lazy_take(smoke.window, &lazy);
     printf("refusals: the nine full calls draw: refused_calls %u, the device's array %p, the lazy log %u entries (%u of "
@@ -1124,11 +1173,10 @@ static void check_call(BTBHGPUDevice *device) {
     assert(now.source == BTBH_GPU_LEAN_DETAIL_BAKED && now.held == 1u && now.held_by_device == 1u);
     assert(now.milliseconds == status.milliseconds && strcmp(now.message, status.message) == 0);
 
-    /* Again: HELD, 0 ms, the same array, nothing made, no line. */
+    /* Again: HELD, 0 ms, the same array, the bake's record kept (its time: no bake). (Review 1: the stdout line, said
+       once a process, can't show a second bake; the record and the array do.) */
     const SDL_GPUTexture *array = device->lean_detail_texture;
-    capture = capture_begin();
     const BTBHGPULeanDetailStatus again = bake_now(device);
-    said = capture_end(&capture);
     printf("the call again: source %d, held %u, by the device %u, %.2f ms; the same array %d, users %u: \"%s\"\n",
         (int)again.source, again.held, again.held_by_device, again.milliseconds,
         (int)(device->lean_detail_texture == array), device->lean_detail_users, again.message);
@@ -1137,8 +1185,6 @@ static void check_call(BTBHGPUDevice *device) {
     assert(again.milliseconds == 0.0 && again.made_milliseconds == 0.0 && again.draw_milliseconds == 0.0);
     assert(again.bytes == BAKED_BYTES && starts_with(again.message, "held already"));
     assert(device->lean_detail_texture == array && device->lean_detail_users == 1u);
-    assert(count_lines_with(said, "baked the lean surface detail") == 0u);
-    SDL_free(said);
     /* (The status keeps the bake's numbers; its message is the device's last outcome.) */
     const BTBHGPULeanDetailStatus kept = status_of(device);
     assert(kept.source == BTBH_GPU_LEAN_DETAIL_BAKED && kept.milliseconds == status.milliseconds);
@@ -1151,6 +1197,7 @@ typedef struct Reference {
     BTBHGPUDevice *device;
     SmokeWindow smoke;
     uint8_t *lean[FRAMES];
+    uint8_t *full[FRAMES];
 } Reference;
 
 static Reference make_reference(void) {
@@ -1184,22 +1231,39 @@ static Reference make_reference(void) {
     for (uint32_t which = 1u; which < FRAMES; ++which) {
         assert(texels_apart(reference.lean[which], reference.lean[0], TEXELS) == 0u);
     }
-    uint8_t *full = drawn(&reference.smoke, CALL_PRESENT, false, true, NULL);
+    for (uint32_t which = 0u; which < FRAMES; ++which) {
+        reference.full[which] = drawn(&reference.smoke, which, false, true, NULL);
+    }
     uint8_t *plain = drawn(&reference.smoke, CALL_PRESENT, true, false, NULL);
-    const uint32_t full_apart = texels_apart(reference.lean[0], full, TEXELS);
+    const uint32_t full_apart = texels_apart(reference.lean[0], reference.full[0], TEXELS);
     const uint32_t plain_apart = texels_apart(reference.lean[0], plain, TEXELS);
     printf("the implicit device: the five frame kinds' lean pictures equal; a lean frame %u texels apart from the full "
         "one, %u from the scene without its patterns (of %u)\n", full_apart, plain_apart, TEXELS);
     (void)fflush(stdout);
     assert(full_apart >= 1000u && plain_apart >= 1000u);
-    free(full);
     free(plain);
     return reference;
+}
+
+/* Full calls are unaffected by the flag (review 1): the explicit device's full frames, drawn before its bake, among its
+   refusals, are the implicit device's full frames to the byte, each kind (a full frame is 1000 texels or more apart
+   from the lean one: make_reference). */
+static void check_full(const Reference *reference) {
+    for (uint32_t which = 0u; which < FRAMES; ++which) {
+        const uint32_t apart = texels_apart(explicit_full[which], reference->full[which], TEXELS);
+        printf("full calls: %s full, the explicit device's before its bake: %u texels apart from the implicit "
+            "device's\n", call_names[which], apart);
+        (void)fflush(stdout);
+        assert(apart == 0u);
+        free(explicit_full[which]);
+        explicit_full[which] = NULL;
+    }
 }
 
 static void end_reference(Reference *reference) {
     for (uint32_t which = 0u; which < FRAMES; ++which) {
         free(reference->lean[which]);
+        free(reference->full[which]);
     }
     close_window(&reference->smoke);
     end_device(reference->device);
@@ -1268,13 +1332,16 @@ static void check_after(BTBHGPUDevice *device, const Reference *reference) {
     assert(device->lean_detail_texture == array && strcmp(after.message, before.message) == 0);
     assert(after.milliseconds == before.milliseconds);
 
-    /* A tier switch: lean, full, lean: nothing of the bake's. */
+    /* A tier switch on a live window: lean, full, lean: nothing of the bake's, the same picture. (Review 1: this can't
+       show the hold, since a live window's runtime keeps the array without the call too: the control's "lean after
+       full" is 0 as well. What shows it is the window closed and a new window's lean frame, below.) */
     uint8_t *first = drawn(&smoke, CALL_PRESENT, true, true, NULL);
     free(drawn(&smoke, CALL_PRESENT, false, true, NULL));
     uint8_t *second = drawn(&smoke, CALL_PRESENT, true, true, NULL);
     lazy_take(smoke.window, &lazy);
-    printf("the hold: lean, full, lean: %u of the bake's objects; the second lean frame %u texels apart from the "
-        "first\n", lazy_bake_objects(&lazy), texels_apart(first, second, TEXELS));
+    printf("a live window's tier switch: lean, full, lean: %u of the bake's objects; the second lean frame %u texels "
+        "apart from the first (as without the call)\n", lazy_bake_objects(&lazy),
+        texels_apart(first, second, TEXELS));
     (void)fflush(stdout);
     assert(lazy_bake_objects(&lazy) == 0u && texels_apart(first, second, TEXELS) == 0u);
     free(second);
@@ -1289,20 +1356,20 @@ static void check_after(BTBHGPUDevice *device, const Reference *reference) {
     assert(device->lean_detail_texture == array && device->lean_detail_users == 1u);
     assert(held.held == 1u && held.held_by_device == 1u && held.source == BTBH_GPU_LEAN_DETAIL_BAKED);
 
-    /* A new window's lean frame: nothing of the bake's, the same picture. */
+    /* A new window's lean frame: nothing of the bake's, the same picture, the same array and the bake's record (the
+       control without the call bakes again here: check_rebake_control). */
     SmokeWindow later = open_window(device, "BTBH lean detail bake smoke: a later window");
-    Capture capture = capture_begin();
     uint8_t *again = drawn(&later, CALL_PRESENT, true, true, NULL);
-    char *said = capture_end(&capture);
     lazy_take(later.window, &lazy);
-    printf("the hold: a new window's lean frame: %u of the bake's objects among %u entries, %u bake lines; %u texels "
-        "apart from the first window's; the same array %d\n", lazy_bake_objects(&lazy), lazy.count,
-        count_lines_with(said, "baked the lean surface detail"), texels_apart(again, first, TEXELS),
-        (int)(device->lean_detail_texture == array));
+    const BTBHGPULeanDetailStatus later_status = status_of(device);
+    printf("the hold: a new window's lean frame: %u of the bake's objects among %u entries; %u texels apart from the "
+        "first window's; the same array %d, the bake's record kept %d\n", lazy_bake_objects(&lazy), lazy.count,
+        texels_apart(again, first, TEXELS), (int)(device->lean_detail_texture == array),
+        (int)(later_status.milliseconds == before.milliseconds));
     (void)fflush(stdout);
     assert(lazy_bake_objects(&lazy) == 0u && lazy.count > 0u && texels_apart(again, first, TEXELS) == 0u);
     assert(device->lean_detail_texture == array && device->lean_detail_users == 2u);
-    SDL_free(said);
+    assert(later_status.milliseconds == before.milliseconds && strcmp(later_status.message, before.message) == 0);
     free(first);
     free(again);
     close_window(&later);
@@ -1440,32 +1507,40 @@ static void check_errors(void) {
     char long_path[1100];
     memset(long_path, 'a', sizeof(long_path) - 1u);
     long_path[sizeof(long_path) - 1u] = '\0';
-    (void)snprintf(missing, sizeof(missing), "%s/production_detail_bake_missing.frag%s", BTBH_GPU_SMOKE_SHADER_DIR,
+    /* (Each named as the call wants it, in a folder that isn't there.) */
+    (void)snprintf(missing, sizeof(missing), "%s/missing/production_detail_bake.frag%s", BTBH_GPU_SMOKE_SHADER_DIR,
         SMOKE_SHADER_EXTENSION);
-    (void)snprintf(missing_vertex, sizeof(missing_vertex), "%s/production_post_missing.vert%s",
+    (void)snprintf(missing_vertex, sizeof(missing_vertex), "%s/missing/production_post.vert%s",
         BTBH_GPU_SMOKE_SHADER_DIR, SMOKE_SHADER_EXTENSION);
     typedef struct Case {
         const char *what;
         BTBHGPUResult result;
         const char *needle;
     } Case;
-    enum { CASES = 13 };
+    enum { CASES = 16 };
     static const Case cases[CASES] = {
         {"a NULL bake", BTBH_GPU_INVALID_ARGUMENT, "the bake is NULL"},
         {"reserved0", BTBH_GPU_INVALID_ARGUMENT, "reserved0 and reserved must be zero"},
         {"reserved[3]", BTBH_GPU_INVALID_ARGUMENT, "reserved0 and reserved must be zero"},
         {"an invalid format", BTBH_GPU_INVALID_ARGUMENT, "shader_format is 0, neither"},
         {"an unknown format", BTBH_GPU_INVALID_ARGUMENT, "shader_format is 7, neither"},
+        {"the other backend's format", BTBH_GPU_INVALID_ARGUMENT, ", which this device's backend ("},
         {"a cache_path", BTBH_GPU_INVALID_ARGUMENT, "cache_path is RFC 0031's phase 2"},
         {"no bake shader path", BTBH_GPU_INVALID_ARGUMENT, "bake_fragment_shader_path is NULL or empty"},
         {"an empty bake shader path", BTBH_GPU_INVALID_ARGUMENT, "bake_fragment_shader_path is NULL or empty"},
         {"a bake shader path too long", BTBH_GPU_INVALID_ARGUMENT, "bake_fragment_shader_path is too long"},
         {"no post vertex shader path", BTBH_GPU_INVALID_ARGUMENT, "post_vertex_shader_path is NULL or empty"},
+        {"another file as the bake shader", BTBH_GPU_INVALID_ARGUMENT,
+            "bake_fragment_shader_path's file isn't production_detail_bake.frag" SMOKE_SHADER_EXTENSION " (the lean "
+            "surface detail's bake shader in the format given): production_post.vert" SMOKE_SHADER_EXTENSION},
+        {"another file as the post vertex shader", BTBH_GPU_INVALID_ARGUMENT,
+            "post_vertex_shader_path's file isn't production_post.vert" SMOKE_SHADER_EXTENSION " (the post vertex "
+            "shader in the format given): production_detail_bake.frag" SMOKE_SHADER_EXTENSION},
         {"a missing bake shader", BTBH_GPU_INVALID_ARGUMENT,
-            ": production_detail_bake_missing.frag" SMOKE_SHADER_EXTENSION ", the lean surface detail's bake shader, "
+            ": production_detail_bake.frag" SMOKE_SHADER_EXTENSION ", the lean surface detail's bake shader, "
             "is missing or empty: "},
         {"a missing post vertex shader", BTBH_GPU_INVALID_ARGUMENT,
-            ": production_post_missing.vert" SMOKE_SHADER_EXTENSION ", the post vertex shader, is missing or empty: "},
+            ": production_post.vert" SMOKE_SHADER_EXTENSION ", the post vertex shader, is missing or empty: "},
         {"a NULL status, a NULL bake", BTBH_GPU_INVALID_ARGUMENT, NULL},
     };
     for (uint32_t index = 0u; index < CASES; ++index) {
@@ -1478,13 +1553,19 @@ static void check_errors(void) {
             case 2: bake.reserved[3] = 1u; break;
             case 3: bake.shader_format = BTBH_GPU_SHADER_FORMAT_INVALID; break;
             case 4: bake.shader_format = (BTBHGPUShaderFormat)7; break;
-            case 5: bake.cache_path = "lean_detail.bin"; break;
-            case 6: bake.bake_fragment_shader_path = NULL; break;
-            case 7: bake.bake_fragment_shader_path = ""; break;
-            case 8: bake.bake_fragment_shader_path = long_path; break;
-            case 9: bake.post_vertex_shader_path = NULL; break;
-            case 10: bake.bake_fragment_shader_path = missing; break;
-            case 11: bake.post_vertex_shader_path = missing_vertex; break;
+            /* (Review 1: SPIR-V on Metal, a metallib on Vulkan: SDL would assert on it in a debug device.) */
+            case 5: bake.shader_format = SMOKE_SHADER_FORMAT == BTBH_GPU_SHADER_FORMAT_SPIRV ?
+                BTBH_GPU_SHADER_FORMAT_METALLIB : BTBH_GPU_SHADER_FORMAT_SPIRV; break;
+            case 6: bake.cache_path = "lean_detail.bin"; break;
+            case 7: bake.bake_fragment_shader_path = NULL; break;
+            case 8: bake.bake_fragment_shader_path = ""; break;
+            case 9: bake.bake_fragment_shader_path = long_path; break;
+            case 10: bake.post_vertex_shader_path = NULL; break;
+            /* (Review 1: files that are there, with another shader's name: refused by the name, never read.) */
+            case 11: bake.bake_fragment_shader_path = shader_paths[9]; break;
+            case 12: bake.post_vertex_shader_path = bake_shader_path; break;
+            case 13: bake.bake_fragment_shader_path = missing; break;
+            case 14: bake.post_vertex_shader_path = missing_vertex; break;
             default: given = NULL; out = NULL; break;
         }
         memset(&status, 0xcd, sizeof(status));
@@ -1497,12 +1578,15 @@ static void check_errors(void) {
             assert(starts_with(status.message, "btbh_gpu_device_bake_lean_detail: "));
             assert(status.source == BTBH_GPU_LEAN_DETAIL_NONE && status.held == 0u && status.held_by_device == 0u);
             assert(status.bytes == 0u && status.milliseconds == 0.0 && status.explicit_mode == 1u);
+            assert(status_reserved_zero(&status));
             /* (The status call: the device's last outcome, this one.) */
             assert(strcmp(status_of(device).message, status.message) == 0);
         }
-        if (index == 10u || index == 11u) {
-            /* (Named first, then the path.) */
-            assert(strstr(status.message, index == 10u ? missing : missing_vertex) != NULL);
+        if (index == 13u || index == 14u) {
+            /* (Named first, then the path: whole, or as much as the message's 255 characters kept, in a long build
+               folder such as the Mac's TMPDIR.) */
+            assert(smoke_message_names(status.message, sizeof(status.message), index == 13u ? missing :
+                missing_vertex));
         }
         assert(device->lean_detail_texture == NULL && device->lean_detail_users == 0u &&
             !device->lean_detail_device_held);
@@ -1620,6 +1704,7 @@ int main(void) {
     check_refusals(device);
     check_call(device);
     Reference reference = make_reference();
+    check_full(&reference);
     check_array(device, &reference);
     check_after(device, &reference);
     end_device(device);

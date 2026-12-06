@@ -2844,7 +2844,8 @@ typedef enum BTBHGPUDeviceFlags {
        counts every one (BTBHGPULeanDetailStatus.refused_calls). Full calls are unaffected. A refused call leaves
        nothing behind (no scene runtime, target, pipeline or shader made, no swapchain texture acquired, no command
        buffer or frame begun, no HDR or frame start, nothing of the prewarm's counts or the pipeline cache's saves, no
-       frame counter moved), so a host may answer a refusal by calling btbh_gpu_device_bake_lean_detail and making the
+       frame counter moved; a present of views zeroes its view_reports, as its other refusals do; the refusal is the
+       call's first step), so a host may answer a refusal by calling btbh_gpu_device_bake_lean_detail and making the
        same call again: the retry draws what the call would have drawn on a device without the flag that had baked
        (Be The Bullet Hell v2's release builds do so, once, after a warning; its debug runs end on the refusal). */
     BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT = 1u << 0
@@ -3007,11 +3008,13 @@ BTBHGPUResult btbh_gpu_device_pipeline_cache_save(BTBHGPUDevice *device);
 
 /* btbh_gpu_device_bake_lean_detail's input. Zero it, then set what you need. */
 typedef struct BTBHGPULeanDetailBake {
-    /* production_detail_bake.frag (.spv or .metallib), built and shipped with the lean files (since 0.25.0). UTF-8, as
-       SDL's file calls take it; 1023 bytes at most. */
+    /* production_detail_bake.frag (.spv or .metallib, as shader_format), built and shipped with the lean files (since
+       0.25.0): its file must have that name, in any folder. UTF-8, as SDL's file calls take it; 1023 bytes at most. */
     const char *bake_fragment_shader_path;
-    /* The post vertex shader the frames take (production_post.vert): the bake draws its full-screen triangle. */
+    /* The post vertex shader the frames take, production_post.vert (.spv or .metallib, its file of that name): the bake
+       draws its full-screen triangle. */
     const char *post_vertex_shader_path;
+    /* BTBH_GPU_SHADER_FORMAT_SPIRV on Vulkan, _METALLIB on Metal (the device's backend's). */
     BTBHGPUShaderFormat shader_format;
     /* Zero (a non-zero word is refused). */
     uint32_t reserved0;
@@ -3045,6 +3048,8 @@ typedef struct BTBHGPULeanDetailStatus {
     /* 1 with BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT; the lean calls it refused (all of them, not only the logged one). */
     uint32_t explicit_mode;
     uint32_t refused_calls;
+    /* 0 (in place of padding). */
+    uint32_t reserved0;
     /* 4,194,300 while the device holds the array, else 0. */
     uint64_t bytes;
     /* The last bake's wall time, and its parts: the shaders, pipeline, array and sampler made; the 30 draws recorded,
@@ -3070,10 +3075,15 @@ typedef struct BTBHGPULeanDetailStatus {
    own and waits for it). The stdout line of the first bake in a process is said as before.
    - BTBH_GPU_OK when the device holds the array after the call: BAKED, or HELD (it held it already, baked by an earlier
      call or a lean pipeline: nothing done, 0 ms).
-   - BTBH_GPU_INVALID_ARGUMENT for a NULL or shut-down device, a NULL bake, a path NULL, empty or too long, a shader file
-     missing (named first, then its path), a format other than SPIR-V or metallib, a non-zero reserved word, or a
-     cache_path (above); nothing is made.
-   - BTBH_GPU_DEVICE_FAILURE when a shader, the pipeline, the array, the sampler or the draws fail (SDL's error).
+   - BTBH_GPU_INVALID_ARGUMENT, nothing made, for: a NULL or shut-down device; a NULL bake; a non-zero reserved word; a
+     format other than SPIR-V or metallib, or one the device's backend doesn't take (metallib on Vulkan, SPIR-V on
+     Metal); a cache_path (above); a path NULL, empty or too long; a file whose name isn't the shader's in that format
+     (bake_fragment_shader_path's production_detail_bake.frag.spv or .metallib, post_vertex_shader_path's
+     production_post.vert.spv or .metallib; the folder is the host's), named; a shader file missing or empty (named
+     first, then its path). The checks come in that order; all of them before HELD but the files' (a HELD call reads
+     nothing).
+   - BTBH_GPU_DEVICE_FAILURE when SDL fails to make a shader, the pipeline, the array or the sampler, or the draws
+     (SDL's error).
    On a failure the device holds nothing it didn't hold, an explicit device keeps refusing, and the call may be made
    again. `status` may be NULL; it gets the outcome, its message the report's. */
 BTBHGPUResult btbh_gpu_device_bake_lean_detail(
@@ -4724,7 +4734,8 @@ typedef struct BTBHGPUSceneViewReport {
      naming the path, as is a missing production_post_view.vert; Metal libraries aren't checked. One view with a zero
      clip draws exactly as the present does and needs neither.
    - report: the whole frame's, as the present's: its primitive_draw_count is every view's. view_reports, when not
-     NULL, takes view_count entries: what each view drew.
+     NULL, takes view_count entries: what each view drew (zeroed by a refusal before a view is drawn, an explicit
+     device's lean refusal included: BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT, since 0.34.0).
    - Refused with BTBH_GPU_INVALID_ARGUMENT, naming the view, the window left as it was: views NULL, view_count 0 or
      above BTBH_GPU_SCENE_MAX_VIEWS; a view's view_projection, right, up or position not finite, or its view_projection
      not invertible; its clip not finite, or clip[0] and clip[1] both 0 with two views, or with clip[2] not 0 (one

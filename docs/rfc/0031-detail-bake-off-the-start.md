@@ -3,7 +3,8 @@
 - **Status:** Phase 1 (B) built for 0.34.0 (2026-12-06) on `feature/0.34.0-detail-bake` (from `release/0.33.0` at
   `1a8a2098a`), not yet released. v2 answered on 2026-12-06: every default but question 3, whose refusal its release
   builds catch, bake and retry once ("Decisions (v2, 2026-12-06)"). What differs from the design: "As built, phase 1
-  (0.34.0)". Phase 2 (A, the disk cache) is not built: gated by M1, as designed.
+  (0.34.0)", review 1's fixes in it ("After review 1"). Phase 2 (A, the disk cache) is not built: gated by M1, as
+  designed.
 - **Requested by:** Be The Bullet Hell v2. Its note on 0.25.0 (CHANGELOG, 0.25.0) asked for the bake's 0.25-0.34 s at
   every launch to come off the start, by a disk cache or by a bake in the title's first quiet frame.
 - **Affects:**
@@ -792,7 +793,9 @@ build differs from the design above:
   (`btbh_gpu_scene_lean_detail_take`: an explicit device without the array refuses rather than bakes).
 - **Every path is clean.** The smoke snapshots the window struct (with its swapchain, command buffer, frame and
   counters), its target and copy textures' structs, and the device struct around each refusal: unchanged but the
-  refusal's count, flag and message; no runtime; an empty lazy creation log. Then the call, then the same call
+  refusal's count, flag and message; no runtime; an empty lazy creation log. The HDR frame start and the pipeline
+  cache's save aren't exercised (the smoke's window isn't HDR, and the cache's file is the device's): they hold by
+  construction, the refusal being the call's first statement. Then the call, then the same call
   again, against a twin device without the flag that makes the same calls but the refused one: the retry's lazy log
   equals the twin's entry for entry (kind, call, prewarm coverage, frame index, name), its picture is the implicit
   device's and the twin's to the byte, a prewarm makes the twin's count and the frame it warms draws as the twin's.
@@ -821,6 +824,38 @@ build differs from the design above:
   path refused, baked and retried on a device of its own (question 3); the device's hold against a control without the
   call (whose last window's release does release the array, and whose prewarm then bakes); and the unknown flag bits.
   It inits SDL's video itself, so its devices, made and shut down overlapping, don't take it from each other.
+
+### After review 1 (of `d1e0c81fd`)
+
+No blockers; one important finding and eight nits, each taken:
+
+1. **A missing file's path on the Mac** (important): the smoke found it with `strstr` in a report message cut at 255
+   characters, which a long build folder (`check.sh`'s `${TMPDIR}/btbh-renderer-check`, about 96 characters, with
+   Metal's 185 characters of text) cuts. It uses 0.27.1's `smoke_message_names` now; no other full-path `strstr` on a
+   capped message was left.
+2. **The format against the backend:** the call refuses a format the device's backend doesn't take
+   (`SDL_GetGPUShaderFormats`: a metallib on Vulkan, SPIR-V on Metal), which SDL would assert on in a debug device and
+   read wrong in a release one; `BTBH_GPU_DEVICE_FAILURE` is SDL's errors only. A smoke case.
+3. **The live window's tier switch can't show the hold:** lean, full, lean on a live window makes nothing of the
+   bake's without the call too (the control's lean after full is 0). It is labelled as that; the hold is shown by the
+   window closed and a new window's lean frame, against the control that bakes again there.
+4. **No "no stdout line" checks:** the bake's line is said once a process (a static atomic), so only the process's
+   first bake (the call's, in the smoke) can show it. The later checks use the lazy log, the array and the bake's
+   record (its message and time) instead. The design's "Tests" item 5 ("no stdout line") is dropped.
+5. **Full calls unaffected is checked:** each of the five full frame kinds an explicit device draws before its bake
+   is the implicit device's full frame, 0 px. The HDR frame start and the pipeline cache's save after a refusal hold
+   by construction (above).
+6. **A refused present of views zeroes its view reports,** as its other refusals before a view is drawn do (the
+   frame's views check); the smoke fills them with garbage before each call and checks a refusal's are zero, a drawn
+   one's written.
+7. **Hygiene:** `BTBHGPULeanDetailStatus.reserved0` takes the 4 bytes of padding after `refused_calls` (0; the smoke
+   asserts the offsets, the size unchanged). The call refuses a bake shader whose file isn't
+   `production_detail_bake.frag` and a post vertex shader whose file isn't `production_post.vert`, each in the format
+   given (`.spv` or `.metallib`), the folder free: loud, not wrong. Two smoke cases, with files that are there.
+8. **ADOPT:** bindgen's spelling of the flag (`ffi::BTBHGPUDeviceFlags_BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT as u64`),
+   a refusal told by `refused_calls` rising rather than the message's words, and v2's two sites that swallow a
+   prewarm's error and mark the work done (`present.rs` 111-117, the graphics measure's `b.warm_report(1, 1)`; 169-178,
+   the split's `split_warmed`).
 
 ## Questions for v2
 

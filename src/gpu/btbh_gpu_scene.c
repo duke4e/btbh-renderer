@@ -5196,6 +5196,21 @@ static const char *btbh_gpu_scene_lean_detail_path_problem(const char *path) {
     return NULL;
 }
 
+/* RFC 0031 (review 1): the file name a path of btbh_gpu_device_bake_lean_detail's must have (`stem` and the format's
+   extension, written into `expected`), the folder free: true when it has it. Loud, not wrong: another file (another
+   shader, the other backend's) is refused before it is read. */
+static bool btbh_gpu_scene_lean_detail_name_is(
+    const char *path,
+    const char *stem,
+    BTBHGPUShaderFormat format,
+    char *expected,
+    size_t expected_capacity
+) {
+    (void)snprintf(expected, expected_capacity, "%s.%s", stem,
+        format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    return strcmp(btbh_gpu_path_name(path), expected) == 0;
+}
+
 /* RFC 0031 phase 1 (since 0.34.0): btbh_gpu.h. The call's checks (each a refusal that makes nothing), then HELD when
    the device holds the array already, else the bake (btbh_gpu_scene_lean_detail_bake, the same as a lean pipeline's);
    either way the device holds it from then on (counted once in lean_detail_users, so no runtime's release releases it;
@@ -5225,6 +5240,11 @@ BTBHGPUResult btbh_gpu_device_bake_lean_detail(
         }
         const char *fragment_problem = btbh_gpu_scene_lean_detail_path_problem(bake->bake_fragment_shader_path);
         const char *vertex_problem = btbh_gpu_scene_lean_detail_path_problem(bake->post_vertex_shader_path);
+        char fragment_name[64];
+        char vertex_name[64];
+        /* (Review 1: SDL asserts on a format its backend doesn't take, in a debug device, and reads the bytes wrong in
+           a release one: refused first.) */
+        const SDL_GPUShaderFormat sdl_format = btbh_gpu_scene_shader_format(bake->shader_format);
         if (reserved) {
             (void)snprintf(message, sizeof(message), "%s: BTBHGPULeanDetailBake.reserved0 and reserved must be zero",
                 call);
@@ -5232,6 +5252,11 @@ BTBHGPUResult btbh_gpu_device_bake_lean_detail(
             bake->shader_format != BTBH_GPU_SHADER_FORMAT_METALLIB) {
             (void)snprintf(message, sizeof(message), "%s: shader_format is %d, neither BTBH_GPU_SHADER_FORMAT_SPIRV nor "
                 "_METALLIB", call, (int)bake->shader_format);
+        } else if ((SDL_GetGPUShaderFormats(device->gpu) & sdl_format) == 0u) {
+            (void)snprintf(message, sizeof(message), "%s: shader_format is BTBH_GPU_SHADER_FORMAT_%s, which this "
+                "device's backend (%s) doesn't take", call,
+                bake->shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "METALLIB" : "SPIRV",
+                SDL_GetGPUDeviceDriver(device->gpu));
         } else if (bake->cache_path != NULL && bake->cache_path[0] != '\0') {
             (void)snprintf(message, sizeof(message), "%s: cache_path is RFC 0031's phase 2, which this renderer hasn't "
                 "got: pass NULL or \"\"", call);
@@ -5239,6 +5264,16 @@ BTBHGPUResult btbh_gpu_device_bake_lean_detail(
             (void)snprintf(message, sizeof(message), "%s: bake_fragment_shader_path %s", call, fragment_problem);
         } else if (vertex_problem != NULL) {
             (void)snprintf(message, sizeof(message), "%s: post_vertex_shader_path %s", call, vertex_problem);
+        } else if (!btbh_gpu_scene_lean_detail_name_is(bake->bake_fragment_shader_path, "production_detail_bake.frag",
+                       bake->shader_format, fragment_name, sizeof(fragment_name))) {
+            (void)snprintf(message, sizeof(message), "%s: bake_fragment_shader_path's file isn't %s (the lean surface "
+                "detail's bake shader in the format given): %s", call, fragment_name,
+                btbh_gpu_path_name(bake->bake_fragment_shader_path));
+        } else if (!btbh_gpu_scene_lean_detail_name_is(bake->post_vertex_shader_path, "production_post.vert",
+                       bake->shader_format, vertex_name, sizeof(vertex_name))) {
+            (void)snprintf(message, sizeof(message), "%s: post_vertex_shader_path's file isn't %s (the post vertex "
+                "shader in the format given): %s", call, vertex_name,
+                btbh_gpu_path_name(bake->post_vertex_shader_path));
         }
     }
     if (message[0] == '\0' && device->lean_detail_texture != NULL) {
@@ -24688,6 +24723,10 @@ BTBHGPUResult btbh_gpu_window_scene_present_views(
     /* RFC 0031 (since 0.34.0): an explicit device's lean call before its bake, refused before anything else
        (btbh_gpu.h's BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT). */
     if (btbh_gpu_scene_lean_detail_refused(window, post, __func__, report)) {
+        /* (Review 1: the views' reports zeroed, as the frame's other refusals before a view is drawn zero them.) */
+        if (view_reports != NULL && view_count >= 1u && view_count <= BTBH_GPU_SCENE_MAX_VIEWS) {
+            (void)memset(view_reports, 0, sizeof(*view_reports) * view_count);
+        }
         return BTBH_GPU_INVALID_ARGUMENT;
     }
     /* RFC 0017: the HDR passes' shader reference, then the frame's start inside the log's scope (an AUTO window takes

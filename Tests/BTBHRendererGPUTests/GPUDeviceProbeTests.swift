@@ -131,18 +131,22 @@ final class GPUDeviceProbeTests: XCTestCase {
         let fresh = try XCTUnwrap(probe.leanDetailStatus)
         XCTAssertTrue(fresh.isExplicit)
         XCTAssertEqual(fresh.source, .notHeld)
+        // (The files named as the call wants them, in the device's format, in a folder that isn't there.)
+        let shaderExtension = request == .vulkan ? "spv" : "metallib"
         let missing = FileManager.default.temporaryDirectory
             .appendingPathComponent("btbh-lean-detail-\(UUID().uuidString)")
+        let missingBake = missing.appendingPathComponent("production_detail_bake.frag.\(shaderExtension)").path
+        let missingPost = missing.appendingPathComponent("production_post.vert.\(shaderExtension)").path
         XCTAssertThrowsError(try probe.bakeLeanDetail(
-            bakeFragmentShaderPath: missing.appendingPathComponent("production_detail_bake.frag.spv").path,
-            postVertexShaderPath: missing.appendingPathComponent("production_post.vert.spv").path
+            bakeFragmentShaderPath: missingBake,
+            postVertexShaderPath: missingPost
         )) { error in
             guard case let GPULeanDetailBakeError.failed(result, message) = error else {
                 return XCTFail("\(error)")
             }
             XCTAssertEqual(result, Int32(truncatingIfNeeded: BTBH_GPU_INVALID_ARGUMENT.rawValue))
             XCTAssertTrue(
-                message.hasPrefix("btbh_gpu_device_bake_lean_detail: production_detail_bake.frag.spv"),
+                message.hasPrefix("btbh_gpu_device_bake_lean_detail: production_detail_bake.frag.\(shaderExtension), "),
                 message
             )
         }
@@ -154,7 +158,6 @@ final class GPUDeviceProbeTests: XCTestCase {
             probe.shutdown()
             throw XCTSkip("BTBH_GPU_SHADER_DIR names no shader folder for the bake")
         }
-        let shaderExtension = request == .vulkan ? "spv" : "metallib"
         let directory = URL(fileURLWithPath: folder)
         func path(_ name: String) -> String {
             directory.appendingPathComponent("\(name).\(shaderExtension)").path
