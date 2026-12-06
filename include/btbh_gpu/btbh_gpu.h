@@ -4334,7 +4334,9 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
    message; what was made before it stays. On success the report holds drawable_width/height, batch_count,
    prepared_geometry_count and upscale_mode (what the frames will run: FSR 1 where FSR 3 is unavailable); its timings
    stay 0. Since 0.19.1 its prewarm_created_count says how many GPU objects the call made (0: it covered nothing
-   new). */
+   new). Since 0.34.0 one failure differs: a call with BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES that fails only at the
+   volumes' shares twin, its last step, has made the canvas's pipelines too and its report keeps drawable_width/height,
+   batch_count, prepared_geometry_count and upscale_mode, which every other failure leaves at 0. */
 BTBHGPUResult btbh_gpu_window_scene_prewarm(
     BTBHGPUWindow *window,
     const char *vertex_shader_path,
@@ -5226,8 +5228,32 @@ enum {
        field there. A field with a texture and without ALONG_VIEW stays out. From QUALITY_LOW up the bit changes
        nothing. Without it such a field isn't drawn at QUALITY_ANALYTIC, as before, and the frames are those without
        it, to the byte. With it, a frame of only such a slab at QUALITY_ANALYTIC draws instead of being empty. */
-    BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS = 1u << 5
-    /* (Bits 6 and 7: refused.) */
+    BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS = 1u << 5,
+    /* Since 0.34.0 (RFC 0030 phase 1b, asked for by Be The Bullet Hell v2, whose day ground fog runs a wake's
+       CLEARS_SHARE clearing on some frames and not on others): a prewarm (btbh_gpu_window_scene_prewarm,
+       _prewarm_views) with the volumes set also makes the froxel pass's variant this setting runs the other way round
+       with the shares (a field's share of the lamps, btbh_gpu_window_scene_set_volume_lights, or a clearing's,
+       BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE): its shares variant when the setting runs without them
+       (production_volume_froxel_shares.comp, or production_volume_froxel_anchor_churn_shares.comp with a churn or an
+       anchored field; their global-cap twins with BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping), and the pass
+       it runs without them when it runs them. So one prewarm of a setting covers its frames with a share or a
+       clearing's share and without: the shares are per frame, the churn, the anchor and the cap are the setting's
+       (prewarm with the churn and the anchor that the frames will run set, as before). A frame that turns a churn or an
+       anchor on that the prewarmed setting didn't run still makes its variant. Among them: a CLEARS_SHARE clearing with
+       BTBH_GPU_SCENE_VOLUME_CHURN (a churn set, a noise_strength) that is in the setting only while it thins, or at
+       density 0 otherwise (where it doesn't count): the setting without it runs no churn, so its twin is
+       production_volume_froxel_shares.comp while the thinning frame runs
+       production_volume_froxel_anchor_churn_shares.comp, and the other way round. At most one compute pipeline more a
+       prewarm (0 where it exists; prewarm_created_count counts it), made last, after all the setting's own frames need:
+       its file is needed beside the post fragment shader, and a prewarm that can't load it fails with
+       BTBH_GPU_INVALID_ARGUMENT, naming it, the rest made. At QUALITY_ANALYTIC, asked or on the DEVICE fallback, the
+       shares never run and the bit makes nothing: it is taken at every quality, so a host may set it on every setting.
+       Presents ignore it: no frame changes, to the byte. Without it a prewarm makes what it made in 0.33.0: the variant
+       the setting runs as set. Its value, 64, is also BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE's, a volume's flag
+       (BTBHGPUSceneVolume.flags): that bit on the setting's flags was refused through 0.33.0 and is this one since
+       0.34.0, taken without a word; set each on its own struct. */
+    BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES = 1u << 6
+    /* (Bit 7: refused.) */
 };
 
 /* BTBHGPUSceneVolume.shape. r is a point's distance from the centre in the volume's own frame (its half-axes are 1). */
@@ -5265,7 +5291,8 @@ enum {
        clearing can fade in place instead of shrinking. From QUALITY_LOW up, a frame whose setting has such a clearing
        with a density above 0 and below 1 (counted, even if culled: outside every view's grid) runs the froxel pass's
        shares variants (btbh_gpu_window_scene_set_volume_lights). QUALITY_ANALYTIC draws no clearing, with the bit or
-       without. */
+       without. (A volume's flag: the same value on the setting's flags, BTBHGPUSceneVolumes.flags, is
+       BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES since 0.34.0, refused before.) */
     BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE = 1u << 6
     /* (Bit 7: refused.) */
 };
@@ -5555,7 +5582,8 @@ typedef struct BTBHGPUSceneVolumeReport {
    - Prewarms (btbh_gpu_window_scene_prewarm, _prewarm_views) make the volumes' pipelines, grids and buffers for the
      setting set when they run, and the views they are given: set the volumes first, for each setting a preset uses.
      With BTBH_GPU_SCENE_VOLUMES_PREWARM_IN_VOLUMES they also make the IN_VOLUMES variants of every batch that could
-     take them (since 0.19.1).
+     take them (since 0.19.1); with BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES the froxel pass's variant the setting runs
+     the other way round with the shares (since 0.34.0).
    - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the setting it had: a NULL window; a quality, shape or flag the
      renderer doesn't know; a volume's reserved field or source not 0; a value that isn't finite; far_distance not above
      near_distance (from ANALYTIC up); near_distance below 0; grid_width outside 16..256 or grid_depth outside 8..128
@@ -5599,6 +5627,9 @@ BTBHGPUResult btbh_gpu_window_scene_volume_report(
 #define BTBH_GPU_SCENE_HAS_VOLUME_ANALYTIC_SLABS 1
 /* Defined when BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE exists (since 0.33.0, RFC 0030). */
 #define BTBH_GPU_SCENE_HAS_VOLUME_CLEARS_SHARE 1
+/* Defined when BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES exists (since 0.34.0, RFC 0030 phase 1b). A renderer before it
+   refuses the bit (the whole setting: btbh_gpu_window_scene_set_volumes). */
+#define BTBH_GPU_SCENE_HAS_VOLUME_PREWARM_SHARES 1
 
 /* Sets the window's volume anchor (RFC 0019 phase 2, since 0.29.0, asked for by CHIMERA): the heightfield that lifts
    the plane of each ALONG_VIEW field with BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT, so that the field is read where the
@@ -5741,9 +5772,10 @@ typedef struct BTBHGPUSceneVolumeLights {
      BTBH_GPU_SCENE_VOLUMES_MAXIMUM_OPACITY_GLOBAL capping production_volume_froxel_global_cap_shares.comp), or, on a
      frame that runs the churn or the anchor variants, production_volume_froxel_anchor_churn_shares.comp (and
      production_volume_froxel_global_cap_anchor_churn_shares.comp), which carry the churn's and the anchor's reads. A
-     share of 1 (or 0) and a clearing at 1 run nothing new, so a host prewarms with the shares it will use set. Every
-     other frame runs the passes it ran before, to the byte. A present or prewarm that would run a missing variant
-     fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
+     share of 1 (or 0) and a clearing at 1 run nothing new, so a host prewarms with the shares it will use set (or,
+     since 0.34.0, sets BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES on the setting: its prewarm makes the variant either
+     way). Every other frame runs the passes it ran before, to the byte. A present or prewarm that would run a missing
+     variant fails with BTBH_GPU_INVALID_ARGUMENT, naming it.
    - Identity: inside the variants a field's lamps take its scattering at 1, as the pass without them does, and then
      add what its share takes beyond 1, the scattering times (share - 1): 0 for a share of 1; a clearing without
      CLEARS_SHARE thins by 1 * saturate(w), its share 1. So a frame that runs them where neither is used is the frame
