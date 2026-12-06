@@ -350,12 +350,21 @@ sources on the height lift (`btbh_gpu_window_scene_set_distortion_lift`, `BTBH_G
 `position.y` the height over the surface; a stomp ring lies on a slope instead of level at its middle). A frame using
 none of them draws as 0.31.0.
 
-Later (0.32.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
+Coming in 0.33.0 (`release/0.33.0`, not released; shaders 154, four new, the existing 150 byte for byte): RFC 0030 phase
+1 for v2's ground fog: textureless slabs at `QUALITY_ANALYTIC` (`BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS`, opt-in, packing
+only), a lamp share per field (`btbh_gpu_window_scene_set_volume_lights`, 0..65504, 1 the field as before) and a
+clearing's strength (`BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE`, the clearing's density a share of 0..1); a frame that uses
+only a share doesn't run 0.32.0's anchor and churn code. And the library links without assimp again (a build without
+`BTBH_GPU_HAS_ASSIMP` failed on one symbol since 0.1.0; a guard target now builds one). A frame using none of them draws
+as 0.32.0.
+
+Later (0.33.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then `_lean_unshadowed`'s register gap, the bake
-off the start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's five
-asks, the compile's margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase
-1b), FSR 3 over two views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and
-descriptor pools made before the first frames.
+off the start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's phase 2
+(RFC 0030: the cascades' light in the fog, parked until a host ships cascades), the compile's margin on a hot phone;
+then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per
+view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first
+frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
