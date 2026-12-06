@@ -87,7 +87,9 @@ static inline float btbh_gpu_height_fade_noise(uint32_t x, uint32_t y, uint32_t 
 }
 
 /* production_height_fade.hlsli's btbh_height_fade_cut at pixel (x, y): phase 0..15 the 4 x 4 pattern read at the pixel
-   moved by the phase (x by phase & 3, y by phase >> 2; 0 the stable pattern), 16 and up the temporal pattern's noise. */
+   moved by the phase (x by phase & 3, y by phase >> 2; 0 the stable pattern), 16 and up the temporal pattern's noise,
+   compared as the shader does: the coverage 1 - s against 1 - the noise, so s 0 cuts nothing and s 1 every pixel, and
+   a NaN s (a NaN y with a band above 0: the saturate passes it) fails both patterns' compares alike and is cut. */
 static inline bool btbh_gpu_height_fade_cut(
     uint32_t x,
     uint32_t y,
@@ -102,18 +104,20 @@ static inline bool btbh_gpu_height_fade_cut(
         return false;
     }
     const float s = btbh_gpu_height_fade_share(world_y, height, amount, band, least);
+    const float coverage = 1.0f - s;
     if (phase >= 16u) {
-        return s > btbh_gpu_height_fade_noise(x, y, phase);
+        return !(coverage >= 1.0f - btbh_gpu_height_fade_noise(x, y, phase));
     }
-    return !btbh_gpu_height_fade_coverage_visible(1.0f - s, x + (phase & 3u), y + (phase >> 2u));
+    return !btbh_gpu_height_fade_coverage_visible(coverage, x + (phase & 3u), y + (phase >> 2u));
 }
 
 /* RFC 0028 phase 2 (since 0.35.0): the phase of the temporal pattern's frame `frame` (the window's count of the
-   presents that drew it: btbh_gpu_window_scene_set_height_fade_pattern's TEMPORAL, or BTBH_GPU_SCENE_HEIGHT_FADE=temporal,
-   while a temporal upscaler runs): 16 + the noise's rotation in 65536ths, frac(frame g) with g the golden ratio's
-   fraction (a Weyl sequence: each pixel's thresholds over the frames are the best-spread sequence there is, so any 16
-   frames in a row cut a pixel within 2 times of 16 s, any 8 within 1.5 of 8 s). Frame 0 is the noise unturned (16).
-   The count wraps after 2^32 frames with one uneven step. */
+   presents that drew it: btbh_gpu_window_scene_set_height_fade_pattern's TEMPORAL, or
+   BTBH_GPU_SCENE_HEIGHT_FADE=temporal, while a temporal upscaler runs): 16 + the noise's rotation in 65536ths,
+   frac(frame g) with g the golden ratio's fraction (a Weyl sequence: each pixel's thresholds over the frames are the
+   best-spread sequence there is, so any 16 frames in a row cut a pixel within 2 times of 16 s, any 8 within 1.5 of 8
+   s). Frame 0 is the noise unturned (16). The count wraps after 2^32 frames (over two years at 60 Hz) with one uneven
+   step: a 16-frame window across it cuts a pixel within about 3 times of 16 s. */
 static inline uint32_t btbh_gpu_height_fade_temporal_phase(uint32_t frame) {
     const double turn = (double)frame * 0.6180339887498949;
     return 16u + (uint32_t)((turn - floor(turn)) * 65536.0);

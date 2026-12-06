@@ -5806,31 +5806,34 @@ typedef enum BTBHGPUSceneHeightFadePattern {
 } BTBHGPUSceneHeightFadePattern;
 
 /* Sets the window's height fade pattern (RFC 0028 phase 2, since 0.35.0, asked for by Be The Bullet Hell v2, whose
-   "Above kaiju" camera fades the buildings in its way; BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): STABLE (the default) or
-   TEMPORAL. It stays until the next call, for every scene present of the window, and changes nothing but the faded
+   "Above kaiju" camera fades the buildings in its way; BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): STABLE (the default)
+   or TEMPORAL. It stays until the next call, for every scene present of the window, and changes nothing but the faded
    batches' cut pixels.
    - TEMPORAL, on the frames a temporal upscaler runs on (FSR 3, BTBH_GPU_SCENE_UPSCALE_FSR3 where it runs: a window's
-     frame of one view over the whole drawable; the phone TAAU, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE where it runs, also in
-     SDR), cuts a pixel where s exceeds its interleaved gradient noise (Jimenez 2014) instead of its place in the 4 x 4
-     pattern, the noise turned by the golden ratio once a present. Any 16 such frames in a row cut each pixel within 2
-     times of 16 s, and any region a share s, so the upscaler's accumulation shows about the blend (1 - s) building + s
-     what is behind it, a soft see-through, where the stable pattern leaves a screen door of a 4-render-pixel period.
-     Measured on a faded facade over a textured wall (RFC 0028 phase 2): at rest the error a frame shows against the
-     blend falls by a half to two thirds under FSR 3 and by over 40 % under the TAAU against the stable pattern's, and
-     no regular pattern is left, still or moving (the energy at the 4 x 4's frequencies a twentieth of the stable's and
-     of the turned 4 x 4's while the camera pans); what is left is a fine grain that moves each frame.
+     frame of one view over the whole drawable; the phone TAAU, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE where it runs, only in
+     SDR: an HDR frame runs it as LINEAR, so the stable pattern), cuts a pixel where s exceeds its interleaved gradient
+     noise (Jimenez 2014) instead of its place in the 4 x 4 pattern, the noise turned by the golden ratio once a
+     present. Any 16 such frames in a row cut each pixel within 2 times of 16 s (the 16 across the count's wrap, after
+     2^32 such frames, over two years at 60 Hz: within about 3), and any region a share s, so the upscaler's
+     accumulation shows about the blend (1 - s) building + s what is behind it, a soft see-through, where the stable
+     pattern leaves a screen door of a 4-render-pixel period. Measured on a faded facade over a textured wall (RFC 0028
+     phase 2): at rest the error a frame shows against the blend falls by a half to two thirds under FSR 3 and by over
+     40 % under the TAAU against the stable pattern's, and no regular pattern is left, still or moving (while the camera
+     pans under FSR 3 at 1x, the energy at the 4 x 4's frequencies a thirtieth or less of the stable's and of the turned
+     4 x 4's); what is left is a fine grain that moves each frame.
    - Every other frame draws the stable pattern, to the byte, and doesn't move the count: SMAA, FXAA, FSR 1, LINEAR,
      FSR 3 where it doesn't run (it falls back to FSR 1), two views (present_views with clipped views: split co-op runs
      no temporal upscaler), a render into a target and its views (renderer-owned, apart from the window's history),
      a prewarm. So without a temporal upscaler TEMPORAL changes nothing, and the pattern never flickers at the frame
-     rate. One count a window: a frame of one view (present, present_views with one view) takes the next place.
+     rate. One count a window: a frame of one view (present, present_views with one view) takes the next place once the
+     present returns BTBH_GPU_OK (a refused present leaves the count where it was).
    - Cost: about a dozen ALU a faded fragment on a temporal frame (the noise, in a branch on the phase, uniform over the
      draw), none on any other frame; the phase rides in the word it had (the prepass's fade block's z and the _fade
      files' lamp_controls.z); no new shader or pipeline, so a prewarm covers both patterns.
    - In motion the holes stay on the screen while the building moves: FSR 3's history still takes the building's motion
      through its dilation, so the background seen through the holes smears a little behind a faded top while the camera
-     moves, about as much as through the stable pattern's. The grain's frame-to-frame flicker in a moving faded region is
-     about the turned 4 x 4's (more at some speeds and directions, less at others).
+     moves, about as much as through the stable pattern's. The grain's frame-to-frame flicker in a moving faded region
+     is about the turned 4 x 4's (more at some speeds and directions, less at others).
    - BTBH_GPU_SCENE_HEIGHT_FADE (read once a present): "temporal" forces TEMPORAL, "stable" forces STABLE, whatever the
      window's; "0" ignores the bit (every batch draws as without it).
    - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the pattern it had: a NULL window, a pattern other than STABLE and

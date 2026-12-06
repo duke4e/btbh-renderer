@@ -9,8 +9,8 @@
 
 cbuffer HeightFade : register(b0, space3)
 {
-    // x the band B, y the least opacity A (the batch's surface_parameters1.z and .w), z the phase (0 but under
-    // BTBH_GPU_SCENE_HEIGHT_FADE=temporal), w 0
+    // x the band B, y the least opacity A (the batch's surface_parameters1.z and .w), z the phase (0, or 16 and up on a
+    // frame of the temporal pattern: btbh_height_fade_cut), w 0
     float4 height_fade_controls;
 };
 

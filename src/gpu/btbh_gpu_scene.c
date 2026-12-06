@@ -850,11 +850,11 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
     /* RFC 0022: NULL until a lean frame or prewarm made one. */
     BTBHGPUSceneLeanPipelines *lean_pipelines;
-    /* RFC 0028 (0.31.0): NULL until a faded batch (a frame's or a prewarm's) made them. height_fade_frame: the presents
-       that drew the temporal pattern (since 0.35.0 btbh_gpu_window_scene_set_height_fade_pattern's TEMPORAL, or
-       BTBH_GPU_SCENE_HEIGHT_FADE=temporal) with a temporal upscaler; btbh_gpu_height_fade_temporal_phase takes it to the
-       pattern's phase. One count a window's frames (a present, a present_views of one view), never moved by a render
-       into a target (its own runtime) or a frame without the upscaler. */
+    /* RFC 0028 (0.31.0): NULL until a faded batch (a frame's or a prewarm's) made them. height_fade_frame: the
+       committed presents that drew the temporal pattern (since 0.35.0 btbh_gpu_window_scene_set_height_fade_pattern's
+       TEMPORAL, or BTBH_GPU_SCENE_HEIGHT_FADE=temporal) with a temporal upscaler; btbh_gpu_height_fade_temporal_phase
+       takes it to the pattern's phase. One count a window's frames (a present, a present_views of one view), never
+       moved by a render into a target (its own runtime), a frame without the upscaler or a refused present. */
     BTBHGPUSceneHeightFadePipelines *height_fade_pipelines;
     uint32_t height_fade_frame;
     /* RFC 0022 phase 2 (since 0.25.0): whether the runtime holds the device's baked surface detail
@@ -12183,9 +12183,11 @@ typedef struct BTBHGPUSceneFrameSetup {
     /* RFC 0028: the pattern's phase this frame: 0 (the stable pattern) but in a present of the temporal pattern (since
        0.35.0 the window's TEMPORAL, or BTBH_GPU_SCENE_HEIGHT_FADE=temporal) while a temporal upscaler (FSR 3, the phone
        TAAU) runs, which takes the runtime's height_fade_frame to its phase (btbh_gpu_height_fade_temporal_phase: 16 and
-       up, the noise's rotation) and advances it. The prepass's fade block's z and the fragment block's lamp_controls.z
-       (a float: exact to 2^24). */
+       up, the noise's rotation). The prepass's fade block's z and the fragment block's lamp_controls.z (a float: exact
+       to 2^24). height_fade_advance: such a frame, whose count the present moves once it has committed the frame (a
+       present refused after btbh_gpu_scene_prepare_frame leaves it). */
     uint32_t height_fade_phase;
+    bool height_fade_advance;
     /* RFC 0028, BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS in a prewarm's post (set by the prewarm after
        btbh_gpu_scene_prepare_frame, false in a present): a faded batch's pipelines without the bit are made too. */
     bool prewarm_height_fade_both_variants;
@@ -14512,10 +14514,12 @@ static bool btbh_gpu_scene_prepare_frame(
        Phase 2 (0.35.0): the window's pattern (btbh_gpu_window_scene_set_height_fade_pattern), which "temporal" and
        "stable" override; the temporal pattern (the noise, turned once a present) draws while a temporal upscaler runs
        (FSR 3, the phone TAAU: a window's frame of one view, never a render into a target or two views), and only then
-       does the count move, so each upscaler history sees the turns in their order. */
+       does the count move, once the present has committed the frame, so each upscaler history sees the turns in their
+       order. */
     const char *height_fade = SDL_getenv("BTBH_GPU_SCENE_HEIGHT_FADE");
     setup->height_fade = !(height_fade != NULL && strcmp(height_fade, "0") == 0);
     setup->height_fade_phase = 0u;
+    setup->height_fade_advance = false;
     bool height_fade_temporal = window->height_fade_pattern == (uint8_t)BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL;
     if (height_fade != NULL && strcmp(height_fade, "temporal") == 0) {
         height_fade_temporal = true;
@@ -14526,7 +14530,7 @@ static bool btbh_gpu_scene_prepare_frame(
         setup->height_fade_phase = btbh_gpu_height_fade_temporal_phase(
             window->scene_runtime->height_fade_frame
         );
-        window->scene_runtime->height_fade_frame += 1u;
+        setup->height_fade_advance = true;
     }
     setup->prewarm_height_fade_both_variants = false;
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
@@ -23454,6 +23458,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     }
     window->pending_command = command;
     window->pending_scene_ready = true;
+    /* RFC 0028 phase 2: a frame of the temporal pattern moves the count once committed here (review 1: a present
+       refused after btbh_gpu_scene_prepare_frame left it moved, so the turns the history saw skipped one). */
+    if (setup.height_fade_advance) {
+        runtime->height_fade_frame += 1u;
+    }
     /* (RFC 0022: the window's frame line says tier=lean only for a frame committed here.) */
     if (output_width == 0u) {
         btbh_gpu_cost_note_lean_tier(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);

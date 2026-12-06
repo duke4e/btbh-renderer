@@ -3014,8 +3014,8 @@ FragmentOutput shade_fragment(FragmentInput input)
     // The only discard: the alpha cut-off, the dig mask and the coverage cut, after the last derivative.
 #if BTBH_HEIGHT_FADE
     // RFC 0028: and the height fade's cut, by the instance's height and amount (custom y and z), the batch's band and
-    // least opacity (surface_parameters1.zw) and the frame's phase (lamp_controls.z, 0 but under
-    // BTBH_GPU_SCENE_HEIGHT_FADE=temporal), at the lifted, unbent world y.
+    // least opacity (surface_parameters1.zw) and the frame's phase (lamp_controls.z, 0, or 16 and up on a frame of
+    // the temporal pattern: btbh_height_fade_cut), at the lifted, unbent world y.
     if (albedo_sample.a < alpha_cutoff || dug || btbh_coverage_cut ||
         btbh_height_fade_cut(input.pixel_position.xy, input.world_position.y, input.instance_custom,
             surface_parameters1.zw, (uint)lamp_controls.z))
