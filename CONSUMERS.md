@@ -358,13 +358,21 @@ only a share doesn't run 0.32.0's anchor and churn code. And the library links w
 `BTBH_GPU_HAS_ASSIMP` failed on one symbol since 0.1.0; a guard target now builds one). A frame using none of them draws
 as 0.32.0.
 
-Later (0.33.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
-sources, a separate noise texture, eroded pixels in the reactive mask). Then `_lean_unshadowed`'s register gap, the bake
-off the start (a disk cache or a quiet frame), the batch load for the bodies (RFC 0025, draft), the ground fog's phase 2
-(RFC 0030: the cascades' light in the fog, parked until a host ships cascades), the compile's margin on a hot phone;
-then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two views and bloom per
-view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made before the first
-frames.
+Coming in 0.34.0 (`release/0.34.0`, not released; no shader changes, the 154 byte for byte): RFC 0031 phase 1, the lean
+surface detail baked when the host says (`btbh_gpu_device_bake_lean_detail`, today's bake to the byte, held by the
+device until its shutdown; with `BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT` every lean present, render or prewarm before it
+is refused with `BTBH_GPU_INVALID_ARGUMENT` and nothing made, and refused, bake, the same call again draws as an
+implicit device; `btbh_gpu_device_lean_detail_status`), for v2's title opening held at black; and RFC 0030 phase 1b, one
+prewarm for the fog's frames with the shares and without (`BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES`, at most one compute
+pipeline more a prewarm). A device without the flag and a setting without the bit draw and prewarm as 0.33.0.
+
+Later (0.34.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
+sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
+phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025, draft),
+the ground fog's phase 2 (RFC 0030: the cascades' light in the fog, parked until a host ships cascades), the compile's
+margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two
+views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made
+before the first frames.
 
 **Tyrian3D** (`src/render_gpu.c`, `src/background3d.c`, `src/extract.c`): device and window,
 `window_sdl_window`, raw RGBA textures (`window_texture_create_rgba8_ex`, `texture_update_rgba8`,
