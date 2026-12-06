@@ -6,6 +6,8 @@
  * - the band's ramp row by row; B 0 a hard edge at H (y = H cut, the float below H kept); with B above 0 y = H keeps;
  * - a NaN H or F cuts nothing; H +infinity nothing, -infinity the whole instance by F (1 - A); F outside 0..1 clamped;
  * - the phase moves the pattern, and over 16 phases every pixel is cut round(16 s) times;
+ * - the temporal pattern (since 0.35.0): interleaved gradient noise turned by the golden ratio a frame, even over the
+ *   pixels; every pixel cut within 2 times of 16 s in any 16 frames, a region s;
  * - the prepass's block (btbh_gpu_height_fade_pack);
  * - every refusal's text, the allowed batches, and the problem NULL for a batch without the bit. */
 #undef NDEBUG
@@ -163,6 +165,69 @@ static void check_phase(void) {
     puts("phase: it moves the pattern; over 16 phases every pixel is cut round(16 s) times");
 }
 
+/* RFC 0028 phase 2 (0.35.0): the temporal pattern (btbh_gpu_height_fade_temporal_phase, btbh_gpu_height_fade_noise).
+   Its phases are 16 + the noise's rotation in 65536ths: frame 0 unturned, each frame turned by the golden ratio (to the
+   65536th). The noise is in [0, 1) and spread evenly over the pixels (a 64 x 64 region's 16 bins each hold a sixteenth
+   of it within 1/512). Every pixel is cut within 2 times of 16 s in ANY 16 frames in a row and within 1.5 times of 8 s in
+   any 8, for shares across 0..1 in 64ths, near the target's origin and at a 4K target's far corner, the windows
+   starting anywhere up to the count's last 16 before it wraps; and the region's share over 16 frames is s within 1/512.
+   Phases 0..15 stay the 4 x 4 (check_phase). */
+static void check_temporal_noise(void) {
+    const double golden = 0.6180339887498949;
+    assert(btbh_gpu_height_fade_temporal_phase(0u) == 16u);
+    for (uint32_t frame = 0u; frame < 4096u; ++frame) {
+        const uint32_t phase = btbh_gpu_height_fade_temporal_phase(frame);
+        const uint32_t next = btbh_gpu_height_fade_temporal_phase(frame + 1u);
+        assert(phase >= 16u && phase - 16u < 65536u && next >= 16u && next - 16u < 65536u);
+        const double step = ((double)next - (double)phase) / 65536.0;
+        assert(fabs((step - floor(step)) - golden) <= 1.0 / 65536.0);
+    }
+    static const uint32_t origins[3][2] = { { 0u, 0u }, { 1000u, 37u }, { 3776u, 2096u } };
+    static const uint32_t starts[7] = { 0u, 1u, 7u, 100u, 1000u, 123457u, 0xfffffff0u };
+    for (uint32_t o = 0u; o < 3u; ++o) {
+        uint32_t bins[16];
+        memset(bins, 0, sizeof(bins));
+        for (uint32_t y = origins[o][1]; y < origins[o][1] + 64u; ++y) {
+            for (uint32_t x = origins[o][0]; x < origins[o][0] + 64u; ++x) {
+                const float noise = btbh_gpu_height_fade_noise(x, y, 16u);
+                assert(noise >= 0.0f && noise < 1.0f);
+                bins[(uint32_t)(noise * 16.0f)] += 1u;
+            }
+        }
+        for (uint32_t bin = 0u; bin < 16u; ++bin) {
+            assert(fabs((double)bins[bin] / 4096.0 - 1.0 / 16.0) <= 1.0 / 512.0);
+        }
+        for (uint32_t k = 0u; k <= 64u; ++k) {
+            const float s = (float)k / 64.0f;
+            for (uint32_t index = 0u; index < 7u; ++index) {
+                uint32_t phases[16];
+                for (uint32_t frame = 0u; frame < 16u; ++frame) {
+                    phases[frame] = btbh_gpu_height_fade_temporal_phase(starts[index] + frame);
+                }
+                uint64_t total = 0u;
+                for (uint32_t y = origins[o][1]; y < origins[o][1] + 64u; ++y) {
+                    for (uint32_t x = origins[o][0]; x < origins[o][0] + 64u; ++x) {
+                        uint32_t times = 0u;
+                        uint32_t first8 = 0u;
+                        for (uint32_t frame = 0u; frame < 16u; ++frame) {
+                            const bool cut = btbh_gpu_height_fade_cut(x, y, 10.0f, 9.0f, s, 1.0f, 0.0f,
+                                phases[frame]);
+                            times += cut ? 1u : 0u;
+                            first8 += cut && frame < 8u ? 1u : 0u;
+                        }
+                        assert(fabs((double)times - 16.0 * (double)s) < 2.0);
+                        assert(fabs((double)first8 - 8.0 * (double)s) < 1.5);
+                        total += times;
+                    }
+                }
+                assert(fabs((double)total / (16.0 * 4096.0) - (double)s) <= 1.0 / 512.0);
+            }
+        }
+    }
+    puts("temporal noise: frame 0 unturned, a golden-ratio turn a frame; the noise even over the pixels; each pixel cut "
+        "within 2 times of 16 s in any 16 frames (1.5 of 8 s in any 8), a region s within 1/512");
+}
+
 static BTBHGPUSceneGeometryBatch faded_batch(void) {
     BTBHGPUSceneGeometryBatch batch;
     memset(&batch, 0, sizeof(batch));
@@ -309,6 +374,7 @@ int main(void) {
     check_steps();
     check_shares();
     check_phase();
+    check_temporal_noise();
     check_refusals();
     check_pack();
     puts("btbh_gpu_height_fade_test: ok");

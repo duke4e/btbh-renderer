@@ -448,6 +448,15 @@ public enum GPUPresentMode: UInt8, Equatable, Sendable, CaseIterable {
     case mailbox = 3
 }
 
+/// The height fade's pattern (RFC 0028 phase 2, since 0.35.0): `btbh_gpu_window_scene_set_height_fade_pattern`.
+public enum GPUHeightFadePattern: UInt32, Equatable, Sendable, CaseIterable {
+    /// The pattern on the render target's pixels, the same every frame (the default).
+    case stable = 0
+    /// Interleaved gradient noise turned each frame while FSR 3 or the phone TAAU runs, so that their accumulation
+    /// blends the fade; the stable pattern on every other frame.
+    case temporal = 1
+}
+
 public struct GPUWindowDiagnostics: Equatable, Sendable {
     public let logicalWidth: UInt32
     public let logicalHeight: UInt32
@@ -1716,6 +1725,35 @@ public final class GPUWindowProbe {
                 window,
                 BTBHGPUPresentMode(rawValue: numericCast(presentMode.rawValue)),
                 report
+            )
+        }
+    }
+
+    /// Sets the window's height fade pattern (since 0.35.0, `btbh_gpu_window_scene_set_height_fade_pattern`): it stays
+    /// for the window's scene presents until the next call; `.temporal` changes nothing without a temporal upscaler.
+    public func setHeightFadePattern(_ pattern: GPUHeightFadePattern) throws {
+        try setHeightFadePattern(rawValue: pattern.rawValue)
+    }
+
+    /// The call with any value (a value other than 0 and 1 is refused, the pattern kept).
+    func setHeightFadePattern(rawValue: UInt32) throws {
+        guard let window, !isShutdown else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "setHeightFadePattern",
+                stage: -1,
+                message: "GPU window probe is shut down"
+            )
+        }
+        var report = BTBHGPUSceneReport()
+        guard btbh_gpu_window_scene_set_height_fade_pattern(
+            window,
+            BTBHGPUSceneHeightFadePattern(rawValue: .init(truncatingIfNeeded: rawValue)),
+            &report
+        ) == BTBH_GPU_OK else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "setHeightFadePattern",
+                stage: -1,
+                message: GPUDeviceProbe.string(from: &report.message)
             )
         }
     }

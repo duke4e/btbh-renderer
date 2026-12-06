@@ -29,7 +29,20 @@
  *   both paths, each frame naming its file and its EQUAL pipelines in the lazy creation log.
  * - BTBH_GPU_SCENE_HEIGHT_FADE=0: the faded frames are the unflagged ones, to the byte. =temporal: without a temporal
  *   upscaler the stable frames, to the byte; under FSR 3 (window frames) the pattern turns: the frames differ from the
- *   stable ones (where two stable windows agree).
+ *   stable ones (where two stable windows agree). =stable and the window's TEMPORAL in a render into a target: the
+ *   stable frames, to the byte.
+ * - The window's pattern (0.35.0, btbh_gpu_window_scene_set_height_fade_pattern), both paths: two windows present the
+ *   same frames, the tower unflagged and faded, and each frame's render-size scene colour is matched against the C
+ *   copy's cut at the phase the window's count says (the stable pattern's to the pixel; the noise's but for a few
+ *   pixels a share within a ULP of their noise may put either side), and told apart from the stable pattern's and the
+ *   next turn's. A fresh window is stable; TEMPORAL under FSR 3 takes btbh_gpu_height_fade_temporal_phase of its count,
+ *   which moves once a present; LINEAR, FSR 1, two views (split co-op: FSR 1 runs), a render into a target, =stable
+ *   and =0 (nothing cut) leave the count where it was; one view through present_views takes the next turn; STABLE
+ *   with =temporal turns; the refused values (2, 0xffffffff, a NULL window) keep the pattern it had. Over the first 16
+ *   temporal frames each pixel is cut within 2 times of 16 s (11 to 14 of 16 at s 0.8, but where a frame's few odd
+ *   pixels moved it) and the region's share is s within 1/128. The phone TAAU turns it from a fresh window's first
+ *   frame too. A TEMPORAL window's prewarm makes what a STABLE one's makes, and its temporal frames make no pipeline
+ *   or shader.
  * - Negative controls (each shows the checks can fail): the prepassed faded batch's opaque pipelines at LESS_EQUAL
  *   instead of EQUAL (a test-only hook, btbh_gpu_scene_set_height_fade_test_compare) let the cut fragments of the tower
  *   drawn last through, which the checks count; with the fade switched off the cut set check counts every pixel the C
@@ -1325,16 +1338,29 @@ static void check_switches(SmokeWindow *smoke) {
         uint8_t *off = render_tower(smoke, setting, &tower, "switch-off");
         set_env("BTBH_GPU_SCENE_HEIGHT_FADE", "temporal");
         uint8_t *temporal = render_tower(smoke, setting, &tower, "switch-temporal");
+        set_env("BTBH_GPU_SCENE_HEIGHT_FADE", "stable");
+        uint8_t *forced_stable = render_tower(smoke, setting, &tower, "switch-forced-stable");
         set_env("BTBH_GPU_SCENE_HEIGHT_FADE", NULL);
+        /* (0.35.0: the window's TEMPORAL, in a render into a target, which no temporal upscaler runs on.) */
+        BTBHGPUSceneReport pattern_report;
+        assert(btbh_gpu_window_scene_set_height_fade_pattern(smoke->window,
+            BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL, &pattern_report) == BTBH_GPU_OK);
+        uint8_t *window_temporal = render_tower(smoke, setting, &tower, "switch-window-temporal");
+        assert(btbh_gpu_window_scene_set_height_fade_pattern(smoke->window,
+            BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE, &pattern_report) == BTBH_GPU_OK);
         const uint32_t off_count = differing(off, unflagged);
         const uint32_t temporal_count = differing(temporal, stable);
+        const uint32_t forced_count = differing(forced_stable, stable);
+        const uint32_t window_count = differing(window_temporal, stable);
         printf("  %s: BTBH_GPU_SCENE_HEIGHT_FADE=0 against the unflagged frame %u pixels differ; =temporal without a "
-            "temporal upscaler against the stable frame %u\n", path == 1u ? "prepass" : "_fade file", off_count,
-            temporal_count);
-        assert(off_count == 0u && temporal_count == 0u);
+            "temporal upscaler against the stable frame %u, =stable %u, the window's TEMPORAL %u\n",
+            path == 1u ? "prepass" : "_fade file", off_count, temporal_count, forced_count, window_count);
+        assert(off_count == 0u && temporal_count == 0u && forced_count == 0u && window_count == 0u);
         checks += 1;
         free(off);
         free(temporal);
+        free(forced_stable);
+        free(window_temporal);
     }
     /* RFC 0028: a prepassed faded batch under BTBH_GPU_SCENE_PREPASS=0 takes the _fade file and cuts the prepass path's
        pixels, to the byte. */
@@ -1676,6 +1702,435 @@ static void check_temporal(BTBHGPUDevice *device) {
         for (uint32_t which = 0u; which < 3u; ++which) {
             free(frames[which]);
         }
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------- the pattern */
+
+/* RFC 0028 phase 2 (0.35.0): the window's pattern (btbh_gpu_window_scene_set_height_fade_pattern). Two windows present
+   the same frames (so the same jitter, frame by frame): U the tower unflagged, T faded. After each frame the render-size
+   scene colour of both is read back; T's cut pixels (T against U where the face covers a pixel and its neighbours,
+   above H + B) are matched against the C copy's at the phase the window's count says (btbh_gpu_height_fade_temporal_phase
+   of the count on a temporal frame, else 0): the stable pattern to the pixel, the noise but for PATTERN_SLACK pixels
+   (the GPU may fuse the noise's multiplies and adds: a share within a ULP of a pixel's noise falls either side), and
+   each frame told apart from the stable pattern's (a temporal frame) and the next turn's (every frame). */
+
+typedef enum PatternCall {
+    PATTERN_PRESENT = 0,      /* btbh_gpu_window_scene_present_instances */
+    PATTERN_VIEWS_ONE = 1,    /* btbh_gpu_window_scene_present_views, one view */
+    PATTERN_VIEWS_TWO = 2,    /* present_views, two views split down the middle (split co-op) */
+    PATTERN_TARGET = 3        /* btbh_gpu_window_scene_render_to_target */
+} PatternCall;
+
+static void temporal_post(Scene *scene, uint8_t upscale_mode) {
+    scene->post.upscale_mode = upscale_mode;
+    scene->post.taau_flags = 0u;
+    scene->post.temporal_camera_near = CAMERA_NEAR;
+    scene->post.temporal_camera_far = CAMERA_FAR;
+    scene->post.temporal_vertical_fov = (float)CAMERA_FOV;
+    scene->post.temporal_frame_seconds = 1.0f / 60.0f;
+    scene->post.temporal_meters_per_unit = 1.0f;
+    scene->post.temporal_reactive_scale = 0.3f;
+}
+
+/* One frame by `call`; returns the upscale mode it ran, and (but for a render into a target, whose runtime is its own)
+   the render-size scene colour, 8 bytes a texel, in *colour. */
+static uint8_t pattern_frame(SmokeWindow *smoke, const Scene *scene, PatternCall call, uint8_t **colour) {
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUResult result;
+    *colour = NULL;
+    if (call == PATTERN_TARGET) {
+        result = render_with(smoke, &shaders, scene, &report);
+        assert(result == BTBH_GPU_OK);
+        return report.upscale_mode;
+    }
+    if (call == PATTERN_PRESENT) {
+        result = btbh_gpu_window_scene_present_instances(smoke->window,
+            shaders.paths[0], shaders.paths[1], shaders.paths[2], shaders.paths[3], shaders.paths[4],
+            shaders.paths[5], shaders.paths[6], shaders.paths[7], shaders.paths[8], shaders.paths[9],
+            shaders.paths[10], SMOKE_SHADER_FORMAT, SIZE, SIZE, scene->camera.view_projection, scene->camera.right,
+            scene->camera.up, scene->camera.position, &scene->lighting, &scene->post, &scene->instances[0][0],
+            scene->instance_count, scene->instance_count, scene->batches, scene->batch_count, 20u, 30u, 60u, 255u,
+            &report);
+    } else {
+        const uint32_t view_count = call == PATTERN_VIEWS_TWO ? 2u : 1u;
+        BTBHGPUSceneView views[2];
+        memset(views, 0, sizeof(views));
+        for (uint32_t index = 0u; index < view_count; ++index) {
+            memcpy(views[index].view_projection, scene->camera.view_projection, sizeof(views[index].view_projection));
+            memcpy(views[index].right, scene->camera.right, sizeof(views[index].right));
+            memcpy(views[index].up, scene->camera.up, sizeof(views[index].up));
+            memcpy(views[index].position, scene->camera.position, sizeof(views[index].position));
+            if (view_count == 2u) {
+                const float right_half[3] = { 1.0f, 0.0f, -0.5f * (float)SIZE };
+                const float left_half[3] = { -1.0f, 0.0f, 0.5f * (float)SIZE };
+                memcpy(views[index].clip, index == 0u ? right_half : left_half, sizeof(views[index].clip));
+            }
+        }
+        BTBHGPUSceneViewReport view_reports[2];
+        result = btbh_gpu_window_scene_present_views(smoke->window,
+            shaders.paths[0], shaders.paths[1], shaders.paths[2], shaders.paths[3], shaders.paths[4],
+            shaders.paths[5], shaders.paths[6], shaders.paths[7], shaders.paths[8], shaders.paths[9],
+            shaders.paths[10], SMOKE_SHADER_FORMAT, SIZE, SIZE, views, view_count, &scene->lighting, &scene->post,
+            &scene->instances[0][0], scene->instance_count, scene->instance_count, scene->batches, NULL, NULL,
+            scene->batch_count, 20u, 30u, 60u, 255u, view_reports, &report);
+    }
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "pattern frame: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    /* (The frame is pending until it is shown or copied: copied and read back, as present_frames does, before the
+       scene colour is read.) */
+    BTBHGPUTextureReport copied;
+    memset(&copied, 0, sizeof(copied));
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+    free(read_texture(smoke->window, smoke->frame));
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUTexture *texture = btbh_gpu_window_scene_color_texture(smoke->window, &format);
+    assert(texture != NULL && SDL_GPUTextureFormatTexelBlockSize(format) == 8u);
+    *colour = read_raw(smoke->window, texture, SIZE, SIZE, 8u);
+    return report.upscale_mode;
+}
+
+/* The pixels well inside the face (the jitter moves it by under a pixel) above H + B, where s is F (1 - A). */
+static bool pattern_pixel(const Face *face, uint32_t px, uint32_t py) {
+    if (px == 0u || py == 0u || px + 1u >= SIZE || py + 1u >= SIZE) {
+        return false;
+    }
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const uint32_t index = (uint32_t)((int)py + dy) * SIZE + (uint32_t)((int)px + dx);
+            if (face->kind[index] != PIXEL_INSIDE || face->y[index] < FADE_H + FADE_B + 0.1f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+#define PATTERN_NONE (-1)     /* nothing cut (=0) */
+#define PATTERN_SLACK 8u      /* the noise's pixels the GPU may put on the other side of the share */
+
+static bool pattern_cuts[TEXELS];
+
+/* T's cut pixels against U into pattern_cuts; returns how many pattern_pixel holds at; counts[index] += 1 at each. */
+static uint32_t pattern_read(const Face *face, const uint8_t *unflagged, const uint8_t *faded, uint32_t *counts) {
+    uint32_t cut_count = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        pattern_cuts[index] = memcmp(&unflagged[(size_t)index * 8u], &faded[(size_t)index * 8u], 8u) != 0;
+        if (pattern_cuts[index] && pattern_pixel(face, index % SIZE, index / SIZE)) {
+            cut_count += 1u;
+            if (counts != NULL) {
+                counts[index] += 1u;
+            }
+        }
+    }
+    return cut_count;
+}
+
+/* How many of pattern_pixel's pixels pattern_cuts has otherwise than the C copy at `phase`. */
+static uint32_t pattern_off(const Face *face, uint32_t phase) {
+    uint32_t off = 0u;
+    for (uint32_t py = 0u; py < SIZE; ++py) {
+        for (uint32_t px = 0u; px < SIZE; ++px) {
+            if (pattern_pixel(face, px, py) &&
+                pattern_cuts[py * SIZE + px] != btbh_gpu_height_fade_cut(px, py, 100.0f, FADE_H, 1.0f, FADE_B, FADE_A,
+                    phase)) {
+                off += 1u;
+            }
+        }
+    }
+    return off;
+}
+
+/* A frame's checks: nothing cut where `expected` is PATTERN_NONE; else the C copy's cut at `expected` (0 exactly, the
+   noise within PATTERN_SLACK), apart from the stable pattern's on a temporal frame and from the turn `next` on every
+   frame. Returns the pixels off `expected`. */
+static uint32_t pattern_expect(const Face *face, uint32_t cut, int expected, uint32_t next, const char *what) {
+    if (expected == PATTERN_NONE) {
+        printf("  %s: nothing cut (expected nothing)\n", what);
+        assert(cut == 0u);
+        return 0u;
+    }
+    const uint32_t off = pattern_off(face, (uint32_t)expected);
+    const uint32_t off_stable = expected == 0 ? off : pattern_off(face, 0u);
+    const uint32_t off_next = pattern_off(face, next);
+    printf("  %s: %u pixels cut, %u off phase %d's (expected), %u off the stable pattern's, %u off the next turn's "
+        "(%u)\n", what, cut, off, expected, off_stable, off_next, next);
+    assert(cut > 2000u && off_next > 100u);
+    if (expected == 0) {
+        assert(off == 0u);
+    } else {
+        assert(off <= PATTERN_SLACK && off_stable > 100u);
+    }
+    return off;
+}
+
+typedef enum PatternSet {
+    SET_KEEP = 0,
+    SET_STABLE = 1,
+    SET_TEMPORAL = 2,
+    SET_REFUSED_2 = 3,
+    SET_REFUSED_MAX = 4
+} PatternSet;
+
+typedef struct PatternStep {
+    const char *what;
+    PatternCall call;
+    uint8_t upscale_mode;
+    const char *env;          /* BTBH_GPU_SCENE_HEIGHT_FADE for the step's frames */
+    PatternSet set;           /* T's call before the step's frames */
+    uint32_t frames;
+} PatternStep;
+
+/* The window's sequence: each step's expectations follow from the window's pattern, the override, whether a temporal
+   upscaler runs (FSR 3 on a frame of one view) and the count, which moves only on a temporal frame. */
+static const PatternStep pattern_steps[] = {
+    { "TEMPORAL, FSR 3", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_TEMPORAL, 5u },
+    { "TEMPORAL, LINEAR", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_LINEAR, NULL, SET_KEEP, 2u },
+    { "TEMPORAL, FSR 1", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR1, NULL, SET_KEEP, 1u },
+    { "TEMPORAL, FSR 3 again", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_KEEP, 1u },
+    { "TEMPORAL, two views (FSR 3 asked)", PATTERN_VIEWS_TWO, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_KEEP, 2u },
+    { "TEMPORAL, one view (present_views)", PATTERN_VIEWS_ONE, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_KEEP, 1u },
+    { "TEMPORAL, a render into a target", PATTERN_TARGET, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_KEEP, 1u },
+    { "TEMPORAL, FSR 3 after the target", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_KEEP, 1u },
+    { "TEMPORAL under =stable", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, "stable", SET_KEEP, 1u },
+    { "TEMPORAL under =0", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, "0", SET_KEEP, 1u },
+    { "a refused 2 (TEMPORAL kept)", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_REFUSED_2, 1u },
+    { "STABLE, FSR 3", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_STABLE, 1u },
+    { "a refused 0xffffffff (STABLE kept)", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_REFUSED_MAX, 1u },
+    { "STABLE under =temporal", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, "temporal", SET_KEEP, 2u },
+    { "TEMPORAL again, FSR 3", PATTERN_PRESENT, BTBH_GPU_SCENE_UPSCALE_FSR3, NULL, SET_TEMPORAL, 7u },
+};
+
+static void pattern_set(BTBHGPUWindow *window, PatternSet set, bool *temporal) {
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    if (set == SET_STABLE || set == SET_TEMPORAL) {
+        assert(btbh_gpu_window_scene_set_height_fade_pattern(window, set == SET_TEMPORAL
+            ? BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL : BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE, &report) ==
+            BTBH_GPU_OK);
+        assert(report.result == BTBH_GPU_OK && report.message[0] == '\0');
+        *temporal = set == SET_TEMPORAL;
+    } else if (set == SET_REFUSED_2 || set == SET_REFUSED_MAX) {
+        const uint32_t value = set == SET_REFUSED_2 ? 2u : 0xffffffffu;
+        assert(btbh_gpu_window_scene_set_height_fade_pattern(window, (BTBHGPUSceneHeightFadePattern)value, &report) ==
+            BTBH_GPU_INVALID_ARGUMENT);
+        assert(report.result == BTBH_GPU_INVALID_ARGUMENT &&
+            strstr(report.message, "neither STABLE (0) nor TEMPORAL (1)") != NULL);
+        /* (report may be NULL.) */
+        assert(btbh_gpu_window_scene_set_height_fade_pattern(window, (BTBHGPUSceneHeightFadePattern)value, NULL) ==
+            BTBH_GPU_INVALID_ARGUMENT);
+    }
+}
+
+static void check_pattern(BTBHGPUDevice *device) {
+    puts("the window's pattern (btbh_gpu_window_scene_set_height_fade_pattern):");
+    const Setting *setting = &settings[0];
+    static Face face;
+    const Camera camera = main_camera();
+    face_of(&camera, 0.0f, &face);
+    {
+        /* A NULL window is refused. */
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        assert(btbh_gpu_window_scene_set_height_fade_pattern(NULL, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL,
+            &report) == BTBH_GPU_INVALID_ARGUMENT);
+        assert(report.result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "the window is NULL") != NULL);
+        assert(btbh_gpu_window_scene_set_height_fade_pattern(NULL, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE, NULL) ==
+            BTBH_GPU_INVALID_ARGUMENT);
+    }
+    static uint32_t counts[TEXELS];
+    for (uint32_t path = 0u; path < 2u; ++path) {
+        static Scene unflagged_scene;
+        static Scene faded_scene;
+        SmokeWindow u = open_window(device);
+        SmokeWindow t = open_window(device);
+        Tower tower = tower_default();
+        build(&unflagged_scene, &u, setting, &tower);
+        tower.faded = true;
+        tower.prepass = path == 1u;
+        build(&faded_scene, &t, setting, &tower);
+        memset(counts, 0, sizeof(counts));
+        bool temporal = false;
+        uint32_t count = 0u;
+        uint32_t averaged = 0u;
+        uint32_t averaged_off = 0u;
+        uint32_t frames = 0u;
+        for (size_t step_index = 0u; step_index < sizeof(pattern_steps) / sizeof(pattern_steps[0]); ++step_index) {
+            const PatternStep *step = &pattern_steps[step_index];
+            pattern_set(t.window, step->set, &temporal);
+            temporal_post(&unflagged_scene, step->upscale_mode);
+            temporal_post(&faded_scene, step->upscale_mode);
+            for (uint32_t frame = 0u; frame < step->frames; ++frame) {
+                set_env("BTBH_GPU_SCENE_HEIGHT_FADE", step->env);
+                uint8_t *u_colour = NULL;
+                uint8_t *t_colour = NULL;
+                const uint8_t u_mode = pattern_frame(&u, &unflagged_scene, step->call, &u_colour);
+                const uint8_t t_mode = pattern_frame(&t, &faded_scene, step->call, &t_colour);
+                set_env("BTBH_GPU_SCENE_HEIGHT_FADE", NULL);
+                assert(u_mode == t_mode);
+                frames += 1u;
+                const bool upscaler = step->call != PATTERN_TARGET && t_mode == BTBH_GPU_SCENE_UPSCALE_FSR3;
+                bool turned = temporal;
+                if (step->env != NULL && strcmp(step->env, "temporal") == 0) {
+                    turned = true;
+                } else if (step->env != NULL && strcmp(step->env, "stable") == 0) {
+                    turned = false;
+                }
+                const bool switched_off = step->env != NULL && strcmp(step->env, "0") == 0;
+                int expected = switched_off ? PATTERN_NONE : 0;
+                if (!switched_off && turned && upscaler) {
+                    expected = (int)btbh_gpu_height_fade_temporal_phase(count);
+                    count += 1u;
+                }
+                char what[256];
+                (void)snprintf(what, sizeof(what), "%s%s, frame %u, upscale mode %u", path == 1u ? "prepass, " : "",
+                    step->what, frames, (unsigned)t_mode);
+                if (step->call == PATTERN_TARGET) {
+                    printf("  %s: (a render into a target: not read)\n", what);
+                    continue;
+                }
+                const bool average = !switched_off && turned && upscaler && averaged < 16u;
+                const uint32_t cut = pattern_read(&face, u_colour, t_colour, average ? counts : NULL);
+                const uint32_t off = pattern_expect(&face, cut, expected, btbh_gpu_height_fade_temporal_phase(count),
+                    what);
+                averaged += average ? 1u : 0u;
+                averaged_off += average ? off : 0u;
+                if (step->call == PATTERN_VIEWS_TWO) {
+                    /* Two views never run FSR 3 (FSR 1 in its place). */
+                    assert(t_mode == BTBH_GPU_SCENE_UPSCALE_FSR1);
+                }
+                free(u_colour);
+                free(t_colour);
+            }
+        }
+        /* Over the first 16 temporal frames (turns 0..15) every pixel was cut within 2 times of 16 s (s = F (1 - A) =
+           0.8: 11 to 14 times), but where one of those frames' few odd pixels moved it; the region's share is s. */
+        uint32_t pixels = 0u;
+        uint32_t outside = 0u;
+        uint64_t total = 0u;
+        const double share = (double)(1.0f - FADE_A);
+        for (uint32_t index = 0u; index < TEXELS; ++index) {
+            if (pattern_pixel(&face, index % SIZE, index / SIZE)) {
+                pixels += 1u;
+                total += counts[index];
+                outside += fabs((double)counts[index] - 16.0 * share) < 2.0 ? 0u : 1u;
+            }
+        }
+        const double mean = (double)total / (16.0 * (double)pixels);
+        printf("  %sover the first 16 temporal frames: %u pixels, %u cut further than 2 times from 16 s (those frames "
+            "had %u odd pixels); the mean share %.4f against s %.4f (within 1/128)\n", path == 1u ? "prepass, " : "",
+            pixels, outside, averaged_off, mean, share);
+        assert(averaged == 16u && count == 18u && pixels > 2000u && outside <= averaged_off);
+        assert(fabs(mean - share) <= 1.0 / 128.0);
+        checks += 1;
+        close_window(&t);
+        close_window(&u);
+    }
+}
+
+/* The phone TAAU turns the pattern as FSR 3 does (a fresh window: turns 0, 1, 2, 3 from its first frame), where it runs
+   (no TAAU shader on Metal: skipped). */
+static void check_pattern_taau(BTBHGPUDevice *device) {
+    puts("the window's pattern under the phone TAAU:");
+    static Face face;
+    const Camera camera = main_camera();
+    face_of(&camera, 0.0f, &face);
+    static Scene unflagged_scene;
+    static Scene faded_scene;
+    SmokeWindow u = open_window(device);
+    SmokeWindow t = open_window(device);
+    Tower tower = tower_default();
+    build(&unflagged_scene, &u, &settings[0], &tower);
+    tower.faded = true;
+    build(&faded_scene, &t, &settings[0], &tower);
+    temporal_post(&unflagged_scene, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE);
+    temporal_post(&faded_scene, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE);
+    BTBHGPUSceneReport report;
+    assert(btbh_gpu_window_scene_set_height_fade_pattern(t.window, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL,
+        &report) == BTBH_GPU_OK);
+    for (uint32_t frame = 0u; frame < 4u; ++frame) {
+        uint8_t *u_colour = NULL;
+        uint8_t *t_colour = NULL;
+        const uint8_t u_mode = pattern_frame(&u, &unflagged_scene, PATTERN_PRESENT, &u_colour);
+        const uint8_t t_mode = pattern_frame(&t, &faded_scene, PATTERN_PRESENT, &t_colour);
+        assert(u_mode == t_mode);
+        if (t_mode != BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) {
+            printf("  (the TAAU didn't run: upscale mode %u; skipped)\n", (unsigned)t_mode);
+            free(u_colour);
+            free(t_colour);
+            break;
+        }
+        char what[64];
+        (void)snprintf(what, sizeof(what), "frame %u", frame);
+        const uint32_t cut = pattern_read(&face, u_colour, t_colour, NULL);
+        (void)pattern_expect(&face, cut, (int)btbh_gpu_height_fade_temporal_phase(frame),
+            btbh_gpu_height_fade_temporal_phase(frame + 1u), what);
+        if (frame == 3u) {
+            checks += 1;
+        }
+        free(u_colour);
+        free(t_colour);
+    }
+    close_window(&t);
+    close_window(&u);
+}
+
+static void build_templates(Scene *scene, const SmokeWindow *smoke, const Setting *setting, bool faded);
+
+/* The temporal pattern needs nothing a prewarm doesn't make: a TEMPORAL window's prewarm (FSR 3, the faded tower
+   through both paths) makes what a STABLE window's makes, and its temporal frames then make no pipeline and no shader
+   (the lazy creation log, what BTBH_GPU_LOG_LAZY_CREATION=1 prints, names none). */
+static void check_pattern_prewarm(BTBHGPUDevice *device) {
+    puts("the window's pattern and the prewarm:");
+    uint64_t made[2] = { 0u, 0u };
+    for (uint32_t which = 0u; which < 2u; ++which) {
+        SmokeWindow smoke = open_window(device);
+        static Scene scene;
+        build_templates(&scene, &smoke, &settings[0], true);
+        temporal_post(&scene, BTBH_GPU_SCENE_UPSCALE_FSR3);
+        BTBHGPUSceneReport report;
+        if (which == 1u) {
+            assert(btbh_gpu_window_scene_set_height_fade_pattern(smoke.window,
+                BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL, &report) == BTBH_GPU_OK);
+        }
+        const BTBHGPUCreationStats before = creation_stats();
+        memset(&report, 0, sizeof(report));
+        const BTBHGPUResult result = btbh_gpu_window_scene_prewarm(smoke.window, shaders.paths[0], shaders.paths[1],
+            shaders.paths[2], shaders.paths[3], shaders.paths[4], shaders.paths[5], shaders.paths[6],
+            shaders.paths[7], shaders.paths[8], shaders.paths[9], shaders.paths[10], SMOKE_SHADER_FORMAT, SIZE, SIZE,
+            &scene.lighting, &scene.post, scene.batches, scene.batch_count, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "prewarm: %s\n", report.message);
+        }
+        assert(result == BTBH_GPU_OK && report.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR3);
+        const BTBHGPUCreationStats prewarmed = creation_stats();
+        made[which] = prewarmed.graphics_pipelines - before.graphics_pipelines;
+        if (which == 1u) {
+            btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 1u);
+            for (uint32_t frame = 0u; frame < 6u; ++frame) {
+                uint8_t *colour = NULL;
+                assert(pattern_frame(&smoke, &scene, PATTERN_PRESENT, &colour) == BTBH_GPU_SCENE_UPSCALE_FSR3);
+                free(colour);
+            }
+            static LazyLog log;
+            read_lazy(smoke.window, &log);
+            uint32_t pipelines = 0u;
+            uint32_t shader_files = 0u;
+            for (uint32_t index = 0u; index < log.count; ++index) {
+                pipelines += log.entries[index].kind == BTBH_GPU_LAZY_CREATION_GRAPHICS_PIPELINE ? 1u : 0u;
+                shader_files += log.entries[index].kind == BTBH_GPU_LAZY_CREATION_SHADER ? 1u : 0u;
+            }
+            printf("  the STABLE window's prewarm made %llu pipelines, the TEMPORAL one's %llu; its 6 temporal frames "
+                "then: %u lazy entries, %u pipelines, %u shaders\n", (unsigned long long)made[0],
+                (unsigned long long)made[1], log.count, pipelines, shader_files);
+            assert(made[0] == made[1] && made[0] > 0u && pipelines == 0u && shader_files == 0u);
+            expect_nothing_made(&prewarmed, "the TEMPORAL window's frames after its prewarm");
+            btbh_gpu_window_set_lazy_creation_log_enabled(smoke.window, 0u);
+        }
+        close_window(&smoke);
     }
 }
 
@@ -2313,6 +2768,9 @@ int main(void) {
     check_settings(device);
     check_controls(device);
     check_temporal(device);
+    check_pattern(device);
+    check_pattern_taau(device);
+    check_pattern_prewarm(device);
     check_jitter(device);
     check_views(device);
     check_prewarm(device);

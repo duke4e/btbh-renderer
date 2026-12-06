@@ -6,6 +6,171 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.35.0: a temporal height fade pattern (RFC 0028, phase 2)
+
+On `feature/0.35.0-fade-temporal` (from the 0.34.0 candidate `311aa38f7`), asked for by Be The Bullet Hell v2 through
+the coordinator: under a temporal upscaler the faded top of a building should read as a soft see-through, not a screen
+door. v2's look test of 0.34.0's `BTBH_GPU_SCENE_HEIGHT_FADE=temporal` (the 4 x 4 turned through its 16 places: soft at
+rest, crawling and flipping in motion) asked for the setting with interleaved gradient noise, and the coordinator
+decided: the noise, unless the renderer's numbers show it clearly worse in motion. They don't (Decisions). Additive
+and opt-in: one window setter, one enum, one `HAS_` macro and the Swift layer's mirror. The 16 fade shaders change (the
+noise, in a branch the stable pattern never takes); the other 138 are the base build's to the byte. A window that never
+calls the setter (CHIMERA, Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) draws the base build's frames to
+the byte. Design, measures and decisions: [RFC 0028 phase 2](docs/rfc/0028-phase2.md).
+
+#### Added
+
+- **`btbh_gpu_window_scene_set_height_fade_pattern(window, pattern, report)`** with
+  **`BTBHGPUSceneHeightFadePattern`**: `STABLE` (0, the default: RFC 0028's 4 x 4 ordered pattern, still) or `TEMPORAL`
+  (1). A window setting, kept until the next call, made on the thread that presents, between presents.
+  `BTBH_GPU_INVALID_ARGUMENT`, the pattern kept, for a NULL window or a value other than 0 and 1 (compared as
+  `uint32_t`, so a binding's out-of-range value is refused, not undefined). `report` may be NULL; otherwise only its
+  result and message are written.
+- **What TEMPORAL draws:** on a frame where FSR 3 or the phone TAAU runs (a window's frame of one view over the whole
+  drawable), a faded pixel is cut where s exceeds its interleaved gradient noise (Jimenez 2014, at the render pixel),
+  the noise turned by the golden ratio's fraction each such frame: each pixel is cut within 2 times of 16 s in any 16
+  frames, and any region a share s. Every other frame (FSR 1, Lanczos, LINEAR, SMAA or FXAA alone, two views, a render
+  into a target) draws the stable pattern and leaves the turn where it is: without a temporal upscaler TEMPORAL is a
+  no-op and never flickers at the frame rate. One count a window, moved once a present that runs a temporal upscaler;
+  a prewarm moves nothing and makes what a STABLE window's makes.
+- **`BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL`.**
+- **`BTBH_GPU_SCENE_HEIGHT_FADE=stable`** forces STABLE whatever the window's setting, for an A/B (`=temporal` forces
+  TEMPORAL, `=0` ignores the bit, as before).
+- **The Swift layer:** `GPUHeightFadePattern` (`.stable`, `.temporal`) and `GPUWindowProbe.setHeightFadePattern(_:)`,
+  which throws the renderer's words.
+
+#### Changed
+
+- **`BTBH_GPU_SCENE_HEIGHT_FADE=temporal` draws the noise** (since 0.31.0 it turned the 4 x 4 through its 16 places in
+  raster order, the look test v2 ran).
+- **The fade shaders' phase word** (the prepass's fade block z, the `_fade` files' `lamp_controls.z`): 0 the stable
+  pattern, as before; 16 + q the noise turned by q / 65536; 1..15 (the moved 4 x 4) are no longer sent.
+- **The 16 fade shaders** (`production_height_fade.hlsli`: the prepass's depth-only shader and the 15 `_fade` variants)
+  gain the noise's branch on the phase, uniform over a draw. Still 154 shaders; no new uniform, pipeline or file.
+
+#### Identity
+
+- **Shaders:** 433 of the 465 outputs are the base build's (`311aa38f7`, `btbh-wt-0350-fadetemporal-base`) byte for
+  byte; the other 32 are the 16 fade files' SPIR-V and MSL.
+- **A window without the call:** the base build's identity captures and this branch's match to the byte: the scene
+  smokes in four modes (plain, shared, no runs, verify: 421 pictures each), the views in two (421 each), the height fade
+  smoke's 172 pictures in common (this branch's smoke writes 2 more) and the TAAU smoke's 20: 0 differ. The comparison
+  tool's stable frames: 16 of 16 the same.
+- **STABLE set, or TEMPORAL under `=stable`, or TEMPORAL without a temporal upscaler:** the stable pattern to the pixel
+  (the smoke, both paths).
+
+#### The pattern, measured
+
+The comparison tool (three towers faded at s 0.25, 0.5 and 0.75, 768 x 432 output, read back) against the expected
+blend `(1 - s) U + s Bh`, with v2's measures (the 4-pixel pattern's share of a faded window's spectral power, the
+frame-to-frame flicker) and the frame's error; the tool, scripts and sheets are in the renderer sessions' notes
+folder, the tables in the RFC:
+- **In motion** (pans of 1.4 and 3 render pixels a frame along x, y and the diagonal), FSR 3 at 1x (v2's 1600 x 900):
+  the noise leaves 0.2 % of a faded window's power at the 4-pixel pattern (the expected blend's own 0.2-0.3 %) against
+  6.7 % for the turned 4 x 4 (in its balanced order, better than 0.34.0's raster order) and 15.3 % for the stable
+  pattern: v2's crawl is gone. The price is grain: the fade's own frame-to-frame flicker is 8 % above the turned
+  4 x 4's on average (37 % below to 47 % above by direction and speed; 1.4 pixels a frame vertically is the worst), the
+  frame error 12 % above. At 1.5x (v2 at 4K) the noise is 3 % below the 4 x 4 on flicker and 5 % on error; under the
+  TAAU equal and 5 % below.
+- **At rest:** the frame error falls against the stable pattern's by 67 % under FSR 3 at 1x, 53 % at 1.5x and 44 %
+  under the TAAU; the leftover flicker is the turned 4 x 4's (2.4 levels against 2.2 at 1x).
+
+#### Cost
+
+About a dozen ALU a faded fragment on a temporal frame (a branch uniform over the draw); nothing on any other frame.
+Not timed (v2 measured no GPU change for 0.34.0's turned 4 x 4, and the noise is the same kind of work on the same
+fragments). On the CPU a double multiply and a floor a present. No memory, pipeline or shader new: a TEMPORAL window's
+prewarm makes the STABLE one's 33 pipelines in the smoke, and its temporal frames make none.
+
+#### Checks
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 91/91** (no new target: the new checks are in the height fade test and smoke), **154 shaders** with
+  SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`.
+- **`swift build`** complete; **`swift test` with the GPU tests** (`BTBH_ENABLE_GPU_TESTS=1`, linked against this
+  build's libraries): 312 tests, 0 failures, 2 skipped (the interactive file dialog; no high-density display), the new
+  `testHeightFadePatternsMatchTheCEnum` and `testHeightFadePatternIsSetAndUnknownValuesAreRefused` among them (a hidden
+  window takes both patterns and refuses 2, 255 and `UInt32.max` with the message; a NULL window and a shut-down probe
+  refused).
+- **`btbh_gpu_height_fade_test`:** the phases (frame 0 the noise unturned, each frame a golden-ratio turn to the
+  65536th, all in 16..65551); the noise in [0, 1) and even over a 64 x 64 region (16 bins, each a sixteenth within
+  1/512) near the origin, mid-target and at a 4K target's far corner; every pixel cut within 2 times of 16 s in any 16
+  frames in a row and within 1.5 of 8 s in any 8, s in 64ths, the windows starting anywhere up to the count's last 16;
+  the region's share over 16 frames within 1/512 of s. The order test: the enum's values and the macro.
+- **`btbh_gpu_height_fade_smoke`,** both paths (the `_fade` file and the prepass): two windows present the same frames,
+  the tower unflagged and faded, and each frame's scene colour is matched against the C copy at the phase the window's
+  count says and told apart from the stable pattern's and the next turn's (about 1,900 and 2,400 pixels off them). A
+  fresh TEMPORAL window under FSR 3 takes turns 0 to 4; LINEAR and FSR 1 frames draw the stable pattern to the pixel
+  and leave the count; FSR 3 again takes the next turn; two views (FSR 1 runs) the stable pattern, the count waiting;
+  one view through `present_views` the next turn; a render into a target leaves it; `=stable` the stable pattern and
+  `=0` nothing cut, the count waiting; a refused 2 keeps TEMPORAL, a refused `0xffffffff` STABLE; STABLE under
+  `=temporal` turns. The noise frames matched the C copy but for 0 or 1 pixel (the GPU may fuse a multiply and an add;
+  the check allows 8). Over the first 16 temporal frames no pixel of the faded region (6,092) was
+  cut further than 2 times from 16 s, and the region's share was 0.8001 against s 0.8. The phone TAAU turns it from a
+  fresh window's first frame. In renders into a target the window's TEMPORAL and `=stable` draw the stable frames to
+  the byte; a TEMPORAL window's prewarm makes the STABLE one's 33 pipelines, and its temporal frames make no pipeline
+  or shader.
+
+#### Decisions (the renderer's, recorded in the RFC)
+
+- **TEMPORAL is the noise turned by the golden ratio** (v2's ask; the coordinator's rule, "unless clearly worse in
+  motion": a regular crawling pattern traded for an irregular grain of about the same flicker). The golden turn and
+  Jimenez's 5.588238-pixel offset are one family (an offset turns the noise) and measured within a few percent; the
+  golden turn is the best-spread step and exact on the host. The balanced 4 x 4 (the pick before v2's verdict) stays
+  recorded in the RFC, not built.
+- **A window setting, not a batch bit;** one count a window, moved once a present that runs a temporal upscaler (not
+  per view); TEMPORAL stable without one; the count never reset; `=stable` added and `=temporal` kept as overrides;
+  the turn in the phase word (16 + 65536ths), so no uniform, block or pipeline changes.
+
+#### ADOPT (Be The Bullet Hell v2)
+
+1. **The bindings** (`btbh-gpu-sys`): nothing to add. The allowlists' patterns (`build.rs` 236-238 at BTBH
+   `4714dc13a`: `btbh_gpu_.*`, `BTBHGPU.*`, `BTBH_GPU_.*`) bring `BTBHGPUSceneHeightFadePattern`,
+   `btbh_gpu_window_scene_set_height_fade_pattern` and `BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL`. bindgen prefixes a
+   named enum's constants with its type, so the values are
+   `ffi::BTBHGPUSceneHeightFadePattern_BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL` and
+   `ffi::BTBHGPUSceneHeightFadePattern_BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE`, of the parameter's type
+   `ffi::BTBHGPUSceneHeightFadePattern`: pass them as they are.
+2. **A `Gpu` method** (`v2-platform/src/gpu.rs`, in the style of `set_volume_lights`, 4316-4333):
+   `pub fn set_height_fade_pattern(&self, temporal: bool) -> Result<(), String>`, calling
+   `ffi::btbh_gpu_window_scene_set_height_fade_pattern(self.window, ffi::BTBHGPUSceneHeightFadePattern_BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL, &mut report)`
+   (`_STABLE` for false) with a `ffi::BTBHGPUSceneReport::default()`, and on a result other than
+   `ffi::BTBHGPUResult_BTBH_GPU_OK` giving back `format!("set_height_fade_pattern: {}", message(&report.message))`.
+3. **Where to call it: once, with TEMPORAL, in `Gpu::open`** right after `btbh_gpu_window_claim` succeeds (2330), on
+   the thread that will present. That is all it needs: the setting stays for the window's life, changes only faded
+   batches, and only on frames FSR 3 or the phone TAAU runs on, so neither the "Above kaiju" option nor the upscaler
+   setting needs a call when it changes. If v2 wants the choice in Options (or per occlusion mode), call it again on
+   that change, between presents on the presenting thread (`present.rs` beside `set_height_fade_warm`, 119-120, is the
+   place); never per frame.
+4. **It is a no-op without a temporal upscaler:** with FSR 1, Lanczos, LINEAR, SMAA or FXAA, in split co-op (two views
+   run FSR 1 in FSR 3's place) and in renders into a target, TEMPORAL draws the stable pattern and the turn waits: no
+   host check, no flicker at the frame rate, the same frames as now. The prewarm is unchanged
+   (no new pipeline; `set_height_fade_warm` as before).
+5. **A/B:** `BTBH_GPU_SCENE_HEIGHT_FADE=stable` and `=temporal` force the pattern over the setting, `=0` ignores the
+   bit (read once a present).
+6. **Check:** the look test again, in motion above all (the 1.4 and 2.3-3.0 pixel-a-frame pans under FSR 3 at
+   1600 x 900, Ghost and Above): the 4-pixel pattern's energy in the moving faded region should fall to the no-fade
+   level (it rose 3-35 % short of that with 0.34.0's `=temporal`), with the flicker there about that run's; watch slow
+   vertical pans (about 1.24 render pixels a frame is the noise's worst speed). At 4K, FSR 3 at 1.5x. The TAAU half on
+   the Mac.
+
+#### Known
+
+- **The grain in motion at 1x:** its flicker is 8 % above the turned 4 x 4's on average and up to 47 % above at some
+  speeds (any constant turn has speeds where the frames line up in the world; RFC, "Why the noise has bad speeds"). A
+  turn that cancels the history's motion is in the RFC's "Not in this phase". Going back to the balanced 4 x 4 is a
+  small change if v2's eye prefers it (the 4 x 4's order is the host's; no shader change): its code, tests and smoke
+  are kept as a patch in the renderer sessions' notes folder (`renderer-0.35.0-fade-temporal-t4b.patch`).
+- **No timed GPU cost** of the noise.
+- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+
+#### For the Mac (only it can check)
+
+- **`btbh_gpu_height_fade_smoke` and `btbh_gpu_height_fade_test` on Metal** (`check.sh` runs them): the noise against
+  the C copy within the smoke's slack of 8 pixels (Metal's float contraction may differ).
+- **The Swift layer on macOS** (`swift build`, and the two new tests with the GPU tests).
+- **The phone TAAU** look test in motion (v2's queued half).
+
 ### 0.34.0: the lean surface detail baked when the host says (RFC 0031, phase 1)
 
 On `feature/0.34.0-detail-bake` (from `release/0.33.0` at `1a8a2098a` and RFC 0031's draft, `525f607fa`), asked for by

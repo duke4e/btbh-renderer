@@ -54,6 +54,56 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertEqual(BTBHGPUWindowDescriptor().present_mode, 0)
     }
 
+    /// RFC 0028 phase 2 (0.35.0): the Swift patterns are the C enum's values, and the macro says the call exists.
+    func testHeightFadePatternsMatchTheCEnum() {
+        let expected: [(GPUHeightFadePattern, BTBHGPUSceneHeightFadePattern)] = [
+            (.stable, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE),
+            (.temporal, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL),
+        ]
+        XCTAssertEqual(expected.count, GPUHeightFadePattern.allCases.count)
+        for (pattern, native) in expected {
+            XCTAssertEqual(Int(pattern.rawValue), Int(native.rawValue))
+        }
+        XCTAssertEqual(BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL, 1)
+    }
+
+    /// RFC 0028 phase 2 (0.35.0): a window takes either pattern; a value other than 0 and 1, a NULL window and a shut
+    /// down probe are refused with a message.
+    func testHeightFadePatternIsSetAndUnknownValuesAreRefused() throws {
+        let probe = try GPUWindowProbe(
+            request: .platformDefault,
+            title: "BTBH height fade pattern",
+            width: 64,
+            height: 64,
+            hidden: true,
+            debugMode: true
+        )
+        defer { probe.shutdown() }
+        try probe.setHeightFadePattern(.temporal)
+        try probe.setHeightFadePattern(.stable)
+        for value: UInt32 in [2, 255, UInt32.max] {
+            XCTAssertThrowsError(try probe.setHeightFadePattern(rawValue: value)) { error in
+                guard case let GPUWindowProbeError.operationFailed(operation, _, message) = error else {
+                    return XCTFail("unexpected error \(error)")
+                }
+                XCTAssertEqual(operation, "setHeightFadePattern")
+                XCTAssertTrue(message.contains("neither STABLE (0) nor TEMPORAL (1)"), message)
+            }
+        }
+        var report = BTBHGPUSceneReport()
+        XCTAssertEqual(
+            btbh_gpu_window_scene_set_height_fade_pattern(nil, BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_TEMPORAL, &report),
+            BTBH_GPU_INVALID_ARGUMENT
+        )
+        XCTAssertEqual(report.result, BTBH_GPU_INVALID_ARGUMENT)
+        let message = withUnsafeBytes(of: &report.message) { bytes in
+            String(decoding: bytes[..<(bytes.firstIndex(of: 0) ?? bytes.count)], as: UTF8.self)
+        }
+        XCTAssertTrue(message.contains("the window is NULL"), message)
+        probe.shutdown()
+        XCTAssertThrowsError(try probe.setHeightFadePattern(.temporal))
+    }
+
     func testRadianceCascadesPipelineCacheSeparatesAttachmentLayouts()
         throws
     {
