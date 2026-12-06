@@ -18,7 +18,7 @@ noise, in a branch the stable pattern never takes), with the same names, so a ho
 other 138 are the base build's to the byte. On this PC (Vulkan, RTX 3070 Ti) a window that never calls the setter
 (CHIMERA, Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) draws the base build's frames to the byte; on Metal
 that waits for the Mac (For the Mac). Design, measures and decisions: [RFC 0028 phase 2](docs/rfc/0028-phase2.md).
-Review 1's and the delta review's fixes are in (below).
+Review 1's and the two delta reviews' fixes are in (below).
 
 #### Added
 
@@ -125,8 +125,10 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   without the fade files: the faded batch's pipeline), leaves the count: the next two take turns 0 and 1. In renders
   into a target the window's TEMPORAL and `=stable` draw the stable frames to the byte; a TEMPORAL window's prewarm
   makes the STABLE one's 33 pipelines, and its temporal frames make no pipeline or shader. On Metal, where no temporal
-  upscaler runs, the smoke expects the stable pattern and a count that never moves, and its TAAU, per-file and
-  refused-present checks print SKIP.
+  upscaler runs, the smoke expects the stable pattern, a count that never moves and no jitter (0.31.0's jitter check:
+  the same frames twice, the pattern still the C copy's), and its TAAU, per-file and refused-present checks print SKIP;
+  a simulation of Metal here (each FSR 3 request made FSR 1 and each TAAU request LINEAR, the Apple branches compiled
+  in) passes its 149 checks.
 
 #### Decisions (the renderer's, recorded in the RFC)
 
@@ -210,6 +212,12 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 - **A fade shader from before 0.35.0 isn't caught at run time** (Decisions): with one, TEMPORAL draws the crawl. ADOPT
   step 1's stamp and look are the check.
 - **TEMPORAL does nothing on Metal** (a Mac, an iPhone) until FSR 3 or the TAAU runs there.
+- **The height fade smoke of 0.31.0 to 0.34.0 fails on Metal:** a test defect, not a renderer one, and 0.35.0's smoke
+  fixes it. It assumes FSR 3 runs, and on Metal FSR 3 keeps FSR 1. It aborts at 0.31.0's `=temporal` check
+  ("BTBH_GPU_SCENE_HEIGHT_FADE=temporal under FSR 3", `turned > 100u`: no turn without a temporal upscaler), which runs
+  before the jitter check ("two jitters under FSR 3", `moved > 100u`), the next to abort. Gate C on those candidates
+  shows it as two failed tests, `btbh_gpu_height_fade_smoke` and `btbh_gpu_height_fade_smoke_runs_verify` (the same
+  checks; `btbh_gpu_height_fade_smoke_cost_log` passes).
 - **No timed GPU cost** of the noise.
 - **Run only on Windows (Vulkan, RTX 3070 Ti).**
 
@@ -222,8 +230,11 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 - **`btbh_gpu_height_fade_smoke` and `btbh_gpu_height_fade_test` on Metal** (`check.sh` runs them), never run there yet
   (the fade smoke came after the Mac's last gate C, on 0.28.0): Metal draws no temporal frame (FSR 3 keeps FSR 1, the
   TAAU runs as LINEAR), so the smoke expects the stable pattern everywhere and a count that never moves, and its TAAU,
-  per-file and refused-present checks print SKIP; 0.31.0's `=temporal` check, which expected a turn under FSR 3, expects
-  none there now. The CPU test is the C copy's, the same on every platform.
+  per-file and refused-present checks print SKIP; 0.31.0's `=temporal` and jitter checks, which expected a turn and a
+  jitter under FSR 3, expect neither there now. A simulation of Metal here passes its 149 checks; the Apple compiler,
+  the metallibs and the pictures are the Mac's. The CPU test is the C copy's, the same on every platform. A 0.31.0 to
+  0.34.0 candidate's smoke fails there, at its `=temporal` check, with its jitter check behind it (Known): the test's
+  defect, not the renderer's.
 - **The Swift layer on macOS** (`swift build`, and the two new tests with the GPU tests).
 - **The phone TAAU** look test in motion (v2's queued half), on the Android phone.
 
@@ -271,6 +282,30 @@ Clean for release; four nits, all taken, and a fifth point found while taking th
 
 After it: the smoke has 168 checks; `check.ps1` 91 of 91; `swift test` 312 tests, 0 failures (the 2 skipped as before);
 the shaders 465 of 465 as `2c313c2dd`'s, so 433 of 465 as 0.34.0's.
+
+#### Delta review 2 (of `0f424e401`)
+
+One important point (E1) and a nit (E2), both taken, and every check from before 0.35.0 looked at for the same FSR 3
+assumption:
+- **E1, 0.31.0's jitter check on Metal:** `check_jitter` asserted that the unflagged frames moved (FSR 3's jitter). On
+  Metal FSR 3 keeps FSR 1, nothing moves, and the smoke aborted there, after the delta review's Apple branches had
+  passed. On Apple it now expects nothing to move and keeps the rest: the C copy's pattern in both frames, no pixel cut
+  in one frame alone, the prepass path's frames the `_fade` file's.
+- **The others:** only two checks from before 0.35.0 ask for FSR 3, `check_jitter` and `check_temporal` (0.31.0's
+  `=temporal`, guarded in the delta review); the rest run LINEAR (the scene's default) and none asks for the TAAU. No
+  other check needed the guard.
+- **E2, `fsr3_as_backend` on Apple:** it asks for FSR 1, the mode a present and a prewarm report on Metal, where it took
+  any mode but FSR 3.
+- **The older smokes:** Known says how the 0.31.0 to 0.34.0 smoke fails on Metal. It stops at the `=temporal` check, not
+  the jitter check, since `check_temporal` runs first there; a simulation of that smoke here stops at its
+  `turned > 100u`.
+- **The simulation:** a scratch copy of the smoke, never committed, with the Apple branches compiled in and each FSR 3
+  request made FSR 1 and each TAAU request LINEAR, as Metal resolves them, run on Vulkan: 149 checks pass with three
+  SKIPs, the jitter check's frames "0 render pixels moved". It shows the logic, not the Apple compiler, the metallibs or
+  gate C's pixels.
+
+After it: the smoke has 168 checks here; `check.ps1` 91 of 91; `swift test` 312 tests, 0 failures (the 2 skipped as
+before); the shaders 465 of 465 as `0f424e401`'s (test and docs only).
 
 ### 0.34.0: the lean surface detail baked when the host says (RFC 0031, phase 1)
 
