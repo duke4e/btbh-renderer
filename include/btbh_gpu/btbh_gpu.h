@@ -1,6 +1,7 @@
 #ifndef BTBH_GPU_H
 #define BTBH_GPU_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(__cplusplus)
@@ -3985,7 +3986,11 @@ BTBHGPUResult btbh_gpu_write_png_rgba8(
  * own. An indexed primitive is expanded to a vertex a corner, its indices then 0, 1, 2, ... (reversed as above):
  * btbh_gpu_model_mesh_info gives its index count as its vertex count, btbh_gpu_model_mesh_copy_positions a position a
  * corner and btbh_gpu_model_mesh_copy_indices those indices; a host that welds by index gets three vertices a
- * triangle (weld by position instead). A primitive with NORMAL loads as before. */
+ * triangle (weld by position instead). A primitive with NORMAL loads as before.
+ * Since 0.37.0 btbh_gpu_window_model_load_ex clears SDL's error when it starts (after its refusals), as
+ * btbh_gpu_model_prepare and btbh_gpu_window_model_create_prepared do: a failure that sets no SDL error of its own (a
+ * POSITION that isn't VEC3) reports an empty message, not an error the thread held before the call. Its file's read
+ * cleared it before too (SDL's reads clear it), so a host rarely sees a difference. */
 BTBHGPUModel *btbh_gpu_window_model_load(
     BTBHGPUWindow *window,
     const char *path,
@@ -4027,6 +4032,100 @@ BTBHGPUResult btbh_gpu_model_mesh_copy_indices(
     uint32_t index_capacity
 );
 void btbh_gpu_model_destroy(BTBHGPUModel *model);
+/* A model read, parsed and unpacked on any thread, made a window's on the device thread by
+ * btbh_gpu_window_model_create_prepared (since 0.37.0, RFC 0025 phase 1, for Be The Bullet Hell v2's kaiju picker).
+ * Opaque. It holds CPU memory only: no window, device, texture or GPU buffer, and no reference to one. */
+typedef struct BTBHGPUModelPrepared BTBHGPUModelPrepared;
+/* What btbh_gpu_window_model_load_ex(window, path, import_flags, report) does that needs no window, with its code: the
+ * file read; the glTF parsed, its buffers loaded and validated; each triangle primitive a node instantiates unpacked
+ * into the renderer's vertex layout (an unskinned node's transform baked, the triangles reversed, flat normals where it
+ * has no NORMAL, joints and weights packed, its joint bounds) and the model's bounds; the materials' factors; and,
+ * unless import_flags has BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES, every material image read and decoded to
+ * RGBA8 (on the renderer's decode workers and this thread, as a load's: BTBH_GPU_DECODE_THREADS) and each ORM composed,
+ * kept for the textures the create makes. The file and the glTF data are freed before it returns.
+ * NULL when it fails, with report saying why: BTBH_GPU_INVALID_ARGUMENT for a NULL path; BTBH_GPU_DEVICE_FAILURE with
+ * load_ex's message for a file it can't read or parse, a model without instantiated triangle meshes, a primitive it
+ * can't unpack, no memory. On success report holds what load_ex's would (BTBH_GPU_OK, the bounds, the mesh and
+ * material counts). glTF and GLB only: where the glTF parser fails, load_ex in a build with Assimp tries Assimp; this
+ * refuses the file ("Could not parse glTF model"). A material texture that would fail isn't reported here: the create
+ * reports it at its slot's turn, as load_ex does, unless the window's share cache gives that slot. NULL report: NULL,
+ * nothing done.
+ * Threads: any thread, several at once. It touches no window, device, texture, upload or window list, and needs no
+ * window or device to exist. With images, while a device is live, it uses the decode workers, which a model load
+ * starts and the last device's shutdown stops (a prepare running through that shutdown decodes the rest of its images
+ * itself); with no live device when it starts, it decodes them all on its own thread and starts no worker (a device
+ * made while it runs isn't used by it). The workers take every load's and prepare's images in the order they were
+ * queued: a prepare with textures can keep them from a load_ex on the device thread, which then decodes its own images
+ * itself (with IGNORE_MATERIAL_TEXTURES a prepare queues none). SDL keeps state for each thread that sets an SDL error,
+ * and a failed prepare sets one (a read that fails, a flat-normal refusal): on a thread SDL didn't make (a host's own),
+ * call SDL_CleanupTLS() before it exits, or that state leaks. With no SDL_Init in effect (before the first device, or
+ * after SDL_Quit), call SDL_Init(0) on the main thread before prepares on several threads: SDL otherwise sets up its
+ * thread-local storage at its first use without a lock, and two prepares failing at once can lose one thread's error
+ * (its report's message can come out empty). It clears SDL's error when it starts, as load_ex does (since 0.37.0's
+ * delta review). On Android give it an absolute path: SDL makes the state it reads a relative path through (the
+ * asset manager, the internal storage path) at its first use without a lock, so let the process's first relative read
+ * happen on one thread first. The unpack's float maths gives load_ex's bytes when the preparing and the device thread
+ * have the same floating-point environment (rounding mode, flush to zero): a new thread starts with its creator's on
+ * macOS, iOS, Linux and Android, and with the default (round to nearest, no flush to zero) on Windows; a host that
+ * changes it on one of the two threads may see a value in the denormal range differ in its last bits.
+ * BTBH_GPU_LOG_LOADS counts it as a call of its own ("model_prepare"; at level 2 its line says call=model_prepare),
+ * its sums printed apart, on a line "BTBH_GPU_LOAD_TIMES   prepared off the device thread: ..." after the device
+ * thread's lines, which keep their words. Those lines' "decoded sources so far" totals count the prepares' decodes too:
+ * an image a prepare decoded and a load_ex decoded again counts as decoded more than once. */
+BTBHGPUModelPrepared *btbh_gpu_model_prepare(
+    const char *path,
+    uint32_t import_flags,
+    BTBHGPUModelReport *report
+);
+/* The same from the file's bytes, already in memory: read during the call only, never kept or written. `path` names
+ * the model and isn't read: its folder resolves external buffers and images, and it names the model in the logs and in
+ * the model's debug name. BTBH_GPU_INVALID_ARGUMENT also for NULL bytes or a byte_count of 0. */
+BTBHGPUModelPrepared *btbh_gpu_model_prepare_memory(
+    const void *bytes,
+    size_t byte_count,
+    const char *path,
+    uint32_t import_flags,
+    BTBHGPUModelReport *report
+);
+/* Makes the prepared model the window's: its material textures made (the window's share cache asked first, with
+ * BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES), its primitives uploaded into the window's geometry arenas, with
+ * load_ex's calls in load_ex's order (each slot's texture with its mips in slot order, then each primitive's vertex
+ * range and index range, into the upload batch on the device's thread). On success the model, its fields, its
+ * buffers' bytes, its materials and textures, the report and the window's share cache are what
+ * btbh_gpu_window_model_load_ex(window, path, import_flags, report) would have made at this point of the window's life.
+ * The prepared model's contents then move into the model and it is spent: destroy still frees it, and a second create
+ * refuses it. On failure it is left as it was: create it again (on this window or another) or destroy it.
+ * NULL when it fails, with report saying why: BTBH_GPU_INVALID_ARGUMENT, with nothing made, for a NULL window or
+ * prepared model, a window not claimed, a device shut down, a spent prepared model ("Prepared model was already
+ * created"); BTBH_GPU_DEVICE_FAILURE with load_ex's message for a texture slot or an upload that fails (what it made
+ * is released, as a failed load_ex releases it). NULL report: NULL, nothing done.
+ * Where it differs from load_ex of the same file, by design: (1) a failure that needs no window (the read, the parse,
+ * the counts, the geometry, no memory) is the prepare's; (2) a model whose geometry fails and one of whose texture
+ * slots would fail too reports the geometry's message (the prepare meets it first; load_ex makes the textures first
+ * and reports the first failing slot); never with IGNORE_MATERIAL_TEXTURES; (3) when load_ex fails on a CPU step after
+ * some primitives were uploaded, their ranges stay as holes in the window's arenas (released, never reused), where the
+ * prepare uploads nothing: after such a failure a later model's arena offsets can differ (its bytes and draws don't);
+ * (4) no Assimp fallback; (5) refusals write BTBH_GPU_INVALID_ARGUMENT and a message where load_ex returns NULL and
+ * leaves the report untouched; (6) with textures a prepared model holds every decoded image of the model and its
+ * composed ORMs until the create (load_ex holds at most 64 MiB of them beside its decodes), and decodes the images the
+ * window's share cache would have given (the textures are the same). The same in both: SDL's error is cleared when
+ * load_ex, the prepare and the create start (after their refusals), so a failure that sets no SDL error of its own (a
+ * POSITION that isn't VEC3, an empty image file) reports none in either, never an error the thread held before the
+ * call (since 0.37.0's delta review; until then each reported its thread's last error).
+ * Threads: where btbh_gpu_window_model_load_ex is called, the thread that made the device for batched uploads. One
+ * call at a time on a prepared model: the host hands it over from the preparing thread (its own queue or channel orders
+ * the two). BTBH_GPU_LOG_LOADS counts it with the models on the device thread's lines; at level 2 its own line says
+ * call=model_create, not call=model (a script that sums the call=model lines leaves the creates out). */
+BTBHGPUModel *btbh_gpu_window_model_create_prepared(
+    BTBHGPUWindow *window,
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUModelReport *report
+);
+/* Frees a prepared model, spent or not, and what it holds (NULL: nothing). Any thread, once no call is using it. */
+void btbh_gpu_model_prepared_destroy(BTBHGPUModelPrepared *prepared);
+/* Defined when btbh_gpu_model_prepare, btbh_gpu_model_prepare_memory, btbh_gpu_window_model_create_prepared and
+ * btbh_gpu_model_prepared_destroy exist (since 0.37.0). */
+#define BTBH_GPU_HAS_MODEL_PREPARE 1
 BTBHGPUInstanceBuffer *btbh_gpu_window_instance_buffer_create(
     BTBHGPUWindow *window,
     uint32_t capacity,

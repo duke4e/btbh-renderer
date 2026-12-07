@@ -117,6 +117,10 @@ static SDL_SpinLock btbh_gpu_load_lock;
 static BTBHGPULoadSums btbh_gpu_load_pending;
 static BTBHGPULoadSums btbh_gpu_load_all;
 static SDL_AtomicInt btbh_gpu_load_pending_calls;
+/* (Since 0.37.0) The models' prepares (BTBH_GPU_LOAD_CALL_MODEL_PREPARE, any thread), kept apart from the sums above:
+   since the last report, and since the process started. */
+static BTBHGPULoadSums btbh_gpu_load_prepared_pending;
+static BTBHGPULoadSums btbh_gpu_load_prepared_all;
 static BTBHGPULoadSource *btbh_gpu_load_sources;
 static uint32_t btbh_gpu_load_source_count;
 static uint32_t btbh_gpu_load_source_capacity;
@@ -286,7 +290,8 @@ void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, co
     scope->started = SDL_GetTicksNS();
 }
 
-static const char *const btbh_gpu_load_call_names[BTBH_GPU_LOAD_CALL_COUNT] = { "model", "animations", "texture" };
+static const char *const btbh_gpu_load_call_names[BTBH_GPU_LOAD_CALL_COUNT] = { "model", "animations", "texture",
+    "model_prepare", "model_create" };
 
 void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
     if (!scope->timed || btbh_gpu_load_scope_of_thread != scope) {
@@ -295,8 +300,13 @@ void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
     btbh_gpu_load_scope_of_thread = NULL;
     const uint64_t wall_ns = SDL_GetTicksNS() - scope->started;
     SDL_LockSpinlock(&btbh_gpu_load_lock);
-    btbh_gpu_load_sums_add(&btbh_gpu_load_pending, scope, wall_ns, succeeded);
-    btbh_gpu_load_sums_add(&btbh_gpu_load_all, scope, wall_ns, succeeded);
+    if (scope->call == BTBH_GPU_LOAD_CALL_MODEL_PREPARE) {
+        btbh_gpu_load_sums_add(&btbh_gpu_load_prepared_pending, scope, wall_ns, succeeded);
+        btbh_gpu_load_sums_add(&btbh_gpu_load_prepared_all, scope, wall_ns, succeeded);
+    } else {
+        btbh_gpu_load_sums_add(&btbh_gpu_load_pending, scope, wall_ns, succeeded);
+        btbh_gpu_load_sums_add(&btbh_gpu_load_all, scope, wall_ns, succeeded);
+    }
     SDL_UnlockSpinlock(&btbh_gpu_load_lock);
     (void)SDL_AddAtomicInt(&btbh_gpu_load_pending_calls, 1);
     if (scope->level < 2u) {
@@ -475,6 +485,10 @@ void btbh_gpu_load_decoded_source(const char *path, size_t embedded_size) {
     SDL_UnlockSpinlock(&btbh_gpu_load_lock);
 }
 
+static void btbh_gpu_load_times_print(const BTBHGPULoadSums *sums_in, bool shutdown, uint32_t distinct, uint32_t decodes,
+    uint32_t repeated, const char *repeats);
+static void btbh_gpu_load_times_print_prepared(const BTBHGPULoadSums *sums);
+
 void btbh_gpu_load_times_report(bool shutdown) {
     if (SDL_GetAtomicInt(&btbh_gpu_load_pending_calls) <= 0) {
         return;
@@ -482,6 +496,8 @@ void btbh_gpu_load_times_report(bool shutdown) {
     SDL_LockSpinlock(&btbh_gpu_load_lock);
     const BTBHGPULoadSums sums = btbh_gpu_load_pending;
     SDL_zero(btbh_gpu_load_pending);
+    const BTBHGPULoadSums prepared = btbh_gpu_load_prepared_pending;
+    SDL_zero(btbh_gpu_load_prepared_pending);
     (void)SDL_SetAtomicInt(&btbh_gpu_load_pending_calls, 0);
     const uint32_t distinct = btbh_gpu_load_source_count;
     const uint32_t decodes = btbh_gpu_load_source_decodes;
@@ -501,6 +517,21 @@ void btbh_gpu_load_times_report(bool shutdown) {
         }
     }
     SDL_UnlockSpinlock(&btbh_gpu_load_lock);
+    const uint32_t device_calls = sums.calls[BTBH_GPU_LOAD_CALL_MODEL] + sums.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS] +
+        sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE];
+    if (device_calls > 0u) {
+        btbh_gpu_load_times_print(&sums, shutdown, distinct, decodes, repeated, repeats);
+    }
+    if (prepared.calls[BTBH_GPU_LOAD_CALL_MODEL_PREPARE] > 0u) {
+        btbh_gpu_load_times_print_prepared(&prepared);
+    }
+}
+
+/* The device thread's lines (Round 11's words, which v2's scripts read): every call but the prepares, a create counted
+   with the models. */
+static void btbh_gpu_load_times_print(const BTBHGPULoadSums *sums_in, bool shutdown, uint32_t distinct, uint32_t decodes,
+    uint32_t repeated, const char *repeats) {
+    const BTBHGPULoadSums sums = *sums_in;
     const BTBHGPULoadScope *s = &sums.steps;
     const uint64_t *ns = s->ns;
     uint64_t accounted = 0u;
@@ -514,7 +545,9 @@ void btbh_gpu_load_times_report(bool shutdown) {
     (void)fprintf(out, "BTBH_GPU_LOAD_TIMES %s: %u load calls (%u models, %u animation libraries, %u textures; %u failed) "
         "took %.1f ms on their calling thread\n",
         shutdown ? "at the device's shutdown" : "at a frame's start",
-        (unsigned)(sums.calls[0] + sums.calls[1] + sums.calls[2]), (unsigned)sums.calls[BTBH_GPU_LOAD_CALL_MODEL],
+        (unsigned)(sums.calls[BTBH_GPU_LOAD_CALL_MODEL] + sums.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS] +
+            sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE]),
+        (unsigned)(sums.calls[BTBH_GPU_LOAD_CALL_MODEL] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE]),
         (unsigned)sums.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS], (unsigned)sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE],
         (unsigned)sums.failed, btbh_gpu_load_ms(sums.wall_ns));
     (void)fprintf(out, "BTBH_GPU_LOAD_TIMES   read model files (glb, gltf, buffers): %.1f ms, %llu files, %.1f MB\n",
@@ -579,6 +612,28 @@ void btbh_gpu_load_times_report(bool shutdown) {
     (void)fflush(out);
 }
 
+/* (Since 0.37.0) The prepares' line, apart: their wall time on their own threads and its steps. */
+static void btbh_gpu_load_times_print_prepared(const BTBHGPULoadSums *sums) {
+    const BTBHGPULoadScope *s = &sums->steps;
+    const uint64_t *ns = s->ns;
+    (void)fprintf(stdout, "BTBH_GPU_LOAD_TIMES   prepared off the device thread: %u model prepares (%u failed) took "
+        "%.1f ms on their threads: read model files %.1f ms (%.1f MB), read image files %.1f ms, glTF parse %.1f ms, "
+        "buffers %.1f ms, validate %.1f ms, decode %.1f ms (and %.1f ms on the decode workers; %llu images), CPU "
+        "conversions %.1f ms, geometry unpack %.1f ms, waiting for the workers %.1f ms\n",
+        (unsigned)sums->calls[BTBH_GPU_LOAD_CALL_MODEL_PREPARE], (unsigned)sums->failed, btbh_gpu_load_ms(sums->wall_ns),
+        btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_READ_MODEL]), (double)s->bytes[BTBH_GPU_LOAD_STEP_READ_MODEL] / 1048576.0,
+        btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_READ_IMAGE] + s->worker_ns[BTBH_GPU_LOAD_STEP_READ_IMAGE]),
+        btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_PARSE]), btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_BUFFERS]),
+        btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_VALIDATE]), btbh_gpu_load_ms(btbh_gpu_load_decode_ns(s)),
+        btbh_gpu_load_ms(s->worker_ns[BTBH_GPU_LOAD_STEP_DECODE_PNG] + s->worker_ns[BTBH_GPU_LOAD_STEP_DECODE_JPEG] +
+            s->worker_ns[BTBH_GPU_LOAD_STEP_DECODE_OTHER]),
+        (unsigned long long)(s->count[BTBH_GPU_LOAD_STEP_DECODE_PNG] + s->count[BTBH_GPU_LOAD_STEP_DECODE_JPEG] +
+            s->count[BTBH_GPU_LOAD_STEP_DECODE_OTHER]),
+        btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_CONVERT]), btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_GEOMETRY_DECODE]),
+        btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_DECODE_WAIT]));
+    (void)fflush(stdout);
+}
+
 void btbh_gpu_load_times_totals(BTBHGPULoadScope *totals, uint32_t *calls, uint32_t *distinct_sources,
     uint32_t *repeated_sources) {
     SDL_LockSpinlock(&btbh_gpu_load_lock);
@@ -586,7 +641,8 @@ void btbh_gpu_load_times_totals(BTBHGPULoadScope *totals, uint32_t *calls, uint3
         *totals = btbh_gpu_load_all.steps;
     }
     if (calls != NULL) {
-        *calls = btbh_gpu_load_all.calls[0] + btbh_gpu_load_all.calls[1] + btbh_gpu_load_all.calls[2];
+        *calls = btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_MODEL] + btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS] +
+            btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE];
     }
     uint32_t repeated = 0u;
     for (uint32_t index = 0u; index < btbh_gpu_load_source_count; ++index) {
@@ -601,10 +657,23 @@ void btbh_gpu_load_times_totals(BTBHGPULoadScope *totals, uint32_t *calls, uint3
     SDL_UnlockSpinlock(&btbh_gpu_load_lock);
 }
 
+void btbh_gpu_load_times_prepared(BTBHGPULoadScope *totals, uint32_t *calls) {
+    SDL_LockSpinlock(&btbh_gpu_load_lock);
+    if (totals != NULL) {
+        *totals = btbh_gpu_load_prepared_all.steps;
+    }
+    if (calls != NULL) {
+        *calls = btbh_gpu_load_prepared_all.calls[BTBH_GPU_LOAD_CALL_MODEL_PREPARE];
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_load_lock);
+}
+
 void btbh_gpu_load_times_forget(void) {
     SDL_LockSpinlock(&btbh_gpu_load_lock);
     SDL_zero(btbh_gpu_load_pending);
     SDL_zero(btbh_gpu_load_all);
+    SDL_zero(btbh_gpu_load_prepared_pending);
+    SDL_zero(btbh_gpu_load_prepared_all);
     for (uint32_t index = 0u; index < btbh_gpu_load_source_count; ++index) {
         free(btbh_gpu_load_sources[index].path);
     }
@@ -2340,6 +2409,9 @@ static SDL_AtomicInt btbh_gpu_decode_pool_made;
 static SDL_AtomicInt btbh_gpu_decode_running;
 /* BTBH_GPU_DECODE_THREADS, read once: 0 not read yet, else the count + 1. */
 static SDL_AtomicInt btbh_gpu_decode_threads_setting;
+/* Test-only (btbh_gpu_decode_test_hold_workers): the workers start no job while it is set, so every take runs its job
+   on the calling thread. Under the pool's lock. */
+static bool btbh_gpu_decode_held;
 /* The decoded-ahead bound (btbh_gpu_decode_test_set_ahead_bytes; 0: BTBH_GPU_DECODE_AHEAD_BYTES). Under the pool's
    lock. */
 static uint64_t btbh_gpu_decode_ahead_bytes;
@@ -2467,8 +2539,10 @@ static const uint8_t btbh_gpu_decode_png_signature[8] = { 0x89u, 'P', 'N', 'G', 
 /* Whether stb_image's PNG header scan stays inside this head and away from its shared state: it walks the chunks until
    IDAT or tRNS (stb 2.30's stbi__parse_png_file with STBI__SCAN_header), and on a critical chunk it doesn't know it
    writes the chunk's name into a static that isn't thread-local (invalid_chunk). So a worker calls it only when the
-   head reaches IDAT, tRNS or IEND through chunks stb knows, or ancillary ones it skips; else the image is the calling
-   thread's (as one whose header lies past the head). */
+   head reaches IDAT, tRNS or IEND through chunks stb knows, or ancillary ones it skips; else the image is decoded by
+   the thread that loads or prepares the model (as one whose header lies past the head). That is no single thread
+   either: loads on several threads and, since 0.37.0, prepares on any thread each decode such a PNG themselves, and
+   two at once race on invalid_chunk's four bytes, in decodes that fail anyway (0.37.0's CHANGELOG, Known). */
 static bool btbh_gpu_decode_png_scannable(const uint8_t *head, size_t length) {
     size_t at = 8u;
     while (length >= 8u && at <= length - 8u) {
@@ -2783,7 +2857,7 @@ static int SDLCALL btbh_gpu_decode_worker(void *data) {
     while (!pool->stopping) {
         /* The first job in queue order that isn't the calling thread's alone and whose run keeps its load within
            BTBH_GPU_DECODE_AHEAD_BYTES (by its need once known; while there is room at all before). */
-        BTBHGPUDecodeJob *job = pool->queue_first;
+        BTBHGPUDecodeJob *job = btbh_gpu_decode_held ? NULL : pool->queue_first;
         bool passed = false;
         while (job != NULL && (job->caller_only || !btbh_gpu_decode_fits(job->set, job->need))) {
             passed = passed || !job->caller_only;
@@ -2854,7 +2928,10 @@ static int SDLCALL btbh_gpu_decode_worker(void *data) {
     return 0;
 }
 
-/* Makes the pool's threads up to `wanted` (the first load with jobs, or the first after a stop). */
+/* Makes the pool's threads up to `wanted` (the first load with jobs, or the first after a stop), only while a device is
+   live: the last device's shutdown lowers the count, then stops the pool under `life`, so a start that sees a live
+   device here is joined by that stop, and one after it sees none (since 0.37.0's review 1: a prepare's set made just
+   before the last device went then has no workers, and its thread runs its jobs itself, as with fewer workers). */
 static void btbh_gpu_decode_pool_start(uint32_t wanted) {
     wanted = SDL_min(wanted, BTBH_GPU_DECODE_THREADS_MAX);
     if (SDL_GetAtomicInt(&btbh_gpu_decode_running) >= (int)wanted) {
@@ -2862,6 +2939,10 @@ static void btbh_gpu_decode_pool_start(uint32_t wanted) {
     }
     BTBHGPUDecodePool *pool = &btbh_gpu_decode_pool;
     SDL_LockMutex(pool->life);
+    if (!btbh_gpu_device_any_live()) {
+        SDL_UnlockMutex(pool->life);
+        return;
+    }
     const uint32_t before = pool->thread_count;
     while (pool->thread_count < wanted) {
         SDL_Thread *thread = SDL_CreateThread(btbh_gpu_decode_worker, "btbh_decode", NULL);
@@ -2908,7 +2989,9 @@ void btbh_gpu_decode_pool_stop(void) {
 
 BTBHGPUDecodeSet *btbh_gpu_decode_set_create(void) {
     const uint32_t threads = btbh_gpu_decode_threads();
-    if (threads == 0u || !btbh_gpu_decode_pool_ready()) {
+    /* (No live device, a prepare's case: no set, so its images are read and decoded on its own thread, as with no
+       workers. Since 0.37.0's review 1.) */
+    if (threads == 0u || !btbh_gpu_device_any_live() || !btbh_gpu_decode_pool_ready()) {
         return NULL;
     }
     BTBHGPUDecodeSet *set = (BTBHGPUDecodeSet *)calloc(1u, sizeof(*set));
@@ -3110,6 +3193,74 @@ void btbh_gpu_decode_set_give_back(BTBHGPUDecodeSet *set, const BTBHGPUDecodeRes
     stbi_image_free(pixels);
 }
 
+uint8_t *btbh_gpu_decode_set_keep(BTBHGPUDecodeSet *set, const BTBHGPUDecodeResult *result, bool *read_here) {
+    if (read_here != NULL) {
+        *read_here = false;
+    }
+    if (set == NULL || result == NULL) {
+        return NULL;
+    }
+    BTBHGPUDecodeJob *job = (BTBHGPUDecodeJob *)(void *)((uint8_t *)(uintptr_t)result -
+        offsetof(BTBHGPUDecodeJob, result));
+    if (job->set != set) {
+        return NULL;
+    }
+    BTBHGPUDecodePool *pool = &btbh_gpu_decode_pool;
+    stbi_uc *pixels = NULL;
+    SDL_LockMutex(pool->lock);
+    job->in_use -= job->in_use > 0u ? 1u : 0u;
+    if (job->in_use == 0u && job->pixels != NULL) {
+        pixels = job->pixels;
+        job->pixels = NULL;
+        job->result.pixels = NULL;
+        /* (A later take would decode again; the caller takes it once.) */
+        job->freed = true;
+        set->held_bytes -= SDL_min(set->held_bytes, job->pixel_bytes);
+        /* (A worker may have passed over this load's jobs for its held pixels.) */
+        SDL_BroadcastCondition(pool->wake);
+    }
+    if (read_here != NULL) {
+        *read_here = !job->read_on_worker;
+    }
+    SDL_UnlockMutex(pool->lock);
+    return pixels;
+}
+
+uint8_t *btbh_gpu_decode_here(const char *path, const uint8_t *memory, size_t size, BTBHGPUDecodeResult *result) {
+    /* (A job of a set of its own, run as btbh_gpu_decode_run_here runs one, without the pool: nothing else sees it.) */
+    BTBHGPUDecodeSet set;
+    SDL_zero(set);
+    set.timed = btbh_gpu_load_timed_scope() != NULL;
+    BTBHGPUDecodeJob job;
+    SDL_zero(job);
+    job.set = &set;
+    job.path = (char *)(uintptr_t)path;
+    job.memory = path == NULL ? memory : NULL;
+    job.memory_size = path == NULL ? size : 0u;
+    if (btbh_gpu_decode_begin(&job)) {
+        btbh_gpu_decode_finish(&job, false);
+    } else if (!job.result.read_ok) {
+        /* (SDL's error, the read's on this thread, kept as a worker keeps it.) */
+        btbh_gpu_decode_read_failed(&job, true);
+    }
+    if (set.timed) {
+        if (job.path != NULL) {
+            btbh_gpu_load_step_ns(BTBH_GPU_LOAD_STEP_READ_IMAGE, job.read_ns,
+                job.result.read_ok ? (uint64_t)job.result.encoded_size : 0u, 0u, false);
+        }
+        if (job.result.read_ok && job.result.encoded_size > 0u && job.result.encoded_size <= (size_t)INT_MAX) {
+            btbh_gpu_load_step_ns(job.decode_step, job.decode_ns, job.result.encoded_size, job.pixel_count, false);
+            btbh_gpu_load_decoded_source(job.path, job.memory_size);
+        }
+    }
+    *result = job.result;
+    return job.pixels;
+}
+
+void btbh_gpu_decode_pixels_free(uint8_t *pixels) {
+    stbi_image_free(pixels);
+}
+
 void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set) {
     if (set == NULL) {
         return;
@@ -3157,6 +3308,16 @@ void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set) {
 void btbh_gpu_decode_test_set_threads(uint32_t threads) {
     btbh_gpu_decode_pool_stop();
     (void)SDL_SetAtomicInt(&btbh_gpu_decode_threads_setting, (int)SDL_min(threads, BTBH_GPU_DECODE_THREADS_MAX) + 1);
+}
+
+void btbh_gpu_decode_test_hold_workers(bool hold) {
+    if (!btbh_gpu_decode_pool_ready()) {
+        return;
+    }
+    SDL_LockMutex(btbh_gpu_decode_pool.lock);
+    btbh_gpu_decode_held = hold;
+    SDL_BroadcastCondition(btbh_gpu_decode_pool.wake);
+    SDL_UnlockMutex(btbh_gpu_decode_pool.lock);
 }
 
 void btbh_gpu_decode_test_set_ahead_bytes(uint64_t bytes) {
