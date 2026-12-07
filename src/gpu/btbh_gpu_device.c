@@ -161,6 +161,10 @@ static void btbh_gpu_staging_start(const BTBHGPUDevice *device, BTBHGPUBackendRe
 /* The devices made and not yet shut down (since 0.27.0): the last one's shutdown stops the decode workers. */
 static SDL_AtomicInt btbh_gpu_live_devices;
 
+bool btbh_gpu_device_any_live(void) {
+    return SDL_GetAtomicInt(&btbh_gpu_live_devices) > 0;
+}
+
 BTBHGPUDevice *btbh_gpu_device_create(
     const BTBHGPUDeviceDescriptor *descriptor,
     BTBHGPUDeviceReport *report

@@ -2086,8 +2086,10 @@ uint32_t btbh_gpu_unpresented_submit_count(void);
    counted, or earlier while the load holds more than the bound below (a take after that decodes again on the calling
    thread: the same pixels, as 0.26.1 decoded each use). Every job of a load has run or been cancelled before its cgltf
    data is freed (embedded jobs point into cgltf's buffers), on every path of the load.
-   The workers are a pool of SDL threads: made with the first load that has jobs, joined when the last device shuts down
-   (btbh_gpu_decode_pool_stop, from btbh_gpu_device_shutdown), made again by a later load. Loads on several threads or
+   The workers are a pool of SDL threads: made with the first load that has jobs while a device is live (since 0.37.0's
+   review 1: a model prepared with no live device makes no set and decodes on its own thread), joined when the last
+   device shuts down (btbh_gpu_decode_pool_stop, from btbh_gpu_device_shutdown), made again by a later load. So no
+   worker outlives the devices: a host's SDL_Quit after them never meets one. Loads on several threads or
    devices share it: each load's own jobs are in its set, the calling thread runs any of them no worker has started, so
    a load never waits for another load's work.
    The bound (since the 0.27.0 reviews): a load's decoded pixels held and its reads and decodes in flight stay within
@@ -2164,6 +2166,10 @@ void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set);
 /* The last device's shutdown: the workers finish their job and are joined (a load still running on another thread
    decodes the rest of its jobs itself). */
 void btbh_gpu_decode_pool_stop(void);
+/* Whether a device made by btbh_gpu_device_create is live (not yet shut down): the decode workers run only then (since
+   0.37.0's review 1: a prepare made with no device decodes its images on its own thread, so no worker outlives the
+   devices or SDL_Quit). btbh_gpu_device_shutdown lowers the count before it stops the pool. */
+bool btbh_gpu_device_any_live(void);
 /* btbh_gpu_window_texture_load_format's work after its read and decode, from a job's result: the same messages, then
    the same texture (btbh_gpu_window_texture_create_rgba8_format: the same calls, in the same order). */
 BTBHGPUTexture *btbh_gpu_window_texture_load_decoded(
@@ -2244,8 +2250,10 @@ typedef enum BTBHGPULoadStep {
 } BTBHGPULoadStep;
 /* Since 0.37.0 (RFC 0025 phase 1): a model's prepare (btbh_gpu_model_prepare and _prepare_memory, on any thread) is a
    call of its own whose sums are kept apart from the others' (the report's "prepared off the device thread" line: the
-   device thread's lines keep their words and totals); a create (btbh_gpu_window_model_create_prepared) counts with the
-   models. */
+   device thread's lines keep their words and their sums), all but the decoded sources' list, which every call shares:
+   the device thread's "decoded sources so far" counts the prepares' decodes too (btbh_gpu_load_decoded_source). A
+   create (btbh_gpu_window_model_create_prepared) counts with the models in the summary lines; at level 2 its line says
+   call=model_create (a prepare's call=model_prepare). */
 typedef enum BTBHGPULoadCall {
     BTBH_GPU_LOAD_CALL_MODEL = 0,
     BTBH_GPU_LOAD_CALL_ANIMATIONS,
@@ -2293,7 +2301,7 @@ uint64_t btbh_gpu_load_step_total(BTBHGPULoadStep step);
 BTBHGPULoadStep btbh_gpu_load_decode_step(const uint8_t *encoded, size_t size);
 void btbh_gpu_load_share(BTBHGPULoadShare kind, uint64_t bytes);
 /* An image source decoded in this thread's timed call: a path, or NULL for an image embedded in the call's model (told
-   apart by its size). */
+   apart by its size). One list for every call, a prepare's too (since 0.37.0). */
 void btbh_gpu_load_decoded_source(const char *path, size_t embedded_size);
 /* The decode jobs' counts for the call's line. */
 void btbh_gpu_load_decode_jobs(uint32_t jobs, uint32_t unused, uint32_t threads);

@@ -16,15 +16,18 @@
  * glTF and GLB (the fixtures' buffers moved into a BIN chunk); external and embedded images, the shared-texture
  * material with and without sharing, ORMs of one image and of two, with and without
  * BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES; texture failures the create reports (an image that doesn't decode, one
- * that isn't there, an ORM's, a corrupt embedded image, the first of several), each created twice (the prepared model
- * is left as it was); failures the prepare reports (the flat corner limit, no meshes; a parse failure, where load_ex
- * tries Assimp); a slot the window's share cache gives though its image is gone (created first on a window without the
- * share: it fails there as load_ex does, then succeeds on B); two prepares at once; models destroyed in the middle,
- * then the rest one by one. Run with no decode workers, with 2 and the load log on (its prepare and create counts; the
- * prepares' sums hold no texture or upload), and with 2 and the log off.
+ * that isn't there, an ORM's, a corrupt embedded image, the first of several; an empty image file, a single slot's and
+ * an ORM's, prepared from memory on a thread that left an unrelated SDL error first, which the create must not
+ * report), each created twice (the prepared model is left as it was); failures the prepare reports (the flat corner
+ * limit, no meshes; a parse failure, where load_ex tries Assimp); a slot the window's share cache gives though its
+ * image is gone (created first on a window without the share: it fails there as load_ex does, then succeeds on B); two
+ * prepares at once; models destroyed in the middle, then the rest one by one. Run with no decode workers, with 2 and
+ * the load log on (its prepare and create counts; the prepares' sums hold no texture or upload), and with 2 and the
+ * log off.
  * Then the refusals (NULL arguments, a NULL report, a window not claimed, a device shut down, a spent prepared model:
- * each with nothing made and the prepared model left as it was), a prepare with no device, one running through the last
- * device's shutdown (the decode workers stop under it), and their creates on a later device's window against load_ex.
+ * each with nothing made and the prepared model left as it was), a prepare with no device (its images decoded on its
+ * own thread: no decode worker starts without a live device), one running through the last device's shutdown (the
+ * decode workers stop under it), and their creates on a later device's window against load_ex.
  *
  * It needs a GPU and a display; with no device or no window it is skipped (77). */
 #undef NDEBUG
@@ -61,6 +64,9 @@
 #else
 #define SMOKE_BACKEND BTBH_GPU_BACKEND_VULKAN
 #endif
+
+/* (Left on a preparing thread before its prepare, CALL_STALE_ERROR: no report or SDL error of the create names it.) */
+#define STALE_ERROR "an unrelated error the preparing thread left before its prepare"
 
 #define FLAG_SHARE BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES
 #define FLAG_IGNORE BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES
@@ -464,6 +470,8 @@ static void write_smoke_files(void) {
         free(pixels);
     }
     write_text("bad.png", "this is not an image, though its name says so; stb_image refuses it");
+    /* (0 bytes: a read that fails without setting an SDL error.) */
+    write_text("empty.png", "");
     write_text("garbage.gltf", "this file is not glTF, nor any model");
     write_text("nomesh.gltf",
         "{\"asset\": {\"version\": \"2.0\"}, \"scene\": 0, \"scenes\": [{\"nodes\": [0]}], \"nodes\": [{\"name\": "
@@ -538,6 +546,18 @@ static void write_smoke_files(void) {
         "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 1}}, \"occlusionTexture\": {\"index\": 0}}",
         "{\"source\": 0}, {\"source\": 1}",
         "{\"uri\": \"missing.png\"}, {\"uri\": \"b.png\"}",
+        NULL, 0u);
+    /* An empty image file, the first slot's (no read before it), a normal after it; an ORM's occlusion likewise. */
+    write_model("empty.gltf",
+        "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}, \"normalTexture\": {\"index\": 1}}",
+        "{\"source\": 0}, {\"source\": 1}",
+        "{\"uri\": \"empty.png\"}, {\"uri\": \"a.png\"}",
+        NULL, 0u);
+    write_model("empty_orm.gltf",
+        "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 1}}, "
+        "\"occlusionTexture\": {\"index\": 0}}",
+        "{\"source\": 0}, {\"source\": 1}",
+        "{\"uri\": \"empty.png\"}, {\"uri\": \"b.png\"}",
         NULL, 0u);
     /* The first slot fails (an embedded image that isn't one) with embedded images after it. */
     {
@@ -631,7 +651,8 @@ enum {
     CALL_ELSEWHERE = 2u,     /* created first on a window without the share cache's texture (it fails there) */
     CALL_REMOVE_GONE = 4u,   /* gone.png removed after it */
     CALL_DESTROY_AFTER = 8u, /* every third live model destroyed after it, in both windows */
-    CALL_ONCE = 16u          /* the first run only (the corner limit: 179 MB of indices each) */
+    CALL_ONCE = 16u,         /* the first run only (the corner limit: 179 MB of indices each) */
+    CALL_STALE_ERROR = 32u   /* from memory: its preparing thread leaves an unrelated SDL error first (STALE_ERROR) */
 };
 
 typedef struct SmokeCall {
@@ -693,6 +714,8 @@ static const SmokeCall smoke_calls[] = {
     { "bad_decode.gltf", 0u, true, EXPECT_CREATE_FAILS, 0u },
     { "bad_embedded_first.gltf", FLAG_SHARE, false, EXPECT_CREATE_FAILS, 0u },
     { "bad_embedded_first.glb", FLAG_SHARE, true, EXPECT_CREATE_FAILS, 0u },
+    { "empty.gltf", FLAG_SHARE, true, EXPECT_CREATE_FAILS, CALL_STALE_ERROR },
+    { "empty_orm.gltf", 0u, true, EXPECT_CREATE_FAILS, CALL_STALE_ERROR },
     { "bad_decode.gltf", FLAG_SHARE | FLAG_IGNORE, false, EXPECT_OK, CALL_DESTROY_AFTER },
     { "@flat-corner-limit.gltf", 0u, false, EXPECT_PREPARE_FAILS, CALL_ONCE },
     { "nomesh.gltf", 0u, true, EXPECT_PREPARE_FAILS, 0u },
@@ -722,6 +745,7 @@ typedef struct PrepareCall {
     char path[PATH_CAPACITY];
     uint32_t flags;
     bool memory;
+    bool stale_error;
     BTBHGPUModelReport report;
     BTBHGPUModelPrepared *prepared;
     SDL_ThreadID thread;
@@ -735,6 +759,11 @@ static int SDLCALL prepare_thread(void *data) {
         size_t size = 0u;
         void *bytes = SDL_LoadFile(call->path, &size);
         if (bytes != NULL) {
+            if (call->stale_error) {
+                /* (As a host thread may hold one from earlier work, after its own read, which cleared SDL's: no read
+                   of the prepare's before the empty image's, so only the prepare's own clearing keeps it out.) */
+                (void)SDL_SetError("%s", STALE_ERROR);
+            }
             call->prepared = btbh_gpu_model_prepare_memory(bytes, size, call->path, call->flags, &call->report);
             /* (Read during the call only: overwritten before it is freed.) */
             memset(bytes, 0xCD, size);
@@ -751,6 +780,7 @@ static void prepare_call_set(PrepareCall *prepare, const SmokeCall *call) {
     call_path(call->file, prepare->path);
     prepare->flags = call->flags;
     prepare->memory = call->memory;
+    prepare->stale_error = (call->special & CALL_STALE_ERROR) != 0u;
 }
 
 /* The calls prepared at once, each on a thread of its own. */
@@ -1161,6 +1191,11 @@ static void run_call(Side *a, Side *b, BTBHGPUWindow *elsewhere, const SmokeCall
             (unsigned)created.report.material_count);
     } else {
         compare_failures(what, &loaded, &created);
+        if ((call->special & CALL_STALE_ERROR) != 0u) {
+            CHECK(strstr(created.report.message, STALE_ERROR) == NULL && strstr(created.error, STALE_ERROR) == NULL,
+                "%s: the create reported the preparing thread's earlier error: \"%s\", SDL \"%s\"", what,
+                created.report.message, created.error);
+        }
         printf("create fails %s: %s\n", what, created.report.message);
         /* Left as it was: created again, it fails again as a second load_ex does. */
         char again[PATH_CAPACITY + 96];
@@ -1431,8 +1466,9 @@ static void run_refusals(BTBHGPUDevice *device) {
     btbh_gpu_window_destroy(window);
 }
 
-/* A prepare with no device, one through the last device's shutdown, and their creates on a later device's window
-   against load_ex there. */
+/* A prepare with no device (no decode worker starts: its images are decoded on its own thread, so no worker can
+   outlive the devices or a host's SDL_Quit), one through the last device's shutdown, and their creates on a later
+   device's window against load_ex there. */
 static int run_lifetimes(void) {
     printf("-- a prepare with no device, one through the last device's shutdown\n");
     btbh_gpu_decode_test_set_threads(2u);
@@ -1445,9 +1481,10 @@ static int run_lifetimes(void) {
     CHECK(no_device.prepared != NULL, "the prepare with no device: %s", no_device.report.message);
     BTBHGPUDecodeTestStats started;
     btbh_gpu_decode_test_stats(&started);
-    CHECK(started.threads_running == 2u && started.pool_starts == before.pool_starts + 1u,
-        "the prepare with no device started %u workers (%u starts)", (unsigned)started.threads_running,
-        (unsigned)(started.pool_starts - before.pool_starts));
+    CHECK(started.threads_running == 0u && started.pool_starts == before.pool_starts && started.jobs == before.jobs,
+        "the prepare with no device started %u workers (%u starts, %llu jobs queued)",
+        (unsigned)started.threads_running, (unsigned)(started.pool_starts - before.pool_starts),
+        (unsigned long long)(started.jobs - before.jobs));
 
     BTBHGPUDevice *device = open_device();
     if (device == NULL) {
@@ -1473,6 +1510,8 @@ static int run_lifetimes(void) {
     SDL_WaitThread(thread, NULL);
     BTBHGPUDecodeTestStats after;
     btbh_gpu_decode_test_stats(&after);
+    CHECK(queued.pool_starts == started.pool_starts + 1u, "the prepare beside a device started the pool %u times",
+        (unsigned)(queued.pool_starts - started.pool_starts));
     CHECK(stopped.pool_stops == started.pool_stops + 1u && stopped.threads_running == 0u,
         "the last device's shutdown stopped the pool %u times, %u threads left",
         (unsigned)(stopped.pool_stops - started.pool_stops), (unsigned)stopped.threads_running);

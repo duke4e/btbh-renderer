@@ -17,7 +17,7 @@ thread into a prepared model of CPU memory only; the textures and the geometry's
 `load_ex`'s calls in its order, and make `load_ex`'s model to the byte. Additive and opt-in: one opaque type, four
 calls, one `HAS_` macro and the Swift layer's mirror. `load_ex` now shares its steps with the two halves; its results
 are the base build's to the byte (Identity). No shader changes. Design, audit and decisions:
-[RFC 0025 phase 1](docs/rfc/0025-batch-load.md).
+[RFC 0025 phase 1](docs/rfc/0025-batch-load.md). Review 1's fixes are in (below).
 
 #### Added
 
@@ -29,8 +29,9 @@ are the base build's to the byte (Identity). No shader changes. Design, audit an
   where it has no NORMAL, joints and weights packed, its joint bounds) and the model's bounds; the materials' factors;
   and, unless `import_flags` has `BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES`, every material image decoded to RGBA8
   (on the decode workers and the calling thread, as a load's) and each ORM composed. The file and cgltf's data are freed
-  before it returns. Any thread, several at once; it needs no window or device to exist. NULL with the report saying
-  why: `BTBH_GPU_INVALID_ARGUMENT` for a NULL path, `BTBH_GPU_DEVICE_FAILURE` with `load_ex`'s message for a file it
+  before it returns. Any thread, several at once; it needs no window or device to exist (with no live device it decodes
+  its images on its own thread and starts no decode worker). NULL with the report saying why:
+  `BTBH_GPU_INVALID_ARGUMENT` for a NULL path, `BTBH_GPU_DEVICE_FAILURE` with `load_ex`'s message for a file it
   can't read or parse, no instantiated triangle mesh, a primitive it can't unpack, no memory. On success the report is
   `load_ex`'s (the bounds, the mesh and material counts). A texture that would fail is the create's to report, at its
   slot's turn.
@@ -55,8 +56,10 @@ are the base build's to the byte (Identity). No shader changes. Design, audit an
   printed on a line of its own after the device thread's lines: `BTBH_GPU_LOAD_TIMES   prepared off the device thread:
   N model prepares (F failed) took ... ms on their threads: read model files ..., read image files ..., glTF parse ...,
   buffers ..., validate ..., decode ... (and ... on the decode workers; N images), CPU conversions ..., geometry unpack
-  ..., waiting for the workers ...`. A create (`model_create`) is counted with the models on the device thread's lines,
-  whose words are unchanged.
+  ..., waiting for the workers ...`. A create is counted with the models on the device thread's lines, whose words are
+  unchanged; at level 2 its own line says `call=model_create` (a prepare's `call=model_prepare`), so a script that sums
+  the `call=model` lines leaves the creates out. The device thread's "decoded sources so far" totals count the
+  prepares' decodes too: an image a prepare decoded and a `load_ex` decoded again counts as decoded more than once.
 - **The Swift layer:** `GPUModelPrepared` (a final class, `@unchecked Sendable`: one thread at a time), made by
   `init(path:flags:)` or `init(bytes:path:flags:)` on any thread (throwing the report's message), with `bounds`,
   `meshCount` and `materialCount`, and destroyed in `deinit`; `GPUWindowProbe.createModel(_:)` and
@@ -69,10 +72,13 @@ are the base build's to the byte (Identity). No shader changes. Design, audit an
 - **`load_ex`'s steps are shared with the two halves,** its calls and their order unchanged: the geometry's decode
   split at its upload into an unpack (the drawn vertices, positions, joint bounds and bounds; the reversed indices) and
   the upload of the arena range, `load_ex` running the two for each primitive in turn as before; the materials' factors
-  a function of their own; one walk of the texture slots in load order for `load_ex` and the create (each slot's source
-  found with the same code, its pixels from `load_ex`'s decode set or the prepared slot, its texture made and shared the
-  same way); the parse from a file or from memory with the same options, buffers and validation. Byte for byte against
-  the base build (Identity).
+  a function of their own; each texture slot's source found with the same code (`btbh_gpu_model_texture_source`) and
+  its texture made with the same calls (`btbh_gpu_window_texture_load_decoded`, `_create_rgba8_mipmapped`); the parse
+  from a file or from memory with the same options, buffers and validation. The walk of the slots and the share
+  cache's logic around each slot (the find and the hit, the kind the load log counts, the fallback messages, the share
+  add) are written twice, `load_ex`'s in `btbh_gpu_model_load_gltf_materials` and the create's in
+  `btbh_gpu_model_create_slot`: they match today, and the smoke holds them together (Known). Byte for byte against the
+  base build (Identity).
 
 #### Identity
 
@@ -86,7 +92,7 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   used bytes after each call. 124 calls (96 models, 28 failures), 114 primitives, 194 textures: the two dumps' 2,142
   lines are the same.
 - **Prepare and create against `load_ex`:** the smoke (Checks): every success to the byte, every failure (64) with
-  `load_ex`'s message and SDL error.
+  `load_ex`'s message and SDL error (76 since review 1).
 - **Shaders:** none changed: all 465 outputs are the base build's (`a12d287d7`, `btbh-wt-0360-midtier-base`) byte
   for byte.
 - **Frames:** this branch's identity captures against the base build's (`a12d287d7`, the 0.36.0 session's): the
@@ -148,23 +154,26 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   refused with the renderer's words; from bytes without sharing: textures of its own, the same metadata; a missing file
   and empty bytes refused). `GPUDeviceProbe`'s C-string helper is `nonisolated` now, so `GPUModelPrepared` (made on
   any thread) can use it.
-- **`btbh_gpu_model_prepare_smoke`** (50,655 checks, about 7 s): two hidden windows on one device in step, A loading
-  each call with `load_ex`, B preparing it on a new SDL thread (from the file, or from its bytes, overwritten after the
-  prepare returns) and creating it on the device thread. 61 calls: static, skinned, flat-normal, sparse, mirrored and
-  index-less models; glTF and GLB; external and embedded images, the shared-texture material with and without sharing,
-  ORMs of one image and of two, with and without `IGNORE_MATERIAL_TEXTURES`; texture failures the create reports (an
-  image that doesn't decode, one missing, an ORM's, a corrupt embedded image, the first of several), each created twice;
+- **`btbh_gpu_model_prepare_smoke`** (53,350 checks since review 1, 7 to 17 s by the machine's load): two hidden
+  windows on one device in step, A loading each call with `load_ex`, B preparing it on a new SDL thread (from the file,
+  or from its bytes, overwritten after the prepare returns) and creating it on the device thread. 63 calls: static,
+  skinned, flat-normal, sparse, mirrored and index-less models; glTF and GLB; external and embedded images, the
+  shared-texture material with and without sharing, ORMs of one image and of two, with and without
+  `IGNORE_MATERIAL_TEXTURES`; texture failures the create reports (an image that doesn't decode, one missing, an ORM's,
+  a corrupt embedded image, the first of several; an empty image file, a single slot's and an ORM's, prepared from
+  memory on a thread that first left an unrelated SDL error, which the create must not report), each created twice;
   failures the prepare reports (the flat corner limit, no meshes, a parse failure); a slot the share cache gives though
   its image is gone (it fails first on a window without the share, then succeeds); two prepares at once; models
   destroyed midway, then the rest one by one. After each call: the reports (and the prepare's), SDL's error after a
   failure, the uploads by kind, every model field, primitive offsets and arrays, the vertex and index bytes read back,
   each material's factors and every texel of every mip, which slots share, the windows' texture counts, share caches
   and both arenas' used bytes. Run three times: no decode workers, 2 workers with the load log (its prepare and create
-  counts; the prepares' sums hold no texture creation, upload or mips), 2 without. 183 calls, 143 models, 170
-  primitives, 233 textures, 64 failures matched, 1.41 GB read back: 0 failed. Then the refusals (NULL arguments, a NULL
+  counts; the prepares' sums hold no texture creation, upload or mips), 2 without. 189 calls, 143 models, 170
+  primitives, 233 textures, 76 failures matched, 1.42 GB read back: 0 failed. Then the refusals (NULL arguments, a NULL
   report, a window not claimed, a device shut down, a spent prepared model: nothing made and the prepared model left), a
-  prepare with no device, one running through the last device's shutdown (16 images of 1024 x 1024: 3 to 5 jobs not
-  started when the workers stopped, run by the preparing thread) and their creates on a later device against `load_ex`.
+  prepare with no device (no worker started, no job queued: its images decoded on its own thread), one running through
+  the last device's shutdown (16 images of 1024 x 1024: 0 to 5 jobs not started when the workers stopped, by the run's
+  timing, run by the preparing thread) and their creates on a later device against `load_ex`.
 - **`btbh_gpu_scene_order_test`:** `BTBH_GPU_HAS_MODEL_PREPARE`.
 
 #### Decisions (the renderer's, recorded in the RFC)
@@ -201,6 +210,12 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
    `pub fn prepare_model_detached(path: &Path, bytes: &[u8], flags: u32) -> Result<PreparedModel, String>`, calling
    `btbh_gpu_model_prepare_memory` with `c_path(path)` and giving back
    `format!("model {}: {}", path.display(), message(&report.message))` on NULL, as `load_model_flags` words it.
+   SDL keeps state for each thread that sets an SDL error, and a failed prepare's read sets one on the `kaiju-load`
+   thread (`Worker::start`, `v2-render/src/kaiju_stream.rs` 473-484 at v2 `2b83f2f54`: a `std::thread`, not SDL's):
+   call `SDL_CleanupTLS()` after its job loop ends, or that state leaks with the thread. Declare it beside
+   `SDL_InitSubSystem` in `btbh-gpu-sys`'s `extern "C"` block (`src/lib.rs` 63): `pub fn SDL_CleanupTLS();`. v2 makes
+   its device before the picker's first prepare, so SDL's thread-local storage is set up already (the header's other
+   rule: with no device, `SDL_Init` before prepares on several threads).
 4. **`Gpu::create_prepared(&self, prepared: &mut PreparedModel, path: &Path) -> Result<Model, String>`:** calls
    `ffi::btbh_gpu_window_model_create_prepared(self.window, prepared.ptr, &mut report)`; on NULL the same error
    format (the prepared model is left: drop it, or create it again); on success the rest of `load_model_flags`
@@ -221,7 +236,10 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
    upload into the window's arenas.
 7. **The load log:** with `BTBH_GPU_LOG_LOADS` the device thread's lines count each create as a model (their words
    unchanged), and a line `BTBH_GPU_LOAD_TIMES   prepared off the device thread: ...` follows them in a frame with
-   prepares. A script that reads the lines it knows by their words is unaffected.
+   prepares. A script that reads the lines it knows by their words is unaffected, with two exceptions. At level 2
+   (`BTBH_GPU_LOG_LOADS=2`) a create's own line says `call=model_create`, not `call=model`: a script that sums the
+   `call=model ` lines for the device thread's model time must add `call=model_create`. And the summary's "decoded
+   sources so far" counts the prepares' decodes too (with `IGNORE_MATERIAL_TEXTURES` they decode none).
 8. **Check:** `kaiju_load --check` (0 pixels differ over the twelve models), now through the prepared path; the
    staging's `geometry_ms` falls to the create's (Cost). On the phone, the picker's hitch over a press.
 9. **Optional:** `Gpu::load_model`'s textured path could prepare with textures on a worker too (`flags` 0 or
@@ -241,9 +259,28 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   caller's; no Assimp fallback ("Could not parse glTF model"); refusals write a report where `load_ex` leaves it
   untouched; with textures a prepared model holds every decoded image and ORM of the model until the create, and
   decodes images the window's share cache would have given (the same textures).
-- **Floating point:** the unpack gives `load_ex`'s bytes under the default floating-point environment (every new
-  thread's); a host that sets flush-to-zero or another rounding mode on one of the two threads may see a denormal
-  differ in its last bits.
+- **Floating point:** the unpack gives `load_ex`'s bytes when the preparing and the device thread have the same
+  floating-point environment. A new thread starts with its creator's on macOS, iOS, Linux and Android, and with the
+  default (round to nearest, no flush to zero) on Windows; a host that sets flush-to-zero or another rounding mode on
+  one of the two threads may see a denormal differ in its last bits.
+- **Host threads and SDL:** SDL keeps state for each thread that sets an SDL error, and a failed prepare's read sets
+  one: a thread SDL didn't make (a Rust `std::thread`, a Swift `Thread`) should call `SDL_CleanupTLS()` before it
+  exits, or that state leaks. With no device made, call `SDL_Init` (`SDL_Init(0)` is enough) before prepares on several
+  threads: SDL sets up its thread-local storage at its first use without a lock, and two prepares failing at once
+  before that can lose one thread's error (its report's message can come out empty).
+- **The decode workers serve every load and prepare in queue order:** a prepare with textures queues its images ahead
+  of a `load_ex` the device thread starts after it, so the workers can be busy with the prepare's while `load_ex`
+  decodes its own on the device thread, the hitch this release removes. v2's `IGNORE_MATERIAL_TEXTURES` staging queues
+  none and is unaffected; a host that prepares with textures while its device thread loads (ADOPT step 9, CHIMERA, a
+  Swift host) can prefer `IGNORE_MATERIAL_TEXTURES` there. A priority for the jobs a caller waits on is left for later.
+- **The texture and share logic is written twice** (`load_ex`'s slot walk in `btbh_gpu_model_load_gltf_materials`, the
+  create's in `btbh_gpu_model_create_slot`, each with its share find and hit, share kind, fallback messages and share
+  add). They match today (review 1 read them line by line; the smoke compares every slot's texture, share and message),
+  but a change to one must go into the other, with a smoke case.
+- **Swift:** `GPUModelPrepared` and `createModel(_:)` are internal, as `loadModel` is: a host above `GPUResourceBackend`
+  can't reach them yet, and a model from `createModel` isn't in the backend's handle pool. `init(bytes:)` takes
+  `[UInt8]`, so a host holding `Data` copies it. Phase 1's scope: a backend entry point comes with a host that needs
+  one.
 - **Android:** give the prepare an absolute path (SDL makes its relative-path state at its first use without a lock),
   or let the process's first relative read happen on one thread.
 - **stb_image's `invalid_chunk`:** two failing decodes of PNGs with an unknown critical chunk at once race on four
@@ -256,6 +293,39 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   the creates on Metal, against `load_ex` byte for byte.
 - **The Swift layer on macOS** (`swift build`, and `testPreparedModelIsMadeAsLoadModelMakesIt` with the GPU tests).
 - No shader changes, so no gate C beyond the usual.
+
+#### Review 1 (an independent review of `0f1ad6eca`)
+
+No blockers and no important findings; ten nits, all taken (N4 fixed rather than documented):
+- **N1, a stale SDL error in a texture failure:** a read on the preparing thread that fails without setting an SDL
+  error (an empty file, a short read) kept whatever error that thread held from earlier work, and the create set it on
+  the device thread, so the slot's message and `SDL_GetError()` could name an unrelated file. The prepare now clears
+  SDL's error before each image, as a worker does before its read. The smoke's new calls (an empty image, a single
+  slot's and an ORM's, prepared from memory on a thread that first leaves an unrelated error) fail on `0f1ad6eca`'s
+  library (9 checks, with no decode workers) and pass now.
+- **N4, decode workers that outlived `SDL_Quit`:** a prepare made with no device started the workers, and only a
+  device's shutdown stopped them, so a host that called `SDL_Quit` first left threads a later stop couldn't join. The
+  workers now start only while a device is live: the start checks it under the pool's lock, which the last device's
+  shutdown takes after lowering the count, and a prepare with no live device makes no decode set and decodes its images
+  on its own thread (as with `BTBH_GPU_DECODE_THREADS=0`). No worker outlives the devices again, as before 0.37.0, and
+  no host call is needed. The smoke checks that a prepare with no device starts no worker and queues no job, and that
+  the next prepare beside a device starts the pool.
+- **N2, floating point:** the header, Known and the RFC say the bytes match when the two threads have the same
+  environment, and that a new thread starts with its creator's on macOS, iOS, Linux and Android.
+- **N3, host threads:** the header and ADOPT step 3 say to call `SDL_CleanupTLS()` before a thread SDL didn't make
+  exits, and, with no device, `SDL_Init` before prepares on several threads; Known has the race of two prepares failing
+  before `SDL_Init`.
+- **N5:** at the load log's level 2 a create's line says `call=model_create` (the header, ADOPT step 7,
+  `btbh_gpu_internal.h`).
+- **N6:** the device thread's "decoded sources so far" counts the prepares' decodes too (the header, the load log
+  entry above, ADOPT step 7, `btbh_gpu_internal.h`, the RFC). Documented; the list stays one.
+- **N7:** "Changed" no longer says one walk: the slot walk and the share logic are written twice, matched today and
+  held together by the smoke (Known).
+- **N8, N9:** Known: the decode workers serve a background prepare and the device thread's `load_ex` in queue order
+  (v2's `IGNORE_MATERIAL_TEXTURES` staging queues nothing); the Swift entry points aren't reachable from
+  `GPUResourceBackend` yet.
+- **N10:** the stb_image comment in `btbh_gpu_texture.c` names the threads that decode a PNG whose header doesn't scan
+  (loads and prepares, several at once).
 
 ### 0.35.0: a temporal height fade pattern (RFC 0028, phase 2)
 

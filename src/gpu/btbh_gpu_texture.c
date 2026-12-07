@@ -2536,8 +2536,10 @@ static const uint8_t btbh_gpu_decode_png_signature[8] = { 0x89u, 'P', 'N', 'G', 
 /* Whether stb_image's PNG header scan stays inside this head and away from its shared state: it walks the chunks until
    IDAT or tRNS (stb 2.30's stbi__parse_png_file with STBI__SCAN_header), and on a critical chunk it doesn't know it
    writes the chunk's name into a static that isn't thread-local (invalid_chunk). So a worker calls it only when the
-   head reaches IDAT, tRNS or IEND through chunks stb knows, or ancillary ones it skips; else the image is the calling
-   thread's (as one whose header lies past the head). */
+   head reaches IDAT, tRNS or IEND through chunks stb knows, or ancillary ones it skips; else the image is decoded by
+   the thread that loads or prepares the model (as one whose header lies past the head). That is no single thread
+   either: loads on several threads and, since 0.37.0, prepares on any thread each decode such a PNG themselves, and
+   two at once race on invalid_chunk's four bytes, in decodes that fail anyway (0.37.0's CHANGELOG, Known). */
 static bool btbh_gpu_decode_png_scannable(const uint8_t *head, size_t length) {
     size_t at = 8u;
     while (length >= 8u && at <= length - 8u) {
@@ -2923,7 +2925,10 @@ static int SDLCALL btbh_gpu_decode_worker(void *data) {
     return 0;
 }
 
-/* Makes the pool's threads up to `wanted` (the first load with jobs, or the first after a stop). */
+/* Makes the pool's threads up to `wanted` (the first load with jobs, or the first after a stop), only while a device is
+   live: the last device's shutdown lowers the count, then stops the pool under `life`, so a start that sees a live
+   device here is joined by that stop, and one after it sees none (since 0.37.0's review 1: a prepare's set made just
+   before the last device went then has no workers, and its thread runs its jobs itself, as with fewer workers). */
 static void btbh_gpu_decode_pool_start(uint32_t wanted) {
     wanted = SDL_min(wanted, BTBH_GPU_DECODE_THREADS_MAX);
     if (SDL_GetAtomicInt(&btbh_gpu_decode_running) >= (int)wanted) {
@@ -2931,6 +2936,10 @@ static void btbh_gpu_decode_pool_start(uint32_t wanted) {
     }
     BTBHGPUDecodePool *pool = &btbh_gpu_decode_pool;
     SDL_LockMutex(pool->life);
+    if (!btbh_gpu_device_any_live()) {
+        SDL_UnlockMutex(pool->life);
+        return;
+    }
     const uint32_t before = pool->thread_count;
     while (pool->thread_count < wanted) {
         SDL_Thread *thread = SDL_CreateThread(btbh_gpu_decode_worker, "btbh_decode", NULL);
@@ -2977,7 +2986,9 @@ void btbh_gpu_decode_pool_stop(void) {
 
 BTBHGPUDecodeSet *btbh_gpu_decode_set_create(void) {
     const uint32_t threads = btbh_gpu_decode_threads();
-    if (threads == 0u || !btbh_gpu_decode_pool_ready()) {
+    /* (No live device, a prepare's case: no set, so its images are read and decoded on its own thread, as with no
+       workers. Since 0.37.0's review 1.) */
+    if (threads == 0u || !btbh_gpu_device_any_live() || !btbh_gpu_decode_pool_ready()) {
         return NULL;
     }
     BTBHGPUDecodeSet *set = (BTBHGPUDecodeSet *)calloc(1u, sizeof(*set));

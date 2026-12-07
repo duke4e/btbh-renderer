@@ -194,7 +194,13 @@ btbh_gpu_model_prepared_destroy(prepared);                      /* spent or not 
   load) and, with textures, use the renderer's decode workers, which are shared and locked.
 - The decode workers: a prepare with images starts them as a load does (unless `BTBH_GPU_DECODE_THREADS` is 0) and
   they stop at the last device's shutdown, as now; a prepare running through that shutdown decodes its remaining
-  images on its own thread, and one made when no device exists starts them until a device shuts down.
+  images on its own thread, and one made when no device exists starts them until a device shuts down. (As built after
+  review 1: one made with no live device decodes its images on its own thread and starts none, so no worker outlives
+  the devices or a host's `SDL_Quit`.)
+- SDL's per-thread state (as built after review 1): a prepare's failed read sets an SDL error, which makes SDL's
+  thread-local block on that thread; a thread SDL didn't make calls `SDL_CleanupTLS()` before it exits. With no device,
+  the host calls `SDL_Init` before prepares on several threads: SDL sets up its thread-local storage at its first use
+  without a lock, and two failing at once before that can lose one thread's error.
 - `btbh_gpu_window_model_create_prepared`: where `load_ex` is called. One call at a time on a prepared model; the host
   orders prepare, create and destroy by its own hand-over.
 - `btbh_gpu_model_prepared_destroy`: any thread, once no call is using the prepared model.
@@ -240,10 +246,11 @@ What differs, by design:
    0.26.1's peak plus the decode bound.
 
 **Floating point.** The unpack's float maths runs on the preparing thread with the same code and build, so the same
-bytes, given that thread's floating-point environment is the device thread's: round to nearest without flush to zero,
-what every new thread starts with (MXCSR on x86 and FPCR on arm64 are per thread). A host that sets flush-to-zero or
-another rounding mode on one of the two may see a value in the denormal range differ in its last bits. The smoke
-prepares on a new thread and compares.
+bytes, given that thread's floating-point environment is the device thread's (MXCSR on x86 and FPCR on arm64 are per
+thread). A new thread starts with its creator's on macOS, iOS, Linux and Android (C11 7.6 and pthreads), and with the
+default, round to nearest without flush to zero, on Windows. A host that sets flush-to-zero or another rounding mode on
+one of the two may see a value in the denormal range differ in its last bits. The smoke prepares on a new thread and
+compares.
 
 ### Implementation
 
@@ -257,7 +264,8 @@ prepares on a new thread and compares.
      half one walk of the slots in load order, finding each slot's source with the same code (the resolved path, the
      share keys, the refusals before the cache is asked), its pixels from the decode set (`load_ex`) or from the
      prepared slot (create), its texture made with the same call (`btbh_gpu_window_texture_load_decoded`'s and
-     `_create_rgba8_mipmapped`'s), its share made or taken the same way.
+     `_create_rgba8_mipmapped`'s), its share made or taken the same way. (As built: the source and the texture calls
+     are shared, but the walk and the share logic around each slot are written twice, As built below.)
    - The parse: `btbh_gpu_model_parse` from a file; from memory `cgltf_parse` with the same options, then the same
      buffers' load (resolved against `path`) and validation. cgltf points a GLB's binary chunk into the caller's bytes
      without copying them, and everything that reads them (the unpack, the embedded images' decodes) is done before
@@ -280,7 +288,9 @@ prepares on a new thread and compares.
    compositions and unpack. Its sums go into a line of their own in the frame's report ("prepared off the device
    thread"), not into the device thread's totals, whose lines keep their words (v2's scripts read them). A create is a
    timed call (`model_create`, counted with the models): texture creation, uploads, mips, the geometry's upload and the
-   share cache's hits and misses.
+   share cache's hits and misses. (As built: the decoded sources' list is one for every call, so the device thread's
+   "decoded sources so far" counts the prepares' decodes too; at level 2 a create's line says `call=model_create` and a
+   prepare's `call=model_prepare`.)
 5. **Swift.** `GPUModelPrepared`, a final class (`@unchecked Sendable`: one thread at a time), made by
    `init(path:flags:)` or `init(bytes:path:flags:)` (throwing with the report's message) and destroyed in `deinit`;
    `GPUWindowProbe.createModel(_:)` returning `loadModel`'s `GPUModelProbeResource` (its code after the C call shared),
@@ -304,7 +314,7 @@ prepares on a new thread and compares.
 | Animations | not on this path (v2 reads its clips itself; `btbh_gpu_animation_library_load` is any-thread already, its serial under a spinlock) | Not touched |
 | The arenas, the staging pool, the upload batch, the share cache, texture creation, the window's lists | create only | Not touched by prepare |
 | Assimp's fallback | `aiImportFile` keeps its error in a process-wide string without a lock (`gLastErrorString`, `Assimp.cpp`) | No: prepare doesn't fall back |
-| Floating point | the thread's environment | The same bytes under the default environment (Identity) |
+| Floating point | the thread's environment | The same bytes when the two threads' environments match (Identity) |
 
 ### Decisions
 
@@ -418,6 +428,18 @@ differs from the text above, or settles what it left open:
 - **Open questions:** 1 is settled (v2 welcomed `_prepare_memory`; the CHANGELOG's ADOPT prepares from its worker's
   bytes); 3 rests on v2's confirmation that the design fits (the device thread's lines keep their words); 2 and 4 stay
   open, v2's and later's.
+- **The texture and share logic is written twice:** `load_ex` keeps its walk in `btbh_gpu_model_load_gltf_materials`
+  and the create has its own in `btbh_gpu_model_create_slot`; each slot's source (`btbh_gpu_model_texture_source`) and
+  texture calls are shared, but the share find and hit, the share kind the load log counts, the fallback messages and
+  the share add are in both. They match today; the smoke compares every slot's texture, share and message. Small
+  helpers both call would make them one; not needed for v2.
+- **Review 1** (an independent review of `0f1ad6eca`: no blockers, no important findings, ten nits, all taken; the
+  CHANGELOG's "Review 1"): the prepare clears SDL's error before each image, so a read that fails without setting one
+  (an empty file) keeps no stale error of the host's thread; the decode workers start only while a device is live, so
+  a prepare with no device decodes on its own thread and no worker outlives `SDL_Quit`; the floating-point wording,
+  SDL's per-thread state on a host's threads (`SDL_CleanupTLS()`; `SDL_Init` before prepares with no device), the load
+  log's `call=model_create` and shared decoded-sources list, the two copies of the share logic, the workers' queue
+  order against a device thread's `load_ex`, and the Swift layer's scope are in the header and the CHANGELOG.
 
 ## Phase 2: the batch load (after v2's start run)
 

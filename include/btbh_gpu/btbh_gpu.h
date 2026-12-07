@@ -3981,15 +3981,25 @@ typedef struct BTBHGPUModelPrepared BTBHGPUModelPrepared;
  * reports it at its slot's turn, as load_ex does, unless the window's share cache gives that slot. NULL report: NULL,
  * nothing done.
  * Threads: any thread, several at once. It touches no window, device, texture, upload or window list, and needs no
- * window or device to exist. With images it uses the decode workers, which a model load starts and the last device's
- * shutdown stops: a prepare running through that shutdown decodes the rest of its images itself, and one made while no
- * device exists starts them until a device shuts down. On Android give it an absolute path: SDL makes the state it
- * reads a relative path through (the asset manager, the internal storage path) at its first use without a lock, so let
- * the process's first relative read happen on one thread first. The unpack's float maths gives load_ex's bytes under
- * the thread's default floating-point environment (round to nearest, no flush to zero: every new thread's); a host
- * that changes it on the preparing or the device thread may see a value in the denormal range differ in its last bits.
- * BTBH_GPU_LOG_LOADS counts it as a call of its own ("model_prepare"), its sums printed apart, on a line
- * "BTBH_GPU_LOAD_TIMES   prepared off the device thread: ..." after the device thread's lines, which keep their words. */
+ * window or device to exist. With images, while a device is live, it uses the decode workers, which a model load
+ * starts and the last device's shutdown stops (a prepare running through that shutdown decodes the rest of its images
+ * itself); with no live device it decodes them all on its own thread and starts no worker. The workers take every
+ * load's and prepare's images in the order they were queued: a prepare with textures can keep them from a load_ex on
+ * the device thread, which then decodes its own images itself (with IGNORE_MATERIAL_TEXTURES a prepare queues none).
+ * SDL keeps state for each thread that sets an SDL error (a failed read sets one): on a thread SDL didn't make (a
+ * host's own), call SDL_CleanupTLS() before it exits, or that state leaks. With no device made yet, call SDL_Init
+ * (SDL_Init(0) is enough) on one thread before prepares on several: SDL otherwise sets up its thread-local storage at
+ * its first use without a lock, and two prepares failing at once can lose one thread's error (its report's message can
+ * come out empty). On Android give it an absolute path: SDL makes the state it reads a relative path through (the
+ * asset manager, the internal storage path) at its first use without a lock, so let the process's first relative read
+ * happen on one thread first. The unpack's float maths gives load_ex's bytes when the preparing and the device thread
+ * have the same floating-point environment (rounding mode, flush to zero): a new thread starts with its creator's on
+ * macOS, iOS, Linux and Android, and with the default (round to nearest, no flush to zero) on Windows; a host that
+ * changes it on one of the two threads may see a value in the denormal range differ in its last bits.
+ * BTBH_GPU_LOG_LOADS counts it as a call of its own ("model_prepare"; at level 2 its line says call=model_prepare),
+ * its sums printed apart, on a line "BTBH_GPU_LOAD_TIMES   prepared off the device thread: ..." after the device
+ * thread's lines, which keep their words. Those lines' "decoded sources so far" totals count the prepares' decodes too:
+ * an image a prepare decoded and a load_ex decoded again counts as decoded more than once. */
 BTBHGPUModelPrepared *btbh_gpu_model_prepare(
     const char *path,
     uint32_t import_flags,
@@ -4030,7 +4040,8 @@ BTBHGPUModelPrepared *btbh_gpu_model_prepare_memory(
  * the images the window's share cache would have given (the textures are the same).
  * Threads: where btbh_gpu_window_model_load_ex is called, the thread that made the device for batched uploads. One
  * call at a time on a prepared model: the host hands it over from the preparing thread (its own queue or channel orders
- * the two). BTBH_GPU_LOG_LOADS counts it with the models ("model_create"). */
+ * the two). BTBH_GPU_LOG_LOADS counts it with the models on the device thread's lines; at level 2 its own line says
+ * call=model_create, not call=model (a script that sums the call=model lines leaves the creates out). */
 BTBHGPUModel *btbh_gpu_window_model_create_prepared(
     BTBHGPUWindow *window,
     BTBHGPUModelPrepared *prepared,

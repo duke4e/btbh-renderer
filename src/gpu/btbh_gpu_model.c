@@ -4262,13 +4262,17 @@ static bool btbh_gpu_model_prepare_orm_outcome(
 }
 
 /* Each image taken from the decode set in queue order (or read and decoded here) and kept, SDL's error of a failed
-   read with it; then each ORM slot's outcome; then the pixels only ORMs read freed. False without memory. */
+   read with it; then each ORM slot's outcome; then the pixels only ORMs read freed. False without memory. SDL's error
+   is cleared before each image, as a worker clears it before its read (btbh_gpu_decode_head): a read that fails
+   without setting one (an empty file, a short read) then keeps none, and the create reports what load_ex's read
+   reports on the device thread, never an error the host's thread held from earlier work (since 0.37.0's review 1). */
 static bool btbh_gpu_model_prepare_images(
     BTBHGPUModelPrepared *prepared,
     BTBHGPUDecodeSet *set
 ) {
     for (uint32_t index = 0u; index < prepared->image_count; index += 1u) {
         BTBHGPUPreparedImage *image = &prepared->images[index];
+        SDL_ClearError();
         const BTBHGPUDecodeResult *taken = image->path != NULL
             ? btbh_gpu_decode_set_take_file(set, image->path)
             : btbh_gpu_decode_set_take_memory(set, image->memory, image->memory_size);
