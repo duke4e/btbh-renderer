@@ -1,5 +1,7 @@
-sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backend, for btbh-renderer's pipeline cache
-(since 0.27.0; BTBHGPUDeviceOptions.pipeline_cache_path, btbh_gpu.h). Hook version 2 (Round 10's diagnostic was 1).
+sdl-vk-pipeline-cache.patch: btbh-renderer's two opt-in changes to SDL 3.4.22's Vulkan GPU backend: a VkPipelineCache
+for the renderer's pipeline cache (since 0.27.0; BTBHGPUDeviceOptions.pipeline_cache_path, btbh_gpu.h; hook version 2,
+Round 10's diagnostic was 1), and since 0.34.1 Android's swapchain pre-rotation (BTBH_GPU_DEVICE_PRETRANSFORM). The
+file keeps its name: Be The Bullet Hell v2's Android build (tools/build-android.sh) applies it as it is.
 
 - Applies to SDL release-3.4.22 (external/SDL at 4efb4a0d), C only, one file (src/gpu/vulkan/SDL_gpu_vulkan.c); SDL's
   version, its public headers, its exports and its Java glue are untouched. From the SDL source root (a copy: the
@@ -8,7 +10,11 @@ sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backe
       git apply /path/to/btbh-renderer/patches/sdl-vk-pipeline-cache.patch
   (or, outside a git work tree: patch -p1 < .../sdl-vk-pipeline-cache.patch). The renderer's CMake does this for a
   desktop build with -DBTBH_SDL_PATCH_PIPELINE_CACHE=ON (a copy in the build folder).
-- Without the creation property below, a device runs exactly as unpatched: both create calls get VK_NULL_HANDLE.
+- Each change is off unless its creation property asks for it: without them a device runs exactly as unpatched, on
+  every platform.
+
+The pipeline cache:
+- Without the creation property below, both create calls get VK_NULL_HANDLE.
 - With SDL.gpu.device.create.vulkan.btbh_pipeline_cache true, the device makes one empty VkPipelineCache after its
   logical device; vkCreateGraphicsPipelines and vkCreateComputePipelines take it (it is internally synchronised for
   them: no VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT). It is destroyed before the logical device.
@@ -24,14 +30,51 @@ sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backe
   has made pipelines) and when vkCreatePipelineCache fails with the data, the empty cache then kept. The renderer finds
   the hook at run time, so an unpatched SDL (static or shared) keeps working: no hook, no cache. The file, its format
   and when it is saved are the renderer's.
-- Drop this patch once SDL has a pipeline cache of its own (libsdl-org/SDL#11629): the renderer's checks and its file
+- Drop this part once SDL has a pipeline cache of its own (libsdl-org/SDL#11629): the renderer's checks and its file
   stay, its hook lookup then reads SDL's API instead.
 
+The pre-rotation (since btbh-renderer 0.34.1):
+- Unpatched, SDL makes every Android swapchain with preTransform IDENTITY (VULKAN_INTERNAL_CreateSwapchain) and ignores
+  VK_SUBOPTIMAL_KHR there, so while the display isn't in its natural orientation the compositor rotates each frame; on
+  a Xiaomi 12X (Adreno 650) running Be The Bullet Hell v2 in landscape, SurfaceFlinger composed the game on the GPU
+  every frame ("Comp Type CLIENT, Transform ROT_90"), beside the game's own work.
+- Only on Android, and only for a device whose creation properties set SDL.gpu.device.create.vulkan.btbh_prerotate
+  true (elsewhere the property is ignored, and other platforms take currentTransform as unpatched):
+  - the device's properties hold SDL.gpu.device.vulkan.btbh_prerotate = true (how the renderer tells a patched SDL);
+  - a swapchain's preTransform is the surface's currentTransform when that is IDENTITY, ROTATE_90, ROTATE_180 or
+    ROTATE_270 and supported (a mirror, or anything else: IDENTITY, as unpatched); for 90 and 270 degrees its
+    imageExtent is the window's pixel size swapped (the display's natural orientation: a 2400 x 1080 window gets
+    1080 x 2400 images), clamped to the surface's limits;
+  - each swapchain's creation sets the window property SDL.gpu.vulkan.btbh_prerotate_degrees (a number: the transform's
+    clockwise degrees, 0, 90, 180 or 270), which the app reads after each acquire (cleared when the window is released);
+  - VK_SUBOPTIMAL_KHR from vkAcquireNextImageKHR (the image is still used) or vkQueuePresentKHR (Android's answer while
+    the preTransform isn't the surface's current transform) asks the surface's capabilities again, and the swapchain is
+    made again at the next acquire when the transform it would take now isn't its own: the 180-degree flip between the
+    two landscapes, which changes no size and so sends no resize. A transform that stays (a mirror kept IDENTITY) makes
+    nothing again: no re-make every frame.
+- SDL_WaitAndAcquireGPUSwapchainTexture's width and height are the image's own: for 90 and 270 degrees the window's
+  pixel size swapped (1080 x 2400). The app draws its frame at the window's size and rotates it into the image
+  (btbh-renderer: production_prerotate.frag), so the layer reaches the compositor with transform 0 and the display
+  hardware shows it. Viewports, scissors and the window's sizes are SDL's as unpatched; only the swapchain texture is
+  rotated.
+- Drop this part once SDL pre-rotates Android swapchains itself (an opt-in of its own): the renderer's rotation then
+  reads SDL's transform instead.
+
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..ea4e81e 100644
+index f4da635..baf8ffe 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -1218,6 +1218,11 @@ struct VulkanRenderer
+@@ -704,6 +704,9 @@ typedef struct WindowData
+     SDL_GPUFence *inFlightFences[MAX_FRAMES_IN_FLIGHT];
+ 
+     Uint32 frameCounter;
++
++    // BTBH patch (pre-rotation): the swapchain's preTransform, IDENTITY unless the device pre-rotates (Android only).
++    VkSurfaceTransformFlagBitsKHR btbhPreTransform;
+ } WindowData;
+ 
+ typedef struct SwapchainSupportDetails
+@@ -1218,6 +1221,14 @@ struct VulkanRenderer
      SDL_Mutex *descriptorSetLayoutFetchLock;
      SDL_Mutex *windowLock;
  
@@ -40,10 +83,141 @@ index f4da635..ea4e81e 100644
 +    VkPipelineCache pipelineCache;
 +    size_t pipelineCacheEmptySize;
 +
++    // BTBH patch (pre-rotation): the creation properties asked for pre-rotated swapchains (only ever true on Android).
++    bool btbhPrerotate;
++
      Uint8 defragInProgress;
  
      VulkanMemoryAllocation **allocationsToDefrag;
-@@ -5071,6 +5076,11 @@ static void VULKAN_DestroyDevice(
+@@ -4615,6 +4626,77 @@ static bool VULKAN_INTERNAL_VerifySwapPresentMode(
+     return false;
+ }
+ 
++/* BTBH patch (pre-rotation; btbh-renderer 0.34.1, for Be The Bullet Hell): Android's swapchain pre-rotation, for a
++   device whose creation properties set BTBH_PROP_CREATE_PREROTATE_BOOLEAN true. Unpatched (and without the property)
++   SDL makes every Android swapchain with IDENTITY, so while the display isn't in its natural orientation the compositor
++   rotates the app's buffer, on the GPU where the display hardware won't. With it the swapchain takes the surface's
++   currentTransform when that is IDENTITY or a rotation (else IDENTITY), its extent the window's size swapped for 90 and
++   270 degrees, and the app draws its frames rotated: the transform is the window property
++   BTBH_PROP_WINDOW_PREROTATE_DEGREES_NUMBER (clockwise degrees: 0, 90, 180, 270), set at each swapchain's creation.
++   VK_SUBOPTIMAL_KHR from an acquire or a present (Android's answer while the transform isn't the surface's) makes the
++   swapchain again at the next acquire when the transform it would take now differs (the landscape flip changes no
++   size). Other platforms take currentTransform already: nothing changes there. */
++#define BTBH_PROP_CREATE_PREROTATE_BOOLEAN        "SDL.gpu.device.create.vulkan.btbh_prerotate"
++#define BTBH_PROP_PREROTATE_BOOLEAN               "SDL.gpu.device.vulkan.btbh_prerotate"
++#define BTBH_PROP_WINDOW_PREROTATE_DEGREES_NUMBER "SDL.gpu.vulkan.btbh_prerotate_degrees"
++
++#ifdef SDL_PLATFORM_ANDROID
++static VkSurfaceTransformFlagBitsKHR VULKAN_INTERNAL_BTBHPreTransform(
++    VulkanRenderer *renderer,
++    const VkSurfaceCapabilitiesKHR *capabilities)
++{
++    const VkSurfaceTransformFlagBitsKHR current = capabilities->currentTransform;
++
++    if (!renderer->btbhPrerotate || !(capabilities->supportedTransforms & current)) {
++        return VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    }
++    switch (current) {
++    case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
++    case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
++    case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
++        return current;
++    default:
++        return VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    }
++}
++
++static Sint64 VULKAN_INTERNAL_BTBHPreTransformDegrees(VkSurfaceTransformFlagBitsKHR transform)
++{
++    switch (transform) {
++    case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
++        return 90;
++    case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
++        return 180;
++    case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
++        return 270;
++    default:
++        return 0;
++    }
++}
++
++// VK_SUBOPTIMAL_KHR from an acquire or a present of a pre-rotating device's window: the swapchain is made again at the
++// next acquire when the transform it would take now isn't its own (a mirror stays IDENTITY: no re-make every frame).
++static void VULKAN_INTERNAL_BTBHCheckPreTransform(
++    VulkanRenderer *renderer,
++    WindowData *windowData)
++{
++    VkSurfaceCapabilitiesKHR capabilities;
++
++    if (!renderer->btbhPrerotate || windowData->surface == VK_NULL_HANDLE) {
++        return;
++    }
++    if (renderer->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
++            renderer->physicalDevice,
++            windowData->surface,
++            &capabilities) != VK_SUCCESS) {
++        return; // (A lost surface is the next acquire's to meet.)
++    }
++    if (VULKAN_INTERNAL_BTBHPreTransform(renderer, &capabilities) != windowData->btbhPreTransform) {
++        windowData->needsSwapchainRecreate = true;
++    }
++}
++#endif
++
+ /* It would be nice if VULKAN_INTERNAL_CreateSwapchain could return a bool.
+  * Unfortunately, some Win32 NVIDIA drivers are stupid
+  * and will return surface extents of (0, 0)
+@@ -4721,6 +4803,22 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+         swapchainSupportDetails.capabilities.maxImageExtent.height);
+ #endif
+ 
++#ifdef SDL_PLATFORM_ANDROID
++    // BTBH patch (pre-rotation): IDENTITY unless the device pre-rotates; rotated 90 or 270 degrees, the images have the
++    // window's size swapped (the display's natural orientation).
++    windowData->btbhPreTransform = VULKAN_INTERNAL_BTBHPreTransform(renderer, &swapchainSupportDetails.capabilities);
++    if (windowData->btbhPreTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
++        windowData->btbhPreTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
++        windowData->width = SDL_clamp(
++            windowData->swapchainCreateHeight,
++            swapchainSupportDetails.capabilities.minImageExtent.width,
++            swapchainSupportDetails.capabilities.maxImageExtent.width);
++        windowData->height = SDL_clamp(windowData->swapchainCreateWidth,
++            swapchainSupportDetails.capabilities.minImageExtent.height,
++            swapchainSupportDetails.capabilities.maxImageExtent.height);
++    }
++#endif
++
+     if (swapchainSupportDetails.capabilities.maxImageCount > 0 &&
+         requestedImageCount > swapchainSupportDetails.capabilities.maxImageCount) {
+         requestedImageCount = swapchainSupportDetails.capabilities.maxImageCount;
+@@ -4776,7 +4874,8 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+     swapchainCreateInfo.queueFamilyIndexCount = 0;
+     swapchainCreateInfo.pQueueFamilyIndices = NULL;
+ #ifdef SDL_PLATFORM_ANDROID
+-    swapchainCreateInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    // BTBH patch (pre-rotation): IDENTITY, as unpatched, unless the device pre-rotates.
++    swapchainCreateInfo.preTransform = windowData->btbhPreTransform;
+ #else
+     swapchainCreateInfo.preTransform = swapchainSupportDetails.capabilities.currentTransform;
+ #endif
+@@ -4935,6 +5034,16 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+         }
+     }
+ 
++#ifdef SDL_PLATFORM_ANDROID
++    // BTBH patch (pre-rotation): the transform the app draws this swapchain's frames with.
++    if (renderer->btbhPrerotate) {
++        SDL_SetNumberProperty(
++            SDL_GetWindowProperties(windowData->window),
++            BTBH_PROP_WINDOW_PREROTATE_DEGREES_NUMBER,
++            VULKAN_INTERNAL_BTBHPreTransformDegrees(windowData->btbhPreTransform));
++    }
++#endif
++
+     windowData->needsSwapchainRecreate = false;
+     return true;
+ }
+@@ -5071,6 +5180,11 @@ static void VULKAN_DestroyDevice(
      SDL_DestroyMutex(renderer->descriptorSetLayoutFetchLock);
      SDL_DestroyMutex(renderer->windowLock);
  
@@ -55,7 +229,7 @@ index f4da635..ea4e81e 100644
      renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
      renderer->vkDestroyInstance(renderer->instance, NULL);
  
-@@ -5088,6 +5098,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
+@@ -5088,6 +5202,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
      return renderer->props;
  }
  
@@ -212,7 +386,7 @@ index f4da635..ea4e81e 100644
  static DescriptorSetCache *VULKAN_INTERNAL_AcquireDescriptorSetCache(
      VulkanRenderer *renderer)
  {
-@@ -6614,10 +6774,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -6614,10 +6878,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -225,7 +399,7 @@ index f4da635..ea4e81e 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -6750,9 +6910,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
+@@ -6750,9 +7014,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
      vkShaderCreateInfo.basePipelineHandle = (VkPipeline)VK_NULL_HANDLE;
      vkShaderCreateInfo.basePipelineIndex = 0;
  
@@ -237,12 +411,60 @@ index f4da635..ea4e81e 100644
          1,
          &vkShaderCreateInfo,
          NULL,
-@@ -12892,6 +13053,9 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -10044,6 +10309,12 @@ static void VULKAN_ReleaseWindow(
+     SDL_free(windowData);
+ 
+     SDL_ClearProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA);
++#ifdef SDL_PLATFORM_ANDROID
++    // BTBH patch (pre-rotation)
++    if (renderer->btbhPrerotate) {
++        SDL_ClearProperty(SDL_GetWindowProperties(window), BTBH_PROP_WINDOW_PREROTATE_DEGREES_NUMBER);
++    }
++#endif
+     SDL_RemoveWindowEventWatch(SDL_WINDOW_EVENT_WATCH_NORMAL, VULKAN_INTERNAL_OnWindowResize, window);
+ }
+ 
+@@ -10213,6 +10484,13 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
+             &swapchainImageIndex);
+ 
+         if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR) {
++#ifdef SDL_PLATFORM_ANDROID
++            // BTBH patch (pre-rotation): the image is used; the swapchain is made again at the next acquire when its
++            // transform is no longer the one to take.
++            if (acquireResult == VK_SUBOPTIMAL_KHR && renderer->btbhPrerotate) {
++                VULKAN_INTERNAL_BTBHCheckPreTransform(renderer, windowData);
++            }
++#endif
+             break;  // we got the next image!
+         }
+ 
+@@ -10889,6 +11167,12 @@ static bool VULKAN_Submit(
+             if (presentResult == VK_SUBOPTIMAL_KHR) {
+                 presentData->windowData->needsSwapchainRecreate = true;
+             }
++#else
++            // BTBH patch (pre-rotation): a pre-rotating device's swapchain is made again at the next acquire when its
++            // transform is no longer the surface's (the 180-degree landscape flip, which changes no size).
++            if (presentResult == VK_SUBOPTIMAL_KHR && renderer->btbhPrerotate) {
++                VULKAN_INTERNAL_BTBHCheckPreTransform(renderer, presentData->windowData);
++            }
+ #endif
+             if (presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
+                 presentData->windowData->needsSwapchainRecreate = true;
+@@ -12892,6 +13176,17 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
          return NULL;
      }
  
 +    // BTBH patch (sdl-vk-pipeline-cache)
 +    VULKAN_INTERNAL_BTBHCreatePipelineCache(renderer, props);
++
++#ifdef SDL_PLATFORM_ANDROID
++    // BTBH patch (pre-rotation): asked for, the device pre-rotates its swapchains and says so in its properties.
++    if (SDL_GetBooleanProperty(props, BTBH_PROP_CREATE_PREROTATE_BOOLEAN, false)) {
++        renderer->btbhPrerotate = true;
++        SDL_SetBooleanProperty(renderer->props, BTBH_PROP_PREROTATE_BOOLEAN, true);
++    }
++#endif
 +
      // FIXME: just move this into this function
      result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(SDL_GPUDevice));

@@ -226,6 +226,36 @@ static inline void btbh_gpu_frame_context_for_target(BTBHGPUFrameContext *frame_
     frame_context->hdr_highlight_ratio = 1.0f;
 }
 
+/* The pre-rotation pass's pipelines a window keeps, one a target format (its SDR swapchain's, HDR's two; since 0.34.1). */
+#define BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY 4u
+/* The window property the patched SDL sets at each swapchain's creation on a pre-rotating device (since 0.34.1,
+   patches/sdl-vk-pipeline-cache.patch): the transform's clockwise degrees, 0, 90, 180 or 270. */
+#define BTBH_GPU_SDL_VK_PREROTATE_DEGREES_NUMBER "SDL.gpu.vulkan.btbh_prerotate_degrees"
+
+/* An environment variable's value without the spaces, tabs and line ends around it, into `out` (since 0.34.1): false
+   when it is unset, empty or only spaces, or doesn't fit. */
+static inline bool btbh_gpu_env_trimmed(const char *name, char *out, size_t capacity) {
+    const char *value = SDL_getenv(name);
+    if (value == NULL || capacity == 0u) {
+        return false;
+    }
+    while (*value == ' ' || *value == '\t' || *value == '\r' || *value == '\n') {
+        ++value;
+    }
+    size_t length = SDL_strlen(value);
+    while (length > 0u &&
+           (value[length - 1u] == ' ' || value[length - 1u] == '\t' || value[length - 1u] == '\r' ||
+            value[length - 1u] == '\n')) {
+        --length;
+    }
+    if (length == 0u || length >= capacity) {
+        return false;
+    }
+    SDL_memcpy(out, value, length);
+    out[length] = '\0';
+    return true;
+}
+
 struct BTBHGPUDevice {
     SDL_GPUDevice *gpu;
     bool owns_video_subsystem;
@@ -265,6 +295,11 @@ struct BTBHGPUDevice {
     /* The Vulkan pipeline cache (since 0.27.0, btbh_gpu_pipeline_cache.c): NULL when no file is named; else its state
        (an UNAVAILABLE one too, for the status), freed by the shutdown. */
     struct BTBHGPUPipelineCache *pipeline_cache;
+    /* Android's swapchain pre-rotation (since 0.34.1, btbh_gpu_device.c; btbh_gpu.h "Android's swapchain
+       pre-rotation"): asked for (BTBH_GPU_DEVICE_PRETRANSFORM, or BTBH_GPU_PRETRANSFORM over it), and SDL pre-rotates the
+       device's swapchains (the patched SDL's device property said so at the creation). */
+    bool pretransform_requested;
+    bool pretransform_active;
 };
 
 struct BTBHGPUWindow {
@@ -514,7 +549,40 @@ struct BTBHGPUWindow {
        request, and the flag isn't read as a loss (the release would destroy it again too). Since the delta review it is
        never cleared: no image comes again. */
     bool sdl_surface_stale;
+    /* Android's swapchain pre-rotation (since 0.34.1, btbh_gpu_canvas.c; btbh_gpu.h "Android's swapchain
+       pre-rotation"). pending_pretransform: the pending frame's clockwise rotation in degrees (0, 90, 180 or 270), taken
+       at its acquire: SDL's on a pre-rotating device (the window property the patched SDL sets; the image's size is then
+       the drawable size swapped, and pending_drawable_width/height keep the window's), else test_pretransform's, with
+       pending_pretransform_test (the image gets the frame unrotated, the rotated frame goes to
+       pretransform_test_target). A rotated frame goes through presented_frame
+       (btbh_gpu_window_frame_through_presented_frame). last_pretransform: the latest acquired frame's
+       (btbh_gpu_window_pretransform_degrees); logged_pretransform: SDL's rotation the log last named.
+       test_pretransform: BTBH_GPU_TEST_PRETRANSFORM, read at the claim (or btbh_gpu_window_set_pretransform_test). The
+       pass's pipelines by target format, made on first use from the shader reference's siblings; pretransform_failed:
+       one couldn't be made (said once: rotated images are cleared to black from then on), and why.
+       pretransform_scratch: an HDR frame's encode, before it is rotated. pretransform_test_target: the test mode's
+       rotated image; pretransform_test_valid: the latest frame was rotated into it (a pass that couldn't be made, or a
+       frame that was only a clear, leaves it false); pretransform_test_frames: the frames rotated into it. */
+    uint16_t pending_pretransform;
+    bool pending_pretransform_test;
+    uint16_t last_pretransform;
+    uint16_t logged_pretransform;
+    uint16_t test_pretransform;
+    bool pretransform_failed;
+    char pretransform_error[256];
+    SDL_GPUGraphicsPipeline *pretransform_pipelines[BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY];
+    SDL_GPUTextureFormat pretransform_pipeline_formats[BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY];
+    BTBHGPUTexture *pretransform_scratch;
+    BTBHGPUTexture *pretransform_test_target;
+    bool pretransform_test_valid;
+    uint32_t pretransform_test_frames;
 };
+
+/* The frame goes through window->presented_frame, then btbh_gpu_window_record_presented_frame into the swapchain image:
+   for a read-back, for HDR (RFC 0017), and (since 0.34.1) for a pre-rotation, SDL's or the test mode's. */
+static inline bool btbh_gpu_window_frame_through_presented_frame(const BTBHGPUWindow *window) {
+    return window->presented_frame_readback_requested || window->hdr_active || window->pending_pretransform != 0u;
+}
 
 struct BTBHGPUTexture {
     BTBHGPUWindow *owner;
@@ -1527,6 +1595,27 @@ BTBHGPUResult btbh_gpu_window_readback_hdr_output(
     uint32_t *bytes_per_pixel
 );
 void btbh_gpu_window_release_hdr(BTBHGPUWindow *window);
+/* Android's swapchain pre-rotation (since 0.34.1, btbh_gpu_canvas.c). At the claim: BTBH_GPU_TEST_PRETRANSFORM read. */
+void btbh_gpu_window_pretransform_claimed(BTBHGPUWindow *window);
+/* The test mode's rotation from now on, as BTBH_GPU_TEST_PRETRANSFORM sets it at the claim (0, 90, 180 or 270; false,
+   nothing changed, for another value or a NULL window): for the tests. */
+bool btbh_gpu_window_set_pretransform_test(BTBHGPUWindow *window, uint32_t degrees);
+/* The test mode's rotated image of the latest frame, read back for the tests: width x height pixels (the frame's size
+   swapped for 90 and 270) of `bytes_per_pixel`, rows packed: RGBA8 (a BGRA8 image's bytes put in RGBA order) as 4, or
+   under HDR the encoded frame's raw RGB10A2 (4) or RGBA16F (8) words. BTBH_GPU_INVALID_ARGUMENT when the latest frame
+   wasn't rotated into it (pretransform_test_valid) or `byte_capacity` is too small. `degrees` (may be NULL): its
+   rotation. */
+BTBHGPUResult btbh_gpu_window_readback_pretransform_test(
+    BTBHGPUWindow *window,
+    void *pixels,
+    uint32_t byte_capacity,
+    uint32_t *width,
+    uint32_t *height,
+    uint32_t *bytes_per_pixel,
+    uint32_t *degrees
+);
+/* The pass's pipelines and the renderer's textures for it, at the window's destroy. */
+void btbh_gpu_window_release_pretransform(BTBHGPUWindow *window);
 /* (btbh_gpu_animation_library_skin_joint_count is public since 0.30.0: btbh_gpu.h.) */
 bool btbh_gpu_animation_library_sample_skin(
     const BTBHGPUAnimationLibrary *library,

@@ -1024,7 +1024,8 @@ static void expect_refused(SmokeWindow *smoke, uint32_t which, bool lean, bool f
 
 static void check_flags(void) {
     BTBHGPUDeviceReport report;
-    const uint64_t unknown[2] = {1ull << 1, 1ull << 63};
+    /* (Bit 1 is BTBH_GPU_DEVICE_PRETRANSFORM since 0.34.1: the next one is unknown.) */
+    const uint64_t unknown[2] = {1ull << 2, 1ull << 63};
     for (uint32_t index = 0u; index < 2u; ++index) {
         BTBHGPUDevice *device = make_device(unknown[index] | (uint64_t)BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT, &report);
         printf("flags: an unknown bit (0x%llx): %p, %d, stage %d (%s)\n", (unsigned long long)unknown[index],

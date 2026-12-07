@@ -161,6 +161,80 @@ static void btbh_gpu_staging_start(const BTBHGPUDevice *device, BTBHGPUBackendRe
 /* The devices made and not yet shut down (since 0.27.0): the last one's shutdown stops the decode workers. */
 static SDL_AtomicInt btbh_gpu_live_devices;
 
+/* ---- Android's swapchain pre-rotation (since 0.34.1; btbh_gpu.h "Android's swapchain pre-rotation") ----
+   The patched SDL's creation property (patches/sdl-vk-pipeline-cache.patch), and the device property it answers with
+   when it pre-rotates (on Android only). */
+#define BTBH_GPU_SDL_VK_PREROTATE_CREATE_BOOLEAN "SDL.gpu.device.create.vulkan.btbh_prerotate"
+#define BTBH_GPU_SDL_VK_PREROTATE_BOOLEAN "SDL.gpu.device.vulkan.btbh_prerotate"
+
+/* BTBH_GPU_PRETRANSFORM over the host's flag: 0 off, 1 on, -1 the flag decides (unset, empty, or another value: said
+   once a process, with SDL_Log). */
+static int btbh_gpu_pretransform_environment(void) {
+    char value[64];
+    if (!btbh_gpu_env_trimmed("BTBH_GPU_PRETRANSFORM", value, sizeof(value))) {
+        /* Unset, empty or only spaces; or (any other character there) too long for a switch. */
+        const char *raw = SDL_getenv("BTBH_GPU_PRETRANSFORM");
+        bool blank = true;
+        for (const char *at = raw; at != NULL && *at != '\0'; ++at) {
+            blank = blank && (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n');
+        }
+        if (blank) {
+            return -1;
+        }
+        (void)SDL_strlcpy(value, "(a long value)", sizeof(value));
+    } else if (SDL_strcmp(value, "0") == 0) {
+        return 0;
+    } else if (SDL_strcmp(value, "1") == 0) {
+        return 1;
+    }
+    static SDL_AtomicInt said;
+    if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        SDL_Log("BTBH_GPU_PRETRANSFORM: \"%s\" is neither 0 nor 1: ignored (the host's choice stands)", value);
+    }
+    return -1;
+}
+
+/* After the device's creation: SDL pre-rotates its swapchains when it was asked and its device says so. Said once,
+   with SDL_Log, when it was asked for (the flag, or BTBH_GPU_PRETRANSFORM=1), or turned off over the flag. */
+static void btbh_gpu_pretransform_start(BTBHGPUDevice *device, bool flag, int environment) {
+    device->pretransform_active = device->pretransform_requested &&
+        SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(device->gpu), BTBH_GPU_SDL_VK_PREROTATE_BOOLEAN, false);
+    if (!device->pretransform_requested) {
+        if (flag && environment == 0) {
+            SDL_Log("BTBH_GPU_PRETRANSFORM: off (BTBH_GPU_PRETRANSFORM=0 over the host's flag)");
+        }
+        return;
+    }
+    const char *source = flag ? "the host's flag" : "BTBH_GPU_PRETRANSFORM=1";
+    if (device->pretransform_active) {
+        SDL_Log(
+            "BTBH_GPU_PRETRANSFORM: on (%s): SDL pre-rotates the swapchains, the renderer rotates its frames into them",
+            source
+        );
+        return;
+    }
+    const char *driver = SDL_GetGPUDeviceDriver(device->gpu);
+    const char *reason;
+    if (driver == NULL || SDL_strcmp(driver, "vulkan") != 0) {
+        reason = "the device isn't Vulkan's";
+    } else {
+#if defined(SDL_PLATFORM_ANDROID)
+        reason = "SDL has no pre-rotation: built without patches/sdl-vk-pipeline-cache.patch, or with one from before "
+            "0.34.1";
+#else
+        reason = "SDL pre-rotates only on Android";
+#endif
+    }
+    SDL_Log("BTBH_GPU_PRETRANSFORM: unavailable (%s; %s): nothing changes", source, reason);
+}
+
+BTBHGPUPretransformState btbh_gpu_device_pretransform_state(const BTBHGPUDevice *device) {
+    if (device == NULL || device->shutdown || !device->pretransform_requested) {
+        return BTBH_GPU_PRETRANSFORM_OFF;
+    }
+    return device->pretransform_active ? BTBH_GPU_PRETRANSFORM_ON : BTBH_GPU_PRETRANSFORM_UNAVAILABLE;
+}
+
 BTBHGPUDevice *btbh_gpu_device_create(
     const BTBHGPUDeviceDescriptor *descriptor,
     BTBHGPUDeviceReport *report
@@ -188,14 +262,15 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
         return NULL;
     }
     if (options != NULL) {
-        /* (Since 0.34.0: BTBHGPUDeviceFlags, RFC 0031.) */
-        if ((options->flags & ~(uint64_t)BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT) != 0u) {
+        /* (Since 0.34.0: BTBHGPUDeviceFlags, RFC 0031; since 0.34.1 BTBH_GPU_DEVICE_PRETRANSFORM.) */
+        if ((options->flags &
+             ~(uint64_t)(BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT | BTBH_GPU_DEVICE_PRETRANSFORM)) != 0u) {
             btbh_gpu_set_report_error(
                 report,
                 BTBH_GPU_INVALID_ARGUMENT,
                 BTBH_GPU_ERROR_STAGE_DEVICE_PROPERTIES,
                 "BTBHGPUDeviceOptions.flags has a bit this renderer doesn't know (it knows "
-                "BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT)"
+                "BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT and BTBH_GPU_DEVICE_PRETRANSFORM)"
             );
             return NULL;
         }
@@ -226,6 +301,12 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
     /* (Since 0.34.0, RFC 0031: the lean calls refused until btbh_gpu_device_bake_lean_detail, btbh_gpu_scene.c.) */
     device->lean_detail_explicit =
         options != NULL && (options->flags & (uint64_t)BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT) != 0u;
+    /* (Since 0.34.1: Android's swapchain pre-rotation, asked of the patched SDL below; BTBH_GPU_PRETRANSFORM over the
+       host's flag.) */
+    const bool pretransform_flag =
+        options != NULL && (options->flags & (uint64_t)BTBH_GPU_DEVICE_PRETRANSFORM) != 0u;
+    const int pretransform_environment = btbh_gpu_pretransform_environment();
+    device->pretransform_requested = pretransform_environment >= 0 ? pretransform_environment == 1 : pretransform_flag;
     device->owns_video_subsystem =
         (SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) == 0;
     if (device->owns_video_subsystem && !SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -264,6 +345,10 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
         descriptor->backend,
         options != NULL ? options->pipeline_cache_path : NULL
     );
+    /* (Since 0.34.1: only when asked for; an SDL without the patch, or not Vulkan's, ignores the property.) */
+    if (device->pretransform_requested) {
+        (void)SDL_SetBooleanProperty(properties, BTBH_GPU_SDL_VK_PREROTATE_CREATE_BOOLEAN, true);
+    }
     device->gpu = SDL_CreateGPUDeviceWithProperties(properties);
     SDL_DestroyProperties(properties);
     if (device->gpu == NULL) {
@@ -311,6 +396,8 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
     report->error_stage = BTBH_GPU_ERROR_STAGE_NONE;
     /* (Since 0.27.0: the pipeline cache's file checked against the device and handed over, before any pipeline.) */
     btbh_gpu_pipeline_cache_open(device->pipeline_cache, device->gpu);
+    /* (Since 0.34.1: whether SDL pre-rotates, said once when it was asked for.) */
+    btbh_gpu_pretransform_start(device, pretransform_flag, pretransform_environment);
     btbh_gpu_staging_start(device, descriptor->backend);
     /* (Since 0.26.1: this thread's uploads are batched, btbh_gpu_internal.h.) */
     btbh_gpu_upload_batch_start(device->gpu);

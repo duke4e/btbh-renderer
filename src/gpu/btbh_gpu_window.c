@@ -2158,6 +2158,8 @@ BTBHGPUResult btbh_gpu_window_claim(
     window->composition = BTBH_GPU_SWAPCHAIN_SDR;
     /* RFC 0017: the SDR format kept, HDR's debug switches read, its state filled (a mode BTBH_GPU_HDR forces taken). */
     btbh_gpu_hdr_claimed(window);
+    /* (Since 0.34.1: BTBH_GPU_TEST_PRETRANSFORM read.) */
+    btbh_gpu_window_pretransform_claimed(window);
     btbh_gpu_write_window_state(window, report);
     report->result = BTBH_GPU_OK;
     return report->result;
@@ -2464,8 +2466,13 @@ BTBHGPUResult btbh_gpu_window_present_clear(
         window->last_present_skipped = acquired == BTBH_GPU_SWAPCHAIN_SKIPPED;
         return report->result;
     }
-    SDL_GPUTexture *present_target =
-        btbh_gpu_window_present_target(window, &frame_context);
+    /* A frame that is only a clear, with nothing else asking for the presented frame (a read-back, HDR), goes into the
+       image directly: no rotation changes it (since 0.34.1, a pre-rotated image's too). */
+    const bool clear_only =
+        !had_scene && !window->presented_frame_readback_requested && !window->hdr_active;
+    SDL_GPUTexture *present_target = clear_only
+        ? window->pending_swapchain
+        : btbh_gpu_window_present_target(window, &frame_context);
     if (present_target == NULL) {
         (void)btbh_gpu_window_finish_pending_frame(window, false);
         btbh_gpu_set_window_error(
@@ -2520,9 +2527,10 @@ BTBHGPUResult btbh_gpu_window_present_clear(
         SDL_EndGPURenderPass(render_pass);
     }
 
-    /* A read-back frame, or (RFC 0017) the HDR frame, goes to the swapchain image. */
+    /* A read-back frame, (RFC 0017) the HDR frame, or (since 0.34.1) a pre-rotated one goes to the swapchain image. */
     const bool recorded =
-        (!window->presented_frame_readback_requested && !window->hdr_active) ||
+        clear_only ||
+        !btbh_gpu_window_frame_through_presented_frame(window) ||
         btbh_gpu_window_record_presented_frame(window);
     const bool submitted = btbh_gpu_window_finish_pending_frame(
         window,
@@ -3257,6 +3265,8 @@ void btbh_gpu_window_destroy(BTBHGPUWindow *window) {
         );
     }
     btbh_gpu_window_release_hdr(window);
+    /* (Since 0.34.1: the pre-rotation pass's pipelines and textures.) */
+    btbh_gpu_window_release_pretransform(window);
     btbh_gpu_window_release_canvas(window);
     btbh_gpu_window_release_aside_scene(window);
     btbh_gpu_window_release_scene(window);

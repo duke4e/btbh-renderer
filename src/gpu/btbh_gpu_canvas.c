@@ -769,6 +769,8 @@ bool btbh_gpu_window_finish_pending_frame(
     window->pending_drawable_width = 0u;
     window->pending_drawable_height = 0u;
     window->presented_frame_readback_requested = false;
+    window->pending_pretransform = 0u;
+    window->pending_pretransform_test = false;
     if (window->radiance_cascades_telemetry_enabled) {
         btbh_gpu_window_poll_radiance_cascades_telemetry(window);
     } else if (!window->frame_telemetry_enabled &&
@@ -1123,7 +1125,8 @@ void btbh_gpu_window_frame_context_fill(
 }
 
 /* The texture the frame's screen passes draw into: the swapchain image, or with a readback requested the presented
-   frame (at the image's size, in the frame's swapchain format), blitted into the image before the submit. */
+   frame (at the image's size, in the frame's swapchain format), blitted into the image before the submit. (Since
+   0.34.1 a pre-rotated frame's too: at the drawable size, the image's unrotated, then rotated into the image.) */
 SDL_GPUTexture *btbh_gpu_window_present_target(
     BTBHGPUWindow *window,
     const BTBHGPUFrameContext *frame_context
@@ -1140,10 +1143,11 @@ SDL_GPUTexture *btbh_gpu_window_present_target(
     ) {
         return NULL;
     }
-    if (!window->presented_frame_readback_requested && !window->hdr_active) {
+    if (!btbh_gpu_window_frame_through_presented_frame(window)) {
         return window->pending_swapchain;
     }
-    /* A read-back frame in the swapchain's format, or (RFC 0017) the HDR frame in RGBA16F. */
+    /* A read-back or (since 0.34.1) pre-rotated frame in the swapchain's format, or (RFC 0017) the HDR frame in
+       RGBA16F. */
     const SDL_GPUTextureFormat format = frame_context->frame_format;
     if (
         window->presented_frame != NULL &&
@@ -1179,6 +1183,8 @@ SDL_GPUTexture *btbh_gpu_window_present_target(
 }
 
 static bool btbh_gpu_window_record_hdr_frame(BTBHGPUWindow *window);
+static bool btbh_gpu_window_record_pretransform_frame(BTBHGPUWindow *window);
+static bool btbh_gpu_window_record_pretransform_test(BTBHGPUWindow *window);
 
 bool btbh_gpu_window_record_presented_frame(
     BTBHGPUWindow *window
@@ -1192,9 +1198,15 @@ bool btbh_gpu_window_record_presented_frame(
     ) {
         return false;
     }
+    if (window->pending_pretransform != 0u && !window->pending_pretransform_test) {
+        /* (Since 0.34.1) A pre-rotated image (Android): the frame rotated into it, an HDR frame encoded first. */
+        return btbh_gpu_window_record_pretransform_frame(window);
+    }
     if (window->hdr_active) {
-        /* RFC 0017: the HDR frame is encoded into the image. */
-        return btbh_gpu_window_record_hdr_frame(window);
+        /* RFC 0017: the HDR frame is encoded into the image (and since 0.34.1, BTBH_GPU_TEST_PRETRANSFORM's rotated
+           frame into its test image). */
+        return btbh_gpu_window_record_hdr_frame(window) &&
+            (!window->pending_pretransform_test || btbh_gpu_window_record_pretransform_test(window));
     }
     SDL_GPUBlitInfo blit;
     SDL_zero(blit);
@@ -1211,7 +1223,8 @@ bool btbh_gpu_window_record_presented_frame(
         "BTBH Presented Frame Composite"
     );
     SDL_BlitGPUTexture(window->pending_command, &blit);
-    return true;
+    /* (Since 0.34.1: BTBH_GPU_TEST_PRETRANSFORM's rotated frame into its test image.) */
+    return !window->pending_pretransform_test || btbh_gpu_window_record_pretransform_test(window);
 }
 
 
@@ -1464,6 +1477,366 @@ static bool btbh_gpu_window_record_hdr_frame(BTBHGPUWindow *window) {
     SDL_InsertGPUDebugLabel(window->pending_command, "BTBH HDR Frame To SDR");
     SDL_BlitGPUTexture(window->pending_command, &blit);
     return true;
+}
+
+/* ---- Android's swapchain pre-rotation (since 0.34.1; btbh_gpu.h "Android's swapchain pre-rotation") ----
+   A pre-rotated frame is drawn as any other, at the drawable size and unrotated, into presented_frame; the last pass
+   (production_prerotate.frag) rotates it into the image, whose size is the drawable size swapped for 90 and 270
+   degrees. The pass loads one texel an image pixel, so the image holds the frame's bytes in another order. */
+
+typedef struct BTBHGPUPretransformUniforms {
+    uint32_t rotation;
+    uint32_t frame_width;
+    uint32_t frame_height;
+    uint32_t unused;
+} BTBHGPUPretransformUniforms;
+
+/* At the acquire of an image (btbh_gpu_window_acquire_swapchain): the frame's rotation. SDL's on a pre-rotating device
+   (its image's size then the window's swapped for 90 and 270: the drawable size is put back to the window's), said with
+   SDL_Log when it changes; else BTBH_GPU_TEST_PRETRANSFORM's. */
+static void btbh_gpu_window_pretransform_acquired(BTBHGPUWindow *window) {
+    uint32_t degrees = 0u;
+    window->pretransform_test_valid = false;
+    if (window->device->pretransform_active) {
+        const Sint64 reported = SDL_GetNumberProperty(
+            SDL_GetWindowProperties(window->window),
+            BTBH_GPU_SDL_VK_PREROTATE_DEGREES_NUMBER,
+            0
+        );
+        degrees = reported == 90 || reported == 180 || reported == 270 ? (uint32_t)reported : 0u;
+        const uint32_t image_width = window->pending_drawable_width;
+        const uint32_t image_height = window->pending_drawable_height;
+        if (degrees == 90u || degrees == 270u) {
+            window->pending_drawable_width = image_height;
+            window->pending_drawable_height = image_width;
+        }
+        if (degrees != window->logged_pretransform) {
+            SDL_Log(
+                "BTBH_GPU_PRETRANSFORM: the window's swapchain is rotated %u degrees (%u x %u drawn into %u x %u)",
+                (unsigned)degrees,
+                (unsigned)window->pending_drawable_width,
+                (unsigned)window->pending_drawable_height,
+                (unsigned)image_width,
+                (unsigned)image_height
+            );
+            window->logged_pretransform = (uint16_t)degrees;
+        }
+    }
+    window->pending_pretransform_test = false;
+    if (degrees == 0u && window->test_pretransform != 0u) {
+        degrees = window->test_pretransform;
+        window->pending_pretransform_test = true;
+    }
+    window->pending_pretransform = (uint16_t)degrees;
+    window->last_pretransform = (uint16_t)degrees;
+}
+
+/* The pass's pipeline into `format`, made on first use from the shader reference's siblings and kept. NULL with SDL's
+   error when it can't be: no present has given its shader paths yet (this frame only), or the pipeline failed (said
+   once; never tried again). */
+static SDL_GPUGraphicsPipeline *btbh_gpu_window_pretransform_pipeline(
+    BTBHGPUWindow *window,
+    SDL_GPUTextureFormat format
+) {
+    uint32_t free_slot = BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY;
+    for (uint32_t index = 0u; index < BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY; ++index) {
+        if (window->pretransform_pipelines[index] == NULL) {
+            if (free_slot == BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY) {
+                free_slot = index;
+            }
+        } else if (window->pretransform_pipeline_formats[index] == format) {
+            return window->pretransform_pipelines[index];
+        }
+    }
+    if (window->pretransform_failed) {
+        SDL_SetError("The pre-rotation pass is unavailable (%s)", window->pretransform_error);
+        return NULL;
+    }
+    if (window->shader_reference_path[0] == '\0') {
+        SDL_SetError("%s", "The pre-rotation pass needs a present's shader paths first");
+        return NULL;
+    }
+    if (free_slot == BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY) {
+        /* (A window takes at most three formats: its SDR swapchain's and HDR's two.) */
+        for (uint32_t index = 0u; index < BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY; ++index) {
+            SDL_ReleaseGPUGraphicsPipeline(window->device->gpu, window->pretransform_pipelines[index]);
+            window->pretransform_pipelines[index] = NULL;
+        }
+        free_slot = 0u;
+    }
+    char message[256];
+    SDL_GPUGraphicsPipeline *pipeline = btbh_gpu_window_hdr_create_pass_pipeline(
+        window,
+        "production_prerotate.frag",
+        format,
+        message,
+        sizeof(message)
+    );
+    if (pipeline == NULL) {
+        window->pretransform_failed = true;
+        (void)snprintf(window->pretransform_error, sizeof(window->pretransform_error), "%s", message);
+        SDL_Log(
+            "BTBH_GPU_PRETRANSFORM: the rotation pass can't be made (%s): the rotated images are cleared to black",
+            message
+        );
+        SDL_SetError("The pre-rotation pass is unavailable (%s)", message);
+        return NULL;
+    }
+    window->pretransform_pipelines[free_slot] = pipeline;
+    window->pretransform_pipeline_formats[free_slot] = format;
+    return pipeline;
+}
+
+/* The renderer's own texture in `*slot` (an HDR frame's encode, the test mode's image): width x height in `format`,
+   made again when it differs. NULL with SDL's error when it can't be made. */
+static BTBHGPUTexture *btbh_gpu_window_pretransform_texture(
+    BTBHGPUWindow *window,
+    BTBHGPUTexture **slot,
+    uint32_t width,
+    uint32_t height,
+    SDL_GPUTextureFormat format
+) {
+    if (*slot != NULL && ((*slot)->width != width || (*slot)->height != height || (*slot)->format != format)) {
+        btbh_gpu_texture_destroy(*slot);
+        *slot = NULL;
+    }
+    if (*slot == NULL) {
+        BTBHGPUTextureReport report;
+        *slot = btbh_gpu_window_texture_create_empty(
+            window,
+            width,
+            height,
+            format,
+            SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+            BTBH_GPU_TEXTURE_FILTER_NEAREST,
+            BTBH_GPU_TEXTURE_WRAP_CLAMP,
+            &report
+        );
+    }
+    return *slot;
+}
+
+/* `destination` (an image of the frame's rotated size) cleared to black: a pre-rotated image without its pass. */
+static bool btbh_gpu_window_pretransform_black(BTBHGPUWindow *window, SDL_GPUTexture *destination) {
+    SDL_GPUColorTargetInfo black;
+    SDL_zero(black);
+    black.texture = destination;
+    black.clear_color.a = 1.0f;
+    black.load_op = SDL_GPU_LOADOP_CLEAR;
+    black.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_InsertGPUDebugLabel(window->pending_command, "BTBH Pretransform Unavailable");
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(window->pending_command, &black, 1u, NULL);
+    if (pass == NULL) {
+        return false;
+    }
+    SDL_EndGPURenderPass(pass);
+    return true;
+}
+
+/* The pass: `source` (the pending frame's drawable size, unrotated) rotated by the frame's rotation into `destination`
+   (its size swapped for 90 and 270 degrees, in `format`). Without the pass's pipeline the destination is cleared to
+   black, *rotated false. False when SDL refused the pass. */
+static bool btbh_gpu_window_record_pretransform_pass(
+    BTBHGPUWindow *window,
+    SDL_GPUTexture *source,
+    SDL_GPUSampler *sampler,
+    SDL_GPUTexture *destination,
+    SDL_GPUTextureFormat format,
+    bool *rotated
+) {
+    *rotated = false;
+    const uint32_t frame_width = window->pending_drawable_width;
+    const uint32_t frame_height = window->pending_drawable_height;
+    const uint32_t degrees = window->pending_pretransform;
+    const bool quarter = degrees == 90u || degrees == 270u;
+    SDL_GPUGraphicsPipeline *pipeline = btbh_gpu_window_pretransform_pipeline(window, format);
+    if (pipeline == NULL) {
+        return btbh_gpu_window_pretransform_black(window, destination);
+    }
+    BTBHGPUPretransformUniforms uniforms;
+    SDL_zero(uniforms);
+    uniforms.rotation = degrees / 90u;
+    uniforms.frame_width = frame_width;
+    uniforms.frame_height = frame_height;
+    SDL_GPUColorTargetInfo color_target;
+    SDL_zero(color_target);
+    color_target.texture = destination;
+    color_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_InsertGPUDebugLabel(window->pending_command, "BTBH Pretransform");
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(window->pending_command, &color_target, 1u, NULL);
+    if (pass == NULL) {
+        return false;
+    }
+    SDL_Rect scissor;
+    scissor.x = 0;
+    scissor.y = 0;
+    scissor.w = (int)(quarter ? frame_height : frame_width);
+    scissor.h = (int)(quarter ? frame_width : frame_height);
+    SDL_SetGPUScissor(pass, &scissor);
+    SDL_PushGPUFragmentUniformData(window->pending_command, 0u, &uniforms, (uint32_t)sizeof(uniforms));
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    SDL_GPUTextureSamplerBinding binding;
+    SDL_zero(binding);
+    binding.texture = source;
+    binding.sampler = sampler;
+    SDL_BindGPUFragmentSamplers(pass, 0u, &binding, 1u);
+    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+    SDL_EndGPURenderPass(pass);
+    *rotated = true;
+    return true;
+}
+
+/* A pre-rotated image's frame (SDL's rotation): the frame rotated into the image. An HDR frame is encoded first, into
+   pretransform_scratch (an image the encode can't reach is cleared to black, never given unencoded values: RFC 0017),
+   or with BTBH_GPU_HDR_SIMULATE into the simulated swapchain, the SDR image getting the frame itself, clamped. */
+static bool btbh_gpu_window_record_pretransform_frame(BTBHGPUWindow *window) {
+    const uint32_t width = window->pending_drawable_width;
+    const uint32_t height = window->pending_drawable_height;
+    SDL_GPUTexture *source = window->presented_frame->texture;
+    SDL_GPUSampler *sampler = window->presented_frame->sampler;
+    if (window->hdr_active) {
+        const SDL_GPUTextureFormat hdr_format = btbh_gpu_hdr_output_format(window);
+        if (window->hdr_simulate != 0u) {
+            SDL_GPUTexture *simulated = btbh_gpu_hdr_virtual_swapchain(window, width, height);
+            if (simulated == NULL) {
+                return false;
+            }
+            (void)btbh_gpu_window_hdr_record_encode(
+                window, window->pending_command, source, simulated, hdr_format, width, height
+            );
+        } else {
+            BTBHGPUTexture *scratch = btbh_gpu_window_pretransform_texture(
+                window, &window->pretransform_scratch, width, height, hdr_format
+            );
+            if (scratch == NULL) {
+                return false;
+            }
+            if (!btbh_gpu_window_hdr_record_encode(
+                    window, window->pending_command, source, scratch->texture, hdr_format, width, height
+                )) {
+                return btbh_gpu_window_pretransform_black(window, window->pending_swapchain);
+            }
+            source = scratch->texture;
+            sampler = scratch->sampler;
+        }
+    }
+    bool rotated = false;
+    return btbh_gpu_window_record_pretransform_pass(
+        window,
+        source,
+        sampler,
+        window->pending_swapchain,
+        SDL_GetGPUSwapchainTextureFormat(window->device->gpu, window->window),
+        &rotated
+    );
+}
+
+/* BTBH_GPU_TEST_PRETRANSFORM, after the image got the frame unrotated: the frame rotated, as into a pre-rotated image,
+   into pretransform_test_target (in the swapchain's format; under HDR the encoded frame, in the HDR format: the
+   simulated swapchain's, which the image's record has just encoded, or encoded into pretransform_scratch). */
+static bool btbh_gpu_window_record_pretransform_test(BTBHGPUWindow *window) {
+    const uint32_t width = window->pending_drawable_width;
+    const uint32_t height = window->pending_drawable_height;
+    SDL_GPUTexture *source = window->presented_frame->texture;
+    SDL_GPUSampler *sampler = window->presented_frame->sampler;
+    SDL_GPUTextureFormat format = SDL_GetGPUSwapchainTextureFormat(window->device->gpu, window->window);
+    if (window->hdr_active) {
+        format = btbh_gpu_hdr_output_format(window);
+        if (window->hdr_simulate != 0u) {
+            if (window->hdr_virtual_swapchain == NULL) {
+                return true;
+            }
+            source = window->hdr_virtual_swapchain->texture;
+            sampler = window->hdr_virtual_swapchain->sampler;
+        } else {
+            BTBHGPUTexture *scratch = btbh_gpu_window_pretransform_texture(
+                window, &window->pretransform_scratch, width, height, format
+            );
+            if (scratch == NULL) {
+                return false;
+            }
+            if (!btbh_gpu_window_hdr_record_encode(
+                    window, window->pending_command, source, scratch->texture, format, width, height
+                )) {
+                /* (The image is black too: no test frame.) */
+                return true;
+            }
+            source = scratch->texture;
+            sampler = scratch->sampler;
+        }
+    }
+    const bool quarter = window->pending_pretransform == 90u || window->pending_pretransform == 270u;
+    BTBHGPUTexture *target = btbh_gpu_window_pretransform_texture(
+        window,
+        &window->pretransform_test_target,
+        quarter ? height : width,
+        quarter ? width : height,
+        format
+    );
+    if (target == NULL) {
+        return false;
+    }
+    bool rotated = false;
+    if (!btbh_gpu_window_record_pretransform_pass(window, source, sampler, target->texture, format, &rotated)) {
+        return false;
+    }
+    if (rotated) {
+        window->pretransform_test_valid = true;
+        window->pretransform_test_frames += 1u;
+    }
+    return true;
+}
+
+void btbh_gpu_window_pretransform_claimed(BTBHGPUWindow *window) {
+    window->test_pretransform = 0u;
+    char value[64];
+    if (!btbh_gpu_env_trimmed("BTBH_GPU_TEST_PRETRANSFORM", value, sizeof(value)) || SDL_strcmp(value, "0") == 0) {
+        return;
+    }
+    if (SDL_strcmp(value, "90") == 0 || SDL_strcmp(value, "180") == 0 || SDL_strcmp(value, "270") == 0) {
+        window->test_pretransform = (uint16_t)SDL_atoi(value);
+        SDL_Log(
+            "BTBH_GPU_TEST_PRETRANSFORM: the window's frames are rotated %s degrees into a test image (the screen shows "
+            "them unrotated)",
+            value
+        );
+        return;
+    }
+    SDL_Log("BTBH_GPU_TEST_PRETRANSFORM: \"%s\" is none of 0, 90, 180 and 270: ignored", value);
+}
+
+bool btbh_gpu_window_set_pretransform_test(BTBHGPUWindow *window, uint32_t degrees) {
+    if (window == NULL || (degrees != 0u && degrees != 90u && degrees != 180u && degrees != 270u)) {
+        return false;
+    }
+    window->test_pretransform = (uint16_t)degrees;
+    return true;
+}
+
+uint32_t btbh_gpu_window_pretransform_degrees(const BTBHGPUWindow *window) {
+    return window != NULL ? window->last_pretransform : 0u;
+}
+
+void btbh_gpu_window_release_pretransform(BTBHGPUWindow *window) {
+    if (window == NULL || window->device == NULL || window->device->gpu == NULL) {
+        return;
+    }
+    for (uint32_t index = 0u; index < BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY; ++index) {
+        if (window->pretransform_pipelines[index] != NULL) {
+            SDL_ReleaseGPUGraphicsPipeline(window->device->gpu, window->pretransform_pipelines[index]);
+            window->pretransform_pipelines[index] = NULL;
+        }
+    }
+    if (window->pretransform_scratch != NULL) {
+        btbh_gpu_texture_destroy(window->pretransform_scratch);
+        window->pretransform_scratch = NULL;
+    }
+    if (window->pretransform_test_target != NULL) {
+        btbh_gpu_texture_destroy(window->pretransform_test_target);
+        window->pretransform_test_target = NULL;
+    }
+    window->pretransform_test_valid = false;
 }
 
 void btbh_gpu_window_hdr_prewarm(BTBHGPUWindow *window) {
@@ -1788,6 +2161,61 @@ BTBHGPUResult btbh_gpu_window_readback_hdr_output(
     *width = output->width;
     *height = output->height;
     *bytes_per_pixel = pixel_bytes;
+    return BTBH_GPU_OK;
+}
+
+BTBHGPUResult btbh_gpu_window_readback_pretransform_test(
+    BTBHGPUWindow *window,
+    void *pixels,
+    uint32_t byte_capacity,
+    uint32_t *width,
+    uint32_t *height,
+    uint32_t *bytes_per_pixel,
+    uint32_t *degrees
+) {
+    if (window == NULL || pixels == NULL || width == NULL || height == NULL || bytes_per_pixel == NULL ||
+        window->device == NULL || window->device->gpu == NULL || window->pretransform_test_target == NULL ||
+        !window->pretransform_test_valid) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    BTBHGPUTexture *image = window->pretransform_test_target;
+    const uint32_t pixel_bytes = image->format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
+    const uint64_t image_bytes = (uint64_t)image->width * (uint64_t)image->height * pixel_bytes;
+    if (image_bytes > byte_capacity) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    uint64_t row_pitch = 0u;
+    const uint8_t *mapped = NULL;
+    SDL_GPUTransferBuffer *transfer = btbh_gpu_hdr_download(
+        window->device->gpu, image->texture, image->width, image->height, pixel_bytes, &row_pitch, &mapped
+    );
+    if (transfer == NULL) {
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    const bool bgra = image->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM ||
+        image->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+    for (uint32_t y = 0u; y < image->height; ++y) {
+        const uint8_t *source_row = mapped + (size_t)y * (size_t)row_pitch;
+        uint8_t *destination_row = (uint8_t *)pixels + (size_t)y * (size_t)image->width * pixel_bytes;
+        if (!bgra) {
+            (void)memcpy(destination_row, source_row, (size_t)image->width * pixel_bytes);
+            continue;
+        }
+        for (uint32_t x = 0u; x < image->width; ++x) {
+            destination_row[x * 4u] = source_row[x * 4u + 2u];
+            destination_row[x * 4u + 1u] = source_row[x * 4u + 1u];
+            destination_row[x * 4u + 2u] = source_row[x * 4u];
+            destination_row[x * 4u + 3u] = source_row[x * 4u + 3u];
+        }
+    }
+    SDL_UnmapGPUTransferBuffer(window->device->gpu, transfer);
+    SDL_ReleaseGPUTransferBuffer(window->device->gpu, transfer);
+    *width = image->width;
+    *height = image->height;
+    *bytes_per_pixel = pixel_bytes;
+    if (degrees != NULL) {
+        *degrees = window->last_pretransform;
+    }
     return BTBH_GPU_OK;
 }
 
@@ -2401,6 +2829,8 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
     window->pending_drawable_width = 0u;
     window->pending_drawable_height = 0u;
     window->pending_swapchain_skipped = false;
+    window->pending_pretransform = 0u;
+    window->pending_pretransform_test = false;
     /* (The frame start's one try is per acquire: the next frame's start may try again, whatever this one says.) */
     window->surface_recreate_tried = false;
     if (!window->surface_lost) {
@@ -2474,6 +2904,10 @@ BTBHGPUSwapchainAcquire btbh_gpu_window_acquire_swapchain(BTBHGPUWindow *window)
         }
         if (acquired) {
             btbh_gpu_hdr_restore_error(&host_error);
+            if (window->pending_swapchain != NULL) {
+                /* (Since 0.34.1: the frame's rotation; a pre-rotated image's size back to the window's.) */
+                btbh_gpu_window_pretransform_acquired(window);
+            }
             if (window->surface_skipped_frames > 0u || window->surface_failed_frames > 0u) {
                 /* The surface was made again at this frame's start: said once a process, with SDL_Log (logcat on
                    Android). */
@@ -2929,7 +3363,7 @@ static BTBHGPUResult btbh_gpu_window_canvas_submit_frame(
         window->pending_drawable_height;
     const bool skipped = window->pending_swapchain_skipped;
     if (
-        (window->presented_frame_readback_requested || window->hdr_active) &&
+        btbh_gpu_window_frame_through_presented_frame(window) &&
         window->pending_swapchain != NULL &&
         !btbh_gpu_window_record_presented_frame(window)
     ) {

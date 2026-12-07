@@ -2848,7 +2848,13 @@ typedef enum BTBHGPUDeviceFlags {
        call's first step), so a host may answer a refusal by calling btbh_gpu_device_bake_lean_detail and making the
        same call again: the retry draws what the call would have drawn on a device without the flag that had baked
        (Be The Bullet Hell v2's release builds do so, once, after a warning; its debug runs end on the refusal). */
-    BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT = 1u << 0
+    BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT = 1u << 0,
+    /* Android's swapchain pre-rotation (since 0.34.1, asked for by Be The Bullet Hell v2; see "Android's swapchain
+       pre-rotation" below): on Android, with an SDL built with patches/sdl-vk-pipeline-cache.patch, the device's
+       swapchains take the display's rotation and the renderer draws its frames rotated into them, so that the
+       compositor shows them as they are. Elsewhere, or with an SDL without the patch, a clean no-op (the state says
+       UNAVAILABLE). BTBH_GPU_PRETRANSFORM=0|1 overrides it. */
+    BTBH_GPU_DEVICE_PRETRANSFORM = 1u << 1
 } BTBHGPUDeviceFlags;
 
 /* btbh_gpu_device_create_ex's options (since 0.27.0). Zero it, then set what you need. */
@@ -3096,6 +3102,66 @@ BTBHGPUResult btbh_gpu_device_lean_detail_status(
     const BTBHGPUDevice *device,
     BTBHGPULeanDetailStatus *status
 );
+/* ---- Android's swapchain pre-rotation (since 0.34.1, for Be The Bullet Hell v2) ----
+   SDL 3.4 makes every Android swapchain with the transform IDENTITY, so while the display isn't in its natural
+   orientation (a landscape game on a phone whose panel is portrait) the compositor rotates each frame; where the
+   display hardware won't rotate the layer, SurfaceFlinger composes it on the GPU every frame, beside the game's own
+   work (v2 on a Xiaomi 12X, Adreno 650: "Comp Type CLIENT, Transform ROT_90" in dumpsys SurfaceFlinger, and GPU-wide
+   stalls of about 116 ms every 10 to 20 s in its Low runs). A device made with BTBH_GPU_DEVICE_PRETRANSFORM asks an SDL
+   built with patches/sdl-vk-pipeline-cache.patch for Android's standard pre-rotation (the device creation property
+   "SDL.gpu.device.create.vulkan.btbh_prerotate"): each swapchain takes the surface's current transform (IDENTITY, or a
+   rotation of 90, 180 or 270 degrees clockwise; a mirror stays IDENTITY), its images have the window's pixel size
+   swapped for 90 and 270 degrees, and it is made again when the transform changes (the flip between the two landscapes
+   too, which changes no size). The renderer draws each frame as before, at the window's size and unrotated, into a
+   texture of its own (the frame's size and format: 10.4 MB at 2400 x 1080 RGBA8), and one last full-screen pass
+   (production_prerotate.frag, exact: each image pixel loads the one frame texel it shows) rotates it into the image, so
+   the layer reaches the compositor with transform 0 and the display hardware can show it as it is. The pass reads and
+   writes the frame once (about 21 MB a frame at 2400 x 1080 before compression): 0.018 ms on an RTX 3070 Ti
+   (BTBH_PRETRANSFORM_SMOKE_BENCH in Tests/btbh_gpu_pretransform_smoke.c), est. 0.4 to 0.8 ms on an Adreno 650, where
+   it replaces SurfaceFlinger's composition of the frame on the same GPU.
+   - What the host sees doesn't change: the window's sizes, the reports' drawable size, the canvas's coordinates,
+     scissors and projection, the input's coordinates, a scene's render and output sizes, and the read-backs
+     (btbh_gpu_window_readback_presented_frame and the HDR ones give the frame unrotated) stay the window's.
+   - Every present is rotated: a scene's frame (every post chain and upscaler, the phone TAAU's too), the canvas's
+     screen passes and present_clear (a frame that is only a clear goes into the image directly, as no rotation changes
+     it). An HDR frame is encoded first (into a second texture of its size), then rotated. Offscreen work (targets,
+     captures, renders into a target) is untouched.
+   - The pass's shader is production_prerotate.frag (.spv; .metallib on Apple, where it never runs), built from this
+     repository's CMakeLists.txt list with the other shaders and found beside the ones a present was given (as the HDR
+     encode is). Until a canvas or scene present has given the window its shader paths, and when the pass can't be
+     made (the shader missing: said once, with SDL_Log), a rotated image is cleared to black; the present succeeds.
+   - The log (SDL_Log, logcat on Android): one line at the device's creation when it was asked for (the flag or
+     BTBH_GPU_PRETRANSFORM), "BTBH_GPU_PRETRANSFORM: on" or "unavailable" and why; and one when a window's rotation
+     changes ("BTBH_GPU_PRETRANSFORM: the window's swapchain is rotated 90 degrees (2400 x 1080 drawn into 1080 x
+     2400)").
+   - BTBH_GPU_PRETRANSFORM (read at each device's creation): "0" turns it off even with the flag, "1" on without it;
+     unset or empty, the flag decides; any other value is ignored (one log line). Spaces around the value are left out.
+   - BTBH_GPU_TEST_PRETRANSFORM=90|180|270 (read at each window's claim; for tests, on any platform, no patch needed):
+     each presented frame is rotated as it would be into a pre-rotated image, into a test texture of the image's size
+     swapped (the swapchain's format; under HDR the encoded frame, in the HDR format), and the swapchain image gets the
+     frame unrotated as before, so the screen shows what it shows without it. "0", unset or empty: off; any other value
+     is ignored (one log line). A rotation SDL reports wins over it. Tests/btbh_gpu_pretransform_smoke.c rotates the
+     test texture back and compares it with the frame, byte for byte.
+   Off (the default; CHIMERA, Tyrian3D and Be The Bullet Hell v1 never set it), nothing changes: SDL isn't asked, no
+   texture or pass is added, and the frames are the same to the byte. */
+#define BTBH_GPU_HAS_PRETRANSFORM 1
+
+typedef enum BTBHGPUPretransformState {
+    /* Not asked for (no BTBH_GPU_DEVICE_PRETRANSFORM, or BTBH_GPU_PRETRANSFORM=0). */
+    BTBH_GPU_PRETRANSFORM_OFF = 0,
+    /* Asked for, but SDL doesn't pre-rotate the device's swapchains: not Android, not Vulkan, or an SDL without the
+       patch's pre-rotation (no patch, or one from before 0.34.1). Nothing changes. */
+    BTBH_GPU_PRETRANSFORM_UNAVAILABLE = 1,
+    /* SDL pre-rotates the device's swapchains, and the renderer its frames into them. */
+    BTBH_GPU_PRETRANSFORM_ON = 2
+} BTBHGPUPretransformState;
+
+/* The device's pre-rotation (since 0.34.1); OFF for a NULL or shut-down device. Any thread, while the device lives. */
+BTBHGPUPretransformState btbh_gpu_device_pretransform_state(const BTBHGPUDevice *device);
+/* The clockwise rotation, in degrees (0, 90, 180 or 270), the window's latest frame was drawn into its swapchain image
+   with (since 0.34.1): SDL's on a pre-rotating device, else BTBH_GPU_TEST_PRETRANSFORM's; 0 before any frame, without
+   either, and for NULL. The thread that presents. */
+uint32_t btbh_gpu_window_pretransform_degrees(const BTBHGPUWindow *window);
 /* Upload staging (since 0.11.0, asked for by Be The Bullet Hell v2): keeps up to `bytes` of upload buffers for reuse.
    Every upload copies its data into a transfer buffer (host-visible memory) first. By default (a budget of 0) each
    upload makes its own and releases it, and SDL frees that memory at the next frame that presents: after a level's

@@ -347,6 +347,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_upscale_fsr_rcas_hdr.frag|fragment"
         "production_hdr_encode.frag|fragment"
         "production_hdr_fold.frag|fragment"
+        # Android's swapchain pre-rotation (since 0.34.1): the frame rotated into a pre-rotated swapchain image.
+        "production_prerotate.frag|fragment"
         # Screen-space distortion (RFC 0018, since 0.18.0): the source pass into the offset field, and the HDR composite
         # displaced by it (its source with BTBH_DISTORTION 1, and 2 also writing FSR 3's reactive mask).
         "production_distortion.vert|vertex"
@@ -1905,6 +1907,39 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_hdr_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_hdr_smoke COMMAND btbh_gpu_hdr_smoke)
         set_tests_properties(btbh_gpu_hdr_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # Android's swapchain pre-rotation (since 0.34.1, BTBH_GPU_DEVICE_PRETRANSFORM), through its desktop test mode
+        # (BTBH_GPU_TEST_PRETRANSFORM): at 90, 180 and 270 degrees the test image rotated back is the frame byte for byte
+        # over the canvas, scene, FSR 1, FSR 3, phone TAAU and present_clear paths and simulated HDR; the frames are the
+        # ones without the test mode; the device state, the switches and a missing pass shader.
+        add_executable(btbh_gpu_pretransform_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_pretransform_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_pretransform_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_pretransform_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+        )
+        target_link_libraries(
+            btbh_gpu_pretransform_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_pretransform_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_pretransform_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_pretransform_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_pretransform_smoke COMMAND btbh_gpu_pretransform_smoke)
+        set_tests_properties(btbh_gpu_pretransform_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # A lost swapchain surface (0.24.1): test hooks fail an acquire as Android's background does, fail or undo the
         # claim, and refuse HDR; the frame is skipped with OK, the window released and claimed again, the next frames

@@ -376,6 +376,17 @@ an implicit device; `btbh_gpu_device_lean_detail_status`), for v2's title openin
 one prewarm for the fog's frames with the shares and without (`BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES`, at most one
 compute pipeline more a prewarm). A device without the flag and a setting without the bit draw and prewarm as 0.33.0.
 
+Coming in 0.34.1 (`feature/0.34.1-prerotate`, not released; shaders 155, one new, the 154 others byte for byte):
+Android's swapchain pre-rotation, for v2's landscape phone. There SurfaceFlinger composes the game on the GPU every
+frame ("Comp Type CLIENT, Transform ROT_90"), which ties to its ~116 ms Low stalls. A device made with
+`BTBH_GPU_DEVICE_PRETRANSFORM` asks an SDL built with `patches/sdl-vk-pipeline-cache.patch` (its new second part,
+opt-in, Android only) for swapchains that take the display's rotation. The renderer then rotates every present into
+them with one exact pass (`production_prerotate.frag`), so the layer reaches the display with transform 0. What the
+host sees stays the window's, unrotated: sizes, input, viewports, scissors and read-backs. `BTBH_GPU_PRETRANSFORM=0|1`
+overrides the flag, and `btbh_gpu_device_pretransform_state` says `OFF`, `UNAVAILABLE` or `ON`.
+`BTBH_GPU_TEST_PRETRANSFORM=90|180|270` is the desktop test mode. v2 sets the flag on Android only. A device without
+it runs 0.34.0's code and draws 0.34.0's frames to the byte; CHIMERA and Tyrian3D change nothing.
+
 Later (0.34.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025, draft),
