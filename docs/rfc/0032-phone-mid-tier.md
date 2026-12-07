@@ -5,7 +5,8 @@
   (the opaque pass writes only the targets the frame's passes read) are built. The draft described phase 2 and gated it
   on a phone measurement; the coordinator brought it into 0.36.0 the same day with the Xiaomi's measurements of what
   the targets cost ("What the targets cost on the phone"). The coordinator's brief asked the implementer to decide the
-  open questions and record them here ("Decisions").
+  open questions and record them here ("Decisions"). An independent review of `572ea1bd9` found no blockers, one
+  important finding (older scene shaders under a 0.36.0 core) and seven nits, all taken: decisions 25 to 28.
 - **Requested by:** Be The Bullet Hell v2, through the coordinator (2026-12-07). Its phone (Xiaomi 12X, Adreno 650,
   Qualcomm's driver 512.502) can play only the lean tier (RFC 0022). v2 agreed to a lean-based mid tier and chose what
   phone Medium must add over Low, in this order: (1) the street lamps and point lights at night, (2) the kaiju's spot
@@ -318,6 +319,57 @@ Decisions"), phase 2's with the coordinator's measurements. v2 may overrule any 
     files, and R7 says first what phase 2 leaves. The same holds for `_lean` and `_lean_unshadowed` into one target
     (v2's Medium): a one-output twin as `_lean_spot`'s (Questions).
 
+### Review 1 (an independent review of `572ea1bd9`)
+
+25. **A guard for older scene shaders (the review's I1).** A 0.35.0 scene file ignores bit 10, so under a 0.36.0 core a
+    CONTACT frame would draw the contact resolve's kept light from the ambient light: no error, a wrong picture. With
+    0.35.0's shaders and the marker added by hand (so that the guard passes), the smoke's sun frame is 2,217 texels
+    off the frame with every target, by up to 29 levels, about as many texels as the contact HBAO itself darkens
+    (2,466). The guard:
+    - **What it checks:** whether `production_model_lean_spot_targets.frag` (`.spv` or `.metallib`) is beside the call's
+      fragment shader (`btbh_gpu_scene_shaders_0360`).
+    - **Cost:** one `SDL_GetPathInfo` per window runtime and shader folder. The answer is kept, a miss too (the
+      runtime keeps the fragment shader's path and format it last looked at). It is asked only by a frame that would
+      take CONTACT or phase 1b's file, so no other frame pays even the path compare. No new file.
+    - **Without the marker** the frame takes ALL instead of CONTACT. That is 0.35.0's targets, which those shaders
+      draw exactly. AO stays: it needs no shader change. One line on stdout, once a process.
+    - **Prewarms and frames agree:** both ask in `btbh_gpu_scene_prepare_frame`, with the same runtime and path.
+
+    **Why this marker:**
+    - Every host builds the renderer's whole shader list, so every 0.36.0 set has the file:
+      - v2 reads the list from the renderer's `CMakeLists.txt` (`v2/tools/build_shaders.py`, BTBH `3e80078a2`);
+      - CHIMERA does the same (`tools/build_shaders.py`, RTS `81fec3e6`), though it draws no lean frame;
+      - Tyrian3D builds the list in its CMake (`CMakeLists.txt` 51-83, `4a9c41aa`);
+      - v1 is pinned at 0.5.1.
+
+      So no host without lean frames loses CONTACT. A host that ships a subset without the file loses only phase 2's
+      saving on contact frames, never a pixel.
+    - **A marker inside the 16 changed files** was weighed and not taken:
+      - **SPIR-V:** the renderer reads resource and block-member names (`BTBHGPUSceneShaderCheck`), so they would need
+        a resource or member named only under phase 2's `#if`. That is a binding or layout change in 16 files, for a
+        check.
+      - **Metallibs and stripped SPIR-V:** a name can't be read in either (this renderer checks metallibs only for
+        being there, and `has_names` marks a stripped module).
+    - **A full-tier marker file** would be a new file.
+    - **The file is phase 1b's own,** so decision 26's fallback and this guard ask one question.
+    - **The gap:** a hand-mixed folder (0.36.0's file, older scene files) still passes. CHANGELOG's Known says so, and
+      the stamp is the check.
+26. **Phase 1b beside older shaders takes 0.35.0's fall (N6).** Before, its missing file failed the frame
+    (`BTBH_GPU_INVALID_ARGUMENT`) where 0.35.0 had degraded with a line. It now draws `_lean_unshadowed` with 0.35.0's
+    line and decision 25's. The lamp twins stay refused when missing: the host asked for them with the bit, which an
+    older renderer refuses too.
+27. **A batch the transparent pass draws takes only its colour-target pipeline (N3).** Every frame draws such a batch
+    (`btbh_gpu_scene_uses_transparent_pass`, a refracting one too) in the transparent pass alone, into the colour
+    target. 0.35.0 also made it an opaque-set pipeline, and so did `572ea1bd9` with phase 2's set. Nothing drew with
+    it. The second `btbh_gpu_scene_ensure_model_pipeline` call, which passed `false` as the set (N4), is gone with it.
+    The smoke's target sets now hold a glass cube. Their prewarms, then 0 objects made by presents, views and renders,
+    check that no frame wants the other pipeline.
+28. **The prewarm follows the readers (N1).** Since phase 2, `ssao_enabled`, `ssao_contact` and the reflections being on
+    (all three of `ssr_intensity`, `ssr_max_roughness` and `ssr_max_distance` above 0) choose the opaque pass's
+    pipelines. The header says it beside the per-pixel table, `ssr_intensity` and `ssao_contact`: a host that changes
+    one at run time, an intensity faded to 0 included, prewarms the new post. v2 prewarms again on a gfx or reflections
+    change (`game/present.rs` 148), and its moods' SSR values are all above 0.
+
 ## Design
 
 ### Phasing
@@ -551,7 +603,21 @@ uniform in both. This PC can't run Metal; the Mac's gate checks them.
   with an emission: the frame with the left-out targets poisoned against `BTBH_GPU_SCENE_READ_TARGETS=0`, to the byte;
   the colour target counts (1, 3, 3, 4, 4, 5, 5; all 5 with the switch); the contact HBAO not idle; the switch's
   values ("0", "0" with CR LF, "1", another, unset); the prewarms of every set (window, views, renders into targets),
-  then 0 pipelines made by the frames.
+  then 0 pipelines made by the frames. Review 1 (N5):
+  - a glass cube in every target-set scene (the transparent pass over the opaque targets);
+  - the contact HBAO and mode 1 in a present and in a present of two views;
+  - the reflections at half resolution, alone and with the contact HBAO (every target).
+- **Review 1, older scene shaders** (decisions 25-26):
+  - **The folder:** a copy of the folder without `production_model_lean_spot_targets.frag`, or
+    `BTBH_MID_TIER_STALE_SHADERS=<dir>`.
+  - **The contact HBAO and its debug view** write every target. Each frame, its left-out targets poisoned, is the frame
+    with all of them, to the byte.
+  - **Mode 1 and the SSAO** keep their four.
+  - **Phase 1b's frame** takes the old fall: the spot-off frame, to the byte.
+  - **The line** is said once.
+  - **The prewarms** of those frames, then 0 objects made.
+  - **The missing-files check** now fails phase 1b's frame with the bit for its missing lamp twin, naming
+    `production_model_lean_spot_targets_lamps.frag`.
 - **The `_fade` twins cut** (a faded batch with the bit and in phase 1b's frame).
 - **The prewarm:** with the bit, with phase 1b's frame, and both: the frames after it make 0 lazy pipelines.
 - **The switches:** each "1" and "0" against the bit.
@@ -568,11 +634,14 @@ uniform in both. This PC can't run Metal; the Mac's gate checks them.
 - A host built against 0.36.0 that sets bit 7 on an older renderer is refused (an unknown bit). v2 guards it with
   `BTBH_GPU_SCENE_HAS_LEAN_LAMPS` at build time and its pinned renderer.
 - Phase 1b changes one frame's pixels for the better; `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0` gives 0.35.0's.
-- Phase 2 changes no pixel. It needs 0.36.0's shaders: a 0.35.0 scene file on a contact HBAO frame would leave the
-  ambient's rgb where the resolve wants the emission (the contact AO would then keep the ambient light undarkened
-  instead of the emission). Hosts
-  build the shaders with the renderer, as every release since 0.31.0 asked.
-- A host that ships its own shader list adds the ten files (the lean frames that need one fail, naming it, without).
+- Phase 2 changes no pixel. Its CONTACT set needs 0.36.0's scene shaders: a 0.35.0 scene file would leave the
+  ambient's rgb where the resolve wants the emission. Since Review 1 the core looks for 0.36.0's marker file and, beside
+  older shaders, draws those frames as 0.35.0, exactly, with a line (decision 25). Phase 1b's frame takes 0.35.0's fall
+  there (decision 26). Hosts build the shaders with the renderer, as every release since 0.31.0 asked; a hand-mixed
+  folder isn't caught.
+- A host that ships its own shader list adds the ten files. Without them, the lamps' frames fail, naming the file;
+  without `production_model_lean_spot_targets.frag`, the contact frames write every target and phase 1b's frame falls
+  back (decisions 25-26).
 - On a Metal device of the 32-byte families (Apple2, Apple3), the occlusion alone now takes 20 or 28 bytes a pixel
   (32 if the tile layout rounds the normal up); by Apple's tables that fits, but it is not checked on one, so the
   header's advice to turn the occlusion off there stands.
@@ -622,11 +691,20 @@ Renamed from the draft's M1-M6, so that M1-M3 are the measurements above.
 ### Verify
 
 - `tools/check.ps1` (with `--parallel 8`) and the Swift suite: the numbers are in the release's CHANGELOG entry.
-- `btbh_gpu_scene_mid_tier_smoke`: phase 2's 84 frames each to the byte against all the targets (3 tiers x 2 shadows
-  x 7 readers, the poisoned set against the switch at 0); the contact HBAO 2,580 texels from the frame without AO; the
-  target sets' prewarms 143 objects, then 0 made by presents, views and renders. Phase 1: the twins against the full
-  shaders at night 0 texels apart (lamps, point lights, the sun's shadow, the kaiju's share, the lens's glow); phase
-  1b against the full shaders largest 1 level, 7 texels (at most 3 levels); the prewarms 0 lazy.
+- `btbh_gpu_scene_mid_tier_smoke`:
+  - **Phase 2:** 84 frames each to the byte against all the targets (3 tiers x 2 shadows x 7 readers, the poisoned set
+    against the switch at 0), and 48 more since Review 1 (the full and lean tiers, the contact HBAO and the HBAO's mode
+    1 by a present and by two views, the reflections at half resolution with and without the contact HBAO; the scene
+    holds a glass cube). The contact HBAO 2,466 texels from the frame without AO (2,580 before the glass cube). The
+    target sets' prewarms 153 objects, then 0 made by presents, views and renders.
+  - **Older scene shaders (Review 1):** a copy of the shaders without `production_model_lean_spot_targets.frag`: 36
+    frames as 0.35.0's targets and fall, each to the byte against the frame with every target (the contact HBAO and
+    its debug view write all five), the line said once; the prewarms 130 objects, then 0 made. The same run with
+    0.35.0's own shaders (`a12d287d7`'s build) as the folder passes too. With 0.35.0's shaders and the marker added by
+    hand, the guard is fooled and the contact frame is 2,217 texels off, by up to 29 levels (decision 25).
+  - **Phase 1:** the twins against the full shaders at night 0 texels apart (lamps, point lights, the sun's shadow, the
+    kaiju's share, the lens's glow); phase 1b against the full shaders largest 1 level, 7 texels (at most 3 levels);
+    the prewarms 0 lazy.
 
 ### Identity against `a12d287d7`
 
@@ -646,6 +724,10 @@ outside the 0 px above.
 
 Shader outputs (SPIR-V and MSL) against the base: the 10 new files' 20 outputs, the 16 changed names' 32 (phase 2's
 branch); every other output byte for byte, the cascades' files and `_lean_spot` among them.
+
+Review 1's commit (the guard, a transparent batch's one pipeline; no shader changed), its three arms re-run against
+the same base captures: the same table. The FSR 3 pictures this time: 15,454 and 13,206 px
+(`BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0`), 15,294 and 12,926 (the default), 7,044 and 5,429 (both switches at 0).
 
 ### Cost (RTX 3070 Ti, Vulkan; indicative, not the Adreno)
 

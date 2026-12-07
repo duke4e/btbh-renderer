@@ -60,14 +60,21 @@ decisions: [RFC 0032](docs/rfc/0032-phone-mid-tier.md).
   and the opaque pass into more than one colour target (HBAO, SSAO, SSR or FSR 3) draws with
   `production_model_lean_spot_targets.frag` (`_lean_spot`'s cut writing every output) instead of falling to
   `_lean_unshadowed` without the kaiju's shadow (RFC 0022's decision 19); its stdout line is no longer said.
-  `_lean_spot` keeps its one output and its bytes. `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0` draws the old fall.
+  `_lean_spot` keeps its one output and its bytes. `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0` draws the old fall, and so
+  does a folder of scene shaders older than 0.36.0 (Review 1), rather than fail for the missing file.
 - **Phase 2: the opaque pass writes only the targets the frame's passes read**, in both tiers: the colour alone
   without a reader (as before); the HBAO's contact mode alone the colour, the ambient (carrying the emission's rgb, which
   the contact resolve now reads from it) and the normal, 3 targets, 20 bytes a pixel (v2's High); the HBAO's mode 1 or
   the SSAO alone those and the specular ambient, 4 targets, 28 bytes; the reflections, the cascades or FSR 3 all five or
   six, as before. The left-out targets keep an earlier frame's contents; no pass of the frame reads them. The scene's
   pipeline sets take two colour target variants more (eight to ten); pipelines are made as before, by the first batch
-  or prewarm that needs one, and a prewarm makes its frame's set. The header's per-pixel table says it.
+  or prewarm that needs one, and a prewarm makes its frame's set. The header's per-pixel table says it, and that the
+  HBAO's mode, its contact flag and the reflections being on now choose the opaque pass's pipelines (a host that
+  changes one prewarms the new post). The contact mode's three take 0.36.0's scene shaders: beside older ones
+  (no `production_model_lean_spot_targets.frag` beside the fragment shader, looked for once per window and folder)
+  the frame writes every target, as 0.35.0, and a line says so once a process (Review 1).
+- **A batch the transparent pass draws** takes its colour-target pipeline alone (Review 1): 0.35.0 also made one with
+  the auxiliary outputs for it, which nothing drew with.
 - **16 scene files** (`production_model`, `_2d_shadows`, `_unshadowed`, `_cover`, `_cover_2d_shadows`,
   `_cover_unshadowed`, `_lean`, `_lean_unshadowed` and their `_fade` twins) gain phase 2's branch in `main`: with
   `unlit_enabled` bit 10 and not bit 7 (the contact set's opaque pass), the emission's rgb goes to the ambient target
@@ -124,10 +131,13 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   twin (naming it); phase 1b: the kaiju's shadow with HBAO and SSAO (472 texels), against the full shaders largest 1
   level in 7 texels, the switch at 0 the old fall and its line, the targets' normal and ambient sane; phase 2: the 84
   frames above (3 tiers x 2 shadows x 7 readers: none, the contact HBAO, its debug view, the HBAO's mode 1, the SSAO,
-  the reflections, the contact HBAO with them; over a lit, a glowing and an unlit glowing cube), the counts 1, 3, 3, 4,
-  4, 5, 5 (5 with the switch at 0), the contact HBAO 2,580 texels from no AO; every `_fade` twin cut; the prewarms
-  (the plain lean files, the bit, phase 1b, both; window, views, renders into targets; phase 2's sets: 143 objects),
-  then 0 made by the frames, the lazy log 0.
+  the reflections, the contact HBAO with them; over a lit, a glowing, an unlit glowing and a glass cube), the counts
+  1, 3, 3, 4, 4, 5, 5 (5 with the switch at 0), and 48 more (Review 1: the contact HBAO and the HBAO's mode 1 by a
+  present and by two views, the reflections at half resolution); the contact HBAO 2,466 texels from no AO; every
+  `_fade` twin cut; the prewarms (the plain lean files, the bit, phase 1b, both; window, views, renders into targets;
+  phase 2's sets: 153 objects), then 0 made by the frames, the lazy log 0; older scene shaders (Review 1: a copy
+  without `production_model_lean_spot_targets.frag`, and 0.35.0's own build): 36 frames as 0.35.0's targets and fall,
+  to the byte, the line once, the prewarms 130 objects, then 0 made.
 - **The lean smoke** reads both switches for the old fall's line; **the flags smoke** takes bit 7; **the height fade
   smoke** the five new `_fade` files.
 
@@ -147,41 +157,46 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 #### ADOPT (Be The Bullet Hell v2)
 
 From BTBH `137a725c4` (renderer 0.34.0), so 0.35.0's ADOPT applies too (its sixteen fade shaders; its pattern setting
-is optional).
+is optional). v2's lines below are at its HEAD `3e80078a2` (Review 1), each named by its symbol too.
 1. **Pin and shaders:** `renderer.pin` to the release, then `tools/build_shaders.py` (`play.cmd` does it when the pin
    changes, `tools/package.ps1` and the `tools/build-*.sh` scripts always; `cargo build` and `cargo run` don't). 164
    shaders: the ten new lean files (metallibs too, none in NO_METALLIB) and 16 changed scene files, same names. **The
-   shaders must match the core:** a 0.35.0 or older scene file under a 0.36.0 core draws a contact HBAO frame (v2's
-   phone High, and any frame with the contact HBAO but no reflections, cascades or FSR 3) with the ambient light where
-   the contact resolve keeps the emission: no error, a wrong picture (the emission darkened by the AO, the ambient
-   undarkened). **Check:** `<target>/shaders/renderer.stamp`
-   names the 0.36.0 commit. `build_shaders.py`'s docstring takes "Renderer 0.36.0's ten (RFC 0032's lamp twins of the
-   three lean files, `production_model_lean_spot_targets.frag` and its lamp twin, each with its `_fade` twin) get one
-   too (none in NO_METALLIB)", and its count line becomes "164 shaders from renderer 0.36.0: 0.35.0's 154, sixteen
-   scene files changed, and ten; ...".
+   shaders should match the core:** beside 0.35.0's or older (no `production_model_lean_spot_targets.frag` in the
+   folder) a 0.36.0 core draws a contact HBAO frame into every target and phase 1b's frame with the old fall, as 0.35.0
+   (the pixels exact; Review 1), and says so on stdout once a process; only with 0.36.0's do they take the new targets
+   and file. **Check:** `<target>/shaders/renderer.stamp` names the 0.36.0 commit. `build_shaders.py`'s docstring takes
+   "Renderer 0.36.0's ten (RFC 0032's lamp twins of the three lean files, `production_model_lean_spot_targets.frag` and
+   its lamp twin, each with its `_fade` twin) get one too (none in NO_METALLIB)", and its count line becomes "164
+   shaders from renderer 0.36.0: 0.35.0's 154, sixteen scene files changed, and ten; ...".
 2. **The bindings** (`btbh-gpu-sys`): nothing to add; the allowlists' patterns bring `BTBH_GPU_SCENE_POST_LEAN_LAMPS`
-   (an anonymous enum's constant, so `btbh_gpu_sys::BTBH_GPU_SCENE_POST_LEAN_LAMPS as u8`, as `light.rs` 637-638 takes
-   the other bits), `BTBH_GPU_SCENE_HAS_LEAN_LAMPS`, the two caps and `BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS`. A const
-   on `BTBH_GPU_SCENE_HAS_LEAN_LAMPS` (as `gpu.rs` 864-865 does for the bake) stops a build against an older renderer
-   at compile time; an older renderer refuses bit 7 at run time (an unknown bit).
-3. **The bit in `PostRig`** (`v2-platform/src/light.rs`): a `lean_lamps: bool` beside `lean_fx` (508-517, false in its
-   `Default` at 567), and in `post()` `| if self.lean_lamps { btbh_gpu_sys::BTBH_GPU_SCENE_POST_LEAN_LAMPS as u8 } else
-   { 0 }` beside the lean bits (637-638).
-4. **Where to set it:** `v2-game/src/game/scene.rs` 1412-1415, where `lean` and `lean_fx` are set:
-   `self.post_rig.lean_lamps = self.post_rig.lean && <the preset's lamps>`, with the lamps a field of the phone line
-   (`PhonePreset`, `graphics.rs` 394-404, its lines 454-457: Medium and High true, as v2 asked for Medium; Low false,
-   its 69 ms frame has no room) or
-   v2's own row. All day is the simple choice (one prewarm; the loops run zero times by day); at dusk only means two
-   prewarms (RFC, Question 2). `vpreview.rs` 2510's phone `PostRig` should take it too if its frames must match the
-   game's.
+   (an anonymous enum's constant, so `btbh_gpu_sys::BTBH_GPU_SCENE_POST_LEAN_LAMPS as u8`, as `PostRig::post()` takes
+   the other bits, `light.rs` 637-638), `BTBH_GPU_SCENE_HAS_LEAN_LAMPS`, the two caps and
+   `BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS`. A const on `BTBH_GPU_SCENE_HAS_LEAN_LAMPS` (as `pub const LEAN_DETAIL_BAKE`
+   does for the bake, `gpu.rs` 864-865) stops a build against an older renderer at compile time; an older renderer
+   refuses bit 7 at run time (an unknown bit).
+3. **The bit in `PostRig`** (`v2-platform/src/light.rs`): a `lean_lamps: bool` after `pub lean_fx: bool` (its doc and
+   field 513-517), `lean_lamps: false` in its `Default` after `lean_fx: false` (567), and in `post()`
+   `| if self.lean_lamps { btbh_gpu_sys::BTBH_GPU_SCENE_POST_LEAN_LAMPS as u8 } else { 0 }` after the `lean` and
+   `lean_fx` bits (637-638).
+4. **Where to set it:** `v2-game/src/game/scene.rs`, after `self.post_rig.lean_fx = self.post_rig.lean;` (1428; `lean`
+   at 1425): `self.post_rig.lean_lamps = self.post_rig.lean && <the preset's lamps>`, with the lamps a field of the
+   phone line (`struct PhonePreset`, `graphics.rs` 394-404, and `PHONE_PRESETS`' three lines, 456-458: Medium and High
+   true, as v2 asked for Medium; Low false, its 69 ms frame has no room) or v2's own row. All day is the simple choice
+   (one prewarm; the loops run zero times by day); at dusk only means two prewarms (RFC, Question 2). The phone
+   `PostRig` in `vpreview.rs` (2510, `lean: phone.lean, lean_fx: phone.lean`) should take it too if its frames must
+   match the game's.
 5. **The prewarm:** nothing new to call. A prewarm with the frame's post (the bit included) makes the twins'
    pipelines, and the frames after it make none (`BTBH_GPU_LOG_LAZY_CREATION=1` names any). A host that draws some
    frames with the bit and some without prewarms both posts.
-6. **Phase 1b and phase 2 need no code.** v2's own words go stale: `graphics.rs`' `Shading::LeanSpot` (370-372: "with
-   any of them the renderer draws `_lean_unshadowed` and the kaiju's shadow is gone"), `PhonePreset::hbao` (403:
-   "`LeanSpot` refuses it") and 428-430 (the fall under the linear post and FSR 3): since 0.36.0 `_lean_spot` with
-   HBAO, SSAO, SSR or FSR 3 keeps the kaiju's shadow (`_lean_spot_targets`), so the Shading row's Simple can keep AO. Phase 2 draws High (the
-   contact HBAO) into three targets instead of five, and a mode-1 or SSAO frame into four.
+6. **Phase 1b and phase 2 need no code.** v2's own words go stale: `graphics.rs`' `Shading::LeanSpot` doc (370-372:
+   "with any of them the renderer draws `_lean_unshadowed` and the kaiju's shadow is gone"), `PhonePreset::hbao`'s
+   (403: "`LeanSpot` refuses it") and `PHONE_PRESETS`' doc (428-430: the fall under the linear post and FSR 3): since
+   0.36.0 `_lean_spot` with HBAO, SSAO, SSR or FSR 3 keeps the kaiju's shadow (`_lean_spot_targets`), so the Shading
+   row's Simple can keep AO. Phase 2 draws High (the contact HBAO) into three targets instead of five, and a mode-1 or
+   SSAO frame into four. Since phase 2 the HBAO's mode, its contact flag and the reflections being on choose the opaque
+   pass's pipelines: v2 prewarms again on a gfx or reflections change (the prewarm's key, `game/present.rs` 148), and
+   every mood's SSR values are above 0, so nothing to do; a mood that faded `ssr_intensity` to 0 would need a prewarm
+   of that post (Review 1, N1).
 7. **A/B on the phone** (each read once a present, render or prewarm): `BTBH_GPU_SCENE_LEAN_LAMPS=1`/`0` (the twins
    over the bit), `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0` (0.35.0's fall), `BTBH_GPU_SCENE_READ_TARGETS=0` (every target,
    as 0.35.0). `v2/docs/switches.md` can list them.
@@ -196,8 +211,10 @@ is optional).
 
 - **Phase 2's saving is estimated, not measured on a tiler:** this GPU shows 1-5 % of main_ms for the targets; the
   phone measures it (ADOPT step 9).
-- **A scene file from before 0.36.0 isn't caught at run time** (ADOPT step 1): on a contact HBAO frame it draws the
-  wrong kept light. The stamp is the check.
+- **A hand-mixed shader folder isn't caught** (Review 1): the check looks for `production_model_lean_spot_targets.frag`
+  beside the fragment shader, so a folder that has it but older scene files draws a contact HBAO frame with the wrong
+  kept light (the smoke's frame, 0.35.0's shaders and that file: 2,217 texels off, by up to 29 levels). Every host
+  builds the whole list; the stamp is the check (ADOPT step 1).
 - **The smoke-only views of the targets** (`btbh_gpu_window_scene_material_targets`, the cascades' debug textures,
   internal) show an earlier frame's contents in a target the frame left out.
 - **Run only on Windows (Vulkan, RTX 3070 Ti).**
@@ -207,9 +224,45 @@ is optional).
 - **Gate C, the identity against 0.35.0 with the bit unset** on Metal: the scene smokes' and the lean smoke's pictures,
   0 differing pixels but phase 1b's frame (`BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0`: none). Phase 2's branch in the 16 MSL
   files is a uniform test and a copy; the metallibs of the ten new files compile for the first time there.
-- **`btbh_gpu_scene_mid_tier_smoke` on Metal** (`check.sh` runs it): never run there.
+- **`btbh_gpu_scene_mid_tier_smoke` on Metal** (`check.sh` runs it): never run there; its arm for older shaders
+  looks for the marker's `.metallib` (Review 1).
 - **The Swift layer on macOS** (`swift build`, the new constants' test with the GPU tests).
 - **On the Xiaomi:** RFC 0032's R2-R7 (ADOPT step 9).
+
+#### Review 1 (an independent review of `572ea1bd9`)
+
+No blockers; one important finding and seven nits, all taken:
+- **Older scene shaders under a 0.36.0 core** (important): a 0.35.0 scene file ignores bit 10, so a contact HBAO frame
+  drew the contact resolve's kept light from the ambient light, with no error. The renderer now looks for
+  `production_model_lean_spot_targets.frag` beside the fragment shader once per window runtime and folder (one
+  `SDL_GetPathInfo`, a miss kept too; asked only by a frame that would take the contact set or phase 1b's file).
+  Without it the frame writes every target, as 0.35.0, to the byte, and a line says so once a process; prewarms and
+  frames ask in the same place. The marker is phase 1b's own file: every host builds the renderer's whole list, and a
+  name inside the 16 changed files would need a binding or layout change and can't be read in a metallib (RFC
+  decision 25). 0.35.0's shaders with the marker added by hand show what it catches: 2,217 texels off, by up to 29
+  levels (Known).
+- **Phase 1b beside older shaders** (N6): it draws 0.35.0's fall and line, as 0.35.0, instead of failing for the
+  missing file. The lamp twins stay refused when missing (the host asked for them with the bit).
+- **The prewarm follows the readers** (N1): the header says, beside the per-pixel table, `ssr_intensity` and
+  `ssao_contact`, that the HBAO's mode, its contact flag and the reflections being on choose the opaque pass's
+  pipelines, so a host that changes one prewarms the new post, an intensity faded to 0 included. ADOPT step 6 checks
+  v2 (its prewarm's key, its moods' SSR values).
+- **The header's `_lean_spot_targets` paragraph** (N2): SSR and FSR 3 frames keep the kaiju's shadow too (it named
+  HBAO and SSAO); the broken line is re-wrapped.
+- **A transparent batch's opaque-set pipeline** (N3, N4): every frame draws such a batch in the transparent pass alone,
+  into the colour target, so it now takes only that pipeline. The second call, which passed `false` as the set (N4),
+  is gone with it.
+- **The poisoned sets' coverage** (N5): a glass cube in the scene, two views, and the reflections at half resolution:
+  48 frames more, each to the byte against all the targets.
+- **ADOPT's lines** (N7): at v2's HEAD `3e80078a2`, each named by its symbol too.
+- **Tests:** the mid tier smoke's arm for older shaders (a copy without the marker; and, by hand, `a12d287d7`'s own
+  build): the contact HBAO, its debug view, the HBAO's mode 1 and the SSAO in each tier and shadow, and phase 1b's
+  fall: 36 frames to the byte, the line once; its prewarms 130 objects, then 0 made. Missing lamp twins still fail,
+  naming the file.
+
+After it: `check.ps1` 94/94, 164 shaders; `swift test` 313 tests, 2 skipped, 0 failures; the identity against
+`a12d287d7`, its three arms re-run, as in Identity: 0 px but phase 1b's `f-hbao-lean` (820 px, the default arm alone)
+and the half-resolution SSR smoke's two FSR 3 pictures (5,429 to 15,454 px, run to run). No shader changed.
 
 ### 0.35.0: a temporal height fade pattern (RFC 0028, phase 2)
 

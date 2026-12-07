@@ -2259,6 +2259,14 @@ typedef enum BTBHGPUSceneOpaqueSort {
  * fit a 32-byte device; not checked on one, so the advice below stands.) The debug switch BTBH_GPU_SCENE_READ_TARGETS=0
  * (read once a present, render into a target and prewarm, as BTBH_GPU_SCENE_LEAN is; "1", unset or another value: the
  * frame's targets alone) writes all of them again, as 0.35.0, to compare.
+ * - The contact mode's three need 0.36.0's scene shaders (their ambient target carries the emission). Beside older
+ *   ones (no production_model_lean_spot_targets.frag beside the fragment shader, looked for once per window and
+ *   folder) such a frame writes all of them, as 0.35.0, its pixels exact, and a line on stdout says so once a process.
+ * - So since 0.36.0 ssao_enabled, ssao_contact and the reflections (ssr_intensity, ssr_max_roughness and
+ *   ssr_max_distance, on while all three are above 0) choose the opaque pass's pipelines: a host that changes one at
+ *   run time (an AO setting, the contact mode, SSR on or off, an ssr_intensity that fades to 0) prewarms the new post
+ *   too, or that frame makes its pipelines then (a hitch, not a wrong picture). Before 0.36.0 every frame with any
+ *   of them drew with the same ones.
  * Metal limits the colour targets of a pass per pixel: Apple's feature set tables give 32 bytes for families Apple2
  * and Apple3 (the A8 to A10 GPUs; the iOS simulator's device reports Apple2) and 64 for Apple4 (A11) and later, Apple
  * silicon Macs among them. Apple's tile layout may also round a target up to its alignment (the RGBA8 normal lies
@@ -2364,7 +2372,9 @@ typedef struct BTBHGPUScenePost {
      * surface (render units). Without the radiance cascades they reflect nothing unless flags has
      * BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY: the scene's targets there mark every surface unlit, which they
      * skip (as since they came; kept so for the hosts that run them so). With BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION
-     * (since 0.20.0) they are traced at half the render size in passes of their own instead. */
+     * (since 0.20.0) they are traced at half the render size in passes of their own instead. Since 0.36.0 whether they
+     * are on (all three of the first above 0) chooses the opaque pass's pipelines: prewarm a post that turns them on or
+     * off, an intensity faded to 0 included (the scene pass's colour targets per pixel, above). */
     float ssr_intensity;
     float ssr_max_roughness;
     float ssr_max_distance;
@@ -2391,7 +2401,9 @@ typedef struct BTBHGPUScenePost {
     float ssao_bias;
     /* 1: it darkens all the light of the opaque surfaces but their emission, lit or unlit (contact shading);
      * 0: the ambient light of lit surfaces, or with the radiance cascades on, all their light but the emission,
-     * three quarters as much (but with BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO under additive ones). */
+     * three quarters as much (but with BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO under additive ones). Since
+     * 0.36.0 it chooses the opaque pass's pipelines (as ssao_enabled does): prewarm a post that changes it (the scene
+     * pass's colour targets per pixel, above). */
     uint8_t ssao_contact;
     /* 1: the scene shows the occlusion alone, in grey (for tuning). */
     uint8_t ssao_debug_view;
@@ -2555,11 +2567,12 @@ enum {
      *   FSR 3, whose targets the opaque pass writes);
      * - production_model_lean_spot_targets.frag (since 0.36.0, RFC 0032): as _lean_spot, the sun's shadow off and the
      *   spot's share on, when the frame's opaque pass draws into more than one colour target (HBAO, SSAO, SSR or FSR
-     *   3): _lean_spot's cut, writing the targets (those the frame reads: BTBHGPUScenePost's colour targets), so HBAO
-     *   and SSAO run with the kaiju's shadow. Before 0.36.0 that
-     *   frame drew with _lean_unshadowed, without the spot's shadow, and said so on stdout once a process; the debug
-     *   switch BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 (read as BTBH_GPU_SCENE_LEAN is; "1", unset or another value: the new
-     *   file) draws it so again, line included, to compare;
+     *   3): _lean_spot's cut, writing the targets (those the frame reads: BTBHGPUScenePost's colour targets), so HBAO,
+     *   SSAO, SSR and FSR 3 frames keep the kaiju's shadow. Before 0.36.0 that frame drew with _lean_unshadowed,
+     *   without the spot's shadow, and said so on stdout once a process. It still does beside scene shaders older than
+     *   0.36.0 (no production_model_lean_spot_targets.frag beside the fragment shader: one more line, once a process,
+     *   says so) rather than fail. The debug switch BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 (read as BTBH_GPU_SCENE_LEAN
+     *   is; "1", unset or another value: the new file) draws it so again, line included, to compare;
      * - production_model_lean_unshadowed.frag: every other frame. That includes a frame whose spot has no occluder
      *   share (the lean files draw no spot light, so its map would darken nothing).
      * Each has a _lamps twin, which a frame with BTBH_GPU_SCENE_POST_LEAN_LAMPS draws with (since 0.36.0).

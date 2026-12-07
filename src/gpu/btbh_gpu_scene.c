@@ -1020,6 +1020,12 @@ struct BTBHGPUSceneRuntime {
        present draws with changes with its shadows and the radiance cascades). */
     BTBHGPUSceneShaderCheck scene_shader_checks[BTBH_GPU_SCENE_SHADER_CHECK_CAPACITY];
     uint32_t scene_shader_check_next;
+    /* RFC 0032 review 1 (0.36.0): whether the scene shaders beside a call's fragment shader are 0.36.0's or later
+       (btbh_gpu_scene_shaders_0360), for the fragment shader path and format last looked at (an empty path: none
+       yet). Looked at once per runtime and folder. */
+    char shaders_0360_fragment_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    BTBHGPUShaderFormat shaders_0360_format;
+    bool shaders_0360;
     BTBHGPUTexture *fallback_texture;
     BTBHGPUTexture *normal_fallback_texture;
     /* RFC 0009: a 1x1, one-layer array in the world-detail table's slot of a batch without a table (the slot's
@@ -13978,6 +13984,72 @@ static uint32_t btbh_gpu_scene_opaque_target_set(
     return hbao_active && hbao_contact ? BTBH_GPU_SCENE_TARGETS_CONTACT : BTBH_GPU_SCENE_TARGETS_AO;
 }
 
+/* RFC 0032 review 1 (0.36.0): whether the scene shaders beside the call's fragment shader are 0.36.0's or later. Phase
+   2's CONTACT set and phase 1b's file need them:
+   - a scene file from before 0.36.0 ignores unlit_enabled bit 10, so on a CONTACT frame its ambient target would hold
+     the ambient light where the contact resolve reads the emission (no error, a wrong picture);
+   - a folder from before 0.36.0 has no production_model_lean_spot_targets.frag.
+   The marker is that file (BTBH_GPU_SCENE_LEAN_SPOT_TARGETS's, .spv or .metallib) beside the fragment shader. Every
+   0.36.0 shader set has it: the hosts build the renderer's whole shader list. It is found whatever the format, and for
+   a SPIR-V module stripped of its names too. The changed scene files carry no name of their own to read. Looked at
+   (SDL_GetPathInfo) once per runtime and folder, and only by a frame that would take one of the two; the answer is
+   kept, a miss too. Without it the frame takes 0.35.0's targets and fall, which those shaders draw exactly
+   (btbh_gpu_scene_prepare_frame), and btbh_gpu_scene_say_shaders_before_0360 says so. A path too long to look at
+   counts as 0.36.0's (its loads report it). */
+static bool btbh_gpu_scene_shaders_0360(
+    BTBHGPUSceneRuntime *runtime,
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat shader_format
+) {
+    if (fragment_shader_path == NULL) {
+        return true;
+    }
+    if (runtime->shaders_0360_fragment_path[0] != '\0' && runtime->shaders_0360_format == shader_format &&
+        strcmp(runtime->shaders_0360_fragment_path, fragment_shader_path) == 0) {
+        return runtime->shaders_0360;
+    }
+    const size_t length = strlen(fragment_shader_path);
+    char filename[128];
+    (void)snprintf(
+        filename,
+        sizeof(filename),
+        "%s.frag.%s",
+        btbh_gpu_scene_lean_file_stem(BTBH_GPU_SCENE_LEAN_SPOT_TARGETS),
+        shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
+    );
+    char marker[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (length == 0u || length >= sizeof(runtime->shaders_0360_fragment_path) ||
+        !btbh_gpu_scene_sibling_path(fragment_shader_path, filename, marker)) {
+        return true;
+    }
+    memcpy(runtime->shaders_0360_fragment_path, fragment_shader_path, length + 1u);
+    runtime->shaders_0360_format = shader_format;
+    runtime->shaders_0360 = SDL_GetPathInfo(marker, NULL);
+    return runtime->shaders_0360;
+}
+
+/* RFC 0032 review 1 (0.36.0): the line a frame says when the scene shaders beside its fragment shader are older than
+   0.36.0 (btbh_gpu_scene_shaders_0360) and it takes 0.35.0's targets or fall for them; once a process. */
+static void btbh_gpu_scene_say_shaders_before_0360(
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat shader_format
+) {
+    static SDL_AtomicInt said;
+    if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        (void)fprintf(
+            stdout,
+            "BTBH GPU scene: the scene shaders beside %s are older than 0.36.0 (no "
+            "production_model_lean_spot_targets.frag.%s there): a frame with the HBAO's contact mode alone writes "
+            "every opaque target, and a lean frame with the spot's share into more than one colour target draws with "
+            "production_model_lean_unshadowed.frag, as 0.35.0; build the shaders from 0.36.0 or later (said once a "
+            "process)\n",
+            fragment_shader_path,
+            shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
+        );
+        (void)fflush(stdout);
+    }
+}
+
 /* RFC 0022: whether a post's BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS is refused: with the radiance cascades on
    (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF; the lean files have no cascades variant), unless
    BTBH_GPU_SCENE_LEAN=0 draws the frame as without the flag. False, with the report set (BTBH_GPU_INVALID_ARGUMENT),
@@ -14639,6 +14711,14 @@ static bool btbh_gpu_scene_prepare_frame(
         hbao_active,
         post->ssao_contact != 0u
     );
+    /* RFC 0032 review 1 (0.36.0): CONTACT needs 0.36.0's scene files (their ambient target carrying the emission); with
+       older ones beside the fragment shader the frame writes every target, as 0.35.0 (its pixels then exact too). AO
+       needs no shader change. Prewarms and frames ask the same. */
+    if (setup->opaque_target_set == BTBH_GPU_SCENE_TARGETS_CONTACT &&
+        !btbh_gpu_scene_shaders_0360(runtime, fragment_shader_path, shader_format)) {
+        setup->opaque_target_set = (uint8_t)BTBH_GPU_SCENE_TARGETS_ALL;
+        btbh_gpu_scene_say_shaders_before_0360(fragment_shader_path, shader_format);
+    }
     (void)memcpy(setup->shadow_enabled, shadow_enabled, sizeof(setup->shadow_enabled));
     setup->omni_shadows_active = omni_shadows_active;
     setup->shadows_active = shadows_active;
@@ -14783,6 +14863,22 @@ static bool btbh_gpu_scene_prepare_frame(
             btbh_gpu_scene_color_target_count(setup->opaque_target_set, temporal_active, false),
             targets
         );
+        /* RFC 0032 review 1 (0.36.0): phase 1b's file is new in 0.36.0; beside older scene shaders the frame takes
+           0.35.0's fall (_lean_unshadowed, with its line) instead of failing for the missing file. */
+        if (setup->lean_set == BTBH_GPU_SCENE_LEAN_SPOT_TARGETS &&
+            !btbh_gpu_scene_shaders_0360(runtime, fragment_shader_path, shader_format)) {
+            btbh_gpu_scene_say_shaders_before_0360(fragment_shader_path, shader_format);
+            setup->lean_set = btbh_gpu_scene_lean_set(
+                shadow_enabled,
+                lighting->spot_shadow_is_omni != 0u,
+                spot_share,
+                !auxiliary_geometry_outputs && !temporal_active,
+                false,
+                frame,
+                btbh_gpu_scene_color_target_count(setup->opaque_target_set, temporal_active, false),
+                targets
+            );
+        }
         /* RFC 0032 (0.36.0): BTBH_GPU_SCENE_POST_LEAN_LAMPS (after BTBH_GPU_SCENE_LEAN_LAMPS): the file's _lamps twin. */
         if (btbh_gpu_scene_lean_lamps((post->flags & BTBH_GPU_SCENE_POST_LEAN_LAMPS) != 0u)) {
             setup->lean_set = (uint8_t)(setup->lean_set | BTBH_GPU_SCENE_LEAN_LAMPS);
@@ -15376,9 +15472,17 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                     }
                 }
                 /* RFC 0019: a present draws an IN_VOLUMES variant only in the transparent pass, which has no auxiliary
-                   outputs, so (since 0.19.1) only that pipeline is made for it (0.19.0 also made one with them). */
-                const uint32_t variant_target_set =
-                    volumes ? (uint32_t)BTBH_GPU_SCENE_TARGETS_COLOR : (uint32_t)setup->opaque_target_set;
+                   outputs, so (since 0.19.1) only that pipeline is made for it (0.19.0 also made one with them). RFC
+                   0032 review 1 (0.36.0): so for a batch the transparent pass draws
+                   (btbh_gpu_scene_uses_transparent_pass, which a refracting batch is too): every frame draws it there
+                   alone, into the colour target, so only that pipeline is made for it (before, one in the opaque pass's
+                   set too, which nothing drew with). */
+                const bool transparent_pass_only =
+                    volumes ||
+                    btbh_gpu_scene_uses_transparent_pass(batch->blend_mode, batch->transparency_enabled != 0u);
+                const uint32_t variant_target_set = transparent_pass_only
+                    ? (uint32_t)BTBH_GPU_SCENE_TARGETS_COLOR
+                    : (uint32_t)setup->opaque_target_set;
                 for (uint32_t wanted = 0u; wanted < wanted_count; ++wanted) {
                     if (!btbh_gpu_scene_ensure_model_pipeline(
                             window,
@@ -15405,38 +15509,6 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         )) {
                         return false;
                     }
-                }
-                if (
-                    variant_target_set != BTBH_GPU_SCENE_TARGETS_COLOR &&
-                    btbh_gpu_scene_uses_transparent_pass(
-                        batch->blend_mode,
-                        batch->transparency_enabled != 0u
-                    ) &&
-                    !btbh_gpu_scene_ensure_model_pipeline(
-                        window,
-                        vertex_shader_path,
-                        animated_vertex_shader_path,
-                        fragment_shader_path,
-                        unshadowed_fragment_shader_path,
-                        shader_format,
-                        false,
-                        setup->temporal_active,
-                        setup->radiance_cascades_active,
-                        setup->cascades_fast_unlit,
-                        setup->shadows_active,
-                        setup->omni_shadows_active,
-                        animated,
-                        batch,
-                        cover,
-                        volumes,
-                        false,
-                        setup->lean_set,
-                        post_vertex_shader_path,
-                        BTBH_GPU_SCENE_FADE_NONE,
-                        report
-                    )
-                ) {
-                    return false;
                 }
             }
         }

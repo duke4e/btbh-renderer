@@ -381,9 +381,10 @@ street lamps and point lights (capped at 16 each, unshadowed) and the lamp lens'
 spot shadow with HBAO, SSAO, SSR or FSR 3 (`production_model_lean_spot_targets.frag`) instead of the fall to
 `_lean_unshadowed`. Phase 2, automatic, every host: the opaque pass writes only the targets the frame's passes read (the
 contact HBAO three, the HBAO's mode 1 or the SSAO four, the reflections, the cascades and FSR 3 all), the pixels to the
-byte; on the phone the targets were 14 ms of the lean High's 50 ms of main. Debug switches `BTBH_GPU_SCENE_LEAN_LAMPS`,
-`BTBH_GPU_SCENE_LEAN_SPOT_TARGETS` and `BTBH_GPU_SCENE_READ_TARGETS`. CHIMERA, Tyrian3D and v1 change nothing: their
-frames draw to the byte.
+byte; on the phone the targets were 14 ms of the lean High's 50 ms of main. Beside scene shaders older than 0.36.0 the
+contact HBAO's frames write every target and phase 1b falls, as 0.35.0, said once (Review 1). Debug switches
+`BTBH_GPU_SCENE_LEAN_LAMPS`, `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS` and `BTBH_GPU_SCENE_READ_TARGETS`. CHIMERA, Tyrian3D and
+v1 change nothing: their frames draw to the byte.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031

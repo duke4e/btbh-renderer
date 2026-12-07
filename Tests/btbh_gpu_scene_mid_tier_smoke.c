@@ -6,15 +6,23 @@
  * pass writes only the colour targets the frame's passes read, in both tiers. Pictures are 128 x 128 renders into a
  * target, read back.
  *
- * - Phase 2, the target sets: daylight with the sun's shadow (or the kaiju's share) and a glowing cube against a lit
- *   one, with no AO (1 colour target), the HBAO's contact mode and its debug view (3), the HBAO's mode 1 and the SSAO
- *   (4), the reflections alone and with the contact HBAO (5), in the full shaders, the lean files and their twins: the
- *   frame with the targets the posts read, the targets it leaves out first cleared to a poison
+ * - Phase 2, the target sets: daylight with the sun's shadow (or the kaiju's share), a glowing cube against a lit
+ *   one, an unlit glowing cube and a glass cube (the transparent pass), with no AO (1 colour target), the HBAO's
+ *   contact mode and its debug view (3), the HBAO's mode 1 and the SSAO (4), the reflections alone and with the
+ *   contact HBAO (5), in the full shaders, the lean files and their twins: the frame with the targets the posts read,
+ *   the targets it leaves out first cleared to a poison
  *   (btbh_gpu_window_scene_set_target_poison), is the frame with all of them (BTBH_GPU_SCENE_READ_TARGETS=0), to the
  *   byte; the window's opaque target count (btbh_gpu_window_scene_opaque_target_count) is the set's. The contact HBAO
- *   darkens the frame (it isn't idle). BTBH_GPU_SCENE_READ_TARGETS: "0" (a trailing CR and LF ignored) all of them,
- *   "1" or another value the set. The prewarms (window, views, render into a target) of the contact and mode-1 frames
- *   in both tiers: the frames after them make 0 objects.
+ *   darkens the frame (it isn't idle). Review 1 (N5): the same in a present and a present of two views (the contact
+ *   HBAO and mode 1) and with the reflections at half resolution (every target), in both tiers.
+ *   BTBH_GPU_SCENE_READ_TARGETS: "0" (a trailing CR and LF ignored) all of them, "1" or another value the set. The
+ *   prewarms (window, views, render into a target) of the contact and mode-1 frames in both tiers: the frames after
+ *   them make 0 objects.
+ * - Review 1 (I1, N6), scene shaders older than 0.36.0: a copy of the folder without
+ *   production_model_lean_spot_targets.frag (or BTBH_MID_TIER_STALE_SHADERS=<dir>, a 0.35.0 build's shaders, say).
+ *   The contact HBAO frame writes every target (5), the frame with all of them to the byte; mode 1 and the SSAO keep
+ *   their 4; phase 1b's frame takes the old fall (the spot-off frame to the byte) rather than fail; the line once; the
+ *   prewarms of those frames, then 0 objects made.
  *
  * - The lamps at night: lamps and point lights over a lit slab, a lit cube and an opaque unlit cube (a dark scene), no
  *   sun, a faint ambient: the twin within LAMP_LEVELS of the full shaders' frame; the plain lean file draws none of it (the
@@ -38,8 +46,8 @@
  * - The prewarms (window, views, render into a target) with the bit, with phase 1b's frame and with both: the frames
  *   after them make 0 objects, every vertex kind among them; a window that never sets the bit makes no twin.
  * - Missing files: a lean frame with the bit without its twin fails naming the file (from 0.36.0), as does its prewarm,
- *   and a frame without the bit draws there; phase 1b's frame without production_model_lean_spot_targets.frag fails
- *   naming it, and draws with BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0.
+ *   and a frame without the bit draws there; phase 1b's frame with the bit without
+ *   production_model_lean_spot_targets_lamps.frag fails naming it, and draws without the bit.
  * - Refusals: the radiance cascades with the lean flag and the bit (refused, naming the cascades), the bit alone with
  *   the cascades (the full shaders draw); 41 lamps (refused, with the bit too).
  * - The debug switch BTBH_GPU_SCENE_LEAN_LAMPS: "1" draws a lean frame as with the bit (a full frame stays full), "0"
@@ -1031,12 +1039,20 @@ static void target_scene(const SmokeWindow *smoke, bool kaiju, TargetPost kind, 
     unlit.emission_blue = 255u;
     unlit.emission_alpha = 255u;
     unlit.emission_energy = 1.0f;
+    /* (Review 1, N5: a lit glass cube, which the transparent pass draws into the colour target alone, over the
+       opaque pass's targets.) */
+    BTBHGPUSceneGeometryBatch glass = cube_batch(smoke);
+    glass.transparency_enabled = 1u;
+    glass.albedo_alpha = 140u;
+    glass.spot_shadow_visible = 0u;
     if (kaiju) {
         scene_add(scene, glow, 0.0f, 0.4f, 1.0f, 0.8f, 0.8f, 0.8f, white);
         scene_add(scene, unlit, -0.9f, 0.3f, 1.3f, 0.6f, 0.6f, 0.6f, grey);
+        scene_add(scene, glass, -0.3f, 0.5f, 0.2f, 0.6f, 0.6f, 0.6f, gold);
     } else {
         scene_add(scene, glow, -1.0f, 0.3f, -0.4f, 0.6f, 0.6f, 0.6f, white);
         scene_add(scene, unlit, -3.6f, 0.4f, 0.6f, 0.8f, 0.8f, 0.8f, grey);
+        scene_add(scene, glass, -2.8f, 0.6f, -0.2f, 0.7f, 0.7f, 0.7f, gold);
     }
     if (kind == TARGET_POST_CONTACT || kind == TARGET_POST_CONTACT_DEBUG || kind == TARGET_POST_CONTACT_SSR) {
         hbao_on(&scene->post);
@@ -1062,6 +1078,63 @@ static uint8_t *target_picture(SmokeWindow *smoke, const Scene *scene, Tier tier
     uint8_t *pixels = picture(smoke, scene, tier);
     *count = btbh_gpu_window_scene_opaque_target_count(smoke->window);
     return pixels;
+}
+
+static BTBHGPUResult present_scene(SmokeWindow *smoke, const Scene *scene, Tier tier, BTBHGPUSceneReport *report);
+static BTBHGPUResult present_views(SmokeWindow *smoke, const Scene *scene, Tier tier);
+
+/* Review 1 (N5): a window frame's pixels (its copy in smoke->frame, the window's size: a present, or with `views` a
+   present of two views) and the window's opaque target count after it. */
+static uint8_t *target_window_frame(SmokeWindow *smoke, const Scene *scene, Tier tier, bool views, uint32_t *count) {
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = views ? present_views(smoke, scene, tier) : present_scene(smoke, scene, tier, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "target sets, a window frame: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    *count = btbh_gpu_window_scene_opaque_target_count(smoke->window);
+    return read_texture(smoke->window, smoke->frame);
+}
+
+/* Two window frames (target_window_frame's), to the byte. */
+static void expect_same_frame(const char *what, const uint8_t *a, const uint8_t *b) {
+    const size_t texels = (size_t)WINDOW_WIDTH * WINDOW_HEIGHT;
+    uint32_t differ = 0u;
+    for (size_t index = 0u; index < texels; ++index) {
+        differ += memcmp(a + index * 4u, b + index * 4u, 4u) != 0 ? 1u : 0u;
+    }
+    if (differ != 0u) {
+        printf("%s: NOT the same bytes (%u texels)\n", what, differ);
+        (void)fflush(stdout);
+    }
+    assert(differ == 0u);
+    printf("%s: the same bytes\n", what);
+    (void)fflush(stdout);
+}
+
+/* Review 1 (N5): one target-set frame, its targets alone (the others poisoned) against all of them, to the byte: a
+   render into a target, or (`window`) a present, or (`views`) a present of two views. Its counts in `set_count` and
+   `all_count`. */
+static void check_target_frame(SmokeWindow *smoke, const Scene *scene, Tier tier, bool window, bool views,
+    const char *what, uint32_t *set_count, uint32_t *all_count) {
+    set_env("BTBH_GPU_SCENE_READ_TARGETS", "0");
+    uint8_t *all = window ? target_window_frame(smoke, scene, tier, views, all_count)
+                          : target_picture(smoke, scene, tier, all_count);
+    set_env("BTBH_GPU_SCENE_READ_TARGETS", NULL);
+    btbh_gpu_window_scene_set_target_poison(smoke->window, 1u);
+    uint8_t *set = window ? target_window_frame(smoke, scene, tier, views, set_count)
+                          : target_picture(smoke, scene, tier, set_count);
+    btbh_gpu_window_scene_set_target_poison(smoke->window, 0u);
+    char said[224];
+    (void)snprintf(said, sizeof(said), "%s: %u targets (poisoned) against %u", what, *set_count, *all_count);
+    if (window) {
+        expect_same_frame(said, set, all);
+    } else {
+        expect_same(said, set, all);
+    }
+    free(all);
+    free(set);
 }
 
 /* Each frame with the posts' targets alone (those it leaves out poisoned first) against the frame with all of them
@@ -1101,6 +1174,44 @@ static void check_target_sets(BTBHGPUDevice *device) {
             }
         }
     }
+    /* Review 1 (N5): the same in a present and a present of two views (the contact HBAO and its mode 1), and with the
+       reflections at half resolution (alone and with the contact HBAO: every target), in both tiers. */
+    uint32_t more = 0u;
+    for (uint32_t tier = TIER_FULL; tier <= TIER_LEAN; ++tier) {
+        for (uint32_t kaiju = 0u; kaiju < 2u; ++kaiju) {
+            static const TargetPost window_kinds[2] = {TARGET_POST_CONTACT, TARGET_POST_HBAO};
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                for (uint32_t views = 0u; views < 2u; ++views) {
+                    Scene scene;
+                    target_scene(&smoke, kaiju != 0u, window_kinds[index], &scene);
+                    char what[160];
+                    (void)snprintf(what, sizeof(what), "target sets, %s, %s, %s, %s", tier_name((Tier)tier),
+                        kaiju != 0u ? "the kaiju's share" : "the sun's shadow", target_post_names[window_kinds[index]],
+                        views != 0u ? "two views" : "a present");
+                    uint32_t set_count = 0u;
+                    uint32_t all_count = 0u;
+                    check_target_frame(&smoke, &scene, (Tier)tier, true, views != 0u, what, &set_count, &all_count);
+                    assert(set_count == target_post_counts[window_kinds[index]] && all_count == 5u);
+                    more += 2u;
+                }
+            }
+            static const TargetPost half_kinds[2] = {TARGET_POST_SSR, TARGET_POST_CONTACT_SSR};
+            for (uint32_t index = 0u; index < 2u; ++index) {
+                Scene scene;
+                target_scene(&smoke, kaiju != 0u, half_kinds[index], &scene);
+                scene.post.flags |= (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+                char what[160];
+                (void)snprintf(what, sizeof(what), "target sets, %s, %s, %s at half resolution", tier_name((Tier)tier),
+                    kaiju != 0u ? "the kaiju's share" : "the sun's shadow", target_post_names[half_kinds[index]]);
+                uint32_t set_count = 0u;
+                uint32_t all_count = 0u;
+                check_target_frame(&smoke, &scene, (Tier)tier, false, false, what, &set_count, &all_count);
+                assert(set_count == 5u && all_count == 5u);
+                more += 2u;
+            }
+        }
+    }
+    printf("target sets: %u frames more (presents, two views, the reflections at half resolution)\n", more);
     /* The contact HBAO darkens the frame: its picture apart from the one without AO. */
     for (uint32_t tier = TIER_FULL; tier <= TIER_LEAN; ++tier) {
         Scene plain;
@@ -1981,12 +2092,130 @@ static void remove_folder(const char *path) {
     (void)SDL_RemovePath(path);
 }
 
-/* A frame that needs a missing new file fails naming it (from 0.36.0); one that doesn't draws there. */
+/* Review 1 (I1, N6): scene shaders older than 0.36.0 beside the fragment shader: this folder's copy without
+   production_model_lean_spot_targets.frag (the marker), or BTBH_MID_TIER_STALE_SHADERS's folder (a 0.35.0 build's
+   shaders, say). The contact HBAO frame writes every target, its picture the same bytes as the frame with all of them
+   (BTBH_GPU_SCENE_READ_TARGETS=0); the HBAO's mode 1 and the SSAO keep their four; phase 1b's frame takes the old fall
+   (the spot-off frame's bytes) instead of failing; the line is said once; a prewarm makes what the frames draw. */
+static void check_stale_shaders(BTBHGPUDevice *device) {
+    char folder[1024];
+    const char *given = SDL_getenv("BTBH_MID_TIER_STALE_SHADERS");
+    const bool copied = given == NULL || given[0] == '\0';
+    if (copied) {
+        (void)snprintf(folder, sizeof(folder), "%s/../btbh_mid_tier_smoke_stale", BTBH_GPU_SMOKE_SHADER_DIR);
+        static const char *const without[1] = {"production_model_lean_spot_targets.frag"};
+        const uint32_t files = copy_folder(folder, without, 1u);
+        printf("stale shaders: a folder of %u files, without production_model_lean_spot_targets.frag\n", files);
+    } else {
+        (void)snprintf(folder, sizeof(folder), "%s", given);
+        printf("stale shaders: BTBH_MID_TIER_STALE_SHADERS=%s\n", folder);
+    }
+    set_shader_dir(folder);
+    SmokeWindow stale = open_window(device, "BTBH mid tier smoke: stale shaders");
+    static const TargetPost kinds[4] = {TARGET_POST_CONTACT, TARGET_POST_CONTACT_DEBUG, TARGET_POST_HBAO,
+        TARGET_POST_SSAO};
+    static const uint32_t counts[4] = {5u, 5u, 4u, 4u};
+    uint32_t frames = 0u;
+    Capture capture = capture_begin();
+    for (uint32_t tier = TIER_FULL; tier <= TIER_LEAN; ++tier) {
+        for (uint32_t kaiju = 0u; kaiju < 2u; ++kaiju) {
+            for (uint32_t index = 0u; index < 4u; ++index) {
+                Scene scene;
+                target_scene(&stale, kaiju != 0u, kinds[index], &scene);
+                char what[160];
+                (void)snprintf(what, sizeof(what), "stale shaders, %s, %s, %s", tier_name((Tier)tier),
+                    kaiju != 0u ? "the kaiju's share" : "the sun's shadow", target_post_names[kinds[index]]);
+                uint32_t set_count = 0u;
+                uint32_t all_count = 0u;
+                check_target_frame(&stale, &scene, (Tier)tier, false, false, what, &set_count, &all_count);
+                assert(set_count == counts[index] && all_count == 5u);
+                frames += 2u;
+            }
+        }
+    }
+    /* Phase 1b's frame: the old fall, the spot-off frame's bytes (its own line was said by check_spot_targets). */
+    for (uint32_t occlusion = 0u; occlusion < 2u; ++occlusion) {
+        Scene scene;
+        Scene off;
+        spot_scene(&stale, true, &scene);
+        spot_scene(&stale, false, &off);
+        if (occlusion == 0u) {
+            hbao_on(&scene.post);
+            hbao_on(&off.post);
+        } else {
+            ssao_on(&scene.post);
+            ssao_on(&off.post);
+        }
+        uint8_t *fall = picture(&stale, &scene, TIER_LEAN);
+        uint8_t *spot_off = picture(&stale, &off, TIER_LEAN);
+        char what[96];
+        (void)snprintf(what, sizeof(what), "stale shaders, 1b, %s: the old fall against the spot off",
+            occlusion == 0u ? "HBAO" : "SSAO");
+        expect_same(what, fall, spot_off);
+        free(fall);
+        free(spot_off);
+    }
+    char *said = capture_end(&capture);
+    const uint32_t lines = count_lines_with(said, "are older than 0.36.0");
+    SDL_free(said);
+    printf("stale shaders: %u frames as 0.35.0's targets and fall, the line said %u time(s)\n", frames + 4u, lines);
+    assert(lines == 1u);
+    close_window(&stale);
+    /* The prewarm: in a window of its own, the contact HBAO's frames and phase 1b's; then the presents, views and
+       renders make nothing. */
+    SmokeWindow warm = open_window(device, "BTBH mid tier smoke: stale shaders, the prewarm");
+    btbh_gpu_window_set_lazy_creation_log_enabled(warm.window, 1u);
+    static Scene scenes[3];
+    target_scene(&warm, false, TARGET_POST_CONTACT, &scenes[0]);
+    target_scene(&warm, true, TARGET_POST_CONTACT, &scenes[1]);
+    spot_scene(&warm, true, &scenes[2]);
+    hbao_on(&scenes[2].post);
+    BTBHGPUResult result = BTBH_GPU_OK;
+    uint32_t made = 0u;
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        for (uint32_t tier = TIER_FULL; tier <= TIER_LEAN; ++tier) {
+            for (uint32_t kind = PREWARM_WINDOW; kind <= PREWARM_TARGET; ++kind) {
+                made += prewarm(&warm, &scenes[index], (Tier)tier, (PrewarmKind)kind, &result, NULL);
+                assert(result == BTBH_GPU_OK);
+            }
+        }
+    }
+    static LazyPipelines lazy;
+    lazy_take(warm.window, &lazy);
+    const BTBHGPUCreationStats before = creation_stats();
+    BTBHGPUSceneReport report;
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        for (uint32_t tier = TIER_FULL; tier <= TIER_LEAN; ++tier) {
+            assert(present_scene(&warm, &scenes[index], (Tier)tier, &report) == BTBH_GPU_OK);
+            assert(btbh_gpu_window_scene_opaque_target_count(warm.window) == (index < 2u ? 5u : 4u));
+            assert(render_scene(&warm, &scenes[index], (Tier)tier, &report) == BTBH_GPU_OK);
+            assert(present_views(&warm, &scenes[index], (Tier)tier) == BTBH_GPU_OK);
+        }
+    }
+    const uint64_t frames_made = made_since(&before);
+    lazy_take(warm.window, &lazy);
+    printf("stale shaders: the prewarms made %u objects; then presents, views and renders made %llu (the lazy log "
+        "%u)\n", made, (unsigned long long)frames_made, lazy.count);
+    for (uint32_t index = 0u; index < lazy.count; ++index) {
+        printf("stale shaders: made after the prewarms: %s\n", lazy.entries[index].name);
+    }
+    (void)fflush(stdout);
+    assert(made > 0u && frames_made == 0u && lazy.count == 0u);
+    close_window(&warm);
+    set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
+    if (copied) {
+        remove_folder(folder);
+    }
+}
+
+/* A frame that needs a missing new file fails naming it (from 0.36.0); one that doesn't draws there. (Review 1, N6:
+   without production_model_lean_spot_targets.frag itself the folder is older than 0.36.0, and phase 1b's frame takes
+   the old fall: check_stale_shaders. Its lamp twin missing beside it fails the lamps' frame.) */
 static void check_missing(BTBHGPUDevice *device) {
     char folder[1024];
     (void)snprintf(folder, sizeof(folder), "%s/../btbh_mid_tier_smoke_shaders", BTBH_GPU_SMOKE_SHADER_DIR);
     static const char *const without[2] = {
-        "production_model_lean_unshadowed_lamps.frag", "production_model_lean_spot_targets.frag",
+        "production_model_lean_unshadowed_lamps.frag", "production_model_lean_spot_targets_lamps.frag",
     };
     const uint32_t copied = copy_folder(folder, without, 2u);
     set_shader_dir(folder);
@@ -1999,13 +2228,13 @@ static void check_missing(BTBHGPUDevice *device) {
     BTBHGPUSceneReport report;
     static const char lamps_missing[] = ": production_model_lean_unshadowed_lamps.frag" SMOKE_SHADER_EXTENSION
         ", the lean scene shader, is missing (build the shaders from 0.36.0 or later)";
-    static const char targets_missing[] = ": production_model_lean_spot_targets.frag" SMOKE_SHADER_EXTENSION
+    static const char targets_missing[] = ": production_model_lean_spot_targets_lamps.frag" SMOKE_SHADER_EXTENSION
         ", the lean scene shader, is missing (build the shaders from 0.36.0 or later)";
     char lamps_path[1100];
     char targets_path[1100];
     (void)snprintf(lamps_path, sizeof(lamps_path), "%s/production_model_lean_unshadowed_lamps.frag%s", folder,
         SMOKE_SHADER_EXTENSION);
-    (void)snprintf(targets_path, sizeof(targets_path), "%s/production_model_lean_spot_targets.frag%s", folder,
+    (void)snprintf(targets_path, sizeof(targets_path), "%s/production_model_lean_spot_targets_lamps.frag%s", folder,
         SMOKE_SHADER_EXTENSION);
     assert(render_scene(&bare, &night, TIER_LEAN, &report) == BTBH_GPU_OK);
     assert(render_scene(&bare, &night, TIER_LAMPS, &report) == BTBH_GPU_INVALID_ARGUMENT);
@@ -2017,14 +2246,17 @@ static void check_missing(BTBHGPUDevice *device) {
     BTBHGPUResult result = BTBH_GPU_OK;
     (void)prewarm(&bare, &night, TIER_LAMPS, PREWARM_WINDOW, &result, &report);
     assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, lamps_missing) != NULL);
-    assert(render_scene(&bare, &kaiju, TIER_LEAN, &report) == BTBH_GPU_INVALID_ARGUMENT);
-    printf("missing: phase 1b's frame: %s\n", report.message);
+    assert(render_scene(&bare, &kaiju, TIER_LAMPS, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    printf("missing: phase 1b's frame with the bit: %s\n", report.message);
     assert(strstr(report.message, targets_missing) != NULL);
     assert(smoke_message_names(report.message, sizeof(report.message), targets_path));
+    /* (With the switch at 0 it falls to _lean_unshadowed_lamps, missing too, and names that.) */
     set_env("BTBH_GPU_SCENE_LEAN_SPOT_TARGETS", "0");
-    result = render_scene(&bare, &kaiju, TIER_LEAN, &report);
+    result = render_scene(&bare, &kaiju, TIER_LAMPS, &report);
     set_env("BTBH_GPU_SCENE_LEAN_SPOT_TARGETS", NULL);
-    assert(result == BTBH_GPU_OK);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, lamps_missing) != NULL);
+    /* (Phase 1b's frame without the bit: its file is there.) */
+    assert(render_scene(&bare, &kaiju, TIER_LEAN, &report) == BTBH_GPU_OK);
     /* (The full shaders' frames don't read the lean files.) */
     assert(render_scene(&bare, &night, TIER_FULL_BIT, &report) == BTBH_GPU_OK);
     close_window(&bare);
@@ -2284,6 +2516,7 @@ int main(void) {
     check_target_sets(device);
     check_target_set_prewarms(device);
     check_fade_twins(device);
+    check_stale_shaders(device);
     check_missing(device);
 
     SmokeWindow smoke = open_window(device, "BTBH mid tier smoke");
