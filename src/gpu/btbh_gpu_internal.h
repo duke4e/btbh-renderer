@@ -322,6 +322,12 @@ struct BTBHGPUWindow {
     BTBHGPUSceneTelemetryReport scene_telemetry;
     /* BTBH_GPU_SCENE_RUNS=verify (since 0.13.0, btbh_gpu_scene.c): the window's counts so far. */
     BTBHGPUSceneRunVerifyReport scene_run_verify;
+    /* RFC 0032 phase 2 (0.36.0), for the smokes: the opaque pass's colour targets in the window's last scene frame, a
+       present or a render into a target, whichever runtime drew it (0 before the first;
+       btbh_gpu_window_scene_opaque_target_count), and whether its scene frames clear the opaque targets their set
+       leaves out to a poison first (btbh_gpu_window_scene_set_target_poison). */
+    uint32_t scene_last_opaque_target_count;
+    bool scene_target_poison;
     uint32_t scene_shadow_update_period_frames[3];
     uint32_t scene_directional_shadow_size[2];  /* the primary directional shadow map's; 0: the default */
     BTBHGPUCanvasRuntime *canvas_runtime;
@@ -1126,7 +1132,9 @@ void btbh_gpu_window_volumes_forget_texture(BTBHGPUWindow *window, const BTBHGPU
 /* RFC 0020 (the cover, since 0.18.0), for the smokes: the window's opaque targets the screen-space passes read, at the
    render size: ambient (RGBA, the scene colour's format: the ambient light, or under the radiance cascades the albedo
    and metalness), ambient_specular (rgb the ambient specular or F0, a the roughness) and normal (RGBA8: the normal,
-   a the occlusion), color_format the first two's; NULL and 0 where the window's runtime hasn't made them. */
+   a the occlusion), color_format the first two's; NULL and 0 where the window's runtime hasn't made them. Since 0.36.0
+   (RFC 0032 phase 2) a frame writes only the targets its passes read (btbh_gpu_window_scene_opaque_target_count): the
+   others keep an earlier frame's (BTBH_GPU_SCENE_READ_TARGETS=0 writes them all). */
 void btbh_gpu_window_scene_material_targets(
     BTBHGPUWindow *window,
     SDL_GPUTexture **ambient,
@@ -1136,6 +1144,16 @@ void btbh_gpu_window_scene_material_targets(
     uint32_t *width,
     uint32_t *height
 );
+/* RFC 0032 phase 2 (0.36.0), for the smokes: how many colour targets the window's last scene frame (a present or a
+   render into a target) drew its opaque pass into: 1 (the colour alone), 3 (the HBAO's contact mode: colour, ambient
+   carrying the emission's rgb, normal), 4 (the occlusion's mode 1: and ambient_specular), 5 (all: the reflections, the
+   cascades, BTBH_GPU_SCENE_READ_TARGETS=0) or 6 (with FSR 3's velocity); 0 before the first. */
+#define BTBH_GPU_SCENE_HAS_TARGET_SETS 1
+uint32_t btbh_gpu_window_scene_opaque_target_count(const BTBHGPUWindow *window);
+/* RFC 0032 phase 2 (0.36.0), for the smokes: enabled not 0, each later scene frame of the window first clears the
+   opaque targets (ambient, normal, ambient_specular, emission) its opaque pass leaves out to values no scene writes, so
+   that a pass that read one shows it; 0 (the default) leaves them as they are. Never called by the renderer itself. */
+void btbh_gpu_window_scene_set_target_poison(BTBHGPUWindow *window, uint8_t enabled);
 /* RFC 0014 (scene views, since 0.16.0): a view's half of the frame (BTBHGPUSceneView.clip, in output_width x
    output_height pixels) widened by a quarter of a render pixel (render_width x render_height), as the planes its passes
    test:

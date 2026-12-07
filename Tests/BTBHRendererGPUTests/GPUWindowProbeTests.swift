@@ -133,13 +133,16 @@ final class GPUWindowProbeTests: XCTestCase {
             encoding: .utf8
         ).replacingOccurrences(of: "\r\n", with: "\n")
 
+        // RFC 0032 phase 2 (0.36.0): the eight of 0.35.0 (temporal 4, cascades 2, all targets 1), then the contact
+        // and ambient occlusion sets (8 and 9), which run with neither.
         XCTAssertTrue(source.contains(
-            "#define BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT 8u"
+            "#define BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT 10u"
         ))
         XCTAssertTrue(source.contains(
-            "(temporal ? 4u : 0u) +\n" +
-                "        (radiance_cascades_active ? 2u : 0u) +\n" +
-                "        (auxiliary_geometry_outputs ? 1u : 0u)"
+            "    if (target_set >= BTBH_GPU_SCENE_TARGETS_CONTACT) {\n" +
+                "        return 6u + target_set;\n" +
+                "    }\n" +
+                "    return (temporal ? 4u : 0u) + (radiance_cascades_active ? 2u : 0u) + target_set;"
         ))
     }
 
@@ -1216,18 +1219,30 @@ final class GPUWindowProbeTests: XCTestCase {
             encoding: .utf8
         ).replacingOccurrences(of: "\r\n", with: "\n")
 
+        // RFC 0032 phase 2 (0.36.0): the opaque pass writes the targets its frame reads (1, 5, 3 or 4; 6 with the
+        // temporal upscaler), its pipelines and its pass from the same count.
         XCTAssertTrue(nativeScene.contains(
-            "#define BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT 8u"
+            "#define BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT 10u"
         ))
         XCTAssertTrue(nativeScene.contains(
-            "info.target_info.num_color_targets = temporal\n" +
-                "        ? (transparent ? 2u : 6u)\n" +
-                "        : (auxiliary_geometry_outputs ? 5u : 1u);"
+            "    switch (target_set) {\n" +
+                "    case BTBH_GPU_SCENE_TARGETS_ALL:\n" +
+                "        return 5u;\n" +
+                "    case BTBH_GPU_SCENE_TARGETS_CONTACT:\n" +
+                "        return 3u;\n" +
+                "    case BTBH_GPU_SCENE_TARGETS_AO:\n" +
+                "        return 4u;\n" +
+                "    default:\n" +
+                "        return 1u;\n" +
+                "    }"
         ))
         XCTAssertTrue(nativeScene.contains(
-            "const uint32_t color_target_count = temporal_active\n" +
-                "        ? 6u\n" +
-                "        : (auxiliary_geometry_outputs ? 5u : 1u);"
+            "info.target_info.num_color_targets = " +
+                "btbh_gpu_scene_color_target_count(target_set, temporal, transparent);"
+        ))
+        XCTAssertTrue(nativeScene.contains(
+            "const uint32_t color_target_count = " +
+                "btbh_gpu_scene_color_target_count(opaque_target_set, temporal_active, false);"
         ))
         XCTAssertTrue(nativeScene.contains(
             "                ? (temporal_active ? 2u : 1u)\n" +

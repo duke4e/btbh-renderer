@@ -112,7 +112,8 @@ final class GPUTemporalUpscaleTests: XCTestCase {
         XCTAssertTrue(scene.contains("const uint8_t anti_aliasing = temporal_active ? 0u : post->anti_aliasing;"))
         XCTAssertTrue(scene.contains("color_targets[5].format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;"))
         XCTAssertTrue(scene.contains("color_targets[1].blend_state.color_blend_op = SDL_GPU_BLENDOP_MAX;"))
-        XCTAssertTrue(scene.contains("? (transparent ? 2u : 6u)"))
+        // (RFC 0032 phase 2, 0.36.0: btbh_gpu_scene_color_target_count; the temporal upscaler keeps the six.)
+        XCTAssertTrue(scene.contains("    if (temporal) {\n        return transparent ? 2u : 6u;\n    }"))
         // FSR 3 runs on the finished frame, RCAS sharpens it, Mirror Curse mirrors it last.
         let encode = try XCTUnwrap(scene.range(of: "btbh_gpu_fsr3_encode(&command, &runtime->fsr3, &fsr3_inputs)"))
         let rcas = try XCTUnwrap(scene.range(of: "\"BTBH FSR3 RCAS\""))

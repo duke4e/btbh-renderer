@@ -2286,7 +2286,7 @@ FragmentOutput rc_material_output(
    unlit_enabled bit 10 (1024: the flag with the HBAO's contact mode, ssao_contact 1, since 0.12.0): the ambient
    target's rgb carries the emission instead (fragment_output's emission target, as without the cascades), which the
    contact mode keeps (production_hbao_resolve.frag.hlsl, its emission slot bound to the ambient target); it reads no
-   ambient light. */
+   ambient light. (Since 0.36.0, RFC 0032 phase 2, the other scene files take bit 10 without bit 7 so too: main.) */
 FragmentOutput rc_scene_targets(
     FragmentOutput output,
     float4 albedo,
@@ -3781,6 +3781,17 @@ FragmentOutput main(FragmentInput input)
     else
     {
         output = shade_fragment(input);
+    }
+#endif
+#if !BTBH_RC_MATERIAL_OUTPUT && !BTBH_LEAN_COLOR_ONLY
+    // RFC 0032 phase 2 (0.36.0): unlit_enabled bit 10 (1024) without bit 7, the HBAO's contact mode on a frame whose
+    // opaque pass writes the colour, ambient and normal targets alone (the renderer's BTBH_GPU_SCENE_TARGETS_CONTACT):
+    // the ambient target's rgb carries the emission (the emission target's, which that pass leaves out), which the
+    // contact resolve keeps (its emission slot bound to the ambient target), as rc_scene_targets does under the
+    // cascades. Nothing on such a frame reads the ambient light.
+    if ((unlit_enabled & 1152u) == 1024u)
+    {
+        output.ambient.rgb = output.emission.rgb;
     }
 #endif
     output.velocity = float4(

@@ -1,9 +1,20 @@
 /* The phone mid tier on the lean files (RFC 0032, since 0.36.0): with BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, the post's
  * BTBH_GPU_SCENE_POST_LEAN_LAMPS draws every lit batch with its lean file's _lamps twin (the street lamps, the point
  * lights and the lamp lens's glow, capped at BTBH_GPU_SCENE_LEAN_MAX_LAMPS and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS,
- * unshadowed); and a lean frame with the sun's shadow off and the spot's share on into more than one colour target
- * draws with production_model_lean_spot_targets.frag, the kaiju's shadow kept with HBAO and SSAO. Pictures are 128 x 128
- * renders into a target, read back.
+ * unshadowed); a lean frame with the sun's shadow off and the spot's share on into more than one colour target draws
+ * with production_model_lean_spot_targets.frag, the kaiju's shadow kept with HBAO and SSAO; and (phase 2) the opaque
+ * pass writes only the colour targets the frame's passes read, in both tiers. Pictures are 128 x 128 renders into a
+ * target, read back.
+ *
+ * - Phase 2, the target sets: daylight with the sun's shadow (or the kaiju's share) and a glowing cube against a lit
+ *   one, with no AO (1 colour target), the HBAO's contact mode and its debug view (3), the HBAO's mode 1 and the SSAO
+ *   (4), the reflections alone and with the contact HBAO (5), in the full shaders, the lean files and their twins: the
+ *   frame with the targets the posts read, the targets it leaves out first cleared to a poison
+ *   (btbh_gpu_window_scene_set_target_poison), is the frame with all of them (BTBH_GPU_SCENE_READ_TARGETS=0), to the
+ *   byte; the window's opaque target count (btbh_gpu_window_scene_opaque_target_count) is the set's. The contact HBAO
+ *   darkens the frame (it isn't idle). BTBH_GPU_SCENE_READ_TARGETS: "0" (a trailing CR and LF ignored) all of them,
+ *   "1" or another value the set. The prewarms (window, views, render into a target) of the contact and mode-1 frames
+ *   in both tiers: the frames after them make 0 objects.
  *
  * - The lamps at night: lamps and point lights over a lit slab, a lit cube and an opaque unlit cube (a dark scene), no
  *   sun, a faint ambient: the twin within LAMP_LEVELS of the full shaders' frame; the plain lean file draws none of it (the
@@ -982,6 +993,152 @@ static void set_env(const char *name, const char *value) {
     }
 }
 
+/* ------------------------------------------------------------------------------------ phase 2: the target sets */
+
+/* A target-set frame's AO and reflections, and the opaque pass's colour targets it needs (RFC 0032 phase 2). */
+typedef enum TargetPost {
+    TARGET_POST_NONE = 0,
+    TARGET_POST_CONTACT = 1,
+    TARGET_POST_CONTACT_DEBUG = 2,
+    TARGET_POST_HBAO = 3,
+    TARGET_POST_SSAO = 4,
+    TARGET_POST_SSR = 5,
+    TARGET_POST_CONTACT_SSR = 6,
+    TARGET_POST_COUNT = 7
+} TargetPost;
+
+static const char *const target_post_names[TARGET_POST_COUNT] = {
+    "no AO", "the HBAO's contact mode", "its debug view", "the HBAO's mode 1", "the SSAO", "the reflections",
+    "the contact HBAO and the reflections",
+};
+static const uint32_t target_post_counts[TARGET_POST_COUNT] = {1u, 3u, 3u, 4u, 4u, 5u, 5u};
+
+/* Daylight with the sun's shadow on (or the kaiju's share, `kaiju`), a glowing cube against the lit one on the slab
+   (where the occlusion darkens, so that the contact HBAO's kept emission counts), and `kind`'s posts. */
+static void target_scene(const SmokeWindow *smoke, bool kaiju, TargetPost kind, Scene *scene) {
+    day_scene(smoke, !kaiju, kaiju, scene);
+    BTBHGPUSceneGeometryBatch glow = cube_batch(smoke);
+    glow.emission_red = 255u;
+    glow.emission_green = 120u;
+    glow.emission_blue = 40u;
+    glow.emission_alpha = 255u;
+    glow.emission_energy = 1.5f;
+    /* (An opaque unlit cube with an emission too: the contact HBAO keeps an unlit surface's emission as a lit one's.) */
+    BTBHGPUSceneGeometryBatch unlit = cube_batch(smoke);
+    unlit.unlit_enabled = 1u;
+    unlit.emission_red = 60u;
+    unlit.emission_green = 140u;
+    unlit.emission_blue = 255u;
+    unlit.emission_alpha = 255u;
+    unlit.emission_energy = 1.0f;
+    if (kaiju) {
+        scene_add(scene, glow, 0.0f, 0.4f, 1.0f, 0.8f, 0.8f, 0.8f, white);
+        scene_add(scene, unlit, -0.9f, 0.3f, 1.3f, 0.6f, 0.6f, 0.6f, grey);
+    } else {
+        scene_add(scene, glow, -1.0f, 0.3f, -0.4f, 0.6f, 0.6f, 0.6f, white);
+        scene_add(scene, unlit, -3.6f, 0.4f, 0.6f, 0.8f, 0.8f, 0.8f, grey);
+    }
+    if (kind == TARGET_POST_CONTACT || kind == TARGET_POST_CONTACT_DEBUG || kind == TARGET_POST_CONTACT_SSR) {
+        hbao_on(&scene->post);
+        scene->post.ssao_contact = 1u;
+        scene->post.ssao_radius = 1.5f;
+        scene->post.ssao_intensity = 2.0f;
+        scene->post.ssao_debug_view = kind == TARGET_POST_CONTACT_DEBUG ? 1u : 0u;
+    } else if (kind == TARGET_POST_HBAO) {
+        hbao_on(&scene->post);
+    } else if (kind == TARGET_POST_SSAO) {
+        ssao_on(&scene->post);
+    }
+    if (kind == TARGET_POST_SSR || kind == TARGET_POST_CONTACT_SSR) {
+        scene->post.ssr_intensity = 1.0f;
+        scene->post.ssr_max_roughness = 0.5f;
+        scene->post.ssr_max_distance = 20.0f;
+        scene->post.ssr_thickness = 0.6f;
+    }
+}
+
+/* A frame's picture and the window's opaque target count after it. */
+static uint8_t *target_picture(SmokeWindow *smoke, const Scene *scene, Tier tier, uint32_t *count) {
+    uint8_t *pixels = picture(smoke, scene, tier);
+    *count = btbh_gpu_window_scene_opaque_target_count(smoke->window);
+    return pixels;
+}
+
+/* Each frame with the posts' targets alone (those it leaves out poisoned first) against the frame with all of them
+   (BTBH_GPU_SCENE_READ_TARGETS=0), to the byte, in each tier; the target counts; the contact HBAO not idle; the switch's
+   values. On a window of its own. */
+static void check_target_sets(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH mid tier smoke: the target sets");
+    uint32_t frames = 0u;
+    for (uint32_t tier = TIER_FULL; tier <= TIER_LAMPS; ++tier) {
+        for (uint32_t kaiju = 0u; kaiju < 2u; ++kaiju) {
+            for (uint32_t kind = 0u; kind < TARGET_POST_COUNT; ++kind) {
+                Scene scene;
+                target_scene(&smoke, kaiju != 0u, (TargetPost)kind, &scene);
+                uint32_t all_count = 0u;
+                uint32_t set_count = 0u;
+                set_env("BTBH_GPU_SCENE_READ_TARGETS", "0");
+                uint8_t *all = target_picture(&smoke, &scene, (Tier)tier, &all_count);
+                set_env("BTBH_GPU_SCENE_READ_TARGETS", NULL);
+                btbh_gpu_window_scene_set_target_poison(smoke.window, 1u);
+                uint8_t *set = target_picture(&smoke, &scene, (Tier)tier, &set_count);
+                btbh_gpu_window_scene_set_target_poison(smoke.window, 0u);
+                char what[160];
+                (void)snprintf(what, sizeof(what), "target sets, %s, %s, %s: %u targets (poisoned) against %u",
+                    tier_name((Tier)tier), kaiju != 0u ? "the kaiju's share" : "the sun's shadow",
+                    target_post_names[kind], set_count, all_count);
+                expect_same(what, set, all);
+                assert(set_count == target_post_counts[kind]);
+                assert(all_count == (kind == TARGET_POST_NONE ? 1u : 5u));
+                if (tier == TIER_LEAN && kind == TARGET_POST_CONTACT) {
+                    char name[64];
+                    (void)snprintf(name, sizeof(name), "targets-contact-%s", kaiju != 0u ? "kaiju" : "sun");
+                    dump(name, set);
+                }
+                free(all);
+                free(set);
+                frames += 2u;
+            }
+        }
+    }
+    /* The contact HBAO darkens the frame: its picture apart from the one without AO. */
+    for (uint32_t tier = TIER_FULL; tier <= TIER_LEAN; ++tier) {
+        Scene plain;
+        Scene contact;
+        target_scene(&smoke, false, TARGET_POST_NONE, &plain);
+        target_scene(&smoke, false, TARGET_POST_CONTACT, &contact);
+        uint8_t *without = picture(&smoke, &plain, (Tier)tier);
+        uint8_t *with = picture(&smoke, &contact, (Tier)tier);
+        char what[96];
+        (void)snprintf(what, sizeof(what), "target sets, %s: the contact HBAO against no AO", tier_name((Tier)tier));
+        expect_apart(what, with, without, 100u);
+        free(without);
+        free(with);
+    }
+    /* The switch: "0" (with CR LF too) all the targets, "1" and another value the set. */
+    static const struct {
+        const char *value;
+        uint32_t count;
+    } values[5] = {{"0", 5u}, {"0\r\n", 5u}, {"1", 3u}, {"yes", 3u}, {NULL, 3u}};
+    Scene contact;
+    target_scene(&smoke, false, TARGET_POST_CONTACT, &contact);
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        set_env("BTBH_GPU_SCENE_READ_TARGETS", values[index].value);
+        uint32_t count = 0u;
+        uint8_t *pixels = target_picture(&smoke, &contact, TIER_LEAN, &count);
+        printf("target sets: BTBH_GPU_SCENE_READ_TARGETS=%s: %u colour targets\n",
+            values[index].value == NULL ? "(unset)" : (strcmp(values[index].value, "0") == 0 ? "0" :
+                (values[index].value[0] == '0' ? "0 with CR LF" : values[index].value)),
+            count);
+        assert(count == values[index].count);
+        free(pixels);
+    }
+    set_env("BTBH_GPU_SCENE_READ_TARGETS", NULL);
+    printf("target sets: %u frames, each set to the byte against all the targets\n", frames);
+    (void)fflush(stdout);
+    close_window(&smoke);
+}
+
 /* ------------------------------------------------------------------------------------ phase 1a: the lamps */
 
 /* The caps first: their line is said once a process. A seventeenth lamp and point light, each alone where it shines
@@ -1717,6 +1874,51 @@ static void check_prewarms(BTBHGPUDevice *device) {
     close_window(&plain);
 }
 
+/* Phase 2: the prewarms of the target sets' frames (the contact HBAO, the HBAO's mode 1 and the SSAO; the sun's shadow
+   and the kaiju's share; the full shaders, the lean files and their twins; window, views and render into a target):
+   the presents, views and renders after them make 0 objects. On a window of its own. */
+static void check_target_set_prewarms(BTBHGPUDevice *device) {
+    BTBHGPUResult result = BTBH_GPU_OK;
+    BTBHGPUSceneReport report;
+    SmokeWindow warm = open_window(device, "BTBH mid tier smoke: the target sets' prewarms");
+    btbh_gpu_window_set_lazy_creation_log_enabled(warm.window, 1u);
+    static const TargetPost kinds[3] = {TARGET_POST_CONTACT, TARGET_POST_HBAO, TARGET_POST_SSAO};
+    static Scene scenes[6];
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        target_scene(&warm, index >= 3u, kinds[index % 3u], &scenes[index]);
+    }
+    uint32_t made = 0u;
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        for (uint32_t tier = TIER_FULL; tier <= TIER_LAMPS; ++tier) {
+            for (uint32_t kind = PREWARM_WINDOW; kind <= PREWARM_TARGET; ++kind) {
+                made += prewarm(&warm, &scenes[index], (Tier)tier, (PrewarmKind)kind, &result, NULL);
+                assert(result == BTBH_GPU_OK);
+            }
+        }
+    }
+    static LazyPipelines lazy;
+    lazy_take(warm.window, &lazy);
+    const BTBHGPUCreationStats before = creation_stats();
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        for (uint32_t tier = TIER_FULL; tier <= TIER_LAMPS; ++tier) {
+            assert(present_scene(&warm, &scenes[index], (Tier)tier, &report) == BTBH_GPU_OK);
+            assert(btbh_gpu_window_scene_opaque_target_count(warm.window) == (index % 3u == 0u ? 3u : 4u));
+            assert(render_scene(&warm, &scenes[index], (Tier)tier, &report) == BTBH_GPU_OK);
+            assert(present_views(&warm, &scenes[index], (Tier)tier) == BTBH_GPU_OK);
+        }
+    }
+    const uint64_t frames_made = made_since(&before);
+    lazy_take(warm.window, &lazy);
+    printf("target sets' prewarms: %u objects made; then presents, views and renders made %llu (the lazy log %u)\n",
+        made, (unsigned long long)frames_made, lazy.count);
+    for (uint32_t index = 0u; index < lazy.count; ++index) {
+        printf("target sets' prewarms: made after them: %s\n", lazy.entries[index].name);
+    }
+    (void)fflush(stdout);
+    assert(made > 0u && frames_made == 0u && lazy.count == 0u);
+    close_window(&warm);
+}
+
 /* ------------------------------------------------------------------------------------ missing files, refusals */
 
 typedef struct FolderCopy {
@@ -2042,11 +2244,11 @@ int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     /* (The debug switches only where the checks set them.) */
-    static const char *const switches[5] = {
+    static const char *const switches[6] = {
         "BTBH_GPU_SCENE_LEAN", "BTBH_GPU_SCENE_LEAN_LAMPS", "BTBH_GPU_SCENE_LEAN_SPOT_TARGETS",
-        "BTBH_GPU_SCENE_HEIGHT_FADE", "BTBH_GPU_SCENE_SHADOW_PCF",
+        "BTBH_GPU_SCENE_HEIGHT_FADE", "BTBH_GPU_SCENE_SHADOW_PCF", "BTBH_GPU_SCENE_READ_TARGETS",
     };
-    for (int index = 0; index < 5; ++index) {
+    for (int index = 0; index < 6; ++index) {
         (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), switches[index]);
     }
     const bool verify_requested = smoke_runs_verify_requested();
@@ -2079,6 +2281,8 @@ int main(void) {
     /* (Phase 1b first: its old line, with the switch at 0, is said once a process.) */
     check_spot_targets(device);
     check_prewarms(device);
+    check_target_sets(device);
+    check_target_set_prewarms(device);
     check_fade_twins(device);
     check_missing(device);
 

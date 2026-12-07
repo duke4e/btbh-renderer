@@ -369,7 +369,8 @@ static BTBHGPUScenePost base_post(bool lean) {
     return post;
 }
 
-/* The horizon-based occlusion on: the opaque pass draws into five colour targets. */
+/* The horizon-based occlusion on (its mode 1): the opaque pass draws into five colour targets, since 0.36.0 (RFC 0032
+   phase 2) four, the ones it reads (five with BTBH_GPU_SCENE_READ_TARGETS=0). */
 static void hbao_on(BTBHGPUScenePost *post) {
     post->ssao_enabled = 2u;
     post->ssao_radius = 1.0f;
@@ -1602,8 +1603,14 @@ static void check_spot_targets(BTBHGPUDevice *device) {
         expect_same("(f) into five targets against the spot off", lean, lean_off);
         expect_same("(f) into five targets, again", lean_again, lean_off);
         assert(lines == 1u);
-        assert(strstr(said, "a render into a target with the sun's shadow off and the spot's on draws into 5 colour") !=
-            NULL);
+        /* (RFC 0032 phase 2: the opaque pass's own count, four for the HBAO's mode 1, five with
+           BTBH_GPU_SCENE_READ_TARGETS=0.) */
+        const char *read_targets = SDL_getenv("BTBH_GPU_SCENE_READ_TARGETS");
+        const bool all_targets = read_targets != NULL && read_targets[0] == '0' &&
+            (read_targets[1] == '\0' || read_targets[1] == '\r' || read_targets[1] == '\n');
+        assert(strstr(said, all_targets
+            ? "a render into a target with the sun's shadow off and the spot's on draws into 5 colour"
+            : "a render into a target with the sun's shadow off and the spot's on draws into 4 colour") != NULL);
         assert(strstr(said, "(HBAO)") != NULL);
         assert(spot == 0u && targets == 0u && unshadowed > 0u);
     } else {

@@ -38,8 +38,10 @@
 #define BTBH_GPU_SCENE_TRANSPARENCY_COUNT 2u
 #define BTBH_GPU_SCENE_UNLIT_VARIANT_COUNT 2u
 #define BTBH_GPU_SCENE_STENCIL_VARIANT_COUNT 3u
-/* Bits: 1 auxiliary geometry outputs, 2 radiance cascades, 4 temporal upscaling. */
-#define BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT 8u
+/* The scene passes' colour targets (btbh_gpu_scene_color_target_variant): 0 to 7 the bits 1 auxiliary geometry outputs
+   (all of them), 2 radiance cascades, 4 temporal upscaling; since 0.36.0 (RFC 0032 phase 2) 8 and 9 the opaque pass's
+   smaller sets, BTBH_GPU_SCENE_TARGETS_CONTACT's and BTBH_GPU_SCENE_TARGETS_AO's. */
+#define BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT 10u
 #define BTBH_GPU_SCENE_SMAA_QUALITY_COUNT 2u
 #define BTBH_GPU_SCENE_ANTI_ALIASING_FXAA 3u
 #define BTBH_GPU_SCENE_ANTI_ALIASING_MAX 3u
@@ -677,6 +679,64 @@ static uint32_t btbh_gpu_scene_lean_shadow_set(uint32_t lean_set) {
 static uint32_t btbh_gpu_scene_lean_block(uint32_t lean_set) {
     return (lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u ? 1u : 0u;
 }
+
+/* RFC 0032 phase 2 (0.36.0): the opaque pass's colour targets, the union of what the frame's passes read of them
+   (btbh_gpu_scene_opaque_target_set). Each set is a prefix of the opaque pass's outputs (0 colour, 1 ambient, 2 normal,
+   3 ambient_specular, 4 emission, 5 velocity): a scene file writes them all, and a pipeline with fewer colour targets
+   drops the rest. What reads them:
+   - the HBAO's passes: the normal (and the depth); its resolve, mode 1 (without the cascades, ssao_contact 0) the
+     normal, ambient and ambient_specular; contact mode 3 (ssao_contact 1) the normal and the emission's rgb; the
+     cascades' contact mode 2 the normal and the emission's rgb; the debug view the normal alone;
+   - the SSAO's passes: the normal; its resolve, mode 1 the normal, ambient and ambient_specular; with the cascades
+     (mode 2) the emission (rgb and alpha);
+   - the reflections (the SSAO resolve's, or the half-resolution passes'): ambient_specular, the emission's alpha, the
+     normal, and with the reflectivity (ssr_options.y) the ambient's alpha;
+   - the radiance cascades: all four; FSR 3: the velocity. Nothing else reads them (the phone TAAU, the distortion,
+     the refraction, the volumes, the bloom and the composite read the colour and the depth).
+   Values 0 and 1 are the bool the opaque pass's pipelines took before 0.36.0. */
+typedef enum BTBHGPUSceneTargetSet {
+    /* The colour target alone: nothing reads the others. */
+    BTBH_GPU_SCENE_TARGETS_COLOR = 0,
+    /* All of them (0.35.0's auxiliary outputs), and under the temporal upscaler the velocity: the reflections, the
+       cascades, FSR 3, or BTBH_GPU_SCENE_READ_TARGETS=0. */
+    BTBH_GPU_SCENE_TARGETS_ALL = 1,
+    /* The HBAO's contact mode alone: colour, ambient and normal, the ambient target's rgb carrying the emission
+       (unlit_enabled bit 10 without bit 7), which the contact resolve reads in the emission target's place. */
+    BTBH_GPU_SCENE_TARGETS_CONTACT = 2,
+    /* The ambient occlusion's mode 1 alone (the HBAO's without its contact mode, or the SSAO's resolve without the
+       reflections): colour, ambient, normal and ambient_specular. */
+    BTBH_GPU_SCENE_TARGETS_AO = 3,
+    BTBH_GPU_SCENE_TARGET_SET_COUNT = 4
+} BTBHGPUSceneTargetSet;
+
+/* The scene pipelines' colour target variant (their index in the sets): 0 to 7 as before 0.36.0 for COLOR and ALL
+   (temporal 4, cascades 2, ALL 1), 8 CONTACT and 9 AO (which run with neither). */
+static uint32_t btbh_gpu_scene_color_target_variant(uint32_t target_set, bool temporal, bool radiance_cascades_active) {
+    if (target_set >= BTBH_GPU_SCENE_TARGETS_CONTACT) {
+        return 6u + target_set;
+    }
+    return (temporal ? 4u : 0u) + (radiance_cascades_active ? 2u : 0u) + target_set;
+}
+_Static_assert(6u + BTBH_GPU_SCENE_TARGETS_AO == BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT - 1u,
+    "RFC 0032: CONTACT and AO take the colour target variants after the eight of 0.35.0");
+
+/* How many colour targets a scene pipeline draws into: while the temporal upscaler runs the opaque pass adds the motion
+   vectors (6 targets) and the transparent pass the reactive mask (2); otherwise the target set's (1, 5, 3 or 4). */
+static uint32_t btbh_gpu_scene_color_target_count(uint32_t target_set, bool temporal, bool transparent) {
+    if (temporal) {
+        return transparent ? 2u : 6u;
+    }
+    switch (target_set) {
+    case BTBH_GPU_SCENE_TARGETS_ALL:
+        return 5u;
+    case BTBH_GPU_SCENE_TARGETS_CONTACT:
+        return 3u;
+    case BTBH_GPU_SCENE_TARGETS_AO:
+        return 4u;
+    default:
+        return 1u;
+    }
+}
 _Static_assert(BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS == 32u && (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS &
     (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO | BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY |
      BTBH_GPU_SCENE_POST_SSR_FACING_HITS | BTBH_GPU_SCENE_POST_DISTORTION |
@@ -724,7 +784,7 @@ enum {
    - lean_equal and lean_faded: their lean frames' twins, [vertex shader kind][BTBHGPUSceneLeanSet][colour target
      variant][cull] (the lean files at EQUAL; the lean _fade files; since 0.36.0, RFC 0032, the spot targets' set and
      the _lamps twins too).
-   2,700 pointers, about 21 KiB, made by the runtime's first faded batch (a frame's or a prewarm's), so a host that fades
+   3,372 pointers (2,700 before RFC 0032's two target sets), about 26 KiB, made by the runtime's first faded batch (a frame's or a prewarm's), so a host that fades
    nothing holds none. */
 typedef struct BTBHGPUSceneHeightFadePipelines {
     SDL_GPUGraphicsPipeline *prepass[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
@@ -737,8 +797,8 @@ typedef struct BTBHGPUSceneHeightFadePipelines {
     SDL_GPUGraphicsPipeline *lean_faded[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_LEAN_SET_COUNT]
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUSceneHeightFadePipelines;
-_Static_assert(sizeof(BTBHGPUSceneHeightFadePipelines) == 2700u * sizeof(SDL_GPUGraphicsPipeline *),
-    "the height fade's sets hold 2,700 pipelines (RFC 0028, RFC 0032)");
+_Static_assert(sizeof(BTBHGPUSceneHeightFadePipelines) == 3372u * sizeof(SDL_GPUGraphicsPipeline *),
+    "the height fade's sets hold 3,372 pipelines (RFC 0028, RFC 0032)");
 
 typedef struct BTBHGPUSceneRunVerify BTBHGPUSceneRunVerify;
 
@@ -2637,7 +2697,7 @@ static bool btbh_gpu_scene_create_model_pipeline(
     bool lifted,
     uint32_t fragment_sampler_count,
     uint32_t fragment_uniform_buffer_count,
-    bool auxiliary_geometry_outputs,
+    uint32_t target_set,
     bool temporal,
     const BTBHGPUSceneGeometryBatch *batch,
     BTBHGPUSceneStencilVariant stencil_variant,
@@ -2806,11 +2866,8 @@ static bool btbh_gpu_scene_create_model_pipeline(
             batch->transparency_enabled != 0u
         );
     info.target_info.color_target_descriptions = color_targets;
-    /* While the temporal upscaler runs the opaque pass adds the motion vectors (6 targets) and the
-       transparent pass the reactive mask (2). */
-    info.target_info.num_color_targets = temporal
-        ? (transparent ? 2u : 6u)
-        : (auxiliary_geometry_outputs ? 5u : 1u);
+    /* (RFC 0032 phase 2: the target set's, btbh_gpu_scene_color_target_count.) */
+    info.target_info.num_color_targets = btbh_gpu_scene_color_target_count(target_set, temporal, transparent);
     info.target_info.depth_stencil_format =
         window->scene_runtime->depth_format;
     info.target_info.has_depth_stencil_target = true;
@@ -4568,7 +4625,7 @@ static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *bat
    lean sets were made; a prepassed batch is opaque and never fast unlit). */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
-    bool auxiliary_geometry_outputs,
+    uint32_t target_set,
     bool temporal,
     bool radiance_cascades_active,
     bool shadows_active,
@@ -4578,9 +4635,7 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     uint32_t lean_set
 ) {
     const uint32_t color_target_variant =
-        (temporal ? 4u : 0u) +
-        (radiance_cascades_active ? 2u : 0u) +
-        (auxiliary_geometry_outputs ? 1u : 0u);
+        btbh_gpu_scene_color_target_variant(target_set, temporal, radiance_cascades_active);
     if (lean_set != BTBH_GPU_SCENE_LEAN_OFF) {
         BTBHGPUSceneLeanPipelines *sets = runtime->lean_pipelines[btbh_gpu_scene_lean_block(lean_set)];
         if (sets == NULL) {
@@ -4601,7 +4656,7 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
    faded batch is opaque, LESS, without a stencil and never fast unlit or skinned, so nothing else picks it. */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_height_fade_slot(
     BTBHGPUSceneRuntime *runtime,
-    bool auxiliary_geometry_outputs,
+    uint32_t target_set,
     bool temporal,
     bool radiance_cascades_active,
     bool shadows_active,
@@ -4616,9 +4671,7 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_height_fade_slot(
         return NULL;
     }
     const uint32_t color_target_variant =
-        (temporal ? 4u : 0u) +
-        (radiance_cascades_active ? 2u : 0u) +
-        (auxiliary_geometry_outputs ? 1u : 0u);
+        btbh_gpu_scene_color_target_variant(target_set, temporal, radiance_cascades_active);
     const uint32_t kind = btbh_gpu_scene_prepass_kind(batch);
     const uint32_t cull = (uint32_t)batch->cull_mode;
     const bool equal = fade == BTBH_GPU_SCENE_FADE_EQUAL;
@@ -4635,7 +4688,7 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_height_fade_slot(
 
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
-    bool auxiliary_geometry_outputs,
+    uint32_t target_set,
     bool temporal,
     bool radiance_cascades_active,
     bool cascades_fast_unlit,
@@ -4661,9 +4714,7 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
         cascades_fast_unlit
     ) ? 1u : 0u;
     const uint32_t color_target_variant =
-        (temporal ? 4u : 0u) +
-        (radiance_cascades_active ? 2u : 0u) +
-        (auxiliary_geometry_outputs ? 1u : 0u);
+        btbh_gpu_scene_color_target_variant(target_set, temporal, radiance_cascades_active);
     if (volumes) {
         /* RFC 0019: the IN_VOLUMES variants' pipelines (a lit particle's or a fast unlit batch's); NULL until the first
            batch that draws one made their sets (btbh_gpu_scene_ensure_model_pipeline). */
@@ -5488,7 +5539,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     const char *fragment_shader_path,
     const char *unshadowed_fragment_shader_path,
     BTBHGPUShaderFormat project_format,
-    bool auxiliary_geometry_outputs,
+    uint32_t target_set,
     bool temporal,
     bool radiance_cascades_active,
     bool cascades_fast_unlit,
@@ -5533,7 +5584,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     SDL_GPUGraphicsPipeline **slot = height_fade != BTBH_GPU_SCENE_FADE_NONE
         ? btbh_gpu_scene_height_fade_slot(
             window->scene_runtime,
-            auxiliary_geometry_outputs,
+            target_set,
             temporal,
             radiance_cascades_active,
             shadows_active,
@@ -5546,7 +5597,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         : prepassed
         ? btbh_gpu_scene_prepassed_pipeline_slot(
             window->scene_runtime,
-            auxiliary_geometry_outputs,
+            target_set,
             temporal,
             radiance_cascades_active,
             shadows_active,
@@ -5557,7 +5608,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         )
         : btbh_gpu_scene_pipeline_slot(
             window->scene_runtime,
-            auxiliary_geometry_outputs,
+            target_set,
             temporal,
             radiance_cascades_active,
             cascades_fast_unlit,
@@ -5590,7 +5641,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         }
         slot = btbh_gpu_scene_height_fade_slot(
             window->scene_runtime,
-            auxiliary_geometry_outputs,
+            target_set,
             temporal,
             radiance_cascades_active,
             shadows_active,
@@ -5617,7 +5668,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         slot = prepassed
             ? btbh_gpu_scene_prepassed_pipeline_slot(
                 window->scene_runtime,
-                auxiliary_geometry_outputs,
+                target_set,
                 temporal,
                 radiance_cascades_active,
                 shadows_active,
@@ -5628,7 +5679,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             )
             : btbh_gpu_scene_pipeline_slot(
                 window->scene_runtime,
-                auxiliary_geometry_outputs,
+                target_set,
                 temporal,
                 radiance_cascades_active,
                 cascades_fast_unlit,
@@ -5656,7 +5707,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         }
         slot = btbh_gpu_scene_pipeline_slot(
             window->scene_runtime,
-            auxiliary_geometry_outputs,
+            target_set,
             temporal,
             radiance_cascades_active,
             cascades_fast_unlit,
@@ -5732,7 +5783,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         }
         slot = btbh_gpu_scene_pipeline_slot(
             window->scene_runtime,
-            auxiliary_geometry_outputs,
+            target_set,
             temporal,
             radiance_cascades_active,
             cascades_fast_unlit,
@@ -5760,7 +5811,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         }
         slot = btbh_gpu_scene_pipeline_slot(
             window->scene_runtime,
-            auxiliary_geometry_outputs,
+            target_set,
             temporal,
             radiance_cascades_active,
             cascades_fast_unlit,
@@ -5917,7 +5968,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
            textures, the grid and the fields, and its third block. RFC 0022: the lean files read the material's and the
            dig mask's, not the world-detail table's.) */
         fast_unlit ? (volumes ? 3u : 2u) : (lean ? 2u : (cover ? 4u : 3u)),
-        auxiliary_geometry_outputs,
+        target_set,
         temporal,
         batch,
         stencil_variant,
@@ -12163,6 +12214,9 @@ typedef struct BTBHGPUSceneFrameSetup {
     bool soft_fade_active;
     bool refraction_active;
     bool auxiliary_geometry_outputs;
+    /* RFC 0032 phase 2 (0.36.0): the opaque pass's colour targets, a BTBHGPUSceneTargetSet
+       (btbh_gpu_scene_opaque_target_set); COLOR without the auxiliary outputs. */
+    uint8_t opaque_target_set;
     uint32_t shadow_enabled[3];
     bool omni_shadows_active;
     bool shadows_active;
@@ -13894,6 +13948,36 @@ static bool btbh_gpu_scene_lean_spot_targets(void) {
     return btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_LEAN_SPOT_TARGETS", &value, &length) != 2;
 }
 
+/* RFC 0032 phase 2 (0.36.0): whether the opaque pass writes only the targets the frame's passes read (true), or all of
+   them as 0.35.0 did (false: the debug switch BTBH_GPU_SCENE_READ_TARGETS=0, read as above, for A/B; "1", unset or
+   another value: true). Read once a present, render into a target or prewarm, as it prepares its frame. */
+static bool btbh_gpu_scene_read_targets(void) {
+    const char *value = NULL;
+    size_t length = 0u;
+    return btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_READ_TARGETS", &value, &length) != 2;
+}
+
+/* RFC 0032 phase 2 (0.36.0): the opaque pass's target set (BTBHGPUSceneTargetSet's readers): COLOR without the
+   auxiliary outputs; ALL with the temporal upscaler (FSR 3's velocity is the last target), the cascades or the
+   reflections, which read them all (and with BTBH_GPU_SCENE_READ_TARGETS=0); else the occlusion alone: CONTACT for the
+   HBAO's contact mode, AO for its mode 1 or the SSAO's. A prewarm makes the set its frame has (the same setup). */
+static uint32_t btbh_gpu_scene_opaque_target_set(
+    bool auxiliary_geometry_outputs,
+    bool temporal_active,
+    bool radiance_cascades_active,
+    bool ssr_active,
+    bool hbao_active,
+    bool hbao_contact
+) {
+    if (!auxiliary_geometry_outputs) {
+        return BTBH_GPU_SCENE_TARGETS_COLOR;
+    }
+    if (temporal_active || radiance_cascades_active || ssr_active || !btbh_gpu_scene_read_targets()) {
+        return BTBH_GPU_SCENE_TARGETS_ALL;
+    }
+    return hbao_active && hbao_contact ? BTBH_GPU_SCENE_TARGETS_CONTACT : BTBH_GPU_SCENE_TARGETS_AO;
+}
+
 /* RFC 0022: whether a post's BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS is refused: with the radiance cascades on
    (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF; the lean files have no cascades variant), unless
    BTBH_GPU_SCENE_LEAN=0 draws the frame as without the flag. False, with the report set (BTBH_GPU_INVALID_ARGUMENT),
@@ -14547,6 +14631,14 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->lit_particles_active = lit_particles_active;
     setup->refraction_active = refraction_active;
     setup->auxiliary_geometry_outputs = auxiliary_geometry_outputs;
+    setup->opaque_target_set = (uint8_t)btbh_gpu_scene_opaque_target_set(
+        auxiliary_geometry_outputs,
+        temporal_active,
+        radiance_cascades_active,
+        ssr_active,
+        hbao_active,
+        post->ssao_contact != 0u
+    );
     (void)memcpy(setup->shadow_enabled, shadow_enabled, sizeof(setup->shadow_enabled));
     setup->omni_shadows_active = omni_shadows_active;
     setup->shadows_active = shadows_active;
@@ -14688,7 +14780,7 @@ static bool btbh_gpu_scene_prepare_frame(
             !auxiliary_geometry_outputs && !temporal_active,
             btbh_gpu_scene_lean_spot_targets(),
             frame,
-            temporal_active ? 6u : 5u,
+            btbh_gpu_scene_color_target_count(setup->opaque_target_set, temporal_active, false),
             targets
         );
         /* RFC 0032 (0.36.0): BTBH_GPU_SCENE_POST_LEAN_LAMPS (after BTBH_GPU_SCENE_LEAN_LAMPS): the file's _lamps twin. */
@@ -15285,7 +15377,8 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 }
                 /* RFC 0019: a present draws an IN_VOLUMES variant only in the transparent pass, which has no auxiliary
                    outputs, so (since 0.19.1) only that pipeline is made for it (0.19.0 also made one with them). */
-                const bool variant_auxiliary_outputs = setup->auxiliary_geometry_outputs && !volumes;
+                const uint32_t variant_target_set =
+                    volumes ? (uint32_t)BTBH_GPU_SCENE_TARGETS_COLOR : (uint32_t)setup->opaque_target_set;
                 for (uint32_t wanted = 0u; wanted < wanted_count; ++wanted) {
                     if (!btbh_gpu_scene_ensure_model_pipeline(
                             window,
@@ -15294,7 +15387,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                             fragment_shader_path,
                             unshadowed_fragment_shader_path,
                             shader_format,
-                            variant_auxiliary_outputs,
+                            variant_target_set,
                             setup->temporal_active,
                             setup->radiance_cascades_active,
                             setup->cascades_fast_unlit,
@@ -15314,7 +15407,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                     }
                 }
                 if (
-                    variant_auxiliary_outputs &&
+                    variant_target_set != BTBH_GPU_SCENE_TARGETS_COLOR &&
                     btbh_gpu_scene_uses_transparent_pass(
                         batch->blend_mode,
                         batch->transparency_enabled != 0u
@@ -19433,7 +19526,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     const bool bloom_active = setup.bloom_active;
     const bool hdr_composite_active = setup.hdr_composite_active;
     const bool refraction_active = setup.refraction_active;
-    const bool auxiliary_geometry_outputs = setup.auxiliary_geometry_outputs;
+    /* (RFC 0032 phase 2: the opaque pass's colour targets.) */
+    const uint32_t opaque_target_set = setup.opaque_target_set;
     const uint32_t *shadow_enabled = setup.shadow_enabled;
     const bool omni_shadows_active = setup.omni_shadows_active;
     const bool shadows_active = setup.shadows_active;
@@ -20589,9 +20683,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     color_targets[5].texture = window->scene_runtime->velocity_texture;
     color_targets[5].load_op = SDL_GPU_LOADOP_CLEAR;
     color_targets[5].store_op = SDL_GPU_STOREOP_STORE;
-    const uint32_t color_target_count = temporal_active
-        ? 6u
-        : (auxiliary_geometry_outputs ? 5u : 1u);
+    const uint32_t color_target_count = btbh_gpu_scene_color_target_count(opaque_target_set, temporal_active, false);
+    window->scene_last_opaque_target_count = color_target_count;
     depth_target.texture = window->scene_runtime->depth_texture;
     depth_target.clear_depth = 1.0f;
     depth_target.clear_stencil = 0u;
@@ -20813,8 +20906,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         const bool transparent_phase = transparency_phase != 0u;
         const bool refraction_phase =
             transparency_phase == BTBH_GPU_SCENE_TRANSPARENCY_COUNT;
-        const bool phase_auxiliary_geometry_outputs =
-            !transparent_phase && auxiliary_geometry_outputs;
+        const uint32_t phase_target_set =
+            transparent_phase ? (uint32_t)BTBH_GPU_SCENE_TARGETS_COLOR : opaque_target_set;
         /* (What comes before the transparent pass runs once, at the first transparent step.) */
         const bool first_transparent_step = geometry_step == 1u;
         if (first_transparent_step && hbao_active && !hbao_before_cascades) {
@@ -20827,8 +20920,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     : (radiance_cascades_active && !scene_ambient_targets
                         ? BTBH_GPU_SCENE_SSAO_RC_CONTACT_MODE
                         : 1u);
+            /* (RFC 0032 phase 2: CONTACT's ambient target carries the emission's rgb too.) */
             SDL_GPUTexture *hbao_kept_emission =
-                scene_contact_targets ? runtime->ambient_texture : runtime->emission_texture;
+                scene_contact_targets || opaque_target_set == BTBH_GPU_SCENE_TARGETS_CONTACT
+                    ? runtime->ambient_texture
+                    : runtime->emission_texture;
             /* (The cost log's pass frames: the occlusion's step.) */
             if (!btbh_gpu_scene_cost_step(window, &command, BTBH_GPU_COST_STEP_AO, report)) {
                 free(bone_offsets);
@@ -21392,6 +21488,36 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         transparent_depth_target.load_op = SDL_GPU_LOADOP_LOAD;
         transparent_depth_target.stencil_load_op = SDL_GPU_LOADOP_LOAD;
         transparent_depth_target.cycle = false;
+        if (!transparent_phase && window->scene_target_poison && color_target_count < 5u) {
+            /* RFC 0032 phase 2, for the smokes (btbh_gpu_window_scene_set_target_poison): the opaque targets the set
+               leaves out, cleared to values no pass could take for a scene's, so that a frame that read one would
+               show it. */
+            static const float poison[4][4] = {
+                {7.0f, -3.0f, 11.0f, 0.25f}, {0.9f, 0.1f, 0.3f, 0.7f}, {5.0f, -2.0f, 9.0f, 0.6f},
+                {13.0f, -4.0f, 6.0f, 0.9f},
+            };
+            SDL_GPUColorTargetInfo poisoned[4];
+            SDL_zeroa(poisoned);
+            uint32_t poisoned_count = 0u;
+            for (uint32_t target = SDL_max(color_target_count, 1u); target < 5u; ++target) {
+                SDL_GPUColorTargetInfo *info = &poisoned[poisoned_count++];
+                info->texture = color_targets[target].texture;
+                info->clear_color.r = poison[target - 1u][0];
+                info->clear_color.g = poison[target - 1u][1];
+                info->clear_color.b = poison[target - 1u][2];
+                info->clear_color.a = poison[target - 1u][3];
+                info->load_op = SDL_GPU_LOADOP_CLEAR;
+                info->store_op = SDL_GPU_STOREOP_STORE;
+            }
+            SDL_GPURenderPass *poison_pass = SDL_BeginGPURenderPass(command, poisoned, poisoned_count, NULL);
+            if (poison_pass == NULL) {
+                btbh_gpu_scene_cancel_submission(window, command);
+                free(bone_offsets);
+                btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+                return report->result;
+            }
+            SDL_EndGPURenderPass(poison_pass);
+        }
         SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(
             command,
             transparent_phase ? transparent_targets : color_targets,
@@ -21717,6 +21843,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                      !btbh_gpu_scene_batch_keeps_cascades_look(batch, cascades_fast_unlit)
                         ? (scene_contact_targets ? 128u | 1024u : 128u)
                         : 0u) |
+                    /* RFC 0032 phase 2 (0.36.0): bit 10 alone, CONTACT's opaque pass: the scene files (not the
+                       cascades') write the emission's rgb to the ambient target too. */
+                    (!transparent_phase && opaque_target_set == BTBH_GPU_SCENE_TARGETS_CONTACT ? 1024u : 0u) |
                     ((batch->flags &
                       BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW) != 0u
                         ? 256u
@@ -21856,7 +21985,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     : batch_fade != BTBH_GPU_SCENE_FADE_NONE
                     ? *btbh_gpu_scene_height_fade_slot(
                         window->scene_runtime,
-                        phase_auxiliary_geometry_outputs,
+                        phase_target_set,
                         temporal_active,
                         radiance_cascades_active,
                         shadows_active,
@@ -21869,7 +21998,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     : prepassed_batch && !erosion_finder
                     ? *btbh_gpu_scene_prepassed_pipeline_slot(
                         window->scene_runtime,
-                        phase_auxiliary_geometry_outputs,
+                        phase_target_set,
                         temporal_active,
                         radiance_cascades_active,
                         shadows_active,
@@ -21880,7 +22009,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     )
                     : *btbh_gpu_scene_pipeline_slot(
                         window->scene_runtime,
-                        phase_auxiliary_geometry_outputs,
+                        phase_target_set,
                         temporal_active,
                         radiance_cascades_active,
                         cascades_fast_unlit,
@@ -24890,6 +25019,16 @@ void btbh_gpu_window_scene_material_targets(
     *normal = runtime != NULL ? runtime->normal_texture : NULL;
     *width = runtime != NULL ? runtime->scene_color_width : 0u;
     *height = runtime != NULL ? runtime->scene_color_height : 0u;
+}
+
+uint32_t btbh_gpu_window_scene_opaque_target_count(const BTBHGPUWindow *window) {
+    return window != NULL ? window->scene_last_opaque_target_count : 0u;
+}
+
+void btbh_gpu_window_scene_set_target_poison(BTBHGPUWindow *window, uint8_t enabled) {
+    if (window != NULL) {
+        window->scene_target_poison = enabled != 0u;
+    }
 }
 
 void btbh_gpu_window_scene_distortion_textures(

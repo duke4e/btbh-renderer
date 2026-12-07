@@ -118,6 +118,16 @@
  *   main_ms holds the difference; the cost log's lines end with tier=lean. With +lean, +lamps (0.36.0's bench, RFC 0032
  *   phase 1a) sets BTBH_GPU_SCENE_POST_LEAN_LAMPS too: the lean files light the frame's lamps and point lights (capped,
  *   unshadowed) instead of leaving them out; the cost log's lines end with lamps=lean. Before 0.36.0 it draws as +lean.
+ * - The opaque pass's target sets (0.36.0's bench, RFC 0032 phase 2), options for any mode: +contact sets the HBAO's
+ *   contact mode (ssao_contact 1, Be The Bullet Hell v2's High; the opaque pass then writes 3 colour targets instead of
+ *   the HBAO's 4), +alltargets sets BTBH_GPU_SCENE_READ_TARGETS=0 around this window's presents (all 5 targets, as
+ *   0.35.0 wrote them). main_ms holds the difference. Before 0.36.0 +alltargets changes nothing. For RFC 0032's lean
+ *   files, also for any mode: +noao turns the HBAO off (the opaque pass into the colour target alone); +spot turns the
+ *   sun's shadow off and draws the kaiju's spot share over the whole city instead (the spot's map through the sun map's
+ *   view, orthographic, its occluders taking 0.8 of the sun's light: BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY), so a lean
+ *   frame draws production_model_lean_spot.frag into one target (+noao) or, since 0.36.0,
+ *   production_model_lean_spot_targets.frag into the AO's (before 0.36.0 production_model_lean_unshadowed.frag);
+ *   BTBH_FRAME_BENCH_LAMPS=<n> (0 to 16, default 8): the frame's lamps, the 8 and then a second row (v2's Medium 12).
  * - The light factor (0.11.0's bench): light-off, light and light-mixed light the frame's draws as Be The Bullet Hell
  *   v2's lit kit at night: every piece's draw glows (emission 1.5) and every fourth is glass (pattern 5, half its
  *   panes lit, under window_glow 1.5) instead of pattern 7. light flags every draw with
@@ -2358,6 +2368,14 @@ static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScene
         result.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_LAMPS;
     }
 #endif
+    if (mode_has(bench->mode, "contact")) {
+        /* (0.36.0, RFC 0032 phase 2: +contact, the HBAO's contact mode, v2's High.) */
+        result.ssao_contact = 1u;
+    }
+    if (mode_has(bench->mode, "noao")) {
+        /* (0.36.0, RFC 0032: +noao, no HBAO: the opaque pass into the colour target alone.) */
+        result.ssao_enabled = 0u;
+    }
 #if defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)
     if (bench->fx == 6) {
         /* (0.28.0, RFC 0026: fx-lean, the FX cards' lean cut.) */
@@ -2463,6 +2481,30 @@ static BTBHGPUSceneLighting window_lighting(const BenchWindow *bench, const BTBH
         /* (0.23.0: +wide, the sun's softness 2, v2's night: the tent's radius 3 texels, +pcf's 9 taps.) */
         result.directional_shadow_softness = 2.0f;
     }
+#if defined(BTBH_GPU_SCENE_HAS_SPOT_OCCLUDER_FLAGS)
+    if (mode_has(bench->mode, "spot")) {
+        /* (0.36.0's bench, RFC 0032: +spot, the sun's shadow off and the kaiju's spot share over the city, through the
+           sun map's view.) */
+        memcpy(result.spot_shadow_view_projection, result.directional_shadow_view_projection,
+            sizeof(result.spot_shadow_view_projection));
+        result.spot_position_x = -result.directional_x;
+        result.spot_position_y = -result.directional_y;
+        result.spot_position_z = -result.directional_z;
+        result.spot_direction_x = result.directional_x;
+        result.spot_direction_y = result.directional_y;
+        result.spot_direction_z = result.directional_z;
+        result.spot_range = 300.0f;
+        result.spot_energy = 0.0f;
+        result.spot_shadow_enabled = 1u;
+        result.spot_shadow_is_omni = 0u;
+        result.spot_shadow_softness = 1.0f;
+        result.spot_occluder_shadow_strength = 0.8f;
+        result.spot_occluder_shadow_reach = 10000.0f;
+        result.spot_occluder_flags =
+            (uint8_t)(BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY | BTBH_GPU_SCENE_SPOT_OCCLUDER_ORTHOGRAPHIC);
+        result.directional_shadow_enabled = 0u;
+    }
+#endif
     if (bench->kaiju && result.point_light_count < 8u) {
         /* RFC 0021 phase 2: the kaiju's glow lights the street round it, moving with its middle cube. */
         const float *middle = &bench->instances[(size_t)bench->kaiju_first * BENCH_FLOATS + 12u];
@@ -2572,6 +2614,16 @@ static BTBHGPUSceneLighting bench_lighting(void) {
         lighting.lamp_color_energy[lamp][2] = 0.6f;
         lighting.lamp_color_energy[lamp][3] = 0.3f;
     }
+    /* (0.36.0's bench: BTBH_FRAME_BENCH_LAMPS, fewer than the 8, or more in a second row.) */
+    const uint32_t lamps = (uint32_t)bench_env_int("BTBH_FRAME_BENCH_LAMPS", 8, 0, 16);
+    for (uint32_t lamp = 8u; lamp < lamps; ++lamp) {
+        lighting.lamp_position_reach[lamp][0] = -35.0f + 10.0f * (float)(lamp - 8u);
+        lighting.lamp_position_reach[lamp][1] = 3.0f;
+        lighting.lamp_position_reach[lamp][2] = 4.0f + 3.0f * (float)(lamp % 3u);
+        lighting.lamp_position_reach[lamp][3] = 15.0f;
+        memcpy(lighting.lamp_color_energy[lamp], lighting.lamp_color_energy[0], 4u * sizeof(float));
+    }
+    lighting.lamp_count = lamps;
     return lighting;
 }
 
@@ -2673,6 +2725,11 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
     if (bench->ring.runs_off) {
         (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS", "0", true);
     }
+    const bool all_targets = mode_has(bench->mode, "alltargets");
+    if (all_targets) {
+        /* (0.36.0's bench, RFC 0032 phase 2: +alltargets, the opaque pass into every target, as 0.35.0.) */
+        (void)SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_READ_TARGETS", "0", true);
+    }
     if (bench->kaiju) {
         kaiju_place(bench, bench->anim_frame);
         /* (The water's waves and the rain's rings move with the frames, as in v2.) */
@@ -2768,6 +2825,9 @@ static void run_frame(BenchWindow *bench, const BenchCamera *camera, const BTBHG
     const double present_milliseconds = (double)(SDL_GetTicksNS() - started) / 1.0e6;
     if (bench->ring.runs_off) {
         (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_RUNS");
+    }
+    if (all_targets) {
+        (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_READ_TARGETS");
     }
     if (presented != BTBH_GPU_OK) {
         fprintf(stderr, "present: %s\n", report.message);

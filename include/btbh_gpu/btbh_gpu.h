@@ -2250,6 +2250,15 @@ typedef enum BTBHGPUSceneOpaqueSort {
  *   - FSR 3, with or without the others:                40 bytes (4 x RGBA16F + RGBA8 + RG16F).
  * Where RGBA16F can't be a render target the four float targets are RGBA8: 4, 20 and 24 bytes. Scene views draw the
  * same pass. The transparent pass writes the scene colour and, with FSR 3, the reactive mask (R8): 8 or 9 bytes.
+ * Since 0.36.0 (RFC 0032 phase 2) the opaque pass writes only the targets its frame's passes read, so the occlusion
+ * alone takes fewer: the HBAO's contact mode (ssao_enabled 2, ssao_contact 1) the scene colour, the ambient term (which
+ * then carries the emission, the one thing the contact resolve reads of it) and the normal, 20 bytes (12 in RGBA8); the
+ * HBAO's mode 1 or the SSAO the scene colour, the ambient term, the normal and the specular ambient, 28 bytes (16).
+ * The reflections, the cascades and FSR 3 take all of them, as before (36 and 40 bytes). The pixels are as when the
+ * opaque pass writes all of them, to the byte. (By Apple's tables, 20 and 28 bytes, or 32 with the normal rounded up,
+ * fit a 32-byte device; not checked on one, so the advice below stands.) The debug switch BTBH_GPU_SCENE_READ_TARGETS=0
+ * (read once a present, render into a target and prewarm, as BTBH_GPU_SCENE_LEAN is; "1", unset or another value: the
+ * frame's targets alone) writes all of them again, as 0.35.0, to compare.
  * Metal limits the colour targets of a pass per pixel: Apple's feature set tables give 32 bytes for families Apple2
  * and Apple3 (the A8 to A10 GPUs; the iOS simulator's device reports Apple2) and 64 for Apple4 (A11) and later, Apple
  * silicon Macs among them. Apple's tile layout may also round a target up to its alignment (the RGBA8 normal lies
@@ -2546,7 +2555,8 @@ enum {
      *   FSR 3, whose targets the opaque pass writes);
      * - production_model_lean_spot_targets.frag (since 0.36.0, RFC 0032): as _lean_spot, the sun's shadow off and the
      *   spot's share on, when the frame's opaque pass draws into more than one colour target (HBAO, SSAO, SSR or FSR
-     *   3): _lean_spot's cut, writing every target, so HBAO and SSAO run with the kaiju's shadow. Before 0.36.0 that
+     *   3): _lean_spot's cut, writing the targets (those the frame reads: BTBHGPUScenePost's colour targets), so HBAO
+     *   and SSAO run with the kaiju's shadow. Before 0.36.0 that
      *   frame drew with _lean_unshadowed, without the spot's shadow, and said so on stdout once a process; the debug
      *   switch BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 (read as BTBH_GPU_SCENE_LEAN is; "1", unset or another value: the new
      *   file) draws it so again, line included, to compare;
