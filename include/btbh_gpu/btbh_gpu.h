@@ -2260,8 +2260,10 @@ typedef enum BTBHGPUSceneOpaqueSort {
  * (read once a present, render into a target and prewarm, as BTBH_GPU_SCENE_LEAN is; "1", unset or another value: the
  * frame's targets alone) writes all of them again, as 0.35.0, to compare.
  * - The contact mode's three need 0.36.0's scene shaders (their ambient target carries the emission). Beside older
- *   ones (no production_model_lean_spot_targets.frag beside the fragment shader, looked for once per window and
- *   folder) such a frame writes all of them, as 0.35.0, its pixels exact, and a line on stdout says so once a process.
+ *   ones (no production_model_lean_spot_targets.frag beside the fragment shader, looked for once per scene runtime,
+ *   the window's, a render into a target's or a target view's, for the last fragment shader path it was asked with;
+ *   a runtime asked with two paths in turn looks again at each switch) such a frame writes all of them, as 0.35.0,
+ *   its pixels exact, and a line on stdout says so once a process.
  * - So since 0.36.0 ssao_enabled, ssao_contact and the reflections (ssr_intensity, ssr_max_roughness and
  *   ssr_max_distance, on while all three are above 0) choose the opaque pass's pipelines: a host that changes one at
  *   run time (an AO setting, the contact mode, SSR on or off, an ssr_intensity that fades to 0) prewarms the new post

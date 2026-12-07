@@ -6,7 +6,8 @@
   on a phone measurement; the coordinator brought it into 0.36.0 the same day with the Xiaomi's measurements of what
   the targets cost ("What the targets cost on the phone"). The coordinator's brief asked the implementer to decide the
   open questions and record them here ("Decisions"). An independent review of `572ea1bd9` found no blockers, one
-  important finding (older scene shaders under a 0.36.0 core) and seven nits, all taken: decisions 25 to 28.
+  important finding (older scene shaders under a 0.36.0 core) and seven nits, all taken: decisions 25 to 28. Its delta
+  review of `52d6edde8` found two nits, both taken in decision 25 (the cache's scope, a marker path too long).
 - **Requested by:** Be The Bullet Hell v2, through the coordinator (2026-12-07). Its phone (Xiaomi 12X, Adreno 650,
   Qualcomm's driver 512.502) can play only the lean tier (RFC 0022). v2 agreed to a lean-based mid tier and chose what
   phone Medium must add over Low, in this order: (1) the street lamps and point lights at night, (2) the kaiju's spot
@@ -328,9 +329,14 @@ Decisions"), phase 2's with the coordinator's measurements. v2 may overrule any 
     (2,466). The guard:
     - **What it checks:** whether `production_model_lean_spot_targets.frag` (`.spv` or `.metallib`) is beside the call's
       fragment shader (`btbh_gpu_scene_shaders_0360`).
-    - **Cost:** one `SDL_GetPathInfo` per window runtime and shader folder. The answer is kept, a miss too (the
-      runtime keeps the fragment shader's path and format it last looked at). It is asked only by a frame that would
-      take CONTACT or phase 1b's file, so no other frame pays even the path compare. No new file.
+    - **Cost:** one `SDL_GetPathInfo` per scene runtime (the window's, a render into a target's, a target view's) for
+      the last fragment shader path it was asked with. The answer is kept, a miss too (the runtime keeps the fragment
+      shader's path and format it last looked at, one entry: a runtime asked with two paths in turn looks again at
+      each switch, which no host does). It is asked only by a frame that would take CONTACT or phase 1b's file, so no
+      other frame pays even the path compare. No new file.
+    - **A path too long:** a fragment shader path too long to keep counts as 0.36.0's, since its loads refuse it. One
+      that fits but whose marker's path beside it doesn't counts as older (delta review D2): ALL, the pixels exact
+      either way, only phase 2's saving lost on such a path.
     - **Without the marker** the frame takes ALL instead of CONTACT. That is 0.35.0's targets, which those shaders
       draw exactly. AO stays: it needs no shader change. One line on stdout, once a process.
     - **Prewarms and frames agree:** both ask in `btbh_gpu_scene_prepare_frame`, with the same runtime and path.

@@ -71,8 +71,9 @@ decisions: [RFC 0032](docs/rfc/0032-phone-mid-tier.md).
   or prewarm that needs one, and a prewarm makes its frame's set. The header's per-pixel table says it, and that the
   HBAO's mode, its contact flag and the reflections being on now choose the opaque pass's pipelines (a host that
   changes one prewarms the new post). The contact mode's three take 0.36.0's scene shaders: beside older ones
-  (no `production_model_lean_spot_targets.frag` beside the fragment shader, looked for once per window and folder)
-  the frame writes every target, as 0.35.0, and a line says so once a process (Review 1).
+  (no `production_model_lean_spot_targets.frag` beside the fragment shader, looked for once per scene runtime, the
+  window's, a render into a target's or a target view's, for the last fragment shader path it was asked with) the
+  frame writes every target, as 0.35.0, and a line says so once a process (Review 1).
 - **A batch the transparent pass draws** takes its colour-target pipeline alone (Review 1): 0.35.0 also made one with
   the auxiliary outputs for it, which nothing drew with.
 - **16 scene files** (`production_model`, `_2d_shadows`, `_unshadowed`, `_cover`, `_cover_2d_shadows`,
@@ -234,8 +235,9 @@ is optional). v2's lines below are at its HEAD `3e80078a2` (Review 1), each name
 No blockers; one important finding and seven nits, all taken:
 - **Older scene shaders under a 0.36.0 core** (important): a 0.35.0 scene file ignores bit 10, so a contact HBAO frame
   drew the contact resolve's kept light from the ambient light, with no error. The renderer now looks for
-  `production_model_lean_spot_targets.frag` beside the fragment shader once per window runtime and folder (one
-  `SDL_GetPathInfo`, a miss kept too; asked only by a frame that would take the contact set or phase 1b's file).
+  `production_model_lean_spot_targets.frag` beside the fragment shader once per scene runtime (the window's, a render
+  into a target's, a target view's) for the last fragment shader path it was asked with (one `SDL_GetPathInfo`, a
+  miss kept too; asked only by a frame that would take the contact set or phase 1b's file).
   Without it the frame writes every target, as 0.35.0, to the byte, and a line says so once a process; prewarms and
   frames ask in the same place. The marker is phase 1b's own file: every host builds the renderer's whole list, and a
   name inside the 16 changed files would need a binding or layout change and can't be read in a metallib (RFC
@@ -263,6 +265,20 @@ No blockers; one important finding and seven nits, all taken:
 After it: `check.ps1` 94/94, 164 shaders; `swift test` 313 tests, 2 skipped, 0 failures; the identity against
 `a12d287d7`, its three arms re-run, as in Identity: 0 px but phase 1b's `f-hbao-lean` (820 px, the default arm alone)
 and the half-resolution SSR smoke's two FSR 3 pictures (5,429 to 15,454 px, run to run). No shader changed.
+
+#### Delta review (of `52d6edde8`)
+
+No blockers, no important findings; two nits, both taken:
+- **D1, the guard's scope:** its cache is one entry per scene runtime (the window's, a render into a target's, a
+  target view's), keyed by the whole fragment shader path and format, not the folder. The header, Changed, Review 1
+  and RFC decision 25 now say "once per scene runtime for the last fragment shader path it was asked with"; a runtime
+  asked with two paths in turn looks again at each switch (no host does).
+- **D2, a marker path too long:** a fragment shader path that fits but whose marker's path beside it doesn't (about
+  1,005 bytes or more) counted as 0.36.0's. It now counts as older, kept so: all the targets, the pixels exact either
+  way. A fragment shader path too long to keep still counts as 0.36.0's, since its loads refuse it.
+
+After it: `check.ps1` 94/94 (built with 4 jobs, beside another check), 164 shaders; the mid tier smoke as in Checks
+(the 84 and 48 frames, the prewarms 153 objects, the older shaders' 36 frames, the line once, 130 objects).
 
 ### 0.35.0: a temporal height fade pattern (RFC 0028, phase 2)
 

@@ -1022,7 +1022,7 @@ struct BTBHGPUSceneRuntime {
     uint32_t scene_shader_check_next;
     /* RFC 0032 review 1 (0.36.0): whether the scene shaders beside a call's fragment shader are 0.36.0's or later
        (btbh_gpu_scene_shaders_0360), for the fragment shader path and format last looked at (an empty path: none
-       yet). Looked at once per runtime and folder. */
+       yet). One entry: a runtime asked with two paths in turn looks again at each switch. */
     char shaders_0360_fragment_path[BTBH_GPU_SCENE_PATH_CAPACITY];
     BTBHGPUShaderFormat shaders_0360_format;
     bool shaders_0360;
@@ -13992,10 +13992,13 @@ static uint32_t btbh_gpu_scene_opaque_target_set(
    The marker is that file (BTBH_GPU_SCENE_LEAN_SPOT_TARGETS's, .spv or .metallib) beside the fragment shader. Every
    0.36.0 shader set has it: the hosts build the renderer's whole shader list. It is found whatever the format, and for
    a SPIR-V module stripped of its names too. The changed scene files carry no name of their own to read. Looked at
-   (SDL_GetPathInfo) once per runtime and folder, and only by a frame that would take one of the two; the answer is
-   kept, a miss too. Without it the frame takes 0.35.0's targets and fall, which those shaders draw exactly
-   (btbh_gpu_scene_prepare_frame), and btbh_gpu_scene_say_shaders_before_0360 says so. A path too long to look at
-   counts as 0.36.0's (its loads report it). */
+   (SDL_GetPathInfo) once per scene runtime (the window's, a render into a target's, a target view's) for the last
+   fragment shader path and format it was asked with, and only by a frame that would take one of the two; the answer
+   is kept, a miss too. A runtime asked with two paths in turn looks again at each switch. Without it the frame takes
+   0.35.0's targets and fall, which those shaders draw exactly (btbh_gpu_scene_prepare_frame), and
+   btbh_gpu_scene_say_shaders_before_0360 says so. A fragment shader path too long to keep counts as 0.36.0's: its
+   loads refuse it ("Fragment shader path is too long"). One that fits but whose marker's path beside it doesn't
+   counts as older, kept so (0.35.0's targets and fall: the pixels exact either way, only phase 2's saving lost). */
 static bool btbh_gpu_scene_shaders_0360(
     BTBHGPUSceneRuntime *runtime,
     const char *fragment_shader_path,
@@ -14017,14 +14020,14 @@ static bool btbh_gpu_scene_shaders_0360(
         btbh_gpu_scene_lean_file_stem(BTBH_GPU_SCENE_LEAN_SPOT_TARGETS),
         shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
     );
-    char marker[BTBH_GPU_SCENE_PATH_CAPACITY];
-    if (length == 0u || length >= sizeof(runtime->shaders_0360_fragment_path) ||
-        !btbh_gpu_scene_sibling_path(fragment_shader_path, filename, marker)) {
+    if (length == 0u || length >= sizeof(runtime->shaders_0360_fragment_path)) {
         return true;
     }
+    char marker[BTBH_GPU_SCENE_PATH_CAPACITY];
     memcpy(runtime->shaders_0360_fragment_path, fragment_shader_path, length + 1u);
     runtime->shaders_0360_format = shader_format;
-    runtime->shaders_0360 = SDL_GetPathInfo(marker, NULL);
+    runtime->shaders_0360 = btbh_gpu_scene_sibling_path(fragment_shader_path, filename, marker) &&
+        SDL_GetPathInfo(marker, NULL);
     return runtime->shaders_0360;
 }
 
