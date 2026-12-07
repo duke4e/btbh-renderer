@@ -106,7 +106,8 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti); Metal is unchecked until the Mac's
   14 ms of the lean High's 50 (RFC 0032's M1), so phase 2 should save about 7-8 ms there (three targets instead of five),
   an estimate the Mac measures (RFC, R7).
 - **Memory:** a model pipeline set's slots 9,216 to 11,520 pointers, the window runtime's inline pipeline arrays about
-  663 KB to 829 KB, the height fade's lean sets 1,740 to 3,372 pointers. No pipeline made that a frame doesn't draw.
+  663 KB to 829 KB, the height fade's pipelines 1,740 to 3,372 pointers (the lamp twins' sets and the two variants).
+  No pipeline is made that a frame doesn't draw.
 
 #### Checks
 

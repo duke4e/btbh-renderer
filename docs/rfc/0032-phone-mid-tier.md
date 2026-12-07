@@ -696,4 +696,4 @@ On this GPU the targets cost little (it isn't a tiler and 960 x 600 is small): t
 
 The scene's pipeline sets take two colour target variants more (eight to ten): a model pipeline set's slots go from
 9,216 to 11,520 pointers, the window runtime's inline pipeline arrays from about 663 KB to 829 KB, the height fade's
-lean sets from 2,700 to 3,372 pointers. Pipelines are made as before, by the first batch or prewarm that needs one.
+pipelines from 2,700 to 3,372 pointers (1,740 in 0.35.0, before phase 1a's lamp sets). Pipelines are made as before, by the first batch or prewarm that needs one.
