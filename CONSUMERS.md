@@ -372,7 +372,7 @@ byte): RFC 0028 phase 2, the height fade's temporal pattern for v2's see-through
 the phone TAAU runs, the stable pattern on every other frame, and so always on Metal, which has neither;
 `BTBH_GPU_SCENE_HEIGHT_FADE=stable` beside `=temporal`). A window that never calls it draws as 0.34.0.
 
-Coming in 0.36.0 (`feature/0.36.0-phone-mid-tier`, not released; shaders 164, ten new, 16 scene files changed, the other
+Coming in 0.36.0 (`release/0.36.0`, not released; shaders 164, ten new, 16 scene files changed, the other
 138 byte for byte): RFC 0032, a phone mid tier on the lean files, for v2's phone Medium and High. v2's interim landing,
 BTBH main `137a725c4` (n130), already maps them to the lean tier on renderer 0.34.0, unchanged (Medium `_lean` with the
 sun's map at 1536, High the same with HBAO and the map at 2048); 0.36.0 is what it moves to. Phase 1a, opt-in:
