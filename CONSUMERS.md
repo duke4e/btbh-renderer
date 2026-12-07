@@ -55,9 +55,9 @@ of canal mist, at LOW on its Low and Medium presets, MEDIUM on High and HIGH on 
 volumes field by default (`CHIMERA_VOLUMES=air` keeps the old sheet, `0` none), with
 `BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES` on its see-through ground layers, creep, shore foam, the abyss veil, marks,
 light pools, steam and resource glows (+0.01 to +0.04 ms of GPU at High); its water is opaque. It warps the field per
-ground height on the CPU to put the sight edge right on raised levels; the heightfield anchor coming in 0.29.0 (RFC 0019
+ground height on the CPU to put the sight edge right on raised levels; the heightfield anchor in 0.29.0 (RFC 0019
 phase 2, `btbh_gpu_window_scene_set_volume_anchor` and `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT`) replaces that: the
-field is read where each view ray meets a heightfield made from its fog sheet (the CHANGELOG's `### 0.29.0: a
+field is read where each view ray meets a heightfield made from its fog sheet (the CHANGELOG's 0.29.0 `### A
 heightfield anchor` ADOPT block). Still unflagged: its Optical Fluid refraction (refraction refuses the flag) and the
 waterfall spray (before the volumes the height fog swallows it, so it dims the spray itself). HDR output and distortion
 are off.
@@ -319,8 +319,9 @@ High). v2's sun matrix stays as it is, pinned by a test: its single-sided draws 
 sun. CHIMERA (everything `CULL_NONE`): its skinned units keep their pixels, a static glTF part is lit from its outside
 now.
 
-Coming in 0.29.0 (`release/0.29.0`, not released; nothing for v2 to change): the heightfield anchor for CHIMERA's fog of
-war (v2 uses no volume fields); a stencil with a mask other than 0xff refused (v2 draws with 0xff); the cost log's pass
+In 0.29.0 (`v0.29.0`, 2026-12-07; shaders 130, the three anchor files new, the other 127 byte for byte 0.28.0's; nothing
+for v2 to change, and v2 goes from 0.28.0 to 0.30.0, which holds it): the heightfield anchor for CHIMERA's fog of war
+(v2 uses no volume fields); a stencil with a mask other than 0xff refused (v2 draws with 0xff); the cost log's pass
 lines print `n/a` where a step came back under the floor instead of a negative time (`BTBH_GPU_COST_PASSES` only: the
 `split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither: phase 0 culled nothing at v2's
 cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).

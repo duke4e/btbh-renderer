@@ -6,7 +6,44 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.29.0: a heightfield anchor for volume fields (RFC 0019 phase 2)
+## [0.29.0] — 2026-12-07
+
+0.29.0: a heightfield anchor for volume fields, for CHIMERA's fog of war on its terrain (RFC 0019 phase 2), and two
+fixes: the stencil mask (a batch with the stencil on and a mask other than 0xff is refused; it drew with another batch's
+mask) and the cost log's GPU timings (never below 0). New: `btbh_gpu_window_scene_set_volume_anchor`, the field flag
+`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT` (32) and `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`; no struct changed. Shaders: 130
+(three new, the anchor variants, with metallibs; the other 127 byte for byte 0.28.0's). A window that never sets an
+anchor draws as 0.28.0. Also: RFC 0024 (culling in the renderer), closed after its phase 0 found nothing to cull at v2's
+cameras.
+
+The renderer's checks on the release (`c187dd32`, on 0.28.0): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 80/80 (the
+anchor smoke, the scene views smoke's stencil checks, the cost-log smoke), the Swift suite 309 tests (0 failures), and
+identity against 0.28.0's build in 20 runs (the four modes with and without `present_views`, the cost log with its
+passes, SSR's half flag, uploads unbatched, the decode pool off, the patched SDL with the cache unset, cold and warm): 0
+px in every run, 0 run-verify mismatches. The anchor (a review and two delta reviews) and the cost log (a review) were
+reviewed independently, and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (it moves from 0.28.0 to 0.30.0, which holds all of 0.29.0):
+- Windows (Vulkan, RTX 3070 Ti), v2 at `be964dfce` on the candidate `c187dd32` (only its pin changed): its 1,971 tests
+  (0 failed, 14 ignored), its UI tour's 191 of 191; its 130 shaders, 127 byte for byte 0.28.0's and the three anchor
+  variants. 0.28.0 against 0.29.0 in 14 scenes, three runs each, interleaved: 0 px in 12 (the same modal hashes); the
+  two 4K scenes, which differ run to run on one build (0.3-0.9 M px), came within that floor at five repeats (625 and
+  773 px, at most 2 levels, none over 8).
+- The Mac (macOS, Metal, M4 Pro) on 0.32.0's candidate `cd6c9da6`, which holds 0.29.0 under 0.30.0-0.32.0's additions:
+  the three anchor metallibs compile; `btbh_gpu_volume_anchor_smoke` passes on Metal (the analytic sight edge 0.06 and
+  0.09 px from the CPU's projection; against the anchored analytic reference 57 outliers of 647,850, worst 2.70 of the
+  tolerance; at `MEDIUM` the ridge's worst 37.79 in 36 of 248,832 froxels and the sight edge 2.81 and 1.75 px, all
+  within the smoke's limits); the volumes smoke's identity to the byte and the volumes test; the scene views smoke (the
+  stencil mask's refusal) and the cost-log smoke pass; the Swift suite 309 tests, 0 failures, 1 skipped, with Swift's
+  build system and with `--build-system native`. Its `tools/check.sh` passed 87 of 89 there: the two failures are
+  0.31.0's height fade smoke and its `_runs_verify` run, whose temporal check assumes FSR 3, which Metal doesn't have (a
+  test defect, fixed in 0.35.0; nothing of 0.29.0's).
+- No phone run: v2 sets no anchor and draws no stencil mask other than 0xff, and its Windows frames are 0 px from
+  0.28.0's.
+
+CHIMERA adopts the anchor (its ADOPT is in the anchor's section below).
+
+### A heightfield anchor for volume fields (RFC 0019 phase 2)
 
 On `feature/0.29.0-volume-height-anchor` (from master `0ff9583b`, v0.28.0), asked for by CHIMERA: an `ALONG_VIEW`
 field can be read where the eye's ray meets the ground's heightfield instead of one plane. CHIMERA reads its fog of war
@@ -134,9 +171,12 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
   heightfield there); at `LOW` and up they take it from the grid, anchored.
 - **In the grid** the edge is as sharp as a froxel, as before (within half a froxel of the CPU's projection in the
   smoke, the plane's too).
-- **Run only on Windows (Vulkan, RTX 3070 Ti).** The Mac's part is below.
+- **Run on Windows (Vulkan, RTX 3070 Ti), and for the release on the Mac (Metal, M4 Pro).** Not run: Linux, a Steam
+  Deck, CHIMERA itself.
 
 #### For the Mac (only it can check)
+
+The Mac ran these for the release, on 0.32.0's candidate; the results are in 0.29.0's head above.
 
 - **The three metallibs** (`tools/check.sh` builds and asks for them on Darwin, as every shader's): the froxel
   variant's MSL gives textures and samplers 0 to 6 and the records buffer 1, the analytic variant's 0 to 5; generated
@@ -185,12 +225,12 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
 - **Not affected:** `CHIMERA_VOLUMES=air` and `lit` (the sheet, not the field), and the qualities it uses (`LOW` to
   `HIGH`, the grid). At `QUALITY_ANALYTIC` an `IN_VOLUMES` batch reads the field on its plane (Known).
 
-### 0.28.1: the stencil mask
+### The stencil mask
 
 The model pipelines bake the stencil's compare and write masks in (SDL takes them with the pipeline), and their slots
 are keyed by the stencil's variant (off, writing a reference, kept where not equal) without the mask: a batch with the
 stencil on and a mask other than its slot's pipeline's drew with that pipeline's mask, whichever batch made it first.
-Every host draws with 0xff (v2, CHIMERA, Tyrian3D, the Swift layer's default), so none met it. Since 0.28.1 a batch with
+Every host draws with 0xff (v2, CHIMERA, Tyrian3D, the Swift layer's default), so none met it. Since 0.29.0 a batch with
 the stencil on (anything but reference 0, `ALWAYS`, `KEEP`, `KEEP`, `REPLACE`) and a `stencil_mask` other than 0xff is
 refused (`BTBH_GPU_INVALID_ARGUMENT`, "GPU scene batch N: stencil_mask: isn't 0xff with the stencil on ..."), by the
 present and the prewarm; with the stencil off the mask isn't used and any value draws as before. The header documents
@@ -199,7 +239,7 @@ the field. A host that wants another mask asks for it (it would key the slots by
 `btbh_gpu_scene_views_smoke` checks it on every backend: 0x3f with the stencil on refused, naming the field, no frame
 left waiting; 0x3f with it off and 0xff writing it draw the default frame's pixels (0 px).
 
-### 0.29.0: the cost log's GPU timings (no negative values)
+### The cost log's GPU timings (no negative values)
 
 On `feature/0.29.0-cost-log-timings` (from master `0ff9583b`, 0.28.0). The cost-log smoke
 (`btbh_gpu_scene_prepass_smoke_cost_log`) once failed with another process's work on the GPU: a pass frame's `ao_ms`
