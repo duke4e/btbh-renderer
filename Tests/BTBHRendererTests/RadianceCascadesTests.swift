@@ -660,8 +660,9 @@ final class RadianceCascadesTests: XCTestCase {
         XCTAssertTrue(scene.contains(
             "transparent_depth_target.load_op = SDL_GPU_LOADOP_LOAD"
         ))
+        // (RFC 0032 phase 2, 0.36.0: the transparent pass draws into the colour target alone.)
         XCTAssertTrue(scene.contains(
-            "!transparent_phase && auxiliary_geometry_outputs"
+            "transparent_phase ? (uint32_t)BTBH_GPU_SCENE_TARGETS_COLOR : opaque_target_set"
         ))
         XCTAssertTrue(scene.contains(
             "if (!transparent_phase &&\n            (radiance_cascades_active"

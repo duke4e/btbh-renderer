@@ -2250,6 +2250,25 @@ typedef enum BTBHGPUSceneOpaqueSort {
  *   - FSR 3, with or without the others:                40 bytes (4 x RGBA16F + RGBA8 + RG16F).
  * Where RGBA16F can't be a render target the four float targets are RGBA8: 4, 20 and 24 bytes. Scene views draw the
  * same pass. The transparent pass writes the scene colour and, with FSR 3, the reactive mask (R8): 8 or 9 bytes.
+ * Since 0.36.0 (RFC 0032 phase 2) the opaque pass writes only the targets its frame's passes read, so the occlusion
+ * alone takes fewer: the HBAO's contact mode (ssao_enabled 2, ssao_contact 1) the scene colour, the ambient term (which
+ * then carries the emission, the one thing the contact resolve reads of it) and the normal, 20 bytes (12 in RGBA8); the
+ * HBAO's mode 1 or the SSAO the scene colour, the ambient term, the normal and the specular ambient, 28 bytes (16).
+ * The reflections, the cascades and FSR 3 take all of them, as before (36 and 40 bytes). The pixels are as when the
+ * opaque pass writes all of them, to the byte. (By Apple's tables, 20 and 28 bytes, or 32 with the normal rounded up,
+ * fit a 32-byte device; not checked on one, so the advice below stands.) The debug switch BTBH_GPU_SCENE_READ_TARGETS=0
+ * (read once a present, render into a target and prewarm, as BTBH_GPU_SCENE_LEAN is; "1", unset or another value: the
+ * frame's targets alone) writes all of them again, as 0.35.0, to compare.
+ * - The contact mode's three need 0.36.0's scene shaders (their ambient target carries the emission). Beside older
+ *   ones (no production_model_lean_spot_targets.frag beside the fragment shader, looked for once per scene runtime,
+ *   the window's, a render into a target's or a target view's, for the last fragment shader path it was asked with;
+ *   a runtime asked with two paths in turn looks again at each switch) such a frame writes all of them, as 0.35.0,
+ *   its pixels exact, and a line on stdout says so once a process.
+ * - So since 0.36.0 ssao_enabled, ssao_contact and the reflections (ssr_intensity, ssr_max_roughness and
+ *   ssr_max_distance, on while all three are above 0) choose the opaque pass's pipelines: a host that changes one at
+ *   run time (an AO setting, the contact mode, SSR on or off, an ssr_intensity that fades to 0) prewarms the new post
+ *   too, or that frame makes its pipelines then (a hitch, not a wrong picture). Before 0.36.0 every frame with any
+ *   of them drew with the same ones.
  * Metal limits the colour targets of a pass per pixel: Apple's feature set tables give 32 bytes for families Apple2
  * and Apple3 (the A8 to A10 GPUs; the iOS simulator's device reports Apple2) and 64 for Apple4 (A11) and later, Apple
  * silicon Macs among them. Apple's tile layout may also round a target up to its alignment (the RGBA8 normal lies
@@ -2355,7 +2374,9 @@ typedef struct BTBHGPUScenePost {
      * surface (render units). Without the radiance cascades they reflect nothing unless flags has
      * BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY: the scene's targets there mark every surface unlit, which they
      * skip (as since they came; kept so for the hosts that run them so). With BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION
-     * (since 0.20.0) they are traced at half the render size in passes of their own instead. */
+     * (since 0.20.0) they are traced at half the render size in passes of their own instead. Since 0.36.0 whether they
+     * are on (all three of the first above 0) chooses the opaque pass's pipelines: prewarm a post that turns them on or
+     * off, an intensity faded to 0 included (the scene pass's colour targets per pixel, above). */
     float ssr_intensity;
     float ssr_max_roughness;
     float ssr_max_distance;
@@ -2382,7 +2403,9 @@ typedef struct BTBHGPUScenePost {
     float ssao_bias;
     /* 1: it darkens all the light of the opaque surfaces but their emission, lit or unlit (contact shading);
      * 0: the ambient light of lit surfaces, or with the radiance cascades on, all their light but the emission,
-     * three quarters as much (but with BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO under additive ones). */
+     * three quarters as much (but with BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO under additive ones). Since
+     * 0.36.0 it chooses the opaque pass's pipelines (as ssao_enabled does): prewarm a post that changes it (the scene
+     * pass's colour targets per pixel, above). */
     uint8_t ssao_contact;
     /* 1: the scene shows the occlusion alone, in grey (for tuning). */
     uint8_t ssao_debug_view;
@@ -2544,10 +2567,17 @@ enum {
      *   views draw with: the call's, or a view's own in btbh_gpu_window_scene_present_views and its prewarm; a view
      *   whose own share is 0 draws none), and the frame's opaque pass into one colour target (no HBAO, SSAO, SSR or
      *   FSR 3, whose targets the opaque pass writes);
+     * - production_model_lean_spot_targets.frag (since 0.36.0, RFC 0032): as _lean_spot, the sun's shadow off and the
+     *   spot's share on, when the frame's opaque pass draws into more than one colour target (HBAO, SSAO, SSR or FSR
+     *   3): _lean_spot's cut, writing the targets (those the frame reads: BTBHGPUScenePost's colour targets), so HBAO,
+     *   SSAO, SSR and FSR 3 frames keep the kaiju's shadow. Before 0.36.0 that frame drew with _lean_unshadowed,
+     *   without the spot's shadow, and said so on stdout once a process. It still does beside scene shaders older than
+     *   0.36.0 (no production_model_lean_spot_targets.frag beside the fragment shader: one more line, once a process,
+     *   says so) rather than fail. The debug switch BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 (read as BTBH_GPU_SCENE_LEAN
+     *   is; "1", unset or another value: the new file) draws it so again, line included, to compare;
      * - production_model_lean_unshadowed.frag: every other frame. That includes a frame whose spot has no occluder
-     *   share (the lean files draw no spot light, so its map would darken nothing), and one with the sun's shadow off
-     *   and the spot's share on into more than one colour target: its lit batches draw without the spot's shadow
-     *   (_lean_spot writes one target), and a line on stdout says so, once a process.
+     *   share (the lean files draw no spot light, so its map would darken nothing).
+     * Each has a _lamps twin, which a frame with BTBH_GPU_SCENE_POST_LEAN_LAMPS draws with (since 0.36.0).
      * On v2's phone, an Adreno 650 (Qualcomm's driver 512.502.0), the diagnostic build of these cuts drew its Low
      * preset's main pass in 21 ms with _lean_spot, 22 with _lean_unshadowed and 35-36 with _lean, against 165 ms with
      * 0.23.0's shaders, and made a lean pipeline in 78-123 ms against 1.9-2.4 s.
@@ -2591,7 +2621,8 @@ enum {
      *   detail's bump, the rain's ripples, the glass's lit windows and the lamp lens's glow at night, cloud shadows,
      *   the cover (a covered batch draws uncovered), the other surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and
      *   GLITTER_STATIC as SURFACE_NONE, each with its own material), the street lamps and point lights (and the dark
-     *   scene's spot term on unlit surfaces), the spot light, the fill's, the omni and the particles' shadows on
+     *   scene's spot term on unlit surfaces; since 0.36.0 BTBH_GPU_SCENE_POST_LEAN_LAMPS draws the lamps, the point
+     *   lights and the lens's glow), the spot light, the fill's, the omni and the particles' shadows on
      *   surfaces, and the sky's sharp reflection. _lean draws no spot shadow (with the sun's shadow on, a caster casts
      *   into the sun's map). A REFRACT batch isn't drawn, and the refraction copy isn't made.
      * - Unlit transparent batches (production_model_unlit.frag), lit particles and the volumes draw as before.
@@ -2637,7 +2668,33 @@ enum {
      * BTBH_GPU_SCENE_LEAN_FX ("1" as with the bit, "0" as without; read with SDL_getenv by each present, render into a
      * target and prewarm; trailing spaces, tabs, CRs and LFs ignored; another value is ignored) overrides it. A
      * renderer before 0.28.0 refuses the bit (an unknown bit). */
-    BTBH_GPU_SCENE_POST_LEAN_FX_CARDS = 1u << 6
+    BTBH_GPU_SCENE_POST_LEAN_FX_CARDS = 1u << 6,
+    /* The lean files' lamp twins (RFC 0032, since 0.36.0, asked for by Be The Bullet Hell v2 for its phone's Medium
+     * preset): with BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, every batch the frame draws with a lean file draws with
+     * its _lamps twin (production_model_lean_lamps.frag, _lean_spot_lamps, _lean_unshadowed_lamps,
+     * _lean_spot_targets_lamps and their _fade twins): the same cut plus the full shaders' street lamps (through the
+     * sun's BRDF, the normal map's normal and the wetness's roughness: pools on dry ground, glints on wet) and point
+     * lights (on lit and unlit surfaces, eased under point_light_ceiling), with the full shaders' own functions, and
+     * the lamp lens's glow at night (the surface detail's pattern 6, by window_glow), all unshadowed, as in the full
+     * shaders. Not the full shaders' bump, ripples, lit windows, dark scene's spot term or spot light.
+     * - Capped: the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS point lights of
+     *   the lighting (each view's, or the call's). More aren't refused: the rest aren't drawn, and a line on stdout
+     *   says so, once a process. The lighting's own limits stand (more than BTBH_GPU_SCENE_MAX_LAMPS lamps is refused).
+     * - The bit picks the twins, not the lamp count: a frame with it and no lamp or point light draws with them (their
+     *   loops run on the frame's counts, so none), so the files never flip with dusk or a flash; prewarm with the bit
+     *   the frames will have (a lean prewarm with it makes the twins' pipelines; one without it the plain files'). The
+     *   twins' pipelines are made by the first frame or prewarm with the bit, so a host that never sets it holds none.
+     * - Without BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS (or with BTBH_GPU_SCENE_LEAN=0) the bit does nothing: the full
+     *   shaders draw their lamps anyway; it isn't refused, so a host may keep it set while it switches tiers. With the
+     *   radiance cascades it is refused only as the lean tier is.
+     * - Needs the _lamps twins beside the present's fragment shader (this release's): a frame with the bit without its
+     *   twin fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a prewarm.
+     * - The cost log's line for a frame drawn with the twins says lamps=lean right after tier=lean.
+     * - The debug switch BTBH_GPU_SCENE_LEAN_LAMPS ("1" as with the bit, "0" as without; read with SDL_getenv by each
+     *   present, render into a target and prewarm; trailing spaces, tabs, CRs and LFs ignored; another value is
+     *   ignored) overrides it.
+     * The last bit of flags. A renderer before 0.36.0 refuses the bit (an unknown bit). */
+    BTBH_GPU_SCENE_POST_LEAN_LAMPS = 1u << 7
 };
 
 /* Defined when BTBHGPUScenePost.flags and BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO exist (since 0.9.0). */
@@ -2655,6 +2712,15 @@ enum {
 #define BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS 1
 /* Defined when BTBH_GPU_SCENE_POST_LEAN_FX_CARDS exists (RFC 0026, since 0.28.0). */
 #define BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS 1
+/* Defined when BTBH_GPU_SCENE_POST_LEAN_LAMPS exists (RFC 0032, since 0.36.0). */
+#define BTBH_GPU_SCENE_HAS_LEAN_LAMPS 1
+/* The street lamps and point lights the lean files' lamp twins draw: the first of the lighting's (RFC 0032, since
+   0.36.0). */
+#define BTBH_GPU_SCENE_LEAN_MAX_LAMPS 16u
+#define BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS 16u
+/* Defined when a lean frame with the sun's shadow off and the spot's share on draws the spot's shadow into more than
+   one colour target, production_model_lean_spot_targets.frag (RFC 0032 phase 1b, since 0.36.0). */
+#define BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS 1
 
 /* BTBHGPUScenePost.prewarm_flags (since 0.21.0): options of the prewarm calls, which presents ignore. */
 enum {

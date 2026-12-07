@@ -391,6 +391,15 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_lean.frag|fragment"
         "production_model_lean_unshadowed.frag|fragment"
         "production_model_lean_spot.frag|fragment"
+        # The phone mid tier (RFC 0032, since 0.36.0): _lean_spot's cut into every colour target
+        # (BTBH_LEAN_COLOR_ONLY 0), which a lean frame with the sun's shadow off and the spot's share on draws into more
+        # than one, and the four lean files' lamp twins (BTBH_LEAN_LAMPS, BTBH_GPU_SCENE_POST_LEAN_LAMPS). All five make
+        # metallibs.
+        "production_model_lean_spot_targets.frag|fragment"
+        "production_model_lean_lamps.frag|fragment"
+        "production_model_lean_spot_lamps.frag|fragment"
+        "production_model_lean_unshadowed_lamps.frag|fragment"
+        "production_model_lean_spot_targets_lamps.frag|fragment"
         # The lean look (RFC 0022 phase 2, since 0.25.0): the procedural surface detail's bake into the lean files'
         # array, drawn with production_post.vert into each layer and level the first time a lean frame or prewarm
         # makes a lean pipeline.
@@ -443,6 +452,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_lean_fade.frag|fragment"
         "production_model_lean_spot_fade.frag|fragment"
         "production_model_lean_unshadowed_fade.frag|fragment"
+        # (RFC 0032, since 0.36.0: the five new lean files' _fade siblings.)
+        "production_model_lean_spot_targets_fade.frag|fragment"
+        "production_model_lean_lamps_fade.frag|fragment"
+        "production_model_lean_spot_lamps_fade.frag|fragment"
+        "production_model_lean_unshadowed_lamps_fade.frag|fragment"
+        "production_model_lean_spot_targets_lamps_fade.frag|fragment"
         # The volumes' churn and anchored slab (RFC 0029, since 0.32.0, btbh_gpu_window_scene_set_volume_churn,
         # BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB): the anchor variants with BTBH_VOLUME_CHURN, which a frame with a
         # churning field or volume, or an anchored slab, runs. All three make metallibs.
@@ -1577,6 +1592,11 @@ if(BTBH_BUILD_GPU_SPIKE)
                 BTBH_PRODUCTION_LEAN_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean.frag.json"
                 BTBH_PRODUCTION_LEAN_SPOT_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot.frag.json"
                 BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_unshadowed.frag.json"
+                BTBH_PRODUCTION_LEAN_SPOT_TARGETS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot_targets.frag.json"
+                BTBH_PRODUCTION_LEAN_LAMPS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_lamps.frag.json"
+                BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot_lamps.frag.json"
+                BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_unshadowed_lamps.frag.json"
+                BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot_targets_lamps.frag.json"
                 BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_detail_bake.frag.json"
                 BTBH_PRODUCTION_SSAO_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao.frag.json"
                 BTBH_PRODUCTION_SSAO_DENOISE_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao_denoise.frag.json"
@@ -2325,6 +2345,46 @@ if(BTBH_BUILD_GPU_SPIKE)
             ENVIRONMENT "BTBH_LEAN_SMOKE_COST_LOG=1"
         )
 
+        # The phone mid tier (RFC 0032, since 0.36.0): the lean files' lamp twins (BTBH_GPU_SCENE_POST_LEAN_LAMPS)
+        # against the full shaders at night, the bit where it can't act, the caps and their line, the lens's glow, the
+        # kaiju's spot shadow into every colour target (production_model_lean_spot_targets.frag) with HBAO and SSAO and
+        # its targets, the _fade twins, the prewarms, a missing twin, the refusals, the debug switches and the cost
+        # log's lamps=lean; hidden windows. Its _runs_verify run is below.
+        add_executable(btbh_gpu_scene_mid_tier_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_scene_mid_tier_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_scene_mid_tier_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_scene_mid_tier_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_scene_mid_tier_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_scene_mid_tier_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_scene_mid_tier_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_scene_mid_tier_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_scene_mid_tier_smoke COMMAND btbh_gpu_scene_mid_tier_smoke)
+        set_tests_properties(btbh_gpu_scene_mid_tier_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME btbh_gpu_scene_mid_tier_smoke_cost_log COMMAND btbh_gpu_scene_mid_tier_smoke)
+        set_tests_properties(btbh_gpu_scene_mid_tier_smoke_cost_log PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_MID_TIER_SMOKE_COST_LOG=1"
+        )
+
         # The lean look (RFC 0022 phase 2, since 0.25.0): the surface detail's bake (once a device, shared by every
         # runtime, its line once a process, a lean prewarm's, none without the bit, a missing bake shader, a stale lean
         # file), and in each lean file the L2 ambient, the L1 reflection, the wetness and the bake up close against the
@@ -2907,7 +2967,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         # and (0.18.0) the cover smoke runs of covered batches, and (0.20.0) the prepass smoke the depth prepass's runs,
         # and (0.27.1) the soft fade smoke runs of flagged cards beside an unflagged one, and (0.28.0) the FX card smoke
         # runs of FX cards, and (0.31.0) the height fade smoke runs of faded towers beside unfaded ones (the prepass's
-        # fade block among them), and (0.32.0) the distortion lift smoke a run of two lifted ground tiles.
+        # fade block among them), and (0.32.0) the distortion lift smoke a run of two lifted ground tiles, and (0.36.0)
+        # the mid tier smoke runs of lean batches drawn with the lamp twins and the spot targets' file.
         # (The height lift and prewarm smokes draw no run.)
         foreach(_verify_smoke
             btbh_gpu_scene_runs_smoke
@@ -2926,6 +2987,7 @@ if(BTBH_BUILD_GPU_SPIKE)
             btbh_gpu_scene_fx_card_smoke
             btbh_gpu_height_fade_smoke
             btbh_gpu_distortion_lift_smoke
+            btbh_gpu_scene_mid_tier_smoke
         )
             add_test(NAME ${_verify_smoke}_runs_verify COMMAND ${_verify_smoke})
             set_tests_properties(${_verify_smoke}_runs_verify PROPERTIES

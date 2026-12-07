@@ -372,6 +372,20 @@ byte): RFC 0028 phase 2, the height fade's temporal pattern for v2's see-through
 the phone TAAU runs, the stable pattern on every other frame, and so always on Metal, which has neither;
 `BTBH_GPU_SCENE_HEIGHT_FADE=stable` beside `=temporal`). A window that never calls it draws as 0.34.0.
 
+Coming in 0.36.0 (`feature/0.36.0-phone-mid-tier`, not released; shaders 164, ten new, 16 scene files changed, the other
+138 byte for byte): RFC 0032, a phone mid tier on the lean files, for v2's phone Medium and High. v2's interim landing,
+BTBH main `137a725c4` (n130), already maps them to the lean tier on renderer 0.34.0, unchanged (Medium `_lean` with the
+sun's map at 1536, High the same with HBAO and the map at 2048); 0.36.0 is what it moves to. Phase 1a, opt-in:
+`BTBH_GPU_SCENE_POST_LEAN_LAMPS` (flags' last bit) draws a lean frame with the lean files' lamp twins, the full shaders'
+street lamps and point lights (capped at 16 each, unshadowed) and the lamp lens's glow. Phase 1b, automatic: the kaiju's
+spot shadow with HBAO, SSAO, SSR or FSR 3 (`production_model_lean_spot_targets.frag`) instead of the fall to
+`_lean_unshadowed`. Phase 2, automatic, every host: the opaque pass writes only the targets the frame's passes read (the
+contact HBAO three, the HBAO's mode 1 or the SSAO four, the reflections, the cascades and FSR 3 all), the pixels to the
+byte; on the phone the targets were 14 ms of the lean High's 50 ms of main. Beside scene shaders older than 0.36.0 the
+contact HBAO's frames write every target and phase 1b falls, as 0.35.0, said once (Review 1). Debug switches
+`BTBH_GPU_SCENE_LEAN_LAMPS`, `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS` and `BTBH_GPU_SCENE_READ_TARGETS`. CHIMERA, Tyrian3D and
+v1 change nothing: their frames draw to the byte.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025, draft),
