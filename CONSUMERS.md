@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.28.0` (tag `v0.28.0`; BTBH `8e57f381c`, 2026-12-05) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.29.0` (tag `v0.29.0`; CHIMERA `4370c712`, 2026-12-07) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.28.0` (tag `v0.28.0`; BTBH `8e57f381c`, 2026-12-05) |
 
 ## Features used
 
@@ -54,13 +54,22 @@ v0.19.1 (from v0.14.2), lit volumes (RFC 0019), on by default: height fog for th
 of canal mist, at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Since 0.21.1, its fog of war is a
 volumes field by default (`CHIMERA_VOLUMES=air` keeps the old sheet, `0` none), with
 `BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES` on its see-through ground layers, creep, shore foam, the abyss veil, marks,
-light pools, steam and resource glows (+0.01 to +0.04 ms of GPU at High); its water is opaque. It warps the field per
-ground height on the CPU to put the sight edge right on raised levels; the heightfield anchor coming in 0.29.0 (RFC 0019
-phase 2, `btbh_gpu_window_scene_set_volume_anchor` and `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT`) replaces that: the
-field is read where each view ray meets a heightfield made from its fog sheet (the CHANGELOG's `### 0.29.0: a
-heightfield anchor` ADOPT block). Still unflagged: its Optical Fluid refraction (refraction refuses the flag) and the
-waterfall spray (before the volumes the height fog swallows it, so it dims the spray itself). HDR output and distortion
-are off.
+light pools, steam and resource glows (+0.01 to +0.04 ms of GPU at High); its water is opaque. Since 0.29.0 (straight
+from 0.21.1, `4370c712`; its 1,592 tests and lockstep 3 of 3 passed; SDL 3.4.22 prebuilt, 130 shaders) its fog of war is
+anchored to the ground (RFC 0019 phase 2, the CHANGELOG's 0.29.0 `### A heightfield anchor` ADOPT block): one
+heightfield a map, made in `Fog::new`; `btbh_gpu_window_scene_set_volume_anchor` set in `volumes.rs` when the field is
+made and cleared with NULL when the map goes; `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT` on dusk and deep dusk, at
+`anchor_height` 0. The field is read where each view ray meets the heightfield, so a camera move writes nothing: its fog
+writes fell from 101.6 to 31.6 ms over 1,350 sandbox frames (1,351 to 933 ms in Low Tide Requiem), and the GPU volume
+pass costs what the warp did (0.226 ms against 0.223 ms, 3070 Ti, High, 1080p). Its old CPU warp per ground height stays
+as the fallback (`CHIMERA_FOG_ANCHOR=0`, or a renderer without `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`). The sight edge moved
+a median 0 px; p95 0.076 m on level 2 at its normal zoom, 0.105 m on a flat map and 0.28 m at strategic zoom (about the
+warp's own accuracy there). What looks different: the dusk edge is crisper (the field is sampled once, not twice); a
+tall rock right on the sight edge is darker at strategic zoom, since it takes the fog of its own place; on a moving edge
+the dusk behind a walking unit is a little darker, partly from its 10 Hz writes. Not measured: the first frame with the
+anchored field (no prewarm), night, and its Low, Medium and Ultra presets. Still unflagged: its Optical Fluid refraction
+(refraction refuses the flag) and the waterfall spray (before the volumes the height fog swallows it, so it dims the
+spray itself). HDR output and distortion are off.
 
 **Be The Bullet Hell v2** (`v2/crates/v2-platform/src/gpu.rs`, bindgen; it took over CHIMERA's sys crate):
 instanced model batches with vertex colours, one albedo/normal/ORM set per batch (kit detail maps since BTBH
@@ -317,16 +326,17 @@ glTF keeps its pixels and static glTF is lit from the right side. The soft sun s
 light and clamps at 87 degrees, not 73 (the lab's stripes on a grazing side; walls grazing the sun change a little in
 High). v2's sun matrix stays as it is, pinned by a test: its single-sided draws cast from their faces turned from the
 sun. CHIMERA (everything `CULL_NONE`): its skinned units keep their pixels, a static glTF part is lit from its outside
-now.
+now, and steep faces take the soft shadow; it saw all three on its move to 0.29.0.
 
-Coming in 0.29.0 (`release/0.29.0`, not released; nothing for v2 to change): the heightfield anchor for CHIMERA's fog of
-war (v2 uses no volume fields); a stencil with a mask other than 0xff refused (v2 draws with 0xff); the cost log's pass
-lines print `n/a` where a step came back under the floor instead of a negative time (`BTBH_GPU_COST_PASSES` only: the
-`split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither: phase 0 culled nothing at v2's
-cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).
+In 0.29.0 (`v0.29.0`, 2026-12-07; shaders 130, the three anchor files new, the other 127 byte for byte 0.28.0's; nothing
+for v2 to change, and v2 goes from 0.28.0 to 0.30.0, which holds it): the heightfield anchor for CHIMERA's fog of war
+(CHIMERA adopted it in `4370c712`; v2 uses no volume fields); a stencil with a mask other than 0xff refused (v2 draws
+with 0xff); the cost log's pass lines print `n/a` where a step came back under the floor instead of a negative time
+(`BTBH_GPU_COST_PASSES` only: the `split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither:
+phase 0 culled nothing at v2's cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).
 
-Coming in 0.30.0 (`release/0.30.0`, not released; no shader changes): RFC 0027's pose layers, masks of 0..1 by library
-node kept on a pose (`btbh_gpu_animation_pose_set_mask`, ids 1..7) and blend samples that name one
+In 0.30.0 (`v0.30.0`, 2026-12-07; no shader changes; v2 on it since `3e67efcee`): RFC 0027's pose layers, masks of 0..1
+by library node kept on a pose (`btbh_gpu_animation_pose_set_mask`, ids 1..7) and blend samples that name one
 (`btbh_gpu_animation_pose_set_layered_samples`): mask 0's samples the base over the whole body as today, the masked
 samples a layer each node moves toward by its strength, with skeleton queries (nodes' names and parents, skins' joints)
 and `BTBH_GPU_HAS_ANIMATION_POSE_LAYERS`; without masks the palettes are 0.29.0's bit for bit. v2's `KaijuAnimator`

@@ -6,7 +6,49 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.30.0: pose layers (RFC 0027)
+## [0.30.0] — 2026-12-07
+
+0.30.0: pose layers for Be The Bullet Hell v2's kaiju (RFC 0027: masks by node on a pose and a layer over the base, so
+its legs walk while its body digs) and glTF's flat normals for a primitive without `NORMAL` (the spec's MUST; the loader
+gave (0, 1, 0)), with the normal matrix fixed for a tiny, mirroring or overflowing node. New:
+`BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY`, `btbh_gpu_animation_pose_set_mask`,
+`btbh_gpu_animation_pose_set_layered_samples`, five skeleton queries and one made public, and
+`BTBH_GPU_HAS_ANIMATION_POSE_LAYERS`; no struct changed. Shaders: 130, byte for byte 0.29.0's. A pose that names no mask
+blends to the bit as 0.29.0; a frame without a glTF primitive lacking `NORMAL` (or one of those nodes) draws as 0.29.0.
+
+The renderer's checks on the release (`d6e88048`, on 0.29.0's candidate): on Windows (Vulkan, RTX 3070 Ti) `check.ps1`
+81/81 (the pose layers' CPU test, 12,391 checks, and the glTF winding smoke's flat-normal checks), 130 shaders, the
+Swift suite 309 tests (0 failures), and identity against 0.28.0's build in 20 runs (the four modes with and without
+`present_views`, the cost log with its passes, SSR's half flag, uploads unbatched, the decode pool off, the patched SDL
+with the cache unset, cold and warm): every run the same, the runs smoke's 9 images differ by the same 384 px (its
+normal-less fixture triangle, now lit by its flat normal), every other image 0 px, 0 run-verify mismatches. The pose
+layers (a review and two delta reviews) and the flat normals (a review and a delta review) were reviewed independently,
+and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (its main has been on 0.30.0 since `3e67efcee`):
+- Windows (Vulkan, RTX 3070 Ti), v2's adoption on the candidate `d6e88048` (its `KaijuAnimator` on the pose layers,
+  masks from the node queries for the mecha kaiju, the 12 Unity models and the procedural bodies): its full check on
+  `3e67efcee` passed (2,043 tests, 0 failed, 14 ignored; its UI tour's 194 of 194; its 130 shaders byte for byte
+  0.29.0's). With its layers off against its main on 0.28.0, 7 scenes three times each: 0 px, the same modal hashes;
+  with masks set and every sample on mask 0, 5 scenes twice: 0 px. The layered palette costs -0.5 to +1.4 us against the
+  plain one. Easing a dig in while walking: no snap (its largest frame step 1.04-1.39 times the median), the legs walk
+  while the upper body digs.
+- The Mac (macOS, Metal, M4 Pro) on 0.32.0's candidate `cd6c9da6`, which holds 0.30.0 under 0.31.0-0.32.0's additions:
+  `tools/check.sh` 87 of 89 (the pose layers' CPU test and the glTF winding smoke's flat-normal checks among them); the
+  two failures are 0.31.0's height fade smoke and its `_runs_verify` run, whose temporal check assumes FSR 3, which
+  Metal doesn't have (a test defect, fixed in 0.35.0; nothing of 0.30.0's). The Swift suite: 309 tests, 0 failures, 1
+  skipped, with Swift's build system and with `--build-system native`.
+- The Xiaomi 12X (Android, Vulkan; its low preset, lockstep, the GPU capped at 525 MHz, 29-31.4 °C), v2's main
+  `a3b453237` (on 0.34.0, which holds 0.30.0's layers) with the layers on and off (`BTBH_POSE_LAYERS=0`), on, off, off,
+  on: at rest (600 frames) the scene build 4.71 and 4.39 ms on against 4.84 and 4.49 off, the frame's median 26.65 and
+  26.66 against 26.64 and 26.57; walking with a dig (the layered blend running, 300 frames) the scene build 3.70 and
+  3.80 against 4.13 and 4.30, the simulation step 1.01 and 1.06 against 1.14 and 1.15, the frame's median 24.99 and
+  25.03 against 24.92 and 24.98. Every difference within the run-to-run spread: the layers cost nothing measurable on
+  the phone.
+
+CHIMERA: nothing to change (it builds no layered pose; none of its 375 glTF files lacks `NORMAL`).
+
+### Pose layers (RFC 0027)
 
 On `feature/0.30.0-pose-layers` (from master `0ff9583b`, v0.28.0, and RFC 0027's draft, `9066428e`), for Be The Bullet
 Hell v2's owner ("when we dig and move, the legs mostly stand still"): masks by node on a pose and a layer over the
@@ -176,7 +218,7 @@ public header as C++17 clean. Not run here: the Mac (`check.sh`, Metal), the pho
    captures as before. Then the owner's case: a kaiju digging while it moves walks with its legs, and the dig eases in
    and out over `BLEND_TAU` with no snap.
 
-### 0.30.0: glTF flat normals for a primitive without NORMAL
+### glTF flat normals for a primitive without NORMAL
 
 On `feature/0.30.0-gltf-flat-normals` (from master `0ff9583b`, v0.28.0; not on 0.29.0's candidate). glTF 2.0 (3.7.2.1,
 Meshes): "When normals are not specified, client implementations MUST calculate flat normals and the provided tangents
@@ -313,7 +355,44 @@ On this PC (Windows, Vulkan, RTX 3070 Ti):
   clean (after review 1 too).
 - Not run: macOS, Linux, v2 and CHIMERA themselves.
 
-### 0.29.0: a heightfield anchor for volume fields (RFC 0019 phase 2)
+## [0.29.0] — 2026-12-07
+
+0.29.0: a heightfield anchor for volume fields, for CHIMERA's fog of war on its terrain (RFC 0019 phase 2), and two
+fixes: the stencil mask (a batch with the stencil on and a mask other than 0xff is refused; it drew with another batch's
+mask) and the cost log's GPU timings (never below 0). New: `btbh_gpu_window_scene_set_volume_anchor`, the field flag
+`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT` (32) and `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`; no struct changed. Shaders: 130
+(three new, the anchor variants, with metallibs; the other 127 byte for byte 0.28.0's). A window that never sets an
+anchor draws as 0.28.0. Also: RFC 0024 (culling in the renderer), closed after its phase 0 found nothing to cull at v2's
+cameras.
+
+The renderer's checks on the release (`c187dd32`, on 0.28.0): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 80/80 (the
+anchor smoke, the scene views smoke's stencil checks, the cost-log smoke), the Swift suite 309 tests (0 failures), and
+identity against 0.28.0's build in 20 runs (the four modes with and without `present_views`, the cost log with its
+passes, SSR's half flag, uploads unbatched, the decode pool off, the patched SDL with the cache unset, cold and warm): 0
+px in every run, 0 run-verify mismatches. The anchor (a review and two delta reviews) and the cost log (a review) were
+reviewed independently, and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (it moves from 0.28.0 to 0.30.0, which holds all of 0.29.0):
+- Windows (Vulkan, RTX 3070 Ti), v2 at `be964dfce` on the candidate `c187dd32` (only its pin changed): its 1,971 tests
+  (0 failed, 14 ignored), its UI tour's 191 of 191; its 130 shaders, 127 byte for byte 0.28.0's and the three anchor
+  variants. 0.28.0 against 0.29.0 in 14 scenes, three runs each, interleaved: 0 px in 12 (the same modal hashes); the
+  two 4K scenes, which differ run to run on one build (0.3-0.9 M px), came within that floor at five repeats (625 and
+  773 px, at most 2 levels, none over 8).
+- The Mac (macOS, Metal, M4 Pro) on 0.32.0's candidate `cd6c9da6`, which holds 0.29.0 under 0.30.0-0.32.0's additions:
+  the three anchor metallibs compile; `btbh_gpu_volume_anchor_smoke` passes on Metal (the analytic sight edge 0.06 and
+  0.09 px from the CPU's projection; against the anchored analytic reference 57 outliers of 647,850, worst 2.70 of the
+  tolerance; at `MEDIUM` the ridge's worst 37.79 in 36 of 248,832 froxels and the sight edge 2.81 and 1.75 px, all
+  within the smoke's limits); the volumes smoke's identity to the byte and the volumes test; the scene views smoke (the
+  stencil mask's refusal) and the cost-log smoke pass; the Swift suite 309 tests, 0 failures, 1 skipped, with Swift's
+  build system and with `--build-system native`. Its `tools/check.sh` passed 87 of 89 there: the two failures are
+  0.31.0's height fade smoke and its `_runs_verify` run, whose temporal check assumes FSR 3, which Metal doesn't have (a
+  test defect, fixed in 0.35.0; nothing of 0.29.0's).
+- No phone run: v2 sets no anchor and draws no stencil mask other than 0xff, and its Windows frames are 0 px from
+  0.28.0's.
+
+CHIMERA adopts the anchor (its ADOPT is in the anchor's section below).
+
+### A heightfield anchor for volume fields (RFC 0019 phase 2)
 
 On `feature/0.29.0-volume-height-anchor` (from master `0ff9583b`, v0.28.0), asked for by CHIMERA: an `ALONG_VIEW`
 field can be read where the eye's ray meets the ground's heightfield instead of one plane. CHIMERA reads its fog of war
@@ -441,9 +520,12 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
   heightfield there); at `LOW` and up they take it from the grid, anchored.
 - **In the grid** the edge is as sharp as a froxel, as before (within half a froxel of the CPU's projection in the
   smoke, the plane's too).
-- **Run only on Windows (Vulkan, RTX 3070 Ti).** The Mac's part is below.
+- **Run on Windows (Vulkan, RTX 3070 Ti), and for the release on the Mac (Metal, M4 Pro).** Not run: Linux, a Steam
+  Deck, CHIMERA itself.
 
 #### For the Mac (only it can check)
+
+The Mac ran these for the release, on 0.32.0's candidate; the results are in 0.29.0's head above.
 
 - **The three metallibs** (`tools/check.sh` builds and asks for them on Darwin, as every shader's): the froxel
   variant's MSL gives textures and samplers 0 to 6 and the records buffer 1, the analytic variant's 0 to 5; generated
@@ -492,12 +574,12 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
 - **Not affected:** `CHIMERA_VOLUMES=air` and `lit` (the sheet, not the field), and the qualities it uses (`LOW` to
   `HIGH`, the grid). At `QUALITY_ANALYTIC` an `IN_VOLUMES` batch reads the field on its plane (Known).
 
-### 0.28.1: the stencil mask
+### The stencil mask
 
 The model pipelines bake the stencil's compare and write masks in (SDL takes them with the pipeline), and their slots
 are keyed by the stencil's variant (off, writing a reference, kept where not equal) without the mask: a batch with the
 stencil on and a mask other than its slot's pipeline's drew with that pipeline's mask, whichever batch made it first.
-Every host draws with 0xff (v2, CHIMERA, Tyrian3D, the Swift layer's default), so none met it. Since 0.28.1 a batch with
+Every host draws with 0xff (v2, CHIMERA, Tyrian3D, the Swift layer's default), so none met it. Since 0.29.0 a batch with
 the stencil on (anything but reference 0, `ALWAYS`, `KEEP`, `KEEP`, `REPLACE`) and a `stencil_mask` other than 0xff is
 refused (`BTBH_GPU_INVALID_ARGUMENT`, "GPU scene batch N: stencil_mask: isn't 0xff with the stencil on ..."), by the
 present and the prewarm; with the stencil off the mask isn't used and any value draws as before. The header documents
@@ -506,7 +588,7 @@ the field. A host that wants another mask asks for it (it would key the slots by
 `btbh_gpu_scene_views_smoke` checks it on every backend: 0x3f with the stencil on refused, naming the field, no frame
 left waiting; 0x3f with it off and 0xff writing it draw the default frame's pixels (0 px).
 
-### 0.29.0: the cost log's GPU timings (no negative values)
+### The cost log's GPU timings (no negative values)
 
 On `feature/0.29.0-cost-log-timings` (from master `0ff9583b`, 0.28.0). The cost-log smoke
 (`btbh_gpu_scene_prepass_smoke_cost_log`) once failed with another process's work on the GPU: a pass frame's `ao_ms`
