@@ -385,7 +385,7 @@ them with one exact pass (`production_prerotate.frag`), so the layer reaches the
 host sees stays the window's, unrotated: sizes, input, viewports, scissors and read-backs. `BTBH_GPU_PRETRANSFORM=0|1`
 overrides the flag, and `btbh_gpu_device_pretransform_state` says `OFF`, `UNAVAILABLE`, `ON` or `FAILED` (a window's
 shader folder lacks the pass: its rotated presents then return an error naming the shader, until a present or prewarm
-names a folder that has it). `BTBH_GPU_TEST_PRETRANSFORM=90|180|270` is the desktop test mode. v2 sets the flag on
+names another folder that has it). `BTBH_GPU_TEST_PRETRANSFORM=90|180|270` is the desktop test mode. v2 sets the flag on
 Android only. A device without it runs 0.34.0's code and draws 0.34.0's frames to the byte; CHIMERA and Tyrian3D change
 nothing.
 

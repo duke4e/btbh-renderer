@@ -49,16 +49,23 @@ Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) runs 0.34.0's code, and
     and the read-backs. Offscreen work (targets, captures, renders into a target) is untouched.
   - The shader is found beside the ones a present or prewarm was given, as the HDR encode's is. Its pipeline is made
     as soon as the window learns that folder (the first present or scene prewarm naming it, and an HDR switch's
-    prewarm for the new format), not at the first rotated frame.
+    prewarm for the new format), not at the first rotated frame. An HDR window's SDR format is made then too, and a
+    rotated HDR window's prewarm makes the encode's texture. A window held released after a lost surface (its claim
+    not made again yet) gets nothing then: its next prewarm or rotated frame makes the pass, for the real format.
   - **When the pass can't be made** (the shader missing from that folder, or the driver refusing it), the failure is
     loud. One log line; `btbh_gpu_device_pretransform_state` says **`FAILED`** from the moment the pass is tried, so
     before any rotated frame; and every rotated present of that window that needs the pass fails with the reason
-    ("BTBH_GPU_PRETRANSFORM: the rotation pass can't be made, ...", then what to do and why: the canvas present's
-    `BTBH_GPU_DEVICE_FAILURE`, `present_clear`'s `BTBH_GPU_WINDOW_FAILURE`). The frame is still submitted, its image
-    black, so the swapchain keeps going. A present or prewarm that names another shader folder tries again (`ON` again
-    once it is made). A clear alone needs no pass and still shows. The host ships the shader, or makes its device again
-    without the flag: SDL's swapchains are rotated from the device's creation on, so the same device has no unrotated
-    fallback.
+    ("BTBH_GPU_PRETRANSFORM: the rotation pass can't be made (why, the missing file's path first): ...", then what to
+    do: the canvas present's `BTBH_GPU_DEVICE_FAILURE`, `present_clear`'s `BTBH_GPU_WINDOW_FAILURE`). The frame is
+    still submitted, its image black, so the swapchain keeps going. Only a present or prewarm that names another shader
+    folder tries again (`ON` again once it is made); a file put into the same folder afterwards isn't seen. A clear
+    alone needs no pass and still shows. The host ships the shader, or makes its device again without the flag: SDL's
+    swapchains are rotated from the device's creation on, so the same device has no unrotated fallback.
+    - The pass is made on a pre-rotating device even for a window that stays at 0 degrees, so a missing shader reads
+      `FAILED` there too, while that window's presents (which need no pass) succeed.
+    - A rotated frame before the window has a shader folder it can keep counts the same way ("no shader folder"). Only
+      `BTBH_GPU_HDR_SIMULATE`'s `present_clear` can come first, or shader paths of 1024 characters or more, which the
+      window can't keep. The first present or prewarm that names a folder clears it.
   - One log line when a window's rotation changes ("BTBH_GPU_PRETRANSFORM: the window's swapchain is rotated 90
     degrees (2400 x 1080 drawn into 1080 x 2400)").
 - **`BTBH_GPU_TEST_PRETRANSFORM=90|180|270`**, the desktop test mode. It is read at each window's claim, works on any
@@ -127,14 +134,17 @@ With the feature off, compared with 0.34.0's build (`311aa38f7`, the same code a
   frame at 2400 x 1080 before UBWC compression, so roughly 0.4 to 0.8 ms on the Adreno 650's memory. In return,
   SurfaceFlinger no longer composes the frame on the same GPU: a client composition reads the buffer and writes its own
   target every frame, from another process.
-- **Off, or at 0 degrees** (a portrait game, or a phone in its natural orientation): nothing. The frame goes into the
-  image as before, with no pass (and no texture, until a frame is rotated).
+- **Off:** nothing.
+- **At 0 degrees** (a portrait game, or a phone in its natural orientation): no pass and no texture per frame; the frame
+  goes into the image as before. The pass's pipeline is still made once, at the window's first present or prewarm, so
+  that a missing shader shows early (one small pipeline; the texture waits for a rotated frame).
 
 #### Checks
 
 On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 - **`check.ps1` 92/92** (0.34.0's 91 and the new smoke), **155 shaders** with SPIR-V and MSL, and the public headers
-  in C11 and C++17 with `/W4 /WX`: at `-j 8` before the review, and again at `-j 4` after its fixes.
+  in C11 and C++17 with `/W4 /WX`: at `-j 8` before the review, and again at `-j 4` after its fixes and after the
+  delta review's.
 - **`btbh_gpu_pretransform_smoke`** (192 x 108 shown windows, 3.3 s in `check.ps1`):
   - **At 90, 180 and 270 degrees**, over every path that writes the swapchain image: the canvas alone (solid,
     gradient and scissored batches), a scene with the canvas over it with no upscale, FSR 1, FSR 3, the phone TAAU, and
@@ -166,21 +176,30 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
       colour;
     - the pass's pipeline is made as soon as the window learns its shader folder, before any rotated present;
     - a folder without the pass: `FAILED` as soon as it is named, the canvas present `BTBH_GPU_DEVICE_FAILURE` with
-      the reason and the image black; a clear alone still shows; the folder that has it named, `ON` again and the
-      image right; a failed window destroyed, `ON` again;
-    - simulated HDR at 180 degrees presents, and the simulated swapchain gets the encoded frame.
+      the reason and the missing file's path ("missing or empty: ...") and the image black; a clear alone still shows;
+      the folder that has it named, `ON` again and the image right; a failed window destroyed, `ON` again;
+    - a window held released after a lost surface whose claim failed (the surface test hooks), its folder named and a
+      scene prewarm's steps run meanwhile: no pipeline made, nothing failed, `ON`; the surface back, the first
+      180-degree frame makes the pass for the real format;
+    - simulated HDR at 180 degrees: a `present_clear` before any shader paths fails, `FAILED` ("no shader folder");
+      the first scene frame names the folder, `ON` again; it presents, and the simulated swapchain gets the encoded
+      frame.
 - **The patched-SDL route** (`-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`): the patch applied to a copy of SDL `4efb4a0d9`,
   SDL3-static and everything else built (2,245 steps), and **`btbh_gpu_pipeline_cache_smoke` passes** with the hook
   live (cold, 1,021,096 bytes saved; warm, `LOADED`, the prewarm 30.0 ms against 85.6 cold), as does
   `btbh_gpu_pretransform_smoke` on it (the state `UNAVAILABLE`: "SDL pre-rotates only on Android"). After the review's
   fixes the patch's SHA-256 is `65bd0ec8...`: CMake made the copy again and built SDL again whole (609 steps for the two
-  smokes, at `-j 4`, no warning), and both pass again (warm `LOADED`, the prewarm 34.0 ms against 79.9 cold). The
-  patch also applies exactly as v2's `build-android.sh` applies it (`git archive` of SDL's tree, `git init`,
-  `git apply --check`, `git apply`). Its pipeline cache part, regenerated, is the same body as 0.34.0's.
+  smokes, at `-j 4`, no warning), and both pass again (warm `LOADED`, the prewarm 34.0 ms against 79.9 cold). After
+  the delta review's it is `8d07a986...`: SDL built again whole (609 steps, `-j 4`, no warning), both pass (cold,
+  1,021,096 bytes saved; warm `LOADED`, the pipeline creations 10.3 ms against 36.9 cold), and the pretransform smoke
+  runs its new cases there too. The patch also applies exactly as v2's `build-android.sh` applies it (`git archive` of
+  SDL's tree, `git init`, `git apply --check`, `git apply`), each time. Its pipeline cache part, regenerated, is the
+  same body as 0.34.0's.
 - **The Android branches:** no NDK on this PC, so no Android compile. In a scratch copy, the patch's Android-only
   blocks (all 8 `SDL_PLATFORM_ANDROID` branches turned on) were compiled with MSVC at `/W4` without a warning; the
   Vulkan calls they make exist on every platform. After the review's fixes, again with MSVC at `/W4` and with clang
-  (`-Wall -Wextra -Wshadow`): no warning in the patch's code. The Mac compiles it with the NDK.
+  (`-Wall -Wextra -Wshadow`), and after the delta review's with MSVC at `/W4`: no warning in the patch's code. The
+  Mac compiles it with the NDK.
 - **Swift:** not touched, so not run.
 
 #### ADOPT (Be The Bullet Hell v2)
@@ -241,8 +260,9 @@ CHIMERA and Tyrian3D: nothing to change. The flag is off by default, and neither
     Android 10 on. Where it doesn't come, the flipped landscape stays upright but is composed by SurfaceFlinger until
     the next resize or surface change. The Xiaomi 12X is new enough.
   - **A kept mismatch.** When Android keeps answering `SUBOPTIMAL` but the swapchain already has the transform it can
-    take (a mirror kept at IDENTITY), SDL stops asking the surface for the next 240 answers (2 to 4 s of frames), or
-    until the swapchain is made again. A real flip in that window is then taken up to that late.
+    take (a mirror kept at IDENTITY), SDL stops asking the surface for the next 240 answers (one or two a frame: up to
+    about 4 s at 60 frames a second, 8 s at 30), until a present succeeds (the mismatch gone), or until the swapchain
+    is made again. A real flip while the mismatch lasts is then taken up to that late.
 - **On the Mac (Metal), `btbh_gpu_height_fade_smoke` and its `_runs_verify` fail at `check_temporal`**
   (`turned > 100u`). This is inherited from 0.31.0-0.34.0: on Metal the environment path
   `BTBH_GPU_SCENE_HEIGHT_FADE=temporal` never reaches the fade file's frames. 0.35.0 fixes it. The Mac's check of
@@ -266,16 +286,38 @@ The review (0 blockers, 1 important, 8 nits) and what changed:
   scene and HDR prewarms, so the failure shows before the first rotated frame. No 180-degree blit fallback: a quarter
   turn would still be black, and the error tells the host what to do.
 - **Nit 1, one surface query a frame while a mismatch is kept:** SDL skips the next 240 `SUBOPTIMAL` answers after a
-  check that changed nothing, and starts asking again when the swapchain is made again (Known).
+  check that changed nothing, and starts asking again when a present succeeds (since the delta review) or the
+  swapchain is made again (Known).
 - **Nits 2, 3 and 8** (above 4096 px, one thread per window, Android before 10): documented as limits in the header,
   the patch's header and Known. No code change.
 - **Nit 4:** ADOPT step 5 says one short hitch at the flip, not "no stall".
-- **Nit 5, the pipeline made lazily:** covered by I1's early build.
+- **Nit 5, the pipeline made lazily:** covered by I1's early build (and, since the delta review, the SDR format of
+  an HDR window and a rotated HDR window's encode texture too).
 - **Nit 6, test gaps:** the faked Android record now writes a readable stand-in at 90, 180 and 270, and the smoke
   rotates it back against the presented frame (Checks). A path that wrote the image without the pass, or a wrong
   90/270 size, would show there.
 - **Nit 7, a clear-only `present_clear` with a read-back before any shader paths showed black:** such a frame now goes
   into the image directly, and the read-back's texture gets the same clear.
+
+#### Delta review
+
+The delta review of the fixes (0 blockers, 1 important, 5 nits) and what changed:
+- **D1, the early build made the pass for `SDL_GPU_TEXTUREFORMAT_INVALID`** while the renderer held a window released
+  after a lost surface whose claim failed: an undefined-format pipeline on NVIDIA, SDL's assertion in a debug device,
+  and a false `FAILED` that stayed after the surface came back. The early build now makes nothing for a released
+  window or when SDL has no swapchain format, and the pipeline function refuses `INVALID` without failing; the next
+  prewarm or rotated frame makes the pass for the real format. The smoke runs the reviewer's steps (Checks).
+- **N1, the `SUBOPTIMAL` skip stayed armed until the next remake,** so a later flip could wait up to 240 answers. A
+  present that succeeds now ends the skip; the docs give the time as up to about 4 s at 60 frames a second, 8 s at
+  30 (Known). The patch's SHA-256 is now `8d07a986...`.
+- **N2, the report's 255 characters cut the missing file's path:** the reason now comes first, then what to do.
+- **N3, still lazy after the early build:** the SDR format of an HDR window, and a rotated HDR window's encode texture
+  (at its HDR prewarm), are now made early too.
+- **N4, docs:** the header's enum comment, `CONSUMERS.md` and the log line now say that only another shader folder is
+  tried again (a file put into the same folder isn't seen); the Cost line for 0 degrees is right (the pipeline is made
+  once, at the first present or prewarm).
+- **N5, a rotated present before any shader paths failed while the state read `ON`:** it now counts as `FAILED` ("no
+  shader folder"), cleared by the first present or prewarm that names a folder.
 
 ## [0.34.0] — 2026-12-07
 
