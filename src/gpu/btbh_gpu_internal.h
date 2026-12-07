@@ -896,12 +896,14 @@ bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneRe
    above 0 in the call's or a view's lighting, and the opaque pass into one colour target, one_target), 2
    production_model_lean_unshadowed.frag (every other frame). The sun's off and the spot's share on into more targets
    takes 2 and says so on stdout, once a process, naming `frame` and its `target_count` targets (`targets`, what binds
-   them). */
+   them); since 0.36.0 (RFC 0032) it takes 3, production_model_lean_spot_targets.frag, when `spot_targets` (the debug
+   switch BTBH_GPU_SCENE_LEAN_SPOT_TARGETS not "0"), and says nothing. (The frame adds the _lamps bit, 4, after.) */
 uint8_t btbh_gpu_scene_lean_set(
     const uint32_t shadow_enabled[3],
     bool spot_is_omni,
     bool spot_share,
     bool one_target,
+    bool spot_targets,
     const char *frame,
     uint32_t target_count,
     const char *targets

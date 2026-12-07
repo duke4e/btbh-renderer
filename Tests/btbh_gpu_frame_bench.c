@@ -115,7 +115,9 @@
  * - The lean scene shaders (0.24.0's bench, RFC 0022), an option for any mode: +lean sets
  *   BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS in the window's post (every present): the lit batches draw
  *   with production_model_lean.frag (the sun's shadow on, as the modes have it). Before 0.24.0 it draws as without it.
- *   main_ms holds the difference; the cost log's lines end with tier=lean.
+ *   main_ms holds the difference; the cost log's lines end with tier=lean. With +lean, +lamps (0.36.0's bench, RFC 0032
+ *   phase 1a) sets BTBH_GPU_SCENE_POST_LEAN_LAMPS too: the lean files light the frame's lamps and point lights (capped,
+ *   unshadowed) instead of leaving them out; the cost log's lines end with lamps=lean. Before 0.36.0 it draws as +lean.
  * - The light factor (0.11.0's bench): light-off, light and light-mixed light the frame's draws as Be The Bullet Hell
  *   v2's lit kit at night: every piece's draw glows (emission 1.5) and every fourth is glass (pattern 5, half its
  *   panes lit, under window_glow 1.5) instead of pattern 7. light flags every draw with
@@ -2348,6 +2350,12 @@ static BTBHGPUScenePost window_post(const BenchWindow *bench, const BTBHGPUScene
     if (mode_has(bench->mode, "lean")) {
         /* (0.24.0, RFC 0022: +lean, the lean scene shaders.) */
         result.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    }
+#endif
+#if defined(BTBH_GPU_SCENE_HAS_LEAN_LAMPS)
+    if (mode_has(bench->mode, "lamps")) {
+        /* (0.36.0, RFC 0032 phase 1a: +lamps, the lean files' lamps and point lights.) */
+        result.flags |= (uint8_t)BTBH_GPU_SCENE_POST_LEAN_LAMPS;
     }
 #endif
 #if defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)

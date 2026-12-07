@@ -2429,12 +2429,10 @@ static void share_scene(const SmokeWindow *smoke, uint32_t set, float sun_energy
     scene->shadow_visibility[kaiju] = 0u;
     scene->post.tonemap_mode = BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
     if (set == SET_NONE) {
-        /* (_lean_unshadowed: the horizon-based occlusion's five targets degrade (f), decision 19.) */
-        scene->post.ssao_enabled = 2u;
-        scene->post.ssao_radius = 1.0f;
-        scene->post.ssao_intensity = 1.0f;
-        scene->post.ssao_power = 1.0f;
-        scene->post.ssao_bias = 0.02f;
+        /* (_lean_unshadowed: the spot's shadow off. Until 0.36.0 this frame turned the horizon-based occlusion on
+           instead, whose five targets degraded (f) to it, decision 19; RFC 0032's phase 1b keeps the spot's shadow
+           there in _lean_spot_targets.) */
+        scene->lighting.spot_shadow_enabled = 0u;
     }
 }
 
@@ -2607,7 +2605,8 @@ static void check_share(BTBHGPUDevice *device) {
        same part of the light at share 0.5 as at share 0. A resolve fed the ambient from before the share takes the
        whole ambient's occlusion off the dimmed light, so it keeps less. Outside the shadow (where share 0.5 changes
        nothing without HBAO) the share-0 frame's bytes. Only texels in PBR Neutral's affine range in all four frames
-       count. (A lean frame with HBAO degrades to _lean_unshadowed, decision 19: no occluder there.) */
+       count. (A lean frame with HBAO draws _lean_spot_targets since RFC 0032's phase 1b; the lean smoke and the mid
+       tier smoke hold it to the full shader.) */
     {
         static uint8_t hbao_outside[PICTURE_SIZE * PICTURE_SIZE];
         LookScene scene;

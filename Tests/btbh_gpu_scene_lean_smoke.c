@@ -14,8 +14,11 @@
  *       orthographic) and share, the sun's shadow off: within SHADOW_LEVELS of the full shader's frame (its tent and
  *       occluder gather), and its shadow there. The same with the box out of the spot's map, or the slab with
  *       RECEIVES_NO_SPOT_SHADOW, is the spot-off frame to the byte, and so is a frame with the sun's shadow on too
- *       (_lean draws no spot shadow) and, into five colour targets (HBAO), the (f) frame: it degrades to
- *       _lean_unshadowed, says so once on stdout, and makes no _lean_spot pipeline (the lazy creation log). A spot
+ *       (_lean draws no spot shadow). Into five colour targets (HBAO) the (f) frame draws with
+ *       production_model_lean_spot_targets.frag (RFC 0032, since 0.36.0): its shadow there, nothing on stdout, and
+ *       no _lean_spot or _lean_unshadowed pipeline (the lazy creation log); with BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0
+ *       (as the identity runs set it) it degrades to _lean_unshadowed as in 0.35.0, the spot-off frame to the byte,
+ *       says so once on stdout, and makes no _lean_spot pipeline. A spot
  *       whose occluder share can't act (its strength or its reach 0) draws with _lean_unshadowed (the lazy creation
  *       log), the spot-off frame. Through present_views the share is the lightings the views draw with: views with
  *       their own share draw _lean_spot under a call's lighting without one, views without one draw _lean_unshadowed
@@ -55,9 +58,10 @@
  * tier=lean, a full one's doesn't; a lean present dropped (its scene copied out, submitted outside the canvas) or
  * failed (no lean file), then a canvas-only frame: no tier=lean; a frozen frame (the present captured with
  * btbh_gpu_window_capture_pending_scene_texture, then the canvas, since 0.25.0): tier=lean from a lean present, none
- * from a full one, none on the canvas-only frame after; FSR 3's lean frames (the sun's and (f), degraded),
- * after a lean prewarm with FSR 3, draw, make nothing, and say tier=lean (on Metal, which keeps FSR 1, the same frames
- * through FSR 1, (f) not degraded); a render into a target's line says it for a lean render alone. On Metal two lean
+ * from a full one, none on the canvas-only frame after; FSR 3's lean frames (the sun's and (f), with
+ * _lean_spot_targets, or degraded with BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0), after a lean prewarm with FSR 3, draw,
+ * make nothing, and say tier=lean (on Metal, which keeps FSR 1, the same frames through FSR 1, (f) not degraded); a
+ * render into a target's line says it for a lean render alone. On Metal two lean
  * files that draw the same light may differ by 1 level (its fast math); Vulkan draws them to the byte.
  *
  * BTBH_LEAN_SMOKE_DUMP=<dir> writes the pictures as PNGs. It needs a GPU and the production shaders; with no device it
@@ -1555,10 +1559,20 @@ static void check_views_share(BTBHGPUDevice *device) {
     close_window(&warm);
 }
 
-/* (f) into five colour targets (HBAO): the frame degrades to _lean_unshadowed (v2's decision 19), the spot-off frame
-   to the byte; a line on stdout says so, once a process; no _lean_spot pipeline is made. On a window of its own, the
-   first such frame of the process. */
+/* BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 (read as the renderer reads it, a trailing CR or LF ignored): (f) into more than
+   one colour target degrades to _lean_unshadowed as before 0.36.0 (RFC 0032's switch, which the identity runs set). */
+static bool spot_targets_old_fall(void) {
+    const char *value = SDL_getenv("BTBH_GPU_SCENE_LEAN_SPOT_TARGETS");
+    return value != NULL && value[0] == '0' && (value[1] == '\0' || value[1] == '\r' || value[1] == '\n');
+}
+
+/* (f) into five colour targets (HBAO). Since 0.36.0 (RFC 0032) it draws with production_model_lean_spot_targets.frag:
+   its shadow there, within SHADOW_LEVELS of the full shaders' frame, nothing said, and no _lean_spot or
+   _lean_unshadowed pipeline made. With BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 the frame degrades to _lean_unshadowed (v2's
+   decision 19), the spot-off frame to the byte; a line on stdout says so, once a process; no _lean_spot pipeline is
+   made. On a window of its own, the first such frame of the process. */
 static void check_spot_targets(BTBHGPUDevice *device) {
+    const bool old_fall = spot_targets_old_fall();
     SmokeWindow fresh = open_window(device, "BTBH lean smoke: (f) into five targets");
     btbh_gpu_window_set_lazy_creation_log_enabled(fresh.window, 1u);
     LeanScene scene;
@@ -1572,24 +1586,38 @@ static void check_spot_targets(BTBHGPUDevice *device) {
     uint8_t *lean = picture(&fresh, &scene, true);
     uint8_t *lean_again = picture(&fresh, &scene, true);
     char *said = capture_end(&capture);
-    uint8_t *lean_off = picture(&fresh, &off, true);
     dump("f-hbao-lean", lean);
-    expect_same("(f) into five targets against the spot off", lean, lean_off);
-    expect_same("(f) into five targets, again", lean_again, lean_off);
     const uint32_t lines = count_lines_with(said, "without the spot's own-map shadow");
     printf("(f) into five targets: the degrade line printed %u time(s)\n", lines);
-    assert(lines == 1u);
-    assert(strstr(said, "a render into a target with the sun's shadow off and the spot's on draws into 5 colour") !=
-        NULL);
-    assert(strstr(said, "(HBAO)") != NULL);
-    SDL_free(said);
+    /* (The pipelines the frames with the spot's shadow made, before the spot-off frame makes _lean_unshadowed's.) */
     static LazyPipelines lazy;
     lazy_take(fresh.window, &lazy);
-    const uint32_t spot = lazy_named(&lazy, "production_model_lean_spot", NULL);
-    const uint32_t unshadowed = lazy_named(&lazy, "production_model_lean_unshadowed", NULL);
-    printf("(f) into five targets: of %u pipelines made, %u _lean_spot's and %u _lean_unshadowed's\n", lazy.count, spot,
-        unshadowed);
-    assert(spot == 0u && unshadowed > 0u);
+    uint8_t *lean_off = picture(&fresh, &off, true);
+    const uint32_t spot = lazy_named(&lazy, "production_model_lean_spot.frag", NULL);
+    const uint32_t targets = lazy_named(&lazy, "production_model_lean_spot_targets.frag", NULL);
+    const uint32_t unshadowed = lazy_named(&lazy, "production_model_lean_unshadowed.frag", NULL);
+    printf("(f) into five targets: of %u pipelines made, %u _lean_spot's, %u _lean_spot_targets's and %u "
+        "_lean_unshadowed's\n", lazy.count, spot, targets, unshadowed);
+    if (old_fall) {
+        expect_same("(f) into five targets against the spot off", lean, lean_off);
+        expect_same("(f) into five targets, again", lean_again, lean_off);
+        assert(lines == 1u);
+        assert(strstr(said, "a render into a target with the sun's shadow off and the spot's on draws into 5 colour") !=
+            NULL);
+        assert(strstr(said, "(HBAO)") != NULL);
+        assert(spot == 0u && targets == 0u && unshadowed > 0u);
+    } else {
+        uint8_t *full = picture(&fresh, &scene, false);
+        expect_close("(f) into five targets: _lean_spot_targets against the full shaders", lean, full, SHADOW_LEVELS);
+        expect_same("(f) into five targets, again", lean_again, lean);
+        const uint32_t shadow = darker_texels(lean_off, lean);
+        printf("(f) into five targets: its shadow, %u texels (at least %u)\n", shadow, MIN_SHADOW_TEXELS);
+        assert(shadow >= MIN_SHADOW_TEXELS);
+        assert(lines == 0u);
+        assert(spot == 0u && targets > 0u && unshadowed == 0u);
+        free(full);
+    }
+    SDL_free(said);
     free(lean);
     free(lean_again);
     free(lean_off);
@@ -2902,12 +2930,13 @@ static int check_cost_log(BTBHGPUDevice *device) {
 #if !defined(__APPLE__)
     assert(fsr3_runs);
 #endif
-    /* ((f) with FSR 3's targets: degraded, said once a process, here its first time. With FSR 1 in its place, (f)
-       keeps one target and nothing is said.) */
+    /* ((f) with FSR 3's targets: since 0.36.0 _lean_spot_targets, nothing said; with BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0
+       degraded, said once a process, here its first time. With FSR 1 in its place, (f) keeps one target and nothing is
+       said.) */
     const char *const degrade_line =
         "a prewarm with the sun's shadow off and the spot's on draws into 6 colour targets (FSR 3)";
     const bool degrade_said = strstr(said, degrade_line) != NULL;
-    assert(degrade_said == fsr3_runs);
+    assert(degrade_said == (fsr3_runs && spot_targets_old_fall()));
     SDL_free(said);
     const BTBHGPUCreationStats before = creation_stats();
     uint32_t fsr3_presents = 0u;
@@ -2965,6 +2994,8 @@ int main(void) {
     /* (The debug switches only where the checks set them.) */
     (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_LEAN");
     (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_SHADOW_PCF");
+    /* (RFC 0032: BTBH_GPU_SCENE_LEAN_LAMPS too; BTBH_GPU_SCENE_LEAN_SPOT_TARGETS is kept, the identity runs' "0".) */
+    (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "BTBH_GPU_SCENE_LEAN_LAMPS");
     const bool verify_requested = smoke_runs_verify_requested();
     const char *cost_log = SDL_getenv("BTBH_LEAN_SMOKE_COST_LOG");
     const bool cost_log_mode = cost_log != NULL && cost_log[0] == '1';

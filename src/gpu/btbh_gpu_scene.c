@@ -639,7 +639,8 @@ typedef struct BTBHGPUScenePrepassPipelines {
 } BTBHGPUScenePrepassPipelines;
 
 /* RFC 0022 (since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the lean file a lean frame's lit batches draw with
-   (btbh_gpu_scene_lean_set), the lean pipelines' shadow set. LEAN_OFF: not a lean frame. */
+   (btbh_gpu_scene_lean_set), the lean pipelines' shadow set; since 0.36.0 (RFC 0032) its low two bits, and LAMPS on
+   them the shadow set's _lamps twin (BTBH_GPU_SCENE_POST_LEAN_LAMPS). LEAN_OFF: not a lean frame. */
 typedef enum BTBHGPUSceneLeanSet {
     /* production_model_lean.frag: the sun's shadow on. */
     BTBH_GPU_SCENE_LEAN_SUN = 0,
@@ -647,11 +648,35 @@ typedef enum BTBHGPUSceneLeanSet {
     BTBH_GPU_SCENE_LEAN_SPOT = 1,
     /* production_model_lean_unshadowed.frag: every other lean frame. */
     BTBH_GPU_SCENE_LEAN_UNSHADOWED = 2,
-    BTBH_GPU_SCENE_LEAN_SET_COUNT = 3,
-    BTBH_GPU_SCENE_LEAN_OFF = 3
+    /* RFC 0032 (0.36.0): production_model_lean_spot_targets.frag: as SPOT, the opaque pass into more colour targets
+       (HBAO, SSAO, the half-resolution SSR, FSR 3). */
+    BTBH_GPU_SCENE_LEAN_SPOT_TARGETS = 3,
+    BTBH_GPU_SCENE_LEAN_SHADOW_SET_COUNT = 4,
+    /* RFC 0032 (0.36.0): on a shadow set, its _lamps twin (production_model_lean_lamps.frag and so on). */
+    BTBH_GPU_SCENE_LEAN_LAMPS = 4,
+    BTBH_GPU_SCENE_LEAN_SET_COUNT = 8,
+    BTBH_GPU_SCENE_LEAN_OFF = 8
 } BTBHGPUSceneLeanSet;
 _Static_assert(BTBH_GPU_SCENE_LEAN_OFF == BTBH_GPU_SCENE_LEAN_SET_COUNT && BTBH_GPU_SCENE_LEAN_OFF <= 255,
     "a lean set, or LEAN_OFF past them, in BTBHGPUSceneFrameSetup.lean_set's byte");
+_Static_assert(BTBH_GPU_SCENE_LEAN_LAMPS == BTBH_GPU_SCENE_LEAN_SHADOW_SET_COUNT &&
+    BTBH_GPU_SCENE_LEAN_SET_COUNT == 2 * BTBH_GPU_SCENE_LEAN_SHADOW_SET_COUNT,
+    "RFC 0032: a lean set is a shadow set (its low two bits) and the LAMPS bit");
+_Static_assert(BTBH_GPU_SCENE_POST_LEAN_LAMPS == 128u && (BTBH_GPU_SCENE_POST_LEAN_LAMPS &
+    (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO | BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY |
+     BTBH_GPU_SCENE_POST_SSR_FACING_HITS | BTBH_GPU_SCENE_POST_DISTORTION |
+     BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION | BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS |
+     BTBH_GPU_SCENE_POST_LEAN_FX_CARDS)) == 0u, "the lean lamps take post bit 7, a bit of their own (RFC 0032)");
+
+/* RFC 0032: a lean set's shadow set (its file without _lamps) and its block of pipelines (0 the plain files, 1 their
+   _lamps twins: BTBHGPUSceneRuntime.lean_pipelines). */
+static uint32_t btbh_gpu_scene_lean_shadow_set(uint32_t lean_set) {
+    return lean_set & (BTBH_GPU_SCENE_LEAN_SHADOW_SET_COUNT - 1u);
+}
+
+static uint32_t btbh_gpu_scene_lean_block(uint32_t lean_set) {
+    return (lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u ? 1u : 0u;
+}
 _Static_assert(BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS == 32u && (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS &
     (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO | BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY |
      BTBH_GPU_SCENE_POST_SSR_FACING_HITS | BTBH_GPU_SCENE_POST_DISTORTION |
@@ -665,13 +690,16 @@ _Static_assert(BTBH_GPU_SCENE_SURFACE_FX_CARD == 13 && BTBH_GPU_SCENE_SURFACE_CO
     "the FX card is surface variant 13 (RFC 0026)");
 
 /* RFC 0022: the lean files' pipelines, [0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with a
-   table][BTBHGPUSceneLeanSet], indexed within as model_pipelines (never fast unlit, whose batches keep the full sets),
-   and the prepassed batches' opaque twins (BTBHGPUScenePrepassPipelines.opaque's: [vertex shader][lean set][colour
-   target variant][cull]). The spot's set holds pipelines with one colour target only (btbh_gpu_scene_lean_set). Made by
-   the first lean frame or prewarm with a batch that draws one, so a host that never sets the flag holds none. */
+   table][the lean set's shadow set, btbh_gpu_scene_lean_shadow_set], indexed within as model_pipelines (never fast
+   unlit, whose batches keep the full sets), and the prepassed batches' opaque twins (BTBHGPUScenePrepassPipelines.
+   opaque's: [vertex shader][shadow set][colour target variant][cull]). The spot's set holds pipelines with one colour
+   target only (btbh_gpu_scene_lean_set). Made by the first lean frame or prewarm with a batch that draws one, so a host
+   that never sets the flag holds none; since 0.36.0 (RFC 0032) one block for the plain files and one for their _lamps
+   twins (BTBHGPUSceneRuntime.lean_pipelines), so a host that never sets BTBH_GPU_SCENE_POST_LEAN_LAMPS holds no
+   second. */
 typedef struct BTBHGPUSceneLeanPipelines {
-    BTBHGPUSceneModelPipelineSet sets[5][BTBH_GPU_SCENE_LEAN_SET_COUNT];
-    SDL_GPUGraphicsPipeline *prepassed[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_LEAN_SET_COUNT]
+    BTBHGPUSceneModelPipelineSet sets[5][BTBH_GPU_SCENE_LEAN_SHADOW_SET_COUNT];
+    SDL_GPUGraphicsPipeline *prepassed[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_LEAN_SHADOW_SET_COUNT]
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUSceneLeanPipelines;
 
@@ -694,8 +722,9 @@ enum {
      unshadowed][colour target variant, as model_pipelines][cull];
    - faded: the _fade files' at LESS with depth writes, the same shape;
    - lean_equal and lean_faded: their lean frames' twins, [vertex shader kind][BTBHGPUSceneLeanSet][colour target
-     variant][cull] (the lean files at EQUAL; the lean _fade files).
-   1,740 pointers, about 14 KiB, made by the runtime's first faded batch (a frame's or a prewarm's), so a host that fades
+     variant][cull] (the lean files at EQUAL; the lean _fade files; since 0.36.0, RFC 0032, the spot targets' set and
+     the _lamps twins too).
+   2,700 pointers, about 21 KiB, made by the runtime's first faded batch (a frame's or a prewarm's), so a host that fades
    nothing holds none. */
 typedef struct BTBHGPUSceneHeightFadePipelines {
     SDL_GPUGraphicsPipeline *prepass[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
@@ -708,8 +737,8 @@ typedef struct BTBHGPUSceneHeightFadePipelines {
     SDL_GPUGraphicsPipeline *lean_faded[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][BTBH_GPU_SCENE_LEAN_SET_COUNT]
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUSceneHeightFadePipelines;
-_Static_assert(sizeof(BTBHGPUSceneHeightFadePipelines) == 1740u * sizeof(SDL_GPUGraphicsPipeline *),
-    "the height fade's sets hold 1,740 pipelines (RFC 0028)");
+_Static_assert(sizeof(BTBHGPUSceneHeightFadePipelines) == 2700u * sizeof(SDL_GPUGraphicsPipeline *),
+    "the height fade's sets hold 2,700 pipelines (RFC 0028, RFC 0032)");
 
 typedef struct BTBHGPUSceneRunVerify BTBHGPUSceneRunVerify;
 
@@ -848,8 +877,9 @@ struct BTBHGPUSceneRuntime {
     BTBHGPUTexture *fx_grey_ramp;
     /* RFC 0016: NULL until a flagged batch made them. */
     BTBHGPUScenePrepassPipelines *prepass_pipelines;
-    /* RFC 0022: NULL until a lean frame or prewarm made one. */
-    BTBHGPUSceneLeanPipelines *lean_pipelines;
+    /* RFC 0022: NULL until a lean frame or prewarm made one; since 0.36.0 (RFC 0032) [0 the plain lean files, 1 their
+       _lamps twins] (btbh_gpu_scene_lean_block), each made by the first frame or prewarm that draws one. */
+    BTBHGPUSceneLeanPipelines *lean_pipelines[2];
     /* RFC 0028 (0.31.0): NULL until a faded batch (a frame's or a prewarm's) made them. height_fade_frame: the
        committed presents that drew the temporal pattern (since 0.35.0 btbh_gpu_window_scene_set_height_fade_pattern's
        TEMPORAL, or BTBH_GPU_SCENE_HEIGHT_FADE=temporal) with a temporal upscaler; btbh_gpu_height_fade_temporal_phase
@@ -1782,6 +1812,11 @@ static bool btbh_gpu_cost_lean_target;
    (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS): its line ends with fx=lean, set, kept and cleared as tier=lean is. */
 static bool btbh_gpu_cost_fx_lean_frame;
 static bool btbh_gpu_cost_fx_lean_target;
+/* RFC 0032 (0.36.0): the window's frame (or a render into a target) drew the lean files' _lamps twins
+   (BTBH_GPU_SCENE_POST_LEAN_LAMPS): its line says lamps=lean right after tier=lean, set, kept and cleared as tier=lean
+   is. */
+static bool btbh_gpu_cost_lamps_lean_frame;
+static bool btbh_gpu_cost_lamps_lean_target;
 
 void btbh_gpu_cost_abandon_frame(void) {
     btbh_gpu_cost_split_device = NULL;
@@ -1789,6 +1824,7 @@ void btbh_gpu_cost_abandon_frame(void) {
     btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
     btbh_gpu_cost_lean_frame = false;
     btbh_gpu_cost_fx_lean_frame = false;
+    btbh_gpu_cost_lamps_lean_frame = false;
 }
 
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
@@ -1915,6 +1951,16 @@ static void btbh_gpu_cost_note_lean_tier(bool window_frame, bool lean) {
     }
 }
 
+/* RFC 0032: notes the lean files' _lamps twins for the window frame's line (btbh_gpu_cost_lamps_lean_frame) or the
+   render into a target's (btbh_gpu_cost_lamps_lean_target). */
+static void btbh_gpu_cost_note_lean_lamps(bool window_frame, bool lamps) {
+    if (window_frame) {
+        btbh_gpu_cost_lamps_lean_frame = lamps;
+    } else {
+        btbh_gpu_cost_lamps_lean_target = lamps;
+    }
+}
+
 /* RFC 0026: notes the FX cards' lean cut for the window frame's line (btbh_gpu_cost_fx_lean_frame) or the render into a
    target's (btbh_gpu_cost_fx_lean_target): the frame drew an FX card with the lean files. */
 static void btbh_gpu_cost_note_fx_lean(bool window_frame, bool fx_lean) {
@@ -1999,13 +2045,14 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
     btbh_gpu_cost_fade_field(fade, sizeof(fade));
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s%s%s%s\n",
+        "BTBH_GPU_COST_PASSES gpu_ms=%.4f pieces=%u floor_ms=%.4f%s%s%s%s%s%s\n",
         btbh_gpu_cost_pieces_milliseconds + canvas_milliseconds,
         btbh_gpu_cost_pieces + 1u,
         btbh_gpu_cost_floor_milliseconds,
         steps,
         prepass,
         btbh_gpu_cost_lean_frame ? " tier=lean" : "",
+        btbh_gpu_cost_lamps_lean_frame ? " lamps=lean" : "",
         btbh_gpu_cost_fx_lean_frame ? " fx=lean" : "",
         fade
     );
@@ -2030,6 +2077,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         btbh_gpu_cost_rc_emitters = 0u;
         btbh_gpu_cost_lean_frame = false;
         btbh_gpu_cost_fx_lean_frame = false;
+        btbh_gpu_cost_lamps_lean_frame = false;
         return;
     }
     /* A split frame's last piece is the canvas's; its gpu_ms is the sum of the pieces. */
@@ -2069,7 +2117,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         "shadow_city_tris=%llu shadow_other_tris=%llu "
         "rc_city_tris=%llu rc_other_tris=%llu "
         "main_city_draws=%llu main_other_draws=%llu "
-        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s%s%s%s\n",
+        "shadow_city_draws=%llu shadow_other_draws=%llu rc_emitters=%u%s%s%s%s%s\n",
         gpu_milliseconds,
         groups,
         (unsigned long long)btbh_gpu_cost_triangles[BTBH_GPU_COST_PASS_MAIN][1],
@@ -2085,6 +2133,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         btbh_gpu_cost_rc_emitters,
         prepass,
         btbh_gpu_cost_lean_frame ? " tier=lean" : "",
+        btbh_gpu_cost_lamps_lean_frame ? " lamps=lean" : "",
         btbh_gpu_cost_fx_lean_frame ? " fx=lean" : "",
         fade
     );
@@ -2095,6 +2144,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
     btbh_gpu_cost_rc_emitters = 0u;
     btbh_gpu_cost_lean_frame = false;
     btbh_gpu_cost_fx_lean_frame = false;
+    btbh_gpu_cost_lamps_lean_frame = false;
 }
 
 /* The triangles a pass has drawn since the last frame's line, the city's and the rest. */
@@ -2139,7 +2189,7 @@ static bool btbh_gpu_cost_submit_target(
     }
     (void)fprintf(
         stdout,
-        "BTBH_GPU_COST_TARGET gpu_ms=%.4f view=%s target=%ux%u render=%ux%u main_tris=%llu shadow_tris=%llu%s%s\n",
+        "BTBH_GPU_COST_TARGET gpu_ms=%.4f view=%s target=%ux%u render=%ux%u main_tris=%llu shadow_tris=%llu%s%s%s\n",
         gpu_milliseconds,
         view_id,
         target->width,
@@ -2149,11 +2199,13 @@ static bool btbh_gpu_cost_submit_target(
         (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_MAIN) - main_triangles),
         (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_SHADOW) - shadow_triangles),
         btbh_gpu_cost_lean_target ? " tier=lean" : "",
+        btbh_gpu_cost_lamps_lean_target ? " lamps=lean" : "",
         btbh_gpu_cost_fx_lean_target ? " fx=lean" : ""
     );
     (void)fflush(stdout);
     btbh_gpu_cost_lean_target = false;
     btbh_gpu_cost_fx_lean_target = false;
+    btbh_gpu_cost_lamps_lean_target = false;
     return true;
 }
 
@@ -4530,10 +4582,11 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
         (radiance_cascades_active ? 2u : 0u) +
         (auxiliary_geometry_outputs ? 1u : 0u);
     if (lean_set != BTBH_GPU_SCENE_LEAN_OFF) {
-        if (runtime->lean_pipelines == NULL) {
+        BTBHGPUSceneLeanPipelines *sets = runtime->lean_pipelines[btbh_gpu_scene_lean_block(lean_set)];
+        if (sets == NULL) {
             return NULL;
         }
-        return &runtime->lean_pipelines->prepassed[btbh_gpu_scene_prepass_kind(batch)][lean_set]
+        return &sets->prepassed[btbh_gpu_scene_prepass_kind(batch)][btbh_gpu_scene_lean_shadow_set(lean_set)]
             [color_target_variant][(uint32_t)batch->cull_mode];
     }
     const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
@@ -4633,14 +4686,15 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     if (lean_set != BTBH_GPU_SCENE_LEAN_OFF && fast_unlit == 0u) {
         /* RFC 0022: the lean files' pipelines; NULL until the first batch that draws one made their sets
            (btbh_gpu_scene_ensure_model_pipeline). A fast unlit batch keeps the full sets' slot. */
-        if (runtime->lean_pipelines == NULL) {
+        BTBHGPUSceneLeanPipelines *sets = runtime->lean_pipelines[btbh_gpu_scene_lean_block(lean_set)];
+        if (sets == NULL) {
             return NULL;
         }
         const bool table = !animated && btbh_gpu_world_detail_table_active(batch);
         const uint32_t kind = animated
             ? 1u
             : (btbh_gpu_height_lift_active(batch) ? (table ? 4u : 3u) : (table ? 2u : 0u));
-        return &runtime->lean_pipelines->sets[kind][lean_set]
+        return &sets->sets[kind][btbh_gpu_scene_lean_shadow_set(lean_set)]
             [color_target_variant][blend][depth][transparent]
             [cull][stencil][0];
     }
@@ -4820,24 +4874,31 @@ static bool btbh_gpu_scene_variant_fragment_shader_path(
     return true;
 }
 
-/* RFC 0022: the lean file a lean set draws with (BTBHGPUSceneLeanSet), its name and its samplers: the first five,
-   the lean set's shadow map through the comparison sampler (none unshadowed), the dig mask, and (since 0.25.0) the
-   baked surface detail (production_model.frag.hlsl's BTBH_LEAN resource list). */
-static const char *btbh_gpu_scene_lean_file_name(uint32_t lean_set) {
-    return lean_set == BTBH_GPU_SCENE_LEAN_SUN
-        ? "production_model_lean.frag"
-        : (lean_set == BTBH_GPU_SCENE_LEAN_SPOT
-            ? "production_model_lean_spot.frag"
-            : "production_model_lean_unshadowed.frag");
+/* RFC 0022: the lean file a lean set draws with (BTBHGPUSceneLeanSet), its name without .frag and its samplers: the
+   first five, the lean set's shadow map through the comparison sampler (none unshadowed), the dig mask, and (since
+   0.25.0) the baked surface detail (production_model.frag.hlsl's BTBH_LEAN resource list). Since 0.36.0 (RFC 0032)
+   the spot targets' file and the _lamps twins, which bind as the file they twin. */
+static const char *btbh_gpu_scene_lean_file_stem(uint32_t lean_set) {
+    static const char *const stems[BTBH_GPU_SCENE_LEAN_SET_COUNT] = {
+        "production_model_lean",
+        "production_model_lean_spot",
+        "production_model_lean_unshadowed",
+        "production_model_lean_spot_targets",
+        "production_model_lean_lamps",
+        "production_model_lean_spot_lamps",
+        "production_model_lean_unshadowed_lamps",
+        "production_model_lean_spot_targets_lamps"
+    };
+    return stems[lean_set < BTBH_GPU_SCENE_LEAN_SET_COUNT ? lean_set : 0u];
 }
 
 static uint32_t btbh_gpu_scene_lean_sampler_count(uint32_t lean_set) {
-    return lean_set == BTBH_GPU_SCENE_LEAN_UNSHADOWED ? 7u : 8u;
+    return btbh_gpu_scene_lean_shadow_set(lean_set) == BTBH_GPU_SCENE_LEAN_UNSHADOWED ? 7u : 8u;
 }
 
 /* RFC 0028 (0.31.0): a faded batch's _fade file beside the host's fragment shader: the sibling, with _fade before
    .frag, of the file the frame picks for it (btbh_gpu_scene_variant_fragment_shader_path's: the shadow set, the
-   cascades, the cover; in a lean frame btbh_gpu_scene_lean_file_name's). False with the report set when the path is too
+   cascades, the cover; in a lean frame btbh_gpu_scene_lean_file_stem's). False with the report set when the path is too
    long. */
 static bool btbh_gpu_scene_height_fade_fragment_shader_path(
     const char *fragment_shader_path,
@@ -4852,12 +4913,7 @@ static bool btbh_gpu_scene_height_fade_fragment_shader_path(
 ) {
     char name[96];
     if (lean_set != BTBH_GPU_SCENE_LEAN_OFF) {
-        (void)snprintf(name, sizeof(name), "%s",
-            lean_set == BTBH_GPU_SCENE_LEAN_SUN
-                ? "production_model_lean_fade"
-                : (lean_set == BTBH_GPU_SCENE_LEAN_SPOT
-                    ? "production_model_lean_spot_fade"
-                    : "production_model_lean_unshadowed_fade"));
+        (void)snprintf(name, sizeof(name), "%s_fade", btbh_gpu_scene_lean_file_stem(lean_set));
     } else {
         (void)snprintf(name, sizeof(name), "production_model%s%s%s_fade",
             cover ? "_cover" : "",
@@ -4880,8 +4936,12 @@ static bool btbh_gpu_scene_height_fade_fragment_shader_path(
 static bool btbh_gpu_scene_check_height_fade_shader(const char *path, BTBHGPUSceneReport *report) {
     SDL_PathInfo info;
     if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0u) {
-        btbh_gpu_scene_file_error(report, "A faded batch's fragment shader",
-            "is missing (build the shaders from 0.31.0 or later)", path);
+        /* (RFC 0032: the lean spot targets' and the _lamps twins' _fade files are new in 0.36.0.) */
+        const char *name = btbh_gpu_path_name(path);
+        const bool new_in_0360 = strstr(name, "_lamps_fade.") != NULL || strstr(name, "_spot_targets_fade.") != NULL;
+        btbh_gpu_scene_file_error(report, "A faded batch's fragment shader", new_in_0360
+            ? "is missing (build the shaders from 0.36.0 or later)"
+            : "is missing (build the shaders from 0.31.0 or later)", path);
         return false;
     }
     return true;
@@ -4899,8 +4959,8 @@ static bool btbh_gpu_scene_lean_fragment_shader_path(
     (void)snprintf(
         filename,
         sizeof(filename),
-        "%s.%s",
-        btbh_gpu_scene_lean_file_name(lean_set),
+        "%s.frag.%s",
+        btbh_gpu_scene_lean_file_stem(lean_set),
         project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv"
     );
     if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, path)) {
@@ -5542,10 +5602,11 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         );
     }
     if (slot == NULL && lean) {
-        /* RFC 0022: the first batch that draws a lean file makes the lean sets. */
-        window->scene_runtime->lean_pipelines =
-            (BTBHGPUSceneLeanPipelines *)calloc(1u, sizeof(BTBHGPUSceneLeanPipelines));
-        if (window->scene_runtime->lean_pipelines == NULL) {
+        /* RFC 0022: the first batch that draws a lean file makes the lean sets (since 0.36.0, RFC 0032, its block's:
+           the plain files' or the _lamps twins'). */
+        BTBHGPUSceneLeanPipelines **block = &window->scene_runtime->lean_pipelines[btbh_gpu_scene_lean_block(lean_set)];
+        *block = (BTBHGPUSceneLeanPipelines *)calloc(1u, sizeof(BTBHGPUSceneLeanPipelines));
+        if (*block == NULL) {
             btbh_gpu_scene_error(
                 report,
                 BTBH_GPU_PLATFORM_FAILURE,
@@ -10078,7 +10139,8 @@ static bool btbh_gpu_scene_post_valid(
             BTBH_GPU_SCENE_POST_DISTORTION |
             BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION |
             BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS |
-            BTBH_GPU_SCENE_POST_LEAN_FX_CARDS
+            BTBH_GPU_SCENE_POST_LEAN_FX_CARDS |
+            BTBH_GPU_SCENE_POST_LEAN_LAMPS
         )) == 0u &&
         (post->upscale_mode != BTBH_GPU_SCENE_UPSCALE_FSR3 ||
          (isfinite(post->temporal_camera_near) &&
@@ -10669,15 +10731,17 @@ static bool btbh_gpu_scene_check_lean_shader(
     }
     const bool spirv = shader_format == BTBH_GPU_SHADER_FORMAT_SPIRV;
     if (checked == NULL || (spirv && dug && !checked->has_dig_mask)) {
-        /* (Its file name first, as below, so that a long path cut short in the report still names it: since 0.27.1.) */
+        /* (Its file name first, as below, so that a long path cut short in the report still names it: since 0.27.1.
+           RFC 0032: the spot targets' file and the _lamps twins are new in 0.36.0.) */
         char message[sizeof(report->message)];
         (void)snprintf(
             message,
             sizeof(message),
-            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s, the lean scene shader, %s (build the shaders from 0.24.0 or "
+            "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS: %s, the lean scene shader, %s (build the shaders from %s or "
             "later): %s",
             btbh_gpu_path_name(path),
             checked == NULL ? "is missing" : "doesn't sample the dig mask",
+            lean_set < BTBH_GPU_SCENE_LEAN_SPOT_TARGETS ? "0.24.0" : "0.36.0",
             path
         );
         btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
@@ -12227,20 +12291,24 @@ void btbh_gpu_scene_release_shadow_compare_test(SDL_GPUDevice *device) {
     }
 }
 
+/* (RFC 0032: either block, the plain files' or the _lamps twins'.) */
+static bool btbh_gpu_scene_runtime_has_lean_pipelines(const BTBHGPUSceneRuntime *runtime) {
+    return runtime != NULL && (runtime->lean_pipelines[0] != NULL || runtime->lean_pipelines[1] != NULL);
+}
+
 uint32_t btbh_gpu_scene_lean_pipeline_runtimes(const BTBHGPUWindow *window) {
     if (window == NULL) {
         return 0u;
     }
     uint32_t runtimes = 0u;
-    if (window->scene_runtime != NULL && window->scene_runtime->lean_pipelines != NULL) {
+    if (btbh_gpu_scene_runtime_has_lean_pipelines(window->scene_runtime)) {
         runtimes |= 1u;
     }
-    if (window->aside_scene_runtime != NULL && window->aside_scene_runtime->lean_pipelines != NULL) {
+    if (btbh_gpu_scene_runtime_has_lean_pipelines(window->aside_scene_runtime)) {
         runtimes |= 2u;
     }
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY; ++index) {
-        if (window->target_view_runtimes[index] != NULL &&
-            window->target_view_runtimes[index]->lean_pipelines != NULL) {
+        if (btbh_gpu_scene_runtime_has_lean_pipelines(window->target_view_runtimes[index])) {
             runtimes |= 4u;
         }
     }
@@ -13501,6 +13569,28 @@ static void btbh_gpu_scene_frame_uniforms(
             );
         }
     }
+    /* RFC 0032 (0.36.0): the lean files' _lamps twins draw the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and
+       BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS point lights (the shader's caps): more aren't refused (decision 6: degrade,
+       don't refuse); stdout says so once a process. */
+    if (setup->lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF && (setup->lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u) {
+        const uint32_t lamps = SDL_min(view_lighting->lamp_count, (uint32_t)BTBH_GPU_SCENE_MAX_LAMPS);
+        const uint32_t points = SDL_min(view_lighting->point_light_count, (uint32_t)BTBH_GPU_SCENE_POINT_LIGHTS);
+        static SDL_AtomicInt said;
+        if ((lamps > BTBH_GPU_SCENE_LEAN_MAX_LAMPS || points > BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS) &&
+            SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+            (void)fprintf(
+                stdout,
+                "BTBH_GPU_SCENE_POST_LEAN_LAMPS: a lean frame's lighting has %u lamps and %u point lights; the lean "
+                "files' lamp twins draw the first %u lamps and %u point lights (BTBH_GPU_SCENE_LEAN_MAX_LAMPS, "
+                "BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS), not the rest (said once a process)\n",
+                (unsigned)lamps,
+                (unsigned)points,
+                (unsigned)BTBH_GPU_SCENE_LEAN_MAX_LAMPS,
+                (unsigned)BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS
+            );
+            (void)fflush(stdout);
+        }
+    }
     /* The dark scene's controls ride in the point lights' header. */
     fragment_uniforms->point_light_count[1] = lighting->unlit_darkness;
     fragment_uniforms->point_light_count[2] = lighting->unlit_glow_threshold;
@@ -13782,6 +13872,28 @@ static bool btbh_gpu_scene_lean_fx(bool flag) {
     return recognised == 1 ? true : (recognised == 2 ? false : flag);
 }
 
+/* RFC 0032 (0.36.0): whether a lean frame's lit batches draw with the lean file's _lamps twin: the post's
+   BTBH_GPU_SCENE_POST_LEAN_LAMPS, after the debug switch BTBH_GPU_SCENE_LEAN_LAMPS, read as BTBH_GPU_SCENE_LEAN is
+   ("1" as with the bit, "0" as without it, another value ignored), once a present, render into a target or prewarm, as
+   it prepares its frame. A frame without the lean tier draws the full shaders, which keep their lamps, whatever it
+   says. */
+static bool btbh_gpu_scene_lean_lamps(bool flag) {
+    const char *value = NULL;
+    size_t length = 0u;
+    const int recognised = btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_LEAN_LAMPS", &value, &length);
+    return recognised == 1 ? true : (recognised == 2 ? false : flag);
+}
+
+/* RFC 0032 (0.36.0, phase 1b): whether a lean frame with the sun's shadow off and the spot's on into more colour
+   targets than one draws with production_model_lean_spot_targets.frag (true), or as before 0.36.0 with
+   production_model_lean_unshadowed.frag, without the spot's shadow, saying so once a process (false: the debug switch
+   BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0, read as above; "1", unset or another value: true). */
+static bool btbh_gpu_scene_lean_spot_targets(void) {
+    const char *value = NULL;
+    size_t length = 0u;
+    return btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_LEAN_SPOT_TARGETS", &value, &length) != 2;
+}
+
 /* RFC 0022: whether a post's BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS is refused: with the radiance cascades on
    (radiance_cascades.tier not BTBH_GPU_SCENE_RC_OFF; the lean files have no cascades variant), unless
    BTBH_GPU_SCENE_LEAN=0 draws the frame as without the flag. False, with the report set (BTBH_GPU_INVALID_ARGUMENT),
@@ -13901,12 +14013,15 @@ static bool btbh_gpu_scene_lean_detail_refused(
    production_model_lean_unshadowed.frag. A frame with the sun's off and the spot's share on into more colour targets
    draws its lit batches without the spot's shadow (_lean_spot writes one target; a six-target twin would be a fourth
    file): decided by Be The Bullet Hell v2 (RFC 0022, decision 19: degrade, don't refuse), and said on stdout once a
-   process, naming the frame (`frame`) and what binds the targets (`targets`, `target_count` of them). */
+   process, naming the frame (`frame`) and what binds the targets (`targets`, `target_count` of them). Since 0.36.0
+   (RFC 0032, phase 1b) that frame draws with that fourth file, production_model_lean_spot_targets.frag, which writes
+   every target (`spot_targets`: true unless BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 brings the fall and its line back). */
 uint8_t btbh_gpu_scene_lean_set(
     const uint32_t shadow_enabled[3],
     bool spot_is_omni,
     bool spot_share,
     bool one_target,
+    bool spot_targets,
     const char *frame,
     uint32_t target_count,
     const char *targets
@@ -13919,6 +14034,9 @@ uint8_t btbh_gpu_scene_lean_set(
     }
     if (one_target) {
         return (uint8_t)BTBH_GPU_SCENE_LEAN_SPOT;
+    }
+    if (spot_targets) {
+        return (uint8_t)BTBH_GPU_SCENE_LEAN_SPOT_TARGETS;
     }
     static SDL_AtomicInt said;
     if (SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
@@ -14568,10 +14686,15 @@ static bool btbh_gpu_scene_prepare_frame(
             lighting->spot_shadow_is_omni != 0u,
             spot_share,
             !auxiliary_geometry_outputs && !temporal_active,
+            btbh_gpu_scene_lean_spot_targets(),
             frame,
             temporal_active ? 6u : 5u,
             targets
         );
+        /* RFC 0032 (0.36.0): BTBH_GPU_SCENE_POST_LEAN_LAMPS (after BTBH_GPU_SCENE_LEAN_LAMPS): the file's _lamps twin. */
+        if (btbh_gpu_scene_lean_lamps((post->flags & BTBH_GPU_SCENE_POST_LEAN_LAMPS) != 0u)) {
+            setup->lean_set = (uint8_t)(setup->lean_set | BTBH_GPU_SCENE_LEAN_LAMPS);
+        }
         setup->refraction_active = false;
     }
     /* RFC 0026 (0.28.0): the FX cards' lean cut, after BTBH_GPU_SCENE_LEAN_FX; on a frame without an FX card it picks
@@ -19284,6 +19407,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        the frame is committed, below.) */
     if (output_width != 0u) {
         btbh_gpu_cost_note_lean_tier(false, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+        btbh_gpu_cost_note_lean_lamps(false, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
+            (setup.lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u);
         btbh_gpu_cost_note_fx_lean(false, setup.fx_lean_drawn);
     }
     setup.volume_view_count = view_count;
@@ -21973,10 +22098,12 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     /* RFC 0022: a lean frame's lit batch binds the lean files' list: the first five, the lean set's
                        shadow map through the comparison sampler (the sun's, a test's zero map in its place as above, or
                        the spot's own; none unshadowed), the dig mask, and since 0.25.0 the baked surface detail; none
-                       of the world detail's or the table's, and no cover. */
+                       of the world detail's or the table's, and no cover. (RFC 0032: the spot targets' file binds as
+                       the spot's, a _lamps twin as the file it twins.) */
                     const bool batch_lean = setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF && !batch_fast_unlit;
-                    if (batch_lean && setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_UNSHADOWED) {
-                        samplers[5].texture = setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_SUN
+                    const uint32_t lean_shadow_set = btbh_gpu_scene_lean_shadow_set(setup.lean_set);
+                    if (batch_lean && lean_shadow_set != BTBH_GPU_SCENE_LEAN_UNSHADOWED) {
+                        samplers[5].texture = lean_shadow_set == BTBH_GPU_SCENE_LEAN_SUN
                             ? (compare_test_texture != NULL ? compare_test_texture : view_frame->sun_map)
                             : view_frame->spot_map;
                         samplers[5].sampler = runtime->directional_shadow_compare_sampler;
@@ -23466,6 +23593,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     /* (RFC 0022: the window's frame line says tier=lean only for a frame committed here.) */
     if (output_width == 0u) {
         btbh_gpu_cost_note_lean_tier(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
+        btbh_gpu_cost_note_lean_lamps(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
+            (setup.lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u);
         btbh_gpu_cost_note_fx_lean(true, setup.fx_lean_drawn);
     }
     /* The queued uploads this scene copied are done with (a scene for the window waits for the canvas; one for a
@@ -25058,9 +25187,11 @@ typedef struct BTBHGPUSceneAsideSwap {
     SDL_GPUDevice *window_cost_split_device;
     bool window_cost_pass_frame;
     int window_cost_current_step;
-    /* (RFC 0022: the window frame's tier=lean, kept across the render; RFC 0026: its fx=lean.) */
+    /* (RFC 0022: the window frame's tier=lean, kept across the render; RFC 0026: its fx=lean; RFC 0032: its
+       lamps=lean.) */
     bool window_cost_lean_frame;
     bool window_cost_fx_lean_frame;
+    bool window_cost_lamps_lean_frame;
 } BTBHGPUSceneAsideSwap;
 
 /* The runtime in `slot` in place of the window's own (btbh_gpu_window_scene_render_to_target and its prewarm: the
@@ -25081,6 +25212,7 @@ static void btbh_gpu_scene_enter_aside(
     swap->window_cost_current_step = btbh_gpu_cost_current_step;
     swap->window_cost_lean_frame = btbh_gpu_cost_lean_frame;
     swap->window_cost_fx_lean_frame = btbh_gpu_cost_fx_lean_frame;
+    swap->window_cost_lamps_lean_frame = btbh_gpu_cost_lamps_lean_frame;
     btbh_gpu_cost_abandon_frame();
     window->scene_runtime = *slot;
 }
@@ -25096,6 +25228,7 @@ static void btbh_gpu_scene_leave_aside(BTBHGPUWindow *window, const BTBHGPUScene
     btbh_gpu_cost_current_step = swap->window_cost_current_step;
     btbh_gpu_cost_lean_frame = swap->window_cost_lean_frame;
     btbh_gpu_cost_fx_lean_frame = swap->window_cost_fx_lean_frame;
+    btbh_gpu_cost_lamps_lean_frame = swap->window_cost_lamps_lean_frame;
 }
 
 /* Where the runtime a render into a target uses lives (since 0.15.0): render_to_target's, for no view or view_id 0;
@@ -25990,12 +26123,15 @@ BTBHGPUTexture *btbh_gpu_window_capture_pending_scene_texture(
            frame made from a lean present says tier=lean.) */
         const bool lean_frame = btbh_gpu_cost_lean_frame;
         const bool fx_lean_frame = btbh_gpu_cost_fx_lean_frame;
+        const bool lamps_lean_frame = btbh_gpu_cost_lamps_lean_frame;
         btbh_gpu_cost_abandon_frame();
         btbh_gpu_cost_lean_frame = lean_frame;
         btbh_gpu_cost_fx_lean_frame = fx_lean_frame;
+        btbh_gpu_cost_lamps_lean_frame = lamps_lean_frame;
         if (!SDL_SubmitGPUCommandBuffer(scene_command)) {
             btbh_gpu_cost_lean_frame = false;
             btbh_gpu_cost_fx_lean_frame = false;
+            btbh_gpu_cost_lamps_lean_frame = false;
             window->pending_scene_ready = false;
             btbh_gpu_window_scene_submission_finished(
                 window,
@@ -26961,17 +27097,21 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->prepass_pipelines->opaque) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
-        if (window->scene_runtime->lean_pipelines != NULL) {
-            /* RFC 0022: the lean files'. */
+        for (uint32_t block = 0u; block < 2u; ++block) {
+            /* RFC 0022: the lean files' (RFC 0032: and their _lamps twins'). */
+            BTBHGPUSceneLeanPipelines *lean = window->scene_runtime->lean_pipelines[block];
+            if (lean == NULL) {
+                continue;
+            }
             btbh_gpu_scene_release_pipeline_array(
                 device,
-                &window->scene_runtime->lean_pipelines->sets[0][0][0][0][0][0][0][0][0],
-                sizeof(window->scene_runtime->lean_pipelines->sets) / sizeof(SDL_GPUGraphicsPipeline *)
+                &lean->sets[0][0][0][0][0][0][0][0][0],
+                sizeof(lean->sets) / sizeof(SDL_GPUGraphicsPipeline *)
             );
             btbh_gpu_scene_release_pipeline_array(
                 device,
-                &window->scene_runtime->lean_pipelines->prepassed[0][0][0][0],
-                sizeof(window->scene_runtime->lean_pipelines->prepassed) / sizeof(SDL_GPUGraphicsPipeline *)
+                &lean->prepassed[0][0][0][0],
+                sizeof(lean->prepassed) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
         if (window->scene_runtime->height_fade_pipelines != NULL) {
@@ -26988,8 +27128,10 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     window->scene_runtime->prepass_pipelines = NULL;
     free(window->scene_runtime->height_fade_pipelines);
     window->scene_runtime->height_fade_pipelines = NULL;
-    free(window->scene_runtime->lean_pipelines);
-    window->scene_runtime->lean_pipelines = NULL;
+    for (uint32_t block = 0u; block < 2u; ++block) {
+        free(window->scene_runtime->lean_pipelines[block]);
+        window->scene_runtime->lean_pipelines[block] = NULL;
+    }
     free(window->scene_runtime->lift_pipelines);
     window->scene_runtime->lift_pipelines = NULL;
     free(window->scene_runtime->cover_pipelines);

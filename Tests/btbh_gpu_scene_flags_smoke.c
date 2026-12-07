@@ -3195,7 +3195,36 @@ static void check_refusals(SmokeWindow *smoke) {
     free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
 #endif
     build_scene(smoke, &options, &scene);
-#if defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)
+#if defined(BTBH_GPU_SCENE_HAS_LEAN_LAMPS)
+    /* (Bit 3 is RFC 0018's distortion since 0.18.0: taken, a render into a target drawing none; bit 4 RFC 0021's
+       half-resolution reflections since 0.20.0, taken; bit 5 RFC 0022's lean scene shaders since 0.24.0, which
+       btbh_gpu_scene_lean_smoke takes (no identity smoke sets it); bit 6 RFC 0026's FX cards' lean cut since 0.28.0,
+       taken by the present and the prewarm on this scene without an FX card (btbh_gpu_scene_fx_card_smoke shows it
+       draws the same); bit 7 RFC 0032's lean lamps since 0.36.0, taken, a full frame drawing as without it
+       (btbh_gpu_scene_mid_tier_smoke shows it to the byte). Every bit of flags is known: the refusal below takes
+       another field, mirror_horizontal 2.) */
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_DISTORTION;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    assert(report.distortion_sources_drawn == 0u);
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_SSR_HALF_RESOLUTION;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_LEAN_FX_CARDS;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    scene.post.flags = (uint8_t)BTBH_GPU_SCENE_POST_LEAN_LAMPS;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+    {
+        BTBHGPUSceneReport lamps_prewarm_report;
+        assert(btbh_gpu_window_scene_prewarm(
+            smoke->window,
+            shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+            shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+            shader_paths[8], shader_paths[9], shader_paths[10],
+            SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE, &scene.lighting, &scene.post, scene.batches, scene.count,
+            &lamps_prewarm_report) == BTBH_GPU_OK);
+    }
+    scene.post.flags = 0u;
+    scene.post.mirror_horizontal = 2u;
+#elif defined(BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS)
     /* (Bit 3 is RFC 0018's distortion since 0.18.0: taken, a render into a target drawing none; bit 4 RFC 0021's
        half-resolution reflections since 0.20.0, taken; bit 5 RFC 0022's lean scene shaders since 0.24.0, which
        btbh_gpu_scene_lean_smoke takes (no identity smoke sets it); bit 6 RFC 0026's FX cards' lean cut since 0.28.0,
@@ -3258,6 +3287,9 @@ static void check_refusals(SmokeWindow *smoke) {
         shader_paths[8], shader_paths[9], shader_paths[10],
         SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE, &scene.lighting, &scene.post, scene.batches, scene.count,
         &prewarm_report) == BTBH_GPU_INVALID_ARGUMENT);
+#if defined(BTBH_GPU_SCENE_HAS_LEAN_LAMPS)
+    scene.post.mirror_horizontal = 0u;
+#endif
     /* Both known flags together are taken. */
     scene.post.flags = (uint8_t)(BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO |
         BTBH_GPU_SCENE_POST_SSR_SURFACE_REFLECTIVITY);

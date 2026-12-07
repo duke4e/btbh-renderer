@@ -35,17 +35,36 @@
 // bump, lit windows or lens glow.
 // BTBH_LEAN_SPOT_ONLY (production_model_lean_spot.frag, option (f)): the sun's lookup compiled out; the spot's own map
 // through the comparison taps as the occluder share of the sun, without the reach gather; SV_Target0 alone.
+// RFC 0032 (since 0.36.0): BTBH_LEAN_COLOR_ONLY 0 with BTBH_LEAN_SPOT_ONLY (production_model_lean_spot_targets*.frag)
+// writes every target, as the other lean files do, for the frames that draw into more than the colour target (HBAO,
+// SSAO, the half-resolution SSR, FSR 3); BTBH_LEAN_LAMPS (the production_model_lean*_lamps.frag twins,
+// BTBH_GPU_SCENE_POST_LEAN_LAMPS) keeps the street lamps through the BRDF (evaluate_lamps, at most
+// BTBH_LEAN_MAX_LAMPS), the point lights on lit and unlit surfaces (evaluate_point_lights, at most
+// BTBH_LEAN_MAX_POINT_LIGHTS, eased as in the full shader) and the lamp lens glow (pattern 6), unshadowed; no bump,
+// ripples, lit windows or spot light.
 #ifndef BTBH_LEAN
 #define BTBH_LEAN 0
 #endif
 #ifndef BTBH_LEAN_SPOT_ONLY
 #define BTBH_LEAN_SPOT_ONLY 0
 #endif
+#ifndef BTBH_LEAN_COLOR_ONLY
+#define BTBH_LEAN_COLOR_ONLY BTBH_LEAN_SPOT_ONLY
+#endif
+#ifndef BTBH_LEAN_LAMPS
+#define BTBH_LEAN_LAMPS 0
+#endif
 #if BTBH_LEAN && ((BTBH_DIRECTIONAL_SHADOWS && BTBH_OMNI_SHADOWS) || BTBH_COVER || BTBH_RC_MATERIAL_OUTPUT)
 #error "BTBH_LEAN has no omni shadow, cover or radiance cascades variant (RFC 0022)"
 #endif
 #if BTBH_LEAN_SPOT_ONLY && !(BTBH_LEAN && BTBH_DIRECTIONAL_SHADOWS)
 #error "BTBH_LEAN_SPOT_ONLY is a BTBH_LEAN variant with the shadow block (RFC 0022)"
+#endif
+#if BTBH_LEAN_COLOR_ONLY && !BTBH_LEAN_SPOT_ONLY
+#error "BTBH_LEAN_COLOR_ONLY is a BTBH_LEAN_SPOT_ONLY variant (RFC 0032)"
+#endif
+#if BTBH_LEAN_LAMPS && !BTBH_LEAN
+#error "BTBH_LEAN_LAMPS is a BTBH_LEAN variant (RFC 0032)"
 #endif
 // RFC 0028 (since 0.31.0, BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): the dithered height fade, in the fifteen _fade
 // files only (BTBH_HEIGHT_FADE 1), which a faded batch the depth prepass doesn't draw draws with: one more term in the
@@ -62,6 +81,9 @@
 
 // BTBH_GPU_SCENE_MAX_LAMPS
 #define BTBH_MAX_LAMPS 40
+// RFC 0032: BTBH_GPU_SCENE_LEAN_MAX_LAMPS and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS, the lamp twins' caps.
+#define BTBH_LEAN_MAX_LAMPS 16
+#define BTBH_LEAN_MAX_POINT_LIGHTS 16
 
 #include "production_surface.hlsli"
 #include "production_temporal.hlsli"
@@ -89,8 +111,9 @@ SamplerState brdf_lut_sampler : register(s4, space2);
 #if BTBH_LEAN
 // RFC 0022: the lean tier's resources, only those it reads, renumbered from 0 (8 samplers, 7 unshadowed): after the
 // first five, production_model_lean.frag's sun map through the comparison sampler (the sun's PCF taps) or
-// production_model_lean_spot.frag's spot map through it (the spot's own taps), then the dig mask, then (since 0.25.0)
-// the renderer's baked surface detail (three layers: btbh_lean_surface_detail).
+// production_model_lean_spot*.frag's spot map through it (the spot's own taps), then the dig mask, then (since 0.25.0)
+// the renderer's baked surface detail (three layers: btbh_lean_surface_detail). (RFC 0032: the _lamps twins and
+// production_model_lean_spot_targets*.frag bind the same as the file they twin.)
 #if BTBH_DIRECTIONAL_SHADOWS
 #if BTBH_LEAN_SPOT_ONLY
 Texture2D<float> spot_shadow_compare_texture : register(t5, space2);
@@ -924,9 +947,12 @@ float3 evaluate_directional_light(
 float3 evaluate_point_lights(float3 world_position, float3 normal)
 {
     float3 light = float3(0.0f, 0.0f, 0.0f);
-#if BTBH_LEAN
+#if BTBH_LEAN && !BTBH_LEAN_LAMPS
     // (RFC 0022: no point lights in the lean tier.)
     const uint count = 0u;
+#elif BTBH_LEAN
+    // (RFC 0032: the lamp twins' first BTBH_LEAN_MAX_POINT_LIGHTS.)
+    const uint count = min((uint)point_light_count.x, (uint)BTBH_LEAN_MAX_POINT_LIGHTS);
 #else
     const uint count = min((uint)point_light_count.x, 32u);
 #endif
@@ -1075,9 +1101,13 @@ float3 evaluate_lamps(
     float3 f0
 )
 {
-#if BTBH_LEAN
+#if BTBH_LEAN && !BTBH_LEAN_LAMPS
     // (RFC 0022: no street lamps in the lean tier.)
     const uint count = 0u;
+#elif BTBH_LEAN
+    // (RFC 0032: the lamp twins' first BTBH_LEAN_MAX_LAMPS, through the BRDF as below, unshadowed as in the full
+    // shader.)
+    const uint count = min((uint)(lamp_controls.x + 0.5f), (uint)BTBH_LEAN_MAX_LAMPS);
 #else
     const uint count = min((uint)(lamp_controls.x + 0.5f), (uint)BTBH_MAX_LAMPS);
 #endif
@@ -2989,6 +3019,14 @@ FragmentOutput shade_fragment(FragmentInput input)
     );
     float3 detail_gradient = float3(0.0f, 0.0f, 0.0f);
     btbh_lean_surface_detail(input.world_position, albedo_sample);
+#if BTBH_LEAN_LAMPS
+    // RFC 0032: the lamp twins keep the lamp lens's glow (pattern 6, BTBHGPUSceneLighting.window_glow), as
+    // apply_surface_detail adds it.
+    if ((uint)(detail_parameters.w + 0.5f) == 6u)
+    {
+        emission += albedo_sample.rgb * (surface_wetness.y * btbh_light_factor) * btbh_lamp_lens_gain;
+    }
+#endif
 #else
     if (world_detail_mode.x != 0u)
     {
@@ -3711,9 +3749,9 @@ FragmentOutput refract_fragment(FragmentInput input)
     return output;
 }
 
-#if BTBH_LEAN_SPOT_ONLY
+#if BTBH_LEAN_COLOR_ONLY
 // RFC 0022 (production_model_lean_spot.frag): the colour target alone; the renderer draws this file into pipelines with
-// one colour target only.
+// one colour target only (RFC 0032: production_model_lean_spot_targets.frag, BTBH_LEAN_COLOR_ONLY 0, into the others).
 struct LeanColorOutput
 {
     float4 color : SV_Target0;
@@ -3762,7 +3800,7 @@ FragmentOutput main(FragmentInput input)
             0.0f
         );
     }
-#if BTBH_LEAN_SPOT_ONLY
+#if BTBH_LEAN_COLOR_ONLY
     LeanColorOutput color_only;
     color_only.color = output.color;
     return color_only;

@@ -2544,10 +2544,15 @@ enum {
      *   views draw with: the call's, or a view's own in btbh_gpu_window_scene_present_views and its prewarm; a view
      *   whose own share is 0 draws none), and the frame's opaque pass into one colour target (no HBAO, SSAO, SSR or
      *   FSR 3, whose targets the opaque pass writes);
+     * - production_model_lean_spot_targets.frag (since 0.36.0, RFC 0032): as _lean_spot, the sun's shadow off and the
+     *   spot's share on, when the frame's opaque pass draws into more than one colour target (HBAO, SSAO, SSR or FSR
+     *   3): _lean_spot's cut, writing every target, so HBAO and SSAO run with the kaiju's shadow. Before 0.36.0 that
+     *   frame drew with _lean_unshadowed, without the spot's shadow, and said so on stdout once a process; the debug
+     *   switch BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0 (read as BTBH_GPU_SCENE_LEAN is; "1", unset or another value: the new
+     *   file) draws it so again, line included, to compare;
      * - production_model_lean_unshadowed.frag: every other frame. That includes a frame whose spot has no occluder
-     *   share (the lean files draw no spot light, so its map would darken nothing), and one with the sun's shadow off
-     *   and the spot's share on into more than one colour target: its lit batches draw without the spot's shadow
-     *   (_lean_spot writes one target), and a line on stdout says so, once a process.
+     *   share (the lean files draw no spot light, so its map would darken nothing).
+     * Each has a _lamps twin, which a frame with BTBH_GPU_SCENE_POST_LEAN_LAMPS draws with (since 0.36.0).
      * On v2's phone, an Adreno 650 (Qualcomm's driver 512.502.0), the diagnostic build of these cuts drew its Low
      * preset's main pass in 21 ms with _lean_spot, 22 with _lean_unshadowed and 35-36 with _lean, against 165 ms with
      * 0.23.0's shaders, and made a lean pipeline in 78-123 ms against 1.9-2.4 s.
@@ -2591,7 +2596,8 @@ enum {
      *   detail's bump, the rain's ripples, the glass's lit windows and the lamp lens's glow at night, cloud shadows,
      *   the cover (a covered batch draws uncovered), the other surfaces (WATER, PIXEL_WATER, GLINTS, GLITTER and
      *   GLITTER_STATIC as SURFACE_NONE, each with its own material), the street lamps and point lights (and the dark
-     *   scene's spot term on unlit surfaces), the spot light, the fill's, the omni and the particles' shadows on
+     *   scene's spot term on unlit surfaces; since 0.36.0 BTBH_GPU_SCENE_POST_LEAN_LAMPS draws the lamps, the point
+     *   lights and the lens's glow), the spot light, the fill's, the omni and the particles' shadows on
      *   surfaces, and the sky's sharp reflection. _lean draws no spot shadow (with the sun's shadow on, a caster casts
      *   into the sun's map). A REFRACT batch isn't drawn, and the refraction copy isn't made.
      * - Unlit transparent batches (production_model_unlit.frag), lit particles and the volumes draw as before.
@@ -2637,7 +2643,33 @@ enum {
      * BTBH_GPU_SCENE_LEAN_FX ("1" as with the bit, "0" as without; read with SDL_getenv by each present, render into a
      * target and prewarm; trailing spaces, tabs, CRs and LFs ignored; another value is ignored) overrides it. A
      * renderer before 0.28.0 refuses the bit (an unknown bit). */
-    BTBH_GPU_SCENE_POST_LEAN_FX_CARDS = 1u << 6
+    BTBH_GPU_SCENE_POST_LEAN_FX_CARDS = 1u << 6,
+    /* The lean files' lamp twins (RFC 0032, since 0.36.0, asked for by Be The Bullet Hell v2 for its phone's Medium
+     * preset): with BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS, every batch the frame draws with a lean file draws with
+     * its _lamps twin (production_model_lean_lamps.frag, _lean_spot_lamps, _lean_unshadowed_lamps,
+     * _lean_spot_targets_lamps and their _fade twins): the same cut plus the full shaders' street lamps (through the
+     * sun's BRDF, the normal map's normal and the wetness's roughness: pools on dry ground, glints on wet) and point
+     * lights (on lit and unlit surfaces, eased under point_light_ceiling), with the full shaders' own functions, and
+     * the lamp lens's glow at night (the surface detail's pattern 6, by window_glow), all unshadowed, as in the full
+     * shaders. Not the full shaders' bump, ripples, lit windows, dark scene's spot term or spot light.
+     * - Capped: the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS point lights of
+     *   the lighting (each view's, or the call's). More aren't refused: the rest aren't drawn, and a line on stdout
+     *   says so, once a process. The lighting's own limits stand (more than BTBH_GPU_SCENE_MAX_LAMPS lamps is refused).
+     * - The bit picks the twins, not the lamp count: a frame with it and no lamp or point light draws with them (their
+     *   loops run on the frame's counts, so none), so the files never flip with dusk or a flash; prewarm with the bit
+     *   the frames will have (a lean prewarm with it makes the twins' pipelines; one without it the plain files'). The
+     *   twins' pipelines are made by the first frame or prewarm with the bit, so a host that never sets it holds none.
+     * - Without BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS (or with BTBH_GPU_SCENE_LEAN=0) the bit does nothing: the full
+     *   shaders draw their lamps anyway; it isn't refused, so a host may keep it set while it switches tiers. With the
+     *   radiance cascades it is refused only as the lean tier is.
+     * - Needs the _lamps twins beside the present's fragment shader (this release's): a frame with the bit without its
+     *   twin fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a prewarm.
+     * - The cost log's line for a frame drawn with the twins says lamps=lean right after tier=lean.
+     * - The debug switch BTBH_GPU_SCENE_LEAN_LAMPS ("1" as with the bit, "0" as without; read with SDL_getenv by each
+     *   present, render into a target and prewarm; trailing spaces, tabs, CRs and LFs ignored; another value is
+     *   ignored) overrides it.
+     * The last bit of flags. A renderer before 0.36.0 refuses the bit (an unknown bit). */
+    BTBH_GPU_SCENE_POST_LEAN_LAMPS = 1u << 7
 };
 
 /* Defined when BTBHGPUScenePost.flags and BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO exist (since 0.9.0). */
@@ -2655,6 +2687,15 @@ enum {
 #define BTBH_GPU_SCENE_HAS_LEAN_SCENE_SHADERS 1
 /* Defined when BTBH_GPU_SCENE_POST_LEAN_FX_CARDS exists (RFC 0026, since 0.28.0). */
 #define BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS 1
+/* Defined when BTBH_GPU_SCENE_POST_LEAN_LAMPS exists (RFC 0032, since 0.36.0). */
+#define BTBH_GPU_SCENE_HAS_LEAN_LAMPS 1
+/* The street lamps and point lights the lean files' lamp twins draw: the first of the lighting's (RFC 0032, since
+   0.36.0). */
+#define BTBH_GPU_SCENE_LEAN_MAX_LAMPS 16u
+#define BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS 16u
+/* Defined when a lean frame with the sun's shadow off and the spot's share on draws the spot's shadow into more than
+   one colour target, production_model_lean_spot_targets.frag (RFC 0032 phase 1b, since 0.36.0). */
+#define BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS 1
 
 /* BTBHGPUScenePost.prewarm_flags (since 0.21.0): options of the prewarm calls, which presents ignore. */
 enum {

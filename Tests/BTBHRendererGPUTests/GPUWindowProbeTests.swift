@@ -67,6 +67,21 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertEqual(BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL, 1)
     }
 
+    /// RFC 0032 (0.36.0): the phone mid tier's constants as Swift imports them (the Swift layer has no lean API): the
+    /// lamps' post bit, the last of BTBHGPUScenePost.flags' byte, its caps, and the two macros.
+    func testLeanMidTierConstantsAsImported() {
+        XCTAssertEqual(Int(BTBH_GPU_SCENE_POST_LEAN_LAMPS), 128)
+        XCTAssertEqual(UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_POST_LEAN_LAMPS), 0x80)
+        XCTAssertEqual(Int(BTBH_GPU_SCENE_POST_LEAN_LAMPS) & Int(BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS), 0)
+        XCTAssertEqual(Int(BTBH_GPU_SCENE_POST_LEAN_LAMPS) & Int(BTBH_GPU_SCENE_POST_LEAN_FX_CARDS), 0)
+        XCTAssertEqual(Int(BTBH_GPU_SCENE_LEAN_MAX_LAMPS), 16)
+        XCTAssertEqual(Int(BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS), 16)
+        XCTAssertLessThanOrEqual(Int(BTBH_GPU_SCENE_LEAN_MAX_LAMPS), Int(BTBH_GPU_SCENE_MAX_LAMPS))
+        XCTAssertLessThanOrEqual(Int(BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS), Int(BTBH_GPU_SCENE_POINT_LIGHTS))
+        XCTAssertEqual(BTBH_GPU_SCENE_HAS_LEAN_LAMPS, 1)
+        XCTAssertEqual(BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS, 1)
+    }
+
     /// RFC 0028 phase 2 (0.35.0): a window takes either pattern; a value other than 0 and 1, a NULL window and a shut
     /// down probe are refused with a message.
     func testHeightFadePatternIsSetAndUnknownValuesAreRefused() throws {
