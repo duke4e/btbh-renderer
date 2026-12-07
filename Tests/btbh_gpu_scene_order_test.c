@@ -392,6 +392,9 @@ _Static_assert(BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE == 0 && BTBH_GPU_SCENE_
 #if !defined(BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL)
 #error "BTBH_GPU_SCENE_HAS_HEIGHT_FADE_TEMPORAL is defined with the call (0.35.0)"
 #endif
+#if !defined(BTBH_GPU_HAS_MODEL_PREPARE)
+#error "BTBH_GPU_HAS_MODEL_PREPARE is defined with btbh_gpu_model_prepare and its create (0.37.0)"
+#endif
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.31.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&

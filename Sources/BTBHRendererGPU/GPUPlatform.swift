@@ -707,6 +707,14 @@ public final class GPUPlatform: GamePlatform {
         return try window.loadModel(path: path, flags: flags)
     }
 
+    /// A prepared model made the window's (since 0.37.0, `GPUWindowProbe.createModel(_:)`).
+    func createModel(_ prepared: GPUModelPrepared) throws -> GPUModelProbeResource {
+        guard let window else {
+            throw GPUPlatformError.windowNotOpen
+        }
+        return try window.createModel(prepared)
+    }
+
     func destroyModel(_ model: OpaquePointer) {
         GPUWindowProbe.destroyModel(model)
     }

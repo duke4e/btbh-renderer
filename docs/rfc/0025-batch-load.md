@@ -1,7 +1,8 @@
 # RFC 0025: A model prepared on any thread (phase 1); a batch load: many models, their animation libraries and texture files in one call, decoded ahead on workers (phase 2)
 
 - **Status:** Draft (2026-12-02). **Phase 1**, one model on two threads (`btbh_gpu_model_prepare`,
-  `btbh_gpu_window_model_create_prepared`), designed 2026-12-07 for 0.37.0 after v2's n131 request; not built.
+  `btbh_gpu_window_model_create_prepared`), designed 2026-12-07 for 0.37.0 after v2's n131 request and built the same
+  day on `feature/0.37.0-model-prepare` (phase 1's "As built").
   **Phase 2**, the batch, comes after v2's start run (the phone's `BTBH_GPU_LOAD_TIMES` lines after 0.27.0: "Phone"
   under phase 2's Implementation) and builds on phase 1. Nothing of phase 2 is built: Round 11 measured the idea with a
   test-only entry point (`btbh_gpu_window_models_load_batch_test` on `diag/start-bodies-round11`, `fcf50220`); 0.27.0
@@ -385,6 +386,38 @@ prepares on a new thread and compares.
    call (Cost: bear about 6-7 ms on the desktop)?
 3. The load log's new line for prepares: do v2's scripts accept a line they don't know?
 4. Should a host be able to tell prepare which images its window's cache holds, so it doesn't decode them? Not now.
+
+### As built (0.37.0, `feature/0.37.0-model-prepare`)
+
+Built as proposed: the four calls, the opaque type, `BTBH_GPU_HAS_MODEL_PREPARE` and the Swift layer's
+`GPUModelPrepared` with `createModel(_:)`. The header lists the seven differences from `load_ex` (Identity's 2-8, the
+device thread's time aside); the coordinator accepted the two failure cases (3 and 5 above) as stated. Where the build
+differs from the text above, or settles what it left open:
+
+- **The decode set:** `btbh_gpu_decode_set_keep` hands a done job's pixels to the preparing thread and takes them off
+  the set's held bytes; a source not queued (no set, or no memory for its job) is decoded on the preparing thread
+  (`btbh_gpu_decode_here`, a job of its own without the pool). Their sums are the load log's as a load's.
+- **Refusals:** the prepare's messages are "Model path is NULL", "Model bytes are NULL" and "Model byte count is 0";
+  the create's "Window is NULL", "Prepared model is NULL", "Prepared model was already created", "Window is not
+  claimed" and "Window's device is shut down", each with `BTBH_GPU_INVALID_ARGUMENT` and nothing made.
+- **The load log:** a frame with only prepares prints only the prepares' line; one with only device calls only the
+  device thread's lines, as before.
+- **The smoke** runs every fixture and smoke model listed above but `root-after-children-skin`, which has no
+  instantiated mesh: both paths refuse it with the same message (a prepare failure). It adds the corrupt embedded image
+  first of several, ORMs of two images, a 16-image model through the last device's shutdown, and a model whose slot the
+  share cache gives on one window and not on another.
+- **`load_ex`'s identity** was checked against the base build itself, not only through its own smokes: a dump of
+  `load_ex`'s every result over 62 calls, linked against this build's library and against it with `a12d287d7`'s
+  `btbh_gpu_model.c` and `btbh_gpu_texture.c`, is the same line for line (2,142 lines; the CHANGELOG's Identity).
+- **Cost, measured** (v2's twelve kaiju GLBs on the desktop, the CHANGELOG's Cost): with
+  `IGNORE_MATERIAL_TEXTURES` the create took 0.31-2.30 ms against `load_ex`'s 10.4-34.5 ms (2.6-6.7 %), with textures
+  4.1-16.9 ms against 29.8-105.0 ms (13.6-21.6 %). This PC ran the calls at about twice v2's times, so beast01's create
+  is about 1.3 ms of v2's 18.7 ms: the design's estimate (the 0.8 ms upload and the model's allocation). The prepare
+  from bytes took 7.2-25.3 ms on its thread. A create, like `load_ex`, that needs new device memory (a new 64 MiB
+  geometry block, textures when the GPU hasn't freed the last ones yet) pays the driver's allocation.
+- **Open questions:** 1 is settled (v2 welcomed `_prepare_memory`; the CHANGELOG's ADOPT prepares from its worker's
+  bytes); 3 rests on v2's confirmation that the design fits (the device thread's lines keep their words); 2 and 4 stay
+  open, v2's and later's.
 
 ## Phase 2: the batch load (after v2's start run)
 

@@ -805,6 +805,75 @@ bool btbh_gpu_model_compose_orm_rgba8(
     return true;
 }
 
+/* (Since 0.37.0 shared by load_ex's material loop and the prepare) A texture view's image source as the loop finds it
+   before it reads or decodes anything: none (no texture), a refusal (the loop's message), an external image (its path
+   resolved against the model's: owned) or an embedded one (its bytes in cgltf's buffers). `orm`: an ORM source's
+   (btbh_gpu_model_decode_texture's messages), else a single texture's (btbh_gpu_model_load_texture's). */
+typedef enum BTBHGPUModelSourceKind {
+    BTBH_GPU_MODEL_SOURCE_NONE = 0,
+    BTBH_GPU_MODEL_SOURCE_REFUSED,
+    BTBH_GPU_MODEL_SOURCE_EXTERNAL,
+    BTBH_GPU_MODEL_SOURCE_EMBEDDED
+} BTBHGPUModelSourceKind;
+
+typedef struct BTBHGPUModelSource {
+    BTBHGPUModelSourceKind kind;
+    const char *message;         /* a refusal's (a string literal) */
+    char *path;                  /* an external image's, resolved (owned) */
+    const uint8_t *bytes;        /* an embedded image's */
+    size_t size;
+} BTBHGPUModelSource;
+
+static void btbh_gpu_model_texture_source(
+    const cgltf_texture_view *view,
+    const char *model_path,
+    bool orm,
+    BTBHGPUModelSource *source
+) {
+    memset(source, 0, sizeof(*source));
+    if (view == NULL || view->texture == NULL) {
+        return;
+    }
+    const cgltf_image *image = view->texture->image;
+    source->kind = BTBH_GPU_MODEL_SOURCE_REFUSED;
+    if (image == NULL) {
+        source->message = "glTF texture does not reference an image";
+        return;
+    }
+    if (image->buffer_view != NULL) {
+        const cgltf_buffer_view *buffer_view = image->buffer_view;
+        const bool in_range =
+            buffer_view->buffer != NULL &&
+            buffer_view->buffer->data != NULL &&
+            buffer_view->offset <= buffer_view->buffer->size &&
+            buffer_view->size <= buffer_view->buffer->size - buffer_view->offset;
+        const bool sized =
+            buffer_view->size > 0u &&
+            buffer_view->size <= (cgltf_size)INT_MAX;
+        if (!in_range || (orm && !sized)) {
+            source->message = "glTF embedded texture buffer view is invalid";
+            return;
+        }
+        if (!sized) {
+            source->message = "glTF embedded texture buffer view size is invalid";
+            return;
+        }
+        source->kind = BTBH_GPU_MODEL_SOURCE_EMBEDDED;
+        source->bytes = (const uint8_t *)buffer_view->buffer->data + buffer_view->offset;
+        source->size = (size_t)buffer_view->size;
+        return;
+    }
+    source->path = btbh_gpu_model_resolve_texture_path(model_path, image->uri);
+    if (source->path == NULL) {
+        source->message =
+            image->uri != NULL && strncmp(image->uri, "data:", 5u) == 0
+                ? "GPU glTF import does not support data-URI textures"
+                : "Could not resolve external glTF texture path";
+        return;
+    }
+    source->kind = BTBH_GPU_MODEL_SOURCE_EXTERNAL;
+}
+
 /* (Since 0.27.0) An ORM source's decode job: its pixels (the set's, read only, given back after the composition), or
    the messages the inline read and decode below give for the same failure. */
 static bool btbh_gpu_model_decode_texture_job(
@@ -850,41 +919,22 @@ static bool btbh_gpu_model_decode_texture(
     *width = 0u;
     *height = 0u;
     *job = NULL;
-    if (view == NULL || view->texture == NULL) {
+    /* (Since 0.37.0 its source and refusals: btbh_gpu_model_texture_source.) */
+    BTBHGPUModelSource source;
+    btbh_gpu_model_texture_source(view, model_path, true, &source);
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_NONE) {
         return true;
     }
-    const cgltf_image *image = view->texture->image;
-    if (image == NULL) {
-        btbh_gpu_model_error(
-            model_report,
-            "glTF texture does not reference an image"
-        );
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_REFUSED) {
+        btbh_gpu_model_error(model_report, source.message);
         return false;
     }
     const uint8_t *encoded = NULL;
     size_t encoded_size = 0u;
     void *external_bytes = NULL;
-    if (image->buffer_view != NULL) {
-        const cgltf_buffer_view *buffer_view = image->buffer_view;
-        if (
-            buffer_view->buffer == NULL ||
-            buffer_view->buffer->data == NULL ||
-            buffer_view->offset > buffer_view->buffer->size ||
-            buffer_view->size >
-                buffer_view->buffer->size - buffer_view->offset ||
-            buffer_view->size == 0u ||
-            buffer_view->size > (cgltf_size)INT_MAX
-        ) {
-            btbh_gpu_model_error(
-                model_report,
-                "glTF embedded texture buffer view is invalid"
-            );
-            return false;
-        }
-        encoded =
-            (const uint8_t *)buffer_view->buffer->data +
-            buffer_view->offset;
-        encoded_size = (size_t)buffer_view->size;
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_EMBEDDED) {
+        encoded = source.bytes;
+        encoded_size = source.size;
         /* (Since 0.27.0 decoded on a worker when the load queued it.) */
         const BTBHGPUDecodeResult *taken = btbh_gpu_decode_set_take_memory(decode_set, encoded, encoded_size);
         if (taken != NULL) {
@@ -893,20 +943,7 @@ static bool btbh_gpu_model_decode_texture(
         }
         btbh_gpu_load_decoded_source(NULL, encoded_size);
     } else {
-        char *texture_path = btbh_gpu_model_resolve_texture_path(
-            model_path,
-            image->uri
-        );
-        if (texture_path == NULL) {
-            btbh_gpu_model_error(
-                model_report,
-                image->uri != NULL &&
-                        strncmp(image->uri, "data:", 5u) == 0
-                    ? "GPU glTF import does not support data-URI textures"
-                    : "Could not resolve external glTF texture path"
-            );
-            return false;
-        }
+        char *texture_path = source.path;
         /* (Since 0.27.0 read and decoded on a worker when the load queued it.) */
         const BTBHGPUDecodeResult *taken = btbh_gpu_decode_set_take_file(decode_set, texture_path);
         if (taken != NULL) {
@@ -1173,32 +1210,18 @@ static bool btbh_gpu_model_load_texture(
     BTBHGPUModelReport *model_report
 ) {
     *texture = NULL;
-    if (view == NULL || view->texture == NULL) {
+    /* (Since 0.37.0 its source and refusals: btbh_gpu_model_texture_source.) */
+    BTBHGPUModelSource source;
+    btbh_gpu_model_texture_source(view, model_path, false, &source);
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_NONE) {
         return true;
     }
-    if (view->texture->image == NULL) {
-        btbh_gpu_model_error(
-            model_report,
-            "glTF texture does not reference an image"
-        );
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_REFUSED) {
+        btbh_gpu_model_error(model_report, source.message);
         return false;
     }
-    const cgltf_image *image = view->texture->image;
-    if (image->buffer_view == NULL) {
-        char *texture_path = btbh_gpu_model_resolve_texture_path(
-            model_path,
-            image->uri
-        );
-        if (texture_path == NULL) {
-            btbh_gpu_model_error(
-                model_report,
-                image->uri != NULL &&
-                        strncmp(image->uri, "data:", 5u) == 0
-                    ? "GPU glTF import does not support data-URI textures"
-                    : "Could not resolve external glTF texture path"
-            );
-            return false;
-        }
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_EXTERNAL) {
+        char *texture_path = source.path;
         /* Shared by its normalised path and format: an sRGB albedo or emission texture never
            shares with a linear normal one of the same image. */
         char *share_key = share
@@ -1273,38 +1296,11 @@ static bool btbh_gpu_model_load_texture(
         );
         return false;
     }
-    const cgltf_buffer_view *buffer_view =
-        image->buffer_view;
-    if (
-        buffer_view->buffer == NULL ||
-        buffer_view->buffer->data == NULL ||
-        buffer_view->offset > buffer_view->buffer->size ||
-        buffer_view->size >
-            buffer_view->buffer->size - buffer_view->offset
-    ) {
-        btbh_gpu_model_error(
-            model_report,
-            "glTF embedded texture buffer view is invalid"
-        );
-        return false;
-    }
-    const uint8_t *encoded =
-        (const uint8_t *)buffer_view->buffer->data +
-        buffer_view->offset;
-    if (
-        buffer_view->size == 0u ||
-        buffer_view->size > (cgltf_size)INT_MAX
-    ) {
-        btbh_gpu_model_error(
-            model_report,
-            "glTF embedded texture buffer view size is invalid"
-        );
-        return false;
-    }
+    const uint8_t *encoded = source.bytes;
     BTBHGPUTextureReport texture_report = {0};
     /* (Since 0.27.0 decoded on a worker when the load queued it; made here, as inline.) */
     const BTBHGPUDecodeResult *job =
-        btbh_gpu_decode_set_take_memory(decode_set, encoded, (size_t)buffer_view->size);
+        btbh_gpu_decode_set_take_memory(decode_set, encoded, source.size);
     if (job != NULL) {
         *texture = btbh_gpu_window_texture_load_decoded(
             window,
@@ -1317,11 +1313,11 @@ static bool btbh_gpu_model_load_texture(
         );
         btbh_gpu_decode_set_give_back(decode_set, job);
     } else {
-        btbh_gpu_load_decoded_source(NULL, (size_t)buffer_view->size);
+        btbh_gpu_load_decoded_source(NULL, source.size);
         *texture = btbh_gpu_window_texture_load_memory_format(
             window,
             encoded,
-            (size_t)buffer_view->size,
+            source.size,
             1u,
             BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
             BTBH_GPU_TEXTURE_WRAP_REPEAT,
@@ -1536,6 +1532,58 @@ static void btbh_gpu_model_decode_queue(
     btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_DECODE_QUEUE, since, 0u, 0u);
 }
 
+/* (Since 0.37.0 shared by load_ex and the prepare) A glTF material's factors, everything but its textures, into
+   `destination`, which holds the default (btbh_gpu_model_material_default). */
+static void btbh_gpu_model_material_factors(
+    BTBHGPUModelMaterialInfo *destination,
+    const cgltf_material *source
+) {
+    destination->roughness = source
+        ->pbr_metallic_roughness.roughness_factor;
+    destination->metalness = source
+        ->pbr_metallic_roughness.metallic_factor;
+    if (source->occlusion_texture.texture != NULL) {
+        destination->occlusion =
+            source->occlusion_texture.scale;
+    }
+    if (source->has_pbr_metallic_roughness) {
+        const cgltf_float *factor = source
+            ->pbr_metallic_roughness.base_color_factor;
+        destination->albedo_red =
+            btbh_gpu_model_color_channel(factor[0]);
+        destination->albedo_green =
+            btbh_gpu_model_color_channel(factor[1]);
+        destination->albedo_blue =
+            btbh_gpu_model_color_channel(factor[2]);
+        destination->albedo_alpha =
+            btbh_gpu_model_color_channel(factor[3]);
+    }
+    if (source->normal_texture.texture != NULL) {
+        destination->normal_scale = source->normal_texture.scale;
+    }
+    destination->emission_red =
+        btbh_gpu_model_color_channel(source->emissive_factor[0]);
+    destination->emission_green =
+        btbh_gpu_model_color_channel(source->emissive_factor[1]);
+    destination->emission_blue =
+        btbh_gpu_model_color_channel(source->emissive_factor[2]);
+    destination->emission_energy =
+        source->has_emissive_strength
+            ? source->emissive_strength.emissive_strength
+            : 1.0f;
+    destination->unlit_enabled = source->unlit ? 1u : 0u;
+    destination->double_sided_enabled =
+        source->double_sided ? 1u : 0u;
+    if (source->alpha_mode == cgltf_alpha_mode_mask) {
+        destination->alpha_cutoff = source->alpha_cutoff;
+    } else if (source->alpha_mode == cgltf_alpha_mode_blend) {
+        destination->transparency_enabled = 1u;
+    }
+}
+
+/* Each material's factors (btbh_gpu_model_material_factors), then its textures in the slots' order: the albedo (with
+   PBR metallic-roughness), the ORM, the normal, the emission. (Before 0.37.0 the factors were set between the
+   textures; nothing they set depends on a texture.) */
 static bool btbh_gpu_model_load_gltf_materials(
     BTBHGPUModel *model,
     const cgltf_data *data,
@@ -1572,25 +1620,8 @@ static bool btbh_gpu_model_load_gltf_materials(
             &data->materials[source_index];
         BTBHGPUModelMaterialInfo *destination =
             &model->materials[source_index + 1u];
-        destination->roughness = source
-            ->pbr_metallic_roughness.roughness_factor;
-        destination->metalness = source
-            ->pbr_metallic_roughness.metallic_factor;
-        if (source->occlusion_texture.texture != NULL) {
-            destination->occlusion =
-                source->occlusion_texture.scale;
-        }
+        btbh_gpu_model_material_factors(destination, source);
         if (source->has_pbr_metallic_roughness) {
-            const cgltf_float *factor = source
-                ->pbr_metallic_roughness.base_color_factor;
-            destination->albedo_red =
-                btbh_gpu_model_color_channel(factor[0]);
-            destination->albedo_green =
-                btbh_gpu_model_color_channel(factor[1]);
-            destination->albedo_blue =
-                btbh_gpu_model_color_channel(factor[2]);
-            destination->albedo_alpha =
-                btbh_gpu_model_color_channel(factor[3]);
             if (load_material_textures && !btbh_gpu_model_load_texture(
                     model->owner,
                     &source->pbr_metallic_roughness.base_color_texture,
@@ -1629,19 +1660,6 @@ static bool btbh_gpu_model_load_gltf_materials(
                 )) {
             return false;
         }
-        if (source->normal_texture.texture != NULL) {
-            destination->normal_scale = source->normal_texture.scale;
-        }
-        destination->emission_red =
-            btbh_gpu_model_color_channel(source->emissive_factor[0]);
-        destination->emission_green =
-            btbh_gpu_model_color_channel(source->emissive_factor[1]);
-        destination->emission_blue =
-            btbh_gpu_model_color_channel(source->emissive_factor[2]);
-        destination->emission_energy =
-            source->has_emissive_strength
-                ? source->emissive_strength.emissive_strength
-                : 1.0f;
         if (load_material_textures && !btbh_gpu_model_load_texture(
                 model->owner,
                 &source->emissive_texture,
@@ -1653,14 +1671,6 @@ static bool btbh_gpu_model_load_gltf_materials(
                 report
             )) {
             return false;
-        }
-        destination->unlit_enabled = source->unlit ? 1u : 0u;
-        destination->double_sided_enabled =
-            source->double_sided ? 1u : 0u;
-        if (source->alpha_mode == cgltf_alpha_mode_mask) {
-            destination->alpha_cutoff = source->alpha_cutoff;
-        } else if (source->alpha_mode == cgltf_alpha_mode_blend) {
-            destination->transparency_enabled = 1u;
         }
     }
     return true;
@@ -2212,16 +2222,18 @@ static void btbh_gpu_model_transform_tangent(
     }
 }
 
+/* (Since 0.37.0 the bounds as arrays: a model's, or a prepared model's.) */
 static void btbh_gpu_model_include_position(
-    BTBHGPUModel *model,
+    float minimum[3],
+    float maximum[3],
     const float position[3]
 ) {
     for (uint32_t axis = 0; axis < 3u; axis += 1u) {
-        if (position[axis] < model->minimum[axis]) {
-            model->minimum[axis] = position[axis];
+        if (position[axis] < minimum[axis]) {
+            minimum[axis] = position[axis];
         }
-        if (position[axis] > model->maximum[axis]) {
-            model->maximum[axis] = position[axis];
+        if (position[axis] > maximum[axis]) {
+            maximum[axis] = position[axis];
         }
     }
 }
@@ -2424,14 +2436,34 @@ static void btbh_gpu_model_set_flat_normals(
     }
 }
 
-/* The primitive's vertices, baked with `world_transform`. `indices` and `index_count` hold its indices
-   (btbh_gpu_model_read_indices; NULL and 0 without). A primitive without NORMAL takes flat normals (0.30.0, see
-   btbh_gpu_model_flat_normal): an index-less one in place (its triangles have three vertices each already); an indexed
-   one is expanded, one vertex a corner in its indices' order, each with its source vertex's uv, colour, joints and
-   weights, and its indices are replaced by 0, 1, 2, ... (freed and set here; the caller still owns them). Its bounds
-   and joint boxes are its source vertices', as for any primitive. `mesh` and `primitive_index` name it in an error. */
-static bool btbh_gpu_model_decode_vertices(
-    BTBHGPUModel *model,
+/* (Since 0.37.0) A primitive's vertices unpacked (btbh_gpu_model_unpack_vertices), before their upload: load_ex uploads
+   them at once (btbh_gpu_model_decode_vertices), a prepared model keeps them for its create. */
+typedef struct BTBHGPUModelUnpacked {
+    BTBHGPUModelVertex *vertices;  /* the file's vertices, baked (the joint boxes are theirs) */
+    BTBHGPUModelVertex *drawn;     /* the vertices drawn: `vertices`, or a vertex a corner (flat normals) */
+    uint32_t vertex_count;
+    uint32_t drawn_count;
+} BTBHGPUModelUnpacked;
+
+static void btbh_gpu_model_unpacked_free(BTBHGPUModelUnpacked *unpacked) {
+    if (unpacked->drawn != unpacked->vertices) {
+        free(unpacked->drawn);
+    }
+    free(unpacked->vertices);
+    memset(unpacked, 0, sizeof(*unpacked));
+}
+
+/* The primitive's vertices, baked with `world_transform`, into `unpacked` (the caller's to free), the bounds
+   `minimum` and `maximum` grown by them. `indices` and `index_count` hold its indices (btbh_gpu_model_read_indices;
+   NULL and 0 without). A primitive without NORMAL takes flat normals (0.30.0, see btbh_gpu_model_flat_normal): an
+   index-less one in place (its triangles have three vertices each already); an indexed one is expanded, one vertex a
+   corner in its indices' order, each with its source vertex's uv, colour, joints and weights, and its indices are
+   replaced by 0, 1, 2, ... (freed and set here; the caller still owns them). Its bounds and joint boxes are its source
+   vertices', as for any primitive. `mesh` and `primitive_index` name it in an error. False, with nothing in
+   `unpacked`, when it can't be unpacked. (Before 0.37.0 the start of btbh_gpu_model_decode_vertices, which uploads.) */
+static bool btbh_gpu_model_unpack_vertices(
+    float minimum[3],
+    float maximum[3],
     const cgltf_data *data,
     const cgltf_mesh *mesh,
     cgltf_size primitive_index,
@@ -2439,8 +2471,9 @@ static bool btbh_gpu_model_decode_vertices(
     bool reverse,
     uint32_t **indices,
     uint32_t *index_count,
-    BTBHGPUModelPrimitive *destination
+    BTBHGPUModelUnpacked *unpacked
 ) {
+    memset(unpacked, 0, sizeof(*unpacked));
     const cgltf_primitive *primitive = &mesh->primitives[primitive_index];
     const cgltf_accessor *positions = btbh_gpu_model_attribute(
         primitive,
@@ -2571,7 +2604,7 @@ static bool btbh_gpu_model_decode_vertices(
             vertex->tangent,
             world_transform
         );
-        btbh_gpu_model_include_position(model, vertex->position);
+        btbh_gpu_model_include_position(minimum, maximum, vertex->position);
     }
     /* (0.30.0) The vertices drawn: `vertices` itself, or for an indexed primitive without NORMAL a vertex a corner. */
     BTBHGPUModelVertex *drawn = vertices;
@@ -2631,43 +2664,67 @@ static bool btbh_gpu_model_decode_vertices(
             drawn[first + 2u] = corner;
         }
     }
+    unpacked->vertices = vertices;
+    unpacked->drawn = drawn;
+    unpacked->vertex_count = vertex_count;
+    unpacked->drawn_count = drawn_count;
+    return true;
+}
 
-    if (!btbh_gpu_model_upload_vertices(
-            model,
-            destination,
-            drawn,
-            drawn_count * (uint32_t) sizeof(BTBHGPUModelVertex)
-        )) {
-        if (drawn != vertices) {
-            free(drawn);
-        }
-        free(vertices);
-        return false;
-    }
+/* The drawn vertices' positions and the joint boxes (btbh_gpu_model_store_joint_bounds) of unpacked vertices into
+   `destination`, with its vertex count: what load_ex keeps of them after their upload. False, with none, when the
+   positions can't be allocated. */
+static bool btbh_gpu_model_keep_vertices(
+    const BTBHGPUModelUnpacked *unpacked,
+    BTBHGPUModelPrimitive *destination
+) {
+    const uint32_t drawn_count = unpacked->drawn_count;
     destination->positions = malloc(
         drawn_count * 3u * (uint32_t) sizeof(float)
     );
     if (destination->positions == NULL) {
-        if (drawn != vertices) {
-            free(drawn);
-        }
-        free(vertices);
         return false;
     }
     for (uint32_t index = 0u; index < drawn_count; index += 1u) {
         memcpy(
             &destination->positions[index * 3u],
-            drawn[index].position,
+            unpacked->drawn[index].position,
             3u * sizeof(float)
         );
     }
-    btbh_gpu_model_store_joint_bounds(destination, vertices, vertex_count);
-    if (drawn != vertices) {
-        free(drawn);
-    }
-    free(vertices);
+    btbh_gpu_model_store_joint_bounds(destination, unpacked->vertices, unpacked->vertex_count);
     destination->vertex_count = drawn_count;
     return true;
+}
+
+/* load_ex's primitive vertices: unpacked (btbh_gpu_model_unpack_vertices, the model's bounds grown), uploaded into the
+   window's vertex arena, then kept (btbh_gpu_model_keep_vertices), in that order (before 0.37.0 one function). */
+static bool btbh_gpu_model_decode_vertices(
+    BTBHGPUModel *model,
+    const cgltf_data *data,
+    const cgltf_mesh *mesh,
+    cgltf_size primitive_index,
+    const float world_transform[16],
+    bool reverse,
+    uint32_t **indices,
+    uint32_t *index_count,
+    BTBHGPUModelPrimitive *destination
+) {
+    BTBHGPUModelUnpacked unpacked;
+    if (!btbh_gpu_model_unpack_vertices(model->minimum, model->maximum, data, mesh, primitive_index, world_transform,
+            reverse, indices, index_count, &unpacked)) {
+        return false;
+    }
+    const bool kept =
+        btbh_gpu_model_upload_vertices(
+            model,
+            destination,
+            unpacked.drawn,
+            unpacked.drawn_count * (uint32_t) sizeof(BTBHGPUModelVertex)
+        ) &&
+        btbh_gpu_model_keep_vertices(&unpacked, destination);
+    btbh_gpu_model_unpacked_free(&unpacked);
+    return kept;
 }
 
 /* (0.28.0) The renderer's front faces wind clockwise round their outward normal (the model pipelines'
@@ -2678,6 +2735,23 @@ static bool btbh_gpu_model_decode_vertices(
    for every primitive except an unskinned one whose baked transform mirrors (a negative determinant), which the bake
    has already turned clockwise. `indices` (btbh_gpu_model_read_indices', or 0, 1, 2, ... for a primitive without
    NORMAL: btbh_gpu_model_decode_vertices) become destination->indices on success; the caller frees them otherwise. */
+static void btbh_gpu_model_reverse_indices(
+    uint32_t *indices,
+    uint32_t index_count,
+    bool reverse
+) {
+    if (indices == NULL || !reverse) {
+        return;
+    }
+    for (uint32_t first = 0u; first + 2u < index_count; first += 3u) {
+        const uint32_t corner = indices[first + 1u];
+        indices[first + 1u] = indices[first + 2u];
+        indices[first + 2u] = corner;
+    }
+}
+
+/* (Since 0.37.0 the reversal, btbh_gpu_model_reverse_indices, is a function of its own: a prepared model reverses its
+   indices off the device thread, and its create uploads them.) */
 static bool btbh_gpu_model_decode_indices(
     BTBHGPUModel *model,
     uint32_t *indices,
@@ -2688,13 +2762,7 @@ static bool btbh_gpu_model_decode_indices(
     if (indices == NULL) {
         return true;
     }
-    if (reverse) {
-        for (uint32_t first = 0u; first + 2u < index_count; first += 3u) {
-            const uint32_t corner = indices[first + 1u];
-            indices[first + 1u] = indices[first + 2u];
-            indices[first + 2u] = corner;
-        }
-    }
+    btbh_gpu_model_reverse_indices(indices, index_count, reverse);
     if (!btbh_gpu_model_upload_indices(
             model,
             destination,
@@ -2850,6 +2918,58 @@ static uint32_t btbh_gpu_model_primitive_count(
         }
     }
     return count;
+}
+
+/* (Since 0.37.0 shared by load_ex and the prepare) A primitive the model draws: triangles with a POSITION, the ones
+   btbh_gpu_model_primitive_count counts. */
+static bool btbh_gpu_model_primitive_drawn(const cgltf_primitive *primitive) {
+    return primitive->type == cgltf_primitive_type_triangles &&
+        btbh_gpu_model_attribute(primitive, cgltf_attribute_type_position, 0) != NULL;
+}
+
+static const float btbh_gpu_model_identity_transform[16] = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f
+};
+
+/* (Since 0.37.0 shared by load_ex and the prepare) A node's bake: `world_transform` its global transform, and the
+   transform its primitives' vertices take, returned. A skinned primitive's vertices aren't baked (its joints place them
+   each frame): the identity, reversed. An unskinned one's are baked with the node's global transform: reversed unless
+   that mirrors (see btbh_gpu_model_decode_indices). */
+static const float *btbh_gpu_model_node_bake(
+    const cgltf_node *node,
+    float world_transform[16],
+    bool *reverse
+) {
+    cgltf_node_transform_world(node, world_transform);
+    const float determinant =
+        world_transform[0] * (world_transform[5] * world_transform[10] - world_transform[9] * world_transform[6]) -
+        world_transform[4] * (world_transform[1] * world_transform[10] - world_transform[9] * world_transform[2]) +
+        world_transform[8] * (world_transform[1] * world_transform[6] - world_transform[5] * world_transform[2]);
+    *reverse = node->skin != NULL || !(determinant < 0.0f);
+    return node->skin != NULL
+        ? btbh_gpu_model_identity_transform
+        : world_transform;
+}
+
+/* (Since 0.37.0 shared by load_ex and the prepare) A drawn primitive's skin (its node's, -1 without) and material slot
+   (its material's index + 1, 0 for the default material). */
+static void btbh_gpu_model_primitive_slots(
+    const cgltf_data *data,
+    const cgltf_node *node,
+    const cgltf_primitive *primitive,
+    BTBHGPUModelPrimitive *destination
+) {
+    destination->skin_index = node->skin != NULL
+        ? (int32_t)(node->skin - data->skins)
+        : -1;
+    destination->material_slot = primitive->material != NULL
+        ? (int32_t) (
+            primitive->material - data->materials + 1
+        )
+        : 0;
 }
 
 #if defined(BTBH_GPU_HAS_ASSIMP)
@@ -3107,7 +3227,7 @@ static bool btbh_gpu_model_decode_assimp_vertices(
             vertex->color[2] = mesh->mColors[0][index].b;
             vertex->color[3] = mesh->mColors[0][index].a;
         }
-        btbh_gpu_model_include_position(model, vertex->position);
+        btbh_gpu_model_include_position(model->minimum, model->maximum, vertex->position);
     }
     if (mesh->mNumBones > UINT8_MAX + 1u) {
         free(vertices);
@@ -3431,26 +3551,56 @@ static void btbh_gpu_model_note_apart(
     btbh_gpu_load_step_ns(step, elapsed > inside ? elapsed - inside : 0u, 0u, 0u, false);
 }
 
+/* After a parse that succeeded: cgltf's buffers (resolved against `path`) and validation, each timed (the load log)
+   with its file reads apart. */
+static cgltf_result btbh_gpu_model_parse_rest(
+    const cgltf_options *options,
+    const char *path,
+    cgltf_data *data
+) {
+    uint64_t since = btbh_gpu_load_clock();
+    const uint64_t reads = btbh_gpu_load_step_total(BTBH_GPU_LOAD_STEP_READ_MODEL);
+    cgltf_result result = cgltf_load_buffers(options, data, path);
+    btbh_gpu_model_note_apart(BTBH_GPU_LOAD_STEP_BUFFERS, since, BTBH_GPU_LOAD_STEP_READ_MODEL, reads);
+    if (result == cgltf_result_success) {
+        since = btbh_gpu_load_clock();
+        result = cgltf_validate(data);
+        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_VALIDATE, since, 0u, 0u);
+    }
+    return result;
+}
+
 /* cgltf's parse, buffers and validation, each timed (the load log) with its file reads apart. */
 static cgltf_result btbh_gpu_model_parse(
     const cgltf_options *options,
     const char *path,
     cgltf_data **data
 ) {
-    uint64_t since = btbh_gpu_load_clock();
-    uint64_t reads = btbh_gpu_load_step_total(BTBH_GPU_LOAD_STEP_READ_MODEL);
+    const uint64_t since = btbh_gpu_load_clock();
+    const uint64_t reads = btbh_gpu_load_step_total(BTBH_GPU_LOAD_STEP_READ_MODEL);
     cgltf_result result = cgltf_parse_file(options, path, data);
     btbh_gpu_model_note_apart(BTBH_GPU_LOAD_STEP_PARSE, since, BTBH_GPU_LOAD_STEP_READ_MODEL, reads);
     if (result == cgltf_result_success) {
-        since = btbh_gpu_load_clock();
-        reads = btbh_gpu_load_step_total(BTBH_GPU_LOAD_STEP_READ_MODEL);
-        result = cgltf_load_buffers(options, *data, path);
-        btbh_gpu_model_note_apart(BTBH_GPU_LOAD_STEP_BUFFERS, since, BTBH_GPU_LOAD_STEP_READ_MODEL, reads);
+        result = btbh_gpu_model_parse_rest(options, path, *data);
     }
+    return result;
+}
+
+/* (Since 0.37.0, btbh_gpu_model_prepare_memory) The same from the file's bytes: cgltf_parse in place of
+   cgltf_parse_file, then the same buffers and validation. A GLB's binary chunk stays in `bytes` (cgltf points into
+   them), so they must outlive every read of the data's buffers. */
+static cgltf_result btbh_gpu_model_parse_memory(
+    const cgltf_options *options,
+    const void *bytes,
+    size_t byte_count,
+    const char *path,
+    cgltf_data **data
+) {
+    const uint64_t since = btbh_gpu_load_clock();
+    cgltf_result result = cgltf_parse(options, bytes, (cgltf_size) byte_count, data);
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_PARSE, since, 0u, 0u);
     if (result == cgltf_result_success) {
-        since = btbh_gpu_load_clock();
-        result = cgltf_validate(*data);
-        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_VALIDATE, since, 0u, 0u);
+        result = btbh_gpu_model_parse_rest(options, path, *data);
     }
     return result;
 }
@@ -3601,25 +3751,10 @@ static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
         if (mesh == NULL) {
             continue;
         }
+        /* (Its bake: btbh_gpu_model_node_bake.) */
         float world_transform[16];
-        cgltf_node_transform_world(node, world_transform);
-        static const float identity_transform[16] = {
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f
-        };
-        const float *vertex_transform = node->skin != NULL
-            ? identity_transform
-            : world_transform;
-        /* A skinned primitive's vertices aren't baked (its joints place them each frame): reversed. An unskinned
-           one's are baked with the node's global transform: reversed unless that mirrors (see
-           btbh_gpu_model_decode_indices). */
-        const float determinant =
-            world_transform[0] * (world_transform[5] * world_transform[10] - world_transform[9] * world_transform[6]) -
-            world_transform[4] * (world_transform[1] * world_transform[10] - world_transform[9] * world_transform[2]) +
-            world_transform[8] * (world_transform[1] * world_transform[6] - world_transform[5] * world_transform[2]);
-        const bool reverse = node->skin != NULL || !(determinant < 0.0f);
+        bool reverse = false;
+        const float *vertex_transform = btbh_gpu_model_node_bake(node, world_transform, &reverse);
         for (
             cgltf_size primitive_index = 0;
             valid && primitive_index < mesh->primitives_count;
@@ -3627,26 +3762,12 @@ static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
         ) {
             const cgltf_primitive *primitive =
                 &mesh->primitives[primitive_index];
-            if (
-                primitive->type != cgltf_primitive_type_triangles ||
-                btbh_gpu_model_attribute(
-                    primitive,
-                    cgltf_attribute_type_position,
-                    0
-                ) == NULL
-            ) {
+            if (!btbh_gpu_model_primitive_drawn(primitive)) {
                 continue;
             }
             BTBHGPUModelPrimitive *destination =
                 &model->primitives[output_index];
-            destination->skin_index = node->skin != NULL
-                ? (int32_t)(node->skin - data->skins)
-                : -1;
-            destination->material_slot = primitive->material != NULL
-                ? (int32_t) (
-                    primitive->material - data->materials + 1
-                )
-                : 0;
+            btbh_gpu_model_primitive_slots(data, node, primitive, destination);
             uint32_t *indices = NULL;
             uint32_t index_count = 0u;
             valid =
@@ -3707,6 +3828,987 @@ BTBHGPUModel *btbh_gpu_window_model_load(
     BTBHGPUModelReport *report
 ) {
     return btbh_gpu_window_model_load_ex(window, path, 0u, report);
+}
+
+/* ------------------------------------------------------------ A model prepared on any thread (since 0.37.0) */
+/* RFC 0025 phase 1 (btbh_gpu.h, btbh_gpu_model_prepare): what btbh_gpu_window_model_load_ex does that needs no window,
+   run on any thread into a BTBHGPUModelPrepared with load_ex's code (the parse, btbh_gpu_model_material_factors,
+   btbh_gpu_model_texture_source and the share keys, btbh_gpu_model_unpack_vertices and _keep_vertices,
+   btbh_gpu_model_reverse_indices, the decode set, btbh_gpu_model_compose_orm_rgba8); its create, on the device thread,
+   makes the textures and uploads the primitives with load_ex's calls in load_ex's order. */
+
+/* A material image a prepare decoded: an external file by its resolved path (its exact spelling), an embedded one by
+   its bytes (the decode set's keys), decoded once however many slots read it. */
+typedef struct BTBHGPUPreparedImage {
+    char *path;                  /* resolved (owned); NULL for an embedded image */
+    const uint8_t *memory;       /* an embedded image's bytes, in cgltf's buffers: during the prepare only */
+    size_t memory_size;
+    BTBHGPUDecodeResult result;  /* what its read and decode gave: read_error owned, pixels `pixels` */
+    uint8_t *pixels;             /* owned (btbh_gpu_decode_pixels_free); NULL when its decode failed, or freed once
+                                    only ORMs read it (they are composed in the prepare) */
+    uint32_t single_slots;       /* the single texture slots that make a texture of it */
+} BTBHGPUPreparedImage;
+
+/* An ORM a prepare composed, once for every slot with the same pair of images. */
+typedef struct BTBHGPUPreparedOrm {
+    uint32_t occlusion;          /* the images' index + 1, 0 for none */
+    uint32_t metallic_roughness;
+    uint8_t *pixels;             /* owned */
+    uint32_t width;
+    uint32_t height;
+} BTBHGPUPreparedOrm;
+
+typedef enum BTBHGPUPreparedSlotKind {
+    BTBH_GPU_PREPARED_SLOT_REFUSED = 0,  /* load_ex's message at its turn (SDL's error set again first) */
+    BTBH_GPU_PREPARED_SLOT_SINGLE,       /* a texture of an image: its outcome the image's result */
+    BTBH_GPU_PREPARED_SLOT_ORM           /* a composed ORM's texture */
+} BTBHGPUPreparedSlotKind;
+
+typedef enum BTBHGPUPreparedField {
+    BTBH_GPU_PREPARED_FIELD_ALBEDO = 0,
+    BTBH_GPU_PREPARED_FIELD_ORM,
+    BTBH_GPU_PREPARED_FIELD_NORMAL,
+    BTBH_GPU_PREPARED_FIELD_EMISSION
+} BTBHGPUPreparedField;
+
+/* A material texture slot that has a texture, in load order (btbh_gpu_model_load_gltf_materials'; a slot without one
+   makes nothing and isn't kept). */
+typedef struct BTBHGPUPreparedSlot {
+    uint32_t material;           /* the materials' index: the glTF material's + 1 */
+    BTBHGPUPreparedField field;
+    BTBHGPUPreparedSlotKind kind;
+    SDL_GPUTextureFormat format;
+    bool share_asked;            /* the window's share cache is asked first, by these keys (owned) */
+    char *share_path;
+    char *share_second_path;
+    bool embedded;               /* a single texture of an embedded image (never shared) */
+    uint32_t image;              /* SINGLE: the images' index */
+    uint32_t orm;                /* ORM: the ORMs' index */
+    char *message;               /* REFUSED (owned) */
+    char *error;                 /* REFUSED: SDL's error to set first, or NULL (owned) */
+    /* (An ORM's sources until the images are decoded: the images' index + 1, 0 for none; a refusal of its
+       metallic-roughness alone waits for its occlusion's outcome, as load_ex meets them.) */
+    uint32_t occlusion_image;
+    uint32_t metallic_roughness_image;
+    const char *metallic_roughness_refusal;
+} BTBHGPUPreparedSlot;
+
+typedef struct BTBHGPUPreparedPrimitive {
+    BTBHGPUModelPrimitive kept;    /* what the model keeps of it (its GPU half unset) */
+    BTBHGPUModelVertex *vertices;  /* its drawn vertices, which the create uploads (owned) */
+} BTBHGPUPreparedPrimitive;
+
+struct BTBHGPUModelPrepared {
+    char *path;
+    uint32_t import_flags;
+    bool spent;                  /* a create made a model of it */
+    BTBHGPUPreparedPrimitive *primitives;
+    uint32_t primitive_count;
+    BTBHGPUModelMaterialInfo *materials;  /* the factors (textures NULL) */
+    uint32_t material_count;
+    float minimum[3];
+    float maximum[3];
+    BTBHGPUPreparedSlot *slots;
+    uint32_t slot_count;
+    uint32_t slot_capacity;
+    BTBHGPUPreparedImage *images;
+    uint32_t image_count;
+    uint32_t image_capacity;
+    BTBHGPUPreparedOrm *orms;
+    uint32_t orm_count;
+    uint32_t orm_capacity;
+};
+
+static void btbh_gpu_model_refuse(
+    BTBHGPUModelReport *report,
+    const char *message
+) {
+    report->result = BTBH_GPU_INVALID_ARGUMENT;
+    (void) snprintf(report->message, sizeof(report->message), "%s", message);
+}
+
+static char *btbh_gpu_model_string_copy(const char *text) {
+    if (text == NULL) {
+        return NULL;
+    }
+    const size_t length = strlen(text);
+    char *copy = malloc(length + 1u);
+    if (copy != NULL) {
+        (void)memcpy(copy, text, length + 1u);
+    }
+    return copy;
+}
+
+/* `items` grown to room for one more (at `*capacity`, doubled from 8): the new array, or NULL with `items` left. */
+static void *btbh_gpu_model_grown(void *items, uint32_t *capacity, size_t item_size) {
+    const uint32_t grown = *capacity == 0u ? 8u : *capacity * 2u;
+    if (grown <= *capacity || (size_t)grown > SIZE_MAX / item_size) {
+        return NULL;
+    }
+    void *larger = realloc(items, (size_t)grown * item_size);
+    if (larger != NULL) {
+        *capacity = grown;
+    }
+    return larger;
+}
+
+/* A source's image (the images' index), added the first time and then queued on the decode set; UINT32_MAX when it
+   can't be (no memory). Takes `path` (resolved, owned; NULL for embedded bytes) either way. */
+static uint32_t btbh_gpu_model_prepared_image(
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUDecodeSet *set,
+    char *path,
+    const uint8_t *memory,
+    size_t memory_size
+) {
+    for (uint32_t index = 0u; index < prepared->image_count; index += 1u) {
+        const BTBHGPUPreparedImage *image = &prepared->images[index];
+        if (path != NULL
+                ? image->path != NULL && strcmp(image->path, path) == 0
+                : image->path == NULL && image->memory == memory && image->memory_size == memory_size) {
+            free(path);
+            return index;
+        }
+    }
+    if (prepared->image_count == prepared->image_capacity) {
+        BTBHGPUPreparedImage *grown =
+            btbh_gpu_model_grown(prepared->images, &prepared->image_capacity, sizeof(*grown));
+        if (grown == NULL) {
+            free(path);
+            return UINT32_MAX;
+        }
+        prepared->images = grown;
+    }
+    BTBHGPUPreparedImage *image = &prepared->images[prepared->image_count];
+    memset(image, 0, sizeof(*image));
+    image->path = path;
+    image->memory = path == NULL ? memory : NULL;
+    image->memory_size = path == NULL ? memory_size : 0u;
+    /* (Not queued, no set or no memory: decoded on the preparing thread, btbh_gpu_decode_here.) */
+    if (path != NULL) {
+        (void)btbh_gpu_decode_set_add_file(set, path);
+    } else {
+        (void)btbh_gpu_decode_set_add_memory(set, memory, memory_size);
+    }
+    return prepared->image_count++;
+}
+
+/* A new slot, zeroed but for these; NULL without memory. */
+static BTBHGPUPreparedSlot *btbh_gpu_model_prepared_slot(
+    BTBHGPUModelPrepared *prepared,
+    uint32_t material,
+    BTBHGPUPreparedField field,
+    SDL_GPUTextureFormat format
+) {
+    if (prepared->slot_count == prepared->slot_capacity) {
+        BTBHGPUPreparedSlot *grown = btbh_gpu_model_grown(prepared->slots, &prepared->slot_capacity, sizeof(*grown));
+        if (grown == NULL) {
+            return NULL;
+        }
+        prepared->slots = grown;
+    }
+    BTBHGPUPreparedSlot *slot = &prepared->slots[prepared->slot_count++];
+    memset(slot, 0, sizeof(*slot));
+    slot->material = material;
+    slot->field = field;
+    slot->format = format;
+    return slot;
+}
+
+/* A single texture's slot (albedo, normal, emission) as btbh_gpu_model_load_texture finds it: its refusal, or its
+   image with its share key. False without memory. */
+static bool btbh_gpu_model_prepare_single(
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUDecodeSet *set,
+    uint32_t material,
+    BTBHGPUPreparedField field,
+    const cgltf_texture_view *view,
+    const char *model_path,
+    SDL_GPUTextureFormat format,
+    bool share
+) {
+    BTBHGPUModelSource source;
+    btbh_gpu_model_texture_source(view, model_path, false, &source);
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_NONE) {
+        return true;
+    }
+    BTBHGPUPreparedSlot *slot = btbh_gpu_model_prepared_slot(prepared, material, field, format);
+    if (slot == NULL) {
+        free(source.path);
+        return false;
+    }
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_REFUSED) {
+        slot->kind = BTBH_GPU_PREPARED_SLOT_REFUSED;
+        slot->message = btbh_gpu_model_string_copy(source.message);
+        return slot->message != NULL;
+    }
+    slot->kind = BTBH_GPU_PREPARED_SLOT_SINGLE;
+    if (source.kind == BTBH_GPU_MODEL_SOURCE_EXTERNAL) {
+        /* (load_texture's key: the normalised path; none, unshared, without memory for it.) */
+        slot->share_path = share ? btbh_gpu_model_texture_share_key(source.path) : NULL;
+        slot->share_asked = slot->share_path != NULL;
+        slot->image = btbh_gpu_model_prepared_image(prepared, set, source.path, NULL, 0u);
+    } else {
+        slot->embedded = true;
+        slot->image = btbh_gpu_model_prepared_image(prepared, set, NULL, source.bytes, source.size);
+    }
+    if (slot->image == UINT32_MAX) {
+        return false;
+    }
+    prepared->images[slot->image].single_slots += 1u;
+    return true;
+}
+
+/* An ORM slot as btbh_gpu_model_load_orm_texture finds it: its share keys, its occlusion's refusal, or its sources
+   (one image as both is one source). False without memory. */
+static bool btbh_gpu_model_prepare_orm(
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUDecodeSet *set,
+    uint32_t material,
+    const cgltf_texture_view *occlusion_view,
+    const cgltf_texture_view *metallic_roughness_view,
+    const char *model_path,
+    bool share
+) {
+    if ((occlusion_view == NULL || occlusion_view->texture == NULL) &&
+        (metallic_roughness_view == NULL || metallic_roughness_view->texture == NULL)) {
+        return true;
+    }
+    BTBHGPUPreparedSlot *slot = btbh_gpu_model_prepared_slot(prepared, material, BTBH_GPU_PREPARED_FIELD_ORM,
+        SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    if (slot == NULL) {
+        return false;
+    }
+    char *occlusion_key = NULL;
+    char *metallic_roughness_key = NULL;
+    slot->share_asked = share &&
+        btbh_gpu_model_orm_share_key(occlusion_view, model_path, &occlusion_key) &&
+        btbh_gpu_model_orm_share_key(metallic_roughness_view, model_path, &metallic_roughness_key);
+    if (slot->share_asked) {
+        slot->share_path = occlusion_key;
+        slot->share_second_path = metallic_roughness_key;
+    } else {
+        free(metallic_roughness_key);
+        free(occlusion_key);
+    }
+    BTBHGPUModelSource occlusion;
+    btbh_gpu_model_texture_source(occlusion_view, model_path, true, &occlusion);
+    if (occlusion.kind == BTBH_GPU_MODEL_SOURCE_REFUSED) {
+        slot->kind = BTBH_GPU_PREPARED_SLOT_REFUSED;
+        slot->message = btbh_gpu_model_string_copy(occlusion.message);
+        return slot->message != NULL;
+    }
+    slot->kind = BTBH_GPU_PREPARED_SLOT_ORM;
+    if (occlusion.kind != BTBH_GPU_MODEL_SOURCE_NONE) {
+        const uint32_t image = btbh_gpu_model_prepared_image(prepared, set, occlusion.path, occlusion.bytes,
+            occlusion.size);
+        if (image == UINT32_MAX) {
+            return false;
+        }
+        slot->occlusion_image = image + 1u;
+        if (btbh_gpu_model_same_image(occlusion_view, metallic_roughness_view, model_path)) {
+            slot->metallic_roughness_image = slot->occlusion_image;
+            return true;
+        }
+    }
+    BTBHGPUModelSource metallic_roughness;
+    btbh_gpu_model_texture_source(metallic_roughness_view, model_path, true, &metallic_roughness);
+    if (metallic_roughness.kind == BTBH_GPU_MODEL_SOURCE_REFUSED) {
+        slot->metallic_roughness_refusal = metallic_roughness.message;
+    } else if (metallic_roughness.kind != BTBH_GPU_MODEL_SOURCE_NONE) {
+        const uint32_t image = btbh_gpu_model_prepared_image(prepared, set, metallic_roughness.path,
+            metallic_roughness.bytes, metallic_roughness.size);
+        if (image == UINT32_MAX) {
+            return false;
+        }
+        slot->metallic_roughness_image = image + 1u;
+    }
+    return true;
+}
+
+/* Every material texture slot in load order (btbh_gpu_model_load_gltf_materials': per material the albedo with PBR
+   metallic-roughness, the ORM, the normal, the emission), each image to decode queued once. False without memory. */
+static bool btbh_gpu_model_prepare_slots(
+    BTBHGPUModelPrepared *prepared,
+    const cgltf_data *data,
+    const char *model_path,
+    bool share,
+    BTBHGPUDecodeSet *set
+) {
+    for (cgltf_size index = 0u; index < data->materials_count; index += 1u) {
+        const cgltf_material *source = &data->materials[index];
+        const uint32_t material = (uint32_t)index + 1u;
+        if (source->has_pbr_metallic_roughness &&
+            !btbh_gpu_model_prepare_single(prepared, set, material, BTBH_GPU_PREPARED_FIELD_ALBEDO,
+                &source->pbr_metallic_roughness.base_color_texture, model_path,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB, share)) {
+            return false;
+        }
+        if (!btbh_gpu_model_prepare_orm(prepared, set, material, &source->occlusion_texture,
+                &source->pbr_metallic_roughness.metallic_roughness_texture, model_path, share)) {
+            return false;
+        }
+        if (!btbh_gpu_model_prepare_single(prepared, set, material, BTBH_GPU_PREPARED_FIELD_NORMAL,
+                &source->normal_texture, model_path, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, share)) {
+            return false;
+        }
+        if (!btbh_gpu_model_prepare_single(prepared, set, material, BTBH_GPU_PREPARED_FIELD_EMISSION,
+                &source->emissive_texture, model_path, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB, share)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* An ORM slot refused with load_ex's message (and SDL's error to set again, or NULL). False without memory. */
+static bool btbh_gpu_model_prepared_refuse(
+    BTBHGPUPreparedSlot *slot,
+    const char *message,
+    const char *error
+) {
+    slot->kind = BTBH_GPU_PREPARED_SLOT_REFUSED;
+    slot->message = btbh_gpu_model_string_copy(message);
+    slot->error = btbh_gpu_model_string_copy(error);
+    return slot->message != NULL && (error == NULL || slot->error != NULL);
+}
+
+/* An ORM source's pixels as btbh_gpu_model_decode_texture_job checks a job's: true with its pixels, or false with the
+   slot refused (*ok false without memory). */
+static bool btbh_gpu_model_prepared_orm_source(
+    const BTBHGPUPreparedImage *image,
+    BTBHGPUPreparedSlot *slot,
+    bool *ok
+) {
+    const BTBHGPUDecodeResult *result = &image->result;
+    if (image->path != NULL &&
+        (!result->read_ok || result->encoded_size == 0u || result->encoded_size > (size_t)INT_MAX)) {
+        *ok = btbh_gpu_model_prepared_refuse(slot, "Could not read external glTF texture",
+            result->read_error_set ? result->read_error : NULL);
+        return false;
+    }
+    if (image->pixels == NULL) {
+        *ok = btbh_gpu_model_prepared_refuse(slot, "Could not decode glTF texture for ORM composition", NULL);
+        return false;
+    }
+    return true;
+}
+
+/* An ORM slot's outcome in load_orm_texture's order (its occlusion, its metallic-roughness, the composition), the
+   composition shared by every slot with the same pair. False without memory. */
+static bool btbh_gpu_model_prepare_orm_outcome(
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUPreparedSlot *slot
+) {
+    bool ok = true;
+    const BTBHGPUPreparedImage *occlusion = slot->occlusion_image != 0u
+        ? &prepared->images[slot->occlusion_image - 1u]
+        : NULL;
+    if (occlusion != NULL && !btbh_gpu_model_prepared_orm_source(occlusion, slot, &ok)) {
+        return ok;
+    }
+    if (slot->metallic_roughness_refusal != NULL) {
+        return btbh_gpu_model_prepared_refuse(slot, slot->metallic_roughness_refusal, NULL);
+    }
+    const BTBHGPUPreparedImage *metallic_roughness = slot->metallic_roughness_image != 0u
+        ? &prepared->images[slot->metallic_roughness_image - 1u]
+        : NULL;
+    if (metallic_roughness != NULL && metallic_roughness != occlusion &&
+        !btbh_gpu_model_prepared_orm_source(metallic_roughness, slot, &ok)) {
+        return ok;
+    }
+    for (uint32_t index = 0u; index < prepared->orm_count; index += 1u) {
+        if (prepared->orms[index].occlusion == slot->occlusion_image &&
+            prepared->orms[index].metallic_roughness == slot->metallic_roughness_image) {
+            slot->orm = index;
+            return true;
+        }
+    }
+    uint8_t *composed = NULL;
+    uint32_t composed_width = 0u;
+    uint32_t composed_height = 0u;
+    const uint64_t compose_since = btbh_gpu_load_clock();
+    const bool composed_ok = btbh_gpu_model_compose_orm_rgba8(
+        occlusion != NULL ? occlusion->pixels : NULL,
+        occlusion != NULL ? occlusion->result.width : 0u,
+        occlusion != NULL ? occlusion->result.height : 0u,
+        metallic_roughness != NULL ? metallic_roughness->pixels : NULL,
+        metallic_roughness != NULL ? metallic_roughness->result.width : 0u,
+        metallic_roughness != NULL ? metallic_roughness->result.height : 0u,
+        &composed,
+        &composed_width,
+        &composed_height
+    );
+    btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_CONVERT, compose_since, (uint64_t)composed_width * composed_height * 4u,
+        (uint64_t)composed_width * composed_height);
+    if (!composed_ok) {
+        return btbh_gpu_model_prepared_refuse(slot, "Could not compose glTF ORM texture", NULL);
+    }
+    if (prepared->orm_count == prepared->orm_capacity) {
+        BTBHGPUPreparedOrm *grown = btbh_gpu_model_grown(prepared->orms, &prepared->orm_capacity, sizeof(*grown));
+        if (grown == NULL) {
+            free(composed);
+            return false;
+        }
+        prepared->orms = grown;
+    }
+    BTBHGPUPreparedOrm *orm = &prepared->orms[prepared->orm_count];
+    orm->occlusion = slot->occlusion_image;
+    orm->metallic_roughness = slot->metallic_roughness_image;
+    orm->pixels = composed;
+    orm->width = composed_width;
+    orm->height = composed_height;
+    slot->orm = prepared->orm_count++;
+    return true;
+}
+
+/* Each image taken from the decode set in queue order (or read and decoded here) and kept, SDL's error of a failed
+   read with it; then each ORM slot's outcome; then the pixels only ORMs read freed. False without memory. */
+static bool btbh_gpu_model_prepare_images(
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUDecodeSet *set
+) {
+    for (uint32_t index = 0u; index < prepared->image_count; index += 1u) {
+        BTBHGPUPreparedImage *image = &prepared->images[index];
+        const BTBHGPUDecodeResult *taken = image->path != NULL
+            ? btbh_gpu_decode_set_take_file(set, image->path)
+            : btbh_gpu_decode_set_take_memory(set, image->memory, image->memory_size);
+        if (taken != NULL) {
+            image->result = *taken;
+            image->result.read_error = NULL;
+            image->result.read_error_set = false;
+            if (taken->read_error_set) {
+                /* (A worker's read error, as load_ex sets it again on its thread.) */
+                image->result.read_error = btbh_gpu_model_string_copy(taken->read_error);
+                image->result.read_error_set = image->result.read_error != NULL;
+            }
+            bool read_here = false;
+            image->pixels = btbh_gpu_decode_set_keep(set, taken, &read_here);
+            const char *error = SDL_GetError();
+            if (!image->result.read_ok && read_here && !image->result.read_error_set && error != NULL &&
+                error[0] != '\0') {
+                /* (This thread's read failed: its SDL error, which load_ex's own read would leave on the device
+                   thread, kept for the create to set again.) */
+                image->result.read_error = btbh_gpu_model_string_copy(error);
+                image->result.read_error_set = image->result.read_error != NULL;
+            }
+        } else {
+            image->pixels = btbh_gpu_decode_here(image->path, image->memory, image->memory_size, &image->result);
+        }
+        image->result.pixels = image->pixels;
+        /* (cgltf's buffers go with the prepare.) */
+        image->memory = NULL;
+    }
+    for (uint32_t index = 0u; index < prepared->slot_count; index += 1u) {
+        BTBHGPUPreparedSlot *slot = &prepared->slots[index];
+        if (slot->kind == BTBH_GPU_PREPARED_SLOT_ORM && !btbh_gpu_model_prepare_orm_outcome(prepared, slot)) {
+            return false;
+        }
+    }
+    for (uint32_t index = 0u; index < prepared->image_count; index += 1u) {
+        BTBHGPUPreparedImage *image = &prepared->images[index];
+        if (image->single_slots == 0u) {
+            btbh_gpu_decode_pixels_free(image->pixels);
+            image->pixels = NULL;
+            image->result.pixels = NULL;
+        }
+    }
+    return true;
+}
+
+void btbh_gpu_model_prepared_destroy(BTBHGPUModelPrepared *prepared) {
+    if (prepared == NULL) {
+        return;
+    }
+    if (prepared->primitives != NULL) {
+        for (uint32_t index = 0u; index < prepared->primitive_count; index += 1u) {
+            BTBHGPUPreparedPrimitive *primitive = &prepared->primitives[index];
+            free(primitive->kept.positions);
+            free(primitive->kept.indices);
+            free(primitive->kept.joint_bounds);
+            free(primitive->vertices);
+        }
+    }
+    for (uint32_t index = 0u; index < prepared->slot_count; index += 1u) {
+        BTBHGPUPreparedSlot *slot = &prepared->slots[index];
+        free(slot->share_path);
+        free(slot->share_second_path);
+        free(slot->message);
+        free(slot->error);
+    }
+    for (uint32_t index = 0u; index < prepared->image_count; index += 1u) {
+        BTBHGPUPreparedImage *image = &prepared->images[index];
+        free(image->path);
+        free(image->result.read_error);
+        btbh_gpu_decode_pixels_free(image->pixels);
+    }
+    for (uint32_t index = 0u; index < prepared->orm_count; index += 1u) {
+        free(prepared->orms[index].pixels);
+    }
+    free(prepared->orms);
+    free(prepared->images);
+    free(prepared->slots);
+    free(prepared->materials);
+    free(prepared->primitives);
+    free(prepared->path);
+    free(prepared);
+}
+
+/* The prepare: load_ex's checks and messages (but its window's), its parse (from the file or the bytes), its counts,
+   its materials' factors; with textures every slot's source and each image queued, every primitive unpacked while the
+   workers decode, then the images taken and kept and the ORMs composed; the set ended before cgltf_free (its embedded
+   jobs point into cgltf's buffers). */
+static BTBHGPUModelPrepared *btbh_gpu_model_prepare_body(
+    const void *bytes,
+    size_t byte_count,
+    bool from_memory,
+    const char *path,
+    uint32_t import_flags,
+    BTBHGPUModelReport *report
+) {
+    memset(report, 0, sizeof(*report));
+    if (path == NULL) {
+        btbh_gpu_model_refuse(report, "Model path is NULL");
+        return NULL;
+    }
+    if (from_memory && bytes == NULL) {
+        btbh_gpu_model_refuse(report, "Model bytes are NULL");
+        return NULL;
+    }
+    if (from_memory && byte_count == 0u) {
+        btbh_gpu_model_refuse(report, "Model byte count is 0");
+        return NULL;
+    }
+
+    cgltf_options options = {0};
+    options.file.read = btbh_gpu_model_file_read;
+    options.file.release = btbh_gpu_model_file_release;
+    cgltf_data *data = NULL;
+    const cgltf_result result = from_memory
+        ? btbh_gpu_model_parse_memory(&options, bytes, byte_count, path, &data)
+        : btbh_gpu_model_parse(&options, path, &data);
+    if (result != cgltf_result_success || data == NULL) {
+        /* (No Assimp fallback: its C API keeps its error in a global without a lock.) */
+        cgltf_free(data);
+        btbh_gpu_model_error(report, "Could not parse glTF model");
+        return NULL;
+    }
+    if (data->materials_count >= UINT32_MAX) {
+        cgltf_free(data);
+        btbh_gpu_model_error(report, "glTF material count exceeds GPU limits");
+        return NULL;
+    }
+    const uint32_t primitive_count = btbh_gpu_model_primitive_count(data);
+    if (primitive_count == 0u) {
+        cgltf_free(data);
+        btbh_gpu_model_error(report, "glTF model contains no instantiated triangle meshes");
+        return NULL;
+    }
+
+    BTBHGPUModelPrepared *prepared = calloc(1, sizeof(*prepared));
+    if (prepared != NULL) {
+        prepared->path = btbh_gpu_model_string_copy(path);
+    }
+    if (prepared == NULL || prepared->path == NULL) {
+        free(prepared);
+        cgltf_free(data);
+        btbh_gpu_model_error(report, "Could not allocate GPU model resource");
+        return NULL;
+    }
+    prepared->import_flags = import_flags;
+    prepared->primitives = calloc(primitive_count, sizeof(*prepared->primitives));
+    if (prepared->primitives == NULL) {
+        cgltf_free(data);
+        btbh_gpu_model_prepared_destroy(prepared);
+        btbh_gpu_model_error(report, "Could not allocate GPU model meshes");
+        return NULL;
+    }
+    prepared->primitive_count = primitive_count;
+    prepared->material_count = (uint32_t) data->materials_count + 1u;
+    prepared->materials = calloc(prepared->material_count, sizeof(*prepared->materials));
+    if (prepared->materials == NULL) {
+        cgltf_free(data);
+        btbh_gpu_model_prepared_destroy(prepared);
+        btbh_gpu_model_error(report, "Could not allocate GPU model materials");
+        return NULL;
+    }
+    for (uint32_t index = 0u; index < prepared->material_count; index += 1u) {
+        btbh_gpu_model_material_default(&prepared->materials[index]);
+    }
+    for (cgltf_size index = 0u; index < data->materials_count; index += 1u) {
+        btbh_gpu_model_material_factors(&prepared->materials[index + 1u], &data->materials[index]);
+    }
+
+    const bool load_material_textures =
+        (import_flags & BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES) == 0u;
+    const bool share_external_textures =
+        (import_flags & BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES) != 0u;
+    BTBHGPUDecodeSet *decode_set = NULL;
+    bool valid = true;
+    if (load_material_textures && data->materials_count > 0u) {
+        /* (Every image the create's slots will read queued, the window's share cache unknown here: one job a
+           source.) */
+        decode_set = btbh_gpu_decode_set_create();
+        const uint64_t queue_since = btbh_gpu_load_clock();
+        valid = btbh_gpu_model_prepare_slots(prepared, data, path, share_external_textures, decode_set);
+        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_DECODE_QUEUE, queue_since, 0u, 0u);
+        if (!valid) {
+            btbh_gpu_model_error(report, "Could not allocate GPU model materials");
+        }
+    }
+    for (uint32_t axis = 0; axis < 3u; axis += 1u) {
+        prepared->minimum[axis] = FLT_MAX;
+        prepared->maximum[axis] = -FLT_MAX;
+    }
+
+    if (valid) {
+        const uint64_t geometry_since = btbh_gpu_load_clock();
+        uint32_t output_index = 0u;
+        for (cgltf_size node_index = 0; valid && node_index < data->nodes_count; node_index += 1) {
+            const cgltf_node *node = &data->nodes[node_index];
+            const cgltf_mesh *mesh = node->mesh;
+            if (mesh == NULL) {
+                continue;
+            }
+            float world_transform[16];
+            bool reverse = false;
+            const float *vertex_transform = btbh_gpu_model_node_bake(node, world_transform, &reverse);
+            for (cgltf_size primitive_index = 0; valid && primitive_index < mesh->primitives_count;
+                    primitive_index += 1) {
+                const cgltf_primitive *primitive = &mesh->primitives[primitive_index];
+                if (!btbh_gpu_model_primitive_drawn(primitive)) {
+                    continue;
+                }
+                BTBHGPUPreparedPrimitive *destination = &prepared->primitives[output_index];
+                btbh_gpu_model_primitive_slots(data, node, primitive, &destination->kept);
+                uint32_t *indices = NULL;
+                uint32_t index_count = 0u;
+                BTBHGPUModelUnpacked unpacked;
+                memset(&unpacked, 0, sizeof(unpacked));
+                valid =
+                    btbh_gpu_model_read_indices(primitive, &indices, &index_count) &&
+                    btbh_gpu_model_unpack_vertices(prepared->minimum, prepared->maximum, data, mesh, primitive_index,
+                        vertex_transform, reverse, &indices, &index_count, &unpacked) &&
+                    btbh_gpu_model_keep_vertices(&unpacked, &destination->kept);
+                if (valid) {
+                    btbh_gpu_model_reverse_indices(indices, index_count, reverse);
+                    destination->kept.indices = indices;
+                    destination->kept.index_count = indices != NULL ? index_count : 0u;
+                    destination->vertices = unpacked.drawn;
+                    if (unpacked.drawn == unpacked.vertices) {
+                        unpacked.vertices = NULL;
+                    }
+                    unpacked.drawn = NULL;
+                } else {
+                    free(indices);
+                }
+                btbh_gpu_model_unpacked_free(&unpacked);
+                output_index += 1u;
+            }
+        }
+        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_GEOMETRY_DECODE, geometry_since, 0u, 0u);
+        if (!valid || output_index != primitive_count) {
+            /* (load_ex's message: SDL's error on this thread.) */
+            btbh_gpu_model_error(report, SDL_GetError());
+            valid = false;
+        }
+    }
+    if (valid && !btbh_gpu_model_prepare_images(prepared, decode_set)) {
+        btbh_gpu_model_error(report, "Could not allocate GPU model materials");
+        valid = false;
+    }
+    btbh_gpu_decode_set_destroy(decode_set);
+    cgltf_free(data);
+    if (!valid) {
+        btbh_gpu_model_prepared_destroy(prepared);
+        return NULL;
+    }
+
+    report->result = BTBH_GPU_OK;
+    report->minimum_x = prepared->minimum[0];
+    report->minimum_y = prepared->minimum[1];
+    report->minimum_z = prepared->minimum[2];
+    report->maximum_x = prepared->maximum[0];
+    report->maximum_y = prepared->maximum[1];
+    report->maximum_z = prepared->maximum[2];
+    report->mesh_count = prepared->primitive_count;
+    report->material_count = prepared->material_count;
+    return prepared;
+}
+
+/* (A call of the load log of its own, kept apart: BTBH_GPU_LOAD_CALL_MODEL_PREPARE.) */
+BTBHGPUModelPrepared *btbh_gpu_model_prepare(
+    const char *path,
+    uint32_t import_flags,
+    BTBHGPUModelReport *report
+) {
+    if (report == NULL) {
+        return NULL;
+    }
+    BTBHGPULoadScope load_scope;
+    btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL_PREPARE, path);
+    BTBHGPUModelPrepared *prepared = btbh_gpu_model_prepare_body(NULL, 0u, false, path, import_flags, report);
+    btbh_gpu_load_scope_end(&load_scope, prepared != NULL);
+    return prepared;
+}
+
+BTBHGPUModelPrepared *btbh_gpu_model_prepare_memory(
+    const void *bytes,
+    size_t byte_count,
+    const char *path,
+    uint32_t import_flags,
+    BTBHGPUModelReport *report
+) {
+    if (report == NULL) {
+        return NULL;
+    }
+    BTBHGPULoadScope load_scope;
+    btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL_PREPARE, path);
+    BTBHGPUModelPrepared *prepared =
+        btbh_gpu_model_prepare_body(bytes, byte_count, true, path, import_flags, report);
+    btbh_gpu_load_scope_end(&load_scope, prepared != NULL);
+    return prepared;
+}
+
+/* One slot's texture at its turn, as load_ex's loop makes it: the share cache asked first, then the recorded refusal,
+   else the texture from the kept pixels with load_ex's call (btbh_gpu_window_texture_load_decoded for a single
+   texture, _create_rgba8_mipmapped for an ORM), counted and shared as load_ex does. False with the report's message. */
+static bool btbh_gpu_model_create_slot(
+    BTBHGPUModel *model,
+    const BTBHGPUModelPrepared *prepared,
+    const BTBHGPUPreparedSlot *slot,
+    bool share,
+    BTBHGPUModelReport *report
+) {
+    BTBHGPUWindow *window = model->owner;
+    BTBHGPUModelMaterialInfo *material = &model->materials[slot->material];
+    BTBHGPUTexture **texture =
+        slot->field == BTBH_GPU_PREPARED_FIELD_ALBEDO ? &material->albedo_texture
+        : slot->field == BTBH_GPU_PREPARED_FIELD_ORM ? &material->orm_texture
+        : slot->field == BTBH_GPU_PREPARED_FIELD_NORMAL ? &material->normal_texture
+        : &material->emission_texture;
+    const bool orm = slot->field == BTBH_GPU_PREPARED_FIELD_ORM;
+    if (slot->share_asked) {
+        BTBHGPUModelTextureShare *existing = btbh_gpu_model_texture_share_find(window, slot->share_path,
+            slot->share_second_path, slot->format, orm);
+        if (existing != NULL) {
+            existing->reference_count += 1u;
+            *texture = existing->texture;
+            btbh_gpu_load_share(BTBH_GPU_LOAD_SHARE_HIT,
+                (uint64_t)existing->texture->width * existing->texture->height * 4u);
+            return true;
+        }
+    }
+    if (slot->kind == BTBH_GPU_PREPARED_SLOT_REFUSED) {
+        if (slot->error != NULL) {
+            SDL_SetError("%s", slot->error);
+        }
+        btbh_gpu_model_error(report, slot->message);
+        return false;
+    }
+    BTBHGPUTextureReport texture_report = {0};
+    if (orm) {
+        const BTBHGPUPreparedOrm *composed = &prepared->orms[slot->orm];
+        *texture = btbh_gpu_window_texture_create_rgba8_mipmapped(
+            window,
+            composed->pixels,
+            composed->width,
+            composed->height,
+            BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
+            BTBH_GPU_TEXTURE_WRAP_REPEAT,
+            &texture_report
+        );
+        if (*texture == NULL) {
+            btbh_gpu_model_error(
+                report,
+                texture_report.message[0] != '\0'
+                    ? texture_report.message
+                    : "Could not upload composed glTF ORM texture"
+            );
+            return false;
+        }
+        btbh_gpu_load_share(
+            slot->share_asked ? BTBH_GPU_LOAD_SHARE_MISS : share ? BTBH_GPU_LOAD_SHARE_EMBEDDED
+                                                                 : BTBH_GPU_LOAD_SHARE_UNSHARED,
+            (uint64_t)composed->width * composed->height * 4u);
+    } else {
+        const BTBHGPUPreparedImage *image = &prepared->images[slot->image];
+        *texture = btbh_gpu_window_texture_load_decoded(
+            window,
+            &image->result,
+            1u,
+            BTBH_GPU_TEXTURE_FILTER_TRILINEAR,
+            BTBH_GPU_TEXTURE_WRAP_REPEAT,
+            slot->format,
+            &texture_report
+        );
+        if (*texture == NULL) {
+            btbh_gpu_model_error(
+                report,
+                texture_report.message[0] != '\0'
+                    ? texture_report.message
+                    : slot->embedded ? "Could not decode or upload embedded glTF texture"
+                                     : "Could not decode or upload external glTF texture"
+            );
+            return false;
+        }
+        btbh_gpu_load_share(
+            slot->embedded ? BTBH_GPU_LOAD_SHARE_EMBEDDED
+            : slot->share_asked ? BTBH_GPU_LOAD_SHARE_MISS : BTBH_GPU_LOAD_SHARE_UNSHARED,
+            (uint64_t)(*texture)->width * (*texture)->height * 4u);
+    }
+    if (slot->share_asked) {
+        /* (Copies: the prepared model keeps its keys until the create succeeds. Without memory for them the texture
+           stays the model's own, as when load_ex's share can't be allocated.) */
+        char *path = btbh_gpu_model_string_copy(slot->share_path);
+        char *second_path = btbh_gpu_model_string_copy(slot->share_second_path);
+        if ((slot->share_path == NULL || path != NULL) && (slot->share_second_path == NULL || second_path != NULL)) {
+            btbh_gpu_model_texture_share_add(window, *texture, path, second_path, slot->format, orm);
+        } else {
+            free(second_path);
+            free(path);
+        }
+    }
+    return true;
+}
+
+static BTBHGPUModel *btbh_gpu_window_model_create_prepared_body(
+    BTBHGPUWindow *window,
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUModelReport *report
+) {
+    memset(report, 0, sizeof(*report));
+    const char *refusal =
+        window == NULL ? "Window is NULL"
+        : prepared == NULL ? "Prepared model is NULL"
+        : prepared->spent ? "Prepared model was already created"
+        : !window->claimed || window->device == NULL ? "Window is not claimed"
+        : window->device->gpu == NULL || window->device->shutdown ? "Window's device is shut down"
+        : NULL;
+    if (refusal != NULL) {
+        btbh_gpu_model_refuse(report, refusal);
+        return NULL;
+    }
+
+    /* (load_ex's allocations, links and messages.) */
+    BTBHGPUModel *model = calloc(1, sizeof(*model));
+    if (model == NULL) {
+        btbh_gpu_model_error(report, "Could not allocate GPU model resource");
+        return NULL;
+    }
+    btbh_gpu_model_set_debug_name(model, prepared->path);
+    model->primitives = calloc(prepared->primitive_count, sizeof(*model->primitives));
+    if (model->primitives == NULL) {
+        free(model);
+        btbh_gpu_model_error(report, "Could not allocate GPU model meshes");
+        return NULL;
+    }
+    model->owner = window;
+    model->next = window->model_head;
+    if (window->model_head != NULL) {
+        window->model_head->previous = model;
+    }
+    window->model_head = model;
+    model->primitive_count = prepared->primitive_count;
+    model->material_count = prepared->material_count;
+    model->materials = calloc(model->material_count, sizeof(*model->materials));
+    if (model->materials == NULL) {
+        btbh_gpu_model_error(report, "Could not allocate GPU model materials");
+        btbh_gpu_model_destroy(model);
+        return NULL;
+    }
+    memcpy(model->materials, prepared->materials, model->material_count * sizeof(*model->materials));
+    const bool share = (prepared->import_flags & BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES) != 0u;
+    for (uint32_t index = 0u; index < prepared->slot_count; index += 1u) {
+        if (!btbh_gpu_model_create_slot(model, prepared, &prepared->slots[index], share, report)) {
+            btbh_gpu_model_destroy(model);
+            return NULL;
+        }
+    }
+    for (uint32_t axis = 0; axis < 3u; axis += 1u) {
+        model->minimum[axis] = prepared->minimum[axis];
+        model->maximum[axis] = prepared->maximum[axis];
+    }
+    /* Each primitive's vertex range, then its index range, from the borrowed arrays (the model's own pointers stay
+       unset until every upload is made, so a failure's destroy frees nothing of the prepared model). */
+    for (uint32_t index = 0u; index < prepared->primitive_count; index += 1u) {
+        const BTBHGPUPreparedPrimitive *source = &prepared->primitives[index];
+        BTBHGPUModelPrimitive *destination = &model->primitives[index];
+        destination->skin_index = source->kept.skin_index;
+        destination->material_slot = source->kept.material_slot;
+        const bool uploaded =
+            btbh_gpu_model_upload_vertices(
+                model,
+                destination,
+                source->vertices,
+                source->kept.vertex_count * (uint32_t) sizeof(BTBHGPUModelVertex)
+            ) &&
+            (source->kept.indices == NULL ||
+                btbh_gpu_model_upload_indices(
+                    model,
+                    destination,
+                    source->kept.indices,
+                    source->kept.index_count * (uint32_t) sizeof(uint32_t)
+                ));
+        if (!uploaded) {
+            btbh_gpu_model_error(report, SDL_GetError());
+            btbh_gpu_model_destroy(model);
+            return NULL;
+        }
+    }
+
+    /* Made: the kept arrays move into the model; the drawn vertices and the pixels go; the prepared model is spent. */
+    for (uint32_t index = 0u; index < prepared->primitive_count; index += 1u) {
+        BTBHGPUPreparedPrimitive *source = &prepared->primitives[index];
+        BTBHGPUModelPrimitive *destination = &model->primitives[index];
+        destination->positions = source->kept.positions;
+        destination->indices = source->kept.indices;
+        destination->joint_bounds = source->kept.joint_bounds;
+        destination->joint_bound_count = source->kept.joint_bound_count;
+        destination->vertex_count = source->kept.vertex_count;
+        destination->index_count = source->kept.index_count;
+        source->kept.positions = NULL;
+        source->kept.indices = NULL;
+        source->kept.joint_bounds = NULL;
+        free(source->vertices);
+        source->vertices = NULL;
+    }
+    for (uint32_t index = 0u; index < prepared->image_count; index += 1u) {
+        btbh_gpu_decode_pixels_free(prepared->images[index].pixels);
+        prepared->images[index].pixels = NULL;
+        prepared->images[index].result.pixels = NULL;
+    }
+    for (uint32_t index = 0u; index < prepared->orm_count; index += 1u) {
+        free(prepared->orms[index].pixels);
+        prepared->orms[index].pixels = NULL;
+    }
+    prepared->spent = true;
+
+    report->result = BTBH_GPU_OK;
+    report->minimum_x = model->minimum[0];
+    report->minimum_y = model->minimum[1];
+    report->minimum_z = model->minimum[2];
+    report->maximum_x = model->maximum[0];
+    report->maximum_y = model->maximum[1];
+    report->maximum_z = model->maximum[2];
+    report->mesh_count = model->primitive_count;
+    report->material_count = model->material_count;
+    return model;
+}
+
+/* (A call of the load log, counted with the models: BTBH_GPU_LOAD_CALL_MODEL_CREATE.) */
+BTBHGPUModel *btbh_gpu_window_model_create_prepared(
+    BTBHGPUWindow *window,
+    BTBHGPUModelPrepared *prepared,
+    BTBHGPUModelReport *report
+) {
+    if (report == NULL) {
+        return NULL;
+    }
+    BTBHGPULoadScope load_scope;
+    btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL_CREATE, prepared != NULL ? prepared->path : NULL);
+    BTBHGPUModel *model = btbh_gpu_window_model_create_prepared_body(window, prepared, report);
+    btbh_gpu_load_scope_end(&load_scope, model != NULL);
+    return model;
 }
 
 int32_t btbh_gpu_model_material_slot(

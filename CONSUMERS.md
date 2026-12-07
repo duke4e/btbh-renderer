@@ -372,9 +372,19 @@ byte): RFC 0028 phase 2, the height fade's temporal pattern for v2's see-through
 the phone TAAU runs, the stable pattern on every other frame, and so always on Metal, which has neither;
 `BTBH_GPU_SCENE_HEIGHT_FADE=stable` beside `=temporal`). A window that never calls it draws as 0.34.0.
 
+Coming in 0.37.0 (`feature/0.37.0-model-prepare`, not released; no shader changes): RFC 0025 phase 1, a model
+prepared on any thread and made on the device thread, for v2's kaiju picker. `btbh_gpu_model_prepare` and
+`_prepare_memory` read the file (or take its bytes), parse the glTF, unpack the geometry into the renderer's layout and,
+unless textures are ignored, decode the images, into CPU memory only; `btbh_gpu_window_model_create_prepared` makes the
+textures and uploads the geometry with `load_ex`'s calls in its order, its model, materials, share cache and upload
+batch `load_ex`'s to the byte; `btbh_gpu_model_prepared_destroy`; `BTBH_GPU_HAS_MODEL_PREPARE`; the Swift layer's
+`GPUModelPrepared` and `createModel(_:)`. With `IGNORE_MATERIAL_TEXTURES` the device thread's call falls to 2.6-6.7 %
+of `load_ex`'s over v2's twelve kaiju models on the desktop (beast01 about 1.3 ms of v2's 18.7 ms). `load_ex` keeps its
+results to the byte: a host that doesn't call the new functions loads as before.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
-phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025, draft),
+phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),
 the ground fog's phase 2 (RFC 0030: the cascades' light in the fog, parked until a host ships cascades), the compile's
 margin on a hot phone; then multi-draw indirect (RFC 0011 phase 2), the frame thread (RFC 0015 phase 1b), FSR 3 over two
 views and bloom per view (RFC 0014 phases 2 and 3), BC texture formats (RFC 0008 phase 2), and descriptor pools made

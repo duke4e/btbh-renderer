@@ -2145,6 +2145,19 @@ const BTBHGPUDecodeResult *btbh_gpu_decode_set_take_file(BTBHGPUDecodeSet *set, 
 const BTBHGPUDecodeResult *btbh_gpu_decode_set_take_memory(BTBHGPUDecodeSet *set, const uint8_t *bytes, size_t size);
 /* The loop is done with a taken result's pixels (the texture is made, the ORM composed). */
 void btbh_gpu_decode_set_give_back(BTBHGPUDecodeSet *set, const BTBHGPUDecodeResult *result);
+/* (Since 0.37.0, btbh_gpu_model_prepare) The caller's only take of a result is done, and it keeps the pixels: they are
+   handed over (NULL when the decode failed; freed with btbh_gpu_decode_pixels_free) and leave the set's held bytes,
+   so the bound no longer counts them; the rest of the result stays the set's. *read_here (may be NULL): the result's
+   last read ran on the calling thread, so after a failed read SDL's error there is the read's own (a worker's is in
+   read_error). */
+uint8_t *btbh_gpu_decode_set_keep(BTBHGPUDecodeSet *set, const BTBHGPUDecodeResult *result, bool *read_here);
+/* (Since 0.37.0, btbh_gpu_model_prepare without a set) A source read and decoded on the calling thread as a set's job
+   runs there (a file by its path, else `size` bytes at `memory`), timed into the thread's load call as one: `result`
+   says what happened (its read_error, set after a failed read to SDL's error there, is the caller's to free); its
+   pixels are returned, the caller's (btbh_gpu_decode_pixels_free), NULL when the decode failed. */
+uint8_t *btbh_gpu_decode_here(const char *path, const uint8_t *memory, size_t size, BTBHGPUDecodeResult *result);
+/* Frees pixels from btbh_gpu_decode_set_keep or btbh_gpu_decode_here (stb_image's). */
+void btbh_gpu_decode_pixels_free(uint8_t *pixels);
 /* Cancels the set's jobs no worker has started, then waits for the running ones (cancelling any a worker gives back
    meanwhile), frees every job and its pixels. */
 void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set);
@@ -2194,7 +2207,9 @@ void btbh_gpu_decode_test_stats(BTBHGPUDecodeTestStats *stats);
    BTBH_GPU_LOG_LOADS=1 (read once, at the first load call; anything but "1" or "2" is off) times every load call's steps
    on its calling thread (SDL_GetTicksNS): btbh_gpu_window_model_load_ex and _load, btbh_gpu_animation_library_load,
    btbh_gpu_window_texture_load_format and the public loads on it, btbh_gpu_window_texture_load_memory_format and its
-   public load. A call made inside another (a model's textures) counts in the outer one. The steps: the file reads
+   public load; since 0.37.0 btbh_gpu_model_prepare and _prepare_memory (on any thread, summed apart: below) and
+   btbh_gpu_window_model_create_prepared. A call made inside another (a model's textures) counts in the outer one.
+   The steps: the file reads
    (model files: glb, gltf and their buffers; image files), cgltf's parse, buffers and validation, the image decodes by
    format with their pixels, the CPU conversions (an ORM's composition, a decode's copy), the textures' creation (texture
    and sampler), their uploads' recording (staging, the copy into it, the copy pass; the upload batch's submits inside
@@ -2227,10 +2242,16 @@ typedef enum BTBHGPULoadStep {
     BTBH_GPU_LOAD_STEP_BATCH_SUBMIT,    /* the upload batch's submits inside a load (inside the uploads above) */
     BTBH_GPU_LOAD_STEP_COUNT
 } BTBHGPULoadStep;
+/* Since 0.37.0 (RFC 0025 phase 1): a model's prepare (btbh_gpu_model_prepare and _prepare_memory, on any thread) is a
+   call of its own whose sums are kept apart from the others' (the report's "prepared off the device thread" line: the
+   device thread's lines keep their words and totals); a create (btbh_gpu_window_model_create_prepared) counts with the
+   models. */
 typedef enum BTBHGPULoadCall {
     BTBH_GPU_LOAD_CALL_MODEL = 0,
     BTBH_GPU_LOAD_CALL_ANIMATIONS,
     BTBH_GPU_LOAD_CALL_TEXTURE,
+    BTBH_GPU_LOAD_CALL_MODEL_PREPARE,
+    BTBH_GPU_LOAD_CALL_MODEL_CREATE,
     BTBH_GPU_LOAD_CALL_COUNT
 } BTBHGPULoadCall;
 typedef enum BTBHGPULoadShare {
@@ -2284,6 +2305,9 @@ void btbh_gpu_load_times_report(bool shutdown);
 void btbh_gpu_load_log_test_set_level(uint8_t level);
 void btbh_gpu_load_times_totals(BTBHGPULoadScope *totals, uint32_t *calls, uint32_t *distinct_sources,
     uint32_t *repeated_sources);
+/* Test-only (btbh_gpu_model_prepare_smoke, since 0.37.0): the prepares' sums so far, kept apart (above), and their
+   count. */
+void btbh_gpu_load_times_prepared(BTBHGPULoadScope *totals, uint32_t *calls);
 void btbh_gpu_load_times_forget(void);
 
 #endif

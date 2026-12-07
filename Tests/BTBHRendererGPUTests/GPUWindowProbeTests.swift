@@ -4096,6 +4096,93 @@ final class GPUWindowProbeTests: XCTestCase {
         GPUWindowProbe.destroyModel(second.pointer)
     }
 
+    /// (Since 0.37.0, RFC 0025 phase 1) A model prepared on another thread and made here is `loadModel`'s: its
+    /// metadata, its material factors, the share cache's textures; a spent one and the prepare's failures throw.
+    func testPreparedModelIsMadeAsLoadModelMakesIt() throws {
+        XCTAssertEqual(BTBH_GPU_HAS_MODEL_PREPARE, 1)
+        let probe = try GPUWindowProbe(
+            request: .platformDefault,
+            title: "BTBH prepared model",
+            width: 320,
+            height: 180,
+            hidden: true,
+            debugMode: true
+        )
+        defer { probe.shutdown() }
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let path = packageRoot
+            .appendingPathComponent(
+                "Tests/Fixtures/material-factor-triangle.gltf"
+            )
+            .path
+        let flags: ModelImportFlags = [.meshData, .shareExternalTextures]
+
+        final class Prepared: @unchecked Sendable {
+            var result: Result<GPUModelPrepared, Error>?
+            var onMainThread = true
+        }
+        let box = Prepared()
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            box.onMainThread = Thread.isMainThread
+            box.result = Result { try GPUModelPrepared(path: path, flags: flags) }
+            done.signal()
+        }
+        thread.start()
+        done.wait()
+        XCTAssertFalse(box.onMainThread)
+        let prepared = try XCTUnwrap(box.result).get()
+
+        let loaded = try probe.loadModel(path: path, flags: flags)
+        defer { GPUWindowProbe.destroyModel(loaded.pointer) }
+        XCTAssertEqual(prepared.bounds, loaded.metadata.bounds)
+        XCTAssertEqual(prepared.meshCount, loaded.metadata.meshCount)
+        XCTAssertEqual(prepared.materialCount, loaded.metadata.materialCount)
+        let created = try probe.createModel(prepared)
+        defer { GPUWindowProbe.destroyModel(created.pointer) }
+        XCTAssertEqual(created.metadata, loaded.metadata)
+        // Every factor, and the loaded model's textures (the share cache gave them).
+        XCTAssertEqual(created.materials, loaded.materials)
+        XCTAssertNotNil(created.materials[1].normalTexture)
+        XCTAssertNotNil(created.materials[1].ormTexture)
+        XCTAssertThrowsError(try probe.createModel(prepared)) { error in
+            XCTAssertEqual(
+                error as? GPUModelProbeError,
+                .operationFailed(message: "Prepared model was already created")
+            )
+        }
+
+        // From the file's bytes, without sharing: textures of its own.
+        let bytes = try [UInt8](Data(contentsOf: URL(fileURLWithPath: path)))
+        let fromBytes = try GPUModelPrepared(
+            bytes: bytes,
+            path: path,
+            flags: [.meshData]
+        )
+        let own = try probe.createModel(fromBytes)
+        defer { GPUWindowProbe.destroyModel(own.pointer) }
+        XCTAssertEqual(own.metadata, loaded.metadata)
+        XCTAssertNotNil(own.materials[1].normalTexture)
+        XCTAssertNotEqual(own.materials[1].normalTexture, loaded.materials[1].normalTexture)
+
+        XCTAssertThrowsError(
+            try GPUModelPrepared(
+                path: packageRoot
+                    .appendingPathComponent("Tests/Fixtures/no-such-model.gltf")
+                    .path
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? GPUModelProbeError,
+                .operationFailed(message: "Could not parse glTF model")
+            )
+        }
+        XCTAssertThrowsError(try GPUModelPrepared(bytes: [], path: path))
+    }
+
     func testAssimpOBJImportPreservesLegacyMaterialFactors() throws {
         let probe = try GPUWindowProbe(
             request: .platformDefault,

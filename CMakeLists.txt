@@ -1779,6 +1779,40 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(NAME btbh_gpu_decode_pool_smoke COMMAND btbh_gpu_decode_pool_smoke)
         set_tests_properties(btbh_gpu_decode_pool_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
+        # A model prepared on another thread and created on the device thread (since 0.37.0, RFC 0025 phase 1) against
+        # btbh_gpu_window_model_load_ex in a second window, byte for byte: the reports, every model and primitive field,
+        # the vertex and index bytes read back, the materials, every texture's texels and sharing, the share caches and
+        # arenas; static, skinned and flat-normal models, glTF and GLB, external and embedded images, texture and
+        # prepare failures; no decode workers and 2; the refusals; prepares with no device and through the last
+        # device's shutdown; hidden windows.
+        add_executable(btbh_gpu_model_prepare_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_model_prepare_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_model_prepare_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_model_prepare_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_model_prepare_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_model_prepare_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_model_prepare_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(NAME btbh_gpu_model_prepare_smoke COMMAND btbh_gpu_model_prepare_smoke)
+        set_tests_properties(btbh_gpu_model_prepare_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # stb_image's decode as built (since 0.27.0 STBI_NEON on arm64, SSE2 on x86) against its generic C path and a
         # stored hash of Fixtures/decode-check.jpg's pixels made on x86: on the Mac it proves the NEON path's bytes. No GPU.
         add_executable(btbh_gpu_stb_decode_test

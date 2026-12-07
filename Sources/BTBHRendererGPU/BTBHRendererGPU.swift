@@ -423,7 +423,8 @@ public final class GPUDeviceProbe {
         }
     }
 
-    fileprivate static func string<T>(from value: inout T) -> String {
+    /// (Nonisolated: a pure conversion, also for `GPUModelPrepared`, made on any thread.)
+    fileprivate nonisolated static func string<T>(from value: inout T) -> String {
         withUnsafePointer(to: &value) { pointer in
             pointer.withMemoryRebound(
                 to: CChar.self,
@@ -530,6 +531,63 @@ struct GPUModelProbeResource {
     let pointer: OpaquePointer
     let metadata: ModelMetadata
     let materials: [GPUSceneMaterialProbe]
+}
+
+/// A model read, parsed and unpacked on any thread (since 0.37.0, RFC 0025 phase 1: `btbh_gpu_model_prepare`), for
+/// `GPUWindowProbe.createModel(_:)` on the device thread. It holds CPU memory only (no window, device or texture);
+/// `deinit` frees it, created or not. Made and dropped on any thread; one call at a time uses it.
+final class GPUModelPrepared: @unchecked Sendable {
+    let pointer: OpaquePointer
+    /// The prepare's report: the bounds and counts the created model's report will have.
+    let bounds: RenderBounds3
+    let meshCount: Int
+    let materialCount: Int
+
+    /// The glTF or GLB file at `path` (no Assimp fallback), read on the calling thread.
+    convenience init(path: String, flags: ModelImportFlags = []) throws {
+        var report = BTBHGPUModelReport()
+        let prepared = path.withCString { pathPointer in
+            btbh_gpu_model_prepare(pathPointer, flags.rawValue, &report)
+        }
+        try self.init(prepared: prepared, report: &report)
+    }
+
+    /// The same from the file's bytes, read during the call only: `path` names the model and resolves its external
+    /// buffers and images.
+    convenience init(bytes: [UInt8], path: String, flags: ModelImportFlags = []) throws {
+        var report = BTBHGPUModelReport()
+        let prepared = bytes.withUnsafeBytes { buffer in
+            path.withCString { pathPointer in
+                btbh_gpu_model_prepare_memory(
+                    buffer.baseAddress,
+                    buffer.count,
+                    pathPointer,
+                    flags.rawValue,
+                    &report
+                )
+            }
+        }
+        try self.init(prepared: prepared, report: &report)
+    }
+
+    private init(prepared: OpaquePointer?, report: inout BTBHGPUModelReport) throws {
+        guard let prepared else {
+            throw GPUModelProbeError.operationFailed(
+                message: GPUDeviceProbe.string(from: &report.message)
+            )
+        }
+        pointer = prepared
+        bounds = RenderBounds3(
+            minimum: .init(x: report.minimum_x, y: report.minimum_y, z: report.minimum_z),
+            maximum: .init(x: report.maximum_x, y: report.maximum_y, z: report.maximum_z)
+        )
+        meshCount = Int(report.mesh_count)
+        materialCount = Int(report.material_count)
+    }
+
+    deinit {
+        btbh_gpu_model_prepared_destroy(pointer)
+    }
 }
 
 enum GPUInstanceBufferProbeError: Error, Equatable {
@@ -2231,6 +2289,40 @@ public final class GPUWindowProbe {
                 message: GPUDeviceProbe.string(from: &report.message)
             )
         }
+        return try modelResource(model, report: report)
+    }
+
+    /// The model the window makes from a prepared one (since 0.37.0, RFC 0025 phase 1:
+    /// `btbh_gpu_window_model_create_prepared`), on the device thread: what `loadModel(path:flags:)` gives for the
+    /// prepared file at this point. On success `prepared` is spent (a second create throws); on failure it is left as
+    /// it was.
+    func createModel(_ prepared: GPUModelPrepared) throws -> GPUModelProbeResource {
+        guard let window, !isShutdown else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "createModel",
+                stage: -1,
+                message: "GPU window probe is shut down"
+            )
+        }
+        var report = BTBHGPUModelReport()
+        guard let model = btbh_gpu_window_model_create_prepared(
+            window,
+            prepared.pointer,
+            &report
+        ) else {
+            throw GPUModelProbeError.operationFailed(
+                message: GPUDeviceProbe.string(from: &report.message)
+            )
+        }
+        return try modelResource(model, report: report)
+    }
+
+    /// (`loadModel`'s and `createModel`'s) A model just made, with its report: its meshes' material slots, positions
+    /// and indices (its footprint) and its materials. Destroys the model and throws when a query fails.
+    private func modelResource(
+        _ model: OpaquePointer,
+        report: BTBHGPUModelReport
+    ) throws -> GPUModelProbeResource {
         let meshCount = Int(report.mesh_count)
         let slots = (0..<meshCount).map {
             Int(btbh_gpu_model_material_slot(model, UInt32($0)))
