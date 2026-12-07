@@ -22,7 +22,8 @@ renderer draws its frames rotated into it, and the layer reaches the compositor 
 hardware can show it as it is (DEVICE). The change is additive and opt-in: one device flag, one environment switch,
 one enum, two getters, one `HAS_` macro, one shader (155 shaders; the 154 others byte for byte, 465 of 465 outputs),
 and a second part in the SDL patch that v2's Android build already applies. A device without the flag (CHIMERA,
-Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) runs 0.34.0's code, and its frames are 0.34.0's to the byte.
+Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) runs 0.34.0's code, and its frames are 0.34.0's to the byte;
+it logs one line more at its creation ("BTBH_GPU_PRETRANSFORM: off (the host's flag isn't set)").
 
 #### Added
 
@@ -50,10 +51,13 @@ Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) runs 0.34.0's code, and
   - The shader is found beside the ones a present or prewarm was given, as the HDR encode's is. Its pipeline is made
     as soon as the window learns that folder (the first present or scene prewarm naming it, and an HDR switch's
     prewarm for the new format), not at the first rotated frame. An HDR window's SDR format is made then too, and a
-    rotated HDR window's prewarm makes the encode's texture. A window held released after a lost surface (its claim
-    not made again yet) gets nothing then: its next prewarm or rotated frame makes the pass, for the real format.
+    rotated HDR window's prewarm makes the encode's texture (released when HDR ends, or when the switch's encode can't
+    be made). A window held released after a lost surface (its claim not made again yet) gets nothing then: its next
+    prewarm or rotated frame makes the pass, for the real format. The frame's own texture is made at the first rotated
+    present that isn't a clear alone, and again at the first after HDR ends.
   - **When the pass can't be made** (the shader missing from that folder, or the driver refusing it), the failure is
-    loud. One log line; `btbh_gpu_device_pretransform_state` says **`FAILED`** from the moment the pass is tried, so
+    loud. One log line ("BTBH_GPU_PRETRANSFORM: failed, ..."); `btbh_gpu_device_pretransform_state` says
+    **`FAILED`** from the moment the pass is tried, so
     before any rotated frame; and every rotated present of that window that needs the pass fails with the reason
     ("BTBH_GPU_PRETRANSFORM: the rotation pass can't be made (why, the missing file's path first): ...", then what to
     do: the canvas present's `BTBH_GPU_DEVICE_FAILURE`, `present_clear`'s `BTBH_GPU_WINDOW_FAILURE`). The frame is
@@ -63,15 +67,20 @@ Tyrian3D, Be The Bullet Hell v1, and v2 until it adopts) runs 0.34.0's code, and
     swapchains are rotated from the device's creation on, so the same device has no unrotated fallback.
     - The pass is made on a pre-rotating device even for a window that stays at 0 degrees, so a missing shader reads
       `FAILED` there too, while that window's presents (which need no pass) succeed.
-    - A rotated frame before the window has a shader folder it can keep counts the same way ("no shader folder"). Only
-      `BTBH_GPU_HDR_SIMULATE`'s `present_clear` can come first, or shader paths of 1024 characters or more, which the
-      window can't keep. The first present or prewarm that names a folder clears it.
-  - One log line when a window's rotation changes ("BTBH_GPU_PRETRANSFORM: the window's swapchain is rotated 90
-    degrees (2400 x 1080 drawn into 1080 x 2400)").
+    - A rotated frame before the window has a shader folder it can keep counts the same way ("no shader folder"), with
+      its own advice: give the window shader paths first. Only `BTBH_GPU_HDR_SIMULATE`'s `present_clear` can come
+      first, or shader paths of 1024 characters or more, which the window can't keep. The first present or prewarm
+      that names a folder clears it.
+  - **The log**, one line for each state and none per frame. At each device's creation: "BTBH_GPU_PRETRANSFORM: on
+    (...)", "unavailable (...)" or "off (...)", each with why (every state says so at the start, v2's ask after the
+    phone proof). "failed, ..." when a window's pass can't be made. And one when a window's rotation changes
+    ("BTBH_GPU_PRETRANSFORM: the window's swapchain is rotated 90 degrees (2400 x 1080 drawn into 1080 x 2400)").
 - **`BTBH_GPU_TEST_PRETRANSFORM=90|180|270`**, the desktop test mode. It is read at each window's claim, works on any
   platform and needs no patch. Each presented frame is also rotated, as it would be into a pre-rotated image, into a
   test texture with the image's size swapped. The swapchain still gets the frame unrotated, so the screen shows what
-  it would without the switch. A rotation that SDL reports wins over it.
+  it would without the switch. A rotation that SDL reports wins over it. Here a `present_clear` with a read-back
+  before any shader paths goes through the pass too: it logs "no shader folder" once (the present OK, the state as it
+  was), and the window's first named folder clears it.
 - **The SDL patch's second part** (`patches/sdl-vk-pipeline-cache.patch`; its header documents both parts). The file
   keeps its name because v2's `tools/build-android.sh` applies it as it is. The pipeline cache part is unchanged:
   regenerated, its body is the same, and its hook stays version 2. The new part is off unless its creation property
@@ -130,22 +139,25 @@ With the feature off, compared with 0.34.0's build (`311aa38f7`, the same code a
   is the third's median less the second's: **0.017-0.019 ms at 2400 x 1080** (three runs; the frame 0.273 ms directly,
   0.293 through the presented frame, 0.311 with the pass) and **0.014-0.016 ms at 1920 x 1080**, on the RTX 3070 Ti
   with Vulkan. The texture is 10.4 MB at 2400 x 1080.
-- **On the phone (estimated; the proof run measures it):** the pass reads and writes the frame once, about 21 MB a
-  frame at 2400 x 1080 before UBWC compression, so roughly 0.4 to 0.8 ms on the Adreno 650's memory. In return,
-  SurfaceFlinger no longer composes the frame on the same GPU: a client composition reads the buffer and writes its own
-  target every frame, from another process.
+- **On the phone** (measured: The phone proof, below): v2's `gpu_ms` is 0.9 to 1.2 ms higher with it on (post +0.31,
+  composite +0.16, output +0.10), against an estimate of 0.4 to 0.8 ms for the pass alone (it reads and writes the
+  frame once, about 21 MB a frame at 2400 x 1080 before UBWC compression). The wall mean is still 0.5 to 0.8 ms lower,
+  and the long stalls are gone: SurfaceFlinger no longer composes the frame on the same GPU (a client composition read
+  the buffer and wrote its own target every frame, from another process).
 - **Off:** nothing.
 - **At 0 degrees** (a portrait game, or a phone in its natural orientation): no pass and no texture per frame; the frame
   goes into the image as before. The pass's pipeline is still made once, at the window's first present or prewarm, so
-  that a missing shader shows early (one small pipeline; the texture waits for a rotated frame).
+  that a missing shader shows early (one small pipeline, two on an HDR window: its SDR format's too; the textures wait
+  for a rotated frame).
 
 #### Checks
 
 On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 - **`check.ps1` 92/92** (0.34.0's 91 and the new smoke), **155 shaders** with SPIR-V and MSL, and the public headers
-  in C11 and C++17 with `/W4 /WX`: at `-j 8` before the review, and again at `-j 4` after its fixes and after the
+  in C11 and C++17 with `/W4 /WX`: at `-j 8` before the review, and again at `-j 4` after its fixes and after each
   delta review's.
-- **`btbh_gpu_pretransform_smoke`** (192 x 108 shown windows, 3.3 s in `check.ps1`):
+- **`btbh_gpu_pretransform_smoke`** (192 x 108 shown windows; 3.3 s in `check.ps1`, 5.8 s after delta review 2 in a
+  slower session, where `d67b5221c`'s smoke also took about 6 s alone):
   - **At 90, 180 and 270 degrees**, over every path that writes the swapchain image: the canvas alone (solid,
     gradient and scissored batches), a scene with the canvas over it with no upscale, FSR 1, FSR 3, the phone TAAU, and
     a scene finished by `present_clear`. The test image (108 x 192, or 192 x 108 at 180), rotated back, is the presented
@@ -158,7 +170,8 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
     is the simulated swapchain word for word, 0 pixels different at each angle.
   - **The switches:** the device's state (`OFF` without the flag; `UNAVAILABLE` with it on a desktop;
     `BTBH_GPU_PRETRANSFORM=0` over the flag `OFF`; `=1` without it `UNAVAILABLE`; `yes` ignored; the next unknown flag
-    bit refused). `BTBH_GPU_TEST_PRETRANSFORM` at the claim (`" 270 "` taken; `45` and `0` not). A clear-only frame
+    bit refused), with one state line logged at each device's creation ("off (...)" or "unavailable (...)", captured
+    from SDL's log). `BTBH_GPU_TEST_PRETRANSFORM` at the claim (`" 270 "` taken; `45` and `0` not). A clear-only frame
     goes into the image directly. With the test mode off again: degrees 0, no test image, and when it was never on, no
     pipeline made.
   - **A missing pass shader in the test mode:** the present still succeeds, there is no rotated image, the window
@@ -175,15 +188,20 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
     - a fresh window's `present_clear` with a read-back, before any shader paths: the image and the read-back get the
       colour;
     - the pass's pipeline is made as soon as the window learns its shader folder, before any rotated present;
-    - a folder without the pass: `FAILED` as soon as it is named, the canvas present `BTBH_GPU_DEVICE_FAILURE` with
-      the reason and the missing file's path ("missing or empty: ...") and the image black; a clear alone still shows;
+    - a folder without the pass: `FAILED` as soon as it is named, with one "failed, ..." log line and none per frame;
+      the canvas present `BTBH_GPU_DEVICE_FAILURE` with the reason and the missing file's path ("missing or empty:
+      ...") and the image black; a clear alone still shows;
       the folder that has it named, `ON` again and the image right; a failed window destroyed, `ON` again;
     - a window held released after a lost surface whose claim failed (the surface test hooks), its folder named and a
       scene prewarm's steps run meanwhile: no pipeline made, nothing failed, `ON`; the surface back, the first
-      180-degree frame makes the pass for the real format;
-    - simulated HDR at 180 degrees: a `present_clear` before any shader paths fails, `FAILED` ("no shader folder");
-      the first scene frame names the folder, `ON` again; it presents, and the simulated swapchain gets the encoded
-      frame.
+      180-degree frame makes the pass for the real format; with SDL holding no swapchain behind the renderer's back,
+      the early build leaves SDL's error as it was;
+    - a real HDR10 swapchain (this PC's display offers it): the switch of a window at 90 degrees makes the pass for the
+      HDR and the SDR formats (8 and 12) and the 192 x 108 encode texture; an HDR frame uses that texture; back to SDR,
+      it is released;
+    - simulated HDR at 180 degrees: a `present_clear` before any shader paths fails, `FAILED` ("no shader folder", with
+      its own advice, not the missing shader's); the first scene frame names the folder, `ON` again; it presents, and
+      the simulated swapchain gets the encoded frame.
 - **The patched-SDL route** (`-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`): the patch applied to a copy of SDL `4efb4a0d9`,
   SDL3-static and everything else built (2,245 steps), and **`btbh_gpu_pipeline_cache_smoke` passes** with the hook
   live (cold, 1,021,096 bytes saved; warm, `LOADED`, the prewarm 30.0 ms against 85.6 cold), as does
@@ -194,7 +212,7 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   1,021,096 bytes saved; warm `LOADED`, the pipeline creations 10.3 ms against 36.9 cold), and the pretransform smoke
   runs its new cases there too. The patch also applies exactly as v2's `build-android.sh` applies it (`git archive` of
   SDL's tree, `git init`, `git apply --check`, `git apply`), each time. Its pipeline cache part, regenerated, is the
-  same body as 0.34.0's.
+  same body as 0.34.0's. Delta review 2 leaves the patch as it is, so the route wasn't built again then.
 - **The Android branches:** no NDK on this PC, so no Android compile. In a scratch copy, the patch's Android-only
   blocks (all 8 `SDL_PLATFORM_ANDROID` branches turned on) were compiled with MSVC at `/W4` without a warning; the
   Vulkan calls they make exist on every platform. After the review's fixes, again with MSVC at `/W4` and with clang
@@ -210,18 +228,23 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
    `LEAN_DETAIL_EXPLICIT`), add `ffi::BTBHGPUDeviceFlags_BTBH_GPU_DEVICE_PRETRANSFORM as u64` under
    `cfg!(target_os = "android")`. Desktop builds leave it off. Log `btbh_gpu_device_pretransform_state` once after
    the device's creation. On the phone it should be `ON`, and logcat should show "BTBH_GPU_PRETRANSFORM: on (the
-   host's flag)" and, at the first frame, "... rotated 90 degrees (2400 x 1080 drawn into 1080 x 2400)" (or 270).
+   host's flag)" and, at the first frame, "... rotated 90 degrees (2400 x 1080 drawn into 1080 x 2400)" (or 270). The
+   desktop and the control arm log "BTBH_GPU_PRETRANSFORM: off (...)" with why, and a window whose pass can't be made
+   "BTBH_GPU_PRETRANSFORM: failed, ...".
 3. **The shader in the APK.** `tools/build_shaders.py` reads `production_prerotate.frag` from the renderer's CMake
    list, and `game.tar` takes every `.spv`. Add `["production_prerotate.frag"]` to `build-android.sh`'s groups and to
    v2-platform's start check, so that a folder without it is refused at the start. Should one still get through (a
    stale `game.tar`, a partial push), the renderer says so itself: the state reads `FAILED` after the first prewarm
-   or present, and the presents return an error naming the shader. The fix there is to ship the shader, or to make
+   or present made with the window's surface in place, and the presents return an error naming the shader. (A
+   prewarm made while the renderer holds the window released after a lost surface makes nothing; the next prewarm or
+   rotated present then tries, and that present fails loudly.) The fix there is to ship the shader, or to make
    the device again without the flag (its picture then goes through SurfaceFlinger, as in 0.34.0). Treat the state
    once after the prewarm: `FAILED` is a packaging bug, not something to retry each frame.
 4. **The SDL:** nothing to do. The new patch changes `sdl_stamp` (its SHA-256), so the next Android build patches a
    fresh SDL copy and builds `libSDL3.so` again. With `BTBH_SDL_PATCH=0` (SDL unpatched), the state says `UNAVAILABLE`
    and nothing changes.
-5. **The proof run on the Xiaomi 12X:** uncapped, the Low preset, the log unset.
+5. **The proof run on the Xiaomi 12X:** uncapped, the Low preset, the log unset. Done but the owner's touch and the
+   180-degree flip in both landscapes (The phone proof, below).
    - 1800 frames, then 3000 frames, one of the two under perfetto. Compare the frame times and the long stalls (the
      ~116 ms gaps) with 0.34.0's runs.
    - During a run, a read-only `adb shell dumpsys SurfaceFlinger`. v2's SurfaceView (BLAST) layer should read "Comp
@@ -235,12 +258,28 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 
 CHIMERA and Tyrian3D: nothing to change. The flag is off by default, and neither runs on Android.
 
+#### The phone proof (Xiaomi 12X)
+
+v2's run of ADOPT step 5, before the tag:
+- **Setup:** v2 `ee3875b3b` plus the `production_prerotate.frag` line for `game.tar`; renderer `e6ab38942` with patch
+  `65bd0ec8...`. The Low preset, day, the kaiju bench, uncapped (`BTBH_PHONE_PACING=0`), the log unset, the phone at
+  37.8-38.2 °C. Off against on.
+- **The stalls:** untraced stalls over 100 ms, **16 → 0** per 4,200 frames (the longest frame 128.7 → 38.9 ms).
+- **SurfaceFlinger:** v2's layer went from ROT_90 and CLIENT composition to **bufferTransform 0 and DEVICE**.
+- **Perfetto:** off, RenderEngine's `drawLayers` ran 3,249 times for 2,890 ms, and 7 of its composites took over
+  100 ms, lined up with the stalls. On, none in the bench.
+- **Frame time:** the wall mean is **0.5 to 0.8 ms lower** with it on (25.36 against 26.19 ms, and 25.37 against
+  25.89). v2's `gpu_ms` is 0.9 to 1.2 ms higher (post +0.31, composite +0.16, output +0.10).
+- **The picture:** both arms upright and full frame.
+- **Still to come:** the owner's touch, and the 180-degree flip in both landscapes.
+
 #### Known
 
-- **Only the phone can show that it works.** That means the layer at DEVICE with transform 0, an upright picture in
-  both landscapes, the stalls gone, and the pass's cost on the Adreno 650. Windows can't run Android's swapchain:
-  the desktop smoke proves the rotation's pixels and every path through it, and the faked Android path proves the
-  record, but not SDL's side on a device.
+- **The phone proof ran `e6ab38942`** (patch `65bd0ec8...`). The two delta reviews since then change the early
+  build's guards, the `SUBOPTIMAL` skip's end, the errors, the log lines and the HDR texture's release, not the
+  rotation's frames. Still to come on the phone: the owner's touch and the 180-degree flip in both landscapes.
+  Windows can't run Android's swapchain: the desktop smoke proves the rotation's pixels and every path through it,
+  and the faked Android path proves the record, but not SDL's side on a device.
 - **The renderer trusts SDL's transform.** It rotates by the degrees SDL's window property names, and for 90 and 270 it
   takes the image to be the window's size swapped (the patch's contract). Which way is up was derived from Vulkan's
   definition (`ROTATE_90` is the content turned 90 degrees clockwise) and checked against it on the desktop. Only an
@@ -274,7 +313,8 @@ CHIMERA and Tyrian3D: nothing to change. The flag is off by default, and neither
 - **The Mac:** the patched SDL built with the Android NDK (v2's `build-android.sh`); `production_prerotate.frag`'s
   metallib in `check.sh`'s shader build (it never runs on Metal: Apple's swapchains need no pre-rotation); and
   `btbh_gpu_pretransform_smoke` on Metal (`check.sh` runs it).
-- **The phone:** ADOPT step 5, plus the remake on the 180-degree flip.
+- **The phone:** the owner's touch and the 180-degree flip (its remake) in both landscapes. The rest of ADOPT step 5
+  is done (The phone proof).
 
 #### Review 1
 
@@ -318,6 +358,23 @@ The delta review of the fixes (0 blockers, 1 important, 5 nits) and what changed
   once, at the first present or prewarm).
 - **N5, a rotated present before any shader paths failed while the state read `ON`:** it now counts as `FAILED` ("no
   shader folder"), cleared by the first present or prewarm that names a folder.
+
+#### Delta review 2
+
+The second delta review (0 blockers, 0 important, 4 nits) closed all six of the first's findings. What changed:
+- **n1:** the early build saves SDL's error before it asks SDL for the swapchain's format again, and restores it when
+  SDL has none (SDL sets "window has not been claimed" then).
+- **n2:** the "no shader folder" failure gives its own advice (give the window shader paths first, each under 1024
+  characters), in the present's error and in the log line, instead of the missing shader's.
+- **n3:** the rotated HDR window's encode texture (10-21 MB at 2400 x 1080) is released when HDR ends, also after a
+  switch whose encode couldn't be made. The frame's own SDR texture stays made at the first rotated present after
+  HDR (documented in Added).
+- **n4, docs:** ADOPT step 3's `FAILED` is "after the first prewarm or present made with the window's surface in
+  place"; the Cost line counts two pipelines at 0 degrees on an HDR window; the test mode's "no shader folder" line on
+  a read-back clear before any shader paths is documented.
+- **v2's ask after the phone proof:** every state logs one line at the device's creation, off included; a window's
+  failure logs "BTBH_GPU_PRETRANSFORM: failed, ...". No line per frame.
+- **The phone proof** is in its own section above. The patch is unchanged.
 
 ## [0.34.0] — 2026-12-07
 

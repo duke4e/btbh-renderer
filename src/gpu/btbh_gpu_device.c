@@ -194,14 +194,19 @@ static int btbh_gpu_pretransform_environment(void) {
     return -1;
 }
 
-/* After the device's creation: SDL pre-rotates its swapchains when it was asked and its device says so. Said once,
-   with SDL_Log, when it was asked for (the flag, or BTBH_GPU_PRETRANSFORM=1), or turned off over the flag. */
+/* After the device's creation: SDL pre-rotates its swapchains when it was asked and its device says so. Said once a
+   device, with SDL_Log: on, unavailable and why, or (since 0.34.1's delta review 2, v2's ask: every state says so at
+   the start) off and why. A window whose pass can't be made says FAILED (btbh_gpu_canvas.c). */
 static void btbh_gpu_pretransform_start(BTBHGPUDevice *device, bool flag, int environment) {
     device->pretransform_active = device->pretransform_requested &&
         SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(device->gpu), BTBH_GPU_SDL_VK_PREROTATE_BOOLEAN, false);
     if (!device->pretransform_requested) {
         if (flag && environment == 0) {
             SDL_Log("BTBH_GPU_PRETRANSFORM: off (BTBH_GPU_PRETRANSFORM=0 over the host's flag)");
+        } else if (environment == 0) {
+            SDL_Log("BTBH_GPU_PRETRANSFORM: off (BTBH_GPU_PRETRANSFORM=0; the host's flag isn't set either)");
+        } else {
+            SDL_Log("BTBH_GPU_PRETRANSFORM: off (the host's flag isn't set)");
         }
         return;
     }

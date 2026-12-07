@@ -1370,6 +1370,12 @@ static bool btbh_gpu_hdr_switch(BTBHGPUWindow *window, BTBHGPUSwapchainCompositi
             btbh_gpu_texture_destroy(window->hdr_virtual_swapchain);
             window->hdr_virtual_swapchain = NULL;
         }
+        /* (Since 0.34.1's delta review 2) The pre-rotation's HDR encode texture too (btbh_gpu_window_hdr_prewarm
+           makes it again), also after a switch whose encode couldn't be made. */
+        if (window->pretransform_scratch != NULL) {
+            btbh_gpu_texture_destroy(window->pretransform_scratch);
+            window->pretransform_scratch = NULL;
+        }
     }
     window->hdr_switch_count += 1u;
     window->hdr_last_switch_milliseconds = (double)(SDL_GetTicksNS() - started) / 1000000.0;

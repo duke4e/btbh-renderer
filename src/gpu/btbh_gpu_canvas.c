@@ -1531,8 +1531,18 @@ static void btbh_gpu_window_pretransform_acquired(BTBHGPUWindow *window) {
     window->last_pretransform = (uint16_t)degrees;
 }
 
+/* Why the pass can't be made when the window has no shader folder it could keep (since the 0.34.1 delta review). */
+#define BTBH_GPU_PRETRANSFORM_NO_FOLDER \
+    "no shader folder: no present or prewarm gave the window shader paths it could keep"
+
+/* The window's pass failed for want of a shader folder, not for a missing shader (the advice differs). */
+static bool btbh_gpu_window_pretransform_no_folder(const BTBHGPUWindow *window) {
+    return strcmp(window->pretransform_error, BTBH_GPU_PRETRANSFORM_NO_FOLDER) == 0;
+}
+
 /* The pass can't be made, for `message`: remembered (pretransform_failed, pretransform_error), counted for the device
-   state's FAILED on a pre-rotating device, said once with SDL_Log, and SDL's error set. */
+   state's FAILED on a pre-rotating device, said once with SDL_Log (there the FAILED state's line, as the device's
+   creation says on, off or unavailable), and SDL's error set. */
 static void btbh_gpu_window_pretransform_fail(BTBHGPUWindow *window, const char *message) {
     window->pretransform_failed = true;
     (void)snprintf(window->pretransform_error, sizeof(window->pretransform_error), "%s", message);
@@ -1541,14 +1551,22 @@ static void btbh_gpu_window_pretransform_fail(BTBHGPUWindow *window, const char 
         window->pretransform_failed_counted = true;
         (void)SDL_AddAtomicInt(&window->device->pretransform_failed_windows, 1);
     }
-    SDL_Log(
-        "BTBH_GPU_PRETRANSFORM: the rotation pass can't be made (%s): the rotated images are cleared to black%s",
-        message,
-        window->device->pretransform_active
-            ? " and the presents fail (BTBH_GPU_PRETRANSFORM_FAILED) until a present or prewarm names another shader "
-              "folder that has it"
-            : ""
-    );
+    if (window->device->pretransform_active) {
+        /* (Since 0.34.1's delta review 2: "failed" first, as the other states' lines; the cure by cause.) */
+        SDL_Log(
+            "BTBH_GPU_PRETRANSFORM: failed, the rotation pass can't be made (%s): this window's rotated images are "
+            "cleared to black and its presents fail (BTBH_GPU_PRETRANSFORM_FAILED) until %s",
+            message,
+            btbh_gpu_window_pretransform_no_folder(window)
+                ? "a present or prewarm gives it shader paths, each under 1024 characters"
+                : "a present or prewarm names another shader folder that has it"
+        );
+    } else {
+        SDL_Log(
+            "BTBH_GPU_PRETRANSFORM: the rotation pass can't be made (%s): the test images are left without the frame",
+            message
+        );
+    }
     SDL_SetError("The pre-rotation pass is unavailable (%s)", message);
 }
 
@@ -1585,8 +1603,7 @@ static SDL_GPUGraphicsPipeline *btbh_gpu_window_pretransform_pipeline(
         /* (Since the 0.34.1 delta review: counted, as a missing shader is. Only a rotated frame gets here: with
            BTBH_GPU_HDR_SIMULATE a present_clear first, or shader paths of 1024 characters or more, which the window
            can't keep.) */
-        btbh_gpu_window_pretransform_fail(window, "no shader folder: no present or prewarm has given the window shader "
-            "paths it could keep");
+        btbh_gpu_window_pretransform_fail(window, BTBH_GPU_PRETRANSFORM_NO_FOLDER);
         return NULL;
     }
     if (free_slot == BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY) {
@@ -1765,8 +1782,15 @@ static bool btbh_gpu_window_record_pretransform_frame(BTBHGPUWindow *window) {
         /* (Since the 0.34.1 review) The image went black: the present says so (the canvas present's
            BTBH_GPU_DEVICE_FAILURE, present_clear's BTBH_GPU_WINDOW_FAILURE; the frame still submitted), every frame
            until the pass can be made. */
-        /* (Since the 0.34.1 delta review the reason first: a report's message keeps 255 characters.) */
-        if (window->pretransform_failed) {
+        /* (Since the 0.34.1 delta review the reason first: a report's message keeps 255 characters. Since delta
+           review 2 the advice by cause.) */
+        if (window->pretransform_failed && btbh_gpu_window_pretransform_no_folder(window)) {
+            SDL_SetError(
+                "BTBH_GPU_PRETRANSFORM: the rotation pass can't be made (%s): the frame went black; give the window "
+                "shader paths first (a present or prewarm, each path under 1024 characters)",
+                window->pretransform_error
+            );
+        } else if (window->pretransform_failed) {
             SDL_SetError(
                 "BTBH_GPU_PRETRANSFORM: the rotation pass can't be made (%s): the frame went black; ship "
                 "production_prerotate.frag in the shader folder, or make the device without "
@@ -1877,13 +1901,16 @@ void btbh_gpu_window_pretransform_warm(BTBHGPUWindow *window) {
         (!window->device->pretransform_active && window->test_pretransform == 0u)) {
         return;
     }
+    /* (SDL's error saved before the query: SDL sets one when it holds no swapchain for the window. Since 0.34.1's
+       delta review 2.) */
+    BTBHGPUHDRSavedError saved;
+    btbh_gpu_hdr_save_error(&saved);
     const SDL_GPUTextureFormat swapchain_format =
         SDL_GetGPUSwapchainTextureFormat(window->device->gpu, window->window);
     if (swapchain_format == SDL_GPU_TEXTUREFORMAT_INVALID) {
+        btbh_gpu_hdr_restore_error(&saved);
         return;
     }
-    BTBHGPUHDRSavedError saved;
-    btbh_gpu_hdr_save_error(&saved);
     if (window->device->pretransform_active) {
         /* SDL's rotation: into the swapchain image (btbh_gpu_window_record_pretransform_frame). */
         (void)btbh_gpu_window_pretransform_pipeline(window, swapchain_format);

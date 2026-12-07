@@ -4,8 +4,9 @@
  * frame's swapped for 90 and 270 degrees, while the swapchain gets the frame unrotated.
  * - check_device_state: the flag and BTBH_GPU_PRETRANSFORM: OFF without the flag, UNAVAILABLE with it here (SDL
  *   pre-rotates only on Android), BTBH_GPU_PRETRANSFORM=0 over the flag OFF, =1 without it UNAVAILABLE, another value
- *   ignored (the flag decides); the next unknown flag bit refused. A flagged device here draws as before: degrees 0, the
- *   drawable size the window's.
+ *   ignored (the flag decides); the next unknown flag bit refused; each device's creation logs one state line ("off
+ *   (...)" or "unavailable (...)", SDL_Log, captured). A flagged device here draws as before: degrees 0, the drawable
+ *   size the window's.
  * - check_angle, for 90, 180 and 270 degrees, in one shown window, over every path that writes the swapchain image: the
  *   canvas alone (solid, gradient and scissored batches, the screen pass's clear), a scene with the canvas over it with
  *   no upscale, FSR 1, FSR 3 and the phone TAAU, and a scene finished by present_clear. The test image, rotated back,
@@ -31,14 +32,18 @@
  *   - every path at each rotation: the image, rotated back on the CPU, is the presented frame byte for byte (no path
  *     writes the image past the pass, and the 90/270 swap, scissor and pass size are right), a scene's frame is the
  *     frame without the rotation, the drawable size stays the window's, the test mode beside SDL's rotation ignored;
- *   - a shader folder without the pass: BTBH_GPU_PRETRANSFORM_FAILED as soon as it is named, the canvas present
- *     BTBH_GPU_DEVICE_FAILURE with the reason and the folder's path, the image black; a clear alone still shows; the
- *     folder that has it named: ON again and the image right; a failed window destroyed: ON again;
+ *   - a shader folder without the pass: BTBH_GPU_PRETRANSFORM_FAILED as soon as it is named (one "failed" log line),
+ *     the canvas present BTBH_GPU_DEVICE_FAILURE with the reason and the folder's path, the image black; a clear alone
+ *     still shows; the folder that has it named: ON again and the image right; a failed window destroyed: ON again;
  *   - a window held released after a lost surface whose claim failed (the surface test hooks), its folder named and
  *     a scene prewarm's steps run meanwhile: no pass made (SDL has no format for it), nothing failed, ON; the surface
- *     back, the first rotated frame makes the pass for the real format;
- *   - simulated HDR at 180 degrees: a present_clear before any shader paths fails, FAILED ("no shader folder"); the
- *     first scene frame names the folder: ON, and it presents, the encode into the simulated swapchain.
+ *     back, the first rotated frame makes the pass for the real format; with SDL holding no swapchain for it behind
+ *     the renderer's back (Vulkan), the early build leaves SDL's error as it was;
+ *   - where the display offers HDR10 (Vulkan only): a rotated window's switch to it makes the pass for the HDR and the
+ *     SDR formats and the encode's texture; an HDR frame uses that texture; back to SDR, the texture is released;
+ *   - simulated HDR at 180 degrees: a present_clear before any shader paths fails, FAILED ("no shader folder", with
+ *     its own advice); the first scene frame names the folder: ON, and it presents, the encode into the simulated
+ *     swapchain.
  *   (SDL's side, the real swapchain's rotation and the compositor: the phone's.)
  * BTBH_PRETRANSFORM_SMOKE_BENCH=1 (or =<width>x<height>; default 2400 x 1080, v2's phone's) instead times canvas frames
  * of that size: drawn into the image directly, through the presented frame (a read-back's way), and through it with
@@ -107,6 +112,30 @@ static void set_env(const char *name, const char *value) {
         (void)SDL_unsetenv_unsafe(name);
     } else {
         (void)SDL_setenv_unsafe(name, value, 1);
+    }
+}
+
+/* SDL's log, through ours (since 0.34.1's delta review 2): the pre-rotation's state lines ("BTBH_GPU_PRETRANSFORM: on
+   (", "off (", "unavailable (", "failed, ") counted, the last kept; every line passed on. */
+static SDL_LogOutputFunction default_log;
+static void *default_log_data;
+static uint32_t state_lines;
+static char last_state_line[1024];
+
+static void SDLCALL capture_log(void *userdata, int category, SDL_LogPriority priority, const char *message) {
+    (void)userdata;
+    static const char *const states[4] = { "on (", "off (", "unavailable (", "failed, " };
+    static const char prefix[] = "BTBH_GPU_PRETRANSFORM: ";
+    if (message != NULL && strncmp(message, prefix, sizeof(prefix) - 1u) == 0) {
+        for (uint32_t index = 0u; index < 4u; ++index) {
+            if (strncmp(message + sizeof(prefix) - 1u, states[index], strlen(states[index])) == 0) {
+                state_lines += 1u;
+                (void)snprintf(last_state_line, sizeof(last_state_line), "%s", message);
+            }
+        }
+    }
+    if (default_log != NULL) {
+        default_log(default_log_data, category, priority, message);
     }
 }
 
@@ -593,10 +622,14 @@ static BTBHGPUDevice *make_device(uint64_t flags, BTBHGPUDeviceReport *report) {
 static BTBHGPUPretransformState state_of(uint64_t flags, const char *environment) {
     set_env("BTBH_GPU_PRETRANSFORM", environment);
     BTBHGPUDeviceReport report;
+    const uint32_t lines = state_lines;
     BTBHGPUDevice *device = make_device(flags, &report);
     set_env("BTBH_GPU_PRETRANSFORM", NULL);
     assert(device != NULL);
     const BTBHGPUPretransformState state = btbh_gpu_device_pretransform_state(device);
+    /* (Since 0.34.1's delta review 2: one state line at each device's creation, whatever the state.) */
+    assert(state_lines == lines + 1u);
+    assert(strstr(last_state_line, state == BTBH_GPU_PRETRANSFORM_OFF ? ": off (" : ": unavailable (") != NULL);
     btbh_gpu_device_shutdown(device);
     assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_OFF);
     btbh_gpu_device_destroy(device);
@@ -636,7 +669,8 @@ static void check_device_state(void) {
     close_window(&smoke);
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
-    printf("device state: OFF, UNAVAILABLE here with the flag, BTBH_GPU_PRETRANSFORM 0 and 1 over it; next bit refused\n");
+    printf("device state: OFF, UNAVAILABLE here with the flag, BTBH_GPU_PRETRANSFORM 0 and 1 over it; next bit "
+           "refused; one state line at each creation (the last: %s)\n", last_state_line);
 }
 
 /* Every path at `degrees`: the test image rotated back is the presented frame; the deterministic paths' frames are the
@@ -1012,9 +1046,14 @@ static void check_android_path(BTBHGPUDevice *device) {
     MissingFolder missing;
     missing_folder_make(&missing);
     smoke = open_rotated_window(device, "pretransform smoke: Android path, no shader", 90);
+    const uint32_t lines_before_failure = state_lines;
     btbh_gpu_window_hdr_remember_shaders(smoke.window, missing.paths[1], SMOKE_SHADER_FORMAT);
     assert(smoke.window->pretransform_failed && smoke.window->pretransform_failed_counted);
     assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_FAILED);
+    /* (Since 0.34.1's delta review 2: one "failed" line, at once; none per frame.) */
+    assert(state_lines == lines_before_failure + 1u);
+    assert(strstr(last_state_line, ": failed, the rotation pass can't be made (") != NULL);
+    assert(strstr(last_state_line, "names another shader folder that has it") != NULL);
     for (uint32_t repeat = 0u; repeat < 2u; ++repeat) {
         BTBHGPUCanvasReport report;
         const BTBHGPUResult result = canvas_with(&smoke, true, missing.paths[0], missing.paths[1], missing.paths[2],
@@ -1035,6 +1074,7 @@ static void check_android_path(BTBHGPUDevice *device) {
         }
     }
     assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_FAILED);
+    assert(state_lines == lines_before_failure + 1u);
     assert(clear_only(&smoke, &window_report) == BTBH_GPU_OK);
     image = read_image(&smoke, &width, &height);
     assert(uniform(image, width * height, clear_colour));
@@ -1095,10 +1135,56 @@ static void check_android_path(BTBHGPUDevice *device) {
     assert(btbh_gpu_window_pretransform_degrees(smoke.window) == 180u);
     assert(pass_made(&smoke, claimed_format) && !smoke.window->pretransform_failed);
     assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_ON);
+    /* (Since 0.34.1's delta review 2) SDL holding no swapchain for a window the renderer holds claimed (only reachable
+       behind the renderer's back, released here on Vulkan): the early build leaves the host's SDL error as it was. */
+    const char *released_driver = SDL_GetGPUDeviceDriver(device->gpu);
+    if (released_driver != NULL && strcmp(released_driver, "vulkan") == 0) {
+        SDL_ReleaseWindowFromGPUDevice(device->gpu, smoke.window->window);
+        (void)SDL_SetError("%s", "the host's error");
+        btbh_gpu_window_pretransform_warm(smoke.window);
+        assert(strcmp(SDL_GetError(), "the host's error") == 0);
+    }
     close_window(&smoke);
     printf("Android path, released after a lost surface: the folder named and a prewarm's steps make no pass and fail "
            "nothing (ON); the surface back after %u presents, the 180-degree frame makes it for the real format\n",
         (unsigned)presents);
+
+    /* (Since 0.34.1's delta review 2) A real HDR10 swapchain, where the display offers it (Vulkan only: SDL's rotation
+       is): the switch's prewarm makes the pass for both formats and the encode's texture; an HDR frame uses it; back to
+       SDR, the texture is released (and made again at the next switch). */
+    smoke = open_rotated_window(device, "pretransform smoke: Android path, HDR10", 90);
+    btbh_gpu_window_hdr_remember_shaders(smoke.window, shader_paths[10], SMOKE_SHADER_FORMAT);
+    const char *driver = SDL_GetGPUDeviceDriver(device->gpu);
+    if (driver != NULL && strcmp(driver, "vulkan") == 0 &&
+        SDL_WindowSupportsGPUSwapchainComposition(device->gpu, smoke.window->window,
+            SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084)) {
+        const SDL_GPUTextureFormat sdr_format = SDL_GetGPUSwapchainTextureFormat(device->gpu, smoke.window->window);
+        BTBHGPUWindowHDRSettings forced;
+        memset(&forced, 0, sizeof(forced));
+        forced.mode = BTBH_GPU_HDR_MODE_FORCE;
+        forced.composition = (uint8_t)BTBH_GPU_SWAPCHAIN_HDR10_ST2084;
+        BTBHGPUWindowHDRState forced_state;
+        assert(btbh_gpu_window_set_hdr(smoke.window, &forced, &forced_state) == BTBH_GPU_OK);
+        assert(forced_state.active == 1u);
+        const SDL_GPUTextureFormat hdr_format = SDL_GetGPUSwapchainTextureFormat(device->gpu, smoke.window->window);
+        assert(hdr_format != sdr_format && pass_made(&smoke, hdr_format) && pass_made(&smoke, sdr_format));
+        BTBHGPUTexture *scratch = smoke.window->pretransform_scratch;
+        assert(scratch != NULL && scratch->width == smoke.width && scratch->height == smoke.height);
+        canvas(&smoke, true);
+        assert(btbh_gpu_window_pretransform_degrees(smoke.window) == 90u);
+        assert(smoke.window->pretransform_scratch == scratch && !smoke.window->pretransform_failed);
+        forced.mode = BTBH_GPU_HDR_MODE_OFF;
+        assert(btbh_gpu_window_set_hdr(smoke.window, &forced, &forced_state) == BTBH_GPU_OK);
+        assert(forced_state.active == 0u && smoke.window->pretransform_scratch == NULL);
+        canvas(&smoke, true);
+        assert(smoke.window->pretransform_scratch == NULL && !smoke.window->pretransform_failed);
+        printf("Android path, HDR10 (90 degrees): the switch made the pass for formats %d and %d and the %u x %u "
+               "encode texture, the HDR frame used it; back to SDR, released\n", (int)hdr_format, (int)sdr_format,
+            (unsigned)smoke.width, (unsigned)smoke.height);
+    } else {
+        printf("Android path, HDR10: not offered here (%s), skipped\n", driver != NULL ? driver : "no driver");
+    }
+    close_window(&smoke);
 
     /* Simulated HDR: the encode into the simulated swapchain, the frame rotated into the SDR image. */
     set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
@@ -1118,6 +1204,10 @@ static void check_android_path(BTBHGPUDevice *device) {
        ON. */
     assert(clear_only(&smoke, &window_report) == BTBH_GPU_WINDOW_FAILURE);
     assert(strstr(window_report.message, "no shader folder") != NULL);
+    /* (Since 0.34.1's delta review 2: its own advice, not the missing shader's.) */
+    assert(strstr(window_report.message, "give the window shader paths first") != NULL);
+    assert(strstr(window_report.message, "ship production_prerotate.frag") == NULL);
+    assert(strstr(last_state_line, "gives it shader paths, each under 1024 characters") != NULL);
     assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_FAILED);
     printf("Android path, simulated HDR, a present_clear before any shader paths: FAILED (%s)\n",
         window_report.message);
@@ -1205,6 +1295,8 @@ int main(void) {
     }
     set_env("BTBH_GPU_PRETRANSFORM", NULL);
     set_env("BTBH_GPU_TEST_PRETRANSFORM", NULL);
+    SDL_GetLogOutputFunction(&default_log, &default_log_data);
+    SDL_SetLogOutputFunction(capture_log, NULL);
     BTBHGPUDeviceReport device_report;
     BTBHGPUDevice *device = make_device(0u, &device_report);
     if (device == NULL) {
@@ -1233,6 +1325,7 @@ int main(void) {
     }
     btbh_gpu_device_shutdown(device);
     btbh_gpu_device_destroy(device);
+    SDL_SetLogOutputFunction(default_log, default_log_data);
     printf("pretransform smoke passed\n");
     return 0;
 }

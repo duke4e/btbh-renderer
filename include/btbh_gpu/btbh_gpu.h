@@ -3130,12 +3130,14 @@ BTBHGPUResult btbh_gpu_device_lean_detail_status(
      repository's CMakeLists.txt list with the other shaders and found beside the ones a present or prewarm gave the
      window (as the HDR encode is). Its pipeline is made as soon as the window knows that folder (the first present or
      scene prewarm that names it, and an HDR switch's prewarm for the new format; an HDR window's SDR format too, and
-     on a rotated HDR window the encode's texture), not at the first rotated frame. A window released after a lost
-     surface (its claim not made again yet) gets nothing then: its next prewarm or rotated frame makes the pass. On a
-     pre-rotating device that happens even for a window that never rotates (0 degrees), so a missing shader reads
-     FAILED there too, while its presents succeed.
-   - When the pass can't be made (the shader missing from that folder, or the driver refusing it): one SDL_Log line,
-     btbh_gpu_device_pretransform_state says BTBH_GPU_PRETRANSFORM_FAILED (from the moment it is tried, before any
+     on a rotated HDR window the encode's texture, released when HDR ends), not at the first rotated frame. A window
+     released after a lost surface (its claim not made again yet) gets nothing then: its next prewarm or rotated frame
+     makes the pass. On a pre-rotating device that happens even for a window that never rotates (0 degrees), so a
+     missing shader reads FAILED there too, while its presents succeed. The frame's own texture (in the swapchain's
+     format) is made at the first rotated present that isn't a clear alone, and again at the first after HDR ends.
+   - When the pass can't be made (the shader missing from that folder, or the driver refusing it): one SDL_Log line
+     ("BTBH_GPU_PRETRANSFORM: failed, ..."), btbh_gpu_device_pretransform_state says BTBH_GPU_PRETRANSFORM_FAILED (from
+     the moment it is tried, before any
      rotated frame), and every rotated present of the window that needs the pass (all but a present_clear without a
      scene or HDR) fails with the reason in its report ("BTBH_GPU_PRETRANSFORM: the rotation pass can't be made
      (why): ...", then what to do; the canvas present's BTBH_GPU_DEVICE_FAILURE, present_clear's
@@ -3143,13 +3145,15 @@ BTBHGPUResult btbh_gpu_device_lean_detail_status(
      to black, so the swapchain keeps going. Only a present or prewarm that names another shader folder tries again (ON
      again when it is made); a file put into the same folder afterwards isn't seen. A rotated frame before the window
      has a shader folder it can keep counts the same way ("no shader folder"; only BTBH_GPU_HDR_SIMULATE's
-     present_clear can come first, or shader paths of 1024 characters or more, which the window can't keep). A host
-     that meets it ships the shader, or makes its device again without BTBH_GPU_DEVICE_PRETRANSFORM (SDL's swapchains
-     are rotated from the device's creation on, so there is no unrotated fallback on the same device).
-   - The log (SDL_Log, logcat on Android): one line at the device's creation when it was asked for (the flag or
-     BTBH_GPU_PRETRANSFORM), "BTBH_GPU_PRETRANSFORM: on" or "unavailable" and why; and one when a window's rotation
-     changes ("BTBH_GPU_PRETRANSFORM: the window's swapchain is rotated 90 degrees (2400 x 1080 drawn into 1080 x
-     2400)").
+     present_clear can come first, or shader paths of 1024 characters or more, which the window can't keep), with its
+     own advice: give the window shader paths first. A host that meets a missing shader ships it, or makes its device
+     again without BTBH_GPU_DEVICE_PRETRANSFORM (SDL's swapchains are rotated from the device's creation on, so there
+     is no unrotated fallback on the same device).
+   - The log (SDL_Log, logcat on Android), one line for each state, none per frame: at each device's creation
+     "BTBH_GPU_PRETRANSFORM: on (...)", "unavailable (...)" or (since 0.34.1's delta review 2) "off (...)", each with
+     why; "failed, ..." when a window's pass can't be made (once, until it is tried again); and one when a window's
+     rotation changes ("BTBH_GPU_PRETRANSFORM: the window's swapchain is rotated 90 degrees (2400 x 1080 drawn into
+     1080 x 2400)").
    - Limits (the patch's header has SDL's side): the flip between the two landscapes makes the swapchain again once
      (SDL waits for the GPU to go idle: one short hitch, and the frame between the flip and the remake is composed by
      SurfaceFlinger); a window's frames are presented from one thread (SDL's surface check runs in its acquire and its
@@ -3164,10 +3168,12 @@ BTBHGPUResult btbh_gpu_device_lean_detail_status(
      frame unrotated as before, so the screen shows what it shows without it. "0", unset or empty: off; any other value
      is ignored (one log line). A rotation SDL reports wins over it. A pass that can't be made here leaves the test
      texture without the frame and the present OK (the screen's image is the frame, unrotated), and the device's state
-     as it was. Tests/btbh_gpu_pretransform_smoke.c rotates the test texture back and compares it with the frame, byte
-     for byte.
-   Off (the default; CHIMERA, Tyrian3D and Be The Bullet Hell v1 never set it), nothing changes: SDL isn't asked, no
-   texture or pass is added, and the frames are the same to the byte. */
+     as it was. Here a present_clear with a read-back before any shader paths goes through the pass too: it logs "no
+     shader folder" once, and the window's first named folder clears it. Tests/btbh_gpu_pretransform_smoke.c rotates
+     the test texture back and compares it with the frame, byte for byte.
+   Off (the default; CHIMERA, Tyrian3D and Be The Bullet Hell v1 never set it), nothing changes but one log line at
+   each device's creation ("BTBH_GPU_PRETRANSFORM: off (the host's flag isn't set)"): SDL isn't asked, no texture or
+   pass is added, and the frames are the same to the byte. */
 #define BTBH_GPU_HAS_PRETRANSFORM 1
 
 typedef enum BTBHGPUPretransformState {
@@ -3179,10 +3185,11 @@ typedef enum BTBHGPUPretransformState {
     /* SDL pre-rotates the device's swapchains, and the renderer its frames into them. */
     BTBH_GPU_PRETRANSFORM_ON = 2,
     /* SDL pre-rotates the device's swapchains, but a window of it can't make the rotation pass (its shader folder lacks
-       production_prerotate.frag, or the driver refused it; said with SDL_Log): that window's rotated presents fail
-       (the canvas present's BTBH_GPU_DEVICE_FAILURE, present_clear's BTBH_GPU_WINDOW_FAILURE) and show black until a
-       present or prewarm names another shader folder that has it (a file put into the same folder isn't seen), or the
-       window is destroyed. */
+       production_prerotate.frag, or the driver refused it; or a rotated frame came before any shader folder it could
+       keep; said with SDL_Log, "BTBH_GPU_PRETRANSFORM: failed, ..."): that window's rotated presents fail (the canvas
+       present's BTBH_GPU_DEVICE_FAILURE, present_clear's BTBH_GPU_WINDOW_FAILURE) and show black until a present or
+       prewarm names another shader folder that has it (a file put into the same folder isn't seen), or the window is
+       destroyed. */
     BTBH_GPU_PRETRANSFORM_FAILED = 3
 } BTBHGPUPretransformState;
 
