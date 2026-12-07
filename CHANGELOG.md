@@ -6,7 +6,48 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.33.0: fog asks, phase 1 (RFC 0030): textureless slabs at ANALYTIC, a lamp share per field, a clearing's strength
+## [0.33.0] — 2026-12-07
+
+0.33.0: RFC 0030 phase 1, three of Be The Bullet Hell v2's ground fog asks: textureless slabs drawn at `ANALYTIC`
+(`BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS`), a lamp share per field (`btbh_gpu_window_scene_set_volume_lights` and its
+`BTBHGPUSceneVolumeLights`) and a clearing's strength (`BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE`); and the library links
+without assimp again (broken since 0.1.0). New: the function and its 32-byte struct, the two flag bits and
+`BTBH_GPU_SCENE_HAS_VOLUME_ANALYTIC_SLABS`, `_HAS_VOLUME_LIGHTS` and `_HAS_VOLUME_CLEARS_SHARE`; no struct grows.
+Shaders: 154 (four new froxel variants with the shares, with metallibs; the other 150's SPIR-V byte for byte 0.32.0's).
+A frame that uses none of them runs the passes 0.32.0 ran, to the byte.
+
+The renderer's checks on the release (`1a8a2098`, on 0.32.0's candidate): on Windows (Vulkan, RTX 3070 Ti) `check.ps1`
+90/90 (the shares smoke and the no-assimp guard among them), 154 shaders, the Swift suite 309 tests (0 failures, 2
+skipped), and identity against 0.28.0's build in 20 runs: 0.30.0's result (the runs smoke's 9 images by the same 384 px,
+every other image 0 px), 0 run-verify mismatches, the patched SDL 90/90 with its cache cold and warm the same. The 150
+old shaders' 453 outputs: 450 byte for byte 0.32.0's; the other three are FSR 3's MSL, which `shadercross` writes
+nondeterministically (the section's Identity). The fog asks (a review and a delta review) were reviewed independently,
+and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (its main has been on 0.33.0 since `0f4f86d0a`):
+- Windows (Vulkan, RTX 3070 Ti), v2's adoption on the candidate `1a8a2098` (its ground fog's lamp share and clearing
+  strength): with its switches off 0 px in 14 scenes; on, only field 1's share changes; the `ANALYTIC` slabs draw; no
+  volume pass made lazily in 15 runs. Its full gate on `0f4f86d0a` passed (2,096 tests, 0 failed, 15 ignored; its ground
+  check 0 off; its UI tour's 207 of 207).
+- The Mac (macOS, Metal, M4 Pro) on the candidate `1a8a2098`: the four shares metallibs compile (145 in all);
+  `btbh_gpu_volume_shares_smoke` passes on Metal, its identities 0 px and every comparison 0 outliers but the anchored
+  slab at `ANALYTIC` (86 of 567,042 against its churned twin, within the smoke's limits), its 26 refusals refused;
+  `tools/check.sh` 88 of 90 (the no-assimp guard built) and the Swift suite 309 tests (0 failures, 1 skipped) with
+  Swift's build system and with `--build-system native`. The two failures are 0.31.0's height fade smoke and its
+  `_runs_verify` run (Known in 0.31.0: a test defect, fixed in 0.35.0; nothing of 0.33.0's).
+- The Xiaomi 12X (the same phone, build and conditions as 0.32.0's runs, which it shared), the defaults against
+  `BTBH_VOLUME_LIGHTS=0 BTBH_VOLUME_CLEARS_SHARE=0`, off, on, on, off: the shares make the volume pass cheaper, by 0.10
+  ms in the night fog at low and 0.29 ms in the storm at low (the GPU 0.20 ms less in both, normalised), 10.22 against
+  9.71 ms in the fog at medium and 12.43 against 11.11 ms in the storm at medium; nothing dearer elsewhere. No volume
+  pass made lazily after the first frame in 16 runs; the two churned froxel pipelines (with and without the shares) were
+  built at every bench start, 215 to 250 ms each (the runs kept no pipeline cache between them).
+- Mesa's Turnip (drm-shim as an Adreno 650; indicative only, the phone's own driver hides its statistics) on the ten
+  froxel compute variants: 32 registers, 4 waves and no spill each; a share adds about 20 instructions (3,590 against
+  3,571; 4,322 against 4,302 with the anchor and the churn).
+
+CHIMERA: nothing to change (it uses none of them; its build links assimp).
+
+### Fog asks, phase 1 (RFC 0030): textureless slabs at ANALYTIC, a lamp share per field, a clearing's strength
 
 On `feature/0.33.0-fog-asks` (from `release/0.32.0` at `cd6c9da6` and RFC 0030's draft, `ccc350ac`), asked for by Be
 The Bullet Hell v2 for its ground fog (its `docs/volumes.md`, "For the renderer", items 5, 3 and 2). Built with every
@@ -261,9 +302,12 @@ No blocker; three gaps in the tests and eight smaller items, all fixed:
 - **A textured field that isn't `ALONG_VIEW`** still isn't drawn at `ANALYTIC` with the bit.
 - **The slab's noise at `ANALYTIC`** is read once a ray, at the middle plane, as every `ALONG_VIEW` field's there.
 - **The `IN_VOLUMES` variants at `ANALYTIC`** read the slab level on its middle plane (no slot for the anchor).
-- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+- **Run on Windows (Vulkan, RTX 3070 Ti), and for the release on the Mac (Metal, M4 Pro) and the Xiaomi 12X.** Not run:
+  Linux, a Steam Deck.
 
 #### For the Mac (only it can check)
+
+The Mac ran these for the release, on the candidate; the results are in 0.33.0's head above.
 
 - **The four metallibs** (`tools/check.sh` asks for them on Darwin): the shares-only pair's MSL has the base pass's
   bindings (samplers 0 to 5, textures 0 to 8, buffers 0 and 1), the churn shares pair's the churn variants' (samplers
@@ -273,7 +317,7 @@ No blocker; three gaps in the tests and eight smaller items, all fixed:
 - **The volumes test, `btbh_gpu_volumes_smoke` and `btbh_gpu_volume_churn_smoke` on Metal,** and clang's `-Wextra` on
   the smokes there (checked here only natively).
 
-### 0.33.0: the library links without assimp
+### The library links without assimp
 
 On `fix/0.33.0-no-assimp-link` (from `release/0.32.0`, `cd6c9da6`), found by a reviewer who built the core without
 assimp. `btbh_gpu_model_set_debug_name` (`btbh_gpu_model.c`, a model's name for the cost log since 2026-10-16) was
@@ -295,7 +339,49 @@ since 0.1.0 has it.
 - **Checks** (Windows): `check.ps1` 89/89 with the guard built; `swift build`; the no-assimp build of every target
   (the library, the 75 programs and the guard).
 
-### 0.32.0: distortion sources on the height lift
+## [0.32.0] — 2026-12-07
+
+0.32.0: RFC 0029 for Be The Bullet Hell v2's sandstorm, a churn that turns the volume noise's lattice in place instead
+of sliding it (`btbh_gpu_window_scene_set_volume_churn`, fields by a mask, volumes by `BTBH_GPU_SCENE_VOLUME_CHURN`) and
+a field slab that lies over the terrain (`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB`, on 0.29.0's anchor); and distortion
+sources on the height lift (RFC 0018 phase 2, `btbh_gpu_window_scene_set_distortion_lift` and
+`BTBH_GPU_SCENE_DISTORTION_LIFT`), so a stomp ring lies on a slope. New: those two functions, `BTBHGPUSceneVolumeChurn`
+(32 bytes), the three flag bits and `BTBH_GPU_SCENE_HAS_VOLUME_CHURN`, `_HAS_VOLUME_ANCHOR_SLAB` and
+`_HAS_DISTORTION_LIFT`; no struct grows. Shaders: 150 (four new, with metallibs: three churn and slab variants and
+`production_distortion_lift.vert`; the other 146 byte for byte 0.31.0's). A frame that uses none of them draws byte for
+byte as 0.31.0.
+
+The renderer's checks on the release (`cd6c9da6`, on 0.31.0's candidate): on Windows (Vulkan, RTX 3070 Ti) `check.ps1`
+89/89 (the churn and distortion lift smokes among them), 150 shaders, the Swift suite 309 tests (0 failures), and
+identity against 0.28.0's build in 20 runs: 0.30.0's result (the runs smoke's 9 images by the same 384 px, every other
+image 0 px), 0 run-verify mismatches, the patched SDL clean. The churn (a review and a delta review) and the distortion
+lift (two reviews) were reviewed independently, and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (its main has been on 0.32.0 since `6dad49fe5`):
+- Windows (Vulkan, RTX 3070 Ti), v2's adoption on the candidate `cd6c9da6` (the churn on its storm and khamsin, mask
+  `0b11`; `ANCHOR_SLAB` on its noisy fields; its stomp rings `FLAT | LIFT`; the anchor and the lift cleared at a stage's
+  start): its gate on `6dad49fe5` passed (2,075 tests, its UI tour's 207 of 207, its ground check 0 off, which fails 180
+  off with `BTBH_DISTORTION_LIFT=0`). With both features off, 9 scenes 0 px; on, the storm's slab moves 355,000-758,000
+  px and the churn 47,000-65,000; the stomp rings on a slope and a crest lie on the ground. The volume pass at High went
+  from 0.388 to 0.448 ms (the churn +0.009 of it).
+- The Mac (macOS, Metal, M4 Pro) on the candidate `cd6c9da6`: the four new metallibs compile (141 in all);
+  `btbh_gpu_volume_churn_smoke`'s whole-phase identities 0 px at every quality, the distortion lift smoke and the
+  volumes smokes pass; `tools/check.sh` 87 of 89 and the Swift suite 309 tests (0 failures, 1 skipped) with Swift's
+  build system and with `--build-system native`. The two failures are 0.31.0's height fade smoke and its `_runs_verify`
+  run (Known in 0.31.0: a test defect, fixed in 0.35.0; nothing of 0.32.0's).
+- The Xiaomi 12X (Android, Vulkan; lockstep, the GPU capped at 490 to 525 MHz, 34.0-36.3 °C), v2's main `a3b453237` (on
+  0.34.0, which holds 0.32.0's churn and lift), the defaults against `BTBH_VOLUME_CHURN=0 BTBH_DISTORTION_LIFT=0`, off,
+  on, on, off (stage 0, seed 1; 600 frames after 600 of warm-up; the cost log on; each pass measured against the post
+  pass), in the night desert storm under the kaiju camera: at low the GPU's medians 42.23 ms off and 42.22 on
+  (normalised −0.38 ms), the volume pass 4.18 and 4.11 ms; at medium (where the main pass alone takes 309 ms on this
+  phone, a question apart from this release) the volume pass 11.03 ms both, the main pass the same. The stomp rings'
+  lift on the heat-ray hills at low: +0.13 ms of the GPU and +0.04 ms of the transparent pass (the cost log has no
+  distortion field), noise. Mesa's Turnip as an Adreno 650 (indicative only): the churned anchor's froxel variant 4,302
+  instructions against 4,074, both 32 registers, 4 waves and no spill; nothing for the lean tier to switch off.
+
+CHIMERA: nothing to change (it uses neither).
+
+### Distortion sources on the height lift
 
 On `feature/0.32.0-distortion-lift` (from `release/0.30.0`, `d6e88048`), asked for by Be The Bullet Hell v2 on
 2026-12-05 from its terrain audit (the owner: "everything gets tried on uneven terrain"): a `FLAT` distortion source can
@@ -502,9 +588,12 @@ All four findings of review 1 closed, the clamp's cost measured as bounded (Cost
   4,096 cells) is clamped by the grid's triangles and 30 steep points only, so a feature narrower than a grid cell can
   fold under it; each cell and triangle is taken at its middle (the perspective within it).
 - **The cost is estimated, not measured** (RFC 0018 phase 2, "Cost"): no timed bench was run.
-- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+- **Run on Windows (Vulkan, RTX 3070 Ti), and for the release on the Mac (Metal, M4 Pro) and the Xiaomi 12X.** Not run:
+  Linux, a Steam Deck.
 
 #### For the Mac (only it can check)
+
+The Mac ran these for the release, on the candidate; the results are in 0.32.0's head above.
 
 - **`production_distortion_lift.vert`'s metallib** (`tools/check.sh` builds and asks for it on Darwin): its MSL takes
   the heightfield as `texture(0)` and `sampler(0)` and the block as `buffer(0)`; generated and read here, never compiled
@@ -532,7 +621,7 @@ All four findings of review 1 closed, the clamp's cost measured as bounded (Cost
   side, with the dust and the shock ring; `BTBH_DEBUG_DISTORTION=1` shows the field. With an older renderer (no
   `BTBH_GPU_SCENE_HAS_DISTORTION_LIFT`) keep today's level ring.
 
-### 0.32.0: volume churn and a field slab over the terrain (RFC 0029)
+### Volume churn and a field slab over the terrain (RFC 0029)
 
 On `feature/0.32.0-volume-churn` (from `release/0.30.0` at `d6e88048` and RFC 0029's draft, `f62efdd6`), asked for by
 Be The Bullet Hell v2 for its desert sandstorm, whose brown clouds "look unrealistic when they move": the volumes' noise
@@ -772,10 +861,11 @@ A review of review 1's fixes: all four closed; two minor items, both fixed.
    `bottom` and `top` heights over the ground (drop `f.ground`: `bottom: s.bottom`, `top: s.top`). The storm hugs the
    hills and sits on the valley floors; the khamsin (`BY_HEIGHT`) then counts its height over the ground. The ground
    fog can take the bit too.
-4. **The churn, every frame:** `btbh_gpu_window_scene_set_volume_churn` with `phase = fract(seconds * rate)`, computed
-   in f64 and wrapped with `fract` before the cast (about 0.04 turns a second: a quarter turn in the 6.5 s the drift
-   takes to cross a feature), and the field mask `fields = 0b11` (the khamsin is field 0, the storm field 1). Keep the
-   wind's `noise_offset` drift; it can drift slower now that the shape evolves on its own.
+4. **The churn, every frame:** `btbh_gpu_window_scene_set_volume_churn` with `phase = fract(clock * rate)`, `clock` the
+   storm's own (its integral, as the drift's; RFC 0029's Decisions), computed in f64 and wrapped with `fract` before the
+   cast (about 0.04 turns a second: a quarter turn in the 6.5 s the drift takes to cross a feature), and the field mask
+   `fields = 0b11` (the khamsin is field 0, the storm field 1). Keep the wind's `noise_offset` drift; it can drift
+   slower now that the shape evolves on its own.
 5. Local volumes (dust, gas, steam, blasts) can take `BTBH_GPU_SCENE_VOLUME_CHURN` one by one.
 6. **Prewarm** after setting the anchor, the volumes and the churn (at any phase, 0 included): it makes the churn
    variants for the frames that run them.
@@ -786,9 +876,12 @@ A review of review 1's fixes: all four closed; two minor items, both fixed.
   question 4). At `LOW` and up they take the churn and the slab from the grid.
 - **In the grid** the slab's faces are sampled at the froxel centres, as a level slab's are.
 - **Past about 8,000 turns** the float phase's step is coarser than a 60 Hz frame's change: wrap it.
-- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+- **Run on Windows (Vulkan, RTX 3070 Ti), and for the release on the Mac (Metal, M4 Pro) and the Xiaomi 12X.** Not run:
+  Linux, a Steam Deck.
 
 #### For the Mac (only it can check)
+
+The Mac ran these for the release, on the candidate; the results are in 0.32.0's head above.
 
 - **The three metallibs** (`tools/check.sh` asks for them on Darwin): the froxel variants' MSL gives textures and
   samplers 0 to 6 and the records buffer 1, the analytic variant's 0 to 5, as the anchor variants'; generated and read
@@ -797,7 +890,45 @@ A review of review 1's fixes: all four closed; two minor items, both fixed.
   Metal's compiler contracts the variant's arithmetic differently from the base pass's, they report the difference.
 - **`btbh_gpu_volumes_smoke`, `btbh_gpu_volume_anchor_smoke` and the volumes test on Metal.**
 
-### 0.31.0: a dithered height fade (RFC 0028)
+## [0.31.0] — 2026-12-07
+
+0.31.0: a dithered height fade for Be The Bullet Hell v2's "Above kaiju" camera (RFC 0028):
+`BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE` (flags2 bit 7) cuts what stands above each instance's height H by its amount F
+in a 4x4 Bayer pattern, so the street-level city stays solid; and skeleton queries for v2's pose layers (a clip's name,
+a node's rest transform and world matrices; `btbh_gpu_animation_pose_sample_skin` and `_sample_local_transforms`
+public). New: the flags2 bit, `BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS`, `BTBH_GPU_SCENE_HAS_HEIGHT_FADE`, the
+queries and `BTBH_GPU_HAS_ANIMATION_SKELETON_TRANSFORMS`; no struct grows (the batch keeps its 288 bytes). Shaders: 146
+(the sixteen `_fade` variants new, with metallibs; the other 130 byte for byte 0.30.0's). A host that never sets the bit
+draws byte for byte as 0.30.0.
+
+The renderer's checks on the release (`6bff2da3`, on 0.30.0's candidate): on Windows (Vulkan, RTX 3070 Ti) `check.ps1`
+86/86 (the height fade smoke and the skeleton queries' CPU test among them), 146 shaders, the Swift suite 309 tests (0
+failures), and identity against 0.28.0's build in 20 runs: 0.30.0's result (the runs smoke's 9 images by the same 384
+px, every other image 0 px), 0 run-verify mismatches, the patched SDL clean. The height fade and the skeleton queries (a
+review and a delta review each) were reviewed independently, and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (its main has been on 0.31.0 since `f8c6fb9d3`):
+- Windows (Vulkan, RTX 3070 Ti), v2's adoption on the candidate `6bff2da3` (its "Behind buildings: Above kaiju" camera
+  through the fade, the lid at H; its pose masks from the skeleton queries): its gate on `f8c6fb9d3` passed (2,070
+  tests, its UI tour's 207 of 207, its ground check 0 off).
+- The Mac (macOS, Metal, M4 Pro) on 0.32.0's candidate `cd6c9da6`, which holds 0.31.0 under 0.32.0's additions: the
+  sixteen `_fade` metallibs compile (141 metallibs in all); `tools/check.sh` 87 of 89, the Swift suite 309 tests (0
+  failures, 1 skipped) with Swift's build system and with `--build-system native`. The two failures are the height fade
+  smoke and its `_runs_verify` run: on Metal the fade's shape, its NaN and infinity instances and its seventeen files
+  pass, then the smoke stops at its temporal check, which assumes FSR 3's jitter (Metal has FSR 1): a test defect
+  (Known, below). 0.35.0's smoke runs to its end on Metal (149 checks).
+- The Xiaomi 12X (Android, Vulkan; its low preset, lockstep, the GPU capped at 525 MHz, 31.6-34.0 °C), v2's main
+  `a3b453237` (on 0.34.0, which holds 0.31.0's fade), "Above kaiju" against off in n107's scene (stage 2, seed 3, the
+  classic camera, day; frames 2,700 to 3,000, where the fade works; the cost log on), above, off, off, above: the GPU's
+  medians 35.25, 30.63, 34.72 and 34.33 ms; 655 draws above (19 to 33 of them faded) against 618. The first off run met
+  a slower GPU state, so the Mac measured each pass against the post pass: the main pass 5.89 and 5.91 times post above,
+  5.89 and 5.94 off (the lean `_fade` discard costs nothing measurable); the transparent pass 0.62 and 0.60 above, 0.38
+  and 0.39 off, about +1.0 ms (the raw medians +1.07 ms); the whole frame about +2 % (+0.7 to 1.0 ms of 34). Not covered
+  here: the temporal mode under the phone's TAAU (0.34.0 and 0.35.0).
+
+CHIMERA: nothing to change (it sets no fade bit).
+
+### A dithered height fade (RFC 0028)
 
 On `feature/0.31.0-height-fade` (from `26177606`, RFC 0028's draft on `release/0.30.0`'s `4eed6f3a`), for Be The Bullet
 Hell v2's "Behind buildings: Above kaiju" camera: what stands at or above the player kaiju's highest point fades, the
@@ -979,8 +1110,13 @@ The CPU test: a block cuts round(16 s) over 1,601 shares; 22 refusals, 6 allowed
 - **Not in the smoke:** `world_curvature` (the cut is at the unbent y by construction: the fragment shaders take the
   unbent world position) and `BTBH_DEBUG_PREPASS`'s finders against a faded batch. The split frames aren't the
   one-view frames to the byte (32 px, unflagged too: the views' own); their cut sets are the same.
+- **The smoke fails on Metal** (`btbh_gpu_height_fade_smoke` and `btbh_gpu_height_fade_smoke_runs_verify`, 2 tests in
+  `tools/check.sh`): its temporal check expects FSR 3's jitter, and Metal has FSR 1, so it stops there after the fade's
+  own checks pass. A test defect, not the fade's: fixed in 0.35.0's smoke.
 
 #### For the Mac (only it can check)
+
+The Mac ran these for the release, on 0.32.0's candidate; the results are in 0.31.0's head above.
 - **The sixteen metallibs** (`tools/check.sh` asks for them on Darwin): their MSL is generated and read here (the
   prepass file's inputs at `user(locn2)` and `user(locn5)`, its block at `buffer(0)`), never compiled to a metallib. If
   one fails, a faded frame on Metal fails naming it; say so to the renderer.
@@ -1017,7 +1153,7 @@ The CPU test: a block cuts round(16 s) over 1,601 shares; 22 refusals, 6 allowed
    turning pattern under FSR 3 and the phone TAAU (a look test; say which v2 picks: RFC 0028, question 5). The cost
    log's `fade_draws=` counts the faded draws; `tools/gpu_cost.py` with the mode on and off, on the phone at Low too.
 
-### 0.31.0: skeleton transforms and two test hooks made public (for v2's pose layers)
+### Skeleton transforms and two test hooks made public (for v2's pose layers)
 
 On `feature/0.31.0-pose-queries` (from `release/0.30.0` at `d6e88048`), for Be The Bullet Hell v2, which adopted RFC
 0027 and asked for two things: it re-reads the glTF only to find its kaijus' leg heights for the masks (in each idle
@@ -1154,7 +1290,49 @@ Not run here: the Mac (`check.sh`, Metal), the phone, v2.
    kaiju and the army; the mecha's from its idle clip, not its bind pose), and v2's tests pass with the header's
    declarations.
 
-### 0.30.0: pose layers (RFC 0027)
+## [0.30.0] — 2026-12-07
+
+0.30.0: pose layers for Be The Bullet Hell v2's kaiju (RFC 0027: masks by node on a pose and a layer over the base, so
+its legs walk while its body digs) and glTF's flat normals for a primitive without `NORMAL` (the spec's MUST; the loader
+gave (0, 1, 0)), with the normal matrix fixed for a tiny, mirroring or overflowing node. New:
+`BTBH_GPU_ANIMATION_POSE_MASK_CAPACITY`, `btbh_gpu_animation_pose_set_mask`,
+`btbh_gpu_animation_pose_set_layered_samples`, five skeleton queries and one made public, and
+`BTBH_GPU_HAS_ANIMATION_POSE_LAYERS`; no struct changed. Shaders: 130, byte for byte 0.29.0's. A pose that names no mask
+blends to the bit as 0.29.0; a frame without a glTF primitive lacking `NORMAL` (or one of those nodes) draws as 0.29.0.
+
+The renderer's checks on the release (`d6e88048`, on 0.29.0's candidate): on Windows (Vulkan, RTX 3070 Ti) `check.ps1`
+81/81 (the pose layers' CPU test, 12,391 checks, and the glTF winding smoke's flat-normal checks), 130 shaders, the
+Swift suite 309 tests (0 failures), and identity against 0.28.0's build in 20 runs (the four modes with and without
+`present_views`, the cost log with its passes, SSR's half flag, uploads unbatched, the decode pool off, the patched SDL
+with the cache unset, cold and warm): every run the same, the runs smoke's 9 images differ by the same 384 px (its
+normal-less fixture triangle, now lit by its flat normal), every other image 0 px, 0 run-verify mismatches. The pose
+layers (a review and two delta reviews) and the flat normals (a review and a delta review) were reviewed independently,
+and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (its main has been on 0.30.0 since `3e67efcee`):
+- Windows (Vulkan, RTX 3070 Ti), v2's adoption on the candidate `d6e88048` (its `KaijuAnimator` on the pose layers,
+  masks from the node queries for the mecha kaiju, the 12 Unity models and the procedural bodies): its full check on
+  `3e67efcee` passed (2,043 tests, 0 failed, 14 ignored; its UI tour's 194 of 194; its 130 shaders byte for byte
+  0.29.0's). With its layers off against its main on 0.28.0, 7 scenes three times each: 0 px, the same modal hashes;
+  with masks set and every sample on mask 0, 5 scenes twice: 0 px. The layered palette costs -0.5 to +1.4 us against the
+  plain one. Easing a dig in while walking: no snap (its largest frame step 1.04-1.39 times the median), the legs walk
+  while the upper body digs.
+- The Mac (macOS, Metal, M4 Pro) on 0.32.0's candidate `cd6c9da6`, which holds 0.30.0 under 0.31.0-0.32.0's additions:
+  `tools/check.sh` 87 of 89 (the pose layers' CPU test and the glTF winding smoke's flat-normal checks among them); the
+  two failures are 0.31.0's height fade smoke and its `_runs_verify` run, whose temporal check assumes FSR 3, which
+  Metal doesn't have (a test defect, fixed in 0.35.0; nothing of 0.30.0's). The Swift suite: 309 tests, 0 failures, 1
+  skipped, with Swift's build system and with `--build-system native`.
+- The Xiaomi 12X (Android, Vulkan; its low preset, lockstep, the GPU capped at 525 MHz, 29-31.4 °C), v2's main
+  `a3b453237` (on 0.34.0, which holds 0.30.0's layers) with the layers on and off (`BTBH_POSE_LAYERS=0`), on, off, off,
+  on: at rest (600 frames) the scene build 4.71 and 4.39 ms on against 4.84 and 4.49 off, the frame's median 26.65 and
+  26.66 against 26.64 and 26.57; walking with a dig (the layered blend running, 300 frames) the scene build 3.70 and
+  3.80 against 4.13 and 4.30, the simulation step 1.01 and 1.06 against 1.14 and 1.15, the frame's median 24.99 and
+  25.03 against 24.92 and 24.98. Every difference within the run-to-run spread: the layers cost nothing measurable on
+  the phone.
+
+CHIMERA: nothing to change (it builds no layered pose; none of its 375 glTF files lacks `NORMAL`).
+
+### Pose layers (RFC 0027)
 
 On `feature/0.30.0-pose-layers` (from master `0ff9583b`, v0.28.0, and RFC 0027's draft, `9066428e`), for Be The Bullet
 Hell v2's owner ("when we dig and move, the legs mostly stand still"): masks by node on a pose and a layer over the
@@ -1324,7 +1502,7 @@ public header as C++17 clean. Not run here: the Mac (`check.sh`, Metal), the pho
    captures as before. Then the owner's case: a kaiju digging while it moves walks with its legs, and the dig eases in
    and out over `BLEND_TAU` with no snap.
 
-### 0.30.0: glTF flat normals for a primitive without NORMAL
+### glTF flat normals for a primitive without NORMAL
 
 On `feature/0.30.0-gltf-flat-normals` (from master `0ff9583b`, v0.28.0; not on 0.29.0's candidate). glTF 2.0 (3.7.2.1,
 Meshes): "When normals are not specified, client implementations MUST calculate flat normals and the provided tangents
@@ -1461,7 +1639,44 @@ On this PC (Windows, Vulkan, RTX 3070 Ti):
   clean (after review 1 too).
 - Not run: macOS, Linux, v2 and CHIMERA themselves.
 
-### 0.29.0: a heightfield anchor for volume fields (RFC 0019 phase 2)
+## [0.29.0] — 2026-12-07
+
+0.29.0: a heightfield anchor for volume fields, for CHIMERA's fog of war on its terrain (RFC 0019 phase 2), and two
+fixes: the stencil mask (a batch with the stencil on and a mask other than 0xff is refused; it drew with another batch's
+mask) and the cost log's GPU timings (never below 0). New: `btbh_gpu_window_scene_set_volume_anchor`, the field flag
+`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT` (32) and `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`; no struct changed. Shaders: 130
+(three new, the anchor variants, with metallibs; the other 127 byte for byte 0.28.0's). A window that never sets an
+anchor draws as 0.28.0. Also: RFC 0024 (culling in the renderer), closed after its phase 0 found nothing to cull at v2's
+cameras.
+
+The renderer's checks on the release (`c187dd32`, on 0.28.0): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 80/80 (the
+anchor smoke, the scene views smoke's stencil checks, the cost-log smoke), the Swift suite 309 tests (0 failures), and
+identity against 0.28.0's build in 20 runs (the four modes with and without `present_views`, the cost log with its
+passes, SSR's half flag, uploads unbatched, the decode pool off, the patched SDL with the cache unset, cold and warm): 0
+px in every run, 0 run-verify mismatches. The anchor (a review and two delta reviews) and the cost log (a review) were
+reviewed independently, and their findings fixed, before the release.
+
+Be The Bullet Hell v2 ran the release's guards (it moves from 0.28.0 to 0.30.0, which holds all of 0.29.0):
+- Windows (Vulkan, RTX 3070 Ti), v2 at `be964dfce` on the candidate `c187dd32` (only its pin changed): its 1,971 tests
+  (0 failed, 14 ignored), its UI tour's 191 of 191; its 130 shaders, 127 byte for byte 0.28.0's and the three anchor
+  variants. 0.28.0 against 0.29.0 in 14 scenes, three runs each, interleaved: 0 px in 12 (the same modal hashes); the
+  two 4K scenes, which differ run to run on one build (0.3-0.9 M px), came within that floor at five repeats (625 and
+  773 px, at most 2 levels, none over 8).
+- The Mac (macOS, Metal, M4 Pro) on 0.32.0's candidate `cd6c9da6`, which holds 0.29.0 under 0.30.0-0.32.0's additions:
+  the three anchor metallibs compile; `btbh_gpu_volume_anchor_smoke` passes on Metal (the analytic sight edge 0.06 and
+  0.09 px from the CPU's projection; against the anchored analytic reference 57 outliers of 647,850, worst 2.70 of the
+  tolerance; at `MEDIUM` the ridge's worst 37.79 in 36 of 248,832 froxels and the sight edge 2.81 and 1.75 px, all
+  within the smoke's limits); the volumes smoke's identity to the byte and the volumes test; the scene views smoke (the
+  stencil mask's refusal) and the cost-log smoke pass; the Swift suite 309 tests, 0 failures, 1 skipped, with Swift's
+  build system and with `--build-system native`. Its `tools/check.sh` passed 87 of 89 there: the two failures are
+  0.31.0's height fade smoke and its `_runs_verify` run, whose temporal check assumes FSR 3, which Metal doesn't have (a
+  test defect, fixed in 0.35.0; nothing of 0.29.0's).
+- No phone run: v2 sets no anchor and draws no stencil mask other than 0xff, and its Windows frames are 0 px from
+  0.28.0's.
+
+CHIMERA adopts the anchor (its ADOPT is in the anchor's section below).
+
+### A heightfield anchor for volume fields (RFC 0019 phase 2)
 
 On `feature/0.29.0-volume-height-anchor` (from master `0ff9583b`, v0.28.0), asked for by CHIMERA: an `ALONG_VIEW`
 field can be read where the eye's ray meets the ground's heightfield instead of one plane. CHIMERA reads its fog of war
@@ -1589,9 +1804,12 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
   heightfield there); at `LOW` and up they take it from the grid, anchored.
 - **In the grid** the edge is as sharp as a froxel, as before (within half a froxel of the CPU's projection in the
   smoke, the plane's too).
-- **Run only on Windows (Vulkan, RTX 3070 Ti).** The Mac's part is below.
+- **Run on Windows (Vulkan, RTX 3070 Ti), and for the release on the Mac (Metal, M4 Pro).** Not run: Linux, a Steam
+  Deck, CHIMERA itself.
 
 #### For the Mac (only it can check)
+
+The Mac ran these for the release, on 0.32.0's candidate; the results are in 0.29.0's head above.
 
 - **The three metallibs** (`tools/check.sh` builds and asks for them on Darwin, as every shader's): the froxel
   variant's MSL gives textures and samplers 0 to 6 and the records buffer 1, the analytic variant's 0 to 5; generated
@@ -1640,12 +1858,12 @@ On this PC (Windows, Vulkan, RTX 3070 Ti), with the core of `845497b8`:
 - **Not affected:** `CHIMERA_VOLUMES=air` and `lit` (the sheet, not the field), and the qualities it uses (`LOW` to
   `HIGH`, the grid). At `QUALITY_ANALYTIC` an `IN_VOLUMES` batch reads the field on its plane (Known).
 
-### 0.28.1: the stencil mask
+### The stencil mask
 
 The model pipelines bake the stencil's compare and write masks in (SDL takes them with the pipeline), and their slots
 are keyed by the stencil's variant (off, writing a reference, kept where not equal) without the mask: a batch with the
 stencil on and a mask other than its slot's pipeline's drew with that pipeline's mask, whichever batch made it first.
-Every host draws with 0xff (v2, CHIMERA, Tyrian3D, the Swift layer's default), so none met it. Since 0.28.1 a batch with
+Every host draws with 0xff (v2, CHIMERA, Tyrian3D, the Swift layer's default), so none met it. Since 0.29.0 a batch with
 the stencil on (anything but reference 0, `ALWAYS`, `KEEP`, `KEEP`, `REPLACE`) and a `stencil_mask` other than 0xff is
 refused (`BTBH_GPU_INVALID_ARGUMENT`, "GPU scene batch N: stencil_mask: isn't 0xff with the stencil on ..."), by the
 present and the prewarm; with the stencil off the mask isn't used and any value draws as before. The header documents
@@ -1654,7 +1872,7 @@ the field. A host that wants another mask asks for it (it would key the slots by
 `btbh_gpu_scene_views_smoke` checks it on every backend: 0x3f with the stencil on refused, naming the field, no frame
 left waiting; 0x3f with it off and 0xff writing it draw the default frame's pixels (0 px).
 
-### 0.29.0: the cost log's GPU timings (no negative values)
+### The cost log's GPU timings (no negative values)
 
 On `feature/0.29.0-cost-log-timings` (from master `0ff9583b`, 0.28.0). The cost-log smoke
 (`btbh_gpu_scene_prepass_smoke_cost_log`) once failed with another process's work on the GPU: a pass frame's `ao_ms`
