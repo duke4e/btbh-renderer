@@ -27,11 +27,35 @@ sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backe
 - Drop this patch once SDL has a pipeline cache of its own (libsdl-org/SDL#11629): the renderer's checks and its file
   stay, its hook lookup then reads SDL's API instead.
 
+DIAG BRANCH diag/defrag-0340 ONLY (not for release): this copy of the patch also adds `[btbh-defrag]` log lines (SDL_Log,
+logcat tag SDL/APP) around SDL's Vulkan memory defragmentation, with no change in behaviour:
+- `submit (frame) X ms: lock, defrag (n moved), vkQueueSubmit, present, fences, free, destroys; n blocks marked` for
+  every submit over 16 ms or one that ran a defrag;
+- `mark: n blocks (MiB, MiB live) for a X MiB image|buffer that fit no free region` at every mark pass;
+- `defrag: block X MiB (live, free regions): n textures (copies), n buffers, MiB to copy, ms on the CPU, n still marked`;
+- `vkAllocateMemory` / `vkFreeMemory` of 16 MiB or more, or taking 1 ms or more (size, memory type, blocks, ms).
+
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..ea4e81e 100644
+index f4da635..45e6550 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -1218,6 +1218,11 @@ struct VulkanRenderer
+@@ -68,6 +68,15 @@ typedef struct VulkanExtensions
+ #define SMALL_ALLOCATION_THRESHOLD    2097152  // 2   MiB
+ #define SMALL_ALLOCATION_SIZE         16777216 // 16  MiB
+ #define LARGE_ALLOCATION_INCREMENT    67108864 // 64  MiB
++
++// btbh diag (defrag): log lines only, no behaviour change
++#define BTBH_DEFRAG_LOG_MIN_BYTES  16777216ull
++#define BTBH_DEFRAG_LOG_MIN_NS     1000000ull
++#define BTBH_DEFRAG_SUBMIT_MIN_NS  16000000ull
++#define BTBH_MS(ns) ((double)(ns) / 1000000.0)
++static Uint64 btbh_defrag_trigger_size = 0;
++static int btbh_defrag_trigger_image = 0;
++static Uint32 btbh_defrag_submit_moved = 0;
+ #define MAX_UBO_SECTION_SIZE          4096     // 4   KiB
+ #define DESCRIPTOR_POOL_SIZE          128
+ #define WINDOW_PROPERTY_DATA          "SDL.internal.gpu.vulkan.data"
+@@ -1218,6 +1227,11 @@ struct VulkanRenderer
      SDL_Mutex *descriptorSetLayoutFetchLock;
      SDL_Mutex *windowLock;
  
@@ -43,7 +67,83 @@ index f4da635..ea4e81e 100644
      Uint8 defragInProgress;
  
      VulkanMemoryAllocation **allocationsToDefrag;
-@@ -5071,6 +5076,11 @@ static void VULKAN_DestroyDevice(
+@@ -1371,6 +1385,8 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
+ {
+     Uint32 memoryType, allocationIndex;
+     VulkanMemorySubAllocator *currentAllocator;
++    Uint32 btbh_marked = 0;
++    Uint64 btbh_bytes = 0, btbh_used = 0, btbh_t0 = SDL_GetTicksNS();
+ 
+     for (memoryType = 0; memoryType < VK_MAX_MEMORY_TYPES; memoryType += 1) {
+         currentAllocator = &renderer->memoryAllocator->subAllocators[memoryType];
+@@ -1389,6 +1405,9 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
+                         currentAllocator->allocations[allocationIndex];
+ 
+                     renderer->allocationsToDefragCount += 1;
++                    btbh_marked += 1;
++                    btbh_bytes += currentAllocator->allocations[allocationIndex]->size;
++                    btbh_used += currentAllocator->allocations[allocationIndex]->usedSpace;
+ 
+                     VULKAN_INTERNAL_MakeMemoryUnavailable(
+                         currentAllocator->allocations[allocationIndex]);
+@@ -1396,6 +1415,10 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
+             }
+         }
+     }
++    SDL_Log("[btbh-defrag] mark: %u blocks (%.1f MiB, %.1f MiB live) for a %.2f MiB %s that fit no free region, %.2f ms",
++            btbh_marked, btbh_bytes / 1048576.0, btbh_used / 1048576.0,
++            btbh_defrag_trigger_size / 1048576.0, btbh_defrag_trigger_image ? "image" : "buffer",
++            BTBH_MS(SDL_GetTicksNS() - btbh_t0));
+ }
+ 
+ static void VULKAN_INTERNAL_RemoveMemoryFreeRegion(
+@@ -1791,10 +1814,17 @@ static void VULKAN_INTERNAL_DeallocateMemory(
+      */
+     SDL_free(allocation->usedRegions);
+ 
++    Uint64 btbh_t0 = SDL_GetTicksNS();
+     renderer->vkFreeMemory(
+         renderer->logicalDevice,
+         allocation->memory,
+         NULL);
++    Uint64 btbh_dt = SDL_GetTicksNS() - btbh_t0;
++    if (allocation->size >= BTBH_DEFRAG_LOG_MIN_BYTES || btbh_dt >= BTBH_DEFRAG_LOG_MIN_NS) {
++        SDL_Log("[btbh-defrag] vkFreeMemory %.1f MiB (type %u, %u blocks left) %.2f ms",
++                allocation->size / 1048576.0, (unsigned)(allocator - renderer->memoryAllocator->subAllocators),
++                allocator->allocationCount - 1, BTBH_MS(btbh_dt));
++    }
+ 
+     SDL_DestroyMutex(allocation->memoryLock);
+     SDL_free(allocation);
+@@ -1853,11 +1883,18 @@ static Uint8 VULKAN_INTERNAL_AllocateMemory(
+ 
+     allocation->allocator = allocator;
+ 
++    Uint64 btbh_t0 = SDL_GetTicksNS();
+     result = renderer->vkAllocateMemory(
+         renderer->logicalDevice,
+         &allocInfo,
+         NULL,
+         &allocation->memory);
++    Uint64 btbh_dt = SDL_GetTicksNS() - btbh_t0;
++    if (allocationSize >= BTBH_DEFRAG_LOG_MIN_BYTES || btbh_dt >= BTBH_DEFRAG_LOG_MIN_NS) {
++        SDL_Log("[btbh-defrag] vkAllocateMemory %.1f MiB (type %u, %u blocks) %.2f ms%s",
++                allocationSize / 1048576.0, memoryTypeIndex, allocator->allocationCount,
++                BTBH_MS(btbh_dt), result == VK_SUCCESS ? "" : " FAILED");
++    }
+ 
+     if (result != VK_SUCCESS) {
+         // Uh oh, we couldn't allocate, time to clean up
+@@ -2078,6 +2115,8 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
+             renderer->allocationsToDefragCount == 0 &&
+             !renderer->defragInProgress) {
+             // Mark currently fragmented allocations for defrag
++            btbh_defrag_trigger_size = requiredSize;
++            btbh_defrag_trigger_image = image != VK_NULL_HANDLE;
+             VULKAN_INTERNAL_MarkAllocationsForDefrag(renderer);
+         }
+ 
+@@ -5071,6 +5110,11 @@ static void VULKAN_DestroyDevice(
      SDL_DestroyMutex(renderer->descriptorSetLayoutFetchLock);
      SDL_DestroyMutex(renderer->windowLock);
  
@@ -55,7 +155,7 @@ index f4da635..ea4e81e 100644
      renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
      renderer->vkDestroyInstance(renderer->instance, NULL);
  
-@@ -5088,6 +5098,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
+@@ -5088,6 +5132,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
      return renderer->props;
  }
  
@@ -212,7 +312,7 @@ index f4da635..ea4e81e 100644
  static DescriptorSetCache *VULKAN_INTERNAL_AcquireDescriptorSetCache(
      VulkanRenderer *renderer)
  {
-@@ -6614,10 +6774,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -6614,10 +6808,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -225,7 +325,7 @@ index f4da635..ea4e81e 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -6750,9 +6910,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
+@@ -6750,9 +6944,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
      vkShaderCreateInfo.basePipelineHandle = (VkPipeline)VK_NULL_HANDLE;
      vkShaderCreateInfo.basePipelineIndex = 0;
  
@@ -237,7 +337,158 @@ index f4da635..ea4e81e 100644
          1,
          &vkShaderCreateInfo,
          NULL,
-@@ -12892,6 +13053,9 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -10794,8 +10989,13 @@ static bool VULKAN_Submit(
+     bool performCleanups =
+         (renderer->claimedWindowCount > 0 && vulkanCommandBuffer->swapchainRequested) ||
+         renderer->claimedWindowCount == 0;
++    Uint64 btbh_s0 = SDL_GetTicksNS(), btbh_t = 0;
++    Uint64 btbh_lock = 0, btbh_defrag = 0, btbh_qsubmit = 0, btbh_present = 0, btbh_clean = 0, btbh_free = 0, btbh_destroy = 0;
++    Uint32 btbh_cleaned = 0, btbh_frame = vulkanCommandBuffer->presentDataCount;
+ 
+     SDL_LockMutex(renderer->submitLock);
++    btbh_lock = SDL_GetTicksNS() - btbh_s0;
++    btbh_defrag_submit_moved = 0;
+ 
+     // FIXME: Can this just be permanent?
+     for (Uint32 i = 0; i < MAX_PRESENT_COUNT; i += 1) {
+@@ -10819,10 +11019,12 @@ static bool VULKAN_Submit(
+     if (performCleanups &&
+         renderer->allocationsToDefragCount > 0 &&
+         !renderer->defragInProgress) {
++        btbh_t = SDL_GetTicksNS();
+         if (!VULKAN_INTERNAL_DefragmentMemory(renderer, vulkanCommandBuffer))
+         {
+             SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", "Failed to defragment memory, likely OOM!");
+         }
++        btbh_defrag = SDL_GetTicksNS() - btbh_t;
+     }
+ 
+     if (!VULKAN_INTERNAL_EndCommandBuffer(renderer, vulkanCommandBuffer)) {
+@@ -10850,11 +11052,13 @@ static bool VULKAN_Submit(
+     submitInfo.pSignalSemaphores = vulkanCommandBuffer->signalSemaphores;
+     submitInfo.signalSemaphoreCount = vulkanCommandBuffer->signalSemaphoreCount;
+ 
++    btbh_t = SDL_GetTicksNS();
+     vulkanResult = renderer->vkQueueSubmit(
+         renderer->unifiedQueue,
+         1,
+         &submitInfo,
+         vulkanCommandBuffer->inFlightFence->fence);
++    btbh_qsubmit = SDL_GetTicksNS() - btbh_t;
+ 
+     if (vulkanResult != VK_SUCCESS) {
+         SDL_UnlockMutex(renderer->submitLock);
+@@ -10862,6 +11066,7 @@ static bool VULKAN_Submit(
+     }
+ 
+     // Present, if applicable
++    btbh_t = SDL_GetTicksNS();
+     for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
+         presentData = &vulkanCommandBuffer->presentDatas[j];
+ 
+@@ -10911,7 +11116,9 @@ static bool VULKAN_Submit(
+             (presentData->windowData->frameCounter + 1) % renderer->allowedFramesInFlight;
+     }
+ 
++    btbh_present = SDL_GetTicksNS() - btbh_t;
+     if (performCleanups) {
++        btbh_t = SDL_GetTicksNS();
+         for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+             vulkanResult = renderer->vkGetFenceStatus(
+                 renderer->logicalDevice,
+@@ -10922,8 +11129,11 @@ static bool VULKAN_Submit(
+                     renderer,
+                     renderer->submittedCommandBuffers[i],
+                     false);
++                btbh_cleaned += 1;
+             }
+         }
++        btbh_clean = SDL_GetTicksNS() - btbh_t;
++        btbh_t = SDL_GetTicksNS();
+ 
+         if (renderer->checkEmptyAllocations) {
+             SDL_LockMutex(renderer->allocatorLock);
+@@ -10945,13 +11155,26 @@ static bool VULKAN_Submit(
+ 
+             SDL_UnlockMutex(renderer->allocatorLock);
+         }
++        btbh_free = SDL_GetTicksNS() - btbh_t;
++        btbh_t = SDL_GetTicksNS();
+ 
+         VULKAN_INTERNAL_PerformPendingDestroys(renderer);
++        btbh_destroy = SDL_GetTicksNS() - btbh_t;
+     }
+ 
+     // Mark command buffer as submitted
+     VULKAN_INTERNAL_ReleaseCommandBuffer(vulkanCommandBuffer);
+ 
++    {
++        Uint64 btbh_total = SDL_GetTicksNS() - btbh_s0;
++        if (btbh_total >= BTBH_DEFRAG_SUBMIT_MIN_NS || btbh_defrag_submit_moved > 0) {
++            SDL_Log("[btbh-defrag] submit%s %.2f ms: lock %.2f, defrag %.2f (%u moved), vkQueueSubmit %.2f, present %.2f, fences %.2f (%u done), free %.2f, destroys %.2f; %u blocks marked%s",
++                    btbh_frame > 0 ? " (frame)" : "", BTBH_MS(btbh_total), BTBH_MS(btbh_lock),
++                    BTBH_MS(btbh_defrag), btbh_defrag_submit_moved, BTBH_MS(btbh_qsubmit), BTBH_MS(btbh_present),
++                    BTBH_MS(btbh_clean), btbh_cleaned, BTBH_MS(btbh_free), BTBH_MS(btbh_destroy),
++                    renderer->allocationsToDefragCount, renderer->defragInProgress ? ", a defrag in flight" : "");
++        }
++    }
+     SDL_UnlockMutex(renderer->submitLock);
+ 
+     return true;
+@@ -11005,6 +11228,9 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+     }
+ 
+     VulkanMemoryAllocation *allocation = renderer->allocationsToDefrag[indexToDefrag];
++    Uint64 btbh_t0 = SDL_GetTicksNS();
++    Uint64 btbh_size = allocation->size, btbh_live = allocation->usedSpace, btbh_copied = 0;
++    Uint32 btbh_textures = 0, btbh_buffers = 0, btbh_subresources = 0, btbh_free_regions = allocation->freeRegionCount;
+ 
+     // Plug the hole
+     if ((Uint32) indexToDefrag != renderer->allocationsToDefragCount - 1) {
+@@ -11053,6 +11279,7 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+                 bufferCopy.srcOffset = 0;
+                 bufferCopy.dstOffset = 0;
+                 bufferCopy.size = currentRegion->resourceSize;
++                btbh_copied += currentRegion->resourceSize;
+ 
+                 renderer->vkCmdCopyBuffer(
+                     commandBuffer->commandBuffer,
+@@ -11095,6 +11322,7 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+             }
+ 
+             VULKAN_INTERNAL_ReleaseBuffer(renderer, currentRegion->vulkanBuffer);
++            btbh_buffers += 1;
+         } else if (!currentRegion->isBuffer && !currentRegion->vulkanTexture->markedForDestroy) {
+             VulkanTexture *newTexture = VULKAN_INTERNAL_CreateTexture(
+                 renderer,
+@@ -11107,6 +11335,8 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+             }
+ 
+             SDL_GPUTextureCreateInfo info = currentRegion->vulkanTexture->container->header.info;
++            btbh_copied += currentRegion->resourceSize;
++            btbh_subresources += currentRegion->vulkanTexture->subresourceCount;
+ 
+             VULKAN_INTERNAL_TextureTransitionFromDefaultUsage(
+                 renderer,
+@@ -11181,11 +11411,17 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+             }
+ 
+             VULKAN_INTERNAL_ReleaseTexture(renderer, currentRegion->vulkanTexture);
++            btbh_textures += 1;
+         }
+     }
+ 
+     SDL_UnlockMutex(renderer->allocatorLock);
+ 
++    btbh_defrag_submit_moved = btbh_textures + btbh_buffers;
++    SDL_Log("[btbh-defrag] defrag: block %.1f MiB (%.1f MiB live, %u free regions): %u textures (%u copies), %u buffers, %.1f MiB to copy, %.2f ms on the CPU, %u blocks still marked",
++            btbh_size / 1048576.0, btbh_live / 1048576.0, btbh_free_regions, btbh_textures, btbh_subresources,
++            btbh_buffers, btbh_copied / 1048576.0, BTBH_MS(SDL_GetTicksNS() - btbh_t0), renderer->allocationsToDefragCount);
++
+     return true;
+ }
+ 
+@@ -12892,6 +13128,9 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
          return NULL;
      }
  
