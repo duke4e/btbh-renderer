@@ -2409,6 +2409,9 @@ static SDL_AtomicInt btbh_gpu_decode_pool_made;
 static SDL_AtomicInt btbh_gpu_decode_running;
 /* BTBH_GPU_DECODE_THREADS, read once: 0 not read yet, else the count + 1. */
 static SDL_AtomicInt btbh_gpu_decode_threads_setting;
+/* Test-only (btbh_gpu_decode_test_hold_workers): the workers start no job while it is set, so every take runs its job
+   on the calling thread. Under the pool's lock. */
+static bool btbh_gpu_decode_held;
 /* The decoded-ahead bound (btbh_gpu_decode_test_set_ahead_bytes; 0: BTBH_GPU_DECODE_AHEAD_BYTES). Under the pool's
    lock. */
 static uint64_t btbh_gpu_decode_ahead_bytes;
@@ -2854,7 +2857,7 @@ static int SDLCALL btbh_gpu_decode_worker(void *data) {
     while (!pool->stopping) {
         /* The first job in queue order that isn't the calling thread's alone and whose run keeps its load within
            BTBH_GPU_DECODE_AHEAD_BYTES (by its need once known; while there is room at all before). */
-        BTBHGPUDecodeJob *job = pool->queue_first;
+        BTBHGPUDecodeJob *job = btbh_gpu_decode_held ? NULL : pool->queue_first;
         bool passed = false;
         while (job != NULL && (job->caller_only || !btbh_gpu_decode_fits(job->set, job->need))) {
             passed = passed || !job->caller_only;
@@ -3305,6 +3308,16 @@ void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set) {
 void btbh_gpu_decode_test_set_threads(uint32_t threads) {
     btbh_gpu_decode_pool_stop();
     (void)SDL_SetAtomicInt(&btbh_gpu_decode_threads_setting, (int)SDL_min(threads, BTBH_GPU_DECODE_THREADS_MAX) + 1);
+}
+
+void btbh_gpu_decode_test_hold_workers(bool hold) {
+    if (!btbh_gpu_decode_pool_ready()) {
+        return;
+    }
+    SDL_LockMutex(btbh_gpu_decode_pool.lock);
+    btbh_gpu_decode_held = hold;
+    SDL_BroadcastCondition(btbh_gpu_decode_pool.wake);
+    SDL_UnlockMutex(btbh_gpu_decode_pool.lock);
 }
 
 void btbh_gpu_decode_test_set_ahead_bytes(uint64_t bytes) {

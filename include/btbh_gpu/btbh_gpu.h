@@ -3920,7 +3920,11 @@ BTBHGPUResult btbh_gpu_write_png_rgba8(
  * own. An indexed primitive is expanded to a vertex a corner, its indices then 0, 1, 2, ... (reversed as above):
  * btbh_gpu_model_mesh_info gives its index count as its vertex count, btbh_gpu_model_mesh_copy_positions a position a
  * corner and btbh_gpu_model_mesh_copy_indices those indices; a host that welds by index gets three vertices a
- * triangle (weld by position instead). A primitive with NORMAL loads as before. */
+ * triangle (weld by position instead). A primitive with NORMAL loads as before.
+ * Since 0.37.0 btbh_gpu_window_model_load_ex clears SDL's error when it starts (after its refusals), as
+ * btbh_gpu_model_prepare and btbh_gpu_window_model_create_prepared do: a failure that sets no SDL error of its own (a
+ * POSITION that isn't VEC3) reports an empty message, not an error the thread held before the call. Its file's read
+ * cleared it before too (SDL's reads clear it), so a host rarely sees a difference. */
 BTBHGPUModel *btbh_gpu_window_model_load(
     BTBHGPUWindow *window,
     const char *path,
@@ -3983,14 +3987,16 @@ typedef struct BTBHGPUModelPrepared BTBHGPUModelPrepared;
  * Threads: any thread, several at once. It touches no window, device, texture, upload or window list, and needs no
  * window or device to exist. With images, while a device is live, it uses the decode workers, which a model load
  * starts and the last device's shutdown stops (a prepare running through that shutdown decodes the rest of its images
- * itself); with no live device it decodes them all on its own thread and starts no worker. The workers take every
- * load's and prepare's images in the order they were queued: a prepare with textures can keep them from a load_ex on
- * the device thread, which then decodes its own images itself (with IGNORE_MATERIAL_TEXTURES a prepare queues none).
- * SDL keeps state for each thread that sets an SDL error (a failed read sets one): on a thread SDL didn't make (a
- * host's own), call SDL_CleanupTLS() before it exits, or that state leaks. With no device made yet, call SDL_Init
- * (SDL_Init(0) is enough) on one thread before prepares on several: SDL otherwise sets up its thread-local storage at
- * its first use without a lock, and two prepares failing at once can lose one thread's error (its report's message can
- * come out empty). On Android give it an absolute path: SDL makes the state it reads a relative path through (the
+ * itself); with no live device when it starts, it decodes them all on its own thread and starts no worker (a device
+ * made while it runs isn't used by it). The workers take every load's and prepare's images in the order they were
+ * queued: a prepare with textures can keep them from a load_ex on the device thread, which then decodes its own images
+ * itself (with IGNORE_MATERIAL_TEXTURES a prepare queues none). SDL keeps state for each thread that sets an SDL error,
+ * and a failed prepare sets one (a read that fails, a flat-normal refusal): on a thread SDL didn't make (a host's own),
+ * call SDL_CleanupTLS() before it exits, or that state leaks. With no SDL_Init in effect (before the first device, or
+ * after SDL_Quit), call SDL_Init(0) on the main thread before prepares on several threads: SDL otherwise sets up its
+ * thread-local storage at its first use without a lock, and two prepares failing at once can lose one thread's error
+ * (its report's message can come out empty). It clears SDL's error when it starts, as load_ex does (since 0.37.0's
+ * delta review). On Android give it an absolute path: SDL makes the state it reads a relative path through (the
  * asset manager, the internal storage path) at its first use without a lock, so let the process's first relative read
  * happen on one thread first. The unpack's float maths gives load_ex's bytes when the preparing and the device thread
  * have the same floating-point environment (rounding mode, flush to zero): a new thread starts with its creator's on
@@ -4033,11 +4039,13 @@ BTBHGPUModelPrepared *btbh_gpu_model_prepare_memory(
  * and reports the first failing slot); never with IGNORE_MATERIAL_TEXTURES; (3) when load_ex fails on a CPU step after
  * some primitives were uploaded, their ranges stay as holes in the window's arenas (released, never reused), where the
  * prepare uploads nothing: after such a failure a later model's arena offsets can differ (its bytes and draws don't);
- * (4) a geometry failure that sets no SDL error reports the preparing thread's last error, as load_ex reports its
- * calling thread's; (5) no Assimp fallback; (6) refusals write BTBH_GPU_INVALID_ARGUMENT and a message where load_ex
- * returns NULL and leaves the report untouched; (7) with textures a prepared model holds every decoded image of the
- * model and its composed ORMs until the create (load_ex holds at most 64 MiB of them beside its decodes), and decodes
- * the images the window's share cache would have given (the textures are the same).
+ * (4) no Assimp fallback; (5) refusals write BTBH_GPU_INVALID_ARGUMENT and a message where load_ex returns NULL and
+ * leaves the report untouched; (6) with textures a prepared model holds every decoded image of the model and its
+ * composed ORMs until the create (load_ex holds at most 64 MiB of them beside its decodes), and decodes the images the
+ * window's share cache would have given (the textures are the same). The same in both: SDL's error is cleared when
+ * load_ex, the prepare and the create start (after their refusals), so a failure that sets no SDL error of its own (a
+ * POSITION that isn't VEC3, an empty image file) reports none in either, never an error the thread held before the
+ * call (since 0.37.0's delta review; until then each reported its thread's last error).
  * Threads: where btbh_gpu_window_model_load_ex is called, the thread that made the device for batched uploads. One
  * call at a time on a prepared model: the host hands it over from the preparing thread (its own queue or channel orders
  * the two). BTBH_GPU_LOG_LOADS counts it with the models on the device thread's lines; at level 2 its own line says

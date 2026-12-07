@@ -195,12 +195,14 @@ btbh_gpu_model_prepared_destroy(prepared);                      /* spent or not 
 - The decode workers: a prepare with images starts them as a load does (unless `BTBH_GPU_DECODE_THREADS` is 0) and
   they stop at the last device's shutdown, as now; a prepare running through that shutdown decodes its remaining
   images on its own thread, and one made when no device exists starts them until a device shuts down. (As built after
-  review 1: one made with no live device decodes its images on its own thread and starts none, so no worker outlives
-  the devices or a host's `SDL_Quit`.)
-- SDL's per-thread state (as built after review 1): a prepare's failed read sets an SDL error, which makes SDL's
-  thread-local block on that thread; a thread SDL didn't make calls `SDL_CleanupTLS()` before it exits. With no device,
-  the host calls `SDL_Init` before prepares on several threads: SDL sets up its thread-local storage at its first use
-  without a lock, and two failing at once before that can lose one thread's error.
+  review 1: one with no live device when it starts decodes its images on its own thread and starts none, and a device
+  made while it runs isn't used by it; so no worker outlives the devices or a host's `SDL_Quit`.)
+- SDL's per-thread state (as built after the reviews): a failed prepare sets an SDL error (a read that fails, a
+  flat-normal refusal), which makes SDL's thread-local block on that thread; a thread SDL didn't make calls
+  `SDL_CleanupTLS()` before it exits. With no `SDL_Init` in effect (before the first device, or after `SDL_Quit`,
+  which takes that storage down), the host calls `SDL_Init(0)` on the main thread before prepares on several threads:
+  SDL sets up its thread-local storage at its first use without a lock, and two failing at once before that can lose
+  one thread's error.
 - `btbh_gpu_window_model_create_prepared`: where `load_ex` is called. One call at a time on a prepared model; the host
   orders prepare, create and destroy by its own hand-over.
 - `btbh_gpu_model_prepared_destroy`: any thread, once no call is using the prepared model.
@@ -235,7 +237,9 @@ What differs, by design:
    meets it first, where `load_ex` makes the textures first and reports the first failing slot. Never with
    `IGNORE_MATERIAL_TEXTURES`.
 4. A geometry failure that sets no SDL error (an index out of range, a short accessor) reports `SDL_GetError()` of the
-   calling thread, as `load_ex` does, so the preparing thread's last error, not the device thread's.
+   calling thread, as `load_ex` does, so the preparing thread's last error, not the device thread's. (As built after
+   the delta review: not a difference. `load_ex`, prepare and create clear SDL's error when they start, so such a
+   failure reports none in all three.)
 5. When `load_ex` fails on a CPU step after some primitives were uploaded, their ranges stay as holes in the window's
    arenas (released, never reused); prepare uploads nothing, so a later model's offsets can differ after such a
    failure (its bytes and its draws don't).
@@ -400,9 +404,9 @@ compares.
 ### As built (0.37.0, `feature/0.37.0-model-prepare`)
 
 Built as proposed: the four calls, the opaque type, `BTBH_GPU_HAS_MODEL_PREPARE` and the Swift layer's
-`GPUModelPrepared` with `createModel(_:)`. The header lists the seven differences from `load_ex` (Identity's 2-8, the
-device thread's time aside); the coordinator accepted the two failure cases (3 and 5 above) as stated. Where the build
-differs from the text above, or settles what it left open:
+`GPUModelPrepared` with `createModel(_:)`. The header lists the six differences from `load_ex` (Identity's 2, 3 and
+5-8; 4 is gone since the delta review, below; the device thread's time aside); the coordinator accepted the two
+failure cases (3 and 5 above) as stated. Where the build differs from the text above, or settles what it left open:
 
 - **The decode set:** `btbh_gpu_decode_set_keep` hands a done job's pixels to the preparing thread and takes them off
   the set's held bytes; a source not queued (no set, or no memory for its job) is decoded on the preparing thread
@@ -440,6 +444,11 @@ differs from the text above, or settles what it left open:
   SDL's per-thread state on a host's threads (`SDL_CleanupTLS()`; `SDL_Init` before prepares with no device), the load
   log's `call=model_create` and shared decoded-sources list, the two copies of the share logic, the workers' queue
   order against a device thread's `load_ex`, and the Swift layer's scope are in the header and the CHANGELOG.
+- **The delta review** (of `e04ec7259`: clean, four nits, all taken; the CHANGELOG's "Delta review"): `load_ex`, the
+  prepare and the create clear SDL's error when they start, so a geometry failure that sets none (a POSITION of VEC2)
+  reports none in all three (Identity's 4 above is no longer a difference); SDL's per-thread rules cover a host's
+  `SDL_Quit` and name the main thread for `SDL_Init(0)`; "no live device" is decided when the prepare starts; a
+  test-only hook holds the decode workers back so the smoke covers the preparing thread's takes.
 
 ## Phase 2: the batch load (after v2's start run)
 

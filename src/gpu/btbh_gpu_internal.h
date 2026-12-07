@@ -2168,7 +2168,8 @@ void btbh_gpu_decode_set_destroy(BTBHGPUDecodeSet *set);
 void btbh_gpu_decode_pool_stop(void);
 /* Whether a device made by btbh_gpu_device_create is live (not yet shut down): the decode workers run only then (since
    0.37.0's review 1: a prepare made with no device decodes its images on its own thread, so no worker outlives the
-   devices or SDL_Quit). btbh_gpu_device_shutdown lowers the count before it stops the pool. */
+   devices or SDL_Quit). btbh_gpu_device_shutdown lowers the count before it stops the pool. A prepare asks once, when
+   it makes its decode set (btbh_gpu_decode_set_create): a device made while it runs isn't used by it. */
 bool btbh_gpu_device_any_live(void);
 /* btbh_gpu_window_texture_load_format's work after its read and decode, from a job's result: the same messages, then
    the same texture (btbh_gpu_window_texture_create_rgba8_format: the same calls, in the same order). */
@@ -2190,6 +2191,10 @@ const char *btbh_gpu_texture_decode_simd(void);
    these encoded bytes reserves (`file`: read from a file); and what the pool did since the process started. */
 void btbh_gpu_decode_test_set_threads(uint32_t threads);
 void btbh_gpu_decode_test_set_ahead_bytes(uint64_t bytes);
+/* Test-only (btbh_gpu_model_prepare_smoke, since 0.37.0's delta review): while `hold` is set the workers start no job,
+   so a load's or a prepare's take runs each of its jobs on the calling thread (the path a busy pool or the bound
+   leaves to it); clearing it wakes them. A job a worker had started finishes. */
+void btbh_gpu_decode_test_hold_workers(bool hold);
 uint64_t btbh_gpu_decode_test_need(const uint8_t *encoded, size_t size, bool file);
 typedef struct BTBHGPUDecodeTestStats {
     uint64_t sets;              /* loads that queued jobs */

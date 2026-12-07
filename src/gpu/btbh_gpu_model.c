@@ -3644,6 +3644,10 @@ static BTBHGPUModel *btbh_gpu_window_model_load_ex_body(
         return NULL;
     }
     memset(report, 0, sizeof(*report));
+    /* (Since 0.37.0's delta review, as the prepare and the create: a failure that sets no SDL error of its own (a
+       POSITION that isn't VEC3, an image file that is empty) reports none, never an error the thread held from before
+       the call. The model file's read cleared it already when it read anything: SDL_ReadIO clears SDL's error.) */
+    SDL_ClearError();
 
     cgltf_options options = {0};
     options.file.read = btbh_gpu_model_file_read;
@@ -4382,6 +4386,10 @@ static BTBHGPUModelPrepared *btbh_gpu_model_prepare_body(
         btbh_gpu_model_refuse(report, "Model byte count is 0");
         return NULL;
     }
+    /* (As load_ex clears it: a geometry failure that sets no SDL error reports none, not the host thread's earlier
+       one; from bytes with the buffers inside, nothing reads a file before the geometry. Since 0.37.0's delta
+       review.) */
+    SDL_ClearError();
 
     cgltf_options options = {0};
     options.file.read = btbh_gpu_model_file_read;
@@ -4692,6 +4700,10 @@ static BTBHGPUModel *btbh_gpu_window_model_create_prepared_body(
         btbh_gpu_model_refuse(report, refusal);
         return NULL;
     }
+    /* (As load_ex clears it at its start: a slot whose read failed without an SDL error (an empty file) reports the
+       device thread's error as load_ex does, which is then none, not one the thread held before the call. Since
+       0.37.0's delta review.) */
+    SDL_ClearError();
 
     /* (load_ex's allocations, links and messages.) */
     BTBHGPUModel *model = calloc(1, sizeof(*model));

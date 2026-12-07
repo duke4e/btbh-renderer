@@ -17,13 +17,15 @@
  * material with and without sharing, ORMs of one image and of two, with and without
  * BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES; texture failures the create reports (an image that doesn't decode, one
  * that isn't there, an ORM's, a corrupt embedded image, the first of several; an empty image file, a single slot's and
- * an ORM's, prepared from memory on a thread that left an unrelated SDL error first, which the create must not
- * report), each created twice (the prepared model is left as it was); failures the prepare reports (the flat corner
- * limit, no meshes; a parse failure, where load_ex tries Assimp); a slot the window's share cache gives though its
- * image is gone (created first on a window without the share: it fails there as load_ex does, then succeeds on B); two
- * prepares at once; models destroyed in the middle, then the rest one by one. Run with no decode workers, with 2 and
- * the load log on (its prepare and create counts; the prepares' sums hold no texture or upload), and with 2 and the
- * log off.
+ * an ORM's, prepared from memory on a thread that left an unrelated SDL error first, and loaded and created on a
+ * device thread that left one too, which no report may name; an empty image after one that is gone but shared, its
+ * prepare's reads run on the preparing thread with the workers held back), each created twice (the prepared model is
+ * left as it was); failures the prepare reports (the flat corner limit, no meshes, a POSITION of VEC2 that sets no SDL
+ * error, prepared and loaded after unrelated errors as above; a parse failure, where load_ex tries Assimp); a slot the
+ * window's share cache gives though its image is gone (created first on a window without the share: it fails there as
+ * load_ex does, then succeeds on B); two prepares at once; models destroyed in the middle, then the rest one by one.
+ * Run with no decode workers, with 2 and the load log on (its prepare and create counts; the prepares' sums hold no
+ * texture or upload), and with 2 and the log off.
  * Then the refusals (NULL arguments, a NULL report, a window not claimed, a device shut down, a spent prepared model:
  * each with nothing made and the prepared model left as it was), a prepare with no device (its images decoded on its
  * own thread: no decode worker starts without a live device), one running through the last device's shutdown (the
@@ -67,6 +69,8 @@
 
 /* (Left on a preparing thread before its prepare, CALL_STALE_ERROR: no report or SDL error of the create names it.) */
 #define STALE_ERROR "an unrelated error the preparing thread left before its prepare"
+/* (Left on the device thread before load_ex and the create of a CALL_STALE_ERROR call: neither may report it.) */
+#define DEVICE_STALE_ERROR "an unrelated error the device thread left before the call"
 
 #define FLAG_SHARE BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES
 #define FLAG_IGNORE BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES
@@ -582,6 +586,40 @@ static void write_smoke_files(void) {
         "{\"source\": 0}, {\"source\": 1}",
         "{\"uri\": \"gone.png\"}, {\"uri\": \"c.png\"}",
         NULL, 0u);
+    /* hit_empty: gone.png (the share cache gives it; the prepare's read of it fails, setting SDL's error on the
+       preparing thread), then empty.png (its read fails without one): the create must report what load_ex reports for
+       empty.png, not gone.png's error (N1's clearing before each image). */
+    write_model("hit_empty.gltf",
+        "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}, \"normalTexture\": {\"index\": 1}}",
+        "{\"source\": 0}, {\"source\": 1}",
+        "{\"uri\": \"gone.png\"}, {\"uri\": \"empty.png\"}",
+        NULL, 0u);
+    /* position_vec2: a POSITION of VEC2, which the unpack refuses without setting an SDL error. */
+    {
+        char text[2048];
+        const int wrote = snprintf(text, sizeof(text),
+            "{\n"
+            "  \"asset\": {\"version\": \"2.0\"},\n"
+            "  \"scene\": 0,\n"
+            "  \"scenes\": [{\"nodes\": [0]}],\n"
+            "  \"nodes\": [{\"mesh\": 0}],\n"
+            "  \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 0}, \"indices\": 1}]}],\n"
+            "  \"buffers\": [{\"byteLength\": 42, \"uri\": \"data:application/octet-stream;base64,%s\"}],\n"
+            "  \"bufferViews\": [\n"
+            "    {\"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 36, \"target\": 34962},\n"
+            "    {\"buffer\": 0, \"byteOffset\": 36, \"byteLength\": 6, \"target\": 34963}\n"
+            "  ],\n"
+            "  \"accessors\": [\n"
+            "    {\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC2\", \"min\": [0, 0], "
+            "\"max\": [1, 1]},\n"
+            "    {\"bufferView\": 1, \"componentType\": 5123, \"count\": 3, \"type\": \"SCALAR\", \"min\": [0], "
+            "\"max\": [2]}\n"
+            "  ]\n"
+            "}\n",
+            triangle_geometry);
+        assert(wrote > 0 && (size_t)wrote < sizeof(text));
+        write_text("position_vec2.gltf", text);
+    }
     /* big: BIG_IMAGES copies of noise.png (1024 x 1024 of noise: a slow decode, about 4 MB of PNG each), material i's
        albedo image i and its normal image i + 1. */
     {
@@ -652,7 +690,10 @@ enum {
     CALL_REMOVE_GONE = 4u,   /* gone.png removed after it */
     CALL_DESTROY_AFTER = 8u, /* every third live model destroyed after it, in both windows */
     CALL_ONCE = 16u,         /* the first run only (the corner limit: 179 MB of indices each) */
-    CALL_STALE_ERROR = 32u   /* from memory: its preparing thread leaves an unrelated SDL error first (STALE_ERROR) */
+    CALL_STALE_ERROR = 32u,  /* from memory: its preparing thread leaves an unrelated SDL error first (STALE_ERROR), and
+                                the device thread one before load_ex and the create (DEVICE_STALE_ERROR) */
+    CALL_HOLD = 64u          /* with decode workers, they are held back while it is prepared: every take runs its job on
+                                the preparing thread */
 };
 
 typedef struct SmokeCall {
@@ -714,15 +755,17 @@ static const SmokeCall smoke_calls[] = {
     { "bad_decode.gltf", 0u, true, EXPECT_CREATE_FAILS, 0u },
     { "bad_embedded_first.gltf", FLAG_SHARE, false, EXPECT_CREATE_FAILS, 0u },
     { "bad_embedded_first.glb", FLAG_SHARE, true, EXPECT_CREATE_FAILS, 0u },
-    { "empty.gltf", FLAG_SHARE, true, EXPECT_CREATE_FAILS, CALL_STALE_ERROR },
+    { "empty.gltf", FLAG_SHARE, true, EXPECT_CREATE_FAILS, CALL_STALE_ERROR | CALL_HOLD },
     { "empty_orm.gltf", 0u, true, EXPECT_CREATE_FAILS, CALL_STALE_ERROR },
     { "bad_decode.gltf", FLAG_SHARE | FLAG_IGNORE, false, EXPECT_OK, CALL_DESTROY_AFTER },
     { "@flat-corner-limit.gltf", 0u, false, EXPECT_PREPARE_FAILS, CALL_ONCE },
     { "nomesh.gltf", 0u, true, EXPECT_PREPARE_FAILS, 0u },
+    { "position_vec2.gltf", 0u, true, EXPECT_PREPARE_FAILS, CALL_STALE_ERROR },
     { "garbage.gltf", 0u, false, EXPECT_PREPARE_REFUSES, 0u },
     { "absent.gltf", 0u, false, EXPECT_PREPARE_REFUSES, 0u },
     { "hit_a.gltf", FLAG_SHARE, false, EXPECT_OK, CALL_REMOVE_GONE },
     { "hit_b.gltf", FLAG_SHARE, true, EXPECT_OK, CALL_ELSEWHERE },
+    { "hit_empty.gltf", FLAG_SHARE, false, EXPECT_CREATE_FAILS, CALL_HOLD },
     { "hit_b.gltf", 0u, false, EXPECT_CREATE_FAILS, 0u },
     { "m1.gltf", FLAG_SHARE, true, EXPECT_OK, 0u },
     { "@nested/shared-texture-material.gltf", FLAG_SHARE, false, EXPECT_OK, 0u },
@@ -1084,9 +1127,21 @@ typedef struct Outcome {
     UploadDelta uploads;
 } Outcome;
 
+/* (The device thread's SDL error before load_ex and the create: DEVICE_STALE_ERROR for a CALL_STALE_ERROR call, set
+   by run_call; else cleared.) */
+static const char *device_error_before;
+
+static void set_device_error_before(void) {
+    if (device_error_before != NULL) {
+        (void)SDL_SetError("%s", device_error_before);
+    } else {
+        SDL_ClearError();
+    }
+}
+
 static void load_with(BTBHGPUWindow *window, const char *path, uint32_t flags, Outcome *out, Counts *counts) {
     memset(out, 0, sizeof(*out));
-    SDL_ClearError();
+    set_device_error_before();
     BTBHGPUUploadStats before;
     btbh_gpu_upload_stats(&before);
     out->model = btbh_gpu_window_model_load_ex(window, path, flags, &out->report);
@@ -1097,7 +1152,7 @@ static void load_with(BTBHGPUWindow *window, const char *path, uint32_t flags, O
 
 static void create_with(BTBHGPUWindow *window, BTBHGPUModelPrepared *prepared, Outcome *out, Counts *counts) {
     memset(out, 0, sizeof(*out));
-    SDL_ClearError();
+    set_device_error_before();
     BTBHGPUUploadStats before;
     btbh_gpu_upload_stats(&before);
     out->model = btbh_gpu_window_model_create_prepared(window, prepared, &out->report);
@@ -1127,6 +1182,8 @@ static void run_call(Side *a, Side *b, BTBHGPUWindow *elsewhere, const SmokeCall
         call->memory ? "from memory" : "from the file");
     tally.calls += 1u;
     counts->prepares += 1u;
+    const bool stale = (call->special & CALL_STALE_ERROR) != 0u;
+    device_error_before = stale ? DEVICE_STALE_ERROR : NULL;
 
     Outcome loaded;
     load_with(a->window, path, call->flags, &loaded, counts);
@@ -1138,6 +1195,12 @@ static void run_call(Side *a, Side *b, BTBHGPUWindow *elsewhere, const SmokeCall
         if (call->expect == EXPECT_PREPARE_FAILS) {
             compare_reports(what, &loaded.report, &prepared->report);
             tally.failures_matched += 1u;
+            if (stale) {
+                CHECK(strstr(prepared->report.message, STALE_ERROR) == NULL &&
+                        strstr(loaded.report.message, DEVICE_STALE_ERROR) == NULL,
+                    "%s: a thread's earlier error reported: the prepare \"%s\", load_ex \"%s\"", what,
+                    prepared->report.message, loaded.report.message);
+            }
         } else {
             CHECK(strcmp(prepared->report.message, "Could not parse glTF model") == 0, "%s: the prepare's message %s",
                 what, prepared->report.message);
@@ -1191,10 +1254,14 @@ static void run_call(Side *a, Side *b, BTBHGPUWindow *elsewhere, const SmokeCall
             (unsigned)created.report.material_count);
     } else {
         compare_failures(what, &loaded, &created);
-        if ((call->special & CALL_STALE_ERROR) != 0u) {
-            CHECK(strstr(created.report.message, STALE_ERROR) == NULL && strstr(created.error, STALE_ERROR) == NULL,
-                "%s: the create reported the preparing thread's earlier error: \"%s\", SDL \"%s\"", what,
-                created.report.message, created.error);
+        if (stale) {
+            CHECK(strstr(created.report.message, STALE_ERROR) == NULL && strstr(created.error, STALE_ERROR) == NULL &&
+                    strstr(created.report.message, DEVICE_STALE_ERROR) == NULL &&
+                    strstr(created.error, DEVICE_STALE_ERROR) == NULL &&
+                    strstr(loaded.report.message, DEVICE_STALE_ERROR) == NULL &&
+                    strstr(loaded.error, DEVICE_STALE_ERROR) == NULL,
+                "%s: a thread's earlier error reported: the create \"%s\" (SDL \"%s\"), load_ex \"%s\" (SDL \"%s\")",
+                what, created.report.message, created.error, loaded.report.message, loaded.error);
         }
         printf("create fails %s: %s\n", what, created.report.message);
         /* Left as it was: created again, it fails again as a second load_ex does. */
@@ -1324,7 +1391,23 @@ static void run_configuration(BTBHGPUDevice *device, uint32_t threads, uint8_t l
         for (uint32_t k = 0u; k < count; ++k) {
             prepare_call_set(&prepared[k], &smoke_calls[index + k]);
         }
+        const bool hold = threads > 0u && count == 1u && (call->special & CALL_HOLD) != 0u;
+        BTBHGPUDecodeTestStats held_before;
+        memset(&held_before, 0, sizeof(held_before));
+        if (hold) {
+            btbh_gpu_decode_test_stats(&held_before);
+            btbh_gpu_decode_test_hold_workers(true);
+        }
         prepare_at_once(prepared, count);
+        if (hold) {
+            btbh_gpu_decode_test_hold_workers(false);
+            BTBHGPUDecodeTestStats held_after;
+            btbh_gpu_decode_test_stats(&held_after);
+            CHECK(held_after.on_workers == held_before.on_workers && held_after.on_caller > held_before.on_caller,
+                "%s held: %llu jobs on the workers, %llu on the preparing thread", call->file,
+                (unsigned long long)(held_after.on_workers - held_before.on_workers),
+                (unsigned long long)(held_after.on_caller - held_before.on_caller));
+        }
         for (uint32_t k = 0u; k < count; ++k) {
             const SmokeCall *each = &smoke_calls[index + k];
             run_call(a, b, elsewhere, each, &prepared[k], &counts);

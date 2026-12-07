@@ -17,7 +17,7 @@ thread into a prepared model of CPU memory only; the textures and the geometry's
 `load_ex`'s calls in its order, and make `load_ex`'s model to the byte. Additive and opt-in: one opaque type, four
 calls, one `HAS_` macro and the Swift layer's mirror. `load_ex` now shares its steps with the two halves; its results
 are the base build's to the byte (Identity). No shader changes. Design, audit and decisions:
-[RFC 0025 phase 1](docs/rfc/0025-batch-load.md). Review 1's fixes are in (below).
+[RFC 0025 phase 1](docs/rfc/0025-batch-load.md). Review 1's and the delta review's fixes are in (below).
 
 #### Added
 
@@ -29,8 +29,9 @@ are the base build's to the byte (Identity). No shader changes. Design, audit an
   where it has no NORMAL, joints and weights packed, its joint bounds) and the model's bounds; the materials' factors;
   and, unless `import_flags` has `BTBH_GPU_MODEL_IMPORT_IGNORE_MATERIAL_TEXTURES`, every material image decoded to RGBA8
   (on the decode workers and the calling thread, as a load's) and each ORM composed. The file and cgltf's data are freed
-  before it returns. Any thread, several at once; it needs no window or device to exist (with no live device it decodes
-  its images on its own thread and starts no decode worker). NULL with the report saying why:
+  before it returns. Any thread, several at once; it needs no window or device to exist (with no live device when it
+  starts, it decodes its images on its own thread and starts no decode worker; a device made meanwhile isn't used). It
+  clears SDL's error when it starts, as `load_ex` now does (Changed). NULL with the report saying why:
   `BTBH_GPU_INVALID_ARGUMENT` for a NULL path, `BTBH_GPU_DEVICE_FAILURE` with `load_ex`'s message for a file it
   can't read or parse, no instantiated triangle mesh, a primitive it can't unpack, no memory. On success the report is
   `load_ex`'s (the bounds, the mesh and material counts). A texture that would fail is the create's to report, at its
@@ -69,6 +70,10 @@ are the base build's to the byte (Identity). No shader changes. Design, audit an
 #### Changed
 
 - **`btbh_gpu.h` includes `<stddef.h>`** (for `size_t` in `_prepare_memory`).
+- **`load_ex` clears SDL's error when it starts** (after its refusals), as the prepare and the create do (the delta
+  review): a failure that sets no SDL error of its own (a POSITION that isn't VEC3) reports an empty message, not an
+  error the thread held before the call. Its file's read cleared it before too (SDL's reads do), so a host rarely sees
+  the difference; the identity dump, which clears the error before each call, is unchanged.
 - **`load_ex`'s steps are shared with the two halves,** its calls and their order unchanged: the geometry's decode
   split at its upload into an unpack (the drawn vertices, positions, joint bounds and bounds; the reversed indices) and
   the upload of the arena range, `load_ex` running the two for each primitive in turn as before; the materials' factors
@@ -92,7 +97,8 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   used bytes after each call. 124 calls (96 models, 28 failures), 114 primitives, 194 textures: the two dumps' 2,142
   lines are the same.
 - **Prepare and create against `load_ex`:** the smoke (Checks): every success to the byte, every failure (64) with
-  `load_ex`'s message and SDL error (76 since review 1).
+  `load_ex`'s message and SDL error (85 since the delta review). The dump below was run again on the delta review's
+  library: the same.
 - **Shaders:** none changed: all 465 outputs are the base build's (`a12d287d7`, `btbh-wt-0360-midtier-base`) byte
   for byte.
 - **Frames:** this branch's identity captures against the base build's (`a12d287d7`, the 0.36.0 session's): the
@@ -154,25 +160,29 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   refused with the renderer's words; from bytes without sharing: textures of its own, the same metadata; a missing file
   and empty bytes refused). `GPUDeviceProbe`'s C-string helper is `nonisolated` now, so `GPUModelPrepared` (made on
   any thread) can use it.
-- **`btbh_gpu_model_prepare_smoke`** (53,350 checks since review 1, 7 to 17 s by the machine's load): two hidden
-  windows on one device in step, A loading each call with `load_ex`, B preparing it on a new SDL thread (from the file,
-  or from its bytes, overwritten after the prepare returns) and creating it on the device thread. 63 calls: static,
-  skinned, flat-normal, sparse, mirrored and index-less models; glTF and GLB; external and embedded images, the
+- **`btbh_gpu_model_prepare_smoke`** (54,743 checks since the delta review, 7 to 17 s by the machine's load): two
+  hidden windows on one device in step, A loading each call with `load_ex`, B preparing it on a new SDL thread (from the
+  file, or from its bytes, overwritten after the prepare returns) and creating it on the device thread. 65 calls:
+  static, skinned, flat-normal, sparse, mirrored and index-less models; glTF and GLB; external and embedded images, the
   shared-texture material with and without sharing, ORMs of one image and of two, with and without
   `IGNORE_MATERIAL_TEXTURES`; texture failures the create reports (an image that doesn't decode, one missing, an ORM's,
   a corrupt embedded image, the first of several; an empty image file, a single slot's and an ORM's, prepared from
-  memory on a thread that first left an unrelated SDL error, which the create must not report), each created twice;
-  failures the prepare reports (the flat corner limit, no meshes, a parse failure); a slot the share cache gives though
+  memory on a thread that first left an unrelated SDL error and loaded and created on a device thread that left one
+  too, which no report may name; an empty image after one that is gone but shared, whose prepare must not pass the
+  gone file's error on), each created twice; failures the prepare reports (the flat corner limit, no meshes, a POSITION
+  of VEC2 that sets no SDL error, after unrelated errors on both threads, a parse failure); with 2 workers, two of those
+  calls prepared with the workers held back (`btbh_gpu_decode_test_hold_workers`, test-only), so the preparing thread's
+  takes run their jobs; a slot the share cache gives though
   its image is gone (it fails first on a window without the share, then succeeds); two prepares at once; models
   destroyed midway, then the rest one by one. After each call: the reports (and the prepare's), SDL's error after a
   failure, the uploads by kind, every model field, primitive offsets and arrays, the vertex and index bytes read back,
   each material's factors and every texel of every mip, which slots share, the windows' texture counts, share caches
   and both arenas' used bytes. Run three times: no decode workers, 2 workers with the load log (its prepare and create
-  counts; the prepares' sums hold no texture creation, upload or mips), 2 without. 189 calls, 143 models, 170
-  primitives, 233 textures, 76 failures matched, 1.42 GB read back: 0 failed. Then the refusals (NULL arguments, a NULL
+  counts; the prepares' sums hold no texture creation, upload or mips), 2 without. 195 calls, 143 models, 170
+  primitives, 233 textures, 85 failures matched, 1.42 GB read back: 0 failed. Then the refusals (NULL arguments, a NULL
   report, a window not claimed, a device shut down, a spent prepared model: nothing made and the prepared model left), a
   prepare with no device (no worker started, no job queued: its images decoded on its own thread), one running through
-  the last device's shutdown (16 images of 1024 x 1024: 0 to 5 jobs not started when the workers stopped, by the run's
+  the last device's shutdown (16 images of 1024 x 1024: 0 to 6 jobs not started when the workers stopped, by the run's
   timing, run by the preparing thread) and their creates on a later device against `load_ex`.
 - **`btbh_gpu_scene_order_test`:** `BTBH_GPU_HAS_MODEL_PREPARE`.
 
@@ -210,12 +220,14 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
    `pub fn prepare_model_detached(path: &Path, bytes: &[u8], flags: u32) -> Result<PreparedModel, String>`, calling
    `btbh_gpu_model_prepare_memory` with `c_path(path)` and giving back
    `format!("model {}: {}", path.display(), message(&report.message))` on NULL, as `load_model_flags` words it.
-   SDL keeps state for each thread that sets an SDL error, and a failed prepare's read sets one on the `kaiju-load`
-   thread (`Worker::start`, `v2-render/src/kaiju_stream.rs` 473-484 at v2 `2b83f2f54`: a `std::thread`, not SDL's):
+   SDL keeps state for each thread that sets an SDL error, and a failed prepare sets one on the `kaiju-load` thread (a
+   flat-normal refusal on this path, or a failed read; `Worker::start`, `v2-render/src/kaiju_stream.rs` 473-484 at v2
+   `2b83f2f54`: a `std::thread`, not SDL's):
    call `SDL_CleanupTLS()` after its job loop ends, or that state leaks with the thread. Declare it beside
    `SDL_InitSubSystem` in `btbh-gpu-sys`'s `extern "C"` block (`src/lib.rs` 63): `pub fn SDL_CleanupTLS();`. v2 makes
    its device before the picker's first prepare, so SDL's thread-local storage is set up already (the header's other
-   rule: with no device, `SDL_Init` before prepares on several threads).
+   rule: with no `SDL_Init` in effect, before the first device or after `SDL_Quit`, `SDL_Init(0)` on the main thread
+   before prepares on several threads).
 4. **`Gpu::create_prepared(&self, prepared: &mut PreparedModel, path: &Path) -> Result<Model, String>`:** calls
    `ffi::btbh_gpu_window_model_create_prepared(self.window, prepared.ptr, &mut report)`; on NULL the same error
    format (the prepared model is left: drop it, or create it again); on success the rest of `load_model_flags`
@@ -254,20 +266,20 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   `IGNORE_MATERIAL_TEXTURES`. (2) When `load_ex` fails on a CPU step after some primitives were uploaded, their ranges
   stay as holes in the window's arenas (released, never reused); the prepare uploads nothing, so after such a failure a
   later model's arena offsets can differ (its bytes and draws don't).
-- **The other differences, by design** (the header lists all seven): a failure that needs no window is the prepare's;
-  a geometry failure that sets no SDL error reports the preparing thread's last error, as `load_ex` reports its
-  caller's; no Assimp fallback ("Could not parse glTF model"); refusals write a report where `load_ex` leaves it
+- **The other differences, by design** (the header lists all six): a failure that needs no window is the prepare's;
+  no Assimp fallback ("Could not parse glTF model"); refusals write a report where `load_ex` leaves it
   untouched; with textures a prepared model holds every decoded image and ORM of the model until the create, and
   decodes images the window's share cache would have given (the same textures).
 - **Floating point:** the unpack gives `load_ex`'s bytes when the preparing and the device thread have the same
   floating-point environment. A new thread starts with its creator's on macOS, iOS, Linux and Android, and with the
   default (round to nearest, no flush to zero) on Windows; a host that sets flush-to-zero or another rounding mode on
   one of the two threads may see a denormal differ in its last bits.
-- **Host threads and SDL:** SDL keeps state for each thread that sets an SDL error, and a failed prepare's read sets
-  one: a thread SDL didn't make (a Rust `std::thread`, a Swift `Thread`) should call `SDL_CleanupTLS()` before it
-  exits, or that state leaks. With no device made, call `SDL_Init` (`SDL_Init(0)` is enough) before prepares on several
-  threads: SDL sets up its thread-local storage at its first use without a lock, and two prepares failing at once
-  before that can lose one thread's error (its report's message can come out empty).
+- **Host threads and SDL:** SDL keeps state for each thread that sets an SDL error, and a failed prepare sets one (a
+  read that fails, a flat-normal refusal): a thread SDL didn't make (a Rust `std::thread`, a Swift `Thread`) should
+  call `SDL_CleanupTLS()` before it exits, or that state leaks. With no `SDL_Init` in effect (before the first device,
+  or after `SDL_Quit`, which takes SDL's thread-local storage down), call `SDL_Init(0)` on the main thread before
+  prepares on several threads: SDL sets up that storage at its first use without a lock, and two prepares failing at
+  once before that can lose one thread's error (its report's message can come out empty).
 - **The decode workers serve every load and prepare in queue order:** a prepare with textures queues its images ahead
   of a `load_ex` the device thread starts after it, so the workers can be busy with the prepare's while `load_ex`
   decodes its own on the device thread, the hitch this release removes. v2's `IGNORE_MATERIAL_TEXTURES` staging queues
@@ -305,11 +317,11 @@ No blockers and no important findings; ten nits, all taken (N4 fixed rather than
   library (9 checks, with no decode workers) and pass now.
 - **N4, decode workers that outlived `SDL_Quit`:** a prepare made with no device started the workers, and only a
   device's shutdown stopped them, so a host that called `SDL_Quit` first left threads a later stop couldn't join. The
-  workers now start only while a device is live: the start checks it under the pool's lock, which the last device's
-  shutdown takes after lowering the count, and a prepare with no live device makes no decode set and decodes its images
-  on its own thread (as with `BTBH_GPU_DECODE_THREADS=0`). No worker outlives the devices again, as before 0.37.0, and
-  no host call is needed. The smoke checks that a prepare with no device starts no worker and queues no job, and that
-  the next prepare beside a device starts the pool.
+  workers now start only while a device is live: the start checks it under the pool's `life` lock, which the last
+  device's shutdown takes after lowering the count, and a prepare with no live device makes no decode set and decodes
+  its images on its own thread (as with `BTBH_GPU_DECODE_THREADS=0`). No worker outlives the devices again, as before
+  0.37.0, and no host call is needed. The smoke checks that a prepare with no device starts no worker and queues no
+  job, and that the next prepare beside a device starts the pool.
 - **N2, floating point:** the header, Known and the RFC say the bytes match when the two threads have the same
   environment, and that a new thread starts with its creator's on macOS, iOS, Linux and Android.
 - **N3, host threads:** the header and ADOPT step 3 say to call `SDL_CleanupTLS()` before a thread SDL didn't make
@@ -326,6 +338,32 @@ No blockers and no important findings; ten nits, all taken (N4 fixed rather than
   `GPUResourceBackend` yet.
 - **N10:** the stb_image comment in `btbh_gpu_texture.c` names the threads that decode a PNG whose header doesn't scan
   (loads and prepares, several at once).
+
+#### Delta review (of `e04ec7259`)
+
+Clean: no blockers, no important findings (N4's locking and N1 confirmed correct); four nits, all taken:
+- **D1, SDL's per-thread rules:** the header, ADOPT step 3, Known and the RFC now say: with no `SDL_Init` in effect
+  (before the first device, or after `SDL_Quit`, which takes SDL's thread-local storage down), `SDL_Init(0)` on the
+  main thread before prepares on several threads; and a failed prepare sets an SDL error by a flat-normal refusal too,
+  not only by a read (on v2's path the likelier one).
+- **D2:** "no live device" is decided once, when the prepare starts: a device made while it runs isn't used by it (the
+  header, Added, the RFC). Review 1's note names the lock right: `life`, not the pool's lock.
+- **D3, a stale error in the prepare's own geometry failure** (from before review 1): a primitive refused without an
+  SDL error (a POSITION of VEC2) reported whatever error the thread held. `load_ex`, the prepare and the create now
+  clear SDL's error when they start (after their refusals), so such a failure reports none in all three, and the
+  header's difference (4) is gone (six remain). Every failure in the smoke still reports `load_ex`'s message. The new
+  call `position_vec2.gltf` (from memory, after unrelated errors on the preparing and the device thread) and the
+  device thread's error before every stale-error call's `load_ex` and create check it. `load_ex`'s own clearing can't
+  be seen through its path loads (its file's read clears the error too); it keeps the three alike.
+- **D4, the take on the preparing thread:** a test hook, `btbh_gpu_decode_test_hold_workers` (`btbh_gpu_internal.h`,
+  test-only: while set the workers start no job), lets the smoke prepare two calls with workers present but held, so
+  the preparing thread's takes run their jobs (the `read_here` path); the smoke checks that no job ran on a worker. The
+  new call `hit_empty.gltf` (an empty image after a gone, shared one whose failed read sets an error) runs there and
+  with no workers.
+- **The checks catch it:** with the four `SDL_ClearError()` calls of `btbh_gpu_model.c` removed, the smoke fails 48
+  checks: `hit_empty` in all three runs (with no workers and with the workers held: the clearing before each image),
+  `position_vec2` (the prepare's clearing at its start), the stale-error calls (the create's at its start and the
+  prepare's).
 
 ### 0.35.0: a temporal height fade pattern (RFC 0028, phase 2)
 
