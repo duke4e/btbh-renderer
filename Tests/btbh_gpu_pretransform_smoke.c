@@ -19,12 +19,23 @@
  * - check_switches: BTBH_GPU_TEST_PRETRANSFORM at the claim (" 270 " taken, "45" and "0" not); a frame that is only a
  *   clear goes into the image directly (no test image); the test mode off again: degrees 0, no test image, and with it
  *   never on, the pass's pipeline is never made.
- * - check_missing_shader: with shaders from a folder without production_prerotate.frag the pass can't be made: the
- *   present still succeeds, the image is black (no test image), the window remembers why.
- * - check_android_path: the device made to read as pre-rotating and SDL's window property put at 180 degrees (the one
- *   rotation whose image has the window's size): every path goes down Android's own record (the rotation into the
- *   image, which a desktop can't read back) and succeeds, the presented frame unchanged, the test mode ignored beside
- *   SDL's rotation, simulated HDR encoded. (90 and 270 degrees, the swapped image, and SDL's side: the phone's.)
+ * - check_missing_shader: the test mode with shaders from a folder without production_prerotate.frag: the pass can't be
+ *   made, the present still succeeds, no test image, the window remembers why, the device's state stays OFF; the folder
+ *   that has it named again: tried again, the test image back.
+ * - check_android_path: the device made to read as pre-rotating, SDL's window property at 90, 180 and 270 degrees, and
+ *   each acquired image replaced by a readable stand-in of the size a pre-rotating SDL gives
+ *   (btbh_gpu_window_set_swapchain_stand_in_test: the window's swapped for 90 and 270), so Android's own record runs:
+ *   - a fresh window's present_clear with a read-back, before any shader paths: the image and the read-back get the
+ *     colour;
+ *   - the pass's pipeline is made as soon as the window learns its shader folder, before any rotated present;
+ *   - every path at each rotation: the image, rotated back on the CPU, is the presented frame byte for byte (no path
+ *     writes the image past the pass, and the 90/270 swap, scissor and pass size are right), a scene's frame is the
+ *     frame without the rotation, the drawable size stays the window's, the test mode beside SDL's rotation ignored;
+ *   - a shader folder without the pass: BTBH_GPU_PRETRANSFORM_FAILED as soon as it is named, the canvas present
+ *     BTBH_GPU_DEVICE_FAILURE with the reason, the image black; a clear alone still shows; the folder that has it
+ *     named: ON again and the image right; a failed window destroyed: ON again;
+ *   - simulated HDR at 180 degrees: presents, the encode into the simulated swapchain.
+ *   (SDL's side, the real swapchain's rotation and the compositor: the phone's.)
  * BTBH_PRETRANSFORM_SMOKE_BENCH=1 (or =<width>x<height>; default 2400 x 1080, v2's phone's) instead times canvas frames
  * of that size: drawn into the image directly, through the presented frame (a read-back's way), and through it with
  * the test rotation (the pass a pre-rotated frame adds on Android), each waited for (SDL_WaitForGPUIdle), and prints
@@ -780,85 +791,267 @@ static bool copy_file(const char *from, const char *to) {
     return saved;
 }
 
-/* Shaders from a folder without production_prerotate.frag: the image is black, the present succeeds. */
-static void check_missing_shader(BTBHGPUDevice *device) {
+/* A folder with the canvas's shaders and production_post.vert (the pass's vertex stage) but not
+   production_prerotate.frag: paths[0..2] the canvas's (vertex, fragment, textured), paths[3] the post vertex shader. */
+typedef struct MissingFolder {
     char folder[1024];
-    (void)snprintf(folder, sizeof(folder), "%spretransform_smoke_shaders", SDL_GetBasePath());
-    (void)SDL_CreateDirectory(folder);
-    char paths[3][1024];
-    const int sources[3] = { 11, 12, 13 };
-    for (uint32_t index = 0u; index < 3u; ++index) {
-        (void)snprintf(paths[index], sizeof(paths[index]), "%s/%s%s", folder, shader_names[sources[index]],
-            SMOKE_SHADER_EXTENSION);
-        assert(copy_file(shader_paths[sources[index]], paths[index]));
+    char paths[4][1024];
+} MissingFolder;
+
+static void missing_folder_make(MissingFolder *missing) {
+    (void)snprintf(missing->folder, sizeof(missing->folder), "%spretransform_smoke_shaders", SDL_GetBasePath());
+    (void)SDL_CreateDirectory(missing->folder);
+    const int sources[4] = { 11, 12, 13, 9 };
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        (void)snprintf(missing->paths[index], sizeof(missing->paths[index]), "%s/%s%s", missing->folder,
+            shader_names[sources[index]], SMOKE_SHADER_EXTENSION);
+        assert(copy_file(shader_paths[sources[index]], missing->paths[index]));
     }
-    char post[1024];
-    (void)snprintf(post, sizeof(post), "%s/%s%s", folder, shader_names[9], SMOKE_SHADER_EXTENSION);
-    assert(copy_file(shader_paths[9], post));
-    char missing[1024];
-    (void)snprintf(missing, sizeof(missing), "%s/%s%s", folder, shader_names[14], SMOKE_SHADER_EXTENSION);
-    (void)SDL_RemovePath(missing);
+    char prerotate[1024];
+    (void)snprintf(prerotate, sizeof(prerotate), "%s/%s%s", missing->folder, shader_names[14], SMOKE_SHADER_EXTENSION);
+    (void)SDL_RemovePath(prerotate);
+}
+
+static void missing_folder_remove(const MissingFolder *missing) {
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        (void)SDL_RemovePath(missing->paths[index]);
+    }
+    (void)SDL_RemovePath(missing->folder);
+}
+
+/* The test mode with shaders from a folder without production_prerotate.frag: the pass can't be made, the present
+   still succeeds, the image gets the frame unrotated, there is no test image, the window remembers why, and the
+   device's state stays OFF (nothing counted). A present from the folder that has it tries again: the test image is
+   back. */
+static void check_missing_shader(BTBHGPUDevice *device) {
+    MissingFolder missing;
+    missing_folder_make(&missing);
     SmokeWindow smoke = open_window(device, "pretransform smoke: no shader", WINDOW_WIDTH, WINDOW_HEIGHT, 0u);
     assert(btbh_gpu_window_set_pretransform_test(smoke.window, 90u));
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t bytes_per_pixel = 0u;
     for (uint32_t repeat = 0u; repeat < 2u; ++repeat) {
         BTBHGPUCanvasReport report;
-        const BTBHGPUResult result = canvas_with(&smoke, true, paths[0], paths[1], paths[2], &report);
+        const BTBHGPUResult result = canvas_with(&smoke, true, missing.paths[0], missing.paths[1], missing.paths[2],
+            &report);
         if (result != BTBH_GPU_OK) {
             fprintf(stderr, "canvas: %s\n", report.message);
         }
         assert(result == BTBH_GPU_OK);
         assert(btbh_gpu_window_pretransform_degrees(smoke.window) == 90u);
-        uint32_t width = 0u;
-        uint32_t height = 0u;
-        uint32_t bytes_per_pixel = 0u;
         assert(read_test_image(&smoke, &width, &height, &bytes_per_pixel, NULL) == NULL);
     }
-    assert(smoke.window->pretransform_failed);
-    printf("missing shader: the present succeeds, no test image (%s)\n", smoke.window->pretransform_error);
+    assert(smoke.window->pretransform_failed && !smoke.window->pretransform_failed_counted);
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_OFF);
+    printf("missing shader (test mode): the present succeeds, no test image (%s)\n", smoke.window->pretransform_error);
     assert(strstr(smoke.window->pretransform_error, "production_prerotate.frag") != NULL);
+    /* The folder that has it: tried again. */
+    canvas(&smoke, true);
+    assert(!smoke.window->pretransform_failed);
+    uint8_t *image = read_test_image(&smoke, &width, &height, &bytes_per_pixel, NULL);
+    assert(image != NULL);
+    free(image);
+    printf("missing shader (test mode): the folder that has it named, the test image is back\n");
     close_window(&smoke);
-    for (uint32_t index = 0u; index < 3u; ++index) {
-        (void)SDL_RemovePath(paths[index]);
-    }
-    (void)SDL_RemovePath(post);
-    (void)SDL_RemovePath(folder);
+    missing_folder_remove(&missing);
 }
 
-/* Android's own path, as far as a desktop can take it: the device made to read as pre-rotating and the window property
-   the patched SDL sets put at 180 degrees (the one rotation whose image has the window's size, which this swapchain
-   has). The frames go down the Android path (the rotation into the image, which can't be read back here): they
-   succeed, the presented frame is the frame without it byte for byte, the drawable size stays the window's, the pass's
-   pipeline is the swapchain format's, and the test mode set beside it is ignored (SDL's rotation wins). Under simulated
-   HDR the simulated swapchain still gets the encoded frame. */
-static void check_android_path(BTBHGPUDevice *device) {
-    SmokeWindow smoke = open_window(device, "pretransform smoke: Android path", WINDOW_WIDTH, WINDOW_HEIGHT, 0u);
-    frame(&smoke, PATH_SCENE, true);
-    frame(&smoke, PATH_SCENE, true);
-    uint8_t *plain = read_frame(&smoke);
-    const SDL_PropertiesID properties = SDL_GetWindowProperties(smoke.window->window);
-    device->pretransform_active = true;
-    assert(SDL_SetNumberProperty(properties, BTBH_GPU_SDL_VK_PREROTATE_DEGREES_NUMBER, 180));
-    assert(btbh_gpu_window_set_pretransform_test(smoke.window, 90u));
-    for (uint32_t path = 0u; path < PATH_COUNT; ++path) {
-        frame(&smoke, (SmokePath)path, false);
-        assert(btbh_gpu_window_pretransform_degrees(smoke.window) == 180u);
-        uint32_t width = 0u;
-        uint32_t height = 0u;
-        uint32_t bytes_per_pixel = 0u;
-        assert(read_test_image(&smoke, &width, &height, &bytes_per_pixel, NULL) == NULL);
+/* ------------------------------------------------------------------------------------ Android's own path */
+
+/* The device made to read as pre-rotating (or not again): what a patched SDL on Android gives. */
+static void fake_prerotating(BTBHGPUDevice *device, bool on) {
+    device->pretransform_requested = on;
+    device->pretransform_active = on;
+}
+
+/* A window whose acquired images are the stand-in (the size a pre-rotating SDL gives, readable), SDL's window property
+   at `degrees`. */
+static SmokeWindow open_rotated_window(BTBHGPUDevice *device, const char *title, int degrees) {
+    SmokeWindow smoke = open_window(device, title, WINDOW_WIDTH, WINDOW_HEIGHT, 0u);
+    btbh_gpu_window_set_swapchain_stand_in_test(smoke.window, true);
+    assert(SDL_SetNumberProperty(SDL_GetWindowProperties(smoke.window->window),
+        BTBH_GPU_SDL_VK_PREROTATE_DEGREES_NUMBER, degrees));
+    return smoke;
+}
+
+/* The latest frame's image (the stand-in), RGBA8, and its size. */
+static uint8_t *read_image(SmokeWindow *smoke, uint32_t *width, uint32_t *height) {
+    const uint32_t capacity = smoke->width * smoke->height * 8u;
+    uint8_t *pixels = malloc(capacity);
+    assert(pixels != NULL);
+    uint32_t bytes_per_pixel = 0u;
+    assert(btbh_gpu_window_readback_swapchain_stand_in_test(smoke->window, pixels, capacity, width, height,
+        &bytes_per_pixel) == BTBH_GPU_OK);
+    assert(bytes_per_pixel == 4u);
+    return pixels;
+}
+
+static bool uniform(const uint8_t *pixels, uint32_t count, const uint8_t rgba[4]) {
+    for (uint32_t index = 0u; index < count; ++index) {
+        if (memcmp(pixels + (size_t)index * 4u, rgba, 4u) != 0) {
+            return false;
+        }
     }
-    frame(&smoke, PATH_SCENE, false);
-    uint8_t *rotated = read_frame(&smoke);
-    assert(memcmp(plain, rotated, smoke.width * smoke.height * 4u) == 0);
-    const SDL_GPUTextureFormat format = SDL_GetGPUSwapchainTextureFormat(device->gpu, smoke.window->window);
-    bool made = false;
+    return true;
+}
+
+static bool pass_made(const SmokeWindow *smoke, SDL_GPUTextureFormat format) {
     for (uint32_t slot = 0u; slot < BTBH_GPU_PRETRANSFORM_PIPELINE_CAPACITY; ++slot) {
-        made = made || (smoke.window->pretransform_pipelines[slot] != NULL &&
-            smoke.window->pretransform_pipeline_formats[slot] == format);
+        if (smoke->window->pretransform_pipelines[slot] != NULL &&
+            smoke->window->pretransform_pipeline_formats[slot] == format) {
+            return true;
+        }
     }
-    assert(made && !smoke.window->pretransform_failed);
-    /* Simulated HDR: the encode into the simulated swapchain, the frame rotated into the SDR image. */
+    return false;
+}
+
+static BTBHGPUResult clear_only(SmokeWindow *smoke, BTBHGPUWindowReport *report) {
+    memset(report, 0, sizeof(*report));
+    return btbh_gpu_window_present_clear(smoke->window, 40u, 80u, 120u, 255u, report);
+}
+
+/* Android's own record, as far as a desktop can take it: the device made to read as pre-rotating, SDL's window property
+   at 90, 180 and 270 degrees, and each acquired image replaced by the stand-in (a readable texture of the size a
+   pre-rotating SDL gives: the window's swapped for 90 and 270). */
+static void check_android_path(BTBHGPUDevice *device) {
+    fake_prerotating(device, true);
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_ON);
+    static const uint8_t clear_colour[4] = { 40u, 80u, 120u, 255u };
+    static const uint8_t black[4] = { 0u, 0u, 0u, 255u };
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t bytes_per_pixel = 0u;
+    BTBHGPUWindowReport window_report;
+
+    /* A fresh window's present_clear with a read-back, before any shader paths: the image and the read-back get the
+       colour (a clear needs no pass). */
+    SmokeWindow smoke = open_rotated_window(device, "pretransform smoke: Android path", 90);
+    const SDL_GPUTextureFormat format = SDL_GetGPUSwapchainTextureFormat(device->gpu, smoke.window->window);
+    btbh_gpu_window_request_presented_frame_readback(smoke.window);
+    assert(clear_only(&smoke, &window_report) == BTBH_GPU_OK);
+    assert(window_report.drawable_width == smoke.width && window_report.drawable_height == smoke.height);
+    assert(btbh_gpu_window_pretransform_degrees(smoke.window) == 90u);
+    uint8_t *cleared = read_frame(&smoke);
+    uint8_t *image = read_image(&smoke, &width, &height);
+    assert(width == smoke.height && height == smoke.width);
+    assert(uniform(cleared, smoke.width * smoke.height, clear_colour));
+    assert(uniform(image, width * height, clear_colour));
+    assert(!pass_made(&smoke, format) && !smoke.window->pretransform_failed);
+    free(image);
+    free(cleared);
+    printf("Android path: a clear with a read-back before any shader paths: the %u x %u image and the read-back get "
+           "the colour\n", (unsigned)width, (unsigned)height);
+
+    /* The pass made as soon as the window learns its shader folder (what a scene prewarm or present does first),
+       before any rotated present. */
+    btbh_gpu_window_hdr_remember_shaders(smoke.window, shader_paths[10], SMOKE_SHADER_FORMAT);
+    assert(pass_made(&smoke, format) && !smoke.window->pretransform_failed);
+
+    /* The frame without the rotation, then every path at each: the image, rotated back, is the presented frame byte
+       for byte (no path writes the image past the pass, nor gives the pass a wrong size); a scene's frame is the
+       frame without the rotation; the drawable size stays the window's; the test mode set beside it is ignored. */
+    const SDL_PropertiesID properties = SDL_GetWindowProperties(smoke.window->window);
+    assert(SDL_SetNumberProperty(properties, BTBH_GPU_SDL_VK_PREROTATE_DEGREES_NUMBER, 0));
+    frame(&smoke, PATH_SCENE, true);
+    frame(&smoke, PATH_SCENE, true);
+    assert(btbh_gpu_window_pretransform_degrees(smoke.window) == 0u);
+    uint8_t *plain = read_frame(&smoke);
+    assert(btbh_gpu_window_set_pretransform_test(smoke.window, 90u));
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        const uint32_t degrees = 90u * (index + 1u);
+        const bool quarter = degrees != 180u;
+        assert(SDL_SetNumberProperty(properties, BTBH_GPU_SDL_VK_PREROTATE_DEGREES_NUMBER, (Sint64)degrees));
+        for (uint32_t path = 0u; path < PATH_COUNT; ++path) {
+            frame(&smoke, (SmokePath)path, false);
+            assert(btbh_gpu_window_pretransform_degrees(smoke.window) == degrees);
+            assert(read_test_image(&smoke, &width, &height, &bytes_per_pixel, NULL) == NULL);
+            uint8_t *rotated_frame = read_frame(&smoke);
+            image = read_image(&smoke, &width, &height);
+            assert(width == (quarter ? smoke.height : smoke.width) && height == (quarter ? smoke.width : smoke.height));
+            const uint32_t differing = rotated_differences(rotated_frame, smoke.width, smoke.height, image, width,
+                height, 4u, degrees);
+            uint32_t changed = 0u;
+            if (path == PATH_SCENE) {
+                for (uint32_t byte = 0u; byte < smoke.width * smoke.height * 4u; ++byte) {
+                    changed += plain[byte] != rotated_frame[byte] ? 1u : 0u;
+                }
+            }
+            char compared[96];
+            compared[0] = '\0';
+            if (path == PATH_SCENE) {
+                (void)snprintf(compared, sizeof(compared), "; the frame against the unrotated one: %u bytes differ",
+                    (unsigned)changed);
+            }
+            printf("Android path, %u degrees, %s: the image (%u x %u) rotated back against the frame: %u pixels "
+                   "differ%s\n", (unsigned)degrees, path_names[path], (unsigned)width, (unsigned)height,
+                (unsigned)differing, compared);
+            assert(differing == 0u);
+            assert(changed == 0u);
+            if (degrees == 90u) {
+                char name[64];
+                (void)snprintf(name, sizeof(name), "android_path%u_image90", (unsigned)path);
+                dump(name, image, width, height);
+            }
+            free(image);
+            free(rotated_frame);
+        }
+    }
+    assert(pass_made(&smoke, format) && !smoke.window->pretransform_failed);
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_ON);
+    free(plain);
     close_window(&smoke);
+
+    /* A window whose shader folder lacks the pass: FAILED as soon as the folder is named, before any rotated frame;
+       its presents fail with the reason, the image black and still submitted; a clear alone still shows; the folder
+       that has it named: ON again, the present OK and right. */
+    MissingFolder missing;
+    missing_folder_make(&missing);
+    smoke = open_rotated_window(device, "pretransform smoke: Android path, no shader", 90);
+    btbh_gpu_window_hdr_remember_shaders(smoke.window, missing.paths[1], SMOKE_SHADER_FORMAT);
+    assert(smoke.window->pretransform_failed && smoke.window->pretransform_failed_counted);
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_FAILED);
+    for (uint32_t repeat = 0u; repeat < 2u; ++repeat) {
+        BTBHGPUCanvasReport report;
+        const BTBHGPUResult result = canvas_with(&smoke, true, missing.paths[0], missing.paths[1], missing.paths[2],
+            &report);
+        assert(result == BTBH_GPU_DEVICE_FAILURE);
+        assert(strstr(report.message, "BTBH_GPU_PRETRANSFORM") != NULL);
+        assert(strstr(report.message, "production_prerotate.frag") != NULL);
+        assert(btbh_gpu_window_pretransform_degrees(smoke.window) == 90u);
+        image = read_image(&smoke, &width, &height);
+        assert(width == smoke.height && height == smoke.width && uniform(image, width * height, black));
+        free(image);
+        if (repeat == 0u) {
+            printf("Android path, no shader: FAILED, the present returns BTBH_GPU_DEVICE_FAILURE, the image black "
+                   "(%s)\n", report.message);
+        }
+    }
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_FAILED);
+    assert(clear_only(&smoke, &window_report) == BTBH_GPU_OK);
+    image = read_image(&smoke, &width, &height);
+    assert(uniform(image, width * height, clear_colour));
+    free(image);
+    canvas(&smoke, true);
+    assert(!smoke.window->pretransform_failed && !smoke.window->pretransform_failed_counted);
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_ON);
+    uint8_t *recovered = read_frame(&smoke);
+    image = read_image(&smoke, &width, &height);
+    assert(rotated_differences(recovered, smoke.width, smoke.height, image, width, height, 4u, 90u) == 0u);
+    free(image);
+    free(recovered);
+    close_window(&smoke);
+    /* A window that failed, destroyed: ON again. */
+    smoke = open_rotated_window(device, "pretransform smoke: Android path, no shader 2", 90);
+    btbh_gpu_window_hdr_remember_shaders(smoke.window, missing.paths[1], SMOKE_SHADER_FORMAT);
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_FAILED);
+    close_window(&smoke);
+    assert(btbh_gpu_device_pretransform_state(device) == BTBH_GPU_PRETRANSFORM_ON);
+    missing_folder_remove(&missing);
+    printf("Android path, no shader: a clear alone still shows; the folder that has it named: ON, the image right; a "
+           "failed window destroyed: ON\n");
+
+    /* Simulated HDR: the encode into the simulated swapchain, the frame rotated into the SDR image. */
     set_env("BTBH_GPU_HDR_SIMULATE", "hdr10");
     smoke = open_window(device, "pretransform smoke: Android path, HDR", WINDOW_WIDTH, WINDOW_HEIGHT, 0u);
     set_env("BTBH_GPU_HDR_SIMULATE", NULL);
@@ -877,19 +1070,14 @@ static void check_android_path(BTBHGPUDevice *device) {
     const uint32_t capacity = smoke.width * smoke.height * 4u;
     uint8_t *output = malloc(capacity);
     assert(output != NULL);
-    uint32_t width = 0u;
-    uint32_t height = 0u;
-    uint32_t bytes_per_pixel = 0u;
     assert(btbh_gpu_window_readback_hdr_output(smoke.window, output, capacity, &width, &height, &bytes_per_pixel) ==
         BTBH_GPU_OK);
     assert(width == smoke.width && height == smoke.height && bytes_per_pixel == 4u);
     free(output);
-    device->pretransform_active = false;
     close_window(&smoke);
-    free(rotated);
-    free(plain);
-    printf("Android path (180 degrees, the device made to read as pre-rotating): every path presents, the frame "
-           "unchanged, the test mode ignored, HDR encoded\n");
+    fake_prerotating(device, false);
+    assert(SDL_GetAtomicInt(&device->pretransform_failed_windows) == 0);
+    printf("Android path, simulated HDR (180 degrees): presents, the encode into the simulated swapchain\n");
 }
 
 /* ------------------------------------------------------------------------------------ the bench */

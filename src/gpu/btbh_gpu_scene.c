@@ -24231,6 +24231,9 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
     if (window != NULL && window->hdr_active) {
         /* RFC 0017: an HDR window's frame texture, encode, fold and canvas RGBA16F pipelines too. */
         btbh_gpu_window_hdr_prewarm(window);
+    } else {
+        /* (Since the 0.34.1 review) A rotating window's pre-rotation pass (an HDR window's: in its prewarm above). */
+        btbh_gpu_window_pretransform_warm(window);
     }
     BTBHGPUFrameContext frame_context;
     btbh_gpu_window_frame_context_fill(window, &frame_context);
@@ -24896,6 +24899,9 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_views(
     if (window != NULL && window->hdr_active) {
         /* RFC 0017: an HDR window's frame texture, encode, fold and canvas RGBA16F pipelines too. */
         btbh_gpu_window_hdr_prewarm(window);
+    } else {
+        /* (Since the 0.34.1 review) A rotating window's pre-rotation pass (an HDR window's: in its prewarm above). */
+        btbh_gpu_window_pretransform_warm(window);
     }
     BTBHGPUFrameContext frame_context;
     btbh_gpu_window_frame_context_fill(window, &frame_context);

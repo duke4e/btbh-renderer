@@ -297,9 +297,11 @@ struct BTBHGPUDevice {
     struct BTBHGPUPipelineCache *pipeline_cache;
     /* Android's swapchain pre-rotation (since 0.34.1, btbh_gpu_device.c; btbh_gpu.h "Android's swapchain
        pre-rotation"): asked for (BTBH_GPU_DEVICE_PRETRANSFORM, or BTBH_GPU_PRETRANSFORM over it), and SDL pre-rotates the
-       device's swapchains (the patched SDL's device property said so at the creation). */
+       device's swapchains (the patched SDL's device property said so at the creation). pretransform_failed_windows:
+       its windows whose rotation pass can't be made now (btbh_gpu_device_pretransform_state's FAILED). */
     bool pretransform_requested;
     bool pretransform_active;
+    SDL_AtomicInt pretransform_failed_windows;
 };
 
 struct BTBHGPUWindow {
@@ -558,11 +560,17 @@ struct BTBHGPUWindow {
        (btbh_gpu_window_frame_through_presented_frame). last_pretransform: the latest acquired frame's
        (btbh_gpu_window_pretransform_degrees); logged_pretransform: SDL's rotation the log last named.
        test_pretransform: BTBH_GPU_TEST_PRETRANSFORM, read at the claim (or btbh_gpu_window_set_pretransform_test). The
-       pass's pipelines by target format, made on first use from the shader reference's siblings; pretransform_failed:
-       one couldn't be made (said once: rotated images are cleared to black from then on), and why.
-       pretransform_scratch: an HDR frame's encode, before it is rotated. pretransform_test_target: the test mode's
-       rotated image; pretransform_test_valid: the latest frame was rotated into it (a pass that couldn't be made, or a
-       frame that was only a clear, leaves it false); pretransform_test_frames: the frames rotated into it. */
+       pass's pipelines by target format, made from the shader reference's siblings as soon as it is known
+       (btbh_gpu_window_pretransform_warm) or at first use; pretransform_failed: one couldn't be made (said once:
+       rotated images are cleared to black, and SDL-rotated presents fail, until another shader folder is named), and
+       why; pretransform_failed_counted: the failure counted in the device's pretransform_failed_windows (a
+       pre-rotating device's). pretransform_scratch: an HDR frame's encode, before it is rotated.
+       pretransform_test_target: the test mode's rotated image; pretransform_test_valid: the latest frame was rotated
+       into it (a pass that couldn't be made, or a frame that was only a clear, leaves it false);
+       pretransform_test_frames: the frames rotated into it.
+       test_swapchain_stand_in_enabled / test_swapchain_stand_in: for the tests, each acquired image replaced by the
+       renderer's own readable texture of the size a pre-rotating SDL would give it (the image's swapped for the window
+       property's 90 and 270), in the swapchain's format (btbh_gpu_window_set_swapchain_stand_in_test). */
     uint16_t pending_pretransform;
     bool pending_pretransform_test;
     uint16_t last_pretransform;
@@ -576,6 +584,9 @@ struct BTBHGPUWindow {
     BTBHGPUTexture *pretransform_test_target;
     bool pretransform_test_valid;
     uint32_t pretransform_test_frames;
+    bool pretransform_failed_counted;
+    bool test_swapchain_stand_in_enabled;
+    BTBHGPUTexture *test_swapchain_stand_in;
 };
 
 /* The frame goes through window->presented_frame, then btbh_gpu_window_record_presented_frame into the swapchain image:
@@ -1613,6 +1624,25 @@ BTBHGPUResult btbh_gpu_window_readback_pretransform_test(
     uint32_t *height,
     uint32_t *bytes_per_pixel,
     uint32_t *degrees
+);
+/* The pass's pipeline made now for the format the window's next rotated frame would write (a pre-rotating device's
+   swapchain format; the test mode's), when the window has a shader reference: a failure is said and counted here,
+   before any rotated frame. Nothing for a window that rotates nothing. SDL's error is kept. */
+void btbh_gpu_window_pretransform_warm(BTBHGPUWindow *window);
+/* The window's shader reference changed (btbh_gpu_window_hdr_remember_shaders): a pass that couldn't be made is tried
+   again from the new folder, then warmed. */
+void btbh_gpu_window_pretransform_shaders_changed(BTBHGPUWindow *window);
+/* For the tests: each acquired image replaced by the renderer's own texture (test_swapchain_stand_in), read back with
+   btbh_gpu_window_readback_swapchain_stand_in_test as btbh_gpu_window_readback_pretransform_test reads its image
+   (RGBA8, or the raw HDR words). The stand-in is released when turned off. */
+void btbh_gpu_window_set_swapchain_stand_in_test(BTBHGPUWindow *window, bool enabled);
+BTBHGPUResult btbh_gpu_window_readback_swapchain_stand_in_test(
+    BTBHGPUWindow *window,
+    void *pixels,
+    uint32_t byte_capacity,
+    uint32_t *width,
+    uint32_t *height,
+    uint32_t *bytes_per_pixel
 );
 /* The pass's pipelines and the renderer's textures for it, at the window's destroy. */
 void btbh_gpu_window_release_pretransform(BTBHGPUWindow *window);

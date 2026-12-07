@@ -232,7 +232,13 @@ BTBHGPUPretransformState btbh_gpu_device_pretransform_state(const BTBHGPUDevice 
     if (device == NULL || device->shutdown || !device->pretransform_requested) {
         return BTBH_GPU_PRETRANSFORM_OFF;
     }
-    return device->pretransform_active ? BTBH_GPU_PRETRANSFORM_ON : BTBH_GPU_PRETRANSFORM_UNAVAILABLE;
+    if (!device->pretransform_active) {
+        return BTBH_GPU_PRETRANSFORM_UNAVAILABLE;
+    }
+    /* (Since the 0.34.1 review: a window that can't make the rotation pass, counted by btbh_gpu_canvas.c.) */
+    return SDL_GetAtomicInt((SDL_AtomicInt *)&device->pretransform_failed_windows) > 0
+        ? BTBH_GPU_PRETRANSFORM_FAILED
+        : BTBH_GPU_PRETRANSFORM_ON;
 }
 
 BTBHGPUDevice *btbh_gpu_device_create(

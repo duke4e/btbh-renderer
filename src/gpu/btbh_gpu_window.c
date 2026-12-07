@@ -2017,6 +2017,17 @@ void btbh_gpu_window_set_surface_hdr_refusal_test(BTBHGPUWindow *window, bool re
     }
 }
 
+/* The length of `path`'s folder, its last separator included (0 for a bare file name). */
+static size_t btbh_gpu_shader_folder_length(const char *path) {
+    size_t folder = 0u;
+    for (size_t index = 0u; path[index] != '\0'; ++index) {
+        if (path[index] == '/' || path[index] == '\\') {
+            folder = index + 1u;
+        }
+    }
+    return folder;
+}
+
 void btbh_gpu_window_hdr_remember_shaders(BTBHGPUWindow *window, const char *path, BTBHGPUShaderFormat format) {
     if (window == NULL || path == NULL) {
         return;
@@ -2028,8 +2039,18 @@ void btbh_gpu_window_hdr_remember_shaders(BTBHGPUWindow *window, const char *pat
     if (window->shader_reference_format == format && strcmp(window->shader_reference_path, path) == 0) {
         return;
     }
+    /* (Since the 0.34.1 review) Another folder or format: the pre-rotation pass is made from it now (and tried again
+       when it couldn't be made); another file of the same folder changes nothing. */
+    const size_t old_folder = btbh_gpu_shader_folder_length(window->shader_reference_path);
+    const size_t new_folder = btbh_gpu_shader_folder_length(path);
+    const bool folder_changed = window->shader_reference_path[0] == '\0' ||
+        window->shader_reference_format != format || old_folder != new_folder ||
+        strncmp(window->shader_reference_path, path, new_folder) != 0;
     (void)memcpy(window->shader_reference_path, path, length + 1u);
     window->shader_reference_format = format;
+    if (folder_changed) {
+        btbh_gpu_window_pretransform_shaders_changed(window);
+    }
 }
 
 void btbh_gpu_window_release_hdr(BTBHGPUWindow *window) {
@@ -2467,13 +2488,20 @@ BTBHGPUResult btbh_gpu_window_present_clear(
         return report->result;
     }
     /* A frame that is only a clear, with nothing else asking for the presented frame (a read-back, HDR), goes into the
-       image directly: no rotation changes it (since 0.34.1, a pre-rotated image's too). */
-    const bool clear_only =
-        !had_scene && !window->presented_frame_readback_requested && !window->hdr_active;
+       image directly: no rotation changes it (since 0.34.1, a pre-rotated image's too). Since the 0.34.1 review a
+       read-back's on a pre-rotated image too: the presented frame (the read-back's) is cleared beside it, so the
+       frame needs neither the rotation pass nor a present's shader paths. */
+    const bool sdl_rotated = window->pending_pretransform != 0u && !window->pending_pretransform_test;
+    const bool clear_only = !had_scene && !window->hdr_active &&
+        (!window->presented_frame_readback_requested || sdl_rotated);
     SDL_GPUTexture *present_target = clear_only
         ? window->pending_swapchain
         : btbh_gpu_window_present_target(window, &frame_context);
-    if (present_target == NULL) {
+    SDL_GPUTexture *readback_target = clear_only && window->presented_frame_readback_requested
+        ? btbh_gpu_window_present_target(window, &frame_context)
+        : NULL;
+    if (present_target == NULL ||
+        (clear_only && window->presented_frame_readback_requested && readback_target == NULL)) {
         (void)btbh_gpu_window_finish_pending_frame(window, false);
         btbh_gpu_set_window_error(
             report,
@@ -2500,31 +2528,36 @@ BTBHGPUResult btbh_gpu_window_present_clear(
         return report->result;
     }
     if (!had_scene) {
-        SDL_GPUColorTargetInfo color_target = {0};
-        color_target.texture = present_target;
-        color_target.clear_color.r = (float) red / 255.0f;
-        color_target.clear_color.g = (float) green / 255.0f;
-        color_target.clear_color.b = (float) blue / 255.0f;
-        color_target.clear_color.a = (float) alpha / 255.0f;
-        color_target.load_op = SDL_GPU_LOADOP_CLEAR;
-        color_target.store_op = SDL_GPU_STOREOP_STORE;
+        /* (The read-back's frame, when it isn't the image, in a pass of its own: at 90 and 270 degrees its size isn't
+           the image's.) */
+        SDL_GPUTexture *const clear_targets[2] = { present_target, readback_target };
+        for (uint32_t target = 0u; target < 2u && clear_targets[target] != NULL; ++target) {
+            SDL_GPUColorTargetInfo color_target = {0};
+            color_target.texture = clear_targets[target];
+            color_target.clear_color.r = (float) red / 255.0f;
+            color_target.clear_color.g = (float) green / 255.0f;
+            color_target.clear_color.b = (float) blue / 255.0f;
+            color_target.clear_color.a = (float) alpha / 255.0f;
+            color_target.load_op = SDL_GPU_LOADOP_CLEAR;
+            color_target.store_op = SDL_GPU_STOREOP_STORE;
 
-        SDL_GPURenderPass *render_pass = SDL_BeginGPURenderPass(
-            window->pending_command,
-            &color_target,
-            1,
-            NULL
-        );
-        if (render_pass == NULL) {
-            (void)btbh_gpu_window_finish_pending_frame(window, false);
-            btbh_gpu_set_window_error(
-                report,
-                BTBH_GPU_ERROR_STAGE_SWAPCHAIN_CONFIGURATION,
-                SDL_GetError()
+            SDL_GPURenderPass *render_pass = SDL_BeginGPURenderPass(
+                window->pending_command,
+                &color_target,
+                1,
+                NULL
             );
-            return report->result;
+            if (render_pass == NULL) {
+                (void)btbh_gpu_window_finish_pending_frame(window, false);
+                btbh_gpu_set_window_error(
+                    report,
+                    BTBH_GPU_ERROR_STAGE_SWAPCHAIN_CONFIGURATION,
+                    SDL_GetError()
+                );
+                return report->result;
+            }
+            SDL_EndGPURenderPass(render_pass);
         }
-        SDL_EndGPURenderPass(render_pass);
     }
 
     /* A read-back frame, (RFC 0017) the HDR frame, or (since 0.34.1) a pre-rotated one goes to the swapchain image. */

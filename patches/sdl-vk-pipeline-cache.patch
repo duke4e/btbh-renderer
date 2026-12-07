@@ -51,7 +51,14 @@ The pre-rotation (since btbh-renderer 0.34.1):
     the preTransform isn't the surface's current transform) asks the surface's capabilities again, and the swapchain is
     made again at the next acquire when the transform it would take now isn't its own: the 180-degree flip between the
     two landscapes, which changes no size and so sends no resize. A transform that stays (a mirror kept IDENTITY) makes
-    nothing again: no re-make every frame.
+    nothing again: no re-make every frame; and the surface isn't asked again for the next 240 SUBOPTIMAL answers
+    (BTBH_PREROTATE_KEPT_SKIP, 2 to 4 s of frames), or until the swapchain is made again (a resize, a lost surface).
+  - Limits: a window's acquire and its frames' submits are expected on one thread (the check runs in both, as SDL's
+    own needsSwapchainRecreate is written in both; btbh-renderer presents from one thread). A panel side above
+    Android's 4096-pixel maxImageExtent floor would have its swapped extent clamped (no phone has one; the image is
+    then scaled by the compositor). The flip's remake rests on Android answering a transform mismatch with
+    VK_SUBOPTIMAL_KHR (expected from Android 10 on; older versions are unverified: where it doesn't come, the flipped
+    landscape stays upright, composed by SurfaceFlinger, until the next resize or surface change).
 - SDL_WaitAndAcquireGPUSwapchainTexture's width and height are the image's own: for 90 and 270 degrees the window's
   pixel size swapped (1080 x 2400). The app draws its frame at the window's size and rotates it into the image
   (btbh-renderer: production_prerotate.frag), so the layer reaches the compositor with transform 0 and the display
@@ -61,20 +68,22 @@ The pre-rotation (since btbh-renderer 0.34.1):
   reads SDL's transform instead.
 
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..baf8ffe 100644
+index f4da635..f457d5d 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -704,6 +704,9 @@ typedef struct WindowData
+@@ -704,6 +704,11 @@ typedef struct WindowData
      SDL_GPUFence *inFlightFences[MAX_FRAMES_IN_FLIGHT];
  
      Uint32 frameCounter;
 +
-+    // BTBH patch (pre-rotation): the swapchain's preTransform, IDENTITY unless the device pre-rotates (Android only).
++    // BTBH patch (pre-rotation): the swapchain's preTransform, IDENTITY unless the device pre-rotates (Android only);
++    // the VK_SUBOPTIMAL_KHR answers left unchecked while a remake can't answer them (a mirror kept IDENTITY).
 +    VkSurfaceTransformFlagBitsKHR btbhPreTransform;
++    Uint32 btbhSkipChecks;
  } WindowData;
  
  typedef struct SwapchainSupportDetails
-@@ -1218,6 +1221,14 @@ struct VulkanRenderer
+@@ -1218,6 +1223,14 @@ struct VulkanRenderer
      SDL_Mutex *descriptorSetLayoutFetchLock;
      SDL_Mutex *windowLock;
  
@@ -89,7 +98,7 @@ index f4da635..baf8ffe 100644
      Uint8 defragInProgress;
  
      VulkanMemoryAllocation **allocationsToDefrag;
-@@ -4615,6 +4626,77 @@ static bool VULKAN_INTERNAL_VerifySwapPresentMode(
+@@ -4615,6 +4628,89 @@ static bool VULKAN_INTERNAL_VerifySwapPresentMode(
      return false;
  }
  
@@ -141,8 +150,14 @@ index f4da635..baf8ffe 100644
 +    }
 +}
 +
++// The VK_SUBOPTIMAL_KHR answers left unchecked after one that a remake couldn't answer (a mirrored or unsupported
++// currentTransform, which Android answers with SUBOPTIMAL at every present): about 2 to 4 s of frames.
++#define BTBH_PREROTATE_KEPT_SKIP 240
++
 +// VK_SUBOPTIMAL_KHR from an acquire or a present of a pre-rotating device's window: the swapchain is made again at the
 +// next acquire when the transform it would take now isn't its own (a mirror stays IDENTITY: no re-make every frame).
++// When the transform it would take is its own, the surface isn't asked again for the next BTBH_PREROTATE_KEPT_SKIP
++// SUBOPTIMAL answers, or until the swapchain is made again (a resize, a lost surface, a mode change).
 +static void VULKAN_INTERNAL_BTBHCheckPreTransform(
 +    VulkanRenderer *renderer,
 +    WindowData *windowData)
@@ -150,6 +165,10 @@ index f4da635..baf8ffe 100644
 +    VkSurfaceCapabilitiesKHR capabilities;
 +
 +    if (!renderer->btbhPrerotate || windowData->surface == VK_NULL_HANDLE) {
++        return;
++    }
++    if (windowData->btbhSkipChecks > 0) {
++        windowData->btbhSkipChecks -= 1;
 +        return;
 +    }
 +    if (renderer->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
@@ -160,6 +179,8 @@ index f4da635..baf8ffe 100644
 +    }
 +    if (VULKAN_INTERNAL_BTBHPreTransform(renderer, &capabilities) != windowData->btbhPreTransform) {
 +        windowData->needsSwapchainRecreate = true;
++    } else {
++        windowData->btbhSkipChecks = BTBH_PREROTATE_KEPT_SKIP;
 +    }
 +}
 +#endif
@@ -167,7 +188,7 @@ index f4da635..baf8ffe 100644
  /* It would be nice if VULKAN_INTERNAL_CreateSwapchain could return a bool.
   * Unfortunately, some Win32 NVIDIA drivers are stupid
   * and will return surface extents of (0, 0)
-@@ -4721,6 +4803,22 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+@@ -4721,6 +4817,23 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
          swapchainSupportDetails.capabilities.maxImageExtent.height);
  #endif
  
@@ -175,6 +196,7 @@ index f4da635..baf8ffe 100644
 +    // BTBH patch (pre-rotation): IDENTITY unless the device pre-rotates; rotated 90 or 270 degrees, the images have the
 +    // window's size swapped (the display's natural orientation).
 +    windowData->btbhPreTransform = VULKAN_INTERNAL_BTBHPreTransform(renderer, &swapchainSupportDetails.capabilities);
++    windowData->btbhSkipChecks = 0;
 +    if (windowData->btbhPreTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
 +        windowData->btbhPreTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
 +        windowData->width = SDL_clamp(
@@ -190,7 +212,7 @@ index f4da635..baf8ffe 100644
      if (swapchainSupportDetails.capabilities.maxImageCount > 0 &&
          requestedImageCount > swapchainSupportDetails.capabilities.maxImageCount) {
          requestedImageCount = swapchainSupportDetails.capabilities.maxImageCount;
-@@ -4776,7 +4874,8 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+@@ -4776,7 +4889,8 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
      swapchainCreateInfo.queueFamilyIndexCount = 0;
      swapchainCreateInfo.pQueueFamilyIndices = NULL;
  #ifdef SDL_PLATFORM_ANDROID
@@ -200,7 +222,7 @@ index f4da635..baf8ffe 100644
  #else
      swapchainCreateInfo.preTransform = swapchainSupportDetails.capabilities.currentTransform;
  #endif
-@@ -4935,6 +5034,16 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+@@ -4935,6 +5049,16 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
          }
      }
  
@@ -217,7 +239,7 @@ index f4da635..baf8ffe 100644
      windowData->needsSwapchainRecreate = false;
      return true;
  }
-@@ -5071,6 +5180,11 @@ static void VULKAN_DestroyDevice(
+@@ -5071,6 +5195,11 @@ static void VULKAN_DestroyDevice(
      SDL_DestroyMutex(renderer->descriptorSetLayoutFetchLock);
      SDL_DestroyMutex(renderer->windowLock);
  
@@ -229,7 +251,7 @@ index f4da635..baf8ffe 100644
      renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
      renderer->vkDestroyInstance(renderer->instance, NULL);
  
-@@ -5088,6 +5202,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
+@@ -5088,6 +5217,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
      return renderer->props;
  }
  
@@ -386,7 +408,7 @@ index f4da635..baf8ffe 100644
  static DescriptorSetCache *VULKAN_INTERNAL_AcquireDescriptorSetCache(
      VulkanRenderer *renderer)
  {
-@@ -6614,10 +6878,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -6614,10 +6893,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -399,7 +421,7 @@ index f4da635..baf8ffe 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -6750,9 +7014,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
+@@ -6750,9 +7029,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
      vkShaderCreateInfo.basePipelineHandle = (VkPipeline)VK_NULL_HANDLE;
      vkShaderCreateInfo.basePipelineIndex = 0;
  
@@ -411,7 +433,7 @@ index f4da635..baf8ffe 100644
          1,
          &vkShaderCreateInfo,
          NULL,
-@@ -10044,6 +10309,12 @@ static void VULKAN_ReleaseWindow(
+@@ -10044,6 +10324,12 @@ static void VULKAN_ReleaseWindow(
      SDL_free(windowData);
  
      SDL_ClearProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA);
@@ -424,7 +446,7 @@ index f4da635..baf8ffe 100644
      SDL_RemoveWindowEventWatch(SDL_WINDOW_EVENT_WATCH_NORMAL, VULKAN_INTERNAL_OnWindowResize, window);
  }
  
-@@ -10213,6 +10484,13 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
+@@ -10213,6 +10499,13 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
              &swapchainImageIndex);
  
          if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR) {
@@ -438,7 +460,7 @@ index f4da635..baf8ffe 100644
              break;  // we got the next image!
          }
  
-@@ -10889,6 +11167,12 @@ static bool VULKAN_Submit(
+@@ -10889,6 +11182,12 @@ static bool VULKAN_Submit(
              if (presentResult == VK_SUBOPTIMAL_KHR) {
                  presentData->windowData->needsSwapchainRecreate = true;
              }
@@ -451,7 +473,7 @@ index f4da635..baf8ffe 100644
  #endif
              if (presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
                  presentData->windowData->needsSwapchainRecreate = true;
-@@ -12892,6 +13176,17 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -12892,6 +13191,17 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
          return NULL;
      }
  

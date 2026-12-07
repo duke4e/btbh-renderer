@@ -383,9 +383,11 @@ frame ("Comp Type CLIENT, Transform ROT_90"), which ties to its ~116 ms Low stal
 opt-in, Android only) for swapchains that take the display's rotation. The renderer then rotates every present into
 them with one exact pass (`production_prerotate.frag`), so the layer reaches the display with transform 0. What the
 host sees stays the window's, unrotated: sizes, input, viewports, scissors and read-backs. `BTBH_GPU_PRETRANSFORM=0|1`
-overrides the flag, and `btbh_gpu_device_pretransform_state` says `OFF`, `UNAVAILABLE` or `ON`.
-`BTBH_GPU_TEST_PRETRANSFORM=90|180|270` is the desktop test mode. v2 sets the flag on Android only. A device without
-it runs 0.34.0's code and draws 0.34.0's frames to the byte; CHIMERA and Tyrian3D change nothing.
+overrides the flag, and `btbh_gpu_device_pretransform_state` says `OFF`, `UNAVAILABLE`, `ON` or `FAILED` (a window's
+shader folder lacks the pass: its rotated presents then return an error naming the shader, until a present or prewarm
+names a folder that has it). `BTBH_GPU_TEST_PRETRANSFORM=90|180|270` is the desktop test mode. v2 sets the flag on
+Android only. A device without it runs 0.34.0's code and draws 0.34.0's frames to the byte; CHIMERA and Tyrian3D change
+nothing.
 
 Later (0.34.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
