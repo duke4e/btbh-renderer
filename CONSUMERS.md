@@ -386,7 +386,7 @@ contact HBAO's frames write every target and phase 1b falls, as 0.35.0, said onc
 `BTBH_GPU_SCENE_LEAN_LAMPS`, `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS` and `BTBH_GPU_SCENE_READ_TARGETS`. CHIMERA, Tyrian3D and
 v1 change nothing: their frames draw to the byte.
 
-Coming in 0.37.0 (`feature/0.37.0-model-prepare`, not released; no shader changes): RFC 0025 phase 1, a model
+Coming in 0.37.0 (`release/0.37.0`, not released; no shader changes): RFC 0025 phase 1, a model
 prepared on any thread and made on the device thread, for v2's kaiju picker. `btbh_gpu_model_prepare` and
 `_prepare_memory` read the file (or take its bytes), parse the glTF, unpack the geometry into the renderer's layout and,
 unless textures are ignored, decode the images, into CPU memory only; `btbh_gpu_window_model_create_prepared` makes the
