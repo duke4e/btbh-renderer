@@ -50,8 +50,8 @@ since 0.41.0 also each thread's own (memory counters version 2).
   defragmentation's move), whether it found room in a block or took a new one (lastBindFlags 8), so a device with
   room to spare shows what a fuller one allocates for; defragMoves the resources VULKAN_INTERNAL_DefragmentMemory made
   again (a submit's: SDL marks its fragmented blocks whenever a binding needs a new block, and each later submit moves
-  one block's resources). Frees happen where SDL frees an empty block: a submit's or a wait's cleanup, on the thread
-  that submits or waits. The renderer counts a load call's (and since 0.41.0 each named allocation's) own thread only, so a call on
+  one block's resources). Frees happen where SDL frees an empty block: a submit's cleanup (or the device's
+  destruction), on the thread that submits; a wait's cleanup frees none. The renderer counts a load call's (and since 0.41.0 each named allocation's) own thread only, so a call on
   another thread at the same time no longer counts it too.
 - Drop this patch once SDL has a pipeline cache of its own (libsdl-org/SDL#11629): the renderer's checks and its file
   stay, its hook lookup then reads SDL's API instead.
@@ -77,7 +77,7 @@ index f4da635..8d87905 100644
 +    Uint64 allocatedBytes;      // their sizes
 +    Uint64 allocateNS;          // the time in vkAllocateMemory, failed calls included
 +    Uint64 allocateFailures;
-+    Uint64 frees;               // this thread's vkFreeMemory calls (a submit's or a wait's cleanup frees empty blocks)
++    Uint64 frees;               // this thread's vkFreeMemory calls (a submit's cleanup frees empty blocks)
 +    Uint64 freedBytes;
 +    Uint64 freeNS;
 +    Uint64 lastAllocationBytes; // the last allocation that succeeded: its size

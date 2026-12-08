@@ -604,6 +604,11 @@ static SmokeCamera smoke_camera(uint32_t frame) {
     return look_at(eye, centre, 0.8f, (float)window_width / (float)window_height, NULL);
 }
 
+/* (0.41.0, BTBH_SMOKE_BENCH=inflight-copies) Set: present_frame passes its instances' motions (FSR 3's
+   temporal_instance_motions, none moving), so the scene uploads them and keeps a motion buffer. */
+static bool smoke_motions = false;
+static const float smoke_motion_values[INSTANCE_COUNT * 4u] = {0.0f};
+
 static BTBHGPUResult present_frame(
     SmokeWindow *smoke,
     uint32_t frame,
@@ -612,7 +617,11 @@ static BTBHGPUResult present_frame(
 ) {
     const SmokeCamera camera = smoke_camera(frame);
     const BTBHGPUSceneLighting lighting = smoke_lighting(settings);
-    const BTBHGPUScenePost post = smoke_post(&camera, frame == 0u ? 1u : 0u, settings);
+    BTBHGPUScenePost post = smoke_post(&camera, frame == 0u ? 1u : 0u, settings);
+    if (smoke_motions) {
+        post.temporal_instance_motions = smoke_motion_values;
+        post.temporal_instance_motion_count = INSTANCE_COUNT;
+    }
     float instances[INSTANCE_COUNT][INSTANCE_FLOATS];
     smoke_instances(instances, frame);
     BTBHGPUSceneGeometryBatch batches[ALL_BATCH_COUNT];
@@ -1044,12 +1053,17 @@ static int run_target_bench(const char *mode) {
 
 #if defined(BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES)
 /* (0.41.0) The frames' copies for `in_flight` frames at load (btbh_gpu_window_scene_prewarm_frame_copies): the scene's
-   instances (twice the sequence's, a margin) and bones as its frames upload them. Returns how many resources it
+   instances (twice the sequence's, a margin) and bones as its frames upload them, `flags` its
+   BTBH_GPU_SCENE_FRAME_COPIES_*, the canvas's vertices and the particle shadow setting. Returns how many resources it
    wrote. */
-static uint32_t prewarm_frame_copies(SmokeWindow *smoke, uint32_t in_flight) {
+static uint32_t prewarm_frame_copies(SmokeWindow *smoke, uint32_t in_flight, uint32_t flags, uint32_t canvas_vertices,
+    uint32_t particle_shadow) {
     BTBHGPUSceneFrameCopiesDesc copies;
     memset(&copies, 0, sizeof(copies));
     copies.frames_in_flight = in_flight;
+    copies.flags = flags;
+    copies.canvas_vertex_count = canvas_vertices;
+    copies.particle_shadow = particle_shadow;
     copies.instance_count = 2u * INSTANCE_COUNT;
     copies.bone_count = 64u;
     uint32_t copied = 0u;
@@ -1063,26 +1077,26 @@ static uint32_t prewarm_frame_copies(SmokeWindow *smoke, uint32_t in_flight) {
 #endif
 
 /* BTBH_SMOKE_BENCH=inflight (since 0.41.0): the prewarmed sequence with its frames in flight, as a game's: a frame
-   waits only for the one BTBH_SMOKE_INFLIGHT_FRAMES (1 to 3, default 2: SDL's swapchain default) before it, through a
-   fence submitted after each frame, as a swapchain's acquire would. Each frame's start is marked ("inflight frame N"):
-   with BTBH_GPU_LOG_LOADS=2 the lines between two marks name what the frame made, SDL's copies of what the frames
+   records the scene, then waits for the frame BTBH_SMOKE_INFLIGHT_FRAMES (1 to 3, default 2: SDL's swapchain default)
+   before it, through a fence submitted after each frame, as the canvas's swapchain acquire would, then submits. (Since
+   the 0.41.0 review: the record comes first, as in a game, where the scene records before the canvas acquires. The
+   smoke's submits request no swapchain, so SDL cleans up only in that wait: a frame records while every frame since
+   the one it waits for still holds its copies, as on a GPU-bound device.) Each frame's start is marked ("inflight frame
+   N"): with BTBH_GPU_LOG_LOADS=2 the lines between two marks name what the frame made, SDL's copies of what the frames
    before it still use included. BTBH_SMOKE_FRAME_COPIES=1 makes the frames' copies after the prewarm.
-   =inflight-copies (the test btbh_gpu_scene_frame_copies_smoke) checks it at level 2: with patches/sdl-vk-pipeline-
-   cache.patch's counters, a window without the copies names SDL's copies in its frames after the first (purpose=cycle
-   lines), and a window with them names nothing after its first frame; without the counters it says n/a and checks
-   only that the call succeeds and the frames run. */
-static uint64_t run_inflight_frames(SmokeWindow *smoke, uint32_t in_flight, bool marks) {
+   =inflight-copies (the test btbh_gpu_scene_frame_copies_smoke) checks it at level 2, its frames passing their
+   instances' motions: with patches/sdl-vk-pipeline-cache.patch's counters, SDL's copies are named in the frames after
+   the first (purpose=cycle lines) in a window without the copies, in one with the copies for a frame fewer (what 0.41.0
+   wrote before its review), and in one without the motions' flag when the frames ran FSR 3; a window with them names
+   nothing after its first frame. Without the counters it says n/a and checks only that the call succeeds and the frames
+   run. `upscale_mode` (NULL: not written): the upscaling the first frame ran. */
+static uint64_t run_inflight_frames(SmokeWindow *smoke, uint32_t in_flight, bool marks, uint8_t *upscale_mode) {
     const SmokeSettings settings = {0};
     SDL_GPUFence *fences[3] = { NULL, NULL, NULL };
     SDL_GPUDevice *gpu = smoke->window->device->gpu;
     uint64_t named_after_first = 0u;
     for (uint32_t frame = 0u; frame < FRAME_COUNT; ++frame) {
         SDL_GPUFence **slot = &fences[frame % in_flight];
-        if (*slot != NULL) {
-            assert(SDL_WaitForGPUFences(gpu, true, slot, 1u));
-            SDL_ReleaseGPUFence(gpu, *slot);
-            *slot = NULL;
-        }
         if (marks) {
             printf("inflight frame %u\n", frame);
             (void)fflush(stdout);
@@ -1094,6 +1108,14 @@ static uint64_t run_inflight_frames(SmokeWindow *smoke, uint32_t in_flight, bool
             fprintf(stderr, "frame %u: %s\n", frame, report.message);
         }
         assert(result == BTBH_GPU_OK);
+        if (frame == 0u && upscale_mode != NULL) {
+            *upscale_mode = report.upscale_mode;
+        }
+        if (*slot != NULL) {
+            assert(SDL_WaitForGPUFences(gpu, true, slot, 1u));
+            SDL_ReleaseGPUFence(gpu, *slot);
+            *slot = NULL;
+        }
         BTBHGPUTextureReport copied;
         assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
         SDL_GPUCommandBuffer *marker = SDL_AcquireGPUCommandBuffer(gpu);
@@ -1144,12 +1166,12 @@ static int run_inflight_bench(bool check) {
         print_made("prewarm", &made, milliseconds);
 #if defined(BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES)
         if (SDL_getenv("BTBH_SMOKE_FRAME_COPIES") != NULL) {
-            const uint32_t copied = prewarm_frame_copies(&smoke, in_flight);
+            const uint32_t copied = prewarm_frame_copies(&smoke, in_flight, 0u, 0u, 0u);
             printf("frame copies for %u frames in flight: %u resources\n", (unsigned)in_flight, (unsigned)copied);
         }
 #endif
         assert(SDL_WaitForGPUIdle(smoke.window->device->gpu));
-        (void)run_inflight_frames(&smoke, in_flight, true);
+        (void)run_inflight_frames(&smoke, in_flight, true, NULL);
         close_window(&smoke);
         btbh_gpu_device_destroy(device);
         return 0;
@@ -1160,36 +1182,65 @@ static int run_inflight_bench(bool check) {
     const bool counted = btbh_gpu_memory_thread_counts(&counts);
     printf("SDL's memory counters (patches/sdl-vk-pipeline-cache.patch, version 2): %s\n",
         counted ? "available" : "n/a");
+    smoke_motions = true;
     /* Without the copies: SDL makes them in the frames after the first. */
     SmokeWindow cold = open_window(device, "BTBH frame copies smoke (without)");
     (void)prewarm(&cold, &settings, NULL);
     assert(SDL_WaitForGPUIdle(cold.window->device->gpu));
-    const uint64_t cold_named = run_inflight_frames(&cold, in_flight, false);
-    printf("without the copies: %llu named allocations or copies after the first frame\n",
-        (unsigned long long)cold_named);
+    uint8_t upscale_mode = 0u;
+    const uint64_t cold_named = run_inflight_frames(&cold, in_flight, false, &upscale_mode);
+    printf("without the copies: %llu named allocations or copies after the first frame (upscaling %u)\n",
+        (unsigned long long)cold_named, (unsigned)upscale_mode);
     close_window(&cold);
-    /* With them: none. */
+    /* The copies for a frame fewer, as many as 0.41.0 wrote before its review (frames_in_flight): the frame that
+       records while that many frames still hold theirs makes the last copy itself. */
+    uint64_t fewer_named = 0u;
+    if (in_flight > 1u) {
+        SmokeWindow fewer = open_window(device, "BTBH frame copies smoke (a frame fewer)");
+        (void)prewarm(&fewer, &settings, NULL);
+        (void)prewarm_frame_copies(&fewer, in_flight - 1u, BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS, 0u, 0u);
+        fewer_named = run_inflight_frames(&fewer, in_flight, false, NULL);
+        printf("with the copies for %u frames: %llu named allocations or copies after the first frame\n",
+            (unsigned)(in_flight - 1u), (unsigned long long)fewer_named);
+        close_window(&fewer);
+    }
+    /* Without the motions' flag: the frames make the motion buffer and its copies. */
+    SmokeWindow unflagged = open_window(device, "BTBH frame copies smoke (without the motions)");
+    (void)prewarm(&unflagged, &settings, NULL);
+    const uint32_t unflagged_copied = prewarm_frame_copies(&unflagged, in_flight, 0u, 0u, 0u);
+    const uint64_t unflagged_named = run_inflight_frames(&unflagged, in_flight, false, NULL);
+    printf("with the copies, without the motions' flag: %llu named allocations or copies after the first frame\n",
+        (unsigned long long)unflagged_named);
+    close_window(&unflagged);
+    /* With them: none. (With the canvas's buffers, the particle map and the omni map too, which these frames don't
+       use: one call makes them and their copies, a second makes nothing.) */
     SmokeWindow warm = open_window(device, "BTBH frame copies smoke (with)");
     (void)prewarm(&warm, &settings, NULL);
-    const uint32_t copied = prewarm_frame_copies(&warm, in_flight);
-    printf("frame copies for %u frames in flight: %u resources\n", (unsigned)in_flight, (unsigned)copied);
-    assert(copied > 0u);
+    const uint32_t warm_flags = BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS | BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW;
+    const bool canvas = warm.window->canvas_runtime != NULL;
+    const uint32_t copied = prewarm_frame_copies(&warm, in_flight, warm_flags, 4096u,
+        BTBH_GPU_SCENE_PARTICLE_SHADOW_PARTICLES);
+    printf("frame copies for %u frames in flight: %u resources (%u without the motions, the canvas and the maps; "
+        "canvas %s)\n", (unsigned)in_flight, (unsigned)copied, (unsigned)unflagged_copied, canvas ? "yes" : "no");
+    assert(copied >= unflagged_copied + 1u + (canvas ? 2u : 0u));
     /* A second call takes the copies SDL holds: it writes the same resources and makes nothing (no line names an
        allocation or a copy), and the frames still make none. */
     const uint64_t named_before_second = btbh_gpu_alloc_test_made_lines();
-    assert(prewarm_frame_copies(&warm, in_flight) == copied);
+    assert(prewarm_frame_copies(&warm, in_flight, warm_flags, 4096u, BTBH_GPU_SCENE_PARTICLE_SHADOW_PARTICLES) ==
+        copied);
     const uint64_t second_named = btbh_gpu_alloc_test_made_lines() - named_before_second;
     printf("a second call: %llu named allocations or copies\n", (unsigned long long)second_named);
     if (counted) {
         assert(second_named == 0u);
     }
-    const uint64_t warm_named = run_inflight_frames(&warm, in_flight, false);
+    const uint64_t warm_named = run_inflight_frames(&warm, in_flight, false, NULL);
     printf("with the copies: %llu named allocations or copies after the first frame\n",
         (unsigned long long)warm_named);
-    if (counted && in_flight > 1u) {
-        assert(cold_named > 0u);
-    }
+    smoke_motions = false;
     if (counted) {
+        assert(cold_named > 0u);
+        assert(in_flight == 1u || fewer_named > 0u);
+        assert(upscale_mode != BTBH_GPU_SCENE_UPSCALE_FSR3 || unflagged_named > 0u);
         assert(warm_named == 0u);
     }
     close_window(&warm);
@@ -1665,12 +1716,25 @@ int main(void) {
         copies.frames_in_flight = 4u;
         assert(btbh_gpu_window_scene_prewarm_frame_copies(b.window, &copies, NULL) == BTBH_GPU_INVALID_ARGUMENT);
         copies.frames_in_flight = 2u;
-        copies.reserved[3] = 1u;
+        copies.reserved[0] = 1u;
         assert(btbh_gpu_window_scene_prewarm_frame_copies(b.window, &copies, NULL) == BTBH_GPU_INVALID_ARGUMENT);
-        copies.reserved[3] = 0u;
+        copies.reserved[0] = 0u;
+        copies.flags = 4u;
+        assert(btbh_gpu_window_scene_prewarm_frame_copies(b.window, &copies, NULL) == BTBH_GPU_INVALID_ARGUMENT);
+        copies.flags = 0u;
+        copies.particle_shadow = 8u;
+        assert(btbh_gpu_window_scene_prewarm_frame_copies(b.window, &copies, NULL) == BTBH_GPU_INVALID_ARGUMENT);
+        copies.particle_shadow = 0u;
+        copies.canvas_vertex_count = UINT32_MAX;
+        assert(btbh_gpu_window_scene_prewarm_frame_copies(b.window, &copies, NULL) == BTBH_GPU_INVALID_ARGUMENT);
+        copies.canvas_vertex_count = 0u;
         copies.instance_count = UINT32_MAX;
         assert(btbh_gpu_window_scene_prewarm_frame_copies(b.window, &copies, NULL) == BTBH_GPU_INVALID_ARGUMENT);
-        const uint32_t made = prewarm_frame_copies(&b, 3u);
+        /* (With the motions, the canvas's buffers, the particle map and the omni map, though B's frames use none:
+           what it makes is never read.) */
+        const uint32_t made = prewarm_frame_copies(&b, 3u,
+            BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS | BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW, 4096u,
+            BTBH_GPU_SCENE_PARTICLE_SHADOW_PARTICLES);
         printf("B frame copies for 3 frames in flight: %u resources\n", (unsigned)made);
         assert(made > 0u);
     }

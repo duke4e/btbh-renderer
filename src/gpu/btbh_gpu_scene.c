@@ -11216,17 +11216,9 @@ static bool btbh_gpu_scene_check_transmittance_shader(
    The map is RGBA16F at half the sun map's size each way, or a quarter (BTBH_GPU_SCENE_PARTICLE_SHADOW_QUARTER), made
    anew when that changes. Its pipeline draws the flagged batches with no depth target, the colour blended ADD (one,
    one) and the alpha MIN, culling nothing. False, with the report set, when one can't be made. */
-static bool btbh_gpu_scene_ensure_particle_shadow(
-    BTBHGPUWindow *window,
-    const char *vertex_shader_path,
-    BTBHGPUShaderFormat project_format,
-    bool particle_shadow_active,
-    uint8_t particle_shadow,
-    BTBHGPUSceneReport *report
-) {
-    if (!particle_shadow_active) {
-        return true;
-    }
+/* The map alone, made where missing or of another size (also btbh_gpu_window_scene_prewarm_frame_copies', since the
+   0.41.0 review). False, with SDL's error, when it can't be made. */
+static bool btbh_gpu_scene_ensure_particle_transmittance_texture(BTBHGPUWindow *window, uint8_t particle_shadow) {
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
     SDL_GPUDevice *device = window->device->gpu;
     const uint32_t width = btbh_gpu_particle_shadow_size(runtime->directional_shadow_width, particle_shadow);
@@ -11249,11 +11241,30 @@ static bool btbh_gpu_scene_ensure_particle_shadow(
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
         runtime->particle_transmittance_texture = SDL_CreateGPUTexture(device, &info);
         if (runtime->particle_transmittance_texture == NULL) {
-            btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
             return false;
         }
         runtime->particle_transmittance_width = width;
         runtime->particle_transmittance_height = height;
+    }
+    return true;
+}
+
+static bool btbh_gpu_scene_ensure_particle_shadow(
+    BTBHGPUWindow *window,
+    const char *vertex_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool particle_shadow_active,
+    uint8_t particle_shadow,
+    BTBHGPUSceneReport *report
+) {
+    if (!particle_shadow_active) {
+        return true;
+    }
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    SDL_GPUDevice *device = window->device->gpu;
+    if (!btbh_gpu_scene_ensure_particle_transmittance_texture(window, particle_shadow)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+        return false;
     }
     if (runtime->particle_transmittance_pipeline != NULL) {
         return true;
@@ -28080,41 +28091,58 @@ static bool btbh_gpu_scene_copies_stencil(SDL_GPUTextureFormat format) {
     return format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT || format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
 }
 
-BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
+/* The body of btbh_gpu_window_scene_prewarm_frame_copies, its arguments checked, run under its purpose (every
+   allocation it makes, the upload buffers' included, is named purpose=frame_copies). */
+static BTBHGPUResult btbh_gpu_scene_frame_copies_run(
     BTBHGPUWindow *window,
     const BTBHGPUSceneFrameCopiesDesc *desc,
     uint32_t *copied_resources
 ) {
-    if (copied_resources != NULL) {
-        *copied_resources = 0u;
-    }
-    if (window == NULL || desc == NULL || !window->claimed || window->device == NULL || window->device->gpu == NULL ||
-        window->device->shutdown || window->scene_runtime == NULL || window->pending_command != NULL ||
-        window->pending_scene_ready || desc->frames_in_flight < 1u || desc->frames_in_flight > 3u ||
-        desc->instance_count > UINT32_MAX / (BTBH_GPU_SCENE_INSTANCE_FLOATS * (uint32_t)sizeof(float)) ||
-        desc->bone_count > UINT32_MAX / (16u * (uint32_t)sizeof(float))) {
-        return BTBH_GPU_INVALID_ARGUMENT;
-    }
-    for (uint32_t index = 0u; index < SDL_arraysize(desc->reserved); ++index) {
-        if (desc->reserved[index] != 0u) {
-            return BTBH_GPU_INVALID_ARGUMENT;
-        }
-    }
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
     SDL_GPUDevice *device = window->device->gpu;
-    /* The upload buffers a frame of that many instances and bones needs (the present's own sizing), made now. */
+    /* The upload buffers and the motion buffer a frame of that many instances, bones and motions needs, sized as the
+       present sizes them (instances, bones, motions; the upload queue after them at a multiple of 16), made now. */
     const uint32_t instance_bytes = desc->instance_count * BTBH_GPU_SCENE_INSTANCE_FLOATS * (uint32_t)sizeof(float);
     const uint32_t bone_bytes = desc->bone_count * 16u * (uint32_t)sizeof(float);
-    if (bone_bytes > UINT32_MAX - instance_bytes ||
-        desc->extra_upload_bytes > UINT32_MAX - 15u - instance_bytes - bone_bytes) {
+    const uint32_t motion_bytes = (desc->flags & BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS) != 0u
+        ? desc->instance_count * 4u * (uint32_t)sizeof(float)
+        : 0u;
+    if (bone_bytes > UINT32_MAX - instance_bytes || motion_bytes > UINT32_MAX - instance_bytes - bone_bytes ||
+        desc->extra_upload_bytes > UINT32_MAX - 15u - instance_bytes - bone_bytes - motion_bytes) {
         return BTBH_GPU_INVALID_ARGUMENT;
     }
-    const uint32_t scene_bytes = instance_bytes + bone_bytes;
-    const uint32_t transfer_bytes = desc->extra_upload_bytes > 0u
-        ? ((scene_bytes + 15u) & ~15u) + desc->extra_upload_bytes
+    /* (The upload queue the next frame carries, when it is more than the desc says: that frame would grow the
+       transfer for it.) */
+    const uint32_t queue_bytes = btbh_gpu_upload_queue_size(window);
+    const uint32_t extra_bytes = SDL_max(desc->extra_upload_bytes, queue_bytes);
+    const uint32_t scene_bytes = instance_bytes + bone_bytes + motion_bytes;
+    if (extra_bytes > UINT32_MAX - 15u - scene_bytes) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    const uint32_t transfer_bytes = extra_bytes > 0u
+        ? ((scene_bytes + 15u) & ~15u) + extra_bytes
         : scene_bytes;
-    if (!btbh_gpu_scene_ensure_upload_buffers(window, instance_bytes, bone_bytes, transfer_bytes)) {
+    if (!btbh_gpu_scene_ensure_upload_buffers(window, instance_bytes, bone_bytes, transfer_bytes) ||
+        !btbh_gpu_scene_ensure_motion_buffer(window, motion_bytes)) {
         return BTBH_GPU_DEVICE_FAILURE;
+    }
+    /* The canvas's per-frame buffers (when the window has its canvas). */
+    SDL_GPUBuffer *canvas_vertices = NULL;
+    SDL_GPUTransferBuffer *canvas_transfer = NULL;
+    if (!btbh_gpu_canvas_frame_buffers(window, desc->canvas_vertex_count, &canvas_vertices, &canvas_transfer)) {
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    const bool canvas = canvas_vertices != NULL && canvas_transfer != NULL;
+    /* The maps a frame makes only when it first draws them (a lit particle, an omni light), which may not be the
+       first frame's. (Without the sun's map the frames draw no particle map; an omni map the device can't make the
+       frames go without, as here.) */
+    if ((desc->particle_shadow & BTBH_GPU_SCENE_PARTICLE_SHADOW_READERS) != 0u &&
+        runtime->directional_shadow_textures[0] != NULL &&
+        !btbh_gpu_scene_ensure_particle_transmittance_texture(window, (uint8_t)desc->particle_shadow)) {
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    if ((desc->flags & BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW) != 0u) {
+        (void)btbh_gpu_scene_ensure_omni_shadow_texture(window);
     }
     BTBHGPUSceneCopyTexture textures[9];
     uint32_t texture_count = 0u;
@@ -28173,7 +28201,8 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
             return BTBH_GPU_DEVICE_FAILURE;
         }
     }
-    const uint32_t resources = texture_count + buffer_count + (transfer != NULL ? 1u : 0u);
+    /* (The buffers are written from the transfer buffer: without one, none is.) */
+    const uint32_t resources = texture_count + (transfer != NULL ? buffer_count + 1u : 0u) + (canvas ? 2u : 0u);
     if (resources == 0u) {
         return BTBH_GPU_OK;
     }
@@ -28184,14 +28213,24 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
         }
         return BTBH_GPU_DEVICE_FAILURE;
     }
-    /* Each resource is written with cycle true once a frame in flight, in one command buffer: from the second on, the
-       copy the earlier write holds is in use, so SDL makes (or takes) another, as the frames would.
-       (BTBH_GPU_LOG_LOADS=2 names them purpose=frame_copies.) */
-    const char *purpose = btbh_gpu_alloc_purpose_swap("frame_copies");
+    /* SDL cycles a texture as a pass begins with cycle true, and a cancel or a failed submit doesn't take that back:
+       from here on the retained shadow maps' active copies may hold no shadow, so the next frame draws every map
+       whatever this call returns. */
+    (void)memset(runtime->retained_shadow_ready, 0, sizeof(runtime->retained_shadow_ready));
+    (void)memset(runtime->view_retained_shadow_ready, 0, sizeof(runtime->view_retained_shadow_ready));
+    /* Each of the scene's resources is written with cycle true frames_in_flight + 1 times, in one command buffer: from
+       the second write on, the copy the earlier write holds is in use, so SDL makes (or takes) another, as the frames
+       would. One more than the frames in flight: a frame records the scene (its writes) before the canvas's swapchain
+       acquire waits for the frame frames_in_flight before it, so a GPU-bound frame writes while that many frames still
+       hold theirs. The canvas writes its buffers after that wait (the oldest frame's copy is free again): its
+       frames_in_flight writes. */
+    const uint32_t writes = desc->frames_in_flight + 1u;
     bool recorded = true;
-    for (uint32_t round = 0u; round < desc->frames_in_flight && recorded; ++round) {
+    for (uint32_t round = 0u; round < writes && recorded; ++round) {
+        const bool canvas_round = canvas && round < desc->frames_in_flight;
+        uint8_t *mapped = NULL;
         if (transfer != NULL) {
-            uint8_t *mapped = SDL_MapGPUTransferBuffer(device, transfer, true);
+            mapped = SDL_MapGPUTransferBuffer(device, transfer, true);
             if (mapped == NULL) {
                 recorded = false;
                 break;
@@ -28199,7 +28238,16 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
             SDL_memset(mapped, 0, 16u);
             SDL_UnmapGPUTransferBuffer(device, transfer);
         }
-        if (transfer != NULL || buffer_count > 0u) {
+        if (canvas_round) {
+            mapped = SDL_MapGPUTransferBuffer(device, canvas_transfer, true);
+            if (mapped == NULL) {
+                recorded = false;
+                break;
+            }
+            SDL_memset(mapped, 0, 16u);
+            SDL_UnmapGPUTransferBuffer(device, canvas_transfer);
+        }
+        if (transfer != NULL || canvas_round) {
             SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
             if (copy == NULL) {
                 recorded = false;
@@ -28224,6 +28272,16 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
                 destination.buffer = scratch;
                 destination.size = 16u;
                 SDL_UploadToGPUBuffer(copy, &source, &destination, false);
+            }
+            if (canvas_round) {
+                SDL_GPUTransferBufferLocation canvas_source;
+                SDL_zero(canvas_source);
+                canvas_source.transfer_buffer = canvas_transfer;
+                SDL_GPUBufferRegion destination;
+                SDL_zero(destination);
+                destination.buffer = canvas_vertices;
+                destination.size = 16u;
+                SDL_UploadToGPUBuffer(copy, &canvas_source, &destination, true);
             }
             SDL_EndGPUCopyPass(copy);
         }
@@ -28256,7 +28314,6 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
             SDL_EndGPURenderPass(pass);
         }
     }
-    (void)btbh_gpu_alloc_purpose_swap(purpose);
     if (!recorded) {
         (void)SDL_CancelGPUCommandBuffer(command);
         if (scratch != NULL) {
@@ -28274,9 +28331,6 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
     /* (Waited for, so that SDL takes the copies back now: every one is free for the frames.) */
     const bool waited = SDL_WaitForGPUFences(device, true, &fence, 1u);
     SDL_ReleaseGPUFence(device, fence);
-    /* The maps it cleared hold no shadow a later frame may keep: the next frame draws every map. */
-    (void)memset(runtime->retained_shadow_ready, 0, sizeof(runtime->retained_shadow_ready));
-    (void)memset(runtime->view_retained_shadow_ready, 0, sizeof(runtime->view_retained_shadow_ready));
     if (!waited) {
         return BTBH_GPU_DEVICE_FAILURE;
     }
@@ -28284,4 +28338,35 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
         *copied_resources = resources;
     }
     return BTBH_GPU_OK;
+}
+
+BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneFrameCopiesDesc *desc,
+    uint32_t *copied_resources
+) {
+    if (copied_resources != NULL) {
+        *copied_resources = 0u;
+    }
+    if (window == NULL || desc == NULL || !window->claimed || window->device == NULL || window->device->gpu == NULL ||
+        window->device->shutdown || window->scene_runtime == NULL || window->pending_command != NULL ||
+        window->pending_scene_ready || desc->frames_in_flight < 1u || desc->frames_in_flight > 3u ||
+        (desc->flags & ~(uint32_t)(BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS |
+            BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW)) != 0u ||
+        desc->canvas_vertex_count > UINT32_MAX / (uint32_t)sizeof(BTBHGPUCanvasVertex) ||
+        desc->particle_shadow > 0xffu || !btbh_gpu_particle_shadow_setting_valid((uint8_t)desc->particle_shadow) ||
+        desc->instance_count > UINT32_MAX / (BTBH_GPU_SCENE_INSTANCE_FLOATS * (uint32_t)sizeof(float)) ||
+        desc->bone_count > UINT32_MAX / (16u * (uint32_t)sizeof(float))) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    for (uint32_t index = 0u; index < SDL_arraysize(desc->reserved); ++index) {
+        if (desc->reserved[index] != 0u) {
+            return BTBH_GPU_INVALID_ARGUMENT;
+        }
+    }
+    /* (BTBH_GPU_LOG_LOADS=2 names what it makes purpose=frame_copies, the upload buffers and the scratch included.) */
+    const char *purpose = btbh_gpu_alloc_purpose_swap("frame_copies");
+    const BTBHGPUResult result = btbh_gpu_scene_frame_copies_run(window, desc, copied_resources);
+    (void)btbh_gpu_alloc_purpose_swap(purpose);
+    return result;
 }

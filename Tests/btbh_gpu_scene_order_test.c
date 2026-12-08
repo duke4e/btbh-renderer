@@ -415,8 +415,12 @@ _Static_assert(BTBH_GPU_STAGING_RESERVE_MAX_BYTES == 536870912ull && BTBH_GPU_ST
 _Static_assert(sizeof(BTBHGPUStagingStats) == 96u && offsetof(BTBHGPUStagingStats, pooled_bytes) == 8u &&
     offsetof(BTBHGPUStagingStats, chunks_dropped) == 56u && offsetof(BTBHGPUStagingStats, reserved) == 64u,
     "the staging stats' layout");
-_Static_assert(sizeof(BTBHGPUSceneFrameCopiesDesc) == 32u && offsetof(BTBHGPUSceneFrameCopiesDesc, reserved) == 16u,
-    "the frame copies' desc's layout");
+_Static_assert(sizeof(BTBHGPUSceneFrameCopiesDesc) == 32u && offsetof(BTBHGPUSceneFrameCopiesDesc, flags) == 16u &&
+    offsetof(BTBHGPUSceneFrameCopiesDesc, canvas_vertex_count) == 20u &&
+    offsetof(BTBHGPUSceneFrameCopiesDesc, particle_shadow) == 24u &&
+    offsetof(BTBHGPUSceneFrameCopiesDesc, reserved) == 28u &&
+    BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS == 1u && BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW == 2u,
+    "the frame copies' desc's layout (flags, canvas_vertex_count and particle_shadow in what was reserved[0] to [2])");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.31.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&

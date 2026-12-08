@@ -470,8 +470,9 @@ byte for byte): the load-screen reserves, for v2's first frames after a load, wh
 its Xiaomi (frame 0 two font atlases, frame 1 a 64 MiB block, frames 2-3 a 32 MiB transfer buffer each). Frames 1-3's
 allocations are SDL's copies of the scene's per-frame resources (the depth target, the shadow maps, the upload transfer
 buffer, the instance and bone buffers), made because each frame writes them with cycle while the one before still
-runs: `btbh_gpu_window_scene_prewarm_frame_copies` makes them on the load screen, after the prewarm
-(`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`). `btbh_gpu_window_staging_reserve` makes the upload staging pool's chunks
+runs: `btbh_gpu_window_scene_prewarm_frame_copies` makes them on the load screen, after the prewarm, in one call
+(`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`; `frames_in_flight` is the host's SDL setting, the scene's resources get one
+copy more; since the review also the motions, the canvas's vertex and transfer buffers, the particle and omni maps). `btbh_gpu_window_staging_reserve` makes the upload staging pool's chunks
 at load and keeps them outside the budget, `btbh_gpu_window_staging_stats` says when the pool grew
 (`BTBH_GPU_HAS_STAGING_RESERVE`). `BTBH_GPU_LOG_LOADS=2` names every allocation outside a load call (`BTBH_GPU_ALLOC`
 lines: whose, what for, SDL's size class) and the rest at each frame's start (`BTBH_GPU_ALLOC_FRAME`); with the carried
