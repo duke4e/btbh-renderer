@@ -7,7 +7,9 @@
   the targets cost ("What the targets cost on the phone"). The coordinator's brief asked the implementer to decide the
   open questions and record them here ("Decisions"). An independent review of `572ea1bd9` found no blockers, one
   important finding (older scene shaders under a 0.36.0 core) and seven nits, all taken: decisions 25 to 28. Its delta
-  review of `52d6edde8` found two nits, both taken in decision 25 (the cache's scope, a marker path too long).
+  review of `52d6edde8` found two nits, both taken in decision 25 (the cache's scope, a marker path too long). v2's
+  gate A found 13 pixels of a contact HBAO night frame a level apart from the frame with every target: the compiler
+  fused the other product of a sum there (decisions 29 to 31).
 - **Requested by:** Be The Bullet Hell v2, through the coordinator (2026-12-07). Its phone (Xiaomi 12X, Adreno 650,
   Qualcomm's driver 512.502) can play only the lean tier (RFC 0022). v2 agreed to a lean-based mid tier and chose what
   phone Medium must add over Low, in this order: (1) the street lamps and point lights at night, (2) the kaiju's spot
@@ -59,8 +61,9 @@
 - **Phase 2, the targets the frame reads (automatic, both tiers):** the opaque pass writes the colour alone without a
   reader (as before); with the HBAO's contact mode alone (v2's High) the colour, ambient and normal (3 targets); with
   the HBAO's mode 1 or the SSAO alone those and the specular ambient (4); with the reflections, the cascades or FSR 3
-  all five or six, as before. The pixels are the same to the byte. Phase 1b's file takes the same sets, so the kaiju's
-  frame with the contact HBAO writes three targets. `BTBH_GPU_SCENE_READ_TARGETS=0` writes them all for A/B.
+  all five or six, as before. The pixels are the same to the byte on this PC, but in one rare case (decision 30).
+  Phase 1b's file takes the same sets, so the kaiju's frame with the contact HBAO writes three targets.
+  `BTBH_GPU_SCENE_READ_TARGETS=0` writes them all for A/B.
 - **Files:** the lamp twins of `_lean`, `_lean_spot` and `_lean_unshadowed`, `_lean_spot_targets` and its lamp twin,
   each with its `_fade` twin: ten new shaders (154 to 164). Phase 2 adds no file.
 - **Debug switches:** `BTBH_GPU_SCENE_LEAN_LAMPS`, `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS` and
@@ -288,7 +291,9 @@ Decisions"), phase 2's with the coordinator's measurements. v2 may overrule any 
 18. **Exact, not close.** A target the frame leaves out is one no pass of it reads, so the pixels can't change; the
     contact mode's ambient carries exactly the emission's rgb, and a pixel no opaque draw covers holds the clears'
     rgb, 0 in both targets. The smoke checks it to the byte with the left-out targets poisoned
-    (`btbh_gpu_window_scene_set_target_poison`, internal), in both tiers and both shadows, every reader's set.
+    (`btbh_gpu_window_scene_set_target_poison`, internal), in both tiers and both shadows, every reader's set. No pass
+    reads a left-out target, but the compiler sees the pipeline's targets: v2's gate A found a sum it rounds
+    otherwise when a target is left out (decisions 29-30).
 19. **`BTBH_GPU_SCENE_READ_TARGETS=0`** writes all the targets as 0.35.0 did, for A/B on the phone; "1", unset or
     another value, the frame's set. Read with SDL_getenv by each present, render into a target and prewarm, trailing
     spaces, tabs, CRs and LFs ignored, as the other switches.
@@ -375,6 +380,61 @@ Decisions"), phase 2's with the coordinator's measurements. v2 may overrule any 
     pipelines. The header says it beside the per-pixel table, `ssr_intensity` and `ssao_contact`: a host that changes
     one at run time, an intensity faded to 0 included, prewarms the new post. v2 prewarms again on a gfx or reflections
     change (`game/present.rs` 148), and its moods' SSR values are all above 0.
+
+### v2's gate A (`phone_high_night`)
+
+v2's gate A on this PC (its adoption branch n147 at `5c48b78a0`, pinning `020969b67`): 26 of 27 scenes 0 px against
+the base. `phone_high_night` (the lean High at night: `_lean`, the contact HBAO) had 13 pixels one level of green
+lower on a dark wall, and 0 with `BTBH_GPU_SCENE_READ_TARGETS=0`.
+
+29. **The compiler's rounding, not a reader.**
+    - **No pass reads a left-out target.** Poisoned, they change no frame. The 13 pixels are the contact set's own
+      opaque pass rounding the ambient light otherwise.
+    - **The sum.** `shade_fragment`'s `lighting = ambient_diffuse_lighting + ambient_specular_lighting` adds two
+      products, `irradiance * ambient_diffuse` and the SH reflection's `radiance * single_scattering`. NVIDIA's
+      compiler fuses one of them into the add: the one with fewer other uses, the first on a tie. In the colour, all
+      and AO sets that is the diffuse one. In the contact set it is the specular one, whose other use, target 3, the
+      pipeline leaves out.
+    - **Why the smoke missed it.** It shows only with the SH ambient (`ibl_enabled`): without it `radiance` is 0, and
+      both roundings give the same bytes. The 84 frames had it off.
+    - **The fix.** `radiance * single_scattering` is one multiply that a compiler may not fuse (SPIR-V NoContraction,
+      `btbh_unfused_product`). Every set then fuses the diffuse product, as the colour, all and AO sets always did: the
+      contact set's frames are theirs, and theirs are 0.35.0's. v2's `phone_high_night` (its gate A build, these
+      shaders): the contact set against `BTBH_GPU_SCENE_READ_TARGETS=0` 0 px, against gate A's base capture 0 px; v2's
+      32 scenes, the shaders before against after: 13 px in `phone_high_night` alone.
+    - **DXC's `precise` reaches back.** It also marks the arithmetic of its operands, back through in-parameters: a
+      plain `precise` (on the sum, or on the product through an in-parameter helper) marked 10 and 17 operations, far
+      more of the file's arithmetic than the one product. The helper passes each operand through a function's
+      out-parameter (`btbh_pass`), where the marking stops: one decoration, the functions' instructions as before.
+      In MSL, SPIRV-Cross writes the product as `spvFMul`, `fma(a, b, 0)` in an `[[clang::optnone]]` function.
+    - **Where.** The files whose sum takes the products as they are: `_unshadowed`, `_cover_unshadowed`, `_lean`,
+      `_lean_unshadowed`, the lamp twins of the last two, and the six files' `_fade` twins (12). The cascades' files
+      never draw the contact set, so they keep their bytes.
+    - **Not taken: NoContraction on the add.** It rounds both products in every set, on any compiler, but it moved the
+      colour, all and AO sets off 0.35.0's frames (v2's identity: 1 to 7 px in about 12 scenes).
+30. **The keep files are left as they are (Known).** The full tier's files with the sun's or the spot's shadow
+    (`production_model`, `_2d_shadows`, `_cover`, `_cover_2d_shadows`) and `_lean_spot_targets` multiply both terms by
+    `spot_occluder_ambient_keep` before the sum. Unfusing either product there moved the all set's frames under the
+    kaiju's share off 0.35.0's. Where the keep is exactly 1 (no share, or outside the occluder's shadow) every set
+    agrees to the byte. Below 1, the contact set's frames are a unit in the last place of the half-float colour apart
+    in a few texels: 56 texels in the smoke's 12 such frames of 1280 x 720, seldom a level after the tone map. On the
+    phone that is the kaiju's frame under its ambient share with the contact HBAO.
+31. **The check, and this PC's own noise.**
+    - **What it draws.** The mid tier smoke draws 384 frames with the SH reflection: target_scene with `ibl_enabled`
+      and a night sky's nine coefficients, a metal slab, a dark glossy wall and a metal cube. That is the three tiers,
+      four lights (the sun's shadow, none, the kaiju's share with its ambient share at 0 and at 0.5), four frame kinds
+      and four views, at 1280 x 720. It compares the half-float scene colour before the tone map, the set's frame
+      against the frame with every target.
+    - **Before and after the fix.** Before it, 699 texels were apart in the 20 contact frames of `_lean`,
+      `_lean_unshadowed` and `_unshadowed`, up to 2 units. After it, 0, but decision 30's 24 frames.
+    - **The driver's noise.** This PC's driver now and then draws a pipeline's frame again a unit in the last place
+      apart, in a few texels, for a second or so, with nothing made and no call changed (0.14.2's Known, and the
+      CHANGELOG's). Looping the same frames, it came under three of the four lights, in the plain lean files and their
+      twins, with phase 2's sets and with every target. So a pair that differs is drawn again, up to 16 times 200 ms
+      apart, and counts only when every try differs. The fused product differed on every try.
+    - **One transfer buffer.** The read-backs share one transfer buffer. With one made and released for each, the
+      process grew by its 7 MB a read-back: SDL's Vulkan backend frees released resources at a submit that takes a
+      swapchain image, and these presents take none.
 
 ## Design
 
@@ -526,6 +586,22 @@ frame without CONTACT takes the branch's other side everywhere. The files it cha
 their eight `_fade` twins (16 of 154; SPIR-V and MSL). The cascades' files, `_lean_spot`, the fast unlit files (which
 draw only transparent batches) and every other shader keep their bytes.
 
+Since v2's gate A (decision 29), `evaluate_ambient_multiscattering` ends with the SH reflection's product unfused in
+the files without the spot occluder's keep and the cascades' outputs:
+
+```hlsl
+#if BTBH_RC_MATERIAL_OUTPUT || (BTBH_DIRECTIONAL_SHADOWS && (!BTBH_LEAN || BTBH_LEAN_SPOT_ONLY))
+    ambient_specular_lighting = radiance * single_scattering;
+#else
+    ambient_specular_lighting = btbh_unfused_product(radiance, single_scattering);
+#endif
+```
+
+`btbh_unfused_product` passes `a` and `b` through `btbh_pass` (an out-parameter copy) and returns
+`precise float3 product = x * y`: in SPIR-V one NoContraction on that OpFMul. It changes 8 of the 16 files above
+(`_unshadowed`, `_cover_unshadowed`, `_lean`, `_lean_unshadowed`, their `_fade` twins) and the four lamp twins of
+`_lean` and `_lean_unshadowed`.
+
 #### The smoke's hooks (internal)
 
 - `btbh_gpu_window_scene_opaque_target_count`: the colour targets the window's last opaque pass drew into (1, 3, 4, 5
@@ -544,10 +620,12 @@ uniform in both. This PC can't run Metal; the Mac's gate checks them.
 - **Every frame without the bit draws as 0.35.0 to the byte, but phase 1b's.** That frame (lean, the sun's shadow
   off, the spot's share on, more than one colour target) now draws the kaiju's shadow; with
   `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS=0` it draws as 0.35.0 to the byte.
-- **Phase 2 draws every frame to the byte** (decision 18), with or without `BTBH_GPU_SCENE_READ_TARGETS=0`.
-- **138 of the 154 existing shaders' SPIR-V and MSL are 0.35.0's to the byte.** The 16 others take phase 2's branch
-  (above). Phase 1's code is under `BTBH_LEAN_LAMPS` and `BTBH_LEAN_COLOR_ONLY`, which the existing files don't set
-  (`BTBH_LEAN_COLOR_ONLY` defaults to `BTBH_LEAN_SPOT_ONLY`, so `_lean_spot` preprocesses as before).
+- **Phase 2 draws every frame to the byte on this PC** (decisions 18 and 29), with or without
+  `BTBH_GPU_SCENE_READ_TARGETS=0`, but the contact set's frames under the spot occluder's keep below 1 (decision 30).
+- **138 of the 154 existing shaders' SPIR-V and MSL are 0.35.0's to the byte.** The 16 others take phase 2's branch,
+  and 8 of them the unfused product (above). Phase 1's code is under `BTBH_LEAN_LAMPS` and `BTBH_LEAN_COLOR_ONLY`,
+  which the existing files don't set (`BTBH_LEAN_COLOR_ONLY` defaults to `BTBH_LEAN_SPOT_ONLY`, so `_lean_spot`
+  preprocesses as before).
 - **Checked** as the 0.35.0 report did: a base build of `a12d287d7` against this branch with the bit unset, 0 px across
   the scene smokes (plain, shared, no runs, verify), the views (plain, verify), the lean, lean look, height fade, TAAU,
   FX card, cover, prepass, half-resolution SSR, PCF, soft fade and distortion smokes; in three arms: phase 1b's switch
@@ -613,6 +691,12 @@ uniform in both. This PC can't run Metal; the Mac's gate checks them.
   - a glass cube in every target-set scene (the transparent pass over the opaque targets);
   - the contact HBAO and mode 1 in a present and in a present of two views;
   - the reflections at half resolution, alone and with the contact HBAO (every target).
+- **v2's gate A, the SH reflection** (decisions 29-31): the three tiers, four lights (the sun's shadow, none, the
+  kaiju's share with its ambient share at 0 and at 0.5), no AO, the contact HBAO, its mode 1 and the SSAO, four views
+  each, with `ibl_enabled` and a night sky over a metal slab, a dark glossy wall and a metal cube, at 1280 x 720: the
+  set's half-float scene colour against the frame with every target, to the byte but decision 30's frames (at most 2
+  units in the last place, in fewer than one texel in ten thousand). A pair apart is drawn again, up to 16 times.
+  With `BTBH_MID_TIER_SMOKE_DUMP=<dir>` each frame's colour is written there, for comparing builds.
 - **Review 1, older scene shaders** (decisions 25-26):
   - **The folder:** a copy of the folder without `production_model_lean_spot_targets.frag`, or
     `BTBH_MID_TIER_STALE_SHADERS=<dir>`.
@@ -703,6 +787,10 @@ Renamed from the draft's M1-M6, so that M1-M3 are the measurements above.
     1 by a present and by two views, the reflections at half resolution with and without the contact HBAO; the scene
     holds a glass cube). The contact HBAO 2,466 texels from the frame without AO (2,580 before the glass cube). The
     target sets' prewarms 153 objects, then 0 made by presents, views and renders.
+  - **v2's gate A, the SH reflection (decisions 29-31):** 384 frames of 1280 x 720, 0 texels apart where they should
+    be the same bytes; decision 30's 24 frames 56 texels apart, at most 1 unit in the last place. Before the fix
+    (0.36.0's `e0e40e1b9` shaders): 699 texels apart in 20 contact frames, up to 2 units. In 9 runs 0 to 2 pairs a run
+    were the same bytes only on a second try (decision 31), and none took more.
   - **Older scene shaders (Review 1):** a copy of the shaders without `production_model_lean_spot_targets.frag`: 36
     frames as 0.35.0's targets and fall, each to the byte against the frame with every target (the contact HBAO and
     its debug view write all five), the line said once; the prewarms 130 objects, then 0 made. The same run with
@@ -745,16 +833,18 @@ SPIR-V instructions (the functions' bodies; texture ops are sample instructions 
 | `_lean_spot_targets` | 2,576 | 2,103 | 18 | new |
 | `_lean_spot_lamps` | 2,709 | 2,266 | 22 | new |
 | `_lean_spot_targets_lamps` | 2,994 | 2,516 | 22 | new |
-| `_lean` | 2,870 | 2,406 | 32 | 2,397 |
-| `_lean_lamps` | 3,288 | 2,819 | 36 | new |
-| `_lean_unshadowed` | 2,174 | 1,750 | 14 | 1,741 |
-| `_lean_unshadowed_lamps` | 2,592 | 2,163 | 18 | new |
-| `_unshadowed` | 9,658 | 9,003 | 24 | 8,992 |
+| `_lean` | 2,871 | 2,406 | 32 | 2,397 |
+| `_lean_lamps` | 3,289 | 2,819 | 36 | new |
+| `_lean_unshadowed` | 2,175 | 1,750 | 14 | 1,741 |
+| `_lean_unshadowed_lamps` | 2,593 | 2,163 | 18 | new |
+| `_unshadowed` | 9,659 | 9,003 | 24 | 8,992 |
 | `_2d_shadows` | 14,996 | 13,987 | 230 | 13,976 |
 
 The lamp twins add about 413 instructions in functions (the two loops, the BRDF, the easing, the lens's glow) and
 four texture ops: the unlit relief's albedo taps (decision 7), behind their uniform condition. `_lean_spot_targets`
-adds 250 over `_lean_spot` (the five outputs and phase 2's branch). Phase 2's branch adds 9 (lean) to 11 (full).
+adds 250 over `_lean_spot` (the five outputs and phase 2's branch). Phase 2's branch adds 9 (lean) to 11 (full). The
+unfused product (decision 29) adds one decoration, outside the functions, to `_lean`, `_lean_unshadowed`, their lamp
+twins and `_unshadowed` (and `_cover_unshadowed`, the `_fade` twins).
 
 The frame bench (`btbh_gpu_frame_bench`, the Deck preset: 2,001 draws, 2.2 million triangles at 960 x 600, FSR 1,
 HBAO, FXAA), 30 rounds interleaved, under the perf lock; main_ms, the paired median against each run's first arm:

@@ -2124,6 +2124,25 @@ float specular_occlusion(
     );
 }
 
+// A value through an out parameter, unchanged (btbh_unfused_product).
+void btbh_pass(float3 value, out float3 copy)
+{
+    copy = value;
+}
+
+// RFC 0032 phase 2 (0.36.0): a x b, never fused into a multiply-add: SPIR-V NoContraction on this multiply alone. DXC's
+// `precise` marks the arithmetic of a precise value's operands too, back to where they come out of a function's out
+// parameter; btbh_pass is that, so the file's instructions are otherwise as before (its one NoContraction).
+float3 btbh_unfused_product(float3 a, float3 b)
+{
+    float3 x;
+    float3 y;
+    btbh_pass(a, x);
+    btbh_pass(b, y);
+    precise float3 product = x * y;
+    return product;
+}
+
 void evaluate_ambient_multiscattering(
     float3 irradiance,
     float3 radiance,
@@ -2162,8 +2181,22 @@ void evaluate_ambient_multiscattering(
             (1.0f - single_scattering);
     ambient_diffuse_lighting =
         irradiance * ambient_diffuse;
+    // RFC 0032 phase 2 (0.36.0; Be The Bullet Hell v2's phone_high_night, 13 pixels a level apart). Where this term
+    // goes straight into the ambient light's sum (shade_fragment's `lighting`: the files without the spot occluder's
+    // ambient keep), this PC's driver (NVIDIA) fuses one of the sum's two products into a multiply-add: the diffuse
+    // one in the colour, all and AO target sets, this one in the contact set, whose pipeline has no ambient_specular
+    // target. Unfused, the contact set draws as the others, to the byte, and they draw as before (the mid tier
+    // smoke's frames with the SH reflection). The files with the keep (the sun's or the spot's shadow in the full
+    // tier, the spot's lean files) multiply both terms by it first and stay as they were: marking either product
+    // there moves the all set's frames too, so their contact frames keep their own rounding where the keep is below
+    // 1 (the CHANGELOG's Known line). The cascades' files never draw the contact set.
+#if BTBH_RC_MATERIAL_OUTPUT || (BTBH_DIRECTIONAL_SHADOWS && (!BTBH_LEAN || BTBH_LEAN_SPOT_ONLY))
     ambient_specular_lighting =
         radiance * single_scattering;
+#else
+    ambient_specular_lighting =
+        btbh_unfused_product(radiance, single_scattering);
+#endif
 }
 
 // How the surface takes part in the horizon-based ambient occlusion (BTBHGPUSceneSSAOMode, unlit_enabled bits
