@@ -502,8 +502,28 @@ A mipped 1024² RGBA8 sRGB private texture: create 0.007 / 0.036 ms, free 0.002 
 
 **So on Metal, creating a buffer or a texture is nearly free, and the cost comes at the first touch** (the first write,
 the first blit). Phase 1 changes little there: a reused range or a recycled map skips a first touch of new memory, not a
-costly create. The arena's reuse and 1c are for Vulkan, where the create is the allocation. The iPhone's half of
-question 11 is open.
+costly create. The arena's reuse and 1c are for Vulkan, where the create is the allocation. The iPhone's half follows.
+
+**Question 11, the iPhone's half** (an iPhone Air, A19 Pro, iOS 27.2.1, thermal state 0; medians of 3 runs of 30, ms):
+
+| What | Median | Max |
+| --- | --- | --- |
+| Shared buffer create, 16 / 32 / 64 MiB | 0.006-0.007 / 0.003-0.004 / 0.007-0.008 | 0.042 (64 MiB) |
+| Shared buffer free | 0.000 | 0.002 |
+| First write of a fresh shared buffer (page faults), 16 / 32 / 64 MiB | 1.8-1.9 / 3.0-3.1 / 4.6-5.6 | 6.3 (64 MiB) |
+| Private buffer create / free | 0.001-0.006 / 0.001-0.003 | 0.012 / 0.017 |
+| A mipped 1024² RGBA8 sRGB private texture: create / free | 0.005-0.021 / 0.001-0.005 | |
+| The same: level-0 upload and mips, waited | 1.06-1.56 | 8.4 once (the first run), 3.1-3.7 in the others |
+
+- **Creating and freeing are nearly free on the calling thread;** the driver releases memory off it. The cost is the
+  first CPU write into fresh shared memory, about 87 µs a MiB.
+- **An autorelease pool is needed around Metal work on a thread without one.** The Mac's first test app looped on a GCD
+  thread without a pool: nothing it freed was released, about 3.4 GB of touched shared memory built up, and jetsam
+  killed it (signal 9) about 180 times. The numbers above come from runs with a pool around every create and upload,
+  as v2 has. SDL's Metal backend wraps its creates, uploads and mip generation in `@autoreleasepool` itself.
+- **Against the Xiaomi (question 10):** there an allocation costs about 70 µs a MiB at the create and a host-visible
+  free as much again; on the iPhone only the first write costs. So on Metal the arena's reuse and the recycled maps save
+  first touches, not creates, as on the Mac.
 
 **Question 10, the Adreno's memory** (the Xiaomi 12X, driver 512.502.0, Vulkan 1.1.128; an NDK binary from `adb
 shell` with no game running, 34 °C, 30 rounds a size, the size order alternating; `maxMemoryAllocationCount` 4096,
