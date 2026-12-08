@@ -12,7 +12,7 @@ this current; a game's session asks (an issue) when something here changes. Rule
 | Consumes through | git submodule `City Generator (r3d)/Vendor/BTBHRenderer`, SwiftPM `.package(path:)`; products `BTBHRenderer`, `BTBHRendererGPU` | `crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from `BTBH_RENDERER_DIR` (default `../btbh-renderer`), bindgen over `btbh_gpu.h` | git submodule `external/btbh-renderer`; its CMake globs `src/gpu/*.c` into a static `btbh_gpu` | `v2/crates/btbh-gpu-sys/build.rs` compiles `src/gpu/*.c` from the checkout `v2/renderer.pin` names (`BTBH_RENDERER_DIR` overrides it), bindgen over `btbh_gpu.h` |
 | Native deps | renderer's CMake (`build-gpu-game.ps1/.sh`, `build-gpu-game-linux.sh`): SDL3 static, Assimp, shadercross | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/build_prebuilt.ps1`) | system SDL3, Assimp, zlib | `BTBH_RENDERER_PREBUILT` (SDL3-static, Assimp DLL; `tools/stage_prebuilt.py`) |
 | Shaders | renderer's CMake → SPIR-V / metallib staged into `GPUShaders/` | `tools/build_shaders.py` (shadercross → SPIR-V in `assets-cache/shaders`), list read from the renderer's `CMakeLists.txt` | its CMake: shadercross → SPIR-V → MSL → `xcrun metal` metallib, list read from the renderer's `CMakeLists.txt` | `v2/tools/build_shaders.py` |
-| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.21.1` (tag `v0.21.1`; CHIMERA `408ae725`, 2026-11-29) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.28.0` (tag `v0.28.0`; BTBH `8e57f381c`, 2026-12-05) |
+| Pinned version | submodule at tag `v0.5.1` (BTBH `ca6744ac`, 2026-11-12) | `renderer.pin` → `../btbh-renderer-v0.29.0` (tag `v0.29.0`; CHIMERA `4370c712`, 2026-12-07) | submodule at tag `v0.2.1` (Tyrian3D `60c1b596`, 2026-11-11) | `v2/renderer.pin` → `../../btbh-renderer-v0.28.0` (tag `v0.28.0`; BTBH `8e57f381c`, 2026-12-05) |
 
 ## Features used
 
@@ -54,13 +54,22 @@ v0.19.1 (from v0.14.2), lit volumes (RFC 0019), on by default: height fog for th
 of canal mist, at LOW on its Low and Medium presets, MEDIUM on High and HIGH on Ultra. Since 0.21.1, its fog of war is a
 volumes field by default (`CHIMERA_VOLUMES=air` keeps the old sheet, `0` none), with
 `BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES` on its see-through ground layers, creep, shore foam, the abyss veil, marks,
-light pools, steam and resource glows (+0.01 to +0.04 ms of GPU at High); its water is opaque. It warps the field per
-ground height on the CPU to put the sight edge right on raised levels; the heightfield anchor coming in 0.29.0 (RFC 0019
-phase 2, `btbh_gpu_window_scene_set_volume_anchor` and `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT`) replaces that: the
-field is read where each view ray meets a heightfield made from its fog sheet (the CHANGELOG's `### 0.29.0: a
-heightfield anchor` ADOPT block). Still unflagged: its Optical Fluid refraction (refraction refuses the flag) and the
-waterfall spray (before the volumes the height fog swallows it, so it dims the spray itself). HDR output and distortion
-are off.
+light pools, steam and resource glows (+0.01 to +0.04 ms of GPU at High); its water is opaque. Since 0.29.0 (straight
+from 0.21.1, `4370c712`; its 1,592 tests and lockstep 3 of 3 passed; SDL 3.4.22 prebuilt, 130 shaders) its fog of war is
+anchored to the ground (RFC 0019 phase 2, the CHANGELOG's 0.29.0 `### A heightfield anchor` ADOPT block): one
+heightfield a map, made in `Fog::new`; `btbh_gpu_window_scene_set_volume_anchor` set in `volumes.rs` when the field is
+made and cleared with NULL when the map goes; `BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_LIFT` on dusk and deep dusk, at
+`anchor_height` 0. The field is read where each view ray meets the heightfield, so a camera move writes nothing: its fog
+writes fell from 101.6 to 31.6 ms over 1,350 sandbox frames (1,351 to 933 ms in Low Tide Requiem), and the GPU volume
+pass costs what the warp did (0.226 ms against 0.223 ms, 3070 Ti, High, 1080p). Its old CPU warp per ground height stays
+as the fallback (`CHIMERA_FOG_ANCHOR=0`, or a renderer without `BTBH_GPU_SCENE_HAS_VOLUME_ANCHOR`). The sight edge moved
+a median 0 px; p95 0.076 m on level 2 at its normal zoom, 0.105 m on a flat map and 0.28 m at strategic zoom (about the
+warp's own accuracy there). What looks different: the dusk edge is crisper (the field is sampled once, not twice); a
+tall rock right on the sight edge is darker at strategic zoom, since it takes the fog of its own place; on a moving edge
+the dusk behind a walking unit is a little darker, partly from its 10 Hz writes. Not measured: the first frame with the
+anchored field (no prewarm), night, and its Low, Medium and Ultra presets. Still unflagged: its Optical Fluid refraction
+(refraction refuses the flag) and the waterfall spray (before the volumes the height fog swallows it, so it dims the
+spray itself). HDR output and distortion are off.
 
 **Be The Bullet Hell v2** (`v2/crates/v2-platform/src/gpu.rs`, bindgen; it took over CHIMERA's sys crate):
 instanced model batches with vertex colours, one albedo/normal/ORM set per batch (kit detail maps since BTBH
@@ -317,16 +326,17 @@ glTF keeps its pixels and static glTF is lit from the right side. The soft sun s
 light and clamps at 87 degrees, not 73 (the lab's stripes on a grazing side; walls grazing the sun change a little in
 High). v2's sun matrix stays as it is, pinned by a test: its single-sided draws cast from their faces turned from the
 sun. CHIMERA (everything `CULL_NONE`): its skinned units keep their pixels, a static glTF part is lit from its outside
-now.
+now, and steep faces take the soft shadow; it saw all three on its move to 0.29.0.
 
-Coming in 0.29.0 (`release/0.29.0`, not released; nothing for v2 to change): the heightfield anchor for CHIMERA's fog of
-war (v2 uses no volume fields); a stencil with a mask other than 0xff refused (v2 draws with 0xff); the cost log's pass
-lines print `n/a` where a step came back under the floor instead of a negative time (`BTBH_GPU_COST_PASSES` only: the
-`split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither: phase 0 culled nothing at v2's
-cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).
+In 0.29.0 (`v0.29.0`, 2026-12-07; shaders 130, the three anchor files new, the other 127 byte for byte 0.28.0's; nothing
+for v2 to change, and v2 goes from 0.28.0 to 0.30.0, which holds it): the heightfield anchor for CHIMERA's fog of war
+(CHIMERA adopted it in `4370c712`; v2 uses no volume fields); a stencil with a mask other than 0xff refused (v2 draws
+with 0xff); the cost log's pass lines print `n/a` where a step came back under the floor instead of a negative time
+(`BTBH_GPU_COST_PASSES` only: the `split=1` lines v2's `gpu_cost.py` reads are unchanged); RFC 0024 closed (neither:
+phase 0 culled nothing at v2's cameras; v2 tests its (chunk, mesh) boxes against the frustum itself).
 
-Coming in 0.30.0 (`release/0.30.0`, not released; no shader changes): RFC 0027's pose layers, masks of 0..1 by library
-node kept on a pose (`btbh_gpu_animation_pose_set_mask`, ids 1..7) and blend samples that name one
+In 0.30.0 (`v0.30.0`, 2026-12-07; no shader changes; v2 on it since `3e67efcee`): RFC 0027's pose layers, masks of 0..1
+by library node kept on a pose (`btbh_gpu_animation_pose_set_mask`, ids 1..7) and blend samples that name one
 (`btbh_gpu_animation_pose_set_layered_samples`): mask 0's samples the base over the whole body as today, the masked
 samples a layer each node moves toward by its strength, with skeleton queries (nodes' names and parents, skins' joints)
 and `BTBH_GPU_HAS_ANIMATION_POSE_LAYERS`; without masks the palettes are 0.29.0's bit for bit. v2's `KaijuAnimator`
@@ -334,48 +344,50 @@ takes it behind a switch (its legs walk while its upper body digs), with the bas
 `w0 + (d + h) * m`). And glTF's flat normals for a primitive without `NORMAL` (the loader gave (0, 1, 0)), with a tiny
 mirrored node's normals no longer turned inward; no v2 asset lacks `NORMAL`.
 
-Coming in 0.31.0 (`release/0.31.0`, not released; shaders 146, sixteen new, the existing 130 byte for byte): RFC 0028's
-dithered height fade for v2's "Above kaiju" mode, `BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE` (flags2 bit 7, the last): a
-4x4 Bayer cut above each instance's height H (custom y) by its amount F (custom z), with a band and a minimum opacity in
-`surface_parameters1.zw`; prepassed batches cut in the prepass and draw at `EQUAL`, the rest through `_fade` discard
-variants; shadows and the RC sources whole. And the skeleton queries v2's masks asked for: a clip's name, a node's rest
-transform and its world matrices (at rest, in a clip at a time, in a pose; one node or all), and
+In 0.31.0 (`v0.31.0`, 2026-12-07; shaders 146, sixteen new, the existing 130 byte for byte; v2 on it since `f8c6fb9d3`):
+RFC 0028's dithered height fade for v2's "Above kaiju" mode, `BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE` (flags2 bit 7,
+the last): a 4x4 Bayer cut above each instance's height H (custom y) by its amount F (custom z), with a band and a
+minimum opacity in `surface_parameters1.zw`; prepassed batches cut in the prepass and draw at `EQUAL`, the rest through
+`_fade` discard variants; shadows and the RC sources whole. And the skeleton queries v2's masks asked for: a clip's
+name, a node's rest transform and its world matrices (at rest, in a clip at a time, in a pose; one node or all), and
 `btbh_gpu_animation_pose_sample_skin` and `_sample_local_transforms` public (their result a `uint8_t`).
 
-Coming in 0.32.0 (`release/0.32.0`, not released; shaders 150, four new, the existing 146 byte for byte): RFC 0029 for
-v2's sandstorm, a churn that turns the volume noise's lattice in place by one window phase
+In 0.32.0 (`v0.32.0`, 2026-12-07; shaders 150, four new, the existing 146 byte for byte; v2 on it since `6dad49fe5`):
+RFC 0029 for v2's sandstorm, a churn that turns the volume noise's lattice in place by one window phase
 (`btbh_gpu_window_scene_set_volume_churn`, fields by a mask, volumes by `BTBH_GPU_SCENE_VOLUME_CHURN`; the same taps)
 and a field slab that follows the volume anchor's terrain (`BTBH_GPU_SCENE_VOLUME_FIELD_ANCHOR_SLAB`); and distortion
 sources on the height lift (`btbh_gpu_window_scene_set_distortion_lift`, `BTBH_GPU_SCENE_DISTORTION_LIFT` with FLAT:
 `position.y` the height over the surface; a stomp ring lies on a slope instead of level at its middle). A frame using
 none of them draws as 0.31.0.
 
-Coming in 0.33.0 (`release/0.33.0`, not released; shaders 154, four new, the existing 150 byte for byte): RFC 0030 phase
-1 for v2's ground fog: textureless slabs at `QUALITY_ANALYTIC` (`BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS`, opt-in, packing
-only), a lamp share per field (`btbh_gpu_window_scene_set_volume_lights`, 0..65504, 1 the field as before) and a
-clearing's strength (`BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE`, the clearing's density a share of 0..1); a frame that uses
-only a share doesn't run 0.32.0's anchor and churn code. And the library links without assimp again (a build without
-`BTBH_GPU_HAS_ASSIMP` failed on one symbol since 0.1.0; a guard target now builds one). A frame using none of them draws
-as 0.32.0.
+In 0.33.0 (`v0.33.0`, 2026-12-07; shaders 154, four new, the existing 150 byte for byte; v2 on it since `0f4f86d0a`):
+RFC 0030 phase 1 for v2's ground fog: textureless slabs at `QUALITY_ANALYTIC` (`BTBH_GPU_SCENE_VOLUMES_ANALYTIC_SLABS`,
+opt-in, packing only), a lamp share per field (`btbh_gpu_window_scene_set_volume_lights`, 0..65504, 1 the field as
+before) and a clearing's strength (`BTBH_GPU_SCENE_VOLUME_CLEARS_SHARE`, the clearing's density a share of 0..1); a
+frame that uses only a share doesn't run 0.32.0's anchor and churn code. And the library links without assimp again (a
+build without `BTBH_GPU_HAS_ASSIMP` failed on one symbol since 0.1.0; a guard target now builds one). A frame using none
+of them draws as 0.32.0.
 
-Coming in 0.34.0 (`release/0.34.0`, not released; no shader changes, the 154 byte for byte): RFC 0031 phase 1, the lean
-surface detail baked when the host says (`btbh_gpu_device_bake_lean_detail`, today's bake to the byte, held by the
-device until its shutdown; with `BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT` every lean present, render or prewarm before it
-is refused with `BTBH_GPU_INVALID_ARGUMENT` and nothing made, and refused, bake, the same call again draws as an
-implicit device; `btbh_gpu_device_lean_detail_status`), for v2's title opening held at black; and RFC 0030 phase 1b, one
-prewarm for the fog's frames with the shares and without (`BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES`, at most one compute
-pipeline more a prewarm). A device without the flag and a setting without the bit draw and prewarm as 0.33.0.
+In 0.34.0 (`v0.34.0`, 2026-12-07; no shader changes, the 154 byte for byte; v2 on it since `2e0bb0bfc`): RFC 0031 phase
+1, the lean surface detail baked when the host says (`btbh_gpu_device_bake_lean_detail`, today's bake to the byte, held
+by the device until its shutdown; with `BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT` every lean present, render or prewarm
+before it is refused with `BTBH_GPU_INVALID_ARGUMENT` and nothing made, and refused, bake, the same call again draws as
+an implicit device; `btbh_gpu_device_lean_detail_status`), for v2's title opening held at black; and RFC 0030 phase 1b,
+one prewarm for the fog's frames with the shares and without (`BTBH_GPU_SCENE_VOLUMES_PREWARM_SHARES`, at most one
+compute pipeline more a prewarm). A device without the flag and a setting without the bit draw and prewarm as 0.33.0.
 
-Coming in 0.35.0 (`release/0.35.0`, not released; shaders 154, the sixteen fade files changed, the other 138 byte for
-byte): RFC 0028 phase 2, the height fade's temporal pattern for v2's see-through behind buildings (Ghost and Above;
-`btbh_gpu_window_scene_set_height_fade_pattern`, `TEMPORAL`: interleaved gradient noise turned each frame while FSR 3 or
-the phone TAAU runs, the stable pattern on every other frame, and so always on Metal, which has neither;
-`BTBH_GPU_SCENE_HEIGHT_FADE=stable` beside `=temporal`). A window that never calls it draws as 0.34.0.
+In 0.35.0 (`v0.35.0`, 2026-12-07; shaders 154, the sixteen fade files changed, the other 138 byte for byte; gate B on
+v2's n111 head `bccd848b5`): RFC 0028 phase 2, the height fade's temporal pattern for v2's see-through behind buildings
+(Ghost and Above; `btbh_gpu_window_scene_set_height_fade_pattern`, `TEMPORAL`: interleaved gradient noise turned each
+frame while FSR 3 or the phone TAAU runs, the stable pattern on every other frame, and so always on Metal, which has
+neither; `BTBH_GPU_SCENE_HEIGHT_FADE=stable` beside `=temporal`). A window that never calls it draws as 0.34.0. v2 sets
+`TEMPORAL` on desktops only: under the phone's TAAU it flickers 3-4 times more while the camera pans, so its phones draw
+the stable pattern.
 
-Coming in 0.36.0 (`release/0.36.0`, not released; shaders 164, ten new, 16 scene files changed, the other
-138 byte for byte): RFC 0032, a phone mid tier on the lean files, for v2's phone Medium and High. v2's interim landing,
-BTBH main `137a725c4` (n130), already maps them to the lean tier on renderer 0.34.0, unchanged (Medium `_lean` with the
-sun's map at 1536, High the same with HBAO and the map at 2048); 0.36.0 is what it moves to. Phase 1a, opt-in:
+In 0.36.0 (`v0.36.0`, 2026-12-08; shaders 164, ten new, 16 scene files changed, the other 138 byte for byte; v2's main
+lands it at `2f28f3633`): RFC 0032, a phone mid tier on the lean files, for v2's phone Medium and High. v2's interim
+landing, BTBH main `137a725c4` (n130), already maps them to the lean tier on renderer 0.34.0, unchanged (Medium `_lean`
+with the sun's map at 1536, High the same with HBAO and the map at 2048); 0.36.0 is what it moves to. Phase 1a, opt-in:
 `BTBH_GPU_SCENE_POST_LEAN_LAMPS` (flags' last bit) draws a lean frame with the lean files' lamp twins, the full shaders'
 street lamps and point lights (capped at 16 each, unshadowed) and the lamp lens's glow. Phase 1b, automatic: the kaiju's
 spot shadow with HBAO, SSAO, SSR or FSR 3 (`production_model_lean_spot_targets.frag`) instead of the fall to
@@ -384,32 +396,34 @@ contact HBAO three, the HBAO's mode 1 or the SSAO four, the reflections, the cas
 byte; on the phone the targets were 14 ms of the lean High's 50 ms of main. Beside scene shaders older than 0.36.0 the
 contact HBAO's frames write every target and phase 1b falls, as 0.35.0, said once (Review 1). Debug switches
 `BTBH_GPU_SCENE_LEAN_LAMPS`, `BTBH_GPU_SCENE_LEAN_SPOT_TARGETS` and `BTBH_GPU_SCENE_READ_TARGETS`. CHIMERA, Tyrian3D and
-v1 change nothing: their frames draw to the byte.
+v1 change nothing: their frames draw to the byte. On v2's Xiaomi 12X phase 2 saves about 3 ms of the lean High; the lamp
+twins cost 5-6.5 ms by day with nothing lit, so its phones keep the bit off (RFC 0033 takes the twins' cost).
 
-Coming in 0.37.0 (`release/0.37.0`, not released; no shader changes): RFC 0025 phase 1, a model
+In 0.37.0 (`v0.37.0`, 2026-12-08; no shader changes; v2's main lands it at `5266decd7`): RFC 0025 phase 1, a model
 prepared on any thread and made on the device thread, for v2's kaiju picker. `btbh_gpu_model_prepare` and
 `_prepare_memory` read the file (or take its bytes), parse the glTF, unpack the geometry into the renderer's layout and,
 unless textures are ignored, decode the images, into CPU memory only; `btbh_gpu_window_model_create_prepared` makes the
 textures and uploads the geometry with `load_ex`'s calls in its order, its model, materials, share cache and upload
 batch `load_ex`'s to the byte; `btbh_gpu_model_prepared_destroy`; `BTBH_GPU_HAS_MODEL_PREPARE`; the Swift layer's
-`GPUModelPrepared` and `createModel(_:)`. With `IGNORE_MATERIAL_TEXTURES` the device thread's call falls to 2.6-6.7 %
-of `load_ex`'s over v2's twelve kaiju models on the desktop (beast01 about 1.3 ms of v2's 18.7 ms). `load_ex` keeps its
-results to the byte: a host that doesn't call the new functions loads as before.
+`GPUModelPrepared` and `createModel(_:)`. With `IGNORE_MATERIAL_TEXTURES` the device thread's call falls to 2.6-6.7 % of
+`load_ex`'s over v2's twelve kaiju models on the desktop (beast01 about 1.3 ms of v2's 18.7 ms). `load_ex` keeps its
+results to the byte: a host that doesn't call the new functions loads as before. On v2's desktop the picker's
+main-thread geometry call fell to 0.20-1.35 ms from 4.8-16.8, the worst frame of a press to 5.2-6.5 ms from 18.6-43.8.
 
-Coming in 0.38.0 (`release/0.38.0`, not released; no shader changes, the 164 byte for byte): RFC
-0033 phase 1a, the lean lamp twins only on a lit frame, for v2's phone lines (the twins cost 5-6.5 ms by day on its
-Xiaomi for an unchanged picture, so its lamps stay off). `BTBH_GPU_SCENE_POST_LEAN_LAMPS` now allows the twins, and the
-frame's lighting picks them: a lamp among the first 16 with an energy above 0, or a point light among the first 16 with
-an energy other than 0 or a value that isn't finite, in any view's lighting, draws every batch with the twins. With
-nothing else lit, `window_glow` above 0 (the call's lighting's, not a view's: the shader reads the call's) draws only
-the lamp lens batches (pattern 6, v2's shop signs) with them, the rest with the plain files (` lamps=glow` whenever a
-sign is among the call's batches, in view or not); v2's storm days and golden hour set it. Any other frame with the bit
-draws the plain lean files, and its cost-log line says ` lamps=idle`. The picture is the twins' either way, to the byte
-on this PC (Vulkan). A prewarm with the bit makes both files' pipelines, so a flip at dusk, with a flash or to the glow
-makes none.
-`BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` draws the twins on every frame with the bit, as 0.36.0;
-`BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT`. A host without the bit draws and prewarms as 0.37.0; CHIMERA, Tyrian3D and
-v1 change nothing.
+In 0.38.0 (`v0.38.0`, 2026-12-08; no shader changes, the 164 byte for byte; v2's main lands it at `5c0537726`, the lamps
+off on every phone line): RFC 0033 phase 1a, the lean lamp twins only on a lit frame, for v2's phone lines (the twins
+cost 5-6.5 ms by day on its Xiaomi for an unchanged picture, so its lamps stay off). `BTBH_GPU_SCENE_POST_LEAN_LAMPS`
+now allows the twins, and the frame's lighting picks them: a lamp among the first 16 with an energy above 0, or a point
+light among the first 16 with an energy other than 0 or a value that isn't finite, in any view's lighting, draws every
+batch with the twins. With nothing else lit, `window_glow` above 0 (the call's lighting's, not a view's: the shader
+reads the call's) draws only the lamp lens batches (pattern 6, v2's shop signs) with them, the rest with the plain files
+(` lamps=glow` whenever a sign is among the call's batches, in view or not); v2's storm days and golden hour set it. Any
+other frame with the bit draws the plain lean files, and its cost-log line says ` lamps=idle`. The picture is the twins'
+either way, to the byte on this PC (Vulkan). A prewarm with the bit makes both files' pipelines, so a flip at dusk, with
+a flash or to the glow makes none. `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` draws the twins on every frame with the bit,
+as 0.36.0; `BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT`. A host without the bit draws and prewarms as 0.37.0; CHIMERA,
+Tyrian3D and v1 change nothing. On v2's Xiaomi the day's cost goes (R8: within 0.3 ms of no bit), but a wet night on
+High still takes 26 ms more with the lamps, so they stay off until RFC 0033's phases 2 and 3.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
