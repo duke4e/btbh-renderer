@@ -900,9 +900,10 @@ final class GPUWindowProbeTests: XCTestCase {
             "font->ascent = (float)((int)((float)ascent * metric_scale));"
         ))
         // The atlas clamps at its edges and filters linearly since c505715 (v0.1.0), so text drawn at any
-        // size stays smooth (CHANGELOG: "Font atlases filtered linearly").
+        // size stays smooth (CHANGELOG: "Font atlases filtered linearly"). Since 0.41.0 the public
+        // btbh_gpu_window_font_load only wraps the load log's scope around this body, which creates the atlas.
         let fontLoad = try XCTUnwrap(
-            source.range(of: "BTBHGPUFont *btbh_gpu_window_font_load(\n").flatMap { start in
+            source.range(of: "static BTBHGPUFont *btbh_gpu_window_font_load_body(\n").flatMap { start in
                 source.range(of: "\n}\n", range: start.upperBound..<source.endIndex).map {
                     String(source[start.lowerBound..<$0.lowerBound])
                 }
