@@ -93,6 +93,14 @@
  * - Missing twins: an unlit frame with the bit draws its plain file; a lit one, and the prewarm of an unlit one, fail
  *   naming the twin.
  *
+ * RFC 0033 phases 2 and 3 (since 0.39.0; the switch at "0"): the twins' light bodies from the host's tables, the lights
+ * before the sun's taps. A night of sixteen lamps and sixteen point lights (the wet slab, the lit cube, the unlit one
+ * under a point light, a faded tower; reaches and radii from under a unit to the whole view, a lamp and a point light
+ * of energy 0, a point light of negative energy) in each of the four sets: the twin within 1 level of the full shaders'
+ * frame at 99.9 % of the texels and COST_LEVELS at the most; the day, the twin the plain file's bytes. With
+ * BTBH_MID_TIER_SMOKE_REFERENCE=<dir> (an earlier build's shaders, 0.38.0's say) the same frames drawn with that
+ * folder's twins too, night and day, within the same contract (the line says which are the same bytes).
+ *
  * BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_mid_tier_smoke_runs_verify): the runs are checked as the other
  * passes' (btbh_gpu_smoke_runs_verify.h); a night with a run of two unlit cubes (the twin within the lamps' levels of
  * the full shaders there too) gives it draws to check. BTBH_MID_TIER_SMOKE_COST_LOG=1 (CTest's btbh_gpu_scene_mid_tier_smoke_cost_log):
@@ -1709,6 +1717,219 @@ static void check_runs(SmokeWindow *smoke) {
     expect_close("night, a run of two unlit cubes: the twin against the full shaders", twin, full, LAMP_LEVELS);
     free(full);
     free(twin);
+}
+
+/* ------------------------------------------------------------------------------------ RFC 0033 phases 2 and 3 */
+
+/* RFC 0033 phases 2 and 3 (since 0.39.0) redraw the twins' light (the bodies from the host's tables, the lights before
+   the sun's taps), its picture within 1 level at 99.9 % of the texels and COST_LEVELS at the most (8-bit). */
+#define COST_LEVELS 3
+#define COST_OVER_ONE ((PICTURE_SIZE * PICTURE_SIZE) / 1000u)
+
+/* Texels where a channel differs by more than 1 level. */
+static uint32_t over_one(const uint8_t *a, const uint8_t *b) {
+    uint32_t count = 0u;
+    for (uint32_t index = 0u; index < PICTURE_SIZE * PICTURE_SIZE; ++index) {
+        bool over = false;
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            over = over || abs((int)a[index * 4u + channel] - (int)b[index * 4u + channel]) > 1;
+        }
+        count += over ? 1u : 0u;
+    }
+    return count;
+}
+
+static void expect_cost_contract(const char *what, const uint8_t *a, const uint8_t *b) {
+    const Difference d = difference(a, b);
+    const uint32_t over = over_one(a, b);
+    printf("%s: largest %d, mean %.5f levels, %u texels differ, %u by more than 1 (at most %d levels; %u texels)\n",
+        what, d.largest, d.mean, d.texels, over, COST_LEVELS, COST_OVER_ONE);
+    (void)fflush(stdout);
+    assert(d.largest <= COST_LEVELS && over <= COST_OVER_ONE);
+}
+
+/* The lean sets with lamps: no shadow, the sun's, the kaiju's share into one target and with HBAO (phase 1b's). */
+#define COST_SETS 4u
+static const char *const cost_set_names[COST_SETS] = {
+    "_lean_unshadowed_lamps", "_lean_lamps", "_lean_spot_lamps", "_lean_spot_targets_lamps",
+};
+
+/* A faded tower beside the cube (the set's _fade twin draws it, the rest its twin). */
+static void add_cost_tower(const SmokeWindow *smoke, Scene *scene) {
+    BTBHGPUSceneGeometryBatch tower = cube_batch(smoke);
+    tower.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE;
+    tower.spot_shadow_visible = 0u;
+    tower.roughness = 0.6f;
+    const uint32_t index = scene_add(scene, tower, -0.9f, 1.2f, -0.2f, 0.9f, 2.4f, 0.9f, white);
+    scene->instances[index][21] = 0.6f;
+    scene->instances[index][22] = 1.0f;
+}
+
+/* The night of the phone's High wet night, at the twins' caps: sixteen street lamps and sixteen point lights over
+   night_scene's wet slab, lit cube and unlit cube, the reaches and radii from under a unit to one over the whole view
+   (the lamps from 0.3 units over the slab, inside the core radius, to 2.5), a lamp and a point light of energy 0 among
+   them (the host drops them, the order kept), a point light of negative energy and one over the unlit cube; in `set`'s
+   shadows, with a faded tower. */
+static void cost_night(const SmokeWindow *smoke, uint32_t set, Scene *scene) {
+    night_scene(smoke, 0u, 0u, scene);
+    BTBHGPUSceneLighting *lighting = &scene->lighting;
+    lighting->lamp_count = 16u;
+    lighting->lamp_core_radius = 0.35f;
+    static const float lamp_colours[4][3] = {
+        {1.0f, 0.75f, 0.45f}, {1.0f, 0.9f, 0.7f}, {0.7f, 0.8f, 1.0f}, {1.0f, 0.6f, 0.3f},
+    };
+    for (uint32_t lamp = 0u; lamp < 16u; ++lamp) {
+        float *p = lighting->lamp_position_reach[lamp];
+        p[0] = -4.6f + 1.25f * (float)(lamp % 4u);
+        p[1] = 0.3f + 0.4f * (float)(lamp % 3u);
+        p[2] = -3.2f + 1.3f * (float)(lamp / 4u);
+        p[3] = 1.0f + 0.45f * (float)(lamp % 5u);
+        float *c = lighting->lamp_color_energy[lamp];
+        c[0] = lamp_colours[lamp % 4u][0];
+        c[1] = lamp_colours[lamp % 4u][1];
+        c[2] = lamp_colours[lamp % 4u][2];
+        c[3] = 1.0f + 0.5f * (float)(lamp % 4u);
+    }
+    /* One over the whole view, faint; one dark. */
+    lighting->lamp_position_reach[15][0] = -2.4f;
+    lighting->lamp_position_reach[15][1] = 2.5f;
+    lighting->lamp_position_reach[15][2] = -1.0f;
+    lighting->lamp_position_reach[15][3] = 14.0f;
+    lighting->lamp_color_energy[15][3] = 0.6f;
+    lighting->lamp_color_energy[6][3] = 0.0f;
+    static const float point_colours[4][3] = {
+        {1.0f, 0.4f, 0.2f}, {0.3f, 0.6f, 1.0f}, {0.4f, 1.0f, 0.5f}, {1.0f, 0.9f, 0.6f},
+    };
+    lighting->point_light_count = 16u;
+    for (uint32_t light = 0u; light < 16u; ++light) {
+        float *p = lighting->point_lights[light];
+        p[0] = -4.4f + 1.1f * (float)(light % 4u);
+        p[1] = 0.25f + 0.35f * (float)(light % 3u);
+        p[2] = -2.8f + 1.2f * (float)(light / 4u);
+        p[3] = 0.6f + 0.55f * (float)(light % 6u);
+        p[4] = point_colours[light % 4u][0];
+        p[5] = point_colours[light % 4u][1];
+        p[6] = point_colours[light % 4u][2];
+        p[7] = 0.8f + 0.4f * (float)(light % 3u);
+    }
+    /* One over the whole view, faint; one over the unlit cube; one of negative energy; one dark. */
+    float *whole = lighting->point_lights[0];
+    whole[0] = -2.6f;
+    whole[1] = 1.5f;
+    whole[2] = -1.0f;
+    whole[3] = 12.0f;
+    whole[7] = 0.35f;
+    float *over_unlit = lighting->point_lights[5];
+    over_unlit[0] = -3.6f;
+    over_unlit[1] = 1.1f;
+    over_unlit[2] = 0.6f;
+    over_unlit[3] = 1.6f;
+    over_unlit[7] = 2.0f;
+    lighting->point_lights[9][7] = -0.5f;
+    lighting->point_lights[12][7] = 0.0f;
+    if (set == 1u) {
+        sun_shadow(lighting);
+    } else if (set >= 2u) {
+        const float middle[3] = {-2.0f, 0.7f, -1.0f};
+        kaiju_spot(lighting, middle, 0.8f);
+        if (set == 3u) {
+            hbao_on(&scene->post);
+        }
+    }
+    add_cost_tower(smoke, scene);
+}
+
+/* The day of each set: no lamps (the twins' loops run none), the sun's shadow in _lean_lamps's, the kaiju's scene in
+   the spot sets; with a faded tower. */
+static void cost_day(const SmokeWindow *smoke, uint32_t set, Scene *scene) {
+    if (set >= 2u) {
+        spot_scene(smoke, true, scene);
+        if (set == 3u) {
+            hbao_on(&scene->post);
+        }
+    } else {
+        day_scene(smoke, set == 1u, false, scene);
+    }
+    add_cost_tower(smoke, scene);
+}
+
+/* RFC 0033 phases 2 and 3: the night of sixteen lamps and sixteen point lights in each set, the twin against the full
+   shaders within the contract; the day, the twin the plain file's bytes (its loops run none). With
+   BTBH_MID_TIER_SMOKE_REFERENCE=<dir> (an earlier build's shaders: 0.38.0's, say) the same frames are drawn with that
+   folder's twins too and the twins compared, night and day, within the contract (the line says when to the byte). */
+static void check_lamp_cost(BTBHGPUDevice *device, SmokeWindow *smoke) {
+    const char *reference = SDL_getenv("BTBH_MID_TIER_SMOKE_REFERENCE");
+    const bool against = reference != NULL && reference[0] != '\0';
+    uint8_t *night_twins[COST_SETS];
+    uint8_t *day_twins[COST_SETS];
+    for (uint32_t set = 0u; set < COST_SETS; ++set) {
+        Scene night;
+        Scene day;
+        cost_night(smoke, set, &night);
+        cost_day(smoke, set, &day);
+        Scene dark = night;
+        dark.lighting.lamp_count = 0u;
+        dark.lighting.point_light_count = 0u;
+        uint8_t *full = picture(smoke, &night, TIER_FULL);
+        night_twins[set] = picture(smoke, &night, TIER_LAMPS);
+        uint8_t *plain_dark = picture(smoke, &dark, TIER_LEAN);
+        day_twins[set] = picture(smoke, &day, TIER_LAMPS);
+        uint8_t *day_plain = picture(smoke, &day, TIER_LEAN);
+        char what[160];
+        (void)snprintf(what, sizeof(what), "the lamp cost, 16 + 16 at night, %s: its light", cost_set_names[set]);
+        expect_apart(what, night_twins[set], plain_dark, 4000u);
+        (void)snprintf(what, sizeof(what), "the lamp cost, 16 + 16 at night, %s against the full shaders",
+            cost_set_names[set]);
+        expect_cost_contract(what, night_twins[set], full);
+        (void)snprintf(what, sizeof(what), "the lamp cost, the day, %s against its plain file", cost_set_names[set]);
+        expect_same_across_files(what, day_twins[set], day_plain);
+        char name[96];
+        (void)snprintf(name, sizeof(name), "cost-night-%u-full", set);
+        dump(name, full);
+        (void)snprintf(name, sizeof(name), "cost-night-%u-twin", set);
+        dump(name, night_twins[set]);
+        (void)snprintf(name, sizeof(name), "cost-day-%u-twin", set);
+        dump(name, day_twins[set]);
+        free(full);
+        free(plain_dark);
+        free(day_plain);
+    }
+    if (against) {
+        printf("the lamp cost: BTBH_MID_TIER_SMOKE_REFERENCE=%s\n", reference);
+        set_shader_dir(reference);
+        SmokeWindow earlier = open_window(device, "BTBH mid tier smoke: the reference twins");
+        for (uint32_t set = 0u; set < COST_SETS; ++set) {
+            Scene night;
+            Scene day;
+            cost_night(&earlier, set, &night);
+            cost_day(&earlier, set, &day);
+            uint8_t *night_before = picture(&earlier, &night, TIER_LAMPS);
+            uint8_t *day_before = picture(&earlier, &day, TIER_LAMPS);
+            char what[160];
+            (void)snprintf(what, sizeof(what), "the lamp cost, 16 + 16 at night, %s against the reference's",
+                cost_set_names[set]);
+            expect_cost_contract(what, night_twins[set], night_before);
+            (void)snprintf(what, sizeof(what), "the lamp cost, the day, %s against the reference's",
+                cost_set_names[set]);
+            expect_cost_contract(what, day_twins[set], day_before);
+            printf("the lamp cost, %s: night %s, day %s the reference's bytes\n", cost_set_names[set],
+                memcmp(night_twins[set], night_before, PICTURE_BYTES) == 0 ? "the same as" : "apart from",
+                memcmp(day_twins[set], day_before, PICTURE_BYTES) == 0 ? "the same as" : "apart from");
+            char name[96];
+            (void)snprintf(name, sizeof(name), "cost-night-%u-reference", set);
+            dump(name, night_before);
+            (void)snprintf(name, sizeof(name), "cost-day-%u-reference", set);
+            dump(name, day_before);
+            free(night_before);
+            free(day_before);
+        }
+        close_window(&earlier);
+        set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
+    }
+    for (uint32_t set = 0u; set < COST_SETS; ++set) {
+        free(night_twins[set]);
+        free(day_twins[set]);
+    }
 }
 
 /* The bit where it can't act: no lamp, no point light (the twin's loops run none), in each lean set; and a full
@@ -4045,6 +4266,7 @@ int main(void) {
     /* (The caps first here: their line is said once a process.) */
     check_caps(&smoke);
     check_lamps(&smoke);
+    check_lamp_cost(device, &smoke);
     check_bit_idle(&smoke);
     check_lens(&smoke);
     check_switch(&smoke);

@@ -188,6 +188,28 @@ _Static_assert(
 );
 _Static_assert(sizeof(BTBHGPUSceneFragmentUniforms) <= 4096u, "the scene fragment block stays within 4 KiB");
 
+/* RFC 0033 phase 3 (since 0.39.0): the lean files' _lamps twins' third uniform buffer (production_model.frag.hlsl
+   LeanLights, fragment slot 2), filled once a view (btbh_gpu_scene_lean_lights) from the lighting the view's
+   BTBHGPUSceneFragmentUniforms take: the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and
+   BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS point lights the twins draw, in their order, without those that add exactly
+   nothing, each with its constants. MaterialPBR keeps its tables as they were: the full shaders and the lit particles
+   read them. */
+typedef struct BTBHGPUSceneLeanLightUniforms {
+    /* x the lamps, y the point lights; zw 0. */
+    uint32_t counts[4];
+    /* x the lamps' core radius squared (at least 0.0001, as the shader's evaluate_lamps takes it); yzw 0. */
+    float lamp_core[4];
+    /* Per lamp: its position and its reach squared; its colour times its energy, and 1 / its reach squared. */
+    float lamps[BTBH_GPU_SCENE_LEAN_MAX_LAMPS * 2u][4];
+    /* Per point light: its position and its radius squared (-1 for a radius of 0 or less); its colour times its
+       energy, and 1 / its radius. */
+    float points[BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS * 2u][4];
+} BTBHGPUSceneLeanLightUniforms;
+_Static_assert(
+    offsetof(BTBHGPUSceneLeanLightUniforms, lamps) == 32u && sizeof(BTBHGPUSceneLeanLightUniforms) == 1056u,
+    "LeanLights, word for word: the counts and the core, then 16 lamps and 16 point lights of two float4s"
+);
+
 /* RFC 0007: where an SDF terrain's dig mask lies (production_dig_mask.hlsli); zero for a batch without one. */
 typedef struct BTBHGPUSceneDigMaskUniforms {
     float origin[4];
@@ -5997,8 +6019,11 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                     : 10u)),
         /* (RFC 0020: the cover variants' fourth, the cover's block. RFC 0019: the fast unlit IN_VOLUMES variant's five more
            textures, the grid and the fields, and its third block. RFC 0022: the lean files read the material's and the
-           dig mask's, not the world-detail table's.) */
-        fast_unlit ? (volumes ? 3u : 2u) : (lean ? 2u : (cover ? 4u : 3u)),
+           dig mask's, not the world-detail table's; RFC 0033 phase 3 (0.39.0): the _lamps twins a third, their
+           lights.) */
+        fast_unlit
+            ? (volumes ? 3u : 2u)
+            : (lean ? ((lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u ? 3u : 2u) : (cover ? 4u : 3u)),
         target_set,
         temporal,
         batch,
@@ -8738,6 +8763,14 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_particle_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneParticleFrameUniforms, shadow_controls),
 };
 
+/* (RFC 0033 phase 3, 0.39.0: the lamp twins' lights, fragment slot 2.) */
+static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_lean_lights_fields[] = {
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneLeanLightUniforms, counts),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneLeanLightUniforms, lamp_core),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneLeanLightUniforms, lamps),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneLeanLightUniforms, points),
+};
+
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_vertex_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneUniforms", btbh_gpu_scene_run_vertex_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_fragment_layout =
@@ -8764,6 +8797,8 @@ static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_fx_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneFxUniforms", btbh_gpu_scene_run_fx_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_height_fade_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUHeightFadeUniforms", btbh_gpu_scene_run_height_fade_fields);
+static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_lean_lights_layout =
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneLeanLightUniforms", btbh_gpu_scene_run_lean_lights_fields);
 
 #undef BTBH_GPU_SCENE_RUN_LAYOUT
 #undef BTBH_GPU_SCENE_RUN_FIELD
@@ -14311,6 +14346,72 @@ static bool btbh_gpu_scene_lighting_lights_lamps(const BTBHGPUSceneLighting *lig
         }
     }
     return false;
+}
+
+/* RFC 0033 phase 3 (since 0.39.0): a view's BTBHGPUSceneLeanLightUniforms from the lighting its fragment block takes
+   (btbh_gpu_scene_frame_uniforms's view_lighting): the lamps and point lights the _lamps twins draw (the first
+   BTBH_GPU_SCENE_LEAN_MAX_LAMPS and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS of what MaterialPBR holds), in their order,
+   without those that add exactly nothing there: a lamp of energy 0 or whose reach squared is 0 (the lighting refuses a
+   negative or non-finite one), an all-finite point light of energy 0 or with a radius of 0 or less. Each kept one's
+   constants once here: the reach squared (the shader's own product) and its reciprocal, the radius squared (-1 for a
+   radius of 0 or less, which then lights nothing finite, as before) and 1 / the radius, the colour times the energy. A
+   point light that isn't all finite is kept and draws what it makes, as btbh_gpu_scene_lighting_lights_lamps says. */
+static void btbh_gpu_scene_lean_lights(const BTBHGPUSceneLighting *lighting, BTBHGPUSceneLeanLightUniforms *out) {
+    SDL_zerop(out);
+    const float core = lighting->lamp_core_radius;
+    out->lamp_core[0] = fmaxf(core * core, 0.0001f);
+    const uint32_t lamps = SDL_min(
+        SDL_min(lighting->lamp_count, (uint32_t)BTBH_GPU_SCENE_MAX_LAMPS),
+        (uint32_t)BTBH_GPU_SCENE_LEAN_MAX_LAMPS
+    );
+    uint32_t kept = 0u;
+    for (uint32_t lamp = 0u; lamp < lamps; ++lamp) {
+        const float *position_reach = lighting->lamp_position_reach[lamp];
+        const float *color_energy = lighting->lamp_color_energy[lamp];
+        const float reach_squared = position_reach[3] * position_reach[3];
+        if (!(color_energy[3] > 0.0f) || !(reach_squared > 0.0f)) {
+            continue;
+        }
+        float *a = out->lamps[kept * 2u];
+        float *b = out->lamps[kept * 2u + 1u];
+        a[0] = position_reach[0];
+        a[1] = position_reach[1];
+        a[2] = position_reach[2];
+        a[3] = reach_squared;
+        b[0] = color_energy[0] * color_energy[3];
+        b[1] = color_energy[1] * color_energy[3];
+        b[2] = color_energy[2] * color_energy[3];
+        b[3] = 1.0f / reach_squared;
+        kept += 1u;
+    }
+    out->counts[0] = kept;
+    const uint32_t points = SDL_min(
+        SDL_min(lighting->point_light_count, (uint32_t)BTBH_GPU_SCENE_POINT_LIGHTS),
+        (uint32_t)BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS
+    );
+    kept = 0u;
+    for (uint32_t light = 0u; light < points; ++light) {
+        const float *values = lighting->point_lights[light];
+        bool finite = true;
+        for (uint32_t component = 0u; component < 8u; ++component) {
+            finite = finite && isfinite(values[component]);
+        }
+        if (finite && (values[7] == 0.0f || !(values[3] > 0.0f))) {
+            continue;
+        }
+        float *a = out->points[kept * 2u];
+        float *b = out->points[kept * 2u + 1u];
+        a[0] = values[0];
+        a[1] = values[1];
+        a[2] = values[2];
+        a[3] = values[3] <= 0.0f ? -1.0f : values[3] * values[3];
+        b[0] = values[4] * values[7];
+        b[1] = values[5] * values[7];
+        b[2] = values[6] * values[7];
+        b[3] = 1.0f / values[3];
+        kept += 1u;
+    }
+    out->counts[1] = kept;
 }
 
 /* RFC 0033 phase 1a (since 0.38.0): what a frame lights of what the lean files' _lamps twins draw
@@ -21878,6 +21979,17 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         /* RFC 0020: whether fragment uniform slot 3 holds the cover's block in this pass (pushed before the first
            covered batch; only covered batches read it). */
         bool cover_pushed = false;
+        /* RFC 0033 phase 3 (0.39.0): the view's lights for the lean files' _lamps twins
+           (btbh_gpu_scene_lean_lights), on a frame that can draw one, and whether fragment uniform slot 2 holds them in
+           this pass: pushed before the first twin batch, and again after another block takes the slot (a table's, the
+           volumes', a soft fade's). */
+        BTBHGPUSceneLeanLightUniforms lean_lights;
+        SDL_zero(lean_lights);
+        bool lean_lights_pushed = false;
+        if (setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
+            ((setup.lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u || setup.lean_lamps_glow)) {
+            btbh_gpu_scene_lean_lights(view_frame->lighting, &lean_lights);
+        }
         /* RFC 0012: the height lift whose block the vertex uniform slot 1 holds in this pass, pushed as the table's
            is: once per run of lifted batches sharing it. */
         const BTBHGPUSceneHeightLift *pushed_lift = NULL;
@@ -22410,9 +22522,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             (uint32_t)sizeof(in_uniforms),
                             &btbh_gpu_scene_run_volume_in_layout
                         );
-                        /* (Fragment slot 2 held the last table batch's entries: the next one pushes its own again.) */
+                        /* (Fragment slot 2 held the last table batch's entries, or the twins' lights: the next
+                           batch that reads them pushes them again.) */
                         if (!run_check) {
                             pushed_table = NULL;
+                            lean_lights_pushed = false;
                         }
                     }
                     if (!particle_frame_pushed) {
@@ -22502,6 +22616,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                        the spot's, a _lamps twin as the file it twins.) */
                     const bool batch_lean = setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF && !batch_fast_unlit;
                     const uint32_t lean_shadow_set = btbh_gpu_scene_lean_shadow_set(setup.lean_set);
+                    /* RFC 0033 phase 3 (0.39.0): a _lamps twin reads the view's lights from fragment slot 2. */
+                    if (batch_lean && (drawn_lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u && !lean_lights_pushed) {
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            2u,
+                            &lean_lights,
+                            (uint32_t)sizeof(lean_lights),
+                            &btbh_gpu_scene_run_lean_lights_layout
+                        );
+                        if (!run_check) {
+                            lean_lights_pushed = true;
+                        }
+                    }
                     if (batch_lean && lean_shadow_set != BTBH_GPU_SCENE_LEAN_UNSHADOWED) {
                         samplers[5].texture = lean_shadow_set == BTBH_GPU_SCENE_LEAN_SUN
                             ? (compare_test_texture != NULL ? compare_test_texture : view_frame->sun_map)
@@ -22605,6 +22733,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             );
                             if (!run_check) {
                                 pushed_table = batch->world_detail_table;
+                                lean_lights_pushed = false;
                             }
                         }
                     }
@@ -22622,9 +22751,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             (uint32_t)sizeof(in_uniforms),
                             &btbh_gpu_scene_run_volume_in_layout
                         );
-                        /* (Fragment slot 2 held the last table batch's entries: the next one pushes its own again.) */
+                        /* (Fragment slot 2 held the last table batch's entries, or the twins' lights: the next
+                           batch that reads them pushes them again.) */
                         if (!run_check) {
                             pushed_table = NULL;
+                            lean_lights_pushed = false;
                         }
                     }
                     if (batch_soft_fade || batch_fx_soft) {
@@ -22647,13 +22778,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             (uint32_t)sizeof(soft_fade),
                             &btbh_gpu_scene_run_soft_fade_layout
                         );
-                        /* (Slot 2 held the last table batch's entries, slot 3 the cover's block: the next batch that
-                           reads one pushes it again.) */
+                        /* (Slot 2 held the last table batch's entries or the twins' lights, slot 3 the cover's
+                           block: the next batch that reads one pushes it again.) */
                         if (!run_check) {
                             if (batch_volume_variant) {
                                 cover_pushed = false;
                             } else {
                                 pushed_table = NULL;
+                                lean_lights_pushed = false;
                             }
                         }
                     }

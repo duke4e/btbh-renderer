@@ -632,20 +632,21 @@ int main(void)
         ) ||
         !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
         !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
-        /* RFC 0032 (0.36.0): the lamp twins and _lean_spot_targets read their base set's list and blocks (the lamps
-           ride the material's block); _lean_spot_targets and its twin write all six targets, _lean_spot_lamps
-           SV_Target0 alone, as _lean_spot. */
+        /* RFC 0032 (0.36.0): the lamp twins and _lean_spot_targets read their base set's list and blocks;
+           _lean_spot_targets and its twin write all six targets, _lean_spot_lamps SV_Target0 alone, as _lean_spot.
+           RFC 0033 phase 3 (0.39.0): the lamp twins read a third block, their own lights (LeanLights, in the slot of
+           the world-detail table, which no lean file reads); before, the lamps rode the material's block. */
         !require_text(
             BTBH_PRODUCTION_LEAN_LAMPS_FRAGMENT_REFLECTION_PATH,
             "\"samplers\": 8, \"storage_textures\": 0"
         ) ||
-        !require_text(BTBH_PRODUCTION_LEAN_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
+        !require_text(BTBH_PRODUCTION_LEAN_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
         !require_text(BTBH_PRODUCTION_LEAN_LAMPS_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
         !require_text(
             BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FRAGMENT_REFLECTION_PATH,
             "\"samplers\": 8, \"storage_textures\": 0"
         ) ||
-        !require_text(BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
+        !require_text(BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
         !require_text(
             BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FRAGMENT_REFLECTION_PATH,
             "\"outputs\": [{ \"name\": \"out.var.SV_Target0\", \"type\": \"float4\", \"location\": 0 }] }"
@@ -654,7 +655,7 @@ int main(void)
             BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FRAGMENT_REFLECTION_PATH,
             "\"samplers\": 7, \"storage_textures\": 0"
         ) ||
-        !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
+        !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
         !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
         !require_text(
             BTBH_PRODUCTION_LEAN_SPOT_TARGETS_FRAGMENT_REFLECTION_PATH,
@@ -666,7 +667,7 @@ int main(void)
             BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH,
             "\"samplers\": 8, \"storage_textures\": 0"
         ) ||
-        !require_text(BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 2") ||
+        !require_text(BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
         !require_text(BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
         /* RFC 0022 phase 2 (0.25.0): the lean surface detail's bake, as btbh_gpu_scene_lean_detail_bake loads it: no
            sampler, one uniform block (its 32 bytes of controls), one target. */
