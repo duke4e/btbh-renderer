@@ -21,10 +21,12 @@ x-ray icon (Added). The rework:
 - **Phase 3:** cheaper lamp and point-light bodies, their per-light constants computed once by the renderer into a
   table of the twins' own.
 
-The full shaders and the plain lean files keep their bytes. The twins' picture is the plain file's bytes by day, and
-within the RFC's contract at night (1 texel of 16,384 by 1 level on this PC). On Qualcomm's ISA (the Mac's Q2, below)
-every twin is at 17-20 full registers and 6 waves: `_lean_lamps` goes from 22 to 19, under its plain file's 20, and
-from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-cost.md), "Phases 2 and 3: as built".
+The full shaders and the plain lean files keep their bytes. By day, with nothing lit, the twins draw the plain file's
+bytes in this PC's smokes; in v2's held-day captures with `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` they are 7 and 4 px
+off, at 1 level (Known). The default draws the plain file on an unlit frame, so the day picture is unchanged. At night
+the twins are within the RFC's contract (1 texel of 16,384 by 1 level on this PC). On Qualcomm's ISA (the Mac's Q2,
+below) every twin is at 17-20 full registers and 6 waves: `_lean_lamps` goes from 22 to 19, under its plain file's 20,
+and from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-cost.md), "Phases 2 and 3: as built".
 
 #### Added
 
@@ -84,7 +86,9 @@ from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-co
   - at the lit path's start, the lamps, the point lights' share, and the sun's and the fill's BRDF;
   - after the taps, the sun's sum times its visibility and the cloud light, then the full shader's adds in its order.
 
-  By day (no lamp, no point light) the twins draw the plain files' bytes, as 0.38.0's did.
+  By day (no lamp, no point light) the twins draw the plain files' bytes in this PC's smokes, as 0.38.0's did. In v2's
+  held-day captures with `WHEN_LIT=0` they don't quite: 7 and 4 px at 1 level, where 0.38.0's drew the plain bytes
+  (Known). The default draws the plain file on an unlit frame, so the day picture is unchanged.
 - **The twins' light bodies** (`btbh_lean_lamps`, `btbh_lean_point_lights`, in the twins only; the full shaders keep
   `evaluate_lamps` and `evaluate_point_lights`):
   - **The lamp:** one rsqrt for the direction (no second normalize), the falloff's core and GGX's D and G under one
@@ -271,6 +275,16 @@ The Mac counted `767a82200`'s files: the eight twins, the four plain files and t
   counted, for a measure-zero case.
 - **Colour × energy is one float on the CPU** (N8): past FLT_MAX (about 3.4e38) it is inf in the twins, where the full
   shaders' light may stay finite. The lighting bounds no energy from above; no scene comes near it.
+- **By day the twins aren't everywhere the plain file's bytes** (v2's n165). On a held day with
+  `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` (the twins on every frame, nothing lit), v2's NVIDIA desktop captures show
+  7 px (flat) and 4 px (hills), each 1 level: a texel or two on roofs near the kaiju. 0.38.0's twins drew the plain
+  bytes there; this PC's smokes see the same bytes. It is within the contract. With the default (phase 1a) an unlit
+  frame draws the plain file, so nothing changes for v2.
+  - **The source keeps the plain file's order.** The twin's day path computes the sun's BRDF at a visibility of 1 and
+    multiplies by the same visibility after the taps (x · 1 · v is x · v exactly). It then adds the sun, the fill, the
+    spot, the lamps and the point lights in the plain file's order.
+  - **So the texels are the compiler's:** the moved code is contracted (fused multiply-adds) or scheduled
+    differently, which SPIR-V allows.
 - **A frame drawn again isn't always the same bytes on this PC** (0.36.0's and 0.38.0's Known): the half-resolution
   SSR smoke's FSR 3 pictures and gate A's contact-set frames under the kaiju's ambient share.
 - **shadercross and texture atomics below MSL 3.1:** fixed for our three shaders (Fixed), and the runtime was never
