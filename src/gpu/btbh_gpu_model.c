@@ -1815,16 +1815,22 @@ static void btbh_gpu_geometry_block_drop(BTBHGPUGeometryBlock *block, SDL_GPUDev
     free(block);
 }
 
-/* Releases the arena's emptied blocks (no range live or retired), the largest first, while the free room left without
-   each is still at least the floor. */
+/* Releases the arena's emptied blocks (no range live or retired): each one is kept while the free room without it would
+   fall below the floor, else released. Of those that can go, the largest goes first; one too large to go (its room is
+   needed for the floor) is kept, and a smaller one may still go (since 0.40.0's review: until then the trim stopped at
+   the largest). */
 static void btbh_gpu_geometry_arena_trim(BTBHGPUGeometryArena *arena, SDL_GPUDevice *device) {
     for (;;) {
-        uint64_t free_bytes = btbh_gpu_geometry_arena_free_bytes(arena);
+        const uint64_t free_bytes = btbh_gpu_geometry_arena_free_bytes(arena);
         uint32_t chosen = UINT32_MAX;
         for (uint32_t index = 0u; index < arena->block_count; index += 1u) {
             const BTBHGPUGeometryBlock *block = arena->blocks[index];
             if (block->live != 0u || block->retired != 0u) {
                 continue;
+            }
+            const uint64_t block_free = btbh_gpu_geometry_block_free_bytes(block);
+            if (free_bytes < block_free || free_bytes - block_free < arena->floor_bytes) {
+                continue;  /* (kept for the floor) */
             }
             if (chosen == UINT32_MAX || block->capacity > arena->blocks[chosen]->capacity) {
                 chosen = index;
@@ -1834,11 +1840,6 @@ static void btbh_gpu_geometry_arena_trim(BTBHGPUGeometryArena *arena, SDL_GPUDev
             return;
         }
         BTBHGPUGeometryBlock *block = arena->blocks[chosen];
-        const uint64_t block_free = btbh_gpu_geometry_block_free_bytes(block);
-        if (free_bytes < block_free || free_bytes - block_free < arena->floor_bytes) {
-            /* Kept for the floor; a smaller emptied block would leave even less room. */
-            return;
-        }
         memmove(&arena->blocks[chosen], &arena->blocks[chosen + 1u],
             (size_t)(arena->block_count - chosen - 1u) * sizeof(*arena->blocks));
         arena->block_count -= 1u;
@@ -1864,12 +1865,27 @@ void btbh_gpu_geometry_arena_settle(BTBHGPUGeometryArena *arena, SDL_GPUDevice *
     btbh_gpu_geometry_arena_trim(arena, device);
 }
 
+/* (Test-only, btbh_gpu_geometry_test_fail_opens_after) The block opens left before they fail; UINT32_MAX: never. */
+static SDL_AtomicInt btbh_gpu_geometry_test_opens_left = { -1 };
+
+void btbh_gpu_geometry_test_fail_opens_after(uint32_t opens) {
+    (void)SDL_SetAtomicInt(&btbh_gpu_geometry_test_opens_left, opens == UINT32_MAX ? -1 : (int)SDL_min(opens, 0x7fffffffu));
+}
+
 /* A new empty block of `size` bytes at the arena's end (counted as opened): NULL when SDL or memory failed. */
 static BTBHGPUGeometryBlock *btbh_gpu_geometry_arena_open(
     SDL_GPUDevice *device,
     BTBHGPUGeometryArena *arena,
     uint32_t size
 ) {
+    const int opens_left = SDL_GetAtomicInt(&btbh_gpu_geometry_test_opens_left);
+    if (opens_left == 0) {
+        SDL_SetError("%s", "A geometry block open failed (btbh_gpu_geometry_test_fail_opens_after)");
+        return NULL;
+    }
+    if (opens_left > 0) {
+        (void)SDL_AddAtomicInt(&btbh_gpu_geometry_test_opens_left, -1);
+    }
     if (arena->block_count == arena->block_capacity) {
         const uint32_t capacity = arena->block_capacity == 0u ? 8u : arena->block_capacity * 2u;
         BTBHGPUGeometryBlock **blocks = realloc(arena->blocks, (size_t)capacity * sizeof(*blocks));
@@ -3869,6 +3885,7 @@ BTBHGPUModel *btbh_gpu_window_model_load_ex(
 ) {
     BTBHGPULoadScope load_scope;
     btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL, path);
+    btbh_gpu_load_scope_window(&load_scope, window);
     BTBHGPUModel *model = btbh_gpu_window_model_load_ex_body(window, path, import_flags, report);
     btbh_gpu_load_scope_end(&load_scope, model != NULL);
     return model;
@@ -5104,6 +5121,7 @@ BTBHGPUModel *btbh_gpu_window_model_create_prepared(
     }
     BTBHGPULoadScope load_scope;
     btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_MODEL_CREATE, prepared != NULL ? prepared->path : NULL);
+    btbh_gpu_load_scope_window(&load_scope, window);
     BTBHGPUModel *model = btbh_gpu_window_model_create_prepared_body(window, prepared, report);
     btbh_gpu_load_scope_end(&load_scope, model != NULL);
     return model;
@@ -5200,20 +5218,15 @@ BTBHGPUResult btbh_gpu_window_geometry_stats(
     return BTBH_GPU_OK;
 }
 
-/* Blocks opened until the arena's free room, with what is retired, is at least `bytes`; the floor set to `bytes`, and
-   the emptied blocks past it released. False when a block can't be made. */
-static bool btbh_gpu_geometry_arena_reserve(BTBHGPUGeometryArena *arena, SDL_GPUDevice *device, uint64_t bytes) {
-    btbh_gpu_geometry_arena_settle(arena, device);
-    arena->floor_bytes = bytes;
-    bool made = true;
+/* Blocks opened until the arena's free room, with what is retired, is at least `bytes`. False when a block can't be
+   made. */
+static bool btbh_gpu_geometry_arena_open_room(BTBHGPUGeometryArena *arena, SDL_GPUDevice *device, uint64_t bytes) {
     while (btbh_gpu_geometry_arena_free_bytes(arena) + arena->retired_bytes < bytes) {
         if (btbh_gpu_geometry_arena_open(device, arena, arena->block_bytes) == NULL) {
-            made = false;
-            break;
+            return false;
         }
     }
-    btbh_gpu_geometry_arena_trim(arena, device);
-    return made;
+    return true;
 }
 
 BTBHGPUResult btbh_gpu_window_geometry_reserve(
@@ -5226,13 +5239,36 @@ BTBHGPUResult btbh_gpu_window_geometry_reserve(
         window->device->shutdown) {
         return BTBH_GPU_INVALID_ARGUMENT;
     }
+    /* (Since 0.40.0's review: past the cap, nothing is done; a negative size cast or a units slip ends here.) */
+    if (vertex_bytes > BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES || index_bytes > BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES) {
+        SDL_SetError("btbh_gpu_window_geometry_reserve: %llu vertex and %llu index bytes asked; an arena takes at most "
+            "BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES (%llu)", (unsigned long long)vertex_bytes,
+            (unsigned long long)index_bytes, (unsigned long long)BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES);
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
     SDL_GPUDevice *device = window->device->gpu;
-    const bool vertices = btbh_gpu_geometry_arena_reserve(&window->vertex_arena, device, vertex_bytes);
-    const bool indices = btbh_gpu_geometry_arena_reserve(&window->index_arena, device, index_bytes);
+    BTBHGPUGeometryArena *vertices = &window->vertex_arena;
+    BTBHGPUGeometryArena *indices = &window->index_arena;
+    const uint64_t vertex_floor = vertices->floor_bytes;
+    const uint64_t index_floor = indices->floor_bytes;
+    btbh_gpu_geometry_arena_settle(vertices, device);
+    btbh_gpu_geometry_arena_settle(indices, device);
+    vertices->floor_bytes = vertex_bytes;
+    indices->floor_bytes = index_bytes;
+    const bool made = btbh_gpu_geometry_arena_open_room(vertices, device, vertex_bytes) &&
+        btbh_gpu_geometry_arena_open_room(indices, device, index_bytes);
+    if (!made) {
+        /* (Since 0.40.0's review: a block couldn't be made, so the floors are as before the call, and the trim below
+           releases the emptied blocks past them, those this call opened included.) */
+        vertices->floor_bytes = vertex_floor;
+        indices->floor_bytes = index_floor;
+    }
+    btbh_gpu_geometry_arena_trim(vertices, device);
+    btbh_gpu_geometry_arena_trim(indices, device);
     if (stats != NULL) {
         btbh_gpu_window_geometry_fill(window, stats);
     }
-    return vertices && indices ? BTBH_GPU_OK : BTBH_GPU_DEVICE_FAILURE;
+    return made ? BTBH_GPU_OK : BTBH_GPU_DEVICE_FAILURE;
 }
 
 int32_t btbh_gpu_model_material_slot(

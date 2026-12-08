@@ -89,6 +89,9 @@ static void btbh_gpu_texture_error(
 
 /* The thread's outermost timed load call (a nested call sees it and counts in it). Only touched while the log is on. */
 static BTBH_GPU_LOAD_THREAD_LOCAL BTBHGPULoadScope *btbh_gpu_load_scope_of_thread;
+/* (Since 0.40.0's review) Above 0 inside btbh_gpu_renderer_texture_create_rgba8 and the others on this thread: a call
+   timed then is the renderer's own (origin=renderer). */
+static BTBH_GPU_LOAD_THREAD_LOCAL uint32_t btbh_gpu_load_renderer_depth;
 
 typedef struct BTBHGPULoadGroup {
     char name[48];
@@ -129,7 +132,8 @@ static uint32_t btbh_gpu_load_source_decodes;
 static SDL_AtomicInt btbh_gpu_load_log_setting;
 
 /* (Since 0.40.0, RFC 0034) What patches/sdl-vk-pipeline-cache.patch publishes (memory counters version 1): SDL adds to
-   it under its allocator lock; it is read here without the lock (aligned 64-bit counters that only grow). */
+   it under its allocator lock; it is read here without the lock (aligned 64-bit counters that only grow: one load each
+   on the 64-bit targets the renderer builds for; a 32-bit ARM build could read a torn value). */
 #define BTBH_GPU_SDL_MEMORY_COUNTERS_POINTER "SDL.gpu.device.vulkan.btbh_memory_counters"
 typedef struct BTBHGPUSDLMemoryCounters {
     Uint32 version;
@@ -183,6 +187,15 @@ bool btbh_gpu_load_memory_counters_read(uint64_t *allocations, uint64_t *allocat
         *frees = counters->frees;
     }
     return true;
+}
+
+void btbh_gpu_load_memory_counters_test_exchange(SDL_GPUDevice **gpu, void **counters) {
+    void *const previous_gpu = SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters_gpu);
+    void *const previous_counters = SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters);
+    SDL_SetAtomicPointer(&btbh_gpu_load_memory_counters_gpu, (void *)*gpu);
+    SDL_SetAtomicPointer(&btbh_gpu_load_memory_counters, *counters);
+    *gpu = (SDL_GPUDevice *)previous_gpu;
+    *counters = previous_counters;
 }
 
 /* A switch's value with its leading spaces and tabs and its trailing spaces, tabs, CRs and LFs dropped (a host's
@@ -353,6 +366,7 @@ void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, co
     scope->path = path;
     scope->level = level;
     scope->timed = true;
+    scope->renderer_origin = btbh_gpu_load_renderer_depth > 0u;
     /* (Since 0.40.0: SDL's memory counters at the start; a prepare makes no GPU resource and may outlive a device.) */
     const volatile BTBHGPUSDLMemoryCounters *counters = call != BTBH_GPU_LOAD_CALL_MODEL_PREPARE
         ? (const volatile BTBHGPUSDLMemoryCounters *)SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters)
@@ -365,6 +379,15 @@ void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, co
         scope->frees_start = counters->frees;
     }
     scope->started = SDL_GetTicksNS();
+}
+
+void btbh_gpu_load_scope_window(BTBHGPULoadScope *scope, const BTBHGPUWindow *window) {
+    if (!scope->timed || !scope->alloc_known || window == NULL || window->device == NULL || window->device->gpu == NULL) {
+        return;
+    }
+    if (SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters_gpu) != (void *)window->device->gpu) {
+        scope->alloc_known = false;  /* (another device's counters: n/a, not their counts) */
+    }
 }
 
 void btbh_gpu_load_note_block_opened(void) {
@@ -393,6 +416,50 @@ static const char *btbh_gpu_load_alloc_text(char *out, size_t capacity, bool kno
 
 static const char *const btbh_gpu_load_call_names[BTBH_GPU_LOAD_CALL_COUNT] = { "model", "animations", "texture",
     "model_prepare", "model_create" };
+
+/* (Since 0.40.0's review) The last line a call printed at level 2, cut to its size, for the smoke
+   (btbh_gpu_load_test_last_line). Under btbh_gpu_load_lock. */
+static char btbh_gpu_load_last_line[4096];
+
+void btbh_gpu_load_test_last_line(char *out, size_t capacity) {
+    if (out == NULL || capacity == 0u) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_load_lock);
+    (void)snprintf(out, capacity, "%s", btbh_gpu_load_last_line);
+    SDL_UnlockSpinlock(&btbh_gpu_load_lock);
+}
+
+/* A call's line on stdout in one write (as one fprintf was), kept as the last line. */
+static void btbh_gpu_load_print_line(SDL_PRINTF_FORMAT_STRING const char *format, ...) SDL_PRINTF_VARARG_FUNC(1);
+static void btbh_gpu_load_print_line(const char *format, ...) {
+    char stack[2048];
+    char *line = stack;
+    va_list arguments;
+    va_start(arguments, format);
+    const int length = vsnprintf(stack, sizeof(stack), format, arguments);
+    va_end(arguments);
+    if (length < 0) {
+        return;
+    }
+    if ((size_t)length >= sizeof(stack)) {
+        char *heap = malloc((size_t)length + 1u);
+        if (heap != NULL) {
+            va_start(arguments, format);
+            (void)vsnprintf(heap, (size_t)length + 1u, format, arguments);
+            va_end(arguments);
+            line = heap;
+        }
+    }
+    (void)fputs(line, stdout);
+    (void)fflush(stdout);
+    SDL_LockSpinlock(&btbh_gpu_load_lock);
+    (void)snprintf(btbh_gpu_load_last_line, sizeof(btbh_gpu_load_last_line), "%s", line);
+    SDL_UnlockSpinlock(&btbh_gpu_load_lock);
+    if (line != stack) {
+        free(line);
+    }
+}
 
 void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
     if (!scope->timed || btbh_gpu_load_scope_of_thread != scope) {
@@ -432,14 +499,13 @@ void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
     char alloc_mib_text[32];
     char alloc_ms_text[32];
     char frees_text[32];
-    (void)fprintf(
-        stdout,
+    btbh_gpu_load_print_line(
         "BTBH_GPU_LOAD_TIMES call=%s %s path=%s ms=%.2f read_model=%.2f model_bytes=%llu read_image=%.2f "
         "image_bytes=%llu parse=%.2f buffers=%.2f validate=%.2f decode=%.2f png=%llu jpeg=%llu other=%llu mpx=%.3f "
         "convert=%.2f create=%.2f upload=%.2f mips=%.2f geometry_decode=%.2f geometry_upload=%.2f animations=%.2f "
         "batch_submits=%.2f decode_queue=%.2f decode_wait=%.2f decode_stop=%.2f worker_read=%.2f worker_decode=%.2f "
         "jobs=%u share_hits=%u share_misses=%u unshared=%u embedded=%u texture=%.2f sampler=%.2f staging=%.2f "
-        "record=%.2f update=%u blocks_opened=%llu allocs=%s alloc_mib=%s alloc_ms=%s frees=%s\n",
+        "record=%.2f update=%u blocks_opened=%llu allocs=%s alloc_mib=%s alloc_ms=%s frees=%s origin=%s\n",
         scope->line_only ? "texture_stream" : btbh_gpu_load_call_names[scope->call],
         succeeded ? "ok" : "failed",
         scope->path != NULL ? scope->path : "-",
@@ -489,9 +555,9 @@ void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
             (double)scope->alloc_bytes / 1048576.0),
         btbh_gpu_load_alloc_text(alloc_ms_text, sizeof(alloc_ms_text), scope->alloc_known, "%.2f",
             btbh_gpu_load_ms(scope->alloc_ns)),
-        btbh_gpu_load_alloc_text(frees_text, sizeof(frees_text), scope->alloc_known, "%.0f", (double)scope->frees)
+        btbh_gpu_load_alloc_text(frees_text, sizeof(frees_text), scope->alloc_known, "%.0f", (double)scope->frees),
+        scope->renderer_origin ? "renderer" : "host"
     );
-    (void)fflush(stdout);
 }
 
 /* The thread's timed load call, or NULL: the log's level first (one atomic read), so with the log off no thread-local
@@ -1215,6 +1281,7 @@ static BTBHGPUTexture *btbh_gpu_window_texture_create_rgba8_format(
 ) {
     BTBHGPULoadScope load_scope;
     btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_TEXTURE, NULL);
+    btbh_gpu_load_scope_window(&load_scope, window);
     BTBHGPUTexture *texture = btbh_gpu_window_texture_create_rgba8_format_body(
         window, pixels, width, height, generate_mipmaps, filter, wrap, format, report);
     btbh_gpu_load_scope_end(&load_scope, texture != NULL);
@@ -1460,8 +1527,60 @@ BTBHGPUTexture *btbh_gpu_window_texture_create_rgba8_ex(
     );
 }
 
+/* The renderer's own textures (font atlases, scene fallbacks, the grey ramp, the SMAA lookup): the same creates, whose
+   load lines print origin=renderer (since 0.40.0's review; a host's print origin=host). */
+BTBHGPUTexture *btbh_gpu_renderer_texture_create_rgba8(
+    BTBHGPUWindow *window,
+    const uint8_t *pixels,
+    uint32_t width,
+    uint32_t height,
+    BTBHGPUTextureFilter filter,
+    BTBHGPUTextureWrap wrap,
+    BTBHGPUTextureReport *report
+) {
+    btbh_gpu_load_renderer_depth += 1u;
+    BTBHGPUTexture *texture = btbh_gpu_window_texture_create_rgba8(window, pixels, width, height, filter, wrap, report);
+    btbh_gpu_load_renderer_depth -= 1u;
+    return texture;
+}
+
+BTBHGPUTexture *btbh_gpu_renderer_texture_create_r8(
+    BTBHGPUWindow *window,
+    const uint8_t *pixels,
+    uint32_t width,
+    uint32_t height,
+    BTBHGPUTextureFilter filter,
+    BTBHGPUTextureWrap wrap,
+    BTBHGPUTextureReport *report
+) {
+    btbh_gpu_load_renderer_depth += 1u;
+    BTBHGPUTexture *texture = btbh_gpu_window_texture_create_r8(window, pixels, width, height, filter, wrap, report);
+    btbh_gpu_load_renderer_depth -= 1u;
+    return texture;
+}
+
+BTBHGPUTexture *btbh_gpu_renderer_texture_array_create_rgba8(
+    BTBHGPUWindow *window,
+    const uint8_t *const *layer_pixels,
+    uint32_t width,
+    uint32_t height,
+    uint32_t layer_count,
+    uint8_t generate_mipmaps,
+    BTBHGPUTextureFilter filter,
+    BTBHGPUTextureWrap wrap,
+    BTBHGPUTextureColorSpace color_space,
+    BTBHGPUTextureReport *report
+) {
+    btbh_gpu_load_renderer_depth += 1u;
+    BTBHGPUTexture *texture = btbh_gpu_window_texture_array_create_rgba8_ex(
+        window, layer_pixels, width, height, layer_count, generate_mipmaps, filter, wrap, color_space, report);
+    btbh_gpu_load_renderer_depth -= 1u;
+    return texture;
+}
+
 /* btbh_gpu_texture_update_rgba8 and _ex (since 0.40.0 with BTBH_GPU_TEXTURE_UPDATE_BATCHED: into the upload batch,
-   never cycled; RFC 0034). */
+   never cycled; RFC 0034). Only an RGBA8 or RGBA8 sRGB texture is updated (since 0.40.0's review; until then any format
+   but R8 was taken, a render target's BGRA8 or RGBA16F among them, and the copy read 4 bytes a texel into it). */
 static BTBHGPUResult btbh_gpu_texture_update_rgba8_body(
     BTBHGPUTexture *texture,
     const uint8_t *pixels,
@@ -1473,7 +1592,8 @@ static BTBHGPUResult btbh_gpu_texture_update_rgba8_body(
 ) {
     if (texture == NULL || texture->owner == NULL ||
         texture->owner->device == NULL || texture->owner->device->shutdown ||
-        texture->format == SDL_GPU_TEXTUREFORMAT_R8_UNORM ||
+        (texture->format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM &&
+            texture->format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB) ||
         btbh_gpu_texture_is_array(texture) ||
         btbh_gpu_texture_is_heightfield(texture) ||
         pixels == NULL || width == 0u || height == 0u ||
@@ -1579,6 +1699,7 @@ static BTBHGPUResult btbh_gpu_texture_update_rgba8_logged(
     }
     BTBHGPULoadScope load_scope;
     btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_TEXTURE, NULL);
+    btbh_gpu_load_scope_window(&load_scope, texture != NULL ? texture->owner : NULL);
     if (load_scope.timed) {
         load_scope.line_only = streamed;
     }
@@ -1722,6 +1843,7 @@ BTBHGPUTexture *btbh_gpu_window_texture_load_memory_format(
 ) {
     BTBHGPULoadScope load_scope;
     btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_TEXTURE, NULL);
+    btbh_gpu_load_scope_window(&load_scope, window);
     BTBHGPUTexture *texture = btbh_gpu_window_texture_load_memory_format_body(
         window, encoded, encoded_size, generate_mipmaps, filter, wrap, format, report);
     btbh_gpu_load_scope_end(&load_scope, texture != NULL);
@@ -1822,6 +1944,7 @@ BTBHGPUTexture *btbh_gpu_window_texture_load_format(
 ) {
     BTBHGPULoadScope load_scope;
     btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_TEXTURE, path);
+    btbh_gpu_load_scope_window(&load_scope, window);
     BTBHGPUTexture *texture = btbh_gpu_window_texture_load_format_body(
         window, path, generate_mipmaps, filter, wrap, format, report);
     btbh_gpu_load_scope_end(&load_scope, texture != NULL);
@@ -2120,6 +2243,7 @@ BTBHGPUTexture *btbh_gpu_window_texture_array_create_rgba8_ex(
 ) {
     BTBHGPULoadScope load_scope;
     btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_TEXTURE, NULL);
+    btbh_gpu_load_scope_window(&load_scope, window);
     BTBHGPUTexture *texture = btbh_gpu_window_texture_array_create_rgba8_body(window, layer_pixels, width, height,
         layer_count, generate_mipmaps, filter, wrap, color_space, report);
     btbh_gpu_load_scope_end(&load_scope, texture != NULL);

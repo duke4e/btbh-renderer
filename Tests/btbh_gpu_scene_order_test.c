@@ -404,6 +404,7 @@ _Static_assert(BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE == 0 && BTBH_GPU_SCENE_
 #error "BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED is defined with btbh_gpu_texture_update_rgba8_ex (0.40.0)"
 #endif
 _Static_assert(BTBH_GPU_TEXTURE_UPDATE_BATCHED == 1, "the batched update's flag is bit 0");
+_Static_assert(BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES == 2147483648ull, "the reserve's cap is 2 GiB an arena");
 _Static_assert(sizeof(BTBHGPUGeometryStats) == 8u + 16u * 8u + 8u * 4u && offsetof(BTBHGPUGeometryStats,
     vertex_capacity_bytes) == 8u && offsetof(BTBHGPUGeometryStats, reserved) == 136u, "the stats' layout");
 #if UINTPTR_MAX == UINT64_MAX

@@ -427,18 +427,24 @@ timings (R15, R18, R14, R10) are next. No API change. The twins and the library 
 
 Coming in 0.40.0 (`feature/0.40.0-upload-hitches`, from `release/0.39.0`, not released; no shader changes, the 164 byte
 for byte): RFC 0034 phase 1, the upload hitches in v2's kaiju picker (on its Xiaomi five frames of 21-45 ms stay in
-every walk, each one call that allocates GPU memory: four map creates and bison's new arena block). The geometry
+every walk, each one call that looks like a GPU allocation: four map creates and bison's new arena block; the phone
+has no counters to say yet). The geometry
 arenas reuse freed ranges (at once when no frame waits for its canvas, else once it is submitted) and keep emptied
 blocks down to a floor, one block each by default; `btbh_gpu_window_geometry_reserve` opens a session's blocks at a
 moment the host picks and sets the floors; `btbh_gpu_window_geometry_stats`; `btbh_gpu_model_prepared_geometry_bytes`;
 `BTBH_GPU_HAS_GEOMETRY_RESERVE`. `btbh_gpu_texture_update_rgba8_ex` with `BTBH_GPU_TEXTURE_UPDATE_BATCHED` fills a
 recycled texture and its mips in the upload batch without a second image (`BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED`). The
 load log gives every texture made from pixels and every batched update a line, with each step's time, the blocks the
-call opened and SDL's device memory allocations (a counter in the carried SDL patch; `n/a` without it); a plain update
-prints a `call=texture_stream` line at level 2 only. The Swift layer's `GPUGeometryStats`, `geometryStats()`,
-`reserveGeometry(vertexBytes:indexBytes:)` and `updateTexture(...)`. Draws are 0.39.0's; only where later ranges go
-changes. CHIMERA, Tyrian3D and v1 change nothing (Tyrian3D's streamed updates print a `texture_stream` line at level 2
-only).
+call opened, SDL's device memory allocations (a counter in the carried SDL patch; `n/a` without it) and whose texture
+it is (`origin=renderer` or `host`); a plain update prints a `call=texture_stream` line at level 2 only. The reserve
+refuses more than 2 GiB an arena (`BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES`), and the RGBA8 update refuses a texture that
+isn't RGBA8 or RGBA8 sRGB (a render target in the swapchain's BGRA8, an RGBA16F one), which it took before. The Swift
+layer's `GPUGeometryStats`, `geometryStats()`, `reserveGeometry(vertexBytes:indexBytes:)` and `updateTexture(...)`.
+Draws are 0.39.0's; only where later ranges go changes. CHIMERA, Tyrian3D and v1 need no code change (Tyrian3D's
+streamed updates print a `texture_stream` line at level 2 only), but one thing changes for them: once a window's last
+model or shared mesh goes, it keeps an emptied 64 MiB vertex block and a 32 MiB index block (the default floors) until
+it is destroyed or `btbh_gpu_window_geometry_reserve(window, 0, 0, NULL)` is called, where 0.39.0 released them; a
+host that frees its models to give memory back makes that call.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031

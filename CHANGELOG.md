@@ -12,20 +12,23 @@ On `feature/0.40.0-upload-hitches` (from `release/0.39.0` at `66b1eb2fe`, its la
 in), asked for by Be The Bullet Hell v2 through the coordinator. On v2's Xiaomi (n164's ABBA, an 80-press walk) the
 picker's worst frames halved at the median, but the same five frames of 21-45 ms stay in every walk, each one call:
 four map creates that look like new image memory, and bison's geometry create, which looks like a new arena block.
-On Vulkan a new block is a `vkAllocateMemory`; on Metal creating is nearly free and the cost comes at the first touch
-(the Mac's Q11).
+On Vulkan a new block may cost a `vkAllocateMemory` (when SDL has no room for its buffer in the device memory it holds;
+the load log's `allocs=` says which); on Metal creating is nearly free and the cost comes at the first touch (the
+Mac's Q11).
 Phase 1 lets v2 stop allocating in the walk:
 - **1a, the arenas reuse freed ranges:** at once when the window holds no frame waiting for its canvas, else once
   that frame is submitted. Emptied blocks are kept down to a floor (one block by default).
 - **1b, room ahead:** a reserve that opens the blocks a session needs at a moment the host picks and sets the floor;
   stats; a prepared model's bytes.
 - **1c, a recycled texture filled in the upload batch:** `btbh_gpu_texture_update_rgba8_ex` with
-  `BTBH_GPU_TEXTURE_UPDATE_BATCHED`, its mips in the same batch, never cycled, so no GPU memory.
+  `BTBH_GPU_TEXTURE_UPDATE_BATCHED`, its mips in the same batch, never cycled, so SDL makes no second image (the
+  staging is the upload pool's, as a create's).
 - **The load log ties a call to an allocation:** a line for every texture made from pixels and every batched update,
   with each step's time, the arena blocks the call opened and SDL's device memory allocations (a counter the carried
   SDL patch adds; `n/a` without it).
 
-Additive and opt-in apart from the reuse, which changes only where later ranges go: bytes and draws are 0.39.0's. No
+Additive and opt-in apart from the reuse, which changes only where later ranges go (and keeps a window's emptied
+blocks, Changed): bytes and draws are 0.39.0's; and the RGBA8 update now refuses other formats (Fixed). No
 shader changes (164, byte for byte). Design, the proof, v2's answers and the phone's numbers:
 [RFC 0034](docs/rfc/0034-upload-hitches.md) (on `feature/rfc-0034-upload-hitches`), "v2's answers and phase 1 as
 settled".
@@ -38,13 +41,20 @@ settled".
   room left without it is still at least the floor, so one session's blocks stay for the next. `(0, 0)` lowers both
   floors to nothing and releases every emptied block; each arena is set on its own, so `(150 MiB, 0)` releases the
   index arena's emptied blocks. Best effort: ranges summing to the bytes fit unless the free room is cut into runs too
-  small for them. `BTBH_GPU_INVALID_ARGUMENT`, with nothing done, for a NULL window, a window not claimed, or a device
-  NULL or shut down; `BTBH_GPU_DEVICE_FAILURE` when a block can't be made (the blocks opened before it stay and
-  count, and the floors are set). `stats` (NULL: not written): the arenas afterwards.
+  small for them. `BTBH_GPU_INVALID_ARGUMENT`, with nothing done, for a NULL window, a window not claimed, a device
+  NULL or shut down, or a size above `BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES` (SDL's error says so);
+  `BTBH_GPU_DEVICE_FAILURE` when a block can't be made: the floors go back to what they were before the call, and the
+  emptied blocks past them are released, those the call opened included (they count as opened and released).
+  `stats` (NULL: not written): the arenas afterwards.
+- **`BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES`** (2 GiB): the most the reserve takes for an arena, 32 vertex blocks or 64
+  index blocks; about 45 times v2's reserve (45 MiB of vertices, 9 MiB of indices, Q7). Above it the reserve is refused
+  before a block opens, so a negative size cast to `uint64_t` or a units slip doesn't open blocks until SDL fails, or
+  until a phone's memory runs out.
 - **`btbh_gpu_window_geometry_stats(window, stats)` and `BTBHGPUGeometryStats`:** per arena, the blocks holding a
   buffer, their capacity, the bytes used, free (holes, the blocks' unused ends, emptied blocks kept), in the largest
   free run and retired; the floor; the blocks opened and released since the window was made; `reserved[8]`, 0. It
-  first frees the ranges retired for a frame since submitted. `BTBH_GPU_INVALID_ARGUMENT` for a NULL window or stats.
+  first frees the ranges retired for a frame since submitted and releases the emptied blocks past the floors, so a
+  read can release blocks. `BTBH_GPU_INVALID_ARGUMENT` for a NULL window or stats.
 - **`btbh_gpu_model_prepared_geometry_bytes(prepared, vertex_bytes, index_bytes, largest_range_bytes)`:** what the
   create places in the arenas: the primitives' vertices (96 bytes each) and indices (4 bytes each) summed, and the
   largest single range. The same before and after the create (a spent model keeps them); any thread, one call at a
@@ -53,14 +63,18 @@ settled".
 - **`btbh_gpu_texture_update_rgba8_ex(texture, pixels, x, y, width, height, flags)`** and
   **`BTBH_GPU_TEXTURE_UPDATE_BATCHED`** (bit 0). Flags 0 is `btbh_gpu_texture_update_rgba8`. With the flag, on the
   thread that made the device, the copy and the texture's whole mip chain go into the upload batch (made as the plain
-  update makes them, from level 0); on another thread into a command buffer of their own. Either way the texture is
-  never cycled: SDL makes no second image. Frames submitted before the call sample the old pixels (SDL's barriers on
+  update makes them, from level 0); on another thread, or with `BTBH_GPU_UPLOAD_BATCH=0`, into a command buffer of
+  their own. Either way the texture is never cycled: SDL makes no second image. The staging is a range of the upload
+  pool, as a create's, so the update allocates only when the pool grows a chunk, or when the pixels don't fit (larger
+  than the pool, or the pool busy) and get a transfer buffer of their own; on Metal (no pool) they always get one.
+  Frames submitted before the call sample the old pixels (SDL's barriers on
   its one queue order the copy and the blits after their reads); a frame recorded and not yet submitted (a scene
   presented, its canvas not yet) is submitted after the batch and samples the new ones. What the host guarantees:
   (1) no frame waiting for its canvas samples the texture, unless it should show the new pixels; (2) no compute work
   of the host's still samples it (SDL's barrier covers the vertex and fragment shaders' reads); (3) one call at a time
   on the texture, none during its destroy. The texels and mips are the plain update's, to the byte. Refusals as the
-  plain update's, and `BTBH_GPU_INVALID_ARGUMENT` for an unknown flag bit.
+  plain update's (a texture not RGBA8 or RGBA8 sRGB among them, Fixed), and `BTBH_GPU_INVALID_ARGUMENT` for an
+  unknown flag bit.
 - **`BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED`.**
 - **The load log** (`BTBH_GPU_LOG_LOADS`, for the Mac's next ABBA):
   - **Every texture made from pixels is a load call of its own** (`call=texture`, `path=-`):
@@ -75,13 +89,21 @@ settled".
     `staging=` (the staging bought and the pixels copied into it) and `record=` (the upload's recording, a batch submit
     included), whose sum is `upload=`; `update=` (the texture updates in the call); `blocks_opened=` (the arena blocks
     the call opened: a `model_create`'s, a load's); and `allocs=`, `alloc_mib=`, `alloc_ms=`, `frees=`: the device
-    memory blocks SDL allocated during the call (count, MiB, time in `vkAllocateMemory`) and the blocks it freed.
+    memory blocks SDL allocated during the call (count, MiB, time in `vkAllocateMemory`) and the blocks it freed. SDL
+    allocates only when none of its blocks has room: a resource of 2 MiB or less in a new block of 16 MiB, a larger
+    one in a block of its size rounded up to a multiple of 64 MiB, a transfer buffer (staging) in one of its exact
+    size. The counters are one device's (the first made while no live device had them): a call on another live
+    device's window says `n/a` for the four. They are read without SDL's lock (one aligned 64-bit load each, on the
+    64-bit targets the renderer builds for).
+  - **`origin=`, last on every level-2 line:** `renderer` for a texture the renderer makes for itself (a font atlas,
+    the scene's fallback textures and grey ramp, the SMAA lookup), `host` for the rest, so a reader of the log doesn't
+    take the renderer's textures for the host's maps.
   - The sums' lines keep their words; the texture creates and uploads they count now include these calls.
 - **SDL's memory counters** in `patches/sdl-vk-pipeline-cache.patch` (memory counters version 1): SDL's Vulkan backend
   counts its device memory allocations (count, bytes, time, failures) and frees under its allocator lock, in a struct
   published as the device property `SDL.gpu.device.vulkan.btbh_memory_counters`. The renderer finds it when it makes
   the device and forgets it before destroying it. Two clock reads per allocation or free, which are rare. The patch
-  reaches Android through `tools/build-android.sh` (its stamp is the patch's hash) and a desktop build with
+  reaches Android through v2's `tools/build-android.sh` (its stamp is the patch's hash) and a desktop build with
   `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`. Without it (an unpatched SDL, Metal, D3D12) the fields read `n/a`.
 - **The Swift layer:** `GPUGeometryStats` (an `Arena` each for vertices and indices); `GPUWindowProbe.geometryStats()`
   and `reserveGeometry(vertexBytes:indexBytes:)`, and `GPUPlatform`'s pass-throughs; `GPUModelPrepared`'s
@@ -97,15 +119,28 @@ settled".
   lowest offset); a block opens only when none does. A freed range is free at once when the window holds no frame
   recorded and not yet submitted (`window->pending_command`); otherwise it is retired, and freed at the first check
   after that frame is submitted or dropped: the window's frame start, a placement, a release, the reserve and the
-  stats. An emptied block is kept while the free room without it would fall below the floor, else released (the
-  largest first) and taken out of the array. A window starts with no block and floors of one block each. While a
-  window's ranges fit its first block and nothing is freed, they go where they went before; after a free, or once a
-  second block opens (a small range can now fill an older block's tail), later ranges' offsets differ, which were
-  never part of the contract.
+  stats. Emptied blocks are released, the largest first, while the free room without them stays at least the floor,
+  and taken out of the array; one whose room the floor needs is kept, and a smaller one may still go. A window starts
+  with no block and floors of one block each. While a window's ranges fit its first block and nothing is freed, they
+  go where they went before; after a free, or once a second block opens (a small range can now fill an older block's
+  tail), later ranges' offsets differ, which were never part of the contract.
+- **A window keeps an emptied block of each arena** (the default floors): once its last model and shared mesh go, a
+  window holds a 64 MiB vertex block and a 32 MiB index block (or a larger one-range block) until it is destroyed or
+  `btbh_gpu_window_geometry_reserve(window, 0, 0, NULL)` lowers the floors, where 0.39.0 released a block with its last
+  range. No host's code needs to change; a host that frees its models to give memory back calls the reserve with 0.
 - **A failed `load_ex` frees its ranges** (the create-prepared note (3)): a `load_ex` that fails on a CPU step after
   some primitives were uploaded frees them like any other, and they are reused; until 0.40.0 they stayed holes.
 - **`btbh_gpu.h`:** `BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS`' note (a destroyed shared mesh's range is reused, not a
   hole); the load log's paragraph; the create-prepared note (3).
+
+#### Fixed
+
+- **`btbh_gpu_texture_update_rgba8` and `_ex` refuse a texture that isn't RGBA8 or RGBA8 sRGB** (from before 0.40.0,
+  found by the review). They refused only an R8 atlas, so a render target (in the swapchain's format, BGRA8 on this
+  PC, or RGBA16F with `BTBH_GPU_RENDER_TARGET_FRAME_FORMAT`) or an RGBA16F capture took the call, and the copy wrote
+  4 bytes a texel into it: a BGRA8 target got its red and blue swapped, and an RGBA16F one read 8 bytes a texel from a
+  staging range of 4, past its end. Now `BTBH_GPU_INVALID_ARGUMENT`, batched or not. No check updated such a texture;
+  a host that did gets the refusal.
 
 #### Identity
 
@@ -125,7 +160,8 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   first run failed `btbh_gpu_scene_runs_smoke` and its `_runs_verify` twin, which held 0.39.0's rule that a block's
   buffers go with its last range; they now check that the emptied blocks stay for the floor after the model and go
   with a reserve of 0. The next run lost the TAAU smoke's two-window determinism in `boxes_all` (40 of 56 frames), as
-  once in 0.39.0's checks (the smoke calls nothing new); alone it passed three times, and in the merge's run.
+  once in 0.39.0's checks (the smoke calls nothing new); alone it passed three times, and in the merge's run. With
+  the review's fixes (Review 1): 96/96 again in one run, 164 shaders, the headers on their own.
 - **`btbh_gpu_geometry_reuse_smoke`** (new; hidden windows, a debug device; skipped with no device, 77):
   - **reuse:** a shared mesh destroyed with no frame pending gives its range back at once; the next mesh of its size
     takes the same offsets, opens no block (the stats say so) and draws byte for byte as a mesh with buffers of its
@@ -136,34 +172,52 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   - **the floor and the reserve:** the default floor keeps each arena's emptied block; a reserve of 100 and 40 MiB
     opens exactly one more block of each, the same again none; 150 MiB with an index floor of 0 opens one vertex
     block and releases the index blocks; `(0, 0)` releases every emptied block, and with a floor of 0 a block goes
-    with its last range; the refusals;
+    with its last range; the refusals; above the cap (2 GiB + 1 for either arena, and `UINT64_MAX`) the reserve is
+    refused with nothing opened and the floors kept, and SDL's error names the cap; with a test hook failing every
+    open after the first, a reserve of 192 and 96 MiB fails, the floors are back at 64 and 32 MiB and the arena back
+    to one block (one opened, one released), the index arena untouched; exactly 2 GiB is taken (its first open made
+    to fail: a failure, not a refusal);
+  - **the trim past a kept block:** an emptied one-range block of 40 MiB of indices and an emptied 32 MiB block, the
+    index floor 36 MiB (set while the 40 MiB range is retired): the 40 MiB block stays for the floor and the 32 MiB
+    one goes;
   - **a prepared model's bytes,** for six fixtures (`flat-cube` 3456 + 144, unindexed 3456 + 0, skinned 3456 + 144,
     `layered-rig` 3168 + 0, `skinned-two-part` 768 + 48 with a largest range of 384, `sparse-attributes-and-indices`
     288 + 12): the used bytes the create adds, the same once the prepared model is spent, given back by the destroy;
   - **the batched update:** 1024² sRGB and linear (11 levels) and 256 × 64 sRGB (9): every level equals a fresh
     create's and a plain update's, whole and for a region; it counts as a texture upload in the batch (no command
-    buffer of its own); the refusals;
+    buffer of its own); the refusals, an RGBA16F texture among them (batched and plain), and the render target, in the
+    swapchain's BGRA8 here (SDL format 12);
   - **the load log:** a create and a batched update are two calls, with the texture and its sampler once and the
     staging copy and the mips twice; a streamed update prints its line, unsummed; a `model_create` on a window with
-    no block says `blocks_opened=2`, the next `0`.
-- **The retire rule's mutation** (by hand, reverted): with a range freed at once though a frame is pending, the retire
-  check fails: the mesh made meanwhile takes the destroyed mesh's range, and the pending frame, captured, differs from
-  the destroyed mesh's picture (the upload landed before its draws).
+    no block says `blocks_opened=2`, the next `0`; the window's first scene's fallback textures say
+    `origin=renderer`, a host's texture `origin=host`; with stand-in counters swapped in by a test hook, a call on
+    another device's window says `n/a` for the four allocation fields, and on the counted device's `allocs=0`.
+- **The retire rule's mutation** (by hand, reverted; re-run for the review): with a range freed at once though a frame
+  is pending, the smoke fails at its first retire check, "a mesh destroyed while a frame is pending is retired, not
+  free" (0 bytes retired), and stops there (`expect` asserts), so the capture comparison after it isn't reached. A
+  run with that check left out, to see the picture differ, wasn't made.
+- **The trim's mutation** (by hand, reverted): with the trim stopping at the first emptied block the floor needs (here
+  the largest, where the trim stopped before the review), the new trim check fails (both blocks kept).
 - **SDL's counters,** in a build with `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON` (the patch applied to SDL `4efb4a0d9`):
-  the smoke finds them; its 4096 × 4160 texture (65 MiB, past SDL's 64 MiB blocks) logs `allocs=2 alloc_mib=193.0
-  alloc_ms=0.51` (its image and its staging), the small textures `allocs=0`; `btbh_gpu_pipeline_cache_smoke` passes
+  the smoke finds them; its 4096 × 4160 texture (65 MiB) logs `allocs=2 alloc_mib=193.0 alloc_ms=0.51`: its image in
+  an allocation of 128 MiB (65 MiB rounded up to a multiple of 64) and its staging in one of 65 MiB (a transfer
+  buffer's exact size); the small textures `allocs=0`; `btbh_gpu_pipeline_cache_smoke` passes
   on that build. The `model_create` that opened two blocks logs `allocs=0`: SDL placed them in device memory it
   already held from the smoke's earlier checks. Without the patch every call's four fields say `n/a`.
 - **`btbh_gpu_model_prepare_smoke`:** its comparison of `load_ex`'s and the prepared create's arenas now compares each
   block's capacity, used bytes, live and retired counts and free runs, and the buffer's bytes up to its last free run.
-- **`btbh_gpu_scene_order_test`:** the two `HAS_` macros, the flag's bit and the stats' layout (`_Static_assert`s).
+- **`btbh_gpu_scene_order_test`:** the two `HAS_` macros, the flag's bit, the reserve's cap and the stats' layout
+  (`_Static_assert`s).
 - **`swift test` with the GPU tests** (`BTBH_ENABLE_GPU_TESTS=1`, linked against this build's libraries, on the merge):
   316 tests, 2 skipped (the interactive file dialog, the high-density display), 0 failures, no warnings. The new
   `testGeometryReserveAndReuseThroughSwift` (a prepared `flat-cube`'s bytes, 36 × 96 and 36 × 4, are what its create
   places; a second create reuses the freed ranges, no block opened; the floor keeps the emptied block; a reserve of
-  100 and 40 MiB opens one block of each, the same again none; `(0, 0)` releases them; a shut-down probe throws) and
+  100 and 40 MiB opens one block of each, the same again none; `(0, 0)` releases them; above 2 GiB an arena, and
+  `UInt64.max`, the reserve throws and changes nothing; a shut-down probe throws) and
   `testBatchedTextureUpdateThroughSwift` (a mipmapped texture updated batched and plain, whole and a region; the
-  refusals' words).
+  refusals' words). With the review's fixes: 316 tests, 2 skipped, 0 failures, no warnings again; the first run failed
+  only `testProductionFontAtlasUsesLegacyRaylibRasterizationContract`, which reads `btbh_gpu_font.c` for the atlas's
+  create and now looks for the renderer's twin of it (N8).
 
 #### Decisions (the renderer's, recorded in the RFC)
 
@@ -247,10 +301,11 @@ reuse is inside the renderer, and v2's geometry and maps draw as before. What v2
 9. **Measure (with the Mac):** `BTBH_GPU_LOG_LOADS=2` on the phone. A map's line is `call=texture` with `update=0` (a
    create) or `update=1` (a refill); the fog (`v2-render/src/fog.rs` 487), the minimap (`v2-game/src/minimap.rs` 452,
    482, 586) and the grading LUT (`visuals.rs` 1242) print `call=texture_stream` lines, which a reader of the walk
-   drops. The Android build rebuilds SDL with the changed patch on its own (`tools/build-android.sh` 131-142, the
-   stamp is the patch's hash), so `allocs=` has numbers there. On the desktop `tools/stage_prebuilt.py` rebuilds SDL
-   only when the CMake option changes (113-117) and checks only the old hook's name (96, 132-134): stage again with
-   `--build` for the counters, and the check can look for `btbh_memory_counters`. No v2 code parses these lines (only
+   drops. The Android build rebuilds SDL with the changed patch on its own (v2's `tools/build-android.sh` 131-142,
+   the stamp is the patch's hash), so `allocs=` has numbers there. On the desktop v2's `tools/stage_prebuilt.py`
+   rebuilds SDL only when the CMake option changes (113-117) and checks only the old hook's name (96, 132-134): stage
+   again with `--build` for the counters, and the check can look for `btbh_memory_counters`. No v2 code parses these
+   lines (only
    `tools/gpu_cost.py` reads lines, the `BTBH_GPU_COST` ones), so the new fields break nothing.
 10. **`docs/switches.md`:** no row (16-18: v2's code names no load-log variable).
 
@@ -269,8 +324,8 @@ reuse is inside the renderer, and v2's geometry and maps draw as before. What v2
   can cost two (its image and its staging).
 - **On Metal** the reuse and 1c save a first touch of new memory, not a costly create (Q11), and the counters read
   `n/a`.
-- **The plain update is unchanged:** a command buffer of its own, cycling the texture on a whole overwrite (SDL makes a
-  second image when the first is still in use).
+- **The plain update is unchanged** but for the refusal (Fixed): a command buffer of its own, cycling the texture on a
+  whole overwrite (SDL makes a second image when the first is still in use).
 
 #### For the Mac (only it can check)
 
@@ -280,6 +335,47 @@ reuse is inside the renderer, and v2's geometry and maps draw as before. What v2
 - **On macOS:** `swift build` and the two new Swift tests with the GPU tests; `btbh_gpu_geometry_reuse_smoke` on Metal
   (its allocation check prints `n/a` there).
 - **The iPhone's half of Q11** is still open.
+
+#### Review 1 (an independent review of `18d1cf12a`)
+
+No blockers; two should-fix findings and thirteen nits, all taken (N2, N3, N8, N9 and N10 in the code, with smoke
+checks; the rest in the docs):
+- **S1, a block isn't always a `vkAllocateMemory`:** SDL places a buffer in device memory it already holds when some
+  has room (the smoke's `model_create` that opened two blocks logged `allocs=0`). The header's arena and reserve notes
+  and the summary above say a block opened may cost one, and that `allocs=` says which.
+- **S2, a batched update can allocate:** only "no second image" holds. Its staging is the upload pool's, as a
+  create's, and allocates when the pool grows a chunk, or when the pixels are larger than the pool or the pool is busy
+  (a transfer buffer of their own); Metal has no pool. The header, Added, the summary and the Swift doc say so.
+- **N1, SDL's allocation sizes:** the load log's paragraph and the counters' check give SDL's rule (a resource of 2 MiB
+  or less in a new 16 MiB block, a larger one in its size rounded up to a multiple of 64 MiB, a transfer buffer in
+  its exact size); the smoke's 193.0 MiB is the 65 MiB image's 128 MiB and its 65 MiB staging.
+- **N2, the trim past a kept block:** when the floor needed the largest emptied block's room, the trim stopped there,
+  so a smaller one that could go stayed (an emptied 200 MiB one-range block and a 64 MiB block under a floor of 150
+  MiB kept both). It now passes over a block the floor needs and releases the largest of the others, one at a time.
+  The new smoke check fails with the old stop put back by hand (Checks).
+- **N3, the reserve's cap and a failed reserve's floors:** `BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES` (Added) refuses a
+  mistaken size before a block opens; a reserve whose block can't be made puts the floors back and releases what it
+  opened past them, where it left the asked floors in force. A test hook, `btbh_gpu_geometry_test_fail_opens_after`
+  (`btbh_gpu_internal.h`, test-only), fails the opens for the smoke.
+- **N4:** `tools/check.sh` skips `btbh_gpu_geometry_reuse_smoke` with `SKIP_GPU_TESTS=1`, as `check.ps1` does.
+- **N5, the retire rule's mutation as a re-run shows it:** Checks says what fails (the first retire check, which
+  stops the smoke before the capture comparison); the RFC says the same.
+- **N6, N7 (`CONSUMERS.md`):** the spikes "look like" allocations (the phone has no counters yet); CHIMERA, Tyrian3D
+  and v1 need no code change, but a window now keeps an emptied vertex and index block (96 MiB) after its last range
+  goes, until it is destroyed or `reserve(0, 0)`. Changed says so too.
+- **N8, the renderer's own textures in the log:** every level-2 line ends with `origin=renderer` or `origin=host`
+  (Added). The font atlases, the scene's fallback textures, its grey ramp and the SMAA lookup are made through
+  internal twins of the creates (`btbh_gpu_renderer_texture_create_rgba8`, `_r8` and `_array_create_rgba8`,
+  `btbh_gpu_internal.h`) that mark them; the Swift source check of the font atlas's create names the twin.
+- **N9, a second live device:** its windows' calls print `n/a` for the four allocation fields, not the first device's
+  counts; the header says the counters are read without SDL's lock. Two test hooks (`btbh_gpu_internal.h`) let the
+  smoke check both sides: `btbh_gpu_load_memory_counters_test_exchange` swaps the counted device and its counters,
+  and `btbh_gpu_load_test_last_line` gives the last line printed.
+- **N10, the RGBA8 update of other formats** (from before 0.40.0): Fixed.
+- **N11 (the RFC):** its `btbh_gpu_scene.c` lines are this branch's (24265, 26579, 26858, 27139).
+- **N12:** `tools/build-android.sh` and `tools/stage_prebuilt.py` are named as v2's.
+- **N13:** the stats entry says the stats also settle and trim; the update's notes say `BTBH_GPU_UPLOAD_BATCH=0` gives
+  a command buffer of its own on the device thread too.
 
 ### 0.39.0: the lean lamp twins' cost at night (RFC 0033, phases 2 and 3)
 

@@ -12,17 +12,22 @@
  *   upload batch is submitted first). After the canvas the range is free and the next mesh takes it.
  * - The floor and the reserve: an emptied block is kept by the default floor (one block); a reserve opens exactly the
  *   blocks its room needs (none when the room is there) and sets the floors; reserve(0, 0) releases every emptied
- *   block; refusals.
+ *   block; refusals; above BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES an arena it is refused with nothing done, and when a
+ *   block can't be made (a test hook fails the opens) the floors go back and the blocks it opened past them go.
+ * - The trim past a kept block: with an emptied one-range block of 40 MiB and an emptied 32 MiB block, and an index
+ *   floor of 36 MiB between them, the 40 MiB block stays for the floor and the 32 MiB one goes.
  * - A prepared model's bytes: for fixture models, the sums equal the stats' used bytes the create adds, the same once
  *   spent; destroying the model gives them back.
  * - The batched update: every mip level of a texture updated in the batch (whole, and a region) equals a fresh
  *   create's and a plain update's, sRGB and linear, square and not; it is counted as a batched texture upload (no
- *   command buffer of its own); refusals.
+ *   command buffer of its own); refusals, a texture not RGBA8 or RGBA8 sRGB among them (an RGBA16F texture; the
+ *   render target unless the swapchain's format is RGBA8).
  * - The load log: a texture create and a batched update are calls of their own with the sampler and the staging copy
  *   timed, the update counted; an update without the flag prints its line only (call=texture_stream, never summed); a
  *   model create on a fresh window counts the blocks it opened; with patches/sdl-vk-pipeline-cache.patch's memory
- *   counters (a build with BTBH_SDL_PATCH_PIPELINE_CACHE=ON) a texture bigger than SDL's 64 MiB blocks counts an
- *   allocation, and without them the calls say n/a.
+ *   counters (a build with BTBH_SDL_PATCH_PIPELINE_CACHE=ON) a texture over 64 MiB counts an allocation, and without
+ *   them the calls say n/a; a call on another device's window says n/a (stand-in counters swapped in by a test hook);
+ *   the renderer's own textures (a window's first scene's fallbacks) say origin=renderer, a host's origin=host.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -31,6 +36,7 @@
 #include "btbh_gpu_smoke_present.h"
 #include "btbh_gpu_internal.h"
 
+#include <SDL3/SDL_error.h>
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
@@ -638,6 +644,84 @@ static void check_floor_and_reserve(BTBHGPUDevice *device) {
     stats = stats_of(smoke.window);
     expect(stats.vertex_blocks == 0u && stats.vertex_blocks_opened == 4u && stats.vertex_blocks_released == 4u,
         "with a floor of 0 a block goes with its last range");
+
+    /* (Since 0.40.0's review) The cap: above BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES (2 GiB) an arena, nothing is done. */
+    assert(btbh_gpu_window_geometry_reserve(smoke.window, 64u * MIB, 32u * MIB, &stats) == BTBH_GPU_OK);
+    const BTBHGPUGeometryStats capped = stats_of(smoke.window);
+    (void)SDL_ClearError();
+    expect(btbh_gpu_window_geometry_reserve(smoke.window, BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES + 1u, 0u, &out) ==
+            BTBH_GPU_INVALID_ARGUMENT &&
+        btbh_gpu_window_geometry_reserve(smoke.window, 0u, BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES + 1u, &out) ==
+            BTBH_GPU_INVALID_ARGUMENT &&
+        btbh_gpu_window_geometry_reserve(smoke.window, UINT64_MAX, UINT64_MAX, &out) == BTBH_GPU_INVALID_ARGUMENT &&
+        strstr(SDL_GetError(), "BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES") != NULL,
+        "a reserve above 2 GiB an arena (a negative size cast included) is refused, and SDL's error says why");
+    stats = stats_of(smoke.window);
+    expect(stats.vertex_blocks_opened == capped.vertex_blocks_opened &&
+        stats.index_blocks_opened == capped.index_blocks_opened && stats.vertex_floor_bytes == 64u * MIB &&
+        stats.index_floor_bytes == 32u * MIB, "  no block opened, the floors as they were");
+    /* A block that can't be made (the hook fails every open after the first): the floors go back, and the emptied
+       blocks past them go, so the arena is back to one block (the floor of 64 MiB needs one). */
+    btbh_gpu_geometry_test_fail_opens_after(1u);
+    const BTBHGPUResult failed = btbh_gpu_window_geometry_reserve(smoke.window, 192u * MIB, 96u * MIB, &out);
+    btbh_gpu_geometry_test_fail_opens_after(UINT32_MAX);
+    expect(failed == BTBH_GPU_DEVICE_FAILURE, "a reserve whose second block can't be made reports the failure");
+    expect(out.vertex_floor_bytes == 64u * MIB && out.index_floor_bytes == 32u * MIB,
+        "  the floors are as before the call (not 192 and 96 MiB)");
+    expect(out.vertex_blocks == 1u && out.vertex_blocks_opened == capped.vertex_blocks_opened + 1u &&
+        out.vertex_blocks_released == capped.vertex_blocks_released + 1u && out.index_blocks == 1u &&
+        out.index_blocks_opened == capped.index_blocks_opened,
+        "  one block opened and one released: back to one block; the index arena untouched");
+    /* At the cap the reserve is taken (its first block fails here: a failure, not a refusal). */
+    btbh_gpu_geometry_test_fail_opens_after(0u);
+    const BTBHGPUResult at_cap = btbh_gpu_window_geometry_reserve(smoke.window, BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES,
+        BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES, &out);
+    btbh_gpu_geometry_test_fail_opens_after(UINT32_MAX);
+    expect(at_cap == BTBH_GPU_DEVICE_FAILURE && out.vertex_floor_bytes == 64u * MIB && out.vertex_blocks == 1u,
+        "a reserve of exactly 2 GiB is taken (not refused)");
+    close_smoke(&smoke);
+}
+
+/* (Since 0.40.0's review) The trim goes past an emptied block the floor needs: an emptied one-range block of 40 MiB of
+   indices and an emptied 32 MiB index block, the index floor 36 MiB. Until then the trim stopped at the largest. */
+static void check_trim_past_kept(BTBHGPUDevice *device) {
+    puts("-- the trim past a block the floor keeps");
+    SmokeWindow smoke;
+    open_smoke(device, &smoke);
+    const MeshData box = shape(0u);
+    /* 40 MiB of indices (all 0): a range past the 32 MiB blocks, in a block of its own size. */
+    const uint32_t large_count = 10u * MIB;
+    uint32_t *zeros = calloc(large_count, sizeof(uint32_t));
+    assert(zeros != NULL);
+    BTBHGPUCustomMeshReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUCustomMesh *large = btbh_gpu_window_custom_mesh_create_ex(smoke.window, box.vertices, bytes_of(&box),
+        box.vertex_count, zeros, large_count, BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS, &report);
+    free(zeros);
+    assert(large != NULL);
+    const BTBHGPUGeometryStats one = stats_of(smoke.window);
+    expect(one.index_blocks == 1u && one.index_capacity_bytes == 40u * MIB,
+        "a mesh of 40 MiB of indices opens an index block of its own size");
+    BTBHGPUCustomMesh *small = create_mesh(smoke.window, &box, true);
+    const BTBHGPUGeometryStats two = stats_of(smoke.window);
+    expect(two.index_blocks == 2u && two.index_capacity_bytes == 72u * MIB, "a small mesh opens a 32 MiB block beside it");
+    btbh_gpu_custom_mesh_destroy(small);
+    /* The large mesh destroyed while a frame is pending is retired, so the floor is set before its block empties. */
+    BTBHGPUCustomMesh *own = create_mesh(smoke.window, &box, false);
+    present_scene(&smoke, own);
+    assert(smoke.window->pending_command != NULL);
+    btbh_gpu_custom_mesh_destroy(large);
+    BTBHGPUGeometryStats out;
+    assert(btbh_gpu_window_geometry_reserve(smoke.window, two.vertex_floor_bytes, 36u * MIB, &out) == BTBH_GPU_OK);
+    expect(out.index_blocks == 2u && out.index_blocks_opened == two.index_blocks_opened &&
+        out.index_retired_bytes == 40u * MIB && out.index_floor_bytes == 36u * MIB,
+        "an index floor of 36 MiB, the 40 MiB range retired: nothing opened or released");
+    finish_frame(&smoke);
+    btbh_gpu_custom_mesh_destroy(own);
+    const BTBHGPUGeometryStats trimmed = stats_of(smoke.window);
+    expect(trimmed.index_retired_bytes == 0u && trimmed.index_blocks == 1u &&
+        trimmed.index_capacity_bytes == 40u * MIB && trimmed.index_blocks_released == two.index_blocks_released + 1u,
+        "both emptied: the 40 MiB block stays for the floor (32 MiB left without it), the 32 MiB one goes (40 left)");
     close_smoke(&smoke);
 }
 
@@ -805,6 +889,27 @@ static void check_batched_update(BTBHGPUDevice *device) {
         btbh_gpu_texture_update_rgba8_ex(small, texel, 1u, 0u, 1u, 1u, BTBH_GPU_TEXTURE_UPDATE_BATCHED) ==
             BTBH_GPU_INVALID_ARGUMENT, "the refusals (an unknown flag, no texture, a region outside it)");
     btbh_gpu_texture_destroy(small);
+    /* (Since 0.40.0's review) Only an RGBA8 or RGBA8 sRGB texture takes RGBA8 pixels: an RGBA16F texture is refused,
+       and the render target (the swapchain's format) unless that is RGBA8. */
+    BTBHGPUTextureReport empty_report;
+    memset(&empty_report, 0, sizeof(empty_report));
+    BTBHGPUTexture *wide = btbh_gpu_window_texture_create_empty(smoke.window, 4u, 4u,
+        SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, &empty_report);
+    assert(wide != NULL);
+    uint8_t texels[4u * 4u * 4u];
+    memset(texels, 0x7f, sizeof(texels));
+    expect(btbh_gpu_texture_update_rgba8(wide, texels, 0u, 0u, 4u, 4u) == BTBH_GPU_INVALID_ARGUMENT &&
+        btbh_gpu_texture_update_rgba8_ex(wide, texels, 0u, 0u, 4u, 4u, BTBH_GPU_TEXTURE_UPDATE_BATCHED) ==
+            BTBH_GPU_INVALID_ARGUMENT, "an RGBA16F texture is refused, batched or not (it isn't RGBA8)");
+    btbh_gpu_texture_destroy(wide);
+    const bool target_rgba8 = smoke.target->format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ||
+        smoke.target->format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+    const BTBHGPUResult target_result = btbh_gpu_texture_update_rgba8(smoke.target, texels, 0u, 0u, 4u, 4u);
+    char what[200];
+    (void)snprintf(what, sizeof(what), "the render target (SDL format %d) is %s", (int)smoke.target->format,
+        target_rgba8 ? "RGBA8: updated" : "not RGBA8: refused");
+    expect(target_rgba8 ? target_result == BTBH_GPU_OK : target_result == BTBH_GPU_INVALID_ARGUMENT, what);
     close_smoke(&smoke);
 }
 
@@ -813,11 +918,24 @@ static void check_load_log(BTBHGPUDevice *device) {
     SmokeWindow smoke;
     open_smoke(device, &smoke);
     btbh_gpu_load_log_test_set_level(2u);
+    /* (Since 0.40.0's review) Whose texture a line is: the renderer's own (the scene's fallback textures, made at the
+       window's first scene) say origin=renderer; a host's say origin=host. */
+    char line[4096];
+    const MeshData box = shape(0u);
+    BTBHGPUCustomMesh *drawn = create_mesh(smoke.window, &box, false);
+    free(render(&smoke, drawn));
+    btbh_gpu_custom_mesh_destroy(drawn);
+    btbh_gpu_load_test_last_line(line, sizeof(line));
+    expect(strstr(line, "call=texture ok ") != NULL && strstr(line, " origin=renderer\n") != NULL,
+        "the window's first scene makes its fallback textures: their lines say origin=renderer");
     BTBHGPULoadScope before;
     uint32_t calls_before = 0u;
     btbh_gpu_load_times_totals(&before, &calls_before, NULL, NULL);
     uint8_t *pixels = pattern(256u, 256u, 4u);
     BTBHGPUTexture *texture = make_texture(smoke.window, pixels, 256u, 256u, BTBH_GPU_TEXTURE_COLOR_SPACE_SRGB);
+    btbh_gpu_load_test_last_line(line, sizeof(line));
+    expect(strstr(line, "call=texture ok ") != NULL && strstr(line, " origin=host\n") != NULL,
+        "a host's texture's line says origin=host (the last field)");
     assert(btbh_gpu_texture_update_rgba8_ex(texture, pixels, 0u, 0u, 256u, 256u, BTBH_GPU_TEXTURE_UPDATE_BATCHED) ==
         BTBH_GPU_OK);
     BTBHGPULoadScope after;
@@ -865,7 +983,8 @@ static void check_load_log(BTBHGPUDevice *device) {
     uint64_t allocations = 0u;
     const bool counted = btbh_gpu_load_memory_counters_read(&allocations, NULL, NULL);
     printf("SDL's memory counters (patches/sdl-vk-pipeline-cache.patch): %s\n", counted ? "available" : "n/a");
-    /* A texture bigger than SDL's 64 MiB blocks takes memory of its own (4096x4160 RGBA8: 65 MiB). */
+    /* A texture over 64 MiB (4096x4160 RGBA8: 65 MiB) takes an allocation of its own (on Vulkan its size rounded up
+       to a multiple of 64 MiB: 128 MiB), and its staging a transfer buffer of its exact size. */
     const uint32_t big_width = 4096u;
     const uint32_t big_height = 4160u;
     uint8_t *big = calloc((size_t)big_width * big_height, 4u);
@@ -886,6 +1005,30 @@ static void check_load_log(BTBHGPUDevice *device) {
     }
     btbh_gpu_texture_destroy(large);
     free(big);
+
+    /* (Since 0.40.0's review) SDL's counters are one device's: a call on another device's window says n/a. Zeroed
+       counters of a stand-in device are swapped in, so this window's device is the other one; then the same counters
+       as this window's device's, which count (0: nothing adds to them). The real pair is put back. */
+    static uint64_t stand_in_counters[16];
+    static int stand_in_device;
+    SDL_GPUDevice *saved_gpu = (SDL_GPUDevice *)(void *)&stand_in_device;
+    void *saved_counters = stand_in_counters;
+    btbh_gpu_load_memory_counters_test_exchange(&saved_gpu, &saved_counters);
+    uint8_t texel[4] = { 9u, 8u, 7u, 6u };
+    BTBHGPUTexture *other = make_texture(smoke.window, texel, 1u, 1u, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
+    btbh_gpu_load_test_last_line(line, sizeof(line));
+    expect(strstr(line, " allocs=n/a alloc_mib=n/a alloc_ms=n/a frees=n/a ") != NULL,
+        "a call on another device's window says n/a for SDL's allocations");
+    btbh_gpu_texture_destroy(other);
+    SDL_GPUDevice *own_gpu = smoke.window->device->gpu;
+    void *own_counters = stand_in_counters;
+    btbh_gpu_load_memory_counters_test_exchange(&own_gpu, &own_counters);
+    other = make_texture(smoke.window, texel, 1u, 1u, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
+    btbh_gpu_load_test_last_line(line, sizeof(line));
+    expect(strstr(line, " allocs=0 alloc_mib=0.0 alloc_ms=0.00 frees=0 ") != NULL,
+        "  and on the counted device's window it counts");
+    btbh_gpu_texture_destroy(other);
+    btbh_gpu_load_memory_counters_test_exchange(&saved_gpu, &saved_counters);
     btbh_gpu_load_log_test_set_level(0u);
     close_smoke(&smoke);
 }
@@ -932,6 +1075,7 @@ int main(void) {
     check_reuse(device);
     check_retire(device);
     check_floor_and_reserve(device);
+    check_trim_past_kept(device);
     check_prepared_bytes(device);
     check_batched_update(device);
     check_load_log(device);

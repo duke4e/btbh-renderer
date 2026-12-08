@@ -124,6 +124,9 @@ void btbh_gpu_geometry_range_release(
 /* The arena's retired ranges made free when its window holds no pending frame, then its emptied blocks trimmed to the
    floor. At the window's frame start, and inside the calls that read or place. */
 void btbh_gpu_geometry_arena_settle(BTBHGPUGeometryArena *arena, SDL_GPUDevice *device);
+/* Test-only (btbh_gpu_geometry_reuse_smoke, since 0.40.0's review): after `opens` more blocks every block open fails, as
+   if SDL could not make the buffer (SDL's error says so); UINT32_MAX: never (the default). */
+void btbh_gpu_geometry_test_fail_opens_after(uint32_t opens);
 
 typedef struct BTBHGPUModelPrimitive {
     /* The arena blocks' buffers; the primitive's vertices start at vertex_base and its indices at first_index. */
@@ -1749,6 +1752,40 @@ BTBHGPUTexture *btbh_gpu_window_texture_create_rgba8_mipmapped(
     BTBHGPUTextureWrap wrap,
     BTBHGPUTextureReport *report
 );
+/* (Since 0.40.0's review) The textures the renderer makes for itself from pixels: a font's atlas, a scene's fallback
+   textures, FX grey ramp and SMAA lookup tables. Each is btbh_gpu_window_texture_create_rgba8, _r8 or
+   btbh_gpu_window_texture_array_create_rgba8_ex, and its load-log line says origin=renderer (a host's: origin=host),
+   so a reader of the log can't take it for a host's map. */
+BTBHGPUTexture *btbh_gpu_renderer_texture_create_rgba8(
+    BTBHGPUWindow *window,
+    const uint8_t *pixels,
+    uint32_t width,
+    uint32_t height,
+    BTBHGPUTextureFilter filter,
+    BTBHGPUTextureWrap wrap,
+    BTBHGPUTextureReport *report
+);
+BTBHGPUTexture *btbh_gpu_renderer_texture_create_r8(
+    BTBHGPUWindow *window,
+    const uint8_t *pixels,
+    uint32_t width,
+    uint32_t height,
+    BTBHGPUTextureFilter filter,
+    BTBHGPUTextureWrap wrap,
+    BTBHGPUTextureReport *report
+);
+BTBHGPUTexture *btbh_gpu_renderer_texture_array_create_rgba8(
+    BTBHGPUWindow *window,
+    const uint8_t *const *layer_pixels,
+    uint32_t width,
+    uint32_t height,
+    uint32_t layer_count,
+    uint8_t generate_mipmaps,
+    BTBHGPUTextureFilter filter,
+    BTBHGPUTextureWrap wrap,
+    BTBHGPUTextureColorSpace color_space,
+    BTBHGPUTextureReport *report
+);
 BTBHGPUTexture *btbh_gpu_window_texture_load_memory(
     BTBHGPUWindow *window,
     const uint8_t *encoded,
@@ -2385,9 +2422,15 @@ typedef struct BTBHGPULoadScope {
     uint64_t alloc_bytes_start;
     uint64_t alloc_ns_start;
     uint64_t frees_start;
+    /* (Since 0.40.0's review) A texture the renderer made for itself (btbh_gpu_renderer_texture_create_rgba8 and the
+       others): its line says origin=renderer, else origin=host. */
+    bool renderer_origin;
 } BTBHGPULoadScope;
 /* A load call's start and end (the outermost call of a thread is the timed one). */
 void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, const char *path);
+/* (Since 0.40.0's review) The timed call's window (NULL: not known, nothing changes): when its device isn't the one whose
+   memory counters are attached (a second device live), the call's allocation fields say n/a. */
+void btbh_gpu_load_scope_window(BTBHGPULoadScope *scope, const BTBHGPUWindow *window);
 /* (Since 0.40.0, RFC 0034) In this thread's timed call: a geometry arena block opened; a texture update. */
 void btbh_gpu_load_note_block_opened(void);
 void btbh_gpu_load_note_texture_update(void);
@@ -2398,6 +2441,12 @@ void btbh_gpu_load_memory_counters_attach(SDL_GPUDevice *gpu);
 void btbh_gpu_load_memory_counters_detach(SDL_GPUDevice *gpu);
 /* Test-only: the attached counters now (false: none attached). */
 bool btbh_gpu_load_memory_counters_read(uint64_t *allocations, uint64_t *allocated_bytes, uint64_t *frees);
+/* Test-only (btbh_gpu_geometry_reuse_smoke, since 0.40.0's review): the counted device and its counters exchanged with
+   *gpu and *counters (any pointers: the counters are read as the patch's struct, never through gpu), so a test can
+   stand a counted device in for a second one, or attach zeroed counters without the patch. Restore the pair after. */
+void btbh_gpu_load_memory_counters_test_exchange(SDL_GPUDevice **gpu, void **counters);
+/* Test-only (the same): the last line a call printed at level 2 (empty: none yet), cut to `capacity`. */
+void btbh_gpu_load_test_last_line(char *out, size_t capacity);
 void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded);
 /* SDL_GetTicksNS() inside a timed call on this thread, else 0 (the hooks below then do nothing). */
 uint64_t btbh_gpu_load_clock(void);

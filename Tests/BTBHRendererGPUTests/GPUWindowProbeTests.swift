@@ -907,8 +907,10 @@ final class GPUWindowProbeTests: XCTestCase {
         let fontLoadCode = fontLoad
             .replacingOccurrences(of: #"/\*.*?\*/"#, with: "", options: .regularExpression)
             .filter { !$0.isWhitespace }
+        // (Since 0.40.0's review through the renderer's twin of the create, whose load-log line says
+        // origin=renderer.)
         XCTAssertTrue(fontLoadCode.contains(
-            "btbh_gpu_window_texture_create_rgba8(window,rgba,atlas_width,atlas_height," +
+            "btbh_gpu_renderer_texture_create_rgba8(window,rgba,atlas_width,atlas_height," +
                 "BTBH_GPU_TEXTURE_FILTER_LINEAR,BTBH_GPU_TEXTURE_WRAP_CLAMP,&texture_report)"
         ))
     }
@@ -4291,6 +4293,10 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertEqual(released.indices.blocks, 0)
         XCTAssertEqual(released.vertices.blocksReleased, 2)
         XCTAssertEqual(released.vertices.floorBytes, 0)
+        // (Since 0.40.0's review) Above 2 GiB an arena the reserve is refused: no block opened, the floors as they were.
+        XCTAssertThrowsError(try probe.reserveGeometry(vertexBytes: 2048 * mib + 1, indexBytes: 0))
+        XCTAssertThrowsError(try probe.reserveGeometry(vertexBytes: 0, indexBytes: UInt64.max))
+        XCTAssertEqual(try probe.geometryStats(), released, "a refused reserve does nothing")
 
         probe.shutdown()
         open = false

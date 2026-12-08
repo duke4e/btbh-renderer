@@ -2223,9 +2223,10 @@ public final class GPUWindowProbe {
     /// A region of an RGBA8 texture overwritten with `rgba8` (tightly packed, row 0 at the top), its mips made again
     /// (`btbh_gpu_texture_update_rgba8_ex`). With `batched` (since 0.40.0, RFC 0034:
     /// `BTBH_GPU_TEXTURE_UPDATE_BATCHED`) on the device thread the copy and the mips go into the upload batch and the
-    /// texture is never cycled (no GPU memory allocated); the host must not update a texture a frame presented and not
-    /// yet submitted by its canvas samples, unless that frame should show the new pixels. Throws for a refusal (an R8
-    /// atlas, an array, a region outside the texture, too few bytes) or SDL's failure.
+    /// texture is never cycled (no second image; the staging is the upload pool's, as a create's); the host must not
+    /// update a texture a frame presented and not yet submitted by its canvas samples, unless that frame should show
+    /// the new pixels. Throws for a refusal (a texture not RGBA8 or RGBA8 sRGB, such as an R8 atlas or a render
+    /// target, an array, a region outside the texture, too few bytes) or SDL's failure.
     static func updateTexture(
         _ texture: OpaquePointer,
         rgba8: UnsafeRawBufferPointer,
@@ -2448,8 +2449,9 @@ public final class GPUWindowProbe {
     /// Makes room in the window's geometry arenas before loads (since 0.40.0, RFC 0034:
     /// `btbh_gpu_window_geometry_reserve`): opens blocks now until the free room is at least `vertexBytes` and
     /// `indexBytes`, and sets them as the arenas' floors (emptied blocks are then kept for that room). 0 and 0 release
-    /// every emptied block. Best effort; returns the arenas afterwards. Throws for a shut-down probe, or when a block
-    /// can't be made (the blocks opened before it stay).
+    /// every emptied block. Best effort; returns the arenas afterwards. Throws for a shut-down probe, for a size above
+    /// 2 GiB an arena (`BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES`: nothing done), or when a block can't be made (the floors
+    /// stay as they were, and emptied blocks past them go, those the call opened included).
     func reserveGeometry(vertexBytes: UInt64, indexBytes: UInt64) throws -> GPUGeometryStats {
         guard let window, !isShutdown else {
             throw GPUWindowProbeError.operationFailed(
