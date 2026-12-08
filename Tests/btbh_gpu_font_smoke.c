@@ -1366,6 +1366,81 @@ static void check_extras_readback(BTBHGPUWindow *window) {
     btbh_gpu_texture_destroy(target);
 }
 
+/* (Since 0.41.0's review) btbh_gpu_window_font_load packs a glyph set its first atlas can't hold again into a bigger
+   one, as _ex does. A set that packed before packs into the same atlas, the same bytes and the same glyphs (the
+   smoke's set at every size); one that didn't now loads: a narrow glyph taller than the half-height atlas its width
+   asks for ('|' at 64 px, a 64 x 32 atlas), refused with the retry off (0.40.0's single try). */
+static void check_plain_atlas_retry(BTBHGPUWindow *window) {
+    const uint32_t check_sizes[] = {10u, 12u, 16u, 24u, 32u, 48u, 64u};
+    uint32_t same = 0u;
+    for (size_t s = 0u; s < sizeof(check_sizes) / sizeof(check_sizes[0]); s += 1u) {
+        BTBHGPUFontReport before;
+        memset(&before, 0, sizeof(before));
+        btbh_gpu_font_test_set_atlas_retry(false);
+        BTBHGPUFont *old_font = btbh_gpu_window_font_load(
+            window, BTBH_GPU_FONT_SMOKE_FONT, check_sizes[s], codepoints, codepoint_count, &before);
+        btbh_gpu_font_test_set_atlas_retry(true);
+        BTBHGPUFontReport after;
+        BTBHGPUFont *new_font = load_plain(window, check_sizes[s], &after);
+        if (old_font == NULL) {
+            assert(strstr(before.message, "Could not pack font glyph atlas") != NULL);
+            printf("plain atlas retry: %u px, refused before, now %ux%u\n", (unsigned)check_sizes[s],
+                (unsigned)after.atlas_width, (unsigned)after.atlas_height);
+            btbh_gpu_font_destroy(new_font);
+            continue;
+        }
+        assert(before.result == BTBH_GPU_OK);
+        assert(before.atlas_width == after.atlas_width && before.atlas_height == after.atlas_height);
+        assert(before.glyph_count == after.glyph_count);
+        BTBHGPUTexture *old_atlas = btbh_gpu_font_atlas(old_font);
+        BTBHGPUTexture *new_atlas = btbh_gpu_font_atlas(new_font);
+        assert(old_atlas != NULL && new_atlas != NULL && old_atlas->format == new_atlas->format);
+        assert(old_atlas->width == after.atlas_width && old_atlas->height == after.atlas_height);
+        const size_t bytes = (size_t)after.atlas_width * (size_t)after.atlas_height *
+            (size_t)SDL_GPUTextureFormatTexelBlockSize(old_atlas->format);
+        uint8_t *old_pixels = read_texture(window, old_atlas);
+        uint8_t *new_pixels = read_texture(window, new_atlas);
+        assert(memcmp(old_pixels, new_pixels, bytes) == 0);
+        free(old_pixels);
+        free(new_pixels);
+        for (uint32_t c = 0u; c < codepoint_count; c += 1u) {
+            BTBHGPUFontGlyph old_glyph;
+            BTBHGPUFontGlyph new_glyph;
+            memset(&old_glyph, 0, sizeof(old_glyph));
+            memset(&new_glyph, 0, sizeof(new_glyph));
+            assert(btbh_gpu_font_glyph(old_font, codepoints[c], &old_glyph) == BTBH_GPU_OK);
+            assert(btbh_gpu_font_glyph(new_font, codepoints[c], &new_glyph) == BTBH_GPU_OK);
+            assert(memcmp(&old_glyph, &new_glyph, sizeof(old_glyph)) == 0);
+        }
+        printf("plain atlas retry: %u px, the same %ux%u atlas, byte for byte\n", (unsigned)check_sizes[s],
+            (unsigned)after.atlas_width, (unsigned)after.atlas_height);
+        same += 1u;
+        btbh_gpu_font_destroy(old_font);
+        btbh_gpu_font_destroy(new_font);
+    }
+    assert(same >= SIZE_COUNT);
+
+    static const uint32_t tall[1] = {'|'};
+    BTBHGPUFontReport report;
+    memset(&report, 0, sizeof(report));
+    btbh_gpu_font_test_set_atlas_retry(false);
+    BTBHGPUFont *font = btbh_gpu_window_font_load(window, BTBH_GPU_FONT_SMOKE_FONT, 64u, tall, 1u, &report);
+    btbh_gpu_font_test_set_atlas_retry(true);
+    assert(font == NULL && report.result != BTBH_GPU_OK);
+    assert(strstr(report.message, "Could not pack font glyph atlas") != NULL);
+    memset(&report, 0, sizeof(report));
+    font = btbh_gpu_window_font_load(window, BTBH_GPU_FONT_SMOKE_FONT, 64u, tall, 1u, &report);
+    assert(font != NULL && report.result == BTBH_GPU_OK);
+    assert(report.atlas_width * report.atlas_height > 64u * 32u);
+    BTBHGPUFontGlyph glyph;
+    memset(&glyph, 0, sizeof(glyph));
+    assert(btbh_gpu_font_glyph(font, '|', &glyph) == BTBH_GPU_OK);
+    assert(glyph.height > 32.0f && glyph.v1 <= 1.0f && glyph.u1 <= 1.0f);
+    printf("plain atlas retry: '|' at 64 px, refused before, now %ux%u\n", (unsigned)report.atlas_width,
+        (unsigned)report.atlas_height);
+    btbh_gpu_font_destroy(font);
+}
+
 int main(void) {
     static const char *const shader_names[4] = {
         "production_canvas.vert",
@@ -1419,6 +1494,7 @@ int main(void) {
 
     check_validation(device, window);
     check_metrics(window);
+    check_plain_atlas_retry(window);
     check_kerning_pairs(window);
     check_r8_atlas(window);
     check_snapped_metrics(window);

@@ -384,8 +384,10 @@ void btbh_gpu_alloc_watch_begin(BTBHGPUAllocWatch *watch) {
     if (btbh_gpu_load_log_level() < 2u || btbh_gpu_load_scope_of_thread != NULL || btbh_gpu_alloc_watching) {
         return;
     }
-    (void)SDL_AddAtomicInt(&btbh_gpu_alloc_watch_starts, 1);
+    /* (The open count first, then the starts: a watch that opens after the report's first check of the open count has
+       moved the starts by its second.) */
     (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, 1);
+    (void)SDL_AddAtomicInt(&btbh_gpu_alloc_watch_starts, 1);
     if (!btbh_gpu_memory_thread_counts(&watch->start)) {
         (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, -1);
         return;
@@ -808,8 +810,9 @@ void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, co
         /* (Since 0.41.0, level 2: open while it may count an allocation, for the frame's catch-all line.) */
         scope->alloc_open = level >= 2u && scope->alloc_thread;
         if (scope->alloc_open) {
-            (void)SDL_AddAtomicInt(&btbh_gpu_alloc_watch_starts, 1);
+            /* (The open count first, as in btbh_gpu_alloc_watch_begin.) */
             (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, 1);
+            (void)SDL_AddAtomicInt(&btbh_gpu_alloc_watch_starts, 1);
         }
     }
     scope->started = SDL_GetTicksNS();

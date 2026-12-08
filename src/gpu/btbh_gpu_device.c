@@ -1939,7 +1939,6 @@ BTBHGPUResult btbh_gpu_window_staging_reserve(
         SDL_UnlockSpinlock(&btbh_gpu_staging_reserve_lock);
         return BTBH_GPU_OK;
     }
-    btbh_gpu_staging_device = device;
     /* The chunk size: a power of two of at least 4 MiB that holds the largest upload, doubled until at most
        BTBH_GPU_STAGING_RESERVE_CALL_CHUNKS of them hold `bytes`. Reserved chunks of at least that size count. */
     uint64_t chunk_size = BTBH_GPU_STAGING_CHUNK_BYTES;
@@ -1966,6 +1965,8 @@ BTBHGPUResult btbh_gpu_window_staging_reserve(
             (unsigned)BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS);
         return BTBH_GPU_INVALID_ARGUMENT;
     }
+    /* (The pool is this device's from here on; a call the caps refuse, with nothing made, leaves it as it was.) */
+    btbh_gpu_staging_device = device;
     SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
     /* Made without the pool's lock (an allocation each, on Vulkan; this call's lock held), then placed;
        BTBH_GPU_LOG_LOADS=2 names them. */
@@ -2066,7 +2067,6 @@ static uint32_t btbh_gpu_staging_lending_chunk(SDL_GPUDevice *device, const SDL_
     return BTBH_GPU_STAGING_CHUNKS;
 }
 
-/* Lends `size` bytes at the chunk's cursor. (Lock held.) */
 /* Test-only (btbh_gpu_staging_test_reserved_lends): the ranges lent from reserved chunks. (Lock held.) */
 static uint64_t btbh_gpu_staging_reserved_lends;
 
@@ -2077,8 +2077,10 @@ uint64_t btbh_gpu_staging_test_reserved_lends(void) {
     return lends;
 }
 
+/* Lends `size` bytes at the chunk's cursor. (Lock held.) */
 static SDL_GPUTransferBuffer *btbh_gpu_staging_lend(uint32_t index, uint32_t size, uint32_t *offset) {
     BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
+    /* (Test-only: one add under the lock, for btbh_gpu_staging_test_reserved_lends.) */
     btbh_gpu_staging_reserved_lends += chunk->reserved ? 1u : 0u;
     *offset = chunk->cursor;
     const uint64_t next = ((uint64_t)chunk->cursor + size + BTBH_GPU_STAGING_ALIGNMENT - 1u) &
@@ -2510,9 +2512,11 @@ static BTBHGPUUploadBatchHold btbh_gpu_upload_batch_hold(
     bool extra_own = false;
     bool extra_pooled = false;
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
-    /* (Since 0.41.0 the reserved chunks add to the room the budget gives.) */
+    /* (Since 0.41.0 the reserved chunks add to the pool's room the budget gives; the batch's own buffers, made outside
+       the pool and its reserve, keep 0.40.0's cap, from the budget alone.) */
+    const uint64_t own_budget = batch->device == btbh_gpu_staging_device ? (uint64_t)btbh_gpu_staging_budget : 0u;
     const uint64_t budget = batch->device == btbh_gpu_staging_device
-        ? (uint64_t)btbh_gpu_staging_budget + btbh_gpu_staging_reserved_bytes : 0u;
+        ? own_budget + btbh_gpu_staging_reserved_bytes : 0u;
     for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
         if (batch->chunk_ranges[index] > 0u && btbh_gpu_staging_chunks[index].transfer != NULL) {
             counted[index] = true;
@@ -2539,7 +2543,8 @@ static BTBHGPUUploadBatchHold btbh_gpu_upload_batch_hold(
     hold.lent_bytes = batch->pool_bytes + (extra_pooled ? btbh_gpu_upload_round(extra_bytes) : 0u);
     hold.own_bytes = batch->own_bytes + (extra_own ? btbh_gpu_upload_round(extra_bytes) : 0u);
     hold.pool_cap = SDL_max(budget / 2u, (uint64_t)BTBH_GPU_STAGING_ALIGNMENT);
-    hold.own_cap = budget > 0u ? hold.pool_cap : (uint64_t)BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET;
+    hold.own_cap = own_budget > 0u ? SDL_max(own_budget / 2u, (uint64_t)BTBH_GPU_STAGING_ALIGNMENT)
+                                   : (uint64_t)BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET;
     return hold;
 }
 

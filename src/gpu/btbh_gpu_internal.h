@@ -2241,6 +2241,9 @@ void btbh_gpu_upload_count_own(BTBHGPUUploadKind kind);
 void btbh_gpu_upload_stats(BTBHGPUUploadStats *stats);
 /* Test-only (btbh_gpu_load_reserves_smoke, since the 0.41.0 review): the ranges lent from reserved chunks so far. */
 uint64_t btbh_gpu_staging_test_reserved_lends(void);
+/* Test-only (btbh_gpu_font_smoke, since 0.41.0's second review): false turns btbh_gpu_window_font_load's retry with a
+   bigger atlas off (0.40.0's single try); true (the default) back on. */
+void btbh_gpu_font_test_set_atlas_retry(bool on);
 /* Test-only (btbh_gpu_upload_batch_smoke): whether the calling thread has an open batch on `device`; and the next
    batch's flush on `device` cancels its command buffer instead of submitting it, as a failed submit. */
 bool btbh_gpu_upload_batch_test_open(SDL_GPUDevice *device);

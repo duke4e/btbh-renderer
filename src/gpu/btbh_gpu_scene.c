@@ -1319,6 +1319,10 @@ struct BTBHGPUSceneRuntime {
     uint32_t distortion_lift_record_counts[BTBH_GPU_SCENE_MAX_VIEWS];
     /* RFC 0019 (lit volumes, phase 1). */
     BTBHGPUSceneVolumeRuntime volumes;
+    /* (Since 0.41.0's review) Whether the window's last frame or prewarm (one into the window, not into a target) ran
+       FSR 3, the one upscaling whose frames upload their instances' motions: btbh_gpu_window_scene_prewarm_frame_copies
+       makes the motion buffer and its copies only then. */
+    bool frames_temporal_active;
 };
 
 /* A target view's rect (BTBHGPUSceneTargetView, since 0.15.0): the part of the target a scene rendered into it shades,
@@ -15041,6 +15045,9 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->radiance_cascades_active = radiance_cascades_active;
     setup->radiance_cascades_fallback_debug = radiance_cascades_fallback_debug;
     setup->temporal_active = temporal_active;
+    if (output_width == 0u) {
+        runtime->frames_temporal_active = temporal_active;
+    }
     setup->temporal_window_width = temporal_window_width;
     setup->upscale_mode = frame_upscale_mode;
     setup->anti_aliasing = frame_anti_aliasing;
@@ -28101,10 +28108,13 @@ static BTBHGPUResult btbh_gpu_scene_frame_copies_run(
     BTBHGPUSceneRuntime *runtime = window->scene_runtime;
     SDL_GPUDevice *device = window->device->gpu;
     /* The upload buffers and the motion buffer a frame of that many instances, bones and motions needs, sized as the
-       present sizes them (instances, bones, motions; the upload queue after them at a multiple of 16), made now. */
+       present sizes them (instances, bones, motions; the upload queue after them at a multiple of 16), made now. The
+       motions only where the frames upload them: the flag set and the window's frames running FSR 3 (the present's
+       temporal_motion_ready); under the phone TAAU, FSR 1 or LINEAR the flag costs nothing. */
     const uint32_t instance_bytes = desc->instance_count * BTBH_GPU_SCENE_INSTANCE_FLOATS * (uint32_t)sizeof(float);
     const uint32_t bone_bytes = desc->bone_count * 16u * (uint32_t)sizeof(float);
-    const uint32_t motion_bytes = (desc->flags & BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS) != 0u
+    const uint32_t motion_bytes =
+        (desc->flags & BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS) != 0u && runtime->frames_temporal_active
         ? desc->instance_count * 4u * (uint32_t)sizeof(float)
         : 0u;
     if (bone_bytes > UINT32_MAX - instance_bytes || motion_bytes > UINT32_MAX - instance_bytes - bone_bytes ||
@@ -28222,12 +28232,17 @@ static BTBHGPUResult btbh_gpu_scene_frame_copies_run(
        the second write on, the copy the earlier write holds is in use, so SDL makes (or takes) another, as the frames
        would. One more than the frames in flight: a frame records the scene (its writes) before the canvas's swapchain
        acquire waits for the frame frames_in_flight before it, so a GPU-bound frame writes while that many frames still
-       hold theirs. The canvas writes its buffers after that wait (the oldest frame's copy is free again): its
-       frames_in_flight writes. */
+       hold theirs. The canvas writes its buffers after that wait: on Vulkan (and D3D12) that wait takes the oldest
+       frame's copies back, so the canvas's frames_in_flight writes; on Metal it doesn't (SDL's Metal backend takes
+       copies back only at a submit or a device wait), so the canvas writes once more there. (Metal: reasoned from
+       SDL's SDL_gpu_metal.m, not yet run on a Mac.) */
+    const char *driver = SDL_GetGPUDeviceDriver(device);
+    const bool metal = driver != NULL && SDL_strcmp(driver, "metal") == 0;
     const uint32_t writes = desc->frames_in_flight + 1u;
+    const uint32_t canvas_writes = desc->frames_in_flight + (metal ? 1u : 0u);
     bool recorded = true;
     for (uint32_t round = 0u; round < writes && recorded; ++round) {
-        const bool canvas_round = canvas && round < desc->frames_in_flight;
+        const bool canvas_round = canvas && round < canvas_writes;
         uint8_t *mapped = NULL;
         if (transfer != NULL) {
             mapped = SDL_MapGPUTransferBuffer(device, transfer, true);
@@ -28328,9 +28343,15 @@ static BTBHGPUResult btbh_gpu_scene_frame_copies_run(
     if (fence == NULL) {
         return BTBH_GPU_DEVICE_FAILURE;
     }
-    /* (Waited for, so that SDL takes the copies back now: every one is free for the frames.) */
-    const bool waited = SDL_WaitForGPUFences(device, true, &fence, 1u);
+    /* (Waited for, so that SDL takes the copies back now: every one is free for the frames. Vulkan's and D3D12's fence
+       wait takes them back; Metal's frees nothing (SDL's Metal backend takes command buffers back at the next submit
+       or a device wait), so on Metal the device is waited for too: the work in flight on it, the other threads'
+       included, a load screen's.) */
+    bool waited = SDL_WaitForGPUFences(device, true, &fence, 1u);
     SDL_ReleaseGPUFence(device, fence);
+    if (waited && metal) {
+        waited = SDL_WaitForGPUIdle(device);
+    }
     if (!waited) {
         return BTBH_GPU_DEVICE_FAILURE;
     }
