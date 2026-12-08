@@ -529,9 +529,9 @@ its frees and its creates reuses its own ranges.
 **Why the reuse can't overwrite what a frame still reads:**
 1. **Who reads a range.** Only frames recorded before its free: its model or mesh is gone after it. The renderer holds
    one command buffer across API calls, `window->pending_command`: a scene presented, waiting for its canvas (set at
-   `scene.c:24129` and `canvas.c:2570`, cleared at `canvas.c:765` and `scene.c:26437`, `26716`, `26997`). Every other
-   command buffer is recorded and submitted inside one call. So at a free, every reader is either submitted or that
-   pending frame.
+   `scene.c:24265` and `canvas.c:2570`, cleared at `canvas.c:765` and `scene.c:26579`, `26858`, `27139`; the 0.40.0
+   branch's lines). Every other command buffer is recorded and submitted inside one call. So at a free, every reader
+   is either submitted or that pending frame.
 2. **Submitted readers.** The reuse writes the range with `SDL_UploadToGPUBuffer(cycle=false)`
    (`btbh_gpu_geometry_copy`), in the device thread's upload batch or a command buffer of its own, submitted after the
    readers. SDL's Vulkan backend has one queue (`unifiedQueue`). `VULKAN_UploadToBuffer` (`vulkan.c:8916`) first calls
@@ -640,12 +640,30 @@ As settled above, with these differences and findings (the CHANGELOG's 0.40.0 se
   range goes, where 0.39.0 released a block's buffer with its last range; `reserve(0, 0)` releases them. The runs
   smoke's shared-mesh check now holds this.
 - **Point 3 is tested both ways:** `btbh_gpu_geometry_reuse_smoke`'s retire check passes, and with the rule removed
-  by hand (a range freed at once though a frame is pending) it fails: the mesh made meanwhile takes the range, and the
-  pending frame's picture differs from the destroyed mesh's.
+  by hand (a range freed at once though a frame is pending) it fails at its first retire check, "a mesh destroyed
+  while a frame is pending is retired, not free" (0 bytes retired), which stops the smoke (`expect` asserts) before
+  the capture comparison. A run with that check left out, to see the picture differ, wasn't made.
 - **`blocks_opened=` and `allocs=` are separate signals.** With the patched SDL on this PC, the smoke's 4096 × 4160
   texture (65 MiB) logs `allocs=2 alloc_mib=193.0` (its image and its staging), and a `model_create` that opened two
   arena blocks logs `allocs=0`: SDL placed them in device memory it already held. A spike's line on the phone needs
-  both fields read.
+  both fields read. (SDL allocates only when none of its memory has room: a resource of 2 MiB or less in a new 16 MiB
+  block, a larger one in its size rounded up to a multiple of 64 MiB, a transfer buffer in its exact size; the 193.0
+  MiB is the 65 MiB image's 128 MiB and its 65 MiB staging.)
+- **After the review** (an independent review of `18d1cf12a`, its findings in the CHANGELOG's "Review 1"):
+  - **A block opened may cost a `vkAllocateMemory`, not always one,** and a batched update's staging is the upload
+    pool's, which allocates for a new chunk, for pixels larger than the pool or a busy pool, and on Metal always; only
+    "no second image" holds.
+  - **The trim passes over an emptied block the floor needs** and releases a smaller one that can go; until then it
+    stopped at the largest.
+  - **The reserve takes at most `BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES`, 2 GiB an arena** (about 45 times v2's reserve,
+    Q7), refused before a block opens; a reserve whose block can't be made puts the floors back.
+  - **Every level-2 line ends with `origin=`** (`renderer` for the renderer's own textures: font atlases, the scene's
+    fallbacks and grey ramp, the SMAA lookup; `host` for the rest), and a call on a second live device's window says
+    `n/a` for the allocation fields (the counters are the first device's).
+  - **The RGBA8 update refuses a texture that isn't RGBA8 or RGBA8 sRGB** (from before 0.40.0: a render target in the
+    swapchain's BGRA8 or an RGBA16F one took it).
+  - **Memory a host keeps:** with the default floors a window holds a 64 MiB vertex block and a 32 MiB index block
+    after its last range goes, until it is destroyed or `reserve(0, 0)`.
 
 ## Recommendation: phases
 
@@ -685,8 +703,8 @@ As settled above, with these differences and findings (the CHANGELOG's 0.40.0 se
 ```c
 /* A window's geometry arenas (since 0.40.0, RFC 0034): the vertex and index buffers that models' primitives and
    BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS meshes take ranges of. A block is one GPU buffer of 64 MiB (vertices) or 32 MiB
-   (indices), or of a range's size when a range is larger; on Vulkan SDL backs each with a block of GPU memory of its
-   own (one vkAllocateMemory; 64 MiB for either size). A freed range is free again once the window has submitted a
+   (indices), or of a range's size when a range is larger; on Vulkan SDL places each in device memory it holds, and
+   allocates (one vkAllocateMemory) only when none has room. A freed range is free again once the window has submitted a
    frame since; a range goes in the smallest free run that holds it. */
 typedef struct BTBHGPUGeometryStats {
     uint32_t vertex_blocks;              /* blocks holding a buffer, the emptied ones kept included */
@@ -719,8 +737,8 @@ BTBHGPUResult btbh_gpu_window_geometry_stats(
    the creates after it open no block (since 0.40.0, RFC 0034).
    It opens blocks now until the vertex arena's free room is at least vertex_bytes and the index arena's at least
    index_bytes. Bytes freed since the window's last submitted frame count: they are free from its next frame on. Each
-   block opened is one buffer, and on Vulkan one vkAllocateMemory, the cost the call moves here (on the Adreno 650,
-   about one 16-41 ms frame each).
+   block opened is one buffer, and on Vulkan may be one vkAllocateMemory (when SDL has no room for it), the cost the
+   call moves here (on the Adreno 650, about one 16-41 ms frame each).
    It also sets those sizes as the arenas' floors. From then on an emptied block is released only when the free room
    left without it is still at least the floor, so a session's blocks stay for the next. A window starts with floors of
    one block (64 MiB of vertices, 32 MiB of indices) and no block. 0 and 0 lowers both floors to nothing and releases
@@ -775,7 +793,8 @@ BTBHGPUResult btbh_gpu_model_prepared_geometry_bytes(
 /* btbh_gpu_texture_update_rgba8_ex's flags (since 0.40.0, RFC 0034). */
 enum {
     /* Into the device thread's upload batch (0.26.1), with the mips, instead of a command buffer of its own (on the
-       Adreno 650 about 5.6 ms each), and never cycled: SDL makes no second image, so no GPU memory is allocated. */
+       Adreno 650 about 5.6 ms each), and never cycled: SDL makes no second image (the staging is still the upload
+       pool's, as a create's). */
     BTBH_GPU_TEXTURE_UPDATE_BATCHED = 1u << 0
 };
 /* btbh_gpu_texture_update_rgba8 with flags (since 0.40.0, RFC 0034); flags 0 is that call. With
