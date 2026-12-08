@@ -2678,6 +2678,26 @@ static SDL_GPUCompareOp btbh_gpu_scene_depth_compare(
     }
 }
 
+/* 0.39.0, BTBH_GPU_DEBUG_DEPTH_SPLIT (BTBHGPUSceneFrameSetup.depth_split): the way a batch's depth test faces, 0 for
+   the less-like tests (LESS, LESS_EQUAL, EQUAL; any other value, as btbh_gpu_scene_depth_compare draws it with LESS),
+   1 for the greater-like ones (GREATER, GREATER_EQUAL), 2 for the rest (ALWAYS, NEVER, NOT_EQUAL). */
+static uint8_t btbh_gpu_scene_depth_direction(BTBHGPUSceneDepthCompare compare) {
+    switch (compare) {
+        case BTBH_GPU_SCENE_DEPTH_GREATER:
+        case BTBH_GPU_SCENE_DEPTH_GREATER_EQUAL:
+            return 1u;
+        case BTBH_GPU_SCENE_DEPTH_ALWAYS:
+        case BTBH_GPU_SCENE_DEPTH_NEVER:
+        case BTBH_GPU_SCENE_DEPTH_NOT_EQUAL:
+            return 2u;
+        case BTBH_GPU_SCENE_DEPTH_LESS:
+        case BTBH_GPU_SCENE_DEPTH_LESS_EQUAL:
+        case BTBH_GPU_SCENE_DEPTH_EQUAL:
+        default:
+            return 0u;
+    }
+}
+
 static SDL_GPUCullMode btbh_gpu_scene_cull_mode(
     BTBHGPUSceneCullMode mode
 ) {
@@ -12394,6 +12414,17 @@ typedef struct BTBHGPUSceneFrameSetup {
     /* RFC 0028, BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS in a prewarm's post (set by the prewarm after
        btbh_gpu_scene_prepare_frame, false in a present): a faded batch's pipelines without the bit are made too. */
     bool prewarm_height_fade_both_variants;
+    /* 0.39.0, two debug switches for Be The Bullet Hell v2's x-ray icon (a GREATER copy of a LESS_EQUAL card), read
+       once a present, render into a target or prewarm as BTBH_GPU_SCENE_LEAN is (btbh_gpu_scene_debug_switch: "1" on,
+       anything else off). depth_no_cycle, BTBH_GPU_DEBUG_DEPTH_NO_CYCLE: the scene's depth attachments that begin with
+       cycle (the prepass's, the opaque pass's, each shadow map redrawn this frame) begin without it. depth_split,
+       BTBH_GPU_DEBUG_DEPTH_SPLIT: a see-through pass (transparent, before volumes, refraction) ends and begins again,
+       its targets loaded, before a batch whose depth test faces another way than the one before it
+       (btbh_gpu_scene_depth_direction). depth_debug_set: either is set (not empty), so the frame says what they did
+       (btbh_gpu_scene_depth_debug_say). */
+    bool depth_no_cycle;
+    bool depth_split;
+    bool depth_debug_set;
 } BTBHGPUSceneFrameSetup;
 
 enum {
@@ -14003,6 +14034,45 @@ static int btbh_gpu_scene_lean_switch(const char **value, size_t *length) {
     return btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_LEAN", value, length);
 }
 
+/* 0.39.0: while BTBH_GPU_DEBUG_DEPTH_NO_CYCLE or BTBH_GPU_DEBUG_DEPTH_SPLIT is set (not empty), a frame (a present or a
+   render into a target) says on stdout, as the cost log's lines, each one's value and whether it is on, and how many
+   times the frame's see-through passes split; again when one of those changes, at most 8 times a process. */
+static void btbh_gpu_scene_depth_debug_say(const BTBHGPUSceneFrameSetup *setup, uint32_t splits) {
+    /* The last state said, plus 1 (0: none yet), and the lines said. */
+    static SDL_AtomicInt said_state;
+    static SDL_AtomicInt said_count;
+    if (!setup->depth_debug_set) {
+        return;
+    }
+    const uint32_t counted = splits < 1000000u ? splits : 1000000u;
+    const int state = 1 + (setup->depth_no_cycle ? 1 : 0) + (setup->depth_split ? 2 : 0) + 4 * (int)counted;
+    if (SDL_SetAtomicInt(&said_state, state) == state || SDL_GetAtomicInt(&said_count) >= 8 ||
+        SDL_AddAtomicInt(&said_count, 1) >= 8) {
+        return;
+    }
+    const char *no_cycle = NULL;
+    const char *split = NULL;
+    size_t no_cycle_length = 0u;
+    size_t split_length = 0u;
+    (void)btbh_gpu_scene_debug_switch("BTBH_GPU_DEBUG_DEPTH_NO_CYCLE", &no_cycle, &no_cycle_length);
+    (void)btbh_gpu_scene_debug_switch("BTBH_GPU_DEBUG_DEPTH_SPLIT", &split, &split_length);
+    (void)fprintf(
+        stdout,
+        "BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=%.*s (%s), BTBH_GPU_DEBUG_DEPTH_SPLIT=%.*s (%s): the scene's depth attachments "
+        "begin %s cycle; the see-through passes split %u times this frame (said when this changes, at most 8 times a "
+        "process)\n",
+        (int)(no_cycle_length < 32u ? no_cycle_length : 32u),
+        no_cycle != NULL ? no_cycle : "",
+        setup->depth_no_cycle ? "on" : "off",
+        (int)(split_length < 32u ? split_length : 32u),
+        split != NULL ? split : "",
+        setup->depth_split ? "on" : "off",
+        setup->depth_no_cycle ? "without" : "with",
+        splits
+    );
+    (void)fflush(stdout);
+}
+
 /* RFC 0026 (0.28.0): whether a frame's FX cards take the lean cut: the post's BTBH_GPU_SCENE_POST_LEAN_FX_CARDS, after
    the debug switch BTBH_GPU_SCENE_LEAN_FX, read as BTBH_GPU_SCENE_LEAN is (btbh_gpu_scene_debug_switch: "1" as with the
    bit, "0" as without it, another value ignored), once a present, render into a target or prewarm, as it prepares its
@@ -15073,6 +15143,14 @@ static bool btbh_gpu_scene_prepare_frame(
         : (strcmp(prepass_debug, "1") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_HOLES
             : (strcmp(prepass_debug, "2") == 0 ? BTBH_GPU_SCENE_PREPASS_DEBUG_EROSION
                 : BTBH_GPU_SCENE_PREPASS_DEBUG_OFF)));
+    /* 0.39.0: the depth debug switches (BTBHGPUSceneFrameSetup.depth_no_cycle, depth_split). */
+    const char *depth_value = NULL;
+    size_t depth_length = 0u;
+    setup->depth_no_cycle =
+        btbh_gpu_scene_debug_switch("BTBH_GPU_DEBUG_DEPTH_NO_CYCLE", &depth_value, &depth_length) == 1;
+    setup->depth_debug_set = depth_value != NULL && depth_value[0] != '\0';
+    setup->depth_split = btbh_gpu_scene_debug_switch("BTBH_GPU_DEBUG_DEPTH_SPLIT", &depth_value, &depth_length) == 1;
+    setup->depth_debug_set = setup->depth_debug_set || (depth_value != NULL && depth_value[0] != '\0');
     /* RFC 0028 (0.31.0): BTBH_GPU_SCENE_HEIGHT_FADE=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE (v2's A/B).
        Phase 2 (0.35.0): the window's pattern (btbh_gpu_window_scene_set_height_fade_pattern), which "temporal" and
        "stable" override; the temporal pattern (the noise, turned once a present) draws while a temporal upscaler runs
@@ -17902,7 +17980,8 @@ static bool btbh_gpu_scene_encode_prepass(
     depth_target.store_op = SDL_GPU_STOREOP_STORE;
     depth_target.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
     depth_target.stencil_store_op = SDL_GPU_STOREOP_STORE;
-    depth_target.cycle = true;
+    /* (0.39.0: not with BTBH_GPU_DEBUG_DEPTH_NO_CYCLE.) */
+    depth_target.cycle = !setup->depth_no_cycle;
     SDL_InsertGPUDebugLabel(command, "BTBH Scene Depth Prepass");
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(command, NULL, 0u, &depth_target);
     if (pass == NULL) {
@@ -20738,7 +20817,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         NULL,
                         batch_count,
                         (uint8_t)face,
-                        face == 0u,
+                        /* (0.39.0: no face cycles with BTBH_GPU_DEBUG_DEPTH_NO_CYCLE.) */
+                        face == 0u && !setup.depth_no_cycle,
                         detailed_prepare_telemetry,
                         telemetry,
                         runs_enabled,
@@ -20768,7 +20848,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 shadow_index == BTBH_GPU_SCENE_SHADOW_SPOT ? spot_casters[shadow_slot] : NULL,
                 batch_count,
                 0u,
-                true,
+                !setup.depth_no_cycle,
                 detailed_prepare_telemetry,
                 telemetry,
                 runs_enabled,
@@ -21065,6 +21145,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     color_targets[5].store_op = SDL_GPU_STOREOP_STORE;
     const uint32_t color_target_count = btbh_gpu_scene_color_target_count(opaque_target_set, temporal_active, false);
     window->scene_last_opaque_target_count = color_target_count;
+    /* (0.39.0: the see-through passes' splits so far, BTBH_GPU_DEBUG_DEPTH_SPLIT's.) */
+    window->scene_last_depth_split_count = 0u;
     depth_target.texture = window->scene_runtime->depth_texture;
     depth_target.clear_depth = 1.0f;
     depth_target.clear_stencil = 0u;
@@ -21072,7 +21154,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     depth_target.store_op = SDL_GPU_STOREOP_STORE;
     depth_target.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
     depth_target.stencil_store_op = SDL_GPU_STOREOP_STORE;
-    depth_target.cycle = true;
+    /* (0.39.0: not with BTBH_GPU_DEBUG_DEPTH_NO_CYCLE.) */
+    depth_target.cycle = !setup.depth_no_cycle;
 
     SDL_InsertGPUDebugLabel(command, "BTBH Scene Geometry");
     uint32_t primitive_draw_count = 0u;
@@ -21929,6 +22012,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         SDL_GPUBuffer *bound_index_buffer = NULL;
         /* RFC 0011: the vertex buffer bound last. */
         SDL_GPUBuffer *bound_vertex_buffer = NULL;
+        /* 0.39.0, BTBH_GPU_DEBUG_DEPTH_SPLIT: the way the depth test of the pass's last batch faced
+           (btbh_gpu_scene_depth_direction; UINT8_MAX before the pass's first). */
+        uint8_t split_direction = UINT8_MAX;
         /* RFC 0014: the pass holds every view in turn, each clipped to its half, with its own frame block, batches,
            order and maps; a view's first batch binds and pushes all it needs. Under BTBH_GPU_COST_LOG's split frames a
            second view draws in a pass of its own (the targets loaded), so that the log times the views apart. */
@@ -21982,6 +22068,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             bound_model_pipeline = NULL;
             bound_index_buffer = NULL;
             bound_vertex_buffer = NULL;
+            split_direction = UINT8_MAX;
         }
         /* RFC 0009: the world-detail table whose block the fragment uniform slot 2 holds in this pass. Pushed data
            stays for the command buffer's later draws, and only table batches read the slot, so a run of batches
@@ -22135,6 +22222,55 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 batch_transparency_phase != transparency_phase ||
                 (transparency_phase == 1u && drawn_before_volumes != before_volumes_step)) {
                 continue;
+            }
+            /* 0.39.0, BTBH_GPU_DEBUG_DEPTH_SPLIT (setup.depth_split): a see-through pass ends before a batch whose
+               depth test faces another way than the pass's last batch's (btbh_gpu_scene_depth_direction), and a new
+               one begins on the same targets, each loaded and stored, none cycled: a GREATER batch never shares a
+               pass with a LESS_EQUAL one. The new pass holds nothing, so the batch binds and pushes its whole state
+               (no run continues across the split): pipeline, uniforms (slot 0, and slots 1-3 and the vertex slot 1 as
+               their batches need them: the twins' lights, a table's, the cover's, the particles' block, a lift),
+               storage buffers, samplers, stencil reference; and the scissor is set again. (The viewport is never set
+               in these passes: the whole target in both.) */
+            if (setup.depth_split && transparent_phase) {
+                const uint8_t direction = btbh_gpu_scene_depth_direction(batch->depth_compare);
+                if (split_direction != UINT8_MAX && direction != split_direction) {
+                    SDL_EndGPURenderPass(pass);
+                    const uint32_t split_target_count = temporal_active ? 2u : 1u;
+                    SDL_GPUColorTargetInfo split_targets[2];
+                    SDL_zeroa(split_targets);
+                    for (uint32_t target = 0u; target < split_target_count; ++target) {
+                        split_targets[target] = transparent_targets[target];
+                        split_targets[target].load_op = SDL_GPU_LOADOP_LOAD;
+                        split_targets[target].cycle = false;
+                    }
+                    SDL_GPUDepthStencilTargetInfo split_depth = transparent_depth_target;
+                    split_depth.load_op = SDL_GPU_LOADOP_LOAD;
+                    split_depth.stencil_load_op = SDL_GPU_LOADOP_LOAD;
+                    split_depth.cycle = false;
+                    SDL_InsertGPUDebugLabel(command, "BTBH Depth Split (BTBH_GPU_DEBUG_DEPTH_SPLIT)");
+                    pass = SDL_BeginGPURenderPass(command, split_targets, split_target_count, &split_depth);
+                    if (pass == NULL) {
+                        btbh_gpu_scene_cancel_submission(window, command);
+                        free(bone_offsets);
+                        btbh_gpu_scene_error(report, BTBH_GPU_DEVICE_FAILURE, SDL_GetError());
+                        return report->result;
+                    }
+                    if (render_scissor != NULL) {
+                        SDL_SetGPUScissor(pass, render_scissor);
+                    }
+                    btbh_gpu_scene_run_verify_begin_pass(run_verify, pass_name);
+                    bound_model_pipeline = NULL;
+                    bound_index_buffer = NULL;
+                    bound_vertex_buffer = NULL;
+                    run_batch = NULL;
+                    pushed_table = NULL;
+                    cover_pushed = false;
+                    lean_lights_pushed = false;
+                    pushed_lift = NULL;
+                    particle_frame_pushed = false;
+                    window->scene_last_depth_split_count += 1u;
+                }
+                split_direction = direction;
             }
             const bool animated = bone_offset != UINT32_MAX;
             /* RFC 0011 phase 1b: a geometry whose batch continues the run (btbh_gpu_scene_batch_continues_run) finds
@@ -24139,6 +24275,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         btbh_gpu_cost_note_lean_lamps(true, btbh_gpu_scene_cost_lamps(&setup));
         btbh_gpu_cost_note_fx_lean(true, setup.fx_lean_drawn);
     }
+    /* (0.39.0: what the depth debug switches did, while one is set.) */
+    btbh_gpu_scene_depth_debug_say(&setup, window->scene_last_depth_split_count);
     /* The queued uploads this scene copied are done with (a scene for the window waits for the canvas; one for a
        target is submitted by the caller). */
     btbh_gpu_upload_queue_commit(window, output_width == 0u);
@@ -25480,6 +25618,10 @@ void btbh_gpu_window_scene_material_targets(
 
 uint32_t btbh_gpu_window_scene_opaque_target_count(const BTBHGPUWindow *window) {
     return window != NULL ? window->scene_last_opaque_target_count : 0u;
+}
+
+uint32_t btbh_gpu_window_scene_depth_split_count(const BTBHGPUWindow *window) {
+    return window != NULL ? window->scene_last_depth_split_count : 0u;
 }
 
 void btbh_gpu_window_scene_set_target_poison(BTBHGPUWindow *window, uint8_t enabled) {

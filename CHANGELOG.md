@@ -8,11 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### 0.40.0: the upload hitches in v2's kaiju picker (RFC 0034, phase 1)
 
-On `feature/0.40.0-upload-hitches` (from `release/0.39.0` at `66b1eb2fe`, with its later commits merged in), asked for
-by Be The Bullet Hell v2 through the coordinator. On v2's Xiaomi (n164's ABBA, an 80-press walk) the picker's worst
-frames halved at the median, but the same five frames of 21-45 ms stay in every walk, each one call: four map creates
-that look like new image memory, and bison's geometry create, which looks like a new arena block. On Vulkan a new
-block is a `vkAllocateMemory`; on Metal creating is nearly free and the cost comes at the first touch (the Mac's Q11).
+On `feature/0.40.0-upload-hitches` (from `release/0.39.0` at `66b1eb2fe`, its later commits to `b6d7eb56a` merged
+in), asked for by Be The Bullet Hell v2 through the coordinator. On v2's Xiaomi (n164's ABBA, an 80-press walk) the
+picker's worst frames halved at the median, but the same five frames of 21-45 ms stay in every walk, each one call:
+four map creates that look like new image memory, and bison's geometry create, which looks like a new arena block.
+On Vulkan a new block is a `vkAllocateMemory`; on Metal creating is nearly free and the cost comes at the first touch
+(the Mac's Q11).
 Phase 1 lets v2 stop allocating in the walk:
 - **1a, the arenas reuse freed ranges:** at once when the window holds no frame waiting for its canvas, else once
   that frame is submitted. Emptied blocks are kept down to a floor (one block by default).
@@ -119,12 +120,12 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 #### Checks
 
 On this PC (Windows 10, Vulkan, RTX 3070 Ti):
-- **`check.ps1` 95/96, the other one passing alone**, **164 shaders** with SPIR-V and MSL, the public headers C11 and
-  C++17 with `/W4 /WX`. The first run failed `btbh_gpu_scene_runs_smoke` and its `_runs_verify` twin, which held
-  0.39.0's rule that a block's buffers go with its last range; they now check that the emptied blocks stay for the
-  floor after the model and go with a reserve of 0. The next run lost the TAAU smoke's two-window determinism in
-  `boxes_all` (40 of 56 frames), as once in 0.39.0's checks (the smoke never sets the new calls); alone it passed
-  three times.
+- **`check.ps1` 96/96** (one new target, `btbh_gpu_geometry_reuse_smoke`) on the merge with `release/0.39.0` at
+  `b6d7eb56a`, **164 shaders** with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`. Before it, the
+  first run failed `btbh_gpu_scene_runs_smoke` and its `_runs_verify` twin, which held 0.39.0's rule that a block's
+  buffers go with its last range; they now check that the emptied blocks stay for the floor after the model and go
+  with a reserve of 0. The next run lost the TAAU smoke's two-window determinism in `boxes_all` (40 of 56 frames), as
+  once in 0.39.0's checks (the smoke calls nothing new); alone it passed three times, and in the merge's run.
 - **`btbh_gpu_geometry_reuse_smoke`** (new; hidden windows, a debug device; skipped with no device, 77):
   - **reuse:** a shared mesh destroyed with no frame pending gives its range back at once; the next mesh of its size
     takes the same offsets, opens no block (the stats say so) and draws byte for byte as a mesh with buffers of its
@@ -156,7 +157,13 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 - **`btbh_gpu_model_prepare_smoke`:** its comparison of `load_ex`'s and the prepared create's arenas now compares each
   block's capacity, used bytes, live and retired counts and free runs, and the buffer's bytes up to its last free run.
 - **`btbh_gpu_scene_order_test`:** the two `HAS_` macros, the flag's bit and the stats' layout (`_Static_assert`s).
-- **Swift:** not run yet on this commit.
+- **`swift test` with the GPU tests** (`BTBH_ENABLE_GPU_TESTS=1`, linked against this build's libraries, on the merge):
+  316 tests, 2 skipped (the interactive file dialog, the high-density display), 0 failures, no warnings. The new
+  `testGeometryReserveAndReuseThroughSwift` (a prepared `flat-cube`'s bytes, 36 × 96 and 36 × 4, are what its create
+  places; a second create reuses the freed ranges, no block opened; the floor keeps the emptied block; a reserve of
+  100 and 40 MiB opens one block of each, the same again none; `(0, 0)` releases them; a shut-down probe throws) and
+  `testBatchedTextureUpdateThroughSwift` (a mipmapped texture updated batched and plain, whole and a region; the
+  refusals' words).
 
 #### Decisions (the renderer's, recorded in the RFC)
 
@@ -281,17 +288,71 @@ phone's phase 1a runs. By day 0.38.0 works on v2's Xiaomi: within ±0.3 ms of th
 runs. At night it doesn't pay: High's wet night costs +26 ms gpu with the bit (88.5-88.9 ms against 62.1-62.7), and
 the prewarm with the bit takes 13.9-15.0 s against 9.1-9.8. So v2 turned the lamps off on every phone line again.
 
-This release reworks the eight `_lamps` twins, and fixes three build outputs (Fixed):
+This release reworks the eight `_lamps` twins, fixes three build outputs (Fixed) and adds two debug switches for v2's
+x-ray icon (Added). The rework:
 - **Phase 2:** the twins evaluate their lights before the sun's shadow taps, so the taps hold four sums instead of the
   light loops' inputs (Qualcomm's register peak, RFC 0033's Q1). The point lights become one loop in the file instead
   of two.
 - **Phase 3:** cheaper lamp and point-light bodies, their per-light constants computed once by the renderer into a
   table of the twins' own.
 
-The full shaders and the plain lean files keep their bytes. The twins' picture is the plain file's bytes by day, and
-within the RFC's contract at night (1 texel of 16,384 by 1 level on this PC). On Qualcomm's ISA (the Mac's Q2, below)
-every twin is at 17-20 full registers and 6 waves: `_lean_lamps` goes from 22 to 19, under its plain file's 20, and
-from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-cost.md), "Phases 2 and 3: as built".
+The full shaders and the plain lean files keep their bytes. By day, with nothing lit, the twins draw the plain file's
+bytes in this PC's smokes; in v2's held-day captures with `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` they are 7 and 4 px
+off, at 1 level (Known). The default draws the plain file on an unlit frame, so the day picture is unchanged. At night
+the twins are within the RFC's contract (1 texel of 16,384 by 1 level on this PC). On Qualcomm's ISA (the Mac's Q2,
+below) every twin is at 17-20 full registers and 6 waves: `_lean_lamps` goes from 22 to 19, under its plain file's 20,
+and from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-cost.md), "Phases 2 and 3: as built".
+
+#### Added
+
+- **Two debug switches for v2's x-ray icon** (`scene.c`; the header has them at `BTBHGPUSceneDepthCompare`). On v2's
+  Xiaomi (Adreno 650, Vulkan, the lean High path, TAAU off) a frozen frame draws one icon differently on every frame of
+  a process, while the rest of the scene keeps its bytes. The icon is two see-through batches of the same instances: an
+  unlit camera-facing card (`LESS_EQUAL`, `BLEND_ALPHA`), then an x-ray copy at alpha 0.6 with
+  `BTBH_GPU_SCENE_DEPTH_GREATER`. A read-only audit found the renderer's logic deterministic for these draws; the
+  switches take away the two driver-side suspects, one each. Both are off by default and read with `SDL_getenv` by each
+  present, render into a target and prewarm; `1` turns one on (trailing whitespace ignored).
+  - **`BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=1`:** the scene's depth attachments that begin with SDL's cycle (the depth
+    prepass's, the opaque pass's, the shadow maps a frame redraws) begin without it. Every frame draws into the same
+    depth image, and waits for the GPU where SDL would have taken another one.
+  - **`BTBH_GPU_DEBUG_DEPTH_SPLIT=1`:** a see-through pass (the transparent pass, `BEFORE_VOLUMES`'s, the refraction
+    pass) ends and begins again before a batch whose depth test faces another way than the previous batch's:
+    less-like (`LESS`, `LESS_EQUAL`, `EQUAL`), greater-like (`GREATER`, `GREATER_EQUAL`) or neither (`ALWAYS`, `NEVER`,
+    `NOT_EQUAL`). The new pass loads and stores the same targets and cycles none; the batch after it binds and pushes
+    all it draws with (its pipeline, buffers, uniforms, the twins' light table, the scissor). So a `GREATER` draw never
+    shares a render pass, and Adreno's low-resolution Z within one, with a `LESS_EQUAL` draw. In every path that draws
+    see-through batches: window frames, presents of views, renders into a target, FSR 3 frames.
+  - **What a frame says:** while either is set (not empty), a line on stdout as the cost log's, again when it changes,
+    at most 8 times a process. The icon splits once a view:
+
+    ```
+    BTBH_GPU_DEBUG_DEPTH_NO_CYCLE= (off), BTBH_GPU_DEBUG_DEPTH_SPLIT=1 (on): the scene's depth attachments begin with
+    cycle; the see-through passes split 1 times this frame (said when this changes, at most 8 times a process)
+    ```
+  - **On the phone,** each alone, then both (the line above says they took):
+
+    ```
+    BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=1
+    BTBH_GPU_DEBUG_DEPTH_SPLIT=1
+    BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=1 BTBH_GPU_DEBUG_DEPTH_SPLIT=1
+    ```
+
+    If the icon holds still with one of them, the suspect it takes away is the cause.
+  - **On this PC they change no byte,** against `6fcfdd6a3` with neither switch, with `SPLIT=1` and with
+    `NO_CYCLE=1`: the scene smokes' 421 pictures in each of six modes, the other picture smokes' 720 and gate A's 640
+    half-float frames, 0 differ. The exception is the half-resolution SSR smoke's two FSR 3 pictures, which differ
+    between two runs of the same build too (Known). Among the existing smokes, the scene smoke's prewarm frames split
+    (once a frame).
+  - **The check:** `btbh_gpu_scene_soft_fade_smoke` draws the icon, and a set of all three directions, into a target,
+    in window frames, in two views and under FSR 3, with each switch, both and neither: the same bytes each time, and
+    the splits a window counts (`btbh_gpu_window_scene_depth_split_count`, internal) are the expected ones (1 for the
+    icon, 2 for the set, 7 for two views of two icons, 0 without `SPLIT`). It passes under `BTBH_GPU_SCENE_RUNS=verify`
+    too (0 mismatches). `check.ps1`: 95/95.
+  - **The per-frame memory these draws read** (instances, uniforms, transfers): nothing stale. The scene's instances,
+    bones and motions are written from offset 0 each frame, over all a frame draws; uniforms are SDL's
+    per-command-buffer ring, pushed whole. The one undefined region is the documented one: a persistent instance buffer
+    uploaded in part without `BTBH_GPU_INSTANCE_BUFFER_UPLOAD_QUEUED` or `_NO_CYCLE` cycles, and outside the range holds
+    whatever its new memory held. A host that draws such a range sees it change from frame to frame.
 
 #### Changed
 
@@ -300,7 +361,9 @@ from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-co
   - at the lit path's start, the lamps, the point lights' share, and the sun's and the fill's BRDF;
   - after the taps, the sun's sum times its visibility and the cloud light, then the full shader's adds in its order.
 
-  By day (no lamp, no point light) the twins draw the plain files' bytes, as 0.38.0's did.
+  By day (no lamp, no point light) the twins draw the plain files' bytes in this PC's smokes, as 0.38.0's did. In v2's
+  held-day captures with `WHEN_LIT=0` they don't quite: 7 and 4 px at 1 level, where 0.38.0's drew the plain bytes
+  (Known). The default draws the plain file on an unlit frame, so the day picture is unchanged.
 - **The twins' light bodies** (`btbh_lean_lamps`, `btbh_lean_point_lights`, in the twins only; the full shaders keep
   `evaluate_lamps` and `evaluate_point_lights`):
   - **The lamp:** one rsqrt for the direction (no second normalize), the falloff's core and GGX's D and G under one
@@ -487,6 +550,16 @@ The Mac counted `767a82200`'s files: the eight twins, the four plain files and t
   counted, for a measure-zero case.
 - **Colour × energy is one float on the CPU** (N8): past FLT_MAX (about 3.4e38) it is inf in the twins, where the full
   shaders' light may stay finite. The lighting bounds no energy from above; no scene comes near it.
+- **By day the twins aren't everywhere the plain file's bytes** (v2's n165). On a held day with
+  `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` (the twins on every frame, nothing lit), v2's NVIDIA desktop captures show
+  7 px (flat) and 4 px (hills), each 1 level: a texel or two on roofs near the kaiju. 0.38.0's twins drew the plain
+  bytes there; this PC's smokes see the same bytes. It is within the contract. With the default (phase 1a) an unlit
+  frame draws the plain file, so nothing changes for v2.
+  - **The source keeps the plain file's order.** The twin's day path computes the sun's BRDF at a visibility of 1 and
+    multiplies by the same visibility after the taps (x · 1 · v is x · v exactly). It then adds the sun, the fill, the
+    spot, the lamps and the point lights in the plain file's order.
+  - **So the texels are the compiler's:** the moved code is contracted (fused multiply-adds) or scheduled
+    differently, which SPIR-V allows.
 - **A frame drawn again isn't always the same bytes on this PC** (0.36.0's and 0.38.0's Known): the half-resolution
   SSR smoke's FSR 3 pictures and gate A's contact-set frames under the kaiju's ambient share.
 - **shadercross and texture atomics below MSL 3.1:** fixed for our three shaders (Fixed), and the runtime was never

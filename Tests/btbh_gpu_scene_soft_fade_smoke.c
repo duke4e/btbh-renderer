@@ -31,6 +31,10 @@
  * - Runs: two flagged cards in one batch run (each fading on its own) and an unflagged one of the same material after
  *   them; started with BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_soft_fade_smoke_runs_verify) every continued
  *   draw is checked.
+ * - 0.39.0's depth debug switches (BTBH_GPU_DEBUG_DEPTH_SPLIT, BTBH_GPU_DEBUG_DEPTH_NO_CYCLE, set and unset by the
+ *   smoke): v2's x-ray icon (a see-through card at LESS_EQUAL, then its instances again at GREATER) and a set of every
+ *   direction, into a target, in window frames, in two views and under FSR 3. With each switch, both and neither, the
+ *   same bytes; the splits the window counts are the expected ones (1 for the icon, 2 for the set, 0 without SPLIT).
  * - BTBH_SOFT_FADE_DUMP=<dir> writes the pictures.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -1811,6 +1815,230 @@ static void check_runs(SmokeWindow *smoke) {
     free(pictures[1]);
 }
 
+/* ------------------------------------------------------------------------------------------------- depth debug */
+
+static void set_env(const char *name, const char *value) {
+    SDL_Environment *environment = SDL_GetEnvironment();
+    if (value == NULL) {
+        assert(SDL_UnsetEnvironmentVariable(environment, name));
+    } else {
+        assert(SDL_SetEnvironmentVariable(environment, name, value, true));
+    }
+}
+
+/* The depth debug switches' four states: neither, BTBH_GPU_DEBUG_DEPTH_SPLIT, BTBH_GPU_DEBUG_DEPTH_NO_CYCLE, both (with
+   a trailing CR LF, and a space and a tab, which the switches ignore). */
+enum { DEPTH_STATES = 4 };
+
+static void set_depth_state(int state) {
+    static const char *const split_values[DEPTH_STATES] = { NULL, "1", NULL, "1\r\n" };
+    static const char *const no_cycle_values[DEPTH_STATES] = { NULL, NULL, "1", "1 \t" };
+    set_env("BTBH_GPU_DEBUG_DEPTH_SPLIT", split_values[state]);
+    set_env("BTBH_GPU_DEBUG_DEPTH_NO_CYCLE", no_cycle_values[state]);
+}
+
+/* v2's x-ray icon: the card (unlit, see-through, straight alpha, LESS_EQUAL, cull none, a billboard) through the floor,
+   and right after it an x-ray copy of the same instance at alpha 0.6 with GREATER, which draws where the floor hides
+   the card. With `grouped`, the test's directions: card A (LESS_EQUAL) at x -1.2 and card B (LESS) at x 1.2, their
+   x-rays (GREATER, GREATER_EQUAL), then a small card C (ALWAYS) above them: 2 splits (LESS -> GREATER, GREATER_EQUAL ->
+   ALWAYS), where the plain icon makes 1. `xray` false leaves the x-rays out. */
+static void build_xray(const SmokeWindow *smoke, bool grouped, bool xray, const float eye[3], float aspect,
+    Scene *scene) {
+    Setup setup = setup_default();
+    setup.blend = BTBH_GPU_SCENE_BLEND_ALPHA;
+    setup.transparency = 1u;
+    build_scene(smoke, &setup, CARD_PLAIN, eye, aspect, grouped ? -1.2f : 0.0f, scene);
+    const BTBHGPUSceneGeometryBatch card = scene->batches[1];
+    BTBHGPUSceneGeometryBatch second = card;
+    if (grouped) {
+        second.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS;
+        second.first_instance = add_instance(scene, 1.2f, 0.0f, 0.0f, 1.0f);
+        scene->batches[scene->batch_count++] = second;
+    }
+    if (xray) {
+        BTBHGPUSceneGeometryBatch copy = card;
+        copy.depth_compare = BTBH_GPU_SCENE_DEPTH_GREATER;
+        copy.albedo_alpha = level_byte(0.6f);
+        scene->batches[scene->batch_count++] = copy;
+        if (grouped) {
+            copy.depth_compare = BTBH_GPU_SCENE_DEPTH_GREATER_EQUAL;
+            copy.first_instance = second.first_instance;
+            scene->batches[scene->batch_count++] = copy;
+        }
+    }
+    if (grouped) {
+        BTBHGPUSceneGeometryBatch top = card;
+        top.depth_compare = BTBH_GPU_SCENE_DEPTH_ALWAYS;
+        top.first_instance = add_instance(scene, 0.0f, 1.4f, 0.0f, 0.3f);
+        scene->batches[scene->batch_count++] = top;
+    }
+}
+
+/* 0.39.0, the depth debug switches (for v2's x-ray icon on the Adreno 650): BTBH_GPU_DEBUG_DEPTH_SPLIT ends the
+   see-through pass before a batch whose depth test faces another way and begins another (the window's count,
+   btbh_gpu_window_scene_depth_split_count, says how many times); BTBH_GPU_DEBUG_DEPTH_NO_CYCLE begins the depth
+   attachments without cycling. Neither changes a byte. Into a target and as window frames: the icon (1 split) and the
+   grouped directions (2), each switch state the unset frame's bytes; the x-ray draws (the frame without it differs). */
+static void check_depth_split(SmokeWindow *smoke) {
+    puts("depth debug switches (BTBH_GPU_DEBUG_DEPTH_SPLIT, BTBH_GPU_DEBUG_DEPTH_NO_CYCLE):");
+    static Scene scene;
+    for (int window_frame = 0; window_frame < 2; ++window_frame) {
+        for (int grouped = 0; grouped < 2; ++grouped) {
+            const uint32_t expected = grouped ? 2u : 1u;
+            uint8_t *pictures[DEPTH_STATES];
+            for (int state = 0; state < DEPTH_STATES; ++state) {
+                set_depth_state(state);
+                build_xray(smoke, grouped != 0, true, default_eye, 1.0f, &scene);
+                char name[64];
+                (void)snprintf(name, sizeof(name), "depth-%s-%s-%d", window_frame ? "present" : "target",
+                    grouped ? "grouped" : "icon", state);
+                pictures[state] = window_frame ? present(smoke, &scene, 1u, name, 0xffu) : render(smoke, &scene, name);
+                const uint32_t splits = btbh_gpu_window_scene_depth_split_count(smoke->window);
+                const bool split = state == 1 || state == 3;
+                const uint32_t differ = differing(pictures[0], pictures[state], TEXELS);
+                printf("  %s, %s, split %s, no cycle %s: %u splits, %u pixels differ from the unset frame\n",
+                    window_frame ? "window frame" : "into a target", grouped ? "grouped directions" : "the icon",
+                    split ? "on" : "off", state >= 2 ? "on" : "off", splits, differ);
+                assert(splits == (split ? expected : 0u));
+                assert(differ == 0u);
+                checks += 1;
+            }
+            set_depth_state(0);
+            if (!window_frame) {
+                /* (The x-rays draw: the frame without them differs, under the floor.) */
+                build_xray(smoke, grouped != 0, false, default_eye, 1.0f, &scene);
+                uint8_t *without =
+                    render(smoke, &scene, grouped ? "depth-target-grouped-no-xray" : "depth-target-icon-no-xray");
+                const uint32_t xray_pixels = differing(pictures[0], without, TEXELS);
+                printf("    the x-rays draw: %u pixels differ from the frame without them\n", xray_pixels);
+                assert(xray_pixels > 100u);
+                checks += 1;
+                free(without);
+            }
+            for (int state = 0; state < DEPTH_STATES; ++state) {
+                free(pictures[state]);
+            }
+        }
+    }
+}
+
+/* Two views (present_views; the left camera low, the right one high), each the icon at x -1.6 and 1.6: the pass holds
+   both views, so the 4 see-through batches split 3 times in each and once between them (7), the unset frame's bytes in
+   each state. */
+static void check_depth_split_views(SmokeWindow *smoke) {
+    puts("depth debug switches, two views (present_views):");
+    static Scene scene;
+    const float eyes[2][3] = { { 0.0f, 1.2f, 5.0f }, { 0.0f, 2.4f, 4.4f } };
+    const float centre[3] = { 0.0f, 0.0f, 0.0f };
+    SmokeCamera cameras[2];
+    for (int view = 0; view < 2; ++view) {
+        cameras[view] = look_at(eyes[view], centre, 0.9f, (float)VIEWS_WIDTH / (float)SIZE);
+    }
+    uint8_t *pictures[DEPTH_STATES];
+    for (int state = 0; state < DEPTH_STATES; ++state) {
+        set_depth_state(state);
+        Setup setup = setup_default();
+        setup.blend = BTBH_GPU_SCENE_BLEND_ALPHA;
+        build_scene(smoke, &setup, CARD_PLAIN, eyes[0], (float)VIEWS_WIDTH / (float)SIZE, -1.6f, &scene);
+        BTBHGPUSceneGeometryBatch card = scene.batches[1];
+        BTBHGPUSceneGeometryBatch copy = card;
+        copy.depth_compare = BTBH_GPU_SCENE_DEPTH_GREATER;
+        copy.albedo_alpha = level_byte(0.6f);
+        scene.batches[scene.batch_count++] = copy;
+        card.first_instance = add_instance(&scene, 1.6f, 0.0f, 0.0f, 1.0f);
+        copy.first_instance = card.first_instance;
+        scene.batches[scene.batch_count++] = card;
+        scene.batches[scene.batch_count++] = copy;
+        BTBHGPUSceneView views[2];
+        memset(views, 0, sizeof(views));
+        for (int view = 0; view < 2; ++view) {
+            memcpy(views[view].view_projection, cameras[view].view_projection, sizeof(views[view].view_projection));
+            memcpy(views[view].right, cameras[view].right, sizeof(views[view].right));
+            memcpy(views[view].up, cameras[view].up, sizeof(views[view].up));
+            memcpy(views[view].position, cameras[view].position, sizeof(views[view].position));
+        }
+        views[0].clip[0] = -1.0f;
+        views[0].clip[2] = (float)SIZE;
+        views[1].clip[0] = 1.0f;
+        views[1].clip[2] = -(float)SIZE;
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        BTBHGPUSceneViewReport view_reports[2];
+        const BTBHGPUResult result = btbh_gpu_window_scene_present_views(smoke->window,
+            shaders.paths[0], shaders.paths[1], shaders.paths[2], shaders.paths[3],
+            shaders.paths[4], shaders.paths[5], shaders.paths[6], shaders.paths[7],
+            shaders.paths[8], shaders.paths[9], shaders.paths[10],
+            SMOKE_SHADER_FORMAT, VIEWS_WIDTH, SIZE, views, 2u, &scene.lighting, &scene.post,
+            &scene.instances[0][0], scene.instance_count, scene.instance_count, scene.batches, NULL, NULL,
+            scene.batch_count, 0u, 0u, 0u, 255u, view_reports, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "depth views: %s\n", report.message);
+        }
+        assert(result == BTBH_GPU_OK);
+        BTBHGPUTextureReport copied;
+        memset(&copied, 0, sizeof(copied));
+        assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+        pictures[state] = read_texture(smoke->window, smoke->frame);
+        char name[32];
+        (void)snprintf(name, sizeof(name), "depth-views-%d", state);
+        dump(name, pictures[state], VIEWS_WIDTH, SIZE);
+        const uint32_t splits = btbh_gpu_window_scene_depth_split_count(smoke->window);
+        const bool split = state == 1 || state == 3;
+        const uint32_t differ = differing(pictures[0], pictures[state], VIEWS_WIDTH * SIZE);
+        printf("  split %s, no cycle %s: %u splits, %u pixels differ from the unset frame\n", split ? "on" : "off",
+            state >= 2 ? "on" : "off", splits, differ);
+        assert(splits == (split ? 7u : 0u));
+        assert(differ == 0u);
+        checks += 1;
+    }
+    set_depth_state(0);
+    for (int state = 0; state < DEPTH_STATES; ++state) {
+        free(pictures[state]);
+    }
+}
+
+/* Under FSR 3 (window frames, its reactive mask the see-through pass's second target), 2 still frames in a fresh window
+   for each state: the icon's frames the unset state's bytes, 1 split a frame with the switch. */
+static void check_depth_split_fsr3(BTBHGPUDevice *device) {
+    puts("depth debug switches under FSR 3 (window frames):");
+    static Scene scene;
+    uint8_t *pictures[DEPTH_STATES];
+    for (int state = 0; state < DEPTH_STATES; ++state) {
+        set_depth_state(state);
+        SmokeWindow fresh = open_window(device, SIZE, SIZE);
+        Setup setup = setup_default();
+        setup.blend = BTBH_GPU_SCENE_BLEND_ALPHA;
+        setup.upscale = (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3;
+        build_scene(&fresh, &setup, CARD_PLAIN, default_eye, 1.0f, 0.0f, &scene);
+        BTBHGPUSceneGeometryBatch copy = scene.batches[1];
+        copy.depth_compare = BTBH_GPU_SCENE_DEPTH_GREATER;
+        copy.albedo_alpha = level_byte(0.6f);
+        scene.batches[scene.batch_count++] = copy;
+        char name[32];
+        (void)snprintf(name, sizeof(name), "depth-fsr3-%d", state);
+        pictures[state] = present(&fresh, &scene, 2u, name,
+#if defined(__APPLE__)
+            0xffu
+#else
+            (uint8_t)BTBH_GPU_SCENE_UPSCALE_FSR3
+#endif
+        );
+        const uint32_t splits = btbh_gpu_window_scene_depth_split_count(fresh.window);
+        const bool split = state == 1 || state == 3;
+        const uint32_t differ = differing(pictures[0], pictures[state], TEXELS);
+        printf("  split %s, no cycle %s: %u splits, %u pixels differ from the unset frame\n", split ? "on" : "off",
+            state >= 2 ? "on" : "off", splits, differ);
+        assert(splits == (split ? 1u : 0u));
+        assert(differ == 0u);
+        checks += 1;
+        close_window(&fresh);
+    }
+    set_depth_state(0);
+    for (int state = 0; state < DEPTH_STATES; ++state) {
+        free(pictures[state]);
+    }
+}
+
 /* ------------------------------------------------------------------------------------------------ main */
 
 static bool load_shader_paths(void) {
@@ -1853,14 +2081,17 @@ int main(void) {
     check_fog(&smoke);
     check_runs(&smoke);
     check_volumes(&smoke);
+    check_depth_split(&smoke);
     smoke_check_runs_verify(smoke.window, "btbh_gpu_scene_soft_fade_smoke", runs_verify);
     close_window(&smoke);
     {
         SmokeWindow views = open_window(device, VIEWS_WIDTH, SIZE);
         check_views(&views);
+        check_depth_split_views(&views);
         close_window(&views);
     }
     check_upscalers(device);
+    check_depth_split_fsr3(device);
     check_prewarm(device);
     check_missing(device);
     btbh_gpu_device_destroy(device);

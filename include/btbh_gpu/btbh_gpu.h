@@ -872,6 +872,22 @@ typedef enum BTBHGPUSceneBillboardMode {
     BTBH_GPU_SCENE_BILLBOARD_Y_AXIS = 2
 } BTBHGPUSceneBillboardMode;
 
+/* A batch's depth test. Two debug switches (since 0.39.0, for Be The Bullet Hell v2's x-ray icon on an Adreno 650: a
+ * see-through card at LESS_EQUAL and an x-ray copy of its instances at GREATER) touch how the scene's depth is drawn,
+ * not what: read with SDL_getenv by each present, render into a target and prewarm, as the other switches are; "1"
+ * turns one on (trailing spaces, tabs, CRs and LFs ignored), unset or another value leaves it off. With either on, a
+ * frame is the same bytes as without it on a driver that follows Vulkan's rules (an RTX 3070 Ti's).
+ * - BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=1: each scene depth attachment that begins with SDL's cycle (the depth prepass's, the
+ *   opaque pass's, each shadow map the frame redraws) begins without it: the same depth image every frame, which the
+ *   GPU writes only after the frame before it is done with it, where SDL would have taken another one.
+ * - BTBH_GPU_DEBUG_DEPTH_SPLIT=1: each see-through pass (the transparent pass, BEFORE_VOLUMES's, the refraction pass;
+ *   in window frames, presents of views, renders into a target and FSR 3 frames alike) ends and begins again, its
+ *   targets loaded and stored, none cycled, before a batch whose depth test faces another way than the batch before it:
+ *   less-like (LESS, LESS_EQUAL, EQUAL), greater-like (GREATER, GREATER_EQUAL) or neither (ALWAYS, NEVER, NOT_EQUAL).
+ *   So a GREATER draw never shares a pass with a LESS_EQUAL one. The batch after a split binds and pushes all it draws
+ *   with.
+ * While either is set (not empty), a frame says on stdout, as the cost log's lines, each one's value, whether it is on
+ * and how many times the frame's see-through passes split; again when that changes, at most 8 times a process. */
 typedef enum BTBHGPUSceneDepthCompare {
     BTBH_GPU_SCENE_DEPTH_ALWAYS = 0,
     BTBH_GPU_SCENE_DEPTH_LESS_EQUAL = 1,
@@ -2690,8 +2706,10 @@ enum {
      *   table the renderer fills for each pass step of each view (their third uniform buffer; lamps and point lights
      *   that add nothing left out, the order kept). Their lamps and point lights are within 1 level of the full
      *   shaders' at 99.9 % of the pixels and 3 levels at the most (8-bit; in this repository's checks 1 texel of 16384
-     *   by 1 level), and to the byte where they light nothing (in this repository's checks, Vulkan on Windows; on
-     *   Metal two lean files may differ by 1 level). The twins need their own release's library. A light's colour
+     *   by 1 level). Where they light nothing they are the plain files' bytes in this repository's checks (Vulkan on
+     *   Windows; on Metal two lean files may differ by 1 level), but not everywhere: in Be The Bullet Hell v2's held-day
+     *   captures with BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0 (NVIDIA), 7 and 4 pixels at 1 level. By default a frame that
+     *   lights nothing draws the plain files (below). The twins need their own release's library. A light's colour
      *   times its energy is taken as one float: past FLT_MAX it is infinite in the twins, where the full shaders'
      *   light may stay finite.
      * - The bit allows the twins; the frame's lighting picks them (RFC 0033 phase 1a, since 0.38.0, for Be The Bullet
@@ -2703,7 +2721,8 @@ enum {
      *   (BTBH_GPU_SCENE_DETAIL_LAMP_LENS, pattern 6) draw with the twins, and the rest with the plain files: the lens's
      *   glow is the only term of the twins' that window_glow reaches, and the plain files read it in no pattern.
      *   Otherwise every batch draws with the plain files. The picture is the twins' either way (to the byte in this
-     *   repository's checks, Vulkan on Windows): every term the twins add is exactly 0 where the plain files draw (a
+     *   repository's checks, Vulkan on Windows; since 0.39.0 not everywhere: Be The Bullet Hell v2's held-day captures,
+     *   above, differ in a few texels by 1 level): every term the twins add is exactly 0 where the plain files draw (a
      *   lamp of energy 0 and an all-finite point light of energy 0 add nothing). A present of views with one view lit
      *   draws the twins in every view. A prewarm with the bit makes both files' pipelines (the plain files' and the
      *   twins', for its set and targets), so a flip at dusk, with a flash or to the lens's glow makes none; one without
