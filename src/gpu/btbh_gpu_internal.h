@@ -38,32 +38,65 @@ static inline const char *btbh_gpu_path_text(const char *path) {
 /* One buffer of a window's geometry arena: model primitives, and custom meshes made with
    BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS (RFC 0011, since 0.10.0), take ranges of it instead of buffers of their own,
    so a frame binds a handful of buffers, not one or two per primitive (SDL tracks every bound buffer with a scan
-   of the buffers its command buffer used, 2026-10-18). Released when its last primitive or mesh goes; ranges are
-   only ever appended to the arena's last block, so a released range is a hole that is never reused. */
+   of the buffers its command buffer used, 2026-10-18). Since 0.40.0 (RFC 0034) a freed range is reused: it is free at
+   once when the window holds no frame recorded and not yet submitted (pending_command), else retired until that frame
+   is submitted or dropped (btbh_gpu_geometry_arena_settle); a range goes in the smallest free run that holds it. A
+   block whose ranges are all gone is kept while the arena's free room without it would fall below the arena's floor,
+   else released and taken out of the array (the array never holds a block without a buffer). */
+typedef struct BTBHGPUGeometryRun {
+    uint32_t offset;
+    uint32_t size;
+} BTBHGPUGeometryRun;
+
+typedef struct BTBHGPUGeometryArena BTBHGPUGeometryArena;
+
 typedef struct BTBHGPUGeometryBlock {
     SDL_GPUBuffer *buffer;
+    BTBHGPUGeometryArena *arena;
     uint32_t capacity;
-    uint32_t used;
-    uint32_t live;
+    uint32_t live;                  /* ranges placed and not freed */
+    uint32_t retired;               /* ranges freed while a frame was pending: not free yet */
+    uint64_t used_bytes;            /* the live ranges' bytes */
+    BTBHGPUGeometryRun *runs;       /* the free runs, by offset; no two touch (a freed range merges) */
+    uint32_t run_count;
+    uint32_t run_capacity;
 } BTBHGPUGeometryBlock;
 
-typedef struct BTBHGPUGeometryArena {
+typedef struct BTBHGPUGeometryRetired {
+    BTBHGPUGeometryBlock *block;
+    uint32_t offset;
+    uint32_t size;
+} BTBHGPUGeometryRetired;
+
+struct BTBHGPUGeometryArena {
     BTBHGPUGeometryBlock **blocks;
     uint32_t block_count;
     uint32_t block_capacity;
-} BTBHGPUGeometryArena;
+    BTBHGPUGeometryRetired *retired;  /* ranges freed while a frame was pending */
+    uint32_t retired_count;
+    uint32_t retired_capacity;
+    uint64_t retired_bytes;
+    struct BTBHGPUWindow *window;     /* the owner: its pending frame retires a free */
+    SDL_GPUBufferUsageFlags usage;
+    uint32_t block_bytes;             /* a new block's size (a larger range gets a block of its own size) */
+    uint64_t floor_bytes;             /* the free room kept in emptied blocks (a block by default; the reserve's) */
+    uint64_t blocks_opened;
+    uint64_t blocks_released;
+};
 
 #define BTBH_GPU_GEOMETRY_VERTEX_BLOCK_BYTES (64u * 1024u * 1024u)
 #define BTBH_GPU_GEOMETRY_INDEX_BLOCK_BYTES (32u * 1024u * 1024u)
 
-/* Copies `size` bytes into the arena's open (last) block, or a new one when they do not fit, at an offset that is a
-   multiple of `alignment`, written to *offset; returns the block (its live count raised), or NULL. A range bigger
-   than `block_bytes` gets a block of its own size. (btbh_gpu_model.c) */
+/* The window's two arenas made empty, with their owner, usage, block size and default floor (one block). At the
+   window's creation. (btbh_gpu_model.c) */
+void btbh_gpu_window_geometry_arenas_init(struct BTBHGPUWindow *window);
+/* Copies `size` bytes into the arena: into the smallest free run that holds them at an offset that is a multiple of
+   `alignment` (ties: the lowest block, then the lowest offset), or into a new block when none does; the offset is
+   written to *offset. Returns the block (its live count raised), or NULL. A range bigger than the arena's block size
+   gets a block of its own size. (btbh_gpu_model.c) */
 BTBHGPUGeometryBlock *btbh_gpu_geometry_arena_upload(
     SDL_GPUDevice *device,
     BTBHGPUGeometryArena *arena,
-    SDL_GPUBufferUsageFlags usage,
-    uint32_t block_bytes,
     uint32_t alignment,
     const void *bytes,
     uint32_t size,
@@ -79,11 +112,18 @@ bool btbh_gpu_geometry_copy(
     const void *bytes,
     uint32_t size
 );
-/* Lowers a block's live count; at zero its buffer is released (with `device`; NULL only forgets it). */
-void btbh_gpu_geometry_block_release(
+/* Frees a range btbh_gpu_geometry_arena_upload placed (its block, offset and size): free at once, or retired while the
+   arena's window holds a pending frame. A block left empty may be released (the floor). `device` NULL (shut down): the
+   range is forgotten and an emptied block's buffer with it, nothing released. */
+void btbh_gpu_geometry_range_release(
     BTBHGPUGeometryBlock *block,
+    uint32_t offset,
+    uint32_t size,
     SDL_GPUDevice *device
 );
+/* The arena's retired ranges made free when its window holds no pending frame, then its emptied blocks trimmed to the
+   floor. At the window's frame start, and inside the calls that read or place. */
+void btbh_gpu_geometry_arena_settle(BTBHGPUGeometryArena *arena, SDL_GPUDevice *device);
 
 typedef struct BTBHGPUModelPrimitive {
     /* The arena blocks' buffers; the primitive's vertices start at vertex_base and its indices at first_index. */
@@ -93,6 +133,10 @@ typedef struct BTBHGPUModelPrimitive {
     BTBHGPUGeometryBlock *index_block;
     int32_t vertex_base;
     uint32_t first_index;
+    /* (Since 0.40.0) The ranges' bytes in their blocks, for their release: the vertices' at vertex_base * 96, the
+       indices' at first_index * 4. */
+    uint32_t vertex_range_bytes;
+    uint32_t index_range_bytes;
     float *positions;
     uint32_t *indices;
     uint32_t vertex_count;
@@ -628,6 +672,11 @@ struct BTBHGPUCustomMesh {
     BTBHGPUGeometryBlock *index_block;
     int32_t vertex_base;
     uint32_t first_index;
+    /* (Since 0.40.0) The shared ranges' offsets and bytes in their blocks, for their release. */
+    uint32_t vertex_range_offset;
+    uint32_t vertex_range_bytes;
+    uint32_t index_range_offset;
+    uint32_t index_range_bytes;
     /* BTBH_GPU_CUSTOM_MESH_UPDATE_QUEUED (since 0.11.0): 1 + its newest entry in the owner's upload_queue while
        updates of it wait there (0: none), and the serial of the last scene that copied a queued update of it (0:
        none). */
@@ -1991,10 +2040,12 @@ void btbh_gpu_staging_release_device(SDL_GPUDevice *device);
 #define BTBH_GPU_UPLOAD_BATCH_COPIES 512u
 typedef enum BTBHGPUUploadKind {
     BTBH_GPU_UPLOAD_KIND_ARENA = 0,       /* btbh_gpu_geometry_copy: a model's primitive, a shared mesh (batched) */
-    BTBH_GPU_UPLOAD_KIND_TEXTURE,         /* a texture made from pixels or a file, an array, a heightfield (batched) */
+    BTBH_GPU_UPLOAD_KIND_TEXTURE,         /* a texture made from pixels or a file, an array, a heightfield, and since
+                                             0.40.0 an update with BTBH_GPU_TEXTURE_UPDATE_BATCHED (batched) */
     BTBH_GPU_UPLOAD_KIND_CUSTOM_MESH,     /* a custom mesh's own buffers: made (batched), updated (not) */
     BTBH_GPU_UPLOAD_KIND_INSTANCE_BUFFER, /* an instance buffer's upload with a submission of its own (not batched) */
-    BTBH_GPU_UPLOAD_KIND_OTHER,           /* texture updates, the BRDF table, the SDF terrain's mask (not batched) */
+    BTBH_GPU_UPLOAD_KIND_OTHER,           /* texture updates without BTBH_GPU_TEXTURE_UPDATE_BATCHED, the BRDF table,
+                                             the SDF terrain's mask (not batched) */
     BTBH_GPU_UPLOAD_KIND_COUNT
 } BTBHGPUUploadKind;
 typedef enum BTBHGPUUploadFlush {
@@ -2271,6 +2322,9 @@ typedef enum BTBHGPULoadStep {
     BTBH_GPU_LOAD_STEP_DECODE_WAIT,     /* the calling thread waiting for a worker's job */
     BTBH_GPU_LOAD_STEP_DECODE_STOP,     /* the set's end: its running jobs waited for, every job freed */
     BTBH_GPU_LOAD_STEP_BATCH_SUBMIT,    /* the upload batch's submits inside a load (inside the uploads above) */
+    /* (Since 0.40.0, RFC 0034; each inside the step above it in the per-call line, never summed with the others.) */
+    BTBH_GPU_LOAD_STEP_SAMPLER_CREATE,  /* SDL_CreateGPUSampler (inside TEXTURE_CREATE) */
+    BTBH_GPU_LOAD_STEP_STAGING_COPY,    /* the staging bought and the pixels copied into it (inside TEXTURE_UPLOAD) */
     BTBH_GPU_LOAD_STEP_COUNT
 } BTBHGPULoadStep;
 /* Since 0.37.0 (RFC 0025 phase 1): a model's prepare (btbh_gpu_model_prepare and _prepare_memory, on any thread) is a
@@ -2310,9 +2364,34 @@ typedef struct BTBHGPULoadScope {
     uint32_t decode_jobs;       /* jobs decoded */
     uint32_t decode_unused;     /* of those, the loop didn't take (a share made meanwhile, an earlier failure) */
     uint32_t decode_threads;
+    /* (Since 0.40.0, RFC 0034) The texture updates in the call, the geometry arena blocks it opened, and SDL's device
+       memory allocations and frees meanwhile (patches/sdl-vk-pipeline-cache.patch's counters; alloc_known false
+       without them). The *_start fields are the counters at the call's start. */
+    uint32_t texture_updates;
+    bool line_only;             /* a streamed texture update: its line (call=texture_stream) at level 2, never summed */
+    uint64_t blocks_opened;
+    bool alloc_known;
+    uint64_t allocs;
+    uint64_t alloc_bytes;
+    uint64_t alloc_ns;
+    uint64_t frees;
+    uint64_t allocs_start;
+    uint64_t alloc_bytes_start;
+    uint64_t alloc_ns_start;
+    uint64_t frees_start;
 } BTBHGPULoadScope;
 /* A load call's start and end (the outermost call of a thread is the timed one). */
 void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, const char *path);
+/* (Since 0.40.0, RFC 0034) In this thread's timed call: a geometry arena block opened; a texture update. */
+void btbh_gpu_load_note_block_opened(void);
+void btbh_gpu_load_note_texture_update(void);
+/* (Since 0.40.0) patches/sdl-vk-pipeline-cache.patch's memory counters (SDL.gpu.device.vulkan.btbh_memory_counters),
+   found on a device made (the first device that has them is the one counted) and forgotten before its SDL device is
+   destroyed. The load calls diff them; without them the lines say n/a. */
+void btbh_gpu_load_memory_counters_attach(SDL_GPUDevice *gpu);
+void btbh_gpu_load_memory_counters_detach(SDL_GPUDevice *gpu);
+/* Test-only: the attached counters now (false: none attached). */
+bool btbh_gpu_load_memory_counters_read(uint64_t *allocations, uint64_t *allocated_bytes, uint64_t *frees);
 void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded);
 /* SDL_GetTicksNS() inside a timed call on this thread, else 0 (the hooks below then do nothing). */
 uint64_t btbh_gpu_load_clock(void);

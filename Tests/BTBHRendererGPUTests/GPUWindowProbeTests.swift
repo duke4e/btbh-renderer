@@ -4215,6 +4215,158 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertThrowsError(try GPUModelPrepared(bytes: [], path: path))
     }
 
+    /// (Since 0.40.0, RFC 0034) The geometry arenas through Swift: a prepared model's bytes are what its create places;
+    /// a destroyed model's ranges are reused (no block opened); the default floor keeps the emptied block; a reserve
+    /// opens the blocks its room needs and sets the floors; 0 and 0 release the emptied blocks; a shut-down probe
+    /// throws.
+    func testGeometryReserveAndReuseThroughSwift() throws {
+        XCTAssertEqual(BTBH_GPU_HAS_GEOMETRY_RESERVE, 1)
+        let probe = try GPUWindowProbe(
+            request: .platformDefault,
+            title: "BTBH geometry reserve",
+            width: 320,
+            height: 180,
+            hidden: true,
+            debugMode: true
+        )
+        var open = true
+        defer {
+            if open { probe.shutdown() }
+        }
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let path = packageRoot
+            .appendingPathComponent("Tests/Fixtures/flat-cube.gltf")
+            .path
+        let mib: UInt64 = 1024 * 1024
+
+        let empty = try probe.geometryStats()
+        XCTAssertEqual(empty.vertices.blocks, 0)
+        XCTAssertEqual(empty.indices.blocks, 0)
+        XCTAssertEqual(empty.vertices.floorBytes, 64 * mib)
+        XCTAssertEqual(empty.indices.floorBytes, 32 * mib)
+
+        let first = try GPUModelPrepared(path: path, flags: [.ignoreMaterialTextures])
+        XCTAssertEqual(first.vertexBytes, 36 * 96)
+        XCTAssertEqual(first.indexBytes, 36 * 4)
+        XCTAssertEqual(first.largestRangeBytes, 36 * 96)
+        let model = try probe.createModel(first)
+        let placed = try probe.geometryStats()
+        XCTAssertEqual(placed.vertices.usedBytes, first.vertexBytes)
+        XCTAssertEqual(placed.indices.usedBytes, first.indexBytes)
+        XCTAssertEqual(placed.vertices.blocksOpened, 1)
+        XCTAssertEqual(placed.indices.blocksOpened, 1)
+        XCTAssertEqual(first.vertexBytes, 36 * 96, "a spent prepared model keeps its sums")
+        GPUWindowProbe.destroyModel(model.pointer)
+        let freed = try probe.geometryStats()
+        XCTAssertEqual(freed.vertices.usedBytes, 0)
+        XCTAssertEqual(freed.vertices.blocks, 1, "the default floor keeps the emptied block")
+        XCTAssertEqual(freed.vertices.freeBytes, 64 * mib)
+        XCTAssertEqual(freed.vertices.retiredBytes, 0)
+
+        let second = try GPUModelPrepared(path: path, flags: [.ignoreMaterialTextures])
+        let again = try probe.createModel(second)
+        let reused = try probe.geometryStats()
+        XCTAssertEqual(reused.vertices.blocksOpened, 1, "the freed ranges are reused: no block opened")
+        XCTAssertEqual(reused.indices.blocksOpened, 1)
+        XCTAssertEqual(reused.vertices.usedBytes, second.vertexBytes)
+        GPUWindowProbe.destroyModel(again.pointer)
+
+        let reserved = try probe.reserveGeometry(vertexBytes: 100 * mib, indexBytes: 40 * mib)
+        XCTAssertEqual(reserved.vertices.blocksOpened, 2)
+        XCTAssertEqual(reserved.indices.blocksOpened, 2)
+        XCTAssertEqual(reserved.vertices.floorBytes, 100 * mib)
+        XCTAssertEqual(reserved.indices.floorBytes, 40 * mib)
+        XCTAssertGreaterThanOrEqual(reserved.vertices.freeBytes, 100 * mib)
+        XCTAssertEqual(try probe.geometryStats(), reserved)
+        XCTAssertEqual(
+            try probe.reserveGeometry(vertexBytes: 100 * mib, indexBytes: 40 * mib).vertices.blocksOpened,
+            2,
+            "the same reserve again opens nothing"
+        )
+        let released = try probe.reserveGeometry(vertexBytes: 0, indexBytes: 0)
+        XCTAssertEqual(released.vertices.blocks, 0)
+        XCTAssertEqual(released.indices.blocks, 0)
+        XCTAssertEqual(released.vertices.blocksReleased, 2)
+        XCTAssertEqual(released.vertices.floorBytes, 0)
+
+        probe.shutdown()
+        open = false
+        XCTAssertThrowsError(try probe.geometryStats())
+        XCTAssertThrowsError(try probe.reserveGeometry(vertexBytes: 1, indexBytes: 1))
+    }
+
+    /// (Since 0.40.0, RFC 0034) A texture update through Swift, batched and plain: whole, a region, and the refusals
+    /// (a region outside the texture, too few bytes); the flag as Swift imports it.
+    func testBatchedTextureUpdateThroughSwift() throws {
+        XCTAssertEqual(BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED, 1)
+        XCTAssertEqual(UInt32(BTBH_GPU_TEXTURE_UPDATE_BATCHED), 1)
+        let probe = try GPUWindowProbe(
+            request: .platformDefault,
+            title: "BTBH batched texture update",
+            width: 320,
+            height: 180,
+            hidden: true,
+            debugMode: true
+        )
+        defer { probe.shutdown() }
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let texture = try probe.loadTexture(.init(
+            path: packageRoot
+                .appendingPathComponent("Tests/Fixtures/placeholder.png")
+                .path,
+            generateMipmaps: true,
+            colorSpace: .sRGB
+        ))
+        defer { GPUWindowProbe.destroyTexture(texture.pointer) }
+        let width = UInt32(texture.size.width)
+        let height = UInt32(texture.size.height)
+        XCTAssertGreaterThan(texture.mipCount, 1)
+        let pixels = (0..<Int(width * height * 4)).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+        try pixels.withUnsafeBytes { bytes in
+            try GPUWindowProbe.updateTexture(
+                texture.pointer, rgba8: bytes, x: 0, y: 0, width: width, height: height, batched: true
+            )
+            try GPUWindowProbe.updateTexture(
+                texture.pointer, rgba8: bytes, x: 0, y: 0, width: width, height: height, batched: false
+            )
+            try GPUWindowProbe.updateTexture(
+                texture.pointer, rgba8: bytes, x: width / 2, y: 0, width: width / 2, height: 1, batched: true
+            )
+            XCTAssertThrowsError(
+                try GPUWindowProbe.updateTexture(
+                    texture.pointer, rgba8: bytes, x: width, y: 0, width: 1, height: 1, batched: true
+                )
+            ) { error in
+                XCTAssertEqual(
+                    error as? GPUTextureProbeError,
+                    .operationFailed(message: "Texture update refused")
+                )
+            }
+            XCTAssertThrowsError(
+                try GPUWindowProbe.updateTexture(
+                    texture.pointer,
+                    rgba8: UnsafeRawBufferPointer(rebasing: bytes[0..<4]),
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    batched: true
+                )
+            ) { error in
+                XCTAssertEqual(
+                    error as? GPUTextureProbeError,
+                    .operationFailed(message: "Invalid GPU texture update bytes")
+                )
+            }
+        }
+    }
+
     func testAssimpOBJImportPreservesLegacyMaterialFactors() throws {
         let probe = try GPUWindowProbe(
             request: .platformDefault,

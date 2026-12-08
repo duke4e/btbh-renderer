@@ -532,6 +532,8 @@ BTBHGPUWindow *btbh_gpu_window_create(
         );
         return NULL;
     }
+    /* (Since 0.40.0, RFC 0034: the geometry arenas' owner, usage, block sizes and floors.) */
+    btbh_gpu_window_geometry_arenas_init(window);
 
     window->owns_video_subsystem =
         (SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) == 0;
@@ -1614,6 +1616,11 @@ void btbh_gpu_window_hdr_frame_start(BTBHGPUWindow *window) {
        here, before anything the frame makes again, records or waits for; btbh_gpu_internal.h.) */
     if (window != NULL && window->device != NULL && window->device->gpu != NULL) {
         btbh_gpu_upload_batch_frame_start(window->device->gpu);
+        /* (Since 0.40.0, RFC 0034: the geometry ranges retired while the last frame was pending are free now.) */
+        if (window->pending_command == NULL && !window->device->shutdown) {
+            btbh_gpu_geometry_arena_settle(&window->vertex_arena, window->device->gpu);
+            btbh_gpu_geometry_arena_settle(&window->index_arena, window->device->gpu);
+        }
     }
     if (window == NULL || !window->claimed || window->device == NULL || window->device->gpu == NULL ||
         window->pending_command != NULL || window->pending_scene_ready) {

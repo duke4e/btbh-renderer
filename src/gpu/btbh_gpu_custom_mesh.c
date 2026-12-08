@@ -275,15 +275,16 @@ static bool btbh_gpu_custom_mesh_shared(const BTBHGPUCustomMesh *mesh) {
     return mesh->vertex_block != NULL;
 }
 
-/* A mesh's buffers go; a shared mesh's ranges are given back to their blocks, whose buffers go with their last range
-   (the range stays a hole until then). */
+/* A mesh's buffers go; a shared mesh's ranges are given back to their blocks (since 0.40.0 reused: free at once, or
+   once a frame pending now is submitted; an emptied block is kept down to the arena's floor). */
 static void btbh_gpu_custom_mesh_release_handles(
     BTBHGPUCustomMesh *mesh,
     SDL_GPUDevice *device
 ) {
     if (btbh_gpu_custom_mesh_shared(mesh)) {
-        btbh_gpu_geometry_block_release(mesh->index_block, device);
-        btbh_gpu_geometry_block_release(mesh->vertex_block, device);
+        btbh_gpu_geometry_range_release(mesh->index_block, mesh->index_range_offset, mesh->index_range_bytes, device);
+        btbh_gpu_geometry_range_release(mesh->vertex_block, mesh->vertex_range_offset, mesh->vertex_range_bytes,
+            device);
         mesh->index_block = NULL;
         mesh->vertex_block = NULL;
     } else {
@@ -315,8 +316,6 @@ static bool btbh_gpu_custom_mesh_place_shared(
     BTBHGPUGeometryBlock *vertex_block = btbh_gpu_geometry_arena_upload(
         device,
         &window->vertex_arena,
-        SDL_GPU_BUFFERUSAGE_VERTEX,
-        BTBH_GPU_GEOMETRY_VERTEX_BLOCK_BYTES,
         BTBH_GPU_CUSTOM_MESH_VERTEX_STRIDE,
         vertices,
         vertex_byte_count,
@@ -338,8 +337,6 @@ static bool btbh_gpu_custom_mesh_place_shared(
         index_block = btbh_gpu_geometry_arena_upload(
             device,
             &window->index_arena,
-            SDL_GPU_BUFFERUSAGE_INDEX,
-            BTBH_GPU_GEOMETRY_INDEX_BLOCK_BYTES,
             (uint32_t) sizeof(uint32_t),
             indices,
             index_count * (uint32_t) sizeof(uint32_t),
@@ -353,7 +350,7 @@ static bool btbh_gpu_custom_mesh_place_shared(
                 SDL_GetError()
             );
             btbh_gpu_custom_mesh_error(report, BTBH_GPU_DEVICE_FAILURE, message);
-            btbh_gpu_geometry_block_release(vertex_block, device);
+            btbh_gpu_geometry_range_release(vertex_block, vertex_offset, vertex_byte_count, device);
             return false;
         }
     }
@@ -363,6 +360,10 @@ static bool btbh_gpu_custom_mesh_place_shared(
     mesh->index_buffer = index_block != NULL ? index_block->buffer : NULL;
     mesh->vertex_base = (int32_t) (vertex_offset / BTBH_GPU_CUSTOM_MESH_VERTEX_STRIDE);
     mesh->first_index = index_offset / (uint32_t) sizeof(uint32_t);
+    mesh->vertex_range_offset = vertex_offset;
+    mesh->vertex_range_bytes = vertex_byte_count;
+    mesh->index_range_offset = index_offset;
+    mesh->index_range_bytes = index_block != NULL ? index_count * (uint32_t) sizeof(uint32_t) : 0u;
     return true;
 }
 

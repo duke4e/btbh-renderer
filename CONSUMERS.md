@@ -423,6 +423,21 @@ plain file; `_lean_spot_lamps` and `_lean_unshadowed_lamps` at 6 waves against t
 timings (R15, R18, R14, R10) are next. No API change. The twins and the library come together: 0.39.0's twins need
 0.39.0's library. CHIMERA, Tyrian3D and v1 change nothing: they draw no lean frame.
 
+Coming in 0.40.0 (`feature/0.40.0-upload-hitches`, from `release/0.39.0`, not released; no shader changes, the 164 byte
+for byte): RFC 0034 phase 1, the upload hitches in v2's kaiju picker (on its Xiaomi five frames of 21-45 ms stay in
+every walk, each one call that allocates GPU memory: four map creates and bison's new arena block). The geometry
+arenas reuse freed ranges (at once when no frame waits for its canvas, else once it is submitted) and keep emptied
+blocks down to a floor, one block each by default; `btbh_gpu_window_geometry_reserve` opens a session's blocks at a
+moment the host picks and sets the floors; `btbh_gpu_window_geometry_stats`; `btbh_gpu_model_prepared_geometry_bytes`;
+`BTBH_GPU_HAS_GEOMETRY_RESERVE`. `btbh_gpu_texture_update_rgba8_ex` with `BTBH_GPU_TEXTURE_UPDATE_BATCHED` fills a
+recycled texture and its mips in the upload batch without a second image (`BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED`). The
+load log gives every texture made from pixels and every batched update a line, with each step's time, the blocks the
+call opened and SDL's device memory allocations (a counter in the carried SDL patch; `n/a` without it); a plain update
+prints a `call=texture_stream` line at level 2 only. The Swift layer's `GPUGeometryStats`, `geometryStats()`,
+`reserveGeometry(vertexBytes:indexBytes:)` and `updateTexture(...)`. Draws are 0.39.0's; only where later ranges go
+changes. CHIMERA, Tyrian3D and v1 change nothing (Tyrian3D's streamed updates print a `texture_stream` line at level 2
+only).
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

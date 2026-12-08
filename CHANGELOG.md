@@ -6,6 +6,274 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.40.0: the upload hitches in v2's kaiju picker (RFC 0034, phase 1)
+
+On `feature/0.40.0-upload-hitches` (from `release/0.39.0` at `66b1eb2fe`, with its later commits merged in), asked for
+by Be The Bullet Hell v2 through the coordinator. On v2's Xiaomi (n164's ABBA, an 80-press walk) the picker's worst
+frames halved at the median, but the same five frames of 21-45 ms stay in every walk, each one call: four map creates
+that look like new image memory, and bison's geometry create, which looks like a new arena block. On Vulkan a new
+block is a `vkAllocateMemory`; on Metal creating is nearly free and the cost comes at the first touch (the Mac's Q11).
+Phase 1 lets v2 stop allocating in the walk:
+- **1a, the arenas reuse freed ranges:** at once when the window holds no frame waiting for its canvas, else once
+  that frame is submitted. Emptied blocks are kept down to a floor (one block by default).
+- **1b, room ahead:** a reserve that opens the blocks a session needs at a moment the host picks and sets the floor;
+  stats; a prepared model's bytes.
+- **1c, a recycled texture filled in the upload batch:** `btbh_gpu_texture_update_rgba8_ex` with
+  `BTBH_GPU_TEXTURE_UPDATE_BATCHED`, its mips in the same batch, never cycled, so no GPU memory.
+- **The load log ties a call to an allocation:** a line for every texture made from pixels and every batched update,
+  with each step's time, the arena blocks the call opened and SDL's device memory allocations (a counter the carried
+  SDL patch adds; `n/a` without it).
+
+Additive and opt-in apart from the reuse, which changes only where later ranges go: bytes and draws are 0.39.0's. No
+shader changes (164, byte for byte). Design, the proof, v2's answers and the phone's numbers:
+[RFC 0034](docs/rfc/0034-upload-hitches.md) (on `feature/rfc-0034-upload-hitches`), "v2's answers and phase 1 as
+settled".
+
+#### Added
+
+- **`btbh_gpu_window_geometry_reserve(window, vertex_bytes, index_bytes, stats)`:** opens blocks of the arena's size
+  (64 MiB of vertices, 32 MiB of indices) now, until each arena's free room is at least its bytes (retired bytes
+  count), and sets those bytes as the arenas' floors. From then on an emptied block is released only when the free
+  room left without it is still at least the floor, so one session's blocks stay for the next. `(0, 0)` lowers both
+  floors to nothing and releases every emptied block; each arena is set on its own, so `(150 MiB, 0)` releases the
+  index arena's emptied blocks. Best effort: ranges summing to the bytes fit unless the free room is cut into runs too
+  small for them. `BTBH_GPU_INVALID_ARGUMENT`, with nothing done, for a NULL window, a window not claimed, or a device
+  NULL or shut down; `BTBH_GPU_DEVICE_FAILURE` when a block can't be made (the blocks opened before it stay and
+  count, and the floors are set). `stats` (NULL: not written): the arenas afterwards.
+- **`btbh_gpu_window_geometry_stats(window, stats)` and `BTBHGPUGeometryStats`:** per arena, the blocks holding a
+  buffer, their capacity, the bytes used, free (holes, the blocks' unused ends, emptied blocks kept), in the largest
+  free run and retired; the floor; the blocks opened and released since the window was made; `reserved[8]`, 0. It
+  first frees the ranges retired for a frame since submitted. `BTBH_GPU_INVALID_ARGUMENT` for a NULL window or stats.
+- **`btbh_gpu_model_prepared_geometry_bytes(prepared, vertex_bytes, index_bytes, largest_range_bytes)`:** what the
+  create places in the arenas: the primitives' vertices (96 bytes each) and indices (4 bytes each) summed, and the
+  largest single range. The same before and after the create (a spent model keeps them); any thread, one call at a
+  time on a prepared model. A NULL out pointer is skipped; `BTBH_GPU_INVALID_ARGUMENT` for a NULL prepared.
+- **`BTBH_GPU_HAS_GEOMETRY_RESERVE`.**
+- **`btbh_gpu_texture_update_rgba8_ex(texture, pixels, x, y, width, height, flags)`** and
+  **`BTBH_GPU_TEXTURE_UPDATE_BATCHED`** (bit 0). Flags 0 is `btbh_gpu_texture_update_rgba8`. With the flag, on the
+  thread that made the device, the copy and the texture's whole mip chain go into the upload batch (made as the plain
+  update makes them, from level 0); on another thread into a command buffer of their own. Either way the texture is
+  never cycled: SDL makes no second image. Frames submitted before the call sample the old pixels (SDL's barriers on
+  its one queue order the copy and the blits after their reads); a frame recorded and not yet submitted (a scene
+  presented, its canvas not yet) is submitted after the batch and samples the new ones. What the host guarantees:
+  (1) no frame waiting for its canvas samples the texture, unless it should show the new pixels; (2) no compute work
+  of the host's still samples it (SDL's barrier covers the vertex and fragment shaders' reads); (3) one call at a time
+  on the texture, none during its destroy. The texels and mips are the plain update's, to the byte. Refusals as the
+  plain update's, and `BTBH_GPU_INVALID_ARGUMENT` for an unknown flag bit.
+- **`BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED`.**
+- **The load log** (`BTBH_GPU_LOG_LOADS`, for the Mac's next ABBA):
+  - **Every texture made from pixels is a load call of its own** (`call=texture`, `path=-`):
+    `btbh_gpu_window_texture_create_rgba8`, `_r8`, `_rgba8_ex`, `_rgba8_mipmapped` and
+    `btbh_gpu_window_texture_array_create_rgba8_ex`, as the file and memory loads were. So is every update with
+    `BATCHED` (`update=1`). Inside another load call they count in it, as before (a model's textures in the model's).
+  - **An update without the flag** (a host's streamed texture: v2's fog, minimap and grading LUT) prints a
+    `call=texture_stream` line at level 2 only and isn't summed, so a texture streamed every few frames doesn't print
+    the sums at each frame start.
+  - **New fields at the end of every level-2 line,** after the earlier ones, so a reader of the old fields keeps
+    working: `texture=` (`SDL_CreateGPUTexture`) and `sampler=` (`SDL_CreateGPUSampler`), whose sum is `create=`;
+    `staging=` (the staging bought and the pixels copied into it) and `record=` (the upload's recording, a batch submit
+    included), whose sum is `upload=`; `update=` (the texture updates in the call); `blocks_opened=` (the arena blocks
+    the call opened: a `model_create`'s, a load's); and `allocs=`, `alloc_mib=`, `alloc_ms=`, `frees=`: the device
+    memory blocks SDL allocated during the call (count, MiB, time in `vkAllocateMemory`) and the blocks it freed.
+  - The sums' lines keep their words; the texture creates and uploads they count now include these calls.
+- **SDL's memory counters** in `patches/sdl-vk-pipeline-cache.patch` (memory counters version 1): SDL's Vulkan backend
+  counts its device memory allocations (count, bytes, time, failures) and frees under its allocator lock, in a struct
+  published as the device property `SDL.gpu.device.vulkan.btbh_memory_counters`. The renderer finds it when it makes
+  the device and forgets it before destroying it. Two clock reads per allocation or free, which are rare. The patch
+  reaches Android through `tools/build-android.sh` (its stamp is the patch's hash) and a desktop build with
+  `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`. Without it (an unpatched SDL, Metal, D3D12) the fields read `n/a`.
+- **The Swift layer:** `GPUGeometryStats` (an `Arena` each for vertices and indices); `GPUWindowProbe.geometryStats()`
+  and `reserveGeometry(vertexBytes:indexBytes:)`, and `GPUPlatform`'s pass-throughs; `GPUModelPrepared`'s
+  `vertexBytes`, `indexBytes` and `largestRangeBytes`; `GPUWindowProbe.updateTexture(_:rgba8:x:y:width:height:batched:)`
+  and `GPUPlatform.updateTexture`. Internal, as `createModel(_:)` is.
+
+#### Changed
+
+- **The geometry arenas reuse freed ranges** (`btbh_gpu_model.c`). Until 0.40.0 an arena placed each range after the
+  last in its newest block and never reused a hole; a block was released when its last range went, and a new one
+  opened when the newest was full. Now each block keeps its free runs, by offset, merged as ranges go. A range goes
+  into the smallest free run of any block that holds it at a multiple of its stride (ties: the lowest block, then the
+  lowest offset); a block opens only when none does. A freed range is free at once when the window holds no frame
+  recorded and not yet submitted (`window->pending_command`); otherwise it is retired, and freed at the first check
+  after that frame is submitted or dropped: the window's frame start, a placement, a release, the reserve and the
+  stats. An emptied block is kept while the free room without it would fall below the floor, else released (the
+  largest first) and taken out of the array. A window starts with no block and floors of one block each. While a
+  window's ranges fit its first block and nothing is freed, they go where they went before; after a free, or once a
+  second block opens (a small range can now fill an older block's tail), later ranges' offsets differ, which were
+  never part of the contract.
+- **A failed `load_ex` frees its ranges** (the create-prepared note (3)): a `load_ex` that fails on a CPU step after
+  some primitives were uploaded frees them like any other, and they are reused; until 0.40.0 they stayed holes.
+- **`btbh_gpu.h`:** `BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS`' note (a destroyed shared mesh's range is reused, not a
+  hole); the load log's paragraph; the create-prepared note (3).
+
+#### Identity
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti):
+- **Shaders:** no shader source changed; the build's 164 shaders are 0.39.0's sources.
+- **Draws:** every scene smoke in `check.ps1` passes unchanged, against its own references and CPU references. The
+  new smoke checks that meshes in reused ranges draw byte for byte as meshes with buffers of their own, and the prepare
+  smoke that `load_ex` and the prepared create still make the same arenas, block by block (free runs included).
+- **Not run:** the frame identity captures against the base build (no draw path changed: the vertex and index
+  buffers, offsets and counts a draw binds come from the same fields).
+
+#### Checks
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 95/96, the other one passing alone**, **164 shaders** with SPIR-V and MSL, the public headers C11 and
+  C++17 with `/W4 /WX`. The first run failed `btbh_gpu_scene_runs_smoke` and its `_runs_verify` twin, which held
+  0.39.0's rule that a block's buffers go with its last range; they now check that the emptied blocks stay for the
+  floor after the model and go with a reserve of 0. The next run lost the TAAU smoke's two-window determinism in
+  `boxes_all` (40 of 56 frames), as once in 0.39.0's checks (the smoke never sets the new calls); alone it passed
+  three times.
+- **`btbh_gpu_geometry_reuse_smoke`** (new; hidden windows, a debug device; skipped with no device, 77):
+  - **reuse:** a shared mesh destroyed with no frame pending gives its range back at once; the next mesh of its size
+    takes the same offsets, opens no block (the stats say so) and draws byte for byte as a mesh with buffers of its
+    own, its neighbour as before; freed neighbours merge back into one run, and the emptied block is kept;
+  - **the retire rule:** a mesh destroyed while a scene is presented and its canvas not yet is retired; a mesh of its
+    size made meanwhile goes elsewhere in the block (none opened); the pending frame, captured, still shows the
+    destroyed mesh byte for byte; once the canvas submits it nothing is retired, and the next mesh takes the range;
+  - **the floor and the reserve:** the default floor keeps each arena's emptied block; a reserve of 100 and 40 MiB
+    opens exactly one more block of each, the same again none; 150 MiB with an index floor of 0 opens one vertex
+    block and releases the index blocks; `(0, 0)` releases every emptied block, and with a floor of 0 a block goes
+    with its last range; the refusals;
+  - **a prepared model's bytes,** for six fixtures (`flat-cube` 3456 + 144, unindexed 3456 + 0, skinned 3456 + 144,
+    `layered-rig` 3168 + 0, `skinned-two-part` 768 + 48 with a largest range of 384, `sparse-attributes-and-indices`
+    288 + 12): the used bytes the create adds, the same once the prepared model is spent, given back by the destroy;
+  - **the batched update:** 1024² sRGB and linear (11 levels) and 256 × 64 sRGB (9): every level equals a fresh
+    create's and a plain update's, whole and for a region; it counts as a texture upload in the batch (no command
+    buffer of its own); the refusals;
+  - **the load log:** a create and a batched update are two calls, with the texture and its sampler once and the
+    staging copy and the mips twice; a streamed update prints its line, unsummed; a `model_create` on a window with
+    no block says `blocks_opened=2`, the next `0`.
+- **The retire rule's mutation** (by hand, reverted): with a range freed at once though a frame is pending, the retire
+  check fails: the mesh made meanwhile takes the destroyed mesh's range, and the pending frame, captured, differs from
+  the destroyed mesh's picture (the upload landed before its draws).
+- **SDL's counters,** in a build with `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON` (the patch applied to SDL `4efb4a0d9`):
+  the smoke finds them; its 4096 × 4160 texture (65 MiB, past SDL's 64 MiB blocks) logs `allocs=2 alloc_mib=193.0
+  alloc_ms=0.51` (its image and its staging), the small textures `allocs=0`; `btbh_gpu_pipeline_cache_smoke` passes
+  on that build. The `model_create` that opened two blocks logs `allocs=0`: SDL placed them in device memory it
+  already held from the smoke's earlier checks. Without the patch every call's four fields say `n/a`.
+- **`btbh_gpu_model_prepare_smoke`:** its comparison of `load_ex`'s and the prepared create's arenas now compares each
+  block's capacity, used bytes, live and retired counts and free runs, and the buffer's bytes up to its last free run.
+- **`btbh_gpu_scene_order_test`:** the two `HAS_` macros, the flag's bit and the stats' layout (`_Static_assert`s).
+- **Swift:** not run yet on this commit.
+
+#### Decisions (the renderer's, recorded in the RFC)
+
+- **The retire rule, refined:** free at once when no frame waits for its canvas, retired otherwise. This is the
+  draft's "once the window has submitted a frame since the free", without the wait the proof doesn't need: a level
+  reload with no frame between its frees and its creates reuses its own ranges. The proof (RFC 0034, 1a): the only
+  command buffer the renderer holds across calls is the pending frame's; every other reader is submitted, and SDL's
+  whole-buffer barrier (`VULKAN_UploadToBuffer` → `PrepareBufferForWrite` → `BufferMemoryBarrier`, from the vertex or
+  index read to the transfer write, on its one queue) orders the reuse's write after it; the upload batch is submitted
+  before the pending frame, so a range that frame reads is retired until it is submitted.
+- **The stats say more than "blocks, bytes used and free, blocks opened":** the capacity, the largest free run, the
+  retired bytes, the floor and the blocks released, and 8 spare words, so v2 can tell fragmentation from a full arena.
+- **Best fit, not first fit,** so a small range doesn't split the run a large one needs; ties take the lowest
+  offsets, so a window that frees nothing and fits one block places as before.
+- **The floor per arena, and kept until the host changes it:** v2 never lowers it (Q1, Q2).
+- **1c's mips inside the batch, not a second image.** Off the device thread a command buffer of its own, also never
+  cycled.
+- **A streamed update isn't a load call** (`call=texture_stream`, level 2 only, unsummed): v2 streams its fog every
+  0.1 s and its minimap every 0.5 s; as load calls they would print the sums at nearly every frame start, and their
+  lines would look like the picker's refills.
+- **The allocation signal is a counter in the carried patch** (RFC 0034's decision 7 narrowed: still no allocator
+  patch). Unpatched SDL exposes nothing, and a diagnostic log (as `627da4345`'s `[btbh-defrag]` lines) ties a line to a
+  call only by time. Nothing goes upstream.
+- **The array creates are logged too,** with the same steps, so every texture made from pixels has a line.
+
+#### ADOPT (Be The Bullet Hell v2)
+
+Read at v2's main `c50cbd7c4` (2026-12-08), read only. v2 pins renderer 0.38.0 (`v2/renderer.pin` line 5,
+`../../btbh-renderer-v0.38.0`), so 0.39.0's ADOPT comes first: its eight twins change, and `tools/build_shaders.py`
+rebuilds the shaders when the pin changes (its stamp, 151-153). 0.40.0 itself asks nothing of v2 to keep working: the
+reuse is inside the renderer, and v2's geometry and maps draw as before. What v2 gains is opt-in:
+1. **The pin:** line 5 to the 0.40.0 release's checkout. `build_shaders.py`'s notes (its docstring, 25-44) can say
+   0.40.0 changes no shader.
+2. **Bindings:** none to change. `btbh-gpu-sys/build.rs` 241-243 (`allowlist_function("btbh_gpu_.*")`,
+   `allowlist_type("BTBHGPU.*")`, `allowlist_var("BTBH_GPU_.*")`) bring the three functions, `BTBHGPUGeometryStats`
+   (with a `Default`, 244), the two macros and the flag. The flag is an anonymous enum's (`_bindgen_ty_N`, `c_int` on
+   Windows): cast it `as u32`, as `v2-platform/src/gpu.rs` 390 and 3616 do theirs. Two gates beside 791, 881 and 929:
+   ```rust
+   /// Renderer 0.40.0's geometry reserve and stats; its arenas reuse freed ranges (RFC 0034 phase 1). The macro
+   /// `BTBH_GPU_HAS_GEOMETRY_RESERVE`.
+   pub const GEOMETRY_RESERVE: bool = ffi::BTBH_GPU_HAS_GEOMETRY_RESERVE != 0;
+   /// Renderer 0.40.0's texture update in the upload batch, never cycled (RFC 0034 1c). The macro
+   /// `BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED`.
+   pub const TEXTURE_UPDATE_BATCHED: bool = ffi::BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED != 0;
+   ```
+3. **Wrappers** in `gpu.rs`: `Gpu::geometry_reserve(vertex_bytes, index_bytes)` and `Gpu::geometry_stats()` beside
+   `Gpu::create_prepared` (4048-4054), on the main thread; `PreparedModel::geometry_bytes()` beside
+   `prepare_model_detached` (397-412), which the worker can call after its prepare (`kaiju_stream.rs` 235), one call at
+   a time on the model; a batched update beside `update_texture_rgba` (3888-3899, the plain update at 3897).
+4. **The reserve at game load** (Q2): at the end of `BodyLibrary::load` (`v2-render/src/bodies.rs` 1152-1199, after
+   `choose_kaiju` at 1196, so the examples get it too): the 12 kaiju's vertex and index sums plus the largest range.
+   The manifest (`v2/assets/kaiju/kaiju-models.json` 4-15, fields at `kaiju_model.rs` 80-101) has no byte counts;
+   `kaiju_load --arena` (`examples/kaiju_load.rs` 169-200, 96 and 4 bytes at 189-190) computes them from the GLBs, so
+   it can write `vertex_bytes`, `index_bytes` and `largest_range` into the manifest, and a test can hold them to
+   `btbh_gpu_model_prepared_geometry_bytes`. By Q7 the reserve opens 1 vertex block and no index block.
+5. **The top-up at each opening:** the same call on `KaijuSet::keep_geometry`'s opening edge (`bodies.rs` 618-619);
+   normally it opens nothing. The close (`free_kept`, 459-468) frees the kept geometry into the arena, where the
+   floor keeps it for the next session.
+6. **Blocks per part** (Q3): the stats' `vertex_blocks_opened + index_blocks_opened` diffed around the geometry part
+   (`kaiju_stream.rs` 589-600), into `parts_line` (675-690) under `BTBH_KAIJU_LOAD_LOG` (`bodies.rs` 487-511). The
+   load log's `blocks_opened=` says the same per call.
+7. **Recycle the kaiju's maps (1c).** Today each load makes its maps (`kaiju_stream.rs` 445-447, `Gpu::texture_rgba_
+   tiled` at `gpu.rs` 3851-3853, `texture_rgba_now` 3871-3884, the create at 3879), and `free_retired` (3665-3713,
+   first in `present_scene`, 5499-5500) destroys them (owned textures at 3672-3679, a model's maps with it at
+   3693-3700). Nothing in v2 recycles a texture yet. For the kaiju's maps:
+   - two free lists, sRGB (base and emission: `kaiju_stream.rs` 302, kinds 0 and 3) and linear (normal, and ORM,
+     forced linear at 299), of 1024² textures with the full chain, trilinear, repeat, filled at game load up to Q4's
+     peak (24 and 30, 54 maps, about 288 MiB);
+   - a kaiju map of a listed class takes a texture from its list and fills it with
+     `btbh_gpu_texture_update_rgba8_ex(..., ffi::BTBH_GPU_TEXTURE_UPDATE_BATCHED as u32)` in place of the create at
+     3879; with the list empty it makes one, and the log shows the allocation;
+   - `free_retired` gives a kaiju map back to its list instead of destroying it (`detach_model_maps`, 4117-4121, queues
+     it as today).
+
+   The update's first guarantee holds by Q5: a map leaves at the top of a present, when no frame waits for its
+   canvas, and the next model fills it 9 or more frames later. The skins (`kaiju_skins.rs` 657) and the Model Lab
+   (`lab.rs` 929) keep their creates.
+8. **The shared meshes' doc:** `Gpu::shared_meshes()` (`gpu.rs` 3578-3590) says a shared mesh's "destroy leaves a
+   hole, so per-stage meshes stay plain". Since 0.40.0 the hole is reused; per-stage meshes can share or stay plain
+   (v2's call). None is remade at run time today.
+9. **Measure (with the Mac):** `BTBH_GPU_LOG_LOADS=2` on the phone. A map's line is `call=texture` with `update=0` (a
+   create) or `update=1` (a refill); the fog (`v2-render/src/fog.rs` 487), the minimap (`v2-game/src/minimap.rs` 452,
+   482, 586) and the grading LUT (`visuals.rs` 1242) print `call=texture_stream` lines, which a reader of the walk
+   drops. The Android build rebuilds SDL with the changed patch on its own (`tools/build-android.sh` 131-142, the
+   stamp is the patch's hash), so `allocs=` has numbers there. On the desktop `tools/stage_prebuilt.py` rebuilds SDL
+   only when the CMake option changes (113-117) and checks only the old hook's name (96, 132-134): stage again with
+   `--build` for the counters, and the check can look for `btbh_memory_counters`. No v2 code parses these lines (only
+   `tools/gpu_cost.py` reads lines, the `BTBH_GPU_COST` ones), so the new fields break nothing.
+10. **`docs/switches.md`:** no row (16-18: v2's code names no load-log variable).
+
+#### Known
+
+- **Run only on Windows (Vulkan, RTX 3070 Ti).** The phone's spikes are the Mac's to measure (below).
+- **The reserve is best effort:** a range larger than every free run opens a block though the free room suffices.
+  v2's largest range is 1.54 MiB of vertices against runs of tens of MiB (Q7); the stats' largest free run shows it.
+- **Retired bytes count toward the reserve's room** but can't be placed until their frame is submitted; v2 reserves
+  at game load and at the picker's opening, with no frame waiting.
+- **The counters count every thread's allocations during the call:** on a host that makes GPU resources on one thread,
+  the call's own. A batch submitted inside a call (its staging caps) can make SDL allocate for the batch's earlier
+  uploads too.
+- **`blocks_opened=` and `allocs=` are separate signals:** SDL places buffers and images in device memory blocks of
+  its own, so a block opened costs no `vkAllocateMemory` when SDL has room (the smoke's `model_create`), and a texture
+  can cost two (its image and its staging).
+- **On Metal** the reuse and 1c save a first touch of new memory, not a costly create (Q11), and the counters read
+  `n/a`.
+- **The plain update is unchanged:** a command buffer of its own, cycling the texture on a whole overwrite (SDL makes a
+  second image when the first is still in use).
+
+#### For the Mac (only it can check)
+
+- **On the Xiaomi:** the ABBA again with `BTBH_GPU_LOG_LOADS=2` on an Android build of this patch (its stamp rebuilds
+  SDL): each spike's line should say `allocs=` above 0 before v2 adopts, and `allocs=0` after (the reserve at game
+  load, the maps recycled).
+- **On macOS:** `swift build` and the two new Swift tests with the GPU tests; `btbh_gpu_geometry_reuse_smoke` on Metal
+  (its allocation check prints `n/a` there).
+- **The iPhone's half of Q11** is still open.
+
 ### 0.39.0: the lean lamp twins' cost at night (RFC 0033, phases 2 and 3)
 
 On `feature/0.39.0-lean-lamp-cost` (from `release/0.38.0` at `f42151f87`), asked for by the coordinator after the
