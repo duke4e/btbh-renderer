@@ -118,6 +118,15 @@
  *   main_ms holds the difference; the cost log's lines end with tier=lean. With +lean, +lamps (0.36.0's bench, RFC 0032
  *   phase 1a) sets BTBH_GPU_SCENE_POST_LEAN_LAMPS too: the lean files light the frame's lamps and point lights (capped,
  *   unshadowed) instead of leaving them out; the cost log's lines end with lamps=lean. Before 0.36.0 it draws as +lean.
+ *   Since 0.38.0 (RFC 0033 phase 1a) a frame that lights nothing the twins draw (no lamp or point light lit, and no
+ *   window_glow with a lamp lens batch among its batches) draws the plain files, its lines ending with lamps=idle;
+ *   BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0 draws the twins anyway, as 0.36.0 did. The frame has no lamp lens batch
+ *   without +lens, so the light modes' window_glow lights nothing there (with BTBH_FRAME_BENCH_LAMPS=0: lamps=idle).
+ *   +lens (0.38.0's bench, an option for any mode) makes every 16th draw a lamp lens (pattern 6, Be The Bullet Hell
+ *   v2's shop signs) and sets window_glow to at least 0.3 (v2's storm by day): with +lean+lamps,
+ *   BTBH_FRAME_BENCH_LAMPS=0 and no point lights (not the smoke modes), the lens's glow alone lights the frame, the
+ *   lens draws take the twins, the rest the plain files, and the lines end with lamps=glow (the R8 timings' glow
+ *   case). Before 0.38.0 it only adds the lens pieces and the glow.
  * - The opaque pass's target sets (0.36.0's bench, RFC 0032 phase 2), options for any mode: +contact sets the HBAO's
  *   contact mode (ssao_contact 1, Be The Bullet Hell v2's High; the opaque pass then writes 3 colour targets instead of
  *   the HBAO's 4), +alltargets sets BTBH_GPU_SCENE_READ_TARGETS=0 around this window's presents (all 5 targets, as
@@ -896,6 +905,11 @@ static void build_frame(BenchWindow *bench, uint32_t draws) {
                 batch->flags |= BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR;
             }
 #endif
+        }
+        if (mode_has(mode, "lens") && draw % 16u == 2u) {
+            /* (0.38.0, RFC 0033: +lens, a lamp lens, v2's shop sign: its colour shines with window_glow.) */
+            batch->detail_parameters[2] = 3.0f;
+            batch->detail_parameters[3] = 6.0f;
         }
         if (bench->rc && draw % 10u == 0u) {
             /* A glow: a material source of the cascades. */
@@ -2457,6 +2471,10 @@ static BTBHGPUSceneLighting window_lighting(const BenchWindow *bench, const BTBH
     }
     if (bench->light != 0) {
         result.window_glow = 1.5f;
+    }
+    if (mode_has(bench->mode, "lens") && !(result.window_glow >= 0.3f)) {
+        /* (0.38.0, RFC 0033: +lens, v2's storm by day: its panes and signs at 0.3.) */
+        result.window_glow = 0.3f;
     }
     if (mode_has(bench->mode, "rain")) {
         /* (RFC 0021 phase 2: +rain, v2's downpour: rings where drops land on the wet ground.) */

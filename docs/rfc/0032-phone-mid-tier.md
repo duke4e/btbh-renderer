@@ -214,6 +214,12 @@ Decisions"), phase 2's with the coordinator's measurements. v2 may overrule any 
    mid-game: 78-123 ms each on the phone). With the bit, the host decides (v2: phone Medium) and prewarms with it.
    The day's cost of the empty loops is what Round 6 measured by day (0.5 ms with 40 lamps compiled in); R3 measures
    it for the twins.
+   **Revised in 0.38.0** ([RFC 0033](0033-lean-lamp-cost.md) phase 1a, "Phase 1a: as built"): R3 put the twins at
+   5.0-6.5 ms by day for an unchanged picture, so the bit now allows the twins and the frame's lighting picks them. A
+   lamp or point light among the first 16 that can add light draws every batch with the twins; `window_glow` alone
+   draws only the lamp lens batches with them; any other frame draws the plain lean files, to the byte. A prewarm with
+   the bit makes both blocks, so the flips this decision feared compile nothing. `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0`
+   restores this decision's rule.
 3. **Without the lean tier the bit does nothing.** The full shaders draw lamps anyway. It isn't refused, so a host
    can keep it set while it switches tiers; on a full frame it changes nothing, to the byte. It is independent of
    `LEAN_FX_CARDS`, and refused with the radiance cascades only as the lean tier is (decision 19 of RFC 0022 stays).
