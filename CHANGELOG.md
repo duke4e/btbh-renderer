@@ -6,7 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.41.0: the load-screen reserves (v2's first frames after a load)
+## [0.41.0] — 2026-12-08
+
+0.41.0: the load-screen reserves, for Be The Bullet Hell v2's first frames after a load (frames 0-3 after its kaiju
+picker opens allocated GPU memory cold on its Xiaomi, 15-30 ms per 64 MiB). At `BTBH_GPU_LOG_LOADS=2` every allocation
+the renderer makes outside a load call is named, and a load call counts only its own thread's (the carried SDL patch's
+memory counters version 2). `btbh_gpu_window_scene_prewarm_frame_copies` makes on the load screen the copies SDL makes
+of the scene's per-frame resources in the first frames (frames 1-3's allocations: the depth target, the shadow maps, the
+upload transfer buffer, the instance, bone, motion and canvas buffers), and `btbh_gpu_window_staging_reserve` makes the
+upload staging pool's chunks there. A font load is a `call=font` line, and the legacy `btbh_gpu_window_font_load`
+retries a bigger atlas where it failed. Additive and opt-in: a host that calls none of it draws and uploads as 0.40.0.
+No shader changes (164, byte for byte).
+
+The renderer's checks on the release (the candidate `7c255c8e9`): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 98/98 on
+the candidate's code and on the release, 164 shaders. Two independent reviews (of `c8d8775aa`: 2 bugs, 3 risks, 10 nits;
+of the fixes `526947e54`: 0 bugs, 2 risks, 7 nits), their findings fixed before the candidate (The review, below).
+
+Be The Bullet Hell v2 ran the release's guards (its landing gate passing on `7c255c8e9`, stack `1d89fe6a9`: one
+`btbh_gpu_window_scene_prewarm_frame_copies` call after every prewarm, `btbh_gpu_window_staging_reserve` at the load,
+its own first fills through the staging pool):
+- Windows (Vulkan), the phone line emulated: 2,422 tests passed, its ground check 0 off, its UI tour 209 of 209. After
+  the load, 0 `purpose=cycle` and 0 `purpose=staging_pool` lines in all 8 runs; the scene's upload transfer buffer 1 MiB
+  (32 MiB before v2's first fills went through the staging pool: v2's queued uploads had ridden in it); the frame copies
+  hold 43.5 MiB on Low and 101.5 MiB on High; the title's second frame 2.4-2.7 ms.
+- The Xiaomi 12X (Adreno 650, Low; v2 `1d89fe6a9`, the Mac's run): no `vkAllocateMemory` after frame 0 through the
+  2,600-frame walk. Every `BTBH_GPU_ALLOC` line is at frame 0, and after the load no `purpose=cycle`,
+  `purpose=staging_pool` or `BTBH_GPU_ALLOC_FRAME` line. The frame copies hold 46.6 MiB, the scene's and the canvas's
+  transfer buffers 1 MiB each; the picker's first frame in the real flow 38.3 ms; PSS 542-565 MB (572-615 MB on a
+  plain launch, 611-651 MB in part 1). The reserve leaves 15 staging chunks (136 MiB host-visible) after the load,
+  made in 7.7-9.1 ms: trimming the idle ones is the Mac's ask for 0.42.0.
+- The Mac (macOS, Metal, M4 Pro) on `7c255c8e9`: `tools/check.sh` 98/98, 1,268 of 1,268 images pixel-identical to
+  0.40.0, the tests in 185 s (1,035 s before). One Swift test failed in both build systems (0.40.0 had none): it
+  looked for the font atlas's create in `btbh_gpu_window_font_load`, which since this release only wraps
+  `btbh_gpu_window_font_load_body`. The test now reads the body (`c3f3c6e78`, test only, on the release).
+
+CHIMERA, Tyrian3D and v1: no code change. Their font loads print `call=font` lines where the load log is on, and the
+legacy font loader packs a glyph set it refused before into a bigger atlas (a set that packed before gets the same
+atlas, byte for byte).
+
+### The load-screen reserves (v2's first frames after a load)
 
 On `feature/0.41.0-load-reserves` (from `master` at `6d67e8a3e`, v0.40.0), asked for by Be The Bullet Hell v2 through
 the coordinator. With 0.40.0 v2's kaiju picker walk has no frame over 10 ms, but its first frames after the load
@@ -43,25 +81,25 @@ changes (164, byte for byte).
 - **`btbh_gpu_window_staging_stats(window, stats)`** and **`BTBHGPUStagingStats`:** the pool's chunks and bytes, the
   reserved ones, the largest chunk, the budget, and the chunks made and dropped since the pool started (`chunks_made`
   moving means the pool grew). **`BTBH_GPU_HAS_STAGING_RESERVE`.**
-- **`btbh_gpu_window_scene_prewarm_frame_copies(window, desc, copied_resources)`** and
-  **`BTBHGPUSceneFrameCopiesDesc`** (frames in flight 1-3, as the host sets SDL's; the most instances, bones and canvas
-  vertices a frame uploads; the upload queue it carries; `flags`; the frames' `particle_shadow`): after
-  `btbh_gpu_window_scene_prewarm`, on the load screen, first makes what the frames would make or grow (the upload
-  buffers, with the motions under `BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS` when the window's frames run FSR 3
-  and the window's queued uploads when they are more than `extra_upload_bytes`; the motion buffer; the canvas's vertex
-  and transfer buffers; the particle transmittance map; the omni map under `BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW`),
-  then writes the scene's depth target, shadow maps, particle transmittance maps, upload transfer buffer and instance,
-  bone and motion buffers `frames_in_flight + 1` times, and the canvas's two buffers `frames_in_flight` times
-  (`frames_in_flight + 1` on Metal), with cycle in one command buffer, submitted and waited for (on Metal the device
-  too), so SDL holds the copies the frames would make. One more for the scene's: a frame records the scene before the
-  canvas's swapchain acquire waits for the frame `frames_in_flight` before it, so a GPU-bound frame writes while that
-  many still hold theirs; the canvas writes after the wait, which takes the oldest frame's copies back on Vulkan and
-  D3D12 but not on Metal. One call is enough and a second makes nothing; the frames are the same to the byte (the
-  smoke's window B draws its sequence after it). On this PC, in the smoke's GPU-bound order, the frames after the first
-  then name no allocation and no copy. The Metal path is reasoned from SDL's Metal backend, not yet verified on a Mac.
-  Not covered: the radiance cascades' targets, the volumes' transfer buffers, a target render's own runtime, the
-  canvas's render targets, the upload queue's destination buffers (a queued custom mesh update with cycle), uploads
-  outside the frame's transfer. **`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`.**
+- **`btbh_gpu_window_scene_prewarm_frame_copies(window, desc, copied_resources)`** and **`BTBHGPUSceneFrameCopiesDesc`**
+  (frames in flight 1-3, as the host sets SDL's; the most instances, bones and canvas vertices a frame uploads; the
+  upload queue it carries; `flags`; the frames' `particle_shadow`): after `btbh_gpu_window_scene_prewarm`, on the load
+  screen, first makes what the frames would make or grow (the upload buffers, with the motions under
+  `BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS` when the window's frames run FSR 3 and the window's queued uploads when
+  they are more than `extra_upload_bytes`; the motion buffer; the canvas's vertex and transfer buffers; the particle
+  transmittance map; the omni map under `BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW`), then writes the scene's depth
+  target, shadow maps, particle transmittance maps, upload transfer buffer and instance, bone and motion buffers
+  `frames_in_flight + 1` times, and the canvas's two buffers `frames_in_flight` times (`frames_in_flight + 1` on Metal),
+  with cycle in one command buffer, submitted and waited for (on Metal the device too), so SDL holds the copies the
+  frames would make. One more for the scene's: a frame records the scene before the canvas's swapchain acquire waits for
+  the frame `frames_in_flight` before it, so a GPU-bound frame writes while that many still hold theirs; the canvas
+  writes after the wait, which takes the oldest frame's copies back on Vulkan and D3D12 but not on Metal. One call is
+  enough and a second makes nothing; the frames are the same to the byte (the smoke's window B draws its sequence after
+  it). On this PC, in the smoke's GPU-bound order, the frames after the first then name no allocation and no copy. The
+  Metal path is reasoned from SDL's Metal backend; on the Mac `check.sh` passes and its images match 0.40.0's (its
+  allocations after the call not measured on Metal). Not covered: the radiance cascades' targets, the volumes' transfer
+  buffers, a target render's own runtime, the canvas's render targets, the upload queue's destination buffers (a queued
+  custom mesh update with cycle), uploads outside the frame's transfer. **`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`.**
 - **Named allocations (`BTBH_GPU_LOG_LOADS=2`):** every SDL call of the core that makes a GPU resource, or may make
   SDL's copy of one (a pass's target with cycle, a mapped transfer buffer, a buffer upload), outside a load call prints
   `BTBH_GPU_ALLOC` when the calling thread allocated, freed or (a copy) bound memory: the frame, `origin=renderer` or
@@ -131,9 +169,9 @@ A second review, of those fixes (`526947e54`: 0 bugs, 2 risks, 7 nits), fixed on
   frame into the window ran FSR 3. Under the TAAU, FSR 1 or LINEAR it makes nothing, so v2 may keep setting it.
 - **On Metal the call's fence wait took no copy back** (SDL's Metal backend cleans command buffers at a submit or a
   device wait, not at a fence wait), so the first frame would have made the copies anyway, and its swapchain acquire
-  takes nothing back either, so the canvas needs one more copy there. On Metal the call now also waits for the device
-  to go idle and writes the canvas's buffers `frames_in_flight + 1` times. Vulkan's path is unchanged. Reasoned from
-  SDL's `SDL_gpu_metal.m`; not yet run on a Mac.
+  takes nothing back either, so the canvas needs one more copy there. On Metal the call now also waits for the device to
+  go idle and writes the canvas's buffers `frames_in_flight + 1` times. Vulkan's path is unchanged. Reasoned from SDL's
+  `SDL_gpu_metal.m`; on the Mac `check.sh` passes on it (its allocations not measured on Metal).
 - A watch raises the open count before the starts (the other order left the catch-all a two-preemption window). A
   staging reserve the caps refuse leaves the pool as it was (it claimed it for its device). An upload batch's own
   buffers keep 0.40.0's cap, from the budget alone (the reserve had raised it with the pool's). Docs: the copies'
