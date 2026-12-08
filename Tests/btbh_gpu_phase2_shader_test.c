@@ -669,6 +669,38 @@ int main(void)
         ) ||
         !require_text(BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
         !require_text(BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
+        /* (The 0.39.0 review's N5: their _fade twins the same, since the renderer makes every twin's pipeline with
+           three uniform buffers.) */
+        !require_text(
+            BTBH_PRODUCTION_LEAN_LAMPS_FADE_FRAGMENT_REFLECTION_PATH,
+            "\"samplers\": 8, \"storage_textures\": 0"
+        ) ||
+        !require_text(BTBH_PRODUCTION_LEAN_LAMPS_FADE_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
+        !require_text(BTBH_PRODUCTION_LEAN_LAMPS_FADE_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
+        !require_text(
+            BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FADE_FRAGMENT_REFLECTION_PATH,
+            "\"samplers\": 8, \"storage_textures\": 0"
+        ) ||
+        !require_text(BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FADE_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
+        !require_text(
+            BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FADE_FRAGMENT_REFLECTION_PATH,
+            "\"outputs\": [{ \"name\": \"out.var.SV_Target0\", \"type\": \"float4\", \"location\": 0 }] }"
+        ) ||
+        !require_text(
+            BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FADE_FRAGMENT_REFLECTION_PATH,
+            "\"samplers\": 7, \"storage_textures\": 0"
+        ) ||
+        !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FADE_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 3") ||
+        !require_text(BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FADE_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
+        !require_text(
+            BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FADE_FRAGMENT_REFLECTION_PATH,
+            "\"samplers\": 8, \"storage_textures\": 0"
+        ) ||
+        !require_text(
+            BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FADE_FRAGMENT_REFLECTION_PATH,
+            "\"uniform_buffers\": 3"
+        ) ||
+        !require_text(BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FADE_FRAGMENT_REFLECTION_PATH, "out.var.SV_Target5") ||
         /* RFC 0022 phase 2 (0.25.0): the lean surface detail's bake, as btbh_gpu_scene_lean_detail_bake loads it: no
            sampler, one uniform block (its 32 bytes of controls), one target. */
         !require_text(

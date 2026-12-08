@@ -21,9 +21,9 @@ This release reworks the eight `_lamps` twins, nothing else:
   table of the twins' own.
 
 The full shaders and the plain lean files keep their bytes. The twins' picture is the plain file's bytes by day, and
-within the RFC's contract at night (1 texel of 16,384 by 1 level on this PC). Whether the twins reach `_lean`'s waves
-on the Adreno is the Mac's to count (Q2 below). Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-cost.md),
-"Phases 2 and 3: as built".
+within the RFC's contract at night (1 texel of 16,384 by 1 level on this PC). On Qualcomm's ISA (the Mac's Q2, below)
+every twin is at 17-20 full registers and 6 waves: `_lean_lamps` goes from 22 to 19, under its plain file's 20, and
+from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-cost.md), "Phases 2 and 3: as built".
 
 #### Changed
 
@@ -53,6 +53,18 @@ on the Adreno is the Mac's to count (Q2 below). Design and the numbers: [RFC 003
     lamps and 32 point lights from that block.
 - **The header:** the bit's comment says the twins draw the full shaders' BRDF and falloffs with their own functions
   since 0.39.0, within the contract, and that the twins and the library come together.
+- **After the independent review** (0 blockers, 0 important, 10 nits):
+  - **The lamp's direction** clamps d² at 1e-14, not 1e-6 (N7). Between 1e-7 and 1e-3 units from a lamp, the twin now
+    lights the point as `evaluate_lamps` does; the first build left a dark dot there. It is one constant: the twins'
+    SPIR-V is otherwise instruction for instruction the same, and NVIDIA's registers and binary sizes don't change.
+  - **The table** has 16 slots of each kind whatever the caps (N10: `BTBH_LEAN_LIGHT_SLOTS` in the shader,
+    `BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS` in `scene.c`, each with a guard). So a cap of 0 (phase 1b's A2 and A3) keeps the
+    1,056 bytes: a twin compiled that way keeps the layout. No output byte changes.
+  - **Comments and docs** (N8, N9):
+    - the shader's top comment names the twins' own functions and table;
+    - the table is filled for each pass step of each view, not "once a view";
+    - the header's "to the byte" says Vulkan on Windows, and the colour × energy product is written down;
+    - the RFC's summary, phase 2a, identity, Metal line and README row say what was built.
 
 #### Identity
 
@@ -72,17 +84,45 @@ on the Adreno is the Mac's to count (Q2 below). Design and the numbers: [RFC 003
     (`BTBH_MID_TIER_SMOKE_REFERENCE` at the base build's shaders);
   - by day, the plain file's bytes and 0.38.0's twin's.
   - 0.36.0's night checks (12 lamps and 6 point lights) still 0 texels apart from the full shaders.
+- **After the review's round:**
+  - **Shaders:** the eight twins' SPIR-V and MSL change again (16 files; their reflection doesn't), only in the lamp
+    clamp's constant. Every other output is still 0.38.0's.
+  - **The pictures:** against `767a82200`'s twins, night, dusk and day are the same bytes in each set. Against the
+    full shaders and 0.38.0's twins, see Checks.
+  - **The bit off:** unchanged by construction. The round changes only the twins, comments and the table's declared
+    sizes (still 16), so the identity runs above stand.
 
 #### Checks
 
 - **`check.ps1` 95/95**, **164 shaders** with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`. The
   first run failed `btbh_gpu_phase2_shaders`, which pinned the twins' reflection at 2 uniform buffers; it now expects
-  3.
+  3. After the review's round: 95/95 again, with the new cases.
 - **`btbh_gpu_scene_mid_tier_smoke`** (plain, runs verify, cost log) passes, with the new check:
   - `check_lamp_cost`: the night in each set against the full shaders within RFC 0033's contract (at most 3 levels,
     at most 16 texels over 1 level); by day, the plain file's bytes;
   - with `BTBH_MID_TIER_SMOKE_REFERENCE=<dir>`, the same frames drawn with that folder's twins (an earlier build's
     shaders) and compared within the contract.
+- **The review's test cases** (N1-N5):
+  - **N1, the caps:** the frame of 16 dark lamps and point lights and a lit 17th, drawn by the twin (the switch at
+    0), is the plain file's bytes and those of the same lights at 16 of each.
+  - **N2, the relief:** the night's unlit cube is in relief (a 16 × 16 pixel-art albedo, normal scale -2) under point
+    light 5. It is unlit 2 in `_lean_lamps`' set and 1 in the others, so both of the unlit path's ways are drawn.
+  - **N3, a dusk:** the night with a sun of 0.5 (its taps, or the kaiju's share), the lamps on. Against the full
+    shaders: 0, 0, 13 and 15 texels by 1 level (0 over 1). The spot sets' texels are the lean spot cut's own at dusk:
+    0.38.0's twins draw them too.
+  - **N4, two views:** view 1 has eleven lamps and nine point lights moved 1.1 units. The frame is 0 texels from the
+    full shaders' in each set; view 1's lights are 6,699 texels from view 0's there.
+  - **N5:** `btbh_gpu_phase2_shaders` checks the four `_fade` twins' reflection too (3 uniform buffers, the samplers,
+    the outputs).
+  - **Each catches its fault** (mutations run by hand, then reverted):
+    - the table dropping dark lights before the cap fails N1 (5,695 texels);
+    - the point lights' relief tested on `unlit_enabled & 1` fails N2 in the sun's set (884 texels, 48 levels).
+- **Against 0.38.0's twins, after the round** (`BTBH_MID_TIER_SMOKE_REFERENCE` at the base build's shaders):
+  - night, 1 texel by 1 level in each set;
+  - dusk, 0, 0, 0 and 1 texel;
+  - day, the same bytes.
+- **N6 stays manual:** CTest doesn't set `BTBH_MID_TIER_SMOKE_REFERENCE`, so the comparison with an earlier build's
+  twins is a run by hand, recorded here. The checks against the full shaders run in CTest.
 
 #### The counts on this PC
 
@@ -97,6 +137,36 @@ SPIR-V and NVIDIA's compiler (RTX 3070 Ti) show the direction only; the phone's 
 
 The `_fade` twins follow: 64 → 63, 56 → 56, 63 → 56, 64 → 56 registers.
 
+#### The counts on Qualcomm (Q2, measured by the Mac)
+
+The Mac counted `767a82200`'s files: the eight twins, the four plain files and the four phase-3-alone variants
+(`-DBTBH_LEAN_LIGHTS_EARLY=0`). The route was spirv-cross to GLSL ES 3.20, the Xiaomi's driver (Adreno 650, V@0502.0),
+`glGetProgramBinary` and `ir3-disasm -g FD650`. All 16 SHA-256 prefixes match this PC's. **Every gate passes.**
+
+| Twin (its plain file) | Full registers | Waves | Lamp body / cat4 | Point body / cat4 × copies |
+|---|---|---|---|---|
+| `_lean_lamps` (`_lean`) | **19** (20; 0.36.0's twin 22) | **6** (6; 0.36.0's twin 4) | 96 / 3 (Q1: 113 / 7) | 28 / 1 × 1 (Q1: 32 / 3 × 2) |
+| `_lean_lamps_fade` | 19 | 6 | 95 / 3 | 28 / 1 × 1 |
+| `_lean_spot_lamps` (`_lean_spot`) | 17 (16) | 6 (**8**) | 94 / 3 | 28 / 1 × 1 |
+| `_lean_spot_lamps_fade` | 17 | 6 | 95 / 3 | 28 / 1 × 1 |
+| `_lean_spot_targets_lamps` (`_lean_spot_targets`) | 19 (19) | 6 (6) | 98 / 3 | 28 / 1 × 1 |
+| `_lean_spot_targets_lamps_fade` | 20 | 6 | 98 / 3 | 28 / 1 × 1 |
+| `_lean_unshadowed_lamps` (`_lean_unshadowed`) | 18 (16) | 6 (**8**) | 95 / 3 | 28 / 1 × 1 |
+| `_lean_unshadowed_lamps_fade` | 19 | 6 | 95 / 3 | 28 / 1 × 1 |
+
+- **`_lean_lamps`:** 2081 non-nop instructions (`_lean` 1743). It holds 39 components through the second PCF copy
+  (`_lean` 37, 0.36.0's twin 49).
+- **Phase 3 alone** (early0) leaves `_lean_lamps` at 22 registers, 4 waves and 47 live components, with two point-loop
+  copies. Phase 2's one copy is the saving.
+- **`_lean_spot_lamps` and `_lean_unshadowed_lamps`** (and their `_fade` twins) run 6 waves against their plain files'
+  8. Keeping 8 would take 16 full registers or fewer. Phase 1a draws the plain files on frames that light nothing; by
+  day with the twins forced (R14) those sets may still cost more.
+- **`_lean_spot_targets_lamps_fade`** alone has a second backward jump in Qualcomm's code (403-523, over a
+  78-instruction block with sin, cos, sqrt and 1 tex, before the lights). Its SPIR-V has the same two loops as its
+  non-fade twin, so this is the driver's block placement, not a loop of ours. It still passes at 20 registers and 6
+  waves.
+- **The final twins** differ from the counted files only in the lamp clamp's constant (N7), so the counts stand.
+
 #### Decisions (the renderer's, recorded in the RFC)
 
 - **A14's way, not A15's:** the lights before the taps. DXC shares the lamp loop's prologue with the sun's BRDF, so
@@ -105,7 +175,8 @@ The `_fade` twins follow: 64 → 63, 56 → 56, 63 → 56, 64 → 56 registers.
   on such a batch.
 - **A third uniform buffer, not MaterialPBR's tails** (the lit particles read them).
 - **`BTBH_LEAN_LIGHTS_EARLY=0`** stays in the source for Q2's compile-only A12 variants. No file is built with it.
-- **Not built:** 2b (one-output files) and 2c (half precision). They wait for Q2's counts.
+- **Not built:** 2b (one-output files) and 2c (half precision). Q2 put every twin at 6 waves without them; they wait
+  for the phone's runs (2b also for v2's R17).
 
 #### ADOPT (Be The Bullet Hell v2)
 
@@ -120,7 +191,12 @@ The `_fade` twins follow: 64 → 63, 56 → 56, 63 → 56, 64 → 56 registers.
 #### Known
 
 - **Run only on Windows (Vulkan, RTX 3070 Ti).** NVIDIA's register counts are not Qualcomm's: `_lean_lamps` stays at
-  NVIDIA's 64.
+  NVIDIA's 64, Qualcomm's 19 (Q2).
+- **A lamp within 1e-7 units of the shaded point** (d² ≤ 1e-14; N7): `evaluate_lamps` falls back to straight up there.
+  The twin's direction is shorter instead, 0 at the lamp itself. Matching it would take a select in the lamp body Q2
+  counted, for a measure-zero case.
+- **Colour × energy is one float on the CPU** (N8): past FLT_MAX (about 3.4e38) it is inf in the twins, where the full
+  shaders' light may stay finite. The lighting bounds no energy from above; no scene comes near it.
 - **A frame drawn again isn't always the same bytes on this PC** (0.36.0's and 0.38.0's Known): the half-resolution
   SSR smoke's FSR 3 pictures and gate A's contact-set frames under the kaiju's ambient share.
 - **Not this release's, found on the way:** shadercross's MSL for `production_fsr3_shading_change_pyramid.comp` isn't
@@ -130,9 +206,7 @@ The `_fade` twins follow: 64 → 63, 56 → 56, 63 → 56, 64 → 56 registers.
 
 #### For the Mac (only it can check)
 
-- **Q2** (RFC 0033, "Q2 for the Mac"), Qualcomm's counts:
-  - the eight new twins and the four plain lean files from the branch's build (`generated/btbh_gpu/shaders/`);
-  - the four A12 variants compiled with `-DBTBH_LEAN_LIGHTS_EARLY=0`.
+- **Q2: done** (all gates passed; see "The counts on Qualcomm").
 - **On Metal:** the mid tier smoke's new check (`check.sh`). Two lean files may differ there by 1 level, so the day's
   twin against its plain file is held to that.
 - **On the Xiaomi:** R14, R15 and R18, and R10's prewarm.

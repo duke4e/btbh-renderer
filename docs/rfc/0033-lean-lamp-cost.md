@@ -6,8 +6,11 @@
   - **Phase 1a is built** on `feature/0.38.0-lean-lamps-when-lit` (from `release/0.37.0` at `bbd54be28`), for 0.38.0:
     see "Phase 1a: as built".
   - **Phases 2 (2a's register cut) and 3 are built** on `feature/0.39.0-lean-lamp-cost` (from `release/0.38.0` at
-    `f42151f87`), for 0.39.0, after the phone's phase 1a runs: see "Phases 2 and 3: as built". Its Q2 (Qualcomm's
-    counts of the new twins) is asked of the Mac there. Phase 1b's round, 2b and 2c are designs.
+    `f42151f87`), for 0.39.0, after the phone's phase 1a runs: see "Phases 2 and 3: as built". The independent
+    review's ten nits are fixed there or written down ("Known (0.39.0)"). Phase 1b's round, 2b and 2c are designs.
+  - **Q2 is answered** (the Mac, from Qualcomm's ISA, 2026-12-08): every twin passes its gates, at 17-20 full
+    registers and 6 waves. `_lean_lamps` goes from 22 registers to 19, under its plain file's 20, and from 4 waves to
+    6. See "Q2: Qualcomm's counts (answered)". The phone runs R15, R18, R14 and R10 are next.
   - **Q1 is answered** (the Mac, from Qualcomm's ISA, 2026-12-08): the register peak sits in the sun's shadow PCF, not
     at the start of the shader. The analysis, phase 2 and phase 3 below take it in.
   - **v2 answered questions 5-8** (2026-12-08). It takes phase 1a's bit when it ships and builds no host-side copy
@@ -50,6 +53,14 @@
 
 ## Summary
 
+- **As built** (the design follows below as it was written):
+  - **0.38.0, phase 1a:** the twins only on a lit frame. By day on the phone within ±0.3 ms of the bit off; at High's
+    wet night still +26 ms gpu.
+  - **0.39.0, phases 2 and 3:** the lights before the sun's taps (A14's way) with one point-light loop and the relief
+    kept; cheaper lamp and point-light bodies with their constants in a table of the twins' own. On Qualcomm's ISA
+    (Q2) every twin is at 17-20 full registers and 6 waves (`_lean_lamps` 22 → 19, 4 → 6 waves), the lamp body 94-98
+    instructions with 3 transcendentals (113 with 7 before), the point body 28 with 1 (32 with 3). The picture: by
+    day the plain file's bytes, at night within phase 3's contract. The phone's timings are next.
 - **The cost:**
   - **At a wet night** (Medium, 12 lamps), the twins add 17.4 ms to the frame (49.5 to 66.9 ms), all of it in the
     opaque pass.
@@ -495,10 +506,10 @@ host still decides when the twins are possible, and the prewarm still knows ever
 |---|---|---|---|---|
 | 1a | The twins only on a lit frame; the prewarm makes both blocks; the switch | none | Exact | the next (0.38.0, if the coordinator places it there) |
 | 1b | The diagnostic round: compile-only variants for Q2, the occupancy probe R12 | `diag/lean-lamp-cost`, not merged | none | with 1a |
-| 2a | Byte-identical register cuts in the twins | the 8 twins | Exact on the desktop; phone within 1 level | built for 0.39.0 with phase 3 (the lights before the taps; "Phases 2 and 3: as built") |
+| 2a | Byte-identical register cuts in the twins | the 8 twins | Exact on the desktop; phone within 1 level | built for 0.39.0 with phase 3 (the lights before the taps, the relief kept; "Phases 2 and 3: as built"). The reorder alone is exact; shipped with phase 3, the twins are under phase 3's contract. Q2: 17-20 registers, 6 waves |
 | 2b | One-output `_lean_color` and `_lean_color_lamps` (and `_fade`) for one-target frames | 4 new | Exact in colour | if v2 asks |
 | 2c | Half precision for the lights' sums and colours | the 8 twins | Within 2 levels at 99.5 % of pixels | only if 2a and 2b leave a twin over 21 |
-| 3 | Lean-only lamp and point bodies; CPU constants | the 8 twins | Within 1 level | built for 0.39.0 with 2a |
+| 3 | Lean-only lamp and point bodies; CPU constants | the 8 twins | Within 1 level | built for 0.39.0 with 2a (the constants in a table of the twins' own). Q2: the lamp body 94-98 instructions with 3 cat4, the point body 28 with 1 |
 
 ### Phase 1a: the twins only on a lit frame
 
@@ -730,6 +741,9 @@ a lean file reports Q4's columns for it.
 **Picture contract:**
 - **2a:** exact on the desktop (0 px against 0.36.0's twins) but on an unlit batch with a negative normal scale under a
   point light (the relief, dropped). On the phone within 1 level: the driver may fuse multiply-adds differently.
+  (As built in 0.39.0: the relief is kept, and the reorder alone is exact, the twins with `BTBH_LEAN_LIGHTS_EARLY=1`
+  the bytes of the same bodies at 0, night and day, by the review's check. Shipped with phase 3, the twins are held
+  to phase 3's contract.)
 - **2b:** the colour 0 px against the five-output file, in every lean set, on the desktop.
 - **2c:** against 0.36.0's twins, no pixel more than 2 levels off at 99.5 % of the pixels (8-bit, R5's measure).
   R5's share against the full tier no worse than 25.4 % + 0.5.
@@ -808,7 +822,8 @@ after the phone's phase 1a runs (2026-12-08):
   gpu with the bit against 62.1-62.7 without, +26 ms gpu and +26 ms on the main pass.
 - **The prewarm** with the bit takes 13.9-15.0 s against 9.1-9.8 s with the default cache; the twins compile about 1 s
   slower than WL0's 10.0-10.7.
-- **Metal:** the plain file against the twin, 0 texels at 8 bits, 38 of 128 half-float pairs at 1 ULP or less.
+- **Metal (0.38.0's twins, the Mac's phase 1a round; 0.39.0's twins aren't measured on Metal):** the plain file
+  against the twin, 0 texels at 8 bits, 38 of 128 half-float pairs at 1 ULP or less.
 
 v2 turned the lamps off on all its phone lines again. High's wet night is the number to beat.
 
@@ -833,7 +848,8 @@ v2 turned the lamps off on all its phone lines again. High's wet night is the nu
   exact on an unlit batch with a negative normal scale, so there is no documented difference and no line.
 - **`BTBH_LEAN_LIGHTS_EARLY=0`** keeps 0.38.0's places with phase 3's bodies (A12), for the compiler counts (Q2/Q4)
   only. No file is built with it.
-- **Not built:** 2b (one-output files) and 2c (half precision). They wait for Q2's counts.
+- **Not built:** 2b (one-output files) and 2c (half precision). Q2 put every twin at 6 waves without them; they wait
+  for the phone's runs (2b also for v2's R17).
 
 #### Phase 3 as built
 
@@ -844,12 +860,16 @@ v2 turned the lamps off on all its phone lines again. High's wet night is the nu
   - **`LeanLights`** (`b2, space3`, 1,056 bytes, `model.frag`): the counts; the core radius² (at least 0.0001, as
     `evaluate_lamps`); per lamp its position and reach², then its colour × energy and 1/reach²; per point light its
     position and radius² (-1 for a radius of 0 or less), then its colour × energy and 1/radius.
+  - **16 slots of each, whatever the caps** (`BTBH_LEAN_LIGHT_SLOTS` in the shader, `BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS`
+    in `scene.c`; the review's N10): the caps only bound the loops and what is filled, so the block keeps its 1,056
+    bytes. A twin compiled with both caps at 0 (phase 1b's A2 and A3) compiles and keeps the same layout (its MSL's
+    `lean_lamps[32]` and `lean_points[32]`, three uniform buffers).
   - **It takes the world-detail table's slot,** which no lean file reads (the twins compile the table out). The plain
     lean files keep two uniform buffers; the twins' pipelines are made with three.
   - **`scene.c`:**
     - `BTBHGPUSceneLeanLightUniforms`, with static asserts on its layout.
-    - `btbh_gpu_scene_lean_lights` fills it once a view, from the view's lighting (or the call's), when the frame's
-      lean set has the lamps (or a glow frame's lens batches take them).
+    - `btbh_gpu_scene_lean_lights` fills it for each pass step of each view, from the view's lighting (or the
+      call's), when the frame's lean set has the lamps (or a glow frame's lens batches take them).
     - It is pushed to fragment slot 2 before the view's first twin batch, and again after another push takes the slot:
       a volume's `in_uniforms`, a world-detail table, the soft fade's.
     - The run verify checks its fields.
@@ -862,7 +882,9 @@ v2 turned the lamps off on all its phone lines again. High's wet night is the nu
     f90 and f90 - F0, albedo × (1 - metalness) / π.
   - Each lamp:
     - the reach tested on d²;
-    - the direction from one rsqrt, with no second normalize;
+    - the direction from one rsqrt, with no second normalize. Its clamp is d² ≥ 1e-14 (the review's N7; 1e-6 in the
+      first build), where `evaluate_lamps`'s second normalize stops renormalising, so a lamp within 1e-3 units of the
+      shaded point lights it as the full shader does. Only within 1e-7 units does it differ ("Known (0.39.0)");
     - 1/reach² from the CPU;
     - the falloff's core and GGX's D and G under one division;
     - the diffuse and the specular each a scalar times a colour, times colour × energy from the CPU.
@@ -900,20 +922,40 @@ driver 621.14). They show the direction; Qualcomm's register allocator decides t
 
 - **A night at the caps** (the mid tier smoke's `check_lamp_cost`):
   - **The scene:** 16 lamps and 16 point lights over the wet slab, a glossy lit cube, an unlit cube under a point
-    light and a faded tower (the `_fade` twins).
+    light and a faded tower (the `_fade` twins). Since the review: the unlit cube in relief (a 16 × 16 pixel-art
+    albedo, normal scale -2; N2), unlit 2 in `_lean_lamps`' set and 1 in the others.
   - **The lights:** reaches and radii from under a unit to one over the whole view; lamps from 0.3 units over the slab
     (inside the core radius) to 2.5; a lamp and a point light of energy 0 among them; a point light of negative energy.
   - **Against the full shaders:** in each of the four sets, the twin is 1 texel of 16,384 apart, by 1 level.
-  - **Against 0.38.0's twins** (`BTBH_MID_TIER_SMOKE_REFERENCE` at the base build's shaders): the same, 1 texel by
-    1 level. The contract allows 16 texels over 1 level and 3 levels anywhere.
+  - **Against 0.38.0's twins** (`BTBH_MID_TIER_SMOKE_REFERENCE` at the base build's shaders, by hand): the same, 1
+    texel by 1 level. The contract allows 16 texels over 1 level and 3 levels anywhere.
+- **The same night at dusk** (a sun of 0.5 with its taps or the kaiju's share; N3): against the full shaders 0 texels
+  in the unshadowed and sun sets, 13 and 15 texels by 1 level in the two spot sets (0 over 1). Against 0.38.0's twins
+  0, 0, 0 and 1 texel: the spot sets' texels are the lean spot cut's own at dusk, not the lamps'.
+- **Two views with their own lights** (a present of two views, view 1 with eleven lamps and nine point lights moved
+  1.1 units; N4): 0 texels against the full shaders' frame in each set. View 1's lights are 6,699 texels apart from
+  view 0's in that frame, so a table filled from view 0 would show.
+- **The caps' frame** of 16 dark lamps and point lights and a lit 17th, drawn by the twin (N1): the plain file's bytes,
+  and those of the same lights at 16 of each.
 - **The same scenes by day** (no lamps, the sun's shadow, the kaiju's share, with HBAO): the twin is the plain file's
   bytes and 0.38.0's twin's bytes, in each set.
 - **0.36.0's mid tier checks** (12 lamps, 6 point lights, the lens's glow, the caps, the runs): 0 texels apart against
   the full shaders, as before.
-- **So the phase 2 contract holds on the desktop as well as phase 3's:** exact by day, within a level at night.
+- **The review round's twins against `767a82200`'s** (the reference at that build's shaders): night, dusk and day the
+  same bytes in each set. N7's clamp changes no pixel of these scenes.
+- **The new checks catch what they're for** (mutations run by hand, then reverted):
+  - the table dropping the dark lights before capping fails N1's frame (5,695 texels);
+  - the point lights' relief tested on `unlit_enabled & 1` fails N2's night in the sun's set (884 texels, 48 levels).
+- **So the phase 2 contract holds on the desktop as well as phase 3's:** exact by day, within a level at night and at
+  dusk.
 
 #### Identity against `f42151f87` (this PC)
 
+- **The shaders, after the review's round:** 471 of the 495 outputs byte for byte, all but the eight twins' 24. Against
+  `767a82200` the twins' SPIR-V and MSL change (16 files), their reflection doesn't. The SPIR-V's only change is the
+  lamp direction's clamp constant.
+- **The pictures with the bit off** (`767a82200`'s run; the review's round changes only the twins, comments and the
+  table's declared sizes, the same 16, so nothing drawn without the twins changes):
 - **The scene smokes:** 421 pictures in each of six modes (plain, shared, no runs, runs verify, views plain, views
   verify), 0 differ.
 - **The other picture smokes:** 700 pictures, the mid tier's 657 among them, 0 differ, but for the half-resolution SSR
@@ -925,29 +967,113 @@ driver 621.14). They show the direction; Qualcomm's register allocator decides t
   objects with the bit at night, then 0).
 - **`check.ps1`:** passes, 95 of 95 tests, 164 shaders with SPIR-V and MSL, the public headers C11 and C++17 with
   `/W4 /WX`. Its first run failed `btbh_gpu_phase2_shaders`, which pinned the twins' reflection at 2 uniform buffers;
-  it now expects 3.
+  it now expects 3. After the review's round: 95 of 95 again.
 
-#### Q2 for the Mac (Q4's columns, phases 2 and 3)
+#### Q2: Qualcomm's counts (answered)
 
-- **The files** are the branch's build outputs, `generated/btbh_gpu/shaders/`:
-  - the eight twins `production_model_lean{,_spot,_spot_targets,_unshadowed}_lamps{,_fade}.frag.spv`;
-  - `production_model_lean.frag.spv` and the other three plain files, which keep 0.36.0's bytes.
-- **The compile-only variants (A12, phase 3 alone):** the same sources with `-DBTBH_LEAN_LIGHTS_EARLY=0`, for example:
-  ```
-  shadercross shaders/gpu/production_model_lean_lamps.frag.hlsl -s HLSL -d SPIRV -t fragment -e main \
-      -I shaders/gpu -DBTBH_LEAN_LIGHTS_EARLY=0 -o production_model_lean_lamps_early0.frag.spv
-  ```
-  and the same for `_lean_spot_lamps`, `_lean_spot_targets_lamps` and `_lean_unshadowed_lamps`.
-- **The route:** as Q1's: spirv-cross to ES 3.20, the Xiaomi's driver, `glGetProgramBinary`, `ir3-disasm -g FD650`.
-- **The columns,** for each:
-  - non-nop instructions, the highest full and half register + 1, and the waves by the rule;
-  - texture ops, loops, branches and the cat4 count;
-  - the lamp body's and the point body's sizes, their cat4, and how many point-light loop copies Qualcomm keeps;
-  - the components live through the lit path's second PCF copy against `_lean`'s 37 (Q1's 49).
-- **The gate:** each twin at 21 full registers or fewer, or at least at its plain file's. The lamp body under Q1's 113
-  instructions with 7 transcendentals, the point body under 32 with 3.
-- **The phone runs that follow:** R15 and R18 on High's wet night (+26 ms is the number to beat), R14 by day with
-  `WHEN_LIT=0`, and R10's prewarm time with the bit.
+**How it was asked** (Q4's columns for phases 2 and 3): the branch's build outputs at `767a82200`
+(`generated/btbh_gpu/shaders/`): the eight twins, the four plain lean files, and four compile-only A12 variants (phase 3
+alone) built from the same sources with `-DBTBH_LEAN_LIGHTS_EARLY=0`, for example:
+```
+shadercross shaders/gpu/production_model_lean_lamps.frag.hlsl -s HLSL -d SPIRV -t fragment -e main \
+    -I shaders/gpu -DBTBH_LEAN_LIGHTS_EARLY=0 -o production_model_lean_lamps_early0.frag.spv
+```
+The gate: each twin at 21 full registers or fewer, or at least at its plain file's; the lamp body under Q1's 113
+instructions with 7 transcendentals, the point body under 32 with 3.
+
+**The answer** (the Mac, 2026-12-08, relayed by v2): **every gate passes for all eight twins.**
+- **How it was counted:**
+  - All 16 files' SHA-256 prefixes match this PC's. The Mac built them with the 0.38.0 check build's shadercross and
+    the CMake command line.
+  - The route was Q1's: spirv-cross to GLSL ES 3.20 (the dummy samplers folded), the Xiaomi's driver (Adreno 650,
+    V@0502.0) through `glGetProgramBinary`, then `ir3-disasm -g FD650`. All 16 compile and link.
+  - The rules were Q1's:
+    - waves = floor(64 / footprint) × 2, where footprint = max(full, ceil(half / 2));
+    - the liveness window runs from 85 lines before the second PCF's first `saml` to 20 lines after its last.
+  - Re-running the method on Q1's dumps gives Q1's numbers exactly (37 / 49, 113 / 7, 32 / 3).
+- **The headline:**
+  - **Registers:** the twins use 17-20 full registers.
+  - **Bodies:** the lamp body is 94-98 instructions with 3 cat4; the point body is 28 with 1.
+  - **Point loops:** one copy instead of two.
+  - **`_lean_lamps`:** 22 → 19 full registers, under the plain file's 20, and 4 → 6 waves, the plain file's. It holds
+    39 components through the second PCF copy (`_lean` 37, 0.36.0's twin 49).
+
+| File | instr | non-nop | full | half | waves | tex | branches | cat4 | lamp body / cat4 | point body / cat4 × copies | live at the 2nd PCF |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `_lean` | 2302 | 1743 | 20 | 6 | 6 | 36 | 102 | 75 | – | – | 37 |
+| `_lean_lamps` | 2742 | 2081 | **19** | 33 | **6** | 41 | 112 | 90 | 96 / 3 | 28 / 1 × 1 | 39 |
+| `_lean_lamps_fade` | 2809 | 2117 | **19** | 33 | **6** | 41 | 114 | 91 | 95 / 3 | 28 / 1 × 1 | 38 |
+| `_lean_lamps` early0 (A12) | 2833 | 2150 | 22 | 33 | 4 | 41 | 123 | 91 | 95 / 3 | 28 / 1 × 2 | 47 |
+| `_lean_spot` | 1779 | 1342 | 16 | 25 | 8 | 20 | 74 | 52 | – | – | n/a |
+| `_lean_spot_lamps` | 2167 | 1607 | **17** | 29 | **6** | 25 | 85 | 67 | 94 / 3 | 28 / 1 × 1 | n/a |
+| `_lean_spot_lamps_fade` | 2260 | 1664 | **17** | 29 | **6** | 25 | 87 | 68 | 95 / 3 | 28 / 1 × 1 | n/a |
+| `_lean_spot_lamps` early0 | 2264 | 1686 | 19 | 29 | 6 | 25 | 93 | 68 | 88 / 3 | 28 + 26 / 1 × 2 | n/a |
+| `_lean_spot_targets` | 1975 | 1510 | 19 | 31 | 6 | 20 | 98 | 54 | – | – | n/a |
+| `_lean_spot_targets_lamps` | 2381 | 1801 | **19** | 32 | **6** | 25 | 109 | 69 | 98 / 3 | 28 / 1 × 1 | n/a |
+| `_lean_spot_targets_lamps_fade` | 2471 | 1860 | **20** | 32 | **6** | 25 | 111 | 70 | 98 / 3 | 28 / 1 × 1 | n/a |
+| `_lean_spot_targets_lamps` early0 | 2457 | 1863 | 21 | 33 | 6 | 25 | 119 | 70 | 98 / 3 | 28 / 1 × 2 | n/a |
+| `_lean_unshadowed` | 1668 | 1266 | 16 | 6 | 8 | 16 | 84 | 45 | – | – | n/a |
+| `_lean_unshadowed_lamps` | 2061 | 1544 | **18** | 32 | **6** | 21 | 95 | 60 | 95 / 3 | 28 / 1 × 1 | n/a |
+| `_lean_unshadowed_lamps_fade` | 2133 | 1582 | **19** | 32 | **6** | 21 | 97 | 61 | 95 / 3 | 28 / 1 × 1 | n/a |
+| `_lean_unshadowed_lamps` early0 | 2162 | 1619 | 21 | 36 | 6 | 21 | 105 | 61 | 85 / 3 | 28 / 1 × 2 | n/a |
+
+- tex and branches are counted as in Q1. cat4 counts rcp, rsq, sqrt, log2, exp2, sin and cos.
+- "n/a": the spot shadow is 4 `saml` taps on s#7, and the unshadowed files have no PCF.
+
+**The Mac's notes:**
+1. **The loop bodies.** The lamp loop has 2 rsq and 1 rcp (Q1: 3 rsq, 4 rcp). The point loop has 1 rsq (Q1: 2 rcp,
+   1 sqrt). The loops were found from the GLSL: the first `for` walks `lean_points[]`, the second `lean_lamps[]`.
+2. **Phase 2 (EARLY=1) is the saving.** The shipped twins keep one point-loop copy; early0 and 0.36.0's twin keep
+   two. That is what brings `_lean_lamps` from 22 registers to 19, from 4 waves to 6, and from 47 live components to
+   39. Phase 3 alone (early0) leaves `_lean_lamps` at 22 and 4 waves, as this PC's SPIR-V proxy said.
+3. **Waves against each plain file.** `_lean_lamps` and `_lean_spot_targets_lamps` (and their `_fade` twins) keep
+   their plain files' 6 waves. **`_lean_spot_lamps` and `_lean_unshadowed_lamps` (and their `_fade` twins) run 6
+   waves against their plain files' 8**: keeping 8 would take 16 full registers or fewer, and they have 17-19. The
+   gate (21 or fewer) holds, but by day with the twins forced (R14) those two sets may still cost more than their
+   plain files. Phase 1a draws their plain files on a frame that lights nothing.
+4. **Plain `_lean`.** Its ISA is 0.36.0's (2302 / 1743 / 20 / 37), though its SPIR-V differs (d7125c49 against
+   7aae4367).
+5. **Backward branches:**
+   - Every file has one short backward branch, which the plain file also has. It is base code, not lamp code; the
+     early0 builds lack it.
+   - **`_lean_spot_targets_lamps_fade` alone has one more,** at 403-523: an unconditional `jump #l1612` back over a
+     78-instruction block with sin, cos, sqrt and 1 tex, on the fade path, before the lights. No other file has it,
+     and the Mac flags it in case the fade twins matter.
+   - **This PC's reading:** in SPIR-V that file has the same two loops (`OpLoopMerge`) as `_lean_spot_targets_lamps`,
+     and the height fade's code has no sin, cos or texture read. So the jump is the driver's block placement of base
+     code, not a loop of ours. The file still passes at 20 registers and 6 waves. Worth a look only if R15 or R14
+     shows the `_fade` twin slower than its sibling.
+6. **0.39.0's final twins** differ from the counted `767a82200` files in one constant only. That is the lamp
+   direction's clamp, 1e-6 → 1e-14 (the review's N7). Their SPIR-V is otherwise instruction for instruction the
+   same (2722 / 2835 / 2172 / 2285 / 2422 / 2535 / 2072 / 2185), and NVIDIA's registers and binary sizes are
+   unchanged. So Q2's counts stand for them.
+
+**Next, on the phone:**
+- R15 and R18 on High's wet night (+26 ms gpu is the number to beat);
+- R14 by day with `WHEN_LIT=0` (the twins' fixed cost, notably for the two sets at 6 waves against 8);
+- R10's prewarm time with the bit.
+
+The Mac's files are on the Mac, in `~/.cache/btbh-mac/q2/`.
+
+#### Known (0.39.0)
+
+- **A lamp within 1e-7 units of the shaded point** (d² ≤ 1e-14; the review's N7):
+  - `evaluate_lamps` falls back to straight up there (its second normalize); the twin's direction is shorter
+    instead, 0 at the lamp itself, so it adds less or nothing.
+  - Matching it would take a select per lamp in the body Q2 counted. So the twin keeps one constant: 1e-14, not 1e-6.
+    From 1e-7 to 1e-3 units it now lights the point as the full shader does; the first build left a dark dot there.
+  - Within 1e-7 units of a lamp, a pixel's world position is a measure-zero case.
+- **Colour × energy on the CPU** (the review's N8):
+  - The table holds each light's colour × energy as one float product. The full shaders multiply the weight first.
+  - So a colour × energy past FLT_MAX (about 3.4e38) is inf in the twin where the full shader's light may stay
+    finite. The lighting bounds no energy from above; no scene comes near it. Written down in `scene.c` rather than
+    guarded.
+- **The comparison with an earlier build's twins is manual** (the review's N6). `BTBH_MID_TIER_SMOKE_REFERENCE=<dir>`
+  draws the night, dusk and day with that folder's twins and holds them to the contract. CTest doesn't set it, so
+  "within 1 level of 0.38.0's twins" rests on runs by hand, recorded here and in the CHANGELOG. The checks against
+  the full shaders run in CTest.
+- **Only on Windows** (Vulkan, RTX 3070 Ti). 0.39.0's twins aren't drawn on Metal yet (the mid tier smoke on the Mac
+  would). NVIDIA keeps `_lean_lamps` at 64 registers; Qualcomm's count is Q2's.
 
 ## Phone runs (for the Mac, on the Xiaomi 12X)
 
@@ -987,10 +1113,13 @@ RFC 0032's R1-R7 keep their names. These continue from R8.
   rule; texture ops; loops; branches; cat4 count; the lamp body's and the point bodies' sizes.
 - **Q3, phase 1b, the other files:** the same columns for `_lean_spot`, `_lean_unshadowed`, `_lean_spot_targets` and
   their `_lamps` twins, and for `_lean_fade` and `_lean_lamps_fade`. Only `_lean` and `_lean_lamps` are known. v2's
-  High draws `_lean` into three targets; its kaiju-share frames draw `_lean_spot_targets`.
+  High draws `_lean` into three targets; its kaiju-share frames draw `_lean_spot_targets`. (Answered for the plain files
+  and 0.39.0's twins by the 0.39.0 count below; `_lean_fade` stays uncounted.)
 - **Q4, phases 2 and 3:** Q2's columns for each changed or new file. The gate is 21 full registers or fewer (6 waves),
-  and the lamp and point bodies' sizes against Q1's. Asked for 0.39.0's twins and the A12 variants: "Q2 for the Mac"
-  in "Phases 2 and 3: as built".
+  and the lamp and point bodies' sizes against Q1's. **Answered for 0.39.0** (the Mac, 2026-12-08, asked as "Q2"):
+  every twin at 17-20 full registers and 6 waves, the lamp body 94-98 instructions with 3 cat4, the point body 28 with
+  1 in one copy; `_spot_lamps` and `_unshadowed_lamps` at 6 waves against their plain files' 8. "Q2: Qualcomm's
+  counts (answered)" in "Phases 2 and 3: as built". A later change to a lean file reports these columns again.
 
 **Turnip** (drm-shim, FD650):
 - **T1, phases 1b and 2:** A0, A1, A7 and A12: waves, full registers, instructions, preamble, loops. Does Turnip keep
@@ -1007,6 +1136,9 @@ RFC 0032's R1-R7 keep their names. These continue from R8.
   - 2c within its contract.
 - **Phase 3:** the full shaders and the plain lean files byte for byte. The twins within 1 level at 99.9 % of the
   pixels, at most 3 levels.
+- **As built (0.39.0, 2a and 3 together):** every file but the eight twins byte for byte against 0.38.0; the twins by
+  day the plain files' bytes, at night and at dusk within phase 3's contract of the full shaders and of 0.38.0's
+  twins ("The picture on this PC").
 
 ## Compatibility
 

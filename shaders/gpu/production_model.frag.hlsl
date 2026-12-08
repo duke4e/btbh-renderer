@@ -38,10 +38,11 @@
 // RFC 0032 (since 0.36.0): BTBH_LEAN_COLOR_ONLY 0 with BTBH_LEAN_SPOT_ONLY (production_model_lean_spot_targets*.frag)
 // writes every target, as the other lean files do, for the frames that draw into more than the colour target (HBAO,
 // SSAO, the half-resolution SSR, FSR 3); BTBH_LEAN_LAMPS (the production_model_lean*_lamps.frag twins,
-// BTBH_GPU_SCENE_POST_LEAN_LAMPS) keeps the street lamps through the BRDF (evaluate_lamps, at most
-// BTBH_LEAN_MAX_LAMPS), the point lights on lit and unlit surfaces (evaluate_point_lights, at most
-// BTBH_LEAN_MAX_POINT_LIGHTS, eased as in the full shader) and the lamp lens glow (pattern 6), unshadowed; no bump,
-// ripples, lit windows or spot light.
+// BTBH_GPU_SCENE_POST_LEAN_LAMPS) keeps the street lamps through the BRDF, the point lights on lit and unlit surfaces
+// (eased as in the full shader) and the lamp lens glow (pattern 6), unshadowed; no bump, ripples, lit windows or spot
+// light. Since 0.39.0 (RFC 0033 phases 2 and 3) the twins' own btbh_lean_lamps and btbh_lean_point_lights draw them
+// (evaluate_lamps's and evaluate_point_lights's light, within a level), from the LeanLights table (at most
+// BTBH_LEAN_MAX_LAMPS lamps and BTBH_LEAN_MAX_POINT_LIGHTS point lights), before the sun's taps.
 #ifndef BTBH_LEAN
 #define BTBH_LEAN 0
 #endif
@@ -92,6 +93,12 @@
 // RFC 0032: BTBH_GPU_SCENE_LEAN_MAX_LAMPS and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS, the lamp twins' caps.
 #define BTBH_LEAN_MAX_LAMPS 16
 #define BTBH_LEAN_MAX_POINT_LIGHTS 16
+// RFC 0033 phase 3: the LeanLights table's slots of each kind (BTBHGPUSceneLeanLightUniforms', 1,056 bytes in all),
+// fixed whatever the caps: a cap only bounds the loops, so a smaller one (phase 1b's variants) keeps the layout.
+#define BTBH_LEAN_LIGHT_SLOTS 16
+#if BTBH_LEAN_MAX_LAMPS > BTBH_LEAN_LIGHT_SLOTS || BTBH_LEAN_MAX_POINT_LIGHTS > BTBH_LEAN_LIGHT_SLOTS
+#error "the lamp twins' caps are at most the LeanLights table's slots (RFC 0033)"
+#endif
 
 #include "production_surface.hlsli"
 #include "production_temporal.hlsli"
@@ -244,7 +251,8 @@ cbuffer BatchExtension : register(b1, space3)
 // batch and again after another block takes the slot. The first BTBH_LEAN_MAX_LAMPS lamps and
 // BTBH_LEAN_MAX_POINT_LIGHTS point lights of MaterialPBR's tables, in their order, without those that add exactly
 // nothing (a lamp of energy or reach 0; an all-finite point light of energy 0 or a radius of 0 or less), each with
-// the constants the CPU computes once: btbh_lean_lamps and btbh_lean_point_lights read them.
+// the constants the CPU computes once: btbh_lean_lamps and btbh_lean_point_lights read them. BTBH_LEAN_LIGHT_SLOTS
+// of each, whatever the caps.
 cbuffer LeanLights : register(b2, space3)
 {
     // x the lamps, y the point lights (at most 16 each); zw 0
@@ -252,10 +260,10 @@ cbuffer LeanLights : register(b2, space3)
     // x the lamps' core radius squared (at least 0.0001, evaluate_lamps's); yzw 0
     float4 lean_lamp_core;
     // per lamp: its position and its reach squared; its colour times its energy, and 1 / its reach squared
-    float4 lean_lamps[BTBH_LEAN_MAX_LAMPS * 2];
+    float4 lean_lamps[BTBH_LEAN_LIGHT_SLOTS * 2];
     // per point light: its position and its radius squared (-1 for a radius of 0 or less); its colour times its
     // energy, and 1 / its radius
-    float4 lean_points[BTBH_LEAN_MAX_POINT_LIGHTS * 2];
+    float4 lean_points[BTBH_LEAN_LIGHT_SLOTS * 2];
 };
 #else
 // RFC 0009: the batch's world-detail table (BTBHGPUSceneWorldDetailTable), the third uniform buffer, pushed only for
@@ -1209,7 +1217,10 @@ float3 btbh_lean_lamps(
         {
             continue;
         }
-        const float3 light = delta * rsqrt(max(distance_squared, 0.000001f));
+        // Unit length wherever evaluate_lamps's stable_normalize renormalises (a d² above 1e-14: its 1e-6 clamp and
+        // 1e-8 test), so a lamp within 1e-3 units of the point lights it as there. Within 1e-7 units (a d² of 1e-14 or
+        // less) it is shorter, 0 at the lamp itself, where evaluate_lamps takes straight up (RFC 0033's Known).
+        const float3 light = delta * rsqrt(max(distance_squared, 0.00000000000001f));
         const float normal_dot_light = dot(normal, light);
         if (normal_dot_light <= 0.0f)
         {

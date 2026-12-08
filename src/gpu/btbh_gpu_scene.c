@@ -189,24 +189,32 @@ _Static_assert(
 _Static_assert(sizeof(BTBHGPUSceneFragmentUniforms) <= 4096u, "the scene fragment block stays within 4 KiB");
 
 /* RFC 0033 phase 3 (since 0.39.0): the lean files' _lamps twins' third uniform buffer (production_model.frag.hlsl
-   LeanLights, fragment slot 2), filled once a view (btbh_gpu_scene_lean_lights) from the lighting the view's
-   BTBHGPUSceneFragmentUniforms take: the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and
+   LeanLights, fragment slot 2), filled for each pass step of each view (btbh_gpu_scene_lean_lights) from the lighting
+   the view's BTBHGPUSceneFragmentUniforms take: the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and
    BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS point lights the twins draw, in their order, without those that add exactly
    nothing, each with its constants. MaterialPBR keeps its tables as they were: the full shaders and the lit particles
-   read them. */
+   read them. BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS of each (the shader's BTBH_LEAN_LIGHT_SLOTS) whatever the caps, which
+   only bound what is filled, so the block keeps its 1,056 bytes. */
+#define BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS 16u
+_Static_assert(
+    BTBH_GPU_SCENE_LEAN_MAX_LAMPS <= BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS &&
+        BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS <= BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS,
+    "the lamp twins' caps are at most LeanLights' slots"
+);
 typedef struct BTBHGPUSceneLeanLightUniforms {
     /* x the lamps, y the point lights; zw 0. */
     uint32_t counts[4];
     /* x the lamps' core radius squared (at least 0.0001, as the shader's evaluate_lamps takes it); yzw 0. */
     float lamp_core[4];
     /* Per lamp: its position and its reach squared; its colour times its energy, and 1 / its reach squared. */
-    float lamps[BTBH_GPU_SCENE_LEAN_MAX_LAMPS * 2u][4];
+    float lamps[BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS * 2u][4];
     /* Per point light: its position and its radius squared (-1 for a radius of 0 or less); its colour times its
        energy, and 1 / its radius. */
-    float points[BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS * 2u][4];
+    float points[BTBH_GPU_SCENE_LEAN_LIGHT_SLOTS * 2u][4];
 } BTBHGPUSceneLeanLightUniforms;
 _Static_assert(
-    offsetof(BTBHGPUSceneLeanLightUniforms, lamps) == 32u && sizeof(BTBHGPUSceneLeanLightUniforms) == 1056u,
+    offsetof(BTBHGPUSceneLeanLightUniforms, lamps) == 32u && offsetof(BTBHGPUSceneLeanLightUniforms, points) == 544u &&
+        sizeof(BTBHGPUSceneLeanLightUniforms) == 1056u,
     "LeanLights, word for word: the counts and the core, then 16 lamps and 16 point lights of two float4s"
 );
 
@@ -14355,7 +14363,10 @@ static bool btbh_gpu_scene_lighting_lights_lamps(const BTBHGPUSceneLighting *lig
    negative or non-finite one), an all-finite point light of energy 0 or with a radius of 0 or less. Each kept one's
    constants once here: the reach squared (the shader's own product) and its reciprocal, the radius squared (-1 for a
    radius of 0 or less, which then lights nothing finite, as before) and 1 / the radius, the colour times the energy. A
-   point light that isn't all finite is kept and draws what it makes, as btbh_gpu_scene_lighting_lights_lamps says. */
+   point light that isn't all finite is kept and draws what it makes, as btbh_gpu_scene_lighting_lights_lamps says.
+   (The colour times the energy is one float product here, before the shader's weight, where the full shaders multiply
+   the weight first: a product past FLT_MAX (about 3.4e38; the lighting bounds no energy from above) is inf here where
+   the full shaders' light may stay finite. No scene comes near; RFC 0033's Known.) */
 static void btbh_gpu_scene_lean_lights(const BTBHGPUSceneLighting *lighting, BTBHGPUSceneLeanLightUniforms *out) {
     SDL_zerop(out);
     const float core = lighting->lamp_core_radius;
@@ -21980,9 +21991,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
            covered batch; only covered batches read it). */
         bool cover_pushed = false;
         /* RFC 0033 phase 3 (0.39.0): the view's lights for the lean files' _lamps twins
-           (btbh_gpu_scene_lean_lights), on a frame that can draw one, and whether fragment uniform slot 2 holds them in
-           this pass: pushed before the first twin batch, and again after another block takes the slot (a table's, the
-           volumes', a soft fade's). */
+           (btbh_gpu_scene_lean_lights, filled here for each pass step of each view), on a frame that can draw one, and
+           whether fragment uniform slot 2 holds them in this pass: pushed before the first twin batch, and again after
+           another block takes the slot (a table's, the volumes', a soft fade's). */
         BTBHGPUSceneLeanLightUniforms lean_lights;
         SDL_zero(lean_lights);
         bool lean_lights_pushed = false;

@@ -2687,10 +2687,13 @@ enum {
      *   lighting's own limits stand (more than BTBH_GPU_SCENE_MAX_LAMPS lamps is refused).
      * - Their own light functions (RFC 0033 phases 2 and 3, since 0.39.0; before, the full shaders' own): the twins
      *   evaluate their lights before the sun's shadow taps and take each lamp's and point light's constants from a
-     *   table the renderer fills once a view (their third uniform buffer; lamps and point lights that add nothing
-     *   left out, the order kept). Their lamps and point lights are within 1 level of the full shaders' at 99.9 % of
-     *   the pixels and 3 levels at the most (8-bit; in this repository's checks 1 texel of 16384 by 1 level), and to
-     *   the byte where they light nothing. The twins need their own release's library.
+     *   table the renderer fills for each pass step of each view (their third uniform buffer; lamps and point lights
+     *   that add nothing left out, the order kept). Their lamps and point lights are within 1 level of the full
+     *   shaders' at 99.9 % of the pixels and 3 levels at the most (8-bit; in this repository's checks 1 texel of 16384
+     *   by 1 level), and to the byte where they light nothing (in this repository's checks, Vulkan on Windows; on
+     *   Metal two lean files may differ by 1 level). The twins need their own release's library. A light's colour
+     *   times its energy is taken as one float: past FLT_MAX it is infinite in the twins, where the full shaders'
+     *   light may stay finite.
      * - The bit allows the twins; the frame's lighting picks them (RFC 0033 phase 1a, since 0.38.0, for Be The Bullet
      *   Hell v2's phone, where the twins cost 5-6.5 ms on a frame they light nothing in): a frame with the bit draws
      *   every batch with the twins when a lighting it draws with (each view's, or the call's) lights something they
