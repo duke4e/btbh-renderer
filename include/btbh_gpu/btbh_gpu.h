@@ -2057,7 +2057,9 @@ typedef struct BTBHGPUSceneLighting {
        shade darker, in puddles more than between them (the game's city at night); the facade's (patterns 3 and
        7) steep faces turn a shade darker and semi-gloss. */
     float surface_wetness;
-    /* The night's lit windows (the glass surface detail, pattern 5): their light's energy, 0 by day. */
+    /* The night's lit windows (the glass surface detail, pattern 5): their light's energy, 0 by day. It also lights the
+       lamp lens's glow (pattern 6); with BTBH_GPU_SCENE_POST_LEAN_LAMPS a frame lit by it alone draws its lens batches
+       with the lean lamp twins (since 0.38.0). */
     float window_glow;
     /* The share of the ambient light (the sky's diffuse light and its reflection) the spot occluder's shadow takes
        with BTBH_GPU_SCENE_SPOT_OCCLUDER_SUN_ONLY, 0 to 1 (since 0.25.0, asked for by Be The Bullet Hell v2; byte 364,
@@ -2680,18 +2682,24 @@ enum {
      * shaders. Not the full shaders' bump, ripples, lit windows, dark scene's spot term or spot light.
      * - Capped: the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS point lights of
      *   the lighting (each view's, or the call's). More aren't refused: the rest aren't drawn, and a line on stdout
-     *   says so, once a process. The lighting's own limits stand (more than BTBH_GPU_SCENE_MAX_LAMPS lamps is refused).
+     *   says so, once a process, from the first lean frame with the bit that has more, lit or not (a frame whose first
+     *   ones are dark and a later one lit draws the plain files, and the later one is what isn't drawn). The
+     *   lighting's own limits stand (more than BTBH_GPU_SCENE_MAX_LAMPS lamps is refused).
      * - The bit allows the twins; the frame's lighting picks them (RFC 0033 phase 1a, since 0.38.0, for Be The Bullet
      *   Hell v2's phone, where the twins cost 5-6.5 ms on a frame they light nothing in): a frame with the bit draws
-     *   with the twins when a lighting it draws with (each view's, or the call's) lights something they draw: a lamp
-     *   among the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS with an energy above 0, a point light among the first
-     *   BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS with an energy other than 0 or a value that isn't finite, or the call's
-     *   window_glow above 0. Otherwise it draws with the plain files, whose picture is the same: every term the twins
-     *   add is exactly 0 there (a lamp of energy 0 and an all-finite point light of energy 0 add nothing). A present of
-     *   views with one view lit draws the twins in every view. A prewarm with the bit makes both files' pipelines (the
-     *   plain files' and the twins', for its set and targets), so a flip at dusk or with a flash makes none; one
-     *   without it makes the plain files' alone. The twins' pipelines are made by the first lit frame or prewarm with
-     *   the bit, so a host that never sets it holds none. The debug switch BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0 ("0"
+     *   every batch with the twins when a lighting it draws with (each view's, or the call's) lights something they
+     *   draw: a lamp among the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS with an energy above 0, or a point light among the
+     *   first BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS with an energy other than 0 or a value that isn't finite. When none
+     *   does but the call's window_glow is above 0, only the batches whose surface detail is the lamp lens's
+     *   (BTBH_GPU_SCENE_DETAIL_LAMP_LENS, pattern 6) draw with the twins, and the rest with the plain files: the lens's
+     *   glow is the only term of the twins' that window_glow reaches, and the plain files read it in no pattern.
+     *   Otherwise every batch draws with the plain files. The picture is the twins' either way (to the byte in this
+     *   repository's checks, Vulkan on Windows): every term the twins add is exactly 0 where the plain files draw (a
+     *   lamp of energy 0 and an all-finite point light of energy 0 add nothing). A present of views with one view lit
+     *   draws the twins in every view. A prewarm with the bit makes both files' pipelines (the plain files' and the
+     *   twins', for its set and targets), so a flip at dusk, with a flash or to the lens's glow makes none; one without
+     *   it makes the plain files' alone. The twins' pipelines are made by the first lit frame or prewarm with the bit,
+     *   so a host that never sets it holds none. The debug switch BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0 ("0"
      *   as 0.36.0; read with SDL_getenv by each present, render into a target and prewarm; trailing spaces, tabs, CRs
      *   and LFs ignored; "1", unset or another value: the lighting picks) draws the twins on every frame with the bit
      *   and makes a prewarm with it make the twins' pipelines alone, as 0.36.0 did. Before 0.38.0 the bit picked the
@@ -2701,10 +2709,11 @@ enum {
      *   radiance cascades it is refused only as the lean tier is.
      * - Needs the _lamps twins beside the present's fragment shader (this release's): a frame with the bit without its
      *   twin fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a prewarm. Since 0.38.0 only a frame that
-     *   draws the twins fails so (a frame that lights nothing draws its plain file); a prewarm with the bit still
-     *   does, as it makes both.
+     *   draws the twins fails so (a frame that lights nothing draws its plain file; one lit by window_glow alone
+     *   needs the twin when it has a lens batch); a prewarm with the bit still does, as it makes both.
      * - The cost log's line for a frame drawn with the twins says lamps=lean right after tier=lean; since 0.38.0 one
-     *   with the bit drawn with the plain files (nothing lit) says lamps=idle there instead.
+     *   with the bit drawn with the plain files (nothing lit) says lamps=idle there instead, and one lit by
+     *   window_glow alone that draws its lens batches with the twins says lamps=glow.
      * - The debug switch BTBH_GPU_SCENE_LEAN_LAMPS ("1" as with the bit, "0" as without; read with SDL_getenv by each
      *   present, render into a target and prewarm; trailing spaces, tabs, CRs and LFs ignored; another value is
      *   ignored) overrides it.
@@ -2730,8 +2739,8 @@ enum {
 /* Defined when BTBH_GPU_SCENE_POST_LEAN_LAMPS exists (RFC 0032, since 0.36.0). */
 #define BTBH_GPU_SCENE_HAS_LEAN_LAMPS 1
 /* Defined when a frame with BTBH_GPU_SCENE_POST_LEAN_LAMPS draws the _lamps twins only when its lighting lights
-   something they draw, the plain lean files otherwise, and a prewarm with the bit makes both (RFC 0033 phase 1a, since
-   0.38.0). */
+   something they draw (window_glow alone: only in the lamp lens's batches), the plain lean files otherwise, and a
+   prewarm with the bit makes both (RFC 0033 phase 1a, since 0.38.0). */
 #define BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT 1
 /* The street lamps and point lights the lean files' lamp twins draw: the first of the lighting's (RFC 0032, since
    0.36.0). */
