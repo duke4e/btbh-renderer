@@ -752,6 +752,22 @@ public final class GPUPlatform: GamePlatform {
         return try window.reserveGeometry(vertexBytes: vertexBytes, indexBytes: indexBytes)
     }
 
+    /// The upload staging pool (since 0.41.0, `GPUWindowProbe.stagingStats()`).
+    func stagingStats() throws -> GPUStagingStats {
+        guard let window else {
+            throw GPUPlatformError.windowNotOpen
+        }
+        return try window.stagingStats()
+    }
+
+    /// Staging chunks made now and kept (since 0.41.0, `GPUWindowProbe.reserveStaging(bytes:largestUploadBytes:)`).
+    func reserveStaging(bytes: UInt64, largestUploadBytes: UInt64) throws -> GPUStagingStats {
+        guard let window else {
+            throw GPUPlatformError.windowNotOpen
+        }
+        return try window.reserveStaging(bytes: bytes, largestUploadBytes: largestUploadBytes)
+    }
+
     func destroyModel(_ model: OpaquePointer) {
         GPUWindowProbe.destroyModel(model)
     }

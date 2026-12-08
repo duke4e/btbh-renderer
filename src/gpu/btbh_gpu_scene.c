@@ -28066,3 +28066,222 @@ uint32_t btbh_gpu_window_scene_cascade_textures(
         count < capacity ? capacity - count : 0u
     );
 }
+
+/* ---- The frames' copies (since 0.41.0, btbh_gpu.h's btbh_gpu_window_scene_prewarm_frame_copies) ---- */
+
+/* A resource the scene's frames write with cycle true, and how this call cycles it. */
+typedef struct BTBHGPUSceneCopyTexture {
+    SDL_GPUTexture *texture;
+    bool depth;    /* a depth target (else a color target) */
+    bool stencil;  /* its format has stencil */
+} BTBHGPUSceneCopyTexture;
+
+static bool btbh_gpu_scene_copies_stencil(SDL_GPUTextureFormat format) {
+    return format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT || format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+}
+
+BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneFrameCopiesDesc *desc,
+    uint32_t *copied_resources
+) {
+    if (copied_resources != NULL) {
+        *copied_resources = 0u;
+    }
+    if (window == NULL || desc == NULL || !window->claimed || window->device == NULL || window->device->gpu == NULL ||
+        window->device->shutdown || window->scene_runtime == NULL || window->pending_command != NULL ||
+        window->pending_scene_ready || desc->frames_in_flight < 1u || desc->frames_in_flight > 3u ||
+        desc->instance_count > UINT32_MAX / (BTBH_GPU_SCENE_INSTANCE_FLOATS * (uint32_t)sizeof(float)) ||
+        desc->bone_count > UINT32_MAX / (16u * (uint32_t)sizeof(float))) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    for (uint32_t index = 0u; index < SDL_arraysize(desc->reserved); ++index) {
+        if (desc->reserved[index] != 0u) {
+            return BTBH_GPU_INVALID_ARGUMENT;
+        }
+    }
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    SDL_GPUDevice *device = window->device->gpu;
+    /* The upload buffers a frame of that many instances and bones needs (the present's own sizing), made now. */
+    const uint32_t instance_bytes = desc->instance_count * BTBH_GPU_SCENE_INSTANCE_FLOATS * (uint32_t)sizeof(float);
+    const uint32_t bone_bytes = desc->bone_count * 16u * (uint32_t)sizeof(float);
+    if (bone_bytes > UINT32_MAX - instance_bytes ||
+        desc->extra_upload_bytes > UINT32_MAX - 15u - instance_bytes - bone_bytes) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    const uint32_t scene_bytes = instance_bytes + bone_bytes;
+    const uint32_t transfer_bytes = desc->extra_upload_bytes > 0u
+        ? ((scene_bytes + 15u) & ~15u) + desc->extra_upload_bytes
+        : scene_bytes;
+    if (!btbh_gpu_scene_ensure_upload_buffers(window, instance_bytes, bone_bytes, transfer_bytes)) {
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    BTBHGPUSceneCopyTexture textures[9];
+    uint32_t texture_count = 0u;
+    const bool depth_stencil = btbh_gpu_scene_copies_stencil(runtime->depth_format);
+    SDL_GPUTexture *const depth_targets[7] = {
+        runtime->depth_texture,
+        runtime->directional_shadow_textures[0],
+        runtime->directional_shadow_textures[1],
+        runtime->directional_shadow_textures[2],
+        runtime->view_shadow_textures[0],
+        runtime->view_shadow_textures[1],
+        runtime->omni_shadow_texture,
+    };
+    for (uint32_t index = 0u; index < SDL_arraysize(depth_targets); ++index) {
+        if (depth_targets[index] != NULL) {
+            textures[texture_count].texture = depth_targets[index];
+            textures[texture_count].depth = true;
+            /* (The shadow maps are depth alone; the scene's depth has the x-ray stencil where its format does.) */
+            textures[texture_count].stencil = index == 0u && depth_stencil;
+            texture_count += 1u;
+        }
+    }
+    SDL_GPUTexture *const color_targets[2] = {
+        runtime->particle_transmittance_texture,
+        runtime->view_particle_transmittance_texture,
+    };
+    for (uint32_t index = 0u; index < SDL_arraysize(color_targets); ++index) {
+        if (color_targets[index] != NULL) {
+            textures[texture_count].texture = color_targets[index];
+            textures[texture_count].depth = false;
+            textures[texture_count].stencil = false;
+            texture_count += 1u;
+        }
+    }
+    SDL_GPUBuffer *const buffers[4] = {
+        runtime->instance_buffer,
+        runtime->instance_vertex_buffer,
+        runtime->bone_buffer,
+        runtime->motion_buffer,
+    };
+    uint32_t buffer_count = 0u;
+    for (uint32_t index = 0u; index < SDL_arraysize(buffers); ++index) {
+        buffer_count += buffers[index] != NULL ? 1u : 0u;
+    }
+    SDL_GPUTransferBuffer *transfer = runtime->upload_transfer;
+    /* (Without a buffer of the scene's to copy into, the transfer buffer is read by a copy into a scratch buffer: SDL
+       makes a copy of a mapped transfer buffer only while a submitted or recorded copy still reads it.) */
+    SDL_GPUBuffer *scratch = NULL;
+    if (transfer != NULL && buffer_count == 0u) {
+        SDL_GPUBufferCreateInfo scratch_info;
+        SDL_zero(scratch_info);
+        scratch_info.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+        scratch_info.size = 256u;
+        scratch = SDL_CreateGPUBuffer(device, &scratch_info);
+        if (scratch == NULL) {
+            return BTBH_GPU_DEVICE_FAILURE;
+        }
+    }
+    const uint32_t resources = texture_count + buffer_count + (transfer != NULL ? 1u : 0u);
+    if (resources == 0u) {
+        return BTBH_GPU_OK;
+    }
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    if (command == NULL) {
+        if (scratch != NULL) {
+            SDL_ReleaseGPUBuffer(device, scratch);
+        }
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    /* Each resource is written with cycle true once a frame in flight, in one command buffer: from the second on, the
+       copy the earlier write holds is in use, so SDL makes (or takes) another, as the frames would.
+       (BTBH_GPU_LOG_LOADS=2 names them purpose=frame_copies.) */
+    const char *purpose = btbh_gpu_alloc_purpose_swap("frame_copies");
+    bool recorded = true;
+    for (uint32_t round = 0u; round < desc->frames_in_flight && recorded; ++round) {
+        if (transfer != NULL) {
+            uint8_t *mapped = SDL_MapGPUTransferBuffer(device, transfer, true);
+            if (mapped == NULL) {
+                recorded = false;
+                break;
+            }
+            SDL_memset(mapped, 0, 16u);
+            SDL_UnmapGPUTransferBuffer(device, transfer);
+        }
+        if (transfer != NULL || buffer_count > 0u) {
+            SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+            if (copy == NULL) {
+                recorded = false;
+                break;
+            }
+            SDL_GPUTransferBufferLocation source;
+            SDL_zero(source);
+            source.transfer_buffer = transfer;
+            for (uint32_t index = 0u; index < SDL_arraysize(buffers) && transfer != NULL; ++index) {
+                if (buffers[index] == NULL) {
+                    continue;
+                }
+                SDL_GPUBufferRegion destination;
+                SDL_zero(destination);
+                destination.buffer = buffers[index];
+                destination.size = 16u;
+                SDL_UploadToGPUBuffer(copy, &source, &destination, true);
+            }
+            if (scratch != NULL) {
+                SDL_GPUBufferRegion destination;
+                SDL_zero(destination);
+                destination.buffer = scratch;
+                destination.size = 16u;
+                SDL_UploadToGPUBuffer(copy, &source, &destination, false);
+            }
+            SDL_EndGPUCopyPass(copy);
+        }
+        for (uint32_t index = 0u; index < texture_count; ++index) {
+            SDL_GPURenderPass *pass = NULL;
+            if (textures[index].depth) {
+                SDL_GPUDepthStencilTargetInfo depth;
+                SDL_zero(depth);
+                depth.texture = textures[index].texture;
+                depth.clear_depth = 1.0f;
+                depth.load_op = SDL_GPU_LOADOP_CLEAR;
+                depth.store_op = SDL_GPU_STOREOP_STORE;
+                depth.stencil_load_op = textures[index].stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
+                depth.stencil_store_op = textures[index].stencil ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE;
+                depth.cycle = true;
+                pass = SDL_BeginGPURenderPass(command, NULL, 0u, &depth);
+            } else {
+                SDL_GPUColorTargetInfo color;
+                SDL_zero(color);
+                color.texture = textures[index].texture;
+                color.load_op = SDL_GPU_LOADOP_CLEAR;
+                color.store_op = SDL_GPU_STOREOP_STORE;
+                color.cycle = true;
+                pass = SDL_BeginGPURenderPass(command, &color, 1u, NULL);
+            }
+            if (pass == NULL) {
+                recorded = false;
+                break;
+            }
+            SDL_EndGPURenderPass(pass);
+        }
+    }
+    (void)btbh_gpu_alloc_purpose_swap(purpose);
+    if (!recorded) {
+        (void)SDL_CancelGPUCommandBuffer(command);
+        if (scratch != NULL) {
+            SDL_ReleaseGPUBuffer(device, scratch);
+        }
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    if (scratch != NULL) {
+        SDL_ReleaseGPUBuffer(device, scratch);
+    }
+    if (fence == NULL) {
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    /* (Waited for, so that SDL takes the copies back now: every one is free for the frames.) */
+    const bool waited = SDL_WaitForGPUFences(device, true, &fence, 1u);
+    SDL_ReleaseGPUFence(device, fence);
+    /* The maps it cleared hold no shadow a later frame may keep: the next frame draws every map. */
+    (void)memset(runtime->retained_shadow_ready, 0, sizeof(runtime->retained_shadow_ready));
+    (void)memset(runtime->view_retained_shadow_ready, 0, sizeof(runtime->view_retained_shadow_ready));
+    if (!waited) {
+        return BTBH_GPU_DEVICE_FAILURE;
+    }
+    if (copied_resources != NULL) {
+        *copied_resources = resources;
+    }
+    return BTBH_GPU_OK;
+}

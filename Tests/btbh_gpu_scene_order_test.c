@@ -407,6 +407,16 @@ _Static_assert(BTBH_GPU_TEXTURE_UPDATE_BATCHED == 1, "the batched update's flag 
 _Static_assert(BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES == 2147483648ull, "the reserve's cap is 2 GiB an arena");
 _Static_assert(sizeof(BTBHGPUGeometryStats) == 8u + 16u * 8u + 8u * 4u && offsetof(BTBHGPUGeometryStats,
     vertex_capacity_bytes) == 8u && offsetof(BTBHGPUGeometryStats, reserved) == 136u, "the stats' layout");
+#if !defined(BTBH_GPU_HAS_STAGING_RESERVE) || !defined(BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES)
+#error "BTBH_GPU_HAS_STAGING_RESERVE and BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES are defined (0.41.0)"
+#endif
+_Static_assert(BTBH_GPU_STAGING_RESERVE_MAX_BYTES == 536870912ull && BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS == 8u,
+    "the staging reserve's caps: 512 MiB, 8 chunks");
+_Static_assert(sizeof(BTBHGPUStagingStats) == 96u && offsetof(BTBHGPUStagingStats, pooled_bytes) == 8u &&
+    offsetof(BTBHGPUStagingStats, chunks_dropped) == 56u && offsetof(BTBHGPUStagingStats, reserved) == 64u,
+    "the staging stats' layout");
+_Static_assert(sizeof(BTBHGPUSceneFrameCopiesDesc) == 32u && offsetof(BTBHGPUSceneFrameCopiesDesc, reserved) == 16u,
+    "the frame copies' desc's layout");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.31.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&

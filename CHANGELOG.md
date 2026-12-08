@@ -6,6 +6,91 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.41.0: the load-screen reserves (v2's first frames after a load)
+
+On `feature/0.41.0-load-reserves` (from `master` at `6d67e8a3e`, v0.40.0), asked for by Be The Bullet Hell v2 through
+the coordinator. With 0.40.0 v2's kaiju picker walk has no frame over 10 ms, but its first frames after the load
+screen still allocate GPU memory cold, 15-30 ms per 64 MiB on its Xiaomi 12X (Adreno 650): frame 0 two font atlases
+(mislabelled `call=texture origin=renderer path=-`), frame 1 a new 64 MiB block for a 2.5 MiB image (Low; 5.1 MiB on
+High, then a 16 MiB block for 1.7 MiB), frames 2 and 3 a 32 MiB transfer buffer each and a 16 MiB block for a 1 MiB
+buffer, and the load log counted the device's allocations, so another thread's showed in a call's line. This release
+names every allocation and gives v2 the calls to make them on the load screen.
+
+What frames 1-3 were, reproduced on this PC (Vulkan, the patched SDL, `BTBH_SMOKE_BENCH=inflight` with 2 and 3 frames
+in flight): SDL's copies of the scene's per-frame resources, made because each frame writes them with cycle while the
+frame before still runs. Frame 1's image is the scene depth target's copy (D24S8 at the render size: 2.344 MiB at
+960x540 here, a large resource, so a 64 MiB block when no block has room), with the directional shadow map's (D32F
+2048x2048, 16 MiB, large); frames 2 and 3's transfer buffers are the scene's upload transfer buffer's copies (dedicated,
+a block of their own each), and the 1 MiB buffer an instance or bone buffer's copy (small, a 16 MiB block): 6 copies
+after the first frame with 2 frames in flight, 12 with 3. The staging pool grows when an upload finds no idle chunk
+that holds it (a power of two of at least 4 MiB; 32 MiB for a 32 MiB atlas with the default 32 MiB budget, so the
+pool churns).
+
+Additive and opt-in: a host that calls none of the new functions draws and uploads as 0.40.0, to the byte. No shader
+changes (164, byte for byte).
+
+#### Added
+
+- **`btbh_gpu_window_staging_reserve(window, bytes, largest_upload_bytes, stats)`:** makes the upload staging pool's
+  chunks now and keeps them, so the uploads of the frames after a load take ranges of chunks made at load. Chunks of one
+  size (a power of two of at least 4 MiB that holds `largest_upload_bytes`, doubled until at most 4 hold `bytes`) until
+  the reserved chunks of at least that size hold `bytes`: the same call again makes nothing, a smaller one is met by the
+  bigger chunks. Reserved chunks stand outside the budget (`btbh_gpu_device_set_upload_staging_budget`): no trim, budget
+  change or drop for room takes them, and an upload above the budget takes one when it holds it. `bytes` 0 releases the
+  reserve (trimmed to the budget). Refused with nothing made (`BTBH_GPU_INVALID_ARGUMENT`, SDL's error set) above
+  `BTBH_GPU_STAGING_RESERVE_MAX_BYTES` (512 MiB) or past `BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS` (8 of the pool's 16);
+  `BTBH_GPU_DEVICE_FAILURE` when a chunk can't be made (those made before it stay reserved).
+- **`btbh_gpu_window_staging_stats(window, stats)`** and **`BTBHGPUStagingStats`:** the pool's chunks and bytes, the
+  reserved ones, the largest chunk, the budget, and the chunks made and dropped since the pool started (`chunks_made`
+  moving means the pool grew). **`BTBH_GPU_HAS_STAGING_RESERVE`.**
+- **`btbh_gpu_window_scene_prewarm_frame_copies(window, desc, copied_resources)`** and
+  **`BTBHGPUSceneFrameCopiesDesc`** (frames in flight 1-3, the most instances and bones a frame uploads, the upload
+  queue it carries): after `btbh_gpu_window_scene_prewarm`, on the load screen, makes the upload buffers those frames
+  need and writes the scene's depth target, the shadow maps, the particle transmittance maps, its upload transfer buffer
+  and its instance, bone and motion buffers `frames_in_flight` times with cycle in one command buffer, submitted and
+  waited for, so SDL holds the copies the frames would make. A second call makes nothing; the frames are the same to the
+  byte (the smoke's window B draws its sequence after it). On this PC the frames after the first then name no allocation
+  and no copy (6 with 2 in flight, 12 with 3, without it). Not copied: the radiance cascades' targets, the volumes'
+  transfer buffers, a target render's own runtime, the canvas's buffers. **`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`.**
+- **Named allocations (`BTBH_GPU_LOG_LOADS=2`):** every SDL call of the core that makes a GPU resource, or may make
+  SDL's copy of one (a pass's target with cycle, a mapped transfer buffer, a buffer upload), outside a load call prints
+  `BTBH_GPU_ALLOC` when the calling thread allocated, freed or (a copy) bound memory: the frame, `origin=renderer` or
+  `host`, the purpose (`staging_pool`, `staging_reserve`, `staging_own`, `scene_target`, `scene_buffer`,
+  `first_draw_buffer`, `cycle`, `frame_copies`, `canvas_target`, `canvas_buffer`, `submit`, `texture`, ...), the site,
+  the allocations, bindings and defragmentation moves, the block and memory type, the request (image or buffer, its
+  bytes, SDL's size class: small, large or dedicated) and the resource (`what=`). The core's submits print one when
+  SDL's cleanup freed or moved memory (`purpose=submit`). At each frame's start what no line counted (SDL's own uniform
+  buffers, descriptor pools, another thread's) prints as `BTBH_GPU_ALLOC_FRAME`. Below level 2 a watched call reads one
+  atomic.
+- **The carried SDL patch's memory counters version 2** (`patches/sdl-vk-pipeline-cache.patch`, backward compatible:
+  version 1's fields stay where they were): `readThreadCounters`, the calling thread's own allocations, frees,
+  bindings (with a new block or not) and defragmentation moves, so a call counts its own thread's only.
+- Swift: `GPUStagingStats`, `GPUWindowProbe.stagingStats()` and `reserveStaging(bytes:largestUploadBytes:)`, with
+  `GPUPlatform` wrappers.
+
+#### Changed
+
+- **The load log's allocation fields** (`allocs=`, `alloc_mib=`, `alloc_ms=`, `frees=`) count the calling thread's
+  allocations with the patch's version 2, and each line says which with `alloc_counts=thread` or `device` (before
+  `origin=`). A call open while another thread loads says `allocs=0` (0.40.0 charged it with the other thread's).
+- **A font load is a load call of its own:** `call=font` with the font's path, counted with the textures; its atlas
+  counts inside it (0.40.0 printed the atlas's line as `call=texture origin=renderer path=-`). The scene's fallback
+  textures, the FX grey ramp and the SMAA lookup still say `origin=renderer`.
+- `tools/check.ps1 -SkipGpuTests` skips the two new GPU tests.
+
+#### Tests
+
+- `btbh_gpu_load_reserves_smoke` (new): the staging reserve (refusals with nothing made, chunks made and met, a budget
+  of 0 keeps them, uploads take them, release, the caps), a named 65 MiB render target (`origin=host`, `allocs=1`,
+  `request=image`, `size_class=large`), per-thread counts (another thread's 65 MiB texture counts in its own line and
+  the device's, never this thread's: a call open meanwhile says `allocs=0 alloc_counts=thread`), the `call=font` line,
+  the frame copies' refusal without a scene.
+- `btbh_gpu_scene_frame_copies_smoke` (new; `btbh_gpu_scene_prewarm_smoke` with `BTBH_SMOKE_BENCH=inflight-copies`):
+  frames in flight at level 2, without the copies SDL's copies are named after the first frame, with them none; a
+  second call makes nothing. The prewarm smoke's window B makes the copies (and their refusals) before its sequence,
+  which it still draws byte for byte as window A.
+- The order test: the new macros, the caps and both structs' layouts. Swift: `testStagingReserveThroughSwift`.
+
 ## [0.40.0] — 2026-12-08
 
 0.40.0: RFC 0034 phase 1, the upload hitches in Be The Bullet Hell v2's kaiju picker. The geometry arenas reuse freed

@@ -1127,13 +1127,327 @@ uint32_t btbh_gpu_prewarm_count_end(BTBHGPUPrewarmCountScope *scope, const char 
     return made;
 }
 
+/* ---- Named allocations (since 0.41.0, BTBH_GPU_LOG_LOADS=2; btbh_gpu_internal.h) ---- */
+
+/* The core's resources made at level 2, by handle (open addressing, never removed: a handle SDL hands out again is
+   written over by its creation; full at three quarters, then nothing more is added). Made at the first. */
+#define BTBH_GPU_ALLOC_NAMES_CAPACITY 16384u
+typedef struct BTBHGPUAllocName {
+    const void *resource;
+    char text[144];
+} BTBHGPUAllocName;
+static SDL_SpinLock btbh_gpu_alloc_names_lock;
+static BTBHGPUAllocName *btbh_gpu_alloc_names;
+static uint32_t btbh_gpu_alloc_name_count;
+
+static uint32_t btbh_gpu_alloc_name_slot(const void *resource) {
+    uint64_t value = (uint64_t)(uintptr_t)resource;
+    value ^= value >> 17;
+    value *= UINT64_C(0x9E3779B97F4A7C15);
+    return (uint32_t)(value >> 40) & (BTBH_GPU_ALLOC_NAMES_CAPACITY - 1u);
+}
+
+void btbh_gpu_alloc_name_note(const void *resource, const char *what, const char *function) {
+    if (resource == NULL) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_alloc_names_lock);
+    if (btbh_gpu_alloc_names == NULL) {
+        btbh_gpu_alloc_names = SDL_calloc(BTBH_GPU_ALLOC_NAMES_CAPACITY, sizeof(*btbh_gpu_alloc_names));
+    }
+    if (btbh_gpu_alloc_names != NULL) {
+        uint32_t slot = btbh_gpu_alloc_name_slot(resource);
+        for (uint32_t probe = 0u; probe < BTBH_GPU_ALLOC_NAMES_CAPACITY; ++probe) {
+            BTBHGPUAllocName *name = &btbh_gpu_alloc_names[slot];
+            if (name->resource == resource ||
+                (name->resource == NULL && btbh_gpu_alloc_name_count < BTBH_GPU_ALLOC_NAMES_CAPACITY / 4u * 3u)) {
+                if (name->resource == NULL) {
+                    btbh_gpu_alloc_name_count += 1u;
+                }
+                name->resource = resource;
+                (void)snprintf(name->text, sizeof(name->text), "%s@%s", what != NULL ? what : "?",
+                    btbh_gpu_lazy_function(function));
+                break;
+            }
+            if (name->resource == NULL) {
+                break;
+            }
+            slot = (slot + 1u) & (BTBH_GPU_ALLOC_NAMES_CAPACITY - 1u);
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_alloc_names_lock);
+}
+
+bool btbh_gpu_alloc_name_find(const void *resource, char *out, size_t capacity) {
+    bool found = false;
+    if (out == NULL || capacity == 0u) {
+        return false;
+    }
+    out[0] = '\0';
+    SDL_LockSpinlock(&btbh_gpu_alloc_names_lock);
+    if (btbh_gpu_alloc_names != NULL && resource != NULL) {
+        uint32_t slot = btbh_gpu_alloc_name_slot(resource);
+        for (uint32_t probe = 0u; probe < BTBH_GPU_ALLOC_NAMES_CAPACITY; ++probe) {
+            const BTBHGPUAllocName *name = &btbh_gpu_alloc_names[slot];
+            if (name->resource == NULL) {
+                break;
+            }
+            if (name->resource == resource) {
+                (void)snprintf(out, capacity, "%s", name->text);
+                found = true;
+                break;
+            }
+            slot = (slot + 1u) & (BTBH_GPU_ALLOC_NAMES_CAPACITY - 1u);
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_alloc_names_lock);
+    return found;
+}
+
+/* What a resource made at `function` is for, and whose (host: a resource the host asked for by a call that isn't a
+   load call; else the renderer's), unless the thread names a purpose (the staging pool's chunks, a reserve's). */
+typedef struct BTBHGPUAllocSite {
+    const char *prefix;
+    const char *texture;  /* the purpose of a texture made there */
+    const char *buffer;   /* of a buffer or transfer buffer */
+    bool host;
+} BTBHGPUAllocSite;
+static const BTBHGPUAllocSite btbh_gpu_alloc_sites[] = {
+    { "btbh_gpu_staging_", "staging_own", "staging_own", false },
+    { "btbh_gpu_scene_ensure_upload_buffers", "first_draw_buffer", "first_draw_buffer", false },
+    { "btbh_gpu_scene_ensure_motion_buffer", "first_draw_buffer", "first_draw_buffer", false },
+    { "btbh_gpu_scene_ensure_volumes", "scene_target", "first_draw_buffer", false },
+    { "btbh_gpu_scene_", "scene_target", "scene_buffer", false },
+    { "btbh_gpu_canvas_", "canvas_buffer", "canvas_buffer", false },
+    { "btbh_gpu_hdr_download", "readback", "readback", false },
+    { "btbh_gpu_window_readback", "readback", "readback", false },
+    { "btbh_gpu_geometry_arena", "geometry_arena", "geometry_arena", false },
+    { "btbh_gpu_radiance_cascades", "radiance_cascades", "radiance_cascades", false },
+    { "btbh_gpu_fsr3", "fsr3", "fsr3", false },
+    { "btbh_gpu_cost_warm", "cost_log", "cost_log", false },
+    { "btbh_gpu_texture_", "texture_work", "texture_work", false },
+    { "btbh_gpu_custom_mesh", "custom_mesh", "custom_mesh", true },
+    { "btbh_gpu_window_instance_buffer", "instance_buffer", "instance_buffer", true },
+    { "btbh_gpu_window_texture", "texture", "texture", true },
+    { "btbh_gpu_window_heightfield", "texture", "texture", true },
+    { "sdf_gpu", "sdf_terrain", "sdf_terrain", true },
+};
+
+static const char *btbh_gpu_alloc_site_purpose(const char *function, bool texture, bool *host) {
+    *host = false;
+    const char *purpose = btbh_gpu_alloc_purpose();
+    if (purpose != NULL) {
+        return purpose;
+    }
+    for (size_t index = 0u; function != NULL && index < SDL_arraysize(btbh_gpu_alloc_sites); ++index) {
+        const BTBHGPUAllocSite *site = &btbh_gpu_alloc_sites[index];
+        if (strncmp(function, site->prefix, strlen(site->prefix)) == 0) {
+            *host = site->host;
+            return texture ? site->texture : site->buffer;
+        }
+    }
+    return "other";
+}
+
+static void btbh_gpu_alloc_texture_what(const SDL_GPUTextureCreateInfo *info, char *out, size_t capacity) {
+    static const char *const types[] = { "2d", "2d_array", "3d", "cube", "cube_array" };
+    char scratch[16];
+    (void)snprintf(out, capacity, "texture,%ux%ux%u,%s,%s,levels=%u%s%s%s%s", (unsigned)info->width,
+        (unsigned)info->height, (unsigned)info->layer_count_or_depth,
+        (uint32_t)info->type < 5u ? types[info->type] : "?", btbh_gpu_lazy_format(info->format, scratch,
+            sizeof(scratch)), (unsigned)info->num_levels,
+        (info->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) != 0u ? ",sampled" : "",
+        (info->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) != 0u ? ",color_target" : "",
+        (info->usage & SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET) != 0u ? ",depth_target" : "",
+        (info->usage & (SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
+                        SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) != 0u ? ",storage_write" : "");
+}
+
+static void btbh_gpu_alloc_buffer_what(const SDL_GPUBufferCreateInfo *info, char *out, size_t capacity) {
+    (void)snprintf(out, capacity, "buffer,%u%s%s%s%s", (unsigned)info->size,
+        (info->usage & SDL_GPU_BUFFERUSAGE_VERTEX) != 0u ? ",vertex" : "",
+        (info->usage & SDL_GPU_BUFFERUSAGE_INDEX) != 0u ? ",index" : "",
+        (info->usage & (SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ)) != 0u
+            ? ",storage_read" : "",
+        (info->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE) != 0u ? ",storage_write" : "");
+}
+
+/* A creation's watch's end: the handle named, and the line when the thread allocated or freed meanwhile. */
+static void btbh_gpu_alloc_created(BTBHGPUAllocWatch *watch, const void *resource, bool texture, const char *what,
+    const char *function) {
+    btbh_gpu_alloc_name_note(resource, what, function);
+    if (btbh_gpu_alloc_watch_end(watch)) {
+        bool host = false;
+        const char *purpose = btbh_gpu_alloc_site_purpose(function, texture, &host);
+        btbh_gpu_alloc_watch_print(watch, host ? "host" : "renderer", purpose, what, function);
+    }
+}
+
+/* What SDL may have copied (cycled): "cycle_of=" and the named handles, '+' between them. */
+static void btbh_gpu_alloc_cycle_what(const void *const *resources, uint32_t count, char *out, size_t capacity) {
+    size_t used = (size_t)snprintf(out, capacity, "cycle_of=");
+    for (uint32_t index = 0u; index < count && used + 1u < capacity; ++index) {
+        char name[160];
+        if (!btbh_gpu_alloc_name_find(resources[index], name, sizeof(name))) {
+            (void)snprintf(name, sizeof(name), "unnamed");
+        }
+        const int wrote = snprintf(out + used, capacity - used, "%s%s", index > 0u ? "+" : "", name);
+        used = wrote > 0 ? SDL_min(used + (size_t)wrote, capacity - 1u) : used;
+    }
+}
+
+/* A cycling call's watch's end: the line when SDL made a copy (a binding: with room in a block here, a fuller heap
+   allocates for it) or the thread allocated or freed. */
+static void btbh_gpu_alloc_cycled(BTBHGPUAllocWatch *watch, const void *const *resources, uint32_t count,
+    const char *function) {
+    if (btbh_gpu_alloc_watch_end(watch) || watch->binds > 0u) {
+        char what[512];
+        btbh_gpu_alloc_cycle_what(resources, count, what, sizeof(what));
+        /* (The thread's purpose when it names one: btbh_gpu_window_scene_prewarm_frame_copies' "frame_copies".) */
+        const char *purpose = btbh_gpu_alloc_purpose();
+        btbh_gpu_alloc_watch_print(watch, "renderer", purpose != NULL ? purpose : "cycle", what, function);
+    }
+}
+
+SDL_GPURenderPass *btbh_gpu_begin_render_pass_at(
+    SDL_GPUCommandBuffer *command,
+    const SDL_GPUColorTargetInfo *color_targets,
+    Uint32 color_target_count,
+    const SDL_GPUDepthStencilTargetInfo *depth_target,
+    const char *function
+) {
+    const void *cycled[9];
+    uint32_t cycled_count = 0u;
+    if (btbh_gpu_alloc_log_on()) {
+        for (Uint32 index = 0u; color_targets != NULL && index < color_target_count && cycled_count < 8u; ++index) {
+            if (color_targets[index].cycle) {
+                cycled[cycled_count++] = color_targets[index].texture;
+            }
+        }
+        if (depth_target != NULL && depth_target->cycle) {
+            cycled[cycled_count++] = depth_target->texture;
+        }
+    }
+    if (cycled_count == 0u) {
+        return (SDL_BeginGPURenderPass)(command, color_targets, color_target_count, depth_target);
+    }
+    BTBHGPUAllocWatch watch;
+    btbh_gpu_alloc_watch_begin(&watch);
+    SDL_GPURenderPass *pass = (SDL_BeginGPURenderPass)(command, color_targets, color_target_count, depth_target);
+    btbh_gpu_alloc_cycled(&watch, cycled, cycled_count, function);
+    return pass;
+}
+
+SDL_GPUComputePass *btbh_gpu_begin_compute_pass_at(
+    SDL_GPUCommandBuffer *command,
+    const SDL_GPUStorageTextureReadWriteBinding *textures,
+    Uint32 texture_count,
+    const SDL_GPUStorageBufferReadWriteBinding *buffers,
+    Uint32 buffer_count,
+    const char *function
+) {
+    const void *cycled[8];
+    uint32_t cycled_count = 0u;
+    if (btbh_gpu_alloc_log_on()) {
+        for (Uint32 index = 0u; textures != NULL && index < texture_count && cycled_count < 8u; ++index) {
+            if (textures[index].cycle) {
+                cycled[cycled_count++] = textures[index].texture;
+            }
+        }
+        for (Uint32 index = 0u; buffers != NULL && index < buffer_count && cycled_count < 8u; ++index) {
+            if (buffers[index].cycle) {
+                cycled[cycled_count++] = buffers[index].buffer;
+            }
+        }
+    }
+    if (cycled_count == 0u) {
+        return (SDL_BeginGPUComputePass)(command, textures, texture_count, buffers, buffer_count);
+    }
+    BTBHGPUAllocWatch watch;
+    btbh_gpu_alloc_watch_begin(&watch);
+    SDL_GPUComputePass *pass = (SDL_BeginGPUComputePass)(command, textures, texture_count, buffers, buffer_count);
+    btbh_gpu_alloc_cycled(&watch, cycled, cycled_count, function);
+    return pass;
+}
+
+void *btbh_gpu_map_transfer_buffer_at(
+    SDL_GPUDevice *device,
+    SDL_GPUTransferBuffer *transfer,
+    bool cycle,
+    const char *function
+) {
+    if (!cycle || !btbh_gpu_alloc_log_on()) {
+        return (SDL_MapGPUTransferBuffer)(device, transfer, cycle);
+    }
+    BTBHGPUAllocWatch watch;
+    btbh_gpu_alloc_watch_begin(&watch);
+    void *mapped = (SDL_MapGPUTransferBuffer)(device, transfer, cycle);
+    const void *cycled[1] = { transfer };
+    btbh_gpu_alloc_cycled(&watch, cycled, 1u, function);
+    return mapped;
+}
+
+void btbh_gpu_upload_to_buffer_at(
+    SDL_GPUCopyPass *copy,
+    const SDL_GPUTransferBufferLocation *source,
+    const SDL_GPUBufferRegion *destination,
+    bool cycle,
+    const char *function
+) {
+    if (!cycle || destination == NULL || !btbh_gpu_alloc_log_on()) {
+        (SDL_UploadToGPUBuffer)(copy, source, destination, cycle);
+        return;
+    }
+    BTBHGPUAllocWatch watch;
+    btbh_gpu_alloc_watch_begin(&watch);
+    (SDL_UploadToGPUBuffer)(copy, source, destination, cycle);
+    const void *cycled[1] = { destination->buffer };
+    btbh_gpu_alloc_cycled(&watch, cycled, 1u, function);
+}
+
+/* A submit's watch's end (SDL's own work at a submit: its defragmentation makes the resources of a block it marked
+   again, its cleanup frees empty blocks): the line when it allocated, freed or moved anything. */
+static void btbh_gpu_alloc_submitted(BTBHGPUAllocWatch *watch) {
+    if (btbh_gpu_alloc_watch_end(watch) || watch->defrag_moves > 0u) {
+        btbh_gpu_alloc_watch_print(watch, "renderer", "submit", watch->defrag_moves > 0u ? "defrag" : "cleanup",
+            "submit");
+    }
+}
+
+void btbh_gpu_upload_to_texture_at(
+    SDL_GPUCopyPass *copy,
+    const SDL_GPUTextureTransferInfo *source,
+    const SDL_GPUTextureRegion *destination,
+    bool cycle,
+    const char *function
+) {
+    if (!cycle || destination == NULL || !btbh_gpu_alloc_log_on()) {
+        (SDL_UploadToGPUTexture)(copy, source, destination, cycle);
+        return;
+    }
+    BTBHGPUAllocWatch watch;
+    btbh_gpu_alloc_watch_begin(&watch);
+    (SDL_UploadToGPUTexture)(copy, source, destination, cycle);
+    const void *cycled[1] = { destination->texture };
+    btbh_gpu_alloc_cycled(&watch, cycled, 1u, function);
+}
+
 SDL_GPUTexture *btbh_gpu_create_texture_at(
     SDL_GPUDevice *device,
     const SDL_GPUTextureCreateInfo *info,
     const char *function
 ) {
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
+    BTBHGPUAllocWatch alloc_watch;
+    btbh_gpu_alloc_watch_begin(&alloc_watch);
     SDL_GPUTexture *texture = (SDL_CreateGPUTexture)(device, info);
+    if (btbh_gpu_alloc_log_on() && info != NULL) {
+        char what[160];
+        btbh_gpu_alloc_texture_what(info, what, sizeof(what));
+        btbh_gpu_alloc_created(&alloc_watch, texture, true, what, function);
+    } else {
+        (void)btbh_gpu_alloc_watch_end(&alloc_watch);
+    }
     if (texture != NULL) {
         btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_TEXTURE);
     }
@@ -1218,7 +1532,16 @@ SDL_GPUBuffer *btbh_gpu_create_buffer_at(
     const char *function
 ) {
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
+    BTBHGPUAllocWatch alloc_watch;
+    btbh_gpu_alloc_watch_begin(&alloc_watch);
     SDL_GPUBuffer *buffer = (SDL_CreateGPUBuffer)(device, info);
+    if (btbh_gpu_alloc_log_on() && info != NULL) {
+        char what[96];
+        btbh_gpu_alloc_buffer_what(info, what, sizeof(what));
+        btbh_gpu_alloc_created(&alloc_watch, buffer, false, what, function);
+    } else {
+        (void)btbh_gpu_alloc_watch_end(&alloc_watch);
+    }
     if (buffer != NULL) {
         btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_BUFFER);
     }
@@ -1254,7 +1577,17 @@ SDL_GPUTransferBuffer *btbh_gpu_create_transfer_buffer_at(
     const char *function
 ) {
     const uint64_t started_ticks = btbh_gpu_lazy_creation_clock();
+    BTBHGPUAllocWatch alloc_watch;
+    btbh_gpu_alloc_watch_begin(&alloc_watch);
     SDL_GPUTransferBuffer *buffer = (SDL_CreateGPUTransferBuffer)(device, info);
+    if (btbh_gpu_alloc_log_on() && info != NULL) {
+        char what[64];
+        (void)snprintf(what, sizeof(what), "transfer,%u,%s", (unsigned)info->size,
+            info->usage == SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD ? "download" : "upload");
+        btbh_gpu_alloc_created(&alloc_watch, buffer, false, what, function);
+    } else {
+        (void)btbh_gpu_alloc_watch_end(&alloc_watch);
+    }
     if (buffer != NULL) {
         btbh_gpu_prewarm_count_kind(BTBH_GPU_LAZY_CREATION_TRANSFER_BUFFER);
     }
@@ -1324,6 +1657,8 @@ void btbh_gpu_lazy_creation_call_timed(BTBHGPULazyTimedCall timed_call, uint64_t
    submission has finished too. */
 #define BTBH_GPU_STAGING_CHUNKS 16u
 #define BTBH_GPU_STAGING_CHUNK_BYTES (4u * 1024u * 1024u)
+/* (Since 0.41.0) The most chunks one btbh_gpu_window_staging_reserve call sizes its chunks for (btbh_gpu.h). */
+#define BTBH_GPU_STAGING_RESERVE_CALL_CHUNKS 4u
 /* A range's start (D3D12 places texture data at multiples of 512). */
 #define BTBH_GPU_STAGING_ALIGNMENT 512u
 
@@ -1333,6 +1668,7 @@ typedef struct BTBHGPUStagingChunk {
     uint32_t cursor;
     uint32_t lent;                    /* ranges acquired and not yet submitted or abandoned */
     uint64_t last_serial;             /* the last submission that read it (0: none) */
+    bool reserved;                    /* (since 0.41.0) btbh_gpu_window_staging_reserve's: no trim or drop takes it */
 } BTBHGPUStagingChunk;
 
 typedef struct BTBHGPUStagingFence {
@@ -1344,7 +1680,12 @@ typedef struct BTBHGPUStagingFence {
 static SDL_SpinLock btbh_gpu_staging_lock;
 static SDL_GPUDevice *btbh_gpu_staging_device;
 static uint32_t btbh_gpu_staging_budget;
-static uint32_t btbh_gpu_staging_pooled_bytes;
+/* Every chunk's bytes, and the reserved chunks' (since 0.41.0: those stand outside the budget, which caps the rest). */
+static uint64_t btbh_gpu_staging_pooled_bytes;
+static uint64_t btbh_gpu_staging_reserved_bytes;
+/* Since 0.41.0 (btbh_gpu_window_staging_stats): chunks made and dropped since the pool started. */
+static uint64_t btbh_gpu_staging_chunks_made;
+static uint64_t btbh_gpu_staging_chunks_dropped;
 static uint32_t btbh_gpu_staging_open = BTBH_GPU_STAGING_CHUNKS;
 static BTBHGPUStagingChunk btbh_gpu_staging_chunks[BTBH_GPU_STAGING_CHUNKS];
 /* The submissions' fences not yet seen signalled, oldest first; the serials of the last submission and of the last
@@ -1394,19 +1735,58 @@ static void btbh_gpu_staging_drop(uint32_t index) {
     BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
     SDL_ReleaseGPUTransferBuffer(btbh_gpu_staging_device, chunk->transfer);
     btbh_gpu_staging_pooled_bytes -= chunk->size;
+    if (chunk->reserved) {
+        btbh_gpu_staging_reserved_bytes -= chunk->size;
+    }
+    btbh_gpu_staging_chunks_dropped += 1u;
     SDL_zerop(chunk);
     if (btbh_gpu_staging_open == index) {
         btbh_gpu_staging_open = BTBH_GPU_STAGING_CHUNKS;
     }
 }
 
-/* Drops chunks nothing is lent from, largest first, until the pool holds at most `target` bytes. (Lock held.) */
+/* The bytes of the chunks the budget caps: the pool's, the reserved ones left out. (Lock held.) */
+static uint64_t btbh_gpu_staging_unreserved_bytes(void) {
+    return btbh_gpu_staging_pooled_bytes - btbh_gpu_staging_reserved_bytes;
+}
+
+/* The largest reserved chunk's size (0: none). (Lock held.) */
+static uint32_t btbh_gpu_staging_largest_reserved(void) {
+    uint32_t largest = 0u;
+    for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+        if (btbh_gpu_staging_chunks[index].transfer != NULL && btbh_gpu_staging_chunks[index].reserved) {
+            largest = SDL_max(largest, btbh_gpu_staging_chunks[index].size);
+        }
+    }
+    return largest;
+}
+
+/* Whether the pool can take a range of `size` bytes at all: within the budget, or within a reserved chunk. (Lock
+   held.) */
+static bool btbh_gpu_staging_fits(uint32_t size) {
+    return size > 0u && (size <= btbh_gpu_staging_budget || size <= btbh_gpu_staging_largest_reserved());
+}
+
+/* A chunk a failed submit read: nothing is lent from it again (no room after its cursor, never idle); a reserved one
+   leaves the reserve (the next reserve call makes another), so that a trim can drop it. (Lock held.) */
+static void btbh_gpu_staging_distrust(uint32_t index) {
+    BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
+    chunk->cursor = chunk->size;
+    chunk->last_serial = UINT64_MAX;
+    if (chunk->reserved) {
+        chunk->reserved = false;
+        btbh_gpu_staging_reserved_bytes -= chunk->size;
+    }
+}
+
+/* Drops chunks nothing is lent from, largest first, until the chunks the budget caps (the reserved ones left out) hold
+   at most `target` bytes. Reserved chunks stay. (Lock held.) */
 static void btbh_gpu_staging_trim(uint32_t target) {
-    while (btbh_gpu_staging_pooled_bytes > target) {
+    while (btbh_gpu_staging_unreserved_bytes() > target) {
         uint32_t largest = BTBH_GPU_STAGING_CHUNKS;
         for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
             const BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
-            if (chunk->transfer != NULL && chunk->lent == 0u &&
+            if (chunk->transfer != NULL && chunk->lent == 0u && !chunk->reserved &&
                 (largest == BTBH_GPU_STAGING_CHUNKS || chunk->size > btbh_gpu_staging_chunks[largest].size)) {
                 largest = index;
             }
@@ -1458,6 +1838,174 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
     return BTBH_GPU_OK;
 }
 
+static bool btbh_gpu_staging_drop_unlent(void);
+
+/* (Since 0.41.0) The pool's numbers. (Lock held.) */
+static void btbh_gpu_staging_fill_stats(BTBHGPUStagingStats *stats) {
+    SDL_zerop(stats);
+    for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+        const BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
+        if (chunk->transfer == NULL) {
+            continue;
+        }
+        stats->chunks += 1u;
+        stats->largest_chunk_bytes = SDL_max(stats->largest_chunk_bytes, (uint64_t)chunk->size);
+        if (chunk->reserved) {
+            stats->reserved_chunks += 1u;
+            stats->largest_reserved_chunk_bytes =
+                SDL_max(stats->largest_reserved_chunk_bytes, (uint64_t)chunk->size);
+        }
+    }
+    stats->pooled_bytes = btbh_gpu_staging_pooled_bytes;
+    stats->reserved_bytes = btbh_gpu_staging_reserved_bytes;
+    stats->budget_bytes = btbh_gpu_staging_budget;
+    stats->chunks_made = btbh_gpu_staging_chunks_made;
+    stats->chunks_dropped = btbh_gpu_staging_chunks_dropped;
+}
+
+/* (Since 0.41.0) The window's device when it can take a call: claimed, alive. */
+static SDL_GPUDevice *btbh_gpu_staging_window_device(const BTBHGPUWindow *window) {
+    if (window == NULL || !window->claimed || window->device == NULL || window->device->gpu == NULL ||
+        window->device->shutdown) {
+        return NULL;
+    }
+    return window->device->gpu;
+}
+
+BTBHGPUResult btbh_gpu_window_staging_stats(BTBHGPUWindow *window, BTBHGPUStagingStats *stats) {
+    SDL_GPUDevice *device = btbh_gpu_staging_window_device(window);
+    if (device == NULL || stats == NULL) {
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    if (btbh_gpu_staging_device == device) {
+        btbh_gpu_staging_poll();
+        btbh_gpu_staging_fill_stats(stats);
+    } else {
+        /* (Another device has the pool, or none does: this one has nothing pooled.) */
+        SDL_zerop(stats);
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    return BTBH_GPU_OK;
+}
+
+BTBHGPUResult btbh_gpu_window_staging_reserve(
+    BTBHGPUWindow *window,
+    uint64_t bytes,
+    uint64_t largest_upload_bytes,
+    BTBHGPUStagingStats *stats
+) {
+    SDL_GPUDevice *device = btbh_gpu_staging_window_device(window);
+    if (device == NULL) {
+        SDL_SetError("btbh_gpu_window_staging_reserve: a NULL window, a window not claimed, or its device NULL or "
+            "shut down");
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (bytes > BTBH_GPU_STAGING_RESERVE_MAX_BYTES || largest_upload_bytes > BTBH_GPU_STAGING_RESERVE_MAX_BYTES) {
+        SDL_SetError("btbh_gpu_window_staging_reserve: %llu bytes (largest upload %llu) is above "
+            "BTBH_GPU_STAGING_RESERVE_MAX_BYTES (%llu)", (unsigned long long)bytes,
+            (unsigned long long)largest_upload_bytes, (unsigned long long)BTBH_GPU_STAGING_RESERVE_MAX_BYTES);
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    if (btbh_gpu_staging_device != NULL && btbh_gpu_staging_device != device) {
+        /* Another device has the pool. */
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        SDL_SetError("btbh_gpu_window_staging_reserve: another device has the upload staging pool");
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    btbh_gpu_staging_device = device;
+    if (bytes == 0u) {
+        /* The reserve released: its chunks are the pool's like any other, trimmed to the budget. */
+        for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+            btbh_gpu_staging_chunks[index].reserved = false;
+        }
+        btbh_gpu_staging_reserved_bytes = 0u;
+        btbh_gpu_staging_trim(btbh_gpu_staging_budget);
+        if (stats != NULL) {
+            btbh_gpu_staging_fill_stats(stats);
+        }
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        return BTBH_GPU_OK;
+    }
+    /* The chunk size: a power of two of at least 4 MiB that holds the largest upload, doubled until at most
+       BTBH_GPU_STAGING_RESERVE_CALL_CHUNKS of them hold `bytes`. Reserved chunks of at least that size count. */
+    uint64_t chunk_size = BTBH_GPU_STAGING_CHUNK_BYTES;
+    while (chunk_size < largest_upload_bytes ||
+        (bytes + chunk_size - 1u) / chunk_size > BTBH_GPU_STAGING_RESERVE_CALL_CHUNKS) {
+        chunk_size *= 2u;
+    }
+    uint64_t held = 0u;
+    uint32_t reserved_chunks = 0u;
+    for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+        const BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
+        if (chunk->transfer != NULL && chunk->reserved) {
+            reserved_chunks += 1u;
+            held += chunk->size >= chunk_size ? chunk->size : 0u;
+        }
+    }
+    const uint32_t missing = bytes > held ? (uint32_t)((bytes - held + chunk_size - 1u) / chunk_size) : 0u;
+    if (reserved_chunks + missing > BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS ||
+        btbh_gpu_staging_reserved_bytes + (uint64_t)missing * chunk_size > BTBH_GPU_STAGING_RESERVE_MAX_BYTES) {
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        SDL_SetError("btbh_gpu_window_staging_reserve: %u more chunks of %llu bytes would pass the reserve's caps "
+            "(%u chunks, BTBH_GPU_STAGING_RESERVE_MAX_BYTES)", (unsigned)missing, (unsigned long long)chunk_size,
+            (unsigned)BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS);
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    /* Made without the lock (an allocation each, on Vulkan), then placed; BTBH_GPU_LOG_LOADS=2 names them. */
+    BTBHGPUResult result = BTBH_GPU_OK;
+    for (uint32_t made = 0u; made < missing; ++made) {
+        const char *purpose = btbh_gpu_alloc_purpose_swap("staging_reserve");
+        SDL_GPUTransferBuffer *transfer = btbh_gpu_staging_create(device, (uint32_t)chunk_size);
+        (void)btbh_gpu_alloc_purpose_swap(purpose);
+        if (transfer == NULL) {
+            result = BTBH_GPU_DEVICE_FAILURE;
+            break;
+        }
+        SDL_LockSpinlock(&btbh_gpu_staging_lock);
+        uint32_t empty = BTBH_GPU_STAGING_CHUNKS;
+        for (;;) {
+            for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS && empty == BTBH_GPU_STAGING_CHUNKS; ++index) {
+                if (btbh_gpu_staging_chunks[index].transfer == NULL) {
+                    empty = index;
+                }
+            }
+            if (empty != BTBH_GPU_STAGING_CHUNKS) {
+                break;
+            }
+            /* (Every slot taken: a chunk nothing is lent from goes, idle ones first.) */
+            btbh_gpu_staging_poll();
+            if (!btbh_gpu_staging_drop_unlent()) {
+                break;
+            }
+        }
+        if (empty == BTBH_GPU_STAGING_CHUNKS || btbh_gpu_staging_device != device) {
+            SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+            SDL_ReleaseGPUTransferBuffer(device, transfer);
+            SDL_SetError("btbh_gpu_window_staging_reserve: every slot of the upload staging pool is lent");
+            result = BTBH_GPU_DEVICE_FAILURE;
+            break;
+        }
+        BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[empty];
+        SDL_zerop(chunk);
+        chunk->transfer = transfer;
+        chunk->size = (uint32_t)chunk_size;
+        chunk->reserved = true;
+        btbh_gpu_staging_pooled_bytes += chunk_size;
+        btbh_gpu_staging_reserved_bytes += chunk_size;
+        btbh_gpu_staging_chunks_made += 1u;
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    }
+    if (stats != NULL) {
+        SDL_LockSpinlock(&btbh_gpu_staging_lock);
+        btbh_gpu_staging_fill_stats(stats);
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    }
+    return result;
+}
+
 void btbh_gpu_staging_release_device(SDL_GPUDevice *device) {
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
     const bool pooled = device != NULL && btbh_gpu_staging_device == device;
@@ -1483,6 +2031,9 @@ void btbh_gpu_staging_release_device(SDL_GPUDevice *device) {
     btbh_gpu_staging_device = NULL;
     btbh_gpu_staging_budget = 0u;
     btbh_gpu_staging_pooled_bytes = 0u;
+    btbh_gpu_staging_reserved_bytes = 0u;
+    btbh_gpu_staging_chunks_made = 0u;
+    btbh_gpu_staging_chunks_dropped = 0u;
     btbh_gpu_staging_open = BTBH_GPU_STAGING_CHUNKS;
     SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
 }
@@ -1522,7 +2073,7 @@ static bool btbh_gpu_staging_drop_unlent(void) {
     bool pick_idle = false;
     for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
         const BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
-        if (chunk->transfer == NULL || chunk->lent != 0u) {
+        if (chunk->transfer == NULL || chunk->lent != 0u || chunk->reserved) {
             continue;
         }
         const bool idle = btbh_gpu_staging_idle(index);
@@ -1574,6 +2125,11 @@ static SDL_GPUTransferBuffer *btbh_gpu_staging_try_lend(
     }
     /* Else a new chunk in the budget (idle ones too small make room): the default size, or a power of two that holds
        the range. */
+    /* (Since 0.41.0 a range above the budget comes only from a reserved chunk: one the reserve made big enough.) */
+    if (size > btbh_gpu_staging_budget) {
+        *busy = true;
+        return NULL;
+    }
     uint32_t chunk_size = BTBH_GPU_STAGING_CHUNK_BYTES;
     while (chunk_size < size && chunk_size <= UINT32_MAX / 2u) {
         chunk_size *= 2u;
@@ -1581,7 +2137,7 @@ static SDL_GPUTransferBuffer *btbh_gpu_staging_try_lend(
     if (chunk_size > btbh_gpu_staging_budget) {
         chunk_size = size;
     }
-    if (btbh_gpu_staging_pooled_bytes + chunk_size > btbh_gpu_staging_budget) {
+    if (btbh_gpu_staging_unreserved_bytes() + chunk_size > btbh_gpu_staging_budget) {
         btbh_gpu_staging_trim(btbh_gpu_staging_budget - chunk_size);
     }
     uint32_t empty = BTBH_GPU_STAGING_CHUNKS;
@@ -1591,22 +2147,27 @@ static SDL_GPUTransferBuffer *btbh_gpu_staging_try_lend(
                 empty = index;
             }
         }
-        const bool room = btbh_gpu_staging_pooled_bytes + chunk_size <= btbh_gpu_staging_budget;
+        const bool room = btbh_gpu_staging_unreserved_bytes() + chunk_size <= btbh_gpu_staging_budget;
         if ((empty != BTBH_GPU_STAGING_CHUNKS && room) || !make_room || !btbh_gpu_staging_drop_unlent()) {
             break;
         }
     }
-    if (empty == BTBH_GPU_STAGING_CHUNKS || btbh_gpu_staging_pooled_bytes + chunk_size > btbh_gpu_staging_budget) {
+    if (empty == BTBH_GPU_STAGING_CHUNKS ||
+        btbh_gpu_staging_unreserved_bytes() + chunk_size > btbh_gpu_staging_budget) {
         *busy = true;
         return NULL;
     }
+    /* (Since 0.41.0: BTBH_GPU_LOG_LOADS=2 names it, the pool's growth.) */
+    const char *purpose = btbh_gpu_alloc_purpose_swap("staging_pool");
     SDL_GPUTransferBuffer *transfer = btbh_gpu_staging_create(device, chunk_size);
+    (void)btbh_gpu_alloc_purpose_swap(purpose);
     if (transfer != NULL) {
         BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[empty];
         SDL_zerop(chunk);
         chunk->transfer = transfer;
         chunk->size = chunk_size;
         btbh_gpu_staging_pooled_bytes += chunk_size;
+        btbh_gpu_staging_chunks_made += 1u;
         transfer = btbh_gpu_staging_lend(empty, size, offset);
     }
     return transfer;
@@ -1627,7 +2188,7 @@ static SDL_GPUTransferBuffer *btbh_gpu_staging_lend_making_room(
     SDL_GPUTransferBuffer *transfer = NULL;
     *busy = true;
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
-    if (device == btbh_gpu_staging_device && size <= btbh_gpu_staging_budget) {
+    if (device == btbh_gpu_staging_device && btbh_gpu_staging_fits(size)) {
         transfer = btbh_gpu_staging_try_lend(device, size, offset, true, busy);
     }
     SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
@@ -1637,8 +2198,7 @@ static SDL_GPUTransferBuffer *btbh_gpu_staging_lend_making_room(
 SDL_GPUTransferBuffer *btbh_gpu_staging_acquire(SDL_GPUDevice *device, uint32_t size, uint32_t *offset) {
     *offset = 0u;
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
-    if (device == NULL || device != btbh_gpu_staging_device || btbh_gpu_staging_budget == 0u || size == 0u ||
-        size > btbh_gpu_staging_budget) {
+    if (device == NULL || device != btbh_gpu_staging_device || !btbh_gpu_staging_fits(size)) {
         SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
         return btbh_gpu_staging_create(device, size);
     }
@@ -1744,8 +2304,7 @@ bool btbh_gpu_staging_submit_into(
             if (chunk->lent == 0u) {
                 btbh_gpu_staging_drop(chunk_index);
             } else {
-                chunk->cursor = chunk->size;
-                chunk->last_serial = UINT64_MAX;
+                btbh_gpu_staging_distrust(chunk_index);
             }
         }
         SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
@@ -1820,13 +2379,21 @@ static SDL_AtomicInt btbh_gpu_all_submits;
 static bool btbh_gpu_submit_counted_unbatched(SDL_GPUCommandBuffer *command) {
     (void)SDL_AddAtomicInt(&btbh_gpu_unpresented_submits, 1);
     (void)SDL_AddAtomicInt(&btbh_gpu_all_submits, 1);
-    return (SDL_SubmitGPUCommandBuffer)(command);
+    BTBHGPUAllocWatch watch;
+    btbh_gpu_alloc_watch_begin(&watch);
+    const bool submitted = (SDL_SubmitGPUCommandBuffer)(command);
+    btbh_gpu_alloc_submitted(&watch);
+    return submitted;
 }
 
 static SDL_GPUFence *btbh_gpu_submit_counted_and_acquire_fence_unbatched(SDL_GPUCommandBuffer *command) {
     (void)SDL_AddAtomicInt(&btbh_gpu_unpresented_submits, 1);
     (void)SDL_AddAtomicInt(&btbh_gpu_all_submits, 1);
-    return (SDL_SubmitGPUCommandBufferAndAcquireFence)(command);
+    BTBHGPUAllocWatch watch;
+    btbh_gpu_alloc_watch_begin(&watch);
+    SDL_GPUFence *fence = (SDL_SubmitGPUCommandBufferAndAcquireFence)(command);
+    btbh_gpu_alloc_submitted(&watch);
+    return fence;
 }
 
 /* ---- Upload batching (since 0.26.1, btbh_gpu_internal.h) ---- */
@@ -1912,7 +2479,9 @@ static BTBHGPUUploadBatchHold btbh_gpu_upload_batch_hold(
     bool extra_own = false;
     bool extra_pooled = false;
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
-    const uint32_t budget = batch->device == btbh_gpu_staging_device ? btbh_gpu_staging_budget : 0u;
+    /* (Since 0.41.0 the reserved chunks add to the room the budget gives.) */
+    const uint64_t budget = batch->device == btbh_gpu_staging_device
+        ? (uint64_t)btbh_gpu_staging_budget + btbh_gpu_staging_reserved_bytes : 0u;
     for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
         if (batch->chunk_ranges[index] > 0u && btbh_gpu_staging_chunks[index].transfer != NULL) {
             counted[index] = true;
@@ -1938,7 +2507,7 @@ static BTBHGPUUploadBatchHold btbh_gpu_upload_batch_hold(
     /* (An upload with ranges of both kinds, a custom mesh's, counts its bytes in both: never less than it holds.) */
     hold.lent_bytes = batch->pool_bytes + (extra_pooled ? btbh_gpu_upload_round(extra_bytes) : 0u);
     hold.own_bytes = batch->own_bytes + (extra_own ? btbh_gpu_upload_round(extra_bytes) : 0u);
-    hold.pool_cap = SDL_max(budget / 2u, BTBH_GPU_STAGING_ALIGNMENT);
+    hold.pool_cap = SDL_max(budget / 2u, (uint64_t)BTBH_GPU_STAGING_ALIGNMENT);
     hold.own_cap = budget > 0u ? hold.pool_cap : (uint64_t)BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET;
     return hold;
 }
@@ -2015,8 +2584,7 @@ static bool btbh_gpu_staging_submit_batch(
             if (chunk->lent == 0u) {
                 btbh_gpu_staging_drop(index);
             } else {
-                chunk->cursor = chunk->size;
-                chunk->last_serial = UINT64_MAX;
+                btbh_gpu_staging_distrust(index);
             }
         }
         SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
@@ -2405,6 +2973,9 @@ void btbh_gpu_upload_batch_frame_start(SDL_GPUDevice *device) {
     btbh_gpu_upload_print(device, false);
     /* (Since 0.27.0: BTBH_GPU_LOG_LOADS's sums after a load; nothing when none was timed, one atomic read.) */
     btbh_gpu_load_times_report(false);
+    /* (Since 0.41.0, BTBH_GPU_LOG_LOADS=2: SDL's allocations and frees since the last frame's start that no named line
+       or load call counted.) */
+    btbh_gpu_alloc_frame_report(device);
 }
 
 void btbh_gpu_upload_count_own(BTBHGPUUploadKind kind) {

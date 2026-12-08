@@ -135,9 +135,18 @@ static uint32_t btbh_gpu_load_source_decodes;
 /* BTBH_GPU_LOG_LOADS, read once (as BTBH_GPU_LOG_UPLOADS): 0 not read yet, else the level + 1. */
 static SDL_AtomicInt btbh_gpu_load_log_setting;
 
+/* (Since 0.41.0, BTBH_GPU_LOG_LOADS=2) The named allocations' and the frame catch-all's state (below, after the
+   counters). The watches and timed load calls open now, on any thread, that count their own thread's allocations:
+   while one is, the catch-all waits (its sums would miss what that one hasn't added yet). */
+static SDL_AtomicInt btbh_gpu_alloc_open_watches;
+static void btbh_gpu_alloc_attribute(uint64_t allocations, uint64_t allocated_bytes, uint64_t allocate_ns,
+    uint64_t frees, uint64_t freed_bytes);
+
 /* (Since 0.40.0, RFC 0034) What patches/sdl-vk-pipeline-cache.patch publishes (memory counters version 1): SDL adds to
    it under its allocator lock; it is read here without the lock (aligned 64-bit counters that only grow: one load each
-   on the 64-bit targets the renderer builds for; a 32-bit ARM build could read a torn value). */
+   on the 64-bit targets the renderer builds for; a 32-bit ARM build could read a torn value). Since 0.41.0 version 2
+   appends read_thread_counters: the calling thread's own counts (BTBHGPUSDLThreadMemoryCounters), every device's,
+   which only that thread writes. */
 #define BTBH_GPU_SDL_MEMORY_COUNTERS_POINTER "SDL.gpu.device.vulkan.btbh_memory_counters"
 typedef struct BTBHGPUSDLMemoryCounters {
     Uint32 version;
@@ -149,7 +158,32 @@ typedef struct BTBHGPUSDLMemoryCounters {
     Uint64 frees;
     Uint64 freed_bytes;
     Uint64 free_ns;
+    /* Version 2 (since 0.41.0). */
+    void (SDLCALL *read_thread_counters)(void *counters, Uint32 size);
 } BTBHGPUSDLMemoryCounters;
+/* Version 1's size: its fields above read_thread_counters. */
+#define BTBH_GPU_SDL_MEMORY_COUNTERS_V1_SIZE offsetof(BTBHGPUSDLMemoryCounters, read_thread_counters)
+typedef struct BTBHGPUSDLThreadMemoryCounters {
+    Uint32 version;
+    Uint32 size;
+    Uint64 allocations;
+    Uint64 allocated_bytes;
+    Uint64 allocate_ns;
+    Uint64 allocate_failures;
+    Uint64 frees;
+    Uint64 freed_bytes;
+    Uint64 free_ns;
+    Uint64 last_allocation_bytes;
+    Uint64 last_request_bytes;
+    Uint32 last_memory_type_index;
+    Uint32 last_flags;  /* 1 host visible, 2 an image (else a buffer), 4 dedicated */
+    Uint64 binds;
+    Uint64 bound_bytes;
+    Uint64 last_bind_bytes;
+    Uint64 defrag_moves;
+    Uint32 last_bind_flags;  /* as last_flags, and 8: it took a new block */
+    Uint32 reserved;
+} BTBHGPUSDLThreadMemoryCounters;
 /* The counted device's counters and the device (NULL: none). Set and cleared on the device's thread, at its create and
    before its destroy; read by load calls, which run while it lives. */
 static void *btbh_gpu_load_memory_counters;
@@ -161,7 +195,7 @@ void btbh_gpu_load_memory_counters_attach(SDL_GPUDevice *gpu) {
     }
     const BTBHGPUSDLMemoryCounters *counters = (const BTBHGPUSDLMemoryCounters *)SDL_GetPointerProperty(
         SDL_GetGPUDeviceProperties(gpu), BTBH_GPU_SDL_MEMORY_COUNTERS_POINTER, NULL);
-    if (counters == NULL || counters->version < 1u || counters->size < (Uint32)sizeof(BTBHGPUSDLMemoryCounters)) {
+    if (counters == NULL || counters->version < 1u || counters->size < (Uint32)BTBH_GPU_SDL_MEMORY_COUNTERS_V1_SIZE) {
         return;
     }
     SDL_SetAtomicPointer(&btbh_gpu_load_memory_counters_gpu, gpu);
@@ -200,6 +234,355 @@ void btbh_gpu_load_memory_counters_test_exchange(SDL_GPUDevice **gpu, void **cou
     SDL_SetAtomicPointer(&btbh_gpu_load_memory_counters, *counters);
     *gpu = (SDL_GPUDevice *)previous_gpu;
     *counters = previous_counters;
+}
+
+/* `counters`' own (device-wide) counts. */
+static void btbh_gpu_memory_counts_device_of(const volatile BTBHGPUSDLMemoryCounters *counters,
+    BTBHGPUMemoryCounts *counts) {
+    SDL_zerop(counts);
+    counts->allocations = counters->allocations;
+    counts->allocated_bytes = counters->allocated_bytes;
+    counts->allocate_ns = counters->allocate_ns;
+    counts->frees = counters->frees;
+    counts->freed_bytes = counters->freed_bytes;
+}
+
+/* The calling thread's counts through `counters` (version 2); false without them. */
+static bool btbh_gpu_memory_counts_thread_of(const volatile BTBHGPUSDLMemoryCounters *counters,
+    BTBHGPUMemoryCounts *counts) {
+    if (counters == NULL || counters->version < 2u || counters->size < (Uint32)sizeof(BTBHGPUSDLMemoryCounters) ||
+        counters->read_thread_counters == NULL) {
+        return false;
+    }
+    BTBHGPUSDLThreadMemoryCounters thread;
+    SDL_zero(thread);
+    counters->read_thread_counters(&thread, (Uint32)sizeof(thread));
+    SDL_zerop(counts);
+    counts->allocations = thread.allocations;
+    counts->allocated_bytes = thread.allocated_bytes;
+    counts->allocate_ns = thread.allocate_ns;
+    counts->frees = thread.frees;
+    counts->freed_bytes = thread.freed_bytes;
+    if (thread.version >= 1u && thread.size >= (Uint32)sizeof(thread)) {
+        counts->last_allocation_bytes = thread.last_allocation_bytes;
+        counts->last_request_bytes = thread.last_request_bytes;
+        counts->last_memory_type = thread.last_memory_type_index;
+        counts->last_flags = thread.last_flags;
+        counts->binds = thread.binds;
+        counts->bound_bytes = thread.bound_bytes;
+        counts->last_bind_bytes = thread.last_bind_bytes;
+        counts->defrag_moves = thread.defrag_moves;
+        counts->last_bind_flags = thread.last_bind_flags;
+    }
+    return true;
+}
+
+bool btbh_gpu_memory_thread_counts(BTBHGPUMemoryCounts *counts) {
+    return btbh_gpu_memory_counts_thread_of(
+        (const volatile BTBHGPUSDLMemoryCounters *)SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters), counts);
+}
+
+bool btbh_gpu_memory_device_counts(SDL_GPUDevice *gpu, BTBHGPUMemoryCounts *counts) {
+    const volatile BTBHGPUSDLMemoryCounters *counters =
+        (const volatile BTBHGPUSDLMemoryCounters *)SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters);
+    if (counters == NULL || (gpu != NULL && SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters_gpu) != (void *)gpu)) {
+        return false;
+    }
+    btbh_gpu_memory_counts_device_of(counters, counts);
+    return true;
+}
+
+/* ---- Named allocations and the frame's catch-all (since 0.41.0, BTBH_GPU_LOG_LOADS=2; btbh_gpu_internal.h) ---- */
+
+static uint8_t btbh_gpu_load_log_level(void);
+static double btbh_gpu_load_ms(uint64_t ns);
+
+typedef struct BTBHGPUAllocSums {
+    uint64_t allocations;
+    uint64_t allocated_bytes;
+    uint64_t allocate_ns;
+    uint64_t frees;
+    uint64_t freed_bytes;
+} BTBHGPUAllocSums;
+
+/* What the watches and the timed load calls counted (each its own thread's), every thread's, under the lock; and this
+   thread's share, with its allocations count when it last added (the catch-all names the frame thread's last
+   allocation only when it came after). */
+static SDL_SpinLock btbh_gpu_alloc_lock;
+static BTBHGPUAllocSums btbh_gpu_alloc_attributed;
+static BTBH_GPU_LOAD_THREAD_LOCAL BTBHGPUAllocSums btbh_gpu_alloc_attributed_here;
+static BTBH_GPU_LOAD_THREAD_LOCAL uint64_t btbh_gpu_alloc_attributed_at;
+/* The frames presented so far (canvas presents that ended), the lines' frame=. */
+static SDL_AtomicInt btbh_gpu_alloc_frames;
+/* The purpose this thread's watches name (NULL: their site's), and its open watch (watches don't nest). */
+static BTBH_GPU_LOAD_THREAD_LOCAL const char *btbh_gpu_alloc_purpose_of_thread;
+static BTBH_GPU_LOAD_THREAD_LOCAL bool btbh_gpu_alloc_watching;
+/* The catch-all's last report (touched only by the frame thread of the counted device): the device's counts, the
+   sums, the frame thread's counts and share, and the frame. */
+static bool btbh_gpu_alloc_frame_started;
+static BTBHGPUMemoryCounts btbh_gpu_alloc_frame_device;
+static BTBHGPUAllocSums btbh_gpu_alloc_frame_attributed;
+static BTBHGPUMemoryCounts btbh_gpu_alloc_frame_thread;
+static BTBHGPUAllocSums btbh_gpu_alloc_frame_thread_attributed;
+static uint64_t btbh_gpu_alloc_frame_since;
+/* Test-only: the last lines and how many were printed (under btbh_gpu_alloc_lock). */
+static char btbh_gpu_alloc_last_named[1024];
+static char btbh_gpu_alloc_last_frame[1024];
+static uint64_t btbh_gpu_alloc_named_lines;
+static uint64_t btbh_gpu_alloc_frame_lines;
+/* Test-only: the named lines that allocated or bound (a creation, a copy: not a free alone). */
+static uint64_t btbh_gpu_alloc_made_lines;
+
+static void btbh_gpu_alloc_attribute(uint64_t allocations, uint64_t allocated_bytes, uint64_t allocate_ns,
+    uint64_t frees, uint64_t freed_bytes) {
+    if (allocations == 0u && frees == 0u && allocate_ns == 0u) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_alloc_lock);
+    btbh_gpu_alloc_attributed.allocations += allocations;
+    btbh_gpu_alloc_attributed.allocated_bytes += allocated_bytes;
+    btbh_gpu_alloc_attributed.allocate_ns += allocate_ns;
+    btbh_gpu_alloc_attributed.frees += frees;
+    btbh_gpu_alloc_attributed.freed_bytes += freed_bytes;
+    SDL_UnlockSpinlock(&btbh_gpu_alloc_lock);
+    btbh_gpu_alloc_attributed_here.allocations += allocations;
+    btbh_gpu_alloc_attributed_here.allocated_bytes += allocated_bytes;
+    btbh_gpu_alloc_attributed_here.allocate_ns += allocate_ns;
+    btbh_gpu_alloc_attributed_here.frees += frees;
+    btbh_gpu_alloc_attributed_here.freed_bytes += freed_bytes;
+    BTBHGPUMemoryCounts now;
+    if (allocations > 0u && btbh_gpu_memory_thread_counts(&now)) {
+        btbh_gpu_alloc_attributed_at = now.allocations;
+    }
+}
+
+const char *btbh_gpu_alloc_purpose_swap(const char *purpose) {
+    const char *previous = btbh_gpu_alloc_purpose_of_thread;
+    btbh_gpu_alloc_purpose_of_thread = purpose;
+    return previous;
+}
+
+const char *btbh_gpu_alloc_purpose(void) {
+    return btbh_gpu_alloc_purpose_of_thread;
+}
+
+void btbh_gpu_alloc_frame_presented(void) {
+    (void)SDL_AddAtomicInt(&btbh_gpu_alloc_frames, 1);
+}
+
+bool btbh_gpu_alloc_log_on(void) {
+    return btbh_gpu_load_log_level() >= 2u;
+}
+
+void btbh_gpu_alloc_watch_begin(BTBHGPUAllocWatch *watch) {
+    /* (Zeroed: a watch not begun counts nothing, so its end's callers may read its fields.) */
+    SDL_zerop(watch);
+    /* (Level 2 only; inside a timed load call its line counts it; a watch inside a watch is the outer one's.) */
+    if (btbh_gpu_load_log_level() < 2u || btbh_gpu_load_scope_of_thread != NULL || btbh_gpu_alloc_watching) {
+        return;
+    }
+    (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, 1);
+    if (!btbh_gpu_memory_thread_counts(&watch->start)) {
+        (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, -1);
+        return;
+    }
+    watch->active = true;
+    btbh_gpu_alloc_watching = true;
+}
+
+bool btbh_gpu_alloc_watch_end(BTBHGPUAllocWatch *watch) {
+    if (!watch->active) {
+        return false;
+    }
+    watch->active = false;
+    btbh_gpu_alloc_watching = false;
+    BTBHGPUMemoryCounts now;
+    bool moved = false;
+    if (btbh_gpu_memory_thread_counts(&now)) {
+        watch->allocations = now.allocations - watch->start.allocations;
+        watch->allocated_bytes = now.allocated_bytes - watch->start.allocated_bytes;
+        watch->allocate_ns = now.allocate_ns - watch->start.allocate_ns;
+        watch->frees = now.frees - watch->start.frees;
+        watch->freed_bytes = now.freed_bytes - watch->start.freed_bytes;
+        watch->binds = now.binds - watch->start.binds;
+        watch->bound_bytes = now.bound_bytes - watch->start.bound_bytes;
+        watch->defrag_moves = now.defrag_moves - watch->start.defrag_moves;
+        watch->last = now;
+        moved = watch->allocations > 0u || watch->frees > 0u;
+        btbh_gpu_alloc_attribute(watch->allocations, watch->allocated_bytes, watch->allocate_ns, watch->frees,
+            watch->freed_bytes);
+    }
+    (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, -1);
+    return moved;
+}
+
+/* A line on stdout in one write, kept in `last` (capacity 1024) for the tests. */
+static void btbh_gpu_alloc_print(char *last, uint64_t *lines, SDL_PRINTF_FORMAT_STRING const char *format, ...)
+    SDL_PRINTF_VARARG_FUNC(3);
+static void btbh_gpu_alloc_print(char *last, uint64_t *lines, const char *format, ...) {
+    char line[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    const int length = vsnprintf(line, sizeof(line), format, arguments);
+    va_end(arguments);
+    if (length < 0) {
+        return;
+    }
+    if ((size_t)length >= sizeof(line)) {
+        line[sizeof(line) - 2u] = '\n';
+    }
+    (void)fputs(line, stdout);
+    (void)fflush(stdout);
+    SDL_LockSpinlock(&btbh_gpu_alloc_lock);
+    (void)snprintf(last, 1024u, "%s", line);
+    *lines += 1u;
+    SDL_UnlockSpinlock(&btbh_gpu_alloc_lock);
+}
+
+/* The size class SDL places a request in (its allocator): a transfer buffer's own block (dedicated), a 16 MiB block
+   for 2 MiB or less, else a block of its size rounded up to a multiple of 64 MiB. */
+static const char *btbh_gpu_alloc_size_class_of(uint64_t bytes, uint32_t flags) {
+    if ((flags & 4u) != 0u) {
+        return "dedicated";
+    }
+    return bytes <= 2u * 1024u * 1024u ? "small" : "large";
+}
+
+static const char *btbh_gpu_alloc_size_class(const BTBHGPUMemoryCounts *counts) {
+    return btbh_gpu_alloc_size_class_of(counts->last_request_bytes, counts->last_flags);
+}
+
+void btbh_gpu_alloc_watch_print(const BTBHGPUAllocWatch *watch, const char *origin, const char *purpose,
+    const char *what, const char *function) {
+    const BTBHGPUMemoryCounts *last = &watch->last;
+    const char *site = function != NULL ? function : "-";
+    if (strncmp(site, "btbh_gpu_", 9u) == 0) {
+        site += 9;
+    }
+    /* The request: the last allocation's resource, else (a binding with room in a block: a cycled copy here, which a
+       fuller heap allocates for) the last binding's. */
+    const bool allocated = watch->allocations > 0u;
+    const bool bound = !allocated && watch->binds > 0u;
+    if (allocated || watch->binds > 0u) {
+        SDL_LockSpinlock(&btbh_gpu_alloc_lock);
+        btbh_gpu_alloc_made_lines += 1u;
+        SDL_UnlockSpinlock(&btbh_gpu_alloc_lock);
+    }
+    const uint64_t request = allocated ? last->last_request_bytes : (bound ? last->last_bind_bytes : 0u);
+    const uint32_t flags = allocated ? last->last_flags : (bound ? last->last_bind_flags : 0u);
+    btbh_gpu_alloc_print(btbh_gpu_alloc_last_named, &btbh_gpu_alloc_named_lines,
+        "BTBH_GPU_ALLOC frame=%d origin=%s purpose=%s site=%s allocs=%llu alloc_mib=%.1f alloc_ms=%.2f frees=%llu "
+        "freed_mib=%.1f binds=%llu bound_mib=%.3f defrag_moves=%llu block_mib=%.1f type=%u host_visible=%u "
+        "request_mib=%.3f request=%s size_class=%s what=%s\n",
+        SDL_GetAtomicInt(&btbh_gpu_alloc_frames), origin != NULL ? origin : "renderer",
+        purpose != NULL ? purpose : "-", site, (unsigned long long)watch->allocations,
+        (double)watch->allocated_bytes / 1048576.0, btbh_gpu_load_ms(watch->allocate_ns),
+        (unsigned long long)watch->frees, (double)watch->freed_bytes / 1048576.0,
+        (unsigned long long)watch->binds, (double)watch->bound_bytes / 1048576.0,
+        (unsigned long long)watch->defrag_moves,
+        allocated ? (double)last->last_allocation_bytes / 1048576.0 : 0.0,
+        allocated ? (unsigned)last->last_memory_type : 0u,
+        (allocated || bound) ? (unsigned)(flags & 1u) : 0u,
+        (double)request / 1048576.0,
+        (allocated || bound) ? ((flags & 2u) != 0u ? "image" : "buffer") : "-",
+        (allocated || bound) ? btbh_gpu_alloc_size_class_of(request, flags) : "-",
+        what != NULL && what[0] != '\0' ? what : "-");
+}
+
+void btbh_gpu_alloc_frame_report(SDL_GPUDevice *gpu) {
+    if (btbh_gpu_load_log_level() < 2u || gpu == NULL ||
+        SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters_gpu) != (void *)gpu) {
+        return;
+    }
+    /* (Another thread's watch or load call is open: its allocation may be in the device's counts and not yet in the
+       sums, so the report waits for a frame's start with none open.) */
+    if (SDL_GetAtomicInt(&btbh_gpu_alloc_open_watches) != 0) {
+        return;
+    }
+    BTBHGPUMemoryCounts device;
+    BTBHGPUMemoryCounts thread;
+    if (!btbh_gpu_memory_device_counts(gpu, &device) || !btbh_gpu_memory_thread_counts(&thread)) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_alloc_lock);
+    const BTBHGPUAllocSums attributed = btbh_gpu_alloc_attributed;
+    SDL_UnlockSpinlock(&btbh_gpu_alloc_lock);
+    const BTBHGPUAllocSums here = btbh_gpu_alloc_attributed_here;
+    if (SDL_GetAtomicInt(&btbh_gpu_alloc_open_watches) != 0) {
+        return;
+    }
+    const uint64_t frame = (uint64_t)SDL_GetAtomicInt(&btbh_gpu_alloc_frames);
+    if (btbh_gpu_alloc_frame_started) {
+        const BTBHGPUMemoryCounts *d0 = &btbh_gpu_alloc_frame_device;
+        const BTBHGPUAllocSums *a0 = &btbh_gpu_alloc_frame_attributed;
+        const BTBHGPUMemoryCounts *t0 = &btbh_gpu_alloc_frame_thread;
+        const BTBHGPUAllocSums *h0 = &btbh_gpu_alloc_frame_thread_attributed;
+#define BTBH_GPU_ALLOC_REST(now, before, attributed_now, attributed_before, field) \
+    ((now).field - (before).field > (attributed_now).field - (attributed_before).field \
+        ? ((now).field - (before).field) - ((attributed_now).field - (attributed_before).field) : 0u)
+        const uint64_t allocations = BTBH_GPU_ALLOC_REST(device, *d0, attributed, *a0, allocations);
+        const uint64_t allocated_bytes = BTBH_GPU_ALLOC_REST(device, *d0, attributed, *a0, allocated_bytes);
+        const uint64_t allocate_ns = BTBH_GPU_ALLOC_REST(device, *d0, attributed, *a0, allocate_ns);
+        const uint64_t frees = BTBH_GPU_ALLOC_REST(device, *d0, attributed, *a0, frees);
+        const uint64_t freed_bytes = BTBH_GPU_ALLOC_REST(device, *d0, attributed, *a0, freed_bytes);
+        const uint64_t own = BTBH_GPU_ALLOC_REST(thread, *t0, here, *h0, allocations);
+        const uint64_t own_bytes = BTBH_GPU_ALLOC_REST(thread, *t0, here, *h0, allocated_bytes);
+#undef BTBH_GPU_ALLOC_REST
+        if (allocations > 0u || frees > 0u) {
+            /* (The frame thread's last allocation, when it was none of its watches' or calls'.) */
+            const bool last_own = own > 0u && thread.allocations > btbh_gpu_alloc_attributed_at;
+            char last_block[32];
+            char last_request[48];
+            (void)snprintf(last_block, sizeof(last_block), "-");
+            (void)snprintf(last_request, sizeof(last_request), "-");
+            if (last_own) {
+                (void)snprintf(last_block, sizeof(last_block), "%.1f,type=%u", (double)thread.last_allocation_bytes /
+                    1048576.0, (unsigned)thread.last_memory_type);
+                (void)snprintf(last_request, sizeof(last_request), "%.3f,%s,%s",
+                    (double)thread.last_request_bytes / 1048576.0,
+                    (thread.last_flags & 2u) != 0u ? "image" : "buffer", btbh_gpu_alloc_size_class(&thread));
+            }
+            btbh_gpu_alloc_print(btbh_gpu_alloc_last_frame, &btbh_gpu_alloc_frame_lines,
+                "BTBH_GPU_ALLOC_FRAME frame=%llu since_frame=%llu allocs=%llu alloc_mib=%.1f alloc_ms=%.2f "
+                "frees=%llu freed_mib=%.1f this_thread_allocs=%llu this_thread_alloc_mib=%.1f last_block_mib=%s "
+                "last_request_mib=%s\n",
+                (unsigned long long)frame, (unsigned long long)btbh_gpu_alloc_frame_since,
+                (unsigned long long)allocations, (double)allocated_bytes / 1048576.0, btbh_gpu_load_ms(allocate_ns),
+                (unsigned long long)frees, (double)freed_bytes / 1048576.0, (unsigned long long)own,
+                (double)own_bytes / 1048576.0, last_block, last_request);
+        }
+    }
+    btbh_gpu_alloc_frame_started = true;
+    btbh_gpu_alloc_frame_device = device;
+    btbh_gpu_alloc_frame_attributed = attributed;
+    btbh_gpu_alloc_frame_thread = thread;
+    btbh_gpu_alloc_frame_thread_attributed = here;
+    btbh_gpu_alloc_frame_since = frame;
+}
+
+uint64_t btbh_gpu_alloc_test_made_lines(void) {
+    SDL_LockSpinlock(&btbh_gpu_alloc_lock);
+    const uint64_t lines = btbh_gpu_alloc_made_lines;
+    SDL_UnlockSpinlock(&btbh_gpu_alloc_lock);
+    return lines;
+}
+
+void btbh_gpu_alloc_test_lines(char *named, char *frame, size_t capacity, uint64_t *named_lines,
+    uint64_t *frame_lines) {
+    SDL_LockSpinlock(&btbh_gpu_alloc_lock);
+    if (named != NULL && capacity > 0u) {
+        (void)snprintf(named, capacity, "%s", btbh_gpu_alloc_last_named);
+    }
+    if (frame != NULL && capacity > 0u) {
+        (void)snprintf(frame, capacity, "%s", btbh_gpu_alloc_last_frame);
+    }
+    if (named_lines != NULL) {
+        *named_lines = btbh_gpu_alloc_named_lines;
+    }
+    if (frame_lines != NULL) {
+        *frame_lines = btbh_gpu_alloc_frame_lines;
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_alloc_lock);
 }
 
 /* A switch's value with its leading spaces and tabs and its trailing spaces, tabs, CRs and LFs dropped (a host's
@@ -371,16 +754,28 @@ void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, co
     scope->level = level;
     scope->timed = true;
     scope->renderer_origin = btbh_gpu_load_renderer_depth > 0u;
-    /* (Since 0.40.0: SDL's memory counters at the start; a prepare makes no GPU resource and may outlive a device.) */
+    /* (Since 0.40.0: SDL's memory counters at the start; a prepare makes no GPU resource and may outlive a device.
+       Since 0.41.0 the calling thread's own, where SDL's patch has them (version 2), else the device's.) */
     const volatile BTBHGPUSDLMemoryCounters *counters = call != BTBH_GPU_LOAD_CALL_MODEL_PREPARE
         ? (const volatile BTBHGPUSDLMemoryCounters *)SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters)
         : NULL;
     if (counters != NULL) {
+        BTBHGPUMemoryCounts counts;
         scope->alloc_known = true;
-        scope->allocs_start = counters->allocations;
-        scope->alloc_bytes_start = counters->allocated_bytes;
-        scope->alloc_ns_start = counters->allocate_ns;
-        scope->frees_start = counters->frees;
+        scope->alloc_thread = btbh_gpu_memory_counts_thread_of(counters, &counts);
+        if (!scope->alloc_thread) {
+            btbh_gpu_memory_counts_device_of(counters, &counts);
+        }
+        scope->allocs_start = counts.allocations;
+        scope->alloc_bytes_start = counts.allocated_bytes;
+        scope->alloc_ns_start = counts.allocate_ns;
+        scope->frees_start = counts.frees;
+        scope->freed_bytes_start = counts.freed_bytes;
+        /* (Since 0.41.0, level 2: open while it may count an allocation, for the frame's catch-all line.) */
+        scope->alloc_open = level >= 2u && scope->alloc_thread;
+        if (scope->alloc_open) {
+            (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, 1);
+        }
     }
     scope->started = SDL_GetTicksNS();
 }
@@ -419,7 +814,7 @@ static const char *btbh_gpu_load_alloc_text(char *out, size_t capacity, bool kno
 }
 
 static const char *const btbh_gpu_load_call_names[BTBH_GPU_LOAD_CALL_COUNT] = { "model", "animations", "texture",
-    "model_prepare", "model_create" };
+    "model_prepare", "model_create", "font" };
 
 /* (Since 0.40.0's review) The last line a call printed at level 2, cut to its size, for the smoke
    (btbh_gpu_load_test_last_line). Under btbh_gpu_load_lock. */
@@ -474,14 +869,34 @@ void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
     if (scope->alloc_known) {
         const volatile BTBHGPUSDLMemoryCounters *counters =
             (const volatile BTBHGPUSDLMemoryCounters *)SDL_GetAtomicPointer(&btbh_gpu_load_memory_counters);
+        BTBHGPUMemoryCounts counts;
+        SDL_zero(counts);
+        bool read = false;
         if (counters != NULL) {
-            scope->allocs = counters->allocations - scope->allocs_start;
-            scope->alloc_bytes = counters->allocated_bytes - scope->alloc_bytes_start;
-            scope->alloc_ns = counters->allocate_ns - scope->alloc_ns_start;
-            scope->frees = counters->frees - scope->frees_start;
+            if (scope->alloc_thread) {
+                read = btbh_gpu_memory_counts_thread_of(counters, &counts);
+            } else {
+                btbh_gpu_memory_counts_device_of(counters, &counts);
+                read = true;
+            }
+        }
+        if (read) {
+            scope->allocs = counts.allocations - scope->allocs_start;
+            scope->alloc_bytes = counts.allocated_bytes - scope->alloc_bytes_start;
+            scope->alloc_ns = counts.allocate_ns - scope->alloc_ns_start;
+            scope->frees = counts.frees - scope->frees_start;
+            scope->freed_bytes = counts.freed_bytes - scope->freed_bytes_start;
+            if (scope->alloc_open) {
+                btbh_gpu_alloc_attribute(scope->allocs, scope->alloc_bytes, scope->alloc_ns, scope->frees,
+                    scope->freed_bytes);
+            }
         } else {
             scope->alloc_known = false;  /* (its device went during the call) */
         }
+    }
+    if (scope->alloc_open) {
+        scope->alloc_open = false;
+        (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, -1);
     }
     if (!scope->line_only) {
         SDL_LockSpinlock(&btbh_gpu_load_lock);
@@ -509,7 +924,8 @@ void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
         "convert=%.2f create=%.2f upload=%.2f mips=%.2f geometry_decode=%.2f geometry_upload=%.2f animations=%.2f "
         "batch_submits=%.2f decode_queue=%.2f decode_wait=%.2f decode_stop=%.2f worker_read=%.2f worker_decode=%.2f "
         "jobs=%u share_hits=%u share_misses=%u unshared=%u embedded=%u texture=%.2f sampler=%.2f staging=%.2f "
-        "record=%.2f update=%u blocks_opened=%llu allocs=%s alloc_mib=%s alloc_ms=%s frees=%s origin=%s\n",
+        "record=%.2f update=%u blocks_opened=%llu allocs=%s alloc_mib=%s alloc_ms=%s frees=%s alloc_counts=%s "
+        "origin=%s\n",
         scope->line_only ? "texture_stream" : btbh_gpu_load_call_names[scope->call],
         succeeded ? "ok" : "failed",
         scope->path != NULL ? scope->path : "-",
@@ -560,6 +976,7 @@ void btbh_gpu_load_scope_end(BTBHGPULoadScope *scope, bool succeeded) {
         btbh_gpu_load_alloc_text(alloc_ms_text, sizeof(alloc_ms_text), scope->alloc_known, "%.2f",
             btbh_gpu_load_ms(scope->alloc_ns)),
         btbh_gpu_load_alloc_text(frees_text, sizeof(frees_text), scope->alloc_known, "%.0f", (double)scope->frees),
+        !scope->alloc_known ? "n/a" : (scope->alloc_thread ? "thread" : "device"),
         scope->renderer_origin ? "renderer" : "host"
     );
 }
@@ -722,7 +1139,8 @@ void btbh_gpu_load_times_report(bool shutdown) {
     }
     SDL_UnlockSpinlock(&btbh_gpu_load_lock);
     const uint32_t device_calls = sums.calls[BTBH_GPU_LOAD_CALL_MODEL] + sums.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS] +
-        sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE];
+        sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE] +
+        sums.calls[BTBH_GPU_LOAD_CALL_FONT];
     if (device_calls > 0u) {
         btbh_gpu_load_times_print(&sums, shutdown, distinct, decodes, repeated, repeats);
     }
@@ -752,9 +1170,11 @@ static void btbh_gpu_load_times_print(const BTBHGPULoadSums *sums_in, bool shutd
         "took %.1f ms on their calling thread\n",
         shutdown ? "at the device's shutdown" : "at a frame's start",
         (unsigned)(sums.calls[BTBH_GPU_LOAD_CALL_MODEL] + sums.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS] +
-            sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE]),
+            sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE] +
+            sums.calls[BTBH_GPU_LOAD_CALL_FONT]),
         (unsigned)(sums.calls[BTBH_GPU_LOAD_CALL_MODEL] + sums.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE]),
-        (unsigned)sums.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS], (unsigned)sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE],
+        (unsigned)sums.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS],
+        (unsigned)(sums.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + sums.calls[BTBH_GPU_LOAD_CALL_FONT]),
         (unsigned)sums.failed, btbh_gpu_load_ms(sums.wall_ns));
     (void)fprintf(out, "BTBH_GPU_LOAD_TIMES   read model files (glb, gltf, buffers): %.1f ms, %llu files, %.1f MB\n",
         btbh_gpu_load_ms(ns[BTBH_GPU_LOAD_STEP_READ_MODEL]), (unsigned long long)s->count[BTBH_GPU_LOAD_STEP_READ_MODEL],
@@ -848,7 +1268,8 @@ void btbh_gpu_load_times_totals(BTBHGPULoadScope *totals, uint32_t *calls, uint3
     }
     if (calls != NULL) {
         *calls = btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_MODEL] + btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_ANIMATIONS] +
-            btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_TEXTURE] + btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE];
+            btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_TEXTURE] +
+            btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_MODEL_CREATE] + btbh_gpu_load_all.calls[BTBH_GPU_LOAD_CALL_FONT];
     }
     uint32_t repeated = 0u;
     for (uint32_t index = 0u; index < btbh_gpu_load_source_count; ++index) {

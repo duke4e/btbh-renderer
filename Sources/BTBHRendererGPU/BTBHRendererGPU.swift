@@ -655,6 +655,37 @@ struct GPUGeometryStats: Equatable, Sendable {
     }
 }
 
+/// The upload staging pool (since 0.41.0: `BTBHGPUStagingStats`): the transfer buffers uploads take ranges of, and the
+/// chunks `GPUWindowProbe.reserveStaging(bytes:largestUploadBytes:)` made and keeps. `GPUWindowProbe.stagingStats()`
+/// gives it.
+struct GPUStagingStats: Equatable, Sendable {
+    /// Pooled transfer buffers, the reserved ones included (at most 16).
+    var chunks: Int
+    var reservedChunks: Int
+    var pooledBytes: UInt64
+    var reservedBytes: UInt64
+    var largestChunkBytes: UInt64
+    /// The largest upload the pool takes beyond the budget.
+    var largestReservedChunkBytes: UInt64
+    /// The device's upload staging budget: it caps the chunks that aren't reserved.
+    var budgetBytes: UInt64
+    /// Since the pool started: its growth (an allocation each on Vulkan).
+    var chunksMade: UInt64
+    var chunksDropped: UInt64
+
+    init(_ stats: BTBHGPUStagingStats) {
+        chunks = Int(stats.chunks)
+        reservedChunks = Int(stats.reserved_chunks)
+        pooledBytes = stats.pooled_bytes
+        reservedBytes = stats.reserved_bytes
+        largestChunkBytes = stats.largest_chunk_bytes
+        largestReservedChunkBytes = stats.largest_reserved_chunk_bytes
+        budgetBytes = stats.budget_bytes
+        chunksMade = stats.chunks_made
+        chunksDropped = stats.chunks_dropped
+    }
+}
+
 enum GPUInstanceBufferProbeError: Error, Equatable {
     case operationFailed(message: String)
 }
@@ -2472,6 +2503,57 @@ public final class GPUWindowProbe {
             )
         }
         return GPUGeometryStats(stats)
+    }
+
+    /// The window's device's upload staging pool now (since 0.41.0: `btbh_gpu_window_staging_stats`). Read it before
+    /// and after a load: `chunksMade` moving means the pool grew.
+    func stagingStats() throws -> GPUStagingStats {
+        guard let window, !isShutdown else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "stagingStats",
+                stage: -1,
+                message: "GPU window probe is shut down"
+            )
+        }
+        var stats = BTBHGPUStagingStats()
+        let result = btbh_gpu_window_staging_stats(window, &stats)
+        guard result == BTBH_GPU_OK else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "stagingStats",
+                stage: Int32(result.rawValue),
+                message: "Staging stats failed"
+            )
+        }
+        return GPUStagingStats(stats)
+    }
+
+    /// Makes the upload staging pool's chunks now and keeps them (since 0.41.0: `btbh_gpu_window_staging_reserve`), so
+    /// the uploads of the frames after a load screen take ranges of chunks made at load: chunks of one size (a power of
+    /// two of at least 4 MiB that holds `largestUploadBytes`, doubled until at most 4 hold `bytes`) until the reserved
+    /// chunks of at least that size hold `bytes`. The same call again makes nothing; 0 releases the reserve (its chunks
+    /// are trimmed to the budget). Returns the pool afterwards. Throws for a shut-down probe, a size above 512 MiB
+    /// (`BTBH_GPU_STAGING_RESERVE_MAX_BYTES`) or chunks past the caps (8 reserved chunks, 512 MiB: nothing made), or
+    /// when a chunk can't be made (the chunks made before it stay reserved).
+    func reserveStaging(bytes: UInt64, largestUploadBytes: UInt64) throws -> GPUStagingStats {
+        guard let window, !isShutdown else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "reserveStaging",
+                stage: -1,
+                message: "GPU window probe is shut down"
+            )
+        }
+        var stats = BTBHGPUStagingStats()
+        let result = btbh_gpu_window_staging_reserve(window, bytes, largestUploadBytes, &stats)
+        guard result == BTBH_GPU_OK else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "reserveStaging",
+                stage: Int32(result.rawValue),
+                message: result == BTBH_GPU_DEVICE_FAILURE
+                    ? "A staging chunk could not be made"
+                    : "Staging reserve refused"
+            )
+        }
+        return GPUStagingStats(stats)
     }
 
     /// (`loadModel`'s and `createModel`'s) A model just made, with its report: its meshes' material slots, positions

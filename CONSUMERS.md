@@ -465,6 +465,21 @@ models to give memory back makes that call. On v2's Xiaomi the picker walk's wor
 non-square texture's mips are the renderer's blits now: SDL's GenerateMipmaps changed their first levels in each process
 on the Adreno 650 (v2's roof-gear icon and fire cards); the same bytes on this PC.
 
+Coming in 0.41.0 (`feature/0.41.0-load-reserves`, from `master` at v0.40.0, not released; no shader changes, the 164
+byte for byte): the load-screen reserves, for v2's first frames after a load, which still allocate GPU memory cold on
+its Xiaomi (frame 0 two font atlases, frame 1 a 64 MiB block, frames 2-3 a 32 MiB transfer buffer each). Frames 1-3's
+allocations are SDL's copies of the scene's per-frame resources (the depth target, the shadow maps, the upload transfer
+buffer, the instance and bone buffers), made because each frame writes them with cycle while the one before still
+runs: `btbh_gpu_window_scene_prewarm_frame_copies` makes them on the load screen, after the prewarm
+(`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`). `btbh_gpu_window_staging_reserve` makes the upload staging pool's chunks
+at load and keeps them outside the budget, `btbh_gpu_window_staging_stats` says when the pool grew
+(`BTBH_GPU_HAS_STAGING_RESERVE`). `BTBH_GPU_LOG_LOADS=2` names every allocation outside a load call (`BTBH_GPU_ALLOC`
+lines: whose, what for, SDL's size class) and the rest at each frame's start (`BTBH_GPU_ALLOC_FRAME`); with the carried
+SDL patch's memory counters version 2 a load call counts its own thread's allocations (`alloc_counts=thread`); a font
+load is a `call=font` line with its path. The Swift layer's `GPUStagingStats`, `stagingStats()` and
+`reserveStaging(bytes:largestUploadBytes:)`. A host that calls none of them draws and uploads as 0.40.0. CHIMERA,
+Tyrian3D and v1 change nothing (their font loads print `call=font` lines where the log is on).
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

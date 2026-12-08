@@ -246,7 +246,7 @@ static bool btbh_gpu_font_pack(
     return true;
 }
 
-BTBHGPUFont *btbh_gpu_window_font_load(
+static BTBHGPUFont *btbh_gpu_window_font_load_body(
     BTBHGPUWindow *window,
     const char *path,
     uint32_t base_size,
@@ -986,7 +986,7 @@ static const char *btbh_gpu_font_ex_bake(
     return NULL;
 }
 
-BTBHGPUFont *btbh_gpu_window_font_load_ex(
+static BTBHGPUFont *btbh_gpu_window_font_load_ex_body(
     BTBHGPUWindow *window,
     const char *path,
     const BTBHGPUFontDesc *desc,
@@ -1311,4 +1311,39 @@ void btbh_gpu_window_release_fonts(BTBHGPUWindow *window) {
         font->next = NULL;
         font = next;
     }
+}
+
+/* (Since 0.41.0) Each font load is a load call of its own (BTBH_GPU_LOG_LOADS: call=font with the font's path, counted
+   with the textures in the summary lines); its atlas's texture counts inside it (until 0.40.0 the atlas's own line said
+   call=texture origin=renderer path=-). */
+BTBHGPUFont *btbh_gpu_window_font_load(
+    BTBHGPUWindow *window,
+    const char *path,
+    uint32_t base_size,
+    const uint32_t *glyphs,
+    uint32_t glyph_count,
+    BTBHGPUFontReport *report
+) {
+    BTBHGPULoadScope load_scope;
+    btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_FONT, path);
+    btbh_gpu_load_scope_window(&load_scope, window);
+    BTBHGPUFont *font = btbh_gpu_window_font_load_body(window, path, base_size, glyphs, glyph_count, report);
+    btbh_gpu_load_scope_end(&load_scope, font != NULL);
+    return font;
+}
+
+BTBHGPUFont *btbh_gpu_window_font_load_ex(
+    BTBHGPUWindow *window,
+    const char *path,
+    const BTBHGPUFontDesc *desc,
+    const uint32_t *glyphs,
+    uint32_t glyph_count,
+    BTBHGPUFontReport *report
+) {
+    BTBHGPULoadScope load_scope;
+    btbh_gpu_load_scope_begin(&load_scope, BTBH_GPU_LOAD_CALL_FONT, path);
+    btbh_gpu_load_scope_window(&load_scope, window);
+    BTBHGPUFont *font = btbh_gpu_window_font_load_ex_body(window, path, desc, glyphs, glyph_count, report);
+    btbh_gpu_load_scope_end(&load_scope, font != NULL);
+    return font;
 }
