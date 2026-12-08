@@ -628,6 +628,25 @@ It costs two clock reads per allocation or free, which are rare, and nothing els
 reaches Android through `tools/build-android.sh`'s stamp (the patch's hash), and a desktop build with
 `-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`. Metal, D3D12 and an unpatched SDL print `n/a`.
 
+### Phase 1 as built (0.40.0, `feature/0.40.0-upload-hitches`)
+
+As settled above, with these differences and findings (the CHANGELOG's 0.40.0 section has the rest):
+- **A plain update isn't a load call.** `btbh_gpu_texture_update_rgba8` (and `_ex` without the flag) prints a
+  `call=texture_stream` line at `BTBH_GPU_LOG_LOADS=2` only and isn't summed. v2 streams its fog every 0.1 s, its
+  minimap every 0.5 s and its grading LUT; as load calls they would print the sums at nearly every frame start, and
+  their lines would look like the picker's refills. A batched update is a load call (`call=texture`, `update=1`).
+- **The array creates are logged too** (`btbh_gpu_window_texture_array_create_rgba8_ex`), with the same steps.
+- **The emptied blocks stay.** With the default floor a window keeps one emptied block per arena after its last
+  range goes, where 0.39.0 released a block's buffer with its last range; `reserve(0, 0)` releases them. The runs
+  smoke's shared-mesh check now holds this.
+- **Point 3 is tested both ways:** `btbh_gpu_geometry_reuse_smoke`'s retire check passes, and with the rule removed
+  by hand (a range freed at once though a frame is pending) it fails: the mesh made meanwhile takes the range, and the
+  pending frame's picture differs from the destroyed mesh's.
+- **`blocks_opened=` and `allocs=` are separate signals.** With the patched SDL on this PC, the smoke's 4096 × 4160
+  texture (65 MiB) logs `allocs=2 alloc_mib=193.0` (its image and its staging), and a `model_create` that opened two
+  arena blocks logs `allocs=0`: SDL placed them in device memory it already held. A spike's line on the phone needs
+  both fields read.
+
 ## Recommendation: phases
 
 ### Phase 1 (0.40.0)
