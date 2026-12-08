@@ -60,7 +60,9 @@
     kept; cheaper lamp and point-light bodies with their constants in a table of the twins' own. On Qualcomm's ISA
     (Q2) every twin is at 17-20 full registers and 6 waves (`_lean_lamps` 22 → 19, 4 → 6 waves), the lamp body 94-98
     instructions with 3 transcendentals (113 with 7 before), the point body 28 with 1 (32 with 3). The picture: by
-    day the plain file's bytes, at night within phase 3's contract. The phone's timings are next.
+    day the plain file's bytes in this PC's smokes, but 7 and 4 px off at 1 level in v2's held-day captures with
+    `WHEN_LIT=0` ("Known (0.39.0)"; the default draws the plain file on an unlit frame, so the day picture is
+    unchanged); at night within phase 3's contract. The phone's timings are next.
 - **The cost:**
   - **At a wet night** (Medium, 12 lamps), the twins add 17.4 ms to the frame (49.5 to 66.9 ms), all of it in the
     opaque pass.
@@ -741,9 +743,10 @@ a lean file reports Q4's columns for it.
 **Picture contract:**
 - **2a:** exact on the desktop (0 px against 0.36.0's twins) but on an unlit batch with a negative normal scale under a
   point light (the relief, dropped). On the phone within 1 level: the driver may fuse multiply-adds differently.
-  (As built in 0.39.0: the relief is kept, and the reorder alone is exact, the twins with `BTBH_LEAN_LIGHTS_EARLY=1`
-  the bytes of the same bodies at 0, night and day, by the review's check. Shipped with phase 3, the twins are held
-  to phase 3's contract.)
+  (As built in 0.39.0: the relief is kept, and the reorder alone is exact in this PC's checks, the twins with
+  `BTBH_LEAN_LIGHTS_EARLY=1` the bytes of the same bodies at 0, night and day, by the review's check. v2's held-day
+  captures show 7 and 4 px at 1 level against the plain file ("Known (0.39.0)"). Shipped with phase 3, the twins are
+  held to phase 3's contract.)
 - **2b:** the colour 0 px against the five-output file, in every lean set, on the desktop.
 - **2c:** against 0.36.0's twins, no pixel more than 2 levels off at 99.5 % of the pixels (8-bit, R5's measure).
   R5's share against the full tier no worse than 25.4 % + 0.5.
@@ -838,7 +841,8 @@ v2 turned the lamps off on all its phone lines again. High's wet night is the nu
   - **After the taps:** the sun's sum times its visibility times the cloud light, then the full shader's adds in its
     order: the sun, the fill, the occluder's dimming, the spot, the lamps, the point lights' easing.
   - So the spot's and the sun's taps hold four sums (12 components) where 0.38.0 held the lamp loop's and the sun's
-    inputs. With no lamp and no point light the twin draws the plain file's bytes (the smoke's day frames).
+    inputs. With no lamp and no point light the twin draws the plain file's bytes in this PC's smokes (their day
+    frames), but not quite in v2's held-day captures with `WHEN_LIT=0`: 7 and 4 px at 1 level ("Known (0.39.0)").
 - **Why not A15** (the inputs computed after the PCF):
   - DXC shares the lamp loop's prologue with the sun's BRDF: Schlick of N·V, alpha, f90 - F0, 1 - metalness, N·V.
     So while the sun's BRDF stays after the taps, those terms stay live through them whatever the source order.
@@ -947,8 +951,9 @@ driver 621.14). They show the direction; Qualcomm's register allocator decides t
 - **The new checks catch what they're for** (mutations run by hand, then reverted):
   - the table dropping the dark lights before capping fails N1's frame (5,695 texels);
   - the point lights' relief tested on `unlit_enabled & 1` fails N2's night in the sun's set (884 texels, 48 levels).
-- **So the phase 2 contract holds on the desktop as well as phase 3's:** exact by day, within a level at night and at
-  dusk.
+- **So the phase 2 contract holds on this PC's smokes as well as phase 3's:** exact by day, within a level at night
+  and at dusk. In v2's held-day captures with `WHEN_LIT=0` (NVIDIA desktop) the day is 7 and 4 px off at 1 level:
+  phase 3's contract, not 2a's exactness ("Known (0.39.0)").
 
 #### Identity against `f42151f87` (this PC)
 
@@ -1073,6 +1078,17 @@ The Mac's files are on the Mac, in `~/.cache/btbh-mac/q2/`.
   draws the night, dusk and day with that folder's twins and holds them to the contract. CTest doesn't set it, so
   "within 1 level of 0.38.0's twins" rests on runs by hand, recorded here and in the CHANGELOG. The checks against
   the full shaders run in CTest.
+- **By day the twins aren't everywhere the plain file's bytes** (v2's n165):
+  - **What v2 saw:** on a held day with `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` (the twins on every frame, nothing lit),
+    its NVIDIA desktop captures show 7 px (flat) and 4 px (hills), each 1 level: a texel or two on roofs near the
+    kaiju. 0.38.0's twins drew the plain bytes there; this PC's smokes see the same bytes.
+  - **Within the contract** (phase 3's). With the default (phase 1a) an unlit frame draws the plain file, so nothing
+    changes for v2.
+  - **The source keeps the plain file's order.** The twin's day path computes the sun's BRDF at a visibility of 1 and
+    multiplies by the same visibility after the taps (x · 1 · v is x · v exactly). It then adds the sun, the fill, the
+    spot, the lamps and the point lights in the plain file's order. So the texels are the compiler's: the moved code
+    is contracted (fused multiply-adds) or scheduled differently, which SPIR-V allows. That fits v2's guess: the sun's
+    sum moved before the taps, and contracted differently there.
 - **Only on Windows** (Vulkan, RTX 3070 Ti). 0.39.0's twins aren't drawn on Metal yet (the mid tier smoke on the Mac
   would). NVIDIA keeps `_lean_lamps` at 64 registers; Qualcomm's count is Q2's.
 
@@ -1138,8 +1154,10 @@ RFC 0032's R1-R7 keep their names. These continue from R8.
 - **Phase 3:** the full shaders and the plain lean files byte for byte. The twins within 1 level at 99.9 % of the
   pixels, at most 3 levels.
 - **As built (0.39.0, 2a and 3 together):** every file but the eight twins (and the three FSR 3 passes' MSL, the
-  separate fix) byte for byte against 0.38.0; the twins by day the plain files' bytes, at night and at dusk within phase
-  3's contract of the full shaders and of 0.38.0's twins ("The picture on this PC").
+  separate fix) byte for byte against 0.38.0. The twins by day: the plain files' bytes in this PC's smokes, 7 and 4 px
+  at 1 level in v2's held-day captures with `WHEN_LIT=0` (the default draws the plain files on an unlit frame, so the
+  day picture is unchanged). At night and at dusk within phase 3's contract of the full shaders and of 0.38.0's twins
+  ("The picture on this PC").
 
 ## Compatibility
 
