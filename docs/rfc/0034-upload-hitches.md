@@ -567,6 +567,34 @@ own (allocated and freed, each at that cost). v2's 128 MiB budget and 4 MiB chun
 (correction 3). So nothing changes for phase 1; the load log's `allocs=` on the phone (question 9) says whether any
 staging is made or freed during the walk. If it is, the pool should drop chunks only at a moment the host picks.
 
+**Question 9, the walk's allocations on the Xiaomi** (a diagnostic APK: v2's `02875366a` with 0.40.0's SDL patch,
+every `vkAllocateMemory` and `vkFreeMemory` logged with the resource that asked):
+
+- **With phase 1 adopted, the walk makes none:** in the walk (Low and High) and at all 5 picker closes, 0
+  `vkAllocateMemory` and 0 `vkFreeMemory`. Every allocation is on the load screen or at the picker's setup; every free
+  at exit.
+- **`alloc_ms` is the driver's call alone:** it equals the logged `vkAllocateMemory` times since the previous call,
+  0.00 ± 0.01 ms left over. The marks, SDL and v2 add nothing.
+- **The call slows down as fresh pages run out.** kgsl commits every page at the allocation; MIUI keeps the page
+  cache full (MemFree about 90 MB against 3.7 GB available), so the kernel compacts and reclaims in the call. Type 0,
+  64 MiB: 1.7-2.5 ms early on the load screen, 15-21 ms from about the 18th-23rd block; 17-23 ms at the picker's
+  setup every run. 16 MiB type 0 from 0.5 to 4-8 ms; 32 MiB type 2 from 0.8 to 7-19 ms. Without the map pool the
+  walk's five 64 MiB image blocks took 24.4, 21.5, 29.2, 10.6 and 3.1 ms.
+- **A standalone NDK test** on the phone: 32 live 64 MiB blocks cost 6-20 ms each for the first 20 and 43-130 ms each
+  after; right after freeing those 2 GiB the same 32 cost 2-5 ms each. A busy GPU changes nothing (2.3-6 ms). One
+  run's kernel counters: `compact_stall` +130, `allocstall_normal` +47, `pgsteal_direct` +3,761, `pgscan_kswapd`
+  +29,441. So question 10's 4.5 ms median was the warm case (freed pages straight back), its 16.9 ms maximum a cold
+  one.
+- **Frees:** type 0 0.01-0.04 ms (about 80 calls); type 2 (host-visible, mapped) 0.4-24 ms (16 MiB 1.2-8.6 ms; one 4
+  MiB free 24.3 ms), all at exit.
+
+**What it means here.** A cold allocation outside a load screen costs about 0.25-0.45 ms a MiB (64 MiB: 15-30 ms),
+up to 2 ms a MiB in a burst past about 1.3 GB of fresh pages. Keeping blocks (the floor, the pool) is the right shape;
+freeing and soon allocating again is warm, allocating a while after a free is cold again. What is left is the
+picker's setup: two 64 MiB type-0 allocations, a 16 MiB type-0 one and a 32 MiB type-2 one, 45-70 ms in all, two of
+them in the opening frame. Whose each is (v2's top-up, or something the renderer makes at first use) decides whether
+v2 moves it to the load screen or the renderer gives v2 a way to make it there.
+
 ### Corrections to the sections above
 
 1. **105 maps,** not 109: 49 sRGB and 56 linear.
