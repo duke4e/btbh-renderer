@@ -13,7 +13,7 @@ phone's phase 1a runs. By day 0.38.0 works on v2's Xiaomi: within ±0.3 ms of th
 runs. At night it doesn't pay: High's wet night costs +26 ms gpu with the bit (88.5-88.9 ms against 62.1-62.7), and
 the prewarm with the bit takes 13.9-15.0 s against 9.1-9.8. So v2 turned the lamps off on every phone line again.
 
-This release reworks the eight `_lamps` twins, nothing else:
+This release reworks the eight `_lamps` twins, and fixes one build output (Fixed):
 - **Phase 2:** the twins evaluate their lights before the sun's shadow taps, so the taps hold four sums instead of the
   light loops' inputs (Qualcomm's register peak, RFC 0033's Q1). The point lights become one loop in the file instead
   of two.
@@ -65,6 +65,28 @@ from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-co
     - the table is filled for each pass step of each view, not "once a view";
     - the header's "to the byte" says Vulkan on Windows, and the colour × energy product is written down;
     - the RFC's summary, phase 2a, identity, Metal line and README row say what was built.
+
+#### Fixed
+
+- **The MSL of FSR 3's three texture-atomic passes is now deterministic** (`CMakeLists.txt`). The luma pyramid,
+  `prepare_inputs` and the shading-change pyramid (`production_fsr3_*.comp`) are translated at `--msl-version 3.1.0`;
+  every other shader stays at 2.4.0.
+  - **The cause:** below MSL 3.1, SPIRV-Cross emulates an atomic on a `RWTexture2D<uint>` with an extra
+    `device atomic_uint* <name>_atomic [[buffer(n)]]`. SDL_shadercross's compute path never sets that n: its texture
+    bindings' `msl_buffer` is an uninitialised stack field, which its graphics path zeroes. So n was stack garbage on
+    some runs and 0 on the others:
+    - on this PC, `buffer(1384872424)` and other values in about 6 % of translations of the shading-change pyramid;
+    - on the Mac, `buffer(1064)` every time.
+
+    Even 0 collides with the first constant buffer.
+  - **At 3.1** the passes use Metal's native texture atomics: no extra buffer, nothing left unset. Their buffer
+    indices are 0 and 1, the two constant buffers. On this PC the three outputs were the same bytes over six
+    translations through the build (the build and five regenerations) and 30 direct ones each. Their SPIR-V and
+    reflection keep their bytes. Besides the twins' 24 files, these three `.msl` are the only outputs that differ
+    from `f42151f87`.
+  - **No runtime change.** The runtime refuses FSR 3 on Metal and never loads a `.msl`. The three make no metallib:
+    MSL 3.1 needs macOS 14, and the app's floor is macOS 12. Whoever brings FSR 3 to Metal compiles them with
+    `-std=macos-metal3.1` and gives their textures `MTLTextureUsageShaderAtomic`.
 
 #### Identity
 
@@ -199,10 +221,10 @@ The Mac counted `767a82200`'s files: the eight twins, the four plain files and t
   shaders' light may stay finite. The lighting bounds no energy from above; no scene comes near it.
 - **A frame drawn again isn't always the same bytes on this PC** (0.36.0's and 0.38.0's Known): the half-resolution
   SSR smoke's FSR 3 pictures and gate A's contact-set frames under the kaiju's ambient share.
-- **Not this release's, found on the way:** shadercross's MSL for `production_fsr3_shading_change_pyramid.comp` isn't
-  deterministic. Of four translations of the same SPIR-V on this PC, one bound `rw_spd_global_atomic`'s atomic buffer
-  at a garbage index (`buffer(1384872424)`, once `buffer(615831345)` in the build's output) instead of `buffer(0)`. A
-  Metal build that draws FSR 3 should check that line of its `.msl`.
+- **shadercross and texture atomics below MSL 3.1:** fixed for our three shaders (Fixed), and the runtime was never
+  affected, since FSR 3 is refused on Metal. The root cause stays in SDL_shadercross: its compute branch doesn't zero
+  its binding arrays. Any future compute shader with texture atomics translated below MSL 3.1 would get an unset
+  atomic buffer index again: translate it at 3.1 too.
 
 #### For the Mac (only it can check)
 
