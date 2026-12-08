@@ -18,6 +18,10 @@
  *   BTBH_GPU_SCENE_READ_TARGETS: "0" (a trailing CR and LF ignored) all of them, "1" or another value the set. The
  *   prewarms (window, views, render into a target) of the contact and mode-1 frames in both tiers: the frames after
  *   them make 0 objects.
+ * - Be The Bullet Hell v2's gate A (phone_high_night): the same comparison with the SH ambient's reflection on, the
+ *   half-float scene colour of 1280 x 720 presents compared texel by texel: three tiers, four lights, no AO, the
+ *   contact HBAO, its mode 1 and the SSAO, four views each (check_target_set_reflection says which frames are Known).
+ *   With BTBH_MID_TIER_SMOKE_DUMP=<dir> each frame's colour is written there (<name>.half), for comparing builds.
  * - Review 1 (I1, N6), scene shaders older than 0.36.0: a copy of the folder without
  *   production_model_lean_spot_targets.frag (or BTBH_MID_TIER_STALE_SHADERS=<dir>, a 0.35.0 build's shaders, say).
  *   The contact HBAO frame writes every target (5), the frame with all of them to the byte; mode 1 and the SSAO keep
@@ -631,16 +635,22 @@ static BTBHGPUCustomMesh *create_cube(BTBHGPUWindow *window) {
     return mesh;
 }
 
-static uint8_t *read_gpu_texture(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
-    uint32_t texel) {
-    SDL_GPUDevice *device = window->device->gpu;
-    const uint32_t size = width * height * texel;
+/* A download transfer buffer of `size` bytes. */
+static SDL_GPUTransferBuffer *download_buffer(BTBHGPUWindow *window, uint32_t size) {
     SDL_GPUTransferBufferCreateInfo info;
     SDL_zero(info);
     info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     info.size = size;
-    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(window->device->gpu, &info);
     assert(transfer != NULL);
+    return transfer;
+}
+
+/* A texture's bytes, through `transfer` (download_buffer's, of width x height x texel bytes at least). */
+static uint8_t *read_gpu_texture_through(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width,
+    uint32_t height, uint32_t texel, SDL_GPUTransferBuffer *transfer) {
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t size = width * height * texel;
     SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
     assert(command != NULL);
     SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
@@ -665,7 +675,14 @@ static uint8_t *read_gpu_texture(BTBHGPUWindow *window, SDL_GPUTexture *texture,
     assert(mapped != NULL);
     memcpy(bytes, mapped, size);
     SDL_UnmapGPUTransferBuffer(device, transfer);
-    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    return bytes;
+}
+
+static uint8_t *read_gpu_texture(BTBHGPUWindow *window, SDL_GPUTexture *texture, uint32_t width, uint32_t height,
+    uint32_t texel) {
+    SDL_GPUTransferBuffer *transfer = download_buffer(window, width * height * texel);
+    uint8_t *bytes = read_gpu_texture_through(window, texture, width, height, texel, transfer);
+    SDL_ReleaseGPUTransferBuffer(window->device->gpu, transfer);
     return bytes;
 }
 
@@ -1081,6 +1098,8 @@ static uint8_t *target_picture(SmokeWindow *smoke, const Scene *scene, Tier tier
 }
 
 static BTBHGPUResult present_scene(SmokeWindow *smoke, const Scene *scene, Tier tier, BTBHGPUSceneReport *report);
+static BTBHGPUResult present_scene_at(SmokeWindow *smoke, const Scene *scene, Tier tier, uint32_t width,
+    uint32_t height, BTBHGPUTexture *frame, BTBHGPUSceneReport *report);
 static BTBHGPUResult present_views(SmokeWindow *smoke, const Scene *scene, Tier tier);
 
 /* Review 1 (N5): a window frame's pixels (its copy in smoke->frame, the window's size: a present, or with `views` a
@@ -1247,6 +1266,252 @@ static void check_target_sets(BTBHGPUDevice *device) {
     set_env("BTBH_GPU_SCENE_READ_TARGETS", NULL);
     printf("target sets: %u frames, each set to the byte against all the targets\n", frames);
     (void)fflush(stdout);
+    close_window(&smoke);
+}
+
+/* Be The Bullet Hell v2's phone_high_night (0.36.0's gate A, 13 pixels a level apart): the SH ambient's reflection,
+   which the frames above leave at 0 (no ibl_enabled, so the ambient specular light is 0 x the scattering). target_scene
+   with it (a night sky's nine coefficients, brighter by `view`), a metal slab, a dark glossy wall and a metal cube, the
+   camera moved a little by `view`, under one of four lights: the sun's shadow (production_model.frag, _lean), no
+   shadow (the _unshadowed files), the kaiju's share with its ambient share at 0 (the spot's files, their keep exactly
+   1) and at 0.5 (their keep below 1). */
+#define REFLECTION_WIDTH 1280u
+#define REFLECTION_HEIGHT 720u
+
+typedef enum ReflectionLight {
+    REFLECTION_SUN = 0,
+    REFLECTION_UNSHADOWED = 1,
+    REFLECTION_KAIJU = 2,
+    REFLECTION_KAIJU_SHARE = 3,
+    REFLECTION_LIGHT_COUNT = 4
+} ReflectionLight;
+
+static const char *const reflection_light_names[REFLECTION_LIGHT_COUNT] = {
+    "the sun's shadow", "no shadow", "the kaiju's share", "the kaiju's share, its ambient share at 0.5",
+};
+
+static void reflection_scene(const SmokeWindow *smoke, ReflectionLight light, TargetPost kind, uint32_t view,
+    Scene *scene) {
+    static const float sky[9][3] = {
+        {0.30f, 0.34f, 0.48f}, {0.10f, 0.12f, 0.20f}, {0.06f, 0.05f, 0.03f}, {-0.04f, -0.03f, 0.02f},
+        {0.02f, 0.02f, 0.03f}, {-0.01f, 0.0f, 0.02f}, {0.03f, 0.03f, 0.04f}, {0.0f, -0.01f, 0.01f},
+        {0.01f, 0.01f, 0.02f},
+    };
+    static const float dark[4] = {0.12f, 0.13f, 0.15f, 1.0f};
+    const bool kaiju = light == REFLECTION_KAIJU || light == REFLECTION_KAIJU_SHARE;
+    target_scene(smoke, kaiju, kind, scene);
+    if (light == REFLECTION_UNSHADOWED) {
+        scene->lighting.directional_shadow_enabled = 0u;
+    }
+    if (light == REFLECTION_KAIJU_SHARE) {
+        scene->lighting.spot_occluder_ambient_share = 0.5f;
+    }
+    scene->lighting.ibl_enabled = 1u;
+    for (uint32_t coefficient = 0u; coefficient < 9u; ++coefficient) {
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            scene->lighting.irradiance_sh[coefficient * 3u + channel] =
+                sky[coefficient][channel] * (1.0f + 0.15f * (float)view);
+        }
+    }
+    /* (The slab metal: the reflection its light, the diffuse little.) */
+    scene->batches[0].metalness = 1.0f;
+    scene->batches[0].roughness = 0.35f;
+    BTBHGPUSceneGeometryBatch wall = cube_batch(smoke);
+    wall.roughness = 0.25f;
+    wall.spot_shadow_visible = 0u;
+    BTBHGPUSceneGeometryBatch metal = cube_batch(smoke);
+    metal.roughness = 0.3f;
+    metal.metalness = 1.0f;
+    const float shift = (float)view;
+    if (kaiju) {
+        scene_add(scene, wall, 0.5f, 1.2f, -1.6f, 5.0f, 2.4f, 0.3f, dark);
+        scene_add(scene, metal, 1.6f, 0.4f, 1.8f, 0.8f, 0.8f, 0.8f, white);
+        const float eye[3] = {-3.5f + 0.11f * shift, 7.0f - 0.07f * shift, 4.0f + 0.05f * shift};
+        const float centre[3] = {0.4f, 0.0f, 0.8f};
+        scene->camera = look_at(eye, centre, 0.75f, NULL);
+    } else {
+        scene_add(scene, wall, -2.6f, 1.2f, -3.2f, 5.0f, 2.4f, 0.3f, dark);
+        scene_add(scene, metal, -4.2f, 0.4f, -1.6f, 0.8f, 0.8f, 0.8f, white);
+        const float eye[3] = {-2.4f + 0.11f * shift, 6.0f - 0.07f * shift, 2.2f + 0.05f * shift};
+        const float centre[3] = {-2.6f, 0.0f, -1.0f};
+        scene->camera = look_at(eye, centre, 0.7f, NULL);
+    }
+}
+
+/* A present's scene colour target (before the tone map: the opaque pass's arithmetic as written, RGBA16F) read back
+   through `transfer`, its texel size in `texel` and the window's opaque target count after it in `count`. */
+static uint8_t *scene_colour_bytes(SmokeWindow *smoke, const Scene *scene, Tier tier, BTBHGPUTexture *frame,
+    SDL_GPUTransferBuffer *transfer, uint32_t *texel, uint32_t *count) {
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = present_scene_at(smoke, scene, tier, REFLECTION_WIDTH, REFLECTION_HEIGHT, frame,
+        &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "target sets, the reflection: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    *count = btbh_gpu_window_scene_opaque_target_count(smoke->window);
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUTexture *texture = btbh_gpu_window_scene_color_texture(smoke->window, &format);
+    assert(texture != NULL);
+    *texel = SDL_GPUTextureFormatTexelBlockSize(format);
+    assert(*texel == 8u);
+    return read_gpu_texture_through(smoke->window, texture, REFLECTION_WIDTH, REFLECTION_HEIGHT, *texel, transfer);
+}
+
+/* With BTBH_MID_TIER_SMOKE_DUMP, a scene colour read-back's bytes as they are (REFLECTION_WIDTH x REFLECTION_HEIGHT
+   texels of `texel` bytes, RGBA16F) in <name>.half, for comparing builds' frames. */
+static void dump_scene_colour(const char *name, const uint8_t *bytes, uint32_t texel) {
+    const char *directory = SDL_getenv("BTBH_MID_TIER_SMOKE_DUMP");
+    if (directory == NULL || directory[0] == '\0') {
+        return;
+    }
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s/%s.half", directory, name);
+    FILE *file = fopen(path, "wb");
+    assert(file != NULL);
+    const size_t size = (size_t)REFLECTION_WIDTH * REFLECTION_HEIGHT * texel;
+    assert(fwrite(bytes, 1u, size, file) == size);
+    (void)fclose(file);
+}
+
+/* The texels of two scene colour read-backs (RGBA16F) that differ, and the largest difference of a channel in units in
+   the last place (the halves' bit patterns apart; 0xFFFF for a sign apart). */
+static uint32_t scene_colour_apart(const uint8_t *a, const uint8_t *b, uint32_t texel, uint32_t *largest) {
+    assert(texel == 8u);
+    uint32_t differ = 0u;
+    *largest = 0u;
+    for (size_t at = 0u; at < (size_t)REFLECTION_WIDTH * REFLECTION_HEIGHT; ++at) {
+        if (memcmp(a + at * texel, b + at * texel, texel) == 0) {
+            continue;
+        }
+        differ += 1u;
+        for (uint32_t channel = 0u; channel < 4u; ++channel) {
+            uint16_t x = 0u;
+            uint16_t y = 0u;
+            memcpy(&x, a + at * texel + channel * 2u, 2u);
+            memcpy(&y, b + at * texel + channel * 2u, 2u);
+            const uint32_t ulps = ((x ^ y) & 0x8000u) != 0u ? 0xFFFFu : (uint32_t)abs((int)x - (int)y);
+            *largest = ulps > *largest ? ulps : *largest;
+        }
+    }
+    return differ;
+}
+
+/* v2's phone_high_night: with the SH ambient's reflection, each set's present (the targets it leaves out poisoned)
+   against all the targets' (BTBH_GPU_SCENE_READ_TARGETS=0), the scene colour target compared texel by texel, in each
+   tier, under each light, four views a frame kind: to the byte, but the contact set's frames under the kaiju's share
+   with its ambient share at 0.5 (the spot's files, the full ones and _lean_spot_targets), within two units in the last
+   place of a few texels (the CHANGELOG's Known line; their count said). Before the fix the contact set's _lean,
+   _lean_unshadowed and _unshadowed frames were apart too (dozens of texels a view): that pipeline has no
+   ambient_specular target, so the driver fused the reflection's radiance x single_scattering into the ambient light's
+   sum, where the other sets fuse the diffuse light's product (production_model.frag.hlsl's btbh_unfused_product keeps
+   the reflection's rounded in those files). A pair apart is drawn again, up to REFLECTION_TRIES times
+   REFLECTION_PAUSE_MS apart, and counts as apart only when every try is: on the RTX 3070 Ti (driver 621.14) a
+   pipeline's frame, drawn again with the same calls, is now and then a unit in the last place apart in a few texels
+   for a second or so, in the plain files and the twins, with the sets and with every target (0.14.2's Known, and
+   0.36.0's); the fused product was apart on every try. Its read-backs go through one transfer buffer: one made and released for each grew the process
+   by its 7 MB a read-back (5 GB over the check). On a window of its own. */
+#define REFLECTION_TRIES 16u
+#define REFLECTION_PAUSE_MS 200u
+
+/* A pair: the frame with all the targets (in `all`) and the set's (in `set`), its count asserted. */
+static void reflection_pair(SmokeWindow *smoke, const Scene *scene, Tier tier, TargetPost kind, BTBHGPUTexture *frame,
+    SDL_GPUTransferBuffer *transfer, uint8_t **all, uint8_t **set, uint32_t *texel, uint32_t *set_count) {
+    uint32_t all_count = 0u;
+    set_env("BTBH_GPU_SCENE_READ_TARGETS", "0");
+    *all = scene_colour_bytes(smoke, scene, tier, frame, transfer, texel, &all_count);
+    set_env("BTBH_GPU_SCENE_READ_TARGETS", NULL);
+    btbh_gpu_window_scene_set_target_poison(smoke->window, 1u);
+    *set = scene_colour_bytes(smoke, scene, tier, frame, transfer, texel, set_count);
+    btbh_gpu_window_scene_set_target_poison(smoke->window, 0u);
+    assert(*set_count == target_post_counts[kind]);
+    assert(all_count == (kind == TARGET_POST_NONE ? 1u : 5u));
+}
+
+static void check_target_set_reflection(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH mid tier smoke: the target sets with the SH reflection");
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *frame = btbh_gpu_window_render_target_create(smoke.window, REFLECTION_WIDTH, REFLECTION_HEIGHT,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(frame != NULL);
+    SDL_GPUTransferBuffer *transfer = download_buffer(smoke.window, REFLECTION_WIDTH * REFLECTION_HEIGHT * 8u);
+    static const TargetPost kinds[4] = {TARGET_POST_NONE, TARGET_POST_CONTACT, TARGET_POST_HBAO, TARGET_POST_SSAO};
+    uint32_t frames = 0u;
+    uint32_t unexpected = 0u;
+    uint32_t known_frames = 0u;
+    uint32_t known_texels = 0u;
+    uint32_t known_largest = 0u;
+    uint32_t tried_again = 0u;
+    for (uint32_t tier = TIER_FULL; tier <= TIER_LAMPS; ++tier) {
+        for (uint32_t light = 0u; light < REFLECTION_LIGHT_COUNT; ++light) {
+            for (uint32_t index = 0u; index < 4u; ++index) {
+                const bool known = light == REFLECTION_KAIJU_SHARE && kinds[index] == TARGET_POST_CONTACT;
+                for (uint32_t view = 0u; view < 4u; ++view) {
+                    Scene scene;
+                    reflection_scene(&smoke, (ReflectionLight)light, kinds[index], view, &scene);
+                    uint32_t texel = 0u;
+                    uint32_t set_count = 0u;
+                    uint8_t *all = NULL;
+                    uint8_t *set = NULL;
+                    uint32_t largest = 0u;
+                    uint32_t differ = 0u;
+                    uint32_t tries = 0u;
+                    for (;;) {
+                        reflection_pair(&smoke, &scene, (Tier)tier, kinds[index], frame, transfer, &all, &set, &texel,
+                            &set_count);
+                        differ = scene_colour_apart(all, set, texel, &largest);
+                        tries += 1u;
+                        if (differ == 0u || known || tries == REFLECTION_TRIES) {
+                            break;
+                        }
+                        free(all);
+                        free(set);
+                        SDL_Delay(REFLECTION_PAUSE_MS);
+                    }
+                    if (differ != 0u && !known) {
+                        printf("target sets, the reflection, %s, %s, %s, view %u: %u targets against 5, NOT the "
+                               "same bytes in %u tries (%u texels of the scene colour, up to %u units in the last "
+                               "place)\n",
+                            tier_name((Tier)tier), reflection_light_names[light], target_post_names[kinds[index]],
+                            view, set_count, tries, differ, largest);
+                        (void)fflush(stdout);
+                    } else if (tries > 1u) {
+                        printf("target sets, the reflection, %s, %s, %s, view %u: the same bytes on try %u\n",
+                            tier_name((Tier)tier), reflection_light_names[light], target_post_names[kinds[index]],
+                            view, tries);
+                        (void)fflush(stdout);
+                        tried_again += 1u;
+                    }
+                    unexpected += known ? 0u : differ;
+                    if (known) {
+                        known_frames += 2u;
+                        known_texels += differ;
+                        known_largest = largest > known_largest ? largest : known_largest;
+                    }
+                    char name[96];
+                    (void)snprintf(name, sizeof(name), "reflection-%u-%u-%u-%u-all", tier, light, index, view);
+                    dump_scene_colour(name, all, texel);
+                    (void)snprintf(name, sizeof(name), "reflection-%u-%u-%u-%u-set", tier, light, index, view);
+                    dump_scene_colour(name, set, texel);
+                    free(all);
+                    free(set);
+                    frames += 2u;
+                }
+            }
+        }
+    }
+    printf("target sets, the reflection: %u frames, %u x %u texels of the scene colour each, %u texels apart where "
+           "they should be the same bytes (%u pairs the same on a later try); %u frames (the contact set under the "
+           "kaiju's ambient share) %u texels apart, up to %u unit in the last place\n",
+        frames, REFLECTION_WIDTH, REFLECTION_HEIGHT, unexpected, tried_again, known_frames, known_texels,
+        known_largest);
+    (void)fflush(stdout);
+    assert(unexpected == 0u);
+    /* (The Known line: a unit or two in the last place, in fewer than one texel in ten thousand.) */
+    assert(known_largest <= 2u);
+    assert((uint64_t)known_texels * 10000u <= (uint64_t)(known_frames / 2u) * REFLECTION_WIDTH * REFLECTION_HEIGHT);
+    SDL_ReleaseGPUTransferBuffer(smoke.window->device->gpu, transfer);
+    btbh_gpu_texture_destroy(frame);
     close_window(&smoke);
 }
 
@@ -1482,7 +1747,9 @@ static float *decode_target(SmokeWindow *smoke, SDL_GPUTexture *texture, SDL_GPU
     return values;
 }
 
-static BTBHGPUResult present_scene(SmokeWindow *smoke, const Scene *scene, Tier tier, BTBHGPUSceneReport *report) {
+/* A present at `width` x `height`, its frame copied into `frame` (a render target of that size). */
+static BTBHGPUResult present_scene_at(SmokeWindow *smoke, const Scene *scene, Tier tier, uint32_t width,
+    uint32_t height, BTBHGPUTexture *frame, BTBHGPUSceneReport *report) {
     BTBHGPUScenePost post = scene->post;
     post.flags |= tier_flags(tier);
     memset(report, 0, sizeof(*report));
@@ -1492,21 +1759,25 @@ static BTBHGPUResult present_scene(SmokeWindow *smoke, const Scene *scene, Tier 
         shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
         shader_paths[8], shader_paths[9], shader_paths[10],
         SMOKE_SHADER_FORMAT,
-        RENDER_WIDTH,
-        RENDER_HEIGHT,
+        width,
+        height,
         scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
         &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches, scene->count,
         20u, 24u, 30u, 255u, report);
     if (result == BTBH_GPU_OK) {
         BTBHGPUTextureReport copied;
-        const BTBHGPUResult copy = btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied);
+        const BTBHGPUResult copy = btbh_gpu_window_copy_pending_scene_texture(smoke->window, frame, &copied);
         if (copy != BTBH_GPU_OK) {
             fprintf(stderr, "copy: %s (ready %d, frame %u x %u)\n", copied.message,
-                (int)smoke->window->pending_scene_ready, smoke->frame->width, smoke->frame->height);
+                (int)smoke->window->pending_scene_ready, frame->width, frame->height);
         }
         assert(copy == BTBH_GPU_OK);
     }
     return result;
+}
+
+static BTBHGPUResult present_scene(SmokeWindow *smoke, const Scene *scene, Tier tier, BTBHGPUSceneReport *report) {
+    return present_scene_at(smoke, scene, tier, RENDER_WIDTH, RENDER_HEIGHT, smoke->frame, report);
 }
 
 static Targets present_targets(SmokeWindow *smoke, const Scene *scene) {
@@ -2514,6 +2785,7 @@ int main(void) {
     check_spot_targets(device);
     check_prewarms(device);
     check_target_sets(device);
+    check_target_set_reflection(device);
     check_target_set_prewarms(device);
     check_fade_twins(device);
     check_stale_shaders(device);
