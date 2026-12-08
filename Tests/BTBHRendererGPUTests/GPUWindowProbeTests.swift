@@ -4308,6 +4308,53 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertThrowsError(try probe.reserveGeometry(vertexBytes: 1, indexBytes: 1))
     }
 
+    /// (Since 0.41.0) The staging reserve through Swift: a reserve makes the chunks its size needs and keeps them, the
+    /// same call again makes nothing, 0 releases them; above the caps it is refused with nothing made; a shut-down
+    /// probe throws.
+    func testStagingReserveThroughSwift() throws {
+        XCTAssertEqual(BTBH_GPU_HAS_STAGING_RESERVE, 1)
+        XCTAssertEqual(BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS, 8)
+        let probe = try GPUWindowProbe(
+            request: .platformDefault,
+            title: "BTBH staging reserve",
+            width: 320,
+            height: 180,
+            hidden: true,
+            debugMode: true
+        )
+        var open = true
+        defer {
+            if open { probe.shutdown() }
+        }
+        let mib: UInt64 = 1024 * 1024
+        let start = try probe.stagingStats()
+        XCTAssertEqual(start.reservedChunks, 0)
+
+        let reserved = try probe.reserveStaging(bytes: 64 * mib, largestUploadBytes: 32 * mib)
+        XCTAssertEqual(reserved.reservedChunks, 2)
+        XCTAssertEqual(reserved.reservedBytes, 64 * mib)
+        XCTAssertEqual(reserved.largestReservedChunkBytes, 32 * mib)
+        XCTAssertEqual(reserved.chunksMade, start.chunksMade + 2)
+        XCTAssertEqual(try probe.stagingStats(), reserved)
+        XCTAssertEqual(
+            try probe.reserveStaging(bytes: 64 * mib, largestUploadBytes: 32 * mib).chunksMade,
+            reserved.chunksMade,
+            "the same reserve again makes nothing"
+        )
+        XCTAssertThrowsError(try probe.reserveStaging(bytes: 512 * mib + 1, largestUploadBytes: 0))
+        XCTAssertThrowsError(try probe.reserveStaging(bytes: UInt64.max, largestUploadBytes: 0))
+        XCTAssertThrowsError(try probe.reserveStaging(bytes: 4 * mib, largestUploadBytes: 512 * mib + 1))
+        XCTAssertEqual(try probe.stagingStats().chunksMade, reserved.chunksMade, "a refused reserve makes nothing")
+        let released = try probe.reserveStaging(bytes: 0, largestUploadBytes: 0)
+        XCTAssertEqual(released.reservedChunks, 0)
+        XCTAssertEqual(released.reservedBytes, 0)
+
+        probe.shutdown()
+        open = false
+        XCTAssertThrowsError(try probe.stagingStats())
+        XCTAssertThrowsError(try probe.reserveStaging(bytes: 1, largestUploadBytes: 1))
+    }
+
     /// (Since 0.40.0, RFC 0034) A texture update through Swift, batched and plain: whole, a region, and the refusals
     /// (a region outside the texture, too few bytes); the flag as Swift imports it.
     func testBatchedTextureUpdateThroughSwift() throws {

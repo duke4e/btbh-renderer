@@ -1160,6 +1160,8 @@ SDL_GPUTexture *btbh_gpu_window_present_target(
     }
     if (window->presented_frame == NULL) {
         BTBHGPUTextureReport report;
+        /* (Since 0.41.0: the canvas's own, purpose=canvas_target at BTBH_GPU_LOG_LOADS=2, not a host's texture.) */
+        const char *purpose = btbh_gpu_alloc_purpose_swap("canvas_target");
         window->presented_frame = btbh_gpu_window_texture_create_empty(
             window,
             window->pending_drawable_width,
@@ -1171,6 +1173,7 @@ SDL_GPUTexture *btbh_gpu_window_present_target(
             BTBH_GPU_TEXTURE_WRAP_CLAMP,
             &report
         );
+        (void)btbh_gpu_alloc_purpose_swap(purpose);
         if (window->presented_frame == NULL) {
             return NULL;
         }
@@ -1394,6 +1397,7 @@ static SDL_GPUTexture *btbh_gpu_hdr_virtual_swapchain(BTBHGPUWindow *window, uin
     }
     if (window->hdr_virtual_swapchain == NULL) {
         BTBHGPUTextureReport report;
+        const char *purpose = btbh_gpu_alloc_purpose_swap("canvas_target");
         window->hdr_virtual_swapchain = btbh_gpu_window_texture_create_empty(
             window,
             width,
@@ -1404,6 +1408,7 @@ static SDL_GPUTexture *btbh_gpu_hdr_virtual_swapchain(BTBHGPUWindow *window, uin
             BTBH_GPU_TEXTURE_WRAP_CLAMP,
             &report
         );
+        (void)btbh_gpu_alloc_purpose_swap(purpose);
     }
     return window->hdr_virtual_swapchain != NULL ? window->hdr_virtual_swapchain->texture : NULL;
 }
@@ -1488,6 +1493,7 @@ void btbh_gpu_window_hdr_prewarm(BTBHGPUWindow *window) {
         }
         if (window->presented_frame == NULL) {
             BTBHGPUTextureReport report;
+            const char *purpose = btbh_gpu_alloc_purpose_swap("canvas_target");
             window->presented_frame = btbh_gpu_window_texture_create_empty(
                 window,
                 (uint32_t)drawable_width,
@@ -1498,6 +1504,7 @@ void btbh_gpu_window_hdr_prewarm(BTBHGPUWindow *window) {
                 BTBH_GPU_TEXTURE_WRAP_CLAMP,
                 &report
             );
+            (void)btbh_gpu_alloc_purpose_swap(purpose);
         }
         if (window->hdr_simulate != 0u) {
             (void)btbh_gpu_hdr_virtual_swapchain(window, (uint32_t)drawable_width, (uint32_t)drawable_height);
@@ -2172,6 +2179,8 @@ BTBHGPUResult btbh_gpu_window_canvas_present(
         report
     );
     btbh_gpu_lazy_creation_end(&lazy_scope);
+    /* (Since 0.41.0: the frames presented, the named allocations' frame=.) */
+    btbh_gpu_alloc_frame_presented();
     return result;
 }
 

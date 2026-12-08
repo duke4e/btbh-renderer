@@ -2055,6 +2055,44 @@ SDL_GPUTransferBuffer *btbh_gpu_create_transfer_buffer_at(
     const SDL_GPUTransferBufferCreateInfo *info,
     const char *function
 );
+/* (Since 0.41.0, the named allocations above) SDL's calls that may make another copy of a resource a submitted frame
+   still uses (SDL's cycling): watched at BTBH_GPU_LOG_LOADS=2 when they ask to cycle, else SDL's calls as they are.
+   The macros below route the core's calls here. */
+SDL_GPURenderPass *btbh_gpu_begin_render_pass_at(
+    SDL_GPUCommandBuffer *command,
+    const SDL_GPUColorTargetInfo *color_targets,
+    Uint32 color_target_count,
+    const SDL_GPUDepthStencilTargetInfo *depth_target,
+    const char *function
+);
+SDL_GPUComputePass *btbh_gpu_begin_compute_pass_at(
+    SDL_GPUCommandBuffer *command,
+    const SDL_GPUStorageTextureReadWriteBinding *textures,
+    Uint32 texture_count,
+    const SDL_GPUStorageBufferReadWriteBinding *buffers,
+    Uint32 buffer_count,
+    const char *function
+);
+void *btbh_gpu_map_transfer_buffer_at(
+    SDL_GPUDevice *device,
+    SDL_GPUTransferBuffer *transfer,
+    bool cycle,
+    const char *function
+);
+void btbh_gpu_upload_to_buffer_at(
+    SDL_GPUCopyPass *copy,
+    const SDL_GPUTransferBufferLocation *source,
+    const SDL_GPUBufferRegion *destination,
+    bool cycle,
+    const char *function
+);
+void btbh_gpu_upload_to_texture_at(
+    SDL_GPUCopyPass *copy,
+    const SDL_GPUTextureTransferInfo *source,
+    const SDL_GPUTextureRegion *destination,
+    bool cycle,
+    const char *function
+);
 /* Upload staging (since 0.11.0, btbh_gpu_device_set_upload_staging_budget): the uploads of textures
    (btbh_gpu_texture.c), of the geometry arena (models, shared custom meshes), of custom meshes with buffers of their
    own and of instance buffers take `size` bytes of a transfer buffer at *offset with btbh_gpu_staging_acquire (mapped
@@ -2217,6 +2255,16 @@ uint32_t btbh_gpu_unpresented_submit_count(void);
 #define SDL_CreateGPUSampler(device, info) btbh_gpu_create_sampler_at((device), (info), __func__)
 #define SDL_CreateGPUBuffer(device, info) btbh_gpu_create_buffer_at((device), (info), __func__)
 #define SDL_CreateGPUTransferBuffer(device, info) btbh_gpu_create_transfer_buffer_at((device), (info), __func__)
+#define SDL_BeginGPURenderPass(command, colors, color_count, depth) \
+    btbh_gpu_begin_render_pass_at((command), (colors), (color_count), (depth), __func__)
+#define SDL_BeginGPUComputePass(command, textures, texture_count, buffers, buffer_count) \
+    btbh_gpu_begin_compute_pass_at((command), (textures), (texture_count), (buffers), (buffer_count), __func__)
+#define SDL_MapGPUTransferBuffer(device, transfer, cycle) \
+    btbh_gpu_map_transfer_buffer_at((device), (transfer), (cycle), __func__)
+#define SDL_UploadToGPUBuffer(copy, source, destination, cycle) \
+    btbh_gpu_upload_to_buffer_at((copy), (source), (destination), (cycle), __func__)
+#define SDL_UploadToGPUTexture(copy, source, destination, cycle) \
+    btbh_gpu_upload_to_texture_at((copy), (source), (destination), (cycle), __func__)
 
 /* ---- A model load's images decoded on worker threads (since 0.27.0; btbh_gpu_texture.c runs the jobs,
    btbh_gpu_model.c queues and takes them; Be The Bullet Hell v2's start, Round 11's queue and take) ----
@@ -2419,6 +2467,9 @@ typedef enum BTBHGPULoadCall {
     BTBH_GPU_LOAD_CALL_TEXTURE,
     BTBH_GPU_LOAD_CALL_MODEL_PREPARE,
     BTBH_GPU_LOAD_CALL_MODEL_CREATE,
+    /* (Since 0.41.0) btbh_gpu_window_font_load and _ex: counted with the textures in the summary lines; at level 2 its
+       line says call=font with the font's path (its atlas's texture counts inside it). */
+    BTBH_GPU_LOAD_CALL_FONT,
     BTBH_GPU_LOAD_CALL_COUNT
 } BTBHGPULoadCall;
 typedef enum BTBHGPULoadShare {
@@ -2459,6 +2510,13 @@ typedef struct BTBHGPULoadScope {
     uint64_t alloc_bytes_start;
     uint64_t alloc_ns_start;
     uint64_t frees_start;
+    /* (Since 0.41.0) The counts are the calling thread's own (SDL's patch's memory counters version 2), else the
+       device's (alloc_counts=thread or device); freed bytes (for the frame's catch-all); open in the catch-all's count
+       (level 2, the thread's counts). */
+    bool alloc_thread;
+    bool alloc_open;
+    uint64_t freed_bytes;
+    uint64_t freed_bytes_start;
     /* (Since 0.40.0's review) A texture the renderer made for itself (btbh_gpu_renderer_texture_create_rgba8 and the
        others): its line says origin=renderer, else origin=host. */
     bool renderer_origin;
@@ -2478,6 +2536,93 @@ void btbh_gpu_load_memory_counters_attach(SDL_GPUDevice *gpu);
 void btbh_gpu_load_memory_counters_detach(SDL_GPUDevice *gpu);
 /* Test-only: the attached counters now (false: none attached). */
 bool btbh_gpu_load_memory_counters_read(uint64_t *allocations, uint64_t *allocated_bytes, uint64_t *frees);
+/* (Since 0.41.0) SDL's memory counts: a device's (every thread's), or the calling thread's own (the patch's memory
+   counters version 2: every device's allocations made on this thread). The last_* fields are the thread's last
+   allocation's (0 in a device's): its block's bytes, the memory requirement of the resource whose binding made it, its
+   memory type index, and its flags (1 host visible, 2 an image, else a buffer, 4 dedicated: a transfer buffer). */
+typedef struct BTBHGPUMemoryCounts {
+    uint64_t allocations;
+    uint64_t allocated_bytes;
+    uint64_t allocate_ns;
+    uint64_t frees;
+    uint64_t freed_bytes;
+    uint64_t last_allocation_bytes;
+    uint64_t last_request_bytes;
+    uint32_t last_memory_type;
+    uint32_t last_flags;
+    /* The resources bound to memory (a creation, an SDL copy, a defragmentation's move: with room in a block or a new
+       one), the last one's requirement and flags (as last_flags, and 8 for a new block), SDL's defragmentation moves:
+       the thread's only. */
+    uint64_t binds;
+    uint64_t bound_bytes;
+    uint64_t last_bind_bytes;
+    uint64_t defrag_moves;
+    uint32_t last_bind_flags;
+} BTBHGPUMemoryCounts;
+/* The calling thread's counts; false without them (an SDL patched before 0.41.0 or unpatched, Metal, D3D12, no
+   device). */
+bool btbh_gpu_memory_thread_counts(BTBHGPUMemoryCounts *counts);
+/* The counted device's counts; false without counters, or when `gpu` (NULL: any) isn't the counted device. */
+bool btbh_gpu_memory_device_counts(SDL_GPUDevice *gpu, BTBHGPUMemoryCounts *counts);
+
+/* ---- Named allocations (since 0.41.0, BTBH_GPU_LOG_LOADS=2, for v2's first frames after a load screen) ----
+   At level 2, with SDL's per-thread counters, every SDL call of the core that can make a GPU resource outside a timed
+   load call is watched: the creations (btbh_gpu_create_texture_at and the others) and the calls with which SDL may make
+   another copy of a resource a submitted frame still uses (its cycling: a render or compute pass's target with cycle,
+   a mapped transfer buffer, a buffer upload's destination), and the core's submits (SDL's cleanup there: a block freed,
+   its defragmentation's moves). When the calling thread's counters moved during the call (an allocation or a free; for
+   a cycling call a binding too: a copy placed in a block with room; for a submit a defragmentation move), a line
+   "BTBH_GPU_ALLOC frame= origin= purpose= site= allocs= alloc_mib= alloc_ms= frees= freed_mib= binds= bound_mib=
+   defrag_moves= block_mib= type= host_visible= request_mib= request= size_class= what=" names it: the frames presented
+   so far, whose resource (renderer or host), what it is for (staging_pool, staging_reserve, staging_own, scene_target,
+   scene_buffer, first_draw_buffer, cycle, frame_copies, canvas_target, canvas_buffer, submit, ...), the function that
+   made it, the bindings and defragmentation moves, the allocation's block and memory type, the resource that asked
+   (the last allocation's, else the last binding's: its memory requirement, image or buffer, and SDL's size class:
+   small, 2 MiB or less in a 16 MiB block; large, a block of its size rounded up to 64 MiB; dedicated, a transfer
+   buffer's own), and the resource (what=, one token: kind,size,format,...; defrag or cleanup for a submit). At each frame's start (btbh_gpu_upload_batch_frame_start)
+   the counted device's counts since the last report, less what the watches and the timed load calls counted (each its
+   own thread's), are printed when anything is left: "BTBH_GPU_ALLOC_FRAME frame= since_frame= allocs= alloc_mib=
+   alloc_ms= frees= freed_mib= this_thread_allocs= this_thread_alloc_mib= last_block_mib= last_request_mib=" (SDL's
+   own: its uniform buffers, a descriptor pool's, a block freed at a submit; this_thread_* the frame thread's share). It
+   waits while a watch or a timed call is open on another thread. Off, or below level 2, each watch reads one atomic. */
+typedef struct BTBHGPUAllocWatch {
+    bool active;
+    BTBHGPUMemoryCounts start;
+    BTBHGPUMemoryCounts last;  /* the thread's counts at the end */
+    uint64_t allocations;
+    uint64_t allocated_bytes;
+    uint64_t allocate_ns;
+    uint64_t frees;
+    uint64_t freed_bytes;
+    uint64_t binds;
+    uint64_t bound_bytes;
+    uint64_t defrag_moves;
+} BTBHGPUAllocWatch;
+/* Whether the log is at level 2 (named allocations on). */
+bool btbh_gpu_alloc_log_on(void);
+void btbh_gpu_alloc_watch_begin(BTBHGPUAllocWatch *watch);
+/* Ends the watch: true when the thread allocated or freed during it (the counts then in the watch, added to the
+   catch-all's sums); print the line with btbh_gpu_alloc_watch_print. */
+bool btbh_gpu_alloc_watch_end(BTBHGPUAllocWatch *watch);
+void btbh_gpu_alloc_watch_print(const BTBHGPUAllocWatch *watch, const char *origin, const char *purpose,
+    const char *what, const char *function);
+/* The purpose the calling thread's watches name from now on (NULL: their site's); returns the one before, to put back.
+   And the current one. */
+const char *btbh_gpu_alloc_purpose_swap(const char *purpose);
+const char *btbh_gpu_alloc_purpose(void);
+/* A frame's start (the catch-all, on the counted device's thread), a canvas present's end (the frame count). */
+void btbh_gpu_alloc_frame_report(SDL_GPUDevice *gpu);
+void btbh_gpu_alloc_frame_presented(void);
+/* The core's resources made while the log is at level 2, by handle: what they are (one token), where they were made,
+   for naming SDL's copies of them (btbh_gpu_device.c). */
+void btbh_gpu_alloc_name_note(const void *resource, const char *what, const char *function);
+bool btbh_gpu_alloc_name_find(const void *resource, char *out, size_t capacity);
+/* Test-only: the last BTBH_GPU_ALLOC and BTBH_GPU_ALLOC_FRAME lines (empty: none yet) and how many were printed. */
+void btbh_gpu_alloc_test_lines(char *named, char *frame, size_t capacity, uint64_t *named_lines,
+    uint64_t *frame_lines);
+/* Test-only: how many BTBH_GPU_ALLOC lines named an allocation or a binding (a creation or SDL's copy; not a free
+   alone). */
+uint64_t btbh_gpu_alloc_test_made_lines(void);
 /* Test-only (btbh_gpu_geometry_reuse_smoke, since 0.40.0's review): the counted device and its counters exchanged with
    *gpu and *counters (any pointers: the counters are read as the patch's struct, never through gpu), so a test can
    stand a counted device in for a second one, or attach zeroed counters without the patch. Restore the pair after. */

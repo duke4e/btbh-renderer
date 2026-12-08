@@ -2835,6 +2835,14 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_scene_prewarm_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_scene_prewarm_smoke COMMAND btbh_gpu_scene_prewarm_smoke)
         set_tests_properties(btbh_gpu_scene_prewarm_smoke PROPERTIES SKIP_RETURN_CODE 77)
+        # btbh_gpu_window_scene_prewarm_frame_copies (0.41.0): with two frames in flight (a fence each, as a swapchain
+        # throttles them) a window without the copies names SDL's copies in the frames after its first, one with them
+        # names none (BTBH_GPU_LOG_LOADS=2's lines, with patches/sdl-vk-pipeline-cache.patch's counters; n/a without).
+        add_test(NAME btbh_gpu_scene_frame_copies_smoke COMMAND btbh_gpu_scene_prewarm_smoke)
+        set_tests_properties(btbh_gpu_scene_frame_copies_smoke PROPERTIES
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "BTBH_SMOKE_BENCH=inflight-copies"
+        )
 
         # The lazy creation log and the upload staging budget (0.11.0): what cold frames make is logged, prewarmed
         # frames log nothing a prewarm covers, frames are the same with the log and the budget or without, and every
@@ -3042,6 +3050,36 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_dependencies(btbh_gpu_geometry_reuse_smoke btbh_gpu_shaders)
         add_test(NAME btbh_gpu_geometry_reuse_smoke COMMAND btbh_gpu_geometry_reuse_smoke)
         set_tests_properties(btbh_gpu_geometry_reuse_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+        # 0.41.0's load-screen reserves (btbh_gpu_window_staging_reserve, _stats; the named allocations at
+        # BTBH_GPU_LOG_LOADS=2; SDL's per-thread memory counters; call=font).
+        add_executable(btbh_gpu_load_reserves_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_load_reserves_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_load_reserves_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_load_reserves_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_load_reserves_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_load_reserves_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_load_reserves_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(NAME btbh_gpu_load_reserves_smoke COMMAND btbh_gpu_load_reserves_smoke)
+        set_tests_properties(btbh_gpu_load_reserves_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # BTBH_GPU_SCENE_RUNS=verify (0.13.0): the smokes whose scenes have same-material runs (RFC 0011), again in the
         # debug mode, where every draw that continues a run rebuilds what it would push and bind without the run and

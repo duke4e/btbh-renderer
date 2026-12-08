@@ -3286,6 +3286,63 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
 #define BTBH_GPU_HAS_UPLOAD_STAGING_BUDGET 1
 /* The upload staging budget a Vulkan device starts with (since 0.13.0). */
 #define BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET (32u * 1024u * 1024u)
+/* The upload staging pool now (since 0.41.0, btbh_gpu_window_staging_stats and _reserve). */
+typedef struct BTBHGPUStagingStats {
+    uint32_t chunks;                        /* pooled transfer buffers, the reserved ones included (at most 16) */
+    uint32_t reserved_chunks;               /* btbh_gpu_window_staging_reserve's */
+    uint64_t pooled_bytes;                  /* every chunk's size, summed */
+    uint64_t reserved_bytes;                /* the reserved chunks' */
+    uint64_t largest_chunk_bytes;
+    uint64_t largest_reserved_chunk_bytes;  /* the largest upload the pool takes beyond the budget */
+    uint64_t budget_bytes;                  /* btbh_gpu_device_set_upload_staging_budget's: it caps the other chunks */
+    uint64_t chunks_made;                   /* since the pool started (its growth: an allocation each on Vulkan) */
+    uint64_t chunks_dropped;                /* trimmed, dropped for room or a slot, released with the reserve */
+    uint32_t reserved[8];                   /* 0 */
+} BTBHGPUStagingStats;
+/* The window's device's upload staging pool now (since 0.41.0). Before and after a load: chunks_made moving means the
+   pool grew (on Vulkan a transfer buffer is an allocation of its own: on an Adreno 650 15 to 30 ms for 32 MiB).
+   BTBH_GPU_OK (all 0 when another device has the pool, or none does); BTBH_GPU_INVALID_ARGUMENT for a NULL window or
+   stats, a window not claimed, a device NULL or shut down. Threads: any (the pool has a lock of its own). */
+BTBHGPUResult btbh_gpu_window_staging_stats(
+    BTBHGPUWindow *window,
+    BTBHGPUStagingStats *stats
+);
+/* Makes the upload staging pool's chunks now and keeps them (since 0.41.0, for Be The Bullet Hell v2's load screen):
+   the uploads of the frames after it (a picker's models and textures) then take ranges of chunks made at load, not of
+   a chunk made by the first frame that needs one. On Vulkan each chunk is a transfer buffer and an allocation of its
+   own, so this moves that cost here (BTBH_GPU_LOG_LOADS=2 names each one purpose=staging_reserve).
+   It makes chunks of one size until the reserved chunks of at least that size hold `bytes`: a power of two of at least
+   4 MiB that holds largest_upload_bytes (the biggest single upload the frames make: a texture's pixels with its mips,
+   a model's geometry), doubled until at most 4 such chunks hold `bytes`. Reserved chunks already that big count, so
+   calling it again with the same arguments makes nothing (v2: at the game's load, again at each picker opening), and a
+   call with a smaller size is met by bigger chunks. The reserved chunks stand outside the budget
+   (btbh_gpu_device_set_upload_staging_budget, which caps the other chunks): no trim, no budget change and no drop for
+   room takes them, and uploads use them as any chunk (once the GPU has finished every upload that read one), an upload
+   above the budget too when a reserved chunk holds it. bytes 0 releases the reserve: its chunks are the pool's like any
+   other, trimmed to the budget now (SDL frees their memory at a later presented frame).
+   A device without a budget (Metal's default, or a budget of 0) gets the pool's reuse for the reserved chunks only.
+   BTBH_GPU_OK; BTBH_GPU_INVALID_ARGUMENT, with nothing made and SDL's error set, for a NULL window, a window not
+   claimed, a device NULL or shut down, another device holding the pool, bytes or largest_upload_bytes above
+   BTBH_GPU_STAGING_RESERVE_MAX_BYTES, or chunks that would pass BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS reserved chunks or
+   BTBH_GPU_STAGING_RESERVE_MAX_BYTES reserved bytes; BTBH_GPU_DEVICE_FAILURE when a chunk can't be made (SDL's error)
+   or every slot of the pool is lent: the chunks made before it stay reserved. stats (NULL: not written): the pool
+   afterwards, on success and failure alike (but the refusals). Threads: any (the pool has a lock of its own; the
+   chunks are made outside it). */
+BTBHGPUResult btbh_gpu_window_staging_reserve(
+    BTBHGPUWindow *window,
+    uint64_t bytes,
+    uint64_t largest_upload_bytes,
+    BTBHGPUStagingStats *stats
+);
+/* The most btbh_gpu_window_staging_reserve keeps (since 0.41.0): 512 MiB in all, and 8 chunks of the pool's 16 (the
+   other 8 stay for the budget's). A phone's GPU memory is its CPU's: about 16 times what v2's picker needs (a 32 MiB
+   chunk for its largest upload), so a units slip or a negative size cast to uint64_t is refused, not met by
+   allocations until Android ends the game. */
+#define BTBH_GPU_STAGING_RESERVE_MAX_BYTES (512ull * 1024ull * 1024ull)
+#define BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS 8u
+/* Defined when btbh_gpu_window_staging_reserve, btbh_gpu_window_staging_stats and BTBHGPUStagingStats exist (since
+   0.41.0). */
+#define BTBH_GPU_HAS_STAGING_RESERVE 1
 /* Upload batching (since 0.26.1, for Be The Bullet Hell v2's start on Android; nothing to call). A load's uploads made
    on the thread that made the device (models' primitives and BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS meshes, textures
    made, loaded, as arrays or heightfields, custom meshes made with buffers of their own) are recorded into one command
@@ -3379,7 +3436,35 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
    grow, one aligned 64-bit load each on the 64-bit targets the renderer builds for). Since 0.40.0's review, each line
    ends with origin=: renderer for a texture the renderer makes for itself (a font atlas, the scene's fallback textures
    and grey ramp, the SMAA lookup), host for the rest, so a reader of the log doesn't take the renderer's textures for
-   the host's. */
+   the host's.
+   Since 0.41.0 (for v2's first frames after its load screen, which allocated where the log couldn't say whose):
+   - A font load (btbh_gpu_window_font_load, _ex) is a load call of its own, call=font with the font's path, counted
+     with the textures; its atlas counts inside it (until 0.40.0 the atlas's own line said call=texture origin=renderer
+     path=-).
+   - With memory counters version 2 (the same patch since 0.41.0) allocs=, alloc_mib=, alloc_ms= and frees= count the
+     calling thread's own allocations, every device's, so a call isn't charged with another thread's; the line says so
+     with alloc_counts=thread (before origin=), and alloc_counts=device with version 1 (the device's, as before).
+   - BTBH_GPU_LOG_LOADS=2 names every allocation the renderer makes outside a load call, with the per-thread counters
+     (none without them): a line "BTBH_GPU_ALLOC frame= origin= purpose= site= allocs= alloc_mib= alloc_ms= frees=
+     freed_mib= binds= bound_mib= defrag_moves= block_mib= type= host_visible= request_mib= request= size_class= what="
+     for each SDL call of the core that made or may copy a GPU resource and moved the thread's counters: frame= the
+     canvas presents so far; origin= renderer or host (a host's call that isn't a load call: a render target, a custom
+     mesh, an instance buffer); purpose= what it is for (staging_pool: the staging pool's growth; staging_reserve:
+     btbh_gpu_window_staging_reserve's chunks; staging_own: an upload's own buffer; scene_target, scene_buffer,
+     first_draw_buffer: a scene's targets and buffers, the per-frame upload buffers made at its first draw;
+     canvas_target, canvas_buffer; cycle: a copy SDL made of a resource a submitted frame still uses, a cycled target
+     or buffer (frame_copies: btbh_gpu_window_scene_prewarm_frame_copies'); submit: SDL's cleanup at a submit, its
+     defragmentation's moves (what=defrag); texture: a host's texture or render target; geometry_arena, fsr3,
+     radiance_cascades, readback, ...); site= the function; binds= the resources bound to memory (a copy with room in
+     a block allocates nothing; a fuller heap would); block_mib= and type= the last allocation's block and memory type;
+     request_mib=,
+     request= (image or buffer) and size_class= (small: 2 MiB or less, in a 16 MiB block; large: a block of its size
+     rounded up to 64 MiB; dedicated: a transfer buffer's own) the resource that asked; what= the resource, one token
+     (texture,WxHxD,type,format,levels=,usage; buffer,bytes,usage; transfer,bytes,upload; cycle_of=its names). At each
+     frame's start the counted device's allocations since the last report that no line counted (SDL's own: uniform
+     buffers, descriptor pools; another thread's outside a load call) print as "BTBH_GPU_ALLOC_FRAME frame=
+     since_frame= allocs= alloc_mib= alloc_ms= frees= freed_mib= this_thread_allocs= this_thread_alloc_mib=
+     last_block_mib= last_request_mib=" when there are any. Below level 2 a watched call reads one atomic. */
 double btbh_gpu_monotonic_elapsed_seconds(void);
 BTBHGPUWindow *btbh_gpu_window_create(
     const BTBHGPUWindowDescriptor *descriptor,
@@ -4739,6 +4824,46 @@ BTBHGPUResult btbh_gpu_window_scene_prewarm(
 );
 /* Defined when btbh_gpu_window_scene_prewarm exists (since 0.7.0). */
 #define BTBH_GPU_HAS_SCENE_PREWARM 1
+/* What btbh_gpu_window_scene_prewarm_frame_copies makes copies for (since 0.41.0). */
+typedef struct BTBHGPUSceneFrameCopiesDesc {
+    uint32_t frames_in_flight;    /* 1 to 3: the frames the GPU runs at once (SDL_SetGPUAllowedFramesInFlight; 2 by
+                                     default, 3 for a window that runs three) */
+    uint32_t instance_count;      /* the most transient instances a frame draws (its batches' instance_count summed);
+                                     0: the scene's instance buffers as they are */
+    uint32_t bone_count;          /* the most bone matrices a frame uploads; 0: as they are */
+    uint32_t extra_upload_bytes;  /* the window's upload queue a frame carries (queued mesh and instance buffer
+                                     updates); 0: none */
+    uint32_t reserved[4];         /* 0 */
+} BTBHGPUSceneFrameCopiesDesc;
+/* Makes, at load, the copies of the scene's per-frame resources that SDL makes in the first frames after it (since
+   0.41.0, for Be The Bullet Hell v2's first frames after its load screen). Each frame writes its depth target, the
+   shadow maps it draws, the particle transmittance maps, its upload transfer buffer and its instance, bone and motion
+   buffers with SDL's cycle: while an earlier frame still runs on the GPU, SDL makes another copy of each, so the
+   frames after a load (2 or 3 in flight) each made one: on Vulkan a new memory block when SDL has no room (on an
+   Adreno 650 frame 1 took a 64 MiB block for the depth target's copy, frames 2 and 3 a transfer buffer each, 15 to 30
+   ms an allocation). BTBH_GPU_LOG_LOADS=2 names those (purpose=cycle).
+   Call it on the load screen after btbh_gpu_window_scene_prewarm (whose targets it copies: at that render size and
+   those settings), before the scene's frames. It makes the upload buffers a frame of desc's instances and bones needs
+   (as the present sizes them; never smaller than they are), then writes each of those resources frames_in_flight times
+   with cycle in one command buffer, which it submits and waits for: SDL then holds frames_in_flight copies of each,
+   all free, and the frames take them instead of making their own. Copies SDL already holds are taken, not made again,
+   so a second call makes nothing. The copies go with their resource (a resize or a settings change that makes a
+   target anew, a frame that needs bigger upload buffers). Not copied: the radiance cascades' targets, the volumes'
+   transfer buffers (four take turns), a render into a target's own runtime, the canvas's buffers.
+   The copies hold nothing a frame reads (each frame writes them first): the shadow maps a frame keeps over several
+   frames are drawn again by the next frame. The frames are the same to the byte with or without it.
+   copied_resources (NULL: not written): how many of the scene's resources it wrote (0 until a frame or a prewarm made
+   them). BTBH_GPU_OK; BTBH_GPU_INVALID_ARGUMENT, with nothing done, for a NULL window or desc, a window not claimed, a
+   device NULL or shut down, a window without its scene yet (no prewarm, no present), a scene waiting for its canvas,
+   frames_in_flight outside 1 to 3, sizes past 32 bits, or reserved not 0; BTBH_GPU_DEVICE_FAILURE when SDL fails
+   (SDL's error). Threads: the window's. */
+BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneFrameCopiesDesc *desc,
+    uint32_t *copied_resources
+);
+/* Defined when btbh_gpu_window_scene_prewarm_frame_copies and BTBHGPUSceneFrameCopiesDesc exist (since 0.41.0). */
+#define BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES 1
 /* Defined when BTBHGPUSceneReport.prewarm_created_count exists (since 0.19.1). */
 #define BTBH_GPU_HAS_PREWARM_CREATED_COUNT 1
 // The primary directional shadow map's size in texels (256-8192 each way; by default 2048 x 2048), for

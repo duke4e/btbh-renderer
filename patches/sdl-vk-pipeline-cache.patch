@@ -1,6 +1,7 @@
 sdl-vk-pipeline-cache.patch: a VkPipelineCache for SDL 3.4.22's Vulkan GPU backend, for btbh-renderer's pipeline cache
 (since 0.27.0; BTBHGPUDeviceOptions.pipeline_cache_path, btbh_gpu.h). Hook version 2 (Round 10's diagnostic was 1).
-Since 0.40.0 (RFC 0034) also a counter of the device's memory allocations, for the load log (memory counters version 1).
+Since 0.40.0 (RFC 0034) also a counter of the device's memory allocations, for the load log (memory counters version 1);
+since 0.41.0 also each thread's own (memory counters version 2).
 
 - Applies to SDL release-3.4.22 (external/SDL at 4efb4a0d), C only, one file (src/gpu/vulkan/SDL_gpu_vulkan.c); SDL's
   version, its public headers, its exports and its Java glue are untouched. From the SDL source root (a copy: the
@@ -34,14 +35,96 @@ Since 0.40.0 (RFC 0034) also a counter of the device's memory allocations, for t
   grow; a load racing an allocation on another thread may see it a little late). Two clock reads per allocation or
   free, nothing else; no behaviour changes. The renderer diffs it around each load call for BTBH_GPU_LOG_LOADS=2's
   allocs= fields (btbh_gpu.h), so a frame's spike can be tied to an allocation.
+- Memory counters version 2 (since btbh-renderer 0.41.0): the struct's version is 2, its size grows by one pointer
+  appended after freeNS, void (SDLCALL *readThreadCounters)(void *counters, Uint32 size), and version 1's fields stay
+  where they were (a reader of version 1 checks version >= 1 and size >= its own struct's, and still works). It copies
+  the calling thread's own counters, at most `size` bytes of { Uint32 version = 1; Uint32 size; Uint64 allocations,
+  allocatedBytes, allocateNS, allocateFailures, frees, freedBytes, freeNS, lastAllocationBytes, lastRequestBytes;
+  Uint32 lastMemoryTypeIndex, lastFlags; Uint64 binds, boundBytes, lastBindBytes, defragMoves; Uint32 lastBindFlags,
+  reserved; } (all zero before the thread's first allocation): the vkAllocateMemory and vkFreeMemory calls made on
+  that thread, on every device, kept in a thread-local struct (__declspec(thread) with MSVC, __thread elsewhere) that
+  only that thread writes and reads, so it needs no lock and is never torn. The last allocation's details name it:
+  its block's size and memory type index, and the binding that asked for it (the resource's memory requirement;
+  lastFlags 1 host visible, 2 an image, else a buffer, 4 dedicated: a transfer buffer). binds counts every resource
+  bound to memory in VULKAN_INTERNAL_BindResourceMemory (a texture, buffer or transfer buffer made, a cycled copy, a
+  defragmentation's move), whether it found room in a block or took a new one (lastBindFlags 8), so a device with
+  room to spare shows what a fuller one allocates for; defragMoves the resources VULKAN_INTERNAL_DefragmentMemory made
+  again (a submit's: SDL marks its fragmented blocks whenever a binding needs a new block, and each later submit moves
+  one block's resources). Frees happen where SDL frees an empty block: a submit's or a wait's cleanup, on the thread
+  that submits or waits. The renderer counts a load call's (and since 0.41.0 each named allocation's) own thread only, so a call on
+  another thread at the same time no longer counts it too.
 - Drop this patch once SDL has a pipeline cache of its own (libsdl-org/SDL#11629): the renderer's checks and its file
   stay, its hook lookup then reads SDL's API instead.
 
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..437831a 100644
+index f4da635..8d87905 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -1218,6 +1218,26 @@ struct VulkanRenderer
+@@ -1114,6 +1114,63 @@ typedef struct VulkanFeatures
+ 
+ // Context
+ 
++/* BTBH patch (memory counters version 2; btbh-renderer 0.41.0): the calling thread's own vkAllocateMemory and
++ * vkFreeMemory calls, every device's, kept by the thread that makes them, so a reader can tell its own thread's
++ * allocations from another's. No lock: only the thread itself writes them, and only it reads them (readThreadCounters
++ * in the device's counters, below). The last allocation's details name it: its block's size and memory type, and the
++ * resource whose binding asked for it (its memory requirement, image or buffer, dedicated or not). */
++typedef struct BTBHVulkanThreadMemoryCounters
++{
++    Uint32 version;             // 1
++    Uint32 size;                // sizeof(BTBHVulkanThreadMemoryCounters)
++    Uint64 allocations;         // this thread's vkAllocateMemory calls that succeeded
++    Uint64 allocatedBytes;      // their sizes
++    Uint64 allocateNS;          // the time in vkAllocateMemory, failed calls included
++    Uint64 allocateFailures;
++    Uint64 frees;               // this thread's vkFreeMemory calls (a submit's or a wait's cleanup frees empty blocks)
++    Uint64 freedBytes;
++    Uint64 freeNS;
++    Uint64 lastAllocationBytes; // the last allocation that succeeded: its size
++    Uint64 lastRequestBytes;    // the memory requirement of the resource whose binding made it
++    Uint32 lastMemoryTypeIndex;
++    Uint32 lastFlags;           // 1: host visible; 2: for an image (else a buffer); 4: dedicated (a transfer buffer)
++    // Every resource this thread bound to memory (a texture, buffer or transfer buffer made, a cycled copy, a
++    // defragmentation's move), whether it found room in a block or took a new one.
++    Uint64 binds;
++    Uint64 boundBytes;          // their memory requirements
++    Uint64 lastBindBytes;       // the last binding's requirement
++    Uint64 defragMoves;         // the resources SDL's defragmentation made again on this thread (a submit's)
++    Uint32 lastBindFlags;       // the last binding's: as lastFlags, and 8 when it took a new block
++    Uint32 reserved;
++} BTBHVulkanThreadMemoryCounters;
++
++#ifdef _MSC_VER
++static __declspec(thread) BTBHVulkanThreadMemoryCounters VULKAN_INTERNAL_btbhThreadMemoryCounters;
++#else
++static __thread BTBHVulkanThreadMemoryCounters VULKAN_INTERNAL_btbhThreadMemoryCounters;
++#endif
++
++// BTBH patch (memory counters version 2): copies the calling thread's counters (all zero before its first allocation)
++// into `counters`, at most `size` bytes of them.
++static void SDLCALL VULKAN_INTERNAL_BTBHReadThreadMemoryCounters(void *counters, Uint32 size)
++{
++    BTBHVulkanThreadMemoryCounters copy = VULKAN_INTERNAL_btbhThreadMemoryCounters;
++    copy.version = 1;
++    copy.size = (Uint32)sizeof(copy);
++    if (counters != NULL) {
++        SDL_memcpy(counters, &copy, SDL_min((size_t)size, sizeof(copy)));
++    }
++}
++
++// BTBH patch (memory counters version 2): a resource bound to memory on this thread.
++static void VULKAN_INTERNAL_BTBHCountBind(VkDeviceSize requiredSize, Uint8 isHostVisible, Uint8 isImage, bool dedicated, bool newBlock)
++{
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.binds += 1;
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.boundBytes += requiredSize;
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.lastBindBytes = requiredSize;
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.lastBindFlags = (isHostVisible ? 1 : 0) | (isImage ? 2 : 0) | (dedicated ? 4 : 0) | (newBlock ? 8 : 0);
++}
++
+ struct VulkanRenderer
+ {
+     VkInstance instance;
+@@ -1218,6 +1275,29 @@ struct VulkanRenderer
      SDL_Mutex *descriptorSetLayoutFetchLock;
      SDL_Mutex *windowLock;
  
@@ -50,11 +133,12 @@ index f4da635..437831a 100644
 +    VkPipelineCache pipelineCache;
 +    size_t pipelineCacheEmptySize;
 +
-+    // BTBH patch (sdl-vk-pipeline-cache, memory counters version 1): every vkAllocateMemory and vkFreeMemory of the
-+    // device, counted under allocatorLock, published as SDL.gpu.device.vulkan.btbh_memory_counters.
++    // BTBH patch (sdl-vk-pipeline-cache, memory counters version 2): every vkAllocateMemory and vkFreeMemory of the
++    // device, counted under allocatorLock, published as SDL.gpu.device.vulkan.btbh_memory_counters. Version 2 (since
++    // btbh-renderer 0.41.0) appends readThreadCounters; version 1's fields are where they were.
 +    struct BTBHVulkanMemoryCounters
 +    {
-+        Uint32 version;         // 1
++        Uint32 version;         // 2
 +        Uint32 size;            // sizeof(struct BTBHVulkanMemoryCounters)
 +        Uint64 allocations;     // vkAllocateMemory calls that succeeded
 +        Uint64 allocatedBytes;  // their sizes
@@ -63,12 +147,14 @@ index f4da635..437831a 100644
 +        Uint64 frees;           // vkFreeMemory calls
 +        Uint64 freedBytes;
 +        Uint64 freeNS;
++        // Version 2: the calling thread's own counts (BTBHVulkanThreadMemoryCounters), every device's.
++        void (SDLCALL *readThreadCounters)(void *counters, Uint32 size);
 +    } btbhMemoryCounters;
 +
      Uint8 defragInProgress;
  
      VulkanMemoryAllocation **allocationsToDefrag;
-@@ -1791,10 +1811,15 @@ static void VULKAN_INTERNAL_DeallocateMemory(
+@@ -1791,10 +1871,19 @@ static void VULKAN_INTERNAL_DeallocateMemory(
       */
      SDL_free(allocation->usedRegions);
  
@@ -77,14 +163,18 @@ index f4da635..437831a 100644
          renderer->logicalDevice,
          allocation->memory,
          NULL);
-+    // BTBH patch (memory counters): under allocatorLock.
-+    renderer->btbhMemoryCounters.freeNS += SDL_GetTicksNS() - btbhStart;
++    // BTBH patch (memory counters): under allocatorLock; the thread's own (version 2) by itself.
++    Uint64 btbhNS = SDL_GetTicksNS() - btbhStart;
++    renderer->btbhMemoryCounters.freeNS += btbhNS;
 +    renderer->btbhMemoryCounters.frees += 1;
 +    renderer->btbhMemoryCounters.freedBytes += allocation->size;
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.freeNS += btbhNS;
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.frees += 1;
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.freedBytes += allocation->size;
  
      SDL_DestroyMutex(allocation->memoryLock);
      SDL_free(allocation);
-@@ -1853,11 +1878,20 @@ static Uint8 VULKAN_INTERNAL_AllocateMemory(
+@@ -1853,11 +1942,30 @@ static Uint8 VULKAN_INTERNAL_AllocateMemory(
  
      allocation->allocator = allocator;
  
@@ -94,18 +184,57 @@ index f4da635..437831a 100644
          &allocInfo,
          NULL,
          &allocation->memory);
-+    // BTBH patch (memory counters): every caller holds allocatorLock (VULKAN_INTERNAL_BindResourceMemory).
-+    renderer->btbhMemoryCounters.allocateNS += SDL_GetTicksNS() - btbhStart;
++    // BTBH patch (memory counters): every caller holds allocatorLock (VULKAN_INTERNAL_BindResourceMemory); the thread's
++    // own (version 2) by itself.
++    Uint64 btbhNS = SDL_GetTicksNS() - btbhStart;
++    renderer->btbhMemoryCounters.allocateNS += btbhNS;
++    VULKAN_INTERNAL_btbhThreadMemoryCounters.allocateNS += btbhNS;
 +    if (result == VK_SUCCESS) {
 +        renderer->btbhMemoryCounters.allocations += 1;
 +        renderer->btbhMemoryCounters.allocatedBytes += allocationSize;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.allocations += 1;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.allocatedBytes += allocationSize;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.lastAllocationBytes = allocationSize;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.lastMemoryTypeIndex = memoryTypeIndex;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.lastFlags = isHostVisible ? 1 : 0;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.lastRequestBytes = 0;
 +    } else {
 +        renderer->btbhMemoryCounters.allocateFailures += 1;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.allocateFailures += 1;
 +    }
  
      if (result != VK_SUCCESS) {
          // Uh oh, we couldn't allocate, time to clean up
-@@ -5071,6 +5105,11 @@ static void VULKAN_DestroyDevice(
+@@ -2069,6 +2177,7 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
+                 }
+             }
+ 
++            VULKAN_INTERNAL_BTBHCountBind(requiredSize, isHostVisible, image != VK_NULL_HANDLE, dedicated, false); // BTBH patch
+             *pMemoryUsedRegion = usedRegion;
+             return 1;
+         }
+@@ -2097,6 +2206,12 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
+         isHostVisible,
+         &allocation);
+ 
++    // BTBH patch (memory counters version 2): the resource that asked for the thread's last allocation.
++    if (allocationResult != 0) {
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.lastRequestBytes = requiredSize;
++        VULKAN_INTERNAL_btbhThreadMemoryCounters.lastFlags |= (image != VK_NULL_HANDLE ? 2 : 0) | (dedicated ? 4 : 0);
++    }
++
+     // Uh oh, we're out of memory
+     if (allocationResult == 0) {
+         SDL_UnlockMutex(renderer->allocatorLock);
+@@ -2159,6 +2274,7 @@ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
+         }
+     }
+ 
++    VULKAN_INTERNAL_BTBHCountBind(requiredSize, isHostVisible, image != VK_NULL_HANDLE, dedicated, true); // BTBH patch
+     *pMemoryUsedRegion = usedRegion;
+     return 1;
+ }
+@@ -5071,6 +5187,11 @@ static void VULKAN_DestroyDevice(
      SDL_DestroyMutex(renderer->descriptorSetLayoutFetchLock);
      SDL_DestroyMutex(renderer->windowLock);
  
@@ -117,7 +246,7 @@ index f4da635..437831a 100644
      renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
      renderer->vkDestroyInstance(renderer->instance, NULL);
  
-@@ -5088,6 +5127,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
+@@ -5088,6 +5209,156 @@ static SDL_PropertiesID VULKAN_GetDeviceProperties(
      return renderer->props;
  }
  
@@ -274,7 +403,7 @@ index f4da635..437831a 100644
  static DescriptorSetCache *VULKAN_INTERNAL_AcquireDescriptorSetCache(
      VulkanRenderer *renderer)
  {
-@@ -6614,10 +6803,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -6614,10 +6885,10 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -287,7 +416,7 @@ index f4da635..437831a 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -6750,9 +6939,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
+@@ -6750,9 +7021,10 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
      vkShaderCreateInfo.basePipelineHandle = (VkPipeline)VK_NULL_HANDLE;
      vkShaderCreateInfo.basePipelineIndex = 0;
  
@@ -299,15 +428,28 @@ index f4da635..437831a 100644
          1,
          &vkShaderCreateInfo,
          NULL,
-@@ -12892,6 +13082,13 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -11019,6 +11291,11 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+     for (Uint32 i = 0; i < allocation->usedRegionCount; i += 1) {
+         VulkanMemoryUsedRegion *currentRegion = allocation->usedRegions[i];
+ 
++        // BTBH patch (memory counters version 2): each resource made again here (its binding counts as a bind too).
++        if (currentRegion->isBuffer ? !currentRegion->vulkanBuffer->markedForDestroy : !currentRegion->vulkanTexture->markedForDestroy) {
++            VULKAN_INTERNAL_btbhThreadMemoryCounters.defragMoves += 1;
++        }
++
+         if (currentRegion->isBuffer && !currentRegion->vulkanBuffer->markedForDestroy) {
+             VulkanBuffer *newBuffer = VULKAN_INTERNAL_CreateBuffer(
+                 renderer,
+@@ -12892,6 +13169,14 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
          return NULL;
      }
  
 +    // BTBH patch (sdl-vk-pipeline-cache)
 +    VULKAN_INTERNAL_BTBHCreatePipelineCache(renderer, props);
-+    // BTBH patch (memory counters, version 1): published on every device, whatever the creation properties.
-+    renderer->btbhMemoryCounters.version = 1;
++    // BTBH patch (memory counters, version 2): published on every device, whatever the creation properties.
++    renderer->btbhMemoryCounters.version = 2;
 +    renderer->btbhMemoryCounters.size = (Uint32)sizeof(renderer->btbhMemoryCounters);
++    renderer->btbhMemoryCounters.readThreadCounters = VULKAN_INTERNAL_BTBHReadThreadMemoryCounters;
 +    SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.vulkan.btbh_memory_counters", &renderer->btbhMemoryCounters);
 +
      // FIXME: just move this into this function
