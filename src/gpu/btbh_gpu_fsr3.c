@@ -537,8 +537,9 @@ bool btbh_gpu_fsr3_prepare(
     }
     if (runtime->pipelines[0] == NULL) {
         if (shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB) {
-            /* The MSL that SDL_shadercross makes for six of the passes collides with SDL_GPU's Metal compute
-               bindings, so they are not built as metallibs yet: Metal keeps FSR 1. */
+            /* Six of the passes are not built as metallibs yet (CMakeLists.txt): the MSL 2.4 that SDL_shadercross
+               makes for three of them gives two resources one texture index, and the other three are MSL 3.1 (since
+               0.40.0), which needs macOS 14. Metal keeps FSR 1. */
             runtime->unavailable = true;
             btbh_gpu_fsr3_message(message, message_capacity, "FSR3 is not available on Metal yet", NULL);
             return false;

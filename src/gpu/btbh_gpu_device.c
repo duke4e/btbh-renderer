@@ -320,6 +320,9 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
     btbh_gpu_staging_start(device, descriptor->backend);
     /* (Since 0.26.1: this thread's uploads are batched, btbh_gpu_internal.h.) */
     btbh_gpu_upload_batch_start(device->gpu);
+    /* (Since 0.40.0: BTBH_GPU_DEBUG_TEXTURE_MIP_HASH's and BTBH_GPU_DEBUG_MIPS's line, once a process, when either is
+       set.) */
+    btbh_gpu_texture_debug_say(device->gpu);
     /* (Since 0.27.0: counted among the live devices; the last one's shutdown stops the decode workers.) */
     device->live_counted = true;
     (void)SDL_AddAtomicInt(&btbh_gpu_live_devices, 1);
@@ -2260,6 +2263,8 @@ void btbh_gpu_upload_batch_stop(SDL_GPUDevice *device) {
     /* (From any thread: the device is going, so no other command buffer of its thread can still be recorded. What
        the batch copied finishes before the staging pool lets go of its chunks: its wait for the GPU.) */
     btbh_gpu_upload_batch_submit(found, BTBH_GPU_UPLOAD_FLUSH_RELEASE);
+    /* (Since 0.40.0: BTBH_GPU_DEBUG_TEXTURE_MIP_HASH's read-backs still waiting, before the device goes.) */
+    btbh_gpu_texture_mip_hash_settle(device, true, "shutdown");
     btbh_gpu_upload_print(device, true);
     SDL_LockSpinlock(&btbh_gpu_upload_lock);
     SDL_zerop(found);
@@ -2394,6 +2399,9 @@ void btbh_gpu_upload_batch_flush(SDL_GPUDevice *device, BTBHGPUUploadFlush reaso
 
 void btbh_gpu_upload_batch_frame_start(SDL_GPUDevice *device) {
     btbh_gpu_upload_batch_flush(device, BTBH_GPU_UPLOAD_FLUSH_FRAME);
+    /* (Since 0.40.0: BTBH_GPU_DEBUG_TEXTURE_MIP_HASH's read-backs of the textures this thread uploaded, their uploads
+       just submitted; one atomic read when none waits.) */
+    btbh_gpu_texture_mip_hash_settle(device, false, "frame");
     btbh_gpu_upload_print(device, false);
     /* (Since 0.27.0: BTBH_GPU_LOG_LOADS's sums after a load; nothing when none was timed, one atomic read.) */
     btbh_gpu_load_times_report(false);

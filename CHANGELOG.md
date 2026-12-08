@@ -33,6 +33,12 @@ shader changes (164, byte for byte). Design, the proof, v2's answers and the pho
 [RFC 0034](docs/rfc/0034-upload-hitches.md) (on `feature/rfc-0034-upload-hitches`), "v2's answers and phase 1 as
 settled".
 
+Also in 0.40.0, on `feature/0.40.0-mip-debug` (from `release/0.40.0` at `69d28239b`), for v2's roof-gear icon on
+the Xiaomi: a card that samples `icons.png` (512 × 128, RGBA8 sRGB, trilinear, near its level 2) draws other texels in
+each process, while a 1-mip copy of it and every square texture hold still. Two debug switches for the mips (Added)
+and a fix: on Vulkan a texture whose sides differ no longer has its mips made by SDL's GenerateMipmaps, which blits its
+last levels at zero height (Fixed). The same bytes on this PC; whether it stills the icon is the phone's to say.
+
 #### Added
 
 - **`btbh_gpu_window_geometry_reserve(window, vertex_bytes, index_bytes, stats)`:** opens blocks of the arena's size
@@ -110,6 +116,40 @@ settled".
   `vertexBytes`, `indexBytes` and `largestRangeBytes`; `GPUWindowProbe.updateTexture(_:rgba8:x:y:width:height:batched:)`
   and `GPUPlatform.updateTexture`. Internal, as `createModel(_:)` is.
 
+- **Two debug switches for the mips** (`btbh_gpu_texture.c`; the header has them before `BTBHGPUSceneDepthCompare`).
+  Off by default, read with `SDL_getenv` once a process (at the first texture made with mips, or at the device's
+  creation when either is set); trailing whitespace ignored.
+  - **`BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=1`, or `=<width>x<height>`** (`=512x128`: that size only): every texture made or
+    updated with mips (from pixels, a file, an array; `btbh_gpu_texture_update_rgba8` and `_ex`), at most 64 a
+    process, is read back once the GPU has made its mips: every level of every layer, in a command buffer of its own
+    after the upload's, its fence waited for. An upload in the device thread's batch is read back at the next frame's
+    start (`read=frame`), after the batch's submit; one in a command buffer of its own (another thread, a plain
+    update, `BTBH_GPU_UPLOAD_BATCH=0`) in the call (`read=call`); one still waiting when the device shuts down, then
+    (`read=shutdown`). One line a level on stdout, the level's FNV-1a 64:
+
+    ```
+    BTBH_GPU_DEBUG_TEXTURE_MIP_HASH n=1 made 512x128 rgba8_srgb layers=1 levels=10 mips=own layer=0 level=2 128x32
+    fnv1a64=73b2063b0f08563d read=frame source=pixels
+    ```
+
+    `n` counts the textures read back; `mips=` says how the mips were made (`own`, `sdl`, `cpu`); `source=` is the
+    file's path (its last 159 characters), `pixels`, `array` or the update's region. Two processes that load the same
+    file print the same lines, unless the GPU made other bytes. The read-back stalls for the GPU: debugging only.
+  - **`BTBH_GPU_DEBUG_MIPS=own|sdl|cpu`:** how a texture's mips are made. `own`: on Vulkan every texture, square ones
+    too, gets the renderer's blits (each level from the one above, both sides at least one texel, linear, every
+    layer); SDL's GenerateMipmaps is never called. `sdl`: every texture SDL's GenerateMipmaps, then on Vulkan its
+    zero-extent levels blitted again, as from 0.14.1 to 0.39.0 (the way back from the fix). `cpu`: an RGBA8, BGRA8 or
+    R8 texture's levels filtered on the CPU from the pixels given (kept while the texture lives), each from the one
+    above at its texels' centres (the 2 × 2 mean where a side halves; sRGB colour in linear), and uploaded with level
+    0: no blit at all. Another format, or `own` off Vulkan: the default.
+  - **The device's line:** while either is set (not empty), the device's creation says once a process each one's
+    value, what it does and the driver:
+
+    ```
+    BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=512x128 (on: the textures of 512x128 made or updated with mips, at most 64 a
+    process), BTBH_GPU_DEBUG_MIPS=sdl (on: SDL's GenerateMipmaps, then on Vulkan the levels it blits at zero width or
+    height blitted again, as before 0.40.0); the device's driver: vulkan (said once a process)
+    ```
 #### Changed
 
 - **The geometry arenas reuse freed ranges** (`btbh_gpu_model.c`). Until 0.40.0 an arena placed each range after the
@@ -133,6 +173,16 @@ settled".
 - **`btbh_gpu.h`:** `BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS`' note (a destroyed shared mesh's range is reused, not a
   hole); the load log's paragraph; the create-prepared note (3).
 
+- **Comments:** the FSR 3 passes that make no metallib (`CMakeLists.txt`, `btbh_gpu_fsr3.c`). Since 0.40.0's MSL 3.1
+  three of them no longer give two resources one Metal index (checked in this build's MSL); the comment said all six
+  did. Three (`accumulate`, `luma_instability`, `prepare_reactivity`) still do at MSL 2.4; the other three
+  (`luma_pyramid`, `prepare_inputs`, `shading_change_pyramid`) need MSL 3.1, so macOS 14.
+- **`btbh_gpu_scene_mid_tier_smoke` on Metal only:** its reflection pairs (the plain file against the twin, 128 pairs)
+  wait for a later try only on the bit's own question. On Metal the twin isn't held to the plain file's bytes (its
+  fast math; not asserted there), but a pair apart still took all 16 tries, 200 ms apart, about 3 s a pair. The likely
+  cause of the Mac's 439 s in 0.39.0's `check.sh`, against 138 s in its check before (436 against 137 under
+  `runs_verify`): 0.39.0 changed the twins, and 100 pairs apart would be about 300 s. Not run on Metal here; every
+  assertion stays, and elsewhere the loop is unchanged (9.7 s on this PC).
 #### Fixed
 
 - **`btbh_gpu_texture_update_rgba8` and `_ex` refuse a texture that isn't RGBA8 or RGBA8 sRGB** (from before 0.40.0,
@@ -142,6 +192,32 @@ settled".
   staging range of 4, past its end. Now `BTBH_GPU_INVALID_ARGUMENT`, batched or not. No check updated such a texture;
   a host that did gets the refusal.
 
+- **A non-square texture's mip chain on Vulkan, from SDL's zero-extent blits** (`btbh_gpu_texture.c`, since SDL 3.4's
+  GenerateMipmaps). `VULKAN_GenerateMipmaps` (`external/SDL/src/gpu/vulkan/SDL_gpu_vulkan.c` 9194-9290) sizes each
+  level as the base's width and height shifted right, without the clamp to one texel that its D3D12 backend has. In a
+  texture whose sides differ, the levels past the short side's last texel get blits of zero height or width: levels 8
+  (2 × 0) and 9 (1 × 0) of a 512 × 128, whose level 9 also reads a source of zero height. Vulkan forbids a destination
+  of zero width or height (`VUID-vkCmdBlitImage-dstOffsets-12518` and `-12519`, and `-12520` for depth), so what a
+  driver does with them is undefined. From 0.14.1 to 0.39.0 the renderer blitted those levels again after SDL's, but
+  SDL's invalid blits stayed in the command buffer, between the barriers of the levels before and after them.
+  - **Since 0.40.0** such a texture never goes to SDL on Vulkan: the renderer blits every level from the one above
+    with `SDL_BlitGPUTexture`, both sides at least one texel, linear, layer by layer. For every level SDL sizes right
+    that is the same `vkCmdBlitImage` (regions, filter, layouts) with the same barriers: each call takes the level
+    above from the sampled layout to the transfer source and the level to the transfer destination, and both back
+    after. So the command stream differs from 0.39.0's only by SDL's zero-extent blits. Square textures and Metal keep
+    SDL's GenerateMipmaps; `BTBH_GPU_DEBUG_MIPS=sdl` brings the old way back.
+  - **The same bytes on this PC:** in the texture mips smoke the new default, `own` and `sdl` (0.39.0's way) make
+    every level of every layer to the byte: 512 × 128 and 64 × 256 sRGB, 256 × 64, 2048 × 1024, 256 × 16, 300 × 75
+    sRGB, a 2-layer 128 × 32 array, and the square controls 512 × 512 and 256 × 256 sRGB.
+  - **What the validation layer says:** the only Khronos validation layer on this PC is Steam's copy (its CEF folder;
+    loaded through a scratch manifest), older than the three VUIDs above, so core validation says nothing about these
+    blits, with or without synchronization validation. Its best-practices checks name them
+    (`BestPractices-DrawState-InvalidExtents`, "vkCmdBlitImage(): pRegions[0].dstOffsets specify a zero-volume
+    area"): 17 in 0.39.0's texture mips smoke (11 destinations, 6 sources), 26 in the new smoke, all of them its
+    `sdl` arm's (17 and 9 by its textures' sizes), so none from the default or `own`. Core and synchronization
+    validation: 0 messages in either smoke.
+  - **Whether it was the icon's noise** is the phone's to say (ADOPT 11): the card samples levels 1 and 2, not 8 and
+    9, but an invalid command may upset more than its own level.
 #### Identity
 
 On this PC (Windows 10, Vulkan, RTX 3070 Ti):
@@ -152,6 +228,12 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
 - **Not run:** the frame identity captures against the base build (no draw path changed: the vertex and index
   buffers, offsets and counts a draw binds come from the same fields).
 
+- **The mips' switches, unset** (on `feature/0.40.0-mip-debug`): the picture smokes of 0.39.0's identity runs (flags,
+  font, target, lift, prewarm, runs, rctops, world, litp, sdf; 421 pictures, 19,113,856 px) against `69d28239b`'s
+  build: 0 differ. The same with `BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=1`, with `BTBH_GPU_DEBUG_MIPS=own` and with
+  `=sdl`: 0 differ each. Those smokes make only square textures with mips (64², 32², 4², arrays of 64²; 45 textures,
+  read back with the hash on), so `own` there is the blits against SDL's for square chains; the non-square default is
+  the texture mips smoke's to prove (Fixed).
 #### Checks
 
 On this PC (Windows 10, Vulkan, RTX 3070 Ti):
@@ -219,6 +301,33 @@ On this PC (Windows 10, Vulkan, RTX 3070 Ti):
   only `testProductionFontAtlasUsesLegacyRaylibRasterizationContract`, which reads `btbh_gpu_font.c` for the atlas's
   create and now looks for the renderer's twin of it (N8).
 
+- **The mips' switches** (on `feature/0.40.0-mip-debug`): **`check.ps1` 96/96** (no new target; built with 6 jobs),
+  **164 shaders** with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`. **`swift test`** with the GPU tests: 316 tests, 2 skipped, 0
+  failures, no compiler warnings. Its first run failed only `testImportedModelTexturesUseLegacyTrilinearMipChain`,
+  which reads `btbh_gpu_texture.c` for the mips' calls; it now looks for the new ones and the renderer's blit.
+- **`btbh_gpu_texture_mips_smoke`** (extended; a hidden window, a debug device; skipped with no device, 77):
+  - **the one-colour checks** of 0.14.1 (2048 × 1024, 64 × 256, 256 × 16, 256 × 256 and a 2-layer array: every level
+    from the one where a side runs out is the colour);
+  - **the four ways:** noise over gradients in nine textures (above), made once a mode (unset, `own`, `cpu`, `sdl`);
+    every level of every layer read back. The default, `own` and `sdl` must be the same bytes, and how each made its
+    mips (`own` for a non-square texture by default on Vulkan, `sdl` for a square one) must be the rule's. `cpu` must
+    be the smoke's own filtering of level 0 within 1: it is 0 apart in every level. Its distance from the default
+    (levels 1 on): within 2 in sRGB (13 % of the bytes 1 or 2 apart, mean 0.13; 300 × 75 within 6, mean 0.17) and
+    within 3 in linear (32 % of the bytes, mean 0.33; the blits' rounding adds up down the chain: the worst levels are
+    the last);
+  - **`BTBH_GPU_DEBUG_MIPS`'s values:** `own`, `Own \n`, `cpu`, `CPU\t` and `sdl` take; ` OWN` (leading space),
+    `owner`, empty and unset are the default;
+  - **`BTBH_GPU_DEBUG_TEXTURE_MIP_HASH`:** a texture batched on the device's thread is read back at the frame's start
+    and not before; a plain update in the call; a batched update at the frame's start; a texture made on another
+    thread in the call; one destroyed before its read-back is dropped; `=256x64` takes a 256 × 64 and not a 512 ×
+    128; `0`, `2`, `512x`, `x128`, `512x128x2`, `0x128` and `yes` are off; of 70 textures the 64th is the last read
+    back. Each read-back's hashes must be FNV-1a 64 of the bytes the smoke reads back itself, level by level;
+  - **`cpu` and updates:** a plain update and a batched one of a 512 × 128 sRGB texture remake its levels from the
+    updated level 0 (the smoke's filtering, 0 apart).
+
+  0.7 s on this PC.
+- **The validation runs** (by hand): the texture mips smoke of this branch and of `69d28239b` under Steam's Khronos
+  validation layer, with synchronization validation, then best practices (Fixed).
 #### Decisions (the renderer's, recorded in the RFC)
 
 - **The retire rule, refined:** free at once when no frame waits for its canvas, retired otherwise. This is the
@@ -309,6 +418,26 @@ reuse is inside the renderer, and v2's geometry and maps draw as before. What v2
    `tools/gpu_cost.py` reads lines, the `BTBH_GPU_COST` ones), so the new fields break nothing.
 10. **`docs/switches.md`:** no row (16-18: v2's code names no load-log variable).
 
+11. **The icon's runs on the phone (the mips' switches).** No code: the variables on a build of this release (v2's
+    pin at the 0.40.0 release's checkout). Each line twice, as two processes, with the icon in view; keep every
+    `BTBH_GPU_DEBUG_TEXTURE_MIP_HASH n=` line and the device's line:
+
+    ```
+    BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=512x128
+    BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=512x128 BTBH_GPU_DEBUG_MIPS=sdl
+    BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=512x128 BTBH_GPU_DEBUG_MIPS=cpu
+    BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=1024x1024
+    ```
+
+    The first is the new default (`mips=own` on `icons.png`'s lines); the second 0.39.0's way; the third makes no
+    blit; the last a square control (the 1024² maps, SDL's chain, `mips=sdl`). Compare the two processes' lines of
+    one setting, then the settings:
+    - **level 0 apart:** the upload, not the mips;
+    - **levels 1 and up apart with `sdl` and not with the default:** SDL's chain; the icon should hold still with the
+      default;
+    - **every level the same across processes, and the icon still noisy:** the bytes a copy reads are stable, so the
+      sampling (the read-back reads the levels by copy, not as the sampler does); `cpu` then tells blits from uploads;
+    - **the default's levels equal to `sdl`'s** (on this PC they are) say the two ways make the same bytes there too.
 #### Known
 
 - **Run only on Windows (Vulkan, RTX 3070 Ti).** The phone's spikes are the Mac's to measure (below).
@@ -327,6 +456,14 @@ reuse is inside the renderer, and v2's geometry and maps draw as before. What v2
 - **The plain update is unchanged** but for the refusal (Fixed): a command buffer of its own, cycling the texture on a
   whole overwrite (SDL makes a second image when the first is still in use).
 
+- **The mips' switches ran only on Windows** (Vulkan, RTX 3070 Ti, driver 621.14); the smoke on Metal is the Mac's
+  (below).
+- **The hash reads the levels by copy** (`vkCmdCopyImageToBuffer`), not through a sampler: equal hashes rule out the
+  mips' bytes, not the sampling.
+- **`cpu` takes four formats** (RGBA8 and BGRA8 with their sRGB twins, R8) and keeps each texture's level 0 on the CPU
+  while it lives; it is a debug mode.
+- **The Khronos layer on this PC predates the zero-extent VUIDs** (Fixed): a current SDK's layer is the check that
+  names them; none was downloaded.
 #### For the Mac (only it can check)
 
 - **On the Xiaomi:** the ABBA again with `BTBH_GPU_LOG_LOADS=2` on an Android build of this patch (its stamp rebuilds
@@ -336,6 +473,10 @@ reuse is inside the renderer, and v2's geometry and maps draw as before. What v2
   (its allocation check prints `n/a` there).
 - **The iPhone's half of Q11** is still open.
 
+- **The mips' switches:** `btbh_gpu_texture_mips_smoke` on Metal (`own` is the default there; `sdl` and the default
+  are SDL's GenerateMipmaps, `cpu` the CPU's chain); on the Xiaomi, ADOPT 11's runs.
+- **The mid tier smoke's time on Metal** (Changed): `check.sh` should take about 300 s less; 0.39.0's log can tell
+  whether the reflection pairs were the cause: "against the twin, N frames apart" with N near 100 (each took 16 tries).
 #### Review 1 (an independent review of `18d1cf12a`)
 
 No blockers; two should-fix findings and thirteen nits, all taken (N2, N3, N8, N9 and N10 in the code, with smoke

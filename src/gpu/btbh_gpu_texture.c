@@ -48,10 +48,14 @@ static void btbh_gpu_texture_unlink(BTBHGPUTexture *texture) {
     texture->next = NULL;
 }
 
+static void btbh_gpu_texture_debug_forget(BTBHGPUTexture *texture);
+
 static void btbh_gpu_texture_release_handles(
     BTBHGPUTexture *texture,
     SDL_GPUDevice *device
 ) {
+    /* (Since 0.40.0: its read-back's wait and its kept level 0, the mips' debug switches.) */
+    btbh_gpu_texture_debug_forget(texture);
     if (device != NULL) {
         if (texture->sampler != NULL) {
             SDL_ReleaseGPUSampler(device, texture->sampler);
@@ -913,51 +917,830 @@ static uint32_t btbh_gpu_texture_levels(
     return generate_mipmaps;
 }
 
-/* Fills a texture's mip chain from its level 0 (every layer). SDL 3.4's Vulkan GenerateMipmaps (release-3.4.2 to
-   3.4.22, and SDL's main so far) sizes each level as the base extent shifted right without clamping it to one texel,
-   as its D3D12 backend does: in a texture whose sides differ, the levels past the short side's last texel get blits of
-   zero height or width and keep whatever the memory held (the 1x1 level of a 2048x1024, levels 7 and 8 of a 256x64). A
-   sampler reaches them on far or steep surfaces and in 2x2 quads across thin edges, and reads bytes that differ from
-   run to run. Those levels are blitted again here, each from the one above, both extents at least one texel: what
-   SDL's clamped blit gives (since 0.14.1). Square textures and the other backends (Metal generates natively) are left
-   as SDL made them. */
-static void btbh_gpu_texture_generate_mipmaps(
+/* ---- The mips' debug switches (since 0.40.0; btbh_gpu.h, before BTBHGPUSceneDepthCompare) ---- */
+
+/* At most this many textures a process are read back for BTBH_GPU_DEBUG_TEXTURE_MIP_HASH: the first ones made or
+   updated with mips (of the size asked for). */
+#define BTBH_GPU_MIP_HASH_TEXTURES 64u
+/* The hashes btbh_gpu_texture_mip_hash_test_last keeps of the last texture read back. */
+#define BTBH_GPU_MIP_HASH_TEST_LEVELS 256u
+
+/* BTBH_GPU_DEBUG_MIPS and BTBH_GPU_DEBUG_TEXTURE_MIP_HASH, read with SDL_getenv once a process (the first texture with
+   mips, or the first device's line), their values without trailing spaces, tabs, CRs and LFs. */
+static SDL_SpinLock btbh_gpu_texture_debug_lock;
+static SDL_AtomicInt btbh_gpu_texture_debug_read;
+static BTBHGPUMipsMode btbh_gpu_texture_debug_mips;
+/* btbh_gpu_texture_mips_test_mode's mode, -1: the variable's. */
+static SDL_AtomicInt btbh_gpu_texture_debug_mips_test = {-1};
+static bool btbh_gpu_texture_debug_hash;
+/* The hash's size, 0 x 0: every size. */
+static uint32_t btbh_gpu_texture_debug_hash_width;
+static uint32_t btbh_gpu_texture_debug_hash_height;
+
+/* `name`'s value and its length without trailing whitespace; 0 when unset or empty. */
+static size_t btbh_gpu_texture_debug_value(const char *name, const char **value) {
+    *value = SDL_getenv(name);
+    if (*value == NULL) {
+        return 0u;
+    }
+    size_t length = strlen(*value);
+    while (length > 0u && ((*value)[length - 1u] == ' ' || (*value)[length - 1u] == '\t' ||
+                           (*value)[length - 1u] == '\r' || (*value)[length - 1u] == '\n')) {
+        length -= 1u;
+    }
+    return length;
+}
+
+/* "<width>x<height>" (or X), each side 1 to 65536 in decimal digits. */
+static bool btbh_gpu_texture_debug_size(const char *value, size_t length, uint32_t *width, uint32_t *height) {
+    uint32_t sides[2] = {0u, 0u};
+    uint32_t side = 0u;
+    size_t digits = 0u;
+    for (size_t index = 0u; index < length; ++index) {
+        const char c = value[index];
+        if (c >= '0' && c <= '9') {
+            sides[side] = sides[side] * 10u + (uint32_t)(c - '0');
+            digits += 1u;
+            if (sides[side] > 65536u) {
+                return false;
+            }
+        } else if ((c == 'x' || c == 'X') && side == 0u && digits > 0u) {
+            side = 1u;
+            digits = 0u;
+        } else {
+            return false;
+        }
+    }
+    if (side != 1u || digits == 0u || sides[0] == 0u || sides[1] == 0u) {
+        return false;
+    }
+    *width = sides[0];
+    *height = sides[1];
+    return true;
+}
+
+/* Reads both variables, once a process (`again`: anew, the tests' hook). */
+static void btbh_gpu_texture_debug_read_switches(bool again) {
+    if (!again && SDL_GetAtomicInt(&btbh_gpu_texture_debug_read) != 0) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_texture_debug_lock);
+    if (again || SDL_GetAtomicInt(&btbh_gpu_texture_debug_read) == 0) {
+        const char *value = NULL;
+        size_t length = btbh_gpu_texture_debug_value("BTBH_GPU_DEBUG_MIPS", &value);
+        btbh_gpu_texture_debug_mips = BTBH_GPU_MIPS_DEFAULT;
+        if (length == 3u && SDL_strncasecmp(value, "own", 3u) == 0) {
+            btbh_gpu_texture_debug_mips = BTBH_GPU_MIPS_OWN;
+        } else if (length == 3u && SDL_strncasecmp(value, "cpu", 3u) == 0) {
+            btbh_gpu_texture_debug_mips = BTBH_GPU_MIPS_CPU;
+        } else if (length == 3u && SDL_strncasecmp(value, "sdl", 3u) == 0) {
+            btbh_gpu_texture_debug_mips = BTBH_GPU_MIPS_SDL;
+        }
+        length = btbh_gpu_texture_debug_value("BTBH_GPU_DEBUG_TEXTURE_MIP_HASH", &value);
+        btbh_gpu_texture_debug_hash = false;
+        btbh_gpu_texture_debug_hash_width = 0u;
+        btbh_gpu_texture_debug_hash_height = 0u;
+        if (length == 1u && value[0] == '1') {
+            btbh_gpu_texture_debug_hash = true;
+        } else if (length > 0u && btbh_gpu_texture_debug_size(value, length, &btbh_gpu_texture_debug_hash_width,
+                                      &btbh_gpu_texture_debug_hash_height)) {
+            btbh_gpu_texture_debug_hash = true;
+        }
+        SDL_SetAtomicInt(&btbh_gpu_texture_debug_read, 1);
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_texture_debug_lock);
+}
+
+/* Whether BTBH_GPU_DEBUG_TEXTURE_MIP_HASH is on (any size). */
+static bool btbh_gpu_texture_mip_hash_on(void) {
+    btbh_gpu_texture_debug_read_switches(false);
+    return btbh_gpu_texture_debug_hash;
+}
+
+static BTBHGPUMipsMode btbh_gpu_texture_mips_mode(void) {
+    btbh_gpu_texture_debug_read_switches(false);
+    const int test = SDL_GetAtomicInt(&btbh_gpu_texture_debug_mips_test);
+    return test >= 0 ? (BTBHGPUMipsMode)test : btbh_gpu_texture_debug_mips;
+}
+
+void btbh_gpu_texture_debug_say(SDL_GPUDevice *device) {
+    static SDL_AtomicInt said;
+    const char *mips = SDL_getenv("BTBH_GPU_DEBUG_MIPS");
+    const char *hash = SDL_getenv("BTBH_GPU_DEBUG_TEXTURE_MIP_HASH");
+    if (((mips == NULL || mips[0] == '\0') && (hash == NULL || hash[0] == '\0')) ||
+        !SDL_CompareAndSwapAtomicInt(&said, 0, 1)) {
+        return;
+    }
+    btbh_gpu_texture_debug_read_switches(false);
+    const size_t mips_length = btbh_gpu_texture_debug_value("BTBH_GPU_DEBUG_MIPS", &mips);
+    const size_t hash_length = btbh_gpu_texture_debug_value("BTBH_GPU_DEBUG_TEXTURE_MIP_HASH", &hash);
+    const char *driver = device != NULL ? SDL_GetGPUDeviceDriver(device) : NULL;
+    const bool vulkan = driver != NULL && SDL_strcmp(driver, "vulkan") == 0;
+    char hash_words[128];
+    if (!btbh_gpu_texture_debug_hash) {
+        (void)snprintf(hash_words, sizeof(hash_words), "%s",
+            hash_length == 0u ? "off" : "not 1 or <width>x<height>: ignored, off");
+    } else if (btbh_gpu_texture_debug_hash_width == 0u) {
+        (void)snprintf(hash_words, sizeof(hash_words),
+            "on: every texture made or updated with mips, at most %u a process", BTBH_GPU_MIP_HASH_TEXTURES);
+    } else {
+        (void)snprintf(hash_words, sizeof(hash_words),
+            "on: the textures of %ux%u made or updated with mips, at most %u a process",
+            btbh_gpu_texture_debug_hash_width, btbh_gpu_texture_debug_hash_height, BTBH_GPU_MIP_HASH_TEXTURES);
+    }
+    const char *mips_words = "off: the default";
+    switch (btbh_gpu_texture_debug_mips) {
+        case BTBH_GPU_MIPS_OWN:
+            mips_words = vulkan
+                ? "on: every level blitted from the one above, both sides at least 1 texel; never SDL's GenerateMipmaps"
+                : "Vulkan only: the default on this device";
+            break;
+        case BTBH_GPU_MIPS_CPU:
+            mips_words = "on: every level the 2x2 mean of the one above on the CPU (sRGB in linear), uploaded; RGBA8, "
+                         "BGRA8 and R8 textures, others the default";
+            break;
+        case BTBH_GPU_MIPS_SDL:
+            mips_words = "on: SDL's GenerateMipmaps, then on Vulkan the levels it blits at zero width or height blitted "
+                         "again, as before 0.40.0";
+            break;
+        case BTBH_GPU_MIPS_DEFAULT:
+        default:
+            mips_words = mips_length == 0u ? "off: the default" : "not own, cpu or sdl: ignored, the default";
+            break;
+    }
+    (void)fprintf(
+        stdout,
+        "BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=%.*s (%s), BTBH_GPU_DEBUG_MIPS=%.*s (%s); the device's driver: %s (said once a "
+        "process)\n",
+        (int)(hash_length < 32u ? hash_length : 32u),
+        hash != NULL ? hash : "",
+        hash_words,
+        (int)(mips_length < 32u ? mips_length : 32u),
+        mips != NULL ? mips : "",
+        mips_words,
+        driver != NULL ? driver : "?"
+    );
+    (void)fflush(stdout);
+}
+
+void btbh_gpu_texture_mips_test_mode(int mode) {
+    SDL_SetAtomicInt(&btbh_gpu_texture_debug_mips_test, mode >= 0 && mode < BTBH_GPU_MIPS_COUNT ? mode : -1);
+}
+
+/* (BTBH_GPU_DEBUG_MIPS=cpu) The texel's channels a format's CPU chain takes, 0 for a format it doesn't (the default's
+   mips then): 4 for RGBA8 and BGRA8 (*srgb for their sRGB twins: the colour averaged in linear, alpha as it is), 1 for
+   R8. */
+static uint32_t btbh_gpu_texture_cpu_channels(SDL_GPUTextureFormat format, bool *srgb) {
+    *srgb = false;
+    switch (format) {
+        case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB:
+        case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB:
+            *srgb = true;
+            return 4u;
+        case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+        case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM:
+            return 4u;
+        case SDL_GPU_TEXTUREFORMAT_R8_UNORM:
+            return 1u;
+        default:
+            return 0u;
+    }
+}
+
+/* (cpu) Keeps layer `layer` of a texture's level 0 (its rows, tightly packed) for its mips: the CPU's chain reads it at
+   each upload and update. Only with BTBH_GPU_DEBUG_MIPS=cpu, for a format the chain takes. */
+static void btbh_gpu_texture_debug_keep(BTBHGPUTexture *texture, uint32_t layer, const uint8_t *pixels) {
+    bool srgb = false;
+    const uint32_t channels = btbh_gpu_texture_cpu_channels(texture->format, &srgb);
+    if (texture->mip_count <= 1u || channels == 0u || pixels == NULL ||
+        btbh_gpu_texture_mips_mode() != BTBH_GPU_MIPS_CPU) {
+        return;
+    }
+    const uint32_t layers = texture->layer_count > 0u ? texture->layer_count : 1u;
+    const size_t layer_bytes = (size_t)texture->width * texture->height * channels;
+    if (layer >= layers) {
+        return;
+    }
+    if (texture->debug_level0 == NULL) {
+        texture->debug_level0 = (uint8_t *)calloc(layers, layer_bytes);
+        if (texture->debug_level0 == NULL) {
+            return;
+        }
+    }
+    (void)memcpy(texture->debug_level0 + layer_bytes * layer, pixels, layer_bytes);
+}
+
+/* (cpu) An RGBA8 update's rectangle into the kept level 0. */
+static void btbh_gpu_texture_debug_keep_rect(
+    BTBHGPUTexture *texture,
+    const uint8_t *pixels,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height
+) {
+    if (texture->debug_level0 == NULL) {
+        return;
+    }
+    for (uint32_t row = 0u; row < height; ++row) {
+        (void)memcpy(texture->debug_level0 + ((size_t)(y + row) * texture->width + x) * 4u,
+            pixels + (size_t)row * width * 4u, (size_t)width * 4u);
+    }
+}
+
+static SDL_SpinLock btbh_gpu_texture_srgb_lock;
+static SDL_AtomicInt btbh_gpu_texture_srgb_ready;
+static float btbh_gpu_texture_srgb_linear[256];
+
+static void btbh_gpu_texture_srgb_table(void) {
+    if (SDL_GetAtomicInt(&btbh_gpu_texture_srgb_ready) != 0) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_texture_srgb_lock);
+    if (SDL_GetAtomicInt(&btbh_gpu_texture_srgb_ready) == 0) {
+        for (uint32_t index = 0u; index < 256u; ++index) {
+            const float c = (float)index / 255.0f;
+            btbh_gpu_texture_srgb_linear[index] = c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+        }
+        SDL_SetAtomicInt(&btbh_gpu_texture_srgb_ready, 1);
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_texture_srgb_lock);
+}
+
+static uint8_t btbh_gpu_texture_srgb_byte(float linear) {
+    linear = linear < 0.0f ? 0.0f : (linear > 1.0f ? 1.0f : linear);
+    float encoded = linear <= 0.0031308f ? linear * 12.92f : 1.055f * powf(linear, 1.0f / 2.4f) - 0.055f;
+    encoded = encoded < 0.0f ? 0.0f : (encoded > 1.0f ? 1.0f : encoded);
+    return (uint8_t)(encoded * 255.0f + 0.5f);
+}
+
+/* (cpu) A level's texel's two texels along one side in the level above, and the second's weight: the texel's centre
+   mapped into the level above and filtered linearly, clamped at the edges, as vkCmdBlitImage's linear filter samples
+   (where a side halves exactly, the two texels under it, half each; a side of 1 from 1, its texel). */
+static void btbh_gpu_texture_cpu_taps(
+    uint32_t index,
+    uint32_t side,
+    uint32_t above_side,
+    uint32_t *first,
+    uint32_t *second,
+    float *weight
+) {
+    const float u = ((float)index + 0.5f) * (float)above_side / (float)side - 0.5f;
+    const float base = floorf(u);
+    const int32_t texel = (int32_t)base;
+    const int32_t last = (int32_t)above_side - 1;
+    *weight = u - base;
+    *first = (uint32_t)SDL_clamp(texel, 0, last);
+    *second = (uint32_t)SDL_clamp(texel + 1, 0, last);
+}
+
+/* (cpu) One level (`width` x `height`) from the one above it (`above`, `above_width` x `above_height`): each texel
+   filtered linearly from the four texels around its centre in the level above (btbh_gpu_texture_cpu_taps: the 2x2
+   mean where both sides halve exactly, as in a texture of powers of two; an odd side's level as the clamped blit
+   samples it), rounded to the nearest byte; in sRGB the colour filtered in linear. */
+static void btbh_gpu_texture_cpu_level(
+    const uint8_t *above,
+    uint32_t above_width,
+    uint32_t above_height,
+    uint8_t *out,
+    uint32_t width,
+    uint32_t height,
+    uint32_t channels,
+    bool srgb
+) {
+    const float *linear = btbh_gpu_texture_srgb_linear;
+    for (uint32_t y = 0u; y < height; ++y) {
+        uint32_t y0 = 0u;
+        uint32_t y1 = 0u;
+        float wy = 0.0f;
+        btbh_gpu_texture_cpu_taps(y, height, above_height, &y0, &y1, &wy);
+        for (uint32_t x = 0u; x < width; ++x) {
+            uint32_t x0 = 0u;
+            uint32_t x1 = 0u;
+            float wx = 0.0f;
+            btbh_gpu_texture_cpu_taps(x, width, above_width, &x0, &x1, &wx);
+            const uint8_t *t00 = above + ((size_t)y0 * above_width + x0) * channels;
+            const uint8_t *t01 = above + ((size_t)y0 * above_width + x1) * channels;
+            const uint8_t *t10 = above + ((size_t)y1 * above_width + x0) * channels;
+            const uint8_t *t11 = above + ((size_t)y1 * above_width + x1) * channels;
+            uint8_t *texel = out + ((size_t)y * width + x) * channels;
+            for (uint32_t c = 0u; c < channels; ++c) {
+                if (srgb && c < 3u) {
+                    const float top = linear[t00[c]] * (1.0f - wx) + linear[t01[c]] * wx;
+                    const float bottom = linear[t10[c]] * (1.0f - wx) + linear[t11[c]] * wx;
+                    texel[c] = btbh_gpu_texture_srgb_byte(top * (1.0f - wy) + bottom * wy);
+                } else {
+                    const float top = (float)t00[c] * (1.0f - wx) + (float)t01[c] * wx;
+                    const float bottom = (float)t10[c] * (1.0f - wx) + (float)t11[c] * wx;
+                    const float value = top * (1.0f - wy) + bottom * wy + 0.5f;
+                    texel[c] = (uint8_t)(value < 255.0f ? value : 255.0f);
+                }
+            }
+        }
+    }
+}
+
+/* A level's side: the base's shifted, at least 1 texel (as the clamped blits make them). */
+static uint32_t btbh_gpu_texture_level_side(uint32_t side, uint32_t level) {
+    const uint32_t shifted = level < 32u ? side >> level : 0u;
+    return shifted > 0u ? shifted : 1u;
+}
+
+static uint32_t btbh_gpu_texture_align16(uint64_t bytes) {
+    return (uint32_t)((bytes + 15u) & ~(uint64_t)15u);
+}
+
+/* (BTBH_GPU_DEBUG_MIPS=cpu) Levels 1 to `level_count` - 1 of every layer, each from the one above on the CPU
+   (btbh_gpu_texture_cpu_level, from the kept level 0), uploaded in `copy` from a transfer buffer of their own (released
+   once recorded: SDL frees it after the work has run). False when the switch isn't cpu, the format isn't one it takes
+   or anything fails: the caller makes the mips the default's way. */
+static bool btbh_gpu_texture_cpu_mips(
     SDL_GPUDevice *device,
+    SDL_GPUCopyPass *copy,
+    BTBHGPUTexture *texture,
+    uint32_t layer_count,
+    uint32_t level_count
+) {
+    if (level_count <= 1u || texture->debug_level0 == NULL || btbh_gpu_texture_mips_mode() != BTBH_GPU_MIPS_CPU) {
+        return false;
+    }
+    bool srgb = false;
+    const uint32_t channels = btbh_gpu_texture_cpu_channels(texture->format, &srgb);
+    if (channels == 0u) {
+        return false;
+    }
+    uint64_t layer_total = 0u;
+    for (uint32_t level = 1u; level < level_count; ++level) {
+        layer_total += btbh_gpu_texture_align16((uint64_t)btbh_gpu_texture_level_side(texture->width, level) *
+            btbh_gpu_texture_level_side(texture->height, level) * channels);
+    }
+    const uint64_t total = layer_total * layer_count;
+    if (total == 0u || total > UINT32_MAX) {
+        return false;
+    }
+    uint8_t *levels = (uint8_t *)malloc((size_t)total);
+    if (levels == NULL) {
+        return false;
+    }
+    if (srgb) {
+        btbh_gpu_texture_srgb_table();
+    }
+    const size_t level0_bytes = (size_t)texture->width * texture->height * channels;
+    uint64_t offset = 0u;
+    for (uint32_t layer = 0u; layer < layer_count; ++layer) {
+        const uint8_t *above = texture->debug_level0 + level0_bytes * layer;
+        uint32_t above_width = texture->width;
+        uint32_t above_height = texture->height;
+        for (uint32_t level = 1u; level < level_count; ++level) {
+            const uint32_t width = btbh_gpu_texture_level_side(texture->width, level);
+            const uint32_t height = btbh_gpu_texture_level_side(texture->height, level);
+            uint8_t *out = levels + offset;
+            btbh_gpu_texture_cpu_level(above, above_width, above_height, out, width, height, channels, srgb);
+            above = out;
+            above_width = width;
+            above_height = height;
+            offset += btbh_gpu_texture_align16((uint64_t)width * height * channels);
+        }
+    }
+    SDL_GPUTransferBufferCreateInfo info;
+    SDL_zero(info);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = (uint32_t)total;
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    uint8_t *mapped = transfer != NULL ? (uint8_t *)SDL_MapGPUTransferBuffer(device, transfer, false) : NULL;
+    if (mapped == NULL) {
+        if (transfer != NULL) {
+            SDL_ReleaseGPUTransferBuffer(device, transfer);
+        }
+        free(levels);
+        return false;
+    }
+    (void)memcpy(mapped, levels, (size_t)total);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    free(levels);
+    offset = 0u;
+    for (uint32_t layer = 0u; layer < layer_count; ++layer) {
+        for (uint32_t level = 1u; level < level_count; ++level) {
+            const uint32_t width = btbh_gpu_texture_level_side(texture->width, level);
+            const uint32_t height = btbh_gpu_texture_level_side(texture->height, level);
+            SDL_GPUTextureTransferInfo source;
+            SDL_zero(source);
+            source.transfer_buffer = transfer;
+            source.offset = (uint32_t)offset;
+            source.pixels_per_row = width;
+            source.rows_per_layer = height;
+            SDL_GPUTextureRegion destination;
+            SDL_zero(destination);
+            destination.texture = texture->texture;
+            destination.mip_level = level;
+            destination.layer = layer;
+            destination.w = width;
+            destination.h = height;
+            destination.d = 1u;
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+            offset += btbh_gpu_texture_align16((uint64_t)width * height * channels);
+        }
+    }
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    texture->mips_made = BTBH_GPU_MIPS_MADE_CPU;
+    return true;
+}
+
+/* ---- BTBH_GPU_DEBUG_TEXTURE_MIP_HASH: every level read back once the GPU has made it ---- */
+
+/* A texture made or updated with mips, waiting for its read-back (btbh_gpu_texture_mip_hash_settle). */
+typedef struct BTBHGPUMipHashWait {
+    BTBHGPUTexture *texture;
+    SDL_GPUDevice *device;
+    SDL_ThreadID thread;           /* the thread that recorded its upload */
+    uint32_t serial;               /* n: its place among the textures read back, from 1 */
+    bool updated;
+    uint8_t made;                  /* BTBHGPUMipsMade */
+    char source[160];              /* the file's path (its last characters), "pixels", "array" or "update ..." */
+    /* (Taken at the read-back.) */
+    SDL_GPUTextureFormat format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+    uint32_t levels;
+    uint32_t offset;
+} BTBHGPUMipHashWait;
+
+static SDL_SpinLock btbh_gpu_mip_hash_lock;
+static BTBHGPUMipHashWait btbh_gpu_mip_hash_waits[BTBH_GPU_MIP_HASH_TEXTURES];
+static uint32_t btbh_gpu_mip_hash_wait_count;
+/* Textures taken for a read-back so far (the cap). */
+static uint32_t btbh_gpu_mip_hash_noted;
+/* Waits on any device: at 0 the settle and the forget return at once. */
+static SDL_AtomicInt btbh_gpu_mip_hash_waiting;
+/* The last texture read back (the tests' hook). */
+static uint32_t btbh_gpu_mip_hash_last_serial;
+static uint32_t btbh_gpu_mip_hash_last_count;
+static uint64_t btbh_gpu_mip_hash_last[BTBH_GPU_MIP_HASH_TEST_LEVELS];
+
+void btbh_gpu_texture_debug_test_reread(void) {
+    btbh_gpu_texture_debug_read_switches(true);
+    SDL_LockSpinlock(&btbh_gpu_mip_hash_lock);
+    btbh_gpu_mip_hash_noted = btbh_gpu_mip_hash_wait_count;
+    btbh_gpu_mip_hash_last_serial = 0u;
+    btbh_gpu_mip_hash_last_count = 0u;
+    SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+}
+
+uint32_t btbh_gpu_texture_mip_hash_test_last(uint32_t *serial, uint64_t *hashes, uint32_t capacity) {
+    SDL_LockSpinlock(&btbh_gpu_mip_hash_lock);
+    const uint32_t count = btbh_gpu_mip_hash_last_count;
+    if (serial != NULL) {
+        *serial = btbh_gpu_mip_hash_last_serial;
+    }
+    for (uint32_t index = 0u; hashes != NULL && index < count && index < capacity; ++index) {
+        hashes[index] = btbh_gpu_mip_hash_last[index];
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+    return count;
+}
+
+static const char *btbh_gpu_texture_mips_made_name(uint8_t made) {
+    switch (made) {
+        case BTBH_GPU_MIPS_MADE_SDL:
+            return "sdl";
+        case BTBH_GPU_MIPS_MADE_OWN:
+            return "own";
+        case BTBH_GPU_MIPS_MADE_CPU:
+            return "cpu";
+        default:
+            return "none";
+    }
+}
+
+static const char *btbh_gpu_texture_format_name(SDL_GPUTextureFormat format, char *buffer, size_t capacity) {
+    switch (format) {
+        case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
+            return "rgba8";
+        case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB:
+            return "rgba8_srgb";
+        case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM:
+            return "bgra8";
+        case SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB:
+            return "bgra8_srgb";
+        case SDL_GPU_TEXTUREFORMAT_R8_UNORM:
+            return "r8";
+        default:
+            (void)snprintf(buffer, capacity, "sdl_format_%d", (int)format);
+            return buffer;
+    }
+}
+
+/* FNV-1a, 64 bits. */
+static uint64_t btbh_gpu_texture_fnv1a64(const uint8_t *bytes, size_t size) {
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (size_t index = 0u; index < size; ++index) {
+        hash ^= bytes[index];
+        hash *= UINT64_C(0x100000001b3);
+    }
+    return hash;
+}
+
+/* Reads back, once their uploads are submitted, every level of every layer of the textures waiting on `device` that
+   the calling thread recorded (`any_thread`: every one, at the device's shutdown, its batch submitted), in a command
+   buffer of its own after them on SDL's one queue; waits for its fence; prints a line a level, read=`when`. */
+void btbh_gpu_texture_mip_hash_settle(SDL_GPUDevice *device, bool any_thread, const char *when) {
+    if (device == NULL || SDL_GetAtomicInt(&btbh_gpu_mip_hash_waiting) <= 0) {
+        return;
+    }
+    const SDL_ThreadID thread = SDL_GetCurrentThreadID();
+    bool mine = false;
+    SDL_LockSpinlock(&btbh_gpu_mip_hash_lock);
+    for (uint32_t index = 0u; index < btbh_gpu_mip_hash_wait_count && !mine; ++index) {
+        mine = btbh_gpu_mip_hash_waits[index].device == device &&
+            (any_thread || btbh_gpu_mip_hash_waits[index].thread == thread);
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+    if (!mine) {
+        return;
+    }
+    /* (The acquire submits the calling thread's upload batch first, btbh_gpu_internal.h: the uploads and mips of the
+       waits it takes are then submitted before the read-back.) */
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    if (command == NULL) {
+        return;
+    }
+    BTBHGPUMipHashWait taken[BTBH_GPU_MIP_HASH_TEXTURES];
+    uint32_t taken_count = 0u;
+    uint64_t total = 0u;
+    SDL_GPUTransferBuffer *transfer = NULL;
+    /* (Held while the downloads are recorded: a texture's destroy takes the lock to drop its wait, so none goes
+       meanwhile; SDL keeps the image until the read-back has run.) */
+    SDL_LockSpinlock(&btbh_gpu_mip_hash_lock);
+    uint32_t kept = 0u;
+    for (uint32_t index = 0u; index < btbh_gpu_mip_hash_wait_count; ++index) {
+        BTBHGPUMipHashWait *wait = &btbh_gpu_mip_hash_waits[index];
+        if (wait->device != device || !(any_thread || wait->thread == thread) || wait->texture->texture == NULL) {
+            btbh_gpu_mip_hash_waits[kept++] = *wait;
+            continue;
+        }
+        BTBHGPUMipHashWait *take = &taken[taken_count++];
+        *take = *wait;
+        take->format = wait->texture->format;
+        take->width = wait->texture->width;
+        take->height = wait->texture->height;
+        take->layers = wait->texture->layer_count > 0u ? wait->texture->layer_count : 1u;
+        take->levels = wait->texture->mip_count;
+        take->offset = (uint32_t)SDL_min(total, (uint64_t)UINT32_MAX);
+        const uint32_t texel = SDL_GPUTextureFormatTexelBlockSize(take->format);
+        for (uint32_t level = 0u; level < take->levels; ++level) {
+            total += (uint64_t)take->layers * btbh_gpu_texture_align16((uint64_t)texel *
+                btbh_gpu_texture_level_side(take->width, level) * btbh_gpu_texture_level_side(take->height, level));
+        }
+    }
+    btbh_gpu_mip_hash_wait_count = kept;
+    (void)SDL_AddAtomicInt(&btbh_gpu_mip_hash_waiting, -(int)taken_count);
+    if (taken_count > 0u && total > 0u && total <= UINT32_MAX) {
+        SDL_GPUTransferBufferCreateInfo info;
+        SDL_zero(info);
+        info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        info.size = (uint32_t)total;
+        transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    }
+    SDL_GPUCopyPass *copy = transfer != NULL ? SDL_BeginGPUCopyPass(command) : NULL;
+    if (copy != NULL) {
+        for (uint32_t index = 0u; index < taken_count; ++index) {
+            const BTBHGPUMipHashWait *take = &taken[index];
+            const uint32_t texel = SDL_GPUTextureFormatTexelBlockSize(take->format);
+            uint32_t offset = take->offset;
+            for (uint32_t layer = 0u; layer < take->layers; ++layer) {
+                for (uint32_t level = 0u; level < take->levels; ++level) {
+                    const uint32_t width = btbh_gpu_texture_level_side(take->width, level);
+                    const uint32_t height = btbh_gpu_texture_level_side(take->height, level);
+                    SDL_GPUTextureRegion source;
+                    SDL_zero(source);
+                    source.texture = take->texture->texture;
+                    source.mip_level = level;
+                    source.layer = layer;
+                    source.w = width;
+                    source.h = height;
+                    source.d = 1u;
+                    SDL_GPUTextureTransferInfo destination;
+                    SDL_zero(destination);
+                    destination.transfer_buffer = transfer;
+                    destination.offset = offset;
+                    destination.pixels_per_row = width;
+                    destination.rows_per_layer = height;
+                    SDL_DownloadFromGPUTexture(copy, &source, &destination);
+                    offset += btbh_gpu_texture_align16((uint64_t)texel * width * height);
+                }
+            }
+        }
+        SDL_EndGPUCopyPass(copy);
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+    SDL_GPUFence *fence = NULL;
+    if (copy != NULL) {
+        fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    } else {
+        (void)SDL_CancelGPUCommandBuffer(command);
+    }
+    const uint8_t *bytes = NULL;
+    if (fence != NULL) {
+        (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+        SDL_ReleaseGPUFence(device, fence);
+        bytes = (const uint8_t *)SDL_MapGPUTransferBuffer(device, transfer, false);
+    }
+    for (uint32_t index = 0u; index < taken_count; ++index) {
+        const BTBHGPUMipHashWait *take = &taken[index];
+        char format_buffer[32];
+        const char *format = btbh_gpu_texture_format_name(take->format, format_buffer, sizeof(format_buffer));
+        if (bytes == NULL) {
+            (void)fprintf(stdout,
+                "BTBH_GPU_DEBUG_TEXTURE_MIP_HASH n=%u %s %ux%u %s: not read back (%s) read=%s source=%s\n",
+                take->serial, take->updated ? "updated" : "made", take->width, take->height, format,
+                total > UINT32_MAX ? "over 4 GiB" : SDL_GetError(), when, take->source);
+            continue;
+        }
+        const uint32_t texel = SDL_GPUTextureFormatTexelBlockSize(take->format);
+        uint32_t offset = take->offset;
+        uint32_t recorded = 0u;
+        for (uint32_t layer = 0u; layer < take->layers; ++layer) {
+            for (uint32_t level = 0u; level < take->levels; ++level) {
+                const uint32_t width = btbh_gpu_texture_level_side(take->width, level);
+                const uint32_t height = btbh_gpu_texture_level_side(take->height, level);
+                const uint64_t hash = btbh_gpu_texture_fnv1a64(bytes + offset, (size_t)texel * width * height);
+                (void)fprintf(stdout,
+                    "BTBH_GPU_DEBUG_TEXTURE_MIP_HASH n=%u %s %ux%u %s layers=%u levels=%u mips=%s layer=%u level=%u "
+                    "%ux%u fnv1a64=%016llx read=%s source=%s\n",
+                    take->serial, take->updated ? "updated" : "made", take->width, take->height, format, take->layers,
+                    take->levels, btbh_gpu_texture_mips_made_name(take->made), layer, level, width, height,
+                    (unsigned long long)hash, when, take->source);
+                if (recorded < BTBH_GPU_MIP_HASH_TEST_LEVELS) {
+                    SDL_LockSpinlock(&btbh_gpu_mip_hash_lock);
+                    if (recorded == 0u) {
+                        btbh_gpu_mip_hash_last_serial = take->serial;
+                        btbh_gpu_mip_hash_last_count = 0u;
+                    }
+                    btbh_gpu_mip_hash_last[recorded++] = hash;
+                    btbh_gpu_mip_hash_last_count = recorded;
+                    SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+                }
+                offset += btbh_gpu_texture_align16((uint64_t)texel * width * height);
+            }
+        }
+    }
+    (void)fflush(stdout);
+    if (bytes != NULL) {
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+    }
+    if (transfer != NULL) {
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+    }
+}
+
+/* A texture made or updated with mips (its upload recorded, `batched` into the upload batch): with
+   BTBH_GPU_DEBUG_TEXTURE_MIP_HASH on and the size asked for, under the cap, it waits for its read-back: at the next
+   frame's start once batched (after the batch's submit), else at once, in the call. `source`: what made it. */
+static void btbh_gpu_texture_mip_hash_note(BTBHGPUTexture *texture, bool batched, bool updated, const char *source) {
+    if (texture == NULL || texture->mip_count <= 1u || texture->texture == NULL || texture->owner == NULL ||
+        texture->owner->device == NULL || texture->owner->device->gpu == NULL) {
+        return;
+    }
+    btbh_gpu_texture_debug_read_switches(false);
+    if (!btbh_gpu_texture_debug_hash ||
+        (btbh_gpu_texture_debug_hash_width != 0u && (texture->width != btbh_gpu_texture_debug_hash_width ||
+                                                     texture->height != btbh_gpu_texture_debug_hash_height))) {
+        return;
+    }
+    SDL_GPUDevice *device = texture->owner->device->gpu;
+    SDL_LockSpinlock(&btbh_gpu_mip_hash_lock);
+    if (btbh_gpu_mip_hash_noted >= BTBH_GPU_MIP_HASH_TEXTURES ||
+        btbh_gpu_mip_hash_wait_count >= BTBH_GPU_MIP_HASH_TEXTURES) {
+        SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+        return;
+    }
+    btbh_gpu_mip_hash_noted += 1u;
+    BTBHGPUMipHashWait *wait = &btbh_gpu_mip_hash_waits[btbh_gpu_mip_hash_wait_count++];
+    SDL_zerop(wait);
+    wait->texture = texture;
+    wait->device = device;
+    wait->thread = SDL_GetCurrentThreadID();
+    wait->serial = btbh_gpu_mip_hash_noted;
+    wait->updated = updated;
+    wait->made = texture->mips_made;
+    const char *text = source != NULL ? source : "?";
+    const size_t length = strlen(text);
+    (void)snprintf(wait->source, sizeof(wait->source), "%s",
+        length >= sizeof(wait->source) ? text + (length - (sizeof(wait->source) - 1u)) : text);
+    (void)SDL_AddAtomicInt(&btbh_gpu_mip_hash_waiting, 1);
+    SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+    if (!batched) {
+        btbh_gpu_texture_mip_hash_settle(device, false, "call");
+    }
+}
+
+/* A texture's handles go (btbh_gpu_texture_release_handles): its waits are dropped, its kept level 0 freed. */
+static void btbh_gpu_texture_debug_forget(BTBHGPUTexture *texture) {
+    free(texture->debug_level0);
+    texture->debug_level0 = NULL;
+    if (SDL_GetAtomicInt(&btbh_gpu_mip_hash_waiting) <= 0) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_mip_hash_lock);
+    uint32_t kept = 0u;
+    uint32_t dropped = 0u;
+    for (uint32_t index = 0u; index < btbh_gpu_mip_hash_wait_count; ++index) {
+        if (btbh_gpu_mip_hash_waits[index].texture == texture) {
+            dropped += 1u;
+        } else {
+            btbh_gpu_mip_hash_waits[kept++] = btbh_gpu_mip_hash_waits[index];
+        }
+    }
+    btbh_gpu_mip_hash_wait_count = kept;
+    (void)SDL_AddAtomicInt(&btbh_gpu_mip_hash_waiting, -(int)dropped);
+    SDL_UnlockSpinlock(&btbh_gpu_mip_hash_lock);
+}
+
+/* One level of one layer blitted from the level above, both sides at least one texel, filtered linearly: SDL's blit
+   with the clamped extents (the renderer's blits, since 0.14.1 for the levels below, since 0.40.0 for a whole chain). */
+static void btbh_gpu_texture_blit_level(
     SDL_GPUCommandBuffer *command,
     SDL_GPUTexture *texture,
     uint32_t width,
     uint32_t height,
+    uint32_t layer,
+    uint32_t level
+) {
+    SDL_GPUBlitInfo blit;
+    SDL_zero(blit);
+    blit.source.texture = texture;
+    blit.source.mip_level = level - 1u;
+    blit.source.layer_or_depth_plane = layer;
+    blit.source.w = btbh_gpu_texture_level_side(width, level - 1u);
+    blit.source.h = btbh_gpu_texture_level_side(height, level - 1u);
+    blit.destination.texture = texture;
+    blit.destination.mip_level = level;
+    blit.destination.layer_or_depth_plane = layer;
+    blit.destination.w = btbh_gpu_texture_level_side(width, level);
+    blit.destination.h = btbh_gpu_texture_level_side(height, level);
+    blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    blit.filter = SDL_GPU_FILTER_LINEAR;
+    SDL_BlitGPUTexture(command, &blit);
+}
+
+/* Whether SDL's Vulkan GenerateMipmaps would blit a level of this chain at zero width or height. */
+static bool btbh_gpu_texture_mips_reach_zero(uint32_t width, uint32_t height, uint32_t level_count) {
+    for (uint32_t level = 1u; level < level_count && level < 32u; ++level) {
+        if ((width >> level) == 0u || (height >> level) == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Fills a texture's mip chain from its level 0 (every layer). SDL 3.4's Vulkan GenerateMipmaps (release-3.4.2 to
+   3.4.22, and SDL's main so far) sizes each level as the base extent shifted right without clamping it to one texel,
+   as its D3D12 backend does: in a texture whose sides differ, the levels past the short side's last texel get blits of
+   zero height or width (levels 8 and 9 of a 512x128, the 1x1 level of a 2048x1024). Vulkan forbids a destination of
+   zero width or height (VUID-vkCmdBlitImage-dstOffsets-12518 and -12519), so what a driver does with them is undefined;
+   on this PC's they are left as the memory held them. From 0.14.1 to 0.39.0 those levels were blitted again after
+   SDL's, each from the one above, both extents at least one texel. Since 0.40.0, on Vulkan, a texture whose sides
+   differ never goes to SDL: every level is blitted here the same way, from the one above (the same vkCmdBlitImage,
+   filter and regions SDL records for the levels it sizes right, so the same bytes on this PC: the texture mips smoke
+   compares them; each SDL_BlitGPUTexture takes the level above from the sampled layout to the transfer source and
+   back, after the barrier that ends the blit before it). Square textures and the other backends (Metal generates
+   natively) are SDL's. BTBH_GPU_DEBUG_MIPS (btbh_gpu.h): own takes square textures from SDL too on Vulkan; sdl gives
+   every chain to SDL again, then blits the zero-extent levels again, as before 0.40.0; cpu makes the chain on the CPU
+   (btbh_gpu_texture_cpu_mips, before this; this runs when it can't). */
+static void btbh_gpu_texture_generate_mipmaps(
+    SDL_GPUDevice *device,
+    SDL_GPUCommandBuffer *command,
+    BTBHGPUTexture *resource,
     uint32_t layer_count,
     uint32_t level_count
 ) {
-    SDL_GenerateMipmapsForGPUTexture(command, texture);
-    if (width == height) {
-        return;
-    }
+    SDL_GPUTexture *texture = resource->texture;
+    const uint32_t width = resource->width;
+    const uint32_t height = resource->height;
+    const BTBHGPUMipsMode mode = btbh_gpu_texture_mips_mode();
     const char *driver = SDL_GetGPUDeviceDriver(device);
-    if (driver == NULL || SDL_strcmp(driver, "vulkan") != 0) {
+    const bool vulkan = driver != NULL && SDL_strcmp(driver, "vulkan") == 0;
+    if (vulkan && (mode == BTBH_GPU_MIPS_OWN || (mode != BTBH_GPU_MIPS_SDL && width != height))) {
+        for (uint32_t layer = 0u; layer < layer_count; ++layer) {
+            for (uint32_t level = 1u; level < level_count; ++level) {
+                btbh_gpu_texture_blit_level(command, texture, width, height, layer, level);
+            }
+        }
+        resource->mips_made = BTBH_GPU_MIPS_MADE_OWN;
         return;
     }
+    SDL_GenerateMipmapsForGPUTexture(command, texture);
+    resource->mips_made = BTBH_GPU_MIPS_MADE_SDL;
+    if (!vulkan || width == height || !btbh_gpu_texture_mips_reach_zero(width, height, level_count)) {
+        return;
+    }
+    /* (BTBH_GPU_DEBUG_MIPS=sdl: 0.14.1's blits again.) */
     for (uint32_t layer = 0u; layer < layer_count; ++layer) {
         for (uint32_t level = 1u; level < level_count; ++level) {
-            if ((width >> level) != 0u && (height >> level) != 0u) {
-                continue;
+            if ((width >> level) == 0u || (height >> level) == 0u) {
+                btbh_gpu_texture_blit_level(command, texture, width, height, layer, level);
             }
-            SDL_GPUBlitInfo blit;
-            SDL_zero(blit);
-            blit.source.texture = texture;
-            blit.source.mip_level = level - 1u;
-            blit.source.layer_or_depth_plane = layer;
-            blit.source.w = SDL_max(width >> (level - 1u), 1u);
-            blit.source.h = SDL_max(height >> (level - 1u), 1u);
-            blit.destination.texture = texture;
-            blit.destination.mip_level = level;
-            blit.destination.layer_or_depth_plane = layer;
-            blit.destination.w = SDL_max(width >> level, 1u);
-            blit.destination.h = SDL_max(height >> level, 1u);
-            blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-            blit.filter = SDL_GPU_FILTER_LINEAR;
-            SDL_BlitGPUTexture(command, &blit);
         }
     }
 }
@@ -981,8 +1764,10 @@ static BTBHGPUUploadBatchUse btbh_gpu_texture_upload_begin(
     return use;
 }
 
-/* Ends btbh_gpu_texture_upload_begin's upload once recorded: the mips (`level_count` 1: none), then the batch takes
-   the transfer buffer, or the command buffer is submitted with it (false when that failed). */
+/* Ends btbh_gpu_texture_upload_begin's upload once recorded: the mips (`level_count` 1: none; with
+   BTBH_GPU_DEBUG_MIPS=cpu uploaded in the copy pass), then the batch takes the transfer buffer, or the command buffer is
+   submitted with it (false when that failed). Then, with BTBH_GPU_DEBUG_TEXTURE_MIP_HASH, the texture waits for its
+   read-back (`updated`, `source`: btbh_gpu_texture_mip_hash_note's). */
 static bool btbh_gpu_texture_upload_end(
     SDL_GPUDevice *device,
     BTBHGPUUploadBatchUse use,
@@ -990,31 +1775,43 @@ static bool btbh_gpu_texture_upload_end(
     SDL_GPUCopyPass *copy,
     SDL_GPUTransferBuffer *transfer,
     uint32_t staged_bytes,
-    SDL_GPUTexture *texture,
-    uint32_t width,
-    uint32_t height,
+    BTBHGPUTexture *resource,
     uint32_t layer_count,
-    uint32_t level_count
+    uint32_t level_count,
+    bool updated,
+    const char *source
 ) {
     if (use == BTBH_GPU_UPLOAD_BATCHED) {
         if (level_count > 1u) {
-            /* (The batch's copy pass ends for the blits; the next upload opens another.) */
             const uint64_t mips_since = btbh_gpu_load_clock();
-            btbh_gpu_texture_generate_mipmaps(
-                device, btbh_gpu_upload_batch_blit_command(device), texture, width, height, layer_count, level_count);
+            if (!btbh_gpu_texture_cpu_mips(device, copy, resource, layer_count, level_count)) {
+                /* (The batch's copy pass ends for the blits; the next upload opens another.) */
+                btbh_gpu_texture_generate_mipmaps(
+                    device, btbh_gpu_upload_batch_blit_command(device), resource, layer_count, level_count);
+            }
             btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_MIPS, mips_since, 0u, 0u);
         }
         btbh_gpu_upload_batch_add(device, BTBH_GPU_UPLOAD_KIND_TEXTURE, &transfer, 1u, staged_bytes);
+        btbh_gpu_texture_mip_hash_note(resource, true, updated, source);
         return true;
     }
+    const uint64_t cpu_since = level_count > 1u ? btbh_gpu_load_clock() : 0u;
+    const bool cpu = level_count > 1u && btbh_gpu_texture_cpu_mips(device, copy, resource, layer_count, level_count);
+    if (cpu) {
+        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_MIPS, cpu_since, 0u, 0u);
+    }
     SDL_EndGPUCopyPass(copy);
-    if (level_count > 1u) {
+    if (level_count > 1u && !cpu) {
         const uint64_t mips_since = btbh_gpu_load_clock();
-        btbh_gpu_texture_generate_mipmaps(device, command, texture, width, height, layer_count, level_count);
+        btbh_gpu_texture_generate_mipmaps(device, command, resource, layer_count, level_count);
         btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_MIPS, mips_since, 0u, 0u);
     }
     btbh_gpu_upload_count_own(BTBH_GPU_UPLOAD_KIND_TEXTURE);
-    return btbh_gpu_staging_submit(device, command, transfer);
+    const bool submitted = btbh_gpu_staging_submit(device, command, transfer);
+    if (submitted) {
+        btbh_gpu_texture_mip_hash_note(resource, false, updated, source);
+    }
+    return submitted;
 }
 
 static bool btbh_gpu_read_file_inline(
@@ -1415,6 +2212,8 @@ static BTBHGPUTexture *btbh_gpu_window_texture_create_rgba8_format_body(
     (void)memcpy((uint8_t *)mapped + staging_offset, pixels, (size_t)byte_count);
     SDL_UnmapGPUTransferBuffer(window->device->gpu, transfer);
     btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_STAGING_COPY, upload_since, byte_count, 0u);
+    /* (BTBH_GPU_DEBUG_MIPS=cpu: kept for the CPU's mips.) */
+    btbh_gpu_texture_debug_keep(resource, 0u, pixels);
 
     /* (Since 0.26.1 into the device thread's upload batch, btbh_gpu_texture_upload_end.) */
     SDL_GPUCommandBuffer *command = NULL;
@@ -1442,8 +2241,8 @@ static BTBHGPUTexture *btbh_gpu_window_texture_create_rgba8_format_body(
     destination.d = 1u;
     SDL_UploadToGPUTexture(copy, &source, &destination, false);
     const bool submitted = btbh_gpu_texture_upload_end(
-        window->device->gpu, use, command, copy, transfer, (uint32_t)byte_count, resource->texture, width, height, 1u,
-        resource->mip_count);
+        window->device->gpu, use, command, copy, transfer, (uint32_t)byte_count, resource, 1u, resource->mip_count,
+        false, "pixels");
     btbh_gpu_texture_note_upload(upload_since, mips_before, byte_count);
     if (!submitted) {
         btbh_gpu_texture_error(report, SDL_GetError());
@@ -1622,6 +2421,13 @@ static BTBHGPUResult btbh_gpu_texture_update_rgba8_body(
     memcpy((uint8_t *)mapped + staging_offset, pixels, byte_count);
     SDL_UnmapGPUTransferBuffer(device, transfer);
     btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_STAGING_COPY, upload_since, byte_count, 0u);
+    /* (BTBH_GPU_DEBUG_MIPS=cpu: into the kept level 0, for the CPU's mips; the read-back's line names the region.) */
+    btbh_gpu_texture_debug_keep_rect(texture, pixels, x, y, width, height);
+    char update_source[64] = "update";
+    if (texture->mip_count > 1u && btbh_gpu_texture_mip_hash_on()) {
+        (void)snprintf(update_source, sizeof(update_source), "update %u,%u %ux%u%s", x, y, width, height,
+            batched ? " batched" : "");
+    }
 
     SDL_GPUTextureTransferInfo source = {0};
     source.transfer_buffer = transfer;
@@ -1652,8 +2458,7 @@ static BTBHGPUResult btbh_gpu_texture_update_rgba8_body(
         }
         SDL_UploadToGPUTexture(copy, &source, &destination, false);
         const bool recorded = btbh_gpu_texture_upload_end(
-            device, use, command, copy, transfer, byte_count, texture->texture, texture->width, texture->height, 1u,
-            texture->mip_count);
+            device, use, command, copy, transfer, byte_count, texture, 1u, texture->mip_count, true, update_source);
         btbh_gpu_texture_note_upload(upload_since, mips_before, byte_count);
         return recorded ? BTBH_GPU_OK : BTBH_GPU_DEVICE_FAILURE;
     }
@@ -1667,17 +2472,25 @@ static BTBHGPUResult btbh_gpu_texture_update_rgba8_body(
     const bool full_overwrite =
         x == 0u && y == 0u && width == texture->width && height == texture->height;
     SDL_UploadToGPUTexture(copy_pass, &source, &destination, full_overwrite);
+    const uint64_t cpu_since = texture->mip_count > 1u ? btbh_gpu_load_clock() : 0u;
+    const bool cpu = texture->mip_count > 1u &&
+        btbh_gpu_texture_cpu_mips(device, copy_pass, texture, 1u, texture->mip_count);
+    if (cpu) {
+        btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_MIPS, cpu_since, 0u, 0u);
+    }
     SDL_EndGPUCopyPass(copy_pass);
-    if (texture->mip_count > 1u) {
+    if (texture->mip_count > 1u && !cpu) {
         const uint64_t mips_since = btbh_gpu_load_clock();
-        btbh_gpu_texture_generate_mipmaps(
-            device, command, texture->texture, texture->width, texture->height, 1u, texture->mip_count);
+        btbh_gpu_texture_generate_mipmaps(device, command, texture, 1u, texture->mip_count);
         btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_MIPS, mips_since, 0u, 0u);
     }
     /* (An update stays a submission of its own: a host may stream them, 0.26.1's upload batching.) */
     btbh_gpu_upload_count_own(BTBH_GPU_UPLOAD_KIND_OTHER);
     const bool submitted = btbh_gpu_staging_submit(device, command, transfer);
     btbh_gpu_texture_note_upload(upload_since, mips_before, byte_count);
+    if (submitted) {
+        btbh_gpu_texture_mip_hash_note(texture, false, true, update_source);
+    }
     return submitted ? BTBH_GPU_OK : BTBH_GPU_DEVICE_FAILURE;
 }
 
@@ -2114,6 +2927,8 @@ static BTBHGPUTexture *btbh_gpu_window_texture_load_format_body(
     memcpy((uint8_t *)mapped + staging_offset, pixels, (size_t) byte_count);
     SDL_UnmapGPUTransferBuffer(window->device->gpu, transfer);
     btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_STAGING_COPY, upload_since, byte_count, 0u);
+    /* (BTBH_GPU_DEBUG_MIPS=cpu: kept for the CPU's mips.) */
+    btbh_gpu_texture_debug_keep(resource, 0u, pixels);
     stbi_image_free(pixels);
 
     /* (Since 0.26.1 into the device thread's upload batch, btbh_gpu_texture_upload_end.) */
@@ -2143,8 +2958,8 @@ static BTBHGPUTexture *btbh_gpu_window_texture_load_format_body(
     destination.d = 1u;
     SDL_UploadToGPUTexture(copy, &source, &destination, false);
     const bool submitted = btbh_gpu_texture_upload_end(
-        window->device->gpu, use, command, copy, transfer, (uint32_t)byte_count, resource->texture, resource->width,
-        resource->height, 1u, resource->mip_count);
+        window->device->gpu, use, command, copy, transfer, (uint32_t)byte_count, resource, 1u, resource->mip_count,
+        false, path);
     btbh_gpu_texture_note_upload(upload_since, mips_before, byte_count);
     if (!submitted) {
         btbh_gpu_texture_error(report, SDL_GetError());
@@ -2392,6 +3207,8 @@ static BTBHGPUTexture *btbh_gpu_window_texture_array_create_rgba8_body(
     }
     for (uint32_t layer = 0u; layer < layer_count; ++layer) {
         (void)memcpy(mapped + staging_offset + (size_t)layer_bytes * layer, layer_pixels[layer], (size_t)layer_bytes);
+        /* (BTBH_GPU_DEBUG_MIPS=cpu: kept for the CPU's mips.) */
+        btbh_gpu_texture_debug_keep(resource, layer, layer_pixels[layer]);
     }
     SDL_UnmapGPUTransferBuffer(device, transfer);
     btbh_gpu_load_step(BTBH_GPU_LOAD_STEP_STAGING_COPY, upload_since, byte_count, 0u);
@@ -2426,8 +3243,7 @@ static BTBHGPUTexture *btbh_gpu_window_texture_array_create_rgba8_body(
         SDL_UploadToGPUTexture(copy, &source, &destination, false);
     }
     const bool submitted = btbh_gpu_texture_upload_end(
-        device, use, command, copy, transfer, (uint32_t)byte_count, resource->texture, width, height, layer_count,
-        mip_count);
+        device, use, command, copy, transfer, (uint32_t)byte_count, resource, layer_count, mip_count, false, "array");
     btbh_gpu_texture_note_upload(upload_since, mips_before, byte_count);
     if (!submitted) {
         btbh_gpu_texture_error(report, SDL_GetError());
@@ -2692,7 +3508,7 @@ BTBHGPUTexture *btbh_gpu_window_heightfield_create(
     destination.d = 1u;
     SDL_UploadToGPUTexture(copy_pass, &source, &destination, false);
     const bool submitted = btbh_gpu_texture_upload_end(
-        device, use, command, copy_pass, transfer, (uint32_t)byte_count, resource->texture, width, height, 1u, 1u);
+        device, use, command, copy_pass, transfer, (uint32_t)byte_count, resource, 1u, 1u, false, "heightfield");
     if (!submitted) {
         btbh_gpu_texture_error(report, SDL_GetError());
         btbh_gpu_texture_destroy(resource);

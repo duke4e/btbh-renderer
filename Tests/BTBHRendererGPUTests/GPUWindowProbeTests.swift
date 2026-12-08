@@ -747,17 +747,21 @@ final class GPUWindowProbeTests: XCTestCase {
             "btbh_gpu_window_texture_create_rgba8_mipmapped("
         ))
         // SDL generates the chain; since 0.14.1 btbh_gpu_texture_generate_mipmaps also writes the levels SDL's Vulkan
-        // backend leaves unwritten in a texture whose sides differ. Since 0.26.1 every texture made from pixels or a
-        // file ends its upload in btbh_gpu_texture_upload_end, which makes the chain in the upload batch's command
-        // buffer or in the upload's own.
+        // backend leaves unwritten in a texture whose sides differ, and since 0.40.0 it blits every level of such a
+        // texture itself on Vulkan (SDL_BlitGPUTexture, never a zero extent). Since 0.26.1 every texture made from
+        // pixels or a file ends its upload in btbh_gpu_texture_upload_end, which makes the chain in the upload batch's
+        // command buffer or in the upload's own.
         XCTAssertTrue(textureLoader.contains(
             "SDL_GenerateMipmapsForGPUTexture(command, texture);"
         ))
         XCTAssertTrue(textureLoader.contains(
-            "btbh_gpu_upload_batch_blit_command(device), texture, width, height, layer_count, level_count);"
+            "SDL_BlitGPUTexture(command, &blit);"
         ))
         XCTAssertTrue(textureLoader.contains(
-            "btbh_gpu_texture_generate_mipmaps(device, command, texture, width, height, layer_count, level_count);"
+            "btbh_gpu_upload_batch_blit_command(device), resource, layer_count, level_count);"
+        ))
+        XCTAssertTrue(textureLoader.contains(
+            "btbh_gpu_texture_generate_mipmaps(device, command, resource, layer_count, level_count);"
         ))
         XCTAssertGreaterThanOrEqual(
             textureLoader.components(
