@@ -1,8 +1,10 @@
 # RFC 0034: Upload hitches in v2's kaiju picker: the geometry arena's holes reused and its room reserved, textures updated in the batch, then a texture pool and a stepped create
 
-- **Status:** Draft (2026-12-08) on `feature/rfc-0034-upload-hitches`, branched from `master` at `374b9aeac` (0.38.0).
-  The coordinator asked for the mechanism, the options and the phases. v2 decides what it takes. Nothing is built.
-  0.39.0 is a frozen candidate, so the first phase targets 0.40.0.
+- **Status:** Phase 1 settled (2026-12-08) on `feature/rfc-0034-upload-hitches`, branched from `master` at
+  `374b9aeac` (0.38.0). The draft gave the mechanism, the options and the phases. v2 answered questions 1-8 the same
+  day, and the Mac relayed n164's phone runs and its half of question 11: see "v2's answers and phase 1 as settled",
+  which holds where it differs from the draft. Phase 1 is built for 0.40.0 on `feature/0.40.0-upload-hitches` (from
+  `release/0.39.0`). Phases 2 and 3 wait for P3 on the phone.
 - **Requested by:** Be The Bullet Hell v2 (n164), through the coordinator (2026-12-08). On its phone (Xiaomi 12X,
   Adreno 650, Vulkan through SDL3 GPU), each 16-41 ms frame of the kaiju picker is one renderer call in which SDL's
   Vulkan backend makes a new 64 MiB `vkAllocateMemory`. It asks, in this order:
@@ -15,7 +17,8 @@
   - **CHIMERA, Tyrian3D and Be The Bullet Hell (v1, Swift).** They need no call, but phase 1a changes their arenas:
     freed ranges are reused, and each window keeps at most one emptied block of each arena (64 MiB and 32 MiB)
     instead of releasing it. Their pictures don't change.
-  - **No shader changes.** No SDL patch.
+  - **No shader changes.** No allocator patch: the carried SDL patch gains a read-only memory counter for the load log
+    (settled 2026-12-08).
 - **Depends on:**
   - RFC 0011: the shared geometry buffers, which are the arena.
   - 0.11.0 and 0.13.0: the upload staging pool.
@@ -447,6 +450,184 @@ A, B and C fix the repeat sessions for every host. D and E move the first sessio
 RFC 0025's decision 7 set those concerns aside for exactly this reason. **Worth it only if the phone shows the copies
 over its frame budget after phase 1.**
 
+## v2's answers and phase 1 as settled (2026-12-08)
+
+v2 answered questions 1-8 on 2026-12-08. Its n164 agent measured Q7 and Q8 on a scratch 0.38.0 with timers; nothing was
+committed, and the evidence is in `D:\btbh-checks\n164b-rfc34`. The Mac then relayed n164's phone runs and its half of
+question 11. The coordinator settled phase 1 from them for 0.40.0 (`feature/0.40.0-upload-hitches`, from
+`release/0.39.0`). Where this section and the ones above differ, this section holds.
+
+### The answers
+
+| Question | v2's answer | What it settles |
+| --- | --- | --- |
+| 1. Picker sessions | The kaiju set keeps up to 4 whole models (`KAIJU_MODELS_KEPT`, least recently used out) across the picker, the run and the next session. While the picker is open, a released model keeps its geometry (at most 8 such) and its maps are destroyed at once. At the close only those bare geometries go: at most about 30 MiB of vertices. No map is freed at the close. The picker opens at least once per run. | The floor must hold for the game's life. v2's reserve sets it and v2 never lowers it. |
+| 2. The reserve's moment | At game load, after `BodyLibrary::load`: the 12 models' sums plus the largest range, which opens 1 vertex block and 0 index blocks. A top-up at each picker opening (normally opening nothing). Never `reserve(0, 0)`. The sums come from the manifest or the GLB, tested against `btbh_gpu_model_prepared_geometry_bytes`. | 1b as drafted. |
+| 3. Hard or best effort | Best effort plus the stats. The kaiju are the arena's only churn: 4,904 other ranges are made once and never freed. v2 logs `blocks_opened` per geometry part. | Phase 3 only if P3 shows blocks opened in the walk, or copies over budget. |
+| 4. Recycling or a pool | v2 recycles with 1c in 0.40.0, its free list filled at game load up to the peak. Two classes, all 1024² with 11 levels, trilinear, repeat: sRGB `R8G8B8A8_UNORM_SRGB` (base, emission) and linear `R8G8B8A8_UNORM` (normal, ORM). Peak 24 + 30 = 54 maps (about 288 MiB). | 1c as drafted. Phase 2 only if P3 still shows image allocations. |
+| 5. Destroys and creates in one frame | Never. Destroys run in `free_retired` at the top of `present_scene`, after that frame's creates. 0 of 230-254 destroys per walk shared a frame with a create; the gap to the next create was at least 9-16 frames (median 23-28). | 1c's host rule (below) holds for v2 with room to spare. |
+| 6. Staging | 128 MiB on every platform (`UPLOAD_BUDGET_MB`). 1-3 maps a frame; a blocking load makes at most 15 maps (60 MiB). `pool_fallbacks=0` on every walk. | No dedicated transfer buffer in the walk. |
+| 7. The arena at the opening | Vertices: 4,904 ranges, 111.2 MiB in two 64 MiB blocks, 16.4 MiB free at the tail. Indices: one 32 MiB block holding 5.8 MiB. One walk: 146 ranges, 43.4 MiB of vertices and 8.5 MiB of indices, the largest range 1.54 and 0.30 MiB; it opened 1 vertex block. | A reserve of about 45 MiB of vertices (1 block opened) and 8.8 MiB of indices (none). |
+| 8. The PC's 18-20 ms | A CPU-busy 13-20 ms stall inside the NVIDIA Vulkan driver or below it, in whatever call runs: `SDL_CreateGPUTexture` 13.4-19.1 ms, the sampler 16.4 ms, the upload's recording 18.8 ms, and presents in other walks. The thread's cycle time equals the wall time. VRAM, lazy pipelines, staging, allocation and defragmentation are ruled out. It was there before n164. | Not phase 1's, and phase 1 isn't gated on it. |
+
+### The phone and the Mac (relayed 2026-12-08)
+
+**n164 on the Xiaomi 12X** (B = `aca17a3e6` against A = `a732d9452`, ABBA, an 80-press walk, Low and High, a warm
+pipeline cache):
+- The worst main-thread frame of a load halves at the median (Low 5.2-5.4 to 2.85-3.45 ms, High 5.0-5.65 to 3.1-3.8 ms).
+  The spikes stay: 26-45 ms, 5-7 loads a walk over 10 ms.
+- The same five spikes in every walk, each one call:
+  - one map each of dino_shooter (dinosaur6 on High), lobster, beast06_bull and beast01: 21-45 ms;
+  - bison's geometry create: 20.8-25.6 ms;
+  - on High, beast01 chosen again (geometry kept, maps uploaded again): map frames of 10-18 ms.
+
+  They match phase 1's targets: four map creates that look like new image blocks, and a geometry create that looks
+  like a new arena block.
+- Ordinary costs: a map 2.24-2.38 ms; `call=model_create` 0.84-5.61 ms (bison 24-27 ms), `geometry_upload` about
+  1.4-1.6 ms of it.
+- **A gap in the load log.** The staged maps (`btbh_gpu_window_texture_create_rgba8_ex` from v2's
+  `Gpu::texture_rgba_tiled`) print no `call=texture` line, so nothing ties a spike to an allocation. Phase 1 adds the
+  line (below).
+
+**Question 11, the Mac's half** (M4 Pro, macOS 27.2.1, 30 runs each, median / max):
+
+| What | 16 MiB | 32 MiB | 64 MiB |
+| --- | --- | --- | --- |
+| `MTLBuffer` create, shared | 0.007 / 0.015 ms | 0.008 / 0.014 ms | 0.023 / 0.22 ms |
+| `MTLBuffer` create, private | 0.002 ms | 0.002 ms | 0.008 / 0.10 ms |
+| First full write of a shared buffer | 0.82 ms | 1.53-1.69 ms | 3.95 / 8.2 ms |
+
+A mipped 1024² RGBA8 sRGB private texture: create 0.007 / 0.036 ms, free 0.002 ms; a level-0 blit plus mips, waited,
+0.83 ms (11.1 ms the first, warm-up run). Freeing a private 64 MiB buffer: 0.020 / 0.22 ms.
+
+**So on Metal, creating a buffer or a texture is nearly free, and the cost comes at the first touch** (the first write,
+the first blit). Phase 1 changes little there: a reused range or a recycled map skips a first touch of new memory, not a
+costly create. The arena's reuse and 1c are for Vulkan, where the create is the allocation. The iPhone's half of
+question 11 is open.
+
+### Corrections to the sections above
+
+1. **105 maps,** not 109: 49 sRGB and 56 linear.
+2. **v2 frees no maps at the picker's close.** "The 4 blocks empty and are freed" doesn't apply to v2: only at most 30
+   MiB of bare geometry goes.
+3. **v2's staging budget is 128 MiB,** not the default 32 MiB the PC's bench used; its walk takes no dedicated transfer
+   buffer.
+4. **The PC's 18-20 ms** is a driver CPU stall, not an allocation (Q8). "The 18-20 ms map on the PC" stays as the record
+   of the question.
+5. **Decision 7 ("No SDL patch") is narrowed.** Still no allocator patch. The carried patch
+   (`patches/sdl-vk-pipeline-cache.patch`) gains a read-only counter of SDL's device memory allocations, for the load log
+   (below). Nothing goes upstream.
+
+### Phase 1 as settled
+
+**1a. The retire rule, refined.** A freed range is free at once when its window holds no frame recorded and not yet
+submitted. Otherwise it is retired, and becomes free at the first check after that frame is submitted or dropped. The
+checks are the window's frame start, a placement, a release, the reserve and the stats. This is the draft's "once the
+window has submitted a frame since", without a wait the proof below doesn't need: a level reload with no frame between
+its frees and its creates reuses its own ranges.
+
+**Why the reuse can't overwrite what a frame still reads:**
+1. **Who reads a range.** Only frames recorded before its free: its model or mesh is gone after it. The renderer holds
+   one command buffer across API calls, `window->pending_command`: a scene presented, waiting for its canvas (set at
+   `scene.c:24129` and `canvas.c:2570`, cleared at `canvas.c:765` and `scene.c:26437`, `26716`, `26997`). Every other
+   command buffer is recorded and submitted inside one call. So at a free, every reader is either submitted or that
+   pending frame.
+2. **Submitted readers.** The reuse writes the range with `SDL_UploadToGPUBuffer(cycle=false)`
+   (`btbh_gpu_geometry_copy`), in the device thread's upload batch or a command buffer of its own, submitted after the
+   readers. SDL's Vulkan backend has one queue (`unifiedQueue`). `VULKAN_UploadToBuffer` (`vulkan.c:8916`) first calls
+   `PrepareBufferForWrite` (`:6056`), whose `BufferTransitionFromDefaultUsage` (`:2917`) records `BufferMemoryBarrier`
+   (`:2636`) over the whole buffer:
+   - source: the buffer's default usage (`DefaultBufferUsageMode`, `:2857`), which is `VERTEX_INPUT` with
+     `VERTEX_ATTRIBUTE_READ` for a vertex block and `INDEX_READ` for an index block (the arena's buffers have no other
+     usage);
+   - destination: `TRANSFER` with `TRANSFER_WRITE`.
+
+   A pipeline barrier's first scope holds every command submitted before it to the same queue, so the write waits for
+   every earlier draw's reads. On Metal, SDL's buffers are hazard-tracked (the default), which orders the blit after
+   the earlier encoders' reads.
+3. **The pending reader.** The batch, and a command buffer of the upload's own, are submitted before the pending frame
+   (`btbh_gpu_submit_counted` flushes the batch first). A write into a range the pending frame reads would land before
+   its draws. So a range freed while a frame is pending is retired until that frame is submitted or dropped; from then
+   on, point 2 holds.
+4. **A range written twice before a submit** (a model made and destroyed before the batch went, its range placed
+   again): the two copies are in one command buffer in program order, or in two in submit order, with SDL's barriers
+   between them, and nothing reads in between.
+
+`btbh_gpu_geometry_reuse_smoke` tests point 3: a frame pending while its model's range is freed and placed again reads
+back the old model.
+
+**1b. The stats name each arena's used bytes and counts.** The coordinator asked for "blocks, bytes used and free, blocks
+opened so far":
+
+```c
+typedef struct BTBHGPUGeometryStats {
+    uint32_t vertex_blocks;              /* blocks holding a buffer, the emptied ones kept included */
+    uint32_t index_blocks;
+    uint64_t vertex_capacity_bytes;      /* the blocks' sizes, summed: used + free + retired */
+    uint64_t index_capacity_bytes;
+    uint64_t vertex_used_bytes;          /* held by ranges */
+    uint64_t index_used_bytes;
+    uint64_t vertex_free_bytes;          /* free now: holes, the blocks' unused ends, emptied blocks kept */
+    uint64_t index_free_bytes;
+    uint64_t vertex_largest_free_bytes;  /* the largest free run: the largest range that fits without a new block */
+    uint64_t index_largest_free_bytes;
+    uint64_t vertex_retired_bytes;       /* freed while a frame was pending: free once it is submitted */
+    uint64_t index_retired_bytes;
+    uint64_t vertex_floor_bytes;         /* the free room the arena keeps emptied blocks for */
+    uint64_t index_floor_bytes;
+    uint64_t vertex_blocks_opened;       /* since the window was made */
+    uint64_t index_blocks_opened;
+    uint64_t vertex_blocks_released;
+    uint64_t index_blocks_released;
+    uint32_t reserved[8];                /* 0 */
+} BTBHGPUGeometryStats;
+```
+
+The reserve, the floor and `btbh_gpu_model_prepared_geometry_bytes` are as drafted. v2's use is Q2's: the reserve at
+game load, a top-up at each opening, never `reserve(0, 0)`.
+
+**1c. What a host guarantees** for `btbh_gpu_texture_update_rgba8_ex` with `BTBH_GPU_TEXTURE_UPDATE_BATCHED`:
+1. **No frame recorded and not yet submitted samples the texture,** unless that frame should show the new pixels: a
+   scene presented and waiting for its canvas is submitted after the batch. Frames already submitted see the old
+   pixels, through SDL's barriers on the one queue: `VULKAN_UploadToTexture` (`vulkan.c:8860`) and the mips' blits
+   (`VULKAN_GenerateMipmaps`, `:9194`) take each level they write from the sampler state (`DefaultTextureUsageMode`,
+   `:2891`; vertex and fragment shader reads, `:2724`) to the transfer write. v2 meets it by Q5: a map leaves its model
+   in `free_retired` at the top of a present, and is filled again 9 or more frames later.
+2. **The texture isn't bound to a compute pass** that still runs: SDL's barrier covers the vertex and fragment shaders'
+   reads, which is how the renderer samples a map.
+3. **One call at a time on the texture,** on the thread that made the device for the batch (another thread gets a
+   command buffer of its own, also not cycled).
+4. **The same size and format as at its create:** the call writes texels; it never remakes the image.
+
+The mips are blitted inside the same batch (never a second image). On Metal, SDL's hazard tracking orders the update
+after earlier reads.
+
+**The load log** (the Mac's gap). At `BTBH_GPU_LOG_LOADS=2`:
+- **Every texture create and update prints a `call=texture` line:** the creates from pixels
+  (`btbh_gpu_window_texture_create_rgba8`, `_r8`, `_rgba8_ex`, `_rgba8_mipmapped`, `btbh_gpu_window_texture_array_
+  create_rgba8_ex`) and `btbh_gpu_texture_update_rgba8` and `_ex`, as the file and memory loads do already. Their path
+  is `-`; an update's line says `update=1`.
+- **New fields at the line's end,** so v2's readers keep working: `texture=` (`SDL_CreateGPUTexture`), `sampler=`
+  (`SDL_CreateGPUSampler`), `staging=` (the staging bought and the pixels copied into it) and `record=` (the upload's
+  recording, a batch submit included). `create=` stays texture plus sampler, and `upload=` stays staging plus record;
+  `mips=` is there already.
+- **`blocks_opened=`** on every line: the arena blocks the call opened (a `model_create`'s, a load's; 0 for a texture).
+- **`allocs=`, `alloc_mib=`, `alloc_ms=`, `frees=`:** SDL's device memory allocations during the call
+  (`vkAllocateMemory`: count, size, time), and its frees. They read `n/a` where SDL exposes no counter.
+
+**The allocation signal.** Unpatched SDL exposes nothing: `vkAllocateMemory` is called inside
+`VULKAN_INTERNAL_AllocateMemory` (`vulkan.c:1811`), with no property, callback or log. Of the options weighed:
+- printing `n/a` alone leaves the Mac's ABBA blind;
+- a separate diagnostic patch (as `627da4345`'s `[btbh-defrag]` lines) logs, but ties a line to a call only by time;
+- **chosen:** the carried patch gains a counter struct that SDL updates in `VULKAN_INTERNAL_AllocateMemory` and
+  `VULKAN_INTERNAL_DeallocateMemory` under its allocator lock, published as the device property
+  `SDL.gpu.device.vulkan.btbh_memory_counters`. The renderer finds it at the device's create, as it finds the pipeline
+  cache's hooks, and diffs it around each timed call.
+
+It costs two clock reads per allocation or free, which are rare, and nothing else. Being in the same patch file, it
+reaches Android through `tools/build-android.sh`'s stamp (the patch's hash), and a desktop build with
+`-DBTBH_SDL_PATCH_PIPELINE_CACHE=ON`. Metal, D3D12 and an unpatched SDL print `n/a`.
+
 ## Recommendation: phases
 
 ### Phase 1 (0.40.0)
@@ -829,6 +1010,8 @@ void btbh_gpu_model_create_cancel(BTBHGPUModelCreate *create);
    by itself in 0.40.0.
 7. **No SDL patch.** The renderer can keep its own blocks, and v2 prefers a pool. An allocator patch costs us at
    every SDL update. Nothing here goes upstream: SDL takes no AI-written contributions.
+   Narrowed on 2026-12-08: the carried patch gains a read-only counter of SDL's memory allocations for the load log
+   ("Corrections to the sections above", 5).
 8. **The stepped create comes last,** and its `begin` is the only call that opens a block or makes a texture.
 9. **0.39.0 takes nothing:** it is a frozen candidate.
 
@@ -937,25 +1120,29 @@ shows whether the Adreno's cost scales with size; options G and K need that.
 
 ## Questions
 
+Questions 1-8 were answered on 2026-12-08, and question 11 in part (the Mac's half): see "v2's answers and phase 1 as
+settled". Question 12 is moot: v2 ran the experiment (Q8). Questions 9 and 10 remain for P1 on the phone, and the
+iPhone's half of 11.
+
 ### For v2
 
-1. **Picker sessions.** Are the 12 models and their maps destroyed when the picker closes? How often does a player
+1. **Picker sessions.** (Answered: the floor holds for the game's life (Q1).) Are the 12 models and their maps destroyed when the picker closes? How often does a player
    reopen it? That decides between the default floor and a reserve kept for the game's length.
-2. **The reserve's moment.** Can the picker's opening take one hitch of 1-2 blocks (about 16-80 ms on the phone),
+2. **The reserve's moment.** (Answered: at game load, topped up at each opening (Q2).) Can the picker's opening take one hitch of 1-2 blocks (about 16-80 ms on the phone),
    behind its open animation? Or should the reserve go at the level's load?
-3. **Hard or best effort.** Is a reserve of the sums plus the largest range, checked by the stats' `blocks_opened`,
+3. **Hard or best effort.** (Answered: best effort plus the stats (Q3).) Is a reserve of the sums plus the largest range, checked by the stats' `blocks_opened`,
    enough? Or does v2 need a hard reservation, which is phase 3's `begin`?
-4. **Recycling or a pool.**
+4. **Recycling or a pool.** (Answered: v2 recycles with 1c; 2 classes, a peak of 54 maps (Q4).)
    - Will v2 recycle its maps itself with 1c in 0.40.0, or wait for phase 2's pool?
    - Which classes does it need? sRGB albedo, linear normal and ORM, all 1024² with 11 levels?
    - What count per class? About 36 for 4 models alive.
-5. **The destroys.** In the walk, are a leaving model's maps destroyed in the same frame as the next model's are
+5. **The destroys.** (Answered: never in the same frame; 9 or more frames apart (Q5).) In the walk, are a leaving model's maps destroyed in the same frame as the next model's are
    made? (That makes SDL open more blocks; see "What v2 can do meanwhile".)
-6. **Staging.** Which upload staging budget does v2 set on the phone? A frame that makes 9 maps needs 36 MiB of
+6. **Staging.** (Answered: 128 MiB (Q6).) Which upload staging budget does v2 set on the phone? A frame that makes 9 maps needs 36 MiB of
    staging; past the default 32 MiB, the rest gets dedicated transfer buffers, one allocation each.
-7. **The arena at the opening.** How full is the vertex arena's last block when the picker opens? `stats` will say
+7. **The arena at the opening.** (Answered: 16.4 MiB free in the vertex arena's last block (Q7).) How full is the vertex arena's last block when the picker opens? `stats` will say
    from 0.40.0. Until then: what does the level hold?
-8. **The 18-20 ms map.**
+8. **The 18-20 ms map.** (Answered: a CPU stall in the NVIDIA driver, not phase 1's (Q8).)
    - What does the 18-20 ms bracket: the create call, the frame, or a load from memory with its decode?
    - Can v2 run the experiment above (the diag SDL, the two logs and VRAM, on High and Medium) on the PC?
 
