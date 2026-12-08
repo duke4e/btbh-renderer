@@ -13,7 +13,7 @@ phone's phase 1a runs. By day 0.38.0 works on v2's Xiaomi: within ±0.3 ms of th
 runs. At night it doesn't pay: High's wet night costs +26 ms gpu with the bit (88.5-88.9 ms against 62.1-62.7), and
 the prewarm with the bit takes 13.9-15.0 s against 9.1-9.8. So v2 turned the lamps off on every phone line again.
 
-This release reworks the eight `_lamps` twins, and fixes one build output (Fixed):
+This release reworks the eight `_lamps` twins, and fixes three build outputs (Fixed):
 - **Phase 2:** the twins evaluate their lights before the sun's shadow taps, so the taps hold four sums instead of the
   light loops' inputs (Qualcomm's register peak, RFC 0033's Q1). The point lights become one loop in the file instead
   of two.
@@ -43,8 +43,8 @@ from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-co
   table's slot, which no lean file reads:
   - **What it holds:** the first 16 lamps and 16 point lights in their order, without those that add nothing (a lamp
     of energy 0 or reach 0; an all-finite point light of energy 0 or a radius of 0 or less). Each with its colour ×
-    energy, its reach² and 1/reach² (lamps) or its radius² and 1/radius (point lights), computed once a view by the
-    renderer.
+    energy, its reach² and 1/reach² (lamps) or its radius² and 1/radius (point lights), computed for each pass step
+    of each view by the renderer.
   - **When it is pushed:** before a view's first twin batch, and again after another block takes the slot (a volume's,
     a world-detail table's, the soft fade's).
   - **The pipelines:** the twins' are made with three uniform buffers, the plain lean files' keep two. The block's
@@ -79,19 +79,19 @@ from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-co
     - on the Mac, `buffer(1064)` every time.
 
     Even 0 collides with the first constant buffer.
-  - **At 3.1** the passes use Metal's native texture atomics: no extra buffer, nothing left unset. Their buffer
-    indices are 0 and 1, the two constant buffers. On this PC the three outputs were the same bytes over six
-    translations through the build (the build and five regenerations) and 30 direct ones each. Their SPIR-V and
-    reflection keep their bytes. Besides the twins' 24 files, these three `.msl` are the only outputs that differ
-    from `f42151f87`.
+  - **At 3.1** the passes use Metal's native texture atomics: no extra buffer, nothing left unset. Their buffer indices
+    are the constant buffers' alone (0 and 1; `prepare_inputs` has one, 0). On this PC the three outputs were the same
+    bytes over six translations through the build (the build and five regenerations) and 30 direct ones each. Their
+    SPIR-V and reflection keep their bytes. Besides the twins' 24 files, these three `.msl` are the only outputs that
+    differ from `f42151f87`.
   - **No runtime change.** The runtime refuses FSR 3 on Metal and never loads a `.msl`. The three make no metallib:
     MSL 3.1 needs macOS 14, and the app's floor is macOS 12. Whoever brings FSR 3 to Metal compiles them with
     `-std=macos-metal3.1` and gives their textures `MTLTextureUsageShaderAtomic`.
 
 #### Identity
 
-- **Shaders:** 471 of the 495 outputs byte for byte against `f42151f87`; the eight twins' 24 (SPIR-V, MSL, JSON)
-  change. The plain lean files are 0.36.0's bytes still.
+- **Shaders:** 468 of the 495 outputs byte for byte against `f42151f87`: the eight twins' 24 (SPIR-V, MSL, JSON) change,
+  and the three FSR 3 passes' MSL (Fixed). The plain lean files are 0.36.0's bytes still.
 - **Pictures, the bit off and by day:**
   - **The scene smokes:** 421 pictures in each of six modes, 0 differ.
   - **The other picture smokes:** 700, 0 differ, but the half-resolution SSR smoke's two FSR 3 pictures, which also
@@ -108,7 +108,7 @@ from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-co
   - 0.36.0's night checks (12 lamps and 6 point lights) still 0 texels apart from the full shaders.
 - **After the review's round:**
   - **Shaders:** the eight twins' SPIR-V and MSL change again (16 files; their reflection doesn't), only in the lamp
-    clamp's constant. Every other output is still 0.38.0's.
+    clamp's constant. Every other output is still 0.38.0's but the three FSR 3 passes' MSL (Fixed).
   - **The pictures:** against `767a82200`'s twins, night, dusk and day are the same bytes in each set. Against the
     full shaders and 0.38.0's twins, see Checks.
   - **The bit off:** unchanged by construction. The round changes only the twins, comments and the table's declared

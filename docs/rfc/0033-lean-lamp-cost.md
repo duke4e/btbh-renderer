@@ -912,7 +912,8 @@ driver 621.14). They show the direction; Qualcomm's register allocator decides t
   - three loops become two (one point-light copy);
   - the lamp body goes from 100 instructions with 3 rsqrt and 4 divisions to 78 with 2 rsqrt and 1 division;
   - the point-light body stays at 29 instructions, a length and 2 divisions becoming 1 rsqrt and none.
-- **The plain lean files and every other file** keep their bytes: 471 of the 495 outputs, all but the twins' 24.
+- **The plain lean files and every other file** keep their bytes: 468 of the 495 outputs, all but the twins' 24 and the
+  three FSR 3 passes' MSL (0.39.0's separate MSL 3.1 fix).
 - **`BTBH_LEAN_LIGHTS_EARLY=0`** (A12, phase 3 alone): 2,790 / 2,237 / 2,487 / 2,134 instructions, 82 / 48 / 82
   components across the taps, NVIDIA 63 / 56 / 64 / 62 registers for `_lean_lamps`, `_spot_lamps`,
   `_spot_targets_lamps` and `_unshadowed_lamps`. So phase 3 alone moves nothing at the taps, and phase 2 is what
@@ -951,9 +952,9 @@ driver 621.14). They show the direction; Qualcomm's register allocator decides t
 
 #### Identity against `f42151f87` (this PC)
 
-- **The shaders, after the review's round:** 471 of the 495 outputs byte for byte, all but the eight twins' 24. Against
-  `767a82200` the twins' SPIR-V and MSL change (16 files), their reflection doesn't. The SPIR-V's only change is the
-  lamp direction's clamp constant.
+- **The shaders, after the review's round:** 468 of the 495 outputs byte for byte, all but the eight twins' 24 and the
+  three FSR 3 passes' MSL (the separate MSL 3.1 fix). Against `767a82200` the twins' SPIR-V and MSL change (16 files),
+  their reflection doesn't. The SPIR-V's only change is the lamp direction's clamp constant.
 - **The pictures with the bit off** (`767a82200`'s run; the review's round changes only the twins, comments and the
   table's declared sizes, the same 16, so nothing drawn without the twins changes):
 - **The scene smokes:** 421 pictures in each of six modes (plain, shared, no runs, runs verify, views plain, views
@@ -1114,7 +1115,7 @@ RFC 0032's R1-R7 keep their names. These continue from R8.
 - **Q3, phase 1b, the other files:** the same columns for `_lean_spot`, `_lean_unshadowed`, `_lean_spot_targets` and
   their `_lamps` twins, and for `_lean_fade` and `_lean_lamps_fade`. Only `_lean` and `_lean_lamps` are known. v2's
   High draws `_lean` into three targets; its kaiju-share frames draw `_lean_spot_targets`. (Answered for the plain files
-  and 0.39.0's twins by the 0.39.0 count below; `_lean_fade` stays uncounted.)
+  and 0.39.0's twins by the 0.39.0 count above; `_lean_fade` stays uncounted.)
 - **Q4, phases 2 and 3:** Q2's columns for each changed or new file. The gate is 21 full registers or fewer (6 waves),
   and the lamp and point bodies' sizes against Q1's. **Answered for 0.39.0** (the Mac, 2026-12-08, asked as "Q2"):
   every twin at 17-20 full registers and 6 waves, the lamp body 94-98 instructions with 3 cat4, the point body 28 with
@@ -1136,9 +1137,9 @@ RFC 0032's R1-R7 keep their names. These continue from R8.
   - 2c within its contract.
 - **Phase 3:** the full shaders and the plain lean files byte for byte. The twins within 1 level at 99.9 % of the
   pixels, at most 3 levels.
-- **As built (0.39.0, 2a and 3 together):** every file but the eight twins byte for byte against 0.38.0; the twins by
-  day the plain files' bytes, at night and at dusk within phase 3's contract of the full shaders and of 0.38.0's
-  twins ("The picture on this PC").
+- **As built (0.39.0, 2a and 3 together):** every file but the eight twins (and the three FSR 3 passes' MSL, the
+  separate fix) byte for byte against 0.38.0; the twins by day the plain files' bytes, at night and at dusk within phase
+  3's contract of the full shaders and of 0.38.0's twins ("The picture on this PC").
 
 ## Compatibility
 
