@@ -328,6 +328,9 @@ struct BTBHGPUWindow {
        leaves out to a poison first (btbh_gpu_window_scene_set_target_poison). */
     uint32_t scene_last_opaque_target_count;
     bool scene_target_poison;
+    /* 0.39.0, for the smokes: the see-through passes' splits in the window's last scene frame
+       (BTBH_GPU_DEBUG_DEPTH_SPLIT; btbh_gpu_window_scene_depth_split_count). */
+    uint32_t scene_last_depth_split_count;
     uint32_t scene_shadow_update_period_frames[3];
     uint32_t scene_directional_shadow_size[2];  /* the primary directional shadow map's; 0: the default */
     BTBHGPUCanvasRuntime *canvas_runtime;
@@ -1150,6 +1153,9 @@ void btbh_gpu_window_scene_material_targets(
    cascades, BTBH_GPU_SCENE_READ_TARGETS=0) or 6 (with FSR 3's velocity); 0 before the first. */
 #define BTBH_GPU_SCENE_HAS_TARGET_SETS 1
 uint32_t btbh_gpu_window_scene_opaque_target_count(const BTBHGPUWindow *window);
+/* 0.39.0, for the smokes: how many times BTBH_GPU_DEBUG_DEPTH_SPLIT ended a see-through pass and began another in the
+   window's last scene frame (a present or a render into a target): 0 without the switch, and before the first. */
+uint32_t btbh_gpu_window_scene_depth_split_count(const BTBHGPUWindow *window);
 /* RFC 0032 phase 2 (0.36.0), for the smokes: enabled not 0, each later scene frame of the window first clears the
    opaque targets (ambient, normal, ambient_specular, emission) its opaque pass leaves out to values no scene writes, so
    that a pass that read one shows it; 0 (the default) leaves them as they are. Never called by the renderer itself. */

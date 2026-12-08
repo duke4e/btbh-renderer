@@ -13,7 +13,8 @@ phone's phase 1a runs. By day 0.38.0 works on v2's Xiaomi: within ±0.3 ms of th
 runs. At night it doesn't pay: High's wet night costs +26 ms gpu with the bit (88.5-88.9 ms against 62.1-62.7), and
 the prewarm with the bit takes 13.9-15.0 s against 9.1-9.8. So v2 turned the lamps off on every phone line again.
 
-This release reworks the eight `_lamps` twins, and fixes three build outputs (Fixed):
+This release reworks the eight `_lamps` twins, fixes three build outputs (Fixed) and adds two debug switches for v2's
+x-ray icon (Added). The rework:
 - **Phase 2:** the twins evaluate their lights before the sun's shadow taps, so the taps hold four sums instead of the
   light loops' inputs (Qualcomm's register peak, RFC 0033's Q1). The point lights become one loop in the file instead
   of two.
@@ -24,6 +25,57 @@ The full shaders and the plain lean files keep their bytes. The twins' picture i
 within the RFC's contract at night (1 texel of 16,384 by 1 level on this PC). On Qualcomm's ISA (the Mac's Q2, below)
 every twin is at 17-20 full registers and 6 waves: `_lean_lamps` goes from 22 to 19, under its plain file's 20, and
 from 4 waves to 6. Design and the numbers: [RFC 0033](docs/rfc/0033-lean-lamp-cost.md), "Phases 2 and 3: as built".
+
+#### Added
+
+- **Two debug switches for v2's x-ray icon** (`scene.c`; the header has them at `BTBHGPUSceneDepthCompare`). On v2's
+  Xiaomi (Adreno 650, Vulkan, the lean High path, TAAU off) a frozen frame draws one icon differently on every frame of
+  a process, while the rest of the scene keeps its bytes. The icon is two see-through batches of the same instances: an
+  unlit camera-facing card (`LESS_EQUAL`, `BLEND_ALPHA`), then an x-ray copy at alpha 0.6 with
+  `BTBH_GPU_SCENE_DEPTH_GREATER`. A read-only audit found the renderer's logic deterministic for these draws; the
+  switches take away the two driver-side suspects, one each. Both are off by default and read with `SDL_getenv` by each
+  present, render into a target and prewarm; `1` turns one on (trailing whitespace ignored).
+  - **`BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=1`:** the scene's depth attachments that begin with SDL's cycle (the depth
+    prepass's, the opaque pass's, the shadow maps a frame redraws) begin without it. Every frame draws into the same
+    depth image, and waits for the GPU where SDL would have taken another one.
+  - **`BTBH_GPU_DEBUG_DEPTH_SPLIT=1`:** a see-through pass (the transparent pass, `BEFORE_VOLUMES`'s, the refraction
+    pass) ends and begins again before a batch whose depth test faces another way than the previous batch's:
+    less-like (`LESS`, `LESS_EQUAL`, `EQUAL`), greater-like (`GREATER`, `GREATER_EQUAL`) or neither (`ALWAYS`, `NEVER`,
+    `NOT_EQUAL`). The new pass loads and stores the same targets and cycles none; the batch after it binds and pushes
+    all it draws with (its pipeline, buffers, uniforms, the twins' light table, the scissor). So a `GREATER` draw never
+    shares a render pass, and Adreno's low-resolution Z within one, with a `LESS_EQUAL` draw. In every path that draws
+    see-through batches: window frames, presents of views, renders into a target, FSR 3 frames.
+  - **What a frame says:** while either is set (not empty), a line on stdout as the cost log's, again when it changes,
+    at most 8 times a process. The icon splits once a view:
+
+    ```
+    BTBH_GPU_DEBUG_DEPTH_NO_CYCLE= (off), BTBH_GPU_DEBUG_DEPTH_SPLIT=1 (on): the scene's depth attachments begin with
+    cycle; the see-through passes split 1 times this frame (said when this changes, at most 8 times a process)
+    ```
+  - **On the phone,** each alone, then both (the line above says they took):
+
+    ```
+    BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=1
+    BTBH_GPU_DEBUG_DEPTH_SPLIT=1
+    BTBH_GPU_DEBUG_DEPTH_NO_CYCLE=1 BTBH_GPU_DEBUG_DEPTH_SPLIT=1
+    ```
+
+    If the icon holds still with one of them, the suspect it takes away is the cause.
+  - **On this PC they change no byte,** against `6fcfdd6a3` with neither switch, with `SPLIT=1` and with
+    `NO_CYCLE=1`: the scene smokes' 421 pictures in each of six modes, the other picture smokes' 720 and gate A's 640
+    half-float frames, 0 differ. The exception is the half-resolution SSR smoke's two FSR 3 pictures, which differ
+    between two runs of the same build too (Known). Among the existing smokes, the scene smoke's prewarm frames split
+    (once a frame).
+  - **The check:** `btbh_gpu_scene_soft_fade_smoke` draws the icon, and a set of all three directions, into a target,
+    in window frames, in two views and under FSR 3, with each switch, both and neither: the same bytes each time, and
+    the splits a window counts (`btbh_gpu_window_scene_depth_split_count`, internal) are the expected ones (1 for the
+    icon, 2 for the set, 7 for two views of two icons, 0 without `SPLIT`). It passes under `BTBH_GPU_SCENE_RUNS=verify`
+    too (0 mismatches). `check.ps1`: 95/95.
+  - **The per-frame memory these draws read** (instances, uniforms, transfers): nothing stale. The scene's instances,
+    bones and motions are written from offset 0 each frame, over all a frame draws; uniforms are SDL's
+    per-command-buffer ring, pushed whole. The one undefined region is the documented one: a persistent instance buffer
+    uploaded in part without `BTBH_GPU_INSTANCE_BUFFER_UPLOAD_QUEUED` or `_NO_CYCLE` cycles, and outside the range holds
+    whatever its new memory held. A host that draws such a range sees it change from frame to frame.
 
 #### Changed
 
