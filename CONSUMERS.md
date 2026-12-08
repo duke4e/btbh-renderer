@@ -396,7 +396,7 @@ batch `load_ex`'s to the byte; `btbh_gpu_model_prepared_destroy`; `BTBH_GPU_HAS_
 of `load_ex`'s over v2's twelve kaiju models on the desktop (beast01 about 1.3 ms of v2's 18.7 ms). `load_ex` keeps its
 results to the byte: a host that doesn't call the new functions loads as before.
 
-Coming in 0.38.0 (`feature/0.38.0-lean-lamps-when-lit`, not released; no shader changes, the 164 byte for byte): RFC
+Coming in 0.38.0 (`release/0.38.0`, not released; no shader changes, the 164 byte for byte): RFC
 0033 phase 1a, the lean lamp twins only on a lit frame, for v2's phone lines (the twins cost 5-6.5 ms by day on its
 Xiaomi for an unchanged picture, so its lamps stay off). `BTBH_GPU_SCENE_POST_LEAN_LAMPS` now allows the twins, and the
 frame's lighting picks them: a lamp among the first 16 with an energy above 0, or a point light among the first 16 with
