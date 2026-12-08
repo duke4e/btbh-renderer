@@ -4892,8 +4892,9 @@ typedef struct BTBHGPUSceneFrameCopiesDesc {
    a view's own two), the particle transmittance maps (the scene's, a view's own when it exists), the upload transfer
    buffer, the instance, bone and motion buffers, and the canvas's vertex and transfer buffers (when the window has
    its canvas: a scene prewarm makes it when it finds the canvas's shaders, else the first canvas present does; a
-   present that releases a prewarmed canvas, made for other shaders, takes its copies with it). The copies go with their resource
-   (a resize or a settings change that makes a target anew, a frame that needs bigger upload buffers than desc said).
+   present that releases a prewarmed canvas, made for other shaders, takes its copies with it). The copies go with
+   their resource (a resize or a settings change that makes a target anew, a frame that needs bigger upload buffers
+   than desc said).
    Not covered: the radiance cascades' targets, the volumes' transfer buffers (four take turns), a render into a
    target's own runtime, a view's own maps not made yet, the canvas's render targets, the upload queue's destination
    buffers (a queued update with cycle, a custom mesh's, is copied by SDL in the frame that carries it; its bytes ride

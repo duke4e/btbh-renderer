@@ -475,9 +475,9 @@ runs: `btbh_gpu_window_scene_prewarm_frame_copies` makes them on the load screen
 copy more; since the review also the motions (when the frames run FSR 3; the flag costs nothing under the phone TAAU),
 the canvas's vertex and transfer buffers, the particle and omni maps; on Metal it also waits for the device and writes
 the canvas once more, reasoned from SDL's source, not yet run on a Mac). `btbh_gpu_window_staging_reserve` makes the
-upload staging pool's chunks at load and keeps them outside the budget, `btbh_gpu_window_staging_stats` says when the pool grew
-(`BTBH_GPU_HAS_STAGING_RESERVE`). `BTBH_GPU_LOG_LOADS=2` names every allocation outside a load call (`BTBH_GPU_ALLOC`
-lines: whose, what for, SDL's size class) and the rest at each frame's start (`BTBH_GPU_ALLOC_FRAME`); with the carried
+upload staging pool's chunks at load and keeps them outside the budget, `btbh_gpu_window_staging_stats` says when
+the pool grew (`BTBH_GPU_HAS_STAGING_RESERVE`). `BTBH_GPU_LOG_LOADS=2` names every allocation outside a load call
+(`BTBH_GPU_ALLOC` lines: whose, what for, SDL's size class) and the rest at each frame's start (`BTBH_GPU_ALLOC_FRAME`); with the carried
 SDL patch's memory counters version 2 a load call counts its own thread's allocations (`alloc_counts=thread`); a font
 load is a `call=font` line with its path. The Swift layer's `GPUStagingStats`, `stagingStats()` and
 `reserveStaging(bytes:largestUploadBytes:)`. A host that calls none of them draws and uploads as 0.40.0. The legacy
