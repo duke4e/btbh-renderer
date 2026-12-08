@@ -505,6 +505,48 @@ the first blit). Phase 1 changes little there: a reused range or a recycled map 
 costly create. The arena's reuse and 1c are for Vulkan, where the create is the allocation. The iPhone's half of
 question 11 is open.
 
+**Question 10, the Adreno's memory** (the Xiaomi 12X, driver 512.502.0, Vulkan 1.1.128; an NDK binary from `adb
+shell` with no game running, 34 °C, 30 rounds a size, the size order alternating; `maxMemoryAllocationCount` 4096,
+`bufferImageGranularity` 1):
+
+- **Heaps:** 0 is 7,607 MiB device-local, 1 is 256 MiB device-local.
+- **Types:** 0 (heap 0, DL), 1 (heap 0, DL, HV, cached), 2 (heap 0, DL, HV, coherent, cached), 3 (heap 0, DL), 4 (heap
+  0, DL, HV, coherent), 5 (heap 1, DL).
+- **Which types each resource may take** (`memoryTypeBits`):
+  - vertex, index, storage and copy-destination buffers: 0, 1, 2;
+  - uniform and staging (copy-source) buffers: 0, 2;
+  - every image tried, type 0 only (a 1024² RGBA8 sRGB with 11 mips, 5.41 MiB at alignment 4096; a 2048² with 12; a
+    1080p RGBA16F; D32; a transient attachment).
+
+  So buffers and images can share type 0: one allocation could hold both.
+
+| Type 0 alloc (ms) | 4 MiB | 16 MiB | 32 MiB | 64 MiB | 128 MiB |
+| --- | --- | --- | --- | --- | --- |
+| median / p90 / max | 0.25 / 0.34 / 0.41 | 1.31 / 1.55 / 2.13 | 2.28 / 3.10 / 3.87 | 4.51 / 6.51 / 16.9 | 8.67 / 13.0 / 18.1 |
+
+- **About 70 µs a MiB,** twelve times the PC's 0.37 ms for 64 MiB. Type 3 is the same (64 MiB: 4.44 / 6.12 / 12.2
+  ms). Twelve live 64 MiB blocks in a row take 4.05 ms falling to 2.42, then 9.08 for the twelfth.
+- **Freeing device-local memory is nearly free:** 0.02-0.03 ms at any size (one 64 MiB free took 9.7 ms).
+- **Freeing host-visible memory costs as much as allocating it** (64 MiB, ms):
+
+  | Type | Alloc | Free (median / p90 / max) | First write |
+  | --- | --- | --- | --- |
+  | 2 | 2.66 / 2.79 / 2.99 | 4.46 / 7.05 / 7.81 | 10.7 |
+  | 1 | 5.08 | 5.27 / 8.01 / 8.44 | 2.83 |
+  | 4 | 2.55 | 4.75 / 6.85 / 7.95 | 10.7 |
+
+  Type 2 at 128 MiB frees in 10.7 / 13.2 / 15.1 ms.
+- **Type 5 (heap 1) is pathological:** 4 MiB in 10.7 ms, 64 MiB in 159 / 204 / 220 ms. Question 9 shows which types
+  SDL picks.
+
+**What it means here.** Phase 1's reuse and floor avoid exactly the type-0 cost of a new arena block (4.5 ms median,
+17 ms worst for 64 MiB). The upload pool's staging is host-visible memory (type 2 at best), so dropping a chunk costs
+about 70 µs a MiB when SDL frees it after the GPU is done. The pool keeps its chunks in a steady state. It drops one
+only to make room in its budget for a larger chunk, or for a range past the budget that gets a transfer buffer of its
+own (allocated and freed, each at that cost). v2's 128 MiB budget and 4 MiB chunks keep the walk inside the pool
+(correction 3). So nothing changes for phase 1; the load log's `allocs=` on the phone (question 9) says whether any
+staging is made or freed during the walk. If it is, the pool should drop chunks only at a moment the host picks.
+
 ### Corrections to the sections above
 
 1. **105 maps,** not 109: 49 sRGB and 56 linear.
