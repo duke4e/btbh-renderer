@@ -47,17 +47,20 @@ changes (164, byte for byte).
   **`BTBHGPUSceneFrameCopiesDesc`** (frames in flight 1-3, as the host sets SDL's; the most instances, bones and canvas
   vertices a frame uploads; the upload queue it carries; `flags`; the frames' `particle_shadow`): after
   `btbh_gpu_window_scene_prewarm`, on the load screen, first makes what the frames would make or grow (the upload
-  buffers, with the motions under `BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS` and the window's queued uploads when
-  they are more than `extra_upload_bytes`; the motion buffer; the canvas's vertex and transfer buffers; the particle
-  transmittance map; the omni map under `BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW`), then writes the scene's depth
-  target, shadow maps, particle transmittance maps, upload transfer buffer and instance, bone and motion buffers
-  `frames_in_flight + 1` times, and the canvas's two buffers `frames_in_flight` times, with cycle in one command buffer,
-  submitted and waited for, so SDL holds the copies the frames would make. One more for the scene's: a frame records
-  the scene before the canvas's swapchain acquire waits for the frame `frames_in_flight` before it, so a GPU-bound frame
-  writes while that many still hold theirs; the canvas writes after the wait. One call is enough and a second makes
-  nothing; the frames are the same to the byte (the smoke's window B draws its sequence after it). On this PC, in the
-  smoke's GPU-bound order, the frames after the first then name no allocation and no copy. Not covered: the radiance
-  cascades' targets, the volumes' transfer buffers, a target render's own runtime, the canvas's render targets, uploads
+  buffers, with the motions under `BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS` when the window's frames run FSR 3
+  and the window's queued uploads when they are more than `extra_upload_bytes`; the motion buffer; the canvas's vertex
+  and transfer buffers; the particle transmittance map; the omni map under `BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW`),
+  then writes the scene's depth target, shadow maps, particle transmittance maps, upload transfer buffer and instance,
+  bone and motion buffers `frames_in_flight + 1` times, and the canvas's two buffers `frames_in_flight` times
+  (`frames_in_flight + 1` on Metal), with cycle in one command buffer, submitted and waited for (on Metal the device
+  too), so SDL holds the copies the frames would make. One more for the scene's: a frame records the scene before the
+  canvas's swapchain acquire waits for the frame `frames_in_flight` before it, so a GPU-bound frame writes while that
+  many still hold theirs; the canvas writes after the wait, which takes the oldest frame's copies back on Vulkan and
+  D3D12 but not on Metal. One call is enough and a second makes nothing; the frames are the same to the byte (the
+  smoke's window B draws its sequence after it). On this PC, in the smoke's GPU-bound order, the frames after the first
+  then name no allocation and no copy. The Metal path is reasoned from SDL's Metal backend, not yet verified on a Mac.
+  Not covered: the radiance cascades' targets, the volumes' transfer buffers, a target render's own runtime, the
+  canvas's render targets, the upload queue's destination buffers (a queued custom mesh update with cycle), uploads
   outside the frame's transfer. **`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`.**
 - **Named allocations (`BTBH_GPU_LOG_LOADS=2`):** every SDL call of the core that makes a GPU resource, or may make
   SDL's copy of one (a pass's target with cycle, a mapped transfer buffer, a buffer upload), outside a load call prints
@@ -69,7 +72,8 @@ changes (164, byte for byte).
   SDL's cleanup freed or moved memory (`purpose=submit`). At each frame's start what no line counted (SDL's own uniform
   buffers, descriptor pools, another thread's) prints as `BTBH_GPU_ALLOC_FRAME`; a frame's start while another
   thread's watched call or load call is open, or opened while the report reads, is skipped and the next line covers it
-  (`since_frame=`). Below level 2 a watched call zeroes its watch and reads the level.
+  (`since_frame=`). Below level 2 a watched call reads the level (a create twice) and zeroes its watch where it begins
+  one.
 - **The carried SDL patch's memory counters version 2** (`patches/sdl-vk-pipeline-cache.patch`, backward compatible:
   version 1's fields stay where they were): `readThreadCounters`, the calling thread's own allocations, frees,
   bindings (with a new block or not) and defragmentation moves, so a call counts its own thread's only.
@@ -84,6 +88,10 @@ changes (164, byte for byte).
 - **A font load is a load call of its own:** `call=font` with the font's path, counted with the textures; its atlas
   counts inside it (0.40.0 printed the atlas's line as `call=texture origin=renderer path=-`). The scene's fallback
   textures, the FX grey ramp and the SMAA lookup still say `origin=renderer`.
+- **`btbh_gpu_window_font_load` (the legacy loader) packs a glyph set its first atlas can't hold again into a bigger
+  one** (twice as tall, then twice as wide, up to 8192 x 8192, as `_ex` does) instead of failing with "Could not pack
+  font glyph atlas" (v2's ask 5, option A). The first atlas and its packing are 0.40.0's: a set that packed before gets
+  the same atlas, byte for byte.
 - `tools/check.ps1 -SkipGpuTests` skips the two new GPU tests.
 
 #### The review (before the release)
@@ -116,6 +124,23 @@ branch:
   empty blocks, a wait's none (comments only; the patched code is unchanged). The reserve smoke checks that the uploads
   took ranges of the reserved chunks (a test-only count) and fell back to no buffer of their own.
 
+A second review, of those fixes (`526947e54`: 0 bugs, 2 risks, 7 nits), fixed on the branch:
+- **`BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS` was documented for the phone TAAU, whose frames upload no motions,**
+  and set there it grew the transfer (a power of two: up to double, held `frames_in_flight + 1` times) and made a
+  motion buffer nothing reads. It is now honoured when the window's frames upload motions: when its last prewarm or
+  frame into the window ran FSR 3. Under the TAAU, FSR 1 or LINEAR it makes nothing, so v2 may keep setting it.
+- **On Metal the call's fence wait took no copy back** (SDL's Metal backend cleans command buffers at a submit or a
+  device wait, not at a fence wait), so the first frame would have made the copies anyway, and its swapchain acquire
+  takes nothing back either, so the canvas needs one more copy there. On Metal the call now also waits for the device
+  to go idle and writes the canvas's buffers `frames_in_flight + 1` times. Vulkan's path is unchanged. Reasoned from
+  SDL's `SDL_gpu_metal.m`; not yet run on a Mac.
+- A watch raises the open count before the starts (the other order left the catch-all a two-preemption window). A
+  staging reserve the caps refuse leaves the pool as it was (it claimed it for its device). An upload batch's own
+  buffers keep 0.40.0's cap, from the budget alone (the reserve had raised it with the pool's). Docs: the copies'
+  shadow maps (the primary and the secondary sun's and the spot's), `extra_upload_bytes`, the upload queue's
+  destination buffers, the level-2 lines counting the thread's allocations on every device, the cost below level 2,
+  and the reserve's lock (a spinlock: a second call on another thread spins for the whole first).
+
 #### Tests
 
 - `btbh_gpu_load_reserves_smoke` (new): the staging reserve (refusals with nothing made, chunks made and met, a budget
@@ -126,10 +151,14 @@ branch:
 - `btbh_gpu_scene_frame_copies_smoke` (new; `btbh_gpu_scene_prewarm_smoke` with `BTBH_SMOKE_BENCH=inflight-copies`):
   frames in flight at level 2 in a game's order (record, wait for the frame `frames_in_flight` before, submit), passing
   FSR 3 instance motions: SDL's copies are named after the first frame without the copies, with the copies for a frame
-  fewer, and without the motions' flag; with them none, and a second call makes nothing. The prewarm smoke's window B
+  fewer, and without the motions' flag; with them none, and a second call makes nothing; the flag on a window
+  prewarmed for FSR 1 makes no motion buffer (since the second review). The prewarm smoke's window B
   makes the copies (the canvas's and both maps' too, and their refusals) before its sequence, which it still draws byte
   for byte as window A.
 - The order test: the new macros, the caps and both structs' layouts. Swift: `testStagingReserveThroughSwift`.
+- `btbh_gpu_font_smoke`: the legacy loader with its retry off (0.40.0's single try, a test-only switch) and on: the
+  smoke's set at 10 to 64 px packs into the same atlas, the same bytes and the same glyphs; '|' at 64 px, refused
+  before (a 64 x 32 atlas), now loads.
 
 ## [0.40.0] — 2026-12-08
 

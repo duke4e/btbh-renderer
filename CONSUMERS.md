@@ -469,17 +469,21 @@ Coming in 0.41.0 (`feature/0.41.0-load-reserves`, from `master` at v0.40.0, not 
 byte for byte): the load-screen reserves, for v2's first frames after a load, which still allocate GPU memory cold on
 its Xiaomi (frame 0 two font atlases, frame 1 a 64 MiB block, frames 2-3 a 32 MiB transfer buffer each). Frames 1-3's
 allocations are SDL's copies of the scene's per-frame resources (the depth target, the shadow maps, the upload transfer
-buffer, the instance and bone buffers), made because each frame writes them with cycle while the one before still
-runs: `btbh_gpu_window_scene_prewarm_frame_copies` makes them on the load screen, after the prewarm, in one call
+buffer, the instance and bone buffers), made because each frame writes them with cycle while the one before still runs:
+`btbh_gpu_window_scene_prewarm_frame_copies` makes them on the load screen, after the prewarm, in one call
 (`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`; `frames_in_flight` is the host's SDL setting, the scene's resources get one
-copy more; since the review also the motions, the canvas's vertex and transfer buffers, the particle and omni maps). `btbh_gpu_window_staging_reserve` makes the upload staging pool's chunks
-at load and keeps them outside the budget, `btbh_gpu_window_staging_stats` says when the pool grew
-(`BTBH_GPU_HAS_STAGING_RESERVE`). `BTBH_GPU_LOG_LOADS=2` names every allocation outside a load call (`BTBH_GPU_ALLOC`
-lines: whose, what for, SDL's size class) and the rest at each frame's start (`BTBH_GPU_ALLOC_FRAME`); with the carried
-SDL patch's memory counters version 2 a load call counts its own thread's allocations (`alloc_counts=thread`); a font
-load is a `call=font` line with its path. The Swift layer's `GPUStagingStats`, `stagingStats()` and
-`reserveStaging(bytes:largestUploadBytes:)`. A host that calls none of them draws and uploads as 0.40.0. CHIMERA,
-Tyrian3D and v1 change nothing (their font loads print `call=font` lines where the log is on).
+copy more; since the review also the motions (when the frames run FSR 3; the flag costs nothing under the phone TAAU),
+the canvas's vertex and transfer buffers, the particle and omni maps; on Metal it also waits for the device and writes
+the canvas once more, reasoned from SDL's source, not yet run on a Mac). `btbh_gpu_window_staging_reserve` makes the
+upload staging pool's chunks at load and keeps them outside the budget, `btbh_gpu_window_staging_stats` says when the
+pool grew (`BTBH_GPU_HAS_STAGING_RESERVE`). `BTBH_GPU_LOG_LOADS=2` names every allocation outside a load call
+(`BTBH_GPU_ALLOC` lines: whose, what for, SDL's size class) and the rest at each frame's start (`BTBH_GPU_ALLOC_FRAME`);
+with the carried SDL patch's memory counters version 2 a load call counts its own thread's allocations
+(`alloc_counts=thread`); a font load is a `call=font` line with its path. The Swift layer's `GPUStagingStats`,
+`stagingStats()` and `reserveStaging(bytes:largestUploadBytes:)`. A host that calls none of them draws and uploads as
+0.40.0. The legacy `btbh_gpu_window_font_load` packs a glyph set its first atlas can't hold into a bigger one (up to
+8192, as `_ex`) where it failed; a set that packed before gets the same atlas, byte for byte. CHIMERA, Tyrian3D and v1
+change nothing (their font loads print `call=font` lines where the log is on).
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031

@@ -1080,10 +1080,14 @@ static uint32_t prewarm_frame_copies(SmokeWindow *smoke, uint32_t in_flight, uin
    records the scene, then waits for the frame BTBH_SMOKE_INFLIGHT_FRAMES (1 to 3, default 2: SDL's swapchain default)
    before it, through a fence submitted after each frame, as the canvas's swapchain acquire would, then submits. (Since
    the 0.41.0 review: the record comes first, as in a game, where the scene records before the canvas acquires. The
-   smoke's submits request no swapchain, so SDL cleans up only in that wait: a frame records while every frame since
-   the one it waits for still holds its copies, as on a GPU-bound device.) Each frame's start is marked ("inflight frame
-   N"): with BTBH_GPU_LOG_LOADS=2 the lines between two marks name what the frame made, SDL's copies of what the frames
-   before it still use included. BTBH_SMOKE_FRAME_COPIES=1 makes the frames' copies after the prewarm.
+   smoke's submits request no swapchain, so SDL cleans up only in that wait, which takes back every finished frame, not
+   only the one it waits for: frames 0 to in_flight - 1 wait for nothing, so frame in_flight records while every frame
+   before it still holds its copies, as on a GPU-bound device, and that frame is what the check counts on; later frames
+   may find more copies free on a fast GPU. The canvas's half, its buffers written after the swapchain acquire, isn't
+   run: these windows are hidden, and a hidden window's canvas present gets no swapchain image from SDL, so it would
+   not run a game's acquire, wait and upload order.) Each frame's start is marked ("inflight frame N"): with
+   BTBH_GPU_LOG_LOADS=2 the lines between two marks name what the frame made, SDL's copies of what the frames before it
+   still use included. BTBH_SMOKE_FRAME_COPIES=1 makes the frames' copies after the prewarm.
    =inflight-copies (the test btbh_gpu_scene_frame_copies_smoke) checks it at level 2, its frames passing their
    instances' motions: with patches/sdl-vk-pipeline-cache.patch's counters, SDL's copies are named in the frames after
    the first (purpose=cycle lines) in a window without the copies, in one with the copies for a frame fewer (what 0.41.0
@@ -1212,6 +1216,23 @@ static int run_inflight_bench(bool check) {
     printf("with the copies, without the motions' flag: %llu named allocations or copies after the first frame\n",
         (unsigned long long)unflagged_named);
     close_window(&unflagged);
+    /* (Since the second 0.41.0 review) The motions' flag on a window whose frames upload no motions (prewarmed for FSR
+       1, as under the phone TAAU): no motion buffer, the same resources as without the flag. */
+    {
+        SmokeWindow fsr1 = open_window(device, "BTBH frame copies smoke (FSR 1, the motions' flag)");
+        const SmokeCamera camera = smoke_camera(0u);
+        BTBHGPUScenePost post = smoke_post(&camera, 1u, &settings);
+        post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_FSR1;
+        BTBHGPUSceneReport report;
+        assert(prewarm_with(&fsr1, &settings, &post, &report) == BTBH_GPU_OK);
+        assert(report.upscale_mode == BTBH_GPU_SCENE_UPSCALE_FSR1);
+        const uint32_t fsr1_copied =
+            prewarm_frame_copies(&fsr1, in_flight, BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS, 0u, 0u);
+        printf("FSR 1 with the motions' flag: %u resources (%u without the flag)\n", (unsigned)fsr1_copied,
+            (unsigned)unflagged_copied);
+        assert(fsr1_copied == unflagged_copied);
+        close_window(&fsr1);
+    }
     /* With them: none. (With the canvas's buffers, the particle map and the omni map too, which these frames don't
        use: one call makes them and their copies, a second makes nothing.) */
     SmokeWindow warm = open_window(device, "BTBH frame copies smoke (with)");

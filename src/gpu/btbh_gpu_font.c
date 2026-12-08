@@ -246,6 +246,14 @@ static bool btbh_gpu_font_pack(
     return true;
 }
 
+/* (Since 0.41.0's review) Test-only: 1 turns btbh_gpu_window_font_load's retry with a bigger atlas off (0.40.0's single
+   try), so a test can set the two side by side. */
+static SDL_AtomicInt btbh_gpu_font_atlas_retry_off;
+
+void btbh_gpu_font_test_set_atlas_retry(bool on) {
+    SDL_SetAtomicInt(&btbh_gpu_font_atlas_retry_off, on ? 0 : 1);
+}
+
 static BTBHGPUFont *btbh_gpu_window_font_load_body(
     BTBHGPUWindow *window,
     const char *path,
@@ -407,22 +415,42 @@ static BTBHGPUFont *btbh_gpu_window_font_load_body(
         return NULL;
     }
 
-    const size_t pixel_count =
-        (size_t)atlas_width * (size_t)atlas_height;
-    uint8_t *bitmap = calloc(pixel_count, 1u);
-    if (
-        bitmap == NULL ||
-        !btbh_gpu_font_pack(
-            raster_glyphs,
-            packed_glyphs,
-            glyph_count,
-            base_size,
-            atlas_width,
-            atlas_height,
-            bitmap
-        )
-    ) {
+    /* The first atlas is the estimate's, packed as before; since 0.41.0's review a glyph set that doesn't fit it is
+       packed again into one twice as tall, then twice as wide (as _ex grows its atlas), up to 8192 x 8192, so a set
+       that packed before packs into the same atlas, the same bytes. */
+    size_t pixel_count = 0u;
+    uint8_t *bitmap = NULL;
+    for (;;) {
+        pixel_count = (size_t)atlas_width * (size_t)atlas_height;
+        bitmap = calloc(pixel_count, 1u);
+        if (bitmap == NULL) {
+            break;
+        }
+        if (btbh_gpu_font_pack(
+                raster_glyphs,
+                packed_glyphs,
+                glyph_count,
+                base_size,
+                atlas_width,
+                atlas_height,
+                bitmap
+            )) {
+            break;
+        }
         free(bitmap);
+        bitmap = NULL;
+        if (SDL_GetAtomicInt(&btbh_gpu_font_atlas_retry_off) != 0) {
+            break;
+        }
+        if (atlas_height < atlas_width && atlas_height <= BTBH_GPU_FONT_EX_MAX_ATLAS / 2u) {
+            atlas_height *= 2u;
+        } else if (atlas_height == atlas_width && atlas_width <= BTBH_GPU_FONT_EX_MAX_ATLAS / 2u) {
+            atlas_width *= 2u;
+        } else {
+            break;
+        }
+    }
+    if (bitmap == NULL) {
         btbh_gpu_font_free_rasters(raster_glyphs, glyph_count);
         free(packed_glyphs);
         free(stored_codepoints);
