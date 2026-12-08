@@ -2710,10 +2710,13 @@ enum {
      * - Needs the _lamps twins beside the present's fragment shader (this release's): a frame with the bit without its
      *   twin fails with BTBH_GPU_INVALID_ARGUMENT naming the file; so does a prewarm. Since 0.38.0 only a frame that
      *   draws the twins fails so (a frame that lights nothing draws its plain file; one lit by window_glow alone
-     *   needs the twin when it has a lens batch); a prewarm with the bit still does, as it makes both.
+     *   needs the twin when it has a lens batch, in view or not); a prewarm with the bit still does, as it makes both.
      * - The cost log's line for a frame drawn with the twins says lamps=lean right after tier=lean; since 0.38.0 one
      *   with the bit drawn with the plain files (nothing lit) says lamps=idle there instead, and one lit by
-     *   window_glow alone that draws its lens batches with the twins says lamps=glow.
+     *   window_glow alone says lamps=glow when its batches include a lens batch (the call's batches, in view or not:
+     *   one its visibility hides counts, and isn't drawn; those drawn take the twins), lamps=idle when they don't. So
+     *   a host's day with window_glow above 0 logs lamps=glow on every frame whose batch list holds a sign, on screen
+     *   or not: split its frames by that word, not by the weather.
      * - The debug switch BTBH_GPU_SCENE_LEAN_LAMPS ("1" as with the bit, "0" as without; read with SDL_getenv by each
      *   present, render into a target and prewarm; trailing spaces, tabs, CRs and LFs ignored; another value is
      *   ignored) overrides it.

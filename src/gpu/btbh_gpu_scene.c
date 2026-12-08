@@ -1881,8 +1881,9 @@ static bool btbh_gpu_cost_fx_lean_target;
 /* RFC 0032 (0.36.0): the window's frame (or a render into a target) drew the lean files' _lamps twins
    (BTBH_GPU_SCENE_POST_LEAN_LAMPS): its line says lamps=lean right after tier=lean, set, kept and cleared as tier=lean
    is. RFC 0033 phase 1a (0.38.0): a lean frame the bit allowed the twins that lit nothing they draw, drawn with its
-   plain file, says lamps=idle there instead; one lit only by the lamp lens's glow, whose lens batches drew the twins
-   and the rest their plain files, lamps=glow. A BTBHGPUCostLamps. */
+   plain file, says lamps=idle there instead; one lit only by the lamp lens's glow whose batches (the call's, drawn or
+   not: a lens batch its scene_visibility hides counts) include a lens batch, lamps=glow: its lens batches take the
+   twins where they are drawn, the rest their plain files. A BTBHGPUCostLamps. */
 typedef enum BTBHGPUCostLamps {
     BTBH_GPU_COST_LAMPS_NONE = 0,
     BTBH_GPU_COST_LAMPS_LEAN = 1,
@@ -12326,8 +12327,8 @@ typedef struct BTBHGPUSceneFrameSetup {
        lighting picks the file (BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT isn't 0), so a prewarm makes the other block too
        (btbh_gpu_scene_prewarm_batches). Read once a present, render into a target or prewarm. RFC 0033 phase 1a, the
        0.38.0 review's I2: lean_lamps_glow, a frame (not a prewarm) whose only light for the twins is the lamp lens's
-       glow, with a lens batch: its lens batches draw their twin of lean_set (btbh_gpu_scene_batch_lean_set), the rest
-       the plain file (the cost log's lamps=glow). */
+       glow, with a lens batch among the call's batches (drawn or not): its lens batches draw their twin of lean_set
+       (btbh_gpu_scene_batch_lean_set) where drawn, the rest the plain file (the cost log's lamps=glow). */
     bool lean_lamps_idle;
     bool lean_lamps_both;
     bool lean_lamps_glow;
@@ -14372,7 +14373,9 @@ static uint32_t btbh_gpu_scene_batch_lean_set(
 
 /* The cost log's lamps field for a prepared frame (a BTBHGPUCostLamps): lamps=lean when its lit batches draw the _lamps
    twins (RFC 0032), lamps=idle when the bit allowed them and the frame drew its plain file (RFC 0033 phase 1a),
-   lamps=glow when its lens batches drew the twins and the rest the plain file (the 0.38.0 review's I2), else none. */
+   lamps=glow when it is lit only by the lens's glow and its batches include a lens batch (lean_lamps_glow: the call's
+   batches, drawn or not), whose lens batches take the twins where drawn and the rest the plain file (the 0.38.0
+   review's I2), else none. */
 static uint8_t btbh_gpu_scene_cost_lamps(const BTBHGPUSceneFrameSetup *setup) {
     if (setup->lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_OFF) {
         return (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
@@ -15041,9 +15044,11 @@ static bool btbh_gpu_scene_prepare_frame(
            RFC 0033 phase 1a (0.38.0): the bit allows the twin and the lighting picks it (`lamps_lit`); a frame that
            lights nothing they draw draws the plain file, whose picture is the same. One lit only by the lamp lens's
            glow draws the twin for its lens batches alone (the 0.38.0 review's I2: btbh_gpu_scene_batch_lean_set), and
-           the plain file without one; a prewarm makes both blocks for every batch anyway (below and
-           btbh_gpu_scene_prewarm_batches). BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0 draws the twin on every frame with the
-           bit, as 0.36.0 did. */
+           the plain file without one. Every batch the call passes counts, as the ensure takes them all (a lens batch
+           the call's or the views' visibility hides makes the frame a glow frame and isn't drawn; the renderer culls
+           nothing else on the CPU: one off screen draws with its twin and is clipped). A prewarm makes both blocks
+           for every batch anyway (below and btbh_gpu_scene_prewarm_batches). BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0
+           draws the twin on every frame with the bit, as 0.36.0 did. */
         if (btbh_gpu_scene_lean_lamps((post->flags & BTBH_GPU_SCENE_POST_LEAN_LAMPS) != 0u)) {
             const bool when_lit = btbh_gpu_scene_lean_lamps_when_lit();
             bool lens = false;

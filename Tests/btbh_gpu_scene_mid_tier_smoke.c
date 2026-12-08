@@ -66,14 +66,17 @@
  *   the sun's shadow, the kaiju's share and no shadow, each AO and reflection kind, as renders into a target, presents
  *   and presents of two views; and gate A's SH reflection scenes, the scene colour of 1280 x 720 presents, texel by
  *   texel (each frame apart said). The same frames on a storm's day (the 0.38.0 review's I2: a lamp lens in view and
- *   window_glow 0.3, nothing else lit): its lens batch draws the twin and the rest the plain file, the same bytes as
- *   the twins' frame, the lens's glow apart from the frame without the bit.
+ *   window_glow 0.3, nothing else lit, and four lenses like v2's shop signs, faded, prepassed, both and transparent):
+ *   its lens batches draw the twin and the rest the plain file, the same bytes as the twins' frame, the lens's glow
+ *   apart from the frame without the bit.
  * - Which file each frame drew (a target view's runtime released first; the lazy creation log names the pipelines its
  *   render makes): nothing lit, the plain file; one lamp, one point light, a point light of negative energy or at an
  *   infinite x, the sixteenth lamp or point light: the twin; a lamp or a point light of energy 0, a seventeenth lamp
  *   and point light lit beyond sixteen of energy 0, window_glow alone without a lens batch: the plain file;
  *   window_glow with a lens batch (alone, or with a lamp of energy 0): the twin for the lens, the plain file for the
- *   rest, and with a lamp lit the twin alone;
+ *   rest, and with a lamp lit the twin alone; a lens like v2's signs (the delta review's N1), faded (the twin's _fade
+ *   file at LESS), prepassed (the twin at LESS_EQUAL), both (at EQUAL) or transparent: the twin in that slot, the
+ *   plain file for the rest, the twins' frame to the byte, the glow apart from the plain file;
  *   the night in each lean set the twin, without its lamps the plain file; BTBH_GPU_SCENE_LEAN_LAMPS=0 neither; the
  *   switch at "0" (a trailing CR LF, or a space and a tab, ignored) the twin, at "1", another value or unset the plain
  *   file. A lit frame is its twin's to the byte, apart from the plain file's where its light shows; an unlit one the
@@ -81,12 +84,12 @@
  * - A present of two views, each with its own lighting: one lit draws the twins (the frame at "0" to the byte), neither
  *   the plain file (the frame without the bit).
  * - The prewarms with the bit (window, views, render into a target, target view; _lean, _lean_spot,
- *   _lean_spot_targets and _lean_unshadowed's frames, each with a lamp lens; the window's of FSR 3's six targets, the
- *   sun's and the kaiju's with HBAO) by day and at night: both blocks made, then a day of flips (unlit, lit, dusk, a
- *   flash, a storm's glow on the lens) through presents, views, renders and the target view (FSR 3's: presents) makes
- *   0 objects. The counts on fresh windows: with the bit more than
- *   without and more than at "0", where the twins alone are made (and a frame without the bit then makes the plain
- *   files').
+ *   _lean_spot_targets and _lean_unshadowed's frames, each with a storm's lenses (storm_day's: the lamp lens and the
+ *   four signs); the window's of FSR 3's six targets, the sun's and the kaiju's with HBAO) by day and at night: both
+ *   blocks made, then a day of flips (unlit, lit, dusk, a flash, a storm's glow on the lenses) through presents, views,
+ *   renders and the target view (FSR 3's: presents) makes 0 objects. The counts on fresh windows: with the bit more
+ *   than without and more than at "0", where the twins alone are made (and a frame without the bit then makes the
+ *   plain files').
  * - Missing twins: an unlit frame with the bit draws its plain file; a lit one, and the prewarm of an unlit one, fail
  *   naming the twin.
  *
@@ -97,10 +100,10 @@
  * without it tier=lean alone, a full one with it neither; a render into a target the same on its own line; phase 1b's
  * frame tier=lean. RFC 0033 phase 1a's (the switch unset): a lean frame with the bit that lights nothing says
  * tier=lean lamps=idle, one that lights something tier=lean lamps=lean, one lit by the lamp lens's glow alone with a
- * lens batch tier=lean lamps=glow (without one lamps=idle), frame by frame through the lit test's cases, a
- * present of two views (one lit, neither), a frozen frame (the mark kept), renders into a target and the switch's
- * values. On Metal two lean files that draw the same light may differ by 1 level (its fast math); Vulkan draws them to
- * the byte.
+ * lens batch tier=lean lamps=glow (one its scene_visibility hides too; without one lamps=idle), frame by frame through
+ * the lit test's cases, a present of two views (one lit, neither), a frozen frame (the mark kept), renders into a
+ * target and the switch's values. On Metal two lean files that draw the same light may differ by 1 level (its fast
+ * math); Vulkan draws them to the byte.
  *
  * BTBH_MID_TIER_SMOKE_DUMP=<dir> writes the pictures as PNGs. It needs a GPU and the production shaders; with no device
  * it is skipped (77). */
@@ -2386,10 +2389,11 @@ static uint8_t *picture_switch(SmokeWindow *smoke, const Scene *scene, Tier tier
    The lean pipelines it made with a plain lean file in *plain and with a _lamps twin in *twins (asserted: a lean file
    is among them). Its picture in *pixels when `pixels` isn't NULL. */
 #define FRESH_VIEW 3u
+static LazyPipelines drawn_lazy;
 static void draws_files(SmokeWindow *smoke, const Scene *scene, Tier tier, uint32_t *plain, uint32_t *twins,
     uint8_t **pixels) {
-    static LazyPipelines lazy;
-    lazy_take(smoke->window, &lazy);
+    LazyPipelines *const lazy_log = &drawn_lazy;
+    lazy_take(smoke->window, lazy_log);
     assert(btbh_gpu_window_scene_release_target_view(smoke->window, FRESH_VIEW) == BTBH_GPU_OK);
     BTBHGPUScenePost post = scene->post;
     post.flags |= tier_flags(tier);
@@ -2413,14 +2417,24 @@ static void draws_files(SmokeWindow *smoke, const Scene *scene, Tier tier, uint3
         fprintf(stderr, "a fresh view: %s\n", report.message);
     }
     assert(result == BTBH_GPU_OK);
-    lazy_take(smoke->window, &lazy);
-    const uint32_t lean = lazy_named(&lazy, "production_model_lean");
-    *twins = lazy_named(&lazy, "_lamps");
+    lazy_take(smoke->window, lazy_log);
+    const uint32_t lean = lazy_named(lazy_log, "production_model_lean");
+    *twins = lazy_named(lazy_log, "_lamps");
     assert(lean > 0u && lean >= *twins);
     *plain = lean - *twins;
     if (pixels != NULL) {
         *pixels = read_texture(smoke->window, smoke->picture);
     }
+}
+
+/* Of the pipelines draws_files' last frame made, those named with `first` and with `second` (NULL: any). */
+static uint32_t drawn_named(const char *first, const char *second) {
+    uint32_t found = 0u;
+    for (uint32_t index = 0u; index < drawn_lazy.count; ++index) {
+        const char *name = drawn_lazy.entries[index].name;
+        found += strstr(name, first) != NULL && (second == NULL || strstr(name, second) != NULL) ? 1u : 0u;
+    }
+    return found;
 }
 
 /* True when a frame's lit batches drew a _lamps twin, false when only plain lean files (draws_files). */
@@ -2474,6 +2488,51 @@ static void free_when_lit(WhenLitPictures *pictures) {
     free(pictures->twin);
 }
 
+/* Lamp lenses like Be The Bullet Hell v2's shop signs (the delta review's N1: its signs are kit pieces, which take
+   the height fade's band and the depth prepass), each a lens batch (detail pattern 6) that a frame lit by window_glow
+   alone draws with the twin in another slot: faded (the twin's _fade file at LESS), prepassed (the twin at LESS_EQUAL
+   after the prepass), both (the fade's prepass, the twin at EQUAL) and transparent (the twin in the transparent pass).
+   The pipeline each takes, by the lazy log's name: its file and its depth test (NULL: any). */
+typedef enum SignKind {
+    SIGN_FADED = 0,
+    SIGN_PREPASSED = 1,
+    SIGN_FADED_PREPASSED = 2,
+    SIGN_TRANSPARENT = 3,
+    SIGN_KIND_COUNT = 4
+} SignKind;
+static const char *const sign_names[SIGN_KIND_COUNT] = {"faded", "prepassed", "faded and prepassed", "transparent"};
+static const char *const sign_files[SIGN_KIND_COUNT] = {
+    "_lamps_fade.frag", "_lamps.frag", "_lamps.frag", "_lamps.frag",
+};
+static const char *const sign_depths[SIGN_KIND_COUNT] = {"depth=lt+w", "depth=le ", "depth=eq ", NULL};
+
+/* Adds a sign of `kind` at (x, y, z), a cube `size` across; a faded one cut above a fifth of its height over its
+   middle. */
+static uint32_t add_sign(const SmokeWindow *smoke, Scene *scene, SignKind kind, float x, float y, float z, float size) {
+    BTBHGPUSceneGeometryBatch sign = cube_batch(smoke);
+    sign.detail_parameters[2] = 3.0f;
+    sign.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_LAMP_LENS;
+    const bool faded = kind == SIGN_FADED || kind == SIGN_FADED_PREPASSED;
+    if (faded) {
+        sign.flags2 = (uint8_t)(sign.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE);
+    }
+    if (kind == SIGN_PREPASSED || kind == SIGN_FADED_PREPASSED) {
+        sign.flags2 = (uint8_t)(sign.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS);
+    }
+    if (kind == SIGN_TRANSPARENT) {
+        sign.transparency_enabled = 1u;
+        sign.albedo_alpha = 170u;
+        sign.spot_shadow_visible = 0u;
+    }
+    static const float neon[4] = {0.4f, 0.9f, 1.0f, 1.0f};
+    const uint32_t index = scene_add(scene, sign, x, y, z, size, size, size, neon);
+    if (faded) {
+        scene->instances[index][21] = y + 0.2f * size;
+        scene->instances[index][22] = 1.0f;
+    }
+    return index;
+}
+
 /* A storm's day (the 0.38.0 review's I2: Be The Bullet Hell v2's storm mood keeps its panes, so window_glow, at 0.3 by
    day, as its golden hour does): a lamp lens (detail pattern 6) in view of the slab's camera (`kaiju`: the kaiju's)
    and window_glow 0.3, nothing else lit. With the bit and the switch unset its lens batch draws the twin, the rest the
@@ -2487,6 +2546,17 @@ static void storm_day(const SmokeWindow *smoke, bool kaiju, Scene *scene) {
         scene_add(scene, head, -1.6f, 0.4f, 2.2f, 0.6f, 0.6f, 0.6f, bulb);
     } else {
         scene_add(scene, head, -1.2f, 1.0f, 0.2f, 0.5f, 0.5f, 0.5f, bulb);
+    }
+    /* (And a lens of each sign kind, round the camera's view.) */
+    static const float slab_spots[SIGN_KIND_COUNT][3] = {
+        {-0.4f, 0.5f, -1.6f}, {-4.4f, 0.5f, -1.2f}, {-0.4f, 0.5f, 1.4f}, {-4.2f, 0.5f, 1.8f},
+    };
+    static const float kaiju_spots[SIGN_KIND_COUNT][3] = {
+        {1.8f, 0.5f, -0.6f}, {2.6f, 0.5f, 1.8f}, {-0.8f, 0.5f, 2.4f}, {-1.0f, 0.5f, -0.4f},
+    };
+    for (uint32_t kind = 0u; kind < SIGN_KIND_COUNT; ++kind) {
+        const float *spot = kaiju ? kaiju_spots[kind] : slab_spots[kind];
+        add_sign(smoke, scene, (SignKind)kind, spot[0], spot[1], spot[2], 0.35f);
     }
     scene->lighting.window_glow = 0.3f;
 }
@@ -2846,6 +2916,29 @@ static void check_when_lit_triggers(SmokeWindow *smoke) {
     not_lens.batches[not_lens.count - 1u].detail_parameters[2] = 0.0f;
     not_lens.batches[not_lens.count - 1u].detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_FACADE_WEATHER;
     expect_file("window_glow 2, a facade weather batch (pattern 7)", smoke, &not_lens, TIER_LAMPS, false);
+    /* A lens like v2's signs (add_sign), at the lens's place, window_glow 2: the twin in the sign's slot, the plain
+       file for the rest; the twins' frame to the byte, the glow apart from the plain file. */
+    for (uint32_t kind = 0u; kind < SIGN_KIND_COUNT; ++kind) {
+        Scene sign;
+        night_scene(smoke, 0u, 0u, &sign);
+        add_sign(smoke, &sign, (SignKind)kind, -1.2f, 1.0f, 0.2f, 0.5f);
+        sign.lighting.window_glow = 2.0f;
+        char what[160];
+        (void)snprintf(what, sizeof(what), "a %s lens batch, window_glow 2", sign_names[kind]);
+        expect_both_files(what, smoke, &sign, TIER_LAMPS);
+        const uint32_t slot = drawn_named(sign_files[kind], sign_depths[kind]);
+        const char *const depth = sign_depths[kind] != NULL ? sign_depths[kind] : "";
+        printf("when lit, a %s lens batch: %u twin pipelines named %s%s%s\n", sign_names[kind], slot,
+            sign_files[kind], sign_depths[kind] != NULL ? " and " : "", depth);
+        (void)fflush(stdout);
+        assert(slot > 0u);
+        WhenLitPictures pictures = when_lit_pictures(smoke, &sign);
+        (void)snprintf(what, sizeof(what), "when lit, a %s lens's glow: the frame is the twin's", sign_names[kind]);
+        expect_same(what, pictures.picked, pictures.twin);
+        (void)snprintf(what, sizeof(what), "when lit, a %s lens's glow against the plain file", sign_names[kind]);
+        expect_apart(what, pictures.picked, pictures.lean, 20u);
+        free_when_lit(&pictures);
+    }
     /* The night of check_lamps (12 lamps, 6 point lights), in each lean set: the twin's frame, 0.36.0's. */
     Scene night;
     night_scene(smoke, 12u, 6u, &night);
@@ -3601,7 +3694,8 @@ static BTBHGPUResult present_only(SmokeWindow *smoke, const Scene *scene, Tier t
 
 /* The lines of `text` that start with `prefix`: how many, how many say tier=lean, how many tier=lean lamps=lean, how
    many tier=lean lamps=idle (RFC 0033 phase 1a: the bit set, nothing lit, the plain file drawn) and how many tier=lean
-   lamps=glow (the lamp lens's glow alone: the lens batches drew the twin, the rest the plain file). */
+   lamps=glow (the lamp lens's glow alone with a lens batch among the call's, drawn or not: the lens batches drawn took
+   the twin, the rest the plain file). */
 static void cost_lines(const char *text, const char *prefix, uint32_t *lines, uint32_t *lean, uint32_t *lamps,
     uint32_t *idle, uint32_t *glow) {
     *lines = 0u;
@@ -3703,6 +3797,16 @@ static void check_cost_log_when_lit(SmokeWindow *smoke, const Scene *night, cons
     Scene storm;
     day_scene(smoke, true, false, &storm);
     storm_day(smoke, false, &storm);
+    /* (The delta review's N2: the lens batches hidden, as a sign off screen; the call's batches still hold them.) */
+    Scene storm_hidden = storm;
+    uint32_t hidden_lenses = 0u;
+    for (uint32_t index = 0u; index < storm_hidden.count; ++index) {
+        if (storm_hidden.batches[index].detail_parameters[3] == (float)BTBH_GPU_SCENE_DETAIL_LAMP_LENS) {
+            storm_hidden.scene_visibility[index] = 0u;
+            ++hidden_lenses;
+        }
+    }
+    assert(hidden_lenses == 1u + SIGN_KIND_COUNT);
     Scene storm_lamp = storm;
     storm_lamp.lighting.lamp_count = 1u;
     memcpy(storm_lamp.lighting.lamp_position_reach[0], lamp.lighting.lamp_position_reach[0], 4u * sizeof(float));
@@ -3715,7 +3819,7 @@ static void check_cost_log_when_lit(SmokeWindow *smoke, const Scene *night, cons
         uint32_t idle;
         uint32_t glow;
         const char *what;
-    } frames[17] = {
+    } frames[] = {
         {night, TIER_LAMPS, 1u, 1u, 0u, 0u, "when lit, the night with the bit"},
         {&dark, TIER_LAMPS, 1u, 0u, 1u, 0u, "when lit, nothing lit with the bit"},
         {&dark, TIER_LEAN, 1u, 0u, 0u, 0u, "when lit, nothing lit without the bit"},
@@ -3732,9 +3836,10 @@ static void check_cost_log_when_lit(SmokeWindow *smoke, const Scene *night, cons
         {&glow, TIER_LEAN, 1u, 0u, 0u, 0u, "when lit, window_glow alone without the bit"},
         {&storm, TIER_LAMPS, 1u, 0u, 0u, 1u, "when lit, a storm's day (a lens batch, window_glow 0.3)"},
         {&storm, TIER_LEAN, 1u, 0u, 0u, 0u, "when lit, a storm's day without the bit"},
+        {&storm_hidden, TIER_LAMPS, 1u, 0u, 0u, 1u, "when lit, a storm's day, its lens batches hidden (still glow)"},
         {&storm_lamp, TIER_LAMPS, 1u, 1u, 0u, 0u, "when lit, a storm's day with a lamp lit"},
     };
-    for (uint32_t index = 0u; index < 17u; ++index) {
+    for (uint32_t index = 0u; index < (uint32_t)(sizeof(frames) / sizeof(frames[0])); ++index) {
         Capture capture = capture_begin();
         assert(present_only(smoke, frames[index].scene, frames[index].tier, &report) == BTBH_GPU_OK);
         canvas_present(smoke);
