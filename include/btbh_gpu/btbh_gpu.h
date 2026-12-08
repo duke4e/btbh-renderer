@@ -3323,7 +3323,31 @@ BTBHGPUResult btbh_gpu_device_set_upload_staging_budget(
    animations' decode; the upload batch's submits inside them; the decode workers' jobs, the calling thread's waits
    for them and the loads' sets' ends ("parallel decode: ... stopping"); the share cache's hits and misses and the
    image sources decoded more than once; and the calls by asset folder. BTBH_GPU_LOG_LOADS=2 adds a line a call.
-   Off, a load call reads no clock and counts nothing (a few nanoseconds a call). */
+   Off, a load call reads no clock and counts nothing (a few nanoseconds a call).
+   Since 0.40.0 (RFC 0034, for v2's phone runs): every texture made from pixels (btbh_gpu_window_texture_create_rgba8,
+   _r8, _rgba8_ex, _rgba8_mipmapped, btbh_gpu_window_texture_array_create_rgba8_ex) and every update with
+   BTBH_GPU_TEXTURE_UPDATE_BATCHED (a recycled texture's) is a load call of its own (call=texture, path=-), counted
+   with the textures, unless it runs inside another load call (a model's textures count in the model's). An update
+   without the flag (a host's streamed texture: a fog of war, a minimap) prints a line that says call=texture_stream at
+   BTBH_GPU_LOG_LOADS=2 only, and isn't summed, so a texture streamed every few frames doesn't print the sums after
+   each. Each line a call
+   (BTBH_GPU_LOG_LOADS=2) ends with, after its earlier fields: texture= (SDL_CreateGPUTexture) and sampler=
+   (SDL_CreateGPUSampler), whose sum is create=; staging= (the staging bought and the pixels copied into it) and
+   record= (the upload's recording, a batch submit included), whose sum is upload=; update= (the texture updates in
+   the call); blocks_opened= (the geometry arena blocks the call opened, btbh_gpu_window_geometry_stats); and allocs=,
+   alloc_mib=, alloc_ms= and frees=: the device memory blocks SDL allocated during the call (Vulkan's vkAllocateMemory:
+   their count, MiB and time) and the blocks it freed. SDL places a resource in a block it has room in and allocates
+   only when none has: a resource of 2 MiB or less in a new block of 16 MiB, a larger one in a block of its size
+   rounded up to a multiple of 64 MiB, and a transfer buffer (the staging) in a block of its exact size. Those four
+   come from a counter that patches/sdl-vk-pipeline-cache.patch adds to SDL (memory counters version 1; Android's build
+   and a desktop build with -DBTBH_SDL_PATCH_PIPELINE_CACHE=ON); without it (an unpatched SDL, Metal, D3D12) they read
+   n/a. They count the device's allocations on every thread during the call: on a host that makes GPU resources on one
+   thread, what the call allocated. The counters are one device's, the first made while no live device had them: a
+   call on another live device's window prints n/a for the four. They are read without SDL's lock (counters that only
+   grow, one aligned 64-bit load each on the 64-bit targets the renderer builds for). Since 0.40.0's review, each line
+   ends with origin=: renderer for a texture the renderer makes for itself (a font atlas, the scene's fallback textures
+   and grey ramp, the SMAA lookup), host for the rest, so a reader of the log doesn't take the renderer's textures for
+   the host's. */
 double btbh_gpu_monotonic_elapsed_seconds(void);
 BTBHGPUWindow *btbh_gpu_window_create(
     const BTBHGPUWindowDescriptor *descriptor,
@@ -4161,7 +4185,7 @@ BTBHGPUModelPrepared *btbh_gpu_model_prepare_memory(
  * the counts, the geometry, no memory) is the prepare's; (2) a model whose geometry fails and one of whose texture
  * slots would fail too reports the geometry's message (the prepare meets it first; load_ex makes the textures first
  * and reports the first failing slot); never with IGNORE_MATERIAL_TEXTURES; (3) when load_ex fails on a CPU step after
- * some primitives were uploaded, their ranges stay as holes in the window's arenas (released, never reused), where the
+ * some primitives were uploaded, their ranges are freed (until 0.40.0 left as holes, never reused), where the
  * prepare uploads nothing: after such a failure a later model's arena offsets can differ (its bytes and draws don't);
  * (4) no Assimp fallback; (5) refusals write BTBH_GPU_INVALID_ARGUMENT and a message where load_ex returns NULL and
  * leaves the report untouched; (6) with textures a prepared model holds every decoded image of the model and its
@@ -4184,6 +4208,101 @@ void btbh_gpu_model_prepared_destroy(BTBHGPUModelPrepared *prepared);
 /* Defined when btbh_gpu_model_prepare, btbh_gpu_model_prepare_memory, btbh_gpu_window_model_create_prepared and
  * btbh_gpu_model_prepared_destroy exist (since 0.37.0). */
 #define BTBH_GPU_HAS_MODEL_PREPARE 1
+/* A window's geometry arenas (since 0.40.0, RFC 0034, for Be The Bullet Hell v2's kaiju picker): the vertex and index
+ * buffers that models' primitives and BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS meshes take ranges of. A block is one GPU
+ * buffer of 64 MiB (vertices) or 32 MiB (indices), or a range's size when a range is larger. On Vulkan SDL places a
+ * buffer in device memory it already holds when some has room, else allocates (one vkAllocateMemory: on an Adreno 650
+ * a 16-41 ms frame), so a block opened may cost an allocation; BTBH_GPU_LOG_LOADS=2's allocs= says whether the call
+ * made one. Since 0.40.0 a freed range is reused: it is free at once, or, when the window holds a scene presented and
+ * not yet submitted by its canvas, once that frame is submitted or dropped (an upload now would land before that
+ * frame's draws). On Vulkan SDL's barrier orders a write into a reused range after every frame submitted before it (one
+ * queue), so no frame reads another model's bytes. A range goes into the smallest free run that holds it (ties: the
+ * lowest block, then offset), and a new block opens only when none does. Emptied blocks (no range left) are released
+ * while the arena's free room without them stays at least the arena's floor, the largest first; one whose room the
+ * floor needs is kept, and a smaller one may still go (SDL frees their memory at a later presented frame). A window
+ * starts with no block and floors of one block (64 MiB of vertices, 32 MiB of indices), so once its last range goes it
+ * keeps an emptied vertex block and an emptied index block (or a larger one-range block) until it is destroyed or
+ * btbh_gpu_window_geometry_reserve(window, 0, 0, ...) lowers the floors; the reserve sets them. Bytes and draws are the
+ * same as before; only offsets differ, which were never part of the contract. */
+typedef struct BTBHGPUGeometryStats {
+    uint32_t vertex_blocks;              /* blocks holding a buffer, the emptied ones kept included */
+    uint32_t index_blocks;
+    uint64_t vertex_capacity_bytes;      /* the blocks' sizes, summed: used + free + retired */
+    uint64_t index_capacity_bytes;
+    uint64_t vertex_used_bytes;          /* held by ranges */
+    uint64_t index_used_bytes;
+    uint64_t vertex_free_bytes;          /* free now: holes, the blocks' unused ends, emptied blocks kept */
+    uint64_t index_free_bytes;
+    uint64_t vertex_largest_free_bytes;  /* the largest free run: about the largest range that fits without a block */
+    uint64_t index_largest_free_bytes;
+    uint64_t vertex_retired_bytes;       /* freed while a frame was pending: free once it is submitted or dropped */
+    uint64_t index_retired_bytes;
+    uint64_t vertex_floor_bytes;         /* the free room the arena keeps emptied blocks for */
+    uint64_t index_floor_bytes;
+    uint64_t vertex_blocks_opened;       /* since the window was made */
+    uint64_t index_blocks_opened;
+    uint64_t vertex_blocks_released;
+    uint64_t index_blocks_released;
+    uint32_t reserved[8];                /* 0 */
+} BTBHGPUGeometryStats;
+/* The window's geometry arenas now (since 0.40.0, RFC 0034). Read it before and after a create to see whether the
+ * create opened a block (the blocks_opened counts); BTBH_GPU_LOG_LOADS=2's lines say it too (blocks_opened=). It
+ * first makes free the ranges retired for a frame since submitted, and releases emptied blocks past the floors.
+ * BTBH_GPU_OK; BTBH_GPU_INVALID_ARGUMENT for a NULL window or stats. Threads: where btbh_gpu_window_model_load_ex is
+ * called. */
+BTBHGPUResult btbh_gpu_window_geometry_stats(
+    BTBHGPUWindow *window,
+    BTBHGPUGeometryStats *stats
+);
+/* Makes room in the window's geometry arenas before loads, at a moment the host picks (v2: its game load, topped up at
+ * each picker opening), so the creates after it open no block (since 0.40.0, RFC 0034).
+ * It opens blocks of the arena's size (64 MiB of vertices, 32 MiB of indices) now until the vertex arena's free room is
+ * at least vertex_bytes and the index arena's at least index_bytes; bytes retired for a pending frame count (free
+ * once it is submitted). Each block opened is one buffer, and on Vulkan may be one vkAllocateMemory (when SDL has no
+ * room for it: the arena's note above): the cost this moves here. BTBH_GPU_LOG_LOADS=2 prints no line for the reserve;
+ * read the stats' blocks_opened.
+ * It also sets those sizes as the arenas' floors: from then on an emptied block is released only when the free room
+ * left without it is still at least the floor, so a session's blocks stay for the next. 0 and 0 lower both floors to
+ * nothing and release every emptied block now (SDL frees their memory at a later presented frame).
+ * The room is best effort: ranges summing to vertex_bytes fit unless the free room is cut into runs too small for them.
+ * btbh_gpu_model_prepared_geometry_bytes gives a model's sums and its largest range: reserve the sums plus the largest
+ * range for a margin, and read the stats' blocks_opened after the creates to check.
+ * BTBH_GPU_OK; BTBH_GPU_INVALID_ARGUMENT, with nothing done (no block opened, the floors as they were, stats not
+ * written), for a NULL window, a window not claimed, a device NULL or shut down, or (since 0.40.0's review) a size
+ * above BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES, which also sets SDL's error; BTBH_GPU_DEVICE_FAILURE when a block can't
+ * be made: the floors are put back as they were before the call (since 0.40.0's review; until then they were set),
+ * and the emptied blocks past them are released, those the call opened included (they count as opened and released).
+ * stats (NULL: not written): the arenas afterwards.
+ * Threads: where btbh_gpu_window_model_load_ex is called. */
+BTBHGPUResult btbh_gpu_window_geometry_reserve(
+    BTBHGPUWindow *window,
+    uint64_t vertex_bytes,
+    uint64_t index_bytes,
+    BTBHGPUGeometryStats *stats
+);
+/* The most btbh_gpu_window_geometry_reserve takes for an arena (since 0.40.0's review): 2 GiB, 32 vertex blocks or 64
+ * index blocks; about 45 times what v2's picker reserves (about 45 MiB of vertices and 9 MiB of indices, RFC 0034's
+ * Q7), and a quarter of an 8 GiB phone's memory. Above it the reserve is refused before a block opens, so a negative
+ * size cast to uint64_t or a units slip isn't met by opening blocks until SDL fails, or until a phone's memory (shared
+ * with the CPU) runs out and Android ends the game. */
+#define BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES (2048ull * 1024ull * 1024ull)
+/* The bytes btbh_gpu_window_model_create_prepared places in the window's geometry arenas for this model (since 0.40.0,
+ * RFC 0034): its primitives' vertices (96 bytes each) and indices (4 bytes each), summed, and its largest single range
+ * (vertices or indices). A range is placed at a multiple of its stride, so a run that starts elsewhere (after a custom
+ * mesh's range) gives up at most a stride's padding. The sums are what to give btbh_gpu_window_geometry_reserve (v2:
+ * its 12 kaiju, summed, plus the largest range). The same before and after the create: a spent model keeps them. A
+ * NULL out pointer is skipped. BTBH_GPU_INVALID_ARGUMENT for a NULL prepared.
+ * Threads: any; one call at a time on a prepared model, as its other calls. */
+BTBHGPUResult btbh_gpu_model_prepared_geometry_bytes(
+    const BTBHGPUModelPrepared *prepared,
+    uint64_t *vertex_bytes,
+    uint64_t *index_bytes,
+    uint64_t *largest_range_bytes
+);
+/* Defined when btbh_gpu_window_geometry_reserve, btbh_gpu_window_geometry_stats,
+ * btbh_gpu_model_prepared_geometry_bytes and BTBHGPUGeometryStats exist, and the arenas reuse freed ranges (since
+ * 0.40.0). */
+#define BTBH_GPU_HAS_GEOMETRY_RESERVE 1
 BTBHGPUInstanceBuffer *btbh_gpu_window_instance_buffer_create(
     BTBHGPUWindow *window,
     uint32_t capacity,
@@ -4291,10 +4410,13 @@ enum {
      *   fails with BTBH_GPU_INVALID_ARGUMENT and leaves the mesh as it was. An update shows in every frame
      *   submitted after it, a scene already presented but not yet submitted by the canvas included (a mesh with
      *   buffers of its own keeps the old data for that one).
-     * - btbh_gpu_custom_mesh_destroy leaves a hole that is never reused. A shared buffer is freed when every mesh
-     *   and model in it is destroyed, or when the window closes.
-     * Meshes that change size or are remade often (terrain chunks, per-stage meshes) should keep buffers of their
-     * own (no flag): their holes would keep the shared buffers alive. */
+     * - btbh_gpu_custom_mesh_destroy frees its ranges (since 0.40.0, RFC 0034; until then a hole never reused): free
+     *   for the next mesh or model at once, or, when a scene is presented and its canvas not yet, once that frame is
+     *   submitted. A shared buffer whose every range is gone is kept while the window's free room without it would
+     *   fall below the arena's floor (one buffer by default; btbh_gpu_window_geometry_reserve sets it), else
+     *   released; all go when the window closes.
+     * Meshes that change size or are remade often (terrain chunks, per-stage meshes) should still keep buffers of
+     * their own (no flag): their ranges of varied sizes cut the shared buffers' free room into small runs. */
     BTBH_GPU_CUSTOM_MESH_SHARED_BUFFERS = 1u << 0
 };
 /* btbh_gpu_window_custom_mesh_create with BTBH_GPU_CUSTOM_MESH_* flags; 0 is btbh_gpu_window_custom_mesh_create.
@@ -6452,9 +6574,11 @@ BTBHGPUTexture *btbh_gpu_window_heightfield_create(
     BTBHGPUTextureReport *report
 );
 /* Replaces a region of a raw-pixel texture. Submits its own upload, so call it
- * before the scene or canvas present that samples the texture. A one-channel font atlas
- * (BTBH_GPU_FONT_FLAG_R8_ATLAS) isn't RGBA, an array texture has layers and a heightfield holds halves:
- * BTBH_GPU_INVALID_ARGUMENT. */
+ * before the scene or canvas present that samples the texture. Only an RGBA8 or RGBA8 sRGB texture takes RGBA8
+ * pixels: any other (a one-channel font atlas, BTBH_GPU_FONT_FLAG_R8_ATLAS; a render target, in the swapchain's
+ * format, often BGRA8, or RGBA16F with BTBH_GPU_RENDER_TARGET_FRAME_FORMAT) is BTBH_GPU_INVALID_ARGUMENT (since
+ * 0.40.0's review; until then only R8 was refused, and the copy wrote 4 bytes a texel into the other formats); so are
+ * an array texture (it has layers) and a heightfield (it holds halves). */
 BTBHGPUResult btbh_gpu_texture_update_rgba8(
     BTBHGPUTexture *texture,
     const uint8_t *pixels,
@@ -6463,6 +6587,47 @@ BTBHGPUResult btbh_gpu_texture_update_rgba8(
     uint32_t width,
     uint32_t height
 );
+/* btbh_gpu_texture_update_rgba8_ex's flags (since 0.40.0, RFC 0034). */
+enum {
+    /* Into the device thread's upload batch (0.26.1), with the mips, instead of a command buffer of its own (on an
+     * Adreno 650 about 5.6 ms each), and never cycled: SDL makes no second image. The pixels' staging is the upload
+     * pool's, as a create's (btbh_gpu_texture_update_rgba8_ex says when it allocates). */
+    BTBH_GPU_TEXTURE_UPDATE_BATCHED = 1u << 0
+};
+/* btbh_gpu_texture_update_rgba8 with flags (since 0.40.0, RFC 0034); flags 0 is that call. With
+ * BTBH_GPU_TEXTURE_UPDATE_BATCHED, for a host that recycles textures instead of destroying and making them (v2's picker
+ * maps: a map of a model gone filled with the next model's pixels):
+ * - On the thread that made the device the copy and the texture's whole mip chain go into the upload batch (made as
+ *   btbh_gpu_texture_update_rgba8 makes them, from level 0); on another thread, or with the batch off
+ *   (BTBH_GPU_UPLOAD_BATCH=0), into a command buffer of their own. Either way the texture is never cycled: no second
+ *   image. The staging is a range of the upload pool (32 MiB on Vulkan by default), as a create's: it allocates when
+ *   the pool grows a chunk, or when the pixels don't fit a free range (larger than the pool, or the pool busy) and get
+ *   a transfer buffer of their own; on Metal (no pool) they always get one.
+ * - Ordering: frames submitted before the call sample the old pixels (on Vulkan SDL's barriers, on its one queue,
+ *   order the copy and the mips' blits after their reads; on Metal its hazard tracking does); frames submitted after
+ *   it sample the new ones. A frame recorded and not yet submitted (a scene presented, its canvas not yet) is
+ *   submitted after the batch, so it samples the new pixels.
+ * What the host guarantees: (1) no frame presented and not yet submitted by its canvas samples the texture, unless
+ * that frame should show the new pixels (update after the canvas present, as v2 does: it detaches a map at the top of a
+ * present and fills it 9 or more frames later); (2) no compute work of the host's still samples it (SDL's barrier
+ * covers the vertex and fragment shaders' reads, which is where the renderer samples textures); (3) one call at a time
+ * on the texture, none during its destroy. The texels and mips are btbh_gpu_texture_update_rgba8's, to the byte.
+ * Refusals as that call's (a texture not RGBA8 or RGBA8 sRGB, an array texture, a heightfield, a region outside the
+ * texture), and
+ * BTBH_GPU_INVALID_ARGUMENT for an unknown flag bit; BTBH_GPU_DEVICE_FAILURE when SDL fails (a batch's failure is
+ * reported by a later upload, as the batch's other uploads). The load log counts a batched update as a load call
+ * (call=texture, update=1); without the flag it prints a call=texture_stream line at BTBH_GPU_LOG_LOADS=2 only. */
+BTBHGPUResult btbh_gpu_texture_update_rgba8_ex(
+    BTBHGPUTexture *texture,
+    const uint8_t *pixels,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height,
+    uint32_t flags
+);
+/* Defined when btbh_gpu_texture_update_rgba8_ex and BTBH_GPU_TEXTURE_UPDATE_BATCHED exist (since 0.40.0). */
+#define BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED 1
 /* The SDL_Window behind a BTBH window, for hosts that drive SDL themselves. */
 struct SDL_Window *btbh_gpu_window_sdl_window(BTBHGPUWindow *window);
 

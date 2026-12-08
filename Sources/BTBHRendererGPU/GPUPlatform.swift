@@ -661,6 +661,27 @@ public final class GPUPlatform: GamePlatform {
         GPUWindowProbe.destroyTexture(texture)
     }
 
+    /// (Since 0.40.0, `GPUWindowProbe.updateTexture(_:rgba8:x:y:width:height:batched:)`.)
+    func updateTexture(
+        _ texture: OpaquePointer,
+        rgba8: UnsafeRawBufferPointer,
+        x: UInt32,
+        y: UInt32,
+        width: UInt32,
+        height: UInt32,
+        batched: Bool
+    ) throws {
+        try GPUWindowProbe.updateTexture(
+            texture,
+            rgba8: rgba8,
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            batched: batched
+        )
+    }
+
     func createRenderTarget(
         size: PixelSize2D,
         filter: TextureFilter
@@ -713,6 +734,22 @@ public final class GPUPlatform: GamePlatform {
             throw GPUPlatformError.windowNotOpen
         }
         return try window.createModel(prepared)
+    }
+
+    /// The window's geometry arenas (since 0.40.0, `GPUWindowProbe.geometryStats()`).
+    func geometryStats() throws -> GPUGeometryStats {
+        guard let window else {
+            throw GPUPlatformError.windowNotOpen
+        }
+        return try window.geometryStats()
+    }
+
+    /// Room made in the window's geometry arenas (since 0.40.0, `GPUWindowProbe.reserveGeometry(vertexBytes:indexBytes:)`).
+    func reserveGeometry(vertexBytes: UInt64, indexBytes: UInt64) throws -> GPUGeometryStats {
+        guard let window else {
+            throw GPUPlatformError.windowNotOpen
+        }
+        return try window.reserveGeometry(vertexBytes: vertexBytes, indexBytes: indexBytes)
     }
 
     func destroyModel(_ model: OpaquePointer) {

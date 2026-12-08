@@ -1053,15 +1053,26 @@ static void compare_arena(const char *what, const char *which, BTBHGPUWindow *wa
     for (uint32_t index = 0u; index < x->block_count && index < y->block_count; ++index) {
         const BTBHGPUGeometryBlock *p = x->blocks[index];
         const BTBHGPUGeometryBlock *q = y->blocks[index];
-        CHECK(p->capacity == q->capacity && p->used == q->used && p->live == q->live &&
-                (p->buffer == NULL) == (q->buffer == NULL),
-            "%s: %s block %u: capacity %u, used %u, live %u against %u, %u, %u", what, which, (unsigned)index,
-            (unsigned)p->capacity, (unsigned)p->used, (unsigned)p->live, (unsigned)q->capacity, (unsigned)q->used,
-            (unsigned)q->live);
-        if (p->buffer != NULL && q->buffer != NULL && p->used == q->used && p->used > 0u) {
+        CHECK(p->capacity == q->capacity && p->used_bytes == q->used_bytes && p->live == q->live &&
+                p->retired == q->retired && (p->buffer == NULL) == (q->buffer == NULL),
+            "%s: %s block %u: capacity %u, used %llu, live %u, retired %u against %u, %llu, %u, %u", what, which,
+            (unsigned)index, (unsigned)p->capacity, (unsigned long long)p->used_bytes, (unsigned)p->live,
+            (unsigned)p->retired, (unsigned)q->capacity, (unsigned long long)q->used_bytes, (unsigned)q->live,
+            (unsigned)q->retired);
+        /* (Since 0.40.0 freed ranges are reused: the free runs, by offset, are the layout.) */
+        bool same_runs = p->run_count == q->run_count;
+        for (uint32_t run = 0u; same_runs && run < p->run_count; ++run) {
+            same_runs = p->runs[run].offset == q->runs[run].offset && p->runs[run].size == q->runs[run].size;
+        }
+        CHECK(same_runs, "%s: %s block %u: %u free runs against %u, or at other places", what, which,
+            (unsigned)index, (unsigned)p->run_count, (unsigned)q->run_count);
+        /* The bytes up to the block's free tail (holes included: both windows wrote the same, in step). */
+        const uint32_t end = p->run_count > 0u && p->runs[p->run_count - 1u].offset + p->runs[p->run_count - 1u].size ==
+            p->capacity ? p->runs[p->run_count - 1u].offset : p->capacity;
+        if (p->buffer != NULL && q->buffer != NULL && same_runs && end > 0u) {
             char where[512];
             (void)snprintf(where, sizeof(where), "%s: %s block %u", what, which, (unsigned)index);
-            compare_range(where, wa, p->buffer, wb, q->buffer, 0u, p->used);
+            compare_range(where, wa, p->buffer, wb, q->buffer, 0u, end);
         }
     }
 }

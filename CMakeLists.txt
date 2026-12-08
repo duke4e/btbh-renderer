@@ -3003,6 +3003,42 @@ if(BTBH_BUILD_GPU_SPIKE)
             set_tests_properties(${_lift_smoke} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
 
+        # RFC 0034 phase 1 (0.40.0): the geometry arenas reuse freed ranges (no block opened, the stats), the retire rule
+        # (a range freed while a frame waits for its canvas stays out of use until the frame is submitted: the pending
+        # frame captured byte for byte), the floor and the reserve, a prepared model's bytes; a texture update in the
+        # upload batch with its mips against a fresh create and a plain update, every level; the load log's texture
+        # lines, blocks_opened and SDL's allocations (patches/sdl-vk-pipeline-cache.patch's counters, or n/a). Hidden
+        # windows.
+        add_executable(btbh_gpu_geometry_reuse_smoke
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_geometry_reuse_smoke.c"
+        )
+        target_include_directories(
+            btbh_gpu_geometry_reuse_smoke
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_compile_definitions(btbh_gpu_geometry_reuse_smoke
+            PRIVATE
+                SDL_MAIN_HANDLED
+                BTBH_GPU_SMOKE_SHADER_DIR="${BTBH_GPU_SHADER_OUTPUT_DIR}"
+                BTBH_GPU_SMOKE_FIXTURE_DIR="${BTBH_RENDERER_ROOT}/Tests/Fixtures"
+        )
+        target_link_libraries(
+            btbh_gpu_geometry_reuse_smoke
+            PRIVATE
+                btbh_gpu
+                SDL3::SDL3-static
+        )
+        if(MSVC)
+            target_compile_options(btbh_gpu_geometry_reuse_smoke PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_geometry_reuse_smoke PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_dependencies(btbh_gpu_geometry_reuse_smoke btbh_gpu_shaders)
+        add_test(NAME btbh_gpu_geometry_reuse_smoke COMMAND btbh_gpu_geometry_reuse_smoke)
+        set_tests_properties(btbh_gpu_geometry_reuse_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
         # BTBH_GPU_SCENE_RUNS=verify (0.13.0): the smokes whose scenes have same-material runs (RFC 0011), again in the
         # debug mode, where every draw that continues a run rebuilds what it would push and bind without the run and
         # compares it with what the pass holds. The core logs a mismatch, which fails the test; the runs and flags

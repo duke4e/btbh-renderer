@@ -395,6 +395,18 @@ _Static_assert(BTBH_GPU_SCENE_HEIGHT_FADE_PATTERN_STABLE == 0 && BTBH_GPU_SCENE_
 #if !defined(BTBH_GPU_HAS_MODEL_PREPARE)
 #error "BTBH_GPU_HAS_MODEL_PREPARE is defined with btbh_gpu_model_prepare and its create (0.37.0)"
 #endif
+/* RFC 0034 phase 1 (0.40.0): the geometry arenas' reserve and stats, a prepared model's bytes; a texture update in the
+   upload batch. The stats keep their layout (a host may read it from another language). */
+#if !defined(BTBH_GPU_HAS_GEOMETRY_RESERVE)
+#error "BTBH_GPU_HAS_GEOMETRY_RESERVE is defined with btbh_gpu_window_geometry_reserve and its stats (0.40.0)"
+#endif
+#if !defined(BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED)
+#error "BTBH_GPU_HAS_TEXTURE_UPDATE_BATCHED is defined with btbh_gpu_texture_update_rgba8_ex (0.40.0)"
+#endif
+_Static_assert(BTBH_GPU_TEXTURE_UPDATE_BATCHED == 1, "the batched update's flag is bit 0");
+_Static_assert(BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES == 2147483648ull, "the reserve's cap is 2 GiB an arena");
+_Static_assert(sizeof(BTBHGPUGeometryStats) == 8u + 16u * 8u + 8u * 4u && offsetof(BTBHGPUGeometryStats,
+    vertex_capacity_bytes) == 8u && offsetof(BTBHGPUGeometryStats, reserved) == 136u, "the stats' layout");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.31.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&

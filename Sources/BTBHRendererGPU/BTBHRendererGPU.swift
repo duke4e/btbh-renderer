@@ -542,6 +542,12 @@ final class GPUModelPrepared: @unchecked Sendable {
     let bounds: RenderBounds3
     let meshCount: Int
     let materialCount: Int
+    /// (Since 0.40.0, RFC 0034: `btbh_gpu_model_prepared_geometry_bytes`) What `createModel(_:)` places in the window's
+    /// geometry arenas: the vertices' and indices' bytes summed, and the largest single range. Give the sums (plus the
+    /// largest range, for a margin) to `GPUWindowProbe.reserveGeometry(vertexBytes:indexBytes:)`.
+    let vertexBytes: UInt64
+    let indexBytes: UInt64
+    let largestRangeBytes: UInt64
 
     /// The glTF or GLB file at `path` (no Assimp fallback), read on the calling thread.
     convenience init(path: String, flags: ModelImportFlags = []) throws {
@@ -583,10 +589,69 @@ final class GPUModelPrepared: @unchecked Sendable {
         )
         meshCount = Int(report.mesh_count)
         materialCount = Int(report.material_count)
+        var vertices: UInt64 = 0
+        var indices: UInt64 = 0
+        var largest: UInt64 = 0
+        _ = btbh_gpu_model_prepared_geometry_bytes(prepared, &vertices, &indices, &largest)
+        vertexBytes = vertices
+        indexBytes = indices
+        largestRangeBytes = largest
     }
 
     deinit {
         btbh_gpu_model_prepared_destroy(pointer)
+    }
+}
+
+/// A window's geometry arenas (since 0.40.0, RFC 0034: `BTBHGPUGeometryStats`): the vertex and index buffers that
+/// models' primitives and shared custom meshes take ranges of. `GPUWindowProbe.geometryStats()` and
+/// `reserveGeometry(vertexBytes:indexBytes:)` give it.
+struct GPUGeometryStats: Equatable, Sendable {
+    struct Arena: Equatable, Sendable {
+        /// Blocks holding a buffer (64 MiB of vertices or 32 MiB of indices, or a larger range's size), the emptied
+        /// ones kept included.
+        var blocks: Int
+        /// The blocks' sizes summed: used + free + retired.
+        var capacityBytes: UInt64
+        var usedBytes: UInt64
+        /// Free now: holes, the blocks' unused ends, emptied blocks kept.
+        var freeBytes: UInt64
+        var largestFreeBytes: UInt64
+        /// Freed while a frame was pending (presented, not yet submitted by its canvas): free once it is submitted.
+        var retiredBytes: UInt64
+        /// The free room the arena keeps emptied blocks for (a block by default; the reserve sets it).
+        var floorBytes: UInt64
+        /// Since the window was made.
+        var blocksOpened: UInt64
+        var blocksReleased: UInt64
+    }
+
+    var vertices: Arena
+    var indices: Arena
+
+    init(_ stats: BTBHGPUGeometryStats) {
+        vertices = Arena(
+            blocks: Int(stats.vertex_blocks),
+            capacityBytes: stats.vertex_capacity_bytes,
+            usedBytes: stats.vertex_used_bytes,
+            freeBytes: stats.vertex_free_bytes,
+            largestFreeBytes: stats.vertex_largest_free_bytes,
+            retiredBytes: stats.vertex_retired_bytes,
+            floorBytes: stats.vertex_floor_bytes,
+            blocksOpened: stats.vertex_blocks_opened,
+            blocksReleased: stats.vertex_blocks_released
+        )
+        indices = Arena(
+            blocks: Int(stats.index_blocks),
+            capacityBytes: stats.index_capacity_bytes,
+            usedBytes: stats.index_used_bytes,
+            freeBytes: stats.index_free_bytes,
+            largestFreeBytes: stats.index_largest_free_bytes,
+            retiredBytes: stats.index_retired_bytes,
+            floorBytes: stats.index_floor_bytes,
+            blocksOpened: stats.index_blocks_opened,
+            blocksReleased: stats.index_blocks_released
+        )
     }
 }
 
@@ -2155,6 +2220,48 @@ public final class GPUWindowProbe {
         btbh_gpu_texture_destroy(texture)
     }
 
+    /// A region of an RGBA8 texture overwritten with `rgba8` (tightly packed, row 0 at the top), its mips made again
+    /// (`btbh_gpu_texture_update_rgba8_ex`). With `batched` (since 0.40.0, RFC 0034:
+    /// `BTBH_GPU_TEXTURE_UPDATE_BATCHED`) on the device thread the copy and the mips go into the upload batch and the
+    /// texture is never cycled (no second image; the staging is the upload pool's, as a create's); the host must not
+    /// update a texture a frame presented and not yet submitted by its canvas samples, unless that frame should show
+    /// the new pixels. Throws for a refusal (a texture not RGBA8 or RGBA8 sRGB, such as an R8 atlas or a render
+    /// target, an array, a region outside the texture, too few bytes) or SDL's failure.
+    static func updateTexture(
+        _ texture: OpaquePointer,
+        rgba8: UnsafeRawBufferPointer,
+        x: UInt32,
+        y: UInt32,
+        width: UInt32,
+        height: UInt32,
+        batched: Bool
+    ) throws {
+        let needed = UInt64(width) * UInt64(height) * 4
+        guard let baseAddress = rgba8.baseAddress,
+              needed > 0,
+              UInt64(rgba8.count) >= needed else {
+            throw GPUTextureProbeError.operationFailed(
+                message: "Invalid GPU texture update bytes"
+            )
+        }
+        let result = btbh_gpu_texture_update_rgba8_ex(
+            texture,
+            baseAddress.assumingMemoryBound(to: UInt8.self),
+            x,
+            y,
+            width,
+            height,
+            batched ? UInt32(BTBH_GPU_TEXTURE_UPDATE_BATCHED) : 0
+        )
+        guard result == BTBH_GPU_OK else {
+            throw GPUTextureProbeError.operationFailed(
+                message: result == BTBH_GPU_INVALID_ARGUMENT
+                    ? "Texture update refused"
+                    : "Texture update failed"
+            )
+        }
+    }
+
     func createRenderTarget(
         size: PixelSize2D,
         filter: TextureFilter
@@ -2315,6 +2422,56 @@ public final class GPUWindowProbe {
             )
         }
         return try modelResource(model, report: report)
+    }
+
+    /// The window's geometry arenas now (since 0.40.0, RFC 0034: `btbh_gpu_window_geometry_stats`). Read it before
+    /// and after a create to see whether the create opened a block.
+    func geometryStats() throws -> GPUGeometryStats {
+        guard let window, !isShutdown else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "geometryStats",
+                stage: -1,
+                message: "GPU window probe is shut down"
+            )
+        }
+        var stats = BTBHGPUGeometryStats()
+        let result = btbh_gpu_window_geometry_stats(window, &stats)
+        guard result == BTBH_GPU_OK else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "geometryStats",
+                stage: Int32(result.rawValue),
+                message: "Geometry stats failed"
+            )
+        }
+        return GPUGeometryStats(stats)
+    }
+
+    /// Makes room in the window's geometry arenas before loads (since 0.40.0, RFC 0034:
+    /// `btbh_gpu_window_geometry_reserve`): opens blocks now until the free room is at least `vertexBytes` and
+    /// `indexBytes`, and sets them as the arenas' floors (emptied blocks are then kept for that room). 0 and 0 release
+    /// every emptied block. Best effort; returns the arenas afterwards. Throws for a shut-down probe, for a size above
+    /// 2 GiB an arena (`BTBH_GPU_GEOMETRY_RESERVE_MAX_BYTES`: nothing done), or when a block can't be made (the floors
+    /// stay as they were, and emptied blocks past them go, those the call opened included).
+    func reserveGeometry(vertexBytes: UInt64, indexBytes: UInt64) throws -> GPUGeometryStats {
+        guard let window, !isShutdown else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "reserveGeometry",
+                stage: -1,
+                message: "GPU window probe is shut down"
+            )
+        }
+        var stats = BTBHGPUGeometryStats()
+        let result = btbh_gpu_window_geometry_reserve(window, vertexBytes, indexBytes, &stats)
+        guard result == BTBH_GPU_OK else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "reserveGeometry",
+                stage: Int32(result.rawValue),
+                message: result == BTBH_GPU_DEVICE_FAILURE
+                    ? "A geometry block could not be made"
+                    : "Geometry reserve refused"
+            )
+        }
+        return GPUGeometryStats(stats)
     }
 
     /// (`loadModel`'s and `createModel`'s) A model just made, with its report: its meshes' material slots, positions

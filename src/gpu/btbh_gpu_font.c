@@ -450,7 +450,7 @@ BTBHGPUFont *btbh_gpu_window_font_load(
     free(bitmap);
 
     BTBHGPUTextureReport texture_report;
-    BTBHGPUTexture *atlas = btbh_gpu_window_texture_create_rgba8(
+    BTBHGPUTexture *atlas = btbh_gpu_renderer_texture_create_rgba8(
         window,
         rgba,
         atlas_width,
@@ -1088,7 +1088,7 @@ BTBHGPUFont *btbh_gpu_window_font_load_ex(
 
     BTBHGPUTextureReport texture_report;
     BTBHGPUTexture *atlas = bake.rgba != NULL
-        ? btbh_gpu_window_texture_create_rgba8(
+        ? btbh_gpu_renderer_texture_create_rgba8(
             window,
             bake.rgba,
             bake.atlas_width,
@@ -1097,7 +1097,7 @@ BTBHGPUFont *btbh_gpu_window_font_load_ex(
             BTBH_GPU_TEXTURE_WRAP_CLAMP,
             &texture_report
         )
-        : btbh_gpu_window_texture_create_r8(
+        : btbh_gpu_renderer_texture_create_r8(
             window,
             bake.bitmap,
             bake.atlas_width,

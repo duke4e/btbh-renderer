@@ -315,6 +315,8 @@ BTBHGPUDevice *btbh_gpu_device_create_ex(
     report->error_stage = BTBH_GPU_ERROR_STAGE_NONE;
     /* (Since 0.27.0: the pipeline cache's file checked against the device and handed over, before any pipeline.) */
     btbh_gpu_pipeline_cache_open(device->pipeline_cache, device->gpu);
+    /* (Since 0.40.0, RFC 0034: SDL's memory counters for the load log, when its SDL carries them.) */
+    btbh_gpu_load_memory_counters_attach(device->gpu);
     btbh_gpu_staging_start(device, descriptor->backend);
     /* (Since 0.26.1: this thread's uploads are batched, btbh_gpu_internal.h.) */
     btbh_gpu_upload_batch_start(device->gpu);
@@ -353,6 +355,7 @@ void btbh_gpu_device_shutdown(BTBHGPUDevice *device) {
         /* (Since 0.27.0: the pipeline cache saved when pipelines were made since its last load or save.) */
         btbh_gpu_pipeline_cache_close(device->pipeline_cache);
         device->pipeline_cache = NULL;
+        btbh_gpu_load_memory_counters_detach(device->gpu);
         SDL_DestroyGPUDevice(device->gpu);
         device->gpu = NULL;
     }

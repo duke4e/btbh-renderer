@@ -36,7 +36,7 @@
  * - An update within the ranges draws as a mesh with buffers of its own made with the new data, a smaller one and the
  *   full one again.
  * - Two meshes and then a model take ranges of one block; destroying the meshes keeps it while the model holds it,
- *   and the block's buffers go with the model.
+ *   the emptied blocks stay after the model (the floor, since 0.40.0), and a reserve of 0 releases them.
  * - A window closed with a shared mesh alive: the mesh is destroyed after, and an update of it is refused.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -1552,7 +1552,8 @@ static void check_shared_rules(BTBHGPUDevice *device, SmokeWindow *smoke) {
     btbh_gpu_custom_mesh_destroy(full_own);
     btbh_gpu_custom_mesh_destroy(full_shared);
 
-    /* Destroying leaves holes; the block's buffers go with its last range. */
+    /* Destroying frees the ranges (reused since 0.40.0, RFC 0034); the emptied blocks are kept for the arenas' floors
+     * (one block each by default), and go with a reserve of 0. */
     BTBHGPUGeometryBlock *vertex_block = a->vertex_block;
     BTBHGPUGeometryBlock *index_block = a->index_block;
     assert(vertex_block->live == 2u + model->primitive_count && index_block->live == 1u + model->primitive_count);
@@ -1561,9 +1562,23 @@ static void check_shared_rules(BTBHGPUDevice *device, SmokeWindow *smoke) {
     assert(vertex_block->live == model->primitive_count && vertex_block->buffer != NULL);
     assert(index_block->live == model->primitive_count && index_block->buffer != NULL);
     btbh_gpu_model_destroy(model);
-    assert(vertex_block->live == 0u && vertex_block->buffer == NULL);
-    assert(index_block->live == 0u && index_block->buffer == NULL);
-    printf("shared: the blocks' buffers went with the model, after the meshes\n");
+    assert(vertex_block->live == 0u && vertex_block->used_bytes == 0u && vertex_block->buffer != NULL);
+    assert(index_block->live == 0u && index_block->used_bytes == 0u && index_block->buffer != NULL);
+    BTBHGPUGeometryStats geometry_stats;
+    memset(&geometry_stats, 0, sizeof(geometry_stats));
+    assert(btbh_gpu_window_geometry_stats(window, &geometry_stats) == BTBH_GPU_OK);
+    assert(geometry_stats.vertex_blocks == 1u && geometry_stats.index_blocks == 1u);
+    assert(geometry_stats.vertex_used_bytes == 0u && geometry_stats.index_used_bytes == 0u);
+    assert(geometry_stats.vertex_free_bytes == geometry_stats.vertex_capacity_bytes);
+    assert(geometry_stats.index_free_bytes == geometry_stats.index_capacity_bytes);
+    const uint64_t vertex_released = geometry_stats.vertex_blocks_released;
+    const uint64_t index_released = geometry_stats.index_blocks_released;
+    assert(btbh_gpu_window_geometry_reserve(window, 0u, 0u, &geometry_stats) == BTBH_GPU_OK);
+    assert(geometry_stats.vertex_blocks == 0u && geometry_stats.index_blocks == 0u);
+    assert(geometry_stats.vertex_blocks_released == vertex_released + 1u);
+    assert(geometry_stats.index_blocks_released == index_released + 1u);
+    assert(window->vertex_arena.block_count == 0u && window->index_arena.block_count == 0u);
+    printf("shared: the emptied blocks were kept for the floor after the model, and went with a reserve of 0\n");
 
     /* A window closed with a shared mesh alive. */
     BTBHGPUCustomMesh *survivor = create_mesh(window, cube.vertices, cube.vertex_count, cube.indices,

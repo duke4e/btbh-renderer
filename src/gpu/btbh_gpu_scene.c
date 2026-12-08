@@ -3548,7 +3548,7 @@ static bool btbh_gpu_scene_load_smaa_lookup(
         rgba[index * 4u + 3u] = 255u;
     }
     BTBHGPUTextureReport texture_report;
-    *texture = btbh_gpu_window_texture_create_rgba8(
+    *texture = btbh_gpu_renderer_texture_create_rgba8(
         window,
         rgba,
         width,
@@ -6190,7 +6190,7 @@ static bool btbh_gpu_scene_ensure_fx_pipeline(
         /* The grey ramp a card without orm_texture reads: black to white, alpha 1 (its own sampler is never used). */
         static const uint8_t grey[8] = { 0u, 0u, 0u, 255u, 255u, 255u, 255u, 255u };
         BTBHGPUTextureReport texture_report;
-        runtime->fx_grey_ramp = btbh_gpu_window_texture_create_rgba8(
+        runtime->fx_grey_ramp = btbh_gpu_renderer_texture_create_rgba8(
             window,
             grey,
             2u,
@@ -6736,7 +6736,7 @@ static bool btbh_gpu_scene_ensure_runtime(
     const uint8_t white_pixel[4] = {255u, 255u, 255u, 255u};
     BTBHGPUTextureReport texture_report;
     window->scene_runtime->fallback_texture =
-        btbh_gpu_window_texture_create_rgba8(
+        btbh_gpu_renderer_texture_create_rgba8(
             window,
             white_pixel,
             1u,
@@ -6756,7 +6756,7 @@ static bool btbh_gpu_scene_ensure_runtime(
     }
     const uint8_t normal_pixel[4] = {127u, 127u, 255u, 0u};
     window->scene_runtime->normal_fallback_texture =
-        btbh_gpu_window_texture_create_rgba8(
+        btbh_gpu_renderer_texture_create_rgba8(
             window,
             normal_pixel,
             1u,
@@ -6776,7 +6776,7 @@ static bool btbh_gpu_scene_ensure_runtime(
     }
     const uint8_t *const fallback_layers[1] = { white_pixel };
     window->scene_runtime->fallback_array_texture =
-        btbh_gpu_window_texture_array_create_rgba8_ex(
+        btbh_gpu_renderer_texture_array_create_rgba8(
             window,
             fallback_layers,
             1u,
