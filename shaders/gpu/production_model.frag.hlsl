@@ -38,10 +38,11 @@
 // RFC 0032 (since 0.36.0): BTBH_LEAN_COLOR_ONLY 0 with BTBH_LEAN_SPOT_ONLY (production_model_lean_spot_targets*.frag)
 // writes every target, as the other lean files do, for the frames that draw into more than the colour target (HBAO,
 // SSAO, the half-resolution SSR, FSR 3); BTBH_LEAN_LAMPS (the production_model_lean*_lamps.frag twins,
-// BTBH_GPU_SCENE_POST_LEAN_LAMPS) keeps the street lamps through the BRDF (evaluate_lamps, at most
-// BTBH_LEAN_MAX_LAMPS), the point lights on lit and unlit surfaces (evaluate_point_lights, at most
-// BTBH_LEAN_MAX_POINT_LIGHTS, eased as in the full shader) and the lamp lens glow (pattern 6), unshadowed; no bump,
-// ripples, lit windows or spot light.
+// BTBH_GPU_SCENE_POST_LEAN_LAMPS) keeps the street lamps through the BRDF, the point lights on lit and unlit surfaces
+// (eased as in the full shader) and the lamp lens glow (pattern 6), unshadowed; no bump, ripples, lit windows or spot
+// light. Since 0.39.0 (RFC 0033 phases 2 and 3) the twins' own btbh_lean_lamps and btbh_lean_point_lights draw them
+// (evaluate_lamps's and evaluate_point_lights's light, within a level), from the LeanLights table (at most
+// BTBH_LEAN_MAX_LAMPS lamps and BTBH_LEAN_MAX_POINT_LIGHTS point lights), before the sun's taps.
 #ifndef BTBH_LEAN
 #define BTBH_LEAN 0
 #endif
@@ -66,6 +67,14 @@
 #if BTBH_LEAN_LAMPS && !BTBH_LEAN
 #error "BTBH_LEAN_LAMPS is a BTBH_LEAN variant (RFC 0032)"
 #endif
+// RFC 0033 phase 2 (since 0.39.0): where the lamp twins evaluate their lights. 1 (the files): first, so that the light
+// loops' inputs aren't held through the sun's (or the spot's) shadow taps: the point lights once, before the unlit and
+// lit paths part; then, at the lit path's start, the lamps and the sun's and the fill's BRDF, their sums carried to
+// where the full shader adds them. 0: where the full shader evaluates them (after the taps), as 0.38.0 did; for the
+// compiler counts only (RFC 0033's Q2). The same light either way, summed in the same order.
+#ifndef BTBH_LEAN_LIGHTS_EARLY
+#define BTBH_LEAN_LIGHTS_EARLY 1
+#endif
 // RFC 0028 (since 0.31.0, BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE): the dithered height fade, in the fifteen _fade
 // files only (BTBH_HEIGHT_FADE 1), which a faded batch the depth prepass doesn't draw draws with: one more term in the
 // one discard (production_height_fade.hlsli), nothing else. 0 (every other file): this shader as it was, to the byte.
@@ -84,6 +93,12 @@
 // RFC 0032: BTBH_GPU_SCENE_LEAN_MAX_LAMPS and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS, the lamp twins' caps.
 #define BTBH_LEAN_MAX_LAMPS 16
 #define BTBH_LEAN_MAX_POINT_LIGHTS 16
+// RFC 0033 phase 3: the LeanLights table's slots of each kind (BTBHGPUSceneLeanLightUniforms', 1,056 bytes in all),
+// fixed whatever the caps: a cap only bounds the loops, so a smaller one (phase 1b's variants) keeps the layout.
+#define BTBH_LEAN_LIGHT_SLOTS 16
+#if BTBH_LEAN_MAX_LAMPS > BTBH_LEAN_LIGHT_SLOTS || BTBH_LEAN_MAX_POINT_LIGHTS > BTBH_LEAN_LIGHT_SLOTS
+#error "the lamp twins' caps are at most the LeanLights table's slots (RFC 0033)"
+#endif
 
 #include "production_surface.hlsli"
 #include "production_temporal.hlsli"
@@ -230,6 +245,27 @@ cbuffer BatchExtension : register(b1, space3)
     uint4 world_detail_mode;
 };
 
+#if BTBH_LEAN_LAMPS
+// RFC 0033 phase 3 (since 0.39.0): the lamp twins' own light tables (BTBHGPUSceneLeanLightUniforms), their third
+// uniform buffer in the world-detail table's place (no lean file reads the table), pushed before a view's first twin
+// batch and again after another block takes the slot. The first BTBH_LEAN_MAX_LAMPS lamps and
+// BTBH_LEAN_MAX_POINT_LIGHTS point lights of MaterialPBR's tables, in their order, without those that add exactly
+// nothing (a lamp of energy or reach 0; an all-finite point light of energy 0 or a radius of 0 or less), each with
+// the constants the CPU computes once: btbh_lean_lamps and btbh_lean_point_lights read them. BTBH_LEAN_LIGHT_SLOTS
+// of each, whatever the caps.
+cbuffer LeanLights : register(b2, space3)
+{
+    // x the lamps, y the point lights (at most 16 each); zw 0
+    uint4 lean_light_counts;
+    // x the lamps' core radius squared (at least 0.0001, evaluate_lamps's); yzw 0
+    float4 lean_lamp_core;
+    // per lamp: its position and its reach squared; its colour times its energy, and 1 / its reach squared
+    float4 lean_lamps[BTBH_LEAN_LIGHT_SLOTS * 2];
+    // per point light: its position and its radius squared (-1 for a radius of 0 or less); its colour times its
+    // energy, and 1 / its radius
+    float4 lean_points[BTBH_LEAN_LIGHT_SLOTS * 2];
+};
+#else
 // RFC 0009: the batch's world-detail table (BTBHGPUSceneWorldDetailTable), the third uniform buffer, pushed only for
 // a batch that draws one (world_detail_mode.x has 16): per entry, as BatchExtension's for one detail.
 cbuffer WorldDetailTable : register(b2, space3)
@@ -243,6 +279,7 @@ cbuffer WorldDetailTable : register(b2, space3)
     // x the entry count; yzw 0
     uint4 world_detail_table_count;
 };
+#endif
 
 #if BTBH_COVER
 // RFC 0020 (since 0.18.0): the window's two cover layers (btbh_gpu_window_scene_set_cover, src/gpu/btbh_gpu_cover.h's
@@ -1141,6 +1178,108 @@ float3 evaluate_lamps(
     }
     return lighting;
 }
+
+#if BTBH_LEAN_LAMPS
+// RFC 0033 phase 3 (since 0.39.0): the lamp twins' lamps, evaluate_lamps's light (evaluate_directional_light's Burley
+// diffuse and GGX specular, the same falloff) arranged for the loop, from LeanLights: the terms the same for every
+// lamp once a pixel; each lamp's direction unit length from its one rsqrt (no second normalize); 1 / its reach
+// squared and its colour times its energy from the CPU; the falloff's core and GGX's D and G under one reciprocal;
+// the diffuse and the specular each a scalar times a colour. Within a level of evaluate_lamps (RFC 0033's contract).
+float3 btbh_lean_lamps(
+    float3 world_position,
+    float3 albedo,
+    float3 normal,
+    float3 view,
+    float roughness,
+    float metalness,
+    float3 f0
+)
+{
+    const uint count = min(lean_light_counts.x, (uint)BTBH_LEAN_MAX_LAMPS);
+    const float core_squared = lean_lamp_core.x;
+    const float normal_dot_view = max(dot(normal, view), 0.0001f);
+    const float view_fresnel = schlick_fresnel(normal_dot_view);
+    const float clamped_roughness = max(roughness, 0.02f);
+    const float alpha = clamped_roughness * clamped_roughness;
+    // D's alpha² / π, G's 0.5 and the specular's legacy_default_light_specular.
+    const float specular_scale = alpha * alpha * (inverse_pi * 0.5f * legacy_default_light_specular);
+    const float f90 = saturate(50.0f * f0.g);
+    const float3 fresnel_rise = f90 - f0;
+    const float3 diffuse_albedo = albedo * ((1.0f - metalness) * inverse_pi);
+    float3 lighting = 0.0f;
+    [loop]
+    for (uint index = 0u; index < count; ++index)
+    {
+        const float4 lamp = lean_lamps[index * 2u];
+        const float3 delta = lamp.xyz - world_position;
+        const float distance_squared = dot(delta, delta);
+        if (distance_squared >= lamp.w)
+        {
+            continue;
+        }
+        // Unit length wherever evaluate_lamps's stable_normalize renormalises (a d² above 1e-14: its 1e-6 clamp and
+        // 1e-8 test), so a lamp within 1e-3 units of the point lights it as there. Within 1e-7 units (a d² of 1e-14 or
+        // less) it is shorter, 0 at the lamp itself, where evaluate_lamps takes straight up (RFC 0033's Known).
+        const float3 light = delta * rsqrt(max(distance_squared, 0.00000000000001f));
+        const float normal_dot_light = dot(normal, light);
+        if (normal_dot_light <= 0.0f)
+        {
+            continue;
+        }
+        const float3 half_direction = stable_normalize(view + light, normal);
+        const float light_dot_half = max(dot(light, half_direction), 0.0f);
+        const float normal_dot_half = max(dot(normal, half_direction), 0.0f);
+        const float fd90_minus_one = 2.0f * light_dot_half * light_dot_half * roughness - 0.5f;
+        const float diffuse =
+            (1.0f + fd90_minus_one * view_fresnel) *
+            (1.0f + fd90_minus_one * schlick_fresnel(normal_dot_light)) *
+            normal_dot_light;
+        const float a = normal_dot_half * alpha;
+        const float distribution_denominator = max(1.0f - normal_dot_half * normal_dot_half + a * a, 0.000001f);
+        const float geometry_denominator = max(
+            lerp(2.0f * normal_dot_light * normal_dot_view, normal_dot_light + normal_dot_view, alpha),
+            0.000001f
+        );
+        const float brdf_denominator = distribution_denominator * distribution_denominator * geometry_denominator;
+        const float4 color_inverse = lean_lamps[index * 2u + 1u];
+        const float fade = 1.0f - distance_squared * color_inverse.w;
+        // fade² core² / ((d² + core²) D's and G's denominators): the falloff times D G's.
+        const float weight = fade * fade * core_squared / ((distance_squared + core_squared) * brdf_denominator);
+        const float3 fresnel = f0 + fresnel_rise * schlick_fresnel(light_dot_half);
+        lighting +=
+            (diffuse_albedo * (diffuse * brdf_denominator * weight) +
+             fresnel * (normal_dot_light * specular_scale * weight)) *
+            color_inverse.rgb;
+    }
+    return lighting;
+}
+
+// RFC 0033 phase 3: the lamp twins' point lights, evaluate_point_lights's light from LeanLights: the reach tested on
+// the squared distance first; one rsqrt for the distance and the direction (the dot product scaled, not the vector);
+// 1 / the radius and the colour times the energy from the CPU. Within a level of evaluate_point_lights.
+float3 btbh_lean_point_lights(float3 world_position, float3 normal)
+{
+    const uint count = min(lean_light_counts.y, (uint)BTBH_LEAN_MAX_POINT_LIGHTS);
+    float3 light = float3(0.0f, 0.0f, 0.0f);
+    [loop]
+    for (uint i = 0u; i < count; ++i)
+    {
+        const float4 position_radius = lean_points[i * 2u];
+        const float3 to_light = position_radius.xyz - world_position;
+        const float distance_squared = dot(to_light, to_light);
+        if (distance_squared >= position_radius.w)
+        {
+            continue;
+        }
+        const float4 color_inverse = lean_points[i * 2u + 1u];
+        const float inverse_distance = rsqrt(max(distance_squared, 0.00000001f));
+        const float falloff = 1.0f - distance_squared * inverse_distance * color_inverse.w;
+        const float facing = saturate(dot(normal, to_light) * inverse_distance * 0.7f + 0.3f);
+        light += color_inverse.rgb * (falloff * falloff * facing);
+    }
+    return light;
+}
+#endif
 
 #if BTBH_DIRECTIONAL_SHADOWS
 // Tent-filtered percentage-closer filtering. Every texel in a window around the receiver is
@@ -3185,6 +3324,22 @@ FragmentOutput shade_fragment(FragmentInput input)
         (uint)(detail_parameters.w + 0.5f) == 5u ? btbh_glass_reflectance : 0.0f
     );
 #endif
+#if BTBH_LEAN_LAMPS && BTBH_LEAN_LIGHTS_EARLY
+    // RFC 0033 phase 2 (since 0.39.0): the point lights once, before the unlit and lit paths part, at the unlit path's
+    // normal (its relief's, as below) or the lit one's: one loop in the file instead of two, and through the lit
+    // path's shadow taps their sum instead of their inputs.
+    float3 point_normal = normal;
+    if ((unlit_enabled & 3u) != 0u && material_factors.x < 0.0f)
+    {
+        const float strength = -material_factors.x;
+        point_normal = normalize(float3(
+            -(relief_right - relief_left) * strength,
+            1.0f,
+            -(relief_down - relief_up) * strength
+        ));
+    }
+    const float3 point_lighting = btbh_lean_point_lights(input.world_position, point_normal);
+#endif
     // unlit_enabled: 1, 2 or 3 (bits 0-1), bit 2 (4): takes the radiance cascades' light, bits 3-5: how it takes
     // part in the horizon-based ambient occlusion (ssao_normal_scale).
     if ((unlit_enabled & 3u) != 0u)
@@ -3279,7 +3434,13 @@ FragmentOutput shade_fragment(FragmentInput input)
         }
         albedo_sample.rgb += ease_point_light(
             albedo_sample.rgb,
+#if BTBH_LEAN_LAMPS && BTBH_LEAN_LIGHTS_EARLY
+            albedo_sample.rgb * point_lighting
+#elif BTBH_LEAN_LAMPS
+            albedo_sample.rgb * btbh_lean_point_lights(input.world_position, lit_normal)
+#else
             albedo_sample.rgb * evaluate_point_lights(input.world_position, lit_normal)
+#endif
         );
 #if BTBH_RC_MATERIAL_OUTPUT
         if ((unlit_enabled & 128u) != 0u)
@@ -3391,6 +3552,54 @@ FragmentOutput shade_fragment(FragmentInput input)
 #endif
     }
 
+#if BTBH_LEAN_LAMPS && BTBH_LEAN_LIGHTS_EARLY
+    // RFC 0033 phase 2 (since 0.39.0): every light but the ambient first, before the ambient and the shadow taps (the
+    // spot's, then the sun's): the lamps, the point lights' share, and the sun's and the fill's BRDF (the sun's
+    // visibility applied after the taps, as its last factor). Through the taps the shader then holds their four sums
+    // instead of the inputs they take, and the lamp loop runs before the ambient's terms are held. Added below in the
+    // full shader's order, so the light is the same to the bit.
+    const float3 lamp_lighting = btbh_lean_lamps(
+        input.world_position,
+        albedo_sample.rgb,
+        normal,
+        view,
+        roughness,
+        metalness,
+        f0
+    );
+    const float3 point_added = albedo_sample.rgb * (1.0f - metalness * 0.7f) * point_lighting;
+    const float3 sun_unshadowed = evaluate_directional_light(
+        directional_direction_energy.xyz,
+        directional_direction_energy.w,
+        directional_color.rgb,
+        albedo_sample.rgb,
+        normal,
+        view,
+        roughness,
+        metalness,
+        f0,
+        1.0f
+    );
+    const float3 fill_lighting = evaluate_directional_light(
+        secondary_directional_direction_energy.xyz,
+        secondary_directional_direction_energy.w,
+        secondary_directional_color.rgb,
+        albedo_sample.rgb,
+        normal,
+        view,
+        roughness,
+        metalness,
+        f0,
+#if BTBH_DIRECTIONAL_SHADOWS
+        secondary_directional_visibility(
+            input.world_position,
+            normal
+        )
+#else
+        1.0f
+#endif
+    );
+#endif
     const float normal_dot_view =
         max(dot(normal, view), 0.0001f);
     float3 irradiance;
@@ -3511,6 +3720,17 @@ FragmentOutput shade_fragment(FragmentInput input)
     }
 #endif
 #endif
+#if BTBH_LEAN_LAMPS && BTBH_LEAN_LIGHTS_EARLY
+    const float3 sun_lighting = sun_unshadowed * (
+#if BTBH_DIRECTIONAL_SHADOWS
+        sun_visibility * btbh_cloud_light(input.world_position)
+#else
+        btbh_cloud_light(input.world_position)
+#endif
+    );
+    lighting += sun_lighting;
+    lighting += fill_lighting;
+#else
     const float3 sun_lighting = evaluate_directional_light(
         directional_direction_energy.xyz,
         directional_direction_energy.w,
@@ -3547,6 +3767,7 @@ FragmentOutput shade_fragment(FragmentInput input)
         1.0f
 #endif
     );
+#endif
     /* The sun, fill and sky dim where the spot's own occluder shadows them (see
        spot_occluder_share); the spot then adds its own light, shadowed as before. */
 #if BTBH_DIRECTIONAL_SHADOWS
@@ -3574,6 +3795,18 @@ FragmentOutput shade_fragment(FragmentInput input)
         spot_shadow_visibility
     );
     lighting += spot_lighting;
+#if BTBH_LEAN_LAMPS && !BTBH_LEAN_LIGHTS_EARLY
+    // (RFC 0033 phase 3: the lamp twins' lamps, from their own tables.)
+    const float3 lamp_lighting = btbh_lean_lamps(
+        input.world_position,
+        albedo_sample.rgb,
+        normal,
+        view,
+        roughness,
+        metalness,
+        f0
+    );
+#elif !BTBH_LEAN_LAMPS
     const float3 lamp_lighting = evaluate_lamps(
         input.world_position,
         albedo_sample.rgb,
@@ -3583,10 +3816,17 @@ FragmentOutput shade_fragment(FragmentInput input)
         metalness,
         f0
     );
+#endif
     lighting += lamp_lighting;
     lighting += ease_point_light(
         lighting,
+#if BTBH_LEAN_LAMPS && BTBH_LEAN_LIGHTS_EARLY
+        point_added
+#elif BTBH_LEAN_LAMPS
+        albedo_sample.rgb * (1.0f - metalness * 0.7f) * btbh_lean_point_lights(input.world_position, normal)
+#else
         albedo_sample.rgb * (1.0f - metalness * 0.7f) * evaluate_point_lights(input.world_position, normal)
+#endif
     );
 #if BTBH_RC_MATERIAL_OUTPUT
     /* The cascades' light is scaled by this occlusion: the occluder's shadow keeps its share out of

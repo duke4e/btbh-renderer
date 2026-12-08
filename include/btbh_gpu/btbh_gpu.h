@@ -2677,14 +2677,23 @@ enum {
      * its _lamps twin (production_model_lean_lamps.frag, _lean_spot_lamps, _lean_unshadowed_lamps,
      * _lean_spot_targets_lamps and their _fade twins): the same cut plus the full shaders' street lamps (through the
      * sun's BRDF, the normal map's normal and the wetness's roughness: pools on dry ground, glints on wet) and point
-     * lights (on lit and unlit surfaces, eased under point_light_ceiling), with the full shaders' own functions, and
-     * the lamp lens's glow at night (the surface detail's pattern 6, by window_glow), all unshadowed, as in the full
-     * shaders. Not the full shaders' bump, ripples, lit windows, dark scene's spot term or spot light.
+     * lights (on lit and unlit surfaces, eased under point_light_ceiling), with the full shaders' BRDF and falloffs,
+     * and the lamp lens's glow at night (the surface detail's pattern 6, by window_glow), all unshadowed, as in the
+     * full shaders. Not the full shaders' bump, ripples, lit windows, dark scene's spot term or spot light.
      * - Capped: the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS lamps and BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS point lights of
      *   the lighting (each view's, or the call's). More aren't refused: the rest aren't drawn, and a line on stdout
      *   says so, once a process, from the first lean frame with the bit that has more, lit or not (a frame whose first
      *   ones are dark and a later one lit draws the plain files, and the later one is what isn't drawn). The
      *   lighting's own limits stand (more than BTBH_GPU_SCENE_MAX_LAMPS lamps is refused).
+     * - Their own light functions (RFC 0033 phases 2 and 3, since 0.39.0; before, the full shaders' own): the twins
+     *   evaluate their lights before the sun's shadow taps and take each lamp's and point light's constants from a
+     *   table the renderer fills for each pass step of each view (their third uniform buffer; lamps and point lights
+     *   that add nothing left out, the order kept). Their lamps and point lights are within 1 level of the full
+     *   shaders' at 99.9 % of the pixels and 3 levels at the most (8-bit; in this repository's checks 1 texel of 16384
+     *   by 1 level), and to the byte where they light nothing (in this repository's checks, Vulkan on Windows; on
+     *   Metal two lean files may differ by 1 level). The twins need their own release's library. A light's colour
+     *   times its energy is taken as one float: past FLT_MAX it is infinite in the twins, where the full shaders'
+     *   light may stay finite.
      * - The bit allows the twins; the frame's lighting picks them (RFC 0033 phase 1a, since 0.38.0, for Be The Bullet
      *   Hell v2's phone, where the twins cost 5-6.5 ms on a frame they light nothing in): a frame with the bit draws
      *   every batch with the twins when a lighting it draws with (each view's, or the call's) lights something they

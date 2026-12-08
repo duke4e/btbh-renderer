@@ -826,6 +826,15 @@ if(BTBH_BUILD_GPU_SPIKE)
             COMMENT "Compiling ${_shader_name} HLSL to SPIR-V"
             VERBATIM
         )
+        # These three FSR 3 passes use atomics on a RWTexture2D<uint>. Below MSL 3.1 SPIRV-Cross emulates those with
+        # an extra `device atomic_uint* <name>_atomic [[buffer(n)]]`, and SDL_shadercross's compute path never sets
+        # that n (the msl_buffer of its texture bindings is left uninitialised), so n was stack garbage on some runs
+        # (buffer(1384872424)) and 0 on others, which collides with the first uniform buffer; SDL_GPU never binds such
+        # a buffer either. MSL 3.1 has native texture atomics: no extra buffer, nothing left unset.
+        set(_shader_msl_version 2.4.0)
+        if(_shader_name MATCHES "^production_fsr3_(luma_pyramid|prepare_inputs|shading_change_pyramid)\\.comp$")
+            set(_shader_msl_version 3.1.0)
+        endif()
         add_custom_command(
             OUTPUT
                 "${_shader_msl}"
@@ -837,7 +846,7 @@ if(BTBH_BUILD_GPU_SPIKE)
                 -d MSL
                 -t "${_shadercross_stage}"
                 -e main
-                --msl-version 2.4.0
+                --msl-version "${_shader_msl_version}"
                 -o "${_shader_msl}"
             COMMAND
                 "$<TARGET_FILE:shadercross>"
@@ -1597,6 +1606,10 @@ if(BTBH_BUILD_GPU_SPIKE)
                 BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot_lamps.frag.json"
                 BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_unshadowed_lamps.frag.json"
                 BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot_targets_lamps.frag.json"
+                BTBH_PRODUCTION_LEAN_LAMPS_FADE_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_lamps_fade.frag.json"
+                BTBH_PRODUCTION_LEAN_SPOT_LAMPS_FADE_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot_lamps_fade.frag.json"
+                BTBH_PRODUCTION_LEAN_UNSHADOWED_LAMPS_FADE_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_unshadowed_lamps_fade.frag.json"
+                BTBH_PRODUCTION_LEAN_SPOT_TARGETS_LAMPS_FADE_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_model_lean_spot_targets_lamps_fade.frag.json"
                 BTBH_PRODUCTION_DETAIL_BAKE_FRAGMENT_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_detail_bake.frag.json"
                 BTBH_PRODUCTION_SSAO_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao.frag.json"
                 BTBH_PRODUCTION_SSAO_DENOISE_REFLECTION_PATH="${BTBH_GPU_SHADER_OUTPUT_DIR}/production_ssao_denoise.frag.json"

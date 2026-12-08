@@ -411,6 +411,18 @@ makes none.
 `BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT`. A host without the bit draws and prewarms as 0.37.0; CHIMERA, Tyrian3D and
 v1 change nothing.
 
+Coming in 0.39.0 (`release/0.39.0`, not released; the eight `_lamps` twins change, the other 156 shaders byte for
+byte): RFC 0033 phases 2 and 3, the lean lamp twins' cost at night, for v2's phone lines (High's wet night still cost
++26 ms gpu with 0.38.0's twins). The twins evaluate their lights before the sun's shadow taps, draw the point lights
+with one loop, and take cheaper lamp and point-light bodies whose per-light constants the renderer computes into a
+table of their own (a third uniform buffer, in the world-detail table's slot, which no lean file reads). Their
+picture is the plain files' bytes by day, and at night within RFC 0033's contract of the full shaders' and 0.38.0's
+twins' (at most 3 levels, 99.9 % of the pixels within 1; here 1 texel of 16,384 by 1 level). On Qualcomm's ISA (the
+Mac's count) every twin is at 17-20 full registers and 6 waves: `_lean_lamps` 22 → 19 registers, 4 → 6 waves, as its
+plain file; `_lean_spot_lamps` and `_lean_unshadowed_lamps` at 6 waves against their plain files' 8. The phone's
+timings (R15, R18, R14, R10) are next. No API change. The twins and the library come together: 0.39.0's twins need
+0.39.0's library. CHIMERA, Tyrian3D and v1 change nothing: they draw no lean frame.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),
