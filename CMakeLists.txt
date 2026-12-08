@@ -871,8 +871,11 @@ if(BTBH_BUILD_GPU_SPIKE)
             "${_shader_reflection}"
         )
 
-        # These FSR 3 passes' MSL gives two resources one Metal index (SRVs read with Load are renumbered as
-        # storage textures), so they do not compile to metallib; btbh_gpu_fsr3 keeps FSR 1 on Metal.
+        # These six FSR 3 passes make no metallib; btbh_gpu_fsr3 keeps FSR 1 on Metal. Three (accumulate,
+        # luma_instability, prepare_reactivity) give two resources one Metal texture index in their MSL 2.4 (SRVs read
+        # with Load are renumbered as storage textures). The other three (luma_pyramid, prepare_inputs,
+        # shading_change_pyramid) are translated at MSL 3.1 since 0.40.0 (above) and no longer collide, but MSL 3.1
+        # needs macOS 14 and the metallib step compiles for 2.4 (the floor, macOS 12).
         set(_shader_metallib_supported TRUE)
         if(_shader_name MATCHES "^production_fsr3_(accumulate|luma_instability|luma_pyramid|prepare_inputs|prepare_reactivity|shading_change_pyramid)\\.comp$")
             set(_shader_metallib_supported FALSE)
@@ -1722,7 +1725,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         set_tests_properties(btbh_gpu_model_texture_share_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # Every mip level of a texture whose sides differ is written (since 0.14.1: SDL 3.4's Vulkan GenerateMipmaps
-        # leaves the last ones unwritten), one hidden window.
+        # leaves the last ones unwritten), the same bytes every way BTBH_GPU_DEBUG_MIPS makes them, and
+        # BTBH_GPU_DEBUG_TEXTURE_MIP_HASH's read-backs (since 0.40.0), one hidden window.
         add_executable(btbh_gpu_texture_mips_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_texture_mips_smoke.c"
         )

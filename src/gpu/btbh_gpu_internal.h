@@ -601,7 +601,44 @@ struct BTBHGPUTexture {
     /* Set while models share it (BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES): the share owns it,
        so btbh_gpu_texture_destroy leaves it alone; the last model that holds it frees it. */
     BTBHGPUModelTextureShare *share;
+    /* (Since 0.40.0, the mips' debug switches, btbh_gpu_texture.c.) How its mips were last made (BTBHGPUMipsMade), and
+       with BTBH_GPU_DEBUG_MIPS=cpu its level 0 (every layer's rows, tightly packed) for the CPU's chain; NULL
+       otherwise. */
+    uint8_t mips_made;
+    uint8_t *debug_level0;
 };
+
+/* The mips' debug switches (since 0.40.0, btbh_gpu_texture.c; btbh_gpu.h before BTBHGPUSceneDepthCompare).
+   BTBH_GPU_DEBUG_MIPS's modes: */
+typedef enum BTBHGPUMipsMode {
+    BTBH_GPU_MIPS_DEFAULT = 0, /* unset: SDL's GenerateMipmaps, but on Vulkan the renderer's blits for a texture whose
+                                  sides differ */
+    BTBH_GPU_MIPS_OWN = 1,     /* "own": on Vulkan the renderer's blits for every texture */
+    BTBH_GPU_MIPS_CPU = 2,     /* "cpu": the chain on the CPU, uploaded */
+    BTBH_GPU_MIPS_SDL = 3,     /* "sdl": SDL's GenerateMipmaps for every texture, then 0.14.1's blits again (the way
+                                  before 0.40.0) */
+    BTBH_GPU_MIPS_COUNT = 4
+} BTBHGPUMipsMode;
+/* How a texture's mips were made (BTBHGPUTexture.mips_made, the read-back's lines' mips=). */
+typedef enum BTBHGPUMipsMade {
+    BTBH_GPU_MIPS_MADE_NONE = 0,
+    BTBH_GPU_MIPS_MADE_SDL = 1,
+    BTBH_GPU_MIPS_MADE_OWN = 2,
+    BTBH_GPU_MIPS_MADE_CPU = 3
+} BTBHGPUMipsMade;
+/* The device's line on stdout when either variable is set (not empty), once a process (btbh_gpu_device_create). */
+void btbh_gpu_texture_debug_say(SDL_GPUDevice *device);
+/* BTBH_GPU_DEBUG_TEXTURE_MIP_HASH's read-backs of the textures waiting on `device` whose uploads the calling thread
+   recorded (`any_thread`: all of them), after submitting the thread's upload batch: a frame's start
+   (btbh_gpu_upload_batch_frame_start, `when` "frame") and the device's shutdown (btbh_gpu_upload_batch_stop,
+   "shutdown"); their lines say read=`when`. Nothing when none waits (one atomic read). */
+void btbh_gpu_texture_mip_hash_settle(SDL_GPUDevice *device, bool any_thread, const char *when);
+/* Test-only (btbh_gpu_texture_mips_smoke): forces BTBH_GPU_DEBUG_MIPS's mode (BTBHGPUMipsMode; -1: the variable's
+   again); reads both variables again and starts the read-backs' count over; the last texture read back: its n and up
+   to `capacity` of its levels' hashes (layer by layer, level by level), their count returned. */
+void btbh_gpu_texture_mips_test_mode(int mode);
+void btbh_gpu_texture_debug_test_reread(void);
+uint32_t btbh_gpu_texture_mip_hash_test_last(uint32_t *serial, uint64_t *hashes, uint32_t capacity);
 
 /* A texture that models loaded with BTBH_GPU_MODEL_IMPORT_SHARE_EXTERNAL_TEXTURES share: one per
    external image (or, for an ORM texture, pair of images) and format, kept in the window's list.

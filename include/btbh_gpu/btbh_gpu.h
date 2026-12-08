@@ -872,6 +872,38 @@ typedef enum BTBHGPUSceneBillboardMode {
     BTBH_GPU_SCENE_BILLBOARD_Y_AXIS = 2
 } BTBHGPUSceneBillboardMode;
 
+/* The mips' debug switches (since 0.40.0, for Be The Bullet Hell v2's roof-gear icon on an Adreno 650: a card that
+ * samples icons.png, a 512x128 sRGB atlas, trilinear, near its level 2, and differs from process to process). Read
+ * with SDL_getenv once a process, at the first texture made with mips or the device's creation (set them before
+ * either); trailing spaces, tabs, CRs and LFs are ignored. While either is set (not empty), the device's creation says
+ * on stdout, once a process, each one's value, what it does and the device's driver:
+ *   BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=512x128 (on: the textures of 512x128 made or updated with mips, at most 64 a
+ *   process), BTBH_GPU_DEBUG_MIPS= (off: the default); the device's driver: vulkan (said once a process)
+ * - BTBH_GPU_DEBUG_TEXTURE_MIP_HASH=1, or =<width>x<height> (512x128: that size only): every texture made or updated
+ *   with mips (from pixels, from a file, an array; btbh_gpu_texture_update_rgba8 and _ex), at most 64 a process, is
+ *   read back once the GPU has made its mips: every level of every layer, in a command buffer of its own after the
+ *   upload's, and the GPU's fence waited for. Its upload in the device thread's upload batch: at the next frame's
+ *   start (read=frame), after the batch's submit; in a command buffer of its own (another thread, an update without
+ *   BTBH_GPU_TEXTURE_UPDATE_BATCHED, BTBH_GPU_UPLOAD_BATCH=0): in the call (read=call); still waiting at the device's
+ *   shutdown: then (read=shutdown). One line a level on stdout, the level's bytes' FNV-1a 64:
+ *   BTBH_GPU_DEBUG_TEXTURE_MIP_HASH n=1 made 512x128 rgba8_srgb layers=1 levels=10 mips=own layer=0 level=2 128x32
+ *   fnv1a64=73b2063b0f08563d read=frame source=pixels
+ *   n counts the textures read back; made or updated; mips= how its mips were made (own, sdl, cpu); source= the file's
+ *   path (its last 159 characters), pixels, array or the update's region. Two processes that load the same file print
+ *   the same lines, unless the GPU made different bytes. The read-back stalls for the GPU: for debugging only.
+ * - BTBH_GPU_DEBUG_MIPS: how a texture's mips are made. Unset (or another value): the default. On Vulkan a texture
+ *   whose sides differ gets the renderer's blits (since 0.40.0: SDL 3.4's GenerateMipmaps blits its last levels at zero
+ *   height or width, which Vulkan forbids), a square one SDL's GenerateMipmaps; on Metal every texture SDL's.
+ *   - own: on Vulkan every texture the renderer's blits, square ones too: each level blitted from the one above, both
+ *     sides at least one texel, filtered linearly, every layer; SDL's GenerateMipmaps never called. Elsewhere the
+ *     default.
+ *   - sdl: every texture SDL's GenerateMipmaps, then on Vulkan its zero-extent levels blitted again from the one
+ *     above, as from 0.14.1 to 0.39.0: the way back.
+ *   - cpu: an RGBA8, BGRA8 or R8 texture's mips made on the CPU from the pixels given (kept while the texture lives),
+ *     uploaded with level 0: each level filtered linearly from the one above at its texels' centres (the 2x2 mean
+ *     where a side halves; sRGB colour in linear), rounded to the nearest byte. Another format: the default.
+ *   On an RTX 3070 Ti own and sdl make the default's bytes (the texture mips smoke); cpu is within 2 of them in sRGB
+ *   (13 % of the bytes 1 or 2 apart) and within 3 in linear (where the blits' rounding adds up down the chain). */
 /* A batch's depth test. Two debug switches (since 0.39.0, for Be The Bullet Hell v2's x-ray icon on an Adreno 650: a
  * see-through card at LESS_EQUAL and an x-ray copy of its instances at GREATER) touch how the scene's depth is drawn,
  * not what: read with SDL_getenv by each present, render into a target and prewarm, as the other switches are; "1"

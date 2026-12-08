@@ -3088,7 +3088,14 @@ static void check_when_lit_identity(BTBHGPUDevice *device) {
                         same_file = scene_colour_apart(lean, picked, texel, &unused);
                         across = scene_colour_apart(picked, twin, texel, &largest);
                         tries += 1u;
+#if defined(__APPLE__)
+                        /* (Metal's fast math may contract the two files differently, so the twins' frame isn't held
+                           to the plain file's bytes there (below): only the bit's own question waits for a later try.
+                           Until 0.40.0 a pair apart there took all 16 tries, about 3 s each.) */
+                        const bool settled = storm == 0u ? same_file == 0u : true;
+#else
                         const bool settled = storm == 0u ? (same_file == 0u && across == 0u) : across == 0u;
+#endif
                         if (settled || tries == REFLECTION_TRIES) {
                             break;
                         }
