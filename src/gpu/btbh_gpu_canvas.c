@@ -1863,6 +1863,26 @@ static bool btbh_gpu_canvas_ensure_upload_buffers(
     return true;
 }
 
+bool btbh_gpu_canvas_frame_buffers(
+    BTBHGPUWindow *window,
+    uint32_t vertex_count,
+    SDL_GPUBuffer **vertex_buffer,
+    SDL_GPUTransferBuffer **transfer
+) {
+    *vertex_buffer = NULL;
+    *transfer = NULL;
+    BTBHGPUCanvasRuntime *runtime = window->canvas_runtime;
+    if (runtime == NULL) {
+        return true;
+    }
+    if (!btbh_gpu_canvas_ensure_upload_buffers(window, vertex_count * (uint32_t)sizeof(BTBHGPUCanvasVertex))) {
+        return false;
+    }
+    *vertex_buffer = runtime->vertex_buffer;
+    *transfer = runtime->upload_transfer;
+    return true;
+}
+
 BTBHGPUResult btbh_gpu_window_readback_presented_frame(
     BTBHGPUWindow *window,
     uint8_t *rgba8,

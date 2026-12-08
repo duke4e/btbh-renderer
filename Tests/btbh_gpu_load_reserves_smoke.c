@@ -169,11 +169,21 @@ static void check_staging_reserve(BTBHGPUDevice *device, bool counted) {
     expect(stats.chunks == 2u && stats.pooled_bytes == stats.reserved_bytes && stats.reserved_bytes == 64u * MIB,
         "a budget of 0 trims every chunk but the reserved ones");
     const uint64_t made = stats.chunks_made;
+    /* (Since the 0.41.0 review: each upload's range is counted from a reserved chunk, and no upload fell back to a
+       buffer of its own; no chunk made alone would hold for an upload with its own buffer too.) */
+    BTBHGPUUploadStats uploads_before;
+    btbh_gpu_upload_stats(&uploads_before);
+    const uint64_t lends_before = btbh_gpu_staging_test_reserved_lends();
     BTBHGPUTexture *large = make_texture(window, 2048u, 2048u, 1u);
+    const uint64_t lends_large = btbh_gpu_staging_test_reserved_lends();
     BTBHGPUTexture *small = make_texture(window, 512u, 512u, 2u);
+    const uint64_t lends_small = btbh_gpu_staging_test_reserved_lends();
+    BTBHGPUUploadStats uploads_after;
+    btbh_gpu_upload_stats(&uploads_after);
     stats = stats_of(window);
-    expect(stats.chunks_made == made && stats.chunks == 2u,
-        "  a 16 MiB texture and a 1 MiB one take ranges of the reserved chunks: no chunk made");
+    expect(stats.chunks_made == made && stats.chunks == 2u && lends_large > lends_before && lends_small > lends_large &&
+        uploads_after.pool_fallbacks == uploads_before.pool_fallbacks,
+        "  a 16 MiB texture and a 1 MiB one take ranges of the reserved chunks: no chunk made, no buffer of their own");
     btbh_gpu_texture_destroy(small);
     btbh_gpu_texture_destroy(large);
     assert(btbh_gpu_device_set_upload_staging_budget(device, (uint32_t)start.budget_bytes) == BTBH_GPU_OK);
@@ -327,6 +337,8 @@ static void check_font_line(BTBHGPUDevice *device) {
     char expected[1200];
     (void)snprintf(expected, sizeof(expected), "call=font ok path=%s ", path);
     expect(strstr(line, expected) != NULL, "a font load's line says call=font with the font's path");
+    /* (This held in 0.40.0 too, when the atlas's texture was the call: it guards against counting the font twice. The
+       call=font line above is what tells the versions apart.) */
     expect(calls_after == calls_before + 1u, "  one load call: its atlas counts inside it");
     btbh_gpu_font_destroy(font);
     btbh_gpu_load_log_test_set_level(0u);

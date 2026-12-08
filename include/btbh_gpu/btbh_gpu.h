@@ -3326,8 +3326,10 @@ BTBHGPUResult btbh_gpu_window_staging_stats(
    BTBH_GPU_STAGING_RESERVE_MAX_BYTES, or chunks that would pass BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS reserved chunks or
    BTBH_GPU_STAGING_RESERVE_MAX_BYTES reserved bytes; BTBH_GPU_DEVICE_FAILURE when a chunk can't be made (SDL's error)
    or every slot of the pool is lent: the chunks made before it stay reserved. stats (NULL: not written): the pool
-   afterwards, on success and failure alike (but the refusals). Threads: any (the pool has a lock of its own; the
-   chunks are made outside it). */
+   afterwards, on success and failure alike (but the refusals). Threads: any; the calls run one at a time (since the
+   0.41.0 review: a lock of their own, held while the chunks are made, so a call's caps and a release see every other
+   call's chunks), and the pool's other users wait only while a chunk is placed (the pool's lock). bytes 0 on a pool
+   no device has yet returns BTBH_GPU_OK and leaves it free. */
 BTBHGPUResult btbh_gpu_window_staging_reserve(
     BTBHGPUWindow *window,
     uint64_t bytes,
@@ -3464,7 +3466,10 @@ BTBHGPUResult btbh_gpu_window_staging_reserve(
      frame's start the counted device's allocations since the last report that no line counted (SDL's own: uniform
      buffers, descriptor pools; another thread's outside a load call) print as "BTBH_GPU_ALLOC_FRAME frame=
      since_frame= allocs= alloc_mib= alloc_ms= frees= freed_mib= this_thread_allocs= this_thread_alloc_mib=
-     last_block_mib= last_request_mib=" when there are any. Below level 2 a watched call reads one atomic. */
+     last_block_mib= last_request_mib=" when there are any (a frame's start while a watched call or a load call is open
+     on another thread, or one opened there while the report read, is skipped: the next report covers it, from
+     since_frame=). Below level 2 a watched call zeroes its watch and reads the level (one atomic; twice for a call
+     that may cycle). */
 double btbh_gpu_monotonic_elapsed_seconds(void);
 BTBHGPUWindow *btbh_gpu_window_create(
     const BTBHGPUWindowDescriptor *descriptor,
@@ -4833,8 +4838,23 @@ typedef struct BTBHGPUSceneFrameCopiesDesc {
     uint32_t bone_count;          /* the most bone matrices a frame uploads; 0: as they are */
     uint32_t extra_upload_bytes;  /* the window's upload queue a frame carries (queued mesh and instance buffer
                                      updates); 0: none */
-    uint32_t reserved[4];         /* 0 */
+    /* Since the 0.41.0 review, in what were reserved[0] to [2]: */
+    uint32_t flags;               /* BTBH_GPU_SCENE_FRAME_COPIES_*; 0: none */
+    uint32_t canvas_vertex_count; /* the most vertices a canvas present uploads (btbh_gpu_window_canvas_present's
+                                     vertex_count); 0: the canvas's buffers as they are */
+    uint32_t particle_shadow;     /* the frames' BTBHGPUSceneLighting.particle_shadow (a frame that draws no lit
+                                     particle makes no map, so its first that does would make it): the particle
+                                     transmittance map's; 0: the map as it is */
+    uint32_t reserved[1];         /* 0 */
 } BTBHGPUSceneFrameCopiesDesc;
+/* BTBHGPUSceneFrameCopiesDesc.flags (since the 0.41.0 review). TEMPORAL_MOTIONS: the frames pass
+   post->temporal_instance_motions with a temporal upscaler (FSR 3, the phone TAAU), so their upload carries
+   instance_count motions (16 bytes each) and the scene has a motion buffer, both made and copied here; set without
+   temporal motions it makes a small buffer the frames never use. OMNI_SHADOW: the frames light an omni shadow
+   (BTBHGPUSceneLighting.spot_shadow_is_omni with the spot's shadow on), perhaps not from the first: its cube map is
+   made here (where the device can) and copied. */
+#define BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS 0x1u
+#define BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW 0x2u
 /* Makes, at load, the copies of the scene's per-frame resources that SDL makes in the first frames after it (since
    0.41.0, for Be The Bullet Hell v2's first frames after its load screen). Each frame writes its depth target, the
    shadow maps it draws, the particle transmittance maps, its upload transfer buffer and its instance, bone and motion
@@ -4843,20 +4863,37 @@ typedef struct BTBHGPUSceneFrameCopiesDesc {
    Adreno 650 frame 1 took a 64 MiB block for the depth target's copy, frames 2 and 3 a transfer buffer each, 15 to 30
    ms an allocation). BTBH_GPU_LOG_LOADS=2 names those (purpose=cycle).
    Call it on the load screen after btbh_gpu_window_scene_prewarm (whose targets it copies: at that render size and
-   those settings), before the scene's frames. It makes the upload buffers a frame of desc's instances and bones needs
-   (as the present sizes them; never smaller than they are), then writes each of those resources frames_in_flight times
-   with cycle in one command buffer, which it submits and waits for: SDL then holds frames_in_flight copies of each,
-   all free, and the frames take them instead of making their own. Copies SDL already holds are taken, not made again,
-   so a second call makes nothing. The copies go with their resource (a resize or a settings change that makes a
-   target anew, a frame that needs bigger upload buffers). Not copied: the radiance cascades' targets, the volumes'
-   transfer buffers (four take turns), a render into a target's own runtime, the canvas's buffers.
+   those settings), before the scene's frames; one call is enough. It first makes what the frames would make or grow:
+   the upload buffers a frame of desc's instances, bones and (BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS) motions
+   needs with extra_upload_bytes or the window's upload queue now (the larger) after them, the motion buffer, the
+   canvas's vertex buffer and its transfer buffer for canvas_vertex_count vertices, the particle transmittance map
+   (particle_shadow, with the sun's map) and the omni shadow map (BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW): as the
+   frames size them, never smaller than they are. Then it writes each resource with cycle in one command buffer, which
+   it submits and waits for, the scene's frames_in_flight + 1 times and the canvas's frames_in_flight times: SDL then
+   holds that many copies of each, all free, and the frames take them instead of making their own. (Why one more for
+   the scene's: a frame records the scene before the canvas's swapchain acquire waits for the frame frames_in_flight
+   before it, so on a GPU-bound device it writes a copy while the frames_in_flight before it still hold theirs; the
+   canvas writes its buffers after that wait. 0.41.0 before its review wrote the scene's frames_in_flight times, and
+   such a frame made the last copy itself.) Copies SDL already holds are taken, not made again, so a second call with
+   the same desc makes nothing.
+   Covered: the scene's depth target, its shadow maps (the sun's three, the spot's or the omni map, a view's own two),
+   the particle transmittance maps (the scene's, a view's own when it exists), the upload transfer buffer, the
+   instance, bone and motion buffers, and the canvas's vertex and transfer buffers (when the window has its canvas: a
+   scene prewarm makes it when it finds the canvas's shaders, else the first canvas present does; a present that
+   releases a prewarmed canvas, made for other shaders, takes its copies with it). The copies go with their resource
+   (a resize or a settings change that makes a target anew, a frame that needs bigger upload buffers than desc said).
+   Not covered: the radiance cascades' targets, the volumes' transfer buffers (four take turns), a render into a
+   target's own runtime, a view's own maps not made yet, the canvas's render targets, and uploads outside the frame's
+   transfer (the staging pool's chunks: btbh_gpu_window_staging_reserve; an upload's buffer of its own).
    The copies hold nothing a frame reads (each frame writes them first): the shadow maps a frame keeps over several
    frames are drawn again by the next frame. The frames are the same to the byte with or without it.
-   copied_resources (NULL: not written): how many of the scene's resources it wrote (0 until a frame or a prewarm made
-   them). BTBH_GPU_OK; BTBH_GPU_INVALID_ARGUMENT, with nothing done, for a NULL window or desc, a window not claimed, a
-   device NULL or shut down, a window without its scene yet (no prewarm, no present), a scene waiting for its canvas,
-   frames_in_flight outside 1 to 3, sizes past 32 bits, or reserved not 0; BTBH_GPU_DEVICE_FAILURE when SDL fails
-   (SDL's error). Threads: the window's. */
+   copied_resources (NULL: not written): how many of the scene's and the canvas's resources it wrote (0 until a frame,
+   a prewarm or this call made them). BTBH_GPU_OK; BTBH_GPU_INVALID_ARGUMENT, with nothing done, for a NULL window or
+   desc, a window not claimed, a device NULL or shut down, a window without its scene yet (no prewarm, no present), a
+   scene waiting for its canvas, frames_in_flight outside 1 to 3, sizes past 32 bits, a flag it doesn't know, a
+   particle_shadow BTBHGPUSceneLighting refuses, or reserved not 0;
+   BTBH_GPU_DEVICE_FAILURE when SDL fails (SDL's error; once it has begun writing, the retained shadow maps are drawn
+   again by the next frame, as after a success). Threads: the window's. */
 BTBHGPUResult btbh_gpu_window_scene_prewarm_frame_copies(
     BTBHGPUWindow *window,
     const BTBHGPUSceneFrameCopiesDesc *desc,

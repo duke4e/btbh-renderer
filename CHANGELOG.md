@@ -44,14 +44,21 @@ changes (164, byte for byte).
   reserved ones, the largest chunk, the budget, and the chunks made and dropped since the pool started (`chunks_made`
   moving means the pool grew). **`BTBH_GPU_HAS_STAGING_RESERVE`.**
 - **`btbh_gpu_window_scene_prewarm_frame_copies(window, desc, copied_resources)`** and
-  **`BTBHGPUSceneFrameCopiesDesc`** (frames in flight 1-3, the most instances and bones a frame uploads, the upload
-  queue it carries): after `btbh_gpu_window_scene_prewarm`, on the load screen, makes the upload buffers those frames
-  need and writes the scene's depth target, the shadow maps, the particle transmittance maps, its upload transfer buffer
-  and its instance, bone and motion buffers `frames_in_flight` times with cycle in one command buffer, submitted and
-  waited for, so SDL holds the copies the frames would make. A second call makes nothing; the frames are the same to the
-  byte (the smoke's window B draws its sequence after it). On this PC the frames after the first then name no allocation
-  and no copy (6 with 2 in flight, 12 with 3, without it). Not copied: the radiance cascades' targets, the volumes'
-  transfer buffers, a target render's own runtime, the canvas's buffers. **`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`.**
+  **`BTBHGPUSceneFrameCopiesDesc`** (frames in flight 1-3, as the host sets SDL's; the most instances, bones and canvas
+  vertices a frame uploads; the upload queue it carries; `flags`; the frames' `particle_shadow`): after
+  `btbh_gpu_window_scene_prewarm`, on the load screen, first makes what the frames would make or grow (the upload
+  buffers, with the motions under `BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS` and the window's queued uploads when
+  they are more than `extra_upload_bytes`; the motion buffer; the canvas's vertex and transfer buffers; the particle
+  transmittance map; the omni map under `BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW`), then writes the scene's depth
+  target, shadow maps, particle transmittance maps, upload transfer buffer and instance, bone and motion buffers
+  `frames_in_flight + 1` times, and the canvas's two buffers `frames_in_flight` times, with cycle in one command buffer,
+  submitted and waited for, so SDL holds the copies the frames would make. One more for the scene's: a frame records
+  the scene before the canvas's swapchain acquire waits for the frame `frames_in_flight` before it, so a GPU-bound frame
+  writes while that many still hold theirs; the canvas writes after the wait. One call is enough and a second makes
+  nothing; the frames are the same to the byte (the smoke's window B draws its sequence after it). On this PC, in the
+  smoke's GPU-bound order, the frames after the first then name no allocation and no copy. Not covered: the radiance
+  cascades' targets, the volumes' transfer buffers, a target render's own runtime, the canvas's render targets, uploads
+  outside the frame's transfer. **`BTBH_GPU_HAS_SCENE_PREWARM_FRAME_COPIES`.**
 - **Named allocations (`BTBH_GPU_LOG_LOADS=2`):** every SDL call of the core that makes a GPU resource, or may make
   SDL's copy of one (a pass's target with cycle, a mapped transfer buffer, a buffer upload), outside a load call prints
   `BTBH_GPU_ALLOC` when the calling thread allocated, freed or (a copy) bound memory: the frame, `origin=renderer` or
@@ -60,8 +67,9 @@ changes (164, byte for byte).
   the allocations, bindings and defragmentation moves, the block and memory type, the request (image or buffer, its
   bytes, SDL's size class: small, large or dedicated) and the resource (`what=`). The core's submits print one when
   SDL's cleanup freed or moved memory (`purpose=submit`). At each frame's start what no line counted (SDL's own uniform
-  buffers, descriptor pools, another thread's) prints as `BTBH_GPU_ALLOC_FRAME`. Below level 2 a watched call reads one
-  atomic.
+  buffers, descriptor pools, another thread's) prints as `BTBH_GPU_ALLOC_FRAME`; a frame's start while another
+  thread's watched call or load call is open, or opened while the report reads, is skipped and the next line covers it
+  (`since_frame=`). Below level 2 a watched call zeroes its watch and reads the level.
 - **The carried SDL patch's memory counters version 2** (`patches/sdl-vk-pipeline-cache.patch`, backward compatible:
   version 1's fields stay where they were): `readThreadCounters`, the calling thread's own allocations, frees,
   bindings (with a new block or not) and defragmentation moves, so a call counts its own thread's only.
@@ -78,6 +86,36 @@ changes (164, byte for byte).
   textures, the FX grey ramp and the SMAA lookup still say `origin=renderer`.
 - `tools/check.ps1 -SkipGpuTests` skips the two new GPU tests.
 
+#### The review (before the release)
+
+An independent review of `c8d8775aa` (2 bugs, 3 risks, 10 nits), and v2's own run of the branch (a phone-like setup on
+this PC at `BTBH_GPU_LOG_LOADS=2`: one call left a 4th copy with 3 frames in flight, its 32 MiB transfer held four
+times, the canvas's 1 MiB transfer copied at frame 2, High's particle map copied at its first draw), fixed on the
+branch:
+- **The frame copies wrote `frames_in_flight` copies; a GPU-bound frame needs one more** (above): now
+  `frames_in_flight + 1` for the scene's resources, and the smoke's frames record before they wait for the frame
+  `frames_in_flight` before them, as a game's (they waited first, which hid it). A window given the copies for a frame
+  fewer still makes copies in its frames; one given them for its frames makes none.
+- **With temporal instance motions, the frame copies sized the transfer without them and made no motion buffer:**
+  `BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS` (in what was `reserved[0]`), sized as the present sizes it. The smoke's
+  check runs its frames with FSR 3 motions.
+- **The canvas's vertex buffer and its transfer buffer** (`canvas_vertex_count`, in `reserved[1]`), and the maps a
+  frame makes only when it first draws them (`particle_shadow`, in `reserved[2]`;
+  `BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW`), are made and copied too; the queued uploads pending at the call size the
+  transfer when they are more than `extra_upload_bytes`. `reserved` is one word now; the struct keeps its 32 bytes.
+- **A failed frame copies call left the retained shadow maps marked ready** though SDL had already cycled them: they are
+  marked to be drawn again as soon as its command buffer is acquired, whatever it returns.
+- **`btbh_gpu_window_staging_reserve` calls run one at a time** (a lock of their own, held while the chunks are made),
+  so concurrent calls can't pass the caps together and a concurrent release isn't undone; a release on a pool no device
+  has leaves it free (it claimed it).
+- **The frame catch-all could name a watched allocation on another thread as unnamed:** it now also skips a frame's
+  start when a watch opened between its reads.
+- The pool's growth line is written after the pool's lock is let go (it was written under it). The frame copies' upload
+  buffers and scratch buffer are named `purpose=frame_copies` (were `first_draw_buffer` and `other`), and
+  `copied_resources` no longer counts buffers it couldn't write. The patch's note on frees: a submit's cleanup frees
+  empty blocks, a wait's none (comments only; the patched code is unchanged). The reserve smoke checks that the uploads
+  took ranges of the reserved chunks (a test-only count) and fell back to no buffer of their own.
+
 #### Tests
 
 - `btbh_gpu_load_reserves_smoke` (new): the staging reserve (refusals with nothing made, chunks made and met, a budget
@@ -86,9 +124,11 @@ changes (164, byte for byte).
   the device's, never this thread's: a call open meanwhile says `allocs=0 alloc_counts=thread`), the `call=font` line,
   the frame copies' refusal without a scene.
 - `btbh_gpu_scene_frame_copies_smoke` (new; `btbh_gpu_scene_prewarm_smoke` with `BTBH_SMOKE_BENCH=inflight-copies`):
-  frames in flight at level 2, without the copies SDL's copies are named after the first frame, with them none; a
-  second call makes nothing. The prewarm smoke's window B makes the copies (and their refusals) before its sequence,
-  which it still draws byte for byte as window A.
+  frames in flight at level 2 in a game's order (record, wait for the frame `frames_in_flight` before, submit), passing
+  FSR 3 instance motions: SDL's copies are named after the first frame without the copies, with the copies for a frame
+  fewer, and without the motions' flag; with them none, and a second call makes nothing. The prewarm smoke's window B
+  makes the copies (the canvas's and both maps' too, and their refusals) before its sequence, which it still draws byte
+  for byte as window A.
 - The order test: the new macros, the caps and both structs' layouts. Swift: `testStagingReserveThroughSwift`.
 
 ## [0.40.0] — 2026-12-08

@@ -137,8 +137,11 @@ static SDL_AtomicInt btbh_gpu_load_log_setting;
 
 /* (Since 0.41.0, BTBH_GPU_LOG_LOADS=2) The named allocations' and the frame catch-all's state (below, after the
    counters). The watches and timed load calls open now, on any thread, that count their own thread's allocations:
-   while one is, the catch-all waits (its sums would miss what that one hasn't added yet). */
+   while one is, the catch-all waits (its sums would miss what that one hasn't added yet). And how many have opened
+   (since the 0.41.0 review): one that opens and closes on another thread between the catch-all's reads of the device's
+   counts and of the sums leaves the open count as it was, so the catch-all also waits when this one moved. */
 static SDL_AtomicInt btbh_gpu_alloc_open_watches;
+static SDL_AtomicInt btbh_gpu_alloc_watch_starts;
 static void btbh_gpu_alloc_attribute(uint64_t allocations, uint64_t allocated_bytes, uint64_t allocate_ns,
     uint64_t frees, uint64_t freed_bytes);
 
@@ -381,6 +384,7 @@ void btbh_gpu_alloc_watch_begin(BTBHGPUAllocWatch *watch) {
     if (btbh_gpu_load_log_level() < 2u || btbh_gpu_load_scope_of_thread != NULL || btbh_gpu_alloc_watching) {
         return;
     }
+    (void)SDL_AddAtomicInt(&btbh_gpu_alloc_watch_starts, 1);
     (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, 1);
     if (!btbh_gpu_memory_thread_counts(&watch->start)) {
         (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, -1);
@@ -419,6 +423,25 @@ bool btbh_gpu_alloc_watch_end(BTBHGPUAllocWatch *watch) {
 /* A line on stdout in one write, kept in `last` (capacity 1024) for the tests. */
 static void btbh_gpu_alloc_print(char *last, uint64_t *lines, SDL_PRINTF_FORMAT_STRING const char *format, ...)
     SDL_PRINTF_VARARG_FUNC(3);
+/* The calling thread's held lines (btbh_gpu_alloc_hold_lines): kept while it holds a spinlock, written after. */
+static BTBH_GPU_LOAD_THREAD_LOCAL bool btbh_gpu_alloc_holding;
+static BTBH_GPU_LOAD_THREAD_LOCAL char btbh_gpu_alloc_held[2048];
+static BTBH_GPU_LOAD_THREAD_LOCAL size_t btbh_gpu_alloc_held_length;
+
+void btbh_gpu_alloc_hold_lines(bool hold) {
+    btbh_gpu_alloc_holding = hold;
+}
+
+void btbh_gpu_alloc_print_held(void) {
+    if (btbh_gpu_alloc_held_length == 0u) {
+        return;
+    }
+    (void)fputs(btbh_gpu_alloc_held, stdout);
+    (void)fflush(stdout);
+    btbh_gpu_alloc_held_length = 0u;
+    btbh_gpu_alloc_held[0] = '\0';
+}
+
 static void btbh_gpu_alloc_print(char *last, uint64_t *lines, const char *format, ...) {
     char line[1024];
     va_list arguments;
@@ -431,8 +454,15 @@ static void btbh_gpu_alloc_print(char *last, uint64_t *lines, const char *format
     if ((size_t)length >= sizeof(line)) {
         line[sizeof(line) - 2u] = '\n';
     }
-    (void)fputs(line, stdout);
-    (void)fflush(stdout);
+    const size_t line_length = strlen(line);
+    if (btbh_gpu_alloc_holding && btbh_gpu_alloc_held_length + line_length < sizeof(btbh_gpu_alloc_held)) {
+        /* (Held: written by btbh_gpu_alloc_print_held, once the caller's lock is let go.) */
+        (void)memcpy(&btbh_gpu_alloc_held[btbh_gpu_alloc_held_length], line, line_length + 1u);
+        btbh_gpu_alloc_held_length += line_length;
+    } else {
+        (void)fputs(line, stdout);
+        (void)fflush(stdout);
+    }
     SDL_LockSpinlock(&btbh_gpu_alloc_lock);
     (void)snprintf(last, 1024u, "%s", line);
     *lines += 1u;
@@ -495,7 +525,10 @@ void btbh_gpu_alloc_frame_report(SDL_GPUDevice *gpu) {
         return;
     }
     /* (Another thread's watch or load call is open: its allocation may be in the device's counts and not yet in the
-       sums, so the report waits for a frame's start with none open.) */
+       sums, so the report waits for a frame's start with none open. One that opened between the reads below, open or
+       closed by the second check, has moved the starts: the report waits for that too, the frames folded into the
+       next report's since_frame=.) */
+    const int starts = SDL_GetAtomicInt(&btbh_gpu_alloc_watch_starts);
     if (SDL_GetAtomicInt(&btbh_gpu_alloc_open_watches) != 0) {
         return;
     }
@@ -508,7 +541,8 @@ void btbh_gpu_alloc_frame_report(SDL_GPUDevice *gpu) {
     const BTBHGPUAllocSums attributed = btbh_gpu_alloc_attributed;
     SDL_UnlockSpinlock(&btbh_gpu_alloc_lock);
     const BTBHGPUAllocSums here = btbh_gpu_alloc_attributed_here;
-    if (SDL_GetAtomicInt(&btbh_gpu_alloc_open_watches) != 0) {
+    if (SDL_GetAtomicInt(&btbh_gpu_alloc_open_watches) != 0 ||
+        SDL_GetAtomicInt(&btbh_gpu_alloc_watch_starts) != starts) {
         return;
     }
     const uint64_t frame = (uint64_t)SDL_GetAtomicInt(&btbh_gpu_alloc_frames);
@@ -774,6 +808,7 @@ void btbh_gpu_load_scope_begin(BTBHGPULoadScope *scope, BTBHGPULoadCall call, co
         /* (Since 0.41.0, level 2: open while it may count an allocation, for the frame's catch-all line.) */
         scope->alloc_open = level >= 2u && scope->alloc_thread;
         if (scope->alloc_open) {
+            (void)SDL_AddAtomicInt(&btbh_gpu_alloc_watch_starts, 1);
             (void)SDL_AddAtomicInt(&btbh_gpu_alloc_open_watches, 1);
         }
     }

@@ -1622,6 +1622,16 @@ void btbh_gpu_canvas_prewarm(
     const char *post_fragment_shader_path,
     BTBHGPUShaderFormat shader_format
 );
+/* (Since the 0.41.0 review, btbh_gpu_window_scene_prewarm_frame_copies) The canvas's per-frame upload buffers, its
+   vertex buffer and their transfer buffer, made for `vertex_count` vertices where missing or smaller, as a present of
+   that many makes them (0: as they are); both NULL when the window has no canvas yet, or none made. False, with SDL's
+   error, when one can't be made. (vertex_count * sizeof(BTBHGPUCanvasVertex) fits 32 bits: the caller checks.) */
+bool btbh_gpu_canvas_frame_buffers(
+    BTBHGPUWindow *window,
+    uint32_t vertex_count,
+    SDL_GPUBuffer **vertex_buffer,
+    SDL_GPUTransferBuffer **transfer
+);
 /* Records the encode of the HDR frame `frame` into `destination` (the swapchain image, or the simulated one), both
    width x height, with the frame's latched numbers (btbh_gpu_canvas.c). False when it can't: no shader reference yet,
    or the pipeline could not be made (then remembered: hdr_encode_failed, never retried until a set_hdr switch). */
@@ -2229,6 +2239,8 @@ void btbh_gpu_upload_batch_frame_start(SDL_GPUDevice *device);
 /* Counts an upload submitted in a command buffer of its own. */
 void btbh_gpu_upload_count_own(BTBHGPUUploadKind kind);
 void btbh_gpu_upload_stats(BTBHGPUUploadStats *stats);
+/* Test-only (btbh_gpu_load_reserves_smoke, since the 0.41.0 review): the ranges lent from reserved chunks so far. */
+uint64_t btbh_gpu_staging_test_reserved_lends(void);
 /* Test-only (btbh_gpu_upload_batch_smoke): whether the calling thread has an open batch on `device`; and the next
    batch's flush on `device` cancels its command buffer instead of submitting it, as a failed submit. */
 bool btbh_gpu_upload_batch_test_open(SDL_GPUDevice *device);
@@ -2610,6 +2622,11 @@ void btbh_gpu_alloc_watch_print(const BTBHGPUAllocWatch *watch, const char *orig
    And the current one. */
 const char *btbh_gpu_alloc_purpose_swap(const char *purpose);
 const char *btbh_gpu_alloc_purpose(void);
+/* (Since the 0.41.0 review) While the calling thread holds its lines (hold true), its BTBH_GPU_ALLOC lines are kept,
+   not written, for a caller that holds a spinlock (the staging pool's growth); btbh_gpu_alloc_print_held writes them
+   once the lock is let go (nothing held: one thread-local read). */
+void btbh_gpu_alloc_hold_lines(bool hold);
+void btbh_gpu_alloc_print_held(void);
 /* A frame's start (the catch-all, on the counted device's thread), a canvas present's end (the frame count). */
 void btbh_gpu_alloc_frame_report(SDL_GPUDevice *gpu);
 void btbh_gpu_alloc_frame_presented(void);
