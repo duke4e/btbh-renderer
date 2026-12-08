@@ -118,6 +118,9 @@
  *   main_ms holds the difference; the cost log's lines end with tier=lean. With +lean, +lamps (0.36.0's bench, RFC 0032
  *   phase 1a) sets BTBH_GPU_SCENE_POST_LEAN_LAMPS too: the lean files light the frame's lamps and point lights (capped,
  *   unshadowed) instead of leaving them out; the cost log's lines end with lamps=lean. Before 0.36.0 it draws as +lean.
+ *   Since 0.38.0 (RFC 0033 phase 1a) a frame that lights nothing the twins draw (no lamp or point light lit, no
+ *   window_glow) draws the plain files, its lines ending with lamps=idle; BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0 draws
+ *   the twins anyway, as 0.36.0 did.
  * - The opaque pass's target sets (0.36.0's bench, RFC 0032 phase 2), options for any mode: +contact sets the HBAO's
  *   contact mode (ssao_contact 1, Be The Bullet Hell v2's High; the opaque pass then writes 3 colour targets instead of
  *   the HBAO's 4), +alltargets sets BTBH_GPU_SCENE_READ_TARGETS=0 around this window's presents (all 5 targets, as

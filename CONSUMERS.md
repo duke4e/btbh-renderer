@@ -396,6 +396,17 @@ batch `load_ex`'s to the byte; `btbh_gpu_model_prepared_destroy`; `BTBH_GPU_HAS_
 of `load_ex`'s over v2's twelve kaiju models on the desktop (beast01 about 1.3 ms of v2's 18.7 ms). `load_ex` keeps its
 results to the byte: a host that doesn't call the new functions loads as before.
 
+Coming in 0.38.0 (`feature/0.38.0-lean-lamps-when-lit`, not released; no shader changes, the 164 byte for byte): RFC
+0033 phase 1a, the lean lamp twins only on a lit frame, for v2's phone lines (the twins cost 5-6.5 ms by day on its
+Xiaomi for an unchanged picture, so its lamps stay off). `BTBH_GPU_SCENE_POST_LEAN_LAMPS` now allows the twins, and the
+frame's lighting picks them: a lamp among the first 16 with an energy above 0, a point light among the first 16 with an
+energy other than 0 or a value that isn't finite, or `window_glow` above 0, in any view's lighting. Any other frame with
+the bit draws the plain lean files, whose picture is the twins' to the byte, and its cost-log line says ` lamps=idle`. A
+prewarm with the bit makes both files' pipelines, so a flip at dusk or with a flash makes none.
+`BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` draws the twins on every frame with the bit, as 0.36.0;
+`BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT`. A host without the bit draws and prewarms as 0.37.0; CHIMERA, Tyrian3D and
+v1 change nothing.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

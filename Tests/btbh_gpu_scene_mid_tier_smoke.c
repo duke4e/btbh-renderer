@@ -57,13 +57,41 @@
  * - The debug switch BTBH_GPU_SCENE_LEAN_LAMPS: "1" draws a lean frame as with the bit (a full frame stays full), "0"
  *   as without, another value as asked, a trailing CR and LF ignored.
  *
+ * Those checks run with BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0: a frame with the bit draws the twins whatever its
+ * lighting, as 0.36.0 drew them. RFC 0033 phase 1a (since 0.38.0), with the switch unset (the lighting picks):
+ * - The identity it rests on: a frame with the bit that lights nothing draws its plain file, the same bytes as the
+ *   frame without the bit, and the same bytes as its twin's (the switch at "0"): the target sets' daylight frames under
+ *   the sun's shadow, the kaiju's share and no shadow, each AO and reflection kind, as renders into a target, presents
+ *   and presents of two views; and gate A's SH reflection scenes, the scene colour of 1280 x 720 presents, texel by
+ *   texel (each frame apart said).
+ * - Which file each frame drew (a target view's runtime released first; the lazy creation log names the pipelines its
+ *   render makes): nothing lit, the plain file; one lamp, one point light, a point light of negative energy or at an
+ *   infinite x, window_glow alone (with a lens batch or without), the sixteenth lamp or point light: the twin; a lamp
+ *   or a point light of energy 0, a seventeenth lamp and point light lit beyond sixteen of energy 0: the plain file;
+ *   the night in each lean set the twin, without its lamps the plain file; BTBH_GPU_SCENE_LEAN_LAMPS=0 neither; the
+ *   switch at "0" (a trailing CR LF, or a space and a tab, ignored) the twin, at "1", another value or unset the plain
+ *   file. A lit frame is its twin's to the byte, apart from the plain file's where its light shows; an unlit one the
+ *   plain file's without the bit to the byte.
+ * - A present of two views, each with its own lighting: one lit draws the twins (the frame at "0" to the byte), neither
+ *   the plain file (the frame without the bit).
+ * - The prewarms with the bit (window, views, render into a target, target view; the sun's and the kaiju's frames) by
+ *   day and at night: both blocks made, then a day of flips (unlit, lit, dusk, a flash, the lens's glow) through
+ *   presents, views, renders and the target view makes 0 objects. The counts on fresh windows: with the bit more than
+ *   without and more than at "0", where the twins alone are made (and a frame without the bit then makes the plain
+ *   files').
+ * - Missing twins: an unlit frame with the bit draws its plain file; a lit one, and the prewarm of an unlit one, fail
+ *   naming the twin.
+ *
  * BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_mid_tier_smoke_runs_verify): the runs are checked as the other
  * passes' (btbh_gpu_smoke_runs_verify.h); a night with a run of two unlit cubes (the twin within the lamps' levels of
  * the full shaders there too) gives it draws to check. BTBH_MID_TIER_SMOKE_COST_LOG=1 (CTest's btbh_gpu_scene_mid_tier_smoke_cost_log):
  * only the cost log's check, its lines read back from stdout: a lean present with the bit says tier=lean lamps=lean, one
  * without it tier=lean alone, a full one with it neither; a render into a target the same on its own line; phase 1b's
- * frame tier=lean. On Metal two lean files that draw the same light may differ by 1 level (its fast math); Vulkan draws
- * them to the byte.
+ * frame tier=lean. RFC 0033 phase 1a's (the switch unset): a lean frame with the bit that lights nothing says
+ * tier=lean lamps=idle, one that lights something tier=lean lamps=lean, frame by frame through the lit test's cases, a
+ * present of two views (one lit, neither), a frozen frame (the mark kept), renders into a target and the switch's
+ * values. On Metal two lean files that draw the same light may differ by 1 level (its fast math); Vulkan draws them to
+ * the byte.
  *
  * BTBH_MID_TIER_SMOKE_DUMP=<dir> writes the pictures as PNGs. It needs a GPU and the production shaders; with no device
  * it is skipped (77). */
@@ -101,6 +129,9 @@
 
 #if !defined(BTBH_GPU_SCENE_HAS_LEAN_LAMPS) || !defined(BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS)
 #error "BTBH_GPU_SCENE_HAS_LEAN_LAMPS and BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS are defined from 0.36.0"
+#endif
+#if !defined(BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT)
+#error "BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT is defined from 0.38.0"
 #endif
 _Static_assert(BTBH_GPU_SCENE_POST_LEAN_LAMPS == 128u, "the lean lamps are post bit 7");
 _Static_assert(BTBH_GPU_SCENE_LEAN_MAX_LAMPS == 16u && BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS == 16u,
@@ -2301,6 +2332,655 @@ static void check_target_set_prewarms(BTBHGPUDevice *device) {
     close_window(&warm);
 }
 
+/* ------------------------------------------------------------------------------------ RFC 0033 phase 1a: when lit */
+
+/* BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT: "0" (`always`) draws the twins on every frame with the bit, as 0.36.0 did, the
+   switch the 0.36.0 checks above run with (main sets it); unset, the frame's lighting picks the twin or the plain file
+   (phase 1a's checks below, which put it back to "0" when they end). */
+static void twins_always(bool always) {
+    set_env("BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT", always ? "0" : NULL);
+}
+
+/* A picture with the switch unset (`always` false) or at "0"; the switch unset after. */
+static uint8_t *picture_switch(SmokeWindow *smoke, const Scene *scene, Tier tier, bool always) {
+    twins_always(always);
+    uint8_t *pixels = picture(smoke, scene, tier);
+    twins_always(false);
+    return pixels;
+}
+
+/* Which file a frame's lit batches drew: a render into a target through target view FRESH_VIEW, whose runtime is
+   released first, so that the render makes every pipeline it draws with and the window's lazy creation log names them.
+   True when a _lamps twin is among them, false when only plain lean files are (asserted: a lean file is). Its picture
+   in *pixels when `pixels` isn't NULL. */
+#define FRESH_VIEW 3u
+static bool draws_twin(SmokeWindow *smoke, const Scene *scene, Tier tier, uint8_t **pixels) {
+    static LazyPipelines lazy;
+    lazy_take(smoke->window, &lazy);
+    assert(btbh_gpu_window_scene_release_target_view(smoke->window, FRESH_VIEW) == BTBH_GPU_OK);
+    BTBHGPUScenePost post = scene->post;
+    post.flags |= tier_flags(tier);
+    BTBHGPUSceneTargetView view;
+    memset(&view, 0, sizeof(view));
+    view.view_id = FRESH_VIEW;
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target_view(
+        smoke->window,
+        smoke->picture,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, PICTURE_SIZE, PICTURE_SIZE,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches,
+        scene->scene_visibility, scene->shadow_visibility, scene->count,
+        20u, 24u, 30u, 255u, &view, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "a fresh view: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    lazy_take(smoke->window, &lazy);
+    const uint32_t twins = lazy_named(&lazy, "_lamps");
+    assert(lazy_named(&lazy, "production_model_lean") > 0u);
+    if (pixels != NULL) {
+        *pixels = read_texture(smoke->window, smoke->picture);
+    }
+    return twins > 0u;
+}
+
+/* Asserts the file a frame drew (draws_twin) and says it. */
+static void expect_file(const char *what, SmokeWindow *smoke, const Scene *scene, Tier tier, bool twin) {
+    const bool drew_twin = draws_twin(smoke, scene, tier, NULL);
+    printf("when lit, %s: drew %s (expected %s)\n", what, drew_twin ? "the twin" : "the plain file",
+        twin ? "the twin" : "the plain file");
+    (void)fflush(stdout);
+    assert(drew_twin == twin);
+}
+
+/* Three frames of a scene with the bit: the plain lean file's without it (`lean`), the frame the lighting picks
+   (`picked`, the switch unset) and the twin's (`twin`, at "0"), each a render into a target. */
+typedef struct WhenLitPictures {
+    uint8_t *lean;
+    uint8_t *picked;
+    uint8_t *twin;
+} WhenLitPictures;
+
+static WhenLitPictures when_lit_pictures(SmokeWindow *smoke, const Scene *scene) {
+    WhenLitPictures pictures;
+    pictures.lean = picture(smoke, scene, TIER_LEAN);
+    pictures.picked = picture_switch(smoke, scene, TIER_LAMPS, false);
+    pictures.twin = picture_switch(smoke, scene, TIER_LAMPS, true);
+    return pictures;
+}
+
+static void free_when_lit(WhenLitPictures *pictures) {
+    free(pictures->lean);
+    free(pictures->picked);
+    free(pictures->twin);
+}
+
+/* The identity phase 1a rests on: a frame with the bit that lights nothing draws its plain file in 0.38.0, the twin in
+   0.36.0 (and with the switch at "0"); the two files' frames are the same bytes, or the flip shows. Every frame of
+   these is drawn three ways: the plain file without the bit, the frame the lighting picks with it (the plain file: the
+   same pipelines, so the same bytes, asserted) and the twin's with it at "0" (the question: the same bytes on Vulkan,
+   counted and said frame by frame where not). The frames: the target sets' daylight scenes (the sun's shadow and the
+   kaiju's share, each with no AO, the contact HBAO, its debug view, its mode 1, the SSAO, the reflections and the
+   contact HBAO with them: _lean, _lean_spot and _lean_spot_targets), no shadow (_lean_unshadowed), as renders into a
+   target, presents and presents of two views (8-bit); and gate A's scenes (the SH ambient's reflection, 0.36.0's 13
+   pixels), the scene colour of 1280 x 720 presents (RGBA16F, before the tone map) under the four lights and four AO
+   kinds, four views each, a pair apart drawn again as check_target_set_reflection does. */
+static void check_when_lit_identity(BTBHGPUDevice *device) {
+    SmokeWindow smoke = open_window(device, "BTBH mid tier smoke: nothing lit, the plain file against its twin");
+    twins_always(false);
+    uint32_t frames = 0u;
+    uint32_t apart_frames = 0u;
+    uint32_t apart_texels = 0u;
+    /* The 8-bit frames: renders into a target, presents and presents of two views. */
+    for (uint32_t kaiju = 0u; kaiju < 3u; ++kaiju) {
+        for (uint32_t kind = 0u; kind < TARGET_POST_COUNT; ++kind) {
+            Scene scene;
+            target_scene(&smoke, kaiju == 1u, (TargetPost)kind, &scene);
+            if (kaiju == 2u) {
+                /* (No shadow at all: _lean_unshadowed.) */
+                scene.lighting.directional_shadow_enabled = 0u;
+            }
+            static const char *const lights[3] = {"the sun's shadow", "the kaiju's share", "no shadow"};
+            for (uint32_t way = 0u; way < 3u; ++way) {
+                static const char *const ways[3] = {"a render into a target", "a present", "a present of two views"};
+                uint8_t *lean = NULL;
+                uint8_t *picked = NULL;
+                uint8_t *twin = NULL;
+                uint32_t count = 0u;
+                size_t texels = (size_t)PICTURE_SIZE * PICTURE_SIZE;
+                if (way == 0u) {
+                    lean = picture(&smoke, &scene, TIER_LEAN);
+                    picked = picture_switch(&smoke, &scene, TIER_LAMPS, false);
+                    twin = picture_switch(&smoke, &scene, TIER_LAMPS, true);
+                } else {
+                    texels = (size_t)WINDOW_WIDTH * WINDOW_HEIGHT;
+                    lean = target_window_frame(&smoke, &scene, TIER_LEAN, way == 2u, &count);
+                    picked = target_window_frame(&smoke, &scene, TIER_LAMPS, way == 2u, &count);
+                    twins_always(true);
+                    twin = target_window_frame(&smoke, &scene, TIER_LAMPS, way == 2u, &count);
+                    twins_always(false);
+                }
+                uint32_t same_file = 0u;
+                uint32_t across = 0u;
+                int largest = 0;
+                for (size_t index = 0u; index < texels; ++index) {
+                    same_file += memcmp(lean + index * 4u, picked + index * 4u, 4u) != 0 ? 1u : 0u;
+                    if (memcmp(picked + index * 4u, twin + index * 4u, 4u) != 0) {
+                        across += 1u;
+                        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+                            const int d = abs((int)picked[index * 4u + channel] - (int)twin[index * 4u + channel]);
+                            largest = d > largest ? d : largest;
+                        }
+                    }
+                }
+                if (same_file != 0u || across != 0u) {
+                    printf("nothing lit, %s, %s, %s: the plain file with the bit against without, %u texels apart; "
+                           "against its twin, %u texels apart (largest %d levels)\n",
+                        lights[kaiju], target_post_names[kind], ways[way], same_file, across, largest);
+                    (void)fflush(stdout);
+                }
+                assert(same_file == 0u);
+                frames += 1u;
+                apart_frames += across != 0u ? 1u : 0u;
+                apart_texels += across;
+                free(lean);
+                free(picked);
+                free(twin);
+            }
+        }
+    }
+    printf("nothing lit, the 8-bit frames: %u frames, the plain file with the bit the same bytes as without it in "
+           "each; against the twin, %u frames apart (%u texels)\n", frames, apart_frames, apart_texels);
+    (void)fflush(stdout);
+    /* Gate A's scenes, the scene colour. */
+    BTBHGPUTextureReport texture_report;
+    BTBHGPUTexture *frame = btbh_gpu_window_render_target_create(smoke.window, REFLECTION_WIDTH, REFLECTION_HEIGHT,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(frame != NULL);
+    SDL_GPUTransferBuffer *transfer = download_buffer(smoke.window, REFLECTION_WIDTH * REFLECTION_HEIGHT * 8u);
+    static const TargetPost kinds[4] = {TARGET_POST_NONE, TARGET_POST_CONTACT, TARGET_POST_HBAO, TARGET_POST_SSAO};
+    uint32_t colour_frames = 0u;
+    uint32_t colour_apart_frames = 0u;
+    uint32_t colour_apart_texels = 0u;
+    uint32_t colour_largest = 0u;
+    uint32_t tried_again = 0u;
+    for (uint32_t light = 0u; light < REFLECTION_LIGHT_COUNT; ++light) {
+        for (uint32_t index = 0u; index < 4u; ++index) {
+            for (uint32_t view = 0u; view < 4u; ++view) {
+                Scene scene;
+                reflection_scene(&smoke, (ReflectionLight)light, kinds[index], view, &scene);
+                uint32_t texel = 0u;
+                uint32_t count = 0u;
+                uint32_t largest = 0u;
+                uint32_t same_file = 0u;
+                uint32_t across = 0u;
+                uint32_t tries = 0u;
+                uint8_t *lean = NULL;
+                uint8_t *picked = NULL;
+                uint8_t *twin = NULL;
+                for (;;) {
+                    lean = scene_colour_bytes(&smoke, &scene, TIER_LEAN, frame, transfer, &texel, &count);
+                    picked = scene_colour_bytes(&smoke, &scene, TIER_LAMPS, frame, transfer, &texel, &count);
+                    twins_always(true);
+                    twin = scene_colour_bytes(&smoke, &scene, TIER_LAMPS, frame, transfer, &texel, &count);
+                    twins_always(false);
+                    uint32_t unused = 0u;
+                    same_file = scene_colour_apart(lean, picked, texel, &unused);
+                    across = scene_colour_apart(picked, twin, texel, &largest);
+                    tries += 1u;
+                    if ((same_file == 0u && across == 0u) || tries == REFLECTION_TRIES) {
+                        break;
+                    }
+                    free(lean);
+                    free(picked);
+                    free(twin);
+                    SDL_Delay(REFLECTION_PAUSE_MS);
+                }
+                if (same_file != 0u || across != 0u) {
+                    printf("nothing lit, the reflection, %s, %s, view %u: the plain file with the bit against without, "
+                           "%u texels of the scene colour apart; against its twin, %u texels apart (up to %u units in "
+                           "the last place), in %u tries\n",
+                        reflection_light_names[light], target_post_names[kinds[index]], view, same_file, across,
+                        largest, tries);
+                    (void)fflush(stdout);
+                } else if (tries > 1u) {
+                    tried_again += 1u;
+                }
+                assert(same_file == 0u);
+                char name[96];
+                (void)snprintf(name, sizeof(name), "whenlit-%u-%u-%u-plain", light, index, view);
+                dump_scene_colour(name, picked, texel);
+                (void)snprintf(name, sizeof(name), "whenlit-%u-%u-%u-twin", light, index, view);
+                dump_scene_colour(name, twin, texel);
+                colour_frames += 1u;
+                colour_apart_frames += across != 0u ? 1u : 0u;
+                colour_apart_texels += across;
+                colour_largest = largest > colour_largest ? largest : colour_largest;
+                free(lean);
+                free(picked);
+                free(twin);
+            }
+        }
+    }
+    printf("nothing lit, the reflection: %u frames, %u x %u texels of the scene colour each, the plain file with the "
+           "bit the same bytes as without it in each; against the twin, %u frames apart (%u texels, up to %u units in "
+           "the last place; %u pairs the same on a later try)\n", colour_frames, REFLECTION_WIDTH, REFLECTION_HEIGHT,
+        colour_apart_frames, colour_apart_texels, colour_largest, tried_again);
+    (void)fflush(stdout);
+#if defined(__APPLE__)
+    /* (Metal's fast math may contract two files differently: said above, not asserted.) */
+#else
+    assert(apart_frames == 0u && colour_apart_frames == 0u);
+#endif
+    SDL_ReleaseGPUTransferBuffer(smoke.window->device->gpu, transfer);
+    btbh_gpu_texture_destroy(frame);
+    twins_always(true);
+    close_window(&smoke);
+}
+
+/* The night's dark scene (no lamp, no point light) with `lamps` lamps and `points` point lights of energy 0, far apart
+   over the slab. */
+static void unlit_night(const SmokeWindow *smoke, uint32_t lamps, uint32_t points, Scene *scene) {
+    night_scene(smoke, lamps, points, scene);
+    for (uint32_t lamp = 0u; lamp < lamps; ++lamp) {
+        scene->lighting.lamp_color_energy[lamp][3] = 0.0f;
+    }
+    for (uint32_t light = 0u; light < points; ++light) {
+        scene->lighting.point_lights[light][7] = 0.0f;
+    }
+}
+
+/* What the lit test counts, frame by frame: which file each frame drew (draws_twin), and its pixels: a lit frame's the
+   twin's to the byte (the same file), and apart from the plain file's where its light shows; an unlit frame's the plain
+   file's without the bit to the byte. */
+static void check_when_lit_triggers(SmokeWindow *smoke) {
+    twins_always(false);
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 1u);
+    Scene dark;
+    night_scene(smoke, 0u, 0u, &dark);
+    expect_file("no lamp, no point light, no glow", smoke, &dark, TIER_LAMPS, false);
+    expect_file("the same with the bit off (no lean flag for the lamps)", smoke, &dark, TIER_LEAN, false);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &dark);
+        expect_same("when lit, nothing lit: the frame with the bit is the plain file's", pictures.picked,
+            pictures.lean);
+        free_when_lit(&pictures);
+    }
+    /* One lamp (energy 3 over the slab's corner); the same lamp at energy 0. */
+    Scene lamp;
+    night_scene(smoke, 1u, 0u, &lamp);
+    expect_file("one lamp", smoke, &lamp, TIER_LAMPS, true);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &lamp);
+        expect_same("when lit, one lamp: the frame is the twin's", pictures.picked, pictures.twin);
+        expect_apart("when lit, one lamp: its pool against the plain file", pictures.picked, pictures.lean, 200u);
+        free_when_lit(&pictures);
+    }
+    Scene lamp_off;
+    unlit_night(smoke, 1u, 0u, &lamp_off);
+    expect_file("one lamp of energy 0", smoke, &lamp_off, TIER_LAMPS, false);
+    /* One point light; at energy 0 (finite); a negative energy (darkening); energy 0 with a position that isn't finite
+       (it adds nothing in the twin either: out of reach; the rule counts it). */
+    Scene point;
+    night_scene(smoke, 0u, 1u, &point);
+    expect_file("one point light", smoke, &point, TIER_LAMPS, true);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &point);
+        expect_same("when lit, one point light: the frame is the twin's", pictures.picked, pictures.twin);
+        expect_apart("when lit, one point light: its light against the plain file", pictures.picked, pictures.lean,
+            100u);
+        free_when_lit(&pictures);
+    }
+    Scene point_off;
+    unlit_night(smoke, 0u, 1u, &point_off);
+    expect_file("one point light of energy 0", smoke, &point_off, TIER_LAMPS, false);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &point_off);
+        expect_same("when lit, a point light of energy 0: the plain file's frame", pictures.picked, pictures.lean);
+        free_when_lit(&pictures);
+    }
+    Scene point_negative = point;
+    point_negative.lighting.point_lights[0][7] = -1.5f;
+    expect_file("one point light of negative energy", smoke, &point_negative, TIER_LAMPS, true);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &point_negative);
+        expect_same("when lit, a negative point light: the frame is the twin's", pictures.picked, pictures.twin);
+        expect_apart("when lit, a negative point light: its darkening against the plain file", pictures.picked,
+            pictures.lean, 100u);
+        free_when_lit(&pictures);
+    }
+    Scene point_infinite = point_off;
+    point_infinite.lighting.point_lights[0][0] = INFINITY;
+    expect_file("one point light of energy 0 at an infinite x", smoke, &point_infinite, TIER_LAMPS, true);
+    /* Beyond the caps: sixteen lamps and point lights of energy 0, a seventeenth of each lit where it would show. */
+    Scene beyond;
+    unlit_night(smoke, 17u, 17u, &beyond);
+    beyond.lighting.lamp_color_energy[16][3] = 3.0f;
+    beyond.lighting.point_lights[16][7] = 2.0f;
+    expect_file("sixteen lamps and point lights of energy 0, a seventeenth of each lit", smoke, &beyond, TIER_LAMPS,
+        false);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &beyond);
+        expect_same("when lit, a seventeenth lamp and point light: the plain file's frame", pictures.picked,
+            pictures.lean);
+        free_when_lit(&pictures);
+    }
+    Scene sixteenth = beyond;
+    sixteenth.lighting.lamp_color_energy[15][3] = 3.0f;
+    expect_file("the sixteenth lamp lit too", smoke, &sixteenth, TIER_LAMPS, true);
+    Scene sixteenth_point = beyond;
+    sixteenth_point.lighting.point_lights[15][7] = 2.0f;
+    expect_file("the sixteenth point light lit too", smoke, &sixteenth_point, TIER_LAMPS, true);
+    /* window_glow alone: without a lens batch (the rule is the lighting's) and with one (check_lens's scene). */
+    Scene glow = dark;
+    glow.lighting.window_glow = 2.0f;
+    expect_file("window_glow alone, no lens batch", smoke, &glow, TIER_LAMPS, true);
+    Scene lens;
+    night_scene(smoke, 0u, 0u, &lens);
+    BTBHGPUSceneGeometryBatch head = cube_batch(smoke);
+    head.detail_parameters[2] = 3.0f;
+    head.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_LAMP_LENS;
+    const float bulb[4] = {1.0f, 0.9f, 0.6f, 1.0f};
+    scene_add(&lens, head, -1.2f, 1.0f, 0.2f, 0.5f, 0.5f, 0.5f, bulb);
+    expect_file("a lens batch, window_glow 0", smoke, &lens, TIER_LAMPS, false);
+    lens.lighting.window_glow = 2.0f;
+    expect_file("a lens batch, window_glow 2", smoke, &lens, TIER_LAMPS, true);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &lens);
+        expect_same("when lit, the lens's glow: the frame is the twin's", pictures.picked, pictures.twin);
+        expect_apart("when lit, the lens's glow against the plain file", pictures.picked, pictures.lean, 50u);
+        free_when_lit(&pictures);
+    }
+    /* The night of check_lamps (12 lamps, 6 point lights), in each lean set: the twin's frame, 0.36.0's. */
+    Scene night;
+    night_scene(smoke, 12u, 6u, &night);
+    expect_file("the night", smoke, &night, TIER_LAMPS, true);
+    {
+        WhenLitPictures pictures = when_lit_pictures(smoke, &night);
+        expect_same("when lit, the night: the frame is the twin's", pictures.picked, pictures.twin);
+        free_when_lit(&pictures);
+    }
+    Scene night_sun = night;
+    sun_shadow(&night_sun.lighting);
+    Scene night_kaiju = night;
+    const float middle[3] = {-2.0f, 0.7f, -1.0f};
+    kaiju_spot(&night_kaiju.lighting, middle, 0.8f);
+    Scene night_targets = night_kaiju;
+    hbao_on(&night_targets.post);
+    const Scene *sets[3] = {&night_sun, &night_kaiju, &night_targets};
+    static const char *const set_names[3] = {"_lean_lamps", "_lean_spot_lamps", "_lean_spot_targets_lamps"};
+    for (uint32_t set = 0u; set < 3u; ++set) {
+        char what[96];
+        (void)snprintf(what, sizeof(what), "the night, %s", set_names[set]);
+        expect_file(what, smoke, sets[set], TIER_LAMPS, true);
+        WhenLitPictures pictures = when_lit_pictures(smoke, sets[set]);
+        (void)snprintf(what, sizeof(what), "when lit, the night (%s): the frame is the twin's", set_names[set]);
+        expect_same(what, pictures.picked, pictures.twin);
+        free_when_lit(&pictures);
+        Scene day = *sets[set];
+        day.lighting.lamp_count = 0u;
+        day.lighting.point_light_count = 0u;
+        (void)snprintf(what, sizeof(what), "the same without its lamps (%s's plain file)", set_names[set]);
+        expect_file(what, smoke, &day, TIER_LAMPS, false);
+    }
+    /* The bit off by its own switch: no twin, lit or not. */
+    set_env("BTBH_GPU_SCENE_LEAN_LAMPS", "0");
+    expect_file("BTBH_GPU_SCENE_LEAN_LAMPS=0, the night", smoke, &night, TIER_LAMPS, false);
+    set_env("BTBH_GPU_SCENE_LEAN_LAMPS", NULL);
+    /* The switch's values on a frame that lights nothing: "0" (with trailing whitespace too) the twin, "1", another
+       value or unset the plain file. */
+    static const char *const values[6] = {"0", "0\r\n", "0 \t", "1", "yes", NULL};
+    static const char *const shown[6] = {"\"0\"", "\"0\" with CR LF", "\"0\" with a space and a tab", "\"1\"",
+        "\"yes\"", "unset"};
+    for (uint32_t index = 0u; index < 6u; ++index) {
+        set_env("BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT", values[index]);
+        char what[96];
+        (void)snprintf(what, sizeof(what), "nothing lit, BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT %s", shown[index]);
+        expect_file(what, smoke, &dark, TIER_LAMPS, index < 3u);
+    }
+    btbh_gpu_window_set_lazy_creation_log_enabled(smoke->window, 0u);
+    twins_always(true);
+}
+
+/* A present of two views (two_views's halves), each with its own lighting. */
+static BTBHGPUResult present_views_lit(SmokeWindow *smoke, const Scene *scene, Tier tier,
+    const BTBHGPUSceneLighting *first, const BTBHGPUSceneLighting *second) {
+    BTBHGPUScenePost post = scene->post;
+    post.flags |= tier_flags(tier);
+    BTBHGPUSceneView views[2];
+    two_views(scene, views);
+    views[0].lighting = first;
+    views[1].lighting = second;
+    BTBHGPUSceneViewReport view_reports[2];
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = btbh_gpu_window_scene_present_views(
+        smoke->window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, RENDER_WIDTH, RENDER_HEIGHT, views, 2u, &scene->lighting, &post,
+        &scene->instances[0][0], scene->count, scene->count, scene->batches, NULL, NULL, scene->count,
+        20u, 24u, 30u, 255u, view_reports, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "views: %s\n", report.message);
+    } else {
+        BTBHGPUTextureReport copied;
+        assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->frame, &copied) == BTBH_GPU_OK);
+    }
+    return result;
+}
+
+/* A present of two views, one lit and one not, draws the twins in both; neither lit, the plain file. Each view's own
+   lighting (the call's unlit). */
+static void check_when_lit_views(SmokeWindow *smoke) {
+    twins_always(false);
+    Scene dark;
+    night_scene(smoke, 0u, 0u, &dark);
+    Scene lit;
+    night_scene(smoke, 12u, 6u, &lit);
+    uint8_t *frames[5];
+    const BTBHGPUSceneLighting *pairs[5][2] = {
+        {&lit.lighting, &dark.lighting}, {&lit.lighting, &dark.lighting}, {&dark.lighting, &lit.lighting},
+        {&dark.lighting, &dark.lighting}, {&dark.lighting, &dark.lighting},
+    };
+    static const Tier tiers[5] = {TIER_LAMPS, TIER_LAMPS, TIER_LAMPS, TIER_LAMPS, TIER_LEAN};
+    static const bool always[5] = {false, true, false, false, false};
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        twins_always(always[index]);
+        assert(present_views_lit(smoke, &dark, tiers[index], pairs[index][0], pairs[index][1]) == BTBH_GPU_OK);
+        twins_always(false);
+        frames[index] = read_texture(smoke->window, smoke->frame);
+    }
+    expect_same_frame("when lit, two views, the first lit: the frame is the twin's", frames[0], frames[1]);
+    uint32_t apart = 0u;
+    for (size_t index = 0u; index < (size_t)WINDOW_WIDTH * WINDOW_HEIGHT; ++index) {
+        apart += memcmp(frames[0] + index * 4u, frames[3] + index * 4u, 4u) != 0 ? 1u : 0u;
+    }
+    printf("when lit, two views, the first lit: %u texels apart from neither lit\n", apart);
+    (void)fflush(stdout);
+    assert(apart >= 200u);
+    expect_same_frame("when lit, two views, neither lit: the plain file's frame", frames[3], frames[4]);
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        free(frames[index]);
+    }
+    twins_always(true);
+}
+
+/* Target view 1's render (a runtime of its own). */
+static BTBHGPUResult render_view(SmokeWindow *smoke, const Scene *scene, Tier tier) {
+    BTBHGPUScenePost post = scene->post;
+    post.flags |= tier_flags(tier);
+    BTBHGPUSceneTargetView view;
+    memset(&view, 0, sizeof(view));
+    view.view_id = 1u;
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_render_to_target_view(
+        smoke->window, smoke->picture,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, PICTURE_SIZE, PICTURE_SIZE,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &post, &scene->instances[0][0], scene->count, scene->count, scene->batches,
+        scene->scene_visibility, scene->shadow_visibility, scene->count,
+        20u, 24u, 30u, 255u, &view, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "target view 1: %s\n", report.message);
+    }
+    return result;
+}
+
+static uint32_t prewarm_view(SmokeWindow *smoke, const Scene *scene, Tier tier) {
+    BTBHGPUScenePost post = scene->post;
+    post.flags |= tier_flags(tier);
+    BTBHGPUSceneTargetView view;
+    memset(&view, 0, sizeof(view));
+    view.view_id = 1u;
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_prewarm_render_to_target_view(
+        smoke->window, smoke->picture,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, PICTURE_SIZE, PICTURE_SIZE, &scene->lighting, &post, scene->batches, scene->count,
+        &view, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "prewarm, target view 1: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    return report.prewarm_created_count;
+}
+
+/* The prewarm's frames (prewarm_scene's, every vertex kind; the sun's shadow, and the kaiju's share with HBAO) by day:
+   no lamp, no point light. */
+static void prewarm_day(const SmokeWindow *smoke, bool kaiju, Scene *scene) {
+    prewarm_scene(smoke, kaiju, scene);
+    scene->lighting.lamp_count = 0u;
+    scene->lighting.point_light_count = 0u;
+}
+
+/* The prewarms with the bit make both blocks: on a window prewarmed by day (its frames light nothing) and on one
+   prewarmed at night, the window's, views', render into a target's and target view's prewarms of the sun's and the
+   kaiju's frames; then a day of flips (unlit, lit, unlit, dusk with the lamps' energy rising from 0, a flash, the
+   lens's glow, unlit again), through presents, presents of two views (one view lit, then neither), renders into a
+   target and renders through the target view, make 0 objects (the lazy creation log none). The counts: a prewarm with
+   the bit against one without, by day, on fresh windows. With the switch at "0", a prewarm with the bit by day makes
+   the twins alone, as 0.36.0 did (a later unlit frame without the bit then makes the plain files'). */
+static void check_when_lit_prewarms(BTBHGPUDevice *device) {
+    twins_always(false);
+    BTBHGPUResult result = BTBH_GPU_OK;
+    BTBHGPUSceneReport report;
+    uint32_t counts[2][2] = {{0u, 0u}, {0u, 0u}};
+    for (uint32_t at_night = 0u; at_night < 2u; ++at_night) {
+        SmokeWindow warm = open_window(device, at_night != 0u ? "BTBH mid tier smoke: when lit, prewarmed at night"
+                                                              : "BTBH mid tier smoke: when lit, prewarmed by day");
+        btbh_gpu_window_set_lazy_creation_log_enabled(warm.window, 1u);
+        Scene night[2];
+        Scene day[2];
+        for (uint32_t kaiju = 0u; kaiju < 2u; ++kaiju) {
+            prewarm_scene(&warm, kaiju != 0u, &night[kaiju]);
+            prewarm_day(&warm, kaiju != 0u, &day[kaiju]);
+        }
+        uint32_t made = 0u;
+        for (uint32_t kaiju = 0u; kaiju < 2u; ++kaiju) {
+            const Scene *scene = at_night != 0u ? &night[kaiju] : &day[kaiju];
+            for (uint32_t kind = PREWARM_WINDOW; kind <= PREWARM_TARGET; ++kind) {
+                made += prewarm(&warm, scene, TIER_LAMPS, (PrewarmKind)kind, &result, NULL);
+                assert(result == BTBH_GPU_OK);
+            }
+            made += prewarm_view(&warm, scene, TIER_LAMPS);
+        }
+        /* (The lazy log records frames' pipelines, not a prewarm's. The day's lit and unlit frames making none is the
+           proof that the prewarm made both blocks; check_when_lit_triggers shows which file each draws.) */
+        static LazyPipelines lazy;
+        lazy_take(warm.window, &lazy);
+        assert(lazy.count == 0u);
+        printf("when lit, prewarmed %s with the bit: %u objects\n", at_night != 0u ? "at night" : "by day", made);
+        (void)fflush(stdout);
+        const BTBHGPUCreationStats before = creation_stats();
+        for (uint32_t kaiju = 0u; kaiju < 2u; ++kaiju) {
+            /* The day's lightings, in order. */
+            Scene steps[9];
+            for (uint32_t step = 0u; step < 9u; ++step) {
+                steps[step] = day[kaiju];
+            }
+            steps[1] = night[kaiju];
+            /* (Dusk: the twelve lamps' energy 0, then 0.5, then 3.) */
+            for (uint32_t step = 3u; step <= 5u; ++step) {
+                steps[step] = night[kaiju];
+                steps[step].lighting.point_light_count = 0u;
+                for (uint32_t lamp = 0u; lamp < steps[step].lighting.lamp_count; ++lamp) {
+                    steps[step].lighting.lamp_color_energy[lamp][3] = step == 3u ? 0.0f : (step == 4u ? 0.5f : 3.0f);
+                }
+            }
+            /* (A flash: one point light by day.) */
+            steps[6].lighting.point_light_count = 1u;
+            memcpy(steps[6].lighting.point_lights[0], night[kaiju].lighting.point_lights[0], 8u * sizeof(float));
+            /* (The lens's glow.) */
+            steps[7].lighting.window_glow = 1.5f;
+            for (uint32_t step = 0u; step < 9u; ++step) {
+                assert(present_scene(&warm, &steps[step], TIER_LAMPS, &report) == BTBH_GPU_OK);
+                assert(present_views_lit(&warm, &steps[step], TIER_LAMPS, &steps[step].lighting,
+                    &day[kaiju].lighting) == BTBH_GPU_OK);
+                assert(present_views(&warm, &steps[step], TIER_LAMPS) == BTBH_GPU_OK);
+                assert(render_scene(&warm, &steps[step], TIER_LAMPS, &report) == BTBH_GPU_OK);
+                assert(render_view(&warm, &steps[step], TIER_LAMPS) == BTBH_GPU_OK);
+            }
+        }
+        const uint64_t frames_made = made_since(&before);
+        lazy_take(warm.window, &lazy);
+        printf("when lit, prewarmed %s: a day of flips (presents, views, renders, a target view) made %llu objects "
+               "(the lazy log %u)\n", at_night != 0u ? "at night" : "by day", (unsigned long long)frames_made,
+            lazy.count);
+        for (uint32_t index = 0u; index < lazy.count; ++index) {
+            printf("when lit: made after the prewarms: %s\n", lazy.entries[index].name);
+        }
+        (void)fflush(stdout);
+        assert(frames_made == 0u && lazy.count == 0u);
+        close_window(&warm);
+    }
+    /* The counts, by day, on fresh windows: the window's prewarm of the sun's frame without the bit, with it, and with
+       it at "0" (the twins alone). */
+    for (uint32_t arm = 0u; arm < 3u; ++arm) {
+        SmokeWindow fresh = open_window(device, "BTBH mid tier smoke: when lit, a prewarm's count");
+        Scene day;
+        prewarm_day(&fresh, false, &day);
+        twins_always(arm == 2u);
+        const uint32_t made = prewarm(&fresh, &day, arm == 0u ? TIER_LEAN : TIER_LAMPS, PREWARM_WINDOW, &result, NULL);
+        twins_always(false);
+        assert(result == BTBH_GPU_OK);
+        static const char *const arms[3] = {"without the bit", "with the bit", "with the bit, the switch at 0"};
+        printf("when lit, a window's prewarm of the sun's frame by day %s: %u objects\n", arms[arm], made);
+        (void)fflush(stdout);
+        if (arm < 2u) {
+            counts[0][arm] = made;
+        } else {
+            counts[1][0] = made;
+            /* (0.36.0's prewarm: the twins alone; a frame without the bit then makes the plain files'.) */
+            btbh_gpu_window_set_lazy_creation_log_enabled(fresh.window, 1u);
+            static LazyPipelines lazy;
+            lazy_take(fresh.window, &lazy);
+            const BTBHGPUCreationStats before = creation_stats();
+            assert(present_scene(&fresh, &day, TIER_LEAN, &report) == BTBH_GPU_OK);
+            counts[1][1] = (uint32_t)pipelines_since(&before);
+            lazy_take(fresh.window, &lazy);
+            printf("when lit, the switch at 0: a frame without the bit after it made %u pipelines\n", counts[1][1]);
+            (void)fflush(stdout);
+            assert(counts[1][1] > 0u && lazy_named(&lazy, "_lamps") == 0u);
+        }
+        close_window(&fresh);
+    }
+    assert(counts[0][1] > counts[0][0] && counts[0][1] > counts[1][0]);
+    twins_always(true);
+}
+
 /* ------------------------------------------------------------------------------------ missing files, refusals */
 
 typedef struct FolderCopy {
@@ -2530,6 +3210,17 @@ static void check_missing(BTBHGPUDevice *device) {
     assert(render_scene(&bare, &kaiju, TIER_LEAN, &report) == BTBH_GPU_OK);
     /* (The full shaders' frames don't read the lean files.) */
     assert(render_scene(&bare, &night, TIER_FULL_BIT, &report) == BTBH_GPU_OK);
+    /* RFC 0033 phase 1a, the switch unset: phase 1b's frame with the bit lights nothing, so it draws its plain file,
+       which is there; the night with the bit still fails naming its twin, and so does the prewarm of the unlit frame
+       with the bit, which makes the twins too. */
+    twins_always(false);
+    assert(render_scene(&bare, &kaiju, TIER_LAMPS, &report) == BTBH_GPU_OK);
+    assert(render_scene(&bare, &night, TIER_LAMPS, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    assert(strstr(report.message, lamps_missing) != NULL);
+    (void)prewarm(&bare, &kaiju, TIER_LAMPS, PREWARM_WINDOW, &result, &report);
+    printf("missing, when lit: phase 1b's unlit frame with the bit draws; its prewarm: %s\n", report.message);
+    assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, targets_missing) != NULL);
+    twins_always(true);
     close_window(&bare);
     set_shader_dir(BTBH_GPU_SMOKE_SHADER_DIR);
     remove_folder(folder);
@@ -2636,11 +3327,14 @@ static BTBHGPUResult present_only(SmokeWindow *smoke, const Scene *scene, Tier t
         20u, 24u, 30u, 255u, report);
 }
 
-/* The lines of `text` that start with `prefix`: how many, how many say tier=lean, and how many tier=lean lamps=lean. */
-static void cost_lines(const char *text, const char *prefix, uint32_t *lines, uint32_t *lean, uint32_t *lamps) {
+/* The lines of `text` that start with `prefix`: how many, how many say tier=lean, how many tier=lean lamps=lean and how
+   many tier=lean lamps=idle (RFC 0033 phase 1a: the bit set, nothing lit, the plain file drawn). */
+static void cost_lines(const char *text, const char *prefix, uint32_t *lines, uint32_t *lean, uint32_t *lamps,
+    uint32_t *idle) {
     *lines = 0u;
     *lean = 0u;
     *lamps = 0u;
+    *idle = 0u;
     const size_t prefix_length = strlen(prefix);
     const char *line = text;
     while (line != NULL && *line != '\0') {
@@ -2654,21 +3348,165 @@ static void cost_lines(const char *text, const char *prefix, uint32_t *lines, ui
             *lines += 1u;
             *lean += strstr(copy, " tier=lean") != NULL ? 1u : 0u;
             *lamps += strstr(copy, " tier=lean lamps=lean") != NULL ? 1u : 0u;
+            *idle += strstr(copy, " tier=lean lamps=idle") != NULL ? 1u : 0u;
             assert(strstr(copy, "lamps=lean") == NULL || strstr(copy, " tier=lean lamps=lean") != NULL);
+            assert(strstr(copy, "lamps=idle") == NULL || strstr(copy, " tier=lean lamps=idle") != NULL);
         }
         line = end != NULL ? end + 1 : NULL;
     }
 }
 
 static void expect_lines(const char *what, const char *said, const char *prefix, uint32_t lines, uint32_t lean,
-    uint32_t lamps) {
+    uint32_t lamps, uint32_t idle) {
     uint32_t got = 0u;
     uint32_t got_lean = 0u;
     uint32_t got_lamps = 0u;
-    cost_lines(said, prefix, &got, &got_lean, &got_lamps);
-    printf("cost log, %s: %u lines, %u with tier=lean, %u with lamps=lean\n", what, got, got_lean, got_lamps);
+    uint32_t got_idle = 0u;
+    cost_lines(said, prefix, &got, &got_lean, &got_lamps, &got_idle);
+    printf("cost log, %s: %u lines, %u with tier=lean, %u with lamps=lean, %u with lamps=idle\n", what, got, got_lean,
+        got_lamps, got_idle);
     (void)fflush(stdout);
-    assert(got == lines && got_lean == lean && got_lamps == lamps);
+    assert(got == lines && got_lean == lean && got_lamps == lamps && got_idle == idle);
+}
+
+/* A present of two views without the copy (the canvas submits it), each with its own lighting. */
+static BTBHGPUResult present_views_only(SmokeWindow *smoke, const Scene *scene, Tier tier,
+    const BTBHGPUSceneLighting *first, const BTBHGPUSceneLighting *second) {
+    BTBHGPUScenePost post = scene->post;
+    post.flags |= tier_flags(tier);
+    BTBHGPUSceneView views[2];
+    two_views(scene, views);
+    views[0].lighting = first;
+    views[1].lighting = second;
+    BTBHGPUSceneViewReport view_reports[2];
+    BTBHGPUSceneReport report;
+    return btbh_gpu_window_scene_present_views(
+        smoke->window,
+        shader_paths[0], shader_paths[1], shader_paths[2], shader_paths[3],
+        shader_paths[4], shader_paths[5], shader_paths[6], shader_paths[7],
+        shader_paths[8], shader_paths[9], shader_paths[10],
+        SMOKE_SHADER_FORMAT, RENDER_WIDTH, RENDER_HEIGHT, views, 2u, &scene->lighting, &post,
+        &scene->instances[0][0], scene->count, scene->count, scene->batches, NULL, NULL, scene->count,
+        20u, 24u, 30u, 255u, view_reports, &report);
+}
+
+/* RFC 0033 phase 1a's lines (the switch unset): a lean frame with the bit says lamps=lean when it lights something the
+   twins draw, lamps=idle when it draws the plain file; each trigger alone, and what doesn't count; a present of two
+   views, one lit (lamps=lean) or neither (lamps=idle); a frozen frame (a present captured before the canvas) keeps
+   lamps=idle or lamps=lean; renders into a target, their own lines; the switch's values. */
+static void check_cost_log_when_lit(SmokeWindow *smoke, const Scene *night, const Scene *kaiju) {
+    twins_always(false);
+    BTBHGPUSceneReport report;
+    Scene dark;
+    night_scene(smoke, 0u, 0u, &dark);
+    Scene lamp;
+    night_scene(smoke, 1u, 0u, &lamp);
+    Scene lamp_off;
+    unlit_night(smoke, 1u, 0u, &lamp_off);
+    Scene point;
+    night_scene(smoke, 0u, 1u, &point);
+    Scene point_off;
+    unlit_night(smoke, 0u, 1u, &point_off);
+    Scene point_negative = point;
+    point_negative.lighting.point_lights[0][7] = -1.5f;
+    Scene point_infinite = point_off;
+    point_infinite.lighting.point_lights[0][0] = INFINITY;
+    Scene beyond;
+    unlit_night(smoke, 17u, 17u, &beyond);
+    beyond.lighting.lamp_color_energy[16][3] = 3.0f;
+    beyond.lighting.point_lights[16][7] = 2.0f;
+    Scene glow = dark;
+    glow.lighting.window_glow = 2.0f;
+    const struct {
+        const Scene *scene;
+        Tier tier;
+        uint32_t lean;
+        uint32_t lamps;
+        uint32_t idle;
+        const char *what;
+    } frames[14] = {
+        {night, TIER_LAMPS, 1u, 1u, 0u, "when lit, the night with the bit"},
+        {&dark, TIER_LAMPS, 1u, 0u, 1u, "when lit, nothing lit with the bit"},
+        {&dark, TIER_LEAN, 1u, 0u, 0u, "when lit, nothing lit without the bit"},
+        {&dark, TIER_FULL_BIT, 0u, 0u, 0u, "when lit, nothing lit, a full frame with the bit"},
+        {kaiju, TIER_LAMPS, 1u, 0u, 1u, "when lit, phase 1b's frame with the bit (nothing lit)"},
+        {&lamp, TIER_LAMPS, 1u, 1u, 0u, "when lit, one lamp"},
+        {&lamp_off, TIER_LAMPS, 1u, 0u, 1u, "when lit, one lamp of energy 0"},
+        {&point, TIER_LAMPS, 1u, 1u, 0u, "when lit, one point light"},
+        {&point_off, TIER_LAMPS, 1u, 0u, 1u, "when lit, one point light of energy 0"},
+        {&point_negative, TIER_LAMPS, 1u, 1u, 0u, "when lit, a point light of negative energy"},
+        {&point_infinite, TIER_LAMPS, 1u, 1u, 0u, "when lit, a point light at an infinite x"},
+        {&beyond, TIER_LAMPS, 1u, 0u, 1u, "when lit, a seventeenth lamp and point light lit alone"},
+        {&glow, TIER_LAMPS, 1u, 1u, 0u, "when lit, window_glow alone"},
+        {&glow, TIER_LEAN, 1u, 0u, 0u, "when lit, window_glow alone without the bit"},
+    };
+    for (uint32_t index = 0u; index < 14u; ++index) {
+        Capture capture = capture_begin();
+        assert(present_only(smoke, frames[index].scene, frames[index].tier, &report) == BTBH_GPU_OK);
+        canvas_present(smoke);
+        char *said = capture_end(&capture);
+        expect_lines(frames[index].what, said, "BTBH_GPU_COST gpu_ms", 1u, frames[index].lean, frames[index].lamps,
+            frames[index].idle);
+        SDL_free(said);
+    }
+    /* Two views, each with its own lighting: one lit, then neither. */
+    Capture capture = capture_begin();
+    assert(present_views_only(smoke, &dark, TIER_LAMPS, &dark.lighting, &lamp.lighting) == BTBH_GPU_OK);
+    canvas_present(smoke);
+    char *said = capture_end(&capture);
+    expect_lines("when lit, two views, the second lit", said, "BTBH_GPU_COST gpu_ms", 1u, 1u, 1u, 0u);
+    SDL_free(said);
+    capture = capture_begin();
+    assert(present_views_only(smoke, &lamp, TIER_LAMPS, &dark.lighting, &lamp_off.lighting) == BTBH_GPU_OK);
+    canvas_present(smoke);
+    said = capture_end(&capture);
+    expect_lines("when lit, two views, neither lit (the call's lighting lit, read by neither)", said,
+        "BTBH_GPU_COST gpu_ms", 1u, 1u, 0u, 1u);
+    SDL_free(said);
+    /* A frozen frame (the present captured with btbh_gpu_window_capture_pending_scene_texture, submitted outside the
+       canvas, then the canvas, whose line is that frame's): it keeps lamps=idle, or lamps=lean from a lit present. */
+    for (uint32_t lit = 0u; lit < 2u; ++lit) {
+        capture = capture_begin();
+        assert(present_only(smoke, lit != 0u ? &lamp : &dark, TIER_LAMPS, &report) == BTBH_GPU_OK);
+        BTBHGPUTextureReport captured_report;
+        memset(&captured_report, 0, sizeof(captured_report));
+        BTBHGPUTexture *captured = btbh_gpu_window_capture_pending_scene_texture(smoke->window, &captured_report);
+        if (captured == NULL) {
+            fprintf(stderr, "capture: %s\n", captured_report.message);
+        }
+        assert(captured != NULL);
+        canvas_present(smoke);
+        said = capture_end(&capture);
+        expect_lines(lit != 0u ? "when lit, a frozen frame from a lit present" :
+            "when lit, a frozen frame from a present with nothing lit", said, "BTBH_GPU_COST gpu_ms", 1u, 1u, lit,
+            1u - lit);
+        SDL_free(said);
+        btbh_gpu_texture_destroy(captured);
+    }
+    /* Renders into a target: their own lines. */
+    capture = capture_begin();
+    assert(render_scene(smoke, night, TIER_LAMPS, &report) == BTBH_GPU_OK);
+    assert(render_scene(smoke, &dark, TIER_LAMPS, &report) == BTBH_GPU_OK);
+    assert(render_scene(smoke, &dark, TIER_LEAN, &report) == BTBH_GPU_OK);
+    said = capture_end(&capture);
+    expect_lines("when lit, renders into a target (lit, nothing lit, nothing lit without the bit)", said,
+        "BTBH_GPU_COST_TARGET", 3u, 3u, 1u, 1u);
+    SDL_free(said);
+    /* The switch's values on a frame that lights nothing. */
+    static const char *const values[5] = {"0", "0\r\n", "1", "yes", NULL};
+    static const char *const shown[5] = {"\"0\"", "\"0\" with CR LF", "\"1\"", "\"yes\"", "unset"};
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        set_env("BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT", values[index]);
+        capture = capture_begin();
+        assert(present_only(smoke, &dark, TIER_LAMPS, &report) == BTBH_GPU_OK);
+        canvas_present(smoke);
+        said = capture_end(&capture);
+        char what[96];
+        (void)snprintf(what, sizeof(what), "nothing lit, BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT %s", shown[index]);
+        expect_lines(what, said, "BTBH_GPU_COST gpu_ms", 1u, 1u, index < 2u ? 1u : 0u, index < 2u ? 0u : 1u);
+        SDL_free(said);
+    }
+    twins_always(true);
 }
 
 static int check_cost_log(BTBHGPUDevice *device) {
@@ -2697,14 +3535,15 @@ static int check_cost_log(BTBHGPUDevice *device) {
         assert(present_only(&smoke, frames[index].scene, frames[index].tier, &report) == BTBH_GPU_OK);
         canvas_present(&smoke);
         char *said = capture_end(&capture);
-        expect_lines(frames[index].what, said, "BTBH_GPU_COST gpu_ms", 1u, frames[index].lean, frames[index].lamps);
+        expect_lines(frames[index].what, said, "BTBH_GPU_COST gpu_ms", 1u, frames[index].lean, frames[index].lamps,
+            0u);
         SDL_free(said);
     }
     /* A canvas-only frame after them: none. */
     Capture capture = capture_begin();
     canvas_present(&smoke);
     char *said = capture_end(&capture);
-    expect_lines("a canvas-only frame", said, "BTBH_GPU_COST gpu_ms", 1u, 0u, 0u);
+    expect_lines("a canvas-only frame", said, "BTBH_GPU_COST gpu_ms", 1u, 0u, 0u, 0u);
     SDL_free(said);
     /* Renders into a target: their own lines. */
     capture = capture_begin();
@@ -2712,8 +3551,11 @@ static int check_cost_log(BTBHGPUDevice *device) {
     assert(render_scene(&smoke, &night, TIER_LEAN, &report) == BTBH_GPU_OK);
     assert(render_scene(&smoke, &night, TIER_FULL_BIT, &report) == BTBH_GPU_OK);
     said = capture_end(&capture);
-    expect_lines("renders into a target (with the bit, without, full)", said, "BTBH_GPU_COST_TARGET", 3u, 2u, 1u);
+    expect_lines("renders into a target (with the bit, without, full)", said, "BTBH_GPU_COST_TARGET", 3u, 2u, 1u, 0u);
     SDL_free(said);
+    /* (Those with BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0, main's: the twins whatever the lighting, as 0.36.0 drew them;
+       phase 1a's with it unset.) */
+    check_cost_log_when_lit(&smoke, &night, &kaiju);
     close_window(&smoke);
     return 0;
 }
@@ -2747,13 +3589,18 @@ int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     /* (The debug switches only where the checks set them.) */
-    static const char *const switches[6] = {
+    static const char *const switches[7] = {
         "BTBH_GPU_SCENE_LEAN", "BTBH_GPU_SCENE_LEAN_LAMPS", "BTBH_GPU_SCENE_LEAN_SPOT_TARGETS",
         "BTBH_GPU_SCENE_HEIGHT_FADE", "BTBH_GPU_SCENE_SHADOW_PCF", "BTBH_GPU_SCENE_READ_TARGETS",
+        "BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT",
     };
-    for (int index = 0; index < 6; ++index) {
+    for (int index = 0; index < 7; ++index) {
         (void)SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), switches[index]);
     }
+    /* (RFC 0033 phase 1a: the 0.36.0 checks run with BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0, so that a frame with the bit
+       draws the twins whatever its lighting, as they were written: their daylight frames test the twins' target sets,
+       files and lines. Phase 1a's checks unset it, and set it back when they end.) */
+    twins_always(true);
     const bool verify_requested = smoke_runs_verify_requested();
     const char *cost_log = SDL_getenv("BTBH_MID_TIER_SMOKE_COST_LOG");
     const bool cost_log_mode = cost_log != NULL && cost_log[0] == '1';
@@ -2790,6 +3637,9 @@ int main(void) {
     check_fade_twins(device);
     check_stale_shaders(device);
     check_missing(device);
+    /* RFC 0033 phase 1a: the plain file against its twin where nothing is lit; the prewarms. */
+    check_when_lit_identity(device);
+    check_when_lit_prewarms(device);
 
     SmokeWindow smoke = open_window(device, "BTBH mid tier smoke");
     /* (The caps first here: their line is said once a process.) */
@@ -2800,6 +3650,8 @@ int main(void) {
     check_switch(&smoke);
     check_refusals(&smoke);
     check_runs(&smoke);
+    check_when_lit_triggers(&smoke);
+    check_when_lit_views(&smoke);
     smoke_check_runs_verify(smoke.window, "btbh_gpu_scene_mid_tier_smoke", verify_requested);
     close_window(&smoke);
 

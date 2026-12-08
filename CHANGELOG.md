@@ -6,6 +6,180 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.38.0: the lean lamp twins only on a lit frame (RFC 0033, phase 1a)
+
+On `feature/0.38.0-lean-lamps-when-lit` (from `release/0.37.0` at `bbd54be28`), asked for by Be The Bullet Hell v2
+through the coordinator: on its phone (Xiaomi 12X, Adreno 650) 0.36.0's lamp twins cost 5.0 ms (Medium) and 6.5 ms
+(High) by day, when nothing is lit and the picture is the plain file's, and 17.4 ms at a wet night with 12 lamps (RFC
+0032's R2-R3), so v2 keeps the lamps off on every phone line. Qualcomm's compiler puts the twin at 22 full registers
+against `_lean`'s 20, 4 waves against 6, whether a lamp is lit or not. Phase 1a takes that cost away where nothing is
+lit: the bit allows the twins and the frame's lighting picks them. A frame that lights nothing they draw draws the
+plain lean file, whose picture is the same, and a prewarm with the bit makes both, so no flip compiles. This revises
+RFC 0032's decision 2 ("the bit picks the twins, not the lamp count"). One `HAS_` macro, one debug switch, one cost-log
+word; no shader changes (164, byte for byte). On this PC every frame is 0.37.0's to the byte, with the bit and without
+(Identity). Design, Qualcomm's numbers (Q1: what holds the 22nd register) and the later phases (the twins at `_lean`'s
+waves, cheaper light bodies): [RFC 0033](docs/rfc/0033-lean-lamp-cost.md).
+
+#### Added
+
+- **`BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT`** (1).
+- **The debug switch `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT`** (read with SDL_getenv by each present, render into a target
+  and prewarm, as the other switches are; trailing spaces, tabs, CRs and LFs ignored): `0` draws the twins on every
+  frame with the bit, as 0.36.0 did, and a prewarm with the bit then makes the twins alone; `1`, unset or another
+  value: the lighting picks.
+- **The cost log's ` lamps=idle`:** a lean frame with the bit drawn with the plain files (nothing lit) ends its line
+  ` tier=lean lamps=idle`, a window frame's and a render into a target's (`BTBH_GPU_COST_TARGET`) alike; a frame drawn
+  with the twins says ` lamps=lean` as before. A frozen frame (the present captured before the canvas) keeps its word.
+
+#### Changed
+
+- **`BTBH_GPU_SCENE_POST_LEAN_LAMPS` allows the twins; the frame's lighting picks them.** A lean frame with the bit (or
+  with `BTBH_GPU_SCENE_LEAN_LAMPS=1`) draws its lit batches with the `_lamps` twins when a lighting it draws with
+  lights something they draw:
+  - a lamp among the first `BTBH_GPU_SCENE_LEAN_MAX_LAMPS` (16) with an energy above 0 (the lighting already refuses a
+    negative or non-finite one);
+  - a point light among the first `BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS` (16) with an energy other than 0, or with any
+    of its eight values not finite (point lights aren't validated, and the twins draw a negative energy as darkening);
+  - or `window_glow` above 0 (the lamp lens's glow, pattern 6), whether or not a lens batch is drawn.
+
+  The lightings are each view's own in a present of views (a view without one: the call's), else the call's; one lit
+  view draws every view with the twins. Any other frame draws the plain lean files: a lamp or an all-finite point light
+  of energy 0, or one beyond the first 16, adds exactly 0 in the twins, so the pixels are the same (Identity). A frame
+  without the lean tier or without the bit is unchanged.
+- **A prewarm with the bit makes both blocks** of the lean model pipelines, the twins' and the plain files', for its
+  set and targets, whatever its own lighting, so the frames after it make none, lit or not (RFC 0030 phase 1b's
+  pattern). The price is the plain block: the window's prewarm of the mid tier smoke's sun frame makes 74 objects with
+  the bit, 66 without it and 66 with the bit and the switch at `0` (the twins alone, as 0.36.0). A prewarm with the bit
+  still fails naming a missing twin. A frame with the bit and nothing lit now draws when its twin is missing (its plain
+  file is there); a lit one fails naming the twin, as before.
+- **The header:** the bit's comment ("The bit picks the twins, not the lamp count" becomes "The bit allows the twins;
+  the frame's lighting picks them", with the rule, the views, the prewarm and the switch) and the cost log's
+  (` lamps=idle`). `btbh_gpu_frame_bench`'s +lamps lines say ` lamps=idle` on a frame that lights nothing.
+
+#### Identity
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti, driver 621.14):
+- **Shaders:** none changed. Against the base build of `bbd54be28`, all 495 outputs byte for byte (164 SPIR-V, 164
+  MSL, 164 reflection JSON, 3 raw).
+- **The plain file against the twin on a frame that lights nothing** (what phase 1a rests on; two files can differ
+  when a compiler fuses a product differently in one, as 0.36.0's 13 pixels of gate A did). The mid tier smoke draws
+  each frame with the bit and nothing lit three ways: without the bit, with it (the plain file), and with it at `0`
+  (the twin):
+  - 63 8-bit frames: the target sets' daylight scenes (the sun's shadow, the kaiju's share, no shadow; no AO, the
+    contact HBAO, its debug view, the HBAO's mode 1, the SSAO, the reflections, the contact HBAO with them), each as a
+    render into a target, a present and a present of two views: **0 frames apart, 0 texels.**
+  - 64 frames of gate A's SH reflection scene (the scene colour of 1280 x 720 presents, RGBA16F before the tone map;
+    four lights, four AO kinds, four views): **0 frames apart, 0 units in the last place, no pair drawn again.**
+  - With the bit, each the same bytes as without it (the same pipelines).
+- **A lit frame is 0.36.0's:** each trigger's frame (a lamp, a point light, a negative one, one at an infinite x, the
+  sixteenth lamp and point light, the lens's glow, the night in each lean set, two views with one lit) is the frame
+  with the switch at `0` to the byte.
+- **Pictures against `bbd54be28`** (the base build's identity captures against this branch's), the switch unset and at
+  `0`: the scene smokes in four modes (plain, shared, no runs, verify: 421 pictures each) and the views in two (421
+  each), and the lean (62), lean look (124), height fade (174), TAAU (20), FX card (87), cover (25), prepass (11),
+  half-resolution SSR (28), PCF (48), soft fade (84), distortion (20) and mid tier (17 pictures and 384 half-float
+  dumps) smokes: **0 differ** in either arm, but for frames that differ from run to run in the base build as well:
+  - the half-resolution SSR smoke's two FSR 3 pictures (0.36.0's Known);
+  - in one of the three runs, two of the mid tier smoke's half-float dumps: the five-target frames of the contact set
+    under the kaiju's ambient share (0.36.0's Known case), views 2 and 3, 12 and 10 texels a unit in the last place
+    apart. The base build's own runs here took either outcome (the smoke's count of known texels 78 or 56), and a
+    second base run matched this branch's 401 dumps to the byte.
+
+#### Checks
+
+On this PC (Windows 10, Vulkan, RTX 3070 Ti):
+- **`check.ps1` 95/95**, **164 shaders** with SPIR-V and MSL, the public headers C11 and C++17 with `/W4 /WX`.
+- **`btbh_gpu_scene_mid_tier_smoke`** (plain, runs verify, cost log; 0.36.0's checks now run with the switch at `0`):
+  - which file each frame drew (a target view's runtime released first, the lazy creation log naming what its render
+    makes): nothing lit, a lamp of energy 0, an all-finite point light of energy 0, a seventeenth lamp and point light
+    lit beyond sixteen of energy 0, a lens batch at `window_glow` 0, `BTBH_GPU_SCENE_LEAN_LAMPS=0`: the plain file; a
+    lamp, a point light, a negative one, one of energy 0 at an infinite x, the sixteenth lamp or point light,
+    `window_glow` alone, the night in `_lean_lamps`, `_lean_spot_lamps` and `_lean_spot_targets_lamps`: the twin; the
+    switch at `0` (also with a CR LF, or a space and a tab) the twin, at `1`, `yes` or unset the plain file;
+  - the lights against the plain file where they show (a lamp's pool 1,746 texels, a point light 1,963, a negative one
+    1,980, the lens's glow 420); two views, one lit, 3,761 texels from neither lit, which is the plain file's frame;
+  - the prewarms with the bit (window, views, render into a target, target view; the sun's and the kaiju's frames), by
+    day and at night: 266 objects, then a day of flips (unlit, lit, unlit, dusk with the lamps from energy 0 to 3, a
+    flash, the lens's glow, unlit) through presents, presents of two views, renders and a target view made 0 objects,
+    the lazy log 0; the counts above; at `0` a later frame without the bit made the plain block (8 pipelines);
+  - missing twins: an unlit frame with the bit draws, a lit one and the prewarm of an unlit one fail naming the twin;
+  - the cost log: 14 frames through the lit test's cases, two views (one lit: `lamps=lean`; neither: `lamps=idle`),
+    frozen frames, renders into a target, the switch's values.
+- **Not run here:** the Swift layer (one constant test added) and `swift test`.
+
+#### Decisions (the renderer's, recorded in the RFC)
+
+- The renderer picks, not the host: the test stays in step with what the twins draw (the caps, the energies, the
+  lens's glow, every view), and one prewarm covers both blocks. v2 could set the bit per frame and prewarm both posts;
+  it takes the renderer's bit instead and builds no copy (RFC question 9).
+- Per frame, not per batch: a frame draws one block, so no batch binds more pipelines than in 0.36.0. A batch beyond
+  every light's reach drawing the plain file is RFC 0033's option 3b, after phase 2's numbers.
+- The rule is exact light by light: only what adds exactly 0 in the twins leaves a frame unlit. A point light with a
+  value that isn't finite counts as lit, so its frame keeps 0.36.0's pixels.
+- The switch at `0` restores 0.36.0, prewarm included.
+
+#### ADOPT (Be The Bullet Hell v2)
+
+v2's main (`ac3bc824f`) pins renderer 0.34.0 and keeps the lamps off on every phone line; it has no `lean_lamps` yet.
+0.38.0 changes nothing for it while the lamps stay off. What it gains by turning them on, against 0.36.0:
+- **By day with nothing lit:** R3's 5.0 ms (Medium) and 6.5 ms (High) go; those frames draw the plain file (R8
+  confirms it). A quiet day frame has no point light (v2's answer to RFC 0033's question 5).
+- **A frame with a day flash** (the VFX flashes at half energy) draws the twins and pays as in 0.36.0 for its few
+  frames: the fixed cost plus about 0.7 ms a point light for the first 8 (R4). R11 measures the share of a combat day.
+  If it matters, `OFF_FLASHES` on the phone lines drops the day flashes.
+- **At night,** as in 0.36.0: +17.4 ms at a wet night with 12 lamps on Medium (R2). RFC 0033's phases 2 and 3 aim there.
+- **The prewarm** makes both blocks: the plain one on top of the twins' (0.08-0.15 s a pipeline cold on the phone, RFC
+  0022 Round 6; R10 counts them and times it).
+
+Steps:
+1. **0.35.0's, 0.36.0's and 0.37.0's ADOPT first.** 0.38.0 has nothing more to build: its 164 shaders are 0.36.0's,
+   so `renderer.stamp` only names the new commit.
+2. **The bindings:** the allowlists' patterns bring `BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT`, as they bring
+   `BTBH_GPU_SCENE_HAS_LEAN_LAMPS`. A const on it (as `pub const LEAN_DETAIL_BAKE` is on its macro,
+   `v2-platform/src/gpu.rs` 864-865) stops a build against 0.36.0 or 0.37.0, which draw the twins on every frame with
+   the bit.
+3. **The bit** (0.36.0's ADOPT steps 3-4, at `ac3bc824f`): `lean_lamps: bool` in `PostRig` after `pub lean_fx: bool`
+   (`v2-platform/src/light.rs` 517), `lean_lamps: false` in its `Default` (567), its bit in `post()` after `lean_fx`'s
+   (638); set in `v2-game/src/game/scene.rs` after `self.post_rig.lean_fx = self.post_rig.lean;` (1494) from a lamps
+   field of `PhonePreset` (`graphics.rs` 472-484, `PHONE_PRESETS` 533-537), and in `vpreview.rs`' phone `PostRig`
+   (2523) if its frames must match the game's. **Set it all day** on the lines that want lamps: the renderer now picks
+   per frame, so a dusk-only bit buys nothing and costs a second prewarm.
+4. **The prewarm:** nothing new to call. The prewarm with the frame's post makes both blocks;
+   `BTBH_GPU_LOG_LAZY_CREATION=1` names any pipeline a frame makes after it (none expected at dusk, a flash or the
+   lens's glow).
+5. **A/B on the phone:** `BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0` (0.36.0's twins on every frame with the bit: R3 again),
+   `BTBH_GPU_SCENE_LEAN_LAMPS=1`/`0` (the twins allowed or not over the bit). `v2/docs/switches.md` can list it.
+6. **The cost log:** a lean frame with the bit and nothing lit ends ` tier=lean lamps=idle`; counting ` lamps=lean`
+   counts the twins' frames.
+7. **Measure** (RFC 0033's R8-R11): by day with nothing lit, the bit on against off, High and Medium (within 0.3 ms; a
+   third arm at `=0` reproduces R3); R2's night arms (within 0.5 ms of R2); a dusk and a day with flashes (0 pipelines
+   after the prewarm, the largest frame at a flip; the prewarm's count and time against 0.36.0's); an ordinary combat
+   day (the share of ` lamps=lean` lines and the mean frame against the bit off).
+
+#### Known
+
+- **The step at a flip:** a frame that turns lit (a flash by day, the first lamp at dusk) draws the twins and pays
+  their fixed cost at once (5-6.5 ms on the phone, R3) plus its light's. RFC 0033's phase 2 aims to make the step small.
+- **Per frame, by the lighting:** `window_glow` above 0 draws the twins with no lens batch in view, and a point light
+  out of view still counts (the twins' loop runs for it).
+- **Exact on this PC's compiler:** Adreno's compiler may fuse a sum differently in the plain file and the twin. v2's
+  R3 found the day picture identical on the phone; R8 can compare again.
+- **A frame drawn again isn't always the same bytes on this PC** (0.36.0's Known): here the five-target frames of
+  the contact set under the kaiju's ambient share (0.36.0's Known case for phase 2) took one of two outcomes from run
+  to run, in the base build too: 12 and 10 texels a unit in the last place apart in two views (the smoke's count of
+  known texels 78 or 56; the smoke draws the known frames once, with no second try).
+- **Run only on Windows (Vulkan, RTX 3070 Ti).**
+
+#### For the Mac (only it can check)
+
+- **On the Xiaomi:** RFC 0033's R8 (the day's cost gone, no ` lamps=lean` on those frames), R10 (0 pipelines after the
+  prewarm through a dusk and a day with flashes; the prewarm's count and wall time; the step at a flip) and R11 (how
+  much of an ordinary combat day draws the twins). Only the phone shows these: this PC's GPU isn't a tiler, and the
+  twins cost it about 0.015 ms of main (0.36.0's bench).
+- **On Metal:** the mid tier smoke's new checks (`check.sh`); there two lean files that draw the same light may differ
+  by 1 level (its fast math), so the plain-against-twin count is reported, not asserted. The Swift layer's constant
+  test.
+
 ### 0.37.0: a model prepared on any thread, made on the device thread (RFC 0025, phase 1)
 
 On `feature/0.37.0-model-prepare` (from the 0.35.0 candidate `a12d287d7`), asked for by Be The Bullet Hell v2 through

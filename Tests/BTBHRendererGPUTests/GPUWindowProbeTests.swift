@@ -68,7 +68,7 @@ final class GPUWindowProbeTests: XCTestCase {
     }
 
     /// RFC 0032 (0.36.0): the phone mid tier's constants as Swift imports them (the Swift layer has no lean API): the
-    /// lamps' post bit, the last of BTBHGPUScenePost.flags' byte, its caps, and the two macros.
+    /// lamps' post bit, the last of BTBHGPUScenePost.flags' byte, its caps, and the macros (0.38.0's too).
     func testLeanMidTierConstantsAsImported() {
         XCTAssertEqual(Int(BTBH_GPU_SCENE_POST_LEAN_LAMPS), 128)
         XCTAssertEqual(UInt8(truncatingIfNeeded: BTBH_GPU_SCENE_POST_LEAN_LAMPS), 0x80)
@@ -80,6 +80,8 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertLessThanOrEqual(Int(BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS), Int(BTBH_GPU_SCENE_POINT_LIGHTS))
         XCTAssertEqual(BTBH_GPU_SCENE_HAS_LEAN_LAMPS, 1)
         XCTAssertEqual(BTBH_GPU_SCENE_HAS_LEAN_SPOT_TARGETS, 1)
+        // RFC 0033 phase 1a (0.38.0): the twins only on a lit frame.
+        XCTAssertEqual(BTBH_GPU_SCENE_HAS_LEAN_LAMPS_WHEN_LIT, 1)
     }
 
     /// RFC 0028 phase 2 (0.35.0): a window takes either pattern; a value other than 0 and 1, a NULL window and a shut

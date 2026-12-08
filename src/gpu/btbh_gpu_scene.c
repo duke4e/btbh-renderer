@@ -1880,9 +1880,22 @@ static bool btbh_gpu_cost_fx_lean_frame;
 static bool btbh_gpu_cost_fx_lean_target;
 /* RFC 0032 (0.36.0): the window's frame (or a render into a target) drew the lean files' _lamps twins
    (BTBH_GPU_SCENE_POST_LEAN_LAMPS): its line says lamps=lean right after tier=lean, set, kept and cleared as tier=lean
-   is. */
-static bool btbh_gpu_cost_lamps_lean_frame;
-static bool btbh_gpu_cost_lamps_lean_target;
+   is. RFC 0033 phase 1a (0.38.0): a lean frame the bit allowed the twins that lit nothing they draw, drawn with its
+   plain file, says lamps=idle there instead. A BTBHGPUCostLamps. */
+typedef enum BTBHGPUCostLamps {
+    BTBH_GPU_COST_LAMPS_NONE = 0,
+    BTBH_GPU_COST_LAMPS_LEAN = 1,
+    BTBH_GPU_COST_LAMPS_IDLE = 2
+} BTBHGPUCostLamps;
+static uint8_t btbh_gpu_cost_lamps_frame;
+static uint8_t btbh_gpu_cost_lamps_target;
+
+/* The line's lamps field for a BTBHGPUCostLamps. */
+static const char *btbh_gpu_cost_lamps_field(uint8_t lamps) {
+    return lamps == (uint8_t)BTBH_GPU_COST_LAMPS_LEAN
+        ? " lamps=lean"
+        : (lamps == (uint8_t)BTBH_GPU_COST_LAMPS_IDLE ? " lamps=idle" : "");
+}
 
 void btbh_gpu_cost_abandon_frame(void) {
     btbh_gpu_cost_split_device = NULL;
@@ -1890,7 +1903,7 @@ void btbh_gpu_cost_abandon_frame(void) {
     btbh_gpu_cost_current_step = BTBH_GPU_COST_STEP_NONE;
     btbh_gpu_cost_lean_frame = false;
     btbh_gpu_cost_fx_lean_frame = false;
-    btbh_gpu_cost_lamps_lean_frame = false;
+    btbh_gpu_cost_lamps_frame = (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
 }
 
 void btbh_gpu_cost_begin_frame(SDL_GPUDevice *device) {
@@ -2017,13 +2030,14 @@ static void btbh_gpu_cost_note_lean_tier(bool window_frame, bool lean) {
     }
 }
 
-/* RFC 0032: notes the lean files' _lamps twins for the window frame's line (btbh_gpu_cost_lamps_lean_frame) or the
-   render into a target's (btbh_gpu_cost_lamps_lean_target). */
-static void btbh_gpu_cost_note_lean_lamps(bool window_frame, bool lamps) {
+/* RFC 0032: notes the lean files' _lamps twins (RFC 0033: or their plain files drawn in their place, `lamps` a
+   BTBHGPUCostLamps) for the window frame's line (btbh_gpu_cost_lamps_frame) or the render into a target's
+   (btbh_gpu_cost_lamps_target). */
+static void btbh_gpu_cost_note_lean_lamps(bool window_frame, uint8_t lamps) {
     if (window_frame) {
-        btbh_gpu_cost_lamps_lean_frame = lamps;
+        btbh_gpu_cost_lamps_frame = lamps;
     } else {
-        btbh_gpu_cost_lamps_lean_target = lamps;
+        btbh_gpu_cost_lamps_target = lamps;
     }
 }
 
@@ -2118,7 +2132,7 @@ static void btbh_gpu_cost_emit_passes(double canvas_milliseconds) {
         steps,
         prepass,
         btbh_gpu_cost_lean_frame ? " tier=lean" : "",
-        btbh_gpu_cost_lamps_lean_frame ? " lamps=lean" : "",
+        btbh_gpu_cost_lamps_field(btbh_gpu_cost_lamps_frame),
         btbh_gpu_cost_fx_lean_frame ? " fx=lean" : "",
         fade
     );
@@ -2143,7 +2157,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         btbh_gpu_cost_rc_emitters = 0u;
         btbh_gpu_cost_lean_frame = false;
         btbh_gpu_cost_fx_lean_frame = false;
-        btbh_gpu_cost_lamps_lean_frame = false;
+        btbh_gpu_cost_lamps_frame = (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
         return;
     }
     /* A split frame's last piece is the canvas's; its gpu_ms is the sum of the pieces. */
@@ -2199,7 +2213,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
         btbh_gpu_cost_rc_emitters,
         prepass,
         btbh_gpu_cost_lean_frame ? " tier=lean" : "",
-        btbh_gpu_cost_lamps_lean_frame ? " lamps=lean" : "",
+        btbh_gpu_cost_lamps_field(btbh_gpu_cost_lamps_frame),
         btbh_gpu_cost_fx_lean_frame ? " fx=lean" : "",
         fade
     );
@@ -2210,7 +2224,7 @@ void btbh_gpu_cost_emit_frame(double gpu_milliseconds) {
     btbh_gpu_cost_rc_emitters = 0u;
     btbh_gpu_cost_lean_frame = false;
     btbh_gpu_cost_fx_lean_frame = false;
-    btbh_gpu_cost_lamps_lean_frame = false;
+    btbh_gpu_cost_lamps_frame = (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
 }
 
 /* The triangles a pass has drawn since the last frame's line, the city's and the rest. */
@@ -2265,13 +2279,13 @@ static bool btbh_gpu_cost_submit_target(
         (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_MAIN) - main_triangles),
         (unsigned long long)(btbh_gpu_cost_pass_triangles(BTBH_GPU_COST_PASS_SHADOW) - shadow_triangles),
         btbh_gpu_cost_lean_target ? " tier=lean" : "",
-        btbh_gpu_cost_lamps_lean_target ? " lamps=lean" : "",
+        btbh_gpu_cost_lamps_field(btbh_gpu_cost_lamps_target),
         btbh_gpu_cost_fx_lean_target ? " fx=lean" : ""
     );
     (void)fflush(stdout);
     btbh_gpu_cost_lean_target = false;
     btbh_gpu_cost_fx_lean_target = false;
-    btbh_gpu_cost_lamps_lean_target = false;
+    btbh_gpu_cost_lamps_target = (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
     return true;
 }
 
@@ -12296,6 +12310,13 @@ typedef struct BTBHGPUSceneFrameSetup {
        BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS after the debug switch BTBH_GPU_SCENE_LEAN (btbh_gpu_scene_lean_tier; read
        once a present or prewarm). */
     uint8_t lean_set;
+    /* RFC 0033 phase 1a (since 0.38.0): a lean frame the bit allows the _lamps twins (BTBH_GPU_SCENE_POST_LEAN_LAMPS
+       after BTBH_GPU_SCENE_LEAN_LAMPS) whose lighting lights nothing they draw (btbh_gpu_scene_lean_lamps_lit) draws
+       its plain file: lean_lamps_idle (the cost log's lamps=idle). lean_lamps_both: the bit allows them and the
+       lighting picks the file (BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT isn't 0), so a prewarm makes the other block too
+       (btbh_gpu_scene_prewarm_batches). Read once a present, render into a target or prewarm. */
+    bool lean_lamps_idle;
+    bool lean_lamps_both;
     /* RFC 0026 (0.28.0): the frame's FX cards take the lean files (BTBH_GPU_SCENE_POST_LEAN_FX_CARDS after the debug
        switch BTBH_GPU_SCENE_LEAN_FX, btbh_gpu_scene_lean_fx; read once a present or prewarm); and whether it draws one
        so (the cost log's fx=lean). */
@@ -13944,6 +13965,16 @@ static bool btbh_gpu_scene_lean_lamps(bool flag) {
     return recognised == 1 ? true : (recognised == 2 ? false : flag);
 }
 
+/* RFC 0033 phase 1a (since 0.38.0): whether the frame's lighting picks between a lean file and its _lamps twin when the
+   bit allows the twins (true: btbh_gpu_scene_lean_lamps_lit), or every frame the bit allows them draws the twins, as
+   0.36.0 did (false: the debug switch BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0, read as above, for A/B; "1", unset or
+   another value: true). */
+static bool btbh_gpu_scene_lean_lamps_when_lit(void) {
+    const char *value = NULL;
+    size_t length = 0u;
+    return btbh_gpu_scene_debug_switch("BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT", &value, &length) != 2;
+}
+
 /* RFC 0032 (0.36.0, phase 1b): whether a lean frame with the sun's shadow off and the spot's on into more colour
    targets than one draws with production_model_lean_spot_targets.frag (true), or as before 0.36.0 with
    production_model_lean_unshadowed.frag, without the spot's shadow, saying so once a process (false: the debug switch
@@ -14234,6 +14265,74 @@ static bool btbh_gpu_scene_lean_spot_share(
     return false;
 }
 
+/* RFC 0033 phase 1a: whether one lighting's lamps or point lights light something the _lamps twins draw: a lamp among
+   the first BTBH_GPU_SCENE_LEAN_MAX_LAMPS with an energy above 0 (the lighting refuses a negative or non-finite one),
+   or a point light among the first BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS with an energy other than 0 or any value that
+   isn't finite (point lights aren't validated: the twins draw a negative energy as darkening, and a value that isn't
+   finite as what it makes). A lamp of energy 0 and an all-finite point light of energy 0 add exactly 0 in the twins. */
+static bool btbh_gpu_scene_lighting_lights_lamps(const BTBHGPUSceneLighting *lighting) {
+    const uint32_t lamps = SDL_min(lighting->lamp_count, (uint32_t)BTBH_GPU_SCENE_LEAN_MAX_LAMPS);
+    for (uint32_t lamp = 0u; lamp < lamps; ++lamp) {
+        if (lighting->lamp_color_energy[lamp][3] > 0.0f) {
+            return true;
+        }
+    }
+    const uint32_t points = SDL_min(
+        SDL_min(lighting->point_light_count, (uint32_t)BTBH_GPU_SCENE_POINT_LIGHTS),
+        (uint32_t)BTBH_GPU_SCENE_LEAN_MAX_POINT_LIGHTS
+    );
+    for (uint32_t light = 0u; light < points; ++light) {
+        const float *values = lighting->point_lights[light];
+        if (values[7] != 0.0f) {
+            return true;
+        }
+        for (uint32_t component = 0u; component < 8u; ++component) {
+            if (!isfinite(values[component])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* RFC 0033 phase 1a (since 0.38.0): whether a frame lights something the lean files' _lamps twins draw, so that a frame
+   the bit allows them draws them (else its plain file, whose picture is the same): the call's window_glow above 0 (the
+   lamp lens's glow; the views' own aren't read), or the lamps and point lights of a lighting its views draw with (each
+   view's own, or the call's for a view without one; the call's when there are no views, as
+   btbh_gpu_scene_lean_spot_share reads them). */
+static bool btbh_gpu_scene_lean_lamps_lit(
+    const BTBHGPUSceneLighting *lighting,
+    const BTBHGPUSceneView *views,
+    uint32_t view_count
+) {
+    if (lighting->window_glow > 0.0f) {
+        return true;
+    }
+    if (views == NULL || view_count == 0u) {
+        return btbh_gpu_scene_lighting_lights_lamps(lighting);
+    }
+    for (uint32_t index = 0u; index < view_count; ++index) {
+        const BTBHGPUSceneLighting *view_lighting = views[index].lighting != NULL ? views[index].lighting : lighting;
+        if (btbh_gpu_scene_lighting_lights_lamps(view_lighting)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The cost log's lamps field for a prepared frame (a BTBHGPUCostLamps): lamps=lean when its lit batches draw the _lamps
+   twins (RFC 0032), lamps=idle when the bit allowed them and the frame drew its plain file (RFC 0033 phase 1a), else
+   none. */
+static uint8_t btbh_gpu_scene_cost_lamps(const BTBHGPUSceneFrameSetup *setup) {
+    if (setup->lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_OFF) {
+        return (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
+    }
+    if ((setup->lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u) {
+        return (uint8_t)BTBH_GPU_COST_LAMPS_LEAN;
+    }
+    return setup->lean_lamps_idle ? (uint8_t)BTBH_GPU_COST_LAMPS_IDLE : (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
+}
+
 /* ---- The phone TAAU (since 0.27.0, BTBH_GPU_SCENE_UPSCALE_TAAU_PHONE) ---- */
 
 /* The resolve's files by BTBHGPUTAAUResolve (beside the post fragment shader), and the silhouette pass's fragment
@@ -14420,6 +14519,9 @@ static bool btbh_gpu_scene_prepare_frame(
     /* (RFC 0022: the spot occluder's share can act in a lighting the frame's views draw with:
        btbh_gpu_scene_lean_spot_share.) */
     bool spot_share,
+    /* (RFC 0033 phase 1a: the frame lights something the lean files' _lamps twins draw:
+       btbh_gpu_scene_lean_lamps_lit.) */
+    bool lamps_lit,
     BTBHGPUSceneFrameSetup *setup,
     BTBHGPUSceneReport *report
 ) {
@@ -14882,9 +14984,18 @@ static bool btbh_gpu_scene_prepare_frame(
                 targets
             );
         }
-        /* RFC 0032 (0.36.0): BTBH_GPU_SCENE_POST_LEAN_LAMPS (after BTBH_GPU_SCENE_LEAN_LAMPS): the file's _lamps twin. */
+        /* RFC 0032 (0.36.0): BTBH_GPU_SCENE_POST_LEAN_LAMPS (after BTBH_GPU_SCENE_LEAN_LAMPS): the file's _lamps twin.
+           RFC 0033 phase 1a (0.38.0): the bit allows the twin and the lighting picks it (`lamps_lit`); a frame that
+           lights nothing they draw draws the plain file, whose picture is the same.
+           BTBH_GPU_SCENE_LEAN_LAMPS_WHEN_LIT=0 draws the twin on every frame with the bit, as 0.36.0 did. */
         if (btbh_gpu_scene_lean_lamps((post->flags & BTBH_GPU_SCENE_POST_LEAN_LAMPS) != 0u)) {
-            setup->lean_set = (uint8_t)(setup->lean_set | BTBH_GPU_SCENE_LEAN_LAMPS);
+            const bool when_lit = btbh_gpu_scene_lean_lamps_when_lit();
+            if (lamps_lit || !when_lit) {
+                setup->lean_set = (uint8_t)(setup->lean_set | BTBH_GPU_SCENE_LEAN_LAMPS);
+            } else {
+                setup->lean_lamps_idle = true;
+            }
+            setup->lean_lamps_both = when_lit;
         }
         setup->refraction_active = false;
     }
@@ -19564,6 +19675,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             batch_count,
             false,
             btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
+            btbh_gpu_scene_lean_lamps_lit(lighting, views, view_count),
             &setup,
             report
         );
@@ -19575,8 +19687,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        the frame is committed, below.) */
     if (output_width != 0u) {
         btbh_gpu_cost_note_lean_tier(false, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
-        btbh_gpu_cost_note_lean_lamps(false, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
-            (setup.lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u);
+        btbh_gpu_cost_note_lean_lamps(false, btbh_gpu_scene_cost_lamps(&setup));
         btbh_gpu_cost_note_fx_lean(false, setup.fx_lean_drawn);
     }
     setup.volume_view_count = view_count;
@@ -23797,8 +23908,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     /* (RFC 0022: the window's frame line says tier=lean only for a frame committed here.) */
     if (output_width == 0u) {
         btbh_gpu_cost_note_lean_tier(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF);
-        btbh_gpu_cost_note_lean_lamps(true, setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF &&
-            (setup.lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u);
+        btbh_gpu_cost_note_lean_lamps(true, btbh_gpu_scene_cost_lamps(&setup));
         btbh_gpu_cost_note_fx_lean(true, setup.fx_lean_drawn);
     }
     /* The queued uploads this scene copied are done with (a scene for the window waits for the canvas; one for a
@@ -24171,6 +24281,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             batch_count,
             true,
             btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
+            btbh_gpu_scene_lean_lamps_lit(lighting, views, view_count),
             &setup,
             report
         )) {
@@ -24306,6 +24417,48 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
         )) {
         free(bone_offsets);
         return report->result;
+    }
+    /* RFC 0033 phase 1a (0.38.0): with the bit, the lighting picks the plain file or its _lamps twin frame by frame, so
+       the prewarm makes the other block too (the twins' when its own lighting lights nothing, the plain files' when it
+       does), for the same set and targets: a flip at dusk or with a flash then makes nothing. RFC 0030 phase 1b's
+       pattern: one prewarm for frames with and without the feature. A missing twin fails here, naming the file, as a
+       prewarm with the bit failed before 0.38.0. */
+    if (setup.lean_lamps_both) {
+        BTBHGPUSceneFrameSetup other = setup;
+        other.lean_set = (uint8_t)(setup.lean_set ^ BTBH_GPU_SCENE_LEAN_LAMPS);
+        other.lean_lamps_idle = (other.lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) == 0u;
+        if (!btbh_gpu_scene_check_lean_shader(
+                window->scene_runtime,
+                batches,
+                batch_count,
+                fragment_shader_path,
+                post_vertex_shader_path,
+                shader_format,
+                other.lean_set,
+                window->device->lean_detail_texture != NULL,
+                report
+            ) ||
+            !btbh_gpu_scene_ensure_model_pipelines(
+                window,
+                vertex_shader_path,
+                animated_vertex_shader_path,
+                fast_shadow_fragment_shader_path,
+                fragment_shader_path,
+                unshadowed_fragment_shader_path,
+                post_vertex_shader_path,
+                shader_format,
+                &other,
+                batches,
+                batch_count,
+                bone_offsets,
+                prepared_geometry_count,
+                NULL,
+                true,
+                report
+            )) {
+            free(bone_offsets);
+            return report->result;
+        }
     }
     /* 0.27.1: the soft fade's files as the pipelines' pass found them (the distance pass's pipelines, below). */
     btbh_gpu_scene_soft_fade_recount(window->scene_runtime, &setup, batches, batch_count, NULL);
@@ -25402,10 +25555,10 @@ typedef struct BTBHGPUSceneAsideSwap {
     bool window_cost_pass_frame;
     int window_cost_current_step;
     /* (RFC 0022: the window frame's tier=lean, kept across the render; RFC 0026: its fx=lean; RFC 0032: its
-       lamps=lean.) */
+       lamps=lean, since 0.38.0 or lamps=idle.) */
     bool window_cost_lean_frame;
     bool window_cost_fx_lean_frame;
-    bool window_cost_lamps_lean_frame;
+    uint8_t window_cost_lamps_frame;
 } BTBHGPUSceneAsideSwap;
 
 /* The runtime in `slot` in place of the window's own (btbh_gpu_window_scene_render_to_target and its prewarm: the
@@ -25426,7 +25579,7 @@ static void btbh_gpu_scene_enter_aside(
     swap->window_cost_current_step = btbh_gpu_cost_current_step;
     swap->window_cost_lean_frame = btbh_gpu_cost_lean_frame;
     swap->window_cost_fx_lean_frame = btbh_gpu_cost_fx_lean_frame;
-    swap->window_cost_lamps_lean_frame = btbh_gpu_cost_lamps_lean_frame;
+    swap->window_cost_lamps_frame = btbh_gpu_cost_lamps_frame;
     btbh_gpu_cost_abandon_frame();
     window->scene_runtime = *slot;
 }
@@ -25442,7 +25595,7 @@ static void btbh_gpu_scene_leave_aside(BTBHGPUWindow *window, const BTBHGPUScene
     btbh_gpu_cost_current_step = swap->window_cost_current_step;
     btbh_gpu_cost_lean_frame = swap->window_cost_lean_frame;
     btbh_gpu_cost_fx_lean_frame = swap->window_cost_fx_lean_frame;
-    btbh_gpu_cost_lamps_lean_frame = swap->window_cost_lamps_lean_frame;
+    btbh_gpu_cost_lamps_frame = swap->window_cost_lamps_frame;
 }
 
 /* Where the runtime a render into a target uses lives (since 0.15.0): render_to_target's, for no view or view_id 0;
@@ -26337,15 +26490,15 @@ BTBHGPUTexture *btbh_gpu_window_capture_pending_scene_texture(
            frame made from a lean present says tier=lean.) */
         const bool lean_frame = btbh_gpu_cost_lean_frame;
         const bool fx_lean_frame = btbh_gpu_cost_fx_lean_frame;
-        const bool lamps_lean_frame = btbh_gpu_cost_lamps_lean_frame;
+        const uint8_t lamps_frame = btbh_gpu_cost_lamps_frame;
         btbh_gpu_cost_abandon_frame();
         btbh_gpu_cost_lean_frame = lean_frame;
         btbh_gpu_cost_fx_lean_frame = fx_lean_frame;
-        btbh_gpu_cost_lamps_lean_frame = lamps_lean_frame;
+        btbh_gpu_cost_lamps_frame = lamps_frame;
         if (!SDL_SubmitGPUCommandBuffer(scene_command)) {
             btbh_gpu_cost_lean_frame = false;
             btbh_gpu_cost_fx_lean_frame = false;
-            btbh_gpu_cost_lamps_lean_frame = false;
+            btbh_gpu_cost_lamps_frame = (uint8_t)BTBH_GPU_COST_LAMPS_NONE;
             window->pending_scene_ready = false;
             btbh_gpu_window_scene_submission_finished(
                 window,
