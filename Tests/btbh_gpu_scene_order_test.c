@@ -8,7 +8,8 @@
  * at 280 (288 bytes), the queued mesh updates' constants, and a lifted batch's sort key. And RFC 0013's variant, batch
  * bit and macros. And 0.12.0's second batch flags byte (flags2, byte 254), in the run key, whose cover bits (RFC 0020)
  * compare as the window's layers make them. And RFC 0019's BEFORE_VOLUMES bit (0.21.x): what may carry it, and its
- * place in the run key. */
+ * place in the run key. And RFC 0035's water flow (0.43.0): its struct's layout, the batch's pointer at 288 (296
+ * bytes), in the run key. */
 #undef NDEBUG
 
 #include "btbh_gpu_internal.h"
@@ -37,7 +38,20 @@ _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, world_detail_table) == 272u,
     "world_detail_table is appended at 272");
 /* RFC 0012 (0.11.0) appends height_lift after 0.8.0's to 0.10.0's 280 bytes. */
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, height_lift) == 280u, "height_lift is appended at 280");
-_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch grows from 280 to 288 bytes");
+/* RFC 0035 (0.43.0) appends water_flow after 0.11.0's to 0.42.0's 288 bytes. */
+_Static_assert(offsetof(BTBHGPUSceneGeometryBatch, water_flow) == 288u, "water_flow is appended at 288");
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 296u, "the batch grows from 288 to 296 bytes");
+_Static_assert(sizeof(BTBHGPUSceneWaterFlow) == 64u, "BTBHGPUSceneWaterFlow is 64 bytes");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, flow) == 0u, "flow");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, world_to_uv) == 8u, "world_to_uv");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, texture_per_world) == 24u, "texture_per_world");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, speed_scale) == 32u, "speed_scale");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, period) == 36u, "period");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, strength) == 40u, "strength");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, foam) == 44u, "foam");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, time) == 48u, "time");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, flags) == 52u, "flags");
+_Static_assert(offsetof(BTBHGPUSceneWaterFlow, reserved) == 56u, "reserved");
 _Static_assert(sizeof(BTBHGPUSceneHeightLift) == 40u, "BTBHGPUSceneHeightLift is 40 bytes");
 _Static_assert(offsetof(BTBHGPUSceneHeightLift, heightfield) == 0u, "heightfield");
 _Static_assert(offsetof(BTBHGPUSceneHeightLift, world_to_uv) == 8u, "world_to_uv");
@@ -230,6 +244,15 @@ _Static_assert(
         offsetof(BTBHGPUSceneGeometryBatch, world_detail_table) + sizeof(void *),
     "height_lift follows world_detail_table"
 );
+/* RFC 0035 (0.43.0): the water flow's pointer follows the lift's; its macro. */
+_Static_assert(
+    offsetof(BTBHGPUSceneGeometryBatch, water_flow) ==
+        offsetof(BTBHGPUSceneGeometryBatch, height_lift) + sizeof(void *),
+    "water_flow follows height_lift"
+);
+#if !defined(BTBH_GPU_HAS_SCENE_WATER_FLOW)
+#error "0.43.0's BTBH_GPU_HAS_SCENE_WATER_FLOW is defined with BTBHGPUSceneWaterFlow"
+#endif
 _Static_assert(BTBH_GPU_SCENE_HEIGHT_LIFT_KEEP_NORMALS == 1u, "KEEP_NORMALS is bit 0");
 _Static_assert(BTBH_GPU_HEIGHTFIELD_MAX_SIZE == 4096u, "a heightfield is at most 4096 a side");
 _Static_assert(BTBH_GPU_CUSTOM_MESH_UPDATE_QUEUED == 1u, "the queued-update flag is bit 0");
@@ -280,8 +303,8 @@ _Static_assert(BTBH_GPU_SCENE_COVER_LAYER_COUNT == 2u && BTBH_GPU_SCENE_COVER_PA
 _Static_assert(BTBH_GPU_SCENE_SURFACE_REFRACT == 10, "the variants before it keep their numbers");
 _Static_assert(BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT == 8, "INSTANCE_UV_RECT is batch bit 3");
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u && offsetof(BTBHGPUSceneGeometryBatch, flags) == 253u,
-    "the batch keeps its size and its flags' byte");
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 296u && offsetof(BTBHGPUSceneGeometryBatch, flags) == 253u,
+    "the batch keeps its size (288 bytes then, 296 since 0.43.0) and its flags' byte");
 #endif
 _Static_assert(offsetof(BTBHGPUSceneLighting, particle_shadow) == 3337u && sizeof(BTBHGPUSceneLighting) == 3340u,
     "phase 2's byte is 3,337, and the lighting keeps its 3,340 bytes");
@@ -313,8 +336,8 @@ _Static_assert((BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR & (BTBH_GPU_SCENE_BAT
 _Static_assert(sizeof(((BTBHGPUSceneGeometryBatch *)0)->flags2) == 1u, "flags2 is a byte");
 _Static_assert(BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK == 1, "KEEP_CASCADES_LOOK is flags2 bit 0");
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u && offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u,
-    "the batch keeps its size; flags2 is byte 254");
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 296u && offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u,
+    "the batch keeps its size (288 bytes then, 296 since 0.43.0); flags2 is byte 254");
 #endif
 #if !defined(BTBH_GPU_SCENE_HAS_BATCH_KEEP_CASCADES_LOOK)
 #error "BTBH_GPU_SCENE_HAS_BATCH_KEEP_CASCADES_LOOK is defined with flags2 and its bit"
@@ -367,7 +390,8 @@ _Static_assert((BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE & (BTBH_GPU_SCENE_BATCH_FL
 #error "BTBH_GPU_SCENE_HAS_SOFT_FADE is defined with the bit"
 #endif
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes");
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 296u,
+    "the batch keeps its size (288 bytes then, 296 since 0.43.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u, "flags2 keeps its byte");
 #endif
 
@@ -434,7 +458,7 @@ _Static_assert(sizeof(BTBHGPUSceneFrameCopiesDesc) == 32u && offsetof(BTBHGPUSce
     BTBH_GPU_SCENE_FRAME_COPIES_TEMPORAL_MOTIONS == 1u && BTBH_GPU_SCENE_FRAME_COPIES_OMNI_SHADOW == 2u,
     "the frame copies' desc's layout (flags, canvas_vertex_count and particle_shadow in what was reserved[0] to [2])");
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.31.0)");
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 296u, "the batch keeps its size (0.31.0: 288; 296 since 0.43.0)");
 _Static_assert(offsetof(BTBHGPUSceneGeometryBatch, flags2) == 254u &&
     offsetof(BTBHGPUSceneGeometryBatch, ssao_reserved) == 255u, "flags2 and the last spare byte keep their places");
 #endif
@@ -474,7 +498,7 @@ _Static_assert(sizeof(((BTBHGPUScenePost *)0)->flags) == 1u && BTBH_GPU_SCENE_PO
 #error "BTBH_GPU_SCENE_HAS_SURFACE_FX_CARD and BTBH_GPU_SCENE_HAS_LEAN_FX_CARDS are defined with them"
 #endif
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 288u, "the batch keeps its 288 bytes (0.28.0)");
+_Static_assert(sizeof(BTBHGPUSceneGeometryBatch) == 296u, "the batch keeps its size (0.28.0: 288; 296 since 0.43.0)");
 #endif
 _Static_assert(sizeof(BTBHGPUScenePost) == 432u && offsetof(BTBHGPUScenePost, flags) == 427u,
     "the post keeps its 432 bytes and flags its byte (0.28.0)");
@@ -673,6 +697,7 @@ static const RunField run_fields[] = {
     RUN_FIELD(world_detail, false),
     RUN_FIELD(world_detail_table, false),
     RUN_FIELD(height_lift, false),
+    RUN_FIELD(water_flow, false),
 };
 #undef RUN_FIELD
 #define RUN_FIELD_COUNT (sizeof(run_fields) / sizeof(run_fields[0]))
@@ -789,6 +814,7 @@ static void check_run_key(void) {
     fast_plain.surface_variant = BTBH_GPU_SCENE_SURFACE_NONE;
     fast_plain.world_detail = NULL;
     fast_plain.world_detail_table = NULL;
+    fast_plain.water_flow = NULL;
     BTBHGPUSceneGeometryBatch fast_bits = fast_plain;
     fast_bits.flags2 = (uint8_t)(fast_plain.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0);
     assert(btbh_gpu_scene_batch_continues_run(&fast_plain, &fast_bits, &cover));

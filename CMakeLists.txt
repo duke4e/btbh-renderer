@@ -1327,6 +1327,28 @@ if(BTBH_BUILD_GPU_SPIKE)
             NAME btbh_gpu_height_lift
             COMMAND btbh_gpu_height_lift_test
         )
+        # RFC 0035 (0.43.0): the water flow's C side (its refusals, the phases, the block and the shift the shader
+        # makes), without a GPU.
+        add_executable(btbh_gpu_water_flow_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_water_flow_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_water_flow_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(btbh_gpu_water_flow_test PRIVATE btbh_gpu SDL3::SDL3-static)
+        if(MSVC)
+            target_compile_options(btbh_gpu_water_flow_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_water_flow_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+            target_link_libraries(btbh_gpu_water_flow_test PRIVATE m)
+        endif()
+        add_test(
+            NAME btbh_gpu_water_flow
+            COMMAND btbh_gpu_water_flow_test
+        )
 
         add_executable(btbh_gpu_gamepad_test
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_gamepad_test.c"

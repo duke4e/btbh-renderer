@@ -6,6 +6,7 @@
 #include "btbh_gpu_world_detail.h"
 #include "btbh_gpu_height_lift.h"
 #include "btbh_gpu_height_fade.h"
+#include "btbh_gpu_water_flow.h"
 #include "btbh_gpu_particle.h"
 #include "btbh_gpu_fx_card.h"
 #include "btbh_gpu_distortion.h"
@@ -80,6 +81,9 @@ typedef struct BTBHGPUSceneShaderCheck {
        stripped of its debug names, which the names' checks then can't read). */
     bool has_lean_detail;
     bool has_names;
+    /* RFC 0035 (since 0.43.0): a scene fragment shader reads the water flow (it names BatchExtension's
+       water_flow_phases; btbh_gpu_scene_check_scene_shader). */
+    bool has_water_flow;
 } BTBHGPUSceneShaderCheck;
 
 typedef enum BTBHGPUSceneStencilVariant {
@@ -226,12 +230,16 @@ typedef struct BTBHGPUSceneDigMaskUniforms {
 
 /* The scene fragment shaders' second uniform buffer (production_model.frag.hlsl BatchExtension): the dig mask's
    placement, then RFC 0008's world detail (btbh_gpu_world_detail_pack); all zero for a batch without them. The
-   fast unlit, radiance-cascade source and shadow shaders declare the dig mask's part only and read just that. */
+   fast unlit, radiance-cascade source and shadow shaders declare the dig mask's part only and read just that. RFC 0035
+   (0.43.0): a batch that draws a water flow has it in the world detail's tiles and controls, mode x's
+   BTBH_GPU_WATER_FLOW_MAP and water_flow_phases (btbh_gpu_water_flow_pack); the lean files' block ends before
+   water_flow_phases, and a lean batch pushes only that far. */
 typedef struct BTBHGPUSceneBatchExtensionUniforms {
     BTBHGPUSceneDigMaskUniforms dig_mask;
     float world_detail_tiles[4];
     float world_detail_controls[4];
     uint32_t world_detail_mode[4];
+    float water_flow_phases[4];
 } BTBHGPUSceneBatchExtensionUniforms;
 
 typedef struct BTBHGPUShadowUniforms {
@@ -2593,13 +2601,14 @@ bool btbh_gpu_scene_uses_transparent_pass(
 bool btbh_gpu_scene_uses_fast_unlit_pipeline(
     const BTBHGPUSceneGeometryBatch *batch
 ) {
-    /* production_model_unlit.frag samples no world detail (RFC 0008) and no table (RFC 0009): a batch drawing one
-       takes the full shader. */
+    /* production_model_unlit.frag samples no world detail (RFC 0008), no table (RFC 0009) and no water flow (RFC 0035):
+       a batch drawing one takes the full shader. */
     return batch != NULL &&
         batch->unlit_enabled != 0u &&
         batch->surface_variant == 0u &&
         !btbh_gpu_world_detail_active(batch) &&
         !btbh_gpu_world_detail_table_active(batch) &&
+        !btbh_gpu_water_flow_active(batch) &&
         btbh_gpu_scene_uses_transparent_pass(
             batch->blend_mode,
             batch->transparency_enabled != 0u
@@ -8009,11 +8018,11 @@ static void btbh_gpu_scene_refuse_batch(
 
 /* RFC 0020 (0.19.1): whether a batch's cover bits (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0, _1) count. A lit particle and a
    refracting batch draw no material, and a batch the fast unlit shader would draw (unlit, in the transparent pass, no
-   surface variant, no world detail texture, no table with map_layers; under the cascades too, where the scene shader
-   may draw it) has no cover variant: such a batch ignores the bits, in presents and prewarms alike (0.18.0 refused
-   them, so a fast unlit kind that inherited a bit from a template failed the prewarm). It draws, runs and prewarms as
-   without them. Every cover decision goes through btbh_gpu_scene_cover_mode. RFC 0026 (0.28.0): nor does an FX card,
-   which the FX files draw (as a batch the fast unlit shader draws). */
+   surface variant, no world detail texture, no table with map_layers, since 0.43.0 no water flow; under the cascades
+   too, where the scene shader may draw it) has no cover variant: such a batch ignores the bits, in presents and
+   prewarms alike (0.18.0 refused them, so a fast unlit kind that inherited a bit from a template failed the prewarm).
+   It draws, runs and prewarms as without them. Every cover decision goes through btbh_gpu_scene_cover_mode. RFC 0026
+   (0.28.0): nor does an FX card, which the FX files draw (as a batch the fast unlit shader draws). */
 static bool btbh_gpu_scene_batch_takes_cover(const BTBHGPUSceneGeometryBatch *batch) {
     return !btbh_gpu_particle_lit(batch) &&
         batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT &&
@@ -8180,8 +8189,9 @@ const char *btbh_gpu_scene_before_volumes_problem(const BTBHGPUSceneGeometryBatc
 
 /* RFC 0008: each batch's world detail, and RFC 0009: its world-detail table, and no array texture in a 2D slot.
    RFC 0012: its height lift, and no heightfield in any other slot. RFC 0013: what a lit particle and a batch with the
-   UV rect may be; and (0.11.0) one with the light factor; and (phase 2, 0.14.0) one with the particle shadow. Batches
-   often share a detail, a table or a lift, so a run of batches pointing at the same one checks it once.
+   UV rect may be; and (0.11.0) one with the light factor; and (phase 2, 0.14.0) one with the particle shadow. RFC 0035
+   (0.43.0): its water flow and what a batch with one may be. Batches often share a detail, a table, a lift or a flow,
+   so a run of batches pointing at the same one checks it once.
    directional_shadow_visibility: the _with_visibility calls' array, or NULL. views (RFC 0014, view_count of them; NULL
    with 0): a lifted batch's byte in a view's shadow_visibility, which picks the casters of that view's sun map, follows
    the rule directional_shadow_visibility's does. False with the report naming the batch and the fault. */
@@ -8201,6 +8211,7 @@ static bool btbh_gpu_scene_validate_world_details(
     const BTBHGPUSceneWorldDetail *checked = NULL;
     const BTBHGPUSceneWorldDetailTable *checked_table = NULL;
     const BTBHGPUSceneHeightLift *checked_lift = NULL;
+    const BTBHGPUSceneWaterFlow *checked_flow = NULL;
     for (uint32_t index = 0u; index < batch_count; ++index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[index];
         const char *const slot_names[4] = { "albedo_texture", "normal_texture", "orm_texture", "emission_texture" };
@@ -8368,6 +8379,30 @@ static bool btbh_gpu_scene_validate_world_details(
                 "the batch has a world_detail with a texture too; set one or the other");
             return false;
         }
+        /* RFC 0035 (0.43.0): the water flow itself and its map (once per run of batches sharing it), then what a batch
+           with one may be. */
+        const BTBHGPUSceneWaterFlow *flow = batch->water_flow;
+        if (flow != NULL) {
+            if (flow != checked_flow) {
+                const char *problem = btbh_gpu_water_flow_problem(flow);
+                if (problem == NULL && !btbh_gpu_scene_texture_usable(window, flow->flow)) {
+                    problem = "flow belongs to another window or was destroyed";
+                }
+                if (problem == NULL) {
+                    problem = btbh_gpu_water_flow_texture_problem(flow->flow);
+                }
+                if (problem != NULL) {
+                    btbh_gpu_scene_refuse_batch(report, index, "water_flow", problem);
+                    return false;
+                }
+                checked_flow = flow;
+            }
+            const char *problem = btbh_gpu_water_flow_batch_problem(batch);
+            if (problem != NULL) {
+                btbh_gpu_scene_refuse_batch(report, index, "water_flow", problem);
+                return false;
+            }
+        }
         /* RFC 0012: the lift itself (once per run of batches sharing it), then what a lifted batch may be. */
         const BTBHGPUSceneHeightLift *lift = batch->height_lift;
         if (lift == NULL) {
@@ -8460,6 +8495,7 @@ bool btbh_gpu_scene_batch_continues_run(
         BTBH_GPU_SCENE_RUN_SAME(world_detail) &&
         BTBH_GPU_SCENE_RUN_SAME(world_detail_table) &&
         BTBH_GPU_SCENE_RUN_SAME(height_lift) &&
+        BTBH_GPU_SCENE_RUN_SAME(water_flow) &&
         BTBH_GPU_SCENE_RUN_SAME(dug_by) &&
         BTBH_GPU_SCENE_RUN_SAME(albedo_red) &&
         BTBH_GPU_SCENE_RUN_SAME(albedo_green) &&
@@ -8711,6 +8747,8 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_extension_fields[] = 
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, world_detail_tiles),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, world_detail_controls),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, world_detail_mode),
+    /* (RFC 0035, 0.43.0.) */
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, water_flow_phases),
 };
 
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_shadow_fields[] = {
@@ -10497,6 +10535,7 @@ static const BTBHGPUSceneShaderCheck *btbh_gpu_scene_shader_check(BTBHGPUSceneRu
     fresh.has_cover = btbh_gpu_scene_bytes_name(bytes, byte_count, "cover_color_roughness");
     fresh.has_lean_detail = btbh_gpu_scene_bytes_name(bytes, byte_count, "lean_detail_texture");
     fresh.has_names = btbh_gpu_scene_spirv_has_names(bytes, byte_count);
+    fresh.has_water_flow = btbh_gpu_scene_bytes_name(bytes, byte_count, "water_flow_phases");
     SDL_free(bytes);
     const size_t path_length = strlen(path);
     fresh.path = (char *)malloc(path_length + 1u);
@@ -10514,14 +10553,15 @@ static const BTBHGPUSceneShaderCheck *btbh_gpu_scene_shader_check(BTBHGPUSceneRu
 /* Older scene shaders bind and draw a batch whose features they don't know without a word: the extra bindings are
    ones they never read. RFC 0007: a dug batch (dug_by) needs 0.5.0's shaders or later, or the ground shows undug
    over its crater patches. RFC 0008: a batch that draws a world detail needs 0.6.0's, or the detail is ignored.
-   RFC 0009: a batch that draws a world-detail table needs 0.8.0's, or the table is ignored. So the scene's fragment
-   shader must name dig_mask_texture, world_detail_normal_texture or world_detail_maps: SPIR-V keeps the names of its
-   resources (OpName). Two files are read: the host's fragment shader, as before 0.8.0, and (from 0.8.0) the variant
-   the present draws with for its shadows and radiance cascades (production_model_2d_shadows, the unshadowed one,
-   production_model_rc*), when that is another file; a stale variant beside a current fragment shader is refused
-   too. Each path is read once. Metal libraries aren't checked, nor the fast unlit shader, which no detailed batch
-   takes. False, with the report set, when one doesn't; the files' other faults are left to the shader load, which
-   reports them with the path. */
+   RFC 0009: a batch that draws a world-detail table needs 0.8.0's, or the table is ignored. RFC 0035: a batch that
+   draws a water flow needs 0.43.0's, or the flow is ignored. So the scene's fragment shader must name
+   dig_mask_texture, world_detail_normal_texture, world_detail_maps or water_flow_phases: SPIR-V keeps the names of its
+   resources and its blocks' members (OpName, OpMemberName). Two files are read: the host's fragment shader, as before
+   0.8.0, and (from 0.8.0) the variant the present draws with for its shadows and radiance cascades
+   (production_model_2d_shadows, the unshadowed one, production_model_rc*), when that is another file; a stale variant
+   beside a current fragment shader is refused too. Each path is read once. Metal libraries aren't checked, nor the
+   fast unlit shader, which no detailed batch takes. False, with the report set, when one doesn't; the files' other
+   faults are left to the shader load, which reports them with the path. */
 static bool btbh_gpu_scene_check_scene_shader(
     BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneGeometryBatch *batches,
@@ -10541,12 +10581,14 @@ static bool btbh_gpu_scene_check_scene_shader(
     bool dug = false;
     bool detailed = false;
     bool tabled = false;
-    for (uint32_t index = 0u; index < batch_count && !(dug && detailed && tabled); ++index) {
+    bool flowed = false;
+    for (uint32_t index = 0u; index < batch_count && !(dug && detailed && tabled && flowed); ++index) {
         dug = dug || batches[index].dug_by != NULL;
         detailed = detailed || btbh_gpu_world_detail_active(&batches[index]);
         tabled = tabled || btbh_gpu_world_detail_table_active(&batches[index]);
+        flowed = flowed || btbh_gpu_water_flow_active(&batches[index]);
     }
-    if (!dug && !detailed && !tabled) {
+    if (!dug && !detailed && !tabled && !flowed) {
         return true;
     }
     char variant_path[BTBH_GPU_SCENE_PATH_CAPACITY];
@@ -10583,6 +10625,11 @@ static bool btbh_gpu_scene_check_scene_shader(
         if (tabled && !checked->has_world_detail_table) {
             btbh_gpu_scene_file_error(report, "A batch has a world_detail_table, and a scene shader",
                 "doesn't sample it (build the shaders from 0.8.0 or later)", paths[which]);
+            return false;
+        }
+        if (flowed && !checked->has_water_flow) {
+            btbh_gpu_scene_file_error(report, "A batch has a water_flow, and a scene shader",
+                "doesn't read it (build the shaders from 0.43.0 or later)", paths[which]);
             return false;
         }
     }
@@ -10971,7 +11018,9 @@ static SDL_GPUTextureSamplerBinding btbh_gpu_scene_dig_sampler(
 }
 
 /* RFC 0008: a batch's three world-detail textures (albedo, normal, ORM), or the fallbacks where it lacks one (its
-   uniforms then say so, and they are never sampled). */
+   uniforms then say so, and they are never sampled). RFC 0035 (0.43.0): a batch that draws a water flow (it has no
+   world-detail texture: the present refuses both) has its flow map in the albedo's slot, through the renderer's
+   clamped, linear sampler (the shader reads its first mip). */
 static void btbh_gpu_scene_world_detail_samplers(
     const BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneGeometryBatch *batch,
@@ -10988,6 +11037,10 @@ static void btbh_gpu_scene_world_detail_samplers(
         SDL_zero(samplers[index]);
         samplers[index].texture = textures[index]->texture;
         samplers[index].sampler = textures[index]->sampler;
+    }
+    if (btbh_gpu_water_flow_active(batch)) {
+        samplers[0].texture = batch->water_flow->flow->texture;
+        samplers[0].sampler = runtime->scene_color_sampler;
     }
 }
 
@@ -22846,6 +22899,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         batch,
                         extension_uniforms.world_detail_mode[2]
                     );
+                    /* RFC 0035 (0.43.0): a batch that draws its water flow in the scene shader has it in the world
+                       detail's tiles and controls (0 for it: it has no world-detail texture and no table), mode x's
+                       bit and water_flow_phases. Neither the fast unlit shader nor a lean file reads a flow: such a
+                       batch draws as without it. */
+                    SDL_zeroa(extension_uniforms.water_flow_phases);
+                    if (!batch_fast_unlit && !batch_lean && btbh_gpu_water_flow_active(batch)) {
+                        btbh_gpu_water_flow_pack(
+                            batch,
+                            extension_uniforms.world_detail_tiles,
+                            extension_uniforms.world_detail_controls,
+                            extension_uniforms.world_detail_mode,
+                            extension_uniforms.water_flow_phases
+                        );
+                    }
                     if (extension_uniforms.world_detail_mode[2] != 0u && !cover_pushed) {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
@@ -22960,6 +23027,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         btbh_gpu_scene_bind_fx_card(run_verify, command, runtime, batch, &extension_uniforms.dig_mask,
                             &samplers[1]);
                     } else {
+                        /* (RFC 0035: a lean file's block ends before water_flow_phases, as 0.42.0's did.) */
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
                             command,
@@ -22967,7 +23035,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             &extension_uniforms,
                             batch_fast_unlit
                                 ? (uint32_t)sizeof(extension_uniforms.dig_mask)
-                                : (uint32_t)sizeof(extension_uniforms),
+                                : (batch_lean
+                                    ? (uint32_t)offsetof(BTBHGPUSceneBatchExtensionUniforms, water_flow_phases)
+                                    : (uint32_t)sizeof(extension_uniforms)),
                             &btbh_gpu_scene_run_extension_layout
                         );
                     }

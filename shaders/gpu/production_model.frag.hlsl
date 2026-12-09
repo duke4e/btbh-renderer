@@ -231,18 +231,23 @@ SamplerState particle_transmittance_sampler : register(s14, space2);
 #endif
 
 // The batch's second fragment uniform buffer (DigMask until 0.6.0, the same slot): the dig mask's placement, then
-// the world detail's.
+// the world detail's; then (RFC 0035, since 0.43.0, not in the lean files) the water flow's phases.
 cbuffer BatchExtension : register(b1, space3)
 {
     float4 dig_mask_origin;
     float4 dig_mask_scale;
-    // 1 / level_tile (u, v), 1 / wall_tile (u, v)
+    // 1 / level_tile (u, v), 1 / wall_tile (u, v); (RFC 0035, with 32 in mode x) the flow map's world_to_uv
     float4 world_detail_tiles;
-    // the albedo, normal and roughness scales, cos(level angle)
+    // the albedo, normal and roughness scales, cos(level angle); (RFC 0035, with 32 in mode x) the flow's texture
+    // velocity xy (repeats a second at a unit of flow), its speed z (world units a second) and its strength w
     float4 world_detail_controls;
-    // x the maps (1 albedo, 2 normal, 4 ORM, 8 the albedo in the ORM's blue, 16 the table instead; 0 none: the
-    // path is skipped); y the seed's custom float (0 none, 1..4 x..w); zw 0
+    // x the maps (1 albedo, 2 normal, 4 ORM, 8 the albedo in the ORM's blue, 16 the table instead, 32 the water flow
+    // instead (RFC 0035); 0 none: the path is skipped); y the seed's custom float (0 none, 1..4 x..w); zw 0
     uint4 world_detail_mode;
+#if !BTBH_LEAN
+    // RFC 0035: x and y each phase's age in seconds, z phase 1's weight, w the foam's gain (0 without a flow)
+    float4 water_flow_phases;
+#endif
 };
 
 #if BTBH_LEAN_LAMPS
@@ -473,6 +478,203 @@ static const uint btbh_surface_ice = 12u;
 static const uint btbh_surface_ice = 12u;
 #endif
 
+#if !BTBH_LEAN
+// RFC 0035 (since 0.43.0): a batch's water flow (BTBHGPUSceneWaterFlow), the classic two phases (Vlachos, "Water Flow
+// in Portal 2", 2010), when world_detail_mode.x has 32 (a uniform: a batch without a flow runs none of this; with it
+// there is no world-detail map and no table, so the world detail's albedo slot holds the flow map, through the
+// renderer's clamped, linear sampler, and its tiles and controls are the flow's). Its C copy is
+// src/gpu/btbh_gpu_water_flow.h's btbh_gpu_water_flow_shift: keep the two in step. The lean files read no flow.
+static const uint btbh_water_flow_map = 32u;
+
+struct BTBHWaterFlow
+{
+    float2 texture0;   // phase 0's displacement in texture repeats (subtracted from the texture coordinate)
+    float2 texture1;   // phase 1's
+    float2 world0;     // phase 0's in world units along x and z (subtracted from the water surfaces' position)
+    float2 world1;     // phase 1's
+    float weight;      // phase 1's share of the blend (phase 0 takes 1 - weight)
+    float foam;        // b x foam x a, 0..1: how far the albedo goes to white (the water surfaces: their crests' foam)
+};
+
+// The batch's flow at this pixel (shade_fragment, before the material's samples); all 0 without a flow.
+static BTBHWaterFlow btbh_flow = (BTBHWaterFlow)0;
+
+bool btbh_water_flow_on()
+{
+    return (world_detail_mode.x & btbh_water_flow_map) != 0u;
+}
+
+// Whether the flow moves this pixel's waves (after btbh_water_flow: either phase's world displacement isn't 0).
+bool btbh_water_flow_moves()
+{
+    return btbh_water_flow_on() && any(float4(btbh_flow.world0, btbh_flow.world1) != 0.0f);
+}
+
+// The flow map at the flat world position (its first mip: SampleLevel, no derivative), and each phase's displacement:
+// the velocity (rg x 2 - 1) x a times the phase's age, in repeats (the controls' xy) and in world units (z); one longer
+// than strength repeats (w) is shortened to it, its world displacement with it. a 0 moves nothing, to the bit.
+BTBHWaterFlow btbh_water_flow(float2 flat_position)
+{
+    const float4 flow = world_detail_albedo_texture.SampleLevel(
+        world_detail_albedo_sampler,
+        flat_position * world_detail_tiles.xy + world_detail_tiles.zw,
+        0.0f
+    );
+    const float2 velocity = (flow.rg * 2.0f - 1.0f) * flow.a;
+    const float strength = world_detail_controls.w;
+    const float2 texture0 = velocity * world_detail_controls.xy * water_flow_phases.x;
+    const float2 texture1 = velocity * world_detail_controls.xy * water_flow_phases.y;
+    const float length0 = length(texture0);
+    const float length1 = length(texture1);
+    const float keep0 = length0 > strength ? strength / length0 : 1.0f;
+    const float keep1 = length1 > strength ? strength / length1 : 1.0f;
+    BTBHWaterFlow result;
+    result.texture0 = texture0 * keep0;
+    result.texture1 = texture1 * keep1;
+    result.world0 = velocity * (world_detail_controls.z * water_flow_phases.x) * keep0;
+    result.world1 = velocity * (world_detail_controls.z * water_flow_phases.y) * keep1;
+    result.weight = water_flow_phases.z;
+    result.foam = saturate(flow.b * water_flow_phases.w * flow.a);
+    return result;
+}
+
+// The two phases' blend, a + (b - a) w: exactly a where the phases read the same (a of 0).
+float btbh_water_flow_blend(float a, float b, float weight)
+{
+    return a + (b - a) * weight;
+}
+
+float2 btbh_water_flow_blend(float2 a, float2 b, float weight)
+{
+    return a + (b - a) * weight;
+}
+
+float3 btbh_water_flow_blend(float3 a, float3 b, float weight)
+{
+    return a + (b - a) * weight;
+}
+
+float4 btbh_water_flow_blend(float4 a, float4 b, float weight)
+{
+    return a + (b - a) * weight;
+}
+
+// Two unit tangent-space normals (the water surfaces') blended and renormalized; the first as it is where the two are
+// the same.
+float3 btbh_water_flow_normal(float3 normal0, float3 normal1, float weight)
+{
+    return all(normal0 == normal1)
+        ? normal0
+        : stable_normalize(btbh_water_flow_blend(normal0, normal1, weight), normal0);
+}
+
+// The normal map's two decoded samples: as shade_fragment reads them (xy, the z rebuilt from them), blended and
+// renormalized, so the blend of two tilts keeps its slope; the first sample as it is where the two are the same.
+float3 btbh_water_flow_normal_map(float3 sample0, float3 sample1, float weight)
+{
+    if (all(sample0 == sample1))
+    {
+        return sample0;
+    }
+    const float3 normal0 = float3(sample0.xy, sqrt(1.0f - saturate(dot(sample0.xy, sample0.xy))));
+    const float3 normal1 = float3(sample1.xy, sqrt(1.0f - saturate(dot(sample1.xy, sample1.xy))));
+    return stable_normalize(btbh_water_flow_blend(normal0, normal1, weight), normal0);
+}
+
+// The roughness toward 1 by the flow's foam (foam is matte); as it is without a flow. The water surfaces' foam goes
+// to their crests instead (btbh_flow.foam is 0 for them by then: apply_surface).
+float btbh_water_flow_matte(float roughness)
+{
+    return btbh_water_flow_on() ? roughness + (1.0f - roughness) * btbh_flow.foam : roughness;
+}
+#endif
+
+// The water surface's waves (surface_variant 2, apply_surface) at a flat world position: their shade, the crests'
+// foam and the tangent-space normal. (RFC 0035: a flowing batch takes them twice, at each phase's moved position.)
+struct BTBHSurfaceWater
+{
+    float shade;
+    float crest;
+    float3 normal;
+};
+
+BTBHSurfaceWater btbh_surface_water(float2 flat_position)
+{
+    // World-space waves, so neighbouring water tiles share one surface.
+    const float2 position = flat_position * 7.5f;
+    const float2 warp = float2(
+        sin(position.y * 0.23f + surface_time * 0.20f),
+        cos(position.x * 0.17f + surface_time * 0.28f)
+    );
+    const float3 wave_normal = btbh_surface_wave_normal(
+        position + warp * 2.6f,
+        0.018f,
+        0.55f,
+        surface_time
+    );
+    // The swell and fine ripples riding it shade the water, crest pale and tilt its normal.
+    const float swell = btbh_surface_waves(
+        position * 1.6f + warp,
+        4,
+        surface_time
+    );
+    const float2 fine_position = position * 4.2f + warp * 1.7f;
+    const float fine_time = surface_time * 1.4f;
+    const float fine = btbh_surface_waves(fine_position, 4, fine_time);
+    const float fine_dx = btbh_surface_waves(
+        fine_position + float2(0.04f, 0.0f),
+        4,
+        fine_time
+    ) - fine;
+    const float fine_dz = btbh_surface_waves(
+        fine_position + float2(0.0f, 0.04f),
+        4,
+        fine_time
+    ) - fine;
+    BTBHSurfaceWater water;
+    water.shade = swell * 0.6f + fine * 0.4f;
+    // Foam only on the highest crests, broken into the fine ripples' streaks: a whole crest washed pale
+    // read as white blots on the dark water (2026-10-22).
+    water.crest =
+        smoothstep(0.72f, 0.95f, water.shade) * smoothstep(0.45f, 0.85f, fine);
+    // Tangent space, as the sampled normal map is after its decode.
+    water.normal = normalize(float3(
+        wave_normal.x * 0.42f - fine_dx * 6.0f,
+        wave_normal.z * 0.42f - fine_dz * 6.0f,
+        1.0f
+    ));
+    return water;
+}
+
+// The pixel water's waves (surface_variant 9, apply_surface) at a position in its own scale: the long swell and the
+// shorter chop, each with its slope. (RFC 0035: a flowing batch takes them twice, at each phase's moved position.)
+struct BTBHPixelWaves
+{
+    float swell;
+    float chop;
+    float2 gradient;
+    float2 chop_gradient;
+};
+
+BTBHPixelWaves btbh_pixel_waves(float2 position, float time)
+{
+    // Long swell and shorter chop; the chop alone makes the fine foam.
+    float swell = 0.0f, chop = 0.0f;
+    float2 gradient = float2(0.0f, 0.0f), chop_gradient = float2(0.0f, 0.0f);
+    add_wave(position, normalize(float2(0.62f, 0.78f)), 1.00f, 74.0f, 1.10f, time, swell, gradient);
+    add_wave(position, normalize(float2(-0.71f, 0.70f)), 0.60f, 47.0f, 1.45f, time, swell, gradient);
+    add_wave(position, normalize(float2(0.20f, -0.98f)), 0.40f, 29.0f, 1.90f, time, swell, gradient);
+    add_wave(position, normalize(float2(-0.94f, -0.33f)), 0.30f, 13.0f, 2.80f, time, chop, chop_gradient);
+    add_wave(position, normalize(float2(0.85f, -0.52f)), 0.22f, 8.5f, 3.60f, time, chop, chop_gradient);
+    add_wave(position, normalize(float2(0.10f, 0.99f)), 0.16f, 6.0f, 4.40f, time, chop, chop_gradient);
+    BTBHPixelWaves waves;
+    waves.swell = swell;
+    waves.chop = chop;
+    waves.gradient = gradient;
+    waves.chop_gradient = chop_gradient;
+    return waves;
+}
+
 void apply_surface(
     FragmentInput input,
     inout float4 albedo,
@@ -525,56 +727,43 @@ void apply_surface(
     }
     else if (surface_variant == 2u BTBH_LEAN_OUT)
     {
-        // World-space waves, so neighbouring water tiles share one surface. The asset keeps its
+        // World-space waves, so neighbouring water tiles share one surface (btbh_surface_water). The asset keeps its
         // colour: ripples shade it, crests catch a pale foam and the low roughness a sun glint.
-        const float2 position = input.world_position.xz * 7.5f;
-        const float2 warp = float2(
-            sin(position.y * 0.23f + surface_time * 0.20f),
-            cos(position.x * 0.17f + surface_time * 0.28f)
-        );
-        const float3 wave_normal = btbh_surface_wave_normal(
-            position + warp * 2.6f,
-            0.018f,
-            0.55f,
-            surface_time
-        );
-        // The swell and fine ripples riding it shade the water, crest pale and tilt its normal.
-        const float swell = btbh_surface_waves(
-            position * 1.6f + warp,
-            4,
-            surface_time
-        );
-        const float2 fine_position = position * 4.2f + warp * 1.7f;
-        const float fine_time = surface_time * 1.4f;
-        const float fine = btbh_surface_waves(fine_position, 4, fine_time);
-        const float fine_dx = btbh_surface_waves(
-            fine_position + float2(0.04f, 0.0f),
-            4,
-            fine_time
-        ) - fine;
-        const float fine_dz = btbh_surface_waves(
-            fine_position + float2(0.0f, 0.04f),
-            4,
-            fine_time
-        ) - fine;
-        const float shade = swell * 0.6f + fine * 0.4f;
-        // Foam only on the highest crests, broken into the fine ripples' streaks: a whole crest washed pale
-        // read as white blots on the dark water (2026-10-22).
-        const float crest =
-            smoothstep(0.72f, 0.95f, shade) * smoothstep(0.45f, 0.85f, fine);
-        albedo.rgb *= lerp(0.80f, 1.12f, shade);
+#if BTBH_LEAN
+        const BTBHSurfaceWater water = btbh_surface_water(input.world_position.xz);
+#else
+        // RFC 0035: a flowing batch's waves at each phase's moved position, blended, where the flow moves them (a
+        // pixel the flow doesn't move, its a 0 or its velocity 0, takes them once, as without a flow: the same bits);
+        // its foam joins the crests'.
+        BTBHSurfaceWater water;
+        [branch]
+        if (btbh_water_flow_moves())
+        {
+            const BTBHSurfaceWater water0 = btbh_surface_water(input.world_position.xz - btbh_flow.world0);
+            const BTBHSurfaceWater water1 = btbh_surface_water(input.world_position.xz - btbh_flow.world1);
+            water.shade = btbh_water_flow_blend(water0.shade, water1.shade, btbh_flow.weight);
+            water.crest = btbh_water_flow_blend(water0.crest, water1.crest, btbh_flow.weight);
+            water.normal = btbh_water_flow_normal(water0.normal, water1.normal, btbh_flow.weight);
+        }
+        else
+        {
+            water = btbh_surface_water(input.world_position.xz);
+        }
+        [branch]
+        if (btbh_water_flow_on())
+        {
+            water.crest = saturate(water.crest + btbh_flow.foam);
+            btbh_flow.foam = 0.0f;
+        }
+#endif
+        albedo.rgb *= lerp(0.80f, 1.12f, water.shade);
         albedo.rgb = lerp(
             albedo.rgb,
             float3(0.860f, 0.950f, 0.970f),
-            crest * 0.22f
+            water.crest * 0.22f
         );
         albedo.a = 1.0f;
-        // Tangent space, as the sampled normal map is after its decode.
-        normal_map = normalize(float3(
-            wave_normal.x * 0.42f - fine_dx * 6.0f,
-            wave_normal.z * 0.42f - fine_dz * 6.0f,
-            1.0f
-        ));
+        normal_map = water.normal;
         orm = float3(1.0f, 0.12f, 0.0f);
     }
     else if (surface_variant == 3u && input.instance_custom.x > 0.0f)
@@ -731,15 +920,42 @@ void apply_surface(
         const float scale = surface_parameters0.x > 0.0f ? surface_parameters0.x : 1.0f;
         const float2 position = input.world_position.xz / scale;
         const float time = surface_time;
-        // Long swell and shorter chop; the chop alone makes the fine foam.
-        float swell = 0.0f, chop = 0.0f;
-        float2 gradient = float2(0.0f, 0.0f), chop_gradient = float2(0.0f, 0.0f);
-        add_wave(position, normalize(float2(0.62f, 0.78f)), 1.00f, 74.0f, 1.10f, time, swell, gradient);
-        add_wave(position, normalize(float2(-0.71f, 0.70f)), 0.60f, 47.0f, 1.45f, time, swell, gradient);
-        add_wave(position, normalize(float2(0.20f, -0.98f)), 0.40f, 29.0f, 1.90f, time, swell, gradient);
-        add_wave(position, normalize(float2(-0.94f, -0.33f)), 0.30f, 13.0f, 2.80f, time, chop, chop_gradient);
-        add_wave(position, normalize(float2(0.85f, -0.52f)), 0.22f, 8.5f, 3.60f, time, chop, chop_gradient);
-        add_wave(position, normalize(float2(0.10f, 0.99f)), 0.16f, 6.0f, 4.40f, time, chop, chop_gradient);
+        // Long swell and shorter chop (btbh_pixel_waves); the chop alone makes the fine foam.
+#if BTBH_LEAN
+        const BTBHPixelWaves waves = btbh_pixel_waves(position, time);
+#else
+        // RFC 0035: a flowing batch's waves at each phase's moved position, blended (and its ripples and flecks
+        // below), where the flow moves them (elsewhere once, as without a flow: the same bits); its foam joins the
+        // crests'. The footprint stays the unmoved position's; the derivatives are taken after the branch.
+        BTBHPixelWaves waves;
+        BTBHPixelWaves waves0 = (BTBHPixelWaves)0;
+        BTBHPixelWaves waves1 = (BTBHPixelWaves)0;
+        float2 position0 = position;
+        float2 position1 = position;
+        const bool flowing = btbh_water_flow_moves();
+        [branch]
+        if (flowing)
+        {
+            position0 = (input.world_position.xz - btbh_flow.world0) / scale;
+            position1 = (input.world_position.xz - btbh_flow.world1) / scale;
+            waves0 = btbh_pixel_waves(position0, time);
+            waves1 = btbh_pixel_waves(position1, time);
+            waves.swell = btbh_water_flow_blend(waves0.swell, waves1.swell, btbh_flow.weight);
+            waves.chop = btbh_water_flow_blend(waves0.chop, waves1.chop, btbh_flow.weight);
+            waves.gradient = btbh_water_flow_blend(waves0.gradient, waves1.gradient, btbh_flow.weight);
+            waves.chop_gradient = btbh_water_flow_blend(waves0.chop_gradient, waves1.chop_gradient, btbh_flow.weight);
+        }
+        else
+        {
+            waves = btbh_pixel_waves(position, time);
+        }
+        const float flow_foam = btbh_flow.foam;
+        btbh_flow.foam = 0.0f;
+#endif
+        const float swell = waves.swell;
+        const float chop = waves.chop;
+        const float2 gradient = waves.gradient;
+        const float2 chop_gradient = waves.chop_gradient;
         // Far away (more water per screen pixel) the fine detail would alias into stripes and
         // a haze of sparkles: it fades out, and the highlights soften.
         const float footprint = length(fwidth(position));
@@ -751,7 +967,31 @@ void apply_surface(
         const float3 normal_change = fwidth(glint_normal);
         if (mask > 0.0f)
         {
+#if BTBH_LEAN
             const float3 ripple = btbh_surface_wave_normal(position * 0.45f, 0.02f, 0.6f, time);
+#else
+            float3 ripple;
+            float flecks;
+            [branch]
+            if (flowing)
+            {
+                ripple = btbh_water_flow_blend(
+                    btbh_surface_wave_normal(position0 * 0.45f, 0.02f, 0.6f, time),
+                    btbh_surface_wave_normal(position1 * 0.45f, 0.02f, 0.6f, time),
+                    btbh_flow.weight
+                );
+                flecks = btbh_water_flow_blend(
+                    btbh_surface_waves(position0 * 0.22f + float2(waves0.chop, -waves0.chop) * 0.6f, 6, time * 0.7f),
+                    btbh_surface_waves(position1 * 0.22f + float2(waves1.chop, -waves1.chop) * 0.6f, 6, time * 0.7f),
+                    btbh_flow.weight
+                );
+            }
+            else
+            {
+                ripple = btbh_surface_wave_normal(position * 0.45f, 0.02f, 0.6f, time);
+                flecks = btbh_surface_waves(position * 0.22f + float2(chop, -chop) * 0.6f, 6, time * 0.7f);
+            }
+#endif
             const float3 normal = stable_normalize(
                 float3(-slope.x + ripple.x * 0.5f * fine, 1.0f, -slope.y + ripple.z * 0.5f * fine),
                 float3(0.0f, 1.0f, 0.0f)
@@ -781,8 +1021,15 @@ void apply_surface(
             water += directional_color.rgb *
                      (pow(n_dot_h, effective) * 0.6f * (effective / sharpness) * near + pow(saturate(dot(normal, half_vector)), 30.0f) * 0.02f) * strength;
             // Foam in irregular flecks (the renderer's wave noise) on the swell's crests.
+#if BTBH_LEAN
             const float flecks = btbh_surface_waves(position * 0.22f + float2(chop, -chop) * 0.6f, 6, time * 0.7f);
             const float foam = smoothstep(0.62f, 0.8f, flecks) * smoothstep(0.6f, 0.95f, crest) * fine;
+#else
+            // (RFC 0035: and the flow's, 0 without one.)
+            const float foam = saturate(
+                smoothstep(0.62f, 0.8f, flecks) * smoothstep(0.6f, 0.95f, crest) * fine + flow_foam
+            );
+#endif
             water = lerp(water, float3(0.62f, 0.72f, 0.78f), foam * 0.4f);
 
             const float keep = saturate(surface_parameters1.w);
@@ -3153,26 +3400,75 @@ FragmentOutput shade_fragment(FragmentInput input)
         relief_up = dot(albedo_texture.SampleBias(albedo_sampler, uv - float2(0.0f, texel.y), lod_bias).rgb, luma);
         relief_down = dot(albedo_texture.SampleBias(albedo_sampler, uv + float2(0.0f, texel.y), lod_bias).rgb, luma);
     }
+#if BTBH_LEAN
     const float4 raw_albedo_sample = albedo_texture.SampleBias(
         albedo_sampler,
         input.texture_coordinate,
         lod_bias
     );
+#else
+    // RFC 0035: a flowing batch reads its albedo (with its alpha) and its normal map at each phase's moved coordinate
+    // and blends them (the normals renormalized: btbh_water_flow_normal_map); its emission and ORM keep the unmoved
+    // coordinate. A uniform branch, so the samples' derivatives hold.
+    float4 raw_albedo_sample;
+    float3 mapped_normal;
+    [branch]
+    if (btbh_water_flow_on())
+    {
+        btbh_flow = btbh_water_flow(input.world_position.xz);
+        const float2 coordinate0 = input.texture_coordinate - btbh_flow.texture0;
+        const float2 coordinate1 = input.texture_coordinate - btbh_flow.texture1;
+        raw_albedo_sample = btbh_water_flow_blend(
+            albedo_texture.SampleBias(albedo_sampler, coordinate0, lod_bias),
+            albedo_texture.SampleBias(albedo_sampler, coordinate1, lod_bias),
+            btbh_flow.weight
+        );
+        mapped_normal = btbh_water_flow_normal_map(
+            normal_texture.SampleBias(normal_sampler, coordinate0, lod_bias).xyz * 2.0f - 1.0f,
+            normal_texture.SampleBias(normal_sampler, coordinate1, lod_bias).xyz * 2.0f - 1.0f,
+            btbh_flow.weight
+        );
+    }
+    else
+    {
+        raw_albedo_sample = albedo_texture.SampleBias(
+            albedo_sampler,
+            input.texture_coordinate,
+            lod_bias
+        );
+        mapped_normal = normal_texture.SampleBias(
+            normal_sampler,
+            input.texture_coordinate,
+            lod_bias
+        ).xyz * 2.0f - 1.0f;
+    }
+#endif
     float4 albedo_sample = float4(
         raw_albedo_sample.rgb * input.color.rgb,
         raw_albedo_sample.a * input.color.a
     );
+#if !BTBH_LEAN
+    // RFC 0035: the flow's foam takes the albedo toward white (the water surfaces add it to their crests' foam instead:
+    // apply_surface).
+    [branch]
+    if (btbh_water_flow_on() && surface_variant != 2u && surface_variant != 9u)
+    {
+        albedo_sample.rgb = btbh_water_flow_blend(albedo_sample.rgb, float3(1.0f, 1.0f, 1.0f), btbh_flow.foam);
+    }
+#endif
     btbh_light_factor = btbh_instance_light_factor(unlit_enabled, input.instance_custom);
     float3 emission = emission_texture.SampleBias(
         emission_sampler,
         input.texture_coordinate,
         lod_bias
     ).rgb * emission_color_energy.rgb * (emission_color_energy.w * btbh_light_factor);
+#if BTBH_LEAN
     float3 mapped_normal = normal_texture.SampleBias(
         normal_sampler,
         input.texture_coordinate,
         lod_bias
     ).xyz * 2.0f - 1.0f;
+#endif
     float3 orm = orm_texture.SampleBias(
         orm_sampler,
         input.texture_coordinate,
@@ -3200,7 +3496,8 @@ FragmentOutput shade_fragment(FragmentInput input)
     }
 #endif
 #else
-    if (world_detail_mode.x != 0u)
+    // (RFC 0035: the water flow's bit alone samples no world detail.)
+    if ((world_detail_mode.x & ~btbh_water_flow_map) != 0u)
     {
         if ((world_detail_mode.x & btbh_world_detail_map_table) != 0u)
         {
@@ -3269,11 +3566,12 @@ FragmentOutput shade_fragment(FragmentInput input)
 #if BTBH_COVER
     float occlusion =
         saturate(orm.r * material_factors.y);
-    // (RFC 0020: still ice's roughness is its own; the batch's roughness factor doesn't scale it.)
+    // (RFC 0020: still ice's roughness is its own; the batch's roughness factor doesn't scale it. RFC 0035: the flow's
+    // foam is matte.)
     float roughness = apply_surface_wetness(
         input,
         albedo_sample,
-        saturate(orm.g * (surface_variant == btbh_surface_ice ? 1.0f : material_factors.z))
+        btbh_water_flow_matte(saturate(orm.g * (surface_variant == btbh_surface_ice ? 1.0f : material_factors.z)))
     );
     float metalness = saturate(orm.b * material_factors.w);
     // RFC 0020: the cover (world_detail_mode.z bits 0-1: 1 the first layer, 2 the second; bit 2: the batch is
@@ -3311,10 +3609,11 @@ FragmentOutput shade_fragment(FragmentInput input)
         saturate(orm.g * (surface_variant == btbh_surface_ice ? 1.0f : material_factors.z))
     );
 #else
+    // (RFC 0035: the flow's foam is matte.)
     const float roughness = apply_surface_wetness(
         input,
         albedo_sample,
-        saturate(orm.g * material_factors.z)
+        btbh_water_flow_matte(saturate(orm.g * material_factors.z))
     );
 #endif
     const float metalness = saturate(orm.b * material_factors.w);
