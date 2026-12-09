@@ -485,6 +485,20 @@ draws and uploads as 0.40.0. The legacy `btbh_gpu_window_font_load` packs a glyp
 bigger one (up to 8192, as `_ex`) where it failed; a set that packed before gets the same atlas, byte for byte. CHIMERA,
 Tyrian3D and v1 change nothing (their font loads print `call=font` lines where the log is on).
 
+Coming in 0.42.0 (`feature/0.42.0-staging-trim`, from `master` at v0.41.0, not released; no shader changes, the 164
+byte for byte): the staging trim, for v2's memory after a load (15 staging chunks, 136 MiB host-visible, of which 104
+MiB in 11 unreserved chunks: the load's uploads' idle growth, which its 128 MiB budget never trims).
+`btbh_gpu_window_staging_trim(window, keep_bytes, max_drop_bytes, report)` drops the unreserved chunks that have no
+range lent, largest first, down to `keep_bytes`, at most `max_drop_bytes` a call (but always one chunk while above
+`keep_bytes`), without touching the budget or the reserved chunks; its `BTBHGPUStagingTrimReport` gives the pool before
+and after, what it dropped, the lent chunks it kept and the bytes still above keep (`BTBH_GPU_HAS_STAGING_TRIM`). SDL
+frees the memory only in submits that present a frame (on Vulkan the buffer in the first after the GPU is done with it,
+its memory in the next; the Adreno 650 frees 64 MiB in 4.46 ms), so v2 calls it at a load screen's end while it still
+presents a frame or two, and `BTBHGPUStagingStats.dropped_unpresented_bytes` (in what was `reserved[0]` and `[1]`; 6
+reserved words left) says what is still to be freed. The Swift layer's `trimStaging(keepBytes:maxDropBytes:)`,
+`GPUStagingTrimReport` and `droppedUnpresentedBytes`. A host that calls none of it draws and uploads as 0.41.0. CHIMERA,
+Tyrian3D and v1 change nothing.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

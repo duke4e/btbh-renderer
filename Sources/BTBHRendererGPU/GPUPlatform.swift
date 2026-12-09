@@ -768,6 +768,14 @@ public final class GPUPlatform: GamePlatform {
         return try window.reserveStaging(bytes: bytes, largestUploadBytes: largestUploadBytes)
     }
 
+    /// The staging pool's idle growth dropped (since 0.42.0, `GPUWindowProbe.trimStaging(keepBytes:maxDropBytes:)`).
+    func trimStaging(keepBytes: UInt64, maxDropBytes: UInt64) throws -> GPUStagingTrimReport {
+        guard let window else {
+            throw GPUPlatformError.windowNotOpen
+        }
+        return try window.trimStaging(keepBytes: keepBytes, maxDropBytes: maxDropBytes)
+    }
+
     func destroyModel(_ model: OpaquePointer) {
         GPUWindowProbe.destroyModel(model)
     }

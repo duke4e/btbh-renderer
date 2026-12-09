@@ -775,6 +775,13 @@ bool btbh_gpu_window_finish_pending_frame(
                window->frame_telemetry_pending_count > 0u) {
         btbh_gpu_window_release_frame_telemetry(window);
     }
+    /* (Since 0.42.0: what the staging pool dropped before this submit, which SDL frees in presenting submits.) */
+    SDL_GPUDevice *pool_device = window->device != NULL ? window->device->gpu : NULL;
+    BTBHGPUStagingPresentMark staging_mark;
+    SDL_zero(staging_mark);
+    if (acquired_swapchain) {
+        staging_mark = btbh_gpu_staging_present_mark(pool_device);
+    }
     const uint64_t lazy_submit_started_ticks = must_submit ? btbh_gpu_lazy_creation_clock() : 0u;
     bool result;
     if (must_submit && btbh_gpu_cost_log_enabled()) {
@@ -854,8 +861,9 @@ bool btbh_gpu_window_finish_pending_frame(
         window->submitted_frame_count += 1u;
         if (acquired_swapchain) {
             /* (A submit that presents: SDL takes back what finished command buffers held, btbh_gpu_scene.c's
-               prewarm.) */
+               prewarm, and frees what the staging pool dropped before the last such submit.) */
             btbh_gpu_note_command_buffers_settled();
+            btbh_gpu_staging_note_presented(pool_device, &staging_mark);
         }
     }
     btbh_gpu_window_scene_submission_finished(

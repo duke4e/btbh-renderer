@@ -1690,6 +1690,20 @@ static uint64_t btbh_gpu_staging_reserved_bytes;
 /* Since 0.41.0 (btbh_gpu_window_staging_stats): chunks made and dropped since the pool started. */
 static uint64_t btbh_gpu_staging_chunks_made;
 static uint64_t btbh_gpu_staging_chunks_dropped;
+/* Since 0.42.0 (BTBHGPUStagingStats.dropped_unpresented_bytes): what SDL may not have freed of the dropped chunks. SDL
+   frees a released transfer buffer only in a submit that presents, once the GPU is done with it; SDL 3.4's Vulkan
+   destroys the buffer at the first such submit and frees its memory at the next (VULKAN_Submit frees the allocations
+   emptied before it, then destroys the buffers released meanwhile). So a drop counts until a presenting submit that
+   started after another one had returned, itself started after the drop, has returned. `dropped` adds each drop's
+   bytes once the GPU is done with its chunk (as far as the pool's fences say: `busy` holds them until then, with the
+   last submission that read them); a presented frame reads `dropped` and `presented` before its submit
+   (btbh_gpu_staging_present_mark) and, once submitted (btbh_gpu_staging_note_presented), makes the first the new
+   `presented` and the second `freed`. The stats say `dropped` - `freed` + `busy`. (Lock held.) */
+static uint64_t btbh_gpu_staging_dropped_bytes;
+static uint64_t btbh_gpu_staging_dropped_freed_bytes;
+static uint64_t btbh_gpu_staging_dropped_presented_bytes;
+static uint64_t btbh_gpu_staging_dropped_busy_bytes;
+static uint64_t btbh_gpu_staging_dropped_busy_serial;
 static uint32_t btbh_gpu_staging_open = BTBH_GPU_STAGING_CHUNKS;
 static BTBHGPUStagingChunk btbh_gpu_staging_chunks[BTBH_GPU_STAGING_CHUNKS];
 /* The submissions' fences not yet seen signalled, oldest first; the serials of the last submission and of the last
@@ -1743,6 +1757,13 @@ static void btbh_gpu_staging_drop(uint32_t index) {
         btbh_gpu_staging_reserved_bytes -= chunk->size;
     }
     btbh_gpu_staging_chunks_dropped += 1u;
+    /* (Since 0.42.0. A chunk a failed submit read, UINT64_MAX, waits for no fence of the pool's.) */
+    if (chunk->last_serial > btbh_gpu_staging_finished_serial && chunk->last_serial != UINT64_MAX) {
+        btbh_gpu_staging_dropped_busy_bytes += chunk->size;
+        btbh_gpu_staging_dropped_busy_serial = SDL_max(btbh_gpu_staging_dropped_busy_serial, chunk->last_serial);
+    } else {
+        btbh_gpu_staging_dropped_bytes += chunk->size;
+    }
     SDL_zerop(chunk);
     if (btbh_gpu_staging_open == index) {
         btbh_gpu_staging_open = BTBH_GPU_STAGING_CHUNKS;
@@ -1784,8 +1805,13 @@ static void btbh_gpu_staging_distrust(uint32_t index) {
 }
 
 /* Drops chunks nothing is lent from, largest first, until the chunks the budget caps (the reserved ones left out) hold
-   at most `target` bytes. Reserved chunks stay. (Lock held.) */
-static void btbh_gpu_staging_trim(uint32_t target) {
+   at most `target` bytes, or (since 0.42.0, btbh_gpu_window_staging_trim) until the next drop would take the call's
+   past `max_drop` bytes (0: no cap; the first drop is always made). Reserved chunks stay. Returns the bytes dropped,
+   and the chunks in *dropped. (A chunk the GPU may still read goes too: SDL frees its buffer once the GPU is done with
+   it.) (Lock held.) */
+static uint64_t btbh_gpu_staging_trim_capped(uint64_t target, uint64_t max_drop, uint32_t *dropped) {
+    uint64_t dropped_bytes = 0u;
+    *dropped = 0u;
     while (btbh_gpu_staging_unreserved_bytes() > target) {
         uint32_t largest = BTBH_GPU_STAGING_CHUNKS;
         for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
@@ -1795,11 +1821,21 @@ static void btbh_gpu_staging_trim(uint32_t target) {
                 largest = index;
             }
         }
-        if (largest == BTBH_GPU_STAGING_CHUNKS) {
-            return;
+        if (largest == BTBH_GPU_STAGING_CHUNKS ||
+            (max_drop != 0u && *dropped > 0u && dropped_bytes + btbh_gpu_staging_chunks[largest].size > max_drop)) {
+            break;
         }
+        dropped_bytes += btbh_gpu_staging_chunks[largest].size;
+        *dropped += 1u;
         btbh_gpu_staging_drop(largest);
     }
+    return dropped_bytes;
+}
+
+/* The budget's trim: btbh_gpu_staging_trim_capped without a cap. (Lock held.) */
+static void btbh_gpu_staging_trim(uint32_t target) {
+    uint32_t dropped = 0u;
+    (void)btbh_gpu_staging_trim_capped(target, 0u, &dropped);
 }
 
 /* The budget a device starts with (since 0.13.0): BTBH_GPU_DEFAULT_UPLOAD_STAGING_BUDGET on Vulkan, none on Metal, or
@@ -1865,6 +1901,8 @@ static void btbh_gpu_staging_fill_stats(BTBHGPUStagingStats *stats) {
     stats->budget_bytes = btbh_gpu_staging_budget;
     stats->chunks_made = btbh_gpu_staging_chunks_made;
     stats->chunks_dropped = btbh_gpu_staging_chunks_dropped;
+    stats->dropped_unpresented_bytes = btbh_gpu_staging_dropped_bytes - btbh_gpu_staging_dropped_freed_bytes +
+        btbh_gpu_staging_dropped_busy_bytes;
 }
 
 /* (Since 0.41.0) The window's device when it can take a call: claimed, alive. */
@@ -2022,6 +2060,88 @@ BTBHGPUResult btbh_gpu_window_staging_reserve(
     return result;
 }
 
+BTBHGPUResult btbh_gpu_window_staging_trim(
+    BTBHGPUWindow *window,
+    uint64_t keep_bytes,
+    uint64_t max_drop_bytes,
+    BTBHGPUStagingTrimReport *report
+) {
+    SDL_GPUDevice *device = btbh_gpu_staging_window_device(window);
+    if (device == NULL) {
+        SDL_SetError("btbh_gpu_window_staging_trim: a NULL window, a window not claimed, or its device NULL or shut "
+            "down");
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    /* (Not btbh_gpu_staging_reserve_lock: a reserve call on another thread places its chunks between two trims, never
+       inside one, and a trim doesn't wait while that call makes them. It takes no reserved chunk either way.) */
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    if (btbh_gpu_staging_device != NULL && btbh_gpu_staging_device != device) {
+        /* Another device has the pool. */
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        SDL_SetError("btbh_gpu_window_staging_trim: another device has the upload staging pool");
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    BTBHGPUStagingTrimReport trimmed;
+    SDL_zero(trimmed);
+    if (btbh_gpu_staging_device == device) {
+        /* (A pool no device has yet has nothing to drop: all 0, and it stays free for any device.) */
+        btbh_gpu_staging_poll();
+        btbh_gpu_staging_fill_stats(&trimmed.before);
+        trimmed.dropped_bytes = btbh_gpu_staging_trim_capped(keep_bytes, max_drop_bytes, &trimmed.dropped_chunks);
+        btbh_gpu_staging_fill_stats(&trimmed.after);
+        const uint64_t unreserved = btbh_gpu_staging_unreserved_bytes();
+        if (unreserved > keep_bytes) {
+            trimmed.bytes_above_keep = unreserved - keep_bytes;
+            for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
+                const BTBHGPUStagingChunk *chunk = &btbh_gpu_staging_chunks[index];
+                trimmed.lent_chunks_kept += chunk->transfer != NULL && !chunk->reserved && chunk->lent > 0u ? 1u : 0u;
+            }
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    if (report != NULL) {
+        *report = trimmed;
+    }
+    return BTBH_GPU_OK;
+}
+
+BTBHGPUStagingPresentMark btbh_gpu_staging_present_mark(SDL_GPUDevice *device) {
+    BTBHGPUStagingPresentMark mark;
+    SDL_zero(mark);
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    if (device != NULL && device == btbh_gpu_staging_device) {
+        mark.pooled = true;
+        mark.dropped_bytes = btbh_gpu_staging_dropped_bytes;
+        mark.presented_bytes = btbh_gpu_staging_dropped_presented_bytes;
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+    return mark;
+}
+
+void btbh_gpu_staging_note_presented(SDL_GPUDevice *device, const BTBHGPUStagingPresentMark *mark) {
+    if (!mark->pooled) {
+        return;
+    }
+    SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    /* (A mark of a pool released since, whose counts were bigger, is let go: `freed` stays at most `dropped`.) */
+    if (device == btbh_gpu_staging_device && mark->dropped_bytes <= btbh_gpu_staging_dropped_bytes) {
+        btbh_gpu_staging_dropped_freed_bytes = SDL_max(btbh_gpu_staging_dropped_freed_bytes, mark->presented_bytes);
+        btbh_gpu_staging_dropped_presented_bytes =
+            SDL_max(btbh_gpu_staging_dropped_presented_bytes, mark->dropped_bytes);
+        if (btbh_gpu_staging_dropped_busy_bytes > 0u) {
+            /* (Chunks dropped while the GPU could still read them: from the next presented frame on, once it is done
+               with them, as the others.) */
+            btbh_gpu_staging_poll();
+            if (btbh_gpu_staging_dropped_busy_serial <= btbh_gpu_staging_finished_serial) {
+                btbh_gpu_staging_dropped_bytes += btbh_gpu_staging_dropped_busy_bytes;
+                btbh_gpu_staging_dropped_busy_bytes = 0u;
+                btbh_gpu_staging_dropped_busy_serial = 0u;
+            }
+        }
+    }
+    SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+}
+
 void btbh_gpu_staging_release_device(SDL_GPUDevice *device) {
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
     const bool pooled = device != NULL && btbh_gpu_staging_device == device;
@@ -2050,6 +2170,11 @@ void btbh_gpu_staging_release_device(SDL_GPUDevice *device) {
     btbh_gpu_staging_reserved_bytes = 0u;
     btbh_gpu_staging_chunks_made = 0u;
     btbh_gpu_staging_chunks_dropped = 0u;
+    btbh_gpu_staging_dropped_bytes = 0u;
+    btbh_gpu_staging_dropped_freed_bytes = 0u;
+    btbh_gpu_staging_dropped_presented_bytes = 0u;
+    btbh_gpu_staging_dropped_busy_bytes = 0u;
+    btbh_gpu_staging_dropped_busy_serial = 0u;
     btbh_gpu_staging_open = BTBH_GPU_STAGING_CHUNKS;
     SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
 }

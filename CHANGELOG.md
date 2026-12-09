@@ -6,6 +6,68 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.42.0: the staging trim (v2's memory back at a load screen's end)
+
+On `feature/0.42.0-staging-trim` (from `master` at `302a8013a`, v0.41.0), asked for by Be The Bullet Hell v2 through
+the coordinator. v2's phone rule is to allocate on load screens only, which 0.41.0 reached. After its load the upload
+staging pool holds 15 chunks, 136 MiB of host-visible memory: the 4 x 8 MiB it reserves
+(`btbh_gpu_window_staging_reserve`, which the picker's uploads use) and 11 unreserved chunks of 104 MiB, the load's
+uploads' idle growth. v2 runs a 128 MiB upload staging budget, so nothing trims them, and on a phone with about 90 MB
+free it wants them back at a moment it picks: the end of a load screen, once its uploads are done. Its way until now
+(lower the budget, raise it again) changes the cap other threads' uploads see in between and gives no numbers. On the
+Xiaomi 12X (Adreno 650) freeing host-visible memory is linear in the bytes (64 MiB 4.46 ms median, max 7.8; 128 MiB
+10.7 ms, max 15), and SDL frees a released transfer buffer only in a submit that presents a frame, once the GPU is done
+with it: the cost lands on a load-screen frame, and spreading the drops over frames spreads it.
+
+What SDL 3.4.22 does with a dropped chunk (its source): a transfer buffer is a dedicated allocation; Vulkan destroys a
+released one in the first presenting submit after the GPU is done with it and frees its memory in the next one
+(`VULKAN_Submit` frees the allocations emptied before it, then destroys the buffers released meanwhile; a wait for the
+GPU destroys but doesn't free). Metal and D3D12 free it in the first submit after the GPU is done. So the pool counts a
+drop as unfreed until the device's second presented frame after the GPU was done with the chunk.
+
+Additive: a host that calls none of it draws and uploads as 0.41.0, to the byte. No shader changes (164, byte for byte).
+
+#### Added
+
+- **`btbh_gpu_window_staging_trim(window, keep_bytes, max_drop_bytes, report)`** and **`BTBHGPUStagingTrimReport`:**
+  drops the pool's unreserved chunks that have no range lent, largest first (as the budget's trim), until they hold at
+  most `keep_bytes`, or until the next would take the call's drops past `max_drop_bytes` (0: no cap). A capped call
+  still drops one chunk when the pool is above `keep_bytes` and one can go (one bigger than the cap too), so a call each
+  load-screen frame always gets there. Reserved chunks stay; the budget is unchanged (a later upload that needs more
+  than the chunks left hold makes a chunk again); a chunk the GPU may still read goes too, as in the budget's trim. The
+  report: the pool before and after (one step under the pool's lock), the chunks and bytes dropped, the unreserved
+  chunks kept because a range is lent from them, and the bytes still above `keep_bytes` (0: done). `BTBH_GPU_OK` with
+  nothing to drop too (all 0 when no device has the pool yet); `BTBH_GPU_INVALID_ARGUMENT`, nothing dropped, SDL's
+  error set, the report not written, for a NULL window, one not claimed, a device NULL or shut down, another device
+  holding the pool. It doesn't take the reserve's lock: a reserve call on another thread places its chunks between two
+  trims, and a trim doesn't wait while that call allocates.
+- **`BTBHGPUStagingStats.dropped_unpresented_bytes`** (in what was `reserved[0]` and `[1]`; the struct keeps its 96
+  bytes): the bytes the pool dropped (a trim, the budget's, for room or a slot, the reserve's release) that SDL may not
+  have freed yet, an upper bound. A presented frame (a window's swapchain image acquired and its submit returned true)
+  moves it; one that presents nothing (hidden, minimized) doesn't. Each presented frame takes the pool's lock twice; a
+  frame that presents nothing, never.
+- **`BTBH_GPU_HAS_STAGING_TRIM`.**
+- Swift: `GPUStagingTrimReport`, `GPUWindowProbe.trimStaging(keepBytes:maxDropBytes:)` with a `GPUPlatform` wrapper,
+  and `GPUStagingStats.droppedUnpresentedBytes`.
+
+#### Changed
+
+- `BTBHGPUStagingStats.reserved` has 6 entries (8 before): a host that reads or zeroes `reserved[6]` or `[7]` by index
+  changes that; the size and every other field's offset are 0.41.0's.
+
+#### Tests
+
+- `btbh_gpu_load_reserves_smoke`: the trim's refusals (nothing dropped, the report untouched); a pool grown by uploads
+  (16, 8, 6 and 5 MiB textures in the upload batch: chunks of 16, 8, 8 and 8 MiB) beside 4 reserved 4 MiB chunks:
+  `keep_bytes` at or above the unreserved bytes drops nothing; with a 6 MiB range lent, keep 0 drops the other 3 chunks
+  (`lent_chunks_kept` 1, 8 MiB above keep) and the last once it is handed back; a 1 MiB cap drops one chunk a call,
+  largest first, in 4 calls; a 16 MiB cap drops 16, then 8 + 8, then 8 MiB. Each report matches `_stats` before and
+  after, with no reserved chunk dropped, no chunk made and the budget unchanged. `dropped_unpresented_bytes` rises by
+  each drop, stays through a hidden window's frame and the first presented frame, and is 0 after the second. The smoke
+  now shows a window (the frames that present).
+- The order test: `BTBH_GPU_HAS_STAGING_TRIM`, the report's layout (248 bytes), the stats' new field at 64. Swift:
+  `testStagingTrimThroughSwift` (not run on Windows).
+
 ## [0.41.0] — 2026-12-08
 
 0.41.0: the load-screen reserves, for Be The Bullet Hell v2's first frames after a load (frames 0-3 after its kaiju

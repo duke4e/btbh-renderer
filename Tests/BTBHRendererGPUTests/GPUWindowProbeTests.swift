@@ -4356,6 +4356,56 @@ final class GPUWindowProbeTests: XCTestCase {
         XCTAssertThrowsError(try probe.reserveStaging(bytes: 1, largestUploadBytes: 1))
     }
 
+    /// (Since 0.42.0) The staging trim through Swift: keep above the pool drops nothing; keep 0 leaves the reserved
+    /// chunks (and the budget) and only lent ones beside them, the report agreeing with the stats; a shut-down probe
+    /// throws.
+    func testStagingTrimThroughSwift() throws {
+        XCTAssertEqual(BTBH_GPU_HAS_STAGING_TRIM, 1)
+        let probe = try GPUWindowProbe(
+            request: .platformDefault,
+            title: "BTBH staging trim",
+            width: 320,
+            height: 180,
+            hidden: true,
+            debugMode: true
+        )
+        var open = true
+        defer {
+            if open { probe.shutdown() }
+        }
+        let mib: UInt64 = 1024 * 1024
+        let reserved = try probe.reserveStaging(bytes: 16 * mib, largestUploadBytes: 4 * mib)
+        XCTAssertEqual(reserved.reservedChunks, 4)
+
+        let kept = try probe.trimStaging(keepBytes: reserved.pooledBytes, maxDropBytes: 0)
+        XCTAssertEqual(kept.droppedChunks, 0)
+        XCTAssertEqual(kept.droppedBytes, 0)
+        XCTAssertEqual(kept.bytesAboveKeep, 0)
+        XCTAssertEqual(kept.before, kept.after)
+
+        let trimmed = try probe.trimStaging(keepBytes: 0, maxDropBytes: 0)
+        XCTAssertEqual(trimmed.after.reservedChunks, 4, "reserved chunks are never dropped")
+        XCTAssertEqual(trimmed.after.reservedBytes, 16 * mib)
+        XCTAssertEqual(trimmed.after.budgetBytes, trimmed.before.budgetBytes, "the budget is unchanged")
+        XCTAssertEqual(
+            trimmed.bytesAboveKeep,
+            trimmed.after.pooledBytes - trimmed.after.reservedBytes,
+            "keep 0: what is left of the other chunks (lent, if an upload batch holds a range) is above keep"
+        )
+        XCTAssertEqual(trimmed.droppedBytes, trimmed.before.pooledBytes - trimmed.after.pooledBytes)
+        XCTAssertEqual(UInt64(trimmed.droppedChunks), trimmed.after.chunksDropped - trimmed.before.chunksDropped)
+        XCTAssertEqual(
+            trimmed.after.droppedUnpresentedBytes,
+            trimmed.before.droppedUnpresentedBytes + trimmed.droppedBytes
+        )
+        XCTAssertEqual(trimmed.lentChunksKept == 0, trimmed.bytesAboveKeep == 0, "no cap: only lent chunks are left")
+        XCTAssertEqual(try probe.stagingStats(), trimmed.after)
+
+        probe.shutdown()
+        open = false
+        XCTAssertThrowsError(try probe.trimStaging(keepBytes: 0, maxDropBytes: 0))
+    }
+
     /// (Since 0.40.0, RFC 0034) A texture update through Swift, batched and plain: whole, a region, and the refusals
     /// (a region outside the texture, too few bytes); the flag as Swift imports it.
     func testBatchedTextureUpdateThroughSwift() throws {

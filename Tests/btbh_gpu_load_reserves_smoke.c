@@ -1,6 +1,7 @@
 /* 0.41.0's load-screen reserves (for Be The Bullet Hell v2's kaiju picker: on an Adreno 650 a cold vkAllocateMemory
- * costs 15 to 30 ms per 64 MiB, so every allocation its first frames made moves to the load screen). Hidden windows, a
- * debug device; no scene, no shaders.
+ * costs 15 to 30 ms per 64 MiB, so every allocation its first frames made moves to the load screen), and 0.42.0's
+ * staging trim (v2 gives the pool's idle growth back at a load screen's end). Hidden windows (the trim's check shows
+ * one, to present frames), a debug device; no scene, no shaders.
  * - The staging reserve (btbh_gpu_window_staging_reserve, _stats): refusals with nothing made (a NULL window or stats,
  *   bytes or the largest upload above BTBH_GPU_STAGING_RESERVE_MAX_BYTES, chunks past the caps); a reserve makes the
  *   chunks its size needs (2 x 32 MiB for 64 MiB with a 32 MiB upload), the same call again makes none, a smaller one
@@ -8,6 +9,15 @@
  *   1 MiB) take ranges of the reserved chunks (no chunk made); reserve(0, 0) releases them to the budget's trim. At
  *   BTBH_GPU_LOG_LOADS=2 with SDL's per-thread counters (patches/sdl-vk-pipeline-cache.patch, memory counters version
  *   2) each chunk made has its line, purpose=staging_reserve.
+ * - The staging trim (0.42.0, btbh_gpu_window_staging_trim): refusals with nothing dropped and the report untouched (a
+ *   NULL window, one not claimed, a device NULL or shut down, another device holding the pool); a pool grown by uploads
+ *   (16, 8, 6 and 5 MiB textures in the upload batch: chunks of 16, 8, 8 and 8 MiB) with 4 reserved 4 MiB chunks:
+ *   keep_bytes at or above the unreserved bytes drops nothing; with a range lent (acquired, not submitted) keep 0 drops
+ *   every other unreserved chunk, counts the lent one in lent_chunks_kept and bytes_above_keep, and drops it once it is
+ *   handed back; a cap smaller than a chunk drops one chunk a call, largest first, until bytes_above_keep is 0; a 16
+ *   MiB cap drops 16 MiB, then 8 + 8, then 8. Every report agrees with _stats before and after, never drops a reserved
+ *   chunk or changes the budget. dropped_unpresented_bytes rises by each drop, stays through a frame of a hidden window
+ *   (it presents nothing) and through the shown window's first presented frame, and is 0 after its second.
  * - Named allocations: a render target over 64 MiB (4096x4160, 65 MiB) made outside a load call prints a
  *   BTBH_GPU_ALLOC line: origin=host, its site, allocs=1, request=image, size_class=large.
  * - Per-thread counts: a texture over 64 MiB made on another thread counts in that thread's load line
@@ -30,6 +40,7 @@
 #include <SDL3/SDL_thread.h>
 
 #include <assert.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,27 +61,34 @@ static void expect(bool condition, const char *what) {
     assert(condition);
 }
 
-static BTBHGPUWindow *open_window(BTBHGPUDevice *device) {
+/* A window claimed by `device` (NULL: not claimed); shown when `hidden` is false (a frame presents only there). */
+static BTBHGPUWindow *open_window_as(BTBHGPUDevice *device, bool hidden) {
     const BTBHGPUWindowDescriptor descriptor = {
         .title = "BTBH load reserves smoke",
         .width = 320,
         .height = 180,
-        .hidden = 1,
+        .hidden = hidden ? 1 : 0,
         .high_pixel_density = 0,
     };
     BTBHGPUWindowReport report;
     memset(&report, 0, sizeof(report));
     BTBHGPUWindow *window = btbh_gpu_window_create(&descriptor, &report);
     assert(window != NULL);
-    assert(btbh_gpu_window_claim(device, window, &report) == BTBH_GPU_OK);
+    if (device != NULL) {
+        assert(btbh_gpu_window_claim(device, window, &report) == BTBH_GPU_OK);
+    }
     return window;
+}
+
+static BTBHGPUWindow *open_window(BTBHGPUDevice *device) {
+    return open_window_as(device, true);
 }
 
 static BTBHGPUStagingStats stats_of(BTBHGPUWindow *window) {
     BTBHGPUStagingStats stats;
     memset(&stats, 0xab, sizeof(stats));
     assert(btbh_gpu_window_staging_stats(window, &stats) == BTBH_GPU_OK);
-    for (uint32_t index = 0u; index < 8u; ++index) {
+    for (uint32_t index = 0u; index < 6u; ++index) {
         assert(stats.reserved[index] == 0u);
     }
     assert(stats.reserved_chunks <= stats.chunks && stats.chunks <= 16u);
@@ -209,6 +227,235 @@ static void check_staging_reserve(BTBHGPUDevice *device, bool counted) {
     expect(stats.chunks_made == made_at_cap && stats.reserved_chunks == 8u, "  with nothing made");
     assert(btbh_gpu_window_staging_reserve(window, 0u, 0u, &stats) == BTBH_GPU_OK);
     assert(stats.reserved_chunks == 0u && stats.pooled_bytes <= start.budget_bytes);
+    btbh_gpu_window_destroy(window);
+}
+
+/* ------------------------------------------------------------------------------------------------- the trim */
+
+/* A trim that works, its report checked against _stats before and after. */
+static BTBHGPUStagingTrimReport trim_of(BTBHGPUWindow *window, uint64_t keep_bytes, uint64_t max_drop_bytes) {
+    const BTBHGPUStagingStats before = stats_of(window);
+    BTBHGPUStagingTrimReport report;
+    memset(&report, 0xab, sizeof(report));
+    assert(btbh_gpu_window_staging_trim(window, keep_bytes, max_drop_bytes, &report) == BTBH_GPU_OK);
+    const BTBHGPUStagingStats after = stats_of(window);
+    assert(memcmp(&report.before, &before, sizeof(before)) == 0 && memcmp(&report.after, &after, sizeof(after)) == 0);
+    for (uint32_t index = 0u; index < 8u; ++index) {
+        assert(report.reserved[index] == 0u);
+    }
+    assert(report.dropped_chunks == after.chunks_dropped - before.chunks_dropped &&
+        report.dropped_chunks == before.chunks - after.chunks &&
+        report.dropped_bytes == before.pooled_bytes - after.pooled_bytes);
+    /* No reserved chunk dropped, the budget unchanged, nothing made; every drop counted as unpresented. */
+    assert(after.reserved_chunks == before.reserved_chunks && after.reserved_bytes == before.reserved_bytes &&
+        after.budget_bytes == before.budget_bytes && after.chunks_made == before.chunks_made);
+    assert(after.dropped_unpresented_bytes == before.dropped_unpresented_bytes + report.dropped_bytes);
+    const uint64_t unreserved = after.pooled_bytes - after.reserved_bytes;
+    assert(report.bytes_above_keep == (unreserved > keep_bytes ? unreserved - keep_bytes : 0u));
+    assert(report.bytes_above_keep != 0u || report.lent_chunks_kept == 0u);
+    /* A cap: at most max_drop_bytes, or a single chunk. */
+    assert(max_drop_bytes == 0u || report.dropped_bytes <= max_drop_bytes || report.dropped_chunks == 1u);
+    return report;
+}
+
+/* Grows the pool with uploads: textures of 16, 8, 6 and 5 MiB, made in the upload batch (which holds each range lent
+   until it is submitted, so each takes a chunk of its own: 16, 8, 8 and 8 MiB; none fits a 4 MiB reserved chunk; 35
+   MiB lent, under the batch's cap of half the 128 MiB budget), then the GPU idle. */
+static void grow_pool(BTBHGPUWindow *window) {
+    static const uint32_t sizes[4][2] = { { 2048u, 2048u }, { 2048u, 1024u }, { 1536u, 1024u }, { 1280u, 1024u } };
+    BTBHGPUTexture *textures[4];
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        textures[index] = make_texture(window, sizes[index][0], sizes[index][1], 11u + index);
+    }
+    assert(btbh_gpu_wait_for_idle(window->device->gpu));
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        btbh_gpu_texture_destroy(textures[index]);
+    }
+}
+
+/* A frame cleared and presented (a hidden window's presents nothing). */
+static void present(BTBHGPUWindow *window) {
+    BTBHGPUWindowReport report;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_window_present_clear(window, 18u, 52u, 86u, 255u, &report) == BTBH_GPU_OK);
+}
+
+/* dropped_unpresented_bytes after `dropped` bytes of drops since the last presented frame: the same through a hidden
+   window's frame and the first presented one, 0 after the second. */
+static void check_presented(BTBHGPUWindow *shown, BTBHGPUWindow *hidden, uint64_t dropped, const char *what) {
+    const uint64_t before = stats_of(shown).dropped_unpresented_bytes;
+    present(hidden);
+    const uint64_t after_hidden = stats_of(shown).dropped_unpresented_bytes;
+    present(shown);
+    const uint64_t after_first = stats_of(shown).dropped_unpresented_bytes;
+    present(shown);
+    const uint64_t after_second = stats_of(shown).dropped_unpresented_bytes;
+    printf("  dropped_unpresented_bytes %llu, after a hidden window's frame %llu, after a presented frame %llu, after "
+        "a second %llu\n", (unsigned long long)before, (unsigned long long)after_hidden,
+        (unsigned long long)after_first, (unsigned long long)after_second);
+    expect(before == dropped && after_hidden == dropped && after_first == dropped && after_second == 0u, what);
+}
+
+static void check_staging_trim(BTBHGPUDevice *device) {
+    puts("-- the staging trim");
+    BTBHGPUWindow *window = open_window_as(device, false);
+    BTBHGPUWindow *hidden = open_window(device);
+    const BTBHGPUStagingStats start = stats_of(window);
+    expect(BTBH_GPU_HAS_STAGING_TRIM == 1 && sizeof(BTBHGPUStagingStats) == 96u &&
+        offsetof(BTBHGPUStagingStats, dropped_unpresented_bytes) == 64u && sizeof(BTBHGPUStagingTrimReport) == 248u,
+        "BTBH_GPU_HAS_STAGING_TRIM; the stats keep their 96 bytes, the new field at 64; the report 248 bytes");
+
+    /* Refusals: SDL's error set, nothing dropped, the report untouched. (Stand-ins of the window and its device, so
+       the real ones are left as they are.) */
+    BTBHGPUStagingTrimReport report;
+    BTBHGPUStagingTrimReport untouched;
+    memset(&untouched, 0xab, sizeof(untouched));
+    memcpy(&report, &untouched, sizeof(report));
+    SDL_ClearError();
+    expect(btbh_gpu_window_staging_trim(NULL, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT &&
+        SDL_GetError()[0] != '\0' && memcmp(&report, &untouched, sizeof(report)) == 0,
+        "trim: a NULL window is refused (SDL's error set, the report untouched)");
+    BTBHGPUWindow *unclaimed = open_window_as(NULL, true);
+    expect(btbh_gpu_window_staging_trim(unclaimed, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT &&
+        memcmp(&report, &untouched, sizeof(report)) == 0, "  and a window not claimed");
+    btbh_gpu_window_destroy(unclaimed);
+    BTBHGPUWindow *stand_in = malloc(sizeof(*stand_in));
+    assert(stand_in != NULL);
+    memcpy(stand_in, window, sizeof(*stand_in));
+    BTBHGPUDevice stand_in_device = *window->device;
+    stand_in->device = NULL;
+    expect(btbh_gpu_window_staging_trim(stand_in, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT,
+        "  and a window whose device is NULL");
+    stand_in->device = &stand_in_device;
+    stand_in_device.shutdown = true;
+    expect(btbh_gpu_window_staging_trim(stand_in, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT,
+        "  and one whose device is shut down");
+    static int other_gpu;
+    stand_in_device.shutdown = false;
+    stand_in_device.gpu = (SDL_GPUDevice *)(void *)&other_gpu;
+    SDL_ClearError();
+    expect(btbh_gpu_window_staging_trim(stand_in, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT &&
+        strstr(SDL_GetError(), "another device") != NULL && memcmp(&report, &untouched, sizeof(report)) == 0,
+        "  and one whose device isn't the pool's (another device has it)");
+    free(stand_in);
+    const BTBHGPUStagingStats refused = stats_of(window);
+    expect(refused.chunks_dropped == start.chunks_dropped && refused.pooled_bytes == start.pooled_bytes,
+        "  with nothing dropped");
+
+    /* A pool of uploads' chunks (a 128 MiB budget) and 4 reserved 4 MiB chunks. */
+    assert(btbh_gpu_wait_for_idle(window->device->gpu));
+    assert(btbh_gpu_window_staging_reserve(window, 0u, 0u, NULL) == BTBH_GPU_OK);
+    assert(btbh_gpu_device_set_upload_staging_budget(device, 0u) == BTBH_GPU_OK);
+    assert(stats_of(window).chunks == 0u);
+    assert(btbh_gpu_device_set_upload_staging_budget(device, (uint32_t)(128u * MIB)) == BTBH_GPU_OK);
+    grow_pool(window);
+    BTBHGPUStagingStats stats;
+    assert(btbh_gpu_window_staging_reserve(window, 16u * MIB, 4u * MIB, &stats) == BTBH_GPU_OK);
+    const uint32_t grown = stats.chunks - stats.reserved_chunks;
+    const uint64_t unreserved = stats.pooled_bytes - stats.reserved_bytes;
+    printf("the pool: %u chunks, %llu bytes; %u reserved (%llu bytes), the uploads' %u (%llu bytes, largest %llu)\n",
+        (unsigned)stats.chunks, (unsigned long long)stats.pooled_bytes, (unsigned)stats.reserved_chunks,
+        (unsigned long long)stats.reserved_bytes, (unsigned)grown, (unsigned long long)unreserved,
+        (unsigned long long)stats.largest_chunk_bytes);
+    expect(stats.reserved_chunks == 4u && stats.reserved_bytes == 16u * MIB && grown == 4u && unreserved == 40u * MIB &&
+        stats.largest_chunk_bytes == 16u * MIB,
+        "uploads grew the pool (16, 8, 6 and 5 MiB textures: chunks of 16, 8, 8, 8 MiB), then 4 x 4 MiB reserved");
+    /* Every drop so far freed: presented frames until dropped_unpresented_bytes is 0 (the setup's drops, by the
+       budget's trim without the fences polled first, count until a frame after the pool saw the GPU done: 3 frames). */
+    uint32_t frames = 0u;
+    while (stats_of(window).dropped_unpresented_bytes != 0u && frames < 4u) {
+        present(window);
+        frames += 1u;
+    }
+    expect(stats_of(window).dropped_unpresented_bytes == 0u && frames <= 3u,
+        "dropped_unpresented_bytes: the earlier drops freed after at most 3 presented frames");
+
+    /* keep_bytes at or above the unreserved bytes: nothing to drop. */
+    BTBHGPUStagingTrimReport trimmed = trim_of(window, unreserved + MIB, 0u);
+    expect(trimmed.dropped_chunks == 0u && trimmed.dropped_bytes == 0u && trimmed.bytes_above_keep == 0u &&
+        memcmp(&trimmed.before, &trimmed.after, sizeof(trimmed.before)) == 0,
+        "keep_bytes above the unreserved bytes drops nothing");
+    trimmed = trim_of(window, unreserved, 0u);
+    expect(trimmed.dropped_chunks == 0u && trimmed.bytes_above_keep == 0u, "  nor keep_bytes at them");
+
+    /* A range lent (acquired, not yet submitted: as an upload batch's before its flush), 6 MiB: from an 8 MiB chunk of
+       the uploads' (a reserved one doesn't hold it). keep 0 drops every other unreserved chunk. */
+    const uint64_t reserved_lends = btbh_gpu_staging_test_reserved_lends();
+    uint32_t offset = 0u;
+    SDL_GPUTransferBuffer *lent = btbh_gpu_staging_acquire(window->device->gpu, (uint32_t)(6u * MIB), &offset);
+    assert(lent != NULL);
+    expect(btbh_gpu_staging_test_reserved_lends() == reserved_lends && stats_of(window).chunks == stats.chunks,
+        "a 6 MiB range lent from one of the uploads' chunks (no chunk made)");
+    trimmed = trim_of(window, 0u, 0u);
+    printf("  keep 0: %u chunks dropped (%llu bytes), %u lent kept, %llu bytes above keep\n",
+        (unsigned)trimmed.dropped_chunks, (unsigned long long)trimmed.dropped_bytes,
+        (unsigned)trimmed.lent_chunks_kept, (unsigned long long)trimmed.bytes_above_keep);
+    expect(trimmed.dropped_chunks == grown - 1u && trimmed.dropped_bytes == 32u * MIB &&
+        trimmed.lent_chunks_kept == 1u && trimmed.bytes_above_keep == 8u * MIB &&
+        trimmed.after.chunks == stats.reserved_chunks + 1u && trimmed.after.reserved_chunks == 4u,
+        "keep 0, no cap: every unreserved chunk dropped but the lent one (lent_chunks_kept 1, its 8 MiB above keep)");
+    uint64_t dropped = trimmed.dropped_bytes;
+    btbh_gpu_staging_abandon(window->device->gpu, lent);
+    trimmed = trim_of(window, 0u, 0u);
+    expect(trimmed.dropped_chunks == 1u && trimmed.lent_chunks_kept == 0u && trimmed.bytes_above_keep == 0u &&
+        trimmed.after.chunks == stats.reserved_chunks && trimmed.after.pooled_bytes == stats.reserved_bytes,
+        "  handed back, it goes: only the reserved chunks are left");
+    dropped += trimmed.dropped_bytes;
+    expect(dropped == unreserved, "  the drops add up to the uploads' chunks");
+    check_presented(window, hidden, dropped,
+        "dropped_unpresented_bytes: every drop's bytes, through a hidden window's frame and one presented frame; "
+        "0 after the second");
+
+    /* A cap smaller than a chunk: one chunk a call, largest first, until bytes_above_keep is 0. */
+    grow_pool(window);
+    stats = stats_of(window);
+    const uint32_t regrown = stats.chunks - stats.reserved_chunks;
+    uint32_t calls = 0u;
+    uint64_t last = UINT64_MAX;
+    bool one_each = true;
+    dropped = 0u;
+    do {
+        trimmed = trim_of(window, 0u, MIB);
+        calls += 1u;
+        one_each = one_each && trimmed.dropped_chunks == 1u && trimmed.dropped_bytes <= last;
+        last = trimmed.dropped_bytes;
+        dropped += trimmed.dropped_bytes;
+        assert(calls <= 16u);
+    } while (trimmed.bytes_above_keep > 0u);
+    printf("  a 1 MiB cap: %u chunks of the uploads' (%llu bytes) in %u calls\n", (unsigned)regrown,
+        (unsigned long long)dropped, (unsigned)calls);
+    expect(regrown == 4u && one_each && calls == regrown && dropped == 40u * MIB &&
+        trimmed.after.chunks == stats.reserved_chunks,
+        "a cap smaller than a chunk drops one chunk a call, largest first, until bytes_above_keep is 0");
+    trimmed = trim_of(window, 0u, MIB);
+    expect(trimmed.dropped_chunks == 0u && trimmed.bytes_above_keep == 0u, "  then nothing (BTBH_GPU_OK)");
+    check_presented(window, hidden, dropped, "  and its drops are freed after two presented frames");
+
+    /* A 16 MiB cap: the 16 MiB chunk, then 8 + 8 MiB (they fit), then 8 MiB. */
+    grow_pool(window);
+    stats = stats_of(window);
+    calls = 0u;
+    uint32_t chunks_by_call[16] = { 0u };
+    uint64_t bytes_by_call[16] = { 0u };
+    do {
+        assert(calls < 16u);
+        trimmed = trim_of(window, 0u, 16u * MIB);
+        chunks_by_call[calls] = trimmed.dropped_chunks;
+        bytes_by_call[calls] = trimmed.dropped_bytes;
+        calls += 1u;
+    } while (trimmed.bytes_above_keep > 0u);
+    printf("  a 16 MiB cap: %u chunks in %u calls\n", (unsigned)(stats.chunks - stats.reserved_chunks),
+        (unsigned)calls);
+    expect(calls == 3u && chunks_by_call[0] == 1u && bytes_by_call[0] == 16u * MIB && chunks_by_call[1] == 2u &&
+        bytes_by_call[1] == 16u * MIB && chunks_by_call[2] == 1u && bytes_by_call[2] == 8u * MIB &&
+        trimmed.after.chunks == stats.reserved_chunks,
+        "a 16 MiB cap drops 16 MiB, then 8 + 8 MiB, then 8 MiB: never past the cap but a single chunk");
+
+    /* The pool as it was: the reserve released, the budget back. */
+    assert(btbh_gpu_wait_for_idle(window->device->gpu));
+    assert(btbh_gpu_window_staging_reserve(window, 0u, 0u, NULL) == BTBH_GPU_OK);
+    assert(btbh_gpu_device_set_upload_staging_budget(device, (uint32_t)start.budget_bytes) == BTBH_GPU_OK);
+    btbh_gpu_window_destroy(hidden);
     btbh_gpu_window_destroy(window);
 }
 
@@ -377,6 +624,7 @@ int main(void) {
     printf("SDL's per-thread memory counters (patches/sdl-vk-pipeline-cache.patch, version 2): %s\n",
         counted ? "available" : "n/a");
     check_staging_reserve(device, counted);
+    check_staging_trim(device);
     if (counted) {
         check_named_render_target(device);
         check_per_thread(device);
