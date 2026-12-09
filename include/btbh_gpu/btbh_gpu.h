@@ -1707,7 +1707,13 @@ enum {
      * reaches the shaders as a bit of a uniform word and adds no pipeline. Needs this release's scene shaders
      * (production_model*.frag, production_model_unlit.frag and production_rc_material_source.frag); older ones ignore
      * it, and the instance draws powered. */
-    BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR = 1u << 6
+    BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR = 1u << 6,
+    /* RFC 0036 (since 0.44.0, asked for by Be The Bullet Hell v2): the batch keeps today's shading under the window's
+     * cel look (btbh_gpu_window_scene_set_cel_look): it draws byte for byte as with the look off. Ignored without a
+     * look, and by a batch the look leaves alone anyway (transparent, unlit, water, glints, ice, particles, FX cards,
+     * refraction, glass and lamp lenses). The flags byte's last bit: the next batch flag takes ssao_reserved[0] as a
+     * third flags byte. A renderer before 0.44.0 refuses the bit (unknown): check BTBH_GPU_SCENE_HAS_CEL_LOOK. */
+    BTBH_GPU_SCENE_BATCH_NO_CEL = 1u << 7
 };
 
 /* Defined when BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW exists (since 0.10.0). */
@@ -1944,8 +1950,9 @@ enum {
     BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE = 1u << 6,
     /* RFC 0028 (since 0.31.0, asked for by Be The Bullet Hell v2 for its "Behind buildings: Above kaiju" camera, so that
      * only what stands at or above the kaiju's highest point fades): a dithered height fade on an opaque batch. The
-     * flags2 byte's last bit (the next batch flag takes ssao_reserved[0] as a third flags byte); the batch kept its 288
-     * bytes (296 since 0.43.0's water_flow).
+     * flags2 byte's last bit; the batch kept its 288 bytes (296 since 0.43.0's water_flow). (RFC 0036's decision 15:
+     * the next batch flag after it was flags bit 7, BTBH_GPU_SCENE_BATCH_NO_CEL, since 0.44.0; the one after that takes
+     * ssao_reserved[0] as a third flags byte.)
      * - The rule: each instance's custom y is a height H and its custom z an amount F (clamped to 0..1). A fragment
      *   whose world y (after height_lift, before world_curvature: the lifted, unbent y) lies at or above H is cut where
      *   s = F (1 - A) r exceeds its pixel's place in a 4 x 4 ordered pattern on the render target's pixels (the SHATTER
@@ -5851,6 +5858,132 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
 #define BTBH_GPU_SCENE_HAS_COVER 1
 /* Defined when BTBH_GPU_SCENE_COVER_LAYER_BATCH_TINT exists (since 0.19.1). */
 #define BTBH_GPU_SCENE_HAS_COVER_BATCH_TINT 1
+
+/* The cel look (RFC 0036 phase 1, since 0.44.0, asked for by Be The Bullet Hell v2): an opt-in toon look for the whole
+   scene, set per frame. Its items, each turned on by its bit in BTBHGPUSceneCelLook.flags:
+   - BANDS: the sun's diffuse light in two or three flat bands (band_shades), its shadow and the spot occluder's share
+     inside the band; the fill, the spot and the lamps band their N.L with the same thresholds and keep their smooth
+     falloff. Disney's retro-reflection terms are dropped. Point lights stay as they are.
+   - HARD_SHADOWS: the sun's visibility (its shadow, the particles' and the clouds') thresholded at 0.5.
+   - SHADOW_TINT: the diffuse light (ambient, sun, fill; not emission, not specular) takes shadow_tint in the darkest
+     band, toward 1 in the lit one.
+   - SPECULAR: a hard highlight in place of the GGX lobe (sun, fill, spot, lamps): specular_strength times F0 where the
+     lobe passes specular_threshold of its peak, only where the light reaches; strength 0 draws no specular.
+   - AMBIENT: the sky's light flattened toward its average (ambient_gradient) and its reflection scaled
+     (ambient_reflection).
+   - AO_STEPS: the ambient occlusion (the HBAO's, the SSAO's and the material's) quantized to ao_steps levels.
+   - RIM: a rim light on the albedo (rim_color x rim_strength, a light's energy as the sun's), where 1 - |N.V| passes
+     rim_width; BTBH_GPU_SCENE_SURFACE_RIM batches keep their own rim instead.
+   - GRADE: vibrance after the saturation, and with PBR Neutral its desaturation and shoulder (tone_keep_saturation,
+     tone_shoulder_start: the HDR knee follows the shoulder), and a posterize of the display value (posterize_levels,
+     before the dither; with HDR output the SDR part before the highlight lift).
+   The shading items (all but GRADE) apply to the opaque pass's lit draws of surface NONE, GLITTER_STATIC, DISSOLVE,
+   SHATTER, GLITTER and RIM drawn with the full scene files, without BTBH_GPU_SCENE_BATCH_NO_CEL, a water flow or a
+   glass or lamp-lens detail (detail_parameters[3] 5 or 6). Everything else draws byte for byte as with the look off:
+   transparent and refracting batches, unlit ones, WATER, PIXEL_WATER, GLINTS, ICE, the particles, FX cards; emission is
+   never banded; the radiance cascades' bounce is added after the bands, unbanded. A lean frame
+   (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the shading items (the lean files are unchanged); GRADE and
+   AO_STEPS apply there too. A look whose flags are 0, NULL and a window that never calls the setter draw byte for byte
+   as without it. The look adds no shader file and no pipeline: switching it, any item or any field, per frame costs
+   nothing but the 192 bytes copied. */
+enum {
+    BTBH_GPU_SCENE_CEL_BANDS = 1u << 0,
+    BTBH_GPU_SCENE_CEL_HARD_SHADOWS = 1u << 1,
+    BTBH_GPU_SCENE_CEL_SHADOW_TINT = 1u << 2,
+    BTBH_GPU_SCENE_CEL_SPECULAR = 1u << 3,
+    BTBH_GPU_SCENE_CEL_AMBIENT = 1u << 4,
+    BTBH_GPU_SCENE_CEL_AO_STEPS = 1u << 5,
+    BTBH_GPU_SCENE_CEL_RIM = 1u << 6,
+    BTBH_GPU_SCENE_CEL_GRADE = 1u << 7,
+    /* RFC 0036 phase 2 (0.45.0): the ink outlines and the kaiju group's own style. Refused in this release. */
+    BTBH_GPU_SCENE_CEL_INK = 1u << 8,
+    BTBH_GPU_SCENE_CEL_INK_GROUP = 1u << 9
+};
+
+/* The window's cel look (btbh_gpu_window_scene_set_cel_look). 192 bytes, no pointer, the same on 32 and 64 bits:
+   flags 0, band_count 4, band_thresholds 8, band_shades 16, band_softness 28, normal_detail 32, specular_threshold 36,
+   specular_strength 40, shadow_tint 44, ambient_gradient 56, ambient_reflection 60, ao_steps 64, rim_color 68,
+   rim_strength 80, rim_width 84, rim_softness 88, vibrance 92, tone_keep_saturation 96, tone_shoulder_start 100,
+   posterize_levels 104, ink_color 108, ink_opacity 120, ink_thickness 124, ink_depth_threshold 128,
+   ink_crease_degrees 132, ink_fade_start 136, ink_fade_end 140, ink_group_stencil 144, ink_group_color 148,
+   ink_group_opacity 160, ink_group_thickness 164, reserved 168. Every float must be finite; the fields of an item whose
+   bit is clear are otherwise ignored. btbh_gpu_scene_cel_look_defaults fills RFC 0036's starting set. */
+typedef struct BTBHGPUSceneCelLook {
+    uint32_t flags;                 /* BTBH_GPU_SCENE_CEL_* bits */
+    uint32_t band_count;            /* 2 or 3; 0 means 3 */
+    /* Where each brighter band starts, in N.L times the light's visibility, 0..1, ascending with three bands (two use
+       band_thresholds[0] alone). */
+    float band_thresholds[2];
+    /* The light each band keeps, dark to lit, 0..4 (1 is today's at full light; two bands use [0] and [2]). */
+    float band_shades[3];
+    /* A band edge's half-width in N.L, 0..0.5; 0 means 1/32 (HARD_SHADOWS' and SPECULAR's edges too). */
+    float band_softness;
+    float normal_detail;            /* 0..1: 0 the vertex normal, 1 the shading normal (BANDS, AMBIENT, RIM) */
+    float specular_threshold;       /* 0..1 of the lobe's peak */
+    float specular_strength;        /* 0..16; 0: no specular */
+    float shadow_tint[3];           /* the diffuse light's colour in the darkest band, linear, each 0..2 */
+    float ambient_gradient;         /* 0..1: 0 flat (the sky light's average), 1 today's */
+    float ambient_reflection;       /* 0..1: the sky reflection's share */
+    uint32_t ao_steps;              /* 1..8 with AO_STEPS: 1 no occlusion, 2..8 levels */
+    float rim_color[3];             /* linear, each 0..1 */
+    float rim_strength;             /* 0..16, a light's energy */
+    float rim_width;                /* 0..1: where 1 - |N.V| starts the rim; 0 means 0.6 */
+    float rim_softness;             /* 0..0.5; 0 means 0.05 */
+    float vibrance;                 /* -1..1; 0 none */
+    float tone_keep_saturation;     /* 0..1: 0 PBR Neutral's desaturation, 1 none (PBR Neutral only) */
+    float tone_shoulder_start;      /* 0..0.95: PBR Neutral's compression start; 0 means 0.76 (PBR Neutral only) */
+    uint32_t posterize_levels;      /* 0 off, 2..32 */
+    /* RFC 0036 phase 2 (0.45.0), not drawn in this release (finite, otherwise ignored). */
+    float ink_color[3];
+    float ink_opacity;
+    float ink_thickness;
+    float ink_depth_threshold;
+    float ink_crease_degrees;
+    float ink_fade_start;
+    float ink_fade_end;
+    uint32_t ink_group_stencil;
+    float ink_group_color[3];
+    float ink_group_opacity;
+    float ink_group_thickness;
+    uint32_t reserved[6];           /* 0 */
+} BTBHGPUSceneCelLook;
+
+/* Sets the cel look the window's following scene presents draw (present_instances, _with_visibility, present_views,
+   render_to_target and its target views; one look for every view). It is copied at the call and kept until the next
+   call; NULL (or flags 0) clears it. It changes no pipeline: calling it every frame is fine, and needs no prewarm.
+   - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the look it had: a NULL window; an unknown flag; INK or INK_GROUP
+     (phase 2's); a float that isn't finite; for an item whose bit is set, a field outside its range above (BANDS:
+     band_count, band_thresholds (and their order), band_shades, band_softness, normal_detail; HARD_SHADOWS:
+     band_softness; SHADOW_TINT: shadow_tint; SPECULAR: specular_threshold, specular_strength, band_softness; AMBIENT:
+     ambient_gradient, ambient_reflection, normal_detail; AO_STEPS: ao_steps; RIM: rim_color, rim_strength, rim_width,
+     rim_softness, normal_detail; GRADE: vibrance, tone_keep_saturation, tone_shoulder_start, posterize_levels);
+     reserved not 0. report may be NULL. Otherwise only its result and message are written; the message names the
+     field.
+   - A present (or render, prewarm) whose post tone-maps with Reinhard or ACES fails with BTBH_GPU_INVALID_ARGUMENT
+     while the look has GRADE and tone_keep_saturation or tone_shoulder_start isn't 0 (they are PBR Neutral's).
+   - Needs this release's shaders: the scene files (production_model.frag and its _2d_shadows, _unshadowed, _rc, _cover
+     and _fade siblings, which declare the look's words in fragment slot 3), the post tail's (production_post.frag,
+     production_lut.frag, production_tilt_shift.frag and their _hdr forms) and the occlusion's resolves
+     (production_hbao_resolve.frag, production_ssao_resolve.frag).
+   Call it on the thread that presents, between presents. */
+BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneCelLook *look,
+    BTBHGPUSceneReport *report
+);
+
+/* Fills `look` with RFC 0036's starting set (its decision 8): flags BANDS, SPECULAR, AMBIENT, AO_STEPS, RIM and GRADE;
+   3 bands at 0.2 and 0.55, shades 0.35, 0.7 and 1, softness 1/32, normal detail 0.3; specular threshold 0.5, strength
+   0.6; shadow tint 1, 1, 1 (SHADOW_TINT and HARD_SHADOWS off: pick a tint); ambient gradient 0.25, reflection 0.2; 3
+   AO steps; rim white, strength 0.4, width 0.6, softness 0.05; vibrance 0.2, keep saturation 1, shoulder 0.85 (PBR
+   Neutral's: with Reinhard or ACES clear both tone fields); no posterize; the ink's fields at its starting set too
+   (1.5 pixels, black, opacity 0.9, depth threshold 0.03, creases 45 degrees, fade 120 to 220), its bits clear. NULL
+   is ignored. */
+void btbh_gpu_scene_cel_look_defaults(BTBHGPUSceneCelLook *look);
+
+/* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
+   BTBH_GPU_SCENE_CEL_* bits and BTBH_GPU_SCENE_BATCH_NO_CEL exist (RFC 0036 phase 1, since 0.44.0). */
+#define BTBH_GPU_SCENE_HAS_CEL_LOOK 1
 
 /* Lit volumes (RFC 0019 phase 1, asked for by Be The Bullet Hell v2 and CHIMERA, after IO Interactive's Smolder): fog,
    height fog, media the game shapes with a texture over the world (fog of war, gas) and up to 128 small analytic volumes

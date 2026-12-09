@@ -445,6 +445,8 @@ struct BTBHGPUWindow {
     bool hdr_scene_tone_known;
     uint32_t hdr_scene_tonemap_mode;
     float hdr_scene_tonemap_white;
+    /* (RFC 0036, since 0.44.0: that present's cel look's compression start, btbh_cel_tone_start: 0 for the curve's.) */
+    float hdr_scene_tone_start;
     /* The automatic peak took the Wine fallback (gamescope's 1499 as 800), logged once (since 0.21.0). */
     bool hdr_wine_peak_logged;
     uint32_t hdr_serial;
@@ -494,6 +496,10 @@ struct BTBHGPUWindow {
        (copied), kept until the next call, for every scene present and render into a target; cover_set false: none. */
     BTBHGPUSceneCover cover;
     bool cover_set;
+    /* The cel look (RFC 0036 phase 1, since 0.44.0; btbh_gpu_scene.c, btbh_gpu_cel.h): what
+       btbh_gpu_window_scene_set_cel_look set (copied), kept until the next call, for every scene present and render
+       into a target; zeroed (flags 0): none. */
+    BTBHGPUSceneCelLook cel_look;
     /* Lit volumes (RFC 0019 phase 1; btbh_gpu_scene.c): what btbh_gpu_window_scene_set_volumes set (copied, its volumes
        into volume_list, which volumes.volumes then points at), kept until the next call, for the window's frames;
        volumes_set false: none. volume_report: what the window's last frame drew of them. */

@@ -11,6 +11,7 @@
 #include "btbh_gpu_fx_card.h"
 #include "btbh_gpu_distortion.h"
 #include "btbh_gpu_cover.h"
+#include "btbh_gpu_cel.h"
 #include "btbh_gpu_volumes.h"
 
 #include <float.h>
@@ -286,14 +287,27 @@ typedef struct BTBHGPUPostUniforms {
 
 /* RFC 0017: the HDR post tail's block (production_post.frag.hlsl and production_tilt_shift.frag.hlsl with
    BTBH_HDR_OUTPUT): the post block, then the highlight gain's numbers (hdr_tone: P, the knee m_k, the shoulder tau, the
-   tail's peak P^(1/2.2); hdr_misc: x 1 to write the scene's heat into alpha). The shaders read hdr_tone at byte 272. */
+   tail's peak P^(1/2.2); hdr_misc: x 1 to write the scene's heat into alpha). The shaders read hdr_tone at byte 272.
+   RFC 0036 (since 0.44.0): then the cel look's grading (btbh_cel_grade_pack: vibrance, keep saturation, the
+   compression's start, the posterize levels; all 0 without GRADE) at byte 304, which the post tail's SDR files read
+   too (they declare the HDR words as unused): both classes push the whole 320 bytes. */
 typedef struct BTBHGPUPostHDRUniforms {
     BTBHGPUPostUniforms post;
     float hdr_tone[4];
     float hdr_misc[4];
+    float cel_grade[4];
 } BTBHGPUPostHDRUniforms;
 SDL_COMPILE_TIME_ASSERT(btbh_gpu_post_uniforms_size, sizeof(BTBHGPUPostUniforms) == 272u);
-SDL_COMPILE_TIME_ASSERT(btbh_gpu_post_hdr_uniforms_size, sizeof(BTBHGPUPostHDRUniforms) == 304u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_post_hdr_uniforms_size, sizeof(BTBHGPUPostHDRUniforms) == 320u);
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_post_cel_grade_offset, offsetof(BTBHGPUPostHDRUniforms, cel_grade) == 304u);
+
+/* RFC 0036 (since 0.44.0): the SSAO resolve's block (production_ssao_resolve.frag.hlsl, BTBH_SSR_PASS 0): the post
+   block, then ao_resolve (x the cel look's AO steps, btbh_cel_ao_steps: 0 none; yzw 0) at byte 272. */
+typedef struct BTBHGPUSSAOResolveUniforms {
+    BTBHGPUPostUniforms post;
+    float ao_resolve[4];
+} BTBHGPUSSAOResolveUniforms;
+SDL_COMPILE_TIME_ASSERT(btbh_gpu_ssao_resolve_uniforms_size, sizeof(BTBHGPUSSAOResolveUniforms) == 288u);
 
 /* RFC 0021 phase 2 (since 0.22.0): the temporal filter's block (production_ssao_resolve.frag.hlsl with BTBH_SSR_PASS 2):
    the half passes' post block, then the view-projection the history was drawn with and the history's controls (x 1
@@ -313,7 +327,8 @@ typedef struct BTBHGPUSceneHBAOUniforms {
     float inverse_view_projection[16];
     /* ssao_radius, ssao_intensity, ssao_power, ssao_bias. */
     float controls[4];
-    /* What it darkens (1 ambient, 2 with the radiance cascades, 3 contact), the debug view (bit 0). */
+    /* What it darkens (1 ambient, 2 with the radiance cascades, 3 contact), the debug view (bit 0), the cel look's AO
+       steps (RFC 0036, since 0.44.0: 0 none, btbh_cel_ao_steps). */
     uint32_t options[4];
     /* The projection's y scale. */
     float view[4];
@@ -4653,6 +4668,37 @@ static bool btbh_gpu_scene_batch_flows(const BTBHGPUSceneGeometryBatch *batch, u
     return lean_set == BTBH_GPU_SCENE_LEAN_OFF && btbh_gpu_water_flow_active(batch);
 }
 
+/* RFC 0036 phase 1 (0.44.0): whether a batch's draw takes the cel look (MaterialPBR.unlit_enabled bit 11,
+   BTBH_CEL_DRAW_BIT): the frame has a shading bit (`cel_shading`, BTBHGPUSceneFrameSetup's: 0 on a lean frame), the
+   opaque pass (not the transparent or the refraction pass), a lit batch of surface NONE, GLITTER_STATIC, DISSOLVE,
+   SHATTER, GLITTER or RIM without BTBH_GPU_SCENE_BATCH_NO_CEL, drawn with a full scene file (not a _flow twin, whose
+   water keeps its look; a lit particle is LIT_PARTICLE), and not glass or a lamp lens (detail_parameters[3] 5 or 6, as
+   production_model.frag rounds it). Only the batch's own fields and the pass decide it, so a run shares it. */
+static bool btbh_gpu_scene_batch_cel(
+    const BTBHGPUSceneGeometryBatch *batch,
+    uint32_t cel_shading,
+    uint32_t lean_set,
+    bool transparent_phase
+) {
+    if (cel_shading == 0u || transparent_phase || batch->unlit_enabled != 0u ||
+        (batch->flags & BTBH_GPU_SCENE_BATCH_NO_CEL) != 0u || btbh_gpu_scene_batch_flows(batch, lean_set)) {
+        return false;
+    }
+    switch (batch->surface_variant) {
+        case BTBH_GPU_SCENE_SURFACE_NONE:
+        case BTBH_GPU_SCENE_SURFACE_GLITTER_STATIC:
+        case BTBH_GPU_SCENE_SURFACE_DISSOLVE:
+        case BTBH_GPU_SCENE_SURFACE_SHATTER:
+        case BTBH_GPU_SCENE_SURFACE_GLITTER:
+        case BTBH_GPU_SCENE_SURFACE_RIM:
+            break;
+        default:
+            return false;
+    }
+    const uint32_t pattern = (uint32_t)(batch->detail_parameters[3] + 0.5f);
+    return pattern != BTBH_CEL_DETAIL_GLASS && pattern != BTBH_CEL_DETAIL_LAMP_LENS;
+}
+
 /* Whether a batch draws with the fast unlit shader (production_model_unlit.frag, btbh_gpu_scene_uses_fast_unlit_pipeline:
    a transparent unlit batch): without the radiance cascades, and under them with cascades_fast_unlit
    (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO under additive cascades: since 0.10.0 with the HBAO, since 0.11.0
@@ -6210,10 +6256,11 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         /* (RFC 0020: the cover variants' fourth, the cover's block. RFC 0019: the fast unlit IN_VOLUMES variant's five more
            textures, the grid and the fields, and its third block. RFC 0022: the lean files read the material's and the
            dig mask's, not the world-detail table's; RFC 0033 phase 3 (0.39.0): the _lamps twins a third, their
-           lights.) */
+           lights. RFC 0036 (0.44.0): every full file a fourth, the cover's block and the cel look's words; the _flow
+           twins three, as 0.43.0's files.) */
         fast_unlit
             ? (volumes ? 3u : 2u)
-            : (lean ? ((lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u ? 3u : 2u) : (cover ? 4u : 3u)),
+            : (lean ? ((lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u ? 3u : 2u) : (flow ? 3u : 4u)),
         target_set,
         temporal,
         batch,
@@ -8075,7 +8122,8 @@ static bool btbh_gpu_scene_validate_batches(
                 BTBH_GPU_SCENE_BATCH_INSTANCE_UV_RECT |
                 BTBH_GPU_SCENE_BATCH_PARTICLE_SHADOW |
                 BTBH_GPU_SCENE_BATCH_RECEIVES_NO_SPOT_SHADOW |
-                BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR
+                BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR |
+                BTBH_GPU_SCENE_BATCH_NO_CEL
             )) == 0u &&
             (batch->flags2 & ~(uint32_t)(
                 BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK |
@@ -8964,11 +9012,18 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_height_fade_fields[] 
 };
 
 /* (RFC 0020, 0.18.0: the cover's block, fragment slot 3.) */
+/* (RFC 0036, 0.44.0: slot 3 is the cover's block and the cel look's words.) */
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_fields[] = {
-    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, color_roughness),
-    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, facing),
-    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, relief),
-    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, pattern),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cover.color_roughness),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cover.facing),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cover.relief),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cover.pattern),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.flags),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.bands),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.shades),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.tint),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.ambient),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cel.rim),
 };
 
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_particle_fields[] = {
@@ -9009,7 +9064,7 @@ static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_table_layout =
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_particle_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneParticleFrameUniforms", btbh_gpu_scene_run_particle_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_cover_layout =
-    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUCoverUniforms", btbh_gpu_scene_run_cover_fields);
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUCoverCelUniforms", btbh_gpu_scene_run_cover_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_volume_in_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHVolumeInUniforms", btbh_gpu_scene_run_volume_in_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_soft_fade_layout =
@@ -12566,6 +12621,12 @@ typedef struct BTBHGPUSceneFrameSetup {
        once a present), the same for every pass and view of the frame. */
     const BTBHGPUSceneCover *cover;
     BTBHGPUCoverUniforms cover_uniforms;
+    /* RFC 0036 (since 0.44.0): the window's cel look's shading bits the frame's opaque draws take (btbh_cel_shading; 0
+       on a lean frame, whose files don't read them, and without a look) and fragment slot 3's whole block for the full
+       scene files: the cover's (cover_uniforms) and the look's words (btbh_cel_pack), the same for every pass and view
+       of the frame. */
+    uint32_t cel_shading;
+    BTBHGPUCoverCelUniforms slot3_uniforms;
     /* RFC 0019 (lit volumes, phase 1): the window's volumes are drawn (set with a quality, the window's frame, not the
        cascades' debug views), at volume_quality (the setting's, or ANALYTIC on a device without 3D storage textures:
        volume_fallback), for volume_view_count views (the present's or the prewarm's, set after
@@ -12845,7 +12906,8 @@ static const BTBHGPUSceneGeometryBatch *btbh_gpu_scene_equal_pipeline_batch(
    light, BTBH_GPU_SCENE_SSAO_RC_CONTACT_MODE with the radiance cascades, BTBH_GPU_SCENE_HBAO_CONTACT_MODE contact);
    kept_emission: the texture whose rgb the contact mode keeps (the emission target, or the ambient target under
    KEEP_HBAO's contact part, which carries the emission there). scissor: a target view's rect (since 0.15.0), NULL for
-   every pixel. False, with SDL's error set, when a pass failed. */
+   every pixel. ao_steps: the cel look's (RFC 0036, since 0.44.0; 0 none). False, with SDL's error set, when a pass
+   failed. */
 static bool btbh_gpu_scene_encode_hbao(
     SDL_GPUCommandBuffer *command,
     BTBHGPUSceneRuntime *runtime,
@@ -12853,6 +12915,7 @@ static bool btbh_gpu_scene_encode_hbao(
     const float inverse_view_projection[16],
     float projection_scale_y,
     uint32_t mode,
+    uint32_t ao_steps,
     SDL_GPUTexture *kept_emission,
     SDL_GPUTexture *target,
     const BTBHGPUSceneScissor *scissor
@@ -12880,6 +12943,7 @@ static bool btbh_gpu_scene_encode_hbao(
     hbao_uniforms.controls[3] = post->ssao_bias;
     hbao_uniforms.options[0] = mode;
     hbao_uniforms.options[1] = post->ssao_debug_view != 0u ? 1u : 0u;
+    hbao_uniforms.options[2] = ao_steps;
     hbao_uniforms.view[0] = projection_scale_y;
     SDL_GPUTextureSamplerBinding hbao_samplers[2];
     SDL_zeroa(hbao_samplers);
@@ -13630,6 +13694,7 @@ static bool btbh_gpu_scene_encode_hbao_views(
     const BTBHGPUSceneViewFrame *views,
     uint32_t view_count,
     uint32_t mode,
+    uint32_t ao_steps,
     SDL_GPUTexture *kept_emission,
     SDL_GPUTexture *target
 ) {
@@ -13648,6 +13713,7 @@ static bool btbh_gpu_scene_encode_hbao_views(
         block->controls[3] = post->ssao_bias;
         block->options[0] = mode;
         block->options[1] = post->ssao_debug_view != 0u ? 1u : 0u;
+        block->options[2] = ao_steps;
         block->view[0] = views[index].projection_scale_y;
         block->view[1] = views[index].uv_plane[1];
         block->view[2] = views[index].uv_plane[2];
@@ -14447,6 +14513,24 @@ bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneRe
         "BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS with the radiance cascades on (radiance_cascades.tier isn't "
         "BTBH_GPU_SCENE_RC_OFF): the lean scene shaders have no cascades variant (RFC 0022)"
     );
+    return false;
+}
+
+/* RFC 0036 (since 0.44.0): whether the window's cel look refuses the post's tone mapper: the look's tone fields
+   (tone_keep_saturation, tone_shoulder_start) are PBR Neutral's (its decision 18), so with GRADE and either nonzero a
+   frame tone-mapped with Reinhard or ACES is refused (btbh_cel_tone_check), lean or not. False, with the report set
+   (BTBH_GPU_INVALID_ARGUMENT), when it is. */
+static bool btbh_gpu_scene_cel_post_valid(
+    const BTBHGPUWindow *window,
+    const BTBHGPUScenePost *post,
+    BTBHGPUSceneReport *report
+) {
+    char message[256];
+    message[0] = '\0';
+    if (btbh_cel_tone_check(&window->cel_look, post->tonemap_mode, message, sizeof(message))) {
+        return true;
+    }
+    btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
     return false;
 }
 
@@ -15366,6 +15450,10 @@ static bool btbh_gpu_scene_prepare_frame(
             : (uint8_t)BTBH_VOLUME_IN_ANALYTIC);
     const char *cover_debug = SDL_getenv("BTBH_DEBUG_COVER");
     btbh_cover_pack(setup->cover, cover_debug != NULL && cover_debug[0] == '1', &setup->cover_uniforms);
+    /* RFC 0036: the cel look's shading (a lean frame ignores it: decision 9) and slot 3's block. */
+    setup->cel_shading = lean_frame ? 0u : btbh_cel_shading(&window->cel_look);
+    setup->slot3_uniforms.cover = setup->cover_uniforms;
+    btbh_cel_pack(setup->cel_shading != 0u ? &window->cel_look : NULL, &setup->slot3_uniforms.cel);
     /* RFC 0016: BTBH_GPU_SCENE_PREPASS=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS (for measuring). */
     const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
     setup->prepass = !(prepass != NULL && strcmp(prepass, "0") == 0);
@@ -20097,7 +20185,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
     if (!btbh_gpu_scene_validate_world_details(window, batches, directional_shadow_visibility, views, view_count,
             batch_count, lean_frame, report) ||
-        !btbh_gpu_scene_lean_post_valid(post, report)) {
+        !btbh_gpu_scene_lean_post_valid(post, report) ||
+        !btbh_gpu_scene_cel_post_valid(window, post, report)) {
         return report->result;
     }
     /* View 0's camera (the present's own); RFC 0014: a clipped frame (two views, or one clipped) draws each view clipped
@@ -21635,6 +21724,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         view_frames,
                         view_count,
                         hbao_mode,
+                        btbh_cel_ao_steps(&window->cel_look),
                         hbao_kept_emission,
                         radiance_cascades_post_input
                     )
@@ -21645,6 +21735,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         inverse_view_projection,
                         projection_scale_y,
                         hbao_mode,
+                        btbh_cel_ao_steps(&window->cel_look),
                         hbao_kept_emission,
                         radiance_cascades_post_input,
                         scissor
@@ -21814,6 +21905,17 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 free(bone_offsets);
                 return report->result;
             }
+            /* RFC 0036 (since 0.44.0): the resolve's blocks, the post block then the cel look's AO steps. */
+            BTBHGPUSSAOResolveUniforms resolve_uniforms;
+            SDL_zero(resolve_uniforms);
+            resolve_uniforms.post = post_uniforms;
+            resolve_uniforms.ao_resolve[0] = (float)btbh_cel_ao_steps(&window->cel_look);
+            BTBHGPUSSAOResolveUniforms view_resolve_uniforms[BTBH_GPU_SCENE_MAX_VIEWS];
+            SDL_zeroa(view_resolve_uniforms);
+            for (uint32_t view_index = 0u; views_clipped && view_index < view_count; ++view_index) {
+                view_resolve_uniforms[view_index] = resolve_uniforms;
+                view_resolve_uniforms[view_index].post = view_post_uniforms[view_index];
+            }
             if (ssao_ok) {
                 ssao_ok = views_clipped
                     ? btbh_gpu_scene_render_fullscreen_views(
@@ -21822,9 +21924,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         runtime->view_pipelines[BTBH_GPU_SCENE_VIEW_PIPELINE_SSAO_RESOLVE],
                         runtime->ssao_resolved_texture,
                         false,
-                        view_post_uniforms,
-                        (uint32_t)sizeof(view_post_uniforms[0]),
-                        sizeof(view_post_uniforms[0]),
+                        view_resolve_uniforms,
+                        (uint32_t)sizeof(view_resolve_uniforms[0]),
+                        sizeof(view_resolve_uniforms[0]),
                         resolve_samplers,
                         7u,
                         view_frames,
@@ -21835,8 +21937,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         "BTBH SSAO Resolve",
                         runtime->ssao_resolve_pipeline,
                         runtime->ssao_resolved_texture,
-                        &post_uniforms,
-                        (uint32_t)sizeof(post_uniforms),
+                        &resolve_uniforms,
+                        (uint32_t)sizeof(resolve_uniforms),
                         resolve_samplers,
                         7u,
                         render_scissor
@@ -22612,7 +22714,11 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         : 0u) |
                     /* BTBH_GPU_SCENE_BATCH_INSTANCE_LIGHT_FACTOR (since 0.11.0): the instance's custom x scales its
                        light (production_light_factor.hlsli; the fast unlit shader reads it too). */
-                    (btbh_gpu_scene_light_factor(batch) ? 512u : 0u);
+                    (btbh_gpu_scene_light_factor(batch) ? 512u : 0u) |
+                    /* RFC 0036 (0.44.0): bit 11, the draw takes the cel look (production_model.frag's cel path). */
+                    (btbh_gpu_scene_batch_cel(batch, setup.cel_shading, setup.lean_set, transparent_phase)
+                        ? BTBH_CEL_DRAW_BIT
+                        : 0u);
                 /* RFC 0016: a prepassed batch's cut-off is 0 (refused above it), so the scene shader's discard could
                    only take a fragment whose albedo alpha is negative (host data), and one the prepass drew would leave
                    its depth with no colour: a hole. -FLT_MAX keeps every finite alpha (finite, unlike an infinity, under
@@ -23081,13 +23187,16 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             extension_uniforms.water_flow_phases
                         );
                     }
-                    if (extension_uniforms.world_detail_mode[2] != 0u && !cover_pushed) {
+                    /* RFC 0036 (0.44.0): every full scene file (not the fast unlit shader, a lean file or a _flow twin)
+                       declares slot 3, the cover's block then the cel look's words: the pass pushes it whole before the
+                       first batch that draws one, look on or off, so the slot is always bound. */
+                    if (!batch_fast_unlit && !batch_lean && !batch_flow && !cover_pushed) {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
                             command,
                             3u,
-                            &setup.cover_uniforms,
-                            (uint32_t)sizeof(setup.cover_uniforms),
+                            &setup.slot3_uniforms,
+                            (uint32_t)sizeof(setup.slot3_uniforms),
                             &btbh_gpu_scene_run_cover_layout
                         );
                         if (!run_check) {
@@ -23361,6 +23470,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     inverse_view_projection,
                     projection_scale_y,
                     BTBH_GPU_SCENE_HBAO_CONTACT_MODE,
+                    btbh_cel_ao_steps(&window->cel_look),
                     runtime->ambient_texture,
                     radiance_cascades_post_input,
                     scissor
@@ -23535,22 +23645,27 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        gain's numbers (P, the knee, the shoulder, the tail's peak; the heat into alpha for BTBH_GPU_HDR_DEBUG, and since
        0.21.0 the highlight saturation); RCAS takes the tail's peak. An SDR frame's take the post block, as before. The
        block is pushed whole by each pass (btbh_gpu_scene_render_fullscreen keeps no copy), so nothing caches it. */
+    /* RFC 0036 (since 0.44.0): every frame's take the 320-byte block, the cel look's grading at its end (zero without
+       GRADE), which the post tail's SDR files read too. */
     BTBHGPUPostHDRUniforms post_hdr_uniforms;
-    const void *post_stage_uniforms = &post_uniforms;
-    uint32_t post_stage_uniform_size = (uint32_t)sizeof(post_uniforms);
+    SDL_zero(post_hdr_uniforms);
+    post_hdr_uniforms.post = post_uniforms;
+    btbh_cel_grade_pack(&window->cel_look, post_hdr_uniforms.cel_grade);
+    const void *post_stage_uniforms = &post_hdr_uniforms;
+    uint32_t post_stage_uniform_size = (uint32_t)sizeof(post_hdr_uniforms);
     BTBHGPUSceneRCASHDRUniforms rcas_hdr_uniforms;
     SDL_zero(rcas_hdr_uniforms);
     if (frame_context->hdr_active) {
-        SDL_zero(post_hdr_uniforms);
-        post_hdr_uniforms.post = post_uniforms;
         const float ratio = frame_context->hdr_highlight_ratio > 1.0f ? frame_context->hdr_highlight_ratio : 1.0f;
         /* The knee and shoulder (0.21.0: the debug switches, else the host's, else the tone mapper's knee and 8 times
            it), all latched at the frame's start. */
         float knee_input = 0.0f;
         float shoulder = 0.0f;
-        btbh_hdr_resolve_tone(
+        /* (RFC 0036: the knee follows the cel look's shoulder, PBR Neutral's compression start.) */
+        btbh_hdr_resolve_tone_start(
             post->tonemap_mode,
             post->tonemap_white,
+            btbh_cel_tone_start(&window->cel_look, post->tonemap_mode),
             frame_context->hdr_knee_override,
             frame_context->hdr_shoulder_override,
             frame_context->hdr_highlight_knee,
@@ -23565,8 +23680,6 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         post_hdr_uniforms.hdr_misc[0] = frame_context->hdr_debug_heat ? 1.0f : 0.0f;
         /* (0.21.0: hdr_misc.y was unused, and 0.) */
         post_hdr_uniforms.hdr_misc[1] = frame_context->hdr_highlight_saturation;
-        post_stage_uniforms = &post_hdr_uniforms;
-        post_stage_uniform_size = (uint32_t)sizeof(post_hdr_uniforms);
         rcas_hdr_uniforms.hdr_peak[0] = post_hdr_uniforms.hdr_tone[3];
     }
     SDL_GPUTexture *post_input = radiance_cascades_post_input;
@@ -24879,7 +24992,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
     /* RFC 0035 (0.43.0): the lean tier decided once, for the flow's checks and the frame alike. */
     const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
     if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count, lean_frame, report) ||
-        !btbh_gpu_scene_lean_post_valid(post, report)) {
+        !btbh_gpu_scene_lean_post_valid(post, report) ||
+        !btbh_gpu_scene_cel_post_valid(window, post, report)) {
         return report->result;
     }
     BTBHGPUSceneFrameSetup setup;
@@ -25856,6 +25970,44 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
         report->message[0] = '\0';
     }
     return BTBH_GPU_OK;
+}
+
+/* RFC 0036 phase 1 (since 0.44.0): the cel look, checked (btbh_cel_check) and copied; NULL clears it (flags 0). */
+BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
+    BTBHGPUWindow *window,
+    const BTBHGPUSceneCelLook *look,
+    BTBHGPUSceneReport *report
+) {
+    char message[256];
+    message[0] = '\0';
+    if (window == NULL) {
+        (void)snprintf(message, sizeof(message), "Cel look: the window is NULL");
+    } else {
+        (void)btbh_cel_check(look, message, sizeof(message));
+    }
+    if (message[0] != '\0') {
+        if (report != NULL) {
+            report->result = BTBH_GPU_INVALID_ARGUMENT;
+            (void)snprintf(report->message, sizeof(report->message), "%s", message);
+        }
+        return BTBH_GPU_INVALID_ARGUMENT;
+    }
+    if (look != NULL) {
+        window->cel_look = *look;
+    } else {
+        SDL_zero(window->cel_look);
+    }
+    if (report != NULL) {
+        report->result = BTBH_GPU_OK;
+        report->message[0] = '\0';
+    }
+    return BTBH_GPU_OK;
+}
+
+void btbh_gpu_scene_cel_look_defaults(BTBHGPUSceneCelLook *look) {
+    if (look != NULL) {
+        btbh_cel_defaults(look);
+    }
 }
 
 void btbh_gpu_window_scene_material_targets(

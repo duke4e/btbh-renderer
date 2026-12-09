@@ -3173,18 +3173,24 @@ static void check_refusals(SmokeWindow *smoke) {
     BTBHGPUSceneReport report;
     build_scene(smoke, &options, &scene);
     /* (Bit 3 is RFC 0013's UV rect since 0.11.0; bit 4 its phase 2's particle shadow since 0.14.0, which this opaque
-       batch can't take. Bit 6 is the light factor since 0.11.0; bit 7 stays unknown.) */
+       batch can't take. Bit 6 is the light factor since 0.11.0; bit 7 RFC 0036's NO_CEL since 0.44.0, so the flags
+       byte has no unknown bit left.) */
     scene.batches[1].flags = (uint8_t)(1u << 4);
     assert(render_scene(smoke, &scene, BTBH_GPU_INVALID_ARGUMENT, &report) == NULL);
 #if defined(BTBH_GPU_SCENE_HAS_PARTICLE_SHADOW)
     assert(strstr(report.message, "flags PARTICLE_SHADOW") != NULL);
 #endif
+#if defined(BTBH_GPU_SCENE_HAS_CEL_LOOK)
+    scene.batches[1].flags = (uint8_t)BTBH_GPU_SCENE_BATCH_NO_CEL;
+    free(render_scene(smoke, &scene, BTBH_GPU_OK, &report));
+#else
 #if defined(BTBH_GPU_SCENE_HAS_INSTANCE_LIGHT_FACTOR)
     scene.batches[1].flags = (uint8_t)(1u << 7);
 #else
     scene.batches[1].flags = (uint8_t)(1u << 6);
 #endif
     assert(render_scene(smoke, &scene, BTBH_GPU_INVALID_ARGUMENT, &report) == NULL);
+#endif
 #if defined(SMOKE_HAS_0100)
     build_scene(smoke, &options, &scene);
     scene.lighting.spot_occluder_flags = (uint8_t)(1u << 2);

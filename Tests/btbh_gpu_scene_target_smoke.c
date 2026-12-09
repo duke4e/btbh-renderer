@@ -821,7 +821,8 @@ static void check_opaque_sort(SmokeWindow *smoke) {
     free(sorted);
     free(submitted);
 
-    /* Unknown values fail the present. */
+    /* Unknown values fail the present. (The batch's flags bit 7, unknown before 0.44.0, is RFC 0036's NO_CEL since:
+       taken, as the flags byte's other bits.) */
     {
         const SmokeCamera camera = world_camera(7u);
         const BTBHGPUSceneLighting lighting = smoke_lighting();
@@ -853,7 +854,11 @@ static void check_opaque_sort(SmokeWindow *smoke) {
                 12u, 14u, 20u, 255u,
                 &report
             );
+#if defined(BTBH_GPU_SCENE_HAS_CEL_LOOK)
+            assert(result == (attempt == 1u ? BTBH_GPU_INVALID_ARGUMENT : BTBH_GPU_OK));
+#else
             assert(result == (attempt == 1u || attempt == 2u ? BTBH_GPU_INVALID_ARGUMENT : BTBH_GPU_OK));
+#endif
         }
     }
 }

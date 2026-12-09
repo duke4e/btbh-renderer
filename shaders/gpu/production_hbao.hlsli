@@ -7,7 +7,8 @@ cbuffer HBAOUniforms : register(b0, space3)
     // ssao_radius and ssao_bias in world units, ssao_intensity, ssao_power (0: their defaults).
     float4 hbao_controls;
     // x: what it darkens (0 nothing, 1 the ambient light of lit surfaces, 2 with the radiance cascades all of a
-    // surface's light but its emission three quarters as much, 3 all of it but the emission); y: bit 0 the debug view.
+    // surface's light but its emission three quarters as much, 3 all of it but the emission); y: bit 0 the debug view;
+    // z (RFC 0036, since 0.44.0): the cel look's AO steps (0 none; the resolve's).
     uint4 hbao_options;
     // x: the projection's y scale. yzw (RFC 0014, scene views, since 0.16.0): the view's half of the frame as a plane in
     // UV units (hbao_own_side); all zero (one view) the whole frame.

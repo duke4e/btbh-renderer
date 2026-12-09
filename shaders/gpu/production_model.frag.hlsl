@@ -92,6 +92,17 @@
 #if BTBH_WATER_FLOW && (BTBH_LEAN || BTBH_COVER || BTBH_HEIGHT_FADE)
 #error "the water flow's twins are the six plain lit files' (RFC 0035): no lean, cover or fade twin"
 #endif
+// RFC 0036 phase 1 (since 0.44.0, btbh_gpu_window_scene_set_cel_look): the cel look's shading, in every full file (the
+// plain, cascades, cover and _fade files: BTBH_CEL 1), as uniform branches: slot 3 carries its words after the cover's
+// (the files without the cover declare that part unused), and a draw takes the look with unlit_enabled bit 11. With the
+// bit clear the lit path below is the one it was. The lean files and the _flow twins have none (BTBH_CEL 0): those
+// files as they were, to the byte.
+#ifndef BTBH_CEL
+#define BTBH_CEL (!BTBH_LEAN && !BTBH_WATER_FLOW)
+#endif
+#if BTBH_CEL && (BTBH_LEAN || BTBH_WATER_FLOW)
+#error "the cel look is the full files' (RFC 0036): no lean or _flow file"
+#endif
 // (A surface variant branch the lean tier drops, drawn as SURFACE_NONE: its condition is never true.)
 #if BTBH_LEAN
 #define BTBH_LEAN_OUT && false
@@ -300,12 +311,16 @@ cbuffer WorldDetailTable : register(b2, space3)
 };
 #endif
 
-#if BTBH_COVER
+#if BTBH_COVER || BTBH_CEL
 // RFC 0020 (since 0.18.0): the window's two cover layers (btbh_gpu_window_scene_set_cover, src/gpu/btbh_gpu_cover.h's
 // btbh_cover_pack), the cover variants' fourth uniform buffer, pushed before the first covered batch of a pass. A batch
-// reads only the layer world_detail_mode.z picks, and only when it picks one.
+// reads only the layer world_detail_mode.z picks, and only when it picks one. RFC 0036 (since 0.44.0): every full file's
+// fourth, the cover's part (unused outside the cover files) then the cel look's words (src/gpu/btbh_gpu_cel.h's
+// BTBHGPUCelUniforms, btbh_cel_pack; all 0 with the look off), pushed whole before a pass's first draw with such a
+// file.
 cbuffer SurfaceCover : register(b3, space3)
 {
+#if BTBH_COVER
     // linear rgb, w the roughness (the pattern's when the layer's is 0)
     float4 cover_color_roughness[2];
     // x amount x slope, y 1 / edge, z the noise's reach (all in radians of slope), w noise cells per world unit
@@ -314,6 +329,24 @@ cbuffer SurfaceCover : register(b3, space3)
     float4 cover_relief[2];
     // x the pattern, y btbh_cover_flag_* bits, zw 0
     uint4 cover_pattern[2];
+#else
+    // (The cover's 128 bytes, which only the cover files read.)
+    float4 cel_unused_cover[8];
+#endif
+#if BTBH_CEL
+    // x the look's shading bits (BTBH_GPU_SCENE_CEL_BANDS .. RIM), yzw 0
+    uint4 cel_flags;
+    // x, y the band thresholds (y = x with two bands), z the edges' half-width, w normal detail
+    float4 cel_bands;
+    // xyz the bands' shades (two bands: the first and last, the last twice), w the specular threshold
+    float4 cel_shades;
+    // xyz the shadow tint, w the specular strength
+    float4 cel_tint;
+    // x the ambient's gradient, y its reflection, z the AO steps (0 none), w the rim's softness
+    float4 cel_ambient;
+    // xyz the rim's colour times its strength, w its width
+    float4 cel_rim;
+#endif
 };
 #endif
 
@@ -3435,6 +3468,458 @@ void apply_cover(
 }
 #endif
 
+#if BTBH_CEL
+// RFC 0036 phase 1 (since 0.44.0): the cel look, for a draw with unlit_enabled bit 11 (btbh_gpu_scene_batch_cel: the
+// opaque pass's lit draws of surface NONE, GLITTER_STATIC, DISSOLVE, SHATTER, GLITTER and RIM without
+// BTBH_GPU_SCENE_BATCH_NO_CEL, a water flow, or a glass or lamp-lens detail) with slot 3's cel words. shade_fragment's
+// work up to the view is shared; from there btbh_cel_shade draws the lit path's light in the look's terms, and the lit
+// path after the branch is untouched. src/gpu/btbh_gpu_cel.h has the band's and the steps' arithmetic for the tests.
+static const uint btbh_cel_draw_bit = 2048u;
+static const uint btbh_cel_bands = 1u;
+static const uint btbh_cel_hard_shadows = 2u;
+static const uint btbh_cel_shadow_tint = 4u;
+static const uint btbh_cel_specular = 8u;
+static const uint btbh_cel_ambient = 16u;
+static const uint btbh_cel_rim = 64u;
+// BTBH_GPU_SCENE_SURFACE_RIM, whose batches keep their own rim instead of the look's.
+static const uint btbh_cel_surface_rim = 7u;
+
+// The band at x (N.L times what the light keeps inside the band): the first shade below the first threshold, the second
+// between, the third above the second threshold, each edge a smoothstep of half-width cel_bands.z. position: 0 in the
+// darkest band, 1 in the lit one (btbh_gpu_cel.h's btbh_cel_band).
+float btbh_cel_band(float x, out float position)
+{
+    const float w = cel_bands.z;
+    const float first = smoothstep(cel_bands.x - w, cel_bands.x + w, x);
+    const float second = smoothstep(cel_bands.y - w, cel_bands.y + w, x);
+    position = 0.5f * (first + second);
+    return cel_shades.x + (cel_shades.y - cel_shades.x) * first + (cel_shades.z - cel_shades.y) * second;
+}
+
+// An occlusion in cel_ambient.z equal levels: 0 as it is, 1 none (1), else 0, 1 / (n - 1) .. 1 (btbh_cel_steps).
+float btbh_cel_steps(float value)
+{
+    const float steps = cel_ambient.z;
+    if (steps <= 0.0f)
+    {
+        return value;
+    }
+    if (steps < 1.5f)
+    {
+        return 1.0f;
+    }
+    return min(floor(saturate(value) * steps), steps - 1.0f) / (steps - 1.0f);
+}
+
+// One light's diffuse and specular in the look's terms. The diffuse: BANDS, the diffuse colour times the band of
+// N.L x band_visibility at the band's normal (Disney's retro-reflection terms dropped); else
+// evaluate_directional_light's. The specular: SPECULAR, specular_strength x F0 where the GGX lobe over its peak passes
+// the threshold, times the light's band position (no highlight where the light doesn't reach); else
+// evaluate_directional_light's lobe. band_visibility:
+// what the light keeps inside the band (the sun's shadow, particles and clouds); visibility: outside it (a falloff, the
+// spot's or the fill's shadow). position: the band position (without BANDS, saturate(N.L) x band_visibility).
+void btbh_cel_light(
+    float3 light_direction,
+    float light_energy,
+    float3 light_color,
+    float3 albedo,
+    float3 normal,
+    float3 band_normal,
+    float3 view,
+    float roughness,
+    float metalness,
+    float3 f0,
+    float band_visibility,
+    float visibility,
+    out float3 diffuse,
+    out float3 specular,
+    out float position
+)
+{
+    diffuse = 0.0f;
+    specular = 0.0f;
+    position = 0.0f;
+    if (light_energy <= 0.0f)
+    {
+        return;
+    }
+    const uint flags = cel_flags.x;
+    const float3 light = stable_normalize(-light_direction, float3(0.0f, 1.0f, 0.0f));
+    const float3 radiance = light_color * (light_energy * visibility);
+    const float normal_dot_light = dot(normal, light);
+    const float3 half_direction = stable_normalize(view + light, normal);
+    const float normal_dot_view = max(dot(normal, view), 0.0001f);
+    const float light_dot_half = max(dot(light, half_direction), 0.0f);
+    const float normal_dot_half = max(dot(normal, half_direction), 0.0f);
+    const float clamped_roughness = max(roughness, 0.02f);
+    const float alpha = clamped_roughness * clamped_roughness;
+    [branch]
+    if ((flags & btbh_cel_bands) != 0u)
+    {
+        const float band = btbh_cel_band(saturate(dot(band_normal, light)) * band_visibility, position);
+        diffuse = albedo * (1.0f - metalness) * inverse_pi * band * radiance;
+    }
+    else
+    {
+        position = saturate(normal_dot_light) * band_visibility;
+        if (normal_dot_light > 0.0f)
+        {
+            const float fd90_minus_one = 2.0f * light_dot_half * light_dot_half * roughness - 0.5f;
+            const float fd_view = 1.0f + fd90_minus_one * schlick_fresnel(normal_dot_view);
+            const float fd_light = 1.0f + fd90_minus_one * schlick_fresnel(normal_dot_light);
+            diffuse = albedo * (1.0f - metalness) * inverse_pi * fd_view * fd_light * normal_dot_light *
+                band_visibility * radiance;
+        }
+    }
+    [branch]
+    if ((flags & btbh_cel_specular) != 0u)
+    {
+        // The GGX distribution over its peak: (a^2 / ((N.H)^2 (a^2 - 1) + 1))^2, 1 at the centre.
+        const float alpha_squared = alpha * alpha;
+        const float lobe = alpha_squared / (normal_dot_half * normal_dot_half * (alpha_squared - 1.0f) + 1.0f);
+        const float w = cel_bands.z;
+        specular = f0 * (cel_tint.w * smoothstep(cel_shades.w - w, cel_shades.w + w, lobe * lobe) * position) *
+            radiance;
+    }
+    else if (normal_dot_light > 0.0f)
+    {
+        const float distribution = distribution_ggx(normal_dot_half, alpha);
+        const float geometry = geometry_ggx(normal_dot_light, normal_dot_view, alpha);
+        const float f90 = saturate(50.0f * f0.g);
+        const float3 fresnel = f0 + (f90 - f0) * schlick_fresnel(light_dot_half);
+        specular = normal_dot_light * distribution * fresnel * geometry * legacy_default_light_specular *
+            band_visibility * radiance;
+    }
+}
+
+// The lit path's light with the look (shade_fragment's, from the view on): the ambient (AMBIENT's flat sky and scaled
+// reflection, AO_STEPS' occlusion), the sun (its visibility through HARD_SHADOWS' threshold, inside the band, with
+// SPOT_OCCLUDER_SUN_ONLY the occluder's share too), the fill, the spot and the lamps through btbh_cel_light,
+// SHADOW_TINT on the diffuse light (ambient, sun, fill), RIM's light on the albedo, then the point lights, emission and
+// the outputs
+// as shade_fragment's. The radiance cascades' bounce is the resolve's, added after, unbanded.
+FragmentOutput btbh_cel_shade(
+    FragmentInput input,
+    float4 albedo_sample,
+    float3 emission,
+    float3 normal,
+    float3 shadow_normal,
+    float3 shadow_face_normal,
+    float occlusion,
+    float roughness,
+    float metalness,
+    float3 f0,
+    float3 view
+)
+{
+    const uint flags = cel_flags.x;
+    // The band's normal: the interpolated one (normal_detail 0) to the shading one (1), so a normal map's detail
+    // doesn't fray a band's edge.
+    const float3 band_normal = stable_normalize(lerp(shadow_normal, normal, cel_bands.w), normal);
+    const float material_occlusion = btbh_cel_steps(occlusion);
+    const float normal_dot_view = max(dot(normal, view), 0.0001f);
+    float3 irradiance;
+    float3 radiance;
+    if (procedural_controls.y > 0.5f)
+    {
+        const float3 reflection = reflect(-view, normal);
+        [branch]
+        if ((flags & btbh_cel_ambient) != 0u)
+        {
+            // The sky's light toward its direction-free average (the SH's first term) as ambient_gradient goes to 0.
+            irradiance = lerp(
+                max(irradiance_sh[0].rgb * 0.2820948f, 0.0f),
+                evaluate_irradiance_sh(band_normal),
+                cel_ambient.x
+            );
+        }
+        else
+        {
+            irradiance = evaluate_irradiance_sh(normal);
+        }
+        radiance = lerp(
+            sample_procedural_sky(reflection),
+            evaluate_irradiance_sh(reflection),
+            roughness * roughness
+        );
+        irradiance *= ambient_color_energy.w * material_occlusion;
+        radiance *= btbh_cel_steps(specular_occlusion(normal_dot_view, material_occlusion, roughness));
+        if ((flags & btbh_cel_ambient) != 0u)
+        {
+            radiance *= cel_ambient.y;
+        }
+    }
+    else
+    {
+        irradiance = ambient_color_energy.rgb * ambient_color_energy.w * material_occlusion;
+        radiance = 0.0f;
+    }
+    float3 ambient_diffuse_lighting;
+    float3 ambient_specular_lighting;
+    evaluate_ambient_multiscattering(
+        irradiance,
+        radiance,
+        albedo_sample.rgb,
+        metalness,
+        roughness,
+        f0,
+        normal_dot_view,
+        ambient_diffuse_lighting,
+        ambient_specular_lighting
+    );
+#if BTBH_DIRECTIONAL_SHADOWS
+    const float spot_shadow_visibility = spot_visibility(input.world_position, normal);
+    const float spot_occluder = spot_occluder_share(input.world_position, spot_shadow_visibility);
+    // (BTBHGPUSceneLighting.spot_occluder_ambient_share, as shade_fragment's.)
+    const float spot_occluder_ambient_keep = 1.0f - spot_occluder *
+        (secondary_directional_shadow_controls.w * (float)(spot_occluder_mode() & 1u));
+    ambient_diffuse_lighting *= spot_occluder_ambient_keep;
+    ambient_specular_lighting *= spot_occluder_ambient_keep;
+    const bool spot_occluder_sun_only = (spot_occluder_mode() & 1u) != 0u;
+    float sun_visibility = 0.0f;
+    [branch]
+    if (directional_shadow_controls.z < 0.5f ||
+        min(dot(normal, directional_direction_energy.xyz), dot(band_normal, directional_direction_energy.xyz)) < 0.0f)
+    {
+        sun_visibility = primary_directional_visibility(
+            input.world_position,
+            shadow_normal,
+            shadow_face_normal,
+            false
+        );
+    }
+    [branch]
+    if (directional_shadow_controls.w > 0.5f)
+    {
+        sun_visibility *= btbh_particle_transmittance(
+            particle_transmittance_texture,
+            particle_transmittance_sampler,
+            directional_shadow_view_projection,
+            input.world_position
+        );
+    }
+    sun_visibility *= btbh_cloud_light(input.world_position);
+#else
+    const float spot_shadow_visibility = 1.0f;
+    const float spot_occluder = 0.0f;
+    const bool spot_occluder_sun_only = false;
+    float sun_visibility = btbh_cloud_light(input.world_position);
+#endif
+    [branch]
+    if ((flags & btbh_cel_hard_shadows) != 0u)
+    {
+        sun_visibility = smoothstep(0.5f - cel_bands.z, 0.5f + cel_bands.z, sun_visibility);
+    }
+    // SPOT_OCCLUDER_SUN_ONLY: the occluder's share inside the sun's band, so its shadow bands as the sun's own.
+    const float sun_band_visibility = spot_occluder_sun_only ? sun_visibility * (1.0f - spot_occluder) : sun_visibility;
+    float3 sun_diffuse;
+    float3 sun_specular;
+    float sun_position;
+    btbh_cel_light(
+        directional_direction_energy.xyz,
+        directional_direction_energy.w,
+        directional_color.rgb,
+        albedo_sample.rgb,
+        normal,
+        band_normal,
+        view,
+        roughness,
+        metalness,
+        f0,
+        sun_band_visibility,
+        1.0f,
+        sun_diffuse,
+        sun_specular,
+        sun_position
+    );
+    float3 fill_diffuse;
+    float3 fill_specular;
+    float fill_position;
+    btbh_cel_light(
+        secondary_directional_direction_energy.xyz,
+        secondary_directional_direction_energy.w,
+        secondary_directional_color.rgb,
+        albedo_sample.rgb,
+        normal,
+        band_normal,
+        view,
+        roughness,
+        metalness,
+        f0,
+        1.0f,
+#if BTBH_DIRECTIONAL_SHADOWS
+        secondary_directional_visibility(input.world_position, normal),
+#else
+        1.0f,
+#endif
+        fill_diffuse,
+        fill_specular,
+        fill_position
+    );
+    // SHADOW_TINT: the diffuse light toward the tint in the sun's darkest band.
+    const float3 tint = (flags & btbh_cel_shadow_tint) != 0u ? lerp(cel_tint.xyz, 1.0f, sun_position) : 1.0f;
+    ambient_diffuse_lighting *= tint;
+    float3 lighting = ambient_diffuse_lighting + ambient_specular_lighting;
+    const float3 sun_lighting = sun_diffuse * tint + sun_specular;
+    lighting += sun_lighting;
+    lighting += fill_diffuse * tint + fill_specular;
+    if (!spot_occluder_sun_only)
+    {
+        lighting *= 1.0f - spot_occluder;
+    }
+    float3 spot_lighting = 0.0f;
+    const float3 spot_delta = spot_position_range.xyz - input.world_position;
+    const float spot_distance = length(spot_delta);
+    if (spot_direction_energy.w > 0.0f && spot_position_range.w > 0.0f && spot_distance > 0.000001f)
+    {
+        const float3 to_spot = spot_delta / spot_distance;
+        const float range_attenuation = pow(
+            1.0f - saturate(spot_distance / spot_position_range.w),
+            spot_color_falloff.w
+        );
+        const float theta = dot(
+            to_spot,
+            -stable_normalize(spot_direction_energy.xyz, float3(0.0f, -1.0f, 0.0f))
+        );
+        const float angular_attenuation = smoothstep(
+            0.0f,
+            1.0f,
+            (theta - spot_cutoffs.y) / max(spot_cutoffs.x - spot_cutoffs.y, 0.0001f)
+        );
+        float3 spot_diffuse;
+        float3 spot_specular;
+        float spot_position;
+        btbh_cel_light(
+            -to_spot,
+            spot_direction_energy.w,
+            spot_color_falloff.rgb,
+            albedo_sample.rgb,
+            normal,
+            band_normal,
+            view,
+            roughness,
+            metalness,
+            f0,
+            1.0f,
+            spot_shadow_visibility * range_attenuation * angular_attenuation,
+            spot_diffuse,
+            spot_specular,
+            spot_position
+        );
+        spot_lighting = spot_diffuse + spot_specular;
+    }
+    lighting += spot_lighting;
+    float3 lamp_lighting = 0.0f;
+    const uint lamp_count = min((uint)(lamp_controls.x + 0.5f), (uint)BTBH_MAX_LAMPS);
+    const float core_squared = max(lamp_controls.y * lamp_controls.y, 0.0001f);
+    [loop]
+    for (uint index = 0u; index < lamp_count; ++index)
+    {
+        const float4 lamp = lamp_position_reach[index];
+        const float3 delta = lamp.xyz - input.world_position;
+        const float distance_squared = dot(delta, delta);
+        const float reach_squared = lamp.w * lamp.w;
+        if (distance_squared >= reach_squared)
+        {
+            continue;
+        }
+        const float fade = 1.0f - distance_squared / reach_squared;
+        float3 lamp_diffuse;
+        float3 lamp_specular;
+        float lamp_position;
+        btbh_cel_light(
+            -delta * rsqrt(max(distance_squared, 0.000001f)),
+            lamp_color_energy[index].w,
+            lamp_color_energy[index].rgb,
+            albedo_sample.rgb,
+            normal,
+            band_normal,
+            view,
+            roughness,
+            metalness,
+            f0,
+            1.0f,
+            fade * fade * core_squared / (distance_squared + core_squared),
+            lamp_diffuse,
+            lamp_specular,
+            lamp_position
+        );
+        lamp_lighting += lamp_diffuse + lamp_specular;
+    }
+    lighting += lamp_lighting;
+    // RIM: a light on the albedo where the surface turns away from the view (not on SURFACE_RIM, which keeps its own).
+    float3 rim_lighting = 0.0f;
+    [branch]
+    if ((flags & btbh_cel_rim) != 0u && surface_variant != btbh_cel_surface_rim)
+    {
+        const float softness = cel_ambient.w;
+        rim_lighting = cel_rim.xyz * albedo_sample.rgb * ((1.0f - metalness) * inverse_pi * smoothstep(
+            cel_rim.w - softness,
+            cel_rim.w + softness,
+            1.0f - abs(dot(band_normal, view))
+        ));
+    }
+    lighting += rim_lighting;
+    lighting += ease_point_light(
+        lighting,
+        albedo_sample.rgb * (1.0f - metalness * 0.7f) * evaluate_point_lights(input.world_position, normal)
+    );
+#if BTBH_RC_MATERIAL_OUTPUT
+    // (As shade_fragment's; the rim counts as direct light, and with SUN_ONLY the sun's light is past its occluder.)
+    const float occludable_luma = dot(lighting - lamp_lighting, btbh_rc_luma);
+    const float3 sun_direct = spot_occluder_sun_only ? sun_lighting : sun_lighting * (1.0f - spot_occluder);
+    const float directness = occludable_luma > 0.000001f
+        ? saturate(dot(sun_direct + spot_lighting + rim_lighting, btbh_rc_luma) / occludable_luma)
+        : 0.0f;
+    if ((unlit_enabled & 128u) != 0u)
+    {
+        return rc_scene_targets(
+            fragment_output(
+                float4(lighting + emission, albedo_sample.a),
+                emission,
+                ambient_diffuse_lighting,
+                ambient_specular_lighting,
+                normal,
+                material_occlusion,
+                roughness
+            ),
+            albedo_sample,
+            metalness,
+            f0,
+            directness,
+            false
+        );
+    }
+    return rc_material_output(
+        float4(lighting + emission, albedo_sample.a),
+        albedo_sample,
+        emission + lamp_lighting,
+        normal,
+        material_occlusion * (1.0f - spot_occluder),
+        roughness,
+        metalness,
+        f0,
+        directness,
+        false
+    );
+#else
+    return with_surface_reflectivity(
+        fragment_output(
+            float4(lighting + emission, albedo_sample.a),
+            emission,
+            ambient_diffuse_lighting,
+            ambient_specular_lighting,
+            normal,
+            material_occlusion,
+            roughness
+        ),
+        f0,
+        false
+    );
+#endif
+}
+#endif
+
 FragmentOutput shade_fragment(FragmentInput input)
 {
     // Taken before any derivative, and discarded with the alpha cut-off below.
@@ -3964,6 +4449,30 @@ FragmentOutput shade_fragment(FragmentInput input)
         );
 #endif
     }
+#if BTBH_CEL
+    // RFC 0036 (since 0.44.0): a draw with the cel look (unlit_enabled bit 11) shades there instead: a uniform branch.
+    [branch]
+    if ((unlit_enabled & btbh_cel_draw_bit) != 0u)
+    {
+        return btbh_cel_shade(
+            input,
+            albedo_sample,
+            emission,
+            normal,
+            shadow_normal,
+#if BTBH_DIRECTIONAL_SHADOWS
+            shadow_face_normal,
+#else
+            shadow_normal,
+#endif
+            occlusion,
+            roughness,
+            metalness,
+            f0,
+            view
+        );
+    }
+#endif
 
 #if BTBH_LEAN_LAMPS && BTBH_LEAN_LIGHTS_EARLY
     // RFC 0033 phase 2 (since 0.39.0): every light but the ambient first, before the ambient and the shadow taps (the

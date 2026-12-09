@@ -28,8 +28,9 @@ cbuffer PostUniforms : register(b0, space3)
     float4x4 inverse_view_projection;
     float projection_scale_y;
     float saturation;
-#if BTBH_HDR_OUTPUT
-    // BTBHGPUPostUniforms' tail (unused here), then BTBHGPUPostHDRUniforms' two vectors (production_hdr.hlsli).
+    // BTBHGPUPostUniforms' tail (unused here), then BTBHGPUPostHDRUniforms' vectors: the HDR tail's two
+    // (production_hdr.hlsli; unused in the SDR build) and since 0.44.0 the cel look's grading (RFC 0036), which both
+    // builds read.
     float2 hdr_unused_ssr_options;
     float4x4 hdr_unused_view_projection;
     float4 hdr_unused_ssr_controls;
@@ -37,7 +38,7 @@ cbuffer PostUniforms : register(b0, space3)
     float4 hdr_unused_ssr_hit_options;
     float4 hdr_tone;
     float4 hdr_misc;
-#endif
+    float4 cel_grade;
 };
 
 struct FragmentInput
@@ -85,15 +86,20 @@ float3 quantize_half3(float3 color)
 
 float3 output_color(float3 color, float2 fragment_coordinate)
 {
-    color = linear_to_srgb(btbh_tone_map_for_output(
+    color = linear_to_srgb(btbh_tone_map_for_output_graded(
         color,
         tonemap_mode,
         tonemap_white,
         lut_enabled,
         exposure,
         contrast,
-        saturation
+        saturation,
+        cel_grade
     ));
+    [branch] if (cel_grade.w != 0.0f)
+    {
+        color = btbh_cel_posterize(color, cel_grade.w);
+    }
     const float noise = frac(
         52.9829189f *
         frac(dot(fragment_coordinate, float2(0.06711056f, 0.00583715f)))
@@ -313,18 +319,25 @@ float4 output_color_hdr(float4 blurred)
     const bool graded = lut_enabled != 0u && tonemap_mode != BTBH_TONEMAP_REINHARD;
     const float3 mapped = graded && btbh_hdr_saturation_weight(heat, hdr_tone, hdr_misc.y) > 0.0f
         ? max(stored, 0.0f)
-        : btbh_tone_map_for_output(
+        : btbh_tone_map_for_output_graded(
             stored,
             tonemap_mode,
             tonemap_white,
             lut_enabled,
             exposure,
             contrast,
-            saturation
+            saturation,
+            cel_grade
         );
+    // (RFC 0036: the posterize on the SDR value, before the lift, so the highlights keep their gradient.)
+    float3 display = linear_to_srgb(mapped);
+    [branch] if (cel_grade.w != 0.0f)
+    {
+        display = btbh_cel_posterize(display, cel_grade.w);
+    }
     return float4(
         btbh_hdr_highlight(
-            linear_to_srgb(mapped),
+            display,
             heat,
             stored,
             saturation,

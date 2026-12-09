@@ -61,12 +61,13 @@ static inline float btbh_hdr_saturate(float value)
 }
 
 /* The bare SDR curve on grey x (exposure applied, no grading), as production_tonemap.hlsli computes it, saturated as
-   btbh_apply_color_adjustment saturates it. */
-static inline float btbh_hdr_tone_curve(uint32_t tonemap_mode, float white_point, float x)
+   btbh_apply_color_adjustment saturates it. RFC 0036 (since 0.44.0): `start` above 0 is PBR Neutral's compression
+   start in place of its 0.76 (the cel look's tone_shoulder_start); 0, and the other tone mappers, as before. */
+static inline float btbh_hdr_tone_curve_start(uint32_t tonemap_mode, float white_point, float x, float start)
 {
     x = x > 0.0f ? x : 0.0f;
     if (tonemap_mode == BTBH_HDR_TONEMAP_PBR_NEUTRAL) {
-        const float start_compression = 0.8f - 0.04f;
+        const float start_compression = start > 0.0f ? start : 0.8f - 0.04f;
         const float offset = x < 0.08f ? x - 6.25f * x * x : 0.04f;
         const float peak = x - offset;
         if (peak < start_compression) {
@@ -85,32 +86,52 @@ static inline float btbh_hdr_tone_curve(uint32_t tonemap_mode, float white_point
     return btbh_hdr_saturate((white_squared * x + x * x) / (white_squared * x + white_squared));
 }
 
-/* The knee's output k for a tone mapper (knee_override > 0 replaces it: BTBH_GPU_HDR_KNEE). */
-static inline float btbh_hdr_knee_output(uint32_t tonemap_mode, float knee_override)
+static inline float btbh_hdr_tone_curve(uint32_t tonemap_mode, float white_point, float x)
+{
+    return btbh_hdr_tone_curve_start(tonemap_mode, white_point, x, 0.0f);
+}
+
+/* The knee's output k for a tone mapper (knee_override > 0 replaces it: BTBH_GPU_HDR_KNEE). RFC 0036: PBR Neutral's is
+   its compression start, `start` when above 0 (the cel look's shoulder: the knee follows it). */
+static inline float btbh_hdr_knee_output_start(uint32_t tonemap_mode, float knee_override, float start)
 {
     if (knee_override > 0.0f && knee_override < 1.0f) {
         return knee_override;
     }
-    return tonemap_mode == BTBH_HDR_TONEMAP_PBR_NEUTRAL ? BTBH_HDR_KNEE_OUTPUT_PBR_NEUTRAL : BTBH_HDR_KNEE_OUTPUT;
+    if (tonemap_mode == BTBH_HDR_TONEMAP_PBR_NEUTRAL) {
+        return start > 0.0f ? start : BTBH_HDR_KNEE_OUTPUT_PBR_NEUTRAL;
+    }
+    return BTBH_HDR_KNEE_OUTPUT;
 }
 
-/* m_k: the scene value (exposed, grey) where the bare SDR curve reaches k, by bisection. */
-static inline float btbh_hdr_knee_input(uint32_t tonemap_mode, float white_point, float knee_output)
+static inline float btbh_hdr_knee_output(uint32_t tonemap_mode, float knee_override)
+{
+    return btbh_hdr_knee_output_start(tonemap_mode, knee_override, 0.0f);
+}
+
+/* m_k: the scene value (exposed, grey) where the bare SDR curve (with PBR Neutral's `start`, 0 its own) reaches k, by
+   bisection. */
+static inline float btbh_hdr_knee_input_start(uint32_t tonemap_mode, float white_point, float knee_output, float start)
 {
     float low = 0.0f;
     float high = 1024.0f;
-    if (btbh_hdr_tone_curve(tonemap_mode, white_point, high) < knee_output) {
+    if (btbh_hdr_tone_curve_start(tonemap_mode, white_point, high, start) < knee_output) {
         return high;
     }
     for (int step = 0; step < 64; ++step) {
         const float middle = 0.5f * (low + high);
-        if (btbh_hdr_tone_curve(tonemap_mode, white_point, middle) < knee_output) {
+        if (btbh_hdr_tone_curve_start(tonemap_mode, white_point, middle, start) < knee_output) {
             low = middle;
         } else {
             high = middle;
         }
     }
     return high;
+}
+
+static inline float btbh_hdr_knee_input(uint32_t tonemap_mode, float white_point, float knee_output)
+{
+    return btbh_hdr_knee_input_start(tonemap_mode, white_point, knee_output, 0.0f);
 }
 
 /* The largest finite half: the heat is kept below it (the LUT pass carries it in RGBA16F alpha). */
@@ -181,10 +202,13 @@ static inline float btbh_hdr_clamp_highlight(float value, float minimum, float m
      host_knee (the settings' highlight_knee, clamped) when above 0; else the tone mapper's own knee (k = 0.6, or 0.76 for
      PBR Neutral).
    - shoulder: shoulder_override (BTBH_GPU_HDR_SHOULDER, a multiple of the knee) wins; else host_shoulder (the settings'
-     highlight_shoulder, clamped) when above 0; else BTBH_HDR_SHOULDER_SCALE times the knee in use. */
-static inline void btbh_hdr_resolve_tone(
+     highlight_shoulder, clamped) when above 0; else BTBH_HDR_SHOULDER_SCALE times the knee in use.
+   RFC 0036 (since 0.44.0): with PBR Neutral, `start` above 0 is the frame's compression start (the cel look's
+   tone_shoulder_start), which the curve and the tone mapper's own knee follow; btbh_hdr_resolve_tone passes 0. */
+static inline void btbh_hdr_resolve_tone_start(
     uint32_t tonemap_mode,
     float white_point,
+    float start,
     float knee_override,
     float shoulder_override,
     float host_knee,
@@ -195,11 +219,12 @@ static inline void btbh_hdr_resolve_tone(
 {
     float knee_input;
     if (knee_override > 0.0f && knee_override < 1.0f) {
-        knee_input = btbh_hdr_knee_input(tonemap_mode, white_point, knee_override);
+        knee_input = btbh_hdr_knee_input_start(tonemap_mode, white_point, knee_override, start);
     } else if (host_knee > 0.0f) {
         knee_input = host_knee;
     } else {
-        knee_input = btbh_hdr_knee_input(tonemap_mode, white_point, btbh_hdr_knee_output(tonemap_mode, 0.0f));
+        knee_input = btbh_hdr_knee_input_start(tonemap_mode, white_point,
+            btbh_hdr_knee_output_start(tonemap_mode, 0.0f, start), start);
     }
     float tau;
     if (shoulder_override > 0.0f) {
@@ -211,6 +236,21 @@ static inline void btbh_hdr_resolve_tone(
     }
     *knee = knee_input;
     *shoulder = tau;
+}
+
+static inline void btbh_hdr_resolve_tone(
+    uint32_t tonemap_mode,
+    float white_point,
+    float knee_override,
+    float shoulder_override,
+    float host_knee,
+    float host_shoulder,
+    float *knee,
+    float *shoulder
+)
+{
+    btbh_hdr_resolve_tone_start(tonemap_mode, white_point, 0.0f, knee_override, shoulder_override, host_knee,
+        host_shoulder, knee, shoulder);
 }
 
 /* The automatic peak (the settings' peak_nits 0) from the display's reported peak (display_peak_nits; 0 when none):

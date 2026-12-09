@@ -364,12 +364,69 @@ static int check_height_fade_files(void)
         forbid_text(msl, "[[texture(");
 }
 
+/* RFC 0036 (0.44.0): the cel look's words in fragment slot 3 of every full scene file (the twelve and their _fade
+   siblings: four uniform blocks, SurfaceCover with cel_flags); the _flow twins and the lean files declare none (the
+   flow twins keep three blocks; the lean files are byte for byte 0.43.0's). */
+static int check_cel_files(void)
+{
+    static const char *const full[12] = {
+        "production_model", "production_model_2d_shadows", "production_model_unshadowed", "production_model_rc",
+        "production_model_rc_2d_shadows", "production_model_rc_unshadowed", "production_model_cover",
+        "production_model_cover_2d_shadows", "production_model_cover_unshadowed", "production_model_cover_rc",
+        "production_model_cover_rc_2d_shadows", "production_model_cover_rc_unshadowed",
+    };
+    for (int index = 0; index < 24; ++index) {
+        char reflection[1024];
+        char msl[1024];
+        const char *fade = index >= 12 ? "_fade" : "";
+        (void)snprintf(reflection, sizeof(reflection), "%s/%s%s.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            full[index % 12], fade);
+        (void)snprintf(msl, sizeof(msl), "%s/%s%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, full[index % 12],
+            fade);
+        if (!require_text(reflection, "\"uniform_buffers\": 4") || !require_text(msl, "uint4 cel_flags;") ||
+            !require_text(msl, "float4 cel_rim;")) {
+            return 0;
+        }
+    }
+    static const char *const flow[6] = {
+        "production_model_flow", "production_model_2d_shadows_flow", "production_model_unshadowed_flow",
+        "production_model_rc_flow", "production_model_rc_2d_shadows_flow", "production_model_rc_unshadowed_flow",
+    };
+    for (int index = 0; index < 6; ++index) {
+        char reflection[1024];
+        char msl[1024];
+        (void)snprintf(reflection, sizeof(reflection), "%s/%s.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            flow[index]);
+        (void)snprintf(msl, sizeof(msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, flow[index]);
+        if (!require_text(reflection, "\"uniform_buffers\": 3") || !forbid_text(msl, "cel_flags")) {
+            return 0;
+        }
+    }
+    static const char *const lean[10] = {
+        "production_model_lean", "production_model_lean_spot", "production_model_lean_unshadowed",
+        "production_model_lean_spot_targets", "production_model_lean_lamps", "production_model_lean_spot_lamps",
+        "production_model_lean_unshadowed_lamps", "production_model_lean_spot_targets_lamps",
+        "production_model_lean_lamps_fade", "production_model_lean_spot_targets_lamps_fade",
+    };
+    for (int index = 0; index < 10; ++index) {
+        char msl[1024];
+        (void)snprintf(msl, sizeof(msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, lean[index]);
+        if (!forbid_text(msl, "cel_flags")) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(void)
 {
     if (!check_fx_card_files()) {
         return 1;
     }
     if (!check_height_fade_files()) {
+        return 1;
+    }
+    if (!check_cel_files()) {
         return 1;
     }
     if (!require_text(
@@ -575,10 +632,12 @@ int main(void)
            world detail's after it, in the scene shaders; the scene shaders' samplers above end with the dig mask,
            the world detail's three and RFC 0009's table array). RFC 0009: the table's entries are the scene
            shaders' third; the fast unlit and RC source shaders keep two. RFC 0020 (0.18.0): the scene shaders keep
-           three; their cover variants add the cover's block as the fourth, with the same samplers. */
+           three; their cover variants add the cover's block as the fourth, with the same samplers. RFC 0036 (0.44.0):
+           every full scene shader has the fourth, the cover's part then the cel look's words (check_cel_files); the
+           _flow twins keep three. */
         !require_text(
             BTBH_PRODUCTION_FRAGMENT_REFLECTION_PATH,
-            "\"uniform_buffers\": 3"
+            "\"uniform_buffers\": 4"
         ) ||
         !require_text(
             BTBH_PRODUCTION_UNLIT_FRAGMENT_REFLECTION_PATH,
@@ -590,15 +649,15 @@ int main(void)
         ) ||
         !require_text(
             BTBH_PRODUCTION_2D_SHADOW_FRAGMENT_REFLECTION_PATH,
-            "\"uniform_buffers\": 3"
+            "\"uniform_buffers\": 4"
         ) ||
         !require_text(
             BTBH_PRODUCTION_UNSHADOWED_FRAGMENT_REFLECTION_PATH,
-            "\"uniform_buffers\": 3"
+            "\"uniform_buffers\": 4"
         ) ||
         !require_text(
             BTBH_PRODUCTION_RC_MATERIAL_FRAGMENT_REFLECTION_PATH,
-            "\"uniform_buffers\": 3"
+            "\"uniform_buffers\": 4"
         ) ||
         !require_text(BTBH_PRODUCTION_COVER_FRAGMENT_REFLECTION_PATH, "\"samplers\": 16") ||
         !require_text(BTBH_PRODUCTION_COVER_FRAGMENT_REFLECTION_PATH, "\"uniform_buffers\": 4") ||

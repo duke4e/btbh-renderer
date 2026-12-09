@@ -1496,7 +1496,12 @@ static void check_refusals(SmokeWindow *smoke, SmokeWindow *other) {
     assert(PREWARM_CALL(smoke->window, paths, SMOKE_SHADER_FORMAT, render_width, render_height, &lighting, &post,
         bad, batch_count, &report) == BTBH_GPU_INVALID_ARGUMENT);
     memcpy(bad, batches, sizeof(bad));
+#if defined(BTBH_GPU_SCENE_HAS_CEL_LOOK)
+    /* (The flags byte's bit 7 is RFC 0036's NO_CEL since 0.44.0: an unknown surface variant instead.) */
+    bad[0].surface_variant = BTBH_GPU_SCENE_SURFACE_COUNT;
+#else
     bad[0].flags = 0x80u;
+#endif
     assert(PREWARM_CALL(smoke->window, paths, SMOKE_SHADER_FORMAT, render_width, render_height, &lighting, &post,
         bad, batch_count, &report) == BTBH_GPU_INVALID_ARGUMENT);
     memcpy(bad, batches, sizeof(bad));
@@ -1616,7 +1621,12 @@ static void check_target_refusals(SmokeWindow *smoke, SmokeWindow *other, BTBHGP
         &lighting, &post, batches, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT);
     BTBHGPUSceneGeometryBatch bad[ALL_BATCH_COUNT];
     memcpy(bad, batches, sizeof(bad));
+#if defined(BTBH_GPU_SCENE_HAS_CEL_LOOK)
+    /* (The flags byte's bit 7 is RFC 0036's NO_CEL since 0.44.0: an unknown surface variant instead.) */
+    bad[0].surface_variant = BTBH_GPU_SCENE_SURFACE_COUNT;
+#else
     bad[0].flags = 0x80u;
+#endif
     assert(TARGET_PREWARM_CALL(smoke->window, target, paths, SMOKE_SHADER_FORMAT, render_width, render_height,
         &lighting, &post, bad, batch_count, &report) == BTBH_GPU_INVALID_ARGUMENT);
     memcpy(bad, batches, sizeof(bad));
