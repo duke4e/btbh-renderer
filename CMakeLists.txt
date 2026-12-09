@@ -3005,7 +3005,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # RFC 0013 (0.11.0): lit particles against CPU references (the sun with its shadow, the wrap, the transmission,
         # the point lights, the fill, the spot and the lamps, the fog's make-up, the cascades, the fades), the UV rect on
         # every static vertex shader's path, the refusals, prewarm and old shaders (hidden windows).
-        foreach(_lift_smoke btbh_gpu_height_lift_smoke btbh_gpu_mesh_queue_smoke btbh_gpu_lit_particle_smoke)
+        # RFC 0035 (0.43.0): the water flow map: frames without a flow, and with one that moves nothing (a 0, or speed
+        # 0), byte for byte as before (and as 0.42.0's shaders with BTBH_WATER_FLOW_BASELINE_SHADER_DIR); a nearly still
+        # flow, a moving one against the uv offset moved as far, the half period, the resets, a split map, foam, the
+        # refusals and old shaders; BTBH_SMOKE_BENCH=flow, its cost (hidden windows).
+        foreach(_lift_smoke btbh_gpu_height_lift_smoke btbh_gpu_mesh_queue_smoke btbh_gpu_lit_particle_smoke
+                btbh_gpu_water_flow_smoke)
             add_executable(${_lift_smoke}
                 "${BTBH_RENDERER_ROOT}/Tests/${_lift_smoke}.c"
             )
