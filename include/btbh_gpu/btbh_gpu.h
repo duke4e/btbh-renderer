@@ -1453,10 +1453,12 @@ enum {
  * - Prewarm (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its _view form): a batch
  *   with a flow, outside a lean frame, makes its twin's pipelines (the flow is checked as a present checks it, so give
  *   a valid one; its values don't change the pipeline). Prewarm each flowing template with its flow set in each
- *   setting its frames draw it with; without it the first frame with a flow makes the twin's pipeline then.
+ *   setting its frames draw it with; without it the first frame with a flow makes the twin's pipeline then. A
+ *   flowing batch's prewarm makes its twin's pipelines only: a template also drawn without a flow needs a prewarm
+ *   without it too.
  * - Cost: on a flowing batch's pixels one read of the flow map and a second read of the albedo and the normal map
- *   (the water surfaces: their waves twice): on the RTX 3070 Ti at 1920x1080 about 0.03 ms more for a screen of lit
- *   water, 0.21 ms for one of SURFACE_WATER. Batches without a flow pay nothing: their shaders and pipelines are
+ *   (the water surfaces: their waves twice): on the RTX 3070 Ti at 1920x1080 about 0.04 ms more for a screen of lit
+ *   water, 0.22 ms for one of SURFACE_WATER. Batches without a flow pay nothing: their shaders and pipelines are
  *   0.42.0's.
  * The host owns it; the renderer reads it during the present call only, so one flow can serve every water batch of a
  * frame (v2: its simulation window's texture, updated with btbh_gpu_texture_update_rgba8_ex). 64 bytes on 64-bit. */
