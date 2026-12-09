@@ -1422,19 +1422,27 @@ enum {
  * world_curvature, as the lift's own), through the renderer's clamped, linear sampler at its first mip. Its
  * r and g give the velocity along world x and z, v = (rg * 2 - 1) * speed_scale * a world units a second (0.5 is still;
  * 128 in 8 bits is a 255th of speed_scale, not none); b is foam; a how much of the flow applies (0: the pixel draws as
- * without it, to the byte).
- * - Two phases: p0 = fract(time / period) and p1 = fract(p0 + 1/2) (computed on the CPU in double). Each moves the
- *   batch's texture coordinate (after uv_scale and uv_offset) back along the flow by the velocity times its age,
- *   p * period seconds, in texture repeats: v * texture_per_world * uv_scale; a displacement longer than strength
- *   repeats is shortened to strength. The albedo (with its alpha) and the normal map are read at both coordinates and
- *   blended, phase 1 weighing w = |1 - 2 p0| and phase 0 1 - w (each weighs 0 when its displacement jumps back);
- *   the two normals (xy read, z rebuilt, as the scene shader reads a normal map) blend and are renormalized. Emission
- *   and the ORM keep the unmoved coordinate.
+ * without it, to the byte). Beyond the map (u or v outside 0..1) a counts as 0, so the batch draws there as without a
+ * flow (the clamped edge would repeat the edge texels' flow out to the horizon); fade a toward 0 over a few texels
+ * before the map's edge, where the moved texture would otherwise meet the unmoved one in a seam.
+ * - Two phases: p0 = fract(time / period) and p1 = fract(p0 + 1/2) (computed on the CPU in double, from the float
+ *   time: pass it wrapped, see time below). Each moves the batch's texture coordinate (after uv_scale and uv_offset)
+ *   back along the flow by the velocity times its age, p * period seconds, in texture repeats:
+ *   v * texture_per_world * uv_scale; a displacement longer than strength repeats is shortened to strength. The
+ *   texture velocity takes the batch's uv_scale alone: it assumes the mesh's texture coordinate runs along world x and
+ *   z at texture_per_world, so an instance's rotation or scale, INSTANCE_UV_RECT's per-instance scale and texture
+ *   coordinates not aligned with x and z aren't followed. The albedo (with its alpha) and the normal map are read at
+ *   both coordinates, with the unmoved coordinate's gradients (so the flow's shear doesn't blur their mips; FSR 3's mip
+ *   bias still applies), and blended, phase 1 weighing w = |1 - 2 p0| and phase 0 1 - w (each weighs 0 when its
+ *   displacement jumps back); the two normals (xy read, z rebuilt, as the scene shader reads a normal map) blend and
+ *   are renormalized. A phase the flow doesn't move reads as without a flow. Emission and the ORM keep the unmoved
+ *   coordinate.
  * - Foam: after the blend the albedo goes toward white by f = b * foam * a (clamped to 0..1), and the roughness toward
  *   1 with it (foam is matte).
  * - BTBH_GPU_SCENE_SURFACE_WATER and BTBH_GPU_SCENE_SURFACE_PIXEL_WATER: their waves are evaluated twice, at the flat
- *   world position less each phase's displacement in world units (shortened as its texture displacement is), and
- *   blended by the same weights; f is added to the crests' foam instead of whitening the albedo.
+ *   world position less each phase's displacement in world units (shortened as its texture displacement is: strength
+ *   limits the texture displacement, so with texture_per_world 0 the world displacement isn't limited), and blended
+ *   by the same weights; f is added to the crests' foam instead of whitening the albedo.
  * - The _flow twins: a batch with a flow draws with the twin of the plain lit file its frame picks
  *   (production_model_flow.frag under the sun's and the omni shadow, _2d_shadows_flow under the sun's alone,
  *   _unshadowed_flow without, and _rc_flow, _rc_2d_shadows_flow, _rc_unshadowed_flow under the radiance cascades),
@@ -1443,10 +1451,12 @@ enum {
  *   shaders of a renderer before 0.43.0) fails with BTBH_GPU_INVALID_ARGUMENT naming it. Every other file keeps
  *   0.42.0's bytes. The cover and _fade files have no twin, so a batch with a flow and a cover bit (flags2 COVER_0 or
  *   COVER_1, whether or not the window has a cover), the height fade's bit or still ice (SURFACE_ICE, which draws with
- *   the cover files) is refused. The shadow maps, the depth prepass and the cascades' material sources take the batch
- *   unmoved (the alpha cut-off there at the unmoved coordinate).
+ *   the cover files) is refused, and so is one with the soft fade's bit (flags2 SOFT_FADE) or IN_VOLUMES, whose looks
+ *   only the fast unlit shader's _soft and _volumes files draw. The shadow maps, the depth prepass and the cascades'
+ *   material sources take the batch unmoved (the alpha cut-off there at the unmoved coordinate).
  * - The fast unlit shader reads no flow: an unlit see-through batch with a flow draws with the lit twin's unlit path
- *   (without a flow its pixels there are the fast unlit shader's within a few levels).
+ *   (a flow that moves nothing draws there the fast unlit shader's pixels, within a few levels; its unlit relief
+ *   reads the unmoved coordinate).
  * - A lean frame (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the flow: the batch draws as with water_flow NULL
  *   (its lean file; an unlit see-through one the fast unlit shader), and nothing of the flow is checked or refused
  *   there, as nothing of it is drawn. A lean prewarm makes no twin.
@@ -1456,10 +1466,10 @@ enum {
  *   setting its frames draw it with; without it the first frame with a flow makes the twin's pipeline then. A
  *   flowing batch's prewarm makes its twin's pipelines only: a template also drawn without a flow needs a prewarm
  *   without it too.
- * - Cost: on a flowing batch's pixels one read of the flow map and a second read of the albedo and the normal map
- *   (the water surfaces: their waves twice): on the RTX 3070 Ti at 1920x1080 about 0.04 ms more for a screen of lit
- *   water, 0.22 ms for one of SURFACE_WATER. Batches without a flow pay nothing: their shaders and pipelines are
- *   0.42.0's.
+ * - Cost: on a flowing batch's pixels one read of the flow map, the albedo and the normal map read unmoved and
+ *   again at each phase the flow moves (the water surfaces: their waves twice): on the RTX 3070 Ti at 1920x1080 about
+ *   0.05 ms more for a screen of lit water, 0.23 ms for one of SURFACE_WATER. Batches without a flow pay
+ *   nothing: their shaders and pipelines are 0.42.0's.
  * The host owns it; the renderer reads it during the present call only, so one flow can serve every water batch of a
  * frame (v2: its simulation window's texture, updated with btbh_gpu_texture_update_rgba8_ex). 64 bytes on 64-bit. */
 typedef struct BTBHGPUSceneWaterFlow {
@@ -1476,7 +1486,10 @@ typedef struct BTBHGPUSceneWaterFlow {
     float period;                  /* seconds of one phase; above 0 */
     float strength;                /* the longest displacement a phase makes, in texture repeats (0..1; clamped) */
     float foam;                    /* the gain of b on the albedo (0: none; below 0 counts as 0) */
-    float time;                    /* seconds, the host's clock */
+    /* Seconds, the host's clock, wrapped: a float, which steps by 4 ms at 10 hours and 8 ms at a day, so pass
+     * (float)fmod(clock, k * period) for any whole k (the phases depend only on time / period modulo 1): a clock
+     * passed as it is makes the flow stutter after hours. */
+    float time;
     uint32_t flags;                /* 0 */
     uint32_t reserved[2];          /* 0 */
 } BTBHGPUSceneWaterFlow;
