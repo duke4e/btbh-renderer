@@ -1230,6 +1230,29 @@ if(BTBH_BUILD_GPU_SPIKE)
             COMMAND btbh_gpu_cover_test
         )
 
+        # RFC 0036 phase 1 (0.44.0): the cel look on the CPU (btbh_gpu_cel.h: the setter's checks, the starting set,
+        # the frame's words, the bands, the AO steps, the posterize, the vibrance, the HDR knee following the shoulder)
+        # and the public struct's layout, without a GPU.
+        add_executable(btbh_gpu_cel_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_cel_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_cel_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(btbh_gpu_cel_test PRIVATE btbh_gpu)
+        if(MSVC)
+            target_compile_options(btbh_gpu_cel_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_cel_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(
+            NAME btbh_gpu_cel
+            COMMAND btbh_gpu_cel_test
+        )
+
         # RFC 0008: the world detail's projection, frame and seed (the C copy of production_world_detail.hlsli),
         # its uniforms and its refusals, without a GPU.
         add_executable(btbh_gpu_world_detail_test
@@ -3027,8 +3050,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # flow, a moving one against the uv offset moved as far, the half period, the resets, a split map, foam; lean
         # frames ignoring the flow; the refusals; the _flow twins' prewarm and a copy of the shaders without them;
         # BTBH_SMOKE_BENCH=flow, its cost (hidden windows).
+        # RFC 0036 phase 1 (0.44.0): the cel look: off byte for byte as before (and as 0.43.0's shaders with
+        # BTBH_CEL_BASELINE_SHADER_DIR); the bands on a lit sphere, one highlight disc; the exclusions and NO_CEL byte
+        # for byte as off; lean frames ignoring the shading; the posterize's levels, the vibrance keeping grey, the AO
+        # steps; the tone fields refused off PBR Neutral; BTBH_SMOKE_BENCH=cel, its cost (hidden windows).
         foreach(_lift_smoke btbh_gpu_height_lift_smoke btbh_gpu_mesh_queue_smoke btbh_gpu_lit_particle_smoke
-                btbh_gpu_water_flow_smoke)
+                btbh_gpu_water_flow_smoke btbh_gpu_scene_cel_look_smoke)
             add_executable(${_lift_smoke}
                 "${BTBH_RENDERER_ROOT}/Tests/${_lift_smoke}.c"
             )

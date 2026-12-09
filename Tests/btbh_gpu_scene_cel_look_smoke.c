@@ -1,0 +1,1724 @@
+/* RFC 0036 phase 1 (0.44.0): the cel look (btbh_gpu_window_scene_set_cel_look), rendered into a target and read back
+ * (hidden windows, a debug device).
+ *
+ * - Off: a window that never set a look, the look NULL, flags 0 (every other field set) and GRADE with its four values
+ *   0 draw the same frames byte for byte; with BTBH_CEL_BASELINE_SHADER_DIR=<dir> (0.43.0's compiled shaders) the same
+ *   as those shaders draw them (in another window, whose pipelines are made from them).
+ * - The bands: a white sphere lit by the sun alone (no ambient; SPECULAR at strength 0, so no highlight) shows three
+ *   flat levels with three bands and two with two, in clusters of the dither's level; without the look its shading is
+ *   smooth (its three largest clusters cover less than half of it).
+ * - The highlight: SPECULAR at strength 4 draws one disc (one connected region over the lit band), flat inside.
+ * - The exclusions: a plane under the sun's shadow with WATER, PIXEL_WATER, GLINTS, ICE, unlit, see-through,
+ *   refracting, a glass and a lamp-lens detail, a water flow and BTBH_GPU_SCENE_BATCH_NO_CEL draws byte for byte as
+ *   with the look off under every shading item; the plain lit plane does not. (The particles and the FX cards draw with
+ *   their own files, which the look leaves byte for byte as 0.43.0's.)
+ * - NO_CEL on every batch of a street (a plane, a sphere, a box) draws as the look off, under every family of scene
+ *   files (unshadowed, the sun's shadow, the omni's, the cascades, a cover, the height fade), where the shading items
+ *   change the frame; a lean frame (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the shading items.
+ * - GRADE: the posterize leaves every pixel's largest channel at one of its levels (4 and 6; within the dither's
+ *   level); vibrance 1 leaves a grey scene grey (within a level) and saturates a coloured one.
+ * - AO_STEPS acts on the HBAO's and the SSAO's resolves (2 steps: the frames differ from those without it; 1 step:
+ *   byte for byte the same look's frame with the occlusion off).
+ * - The refusals: the tone fields with Reinhard and ACES, through the present and the prewarm (PBR Neutral takes them;
+ *   with both 0 Reinhard does too); a refused setter (INK) keeps the look it had; the prewarm takes the look.
+ * - BTBH_SMOKE_BENCH=1 (after the checks; =cel, the bench alone): eight coplanar screen-filling lit layers
+ *   (LESS_EQUAL: every layer shades every pixel) under the sun's soft shadow at 1920x1080 and 960x600, PBR Neutral, the
+ *   look off, on (the starting set) and (with the baseline shaders) through those, in interleaved turns of 20 frames:
+ *   the difference over eight is the cost per screen of lit surface.
+ * - BTBH_CEL_LOOK_DUMP=<dir> writes the pictures.
+ *
+ * It needs a GPU and the production shaders; with no device it is skipped (77). */
+#undef NDEBUG
+
+#include "btbh_gpu/btbh_gpu.h"
+#include "btbh_gpu_internal.h"
+
+#include <SDL3/SDL_gpu.h>
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_timer.h>
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SMOKE_SKIP 77
+#define TARGET_SIZE 160u
+#define TEXELS (TARGET_SIZE * TARGET_SIZE)
+#define FLOATS 24u
+#define MAX_BATCHES 8u
+#define MAX_INSTANCES 8u
+#define PLANE_HALF 6.0f
+#define PLANE_QUADS 24u
+#define TEXTURE_PER_WORLD 0.25f
+
+#if defined(__APPLE__)
+#define SMOKE_SHADER_EXTENSION ".metallib"
+#define SMOKE_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_METALLIB
+#define SMOKE_BACKEND BTBH_GPU_BACKEND_METAL
+#else
+#define SMOKE_SHADER_EXTENSION ".spv"
+#define SMOKE_SHADER_FORMAT BTBH_GPU_SHADER_FORMAT_SPIRV
+#define SMOKE_BACKEND BTBH_GPU_BACKEND_VULKAN
+#endif
+
+static const char *const shader_names[11] = {
+    "production_model.vert",
+    "production_animated_model.vert",
+    "production_shadow_fast.vert",
+    "production_shadow_fast.frag",
+    "production_shadow.vert",
+    "production_animated_shadow.vert",
+    "production_shadow.frag",
+    "production_model.frag",
+    "production_model_unshadowed.frag",
+    "production_post.vert",
+    "production_post.frag",
+};
+
+typedef struct ShaderSet {
+    char paths[11][1100];
+} ShaderSet;
+
+static void shader_set_in(ShaderSet *set, const char *directory) {
+    for (int index = 0; index < 11; ++index) {
+        (void)snprintf(set->paths[index], sizeof(set->paths[index]), "%s/%s%s", directory, shader_names[index],
+            SMOKE_SHADER_EXTENSION);
+    }
+}
+
+typedef struct SmokeWindow {
+    BTBHGPUWindow *window;
+    ShaderSet shaders;
+    BTBHGPUTexture *target;
+    BTBHGPUTexture *albedo;             /* sRGB noise */
+    BTBHGPUTexture *normal;             /* unit normals, tilted up to about 20 degrees */
+    BTBHGPUTexture *flow;               /* a 4 x 4 water flow map that moves nothing (a 0) */
+    BTBHGPUCustomMesh *plane;
+    BTBHGPUCustomMesh *sphere;
+    BTBHGPUCustomMesh *box;
+} SmokeWindow;
+
+/* ------------------------------------------------------------------------------------------------ maths */
+
+static void multiply(const float a[16], const float b[16], float out[16]) {
+    for (int column = 0; column < 4; ++column) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[k * 4 + row] * b[column * 4 + k];
+            }
+            out[column * 4 + row] = sum;
+        }
+    }
+}
+
+static void normalize3(float v[3]) {
+    const float length = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    v[0] /= length;
+    v[1] /= length;
+    v[2] /= length;
+}
+
+static void cross3(const float a[3], const float b[3], float out[3]) {
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static float dot3(const float a[3], const float b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+typedef struct SmokeCamera {
+    float view_projection[16];
+    float right[3];
+    float up[3];
+    float position[3];
+} SmokeCamera;
+
+/* Column-major, right-handed, depth 0..1; `projection` NULL: a perspective one of fov_y and aspect. */
+static SmokeCamera look_at(const float eye[3], const float centre[3], float fov_y, float aspect,
+    const float *projection) {
+    SmokeCamera camera;
+    memset(&camera, 0, sizeof(camera));
+    float forward[3] = { centre[0] - eye[0], centre[1] - eye[1], centre[2] - eye[2] };
+    normalize3(forward);
+    const float world_up[3] = { 0.0f, 1.0f, 0.0f };
+    float side[3];
+    cross3(forward, world_up, side);
+    normalize3(side);
+    float up[3];
+    cross3(side, forward, up);
+    const float view[16] = {
+        side[0], up[0], -forward[0], 0.0f,
+        side[1], up[1], -forward[1], 0.0f,
+        side[2], up[2], -forward[2], 0.0f,
+        -dot3(eye, side), -dot3(eye, up), dot3(eye, forward), 1.0f,
+    };
+    if (projection != NULL) {
+        multiply(projection, view, camera.view_projection);
+    } else {
+        const float near_plane = 0.1f;
+        const float far_plane = 80.0f;
+        const float h = 1.0f / tanf(0.5f * fov_y);
+        const float r = far_plane / (near_plane - far_plane);
+        const float perspective[16] = {
+            h / aspect, 0.0f, 0.0f, 0.0f,
+            0.0f, h, 0.0f, 0.0f,
+            0.0f, 0.0f, r, -1.0f,
+            0.0f, 0.0f, r * near_plane, 0.0f,
+        };
+        multiply(perspective, view, camera.view_projection);
+    }
+    memcpy(camera.right, side, sizeof(side));
+    memcpy(camera.up, up, sizeof(up));
+    memcpy(camera.position, eye, sizeof(camera.position));
+    return camera;
+}
+
+static uint32_t smoke_random(uint32_t *state) {
+    *state = *state * 1664525u + 1013904223u;
+    return *state >> 8u;
+}
+
+/* ------------------------------------------------------------------------------------------------ textures */
+
+static BTBHGPUTexture *texture_from(BTBHGPUWindow *window, const uint8_t *pixels, uint32_t size,
+    BTBHGPUTextureFilter filter, BTBHGPUTextureWrap wrap, BTBHGPUTextureColorSpace color_space) {
+    BTBHGPUTextureReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUTexture *texture = btbh_gpu_window_texture_create_rgba8_ex(window, pixels, size, size,
+        filter == BTBH_GPU_TEXTURE_FILTER_TRILINEAR ? 1u : 0u, filter, wrap, color_space, &report);
+    if (texture == NULL) {
+        fprintf(stderr, "texture: %s\n", report.message);
+    }
+    assert(texture != NULL);
+    return texture;
+}
+
+/* 64 x 64 noise, each channel low..low + span - 1, alpha 255. */
+static BTBHGPUTexture *noise_texture(BTBHGPUWindow *window, uint32_t seed, uint8_t low, uint8_t span) {
+    uint8_t pixels[64u * 64u * 4u];
+    uint32_t state = seed;
+    for (size_t i = 0u; i < sizeof(pixels); ++i) {
+        pixels[i] = (i % 4u) == 3u ? 255u : (uint8_t)(low + smoke_random(&state) % span);
+    }
+    return texture_from(window, pixels, 64u, BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT,
+        BTBH_GPU_TEXTURE_COLOR_SPACE_SRGB);
+}
+
+/* A normal map of unit normals: x and y up to about 0.35, z rebuilt. */
+static BTBHGPUTexture *normal_texture(BTBHGPUWindow *window, uint32_t seed) {
+    uint8_t pixels[64u * 64u * 4u];
+    uint32_t state = seed;
+    for (size_t texel = 0u; texel < 64u * 64u; ++texel) {
+        const float x = ((float)(smoke_random(&state) % 1000u) / 999.0f - 0.5f) * 0.7f;
+        const float y = ((float)(smoke_random(&state) % 1000u) / 999.0f - 0.5f) * 0.7f;
+        const float z = sqrtf(1.0f - x * x - y * y);
+        pixels[texel * 4u + 0u] = (uint8_t)lroundf((x * 0.5f + 0.5f) * 255.0f);
+        pixels[texel * 4u + 1u] = (uint8_t)lroundf((y * 0.5f + 0.5f) * 255.0f);
+        pixels[texel * 4u + 2u] = (uint8_t)lroundf((z * 0.5f + 0.5f) * 255.0f);
+        pixels[texel * 4u + 3u] = 255u;
+    }
+    return texture_from(window, pixels, 64u, BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT,
+        BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
+}
+
+static uint8_t *read_texture(BTBHGPUWindow *window, BTBHGPUTexture *texture) {
+    SDL_GPUDevice *device = window->device->gpu;
+    const uint32_t texel = SDL_GPUTextureFormatTexelBlockSize(texture->format);
+    assert(texel == 4u);
+    const uint32_t size = texture->width * texture->height * texel;
+    SDL_GPUTransferBufferCreateInfo info;
+    SDL_zero(info);
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    info.size = size;
+    SDL_GPUTransferBuffer *transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    assert(transfer != NULL);
+    SDL_GPUCommandBuffer *command = SDL_AcquireGPUCommandBuffer(device);
+    assert(command != NULL);
+    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(command);
+    SDL_GPUTextureRegion region;
+    SDL_zero(region);
+    region.texture = texture->texture;
+    region.w = texture->width;
+    region.h = texture->height;
+    region.d = 1u;
+    SDL_GPUTextureTransferInfo destination;
+    SDL_zero(destination);
+    destination.transfer_buffer = transfer;
+    SDL_DownloadFromGPUTexture(copy, &region, &destination);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+    assert(fence != NULL);
+    assert(SDL_WaitForGPUFences(device, true, &fence, 1u));
+    SDL_ReleaseGPUFence(device, fence);
+    uint8_t *pixels = malloc(size);
+    assert(pixels != NULL);
+    const void *mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    assert(mapped != NULL);
+    memcpy(pixels, mapped, size);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    if (texture->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM ||
+        texture->format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB) {
+        for (uint32_t index = 0u; index < size; index += 4u) {
+            const uint8_t blue = pixels[index];
+            pixels[index] = pixels[index + 2u];
+            pixels[index + 2u] = blue;
+        }
+    }
+    return pixels;
+}
+
+/* ------------------------------------------------------------------------------------------------ pictures */
+
+typedef struct Difference {
+    uint32_t any;            /* pixels that differ at all */
+    int largest;
+} Difference;
+
+static Difference compare_pictures(const uint8_t *a, const uint8_t *b) {
+    Difference difference;
+    memset(&difference, 0, sizeof(difference));
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        int worst = 0;
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            const int delta = abs((int)a[index * 4u + channel] - (int)b[index * 4u + channel]);
+            worst = delta > worst ? delta : worst;
+        }
+        difference.any += worst > 0 ? 1u : 0u;
+        difference.largest = worst > difference.largest ? worst : difference.largest;
+    }
+    return difference;
+}
+
+static void expect_same(const char *what, const uint8_t *a, const uint8_t *b) {
+    const Difference difference = compare_pictures(a, b);
+    if (difference.any != 0u) {
+        fprintf(stderr, "%s: %u pixels differ (by up to %d)\n", what, difference.any, difference.largest);
+    }
+    assert(difference.any == 0u);
+}
+
+static void dump(const char *name, const uint8_t *pixels) {
+    const char *directory = SDL_getenv("BTBH_CEL_LOOK_DUMP");
+    if (directory == NULL || directory[0] == '\0') {
+        return;
+    }
+    char path[1200];
+    (void)snprintf(path, sizeof(path), "%s/cel-%s.png", directory, name);
+    assert(btbh_gpu_write_png_rgba8(path, TARGET_SIZE, TARGET_SIZE, pixels) == BTBH_GPU_OK);
+}
+
+/* ------------------------------------------------------------------------------------------------ meshes */
+
+typedef struct MeshData {
+    float *vertices;
+    uint32_t *indices;
+    uint32_t vertex_count;
+    uint32_t index_count;
+} MeshData;
+
+static void mesh_data_free(MeshData *data) {
+    free(data->vertices);
+    free(data->indices);
+    memset(data, 0, sizeof(*data));
+}
+
+/* The vertex's colour, joint and weight slots: white, joints.x 1, weight 1. */
+static void vertex_defaults(float *vertex) {
+    vertex[11] = 1.0f;
+    vertex[12] = 1.0f;
+    vertex[13] = 1.0f;
+    vertex[14] = 1.0f;
+    vertex[15] = 1.0f;
+    vertex[16] = 1.0f;
+    vertex[20] = 1.0f;
+}
+
+/* A plane at y = 0: facing up, tangent +x, its texture coordinate TEXTURE_PER_WORLD a world unit along x and z. */
+static MeshData plane_data(void) {
+    const uint32_t quads = PLANE_QUADS;
+    MeshData data;
+    data.vertex_count = (quads + 1u) * (quads + 1u);
+    data.index_count = quads * quads * 6u;
+    data.vertices = calloc((size_t)data.vertex_count * FLOATS, sizeof(float));
+    data.indices = calloc(data.index_count, sizeof(uint32_t));
+    assert(data.vertices != NULL && data.indices != NULL);
+    for (uint32_t l = 0u; l <= quads; ++l) {
+        for (uint32_t k = 0u; k <= quads; ++k) {
+            float *vertex = &data.vertices[((size_t)l * (quads + 1u) + k) * FLOATS];
+            vertex[0] = -PLANE_HALF + 2.0f * PLANE_HALF * (float)k / (float)quads;
+            vertex[2] = -PLANE_HALF + 2.0f * PLANE_HALF * (float)l / (float)quads;
+            vertex[4] = 1.0f;
+            vertex[6] = vertex[0] * TEXTURE_PER_WORLD;
+            vertex[7] = vertex[2] * TEXTURE_PER_WORLD;
+            vertex[8] = 1.0f;
+            vertex_defaults(vertex);
+        }
+    }
+    uint32_t cursor = 0u;
+    for (uint32_t l = 0u; l < quads; ++l) {
+        for (uint32_t k = 0u; k < quads; ++k) {
+            const uint32_t a = l * (quads + 1u) + k;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + quads + 1u;
+            const uint32_t d = c + 1u;
+            /* Clockwise seen from above (the pipelines' front face). */
+            const uint32_t wound[6] = { a, b, d, a, d, c };
+            memcpy(&data.indices[cursor], wound, sizeof(wound));
+            cursor += 6u;
+        }
+    }
+    return data;
+}
+
+/* A unit sphere round the origin: `rings` x `segments` quads, its normals the positions, each triangle wound
+   clockwise seen from outside (the pipelines' front face: the cross product of its edges points inward). */
+static MeshData sphere_data(uint32_t rings, uint32_t segments) {
+    MeshData data;
+    data.vertex_count = (rings + 1u) * (segments + 1u);
+    data.index_count = rings * segments * 6u;
+    data.vertices = calloc((size_t)data.vertex_count * FLOATS, sizeof(float));
+    data.indices = calloc(data.index_count, sizeof(uint32_t));
+    assert(data.vertices != NULL && data.indices != NULL);
+    for (uint32_t ring = 0u; ring <= rings; ++ring) {
+        const float theta = 3.14159265f * (float)ring / (float)rings;
+        for (uint32_t segment = 0u; segment <= segments; ++segment) {
+            const float phi = 6.28318531f * (float)segment / (float)segments;
+            float *vertex = &data.vertices[((size_t)ring * (segments + 1u) + segment) * FLOATS];
+            vertex[0] = sinf(theta) * cosf(phi);
+            vertex[1] = cosf(theta);
+            vertex[2] = sinf(theta) * sinf(phi);
+            vertex[3] = vertex[0];
+            vertex[4] = vertex[1];
+            vertex[5] = vertex[2];
+            vertex[6] = (float)segment / (float)segments;
+            vertex[7] = (float)ring / (float)rings;
+            vertex[8] = -sinf(phi);
+            vertex[10] = cosf(phi);
+            vertex_defaults(vertex);
+        }
+    }
+    uint32_t cursor = 0u;
+    for (uint32_t ring = 0u; ring < rings; ++ring) {
+        for (uint32_t segment = 0u; segment < segments; ++segment) {
+            const uint32_t a = ring * (segments + 1u) + segment;
+            const uint32_t b = a + 1u;
+            const uint32_t c = a + segments + 1u;
+            const uint32_t d = c + 1u;
+            const uint32_t triangles[2][3] = { { a, b, d }, { a, d, c } };
+            for (int triangle = 0; triangle < 2; ++triangle) {
+                uint32_t wound[3] = { triangles[triangle][0], triangles[triangle][1], triangles[triangle][2] };
+                const float *p0 = &data.vertices[(size_t)wound[0] * FLOATS];
+                const float *p1 = &data.vertices[(size_t)wound[1] * FLOATS];
+                const float *p2 = &data.vertices[(size_t)wound[2] * FLOATS];
+                const float e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+                const float e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+                const float centre[3] = { p0[0] + p1[0] + p2[0], p0[1] + p1[1] + p2[1], p0[2] + p1[2] + p2[2] };
+                float normal[3];
+                cross3(e1, e2, normal);
+                if (dot3(normal, centre) > 0.0f) {
+                    const uint32_t swap = wound[1];
+                    wound[1] = wound[2];
+                    wound[2] = swap;
+                }
+                memcpy(&data.indices[cursor], wound, sizeof(wound));
+                cursor += 3u;
+            }
+        }
+    }
+    return data;
+}
+
+/* An axis-aligned box (centre, half sizes): 24 vertices and 36 indices, its outsides front faces. */
+static MeshData box_data(const float centre[3], const float half[3]) {
+    static const float faces[6][3] = {
+        { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 },
+    };
+    MeshData data;
+    data.vertex_count = 24u;
+    data.index_count = 36u;
+    data.vertices = calloc((size_t)24u * FLOATS, sizeof(float));
+    data.indices = calloc(36u, sizeof(uint32_t));
+    assert(data.vertices != NULL && data.indices != NULL);
+    for (uint32_t face = 0u; face < 6u; ++face) {
+        const float *n = faces[face];
+        const float u[3] = { n[1], n[2], n[0] };
+        float v[3];
+        cross3(n, u, v);
+        for (uint32_t corner = 0u; corner < 4u; ++corner) {
+            const float su = (corner == 1u || corner == 2u) ? 1.0f : -1.0f;
+            const float sv = corner >= 2u ? 1.0f : -1.0f;
+            float *vertex = &data.vertices[((size_t)face * 4u + corner) * FLOATS];
+            for (int axis = 0; axis < 3; ++axis) {
+                vertex[axis] = centre[axis] + half[axis] * (n[axis] + su * u[axis] + sv * v[axis]);
+                vertex[3 + axis] = n[axis];
+                vertex[8 + axis] = u[axis];
+            }
+            vertex[6] = 0.5f * su + 0.5f;
+            vertex[7] = 0.5f * sv + 0.5f;
+            vertex_defaults(vertex);
+        }
+        const uint32_t base = face * 4u;
+        const uint32_t wound[6] = { base, base + 2u, base + 1u, base, base + 3u, base + 2u };
+        memcpy(&data.indices[face * 6u], wound, sizeof(wound));
+    }
+    return data;
+}
+
+static BTBHGPUCustomMesh *create_mesh(BTBHGPUWindow *window, const MeshData *data) {
+    BTBHGPUCustomMeshReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUCustomMesh *mesh = btbh_gpu_window_custom_mesh_create(window, data->vertices,
+        data->vertex_count * FLOATS * (uint32_t)sizeof(float), data->vertex_count, data->indices, data->index_count,
+        &report);
+    if (mesh == NULL) {
+        fprintf(stderr, "mesh: %s\n", report.message);
+    }
+    assert(mesh != NULL);
+    return mesh;
+}
+
+/* The instance's column-major matrix: a uniform scale and a translation; its colour; custom (0.25, 0.5, 0.6, 3). */
+static void instance_at(float out[FLOATS], float x, float y, float z, float scale, const float colour[4]) {
+    memset(out, 0, FLOATS * sizeof(float));
+    out[0] = scale;
+    out[5] = scale;
+    out[10] = scale;
+    out[12] = x;
+    out[13] = y;
+    out[14] = z;
+    out[15] = 1.0f;
+    memcpy(&out[16], colour, 4u * sizeof(float));
+    out[20] = 0.25f;
+    out[21] = 0.5f;
+    out[22] = 0.6f;
+    out[23] = 3.0f;
+}
+
+/* ------------------------------------------------------------------------------------------------ scenes */
+
+typedef struct Scene {
+    const char *name;
+    SmokeCamera camera;
+    BTBHGPUSceneLighting lighting;
+    BTBHGPUScenePost post;
+    float instances[MAX_INSTANCES][FLOATS];
+    uint32_t instance_count;
+    BTBHGPUSceneGeometryBatch batches[MAX_BATCHES];
+    uint32_t batch_count;
+    uint8_t clear[3];
+} Scene;
+
+static BTBHGPUSceneGeometryBatch base_batch(void) {
+    BTBHGPUSceneGeometryBatch batch;
+    memset(&batch, 0, sizeof(batch));
+    batch.kind = BTBH_GPU_SCENE_GEOMETRY_CUSTOM_MESH;
+    batch.material_slot = -1;
+    batch.instance_count = 1u;
+    batch.albedo_red = 255u;
+    batch.albedo_green = 255u;
+    batch.albedo_blue = 255u;
+    batch.albedo_alpha = 255u;
+    batch.uv_scale_x = 1.0f;
+    batch.uv_scale_y = 1.0f;
+    batch.normal_scale = 1.0f;
+    batch.roughness = 0.5f;
+    batch.occlusion = 1.0f;
+    batch.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS;
+    batch.cull_mode = BTBH_GPU_SCENE_CULL_BACK;
+    batch.stencil_pass = BTBH_GPU_SCENE_STENCIL_REPLACE;
+    return batch;
+}
+
+static uint32_t add_instance(Scene *scene, float x, float y, float z, float scale, const float colour[4]) {
+    assert(scene->instance_count < MAX_INSTANCES);
+    const uint32_t index = scene->instance_count++;
+    instance_at(scene->instances[index], x, y, z, scale, colour);
+    return index;
+}
+
+static uint32_t add_batch(Scene *scene, BTBHGPUSceneGeometryBatch batch) {
+    assert(scene->batch_count < MAX_BATCHES);
+    scene->batches[scene->batch_count] = batch;
+    return scene->batch_count++;
+}
+
+/* The sun from `sun` (a position; its light travels toward the origin), white or warm, the ambient's energy; with
+   `shadows` the sun's soft shadow over the 14-unit square round the origin. No spot, no fill. */
+static BTBHGPUSceneLighting scene_lighting(const float sun[3], float ambient_energy, bool white, bool shadows) {
+    BTBHGPUSceneLighting lighting;
+    memset(&lighting, 0, sizeof(lighting));
+    lighting.ambient_red = white ? 1.0f : 0.8f;
+    lighting.ambient_green = white ? 1.0f : 0.85f;
+    lighting.ambient_blue = 1.0f;
+    lighting.ambient_energy = ambient_energy;
+    lighting.directional_x = -sun[0];
+    lighting.directional_y = -sun[1];
+    lighting.directional_z = -sun[2];
+    lighting.directional_energy = 1.8f;
+    lighting.directional_red = 1.0f;
+    lighting.directional_green = white ? 1.0f : 0.95f;
+    lighting.directional_blue = white ? 1.0f : 0.9f;
+    lighting.spot_range = 8.0f;
+    lighting.spot_falloff = 1.0f;
+    lighting.spot_inner_cutoff = 1.0f;
+    lighting.spot_outer_cutoff = 0.0f;
+    if (shadows) {
+        const float centre[3] = { 0.0f, 0.0f, 0.0f };
+        const float rcp = 1.0f / 7.0f;
+        const float range = 1.0f / (1.0f - 30.0f);
+        const float orthographic[16] = {
+            rcp, 0.0f, 0.0f, 0.0f,
+            0.0f, rcp, 0.0f, 0.0f,
+            0.0f, 0.0f, range, 0.0f,
+            0.0f, 0.0f, range, 1.0f,
+        };
+        const SmokeCamera light = look_at(sun, centre, 1.0f, 1.0f, orthographic);
+        memcpy(lighting.directional_shadow_view_projection, light.view_projection,
+            sizeof(lighting.directional_shadow_view_projection));
+        lighting.directional_shadow_enabled = 1u;
+        lighting.directional_shadow_softness = 1.0f;
+        lighting.directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_SOFT;
+    }
+    return lighting;
+}
+
+static BTBHGPUScenePost scene_post(BTBHGPUSceneTonemapMode tonemap) {
+    BTBHGPUScenePost post;
+    memset(&post, 0, sizeof(post));
+    post.tonemap_white = 1.0f;
+    post.exposure = 1.0f;
+    post.contrast = 1.0f;
+    post.saturation = 1.0f;
+    post.blur_curve = 1.0f;
+    post.tonemap_mode = (uint8_t)tonemap;
+    post.upscale_mode = BTBH_GPU_SCENE_UPSCALE_LINEAR;
+    return post;
+}
+
+static const float white_colour[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+/* A white sphere (roughness 0.3) seen from the front, lit by the sun from the upper left alone (no ambient, no
+   shadow): its terminator crosses the disc, its highlight on the disc. */
+static void sphere_scene(const SmokeWindow *smoke, Scene *scene) {
+    memset(scene, 0, sizeof(*scene));
+    scene->name = "sphere";
+    const float eye[3] = { 0.0f, 0.4f, 3.4f };
+    const float centre[3] = { 0.0f, 0.0f, 0.0f };
+    scene->camera = look_at(eye, centre, 0.9f, 1.0f, NULL);
+    const float sun[3] = { -2.0f, 1.5f, 2.5f };
+    scene->lighting = scene_lighting(sun, 0.0f, true, false);
+    scene->post = scene_post(BTBH_GPU_SCENE_TONEMAP_REINHARD);
+    scene->clear[0] = 24u;
+    scene->clear[1] = 26u;
+    scene->clear[2] = 34u;
+    BTBHGPUSceneGeometryBatch sphere = base_batch();
+    sphere.custom_mesh = smoke->sphere;
+    sphere.roughness = 0.3f;
+    sphere.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, white_colour);
+    (void)add_batch(scene, sphere);
+}
+
+/* The textured plane seen from above under the sun's soft shadow and a little ambient, carrying `plane` alone. */
+static void plane_scene(const char *name, const BTBHGPUSceneGeometryBatch *plane, Scene *scene) {
+    memset(scene, 0, sizeof(*scene));
+    scene->name = name;
+    const float eye[3] = { 0.0f, 4.6f, 4.4f };
+    const float centre[3] = { 0.0f, 0.0f, -0.6f };
+    scene->camera = look_at(eye, centre, 0.95f, 1.0f, NULL);
+    const float sun[3] = { 4.0f, 9.0f, 3.0f };
+    scene->lighting = scene_lighting(sun, 0.35f, false, true);
+    scene->post = scene_post(BTBH_GPU_SCENE_TONEMAP_REINHARD);
+    scene->clear[0] = 24u;
+    scene->clear[1] = 26u;
+    scene->clear[2] = 34u;
+    BTBHGPUSceneGeometryBatch batch = *plane;
+    batch.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, white_colour);
+    (void)add_batch(scene, batch);
+}
+
+static BTBHGPUSceneGeometryBatch plane_batch(const SmokeWindow *smoke) {
+    BTBHGPUSceneGeometryBatch plane = base_batch();
+    plane.custom_mesh = smoke->plane;
+    plane.albedo_texture = smoke->albedo;
+    plane.normal_texture = smoke->normal;
+    plane.roughness = 0.35f;
+    return plane;
+}
+
+/* A street: the textured plane, a sphere on it and a box, under the sun's soft shadow and the ambient; the sphere
+   orange, the box a warm grey, or every colour grey (`grey`, white lights). */
+static void street_scene(const SmokeWindow *smoke, bool grey, Scene *scene) {
+    memset(scene, 0, sizeof(*scene));
+    scene->name = grey ? "grey street" : "street";
+    const float eye[3] = { 0.0f, 4.0f, 5.0f };
+    const float centre[3] = { 0.0f, 0.4f, 0.0f };
+    scene->camera = look_at(eye, centre, 0.95f, 1.0f, NULL);
+    const float sun[3] = { 4.0f, 9.0f, 3.0f };
+    scene->lighting = scene_lighting(sun, 0.35f, grey, true);
+    scene->post = scene_post(BTBH_GPU_SCENE_TONEMAP_REINHARD);
+    scene->clear[0] = grey ? 40u : 24u;
+    scene->clear[1] = grey ? 40u : 26u;
+    scene->clear[2] = grey ? 40u : 34u;
+    BTBHGPUSceneGeometryBatch plane = plane_batch(smoke);
+    if (grey) {
+        plane.albedo_texture = NULL;
+        plane.normal_texture = NULL;
+        plane.albedo_red = plane.albedo_green = plane.albedo_blue = 150u;
+    }
+    plane.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, white_colour);
+    (void)add_batch(scene, plane);
+    BTBHGPUSceneGeometryBatch sphere = base_batch();
+    sphere.custom_mesh = smoke->sphere;
+    sphere.roughness = 0.3f;
+    sphere.albedo_red = grey ? 200u : 230u;
+    sphere.albedo_green = grey ? 200u : 120u;
+    sphere.albedo_blue = grey ? 200u : 40u;
+    sphere.first_instance = add_instance(scene, -0.9f, 0.8f, 0.2f, 0.8f, white_colour);
+    (void)add_batch(scene, sphere);
+    BTBHGPUSceneGeometryBatch block = base_batch();
+    block.custom_mesh = smoke->box;
+    block.albedo_red = grey ? 120u : 200u;
+    block.albedo_green = grey ? 120u : 150u;
+    block.albedo_blue = grey ? 120u : 120u;
+    block.spot_shadow_visible = 1u;
+    block.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, white_colour);
+    (void)add_batch(scene, block);
+}
+
+static BTBHGPUResult render_with(const SmokeWindow *smoke, const Scene *scene, BTBHGPUSceneReport *report) {
+    memset(report, 0, sizeof(*report));
+    const ShaderSet *set = &smoke->shaders;
+    return btbh_gpu_window_scene_render_to_target(
+        smoke->window, smoke->target,
+        set->paths[0], set->paths[1], set->paths[2], set->paths[3],
+        set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+        set->paths[8], set->paths[9], set->paths[10],
+        SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE,
+        scene->camera.view_projection, scene->camera.right, scene->camera.up, scene->camera.position,
+        &scene->lighting, &scene->post,
+        &scene->instances[0][0], scene->instance_count, scene->instance_count,
+        scene->batches, NULL, NULL, scene->batch_count,
+        scene->clear[0], scene->clear[1], scene->clear[2], 255u, report);
+}
+
+static void set_look(const SmokeWindow *smoke, const BTBHGPUSceneCelLook *look) {
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const BTBHGPUResult result = btbh_gpu_window_scene_set_cel_look(smoke->window, look, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "the look: %s\n", report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+}
+
+/* The scene with `look` (NULL: none), read back. */
+static uint8_t *render(const SmokeWindow *smoke, const Scene *scene, const BTBHGPUSceneCelLook *look) {
+    set_look(smoke, look);
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult result = render_with(smoke, scene, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "%s: %s\n", scene->name, report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    return read_texture(smoke->window, smoke->target);
+}
+
+/* The look's shading items with values that show: three bands, a hard shadow tinted blue, a highlight, a flat sky,
+   a rim. No GRADE, no AO_STEPS. */
+static BTBHGPUSceneCelLook shading_look(void) {
+    BTBHGPUSceneCelLook look;
+    btbh_gpu_scene_cel_look_defaults(&look);
+    look.flags = BTBH_GPU_SCENE_CEL_BANDS | BTBH_GPU_SCENE_CEL_HARD_SHADOWS | BTBH_GPU_SCENE_CEL_SHADOW_TINT |
+        BTBH_GPU_SCENE_CEL_SPECULAR | BTBH_GPU_SCENE_CEL_AMBIENT | BTBH_GPU_SCENE_CEL_RIM;
+    look.shadow_tint[0] = 0.55f;
+    look.shadow_tint[1] = 0.6f;
+    look.shadow_tint[2] = 1.0f;
+    look.specular_strength = 4.0f;
+    look.rim_strength = 1.5f;
+    return look;
+}
+
+/* ----------------------------------------------------------------------------------------------- the checks */
+
+/* The look off: never set, NULL, flags 0 with every other field set, GRADE with its four values 0; and the baseline
+   shaders' frames. */
+static void check_off(SmokeWindow *smoke, SmokeWindow *baseline) {
+    Scene scenes[3];
+    sphere_scene(smoke, &scenes[0]);
+    street_scene(smoke, false, &scenes[1]);
+    street_scene(smoke, true, &scenes[2]);
+    BTBHGPUSceneCelLook flagless = shading_look();
+    flagless.flags = 0u;
+    flagless.posterize_levels = 7u;
+    flagless.ink_opacity = 0.5f;
+    BTBHGPUSceneCelLook zero_grade;
+    memset(&zero_grade, 0, sizeof(zero_grade));
+    zero_grade.flags = BTBH_GPU_SCENE_CEL_GRADE;
+    for (int index = 0; index < 3; ++index) {
+        /* (The first render of the first scene: a window that never set a look.) */
+        BTBHGPUSceneReport report;
+        assert(render_with(smoke, &scenes[index], &report) == BTBH_GPU_OK);
+        uint8_t *first = read_texture(smoke->window, smoke->target);
+        uint8_t *none = render(smoke, &scenes[index], NULL);
+        uint8_t *flags_zero = render(smoke, &scenes[index], &flagless);
+        uint8_t *grade_zero = render(smoke, &scenes[index], &zero_grade);
+        char what[128];
+        (void)snprintf(what, sizeof(what), "%s: the look NULL", scenes[index].name);
+        expect_same(what, first, none);
+        (void)snprintf(what, sizeof(what), "%s: flags 0", scenes[index].name);
+        expect_same(what, first, flags_zero);
+        (void)snprintf(what, sizeof(what), "%s: GRADE at 0", scenes[index].name);
+        expect_same(what, first, grade_zero);
+        if (baseline != NULL) {
+            Scene copy = scenes[index];
+            if (index == 0) {
+                sphere_scene(baseline, &copy);
+            } else {
+                street_scene(baseline, index == 2, &copy);
+            }
+            uint8_t *old = render(baseline, &copy, NULL);
+            (void)snprintf(what, sizeof(what), "%s: the baseline shaders", scenes[index].name);
+            expect_same(what, first, old);
+            free(old);
+        }
+        dump(index == 0 ? "sphere-off" : (index == 1 ? "street-off" : "grey-street-off"), first);
+        free(first);
+        free(none);
+        free(flags_zero);
+        free(grade_zero);
+    }
+    set_look(smoke, NULL);
+    printf("off: never set, NULL, flags 0 and GRADE at 0 draw the same frames%s\n",
+        baseline != NULL ? ", as the baseline shaders do" : "");
+}
+
+/* The background: within 3 levels of the picture's first pixel (the clear colour, through the post's tone map and
+   dither), which the sphere doesn't reach. */
+static bool background(const uint8_t *pixels, uint32_t index) {
+    for (uint32_t channel = 0u; channel < 3u; ++channel) {
+        if (abs((int)pixels[index * 4u + channel] - (int)pixels[channel]) > 3) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The clusters of one channel's values over the pixels that aren't the background: repeatedly the most common value
+   with its neighbours (the dither's level), until a cluster holds less than 2 % of them. Returns the count; `centres`
+   (up to 8) and `covered` (the share of the pixels in them) are filled. */
+static uint32_t clusters(const uint8_t *pixels, uint32_t channel, uint32_t centres[8], double *covered,
+    uint32_t *pixel_count) {
+    uint32_t histogram[256];
+    memset(histogram, 0, sizeof(histogram));
+    uint32_t total = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        if (background(pixels, index)) {
+            continue;
+        }
+        histogram[pixels[index * 4u + channel]] += 1u;
+        total += 1u;
+    }
+    assert(total > 0u);
+    uint32_t count = 0u;
+    uint32_t inside = 0u;
+    for (;;) {
+        uint32_t best = 0u;
+        for (uint32_t value = 1u; value < 256u; ++value) {
+            best = histogram[value] > histogram[best] ? value : best;
+        }
+        uint32_t mass = 0u;
+        for (uint32_t value = best > 0u ? best - 1u : 0u; value <= best + 1u && value < 256u; ++value) {
+            mass += histogram[value];
+        }
+        if ((double)mass < 0.02 * (double)total) {
+            break;
+        }
+        for (uint32_t value = best > 0u ? best - 1u : 0u; value <= best + 1u && value < 256u; ++value) {
+            histogram[value] = 0u;
+        }
+        if (count < 8u) {
+            centres[count] = best;
+        }
+        count += 1u;
+        inside += mass;
+    }
+    *covered = (double)inside / (double)total;
+    *pixel_count = total;
+    return count;
+}
+
+/* The bands on the sphere lit by the sun alone, and the highlight. */
+static void check_bands(SmokeWindow *smoke) {
+    Scene scene;
+    sphere_scene(smoke, &scene);
+    BTBHGPUSceneCelLook look;
+    btbh_gpu_scene_cel_look_defaults(&look);
+    look.flags = BTBH_GPU_SCENE_CEL_BANDS | BTBH_GPU_SCENE_CEL_SPECULAR | BTBH_GPU_SCENE_CEL_AMBIENT;
+    look.specular_strength = 0.0f;
+    look.ambient_gradient = 0.0f;
+    look.ambient_reflection = 0.0f;
+    uint32_t centres[8];
+    double covered = 0.0;
+    uint32_t sphere_pixels = 0u;
+
+    uint8_t *off = render(smoke, &scene, NULL);
+    const uint32_t off_count = clusters(off, 1u, centres, &covered, &sphere_pixels);
+    /* The smooth shading: its three largest clusters cover less than half of the sphere (the first of them alone if
+       fewer clear 2 %). */
+    {
+        uint32_t histogram[256];
+        memset(histogram, 0, sizeof(histogram));
+        uint32_t total = 0u;
+        for (uint32_t index = 0u; index < TEXELS; ++index) {
+            if (background(off, index)) {
+                continue;
+            }
+            histogram[off[index * 4u + 1u]] += 1u;
+            total += 1u;
+        }
+        uint32_t top = 0u;
+        for (int pick = 0; pick < 3; ++pick) {
+            uint32_t best = 0u;
+            for (uint32_t value = 1u; value < 255u; ++value) {
+                const uint32_t mass = histogram[value - 1u] + histogram[value] + histogram[value + 1u];
+                const uint32_t best_mass = (best > 0u ? histogram[best - 1u] : 0u) + histogram[best] +
+                    (best < 255u ? histogram[best + 1u] : 0u);
+                best = mass > best_mass ? value : best;
+            }
+            top += (best > 0u ? histogram[best - 1u] : 0u) + histogram[best] +
+                (best < 255u ? histogram[best + 1u] : 0u);
+            for (uint32_t value = best > 0u ? best - 1u : 0u; value <= best + 1u && value < 256u; ++value) {
+                histogram[value] = 0u;
+            }
+        }
+        printf("bands: without the look, %u pixels of sphere, %u clusters over 2 %%, the three largest %.1f %%\n",
+            total, off_count, 100.0 * (double)top / (double)total);
+        assert((double)top < 0.5 * (double)total);
+    }
+    dump("sphere-smooth", off);
+
+    uint8_t *three = render(smoke, &scene, &look);
+    const uint32_t three_count = clusters(three, 1u, centres, &covered, &sphere_pixels);
+    printf("bands: three bands, %u clusters (green %u, %u, %u) covering %.1f %% of %u pixels\n", three_count,
+        centres[0], three_count > 1u ? centres[1] : 0u, three_count > 2u ? centres[2] : 0u, 100.0 * covered,
+        sphere_pixels);
+    assert(three_count == 3u && covered > 0.92);
+    const uint32_t lit_band = centres[0] > centres[1] ? (centres[0] > centres[2] ? centres[0] : centres[2]) :
+        (centres[1] > centres[2] ? centres[1] : centres[2]);
+    dump("sphere-three-bands", three);
+
+    look.band_count = 2u;
+    uint8_t *two = render(smoke, &scene, &look);
+    const uint32_t two_count = clusters(two, 1u, centres, &covered, &sphere_pixels);
+    printf("bands: two bands, %u clusters (green %u, %u) covering %.1f %% (specular_strength 0: no highlight)\n",
+        two_count, centres[0],
+        two_count > 1u ? centres[1] : 0u, 100.0 * covered);
+    assert(two_count == 2u && covered > 0.92);
+    dump("sphere-two-bands", two);
+
+    /* The highlight: one disc over the lit band, flat inside. */
+    look.band_count = 3u;
+    look.specular_strength = 4.0f;
+    uint8_t *lit = render(smoke, &scene, &look);
+    uint8_t *mask = calloc(TEXELS, 1u);
+    assert(mask != NULL);
+    uint32_t highlight = 0u;
+    uint32_t histogram[256];
+    memset(histogram, 0, sizeof(histogram));
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        const uint8_t *pixel = &lit[index * 4u];
+        if (!background(lit, index) && (uint32_t)pixel[1] > lit_band + 8u) {
+            mask[index] = 1u;
+            highlight += 1u;
+            histogram[pixel[1]] += 1u;
+        }
+    }
+    /* Its connected regions (4-neighbours). */
+    uint32_t regions = 0u;
+    uint32_t *stack = malloc(TEXELS * sizeof(uint32_t));
+    assert(stack != NULL);
+    for (uint32_t start = 0u; start < TEXELS; ++start) {
+        if (mask[start] != 1u) {
+            continue;
+        }
+        regions += 1u;
+        uint32_t top = 0u;
+        stack[top++] = start;
+        mask[start] = 2u;
+        while (top > 0u) {
+            const uint32_t at = stack[--top];
+            const uint32_t x = at % TARGET_SIZE;
+            const uint32_t y = at / TARGET_SIZE;
+            const uint32_t neighbours[4] = {
+                x > 0u ? at - 1u : at, x + 1u < TARGET_SIZE ? at + 1u : at,
+                y > 0u ? at - TARGET_SIZE : at, y + 1u < TARGET_SIZE ? at + TARGET_SIZE : at,
+            };
+            for (int n = 0; n < 4; ++n) {
+                if (mask[neighbours[n]] == 1u) {
+                    mask[neighbours[n]] = 2u;
+                    stack[top++] = neighbours[n];
+                }
+            }
+        }
+    }
+    uint32_t flat = 0u;
+    {
+        uint32_t best = 0u;
+        for (uint32_t value = 1u; value < 255u; ++value) {
+            const uint32_t mass = histogram[value - 1u] + histogram[value] + histogram[value + 1u];
+            if (mass > flat) {
+                flat = mass;
+                best = value;
+            }
+        }
+        printf("highlight: %u pixels over the lit band (green %u) in %u region, %.1f %% of them at green %u +- 1\n",
+            highlight, lit_band, regions, highlight > 0u ? 100.0 * (double)flat / (double)highlight : 0.0, best);
+    }
+    assert(regions == 1u && highlight >= 12u && highlight < sphere_pixels / 4u);
+    assert((double)flat >= 0.75 * (double)highlight);
+    dump("sphere-highlight", lit);
+    free(stack);
+    free(mask);
+    free(lit);
+    free(two);
+    free(three);
+    free(off);
+    set_look(smoke, NULL);
+}
+
+/* The exclusions under every shading item, byte for byte as the look off; the plain lit plane not. */
+static void check_exclusions(SmokeWindow *smoke) {
+    const BTBHGPUSceneCelLook look = shading_look();
+    BTBHGPUSceneWaterFlow flow;
+    memset(&flow, 0, sizeof(flow));
+    flow.flow = smoke->flow;
+    flow.world_to_uv[0] = 1.0f / (2.0f * PLANE_HALF);
+    flow.world_to_uv[1] = 1.0f / (2.0f * PLANE_HALF);
+    flow.world_to_uv[2] = 0.5f;
+    flow.world_to_uv[3] = 0.5f;
+    flow.texture_per_world[0] = TEXTURE_PER_WORLD;
+    flow.texture_per_world[1] = TEXTURE_PER_WORLD;
+    flow.speed_scale = 1.0f;
+    flow.period = 2.0f;
+    flow.strength = 1.0f;
+    flow.time = 0.4f;
+    static const char *const names[12] = {
+        "lit (the control)", "WATER", "PIXEL_WATER", "GLINTS", "ICE", "unlit", "see-through", "refracting",
+        "a glass detail", "a lamp-lens detail", "a water flow", "NO_CEL",
+    };
+    for (uint32_t which = 0u; which < 12u; ++which) {
+        BTBHGPUSceneGeometryBatch plane = plane_batch(smoke);
+        switch (which) {
+            case 1u:
+                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_WATER;
+                plane.surface_time = 1.3f;
+                break;
+            case 2u:
+                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_PIXEL_WATER;
+                plane.surface_time = 2.1f;
+                plane.surface_parameters0[0] = 1.0f;
+                plane.surface_parameters0[1] = 1.0f;
+                plane.surface_parameters0[2] = 220.0f;
+                plane.surface_parameters1[0] = 0.02f;
+                plane.surface_parameters1[1] = 0.08f;
+                plane.surface_parameters1[2] = 0.12f;
+                plane.surface_parameters1[3] = 0.35f;
+                break;
+            case 3u:
+                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_GLINTS;
+                plane.surface_time = 0.7f;
+                plane.surface_parameters0[0] = 1.0f;
+                plane.surface_parameters0[1] = 1.0f;
+                plane.surface_parameters0[2] = 8.0f;
+                plane.surface_parameters0[3] = 0.3f;
+                break;
+            case 4u:
+                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_ICE;
+                break;
+            case 5u:
+                plane.unlit_enabled = 1u;
+                break;
+            case 6u:
+                plane.transparency_enabled = 1u;
+                plane.albedo_alpha = 165u;
+                plane.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+                break;
+            case 7u:
+                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT;
+                plane.transparency_enabled = 1u;
+                plane.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
+                plane.albedo_alpha = 200u;
+                plane.surface_time = 0.5f;
+                plane.surface_parameters0[0] = 12.0f;
+                plane.surface_parameters0[2] = 1.0f;
+                plane.surface_parameters0[3] = 0.5f;
+                break;
+            case 8u:
+                plane.detail_parameters[0] = 1.0f;
+                plane.detail_parameters[1] = 0.5f;
+                plane.detail_parameters[2] = 1.0f;
+                plane.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_GLASS;
+                break;
+            case 9u:
+                plane.detail_parameters[0] = 1.0f;
+                plane.detail_parameters[2] = 1.0f;
+                plane.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_LAMP_LENS;
+                break;
+            case 10u:
+                plane.water_flow = &flow;
+                break;
+            case 11u:
+                plane.flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+                break;
+            default:
+                break;
+        }
+        Scene scene;
+        plane_scene(names[which], &plane, &scene);
+        uint8_t *off = render(smoke, &scene, NULL);
+        uint8_t *on = render(smoke, &scene, &look);
+        const Difference difference = compare_pictures(off, on);
+        if (which == 0u) {
+            printf("exclusions: the lit plane under the shading items, %u pixels differ (by up to %d)\n",
+                difference.any, difference.largest);
+            assert(difference.any > TEXELS / 4u);
+            dump("plane-on", on);
+            dump("plane-off", off);
+        } else {
+            if (difference.any != 0u) {
+                fprintf(stderr, "%s: %u pixels differ (by up to %d)\n", names[which], difference.any,
+                    difference.largest);
+            }
+            assert(difference.any == 0u);
+        }
+        free(on);
+        free(off);
+    }
+    set_look(smoke, NULL);
+    printf("exclusions: WATER, PIXEL_WATER, GLINTS, ICE, unlit, see-through, refracting, glass, lamp lens, a water "
+           "flow and NO_CEL byte for byte as the look off\n");
+}
+
+/* NO_CEL on every batch of the street; a lean frame. */
+static void check_no_cel_and_lean(SmokeWindow *smoke) {
+    const BTBHGPUSceneCelLook look = shading_look();
+    Scene scene;
+    street_scene(smoke, false, &scene);
+    uint8_t *off = render(smoke, &scene, NULL);
+    uint8_t *on = render(smoke, &scene, &look);
+    const Difference shaded = compare_pictures(off, on);
+    printf("street: the shading items change %u pixels (by up to %d)\n", shaded.any, shaded.largest);
+    assert(shaded.any > TEXELS / 4u);
+    dump("street-on", on);
+    Scene marked = scene;
+    for (uint32_t index = 0u; index < marked.batch_count; ++index) {
+        marked.batches[index].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+    }
+    uint8_t *marked_on = render(smoke, &marked, &look);
+    expect_same("street: NO_CEL on every batch", off, marked_on);
+    /* One batch marked: the others still shaded. */
+    Scene one = scene;
+    one.batches[1].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+    uint8_t *one_on = render(smoke, &one, &look);
+    assert(compare_pictures(on, one_on).any > 0u && compare_pictures(off, one_on).any > 0u);
+
+    Scene lean = scene;
+    lean.post.flags |= BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    uint8_t *lean_off = render(smoke, &lean, NULL);
+    uint8_t *lean_on = render(smoke, &lean, &look);
+    expect_same("street: a lean frame with the shading items", lean_off, lean_on);
+    /* GRADE applies in a lean frame too. */
+    BTBHGPUSceneCelLook graded;
+    memset(&graded, 0, sizeof(graded));
+    graded.flags = BTBH_GPU_SCENE_CEL_GRADE;
+    graded.vibrance = 1.0f;
+    uint8_t *lean_graded = render(smoke, &lean, &graded);
+    assert(compare_pictures(lean_off, lean_graded).any > 0u);
+    free(lean_graded);
+    free(lean_on);
+    free(lean_off);
+    free(one_on);
+    free(marked_on);
+    free(on);
+    free(off);
+    set_look(smoke, NULL);
+    printf("street: NO_CEL on every batch draws as the look off, on one batch the others still shade; a lean frame "
+           "ignores the shading items, takes GRADE\n");
+}
+
+/* The street drawn with each family of scene files: without a shadow (_unshadowed), the sun's (_2d_shadows), the
+   omni's (the plain file), the cascades' (_rc_), the cover's (_cover_) and the height fade's (_fade). In each the
+   shading items change the frame, and NO_CEL on every batch draws it byte for byte as the look off. */
+static void check_files(SmokeWindow *smoke) {
+    const BTBHGPUSceneCelLook look = shading_look();
+    static const char *const names[6] = {
+        "unshadowed", "the sun's shadow", "the omni shadow", "the cascades", "a cover", "the height fade",
+    };
+    for (int family = 0; family < 6; ++family) {
+        Scene scene;
+        street_scene(smoke, false, &scene);
+        scene.name = names[family];
+        BTBHGPUSceneCover cover;
+        memset(&cover, 0, sizeof(cover));
+        switch (family) {
+            case 0: {
+                const float sun[3] = { 4.0f, 9.0f, 3.0f };
+                scene.lighting = scene_lighting(sun, 0.35f, false, false);
+                break;
+            }
+            case 2: {
+                const float eye[3] = { -0.6f, 2.6f, 0.4f };
+                BTBHGPUSceneLighting *lighting = &scene.lighting;
+                lighting->spot_position_x = eye[0];
+                lighting->spot_position_y = eye[1];
+                lighting->spot_position_z = eye[2];
+                lighting->spot_range = 7.0f;
+                lighting->spot_direction_y = -1.0f;
+                lighting->spot_energy = 2.0f;
+                lighting->spot_red = 1.0f;
+                lighting->spot_green = 0.7f;
+                lighting->spot_blue = 0.4f;
+                lighting->spot_inner_cutoff = 0.2f;
+                lighting->spot_outer_cutoff = -1.0f;
+                lighting->spot_shadow_enabled = 1u;
+                lighting->spot_shadow_is_omni = 1u;
+                lighting->spot_shadow_near = 0.1f;
+                lighting->spot_shadow_softness = 1.0f;
+                static const float faces[6][3] = {
+                    { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 },
+                };
+                for (uint32_t face = 0u; face < 6u; ++face) {
+                    float target[3] = { eye[0] + faces[face][0], eye[1] + faces[face][1], eye[2] + faces[face][2] };
+                    if (face == 2u || face == 3u) {
+                        target[0] += 0.001f;
+                        target[2] += 0.001f;
+                    }
+                    const SmokeCamera view = look_at(eye, target, 1.5707964f, 1.0f, NULL);
+                    memcpy(lighting->omni_shadow_view_projection[face], view.view_projection,
+                        sizeof(view.view_projection));
+                }
+                for (uint32_t index = 0u; index < scene.batch_count; ++index) {
+                    scene.batches[index].spot_shadow_visible = 1u;
+                }
+                break;
+            }
+            case 3: {
+                BTBHGPUScenePost *post = &scene.post;
+                post->radiance_cascades.tier = BTBH_GPU_SCENE_RC_LOW;
+                post->radiance_cascades.auto_frame_budget_milliseconds = 16.0f;
+                post->radiance_cascades.indirect_intensity = 1.0f;
+                post->radiance_cascades.hero_omni_emitter_index = -1;
+                post->radiance_cascades.invalidate = 1u;
+                scene.batches[2].emission_red = 255u;
+                scene.batches[2].emission_green = 160u;
+                scene.batches[2].emission_blue = 80u;
+                scene.batches[2].emission_energy = 2.5f;
+                break;
+            }
+            case 4:
+                cover.layers[0].color[0] = 0.92f;
+                cover.layers[0].color[1] = 0.93f;
+                cover.layers[0].color[2] = 0.96f;
+                cover.layers[0].amount = 0.4f;
+                cover.layers[0].edge_noise_degrees = 8.0f;
+                cover.layers[0].bump = 0.5f;
+                cover.layers[0].pattern = BTBH_GPU_SCENE_COVER_SNOW;
+                scene.batches[0].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0;
+                break;
+            case 5:
+                /* The sphere cut above y 1 (custom y, H) over 0.6 (custom z, F). */
+                scene.batches[1].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE;
+                scene.batches[1].surface_parameters1[2] = 1.0f;
+                scene.batches[1].surface_parameters1[3] = 0.3f;
+                scene.instances[scene.batches[1].first_instance][21] = 1.0f;
+                break;
+            default:
+                break;
+        }
+        BTBHGPUSceneReport cover_report;
+        assert(btbh_gpu_window_scene_set_cover(smoke->window, family == 4 ? &cover : NULL, &cover_report) ==
+            BTBH_GPU_OK);
+        uint8_t *off = render(smoke, &scene, NULL);
+        uint8_t *on = render(smoke, &scene, &look);
+        Scene marked = scene;
+        for (uint32_t index = 0u; index < marked.batch_count; ++index) {
+            marked.batches[index].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+        }
+        uint8_t *marked_on = render(smoke, &marked, &look);
+        const Difference shaded = compare_pictures(off, on);
+        printf("%s: the shading items change %u pixels (by up to %d)", names[family], shaded.any, shaded.largest);
+        assert(shaded.any > TEXELS / 8u);
+        char what[128];
+        (void)snprintf(what, sizeof(what), "%s: NO_CEL on every batch", names[family]);
+        expect_same(what, off, marked_on);
+        printf("; NO_CEL on every batch byte for byte as the look off\n");
+        static const char *const dumps[6] = {
+            "files-unshadowed", "files-sun", "files-omni", "files-cascades", "files-cover", "files-fade",
+        };
+        dump(dumps[family], on);
+        free(marked_on);
+        free(on);
+        free(off);
+    }
+    BTBHGPUSceneReport cover_report;
+    assert(btbh_gpu_window_scene_set_cover(smoke->window, NULL, &cover_report) == BTBH_GPU_OK);
+    set_look(smoke, NULL);
+}
+
+/* The posterize's levels and the vibrance's grey. */
+static void check_grade(SmokeWindow *smoke) {
+    Scene scene;
+    street_scene(smoke, false, &scene);
+    BTBHGPUSceneCelLook look;
+    memset(&look, 0, sizeof(look));
+    look.flags = BTBH_GPU_SCENE_CEL_GRADE;
+    static const uint32_t level_counts[2] = { 4u, 6u };
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint32_t levels = level_counts[pass];
+        look.posterize_levels = levels;
+        uint8_t *pixels = render(smoke, &scene, &look);
+        uint32_t used[33];
+        memset(used, 0, sizeof(used));
+        uint32_t outside = 0u;
+        for (uint32_t index = 0u; index < TEXELS; ++index) {
+            const uint8_t *pixel = &pixels[index * 4u];
+            int largest = pixel[0];
+            largest = pixel[1] > largest ? pixel[1] : largest;
+            largest = pixel[2] > largest ? pixel[2] : largest;
+            bool near = false;
+            for (uint32_t level = 0u; level < levels; ++level) {
+                const int value = (int)lroundf(255.0f * (float)level / (float)(levels - 1u));
+                if (abs(largest - value) <= 1) {
+                    near = true;
+                    used[level] += 1u;
+                }
+            }
+            outside += near ? 0u : 1u;
+        }
+        uint32_t used_levels = 0u;
+        for (uint32_t level = 0u; level < levels; ++level) {
+            used_levels += used[level] > 0u ? 1u : 0u;
+        }
+        printf("posterize %u: every pixel's largest channel at one of the levels (within one) but %u; %u levels "
+               "used\n", levels, outside, used_levels);
+        assert(outside == 0u && used_levels >= 3u);
+        dump(levels == 4u ? "street-posterize-4" : "street-posterize-6", pixels);
+        free(pixels);
+    }
+
+    /* Vibrance: grey stays grey; colour saturates. */
+    look.posterize_levels = 0u;
+    look.vibrance = 1.0f;
+    Scene grey;
+    street_scene(smoke, true, &grey);
+    uint8_t *grey_off = render(smoke, &grey, NULL);
+    uint8_t *grey_on = render(smoke, &grey, &look);
+    uint32_t coloured = 0u;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        const uint8_t *off_pixel = &grey_off[index * 4u];
+        const uint8_t *on_pixel = &grey_on[index * 4u];
+        const bool grey_before = off_pixel[0] == off_pixel[1] && off_pixel[1] == off_pixel[2];
+        const bool grey_after = on_pixel[0] == on_pixel[1] && on_pixel[1] == on_pixel[2];
+        coloured += grey_before && !grey_after ? 1u : 0u;
+    }
+    const Difference grey_difference = compare_pictures(grey_off, grey_on);
+    printf("vibrance 1 on the grey street: %u pixels differ (by up to %d), %u grey pixels coloured\n",
+        grey_difference.any, grey_difference.largest, coloured);
+    assert(grey_difference.largest <= 1 && coloured == 0u);
+    uint8_t *colour_off = render(smoke, &scene, NULL);
+    uint8_t *colour_on = render(smoke, &scene, &look);
+    double chroma_off = 0.0;
+    double chroma_on = 0.0;
+    for (uint32_t index = 0u; index < TEXELS; ++index) {
+        const uint8_t *a = &colour_off[index * 4u];
+        const uint8_t *b = &colour_on[index * 4u];
+        const int a_max = a[0] > a[1] ? (a[0] > a[2] ? a[0] : a[2]) : (a[1] > a[2] ? a[1] : a[2]);
+        const int a_min = a[0] < a[1] ? (a[0] < a[2] ? a[0] : a[2]) : (a[1] < a[2] ? a[1] : a[2]);
+        const int b_max = b[0] > b[1] ? (b[0] > b[2] ? b[0] : b[2]) : (b[1] > b[2] ? b[1] : b[2]);
+        const int b_min = b[0] < b[1] ? (b[0] < b[2] ? b[0] : b[2]) : (b[1] < b[2] ? b[1] : b[2]);
+        chroma_off += (double)(a_max - a_min);
+        chroma_on += (double)(b_max - b_min);
+    }
+    printf("vibrance 1 on the street: mean chroma %.2f to %.2f\n", chroma_off / TEXELS, chroma_on / TEXELS);
+    assert(chroma_on > chroma_off * 1.05);
+    dump("street-vibrance", colour_on);
+    free(colour_on);
+    free(colour_off);
+    free(grey_on);
+    free(grey_off);
+    set_look(smoke, NULL);
+}
+
+/* AO_STEPS on the HBAO's resolve (ssao_enabled 2) and the SSAO's (1). */
+static void check_ao_steps(SmokeWindow *smoke) {
+    BTBHGPUSceneCelLook look;
+    memset(&look, 0, sizeof(look));
+    look.flags = BTBH_GPU_SCENE_CEL_AO_STEPS;
+    look.ao_steps = 2u;
+    for (uint8_t mode = 1u; mode <= 2u; ++mode) {
+        Scene scene;
+        street_scene(smoke, false, &scene);
+        scene.post.ssao_enabled = mode;
+        scene.post.ssao_radius = 1.2f;
+        scene.post.ssao_intensity = 2.0f;
+        scene.post.ssao_power = 1.5f;
+        uint8_t *off = render(smoke, &scene, NULL);
+        uint8_t *again = render(smoke, &scene, NULL);
+        expect_same("the occlusion, twice", off, again);
+        uint8_t *stepped = render(smoke, &scene, &look);
+        const Difference difference = compare_pictures(off, stepped);
+        printf("AO_STEPS 2 with ssao_enabled %u: %u pixels differ (by up to %d)\n", (unsigned)mode, difference.any,
+            difference.largest);
+        assert(difference.any > 0u);
+        dump(mode == 1u ? "street-ssao-steps" : "street-hbao-steps", stepped);
+        /* ao_steps 1: every occlusion reads 1, so the frame is the same look's without the occlusion, to the byte. */
+        BTBHGPUSceneCelLook none = look;
+        none.ao_steps = 1u;
+        uint8_t *one = render(smoke, &scene, &none);
+        Scene unoccluded = scene;
+        unoccluded.post.ssao_enabled = 0u;
+        uint8_t *without = render(smoke, &unoccluded, &none);
+        const Difference single = compare_pictures(one, without);
+        printf("AO_STEPS 1 with ssao_enabled %u against ssao_enabled 0: %u pixels differ (by up to %d)\n",
+            (unsigned)mode, single.any, single.largest);
+        assert(single.any == 0u);
+        free(without);
+        free(one);
+        free(stepped);
+        free(again);
+        free(off);
+    }
+    set_look(smoke, NULL);
+}
+
+static BTBHGPUResult prewarm_scene(const SmokeWindow *smoke, const Scene *scene, BTBHGPUSceneReport *report) {
+    memset(report, 0, sizeof(*report));
+    const ShaderSet *set = &smoke->shaders;
+    return btbh_gpu_window_scene_prewarm_render_to_target(
+        smoke->window, smoke->target,
+        set->paths[0], set->paths[1], set->paths[2], set->paths[3],
+        set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+        set->paths[8], set->paths[9], set->paths[10],
+        SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE,
+        &scene->lighting, &scene->post, scene->batches, scene->batch_count, report);
+}
+
+/* The tone fields off PBR Neutral; a refused setter keeps the look. */
+static void check_refusals(SmokeWindow *smoke) {
+    BTBHGPUSceneCelLook look;
+    btbh_gpu_scene_cel_look_defaults(&look);
+    Scene scene;
+    street_scene(smoke, false, &scene);
+    static const BTBHGPUSceneTonemapMode refusing[2] = {
+        BTBH_GPU_SCENE_TONEMAP_REINHARD, BTBH_GPU_SCENE_TONEMAP_ACES,
+    };
+    for (int index = 0; index < 2; ++index) {
+        scene.post.tonemap_mode = (uint8_t)refusing[index];
+        set_look(smoke, &look);
+        BTBHGPUSceneReport report;
+        BTBHGPUResult result = render_with(smoke, &scene, &report);
+        if (result != BTBH_GPU_INVALID_ARGUMENT || strstr(report.message, "PBR Neutral") == NULL) {
+            fprintf(stderr, "tonemap %d: %d \"%s\"\n", (int)refusing[index], (int)result, report.message);
+        }
+        assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "PBR Neutral") != NULL);
+        result = prewarm_scene(smoke, &scene, &report);
+        assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "PBR Neutral") != NULL);
+        if (index == 0) {
+            printf("refused: %s\n", report.message);
+        }
+        /* With both tone fields 0 it is taken. */
+        BTBHGPUSceneCelLook cleared = look;
+        cleared.tone_keep_saturation = 0.0f;
+        cleared.tone_shoulder_start = 0.0f;
+        set_look(smoke, &cleared);
+        assert(render_with(smoke, &scene, &report) == BTBH_GPU_OK);
+        assert(prewarm_scene(smoke, &scene, &report) == BTBH_GPU_OK);
+    }
+    scene.post.tonemap_mode = (uint8_t)BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
+    set_look(smoke, &look);
+    BTBHGPUSceneReport report;
+    assert(prewarm_scene(smoke, &scene, &report) == BTBH_GPU_OK);
+    uint8_t *kept = render(smoke, &scene, &look);
+    dump("street-defaults", kept);
+    /* A refused setter (INK, phase 2's) keeps the look it had. */
+    BTBHGPUSceneCelLook ink = look;
+    ink.flags |= BTBH_GPU_SCENE_CEL_INK;
+    memset(&report, 0, sizeof(report));
+    assert(btbh_gpu_window_scene_set_cel_look(smoke->window, &ink, &report) == BTBH_GPU_INVALID_ARGUMENT);
+    assert(strstr(report.message, "INK") != NULL);
+    assert(render_with(smoke, &scene, &report) == BTBH_GPU_OK);
+    uint8_t *after = read_texture(smoke->window, smoke->target);
+    expect_same("a refused setter", kept, after);
+    uint8_t *off = render(smoke, &scene, NULL);
+    assert(compare_pictures(kept, off).any > TEXELS / 4u);
+    free(off);
+    free(after);
+    free(kept);
+    set_look(smoke, NULL);
+    printf("refusals: the tone fields with Reinhard and ACES (present and prewarm), taken at 0 and with PBR Neutral; "
+           "a refused setter keeps the look\n");
+}
+
+/* ------------------------------------------------------------------------------------------------ the bench */
+
+#define BENCH_ROUNDS 10
+#define BENCH_WARM_FRAMES 3
+#define BENCH_FRAMES 20
+#define BENCH_LAYERS 8u
+
+typedef struct BenchConfig {
+    const char *name;
+    SmokeWindow *smoke;
+    const BTBHGPUSceneCelLook *look;
+    double times[BENCH_ROUNDS];
+    uint32_t sample_count;
+} BenchConfig;
+
+static int compare_doubles(const void *left, const void *right) {
+    const double a = *(const double *)left;
+    const double b = *(const double *)right;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+/* One turn: BENCH_WARM_FRAMES frames, a wait, then BENCH_FRAMES frames back to back and one wait. Eight coplanar
+   layers of a 120-unit plane seen from above fill the target; each shades every pixel (LESS_EQUAL). */
+static void bench_turn(BenchConfig *config, BTBHGPUTexture *target) {
+    SmokeWindow *smoke = config->smoke;
+    set_look(smoke, config->look);
+    const float aspect = (float)target->width / (float)target->height;
+    const float eye[3] = { 0.0f, 9.0f, 3.0f };
+    const float centre[3] = { 0.0f, 0.0f, 0.0f };
+    const SmokeCamera camera = look_at(eye, centre, 0.9f, aspect, NULL);
+    float instances[1][FLOATS];
+    instance_at(instances[0], 0.0f, 0.0f, 0.0f, 10.0f, white_colour);
+    BTBHGPUSceneGeometryBatch batches[BENCH_LAYERS];
+    for (uint32_t layer = 0u; layer < BENCH_LAYERS; ++layer) {
+        batches[layer] = plane_batch(smoke);
+        batches[layer].flags = BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+        batches[layer].depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+        batches[layer].uv_scale_x = 10.0f;
+        batches[layer].uv_scale_y = 10.0f;
+    }
+    const float sun[3] = { 4.0f, 9.0f, 3.0f };
+    const BTBHGPUSceneLighting lighting = scene_lighting(sun, 0.35f, false, true);
+    const BTBHGPUScenePost post = scene_post(BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL);
+    SDL_GPUDevice *device = smoke->window->device->gpu;
+    uint64_t started = 0u;
+    for (int frame = 0; frame < BENCH_WARM_FRAMES + BENCH_FRAMES; ++frame) {
+        if (frame == BENCH_WARM_FRAMES) {
+            (void)SDL_WaitForGPUIdle(device);
+            started = SDL_GetTicksNS();
+        }
+        BTBHGPUSceneReport report;
+        const ShaderSet *set = &smoke->shaders;
+        const BTBHGPUResult rendered = btbh_gpu_window_scene_render_to_target(
+            smoke->window, target,
+            set->paths[0], set->paths[1], set->paths[2], set->paths[3],
+            set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+            set->paths[8], set->paths[9], set->paths[10],
+            SMOKE_SHADER_FORMAT, target->width, target->height,
+            camera.view_projection, camera.right, camera.up, camera.position,
+            &lighting, &post, &instances[0][0], 1u, 1u,
+            batches, NULL, NULL, BENCH_LAYERS,
+            12u, 14u, 20u, 255u, &report);
+        if (rendered != BTBH_GPU_OK) {
+            fprintf(stderr, "bench: %s\n", report.message);
+        }
+        assert(rendered == BTBH_GPU_OK);
+    }
+    (void)SDL_WaitForGPUIdle(device);
+    if (config->sample_count < BENCH_ROUNDS) {
+        config->times[config->sample_count++] = (double)(SDL_GetTicksNS() - started) / 1.0e6 / BENCH_FRAMES;
+    }
+}
+
+static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
+    const char *device_name = SDL_GetStringProperty(
+        SDL_GetGPUDeviceProperties(smoke->window->device->gpu), SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
+    BTBHGPUSceneCelLook look;
+    btbh_gpu_scene_cel_look_defaults(&look);
+    static const uint32_t sizes[2][2] = { { 1920u, 1080u }, { 960u, 600u } };
+    for (uint32_t size = 0u; size < 2u; ++size) {
+        BTBHGPUTextureReport texture_report;
+        BTBHGPUTexture *target = btbh_gpu_window_render_target_create(smoke->window, sizes[size][0], sizes[size][1],
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+        assert(target != NULL);
+        BTBHGPUTexture *baseline_target = NULL;
+        if (baseline != NULL) {
+            baseline_target = btbh_gpu_window_render_target_create(baseline->window, sizes[size][0], sizes[size][1],
+                BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+            assert(baseline_target != NULL);
+        }
+        BenchConfig configs[3];
+        memset(configs, 0, sizeof(configs));
+        configs[0] = (BenchConfig){ .name = "the look off", .smoke = smoke };
+        configs[1] = (BenchConfig){ .name = "the look on (defaults)", .smoke = smoke, .look = &look };
+        configs[2] = (BenchConfig){ .name = "the baseline shaders", .smoke = baseline };
+        const uint32_t config_count = baseline != NULL ? 3u : 2u;
+        for (int round = 0; round < BENCH_ROUNDS; ++round) {
+            for (uint32_t index = 0u; index < config_count; ++index) {
+                bench_turn(&configs[index], index == 2u ? baseline_target : target);
+            }
+        }
+        printf("bench on %s, %ux%u, PBR Neutral, the sun's soft shadow, %u coplanar screen-filling lit layers "
+            "(LESS_EQUAL), %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1], BENCH_LAYERS,
+            BENCH_ROUNDS, BENCH_FRAMES);
+        double fastest[3];
+        for (uint32_t index = 0u; index < config_count; ++index) {
+            BenchConfig *config = &configs[index];
+            qsort(config->times, config->sample_count, sizeof(config->times[0]), compare_doubles);
+            fastest[index] = config->times[0];
+            printf("  %-24s fastest %7.3f ms, median %7.3f ms a frame\n", config->name, config->times[0],
+                config->times[config->sample_count / 2u]);
+        }
+        printf("  per screen of lit surface (the difference over %u): on against off %+.4f ms",
+            BENCH_LAYERS, (fastest[1] - fastest[0]) / BENCH_LAYERS);
+        if (config_count == 3u) {
+            printf("; off against the baseline shaders %+.4f ms (the frame %+.3f ms)",
+                (fastest[0] - fastest[2]) / BENCH_LAYERS, fastest[0] - fastest[2]);
+        }
+        printf("\n");
+        (void)fflush(stdout);
+        btbh_gpu_texture_destroy(target);
+        if (baseline_target != NULL) {
+            btbh_gpu_texture_destroy(baseline_target);
+        }
+    }
+    set_look(smoke, NULL);
+}
+
+/* ------------------------------------------------------------------------------------------------ main */
+
+static bool shaders_present(const char *directory) {
+    ShaderSet set;
+    shader_set_in(&set, directory);
+    for (int index = 0; index < 11; ++index) {
+        FILE *file = fopen(set.paths[index], "rb");
+        if (file == NULL) {
+            fprintf(stderr, "skipped: no shader %s\n", set.paths[index]);
+            return false;
+        }
+        fclose(file);
+    }
+    return true;
+}
+
+static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device, const char *title,
+    const char *shader_directory) {
+    memset(smoke, 0, sizeof(*smoke));
+    const BTBHGPUWindowDescriptor descriptor = {
+        .title = title,
+        .width = 320,
+        .height = 180,
+        .hidden = 1,
+        .high_pixel_density = 0,
+    };
+    BTBHGPUWindowReport window_report;
+    memset(&window_report, 0, sizeof(window_report));
+    smoke->window = btbh_gpu_window_create(&descriptor, &window_report);
+    assert(smoke->window != NULL);
+    assert(btbh_gpu_window_claim(device, smoke->window, &window_report) == BTBH_GPU_OK);
+    shader_set_in(&smoke->shaders, shader_directory);
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    smoke->target = btbh_gpu_window_render_target_create(smoke->window, TARGET_SIZE, TARGET_SIZE,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(smoke->target != NULL);
+    smoke->albedo = noise_texture(smoke->window, 11u, 110u, 140u);
+    smoke->normal = normal_texture(smoke->window, 12u);
+    {
+        uint8_t pixels[4u * 4u * 4u];
+        for (uint32_t texel = 0u; texel < 16u; ++texel) {
+            pixels[texel * 4u + 0u] = 200u;
+            pixels[texel * 4u + 1u] = 90u;
+            pixels[texel * 4u + 2u] = 0u;
+            pixels[texel * 4u + 3u] = 0u;
+        }
+        smoke->flow = texture_from(smoke->window, pixels, 4u, BTBH_GPU_TEXTURE_FILTER_LINEAR,
+            BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
+    }
+    MeshData data = plane_data();
+    smoke->plane = create_mesh(smoke->window, &data);
+    mesh_data_free(&data);
+    data = sphere_data(32u, 48u);
+    smoke->sphere = create_mesh(smoke->window, &data);
+    mesh_data_free(&data);
+    const float centre[3] = { 0.8f, 0.6f, -0.6f };
+    const float half[3] = { 0.5f, 0.6f, 0.5f };
+    data = box_data(centre, half);
+    smoke->box = create_mesh(smoke->window, &data);
+    mesh_data_free(&data);
+}
+
+static void close_smoke_window(SmokeWindow *smoke) {
+    btbh_gpu_custom_mesh_destroy(smoke->box);
+    btbh_gpu_custom_mesh_destroy(smoke->sphere);
+    btbh_gpu_custom_mesh_destroy(smoke->plane);
+    btbh_gpu_texture_destroy(smoke->flow);
+    btbh_gpu_texture_destroy(smoke->normal);
+    btbh_gpu_texture_destroy(smoke->albedo);
+    btbh_gpu_texture_destroy(smoke->target);
+    btbh_gpu_window_destroy(smoke->window);
+    memset(smoke, 0, sizeof(*smoke));
+}
+
+int main(void) {
+    (void)setvbuf(stdout, NULL, _IONBF, 0);
+    if (!shaders_present(BTBH_GPU_SMOKE_SHADER_DIR)) {
+        return SMOKE_SKIP;
+    }
+    (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    const BTBHGPUDeviceDescriptor device_descriptor = {
+        .backend = SMOKE_BACKEND,
+        .required_features = BTBH_GPU_REQUIRED_FEATURES,
+        .debug_mode = 1u,
+    };
+    BTBHGPUDeviceReport device_report;
+    memset(&device_report, 0, sizeof(device_report));
+    BTBHGPUDevice *device = btbh_gpu_device_create(&device_descriptor, &device_report);
+    if (device == NULL) {
+        fprintf(stderr, "skipped: no device (%s)\n", device_report.message);
+        return SMOKE_SKIP;
+    }
+    static SmokeWindow smoke;
+    open_smoke_window(&smoke, device, "BTBH cel look smoke", BTBH_GPU_SMOKE_SHADER_DIR);
+    const char *baseline_dir = SDL_getenv("BTBH_CEL_BASELINE_SHADER_DIR");
+    const bool with_baseline = baseline_dir != NULL && baseline_dir[0] != '\0' && shaders_present(baseline_dir);
+    static SmokeWindow baseline;
+    if (with_baseline) {
+        open_smoke_window(&baseline, device, "BTBH cel look smoke (baseline shaders)", baseline_dir);
+        printf("baseline shaders: %s\n", baseline_dir);
+    } else {
+        printf("baseline shaders: none (BTBH_CEL_BASELINE_SHADER_DIR compares the frames with the look off)\n");
+    }
+    /* BTBH_SMOKE_BENCH=cel: the bench alone (a timed run holds the machine's lock only while it measures). */
+    const char *bench = SDL_getenv("BTBH_SMOKE_BENCH");
+    const bool bench_only = bench != NULL && strcmp(bench, "cel") == 0;
+    if (!bench_only) {
+        check_off(&smoke, with_baseline ? &baseline : NULL);
+        check_bands(&smoke);
+        check_exclusions(&smoke);
+        check_no_cel_and_lean(&smoke);
+        check_files(&smoke);
+        check_grade(&smoke);
+        check_ao_steps(&smoke);
+        check_refusals(&smoke);
+    }
+    if (bench_only || (bench != NULL && strcmp(bench, "1") == 0)) {
+        bench_cel(&smoke, with_baseline ? &baseline : NULL);
+    }
+    if (with_baseline) {
+        close_smoke_window(&baseline);
+    }
+    close_smoke_window(&smoke);
+    btbh_gpu_device_destroy(device);
+    puts("btbh_gpu_scene_cel_look_smoke: passed");
+    return 0;
+}
