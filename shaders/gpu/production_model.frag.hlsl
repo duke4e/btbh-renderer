@@ -526,14 +526,20 @@ bool btbh_water_flow_moves()
 
 // The flow map at the flat world position (its first mip: SampleLevel, no derivative), and each phase's displacement:
 // the velocity (rg x 2 - 1) x a times the phase's age, in repeats (the controls' xy) and in world units (z); one longer
-// than strength repeats (w) is shortened to it, its world displacement with it. a 0 moves nothing, to the bit.
+// than strength repeats (w) is shortened to it, its world displacement with it. a 0 moves nothing, to the bit. Beyond
+// the map (its coordinate outside 0..1) a counts as 0: the clamped sampler would repeat the edge texels' flow there.
 BTBHWaterFlow btbh_water_flow(float2 flat_position)
 {
-    const float4 flow = world_detail_albedo_texture.SampleLevel(
+    const float2 flow_coordinate = flat_position * world_detail_tiles.xy + world_detail_tiles.zw;
+    float4 flow = world_detail_albedo_texture.SampleLevel(
         world_detail_albedo_sampler,
-        flat_position * world_detail_tiles.xy + world_detail_tiles.zw,
+        flow_coordinate,
         0.0f
     );
+    if (any(flow_coordinate < 0.0f) || any(flow_coordinate > 1.0f))
+    {
+        flow.a = 0.0f;
+    }
     const float2 velocity = (flow.rg * 2.0f - 1.0f) * flow.a;
     const float strength = world_detail_controls.w;
     const float2 texture0 = velocity * world_detail_controls.xy * water_flow_phases.x;
@@ -3482,23 +3488,47 @@ FragmentOutput shade_fragment(FragmentInput input)
 #else
     // RFC 0035: a flowing batch reads its albedo (with its alpha) and its normal map at each phase's moved coordinate
     // and blends them (the normals renormalized: btbh_water_flow_normal_map); its emission and ORM keep the unmoved
-    // coordinate. A uniform branch, so the samples' derivatives hold.
+    // coordinate. A uniform branch, so the samples' derivatives hold. A moved read takes the unmoved coordinate's
+    // gradients (times 2^lod_bias, FSR 3's mip bias), not its own, whose derivatives would add the flow's shear and
+    // blur the mips where the flow turns (RFC 0035's decision 13); a phase the flow doesn't move (a 0, a reset's age 0,
+    // beyond the map) takes the plain files' own read, so a flow that moves nothing draws as none to the byte.
     float4 raw_albedo_sample;
     float3 mapped_normal;
     [branch]
     if (btbh_water_flow_on())
     {
         btbh_flow = btbh_water_flow(input.world_position.xz);
-        const float2 coordinate0 = input.texture_coordinate - btbh_flow.texture0;
-        const float2 coordinate1 = input.texture_coordinate - btbh_flow.texture1;
-        raw_albedo_sample = btbh_water_flow_blend(
-            albedo_texture.SampleBias(albedo_sampler, coordinate0, lod_bias),
-            albedo_texture.SampleBias(albedo_sampler, coordinate1, lod_bias),
-            btbh_flow.weight
-        );
+        const float4 still_albedo = albedo_texture.SampleBias(albedo_sampler, input.texture_coordinate, lod_bias);
+        const float3 still_normal = normal_texture.SampleBias(
+            normal_sampler,
+            input.texture_coordinate,
+            lod_bias
+        ).xyz;
+        const float bias_scale = exp2(lod_bias);
+        const float2 gradient_x = ddx(input.texture_coordinate) * bias_scale;
+        const float2 gradient_y = ddy(input.texture_coordinate) * bias_scale;
+        float4 albedo0 = still_albedo;
+        float4 albedo1 = still_albedo;
+        float3 normal0 = still_normal;
+        float3 normal1 = still_normal;
+        [branch]
+        if (any(btbh_flow.texture0 != 0.0f))
+        {
+            const float2 coordinate0 = input.texture_coordinate - btbh_flow.texture0;
+            albedo0 = albedo_texture.SampleGrad(albedo_sampler, coordinate0, gradient_x, gradient_y);
+            normal0 = normal_texture.SampleGrad(normal_sampler, coordinate0, gradient_x, gradient_y).xyz;
+        }
+        [branch]
+        if (any(btbh_flow.texture1 != 0.0f))
+        {
+            const float2 coordinate1 = input.texture_coordinate - btbh_flow.texture1;
+            albedo1 = albedo_texture.SampleGrad(albedo_sampler, coordinate1, gradient_x, gradient_y);
+            normal1 = normal_texture.SampleGrad(normal_sampler, coordinate1, gradient_x, gradient_y).xyz;
+        }
+        raw_albedo_sample = btbh_water_flow_blend(albedo0, albedo1, btbh_flow.weight);
         mapped_normal = btbh_water_flow_normal_map(
-            normal_texture.SampleBias(normal_sampler, coordinate0, lod_bias).xyz * 2.0f - 1.0f,
-            normal_texture.SampleBias(normal_sampler, coordinate1, lod_bias).xyz * 2.0f - 1.0f,
+            normal0 * 2.0f - 1.0f,
+            normal1 * 2.0f - 1.0f,
             btbh_flow.weight
         );
     }

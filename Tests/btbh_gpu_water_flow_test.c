@@ -1,9 +1,11 @@
 /* RFC 0035 (0.43.0): the water flow map's C side (src/gpu/btbh_gpu_water_flow.h), without a GPU.
- * - The refusals: the flow's own fields (each named), its texture's kind, and what a batch with a flow may not be
- *   (since the twin design: still ice, a cover bit and the height fade's bit too, whose files have no _flow twin).
+ * - The refusals: the flow's own fields (each named; their products that would overflow a float), its texture's
+ *   kind, and what a batch with a flow may not be (since the twin design: still ice, a cover bit, the height fade's,
+ *   the soft fade's and IN_VOLUMES too, whose files have no _flow twin).
  * - Whether a batch draws its flow (btbh_gpu_water_flow_active).
  * - The phases: p0 = fract(time / period), p1 = fract(p0 + 1/2), w = |1 - 2 p0|, in [0, 1); each phase weighs 0 at
- *   its own reset; negative times; a clock hours long keeps its fraction (in double).
+ *   its own reset; negative times; a host's double clock passed as fmod(clock, k x period) keeps its phases, which
+ *   the clock itself rounded to a float doesn't.
  * - The block: tiles, controls (the texture velocity with the batch's uv_scale, the speed, strength clamped), the
  *   mode bit added to what is there, the phases' ages, weight and foam (below 0 counts as 0).
  * - The shift (the shader's btbh_water_flow): a of 0 moves nothing, to the bit, and has no foam; a still texel (128)
@@ -103,6 +105,14 @@ static void check_problems(void) {
     flow = valid_flow();
     flow.time = INFINITY;
     CHECK(names(btbh_gpu_water_flow_problem(&flow), "time"));
+    /* Finite fields whose products overflow: the world displacement (speed_scale x period). (Volatile: no constant
+       overflow for the compiler to warn about.) */
+    volatile float huge = 1.0e30f;
+    volatile float large_factor = 1.0e10f;
+    flow = valid_flow();
+    flow.speed_scale = huge;
+    flow.period = large_factor;
+    CHECK(names(btbh_gpu_water_flow_problem(&flow), "speed_scale times period overflows a float"));
     flow = valid_flow();
     flow.flags = 1u;
     CHECK(names(btbh_gpu_water_flow_problem(&flow), "flags must be 0"));
@@ -204,7 +214,7 @@ static void check_problems(void) {
     batch.surface_variant = BTBH_GPU_SCENE_SURFACE_WATER;
     CHECK(btbh_gpu_water_flow_active(&batch));
     /* The bits whose files have no _flow twin: either cover bit (whether or not the batch would take a cover), the
-       height fade's; every other flags2 bit is allowed. */
+       height fade's, the soft fade's and IN_VOLUMES (whatever the batch); every other flags2 bit is allowed. */
     for (uint32_t bit = 0u; bit < 8u; ++bit) {
         batch.flags2 = (uint8_t)(1u << bit);
         const char *problem = btbh_gpu_water_flow_batch_problem(&batch);
@@ -213,11 +223,32 @@ static void check_problems(void) {
             CHECK(names(problem, "a cover bit (flags2 COVER_0 or COVER_1)"));
         } else if (batch.flags2 == (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE) {
             CHECK(names(problem, "the height fade's bit (flags2 HEIGHT_FADE)"));
+        } else if (batch.flags2 == (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) {
+            CHECK(names(problem, "the soft fade's bit (flags2 SOFT_FADE)"));
+        } else if (batch.flags2 == (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) {
+            CHECK(names(problem, "flags2 IN_VOLUMES"));
         } else {
             CHECK(problem == NULL);
         }
     }
     batch.flags2 = 0u;
+    /* The texture displacement (speed_scale x texture_per_world x the batch's uv_scale) times the period overflows. */
+    {
+        BTBHGPUSceneWaterFlow large = valid_flow();
+        large.speed_scale = huge;
+        large.texture_per_world[0] = large_factor;
+        const BTBHGPUSceneWaterFlow *kept = batch.water_flow;
+        batch.water_flow = &large;
+        batch.uv_scale_x = 1.0f;
+        batch.uv_scale_y = 1.0f;
+        CHECK(btbh_gpu_water_flow_problem(&large) == NULL);
+        CHECK(names(btbh_gpu_water_flow_batch_problem(&batch), "uv_scale and period overflows a float"));
+        large.texture_per_world[0] = 1.0e-10f;
+        CHECK(btbh_gpu_water_flow_batch_problem(&batch) == NULL);
+        batch.water_flow = kept;
+        batch.uv_scale_x = 0.0f;
+        batch.uv_scale_y = 0.0f;
+    }
     batch.water_flow = NULL;
     CHECK(!btbh_gpu_water_flow_active(&batch));
     CHECK(!btbh_gpu_water_flow_active(NULL));
@@ -277,15 +308,26 @@ static void check_phases(void) {
        exact). */
     btbh_gpu_water_flow_phases(36000.25f, 1.0f, &p0, &p1, &weight);
     CHECK(p0 == 0.25f && p1 == 0.75f && weight == 0.5f);
-    /* A period of a third of a second at 90,000 s (25 hours): within a float's step of the clock there. */
-    btbh_gpu_water_flow_phases(90000.0f, 1.0f / 3.0f, &p0, &p1, &weight);
-    const double cycles = 90000.0 / (double)(1.0f / 3.0f);
-    CHECK(near_value(p0, (float)(cycles - floor(cycles)), 1.0e-6f));
+    /* A day on the host's double clock (86,400.003 s) with a period of 1.6 s: `time` is a float, which steps by
+       0.0078 s there, so the clock passed as it is lands 0.003 s off (a 530th of the period: the displacement jitters
+       from frame to frame); passed as fmod(clock, k x period) (k 1000), as the header asks, its phases are the clock's
+       own to a millionth. */
+    {
+        const double clock = 86400.003;
+        const float period = 1.6f;
+        const double exact_cycles = clock / (double)period;
+        const float exact = (float)(exact_cycles - floor(exact_cycles));
+        btbh_gpu_water_flow_phases((float)fmod(clock, 1000.0 * (double)period), period, &p0, &p1, &weight);
+        CHECK(near_value(p0, exact, 1.0e-6f));
+        CHECK(near_value(weight, fabsf(1.0f - 2.0f * exact), 2.0e-6f));
+        btbh_gpu_water_flow_phases((float)clock, period, &p0, &p1, &weight);
+        CHECK(fabsf(p0 - exact) > 1.0e-3f);
+    }
     /* A fraction that rounds to 1 as a float (1 - 1e-12) counts as 0, and its partner as a half. */
     btbh_gpu_water_flow_phases(-1.0e-12f, 1.0f, &p0, &p1, &weight);
     CHECK(p0 == 0.0f && p1 == 0.5f && weight == 1.0f);
     printf("phases: exact quarters, negative times, %u clocks in [0, 1) half a cycle apart whose resets weigh 0, "
-        "and hours-long clocks in double\n", samples);
+        "and a day-long double clock kept through fmod(clock, k x period) (not as a float)\n", samples);
 }
 
 /* ---- the block ---- */

@@ -8340,8 +8340,8 @@ const char *btbh_gpu_scene_before_volumes_problem(const BTBHGPUSceneGeometryBatc
    RFC 0012: its height lift, and no heightfield in any other slot. RFC 0013: what a lit particle and a batch with the
    UV rect may be; and (0.11.0) one with the light factor; and (phase 2, 0.14.0) one with the particle shadow. RFC 0035
    (0.43.0): its water flow and what a batch with one may be, but in a lean frame (lean_frame,
-   btbh_gpu_scene_lean_frame), which ignores the flow and so refuses nothing for it. Batches often share a detail, a
-   table, a lift or a flow, so a run of batches pointing at the same one checks it once.
+   btbh_gpu_scene_call_lean_frame), which ignores the flow and so refuses nothing for it. Batches often share a
+   detail, a table, a lift or a flow, so a run of batches pointing at the same one checks it once.
    directional_shadow_visibility: the _with_visibility calls' array, or NULL. views (RFC 0014, view_count of them; NULL
    with 0): a lifted batch's byte in a view's shadow_visibility, which picks the casters of that view's sun map, follows
    the rule directional_shadow_visibility's does. False with the report naming the batch and the fault. */
@@ -14490,22 +14490,16 @@ static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
     return lean;
 }
 
-/* RFC 0035 (0.43.0): whether a call with this post draws the lean tier, as btbh_gpu_scene_lean_tier decides it (the
-   post's flag after BTBH_GPU_SCENE_LEAN, never with the cascades), without its line: the water flow's checks run before
-   the frame's setup, and a lean frame ignores the flow. */
-static bool btbh_gpu_scene_lean_frame(const BTBHGPUScenePost *post) {
-    if (post == NULL) {
-        return false;
-    }
-    const bool flag = (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u;
-    const bool cascades = post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF;
-    const char *value = NULL;
-    size_t length = 0u;
-    const int recognised = btbh_gpu_scene_lean_switch(&value, &length);
-    if (value == NULL || value[0] == '\0') {
-        return flag && !cascades;
-    }
-    return recognised == 2 ? false : ((recognised == 1 || flag) && !cascades);
+/* RFC 0035 (0.43.0): whether a present's, render's or prewarm's frame draws the lean tier (btbh_gpu_scene_lean_tier,
+   with its line), decided once for the call before its checks: the water flow's checks (a lean frame ignores the flow
+   and checks none of it) and the frame's setup and pipelines (btbh_gpu_scene_prepare_frame) take this one answer, so
+   that BTBH_GPU_SCENE_LEAN changed by another thread during the call can't let an unchecked flow draw. */
+static bool btbh_gpu_scene_call_lean_frame(const BTBHGPUScenePost *post) {
+    return post != NULL &&
+        btbh_gpu_scene_lean_tier(
+            (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u,
+            post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF
+        );
 }
 
 /* RFC 0031 phase 1 (since 0.34.0): a lean call (`call`, its name) of a window whose device was made with
@@ -14990,6 +14984,8 @@ static bool btbh_gpu_scene_prepare_frame(
     /* (RFC 0033 phase 1a: what the frame lights of what the lean files' _lamps twins draw, a BTBHGPUSceneLampsLit:
        btbh_gpu_scene_lean_lamps_lit.) */
     uint8_t lamps_lit,
+    /* (RFC 0035: whether the frame draws the lean tier, the call's btbh_gpu_scene_call_lean_frame.) */
+    bool lean_frame,
     BTBHGPUSceneFrameSetup *setup,
     BTBHGPUSceneReport *report
 ) {
@@ -15335,7 +15331,7 @@ static bool btbh_gpu_scene_prepare_frame(
             scene_visibility,
             radiance_cascades_active,
             setup->cascades_fast_unlit,
-            btbh_gpu_scene_lean_frame(post)
+            lean_frame
         );
     setup->ssr_surface_reflectivity =
         ssr_active &&
@@ -15411,15 +15407,12 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->prewarm_height_fade_both_variants = false;
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
     setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
-    /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows, the spot occluder's
-       share (`spot_share`: in any lighting the frame's views draw with) and the opaque pass's colour targets
-       (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary outputs and FSR 3). A lean frame draws no
-       REFRACT batch, so it makes no refraction copy. */
+    /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN (the call's `lean_frame`, RFC 0035: decided once), and its
+       file by the frame's shadows, the spot occluder's share (`spot_share`: in any lighting the frame's views draw
+       with) and the opaque pass's colour targets (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary
+       outputs and FSR 3). A lean frame draws no REFRACT batch, so it makes no refraction copy. */
     setup->lean_set = (uint8_t)BTBH_GPU_SCENE_LEAN_OFF;
-    if (btbh_gpu_scene_lean_tier(
-            (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u,
-            post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF
-        )) {
+    if (lean_frame) {
         char targets[64];
         (void)snprintf(
             targets,
@@ -20100,8 +20093,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         );
         return report->result;
     }
+    /* RFC 0035 (0.43.0): the lean tier decided once, for the flow's checks and the frame alike. */
+    const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
     if (!btbh_gpu_scene_validate_world_details(window, batches, directional_shadow_visibility, views, view_count,
-            batch_count, btbh_gpu_scene_lean_frame(post), report) ||
+            batch_count, lean_frame, report) ||
         !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
@@ -20173,6 +20168,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             false,
             btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             btbh_gpu_scene_lean_lamps_lit(lighting, views, view_count),
+            lean_frame,
             &setup,
             report
         );
@@ -24880,8 +24876,9 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
         );
         return report->result;
     }
-    if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count,
-            btbh_gpu_scene_lean_frame(post), report) ||
+    /* RFC 0035 (0.43.0): the lean tier decided once, for the flow's checks and the frame alike. */
+    const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
+    if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count, lean_frame, report) ||
         !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
@@ -24910,6 +24907,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             true,
             btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             btbh_gpu_scene_lean_lamps_lit(lighting, views, view_count),
+            lean_frame,
             &setup,
             report
         )) {

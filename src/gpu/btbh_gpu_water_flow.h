@@ -61,6 +61,11 @@ static inline const char *btbh_gpu_water_flow_problem(const BTBHGPUSceneWaterFlo
     if (!isfinite(flow->time)) {
         return "time must be finite";
     }
+    /* The shader's world displacement is speed_scale times an age below the period: it must stay finite too (an
+       overflow to infinity would make a 0 times it NaN). */
+    if (!isfinite(flow->speed_scale * flow->period)) {
+        return "speed_scale times period overflows a float";
+    }
     if ((flow->flags & ~BTBH_GPU_WATER_FLOW_KNOWN_FLAGS) != 0u) {
         return "flags must be 0";
     }
@@ -93,7 +98,9 @@ static inline const char *btbh_gpu_water_flow_texture_problem(const BTBHGPUTextu
    world_detail_table with map_layers are refused beside it; a refracting batch, a lit particle and an FX card sample no
    material of their own through the scene shader. The _flow twins are the six plain lit files' alone (RFC 0035's
    decision 10), so a batch that would draw with a cover file (a cover bit, still ice) or a _fade file (the height
-   fade's bit) is refused too. */
+   fade's bit) is refused too, and one with the soft fade's bit or IN_VOLUMES, whose looks only the fast unlit
+   shader's _soft and _volumes files draw (decision 15). The packed controls times the longest age (the period) must
+   stay finite (an overflow would make a 0 times it NaN). */
 static inline const char *btbh_gpu_water_flow_batch_problem(const BTBHGPUSceneGeometryBatch *batch) {
     if (btbh_gpu_world_detail_maps(batch->world_detail) != 0u) {
         return "the batch has a world_detail with a texture too (the flow map takes its place); set one or the other";
@@ -119,6 +126,21 @@ static inline const char *btbh_gpu_water_flow_batch_problem(const BTBHGPUSceneGe
     }
     if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE) != 0u) {
         return "the batch has the height fade's bit (flags2 HEIGHT_FADE), and the _fade files have no _flow twin";
+    }
+    if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u) {
+        return "the batch has the soft fade's bit (flags2 SOFT_FADE), which only the fast unlit shader's _soft files "
+            "draw, and they have no _flow twin";
+    }
+    if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u) {
+        return "the batch has flags2 IN_VOLUMES, whose look only the _volumes files draw, and they have no _flow twin";
+    }
+    const BTBHGPUSceneWaterFlow *flow = batch->water_flow;
+    if (flow != NULL) {
+        const float along_u = flow->speed_scale * flow->texture_per_world[0] * batch->uv_scale_x;
+        const float along_v = flow->speed_scale * flow->texture_per_world[1] * batch->uv_scale_y;
+        if (!isfinite(along_u * flow->period) || !isfinite(along_v * flow->period)) {
+            return "speed_scale times texture_per_world, the batch's uv_scale and period overflows a float";
+        }
     }
     return NULL;
 }

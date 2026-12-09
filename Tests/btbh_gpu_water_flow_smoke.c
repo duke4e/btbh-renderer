@@ -5,7 +5,8 @@
  *   under the sun's shadow, the omni shadow, none and the radiance cascades; the plane see-through, unlit (opaque: the
  *   scene shader; see-through: the fast unlit shader), SURFACE_WATER (under the sun's shadow, none and the omni
  *   shadow), PIXEL_WATER, ICE, under a cover layer and height-faded; the box with a world detail and with a
- *   world-detail table.
+ *   world-detail table; the plane on a heightfield (height_lift: the lifted twins), with DEPTH_PREPASS (the prepassed
+ *   twins) and both.
  *   Each renders twice the same; with BTBH_WATER_FLOW_BASELINE_SHADER_DIR=<dir> (0.42.0's compiled shaders) the same,
  *   to the byte, with those shaders (in another window, whose pipelines are made from them).
  * - The plane draws a flow with the _flow twin of its scene file (RFC 0035's decision 10). Where its file has none
@@ -25,18 +26,22 @@
  *   apart differ, half a period apart they don't (the phases swap); frames just before and after each phase's reset
  *   differ about as much as two frames as far apart elsewhere (the phase that jumps weighs 0 there); and a map that
  *   moves only its left half (world x below 0) moves the left of the picture as the uniform flow does and leaves its
- *   right byte for byte as without a flow.
+ *   right byte for byte as without a flow; a map that covers only the left half of the plane (its coordinate beyond
+ *   0..1 to the right, where the clamped edge would repeat the edge texels' flow) leaves the right byte for byte as
+ *   without a flow too (a counts as 0 beyond the map).
  * - Foam: b 255 takes the lit plane toward white (brighter with foam 1 than 0.5, both brighter than none); on the water
  *   surface it whitens the crests.
  * - Refusals through the present, naming the batch and water_flow: the map NULL, sRGB, a 2D array, another window's;
  *   world_to_uv, speed_scale, period, strength, foam, time not finite, period 0; flags, reserved; a flow beside a
  *   world-detail texture or a table with map_layers; on a refracting batch; with either cover bit (the window without
- *   a cover too) or the height fade's bit.
+ *   a cover too) or the height fade's bit; the see-through unlit plane with the soft fade's bit or IN_VOLUMES.
+ * - Through btbh_gpu_window_scene_present_views (the window's frame copied out): no flow, a flow that moves nothing
+ *   (a 0, speed 0) byte for byte as none, a moving flow drawn, for the sun's plane and the lifted, prepassed one.
  * - The twins, in a copy of the shaders: a prewarm (btbh_gpu_window_scene_prewarm_render_to_target) of a flowing batch
  *   makes its twin's pipeline, so that with the twins then removed from the copy its window still draws the flow, as
  *   the shaders' own window does; another window without them (a renderer's shaders from before 0.43.0, as far as
  *   the flow goes) fails a flowing batch's present naming the twin its frame picks (the sun's shadow, the omni's, none,
- *   the cascades), and draws it without a flow, in a lean frame and through a lean prewarm.
+ *   the cascades), and draws it without a flow, in a lean frame and through a lean prewarm. The copy is deleted after.
  * - BTBH_SMOKE_BENCH=1 (after the checks; =flow, the bench alone): eight coplanar screen-filling water layers
  *   (LESS_EQUAL: every layer shades every pixel) under the sun's shadow at 1920x1080 and 960x600, lit and
  *   SURFACE_WATER, with and without a moving flow, and (with the baseline shaders) without a flow through those, in
@@ -131,6 +136,9 @@ typedef struct SmokeWindow {
     BTBHGPUSceneWorldDetailTable table;
     BTBHGPUCustomMesh *plane;
     BTBHGPUCustomMesh *box;
+    BTBHGPUTexture *heights;            /* the lifted plane's heightfield: gentle swells */
+    BTBHGPUSceneHeightLift lift;
+    BTBHGPUTexture *copied;             /* the window's frame copied out (present_views), the window's size */
 } SmokeWindow;
 
 /* ------------------------------------------------------------------------------------------------- helpers */
@@ -554,6 +562,8 @@ typedef struct Options {
     bool table;          /* the box with a world-detail table */
     bool cover;          /* the plane under a cover layer */
     bool fade;           /* the plane height-faded */
+    bool lifted;         /* the plane on a heightfield (height_lift: the lifted vertex shader) */
+    bool prepass;        /* the plane with DEPTH_PREPASS (the prepassed pipelines) */
 } Options;
 
 static const Options gallery[] = {
@@ -573,6 +583,9 @@ static const Options gallery[] = {
     { .name = "fade", .shadows = SHADOWS_SUN, .fade = true },
     { .name = "detail", .shadows = SHADOWS_SUN, .detail = true },
     { .name = "table", .shadows = SHADOWS_OMNI, .table = true },
+    { .name = "lifted", .shadows = SHADOWS_SUN, .lifted = true },
+    { .name = "prepassed", .shadows = SHADOWS_SUN, .prepass = true },
+    { .name = "lifted-prepassed", .shadows = SHADOWS_OMNI, .lifted = true, .prepass = true },
 };
 #define GALLERY_COUNT (sizeof(gallery) / sizeof(gallery[0]))
 
@@ -793,6 +806,12 @@ static void build_scene(const SmokeWindow *smoke, const Options *options, const 
         plane.flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE;
         plane.surface_parameters1[2] = 1.0f;
         plane.surface_parameters1[3] = 0.3f;
+    }
+    if (options->lifted) {
+        plane.height_lift = &smoke->lift;
+    }
+    if (options->prepass) {
+        plane.flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
     }
     plane.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f,
         options->surface == SURFACE_WATER || options->surface == SURFACE_PIXEL_WATER ? water_tint : white);
@@ -1156,6 +1175,24 @@ static void check_moving(SmokeWindow *smoke) {
     assert(right.any == 0u);
     free(halves);
     btbh_gpu_texture_destroy(split);
+
+    /* A map that covers only the plane's left half (u = x / 6 + 1: 0..1 for x from -6 to 0), flowing everywhere, its
+       edge texels too: beyond it (x above 0) a counts as 0, so the right of the picture draws byte for byte as no
+       flow, where the clamped sampler alone would repeat the edge's flow; its left as the uniform flow. */
+    BTBHGPUSceneWaterFlow partial = plane_flow(east, 1.5f, 2.0f, 1.0f);
+    partial.world_to_uv[0] = 1.0f / PLANE_HALF;
+    partial.world_to_uv[2] = 1.0f;
+    build_scene(smoke, options, &partial, 0.0f, 0.0f, &scene);
+    uint8_t *covered = render(smoke, &scene);
+    const Difference covered_left = compare_columns(covered, half, 0u, edge);
+    const Difference beyond = compare_columns(covered, none, TARGET_SIZE - edge, TARGET_SIZE);
+    printf("moving: a map over the plane's left half only: the picture's left against the uniform flow %u px differ "
+        "(largest %d); its right (beyond the map) against none %u px\n", covered_left.any, covered_left.largest,
+        beyond.any);
+    dump("moving", "beyond", covered);
+    assert(covered_left.differing <= DIFFERING_LIMIT / 2u);
+    assert(beyond.any == 0u);
+    free(covered);
     free(half);
     free(moved);
     free(none);
@@ -1270,6 +1307,18 @@ static void check_refusals(SmokeWindow *smoke, SmokeWindow *other) {
         expect_refused(smoke, &scene, bits[bit].what, bits[bit].needle);
         refused += 1u;
     }
+    /* The looks only the fast unlit shader's files draw (decision 15), on the see-through unlit plane (which leaves
+       that shader for a flow): the soft fade's bit (with a fade distance) and IN_VOLUMES. */
+    const Options *unlit_see_through = &gallery[6];
+    assert(unlit_see_through->surface == SURFACE_UNLIT_SEE_THROUGH);
+    build_scene(smoke, unlit_see_through, &flow, 0.0f, 0.0f, &scene);
+    scene.batches[scene.plane_batch].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE;
+    scene.batches[scene.plane_batch].surface_parameters0[0] = 0.5f;
+    expect_refused(smoke, &scene, "unlit see-through with SOFT_FADE", "the soft fade's bit (flags2 SOFT_FADE)");
+    build_scene(smoke, unlit_see_through, &flow, 0.0f, 0.0f, &scene);
+    scene.batches[scene.plane_batch].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES;
+    expect_refused(smoke, &scene, "unlit see-through with IN_VOLUMES", "flags2 IN_VOLUMES");
+    refused += 2u;
     /* A detail without a texture, or a table without maps, beside a flow: drawn. */
     build_scene(smoke, lit, &flow, 0.0f, 0.0f, &scene);
     BTBHGPUSceneWorldDetail bare_detail = smoke->detail;
@@ -1306,6 +1355,15 @@ static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char
         assert(SDL_CopyFile(from, to));
         copy->copied += 1u;
     }
+    return SDL_ENUM_CONTINUE;
+}
+
+/* Deletes a file of the copy (`userdata`, its folder). */
+static SDL_EnumerationResult SDLCALL remove_copied_file(void *userdata, const char *dirname, const char *fname) {
+    (void)dirname;
+    char path[2300];
+    (void)snprintf(path, sizeof(path), "%s/%s", (const char *)userdata, fname);
+    assert(SDL_RemovePath(path));
     return SDL_ENUM_CONTINUE;
 }
 
@@ -1423,6 +1481,97 @@ static void check_twins(SmokeWindow *smoke, SmokeWindow *warm, SmokeWindow *fres
     }
     shader_set_in(&warm->shaders, BTBH_GPU_SMOKE_SHADER_DIR);
     shader_set_in(&fresh->shaders, BTBH_GPU_SMOKE_SHADER_DIR);
+    /* The copy (28 MB) deleted: its files, then its folder. */
+    assert(SDL_EnumerateDirectory(copy.to, remove_copied_file, copy.to));
+    assert(SDL_RemovePath(copy.to));
+    SDL_PathInfo info;
+    assert(!SDL_GetPathInfo(copy.to, &info));
+}
+
+/* ------------------------------------------------------------------- through btbh_gpu_window_scene_present_views */
+
+static BTBHGPUSceneViewReport view_reports[1];
+
+/* The scene through present_views (one view, the whole frame, at the window's size), the window's frame copied out and
+   read back. */
+static uint8_t *present_view(SmokeWindow *smoke, const Scene *scene) {
+    BTBHGPUSceneView view;
+    memset(&view, 0, sizeof(view));
+    memcpy(view.view_projection, scene->camera.view_projection, sizeof(view.view_projection));
+    memcpy(view.right, scene->camera.right, sizeof(view.right));
+    memcpy(view.up, scene->camera.up, sizeof(view.up));
+    memcpy(view.position, scene->camera.position, sizeof(view.position));
+    view.lighting = &scene->lighting;
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const ShaderSet *set = &smoke->shaders;
+    const BTBHGPUResult result = btbh_gpu_window_scene_present_views(
+        smoke->window,
+        set->paths[0], set->paths[1], set->paths[2], set->paths[3],
+        set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+        set->paths[8], set->paths[9], set->paths[10],
+        SMOKE_SHADER_FORMAT, smoke->copied->width, smoke->copied->height,
+        &view, 1u, &scene->lighting, &scene->post,
+        &scene->instances[0][0], scene->instance_count, scene->instance_count,
+        scene->batches, NULL, NULL, scene->batch_count,
+        24u, 26u, 34u, 255u, view_reports, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "%s (present_views): %s\n", scene->name, report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    BTBHGPUTextureReport texture_report;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->copied, &texture_report) == BTBH_GPU_OK);
+    return read_texture(smoke->window, smoke->copied);
+}
+
+/* Through present_views: the sun's plane and the lifted, prepassed one; a flow that moves nothing (a 0, speed 0) byte
+   for byte as none, a moving one drawn. */
+static void check_views(SmokeWindow *smoke) {
+    static Scene scene;
+    BTBHGPUTexture *idle = uniform_flow(smoke->window, 255u, 30u, 255u, 0u);
+    BTBHGPUTexture *full = uniform_flow(smoke->window, 255u, 0u, 0u, 255u);
+    BTBHGPUTexture *east = uniform_flow(smoke->window, 255u, 128u, 0u, 255u);
+    const size_t bytes = (size_t)smoke->copied->width * smoke->copied->height * 4u;
+    static const char *const names[2] = { "sun", "lifted-prepassed" };
+    for (uint32_t pick = 0u; pick < 2u; ++pick) {
+        const Options *options = NULL;
+        for (uint32_t index = 0u; index < GALLERY_COUNT; ++index) {
+            if (strcmp(gallery[index].name, names[pick]) == 0) {
+                options = &gallery[index];
+            }
+        }
+        assert(options != NULL);
+        build_scene(smoke, options, NULL, 0.0f, 0.0f, &scene);
+        uint8_t *none = present_view(smoke, &scene);
+        BTBHGPUSceneWaterFlow flows[3];
+        flows[0] = plane_flow(idle, 1.5f, 2.0f, 0.7f);
+        flows[0].foam = 1.0f;
+        flows[1] = plane_flow(full, 0.0f, 2.0f, 0.7f);
+        flows[1].foam = 1.0f;
+        flows[2] = plane_flow(east, 1.5f, 2.0f, 1.0f);
+        uint8_t *pictures[3];
+        for (uint32_t which = 0u; which < 3u; ++which) {
+            build_scene(smoke, options, &flows[which], 0.0f, 0.0f, &scene);
+            pictures[which] = present_view(smoke, &scene);
+        }
+        size_t moved = 0u;
+        for (size_t index = 0u; index < bytes; ++index) {
+            moved += pictures[2][index] != none[index] ? 1u : 0u;
+        }
+        printf("present_views %-16s a 0 and speed 0 %s as none; a moving flow changes %zu of %zu bytes\n",
+            options->name, memcmp(pictures[0], none, bytes) == 0 && memcmp(pictures[1], none, bytes) == 0
+                ? "byte for byte" : "NOT", moved, bytes);
+        assert(memcmp(pictures[0], none, bytes) == 0);
+        assert(memcmp(pictures[1], none, bytes) == 0);
+        assert(moved > bytes / 10u);
+        for (uint32_t which = 0u; which < 3u; ++which) {
+            free(pictures[which]);
+        }
+        free(none);
+    }
+    btbh_gpu_texture_destroy(idle);
+    btbh_gpu_texture_destroy(full);
+    btbh_gpu_texture_destroy(east);
 }
 
 /* ------------------------------------------------------------------------- BTBH_SMOKE_BENCH=1 or =flow: the cost */
@@ -1684,9 +1833,34 @@ static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device, const c
     data = box_data(centre, half);
     smoke->box = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
+    /* Gentle swells over the plane (u = x / 12 + 1/2), 0.35 world units at most. */
+    {
+        enum { HEIGHTS = 16 };
+        float heights[HEIGHTS * HEIGHTS];
+        for (uint32_t row = 0u; row < HEIGHTS; ++row) {
+            for (uint32_t column = 0u; column < HEIGHTS; ++column) {
+                heights[row * HEIGHTS + column] = 0.5f + 0.5f * sinf(0.9f * (float)column) * cosf(0.7f * (float)row);
+            }
+        }
+        smoke->heights = btbh_gpu_window_heightfield_create(smoke->window, heights, HEIGHTS, HEIGHTS,
+            &texture_report);
+        assert(smoke->heights != NULL);
+        memset(&smoke->lift, 0, sizeof(smoke->lift));
+        smoke->lift.heightfield = smoke->heights;
+        smoke->lift.world_to_uv[0] = 1.0f / (2.0f * PLANE_HALF);
+        smoke->lift.world_to_uv[1] = 1.0f / (2.0f * PLANE_HALF);
+        smoke->lift.world_to_uv[2] = 0.5f;
+        smoke->lift.world_to_uv[3] = 0.5f;
+        smoke->lift.height_scale = 0.35f;
+    }
+    smoke->copied = btbh_gpu_window_render_target_create(smoke->window, (uint32_t)descriptor.width,
+        (uint32_t)descriptor.height, BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(smoke->copied != NULL);
 }
 
 static void close_smoke_window(SmokeWindow *smoke) {
+    btbh_gpu_texture_destroy(smoke->copied);
+    btbh_gpu_texture_destroy(smoke->heights);
     btbh_gpu_custom_mesh_destroy(smoke->plane);
     btbh_gpu_custom_mesh_destroy(smoke->box);
     btbh_gpu_texture_destroy(smoke->maps);
@@ -1742,6 +1916,7 @@ int main(void) {
         open_smoke_window(&other, device, "BTBH water flow smoke (another window)", BTBH_GPU_SMOKE_SHADER_DIR);
         check_refusals(&smoke, &other);
         close_smoke_window(&other);
+        check_views(&smoke);
         static SmokeWindow warm;
         static SmokeWindow fresh;
         open_smoke_window(&warm, device, "BTBH water flow smoke (prewarmed)", BTBH_GPU_SMOKE_SHADER_DIR);
