@@ -1415,6 +1415,85 @@ enum {
 /* The widest and tallest heightfield (btbh_gpu_window_heightfield_create, since 0.11.0); the smallest is 2 x 2. */
 #define BTBH_GPU_HEIGHTFIELD_MAX_SIZE 4096u
 
+/* A batch whose surface flows (BTBHGPUSceneGeometryBatch.water_flow, RFC 0035, since 0.43.0, asked for by Be The
+ * Bullet Hell v2 for its simulated river and harbour currents): the classic two-phase flow map (Vlachos, "Water Flow in
+ * Portal 2", SIGGRAPH 2010). At each pixel the scene shader reads flow at u = x * world_to_uv[0] + world_to_uv[2] and
+ * v = z * world_to_uv[1] + world_to_uv[3] (x and z the flat world position, after the height lift and before
+ * world_curvature, as the lift's own), through the renderer's clamped, linear sampler at its first mip. Its
+ * r and g give the velocity along world x and z, v = (rg * 2 - 1) * speed_scale * a world units a second (0.5 is still;
+ * 128 in 8 bits is a 255th of speed_scale, not none); b is foam; a how much of the flow applies (0: the pixel draws as
+ * without it, to the byte). Beyond the map (u or v outside 0..1) a counts as 0, so the batch draws there as without a
+ * flow (the clamped edge would repeat the edge texels' flow out to the horizon); fade a toward 0 over a few texels
+ * before the map's edge, where the moved texture would otherwise meet the unmoved one in a seam.
+ * - Two phases: p0 = fract(time / period) and p1 = fract(p0 + 1/2) (computed on the CPU in double, from the float
+ *   time: pass it wrapped, see time below). Each moves the batch's texture coordinate (after uv_scale and uv_offset)
+ *   back along the flow by the velocity times its age, p * period seconds, in texture repeats:
+ *   v * texture_per_world * uv_scale; a displacement longer than strength repeats is shortened to strength. The
+ *   texture velocity takes the batch's uv_scale alone: it assumes the mesh's texture coordinate runs along world x and
+ *   z at texture_per_world, so an instance's rotation or scale, INSTANCE_UV_RECT's per-instance scale and texture
+ *   coordinates not aligned with x and z aren't followed. The albedo (with its alpha) and the normal map are read at
+ *   both coordinates, with the unmoved coordinate's gradients (so the flow's shear doesn't blur their mips; FSR 3's mip
+ *   bias still applies), and blended, phase 1 weighing w = |1 - 2 p0| and phase 0 1 - w (each weighs 0 when its
+ *   displacement jumps back); the two normals (xy read, z rebuilt, as the scene shader reads a normal map) blend and
+ *   are renormalized. A phase the flow doesn't move reads as without a flow. Emission and the ORM keep the unmoved
+ *   coordinate.
+ * - Foam: after the blend the albedo goes toward white by f = b * foam * a (clamped to 0..1), and the roughness toward
+ *   1 with it (foam is matte).
+ * - BTBH_GPU_SCENE_SURFACE_WATER and BTBH_GPU_SCENE_SURFACE_PIXEL_WATER: their waves are evaluated twice, at the flat
+ *   world position less each phase's displacement in world units (shortened as its texture displacement is: strength
+ *   limits the texture displacement, so with texture_per_world 0 the world displacement isn't limited), and blended
+ *   by the same weights; f is added to the crests' foam instead of whitening the albedo.
+ * - The _flow twins: a batch with a flow draws with the twin of the plain lit file its frame picks
+ *   (production_model_flow.frag under the sun's and the omni shadow, _2d_shadows_flow under the sun's alone,
+ *   _unshadowed_flow without, and _rc_flow, _rc_2d_shadows_flow, _rc_unshadowed_flow under the radiance cascades),
+ *   its lit and unlit paths, opaque and transparent, in pipelines of their own. They are found beside the host's
+ *   fragment shader (fragment_shader_path) by those names; a present or prewarm that needs one that isn't there (the
+ *   shaders of a renderer before 0.43.0) fails with BTBH_GPU_INVALID_ARGUMENT naming it. Every other file keeps
+ *   0.42.0's bytes. The cover and _fade files have no twin, so a batch with a flow and a cover bit (flags2 COVER_0 or
+ *   COVER_1, whether or not the window has a cover), the height fade's bit or still ice (SURFACE_ICE, which draws with
+ *   the cover files) is refused, and so is one with the soft fade's bit (flags2 SOFT_FADE) or IN_VOLUMES, whose looks
+ *   only the fast unlit shader's _soft and _volumes files draw. The shadow maps, the depth prepass and the cascades'
+ *   material sources take the batch unmoved (the alpha cut-off there at the unmoved coordinate).
+ * - The fast unlit shader reads no flow: an unlit see-through batch with a flow draws with the lit twin's unlit path
+ *   (a flow that moves nothing draws there the fast unlit shader's pixels, within a few levels; its unlit relief
+ *   reads the unmoved coordinate).
+ * - A lean frame (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the flow: the batch draws as with water_flow NULL
+ *   (its lean file; an unlit see-through one the fast unlit shader), and nothing of the flow is checked or refused
+ *   there, as nothing of it is drawn. A lean prewarm makes no twin.
+ * - Prewarm (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its _view form): a batch
+ *   with a flow, outside a lean frame, makes its twin's pipelines (the flow is checked as a present checks it, so give
+ *   a valid one; its values don't change the pipeline). Prewarm each flowing template with its flow set in each
+ *   setting its frames draw it with; without it the first frame with a flow makes the twin's pipeline then. A
+ *   flowing batch's prewarm makes its twin's pipelines only: a template also drawn without a flow needs a prewarm
+ *   without it too.
+ * - Cost: on a flowing batch's pixels one read of the flow map, the albedo and the normal map read unmoved and
+ *   again at each phase the flow moves (the water surfaces: their waves twice): on the RTX 3070 Ti at 1920x1080 about
+ *   0.05 ms more for a screen of lit water, 0.23 ms for one of SURFACE_WATER. Batches without a flow pay
+ *   nothing: their shaders and pipelines are 0.42.0's.
+ * The host owns it; the renderer reads it during the present call only, so one flow can serve every water batch of a
+ * frame (v2: its simulation window's texture, updated with btbh_gpu_texture_update_rgba8_ex). 64 bytes on 64-bit. */
+typedef struct BTBHGPUSceneWaterFlow {
+    /* RGBA8 UNORM, 2D (btbh_gpu_window_texture_create_rgba8_ex with BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR), of the
+     * present's window: r, g the velocity along world x, z as 0.5 + v / (2 * speed_scale); b foam 0..1; a coverage
+     * 0..1. Its own filter, wrap and mips are unused. Must not be NULL. */
+    BTBHGPUTexture *flow;
+    float world_to_uv[4];          /* flow u = x * [0] + [2], v = z * [1] + [3] (flat world, as the height lift's) */
+    /* The batch's mesh texture coordinate per world unit along x and z, before uv_scale (v2's kit water: 0.25, 0.25);
+     * the renderer multiplies by the batch's uv_scale_x and uv_scale_y. Negative where the coordinate runs against
+     * the axis. */
+    float texture_per_world[2];
+    float speed_scale;             /* world units a second at r or g = 1 (0.5 is still) */
+    float period;                  /* seconds of one phase; above 0 */
+    float strength;                /* the longest displacement a phase makes, in texture repeats (0..1; clamped) */
+    float foam;                    /* the gain of b on the albedo (0: none; below 0 counts as 0) */
+    /* Seconds, the host's clock, wrapped: a float, which steps by 4 ms at 10 hours and 8 ms at a day, so pass
+     * (float)fmod(clock, k * period) for any whole k (the phases depend only on time / period modulo 1): a clock
+     * passed as it is makes the flow stutter after hours. */
+    float time;
+    uint32_t flags;                /* 0 */
+    uint32_t reserved[2];          /* 0 */
+} BTBHGPUSceneWaterFlow;
+
 typedef struct BTBHGPUSceneGeometryBatch {
     BTBHGPUSceneGeometryKind kind;
     BTBHGPUModel *model;
@@ -1487,9 +1566,9 @@ typedef struct BTBHGPUSceneGeometryBatch {
      * BTBH_GPU_INVALID_ARGUMENT. */
     uint8_t flags;
     /* BTBH_GPU_SCENE_BATCH_FLAGS2_* bits, the batch flags' second byte (since 0.12.0: byte 254 on 64-bit, right after
-     * flags, which was ssao_reserved[0], so the struct keeps its 288 bytes; it was in the run key already, and still
-     * is). Its bits are its own: they don't go in flags. 0 draws as before; a bit the renderer doesn't know fails the
-     * present with BTBH_GPU_INVALID_ARGUMENT (0.11.0 and older ignore this byte). */
+     * flags, which was ssao_reserved[0], so the struct kept its 288 bytes (296 since 0.43.0's water_flow); it was in
+     * the run key already, and still is). Its bits are its own: they don't go in flags. 0 draws as before; a bit the
+     * renderer doesn't know fails the present with BTBH_GPU_INVALID_ARGUMENT (0.11.0 and older ignore this byte). */
     uint8_t flags2;
     uint8_t ssao_reserved[1];
     /* NULL: drawn as before. Otherwise the batch is ground that this terrain may dig through
@@ -1526,6 +1605,19 @@ typedef struct BTBHGPUSceneGeometryBatch {
      * world-detail table) from the directory of the static vertex shader the present is given; a present without
      * that file fails, naming it. 288 bytes on 64-bit with it (280 in 0.8.0 to 0.10.0). */
     const BTBHGPUSceneHeightLift *height_lift;
+    /* NULL: drawn as before. Otherwise the batch's texture coordinates and water surfaces flow by a flow map
+     * (BTBHGPUSceneWaterFlow, RFC 0035, since 0.43.0), drawn with the _flow twin of the scene file its frame picks; a
+     * lean frame ignores it (the batch draws as with NULL there, and nothing of it is checked).
+     * Several batches may point at one. Outside a lean frame, a flow that isn't valid (flow NULL or not a 2D RGBA8
+     * UNORM texture of the window; a field not finite; period 0 or less; flags or reserved not 0) fails the present
+     * with BTBH_GPU_INVALID_ARGUMENT, naming the batch; so does a batch with a flow and a world_detail with a texture,
+     * a world_detail_table with map_layers, the REFRACT, LIT_PARTICLE, FX_CARD or ICE surface, a cover bit or the
+     * height fade's bit (the flow map takes the world detail's place in the shader; REFRACT, LIT_PARTICLE and FX_CARD
+     * draw no material of their own there; still ice, the cover and the fade draw with files that have no twin), and a
+     * present or prewarm whose twin isn't beside the host's fragment shader (shaders from before 0.43.0), naming it.
+     * An unlit see-through batch with a flow leaves the fast unlit pipeline for the lit twin's outside a lean frame.
+     * 296 bytes on 64-bit with it (288 in 0.11.0 to 0.42.0). */
+    const BTBHGPUSceneWaterFlow *water_flow;
 } BTBHGPUSceneGeometryBatch;
 
 /* BTBHGPUSceneGeometryBatch.flags (since 0.5.0). */
@@ -1852,8 +1944,8 @@ enum {
     BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE = 1u << 6,
     /* RFC 0028 (since 0.31.0, asked for by Be The Bullet Hell v2 for its "Behind buildings: Above kaiju" camera, so that
      * only what stands at or above the kaiju's highest point fades): a dithered height fade on an opaque batch. The
-     * flags2 byte's last bit (the next batch flag takes ssao_reserved[0] as a third flags byte); the batch keeps its 288
-     * bytes.
+     * flags2 byte's last bit (the next batch flag takes ssao_reserved[0] as a third flags byte); the batch kept its 288
+     * bytes (296 since 0.43.0's water_flow).
      * - The rule: each instance's custom y is a height H and its custom z an amount F (clamped to 0..1). A fragment
      *   whose world y (after height_lift, before world_curvature: the lifted, unbent y) lies at or above H is cut where
      *   s = F (1 - A) r exceeds its pixel's place in a 4 x 4 ordered pattern on the render target's pixels (the SHATTER
@@ -1996,6 +2088,9 @@ enum {
 /* Defined when btbh_gpu_window_heightfield_create, BTBHGPUSceneHeightLift and BTBHGPUSceneGeometryBatch.height_lift
    exist (since 0.11.0). */
 #define BTBH_GPU_SCENE_HAS_HEIGHT_LIFT 1
+/* Defined when BTBHGPUSceneWaterFlow and BTBHGPUSceneGeometryBatch.water_flow exist (since 0.43.0; the batch is 296
+   bytes on 64-bit). */
+#define BTBH_GPU_HAS_SCENE_WATER_FLOW 1
 
 #define BTBH_GPU_SCENE_POINT_LIGHTS 32
 

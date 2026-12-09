@@ -640,7 +640,7 @@ From v2's perf round of 2026-11-27 (the Deck preset, 1280 x 800):
 
 | 0.8.0 | 0.16.1 | For lists |
 | --- | --- | --- |
-| The batch is 280 bytes, `world_detail_table` at 272 | 288 bytes: `height_lift` at 280 (RFC 0012, 0.11.0), `flags2` in byte 254 (0.12.0) (`order_test.c:24-38`) | `draw_list` lands at 288; the batch is 296 bytes |
+| The batch is 280 bytes, `world_detail_table` at 272 | 288 bytes: `height_lift` at 280 (RFC 0012, 0.11.0), `flags2` in byte 254 (0.12.0) (`order_test.c:24-38`) | `draw_list` lands at 296, after 0.43.0's `water_flow` at 288 (RFC 0035); the batch is 304 bytes |
 | The run key compares 53 of 59 fields | 55 of 61, with `flags2` and `height_lift` (`scene.c:5660-5722`, `order_test.c:378-440`) | `draw_list` is a seventh field that keeps a run |
 | Three sites draw geometry: the geometry passes, the shadow maps, the cascades' sources | Four: the particle transmittance map joined them (RFC 0013 phase 2, 0.14.0; `scene.c:8199-8302`) | Every site draws lists |
 | One camera | Scene views (RFC 0014, 0.16.0): each view's visibility and shadow visibility per batch, its own opaque order and, where its matrices differ, its own sun and spot maps; each geometry pass holds the views in turn (`scene.c:12476-13178`) | One set of commands serves every view and pass |
@@ -675,14 +675,14 @@ typedef struct BTBHGPUSceneDrawList {
     uint32_t flags;                   /* 0 */
 } BTBHGPUSceneDrawList;
 
-/* In BTBHGPUSceneGeometryBatch, appended after height_lift: */
+/* In BTBHGPUSceneGeometryBatch, appended after water_flow (0.43.0, RFC 0035; height_lift before it): */
     /* NULL: drawn as before. Otherwise the batch draws its list (RFC 0011 phase 2): each entry's geometry over its
      * range of the batch's instances, with the batch's material, in the entries' order, through indirect draws; in
      * every pass as the entries would draw as batches of their own with this material, one after another. kind is
      * then 0, model, custom_mesh, animation_library and animation_pose NULL, and first_instance, instance_count,
      * animation_index and animation_time 0; material_slot is ignored. The visibility bytes, the shadows' flags and the
      * opaque sort take the list as one batch. The host owns the list and its entries; the renderer reads them during
-     * the present call only. 296 bytes on 64-bit with it. */
+     * the present call only. 304 bytes on 64-bit with it. */
     const BTBHGPUSceneDrawList *draw_list;
 
 /* Defined when BTBHGPUSceneGeometryBatch.draw_list and its structs exist. */
@@ -690,7 +690,8 @@ typedef struct BTBHGPUSceneDrawList {
 ```
 
 **Layouts on 64-bit** (phase 2's `order_test.c` asserts them):
-- **The batch:** `draw_list` at 288, after `height_lift` at 280 (`order_test.c:37-38`); 296 bytes, no padding added.
+- **The batch:** `draw_list` at 296, after `water_flow` at 288 (0.43.0, RFC 0035) and `height_lift` at 280
+  (`order_test.c:37-38`); 304 bytes, no padding added.
   0.16.1's header compiled on its own gives 288 bytes, `height_lift` at 280, `flags2` at 254, `ssao_reserved` at 255.
 - **`BTBHGPUSceneDrawListEntry`:** 32 bytes: `model` 0, `custom_mesh` 8, `material_slot` 16, `first_instance` 20,
   `instance_count` 24, `reserved` 28.
@@ -934,9 +935,9 @@ a process); the ring row is a third process of 16 rounds through `tools/frame_be
 | **Total** | **about 2,500** | **about 5–6** |
 
 No shader changes; no Swift change (the Swift layer zero-fills its batches,
-`Sources/BTBHRendererGPU/BTBHRendererGPU.swift:2793`). Version 0.17.0: new structs, and the batch grows from 288 to 296
-bytes, so every host that takes 0.17.0 regenerates its bindings or rebuilds (v2's `..Default::default()` leaves
-`draw_list` NULL; CHIMERA regenerates; Tyrian3D is pinned).
+`Sources/BTBHRendererGPU/BTBHRendererGPU.swift:2793`). The version that ships it (planned as 0.17.0): new structs, and
+the batch grows from 296 (0.43.0's, with `water_flow`) to 304 bytes, so every host that takes 0.17.0 regenerates its
+bindings or rebuilds (v2's `..Default::default()` leaves `draw_list` NULL; CHIMERA regenerates; Tyrian3D is pinned).
 
 ### Test plan
 
@@ -964,7 +965,7 @@ bytes, so every host that takes 0.17.0 regenerates its bindings or rebuilds (v2'
    - runs verified, 0 mismatches; the telemetry's calls and commands; the reports' counts and the cost log line's calls;
    - every refusal, each followed by a present that draws as before;
    - a prewarm with lists, after which the lazy creation log names nothing but the indirect buffer.
-4. **Native.** `order_test.c`: `offsetof(draw_list)` 288, the batch 296 bytes, the entry's and the list's offsets and
+4. **Native.** `order_test.c`: `offsetof(draw_list)` 296, the batch 304 bytes, the entry's and the list's offsets and
    sizes; `draw_list` among the fields that keep a run.
 5. **Bench.** The frame bench gains `+lists` on its ring (each chunk's walls one list, its glass another), comparable
    with phase 1's numbers, and a `kit` mode at v2's Deck-like counts: a stage-3 fight of 960 kit entries in 12 chunks

@@ -1402,9 +1402,9 @@ static bool load_shader_paths(void) {
     return true;
 }
 
-static SmokeWindow open_smoke_window(BTBHGPUDevice *device) {
-    SmokeWindow smoke;
-    memset(&smoke, 0, sizeof(smoke));
+/* Fills `smoke` in place: its table points at its own entries, so it must not be copied after. */
+static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device) {
+    memset(smoke, 0, sizeof(*smoke));
     const BTBHGPUWindowDescriptor descriptor = {
         .title = "BTBH height lift smoke",
         .width = 320,
@@ -1414,40 +1414,40 @@ static SmokeWindow open_smoke_window(BTBHGPUDevice *device) {
     };
     BTBHGPUWindowReport window_report;
     memset(&window_report, 0, sizeof(window_report));
-    smoke.window = btbh_gpu_window_create(&descriptor, &window_report);
-    assert(smoke.window != NULL);
-    assert(btbh_gpu_window_claim(device, smoke.window, &window_report) == BTBH_GPU_OK);
+    smoke->window = btbh_gpu_window_create(&descriptor, &window_report);
+    assert(smoke->window != NULL);
+    assert(btbh_gpu_window_claim(device, smoke->window, &window_report) == BTBH_GPU_OK);
     BTBHGPUTextureReport texture_report;
     memset(&texture_report, 0, sizeof(texture_report));
-    smoke.target = btbh_gpu_window_render_target_create(smoke.window, TARGET_SIZE, TARGET_SIZE,
+    smoke->target = btbh_gpu_window_render_target_create(smoke->window, TARGET_SIZE, TARGET_SIZE,
         BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
-    assert(smoke.target != NULL);
-    smoke.albedo = noise_texture(smoke.window, 11u, 150u, 100u, BTBH_GPU_TEXTURE_COLOR_SPACE_SRGB);
-    smoke.normal = noise_texture(smoke.window, 12u, 100u, 56u, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
+    assert(smoke->target != NULL);
+    smoke->albedo = noise_texture(smoke->window, 11u, 150u, 100u, BTBH_GPU_TEXTURE_COLOR_SPACE_SRGB);
+    smoke->normal = noise_texture(smoke->window, 12u, 100u, 56u, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR);
     {
         uint8_t *layers[4];
         for (uint32_t layer = 0u; layer < 4u; ++layer) {
             layers[layer] = noise_pixels(64u, 100u + layer, layer % 2u == 0u ? 100u : 60u, 56u);
         }
-        smoke.maps = btbh_gpu_window_texture_array_create_rgba8_ex(smoke.window, (const uint8_t *const *)layers, 64u,
+        smoke->maps = btbh_gpu_window_texture_array_create_rgba8_ex(smoke->window, (const uint8_t *const *)layers, 64u,
             64u, 4u, 1u, BTBH_GPU_TEXTURE_FILTER_TRILINEAR, BTBH_GPU_TEXTURE_WRAP_REPEAT,
             BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR, &texture_report);
         for (uint32_t layer = 0u; layer < 4u; ++layer) {
             free(layers[layer]);
         }
-        assert(smoke.maps != NULL);
+        assert(smoke->maps != NULL);
         for (uint32_t entry = 0u; entry < 2u; ++entry) {
-            BTBHGPUSceneWorldDetailTableEntry *e = &smoke.entries[entry];
+            BTBHGPUSceneWorldDetailTableEntry *e = &smoke->entries[entry];
             memset(e, 0, sizeof(*e));
             e->level_tile[0] = e->level_tile[1] = 0.6f + 0.3f * (float)entry;
             e->wall_tile[0] = e->wall_tile[1] = 0.5f + 0.25f * (float)entry;
             e->normal_layer = (uint8_t)(2u * entry);
             e->orm_layer = (uint8_t)(2u * entry + 1u);
         }
-        smoke.table.map_layers = smoke.maps;
-        smoke.table.entries = smoke.entries;
-        smoke.table.entry_count = 2u;
-        smoke.table.seed_component = 4u;
+        smoke->table.map_layers = smoke->maps;
+        smoke->table.entries = smoke->entries;
+        smoke->table.entry_count = 2u;
+        smoke->table.seed_component = 4u;
     }
     {
         float heights[FIELD_SIZE * FIELD_SIZE];
@@ -1456,52 +1456,51 @@ static SmokeWindow open_smoke_window(BTBHGPUDevice *device) {
                 heights[j * FIELD_SIZE + i] = field_height(i, j);
             }
         }
-        smoke.field = btbh_gpu_window_heightfield_create(smoke.window, heights, FIELD_SIZE, FIELD_SIZE,
+        smoke->field = btbh_gpu_window_heightfield_create(smoke->window, heights, FIELD_SIZE, FIELD_SIZE,
             &texture_report);
-        if (smoke.field == NULL) {
+        if (smoke->field == NULL) {
             fprintf(stderr, "heightfield: %s\n", texture_report.message);
         }
-        assert(smoke.field != NULL && texture_report.result == BTBH_GPU_OK);
-        assert(btbh_gpu_texture_is_heightfield(smoke.field));
+        assert(smoke->field != NULL && texture_report.result == BTBH_GPU_OK);
+        assert(btbh_gpu_texture_is_heightfield(smoke->field));
         uint16_t *halves = malloc((size_t)FIELD_SIZE * FIELD_SIZE * 4u * sizeof(uint16_t));
-        smoke.field_texels = malloc((size_t)FIELD_SIZE * FIELD_SIZE * 3u * sizeof(float));
-        assert(halves != NULL && smoke.field_texels != NULL);
+        smoke->field_texels = malloc((size_t)FIELD_SIZE * FIELD_SIZE * 3u * sizeof(float));
+        assert(halves != NULL && smoke->field_texels != NULL);
         btbh_gpu_height_lift_texels(heights, FIELD_SIZE, FIELD_SIZE, halves);
         for (size_t index = 0u; index < (size_t)FIELD_SIZE * FIELD_SIZE; ++index) {
             for (uint32_t c = 0u; c < 3u; ++c) {
-                smoke.field_texels[index * 3u + c] = btbh_gpu_height_lift_from_half(halves[index * 4u + c]);
+                smoke->field_texels[index * 3u + c] = btbh_gpu_height_lift_from_half(halves[index * 4u + c]);
             }
         }
         free(halves);
     }
-    lattice_lift(&smoke.lift, smoke.field);
-    lattice_lift(&smoke.overlay_lift, smoke.field);
-    smoke.overlay_lift.height_offset = 0.07f;
-    smoke.overlay_lift.flags = BTBH_GPU_SCENE_HEIGHT_LIFT_KEEP_NORMALS;
-    lattice_lift(&smoke.null_lift, NULL);
+    lattice_lift(&smoke->lift, smoke->field);
+    lattice_lift(&smoke->overlay_lift, smoke->field);
+    smoke->overlay_lift.height_offset = 0.07f;
+    smoke->overlay_lift.flags = BTBH_GPU_SCENE_HEIGHT_LIFT_KEEP_NORMALS;
+    lattice_lift(&smoke->null_lift, NULL);
     MeshData data = terrain_data();
-    smoke.terrain = create_mesh(smoke.window, &data);
+    smoke->terrain = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
     data = overlay_data();
-    smoke.overlay = create_mesh(smoke.window, &data);
+    smoke->overlay = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
     data = standing_box_data();
-    smoke.box = create_mesh(smoke.window, &data);
+    smoke->box = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
     data = grid_data(-4.0f, 4.0f, -4.0f, 4.0f, 2u, 1.0f);
-    smoke.floor = create_mesh(smoke.window, &data);
+    smoke->floor = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
     BTBHGPUModelReport model_report;
     memset(&model_report, 0, sizeof(model_report));
-    smoke.skinned = btbh_gpu_window_model_load(smoke.window, BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf",
+    smoke->skinned = btbh_gpu_window_model_load(smoke->window, BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf",
         &model_report);
-    assert(smoke.skinned != NULL);
+    assert(smoke->skinned != NULL);
     BTBHGPUAnimationLibraryReport animation_report;
     memset(&animation_report, 0, sizeof(animation_report));
-    smoke.animation = btbh_gpu_animation_library_load(BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf",
+    smoke->animation = btbh_gpu_animation_library_load(BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf",
         &animation_report);
-    assert(smoke.animation != NULL);
-    return smoke;
+    assert(smoke->animation != NULL);
 }
 
 static void close_smoke_window(SmokeWindow *smoke) {
@@ -1539,16 +1538,20 @@ int main(void) {
         fprintf(stderr, "skipped: no device (%s)\n", device_report.message);
         return SMOKE_SKIP;
     }
-    SmokeWindow smoke = open_smoke_window(device);
-    SmokeWindow other = open_smoke_window(device);
+    static SmokeWindow smoke;
+    static SmokeWindow other;
+    open_smoke_window(&smoke, device);
+    open_smoke_window(&other, device);
     check_gallery(&smoke);
     check_keep_hbao_overlay(&smoke);
     check_refusals(&smoke, &other);
     close_smoke_window(&other);
-    SmokeWindow fresh = open_smoke_window(device);
+    static SmokeWindow fresh;
+    open_smoke_window(&fresh, device);
     check_prewarm(&fresh);
     close_smoke_window(&fresh);
-    SmokeWindow old = open_smoke_window(device);
+    static SmokeWindow old;
+    open_smoke_window(&old, device);
     check_old_shaders(&old);
     close_smoke_window(&old);
     close_smoke_window(&smoke);

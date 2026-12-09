@@ -472,6 +472,15 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_volume_froxel_global_cap_shares.comp|compute"
         "production_volume_froxel_anchor_churn_shares.comp|compute"
         "production_volume_froxel_global_cap_anchor_churn_shares.comp|compute"
+        # The water flow (RFC 0035, since 0.43.0, BTBHGPUSceneGeometryBatch.water_flow): the six plain lit scene
+        # fragment shaders with BTBH_WATER_FLOW, which a batch with a flow draws with outside a lean frame (no cover,
+        # fade or lean twin). Every other file keeps its bytes. All six make metallibs.
+        "production_model_flow.frag|fragment"
+        "production_model_2d_shadows_flow.frag|fragment"
+        "production_model_unshadowed_flow.frag|fragment"
+        "production_model_rc_flow.frag|fragment"
+        "production_model_rc_2d_shadows_flow.frag|fragment"
+        "production_model_rc_unshadowed_flow.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -526,6 +535,14 @@ if(BTBH_BUILD_GPU_SPIKE)
         # source with BTBH_HEIGHT_FADE, the _cover and _lean ones taken by the rule above too) and the prepass's
         # production_prepass_fade.frag, both with the fade's cut.
         if(_shader_name MATCHES "^production_model.*_fade\\.frag$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model.frag.hlsl"
+            )
+        endif()
+        # RFC 0035 (0.43.0): the water flow's six _flow siblings, built from its source with BTBH_WATER_FLOW.
+        if(_shader_name MATCHES "^production_model.*_flow\\.frag$")
             list(
                 APPEND
                 _shader_dependencies
@@ -1326,6 +1343,28 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(
             NAME btbh_gpu_height_lift
             COMMAND btbh_gpu_height_lift_test
+        )
+        # RFC 0035 (0.43.0): the water flow's C side (its refusals, the phases, the block and the shift the shader
+        # makes), without a GPU.
+        add_executable(btbh_gpu_water_flow_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_water_flow_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_water_flow_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(btbh_gpu_water_flow_test PRIVATE btbh_gpu SDL3::SDL3-static)
+        if(MSVC)
+            target_compile_options(btbh_gpu_water_flow_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_water_flow_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+            target_link_libraries(btbh_gpu_water_flow_test PRIVATE m)
+        endif()
+        add_test(
+            NAME btbh_gpu_water_flow
+            COMMAND btbh_gpu_water_flow_test
         )
 
         add_executable(btbh_gpu_gamepad_test
@@ -2983,7 +3022,13 @@ if(BTBH_BUILD_GPU_SPIKE)
         # RFC 0013 (0.11.0): lit particles against CPU references (the sun with its shadow, the wrap, the transmission,
         # the point lights, the fill, the spot and the lamps, the fog's make-up, the cascades, the fades), the UV rect on
         # every static vertex shader's path, the refusals, prewarm and old shaders (hidden windows).
-        foreach(_lift_smoke btbh_gpu_height_lift_smoke btbh_gpu_mesh_queue_smoke btbh_gpu_lit_particle_smoke)
+        # RFC 0035 (0.43.0): the water flow map: frames without a flow, and with one that moves nothing (a 0, or speed
+        # 0), byte for byte as before (and as 0.42.0's shaders with BTBH_WATER_FLOW_BASELINE_SHADER_DIR); a nearly still
+        # flow, a moving one against the uv offset moved as far, the half period, the resets, a split map, foam; lean
+        # frames ignoring the flow; the refusals; the _flow twins' prewarm and a copy of the shaders without them;
+        # BTBH_SMOKE_BENCH=flow, its cost (hidden windows).
+        foreach(_lift_smoke btbh_gpu_height_lift_smoke btbh_gpu_mesh_queue_smoke btbh_gpu_lit_particle_smoke
+                btbh_gpu_water_flow_smoke)
             add_executable(${_lift_smoke}
                 "${BTBH_RENDERER_ROOT}/Tests/${_lift_smoke}.c"
             )

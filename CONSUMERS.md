@@ -516,6 +516,35 @@ its own memory numbers (PSS, MemFree). A presented frame tries the pool's lock a
 `trimStaging(keepBytes:maxDropBytes:)`, `GPUStagingTrimReport` and `droppedUnpresentedBytes`. A host that calls none of
 it draws and uploads as 0.41.0. CHIMERA, Tyrian3D and v1 change nothing.
 
+Coming in 0.43.0 (`release/0.43.0`, from `master` at v0.42.0, not released; six new shaders, the 164 existing ones byte
+for byte): the water flow map (RFC 0035), for v2's simulated currents (a kaiju's wake, a boat's, a blast's eddies
+drifting over the rivers, canals, harbour and lake). `BTBHGPUSceneWaterFlow` (64 bytes: the flow texture, `world_to_uv`,
+`texture_per_world`, `speed_scale`, `period`, `strength`, `foam`, `time`, `flags`, `reserved[2]`) and
+`BTBHGPUSceneGeometryBatch.water_flow` after `height_lift` (`BTBH_GPU_HAS_SCENE_WATER_FLOW`): Vlachos' two-phase flow
+map, the albedo and the normal map read at two moved coordinates and blended, foam whitening and roughening,
+`SURFACE_WATER`'s and `PIXEL_WATER`'s waves twice with the foam on their crests, drawn with the `_flow` twins of the six
+plain lit scene files (`production_model_flow.frag`, `_2d_shadows_flow`, `_unshadowed_flow` and their `_rc_` forms),
+which a batch with a flow takes outside a lean frame wherever its frame takes the plain file. v2: its FFI mirror adds
+the pointer at byte 288 and the batch is 296 bytes (bindgen's `Default` leaves it null, so nothing changes until a water
+batch sets it); `texture_per_world` is its kit water's 0.25, 0.25 (the renderer multiplies by the batch's `uv_scale`);
+the flow texture is RGBA8 UNORM, linear (`..._create_rgba8_ex` with `BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR`), rg encoded
+`0.5 + v / (2 * speed_scale)`; beyond the map (outside 0..1) a counts as 0, so fade a to 0 at its edge. `time` is a
+float: pass `(float)fmod(clock, k * period)` (any whole k; v2: its render clock, in double), not the clock itself,
+which steps by 4 ms at 10 hours and 8 ms at a day and makes the flow stutter. Ship the six twins beside the other scene
+shaders: a present or prewarm that needs a missing one fails naming it. Prewarm each water template (the lit
+foam-and-normal water, the `SURFACE_WATER` pieces) with its flow set, in each full setting it draws water with: under
+the sun's and the omni shadow `production_model_flow`, under the sun's alone `_2d_shadows_flow`, without a shadow
+`_unshadowed_flow`, under the cascades their `_rc_` forms; static, skinned or lifted as the batch, and a `DEPTH_PREPASS`
+batch's prepassed twin (RFC 0035's "Prewarm"; also without it where a template is drawn without a flow too); a lean
+prewarm makes none. A flow refuses a world-detail texture or a table with maps on the same batch, the `REFRACT`,
+`LIT_PARTICLE`, `FX_CARD` and `ICE` surfaces, a cover bit, the height fade's bit, the soft fade's bit and `IN_VOLUMES`
+(no twin of their files). An unlit see-through batch with a flow takes the lit twin's unlit path outside a lean frame.
+Lean frames ignore the flow completely (no check, no refusal, the fast unlit shader kept), so the phone draws its water
+as before; a one-phase lean path is phase 2, only after a Xiaomi run asks for it. On the RTX 3070 Ti at 1080p a screen
+of lit water with a flow costs about 0.05 ms more than without, one of `SURFACE_WATER` 0.23 ms; batches without a flow
+pay nothing. CHIMERA, Tyrian3D and v1 need only a rebuild (the batch grows by 8 bytes; they zero their batches) and draw
+0.42.0's shaders and pipelines.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

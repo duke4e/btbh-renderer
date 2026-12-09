@@ -6,6 +6,125 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.43.0: The water flow map (RFC 0035, v2's flowing water)
+
+On `feature/0.43.0-water-flow` (from `master` at `5c1ee681c`, v0.42.0), asked for by Be The Bullet Hell v2 (its n197
+water flow experiment, 2026-12-09) through the coordinator. v2 simulates a 2D flow over its water in a window round the
+view (a 96 x 96 RGBA8 texture, 30 updates a second): a kaiju wading a river, a boat or a blast leave eddies and wakes.
+Its water's own normal map, foam map and waves drifted uniformly under them; now a batch with a flow draws with a scene
+shader that reads it. Additive and opt-in: six new shader files, the `_flow` twins of the six plain lit scene files
+(170 shaders); the 164 existing ones are 0.42.0's to the byte (SPIR-V, MSL and reflection), so a batch without a flow
+draws 0.42.0's pixels with 0.42.0's shaders and pipelines and pays nothing.
+
+#### Added
+
+- **`BTBHGPUSceneWaterFlow` and `BTBHGPUSceneGeometryBatch.water_flow`** (after `height_lift`: the batch is 296 bytes on
+  64-bit; `BTBH_GPU_HAS_SCENE_WATER_FLOW`): a host-owned flow map (RGBA8 UNORM 2D, linear: rg the velocity along world
+  x and z as `0.5 + v / (2 * speed_scale)`, b foam, a coverage), where it lies on the flat world (`world_to_uv`), the
+  mesh's texture coordinate per world unit (`texture_per_world`, times the batch's `uv_scale`), `speed_scale`, `period`,
+  `strength` (in texture repeats, 0..1), `foam` and `time` (the host's clock, a float: pass it wrapped,
+  `fmod(clock, k * period)`). 64 bytes. The renderer reads it during
+  the present only, so one flow serves every water batch of a frame.
+- **The `_flow` twins** (`production_model_flow.frag`, `_2d_shadows_flow`, `_unshadowed_flow`, `_rc_flow`,
+  `_rc_2d_shadows_flow`, `_rc_unshadowed_flow`: `production_model.frag.hlsl` with `BTBH_WATER_FLOW 1`, all of the flow
+  under `#if BTBH_WATER_FLOW`). Outside a lean frame a batch with a flow draws with the twin of the plain file its frame
+  picks, in pipelines of its own (static, skinned, lifted, and a prepassed batch's opaque draw), found beside the host's
+  fragment shader; all six make metallibs. Vlachos' two phases: the flow map is read at the flat world position (after
+  the height lift, before the curvature) at its first mip; each phase moves the texture coordinate back along the flow
+  by its age (`p0 = fract(time / period)`, `p1 = fract(p0 + 1/2)`, worked out on the CPU in double), shortened to
+  `strength` repeats; the albedo (with its alpha) and the normal map are read at both, with the unmoved coordinate's
+  gradients (the plain read where a phase doesn't move), and blended by `w = |1 - 2 p0|` (the normals with z rebuilt,
+  renormalized); beyond the map `a` counts as 0; emission and the ORM keep the unmoved coordinate. Foam takes the albedo
+  toward white and the roughness toward 1. `SURFACE_WATER` and `PIXEL_WATER` evaluate their waves at both phases' moved
+  world positions where the flow moves the pixel, and take the foam on their crests. The flow map borrows the world
+  detail's albedo slot (with the renderer's clamped, linear sampler); its parameters ride in `BatchExtension`
+  (`world_detail_tiles`, `world_detail_controls`, a new `world_detail_mode.x` bit 32 and `water_flow_phases`, in the
+  twins' block only).
+- **An unlit see-through batch with a flow** takes the lit twin's unlit path outside a lean frame (the fast unlit shader
+  has no twin), as one with a world detail takes the scene shader's.
+- **Lean frames ignore the flow completely** (`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`): a batch with one draws as with
+  `water_flow` NULL (its lean file, or the fast unlit shader), and nothing of the flow is checked or refused there. A
+  one-phase lean path is RFC 0035's phase 2, after a Xiaomi run.
+- **The present's refusals** (`BTBH_GPU_INVALID_ARGUMENT`, "GPU scene batch N: water_flow: ...", in every present,
+  render-to-target and prewarm, outside a lean frame): `flow` NULL, another window's, destroyed, an array, a
+  heightfield, sRGB or not RGBA8 UNORM; a field not finite; `period` 0 or less; `flags` or `reserved` not 0; a flow
+  beside a world-detail texture or a `world_detail_table` with `map_layers`; on a `REFRACT`, `LIT_PARTICLE`, `FX_CARD`
+  or `ICE` surface; with a cover bit (`flags2` `COVER_0` or `COVER_1`), the height fade's bit, the soft fade's bit or
+  `IN_VOLUMES` (the cover, `_fade`, `_soft` and `_volumes` files, still ice's among them, have no twin); products that
+  overflow a float (`speed_scale x period`, the texture velocity times `period`). A missing twin (a renderer's shaders
+  from before 0.43.0) fails the present or prewarm that needs it, naming the file.
+- **Prewarm** makes a flowing batch's twin outside a lean frame (the flow checked as a present checks it). v2: prewarm
+  each water template with its flow set in each full setting it draws water with (RFC 0035's "Prewarm" lists the
+  pipelines).
+
+#### Cost
+
+On the RTX 3070 Ti (Vulkan, `BTBH_SMOKE_BENCH=flow`, the machine's lock held, no v2-game running): eight coplanar
+screen-filling layers at 1920 x 1080 under the sun's soft shadow, the fastest frame of 10 turns, three runs. Without a
+flow a screen costs what it does with 0.42.0's shaders: -0.000 to +0.004 ms (lit) and +0.003 to +0.010 ms
+(`SURFACE_WATER`) against them, within the bench's spread between its two windows and its runs (the same shader bytes).
+The branch's first build, with the flow behind a branch in the 24 full scene files, paid +0.022 to +0.031 and +0.017 to
++0.033 ms there (that frame about 9.5 % slower) in every host; the coordinator rejected it for an off-by-default
+experiment, hence the twins (RFC 0035's decision 10). A screen of lit water with a moving flow costs +0.047 to +0.057 ms
+against without (1.81-1.83 → 2.20-2.26 ms for the eight; +0.040 to +0.044 ms before the review's fix round added the
+unmoved read, decision 13), one of `SURFACE_WATER` +0.224 to +0.232 ms (2.77-2.81 → 4.56-4.67 ms: its waves twice). At
+960 x 600: without a flow -0.002 to +0.002 ms; with one lit +0.015 to +0.016 ms and `SURFACE_WATER` +0.069 to
++0.071 ms. A window that draws a flow holds 0.83 MB of the twins' pipeline pointers. The lean files are
+unchanged and lean frames ignore the flow: the phone pays nothing.
+
+#### Known
+
+- `water_flow` splits runs in every pass (the run key compares the pointer, as it does `world_detail`): batches that
+  differ only by their flow draw as two runs in the shadow maps, the prepass, the cascades' sources and lean frames
+  too, where the flow changes nothing; the same pixels.
+- The texture velocity follows the batch's `uv_scale` alone (not an instance's rotation or scale, `INSTANCE_UV_RECT`'s
+  per-instance scale or texture coordinates not aligned with x and z); `strength` limits the world displacement only
+  through the texture's (`texture_per_world` 0 leaves it unlimited).
+
+#### The review's fixes
+
+An independent review of the branch found no bug, 4 risks, 4 doc errors and 8 nits; the coordinator's decisions:
+- **R1:** a present, render or prewarm decides once whether its frame is lean, and the flow's checks and the frame's
+  setup take that answer (RFC 0035's decision 16).
+- **R2:** beyond the map `a` counts as 0 (decision 14).
+- **R3:** the moved reads take the unmoved coordinate's gradients times `exp2(lod_bias)`; a still phase keeps the plain
+  read, which keeps a still flow byte for byte (decision 13).
+- **R4:** the smoke draws flowing batches lifted, prepassed and through `present_views` (skinned not: no cheap model).
+- **D1-D4:** `speed_scale` 0 still applies the foam; `time` is a float (pass it wrapped); the soft fade's bit and
+  `IN_VOLUMES` refused beside a flow (decision 15); RFC 0011's `draw_list` at 296 in a 304-byte batch.
+- **Nits:** the overflowing products refused; the unit test's clock check made to test the wrapping; the twins'
+  pipeline memory in the RFC's Cost; the smoke deletes its 28 MB copy of the shaders; the uv_scale-only velocity, the
+  texture-unit clamp and the runs split in every pass documented.
+
+#### Tests
+
+- `btbh_gpu_water_flow_test` (new, no GPU, 16,453 checks): the refusals' messages (still ice, the cover bits, the
+  height fade's, the soft fade's and `IN_VOLUMES` among them; every other `flags2` bit allowed; the overflowing
+  products); the phases (exact quarters, negative times, 4001 clocks whose resets weigh 0, a day-long clock wrapped
+  with `fmod`); the block; the C copy of the shader's displacements and the blend's
+  continuity across the resets.
+- `btbh_gpu_scene_order_test`: the batch 296 bytes, `water_flow` at 288, in the run key, the macro.
+- `btbh_gpu_water_flow_smoke` (new, in `check.ps1` and `check.sh`): 19 scenes without a flow byte for byte as 0.42.0's
+  shaders draw them (`BTBH_WATER_FLOW_BASELINE_SHADER_DIR`), a lifted plane, a prepassed one and one both among them;
+  ice, the cover and the fade refuse a flow; in the other 16 a flow that moves nothing byte for byte as none, a nearly
+  still one within 6 levels; lean frames: 72 frames with a flow (valid or not) byte for byte as without one; a moving
+  flow against the plane with its `uv_offset` moved by the C copy's displacement; the half period; the resets; a flow
+  on half the map; a map over half the plane (beyond it byte for byte as none); foam; 22 refusals; through
+  `present_views`, a still flow byte for byte as none on the sun's plane and the lifted, prepassed one; the twins'
+  prewarm, and a copy of the shaders without the twins (a present fails naming the twin; no flow and lean frames
+  draw), deleted after.
+  `BTBH_SMOKE_BENCH=flow` times it.
+- The shaders: 495 of 495 outputs of the 164 existing ones (SPIR-V, MSL, reflection, raw) byte for byte as 0.42.0's
+  build; the six twins' reflection is their plain files'.
+- `btbh_gpu_height_lift_smoke` and `btbh_gpu_lit_particle_smoke`: their windows filled in place (their tables had
+  pointed at a returned copy's entries).
+- The identity runs: the 11 smokes that dump their pictures, plain and under `BTBH_GPU_SCENE_RUNS=verify` (22 runs a
+  side, all exit 0), built once with 0.42.0's core (`btbh_gpu_scene.c` and `btbh_gpu.h` from `5c1ee681c`) and once with
+  the twins' (`9aaa3bbd0`), over the same 0.42.0-identical shaders and test code: 842 pictures (778 PNG, 64 raw), 842
+  the same, 0 differ; of their 24 logs 16 the same and 8 different only in timings, the dump folder and the sdf smoke's
+  time-budgeted update count (the shader and pipeline counts the same). The 20 lean files are among the 164 that are
+  0.42.0's bytes.
+
 ## [0.42.0] — 2026-12-09
 
 0.42.0: two calls for Be The Bullet Hell v2. The kept bone palette: `btbh_gpu_window_animation_pose_kept_palette` copies

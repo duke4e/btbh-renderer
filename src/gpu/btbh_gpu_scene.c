@@ -6,6 +6,7 @@
 #include "btbh_gpu_world_detail.h"
 #include "btbh_gpu_height_lift.h"
 #include "btbh_gpu_height_fade.h"
+#include "btbh_gpu_water_flow.h"
 #include "btbh_gpu_particle.h"
 #include "btbh_gpu_fx_card.h"
 #include "btbh_gpu_distortion.h"
@@ -226,12 +227,16 @@ typedef struct BTBHGPUSceneDigMaskUniforms {
 
 /* The scene fragment shaders' second uniform buffer (production_model.frag.hlsl BatchExtension): the dig mask's
    placement, then RFC 0008's world detail (btbh_gpu_world_detail_pack); all zero for a batch without them. The
-   fast unlit, radiance-cascade source and shadow shaders declare the dig mask's part only and read just that. */
+   fast unlit, radiance-cascade source and shadow shaders declare the dig mask's part only and read just that. RFC 0035
+   (0.43.0): a batch that draws its water flow (its _flow twin) has it in the world detail's tiles and controls, mode
+   x's BTBH_GPU_WATER_FLOW_MAP and water_flow_phases (btbh_gpu_water_flow_pack), which only the _flow twins' block has:
+   every other draw pushes the block up to water_flow_phases, as 0.42.0 did. */
 typedef struct BTBHGPUSceneBatchExtensionUniforms {
     BTBHGPUSceneDigMaskUniforms dig_mask;
     float world_detail_tiles[4];
     float world_detail_controls[4];
     uint32_t world_detail_mode[4];
+    float water_flow_phases[4];
 } BTBHGPUSceneBatchExtensionUniforms;
 
 typedef struct BTBHGPUShadowUniforms {
@@ -670,6 +675,18 @@ typedef struct BTBHGPUScenePrepassPipelines {
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUScenePrepassPipelines;
 
+/* RFC 0035 (0.43.0): the water flow's pipelines (production_model*_flow.frag, drawn by a batch that draws its flow,
+   btbh_gpu_scene_batch_flows), [0 static, 1 skinned, 2 lifted][0 the sun's and the omni shadow, 1 the sun's only, 2
+   unshadowed], indexed within as model_pipelines (never fast unlit; a flowing batch has no table with maps, no cover
+   and no fade: the present refuses them), and the prepassed batches' opaque twins, as BTBHGPUScenePrepassPipelines.
+   opaque's ([vertex shader kind][shadow set][colour target variant][cull]). Made by the first such batch, or a prewarm
+   with one, so a host that flows nothing never holds them. */
+typedef struct BTBHGPUSceneWaterFlowPipelines {
+    BTBHGPUSceneModelPipelineSet sets[3][3];
+    SDL_GPUGraphicsPipeline *prepassed[BTBH_GPU_SCENE_PREPASS_KIND_COUNT][3]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+} BTBHGPUSceneWaterFlowPipelines;
+
 /* RFC 0022 (since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the lean file a lean frame's lit batches draw with
    (btbh_gpu_scene_lean_set), the lean pipelines' shadow set; since 0.36.0 (RFC 0032) its low two bits, and LAMPS on
    them the shadow set's _lamps twin (BTBH_GPU_SCENE_POST_LEAN_LAMPS). LEAN_OFF: not a lean frame. */
@@ -977,6 +994,8 @@ struct BTBHGPUSceneRuntime {
        moved by a render into a target (its own runtime), a frame without the upscaler or a refused present. */
     BTBHGPUSceneHeightFadePipelines *height_fade_pipelines;
     uint32_t height_fade_frame;
+    /* RFC 0035 (0.43.0): NULL until a batch that draws its water flow (a frame's or a prewarm's) made them. */
+    BTBHGPUSceneWaterFlowPipelines *water_flow_pipelines;
     /* RFC 0022 phase 2 (since 0.25.0): whether the runtime holds the device's baked surface detail
        (BTBHGPUDevice.lean_detail_texture and _sampler, counted in its lean_detail_users), which its first lean pipeline
        (a frame's or a prewarm's) takes, baking it if the device has none (btbh_gpu_scene_lean_detail_bake); false
@@ -4162,7 +4181,8 @@ static bool btbh_gpu_scene_batches_have_soft_particles(
 static bool btbh_gpu_scene_batch_soft_fade(
     const BTBHGPUSceneGeometryBatch *batch,
     bool radiance_cascades_active,
-    bool cascades_fast_unlit
+    bool cascades_fast_unlit,
+    bool flow
 );
 
 /* 0.27.1: the fast unlit shader's soft fade reads the scene's distance, so the distance pass runs on frames that draw a
@@ -4171,14 +4191,16 @@ static bool btbh_gpu_scene_batch_soft_fade(
    with IN_VOLUMES the volumes' too (which it takes depends on the frame's volumes, settled later; a batch either could
    draw counts). A runtime that found both missing runs no distance pass for the bit. Before the first look (a runtime's
    first such frame) every such batch counts: btbh_gpu_scene_soft_fade_recount counts again after it. RFC 0026 (0.28.0):
-   an FX card with the bit and x above 0 always counts (its FX files have the fade; a missing one fails the frame). */
+   an FX card with the bit and x above 0 always counts (its FX files have the fade; a missing one fails the frame).
+   RFC 0035 (0.43.0): lean_frame, the frame draws the lean tier (where a batch's water flow is ignored). */
 static bool btbh_gpu_scene_batches_have_soft_fade(
     const BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneGeometryBatch *batches,
     uint32_t batch_count,
     const uint8_t *scene_visibility,
     bool radiance_cascades_active,
-    bool cascades_fast_unlit
+    bool cascades_fast_unlit,
+    bool lean_frame
 ) {
     const bool soft_files = !(runtime->soft_fade_missing[0] && runtime->soft_fade_missing[1]);
     for (uint32_t index = 0u; index < batch_count; ++index) {
@@ -4194,7 +4216,8 @@ static bool btbh_gpu_scene_batches_have_soft_fade(
         if (soft_files &&
             (!runtime->soft_fade_missing[0] ||
              ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u && !runtime->soft_fade_missing[1])) &&
-            btbh_gpu_scene_batch_soft_fade(batch, radiance_cascades_active, cascades_fast_unlit)) {
+            btbh_gpu_scene_batch_soft_fade(batch, radiance_cascades_active, cascades_fast_unlit,
+                !lean_frame && btbh_gpu_water_flow_active(batch))) {
             return true;
         }
     }
@@ -4621,6 +4644,15 @@ static bool btbh_gpu_scene_ensure_fxaa_pipeline(
     return true;
 }
 
+/* RFC 0035 (0.43.0): whether a batch draws its water flow in a frame whose lean set (BTBHGPUSceneFrameSetup.lean_set,
+   or btbh_gpu_scene_batch_lean_set's) is lean_set: it has one (btbh_gpu_water_flow_active) and the frame isn't lean.
+   Such a batch draws with the _flow twin of the scene file the frame picks for it (production_model*_flow.frag, its own
+   pipelines: BTBHGPUSceneWaterFlowPipelines), never the fast unlit shader; every other batch, and every batch of a lean
+   frame (which ignores the flow: it draws as with water_flow NULL), with the files as in 0.42.0. */
+static bool btbh_gpu_scene_batch_flows(const BTBHGPUSceneGeometryBatch *batch, uint32_t lean_set) {
+    return lean_set == BTBH_GPU_SCENE_LEAN_OFF && btbh_gpu_water_flow_active(batch);
+}
+
 /* Whether a batch draws with the fast unlit shader (production_model_unlit.frag, btbh_gpu_scene_uses_fast_unlit_pipeline:
    a transparent unlit batch): without the radiance cascades, and under them with cascades_fast_unlit
    (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO under additive cascades: since 0.10.0 with the HBAO, since 0.11.0
@@ -4628,13 +4660,18 @@ static bool btbh_gpu_scene_ensure_fxaa_pipeline(
    light, no dark scene and no sun shadow; the cascades' scene shader does, so under the flag the transparent pass draws
    as without the cascades (Be The Bullet Hell v2's additive night overlays by its neon point lights came out up to 200
    levels brighter). Cascades without the flag keep the scene shader, as before; so does, under the flag, a batch with
-   BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK (since 0.12.0: v2's beams and glows keep the cascades' look). */
+   BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK (since 0.12.0: v2's beams and glows keep the cascades' look). RFC 0035
+   (0.43.0): and so does a batch that draws its water flow this frame (`flow`, btbh_gpu_scene_batch_flows): the fast
+   unlit shader has no _flow twin, so such a batch takes the _flow twin of the scene file the frame picks, which draws
+   it with its unlit mode (as a world-detail batch does). */
 static bool btbh_gpu_scene_batch_fast_unlit(
     const BTBHGPUSceneGeometryBatch *batch,
     bool radiance_cascades_active,
-    bool cascades_fast_unlit
+    bool cascades_fast_unlit,
+    bool flow
 ) {
-    return (!radiance_cascades_active ||
+    return !flow &&
+        (!radiance_cascades_active ||
             (cascades_fast_unlit &&
              (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK) == 0u)) &&
         btbh_gpu_scene_uses_fast_unlit_pipeline(batch);
@@ -4659,10 +4696,11 @@ static bool btbh_gpu_scene_batch_keeps_cascades_look(
 static bool btbh_gpu_scene_batch_soft_fade(
     const BTBHGPUSceneGeometryBatch *batch,
     bool radiance_cascades_active,
-    bool cascades_fast_unlit
+    bool cascades_fast_unlit,
+    bool flow
 ) {
     return (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u &&
-        btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit);
+        btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit, flow);
 }
 
 /* 0.27.1: a soft fade batch's slot in the soft fade's sets (NULL until they are made), by its vertex shader's kind and
@@ -4706,7 +4744,9 @@ static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *bat
 /* RFC 0016: a prepassed batch's opaque pipeline (BTBHGPUScenePrepassPipelines.opaque), in the set the batch's prepass
    pipeline made (btbh_gpu_scene_ensure_prepass_pipeline runs first). cover: it draws with the cover variant. RFC 0022:
    lean_set (a BTBHGPUSceneLeanSet), in a lean frame its lean twin (BTBHGPUSceneLeanPipelines.prepassed, NULL until the
-   lean sets were made; a prepassed batch is opaque and never fast unlit). */
+   lean sets were made; a prepassed batch is opaque and never fast unlit). RFC 0035 (0.43.0): flow, it draws its water
+   flow (btbh_gpu_scene_batch_flows): its _flow twin (BTBHGPUSceneWaterFlowPipelines.prepassed, NULL until the flow's
+   sets were made). */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
     uint32_t target_set,
@@ -4716,6 +4756,7 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     bool omni_shadows_active,
     const BTBHGPUSceneGeometryBatch *batch,
     bool cover,
+    bool flow,
     uint32_t lean_set
 ) {
     const uint32_t color_target_variant =
@@ -4729,6 +4770,13 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
             [color_target_variant][(uint32_t)batch->cull_mode];
     }
     const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+    if (flow) {
+        if (runtime->water_flow_pipelines == NULL) {
+            return NULL;
+        }
+        return &runtime->water_flow_pipelines->prepassed[btbh_gpu_scene_prepass_kind(batch)][shadow_set]
+            [color_target_variant][(uint32_t)batch->cull_mode];
+    }
     return &runtime->prepass_pipelines->opaque[cover ? 1u : 0u][btbh_gpu_scene_prepass_kind(batch)][shadow_set]
         [color_target_variant][(uint32_t)batch->cull_mode];
 }
@@ -4783,6 +4831,8 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     BTBHGPUSceneStencilVariant stencil_variant,
     bool cover,
     bool volumes,
+    /* RFC 0035 (0.43.0): the batch draws its water flow (btbh_gpu_scene_batch_flows): its _flow twin's pipeline. */
+    bool flow,
     /* RFC 0022: a BTBHGPUSceneLeanSet; in a lean frame a lit batch's pipeline is its lean set's (cover ignored). */
     uint32_t lean_set
 ) {
@@ -4795,7 +4845,8 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     const uint32_t fast_unlit = btbh_gpu_scene_batch_fast_unlit(
         batch,
         radiance_cascades_active,
-        cascades_fast_unlit
+        cascades_fast_unlit,
+        flow
     ) ? 1u : 0u;
     const uint32_t color_target_variant =
         btbh_gpu_scene_color_target_variant(target_set, temporal, radiance_cascades_active);
@@ -4832,6 +4883,18 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
         return &sets->sets[kind][btbh_gpu_scene_lean_shadow_set(lean_set)]
             [color_target_variant][blend][depth][transparent]
             [cull][stencil][0];
+    }
+    if (flow) {
+        /* RFC 0035 (0.43.0): the _flow twins' pipelines; NULL until the first batch that draws one made their sets
+           (btbh_gpu_scene_ensure_model_pipeline). */
+        if (runtime->water_flow_pipelines == NULL) {
+            return NULL;
+        }
+        const uint32_t kind = animated ? 1u : (btbh_gpu_height_lift_active(batch) ? 2u : 0u);
+        const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+        return &runtime->water_flow_pipelines->sets[kind][shadow_set]
+            [color_target_variant][blend][depth][transparent]
+            [cull][stencil][fast_unlit];
     }
     if (cover) {
         /* RFC 0020: the cover variants' pipelines; NULL until the first batch that draws one made their sets
@@ -5077,6 +5140,39 @@ static bool btbh_gpu_scene_check_height_fade_shader(const char *path, BTBHGPUSce
         btbh_gpu_scene_file_error(report, "A faded batch's fragment shader", new_in_0360
             ? "is missing (build the shaders from 0.36.0 or later)"
             : "is missing (build the shaders from 0.31.0 or later)", path);
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0035 (0.43.0): the _flow twin a batch that draws its water flow takes, beside the host's fragment shader: the
+   sibling, with _flow before .frag, of the plain lit file the frame picks (by the shadow set and the cascades, as
+   btbh_gpu_scene_variant_fragment_shader_path picks it; a flowing batch has no cover and no fade, and a lean frame
+   ignores the flow), and its file check: the twins are new in 0.43.0, so a missing one fails the present or prewarm
+   naming it, rather than draw the batch without its flow. Read when its pipeline is made (once per pipeline). False
+   with the report set when the path is too long or the file isn't there. */
+static bool btbh_gpu_scene_water_flow_fragment_shader_path(
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool shadows_active,
+    bool omni_shadows_active,
+    bool radiance_cascades_active,
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY],
+    BTBHGPUSceneReport *report
+) {
+    char filename[128];
+    (void)snprintf(filename, sizeof(filename), "production_model%s%s_flow.frag.%s",
+        radiance_cascades_active ? "_rc" : "",
+        !shadows_active ? "_unshadowed" : (omni_shadows_active ? "" : "_2d_shadows"),
+        project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "A flowing batch's fragment shader path is too long");
+        return false;
+    }
+    SDL_PathInfo info;
+    if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0u) {
+        btbh_gpu_scene_file_error(report, "A flowing batch's fragment shader (a water_flow's _flow twin)",
+            "is missing (build the shaders from 0.43.0 or later)", path);
         return false;
     }
     return true;
@@ -5658,13 +5754,16 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         );
         return false;
     }
+    /* RFC 0035 (0.43.0): outside a lean frame a batch with a water flow draws with its _flow twin (a lean frame ignores
+       the flow). */
+    const bool flow = btbh_gpu_scene_batch_flows(batch, lean_set);
     /* RFC 0022: in a lean frame a batch the lit scene shaders would draw draws with its lean file (not a lit particle,
        an IN_VOLUMES variant or a fast unlit batch). */
     const bool lean =
         lean_set != BTBH_GPU_SCENE_LEAN_OFF &&
         !volumes &&
         !(!animated && btbh_gpu_particle_lit(batch)) &&
-        !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit);
+        !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit, flow);
     const uint32_t batch_lean_set = lean ? lean_set : (uint32_t)BTBH_GPU_SCENE_LEAN_OFF;
     SDL_GPUGraphicsPipeline **slot = height_fade != BTBH_GPU_SCENE_FADE_NONE
         ? btbh_gpu_scene_height_fade_slot(
@@ -5689,6 +5788,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             omni_shadows_active,
             batch,
             cover,
+            flow,
             batch_lean_set
         )
         : btbh_gpu_scene_pipeline_slot(
@@ -5704,6 +5804,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             stencil_variant,
             cover,
             volumes,
+            flow,
             batch_lean_set
         );
     if (slot != NULL && *slot != NULL) {
@@ -5760,6 +5861,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                 omni_shadows_active,
                 batch,
                 cover,
+                flow,
                 batch_lean_set
             )
             : btbh_gpu_scene_pipeline_slot(
@@ -5775,6 +5877,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                 stencil_variant,
                 cover,
                 volumes,
+                flow,
                 batch_lean_set
             );
     }
@@ -5803,6 +5906,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             stencil_variant,
             cover,
             volumes,
+            flow,
             batch_lean_set
         );
     }
@@ -5854,6 +5958,44 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         );
     }
     const bool lifted = !animated && btbh_gpu_height_lift_active(batch);
+    if (slot == NULL && flow) {
+        /* RFC 0035 (0.43.0): the first batch that draws a _flow twin makes their sets. */
+        window->scene_runtime->water_flow_pipelines =
+            (BTBHGPUSceneWaterFlowPipelines *)calloc(1u, sizeof(BTBHGPUSceneWaterFlowPipelines));
+        if (window->scene_runtime->water_flow_pipelines == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the water flow's pipelines");
+            return false;
+        }
+        slot = prepassed
+            ? btbh_gpu_scene_prepassed_pipeline_slot(
+                window->scene_runtime,
+                target_set,
+                temporal,
+                radiance_cascades_active,
+                shadows_active,
+                omni_shadows_active,
+                batch,
+                cover,
+                flow,
+                batch_lean_set
+            )
+            : btbh_gpu_scene_pipeline_slot(
+                window->scene_runtime,
+                target_set,
+                temporal,
+                radiance_cascades_active,
+                cascades_fast_unlit,
+                shadows_active,
+                omni_shadows_active,
+                animated,
+                batch,
+                stencil_variant,
+                cover,
+                volumes,
+                flow,
+                batch_lean_set
+            );
+    }
     if (slot == NULL && cover) {
         /* RFC 0020: the first batch that draws a cover variant makes their sets. */
         window->scene_runtime->cover_pipelines =
@@ -5879,6 +6021,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             stencil_variant,
             cover,
             volumes,
+            flow,
             batch_lean_set
         );
     }
@@ -5907,13 +6050,15 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             stencil_variant,
             cover,
             volumes,
+            flow,
             batch_lean_set
         );
     }
     const bool fast_unlit = btbh_gpu_scene_batch_fast_unlit(
         batch,
         radiance_cascades_active,
-        cascades_fast_unlit
+        cascades_fast_unlit,
+        flow
     );
     char variant_fragment_shader_path[
         BTBH_GPU_SCENE_PATH_CAPACITY
@@ -5953,6 +6098,19 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             variant_fragment_shader_path,
             report
         ) || !btbh_gpu_scene_check_height_fade_shader(variant_fragment_shader_path, report))) {
+        return false;
+    }
+    /* RFC 0035 (0.43.0): a batch that draws its water flow takes that file's _flow twin instead (it must be there). */
+    if (flow &&
+        !btbh_gpu_scene_water_flow_fragment_shader_path(
+            fragment_shader_path,
+            project_format,
+            shadows_active,
+            omni_shadows_active,
+            radiance_cascades_active,
+            variant_fragment_shader_path,
+            report
+        )) {
         return false;
     }
     const char *selected_fragment_shader_path =
@@ -8180,8 +8338,10 @@ const char *btbh_gpu_scene_before_volumes_problem(const BTBHGPUSceneGeometryBatc
 
 /* RFC 0008: each batch's world detail, and RFC 0009: its world-detail table, and no array texture in a 2D slot.
    RFC 0012: its height lift, and no heightfield in any other slot. RFC 0013: what a lit particle and a batch with the
-   UV rect may be; and (0.11.0) one with the light factor; and (phase 2, 0.14.0) one with the particle shadow. Batches
-   often share a detail, a table or a lift, so a run of batches pointing at the same one checks it once.
+   UV rect may be; and (0.11.0) one with the light factor; and (phase 2, 0.14.0) one with the particle shadow. RFC 0035
+   (0.43.0): its water flow and what a batch with one may be, but in a lean frame (lean_frame,
+   btbh_gpu_scene_call_lean_frame), which ignores the flow and so refuses nothing for it. Batches often share a
+   detail, a table, a lift or a flow, so a run of batches pointing at the same one checks it once.
    directional_shadow_visibility: the _with_visibility calls' array, or NULL. views (RFC 0014, view_count of them; NULL
    with 0): a lifted batch's byte in a view's shadow_visibility, which picks the casters of that view's sun map, follows
    the rule directional_shadow_visibility's does. False with the report naming the batch and the fault. */
@@ -8192,6 +8352,7 @@ static bool btbh_gpu_scene_validate_world_details(
     const BTBHGPUSceneView *views,
     uint32_t view_count,
     uint32_t batch_count,
+    bool lean_frame,
     BTBHGPUSceneReport *report
 ) {
     static const char array_in_2d_slot[] =
@@ -8201,6 +8362,7 @@ static bool btbh_gpu_scene_validate_world_details(
     const BTBHGPUSceneWorldDetail *checked = NULL;
     const BTBHGPUSceneWorldDetailTable *checked_table = NULL;
     const BTBHGPUSceneHeightLift *checked_lift = NULL;
+    const BTBHGPUSceneWaterFlow *checked_flow = NULL;
     for (uint32_t index = 0u; index < batch_count; ++index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[index];
         const char *const slot_names[4] = { "albedo_texture", "normal_texture", "orm_texture", "emission_texture" };
@@ -8368,6 +8530,30 @@ static bool btbh_gpu_scene_validate_world_details(
                 "the batch has a world_detail with a texture too; set one or the other");
             return false;
         }
+        /* RFC 0035 (0.43.0): the water flow itself and its map (once per run of batches sharing it), then what a batch
+           with one may be; none of it in a lean frame. */
+        const BTBHGPUSceneWaterFlow *flow = lean_frame ? NULL : batch->water_flow;
+        if (flow != NULL) {
+            if (flow != checked_flow) {
+                const char *problem = btbh_gpu_water_flow_problem(flow);
+                if (problem == NULL && !btbh_gpu_scene_texture_usable(window, flow->flow)) {
+                    problem = "flow belongs to another window or was destroyed";
+                }
+                if (problem == NULL) {
+                    problem = btbh_gpu_water_flow_texture_problem(flow->flow);
+                }
+                if (problem != NULL) {
+                    btbh_gpu_scene_refuse_batch(report, index, "water_flow", problem);
+                    return false;
+                }
+                checked_flow = flow;
+            }
+            const char *problem = btbh_gpu_water_flow_batch_problem(batch);
+            if (problem != NULL) {
+                btbh_gpu_scene_refuse_batch(report, index, "water_flow", problem);
+                return false;
+            }
+        }
         /* RFC 0012: the lift itself (once per run of batches sharing it), then what a lifted batch may be. */
         const BTBHGPUSceneHeightLift *lift = batch->height_lift;
         if (lift == NULL) {
@@ -8460,6 +8646,7 @@ bool btbh_gpu_scene_batch_continues_run(
         BTBH_GPU_SCENE_RUN_SAME(world_detail) &&
         BTBH_GPU_SCENE_RUN_SAME(world_detail_table) &&
         BTBH_GPU_SCENE_RUN_SAME(height_lift) &&
+        BTBH_GPU_SCENE_RUN_SAME(water_flow) &&
         BTBH_GPU_SCENE_RUN_SAME(dug_by) &&
         BTBH_GPU_SCENE_RUN_SAME(albedo_red) &&
         BTBH_GPU_SCENE_RUN_SAME(albedo_green) &&
@@ -8711,6 +8898,8 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_extension_fields[] = 
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, world_detail_tiles),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, world_detail_controls),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, world_detail_mode),
+    /* (RFC 0035, 0.43.0.) */
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUSceneBatchExtensionUniforms, water_flow_phases),
 };
 
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_shadow_fields[] = {
@@ -10971,10 +11160,13 @@ static SDL_GPUTextureSamplerBinding btbh_gpu_scene_dig_sampler(
 }
 
 /* RFC 0008: a batch's three world-detail textures (albedo, normal, ORM), or the fallbacks where it lacks one (its
-   uniforms then say so, and they are never sampled). */
+   uniforms then say so, and they are never sampled). RFC 0035 (0.43.0): flow, a batch that draws its water flow (it has
+   no world-detail texture: the present refuses both) has its flow map in the albedo's slot, through the renderer's
+   clamped, linear sampler (its _flow twin reads the first mip). */
 static void btbh_gpu_scene_world_detail_samplers(
     const BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneGeometryBatch *batch,
+    bool flow,
     SDL_GPUTextureSamplerBinding samplers[3]
 ) {
     const BTBHGPUSceneWorldDetail *detail =
@@ -10988,6 +11180,10 @@ static void btbh_gpu_scene_world_detail_samplers(
         SDL_zero(samplers[index]);
         samplers[index].texture = textures[index]->texture;
         samplers[index].sampler = textures[index]->sampler;
+    }
+    if (flow) {
+        samplers[0].texture = batch->water_flow->flow->texture;
+        samplers[0].sampler = runtime->scene_color_sampler;
     }
 }
 
@@ -13039,7 +13235,8 @@ static void btbh_gpu_scene_soft_fade_recount(
             batch_count,
             scene_visibility,
             setup->radiance_cascades_active,
-            setup->cascades_fast_unlit
+            setup->cascades_fast_unlit,
+            setup->lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF
         );
     }
 }
@@ -14293,6 +14490,18 @@ static bool btbh_gpu_scene_lean_tier(bool flag, bool cascades) {
     return lean;
 }
 
+/* RFC 0035 (0.43.0): whether a present's, render's or prewarm's frame draws the lean tier (btbh_gpu_scene_lean_tier,
+   with its line), decided once for the call before its checks: the water flow's checks (a lean frame ignores the flow
+   and checks none of it) and the frame's setup and pipelines (btbh_gpu_scene_prepare_frame) take this one answer, so
+   that BTBH_GPU_SCENE_LEAN changed by another thread during the call can't let an unchecked flow draw. */
+static bool btbh_gpu_scene_call_lean_frame(const BTBHGPUScenePost *post) {
+    return post != NULL &&
+        btbh_gpu_scene_lean_tier(
+            (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u,
+            post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF
+        );
+}
+
 /* RFC 0031 phase 1 (since 0.34.0): a lean call (`call`, its name) of a window whose device was made with
    BTBH_GPU_DEVICE_LEAN_DETAIL_EXPLICIT and holds no baked surface detail yet: refused as the call's first step, before
    anything is read, made, acquired, begun or counted (the lazy creation log's scope, the HDR's frame start, the
@@ -14775,6 +14984,8 @@ static bool btbh_gpu_scene_prepare_frame(
     /* (RFC 0033 phase 1a: what the frame lights of what the lean files' _lamps twins draw, a BTBHGPUSceneLampsLit:
        btbh_gpu_scene_lean_lamps_lit.) */
     uint8_t lamps_lit,
+    /* (RFC 0035: whether the frame draws the lean tier, the call's btbh_gpu_scene_call_lean_frame.) */
+    bool lean_frame,
     BTBHGPUSceneFrameSetup *setup,
     BTBHGPUSceneReport *report
 ) {
@@ -15108,7 +15319,8 @@ static bool btbh_gpu_scene_prepare_frame(
         radiance_cascades_active &&
         post->radiance_cascades.additive != 0u &&
         (post->flags & BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO) != 0u;
-    /* 0.27.1: a batch that fades on the fast unlit shader (the distance pass then runs). */
+    /* 0.27.1: a batch that fades on the fast unlit shader (the distance pass then runs). (RFC 0035: whether the frame
+       draws the lean tier, which sets lean_set below, decides whether a batch's water flow counts.) */
     setup->soft_fade_active =
         batch_count > 0u &&
         batches != NULL &&
@@ -15118,7 +15330,8 @@ static bool btbh_gpu_scene_prepare_frame(
             batch_count,
             scene_visibility,
             radiance_cascades_active,
-            setup->cascades_fast_unlit
+            setup->cascades_fast_unlit,
+            lean_frame
         );
     setup->ssr_surface_reflectivity =
         ssr_active &&
@@ -15194,15 +15407,12 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->prewarm_height_fade_both_variants = false;
     /* 0.23.0: the sun's filter, after BTBH_GPU_SCENE_SHADOW_PCF. */
     setup->shadow_filter = btbh_gpu_scene_shadow_filter(lighting->directional_shadow_filter, shadow_enabled[0] != 0u);
-    /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN, and its file by the frame's shadows, the spot occluder's
-       share (`spot_share`: in any lighting the frame's views draw with) and the opaque pass's colour targets
-       (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary outputs and FSR 3). A lean frame draws no
-       REFRACT batch, so it makes no refraction copy. */
+    /* RFC 0022: the lean tier, after BTBH_GPU_SCENE_LEAN (the call's `lean_frame`, RFC 0035: decided once), and its
+       file by the frame's shadows, the spot occluder's share (`spot_share`: in any lighting the frame's views draw
+       with) and the opaque pass's colour targets (btbh_gpu_scene_create_model_pipeline's: one without the auxiliary
+       outputs and FSR 3). A lean frame draws no REFRACT batch, so it makes no refraction copy. */
     setup->lean_set = (uint8_t)BTBH_GPU_SCENE_LEAN_OFF;
-    if (btbh_gpu_scene_lean_tier(
-            (post->flags & BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) != 0u,
-            post->radiance_cascades.tier != BTBH_GPU_SCENE_RC_OFF
-        )) {
+    if (lean_frame) {
         char targets[64];
         (void)snprintf(
             targets,
@@ -15801,7 +16011,8 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                 in_volumes_bit &&
                 setup->volumes_active &&
                 ((!animated && btbh_gpu_particle_lit(batch)) ||
-                 btbh_gpu_scene_batch_fast_unlit(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit) ||
+                 btbh_gpu_scene_batch_fast_unlit(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit,
+                     btbh_gpu_scene_batch_flows(batch, setup->lean_set)) ||
                  btbh_gpu_fx_card(batch));
             for (uint32_t variant = 0u; variant < 3u; ++variant) {
                 const bool cover = variant == 1u;
@@ -15837,7 +16048,8 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                    soft fade's pipeline alone (plain or with the volumes): only the transparent pass draws it. Where
                    that file is missing, the pipelines it has without the bit, below. */
                 if (!cover &&
-                    btbh_gpu_scene_batch_soft_fade(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit)) {
+                    btbh_gpu_scene_batch_soft_fade(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit,
+                        btbh_gpu_scene_batch_flows(batch, setup->lean_set))) {
                     bool soft_made = false;
                     if (!btbh_gpu_scene_ensure_soft_fade_pipeline(
                             window,
@@ -19881,8 +20093,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
         );
         return report->result;
     }
+    /* RFC 0035 (0.43.0): the lean tier decided once, for the flow's checks and the frame alike. */
+    const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
     if (!btbh_gpu_scene_validate_world_details(window, batches, directional_shadow_visibility, views, view_count,
-            batch_count, report) ||
+            batch_count, lean_frame, report) ||
         !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
@@ -19954,6 +20168,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             false,
             btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             btbh_gpu_scene_lean_lamps_lit(lighting, views, view_count),
+            lean_frame,
             &setup,
             report
         );
@@ -22479,6 +22694,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     pass,
                     batch->stencil_reference
                 );
+                /* RFC 0035 (0.43.0): the batch draws its water flow (outside a lean frame), from its _flow twin. */
+                const bool batch_flow = btbh_gpu_scene_batch_flows(batch, setup.lean_set);
                 /* RFC 0019: an IN_VOLUMES batch the lit particle or the fast unlit shader draws, on a frame whose views
                    draw volumes, takes their _volumes variant. */
                 const bool batch_volume_variant =
@@ -22486,7 +22703,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     transparent_phase &&
                     (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u &&
                     ((!animated && btbh_gpu_particle_lit(batch)) ||
-                     btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit) ||
+                     btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit,
+                         batch_flow) ||
                      btbh_gpu_fx_card(batch));
                 /* RFC 0026 (0.28.0): an FX card draws (in the transparent pass only) with its FX pipeline (plain or with
                    the volumes, the lean files' with the frame's lean cut), which this frame's pipelines made. */
@@ -22497,7 +22715,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                    its file is there; without it, the batch draws as without the bit. */
                 SDL_GPUGraphicsPipeline **soft_fade_slot =
                     transparent_phase &&
-                    btbh_gpu_scene_batch_soft_fade(batch, radiance_cascades_active, cascades_fast_unlit)
+                    btbh_gpu_scene_batch_soft_fade(batch, radiance_cascades_active, cascades_fast_unlit, batch_flow)
                         ? btbh_gpu_scene_soft_fade_slot(window->scene_runtime, temporal_active, animated, batch,
                             stencil_variant, batch_volume_variant)
                         : NULL;
@@ -22553,6 +22771,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         omni_shadows_active,
                         batch,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
+                        batch_flow,
                         drawn_lean_set
                     )
                     : *btbh_gpu_scene_pipeline_slot(
@@ -22568,6 +22787,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         stencil_variant,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         batch_volume_variant,
+                        batch_flow,
                         drawn_lean_set
                     );
                 if (run_check) {
@@ -22772,7 +22992,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     const bool batch_fast_unlit = btbh_gpu_scene_batch_fast_unlit(
                         batch,
                         radiance_cascades_active,
-                        cascades_fast_unlit
+                        cascades_fast_unlit,
+                        batch_flow
                     ) || batch_fx;
                     /* RFC 0022: a lean frame's lit batch binds the lean files' list: the first five, the lean set's
                        shadow map through the comparison sampler (the sun's, a test's zero map in its place as above, or
@@ -22846,6 +23067,20 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         batch,
                         extension_uniforms.world_detail_mode[2]
                     );
+                    /* RFC 0035 (0.43.0): a batch that draws its water flow (its _flow twin) has it in the world
+                       detail's tiles and controls (0 for it: it has no world-detail texture and no table), mode x's
+                       bit and water_flow_phases, which only the _flow twins' block has (every other draw pushes the
+                       block as 0.42.0 did, without them). */
+                    SDL_zeroa(extension_uniforms.water_flow_phases);
+                    if (batch_flow) {
+                        btbh_gpu_water_flow_pack(
+                            batch,
+                            extension_uniforms.world_detail_tiles,
+                            extension_uniforms.world_detail_controls,
+                            extension_uniforms.world_detail_mode,
+                            extension_uniforms.water_flow_phases
+                        );
+                    }
                     if (extension_uniforms.world_detail_mode[2] != 0u && !cover_pushed) {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
@@ -22860,7 +23095,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         }
                     }
                     if (!batch_fast_unlit && !batch_lean) {
-                        btbh_gpu_scene_world_detail_samplers(runtime, batch, &samplers[bound_sampler_count]);
+                        btbh_gpu_scene_world_detail_samplers(runtime, batch, batch_flow,
+                            &samplers[bound_sampler_count]);
                         bound_sampler_count += 3u;
                         const BTBHGPUTexture *maps = btbh_gpu_world_detail_table_active(batch)
                             ? batch->world_detail_table->map_layers
@@ -22960,6 +23196,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         btbh_gpu_scene_bind_fx_card(run_verify, command, runtime, batch, &extension_uniforms.dig_mask,
                             &samplers[1]);
                     } else {
+                        /* (RFC 0035: the block ends before water_flow_phases, as 0.42.0's did, but in a _flow twin.) */
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
                             command,
@@ -22967,7 +23204,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             &extension_uniforms,
                             batch_fast_unlit
                                 ? (uint32_t)sizeof(extension_uniforms.dig_mask)
-                                : (uint32_t)sizeof(extension_uniforms),
+                                : (batch_flow
+                                    ? (uint32_t)sizeof(extension_uniforms)
+                                    : (uint32_t)offsetof(BTBHGPUSceneBatchExtensionUniforms, water_flow_phases)),
                             &btbh_gpu_scene_run_extension_layout
                         );
                     }
@@ -24637,7 +24876,9 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
         );
         return report->result;
     }
-    if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count, report) ||
+    /* RFC 0035 (0.43.0): the lean tier decided once, for the flow's checks and the frame alike. */
+    const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
+    if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count, lean_frame, report) ||
         !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
@@ -24666,6 +24907,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
             true,
             btbh_gpu_scene_lean_spot_share(lighting, views, view_count),
             btbh_gpu_scene_lean_lamps_lit(lighting, views, view_count),
+            lean_frame,
             &setup,
             report
         )) {
@@ -27879,11 +28121,26 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(BTBHGPUSceneHeightFadePipelines) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        if (window->scene_runtime->water_flow_pipelines != NULL) {
+            /* RFC 0035: the _flow twins' and their prepassed twins'. */
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->water_flow_pipelines->sets[0][0][0][0][0][0][0][0][0],
+                sizeof(window->scene_runtime->water_flow_pipelines->sets) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->water_flow_pipelines->prepassed[0][0][0][0],
+                sizeof(window->scene_runtime->water_flow_pipelines->prepassed) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
     }
     free(window->scene_runtime->prepass_pipelines);
     window->scene_runtime->prepass_pipelines = NULL;
     free(window->scene_runtime->height_fade_pipelines);
     window->scene_runtime->height_fade_pipelines = NULL;
+    free(window->scene_runtime->water_flow_pipelines);
+    window->scene_runtime->water_flow_pipelines = NULL;
     for (uint32_t block = 0u; block < 2u; ++block) {
         free(window->scene_runtime->lean_pipelines[block]);
         window->scene_runtime->lean_pipelines[block] = NULL;
