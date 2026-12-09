@@ -1743,6 +1743,15 @@ void btbh_gpu_bone_palette_cache_store(
     const BTBHGPUBonePaletteKey *key,
     const float *matrices
 );
+/* The store of btbh_gpu_window_animation_pose_kept_palette (since the 0.42.0 review): keeps a copy as
+   btbh_gpu_bone_palette_cache_store does, but only in a spare block of its size or in matrices the budget has left. It
+   frees no spare, evicts no palette and never marks the use full (it keeps nothing in a use a scene marked full), so a
+   read can't push out a palette the next scene would copy or stop that scene's stores. True when it kept the copy. */
+bool btbh_gpu_bone_palette_cache_store_if_room(
+    BTBHGPUBonePaletteCache *cache,
+    const BTBHGPUBonePaletteKey *key,
+    const float *matrices
+);
 /* The palettes kept and their matrices, the matrices every block holds (the palettes' and the spare blocks': never
    more than BTBH_GPU_BONE_PALETTE_BUDGET), and every byte the cache holds (its slots, spare list and blocks). */
 void btbh_gpu_bone_palette_cache_read(
