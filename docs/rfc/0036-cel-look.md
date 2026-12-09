@@ -1,7 +1,8 @@
 # RFC 0036: The cel look, an opt-in toon shading tier
 
-- **Status:** Draft, 2026-12-09. A design sketch: nothing is built, and nothing is decided until v2 and the owner answer
-  "Questions". Every cost here is an estimate (see "Cost"); none is measured on this design.
+- **Status:** Accepted, 2026-12-09; not built. v2 answered its twelve questions, and its coordinator decided the
+  owner's five for the owner, who leaves technical calls to it ("Decisions"). Phase 1 is planned for 0.44.0, the ink
+  for 0.45.0. Every cost here is an estimate (see "Cost"); none is measured on this design.
 - **Requested by:** Be The Bullet Hell v2 (its coordinator, 2026-12-09), for a cel-shaded look the game can switch on
   per frame
 - **Affects:**
@@ -43,10 +44,12 @@
   scene, so it needs no history of its own. It reads the scene distance (the soft particles' R32F pass), not the
   normal target, and draws no ink on planes at any angle (tile seams included).
 - **Cost (estimates), everything on:** +0.08-0.23 ms at 1080p on this desktop's 3070 Ti (0.12-0.45 on a card with
-  half its bandwidth), +0.2-0.6 ms on the Steam Machine (the owner's 4K from 1080p), and on the phone 0 for phase 1
-  (the lean files ignore the shading items) and +0.8-1.5 ms for the ink (1.0-1.9 with the kaiju group).
-- **Phases:** nothing in 0.43.0 (or at most the grading, phase 1a); **0.44.0** the shading and grading (3-5 days);
-  **0.45.0** the ink and the kaiju group (5-8 days); the lean phone version later (3-5 days and phone rounds).
+  half its bandwidth), +0.1-0.3 ms on the Steam Machine (the owner's 1920 x 1080 from a 0.67 render), and on the
+  phone 0 for phase 1 (the lean files ignore the shading items); the ink would cost the phone +0.8-1.5 ms (1.0-1.9
+  with the kaiju group), and isn't built for it (decision 9).
+- **Phases:** nothing in 0.43.0; **0.44.0** the shading and grading (3-5 days); **0.45.0** the ink and the kaiju
+  group (5-8 days); the lean phone version only when the owner asks for it after a desktop play-test (3-5 days and
+  phone rounds).
 - **Conflicts:** the height fade's dither (handled by a one-pixel rule, look test needed), non-additive cascades,
   the lean lamp twins' early sun, band aliasing without derivatives, the HDR knee, the phone's register budget.
 
@@ -380,8 +383,8 @@ and the transparent and refraction draws.
   alpha-cut foliage's noise mostly is, so they draw no ink. A real feature one pixel wide (a far pole) loses its ink,
   which it would alias anyway.
 - **Thickness:** in output pixels, `r = ink_thickness * render_width / output_width` render pixels. Below one render
-  pixel the ink is one pixel at the coverage's opacity (v2's Machine at 0.5: 1.5 px is 0.75 px, at 75 %), which FSR 3
-  spreads into about 1.5 output pixels.
+  pixel the ink is one pixel at the coverage's opacity (at a 0.5 render, 1.5 px is 0.75 px, at 75 %), which FSR 3
+  spreads into about 1.5 output pixels. On the owner's Machine (0.67, decision 6) 1.5 px is 1.0 render pixel.
 - **Fade:** opacity times `1 - smoothstep(ink_fade_start, ink_fade_end, distance)`, which also keeps far clutter quiet.
 - **Taps:** the centre and two along each side of each axis, at r and 2r: 9 R32F loads, mostly from cache.
 - **Blend:** `lerp(scene, ink_color / exposure, opacity)` (source alpha over, RGB only; the scene's alpha is kept, as
@@ -424,7 +427,7 @@ At output size the ink would have only render-size, jittered depth to read, so i
 each frame; the fixes are an unjittered depth pass or an ink history of its own. It is four times the pixels at 4K
 from 1080p, it draws over FX, particles, water and glass, and bloom and fog never see it. Folding it into the HDR
 composite, which reads colour and depth already, costs no pass but draws after the transparents, so ink would cross
-particles in front of an edge: kept only as a phone option (question 9).
+particles in front of an edge: kept only as a phone option (question 9; decision 9 builds no phone ink).
 
 ## Interactions
 
@@ -477,24 +480,28 @@ The ALU (about 100 a pixel) is under 0.01 ms.
 (no Disney terms, no GGX, no L2 SH with flat ambient): **0 to +3 %** of the main pass. Off: a scalar test a fragment,
 about 0.
 
-### The Steam Machine (the owner's settings: 4K from 1080p, FSR 3)
+### The Steam Machine (the owner's settings: 1920 x 1080 from a 0.67 render, 1286 x 724, FSR 3)
 
-No GPU figure for it is in v2's docs, and nothing is timed there per pass. The factor assumed here is **2-2.5 times
-the 3070 Ti's milliseconds**, from Valve's announced GPU (a semi-custom RDNA 3, 28 CUs at up to 2.45 GHz, 8 GB GDDR6;
-not in either repo, unverified here) and RFC 0017's "the PC's milliseconds times the bandwidth ratio".
+The owner's save on the Machine (decision 6): `gfx_base high`, 1920 x 1080 borderless, `gfx_scale 0.67`, FSR 3 as
+upscaler and AA, HBAO High, the cascades High, full reflections, High shadows, a 144 fps cap, no vsync
+(`beat-the-bullet-hell.md`'s 0.5 is out of date). No GPU figure for it is in v2's docs, and nothing is timed there
+per pass. The factor assumed here is **2-2.5 times the 3070 Ti's milliseconds**, from Valve's announced GPU (a
+semi-custom RDNA 3, 28 CUs at up to 2.45 GHz, 8 GB GDDR6; not in either repo, unverified on either side) and RFC
+0017's "the PC's milliseconds times the bandwidth ratio". v2 times the 0.44.0 candidate on the Machine with its GPU
+cost log at these settings and sends the per-pass numbers (decision 13).
 
-| Item | 3070 Ti, 1080p render (ms) | The Machine (ms) |
+The render is 0.45 times 1080p's pixels; the pixel costs below are the 1080p ones scaled by that, the fixed costs of a
+pass kept.
+
+| Item | 3070 Ti, 1286 x 724 render (ms) | The Machine (ms) |
 | --- | ---: | ---: |
-| Phase 1 shading (0 to 3 % of 1.85-1.92) | 0 to 0.06 | 0 to 0.15 |
+| Phase 1 shading (0 to 3 % of the main pass, about 0.45 of 1.85-1.92) | 0 to 0.03 | 0 to 0.07 |
 | Grading, AO steps | under 0.01 | under 0.02 |
-| The ink | 0.04-0.1 | 0.1-0.25 |
-| The distance pass (where v2's lit smoke doesn't run it already) | 0.025-0.03 | 0.05-0.08 |
-| The kaiju group | 0.01-0.03 | 0.02-0.08 |
-| **All, ink on** | **0.08-0.23** | **0.2-0.6** |
-| The ink at 4K output instead (rejected) | 0.16-0.4 | 0.4-1.0 |
-
-At 0.67 (the "High 67 %" in `graphics.rs:733-735`, which disagrees with the owner's 0.5 in
-`beat-the-bullet-hell.md:519-520`; question 6) the pixel costs grow 1.8 times.
+| The ink | 0.02-0.05 | 0.05-0.12 |
+| The distance pass (where v2's lit smoke doesn't run it already) | 0.015-0.02 | 0.03-0.05 |
+| The kaiju group | 0.005-0.015 | 0.01-0.04 |
+| **All, ink on** | **0.04-0.12** | **0.1-0.3** |
+| The ink at 1080p output instead (rejected) | 0.04-0.1 | 0.1-0.25 |
 
 ### A 1080p desktop (v2's High at 1080p: native, SMAA, CAS, HBAO, SSR; 3.57 ms a frame on the 3070 Ti)
 
@@ -545,7 +552,7 @@ The phone's deciding number is the register count of the lean files with the ban
 
 ## Phases and versions
 
-1. **Phase 1a, the grading (could ride 0.43.0; recommended for 0.44.0).** The struct, the setter (only CEL_GRADE and
+1. **Phase 1a, the grading (0.44.0, decision 17).** The struct, the setter (only CEL_GRADE and
    CEL_AO_STEPS accepted), the post tail's float4, the HDR knee, the two resolves. It touches no scene file, so it
    doesn't collide with 0.43.0's water flow. **About 1-1.5 days.** Landing it beside the flow would give v2 a look test
    early, but would split the struct's first release from its main use; the recommendation is to keep 0.43.0 to the
@@ -555,7 +562,7 @@ The phone's deciding number is the register count of the lean files with the ban
 3. **Phase 2, the ink (0.45.0).** The pass, the new file, 2 pipelines, prewarm bit 3, the distance pass forced, the
    one-pixel rule, the stability test. **About 4-6 days.** **Phase 2b, the kaiju group:** the stencil draws, 4
    pipelines. **About 1-2 days.**
-4. **Phase 3, the lean phone version (0.46.0 or when the phone asks).** Bands, specular, rim and ambient in the 16
+4. **Phase 3, the lean phone version (only when the owner asks for it after a desktop play-test, decision 9).** Bands, specular, rim and ambient in the 16
    lean files under the uniform branch, with Qualcomm's compiler's register count checked on every file (RFC 0033's
    tool); lean cel twins where a file would cross 20 registers; the lamp twins' early sun reordered. **About 3-5
    days and phone rounds.**
@@ -609,4 +616,34 @@ Each has a default; phase 1 would be built with it.
 
 ## Decisions
 
-None yet.
+Recorded 2026-12-09. Decisions 1 to 12 are v2's answers to its questions (its coordinator, for n205-cel-look); A to E
+are the owner's questions, decided by v2's coordinator for the owner, who leaves technical calls to it.
+
+1. **Spot and lamps:** banded with the sun's thresholds, and their specular follows CEL_SPECULAR, so the wet-lamp night
+   reads as the day does.
+2. **The kaiju's outline:** with the look on, the ink group draws the cel line and v2 drops its four-copy halo line
+   (no double line). The halo stays as the option with the look off, and as the frenzy's glow.
+3. **"Above kaiju" with ink:** both allowed. Above kaiju becomes v2's default for Behind buildings (n204), so phase
+   2's look test must pass on it; if stray ink at the fade's edge is visible, the renderer says so and v2 picks.
+4. **Ink colour:** a lerp to a colour. v2 sets a dark navy, not pure black, and tunes it from the captures.
+5. **The cascades' bounce:** unbanded, added after the bands. The owner's Machine runs the cascades on High.
+6. **The Machine's render scale:** 0.67 at 1920 x 1080 output with FSR 3 (the owner's save; "The Steam Machine"
+   above). The 0.5 in `beat-the-bullet-hell.md` is out of date.
+7. **Posterize in HDR:** the SDR part only.
+8. **Starting values:** question 8's proposal is the built-in set. v2 tunes it in n205's "Cel look" experiment and
+   sends its own set back if it differs.
+9. **The phone:** no ink for now (phone Low is 53-59 ms and GPU-bound). The lean files ignore phase 1; phase 3 waits
+   until the owner asks for it after a desktop play-test. The ink folded into the HDR composite isn't built.
+10. **Split screen:** one look for both views.
+11. **The rim:** a light on the albedo, not self-lit.
+12. **AO off:** v2 turns the HBAO off itself where the look wants none; `ao_steps` 1 is not used to mean off.
+13. **The Machine's GPU:** unverified on both sides. v2 times the 0.44.0 candidate on the Machine with its GPU cost
+    log at decision 6's settings and sends the per-pass numbers.
+14. **A, the branch:** uniform branches in the 24 full, cascades and cover outputs, guarded by the identity smoke and
+    unfused products; no twins.
+15. **B, the batch bit:** `BTBH_GPU_SCENE_BATCH_NO_CEL` is `flags` bit 7; phase 1b corrects the header's note at 1855
+    (it sends the next batch flag to `ssao_reserved[0]`, overlooking `flags` bit 7).
+16. **C, the ink's place:** render size, before the transparents.
+17. **D, versions:** nothing in 0.43.0 (the water flow, RFC 0035); phase 1 (1a and 1b) in 0.44.0; the ink and the
+    kaiju group (2 and 2b) in 0.45.0.
+18. **E, the tone options:** for PBR Neutral only; refused with Reinhard and ACES.
