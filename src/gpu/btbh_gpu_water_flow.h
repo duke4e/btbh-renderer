@@ -88,9 +88,12 @@ static inline const char *btbh_gpu_water_flow_texture_problem(const BTBHGPUTextu
     return NULL;
 }
 
-/* What a batch with a flow may not be, or NULL. The flow map takes the world detail's albedo slot and its block, so a
-   world_detail with a texture and a world_detail_table with map_layers are refused beside it; a refracting batch, a
-   lit particle and an FX card sample no material of their own through the scene shader. */
+/* What a batch with a flow may not be, or NULL (outside a lean frame: a lean frame ignores the flow and checks none of
+   it). The flow map takes the world detail's albedo slot and its block, so a world_detail with a texture and a
+   world_detail_table with map_layers are refused beside it; a refracting batch, a lit particle and an FX card sample no
+   material of their own through the scene shader. The _flow twins are the six plain lit files' alone (RFC 0035's
+   decision 10), so a batch that would draw with a cover file (a cover bit, still ice) or a _fade file (the height
+   fade's bit) is refused too. */
 static inline const char *btbh_gpu_water_flow_batch_problem(const BTBHGPUSceneGeometryBatch *batch) {
     if (btbh_gpu_world_detail_maps(batch->world_detail) != 0u) {
         return "the batch has a world_detail with a texture too (the flow map takes its place); set one or the other";
@@ -108,12 +111,22 @@ static inline const char *btbh_gpu_water_flow_batch_problem(const BTBHGPUSceneGe
     if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_FX_CARD) {
         return "an FX card (surface_variant FX_CARD) draws with its own shader, which takes no flow";
     }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_ICE) {
+        return "still ice (surface_variant ICE) draws with the cover files, which have no _flow twin";
+    }
+    if ((batch->flags2 & (BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 | BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1)) != 0u) {
+        return "the batch has a cover bit (flags2 COVER_0 or COVER_1), and the cover files have no _flow twin";
+    }
+    if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE) != 0u) {
+        return "the batch has the height fade's bit (flags2 HEIGHT_FADE), and the _fade files have no _flow twin";
+    }
     return NULL;
 }
 
-/* Whether a batch draws with its flow (in the scene shader; a lean frame draws it without). Only such a batch leaves
-   the fast unlit pipeline, sets the bit and the block, binds the map and needs 0.43.0's shaders. A batch the scene
-   refuses (btbh_gpu_water_flow_batch_problem) never gets this far; the variants are excluded here all the same. */
+/* Whether a batch has a flow to draw (the scene's btbh_gpu_scene_batch_flows: outside a lean frame, which draws it as
+   with water_flow NULL). Only such a batch draws with a _flow twin (never the fast unlit shader), sets the bit and the
+   block, binds the map and needs 0.43.0's shaders. A batch the scene refuses (btbh_gpu_water_flow_batch_problem) never
+   gets this far; the variants are excluded here all the same. */
 static inline bool btbh_gpu_water_flow_active(const BTBHGPUSceneGeometryBatch *batch) {
     return batch != NULL &&
         batch->water_flow != NULL &&

@@ -3,15 +3,23 @@
  *
  * - The gallery, each scene without a flow: a water plane (an albedo and a normal map) with a box standing in it, lit
  *   under the sun's shadow, the omni shadow, none and the radiance cascades; the plane see-through, unlit (opaque: the
- *   scene shader; see-through: the fast unlit shader), SURFACE_WATER (under the sun's shadow, none and the omni shadow),
- *   PIXEL_WATER, ICE, under a cover layer and height-faded; the box with a world detail and with a world-detail table.
+ *   scene shader; see-through: the fast unlit shader), SURFACE_WATER (under the sun's shadow, none and the omni
+ *   shadow), PIXEL_WATER, ICE, under a cover layer and height-faded; the box with a world detail and with a
+ *   world-detail table.
  *   Each renders twice the same; with BTBH_WATER_FLOW_BASELINE_SHADER_DIR=<dir> (0.42.0's compiled shaders) the same,
  *   to the byte, with those shaders (in another window, whose pipelines are made from them).
+ * - The plane draws a flow with the _flow twin of its scene file (RFC 0035's decision 10). Where its file has none
+ *   (still ice and a cover bit: the cover files; the height fade's bit: the _fade files) the present refuses the flow,
+ *   naming the batch and the bit.
  * - A flow that moves nothing: the plane with a flow whose map's a is 0 everywhere (its velocity, foam and gains not),
- *   and with one whose a is 1 at speed_scale 0, draws byte for byte as without it in every scene; the see-through unlit
- *   plane, which leaves the fast unlit shader for the scene shader's, within a few levels (printed).
+ *   and with one whose a is 1 at speed_scale 0, draws byte for byte as without it in every other scene; the see-through
+ *   unlit plane, which leaves the fast unlit shader for the lit _flow twin's unlit path, within a few levels (printed).
  * - Nearly still: a flow of r = g = 128 (a 255th of the speed: 128 isn't 127.5) draws within a few levels of the frame
- *   without it, in every scene.
+ *   without it, in every scene that takes a flow.
+ * - Lean frames (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignore the flow: every gallery scene but the cascades'
+ *   (which a lean frame refuses) draws byte for byte as without one with a moving flow, a nearly still one and two
+ *   flows the full frames refuse (the map NULL, period 0), ice, the cover bit and the height fade included; the
+ *   see-through unlit plane so stays on the fast unlit shader.
  * - Moving: a uniform flow at half its period (phase 0 alone, half a period old) draws as the plane without the flow
  *   with its uv_offset moved back by the C copy's displacement (btbh_gpu_water_flow.h's shift); frames a quarter period
  *   apart differ, half a period apart they don't (the phases swap); frames just before and after each phase's reset
@@ -22,14 +30,17 @@
  *   surface it whitens the crests.
  * - Refusals through the present, naming the batch and water_flow: the map NULL, sRGB, a 2D array, another window's;
  *   world_to_uv, speed_scale, period, strength, foam, time not finite, period 0; flags, reserved; a flow beside a
- *   world-detail texture or a table with map_layers; on a refracting batch.
- * - Old shaders (SPIR-V): a copy of the shaders whose production_model.frag doesn't name water_flow_phases, then whose
- *   production_model_2d_shadows.frag doesn't: a flowing batch fails the present naming that file; without a flow the
- *   frame draws.
+ *   world-detail texture or a table with map_layers; on a refracting batch; with either cover bit (the window without
+ *   a cover too) or the height fade's bit.
+ * - The twins, in a copy of the shaders: a prewarm (btbh_gpu_window_scene_prewarm_render_to_target) of a flowing batch
+ *   makes its twin's pipeline, so that with the twins then removed from the copy its window still draws the flow, as
+ *   the shaders' own window does; another window without them (a renderer's shaders from before 0.43.0, as far as
+ *   the flow goes) fails a flowing batch's present naming the twin its frame picks (the sun's shadow, the omni's, none,
+ *   the cascades), and draws it without a flow, in a lean frame and through a lean prewarm.
  * - BTBH_SMOKE_BENCH=1 (after the checks; =flow, the bench alone): eight coplanar screen-filling water layers
- *   (LESS_EQUAL: every layer shades every pixel) under the sun's shadow at 1920x1080 and 960x600, lit and SURFACE_WATER,
- *   with and without a moving flow, and (with the baseline shaders) without a flow through those, in interleaved turns
- *   of 20 frames: the difference over eight is the flow's cost per screen of water.
+ *   (LESS_EQUAL: every layer shades every pixel) under the sun's shadow at 1920x1080 and 960x600, lit and
+ *   SURFACE_WATER, with and without a moving flow, and (with the baseline shaders) without a flow through those, in
+ *   interleaved turns of 20 frames: the difference over eight is the flow's cost per screen of water.
  * - BTBH_WATER_FLOW_DUMP=<dir> writes the pictures.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -264,8 +275,8 @@ static BTBHGPUTexture *shore_texture(BTBHGPUWindow *window) {
 }
 
 /* A flow map (linear RGBA8, FLOW_SIZE square): `left` in the columns below `split`, `right` from it on. */
-static BTBHGPUTexture *flow_texture(BTBHGPUWindow *window, const uint8_t left[4], const uint8_t right[4], uint32_t split,
-    BTBHGPUTextureColorSpace color_space) {
+static BTBHGPUTexture *flow_texture(BTBHGPUWindow *window, const uint8_t left[4], const uint8_t right[4],
+    uint32_t split, BTBHGPUTextureColorSpace color_space) {
     uint8_t pixels[FLOW_SIZE * FLOW_SIZE * 4u];
     for (uint32_t y = 0u; y < FLOW_SIZE; ++y) {
         for (uint32_t x = 0u; x < FLOW_SIZE; ++x) {
@@ -876,8 +887,25 @@ static BTBHGPUSceneWaterFlow plane_flow(BTBHGPUTexture *map, float speed_scale, 
 
 /* ----------------------------------------------------------------------------------------------- the checks */
 
+static void expect_refused(SmokeWindow *smoke, Scene *scene, const char *what, const char *needle);
+
+/* Why a scene's plane can't take a flow (its file has no _flow twin, RFC 0035's decision 10: still ice and a cover bit
+   draw with the cover files, the height fade's bit with the _fade files): what the refusal names, or NULL. */
+static const char *twinless(const Options *options) {
+    if (options->surface == SURFACE_ICE) {
+        return "still ice (surface_variant ICE) draws with the cover files";
+    }
+    if (options->cover) {
+        return "a cover bit (flags2 COVER_0 or COVER_1)";
+    }
+    if (options->fade) {
+        return "the height fade's bit (flags2 HEIGHT_FADE)";
+    }
+    return NULL;
+}
+
 /* The gallery without a flow (twice the same, and the same with the baseline shaders); with a flow that moves nothing
-   (byte for byte); with a nearly still one (within a few levels). */
+   (byte for byte); with a nearly still one (within a few levels); the scenes without a twin refuse a flow. */
 static void check_gallery(SmokeWindow *smoke, SmokeWindow *baseline) {
     static Scene scene;
     BTBHGPUTexture *idle = uniform_flow(smoke->window, 255u, 30u, 255u, 0u);
@@ -885,6 +913,7 @@ static void check_gallery(SmokeWindow *smoke, SmokeWindow *baseline) {
     BTBHGPUTexture *still = uniform_flow(smoke->window, 128u, 128u, 0u, 255u);
     uint32_t baseline_checked = 0u;
     uint32_t worst_still = 0u;
+    uint32_t refused = 0u;
     for (uint32_t index = 0u; index < GALLERY_COUNT; ++index) {
         const Options *options = &gallery[index];
         build_scene(smoke, options, NULL, 0.0f, 0.0f, &scene);
@@ -908,8 +937,19 @@ static void check_gallery(SmokeWindow *smoke, SmokeWindow *baseline) {
             free(old);
             baseline_checked += 1u;
         }
+        const char *refusal = twinless(options);
+        if (refusal != NULL) {
+            BTBHGPUSceneWaterFlow flow = plane_flow(still, 0.5f, 2.0f, 0.7f);
+            build_scene(smoke, options, &flow, 0.0f, 0.0f, &scene);
+            expect_refused(smoke, &scene, options->name, refusal);
+            printf("%-18s twice the same%s; a flow refused (no _flow twin)\n", options->name,
+                baseline != NULL ? ", as the baseline shaders" : "");
+            refused += 1u;
+            free(none);
+            continue;
+        }
         /* A flow that moves nothing: a 0 (the velocity, foam and gains don't matter), and a 1 with speed_scale 0 (the
-           velocity full, no foam). Byte for byte as none; the see-through unlit plane, drawn with the scene shader's
+           velocity full, no foam). Byte for byte as none; the see-through unlit plane, drawn with the lit _flow twin's
            unlit path where it had the fast unlit shader, within a few levels (printed). */
         const bool fast_unlit = options->surface == SURFACE_UNLIT_SEE_THROUGH;
         BTBHGPUSceneWaterFlow flows[2];
@@ -943,7 +983,8 @@ static void check_gallery(SmokeWindow *smoke, SmokeWindow *baseline) {
         const Difference against_calm = compare_pictures(none, calm);
         char unmoved_text[96];
         if (fast_unlit) {
-            (void)snprintf(unmoved_text, sizeof(unmoved_text), "against the fast unlit shader %u and %u px (largest %d)",
+            (void)snprintf(unmoved_text, sizeof(unmoved_text),
+                "against the fast unlit shader %u and %u px (largest %d)",
                 unmoved[0].any, unmoved[1].any, unmoved[0].largest > unmoved[1].largest ? unmoved[0].largest :
                 unmoved[1].largest);
         } else {
@@ -961,10 +1002,61 @@ static void check_gallery(SmokeWindow *smoke, SmokeWindow *baseline) {
     btbh_gpu_texture_destroy(idle);
     btbh_gpu_texture_destroy(full);
     btbh_gpu_texture_destroy(still);
-    printf("gallery: %u scenes twice the same%s; a flow that moves nothing (a 0, or speed 0) draws them byte for byte "
-        "as none (the see-through unlit one within a few levels); a nearly still flow within %d levels (at most %u px "
-        "past it)\n", (unsigned)GALLERY_COUNT, baseline_checked > 0u ? ", as the baseline shaders" : "",
-        PIXEL_TOLERANCE, worst_still);
+    printf("gallery: %u scenes twice the same%s; %u refuse a flow (no _flow twin); in the others a flow that moves "
+        "nothing (a 0, or speed 0) draws byte for byte as none (the see-through unlit one within a few levels), a "
+        "nearly still flow within %d levels (at most %u px past it)\n", (unsigned)GALLERY_COUNT,
+        baseline_checked > 0u ? ", as the baseline shaders" : "", refused, PIXEL_TOLERANCE, worst_still);
+    assert(refused == 3u);
+}
+
+/* Lean frames ignore the flow (RFC 0035): every gallery scene but the cascades' (a lean frame refuses them) draws byte
+   for byte as without a flow with a moving one, a nearly still one, and two the full frames refuse (the map NULL,
+   period 0); the scenes without a twin (ice, the cover bit, the height fade) take a flow there too, and the
+   see-through unlit plane stays on the fast unlit shader (the frame without a flow's). */
+static void check_lean(SmokeWindow *smoke) {
+    static Scene scene;
+    BTBHGPUTexture *moving = uniform_flow(smoke->window, 230u, 70u, 255u, 255u);
+    BTBHGPUTexture *still = uniform_flow(smoke->window, 128u, 128u, 0u, 255u);
+    uint32_t scenes = 0u;
+    uint32_t frames = 0u;
+    for (uint32_t index = 0u; index < GALLERY_COUNT; ++index) {
+        const Options *options = &gallery[index];
+        if (options->cascades) {
+            continue;
+        }
+        build_scene(smoke, options, NULL, 0.0f, 0.0f, &scene);
+        scene.post.flags |= BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+        uint8_t *none = render(smoke, &scene);
+        dump(options->name, "lean", none);
+        BTBHGPUSceneWaterFlow flows[4];
+        flows[0] = plane_flow(moving, 1.5f, 2.0f, 0.7f);
+        flows[0].foam = 1.0f;
+        flows[1] = plane_flow(still, 0.5f, 2.0f, 0.7f);
+        flows[2] = plane_flow(NULL, 1.0f, 2.0f, 0.5f);
+        flows[3] = plane_flow(moving, 1.0f, 0.0f, 0.5f);
+        static const char *const names[4] = { "moving", "nearly still", "the map NULL", "period 0" };
+        for (uint32_t which = 0u; which < 4u; ++which) {
+            build_scene(smoke, options, &flows[which], 0.0f, 0.0f, &scene);
+            scene.post.flags |= BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+            uint8_t *picture = render(smoke, &scene);
+            const Difference against_none = compare_pictures(none, picture);
+            if (against_none.any != 0u) {
+                fprintf(stderr, "%s, lean, %s: %u px differ from no flow (largest %d)\n", options->name,
+                    names[which], against_none.any, against_none.largest);
+                dump(options->name, "lean-flow", picture);
+            }
+            assert(against_none.any == 0u);
+            free(picture);
+            frames += 1u;
+        }
+        free(none);
+        scenes += 1u;
+    }
+    btbh_gpu_texture_destroy(moving);
+    btbh_gpu_texture_destroy(still);
+    printf("lean frames: %u scenes (ice, the cover bit and the height fade among them) draw byte for byte as without a "
+        "flow with a moving one, a nearly still one and two the full frames refuse (the map NULL, period 0): %u "
+        "frames, none refused; the see-through unlit plane stays on the fast unlit shader\n", scenes, frames);
 }
 
 /* The uniform flow's frame at `time` (the lit, unshadowed scene). */
@@ -1160,6 +1252,24 @@ static void check_refusals(SmokeWindow *smoke, SmokeWindow *other) {
     plane->surface_parameters0[0] = 12.0f;
     expect_refused(smoke, &scene, "on a refracting batch", "REFRACT");
     refused += 3u;
+    /* The bits whose files have no _flow twin, on the lit plane of a window without a cover (COVER_0 and COVER_1
+       refused whether or not the batch would take a cover), and the height fade's. The gallery's ice, cover and fade
+       scenes refuse theirs too. */
+    static const struct {
+        const char *what;
+        uint8_t bit;
+        const char *needle;
+    } bits[3] = {
+        { "with COVER_0 (no cover set)", (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0, "a cover bit (flags2 COVER_0" },
+        { "with COVER_1 (no cover set)", (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1, "a cover bit (flags2 COVER_0" },
+        { "with HEIGHT_FADE", (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE, "the height fade's bit" },
+    };
+    for (uint32_t bit = 0u; bit < 3u; ++bit) {
+        build_scene(smoke, lit, &flow, 0.0f, 0.0f, &scene);
+        scene.batches[scene.plane_batch].flags2 |= bits[bit].bit;
+        expect_refused(smoke, &scene, bits[bit].what, bits[bit].needle);
+        refused += 1u;
+    }
     /* A detail without a texture, or a table without maps, beside a flow: drawn. */
     build_scene(smoke, lit, &flow, 0.0f, 0.0f, &scene);
     BTBHGPUSceneWorldDetail bare_detail = smoke->detail;
@@ -1178,8 +1288,6 @@ static void check_refusals(SmokeWindow *smoke, SmokeWindow *other) {
     btbh_gpu_texture_destroy(foreign);
 }
 
-#if !defined(__APPLE__)
-/* (The old-shader check reads SPIR-V names only.) */
 typedef struct ShaderCopy {
     char from[1100];
     char to[1100];
@@ -1201,66 +1309,120 @@ static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char
     return SDL_ENUM_CONTINUE;
 }
 
-/* Renames water_flow_phases (BatchExtension's member) in a SPIR-V file: a shader from before 0.43.0, for the check. */
-static void forget_water_flow(const char *path) {
-    size_t size = 0u;
-    uint8_t *bytes = SDL_LoadFile(path, &size);
-    assert(bytes != NULL);
-    static const char name[] = "water_flow_phases";
-    const size_t length = sizeof(name) - 1u;
-    uint32_t renamed = 0u;
-    for (size_t index = 0u; index + length <= size; ++index) {
-        if (memcmp(bytes + index, name, length) == 0) {
-            bytes[index + length - 1u] = 'z';
-            renamed += 1u;
-        }
-    }
-    assert(renamed > 0u);
-    assert(SDL_SaveFile(path, bytes, size));
-    SDL_free(bytes);
-}
-#endif
+/* The six _flow twins (RFC 0035's decision 10). */
+static const char *const flow_twins[6] = {
+    "production_model_flow.frag",
+    "production_model_rc_flow.frag",
+    "production_model_2d_shadows_flow.frag",
+    "production_model_rc_2d_shadows_flow.frag",
+    "production_model_unshadowed_flow.frag",
+    "production_model_rc_unshadowed_flow.frag",
+};
 
-static void check_old_shaders(SmokeWindow *fresh) {
-#if defined(__APPLE__)
-    /* (SPIR-V names only: a Metal library isn't checked for the flow.) */
-    (void)fresh;
-    printf("old shaders: not checked (a Metal library isn't read for the flow)\n");
-#else
+static BTBHGPUResult prewarm_scene(const SmokeWindow *smoke, const Scene *scene, BTBHGPUSceneReport *report) {
+    memset(report, 0, sizeof(*report));
+    const ShaderSet *set = &smoke->shaders;
+    return btbh_gpu_window_scene_prewarm_render_to_target(
+        smoke->window, smoke->target,
+        set->paths[0], set->paths[1], set->paths[2], set->paths[3],
+        set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+        set->paths[8], set->paths[9], set->paths[10],
+        SMOKE_SHADER_FORMAT, TARGET_SIZE, TARGET_SIZE,
+        &scene->lighting, &scene->post, scene->batches, scene->batch_count, report);
+}
+
+/* The twins in a copy of the shaders. A prewarm of a flowing batch in `warm` makes its twin's pipeline: with the twins
+   then removed from the copy, `warm` still draws the flow, byte for byte as `smoke` (the shaders' own window). `fresh`,
+   which never made one, fails a flowing batch's present naming the twin its frame picks (the sun's shadow, the omni's,
+   none, the cascades), and draws it without a flow, in a lean frame (which ignores the flow) and through a lean
+   prewarm. */
+static void check_twins(SmokeWindow *smoke, SmokeWindow *warm, SmokeWindow *fresh) {
     static Scene scene;
-    BTBHGPUTexture *map = uniform_flow(fresh->window, 200u, 128u, 0u, 255u);
-    const BTBHGPUSceneWaterFlow flow = plane_flow(map, 1.0f, 2.0f, 0.5f);
-    /* Two copies of the shaders (a window reads each scene shader's names once per path): in the first
-       production_model.frag doesn't name water_flow_phases, in the second only production_model_2d_shadows.frag (the
-       sun's shadow's variant) doesn't. */
-    static const char *const folders[2] = { "flow_old_model", "flow_old_variant" };
-    static const char *const files[2] = { "production_model.frag.spv", "production_model_2d_shadows.frag.spv" };
-    for (uint32_t which = 0u; which < 2u; ++which) {
-        ShaderCopy copy;
-        memset(&copy, 0, sizeof(copy));
-        (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
-        (void)snprintf(copy.to, sizeof(copy.to), "%s/../%s", BTBH_GPU_SMOKE_SHADER_DIR, folders[which]);
-        (void)SDL_CreateDirectory(copy.to);
-        assert(SDL_EnumerateDirectory(copy.from, copy_shader_file, &copy));
-        assert(copy.copied > 11u);
+    ShaderCopy copy;
+    memset(&copy, 0, sizeof(copy));
+    (void)snprintf(copy.from, sizeof(copy.from), "%s", BTBH_GPU_SMOKE_SHADER_DIR);
+    (void)snprintf(copy.to, sizeof(copy.to), "%s/../flow_twins", BTBH_GPU_SMOKE_SHADER_DIR);
+    (void)SDL_CreateDirectory(copy.to);
+    assert(SDL_EnumerateDirectory(copy.from, copy_shader_file, &copy));
+    assert(copy.copied > 11u);
+    shader_set_in(&warm->shaders, copy.to);
+    shader_set_in(&fresh->shaders, copy.to);
+    BTBHGPUTexture *maps[3] = {
+        uniform_flow(smoke->window, 200u, 90u, 120u, 255u),
+        uniform_flow(warm->window, 200u, 90u, 120u, 255u),
+        uniform_flow(fresh->window, 200u, 90u, 120u, 255u),
+    };
+    BTBHGPUSceneWaterFlow flows[3];
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        flows[which] = plane_flow(maps[which], 1.5f, 2.0f, 0.6f);
+        flows[which].foam = 0.7f;
+    }
+    const Options *sun = &gallery[0];
+
+    /* The prewarm, then the twins removed. */
+    build_scene(warm, sun, &flows[1], 0.0f, 0.0f, &scene);
+    BTBHGPUSceneReport report;
+    const BTBHGPUResult prewarmed = prewarm_scene(warm, &scene, &report);
+    if (prewarmed != BTBH_GPU_OK) {
+        fprintf(stderr, "prewarm: %s\n", report.message);
+    }
+    assert(prewarmed == BTBH_GPU_OK);
+    const uint32_t created = report.prewarm_created_count;
+    assert(created > 0u);
+    for (uint32_t twin = 0u; twin < 6u; ++twin) {
         char path[1200];
-        (void)snprintf(path, sizeof(path), "%s/%s", copy.to, files[which]);
-        forget_water_flow(path);
-        shader_set_in(&fresh->shaders, copy.to);
-        build_scene(fresh, &gallery[0], &flow, 0.0f, 0.0f, &scene);   /* the sun's shadow: the 2D-shadow variant */
-        BTBHGPUSceneReport report;
-        assert(render_with(fresh, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
-        printf("old shaders, %s without water_flow_phases: \"%s\"\n", files[which], report.message);
-        assert(strstr(report.message, "A batch has a water_flow, and a scene shader") != NULL);
-        assert(strstr(report.message, "doesn't read it (build the shaders from 0.43.0 or later)") != NULL);
+        (void)snprintf(path, sizeof(path), "%s/%s%s", copy.to, flow_twins[twin], SMOKE_SHADER_EXTENSION);
+        assert(SDL_RemovePath(path));
+    }
+    uint8_t *warmed = render(warm, &scene);
+    build_scene(smoke, sun, &flows[0], 0.0f, 0.0f, &scene);
+    uint8_t *own = render(smoke, &scene);
+    const Difference against_own = compare_pictures(own, warmed);
+    if (against_own.any != 0u) {
+        fprintf(stderr, "prewarmed: %u px differ from the shaders' own window (largest %d)\n", against_own.any,
+            against_own.largest);
+    }
+    assert(against_own.any == 0u);
+    free(own);
+    free(warmed);
+    printf("twins: a prewarm of a flowing batch made %u pipelines; with the twins removed its window draws the flow "
+        "byte for byte as the shaders' own window\n", created);
+
+    /* Without them. */
+    static const struct {
+        uint32_t scene;
+        const char *twin;
+    } picks[4] = {
+        { 0u, "production_model_2d_shadows_flow.frag" },
+        { 1u, "production_model_flow.frag" },
+        { 2u, "production_model_unshadowed_flow.frag" },
+        { 3u, "production_model_rc_2d_shadows_flow.frag" },
+    };
+    for (uint32_t pick = 0u; pick < 4u; ++pick) {
+        const Options *options = &gallery[picks[pick].scene];
+        build_scene(fresh, options, &flows[2], 0.0f, 0.0f, &scene);
+        const BTBHGPUResult result = render_with(fresh, &scene, &report);
+        printf("twins: %s without %s: %d \"%s\"\n", options->name, picks[pick].twin, (int)result, report.message);
+        assert(result == BTBH_GPU_INVALID_ARGUMENT);
+        assert(strstr(report.message, "A flowing batch's fragment shader (a water_flow's _flow twin)") != NULL);
+        assert(strstr(report.message, "is missing (build the shaders from 0.43.0 or later)") != NULL);
+        char path[1200];
+        (void)snprintf(path, sizeof(path), "%s/%s%s", copy.to, picks[pick].twin, SMOKE_SHADER_EXTENSION);
         assert(smoke_message_names(report.message, sizeof(report.message), path));
-        build_scene(fresh, &gallery[0], NULL, 0.0f, 0.0f, &scene);
+        build_scene(fresh, options, NULL, 0.0f, 0.0f, &scene);
         assert(render_with(fresh, &scene, &report) == BTBH_GPU_OK);
     }
-    printf("old shaders: a flowing batch fails the present naming the stale file; without a flow the frame draws\n");
-    btbh_gpu_texture_destroy(map);
+    build_scene(fresh, sun, &flows[2], 0.0f, 0.0f, &scene);
+    scene.post.flags |= BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+    assert(prewarm_scene(fresh, &scene, &report) == BTBH_GPU_OK);
+    assert(render_with(fresh, &scene, &report) == BTBH_GPU_OK);
+    printf("twins: without them a flowing batch fails the present naming its twin (4 picks); without a flow, in a lean "
+        "frame and through a lean prewarm it draws\n");
+    for (uint32_t which = 0u; which < 3u; ++which) {
+        btbh_gpu_texture_destroy(maps[which]);
+    }
+    shader_set_in(&warm->shaders, BTBH_GPU_SMOKE_SHADER_DIR);
     shader_set_in(&fresh->shaders, BTBH_GPU_SMOKE_SHADER_DIR);
-#endif
 }
 
 /* ------------------------------------------------------------------------- BTBH_SMOKE_BENCH=1 or =flow: the cost */
@@ -1573,16 +1735,20 @@ int main(void) {
     const bool bench_only = bench != NULL && strcmp(bench, "flow") == 0;
     if (!bench_only) {
         check_gallery(&smoke, with_baseline ? &baseline : NULL);
+        check_lean(&smoke);
         check_moving(&smoke);
         check_foam(&smoke);
         static SmokeWindow other;
         open_smoke_window(&other, device, "BTBH water flow smoke (another window)", BTBH_GPU_SMOKE_SHADER_DIR);
         check_refusals(&smoke, &other);
         close_smoke_window(&other);
-        static SmokeWindow old;
-        open_smoke_window(&old, device, "BTBH water flow smoke (old shaders)", BTBH_GPU_SMOKE_SHADER_DIR);
-        check_old_shaders(&old);
-        close_smoke_window(&old);
+        static SmokeWindow warm;
+        static SmokeWindow fresh;
+        open_smoke_window(&warm, device, "BTBH water flow smoke (prewarmed)", BTBH_GPU_SMOKE_SHADER_DIR);
+        open_smoke_window(&fresh, device, "BTBH water flow smoke (no twins)", BTBH_GPU_SMOKE_SHADER_DIR);
+        check_twins(&smoke, &warm, &fresh);
+        close_smoke_window(&fresh);
+        close_smoke_window(&warm);
     }
     if (bench_only || (bench != NULL && strcmp(bench, "1") == 0)) {
         bench_flow(&smoke, with_baseline ? &baseline : NULL);

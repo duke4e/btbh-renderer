@@ -1435,19 +1435,29 @@ enum {
  * - BTBH_GPU_SCENE_SURFACE_WATER and BTBH_GPU_SCENE_SURFACE_PIXEL_WATER: their waves are evaluated twice, at the flat
  *   world position less each phase's displacement in world units (shortened as its texture displacement is), and
  *   blended by the same weights; f is added to the crests' foam instead of whitening the albedo.
- * - Where it applies: the scene shader's lit and unlit paths, opaque and transparent, with every shadow, cover and
- *   fade variant and under the radiance cascades. A lean frame (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) draws the
- *   batch without its flow (the lean files read none); an unlit see-through one there with its lean file, not the
- *   fast unlit shader (below). The shadow maps, the depth prepass and the cascades' material sources take the batch
+ * - The _flow twins: a batch with a flow draws with the twin of the plain lit file its frame picks
+ *   (production_model_flow.frag under the sun's and the omni shadow, _2d_shadows_flow under the sun's alone,
+ *   _unshadowed_flow without, and _rc_flow, _rc_2d_shadows_flow, _rc_unshadowed_flow under the radiance cascades),
+ *   its lit and unlit paths, opaque and transparent, in pipelines of their own. They are found beside the host's
+ *   fragment shader (fragment_shader_path) by those names; a present or prewarm that needs one that isn't there (the
+ *   shaders of a renderer before 0.43.0) fails with BTBH_GPU_INVALID_ARGUMENT naming it. Every other file keeps
+ *   0.42.0's bytes. The cover and _fade files have no twin, so a batch with a flow and a cover bit (flags2 COVER_0 or
+ *   COVER_1, whether or not the window has a cover), the height fade's bit or still ice (SURFACE_ICE, which draws with
+ *   the cover files) is refused. The shadow maps, the depth prepass and the cascades' material sources take the batch
  *   unmoved (the alpha cut-off there at the unmoved coordinate).
+ * - The fast unlit shader reads no flow: an unlit see-through batch with a flow draws with the lit twin's unlit path
+ *   (without a flow its pixels there are the fast unlit shader's within a few levels).
+ * - A lean frame (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the flow: the batch draws as with water_flow NULL
+ *   (its lean file; an unlit see-through one the fast unlit shader), and nothing of the flow is checked or refused
+ *   there, as nothing of it is drawn. A lean prewarm makes no twin.
+ * - Prewarm (btbh_gpu_window_scene_prewarm, _prewarm_views, _prewarm_render_to_target and its _view form): a batch
+ *   with a flow, outside a lean frame, makes its twin's pipelines (the flow is checked as a present checks it, so give
+ *   a valid one; its values don't change the pipeline). Prewarm each flowing template with its flow set in each
+ *   setting its frames draw it with; without it the first frame with a flow makes the twin's pipeline then.
  * - Cost: on a flowing batch's pixels one read of the flow map and a second read of the albedo and the normal map
  *   (the water surfaces: their waves twice): on the RTX 3070 Ti at 1920x1080 about 0.03 ms more for a screen of lit
- *   water, 0.21 ms for one of SURFACE_WATER. Batches without a flow draw 0.42.0's pixels with the same shader, about
- *   0.02-0.03 ms a screen slower than 0.42.0's (the flow's branch: RFC 0035's "Cost"). No new shader or pipeline: a
- *   batch with a flow draws with the pipelines it draws with without one, except that an unlit see-through batch
- *   leaves the fast unlit pipeline for the scene shader's (in a lean frame too), as it does with a world detail:
- *   prewarm such a batch with its flow set, and keep its unlit see-through batches without one on a lean frame, where
- *   the flow shows nothing and the scene shader costs more than the fast unlit one.
+ *   water, 0.21 ms for one of SURFACE_WATER. Batches without a flow pay nothing: their shaders and pipelines are
+ *   0.42.0's.
  * The host owns it; the renderer reads it during the present call only, so one flow can serve every water batch of a
  * frame (v2: its simulation window's texture, updated with btbh_gpu_texture_update_rgba8_ex). 64 bytes on 64-bit. */
 typedef struct BTBHGPUSceneWaterFlow {
@@ -1581,16 +1591,17 @@ typedef struct BTBHGPUSceneGeometryBatch {
      * that file fails, naming it. 288 bytes on 64-bit with it (280 in 0.8.0 to 0.10.0). */
     const BTBHGPUSceneHeightLift *height_lift;
     /* NULL: drawn as before. Otherwise the batch's texture coordinates and water surfaces flow by a flow map
-     * (BTBHGPUSceneWaterFlow, RFC 0035, since 0.43.0) in the scene shader; a lean frame draws it without the flow
-     * (an unlit see-through batch with its lean file, not the fast unlit shader).
-     * Several batches may point at one. A flow that isn't valid (flow NULL or not a 2D RGBA8 UNORM texture of the
-     * window; a field not finite; period 0 or less; flags or reserved not 0) fails the present with
-     * BTBH_GPU_INVALID_ARGUMENT, naming the batch; so does a batch with a flow and a world_detail with a texture, a
-     * world_detail_table with map_layers, or the REFRACT, LIT_PARTICLE or FX_CARD surface (the flow map takes the world
-     * detail's place in the shader; the other three draw no material of their own there). A batch with a flow leaves
-     * the fast unlit pipeline, and needs the scene shaders from 0.43.0: with SPIR-V shaders that don't read it, the
-     * present fails with the shader's path (a Metal library isn't checked). 296 bytes on 64-bit with it (288 in
-     * 0.11.0 to 0.42.0). */
+     * (BTBHGPUSceneWaterFlow, RFC 0035, since 0.43.0), drawn with the _flow twin of the scene file its frame picks; a
+     * lean frame ignores it (the batch draws as with NULL there, and nothing of it is checked).
+     * Several batches may point at one. Outside a lean frame, a flow that isn't valid (flow NULL or not a 2D RGBA8
+     * UNORM texture of the window; a field not finite; period 0 or less; flags or reserved not 0) fails the present
+     * with BTBH_GPU_INVALID_ARGUMENT, naming the batch; so does a batch with a flow and a world_detail with a texture,
+     * a world_detail_table with map_layers, the REFRACT, LIT_PARTICLE, FX_CARD or ICE surface, a cover bit or the
+     * height fade's bit (the flow map takes the world detail's place in the shader; REFRACT, LIT_PARTICLE and FX_CARD
+     * draw no material of their own there; still ice, the cover and the fade draw with files that have no twin), and a
+     * present or prewarm whose twin isn't beside the host's fragment shader (shaders from before 0.43.0), naming it.
+     * An unlit see-through batch with a flow leaves the fast unlit pipeline for the lit twin's outside a lean frame.
+     * 296 bytes on 64-bit with it (288 in 0.11.0 to 0.42.0). */
     const BTBHGPUSceneWaterFlow *water_flow;
 } BTBHGPUSceneGeometryBatch;
 

@@ -1,5 +1,6 @@
 /* RFC 0035 (0.43.0): the water flow map's C side (src/gpu/btbh_gpu_water_flow.h), without a GPU.
- * - The refusals: the flow's own fields (each named), its texture's kind, and what a batch with a flow may not be.
+ * - The refusals: the flow's own fields (each named), its texture's kind, and what a batch with a flow may not be
+ *   (since the twin design: still ice, a cover bit and the height fade's bit too, whose files have no _flow twin).
  * - Whether a batch draws its flow (btbh_gpu_water_flow_active).
  * - The phases: p0 = fract(time / period), p1 = fract(p0 + 1/2), w = |1 - 2 p0|, in [0, 1); each phase weighs 0 at
  *   its own reset; negative times; a clock hours long keeps its fraction (in double).
@@ -145,7 +146,8 @@ static void check_problems(void) {
     texture.heights = NULL;
     CHECK(btbh_gpu_water_flow_texture_problem(&texture) == NULL);
 
-    /* The batch: no world-detail texture, no table with maps, not REFRACT, LIT_PARTICLE or FX_CARD. */
+    /* The batch: no world-detail texture, no table with maps, not REFRACT, LIT_PARTICLE, FX_CARD or ICE, no cover bit
+       and no height fade. */
     flow = valid_flow();
     BTBHGPUSceneGeometryBatch batch;
     memset(&batch, 0, sizeof(batch));
@@ -188,21 +190,40 @@ static void check_problems(void) {
         } else if (variant == BTBH_GPU_SCENE_SURFACE_FX_CARD) {
             CHECK(names(problem, "FX_CARD"));
             CHECK(!btbh_gpu_water_flow_active(&batch));
+        } else if (variant == BTBH_GPU_SCENE_SURFACE_ICE) {
+            /* (Still ice draws with the cover files: refused outside a lean frame, which ignores the flow.) */
+            CHECK(names(problem, "still ice (surface_variant ICE) draws with the cover files"));
+            CHECK(btbh_gpu_water_flow_active(&batch));
         } else {
             CHECK(problem == NULL);
             CHECK(btbh_gpu_water_flow_active(&batch));
             allowed += 1u;
         }
     }
-    CHECK(allowed == (uint32_t)BTBH_GPU_SCENE_SURFACE_COUNT - 3u);
+    CHECK(allowed == (uint32_t)BTBH_GPU_SCENE_SURFACE_COUNT - 4u);
     batch.surface_variant = BTBH_GPU_SCENE_SURFACE_WATER;
     CHECK(btbh_gpu_water_flow_active(&batch));
+    /* The bits whose files have no _flow twin: either cover bit (whether or not the batch would take a cover), the
+       height fade's; every other flags2 bit is allowed. */
+    for (uint32_t bit = 0u; bit < 8u; ++bit) {
+        batch.flags2 = (uint8_t)(1u << bit);
+        const char *problem = btbh_gpu_water_flow_batch_problem(&batch);
+        if (batch.flags2 == (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0 ||
+            batch.flags2 == (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_1) {
+            CHECK(names(problem, "a cover bit (flags2 COVER_0 or COVER_1)"));
+        } else if (batch.flags2 == (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE) {
+            CHECK(names(problem, "the height fade's bit (flags2 HEIGHT_FADE)"));
+        } else {
+            CHECK(problem == NULL);
+        }
+    }
+    batch.flags2 = 0u;
     batch.water_flow = NULL;
     CHECK(!btbh_gpu_water_flow_active(&batch));
     CHECK(!btbh_gpu_water_flow_active(NULL));
     printf("refusals: each of the flow's fields, its texture's kind (sRGB, another format, an array, a heightfield), "
-        "and a batch with a world-detail texture, a table with maps, REFRACT, LIT_PARTICLE or FX_CARD (%u surface "
-        "variants take a flow)\n", allowed);
+        "and a batch with a world-detail texture, a table with maps, REFRACT, LIT_PARTICLE, FX_CARD or ICE, a cover "
+        "bit or the height fade's (%u surface variants take a flow)\n", allowed);
 }
 
 /* ---- the phases ---- */
