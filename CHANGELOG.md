@@ -47,14 +47,14 @@ the 20 lean files and the other 120 shaders are 0.42.0's to the byte (SPIR-V, MS
 
 #### Cost
 
-On the RTX 3070 Ti (Vulkan, `BTBH_SMOKE_BENCH=flow`, the machine's lock held, nothing else on the GPU): eight
-coplanar screen-filling layers at 1920 x 1080 under the sun's soft shadow, the fastest frame of 10 turns. A screen of
-lit water with a moving flow costs +0.027 ms (2.030 → 2.247 ms for the eight), one of `SURFACE_WATER` +0.208 ms (2.999
--> 4.662 ms: its waves twice). Batches without a flow draw 0.42.0's pixels, at +0.022 ms (lit) and +0.033 ms
-(`SURFACE_WATER`) a screen against 0.42.0's shaders (1.854 and 2.733 ms for the eight; repeated +0.022 and +0.029; the
-noise about 0.015): the flow's branch round the albedo and normal reads (RFC 0035's "Cost" has the experiments). At 960
-x 600 only `SURFACE_WATER`'s flow (+0.059 ms) stands out of the noise. The lean files are unchanged: the phone pays
-nothing.
+On the RTX 3070 Ti (Vulkan, `BTBH_SMOKE_BENCH=flow`, the machine's lock held, nothing else on the GPU): eight coplanar
+screen-filling layers at 1920 x 1080 under the sun's soft shadow, the fastest frame of 10 turns. A screen of lit water
+with a moving flow costs +0.027 ms (2.030 → 2.247 ms for the eight), one of `SURFACE_WATER` +0.208 ms (2.999 → 4.662 ms:
+its waves twice). Batches without a flow draw 0.42.0's pixels, at +0.022 ms (lit) and +0.033 ms (`SURFACE_WATER`) a
+screen against 0.42.0's shaders (1.854 and 2.733 ms for the eight, so that frame is 9.5 % slower; in four runs
++0.022-0.031 and +0.017-0.033 ms, the noise about 0.015): the flow's branch round the albedo and normal reads, which two
+other shapes of the reads didn't make cheaper (RFC 0035's "Cost"). At 960 x 600 only `SURFACE_WATER`'s flow (+0.059 ms)
+stands out of the noise. The lean files are unchanged: the phone pays nothing.
 
 #### Tests
 

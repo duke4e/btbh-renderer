@@ -174,18 +174,22 @@ water's cost.
 | **A screen without a flow,** against 0.42.0's shaders | **+0.022 ms** (+0.010) | **+0.033 ms** (+0.001) |
 
 No other GPU work ran (another session's game had run on the GPU during the first try; that run was dropped, and
-the others checked that none ran before and after). Repeated, a screen with a flow came out +0.027-0.029 ms (lit) and
-+0.208-0.220 ms (`SURFACE_WATER`) at 1920 x 1080; without a flow against 0.42.0's shaders +0.022 ms twice (lit) and
-+0.029-0.033 ms. The build's shaders timed against themselves read -0.004 and -0.005 ms, and the experiments below that
-should read 0 read -0.014 to +0.016 ms: differences under about 0.015 ms a screen are noise.
+the others checked that none ran before and after). Repeated, a screen with a flow came out +0.024-0.029 ms (lit) and
++0.199-0.222 ms (`SURFACE_WATER`) at 1920 x 1080; a screen without a flow against 0.42.0's shaders, in four runs,
++0.022-0.031 ms (lit) and +0.017-0.033 ms (`SURFACE_WATER`). The build's shaders timed against themselves read -0.004
+and -0.005 ms, and the experiments below that should read 0 read -0.014 to +0.016 ms: differences under about 0.015
+ms a screen are noise.
 
 Where the cost of a batch without a flow comes from (each experiment compiled into the `_2d_shadows` file and timed
 against the build's): without the foam's whitening, without its roughening, or without the waves' second evaluation,
-nothing measurable changes; without the flow's branch round the albedo and normal reads it all goes (the compiler then
-folds away the rest of the flow too). Reading the two unconditionally before the branch (and again inside it for a
-flow) took about half of it (0.012 ms, within the noise) for two more reads on a flowing pixel, so it isn't in. A
-lit pixel without a flow thus costs about 1 % more on this GPU (v2's frames: some 0.02-0.08 ms at 1080p, at one to
-three screens of lit overdraw).
+nothing measurable changes; without the flow's branch round the albedo and normal reads it all goes, but the compiler
+then folds away the rest of the flow too. Two other shapes of those reads, each timed against 0.42.0's shaders in the
+build's place, did no better: the unmoved reads first and the flow's two in a branch after them (two more reads on a
+flowing pixel) +0.022 ms (lit) and +0.022 ms; phase 0's reads outside any branch, at a coordinate a branch moves,
++0.034-0.039 ms and +0.032-0.040 ms. So the shader keeps its shape. Without a flow the eight layers' frame is about
+9.5 % slower than 0.42.0's (lit 1.854 → 2.030 ms, `SURFACE_WATER` 2.733 → 2.999 ms): each layer there shades every
+pixel and the frame does little else. In v2's frames at 1080p, at one to three screens of lit overdraw, it comes to
+some 0.02-0.09 ms on this GPU.
 
 What it costs where:
 - **Batches without a flow:** the branch above, about 0.02-0.03 ms a screen at 1080p on the RTX 3070 Ti; their pixels
