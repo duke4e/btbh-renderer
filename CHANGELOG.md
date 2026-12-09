@@ -55,6 +55,13 @@ Additive: a host that calls none of it draws and uploads as 0.41.0, to the byte.
 - `BTBHGPUStagingStats.reserved` has 6 entries (8 before): a host that reads or zeroes `reserved[6]` or `[7]` by index
   changes that; the size and every other field's offset are 0.41.0's.
 
+#### Fixed
+
+- Pre-existing (since 0.11.0's staging budget and 0.26.1's upload batch), found by the staging trim's review: when the
+  pool's fence list couldn't grow (out of memory), a pooled upload or batch was waited for instead, but its ranges were
+  handed back before the wait. Another thread's upload could restart one of its chunks while the copy still read it,
+  or a trim drop it as idle. The ranges now stay lent until the wait returns.
+
 #### Tests
 
 - `btbh_gpu_load_reserves_smoke`: the trim's refusals (nothing dropped, the report untouched); a pool grown by uploads

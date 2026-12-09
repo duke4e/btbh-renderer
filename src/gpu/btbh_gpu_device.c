@@ -1741,6 +1741,21 @@ static void btbh_gpu_staging_poll(void) {
     }
 }
 
+/* Makes room in the fence list for one more submission's fence. False when out of memory. (Lock held.) */
+static bool btbh_gpu_staging_fence_room(void) {
+    if (btbh_gpu_staging_fence_count < btbh_gpu_staging_fence_capacity) {
+        return true;
+    }
+    const uint32_t capacity = btbh_gpu_staging_fence_capacity == 0u ? 64u : btbh_gpu_staging_fence_capacity * 2u;
+    BTBHGPUStagingFence *fences = SDL_realloc(btbh_gpu_staging_fences, capacity * sizeof(*btbh_gpu_staging_fences));
+    if (fences == NULL) {
+        return false;
+    }
+    btbh_gpu_staging_fences = fences;
+    btbh_gpu_staging_fence_capacity = capacity;
+    return true;
+}
+
 /* Whether chunk `index` can start again from 0: nothing lent, every upload that read it finished. (Lock held,
    polled.) */
 static bool btbh_gpu_staging_idle(uint32_t index) {
@@ -2446,6 +2461,16 @@ bool btbh_gpu_staging_submit_into(
         }
     }
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    /* (Out of memory for the fence list: this upload is waited for instead. Its ranges stay lent until the wait returns,
+       so no other thread restarts or drops their chunks while the copy may still read them; before 0.42.0 they were
+       handed back first.) */
+    const bool unlisted = fence != NULL && !btbh_gpu_staging_fence_room();
+    if (unlisted) {
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+        SDL_ReleaseGPUFence(device, fence);
+        SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    }
     for (uint32_t index = 0u; index < transfer_count; ++index) {
         if (chunks[index] != BTBH_GPU_STAGING_CHUNKS) {
             btbh_gpu_staging_chunks[chunks[index]].lent -= 1u;
@@ -2468,19 +2493,11 @@ bool btbh_gpu_staging_submit_into(
         SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
         return false;
     }
-    if (btbh_gpu_staging_fence_count == btbh_gpu_staging_fence_capacity) {
-        const uint32_t capacity = btbh_gpu_staging_fence_capacity == 0u ? 64u : btbh_gpu_staging_fence_capacity * 2u;
-        BTBHGPUStagingFence *fences =
-            SDL_realloc(btbh_gpu_staging_fences, capacity * sizeof(*btbh_gpu_staging_fences));
-        if (fences == NULL) {
-            /* (Out of memory: this upload is waited for instead.) */
-            SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
-            (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
-            SDL_ReleaseGPUFence(device, fence);
-            return true;
-        }
-        btbh_gpu_staging_fences = fences;
-        btbh_gpu_staging_fence_capacity = capacity;
+    if (unlisted) {
+        /* (Its chunks' last serials stay finished ones. A budget lowered meanwhile.) */
+        btbh_gpu_staging_trim(btbh_gpu_staging_budget);
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        return true;
     }
     btbh_gpu_staging_submitted_serial += 1u;
     btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].fence = fence;
@@ -2729,6 +2746,15 @@ static bool btbh_gpu_staging_submit_batch(
         return submitted;
     }
     SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    /* (Out of memory for the fence list: this batch is waited for instead, its ranges lent until the wait returns, as
+       btbh_gpu_staging_submit_into's.) */
+    const bool unlisted = submitted && !btbh_gpu_staging_fence_room();
+    if (unlisted) {
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
+        SDL_ReleaseGPUFence(device, fence);
+        SDL_LockSpinlock(&btbh_gpu_staging_lock);
+    }
     for (uint32_t index = 0u; index < BTBH_GPU_STAGING_CHUNKS; ++index) {
         /* (A chunk with ranges lent is never dropped, so it is still the one they came from.) */
         if (ranges[index] > 0u && btbh_gpu_staging_chunks[index].transfer != NULL) {
@@ -2751,19 +2777,11 @@ static bool btbh_gpu_staging_submit_batch(
         SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
         return false;
     }
-    if (btbh_gpu_staging_fence_count == btbh_gpu_staging_fence_capacity) {
-        const uint32_t capacity = btbh_gpu_staging_fence_capacity == 0u ? 64u : btbh_gpu_staging_fence_capacity * 2u;
-        BTBHGPUStagingFence *fences =
-            SDL_realloc(btbh_gpu_staging_fences, capacity * sizeof(*btbh_gpu_staging_fences));
-        if (fences == NULL) {
-            /* (Out of memory: this batch is waited for instead; its chunks' last serials stay finished ones.) */
-            SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
-            (void)SDL_WaitForGPUFences(device, true, &fence, 1u);
-            SDL_ReleaseGPUFence(device, fence);
-            return true;
-        }
-        btbh_gpu_staging_fences = fences;
-        btbh_gpu_staging_fence_capacity = capacity;
+    if (unlisted) {
+        /* (Its chunks' last serials stay finished ones.) */
+        btbh_gpu_staging_trim(btbh_gpu_staging_budget);
+        SDL_UnlockSpinlock(&btbh_gpu_staging_lock);
+        return true;
     }
     btbh_gpu_staging_submitted_serial += 1u;
     btbh_gpu_staging_fences[btbh_gpu_staging_fence_count].fence = fence;
