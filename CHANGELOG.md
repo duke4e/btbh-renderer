@@ -6,6 +6,73 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.43.0: The water flow map (RFC 0035, v2's flowing water)
+
+On `feature/0.43.0-water-flow` (from `master` at `5c1ee681c`, v0.42.0), asked for by Be The Bullet Hell v2 (its n197
+water flow experiment, 2026-12-09) through the coordinator. v2 simulates a 2D flow over its water in a window round the
+view (a 96 x 96 RGBA8 texture, 30 updates a second): a kaiju wading a river, a boat or a blast leave eddies and wakes.
+Its water's own normal map, foam map and waves drifted uniformly under them; now the scene shader reads the flow.
+Additive and opt-in: a batch without a flow draws as 0.42.0, byte for byte. The 24 full scene fragment files change;
+the 20 lean files and the other 120 shaders are 0.42.0's to the byte (SPIR-V, MSL and reflection).
+
+#### Added
+
+- **`BTBHGPUSceneWaterFlow` and `BTBHGPUSceneGeometryBatch.water_flow`** (after `height_lift`: the batch is 296 bytes on
+  64-bit; `BTBH_GPU_HAS_SCENE_WATER_FLOW`): a host-owned flow map (RGBA8 UNORM 2D, linear: rg the velocity along world
+  x and z as `0.5 + v / (2 * speed_scale)`, b foam, a coverage), where it lies on the flat world (`world_to_uv`), the
+  mesh's texture coordinate per world unit (`texture_per_world`, times the batch's `uv_scale`), `speed_scale`, `period`,
+  `strength` (in texture repeats, 0..1), `foam` and `time` (the host's clock). 64 bytes. The renderer reads it during
+  the present only, so one flow serves every water batch of a frame.
+- **The scene shader: Vlachos' two phases** (`production_model.frag.hlsl`, under `#if !BTBH_LEAN`, behind a uniform
+  branch). The flow map is read at the flat world position (after the height lift, before the curvature) at its first
+  mip; each phase moves the texture coordinate back along the flow by its age (`p0 = fract(time / period)`, `p1 =
+  fract(p0 + 1/2)`, worked out on the CPU in double), shortened to `strength` repeats; the albedo (with its alpha) and
+  the normal map are read at both and blended by `w = |1 - 2 p0|` (the normals with z rebuilt, renormalized); emission
+  and the ORM keep the unmoved coordinate. Foam takes the albedo toward white and the roughness toward 1.
+  `SURFACE_WATER` and `PIXEL_WATER` evaluate their waves at both phases' moved world positions where the flow moves the
+  pixel, and take the foam on their crests.
+- **No new shader file, register or pipeline kind:** the flow map borrows the world detail's albedo slot (with the
+  renderer's clamped, linear sampler) and its parameters ride in `BatchExtension` (`world_detail_tiles`,
+  `world_detail_controls`, a new `world_detail_mode.x` bit 32 and `water_flow_phases`, which the lean files' push
+  stops before). An unlit see-through batch with a flow leaves the fast unlit shader for the scene shader's unlit path
+  (also in a lean frame, there with its lean file), as one with a world detail does; prewarm a template with its flow.
+- **The present's refusals** (`BTBH_GPU_INVALID_ARGUMENT`, "GPU scene batch N: water_flow: ...", in every present,
+  render-to-target and prewarm): `flow` NULL, another window's, destroyed, an array, a heightfield, sRGB or not RGBA8
+  UNORM; a field not finite; `period` 0 or less; `flags` or `reserved` not 0; a flow beside a world-detail texture or a
+  `world_detail_table` with `map_layers`, or on a `REFRACT`, `LIT_PARTICLE` or `FX_CARD` surface. Scene shaders from
+  before 0.43.0 (whose fragment file or the frame's variant doesn't name `water_flow_phases`) fail the present naming
+  the file (SPIR-V; a Metal library isn't checked).
+- **Lean frames ignore the flow** (the request's first option): a flowing batch draws as without it. A one-phase lean
+  path is RFC 0035's phase 2, after a Xiaomi run.
+
+#### Cost
+
+On the RTX 3070 Ti (Vulkan, `BTBH_SMOKE_BENCH=flow`, the machine's lock held, nothing else on the GPU): eight
+coplanar screen-filling layers at 1920 x 1080 under the sun's soft shadow, the fastest frame of 10 turns. A screen of
+lit water with a moving flow costs +0.027 ms (2.030 → 2.247 ms for the eight), one of `SURFACE_WATER` +0.208 ms (2.999
+-> 4.662 ms: its waves twice). Batches without a flow draw 0.42.0's pixels, at +0.022 ms (lit) and +0.033 ms
+(`SURFACE_WATER`) a screen against 0.42.0's shaders (1.854 and 2.733 ms for the eight; repeated +0.022 and +0.029; the
+noise about 0.015): the flow's branch round the albedo and normal reads (RFC 0035's "Cost" has the experiments). At 960
+x 600 only `SURFACE_WATER`'s flow (+0.059 ms) stands out of the noise. The lean files are unchanged: the phone pays
+nothing.
+
+#### Tests
+
+- `btbh_gpu_water_flow_test` (new, no GPU, 16,439 checks): the refusals' messages; the phases (exact quarters,
+  negative times, 4001 clocks whose resets weigh 0, an hour-long clock); the block; the C copy of the shader's
+  displacements (a 0 moves nothing to the bit, 128 a 255th, the units, the clamp with its world share, the foam) and
+  the blend's continuity across the resets.
+- `btbh_gpu_scene_order_test`: the batch 296 bytes, `water_flow` at 288, in the run key, the macro.
+- `btbh_gpu_water_flow_smoke` (new, in `check.ps1` and `check.sh`): 16 scenes without a flow (lit under every shadow
+  and the cascades, see-through, unlit, unlit see-through, `SURFACE_WATER` under three shadows, `PIXEL_WATER`, `ICE`, a
+  cover, the height fade, a world detail, a table) byte for byte as 0.42.0's shaders draw them
+  (`BTBH_WATER_FLOW_BASELINE_SHADER_DIR`); a flow that moves nothing (a 0, speed 0) byte for byte as none; a nearly
+  still one within 6 levels; a moving flow against the plane without one with its `uv_offset` moved by the C copy's
+  displacement; the half period's symmetry; the resets' continuity; a flow on half the map; foam whitens; 17 refusals;
+  old shaders. `BTBH_SMOKE_BENCH=flow` times it.
+- The identity runs: the 11 smokes that dump their pictures, plain and under `BTBH_GPU_SCENE_RUNS=verify`, 842
+  pictures against 0.42.0's core and shaders, none differ; the lean shaders byte for byte.
+
 ## [0.42.0] — 2026-12-09
 
 0.42.0: two calls for Be The Bullet Hell v2. The kept bone palette: `btbh_gpu_window_animation_pose_kept_palette` copies

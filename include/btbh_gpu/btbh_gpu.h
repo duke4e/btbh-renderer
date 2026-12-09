@@ -1441,11 +1441,13 @@ enum {
  *   fast unlit shader (below). The shadow maps, the depth prepass and the cascades' material sources take the batch
  *   unmoved (the alpha cut-off there at the unmoved coordinate).
  * - Cost: on a flowing batch's pixels one read of the flow map and a second read of the albedo and the normal map
- *   (the water surfaces: their waves twice); nothing on any other batch. No new shader or pipeline: a batch with a
- *   flow draws with the pipelines it draws with without one, except that an unlit see-through batch leaves the fast
- *   unlit pipeline for the scene shader's (in a lean frame too), as it does with a world detail: prewarm such a batch
- *   with its flow set, and keep its unlit see-through batches without one on a lean frame, where the flow shows
- *   nothing and the scene shader costs more than the fast unlit one.
+ *   (the water surfaces: their waves twice): on the RTX 3070 Ti at 1920x1080 about 0.03 ms more for a screen of lit
+ *   water, 0.21 ms for one of SURFACE_WATER. Batches without a flow draw 0.42.0's pixels with the same shader, about
+ *   0.02-0.03 ms a screen slower than 0.42.0's (the flow's branch: RFC 0035's "Cost"). No new shader or pipeline: a
+ *   batch with a flow draws with the pipelines it draws with without one, except that an unlit see-through batch
+ *   leaves the fast unlit pipeline for the scene shader's (in a lean frame too), as it does with a world detail:
+ *   prewarm such a batch with its flow set, and keep its unlit see-through batches without one on a lean frame, where
+ *   the flow shows nothing and the scene shader costs more than the fast unlit one.
  * The host owns it; the renderer reads it during the present call only, so one flow can serve every water batch of a
  * frame (v2: its simulation window's texture, updated with btbh_gpu_texture_update_rgba8_ex). 64 bytes on 64-bit. */
 typedef struct BTBHGPUSceneWaterFlow {
