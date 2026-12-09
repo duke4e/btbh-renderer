@@ -6,7 +6,49 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.42.0: the kept bone palette (v2's rays at a kaiju's body)
+## [0.42.0] — 2026-12-09
+
+0.42.0: two calls for Be The Bullet Hell v2. The kept bone palette: `btbh_gpu_window_animation_pose_kept_palette` copies
+a pose's palette from the palettes the window keeps across presents, the same bits as
+`btbh_gpu_animation_pose_sample_skin`, or samples it once and keeps it for the window's next draw, so a read and a draw
+of the same samples cost one sample between them (v2's rays at a kaiju's posed body read the palette every few frames:
+15-45 µs a read on the PC, about 145 µs on its Xiaomi). The staging trim: `btbh_gpu_window_staging_trim` drops the
+upload staging pool's idle unreserved chunks at a moment the host picks (v2: a load screen's end, its pool 104 MiB of
+idle host-visible chunks after the load), capped per call to spread the frees, with a report, and
+`BTBHGPUStagingStats.dropped_unpresented_bytes` estimates what SDL has still to free. Also fixed: a fence list that
+failed to grow could let a chunk the GPU may still read be lent again. Additive and opt-in: a host that calls neither
+draws and uploads as 0.41.0. No shader changes (164, byte for byte).
+
+The renderer's checks on the release (the candidate `23b278f9d`): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 98/98 on
+each feature branch, on the candidate and on the release, 164 shaders. Two independent reviews, one for each feature
+(the kept palette `8c13755d0`: 0 bugs, 3 risks, 6 doc errors; the staging trim `a195efc27`: 1 bug, 4 risks, 8 nits),
+their findings fixed before the candidate (each section's review, below).
+
+Be The Bullet Hell v2 ran the release's guards (its main on 0.42.0 at `93c0d344a`, its landing gate passing on
+`23b278f9d` with 2,555 tests and its UI tour; the kept palette in its kaiju fade, reading the skins the kaiju draws; the
+trim at keep 0 and at most 32 MiB a call, one call a presented load-screen frame, the title held black until
+`dropped_unpresented_bytes` is 0, at most 4 frames):
+- Windows (Vulkan): every palette read copied (`*sampled` 0, none refused), about 2 µs a read; the pose's share of the
+  fade 11.4-15.8 → 2.0-2.6 µs a frame; 3,124 reads checked against a fresh sample, every one equal. The trim takes the
+  pool from 16 chunks (80-108 MiB) to the 4 reserved (32 MiB); `dropped_unpresented_bytes` reached 0 2 presented frames
+  after the last call.
+- The Xiaomi 12X (Adreno 650, Low; v2 `93c0d344a`, the Mac's run, A/B in one APK): the kept palette, 3 runs an arm,
+  copied 3,401-3,421 reads a run (none sampled, the first second included; none refused); the pose's share of the fade
+  48.7-51.0 → 11.3-12.0 µs a frame (`BTBH_FADE_KEPT_PALETTE=0` against on), the reads alone 42.1-43.7 → 3.8-4.2 µs; the
+  whole fade 171-177 → 127-134 µs a frame (−26 %), its worst second's median 532-562 → 329-342 µs; 1,021 reads checked
+  against a fresh sample, every one equal. The trim, 5 runs: the pool from 15 chunks (136 MiB) to the 4 reserved (32
+  MiB) in 4 calls at frames 0-3, 0.01-0.03 ms a call, no lent chunk kept; `dropped_unpresented_bytes` reached 0 2
+  presented frames after the last call in every run; SDL freed 32 + 32 + 40 MiB by frame 3's present, which took 1-4.5
+  ms longer, behind the black title. After the picker opens the driver's graphics memory is 54-55 MiB against 126-127
+  MiB without the trim (−72 MiB; meminfo's Graphics −68.5 MiB); no `staging grew` line, no crash.
+- The Mac (macOS, Metal, M4 Pro), gate C on `23b278f9d`: `tools/check.sh` 98/98 in 3 min 24 s (the 2 TAAU smokes
+  skipped, as on 0.41.0; 164 SPIR-V, 155 metallib), the trim's and the kept palette's tests among them; the Swift suite
+  317 passed, 0 failed, 1 skipped (as before) in both build systems, `testStagingTrimThroughSwift` among them.
+
+CHIMERA, Tyrian3D and v1: no code change. A host that mirrors `BTBHGPUStagingStats` (v2's FFI does) takes the new field
+at byte 64 and 6 reserved words.
+
+### The kept bone palette (v2's rays at a kaiju's body)
 
 On `feature/0.42.0-kept-palette` (from `master` at `302a8013a`, v0.41.0), asked for by Be The Bullet Hell v2 through
 the coordinator. v2 aims CPU rays at a kaiju's posed body: 22-32 capsules a model, placed from the bone palette every
@@ -99,7 +141,7 @@ An independent review of `8c13755d0` (0 bugs, 3 risks, 6 doc errors and nits, 4 
   nothing, evicts nothing and leaves the use open (the scene's store then keeps its palette, evicting them); a palette
   over the budget or of no joints never.
 
-### 0.42.0: the staging trim (v2's memory back at a load screen's end)
+### The staging trim (v2's memory back at a load screen's end)
 
 On `feature/0.42.0-staging-trim` (from `master` at `302a8013a`, v0.41.0), asked for by Be The Bullet Hell v2 through
 the coordinator. v2's phone rule is to allocate on load screens only, which 0.41.0 reached. After its load the upload
