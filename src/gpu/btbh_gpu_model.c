@@ -8154,6 +8154,32 @@ static bool btbh_gpu_bone_palette_cache_grow(BTBHGPUBonePaletteCache *cache) {
     return true;
 }
 
+/* Places a copy of `matrices` under `key` in `block` (key->joint_count matrices, counted in held_matrices already),
+   used in this use. The key isn't kept yet, and the slots have room. */
+static void btbh_gpu_bone_palette_cache_insert(
+    BTBHGPUBonePaletteCache *cache,
+    const BTBHGPUBonePaletteKey *key,
+    float *block,
+    const float *matrices
+) {
+    const uint32_t joint_count = key->joint_count;
+    (void)memcpy(block, matrices, (size_t)joint_count * 16u * sizeof(float));
+    const uint32_t hash = btbh_gpu_bone_palette_hash(key);
+    const uint32_t mask = cache->slot_count - 1u;
+    uint32_t index = hash & mask;
+    while (cache->slots[index].last_use != 0u) {
+        index = (index + 1u) & mask;
+    }
+    BTBHGPUBonePaletteEntry *entry = &cache->slots[index];
+    entry->key = *key;
+    entry->matrices = block;
+    entry->hash = hash;
+    entry->last_use = cache->use;
+    cache->entry_count += 1u;
+    cache->matrix_count += joint_count;
+    cache->stored_this_use += 1u;
+}
+
 void btbh_gpu_bone_palette_cache_store(
     BTBHGPUBonePaletteCache *cache,
     const BTBHGPUBonePaletteKey *key,
@@ -8204,21 +8230,43 @@ void btbh_gpu_bone_palette_cache_store(
         }
         cache->held_matrices += joint_count;
     }
-    (void)memcpy(block, matrices, (size_t)joint_count * 16u * sizeof(float));
-    const uint32_t hash = btbh_gpu_bone_palette_hash(key);
-    const uint32_t mask = cache->slot_count - 1u;
-    uint32_t index = hash & mask;
-    while (cache->slots[index].last_use != 0u) {
-        index = (index + 1u) & mask;
+    btbh_gpu_bone_palette_cache_insert(cache, key, block, matrices);
+}
+
+bool btbh_gpu_bone_palette_cache_store_if_room(
+    BTBHGPUBonePaletteCache *cache,
+    const BTBHGPUBonePaletteKey *key,
+    const float *matrices
+) {
+    if (cache == NULL ||
+        key == NULL ||
+        matrices == NULL ||
+        key->joint_count == 0u ||
+        key->joint_count > BTBH_GPU_BONE_PALETTE_BUDGET ||
+        cache->full_use == cache->use ||
+        btbh_gpu_bone_palette_cache_find(cache, key) != NULL) {
+        return false;
     }
-    BTBHGPUBonePaletteEntry *entry = &cache->slots[index];
-    entry->key = *key;
-    entry->matrices = block;
-    entry->hash = hash;
-    entry->last_use = cache->use;
-    cache->entry_count += 1u;
-    cache->matrix_count += joint_count;
-    cache->stored_this_use += 1u;
+    if (((size_t)cache->entry_count + 1u) * 2u > cache->slot_count &&
+        !btbh_gpu_bone_palette_cache_grow(cache)) {
+        return false;
+    }
+    const uint32_t joint_count = key->joint_count;
+    /* A spare of its size, else a new block within what the budget has left: no spare is freed, no palette evicted,
+       and full_use stays as it is. */
+    float *block = btbh_gpu_bone_palette_cache_take_spare(cache, joint_count);
+    if (block == NULL) {
+        if (cache->held_matrices + joint_count > BTBH_GPU_BONE_PALETTE_BUDGET) {
+            return false;
+        }
+        block = malloc((size_t)joint_count * 16u * sizeof(float));
+        if (block == NULL) {
+            return false;
+        }
+        cache->held_matrices += joint_count;
+    }
+    btbh_gpu_bone_palette_cache_insert(cache, key, block, matrices);
+    return true;
 }
 
 void btbh_gpu_bone_palette_cache_read(
@@ -8270,4 +8318,46 @@ void btbh_gpu_bone_palette_cache_destroy(BTBHGPUBonePaletteCache *cache) {
     free(cache->spares);
     free(cache->slots);
     free(cache);
+}
+
+/* Public since 0.42.0 (btbh_gpu.h): a pose's palette as btbh_gpu_scene_prepare_bones finds or samples it for a batch of
+   the pose, in the window's kept palettes. It begins no use (only a scene or a frame does) and makes no cache: a find
+   marks the palette used in the cache's current use, as the scene's does. A miss keeps its palette only where there is
+   room (btbh_gpu_bone_palette_cache_store_if_room, since the 0.42.0 review): a read that runs between a frame's finish
+   and the next frame's scene must not evict the palettes that scene is about to copy, nor stop its stores. */
+uint32_t btbh_gpu_window_animation_pose_kept_palette(
+    BTBHGPUWindow *window,
+    const BTBHGPUAnimationPose *pose,
+    uint32_t skin_index,
+    float *matrices,
+    uint32_t matrix_capacity,
+    uint8_t *sampled
+) {
+    if (window == NULL || pose == NULL || matrices == NULL) {
+        return 0u;
+    }
+    /* The scene's joint count and key for the pose (its batch's library, clip and time are unread). */
+    const uint32_t joint_count = btbh_gpu_animation_pose_skin_joint_count(pose, skin_index);
+    BTBHGPUBonePaletteKey key;
+    if (joint_count == 0u ||
+        matrix_capacity < joint_count ||
+        !btbh_gpu_bone_palette_key(NULL, pose, 0u, 0.0f, skin_index, joint_count, &key)) {
+        return 0u;
+    }
+    const float *kept = btbh_gpu_bone_palette_cache_find(window->bone_palette_cache, &key);
+    if (kept != NULL) {
+        (void)memcpy(matrices, kept, (size_t)joint_count * 16u * sizeof(float));
+        if (sampled != NULL) {
+            *sampled = 0u;
+        }
+        return joint_count;
+    }
+    if (btbh_gpu_animation_pose_sample_skin(pose, skin_index, matrices, joint_count) == 0u) {
+        return 0u;
+    }
+    (void)btbh_gpu_bone_palette_cache_store_if_room(window->bone_palette_cache, &key, matrices);
+    if (sampled != NULL) {
+        *sampled = 1u;
+    }
+    return joint_count;
 }

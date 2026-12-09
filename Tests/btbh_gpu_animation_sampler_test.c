@@ -15,7 +15,9 @@
  *   the same failures: a clip v0.15.0 can't read at one time it can't read at any;
  * - each clip's palette for each skin, and blends of two and three clips through a pose, against v0.15.0's.
  * Then the palettes kept across presents (btbh_gpu_bone_palette_cache): keys, hits, eviction by age and by budget
- * checked against a model of it, a pose's key. Prints each glTF's decoded bytes. */
+ * checked against a model of it, a pose's key; and (0.42.0) a pose's palette read from them,
+ * btbh_gpu_window_animation_pose_kept_palette (test_kept_palette). Prints each glTF's decoded bytes and the time of a
+ * kept read against a sample. */
 #undef NDEBUG
 
 #include "btbh_gpu_internal.h"
@@ -1390,6 +1392,70 @@ static void test_palette_cache(void) {
     btbh_gpu_bone_palette_cache_destroy(NULL);
 }
 
+/* The kept palette read's store (btbh_gpu_bone_palette_cache_store_if_room, since 0.42.0's review): a spare block of
+   the palette's size or room the budget has left, else nothing; it never frees a spare, evicts a palette or marks the
+   use full, where the scene's store evicts the palettes unused the longest. */
+static void test_store_if_room(void) {
+    enum { SMALL = 11u, BIG = 4096u };
+    float small[SMALL * 16u];
+    fill_palette(small, SMALL, 5.0f);
+    float *big = malloc((size_t)BIG * 16u * sizeof(float));
+    assert(big != NULL);
+    fill_palette(big, BIG, 3.0f);
+    BTBHGPUBonePaletteCache *slot = NULL;
+    BTBHGPUBonePaletteCache *cache = btbh_gpu_bone_palette_cache_begin(&slot, false, true);
+    assert(cache != NULL);
+    assert(!btbh_gpu_bone_palette_cache_store_if_room(NULL, NULL, small));
+    /* Use 1: a small palette and big ones that fill the budget with it (11 + 7 * 4096 + 4085 matrices). */
+    const BTBHGPUBonePaletteKey a = test_key(100u, 1u, SMALL);
+    assert(btbh_gpu_bone_palette_cache_store_if_room(cache, &a, small));
+    assert(!btbh_gpu_bone_palette_cache_store_if_room(cache, &a, small));
+    BTBHGPUBonePaletteKey bigs[8];
+    for (uint32_t index = 0u; index < 8u; ++index) {
+        bigs[index] = test_key(200u + index, 2u, index < 7u ? BIG : BTBH_GPU_BONE_PALETTE_BUDGET - SMALL - 7u * BIG);
+        assert(btbh_gpu_bone_palette_cache_store_if_room(cache, &bigs[index], big));
+    }
+    size_t blocks = 0u;
+    btbh_gpu_bone_palette_cache_read(cache, NULL, NULL, &blocks, NULL);
+    assert(blocks == BTBH_GPU_BONE_PALETTE_BUDGET && kept_palettes(cache) == 9u);
+    const BTBHGPUBonePaletteKey c = test_key(300u, 3u, SMALL);
+    const BTBHGPUBonePaletteKey d = test_key(301u, 3u, SMALL);
+    assert(!btbh_gpu_bone_palette_cache_store_if_room(cache, &c, small));
+    /* Uses 2-9 use the big palettes; use 10 drops the small one (unused for 8 uses), its block a spare. */
+    for (uint32_t use = 2u; use < 10u; ++use) {
+        cache = next_frame(&slot);
+        /* Every palette of the last use can be evicted now; full, the read's store still evicts none. */
+        assert(!btbh_gpu_bone_palette_cache_store_if_room(cache, &d, big));
+        assert(kept_palettes(cache) == 9u);
+        for (uint32_t index = 0u; index < 8u; ++index) {
+            assert(btbh_gpu_bone_palette_cache_find(cache, &bigs[index]) != NULL);
+        }
+    }
+    cache = next_frame(&slot);
+    assert(kept_palettes(cache) == 8u && btbh_gpu_bone_palette_cache_find(cache, &a) == NULL);
+    btbh_gpu_bone_palette_cache_read(cache, NULL, NULL, &blocks, NULL);
+    assert(blocks == BTBH_GPU_BONE_PALETTE_BUDGET);
+    /* The spare of its size takes a palette; then nothing is left, and nothing is evicted. */
+    assert(btbh_gpu_bone_palette_cache_store_if_room(cache, &c, small));
+    assert(memcmp(btbh_gpu_bone_palette_cache_find(cache, &c), small, sizeof(small)) == 0);
+    assert(!btbh_gpu_bone_palette_cache_store_if_room(cache, &d, small));
+    assert(kept_palettes(cache) == 9u && btbh_gpu_bone_palette_cache_find(cache, &d) == NULL);
+    /* The use isn't marked full: the scene's store keeps d, evicting the big palettes (last used in use 9). */
+    btbh_gpu_bone_palette_cache_store(cache, &d, small);
+    assert(btbh_gpu_bone_palette_cache_find(cache, &d) != NULL && kept_palettes(cache) == 2u);
+    for (uint32_t index = 0u; index < 8u; ++index) {
+        assert(btbh_gpu_bone_palette_cache_find(cache, &bigs[index]) == NULL);
+    }
+    /* A palette over the budget, or of no joints: never. */
+    const BTBHGPUBonePaletteKey huge = test_key(400u, 4u, BTBH_GPU_BONE_PALETTE_BUDGET + 1u);
+    const BTBHGPUBonePaletteKey none = test_key(401u, 4u, 0u);
+    assert(!btbh_gpu_bone_palette_cache_store_if_room(cache, &huge, big));
+    assert(!btbh_gpu_bone_palette_cache_store_if_room(cache, &none, small));
+    assert(kept_palettes(cache) == 2u);
+    btbh_gpu_bone_palette_cache_destroy(slot);
+    free(big);
+}
+
 /* A pose's key: one sample takes the library's key at its clip and time; a blend a serial of its own, which stays
    while its samples are set again to the same bits and changes when they change. */
 static void test_pose_keys(const char *path) {
@@ -1557,6 +1623,430 @@ static void test_prepare_bones(const char *path) {
     btbh_gpu_animation_library_destroy(library);
 }
 
+/* ------------------------------------------------------------------ The kept palette read (since 0.42.0) */
+
+#if !defined(BTBH_GPU_HAS_ANIMATION_POSE_KEPT_PALETTE) || BTBH_GPU_HAS_ANIMATION_POSE_KEPT_PALETTE != 1
+#error "BTBH_GPU_HAS_ANIMATION_POSE_KEPT_PALETTE is defined (0.42.0)"
+#endif
+
+/* layered-rig.gltf: one skin of 11 joints over 12 nodes; its clips Walk, Dig and Wave; its arms nodes 8 and 9 under
+   the chest, node 7. */
+#define RIG_JOINTS 11u
+#define RIG_NODES 12u
+#define RIG_PALETTE_FLOATS (RIG_JOINTS * 16u)
+enum { RIG_WALK = 0, RIG_DIG = 1, RIG_WAVE = 2 };
+
+static bool is_sentinel(const float *values, size_t count) {
+    for (size_t index = 0u; index < count; ++index) {
+        if (memcmp(&values[index], &sentinel_bits, sizeof(float)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A scene of the window draws one batch of a model whose one primitive skin 0 skins, posed by `pose`, or by `library`
+   at the clip and time when pose is NULL: the scene's bones step with the window's kept palettes, as a present runs
+   it. Its palette into `palette`; returns the palettes it copied from the kept ones rather than sampled (0 or 1). */
+static uint32_t draw_rig(
+    BTBHGPUWindow *window,
+    BTBHGPUAnimationLibrary *library,
+    BTBHGPUAnimationPose *pose,
+    uint32_t clip,
+    float time,
+    float *palette
+) {
+    BTBHGPUModelPrimitive primitive;
+    memset(&primitive, 0, sizeof(primitive));
+    primitive.skin_index = 0;
+    BTBHGPUModel model;
+    memset(&model, 0, sizeof(model));
+    model.primitives = &primitive;
+    model.primitive_count = 1u;
+    BTBHGPUSceneGeometryBatch batch;
+    memset(&batch, 0, sizeof(batch));
+    batch.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
+    batch.model = &model;
+    batch.material_slot = -1;
+    batch.animation_library = library;
+    batch.animation_pose = pose;
+    batch.animation_index = clip;
+    batch.animation_time = time;
+    uint32_t *offsets = NULL;
+    float *matrices = NULL;
+    uint32_t geometries = 0u;
+    uint32_t bones = 0u;
+    uint32_t hits = UINT32_MAX;
+    assert(btbh_gpu_scene_prepare_bones_for_test(&batch, 1u, &window->bone_palette_cache, &offsets, &geometries,
+        &matrices, &bones, &hits));
+    assert(geometries == 1u && bones == RIG_JOINTS && offsets[0] == 0u && hits <= 1u);
+    memcpy(palette, matrices, RIG_PALETTE_FLOATS * sizeof(float));
+    free(matrices);
+    free(offsets);
+    return hits;
+}
+
+/* The window finishes a frame (btbh_gpu_window_finish_pending_frame's call): its kept palettes age a use. */
+static void finish_frame(BTBHGPUWindow *window) {
+    if (window->bone_palette_cache != NULL) {
+        (void)btbh_gpu_bone_palette_cache_begin(&window->bone_palette_cache, true, false);
+    }
+}
+
+/* sample_skin's palette of the rig's skin for the pose, over a sentinel. */
+static void rig_expected(const BTBHGPUAnimationPose *pose, float *palette) {
+    fill_sentinel(palette, RIG_PALETTE_FLOATS);
+    assert(btbh_gpu_animation_pose_sample_skin(pose, 0u, palette, RIG_JOINTS) != 0u);
+}
+
+/* A read of the rig's skin through the window, over a sentinel, *sampled 2 before it. */
+static uint32_t rig_read(BTBHGPUWindow *window, const BTBHGPUAnimationPose *pose, float *palette, uint8_t *sampled) {
+    fill_sentinel(palette, RIG_PALETTE_FLOATS);
+    *sampled = 2u;
+    return btbh_gpu_window_animation_pose_kept_palette(window, pose, 0u, palette, RIG_JOINTS, sampled);
+}
+
+static uint32_t window_kept_palettes(const BTBHGPUWindow *window) {
+    return kept_palettes(window->bone_palette_cache);
+}
+
+/* The rig's mask 1: the arms whole, the chest half, nothing else. */
+static void set_arms_mask(BTBHGPUAnimationPose *pose, float chest) {
+    float weights[RIG_NODES];
+    for (uint32_t node = 0u; node < RIG_NODES; ++node) {
+        weights[node] = node == 8u || node == 9u ? 1.0f : 0.0f;
+    }
+    weights[7] = chest;
+    assert(btbh_gpu_animation_pose_set_mask(pose, 1u, weights, RIG_NODES) == 1u);
+}
+
+/* The time a read takes, kept and sampled, on the rig (a record, not a gate): the best of 10 rounds of 4000. */
+static void time_kept_palette(BTBHGPUWindow *window, BTBHGPUAnimationPose *const poses[3]) {
+    float palette[RIG_PALETTE_FLOATS];
+    const uint32_t rounds = 10u;
+    const uint32_t reads = 4000u;
+    /* [pose][0]: the kept read; [pose][1]: sample_skin. */
+    double best[3][2] = {{1e30, 1e30}, {1e30, 1e30}, {1e30, 1e30}};
+    uint8_t sampled = 2u;
+    for (uint32_t pose = 0u; pose < 3u; ++pose) {
+        /* Kept now, if it wasn't. */
+        assert(rig_read(window, poses[pose], palette, &sampled) == RIG_JOINTS);
+    }
+    for (uint32_t round = 0u; round < rounds; ++round) {
+        for (uint32_t pose = 0u; pose < 3u; ++pose) {
+            for (uint32_t way = 0u; way < 2u; ++way) {
+                bool read = true;
+                uint32_t copies = 0u;
+                const uint64_t start = SDL_GetPerformanceCounter();
+                for (uint32_t index = 0u; index < reads; ++index) {
+                    if (way == 0u) {
+                        read = btbh_gpu_window_animation_pose_kept_palette(window, poses[pose], 0u, palette,
+                            RIG_JOINTS, &sampled) == RIG_JOINTS && read;
+                        copies += sampled == 0u ? 1u : 0u;
+                    } else {
+                        read = btbh_gpu_animation_pose_sample_skin(poses[pose], 0u, palette, RIG_JOINTS) != 0u &&
+                            read;
+                    }
+                }
+                const uint64_t elapsed = SDL_GetPerformanceCounter() - start;
+                assert(read && (way == 1u || copies == reads));
+                const double microseconds =
+                    (double)elapsed * 1e6 / (double)SDL_GetPerformanceFrequency() / (double)reads;
+                best[pose][way] = microseconds < best[pose][way] ? microseconds : best[pose][way];
+            }
+        }
+    }
+    printf("kept palette read (layered-rig, the palette of 11 joints; best of %u rounds of %u; a record, not a gate): "
+           "one sample %.3f us kept, %.3f us sampled; a blend of 2 %.3f / %.3f us; layered (2, the arms' mask) "
+           "%.3f / %.3f us\n",
+           rounds, reads, best[0][0], best[0][1], best[1][0], best[1][1], best[2][0], best[2][1]);
+}
+
+/* btbh_gpu_window_animation_pose_kept_palette, on a window that holds only its kept palettes (the call reads nothing
+   else of it; its scenes are the scene's bones step on them, btbh_gpu_scene_prepare_bones_for_test): a pose of one
+   sample, a blend and a layered pose (layered-rig.gltf) give sample_skin's palette to the bit, sampled at the first
+   read and copied at the second; a scene that draws the pose after a read copies the read's palette and keeps no
+   other; a read after a draw copies the draw's; new samples or a new mask are sampled again; a pose of one sample
+   copies a library batch's palette at its clip and time, and a library batch copies a pose of one sample's; the reads
+   keep their palettes in use and begin no use of their own; a window without kept palettes samples every read and
+   makes none; the refusals return 0 and leave the matrices and *sampled as they were and keep nothing, also for each
+   clip and skin animation-samplers.gltf can't sample (where it can, the reads are sample_skin's too); with the budget
+   full of the last frame's palettes a read keeps and evicts nothing and the frame's scene still keeps its own (the
+   review's R1). Not here: a skin without joints (no fixture has one: glTF requires a skin's joints), the window's real
+   frame finish (it needs a GPU command buffer; finish_frame makes its one call). Prints the time of a read
+   (time_kept_palette). */
+static void test_kept_palette(void) {
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s/%s", BTBH_GPU_FIXTURE_DIR, "layered-rig.gltf");
+    BTBHGPUAnimationLibraryReport report;
+    memset(&report, 0, sizeof(report));
+    BTBHGPUAnimationLibrary *library = btbh_gpu_animation_library_load(path, &report);
+    assert(library != NULL && report.animation_count >= 3u);
+    assert(btbh_gpu_animation_library_skin_count(library) == 1u);
+    assert(btbh_gpu_animation_library_skin_joint_count(library, 0u) == RIG_JOINTS);
+    assert(btbh_gpu_animation_library_node_count(library) == RIG_NODES);
+
+    /* The poses: one sample (Dig), a blend (Walk and Dig), a layered pose (Walk, Wave on the arms' mask). */
+    BTBHGPUAnimationPose *single = btbh_gpu_animation_pose_create(library);
+    BTBHGPUAnimationPose *blend = btbh_gpu_animation_pose_create(library);
+    BTBHGPUAnimationPose *layered = btbh_gpu_animation_pose_create(library);
+    assert(single != NULL && blend != NULL && layered != NULL);
+    const uint32_t single_clip = RIG_DIG;
+    float single_time = 0.55f;
+    const float single_weight = 2.0f;
+    assert(btbh_gpu_animation_pose_set_samples(single, &single_clip, &single_time, &single_weight, 1u) == 1u);
+    const uint32_t blend_clips[2] = {RIG_WALK, RIG_DIG};
+    float blend_times[2] = {0.3f, 0.55f};
+    const float blend_weights[2] = {1.0f, 3.0f};
+    assert(btbh_gpu_animation_pose_set_samples(blend, blend_clips, blend_times, blend_weights, 2u) == 1u);
+    set_arms_mask(layered, 0.5f);
+    const uint32_t layered_clips[2] = {RIG_WALK, RIG_WAVE};
+    const float layered_times[2] = {0.3f, 0.2f};
+    const float layered_weights[2] = {1.0f, 1.0f};
+    const uint32_t layered_ids[2] = {0u, 1u};
+    assert(btbh_gpu_animation_pose_set_layered_samples(layered, layered_clips, layered_times, layered_weights,
+        layered_ids, 2u) == 1u);
+    BTBHGPUAnimationPose *const poses[3] = {single, blend, layered};
+
+    float expected[RIG_PALETTE_FLOATS];
+    float actual[RIG_PALETTE_FLOATS];
+    float drawn[RIG_PALETTE_FLOATS];
+    float before[RIG_PALETTE_FLOATS];
+    uint8_t sampled = 2u;
+    BTBHGPUWindow *window = calloc(1u, sizeof(*window));
+    assert(window != NULL);
+
+    /* A window that keeps no palettes yet: every read samples, and none is made. */
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        rig_expected(poses[index], expected);
+        for (uint32_t read = 0u; read < 2u; ++read) {
+            assert(rig_read(window, poses[index], actual, &sampled) == RIG_JOINTS && sampled == 1u);
+            assert(memcmp(actual, expected, sizeof(actual)) == 0);
+        }
+    }
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, single, 0u, actual, RIG_JOINTS, NULL) == RIG_JOINTS);
+    assert(window->bone_palette_cache == NULL);
+
+    /* A skinned scene makes them (a library batch, Walk at 0.8: sampled and kept). */
+    assert(draw_rig(window, library, NULL, RIG_WALK, 0.8f, drawn) == 0u);
+    assert(window->bone_palette_cache != NULL && window_kept_palettes(window) == 1u);
+
+    /* The read first: it samples and keeps; the next read and the draw copy, and nothing more is kept. */
+    for (uint32_t index = 0u; index < 3u; ++index) {
+        const uint32_t kept = window_kept_palettes(window);
+        rig_expected(poses[index], expected);
+        assert(rig_read(window, poses[index], actual, &sampled) == RIG_JOINTS && sampled == 1u);
+        assert(memcmp(actual, expected, sizeof(actual)) == 0);
+        assert(window_kept_palettes(window) == kept + 1u);
+        assert(rig_read(window, poses[index], actual, &sampled) == RIG_JOINTS && sampled == 0u);
+        assert(memcmp(actual, expected, sizeof(actual)) == 0);
+        assert(draw_rig(window, NULL, poses[index], 0u, 0.0f, drawn) == 1u);
+        assert(memcmp(drawn, expected, sizeof(drawn)) == 0);
+        assert(window_kept_palettes(window) == kept + 1u);
+    }
+    finish_frame(window);
+
+    /* New samples: the read samples them anew (sample_skin's new bits) and keeps them. */
+    rig_expected(blend, before);
+    blend_times[0] = 0.35f;
+    assert(btbh_gpu_animation_pose_set_samples(blend, blend_clips, blend_times, blend_weights, 2u) == 1u);
+    rig_expected(blend, expected);
+    assert(memcmp(expected, before, sizeof(expected)) != 0);
+    assert(rig_read(window, blend, actual, &sampled) == RIG_JOINTS && sampled == 1u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    assert(rig_read(window, blend, actual, &sampled) == RIG_JOINTS && sampled == 0u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    /* The same samples set again keep the key: copied. */
+    assert(btbh_gpu_animation_pose_set_samples(blend, blend_clips, blend_times, blend_weights, 2u) == 1u);
+    assert(rig_read(window, blend, actual, &sampled) == RIG_JOINTS && sampled == 0u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    /* A new mask the layered pose's samples name: sampled anew. */
+    rig_expected(layered, before);
+    set_arms_mask(layered, 0.25f);
+    rig_expected(layered, expected);
+    assert(memcmp(expected, before, sizeof(expected)) != 0);
+    assert(rig_read(window, layered, actual, &sampled) == RIG_JOINTS && sampled == 1u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    /* The draw first: it samples and keeps, the read copies. */
+    single_time = 0.6f;
+    assert(btbh_gpu_animation_pose_set_samples(single, &single_clip, &single_time, &single_weight, 1u) == 1u);
+    rig_expected(single, expected);
+    const uint32_t kept_before_draw = window_kept_palettes(window);
+    assert(draw_rig(window, NULL, single, 0u, 0.0f, drawn) == 0u);
+    assert(memcmp(drawn, expected, sizeof(drawn)) == 0);
+    assert(window_kept_palettes(window) == kept_before_draw + 1u);
+    assert(rig_read(window, single, actual, &sampled) == RIG_JOINTS && sampled == 0u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    /* A pose of one sample shares the library's key at its clip and time: a library batch's palette is copied. */
+    assert(draw_rig(window, library, NULL, RIG_WAVE, 0.4f, drawn) == 0u);
+    BTBHGPUAnimationPose *wave = btbh_gpu_animation_pose_create(library);
+    assert(wave != NULL);
+    const uint32_t wave_clip = RIG_WAVE;
+    const float wave_time = 0.4f;
+    const float wave_weight = 7.0f;
+    assert(btbh_gpu_animation_pose_set_samples(wave, &wave_clip, &wave_time, &wave_weight, 1u) == 1u);
+    rig_expected(wave, expected);
+    assert(rig_read(window, wave, actual, &sampled) == RIG_JOINTS && sampled == 0u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0 && memcmp(drawn, expected, sizeof(drawn)) == 0);
+    /* And the other way: a pose of one sample read first; a library batch at its clip and time copies the read's. */
+    BTBHGPUAnimationPose *dig = btbh_gpu_animation_pose_create(library);
+    assert(dig != NULL);
+    const uint32_t dig_clip = RIG_DIG;
+    const float dig_time = 0.9f;
+    const float dig_weight = 0.5f;
+    assert(btbh_gpu_animation_pose_set_samples(dig, &dig_clip, &dig_time, &dig_weight, 1u) == 1u);
+    rig_expected(dig, expected);
+    assert(rig_read(window, dig, actual, &sampled) == RIG_JOINTS && sampled == 1u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    const uint32_t kept_after_dig = window_kept_palettes(window);
+    assert(draw_rig(window, library, NULL, RIG_DIG, 0.9f, drawn) == 1u);
+    assert(memcmp(drawn, expected, sizeof(drawn)) == 0 && window_kept_palettes(window) == kept_after_dig);
+
+    /* A read is a use of its palette: one each frame keeps the blend's while the others age out. */
+    rig_expected(blend, expected);
+    for (uint32_t frame = 0u; frame < 3u * BTBH_GPU_BONE_PALETTE_MAX_AGE; ++frame) {
+        finish_frame(window);
+        assert(rig_read(window, blend, actual, &sampled) == RIG_JOINTS && sampled == 0u);
+        assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    }
+    assert(window_kept_palettes(window) == 1u);
+    /* Reads begin no use (a scene does, every BTBH_GPU_BONE_PALETTE_SCENES_PER_USE without a frame): a palette nobody
+       reads stays through more reads than the scenes that would age it out. */
+    assert(draw_rig(window, library, NULL, RIG_WALK, 0.8f, drawn) == 0u);
+    assert(window_kept_palettes(window) == 2u);
+    for (uint32_t read = 0u;
+         read < 2u * BTBH_GPU_BONE_PALETTE_SCENES_PER_USE * BTBH_GPU_BONE_PALETTE_MAX_AGE;
+         ++read) {
+        assert(rig_read(window, blend, actual, &sampled) == RIG_JOINTS && sampled == 0u);
+    }
+    assert(window_kept_palettes(window) == 2u);
+
+    /* The refusals: 0, the matrices and *sampled as they were, nothing kept; a capacity short of the joints also when
+       the window keeps the palette. */
+    const uint32_t kept_before_refusals = window_kept_palettes(window);
+    BTBHGPUAnimationPose *empty = btbh_gpu_animation_pose_create(library);
+    assert(empty != NULL);
+    fill_sentinel(actual, RIG_PALETTE_FLOATS);
+    sampled = 2u;
+    assert(btbh_gpu_window_animation_pose_kept_palette(NULL, blend, 0u, actual, RIG_JOINTS, &sampled) == 0u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, NULL, 0u, actual, RIG_JOINTS, &sampled) == 0u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, blend, 0u, NULL, RIG_JOINTS, &sampled) == 0u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, blend, 0u, actual, RIG_JOINTS - 1u, &sampled) == 0u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, blend, 0u, actual, 0u, &sampled) == 0u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, blend, 1u, actual, RIG_JOINTS, &sampled) == 0u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, blend, UINT32_MAX, actual, RIG_JOINTS, &sampled) ==
+        0u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, empty, 0u, actual, RIG_JOINTS, &sampled) == 0u);
+    assert(is_sentinel(actual, RIG_PALETTE_FLOATS) && sampled == 2u);
+    assert(window_kept_palettes(window) == kept_before_refusals);
+    /* A bigger capacity writes the joints' matrices only. */
+    float roomy[RIG_PALETTE_FLOATS + 16u];
+    fill_sentinel(roomy, RIG_PALETTE_FLOATS + 16u);
+    assert(btbh_gpu_window_animation_pose_kept_palette(window, blend, 0u, roomy, RIG_JOINTS + 1u, &sampled) ==
+        RIG_JOINTS && sampled == 0u);
+    assert(memcmp(roomy, expected, sizeof(expected)) == 0 && is_sentinel(&roomy[RIG_PALETTE_FLOATS], 16u));
+
+    /* animation-samplers.gltf: every clip at one time on every skin with joints, through a pose of one sample and
+       of two. Where sample_skin refuses, so does the read (nothing written or kept); elsewhere its palette, sampled
+       and then copied. */
+    (void)snprintf(path, sizeof(path), "%s/%s", BTBH_GPU_FIXTURE_DIR, "animation-samplers.gltf");
+    memset(&report, 0, sizeof(report));
+    BTBHGPUAnimationLibrary *samplers = btbh_gpu_animation_library_load(path, &report);
+    assert(samplers != NULL && report.animation_count >= 2u);
+    BTBHGPUAnimationPose *probe = btbh_gpu_animation_pose_create(samplers);
+    assert(probe != NULL);
+    uint32_t refused = 0u;
+    uint32_t matched = 0u;
+    for (uint32_t skin = 0u; skin < btbh_gpu_animation_library_skin_count(samplers); ++skin) {
+        const uint32_t joint_count = btbh_gpu_animation_library_skin_joint_count(samplers, skin);
+        if (joint_count == 0u) {
+            continue;
+        }
+        float *want = malloc((size_t)joint_count * 16u * sizeof(float));
+        float *got = malloc((size_t)joint_count * 16u * sizeof(float));
+        assert(want != NULL && got != NULL);
+        for (uint32_t clip = 0u; clip < report.animation_count; ++clip) {
+            for (uint32_t count = 1u; count <= 2u; ++count) {
+                const uint32_t clips[2] = {clip, 0u};
+                const float times[2] = {0.5f, 0.25f};
+                const float weights[2] = {1.0f, 0.5f};
+                assert(btbh_gpu_animation_pose_set_samples(probe, clips, times, weights, count) == 1u);
+                fill_sentinel(want, (size_t)joint_count * 16u);
+                const bool samples = btbh_gpu_animation_pose_sample_skin(probe, skin, want, joint_count) != 0u;
+                const uint32_t kept = window_kept_palettes(window);
+                for (uint32_t read = 0u; read < 2u; ++read) {
+                    fill_sentinel(got, (size_t)joint_count * 16u);
+                    sampled = 2u;
+                    const uint32_t result =
+                        btbh_gpu_window_animation_pose_kept_palette(window, probe, skin, got, joint_count, &sampled);
+                    if (samples) {
+                        assert(result == joint_count && sampled == (read == 0u ? 1u : 0u));
+                        assert(memcmp(got, want, (size_t)joint_count * 16u * sizeof(float)) == 0);
+                        assert(window_kept_palettes(window) == kept + 1u);
+                    } else {
+                        assert(result == 0u && sampled == 2u && is_sentinel(got, (size_t)joint_count * 16u));
+                        assert(window_kept_palettes(window) == kept);
+                    }
+                }
+                refused += samples ? 0u : 1u;
+                matched += samples ? 1u : 0u;
+            }
+        }
+        free(got);
+        free(want);
+    }
+    assert(refused > 0u && matched > 0u);
+    printf("kept palette read: animation-samplers.gltf %u reads refused as sample_skin refuses, %u sample_skin's\n",
+           refused, matched);
+
+    /* The budget full of the last frame's palettes (a window of its own): a read that misses keeps nothing and evicts
+       nothing, where a scene's store would evict them, and leaves the use open, so the frame's scene still keeps its
+       own palette (it evicts the last frame's). */
+    BTBHGPUWindow *full = calloc(1u, sizeof(*full));
+    float *filler = malloc(4096u * 16u * sizeof(float));
+    assert(full != NULL && filler != NULL);
+    fill_palette(filler, 4096u, 9.0f);
+    assert(draw_rig(full, library, NULL, RIG_WALK, 0.8f, drawn) == 0u);
+    size_t held = 0u;
+    btbh_gpu_bone_palette_cache_read(full->bone_palette_cache, NULL, NULL, &held, NULL);
+    for (uint64_t serial = UINT64_MAX - 64u; held < BTBH_GPU_BONE_PALETTE_BUDGET; ++serial) {
+        const size_t left = BTBH_GPU_BONE_PALETTE_BUDGET - held;
+        const BTBHGPUBonePaletteKey key = test_key(serial, 0u, left < 4096u ? (uint32_t)left : 4096u);
+        const uint32_t count = window_kept_palettes(full);
+        btbh_gpu_bone_palette_cache_store(full->bone_palette_cache, &key, filler);
+        assert(window_kept_palettes(full) == count + 1u);
+        btbh_gpu_bone_palette_cache_read(full->bone_palette_cache, NULL, NULL, &held, NULL);
+    }
+    const uint32_t full_count = window_kept_palettes(full);
+    finish_frame(full);
+    rig_expected(blend, expected);
+    assert(rig_read(full, blend, actual, &sampled) == RIG_JOINTS && sampled == 1u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    btbh_gpu_bone_palette_cache_read(full->bone_palette_cache, NULL, NULL, &held, NULL);
+    assert(window_kept_palettes(full) == full_count && held == BTBH_GPU_BONE_PALETTE_BUDGET);
+    assert(draw_rig(full, NULL, blend, 0u, 0.0f, drawn) == 0u);
+    assert(memcmp(drawn, expected, sizeof(drawn)) == 0 && window_kept_palettes(full) == 1u);
+    assert(rig_read(full, blend, actual, &sampled) == RIG_JOINTS && sampled == 0u);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    btbh_gpu_bone_palette_cache_destroy(full->bone_palette_cache);
+    free(full);
+    free(filler);
+
+    time_kept_palette(window, poses);
+
+    btbh_gpu_bone_palette_cache_destroy(window->bone_palette_cache);
+    free(window);
+    btbh_gpu_animation_pose_destroy(probe);
+    btbh_gpu_animation_library_destroy(samplers);
+    btbh_gpu_animation_pose_destroy(empty);
+    btbh_gpu_animation_pose_destroy(dig);
+    btbh_gpu_animation_pose_destroy(wave);
+    btbh_gpu_animation_pose_destroy(layered);
+    btbh_gpu_animation_pose_destroy(blend);
+    btbh_gpu_animation_pose_destroy(single);
+    btbh_gpu_animation_library_destroy(library);
+}
+
 int main(int argc, char **argv) {
     static const char *const fixtures[] = {
         "blended-animation.gltf",
@@ -1573,9 +2063,11 @@ int main(int argc, char **argv) {
         compare_file(argv[index], false);
     }
     test_palette_cache();
+    test_store_if_room();
     (void)snprintf(path, sizeof(path), "%s/%s", BTBH_GPU_FIXTURE_DIR, "animation-samplers.gltf");
     test_pose_keys(path);
     test_prepare_bones(path);
+    test_kept_palette();
     printf("btbh_gpu_animation_sampler: ok\n");
     return 0;
 }

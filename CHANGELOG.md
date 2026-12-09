@@ -6,6 +6,99 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.42.0: the kept bone palette (v2's rays at a kaiju's body)
+
+On `feature/0.42.0-kept-palette` (from `master` at `302a8013a`, v0.41.0), asked for by Be The Bullet Hell v2 through
+the coordinator. v2 aims CPU rays at a kaiju's posed body: 22-32 capsules a model, placed from the bone palette every
+0.05 s. It reads the palette with `btbh_gpu_animation_pose_sample_skin`, which samples the animation anew each call:
+15-45 µs a read, the most in its fade frames. The window already keeps the palettes its scenes sampled (since 0.16.0),
+so the palette of a pose it drew is there to copy, and a palette read before the draw can be kept for it.
+
+Additive: a host that doesn't call the new function draws as 0.41.0, its frames and palettes byte for byte the same.
+No shader changes (164, byte for byte).
+
+#### Added
+
+- **`btbh_gpu_window_animation_pose_kept_palette(window, pose, skin_index, matrices, matrix_capacity, sampled)`:** the
+  skin's palette for the pose's current samples, from the palettes the window keeps across presents. When the window
+  keeps it, a copy (`*sampled` 0); otherwise sampled with the scene's own call (`btbh_gpu_animation_pose_sample_skin`,
+  `*sampled` 1) and kept where there is room, so the window's next scene that draws the pose copies it. Whichever of
+  the read and the draw comes first samples, and the other copies; `*sampled` 1 says the call sampled, not that it
+  kept. Returns the joint count (`btbh_gpu_animation_library_skin_joint_count` of the pose's library), that many
+  matrices written (16 floats each, column-major, the rows and bits `btbh_gpu_animation_pose_sample_skin` gives for
+  the pose), or 0 with `matrices` and `*sampled` untouched: a NULL window and what `sample_skin` refuses (a NULL pose
+  or matrices, no samples, a skin past the count or without joints, a capacity below the joint count, a clip or skin
+  the library can't sample).
+  - The key is the scene's (`btbh_gpu_bone_palette_key` with the pose): a pose of one sample shares its library's at
+    that clip and time, so a pose made for the read from the library object a batch draws with, at the batch's clip
+    and time, copies that batch's palette (and the batch copies the read's); a blend or a layered pose has its own,
+    new when its samples or a mask they name change. A copy is a use, as a scene's is.
+  - Kept only where there is room: a spare block of its size or matrices the kept palettes' budget has left
+    (`btbh_gpu_bone_palette_cache_store_if_room`, since the review). Unlike a scene's sample, a read frees nothing,
+    evicts no palette and never marks the use full (a use: a frame, or 16 scenes rendered without one), so a read
+    between a present and the next frame's scene can't push out a palette that scene would copy, nor stop its stores.
+  - The call makes no cache and begins no use (only frames and scenes age the palettes). A window without kept
+    palettes (no skinned draw yet, or freed about 8 frames after the last skinned draw and the last read) samples every
+    read and keeps none. Reads keep them alive: a palette read at least every 8 or so frames stays kept, and a read
+    that misses keeps its palette where there is room, also while the window draws nothing skinned.
+  - Read only the skins the window draws the pose with: a skin no draw uses misses every time, so its read samples,
+    saves nothing and keeps a palette nothing copies.
+  - Threads: the thread that renders the window's scenes, between its presents and its renders into targets. The kept
+    palettes have no lock; a scene samples and keeps its palettes on its calling thread (no worker thread touches them).
+  - The package-internal scene telemetry (`btbh_gpu_package_internal.h`, the Swift package's and the tests'): a draw
+    that copies a palette a read kept counts it in `animation_palette_cache_hit_count`, though no scene sampled it, and
+    the sample's time leaves the draw's `cpu_prepare_bone_sample_milliseconds`. The public header names none of it.
+  **`BTBH_GPU_HAS_ANIMATION_POSE_KEPT_PALETTE`.**
+- No Swift wrapper: the Swift layer wraps no palette read (`sample_skin` neither).
+
+What a read costs, on this PC (Ryzen 9 9950X; a scratch program, not kept: the best of 10 rounds of 200 reads of every
+skin of a pose, one sample, a fade of two clips and of three): v2's `beast01.glb` (150 joints) 0.09 µs kept against
+15.1, 23.5 and 29.5 µs sampled, `lobster.glb` (127) 0.07-0.09 against 12.1-24.7, `trex2.glb` (68) 0.04 against 6.5-14.3,
+`bison.glb` (32) 0.03 against 3.5-7.3. The sampler test's rig (11 joints) 0.02 µs kept against 1.0-1.7.
+
+#### The review (before the release)
+
+An independent review of `8c13755d0` (0 bugs, 3 risks, 6 doc errors and nits, 4 test gaps), fixed on the branch:
+- **A read that missed stored its palette as a scene's sample does:** at the budget it evicted the palettes unused the
+  longest, which between a present and the next frame's scene are the last frame's, the ones that scene is about to
+  copy, and with nothing older left it marked the use full, so that scene kept nothing new. The read now keeps its
+  palette only in a spare block of its size or in room the budget has left (`btbh_gpu_bone_palette_cache_store_if_room`,
+  internal); at the budget it keeps nothing and the draw samples and keeps the palette as before. The scene's store is
+  unchanged (it and the new one share their last step, the placing).
+- **The docs said a window with no skinned draw for about 8 frames samples every read and keeps nothing:** that holds
+  only once its kept palettes are gone. Reads keep them alive (a palette read at least every 8 or so frames stays), and
+  a miss still keeps its palette where there is room, also while nothing skinned is drawn. The docs say so now, and
+  that a skin no draw uses always misses: read only the skins the window draws the pose with (v2's reader reads every
+  skin of the library), through the library object its batches draw with.
+- Docs: the joint count is named as `btbh_gpu_animation_library_skin_joint_count` of the pose's library (the header
+  named an internal function); the public header no longer names the package-internal telemetry; the call makes no
+  cache (it said "no kept palettes"); `*sampled` 1 says the call sampled, not that it kept; the protection a scene's
+  store gives is the cache's use (a frame, or 16 scenes without one), not "the current frame".
+- Tests for the gaps (below). Not covered: a skin without joints (no fixture has one, and glTF requires a skin's
+  joints), the window's real frame finish (it needs a GPU command buffer; the test makes its one call), a palette over
+  the budget through the read (no fixture has 32769 joints; the store's own test refuses one).
+
+#### Tests
+
+- `btbh_gpu_animation_sampler`: `test_kept_palette`, on a window that holds only its kept palettes and draws through
+  the scene's bones step (`btbh_gpu_scene_prepare_bones_for_test` on them). A pose of one sample, a blend and a
+  layered pose (`layered-rig.gltf`, Wave on the arms' mask) read `sample_skin`'s palette to the bit, `*sampled` 1 then
+  0; a draw after the read copies it (a hit, no palette kept beside it); a read after a draw copies the draw's; new
+  samples and a new mask the samples name are sampled again (the same samples set again are not); a pose of one sample
+  copies a library batch's palette at its clip and time, and a library batch copies a one-sample read's; a read each
+  frame keeps its palette while the others age out, and 256 reads begin no use; a window without kept palettes samples
+  every read and makes none. The refusals (NULL window, pose or matrices; a capacity of 0 or one short, also when the
+  palette is kept; a skin past the count; a pose without samples) return 0 with the matrices and `*sampled` untouched
+  and keep nothing; a bigger capacity writes the joints' matrices only. On `animation-samplers.gltf` every clip at one
+  time and in a blend of two, on every skin with joints: refused where `sample_skin` refuses, nothing kept;
+  `sample_skin`'s palette elsewhere. With the budget full of the last frame's palettes a read keeps and evicts nothing,
+  and the frame's scene still keeps its own (it evicts the last frame's). It prints a kept read's time against a
+  sample's (a record, not a gate).
+- `test_store_if_room` (new, the same test): the read's store keeps a palette in a spare block of its size and in room
+  the budget has left, and nothing else: with the budget full of palettes the scene's store could evict it keeps
+  nothing, evicts nothing and leaves the use open (the scene's store then keeps its palette, evicting them); a palette
+  over the budget or of no joints never.
+
 ## [0.41.0] — 2026-12-08
 
 0.41.0: the load-screen reserves, for Be The Bullet Hell v2's first frames after a load (frames 0-3 after its kaiju

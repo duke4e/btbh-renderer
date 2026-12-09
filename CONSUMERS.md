@@ -485,6 +485,19 @@ draws and uploads as 0.40.0. The legacy `btbh_gpu_window_font_load` packs a glyp
 bigger one (up to 8192, as `_ex`) where it failed; a set that packed before gets the same atlas, byte for byte. CHIMERA,
 Tyrian3D and v1 change nothing (their font loads print `call=font` lines where the log is on).
 
+Coming in 0.42.0 (`feature/0.42.0-kept-palette`, from `master` at v0.41.0, not released; no shader changes, the 164 byte
+for byte): the kept bone palette, for v2's rays at a kaiju's posed body (22-32 capsules a model, placed from the palette
+every 0.05 s; through `btbh_gpu_animation_pose_sample_skin`, which samples anew, 15-45 µs a read).
+`btbh_gpu_window_animation_pose_kept_palette` copies the palette the window kept when it drew the pose, the same bits as
+`sample_skin`, or samples it and keeps it, where the kept palettes' budget has room, for the window's next draw of the
+pose: a read and a draw of the same samples cost one sample between them (`BTBH_GPU_HAS_ANIMATION_POSE_KEPT_PALETTE`; a
+read evicts nothing, so at the budget the draw samples as before). A pose of one sample shares a library batch's key at
+its clip and time when it is made from the library object the batch draws with, so v2's pose made for a draw on the
+shared animations copies that draw's palette. Read only the skins the model draws: a skin no draw uses always misses
+(v2's `pose_palettes` reads every skin of the library). Call it on the thread that renders the window's scenes, between
+its presents (the kept palettes have no lock). A host that doesn't call it draws as 0.41.0. CHIMERA, Tyrian3D and v1
+change nothing.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

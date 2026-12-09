@@ -364,7 +364,8 @@ struct BTBHGPUWindow {
        view_id 1 in [0] and so on, each made by the view's first call and kept until it is released. */
     BTBHGPUSceneRuntime *target_view_runtimes[BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY];
     /* The skin palettes its scenes sampled, kept for later presents (since 0.16.0, btbh_gpu_model.c): shared by the
-       window's frame and every scene it renders to a target. Made by the first scene with a skinned geometry. */
+       window's frame and every scene it renders to a target, and (since 0.42.0) read and added to by
+       btbh_gpu_window_animation_pose_kept_palette. Made by the first scene with a skinned geometry. */
     BTBHGPUBonePaletteCache *bone_palette_cache;
     BTBHGPUSceneTelemetryReport scene_telemetry;
     /* BTBH_GPU_SCENE_RUNS=verify (since 0.13.0, btbh_gpu_scene.c): the window's counts so far. */
@@ -1738,6 +1739,15 @@ const float *btbh_gpu_bone_palette_cache_find(
 );
 /* Keeps a copy of `matrices` (key->joint_count of them) under `key`, unless it is kept already or doesn't fit. */
 void btbh_gpu_bone_palette_cache_store(
+    BTBHGPUBonePaletteCache *cache,
+    const BTBHGPUBonePaletteKey *key,
+    const float *matrices
+);
+/* The store of btbh_gpu_window_animation_pose_kept_palette (since the 0.42.0 review): keeps a copy as
+   btbh_gpu_bone_palette_cache_store does, but only in a spare block of its size or in matrices the budget has left. It
+   frees no spare, evicts no palette and never marks the use full (it keeps nothing in a use a scene marked full), so a
+   read can't push out a palette the next scene would copy or stop that scene's stores. True when it kept the copy. */
+bool btbh_gpu_bone_palette_cache_store_if_room(
     BTBHGPUBonePaletteCache *cache,
     const BTBHGPUBonePaletteKey *key,
     const float *matrices
