@@ -3298,12 +3298,19 @@ typedef struct BTBHGPUStagingStats {
     uint64_t budget_bytes;                  /* btbh_gpu_device_set_upload_staging_budget's: it caps the other chunks */
     uint64_t chunks_made;                   /* since the pool started (its growth: an allocation each on Vulkan) */
     uint64_t chunks_dropped;                /* trimmed, dropped for room or a slot, released with the reserve */
-    /* (Since 0.42.0, in what was reserved[0] and [1]) The bytes the pool dropped (any drop: a trim, the budget's, for
-       room or a slot, the reserve's release) that SDL may not have freed yet: SDL frees a released transfer buffer only
-       in a submit that presents a frame (a window's swapchain image), once the GPU is done with it; SDL 3.4's Vulkan
-       destroys the buffer at the first and frees its memory at the next. So a drop counts until the device's second
-       presented frame after the GPU was done with the chunk (as far as the pool's fences say): an upper bound. A frame
-       that presents nothing (hidden, minimized) counts for nothing. 0: SDL has freed every drop. */
+    /* (Since 0.42.0, in what was reserved[0] and [1]) An estimate of the bytes the pool dropped (any drop: a trim, the
+       budget's, for room or a slot, the reserve's release) that SDL hasn't freed yet: those dropped since the device
+       last presented two frames, counted from when the pool's fences said the GPU was done with the chunk, so a drop
+       counts for 2 presented frames, or up to 3 when the GPU still read the chunk. The rule is SDL 3.4's Vulkan's: it
+       destroys a released transfer buffer in the first submit that asks for a swapchain image after the GPU is done
+       with it, and frees its memory in the next (Metal and D3D12 free it in the first submit of any kind after the GPU
+       is done with it, so there it reads high). A frame that presents nothing (hidden, minimized), or whose present
+       finds the pool's lock taken (another thread's upload making a chunk), doesn't count: the estimate only stays
+       higher. Vulkan can still free later than it says, a presented frame or more after it reads 0: when the pool
+       handed the fence of the chunk's last upload back before SDL had looked at it and a later submission took it (SDL
+       hands a fence out again at once), SDL waits for that submission too; above all with a GPU-bound load screen, 3
+       frames in flight or a long upload in flight. A chunk a failed submit read (a lost device) is never freed, though
+       it leaves the count. A host (v2) should confirm that the memory came back with its own numbers (PSS, MemFree). */
     uint64_t dropped_unpresented_bytes;
     uint32_t reserved[6];                   /* 0 */
 } BTBHGPUStagingStats;
@@ -3368,16 +3375,19 @@ typedef struct BTBHGPUStagingTrimReport {
 } BTBHGPUStagingTrimReport;
 /* Drops the upload staging pool's idle growth now (since 0.42.0, for Be The Bullet Hell v2's load screens): the chunks
    that aren't reserved and have no range lent, largest first (as the budget's trim), until those chunks hold at most
-   keep_bytes, or until the next would take this call's drops past max_drop_bytes (0: no cap). A capped call still
+   keep_bytes, or until the next would take this call's drops past max_drop_bytes (0: no cap). Largest first can end
+   well below keep_bytes: 16 + 8 + 8 + 8 MiB kept at 32 drops the 16 MiB chunk and leaves 24. A capped call still
    drops one chunk when the pool is above keep_bytes and one can go, one bigger than the cap too, so a call each frame
    always gets there. Reserved chunks (btbh_gpu_window_staging_reserve) stay, and the budget
    (btbh_gpu_device_set_upload_staging_budget, which other threads' uploads read) is unchanged: an upload that later
    needs more than the chunks left hold makes a chunk again (an allocation on Vulkan), up to the budget. A chunk the GPU
    may still read goes too, as in the budget's trim: SDL frees a released transfer buffer once the GPU is done with it.
-   When (v2): at the end of a load screen, once its uploads are done, while it still presents a frame or two. SDL frees
-   the memory only in a submit that presents (BTBHGPUStagingStats.dropped_unpresented_bytes, 0 once it has), so the
-   cost lands on those frames, linear in the bytes: on an Adreno 650 64 MiB 4.46 ms (median, max 7.8), 128 MiB 10.7 ms
-   (max 15). max_drop_bytes spreads it over frames.
+   When (v2): at the end of a load screen, once its uploads are done, while it still presents frames: until
+   BTBHGPUStagingStats.dropped_unpresented_bytes is 0, 2 to 3 presented frames after the last drop (an estimate, and
+   Vulkan's rule: see there). On Vulkan SDL destroys a dropped chunk's buffer in the first presented frame after the GPU
+   is done with it and frees its memory in the second, so the cost lands on that second frame, linear in the bytes: on
+   an Adreno 650 64 MiB 4.46 ms (median, max 7.8), 128 MiB 10.7 ms (max 15). max_drop_bytes spreads it over frames
+   (each call's drops take their own 2 to 3).
    BTBH_GPU_OK, with nothing to drop too, and all 0 when no device has the pool yet (it stays free for any device);
    BTBH_GPU_INVALID_ARGUMENT, with nothing dropped and SDL's error set, for a NULL window, a window not claimed, a
    device NULL or shut down, another device holding the pool. report (NULL: not written): written on BTBH_GPU_OK only.

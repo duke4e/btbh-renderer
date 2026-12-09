@@ -1,7 +1,9 @@
 /* 0.41.0's load-screen reserves (for Be The Bullet Hell v2's kaiju picker: on an Adreno 650 a cold vkAllocateMemory
  * costs 15 to 30 ms per 64 MiB, so every allocation its first frames made moves to the load screen), and 0.42.0's
- * staging trim (v2 gives the pool's idle growth back at a load screen's end). Hidden windows (the trim's check shows
- * one, to present frames), a debug device; no scene, no shaders.
+ * staging trim (v2 gives the pool's idle growth back at a load screen's end). Hidden windows, a debug device, upload
+ * batching on (whatever the environment says: the trim's chunk layout needs it); no scene, no shaders. The trim's
+ * check shows a window, unfocused: SDL's Vulkan gives a hidden window no swapchain image, so only a shown one presents.
+ * When it presents nothing (minimized, a session without a display), the presented-frame checks print n/a.
  * - The staging reserve (btbh_gpu_window_staging_reserve, _stats): refusals with nothing made (a NULL window or stats,
  *   bytes or the largest upload above BTBH_GPU_STAGING_RESERVE_MAX_BYTES, chunks past the caps); a reserve makes the
  *   chunks its size needs (2 x 32 MiB for 64 MiB with a 32 MiB upload), the same call again makes none, a smaller one
@@ -273,27 +275,59 @@ static void grow_pool(BTBHGPUWindow *window) {
     }
 }
 
-/* A frame cleared and presented (a hidden window's presents nothing). */
-static void present(BTBHGPUWindow *window) {
+/* A frame cleared and presented (a hidden window's presents nothing). True when it presented: a swapchain image
+   acquired and the frame submitted (the core's count of submissions since a presented frame is then back at 0). */
+static bool present(BTBHGPUWindow *window) {
     BTBHGPUWindowReport report;
     memset(&report, 0, sizeof(report));
     assert(btbh_gpu_window_present_clear(window, 18u, 52u, 86u, 255u, &report) == BTBH_GPU_OK);
+    return btbh_gpu_unpresented_submit_count() == 0u;
+}
+
+/* False once a frame of the shown window presented nothing: the presented-frame checks print n/a from then on. */
+static bool shown_presents = true;
+
+static void present_shown(BTBHGPUWindow *window) {
+    if (!present(window) && shown_presents) {
+        shown_presents = false;
+        puts("  the shown window presented nothing (minimized, no swapchain image): the presented-frame checks are "
+            "n/a");
+    }
 }
 
 /* dropped_unpresented_bytes after `dropped` bytes of drops since the last presented frame: the same through a hidden
-   window's frame and the first presented one, 0 after the second. */
+   window's frame and the first presented one, 0 after the second. (A hidden window's frame that presented, should a
+   platform give it an image, counts as one.) */
 static void check_presented(BTBHGPUWindow *shown, BTBHGPUWindow *hidden, uint64_t dropped, const char *what) {
     const uint64_t before = stats_of(shown).dropped_unpresented_bytes;
-    present(hidden);
+    const bool hidden_presented = present(hidden);
     const uint64_t after_hidden = stats_of(shown).dropped_unpresented_bytes;
-    present(shown);
+    present_shown(shown);
     const uint64_t after_first = stats_of(shown).dropped_unpresented_bytes;
-    present(shown);
+    present_shown(shown);
     const uint64_t after_second = stats_of(shown).dropped_unpresented_bytes;
-    printf("  dropped_unpresented_bytes %llu, after a hidden window's frame %llu, after a presented frame %llu, after "
-        "a second %llu\n", (unsigned long long)before, (unsigned long long)after_hidden,
-        (unsigned long long)after_first, (unsigned long long)after_second);
-    expect(before == dropped && after_hidden == dropped && after_first == dropped && after_second == 0u, what);
+    printf("  dropped_unpresented_bytes %llu, after a hidden window's frame %llu (%s), after a presented frame %llu, "
+        "after a second %llu\n", (unsigned long long)before, (unsigned long long)after_hidden,
+        hidden_presented ? "it presented" : "it presented nothing", (unsigned long long)after_first,
+        (unsigned long long)after_second);
+    if (!shown_presents) {
+        printf("%-100s n/a\n", what);
+        return;
+    }
+    expect(before == dropped && after_hidden == dropped && after_first == (hidden_presented ? 0u : dropped) &&
+        after_second == 0u, what);
+}
+
+/* A trim refused: BTBH_GPU_INVALID_ARGUMENT, SDL's error set (holding `error` when not NULL), the report untouched. */
+static bool trim_refused(BTBHGPUWindow *window, const char *error) {
+    BTBHGPUStagingTrimReport report;
+    BTBHGPUStagingTrimReport untouched;
+    memset(&untouched, 0xab, sizeof(untouched));
+    memcpy(&report, &untouched, sizeof(report));
+    SDL_ClearError();
+    return btbh_gpu_window_staging_trim(window, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT &&
+        SDL_GetError()[0] != '\0' && (error == NULL || strstr(SDL_GetError(), error) != NULL) &&
+        memcmp(&report, &untouched, sizeof(report)) == 0;
 }
 
 static void check_staging_trim(BTBHGPUDevice *device) {
@@ -307,36 +341,23 @@ static void check_staging_trim(BTBHGPUDevice *device) {
 
     /* Refusals: SDL's error set, nothing dropped, the report untouched. (Stand-ins of the window and its device, so
        the real ones are left as they are.) */
-    BTBHGPUStagingTrimReport report;
-    BTBHGPUStagingTrimReport untouched;
-    memset(&untouched, 0xab, sizeof(untouched));
-    memcpy(&report, &untouched, sizeof(report));
-    SDL_ClearError();
-    expect(btbh_gpu_window_staging_trim(NULL, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT &&
-        SDL_GetError()[0] != '\0' && memcmp(&report, &untouched, sizeof(report)) == 0,
-        "trim: a NULL window is refused (SDL's error set, the report untouched)");
+    expect(trim_refused(NULL, NULL), "trim: a NULL window is refused (SDL's error set, the report untouched)");
     BTBHGPUWindow *unclaimed = open_window_as(NULL, true);
-    expect(btbh_gpu_window_staging_trim(unclaimed, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT &&
-        memcmp(&report, &untouched, sizeof(report)) == 0, "  and a window not claimed");
+    expect(trim_refused(unclaimed, NULL), "  and a window not claimed");
     btbh_gpu_window_destroy(unclaimed);
     BTBHGPUWindow *stand_in = malloc(sizeof(*stand_in));
     assert(stand_in != NULL);
     memcpy(stand_in, window, sizeof(*stand_in));
     BTBHGPUDevice stand_in_device = *window->device;
     stand_in->device = NULL;
-    expect(btbh_gpu_window_staging_trim(stand_in, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT,
-        "  and a window whose device is NULL");
+    expect(trim_refused(stand_in, NULL), "  and a window whose device is NULL");
     stand_in->device = &stand_in_device;
     stand_in_device.shutdown = true;
-    expect(btbh_gpu_window_staging_trim(stand_in, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT,
-        "  and one whose device is shut down");
+    expect(trim_refused(stand_in, NULL), "  and one whose device is shut down");
     static int other_gpu;
     stand_in_device.shutdown = false;
     stand_in_device.gpu = (SDL_GPUDevice *)(void *)&other_gpu;
-    SDL_ClearError();
-    expect(btbh_gpu_window_staging_trim(stand_in, 0u, 0u, &report) == BTBH_GPU_INVALID_ARGUMENT &&
-        strstr(SDL_GetError(), "another device") != NULL && memcmp(&report, &untouched, sizeof(report)) == 0,
-        "  and one whose device isn't the pool's (another device has it)");
+    expect(trim_refused(stand_in, "another device"), "  and one whose device isn't the pool's (another device has it)");
     free(stand_in);
     const BTBHGPUStagingStats refused = stats_of(window);
     expect(refused.chunks_dropped == start.chunks_dropped && refused.pooled_bytes == start.pooled_bytes,
@@ -363,12 +384,16 @@ static void check_staging_trim(BTBHGPUDevice *device) {
     /* Every drop so far freed: presented frames until dropped_unpresented_bytes is 0 (the setup's drops, by the
        budget's trim without the fences polled first, count until a frame after the pool saw the GPU done: 3 frames). */
     uint32_t frames = 0u;
-    while (stats_of(window).dropped_unpresented_bytes != 0u && frames < 4u) {
-        present(window);
+    while (stats_of(window).dropped_unpresented_bytes != 0u && frames < 4u && shown_presents) {
+        present_shown(window);
         frames += 1u;
     }
-    expect(stats_of(window).dropped_unpresented_bytes == 0u && frames <= 3u,
-        "dropped_unpresented_bytes: the earlier drops freed after at most 3 presented frames");
+    if (shown_presents) {
+        expect(stats_of(window).dropped_unpresented_bytes == 0u && frames <= 3u,
+            "dropped_unpresented_bytes: the earlier drops freed after at most 3 presented frames");
+    } else {
+        printf("%-100s n/a\n", "dropped_unpresented_bytes: the earlier drops freed after at most 3 presented frames");
+    }
 
     /* keep_bytes at or above the unreserved bytes: nothing to drop. */
     BTBHGPUStagingTrimReport trimmed = trim_of(window, unreserved + MIB, 0u);
@@ -607,6 +632,10 @@ static void check_copies_refusal(BTBHGPUDevice *device) {
 int main(void) {
     (void)setvbuf(stdout, NULL, _IONBF, 0);
     (void)SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    /* (The 0.42.0 review) The trim's chunk layout needs the upload batch, which holds each texture's range lent until
+       it is submitted: on, whatever the environment says (BTBH_GPU_UPLOAD_BATCH=0 turns it off; read when the device is
+       made). */
+    (void)SDL_setenv_unsafe("BTBH_GPU_UPLOAD_BATCH", "1", 1);
     const BTBHGPUDeviceDescriptor device_descriptor = {
         .backend = SMOKE_BACKEND,
         .required_features = BTBH_GPU_REQUIRED_FEATURES,

@@ -1690,15 +1690,20 @@ static uint64_t btbh_gpu_staging_reserved_bytes;
 /* Since 0.41.0 (btbh_gpu_window_staging_stats): chunks made and dropped since the pool started. */
 static uint64_t btbh_gpu_staging_chunks_made;
 static uint64_t btbh_gpu_staging_chunks_dropped;
-/* Since 0.42.0 (BTBHGPUStagingStats.dropped_unpresented_bytes): what SDL may not have freed of the dropped chunks. SDL
-   frees a released transfer buffer only in a submit that presents, once the GPU is done with it; SDL 3.4's Vulkan
-   destroys the buffer at the first such submit and frees its memory at the next (VULKAN_Submit frees the allocations
-   emptied before it, then destroys the buffers released meanwhile). So a drop counts until a presenting submit that
-   started after another one had returned, itself started after the drop, has returned. `dropped` adds each drop's
-   bytes once the GPU is done with its chunk (as far as the pool's fences say: `busy` holds them until then, with the
-   last submission that read them); a presented frame reads `dropped` and `presented` before its submit
-   (btbh_gpu_staging_present_mark) and, once submitted (btbh_gpu_staging_note_presented), makes the first the new
-   `presented` and the second `freed`. The stats say `dropped` - `freed` + `busy`. (Lock held.) */
+/* Since 0.42.0 (BTBHGPUStagingStats.dropped_unpresented_bytes): an estimate of what SDL hasn't freed of the dropped
+   chunks, by Vulkan's rule. SDL 3.4's Vulkan destroys a released transfer buffer in a submit that cleans up (one that
+   asked for a swapchain image, or any while no window is claimed) once it has seen the GPU done with the buffer's last
+   command buffer, and frees its memory in the next such submit (VULKAN_Submit frees the allocations emptied before it,
+   then destroys the buffers released meanwhile); Metal and D3D12 clean up in every submit. So a drop counts until a
+   presenting submit that started after the drop, then another that started after the first had returned, have
+   returned. `dropped` adds each drop's bytes once the GPU is done with its chunk (as far as the pool's fences say:
+   `busy` holds them until then, with the last submission that read them); a presented frame reads `dropped` and
+   `presented` before its submit (btbh_gpu_staging_present_mark) and, once submitted (btbh_gpu_staging_note_presented),
+   makes the first the new `presented` and the second `freed`. The stats say `dropped` - `freed` + `busy`. Not a bound
+   (the 0.42.0 review): the poll hands a signalled fence back to SDL at once, whose pool gives it to the next submission
+   (last in, first out; vkResetFences), and SDL cleans a command buffer up only once its fence reads signalled, so a
+   chunk whose last upload had just finished can wait for that submission too. A chunk a failed submit read is never
+   freed (SDL never cleans its command buffer up). (Lock held.) */
 static uint64_t btbh_gpu_staging_dropped_bytes;
 static uint64_t btbh_gpu_staging_dropped_freed_bytes;
 static uint64_t btbh_gpu_staging_dropped_presented_bytes;
@@ -2123,8 +2128,13 @@ BTBHGPUResult btbh_gpu_window_staging_trim(
 BTBHGPUStagingPresentMark btbh_gpu_staging_present_mark(SDL_GPUDevice *device) {
     BTBHGPUStagingPresentMark mark;
     SDL_zero(mark);
-    SDL_LockSpinlock(&btbh_gpu_staging_lock);
-    if (device != NULL && device == btbh_gpu_staging_device) {
+    /* (The 0.42.0 review: the lock is tried, never waited for. Another thread's upload holds it while it makes a chunk,
+       15 to 30 ms for 32 MiB on an Adreno 650; a frame that finds it taken doesn't count, and the estimate only stays
+       higher.) */
+    if (device == NULL || !SDL_TryLockSpinlock(&btbh_gpu_staging_lock)) {
+        return mark;
+    }
+    if (device == btbh_gpu_staging_device) {
         mark.pooled = true;
         mark.dropped_bytes = btbh_gpu_staging_dropped_bytes;
         mark.presented_bytes = btbh_gpu_staging_dropped_presented_bytes;
@@ -2134,10 +2144,10 @@ BTBHGPUStagingPresentMark btbh_gpu_staging_present_mark(SDL_GPUDevice *device) {
 }
 
 void btbh_gpu_staging_note_presented(SDL_GPUDevice *device, const BTBHGPUStagingPresentMark *mark) {
-    if (!mark->pooled) {
+    /* (Tried too: a note skipped leaves `freed` and `presented` behind, and the estimate higher.) */
+    if (!mark->pooled || !SDL_TryLockSpinlock(&btbh_gpu_staging_lock)) {
         return;
     }
-    SDL_LockSpinlock(&btbh_gpu_staging_lock);
     /* (A mark of a pool released since, whose counts were bigger, is let go: `freed` stays at most `dropped`.) */
     if (device == btbh_gpu_staging_device && mark->dropped_bytes <= btbh_gpu_staging_dropped_bytes) {
         btbh_gpu_staging_dropped_freed_bytes = SDL_max(btbh_gpu_staging_dropped_freed_bytes, mark->presented_bytes);

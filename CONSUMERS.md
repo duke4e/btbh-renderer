@@ -490,14 +490,17 @@ byte for byte): the staging trim, for v2's memory after a load (15 staging chunk
 MiB in 11 unreserved chunks: the load's uploads' idle growth, which its 128 MiB budget never trims).
 `btbh_gpu_window_staging_trim(window, keep_bytes, max_drop_bytes, report)` drops the unreserved chunks that have no
 range lent, largest first, down to `keep_bytes`, at most `max_drop_bytes` a call (but always one chunk while above
-`keep_bytes`), without touching the budget or the reserved chunks; its `BTBHGPUStagingTrimReport` gives the pool before
-and after, what it dropped, the lent chunks it kept and the bytes still above keep (`BTBH_GPU_HAS_STAGING_TRIM`). SDL
-frees the memory only in submits that present a frame (on Vulkan the buffer in the first after the GPU is done with it,
-its memory in the next; the Adreno 650 frees 64 MiB in 4.46 ms), so v2 calls it at a load screen's end while it still
-presents a frame or two, and `BTBHGPUStagingStats.dropped_unpresented_bytes` (in what was `reserved[0]` and `[1]`; 6
-reserved words left) says what is still to be freed. The Swift layer's `trimStaging(keepBytes:maxDropBytes:)`,
-`GPUStagingTrimReport` and `droppedUnpresentedBytes`. A host that calls none of it draws and uploads as 0.41.0. CHIMERA,
-Tyrian3D and v1 change nothing.
+`keep_bytes`; largest first can end well below it), without touching the budget or the reserved chunks; its
+`BTBHGPUStagingTrimReport` gives the pool before and after, what it dropped, the lent chunks it kept and the bytes still
+above keep (`BTBH_GPU_HAS_STAGING_TRIM`). SDL's Vulkan frees the memory only in submits that present a frame (the buffer
+in the first after the GPU is done with it, its memory in the second, where the cost lands: the Adreno 650 frees 64 MiB
+in 4.46 ms; Metal and D3D12 free it in any submit), so v2 calls it at a load screen's end while it still presents
+frames, 2 to 3 presented frames after the last drop. `BTBHGPUStagingStats.dropped_unpresented_bytes` (in what was
+`reserved[0]` and `[1]`; 6 reserved words left) estimates what is still to be freed by Vulkan's rule: it can read 0 a
+presented frame or more before SDL frees (a GPU-bound load screen, 3 frames in flight), so v2 confirms the return with
+its own memory numbers (PSS, MemFree). A presented frame tries the pool's lock and never waits for it. The Swift layer's
+`trimStaging(keepBytes:maxDropBytes:)`, `GPUStagingTrimReport` and `droppedUnpresentedBytes`. A host that calls none of
+it draws and uploads as 0.41.0. CHIMERA, Tyrian3D and v1 change nothing.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031

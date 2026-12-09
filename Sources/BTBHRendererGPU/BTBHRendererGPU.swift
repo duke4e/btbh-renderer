@@ -672,9 +672,12 @@ struct GPUStagingStats: Equatable, Sendable {
     /// Since the pool started: its growth (an allocation each on Vulkan).
     var chunksMade: UInt64
     var chunksDropped: UInt64
-    /// (Since 0.42.0) The bytes the pool dropped that SDL may not have freed yet: SDL frees them in submits that
-    /// present a frame, so a drop counts until the device's second presented frame after the GPU was done with it. 0:
-    /// all freed.
+    /// (Since 0.42.0) An estimate of the bytes the pool dropped that SDL hasn't freed yet: those dropped since the
+    /// device last presented two frames (up to 3 when the GPU still read the chunk). The rule is Vulkan's, where SDL
+    /// frees a dropped chunk only in submits that present a frame; Metal frees it in the first submit of any kind after
+    /// the GPU is done with it, so on Apple's devices it reads high. On Vulkan SDL can free later than it says (a
+    /// GPU-bound load screen, 3 frames in flight), and never frees a chunk a failed submit read: confirm with your own
+    /// memory numbers.
     var droppedUnpresentedBytes: UInt64
 
     init(_ stats: BTBHGPUStagingStats) {
@@ -2584,11 +2587,13 @@ public final class GPUWindowProbe {
     }
 
     /// Drops the upload staging pool's idle growth now (since 0.42.0: `btbh_gpu_window_staging_trim`), at the end of a
-    /// load screen while it still presents a frame or two: the chunks that aren't reserved and have no range lent,
-    /// largest first, until they hold at most `keepBytes`, or until the next would take this call past `maxDropBytes`
-    /// (0: no cap; a capped call still drops one chunk, so a call each frame gets there). Reserved chunks stay and the
-    /// budget is unchanged. SDL frees the memory in the frames that present (`droppedUnpresentedBytes`). Throws for a
-    /// shut-down probe, or when another device has the pool (nothing dropped).
+    /// load screen while it still presents frames: the chunks that aren't reserved and have no range lent, largest
+    /// first, until they hold at most `keepBytes` (largest first can end well below it), or until the next would take
+    /// this call past `maxDropBytes` (0: no cap; a capped call still drops one chunk, so a call each frame gets there).
+    /// Reserved chunks stay and the budget is unchanged. Metal frees the memory in the first submit after the GPU is
+    /// done with it; Vulkan in the second presented frame after that (`droppedUnpresentedBytes`, an estimate: 2 to 3
+    /// presented frames after the last drop). Throws for a shut-down probe, or when another device has the pool
+    /// (nothing dropped).
     func trimStaging(keepBytes: UInt64, maxDropBytes: UInt64) throws -> GPUStagingTrimReport {
         guard let window, !isShutdown else {
             throw GPUWindowProbeError.operationFailed(

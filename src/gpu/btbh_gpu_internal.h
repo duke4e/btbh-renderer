@@ -2136,8 +2136,10 @@ void btbh_gpu_staging_abandon(SDL_GPUDevice *device, SDL_GPUTransferBuffer *tran
 void btbh_gpu_staging_release_device(SDL_GPUDevice *device);
 /* (Since 0.42.0, BTBHGPUStagingStats.dropped_unpresented_bytes) A frame that presents (btbh_gpu_canvas.c's
    btbh_gpu_window_finish_pending_frame, a swapchain image acquired) takes the pool's mark before its submit, and notes
-   it once the submit has returned true: SDL frees what the pool dropped in such submits. Not pooled: `device` doesn't
-   have the pool, and the note does nothing. Each takes the pool's lock once. */
+   it once the submit has returned true: on Vulkan SDL frees what the pool dropped in such submits. Not pooled: `device`
+   doesn't have the pool, or the mark found the pool's lock taken; the note then does nothing. Each tries the pool's
+   lock once and skips when it is taken (the 0.42.0 review: another thread's upload holds it while it makes a chunk), so
+   a frame never waits for it: the frame doesn't count, and the estimate only stays higher. */
 typedef struct BTBHGPUStagingPresentMark {
     bool pooled;
     uint64_t dropped_bytes;
