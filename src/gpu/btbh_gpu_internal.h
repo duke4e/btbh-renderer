@@ -2144,6 +2144,19 @@ bool btbh_gpu_staging_submit_into(
 void btbh_gpu_staging_abandon(SDL_GPUDevice *device, SDL_GPUTransferBuffer *transfer);
 /* Releases the pool (btbh_gpu_device_shutdown, before the device goes). */
 void btbh_gpu_staging_release_device(SDL_GPUDevice *device);
+/* (Since 0.42.0, BTBHGPUStagingStats.dropped_unpresented_bytes) A frame that presents (btbh_gpu_canvas.c's
+   btbh_gpu_window_finish_pending_frame, a swapchain image acquired) takes the pool's mark before its submit, and notes
+   it once the submit has returned true: on Vulkan SDL frees what the pool dropped in such submits. Not pooled: `device`
+   doesn't have the pool, or the mark found the pool's lock taken; the note then does nothing. Each tries the pool's
+   lock once and skips when it is taken (the 0.42.0 review: another thread's upload holds it while it makes a chunk), so
+   a frame never waits for it: the frame doesn't count, and the estimate only stays higher. */
+typedef struct BTBHGPUStagingPresentMark {
+    bool pooled;
+    uint64_t dropped_bytes;
+    uint64_t presented_bytes;
+} BTBHGPUStagingPresentMark;
+BTBHGPUStagingPresentMark btbh_gpu_staging_present_mark(SDL_GPUDevice *device);
+void btbh_gpu_staging_note_presented(SDL_GPUDevice *device, const BTBHGPUStagingPresentMark *mark);
 /* Upload batching (since 0.26.1, btbh_gpu_device.c; Be The Bullet Hell v2's Android start). The uploads a load makes
    (the geometry arena's copies, the textures made from pixels or files, the custom meshes with buffers of their own)
    are recorded into one command buffer per device, the "batch", in one copy pass, instead of a command buffer each:

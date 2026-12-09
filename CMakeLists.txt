@@ -3052,7 +3052,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         set_tests_properties(btbh_gpu_geometry_reuse_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
         # 0.41.0's load-screen reserves (btbh_gpu_window_staging_reserve, _stats; the named allocations at
-        # BTBH_GPU_LOG_LOADS=2; SDL's per-thread memory counters; call=font).
+        # BTBH_GPU_LOG_LOADS=2; SDL's per-thread memory counters; call=font) and 0.42.0's staging trim
+        # (btbh_gpu_window_staging_trim, dropped_unpresented_bytes: it shows a window to present frames).
         add_executable(btbh_gpu_load_reserves_smoke
             "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_load_reserves_smoke.c"
         )

@@ -413,8 +413,20 @@ _Static_assert(sizeof(BTBHGPUGeometryStats) == 8u + 16u * 8u + 8u * 4u && offset
 _Static_assert(BTBH_GPU_STAGING_RESERVE_MAX_BYTES == 536870912ull && BTBH_GPU_STAGING_RESERVE_MAX_CHUNKS == 8u,
     "the staging reserve's caps: 512 MiB, 8 chunks");
 _Static_assert(sizeof(BTBHGPUStagingStats) == 96u && offsetof(BTBHGPUStagingStats, pooled_bytes) == 8u &&
-    offsetof(BTBHGPUStagingStats, chunks_dropped) == 56u && offsetof(BTBHGPUStagingStats, reserved) == 64u,
-    "the staging stats' layout");
+    offsetof(BTBHGPUStagingStats, chunks_dropped) == 56u && offsetof(BTBHGPUStagingStats, dropped_unpresented_bytes) ==
+    64u && offsetof(BTBHGPUStagingStats, reserved) == 72u,
+    "the staging stats' layout (0.42.0's dropped_unpresented_bytes in what was reserved[0] and [1])");
+/* 0.42.0: the staging trim and its report. */
+#if !defined(BTBH_GPU_HAS_STAGING_TRIM)
+#error "BTBH_GPU_HAS_STAGING_TRIM is defined with btbh_gpu_window_staging_trim (0.42.0)"
+#endif
+_Static_assert(sizeof(BTBHGPUStagingTrimReport) == 248u && offsetof(BTBHGPUStagingTrimReport, after) == 96u &&
+    offsetof(BTBHGPUStagingTrimReport, dropped_chunks) == 192u &&
+    offsetof(BTBHGPUStagingTrimReport, lent_chunks_kept) == 196u &&
+    offsetof(BTBHGPUStagingTrimReport, dropped_bytes) == 200u &&
+    offsetof(BTBHGPUStagingTrimReport, bytes_above_keep) == 208u &&
+    offsetof(BTBHGPUStagingTrimReport, reserved) == 216u,
+    "the staging trim report's layout");
 _Static_assert(sizeof(BTBHGPUSceneFrameCopiesDesc) == 32u && offsetof(BTBHGPUSceneFrameCopiesDesc, flags) == 16u &&
     offsetof(BTBHGPUSceneFrameCopiesDesc, canvas_vertex_count) == 20u &&
     offsetof(BTBHGPUSceneFrameCopiesDesc, particle_shadow) == 24u &&

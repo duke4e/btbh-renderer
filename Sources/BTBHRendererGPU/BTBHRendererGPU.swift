@@ -672,6 +672,13 @@ struct GPUStagingStats: Equatable, Sendable {
     /// Since the pool started: its growth (an allocation each on Vulkan).
     var chunksMade: UInt64
     var chunksDropped: UInt64
+    /// (Since 0.42.0) An estimate of the bytes the pool dropped that SDL hasn't freed yet: those dropped since the
+    /// device last presented two frames (up to 3 when the GPU still read the chunk). The rule is Vulkan's, where SDL
+    /// frees a dropped chunk only in submits that present a frame; Metal frees it in the first submit of any kind after
+    /// the GPU is done with it, so on Apple's devices it reads high. On Vulkan SDL can free later than it says (a
+    /// GPU-bound load screen, 3 frames in flight), and never frees a chunk a failed submit read: confirm with your own
+    /// memory numbers.
+    var droppedUnpresentedBytes: UInt64
 
     init(_ stats: BTBHGPUStagingStats) {
         chunks = Int(stats.chunks)
@@ -683,6 +690,29 @@ struct GPUStagingStats: Equatable, Sendable {
         budgetBytes = stats.budget_bytes
         chunksMade = stats.chunks_made
         chunksDropped = stats.chunks_dropped
+        droppedUnpresentedBytes = stats.dropped_unpresented_bytes
+    }
+}
+
+/// What `GPUWindowProbe.trimStaging(keepBytes:maxDropBytes:)` did (since 0.42.0: `BTBHGPUStagingTrimReport`).
+struct GPUStagingTrimReport: Equatable, Sendable {
+    /// The pool as the call found it, and as it left it.
+    var before: GPUStagingStats
+    var after: GPUStagingStats
+    var droppedChunks: Int
+    /// Chunks that aren't reserved and have a range lent, so weren't dropped (counted while `bytesAboveKeep` isn't 0).
+    var lentChunksKept: Int
+    var droppedBytes: UInt64
+    /// The unreserved chunks' bytes still above `keepBytes` (lent chunks, or the cap): 0 when done.
+    var bytesAboveKeep: UInt64
+
+    init(_ report: BTBHGPUStagingTrimReport) {
+        before = GPUStagingStats(report.before)
+        after = GPUStagingStats(report.after)
+        droppedChunks = Int(report.dropped_chunks)
+        lentChunksKept = Int(report.lent_chunks_kept)
+        droppedBytes = report.dropped_bytes
+        bytesAboveKeep = report.bytes_above_keep
     }
 }
 
@@ -2554,6 +2584,34 @@ public final class GPUWindowProbe {
             )
         }
         return GPUStagingStats(stats)
+    }
+
+    /// Drops the upload staging pool's idle growth now (since 0.42.0: `btbh_gpu_window_staging_trim`), at the end of a
+    /// load screen while it still presents frames: the chunks that aren't reserved and have no range lent, largest
+    /// first, until they hold at most `keepBytes` (largest first can end well below it), or until the next would take
+    /// this call past `maxDropBytes` (0: no cap; a capped call still drops one chunk, so a call each frame gets there).
+    /// Reserved chunks stay and the budget is unchanged. Metal frees the memory in the first submit after the GPU is
+    /// done with it; Vulkan in the second presented frame after that (`droppedUnpresentedBytes`, an estimate: 2 to 3
+    /// presented frames after the last drop). Throws for a shut-down probe, or when another device has the pool
+    /// (nothing dropped).
+    func trimStaging(keepBytes: UInt64, maxDropBytes: UInt64) throws -> GPUStagingTrimReport {
+        guard let window, !isShutdown else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "trimStaging",
+                stage: -1,
+                message: "GPU window probe is shut down"
+            )
+        }
+        var report = BTBHGPUStagingTrimReport()
+        let result = btbh_gpu_window_staging_trim(window, keepBytes, maxDropBytes, &report)
+        guard result == BTBH_GPU_OK else {
+            throw GPUWindowProbeError.operationFailed(
+                operation: "trimStaging",
+                stage: Int32(result.rawValue),
+                message: "Staging trim refused"
+            )
+        }
+        return GPUStagingTrimReport(report)
     }
 
     /// (`loadModel`'s and `createModel`'s) A model just made, with its report: its meshes' material slots, positions
