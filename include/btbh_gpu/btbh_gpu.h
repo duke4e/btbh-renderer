@@ -6698,6 +6698,43 @@ uint8_t btbh_gpu_animation_pose_sample_local_transforms(
 /* Defined when btbh_gpu_animation_library_animation_name, BTBH_GPU_ANIMATION_REST, the five skeleton transform calls
  * and the two test hooks above are in this header (since 0.31.0). */
 #define BTBH_GPU_HAS_ANIMATION_SKELETON_TRANSFORMS 1
+/* A pose's palette from the palettes the window keeps across presents (since 0.42.0, for Be The Bullet Hell v2, whose
+ * CPU rays hit a kaiju's posed body: 22-32 capsules a model, placed from the palette every 0.05 s, where
+ * btbh_gpu_animation_pose_sample_skin, which samples anew each call, took 15-45 us a read, its fades the worst).
+ * - The palette: the skin's joint count (btbh_gpu_animation_pose_skin_joint_count) of matrices in `matrices`, 16 floats
+ *   each, column-major, the rows and the bits btbh_gpu_animation_pose_sample_skin gives for the pose's current samples
+ *   (the palette the window's scenes draw the pose with). Returns the joint count, or 0 with `matrices` and `*sampled`
+ *   untouched: a NULL window, and what sample_skin refuses (a NULL pose or matrices, a pose without samples, a skin
+ *   past the count or without joints, a matrix_capacity below the joint count, a clip or skin the library can't
+ *   sample).
+ * - The key is the pose's current samples, as a scene keys a pose's batch: a pose of one sample shares its library's
+ *   key at that clip and time (a batch drawn with that library, clip and time keeps the same palette, to the bit); a
+ *   blend or a layered pose has its own, new whenever set_samples, set_layered_samples or set_mask changes the samples
+ *   or a mask they name. When the window keeps the palette, it is copied (*sampled 0) and counts as used, as a scene's
+ *   copy does. Otherwise it is sampled (sample_skin itself, the call a scene makes) and kept under the key, so the
+ *   window's next scene that draws the pose copies it (*sampled 1): whichever of the read and the draw comes first
+ *   samples, and the other copies. It is kept as a scene's sample is, within the kept palettes' budget: the palettes
+ *   unused the longest may go to make room, never one used in the window's current frame, and when only those are left
+ *   it isn't kept. A window that keeps no palettes (it has drawn no skinned geometry yet, or none for about 8 frames)
+ *   samples every read and keeps nothing: this call doesn't make them. Read through the window that draws the pose
+ *   (its presents and its scenes rendered into targets share its palettes; another window keeps its own). sampled: NULL
+ *   is not written.
+ * - Threads: the thread that renders the window's scenes, between its presents and renders into targets, not during
+ *   one: the kept palettes have no lock (a scene samples and keeps its palettes on its calling thread; no worker thread
+ *   touches them). The pose as for sample_skin: not changed during the call.
+ * - The scene telemetry (btbh_gpu_window_scene_read_telemetry): a draw that copies a palette this call kept counts it
+ *   in animation_palette_cache_hit_count, though no scene sampled it, and the sample's time leaves the draw's
+ *   cpu_prepare_bone_sample_milliseconds (the read took it). */
+uint32_t btbh_gpu_window_animation_pose_kept_palette(
+    BTBHGPUWindow *window,
+    const BTBHGPUAnimationPose *pose,
+    uint32_t skin_index,
+    float *matrices,
+    uint32_t matrix_capacity,
+    uint8_t *sampled
+);
+/* Defined when btbh_gpu_window_animation_pose_kept_palette exists (since 0.42.0). */
+#define BTBH_GPU_HAS_ANIMATION_POSE_KEPT_PALETTE 1
 void btbh_gpu_animation_pose_destroy(
     BTBHGPUAnimationPose *pose
 );

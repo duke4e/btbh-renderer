@@ -8271,3 +8271,43 @@ void btbh_gpu_bone_palette_cache_destroy(BTBHGPUBonePaletteCache *cache) {
     free(cache->slots);
     free(cache);
 }
+
+/* Public since 0.42.0 (btbh_gpu.h): a pose's palette as btbh_gpu_scene_prepare_bones finds or samples it for a batch of
+   the pose, in the window's kept palettes. It begins no use (only a scene or a frame does) and makes no cache: a find
+   marks the palette used in the cache's current use, and a store keeps it there, as the scene's do. */
+uint32_t btbh_gpu_window_animation_pose_kept_palette(
+    BTBHGPUWindow *window,
+    const BTBHGPUAnimationPose *pose,
+    uint32_t skin_index,
+    float *matrices,
+    uint32_t matrix_capacity,
+    uint8_t *sampled
+) {
+    if (window == NULL || pose == NULL || matrices == NULL) {
+        return 0u;
+    }
+    /* The scene's joint count and key for the pose (its batch's library, clip and time are unread). */
+    const uint32_t joint_count = btbh_gpu_animation_pose_skin_joint_count(pose, skin_index);
+    BTBHGPUBonePaletteKey key;
+    if (joint_count == 0u ||
+        matrix_capacity < joint_count ||
+        !btbh_gpu_bone_palette_key(NULL, pose, 0u, 0.0f, skin_index, joint_count, &key)) {
+        return 0u;
+    }
+    const float *kept = btbh_gpu_bone_palette_cache_find(window->bone_palette_cache, &key);
+    if (kept != NULL) {
+        (void)memcpy(matrices, kept, (size_t)joint_count * 16u * sizeof(float));
+        if (sampled != NULL) {
+            *sampled = 0u;
+        }
+        return joint_count;
+    }
+    if (btbh_gpu_animation_pose_sample_skin(pose, skin_index, matrices, joint_count) == 0u) {
+        return 0u;
+    }
+    btbh_gpu_bone_palette_cache_store(window->bone_palette_cache, &key, matrices);
+    if (sampled != NULL) {
+        *sampled = 1u;
+    }
+    return joint_count;
+}

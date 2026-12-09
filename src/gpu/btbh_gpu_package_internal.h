@@ -37,7 +37,8 @@ typedef struct BTBHGPUSceneTelemetryReport {
     uint32_t run_verify_draw_count;
     uint32_t run_verify_mismatch_count;
     /* Since 0.16.0: the animation samples above whose palette the window kept from an earlier present (or an earlier
-       scene of this frame) and copied, rather than sampled (btbh_gpu_bone_palette_cache). */
+       scene of this frame, or since 0.42.0 a btbh_gpu_window_animation_pose_kept_palette read) and copied, rather than
+       sampled (btbh_gpu_bone_palette_cache). */
     uint32_t animation_palette_cache_hit_count;
 } BTBHGPUSceneTelemetryReport;
 /* Defined when BTBHGPUSceneTelemetryReport.animation_palette_cache_hit_count exists (since 0.16.0). */

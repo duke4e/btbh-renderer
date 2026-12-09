@@ -364,7 +364,8 @@ struct BTBHGPUWindow {
        view_id 1 in [0] and so on, each made by the view's first call and kept until it is released. */
     BTBHGPUSceneRuntime *target_view_runtimes[BTBH_GPU_SCENE_TARGET_VIEW_CAPACITY];
     /* The skin palettes its scenes sampled, kept for later presents (since 0.16.0, btbh_gpu_model.c): shared by the
-       window's frame and every scene it renders to a target. Made by the first scene with a skinned geometry. */
+       window's frame and every scene it renders to a target, and (since 0.42.0) read and added to by
+       btbh_gpu_window_animation_pose_kept_palette. Made by the first scene with a skinned geometry. */
     BTBHGPUBonePaletteCache *bone_palette_cache;
     BTBHGPUSceneTelemetryReport scene_telemetry;
     /* BTBH_GPU_SCENE_RUNS=verify (since 0.13.0, btbh_gpu_scene.c): the window's counts so far. */
