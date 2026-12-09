@@ -562,10 +562,10 @@ The phone's deciding number is the register count of the lean files with the ban
 3. **Phase 2, the ink (0.45.0).** The pass, the new file, 2 pipelines, prewarm bit 3, the distance pass forced, the
    one-pixel rule, the stability test. **About 4-6 days.** **Phase 2b, the kaiju group:** the stencil draws, 4
    pipelines. **About 1-2 days.**
-4. **Phase 3, the lean phone version (only when the owner asks for it after a desktop play-test, decision 9).** Bands, specular, rim and ambient in the 16
-   lean files under the uniform branch, with Qualcomm's compiler's register count checked on every file (RFC 0033's
-   tool); lean cel twins where a file would cross 20 registers; the lamp twins' early sun reordered. **About 3-5
-   days and phone rounds.**
+4. **Phase 3, the lean phone version (only when the owner asks for it after a desktop play-test, decision 9).** Bands,
+   specular, rim and ambient in the 16 lean files under the uniform branch, with Qualcomm's compiler's register count
+   checked on every file (RFC 0033's tool); lean cel twins where a file would cross 20 registers; the lamp twins' early
+   sun reordered. **About 3-5 days and phone rounds.**
 5. **Phase 4, only if asked:** an id target for contact edges.
 
 ## Not in this RFC
