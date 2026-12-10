@@ -187,8 +187,9 @@ float3 btbh_cel_vibrance(float3 color, float vibrance)
     return saturate(lerp(luminance.xxx, color, 1.0f + vibrance * (1.0f - colorfulness)));
 }
 
-// The display colour's value (its largest channel) in `levels` equal steps, 0 to 1, the hue kept; a value from 1 up
-// (an HDR file's blended highlight) stays as it is. The output passes call it before the dither (or the HDR lift).
+// The display colour's value (its largest channel) at the nearest of `levels` levels 1/n .. 1, the darkest floored at
+// 1/n (only 0 reads 0; btbh_gpu_cel.h's btbh_cel_level), the hue kept; a value from 1 up (an HDR file's blended
+// highlight) stays as it is. The output passes call it before the dither (or the HDR lift).
 float3 btbh_cel_posterize(float3 color, float levels)
 {
     const float value = max(color.r, max(color.g, color.b));
@@ -196,7 +197,7 @@ float3 btbh_cel_posterize(float3 color, float levels)
     {
         return color;
     }
-    const float stepped = min(floor(value * levels), levels - 1.0f) / (levels - 1.0f);
+    const float stepped = max(floor(value * levels + 0.5f), 1.0f) / levels;
     return color * (stepped / value);
 }
 

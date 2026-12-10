@@ -644,16 +644,17 @@ float4 main(FragmentInput input) : SV_Target0
     const float material_occlusion =
         saturate(encoded_normal.w);
 #if BTBH_SSR_PASS == 0 && BTBH_CEL
-    // RFC 0036 (the _cel twin): the cel look's AO steps, the occlusion in n equal levels (1: none;
-    // src/gpu/btbh_gpu_cel.h's btbh_cel_steps).
+    // RFC 0036 (the _cel twin): the cel look's AO steps, the occlusion at the nearest of n levels 1/n .. 1, the
+    // darkest floored at 1/n (1: none, every occlusion reads 1; src/gpu/btbh_gpu_cel.h's btbh_cel_steps).
     float ambient_occlusion =
         depth_aware_upsample(uv);
     [branch] if (ao_resolve.x != 0.0f)
     {
         const float steps = ao_resolve.x;
+        const float clamped = saturate(ambient_occlusion);
         ambient_occlusion = steps < 1.5f
             ? 1.0f
-            : min(floor(saturate(ambient_occlusion) * steps), steps - 1.0f) / (steps - 1.0f);
+            : (clamped > 0.0f ? max(floor(clamped * steps + 0.5f), 1.0f) / steps : 0.0f);
     }
 #else
     const float ambient_occlusion =

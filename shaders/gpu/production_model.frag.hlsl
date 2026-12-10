@@ -3484,19 +3484,28 @@ static const uint btbh_cel_rim = 64u;
 // BTBH_GPU_SCENE_SURFACE_RIM, whose batches keep their own rim instead of the look's.
 static const uint btbh_cel_surface_rim = 7u;
 
+// An edge of half-width w (above 0) round the threshold t, for x in 0..1, its ends kept inside 0..1: a threshold at 0
+// (or 1), or within w of it, leaves x = 0 wholly below the edge (x = 1 wholly above), not at its middle
+// (btbh_gpu_cel.h's btbh_cel_edge).
+float btbh_cel_edge(float t, float w, float x)
+{
+    return smoothstep(max(t - w, 0.0f), min(t + w, 1.0f), x);
+}
+
 // The band at x (N.L times what the light keeps inside the band): the first shade below the first threshold, the second
-// between, the third above the second threshold, each edge a smoothstep of half-width cel_bands.z. position: 0 in the
-// darkest band, 1 in the lit one (btbh_gpu_cel.h's btbh_cel_band).
+// between, the third above the second threshold, each edge a btbh_cel_edge of half-width cel_bands.z. position: 0 in
+// the darkest band, 1 in the lit one (btbh_gpu_cel.h's btbh_cel_band).
 float btbh_cel_band(float x, out float position)
 {
     const float w = cel_bands.z;
-    const float first = smoothstep(cel_bands.x - w, cel_bands.x + w, x);
-    const float second = smoothstep(cel_bands.y - w, cel_bands.y + w, x);
+    const float first = btbh_cel_edge(cel_bands.x, w, x);
+    const float second = btbh_cel_edge(cel_bands.y, w, x);
     position = 0.5f * (first + second);
     return cel_shades.x + (cel_shades.y - cel_shades.x) * first + (cel_shades.z - cel_shades.y) * second;
 }
 
-// An occlusion in cel_ambient.z equal levels: 0 as it is, 1 none (1), else 0, 1 / (n - 1) .. 1 (btbh_cel_steps).
+// An occlusion in cel_ambient.z levels: 0 as it is, 1 none (every occlusion reads 1), else the nearest of 1/n .. 1,
+// the darkest floored at 1/n, so only an occlusion of 0 reads 0 (btbh_gpu_cel.h's btbh_cel_steps and btbh_cel_level).
 float btbh_cel_steps(float value)
 {
     const float steps = cel_ambient.z;
@@ -3508,7 +3517,8 @@ float btbh_cel_steps(float value)
     {
         return 1.0f;
     }
-    return min(floor(saturate(value) * steps), steps - 1.0f) / (steps - 1.0f);
+    const float clamped = saturate(value);
+    return clamped > 0.0f ? max(floor(clamped * steps + 0.5f), 1.0f) / steps : 0.0f;
 }
 
 // One light's diffuse and specular in the look's terms. The diffuse: BANDS, the diffuse colour times the band of
@@ -3517,7 +3527,8 @@ float btbh_cel_steps(float value)
 // the threshold, times the light's band position (no highlight where the light doesn't reach); else
 // evaluate_directional_light's lobe. band_visibility:
 // what the light keeps inside the band (the sun's shadow, particles and clouds); visibility: outside it (a falloff, the
-// spot's or the fill's shadow). position: the band position (without BANDS, saturate(N.L) x band_visibility).
+// spot's or the fill's shadow). position: the band position (without BANDS, saturate(N.L) x band_visibility), whatever
+// the light's energy (at 0 too), so SHADOW_TINT, which follows the sun's, doesn't jump when the sun fades out.
 void btbh_cel_light(
     float3 light_direction,
     float light_energy,
@@ -3538,15 +3549,25 @@ void btbh_cel_light(
 {
     diffuse = 0.0f;
     specular = 0.0f;
-    position = 0.0f;
+    const uint flags = cel_flags.x;
+    const float3 light = stable_normalize(-light_direction, float3(0.0f, 1.0f, 0.0f));
+    const float normal_dot_light = dot(normal, light);
+    // The band position first, the energy's test after it.
+    float band = 0.0f;
+    [branch]
+    if ((flags & btbh_cel_bands) != 0u)
+    {
+        band = btbh_cel_band(saturate(dot(band_normal, light)) * band_visibility, position);
+    }
+    else
+    {
+        position = saturate(normal_dot_light) * band_visibility;
+    }
     if (light_energy <= 0.0f)
     {
         return;
     }
-    const uint flags = cel_flags.x;
-    const float3 light = stable_normalize(-light_direction, float3(0.0f, 1.0f, 0.0f));
     const float3 radiance = light_color * (light_energy * visibility);
-    const float normal_dot_light = dot(normal, light);
     const float3 half_direction = stable_normalize(view + light, normal);
     const float normal_dot_view = max(dot(normal, view), 0.0001f);
     const float light_dot_half = max(dot(light, half_direction), 0.0f);
@@ -3556,12 +3577,10 @@ void btbh_cel_light(
     [branch]
     if ((flags & btbh_cel_bands) != 0u)
     {
-        const float band = btbh_cel_band(saturate(dot(band_normal, light)) * band_visibility, position);
         diffuse = albedo * (1.0f - metalness) * inverse_pi * band * radiance;
     }
     else
     {
-        position = saturate(normal_dot_light) * band_visibility;
         if (normal_dot_light > 0.0f)
         {
             const float fd90_minus_one = 2.0f * light_dot_half * light_dot_half * roughness - 0.5f;
@@ -3577,9 +3596,7 @@ void btbh_cel_light(
         // The GGX distribution over its peak: (a^2 / ((N.H)^2 (a^2 - 1) + 1))^2, 1 at the centre.
         const float alpha_squared = alpha * alpha;
         const float lobe = alpha_squared / (normal_dot_half * normal_dot_half * (alpha_squared - 1.0f) + 1.0f);
-        const float w = cel_bands.z;
-        specular = f0 * (cel_tint.w * smoothstep(cel_shades.w - w, cel_shades.w + w, lobe * lobe) * position) *
-            radiance;
+        specular = f0 * (cel_tint.w * btbh_cel_edge(cel_shades.w, cel_bands.z, lobe * lobe) * position) * radiance;
     }
     else if (normal_dot_light > 0.0f)
     {
@@ -3853,9 +3870,9 @@ FragmentOutput btbh_cel_shade(
     if ((flags & btbh_cel_rim) != 0u && surface_variant != btbh_cel_surface_rim)
     {
         const float softness = cel_ambient.w;
-        rim_lighting = cel_rim.xyz * albedo_sample.rgb * ((1.0f - metalness) * inverse_pi * smoothstep(
-            cel_rim.w - softness,
-            cel_rim.w + softness,
+        rim_lighting = cel_rim.xyz * albedo_sample.rgb * ((1.0f - metalness) * inverse_pi * btbh_cel_edge(
+            cel_rim.w,
+            softness,
             1.0f - abs(dot(band_normal, view))
         ));
     }

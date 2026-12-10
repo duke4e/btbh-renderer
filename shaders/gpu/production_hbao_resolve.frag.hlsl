@@ -126,12 +126,14 @@ float4 main(FragmentInput input) : SV_Target0
         return float4(visibility, visibility, visibility, 0.0f);
     }
 #if BTBH_CEL
-    // RFC 0036 (since 0.44.0, the _cel twin, decision 19): the cel look's AO steps, the visibility in n equal levels
-    // (1: none; src/gpu/btbh_gpu_cel.h's btbh_cel_steps).
+    // RFC 0036 (since 0.44.0, the _cel twin, decision 19): the cel look's AO steps, the visibility at the nearest of
+    // n levels 1/n .. 1, the darkest floored at 1/n (1: none, every visibility reads 1; src/gpu/btbh_gpu_cel.h's
+    // btbh_cel_steps).
     [branch] if (hbao_options.z != 0u)
     {
         const float steps = (float)hbao_options.z;
-        visibility = steps < 1.5f ? 1.0f : min(floor(saturate(visibility) * steps), steps - 1.0f) / (steps - 1.0f);
+        const float clamped = saturate(visibility);
+        visibility = steps < 1.5f ? 1.0f : (clamped > 0.0f ? max(floor(clamped * steps + 0.5f), 1.0f) / steps : 0.0f);
     }
 #endif
     if (visibility >= 0.998f)

@@ -10,10 +10,12 @@
  * - What a frame takes: no shading bit packs zero words (the files then draw as with the look off); the band words
  *   (two bands repeat the threshold and the last shade), the zero values' meanings, the rim's colour times its
  *   strength; the grading float4 (zero without GRADE); PBR Neutral's start and the AO steps only with their bits; the
- *   tone fields refused off PBR Neutral (decision 18) and taken with them 0.
- * - The arithmetic: a band's shades and positions, two bands; the AO steps (1 none, n levels); the posterize (at most n
- *   values, the hue kept, levels 0 and a value from 1 up untouched); the vibrance (grey stays grey, a saturated colour
- *   stays, a dull one moves away from its luma).
+ *   tone fields packed as 0 off PBR Neutral (decision 21: ignored, not refused), so they alone don't take the twins.
+* - The arithmetic: a band's shades and positions, two bands; thresholds at 0 and 1 (an edge kept inside 0..1: x = 0 *
+ *   wholly in the darkest band, x = 1 in the lit one, the highlight's and the rim's edges too); the AO steps (1 none, *
+ *   the nearest of n levels 1/n .. 1, the darkest floored at 1/n, only 0 black); the posterize (n values 1/n .. 1, *
+ *   black only for black, the *   hue kept, levels 0 and a value from 1 up untouched); the vibrance (grey stays grey, a
+ *   saturated colour stays, a *   dull one moves away from its luma).
  * - The HDR knee follows the shoulder: btbh_hdr_resolve_tone_start with PBR Neutral's start moved, 0 as before. */
 #undef NDEBUG
 
@@ -296,7 +298,6 @@ static bool all_zero(const void *data, size_t size) {
 static void check_frame_words(void) {
     BTBHGPUCelUniforms words;
     float grade[4];
-    char message[256];
     /* No look, a zeroed one, or one without a shading bit: zero words, no draw bit (btbh_cel_shading 0). */
     memset(&words, 0xcd, sizeof(words));
     btbh_cel_pack(NULL, &words);
@@ -339,17 +340,31 @@ static void check_frame_words(void) {
     assert(words.rim[0] == 1.0f && words.rim[1] == 2.0f && words.rim[3] == 0.6f && words.ambient[3] == 0.05f);
     assert(words.ambient[2] == 0.0f && btbh_cel_ao_steps(&look) == 0u);
 
-    /* The grading: zero without GRADE; vibrance, keep, shoulder, levels with it. */
+    /* The grading: zero without GRADE; vibrance, keep, shoulder, levels with it (PBR Neutral); keep and shoulder 0
+       under Reinhard and ACES (decision 21). */
+    const uint32_t neutral = (uint32_t)BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
     btbh_gpu_scene_cel_look_defaults(&look);
     look.posterize_levels = 6u;
-    btbh_cel_grade_pack(&look, grade);
+    btbh_cel_grade_pack(&look, neutral, grade);
     assert(grade[0] == 0.2f && grade[1] == 1.0f && grade[2] == 0.85f && grade[3] == 6.0f);
+    btbh_cel_grade_pack(&look, (uint32_t)BTBH_GPU_SCENE_TONEMAP_REINHARD, grade);
+    assert(grade[0] == 0.2f && grade[1] == 0.0f && grade[2] == 0.0f && grade[3] == 6.0f);
+    btbh_cel_grade_pack(&look, (uint32_t)BTBH_GPU_SCENE_TONEMAP_ACES, grade);
+    assert(grade[0] == 0.2f && grade[1] == 0.0f && grade[2] == 0.0f && grade[3] == 6.0f);
+    /* The tone fields alone grade under PBR Neutral only: the others draw the plain files. */
+    look.vibrance = 0.0f;
+    look.posterize_levels = 0u;
+    assert(btbh_cel_grades(&look, neutral));
+    assert(!btbh_cel_grades(&look, (uint32_t)BTBH_GPU_SCENE_TONEMAP_REINHARD));
+    assert(!btbh_cel_grades(&look, (uint32_t)BTBH_GPU_SCENE_TONEMAP_ACES));
+    look.vibrance = 0.2f;
+    assert(btbh_cel_grades(&look, (uint32_t)BTBH_GPU_SCENE_TONEMAP_ACES));
     look.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_GRADE;
     memset(grade, 0xcd, sizeof(grade));
-    btbh_cel_grade_pack(&look, grade);
-    assert(all_zero(grade, sizeof(grade)));
-    btbh_cel_grade_pack(NULL, grade);
-    assert(all_zero(grade, sizeof(grade)));
+    btbh_cel_grade_pack(&look, neutral, grade);
+    assert(all_zero(grade, sizeof(grade)) && !btbh_cel_grades(&look, neutral));
+    btbh_cel_grade_pack(NULL, neutral, grade);
+    assert(all_zero(grade, sizeof(grade)) && !btbh_cel_grades(NULL, neutral));
 
     /* PBR Neutral's start: the shoulder with GRADE and PBR Neutral only. */
     btbh_gpu_scene_cel_look_defaults(&look);
@@ -358,22 +373,8 @@ static void check_frame_words(void) {
     assert(btbh_cel_tone_start(&look, BTBH_GPU_SCENE_TONEMAP_ACES) == 0.0f);
     assert(btbh_cel_tone_start(NULL, BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL) == 0.0f);
 
-    /* Decision 18: the tone fields are PBR Neutral's. */
-    assert(btbh_cel_tone_check(&look, BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL, message, sizeof(message)));
-    message[0] = '\0';
-    assert(!btbh_cel_tone_check(&look, BTBH_GPU_SCENE_TONEMAP_REINHARD, message, sizeof(message)));
-    assert(strstr(message, "PBR Neutral's") != NULL && strstr(message, "tonemap_mode 0") != NULL);
-    assert(!btbh_cel_tone_check(&look, BTBH_GPU_SCENE_TONEMAP_ACES, message, sizeof(message)));
-    look.tone_shoulder_start = 0.0f;
-    assert(!btbh_cel_tone_check(&look, BTBH_GPU_SCENE_TONEMAP_ACES, message, sizeof(message)));
-    look.tone_keep_saturation = 0.0f;
-    assert(btbh_cel_tone_check(&look, BTBH_GPU_SCENE_TONEMAP_ACES, message, sizeof(message)));
-    look.tone_shoulder_start = 0.9f;
-    look.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_GRADE;
-    assert(btbh_cel_tone_check(&look, BTBH_GPU_SCENE_TONEMAP_REINHARD, message, sizeof(message)));
-    assert(btbh_cel_tone_check(NULL, BTBH_GPU_SCENE_TONEMAP_REINHARD, message, sizeof(message)));
     printf("frame words: zero without a shading bit, the band words, two bands, the zero values, the grading, "
-           "the start and the steps with their bits, the tone fields PBR Neutral's\n");
+           "the start and the steps with their bits, the tone fields PBR Neutral's (0 under Reinhard and ACES)\n");
 }
 
 static void check_arithmetic(void) {
@@ -403,12 +404,43 @@ static void check_arithmetic(void) {
     btbh_cel_pack(&look, &words);
     assert(btbh_cel_band(&words, 0.3f, &position) == 0.35f && position == 0.0f);
     assert(fabsf(btbh_cel_band(&words, 0.7f, &position) - 1.0f) < 1.0e-6f && position == 1.0f);
+    /* Thresholds at the ends (R1): the edges stay inside 0..1, so x = 0 is wholly in the darkest band and x = 1 in the
+       lit one, at the widest softness too. */
+    btbh_gpu_scene_cel_look_defaults(&look);
+    look.band_thresholds[0] = 0.0f;
+    look.band_thresholds[1] = 1.0f;
+    look.band_softness = 0.5f;
+    btbh_cel_pack(&look, &words);
+    assert(btbh_cel_band(&words, 0.0f, &position) == 0.35f && position == 0.0f);
+    assert(fabsf(btbh_cel_band(&words, 1.0f, &position) - 1.0f) < 1.0e-6f && position == 1.0f);
+    look.band_thresholds[0] = 0.02f;
+    look.band_thresholds[1] = 0.98f;
+    look.band_softness = 0.0f;
+    btbh_cel_pack(&look, &words);
+    assert(btbh_cel_band(&words, 0.0f, &position) == 0.35f && position == 0.0f);
+    assert(fabsf(btbh_cel_band(&words, 1.0f, &position) - 1.0f) < 1.0e-6f && position == 1.0f);
+    assert(btbh_cel_edge(0.0f, 0.25f, 0.0f) == 0.0f && btbh_cel_edge(0.0f, 0.25f, 0.25f) == 1.0f);
+    assert(btbh_cel_edge(1.0f, 0.25f, 1.0f) == 1.0f && btbh_cel_edge(1.0f, 0.25f, 0.75f) == 0.0f);
+    assert(fabsf(btbh_cel_edge(0.5f, 0.1f, 0.5f) - 0.5f) < 1.0e-6f);
 
     /* The AO steps. */
     assert(btbh_cel_steps(0.37f, 0.0f) == 0.37f);
     assert(btbh_cel_steps(0.0f, 1.0f) == 1.0f && btbh_cel_steps(0.6f, 1.0f) == 1.0f);
-    assert(btbh_cel_steps(0.2f, 3.0f) == 0.0f && btbh_cel_steps(0.5f, 3.0f) == 0.5f);
-    assert(btbh_cel_steps(0.8f, 3.0f) == 1.0f && btbh_cel_steps(1.0f, 3.0f) == 1.0f);
+    /* The nearest of n levels 1/n .. 1 (N4): the darkest bin floored at 1/n, only 0 reads 0. */
+    assert(btbh_cel_steps(0.0f, 3.0f) == 0.0f && btbh_cel_steps(0.01f, 3.0f) == 1.0f / 3.0f);
+    assert(btbh_cel_steps(0.2f, 3.0f) == 1.0f / 3.0f && btbh_cel_steps(0.45f, 3.0f) == 1.0f / 3.0f);
+    assert(btbh_cel_steps(0.55f, 3.0f) == 2.0f / 3.0f && btbh_cel_steps(0.8f, 3.0f) == 2.0f / 3.0f);
+    assert(btbh_cel_steps(0.9f, 3.0f) == 1.0f && btbh_cel_steps(1.0f, 3.0f) == 1.0f);
+    assert(btbh_cel_steps(0.3f, 2.0f) == 0.5f && btbh_cel_steps(0.7f, 2.0f) == 0.5f);
+    assert(btbh_cel_steps(0.8f, 2.0f) == 1.0f);
+    /* The nearest level keeps the mean: over 0..1 the levels' average stays within a hundredth of a half. */
+    for (int steps = 2; steps <= 8; ++steps) {
+        double sum = 0.0;
+        for (int step = 0; step <= 10000; ++step) {
+            sum += (double)btbh_cel_steps((float)step / 10000.0f, (float)steps);
+        }
+        assert(fabs(sum / 10001.0 - 0.5) < 0.5 / (double)(steps * steps) + 0.01);
+    }
     for (int steps = 2; steps <= 8; ++steps) {
         float seen[64];
         int count = 0;
@@ -422,7 +454,8 @@ static void check_arithmetic(void) {
                 seen[count++] = value;
             }
         }
-        assert(count == steps);
+        /* The levels and black at 0 alone. */
+        assert(count == steps + 1);
     }
 
     /* The posterize: at most n values of the colour's value, the hue kept; levels 0 and a value from 1 up as they
@@ -438,6 +471,12 @@ static void check_arithmetic(void) {
             if (largest > 0.0f) {
                 assert(fabsf(color[1] / color[0] - 0.5f) < 1.0e-5f && fabsf(color[2] / color[0] - 0.25f) < 1.0e-5f);
             }
+            /* Black only for black; else one of 1/n .. 1 (within a float's rounding). */
+            assert((value == 0.0f) == (largest == 0.0f));
+            if (value > 0.0f) {
+                const float scaled = largest * (float)levels;
+                assert(scaled > 0.5f && fabsf(scaled - roundf(scaled)) < 1.0e-4f);
+            }
             bool known = false;
             for (int index = 0; index < count; ++index) {
                 known = known || fabsf(seen[index] - largest) < 1.0e-6f;
@@ -447,7 +486,7 @@ static void check_arithmetic(void) {
                 seen[count++] = largest;
             }
         }
-        assert(count <= levels);
+        assert(count <= levels + 1);
     }
     float bright[3] = {1.5f, 0.75f, 0.1f};
     btbh_cel_posterize(bright, 4.0f);
@@ -471,8 +510,8 @@ static void check_arithmetic(void) {
     const float luma = 0.2126f * dull[0] + 0.7152f * dull[1] + 0.0722f * dull[2];
     btbh_cel_vibrance(dull, 0.5f);
     assert(dull[0] - luma > 0.5f - luma && luma - dull[1] > luma - 0.4f);
-    printf("arithmetic: the bands, two bands, the AO steps, the posterize (n values, the hue kept), the vibrance "
-           "(grey kept)\n");
+    printf("arithmetic: the bands, two bands, thresholds at 0 and 1, the AO steps (1/n .. 1), the posterize (1/n .. 1, "
+           "black only for black, the hue kept), the vibrance (grey kept)\n");
 }
 
 static void check_hdr_knee(void) {

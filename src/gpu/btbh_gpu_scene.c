@@ -13676,6 +13676,15 @@ static bool btbh_gpu_scene_ensure_view_pipelines(
         (void)snprintf(filename, sizeof(filename), "%s.%s", passes[index].name, extension);
         BTBHGPUSceneReport pass_report;
         SDL_zero(pass_report);
+        /* (RFC 0036: a missing _cel twin fails naming it, as the single view's do.) */
+        if ((index == BTBH_GPU_SCENE_VIEW_PIPELINE_SSAO_RESOLVE_CEL &&
+                !btbh_gpu_scene_cel_post_path(post_fragment_shader_path, "production_ssao_resolve", shader_format,
+                    fragment_path, report)) ||
+            (index == BTBH_GPU_SCENE_VIEW_PIPELINE_HBAO_RESOLVE_CEL &&
+                !btbh_gpu_scene_cel_post_path(post_fragment_shader_path, "production_hbao_resolve", shader_format,
+                    fragment_path, report))) {
+            return false;
+        }
         const bool made =
             btbh_gpu_scene_sibling_path(post_fragment_shader_path, filename, fragment_path) &&
             btbh_gpu_scene_create_fullscreen_pipeline_staged(
@@ -14836,24 +14845,6 @@ bool btbh_gpu_scene_lean_post_valid(const BTBHGPUScenePost *post, BTBHGPUSceneRe
     return false;
 }
 
-/* RFC 0036 (since 0.44.0): whether the window's cel look refuses the post's tone mapper: the look's tone fields
-   (tone_keep_saturation, tone_shoulder_start) are PBR Neutral's (its decision 18), so with GRADE and either nonzero a
-   frame tone-mapped with Reinhard or ACES is refused (btbh_cel_tone_check), lean or not. False, with the report set
-   (BTBH_GPU_INVALID_ARGUMENT), when it is. */
-static bool btbh_gpu_scene_cel_post_valid(
-    const BTBHGPUWindow *window,
-    const BTBHGPUScenePost *post,
-    BTBHGPUSceneReport *report
-) {
-    char message[256];
-    message[0] = '\0';
-    if (btbh_cel_tone_check(&window->cel_look, post->tonemap_mode, message, sizeof(message))) {
-        return true;
-    }
-    btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, message);
-    return false;
-}
-
 /* RFC 0022: whether a frame draws the lean tier: the post's flag, after BTBH_GPU_SCENE_LEAN
    (btbh_gpu_scene_lean_switch; "1" leaves a frame with the radiance cascades on, `cascades`, to the full shaders).
    Never with the cascades, whatever the switch says when read here: btbh_gpu_scene_lean_post_valid refuses the flag
@@ -15777,7 +15768,8 @@ static bool btbh_gpu_scene_prepare_frame(
     /* (Decision 19: the _cel twins with a shading bit, 0.43.0's files without.) */
     setup->cel_files = setup->cel_shading != 0u;
     setup->prewarm_cel_both_variants = false;
-    setup->cel_grade_files = btbh_cel_grades(&window->cel_look);
+    /* (Decision 21: the tone fields count only under PBR Neutral, which alone reads them.) */
+    setup->cel_grade_files = btbh_cel_grades(&window->cel_look, post->tonemap_mode);
     setup->cel_ao_files = btbh_cel_ao_steps(&window->cel_look) != 0u;
     /* RFC 0016: BTBH_GPU_SCENE_PREPASS=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS (for measuring). */
     const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
@@ -20523,8 +20515,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
     if (!btbh_gpu_scene_validate_world_details(window, batches, directional_shadow_visibility, views, view_count,
             batch_count, lean_frame, report) ||
-        !btbh_gpu_scene_lean_post_valid(post, report) ||
-        !btbh_gpu_scene_cel_post_valid(window, post, report)) {
+        !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
     /* View 0's camera (the present's own); RFC 0014: a clipped frame (two views, or one clipped) draws each view clipped
@@ -24013,8 +24004,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
     BTBHGPUPostHDRUniforms post_hdr_uniforms;
     SDL_zero(post_hdr_uniforms);
     post_hdr_uniforms.post = post_uniforms;
-    btbh_cel_grade_pack(&window->cel_look, post_hdr_uniforms.cel_grade);
-    const bool cel_grade = btbh_cel_grades(&window->cel_look);
+    btbh_cel_grade_pack(&window->cel_look, post->tonemap_mode, post_hdr_uniforms.cel_grade);
+    const bool cel_grade = btbh_cel_grades(&window->cel_look, post->tonemap_mode);
     const void *post_stage_uniforms = &post_hdr_uniforms;
     uint32_t post_stage_uniform_size = (uint32_t)sizeof(post_hdr_uniforms);
     BTBHGPUSceneRCASHDRUniforms rcas_hdr_uniforms;
@@ -25356,8 +25347,7 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
     /* RFC 0035 (0.43.0): the lean tier decided once, for the flow's checks and the frame alike. */
     const bool lean_frame = btbh_gpu_scene_call_lean_frame(post);
     if (!btbh_gpu_scene_validate_world_details(window, batches, NULL, NULL, 0u, batch_count, lean_frame, report) ||
-        !btbh_gpu_scene_lean_post_valid(post, report) ||
-        !btbh_gpu_scene_cel_post_valid(window, post, report)) {
+        !btbh_gpu_scene_lean_post_valid(post, report)) {
         return report->result;
     }
     BTBHGPUSceneFrameSetup setup;
@@ -26393,12 +26383,16 @@ BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
 ) {
     char message[256];
     message[0] = '\0';
+    bool taken = false;
     if (window == NULL) {
         (void)snprintf(message, sizeof(message), "Cel look: the window is NULL");
     } else {
-        (void)btbh_cel_check(look, message, sizeof(message));
+        taken = btbh_cel_check(look, message, sizeof(message));
+        if (!taken && message[0] == '\0') {
+            (void)snprintf(message, sizeof(message), "Cel look: refused");
+        }
     }
-    if (message[0] != '\0') {
+    if (!taken) {
         if (report != NULL) {
             report->result = BTBH_GPU_INVALID_ARGUMENT;
             (void)snprintf(report->message, sizeof(report->message), "%s", message);

@@ -13,14 +13,24 @@
  *   with the look off under every shading item; the plain lit plane does not. (The particles and the FX cards draw with
  *   their own files, which the look leaves byte for byte as 0.43.0's.)
  * - NO_CEL on every batch of a street (a plane, a sphere, a box) draws as the look off, under every family of scene
- *   files (unshadowed, the sun's shadow, the omni's, the cascades, a cover, the height fade), where the shading items
- *   change the frame; a lean frame (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the shading items.
- * - GRADE: the posterize leaves every pixel's largest channel at one of its levels (4 and 6; within the dither's
- *   level); vibrance 1 leaves a grey scene grey (within a level) and saturates a coloured one.
+ *   files (unshadowed, the sun's shadow, the omni's, the cascades, a cover, the height fade, a depth prepass: the
+ *   prepassed twins, and the prepass with the height fade: the EQUAL twins), where the shading items change the frame;
+ *   a lean frame (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the shading items.
+ * - GRADE: the posterize leaves every pixel's largest channel at one of its levels (4 and 6: 1/n .. 1, and 0 for black
+ *   alone; within the dither's level); vibrance 1 leaves a grey scene grey (within a level) and saturates a coloured
+ *   one. Through the LUT and tilt-shift twins (an identity LUT, PBR Neutral and Reinhard, with and without tilt-shift):
+ *   the vibrance applied once (the chroma's gain with the table as without it), grey kept, the posterize's levels.
  * - AO_STEPS acts on the HBAO's and the SSAO's resolves (2 steps: the frames differ from those without it; 1 step:
  *   byte for byte the same look's frame with the occlusion off).
- * - The refusals: the tone fields with Reinhard and ACES, through the present and the prewarm (PBR Neutral takes them;
- *   with both 0 Reinhard does too); a refused setter (INK) keeps the look it had; the prewarm takes the look.
+ * - Two views through btbh_gpu_window_scene_present_views (the window's frame copied out): NO_CEL on every batch as the
+ *   look off where the shading changes the frame; AO_STEPS through the views' resolve twins, as in one view.
+ * - The sun fading out (B1): under SHADOW_TINT the sun's energy ramps to 0 without a jump (1e-3, 1e-4 and 0 within a
+ *   level of each other); at 0 the tint is still where the sun's shadow and back faces put it.
+ * - The tone fields with Reinhard and ACES are ignored (decision 21): the frames as with them at 0 (present and
+ *   prewarm); GRADE with the tone fields alone draws the look-off frame there; a refused setter (INK) keeps the look it
+ *   had; the prewarm takes the look.
+ * - HDR output (simulated scRGB, a shown window): the posterize's levels at P = 1; at P = 1000 / 203 every pixel the
+ *   lift leaves keeps its P = 1 value and the highlights are lifted, after the posterize.
  * - The two sets of pipelines (decision 19), with the shading items, GRADE and AO_STEPS (the SSAO, then the HBAO): a
  *   fresh window's prewarm with the look off makes the plain files' alone (a prewarm with the look then makes the
  *   _cel twins': the scene files', the post tail's and the resolve's); with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS
@@ -106,6 +116,10 @@ typedef struct SmokeWindow {
     BTBHGPUCustomMesh *plane;
     BTBHGPUCustomMesh *sphere;
     BTBHGPUCustomMesh *box;
+    BTBHGPUTexture *lut;                /* the identity table (512 x 512, 64 tiles of 64 x 64) */
+    BTBHGPUTexture *copied;             /* the window's frame copied out (present_views), the window's size */
+    uint32_t width;                     /* the window's drawable size */
+    uint32_t height;
 } SmokeWindow;
 
 /* ------------------------------------------------------------------------------------------------ maths */
@@ -309,6 +323,76 @@ static void expect_same(const char *what, const uint8_t *a, const uint8_t *b) {
         fprintf(stderr, "%s: %u pixels differ (by up to %d)\n", what, difference.any, difference.largest);
     }
     assert(difference.any == 0u);
+}
+
+/* Every pixel's largest channel at one of the posterize's levels, 255 k / n for k 0..n (0 only for black: the darkest
+   level is floored at 1/n), within `slack` codes (the dither); at least three levels used. */
+static void expect_levels(const char *what, const uint8_t *pixels, uint32_t texels, uint32_t levels, int slack) {
+    uint32_t used[33];
+    memset(used, 0, sizeof(used));
+    uint32_t outside = 0u;
+    for (uint32_t index = 0u; index < texels; ++index) {
+        const uint8_t *pixel = &pixels[index * 4u];
+        int largest = pixel[0];
+        largest = pixel[1] > largest ? pixel[1] : largest;
+        largest = pixel[2] > largest ? pixel[2] : largest;
+        bool near = false;
+        for (uint32_t level = 0u; level <= levels; ++level) {
+            const int value = (int)lroundf(255.0f * (float)level / (float)levels);
+            if (abs(largest - value) <= slack) {
+                near = true;
+                used[level] += 1u;
+            }
+        }
+        outside += near ? 0u : 1u;
+    }
+    uint32_t used_levels = 0u;
+    for (uint32_t level = 0u; level <= levels; ++level) {
+        used_levels += used[level] > 0u ? 1u : 0u;
+    }
+    printf("%s: posterize %u, every pixel's largest channel at one of the levels (within %d) but %u; %u levels used\n",
+        what, levels, slack, outside, used_levels);
+    assert(outside == 0u && used_levels >= 3u);
+}
+
+/* The mean of max - min over the pixels' channels. */
+static double mean_chroma(const uint8_t *pixels, uint32_t texels) {
+    double sum = 0.0;
+    for (uint32_t index = 0u; index < texels; ++index) {
+        const uint8_t *a = &pixels[index * 4u];
+        const int largest = a[0] > a[1] ? (a[0] > a[2] ? a[0] : a[2]) : (a[1] > a[2] ? a[1] : a[2]);
+        const int smallest = a[0] < a[1] ? (a[0] < a[2] ? a[0] : a[2]) : (a[1] < a[2] ? a[1] : a[2]);
+        sum += (double)(largest - smallest);
+    }
+    return sum / (double)texels;
+}
+
+/* Pixels grey in `before` and not in `after`. */
+static uint32_t coloured_greys(const uint8_t *before, const uint8_t *after, uint32_t texels) {
+    uint32_t coloured = 0u;
+    for (uint32_t index = 0u; index < texels; ++index) {
+        const uint8_t *a = &before[index * 4u];
+        const uint8_t *b = &after[index * 4u];
+        const bool grey_before = a[0] == a[1] && a[1] == a[2];
+        const bool grey_after = b[0] == b[1] && b[1] == b[2];
+        coloured += grey_before && !grey_after ? 1u : 0u;
+    }
+    return coloured;
+}
+
+/* The largest max - min in `after` over the pixels grey in `before`. */
+static int largest_chroma_of_greys(const uint8_t *before, const uint8_t *after, uint32_t texels) {
+    int largest = 0;
+    for (uint32_t index = 0u; index < texels; ++index) {
+        const uint8_t *a = &before[index * 4u];
+        const uint8_t *b = &after[index * 4u];
+        if (a[0] == a[1] && a[1] == a[2]) {
+            const int high = b[0] > b[1] ? (b[0] > b[2] ? b[0] : b[2]) : (b[1] > b[2] ? b[1] : b[2]);
+            const int low = b[0] < b[1] ? (b[0] < b[2] ? b[0] : b[2]) : (b[1] < b[2] ? b[1] : b[2]);
+            largest = high - low > largest ? high - low : largest;
+        }
+    }
+    return largest;
 }
 
 static void dump(const char *name, const uint8_t *pixels) {
@@ -1161,14 +1245,16 @@ static void check_no_cel_and_lean(SmokeWindow *smoke) {
 }
 
 /* The street drawn with each family of scene files: without a shadow (_unshadowed), the sun's (_2d_shadows), the
-   omni's (the plain file), the cascades' (_rc_), the cover's (_cover_) and the height fade's (_fade). In each the
-   shading items change the frame, and NO_CEL on every batch draws it byte for byte as the look off. */
+   omni's (the plain file), the cascades' (_rc_), the cover's (_cover_), the height fade's (_fade), a depth prepass (the
+   prepassed set) and the prepass with the height fade (the EQUAL set). In each the shading items change the frame, and
+   NO_CEL on every batch draws it byte for byte as the look off. */
 static void check_files(SmokeWindow *smoke) {
     const BTBHGPUSceneCelLook look = shading_look();
-    static const char *const names[6] = {
+    static const char *const names[8] = {
         "unshadowed", "the sun's shadow", "the omni shadow", "the cascades", "a cover", "the height fade",
+        "a depth prepass", "the prepass's EQUAL fade",
     };
-    for (int family = 0; family < 6; ++family) {
+    for (int family = 0; family < 8; ++family) {
         Scene scene;
         street_scene(smoke, false, &scene);
         scene.name = names[family];
@@ -1246,6 +1332,20 @@ static void check_files(SmokeWindow *smoke) {
                 scene.batches[1].surface_parameters1[3] = 0.3f;
                 scene.instances[scene.batches[1].first_instance][21] = 1.0f;
                 break;
+            case 6:
+            case 7:
+                /* RFC 0036 R3: every batch prepassed (the twins' prepassed set); with the height fade on the sphere
+                   the prepass cuts it and the opaque pass draws it at EQUAL (the twins' EQUAL set). */
+                for (uint32_t index = 0u; index < scene.batch_count; ++index) {
+                    scene.batches[index].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+                }
+                if (family == 7) {
+                    scene.batches[1].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE;
+                    scene.batches[1].surface_parameters1[2] = 1.0f;
+                    scene.batches[1].surface_parameters1[3] = 0.3f;
+                    scene.instances[scene.batches[1].first_instance][21] = 1.0f;
+                }
+                break;
             default:
                 break;
         }
@@ -1259,6 +1359,13 @@ static void check_files(SmokeWindow *smoke) {
             marked.batches[index].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
         }
         uint8_t *marked_on = render(smoke, &marked, &look);
+        if (family >= 6) {
+            /* The prepass ran (its draws count in draw_call_count alone). */
+            BTBHGPUSceneReport prepass_report;
+            set_look(smoke, &look);
+            assert(render_with(smoke, &scene, &prepass_report) == BTBH_GPU_OK);
+            assert(prepass_report.draw_call_count > prepass_report.primitive_draw_count);
+        }
         const Difference shaded = compare_pictures(off, on);
         printf("%s: the shading items change %u pixels (by up to %d)", names[family], shaded.any, shaded.largest);
         assert(shaded.any > TEXELS / 8u);
@@ -1266,8 +1373,9 @@ static void check_files(SmokeWindow *smoke) {
         (void)snprintf(what, sizeof(what), "%s: NO_CEL on every batch", names[family]);
         expect_same(what, off, marked_on);
         printf("; NO_CEL on every batch byte for byte as the look off\n");
-        static const char *const dumps[6] = {
+        static const char *const dumps[8] = {
             "files-unshadowed", "files-sun", "files-omni", "files-cascades", "files-cover", "files-fade",
+            "files-prepass", "files-prepass-fade",
         };
         dump(dumps[family], on);
         free(marked_on);
@@ -1291,31 +1399,7 @@ static void check_grade(SmokeWindow *smoke) {
         const uint32_t levels = level_counts[pass];
         look.posterize_levels = levels;
         uint8_t *pixels = render(smoke, &scene, &look);
-        uint32_t used[33];
-        memset(used, 0, sizeof(used));
-        uint32_t outside = 0u;
-        for (uint32_t index = 0u; index < TEXELS; ++index) {
-            const uint8_t *pixel = &pixels[index * 4u];
-            int largest = pixel[0];
-            largest = pixel[1] > largest ? pixel[1] : largest;
-            largest = pixel[2] > largest ? pixel[2] : largest;
-            bool near = false;
-            for (uint32_t level = 0u; level < levels; ++level) {
-                const int value = (int)lroundf(255.0f * (float)level / (float)(levels - 1u));
-                if (abs(largest - value) <= 1) {
-                    near = true;
-                    used[level] += 1u;
-                }
-            }
-            outside += near ? 0u : 1u;
-        }
-        uint32_t used_levels = 0u;
-        for (uint32_t level = 0u; level < levels; ++level) {
-            used_levels += used[level] > 0u ? 1u : 0u;
-        }
-        printf("posterize %u: every pixel's largest channel at one of the levels (within one) but %u; %u levels "
-               "used\n", levels, outside, used_levels);
-        assert(outside == 0u && used_levels >= 3u);
+        expect_levels("street", pixels, TEXELS, levels, 1);
         dump(levels == 4u ? "street-posterize-4" : "street-posterize-6", pixels);
         free(pixels);
     }
@@ -1327,33 +1411,16 @@ static void check_grade(SmokeWindow *smoke) {
     street_scene(smoke, true, &grey);
     uint8_t *grey_off = render(smoke, &grey, NULL);
     uint8_t *grey_on = render(smoke, &grey, &look);
-    uint32_t coloured = 0u;
-    for (uint32_t index = 0u; index < TEXELS; ++index) {
-        const uint8_t *off_pixel = &grey_off[index * 4u];
-        const uint8_t *on_pixel = &grey_on[index * 4u];
-        const bool grey_before = off_pixel[0] == off_pixel[1] && off_pixel[1] == off_pixel[2];
-        const bool grey_after = on_pixel[0] == on_pixel[1] && on_pixel[1] == on_pixel[2];
-        coloured += grey_before && !grey_after ? 1u : 0u;
-    }
+    const uint32_t coloured = coloured_greys(grey_off, grey_on, TEXELS);
     const Difference grey_difference = compare_pictures(grey_off, grey_on);
     printf("vibrance 1 on the grey street: %u pixels differ (by up to %d), %u grey pixels coloured\n",
         grey_difference.any, grey_difference.largest, coloured);
     assert(grey_difference.largest <= 1 && coloured == 0u);
     uint8_t *colour_off = render(smoke, &scene, NULL);
     uint8_t *colour_on = render(smoke, &scene, &look);
-    double chroma_off = 0.0;
-    double chroma_on = 0.0;
-    for (uint32_t index = 0u; index < TEXELS; ++index) {
-        const uint8_t *a = &colour_off[index * 4u];
-        const uint8_t *b = &colour_on[index * 4u];
-        const int a_max = a[0] > a[1] ? (a[0] > a[2] ? a[0] : a[2]) : (a[1] > a[2] ? a[1] : a[2]);
-        const int a_min = a[0] < a[1] ? (a[0] < a[2] ? a[0] : a[2]) : (a[1] < a[2] ? a[1] : a[2]);
-        const int b_max = b[0] > b[1] ? (b[0] > b[2] ? b[0] : b[2]) : (b[1] > b[2] ? b[1] : b[2]);
-        const int b_min = b[0] < b[1] ? (b[0] < b[2] ? b[0] : b[2]) : (b[1] < b[2] ? b[1] : b[2]);
-        chroma_off += (double)(a_max - a_min);
-        chroma_on += (double)(b_max - b_min);
-    }
-    printf("vibrance 1 on the street: mean chroma %.2f to %.2f\n", chroma_off / TEXELS, chroma_on / TEXELS);
+    const double chroma_off = mean_chroma(colour_off, TEXELS);
+    const double chroma_on = mean_chroma(colour_on, TEXELS);
+    printf("vibrance 1 on the street: mean chroma %.2f to %.2f\n", chroma_off, chroma_on);
     assert(chroma_on > chroma_off * 1.05);
     dump("street-vibrance", colour_on);
     free(colour_on);
@@ -1405,6 +1472,225 @@ static void check_ao_steps(SmokeWindow *smoke) {
     set_look(smoke, NULL);
 }
 
+/* R3: the LUT's and tilt-shift's twins. With an identity table (PBR Neutral: the vibrance in the LUT pass, before the
+   table; Reinhard: in the output pass, after it), with and without tilt-shift (the output pass's twin then): vibrance 1
+   raises the chroma as much as without the table (applied once), a grey street stays grey (exactly with PBR Neutral;
+   with Reinhard within a level, as the vibrance after the table lifts the bilinear table's own hair of chroma), and the
+   posterize's levels hold. */
+static void check_lut_and_tilt(SmokeWindow *smoke) {
+    BTBHGPUSceneCelLook look;
+    memset(&look, 0, sizeof(look));
+    look.flags = BTBH_GPU_SCENE_CEL_GRADE;
+    look.vibrance = 1.0f;
+    BTBHGPUSceneCelLook poster;
+    memset(&poster, 0, sizeof(poster));
+    poster.flags = BTBH_GPU_SCENE_CEL_GRADE;
+    poster.posterize_levels = 4u;
+    static const BTBHGPUSceneTonemapMode modes[2] = {
+        BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL, BTBH_GPU_SCENE_TONEMAP_REINHARD,
+    };
+    for (int mode = 0; mode < 2; ++mode) {
+        for (int tilt = 0; tilt < 2; ++tilt) {
+            Scene scene;
+            street_scene(smoke, false, &scene);
+            Scene grey;
+            street_scene(smoke, true, &grey);
+            Scene *both[2] = { &scene, &grey };
+            for (int which = 0; which < 2; ++which) {
+                BTBHGPUScenePost *post = &both[which]->post;
+                post->tonemap_mode = (uint8_t)modes[mode];
+                if (tilt != 0) {
+                    post->tilt_shift_enabled = 1u;
+                    post->focus_point_x = 0.5f;
+                    post->focus_point_y = 0.5f;
+                    post->focus_direction_x = 1.0f;
+                    post->focus_half_width = 0.1f;
+                    post->maximum_radius_pixels = 6.0f;
+                }
+            }
+            uint8_t *plain_off = render(smoke, &scene, NULL);
+            uint8_t *plain_on = render(smoke, &scene, &look);
+            Scene table = scene;
+            table.post.lut_enabled = 1u;
+            table.post.lut_texture = smoke->lut;
+            uint8_t *table_off = render(smoke, &table, NULL);
+            uint8_t *table_on = render(smoke, &table, &look);
+            const double plain_gain = mean_chroma(plain_on, TEXELS) / mean_chroma(plain_off, TEXELS);
+            const double table_gain = mean_chroma(table_on, TEXELS) / mean_chroma(table_off, TEXELS);
+            const char *mode_name = mode == 0 ? "PBR Neutral" : "Reinhard";
+            const char *tail_name = tilt != 0 ? "tilt-shift" : "the output pass";
+            printf("LUT, %s, %s: vibrance 1 raises the chroma %.3fx with the table, %.3fx without", mode_name,
+                tail_name, table_gain, plain_gain);
+            assert(plain_gain > 1.05 && fabs(table_gain - plain_gain) <= 0.25 * (plain_gain - 1.0));
+            grey.post.lut_enabled = 1u;
+            grey.post.lut_texture = smoke->lut;
+            uint8_t *grey_off = render(smoke, &grey, NULL);
+            uint8_t *grey_on = render(smoke, &grey, &look);
+            const Difference grey_difference = compare_pictures(grey_off, grey_on);
+            const uint32_t coloured = coloured_greys(grey_off, grey_on, TEXELS);
+            const int chroma = largest_chroma_of_greys(grey_off, grey_on, TEXELS);
+            printf("; on the grey street %u pixels differ (by up to %d), %u grey pixels coloured (by up to %d)\n",
+                grey_difference.any, grey_difference.largest, coloured, chroma);
+            assert(grey_difference.largest <= 1 && chroma <= 1 && (mode != 0 || coloured == 0u));
+            uint8_t *levels = render(smoke, &table, &poster);
+            char what[96];
+            (void)snprintf(what, sizeof(what), "LUT, %s, %s", mode_name, tail_name);
+            expect_levels(what, levels, TEXELS, poster.posterize_levels, 1);
+            if (mode == 0) {
+                dump(tilt != 0 ? "lut-tilt-vibrance" : "lut-vibrance", table_on);
+            }
+            free(levels);
+            free(grey_on);
+            free(grey_off);
+            free(table_on);
+            free(table_off);
+            free(plain_on);
+            free(plain_off);
+        }
+    }
+    set_look(smoke, NULL);
+}
+
+/* R3: two views through btbh_gpu_window_scene_present_views, the left and right halves of the window's frame (one
+   camera), the frame copied out and read back. */
+static uint8_t *present_two_views(SmokeWindow *smoke, const Scene *scene) {
+    BTBHGPUSceneView views[2];
+    memset(views, 0, sizeof(views));
+    for (uint32_t index = 0u; index < 2u; ++index) {
+        memcpy(views[index].view_projection, scene->camera.view_projection, sizeof(views[index].view_projection));
+        memcpy(views[index].right, scene->camera.right, sizeof(views[index].right));
+        memcpy(views[index].up, scene->camera.up, sizeof(views[index].up));
+        memcpy(views[index].position, scene->camera.position, sizeof(views[index].position));
+        views[index].lighting = &scene->lighting;
+    }
+    const float half = 0.5f * (float)smoke->copied->width;
+    views[0].clip[0] = 1.0f;
+    views[0].clip[2] = -half;
+    views[1].clip[0] = -1.0f;
+    views[1].clip[2] = half;
+    BTBHGPUSceneViewReport view_reports[2];
+    BTBHGPUSceneReport report;
+    memset(&report, 0, sizeof(report));
+    const ShaderSet *set = &smoke->shaders;
+    const BTBHGPUResult result = btbh_gpu_window_scene_present_views(
+        smoke->window,
+        set->paths[0], set->paths[1], set->paths[2], set->paths[3],
+        set->paths[4], set->paths[5], set->paths[6], set->paths[7],
+        set->paths[8], set->paths[9], set->paths[10],
+        SMOKE_SHADER_FORMAT, smoke->copied->width, smoke->copied->height,
+        views, 2u, &scene->lighting, &scene->post,
+        &scene->instances[0][0], scene->instance_count, scene->instance_count,
+        scene->batches, NULL, NULL, scene->batch_count,
+        scene->clear[0], scene->clear[1], scene->clear[2], 255u, view_reports, &report);
+    if (result != BTBH_GPU_OK) {
+        fprintf(stderr, "%s (two views): %s\n", scene->name, report.message);
+    }
+    assert(result == BTBH_GPU_OK);
+    BTBHGPUTextureReport texture_report;
+    assert(btbh_gpu_window_copy_pending_scene_texture(smoke->window, smoke->copied, &texture_report) == BTBH_GPU_OK);
+    return read_texture(smoke->window, smoke->copied);
+}
+
+/* R3: two views: NO_CEL on every batch as the look off where the shading changes the frame; AO_STEPS through the
+   views' resolve twins (the SSAO's and the HBAO's): 2 steps change the frame, 1 step draws it as the occlusion off. */
+static void check_views(SmokeWindow *smoke) {
+    const uint32_t texels = smoke->copied->width * smoke->copied->height;
+    const size_t bytes = (size_t)texels * 4u;
+    const BTBHGPUSceneCelLook look = shading_look();
+    Scene scene;
+    street_scene(smoke, false, &scene);
+    scene.camera = look_at(scene.camera.position, (const float[3]){ 0.0f, 0.4f, 0.0f }, 0.95f,
+        (float)smoke->copied->width / (float)smoke->copied->height, NULL);
+    set_look(smoke, NULL);
+    uint8_t *off = present_two_views(smoke, &scene);
+    set_look(smoke, &look);
+    uint8_t *on = present_two_views(smoke, &scene);
+    Scene marked = scene;
+    for (uint32_t index = 0u; index < marked.batch_count; ++index) {
+        marked.batches[index].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+    }
+    uint8_t *marked_on = present_two_views(smoke, &marked);
+    size_t changed = 0u;
+    for (size_t index = 0u; index < bytes; ++index) {
+        changed += on[index] != off[index] ? 1u : 0u;
+    }
+    printf("two views: the shading items change %zu of %zu bytes; NO_CEL on every batch %s as the look off\n",
+        changed, bytes, memcmp(marked_on, off, bytes) == 0 ? "byte for byte" : "NOT");
+    assert(changed > bytes / 8u && memcmp(marked_on, off, bytes) == 0);
+    free(marked_on);
+    free(on);
+    free(off);
+
+    BTBHGPUSceneCelLook steps;
+    memset(&steps, 0, sizeof(steps));
+    steps.flags = BTBH_GPU_SCENE_CEL_AO_STEPS;
+    for (uint8_t mode = 1u; mode <= 2u; ++mode) {
+        Scene occluded = scene;
+        occluded.post.ssao_enabled = mode;
+        occluded.post.ssao_radius = 1.2f;
+        occluded.post.ssao_intensity = 2.0f;
+        occluded.post.ssao_power = 1.5f;
+        set_look(smoke, NULL);
+        uint8_t *plain = present_two_views(smoke, &occluded);
+        steps.ao_steps = 2u;
+        set_look(smoke, &steps);
+        uint8_t *stepped = present_two_views(smoke, &occluded);
+        steps.ao_steps = 1u;
+        set_look(smoke, &steps);
+        uint8_t *one = present_two_views(smoke, &occluded);
+        Scene unoccluded = occluded;
+        unoccluded.post.ssao_enabled = 0u;
+        uint8_t *without = present_two_views(smoke, &unoccluded);
+        size_t moved = 0u;
+        for (size_t index = 0u; index < bytes; ++index) {
+            moved += stepped[index] != plain[index] ? 1u : 0u;
+        }
+        printf("two views, ssao_enabled %u: AO_STEPS 2 changes %zu bytes; AO_STEPS 1 %s as the occlusion off\n",
+            (unsigned)mode, moved, memcmp(one, without, bytes) == 0 ? "byte for byte" : "NOT");
+        assert(moved > 0u && memcmp(one, without, bytes) == 0);
+        free(without);
+        free(one);
+        free(stepped);
+        free(plain);
+    }
+    set_look(smoke, NULL);
+}
+
+/* B1: the sun fading out under SHADOW_TINT. The band position (which the tint follows) doesn't depend on the sun's
+   energy, so the last steps to 0 move nothing by more than a level, and at 0 the tint is still on. */
+static void check_sun_fade(SmokeWindow *smoke) {
+    const BTBHGPUSceneCelLook look = shading_look();
+    static const float energies[6] = { 1.8f, 0.1f, 0.01f, 1.0e-3f, 1.0e-4f, 0.0f };
+    uint8_t *frames[6];
+    Scene scene;
+    street_scene(smoke, false, &scene);
+    for (int index = 0; index < 6; ++index) {
+        scene.lighting.directional_energy = energies[index];
+        frames[index] = render(smoke, &scene, &look);
+    }
+    printf("the sun fading out under SHADOW_TINT:");
+    for (int index = 1; index < 6; ++index) {
+        const Difference step = compare_pictures(frames[index - 1], frames[index]);
+        printf(" %g to %g by up to %d%s", (double)energies[index - 1], (double)energies[index], step.largest,
+            index < 5 ? "," : "");
+        if (index >= 4) {
+            assert(step.largest <= 1);
+        }
+    }
+    BTBHGPUSceneCelLook untinted = look;
+    untinted.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_SHADOW_TINT;
+    uint8_t *plain = render(smoke, &scene, &untinted);
+    const Difference tinted = compare_pictures(plain, frames[5]);
+    printf("; at 0 the tint still changes %u pixels\n", tinted.any);
+    assert(tinted.any > 100u);
+    dump("sun-fade-0", frames[5]);
+    free(plain);
+    for (int index = 0; index < 6; ++index) {
+        free(frames[index]);
+    }
+    set_look(smoke, NULL);
+}
+
 static BTBHGPUResult prewarm_scene(const SmokeWindow *smoke, const Scene *scene, BTBHGPUSceneReport *report) {
     memset(report, 0, sizeof(*report));
     const ShaderSet *set = &smoke->shaders;
@@ -1417,36 +1703,40 @@ static BTBHGPUResult prewarm_scene(const SmokeWindow *smoke, const Scene *scene,
         &scene->lighting, &scene->post, scene->batches, scene->batch_count, report);
 }
 
-/* The tone fields off PBR Neutral; a refused setter keeps the look. */
-static void check_refusals(SmokeWindow *smoke) {
+/* Decision 21: the tone fields off PBR Neutral are ignored (the frames as with them at 0, and GRADE with them alone
+   draws the look-off frame); a refused setter keeps the look. */
+static void check_tone_fields(SmokeWindow *smoke) {
     BTBHGPUSceneCelLook look;
     btbh_gpu_scene_cel_look_defaults(&look);
     Scene scene;
     street_scene(smoke, false, &scene);
-    static const BTBHGPUSceneTonemapMode refusing[2] = {
+    static const BTBHGPUSceneTonemapMode others[2] = {
         BTBH_GPU_SCENE_TONEMAP_REINHARD, BTBH_GPU_SCENE_TONEMAP_ACES,
     };
     for (int index = 0; index < 2; ++index) {
-        scene.post.tonemap_mode = (uint8_t)refusing[index];
-        set_look(smoke, &look);
+        scene.post.tonemap_mode = (uint8_t)others[index];
         BTBHGPUSceneReport report;
-        BTBHGPUResult result = render_with(smoke, &scene, &report);
-        if (result != BTBH_GPU_INVALID_ARGUMENT || strstr(report.message, "PBR Neutral") == NULL) {
-            fprintf(stderr, "tonemap %d: %d \"%s\"\n", (int)refusing[index], (int)result, report.message);
-        }
-        assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "PBR Neutral") != NULL);
-        result = prewarm_scene(smoke, &scene, &report);
-        assert(result == BTBH_GPU_INVALID_ARGUMENT && strstr(report.message, "PBR Neutral") != NULL);
-        if (index == 0) {
-            printf("refused: %s\n", report.message);
-        }
-        /* With both tone fields 0 it is taken. */
+        set_look(smoke, &look);
+        assert(prewarm_scene(smoke, &scene, &report) == BTBH_GPU_OK);
+        uint8_t *kept = render(smoke, &scene, &look);
         BTBHGPUSceneCelLook cleared = look;
         cleared.tone_keep_saturation = 0.0f;
         cleared.tone_shoulder_start = 0.0f;
-        set_look(smoke, &cleared);
-        assert(render_with(smoke, &scene, &report) == BTBH_GPU_OK);
-        assert(prewarm_scene(smoke, &scene, &report) == BTBH_GPU_OK);
+        uint8_t *zeroed = render(smoke, &scene, &cleared);
+        expect_same(index == 0 ? "Reinhard: the tone fields" : "ACES: the tone fields", kept, zeroed);
+        BTBHGPUSceneCelLook tone_only;
+        memset(&tone_only, 0, sizeof(tone_only));
+        tone_only.flags = BTBH_GPU_SCENE_CEL_GRADE;
+        tone_only.tone_keep_saturation = 1.0f;
+        tone_only.tone_shoulder_start = 0.85f;
+        uint8_t *off = render(smoke, &scene, NULL);
+        uint8_t *tone = render(smoke, &scene, &tone_only);
+        expect_same(index == 0 ? "Reinhard: GRADE with the tone fields alone"
+                               : "ACES: GRADE with the tone fields alone", off, tone);
+        free(tone);
+        free(off);
+        free(zeroed);
+        free(kept);
     }
     scene.post.tonemap_mode = (uint8_t)BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
     set_look(smoke, &look);
@@ -1469,12 +1759,14 @@ static void check_refusals(SmokeWindow *smoke) {
     free(after);
     free(kept);
     set_look(smoke, NULL);
-    printf("refusals: the tone fields with Reinhard and ACES (present and prewarm), taken at 0 and with PBR Neutral; "
-           "a refused setter keeps the look\n");
+    printf("tone fields: ignored with Reinhard and ACES (the frames as with them at 0, GRADE with them alone the "
+           "look off, the prewarm taken); a refused setter keeps the look\n");
 }
 
 static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device, const char *title,
     const char *shader_directory);
+static void open_smoke_window_shown(SmokeWindow *smoke, BTBHGPUDevice *device, const char *title,
+    const char *shader_directory, bool shown);
 static void close_smoke_window(SmokeWindow *smoke);
 
 /* Decision 19's two sets of pipelines, in fresh windows (the runtime holds neither): see the header. The look grades
@@ -1539,6 +1831,124 @@ static void check_prewarm(BTBHGPUDevice *device) {
         close_smoke_window(&fresh);
     }
     printf("prewarm: the plain files' and the _cel twins' sets, CEL_BOTH_VARIANTS makes both, bit 4 refused\n");
+}
+
+/* R3: the posterize with HDR output (BTBH_GPU_HDR_SIMULATE=scrgb: the swapchain stays SDR, the encode goes to a
+   simulated one; a shown window, since the canvas needs a swapchain image). At P = 1 the presented frame, read back as
+   RGBA8, keeps the posterize's levels; at P = 1000 / 203 every pixel the highlight lift leaves keeps its P = 1 value
+   (the SDR part, posterized) and the highlights are lifted: the posterize runs before the lift. */
+static void check_hdr_posterize(BTBHGPUDevice *device) {
+    static const char *const canvas_names[3] = {
+        "production_canvas.vert", "production_canvas.frag", "production_canvas_textured.frag",
+    };
+    char canvas_paths[3][1100];
+    for (int index = 0; index < 3; ++index) {
+        (void)snprintf(canvas_paths[index], sizeof(canvas_paths[index]), "%s/%s%s", BTBH_GPU_SMOKE_SHADER_DIR,
+            canvas_names[index], SMOKE_SHADER_EXTENSION);
+    }
+    (void)SDL_setenv_unsafe("BTBH_GPU_HDR_SIMULATE", "scrgb", 1);
+    (void)SDL_setenv_unsafe("BTBH_GPU_HDR_DITHER", "0", 1);
+    static SmokeWindow smoke;
+    open_smoke_window_shown(&smoke, device, "BTBH cel look smoke (HDR)", BTBH_GPU_SMOKE_SHADER_DIR, true);
+    (void)SDL_unsetenv_unsafe("BTBH_GPU_HDR_SIMULATE");
+    (void)SDL_unsetenv_unsafe("BTBH_GPU_HDR_DITHER");
+    Scene scene;
+    street_scene(&smoke, false, &scene);
+    scene.camera = look_at(scene.camera.position, (const float[3]){ 0.0f, 0.4f, 0.0f }, 0.95f,
+        (float)smoke.width / (float)smoke.height, NULL);
+    scene.post.tonemap_mode = (uint8_t)BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
+    scene.post.exposure = 1.6f;
+    scene.batches[2].emission_red = 255u;
+    scene.batches[2].emission_green = 200u;
+    scene.batches[2].emission_blue = 120u;
+    scene.batches[2].emission_energy = 3.0f;
+    BTBHGPUSceneCelLook look;
+    memset(&look, 0, sizeof(look));
+    look.flags = BTBH_GPU_SCENE_CEL_GRADE;
+    look.posterize_levels = 4u;
+    set_look(&smoke, &look);
+    const uint32_t texels = smoke.width * smoke.height;
+    uint16_t *halves[2] = { NULL, NULL };
+    static const float peaks[2] = { 203.0f, 1000.0f };
+    for (int pass = 0; pass < 2; ++pass) {
+        BTBHGPUWindowHDRSettings settings;
+        memset(&settings, 0, sizeof(settings));
+        settings.mode = BTBH_GPU_HDR_MODE_AUTO;
+        settings.paper_white_nits = 203.0f;
+        settings.peak_nits = peaks[pass];
+        BTBHGPUWindowHDRState state;
+        const BTBHGPUResult set_result = btbh_gpu_window_set_hdr(smoke.window, &settings, &state);
+        if (set_result != BTBH_GPU_OK) {
+            fprintf(stderr, "set_hdr: %s\n", state.message);
+        }
+        assert(set_result == BTBH_GPU_OK && state.active == 1u);
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        const ShaderSet *set = &smoke.shaders;
+        const BTBHGPUResult result = btbh_gpu_window_scene_present_instances(smoke.window,
+            set->paths[0], set->paths[1], set->paths[2], set->paths[3], set->paths[4], set->paths[5], set->paths[6],
+            set->paths[7], set->paths[8], set->paths[9], set->paths[10], SMOKE_SHADER_FORMAT, smoke.width, smoke.height,
+            scene.camera.view_projection, scene.camera.right, scene.camera.up, scene.camera.position, &scene.lighting,
+            &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count, scene.batches,
+            scene.batch_count, scene.clear[0], scene.clear[1], scene.clear[2], 255u, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "HDR frame: %s\n", report.message);
+        }
+        assert(result == BTBH_GPU_OK);
+        btbh_gpu_window_request_presented_frame_readback(smoke.window);
+        BTBHGPUCanvasPass canvas;
+        memset(&canvas, 0, sizeof(canvas));
+        BTBHGPUCanvasReport canvas_report;
+        const BTBHGPUResult canvas_result = btbh_gpu_window_canvas_present(smoke.window, canvas_paths[0],
+            canvas_paths[1], canvas_paths[2], SMOKE_SHADER_FORMAT, NULL, 0u, NULL, 0u, &canvas, 1u, &canvas_report);
+        if (canvas_result != BTBH_GPU_OK) {
+            fprintf(stderr, "canvas: %s\n", canvas_report.message);
+        }
+        assert(canvas_result == BTBH_GPU_OK);
+        if (pass == 0) {
+            uint8_t *rgba8 = malloc(texels * 4u);
+            assert(rgba8 != NULL);
+            assert(btbh_gpu_window_readback_presented_frame(smoke.window, rgba8, texels * 4u, &canvas_report) ==
+                BTBH_GPU_OK);
+            expect_levels("HDR output, P = 1", rgba8, texels, look.posterize_levels, 1);
+            free(rgba8);
+        }
+        halves[pass] = malloc(texels * 4u * sizeof(uint16_t));
+        assert(halves[pass] != NULL);
+        assert(btbh_gpu_window_readback_presented_frame_rgba16f(smoke.window, halves[pass],
+            texels * 4u * (uint32_t)sizeof(uint16_t), &canvas_report) == BTBH_GPU_OK);
+    }
+    /* Positive halves order as their values. */
+    uint32_t kept = 0u;
+    uint32_t lifted = 0u;
+    uint32_t lowered = 0u;
+    for (uint32_t index = 0u; index < texels; ++index) {
+        bool same = true;
+        bool higher = false;
+        bool lower = false;
+        for (uint32_t channel = 0u; channel < 3u; ++channel) {
+            const uint16_t a = halves[0][index * 4u + channel];
+            const uint16_t b = halves[1][index * 4u + channel];
+            same = same && a == b;
+            higher = higher || (b > a && (b & 0x8000u) == 0u);
+            lower = lower || (b < a && (a & 0x8000u) == 0u);
+        }
+        kept += same ? 1u : 0u;
+        lifted += higher ? 1u : 0u;
+        lowered += lower ? 1u : 0u;
+    }
+    printf("HDR output, P = 1000 / 203: %u pixels keep their P = 1 value (the posterized SDR part), %u lifted, %u "
+           "lowered, of %u\n", kept, lifted, lowered, texels);
+    assert(kept > texels / 4u && lifted > 0u && lowered == 0u);
+    free(halves[1]);
+    free(halves[0]);
+    BTBHGPUWindowHDRSettings off;
+    memset(&off, 0, sizeof(off));
+    off.mode = BTBH_GPU_HDR_MODE_OFF;
+    BTBHGPUWindowHDRState state;
+    assert(btbh_gpu_window_set_hdr(smoke.window, &off, &state) == BTBH_GPU_OK);
+    set_look(&smoke, NULL);
+    close_smoke_window(&smoke);
 }
 
 /* ------------------------------------------------------------------------------------------------ the bench */
@@ -1706,12 +2116,19 @@ static bool shaders_present(const char *directory) {
 
 static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device, const char *title,
     const char *shader_directory) {
+    open_smoke_window_shown(smoke, device, title, shader_directory, false);
+}
+
+/* The smoke's window (hidden unless `shown`: the HDR check's canvas needs a swapchain image), its target, textures,
+   meshes, identity table and frame copy. */
+static void open_smoke_window_shown(SmokeWindow *smoke, BTBHGPUDevice *device, const char *title,
+    const char *shader_directory, bool shown) {
     memset(smoke, 0, sizeof(*smoke));
     const BTBHGPUWindowDescriptor descriptor = {
         .title = title,
         .width = 320,
         .height = 180,
-        .hidden = 1,
+        .hidden = shown ? 0u : 1u,
         .high_pixel_density = 0,
     };
     BTBHGPUWindowReport window_report;
@@ -1719,6 +2136,8 @@ static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device, const c
     smoke->window = btbh_gpu_window_create(&descriptor, &window_report);
     assert(smoke->window != NULL);
     assert(btbh_gpu_window_claim(device, smoke->window, &window_report) == BTBH_GPU_OK);
+    smoke->width = window_report.drawable_width != 0u ? window_report.drawable_width : 320u;
+    smoke->height = window_report.drawable_height != 0u ? window_report.drawable_height : 180u;
     shader_set_in(&smoke->shaders, shader_directory);
     BTBHGPUTextureReport texture_report;
     memset(&texture_report, 0, sizeof(texture_report));
@@ -1749,9 +2168,34 @@ static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device, const c
     data = box_data(centre, half);
     smoke->box = create_mesh(smoke->window, &data);
     mesh_data_free(&data);
+    {
+        uint8_t *pixels = malloc(512u * 512u * 4u);
+        assert(pixels != NULL);
+        for (uint32_t y = 0u; y < 512u; ++y) {
+            for (uint32_t x = 0u; x < 512u; ++x) {
+                uint8_t *texel = &pixels[(y * 512u + x) * 4u];
+                texel[0] = (uint8_t)((x % 64u) * 255u / 63u);
+                texel[1] = (uint8_t)((y % 64u) * 255u / 63u);
+                texel[2] = (uint8_t)(((y / 64u) * 8u + x / 64u) * 255u / 63u);
+                texel[3] = 255u;
+            }
+        }
+        BTBHGPUTextureReport lut_report;
+        memset(&lut_report, 0, sizeof(lut_report));
+        smoke->lut = btbh_gpu_window_texture_create_rgba8_ex(smoke->window, pixels, 512u, 512u, 0u,
+            BTBH_GPU_TEXTURE_FILTER_LINEAR, BTBH_GPU_TEXTURE_WRAP_CLAMP, BTBH_GPU_TEXTURE_COLOR_SPACE_LINEAR,
+            &lut_report);
+        free(pixels);
+        assert(smoke->lut != NULL);
+    }
+    smoke->copied = btbh_gpu_window_render_target_create(smoke->window, smoke->width, smoke->height,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(smoke->copied != NULL);
 }
 
 static void close_smoke_window(SmokeWindow *smoke) {
+    btbh_gpu_texture_destroy(smoke->copied);
+    btbh_gpu_texture_destroy(smoke->lut);
     btbh_gpu_custom_mesh_destroy(smoke->box);
     btbh_gpu_custom_mesh_destroy(smoke->sphere);
     btbh_gpu_custom_mesh_destroy(smoke->plane);
@@ -1802,9 +2246,13 @@ int main(void) {
         check_no_cel_and_lean(&smoke);
         check_files(&smoke);
         check_grade(&smoke);
+        check_lut_and_tilt(&smoke);
         check_ao_steps(&smoke);
-        check_refusals(&smoke);
+        check_views(&smoke);
+        check_sun_fade(&smoke);
+        check_tone_fields(&smoke);
         check_prewarm(device);
+        check_hdr_posterize(device);
     }
     if (bench_only || (bench != NULL && strcmp(bench, "1") == 0)) {
         bench_cel(&smoke, with_baseline ? &baseline : NULL);

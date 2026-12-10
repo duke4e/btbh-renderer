@@ -5877,18 +5877,28 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
      inside the band; the fill, the spot and the lamps band their N.L with the same thresholds and keep their smooth
      falloff. Disney's retro-reflection terms are dropped. Point lights stay as they are.
    - HARD_SHADOWS: the sun's visibility (its shadow, the particles' and the clouds') thresholded at 0.5.
-   - SHADOW_TINT: the diffuse light (ambient, sun, fill; not emission, not specular) takes shadow_tint in the darkest
-     band, toward 1 in the lit one.
+   - SHADOW_TINT: the diffuse light (ambient, sun, fill; not emission, not specular) takes shadow_tint in the sun's
+     darkest band, toward 1 in its lit one. The band position follows the sun's direction and shadow whatever its
+     energy (at 0 too), so the tint stays where it was as the sun fades out: move shadow_tint toward 1 to take it off.
    - SPECULAR: a hard highlight in place of the GGX lobe (sun, fill, spot, lamps): specular_strength times F0 where the
      lobe passes specular_threshold of its peak, only where the light reaches; strength 0 draws no specular.
    - AMBIENT: the sky's light flattened toward its average (ambient_gradient) and its reflection scaled
-     (ambient_reflection).
-   - AO_STEPS: the ambient occlusion (the HBAO's, the SSAO's and the material's) quantized to ao_steps levels.
+     (ambient_reflection). The sky light is read at the band's normal (normal_detail), so ambient_gradient 1 is
+     today's sky light only with normal_detail 1; below it a normal map's detail is partly lost.
+   - AO_STEPS: the ambient occlusion (the HBAO's, the SSAO's and the material's) at the nearest of ao_steps levels,
+     1/n .. 1, the darkest floored at 1/n (only an occlusion of 0 reads 0). ao_steps 1: every occlusion reads 1 (none,
+     not off: the passes still run and cost what they did; turn them off where the look wants none).
    - RIM: a rim light on the albedo (rim_color x rim_strength, a light's energy as the sun's), where 1 - |N.V| passes
      rim_width; BTBH_GPU_SCENE_SURFACE_RIM batches keep their own rim instead.
    - GRADE: vibrance after the saturation, and with PBR Neutral its desaturation and shoulder (tone_keep_saturation,
-     tone_shoulder_start: the HDR knee follows the shoulder), and a posterize of the display value (posterize_levels,
-     before the dither; with HDR output the SDR part before the highlight lift).
+     tone_shoulder_start: the HDR knee follows the shoulder; Reinhard and ACES ignore both, and draw as with them at 0),
+     and a posterize of the display value (posterize_levels: its largest channel at the nearest of n levels 1/n .. 1,
+     the darkest floored at 1/n, so only black stays black, the hue kept; before the dither, and with HDR output on the
+     SDR part before the highlight lift).
+   A threshold near the ends of its range (band_thresholds, specular_threshold, rim_width) keeps its edge inside 0..1:
+   at 0 (or within the edge's half-width of it) a value of 0 lies wholly below the edge, at 1 a value of 1 wholly above
+   it; so band_thresholds[0] 0 leaves only N.L x visibility 0 in the darkest band, and specular_threshold 0 draws the
+   highlight wherever the lobe reaches past its edge.
    The shading items (all but GRADE) apply to the opaque pass's lit draws of surface NONE, GLITTER_STATIC, DISSOLVE,
    SHATTER, GLITTER and RIM drawn with the full scene files, without BTBH_GPU_SCENE_BATCH_NO_CEL, a water flow or a
    glass or lamp-lens detail (detail_parameters[3] 5 or 6). Everything else draws byte for byte as with the look off:
@@ -5943,17 +5953,17 @@ typedef struct BTBHGPUSceneCelLook {
     float specular_threshold;       /* 0..1 of the lobe's peak */
     float specular_strength;        /* 0..16; 0: no specular */
     float shadow_tint[3];           /* the diffuse light's colour in the darkest band, linear, each 0..2 */
-    float ambient_gradient;         /* 0..1: 0 flat (the sky light's average), 1 today's */
+    float ambient_gradient;         /* 0..1: 0 flat (the sky light's average), 1 today's at the band's normal */
     float ambient_reflection;       /* 0..1: the sky reflection's share */
-    uint32_t ao_steps;              /* 1..8 with AO_STEPS: 1 no occlusion, 2..8 levels */
+    uint32_t ao_steps;              /* 1..8 with AO_STEPS: 1 every occlusion reads 1 (passes still run), 2..8 levels */
     float rim_color[3];             /* linear, each 0..1 */
     float rim_strength;             /* 0..16, a light's energy */
     float rim_width;                /* 0..1: where 1 - |N.V| starts the rim; 0 means 0.6 */
     float rim_softness;             /* 0..0.5; 0 means 0.05 */
     float vibrance;                 /* -1..1; 0 none */
-    float tone_keep_saturation;     /* 0..1: 0 PBR Neutral's desaturation, 1 none (PBR Neutral only) */
-    float tone_shoulder_start;      /* 0..0.95: PBR Neutral's compression start; 0 means 0.76 (PBR Neutral only) */
-    uint32_t posterize_levels;      /* 0 off, 2..32 */
+    float tone_keep_saturation;     /* 0..1: 0 PBR Neutral's desaturation, 1 none (PBR Neutral's; others ignore it) */
+    float tone_shoulder_start;      /* 0..0.95: PBR Neutral's compression start, 0 means 0.76 (others ignore it) */
+    uint32_t posterize_levels;      /* 0 off, 2..32 levels (1/n .. 1) */
     /* RFC 0036 phase 2 (0.45.0), not drawn in this release (finite, otherwise ignored). */
     float ink_color[3];
     float ink_opacity;
@@ -5982,8 +5992,9 @@ typedef struct BTBHGPUSceneCelLook {
      rim_softness, normal_detail; GRADE: vibrance, tone_keep_saturation, tone_shoulder_start, posterize_levels);
      reserved not 0. report may be NULL. Otherwise only its result and message are written; the message names the
      field.
-   - A present (or render, prewarm) whose post tone-maps with Reinhard or ACES fails with BTBH_GPU_INVALID_ARGUMENT
-     while the look has GRADE and tone_keep_saturation or tone_shoulder_start isn't 0 (they are PBR Neutral's).
+   - tone_keep_saturation and tone_shoulder_start are PBR Neutral's: a frame tone-mapped with Reinhard or ACES ignores
+     them (RFC 0036's decision 21; 0.44.0's first build refused such a frame) and draws as with them at 0, so a look
+     can keep them while the host switches tone mappers. Their ranges and finiteness are still checked here.
    - Needs this release's shaders, the _cel twins (above): the scene files' for the shading items
      (production_model_cel.frag and its _2d_shadows, _unshadowed, _rc, _cover and _fade siblings, which declare the
      look's words in fragment slot 3), the post tail's for GRADE (production_post_cel.frag, production_lut_cel.frag,
@@ -6001,7 +6012,7 @@ BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
    3 bands at 0.2 and 0.55, shades 0.35, 0.7 and 1, softness 1/32, normal detail 0.3; specular threshold 0.5, strength
    0.6; shadow tint 1, 1, 1 (SHADOW_TINT and HARD_SHADOWS off: pick a tint); ambient gradient 0.25, reflection 0.2; 3
    AO steps; rim white, strength 0.4, width 0.6, softness 0.05; vibrance 0.2, keep saturation 1, shoulder 0.85 (PBR
-   Neutral's: with Reinhard or ACES clear both tone fields); no posterize; the ink's fields at its starting set too
+   Neutral's; Reinhard and ACES ignore them); no posterize; the ink's fields at its starting set too
    (1.5 pixels, black, opacity 0.9, depth threshold 0.03, creases 45 degrees, fade 120 to 220), its bits clear. NULL
    is ignored. */
 void btbh_gpu_scene_cel_look_defaults(BTBHGPUSceneCelLook *look);

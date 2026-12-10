@@ -2,8 +2,8 @@
 #define BTBH_GPU_CEL_H
 
 /* The cel look on the CPU (RFC 0036 phase 1, since 0.44.0): the setter's checks, the starting set, the words the scene
-   files' _cel twins read in fragment slot 3 after the cover's (BTBHGPUCelUniforms), the post tail's grading float4,
-   the resolves' AO steps and the present's tone check, used by the renderer and the tests; and the shaders' arithmetic
+   files' _cel twins read in fragment slot 3 after the cover's (BTBHGPUCelUniforms), the post tail's grading float4
+   and the resolves' AO steps, used by the renderer and the tests; and the shaders' arithmetic
    (production_model.frag.hlsl's cel path, production_tonemap.hlsli's grade, the output passes' posterize, the resolves'
    steps) in the same order, for the tests. Header only, no SDL. */
 
@@ -259,30 +259,33 @@ static inline void btbh_cel_pack(const BTBHGPUSceneCelLook *look, BTBHGPUCelUnif
     uniforms->rim[3] = look->rim_width > 0.0f ? look->rim_width : BTBH_CEL_DEFAULT_RIM_WIDTH;
 }
 
-/* The post tail's grading float4 (after hdr_misc, byte 304 of the post block): x vibrance, y keep saturation, z the
-   compression's start (0: PBR Neutral's own), w the posterize levels; all zero without GRADE (the passes then grade as
-   before). */
-static inline void btbh_cel_grade_pack(const BTBHGPUSceneCelLook *look, float grade[4]) {
+/* The post tail's grading float4 for a frame tone-mapped with `tonemap_mode` (after hdr_misc, byte 304 of the post
+   block): x vibrance, y keep saturation, z the compression's start (0: PBR Neutral's own), w the posterize levels; all
+   zero without GRADE (the passes then grade as before). y and z are PBR Neutral's: with Reinhard or ACES they are 0
+   whatever the look holds (decision 21: ignored there, not refused), so such a frame draws as with them at 0. */
+static inline void btbh_cel_grade_pack(const BTBHGPUSceneCelLook *look, uint32_t tonemap_mode, float grade[4]) {
     memset(grade, 0, 4u * sizeof(float));
     if (look == NULL || (look->flags & (uint32_t)BTBH_GPU_SCENE_CEL_GRADE) == 0u) {
         return;
     }
+    const bool neutral = tonemap_mode == (uint32_t)BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL;
     grade[0] = look->vibrance;
-    grade[1] = look->tone_keep_saturation;
-    grade[2] = look->tone_shoulder_start;
+    grade[1] = neutral ? look->tone_keep_saturation : 0.0f;
+    grade[2] = neutral ? look->tone_shoulder_start : 0.0f;
     grade[3] = (float)look->posterize_levels;
 }
 
 /* RFC 0036 decision 19: the frame draws the post tail's _cel twins (a grading word isn't 0); otherwise the plain files,
-   which grade as 0.43.0's did (GRADE with every word 0 draws the same frame). */
-static inline bool btbh_cel_grades(const BTBHGPUSceneCelLook *look) {
+   which grade as 0.43.0's did (GRADE with every word 0 draws the same frame, and so does GRADE with only the tone
+   fields under Reinhard or ACES). */
+static inline bool btbh_cel_grades(const BTBHGPUSceneCelLook *look, uint32_t tonemap_mode) {
     float grade[4];
-    btbh_cel_grade_pack(look, grade);
+    btbh_cel_grade_pack(look, tonemap_mode, grade);
     return grade[0] != 0.0f || grade[1] != 0.0f || grade[2] != 0.0f || grade[3] != 0.0f;
 }
 
 /* PBR Neutral's compression start the frame grades with, above 0 when the look moves it (GRADE and a shoulder); 0 for
-   its own (and for the other tone mappers, which refuse the field). */
+   its own (and for the other tone mappers, which ignore the field: decision 21). */
 static inline float btbh_cel_tone_start(const BTBHGPUSceneCelLook *look, uint32_t tonemap_mode) {
     if (look == NULL || (look->flags & (uint32_t)BTBH_GPU_SCENE_CEL_GRADE) == 0u ||
         tonemap_mode != (uint32_t)BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL) {
@@ -297,19 +300,6 @@ static inline uint32_t btbh_cel_ao_steps(const BTBHGPUSceneCelLook *look) {
     return look != NULL && (look->flags & (uint32_t)BTBH_GPU_SCENE_CEL_AO_STEPS) != 0u ? look->ao_steps : 0u;
 }
 
-/* Why a frame tone-mapped with `tonemap_mode` refuses the look, or true: the tone fields are PBR Neutral's. */
-static inline bool btbh_cel_tone_check(const BTBHGPUSceneCelLook *look, uint32_t tonemap_mode, char *message,
-    size_t capacity) {
-    if (look == NULL || (look->flags & (uint32_t)BTBH_GPU_SCENE_CEL_GRADE) == 0u ||
-        tonemap_mode == (uint32_t)BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL ||
-        (look->tone_keep_saturation == 0.0f && look->tone_shoulder_start == 0.0f)) {
-        return true;
-    }
-    (void)snprintf(message, capacity, "Cel look: tone_keep_saturation and tone_shoulder_start are PBR Neutral's "
-        "(RFC 0036's decision 18) and must be 0 with the post's tonemap_mode %u", (unsigned)tonemap_mode);
-    return false;
-}
-
 /* ------------------------------------------------------------------------- the shaders' arithmetic, for the tests */
 
 static inline float btbh_cel_saturate(float value) {
@@ -321,12 +311,19 @@ static inline float btbh_cel_smoothstep(float low, float high, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+/* An edge of half-width w (above 0) round the threshold t, for x in 0..1 (production_model.frag.hlsl's btbh_cel_edge):
+   its ends kept inside 0..1, so a threshold at 0 (or 1), or within w of it, leaves x = 0 wholly below the edge (x = 1
+   wholly above) instead of at its middle. */
+static inline float btbh_cel_edge(float t, float w, float x) {
+    return btbh_cel_smoothstep(fmaxf(t - w, 0.0f), fminf(t + w, 1.0f), x);
+}
+
 /* The band at x (N.L times the visibility): the light kept, and its position (0 in the darkest band, 1 in the lit one)
    in *position (production_model.frag.hlsl's btbh_cel_band). */
 static inline float btbh_cel_band(const BTBHGPUCelUniforms *uniforms, float x, float *position) {
     const float w = uniforms->bands[2];
-    const float first = btbh_cel_smoothstep(uniforms->bands[0] - w, uniforms->bands[0] + w, x);
-    const float second = btbh_cel_smoothstep(uniforms->bands[1] - w, uniforms->bands[1] + w, x);
+    const float first = btbh_cel_edge(uniforms->bands[0], w, x);
+    const float second = btbh_cel_edge(uniforms->bands[1], w, x);
     if (position != NULL) {
         *position = 0.5f * (first + second);
     }
@@ -334,8 +331,21 @@ static inline float btbh_cel_band(const BTBHGPUCelUniforms *uniforms, float x, f
         (uniforms->shades[2] - uniforms->shades[1]) * second;
 }
 
+/* A value in 0..1 in n levels, 1/n .. 1: the nearest (a half up), the darkest floored at the first step, so
+   (0, 1.5/n) reads 1/n, ... [(n - 0.5)/n, 1] reads 1 and only 0 reads 0 (the darkest bin is never black unless its
+   input is). The cel look's AO steps and posterize (RFC 0036's decision 22: max(floor(v n + 0.5), 1) / n, not
+   floor(v n) / (n - 1), which made the darkest bin black; the nearest level keeps the frame's mean, where the bins'
+   tops would raise it by half a step). */
+static inline float btbh_cel_level(float value, float levels) {
+    const float clamped = btbh_cel_saturate(value);
+    if (!(clamped > 0.0f)) {
+        return 0.0f;
+    }
+    return fmaxf(floorf(clamped * levels + 0.5f), 1.0f) / levels;
+}
+
 /* An occlusion in `steps` levels (production_model.frag.hlsl's and the resolves' btbh_cel_steps): 0 as it is, 1 none
-   (1), else 0, 1 / (n - 1) ... 1 in n equal bins. */
+   (every occlusion reads 1; the passes still run), else btbh_cel_level's n levels. */
 static inline float btbh_cel_steps(float value, float steps) {
     if (steps <= 0.0f) {
         return value;
@@ -343,11 +353,12 @@ static inline float btbh_cel_steps(float value, float steps) {
     if (steps < 1.5f) {
         return 1.0f;
     }
-    return fminf(floorf(btbh_cel_saturate(value) * steps), steps - 1.0f) / (steps - 1.0f);
+    return btbh_cel_level(value, steps);
 }
 
-/* The display colour (0..1) with its value (largest channel) in `levels` levels, the hue kept (the output passes'
-   btbh_cel_posterize); levels 0 leaves it, and so does a value from 1 up (an HDR file's blended highlight). */
+/* The display colour (0..1) with its value (largest channel) in `levels` levels (btbh_cel_level's: 1/n .. 1, black only
+   for black), the hue kept (the output passes' btbh_cel_posterize); levels 0 leaves it, and so does a value from 1 up
+   (an HDR file's blended highlight). */
 static inline void btbh_cel_posterize(float color[3], float levels) {
     if (levels < 1.5f) {
         return;
@@ -356,7 +367,7 @@ static inline void btbh_cel_posterize(float color[3], float levels) {
     if (!(value > 0.0f) || value >= 1.0f) {
         return;
     }
-    const float stepped = fminf(floorf(value * levels), levels - 1.0f) / (levels - 1.0f);
+    const float stepped = btbh_cel_level(value, levels);
     for (int channel = 0; channel < 3; ++channel) {
         color[channel] *= stepped / value;
     }
