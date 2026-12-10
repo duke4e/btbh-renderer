@@ -1077,7 +1077,8 @@ bool btbh_gpu_scene_uses_fast_unlit_pipeline(
     const BTBHGPUSceneGeometryBatch *batch
 );
 /* A refracting batch (BTBH_GPU_SCENE_SURFACE_REFRACT) draws in the transparent pipeline with alpha blending
-   and keeps surface_parameters1.w for the renderer; any other batch passes. */
+   and keeps surface_parameters1.w for the renderer (0), or since 0.44.0 (RFC 0037) for its soft fade's distance with
+   BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE; any other batch passes. */
 bool btbh_gpu_scene_refraction_valid(
     const BTBHGPUSceneGeometryBatch *batch
 );

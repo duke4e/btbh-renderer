@@ -705,7 +705,10 @@ typedef enum BTBHGPUSceneSurfaceVariant {
      * surface_parameters1: x view coupling 0..1 (0 the pattern is fixed in the world; 1 it shifts with the
      *   view direction, so it changes as the camera moves and holds still with it), y line strength (thin
      *   chromatic lines where the bend is steepest), z normal push (the vertex normal's direction on screen
-     *   times this, in pixels at 1080: a ring with outward normals makes a shockwave), w reserved (0). */
+     *   times this, in pixels at 1080: a ring with outward normals makes a shockwave), w reserved (0); with
+     *   BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE (since 0.44.0, RFC 0037) w is the soft fade's distance (render
+     *   units over which the refraction fades out where it meets the opaque scene behind it; 0 or less none):
+     *   its alpha, so the scene shows undisplaced there, and its share of FSR 3's reactive mask. */
     BTBH_GPU_SCENE_SURFACE_REFRACT = 10,
     /* A see-through surface lit per pixel, for smoke, dust and steam (RFC 0013, since 0.11.0). Drawn in the
      * transparent pass with production_particle_lit.frag (its _2d_shadows or _unshadowed sibling by the frame's
@@ -1452,7 +1455,8 @@ enum {
  *   0.42.0's bytes. The cover and _fade files have no twin, so a batch with a flow and a cover bit (flags2 COVER_0 or
  *   COVER_1, whether or not the window has a cover), the height fade's bit or still ice (SURFACE_ICE, which draws with
  *   the cover files) is refused, and so is one with the soft fade's bit (flags2 SOFT_FADE) or IN_VOLUMES, whose looks
- *   only the fast unlit shader's _soft and _volumes files draw. The shadow maps, the depth prepass and the cascades'
+ *   only the _soft files (the fast unlit shader's and, since 0.44.0, the scene files') and the fast unlit shader's
+ *   _volumes files draw. The shadow maps, the depth prepass and the cascades'
  *   material sources take the batch unmoved (the alpha cut-off there at the unmoved coordinate).
  * - The fast unlit shader reads no flow: an unlit see-through batch with a flow draws with the lit twin's unlit path
  *   (a flow that moves nothing draws there the fast unlit shader's pixels, within a few levels; its unlit relief
@@ -1741,7 +1745,9 @@ enum {
      *   fast unlit shader, as before), under cascades that aren't additive or without KEEP_HBAO (the scene shader
      *   already), and on opaque or lit batches.
      * - The batch takes the pipeline it takes under the cascades without KEEP_HBAO: no new one, and
-     *   btbh_gpu_window_scene_prewarm makes it for a batch with the bit. Needs no new shader. */
+     *   btbh_gpu_window_scene_prewarm makes it for a batch with the bit. Needs no new shader. With
+     *   BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE (since 0.44.0, RFC 0037) it fades, from that shader's _soft twin: see
+     *   that bit. */
     BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK = 1u << 0,
     /* RFC 0019 (lit volumes, btbh_gpu_window_scene_set_volumes): a transparent batch takes the volumes in front of it at
      * its own depth instead of drawing over them (v2's lit smoke and flamethrower and plasma puffs; its shots,
@@ -1929,9 +1935,21 @@ enum {
      *   the pixel at the opaque depth behind it). With BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES on a frame with volumes
      *   the fade comes first, then the volumes in front of it; with BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES it fades
      *   in that pass. The scene draws without multisampling, so there is one depth a pixel.
+     * - Since 0.44.0 (RFC 0037, asked for by Be The Bullet Hell v2 for its keep-look cards and its refractions) also
+     *   where the scene shader draws such a batch under the radiance cascades (with KEEP_CASCADES_LOOK under KEEP_HBAO,
+     *   and under cascades that aren't additive or have no KEEP_HBAO), and on BTBH_GPU_SCENE_SURFACE_REFRACT, whose
+     *   fade's distance is surface_parameters1.w (its surface_parameters0.x is its strength; without the bit w stays
+     *   0): the same curve and blends, a refraction's ALPHA fading its alpha (the scene shows undisplaced there) and
+     *   its share of FSR 3's reactive mask. They draw with the _soft twins of the plain and cascades scene files
+     *   (production_model[_rc][_2d_shadows|_unshadowed]_soft.frag, the one the frame's shadows and cascades pick,
+     *   beside the host's fragment shader; in a frame with the cel look's _cel twins too, whose look the transparent
+     *   and refraction passes don't take), on pipelines of their own that the first such batch or a prewarm with one
+     *   makes. A host without them: those batches draw as without the bit, to the byte, with one warning in SDL's log
+     *   naming the file, as above. Not in a lean frame (the lean files have no twin), and a batch with a water flow
+     *   still refuses the bit.
      * - Elsewhere the bit is silently ignored and the batch draws, and prewarms, as without it: a lit batch, a surface
-     *   variant other than FX_CARD (SOFT_PARTICLE and LIT_PARTICLE have their own fade), a batch the opaque pass draws, a world detail
-     *   with a texture or a table with map_layers, and under the radiance cascades a batch their scene shader draws.
+     *   variant other than FX_CARD and REFRACT (SOFT_PARTICLE and LIT_PARTICLE have their own fade), a batch the
+     *   opaque pass draws, a world detail with a texture or a table with map_layers, and a lean frame's batches.
      *   The run key compares it, so a flagged batch never continues an unflagged one's run.
      * - It draws with production_model_unlit_soft.frag (production_model_unlit_soft_volumes.frag with IN_VOLUMES on a
      *   frame with volumes), beside the host's fast unlit shader, on pipelines of their own, made by the first such
@@ -2047,6 +2065,10 @@ enum {
 #define BTBH_GPU_SCENE_HAS_BEFORE_VOLUMES 1
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE exists (since 0.27.1). */
 #define BTBH_GPU_SCENE_HAS_SOFT_FADE 1
+/* Defined when the bit fades a REFRACT batch (its distance in surface_parameters1.w, which a renderer before refuses)
+   and a batch the cascades' scene shader draws, KEEP_CASCADES_LOOK's under KEEP_HBAO among them (RFC 0037, since
+   0.44.0). */
+#define BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE 1
 /* Defined when BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE and BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS exist
    (RFC 0028, since 0.31.0). */
 #define BTBH_GPU_SCENE_HAS_HEIGHT_FADE 1

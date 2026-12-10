@@ -724,6 +724,16 @@ typedef struct BTBHGPUSceneCelPipelines {
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUSceneCelPipelines;
 
+/* RFC 0037 (0.44.0): the soft fade's scene twins' pipelines (production_model*_soft.frag, drawn by a batch that
+   btbh_gpu_scene_batch_soft_twin picks), [0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with a
+   table][0 the plain files, 1 the cascades'][0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed], each set
+   the soft fade's shape (the transparent and refraction passes' targets alone: [1 while the temporal upscaler
+   runs][blend][depth][transparent][cull][stencil]): 30 sets, 270 KiB of pointers. Made by the first such batch, or a
+   prewarm with one, so a host that flags no such batch never holds them. */
+typedef struct BTBHGPUSceneSoftTwinPipelines {
+    BTBHGPUSceneSoftFadePipelineSet sets[5][2][3];
+} BTBHGPUSceneSoftTwinPipelines;
+
 /* RFC 0022 (since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the lean file a lean frame's lit batches draw with
    (btbh_gpu_scene_lean_set), the lean pipelines' shadow set; since 0.36.0 (RFC 0032) its low two bits, and LAMPS on
    them the shadow set's _lamps twin (BTBH_GPU_SCENE_POST_LEAN_LAMPS). LEAN_OFF: not a lean frame. */
@@ -1016,6 +1026,16 @@ struct BTBHGPUSceneRuntime {
     bool soft_fade_probed;
     bool soft_fade_missing[2];
     bool soft_fade_said;
+    /* RFC 0037 (0.44.0): NULL until a batch that draws a scene file's _soft twin (btbh_gpu_scene_batch_soft_twin) made
+       them. soft_twin_missing_files: the twins found missing, or whose path is too long to name, a bit each (1 << (3 x
+       cascades + the shadow set)): each pipeline looks for its own file before it is made, and a file found missing
+       stays so for the runtime (the batches that would take it draw as without the bit). soft_twin_missing: any of
+       them (from then on the frames count again, and run no distance pass for a twin batch). Said once in SDL's log
+       (soft_twin_said). */
+    BTBHGPUSceneSoftTwinPipelines *soft_twin_pipelines;
+    uint8_t soft_twin_missing_files;
+    bool soft_twin_missing;
+    bool soft_twin_said;
     /* RFC 0026 (0.28.0): the FX cards' pipelines, [0 the full files, 1 the lean cut's], NULL until an FX card (or a
        prewarm with one) made them; and the grey ramp a card without a ramp (orm_texture NULL) reads, a 2 x 1 linear
        RGBA8 texture from black to white (alpha 1), made with the runtime's first FX pipeline. Every ramp is read through
@@ -2676,6 +2696,8 @@ bool btbh_gpu_scene_uses_fast_unlit_pipeline(
         );
 }
 
+/* (RFC 0037, since 0.44.0: with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE surface_parameters1.w is the soft fade's
+   distance, any finite value; without it, 0 as before.) */
 bool btbh_gpu_scene_refraction_valid(
     const BTBHGPUSceneGeometryBatch *batch
 ) {
@@ -2683,7 +2705,8 @@ bool btbh_gpu_scene_refraction_valid(
         (batch->surface_variant != BTBH_GPU_SCENE_SURFACE_REFRACT ||
          (batch->transparency_enabled == 1u &&
           batch->blend_mode == BTBH_GPU_SCENE_BLEND_ALPHA &&
-          batch->surface_parameters1[3] == 0.0f));
+          (batch->surface_parameters1[3] == 0.0f ||
+           (batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u)));
 }
 
 void btbh_gpu_scene_resolve_blend_state(
@@ -4318,6 +4341,13 @@ static bool btbh_gpu_scene_batch_soft_fade(
     bool cascades_fast_unlit,
     bool flow
 );
+static bool btbh_gpu_scene_batch_soft_twin(
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool radiance_cascades_active,
+    bool cascades_fast_unlit,
+    bool lean_frame
+);
+static float btbh_gpu_scene_soft_fade_distance(const BTBHGPUSceneGeometryBatch *batch);
 
 /* 0.27.1: the fast unlit shader's soft fade reads the scene's distance, so the distance pass runs on frames that draw a
    batch that fades (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE where it is honoured, surface_parameters0.x above 0, the call's
@@ -4326,7 +4356,9 @@ static bool btbh_gpu_scene_batch_soft_fade(
    draw counts). A runtime that found both missing runs no distance pass for the bit. Before the first look (a runtime's
    first such frame) every such batch counts: btbh_gpu_scene_soft_fade_recount counts again after it. RFC 0026 (0.28.0):
    an FX card with the bit and x above 0 always counts (its FX files have the fade; a missing one fails the frame).
-   RFC 0035 (0.43.0): lean_frame, the frame draws the lean tier (where a batch's water flow is ignored). */
+   RFC 0035 (0.43.0): lean_frame, the frame draws the lean tier (where a batch's water flow is ignored). RFC 0037
+   (0.44.0): and a batch a scene file's _soft twin draws (btbh_gpu_scene_batch_soft_twin, its distance above 0:
+   btbh_gpu_scene_soft_fade_distance), until the runtime finds a twin missing. */
 static bool btbh_gpu_scene_batches_have_soft_fade(
     const BTBHGPUSceneRuntime *runtime,
     const BTBHGPUSceneGeometryBatch *batches,
@@ -4340,11 +4372,15 @@ static bool btbh_gpu_scene_batches_have_soft_fade(
     for (uint32_t index = 0u; index < batch_count; ++index) {
         const BTBHGPUSceneGeometryBatch *batch = &batches[index];
         if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) == 0u ||
-            !(batch->surface_parameters0[0] > 0.0f) ||
+            !(btbh_gpu_scene_soft_fade_distance(batch) > 0.0f) ||
             (scene_visibility != NULL && scene_visibility[index] == 0u)) {
             continue;
         }
         if (btbh_gpu_fx_card(batch)) {
+            return true;
+        }
+        if (!runtime->soft_twin_missing &&
+            btbh_gpu_scene_batch_soft_twin(batch, radiance_cascades_active, cascades_fast_unlit, lean_frame)) {
             return true;
         }
         if (soft_files &&
@@ -4902,6 +4938,69 @@ static uint32_t btbh_gpu_scene_soft_fade_blend(const BTBHGPUSceneGeometryBatch *
     default:
         return BTBH_GPU_SCENE_SOFT_FADE_ALPHA;
     }
+}
+
+/* RFC 0037 (0.44.0): BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE where a scene file's _soft twin honours it
+   (production_model*_soft.frag, the file the frame picks for the batch by its shadows and cascades, with the fast
+   unlit shader's fade): a REFRACT batch, and a batch of the fast unlit kind (btbh_gpu_scene_uses_fast_unlit_pipeline)
+   that the cascades' scene shader draws this frame (KEEP_CASCADES_LOOK under KEEP_HBAO's transparent part, or cascades
+   without it: not btbh_gpu_scene_batch_fast_unlit), outside a lean frame (`lean_frame`: it draws no REFRACT batch, and
+   the other with a lean file). Neither has a cover, a fade, a world detail or (the bit refuses one) a water flow, and
+   the transparent and refraction passes take no cel look, so in a frame that draws the _cel twins too it takes the
+   plain file's twin. Such a batch draws with the twin's pipeline when its file is there (btbh_gpu_scene_soft_twin_slot
+   holds one), else as without the bit; whether it fades is its block's (the distance drawn,
+   btbh_gpu_scene_soft_fade_distance above 0). Only the batch's own fields and the frame decide it: a run shares it. */
+static bool btbh_gpu_scene_batch_soft_twin(
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool radiance_cascades_active,
+    bool cascades_fast_unlit,
+    bool lean_frame
+) {
+    if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) == 0u || lean_frame ||
+        btbh_gpu_water_flow_active(batch)) {
+        return false;
+    }
+    if (batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT) {
+        return true;
+    }
+    return radiance_cascades_active &&
+        btbh_gpu_scene_uses_fast_unlit_pipeline(batch) &&
+        !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit, false);
+}
+
+/* RFC 0037 (0.44.0): the soft fade's distance a flagged batch fades over: surface_parameters1.w for a REFRACT batch
+   (whose surface_parameters0 and the rest of surface_parameters1 are the refraction's), surface_parameters0.x for every
+   other (the fast unlit shader's, an FX card's). 0 or less: no fade. */
+static float btbh_gpu_scene_soft_fade_distance(const BTBHGPUSceneGeometryBatch *batch) {
+    return batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT
+        ? batch->surface_parameters1[3]
+        : batch->surface_parameters0[0];
+}
+
+/* RFC 0037 (0.44.0): a soft twin batch's slot in the twins' sets (NULL until they are made), by its vertex shader's
+   kind, the cascades and the frame's shadows; within as the soft fade's (the transparent and refraction passes'
+   targets). */
+static SDL_GPUGraphicsPipeline **btbh_gpu_scene_soft_twin_slot(
+    BTBHGPUSceneRuntime *runtime,
+    bool temporal,
+    bool radiance_cascades_active,
+    bool shadows_active,
+    bool omni_shadows_active,
+    bool animated,
+    const BTBHGPUSceneGeometryBatch *batch,
+    BTBHGPUSceneStencilVariant stencil_variant
+) {
+    if (runtime->soft_twin_pipelines == NULL) {
+        return NULL;
+    }
+    const bool table = !animated && btbh_gpu_world_detail_table_active(batch);
+    const uint32_t kind = animated
+        ? 1u
+        : (btbh_gpu_height_lift_active(batch) ? (table ? 4u : 3u) : (table ? 2u : 0u));
+    const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+    return &runtime->soft_twin_pipelines->sets[kind][radiance_cascades_active ? 1u : 0u][shadow_set]
+        [temporal ? 1u : 0u][(uint32_t)batch->blend_mode][(uint32_t)batch->depth_compare]
+        [(uint32_t)batch->transparency_enabled][(uint32_t)batch->cull_mode][(uint32_t)stencil_variant];
 }
 
 static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *batch);
@@ -6912,6 +7011,154 @@ static bool btbh_gpu_scene_ensure_soft_fade_pipeline(
             /* The material, the dig mask, (the volumes' block,) the fade's. */
             volumes ? 4u : 3u,
             false,
+            temporal,
+            batch,
+            stencil_variant,
+            false,
+            slot,
+            report
+        )) {
+        return false;
+    }
+    *made = true;
+    return true;
+}
+
+/* RFC 0037 (0.44.0): a soft twin batch's pipeline (btbh_gpu_scene_batch_soft_twin), made where missing: the vertex
+   shader the frame's scene file draws the batch with (static, skinned, lifted, a table's or a lifted table's: as
+   btbh_gpu_scene_ensure_model_pipeline picks it) and the _soft twin of the plain or cascades file the frame's shadows
+   and cascades pick (production_model[_rc][_2d_shadows|_unshadowed]_soft.frag beside the host's fragment shader, as a
+   _flow twin is named), the transparent and refraction passes' targets. Its samplers are that file's (the scene's
+   distance in the world detail's albedo slot), its blocks that file's three, then the fade's (slot 3). *made: the
+   pipeline is there. A missing file isn't an error: the runtime notes it (soft_twin_missing; a path too long to name
+   counts as missing; said once in SDL's log, SDL's error left as it was), *made stays false, and the caller makes the
+   pipeline the batch has without the bit. */
+static bool btbh_gpu_scene_ensure_soft_twin_pipeline(
+    BTBHGPUWindow *window,
+    const char *vertex_shader_path,
+    const char *animated_vertex_shader_path,
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool temporal,
+    bool radiance_cascades_active,
+    bool shadows_active,
+    bool omni_shadows_active,
+    bool animated,
+    const BTBHGPUSceneGeometryBatch *batch,
+    bool *made,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    *made = false;
+    BTBHGPUSceneStencilVariant stencil_variant;
+    if (!btbh_gpu_scene_stencil_variant(batch, &stencil_variant)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "Unsupported GPU scene stencil material state");
+        return false;
+    }
+    SDL_GPUGraphicsPipeline **slot = btbh_gpu_scene_soft_twin_slot(runtime, temporal, radiance_cascades_active,
+        shadows_active, omni_shadows_active, animated, batch, stencil_variant);
+    if (slot != NULL && *slot != NULL) {
+        *made = true;
+        return true;
+    }
+    /* (A file found missing isn't looked for again: the frames that would take it pay nothing more.) */
+    const uint8_t file_bit = (uint8_t)(1u << ((radiance_cascades_active ? 3u : 0u) +
+        (!shadows_active ? 2u : (omni_shadows_active ? 0u : 1u))));
+    if ((runtime->soft_twin_missing_files & file_bit) != 0u) {
+        return true;
+    }
+    const char *extension = project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv";
+    char filename[128];
+    (void)snprintf(filename, sizeof(filename), "production_model%s%s_soft.frag.%s",
+        radiance_cascades_active ? "_rc" : "",
+        !shadows_active ? "_unshadowed" : (omni_shadows_active ? "" : "_2d_shadows"),
+        extension);
+    char soft_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    const bool named = btbh_gpu_scene_sibling_path(fragment_shader_path, filename, soft_path);
+    /* (The look may set SDL's error; the host's is put back.) */
+    BTBHGPUHDRSavedError saved_error;
+    btbh_gpu_hdr_save_error(&saved_error);
+    const bool there = named && SDL_GetPathInfo(soft_path, NULL);
+    btbh_gpu_hdr_restore_error(&saved_error);
+    if (!there) {
+        /* Shaders from before 0.44.0, or a build that leaves the twins out: the batch keeps its hard edge. */
+        runtime->soft_twin_missing_files = (uint8_t)(runtime->soft_twin_missing_files | file_bit);
+        runtime->soft_twin_missing = true;
+        if (!runtime->soft_twin_said) {
+            if (named) {
+                SDL_LogWarn(
+                    SDL_LOG_CATEGORY_RENDER,
+                    "The soft fade's scene twin is missing (build the shaders from 0.44.0 or later); batches with "
+                    "BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that would take it (REFRACT, or unlit see-through batches "
+                    "the cascades' scene shader draws) draw as without it: %s",
+                    soft_path
+                );
+            } else {
+                SDL_LogWarn(
+                    SDL_LOG_CATEGORY_RENDER,
+                    "The soft fade's scene twin, %s, can't be named beside %s (its folder's path is too long); "
+                    "batches with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE that would take it draw as without it",
+                    filename,
+                    fragment_shader_path
+                );
+            }
+            runtime->soft_twin_said = true;
+        }
+        return true;
+    }
+    if (slot == NULL) {
+        /* The first soft twin batch makes the sets. */
+        runtime->soft_twin_pipelines =
+            (BTBHGPUSceneSoftTwinPipelines *)calloc(1u, sizeof(BTBHGPUSceneSoftTwinPipelines));
+        if (runtime->soft_twin_pipelines == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE,
+                "Could not allocate the soft fade's scene twins' pipelines");
+            return false;
+        }
+        slot = btbh_gpu_scene_soft_twin_slot(runtime, temporal, radiance_cascades_active, shadows_active,
+            omni_shadows_active, animated, batch, stencil_variant);
+    }
+    /* The scene file's vertex shader: production_model.vert or the skinned one; a static batch with a world-detail
+       table production_model_detail_table.vert, a lifted one production_model_lift.vert (or the table's lifted
+       sibling), beside the first. */
+    const bool lifted = !animated && btbh_gpu_height_lift_active(batch);
+    const bool table = !animated && btbh_gpu_world_detail_table_active(batch);
+    const char *selected_vertex_shader_path = animated ? animated_vertex_shader_path : vertex_shader_path;
+    char sibling_vertex_shader_path[BTBH_GPU_SCENE_PATH_CAPACITY];
+    if (lifted || table) {
+        char vertex_filename[128];
+        (void)snprintf(
+            vertex_filename,
+            sizeof(vertex_filename),
+            lifted
+                ? (table ? "production_model_detail_table_lift.vert.%s" : "production_model_lift.vert.%s")
+                : "production_model_detail_table.vert.%s",
+            extension
+        );
+        if (!btbh_gpu_scene_sibling_path(vertex_shader_path, vertex_filename, sibling_vertex_shader_path)) {
+            btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, lifted
+                ? "Lifted vertex shader path is too long"
+                : "World-detail table vertex shader path is too long");
+            return false;
+        }
+        selected_vertex_shader_path = sibling_vertex_shader_path;
+        if (lifted && !btbh_gpu_scene_check_lift_shader(selected_vertex_shader_path, project_format, report)) {
+            return false;
+        }
+    }
+    if (!btbh_gpu_scene_create_model_pipeline(
+            window,
+            selected_vertex_shader_path,
+            soft_path,
+            project_format,
+            animated,
+            lifted,
+            /* The file's samplers (the variant's, the dig mask, the world detail's three, the table's array, the
+               particle transmittance map in the shadowed ones). */
+            shadows_active ? (omni_shadows_active ? 16u : 15u) : 10u,
+            /* The material, the batch's extension, the table's, the fade's. */
+            4u,
+            (uint32_t)BTBH_GPU_SCENE_TARGETS_COLOR,
             temporal,
             batch,
             stencil_variant,
@@ -13589,7 +13836,8 @@ static bool btbh_gpu_scene_check_view_shaders(
    runtime's first such frame or prewarm) or finds one gone (a pipeline made later looks again); after that pass the
    present and the prewarm count again here, so the views' and the frame's distance pass (their pipelines and the pass)
    is made and run only for a batch whose file is there, from the first such frame on. Nothing to count again while
-   no file is missing (the frames with both files there pay nothing). */
+   no file is missing (the frames with both files there pay nothing). (RFC 0037, 0.44.0: the scene files' _soft twins
+   too, soft_twin_missing.) */
 static void btbh_gpu_scene_soft_fade_recount(
     const BTBHGPUSceneRuntime *runtime,
     BTBHGPUSceneFrameSetup *setup,
@@ -13597,7 +13845,8 @@ static void btbh_gpu_scene_soft_fade_recount(
     uint32_t batch_count,
     const uint8_t *scene_visibility
 ) {
-    if (setup->soft_fade_active && (runtime->soft_fade_missing[0] || runtime->soft_fade_missing[1])) {
+    if (setup->soft_fade_active &&
+        (runtime->soft_fade_missing[0] || runtime->soft_fade_missing[1] || runtime->soft_twin_missing)) {
         setup->soft_fade_active = btbh_gpu_scene_batches_have_soft_fade(
             runtime,
             batches,
@@ -16476,6 +16725,35 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                         return false;
                     }
                     if (soft_made) {
+                        continue;
+                    }
+                }
+                /* RFC 0037 (0.44.0): a REFRACT batch with the bit, or one of the fast unlit kind with it that the
+                   cascades' scene shader draws, takes its _soft twin's pipeline alone (only the transparent and
+                   refraction passes draw it; it has no cover or volumes variant). Where that file is missing, the
+                   pipelines it has without the bit, below. */
+                if (variant == 0u &&
+                    btbh_gpu_scene_batch_soft_twin(batch, setup->radiance_cascades_active, setup->cascades_fast_unlit,
+                        setup->lean_set != BTBH_GPU_SCENE_LEAN_OFF)) {
+                    bool twin_made = false;
+                    if (!btbh_gpu_scene_ensure_soft_twin_pipeline(
+                            window,
+                            vertex_shader_path,
+                            animated_vertex_shader_path,
+                            fragment_shader_path,
+                            shader_format,
+                            setup->temporal_active,
+                            setup->radiance_cascades_active,
+                            setup->shadows_active,
+                            setup->omni_shadows_active,
+                            animated,
+                            batch,
+                            &twin_made,
+                            report
+                        )) {
+                        return false;
+                    }
+                    if (twin_made) {
                         continue;
                     }
                 }
@@ -23160,6 +23438,19 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             stencil_variant, batch_volume_variant)
                         : NULL;
                 const bool batch_soft_fade = soft_fade_slot != NULL && *soft_fade_slot != NULL;
+                /* RFC 0037 (0.44.0): a REFRACT batch with the bit, or one of the fast unlit kind with it that the
+                   cascades' scene shader draws, takes its _soft twin's pipeline (the plain or cascades file's by the
+                   frame's shadows, in a frame with the _cel twins too), which this frame's pipelines made where its
+                   file is there; without it, the batch draws as without the bit. */
+                SDL_GPUGraphicsPipeline **soft_twin_slot =
+                    transparent_phase &&
+                    btbh_gpu_scene_batch_soft_twin(batch, radiance_cascades_active, cascades_fast_unlit,
+                        setup.lean_set != (uint8_t)BTBH_GPU_SCENE_LEAN_OFF)
+                        ? btbh_gpu_scene_soft_twin_slot(window->scene_runtime, temporal_active,
+                            radiance_cascades_active, shadows_active, omni_shadows_active, animated, batch,
+                            stencil_variant)
+                        : NULL;
+                const bool batch_soft_twin = soft_twin_slot != NULL && *soft_twin_slot != NULL;
                 /* RFC 0016: a prepassed batch draws with LESS_EQUAL and no depth writes: it shades where the depth its
                    prepass wrote is its own, and leaves that depth as it is. BTBH_DEBUG_PREPASS=2 (the erosion finder):
                    with depth writes, from the ordinary LESS_EQUAL pipeline (a copy of the batch at LESS_EQUAL). Where
@@ -23188,6 +23479,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         stencil_variant, batch_volume_variant)
                     : batch_soft_fade
                     ? *soft_fade_slot
+                    : batch_soft_twin
+                    ? *soft_twin_slot
                     : batch_fade != BTBH_GPU_SCENE_FADE_NONE
                     ? *btbh_gpu_scene_height_fade_slot(
                         window->scene_runtime,
@@ -23528,9 +23821,10 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                        would draw (not the fast unlit shader, a lean file or a _flow twin) draws its twin, whose slot 3
                        is the cover's block then the cel look's words: the pass pushes it whole before the first such
                        batch (the cover's twins read their layers there). Every other frame pushes the cover's block as
-                       0.43.0 did. */
+                       0.43.0 did. (RFC 0037: a batch that draws a _soft twin, the plain file's, pushes the fade's block
+                       there instead, below.) */
                     if (setup.cel_files) {
-                        if (!batch_fast_unlit && !batch_lean && !batch_flow && !cover_pushed) {
+                        if (!batch_fast_unlit && !batch_lean && !batch_flow && !batch_soft_twin && !cover_pushed) {
                             btbh_gpu_scene_run_push_fragment_uniforms(
                                 run_verify,
                                 command,
@@ -23559,6 +23853,16 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     if (!batch_fast_unlit && !batch_lean) {
                         btbh_gpu_scene_world_detail_samplers(runtime, batch, batch_flow,
                             &samplers[bound_sampler_count]);
+                        if (batch_soft_twin) {
+                            /* RFC 0037 (0.44.0): a _soft twin reads the scene's distance in the world detail's albedo
+                               slot (neither kind of batch it draws reads a world detail), through the fallback's
+                               nearest, clamped sampler, as the fast unlit shader's soft fade does; the fallback, never
+                               read, on a frame without the distance. */
+                            samplers[bound_sampler_count].texture = scene_distance_ready
+                                ? runtime->scene_distance_texture
+                                : runtime->fallback_texture->texture;
+                            samplers[bound_sampler_count].sampler = runtime->fallback_texture->sampler;
+                        }
                         bound_sampler_count += 3u;
                         const BTBHGPUTexture *maps = btbh_gpu_world_detail_table_active(batch)
                             ? batch->world_detail_table->map_layers
@@ -23598,6 +23902,25 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                                 pushed_table = batch->world_detail_table;
                                 lean_lights_pushed = false;
                             }
+                        }
+                    }
+                    if (batch_soft_twin) {
+                        /* RFC 0037 (0.44.0): the fade's block in slot 3, after the file's three (the cover's and the
+                           _cel twins' slot: the next batch that reads its block there pushes it again). */
+                        const float fade_distance = btbh_gpu_scene_soft_fade_distance(batch);
+                        soft_fade.pixel[2] = fade_distance;
+                        soft_fade.pixel[3] = scene_distance_ready && fade_distance > 0.0f ? 1.0f : 0.0f;
+                        soft_fade.options[0] = btbh_gpu_scene_soft_fade_blend(batch);
+                        btbh_gpu_scene_run_push_fragment_uniforms(
+                            run_verify,
+                            command,
+                            3u,
+                            &soft_fade,
+                            (uint32_t)sizeof(soft_fade),
+                            &btbh_gpu_scene_run_soft_fade_layout
+                        );
+                        if (!run_check) {
+                            cover_pushed = false;
                         }
                     }
                     if (batch_fast_unlit && batch_volume_variant) {
@@ -28631,6 +28954,14 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->soft_fade_pipelines->unlit) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        if (window->scene_runtime->soft_twin_pipelines != NULL) {
+            /* RFC 0037 (0.44.0): the soft fade's scene twins'. */
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                &window->scene_runtime->soft_twin_pipelines->sets[0][0][0][0][0][0][0][0][0],
+                sizeof(window->scene_runtime->soft_twin_pipelines->sets) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
         for (uint32_t cut = 0u; cut < 2u; ++cut) {
             if (window->scene_runtime->fx_pipelines[cut] != NULL) {
                 /* RFC 0026: the FX cards' (the full files', the lean cut's). */
@@ -28738,6 +29069,8 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     window->scene_runtime->volume_pipelines = NULL;
     free(window->scene_runtime->soft_fade_pipelines);
     window->scene_runtime->soft_fade_pipelines = NULL;
+    free(window->scene_runtime->soft_twin_pipelines);
+    window->scene_runtime->soft_twin_pipelines = NULL;
     for (uint32_t cut = 0u; cut < 2u; ++cut) {
         free(window->scene_runtime->fx_pipelines[cut]);
         window->scene_runtime->fx_pipelines[cut] = NULL;

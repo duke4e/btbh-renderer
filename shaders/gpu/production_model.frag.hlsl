@@ -104,6 +104,20 @@
 #if BTBH_CEL && (BTBH_LEAN || BTBH_WATER_FLOW)
 #error "the cel look is the full files' (RFC 0036): no lean or _flow file"
 #endif
+// RFC 0037 (since 0.44.0, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE beyond the fast unlit shader): the soft fade, in the
+// six _soft twins of the plain and cascades files only (BTBH_SOFT_FADE 1), which a REFRACT batch with the bit draws
+// with, and a batch of the fast unlit kind with it that the cascades' scene shader draws (KEEP_CASCADES_LOOK under
+// KEEP_HBAO, or cascades without KEEP_HBAO), in a frame with the _cel twins too (the transparent and refraction passes
+// take no cel look): the fast unlit shader's curve and blends (production_model_unlit.frag.hlsl's), the fade's block in
+// slot 3 (the cover's and the _cel twins' slot; these files have neither) and the scene's distance in the world
+// detail's albedo slot (neither kind of batch reads a world detail). 0 (every other file): this shader as it was, to
+// the byte.
+#ifndef BTBH_SOFT_FADE
+#define BTBH_SOFT_FADE 0
+#endif
+#if BTBH_SOFT_FADE && (BTBH_LEAN || BTBH_COVER || BTBH_HEIGHT_FADE || BTBH_WATER_FLOW || BTBH_CEL)
+#error "the soft fade's twins are the six plain and cascades files' (RFC 0037): no lean, cover, fade, flow or cel twin"
+#endif
 // (A surface variant branch the lean tier drops, drawn as SURFACE_NONE: its condition is never true.)
 #if BTBH_LEAN
 #define BTBH_LEAN_OUT && false
@@ -348,6 +362,45 @@ cbuffer SurfaceCover : register(b3, space3)
     float4 cel_rim;
 #endif
 };
+#endif
+
+#if BTBH_SOFT_FADE
+// RFC 0037: the batch's soft fade in its view (btbh_gpu_scene.c's BTBHGPUSceneSoftFadeUniforms, the fast unlit shader's
+// SoftFade block), the fourth uniform buffer, pushed by each batch that draws a _soft twin.
+cbuffer SoftFade : register(b3, space3)
+{
+    // The view's inverse view-projection as the scene draws it (the distance pass's: FSR 3's jitter in it).
+    float4x4 soft_fade_inverse_view_projection;
+    // xyz the view's camera (the distance pass's), w 0
+    float4 soft_fade_camera;
+    // x, y 1 / the render size; z the fade's distance (surface_parameters0.x; a REFRACT batch's surface_parameters1.w);
+    // w 1 when the batch fades (the distance drawn, z above 0), else 0 (nothing read: the fragment as without the bit)
+    float4 soft_fade_pixel;
+    // x how the blend takes the fade: 0 the alpha (ALPHA, ADDITIVE with transparency), 1 the colour and the alpha
+    // (PREMULTIPLIED_ALPHA, ADDITIVE without), 2 the colour toward white (MULTIPLIED); yzw 0
+    uint4 soft_fade_options;
+};
+
+// What the soft fade leaves of the fragment: the fast unlit shader's soft_fade_share (the lit particle's curve),
+// saturate((s - d) / x), d its distance from the camera where its pixel's ray meets its depth (the world as drawn, bent
+// by the curvature) and s the opaque scene's along the same ray (the distance pass's, bound in the world detail's
+// albedo slot through a nearest sampler).
+float btbh_soft_fade_share(float4 pixel_position)
+{
+    if (soft_fade_pixel.w < 0.5f)
+    {
+        return 1.0f;
+    }
+    const float2 pixel_uv = pixel_position.xy * soft_fade_pixel.xy;
+    const float4 homogeneous = mul(
+        soft_fade_inverse_view_projection,
+        float4(pixel_uv.x * 2.0f - 1.0f, 1.0f - pixel_uv.y * 2.0f, pixel_position.z, 1.0f)
+    );
+    const float camera_distance = length(homogeneous.xyz / homogeneous.w - soft_fade_camera.xyz);
+    const float scene_distance =
+        world_detail_albedo_texture.SampleLevel(world_detail_albedo_sampler, pixel_uv, 0.0f).r;
+    return saturate((scene_distance - camera_distance) / soft_fade_pixel.z);
+}
 #endif
 
 cbuffer MaterialPBR : register(b0, space3)
@@ -5005,6 +5058,35 @@ FragmentOutput main(FragmentInput input)
     {
         output = shade_fragment(input);
     }
+#if BTBH_SOFT_FADE
+    {
+        // RFC 0037: the soft fade where it meets the scene behind it, by its blend, as the fast unlit shader's: a
+        // refraction's alpha (its blend is ALPHA: the scene seen through it, undisplaced, takes over), with the
+        // reactive mask its displacement makes. A fragment it leaves whole (x or more in front of the scene, over the
+        // background) is as without the bit.
+        const float share = btbh_soft_fade_share(input.pixel_position);
+        [branch]
+        if (share < 1.0f)
+        {
+            if (soft_fade_options.x == 0u)
+            {
+                output.color.a *= share;
+            }
+            else if (soft_fade_options.x == 1u)
+            {
+                output.color *= share;
+            }
+            else
+            {
+                output.color = output.color * share + (1.0f - share);
+            }
+            if (refracts)
+            {
+                output.ambient.x *= share;
+            }
+        }
+    }
+#endif
 #endif
 #if !BTBH_RC_MATERIAL_OUTPUT && !BTBH_LEAN_COLOR_ONLY
     // RFC 0032 phase 2 (0.36.0): unlit_enabled bit 10 (1024) without bit 7, the HBAO's contact mode on a frame whose

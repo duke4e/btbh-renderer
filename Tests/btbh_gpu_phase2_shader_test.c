@@ -454,6 +454,49 @@ static int check_cel_files(void)
     return 1;
 }
 
+/* RFC 0037 (0.44.0): the soft fade's block in fragment slot 3 of the six _soft twins of the plain and cascades scene
+   files (four uniform blocks, SoftFade with soft_fade_options; the samplers of the file they twin, the scene's distance
+   in the world detail's albedo slot), and in none of the files they twin (three blocks, as 0.43.0's). */
+static int check_soft_files(void)
+{
+    static const char *const stems[6] = {
+        "production_model", "production_model_2d_shadows", "production_model_unshadowed", "production_model_rc",
+        "production_model_rc_2d_shadows", "production_model_rc_unshadowed",
+    };
+    for (int index = 0; index < 6; ++index) {
+        char reflection[1024];
+        char msl[1024];
+        char plain_reflection[1024];
+        char plain_msl[1024];
+        (void)snprintf(reflection, sizeof(reflection), "%s/%s_soft.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            stems[index]);
+        (void)snprintf(msl, sizeof(msl), "%s/%s_soft.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, stems[index]);
+        (void)snprintf(plain_reflection, sizeof(plain_reflection), "%s/%s.frag.json",
+            BTBH_PRODUCTION_SHADER_OUTPUT_DIR, stems[index]);
+        (void)snprintf(plain_msl, sizeof(plain_msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            stems[index]);
+        if (!require_text(reflection, "\"uniform_buffers\": 4") || !require_text(msl, "soft_fade_options") ||
+            !require_text(plain_reflection, "\"uniform_buffers\": 3") || !forbid_text(plain_msl, "soft_fade")) {
+            return 0;
+        }
+        char *soft = read_text(reflection);
+        char *plain = read_text(plain_reflection);
+        const char *soft_samplers = soft != NULL ? strstr(soft, "\"samplers\": ") : NULL;
+        const char *plain_samplers = plain != NULL ? strstr(plain, "\"samplers\": ") : NULL;
+        const int same = soft_samplers != NULL && plain_samplers != NULL &&
+            strtol(soft_samplers + 12, NULL, 10) == strtol(plain_samplers + 12, NULL, 10);
+        if (!same) {
+            fprintf(stderr, "%s's samplers aren't those of the file it twins\n", reflection);
+        }
+        free(soft);
+        free(plain);
+        if (!same) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(void)
 {
     if (!check_fx_card_files()) {
@@ -463,6 +506,9 @@ int main(void)
         return 1;
     }
     if (!check_cel_files()) {
+        return 1;
+    }
+    if (!check_soft_files()) {
         return 1;
     }
     if (!require_text(

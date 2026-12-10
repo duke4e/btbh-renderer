@@ -520,6 +520,16 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_tilt_shift_hdr_cel.frag|fragment"
         "production_hbao_resolve_cel.frag|fragment"
         "production_ssao_resolve_cel.frag|fragment"
+        # The soft fade beyond the fast unlit shader (RFC 0037, since 0.44.0, BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE):
+        # the six plain and cascades scene fragment shaders with BTBH_SOFT_FADE, which a REFRACT batch with the bit
+        # draws with, and a batch of the fast unlit kind with it that the cascades' scene shader draws. Every other file
+        # keeps its bytes. All six make metallibs.
+        "production_model_soft.frag|fragment"
+        "production_model_2d_shadows_soft.frag|fragment"
+        "production_model_unshadowed_soft.frag|fragment"
+        "production_model_rc_soft.frag|fragment"
+        "production_model_rc_2d_shadows_soft.frag|fragment"
+        "production_model_rc_unshadowed_soft.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -591,6 +601,15 @@ if(BTBH_BUILD_GPU_SPIKE)
         # RFC 0036 (0.44.0): the cel look's 24 _cel twins, built from its source with BTBH_CEL (the _cel_fade ones are
         # taken by the fade's rule above too).
         if(_shader_name MATCHES "^production_model.*_cel\\.frag$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model.frag.hlsl"
+            )
+        endif()
+        # RFC 0037 (0.44.0): the soft fade's six _soft twins, built from its source with BTBH_SOFT_FADE (not the fast
+        # unlit shader's _soft files, which its own rules take).
+        if(_shader_name MATCHES "^production_model(_rc)?(_2d_shadows|_unshadowed)?_soft\\.frag$")
             list(
                 APPEND
                 _shader_dependencies
