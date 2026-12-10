@@ -545,8 +545,8 @@ asks for it. On the RTX 3070 Ti at 1080p a screen of lit water with a flow costs
 `SURFACE_WATER` 0.23 ms; batches without a flow pay nothing. CHIMERA, Tyrian3D and v1 need only a rebuild (the batch
 grows by 8 bytes; they zero their batches) and draw 0.42.0's shaders and pipelines.
 
-Coming in 0.44.0 (`release/0.44.0`, from `master` at v0.43.0, not released; 32 new shaders, the `_cel` twins; the 170
-existing ones byte for byte): the cel look, phase 1 (RFC 0036), for v2's toon look.
+In 0.44.0 (`v0.44.0`, 2026-12-10; 32 new shaders, the `_cel` twins; the 170 existing ones byte for byte; v2's gate
+passes on the candidate `f85082f92`): the cel look, phase 1 (RFC 0036), for v2's toon look.
 `btbh_gpu_window_scene_set_cel_look(window, look, report)` and `BTBHGPUSceneCelLook` (192 bytes, no pointer;
 `BTBH_GPU_SCENE_HAS_CEL_LOOK`), the cover's pattern: copied at the call, kept until the next, NULL or flags 0 clears it,
 one look for every view. Its items: `BANDS` (two or three flat bands of the sun's N.L times its shadow; the fill, the
