@@ -179,23 +179,30 @@ the band edge frayed on the ground, road tiles and terrain, and the rim glowed a
 the 24 scene `_cel` twins change (their SPIR-V and MSL, 48 outputs); every other compiled output is `4b235fc3c`'s to the
 byte (579 of 627), and the cold prewarm's counts don't move. Without the new bit and `rim_sun_energy`, a look draws
 0.44.0's frame pixel for pixel unless SPECULAR lights a surface rougher than 0.5 or a wet one; every window without a
-look draws 0.44.0's frame.
+look draws 0.44.0's frame. A review's fix round followed the first cut (`7f06c85cc`) on the branch; what it changed is
+marked "the fix round" below.
 
 #### Added
 
 - **`BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL`** (decision 25): bit 0 of the batch's new `flags3` (byte 255, which
   was `ssao_reserved[0]`; the batch keeps its 296 bytes). The look's band normal is then the face's (the cross product
   of the position's derivatives, turned to the normal's side) in place of `normal_detail`'s blend: for every light's
-  band, SHADOW_TINT's band position, AMBIENT's gradient and RIM. The highlight keeps the shading normal. For ground,
-  road tiles and terrain, whose normal maps and leaning vertex normals frayed the band edge; buildings and bodies keep
-  the blend. Ignored where the look doesn't shade (no look, NO_CEL, lean frames, the batches the look leaves alone); it
-  needs no file, twin or pipeline (bit 12 of `unlit_enabled`, beside bit 11). The other `flags3` bits are refused.
+  band, SHADOW_TINT's band position, AMBIENT's gradient and RIM; it falls back to the interpolated normal only where the
+  face has no area, at any scale (the fix round: `7f06c85cc` fell back on ground nearer than about 11 units at 1080p,
+  the checker again). The highlight keeps the shading normal. For ground, road tiles and terrain, whose normal maps and
+  leaning vertex normals frayed the band edge; buildings and bodies keep the blend. Ignored where the look doesn't shade
+  (no look, NO_CEL, lean frames, the batches the look leaves alone); it needs no file, twin or pipeline (bit 12 of
+  `unlit_enabled`, beside bit 11). The other `flags3` bits are refused.
 - **`BTBHGPUSceneCelLook.specular_roughness`** (byte 168, decision 24): the roughness up to which SPECULAR's highlight
   is at full strength; above it the highlight is multiplied by `(specular_roughness / roughness)^4`, the GGX lobe's peak
-  over the knee's. 0 means 0.5; 1 gives 0.44.0's highlight at every roughness. Refused outside 0..1 with SPECULAR.
+  over the knee's. 0 means 0.5; 1 gives 0.44.0's highlight at every roughness. Refused outside 0..1 with SPECULAR;
+  without it unchecked and clamped to 1 (the fix round: `7f06c85cc` packed `+inf` for a huge value).
 - **`BTBHGPUSceneCelLook.rim_sun_energy`** (byte 172, decision 26): above 0 the rim's strength is multiplied by
   `min(directional_energy / rim_sun_energy, 1)`, the frame's sun; 0 keeps the rim whatever the sun. Computed on the CPU
-  into the rim's colour words: no shader change, no GPU cost. Refused below 0 with RIM.
+  into the rim's colour words: no shader change, no GPU cost. Refused below 0 with RIM. The sun is the frame's as the
+  host draws it, flashes included: v2's lightning adds 4.5 times its flash to `directional_energy`, so a tied rim
+  brightens with each stroke below the full sun (at night's 7 from 0.35 to 0.575 of it), where v2's `Cel::at_sun` reads
+  its mood's sun without the flash. v2 chooses which (CONSUMERS); the renderer needs nothing new for either.
 - `BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS`. `reserved` is 4 words (was 6); the look keeps its 192 bytes.
 
 #### Changed
@@ -203,11 +210,14 @@ look draws 0.44.0's frame.
 - **SPECULAR fades with the roughness, by default** (decision 24): the knee is at 0.5 with `specular_roughness` 0, and
   the starting set writes 0.5. Up to roughness 0.5 the frame is 0.44.0's exactly; above it every light's highlight is
   fainter: at 0.8 0.15 of it, the snow cover's 0.85 0.12, 1 0.06. v2 agreed; its looks leave SPECULAR off today, so
-  none of its frames moves. Set 1 for 0.44.0's highlight.
+  none of its frames moves. Set 1 for 0.44.0's highlight. Up to the knee the scale is 1 by a compare, not the divide
+  (the fix round), so an approximate divide (Metal's fast math, Vulkan's 2.5 ulp) can't move those pixels.
 - **SPECULAR keeps the wet sheen** (decision 24): on a surface the wetness wets (GROUND's and PAVING's level faces and
   puddles, FACADE's and FACADE_WEATHER's walls), every light's highlight moves toward 0.44.0's GGX lobe at the wet
   roughness by the wet share, so a wet street keeps its sheen at any `specular_strength`, 0 included (0.44.0 drew none
-  there). A dry pixel is unchanged.
+  there). A dry pixel is unchanged. Under a cover the share is the cover's (the fix round): the street's wetness goes
+  under it with its roughness, so a snow over a wet street no longer shows the puddles as a soft sheen, and MUD's own
+  puddles are wet (their share of the cover's roughness, dry weather too).
 - The look's block in slot 3 grows by a float4 in the twins (`cel_options`): 112 bytes, 240 with the cover's.
 
 #### Compatibility
@@ -215,14 +225,17 @@ look draws 0.44.0's frame.
 - A 0.44.0 renderer refuses a look with `specular_roughness` or `rim_sun_energy` set (its setter refuses `reserved` not
   0, naming it): loud and before any frame, where drawing without them would draw a look the host didn't ask for. It
   ignores `flags3` (it never read or checked the byte): the batch draws with the blend, 0.44.0's look.
+- `flags3` was `ssao_reserved[0]`, which no release said must be 0 or checked: a host that leaves junk in byte 255 gets
+  INVALID_ARGUMENT (a bit the renderer doesn't know) or the face normal (bit 0) from 0.45.0. Every known host zeroes
+  the batch.
 
 #### Cost
 
 On the RTX 3070 Ti (Vulkan; the cel smoke's bench, `BTBH_SMOKE_BENCH=cel` with `BTBH_CEL_BASELINE_SHADER_DIR` at
 `4b235fc3c`'s shaders: eight screen-filling lit layers at 1920x1080 with the sun's soft shadow, the look drawn by this
 build's twins and by `4b235fc3c`'s in one process; 12 interleaved runs of each case under the machine's perf lock, no
-`v2-game.exe` before or after), medians per 1080p screen of lit surface against `4b235fc3c`'s look (the look itself
-costs about +0.051 ms a screen):
+`v2-game.exe` before or after), medians per 1080p screen of lit surface, the first cut (`7f06c85cc`) against
+`4b235fc3c`'s look (the look itself costs about +0.051 ms a screen):
 
 | Case | 1920x1080 | 960x600 |
 |---|---|---|
@@ -239,6 +252,25 @@ hard highlight); without SPECULAR, as v2 draws, and for the face bit, nothing to
 on the CPU: free. Frames without a look, and the look-off frame, draw `4b235fc3c`'s shaders: no change. The cold prewarm
 makes the same pipelines (the cel smoke's counts).
 
+The fix round against the first cut (the same bench with `BTBH_CEL_BASELINE_SHADER_DIR` at `7f06c85cc`'s shaders, 12
+runs of each case, the perf lock, no `v2-game.exe`):
+
+| Case | 1920x1080 | 960x600 |
+|---|---|---|
+| Control | -0.0014 (-0.0069 to +0.0032) | -0.0001 |
+| The starting set, dry | +0.0066 (+0.0037 to +0.0095) | +0.0029 |
+| The starting set, the face bit on every layer | +0.0076 (+0.0050 to +0.0090) | +0.0034 |
+| The starting set, wet | +0.0010 (-0.0052 to +0.0051) | +0.0022 |
+
+So about +0.008 a screen over the control dry with SPECULAR, with the face bit or without it, and nothing to tell wet;
+added to the first cut's, about +0.012 dry against `4b235fc3c` with SPECULAR. The cause wasn't found: the bench's twins
+differ from the first cut's only in the face branch's threshold and the knee's select, and variants with the old `min`
+knee, or the threshold at 0, read the same, though the plain case never takes the face branch; with the first cut's
+threshold (the bench's twins then `7f06c85cc`'s to the byte) the cases read with the control. A run's bias is about
+that large (in that calibration run the control itself read -0.0053, the cases -0.0041 and -0.0057), but each fix-round
+run's control sat near 0, so the cost looks real; it may be the driver's code for the whole shader. Without SPECULAR,
+as v2 draws, the fix round wasn't measured again.
+
 #### Not taken
 
 - **A wider soft band edge at grazing light** (v2: "if it comes free"): it doesn't. The width can't come from `fwidth`
@@ -251,24 +283,31 @@ makes the same pipelines (the cel smoke's counts).
 
 - `btbh_gpu_cel_test`: the two fields' offsets (168, 172; `reserved` at 176), ranges and refusals, the starting set's
   0.5 and 0; the knee's word (0.0625 at 0 and 0.5, 1 at 1, 0.4096 at 0.8); the rim's words with the sun (as untied at
-  and above `rim_sun_energy`, 0.35 of it at 7 of 20, none at 0); the roughness scale's arithmetic; the uniforms' 112
-  and 240 bytes; the face bit's values.
+  and above `rim_sun_energy`, 0.35 of it at 7 of 20, none at 0); the word clamped to 1 without SPECULAR (`FLT_MAX` and
+  3: the fix round); the roughness scale's arithmetic, exactly 1 at every knee's own roughness from 0.02 to 1 and under
+  it; the uniforms' 112 and 240 bytes; the face bit's values.
 - `btbh_gpu_scene_order_test`: `flags3` at byte 255, in the run key.
 - `btbh_gpu_scene_cel_look_smoke`, four checks. **The highlight and roughness:** the sphere at roughness 0.3 the same
   frame with the knee at 0.5 and 1; at 0.8 0.169 of the full highlight's light over the lit band. **The wet sheen:** a
-  wet GROUND plane under the sun's mirror image keeps 743 sheen pixels with SPECULAR at strength 0 and 929 at 4,
-  against the GGX highlights' 1,147; dry at strength 0, none. **The face normal:** the bands' threshold at the ground's
-  N·L, a normal-mapped plane (`normal_detail` 1) and tiles whose vertex normals lean (0) spread over 65 levels of green
-  with the blend and 1 with the face's, the same at either `normal_detail`, without a shadow and with the sun's;
-  ignored without a look and with NO_CEL; `flags3` bit 1 refused. **The rim with the sun:** `rim_sun_energy` at the
-  frame's sun draws the frame of 0, at twice it a rim between none and full; at a sun of 0 the frame without RIM. With
-  `4b235fc3c`'s twins the first three fail (0.44.0's highlight at 0.8 is 1.000 of the full; 0 sheen pixels at
-  strength 0; the face spread 65); the rim's, on the CPU, passes. Twelve new pictures (`BTBH_CEL_LOOK_DUMP`:
-  `face-*`, `highlight-rough-*`, `sheen-*`, `rim-night-*`); of the 27 before, 26 are `4b235fc3c`'s to the byte and
-  `files-cover` is darker only on its snow (roughness 0.85: 13,456 pixels, by up to 26 levels). The prewarm's counts
-  are `4b235fc3c`'s (57 then 10; 69 then 0; lean 7; the lit plane's one twin). The bench's `BTBH_CEL_BENCH_FACE=1`
-  (every layer the face bit), `BTBH_CEL_BENCH_WET=1` (wetness 1 on GROUND layers) and `BTBH_CEL_BENCH_NO_SPECULAR=1`
-  (the starting set without SPECULAR). `check.ps1` 102/102.
+  wet GROUND plane under the sun's mirror image keeps 743 sheen pixels with SPECULAR at strength 0 and 929 at 4, against
+  the GGX highlights' 1,147; dry at strength 0, none; under a cover (the fix round) a dark snow over every level face of
+  the wet plane draws the frame over the dry plane, no sheen, and MUD's puddles keep 614 sheen pixels at strength 0 on
+  the dry plane, none without the edge noise. **The face normal:** the bands' threshold at the ground's N·L, a
+  normal-mapped plane (`normal_detail` 1) and tiles whose vertex normals lean (0) spread over 65 levels of green with
+  the blend and 1 with the face's, the same at either `normal_detail`, without a shadow, with the sun's and at a tenth
+  of the size (a pixel 0.0036 units wide: the fix round); ignored without a look and with NO_CEL; `flags3` bit 1
+  refused. **The rim with the sun:** `rim_sun_energy` at the frame's sun draws the frame of 0, at twice it a rim between
+  none and full; at a sun of 0 the frame without RIM. With `4b235fc3c`'s twins the first three fail (0.44.0's highlight
+  at 0.8 is 1.000 of the full; 0 sheen pixels at strength 0; the face spread 65); the rim's, on the CPU, passes. With
+  `7f06c85cc`'s twins the fix round's cases fail: the tiles at a tenth of the size spread 65 levels with the face's
+  normal, the snow over the wet plane is 21,920 pixels from the frame over the dry one (by up to 8), and MUD's puddles
+  draw no sheen. Eighteen new pictures (`BTBH_CEL_LOOK_DUMP`: `face-*`, with the four `-small-` ones,
+  `highlight-rough-*`, `sheen-*`, with `sheen-snow-wet-strength0` and `sheen-mud-dry-strength0`, `rim-night-*`; the
+  twelve of `7f06c85cc` are its own to the byte); of the 27 before, 26 are `4b235fc3c`'s to the byte and `files-cover`
+  is darker only on its snow (roughness 0.85: 13,456 pixels, by up to 26 levels). The prewarm's counts are `4b235fc3c`'s
+  (57 then 10; 69 then 0; lean 7; the lit plane's one twin). The bench's `BTBH_CEL_BENCH_FACE=1` (every layer the face
+  bit), `BTBH_CEL_BENCH_WET=1` (wetness 1 on GROUND layers) and `BTBH_CEL_BENCH_NO_SPECULAR=1` (the starting set without
+  SPECULAR). `check.ps1` 102/102.
 
 ## [0.44.0] — 2026-12-10
 

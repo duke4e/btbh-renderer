@@ -281,8 +281,12 @@ static inline void btbh_cel_pack(const BTBHGPUSceneCelLook *look, float sun_ener
     uniforms->rim[1] = look->rim_color[1] * rim_strength;
     uniforms->rim[2] = look->rim_color[2] * rim_strength;
     uniforms->rim[3] = look->rim_width > 0.0f ? look->rim_width : BTBH_CEL_DEFAULT_RIM_WIDTH;
-    const float knee = look->specular_roughness > 0.0f ? look->specular_roughness : BTBH_CEL_DEFAULT_SPECULAR_ROUGHNESS;
-    uniforms->options[0] = knee * knee * knee * knee;
+    /* (Clamped to 1: without SPECULAR the field is unchecked and the word unused, and a huge value would pack +inf.
+       Squared twice, as the shader squares the roughness's alpha: a roughness at the knee compares equal.) */
+    const float knee = look->specular_roughness > 0.0f ? fminf(look->specular_roughness, 1.0f)
+                                                       : BTBH_CEL_DEFAULT_SPECULAR_ROUGHNESS;
+    const float knee_squared = knee * knee;
+    uniforms->options[0] = knee_squared * knee_squared;
 }
 
 /* The post tail's grading float4 for a frame tone-mapped with `tonemap_mode` (after hdr_misc, byte 304 of the post
@@ -345,12 +349,14 @@ static inline float btbh_cel_edge(float t, float w, float x) {
 }
 
 /* SPECULAR's strength scale at `roughness` (production_model.frag.hlsl's btbh_cel_light, decision 24): the GGX lobe's
-   peak over the knee's, min(1, options[0] / alpha^2), alpha the roughness clamped to 0.02 and squared; so
+   peak over the knee's, 1 while alpha^2 is at most options[0] (a compare: exactly 1 up to the knee whatever the
+   divide's precision), then options[0] / alpha^2, alpha the roughness clamped to 0.02 and squared; so
    min(1, (knee / roughness)^4). */
 static inline float btbh_cel_specular_scale(const BTBHGPUCelUniforms *uniforms, float roughness) {
     const float clamped = fmaxf(roughness, 0.02f);
     const float alpha = clamped * clamped;
-    return fminf(uniforms->options[0] / (alpha * alpha), 1.0f);
+    const float alpha_squared = alpha * alpha;
+    return alpha_squared <= uniforms->options[0] ? 1.0f : uniforms->options[0] / alpha_squared;
 }
 
 /* The band at x (N.L times the visibility): the light kept, and its position (0 in the darkest band, 1 in the lit one)

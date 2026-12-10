@@ -1579,7 +1579,9 @@ typedef struct BTBHGPUSceneGeometryBatch {
     /* BTBH_GPU_SCENE_BATCH_FLAGS3_* bits, the batch flags' third byte (since 0.45.0: byte 255 on 64-bit, right after
      * flags2, which was ssao_reserved[0], the batch's last spare byte, so the struct keeps its 296 bytes; it was in the
      * run key already, and still is). 0 draws as before; a bit the renderer doesn't know fails the present with
-     * BTBH_GPU_INVALID_ARGUMENT (0.44.0 and older ignore this byte: they never read it). */
+     * BTBH_GPU_INVALID_ARGUMENT (0.44.0 and older ignore this byte: they never read it). As ssao_reserved no release
+     * said it must be 0 or checked it: a host that leaves junk in it gets BTBH_GPU_INVALID_ARGUMENT, or bit 0's face
+     * normal, since 0.45.0. Zero it. */
     uint8_t flags3;
     /* NULL: drawn as before. Otherwise the batch is ground that this terrain may dig through
      * (btbh_gpu_sdf_terrain.h, since 0.5.0): where the terrain's patch has taken over from the base (a crater,

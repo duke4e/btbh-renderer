@@ -47,11 +47,15 @@
  *   under 0.4 of its light over the lit band with the knee at 0.5 (the lobe's peak: (0.5 / 0.8)^4 = 0.15), more than 0.
  * - The wet sheen (decision 24): a GROUND plane wet (surface_wetness 1) under the sun's mirror image keeps at least
  *   half its sheen's pixels (40 levels over the median) with SPECULAR at strength 0 and 4 against the GGX highlights;
- *   dry, strength 0 draws no highlight (0.44.0 drew none wet either: the check fails with its twins).
+ *   dry, strength 0 draws no highlight (0.44.0 drew none wet either: the check fails with its twins). Under a cover the
+ *   share is the cover's: a dark snow over every level face draws no sheen at strength 0 and the same frame over the
+ *   wet plane as over the dry one; MUD's puddles keep a sheen at strength 0 on the dry plane, none without the edge
+ *   noise (7f06c85cc's twins fail both).
  * - The face normal (decision 25): two bands with their threshold at the ground's N.L; a normal-mapped plane (normal
  *   detail 1) and tiles whose vertex normals lean (normal detail 0, v2's kit) spread over 40 levels without
  *   BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL and under 5 with it, the same at either normal detail, without a
- *   shadow and with the sun's; the bit is ignored without a look and with NO_CEL; flags3 bit 1 is refused.
+ *   shadow, with the sun's and at a tenth of the size (a pixel 0.0036 units wide; 7f06c85cc's twins fall back to the
+ *   tiles' leaning normals there); the bit is ignored without a look and with NO_CEL; flags3 bit 1 is refused.
  * - The rim with the sun (decision 26): rim_sun_energy at the frame's sun draws the frame of 0; at twice it a rim
  *   between none and full; at a sun of 0 the frame without RIM, where 0 keeps the rim.
  * - BTBH_SMOKE_BENCH=1 (after the checks; =cel, the bench alone): eight coplanar screen-filling lit layers
@@ -1866,7 +1870,10 @@ static void sheen_scene(const SmokeWindow *smoke, float wetness, Scene *scene) {
 
 /* Decision 24: under SPECULAR a surface's wet share keeps its GGX lobe. On the wet plane the sun's sheen (the pixels
    40 levels over the median) is there with the GGX highlights (SPECULAR off), and stays with SPECULAR at strength 0
-   and 4 (0.44.0: strength 0 drew none at all); on the dry plane strength 0 draws no highlight. */
+   and 4 (0.44.0: strength 0 drew none at all); on the dry plane strength 0 draws no highlight. Under a cover the wet
+   share is the cover's: a dark snow over every level face of the wet plane draws no sheen at strength 0 and the frame
+   over the dry plane (0.45.0's first cut kept the street's sheen under the snow); MUD's own puddles are wet, on the
+   dry plane their sheen at strength 0 (none without the edge noise, which makes them). */
 static void check_wet_sheen(SmokeWindow *smoke) {
     BTBHGPUSceneCelLook ggx;
     btbh_gpu_scene_cel_look_defaults(&ggx);
@@ -1900,6 +1907,42 @@ static void check_wet_sheen(SmokeWindow *smoke) {
     assert(ggx_sheen >= 30u);
     assert(dull_sheen * 2u >= ggx_sheen && hard_sheen * 2u >= ggx_sheen);
     assert(dry_sheen == 0u);
+    BTBHGPUSceneCover cover;
+    memset(&cover, 0, sizeof(cover));
+    cover.layers[0].color[0] = cover.layers[0].color[1] = cover.layers[0].color[2] = 0.15f;
+    cover.layers[0].amount = 1.0f;
+    cover.layers[0].pattern = BTBH_GPU_SCENE_COVER_SNOW;
+    BTBHGPUSceneReport cover_report;
+    assert(btbh_gpu_window_scene_set_cover(smoke->window, &cover, &cover_report) == BTBH_GPU_OK);
+    dry.batches[0].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0;
+    wet.batches[0].flags2 |= (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_COVER_0;
+    uint8_t *snow_dry = render(smoke, &dry, &dull);
+    uint8_t *snow_wet = render(smoke, &wet, &dull);
+    const uint32_t snow_sheen = green_above(snow_wet, green_median(snow_wet) + 40u);
+    const Difference snow = compare_pictures(snow_dry, snow_wet);
+    cover.layers[0].color[0] = 0.12f;
+    cover.layers[0].color[1] = 0.09f;
+    cover.layers[0].color[2] = 0.06f;
+    cover.layers[0].pattern = BTBH_GPU_SCENE_COVER_MUD;
+    assert(btbh_gpu_window_scene_set_cover(smoke->window, &cover, &cover_report) == BTBH_GPU_OK);
+    uint8_t *mud_clean = render(smoke, &dry, &dull);
+    cover.layers[0].edge_noise_degrees = 20.0f;
+    assert(btbh_gpu_window_scene_set_cover(smoke->window, &cover, &cover_report) == BTBH_GPU_OK);
+    uint8_t *mud_puddles = render(smoke, &dry, &dull);
+    const uint32_t clean_sheen = green_above(mud_clean, green_median(mud_clean) + 40u);
+    const uint32_t puddle_sheen = green_above(mud_puddles, green_median(mud_puddles) + 40u);
+    printf("wet sheen under a cover at strength 0: snow over the wet plane %u pixels (median %u), %u pixels from the "
+           "snow over the dry plane (by up to %d); MUD on the dry plane %u with its puddles, %u without\n",
+        snow_sheen, green_median(snow_wet), snow.any, snow.largest, puddle_sheen, clean_sheen);
+    dump("sheen-snow-wet-strength0", snow_wet);
+    dump("sheen-mud-dry-strength0", mud_puddles);
+    assert(snow_sheen == 0u && snow.largest <= 1);
+    assert(puddle_sheen > 0u && clean_sheen == 0u);
+    assert(btbh_gpu_window_scene_set_cover(smoke->window, NULL, &cover_report) == BTBH_GPU_OK);
+    free(mud_puddles);
+    free(mud_clean);
+    free(snow_wet);
+    free(snow_dry);
     free(wet_hard);
     free(wet_dull);
     free(wet_ggx);
@@ -1909,12 +1952,13 @@ static void check_wet_sheen(SmokeWindow *smoke) {
 
 /* A flat grey ground seen from straight above (the picture all ground), lit by the sun alone at 30 degrees: flat ground
    takes N.L 0.5, the look's two bands' threshold. `mesh` the plane or the tiles; `normal_map` the smoke's; `shadows`
-   the sun's shadow (a shadowed file) or none (the _unshadowed files). */
-static void ground_scene(
-    const SmokeWindow *smoke, BTBHGPUCustomMesh *mesh, bool normal_map, bool shadows, Scene *scene) {
+   the sun's shadow (a shadowed file) or none (the _unshadowed files); `scale` the ground's size and the camera's
+   distance (the same picture, a pixel `scale` times as wide in the world: about 0.036 units at 1). */
+static void ground_scene(const SmokeWindow *smoke, BTBHGPUCustomMesh *mesh, bool normal_map, bool shadows, float scale,
+    Scene *scene) {
     memset(scene, 0, sizeof(*scene));
     scene->name = mesh == smoke->tiles ? "tiled" : "normal-mapped";
-    const float eye[3] = { 0.0f, 6.0f, 0.8f };
+    const float eye[3] = { 0.0f, 6.0f * scale, 0.8f * scale };
     const float centre[3] = { 0.0f, 0.0f, 0.0f };
     scene->camera = look_at(eye, centre, 0.9f, 1.0f, NULL);
     const float sun[3] = { 6.92820323f, 4.0f, 0.0f };
@@ -1924,15 +1968,17 @@ static void ground_scene(
     ground.custom_mesh = mesh;
     ground.normal_texture = normal_map ? smoke->normal : NULL;
     ground.albedo_red = ground.albedo_green = ground.albedo_blue = 170u;
-    ground.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, 1.0f, white_colour);
+    ground.first_instance = add_instance(scene, 0.0f, 0.0f, 0.0f, scale, white_colour);
     (void)add_batch(scene, ground);
 }
 
 /* Decision 25: BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL bands the face's own normal. Two bands with their threshold
    at the ground's N.L: the normal-mapped ground (normal detail 1) and the tiles (whose vertex normals lean, normal
    detail 0: v2's kit) break into both bands without the bit (a checker of the two); with it each is one flat level
-   whatever the normal detail; without a shadow (the _unshadowed twin) and with the sun's (a shadowed twin).
-   Ignored without a look and with NO_CEL; an unknown flags3 bit is refused. */
+   whatever the normal detail; without a shadow (the _unshadowed twin) and with the sun's (a shadowed twin), and at a
+   tenth of the size (a pixel 0.0036 units wide: the cross product of the position's derivatives about 1e-10 squared,
+   where 0.45.0's first cut fell back to the vertex normal, the tiles' checker again). Ignored without a look and with
+   NO_CEL; an unknown flags3 bit is refused. */
 static void check_face_normal(SmokeWindow *smoke) {
     BTBHGPUSceneCelLook look;
     btbh_gpu_scene_cel_look_defaults(&look);
@@ -1942,11 +1988,12 @@ static void check_face_normal(SmokeWindow *smoke) {
     look.band_thresholds[0] = 0.5f;
     look.band_softness = 0.02f;
     static const char *const names[2] = { "normal-map", "tiles" };
-    for (int which = 0; which < 4; ++which) {
+    for (int which = 0; which < 6; ++which) {
         const bool tiles = (which & 1) != 0;
-        const bool shadows = which >= 2;
+        const bool shadows = which == 2 || which == 3;
+        const bool small = which >= 4;
         Scene scene;
-        ground_scene(smoke, tiles ? smoke->tiles : smoke->plane, !tiles, shadows, &scene);
+        ground_scene(smoke, tiles ? smoke->tiles : smoke->plane, !tiles, shadows, small ? 0.1f : 1.0f, &scene);
         look.normal_detail = tiles ? 0.0f : 1.0f;
         uint8_t *blend = render(smoke, &scene, &look);
         scene.batches[0].flags3 = BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL;
@@ -1955,14 +2002,15 @@ static void check_face_normal(SmokeWindow *smoke) {
         uint8_t *face_other_detail = render(smoke, &scene, &look);
         const int blend_spread = green_spread(blend);
         const int face_spread = green_spread(face);
-        const char *const shadow = shadows ? " under the sun's shadow" : "";
+        const char *const shadow = shadows ? " under the sun's shadow" : (small ? " at a tenth of the size" : "");
         printf("face normal, the %s ground%s at the band's threshold: green spread %d with the blend (normal detail "
                "%d), %d with the face's normal\n", scene.name, shadow, blend_spread, tiles ? 0 : 1, face_spread);
         if (!shadows) {
             char name[64];
-            (void)snprintf(name, sizeof(name), "face-%s-blend", names[which & 1]);
+            const char *const size = small ? "-small" : "";
+            (void)snprintf(name, sizeof(name), "face-%s%s-blend", names[which & 1], size);
             dump(name, blend);
-            (void)snprintf(name, sizeof(name), "face-%s-face", names[which & 1]);
+            (void)snprintf(name, sizeof(name), "face-%s%s-face", names[which & 1], size);
             dump(name, face);
         }
         assert(blend_spread >= 40 && face_spread <= 4);

@@ -3508,12 +3508,18 @@ void apply_cover(
         );
     }
     float cover_roughness = color_roughness.w;
+#if BTBH_CEL
+    float cover_wet = 0.0f;
+#endif
     if (pattern == btbh_cover_pattern_mud && facing.z > 0.0f)
     {
         // Puddles where the noise is low (their share where it is finer than a pixel), glossier when the streets are
         // wet. Without noise (edge_noise_degrees 0) there are none.
         const float puddle = btbh_cover_puddle(noise, spread);
         cover_roughness = lerp(cover_roughness, 0.12f, puddle * (0.5f + 0.5f * saturate(surface_wetness.x)));
+#if BTBH_CEL
+        cover_wet = puddle * (0.5f + 0.5f * saturate(surface_wetness.x));
+#endif
     }
     albedo.rgb = lerp(albedo.rgb, color_roughness.rgb * (1.0f + btbh_cover_grain(pattern) * noise), c);
     if (see_through)
@@ -3522,6 +3528,12 @@ void apply_cover(
     }
     normal = stable_normalize(lerp(normal, cover_normal, c), normal);
     roughness = lerp(roughness, cover_roughness, c);
+#if BTBH_CEL
+    // RFC 0036's decision 24: the wet share follows the roughness: the street's wetness goes under the cover as its
+    // roughness does, and MUD's puddles are wet (the share of the cover's roughness they took). The two shares add up
+    // to the wet roughnesses' lerp weight in the blend.
+    btbh_cel_wet = lerp(btbh_cel_wet, cover_wet, c);
+#endif
     metalness = lerp(metalness, 0.0f, c);
     occlusion = lerp(occlusion, 1.0f, c);
     btbh_cover_glass_keep = 1.0f - c;
@@ -3691,10 +3703,13 @@ void btbh_cel_light(
     if ((flags & btbh_cel_specular) != 0u)
     {
         // The GGX distribution over its peak: (a^2 / ((N.H)^2 (a^2 - 1) + 1))^2, 1 at the centre; its peak, 1 / a^2
-        // (over pi), over the knee's.
+        // (over pi), over the knee's: exactly 1 up to the knee (a compare, not the divide, which may be approximate
+        // under fast math or Vulkan's 2.5 ulp: the frame of 0.44.0 there to the bit). The ratio is taken first so the
+        // choice is a select: with the divide in it the ternary short-circuits into a branch.
         const float alpha_squared = alpha * alpha;
         const float lobe = alpha_squared / (normal_dot_half * normal_dot_half * (alpha_squared - 1.0f) + 1.0f);
-        const float peak = min(cel_options.x / alpha_squared, 1.0f);
+        const float ratio = cel_options.x / alpha_squared;
+        const float peak = alpha_squared <= cel_options.x ? 1.0f : ratio;
         specular = f0 * (cel_tint.w * peak * btbh_cel_edge(cel_shades.w, cel_bands.z, lobe * lobe) * position) *
             radiance;
         [branch]
@@ -3743,7 +3758,12 @@ FragmentOutput btbh_cel_shade(
     [branch]
     if ((unlit_enabled & btbh_cel_face_normal_bit) != 0u)
     {
-        const float3 face = stable_normalize(cross(btbh_position_dx, btbh_position_dy), shadow_normal);
+        // (The cross product's squared length goes with a pixel's width in the world to the fourth power: about 1e-10
+        // for 0.0036 units. stable_normalize's 1e-8 fell back to the interpolated normal on ground nearer than about
+        // 11 units at 1080p; only a face without an area falls back here.)
+        const float3 face_cross = cross(btbh_position_dx, btbh_position_dy);
+        const float face_length_squared = dot(face_cross, face_cross);
+        const float3 face = face_length_squared > 1e-30f ? face_cross * rsqrt(face_length_squared) : shadow_normal;
         band_normal = dot(face, shadow_normal) < 0.0f ? -face : face;
     }
     else

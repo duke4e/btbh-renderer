@@ -856,7 +856,11 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       by `min(1, (specular_roughness / roughness)^4)`, the GGX lobe's peak (`1 / a^2`, `a = roughness^2`) over the
       knee's. Up to `specular_roughness` the highlight is 0.44.0's; above it, it fades as the lobe's peak does: at 0.8
       to 0.15 of it, the snow cover's 0.85 to 0.12, 1 to 0.06. `specular_roughness` is a new field of the look, 0..1;
-      0 means 0.5, and 1 gives 0.44.0's highlight at every roughness (the scale is then 1 everywhere).
+      0 means 0.5, and 1 gives 0.44.0's highlight at every roughness (the scale is then 1 everywhere). The 1 is a
+      compare (`a^2` at most the word `specular_roughness^4`, packed squared twice as the shader squares `a`), not the
+      divide's result, which Metal's fast math or Vulkan's 2.5 ulp may leave a hair under 1: up to the knee the pixels
+      are 0.44.0's on every GPU, not only where the divide is exact. The word is clamped to 1 (without SPECULAR the
+      field isn't range-checked; a huge value packed `+inf` in the branch's first cut, `7f06c85cc`).
     - **A default, not a 0-means-off option:** the knee is on at 0.5 with the field at 0, and the starting set
       (`btbh_gpu_scene_cel_look_defaults`) writes 0.5. v2 agreed to the change, leaves SPECULAR off in its looks
       today (so none of its frames moves), and the unscaled highlight was the defect, not a style; a host that wants
@@ -869,17 +873,31 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       `lerp(hard, ggx, wet)`). A wet street keeps its sheen at any `specular_strength`, 0 included, and a wet pixel at
       strength 4 shows the hard disc inside the sheen (the cel smoke's sheen pictures). A dry pixel's share is 0 and
       its highlight unchanged; a frame without wetness skips the branch.
+    - **Under a cover** (RFC 0020) the share is the cover's, as the roughness is: `lerp(wet, puddles, c)`, `c` the
+      cover's share. The street's wetness goes under the cover with its roughness, so a snow over a wet street draws
+      the dry street's snow (the branch's first cut, `7f06c85cc`, kept the share and showed the puddles' pattern as a
+      soft GGX sheen through the snow, by up to 8 levels at strength 0 in the cel smoke). MUD's own puddles (roughness
+      0.12, half their share dry, all of it with the streets wet) are wet: their sheen stays at any strength, dry
+      weather too. The two shares add up to the wet roughnesses' weight in the blend.
     - **Cost** (the cel smoke's bench, `BTBH_SMOKE_BENCH=cel` with `BTBH_CEL_BASELINE_SHADER_DIR` at `4b235fc3c`'s
       shaders: eight screen-filling lit layers at 1920 x 1080 with the sun's soft shadow, the look drawn by this build's
       twins and by `4b235fc3c`'s in one process; 12 interleaved runs of each case under the machine's perf lock, no
       `v2-game.exe` before or after, the RTX 3070 Ti; medians per 1080p screen of lit surface, beside a control of this
       build's twins in both windows at -0.0016, -0.0040 to +0.0016). The starting set, dry, +0.0047 ms (+0.0022 to
-      +0.0083; the look itself costs +0.051): about +0.006 over the control, the knee (a divide and a min a light) and
-      the larger SPECULAR branch; the wet branch itself is free where nothing is wet (against the same twins without it
-      the dry frames read within the control's noise). Wet (`surface_wetness` 1 on GROUND, every pixel), +0.0129
-      (+0.0077 to +0.0179): about +0.014, the GGX lobe drawn beside the hard highlight. Without SPECULAR (v2's looks),
-      +0.0003 (-0.0013 to +0.0063): nothing to measure. At 960 x 600: +0.0019, +0.0040 and +0.0018 (the control
-      -0.0003).
+      +0.0083; the look itself costs +0.051): about +0.006 over the control, the knee (a divide and a compare a
+      light) and the larger SPECULAR branch; the wet branch itself is free where nothing is wet (against the same twins
+      without it the dry frames read within the control's noise). Wet (`surface_wetness` 1 on GROUND, every pixel),
+      +0.0129 (+0.0077 to +0.0179): about +0.014, the GGX lobe drawn beside the hard highlight. Without SPECULAR (v2's
+      looks), +0.0003 (-0.0013 to +0.0063): nothing to measure. At 960 x 600: +0.0019, +0.0040 and +0.0018 (the
+      control -0.0003). Those are the first cut's (`7f06c85cc`). The fix round against it (the same bench at
+      `7f06c85cc`'s shaders): dry +0.0066 (+0.0037 to +0.0095), the face bit on every layer +0.0076, wet +0.0010,
+      beside a control of -0.0014: about +0.008 more dry with SPECULAR, so about +0.012 against `4b235fc3c`. The cause
+      wasn't found. The bench's twins differ from the first cut's only in the face branch's threshold and the knee's
+      select; variants with the old `min` knee or the threshold at 0 read the same, though the dry case never takes the
+      face branch, and with the first cut's threshold (the twins `7f06c85cc`'s to the byte) the cases read with the
+      control. A run's bias is about that large (that calibration run's control read -0.0053), but each fix-round
+      run's control sat near 0: the cost looks real, perhaps the driver's code for the whole shader. Without SPECULAR,
+      as v2 draws, the fix round wasn't measured again.
 25. **A face band normal per batch (0.45.0, 2026-12-10; amends item 1's normal).** v2's second note: on its ground,
     road tiles and terrain the band edge frays where N·L sits near a threshold, because their normals wander: a normal
     map's at `normal_detail` 1, and at 0 the kit tiles' and the terrain's vertex normals, which lean to hide the tiles'
@@ -892,6 +910,12 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       side. It replaces the `normal_detail` blend wherever the band normal is read: every light's band, SHADOW_TINT's
       band position, AMBIENT's gradient and RIM. The highlight keeps the shading normal, as does everything outside
       the look.
+    - **The face's length:** the cross product's squared length goes with a pixel's width in the world to the fourth
+      power (about 1e-10 for 0.0036 units), so only a face without an area (`1e-30`) falls back to the interpolated
+      normal. The branch's first cut (`7f06c85cc`) normalised it with `stable_normalize`, whose `1e-8` fell back on
+      ground nearer than about 11 units at 1920 x 1080 and a 0.9 rad field of view (22 at 2160 lines): the tiles'
+      checker again, and a ring where it switched. The cel smoke's 160 x 160 pictures hid it; it now draws the ground
+      at a tenth of the size too (a pixel 0.0036 units wide), where that cut spreads the tiles over 65 levels.
     - **Where it applies:** where the look's shading does. Without a look, with NO_CEL, in a lean frame and on the
       batches the look leaves alone (decision 23) the bit changes nothing. It rides bit 12 of `unlit_enabled` beside
       bit 11 (decision 19), so it needs no file, twin or pipeline, and the prewarm's counts don't move. Other `flags3`
@@ -908,7 +932,8 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       the one width.
     - **Cost** (the same bench, the bit on every layer): +0.0013 ms per 1080p screen (-0.0031 to +0.0056) with the
       starting set, against +0.0047 without the bit; without SPECULAR -0.0008 (-0.0101 to +0.0027) against +0.0003. The
-      face normal costs nothing beyond the blend. A first form took the face from the sun's shadow's receiver plane
+      face normal costs nothing beyond the blend (the fix round's threshold moves the dry case with and without the bit
+      alike: decision 24's cost). A first form took the face from the sun's shadow's receiver plane
       (`shadow_face_normal`, which the shadowed files compute anyway) instead of the derivatives; it was about 0.002 ms
       per screen slower in every case (twelve interleaved runs of the two forms), so the face comes from the derivatives
       in every file.
@@ -919,7 +944,13 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
     is multiplied by `min(sun / rim_sun_energy, 1)`, `sun` the frame's `BTBHGPUSceneLighting.directional_energy` as the
     frame draws it (after the host's own scaling). It is computed on the CPU into the rim's colour words, so the
     shaders don't change for it and it costs nothing on the GPU. At a sun of 0 the frame is the one without RIM (the
-    cel smoke). v2 drops `Cel::at_sun` and sets `rim_sun_energy` to its `RIM_FULL_SUN`.
+    cel smoke).
+    - **The lightning:** `sun` is the frame's `directional_energy` with everything the host adds to it, and v2's storm
+      adds 4.5 times its flash (`visuals::lightning_light`). A rim tied by `rim_sun_energy` brightens with each stroke
+      below the full sun (0.225 of the full rim a full stroke: at night's 7 from 0.35 to 0.575 of it), where
+      `Cel::at_sun` read the mood's `sun_energy` without the flash. The choice is v2's: `rim_sun_energy` at its
+      `RIM_FULL_SUN` (20; the rims flicker with the strokes), or `at_sun` with `rim_sun_energy` 0 (0.44.0's way). The
+      renderer needs nothing new for either; a flash-free sun of its own would be a new lighting field, not taken.
 27. **The API, and 0.44.0 (0.45.0, 2026-12-10).** The look's two fields take its reserved words at 168 and 172
     (`reserved[6]` becomes `[4]`; the struct keeps 192 bytes, and 0 in both means 0.45.0's defaults: the knee at 0.5,
     the rim untied). Slot 3's cel block grows by a float4 in the twins only (`cel_options`, x the knee's
@@ -932,3 +963,7 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       rim at night), and the setter's error is loud and comes before any frame. A look with both at 0 draws on either.
     - **ignores** `flags3`: it never validated or read `ssao_reserved` (only the run key compared it), so it can't
       refuse the bit; it draws the batch with the blend, 0.44.0's look, which is safe.
+
+    The other side of that: no release said `ssao_reserved` must be 0, or checked it, so a host that leaves junk in
+    byte 255 gets INVALID_ARGUMENT (a bit the renderer doesn't know) or the face normal (bit 0) from 0.45.0. Every
+    known host zeroes the batch; the header's `flags3` and CONSUMERS say to.

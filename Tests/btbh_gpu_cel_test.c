@@ -355,6 +355,14 @@ static void check_frame_words(void) {
     look.specular_roughness = 0.8f;
     btbh_cel_pack(&look, 1.8f, &words);
     assert(fabsf(words.options[0] - 0.4096f) < 1.0e-6f);
+    /* Clamped to 1 (without SPECULAR the field is unchecked: FLT_MAX packed +inf before the fix round). */
+    look.flags &= ~(uint32_t)BTBH_GPU_SCENE_CEL_SPECULAR;
+    look.specular_roughness = FLT_MAX;
+    btbh_cel_pack(&look, 1.8f, &words);
+    assert(words.options[0] == 1.0f);
+    look.specular_roughness = 3.0f;
+    btbh_cel_pack(&look, 1.8f, &words);
+    assert(words.options[0] == 1.0f);
 
     /* The rim with the sun (decision 26): rim_sun_energy 0 whatever the sun; else the strength times
        min(1, sun / rim_sun_energy), exactly the same words from that sun up. */
@@ -493,6 +501,14 @@ static void check_arithmetic(void) {
     btbh_cel_pack(&look, 1.8f, &words);
     for (int step = 0; step <= 100; ++step) {
         assert(btbh_cel_specular_scale(&words, (float)step / 100.0f) == 1.0f);
+    }
+    /* Exactly 1 at a knee's own roughness (the word squared twice, as alpha is) and under it; below 1 just past it. */
+    for (int step = 2; step <= 100; ++step) {
+        look.specular_roughness = (float)step / 100.0f;
+        btbh_cel_pack(&look, 1.8f, &words);
+        assert(btbh_cel_specular_scale(&words, look.specular_roughness) == 1.0f);
+        assert(btbh_cel_specular_scale(&words, look.specular_roughness * 0.99f) == 1.0f);
+        assert(btbh_cel_specular_scale(&words, look.specular_roughness * 1.01f) < 1.0f);
     }
 
     /* The AO steps. */
