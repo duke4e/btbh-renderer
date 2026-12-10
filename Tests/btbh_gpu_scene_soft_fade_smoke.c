@@ -1,5 +1,5 @@
 /* 0.27.1: the soft fade on the fast unlit shader (BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE), rendered and read back (hidden
- * windows, a debug device).
+ * windows, a debug device); since 0.45.0 (RFC 0037) on the scene files' _soft twins too.
  *
  * A card (a quad billboard facing the camera) stands through a floor, seen from above. Each blend and the fog keep a
  * fragment's light linear in its fade, so per pixel the fade shows as f_got = (L_flagged - L_floor) / (L_card - L_floor)
@@ -14,8 +14,18 @@
  * - The lit particle's curve: a LIT_PARTICLE card with the same fade gives the same share within 0.03 over the fading
  *   pixels, on a flat world and on one bent by world_curvature (where SOFT_PARTICLE's, from the flat position, drifts).
  * - Where the bit does nothing, to the byte as without it: x 0; a lit batch, a SOFT_PARTICLE one and an opaque one with
- *   the bit; non-additive radiance cascades, and KEEP_CASCADES_LOOK under additive ones with KEEP_HBAO (the scene shader
- *   draws the card). Under additive cascades with KEEP_HBAO (the fast unlit shader) it fades.
+ *   the bit. Under additive cascades with KEEP_HBAO (the fast unlit shader) it fades.
+ * - RFC 0037 (0.45.0), the scene files' six _soft twins: a REFRACT card (a refraction that bends nothing, tinted; its
+ *   fade in surface_parameters1.w) without the cascades and under non-additive ones, with no shadow, the sun's and the
+ *   sun's with an omni; a KEEP_CASCADES_LOOK card under additive cascades with KEEP_HBAO (each blend, each shadow) and
+ *   a card under non-additive cascades: each within 0.04 of the CPU's share, whole and off-card pixels to the byte as
+ *   unflagged. In a frame with the cel look's shading (the _cel twins) the same pictures as without it, an unflagged
+ *   card of the same kind drawn beside each. Prewarmed after the unflagged scene's frame, the flagged one's make
+ *   nothing; with the bit and a distance of 0 or -2 neither takes a twin (a fresh window's flagged frame makes nothing
+ *   after the unflagged one's, the same bytes). Without the twins' files the flagged REFRACT card fails the render and
+ *   the prewarm naming its file; the KEEP_CASCADES_LOOK card draws as unflagged, to the byte, making nothing more,
+ *   counted in the report's soft_fade_fallback_count (its prewarm too); with one twin missing, the frames whose twin is
+ *   there still fade (the distance pass counted per file).
  * - Fog (the composite's, at the floor's depth): the fade as without it. IN_VOLUMES with analytic volumes set (window
  *   frames): the fade before the media. BEFORE_VOLUMES: the fade in that pass.
  * - Two views (present_views), each with its own camera: each half's card fades by its own view's distances.
@@ -29,13 +39,15 @@
  *   the plain file alone missing, a fresh runtime's first flagged render makes nothing more either. The copied folder
  *   is the run's own (its runs mode and a tick in its name) and is removed, with an earlier crashed run's of the mode.
  * - Runs: two flagged cards in one batch run (each fading on its own) and an unflagged one of the same material after
- *   them; started with BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_soft_fade_smoke_runs_verify) every continued
- *   draw is checked.
+ *   them, as fast unlit cards and as KEEP_CASCADES_LOOK cards under KEEP_HBAO (a _soft twin's run); started with
+ *   BTBH_GPU_SCENE_RUNS=verify (CTest's btbh_gpu_scene_soft_fade_smoke_runs_verify) every continued draw is checked.
  * - 0.39.0's depth debug switches (BTBH_GPU_DEBUG_DEPTH_SPLIT, BTBH_GPU_DEBUG_DEPTH_NO_CYCLE, set and unset by the
  *   smoke): v2's x-ray icon (a see-through card at LESS_EQUAL, then its instances again at GREATER) and a set of every
  *   direction, into a target, in window frames, in two views and under FSR 3. With each switch, both and neither, the
  *   same bytes; the splits the window counts are the expected ones (1 for the icon, 2 for the set, 0 without SPLIT).
  * - BTBH_SOFT_FADE_DUMP=<dir> writes the pictures.
+ * - BTBH_SMOKE_BENCH=soft (the bench alone; =1 after the checks): what the twins cost a flagged batch at 1920x1080,
+ *   eight screen-filling fading layers, KEEP_CASCADES_LOOK under KEEP_HBAO and REFRACT, unflagged against flagged.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -63,7 +75,7 @@
 #define TEXELS (SIZE * SIZE)
 #define VIEWS_WIDTH 256u
 #define FLOATS 24u
-#define MAX_BATCHES 8u
+#define MAX_BATCHES 12u
 #define MAX_INSTANCES 8u
 #define FADE 0.5f
 #define FRAMES 8u
@@ -80,6 +92,10 @@
 
 #if !defined(BTBH_GPU_SCENE_HAS_SOFT_FADE)
 #error "BTBH_GPU_SCENE_HAS_SOFT_FADE is defined with BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE (0.27.1)"
+#endif
+_Static_assert(sizeof(((BTBHGPUSceneReport *)0)->soft_fade_fallback_count) == 1u, "the report's fallback count");
+#if !defined(BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE)
+#error "BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE is defined with the scene files' _soft twins (RFC 0037, 0.45.0)"
 #endif
 
 static const char *const shader_names[11] = {
@@ -525,6 +541,9 @@ typedef struct Setup {
     bool fog;
     float curvature;     /* post->world_curvature x, round the origin */
     uint32_t cascades;   /* 0 none, 1 additive with KEEP_HBAO, 2 not additive */
+    bool keep_look;      /* the card's KEEP_CASCADES_LOOK (RFC 0037: under KEEP_HBAO the scene shader draws it) */
+    bool refract;        /* the card a REFRACT surface (RFC 0037), its fade in surface_parameters1.w */
+    uint32_t shadows;    /* 0 none, 1 the sun's (the _2d_shadows files), 2 the sun's and an omni (the plain files) */
     bool in_volumes;
     bool before_volumes;
     uint8_t upscale;     /* BTBH_GPU_SCENE_UPSCALE_* */
@@ -630,6 +649,19 @@ static BTBHGPUSceneGeometryBatch card_batch(const SmokeWindow *smoke, const Setu
         batch.surface_parameters0[0] = card == CARD_LIT_FADE ? setup->fade : 0.0f;
         return batch;
     }
+    if (setup->refract) {
+        /* RFC 0037: a refraction that bends nothing (strength 0, no normal push, no lines, no dispersion), tinted by
+           its colour: the scene behind it times card_level, straight alpha 1. Its fade in surface_parameters1.w with
+           the bit (0 without it, as before). */
+        batch.surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT;
+        batch.transparency_enabled = 1u;
+        batch.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
+        if (card == CARD_FLAGGED) {
+            batch.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE;
+            batch.surface_parameters1[3] = setup->fade;
+        }
+        return batch;
+    }
     batch.unlit_enabled = 1u;
     batch.transparency_enabled = setup->transparency;
     batch.blend_mode = setup->blend;
@@ -647,6 +679,9 @@ static BTBHGPUSceneGeometryBatch card_batch(const SmokeWindow *smoke, const Setu
     }
     if (setup->before_volumes) {
         batch.flags2 = (uint8_t)(batch.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES);
+    }
+    if (setup->keep_look) {
+        batch.flags2 = (uint8_t)(batch.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
     }
     if (setup->alpha > 0.0f) {
         batch.albedo_alpha = level_byte(setup->alpha);
@@ -667,6 +702,70 @@ static BTBHGPUSceneGeometryBatch card_batch(const SmokeWindow *smoke, const Setu
         batch.animation_time = 1.0f;
     }
     return batch;
+}
+
+/* RFC 0037: the sun's shadow (its map from above, orthographic, over the scene; no sun light: the floor and the card
+   are unlit) and with `omni` an omni shadow above the card too (the spot's, its six faces): the frame then draws the
+   files with those shadows (_2d_shadows, or the plain ones), which change no pixel of this scene. */
+static void scene_shadows(BTBHGPUSceneLighting *lighting, bool omni) {
+    const float sun[3] = { 4.0f, 9.0f, 3.0f };
+    float forward[3] = { -sun[0], -sun[1], -sun[2] };
+    normalize3(forward);
+    const float world_up[3] = { 0.0f, 1.0f, 0.0f };
+    float side[3];
+    cross3(forward, world_up, side);
+    normalize3(side);
+    float up[3];
+    cross3(side, forward, up);
+    const float view[16] = {
+        side[0], up[0], -forward[0], 0.0f,
+        side[1], up[1], -forward[1], 0.0f,
+        side[2], up[2], -forward[2], 0.0f,
+        -dot3(sun, side), -dot3(sun, up), dot3(sun, forward), 1.0f,
+    };
+    const float rcp = 1.0f / 9.0f;
+    const float range = 1.0f / (1.0f - 30.0f);
+    const float orthographic[16] = {
+        rcp, 0.0f, 0.0f, 0.0f,
+        0.0f, rcp, 0.0f, 0.0f,
+        0.0f, 0.0f, range, 0.0f,
+        0.0f, 0.0f, range, 1.0f,
+    };
+    multiply(orthographic, view, lighting->directional_shadow_view_projection);
+    lighting->directional_x = forward[0];
+    lighting->directional_y = forward[1];
+    lighting->directional_z = forward[2];
+    lighting->directional_shadow_enabled = 1u;
+    lighting->directional_shadow_softness = 1.0f;
+    lighting->directional_shadow_filter = BTBH_GPU_SCENE_SHADOW_FILTER_SOFT;
+    if (!omni) {
+        return;
+    }
+    const float eye[3] = { 0.0f, 2.6f, 0.5f };
+    lighting->spot_position_x = eye[0];
+    lighting->spot_position_y = eye[1];
+    lighting->spot_position_z = eye[2];
+    lighting->spot_range = 7.0f;
+    lighting->spot_direction_y = -1.0f;
+    lighting->spot_inner_cutoff = 0.2f;
+    lighting->spot_outer_cutoff = -1.0f;
+    lighting->spot_shadow_enabled = 1u;
+    lighting->spot_shadow_is_omni = 1u;
+    lighting->spot_shadow_near = 0.1f;
+    lighting->spot_shadow_softness = 1.0f;
+    static const float faces[6][3] = {
+        { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 },
+    };
+    for (uint32_t face = 0u; face < 6u; ++face) {
+        float target[3] = { eye[0] + faces[face][0], eye[1] + faces[face][1], eye[2] + faces[face][2] };
+        if (face == 2u || face == 3u) {
+            target[0] += 0.001f;
+            target[2] += 0.001f;
+        }
+        const SmokeCamera face_camera = look_at(eye, target, 1.5707964f, 1.0f);
+        memcpy(lighting->omni_shadow_view_projection[face], face_camera.view_projection,
+            sizeof(face_camera.view_projection));
+    }
 }
 
 /* A camera at `eye` looking at the origin; ambient light alone (white, 0.5); the post's tone map the identity; the floor
@@ -710,6 +809,9 @@ static void build_scene(const SmokeWindow *smoke, const Setup *setup, Card card,
         post->fog_maximum_opacity = 0.8f;
     }
     post->world_curvature[0] = setup->curvature;
+    if (setup->shadows != 0u) {
+        scene_shadows(&scene->lighting, setup->shadows == 2u);
+    }
     if (setup->cascades != 0u) {
         /* (The lit particle smoke's cascades: tier Low, invalidated, no hero emitter.) */
         BTBHGPUSceneRadianceCascades *rc = &post->radiance_cascades;
@@ -1088,7 +1190,7 @@ static uint32_t differing(const uint8_t *a, const uint8_t *b, uint32_t texels) {
 static void check_ignored(SmokeWindow *smoke) {
     puts("where the bit does nothing (to the byte as without it):");
     static Scene scene;
-    for (int kind = 0; kind < 7; ++kind) {
+    for (int kind = 0; kind < 5; ++kind) {
         Setup setup = setup_default();
         const char *what = "x 0";
         Card card = CARD_PLAIN;
@@ -1107,19 +1209,10 @@ static void check_ignored(SmokeWindow *smoke) {
             case 3:
                 what = "a lit see-through card";
                 break;
-            case 4:
+            default:
                 what = "an opaque unlit card";
                 setup.blend = BTBH_GPU_SCENE_BLEND_ALPHA;
                 setup.transparency = 0u;
-                break;
-            case 5:
-                what = "non-additive cascades";
-                setup.cascades = 2u;
-                break;
-            default:
-                /* (KEEP_CASCADES_LOOK under KEEP_HBAO: the cascades' scene shader draws the card.) */
-                what = "KEEP_CASCADES_LOOK under additive cascades with KEEP_HBAO";
-                setup.cascades = 1u;
                 break;
         }
         uint8_t *pictures[2];
@@ -1130,9 +1223,6 @@ static void check_ignored(SmokeWindow *smoke) {
                 batch->unlit_enabled = 0u;
             }
             batch->flags2 = (uint8_t)(flagged ? BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE : 0u);
-            if (kind == 6) {
-                batch->flags2 = (uint8_t)(batch->flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_KEEP_CASCADES_LOOK);
-            }
             char name[64];
             (void)snprintf(name, sizeof(name), "ignored-%d-%d", kind, flagged);
             pictures[flagged] = render(smoke, &scene, name);
@@ -1155,6 +1245,140 @@ static void check_ignored(SmokeWindow *smoke) {
     assert(result.whole_differ == 0u);
     checks += 1;
     free_triple(&triple);
+}
+
+/* ------------------------------------------------------------------------------------ the scene files' twins */
+
+/* RFC 0037 (0.45.0): the batches the scene shader draws with the bit fade too, from its _soft twins, with the fast
+   unlit shader's curve: a REFRACT card (its fade in surface_parameters1.w; a refraction that bends nothing, tinted, so
+   the fade shows as for straight alpha), without the cascades and under non-additive ones, with no shadow, the sun's
+   and the sun's with an omni (the six files); an unlit see-through card with KEEP_CASCADES_LOOK under additive
+   cascades with KEEP_HBAO (each blend, and under each shadow), and one under non-additive cascades. Each within 0.04 of
+   the CPU's share; every pixel the fade leaves whole the same to the byte as unflagged. */
+static void check_twins(SmokeWindow *smoke) {
+    puts("the scene files' _soft twins (RFC 0037):");
+    const SmokeCamera camera = look_at(default_eye, (const float[3]){ 0.0f, 0.0f, 0.0f }, 0.9f, 1.0f);
+    static const char *const shadow_names[3] = { "no shadow", "the sun's shadow", "the sun's and an omni shadow" };
+    for (uint32_t shadows = 0u; shadows < 3u; ++shadows) {
+        for (uint32_t cascades = 0u; cascades < 2u; ++cascades) {
+            Setup setup = setup_default();
+            setup.refract = true;
+            setup.floor_level = 0.8f;
+            setup.card_level = 0.25f;
+            setup.shadows = shadows;
+            setup.cascades = cascades == 0u ? 0u : 2u;
+            char name[64];
+            (void)snprintf(name, sizeof(name), "refract-%u-%u", shadows, cascades);
+            Triple triple = render_triple(smoke, &setup, name);
+            const FadeResult result = compare_fade(triple.floor, triple.card, triple.flagged, &camera, SIZE, SIZE, 0,
+                (int)SIZE, 0.0f, FADE, 0.03f);
+            char what[128];
+            (void)snprintf(what, sizeof(what), "REFRACT, %s%s", shadow_names[shadows],
+                cascades == 0u ? "" : ", non-additive cascades");
+            expect_fade(&result, what, 0.04f);
+            assert(result.whole_differ == 0u && result.off_differ == 0u);
+            checks += 1;
+            free_triple(&triple);
+        }
+    }
+    for (int kind = 0; kind < 8; ++kind) {
+        Setup setup = setup_default();
+        setup.cascades = 1u;
+        setup.keep_look = true;
+        const char *what = "KEEP_CASCADES_LOOK under KEEP_HBAO, premultiplied";
+        switch (kind) {
+            case 1:
+                setup.blend = BTBH_GPU_SCENE_BLEND_ADDITIVE;
+                what = "KEEP_CASCADES_LOOK under KEEP_HBAO, additive";
+                break;
+            case 2:
+                setup.blend = BTBH_GPU_SCENE_BLEND_ALPHA;
+                what = "KEEP_CASCADES_LOOK under KEEP_HBAO, straight alpha";
+                break;
+            case 3:
+                setup.blend = BTBH_GPU_SCENE_BLEND_MULTIPLIED;
+                setup.floor_level = 0.8f;
+                setup.card_level = 0.25f;
+                what = "KEEP_CASCADES_LOOK under KEEP_HBAO, multiplied";
+                break;
+            case 4:
+                setup.shadows = 1u;
+                what = "KEEP_CASCADES_LOOK under KEEP_HBAO, the sun's shadow";
+                break;
+            case 5:
+                setup.shadows = 2u;
+                what = "KEEP_CASCADES_LOOK under KEEP_HBAO, the sun's and an omni shadow";
+                break;
+            case 6:
+                setup.cascades = 2u;
+                setup.keep_look = false;
+                what = "non-additive cascades, premultiplied";
+                break;
+            case 7:
+                setup.cascades = 2u;
+                setup.keep_look = false;
+                setup.blend = BTBH_GPU_SCENE_BLEND_ADDITIVE;
+                what = "non-additive cascades, additive";
+                break;
+            default:
+                break;
+        }
+        char name[64];
+        (void)snprintf(name, sizeof(name), "twin-%d", kind);
+        Triple triple = render_triple(smoke, &setup, name);
+        const FadeResult result = compare_fade(triple.floor, triple.card, triple.flagged, &camera, SIZE, SIZE, 0,
+            (int)SIZE, 0.0f, FADE, 0.03f);
+        expect_fade(&result, what, 0.04f);
+        assert(result.whole_differ == 0u && result.off_differ == 0u);
+        checks += 1;
+        free_triple(&triple);
+    }
+}
+
+/* RFC 0037: in a frame with the cel look's shading (the _cel twins), the flagged REFRACT card and the flagged
+   KEEP_CASCADES_LOOK card draw their _soft twins (the plain files': the transparent and refraction passes take no
+   cel look) and push the fade's block in slot 3, where the _cel twins' words go: an unflagged card of the same kind
+   beside each (a _cel twin's draw in the same pass, which pushes its words there again) and the pictures the same to
+   the byte as without the look. */
+static void check_twins_cel(SmokeWindow *smoke) {
+    puts("the scene files' _soft twins in a frame with the cel look's shading:");
+    static Scene scene;
+    BTBHGPUSceneCelLook look;
+    btbh_gpu_scene_cel_look_defaults(&look);
+    look.flags = BTBH_GPU_SCENE_CEL_BANDS;
+    for (int kind = 0; kind < 2; ++kind) {
+        Setup setup = setup_default();
+        setup.cascades = kind == 0 ? 2u : 1u;
+        setup.refract = kind == 0;
+        setup.keep_look = kind == 1;
+        uint8_t *pictures[2];
+        for (int cel = 0; cel < 2; ++cel) {
+            BTBHGPUSceneReport report;
+            memset(&report, 0, sizeof(report));
+            assert(btbh_gpu_window_scene_set_cel_look(smoke->window, cel ? &look : NULL, &report) == BTBH_GPU_OK);
+            build_scene(smoke, &setup, CARD_FLAGGED, default_eye, 1.0f, -0.8f, &scene);
+            /* (An unflagged card of the same kind beside it, drawn after it, which the cascades' _cel twin draws.) */
+            Setup other = setup_default();
+            other.refract = kind == 0;
+            other.keep_look = kind == 1;
+            BTBHGPUSceneGeometryBatch plain = card_batch(smoke, &other, CARD_PLAIN);
+            plain.first_instance = add_instance(&scene, 1.2f, 0.0f, 0.0f, 0.6f);
+            scene.batches[scene.batch_count++] = plain;
+            char name[64];
+            (void)snprintf(name, sizeof(name), "twin-cel-%d-%d", kind, cel);
+            pictures[cel] = render(smoke, &scene, name);
+        }
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        assert(btbh_gpu_window_scene_set_cel_look(smoke->window, NULL, &report) == BTBH_GPU_OK);
+        const uint32_t count = differing(pictures[0], pictures[1], TEXELS);
+        printf("  %s: %u pixels differ from the frame without the look\n",
+            kind == 0 ? "REFRACT under non-additive cascades" : "KEEP_CASCADES_LOOK under KEEP_HBAO", count);
+        assert(count == 0u);
+        checks += 1;
+        free(pictures[0]);
+        free(pictures[1]);
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------- shapes */
@@ -1498,6 +1722,80 @@ static void check_prewarm(BTBHGPUDevice *device) {
     close_window(&window);
 }
 
+/* RFC 0037: a fresh target that drew the unflagged scene (REFRACT; KEEP_CASCADES_LOOK under KEEP_HBAO), prewarmed with
+   the flagged one, makes the _soft twin's pipeline there; the flagged scene's renders then make nothing. */
+static void expect_nothing_made(const BTBHGPUCreationStats *before, const char *what);
+
+static void check_twins_prewarm(BTBHGPUDevice *device) {
+    puts("prewarm, the scene files' _soft twins:");
+    static Scene scenes[2];
+    for (int kind = 0; kind < 2; ++kind) {
+        SmokeWindow fresh = open_window(device, SIZE, SIZE);
+        Setup setup = setup_default();
+        setup.refract = kind == 0;
+        setup.keep_look = kind == 1;
+        setup.cascades = kind == 0 ? 0u : 1u;
+        build_scene(&fresh, &setup, CARD_PLAIN, default_eye, 1.0f, 0.0f, &scenes[0]);
+        build_scene(&fresh, &setup, CARD_FLAGGED, default_eye, 1.0f, 0.0f, &scenes[1]);
+        free(render(&fresh, &scenes[0], "twin-prewarm-plain"));
+        const BTBHGPUCreationStats before = creation_stats();
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        const BTBHGPUResult result = btbh_gpu_window_scene_prewarm_render_to_target(fresh.window, fresh.target,
+            shaders.paths[0], shaders.paths[1], shaders.paths[2], shaders.paths[3],
+            shaders.paths[4], shaders.paths[5], shaders.paths[6], shaders.paths[7],
+            shaders.paths[8], shaders.paths[9], shaders.paths[10],
+            SMOKE_SHADER_FORMAT, SIZE, SIZE, &scenes[1].lighting, &scenes[1].post, scenes[1].batches,
+            scenes[1].batch_count, &report);
+        if (result != BTBH_GPU_OK) {
+            fprintf(stderr, "twin prewarm %d: %s\n", kind, report.message);
+        }
+        assert(result == BTBH_GPU_OK);
+        const BTBHGPUCreationStats prewarmed = creation_stats();
+        free(render(&fresh, &scenes[1], "twin-prewarm-flagged"));
+        free(render(&fresh, &scenes[1], "twin-prewarm-flagged"));
+        const BTBHGPUCreationStats rendered = creation_stats();
+        printf("  %s: the prewarm made %llu pipelines and %llu shaders; the flagged renders then %llu and %llu\n",
+            kind == 0 ? "REFRACT" : "KEEP_CASCADES_LOOK under KEEP_HBAO",
+            (unsigned long long)(prewarmed.graphics_pipelines - before.graphics_pipelines),
+            (unsigned long long)(prewarmed.shaders - before.shaders),
+            (unsigned long long)(rendered.graphics_pipelines - prewarmed.graphics_pipelines),
+            (unsigned long long)(rendered.shaders - prewarmed.shaders));
+        assert(prewarmed.graphics_pipelines > before.graphics_pipelines);
+        assert(rendered.graphics_pipelines == prewarmed.graphics_pipelines && rendered.shaders == prewarmed.shaders);
+        checks += 1;
+        close_window(&fresh);
+    }
+    /* With the bit and a fade distance of 0 or less a REFRACT card and a KEEP_CASCADES_LOOK card take no twin: in a
+       fresh window, after the unflagged card's frame, the flagged card's makes nothing and draws the same bytes. */
+    for (int kind = 0; kind < 2; ++kind) {
+        for (int negative = 0; negative < 2; ++negative) {
+            SmokeWindow fresh = open_window(device, SIZE, SIZE);
+            Setup setup = setup_default();
+            setup.refract = kind == 0;
+            setup.keep_look = kind == 1;
+            setup.cascades = kind == 0 ? 0u : 1u;
+            setup.fade = negative != 0 ? -2.0f : 0.0f;
+            build_scene(&fresh, &setup, CARD_PLAIN, default_eye, 1.0f, 0.0f, &scenes[0]);
+            build_scene(&fresh, &setup, CARD_FLAGGED, default_eye, 1.0f, 0.0f, &scenes[1]);
+            uint8_t *plain = render(&fresh, &scenes[0], "twin-zero-plain");
+            const BTBHGPUCreationStats before = creation_stats();
+            uint8_t *flagged = render(&fresh, &scenes[1], "twin-zero-flagged");
+            char what[128];
+            (void)snprintf(what, sizeof(what), "%s with the bit and distance %s, after the unflagged frame",
+                kind == 0 ? "REFRACT" : "KEEP_CASCADES_LOOK under KEEP_HBAO", negative != 0 ? "-2" : "0");
+            expect_nothing_made(&before, what);
+            const uint32_t count = differing(plain, flagged, TEXELS);
+            printf("    and %u pixels differ\n", count);
+            assert(count == 0u);
+            checks += 1;
+            free(plain);
+            free(flagged);
+            close_window(&fresh);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------------------------------------- missing files */
 
 typedef struct ShaderCopy {
@@ -1507,12 +1805,14 @@ typedef struct ShaderCopy {
     uint32_t failed;  /* files not copied (a path too long, a failed copy): the check fails on any */
 } ShaderCopy;
 
-/* Copies every file of the shader folder but the soft fade's two (no cap on their count; a name that doesn't fit the
-   path, or a copy that fails, is counted and named). */
+/* Copies every file of the shader folder but the soft fade's: the fast unlit shader's two and (RFC 0037) the scene
+   files' six _soft twins, production_model*_soft.frag (no cap on their count; a name that doesn't fit the path, or a
+   copy that fails, is counted and named). */
 static SDL_EnumerationResult SDLCALL copy_shader_file(void *userdata, const char *dirname, const char *fname) {
     ShaderCopy *copy = (ShaderCopy *)userdata;
     (void)dirname;
-    if (strncmp(fname, "production_model_unlit_soft", 27) == 0) {
+    if (strncmp(fname, "production_model_unlit_soft", 27) == 0 ||
+        (strncmp(fname, "production_model", 16) == 0 && strstr(fname, "_soft.frag") != NULL)) {
         return SDL_ENUM_CONTINUE;
     }
     char from[2300];
@@ -1661,6 +1961,74 @@ static void check_missing(BTBHGPUDevice *device) {
     for (int which = 0; which < 3; ++which) {
         free(pictures[which]);
     }
+    /* RFC 0037 (the review's R1): without the scene files' _soft twins a flagged REFRACT card (no renderer before
+       0.45.0 draws one, so only a packaging error gets here) fails the render and the prewarm, naming the file. */
+    {
+        Setup setup = setup_default();
+        setup.refract = true;
+        build_scene(&smoke, &setup, CARD_FLAGGED, default_eye, 1.0f, 0.0f, &scene);
+        BTBHGPUSceneReport report;
+        const BTBHGPUResult result = render_with(&smoke, &old, &scene, &report);
+        printf("  the flagged REFRACT card's render: %d, \"%s\"\n", (int)result, report.message);
+        assert(result == BTBH_GPU_INVALID_ARGUMENT);
+        assert(strstr(report.message, "production_model_unshadowed_soft.frag") != NULL);
+        assert(strstr(report.message, "build the shaders from 0.45.0") != NULL);
+        memset(&report, 0, sizeof(report));
+        const BTBHGPUResult prewarmed = btbh_gpu_window_scene_prewarm_render_to_target(smoke.window, smoke.target,
+            old.paths[0], old.paths[1], old.paths[2], old.paths[3], old.paths[4], old.paths[5], old.paths[6],
+            old.paths[7], old.paths[8], old.paths[9], old.paths[10], SMOKE_SHADER_FORMAT, SIZE, SIZE,
+            &scene.lighting, &scene.post, scene.batches, scene.batch_count, &report);
+        printf("  its prewarm: %d, \"%s\"\n", (int)prewarmed, report.message);
+        assert(prewarmed == BTBH_GPU_INVALID_ARGUMENT);
+        assert(strstr(report.message, "production_model_unshadowed_soft.frag") != NULL);
+        checks += 1;
+    }
+    /* A flagged KEEP_CASCADES_LOOK card under KEEP_HBAO (v2 set the bit before the twins) draws as unflagged, to the
+       byte, making nothing the unflagged card's frame didn't (no twin, no distance pass), SDL's error left as the host
+       set it, and the report's soft_fade_fallback_count counts it (1; 0 for the unflagged frame); a prewarm of the
+       flagged scene after them makes nothing and counts it too. */
+    {
+        Setup setup = setup_default();
+        setup.keep_look = true;
+        setup.cascades = 1u;
+        for (int which = 0; which < 2; ++which) {
+            build_scene(&smoke, &setup, which == 0 ? CARD_PLAIN : CARD_FLAGGED, default_eye, 1.0f, 0.0f, &scene);
+            if (which == 1) {
+                before = creation_stats();
+                SDL_SetError("the host's own error");
+            }
+            BTBHGPUSceneReport report;
+            const BTBHGPUResult result = render_with(&smoke, &old, &scene, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "missing twin (%d): %s\n", which, report.message);
+            }
+            assert(result == BTBH_GPU_OK);
+            assert(report.soft_fade_fallback_count == (which == 1 ? 1u : 0u));
+            if (which == 1) {
+                assert(strcmp(SDL_GetError(), "the host's own error") == 0);
+            }
+            pictures[which] = read_texture(smoke.window, smoke.target);
+        }
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        const BTBHGPUResult prewarmed = btbh_gpu_window_scene_prewarm_render_to_target(smoke.window, smoke.target,
+            old.paths[0], old.paths[1], old.paths[2], old.paths[3], old.paths[4], old.paths[5], old.paths[6],
+            old.paths[7], old.paths[8], old.paths[9], old.paths[10], SMOKE_SHADER_FORMAT, SIZE, SIZE,
+            &scene.lighting, &scene.post, scene.batches, scene.batch_count, &report);
+        if (prewarmed != BTBH_GPU_OK) {
+            fprintf(stderr, "missing twin, prewarm: %s\n", report.message);
+        }
+        assert(prewarmed == BTBH_GPU_OK && report.soft_fade_fallback_count == 1u);
+        expect_nothing_made(&before,
+            "into a target, the flagged KEEP_CASCADES_LOOK card's frame and prewarm after the unflagged one's");
+        const uint32_t twin_count = differing(pictures[0], pictures[1], TEXELS);
+        printf("  the flagged KEEP_CASCADES_LOOK card under KEEP_HBAO drew as unflagged: %u pixels differ (counted in "
+            "the frame's and the prewarm's reports)\n", twin_count);
+        assert(twin_count == 0u);
+        checks += 1;
+        free(pictures[0]);
+        free(pictures[1]);
+    }
     /* The window's frames with analytic volumes and IN_VOLUMES: the unflagged card's two frames, then the flagged card's
        two, which make nothing more and draw the same. */
     BTBHGPUSceneVolumes volumes;
@@ -1747,6 +2115,69 @@ static void check_missing(BTBHGPUDevice *device) {
     free(pictures[0]);
     free(pictures[1]);
     close_window(&half);
+    /* RFC 0037 (the review's R3): one twin missing (every file back but production_model_rc_unshadowed_soft): in a
+       fresh window a flagged KEEP_CASCADES_LOOK card under KEEP_HBAO in an unshadowed frame draws as unflagged
+       (counted), and then, in frames with the sun's shadow, whose twin is there, it fades: the distance pass counts the
+       frame's own twin, not whether any is missing. */
+    {
+        static const char *const back[6] = {
+            "production_model_unlit_soft", "production_model_soft", "production_model_2d_shadows_soft",
+            "production_model_unshadowed_soft", "production_model_rc_soft", "production_model_rc_2d_shadows_soft"
+        };
+        for (int index = 0; index < 6; ++index) {
+            char from[2300];
+            char to[2300];
+            (void)snprintf(from, sizeof(from), "%s/%s.frag%s", copy.from, back[index], SMOKE_SHADER_EXTENSION);
+            (void)snprintf(to, sizeof(to), "%s/%s.frag%s", copy.to, back[index], SMOKE_SHADER_EXTENSION);
+            assert(SDL_CopyFile(from, to));
+        }
+    }
+    SmokeWindow part = open_window(device, SIZE, SIZE);
+    {
+        Setup setup = setup_default();
+        setup.keep_look = true;
+        setup.cascades = 1u;
+        for (int which = 0; which < 2; ++which) {
+            build_scene(&part, &setup, which == 0 ? CARD_PLAIN : CARD_FLAGGED, default_eye, 1.0f, 0.0f, &scene);
+            BTBHGPUSceneReport report;
+            const BTBHGPUResult result = render_with(&part, &old, &scene, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "one twin missing (%d): %s\n", which, report.message);
+            }
+            assert(result == BTBH_GPU_OK && report.soft_fade_fallback_count == (which == 1 ? 1u : 0u));
+            pictures[which] = read_texture(part.window, part.target);
+        }
+        const uint32_t part_count = differing(pictures[0], pictures[1], TEXELS);
+        printf("  production_model_rc_unshadowed_soft alone missing, the unshadowed flagged card drew as unflagged: "
+            "%u pixels differ\n", part_count);
+        assert(part_count == 0u);
+        checks += 1;
+        free(pictures[0]);
+        free(pictures[1]);
+        setup.shadows = 1u;
+        Triple triple;
+        memset(&triple, 0, sizeof(triple));
+        uint8_t **slots[3] = { &triple.floor, &triple.card, &triple.flagged };
+        for (int which = 0; which < 3; ++which) {
+            build_scene(&part, &setup, which == 0 ? CARD_NONE : (which == 1 ? CARD_PLAIN : CARD_FLAGGED), default_eye,
+                1.0f, 0.0f, &scene);
+            BTBHGPUSceneReport report;
+            const BTBHGPUResult result = render_with(&part, &old, &scene, &report);
+            if (result != BTBH_GPU_OK) {
+                fprintf(stderr, "one twin missing, the sun's shadow (%d): %s\n", which, report.message);
+            }
+            assert(result == BTBH_GPU_OK && report.soft_fade_fallback_count == 0u);
+            *slots[which] = read_texture(part.window, part.target);
+        }
+        const SmokeCamera camera = look_at(default_eye, (const float[3]){ 0.0f, 0.0f, 0.0f }, 0.9f, 1.0f);
+        const FadeResult result = compare_fade(triple.floor, triple.card, triple.flagged, &camera, SIZE, SIZE, 0,
+            (int)SIZE, 0.0f, FADE, 0.03f);
+        expect_fade(&result, "production_model_rc_unshadowed_soft alone missing, the sun's shadow: it fades", 0.04f);
+        assert(result.whole_differ == 0u && result.off_differ == 0u);
+        checks += 1;
+        free_triple(&triple);
+    }
+    close_window(&part);
     /* (The copies go, and their folder: whatever is in it. Not a check: what stays is named, and the next run of this
        mode removes it.) */
     uint32_t removed = 0u;
@@ -1760,24 +2191,36 @@ static void check_missing(BTBHGPUDevice *device) {
 /* ------------------------------------------------------------------------------------------------- runs */
 
 /* Three cards in a row: two flagged ones of one material (a run), then an unflagged one of the same material; and the
-   same scene with every card in its own place against the unflagged scene: the flagged cards fade, the third doesn't. */
+   same scene with every card in its own place against the unflagged scene: the flagged cards fade, the third doesn't.
+   As fast unlit cards, and (RFC 0037) as KEEP_CASCADES_LOOK cards under KEEP_HBAO, whose run is a _soft twin's (the
+   continued draw pushes no block of its own). */
+static void check_runs_of(SmokeWindow *smoke, bool keep_look);
+
 static void check_runs(SmokeWindow *smoke) {
     puts("runs:");
+    check_runs_of(smoke, false);
+    check_runs_of(smoke, true);
+}
+
+static void check_runs_of(SmokeWindow *smoke, bool keep_look) {
     static Scene scene;
     Setup setup = setup_default();
+    setup.keep_look = keep_look;
+    setup.cascades = keep_look ? 1u : 0u;
     uint8_t *pictures[2];
     for (int flagged = 0; flagged < 2; ++flagged) {
         build_scene(smoke, &setup, CARD_PLAIN, default_eye, 1.0f, -2.0f, &scene);
         BTBHGPUSceneGeometryBatch card = scene.batches[1];
-        card.flags2 = (uint8_t)(flagged ? BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE : 0u);
+        const uint8_t unflagged = (uint8_t)(card.flags2 & ~BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE);
+        card.flags2 = (uint8_t)(unflagged | (flagged ? BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE : 0u));
         scene.batches[1] = card;
         card.first_instance = add_instance(&scene, 0.0f, 0.0f, 0.0f, 1.0f);
         scene.batches[scene.batch_count++] = card;
-        card.flags2 = 0u;
+        card.flags2 = unflagged;
         card.first_instance = add_instance(&scene, 2.0f, 0.0f, 0.0f, 1.0f);
         scene.batches[scene.batch_count++] = card;
         char name[32];
-        (void)snprintf(name, sizeof(name), "runs-%d", flagged);
+        (void)snprintf(name, sizeof(name), "runs-%d-%d", keep_look ? 1 : 0, flagged);
         pictures[flagged] = render(smoke, &scene, name);
     }
     /* Each flagged card on its own (at x -2, which starts the run, and at x 0, which continues it) faded in its band and
@@ -1807,8 +2250,10 @@ static void check_runs(SmokeWindow *smoke) {
             }
         }
     }
-    printf("  two flagged cards in a run, one unflagged after them: %u and %u pixels fade (the run's first and the card "
-        "that continues it), %u outside their bands, %u differ elsewhere\n", faded[0], faded[1], outside_band, elsewhere);
+    printf("  %s: two flagged cards in a run, one unflagged after them: %u and %u pixels fade (the run's first and the "
+        "card that continues it), %u outside their bands, %u differ elsewhere\n",
+        keep_look ? "KEEP_CASCADES_LOOK under KEEP_HBAO (a _soft twin)" : "fast unlit", faded[0], faded[1],
+        outside_band, elsewhere);
     assert(faded[0] > 40u && faded[1] > 40u && outside_band == 0u && elsewhere == 0u);
     checks += 1;
     free(pictures[0]);
@@ -2039,6 +2484,137 @@ static void check_depth_split_fsr3(BTBHGPUDevice *device) {
     }
 }
 
+/* ------------------------------------------------------------------------------------------------ the bench */
+
+/* RFC 0037: what the scene files' _soft twins cost a flagged batch, at 1920 x 1080 into a target: eight screen-filling
+   layers seen from above a floor (LESS_EQUAL, so each shades every pixel), each fading over 8 units (every pixel in its
+   band: the fade's whole arithmetic and its branch), unflagged against flagged, in interleaved turns of 20 frames:
+   KEEP_CASCADES_LOOK cards (unlit, premultiplied) under additive cascades with KEEP_HBAO (tier Low, not invalidated:
+   the flagged frame runs the distance pass too), and REFRACT layers (a bend of 6 with its flow, dispersion and lines;
+   the distance pass runs for both). The difference over eight is the cost per screen of flagged surface. */
+#define BENCH_ROUNDS 10
+#define BENCH_WARM_FRAMES 3
+#define BENCH_FRAMES 20
+#define BENCH_LAYERS 8u
+#define BENCH_WIDTH 1920u
+#define BENCH_HEIGHT 1080u
+
+typedef struct BenchConfig {
+    const char *name;
+    bool refract;
+    bool flagged;
+    double times[BENCH_ROUNDS];
+    uint32_t sample_count;
+} BenchConfig;
+
+static int compare_doubles(const void *left, const void *right) {
+    const double a = *(const double *)left;
+    const double b = *(const double *)right;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+static void bench_turn(SmokeWindow *smoke, BenchConfig *config, BTBHGPUTexture *target) {
+    static Scene scene;
+    Setup setup = setup_default();
+    setup.refract = config->refract;
+    setup.keep_look = !config->refract;
+    setup.cascades = config->refract ? 0u : 1u;
+    setup.fade = 8.0f;
+    const float eye[3] = { 0.0f, 6.0f, 3.0f };
+    build_scene(smoke, &setup, CARD_NONE, eye, (float)BENCH_WIDTH / (float)BENCH_HEIGHT, 0.0f, &scene);
+    scene.post.radiance_cascades.invalidate = 0u;
+    /* (The floor spans the view; the layers stand 2 units in front of the camera, 2 units half wide: past the screen's
+       edges.) */
+    scene.instances[scene.batches[0].first_instance][0] = 40.0f;
+    scene.instances[scene.batches[0].first_instance][10] = 40.0f;
+    float forward[3] = { -eye[0], -eye[1], -eye[2] };
+    normalize3(forward);
+    const uint32_t layer_instance = add_instance(&scene, eye[0] + 2.0f * forward[0], eye[1] + 2.0f * forward[1],
+        eye[2] + 2.0f * forward[2], 2.0f);
+    for (uint32_t layer = 0u; layer < BENCH_LAYERS; ++layer) {
+        BTBHGPUSceneGeometryBatch batch = card_batch(smoke, &setup, config->flagged ? CARD_FLAGGED : CARD_PLAIN);
+        batch.first_instance = layer_instance;
+        if (config->refract) {
+            batch.surface_parameters0[0] = 6.0f;
+            batch.surface_parameters0[1] = 0.3f;
+            batch.surface_parameters0[2] = 1.0f;
+            batch.surface_parameters0[3] = 1.0f;
+            batch.surface_parameters1[1] = 0.5f;
+            batch.surface_time = 1.5f;
+        } else {
+            batch.albedo_alpha = level_byte(0.25f);
+        }
+        scene.batches[scene.batch_count++] = batch;
+    }
+    SDL_GPUDevice *device = smoke->window->device->gpu;
+    uint64_t started = 0u;
+    for (int frame = 0; frame < BENCH_WARM_FRAMES + BENCH_FRAMES; ++frame) {
+        if (frame == BENCH_WARM_FRAMES) {
+            (void)SDL_WaitForGPUIdle(device);
+            started = SDL_GetTicksNS();
+        }
+        BTBHGPUSceneReport report;
+        memset(&report, 0, sizeof(report));
+        const BTBHGPUResult rendered = btbh_gpu_window_scene_render_to_target(
+            smoke->window, target,
+            shaders.paths[0], shaders.paths[1], shaders.paths[2], shaders.paths[3],
+            shaders.paths[4], shaders.paths[5], shaders.paths[6], shaders.paths[7],
+            shaders.paths[8], shaders.paths[9], shaders.paths[10],
+            SMOKE_SHADER_FORMAT, BENCH_WIDTH, BENCH_HEIGHT,
+            scene.camera.view_projection, scene.camera.right, scene.camera.up, scene.camera.position,
+            &scene.lighting, &scene.post, &scene.instances[0][0], scene.instance_count, scene.instance_count,
+            scene.batches, NULL, NULL, scene.batch_count, 0u, 0u, 0u, 255u, &report);
+        if (rendered != BTBH_GPU_OK) {
+            fprintf(stderr, "bench: %s\n", report.message);
+        }
+        assert(rendered == BTBH_GPU_OK);
+    }
+    (void)SDL_WaitForGPUIdle(device);
+    if (config->sample_count < BENCH_ROUNDS) {
+        config->times[config->sample_count++] = (double)(SDL_GetTicksNS() - started) / 1.0e6 / BENCH_FRAMES;
+    }
+}
+
+static void bench_soft(SmokeWindow *smoke) {
+    const char *device_name = SDL_GetStringProperty(
+        SDL_GetGPUDeviceProperties(smoke->window->device->gpu), SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
+    BTBHGPUTextureReport texture_report;
+    memset(&texture_report, 0, sizeof(texture_report));
+    BTBHGPUTexture *target = btbh_gpu_window_render_target_create(smoke->window, BENCH_WIDTH, BENCH_HEIGHT,
+        BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
+    assert(target != NULL);
+    BenchConfig configs[4];
+    memset(configs, 0, sizeof(configs));
+    configs[0] = (BenchConfig){ .name = "KEEP_CASCADES_LOOK, unflagged" };
+    configs[1] = (BenchConfig){ .name = "KEEP_CASCADES_LOOK, flagged", .flagged = true };
+    configs[2] = (BenchConfig){ .name = "REFRACT, unflagged", .refract = true };
+    configs[3] = (BenchConfig){ .name = "REFRACT, flagged", .refract = true, .flagged = true };
+    for (int round = 0; round < BENCH_ROUNDS; ++round) {
+        for (uint32_t index = 0u; index < 4u; ++index) {
+            /* (Each round in another order: the pairs' turns alternate which goes first.) */
+            const uint32_t pick = round % 2 == 0 ? index : (index ^ 1u);
+            bench_turn(smoke, &configs[pick], target);
+        }
+    }
+    printf("bench on %s, %ux%u into a target, %u screen-filling layers each fading over 8 units, %d turns of %d "
+        "frames:\n", device_name, BENCH_WIDTH, BENCH_HEIGHT, BENCH_LAYERS, BENCH_ROUNDS, BENCH_FRAMES);
+    double fastest[4];
+    double median[4];
+    for (uint32_t index = 0u; index < 4u; ++index) {
+        BenchConfig *config = &configs[index];
+        qsort(config->times, config->sample_count, sizeof(config->times[0]), compare_doubles);
+        fastest[index] = config->times[0];
+        median[index] = config->times[config->sample_count / 2u];
+        printf("  %-32s fastest %7.3f ms, median %7.3f ms a frame\n", config->name, fastest[index], median[index]);
+    }
+    printf("  per screen of flagged surface (the difference over %u), fastest (median): KEEP_CASCADES_LOOK %+.4f ms "
+        "(%+.4f; the frame %+.4f with the distance pass), REFRACT %+.4f ms (%+.4f)\n", BENCH_LAYERS,
+        (fastest[1] - fastest[0]) / BENCH_LAYERS, (median[1] - median[0]) / BENCH_LAYERS, fastest[1] - fastest[0],
+        (fastest[3] - fastest[2]) / BENCH_LAYERS, (median[3] - median[2]) / BENCH_LAYERS);
+    (void)fflush(stdout);
+    btbh_gpu_texture_destroy(target);
+}
+
 /* ------------------------------------------------------------------------------------------------ main */
 
 static bool load_shader_paths(void) {
@@ -2074,9 +2650,21 @@ int main(void) {
         return SMOKE_SKIP;
     }
     SmokeWindow smoke = open_window(device, SIZE, SIZE);
+    /* RFC 0037: BTBH_SMOKE_BENCH=soft, the bench alone (a timed run holds the machine's lock only while it measures);
+       =1, after the checks. */
+    const char *bench = SDL_getenv("BTBH_SMOKE_BENCH");
+    if (bench != NULL && strcmp(bench, "soft") == 0) {
+        bench_soft(&smoke);
+        close_window(&smoke);
+        btbh_gpu_device_destroy(device);
+        puts("btbh_gpu_scene_soft_fade_smoke: the bench alone");
+        return 0;
+    }
     check_blends(&smoke);
     check_lit_curve(&smoke);
     check_ignored(&smoke);
+    check_twins(&smoke);
+    check_twins_cel(&smoke);
     check_shapes(&smoke);
     check_fog(&smoke);
     check_runs(&smoke);
@@ -2093,7 +2681,13 @@ int main(void) {
     check_upscalers(device);
     check_depth_split_fsr3(device);
     check_prewarm(device);
+    check_twins_prewarm(device);
     check_missing(device);
+    if (bench != NULL && strcmp(bench, "1") == 0) {
+        SmokeWindow bench_window = open_window(device, SIZE, SIZE);
+        bench_soft(&bench_window);
+        close_window(&bench_window);
+    }
     btbh_gpu_device_destroy(device);
     printf("btbh_gpu_scene_soft_fade_smoke: %d checks passed\n", checks);
     return 0;

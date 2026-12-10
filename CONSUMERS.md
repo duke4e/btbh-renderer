@@ -580,6 +580,35 @@ v2's 1080p main pass a screen, and with the HBAO the stepped resolve saves about
 v1 need only a rebuild and draw 0.43.0's frames pixel for pixel; a batch flags byte with bit 7 set, which 0.43.0
 refused, is now NO_CEL.
 
+Coming in 0.45.0 (`release/0.45.0`, from `master` at v0.44.0, not released; six new shaders, the `_soft` twins; the 202
+existing ones byte for byte): v2's n202 soft fx (RFC 0037). `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` now fades a
+see-through unlit batch that the cascades' scene shader draws. That covers `KEEP_CASCADES_LOOK` under additive cascades
+with `KEEP_HBAO` (it dropped out there because the bit was the fast unlit shader's alone) and every such batch under
+cascades that aren't additive or have no `KEEP_HBAO`. It also fades a `SURFACE_REFRACT` batch, whose fade's distance is
+`surface_parameters1.w` (without the bit w must still be 0; `surface_parameters0.x` stays the strength). The fade uses
+the same curve and blends as on the fast unlit shader, and a refraction's alpha fades so the undisplaced scene shows at
+its edge. Only a distance above 0 takes a twin. `BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE` says the renderer has it;
+`BTBHGPUSceneReport.soft_fade_fallback_count` (the byte that was `upscale_reserved[0]`; the report keeps its size)
+counts the call's batches that drew as without the bit because their twin is missing. v2, no struct change: (1) add the
+six names (`production_model_soft`, `production_model_2d_shadows_soft`, `production_model_unshadowed_soft` and their
+`_rc_` forms) to its shader lists, as it did for 0.27.1's two `_soft` files: a new group in `v2-platform/src/gpu.rs`'s
+start check (beside `SOFT_FADE_SHADERS`, `WATER_FLOW_SHADERS` and `CEL_SHADERS`), `tools/build-android.sh`'s groups and
+`tools/build_shaders.py`'s metallib list. Without them a flagged REFRACT batch fails its present or prewarm naming the
+file, and a flagged keep-look card keeps its hard edge with one error in SDL's log a file (RENDER at ERROR, shown by
+default) and the report's count above 0, which v2's soft fx audit can assert is 0. (2) Prewarm a copy of each soft-fade
+template with both `SOFT_FADE` and `KEEP_CASCADES_LOOK` (its distance in `surface_parameters0.x`) under the cascades
+setups it prewarms: `cascades_look_copy` copies only batches whose `flags2` is clear (the prepass bit aside), so today
+no prewarm copy has both bits and the first fire fight under the cascades would make the twins (one pipeline and two
+shaders a kind and shadow set: a hitch). Its keep-look cards themselves need no change: they already carry the bit and
+fade as they are. (3) Set the bit and `surface_parameters1.w` on the refractions that should fade (a 0.44.0 renderer
+refuses a flagged REFRACT with w set), and prewarm a copy with both. (4) Un-mark both effects "hard". The water flow
+still refuses the bit; lean frames take no twin (a batch a twin would draw draws there as without the bit; the fast
+unlit shader's and the FX cards' fades still work there). Measured on this desktop's RTX 3070 Ti: frames without such a
+batch cost nothing (0.44.0's shaders). A flagged keep-look batch costs about +0.02 ms per 1080p screen of its surface,
+plus the scene's distance pass once a frame where nothing else runs it (eight such screens +0.14 to +0.18 ms, the pass
+included); a flagged refraction about +0.015 ms a screen (eight +0.09 to +0.14 ms), with no extra pass, since a
+refraction runs it anyway. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.44.0's frames pixel for pixel.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

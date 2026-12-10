@@ -128,8 +128,8 @@ static inline const char *btbh_gpu_water_flow_batch_problem(const BTBHGPUSceneGe
         return "the batch has the height fade's bit (flags2 HEIGHT_FADE), and the _fade files have no _flow twin";
     }
     if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE) != 0u) {
-        return "the batch has the soft fade's bit (flags2 SOFT_FADE), which only the fast unlit shader's _soft files "
-            "draw, and they have no _flow twin";
+        return "the batch has the soft fade's bit (flags2 SOFT_FADE), which only the _soft files draw (the fast "
+            "unlit shader's and the scene files' twins), and they have no _flow twin";
     }
     if ((batch->flags2 & BTBH_GPU_SCENE_BATCH_FLAGS2_IN_VOLUMES) != 0u) {
         return "the batch has flags2 IN_VOLUMES, whose look only the _volumes files draw, and they have no _flow twin";

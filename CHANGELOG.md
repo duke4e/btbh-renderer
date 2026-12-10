@@ -6,6 +6,98 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### 0.45.0: The soft fade on refraction and under the cascades (RFC 0037, v2's soft fx)
+
+On `feature/0.44.0-soft-fx` (from release/0.44.0's candidate `f85082f92`, with v0.44.0 `d0bc6a77c` merged), asked for
+by Be The Bullet Hell v2 (n202, "soft fx", which marks both effects "hard" until they land); for `release/0.45.0`.
+`BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` now fades two kinds of batch it ignored, from six new compile-time `_soft`
+twins of the scene files. The 202 existing shaders are v0.44.0's to the byte, so a frame without such a batch draws
+exactly as before. An independent review found no bug; its risks and doc errors are fixed below (RFC 0037 decisions 5,
+7 and 9-11).
+
+#### Fixed
+
+- **The fade dropped out under the cascades:** the bit was honoured only where the fast unlit shader draws a batch.
+  Under additive cascades with `KEEP_HBAO`, `KEEP_CASCADES_LOOK` sends a see-through unlit batch to the cascades' scene
+  shader (`production_model_rc*.frag`), which had no such fade: `btbh_gpu_scene_batch_soft_fade` dropped the bit and
+  the frame's count left it out (no distance pass for it). The same held for every such batch under cascades that
+  aren't additive or have no `KEEP_HBAO`. Now those batches fade, with the fast unlit shader's curve and blends.
+
+#### Added
+
+- **The soft fade on `SURFACE_REFRACT`:** with the bit, `surface_parameters1.w` is the fade's distance (it had to be 0,
+  and still must be without the bit; the other parameters are the refraction's). The refraction's alpha fades, so the
+  undisplaced scene shows at its edge, and its share of FSR 3's reactive mask fades with it.
+- **The twins:** `production_model_soft.frag`, `_2d_shadows_soft`, `_unshadowed_soft` and their `_rc_` forms
+  (`BTBH_SOFT_FADE 1`), beside the host's fragment shader. A flagged batch whose distance is above 0 takes the one its
+  frame's shadows and cascades pick, on pipelines of its own, made by the first such batch or a prewarm with one (270
+  KiB of pointers); at 0 or less it draws and prewarms as without the bit. Their fourth block (slot 3, which the plain
+  and cascades files leave free) is the fade's; the scene's distance is read in the world detail's albedo slot.
+- **A missing twin:** a flagged REFRACT batch fails the present or prewarm, naming the file (no renderer before 0.45.0
+  draws one, so only a packaging error gets there). A flagged see-through unlit batch (v2's keep-look cards carried the
+  bit before the twins) draws as without it, to the byte, with no distance pass for it; one error in SDL's log for each
+  missing file (category RENDER at ERROR, which SDL shows by default) names it and says to build the shaders from
+  0.45.0, and the distance pass still runs for the twins that are there.
+- **`BTBHGPUSceneReport.soft_fade_fallback_count`**, in the byte that was `upscale_reserved[0]` (the report keeps its
+  560 bytes): the call's batches that drew, or were prewarmed, as without the bit because their twin is missing; at
+  most 255. A host's audit can assert 0.
+- **`BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE`**; `btbh_gpu_scene_refraction_valid` takes a flagged REFRACT batch's w.
+
+#### Cost
+
+On this desktop's RTX 3070 Ti (`BTBH_SMOKE_BENCH=soft`: eight screen-filling layers in front of a floor at 1920 x 1080,
+each flagged one fading over 8 units; unflagged and flagged frames interleaved, 10 turns of 20 frames, the order
+alternating; six runs under the machine's perf lock, no `v2-game.exe` or build running before or after; the review's
+fixes changed no shader):
+
+- **Frames without such a batch: nothing.** They draw 0.44.0's shaders and pipelines (609 outputs byte for byte, the
+  identity runs pixel for pixel); the CPU adds a flag test for each see-through batch.
+- **KEEP_CASCADES_LOOK under KEEP_HBAO, flagged:** +0.018 to +0.022 ms per 1080p screen of flagged surface (the
+  fastest frames; medians +0.015 to +0.031); the frame +0.14 to +0.18 ms for the eight layers, the scene's distance
+  pass included. The pass is a fixed cost a frame, which a frame that already runs it (v2's soft fire cards on the fast
+  unlit shader, its lit smoke) doesn't pay again: 0.27.1 measured it at +0.036 to +0.044 ms at 2560 x 1440 in the frame
+  bench's city.
+- **REFRACT, flagged:** +0.011 to +0.018 ms per screen in five runs of six (the first -0.006; medians +0.010 to
+  +0.020); the frame +0.09 to +0.14 ms. That is the twin's fade alone: a refraction reads the scene's distance, so the
+  pass runs in both frames, with or without the bit.
+- **Pipelines:** a flagged REFRACT batch makes one pipeline and two shaders, a flagged keep-look batch two and four
+  (its twin and the distance pass), in the first frame that draws it or a prewarm with it. Prewarm a copy with the bit
+  (and, for a keep-look card, `KEEP_CASCADES_LOOK`) and its distance: a copy without them makes only the pipeline the
+  batch had before.
+
+#### Known
+
+- **The cel look:** a frame with the `_cel` twins draws these batches with the plain files' twins (the transparent and
+  refraction passes take no cel look), and the next `_cel` draw pushes its words in slot 3 again.
+- **The water flow** still refuses the bit (there is no `_flow_soft` twin). **Lean frames** take no twin (no lean twin
+  file; the lean tier draws no REFRACT): a batch a twin would draw draws there as without the bit. The fast unlit
+  shader's fade and the FX lean cut's still work in lean frames.
+- **The prewarm isn't derived:** the renderer can't tell from a copy without the bit whether the frames will set it
+  (RFC 0037 decision 10).
+
+#### Tests
+
+- `btbh_gpu_scene_soft_fade_smoke` (84 checks): REFRACT without the cascades and under non-additive ones, with no
+  shadow, the sun's, and the sun's with an omni (the six twins); KEEP_CASCADES_LOOK under KEEP_HBAO with each blend
+  and shadow; cards under non-additive cascades. Each fades within 0.04 of the CPU's share (0.008 to 0.014), and the
+  whole and off-card pixels match the unflagged draw to the byte; the old "ignored under the cascades" checks now check
+  the fade. A frame with the cel look's shading draws the same pictures as without it. Prewarmed after the unflagged
+  frame, the flagged frames make nothing; with the bit and a distance of 0 or -2 neither takes a twin (a fresh
+  window's flagged frame makes nothing after the unflagged one's, the same bytes). Two flagged KEEP_CASCADES_LOOK cards
+  in one run (a twin's) fade each on its own. Without the twins' files the REFRACT card's render and prewarm fail
+  naming the file; the keep-look card draws as unflagged, to the byte, making nothing more, counted in the frame's and
+  the prewarm's `soft_fade_fallback_count`. With `production_model_rc_unshadowed_soft` alone missing, the unshadowed
+  frame falls back and the frames with the sun's shadow still fade. `BTBH_SMOKE_BENCH=soft` is the bench.
+- `btbh_gpu_phase2_shader_test`: the twins' four blocks, `soft_fade_options` and the same samplers as the file each
+  twins; the plain files' three blocks. `btbh_gpu_scene_blend_test`: REFRACT's w with and without the bit.
+  `btbh_gpu_distortion_test`: `soft_fade_fallback_count` in the report's next reserved byte, one left.
+- The shaders: 627 compiled outputs; the 609 of v0.44.0 byte for byte, SPIR-V, MSL and reflection (v0.44.0's
+  sources compiled with this build's own commands, after the review's fixes), and the twins' 18.
+- The identity runs (on the first build; the review's fixes change nothing a frame without a twin batch draws): the
+  eleven identity smokes drew their 421 pictures in each of four modes (plain, `BTBH_GPU_SCENE_RUNS=verify`, runs off,
+  views), 1684 in all, pixel for pixel as 0.44.0's library and shaders drew them. `check.ps1` on the review's fixes:
+  all checks passed (102 of 102 tests).
+
 ## [0.44.0] — 2026-12-10
 
 0.44.0: the cel look for Be The Bullet Hell v2 (RFC 0036, phase 1). One scene-level setting,
