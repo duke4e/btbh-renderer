@@ -580,6 +580,25 @@ v2's 1080p main pass a screen, and with the HBAO the stepped resolve saves about
 v1 need only a rebuild and draw 0.43.0's frames pixel for pixel; a batch flags byte with bit 7 set, which 0.43.0
 refused, is now NO_CEL.
 
+Coming in 0.45.0 (`release/0.45.0`, from `master` at v0.44.0, not released; six new shaders, the `_soft` twins; the 202
+existing ones byte for byte): v2's n202 soft fx (RFC 0037). `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` now fades a
+see-through unlit batch that the cascades' scene shader draws. That covers `KEEP_CASCADES_LOOK` under additive cascades
+with `KEEP_HBAO` (it dropped out there because the bit was the fast unlit shader's alone) and every such batch under
+cascades that aren't additive or have no `KEEP_HBAO`. It also fades a `SURFACE_REFRACT` batch, whose fade's distance is
+`surface_parameters1.w` (without the bit w must still be 0; `surface_parameters0.x` stays the strength). The fade uses
+the same curve and blends as on the fast unlit shader, and a refraction's alpha fades so the undisplaced scene shows at
+its edge. `BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE` says the renderer has it. v2: no struct or FFI change. Its keep-look
+cards already carry the bit with their distance in `surface_parameters0.x`, so they fade as they are. Set the bit and
+`surface_parameters1.w` on the refractions that should fade (a 0.44.0 renderer refuses a flagged REFRACT with w set),
+prewarm them as drawn, and ship the six twins beside the other shaders (`production_model_soft`,
+`production_model_2d_shadows_soft`, `production_model_unshadowed_soft` and their `_rc_` forms; without them those
+batches keep their hard edge, with one warning in SDL's log). Then un-mark both effects "hard". The water flow still
+refuses the bit; lean frames ignore it. Measured on this desktop's RTX 3070 Ti: frames without such a batch cost nothing
+(0.44.0's shaders); a flagged keep-look batch about +0.02 ms per 1080p screen of its surface, a flagged refraction about
++0.015, plus the scene's distance pass once a frame where nothing else runs it (eight such screens: +0.14 to +0.18 ms
+and +0.09 to +0.14 ms, the pass included). CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.44.0's frames pixel
+for pixel.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),
