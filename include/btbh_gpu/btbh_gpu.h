@@ -2954,7 +2954,11 @@ enum {
      * occlusion resolves the frame runs. Turning the look's items on or off then makes nothing. A lean prewarm makes
      * only the post tail's and the resolves' (the lean files ignore the shading). A missing twin fails the prewarm,
      * naming the file. Refused (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.44.0: check
-     * BTBH_GPU_SCENE_HAS_CEL_LOOK. */
+     * BTBH_GPU_SCENE_HAS_CEL_LOOK.
+     * Its cost is the driver's compile of the other set's pipelines (since 0.45.0 only the twins of the batches the
+     * look draws, RFC 0036's decision 23): with a cold driver cache a v2-like desktop High scene on an RTX 3070 Ti
+     * prewarms in 5.3 s without the bit and in 8.9 s with it and the look on (0.44.0: 11.7 s); warm, in about 70 ms
+     * either way. */
     BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS = 1u << 3
     /* (Bit 4 and up: refused by the prewarms.) */
 };
@@ -5909,8 +5913,8 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    as without it.
    The look draws from compile-time _cel twins (RFC 0036's decision 19), so the files a frame without it draws with
    are 0.43.0's to the byte and the look off costs nothing: the shading items from twins of the 24 full scene files
-   (production_model*_cel.frag and *_cel_fade.frag; a frame whose look has a shading item draws its full-file batches
-   with them, the excluded ones too, which take the twins' unchanged path), GRADE from twins of the post tail
+   (production_model*_cel.frag and *_cel_fade.frag; a frame whose look has a shading item draws with them the batches
+   the shading items apply to, since 0.45.0 every other batch with its own file), GRADE from twins of the post tail
    (production_post_cel.frag, production_lut_cel.frag, production_tilt_shift_cel.frag and their _hdr_cel forms; a frame
    whose grading has a word not 0) and AO_STEPS from twins of the occlusion resolves (production_hbao_resolve_cel.frag,
    production_ssao_resolve_cel.frag). Changing fields within a set makes nothing; turning the shading, the grading or
