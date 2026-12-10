@@ -1,5 +1,6 @@
 #include "btbh_gpu_internal.h"
 #include "btbh_gpu_hdr.h"
+#include "btbh_gpu_cel.h"
 #include "btbh_gpu_sdf_terrain_internal.h"
 
 #include <limits.h>
@@ -1049,9 +1050,10 @@ static void btbh_gpu_hdr_resolve_highlights(const BTBHGPUWindow *window, BTBHGPU
     float knee = 0.0f;
     float shoulder = 0.0f;
     if (!knee_from_curve || window->hdr_scene_tone_known) {
-        btbh_hdr_resolve_tone(
+        btbh_hdr_resolve_tone_start(
             window->hdr_scene_tonemap_mode,
             window->hdr_scene_tonemap_white,
+            window->hdr_scene_tone_start,
             window->hdr_knee_override,
             window->hdr_shoulder_override,
             host_knee,
@@ -1072,13 +1074,16 @@ void btbh_gpu_window_hdr_note_tone_mapper(BTBHGPUWindow *window, const BTBHGPUSc
     if (window == NULL || post == NULL) {
         return;
     }
+    /* (RFC 0036, since 0.44.0: and the cel look's compression start, which PBR Neutral's knee follows.) */
+    const float start = btbh_cel_tone_start(&window->cel_look, post->tonemap_mode);
     if (window->hdr_scene_tone_known && window->hdr_scene_tonemap_mode == post->tonemap_mode &&
-        window->hdr_scene_tonemap_white == post->tonemap_white) {
+        window->hdr_scene_tonemap_white == post->tonemap_white && window->hdr_scene_tone_start == start) {
         return;
     }
     window->hdr_scene_tone_known = true;
     window->hdr_scene_tonemap_mode = post->tonemap_mode;
     window->hdr_scene_tonemap_white = post->tonemap_white;
+    window->hdr_scene_tone_start = start;
     /* (Review L3: the state's knee and shoulder follow at once, so that the line stops reading auto after the first
        present; no serial, as the re-checks don't count them.) */
     btbh_gpu_hdr_resolve_highlights(window, &window->hdr_state);

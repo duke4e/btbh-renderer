@@ -545,6 +545,41 @@ asks for it. On the RTX 3070 Ti at 1080p a screen of lit water with a flow costs
 `SURFACE_WATER` 0.23 ms; batches without a flow pay nothing. CHIMERA, Tyrian3D and v1 need only a rebuild (the batch
 grows by 8 bytes; they zero their batches) and draw 0.42.0's shaders and pipelines.
 
+Coming in 0.44.0 (`release/0.44.0`, from `master` at v0.43.0, not released; 32 new shaders, the `_cel` twins; the 170
+existing ones byte for byte): the cel look, phase 1 (RFC 0036), for v2's toon look.
+`btbh_gpu_window_scene_set_cel_look(window, look, report)` and `BTBHGPUSceneCelLook` (192 bytes, no pointer;
+`BTBH_GPU_SCENE_HAS_CEL_LOOK`), the cover's pattern: copied at the call, kept until the next, NULL or flags 0 clears it,
+one look for every view. Its items: `BANDS` (two or three flat bands of the sun's N.L times its shadow; the fill, the
+spot and the lamps band with the same thresholds), `HARD_SHADOWS`, `SHADOW_TINT`, `SPECULAR` (a hard highlight, strength
+0 none), `AMBIENT` (a flat sky light), `AO_STEPS` (the HBAO's, the SSAO's and the material's occlusion at the nearest of
+n levels, 1/n .. 1; 1 is none, not "off": the passes still run, so turn the HBAO off where the look wants none), `RIM`
+(a light on the albedo) and `GRADE` (vibrance; with PBR Neutral its desaturation and shoulder, which the HDR knee
+follows; posterize at the nearest of n levels, 1/n .. 1, the SDR part only). Thresholds at 0 or 1 work (the edges stay
+inside 0..1), and `SHADOW_TINT` stays put as the sun's energy fades to 0: fade `shadow_tint` toward 1 to take it off.
+`btbh_gpu_scene_cel_look_defaults` fills RFC 0036's starting set (question 8's values: bands, specular, ambient, AO
+steps, rim, grade). v2: its FFI mirror adds the struct, the setter, the defaults function, `BTBH_GPU_SCENE_BATCH_NO_CEL`
+(`flags` bit 7: the batch keeps today's shading; put it on anything the look must leave) and
+`BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS` (`prewarm_flags` bit 3); the batch's size doesn't change. The look draws from
+compile-time twins (decision 19: as uniform branches it cost the look-off frame +0.0177 ms per 1080p screen of lit
+surface in the scene files and a little more in the post tail and the resolves): a frame whose look has a shading item
+draws its full-file batches with the 24 scene twins, one that grades its post tail with the six post twins, one with
+`AO_STEPS` its occlusion resolve with that resolve's twin; every other frame draws with 0.43.0's files, so the look off
+costs nothing. Change any field every frame within a set for free, but turning the shading, the grading or the AO steps
+on or off switches pipelines: set the bit in the load screen's prewarm (it makes both sets) where the player can switch
+the look during play, or the first frame after a switch makes the other set. The look leaves water, pixel water, glints,
+ice, particles, FX cards, refraction, unlit and see-through batches, the water flow, glass and lamp lenses, emission and
+the cascades' bounce as they are; lean frames (`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`, the phone) ignore the shading
+and take only `GRADE` and `AO_STEPS`. `tone_keep_saturation` and `tone_shoulder_start` are PBR Neutral's: Reinhard and
+ACES ignore them (the frame draws as with them at 0), so the starting set works with every tone mapper. Ship the 32
+twins beside the other shaders: the scene files' (`production_model_cel`, `_2d_shadows_cel`, `_unshadowed_cel`, their
+`_rc_` and `_cover_` forms and the `_cel_fade` siblings), the post tail's (`production_post_cel`, `production_lut_cel`,
+`production_tilt_shift_cel` and their `_hdr_cel` forms) and the resolves' (`production_hbao_resolve_cel`,
+`production_ssao_resolve_cel`). Measured on this desktop's RTX 3070 Ti: the look off costs nothing (the frame draws
+0.43.0's shaders); the starting set about +0.04 ms per 1080p screen of lit surface (+0.011 at 960 x 600), about 2 % of
+v2's 1080p main pass a screen, and with the HBAO the stepped resolve saves about 0.005 ms a frame. CHIMERA, Tyrian3D and
+v1 need only a rebuild and draw 0.43.0's frames pixel for pixel; a batch flags byte with bit 7 set, which 0.43.0
+refused, is now NO_CEL.
+
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031
 phase 2, only if the phone's warm-start bake measures 30 ms or more), the batch load for the bodies (RFC 0025 phase 2, draft),

@@ -481,6 +481,45 @@ if(BTBH_BUILD_GPU_SPIKE)
         "production_model_rc_flow.frag|fragment"
         "production_model_rc_2d_shadows_flow.frag|fragment"
         "production_model_rc_unshadowed_flow.frag|fragment"
+        # The cel look (RFC 0036 phase 1, since 0.44.0, btbh_gpu_window_scene_set_cel_look; decision 19): the 24 full
+        # scene fragment shaders (the plain, cascades and cover files and their _fade siblings) with BTBH_CEL, which a
+        # frame whose look has a shading bit draws with in their place. Every other file keeps its bytes. All 24 make
+        # metallibs.
+        "production_model_cel.frag|fragment"
+        "production_model_cel_fade.frag|fragment"
+        "production_model_2d_shadows_cel.frag|fragment"
+        "production_model_2d_shadows_cel_fade.frag|fragment"
+        "production_model_unshadowed_cel.frag|fragment"
+        "production_model_unshadowed_cel_fade.frag|fragment"
+        "production_model_rc_cel.frag|fragment"
+        "production_model_rc_cel_fade.frag|fragment"
+        "production_model_rc_2d_shadows_cel.frag|fragment"
+        "production_model_rc_2d_shadows_cel_fade.frag|fragment"
+        "production_model_rc_unshadowed_cel.frag|fragment"
+        "production_model_rc_unshadowed_cel_fade.frag|fragment"
+        "production_model_cover_cel.frag|fragment"
+        "production_model_cover_cel_fade.frag|fragment"
+        "production_model_cover_2d_shadows_cel.frag|fragment"
+        "production_model_cover_2d_shadows_cel_fade.frag|fragment"
+        "production_model_cover_unshadowed_cel.frag|fragment"
+        "production_model_cover_unshadowed_cel_fade.frag|fragment"
+        "production_model_cover_rc_cel.frag|fragment"
+        "production_model_cover_rc_cel_fade.frag|fragment"
+        "production_model_cover_rc_2d_shadows_cel.frag|fragment"
+        "production_model_cover_rc_2d_shadows_cel_fade.frag|fragment"
+        "production_model_cover_rc_unshadowed_cel.frag|fragment"
+        "production_model_cover_rc_unshadowed_cel_fade.frag|fragment"
+        # The cel look's grading and AO steps (decision 19): the post tail's three files and their HDR forms, and the
+        # two occlusion resolves, with BTBH_CEL, which a frame whose look grades (GRADE, a word not 0) or has AO_STEPS
+        # draws with in their place. All eight make metallibs.
+        "production_post_cel.frag|fragment"
+        "production_post_hdr_cel.frag|fragment"
+        "production_lut_cel.frag|fragment"
+        "production_lut_hdr_cel.frag|fragment"
+        "production_tilt_shift_cel.frag|fragment"
+        "production_tilt_shift_hdr_cel.frag|fragment"
+        "production_hbao_resolve_cel.frag|fragment"
+        "production_ssao_resolve_cel.frag|fragment"
     )
     foreach(_shader_spec IN LISTS BTBH_GPU_SHADER_SPECS)
         string(REPLACE "|" ";" _shader_parts "${_shader_spec}")
@@ -543,6 +582,15 @@ if(BTBH_BUILD_GPU_SPIKE)
         endif()
         # RFC 0035 (0.43.0): the water flow's six _flow siblings, built from its source with BTBH_WATER_FLOW.
         if(_shader_name MATCHES "^production_model.*_flow\\.frag$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_model.frag.hlsl"
+            )
+        endif()
+        # RFC 0036 (0.44.0): the cel look's 24 _cel twins, built from its source with BTBH_CEL (the _cel_fade ones are
+        # taken by the fade's rule above too).
+        if(_shader_name MATCHES "^production_model.*_cel\\.frag$")
             list(
                 APPEND
                 _shader_dependencies
@@ -813,6 +861,17 @@ if(BTBH_BUILD_GPU_SPIKE)
                 APPEND
                 _shader_dependencies
                 "${BTBH_RENDERER_ROOT}/shaders/gpu/production_volume_integrate.comp.hlsl"
+            )
+        endif()
+        # RFC 0036 (0.44.0, decision 19): the post tail's and the occlusion resolves' _cel twins, each its source with
+        # BTBH_CEL (and BTBH_HDR_OUTPUT for the _hdr_cel ones), and the tone and HDR helpers.
+        if(_shader_name MATCHES "^(production_(post|lut|tilt_shift|hbao_resolve|ssao_resolve))(_hdr)?_cel\\.frag$")
+            list(
+                APPEND
+                _shader_dependencies
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/${CMAKE_MATCH_1}.frag.hlsl"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_tonemap.hlsli"
+                "${BTBH_RENDERER_ROOT}/shaders/gpu/production_hdr.hlsli"
             )
         endif()
         # RFC 0017: an HDR variant is its SDR source with BTBH_HDR_OUTPUT, and the HDR helpers.
@@ -1228,6 +1287,29 @@ if(BTBH_BUILD_GPU_SPIKE)
         add_test(
             NAME btbh_gpu_cover
             COMMAND btbh_gpu_cover_test
+        )
+
+        # RFC 0036 phase 1 (0.44.0): the cel look on the CPU (btbh_gpu_cel.h: the setter's checks, the starting set,
+        # the frame's words, the bands, the AO steps, the posterize, the vibrance, the HDR knee following the shoulder)
+        # and the public struct's layout, without a GPU.
+        add_executable(btbh_gpu_cel_test
+            "${BTBH_RENDERER_ROOT}/Tests/btbh_gpu_cel_test.c"
+        )
+        target_include_directories(
+            btbh_gpu_cel_test
+            PRIVATE "${BTBH_RENDERER_ROOT}/src/gpu"
+        )
+        target_link_libraries(btbh_gpu_cel_test PRIVATE btbh_gpu)
+        if(MSVC)
+            target_compile_options(btbh_gpu_cel_test PRIVATE /W4 /WX)
+        else()
+            target_compile_options(btbh_gpu_cel_test PRIVATE
+                -Wall -Wextra -Wpedantic -Werror
+            )
+        endif()
+        add_test(
+            NAME btbh_gpu_cel
+            COMMAND btbh_gpu_cel_test
         )
 
         # RFC 0008: the world detail's projection, frame and seed (the C copy of production_world_detail.hlsli),
@@ -3027,8 +3109,12 @@ if(BTBH_BUILD_GPU_SPIKE)
         # flow, a moving one against the uv offset moved as far, the half period, the resets, a split map, foam; lean
         # frames ignoring the flow; the refusals; the _flow twins' prewarm and a copy of the shaders without them;
         # BTBH_SMOKE_BENCH=flow, its cost (hidden windows).
+        # RFC 0036 phase 1 (0.44.0): the cel look: off byte for byte as before (and as 0.43.0's shaders with
+        # BTBH_CEL_BASELINE_SHADER_DIR); the bands on a lit sphere, one highlight disc; the exclusions and NO_CEL byte
+        # for byte as off; lean frames ignoring the shading; the posterize's levels, the vibrance keeping grey, the AO
+        # steps; the tone fields refused off PBR Neutral; BTBH_SMOKE_BENCH=cel, its cost (hidden windows).
         foreach(_lift_smoke btbh_gpu_height_lift_smoke btbh_gpu_mesh_queue_smoke btbh_gpu_lit_particle_smoke
-                btbh_gpu_water_flow_smoke)
+                btbh_gpu_water_flow_smoke btbh_gpu_scene_cel_look_smoke)
             add_executable(${_lift_smoke}
                 "${BTBH_RENDERER_ROOT}/Tests/${_lift_smoke}.c"
             )

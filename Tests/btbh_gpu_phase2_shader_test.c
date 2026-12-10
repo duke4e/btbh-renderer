@@ -364,12 +364,105 @@ static int check_height_fade_files(void)
         forbid_text(msl, "[[texture(");
 }
 
+/* RFC 0036 (0.44.0, decision 19): the cel look's words in fragment slot 3 of the 24 _cel twins of the full scene files
+   (the twelve and their _fade siblings: four uniform blocks, SurfaceCover with cel_flags, the cover's samplers as the
+   file they twin), and in none of the files they twin (0.43.0's: three blocks, four with the cover), the _flow twins
+   (three blocks) or the lean files (byte for byte 0.43.0's); the grading's in the post tail's six twins and the AO
+   steps' in the resolves' two, not in the files they twin. */
+static int check_cel_files(void)
+{
+    static const char *const full[12] = {
+        "production_model", "production_model_2d_shadows", "production_model_unshadowed", "production_model_rc",
+        "production_model_rc_2d_shadows", "production_model_rc_unshadowed", "production_model_cover",
+        "production_model_cover_2d_shadows", "production_model_cover_unshadowed", "production_model_cover_rc",
+        "production_model_cover_rc_2d_shadows", "production_model_cover_rc_unshadowed",
+    };
+    for (int index = 0; index < 24; ++index) {
+        const char *fade = index >= 12 ? "_fade" : "";
+        const char *stem = full[index % 12];
+        const int cover = (index % 12) >= 6;
+        char reflection[1024];
+        char msl[1024];
+        (void)snprintf(reflection, sizeof(reflection), "%s/%s_cel%s.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            stem, fade);
+        (void)snprintf(msl, sizeof(msl), "%s/%s_cel%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, stem, fade);
+        if (!require_text(reflection, "\"uniform_buffers\": 4") || !require_text(msl, "uint4 cel_flags;") ||
+            !require_text(msl, "float4 cel_rim;") ||
+            (cover ? !require_text(msl, "cover_color_roughness") : !forbid_text(msl, "cover_color_roughness"))) {
+            return 0;
+        }
+        char plain_reflection[1024];
+        char plain_msl[1024];
+        (void)snprintf(plain_reflection, sizeof(plain_reflection), "%s/%s%s.frag.json",
+            BTBH_PRODUCTION_SHADER_OUTPUT_DIR, stem, fade);
+        (void)snprintf(plain_msl, sizeof(plain_msl), "%s/%s%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, stem,
+            fade);
+        if (!require_text(plain_reflection, cover ? "\"uniform_buffers\": 4" : "\"uniform_buffers\": 3") ||
+            !forbid_text(plain_msl, "cel_flags")) {
+            return 0;
+        }
+    }
+    static const char *const flow[6] = {
+        "production_model_flow", "production_model_2d_shadows_flow", "production_model_unshadowed_flow",
+        "production_model_rc_flow", "production_model_rc_2d_shadows_flow", "production_model_rc_unshadowed_flow",
+    };
+    for (int index = 0; index < 6; ++index) {
+        char reflection[1024];
+        char msl[1024];
+        (void)snprintf(reflection, sizeof(reflection), "%s/%s.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            flow[index]);
+        (void)snprintf(msl, sizeof(msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, flow[index]);
+        if (!require_text(reflection, "\"uniform_buffers\": 3") || !forbid_text(msl, "cel_flags")) {
+            return 0;
+        }
+    }
+    static const char *const lean[10] = {
+        "production_model_lean", "production_model_lean_spot", "production_model_lean_unshadowed",
+        "production_model_lean_spot_targets", "production_model_lean_lamps", "production_model_lean_spot_lamps",
+        "production_model_lean_unshadowed_lamps", "production_model_lean_spot_targets_lamps",
+        "production_model_lean_lamps_fade", "production_model_lean_spot_targets_lamps_fade",
+    };
+    for (int index = 0; index < 10; ++index) {
+        char msl[1024];
+        (void)snprintf(msl, sizeof(msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, lean[index]);
+        if (!forbid_text(msl, "cel_flags")) {
+            return 0;
+        }
+    }
+    /* The grading's and the AO steps' twins: the post tail's six declare cel_grade, the SSAO resolve's ao_resolve and
+       the HBAO resolve's twin reads hbao_options.z; the files they twin declare neither (0.43.0's). */
+    static const char *const tail[8][2] = {
+        {"production_post", "cel_grade"}, {"production_post_hdr", "cel_grade"}, {"production_lut", "cel_grade"},
+        {"production_lut_hdr", "cel_grade"}, {"production_tilt_shift", "cel_grade"},
+        {"production_tilt_shift_hdr", "cel_grade"}, {"production_ssao_resolve", "ao_resolve"},
+        {"production_hbao_resolve", "hbao_options.z"},
+    };
+    for (int index = 0; index < 8; ++index) {
+        char reflection[1024];
+        char msl[1024];
+        char plain_msl[1024];
+        (void)snprintf(reflection, sizeof(reflection), "%s/%s_cel.frag.json", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            tail[index][0]);
+        (void)snprintf(msl, sizeof(msl), "%s/%s_cel.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR, tail[index][0]);
+        (void)snprintf(plain_msl, sizeof(plain_msl), "%s/%s.frag.msl", BTBH_PRODUCTION_SHADER_OUTPUT_DIR,
+            tail[index][0]);
+        if (!require_text(reflection, "\"uniform_buffers\": 1") || !require_text(msl, tail[index][1]) ||
+            !forbid_text(plain_msl, tail[index][1])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(void)
 {
     if (!check_fx_card_files()) {
         return 1;
     }
     if (!check_height_fade_files()) {
+        return 1;
+    }
+    if (!check_cel_files()) {
         return 1;
     }
     if (!require_text(
@@ -575,7 +668,8 @@ int main(void)
            world detail's after it, in the scene shaders; the scene shaders' samplers above end with the dig mask,
            the world detail's three and RFC 0009's table array). RFC 0009: the table's entries are the scene
            shaders' third; the fast unlit and RC source shaders keep two. RFC 0020 (0.18.0): the scene shaders keep
-           three; their cover variants add the cover's block as the fourth, with the same samplers. */
+           three; their cover variants add the cover's block as the fourth, with the same samplers. RFC 0036 (0.44.0):
+           the _cel twins have the fourth, the cover's part then the cel look's words (check_cel_files). */
         !require_text(
             BTBH_PRODUCTION_FRAGMENT_REFLECTION_PATH,
             "\"uniform_buffers\": 3"

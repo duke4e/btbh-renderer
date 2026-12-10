@@ -64,6 +64,11 @@ cbuffer PostUniforms : register(b0, space3)
     // yzw (RFC 0014, since 0.16.0) the view's half of the frame as a plane in UV units (view_own_side), all zero with
     // one view
     float4 ssr_hit_options;
+#if BTBH_SSR_PASS == 0 && BTBH_CEL
+    // RFC 0036 (since 0.44.0, the _cel twin, decision 19), the resolve's own (BTBHGPUSSAOResolveUniforms): x the cel
+    // look's AO steps (0 none), yzw 0.
+    float4 ao_resolve;
+#endif
 #if BTBH_SSR_PASS == 2
     // RFC 0021 phase 2 (since 0.22.0), the temporal filter's own (its block alone is 352 bytes): the view-projection
     // (with FSR 3's jitter, as drawn) of the frame that wrote the history; ssr_history x 1 when the view's history is
@@ -638,8 +643,23 @@ float4 main(FragmentInput input) : SV_Target0
         max(dot(normal, view), 0.0f);
     const float material_occlusion =
         saturate(encoded_normal.w);
+#if BTBH_SSR_PASS == 0 && BTBH_CEL
+    // RFC 0036 (the _cel twin): the cel look's AO steps, the occlusion at the nearest of n levels 1/n .. 1, the
+    // darkest floored at 1/n (1: none, every occlusion reads 1; src/gpu/btbh_gpu_cel.h's btbh_cel_steps).
+    float ambient_occlusion =
+        depth_aware_upsample(uv);
+    [branch] if (ao_resolve.x != 0.0f)
+    {
+        const float steps = ao_resolve.x;
+        const float clamped = saturate(ambient_occlusion);
+        ambient_occlusion = steps < 1.5f
+            ? 1.0f
+            : (clamped > 0.0f ? max(floor(clamped * steps + 0.5f), 1.0f) / steps : 0.0f);
+    }
+#else
     const float ambient_occlusion =
         depth_aware_upsample(uv);
+#endif
     const float3 flat_normal = flat_surface_normal(normal);
     const float3 reflection =
         screen_space_reflection(uv, center_depth, center_position, normal, flat_normal, view);
