@@ -3527,8 +3527,9 @@ float btbh_cel_steps(float value)
 // the threshold, times the light's band position (no highlight where the light doesn't reach); else
 // evaluate_directional_light's lobe. band_visibility:
 // what the light keeps inside the band (the sun's shadow, particles and clouds); visibility: outside it (a falloff, the
-// spot's or the fill's shadow). position: the band position (without BANDS, saturate(N.L) x band_visibility), whatever
-// the light's energy (at 0 too), so SHADOW_TINT, which follows the sun's, doesn't jump when the sun fades out.
+// spot's or the fill's shadow). position: the band position (without BANDS, saturate(N.L) x band_visibility); with
+// keep_position whatever the light's energy (at 0 too), so SHADOW_TINT, which follows the sun's, doesn't jump when the
+// sun fades out (RFC 0036's decision 22); without it 0 at energy 0, as no other light's position is read then.
 void btbh_cel_light(
     float3 light_direction,
     float light_energy,
@@ -3542,6 +3543,7 @@ void btbh_cel_light(
     float3 f0,
     float band_visibility,
     float visibility,
+    bool keep_position,
     out float3 diffuse,
     out float3 specular,
     out float position
@@ -3549,6 +3551,11 @@ void btbh_cel_light(
 {
     diffuse = 0.0f;
     specular = 0.0f;
+    position = 0.0f;
+    if (light_energy <= 0.0f && !keep_position)
+    {
+        return;
+    }
     const uint flags = cel_flags.x;
     const float3 light = stable_normalize(-light_direction, float3(0.0f, 1.0f, 0.0f));
     const float normal_dot_light = dot(normal, light);
@@ -3745,6 +3752,7 @@ FragmentOutput btbh_cel_shade(
         f0,
         sun_band_visibility,
         1.0f,
+        (flags & btbh_cel_shadow_tint) != 0u,
         sun_diffuse,
         sun_specular,
         sun_position
@@ -3769,6 +3777,7 @@ FragmentOutput btbh_cel_shade(
 #else
         1.0f,
 #endif
+        false,
         fill_diffuse,
         fill_specular,
         fill_position
@@ -3819,6 +3828,7 @@ FragmentOutput btbh_cel_shade(
             f0,
             1.0f,
             spot_shadow_visibility * range_attenuation * angular_attenuation,
+            false,
             spot_diffuse,
             spot_specular,
             spot_position
@@ -3857,6 +3867,7 @@ FragmentOutput btbh_cel_shade(
             f0,
             1.0f,
             fade * fade * core_squared / (distance_squared + core_squared),
+            false,
             lamp_diffuse,
             lamp_specular,
             lamp_position
