@@ -6,7 +6,60 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.45.0: The soft fade on refraction and under the cascades (RFC 0037, v2's soft fx)
+## [0.45.0] — 2026-12-10
+
+0.45.0: three changes for Be The Bullet Hell v2. The soft fade on refraction and under the cascades (RFC 0037, v2's soft
+fx): `BTBH_GPU_SCENE_BATCH_FLAGS2_SOFT_FADE` now also fades a `SURFACE_REFRACT` batch (its distance in
+`surface_parameters1.w`) and a see-through unlit batch that the cascades' scene shader draws (`KEEP_CASCADES_LOOK` among
+them), from six new compile-time `_soft` twins (`BTBH_GPU_SCENE_HAS_SCENE_SOFT_FADE`,
+`BTBHGPUSceneReport.soft_fade_fallback_count`). The cel look's cold prewarm (RFC 0036 decision 23): a frame and a
+prewarm draw a `_cel` twin only for a batch the look shades, so the driver compiles fewer twins. v2's three notes on the
+cel look (RFC 0036 decisions 24 to 27, `BTBH_GPU_SCENE_HAS_CEL_SHADING_OPTIONS`): roughness fades the hard highlight and
+wet surfaces keep their sheen (`specular_roughness`), a per-batch face normal for the bands
+(`BTBH_GPU_SCENE_BATCH_FLAGS3_CEL_FACE_NORMAL` in the batch's byte 255, which was `ssao_reserved[0]` and must now be 0
+otherwise) and the rim scaled by the sun's energy (`rim_sun_energy`). 208 shaders: six new, the 24 scene `_cel` twins
+rebuilt, the other 178 byte for byte 0.44.0's; the batch and the look keep their sizes.
+
+The renderer's checks (the candidate `a1b1935d0`): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 102/102 on each feature
+branch and on the release at each step (`788155d34` the soft fx, `4b235fc3c` the prewarm cut, `a1b1935d0` the notes).
+The soft fx: the 609 existing outputs byte-identical and 18 new, the 1,684 pictures of the identity smokes identical; a
+flagged keep-look batch +0.02 ms per 1080p screen of its surface plus the scene's distance pass once a frame, a flagged
+refraction +0.015 ms, unflagged frames nothing. The prewarm cut: no shader change; with the driver's cache emptied, a
+v2-like desktop High scene with hills prewarms the look on and both sets in 8.85 s against 0.44.0's 11.66 s; a look-on
+frame whose batches the look leaves alone up to 0.1 ms faster at 1080p. The notes: 579 of 627 outputs byte for byte, the
+48 others the 24 scene twins'; the look with SPECULAR about +0.012 ms per 1080p screen dry and +0.016 fully wet, without
+SPECULAR (as v2 draws it) and with the face bit nothing measurable; the prewarm's pipelines unchanged. Three independent
+reviews (the soft fx: no bug, 3 risks; the prewarm cut: no bug, a test gap; the notes: 2 bugs, the face normal falling
+back near the camera and the wet share under a cover), their findings fixed before the candidate.
+
+Be The Bullet Hell v2 ran the release's guards (its landing gate passing on n219's `ccca9f6fe`, merged with its main
+`873817374`, on the candidate: 2,748 tests, the UI tour 225/225, its soft fx audit with 0 failures and 0 twin fallbacks,
+asserting `soft_fade_fallback_count` 0; its gates on `788155d34` and `4b235fc3c` passing too):
+- Windows (Vulkan, RTX 3070 Ti): with the soft twins off against its main on 0.44.0, seven scenes, 3 runs each, the
+  stable change 0 px and every world hash equal. The GPU frame (median, a fire fight with 500 enemies; 0.44.0, twins
+  off, twins on): High 3.013, 3.014 and 3.007 ms; the Steam Machine's settings 2.245, 2.271 and 2.276; the phone's Low
+  0.677, 0.676 and 0.678; under the cascades High 3.698, 3.690 and 3.617, the Machine 2.686, 2.683 and 2.640; the
+  transparent pass at most +0.004 ms. Soft now: the keep-look strips under the cascades and the refractions of the shock
+  rings, the Vortex bend and the beam and engine shimmer (a refraction on a GPU-lifted ground mark needs a lifted
+  prewarm copy: CONSUMERS); the cold prewarm +0.45-0.57 s at High. The cel look's cold prewarm at desktop High, 4 rounds
+  with the look on: flat 18.79 s to 13.26 s and hills 17.00 s to 12.85 s with the prewarm cut (faster in all 8 pairs,
+  6-7 fewer pipelines; over the look off +4.4 to +1.8 s and +6.9 to +3.5 s), warm 66-88 ms; the look toggled every 300
+  frames, 0 late pipelines. The notes: the rim by `rim_sun_energy` 20 matches its own scaling by day and at night; the
+  face normal on its ground, terrain and street-level batches changes only those, by 1-2 levels, near the camera too;
+  the cold prewarm makes the same 179 and 202 pipelines (the first look-on after the shaders' rebuild 12.1 s at the
+  Machine's settings: the driver's cache missed the rebuilt twins once).
+- The Mac (macOS, Metal, M4 Pro), gate C on `a1b1935d0`: `tools/check.sh` 102/102 in 4 min 17 s (208 SPIR-V, 199
+  metallib: 0.44.0's 202 and the six `_soft` twins; all 32 `_cel` twins, the 24 rebuilt scene twins among them, compiled
+  to SPIR-V, MSL and metallib); the Swift suite 317 passed, 0 failed, 1 skipped (as before) in both build systems with
+  the GPU tests on; the cel smoke against 0.43.0's own Metal shaders (built from `bae6d965` with `check.sh`'s flags):
+  the look never set, NULL, flags 0 and GRADE 0 drawing the baseline's frames; the exclusions and NO_CEL byte for byte
+  as the look off, unshadowed and under the sun's and the omni shadow; three bands at 92.9 % and two at 97.4 %, the
+  highlight one region.
+
+CHIMERA, Tyrian3D and v1: no code change; they rebuild and draw 0.44.0's frames pixel for pixel. A host must zero the
+batch's byte 255 (`flags3`), which every known host does.
+
+### The soft fade on refraction and under the cascades (RFC 0037, v2's soft fx)
 
 On `feature/0.44.0-soft-fx` (from release/0.44.0's candidate `f85082f92`, with v0.44.0 `d0bc6a77c` merged), asked for
 by Be The Bullet Hell v2 (n202, "soft fx", which marks both effects "hard" until they land); for `release/0.45.0`.
@@ -98,7 +151,7 @@ fixes changed no shader):
   views), 1684 in all, pixel for pixel as 0.44.0's library and shaders drew them. `check.ps1` on the review's fixes:
   all checks passed (102 of 102 tests).
 
-### 0.45.0: The cel twins' cold prewarm (RFC 0036 decision 23)
+### The cel twins' cold prewarm (RFC 0036 decision 23)
 
 On `feature/0.44.0-cel-look` (after `d7205a854`, the branch's last commit in v0.44.0), asked for by Be The Bullet Hell
 v2 through the coordinator: with the driver's cache emptied, v2's desktop High prewarm took 9.7 s with the look off and
@@ -171,7 +224,7 @@ batch the look leaves alone). At 960x600: -0.002, -0.018 and -0.044 ms.
   (every other layer or every layer NO_CEL). The other checks pass unchanged, and the 27 pictures
   (`BTBH_CEL_LOOK_DUMP`) are the same with 0.44.0's routing as with this one; `check.ps1` 102/102.
 
-### 0.45.0: v2's three notes on the cel look (RFC 0036 decisions 24 to 27)
+### v2's three notes on the cel look (RFC 0036 decisions 24 to 27)
 
 On `feature/0.45.0-cel-notes` (from `4b235fc3c`), asked for by Be The Bullet Hell v2 through the coordinator after its
 first sheets of 0.44.0's look: SPECULAR's highlight ignored the roughness and took the wet sheen away (v2 left it off),
