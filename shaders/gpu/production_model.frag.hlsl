@@ -92,13 +92,14 @@
 #if BTBH_WATER_FLOW && (BTBH_LEAN || BTBH_COVER || BTBH_HEIGHT_FADE)
 #error "the water flow's twins are the six plain lit files' (RFC 0035): no lean, cover or fade twin"
 #endif
-// RFC 0036 phase 1 (since 0.44.0, btbh_gpu_window_scene_set_cel_look): the cel look's shading, in every full file (the
-// plain, cascades, cover and _fade files: BTBH_CEL 1), as uniform branches: slot 3 carries its words after the cover's
-// (the files without the cover declare that part unused), and a draw takes the look with unlit_enabled bit 11. With the
-// bit clear the lit path below is the one it was. The lean files and the _flow twins have none (BTBH_CEL 0): those
-// files as they were, to the byte.
+// RFC 0036 phase 1 (since 0.44.0, btbh_gpu_window_scene_set_cel_look): the cel look's shading, in the _cel twins of
+// the 24 full files (the plain, cascades and cover files and their _fade siblings: BTBH_CEL 1, decision 19), which a
+// frame whose look has a shading bit draws with in their place: slot 3 carries its words after the cover's (the twins
+// without the cover declare that part unused), and a draw takes the look with unlit_enabled bit 11; with the bit clear
+// the lit path below is the one it was. Every other file (BTBH_CEL 0: the full files, the lean files and the _flow
+// twins) is 0.43.0's to the byte.
 #ifndef BTBH_CEL
-#define BTBH_CEL (!BTBH_LEAN && !BTBH_WATER_FLOW)
+#define BTBH_CEL 0
 #endif
 #if BTBH_CEL && (BTBH_LEAN || BTBH_WATER_FLOW)
 #error "the cel look is the full files' (RFC 0036): no lean or _flow file"
@@ -314,10 +315,9 @@ cbuffer WorldDetailTable : register(b2, space3)
 #if BTBH_COVER || BTBH_CEL
 // RFC 0020 (since 0.18.0): the window's two cover layers (btbh_gpu_window_scene_set_cover, src/gpu/btbh_gpu_cover.h's
 // btbh_cover_pack), the cover variants' fourth uniform buffer, pushed before the first covered batch of a pass. A batch
-// reads only the layer world_detail_mode.z picks, and only when it picks one. RFC 0036 (since 0.44.0): every full file's
-// fourth, the cover's part (unused outside the cover files) then the cel look's words (src/gpu/btbh_gpu_cel.h's
-// BTBHGPUCelUniforms, btbh_cel_pack; all 0 with the look off), pushed whole before a pass's first draw with such a
-// file.
+// reads only the layer world_detail_mode.z picks, and only when it picks one. RFC 0036 (since 0.44.0): every _cel
+// twin's fourth, the cover's part (unused outside the cover twins) then the cel look's words (src/gpu/btbh_gpu_cel.h's
+// BTBHGPUCelUniforms, btbh_cel_pack), pushed whole before a pass's first draw with a twin.
 cbuffer SurfaceCover : register(b3, space3)
 {
 #if BTBH_COVER

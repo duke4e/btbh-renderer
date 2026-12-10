@@ -2572,8 +2572,12 @@ static void check_prewarm(BTBHGPUDevice *device) {
             set_env("BTBH_GPU_SCENE_HEIGHT_FADE", NULL);
             expect_nothing_made(&prewarmed, lean == 1u ? "lean, the faded and unfaded frames after the prewarm"
                 : "the faded and unfaded frames after the prewarm");
-            /* Bit 3 is refused. */
+            /* The next bit is refused (bit 3 before 0.44.0, when it became RFC 0036's CEL_BOTH_VARIANTS). */
+#if defined(BTBH_GPU_SCENE_HAS_CEL_LOOK)
+            faded.post.prewarm_flags = (uint8_t)(1u << 4);
+#else
             faded.post.prewarm_flags = (uint8_t)(1u << 3);
+#endif
             assert(prewarm_scene(&smoke, &faded, &report) == BTBH_GPU_INVALID_ARGUMENT);
             assert(strstr(report.message, "prewarm_flags") != NULL);
             checks += 1;

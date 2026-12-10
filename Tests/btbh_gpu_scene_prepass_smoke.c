@@ -2671,13 +2671,16 @@ static void check_prewarm_both(BTBHGPUDevice *device) {
         close_window(&smoke);
     }
     /* The bits the prewarm doesn't know, each (bit 1 is 0.27.0's NO_CANVAS; since 0.31.0 bit 2 is RFC 0028's
-       HEIGHT_FADE_BOTH_VARIANTS, btbh_gpu_height_fade_smoke's). */
+       HEIGHT_FADE_BOTH_VARIANTS, btbh_gpu_height_fade_smoke's; since 0.44.0 bit 3 RFC 0036's CEL_BOTH_VARIANTS,
+       btbh_gpu_scene_cel_look_smoke's). */
     SmokeWindow smoke;
     open_window(&smoke, device, "BTBH prepass smoke (an unknown prewarm bit)");
     options.prepass = true;
     options.prewarm_flags = 0u;
     build_scene(&smoke, &options, &flagged);
-#if defined(BTBH_GPU_SCENE_HAS_HEIGHT_FADE)
+#if defined(BTBH_GPU_SCENE_HAS_CEL_LOOK)
+    const uint32_t first_unknown_bit = 4u;
+#elif defined(BTBH_GPU_SCENE_HAS_HEIGHT_FADE)
     const uint32_t first_unknown_bit = 3u;
 #else
     const uint32_t first_unknown_bit = 2u;

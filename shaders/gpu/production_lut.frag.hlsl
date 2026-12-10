@@ -30,10 +30,10 @@ cbuffer PostUniforms : register(b0, space3)
     float4x4 inverse_view_projection;
     float projection_scale_y;
     float saturation;
-    // BTBHGPUPostUniforms' tail (unused here), then BTBHGPUPostHDRUniforms' vectors: the HDR tail's two
-    // (production_hdr.hlsli; unused in the SDR build): the highlight saturation blends here, before the table's grade
-    // is lost; and since 0.44.0 the cel look's grading (RFC 0036), which both builds read: its vibrance and tone run
-    // before the table, its posterize in the output pass after it.
+#if BTBH_HDR_OUTPUT || BTBH_CEL
+    // BTBHGPUPostUniforms' tail (unused here), then BTBHGPUPostHDRUniforms' two vectors (production_hdr.hlsli; unused
+    // in the SDR _cel twin, which reads the grading after them): the highlight saturation blends here, before the
+    // table's grade is lost.
     float2 hdr_unused_ssr_options;
     float4x4 hdr_unused_view_projection;
     float4 hdr_unused_ssr_controls;
@@ -41,7 +41,13 @@ cbuffer PostUniforms : register(b0, space3)
     float4 hdr_unused_ssr_hit_options;
     float4 hdr_tone;
     float4 hdr_misc;
+#endif
+#if BTBH_CEL
+    // RFC 0036 (since 0.44.0, decision 19): the cel look's grading (btbh_cel_grade_pack: vibrance, keep saturation,
+    // the compression's start, the posterize levels), which only the _cel twins declare: its vibrance and tone run
+    // before the table, its posterize in the output pass after it.
     float4 cel_grade;
+#endif
 };
 
 struct FragmentInput
@@ -60,6 +66,7 @@ float3 grade_lut(float3 color)
     const float lut_size = 64.0f;
     const float tiles_per_row = 8.0f;
     const float texture_size = 512.0f;
+#if BTBH_CEL
     const float3 prepared = btbh_prepare_lut_input_graded(
         color,
         tonemap_mode,
@@ -69,6 +76,16 @@ float3 grade_lut(float3 color)
         saturation,
         cel_grade
     );
+#else
+    const float3 prepared = btbh_prepare_lut_input(
+        color,
+        tonemap_mode,
+        tonemap_white,
+        exposure,
+        contrast,
+        saturation
+    );
+#endif
     const float3 raw = saturate(pow(max(prepared, 0.0f), 1.0f / 2.2f));
     const float blue_index = raw.b * (lut_size - 1.0f);
     const float lower_index = floor(blue_index);

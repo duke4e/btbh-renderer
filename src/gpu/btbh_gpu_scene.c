@@ -347,7 +347,8 @@ typedef struct BTBHGPUSceneRCASHDRUniforms {
 } BTBHGPUSceneRCASHDRUniforms;
 
 /* RFC 0017: the post tail's pipelines that write the frame format, one set a class (SDR, HDR): output, tilt-shift,
-   LUT, CAS, FSR 1's EASU and RCAS, Lanczos, SMAA's blend, FXAA. */
+   LUT, CAS, FSR 1's EASU and RCAS, Lanczos, SMAA's blend, FXAA; and since 0.44.0 (RFC 0036, decision 19) the _cel
+   twins of the output, LUT and tilt-shift passes, which a frame that grades draws with. */
 typedef struct BTBHGPUSceneTailPipelines {
     SDL_GPUGraphicsPipeline *post;
     SDL_GPUGraphicsPipeline *lut;
@@ -358,6 +359,9 @@ typedef struct BTBHGPUSceneTailPipelines {
     SDL_GPUGraphicsPipeline *rcas;
     SDL_GPUGraphicsPipeline *smaa_blend;
     SDL_GPUGraphicsPipeline *fxaa;
+    SDL_GPUGraphicsPipeline *cel_post;
+    SDL_GPUGraphicsPipeline *cel_lut;
+    SDL_GPUGraphicsPipeline *cel_tilt_shift;
 } BTBHGPUSceneTailPipelines;
 
 /* Bloom mip chain below the render resolution: level 0 is half size. */
@@ -702,6 +706,24 @@ typedef struct BTBHGPUSceneWaterFlowPipelines {
         [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
 } BTBHGPUSceneWaterFlowPipelines;
 
+/* RFC 0036 (0.44.0, decision 19): the cel look's _cel twins' pipelines (production_model*_cel*.frag), which a frame
+   whose look has a shading bit (BTBHGPUSceneFrameSetup.cel_files) draws with wherever it would draw one of the 24 full
+   files (never with the fast unlit shader, a lean file, a _flow twin, a lit particle or an IN_VOLUMES variant):
+   - sets: [0 the plain files, 1 the cover's][0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with
+     a table][0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed], indexed within as model_pipelines;
+   - prepassed: the prepassed batches' opaque twins, as BTBHGPUScenePrepassPipelines.opaque;
+   - equal and faded: the height fade's, as BTBHGPUSceneHeightFadePipelines' (the _cel_fade files for faded).
+   Made by the first frame or prewarm that draws a twin, so a host that never turns the look's shading on holds none. */
+typedef struct BTBHGPUSceneCelPipelines {
+    BTBHGPUSceneModelPipelineSet sets[2][5][3];
+    SDL_GPUGraphicsPipeline *prepassed[2][BTBH_GPU_SCENE_PREPASS_KIND_COUNT][3]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+    SDL_GPUGraphicsPipeline *equal[2][BTBH_GPU_SCENE_PREPASS_KIND_COUNT][3]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+    SDL_GPUGraphicsPipeline *faded[2][BTBH_GPU_SCENE_PREPASS_KIND_COUNT][3]
+        [BTBH_GPU_SCENE_COLOR_TARGET_VARIANT_COUNT][BTBH_GPU_SCENE_CULL_COUNT];
+} BTBHGPUSceneCelPipelines;
+
 /* RFC 0022 (since 0.24.0, BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS): the lean file a lean frame's lit batches draw with
    (btbh_gpu_scene_lean_set), the lean pipelines' shadow set; since 0.36.0 (RFC 0032) its low two bits, and LAMPS on
    them the shadow set's _lamps twin (BTBH_GPU_SCENE_POST_LEAN_LAMPS). LEAN_OFF: not a lean frame. */
@@ -879,7 +901,10 @@ typedef enum BTBHGPUSceneViewPipeline {
     BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_TRACE = 8,
     BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_TEMPORAL = 9,   /* (0.20.0's denoise until 0.22.0) */
     BTBH_GPU_SCENE_VIEW_PIPELINE_SSR_UPSAMPLE = 10,
-    BTBH_GPU_SCENE_VIEW_PIPELINE_COUNT = 11
+    /* RFC 0036 (0.44.0, decision 19): the resolves' _cel twins (the cel look's AO steps). */
+    BTBH_GPU_SCENE_VIEW_PIPELINE_SSAO_RESOLVE_CEL = 11,
+    BTBH_GPU_SCENE_VIEW_PIPELINE_HBAO_RESOLVE_CEL = 12,
+    BTBH_GPU_SCENE_VIEW_PIPELINE_COUNT = 13
 } BTBHGPUSceneViewPipeline;
 
 /* RFC 0021 (since 0.20.0): the half-size reflections' passes for one view (BTBHGPUSceneRuntime.ssr_half_pipelines),
@@ -1011,6 +1036,8 @@ struct BTBHGPUSceneRuntime {
     uint32_t height_fade_frame;
     /* RFC 0035 (0.43.0): NULL until a batch that draws its water flow (a frame's or a prewarm's) made them. */
     BTBHGPUSceneWaterFlowPipelines *water_flow_pipelines;
+    /* RFC 0036 (0.44.0, decision 19): NULL until a frame or prewarm with the cel look's shading drew a _cel twin. */
+    BTBHGPUSceneCelPipelines *cel_pipelines;
     /* RFC 0022 phase 2 (since 0.25.0): whether the runtime holds the device's baked surface detail
        (BTBHGPUDevice.lean_detail_texture and _sampler, counted in its lean_detail_users), which its first lean pipeline
        (a frame's or a prewarm's) takes, baking it if the device has none (btbh_gpu_scene_lean_detail_bake); false
@@ -1057,6 +1084,15 @@ struct BTBHGPUSceneRuntime {
     SDL_GPUGraphicsPipeline *upscale_fsr_easu_pipeline;
     SDL_GPUGraphicsPipeline *upscale_fsr_rcas_pipeline;
     SDL_GPUGraphicsPipeline *post_pipeline;
+    /* RFC 0036 (0.44.0, decision 19): the _cel twins of the output, LUT and tilt-shift passes (the tail's class,
+       stashed with it: BTBHGPUSceneTailPipelines) and of the occlusion resolves, which a frame whose look grades
+       (btbh_cel_grades) or has AO_STEPS draws with in their place; made beside the plain ones by such a frame or by a
+       prewarm with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS (btbh_gpu_scene_ensure_cel_post_pipelines). */
+    SDL_GPUGraphicsPipeline *cel_post_pipeline;
+    SDL_GPUGraphicsPipeline *cel_post_lut_pipeline;
+    SDL_GPUGraphicsPipeline *cel_post_tilt_shift_pipeline;
+    SDL_GPUGraphicsPipeline *cel_hbao_resolve_pipeline;
+    SDL_GPUGraphicsPipeline *cel_ssao_resolve_pipeline;
     SDL_GPUGraphicsPipeline *smaa_edge_pipelines[
         BTBH_GPU_SCENE_SMAA_QUALITY_COUNT
     ];
@@ -4045,6 +4081,89 @@ static bool btbh_gpu_scene_ensure_ssao_resolve_pipeline(
     return true;
 }
 
+/* RFC 0036 (0.44.0, decision 19): a post-tail or resolve file's _cel twin (`stem`_cel.frag), beside the host's post
+   fragment shader, and its file check: the twins are new in 0.44.0, so a missing one fails naming it. */
+static bool btbh_gpu_scene_cel_post_path(
+    const char *post_fragment_shader_path,
+    const char *stem,
+    BTBHGPUShaderFormat shader_format,
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY],
+    BTBHGPUSceneReport *report
+) {
+    char filename[128];
+    (void)snprintf(filename, sizeof(filename), "%s_cel.frag.%s", stem,
+        shader_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    if (!btbh_gpu_scene_sibling_path(post_fragment_shader_path, filename, path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "A cel frame's post shader path is too long");
+        return false;
+    }
+    SDL_PathInfo info;
+    if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0u) {
+        btbh_gpu_scene_file_error(report, "A cel frame's post shader (the cel look's _cel twin)",
+            "is missing (build the shaders from 0.44.0 or later)", path);
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0036 (0.44.0, decision 19): the _cel twins a frame draws with in place of the post tail's files (grade: the
+   output, LUT and tilt-shift passes of the runtime's tail class, into swapchain_format as the plain ones) and of the
+   occlusion resolves it runs (ssao_resolve, hbao), made where missing beside the plain ones, which the frame makes as
+   before. False with the report set when one can't be made. */
+static bool btbh_gpu_scene_ensure_cel_post_pipelines(
+    BTBHGPUWindow *window,
+    const char *post_vertex_shader_path,
+    const char *post_fragment_shader_path,
+    BTBHGPUShaderFormat shader_format,
+    SDL_GPUTextureFormat swapchain_format,
+    bool grade,
+    bool ssao_resolve,
+    bool hbao,
+    BTBHGPUSceneReport *report
+) {
+    BTBHGPUSceneRuntime *runtime = window->scene_runtime;
+    const SDL_GPUColorTargetBlendState over = btbh_gpu_scene_hbao_over_blend();
+    const struct {
+        bool wanted;
+        const char *stem;
+        SDL_GPUTextureFormat format;
+        uint32_t sampler_count;
+        bool over;
+        SDL_GPUGraphicsPipeline **pipeline;
+    } twins[5] = {
+        {grade, runtime->tail_hdr ? "production_post_hdr" : "production_post", swapchain_format, 1u, false,
+            &runtime->cel_post_pipeline},
+        {grade, runtime->tail_hdr ? "production_lut_hdr" : "production_lut", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+            2u, false, &runtime->cel_post_lut_pipeline},
+        {grade, runtime->tail_hdr ? "production_tilt_shift_hdr" : "production_tilt_shift", swapchain_format, 1u, false,
+            &runtime->cel_post_tilt_shift_pipeline},
+        {ssao_resolve, "production_ssao_resolve", runtime->scene_color_format, 7u, false,
+            &runtime->cel_ssao_resolve_pipeline},
+        {hbao, "production_hbao_resolve", runtime->scene_color_format, 6u, true, &runtime->cel_hbao_resolve_pipeline},
+    };
+    for (uint32_t index = 0u; index < 5u; ++index) {
+        if (!twins[index].wanted || *twins[index].pipeline != NULL) {
+            continue;
+        }
+        char path[BTBH_GPU_SCENE_PATH_CAPACITY];
+        if (!btbh_gpu_scene_cel_post_path(post_fragment_shader_path, twins[index].stem, shader_format, path, report) ||
+            !btbh_gpu_scene_create_fullscreen_pipeline_blended(
+                window,
+                post_vertex_shader_path,
+                path,
+                shader_format,
+                twins[index].format,
+                twins[index].sampler_count,
+                twins[index].over ? &over : NULL,
+                twins[index].pipeline,
+                report
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool btbh_gpu_scene_ensure_scene_distance_pipeline(
     BTBHGPUWindow *window,
     const char *post_vertex_shader_path,
@@ -4792,7 +4911,8 @@ static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *bat
    lean_set (a BTBHGPUSceneLeanSet), in a lean frame its lean twin (BTBHGPUSceneLeanPipelines.prepassed, NULL until the
    lean sets were made; a prepassed batch is opaque and never fast unlit). RFC 0035 (0.43.0): flow, it draws its water
    flow (btbh_gpu_scene_batch_flows): its _flow twin (BTBHGPUSceneWaterFlowPipelines.prepassed, NULL until the flow's
-   sets were made). */
+   sets were made). RFC 0036 (0.44.0): cel, the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files): otherwise
+   its twin's (BTBHGPUSceneCelPipelines.prepassed, NULL until the twins' sets were made). */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
     uint32_t target_set,
@@ -4803,7 +4923,8 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     const BTBHGPUSceneGeometryBatch *batch,
     bool cover,
     bool flow,
-    uint32_t lean_set
+    uint32_t lean_set,
+    bool cel
 ) {
     const uint32_t color_target_variant =
         btbh_gpu_scene_color_target_variant(target_set, temporal, radiance_cascades_active);
@@ -4823,6 +4944,13 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
         return &runtime->water_flow_pipelines->prepassed[btbh_gpu_scene_prepass_kind(batch)][shadow_set]
             [color_target_variant][(uint32_t)batch->cull_mode];
     }
+    if (cel) {
+        if (runtime->cel_pipelines == NULL) {
+            return NULL;
+        }
+        return &runtime->cel_pipelines->prepassed[cover ? 1u : 0u][btbh_gpu_scene_prepass_kind(batch)][shadow_set]
+            [color_target_variant][(uint32_t)batch->cull_mode];
+    }
     return &runtime->prepass_pipelines->opaque[cover ? 1u : 0u][btbh_gpu_scene_prepass_kind(batch)][shadow_set]
         [color_target_variant][(uint32_t)batch->cull_mode];
 }
@@ -4831,7 +4959,9 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
    with fade BTBH_GPU_SCENE_FADE_EQUAL its EQUAL one (equal, or in a lean frame lean_equal), with
    BTBH_GPU_SCENE_FADE_FILES its _fade file's (faded, lean_faded); by its cover variant, its static vertex shader
    (btbh_gpu_scene_prepass_kind), the frame's shadow set or lean set, the colour target variant and its cull mode. A
-   faded batch is opaque, LESS, without a stencil and never fast unlit or skinned, so nothing else picks it. */
+   faded batch is opaque, LESS, without a stencil and never fast unlit or skinned, so nothing else picks it. RFC 0036
+   (0.44.0): cel, the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files): outside a lean frame the twins'
+   (BTBHGPUSceneCelPipelines.equal and faded, NULL until the twins' sets were made). */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_height_fade_slot(
     BTBHGPUSceneRuntime *runtime,
     uint32_t target_set,
@@ -4842,17 +4972,28 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_height_fade_slot(
     const BTBHGPUSceneGeometryBatch *batch,
     bool cover,
     uint32_t lean_set,
-    uint32_t fade
+    uint32_t fade,
+    bool cel
 ) {
-    BTBHGPUSceneHeightFadePipelines *sets = runtime->height_fade_pipelines;
-    if (sets == NULL) {
-        return NULL;
-    }
     const uint32_t color_target_variant =
         btbh_gpu_scene_color_target_variant(target_set, temporal, radiance_cascades_active);
     const uint32_t kind = btbh_gpu_scene_prepass_kind(batch);
     const uint32_t cull = (uint32_t)batch->cull_mode;
     const bool equal = fade == BTBH_GPU_SCENE_FADE_EQUAL;
+    if (cel && lean_set == BTBH_GPU_SCENE_LEAN_OFF) {
+        BTBHGPUSceneCelPipelines *twins = runtime->cel_pipelines;
+        if (twins == NULL) {
+            return NULL;
+        }
+        const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+        return equal
+            ? &twins->equal[cover ? 1u : 0u][kind][shadow_set][color_target_variant][cull]
+            : &twins->faded[cover ? 1u : 0u][kind][shadow_set][color_target_variant][cull];
+    }
+    BTBHGPUSceneHeightFadePipelines *sets = runtime->height_fade_pipelines;
+    if (sets == NULL) {
+        return NULL;
+    }
     if (lean_set != BTBH_GPU_SCENE_LEAN_OFF) {
         return equal
             ? &sets->lean_equal[kind][lean_set][color_target_variant][cull]
@@ -4880,7 +5021,10 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     /* RFC 0035 (0.43.0): the batch draws its water flow (btbh_gpu_scene_batch_flows): its _flow twin's pipeline. */
     bool flow,
     /* RFC 0022: a BTBHGPUSceneLeanSet; in a lean frame a lit batch's pipeline is its lean set's (cover ignored). */
-    uint32_t lean_set
+    uint32_t lean_set,
+    /* RFC 0036 (0.44.0): the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files): a batch a full file would
+       draw takes its twin's pipeline. */
+    bool cel
 ) {
     const uint32_t blend = (uint32_t)batch->blend_mode;
     const uint32_t depth = (uint32_t)batch->depth_compare;
@@ -4941,6 +5085,21 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
         return &runtime->water_flow_pipelines->sets[kind][shadow_set]
             [color_target_variant][blend][depth][transparent]
             [cull][stencil][fast_unlit];
+    }
+    if (cel && fast_unlit == 0u) {
+        /* RFC 0036 (0.44.0): the _cel twins' pipelines (the plain files' or the cover's); NULL until the first batch
+           that draws one made their sets (btbh_gpu_scene_ensure_model_pipeline). */
+        if (runtime->cel_pipelines == NULL) {
+            return NULL;
+        }
+        const bool table = !animated && btbh_gpu_world_detail_table_active(batch);
+        const uint32_t kind = animated
+            ? 1u
+            : (btbh_gpu_height_lift_active(batch) ? (table ? 4u : 3u) : (table ? 2u : 0u));
+        const uint32_t shadow_set = !shadows_active ? 2u : (omni_shadows_active ? 0u : 1u);
+        return &runtime->cel_pipelines->sets[cover ? 1u : 0u][kind][shadow_set]
+            [color_target_variant][blend][depth][transparent]
+            [cull][stencil][0];
     }
     if (cover) {
         /* RFC 0020: the cover variants' pipelines; NULL until the first batch that draws one made their sets
@@ -5219,6 +5378,44 @@ static bool btbh_gpu_scene_water_flow_fragment_shader_path(
     if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0u) {
         btbh_gpu_scene_file_error(report, "A flowing batch's fragment shader (a water_flow's _flow twin)",
             "is missing (build the shaders from 0.43.0 or later)", path);
+        return false;
+    }
+    return true;
+}
+
+/* RFC 0036 (0.44.0, decision 19): the _cel twin a batch takes in a frame that draws them, beside the host's fragment
+   shader: the sibling, with _cel before .frag (before _fade.frag for `faded`, a faded batch the prepass doesn't draw),
+   of the full file the frame picks for it (by the cover, the cascades and the shadow set, as
+   btbh_gpu_scene_variant_fragment_shader_path and btbh_gpu_scene_height_fade_fragment_shader_path pick it), and its
+   file check: the twins are new in 0.44.0, so a missing one fails the present or prewarm naming it, rather than draw
+   without the look. Read when its pipeline is made (once per pipeline). False with the report set when the path is too
+   long or the file isn't there. */
+static bool btbh_gpu_scene_cel_fragment_shader_path(
+    const char *fragment_shader_path,
+    BTBHGPUShaderFormat project_format,
+    bool shadows_active,
+    bool omni_shadows_active,
+    bool radiance_cascades_active,
+    bool cover,
+    bool faded,
+    char path[BTBH_GPU_SCENE_PATH_CAPACITY],
+    BTBHGPUSceneReport *report
+) {
+    char filename[128];
+    (void)snprintf(filename, sizeof(filename), "production_model%s%s%s_cel%s.frag.%s",
+        cover ? "_cover" : "",
+        radiance_cascades_active ? "_rc" : "",
+        !shadows_active ? "_unshadowed" : (omni_shadows_active ? "" : "_2d_shadows"),
+        faded ? "_fade" : "",
+        project_format == BTBH_GPU_SHADER_FORMAT_METALLIB ? "metallib" : "spv");
+    if (!btbh_gpu_scene_sibling_path(fragment_shader_path, filename, path)) {
+        btbh_gpu_scene_error(report, BTBH_GPU_INVALID_ARGUMENT, "A cel batch's fragment shader path is too long");
+        return false;
+    }
+    SDL_PathInfo info;
+    if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_FILE || info.size == 0u) {
+        btbh_gpu_scene_file_error(report, "A cel batch's fragment shader (the cel look's _cel twin)",
+            "is missing (build the shaders from 0.44.0 or later)", path);
         return false;
     }
     return true;
@@ -5789,6 +5986,9 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
        draw: the frame's file's _fade sibling (btbh_gpu_scene_height_fade_fragment_shader_path). Both in the fade's sets
        (`prepassed` false). */
     uint32_t height_fade,
+    /* RFC 0036 (0.44.0, decision 19): the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files, or a prewarm's
+       other set): a batch a full file would draw takes its twin. */
+    bool cel_files,
     BTBHGPUSceneReport *report
 ) {
     BTBHGPUSceneStencilVariant stencil_variant;
@@ -5811,6 +6011,10 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         !(!animated && btbh_gpu_particle_lit(batch)) &&
         !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit, flow);
     const uint32_t batch_lean_set = lean ? lean_set : (uint32_t)BTBH_GPU_SCENE_LEAN_OFF;
+    /* RFC 0036 (0.44.0, decision 19): in a frame that draws the _cel twins, a batch a full file would draw takes its
+       twin (not a lean file, a _flow twin, the fast unlit shader, a lit particle or an IN_VOLUMES variant). */
+    const bool cel = cel_files && !lean && !flow && !volumes && !(!animated && btbh_gpu_particle_lit(batch)) &&
+        !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit, flow);
     SDL_GPUGraphicsPipeline **slot = height_fade != BTBH_GPU_SCENE_FADE_NONE
         ? btbh_gpu_scene_height_fade_slot(
             window->scene_runtime,
@@ -5822,7 +6026,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             batch,
             cover,
             batch_lean_set,
-            height_fade
+            height_fade,
+            cel
         )
         : prepassed
         ? btbh_gpu_scene_prepassed_pipeline_slot(
@@ -5835,7 +6040,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             batch,
             cover,
             flow,
-            batch_lean_set
+            batch_lean_set,
+            cel
         )
         : btbh_gpu_scene_pipeline_slot(
             window->scene_runtime,
@@ -5851,7 +6057,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             cover,
             volumes,
             flow,
-            batch_lean_set
+            batch_lean_set,
+            cel
         );
     if (slot != NULL && *slot != NULL) {
         return true;
@@ -5862,6 +6069,61 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     if (lean && !btbh_gpu_scene_lean_detail_take(window, fragment_shader_path, post_vertex_shader_path, project_format,
             report)) {
         return false;
+    }
+    if (slot == NULL && cel) {
+        /* RFC 0036 (0.44.0): the first batch that draws a _cel twin makes the twins' sets (its slot is there, faded,
+           prepassed or not). */
+        window->scene_runtime->cel_pipelines =
+            (BTBHGPUSceneCelPipelines *)calloc(1u, sizeof(BTBHGPUSceneCelPipelines));
+        if (window->scene_runtime->cel_pipelines == NULL) {
+            btbh_gpu_scene_error(report, BTBH_GPU_PLATFORM_FAILURE, "Could not allocate the cel look's pipelines");
+            return false;
+        }
+        slot = height_fade != BTBH_GPU_SCENE_FADE_NONE
+            ? btbh_gpu_scene_height_fade_slot(
+                window->scene_runtime,
+                target_set,
+                temporal,
+                radiance_cascades_active,
+                shadows_active,
+                omni_shadows_active,
+                batch,
+                cover,
+                batch_lean_set,
+                height_fade,
+                cel
+            )
+            : prepassed
+            ? btbh_gpu_scene_prepassed_pipeline_slot(
+                window->scene_runtime,
+                target_set,
+                temporal,
+                radiance_cascades_active,
+                shadows_active,
+                omni_shadows_active,
+                batch,
+                cover,
+                flow,
+                batch_lean_set,
+                cel
+            )
+            : btbh_gpu_scene_pipeline_slot(
+                window->scene_runtime,
+                target_set,
+                temporal,
+                radiance_cascades_active,
+                cascades_fast_unlit,
+                shadows_active,
+                omni_shadows_active,
+                animated,
+                batch,
+                stencil_variant,
+                cover,
+                volumes,
+                flow,
+                batch_lean_set,
+                cel
+            );
     }
     if (slot == NULL && height_fade != BTBH_GPU_SCENE_FADE_NONE) {
         /* RFC 0028 (0.31.0): the first faded batch makes the fade's sets. */
@@ -5881,7 +6143,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             batch,
             cover,
             batch_lean_set,
-            height_fade
+            height_fade,
+            cel
         );
     }
     if (slot == NULL && lean) {
@@ -5908,7 +6171,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                 batch,
                 cover,
                 flow,
-                batch_lean_set
+                batch_lean_set,
+                cel
             )
             : btbh_gpu_scene_pipeline_slot(
                 window->scene_runtime,
@@ -5924,7 +6188,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                 cover,
                 volumes,
                 flow,
-                batch_lean_set
+                batch_lean_set,
+                cel
             );
     }
     if (slot == NULL && volumes) {
@@ -5953,7 +6218,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             cover,
             volumes,
             flow,
-            batch_lean_set
+            batch_lean_set,
+            cel
         );
     }
     if (!animated && btbh_gpu_particle_lit(batch)) {
@@ -6023,7 +6289,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                 batch,
                 cover,
                 flow,
-                batch_lean_set
+                batch_lean_set,
+                cel
             )
             : btbh_gpu_scene_pipeline_slot(
                 window->scene_runtime,
@@ -6039,7 +6306,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
                 cover,
                 volumes,
                 flow,
-                batch_lean_set
+                batch_lean_set,
+                cel
             );
     }
     if (slot == NULL && cover) {
@@ -6068,7 +6336,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             cover,
             volumes,
             flow,
-            batch_lean_set
+            batch_lean_set,
+            cel
         );
     }
     if (slot == NULL) {
@@ -6097,7 +6366,8 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             cover,
             volumes,
             flow,
-            batch_lean_set
+            batch_lean_set,
+            cel
         );
     }
     const bool fast_unlit = btbh_gpu_scene_batch_fast_unlit(
@@ -6132,7 +6402,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
     }
     /* RFC 0028 (0.31.0): a faded batch the prepass doesn't draw takes that file's _fade sibling instead, which must be
        there. */
-    if (height_fade == BTBH_GPU_SCENE_FADE_FILES &&
+    if (height_fade == BTBH_GPU_SCENE_FADE_FILES && !cel &&
         (!btbh_gpu_scene_height_fade_fragment_shader_path(
             fragment_shader_path,
             project_format,
@@ -6154,6 +6424,22 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
             shadows_active,
             omni_shadows_active,
             radiance_cascades_active,
+            variant_fragment_shader_path,
+            report
+        )) {
+        return false;
+    }
+    /* RFC 0036 (0.44.0, decision 19): a batch that draws a _cel twin takes it instead (it must be there): the _cel_fade
+       one for a faded batch the prepass doesn't draw. */
+    if (cel &&
+        !btbh_gpu_scene_cel_fragment_shader_path(
+            fragment_shader_path,
+            project_format,
+            shadows_active,
+            omni_shadows_active,
+            radiance_cascades_active,
+            cover,
+            height_fade == BTBH_GPU_SCENE_FADE_FILES,
             variant_fragment_shader_path,
             report
         )) {
@@ -6256,11 +6542,10 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         /* (RFC 0020: the cover variants' fourth, the cover's block. RFC 0019: the fast unlit IN_VOLUMES variant's five more
            textures, the grid and the fields, and its third block. RFC 0022: the lean files read the material's and the
            dig mask's, not the world-detail table's; RFC 0033 phase 3 (0.39.0): the _lamps twins a third, their
-           lights. RFC 0036 (0.44.0): every full file a fourth, the cover's block and the cel look's words; the _flow
-           twins three, as 0.43.0's files.) */
+           lights. RFC 0036 (0.44.0): the _cel twins a fourth, the cover's block and the cel look's words.) */
         fast_unlit
             ? (volumes ? 3u : 2u)
-            : (lean ? ((lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u ? 3u : 2u) : (flow ? 3u : 4u)),
+            : (lean ? ((lean_set & BTBH_GPU_SCENE_LEAN_LAMPS) != 0u ? 3u : 2u) : ((cover || cel) ? 4u : 3u)),
         target_set,
         temporal,
         batch,
@@ -9012,8 +9297,15 @@ static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_height_fade_fields[] 
 };
 
 /* (RFC 0020, 0.18.0: the cover's block, fragment slot 3.) */
-/* (RFC 0036, 0.44.0: slot 3 is the cover's block and the cel look's words.) */
 static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_fields[] = {
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, color_roughness),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, facing),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, relief),
+    BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverUniforms, pattern),
+};
+
+/* (RFC 0036, 0.44.0: the _cel twins' slot 3, the cover's block and the cel look's words.) */
+static const BTBHGPUSceneRunVerifyField btbh_gpu_scene_run_cover_cel_fields[] = {
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cover.color_roughness),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cover.facing),
     BTBH_GPU_SCENE_RUN_FIELD(BTBHGPUCoverCelUniforms, cover.relief),
@@ -9064,7 +9356,9 @@ static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_table_layout =
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_particle_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUSceneParticleFrameUniforms", btbh_gpu_scene_run_particle_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_cover_layout =
-    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUCoverCelUniforms", btbh_gpu_scene_run_cover_fields);
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUCoverUniforms", btbh_gpu_scene_run_cover_fields);
+static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_cover_cel_layout =
+    BTBH_GPU_SCENE_RUN_LAYOUT("BTBHGPUCoverCelUniforms", btbh_gpu_scene_run_cover_cel_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_volume_in_layout =
     BTBH_GPU_SCENE_RUN_LAYOUT("BTBHVolumeInUniforms", btbh_gpu_scene_run_volume_in_fields);
 static const BTBHGPUSceneRunVerifyLayout btbh_gpu_scene_run_soft_fade_layout =
@@ -12622,11 +12916,22 @@ typedef struct BTBHGPUSceneFrameSetup {
     const BTBHGPUSceneCover *cover;
     BTBHGPUCoverUniforms cover_uniforms;
     /* RFC 0036 (since 0.44.0): the window's cel look's shading bits the frame's opaque draws take (btbh_cel_shading; 0
-       on a lean frame, whose files don't read them, and without a look) and fragment slot 3's whole block for the full
-       scene files: the cover's (cover_uniforms) and the look's words (btbh_cel_pack), the same for every pass and view
-       of the frame. */
+       on a lean frame, whose files don't read them, and without a look) and fragment slot 3's whole block for the _cel
+       twins: the cover's (cover_uniforms) and the look's words (btbh_cel_pack), the same for every pass and view of
+       the frame. */
     uint32_t cel_shading;
     BTBHGPUCoverCelUniforms slot3_uniforms;
+    /* RFC 0036 (0.44.0, decision 19): the frame draws its full-file batches with the _cel twins (cel_shading isn't 0:
+       never on a lean frame), whose slot 3 is slot3_uniforms; otherwise with 0.43.0's files, whose cover files' slot 3
+       is cover_uniforms. prewarm_cel_both_variants, BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS in a prewarm's post (set
+       by the prewarm after btbh_gpu_scene_prepare_frame, false in a present): the other set is made too. */
+    bool cel_files;
+    bool prewarm_cel_both_variants;
+    /* RFC 0036 (0.44.0, decision 19): the frame draws the post tail's _cel twins (the look grades: btbh_cel_grades)
+       and the occlusion resolves' (the look has AO_STEPS); lean frames too, whose post tail and resolves are the same
+       passes. */
+    bool cel_grade_files;
+    bool cel_ao_files;
     /* RFC 0019 (lit volumes, phase 1): the window's volumes are drawn (set with a quality, the window's frame, not the
        cascades' debug views), at volume_quality (the setting's, or ANALYTIC on a device without 3D storage textures:
        volume_fallback), for volume_view_count views (the present's or the prewarm's, set after
@@ -12994,7 +13299,7 @@ static bool btbh_gpu_scene_encode_hbao(
         btbh_gpu_scene_render_fullscreen_over(
             command,
             "BTBH HBAO Resolve",
-            runtime->hbao_resolve_pipeline,
+            ao_steps != 0u ? runtime->cel_hbao_resolve_pipeline : runtime->hbao_resolve_pipeline,
             target,
             &hbao_uniforms,
             (uint32_t)sizeof(hbao_uniforms),
@@ -13308,7 +13613,8 @@ static void btbh_gpu_scene_soft_fade_recount(
 /* The clipped screen-space passes' pipelines a clipped frame with these settings draws with, made where missing:
    production_post_view.vert with the SSAO's three (with the SSAO resolve), the HBAO's three, the distance pass's (when
    a batch needs it: a missing one only leaves distance_ready false, as the present's own), the HDR composite's and
-   (RFC 0021) the half-size reflections' three. False, with the report set, when one can't be made. */
+   (RFC 0021) the half-size reflections' three; since 0.44.0 (RFC 0036) the resolves' _cel twins. False, with the
+   report set, when one can't be made. */
 static bool btbh_gpu_scene_ensure_view_pipelines(
     BTBHGPUWindow *window,
     const BTBHGPUSceneFrameSetup *setup,
@@ -13355,6 +13661,12 @@ static bool btbh_gpu_scene_ensure_view_pipelines(
         {"production_ssr_temporal.frag", SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, one, 7u, false,
             setup->ssr_half_active},
         {"production_ssr_upsample.frag", runtime->scene_color_format, one, 7u, true, setup->ssr_half_active},
+        /* RFC 0036 (0.44.0, decision 19): the resolves' _cel twins, for a frame with the cel look's AO steps or a
+           prewarm with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS. */
+        {"production_ssao_resolve_cel.frag", runtime->scene_color_format, one, 7u, false,
+            setup->ssao_resolve_active && (setup->cel_ao_files || setup->prewarm_cel_both_variants)},
+        {"production_hbao_resolve_cel.frag", runtime->scene_color_format, one, 6u, true,
+            setup->hbao_active && (setup->cel_ao_files || setup->prewarm_cel_both_variants)},
     };
     for (uint32_t index = 0u; index < BTBH_GPU_SCENE_VIEW_PIPELINE_COUNT; ++index) {
         if (!passes[index].wanted || runtime->view_pipelines[index] != NULL) {
@@ -13771,7 +14083,9 @@ static bool btbh_gpu_scene_encode_hbao_views(
         btbh_gpu_scene_render_fullscreen_views(
             command,
             "BTBH HBAO Resolve Views",
-            runtime->view_pipelines[BTBH_GPU_SCENE_VIEW_PIPELINE_HBAO_RESOLVE],
+            runtime->view_pipelines[ao_steps != 0u
+                ? BTBH_GPU_SCENE_VIEW_PIPELINE_HBAO_RESOLVE_CEL
+                : BTBH_GPU_SCENE_VIEW_PIPELINE_HBAO_RESOLVE],
             target,
             true,
             blocks,
@@ -14125,6 +14439,9 @@ static void btbh_gpu_scene_swap_tail_pipelines(BTBHGPUSceneRuntime *runtime) {
     held.rcas = runtime->upscale_fsr_rcas_pipeline;
     held.smaa_blend = runtime->smaa_blend_pipeline;
     held.fxaa = runtime->fxaa_pipeline;
+    held.cel_post = runtime->cel_post_pipeline;
+    held.cel_lut = runtime->cel_post_lut_pipeline;
+    held.cel_tilt_shift = runtime->cel_post_tilt_shift_pipeline;
     runtime->post_pipeline = runtime->tail_stash.post;
     runtime->post_lut_pipeline = runtime->tail_stash.lut;
     runtime->post_cas_pipeline = runtime->tail_stash.cas;
@@ -14134,15 +14451,18 @@ static void btbh_gpu_scene_swap_tail_pipelines(BTBHGPUSceneRuntime *runtime) {
     runtime->upscale_fsr_rcas_pipeline = runtime->tail_stash.rcas;
     runtime->smaa_blend_pipeline = runtime->tail_stash.smaa_blend;
     runtime->fxaa_pipeline = runtime->tail_stash.fxaa;
+    runtime->cel_post_pipeline = runtime->tail_stash.cel_post;
+    runtime->cel_post_lut_pipeline = runtime->tail_stash.cel_lut;
+    runtime->cel_post_tilt_shift_pipeline = runtime->tail_stash.cel_tilt_shift;
     runtime->tail_stash = held;
 }
 
 static void btbh_gpu_scene_release_tail_set(SDL_GPUDevice *device, BTBHGPUSceneTailPipelines *set) {
-    SDL_GPUGraphicsPipeline **pipelines[9] = {
+    SDL_GPUGraphicsPipeline **pipelines[12] = {
         &set->post, &set->lut, &set->cas, &set->tilt_shift, &set->lanczos, &set->easu, &set->rcas,
-        &set->smaa_blend, &set->fxaa
+        &set->smaa_blend, &set->fxaa, &set->cel_post, &set->cel_lut, &set->cel_tilt_shift
     };
-    for (uint32_t index = 0u; index < 9u; ++index) {
+    for (uint32_t index = 0u; index < 12u; ++index) {
         if (*pipelines[index] != NULL) {
             SDL_ReleaseGPUGraphicsPipeline(device, *pipelines[index]);
             *pipelines[index] = NULL;
@@ -15454,6 +15774,11 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->cel_shading = lean_frame ? 0u : btbh_cel_shading(&window->cel_look);
     setup->slot3_uniforms.cover = setup->cover_uniforms;
     btbh_cel_pack(setup->cel_shading != 0u ? &window->cel_look : NULL, &setup->slot3_uniforms.cel);
+    /* (Decision 19: the _cel twins with a shading bit, 0.43.0's files without.) */
+    setup->cel_files = setup->cel_shading != 0u;
+    setup->prewarm_cel_both_variants = false;
+    setup->cel_grade_files = btbh_cel_grades(&window->cel_look);
+    setup->cel_ao_files = btbh_cel_ao_steps(&window->cel_look) != 0u;
     /* RFC 0016: BTBH_GPU_SCENE_PREPASS=0 ignores BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS (for measuring). */
     const char *prepass = SDL_getenv("BTBH_GPU_SCENE_PREPASS");
     setup->prepass = !(prepass != NULL && strcmp(prepass, "0") == 0);
@@ -16196,6 +16521,7 @@ static bool btbh_gpu_scene_ensure_model_pipelines(
                             btbh_gpu_scene_batch_lean_set(setup, wanted_batches[wanted]),
                             post_vertex_shader_path,
                             wanted_fades[wanted],
+                            setup->cel_files,
                             report
                         )) {
                         return false;
@@ -18046,6 +18372,18 @@ static bool btbh_gpu_scene_ensure_frame_targets(
             post_fragment_shader_path,
             shader_format,
             frame_context->frame_format,
+            report
+        ) &&
+        /* RFC 0036 (0.44.0, decision 19): the post tail's and the resolves' _cel twins the frame draws with. */
+        btbh_gpu_scene_ensure_cel_post_pipelines(
+            window,
+            post_vertex_shader_path,
+            post_fragment_shader_path,
+            shader_format,
+            frame_context->frame_format,
+            setup->cel_grade_files,
+            setup->ssao_resolve_active && setup->cel_ao_files,
+            setup->hbao_active && setup->cel_ao_files,
             report
         ) &&
         /* The refracting batches' copy of the scene. */
@@ -21905,7 +22243,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 free(bone_offsets);
                 return report->result;
             }
-            /* RFC 0036 (since 0.44.0): the resolve's blocks, the post block then the cel look's AO steps. */
+            /* RFC 0036 (since 0.44.0): the resolve's blocks, the post block then the cel look's AO steps, which only
+               the resolve's _cel twin reads (drawn in its place when they aren't 0, decision 19). */
             BTBHGPUSSAOResolveUniforms resolve_uniforms;
             SDL_zero(resolve_uniforms);
             resolve_uniforms.post = post_uniforms;
@@ -21921,7 +22260,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     ? btbh_gpu_scene_render_fullscreen_views(
                         command,
                         "BTBH SSAO Resolve Views",
-                        runtime->view_pipelines[BTBH_GPU_SCENE_VIEW_PIPELINE_SSAO_RESOLVE],
+                        runtime->view_pipelines[resolve_uniforms.ao_resolve[0] != 0.0f
+                            ? BTBH_GPU_SCENE_VIEW_PIPELINE_SSAO_RESOLVE_CEL
+                            : BTBH_GPU_SCENE_VIEW_PIPELINE_SSAO_RESOLVE],
                         runtime->ssao_resolved_texture,
                         false,
                         view_resolve_uniforms,
@@ -21935,7 +22276,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                     : btbh_gpu_scene_render_fullscreen(
                         command,
                         "BTBH SSAO Resolve",
-                        runtime->ssao_resolve_pipeline,
+                        resolve_uniforms.ao_resolve[0] != 0.0f
+                            ? runtime->cel_ssao_resolve_pipeline
+                            : runtime->ssao_resolve_pipeline,
                         runtime->ssao_resolved_texture,
                         &resolve_uniforms,
                         (uint32_t)sizeof(resolve_uniforms),
@@ -22865,7 +23208,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         batch,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         drawn_lean_set,
-                        batch_fade
+                        batch_fade,
+                        setup.cel_files
                     )
                     : prepassed_batch && !erosion_finder
                     ? *btbh_gpu_scene_prepassed_pipeline_slot(
@@ -22878,7 +23222,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         batch,
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         batch_flow,
-                        drawn_lean_set
+                        drawn_lean_set,
+                        setup.cel_files
                     )
                     : *btbh_gpu_scene_pipeline_slot(
                         window->scene_runtime,
@@ -22894,7 +23239,8 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         batch_volume_variant,
                         batch_flow,
-                        drawn_lean_set
+                        drawn_lean_set,
+                        setup.cel_files
                     );
                 if (run_check) {
                     btbh_gpu_scene_run_verify_pipeline(run_verify, model_pipeline, bound_model_pipeline);
@@ -23187,16 +23533,32 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             extension_uniforms.water_flow_phases
                         );
                     }
-                    /* RFC 0036 (0.44.0): every full scene file (not the fast unlit shader, a lean file or a _flow twin)
-                       declares slot 3, the cover's block then the cel look's words: the pass pushes it whole before the
-                       first batch that draws one, look on or off, so the slot is always bound. */
-                    if (!batch_fast_unlit && !batch_lean && !batch_flow && !cover_pushed) {
+                    /* RFC 0036 (0.44.0, decision 19): in a frame that draws the _cel twins every batch a full file
+                       would draw (not the fast unlit shader, a lean file or a _flow twin) draws its twin, whose slot 3
+                       is the cover's block then the cel look's words: the pass pushes it whole before the first such
+                       batch (the cover's twins read their layers there). Every other frame pushes the cover's block as
+                       0.43.0 did. */
+                    if (setup.cel_files) {
+                        if (!batch_fast_unlit && !batch_lean && !batch_flow && !cover_pushed) {
+                            btbh_gpu_scene_run_push_fragment_uniforms(
+                                run_verify,
+                                command,
+                                3u,
+                                &setup.slot3_uniforms,
+                                (uint32_t)sizeof(setup.slot3_uniforms),
+                                &btbh_gpu_scene_run_cover_cel_layout
+                            );
+                            if (!run_check) {
+                                cover_pushed = true;
+                            }
+                        }
+                    } else if (extension_uniforms.world_detail_mode[2] != 0u && !cover_pushed) {
                         btbh_gpu_scene_run_push_fragment_uniforms(
                             run_verify,
                             command,
                             3u,
-                            &setup.slot3_uniforms,
-                            (uint32_t)sizeof(setup.slot3_uniforms),
+                            &setup.cover_uniforms,
+                            (uint32_t)sizeof(setup.cover_uniforms),
                             &btbh_gpu_scene_run_cover_layout
                         );
                         if (!run_check) {
@@ -23646,11 +24008,13 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
        0.21.0 the highlight saturation); RCAS takes the tail's peak. An SDR frame's take the post block, as before. The
        block is pushed whole by each pass (btbh_gpu_scene_render_fullscreen keeps no copy), so nothing caches it. */
     /* RFC 0036 (since 0.44.0): every frame's take the 320-byte block, the cel look's grading at its end (zero without
-       GRADE), which the post tail's SDR files read too. */
+       GRADE), which only the _cel twins read: a frame that grades (btbh_cel_grades) draws its LUT, tilt-shift and
+       output passes with them (decision 19); the plain files read the block as 0.43.0's did. */
     BTBHGPUPostHDRUniforms post_hdr_uniforms;
     SDL_zero(post_hdr_uniforms);
     post_hdr_uniforms.post = post_uniforms;
     btbh_cel_grade_pack(&window->cel_look, post_hdr_uniforms.cel_grade);
+    const bool cel_grade = btbh_cel_grades(&window->cel_look);
     const void *post_stage_uniforms = &post_hdr_uniforms;
     uint32_t post_stage_uniform_size = (uint32_t)sizeof(post_hdr_uniforms);
     BTBHGPUSceneRCASHDRUniforms rcas_hdr_uniforms;
@@ -23971,7 +24335,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             btbh_gpu_scene_render_fullscreen(
             command,
             "BTBH Post LUT",
-            runtime->post_lut_pipeline,
+            cel_grade ? runtime->cel_post_lut_pipeline : runtime->post_lut_pipeline,
             runtime->post_ping_texture,
             post_stage_uniforms,
             post_stage_uniform_size,
@@ -24018,7 +24382,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             btbh_gpu_scene_render_fullscreen(
             command,
             "BTBH Post Tilt Shift + Output",
-            runtime->post_tilt_shift_pipeline,
+            cel_grade ? runtime->cel_post_tilt_shift_pipeline : runtime->post_tilt_shift_pipeline,
             tilt_shift_target,
             post_stage_uniforms,
             post_stage_uniform_size,
@@ -24042,7 +24406,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
             btbh_gpu_scene_render_fullscreen(
             command,
             "BTBH Production Output",
-            runtime->post_pipeline,
+            cel_grade ? runtime->cel_post_pipeline : runtime->post_pipeline,
             post_target,
             post_stage_uniforms,
             post_stage_uniform_size,
@@ -25036,6 +25400,25 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
     /* RFC 0028 (0.31.0): BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS, the faded batches' unfaded pipelines too. */
     setup.prewarm_height_fade_both_variants =
         (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS) != 0u;
+    /* RFC 0036 (0.44.0): BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS, the other set of full files too (below). */
+    setup.prewarm_cel_both_variants =
+        (post->prewarm_flags & (uint8_t)BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS) != 0u;
+    /* (Decision 19: with the bit, the post tail's and the resolves' _cel twins too, whatever the look says, in the
+       tail's class and format as the frame's setup made them; lean frames too, which grade and step the occlusion.) */
+    if (setup.prewarm_cel_both_variants &&
+        !btbh_gpu_scene_ensure_cel_post_pipelines(
+            window,
+            post_vertex_shader_path,
+            post_fragment_shader_path,
+            shader_format,
+            window->scene_runtime->tail_format,
+            true,
+            setup.ssao_resolve_active,
+            setup.hbao_active,
+            report
+        )) {
+        return report->result;
+    }
     /* Which geometries are skinned, as the present finds them (the poses are sampled and dropped; no temporal
        palette is kept). */
     uint32_t *bone_offsets = NULL;
@@ -25180,6 +25563,35 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
                 report
             ) ||
             !btbh_gpu_scene_ensure_model_pipelines(
+                window,
+                vertex_shader_path,
+                animated_vertex_shader_path,
+                fast_shadow_fragment_shader_path,
+                fragment_shader_path,
+                unshadowed_fragment_shader_path,
+                post_vertex_shader_path,
+                shader_format,
+                &other,
+                batches,
+                batch_count,
+                bone_offsets,
+                prepared_geometry_count,
+                NULL,
+                true,
+                report
+            )) {
+            free(bone_offsets);
+            return report->result;
+        }
+    }
+    /* RFC 0036 (0.44.0, decision 19): with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS, the other set of full files too
+       (the _cel twins when the window's look has no shading bit, 0.43.0's files when it has), for the same batches,
+       set and targets: turning the look's shading on or off then makes nothing. A lean frame draws neither, so it
+       makes nothing more. A missing twin fails here, naming the file. */
+    if (setup.prewarm_cel_both_variants && setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_OFF) {
+        BTBHGPUSceneFrameSetup other = setup;
+        other.cel_files = !setup.cel_files;
+        if (!btbh_gpu_scene_ensure_model_pipelines(
                 window,
                 vertex_shader_path,
                 animated_vertex_shader_path,
@@ -25352,7 +25764,8 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_internal(
     }
     if (post != NULL && (post->prewarm_flags & (uint8_t)~(uint8_t)(BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS |
                                                        BTBH_GPU_SCENE_PREWARM_NO_CANVAS |
-                                                       BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS)) != 0u) {
+                                                       BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS |
+                                                       BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS)) != 0u) {
         (void)memset(report, 0, sizeof(*report));
         btbh_gpu_scene_error(
             report,
@@ -28046,6 +28459,22 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 window->scene_runtime->ssao_resolve_pipeline
             );
         }
+        /* RFC 0036 (0.44.0, decision 19): the post tail's and the resolves' _cel twins (the other class's tail twins go
+           with the stash). They live apart from their plain siblings, which their ensures may release and make anew. */
+        {
+            SDL_GPUGraphicsPipeline *const cel_pipelines[5] = {
+                window->scene_runtime->cel_post_pipeline,
+                window->scene_runtime->cel_post_lut_pipeline,
+                window->scene_runtime->cel_post_tilt_shift_pipeline,
+                window->scene_runtime->cel_ssao_resolve_pipeline,
+                window->scene_runtime->cel_hbao_resolve_pipeline
+            };
+            for (uint32_t index = 0u; index < 5u; ++index) {
+                if (cel_pipelines[index] != NULL) {
+                    SDL_ReleaseGPUGraphicsPipeline(device, cel_pipelines[index]);
+                }
+            }
+        }
         if (window->scene_runtime->scene_distance_pipeline != NULL) {
             SDL_ReleaseGPUGraphicsPipeline(
                 device,
@@ -28286,6 +28715,14 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
                 sizeof(window->scene_runtime->water_flow_pipelines->prepassed) / sizeof(SDL_GPUGraphicsPipeline *)
             );
         }
+        if (window->scene_runtime->cel_pipelines != NULL) {
+            /* RFC 0036: the _cel twins', all four parts (the struct is pointers alone, without padding). */
+            btbh_gpu_scene_release_pipeline_array(
+                device,
+                (SDL_GPUGraphicsPipeline **)(void *)window->scene_runtime->cel_pipelines,
+                sizeof(BTBHGPUSceneCelPipelines) / sizeof(SDL_GPUGraphicsPipeline *)
+            );
+        }
     }
     free(window->scene_runtime->prepass_pipelines);
     window->scene_runtime->prepass_pipelines = NULL;
@@ -28293,6 +28730,8 @@ void btbh_gpu_window_release_scene(BTBHGPUWindow *window) {
     window->scene_runtime->height_fade_pipelines = NULL;
     free(window->scene_runtime->water_flow_pipelines);
     window->scene_runtime->water_flow_pipelines = NULL;
+    free(window->scene_runtime->cel_pipelines);
+    window->scene_runtime->cel_pipelines = NULL;
     for (uint32_t block = 0u; block < 2u; ++block) {
         free(window->scene_runtime->lean_pipelines[block]);
         window->scene_runtime->lean_pipelines[block] = NULL;

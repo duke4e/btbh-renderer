@@ -2,8 +2,8 @@
 #define BTBH_GPU_CEL_H
 
 /* The cel look on the CPU (RFC 0036 phase 1, since 0.44.0): the setter's checks, the starting set, the words the scene
-   files read in fragment slot 3 after the cover's (BTBHGPUCelUniforms), the post tail's grading float4, the resolves'
-   AO steps and the present's tone check, used by the renderer and the tests; and the shaders' arithmetic
+   files' _cel twins read in fragment slot 3 after the cover's (BTBHGPUCelUniforms), the post tail's grading float4,
+   the resolves' AO steps and the present's tone check, used by the renderer and the tests; and the shaders' arithmetic
    (production_model.frag.hlsl's cel path, production_tonemap.hlsli's grade, the output passes' posterize, the resolves'
    steps) in the same order, for the tests. Header only, no SDL. */
 
@@ -46,7 +46,7 @@
 #define BTBH_CEL_DETAIL_GLASS 5u
 #define BTBH_CEL_DETAIL_LAMP_LENS 6u
 
-/* The look's words in the scene files' fragment slot 3, after the cover's 128 bytes (production_model.frag.hlsl's
+/* The look's words in the _cel twins' fragment slot 3, after the cover's 128 bytes (production_model.frag.hlsl's
    SurfaceCover, cel_*). 96 bytes. All zero with no shading bit. */
 typedef struct BTBHGPUCelUniforms {
     uint32_t flags[4];      /* x the look's shading bits; yzw 0 */
@@ -58,7 +58,8 @@ typedef struct BTBHGPUCelUniforms {
     float rim[4];           /* xyz the rim's colour times its strength, w its width */
 } BTBHGPUCelUniforms;
 
-/* Fragment slot 3 of the full scene files: the cover's block, then the look's. 224 bytes, pushed whole once a pass. */
+/* Fragment slot 3 of the _cel twins (decision 19): the cover's block, then the look's. 224 bytes, pushed whole once a
+   pass. */
 typedef struct BTBHGPUCoverCelUniforms {
     BTBHGPUCoverUniforms cover;
     BTBHGPUCelUniforms cel;
@@ -272,6 +273,14 @@ static inline void btbh_cel_grade_pack(const BTBHGPUSceneCelLook *look, float gr
     grade[3] = (float)look->posterize_levels;
 }
 
+/* RFC 0036 decision 19: the frame draws the post tail's _cel twins (a grading word isn't 0); otherwise the plain files,
+   which grade as 0.43.0's did (GRADE with every word 0 draws the same frame). */
+static inline bool btbh_cel_grades(const BTBHGPUSceneCelLook *look) {
+    float grade[4];
+    btbh_cel_grade_pack(look, grade);
+    return grade[0] != 0.0f || grade[1] != 0.0f || grade[2] != 0.0f || grade[3] != 0.0f;
+}
+
 /* PBR Neutral's compression start the frame grades with, above 0 when the look moves it (GRADE and a shoulder); 0 for
    its own (and for the other tone mappers, which refuse the field). */
 static inline float btbh_cel_tone_start(const BTBHGPUSceneCelLook *look, uint32_t tonemap_mode) {
@@ -282,7 +291,8 @@ static inline float btbh_cel_tone_start(const BTBHGPUSceneCelLook *look, uint32_
     return look->tone_shoulder_start;
 }
 
-/* The resolves' AO steps (hbao_options.z, the SSAO resolve's ao_steps.x): 0 none, else 1..8. */
+/* The resolves' AO steps (hbao_options.z, the SSAO resolve's ao_resolve.x): 0 none, else 1..8. Not 0: the frame
+   draws the resolves' _cel twins (decision 19), which read them; 0, the plain files. */
 static inline uint32_t btbh_cel_ao_steps(const BTBHGPUSceneCelLook *look) {
     return look != NULL && (look->flags & (uint32_t)BTBH_GPU_SCENE_CEL_AO_STEPS) != 0u ? look->ao_steps : 0u;
 }

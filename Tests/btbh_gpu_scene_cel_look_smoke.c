@@ -21,10 +21,17 @@
  *   byte for byte the same look's frame with the occlusion off).
  * - The refusals: the tone fields with Reinhard and ACES, through the present and the prewarm (PBR Neutral takes them;
  *   with both 0 Reinhard does too); a refused setter (INK) keeps the look it had; the prewarm takes the look.
+ * - The two sets of pipelines (decision 19), with the shading items, GRADE and AO_STEPS (the SSAO, then the HBAO): a
+ *   fresh window's prewarm with the look off makes the plain files' alone (a prewarm with the look then makes the
+ *   _cel twins': the scene files', the post tail's and the resolve's); with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS
+ *   it makes both, so the prewarm with the look after it makes nothing; the frames with the look off and on after
+ *   either make nothing; a lean prewarm with the bit after them makes the lean files', no scene twin;
+ *   prewarm_flags bit 4 is refused.
  * - BTBH_SMOKE_BENCH=1 (after the checks; =cel, the bench alone): eight coplanar screen-filling lit layers
  *   (LESS_EQUAL: every layer shades every pixel) under the sun's soft shadow at 1920x1080 and 960x600, PBR Neutral, the
  *   look off, on (the starting set) and (with the baseline shaders) through those, in interleaved turns of 20 frames:
- *   the difference over eight is the cost per screen of lit surface.
+ *   the difference over eight is the cost per screen of lit surface. BTBH_CEL_BENCH_LAYERS=1..8 draws fewer layers
+ *   (the frame's post tail weighs more), BTBH_CEL_BENCH_AO=1 or 2 adds the SSAO or the HBAO (their resolves).
  * - BTBH_CEL_LOOK_DUMP=<dir> writes the pictures.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -1466,12 +1473,84 @@ static void check_refusals(SmokeWindow *smoke) {
            "a refused setter keeps the look\n");
 }
 
+static void open_smoke_window(SmokeWindow *smoke, BTBHGPUDevice *device, const char *title,
+    const char *shader_directory);
+static void close_smoke_window(SmokeWindow *smoke);
+
+/* Decision 19's two sets of pipelines, in fresh windows (the runtime holds neither): see the header. The look grades
+   (vibrance, no tone field: any tone mapper takes it) and steps the occlusion, the SSAO's without the bit and the
+   HBAO's with it. */
+static void check_prewarm(BTBHGPUDevice *device) {
+    BTBHGPUSceneCelLook look = shading_look();
+    look.flags |= BTBH_GPU_SCENE_CEL_GRADE | BTBH_GPU_SCENE_CEL_AO_STEPS;
+    look.vibrance = 0.4f;
+    look.tone_keep_saturation = 0.0f;
+    look.tone_shoulder_start = 0.0f;
+    look.posterize_levels = 0u;
+    look.ao_steps = 3u;
+    for (int both = 0; both < 2; ++both) {
+        static SmokeWindow fresh;
+        open_smoke_window(&fresh, device, "BTBH cel look smoke (prewarm)", BTBH_GPU_SMOKE_SHADER_DIR);
+        Scene scene;
+        street_scene(&fresh, false, &scene);
+        scene.post.ssao_enabled = both == 1 ? 2u : 1u;
+        BTBHGPUSceneReport report;
+        scene.post.prewarm_flags = both == 1 ? (uint8_t)BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS : 0u;
+        assert(prewarm_scene(&fresh, &scene, &report) == BTBH_GPU_OK);
+        const uint32_t first = report.prewarm_created_count;
+        set_look(&fresh, &look);
+        scene.post.prewarm_flags = 0u;
+        assert(prewarm_scene(&fresh, &scene, &report) == BTBH_GPU_OK);
+        const uint32_t shaded = report.prewarm_created_count;
+        printf("prewarm (%s): the look off made %u, then the look on %u\n",
+            both == 1 ? "CEL_BOTH_VARIANTS" : "without the bit", first, shaded);
+        assert(first > 0u && (both == 1 ? shaded == 0u : shaded > 0u));
+        BTBHGPUCreationStats before;
+        btbh_gpu_creation_stats(&before);
+        free(render(&fresh, &scene, NULL));
+        free(render(&fresh, &scene, &look));
+        free(render(&fresh, &scene, NULL));
+        BTBHGPUCreationStats after;
+        btbh_gpu_creation_stats(&after);
+        printf("prewarm (%s): the frames off, on and off made %llu pipelines and %llu shaders\n",
+            both == 1 ? "CEL_BOTH_VARIANTS" : "without the bit",
+            (unsigned long long)(after.graphics_pipelines - before.graphics_pipelines),
+            (unsigned long long)(after.shaders - before.shaders));
+        assert(after.graphics_pipelines == before.graphics_pipelines && after.shaders == before.shaders);
+        if (both == 1) {
+            /* (After the window's first prewarm, the look-off one with the bit, which alone made the twins.) A lean
+               prewarm with the bit makes the lean files' (and the post tail's and resolve's twins, made already), no
+               scene twin. */
+            Scene lean = scene;
+            lean.post.flags |= BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS;
+            lean.post.prewarm_flags = (uint8_t)BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS;
+            assert(prewarm_scene(&fresh, &lean, &report) == BTBH_GPU_OK);
+            const uint32_t lean_made = report.prewarm_created_count;
+            lean.post.prewarm_flags = 0u;
+            assert(prewarm_scene(&fresh, &lean, &report) == BTBH_GPU_OK);
+            printf("prewarm: a lean prewarm with CEL_BOTH_VARIANTS made %u, again without it %u\n", lean_made,
+                report.prewarm_created_count);
+            assert(lean_made > 0u && report.prewarm_created_count == 0u);
+            scene.post.prewarm_flags = (uint8_t)(1u << 4);
+            assert(prewarm_scene(&fresh, &scene, &report) == BTBH_GPU_INVALID_ARGUMENT);
+            assert(strstr(report.message, "prewarm_flags") != NULL);
+        }
+        set_look(&fresh, NULL);
+        close_smoke_window(&fresh);
+    }
+    printf("prewarm: the plain files' and the _cel twins' sets, CEL_BOTH_VARIANTS makes both, bit 4 refused\n");
+}
+
 /* ------------------------------------------------------------------------------------------------ the bench */
 
 #define BENCH_ROUNDS 10
 #define BENCH_WARM_FRAMES 3
 #define BENCH_FRAMES 20
 #define BENCH_LAYERS 8u
+
+/* BTBH_CEL_BENCH_LAYERS and BTBH_CEL_BENCH_AO (bench_cel reads them). */
+static uint32_t bench_layers = BENCH_LAYERS;
+static uint8_t bench_ao = 0u;
 
 typedef struct BenchConfig {
     const char *name;
@@ -1499,7 +1578,7 @@ static void bench_turn(BenchConfig *config, BTBHGPUTexture *target) {
     float instances[1][FLOATS];
     instance_at(instances[0], 0.0f, 0.0f, 0.0f, 10.0f, white_colour);
     BTBHGPUSceneGeometryBatch batches[BENCH_LAYERS];
-    for (uint32_t layer = 0u; layer < BENCH_LAYERS; ++layer) {
+    for (uint32_t layer = 0u; layer < bench_layers; ++layer) {
         batches[layer] = plane_batch(smoke);
         batches[layer].flags = BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
         batches[layer].depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
@@ -1508,7 +1587,13 @@ static void bench_turn(BenchConfig *config, BTBHGPUTexture *target) {
     }
     const float sun[3] = { 4.0f, 9.0f, 3.0f };
     const BTBHGPUSceneLighting lighting = scene_lighting(sun, 0.35f, false, true);
-    const BTBHGPUScenePost post = scene_post(BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL);
+    BTBHGPUScenePost post = scene_post(BTBH_GPU_SCENE_TONEMAP_PBR_NEUTRAL);
+    if (bench_ao != 0u) {
+        post.ssao_enabled = bench_ao;
+        post.ssao_radius = 1.2f;
+        post.ssao_intensity = 2.0f;
+        post.ssao_power = 1.5f;
+    }
     SDL_GPUDevice *device = smoke->window->device->gpu;
     uint64_t started = 0u;
     for (int frame = 0; frame < BENCH_WARM_FRAMES + BENCH_FRAMES; ++frame) {
@@ -1526,7 +1611,7 @@ static void bench_turn(BenchConfig *config, BTBHGPUTexture *target) {
             SMOKE_SHADER_FORMAT, target->width, target->height,
             camera.view_projection, camera.right, camera.up, camera.position,
             &lighting, &post, &instances[0][0], 1u, 1u,
-            batches, NULL, NULL, BENCH_LAYERS,
+            batches, NULL, NULL, bench_layers,
             12u, 14u, 20u, 255u, &report);
         if (rendered != BTBH_GPU_OK) {
             fprintf(stderr, "bench: %s\n", report.message);
@@ -1544,6 +1629,14 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
         SDL_GetGPUDeviceProperties(smoke->window->device->gpu), SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
     BTBHGPUSceneCelLook look;
     btbh_gpu_scene_cel_look_defaults(&look);
+    const char *layers = SDL_getenv("BTBH_CEL_BENCH_LAYERS");
+    if (layers != NULL && atoi(layers) >= 1 && atoi(layers) <= (int)BENCH_LAYERS) {
+        bench_layers = (uint32_t)atoi(layers);
+    }
+    const char *ao = SDL_getenv("BTBH_CEL_BENCH_AO");
+    if (ao != NULL && (strcmp(ao, "1") == 0 || strcmp(ao, "2") == 0)) {
+        bench_ao = (uint8_t)atoi(ao);
+    }
     static const uint32_t sizes[2][2] = { { 1920u, 1080u }, { 960u, 600u } };
     for (uint32_t size = 0u; size < 2u; ++size) {
         BTBHGPUTextureReport texture_report;
@@ -1567,9 +1660,10 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
                 bench_turn(&configs[index], index == 2u ? baseline_target : target);
             }
         }
-        printf("bench on %s, %ux%u, PBR Neutral, the sun's soft shadow, %u coplanar screen-filling lit layers "
-            "(LESS_EQUAL), %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1], BENCH_LAYERS,
-            BENCH_ROUNDS, BENCH_FRAMES);
+        printf("bench on %s, %ux%u, PBR Neutral, the sun's soft shadow%s, %u coplanar screen-filling lit layers "
+            "(LESS_EQUAL), %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1],
+            bench_ao == 1u ? ", the SSAO" : (bench_ao == 2u ? ", the HBAO" : ""), bench_layers, BENCH_ROUNDS,
+            BENCH_FRAMES);
         double fastest[3];
         for (uint32_t index = 0u; index < config_count; ++index) {
             BenchConfig *config = &configs[index];
@@ -1579,10 +1673,10 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
                 config->times[config->sample_count / 2u]);
         }
         printf("  per screen of lit surface (the difference over %u): on against off %+.4f ms",
-            BENCH_LAYERS, (fastest[1] - fastest[0]) / BENCH_LAYERS);
+            bench_layers, (fastest[1] - fastest[0]) / bench_layers);
         if (config_count == 3u) {
-            printf("; off against the baseline shaders %+.4f ms (the frame %+.3f ms)",
-                (fastest[0] - fastest[2]) / BENCH_LAYERS, fastest[0] - fastest[2]);
+            printf("; off against the baseline shaders %+.4f ms (the frame %+.4f ms)",
+                (fastest[0] - fastest[2]) / bench_layers, fastest[0] - fastest[2]);
         }
         printf("\n");
         (void)fflush(stdout);
@@ -1710,6 +1804,7 @@ int main(void) {
         check_grade(&smoke);
         check_ao_steps(&smoke);
         check_refusals(&smoke);
+        check_prewarm(device);
     }
     if (bench_only || (bench != NULL && strcmp(bench, "1") == 0)) {
         bench_cel(&smoke, with_baseline ? &baseline : NULL);

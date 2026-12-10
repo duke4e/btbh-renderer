@@ -2946,8 +2946,17 @@ enum {
      * both bits its LESS ones too. A template whose bit the prewarm drops (one the fade refuses) is prewarmed as without
      * the flag; with BTBH_GPU_SCENE_HEIGHT_FADE=0 a faded template's pipelines are its unfaded ones, flag or not. Refused
      * (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.31.0: check BTBH_GPU_SCENE_HAS_HEIGHT_FADE. */
-    BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS = 1u << 2
-    /* (Bit 3 and up: refused by the prewarms.) */
+    BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS = 1u << 2,
+    /* RFC 0036 (since 0.44.0, for Be The Bullet Hell v2, which turns the cel look on and off in its settings): the
+     * prewarm also makes the other set of pipelines the cel look picks (btbh_gpu_window_scene_set_cel_look): the scene
+     * files' _cel twins when the window's look has no shading item, the plain files' when it has, for every template
+     * the full scene files draw, beside the set it makes anyway; and the _cel twins of the post tail and of the
+     * occlusion resolves the frame runs. Turning the look's items on or off then makes nothing. A lean prewarm makes
+     * only the post tail's and the resolves' (the lean files ignore the shading). A missing twin fails the prewarm,
+     * naming the file. Refused (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.44.0: check
+     * BTBH_GPU_SCENE_HAS_CEL_LOOK. */
+    BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS = 1u << 3
+    /* (Bit 4 and up: refused by the prewarms.) */
 };
 /* Defined when BTBH_GPU_SCENE_PREWARM_NO_CANVAS exists and the scene prewarms make the canvas's pipelines (since
    0.27.0). */
@@ -4943,6 +4952,9 @@ BTBHGPUResult btbh_gpu_window_scene_present_instances_with_visibility(
      bit instead of refused (the present still refuses it); since 0.21.1 so is a batch with
      BTBH_GPU_SCENE_BATCH_FLAGS2_BEFORE_VOLUMES that can't take it (opaque, refracting, or with IN_VOLUMES), and since
      0.31.0 (RFC 0028) one with BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE that the fade refuses.
+   - Since 0.44.0 (RFC 0036) the pipelines it makes are those of the set the window's cel look picks (the _cel twins
+     while the look has a shading item, grades or steps the occlusion, btbh_gpu_window_scene_set_cel_look), and with
+     BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS both sets.
    - Since 0.27.0 (asked for by Be The Bullet Hell v2, whose first frame made its canvas's pipelines: 73 ms on its
      Adreno 650) a call that succeeds also makes what the window's first btbh_gpu_window_canvas_present would make
      that doesn't depend on its batches, when the window has no canvas yet and the canvas's shaders sit beside
@@ -5884,8 +5896,17 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    never banded; the radiance cascades' bounce is added after the bands, unbanded. A lean frame
    (BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS) ignores the shading items (the lean files are unchanged); GRADE and
    AO_STEPS apply there too. A look whose flags are 0, NULL and a window that never calls the setter draw byte for byte
-   as without it. The look adds no shader file and no pipeline: switching it, any item or any field, per frame costs
-   nothing but the 192 bytes copied. */
+   as without it.
+   The look draws from compile-time _cel twins (RFC 0036's decision 19), so the files a frame without it draws with
+   are 0.43.0's to the byte and the look off costs nothing: the shading items from twins of the 24 full scene files
+   (production_model*_cel.frag and *_cel_fade.frag; a frame whose look has a shading item draws its full-file batches
+   with them, the excluded ones too, which take the twins' unchanged path), GRADE from twins of the post tail
+   (production_post_cel.frag, production_lut_cel.frag, production_tilt_shift_cel.frag and their _hdr_cel forms; a frame
+   whose grading has a word not 0) and AO_STEPS from twins of the occlusion resolves (production_hbao_resolve_cel.frag,
+   production_ssao_resolve_cel.frag). Changing fields within a set makes nothing; turning the shading, the grading or
+   the AO steps on or off switches the frame to the other set of pipelines, which its first frame makes where missing
+   (a hitch the lazy creation log names; the post tail's and the resolves' are small) unless a prewarm made them: one
+   with the look set as it will be, or one with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS, which makes both. */
 enum {
     BTBH_GPU_SCENE_CEL_BANDS = 1u << 0,
     BTBH_GPU_SCENE_CEL_HARD_SHADOWS = 1u << 1,
@@ -5950,7 +5971,9 @@ typedef struct BTBHGPUSceneCelLook {
 
 /* Sets the cel look the window's following scene presents draw (present_instances, _with_visibility, present_views,
    render_to_target and its target views; one look for every view). It is copied at the call and kept until the next
-   call; NULL (or flags 0) clears it. It changes no pipeline: calling it every frame is fine, and needs no prewarm.
+   call; NULL (or flags 0) clears it. Calling it every frame is fine; a call that turns the shading items, the grading
+   or the AO steps on or off moves the following frames to the other set of pipelines (above): prewarm both
+   (BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS) to switch without a hitch.
    - Refused with BTBH_GPU_INVALID_ARGUMENT, keeping the look it had: a NULL window; an unknown flag; INK or INK_GROUP
      (phase 2's); a float that isn't finite; for an item whose bit is set, a field outside its range above (BANDS:
      band_count, band_thresholds (and their order), band_shades, band_softness, normal_detail; HARD_SHADOWS:
@@ -5961,10 +5984,12 @@ typedef struct BTBHGPUSceneCelLook {
      field.
    - A present (or render, prewarm) whose post tone-maps with Reinhard or ACES fails with BTBH_GPU_INVALID_ARGUMENT
      while the look has GRADE and tone_keep_saturation or tone_shoulder_start isn't 0 (they are PBR Neutral's).
-   - Needs this release's shaders: the scene files (production_model.frag and its _2d_shadows, _unshadowed, _rc, _cover
-     and _fade siblings, which declare the look's words in fragment slot 3), the post tail's (production_post.frag,
-     production_lut.frag, production_tilt_shift.frag and their _hdr forms) and the occlusion's resolves
-     (production_hbao_resolve.frag, production_ssao_resolve.frag).
+   - Needs this release's shaders, the _cel twins (above): the scene files' for the shading items
+     (production_model_cel.frag and its _2d_shadows, _unshadowed, _rc, _cover and _fade siblings, which declare the
+     look's words in fragment slot 3), the post tail's for GRADE (production_post_cel.frag, production_lut_cel.frag,
+     production_tilt_shift_cel.frag and their _hdr_cel forms) and the occlusion resolves' for AO_STEPS
+     (production_hbao_resolve_cel.frag, production_ssao_resolve_cel.frag). A missing one fails the present or prewarm
+     that draws with it, naming it.
    Call it on the thread that presents, between presents. */
 BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
     BTBHGPUWindow *window,
@@ -5982,7 +6007,8 @@ BTBHGPUResult btbh_gpu_window_scene_set_cel_look(
 void btbh_gpu_scene_cel_look_defaults(BTBHGPUSceneCelLook *look);
 
 /* Defined when btbh_gpu_window_scene_set_cel_look, btbh_gpu_scene_cel_look_defaults, BTBHGPUSceneCelLook, the
-   BTBH_GPU_SCENE_CEL_* bits and BTBH_GPU_SCENE_BATCH_NO_CEL exist (RFC 0036 phase 1, since 0.44.0). */
+   BTBH_GPU_SCENE_CEL_* bits, BTBH_GPU_SCENE_BATCH_NO_CEL and BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS exist (RFC 0036
+   phase 1, since 0.44.0). */
 #define BTBH_GPU_SCENE_HAS_CEL_LOOK 1
 
 /* Lit volumes (RFC 0019 phase 1, asked for by Be The Bullet Hell v2 and CHIMERA, after IO Interactive's Smolder): fog,
