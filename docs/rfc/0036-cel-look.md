@@ -782,8 +782,15 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
     - **The cut: a twin only where a draw takes the look** (`btbh_gpu_scene_batch_cel_twin`: `btbh_gpu_scene_batch_cel`
       in the batch's own pass). Every other batch keeps its full file, which draws it as the twin's plain path does,
       byte for byte (the cel smoke's exclusions and NO_CEL checks); in frames and prewarms alike, so a prewarm makes no
-      twin a frame won't draw (22's N3). No shader changes: the 609 compiled outputs are 0.44.0's, and so are the
-      frames, their pixels (the cel smoke's 27 pictures) and their cost.
+      twin a frame won't draw (22's N3; the cel smoke's twins check fails under 0.44.0's routing). No shader changes:
+      the 609 compiled outputs are 0.44.0's, and so are the frames' pixels (the cel smoke's 27 pictures). The frames
+      are no slower: the look's own draws keep 0.44.0's pipelines, and a batch the look leaves alone draws faster with
+      its own file than with the twin's plain path. The cel smoke's bench (`BTBH_CEL_BENCH_NO_CEL`: eight
+      screen-filling lit layers at 1920x1080, the look on against off in each run; six interleaved pairs of 0.44.0's
+      routing and this one, the same shaders) read the look-on frame at -0.018 ms with every layer taking the look
+      (the same pipelines: noise, -0.031 to +0.018), -0.096 with every other layer NO_CEL (two pipelines alternating
+      where 0.44.0 bound one) and -0.109 with every layer NO_CEL, which now draws as the look off does where 0.44.0's
+      twins cost +0.114 (0.014 ms per screen).
     - **Measured** with the pipeline cache smoke's bench (`BTBH_CACHE_SMOKE_MODE=bench`, `BTBH_CACHE_BENCH`: Round 10's
       v2-like scene, v2's 24 kinds static, skinned and lifted, at desktop High: the full files, the sun's shadow with
       the kaiju spot, the HBAO, SMAA, `PREPASS_BOTH_VARIANTS`; `look` the starting set before the prewarm), on hills
@@ -805,8 +812,9 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       slower: a batch that now keeps its file adds that file's first compile where 0.44.0 added a cheaper layout of a
       twin it compiled anyway. v2 doesn't prewarm that way (one set with the look off, both with it on).
     - **What is left:** on hills the look draws four (vertex shader, twin, depth writes) the driver compiles in about
-      a second each, the static batches' (1.02 s), the prepassed ones' (0.97), the skinned (0.98) and the lifted
-      (0.90), about 3.9 s; the rest of the set is under 90 ms a pipeline.
+      a second each. In one run (the second round's, whose twins took 4.05 s in all; the four rounds' median above is
+      3.70 s, 3.13-4.05) the static batches' took 1.02 s, the prepassed ones' 0.97, the skinned 0.98 and the lifted
+      0.90, 3.87 s of the 4.05; the rest of the set is under 90 ms a pipeline.
     - **Not taken: twins without the plain path.** With the cut every lit draw of a twin takes the look, so the
       plain lit path behind bit 11 is dead in the twins. Without it the `_2d_shadows` twin's SPIR-V is 304 KB (384 KB
       with it, its file's 290) and its four heavy compiles take 0.6-0.7 s: in a second session the hills' prewarm with

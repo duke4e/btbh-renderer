@@ -12,16 +12,19 @@ On `feature/0.44.0-cel-look` (after `d7205a854`, the branch's last commit in v0.
 v2 through the coordinator: with the driver's cache emptied, v2's desktop High prewarm took 9.7 s with the look off and
 17.2 s with the look on and both cel sets (`BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS`, its policy while the look is on),
 each twin's pipeline 0.9-3.2 s. The cel set now holds only the twins the look draws. No API and no shader change: the
-609 compiled outputs are 0.44.0's to the byte, and so are the frames and their cost.
+609 compiled outputs are 0.44.0's to the byte, and so are the frames' pixels. The frames with the look are no slower,
+and faster where they draw batches the look leaves alone (Cost).
 
 #### Changed
 
 - **A twin only where a draw takes the look** (`btbh_gpu_scene_batch_cel_twin`): in a frame whose look has a shading
-  item, and in a prewarm's set of twins, a batch draws with its `_cel` twin only if its draws take the look (the opaque
-  pass's lit draws of surface NONE, GLITTER_STATIC, DISSOLVE, SHATTER, GLITTER and RIM without NO_CEL, a water flow, a
-  glass or a lamp-lens detail); every other one (see-through, refracting, unlit, ICE's cover file, WATER, PIXEL_WATER,
-  GLINTS, NO_CEL) draws with its full file, as 0.44.0 drew it with the twin's plain path, byte for byte. So a prewarm
-  makes no twin a frame won't draw (0.44.0's review, N3).
+  item, and in a prewarm's set of twins, a batch draws with its `_cel` twin only if its draws take the look
+  (`btbh_gpu_scene_batch_cel` in the batch's own pass: the opaque pass's lit draws of surface NONE, GLITTER_STATIC,
+  DISSOLVE, SHATTER, GLITTER or RIM without NO_CEL, a water flow, a glass or a lamp-lens detail). Every batch the look
+  doesn't shade draws with its full file, as 0.44.0 drew it with the twin's plain path, byte for byte: see-through and
+  refracting batches, unlit ones, ICE's cover file, every other surface (WATER, PIXEL_WATER, GLINTS, an opaque
+  SOFT_PARTICLE, ...), glass and lamp-lens details, NO_CEL. So a prewarm makes no twin a frame won't draw (0.44.0's
+  review, N3).
 
 #### Cost
 
@@ -43,22 +46,38 @@ VkPipelineCache plays on the desktop). What is left on hills is four twin compil
 skinned, lifted). Twins without their plain path compile in 0.6-0.7 s (about 0.6 s less on the hills, and the last row
 no slower) but drew the look about 0.004 ms per 1080p screen slower: not taken (RFC 0036's decision 23).
 
+The frames (the cel smoke's bench, `BTBH_SMOKE_BENCH=cel` with `BTBH_CEL_BENCH_NO_CEL`: eight screen-filling lit layers
+at 1920x1080, the look's starting set against the look off in the same run; six interleaved pairs of 0.44.0's routing
+and this one, the same shaders, under the perf lock): with every layer taking the look (the same pipelines, the
+control) the look-on frame read -0.018 ms (-0.031 to +0.018: noise); with every other layer NO_CEL (two pipelines
+alternating where 0.44.0 bound one) 0.096 ms faster (0.085-0.158); with every layer NO_CEL 0.109 ms faster
+(0.085-0.150), drawn as the look off draws it, where 0.44.0's twins cost +0.114 ms (0.014 ms per 1080p screen of a
+batch the look leaves alone). At 960x600: -0.002, -0.018 and -0.044 ms.
+
 #### Known
 
 - **The look on with one set is slower to prewarm cold** (the table's last row, +0.7 s on hills): a batch the look
   leaves alone now needs its own file's pipeline, a new compile, where 0.44.0 compiled another layout of a twin it had.
   v2 prewarms one set only with the look off.
 - **A frame with the look draws the batches it leaves alone with their files**, so where they alternate with the
-  look's batches of the same template it can bind two pipelines where 0.44.0 bound one; the same pixels.
+  look's batches of the same template it binds two pipelines where 0.44.0 bound one: the same pixels, and on the bench
+  no slower (faster: Cost).
 
 #### Tests
 
 - `btbh_gpu_pipeline_cache_smoke`'s bench: `BTBH_CACHE_BENCH` (`desktop`, `rc`, `flat`, `fade`, `look`, `cel`,
   `split`) and `BTBH_CACHE_BENCH_SHADER_DIR` (another build's shaders), with `BTBH_GPU_LOG_LAZY_CREATION=1` for each
   pipeline's time.
-- `btbh_gpu_scene_cel_look_smoke`'s bench: the look on through the baseline shaders too when they hold the twins (an
-  A/B of two builds' twins). Its checks pass unchanged, and its 27 pictures (`BTBH_CEL_LOOK_DUMP`) are the same with
-  0.44.0's routing as with this one; `check.ps1` 102/102.
+- `btbh_gpu_scene_cel_look_smoke`: a check of decision 23 in its default run. In a fresh window each plane the look
+  leaves alone (WATER, PIXEL_WATER, GLINTS, ICE, unlit, see-through, refracting, a glass and a lamp-lens detail, a
+  water flow, NO_CEL), prewarmed with the look off and without `CEL_BOTH_VARIANTS`, makes no pipeline and loads no
+  shader in a prewarm and a frame with the look on; the lit plane after them makes its twin. With 0.44.0's routing
+  (`btbh_gpu_scene_batch_cel_twin` returning `cel_files`) the first plane makes its twin and the check fails. The
+  prewarm check's street gains a see-through, an unlit, a prepassed, a faded, a prepassed faded, a skinned and a
+  lifted batch, so its frames after either prewarm (which make nothing) cover them. The bench: the look on through the
+  baseline shaders too when they hold the twins (an A/B of two builds' twins), and `BTBH_CEL_BENCH_NO_CEL=1` or `2`
+  (every other layer or every layer NO_CEL). The other checks pass unchanged, and the 27 pictures
+  (`BTBH_CEL_LOOK_DUMP`) are the same with 0.44.0's routing as with this one; `check.ps1` 102/102.
 
 ### 0.44.0: The cel look, phase 1 (RFC 0036, v2's toon look)
 
