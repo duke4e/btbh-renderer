@@ -601,13 +601,26 @@ setups it prewarms: `cascades_look_copy` copies only batches whose `flags2` is c
 no prewarm copy has both bits and the first fire fight under the cascades would make the twins (one pipeline and two
 shaders a kind and shadow set: a hitch). Its keep-look cards themselves need no change: they already carry the bit and
 fade as they are. (3) Set the bit and `surface_parameters1.w` on the refractions that should fade (a 0.44.0 renderer
-refuses a flagged REFRACT with w set), and prewarm a copy with both. (4) Un-mark both effects "hard". The water flow
-still refuses the bit; lean frames take no twin (a batch a twin would draw draws there as without the bit; the fast
-unlit shader's and the FX cards' fades still work there). Measured on this desktop's RTX 3070 Ti: frames without such a
-batch cost nothing (0.44.0's shaders). A flagged keep-look batch costs about +0.02 ms per 1080p screen of its surface,
-plus the scene's distance pass once a frame where nothing else runs it (eight such screens +0.14 to +0.18 ms, the pass
-included); a flagged refraction about +0.015 ms a screen (eight +0.09 to +0.14 ms), with no extra pass, since a
-refraction runs it anyway. CHIMERA, Tyrian3D and v1 need only a rebuild and draw 0.44.0's frames pixel for pixel.
+refuses a flagged REFRACT with w set), and prewarm a copy with both; a refraction on a lifted batch (GPU height) takes
+the lifted vertex shader, so its copy must be lifted too (v2's shock rings and Vortex bend on hills were late without
+one). (4) Un-mark both effects "hard". The water flow still refuses the bit; lean frames take no twin (a batch a twin
+would draw draws there as without the bit; the fast unlit shader's and the FX cards' fades still work there). Measured
+on this desktop's RTX 3070 Ti: frames without such a batch cost nothing (0.44.0's shaders). A flagged keep-look batch
+costs about +0.02 ms per 1080p screen of its surface, plus the scene's distance pass once a frame where nothing else
+runs it (eight such screens +0.14 to +0.18 ms, the pass included); a flagged refraction about +0.015 ms a screen (eight
++0.09 to +0.14 ms), with no extra pass, since a refraction runs it anyway. CHIMERA, Tyrian3D and v1 need only a rebuild
+and draw 0.44.0's frames pixel for pixel.
+
+Also in 0.45.0 (no API or shader change): the cel twins' cold prewarm (RFC 0036's decision 23). A frame with the look's
+shading draws a twin only for a batch whose draws take the look; every other batch keeps its full file (the same
+pixels), so the cel set holds fewer pipelines. With a cold driver cache, a v2-like desktop High scene on the RTX 3070 Ti
+prewarms in 5.3 s with the look off and, with the look on and `BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS`, in 8.9 s
+(0.44.0: 11.7 s); warm, in about 70 ms either way. v2 measured +7.5 s for both sets on its stage: expect about +4 s. v2:
+keep the bit for loads with the look on; with the look off, prewarm without it and make the twins when the player turns
+the look on (a prewarm then, or that first frame). The cost comes back only after a driver or renderer update: the
+driver keeps the pipelines in its own disk cache. A prewarm with the look on and without the bit is about 0.7 s slower
+cold than with 0.44.0 (the batches the look leaves alone now need their own files' pipelines). CHIMERA, Tyrian3D and v1
+change nothing.
 
 Later (0.35.x and on): the FX card's later phases (a noise scale, FX cards in the particle shadow map and as cascades
 sources, a separate noise texture, eroded pixels in the reactive mask). Then the lean detail's disk cache (RFC 0031

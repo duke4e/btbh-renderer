@@ -2985,13 +2985,18 @@ enum {
      * (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.31.0: check BTBH_GPU_SCENE_HAS_HEIGHT_FADE. */
     BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS = 1u << 2,
     /* RFC 0036 (since 0.44.0, for Be The Bullet Hell v2, which turns the cel look on and off in its settings): the
-     * prewarm also makes the other set of pipelines the cel look picks (btbh_gpu_window_scene_set_cel_look): the scene
-     * files' _cel twins when the window's look has no shading item, the plain files' when it has, for every template
-     * the full scene files draw, beside the set it makes anyway; and the _cel twins of the post tail and of the
-     * occlusion resolves the frame runs. Turning the look's items on or off then makes nothing. A lean prewarm makes
-     * only the post tail's and the resolves' (the lean files ignore the shading). A missing twin fails the prewarm,
-     * naming the file. Refused (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.44.0: check
-     * BTBH_GPU_SCENE_HAS_CEL_LOOK. */
+     * prewarm also makes the other set of pipelines the cel look picks (btbh_gpu_window_scene_set_cel_look), beside the
+     * set it makes anyway. When the window's look has no shading item, that is the scene files' _cel twins: since
+     * 0.45.0 those of the batches whose draws take the look (RFC 0036's decision 23), in 0.44.0 one for every template
+     * the full scene files draw. When it has, it is the plain files' pipelines of the batches that draw a twin (every
+     * other batch draws with its plain file either way). And the _cel twins of the post tail and of the occlusion
+     * resolves the frame runs. Turning the look's items on or off then makes nothing. A lean prewarm makes only the
+     * post tail's and the resolves' (the lean files ignore the shading). A missing twin fails the prewarm, naming the
+     * file. Refused (BTBH_GPU_INVALID_ARGUMENT) by a renderer before 0.44.0: check BTBH_GPU_SCENE_HAS_CEL_LOOK.
+     * Its cost is the driver's compile of the other set's pipelines. With a cold driver cache a v2-like desktop High
+     * scene on an RTX 3070 Ti prewarms with the look off in 5.3 s without the bit and in 9.2 s with it (0.44.0:
+     * 12.3 s), and with the look on in 7.5 s without the bit (0.44.0: 6.8 s) and in 8.9 s with it (0.44.0: 11.7 s);
+     * warm, in 33-96 ms in every case. */
     BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS = 1u << 3
     /* (Bit 4 and up: refused by the prewarms.) */
 };
@@ -5953,8 +5958,8 @@ BTBHGPUResult btbh_gpu_window_scene_set_cover(
    as without it.
    The look draws from compile-time _cel twins (RFC 0036's decision 19), so the files a frame without it draws with
    are 0.43.0's to the byte and the look off costs nothing: the shading items from twins of the 24 full scene files
-   (production_model*_cel.frag and *_cel_fade.frag; a frame whose look has a shading item draws its full-file batches
-   with them, the excluded ones too, which take the twins' unchanged path), GRADE from twins of the post tail
+   (production_model*_cel.frag and *_cel_fade.frag; a frame whose look has a shading item draws with them the batches
+   the shading items apply to, since 0.45.0 every other batch with its own file), GRADE from twins of the post tail
    (production_post_cel.frag, production_lut_cel.frag, production_tilt_shift_cel.frag and their _hdr_cel forms; a frame
    whose grading has a word not 0) and AO_STEPS from twins of the occlusion resolves (production_hbao_resolve_cel.frag,
    production_ssao_resolve_cel.frag). Changing fields within a set makes nothing; turning the shading, the grading or

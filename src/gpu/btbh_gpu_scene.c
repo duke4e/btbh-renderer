@@ -708,7 +708,8 @@ typedef struct BTBHGPUSceneWaterFlowPipelines {
 
 /* RFC 0036 (0.44.0, decision 19): the cel look's _cel twins' pipelines (production_model*_cel*.frag), which a frame
    whose look has a shading bit (BTBHGPUSceneFrameSetup.cel_files) draws with wherever it would draw one of the 24 full
-   files (never with the fast unlit shader, a lean file, a _flow twin, a lit particle or an IN_VOLUMES variant):
+   files (never with the fast unlit shader, a lean file, a _flow twin, a lit particle or an IN_VOLUMES variant) a batch
+   whose draws take the look (since 0.45.0, decision 23: btbh_gpu_scene_batch_cel_twin; any other keeps its full file):
    - sets: [0 the plain files, 1 the cover's][0 static, 1 skinned, 2 with a world-detail table, 3 lifted, 4 lifted with
      a table][0 the sun's and the omni shadow, 1 the sun's only, 2 unshadowed], indexed within as model_pipelines;
    - prepassed: the prepassed batches' opaque twins, as BTBHGPUScenePrepassPipelines.opaque;
@@ -4871,6 +4872,23 @@ static bool btbh_gpu_scene_batch_cel(
     return pattern != BTBH_CEL_DETAIL_GLASS && pattern != BTBH_CEL_DETAIL_LAMP_LENS;
 }
 
+/* RFC 0036 decision 23 (0.45.0): whether a batch draws with a _cel twin in a frame that draws them (`cel_files`,
+   BTBHGPUSceneFrameSetup's): only one whose draws take the cel look (btbh_gpu_scene_batch_cel, in the pass the batch is
+   drawn in: the refraction pass for REFRACT, the transparent pass for its blend or transparency, else the opaque
+   pass). Every other batch keeps its full file, which draws it as the twin's other path does, byte for byte. So neither
+   a frame nor a prewarm (CEL_BOTH_VARIANTS too) makes a twin's pipeline that no draw shades with the look (a
+   see-through or unlit batch, ICE's cover file, an excluded surface), each a driver's compile of a second or more
+   with a cold cache. (The twins keep the other path: without it they compile faster but draw the look about 0.004 ms
+   slower per 1080p screen on the 3070 Ti, decision 23.) */
+static bool btbh_gpu_scene_batch_cel_twin(const BTBHGPUSceneGeometryBatch *batch, bool cel_files, uint32_t lean_set) {
+    if (!cel_files) {
+        return false;
+    }
+    const bool transparent_phase = batch->surface_variant == BTBH_GPU_SCENE_SURFACE_REFRACT ||
+        btbh_gpu_scene_uses_transparent_pass(batch->blend_mode, batch->transparency_enabled != 0u);
+    return btbh_gpu_scene_batch_cel(batch, 1u, lean_set, transparent_phase);
+}
+
 /* Whether a batch draws with the fast unlit shader (production_model_unlit.frag, btbh_gpu_scene_uses_fast_unlit_pipeline:
    a transparent unlit batch): without the radiance cascades, and under them with cascades_fast_unlit
    (BTBH_GPU_SCENE_POST_ADDITIVE_CASCADES_KEEP_HBAO under additive cascades: since 0.10.0 with the HBAO, since 0.11.0
@@ -5028,8 +5046,9 @@ static uint32_t btbh_gpu_scene_prepass_kind(const BTBHGPUSceneGeometryBatch *bat
    lean_set (a BTBHGPUSceneLeanSet), in a lean frame its lean twin (BTBHGPUSceneLeanPipelines.prepassed, NULL until the
    lean sets were made; a prepassed batch is opaque and never fast unlit). RFC 0035 (0.43.0): flow, it draws its water
    flow (btbh_gpu_scene_batch_flows): its _flow twin (BTBHGPUSceneWaterFlowPipelines.prepassed, NULL until the flow's
-   sets were made). RFC 0036 (0.44.0): cel, the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files): otherwise
-   its twin's (BTBHGPUSceneCelPipelines.prepassed, NULL until the twins' sets were made). */
+   sets were made). RFC 0036 (0.44.0): cel, the batch draws with its _cel twin (btbh_gpu_scene_batch_cel_twin: since
+   0.45.0 the batch's own, in 0.44.0 the frame's cel_files): otherwise its twin's (BTBHGPUSceneCelPipelines.prepassed,
+   NULL until the twins' sets were made). */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
     BTBHGPUSceneRuntime *runtime,
     uint32_t target_set,
@@ -5077,8 +5096,9 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_prepassed_pipeline_slot(
    BTBH_GPU_SCENE_FADE_FILES its _fade file's (faded, lean_faded); by its cover variant, its static vertex shader
    (btbh_gpu_scene_prepass_kind), the frame's shadow set or lean set, the colour target variant and its cull mode. A
    faded batch is opaque, LESS, without a stencil and never fast unlit or skinned, so nothing else picks it. RFC 0036
-   (0.44.0): cel, the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files): outside a lean frame the twins'
-   (BTBHGPUSceneCelPipelines.equal and faded, NULL until the twins' sets were made). */
+   (0.44.0): cel, the batch draws with its _cel twin (btbh_gpu_scene_batch_cel_twin: since 0.45.0 the batch's own, in
+   0.44.0 the frame's cel_files): outside a lean frame the twins' (BTBHGPUSceneCelPipelines.equal and faded, NULL until
+   the twins' sets were made). */
 static SDL_GPUGraphicsPipeline **btbh_gpu_scene_height_fade_slot(
     BTBHGPUSceneRuntime *runtime,
     uint32_t target_set,
@@ -5139,8 +5159,8 @@ static SDL_GPUGraphicsPipeline **btbh_gpu_scene_pipeline_slot(
     bool flow,
     /* RFC 0022: a BTBHGPUSceneLeanSet; in a lean frame a lit batch's pipeline is its lean set's (cover ignored). */
     uint32_t lean_set,
-    /* RFC 0036 (0.44.0): the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files): a batch a full file would
-       draw takes its twin's pipeline. */
+    /* RFC 0036 (0.44.0): the batch draws with its _cel twin (btbh_gpu_scene_batch_cel_twin: since 0.45.0 the batch's
+       own, in 0.44.0 the frame's cel_files): a batch a full file would draw takes its twin's pipeline. */
     bool cel
 ) {
     const uint32_t blend = (uint32_t)batch->blend_mode;
@@ -6104,7 +6124,7 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
        (`prepassed` false). */
     uint32_t height_fade,
     /* RFC 0036 (0.44.0, decision 19): the frame draws the _cel twins (BTBHGPUSceneFrameSetup.cel_files, or a prewarm's
-       other set): a batch a full file would draw takes its twin. */
+       other set): a batch a full file would draw takes its twin if its draws take the look (0.45.0, decision 23). */
     bool cel_files,
     BTBHGPUSceneReport *report
 ) {
@@ -6129,9 +6149,11 @@ static bool btbh_gpu_scene_ensure_model_pipeline(
         !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit, flow);
     const uint32_t batch_lean_set = lean ? lean_set : (uint32_t)BTBH_GPU_SCENE_LEAN_OFF;
     /* RFC 0036 (0.44.0, decision 19): in a frame that draws the _cel twins, a batch a full file would draw takes its
-       twin (not a lean file, a _flow twin, the fast unlit shader, a lit particle or an IN_VOLUMES variant). */
-    const bool cel = cel_files && !lean && !flow && !volumes && !(!animated && btbh_gpu_particle_lit(batch)) &&
-        !btbh_gpu_scene_batch_fast_unlit(batch, radiance_cascades_active, cascades_fast_unlit, flow);
+       twin; since 0.45.0 (decision 23) only one whose draws take the look (btbh_gpu_scene_batch_cel_twin, false
+       without cel_files). That leaves out a _flow twin's batch, the fast unlit shader's (unlit), a lit particle's and
+       an IN_VOLUMES variant's (only a lit particle, a fast unlit batch or an FX card, which never gets here, takes
+       one), and !lean a lean file's. */
+    const bool cel = !lean && btbh_gpu_scene_batch_cel_twin(batch, cel_files, lean_set);
     SDL_GPUGraphicsPipeline **slot = height_fade != BTBH_GPU_SCENE_FADE_NONE
         ? btbh_gpu_scene_height_fade_slot(
             window->scene_runtime,
@@ -13205,10 +13227,13 @@ typedef struct BTBHGPUSceneFrameSetup {
        the frame. */
     uint32_t cel_shading;
     BTBHGPUCoverCelUniforms slot3_uniforms;
-    /* RFC 0036 (0.44.0, decision 19): the frame draws its full-file batches with the _cel twins (cel_shading isn't 0:
-       never on a lean frame), whose slot 3 is slot3_uniforms; otherwise with 0.43.0's files, whose cover files' slot 3
-       is cover_uniforms. prewarm_cel_both_variants, BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS in a prewarm's post (set
-       by the prewarm after btbh_gpu_scene_prepare_frame, false in a present): the other set is made too. */
+    /* RFC 0036 (0.44.0, decision 19): the frame draws with the _cel twins (cel_shading isn't 0: never on a lean
+       frame), whose slot 3 is slot3_uniforms: since 0.45.0 (decision 23) the batches whose draws take the look
+       (btbh_gpu_scene_batch_cel_twin), every other one with its full file, whose cover variants read the cover's
+       block at slot3_uniforms' start (0.44.0: every full-file batch with its twin). Otherwise with 0.43.0's files,
+       whose cover files' slot 3 is cover_uniforms. prewarm_cel_both_variants,
+       BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS in a prewarm's post (set by the prewarm after
+       btbh_gpu_scene_prepare_frame, false in a present): the other set is made too. */
     bool cel_files;
     bool prewarm_cel_both_variants;
     /* RFC 0036 (0.44.0, decision 19): the frame draws the post tail's _cel twins (the look grades: btbh_cel_grades)
@@ -16055,7 +16080,8 @@ static bool btbh_gpu_scene_prepare_frame(
     setup->cel_shading = lean_frame ? 0u : btbh_cel_shading(&window->cel_look);
     setup->slot3_uniforms.cover = setup->cover_uniforms;
     btbh_cel_pack(setup->cel_shading != 0u ? &window->cel_look : NULL, &setup->slot3_uniforms.cel);
-    /* (Decision 19: the _cel twins with a shading bit, 0.43.0's files without.) */
+    /* (Decision 19: the _cel twins with a shading bit, since 0.45.0 for the batches the look shades, decision 23;
+       0.43.0's files without.) */
     setup->cel_files = setup->cel_shading != 0u;
     setup->prewarm_cel_both_variants = false;
     /* (Decision 21: the tone fields count only under PBR Neutral, which alone reads them.) */
@@ -23522,6 +23548,9 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                 /* (RFC 0033 phase 1a, the 0.38.0 review's I2: on a frame lit only by the lamp lens's glow a lens batch
                    draws the twin of the frame's lean file.) */
                 const uint32_t drawn_lean_set = btbh_gpu_scene_batch_lean_set(&setup, batch);
+                /* (RFC 0036 decision 23, 0.45.0: a batch whose draws take the look draws its _cel twin in such a
+                   frame; every other batch its full file.) */
+                const bool batch_cel_twin = btbh_gpu_scene_batch_cel_twin(batch, setup.cel_files, drawn_lean_set);
                 SDL_GPUGraphicsPipeline *model_pipeline = batch_fx
                     ? btbh_gpu_scene_fx_pipeline(window->scene_runtime, setup.fx_lean, temporal_active, animated, batch,
                         stencil_variant, batch_volume_variant)
@@ -23541,7 +23570,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         drawn_lean_set,
                         batch_fade,
-                        setup.cel_files
+                        batch_cel_twin
                     )
                     : prepassed_batch && !erosion_finder
                     ? *btbh_gpu_scene_prepassed_pipeline_slot(
@@ -23555,7 +23584,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         btbh_gpu_scene_batch_cover_variant(setup.cover, batch),
                         batch_flow,
                         drawn_lean_set,
-                        setup.cel_files
+                        batch_cel_twin
                     )
                     : *btbh_gpu_scene_pipeline_slot(
                         window->scene_runtime,
@@ -23572,7 +23601,7 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                         batch_volume_variant,
                         batch_flow,
                         drawn_lean_set,
-                        setup.cel_files
+                        batch_cel_twin
                     );
                 if (run_check) {
                     btbh_gpu_scene_run_verify_pipeline(run_verify, model_pipeline, bound_model_pipeline);
@@ -23865,12 +23894,14 @@ static BTBHGPUResult btbh_gpu_window_scene_present_instances_internal(
                             extension_uniforms.water_flow_phases
                         );
                     }
-                    /* RFC 0036 (0.44.0, decision 19): in a frame that draws the _cel twins every batch a full file
-                       would draw (not the fast unlit shader, a lean file or a _flow twin) draws its twin, whose slot 3
-                       is the cover's block then the cel look's words: the pass pushes it whole before the first such
-                       batch (the cover's twins read their layers there). Every other frame pushes the cover's block as
-                       0.43.0 did. (RFC 0037: a batch that draws a _soft twin, the plain file's, pushes the fade's block
-                       there instead, below.) */
+                    /* RFC 0036 (0.44.0, decision 19): in a frame that draws the _cel twins the pass pushes slot 3
+                       whole, the cover's block then the cel look's words, before the first batch a full file would
+                       draw (not the fast unlit shader, a lean file or a _flow twin): the twins read the cover's layers
+                       and the look there. Since 0.45.0 (decision 23) such a batch draws its twin only if its draws take
+                       the look (batch_cel_twin); the others keep their full files, whose cover variants read the
+                       cover's block at the block's start. Every other frame pushes the cover's block as 0.43.0
+                       did. (RFC 0037: a batch that draws a _soft twin, the plain file's, pushes the fade's block there
+                       instead, below.) */
                     if (setup.cel_files) {
                         if (!batch_fast_unlit && !batch_lean && !batch_flow && !batch_soft_twin && !cover_pushed) {
                             btbh_gpu_scene_run_push_fragment_uniforms(
@@ -25946,9 +25977,10 @@ static BTBHGPUResult btbh_gpu_scene_prewarm_batches(
         }
     }
     /* RFC 0036 (0.44.0, decision 19): with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS, the other set of full files too
-       (the _cel twins when the window's look has no shading bit, 0.43.0's files when it has), for the same batches,
-       set and targets: turning the look's shading on or off then makes nothing. A lean frame draws neither, so it
-       makes nothing more. A missing twin fails here, naming the file. */
+       (the _cel twins when the window's look has no shading bit, since 0.45.0 only the twins of the batches whose
+       draws take the look, decision 23; 0.43.0's files when it has), for the same batches, set and targets: turning
+       the look's shading on or off then makes nothing. A lean frame draws neither, so it makes nothing more. A missing
+       twin fails here, naming the file. */
     if (setup.prewarm_cel_both_variants && setup.lean_set == (uint8_t)BTBH_GPU_SCENE_LEAN_OFF) {
         BTBHGPUSceneFrameSetup other = setup;
         other.cel_files = !setup.cel_files;

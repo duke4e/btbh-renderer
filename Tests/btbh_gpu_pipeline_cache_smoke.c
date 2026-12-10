@@ -50,6 +50,14 @@
  * BTBH_CACHE_SMOKE_MODE=bench: one device (the file from BTBH_GPU_PIPELINE_CACHE, if set), a window and one timed
  * prewarm, then a line "CACHE_BENCH state=... device_ms=... load_ms=... prewarm_ms=... pipelines=... creation_ms=...
  * driver_bytes_at_load=... file_bytes=..." (the desktop's cold and warm numbers; a fresh process each).
+ * BTBH_CACHE_BENCH (the bench alone, words separated by commas; unset: the bench as before) changes its scene for
+ * the cold prewarm of the cel sets (RFC 0036 decision 23, 0.45.0): "desktop" v2's desktop High (the full scene shaders,
+ * the sun's shadow map besides the kaiju spot's, HBAO, SMAA), "rc" the radiance cascades on, "flat" no lifted batch
+ * (flat ground; the hills otherwise), "fade" v2's height fade warm (the landings' faded copies), "look" the window's
+ * cel look on (btbh_gpu_scene_cel_look_defaults) before the prewarm, "cel" the prewarm with
+ * BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS, "split" with cel the prewarm without the bit first, then with it (a second
+ * line, "CACHE_BENCH_CEL": the other set alone). BTBH_GPU_LOG_LAZY_CREATION=1 lists each creation with its time;
+ * BTBH_CACHE_BENCH_SHADER_DIR takes the shaders from another folder (another build's, for an A/B of their files).
  * The files go in BTBH_CACHE_SMOKE_DIR (default pipeline-cache-smoke beside the executable). It needs a GPU and the
  * production shaders; with no device it is skipped (77). */
 #undef NDEBUG
@@ -435,6 +443,9 @@ static void add(CacheScene *scene, BTBHGPUSceneGeometryBatch batch, float x, flo
     scene->count += 1u;
 }
 
+/* The bench's BTBH_CACHE_BENCH "flat" (run_bench): no lifted batch, as v2 on flat ground. Off in the smoke. */
+static bool bench_flat;
+
 /* Builds the scene in place (its batches point into it). */
 static void build_scene(const SmokeWindow *smoke, CacheScene *scene) {
     memset(scene, 0, sizeof(*scene));
@@ -489,11 +500,13 @@ static void build_scene(const SmokeWindow *smoke, CacheScene *scene) {
     BTBHGPUSceneGeometryBatch detailed = cube_batch(smoke);
     detailed.world_detail = &scene->detail;
     add(scene, detailed, 2.5f, 0.5f, -2.0f, 1.0f, white);
-    BTBHGPUSceneGeometryBatch lifted = cube_batch(smoke);
-    lifted.height_lift = &scene->lifts[0];
-    lifted.flags = BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
-    lifted.spot_shadow_visible = 0u;
-    add(scene, lifted, -1.0f, 0.0f, -2.5f, 0.8f, white);
+    if (!bench_flat) {
+        BTBHGPUSceneGeometryBatch lifted = cube_batch(smoke);
+        lifted.height_lift = &scene->lifts[0];
+        lifted.flags = BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+        lifted.spot_shadow_visible = 0u;
+        add(scene, lifted, -1.0f, 0.0f, -2.5f, 0.8f, white);
+    }
     BTBHGPUSceneGeometryBatch prepassed = cube_batch(smoke);
     prepassed.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
     add(scene, prepassed, -3.0f, 0.4f, 2.0f, 0.8f, slate);
@@ -525,7 +538,7 @@ static void build_scene(const SmokeWindow *smoke, CacheScene *scene) {
     soft.surface_variant = BTBH_GPU_SCENE_SURFACE_SOFT_PARTICLE;
     soft.surface_parameters0[0] = 0.6f;
     add(scene, soft, 0.0f, 0.0f, 0.0f, 1.0f, white);
-    for (uint32_t kind = 0u; kind < SDL_arraysize(lifted_kinds); ++kind) {
+    for (uint32_t kind = 0u; kind < (bench_flat ? 0u : (uint32_t)SDL_arraysize(lifted_kinds)); ++kind) {
         for (uint32_t base = 0u; base < 2u; ++base) {
             for (uint32_t lift = 0u; lift < 2u; ++lift) {
                 BTBHGPUSceneGeometryBatch batch = applied(&lifted_kinds[kind], templates[base]);
@@ -726,10 +739,10 @@ typedef struct PrewarmResult {
     double milliseconds;
 } PrewarmResult;
 
-static void prewarm_scene(SmokeWindow *smoke, const CacheScene *scene, PrewarmResult *out) {
+static void prewarm_scene_flags(SmokeWindow *smoke, const CacheScene *scene, uint8_t flags, PrewarmResult *out) {
     memset(out, 0, sizeof(*out));
     BTBHGPUScenePost post = scene->post;
-    post.prewarm_flags = (uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS;
+    post.prewarm_flags = flags;
     BTBHGPUCreationStats before;
     btbh_gpu_creation_stats(&before);
     BTBHGPUSceneReport report;
@@ -749,6 +762,10 @@ static void prewarm_scene(SmokeWindow *smoke, const CacheScene *scene, PrewarmRe
     btbh_gpu_creation_stats(&after);
     out->pipelines = pipelines_of(&after) - pipelines_of(&before);
     out->creation_nanoseconds = after.nanoseconds - before.nanoseconds;
+}
+
+static void prewarm_scene(SmokeWindow *smoke, const CacheScene *scene, PrewarmResult *out) {
+    prewarm_scene_flags(smoke, scene, (uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS, out);
 }
 
 /* A frame of the scene's own draws with `post` (NULL: the scene's), copied out and read back; *made gets the
@@ -799,9 +816,14 @@ static uint32_t drawn_pixels(const uint8_t *pixels) {
 }
 
 static bool load_shader_paths(void) {
+    /* (The bench alone: BTBH_CACHE_BENCH_SHADER_DIR, another build's shaders, for an A/B of their files.) */
+    const char *bench = SDL_getenv("BTBH_CACHE_SMOKE_MODE");
+    const char *other =
+        bench != NULL && strcmp(bench, "bench") == 0 ? SDL_getenv("BTBH_CACHE_BENCH_SHADER_DIR") : NULL;
+    const char *dir = other != NULL && other[0] != '\0' ? other : BTBH_GPU_SMOKE_SHADER_DIR;
     for (int index = 0; index < 11; ++index) {
-        (void)snprintf(shader_paths[index], sizeof(shader_paths[index]), "%s/%s%s", BTBH_GPU_SMOKE_SHADER_DIR,
-            shader_names[index], SMOKE_SHADER_EXTENSION);
+        (void)snprintf(shader_paths[index], sizeof(shader_paths[index]), "%s/%s%s", dir, shader_names[index],
+            SMOKE_SHADER_EXTENSION);
         size_t size = 0u;
         void *bytes = SDL_LoadFile(shader_paths[index], &size);
         if (bytes == NULL) {
@@ -1807,7 +1829,108 @@ static void check_cache(void) {
 
 /* ------------------------------------------------------------------------------------ the bench */
 
+/* BTBH_CACHE_BENCH's words (the header). */
+typedef struct BenchOptions {
+    bool desktop;
+    bool rc;
+    bool flat;
+    bool fade;
+    bool look;
+    bool cel;
+    bool split;
+} BenchOptions;
+
+static bool bench_word(const char *value, const char *word) {
+    const size_t length = strlen(word);
+    for (const char *at = value; at != NULL && *at != '\0';) {
+        while (*at == ',' || *at == ' ') {
+            ++at;
+        }
+        const size_t token = strcspn(at, ", ");
+        if (token == length && strncmp(at, word, length) == 0) {
+            return true;
+        }
+        at += token;
+    }
+    return false;
+}
+
+/* v2's desktop High (v2-game graphics.rs): the full scene shaders, the sun's shadow map besides the kaiju spot's, HBAO,
+   SMAA; "rc" the radiance cascades on, the gold box an emitter; "fade" the landings' faded copies (v2 gpu.rs
+   fade_copies, FadeWarm::Landings: the frame's prepassed city shapes unlifted; here the prepassed box, plain and with
+   the table). */
+static void bench_scene(const BenchOptions *options, CacheScene *scene) {
+    if (options->desktop) {
+        scene->post.flags = (uint8_t)(scene->post.flags & ~(uint8_t)BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS);
+        scene->post.ssao_enabled = 2u;
+        scene->post.ao_radius = 1.0f;
+        scene->post.ao_intensity = 1.0f;
+        scene->post.anti_aliasing = 1u;
+        memcpy(scene->lighting.directional_shadow_view_projection, scene->lighting.spot_shadow_view_projection,
+            sizeof(scene->lighting.directional_shadow_view_projection));
+        scene->lighting.directional_shadow_enabled = 1u;
+        scene->lighting.directional_shadow_softness = 1.0f;
+    }
+    if (options->rc) {
+        scene->post.radiance_cascades.tier = BTBH_GPU_SCENE_RC_LOW;
+        scene->post.radiance_cascades.auto_frame_budget_milliseconds = 16.0f;
+        scene->post.radiance_cascades.indirect_intensity = 1.0f;
+        scene->post.radiance_cascades.hero_omni_emitter_index = -1;
+        scene->post.radiance_cascades.invalidate = 1u;
+        scene->batches[1].emission_red = 255u;
+        scene->batches[1].emission_green = 160u;
+        scene->batches[1].emission_blue = 80u;
+        scene->batches[1].emission_energy = 2.5f;
+    }
+    if (options->fade) {
+        const uint32_t count = scene->count;
+        for (uint32_t index = 0u; index < count; ++index) {
+            const BTBHGPUSceneGeometryBatch b = scene->batches[index];
+            const bool prepassed = b.flags2 == (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+            if (prepassed && b.unlit_enabled == 0u && b.transparency_enabled == 0u && b.height_lift == NULL &&
+                b.kind == BTBH_GPU_SCENE_GEOMETRY_CUSTOM_MESH && b.depth_compare == BTBH_GPU_SCENE_DEPTH_LESS &&
+                b.world_detail == NULL) {
+                for (int table = 0; table < 2; ++table) {
+                    BTBHGPUSceneGeometryBatch copy = b;
+                    copy.flags2 = (uint8_t)(copy.flags2 | BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE);
+                    copy.world_detail_table = table == 1 ? &scene->table : NULL;
+                    copy.surface_parameters1[2] = 1.0f;
+                    copy.surface_parameters1[3] = 0.3f;
+                    static const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                    add(scene, copy, 0.0f, 0.0f, 0.0f, 1.0f, white);
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void print_bench_line(const char *label, const BTBHGPUPipelineCacheStatus *status, double device_ms,
+    const PrewarmResult *result, const BTBHGPUPipelineCacheStatus *after, uint32_t batches, uint64_t frame_made) {
+    printf("%s state=%u reason=%u device_ms=%.1f load_ms=%.2f prewarm_ms=%.1f created=%u pipelines=%llu "
+           "creation_ms=%.1f driver_bytes_at_load=%llu file_bytes=%llu saves=%u unchanged=%u save_ms=%.2f batches=%u "
+           "frame_made=%llu\n",
+        label, (unsigned)status->state, (unsigned)status->reason, device_ms, status->load_milliseconds,
+        result->milliseconds, (unsigned)result->created, (unsigned long long)result->pipelines,
+        (double)result->creation_nanoseconds / 1000000.0, (unsigned long long)status->driver_bytes_at_load,
+        (unsigned long long)status->file_bytes, (unsigned)after->saves, (unsigned)after->unchanged_saves,
+        after->save_milliseconds, (unsigned)batches, (unsigned long long)frame_made);
+}
+
 static int run_bench(void) {
+    BenchOptions options;
+    memset(&options, 0, sizeof(options));
+    const char *words = SDL_getenv("BTBH_CACHE_BENCH");
+    if (words != NULL) {
+        options.desktop = bench_word(words, "desktop");
+        options.rc = bench_word(words, "rc");
+        options.flat = bench_word(words, "flat");
+        options.fade = bench_word(words, "fade");
+        options.look = bench_word(words, "look");
+        options.cel = bench_word(words, "cel");
+        options.split = bench_word(words, "split");
+    }
+    bench_flat = options.flat;
     const uint64_t started = SDL_GetTicksNS();
     BTBHGPUDeviceReport report;
     BTBHGPUDevice *device = make_device(NULL, NULL, &report);
@@ -1821,19 +1944,38 @@ static int run_bench(void) {
     CacheScene *scene = (CacheScene *)malloc(sizeof(CacheScene));
     assert(scene != NULL);
     build_scene(&smoke, scene);
+    bench_scene(&options, scene);
+    if (options.look) {
+        /* (v2 with its "Cel look" experiment on: the starting set, set before the load screen's prewarm.) */
+        BTBHGPUSceneCelLook look;
+        btbh_gpu_scene_cel_look_defaults(&look);
+        BTBHGPUSceneReport look_report;
+        const BTBHGPUResult look_result = btbh_gpu_window_scene_set_cel_look(smoke.window, &look, &look_report);
+        assert(look_result == BTBH_GPU_OK);
+        (void)look_result;
+    }
+    uint8_t flags = (uint8_t)BTBH_GPU_SCENE_PREWARM_PREPASS_BOTH_VARIANTS;
+    if (options.fade) {
+        flags = (uint8_t)(flags | BTBH_GPU_SCENE_PREWARM_HEIGHT_FADE_BOTH_VARIANTS);
+    }
+    const uint8_t cel = (uint8_t)BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS;
     PrewarmResult result;
-    prewarm_scene(&smoke, scene, &result);
+    PrewarmResult twins;
+    memset(&twins, 0, sizeof(twins));
+    if (options.cel && options.split) {
+        prewarm_scene_flags(&smoke, scene, flags, &result);
+        prewarm_scene_flags(&smoke, scene, (uint8_t)(flags | cel), &twins);
+    } else {
+        prewarm_scene_flags(&smoke, scene, options.cel ? (uint8_t)(flags | cel) : flags, &result);
+    }
     uint64_t made = 0u;
     free(frame(&smoke, scene, NULL, &made));
     BTBHGPUPipelineCacheStatus after;
     read_status(device, &after);
-    printf("CACHE_BENCH state=%u reason=%u device_ms=%.1f load_ms=%.2f prewarm_ms=%.1f created=%u pipelines=%llu "
-           "creation_ms=%.1f driver_bytes_at_load=%llu file_bytes=%llu saves=%u unchanged=%u save_ms=%.2f\n",
-        (unsigned)status.state, (unsigned)status.reason, device_ms, status.load_milliseconds, result.milliseconds,
-        (unsigned)result.created, (unsigned long long)result.pipelines,
-        (double)result.creation_nanoseconds / 1000000.0, (unsigned long long)status.driver_bytes_at_load,
-        (unsigned long long)status.file_bytes, (unsigned)after.saves, (unsigned)after.unchanged_saves,
-        after.save_milliseconds);
+    print_bench_line("CACHE_BENCH", &status, device_ms, &result, &after, scene->count, made);
+    if (options.cel && options.split) {
+        print_bench_line("CACHE_BENCH_CEL", &status, device_ms, &twins, &after, scene->count, made);
+    }
     (void)fflush(stdout);
     free(scene);
     close_window(&smoke);

@@ -4,7 +4,7 @@
   `_cel` twins rather than uniform branches (decision 19, measured: it supersedes decision 14 and the grading's and AO
   steps' branches), with the build's notes and costs in decision 20. v2 answered its twelve questions, and its
   coordinator decided the owner's five for the owner, who leaves technical calls to it ("Decisions"). The ink is planned
-  for 0.45.0; its costs here are estimates (see "Cost").
+  for 0.45.0; its costs here are estimates (see "Cost"). Decision 23 (0.45.0) cuts the twins' cold prewarm.
 - **Requested by:** Be The Bullet Hell v2 (its coordinator, 2026-12-09), for a cel-shaded look the game can switch on
   per frame
 - **Affects:**
@@ -766,3 +766,73 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       before. With the HBAO a one-layer frame is about 0.005 ms faster with the look on at 1080p (eight runs, 0.003
       to 0.009; 0.0065 at 960 x 600), not 0.017: the nearest level reads 1 (and the resolve discards the pixel) only
       from (n - 0.5)/n up, where the first build's floor did from (n - 1)/n.
+23. **The twins' cold prewarm (0.45.0, 2026-12-10; amends decision 19 and 22's N3).** v2 measured its prewarm on
+    desktop High with the driver's cache emptied: 9.7 s with the look off (one set), 17.2 s with the look on and both
+    sets (`BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS`, its policy while the look is on), 62-125 ms warm; each twin's
+    pipeline 0.9-3.2 s. The coordinator asked for the cheapest cut of that +7.5 s that keeps the frame and the bytes.
+    - **The time is the driver's.** The SPIR-V is compiled at build time (a shader loads in about 0.5 ms), and no
+      VkPipelineCache plays on the desktop: SDL 3.4 makes its pipelines without one, and the renderer's own cache
+      needs a named file and the patched SDL (v2 names one on Android only). The driver compiles each new pair of
+      vertex and fragment shader for 0.6-3 s, and again for another colour-target layout (the opaque MRT, the
+      transparent single target) or depth writes off (the prepassed batches), from a fraction of that to nearly as
+      long; culling, the stencil and the depth test cost nothing.
+    - **Where 0.44.0's went:** the cel set made a twin for every batch a full file draws, those the look leaves alone
+      included (see-through batches, ICE's cover file, unlit and excluded surfaces): 36 twin pipelines on the bench's
+      hills, where the look draws with 17.
+    - **The cut: a twin only where a draw takes the look** (`btbh_gpu_scene_batch_cel_twin`: `btbh_gpu_scene_batch_cel`
+      in the batch's own pass). Every other batch keeps its full file, which draws it as the twin's plain path does,
+      byte for byte (the cel smoke's exclusions and NO_CEL checks); in frames and prewarms alike, so a prewarm makes no
+      twin a frame won't draw (22's N3; the cel smoke's twins check fails under 0.44.0's routing). No shader changes:
+      the 609 compiled outputs are 0.44.0's, and so are the frames' pixels (the cel smoke's 27 pictures). The frames
+      are no slower: the look's own draws keep 0.44.0's pipelines, and a batch the look leaves alone draws faster with
+      its own file than with the twin's plain path. The cel smoke's bench (`BTBH_CEL_BENCH_NO_CEL`: eight
+      screen-filling lit layers at 1920x1080, the look on against off in each run; six interleaved pairs of 0.44.0's
+      routing and this one, the same shaders) read the look-on frame at -0.018 ms with every layer taking the look
+      (the same pipelines: noise, -0.031 to +0.018), -0.096 with every other layer NO_CEL (two pipelines alternating
+      where 0.44.0 bound one) and -0.109 with every layer NO_CEL, which now draws as the look off does where 0.44.0's
+      twins cost +0.114 (0.014 ms per screen).
+    - **Measured** with the pipeline cache smoke's bench (`BTBH_CACHE_SMOKE_MODE=bench`, `BTBH_CACHE_BENCH`: Round 10's
+      v2-like scene, v2's 24 kinds static, skinned and lifted, at desktop High: the full files, the sun's shadow with
+      the kaiju spot, the HBAO, SMAA, `PREPASS_BOTH_VARIANTS`; `look` the starting set before the prewarm), on hills
+      and on flat ground (no lifted batch), the RTX 3070 Ti; a fresh process a run, cold with
+      `__GL_SHADER_DISK_CACHE_PATH` at a new empty folder (NVIDIA's Vulkan driver on Windows ignores
+      `__GL_SHADER_DISK_CACHE=0`; the user's cache untouched), warm with the same folder again; 0.44.0's library
+      against this one, four interleaved rounds under the machine's perf lock with no build, test or game running.
+      Medians, cold, and in brackets over the same round's look off with one set (warm, 33-96 ms in every case):
+
+      | Prewarm | Hills 0.44.0 | Hills 0.45.0 | Flat 0.44.0 | Flat 0.45.0 |
+      |---|---|---|---|---|
+      | Look off, one set | 5.28 s | the same | 3.30 s | the same |
+      | Look on, both sets (v2's policy) | 11.66 s (+6.33) | 8.85 s (+3.53) | 7.92 s (+4.24) | 7.25 s (+3.26) |
+      | Look off, both sets | 12.32 s (+6.99) | 9.23 s (+4.09) | 9.58 s (+5.58) | 7.08 s (+3.08) |
+      | Look on, the twins' set only | 6.84 s (+1.57) | 7.54 s (+2.26) | 4.49 s (+1.19) | 5.39 s (+1.68) |
+
+      On hills both sets are 124 pipelines before (36 twins) and 105 after (17); the twins' own creation 6.17 s
+      before and 3.70 after (flat 4.26, 2.98). One set with the look off is 88 pipelines. The last row is
+      slower: a batch that now keeps its file adds that file's first compile where 0.44.0 added a cheaper layout of a
+      twin it compiled anyway. v2 doesn't prewarm that way (one set with the look off, both with it on).
+    - **What is left:** on hills the look draws four (vertex shader, twin, depth writes) the driver compiles in about
+      a second each. In one run (the second round's, whose twins took 4.05 s in all; the four rounds' median above is
+      3.70 s, 3.13-4.05) the static batches' took 1.02 s, the prepassed ones' 0.97, the skinned 0.98 and the lifted
+      0.90, 3.87 s of the 4.05; the rest of the set is under 90 ms a pipeline.
+    - **Not taken: twins without the plain path.** With the cut every lit draw of a twin takes the look, so the
+      plain lit path behind bit 11 is dead in the twins. Without it the `_2d_shadows` twin's SPIR-V is 304 KB (384 KB
+      with it, its file's 290) and its four heavy compiles take 0.6-0.7 s: in a second session the hills' prewarm with
+      the look on and both sets took +1.99 s over the look off's 4.00 s against +2.61 with the plain path (flat
+      +1.54 against +2.05; the twins' creation 2.06 s against 2.74), and in a first 8.50 s against 0.44.0's 12.83
+      (+2.98 against +7.39), with the last row no slower. But it draws the look slower: the cel smoke's bench (those
+      twins against 0.44.0's in a second window, 12 interleaved pairs, run twice) read +0.0037 and +0.0043 ms
+      per 1080p screen of lit surface beyond its same-shader control (+0.0021 and +0.0014 at 960 x 600), about a
+      tenth of the look's +0.04. A cost paid every frame the look is on outweighs a cold compile paid once per driver
+      or renderer update, so the twins keep the plain path. (The absolute times differ by up to 30 % between
+      sessions with the machine's state, so each comparison is within one session, its variants interleaved.)
+    - **Other ways, not taken:** a specialisation constant (SDL's GPU API has none, and a driver compiles each value as
+      its own pipeline); the branch in the full files (decision 19's look-off cost); sharing the post tail's and the
+      resolves' twins (0.1 s in all). Making the pipelines on several threads might hide most of what is left, and of
+      the files' own 5.3 s, but SDL's pipeline creation isn't documented as thread-safe: not tried.
+    - **For v2:** expect about +4 s instead of +7.5 on its stages with the look on (the bench's hills kept 56 % of
+      the twins' cost), paid once after a driver or renderer update: the driver keeps the pipelines in its own disk
+      cache, and the plain files are 0.43.0's bytes, so they are usually warm already. Keep
+      `BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS` for loads with the look on (turning it off then makes nothing); with
+      the look off, prewarm without it (as v2 does) and make the twins when the player turns the look on (a prewarm
+      then, or that first frame).

@@ -31,17 +31,25 @@
  *   had; the prewarm takes the look.
  * - HDR output (simulated scRGB, a shown window): the posterize's levels at P = 1; at P = 1000 / 203 every pixel the
  *   lift leaves keeps its P = 1 value and the highlights are lifted, after the posterize.
- * - The two sets of pipelines (decision 19), with the shading items, GRADE and AO_STEPS (the SSAO, then the HBAO): a
+ * - The two sets of pipelines (decision 19), with the shading items, GRADE and AO_STEPS (the SSAO, then the HBAO), on
+ *   the street with a see-through, an unlit, a prepassed, a faded, a prepassed faded, a skinned and a lifted batch: a
  *   fresh window's prewarm with the look off makes the plain files' alone (a prewarm with the look then makes the
  *   _cel twins': the scene files', the post tail's and the resolve's); with BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS
  *   it makes both, so the prewarm with the look after it makes nothing; the frames with the look off and on after
  *   either make nothing; a lean prewarm with the bit after them makes the lean files', no scene twin;
  *   prewarm_flags bit 4 is refused.
+ * - A twin only for a batch the look shades (decision 23, 0.45.0): in a fresh window each of the exclusions' planes
+ *   but the lit one, prewarmed with the look off and without the bit, makes no pipeline and loads no shader in a
+ *   prewarm and a frame with the shading items; the lit plane after them makes its twin. (With 0.44.0's routing the
+ *   first plane makes its twin: the check fails.)
  * - BTBH_SMOKE_BENCH=1 (after the checks; =cel, the bench alone): eight coplanar screen-filling lit layers
  *   (LESS_EQUAL: every layer shades every pixel) under the sun's soft shadow at 1920x1080 and 960x600, PBR Neutral, the
- *   look off, on (the starting set) and (with the baseline shaders) through those, in interleaved turns of 20 frames:
- *   the difference over eight is the cost per screen of lit surface. BTBH_CEL_BENCH_LAYERS=1..8 draws fewer layers
- *   (the frame's post tail weighs more), BTBH_CEL_BENCH_AO=1 or 2 adds the SSAO or the HBAO (their resolves).
+ *   look off, on (the starting set) and (with the baseline shaders) off through those, and on through them too when
+ *   they hold the _cel twins (another build's twins against these), in interleaved turns of 20 frames: the difference
+ *   over eight is the cost per screen of lit surface. BTBH_CEL_BENCH_LAYERS=1..8 draws fewer layers
+ *   (the frame's post tail weighs more), BTBH_CEL_BENCH_AO=1 or 2 adds the SSAO or the HBAO (their resolves),
+ *   BTBH_CEL_BENCH_NO_CEL=1 or 2 marks every other layer or every layer NO_CEL (batches the look leaves alone, which
+ *   since 0.45.0 draw with their full files: decision 23).
  * - BTBH_CEL_LOOK_DUMP=<dir> writes the pictures.
  *
  * It needs a GPU and the production shaders; with no device it is skipped (77). */
@@ -65,8 +73,8 @@
 #define TARGET_SIZE 160u
 #define TEXELS (TARGET_SIZE * TARGET_SIZE)
 #define FLOATS 24u
-#define MAX_BATCHES 8u
-#define MAX_INSTANCES 8u
+#define MAX_BATCHES 12u
+#define MAX_INSTANCES 12u
 #define PLANE_HALF 6.0f
 #define PLANE_QUADS 24u
 #define TEXTURE_PER_WORLD 0.25f
@@ -1084,9 +1092,8 @@ static void check_bands(SmokeWindow *smoke) {
     set_look(smoke, NULL);
 }
 
-/* The exclusions under every shading item, byte for byte as the look off; the plain lit plane not. */
-static void check_exclusions(SmokeWindow *smoke) {
-    const BTBHGPUSceneCelLook look = shading_look();
+/* The exclusions' water flow: the smoke's map, which moves nothing. */
+static BTBHGPUSceneWaterFlow still_flow(const SmokeWindow *smoke) {
     BTBHGPUSceneWaterFlow flow;
     memset(&flow, 0, sizeof(flow));
     flow.flow = smoke->flow;
@@ -1100,79 +1107,97 @@ static void check_exclusions(SmokeWindow *smoke) {
     flow.period = 2.0f;
     flow.strength = 1.0f;
     flow.time = 0.4f;
-    static const char *const names[12] = {
-        "lit (the control)", "WATER", "PIXEL_WATER", "GLINTS", "ICE", "unlit", "see-through", "refracting",
-        "a glass detail", "a lamp-lens detail", "a water flow", "NO_CEL",
-    };
-    for (uint32_t which = 0u; which < 12u; ++which) {
-        BTBHGPUSceneGeometryBatch plane = plane_batch(smoke);
-        switch (which) {
-            case 1u:
-                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_WATER;
-                plane.surface_time = 1.3f;
-                break;
-            case 2u:
-                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_PIXEL_WATER;
-                plane.surface_time = 2.1f;
-                plane.surface_parameters0[0] = 1.0f;
-                plane.surface_parameters0[1] = 1.0f;
-                plane.surface_parameters0[2] = 220.0f;
-                plane.surface_parameters1[0] = 0.02f;
-                plane.surface_parameters1[1] = 0.08f;
-                plane.surface_parameters1[2] = 0.12f;
-                plane.surface_parameters1[3] = 0.35f;
-                break;
-            case 3u:
-                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_GLINTS;
-                plane.surface_time = 0.7f;
-                plane.surface_parameters0[0] = 1.0f;
-                plane.surface_parameters0[1] = 1.0f;
-                plane.surface_parameters0[2] = 8.0f;
-                plane.surface_parameters0[3] = 0.3f;
-                break;
-            case 4u:
-                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_ICE;
-                break;
-            case 5u:
-                plane.unlit_enabled = 1u;
-                break;
-            case 6u:
-                plane.transparency_enabled = 1u;
-                plane.albedo_alpha = 165u;
-                plane.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
-                break;
-            case 7u:
-                plane.surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT;
-                plane.transparency_enabled = 1u;
-                plane.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
-                plane.albedo_alpha = 200u;
-                plane.surface_time = 0.5f;
-                plane.surface_parameters0[0] = 12.0f;
-                plane.surface_parameters0[2] = 1.0f;
-                plane.surface_parameters0[3] = 0.5f;
-                break;
-            case 8u:
-                plane.detail_parameters[0] = 1.0f;
-                plane.detail_parameters[1] = 0.5f;
-                plane.detail_parameters[2] = 1.0f;
-                plane.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_GLASS;
-                break;
-            case 9u:
-                plane.detail_parameters[0] = 1.0f;
-                plane.detail_parameters[2] = 1.0f;
-                plane.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_LAMP_LENS;
-                break;
-            case 10u:
-                plane.water_flow = &flow;
-                break;
-            case 11u:
-                plane.flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
-                break;
-            default:
-                break;
-        }
+    return flow;
+}
+
+#define EXCLUSION_COUNT 12u
+
+static const char *const exclusion_names[EXCLUSION_COUNT] = {
+    "lit (the control)", "WATER", "PIXEL_WATER", "GLINTS", "ICE", "unlit", "see-through", "refracting",
+    "a glass detail", "a lamp-lens detail", "a water flow", "NO_CEL",
+};
+
+/* The textured plane lit (`which` 0, the control) or as a batch the look leaves alone (exclusion_names), the flowing
+   one with `flow`. */
+static BTBHGPUSceneGeometryBatch exclusion_plane(const SmokeWindow *smoke, uint32_t which,
+    const BTBHGPUSceneWaterFlow *flow) {
+    BTBHGPUSceneGeometryBatch plane = plane_batch(smoke);
+    switch (which) {
+        case 1u:
+            plane.surface_variant = BTBH_GPU_SCENE_SURFACE_WATER;
+            plane.surface_time = 1.3f;
+            break;
+        case 2u:
+            plane.surface_variant = BTBH_GPU_SCENE_SURFACE_PIXEL_WATER;
+            plane.surface_time = 2.1f;
+            plane.surface_parameters0[0] = 1.0f;
+            plane.surface_parameters0[1] = 1.0f;
+            plane.surface_parameters0[2] = 220.0f;
+            plane.surface_parameters1[0] = 0.02f;
+            plane.surface_parameters1[1] = 0.08f;
+            plane.surface_parameters1[2] = 0.12f;
+            plane.surface_parameters1[3] = 0.35f;
+            break;
+        case 3u:
+            plane.surface_variant = BTBH_GPU_SCENE_SURFACE_GLINTS;
+            plane.surface_time = 0.7f;
+            plane.surface_parameters0[0] = 1.0f;
+            plane.surface_parameters0[1] = 1.0f;
+            plane.surface_parameters0[2] = 8.0f;
+            plane.surface_parameters0[3] = 0.3f;
+            break;
+        case 4u:
+            plane.surface_variant = BTBH_GPU_SCENE_SURFACE_ICE;
+            break;
+        case 5u:
+            plane.unlit_enabled = 1u;
+            break;
+        case 6u:
+            plane.transparency_enabled = 1u;
+            plane.albedo_alpha = 165u;
+            plane.depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
+            break;
+        case 7u:
+            plane.surface_variant = BTBH_GPU_SCENE_SURFACE_REFRACT;
+            plane.transparency_enabled = 1u;
+            plane.blend_mode = BTBH_GPU_SCENE_BLEND_ALPHA;
+            plane.albedo_alpha = 200u;
+            plane.surface_time = 0.5f;
+            plane.surface_parameters0[0] = 12.0f;
+            plane.surface_parameters0[2] = 1.0f;
+            plane.surface_parameters0[3] = 0.5f;
+            break;
+        case 8u:
+            plane.detail_parameters[0] = 1.0f;
+            plane.detail_parameters[1] = 0.5f;
+            plane.detail_parameters[2] = 1.0f;
+            plane.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_GLASS;
+            break;
+        case 9u:
+            plane.detail_parameters[0] = 1.0f;
+            plane.detail_parameters[2] = 1.0f;
+            plane.detail_parameters[3] = (float)BTBH_GPU_SCENE_DETAIL_LAMP_LENS;
+            break;
+        case 10u:
+            plane.water_flow = flow;
+            break;
+        case 11u:
+            plane.flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+            break;
+        default:
+            break;
+    }
+    return plane;
+}
+
+/* The exclusions under every shading item, byte for byte as the look off; the plain lit plane not. */
+static void check_exclusions(SmokeWindow *smoke) {
+    const BTBHGPUSceneCelLook look = shading_look();
+    const BTBHGPUSceneWaterFlow flow = still_flow(smoke);
+    for (uint32_t which = 0u; which < EXCLUSION_COUNT; ++which) {
+        const BTBHGPUSceneGeometryBatch plane = exclusion_plane(smoke, which, &flow);
         Scene scene;
-        plane_scene(names[which], &plane, &scene);
+        plane_scene(exclusion_names[which], &plane, &scene);
         uint8_t *off = render(smoke, &scene, NULL);
         uint8_t *on = render(smoke, &scene, &look);
         const Difference difference = compare_pictures(off, on);
@@ -1184,7 +1209,7 @@ static void check_exclusions(SmokeWindow *smoke) {
             dump("plane-off", off);
         } else {
             if (difference.any != 0u) {
-                fprintf(stderr, "%s: %u pixels differ (by up to %d)\n", names[which], difference.any,
+                fprintf(stderr, "%s: %u pixels differ (by up to %d)\n", exclusion_names[which], difference.any,
                     difference.largest);
             }
             assert(difference.any == 0u);
@@ -1769,9 +1794,58 @@ static void open_smoke_window_shown(SmokeWindow *smoke, BTBHGPUDevice *device, c
     const char *shader_directory, bool shown);
 static void close_smoke_window(SmokeWindow *smoke);
 
+/* The street with a batch of each other kind the frames draw with their own pipelines (decision 23's other routes): a
+   see-through sphere, an unlit box, a prepassed box (the prepassed set), a faded sphere (the _fade files) and a
+   prepassed faded one (the EQUAL set), the skinned quad (`skinned`, `animation`) and a box lifted on `lift`. */
+static void widen_street(const SmokeWindow *smoke, BTBHGPUModel *skinned, BTBHGPUAnimationLibrary *animation,
+    const BTBHGPUSceneHeightLift *lift, Scene *scene) {
+    BTBHGPUSceneGeometryBatch see_through = base_batch();
+    see_through.custom_mesh = smoke->sphere;
+    see_through.transparency_enabled = 1u;
+    see_through.albedo_alpha = 140u;
+    see_through.first_instance = add_instance(scene, 1.6f, 0.6f, 1.2f, 0.5f, white_colour);
+    (void)add_batch(scene, see_through);
+    BTBHGPUSceneGeometryBatch unlit = base_batch();
+    unlit.custom_mesh = smoke->box;
+    unlit.unlit_enabled = 1u;
+    unlit.first_instance = add_instance(scene, -2.4f, 0.0f, -1.0f, 0.6f, white_colour);
+    (void)add_batch(scene, unlit);
+    BTBHGPUSceneGeometryBatch prepassed = base_batch();
+    prepassed.custom_mesh = smoke->box;
+    prepassed.flags2 = (uint8_t)BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS;
+    prepassed.first_instance = add_instance(scene, -2.0f, 0.0f, 1.4f, 0.5f, white_colour);
+    (void)add_batch(scene, prepassed);
+    for (uint32_t prepass = 0u; prepass < 2u; ++prepass) {
+        /* Cut above y 1 (custom y, H) over 0.3 (custom z, F). */
+        BTBHGPUSceneGeometryBatch faded = base_batch();
+        faded.custom_mesh = smoke->sphere;
+        faded.flags2 = (uint8_t)(BTBH_GPU_SCENE_BATCH_FLAGS2_HEIGHT_FADE |
+            (prepass == 1u ? BTBH_GPU_SCENE_BATCH_FLAGS2_DEPTH_PREPASS : 0u));
+        faded.surface_parameters1[2] = 1.0f;
+        faded.surface_parameters1[3] = 0.3f;
+        faded.first_instance = add_instance(scene, prepass == 1u ? 2.2f : 1.0f, 0.8f, -1.6f, 0.6f, white_colour);
+        scene->instances[faded.first_instance][21] = 1.0f;
+        (void)add_batch(scene, faded);
+    }
+    BTBHGPUSceneGeometryBatch quad = base_batch();
+    quad.kind = BTBH_GPU_SCENE_GEOMETRY_MODEL;
+    quad.model = skinned;
+    quad.animation_library = animation;
+    quad.animation_index = 0u;
+    quad.animation_time = 0.1f;
+    quad.first_instance = add_instance(scene, 0.4f, 0.0f, 1.8f, 0.8f, white_colour);
+    (void)add_batch(scene, quad);
+    BTBHGPUSceneGeometryBatch lifted = base_batch();
+    lifted.custom_mesh = smoke->box;
+    lifted.height_lift = lift;
+    lifted.flags = BTBH_GPU_SCENE_BATCH_NO_SUN_SHADOW;
+    lifted.first_instance = add_instance(scene, -1.2f, 0.0f, -2.2f, 0.5f, white_colour);
+    (void)add_batch(scene, lifted);
+}
+
 /* Decision 19's two sets of pipelines, in fresh windows (the runtime holds neither): see the header. The look grades
    (vibrance, no tone field: any tone mapper takes it) and steps the occlusion, the SSAO's without the bit and the
-   HBAO's with it. */
+   HBAO's with it. The street is widened (widen_street). */
 static void check_prewarm(BTBHGPUDevice *device) {
     BTBHGPUSceneCelLook look = shading_look();
     look.flags |= BTBH_GPU_SCENE_CEL_GRADE | BTBH_GPU_SCENE_CEL_AO_STEPS;
@@ -1783,8 +1857,34 @@ static void check_prewarm(BTBHGPUDevice *device) {
     for (int both = 0; both < 2; ++both) {
         static SmokeWindow fresh;
         open_smoke_window(&fresh, device, "BTBH cel look smoke (prewarm)", BTBH_GPU_SMOKE_SHADER_DIR);
+        BTBHGPUModelReport model_report;
+        memset(&model_report, 0, sizeof(model_report));
+        BTBHGPUModel *skinned = btbh_gpu_window_model_load(fresh.window,
+            BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf", &model_report);
+        if (skinned == NULL) {
+            fprintf(stderr, "skinned-quad.gltf: %s\n", model_report.message);
+        }
+        assert(skinned != NULL);
+        BTBHGPUAnimationLibraryReport animation_report;
+        memset(&animation_report, 0, sizeof(animation_report));
+        BTBHGPUAnimationLibrary *animation = btbh_gpu_animation_library_load(
+            BTBH_GPU_SMOKE_FIXTURE_DIR "/skinned-quad.gltf", &animation_report);
+        assert(animation != NULL);
+        const float heights[4] = { 0.1f, 0.3f, 0.2f, 0.4f };
+        BTBHGPUTextureReport texture_report;
+        memset(&texture_report, 0, sizeof(texture_report));
+        BTBHGPUSceneHeightLift lift;
+        memset(&lift, 0, sizeof(lift));
+        lift.heightfield = btbh_gpu_window_heightfield_create(fresh.window, heights, 2u, 2u, &texture_report);
+        assert(lift.heightfield != NULL);
+        lift.world_to_uv[0] = 0.1f;
+        lift.world_to_uv[1] = 0.1f;
+        lift.world_to_uv[2] = 0.5f;
+        lift.world_to_uv[3] = 0.5f;
+        lift.height_scale = 1.0f;
         Scene scene;
         street_scene(&fresh, false, &scene);
+        widen_street(&fresh, skinned, animation, &lift, &scene);
         scene.post.ssao_enabled = both == 1 ? 2u : 1u;
         BTBHGPUSceneReport report;
         scene.post.prewarm_flags = both == 1 ? (uint8_t)BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS : 0u;
@@ -1828,9 +1928,65 @@ static void check_prewarm(BTBHGPUDevice *device) {
             assert(strstr(report.message, "prewarm_flags") != NULL);
         }
         set_look(&fresh, NULL);
+        btbh_gpu_texture_destroy(lift.heightfield);
+        btbh_gpu_animation_library_destroy(animation);
+        btbh_gpu_model_destroy(skinned);
         close_smoke_window(&fresh);
     }
     printf("prewarm: the plain files' and the _cel twins' sets, CEL_BOTH_VARIANTS makes both, bit 4 refused\n");
+}
+
+/* Decision 23 (0.45.0): a frame with the look takes a _cel twin only for a batch the look shades. In a fresh window
+   (the runtime holds no twin) each plane of check_exclusions the look leaves alone is prewarmed with the look off and
+   without CEL_BOTH_VARIANTS; then, with the shading items on, a prewarm and a frame of it make no pipeline and load
+   no shader. The lit plane after them: the prewarm with the look makes its twin, the frame then nothing. (The look
+   has no GRADE and no AO_STEPS: the post tail and the resolves keep their files.) Under 0.44.0's routing every batch
+   a full file draws took its twin, so the first such plane's prewarm made one. */
+static void check_twins(BTBHGPUDevice *device) {
+    const BTBHGPUSceneCelLook look = shading_look();
+    static SmokeWindow fresh;
+    open_smoke_window(&fresh, device, "BTBH cel look smoke (twins)", BTBH_GPU_SMOKE_SHADER_DIR);
+    const BTBHGPUSceneWaterFlow flow = still_flow(&fresh);
+    for (uint32_t step = 1u; step <= EXCLUSION_COUNT; ++step) {
+        const uint32_t which = step % EXCLUSION_COUNT;
+        const BTBHGPUSceneGeometryBatch plane = exclusion_plane(&fresh, which, &flow);
+        Scene scene;
+        plane_scene(exclusion_names[which], &plane, &scene);
+        BTBHGPUSceneReport report;
+        set_look(&fresh, NULL);
+        assert(prewarm_scene(&fresh, &scene, &report) == BTBH_GPU_OK);
+        set_look(&fresh, &look);
+        BTBHGPUCreationStats before;
+        btbh_gpu_creation_stats(&before);
+        assert(prewarm_scene(&fresh, &scene, &report) == BTBH_GPU_OK);
+        const uint32_t prewarmed = report.prewarm_created_count;
+        BTBHGPUCreationStats between;
+        btbh_gpu_creation_stats(&between);
+        const BTBHGPUResult drawn = render_with(&fresh, &scene, &report);
+        if (drawn != BTBH_GPU_OK) {
+            fprintf(stderr, "%s: %s\n", exclusion_names[which], report.message);
+        }
+        assert(drawn == BTBH_GPU_OK);
+        BTBHGPUCreationStats after;
+        btbh_gpu_creation_stats(&after);
+        const unsigned long long framed = (unsigned long long)(after.graphics_pipelines - between.graphics_pipelines);
+        const unsigned long long shaders = (unsigned long long)(after.shaders - before.shaders);
+        if (which == 0u) {
+            printf("twins: after the exclusions the lit plane's prewarm with the look made %u (its twin), its frame "
+                   "%llu\n", prewarmed, framed);
+            assert(prewarmed > 0u && framed == 0u);
+        } else {
+            if (prewarmed != 0u || framed != 0u || shaders != 0u) {
+                fprintf(stderr, "%s: with the look on the prewarm made %u pipelines, the frame %llu and %llu "
+                    "shaders\n", exclusion_names[which], prewarmed, framed, shaders);
+            }
+            assert(prewarmed == 0u && framed == 0u && shaders == 0u);
+        }
+    }
+    set_look(&fresh, NULL);
+    close_smoke_window(&fresh);
+    printf("twins: WATER, PIXEL_WATER, GLINTS, ICE, unlit, see-through, refracting, glass, lamp lens, a water flow "
+           "and NO_CEL prewarmed with the look off: with it on their prewarm and frame made nothing\n");
 }
 
 /* R3: the posterize with HDR output (BTBH_GPU_HDR_SIMULATE=scrgb: the swapchain stays SDR, the encode goes to a
@@ -1958,9 +2114,13 @@ static void check_hdr_posterize(BTBHGPUDevice *device) {
 #define BENCH_FRAMES 20
 #define BENCH_LAYERS 8u
 
-/* BTBH_CEL_BENCH_LAYERS and BTBH_CEL_BENCH_AO (bench_cel reads them). */
+/* BTBH_CEL_BENCH_LAYERS, BTBH_CEL_BENCH_AO and BTBH_CEL_BENCH_NO_CEL (bench_cel reads them). */
 static uint32_t bench_layers = BENCH_LAYERS;
 static uint8_t bench_ao = 0u;
+/* 1: every other layer (the odd ones) carries NO_CEL; 2: every layer. */
+static uint32_t bench_no_cel = 0u;
+/* The baseline shaders hold the _cel twins (0.44.0's or later): the bench times their look on too (main sets it). */
+static bool bench_baseline_cel = false;
 
 typedef struct BenchConfig {
     const char *name;
@@ -1994,6 +2154,9 @@ static void bench_turn(BenchConfig *config, BTBHGPUTexture *target) {
         batches[layer].depth_compare = BTBH_GPU_SCENE_DEPTH_LESS_EQUAL;
         batches[layer].uv_scale_x = 10.0f;
         batches[layer].uv_scale_y = 10.0f;
+        if (bench_no_cel == 2u || (bench_no_cel == 1u && layer % 2u == 1u)) {
+            batches[layer].flags |= BTBH_GPU_SCENE_BATCH_NO_CEL;
+        }
     }
     const float sun[3] = { 4.0f, 9.0f, 3.0f };
     const BTBHGPUSceneLighting lighting = scene_lighting(sun, 0.35f, false, true);
@@ -2047,6 +2210,10 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
     if (ao != NULL && (strcmp(ao, "1") == 0 || strcmp(ao, "2") == 0)) {
         bench_ao = (uint8_t)atoi(ao);
     }
+    const char *no_cel = SDL_getenv("BTBH_CEL_BENCH_NO_CEL");
+    if (no_cel != NULL && (strcmp(no_cel, "1") == 0 || strcmp(no_cel, "2") == 0)) {
+        bench_no_cel = (uint32_t)atoi(no_cel);
+    }
     static const uint32_t sizes[2][2] = { { 1920u, 1080u }, { 960u, 600u } };
     for (uint32_t size = 0u; size < 2u; ++size) {
         BTBHGPUTextureReport texture_report;
@@ -2059,22 +2226,24 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
                 BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
             assert(baseline_target != NULL);
         }
-        BenchConfig configs[3];
+        BenchConfig configs[4];
         memset(configs, 0, sizeof(configs));
         configs[0] = (BenchConfig){ .name = "the look off", .smoke = smoke };
         configs[1] = (BenchConfig){ .name = "the look on (defaults)", .smoke = smoke, .look = &look };
         configs[2] = (BenchConfig){ .name = "the baseline shaders", .smoke = baseline };
-        const uint32_t config_count = baseline != NULL ? 3u : 2u;
+        configs[3] = (BenchConfig){ .name = "the baseline's look on", .smoke = baseline, .look = &look };
+        const uint32_t config_count = baseline == NULL ? 2u : (bench_baseline_cel ? 4u : 3u);
         for (int round = 0; round < BENCH_ROUNDS; ++round) {
             for (uint32_t index = 0u; index < config_count; ++index) {
-                bench_turn(&configs[index], index == 2u ? baseline_target : target);
+                bench_turn(&configs[index], index >= 2u ? baseline_target : target);
             }
         }
         printf("bench on %s, %ux%u, PBR Neutral, the sun's soft shadow%s, %u coplanar screen-filling lit layers "
-            "(LESS_EQUAL), %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1],
-            bench_ao == 1u ? ", the SSAO" : (bench_ao == 2u ? ", the HBAO" : ""), bench_layers, BENCH_ROUNDS,
-            BENCH_FRAMES);
-        double fastest[3];
+            "(LESS_EQUAL%s), %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1],
+            bench_ao == 1u ? ", the SSAO" : (bench_ao == 2u ? ", the HBAO" : ""), bench_layers,
+            bench_no_cel == 1u ? ", every other one NO_CEL" : (bench_no_cel == 2u ? ", every one NO_CEL" : ""),
+            BENCH_ROUNDS, BENCH_FRAMES);
+        double fastest[4];
         for (uint32_t index = 0u; index < config_count; ++index) {
             BenchConfig *config = &configs[index];
             qsort(config->times, config->sample_count, sizeof(config->times[0]), compare_doubles);
@@ -2084,9 +2253,12 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
         }
         printf("  per screen of lit surface (the difference over %u): on against off %+.4f ms",
             bench_layers, (fastest[1] - fastest[0]) / bench_layers);
-        if (config_count == 3u) {
+        if (config_count >= 3u) {
             printf("; off against the baseline shaders %+.4f ms (the frame %+.4f ms)",
                 (fastest[0] - fastest[2]) / bench_layers, fastest[0] - fastest[2]);
+        }
+        if (config_count == 4u) {
+            printf("; on against the baseline's on %+.4f ms", (fastest[1] - fastest[3]) / bench_layers);
         }
         printf("\n");
         (void)fflush(stdout);
@@ -2096,6 +2268,9 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
         }
     }
     set_look(smoke, NULL);
+    if (baseline != NULL) {
+        set_look(baseline, NULL);
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------ main */
@@ -2233,6 +2408,13 @@ int main(void) {
     if (with_baseline) {
         open_smoke_window(&baseline, device, "BTBH cel look smoke (baseline shaders)", baseline_dir);
         printf("baseline shaders: %s\n", baseline_dir);
+        char twin[1100];
+        (void)snprintf(twin, sizeof(twin), "%s/production_model_cel.frag%s", baseline_dir, SMOKE_SHADER_EXTENSION);
+        FILE *file = fopen(twin, "rb");
+        bench_baseline_cel = file != NULL;
+        if (file != NULL) {
+            (void)fclose(file);
+        }
     } else {
         printf("baseline shaders: none (BTBH_CEL_BASELINE_SHADER_DIR compares the frames with the look off)\n");
     }
@@ -2252,6 +2434,7 @@ int main(void) {
         check_sun_fade(&smoke);
         check_tone_fields(&smoke);
         check_prewarm(device);
+        check_twins(device);
         check_hdr_posterize(device);
     }
     if (bench_only || (bench != NULL && strcmp(bench, "1") == 0)) {

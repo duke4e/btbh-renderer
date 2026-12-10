@@ -3131,7 +3131,8 @@ if(BTBH_BUILD_GPU_SPIKE)
         # RFC 0036 phase 1 (0.44.0): the cel look: off byte for byte as before (and as 0.43.0's shaders with
         # BTBH_CEL_BASELINE_SHADER_DIR); the bands on a lit sphere, one highlight disc; the exclusions and NO_CEL byte
         # for byte as off; lean frames ignoring the shading; the posterize's levels, the vibrance keeping grey, the AO
-        # steps; the tone fields refused off PBR Neutral; BTBH_SMOKE_BENCH=cel, its cost (hidden windows).
+        # steps; the tone fields refused off PBR Neutral; the prewarm's two sets, and (decision 23, 0.45.0) a twin only
+        # for a batch the look shades; BTBH_SMOKE_BENCH=cel, its cost (hidden windows).
         foreach(_lift_smoke btbh_gpu_height_lift_smoke btbh_gpu_mesh_queue_smoke btbh_gpu_lit_particle_smoke
                 btbh_gpu_water_flow_smoke btbh_gpu_scene_cel_look_smoke)
             add_executable(${_lift_smoke}
