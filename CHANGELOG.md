@@ -37,9 +37,12 @@ behind an Experiments flag):
   failed draw or late pipeline after its prewarm (the river by day and night, flat and on hills, the harbour on hills, a
   monsoon street, its cel stand-ins on and off): the prewarm makes 2 flow pipelines on flat ground and 4 on hills,
   1.25-1.8 s each the first time with a cold driver cache (about 0.1 s for the whole prewarm with a warm one).
-- The Mac (Metal) and the phone didn't run 0.43.0: the flow is a desktop experiment in v2, and the phone's lean tier
-  ignores it. The six twins' Metal libraries are built and their reflection matches their base files'; the Mac's
-  `check.sh`, with the flow smoke, comes with 0.44.0's gate.
+- The Mac (macOS, Metal, M4 Pro), gate C on the release `bae6d9655`: `tools/check.sh` 100/100 in 3 min 31 s (the 2 TAAU
+  smokes skipped, as on 0.41.0 and 0.42.0; 170 SPIR-V, 161 metallib), the flow smoke among them; the Swift suite 317
+  passed, 0 failed, 1 skipped (as before) in both build systems.
+- The Xiaomi 12X (Adreno 650; v2 `29d47b338` on the release, the Mac's run; the flow off there, the lean tier ignoring
+  it): no crash; its prewarm made 149 (87 graphics pipelines) at Low and 178 (113) at High, none after frame 0; the
+  frame 25.6 ms at Low and 64.4 ms at High (HUD on), as on 0.42.0.
 
 CHIMERA, Tyrian3D and v1: no code change; they rebuild with the 296-byte batch. A host that mirrors
 `BTBHGPUSceneGeometryBatch` (v2's FFI does) adds `water_flow` at byte 288.
