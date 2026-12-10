@@ -6,7 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### 0.43.0: The water flow map (RFC 0035, v2's flowing water)
+## [0.43.0] — 2026-12-10
+
+0.43.0: the water flow map for Be The Bullet Hell v2 (RFC 0035). A batch can point at a host-owned
+`BTBHGPUSceneWaterFlow` (64 bytes: an RGBA8 flow texture over the flat world, the velocity in r and g, foam in b,
+coverage in a), and its texture coordinates, and the SURFACE_WATER and PIXEL_WATER waves, flow with it: two phases half
+a period apart, blended (Vlachos 2010), the foam whitening the albedo. A flowing batch draws with six new compile-time
+twins of the base lit shaders (`production_model*_flow.frag`); a frame without a flow draws with the 164 existing
+shaders, byte for byte 0.42.0's, and pays nothing. `BTBHGPUSceneGeometryBatch` grows from 288 to 296 bytes (`water_flow`
+at byte 288). The lean tier ignores the flow. Also fixed, in two tests: the height lift and lit particle smokes' tables
+pointed at a returned copy's entries.
+
+The renderer's checks (the candidate `831438465`): on Windows (Vulkan, RTX 3070 Ti) `check.ps1` 100/100 on the feature
+branch, whose tree is the candidate's, and on the release, 170 shaders; all 495 outputs of the 164 existing shaders
+byte-identical to 0.42.0's build; the 842 pictures of the dumping smokes and the flow smoke's 19 scenes without a flow
+identical to 0.42.0's; a flow that moves nothing, coverage 0 and the world beyond the map draw as no flow, byte for
+byte; lean frames with a flow as without (72 frames). The flow's cost on the 3070 Ti, a 1080p screen of water: lit
++0.047-0.057 ms, SURFACE_WATER +0.224-0.232 ms (its waves twice), none without a flow (the first build's branch in the
+shared shaders cost every lit batch +0.022-0.031 ms a screen: RFC 0035 decision 10). An independent review (0 bugs, 4
+risks, 4 doc errors, 8 nits), its findings fixed before the candidate (RFC 0035 decisions 13-16).
+
+Be The Bullet Hell v2 ran the release's guards (its landing gate passing on the candidate with n211's adoption: on
+`46597fac7`, its main `ca30d58a2`, 2,675 tests, its ground check, soft audit and UI tour 218/218, and on `29d47b338`,
+its main `93e5b8749`, 2,689 tests, ground check and UI tour 218/218; the flow on its city water from its 2D flow solver,
+behind an Experiments flag):
+- Windows (Vulkan, RTX 3070 Ti): with the flag off, six scenes against its main on 0.42.0, 3 runs each, the stable
+  change 0 px and every world hash equal. The GPU cost on a river with the kaiju wading at 1920 x 1080 (6 alternating
+  runs under the perf lock): a 3.304 ms frame at High +0.043 ms with the flow map (+0.023 with its own overlay on
+  0.42.0), 3.776 ms at the Steam Machine's settings +0.048 ms (+0.034); the main pass +0.044 and +0.024 ms. No refusal,
+  failed draw or late pipeline after its prewarm (the river by day and night, flat and on hills, the harbour on hills, a
+  monsoon street, its cel stand-ins on and off): the prewarm makes 2 flow pipelines on flat ground and 4 on hills,
+  1.25-1.8 s each the first time with a cold driver cache (about 0.1 s for the whole prewarm with a warm one).
+- The Mac (Metal) and the phone didn't run 0.43.0: the flow is a desktop experiment in v2, and the phone's lean tier
+  ignores it. The six twins' Metal libraries are built and their reflection matches their base files'; the Mac's
+  `check.sh`, with the flow smoke, comes with 0.44.0's gate.
+
+CHIMERA, Tyrian3D and v1: no code change; they rebuild with the 296-byte batch. A host that mirrors
+`BTBHGPUSceneGeometryBatch` (v2's FFI does) adds `water_flow` at byte 288.
+
+### The water flow map (RFC 0035, v2's flowing water)
 
 On `feature/0.43.0-water-flow` (from `master` at `5c1ee681c`, v0.42.0), asked for by Be The Bullet Hell v2 (its n197
 water flow experiment, 2026-12-09) through the coordinator. v2 simulates a 2D flow over its water in a window round the
