@@ -39,8 +39,9 @@
  *   prewarm_flags bit 4 is refused.
  * - BTBH_SMOKE_BENCH=1 (after the checks; =cel, the bench alone): eight coplanar screen-filling lit layers
  *   (LESS_EQUAL: every layer shades every pixel) under the sun's soft shadow at 1920x1080 and 960x600, PBR Neutral, the
- *   look off, on (the starting set) and (with the baseline shaders) through those, in interleaved turns of 20 frames:
- *   the difference over eight is the cost per screen of lit surface. BTBH_CEL_BENCH_LAYERS=1..8 draws fewer layers
+ *   look off, on (the starting set) and (with the baseline shaders) off through those, and on through them too when
+ *   they hold the _cel twins (another build's twins against these), in interleaved turns of 20 frames: the difference
+ *   over eight is the cost per screen of lit surface. BTBH_CEL_BENCH_LAYERS=1..8 draws fewer layers
  *   (the frame's post tail weighs more), BTBH_CEL_BENCH_AO=1 or 2 adds the SSAO or the HBAO (their resolves).
  * - BTBH_CEL_LOOK_DUMP=<dir> writes the pictures.
  *
@@ -1961,6 +1962,8 @@ static void check_hdr_posterize(BTBHGPUDevice *device) {
 /* BTBH_CEL_BENCH_LAYERS and BTBH_CEL_BENCH_AO (bench_cel reads them). */
 static uint32_t bench_layers = BENCH_LAYERS;
 static uint8_t bench_ao = 0u;
+/* The baseline shaders hold the _cel twins (0.44.0's or later): the bench times their look on too (main sets it). */
+static bool bench_baseline_cel = false;
 
 typedef struct BenchConfig {
     const char *name;
@@ -2059,22 +2062,23 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
                 BTBH_GPU_TEXTURE_FILTER_LINEAR, &texture_report);
             assert(baseline_target != NULL);
         }
-        BenchConfig configs[3];
+        BenchConfig configs[4];
         memset(configs, 0, sizeof(configs));
         configs[0] = (BenchConfig){ .name = "the look off", .smoke = smoke };
         configs[1] = (BenchConfig){ .name = "the look on (defaults)", .smoke = smoke, .look = &look };
         configs[2] = (BenchConfig){ .name = "the baseline shaders", .smoke = baseline };
-        const uint32_t config_count = baseline != NULL ? 3u : 2u;
+        configs[3] = (BenchConfig){ .name = "the baseline's look on", .smoke = baseline, .look = &look };
+        const uint32_t config_count = baseline == NULL ? 2u : (bench_baseline_cel ? 4u : 3u);
         for (int round = 0; round < BENCH_ROUNDS; ++round) {
             for (uint32_t index = 0u; index < config_count; ++index) {
-                bench_turn(&configs[index], index == 2u ? baseline_target : target);
+                bench_turn(&configs[index], index >= 2u ? baseline_target : target);
             }
         }
         printf("bench on %s, %ux%u, PBR Neutral, the sun's soft shadow%s, %u coplanar screen-filling lit layers "
             "(LESS_EQUAL), %d turns of %d frames:\n", device_name, sizes[size][0], sizes[size][1],
             bench_ao == 1u ? ", the SSAO" : (bench_ao == 2u ? ", the HBAO" : ""), bench_layers, BENCH_ROUNDS,
             BENCH_FRAMES);
-        double fastest[3];
+        double fastest[4];
         for (uint32_t index = 0u; index < config_count; ++index) {
             BenchConfig *config = &configs[index];
             qsort(config->times, config->sample_count, sizeof(config->times[0]), compare_doubles);
@@ -2084,9 +2088,12 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
         }
         printf("  per screen of lit surface (the difference over %u): on against off %+.4f ms",
             bench_layers, (fastest[1] - fastest[0]) / bench_layers);
-        if (config_count == 3u) {
+        if (config_count >= 3u) {
             printf("; off against the baseline shaders %+.4f ms (the frame %+.4f ms)",
                 (fastest[0] - fastest[2]) / bench_layers, fastest[0] - fastest[2]);
+        }
+        if (config_count == 4u) {
+            printf("; on against the baseline's on %+.4f ms", (fastest[1] - fastest[3]) / bench_layers);
         }
         printf("\n");
         (void)fflush(stdout);
@@ -2096,6 +2103,9 @@ static void bench_cel(SmokeWindow *smoke, SmokeWindow *baseline) {
         }
     }
     set_look(smoke, NULL);
+    if (baseline != NULL) {
+        set_look(baseline, NULL);
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------ main */
@@ -2233,6 +2243,13 @@ int main(void) {
     if (with_baseline) {
         open_smoke_window(&baseline, device, "BTBH cel look smoke (baseline shaders)", baseline_dir);
         printf("baseline shaders: %s\n", baseline_dir);
+        char twin[1100];
+        (void)snprintf(twin, sizeof(twin), "%s/production_model_cel.frag%s", baseline_dir, SMOKE_SHADER_EXTENSION);
+        FILE *file = fopen(twin, "rb");
+        bench_baseline_cel = file != NULL;
+        if (file != NULL) {
+            (void)fclose(file);
+        }
     } else {
         printf("baseline shaders: none (BTBH_CEL_BASELINE_SHADER_DIR compares the frames with the look off)\n");
     }
