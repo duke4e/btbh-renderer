@@ -172,14 +172,15 @@ See "The ink pass" below: one new file, its own pass.
   irradiance at 3614 (lean) and 3632 (full), the sky's reflection at 3633; the flat branch at 3654),
   `evaluate_ambient_multiscattering` (2285-2342, called at 3661), `specular_occlusion` (2250); the HBAO resolve
   (`hbao_resolve.frag` 111-123) and `production_ssao_resolve.frag`.
-- **Flat ambient:** `BTBH_GPU_SCENE_CEL_AMBIENT` takes `lerp(L0, SH(Nb), ambient_gradient)`: 0 the SH's
-  direction-free average (flat), 1 today's. The SH already is the sky-to-ground gradient, so "a settable gradient" is
-  that blend, not new colours (question 8). The sky's reflection is scaled by `ambient_reflection` (0 none). The flat
-  branch (procedural sky off) is flat already.
-- **AO:** `ao_steps` with `BTBH_GPU_SCENE_CEL_AO_STEPS`: 1 is off (every occlusion reads 1), 2-8 quantise the
-  visibility to that many levels. It applies in the HBAO and SSAO resolves (`hbao_options.z`, free; the SSAO resolve's
-  block) and to the material's occlusion (the ORM's AO and `specular_occlusion`). "Off" keeps the AO passes running and
-  throws their result away; a host that wants none should turn HBAO off, which saves its passes (question 12).
+- **Flat ambient:** `BTBH_GPU_SCENE_CEL_AMBIENT` takes `lerp(L0, SH(Nb), ambient_gradient)`: 0 the SH's direction-free
+  average (flat), 1 the SH at the band's normal `Nb` (today's only with `normal_detail` 1). The SH already is the
+  sky-to-ground gradient, so "a settable gradient" is that blend, not new colours (question 8). The sky's reflection is
+  scaled by `ambient_reflection` (0 none). The flat branch (procedural sky off) is flat already.
+- **AO:** `ao_steps` with `BTBH_GPU_SCENE_CEL_AO_STEPS`: 1 is none, not off (every occlusion reads 1; the passes still
+  run), 2-8 quantise the visibility to that many levels (the nearest of 1/n .. 1, the darkest floored at 1/n: decision
+  22). It applies in the HBAO and SSAO resolves (`hbao_options.z`, free; the SSAO resolve's block) and to the material's
+  occlusion (the ORM's AO and `specular_occlusion`). 1 keeps the AO passes running and throws their result away; a host
+  that wants none should turn HBAO off, which saves its passes (question 12).
 - **Branch (scene shader) and uniform (resolves); nothing new. Cost:** the flat ambient skips the L2 SH (27
   multiply-adds); the steps a few ALU.
 
@@ -204,14 +205,15 @@ See "The ink pass" below: one new file, its own pass.
   - **Saturation** is the Post's own field already (v2's `PostRig` sets 1.06, `v2-platform\src\light.rs:439-676`).
   - **Vibrance** after the saturation (71): `lerp(luma, c, 1 + vibrance * (1 - sat(c)))`, which lifts dull colours
     and leaves saturated ones.
-  - **The tone curve** (PBR Neutral only; with Reinhard or ACES both fields must be 0): `tone_keep_saturation` (0
+  - **The tone curve** (PBR Neutral only; Reinhard and ACES ignore both fields, decision 21): `tone_keep_saturation` (0
     today's desaturation of 0.15, 1 none) and `tone_shoulder_start` (0 means 0.76; up to 0.95). Flat colours keep
     their hue and saturation further into the highlights. **The HDR knee follows the shoulder:** the CPU's knee
     (17-20) becomes the frame's shoulder and the curve (69-76) is recomputed, or HDR's highlight lift would start
     below where the SDR curve now compresses.
   - **Posterize:** `posterize_levels` 0 off, 2-32: in display space before the dither (72), the colour's value (its
-    largest channel) quantised, so hue stays. In HDR on the SDR value before the lift (96), so HDR highlights keep
-    their gradient (question 7).
+    largest channel) quantised to the nearest of 1/n .. 1 (the darkest floored at 1/n, so only black stays black:
+    decision 22), so hue stays. In HDR on the SDR value before the lift (96), so HDR highlights keep their gradient
+    (question 7).
 - **Where:** the six post-tail outputs (`post`, `lut`, `tilt_shift`, each SDR and HDR); one runs a frame. With a LUT
   the vibrance and the tone run in `btbh_prepare_lut_input` (`lut.frag` 62) before the table, the posterize after it.
 - **Uniform; nothing new. Cost:** a few ALU in a pass that runs anyway.
@@ -271,16 +273,16 @@ typedef struct BTBHGPUSceneCelLook {
     float specular_threshold;       /* 0..1 of the lobe's peak */
     float specular_strength;        /* 0: no specular */
     float shadow_tint[3];           /* the diffuse light's colour in the darkest band (linear) */
-    float ambient_gradient;         /* 0 flat (the SH's average), 1 today's SH */
+    float ambient_gradient;         /* 0 flat (the SH's average), 1 the SH at the band's normal */
     float ambient_reflection;       /* the sky reflection's share, 0..1 */
-    uint32_t ao_steps;              /* 1 off, 2..8 levels */
+    uint32_t ao_steps;              /* 1 none (the passes still run), 2..8 levels */
     float rim_color[3];
     float rim_strength;
     float rim_width;                /* where 1 - |N·V| starts the rim, 0..1; 0 means 0.6 */
     float rim_softness;             /* 0 means 0.05 */
     float vibrance;                 /* 0 none */
-    float tone_keep_saturation;     /* 0 today's PBR Neutral desaturation, 1 none */
-    float tone_shoulder_start;      /* 0 means today's 0.76; up to 0.95 */
+    float tone_keep_saturation;     /* 0 today's PBR Neutral desaturation, 1 none; ignored off PBR Neutral */
+    float tone_shoulder_start;      /* 0 means today's 0.76; up to 0.95; ignored off PBR Neutral */
     uint32_t posterize_levels;      /* 0 off, 2..32 */
     float ink_color[3];            /* display-linear; the renderer divides by the frame's exposure */
     float ink_opacity;
@@ -342,10 +344,10 @@ BTBH_GPU_SCENE_PREWARM_CEL_INK = 1u << 4       /* BTBHGPUScenePost.prewarm_flags
   `btbh_gpu.h` 1618). The header's note at 1855 says the next batch flag opens `ssao_reserved[0]` as a third flags
   byte, which passes over it (question B). The bit keeps the batch's shading; the ink, a screen-space pass, still
   outlines it (a host that wants no ink on something can give it a stencil value and a group with opacity 0).
-- **Refusals:** a tone field not 0 with Reinhard or ACES fails the present (the tone mode comes with the frame's
-  Post); INK_GROUP on a frame without a depth-stencil target, or a group stencil of 0, fails the present.
-- **Lean frames** (`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`) ignore the shading items in phases 1 and 2 (documented;
-  the cost log's line says `cel=lean`); the grading, the AO steps and the ink apply there.
+- **Refusals:** INK_GROUP on a frame without a depth-stencil target, or a group stencil of 0, fails the present. The
+  tone fields with Reinhard or ACES don't (decision 21): they are ignored, and the frame draws as with them at 0.
+- **Lean frames** (`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`) ignore the shading items in phases 1 and 2 (documented
+  in the header; the cost log has no tag for it); the grading, the AO steps and the ink apply there.
 
 ## The ink pass
 
@@ -432,8 +434,8 @@ if asked.
   that exist (`production_post.vert`, `production_post_view.vert`).
 - **Pipelines:** one colour format and, per device, one depth-stencil format (D24S8, else D32S8, `scene.c`
   6697-6720). Without the group: no depth-stencil, **2** (window and views). With it: NOT_EQUAL and EQUAL, **4 more,
-  6** in all. `BTBH_GPU_SCENE_PREWARM_CEL_INK` (prewarm bit 3, free after HEIGHT_FADE_BOTH_VARIANTS at 2847) makes
-  them on a load screen.
+  6** in all. `BTBH_GPU_SCENE_PREWARM_CEL_INK` (prewarm bit 4, after phase 1's CEL_BOTH_VARIANTS at bit 3, decision
+  19) makes them on a load screen.
 
 ### Rejected: ink after the upscale
 
@@ -500,7 +502,7 @@ about 0.
 **Measured (0.44.0, decisions 19 and 20):** the look off costs nothing (the frame draws 0.43.0's shaders; as uniform
 branches it cost +0.0177 ms per 1080p screen of lit surface); the starting set costs about +0.04 ms per 1080p screen of
 lit surface on the 3070 Ti (+0.011 at 960 x 600), about 2 % of v2's main pass a screen, inside the estimate; with the
-HBAO the stepped resolve saves about 0.017 ms a frame at 1080p.
+HBAO the stepped resolve saves about 0.005 ms a frame at 1080p (decision 22; 0.017 with the first build's levels).
 
 ### The Steam Machine (the owner's settings: 1920 x 1080 from a 0.67 render, 1286 x 724, FSR 3)
 
@@ -559,15 +561,15 @@ The phone's deciding number is the register count of the lean files with the ban
 
 - **Identity** (above): look off, NULL, flags 0; and a cel frame whose every draw has NO_CEL equals the look off.
 - **Each item:** a lit sphere under the sun shows at most `band_count` light levels (plus the soft edges); the hard
-  highlight is one disc; `specular_strength` 0 draws no highlight; `ao_steps` 1 equals AO off; posterize gives at most
-  n values a channel; vibrance leaves grey grey.
+  highlight is one disc; `specular_strength` 0 draws no highlight; `ao_steps` 1 draws as the occlusion off (the
+  passes still run); posterize gives at most n values a channel; vibrance leaves grey grey.
 - **Exclusions to the byte:** water, pixel water, glints, ice, particles, FX cards, refraction, unlit and transparent
   batches, NO_CEL batches, emission, glass and lamp lenses draw as with the look off.
 - **The ink:** a tiled floor at a grazing angle draws none; a box draws its silhouette and creases; the height fade's
   dither at every amount draws none; the group takes its style on stencil 1 only; with FSR 3 and the TAAU on a still
   camera, the resolved ink's change frame to frame stays under a bound.
-- **Refusals:** unknown bits, out-of-range fields, reserved, the tone fields with Reinhard and ACES, INK before phase 2,
-  the group without a depth-stencil target.
+- **Refusals:** unknown bits, out-of-range fields, reserved, INK before phase 2, the group without a depth-stencil
+  target. The tone fields with Reinhard and ACES draw as with them at 0 (decision 21).
 - **Benches:** the frame bench's `+cel` and `+cel-ink` at 4K High, the Deck preset and 1080p native, interleaved
   rounds under the machine's perf lock; v2's `tools/gpu_cost.py` on this desktop, the Machine (by eye and its frame
   time) and the phone.
@@ -668,7 +670,8 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
 16. **C, the ink's place:** render size, before the transparents.
 17. **D, versions:** nothing in 0.43.0 (the water flow, RFC 0035); phase 1 (1a and 1b) in 0.44.0; the ink and the
     kaiju group (2 and 2b) in 0.45.0.
-18. **E, the tone options:** for PBR Neutral only; refused with Reinhard and ACES.
+18. **E, the tone options:** for PBR Neutral only; refused with Reinhard and ACES. (Amended by decision 21: ignored,
+    not refused.)
 19. **The twins (0.44.0, 2026-12-10; supersedes decision 14, and the branches the grading and the AO steps were designed
     as).** v2's coordinator kept the branches only if the look-off frame stayed within about ±0.005 ms per 1080p screen
     of lit surface of 0.43.0's, and asked for compile-time twins otherwise, with the 170 existing outputs byte for byte.
@@ -719,7 +722,47 @@ are the owner's questions, decided by v2's coordinator for the owner, who leaves
       twin, decision 9); GRADE and AO_STEPS apply, with the post tail's and the resolves' twins.
     - **The posterize** quantises the display value (the largest channel; the others keep their ratio to it), so the
       test is "the largest channel at one of n levels", not "n values a channel"; a value from 1 up (an HDR file's
-      blended highlight) stays as it is. With `ao_steps` 1 the frame equals the same look's with the occlusion off, byte
-      for byte, under HBAO and SSAO (decision 12's "not off" is about the passes' cost).
+      blended highlight) stays as it is. (Decision 22 floors the darkest level at 1/n.) With `ao_steps` 1 the frame
+      equals the same look's with the occlusion off, byte for byte, under HBAO and SSAO (decision 12's "not off" is
+      about the passes' cost).
     - **The flags byte is full:** bit 7 was the last unknown bit; the four smokes that sent it as one (scene flags,
       scene target, lit particle, prewarm) take it as NO_CEL under `BTBH_GPU_SCENE_HAS_CEL_LOOK`.
+21. **The tone fields off PBR Neutral (0.44.0, 2026-12-10; amends decision 18's "refused").** With Reinhard or ACES
+    `tone_keep_saturation` and `tone_shoulder_start` are ignored, not refused: the frame draws as with them at 0
+    (their grading words are packed as 0, and GRADE with only the tone fields set draws the plain post files there).
+    The review found that the starting set (whose tone fields are 1 and 0.85) failed every Reinhard or ACES present,
+    and v2 tunes the look with sliders: a field that does nothing off PBR Neutral shouldn't fail every present. A
+    value out of its range or not finite is still refused by the setter, whatever the tone mapper.
+22. **The review's fixes (0.44.0, 2026-12-10).** An independent review of the branch found these; the coordinator
+    decided each:
+    - **The sun's energy at 0 (B1):** the band position, which SHADOW_TINT follows, was 0 when the sun's energy was 0,
+      so the tint popped onto every surface at the end of a day-to-night fade. With SHADOW_TINT the sun's is now
+      computed before its energy test (the cost bullet below), from its direction and shadow (which don't depend on its
+      energy), so the tint stays where the sun's shadow and the back faces put it and the fade is continuous (the smoke
+      ramps the energy to 0 and finds no step over a level). A host fades the tint out by moving `shadow_tint` toward 1.
+    - **Thresholds at 0 or 1 (R1):** an edge is `smoothstep(max(t - w, 0), min(t + w, 1), x)`, kept inside 0..1 (the
+      bands, the highlight and the rim), so a threshold within `band_softness` of 0 or 1 puts x = 0 wholly in the
+      darker side and x = 1 in the lighter: the edge narrows instead of leaving the ends half-way. Not refused: v2
+      tunes these with sliders.
+    - **The levels (N4):** the AO steps and the posterize take the nearest of n levels 1/n .. 1, the darkest
+      floored at the first step: (0, 1.5/n) reads 1/n, ... [(n - 0.5)/n, 1] reads 1, and only 0 reads 0
+      (`max(floor(v n + 0.5), 1) / n`; 0.44.0's first build took `floor(v n) / (n - 1)`, which sent the darkest bin to
+      black). The nearest level keeps the frame's mean (the bins' tops, the other way to keep the darkest bin off
+      black, would raise every pixel by half a step on average) and meets 1 continuously at the top; only the first
+      bin is raised, to 1/n. `ao_steps` 1 still reads 1 everywhere.
+    - **The setter** refuses on `btbh_cel_check`'s result, not on its message (N1); a missing view-resolve twin names
+      the shaders to build ("build the shaders from 0.44.0 or later", N2). A prewarm that makes the twins also makes
+      ones the frame may not draw (N3): harmless, left as it is.
+    - **Other GPUs (R2):** the byte identity was measured on the 3070 Ti (Vulkan); `tools/check.sh` runs
+      `btbh_gpu_scene_cel_look_smoke` with the other GPU tests, so v2's release gate on the Mac (Metal) runs it there.
+    - **Coverage (R3):** the smoke draws the look through the LUT's and tilt-shift's twins (the vibrance applied once,
+      grey kept, the posterize's levels), the HDR post twin (the posterize before the highlight lift), a depth
+      prepass (the prepassed and EQUAL twins) and two views (the views' resolve twins).
+    - **The cost, measured again** (the 3070 Ti, as in decision 20; no `v2-game.exe` before or after): the look on
+      costs +0.0385 ms per 1080p screen of lit surface (twelve runs, +0.0337 to +0.0422; 960 x 600 +0.0116, the
+      median of twelve), as before. B1's first form, every light's band before its energy test, cost +0.0574 (twelve
+      runs, +0.0527 to +0.0606): the fill, off in the bench and in v2's scenes, paid for a band nobody reads. So only
+      the sun keeps its position at energy 0, and only with SHADOW_TINT; the other lights return at energy 0 as
+      before. With the HBAO a one-layer frame is about 0.005 ms faster with the look on at 1080p (eight runs, 0.003
+      to 0.009; 0.0065 at 960 x 600), not 0.017: the nearest level reads 1 (and the resolve discards the pixel) only
+      from (n - 0.5)/n up, where the first build's floor did from (n - 1)/n.

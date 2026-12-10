@@ -42,22 +42,29 @@ draws with them.
     1); the band's normal from the vertex normal toward the shading one by `normal_detail`;
   - `HARD_SHADOWS`: the sun's visibility thresholded at 0.5 (a smoothstep of the band softness);
   - `SHADOW_TINT`: the diffuse light (the sky's, the sun's and the fill's; not emission, not specular) takes
-    `shadow_tint` in the sun's darkest band, 1 in its lit one;
+    `shadow_tint` in the sun's darkest band, 1 in its lit one; the band follows the sun's direction and shadow at any
+    energy, so a fade to night keeps the tint where it was (move `shadow_tint` toward 1 to fade it out);
   - `SPECULAR`: a hard highlight in place of the GGX lobe of the sun, the fill, the spot and the lamps,
     `specular_strength` x F0 where the lobe passes `specular_threshold` of its peak, times the light's band position;
     strength 0 draws none;
-  - `AMBIENT`: the sky's light from its direction-free average (gradient 0) to today's (1), its reflection scaled;
-  - `AO_STEPS`: the occlusion in `ao_steps` levels, in the HBAO's resolve (`hbao_options.z`), the SSAO's (a new block
-    word) and the material's (the ORM's and the specular occlusion); 1 is none (decision 12: not "off");
+  - `AMBIENT`: the sky's light from its direction-free average (gradient 0) to the SH at the band's normal (1;
+    today's only with `normal_detail` 1), its reflection scaled;
+  - `AO_STEPS`: the occlusion at the nearest of `ao_steps` levels (1/n .. 1, the darkest floored at 1/n; only 0 reads
+    0), in the HBAO's resolve (`hbao_options.z`), the SSAO's (a new block word) and the material's (the ORM's and the
+    specular occlusion); 1 is none, not off (every occlusion reads 1; the passes still run, decision 12);
+  - the band, highlight and rim edges are kept inside 0..1 (`smoothstep(max(t - w, 0), min(t + w, 1), x)`), so a
+    threshold within the softness of 0 or 1 narrows its edge;
   - `RIM`: a light on the albedo where 1 - |N.V| passes `rim_width` (decision 11); `SURFACE_RIM` batches keep their own.
   - Unchanged: point lights, emission (added after the bands), the radiance cascades' bounce (added after, unbanded,
     decision 5), and everything the look doesn't draw.
 - **`GRADE`**: vibrance after the saturation (`lerp(luma, c, 1 + vibrance x (1 - sat))`: grey stays grey); with PBR
-  Neutral its desaturation (`tone_keep_saturation`) and compression start (`tone_shoulder_start`); the posterize
-  (`posterize_levels`, the display value's largest channel in n levels, the hue kept), before the dither, and with HDR
-  output on the SDR part before the highlight lift (decision 7). With a LUT the vibrance and the tone run before the
-  table. **The HDR knee follows the shoulder:** with `GRADE` and PBR Neutral the highlight lift's knee is
-  `tone_shoulder_start`'s, not 0.76 (`btbh_hdr_resolve_tone_start`), in the frame's post and the window's HDR note.
+  Neutral its desaturation (`tone_keep_saturation`) and compression start (`tone_shoulder_start`), which Reinhard and
+  ACES ignore (decision 21: the frame draws as with them at 0); the posterize (`posterize_levels`, the display value's
+  largest channel at the nearest of n levels, 1/n .. 1, the darkest floored at 1/n, so only black stays black; the hue
+  kept), before the dither, and with HDR output on the SDR part before the highlight lift (decision 7). With a LUT the
+  vibrance and the tone run before the table. **The HDR knee follows the shoulder:** with `GRADE` and PBR Neutral the
+  highlight lift's knee is `tone_shoulder_start`'s, not 0.76 (`btbh_hdr_resolve_tone_start`), in the frame's post and
+  the window's HDR note.
 - **The 32 `_cel` twins** (decision 19; `BTBH_CEL 1` over the file each twins, which keeps 0.43.0's bytes):
   - the 24 full scene files' for the shading items: `production_model_cel.frag`, `production_model_2d_shadows_cel.frag`,
     `production_model_unshadowed_cel.frag`, their `_rc_` and `_cover_` forms and the `_cel_fade` siblings of all twelve
@@ -77,9 +84,6 @@ draws with them.
   picks, and the first frame of the other set makes its pipelines (the lazy creation log names them). A lean prewarm
   with the bit makes the post tail's and the resolves' twins, no scene twin.
 - **`BTBH_GPU_SCENE_BATCH_NO_CEL`** (`flags` bit 7, decision 15): the batch keeps today's shading under the look.
-- **Refused at the present, render and prewarm** (decision 18): a frame tone-mapped with Reinhard or ACES while the look
-  has `GRADE` and `tone_keep_saturation` or `tone_shoulder_start` isn't 0 (`BTBH_GPU_INVALID_ARGUMENT`, the message
-  naming both fields).
 
 #### Changed
 
@@ -105,10 +109,11 @@ before or after):
 - **The look off: nothing.** The frame draws 0.43.0's shaders: -0.0004 ms per 1080p screen beyond the control (six
   pairs; 960 x 600 -0.0001). As uniform branches it cost +0.0177 ms per 1080p screen in the scene files, +0.0024 ms a
   frame in the post tail at 1080p and +0.0022 in the SSAO's resolve at 960 x 600 (RFC 0036's decision 19).
-- **The look on** (the starting set): about +0.04 ms per 1080p screen of lit surface (+0.0433, twelve runs from +0.0394
-  to +0.0463; +0.0374 to +0.0381 in an earlier session; 960 x 600 +0.0106), about 2 % of v2's 1080p main pass (1.85-1.92
-  ms) a screen, inside RFC 0036's 0 to +3 %. With the HBAO the stepped resolve discards more pixels: a one-layer frame
-  is about 0.017 ms faster with the look on at 1080p (0.009 at 960 x 600).
+- **The look on** (the starting set): about +0.04 ms per 1080p screen of lit surface (+0.0385, twelve runs from
+  +0.0337 to +0.0422 after the review's fixes; +0.0433 and +0.0374 to +0.0381 in earlier sessions; 960 x 600 +0.0116),
+  about 2 % of v2's 1080p main pass (1.85-1.92 ms) a screen, inside RFC 0036's 0 to +3 %. With the HBAO the stepped
+  resolve discards more pixels: a one-layer frame is about 0.005 ms faster with the look on at 1080p (eight runs, 0.003
+  to 0.009; 0.0065 at 960 x 600).
 - **Pipelines:** the twins' are made only for a frame that draws with them (a hitch on the first frame after a switch,
   the post tail's and the resolves' small) or by a prewarm with `BTBH_GPU_SCENE_PREWARM_CEL_BOTH_VARIANTS`.
 
@@ -133,19 +138,24 @@ before or after):
   3's blocks (96 and 224 bytes); every refusal's message (phase 2's bits, an unknown one, each float not finite and out
   of its range with its item's bit, taken without it; band_count, the thresholds' order, ao_steps, posterize_levels,
   reserved; a NULL window through the public setter); the starting set; the frame's words (none without a shading bit,
-  two bands, the zero values, the grading, the tone start and the AO steps only with their bits, the tone fields refused
-  off PBR Neutral); the C reference of the bands, the AO steps, the posterize (n values, the hue kept) and the vibrance
-  (grey kept); the HDR knee following the shoulder.
+  two bands, the zero values, the grading, the tone start and the AO steps only with their bits, the tone fields packed
+  as 0 off PBR Neutral); the C reference of the bands (thresholds at 0 and 1 included), the AO steps and the posterize
+  (1/n .. 1, black only for black, the hue kept) and the vibrance (grey kept); the HDR knee following the shoulder.
 - `btbh_gpu_scene_cel_look_smoke` (new, in `check.ps1` and `check.sh`; `BTBH_CEL_BASELINE_SHADER_DIR`,
   `BTBH_SMOKE_BENCH=cel` with `BTBH_CEL_BENCH_LAYERS` and `BTBH_CEL_BENCH_AO`, `BTBH_CEL_LOOK_DUMP`): the look off
   (never set, NULL, flags 0, GRADE at 0) draws the frames 0.43.0's shaders draw in a second window, byte for byte; a lit
   sphere in at most `band_count` levels (three bands: 3 clusters over 93 % of it); one highlight disc; strength 0 none;
   the exclusions (WATER, PIXEL_WATER, GLINTS, ICE, unlit, see-through, refracting, glass, lamp lens, a water flow,
   NO_CEL) byte for byte as the look off; NO_CEL on every batch byte for byte as the look off in every family of scene
-  files (unshadowed, the sun's, the omni, the cascades, a cover, the height fade); a lean frame ignores the shading;
-  posterize 4 and 6; vibrance keeps grey grey; AO steps 2 change the HBAO's and the SSAO's frames and 1 equals the
-  occlusion off; the refusals; the two sets of pipelines (with the shading, GRADE and AO_STEPS: a prewarm with the bit
-  makes both, the frames off, on and off after either prewarm make nothing, bit 4 refused).
+  files (unshadowed, the sun's, the omni, the cascades, a cover, the height fade, a depth prepass and the prepass's
+  EQUAL fade); a lean frame ignores the shading; posterize 4 and 6; vibrance keeps grey grey; through the LUT's and
+  tilt-shift's twins (PBR Neutral and Reinhard) the vibrance applied once, grey kept and the posterize's levels; AO
+  steps 2 change the HBAO's and the SSAO's frames and 1 equals the occlusion off, in one view and two
+  (`present_views`, where NO_CEL on every batch equals the look off too); the sun's energy ramped to 0 under
+  SHADOW_TINT without a jump; the tone fields ignored with Reinhard and ACES; a refused setter keeps the look; the two
+  sets of pipelines (with the shading, GRADE and AO_STEPS: a prewarm with the bit makes both, the frames off, on and
+  off after either prewarm make nothing, bit 4 refused); HDR output (simulated scRGB): the posterize's levels at P = 1
+  and the highlights lifted after it.
 - `btbh_gpu_phase2_shader_test`: the 24 scene twins' four uniform buffers, `cel_flags` and `cel_rim` in their MSL, the
   cover's words in the cover twins' only, the files they twin three blocks (four with the cover) and no `cel_flags`, the
   `_flow` twins and the lean files no `cel_flags`; the post tail's six twins `cel_grade`, the SSAO resolve's

@@ -551,9 +551,11 @@ twins; the 170 existing ones byte for byte): the cel look, phase 1 (RFC 0036), f
 `BTBH_GPU_SCENE_HAS_CEL_LOOK`), the cover's pattern: copied at the call, kept until the next, NULL or flags 0 clears it,
 one look for every view. Its items: `BANDS` (two or three flat bands of the sun's N.L times its shadow; the fill, the
 spot and the lamps band with the same thresholds), `HARD_SHADOWS`, `SHADOW_TINT`, `SPECULAR` (a hard highlight, strength
-0 none), `AMBIENT` (a flat sky light), `AO_STEPS` (the HBAO's, the SSAO's and the material's occlusion in n levels; 1 is
-none, not "off": turn the HBAO off where the look wants none), `RIM` (a light on the albedo) and `GRADE` (vibrance; with
-PBR Neutral its desaturation and shoulder, which the HDR knee follows; posterize, the SDR part only).
+0 none), `AMBIENT` (a flat sky light), `AO_STEPS` (the HBAO's, the SSAO's and the material's occlusion at the nearest
+of n levels, 1/n .. 1; 1 is none, not "off": the passes still run, so turn the HBAO off where the look wants none),
+`RIM` (a light on the albedo) and `GRADE` (vibrance; with PBR Neutral its desaturation and shoulder, which the HDR knee
+follows; posterize at the nearest of n levels, 1/n .. 1, the SDR part only). Thresholds at 0 or 1 work (the edges stay
+inside 0..1), and `SHADOW_TINT` stays put as the sun's energy fades to 0: fade `shadow_tint` toward 1 to take it off.
 `btbh_gpu_scene_cel_look_defaults` fills RFC 0036's starting set (question 8's values: bands, specular, ambient, AO
 steps, rim, grade). v2: its FFI mirror adds the struct, the setter, the defaults function, `BTBH_GPU_SCENE_BATCH_NO_CEL`
 (`flags` bit 7: the batch keeps today's shading; put it on anything the look must leave) and
@@ -567,14 +569,14 @@ on or off switches pipelines: set the bit in the load screen's prewarm (it makes
 the look during play, or the first frame after a switch makes the other set. The look leaves water, pixel water, glints,
 ice, particles, FX cards, refraction, unlit and see-through batches, the water flow, glass and lamp lenses, emission and
 the cascades' bounce as they are; lean frames (`BTBH_GPU_SCENE_POST_LEAN_SCENE_SHADERS`, the phone) ignore the shading
-and take only `GRADE` and `AO_STEPS`. `tone_keep_saturation` and `tone_shoulder_start` are PBR Neutral's: a frame
-tone-mapped with Reinhard or ACES fails while either isn't 0 (clear both when the preset isn't PBR Neutral). Ship the 32
+and take only `GRADE` and `AO_STEPS`. `tone_keep_saturation` and `tone_shoulder_start` are PBR Neutral's: Reinhard and
+ACES ignore them (the frame draws as with them at 0), so the starting set works with every tone mapper. Ship the 32
 twins beside the other shaders: the scene files' (`production_model_cel`, `_2d_shadows_cel`, `_unshadowed_cel`, their
 `_rc_` and `_cover_` forms and the `_cel_fade` siblings), the post tail's (`production_post_cel`, `production_lut_cel`,
 `production_tilt_shift_cel` and their `_hdr_cel` forms) and the resolves' (`production_hbao_resolve_cel`,
 `production_ssao_resolve_cel`). Measured on this desktop's RTX 3070 Ti: the look off costs nothing (the frame draws
 0.43.0's shaders); the starting set about +0.04 ms per 1080p screen of lit surface (+0.011 at 960 x 600), about 2 % of
-v2's 1080p main pass a screen, and with the HBAO the stepped resolve saves about 0.017 ms a frame. CHIMERA, Tyrian3D and
+v2's 1080p main pass a screen, and with the HBAO the stepped resolve saves about 0.005 ms a frame. CHIMERA, Tyrian3D and
 v1 need only a rebuild and draw 0.43.0's frames pixel for pixel; a batch flags byte with bit 7 set, which 0.43.0
 refused, is now NO_CEL.
 
